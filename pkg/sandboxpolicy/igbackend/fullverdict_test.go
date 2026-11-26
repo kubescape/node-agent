@@ -596,6 +596,23 @@ func TestFullVerdictFaultPath(t *testing.T) {
 	if _, err := d.Decode(decision); err == nil {
 		t.Fatal("decision with a relative path decoded")
 	}
+	// error 4 (ENTRY): reason runtime_entry, on a shared fault only.
+	entry := fault
+	entry.Error = sharedVerdictErrorEntry
+	if v, err := d.Decode(entry); err != nil || v.Reason != "runtime_entry" || v.TargetPath != "/usr/bin/sh" {
+		t.Fatalf("entry fault: %+v %v", v, err)
+	}
+	legacy := entry
+	legacy.Shared, legacy.ExecClass, legacy.Pass, legacy.LoadEpoch = false, 0, 0, 0
+	withPass := entry
+	withPass.Pass = 1
+	beyond := fault
+	beyond.Error = sharedVerdictErrorEntry + 1
+	for name, r := range map[string]RawFullVerdict{"legacy": legacy, "pass": withPass, "beyond": beyond} {
+		if _, err := d.Decode(r); err == nil {
+			t.Fatalf("%s error-4 event decoded", name)
+		}
+	}
 }
 
 func TestFullVerdictCatalogSharedAuditFaults(t *testing.T) {

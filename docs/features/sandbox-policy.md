@@ -534,29 +534,30 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   Strict refuses it; Audit leaves it unevaluated. Other readiness rules still
   apply: an entrant without accepted birth lineage can still quarantine the
   owner (see the enforcement scope notes above), and those revisions then stay
-  NotReady/protection-unconfirmed.
+  NotReady/protection-unconfirmed. ENTRY stays visible: the policies report
+  Degraded `RuntimeEntry` for the 60 s window after one (never NotReady), with
+  the count in the message. A managed task that lost its lineage would show
+  there too.
 - An owned exec that no policy program evaluated (ENTRY, or an engine fault
   before the policy, such as a failed open or reader begin) emits one fault
-  event. Without an exec receipt that event carries scope and route
-  generation 0. The agent attributes every such receipt-less fault (pass
-  unknown, error set) by cgroup to the publication it last recorded as
-  committed, and exports it as a verdict with reason `operational_error`
-  (Strict: enforced deny; Audit: would-deny), with `exec_id` 0 and no task
-  cookie. It carries the exec file's path as `TargetPath` when IG resolved
-  one; a fault's path is best effort, so an invalid one (relative, unclean,
-  wrong length) is dropped and the verdict is still exported. A decision
-  event with an invalid path is still refused. It stays dropped while the binding's scope is not yet known. A
-  decision event, or an event with a nonzero scope that does not match, is
-  still dropped and reported. Known limits: across a reload the label can be
-  the previous revision, and a fault still in the ring buffer from a stopped
-  binding can be attributed to a new binding of the same cgroup.
+  event. IG fills its scope and route generation from the pass's route
+  claim, so it routes like any other event (a stopped binding's buffered
+  fault never reaches a new binding). It exports as a verdict (Strict:
+  enforced deny; Audit: would-deny) with `exec_id` 0 and no task cookie, and
+  reason `runtime_entry` for ENTRY (event error 4: a runtime entry refused by
+  design) or `operational_error` for an engine fault (error 1). It carries
+  the exec file's path as `TargetPath` when IG resolved one; a fault's path
+  is best effort, so an invalid one (relative, unclean, wrong length) is
+  dropped and the verdict is still exported. A decision event with an
+  invalid path is still refused.
 - A binding whose commit receipt was inconsistent (another route generation
   than compiled, a zero or mismatched scope) stays unprotected until a later
   clean commit, and the node reports Degraded `BindingProtocolFault`.
   The same policy revision is not republished, so to recover, change the
   policy (a new revision is published and committed) or restart the agent.
 - Degraded (`NodeEnforcer.Degraded`, never NotReady on its own, D2): a
-  fail-closed Degraded window (`FailClosedDegraded`), verdict event loss
+  fail-closed Degraded window (`FailClosedDegraded`), a refused task without
+  birth lineage in that window (`RuntimeEntry`), verdict event loss
   (`VerdictEventLoss`), the image ledger fault (`ImageLedger`), and a refused
   adoption, a revision report or the overlay layout (`SharedNodeDegraded`).
 - A Ready node never raises Ready: the controller's own Ready condition (True

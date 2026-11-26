@@ -35,6 +35,11 @@ type RawFullVerdict struct {
 // (fullruntime.SharedVerdictPassUnknown); real passes are 0..5.
 const sharedVerdictPassUnknown = ^uint32(0)
 
+// sharedVerdictErrorEntry is the error of a fault event whose pass was ENTRY
+// (IG SE_VERDICT_ERROR_ENTRY): a task without birth lineage, such as a
+// runtime exec entry, refused by design. Other faults carry error 1.
+const sharedVerdictErrorEntry = 4
+
 // sharedVerdictFields are the additive shared-engine event fields: all or
 // none must be present. sharedVerdictTaskCookie is optional within them.
 // load_epoch is the agent's nonzero per-load epoch: task_cookie restarts on
@@ -168,10 +173,14 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 	bad := func() (sandboxpolicy.Verdict, error) {
 		return sandboxpolicy.Verdict{}, fmt.Errorf("invalid full verdict identity or decision")
 	}
-	if d == nil || d.generation == 0 || len(d.policies) == 0 || r.Generation != d.generation || r.Cgroup != d.binding.CgroupID || r.Deny > 1 || r.Mode < 1 || r.Mode > 2 || r.Error > 3 {
+	if d == nil || d.generation == 0 || len(d.policies) == 0 || r.Generation != d.generation || r.Cgroup != d.binding.CgroupID || r.Deny > 1 || r.Mode < 1 || r.Mode > 2 || r.Error > sharedVerdictErrorEntry {
 		return bad()
 	}
 	// A shared event without its load epoch cannot be correlated: refuse it.
+	// error 4 (ENTRY) is a shared fault only.
+	if r.Error == sharedVerdictErrorEntry && (!r.Shared || r.Pass != sharedVerdictPassUnknown) {
+		return bad()
+	}
 	if r.Shared && (r.LoadEpoch == 0 || r.ExecClass < 1 || r.ExecClass > 2 || r.Uncertain > 1 || (r.Pass > 5 && r.Pass != sharedVerdictPassUnknown)) {
 		return bad()
 	}
@@ -239,6 +248,11 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 			return bad()
 		}
 		out.Reason = "operational_error"
+		if r.Error == sharedVerdictErrorEntry {
+			// A runtime entry (kubectl exec) refused by design, not an
+			// engine fault (SUB-10297).
+			out.Reason = "runtime_entry"
+		}
 		return out, nil // partial matches never imply a semantic decisive rule
 	}
 	deny, allowMode, denyMode := false, api.RuleAudit, api.RuleAudit

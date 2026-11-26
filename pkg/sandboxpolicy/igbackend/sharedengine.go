@@ -598,15 +598,6 @@ var _ FullPendingAborter = (*sharedInstance)(nil)
 
 func (i *sharedInstance) deliver(raw RawFullVerdict) {
 	i.genMu.Lock()
-	// A receipt-less fault carries scope and route generation 0 (event ABI:
-	// both come from the exec's receipt, else 0): an owned exec refused
-	// before any receipt existed, such as the exec of a task with no TASK
-	// (a runtime exec entry like kubectl exec). Its cgroup's route is this
-	// binding's, so it is attributed to the committed publication (SUB-10297).
-	receiptless := raw.Scope == 0 && raw.Generation == 0 && raw.Pass == sharedVerdictPassUnknown && raw.Error != 0
-	if receiptless && i.scope != 0 && i.committed != 0 {
-		raw.Scope, raw.Generation = i.scope, i.committed
-	}
 	generation, scope := i.generations[raw.Generation], i.scope
 	var unknown error
 	if scope == 0 {
@@ -1038,7 +1029,8 @@ func (e *SharedEngine) bindingFaults() error {
 // Degraded (D2: never NotReady on its own) is merged into an existing
 // Degraded condition: an existing True one keeps its reason and message and
 // gains ours. Ours reports a fail-closed Degraded
-// window, verdict event loss, the image ledger fault, any other Degraded
+// window, a refused task without birth lineage in that window
+// (RuntimeEntry), verdict event loss, the image ledger fault, any other Degraded
 // condition of a product node (SharedNodeDegraded), a binding's latched
 // protocol fault (BindingProtocolFault) and unavailable witnesses.
 func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedGeneration int64, now metav1.Time) {
@@ -1081,6 +1073,15 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		}
 		if errors.Is(conditions, fullruntime.ErrSharedVerdictEventLoss) {
 			reasons["VerdictEventLoss"] = struct{}{}
+		}
+		// ENTRY (a task without birth lineage, such as a runtime exec entry)
+		// is outside the fail-closed rate, so it never makes a policy
+		// NotReady. It stays visible: Degraded for the 60 s window after one
+		// (SUB-10297). A managed task that lost its lineage would show here
+		// too.
+		if h.FailClosedErr == nil && h.FailClosed.Recent.Entry > 0 {
+			reasons["RuntimeEntry"] = struct{}{}
+			details = append(details, fmt.Sprintf("tasks without birth lineage refused (ENTRY, outside the fail-closed rate): %d in %s", h.FailClosed.Recent.Entry, h.FailClosed.RecentSpan))
 		}
 		if h.Degraded != nil {
 			if errors.Is(h.Degraded, fullruntime.ErrSharedImageLedger) {

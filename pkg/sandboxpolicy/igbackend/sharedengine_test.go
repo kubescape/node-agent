@@ -248,37 +248,33 @@ func TestSharedEngineBackendLifecycle(t *testing.T) {
 	if v := f.receiver.verdicts[1]; !v.WouldDeny || v.Reason != "operational_error" || v.Pass != nil || v.MatchesComplete {
 		t.Fatalf("audit fault %+v", v)
 	}
-	// SUB-10297: a receipt-less Strict fault (scope and route generation
-	// 0, e.g. the refused exec of a kubectl exec entry) is attributed by
-	// cgroup to the committed publication and exported as an enforced deny.
-	entry := sharedEvent(0, 0)
-	entry.Error, entry.Pass, entry.MatchedRules, entry.ExecID, entry.HasTaskCookie, entry.TaskCookie = 1, sharedVerdictPassUnknown, [4]uint64{}, 0, false, 0
+	// SUB-10297: the fault of a refused runtime entry (kubectl exec) has no
+	// receipt but carries its route's scope and generation (IG takes them
+	// from the pass's claim), and error 4: it routes like any event and
+	// exports as reason runtime_entry (Strict: enforced deny; Audit:
+	// would-deny), with exec_id 0 and no task cookie.
+	entry := sharedEvent(s.scope, 10)
+	entry.Error, entry.Pass, entry.MatchedRules, entry.ExecID, entry.HasTaskCookie, entry.TaskCookie = sharedVerdictErrorEntry, sharedVerdictPassUnknown, [4]uint64{}, 0, false, 0
 	f.engine.route(entry)
-	if len(f.receiver.verdicts) != 3 || len(f.errs) != 0 {
-		t.Fatalf("receipt-less fault verdicts %d errors %v", len(f.receiver.verdicts), f.errs)
-	}
-	if v := f.receiver.verdicts[2]; v.Verdict != api.ActionDeny || v.WouldDeny || v.Mode != api.RuleEnforce || v.Reason != "operational_error" || v.Revision != "combined-revision" || v.CgroupID != 19 || v.Scope == nil || *v.Scope != s.scope || v.ExecID == nil || *v.ExecID != 0 || v.TaskCookie != nil {
-		t.Fatalf("receipt-less fault %+v", v)
-	}
-	// The Audit form is a would-deny.
 	auditEntry := entry
 	auditEntry.Mode, auditEntry.ExecClass = 1, 1
 	f.engine.route(auditEntry)
 	if len(f.receiver.verdicts) != 4 || len(f.errs) != 0 {
-		t.Fatalf("receipt-less audit fault verdicts %d errors %v", len(f.receiver.verdicts), f.errs)
+		t.Fatalf("entry fault verdicts %d errors %v", len(f.receiver.verdicts), f.errs)
 	}
-	if v := f.receiver.verdicts[3]; !v.WouldDeny || v.Mode != api.RuleAudit || v.Reason != "operational_error" {
-		t.Fatalf("receipt-less audit fault %+v", v)
+	if v := f.receiver.verdicts[2]; v.Verdict != api.ActionDeny || v.WouldDeny || v.Mode != api.RuleEnforce || v.Reason != "runtime_entry" || v.Revision != "combined-revision" || v.Scope == nil || *v.Scope != s.scope || v.ExecID == nil || *v.ExecID != 0 || v.TaskCookie != nil {
+		t.Fatalf("strict entry fault %+v", v)
 	}
-	// Only a fault with both zero is attributed that way: a decision with
-	// scope and generation 0, and a fault with scope 0 but a generation,
-	// are still refused (scope mismatch).
-	f.engine.route(sharedEvent(0, 0))
-	withGeneration := entry
-	withGeneration.Generation = 10
-	f.engine.route(withGeneration)
-	if len(f.receiver.verdicts) != 4 || len(f.errs) != 2 || !strings.Contains(f.errs[0].Error(), "does not match") || !strings.Contains(f.errs[1].Error(), "does not match") {
-		t.Fatalf("receipt-less decision verdicts %d errors %v", len(f.receiver.verdicts), f.errs)
+	if v := f.receiver.verdicts[3]; !v.WouldDeny || v.Mode != api.RuleAudit || v.Reason != "runtime_entry" {
+		t.Fatalf("audit entry fault %+v", v)
+	}
+	// A fault without a route identity (scope 0) is never attributed: a
+	// stopped binding's buffered fault cannot reach a replacement binding.
+	noID := entry
+	noID.Scope, noID.Generation = 0, 0
+	f.engine.route(noID)
+	if len(f.receiver.verdicts) != 4 || len(f.errs) != 1 || !strings.Contains(f.errs[0].Error(), "does not match") {
+		t.Fatalf("fault without identity: verdicts %d errors %v", len(f.receiver.verdicts), f.errs)
 	}
 	f.receiver.verdicts, f.errs = f.receiver.verdicts[:2], nil
 
@@ -524,13 +520,6 @@ func TestSharedEngineUnconfirmedPublishTombstonesMintedScope(t *testing.T) {
 	if len(f.receiver.verdicts) != 0 || len(f.errs) != errs+1 || !strings.Contains(f.errs[errs].Error(), "route scope 0") {
 		t.Fatalf("unconfirmed verdicts %+v errors %v", f.receiver.verdicts, f.errs[errs:])
 	}
-	// A receipt-less fault is not attributed while the scope is unknown.
-	entry := sharedEvent(0, 0)
-	entry.Error, entry.Pass, entry.MatchedRules = 1, sharedVerdictPassUnknown, [4]uint64{}
-	f.engine.route(entry)
-	if len(f.receiver.verdicts) != 0 {
-		t.Fatalf("receipt-less fault attributed before the scope is known: %+v", f.receiver.verdicts)
-	}
 	if _, err := f.backend.Withdraw(ctx, f.binding); err != nil {
 		t.Fatal(err)
 	}
@@ -691,6 +680,8 @@ func TestApplySharedNodeHealth(t *testing.T) {
 	degraded.FailClosed.State = fullruntime.SharedFailClosedDegraded
 	notReady := healthy
 	notReady.FailClosed.State = fullruntime.SharedFailClosedNotReady
+	entry := healthy
+	entry.FailClosed.Recent.Entry, entry.FailClosed.RecentSpan = 2, time.Minute
 	unknown := healthy
 	unknown.FailClosedErr = fullruntime.ErrSharedFailClosedUnknown
 	unknown.FactsErr = errors.New("facts unreadable")
@@ -704,6 +695,7 @@ func TestApplySharedNodeHealth(t *testing.T) {
 		{"event loss is Degraded only", loss, "QualificationOnly", "VerdictEventLoss"},
 		{"fail-closed degraded", degraded, "QualificationOnly", "FailClosedDegraded"},
 		{"fail-closed not ready", notReady, "SharedNodeNotReady", ""},
+		{"runtime entry is Degraded only", entry, "QualificationOnly", "RuntimeEntry"},
 		{"unknown witness", unknown, "SharedNodeNotReady", "FactWitnessUnavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
