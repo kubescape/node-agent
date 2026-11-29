@@ -1,7 +1,9 @@
 package sandboxpolicy
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,9 +83,9 @@ func TestFileWriteActivityCountsSelectedWrites(t *testing.T) {
 	openAt(a, at, "c1", "/app/out.log", utils.O_WRONLY|utils.O_APPEND)
 	openAt(a, at, "c1", "/app/out.log", utils.O_WRONLY|utils.O_APPEND)
 	openAt(a, at, "c1", "/app/new", utils.O_WRONLY|utils.O_CREAT|utils.O_EXCL)
-	openAt(a, at, "c1", "/app/read", utils.O_RDONLY)         // not a write
-	openAt(a, at, "c1", "/proc/self/fd/1", utils.O_WRONLY)   // pseudo-fs
-	openAt(a, at, "other", "/app/out.log", utils.O_WRONLY)   // not selected
+	openAt(a, at, "c1", "/app/read", utils.O_RDONLY)       // not a write
+	openAt(a, at, "c1", "/proc/self/fd/1", utils.O_WRONLY) // pseudo-fs
+	openAt(a, at, "other", "/app/out.log", utils.O_WRONLY) // not selected
 	a.ReportEnrichedEvent(&events.EnrichedEvent{ContainerID: "c1", Timestamp: at, Event: &utils.StructEvent{EventType: utils.OpenEventType, FullPath: "/app", FullPathTracing: true, FlagsRaw: utils.O_WRONLY, Dir: true}})
 
 	// The hour is still open.
@@ -166,7 +168,7 @@ func TestFileWriteActivityContainerCapAndBuckets(t *testing.T) {
 	openAt(a, activityHour.Add(time.Minute), "c2", "/x", utils.O_WRONLY)
 	next := activityHour.Add(time.Hour + time.Minute)
 	openAt(a, next, "c2", "/y", utils.O_WRONLY)
-	assert.Equal(t, uint64(1), a.Stats().DroppedContainers)
+	assert.Equal(t, uint64(1), a.Stats().ContainerCapDrops)
 
 	*now = activityHour.Add(time.Hour + fileWriteActivityGrace)
 	assert.Equal(t, 1, a.Flush(false)) // only the first hour closed
@@ -211,4 +213,34 @@ var _ FileWriteActivityReceiver = DebugReceiver{}
 
 func TestDebugReceiverLogsFileWriteActivity(t *testing.T) {
 	DebugReceiver{}.ReportFileWriteActivity([]FileWriteActivityRow{{BucketStart: activityHour, Binding: Binding{ContainerID: "c1"}, Operation: FileWriteOperationWrite, Path: "/x", Count: 1}})
+}
+
+func TestFileWriteActivityLongPathAndZeroTime(t *testing.T) {
+	a, sink, now := newTestActivity(t, DefaultFileWriteActivityLimits(), map[string]Binding{"c1": {ContainerID: "c1"}})
+	long := "/data/" + strings.Repeat("x", maxFileWritePathBytes)
+	openAt(a, activityHour.Add(time.Minute), "c1", long, utils.O_WRONLY)
+	// The event queue gives time.Unix(0, 0) when the gadget has no time:
+	// the counter uses its own clock, not a 1970 hour.
+	openAt(a, time.Unix(0, 0), "c1", "/data/a", utils.O_WRONLY)
+	*now = activityHour.Add(time.Hour + fileWriteActivityGrace)
+	a.Flush(false)
+	require.Len(t, sink.batches, 1)
+	assert.Equal(t, []FileWriteActivityRow{
+		{BucketStart: activityHour, Binding: Binding{ContainerID: "c1"}, Operation: FileWriteOperationWrite, Path: "/data/a", Count: 1},
+		{BucketStart: activityHour, Binding: Binding{ContainerID: "c1"}, Operation: FileWriteOverflow, Path: FileWriteOverflow, Count: 1, Overflow: true},
+	}, sink.batches[0])
+}
+
+func TestFileWriteActivityRunDeliversOpenHourAtStop(t *testing.T) {
+	a, sink, _ := newTestActivity(t, DefaultFileWriteActivityLimits(), map[string]Binding{"c1": {ContainerID: "c1"}})
+	openAt(a, activityHour.Add(time.Minute), "c1", "/x", utils.O_WRONLY)
+	ctx, cancel := context.WithCancel(context.Background())
+	go a.Run(ctx)
+	cancel()
+	select {
+	case <-a.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	require.Len(t, sink.batches, 1, "the open hour is delivered before Done closes")
 }

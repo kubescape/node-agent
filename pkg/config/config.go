@@ -358,7 +358,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyMaxOwners", SandboxPolicyMaxOwnersDefault)
 	viper.SetDefault("sandboxPolicyFileWriteActivity::maxPathsPerContainerHour", 200)
 	viper.SetDefault("sandboxPolicyFileWriteActivity::maxFilesPerDirectory", 20)
-	viper.SetDefault("sandboxPolicyFileWriteActivity::maxContainersPerHour", 500)
+	viper.SetDefault("sandboxPolicyFileWriteActivity::maxContainersPerHour", 250)
 	viper.SetDefault("fullPathTracingEnabled", true)
 	viper.SetDefault("initialDelay", 2*time.Minute)
 	viper.SetDefault("nodeProfileInterval", 10*time.Minute)

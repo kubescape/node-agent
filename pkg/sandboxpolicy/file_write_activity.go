@@ -12,6 +12,8 @@ import (
 
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/goradd/maps"
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
 	"github.com/kubescape/node-agent/pkg/utils"
@@ -35,6 +37,10 @@ const (
 // arrive late through the event queue, before it is delivered.
 const fileWriteActivityGrace = time.Minute
 
+// maxFileWritePathBytes bounds a kept path. A longer path goes to the
+// overflow row, so a row costs at most about this many bytes.
+const maxFileWritePathBytes = 512
+
 // FileWriteActivityLimits bounds the counts kept per node.
 type FileWriteActivityLimits struct {
 	// MaxPathsPerContainer is the most rows of one container in one hour
@@ -51,20 +57,20 @@ type FileWriteActivityLimits struct {
 const (
 	FileWriteActivityMaxPathsDefault      = 200
 	FileWriteActivityMaxFilesDirDefault   = 20
-	FileWriteActivityMaxContainersDefault = 500
+	FileWriteActivityMaxContainersDefault = 250
 )
 
 func DefaultFileWriteActivityLimits() FileWriteActivityLimits {
 	return FileWriteActivityLimits{MaxPathsPerContainer: FileWriteActivityMaxPathsDefault, MaxFilesPerDirectory: FileWriteActivityMaxFilesDirDefault, MaxContainers: FileWriteActivityMaxContainersDefault}
 }
 
-// Validate refuses limits that are not positive or that are large enough to
-// make the memory bound meaningless.
+// Validate refuses limits that are not positive or that could hold more
+// than about 1 GiB (2000 rows × 512-byte paths × 1000 containers × 2 hours).
 func (l FileWriteActivityLimits) Validate() error {
 	for name, v := range map[string]struct{ value, max int }{
-		"maxPathsPerContainerHour": {l.MaxPathsPerContainer, 10000},
+		"maxPathsPerContainerHour": {l.MaxPathsPerContainer, 2000},
 		"maxFilesPerDirectory":     {l.MaxFilesPerDirectory, 1000},
-		"maxContainersPerHour":     {l.MaxContainers, 5000},
+		"maxContainersPerHour":     {l.MaxContainers, 1000},
 	} {
 		if v.value < 1 || v.value > v.max {
 			return fmt.Errorf("file write activity %s must be between 1 and %d, got %d", name, v.max, v.value)
@@ -101,9 +107,11 @@ type FileWriteActivityReceiver interface {
 	ReportFileWriteActivity([]FileWriteActivityRow)
 }
 
-// FileWriteActivityStats are the counter's totals since start.
+// FileWriteActivityStats are the counter's totals since start, in writes
+// (Rows and ReceiverErrors excepted). ContainerCapDrops are the writes of
+// containers over MaxContainers.
 type FileWriteActivityStats struct {
-	Counted, Overflow, DroppedContainers, Late, Rows, ReceiverErrors uint64
+	Counted, Overflow, ContainerCapDrops, Late, Rows, ReceiverErrors uint64
 }
 
 // FileWriteActivity counts the write opens of the containers selected by a
@@ -124,7 +132,10 @@ type FileWriteActivity struct {
 	// event of that hour or older is late.
 	flushed int64
 
-	counted, overflow, droppedContainers, late, rows, receiverErrors atomic.Uint64
+	counted, overflow, containerCapDrops, late, rows, receiverErrors atomic.Uint64
+	// logged is the stats of the last log line (Flush goroutine only).
+	logged FileWriteActivityStats
+	done   chan struct{}
 }
 
 type writeBucket struct {
@@ -154,7 +165,7 @@ func NewFileWriteActivity(limits FileWriteActivityLimits, selected func(string) 
 	if selected == nil {
 		return nil, fmt.Errorf("file write activity needs a selection")
 	}
-	return &FileWriteActivity{limits: limits, selected: selected, receivers: receivers, now: time.Now, buckets: make(map[int64]*writeBucket)}, nil
+	return &FileWriteActivity{limits: limits, selected: selected, receivers: receivers, now: time.Now, buckets: make(map[int64]*writeBucket), done: make(chan struct{})}, nil
 }
 
 // ReportEnrichedEvent counts one open event when it is a write of a selected
@@ -184,7 +195,7 @@ func (a *FileWriteActivity) ReportEnrichedEvent(e *events.EnrichedEvent) {
 		return
 	}
 	at := e.Timestamp
-	if at.IsZero() {
+	if at.Unix() <= 0 { // no gadget time (the queue makes time.Unix(0, 0))
 		at = a.now()
 	}
 	a.add(at, binding, operation, p)
@@ -240,7 +251,7 @@ func (a *FileWriteActivity) add(at time.Time, binding Binding, operation, p stri
 	c := bucket.containers[binding.ContainerID]
 	if c == nil {
 		if len(bucket.containers) >= a.limits.MaxContainers {
-			a.droppedContainers.Add(1)
+			a.containerCapDrops.Add(1)
 			return
 		}
 		binding.PodLabels, binding.NamespaceLabels = nil, nil
@@ -248,6 +259,11 @@ func (a *FileWriteActivity) add(at time.Time, binding Binding, operation, p stri
 		bucket.containers[binding.ContainerID] = c
 	}
 	a.counted.Add(1)
+	if len(p) > maxFileWritePathBytes {
+		c.overflow++
+		a.overflow.Add(1)
+		return
+	}
 	dir, file := path.Split(p)
 	dir = strings.TrimSuffix(dir, "/")
 	if dir == "" {
@@ -295,15 +311,19 @@ func (a *FileWriteActivity) add(at time.Time, binding Binding, operation, p stri
 // Run delivers each hour once it closed (plus a grace for late events), and
 // every open hour when ctx ends (a partial hour: the backend sums counts).
 func (a *FileWriteActivity) Run(ctx context.Context) {
+	defer close(a.done)
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			a.Flush(true)
+			a.logStats()
 			return
 		case <-ticker.C:
-			a.Flush(false)
+			if a.Flush(false) > 0 {
+				a.logStats()
+			}
 		}
 	}
 }
@@ -395,8 +415,23 @@ func (a *FileWriteActivity) deliver(rows []FileWriteActivityRow) {
 	}
 }
 
+// Done is closed when Run has returned (after its last delivery).
+func (a *FileWriteActivity) Done() <-chan struct{} { return a.done }
+
+// logStats logs the totals when they changed since the last line.
+func (a *FileWriteActivity) logStats() {
+	s := a.Stats()
+	if s == a.logged {
+		return
+	}
+	a.logged = s
+	logger.L().Info("sandbox file write activity", helpers.Int("rows", int(s.Rows)), helpers.Int("counted", int(s.Counted)),
+		helpers.Int("overflow", int(s.Overflow)), helpers.Int("containerCapDrops", int(s.ContainerCapDrops)),
+		helpers.Int("late", int(s.Late)), helpers.Int("receiverErrors", int(s.ReceiverErrors)))
+}
+
 func (a *FileWriteActivity) Stats() FileWriteActivityStats {
-	return FileWriteActivityStats{Counted: a.counted.Load(), Overflow: a.overflow.Load(), DroppedContainers: a.droppedContainers.Load(), Late: a.late.Load(), Rows: a.rows.Load(), ReceiverErrors: a.receiverErrors.Load()}
+	return FileWriteActivityStats{Counted: a.counted.Load(), Overflow: a.overflow.Load(), ContainerCapDrops: a.containerCapDrops.Load(), Late: a.late.Load(), Rows: a.rows.Load(), ReceiverErrors: a.receiverErrors.Load()}
 }
 
 // Register adds the counter under the open event key, next to the receivers

@@ -29,13 +29,17 @@ func (DebugReceiver) ReportEvent(eventType utils.EventType, event utils.K8sEvent
 }
 
 // ReportFileWriteActivity logs one line per delivered hour: how many rows
-// and containers, and the rows as JSON.
+// and containers, and up to 200 rows as JSON.
 func (DebugReceiver) ReportFileWriteActivity(rows []FileWriteActivityRow) {
 	containers := map[string]bool{}
 	for _, r := range rows {
 		containers[r.Binding.ContainerID] = true
 	}
-	line, err := json.Marshal(rows)
+	logged := rows
+	if len(logged) > 200 { // keep one log line small
+		logged = logged[:200]
+	}
+	line, err := json.Marshal(logged)
 	if err != nil {
 		logger.L().Warning("sandbox file write activity export", helpers.Error(err))
 		return

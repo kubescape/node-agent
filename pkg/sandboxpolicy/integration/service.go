@@ -396,6 +396,13 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	if limits == (sandboxpolicy.FileWriteActivityLimits{}) {
 		limits = sandboxpolicy.DefaultFileWriteActivityLimits()
 	}
+	// A bad cap never stops enforcement: warn and keep the defaults.
+	if err := limits.Validate(); err != nil {
+		if options.OnWarning != nil {
+			options.OnWarning(fmt.Errorf("%w; using the defaults", err))
+		}
+		limits = sandboxpolicy.DefaultFileWriteActivityLimits()
+	}
 	s.fileWrites, err = sandboxpolicy.NewFileWriteActivity(limits, s.Controller.FileWriteActivityBinding, options.Receivers)
 	if err != nil {
 		_ = s.backend.Close(ctx)
@@ -1269,6 +1276,13 @@ func (s *Service) Close(ctx context.Context) error {
 		s.mu.Unlock()
 		if stopExporter != nil {
 			stopExporter()
+		}
+		// The counter delivers its open hours when the exporters stop.
+		if s.fileWrites != nil {
+			select {
+			case <-s.fileWrites.Done():
+			case <-time.After(5 * time.Second):
+			}
 		}
 		s.exporterDone = true
 	}

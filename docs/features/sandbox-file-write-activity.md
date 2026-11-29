@@ -15,8 +15,9 @@ metadata:
     kubescape.io/file-write-activity: "true"
 ```
 
-- Only the value `"true"` switches it on. A policy with `mode: off` or a policy that does not
-  validate counts nothing.
+- Only the value `"true"` switches it on. A policy with `mode: off`, or a policy that does not
+  decode or validate, counts nothing. A policy that decodes but that reconcile later refuses
+  (for example a missing class) still counts.
 - The annotation changes no enforcement. An edit of only this annotation (same generation, same
   spec) is applied; other annotation edits are ignored as before.
 
@@ -33,6 +34,7 @@ A write is a successful open with `O_WRONLY`, `O_RDWR`, `O_CREAT` or `O_TRUNC`.
 Not counted:
 
 - Paths under `/proc`, `/sys` and `/dev`, `memfd:` files, relative paths and directories.
+- Paths longer than 512 bytes: they go to the overflow row.
 - Delete, rename, chmod, mkdir and link. The open tracer does not see them, and the file gadget
   reports only denies.
 
@@ -40,23 +42,31 @@ Not counted:
 
 Each hour (UTC, by event time) and each container gets rows of (operation, path, count):
 
-- A directory with more distinct files than `maxFilesPerDirectory` (20) folds to one `dir/**` row.
-  `FoldedFiles` is the number of distinct files seen before the fold.
+- A directory with more distinct files than `maxFilesPerDirectory` (20) for one operation folds to
+  one `dir/**` row of that operation. `FoldedFiles` is the number of distinct files seen before the
+  fold.
 - At `maxPathsPerContainerHour` (200) rows, a new path goes to one overflow row
   (operation and path `*`, `Overflow` true).
-- At `maxContainersPerHour` (500) containers, a new container is not counted (a stat).
+- At `maxContainersPerHour` (250) containers, the writes of a new container are not counted.
 
 The caps are in [CONFIGURATION.md](../CONFIGURATION.md#sandbox-policy-file-write-activity).
-Worst case memory is about 40 KB per container per hour, two hours at a time.
+A row holds at most a 512-byte path. Worst case at the defaults: 200 rows × ~600 bytes × 250
+containers × 2 live hours ≈ 60 MB. Typical (short paths, a few annotated containers): under 1 MB.
+
+Every delivery logs one `sandbox file write activity` line with the totals: rows, counted,
+overflow, containerCapDrops (writes of containers over the cap), late (writes of an hour already
+delivered) and receiverErrors. A cap value out of range is logged as a warning, and node-agent
+uses the defaults; it never stops enforcement.
 
 ## Delivery
 
 About one minute after an hour closes, node-agent calls `ReportFileWriteActivity(rows)` on each
 receiver registered under the file authorization event type that implements
 `sandboxpolicy.FileWriteActivityReceiver`. Receivers without it get nothing. At shutdown the open
-hours are delivered as partial rows; the receiver sums counts of the same key.
+hours are delivered as partial rows (node-agent waits up to 5 seconds for it); the receiver sums
+counts of the same key.
 
-With `sandboxPolicyDebugExport` the debug receiver logs each delivered hour (rows, containers and the rows
-as JSON).
+With `sandboxPolicyDebugExport` the debug receiver logs each delivered hour (rows, containers and up to 200
+rows as JSON).
 
 Counts of an open hour are lost when node-agent stops without a clean shutdown.

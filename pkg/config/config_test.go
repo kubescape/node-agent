@@ -52,7 +52,7 @@ func TestLoadConfig(t *testing.T) {
 					ProbeInterval: 500 * time.Millisecond, ProbeTimeout: 400 * time.Millisecond, HealthyFor: 10 * time.Second, CertificateMargin: 5 * time.Minute,
 				},
 				SandboxPolicyFileWriteActivity: SandboxPolicyFileWriteActivityConfig{
-					MaxPathsPerContainerHour: 200, MaxFilesPerDirectory: 20, MaxContainersPerHour: 500,
+					MaxPathsPerContainerHour: 200, MaxFilesPerDirectory: 20, MaxContainersPerHour: 250,
 				},
 				HostSBOMRescanInterval:         24 * time.Hour,
 				HostSbomOffloadEnabled:         true,

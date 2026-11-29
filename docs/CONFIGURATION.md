@@ -550,13 +550,14 @@ See [features/sandbox-http-gateway-redirect.md](features/sandbox-http-gateway-re
 Caps of the hourly file-write counts. Counting is on only for containers that a
 `SandboxPolicy` or `ClusterSandboxPolicy` with the annotation
 `kubescape.io/file-write-activity: "true"` selects. It needs `sandboxPolicyEnabled` and the
-open tracer (`applicationProfileServiceEnabled` or `runtimeDetectionEnabled`):
+open tracer (`applicationProfileServiceEnabled` or `runtimeDetectionEnabled`). A value out of
+range is logged and the defaults are used:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `sandboxPolicyFileWriteActivity::maxPathsPerContainerHour` | int | `200` | Most rows of one container in one hour (a folded directory is one row); more paths go to one overflow row. 1 to 10000 |
+| `sandboxPolicyFileWriteActivity::maxPathsPerContainerHour` | int | `200` | Most rows of one container in one hour (a folded directory is one row); more paths go to one overflow row. 1 to 2000 |
 | `sandboxPolicyFileWriteActivity::maxFilesPerDirectory` | int | `20` | Distinct files of one directory kept by name; one more folds the directory to `dir/**`. 1 to 1000 |
-| `sandboxPolicyFileWriteActivity::maxContainersPerHour` | int | `500` | Most containers counted in one hour on the node. 1 to 5000 |
+| `sandboxPolicyFileWriteActivity::maxContainersPerHour` | int | `250` | Most containers counted in one hour on the node. 1 to 1000 |
 
 See [features/sandbox-file-write-activity.md](features/sandbox-file-write-activity.md).
 
