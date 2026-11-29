@@ -747,6 +747,38 @@ func TestApplySharedNodeHealthKeepsDegradedUnknown(t *testing.T) {
 	}
 }
 
+// A binding refused before the node started (an oversize exec-only first
+// install) keeps the controller's Ready=False reason and message; without
+// one the node reports SharedNodeNotStarted.
+func TestApplySharedNodeHealthNotStartedKeepsRefusal(t *testing.T) {
+	now := metav1.Now()
+	refused := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: ExecPolicyTooLarge, Message: "exec binding refused: exec policy p needs 257 cells; largest shared policy object holds 256"}
+	for _, tc := range []struct {
+		name       string
+		existing   []metav1.Condition
+		reason     string
+		inMessages []string
+	}{
+		{"refused before start", []metav1.Condition{refused}, ExecPolicyTooLarge, []string{"257 cells", "shared node not started"}},
+		{"no controller reason", nil, "SharedNodeNotStarted", []string{"shared node not started"}},
+		{"controller ready", []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Enforcing"}}, "SharedNodeNotStarted", []string{"shared node not started"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := &api.NodeStatus{Conditions: tc.existing}
+			ApplySharedNodeHealth(status, SharedNodeHealth{}, 1, now)
+			ready := status.Conditions[0]
+			if ready.Type != "Ready" || ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason {
+				t.Fatalf("ready %+v, want reason %s", ready, tc.reason)
+			}
+			for _, m := range tc.inMessages {
+				if !strings.Contains(ready.Message, m) {
+					t.Fatalf("ready message %q lacks %q", ready.Message, m)
+				}
+			}
+		})
+	}
+}
+
 func TestSharedEngineHealthReadsNode(t *testing.T) {
 	node := &fakeSharedNode{ready: fullruntime.ErrSharedNativeUnavailable, counters: fullruntime.KernelEventCounters{Submitted: 2}}
 	e := newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) { return node, nil }, nil)

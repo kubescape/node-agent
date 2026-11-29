@@ -519,7 +519,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   ftrace off or livepatch. Any of these makes every policy's Ready False with
   reason `SharedNodeNotReady`. Ready may be nil with zero bindings, but the node
   starts on the first binding; before that Ready is False
-  (`SharedNodeNotStarted`). While a node start is still retrying a native
+  (`SharedNodeNotStarted`). A policy whose binding was refused before the node
+  started (for example `ExecPolicyTooLarge`) keeps that Ready=False reason. While a node start is still retrying a native
   attach capacity refusal (IG's bounded attach retry), Ready is False
   (`SharedNodeAttachCapacity`, with the refusal); each refusal is also logged,
   at most once per 10 s with the count suppressed since. It returns to the

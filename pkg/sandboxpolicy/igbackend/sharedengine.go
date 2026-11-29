@@ -1028,7 +1028,8 @@ func (e *SharedEngine) bindingFaults() error {
 // retrying a native attach capacity refusal is False
 // (SharedNodeAttachCapacity, with the refusal), a node whose start failed is
 // False (SharedNodeStartFailed, with the error), a node not started is False
-// (SharedNodeNotStarted)
+// (SharedNodeNotStarted, or the controller's Ready=False reason when it gave
+// one: a binding refused before the node started)
 // and a node whose Ready fails, or whose fail-closed witness is NotReady or
 // unknown, is False (SharedNodeNotReady). A qualification node is otherwise
 // False (QualificationOnly). A Ready product node never raises Ready: the
@@ -1064,6 +1065,14 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		ready.Reason, ready.Message = "SharedNodeStartFailed", h.StartErr.Error()
 	case !h.Started:
 		ready.Reason, ready.Message = "SharedNodeNotStarted", "shared node not started"
+		// The node starts on the first binding. A binding refused before
+		// that (ExecPolicyTooLarge, a compile error) keeps the controller's
+		// more specific Ready=False reason.
+		for _, c := range status.Conditions {
+			if c.Type == "Ready" && c.Status == metav1.ConditionFalse && c.Reason != "" {
+				ready.Reason, ready.Message = c.Reason, c.Message+"; shared node not started"
+			}
+		}
 	default:
 		if !h.Qualification && h.Ready != nil {
 			notReady = append(notReady, "node: "+h.Ready.Error())
