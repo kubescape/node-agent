@@ -644,7 +644,10 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   allowed. The default build has no fact counters.
 - Argv predicates are refused (D1). The AT_EXECVE_CHECK and RETIRING residuals
   (D3/D4) and the migration-out residual apply (see the IG README). One policy
-  per binding: multi-policy plans are refused (D3).
+  per binding: multi-policy plans are refused (D3). The agent refuses such a
+  plan (and an invalid program) before it binds, so the refused container
+  never takes one of the node's two exec route slots: IG keeps a removed
+  binding's slot until node teardown when it never published.
 - IG re-resolves the image name in the same read-only `tracers.tar`; the agent
   binds the manifest digest and IG binds the loaded object's sha256 to the
   pinned objects.
