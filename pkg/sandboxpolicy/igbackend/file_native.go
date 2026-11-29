@@ -29,6 +29,7 @@ func NewNativeFileEngine(rt runtime.Runtime, kube operators.DataOperator, store 
 	if err != nil {
 		return nil, err
 	}
+	engine.canary = newSectionCanary(sandboxpolicy.SectionFile, fileruntime.Programs)
 	return &nativeFileEngine{engine}, nil
 }
 
@@ -170,6 +171,7 @@ func (e *nativeFileEngine) Start(ctx context.Context, id string, config FileConf
 		[]operators.DataOperator{fileruntime.New(), events}, fileruntime.WithConfig(runtimeConfig)); err != nil {
 		return nil, enforcement.AsAttachCapacity(err, fileruntime.Programs)
 	}
+	e.proveHooks(instance)
 	return instance, nil
 }
 

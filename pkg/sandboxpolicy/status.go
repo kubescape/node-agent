@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -31,6 +34,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	// refused: a section of the policy is not loaded on this node.
 	// kernelRuntime: the kernel runtime check of a loaded section failed.
 	var refused, kernelRuntime error
+	// loaded: the policy's sections that are loaded on this node (their
+	// canaries report hooks not proven, Options.HooksUnproven).
+	var loaded []string
 	unconfirmed := false
 	podFaulted := false
 	var cleanup *cleanupError
@@ -118,6 +124,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			refused = err
 			failure = errors.Join(failure, err)
 		} else {
+			loaded = append(loaded, SectionPrivilege)
 			kernelRuntime = c.kernelRuntime(SectionPrivilege)
 		}
 	}
@@ -131,8 +138,11 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 				refused = err
 			}
 			failure = errors.Join(failure, err)
-		} else if err == nil && c.options.EnforcementUnavailable == nil && kernelRuntime == nil {
-			kernelRuntime = c.kernelRuntime(SectionNetwork)
+		} else if err == nil && c.options.EnforcementUnavailable == nil {
+			loaded = append(loaded, SectionNetwork)
+			if kernelRuntime == nil {
+				kernelRuntime = c.kernelRuntime(SectionNetwork)
+			}
 		}
 		if plan := c.networkPlans[p.identity.UID]; plan != nil {
 			network = &plan.Report
@@ -148,8 +158,11 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 				refused = err
 			}
 			failure = errors.Join(failure, err)
-		} else if err == nil && c.options.EnforcementUnavailable == nil && kernelRuntime == nil {
-			kernelRuntime = c.kernelRuntime(SectionFile)
+		} else if err == nil && c.options.EnforcementUnavailable == nil {
+			loaded = append(loaded, SectionFile)
+			if kernelRuntime == nil {
+				kernelRuntime = c.kernelRuntime(SectionFile)
+			}
 		}
 		if plan := c.filePlans[p.identity.UID]; plan != nil {
 			r := NetworkReport(plan.Report)
@@ -238,7 +251,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		if r, m, ok := unavailableReason(kernelRuntime); ok {
 			reason, message, stale = r, m+"; bindings are unprotected", true
 		}
-		status.Error, status.Truncated = boundedText(failure.Error(), api.MaxStatusErrorLength)
+		status.Error, status.Truncated = boundedText(stableErrorText(failure), api.MaxStatusErrorLength)
 	} else if r, m := notReady(network, file, p.identityStatus.NotReady); r != "" {
 		// The policy enforces, with degraded defaults (see Degraded).
 		ready, reason, message = metav1.ConditionFalse, r, m
@@ -260,23 +273,18 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		ready, reason = metav1.ConditionUnknown, "AdoptedLinkMissing"
 		message = "A pinned link of the previous node-agent run no longer runs its program: " + adoption.linkErr.Error()
 	}
-	// The runtime reporting rule (RateReport): NotReady above 0.1 % over
-	// 5 min, Unknown when a counter cannot be read (never a zero rate), on a
-	// policy that is otherwise Ready; and its own Degraded condition on any
-	// fail-closed refusal or unevaluated judgement in the last 60 s, or on
-	// denies with no verdict event (VerdictsSuppressed).
+	// A known rate breach wins over an unreadable witness. Keep other
+	// readiness reasons and report recent activity separately in Degraded.
 	var degraded *metav1.Condition
 	if rr, ok := c.backend.(RateReporter); ok && p.spec.Mode != api.ModeOff {
 		if rep, ok := rr.PolicyRates(p.identity.UID, now.Time); ok {
 			degraded = degradedCondition(rep)
-			if ready == metav1.ConditionTrue {
-				switch {
-				case rep.Unknown != nil:
-					ready, reason = metav1.ConditionUnknown, "WitnessUnknown"
-					message = "Enforcement counters cannot be read; protection is unknown: " + rep.Unknown.Error()
-				case rep.NotReady:
-					ready, reason, message = metav1.ConditionFalse, "FailClosedRate", "Fail-closed rate above the threshold: "+rep.Message
-				}
+			switch {
+			case rep.NotReady && (ready == metav1.ConditionTrue || reason == "WitnessUnknown"):
+				ready, reason, message = metav1.ConditionFalse, "FailClosedRate", "Fail-closed rate above the threshold: "+rep.Message
+			case rep.Unknown != nil && ready == metav1.ConditionTrue:
+				ready, reason = metav1.ConditionUnknown, "WitnessUnknown"
+				message = "Enforcement counters cannot be read; protection is unknown: " + rep.Unknown.Error()
 			}
 		}
 	}
@@ -292,6 +300,24 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			degraded.Message += "; " + note
 		default:
 			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: "SettleDeadlinePassed", Message: note + "; " + degraded.Message}
+		}
+	}
+	// Hooks the section canaries do not prove to run (Options.HooksUnproven):
+	// the ones no node can prove are named in the Ready message; the ones not
+	// proven on this node make the policy Degraded, not NotReady.
+	always, node, nodeReason := c.hooksUnproven(loaded)
+	if always != "" && ready == metav1.ConditionTrue {
+		message += "; hooks not proven to run (no harmless trigger on any node): " + always
+	}
+	if node != "" {
+		note := "Hooks not proven to run on this node: " + node
+		switch {
+		case degraded == nil || degraded.Status == metav1.ConditionFalse:
+			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: nodeReason, Message: note}
+		case degraded.Status == metav1.ConditionUnknown:
+			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: nodeReason, Message: note + "; " + degraded.Message}
+		default:
+			degraded.Message += "; " + note
 		}
 	}
 	status.Conditions = []metav1.Condition{{Type: "Ready", Status: ready, Reason: reason, Message: message, ObservedGeneration: p.identity.Generation, LastTransitionTime: now}}
@@ -384,6 +410,13 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		if cond, ok := runtimeHelperCondition(reporter, p.identity.UID); ok {
 			cond.ObservedGeneration, cond.LastTransitionTime = p.identity.Generation, now
 			status.Conditions = append(status.Conditions, cond)
+		}
+	}
+
+	if p.spec.HTTP != nil && p.err == nil && c.options.HTTPStatus != nil {
+		if http, truncated := c.options.HTTPStatus(p.identity.UID); http != nil {
+			status.HTTP = http
+			status.Truncated = status.Truncated || truncated
 		}
 	}
 
@@ -484,9 +517,96 @@ func BoundCondition(c *metav1.Condition) bool {
 	return reasonCut || messageCut
 }
 
+const (
+	// StatusHeartbeat is the longest time a report goes unwritten: an
+	// unchanged report is written again, with a new lastReported, once its
+	// stored lastReported is this old. Readers treat a report older than three
+	// heartbeats as stale.
+	StatusHeartbeat = 5 * time.Minute
+	// StatusCountCoalesce is the shortest time between two writes that change
+	// only numbers in condition messages (counts that move with traffic).
+	StatusCountCoalesce = time.Minute
+)
+
+// stableErrorText is err's text with the causes of its errors.Join trees in
+// sorted order. Reconcile joins binding errors in map order, so the plain text
+// of a lasting failure on two or more bindings would change from pass to pass
+// and defeat write-on-change. A wrapped error is kept whole.
+func stableErrorText(err error) string {
+	texts := joinedErrorTexts(err)
+	sort.Strings(texts)
+	return strings.Join(texts, "\n")
+}
+
+// joinErrorType is the type errors.Join returns.
+var joinErrorType = reflect.TypeOf(errors.Join(errors.New("")))
+
+// joinedErrorTexts flattens errors.Join trees into their causes' texts, each
+// rendered once into one shared slice, so a left-nested chain stays linear.
+// Any other error, a multi-%w fmt.Errorf included, is one text.
+func joinedErrorTexts(err error) []string {
+	var out []string
+	appendJoinedErrorTexts(&out, err)
+	return out
+}
+
+func appendJoinedErrorTexts(out *[]string, err error) {
+	if reflect.TypeOf(err) != joinErrorType {
+		*out = append(*out, err.Error())
+		return
+	}
+	for _, cause := range err.(interface{ Unwrap() []error }).Unwrap() {
+		if cause != nil {
+			appendJoinedErrorTexts(out, cause)
+		}
+	}
+}
+
+// messageDigits matches the numbers a count-only message change differs in.
+var messageDigits = regexp.MustCompile(`[0-9]+`)
+
+// identityMessageConditions carry installed generations and revisions, not
+// counts: their messages are compared exactly.
+var identityMessageConditions = map[string]bool{"ActiveRevision": true, "AdoptedLastGood": true}
+
+// statusWriteDue reports whether next must replace the stored status: on any
+// change other than lastReported and condition-message numbers, when the
+// stored report is a heartbeat old, when only message numbers changed and the
+// stored report is StatusCountCoalesce old, or when the stored lastReported is
+// missing or ahead of next (a clock step).
+func statusWriteDue(stored, next *api.NodeStatus) bool {
+	if stored == nil || stored.LastReported.IsZero() {
+		return true
+	}
+	elapsed := next.LastReported.Sub(stored.LastReported.Time)
+	if elapsed < 0 || elapsed >= StatusHeartbeat {
+		return true
+	}
+	a, b := stored.DeepCopy(), next.DeepCopy()
+	a.LastReported, b.LastReported = metav1.Time{}, metav1.Time{}
+	if equality.Semantic.DeepEqual(a, b) {
+		return false
+	}
+	for _, s := range []*api.NodeStatus{a, b} {
+		for i := range s.Conditions {
+			if !identityMessageConditions[s.Conditions[i].Type] {
+				s.Conditions[i].Message = messageDigits.ReplaceAllString(s.Conditions[i].Message, "0")
+			}
+		}
+	}
+	if equality.Semantic.DeepEqual(a, b) {
+		return elapsed >= StatusCountCoalesce
+	}
+	return true
+}
+
 // DynamicStatusWriter only creates the UID-scoped report and writes its status
-// subresource. It never edits policy parent aggregates. Conflicts are returned so
-// the controller's periodic reconciliation can retry without hiding write loss.
+// subresource. It never edits policy parent aggregates. It writes on change:
+// an unchanged report is not written again until StatusHeartbeat
+// (statusWriteDue), so an idle node does not bump resourceVersion on every
+// refresh. Conflicts are returned so the controller's periodic reconciliation
+// can retry without hiding write loss; a failed write leaves the stored report
+// behind, so the next refresh compares against it and writes again.
 type DynamicStatusWriter struct{ Client dynamic.Interface }
 
 func (w DynamicStatusWriter) WriteStatus(ctx context.Context, report *api.SandboxPolicyNodeStatus) error {
@@ -518,7 +638,8 @@ func (w DynamicStatusWriter) WriteStatus(ctx context.Context, report *api.Sandbo
 			status.Truncated = true
 		}
 	}
-	// Preserve transition timestamps for stable conditions across heartbeats.
+	// Preserve transition timestamps for stable conditions across heartbeats
+	// (also before the change comparison below).
 	if current.Status != nil {
 		for i := range status.Conditions {
 			for _, previous := range current.Status.Conditions {
@@ -527,6 +648,9 @@ func (w DynamicStatusWriter) WriteStatus(ctx context.Context, report *api.Sandbo
 				}
 			}
 		}
+	}
+	if !statusWriteDue(current.Status, status) {
+		return nil
 	}
 	raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(status)
 	if err != nil {

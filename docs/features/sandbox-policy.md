@@ -188,6 +188,56 @@ fails unless it is 1, so a Strict file slot is refused while ftrace is off. A
 kernel without `CONFIG_FUNCTION_TRACER` has no such file, so the attestation
 fails there (closed).
 
+Hook canary. An attached link is not a hook that runs (bpf missing from the
+boot `lsm=` list, ftrace off, a hook call the kernel never switches on). Right
+after each start of a privilege, network or file instance (in the background:
+the start does not wait), and then every 5 minutes while it runs, node-agent
+proves that the section's BPF LSM programs run: it uses the exec engine's
+attach canary (IG `fullruntime.RunAttachCanary`), which turns on BPF run
+statistics, runs a child, and requires the run count of each program to rise.
+The child is node-agent itself
+(`/proc/self/exe __sandbox-section-canary <hooks> <dir>`), which exits in
+`init` after one harmless call per hook (`igbackend/canary_child_linux.go`):
+AF_UNIX `connect` and `sendmsg`; file calls in a temporary directory that
+node-agent makes and removes; the root barrier's no-op mount probes; its own
+keyring, IDs and capabilities; an exec of a missing path. Only the run counts
+decide. One exception: a hook that did not run, and whose every call was
+refused with EPERM, EACCES or ENOSYS, or whose call could not get the file or
+io_uring ring it needs, may have been stopped before the hook by another layer
+in node-agent's container (seccomp, a missing capability, another LSM). It is
+reported as not proven, not as silent. ENOSPC counts only for `userns_create`
+(the user namespace quota comes first), and a fork's EAGAIN only for
+`task_alloc` and `ptrace_traceme`. `cred_alloc_blank`'s call gets EPERM after the
+hook on a working node, and seccomp or an LSM at the keyring lookup can return
+it before: its EPERM counts too, and a rising run count still proves it. For
+`uring_override_creds` the call's result is the no-op request's completion.
+
+Hooks not proven to run are in the status of the section's policies; Ready
+stays True, because the section enforces. Three privilege hooks have no
+harmless trigger on any node (`kernel_read_file`, `kernel_load_data`,
+`kernel_module_request`): the Ready message names them. A hook not proven on
+this node (a refused call, or `uring_override_creds` and `userns_create` on a
+node where io_uring or user namespaces are off) makes the policy `Degraded`,
+reason `<Section>HooksUnproven` (for example `PrivilegeHooksUnproven`), with
+each hook and why. node-agent logs them at every canary run. From the start of a
+section instance until its first canary result, its policies are not Ready
+(`<Section>CanaryUnavailable`, "has not run yet"). The result is read at every
+status write, after the ftrace and livepatch check:
+
+- a hook that did not run: `<Section>HooksSilent` (for example
+  `PrivilegeHooksSilent`), latched until node-agent restarts;
+- a canary that could not run (run statistics, the child, its temporary
+  directory, a missing link): `<Section>CanaryUnavailable`, retried after 30
+  seconds, then 60, and latched after 3 failures in a row.
+
+Both report like `FtraceDisabled`: `tier: none`, `Ready=False`, `stale: true`
+and no applied generation. Like ftrace, it is detected, not guarded: the
+instance stays loaded. Cost: one child process per section every 5 minutes;
+while the canary runs (under a second), every BPF program on the node also
+counts its run time. Each instance start waits for its first canary: under a
+second on the AL2023 kernels, at most 5 seconds (the budget) when a hook is
+silent or its call is refused.
+
 Runtime reporting rule. The slot sections count, per slot, the judged checks
 and forks (attempts), the fail-closed refusals and faults of Strict bindings,
 and the judgements Audit bindings lost; arming sections add node faults (a
@@ -211,9 +261,9 @@ section on the node shows it. With a stronger reason the note is added to its
 message. When a verdict counter cannot be read (or the counters were created
 again), the loss cannot be counted: `Degraded` is `Unknown`
 (`VerdictLossUnknown`) until a full 60 s of readable samples follows, never a
-zero loss. On a node with the shared exec engine, its status writer keeps only a
-`True` `Degraded` condition of the sections, so an `Unknown` one does not show
-there yet. The `node_agent.sandbox_policy.section_kernel.events.total` metric (`rate_limited`,
+zero loss. On a node with the shared exec engine, its status writer keeps an
+`Unknown` `Degraded` condition of the sections; a degraded shared node makes it
+`True` and the `Unknown` reason moves to the message. The `node_agent.sandbox_policy.section_kernel.events.total` metric (`rate_limited`,
 `dropped`) has the same counts. A Strict slot fault also keeps the binding
 `ProtectionUnconfirmed` until a heal arms its tasks again; a reload alone does
 not clear it. A policy edit (a new policy combination) starts a new window, so
@@ -337,7 +387,9 @@ On every admitted kernel, at start and while it runs:
   are then unavailable, the node reports them Degraded and `fromImage`
   policies are refused, while path rules keep enforcing. A failure is never
   cached, and no kernel has a pinned fallback;
-- the startup canary proves every attached program runs;
+- the exec engine's startup canary proves every attached program of the
+  product object runs (the privilege, network and file sections have their own
+  canary, with the hooks it does not prove: see "Hook canary");
 - the live witness latches NotReady when an exec or fork reaches its
   tracepoint without its LSM hook's mark, or when ftrace goes off.
 
@@ -561,12 +613,17 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   even with FIM enabled: it does not continue in FIM-only mode without
   enforcement while the previous agent's last report stands. The restart gap
   has not been measured. A graceful stop is reported by `AgentStopping`; a crash restart was not exercised. A crash or SIGKILL cannot write anything, so the last report
-  (possibly Ready True) stays. The agent reports nominally every 5 s, but a
-  pass that starts the node (up to `FullStartupTimeout`, 2 min) or waits on
-  native operations (`FullOperationTimeout`, 5 s each) delays the next
-  report: consumers should treat a report whose `lastReported` is older than
-  30 s as NotReady. A first node start can exceed even that, so the policy is
-  then shown NotReady or stale until the start completes. The restarted agent
+  (possibly Ready True) stays. The agent writes a report when its content
+  changes (within one refresh, about 5 s; within one minute when only the
+  counts in a condition message change) and otherwise refreshes
+  `lastReported` as a heartbeat every 5 minutes (`StatusHeartbeat`):
+  consumers should treat a report whose `lastReported` is older than three
+  heartbeats (15 min) as NotReady. So after a crash a report can show the last
+  Ready True for up to 15 min; a graceful stop is reported at once
+  (`AgentStopping`). A pass that starts the node (up to `FullStartupTimeout`,
+  2 min) delays the first report. Until the restarted agent writes its first
+  report, the previous report stays visible: Ready True while its
+  `lastReported` is at most 15 min old, and NotReady after that. The restarted agent
   reports Ready True only after its bindings are protected again (node Ready
   and each binding confirmed).
 - **Unproven:** SELinux enforcing; lockdown modes other than none; other BPF
@@ -621,7 +678,21 @@ Each refresh reads an authoritative all-resource snapshot. This prevents an old
 queued update from resurrecting a deleted/recreated policy. Container discovery
 is subscribed before the initial runtime snapshot. A five-second recovery pass
 also refreshes pod/namespace labels and referenced profiles, repairs watch gaps,
-retries cleanup and reports status heartbeats.
+retries cleanup and rebuilds every status report.
+
+**Status writes.** A rebuilt report is written only when it differs from the
+stored one, ignoring `lastReported`; an unchanged report is written again only
+when its stored `lastReported` is 5 minutes old (the heartbeat). A change of a
+condition's status or reason, a generation, `stale`, `tier`, `error` or any
+other field is written in the same refresh. A change of only the numbers in a
+condition message (counts that move with traffic, such as denies without a
+verdict in the last minute) is written at most once a minute; the
+`ActiveRevision` and `AdoptedLastGood` messages name generations, so any change
+in them is written at once. The causes in
+`error` are sorted, so a lasting failure of several bindings reads the same on
+every refresh. So an idle node
+changes a report's `resourceVersion` at most once per 5 minutes, which keeps
+the load low for etcd and for a synchronizer that copies the reports.
 
 Failed configuration lists keep a persistent NotReady barrier until a complete
 relist succeeds. They do not authorize new bindings or removal of retained
@@ -738,8 +809,12 @@ A short rule list can still fill the object through paths or other predicates.
 For policies near either limit, test the new agent on a staging node with
 matching workloads, classes and profiles before rolling it out. Inspect
 `kubectl get sandboxpolicynodestatuses -A -o yaml` for the desired generation
-and its Ready condition. The agent reports the required and available cells
-if the compiled object is too large. Reduce redundant rules or predicates
+and its Ready condition. If the compiled object is too large, the exec policy is
+not installed and the error gives the required and available cells. A previous
+exec revision of the container, if any, stays enforced. The refresh retries the
+policy, but it cannot bind until the policy is reduced. A policy
+with only exec rules reports Ready=False with reason `ExecPolicyTooLarge`; a
+policy whose other sections still install reports `ProtectionUnconfirmed`. Reduce redundant rules or predicates
 and verify the revised policy in staging. An existing API object can survive
 the upgrade even when a new binding cannot install its exec policy.
 
@@ -1101,6 +1176,10 @@ implements an observation interface: a denied connect is not a connection.
   verdict to the next revision. A rule names its policy. A section default
   names one only when the slot has one policy. The kernel keeps only the
   deciding rule, so `MatchesComplete` is false when the slot has more policies.
+- Each policy in the set carries the revision that a container bind of that
+  slot compiled. Pod plans and prepared plans have no revision, so they never
+  replace a known one in the slot table; a slot that no container has bound
+  yet reports an empty revision.
 - Origins: presence comes from the gadget's origin id, so an explicit `""`
   stays `[""]` and no origin is `[]`. A default verdict carries the default
   origins of every policy that agrees with the merged default (per slot, and

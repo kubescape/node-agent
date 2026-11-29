@@ -249,6 +249,25 @@ var errNoFreeSlot = errors.New("no free policy slot")
 // faults (see NodeInstance.SlotHealth).
 var ErrNodeFaultsOnly = errors.New("node tracking faults")
 
+// onlyHealthCause reports whether every leaf of a wrapped or joined health
+// error is the given sentinel.
+func onlyHealthCause(err, cause error) bool {
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := wrapped.Unwrap()
+		for _, inner := range causes {
+			if !onlyHealthCause(inner, cause) {
+				return false
+			}
+		}
+		return len(causes) > 0
+	case interface{ Unwrap() error }:
+		return onlyHealthCause(wrapped.Unwrap(), cause)
+	default:
+		return err == cause
+	}
+}
+
 // nodeOwner owns ONE gadget instance per node for one section.
 //
 // A slot is one combination of the section's policies; containers with the
@@ -395,6 +414,10 @@ func (b *nodeOwner[C]) Replace(ctx context.Context, binding sandboxpolicy.Bindin
 	reload := false
 	if slot, ok := b.slots[combination]; ok && current != nil && current.revision == plan.Revision && current.combination == combination &&
 		!current.pendingUnbind && !current.bindFailed && b.instance.Ready() == nil && current.check() == nil {
+		if onlyHealthCause(health, sandboxpolicy.ErrWitnessUnknown) {
+			// Healing cannot recover a witness counter read.
+			return result, health
+		}
 		if !b.section.arming {
 			// A slot fault without arming (a task outside a Strict
 			// exact scope): it stays until its cause ends.
@@ -405,7 +428,7 @@ func (b *nodeOwner[C]) Replace(ctx context.Context, binding sandboxpolicy.Bindin
 		// workload on the node and may persist, so they heal at most every
 		// nodeHealRetry.
 		retry := healRetry
-		if errors.Is(health, ErrNodeFaultsOnly) {
+		if onlyHealthCause(health, ErrNodeFaultsOnly) {
 			retry = nodeHealRetry
 		}
 		if time.Since(b.lastHeal) < retry {
@@ -520,6 +543,8 @@ func (b *nodeOwner[C]) Replace(ctx context.Context, binding sandboxpolicy.Bindin
 	if err != nil {
 		return fail(err)
 	}
+	// A kept slot carries its old verdict table: record this bind's pair.
+	b.refresh(combination, policies)
 	if current == nil {
 		b.stats.Replaced++
 		b.logBind(binding, "replaced")
@@ -531,11 +556,18 @@ func (b *nodeOwner[C]) Replace(ctx context.Context, binding sandboxpolicy.Bindin
 // combination whose content is unchanged. The running instance keeps its slot,
 // so without this its verdicts would name the generation it started with. It
 // runs under mu.
+//
+// A pod plan or a prepared plan has no policy revision: the controller
+// compiles the revision per container. Such a policy never replaces a known
+// (identity, revision) pair of the same policy, or the slot's verdicts would
+// name no revision until the next container edit. The container bind that
+// follows a policy edit brings the new pair.
 func (b *nodeOwner[C]) refresh(combination string, policies []sandboxpolicy.CompiledPolicy) {
 	slot, ok := b.slots[combination]
 	if !ok {
 		return
 	}
+	policies = keepRevisions(b.combinations[combination], policies)
 	changed := len(b.combinations[combination]) != len(policies)
 	for i := range policies {
 		changed = changed || b.combinations[combination][i].Revision != policies[i].Revision
@@ -551,6 +583,25 @@ func (b *nodeOwner[C]) refresh(combination string, policies []sandboxpolicy.Comp
 	if table, ok := b.tables[b.content[combination]]; ok && int(slot) < len(table) {
 		table[slot] = append([]sandboxpolicy.CompiledPolicy(nil), policies...)
 	}
+}
+
+// keepRevisions returns a copy of policies where a policy with no revision
+// takes the known (identity, revision) pair of the same policy, when there is
+// one.
+func keepRevisions(known, policies []sandboxpolicy.CompiledPolicy) []sandboxpolicy.CompiledPolicy {
+	byUID := map[types.UID]sandboxpolicy.CompiledPolicy{}
+	for _, p := range known {
+		if p.Revision != "" {
+			byUID[p.Identity.UID] = p
+		}
+	}
+	out := append([]sandboxpolicy.CompiledPolicy(nil), policies...)
+	for i, p := range out {
+		if k, ok := byUID[p.Identity.UID]; ok && p.Revision == "" {
+			out[i] = k
+		}
+	}
+	return out
 }
 
 func (b *nodeOwner[C]) Withdraw(ctx context.Context, binding sandboxpolicy.Binding) (sandboxpolicy.WithdrawResult, error) {
@@ -1430,6 +1481,13 @@ func (b *nodeOwner[C]) wanted(prepared, extra map[string][]sandboxpolicy.Compile
 	for _, p := range pods {
 		if _, ok := wanted[p.combination]; !ok {
 			wanted[p.combination] = b.combinations[p.combination]
+		}
+	}
+	// A prepared plan has no revision: it must not erase the revision a
+	// bound container recorded (see refresh).
+	for c, p := range wanted {
+		if known, ok := b.combinations[c]; ok {
+			wanted[c] = keepRevisions(known, p)
 		}
 	}
 	return wanted
