@@ -190,6 +190,10 @@ type Config struct {
 	// SandboxPolicyGateway holds the keys of the gateway redirect for the
 	// http section of sandbox policies.
 	SandboxPolicyGateway SandboxPolicyGatewayConfig `mapstructure:",squash"`
+	// SandboxPolicyFileWriteActivity bounds the file-write activity counts of
+	// workloads whose policy has the kubescape.io/file-write-activity
+	// annotation.
+	SandboxPolicyFileWriteActivity SandboxPolicyFileWriteActivityConfig `mapstructure:"sandboxPolicyFileWriteActivity"`
 
 	// namespaceFilter is shared by Config copies; published snapshots are immutable.
 	namespaceFilter *atomic.Pointer[NamespaceFilter]
@@ -239,6 +243,14 @@ type SandboxPolicyEngineConfig struct {
 	// map. It is still decoded for older configurations, but the default
 	// build ignores it (the product image is compiled in) and reports it.
 	SharedImages map[string]SandboxSharedImage `mapstructure:"sandboxPolicySharedImages"`
+}
+
+// SandboxPolicyFileWriteActivityConfig holds the caps of the hourly
+// file-write activity counts (see sandboxpolicy.FileWriteActivityLimits).
+type SandboxPolicyFileWriteActivityConfig struct {
+	MaxPathsPerContainerHour int `mapstructure:"maxPathsPerContainerHour"`
+	MaxFilesPerDirectory     int `mapstructure:"maxFilesPerDirectory"`
+	MaxContainersPerHour     int `mapstructure:"maxContainersPerHour"`
 }
 
 // SandboxPolicyGatewayConfig holds the keys of the gateway redirect: the
@@ -344,6 +356,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	// Ignored legacy keys, still parsed so older configurations load.
 	viper.SetDefault("sandboxPolicyControlRoot", "")
 	viper.SetDefault("sandboxPolicyMaxOwners", SandboxPolicyMaxOwnersDefault)
+	viper.SetDefault("sandboxPolicyFileWriteActivity::maxPathsPerContainerHour", 200)
+	viper.SetDefault("sandboxPolicyFileWriteActivity::maxFilesPerDirectory", 20)
+	viper.SetDefault("sandboxPolicyFileWriteActivity::maxContainersPerHour", 500)
 	viper.SetDefault("fullPathTracingEnabled", true)
 	viper.SetDefault("initialDelay", 2*time.Minute)
 	viper.SetDefault("nodeProfileInterval", 10*time.Minute)
