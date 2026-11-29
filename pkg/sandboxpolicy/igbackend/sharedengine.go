@@ -425,6 +425,9 @@ func (e *SharedEngine) Start(ctx context.Context, id string, config FullStartCon
 	if id == "" || config.Program == nil || config.Acquire == nil || config.Binding.CgroupID == 0 || config.Binding.PID == 0 || config.Binding.ContainerName == "" {
 		return nil, fmt.Errorf("shared binding requires an instance ID, program, lease, cgroup, init PID and container name")
 	}
+	if _, _, err := sharedPublishInput(config.Binding, config.Plan, config.Program); err != nil {
+		return nil, err // refused before Bind: no route slot is reserved; the caller still owns its lease
+	}
 	node, err := e.ensureNode(ctx)
 	if err != nil {
 		return nil, err // Acquire never ran: the caller still owns its lease.
@@ -458,6 +461,30 @@ func (e *SharedEngine) Start(ctx context.Context, id string, config FullStartCon
 	// A session returned with an error failed its cleanup: the caller must
 	// retain this instance and retry Stop.
 	return i, err
+}
+
+// sharedPublishInput runs the publication checks that need no binding
+// session: a valid kernel program, and a plan the shared engine can bind
+// (exactly one policy, D3). Start runs them before Bind, so a plan that would
+// be refused at Activate never reserves one of the node's route slots: IG
+// keeps a removed, never-published binding's slot until node teardown.
+func sharedPublishInput(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, program *fullpolicy.KernelProgram) (fullruntime.SharedBindingPolicy, fullpolicy.KernelHeader, error) {
+	if err := fullpolicy.ValidateKernelProgram(program); err != nil {
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	header, err := fullpolicy.Decode[fullpolicy.KernelHeader](program.Entries[0])
+	if err != nil {
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	policies, err := fullPolicies(binding, plan)
+	if err != nil {
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	source, err := fullruntime.SharedSinglePolicy(policies) // D3: multi-policy refused
+	if err != nil {
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	return fullruntime.SharedBindingPolicy{Source: source, Container: binding.ContainerName}, header, nil
 }
 
 func errNilSession(err error) error {
@@ -752,22 +779,10 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	if i.removed {
 		return fullruntime.PublicationResult{}, fmt.Errorf("shared binding removed")
 	}
-	if err := fullpolicy.ValidateKernelProgram(program); err != nil {
-		return fullruntime.PublicationResult{}, err
-	}
-	header, err := fullpolicy.Decode[fullpolicy.KernelHeader](program.Entries[0])
+	input, header, err := sharedPublishInput(i.binding, plan, program)
 	if err != nil {
 		return fullruntime.PublicationResult{}, err
 	}
-	policies, err := fullPolicies(i.binding, plan)
-	if err != nil {
-		return fullruntime.PublicationResult{}, err
-	}
-	source, err := fullruntime.SharedSinglePolicy(policies) // D3: multi-policy refused
-	if err != nil {
-		return fullruntime.PublicationResult{}, err
-	}
-	input := fullruntime.SharedBindingPolicy{Source: source, Container: i.binding.ContainerName}
 	for attempt := 0; attempt < SharedPublishAttempts; attempt++ {
 		compiled, err := i.session.Compile(input)
 		if err != nil {

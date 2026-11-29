@@ -532,10 +532,10 @@ func TestSharedEngineRefusesMultiPolicyPlans(t *testing.T) {
 	if !errors.Is(err, fullruntime.ErrSharedMultiPolicyUnsupported) {
 		t.Fatalf("multi-policy plan: %v", err)
 	}
-	s := f.node.sessions[0]
-	// Nothing compiled or published; the failed activation retired the binding.
-	if s.compiles != 0 || s.route != 9 || len(s.removedAt) != 1 || s.removedAt[0] != 9 || len(f.backend.records) != 0 {
-		t.Fatalf("compiles %d route %d removed %v records %d", s.compiles, s.route, s.removedAt, len(f.backend.records))
+	// Refused before Bind: no binding (so no route slot) was taken, and the
+	// untransferred lease is closed by the backend.
+	if len(f.node.sessions) != 0 || len(f.backend.records) != 0 || f.source.lease.closed != 1 {
+		t.Fatalf("multi-policy plan bound %d sessions, records %d, lease closed %d", len(f.node.sessions), len(f.backend.records), f.source.lease.closed)
 	}
 }
 
