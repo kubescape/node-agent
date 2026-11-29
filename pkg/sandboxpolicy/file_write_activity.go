@@ -84,7 +84,8 @@ func (l FileWriteActivityLimits) Validate() error {
 type FileWriteActivityRow struct {
 	// BucketStart is the start of the hour, UTC.
 	BucketStart time.Time
-	// Binding is the container's identity (without labels).
+	// Binding is the container's identity with its pod labels (no namespace
+	// labels). Receivers must not change the labels map.
 	Binding Binding
 	// Operation is "write" or "create"; "*" on the overflow row.
 	Operation string
@@ -254,7 +255,7 @@ func (a *FileWriteActivity) add(at time.Time, binding Binding, operation, p stri
 			a.containerCapDrops.Add(1)
 			return
 		}
-		binding.PodLabels, binding.NamespaceLabels = nil, nil
+		binding.NamespaceLabels = nil
 		c = &containerWrites{binding: binding, dirs: make(map[dirKey]*dirWrites)}
 		bucket.containers[binding.ContainerID] = c
 	}

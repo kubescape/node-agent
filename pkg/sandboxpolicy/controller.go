@@ -1568,7 +1568,9 @@ func (c *Controller) publishFileWriteActivity() {
 		for _, b := range c.bindings {
 			for _, p := range policies {
 				if p.matches(b) {
-					b.PodLabels, b.NamespaceLabels = nil, nil
+					// Pod labels stay: the exporter's enrollment gate reads them
+					// after the hour, when the pod may be gone.
+					b.NamespaceLabels = nil
 					selected[b.ContainerID] = b
 					break
 				}

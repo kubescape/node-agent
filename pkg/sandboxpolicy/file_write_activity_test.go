@@ -94,7 +94,7 @@ func TestFileWriteActivityCountsSelectedWrites(t *testing.T) {
 	assert.Equal(t, 2, a.Flush(false))
 	require.Len(t, sink.batches, 1)
 	rows := sink.batches[0]
-	want := Binding{ContainerID: "c1", PodName: "p", Namespace: "ns", ContainerName: "app"}
+	want := Binding{ContainerID: "c1", PodName: "p", Namespace: "ns", ContainerName: "app", PodLabels: map[string]string{"a": "b"}}
 	assert.Equal(t, []FileWriteActivityRow{
 		{BucketStart: activityHour, Binding: want, Operation: FileWriteOperationCreate, Path: "/app/new", Count: 1},
 		{BucketStart: activityHour, Binding: want, Operation: FileWriteOperationWrite, Path: "/app/out.log", Count: 2},
