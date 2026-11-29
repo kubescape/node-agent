@@ -273,6 +273,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	}
 	var privilege sandboxpolicy.Backend
 	var privilegeUnavailable error
+	var refusal *sandboxpolicy.EnforcementUnavailableError
 	// canaries: each loaded section's engine, for its hook canary (status).
 	canaries := map[string]igbackend.CanaryReporter{}
 	lsmUnavailable := igbackend.CheckNodeBPFLSM(host.HostRoot)
@@ -295,7 +296,9 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 				privilege = p
 			}
 		}
-		if err != nil {
+		if errors.As(err, &refusal) {
+			privilegeUnavailable = refusal
+		} else if err != nil {
 			_ = full.Close(ctx)
 			_ = s.closeRuntime()
 			return nil, err
@@ -316,7 +319,9 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 				canaries[sandboxpolicy.SectionNetwork] = igbackend.EngineCanary(sandboxpolicy.SectionNetwork, networkEngine)
 				network, err = igbackend.NewNetwork(networkEngine, igbackend.LinuxValidator{ProcRoot: host.HostProcFs, CgroupRoot: filepath.Join(host.HostRoot, "sys/fs/cgroup")}, options.NodeName)
 			}
-			if err != nil {
+			if errors.As(err, &refusal) {
+				networkUnavailable = refusal
+			} else if err != nil {
 				_ = full.Close(ctx)
 				if privilege != nil {
 					_ = privilege.(serviceBackend).Close(ctx)
@@ -344,7 +349,9 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 			canaries[sandboxpolicy.SectionFile] = igbackend.EngineCanary(sandboxpolicy.SectionFile, fileEngine)
 			file, err = igbackend.NewFile(fileEngine, igbackend.LinuxValidator{ProcRoot: host.HostProcFs, CgroupRoot: filepath.Join(host.HostRoot, "sys/fs/cgroup")}, options.NodeName)
 		}
-		if err != nil {
+		if errors.As(err, &refusal) {
+			fileUnavailable = refusal
+		} else if err != nil {
 			_ = full.Close(ctx)
 			for _, b := range []sandboxpolicy.Backend{privilege, network} {
 				if b != nil {
