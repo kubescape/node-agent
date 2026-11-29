@@ -56,4 +56,7 @@ receiver registered under the file authorization event type that implements
 `sandboxpolicy.FileWriteActivityReceiver`. Receivers without it get nothing. At shutdown the open
 hours are delivered as partial rows; the receiver sums counts of the same key.
 
+With `sandboxPolicyDebugExport` the debug receiver logs each delivered hour (rows, containers and the rows
+as JSON).
+
 Counts of an open hour are lost when node-agent stops without a clean shutdown.

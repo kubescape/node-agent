@@ -28,6 +28,21 @@ func (DebugReceiver) ReportEvent(eventType utils.EventType, event utils.K8sEvent
 	logger.L().Info("sandbox authorization export", helpers.String("type", string(eventType)), helpers.String("event", line))
 }
 
+// ReportFileWriteActivity logs one line per delivered hour: how many rows
+// and containers, and the rows as JSON.
+func (DebugReceiver) ReportFileWriteActivity(rows []FileWriteActivityRow) {
+	containers := map[string]bool{}
+	for _, r := range rows {
+		containers[r.Binding.ContainerID] = true
+	}
+	line, err := json.Marshal(rows)
+	if err != nil {
+		logger.L().Warning("sandbox file write activity export", helpers.Error(err))
+		return
+	}
+	logger.L().Info("sandbox file write activity export", helpers.Int("rows", len(rows)), helpers.Int("containers", len(containers)), helpers.String("rows_json", string(line)))
+}
+
 // debugLine is the event's decision, binding and target as JSON.
 func debugLine(event utils.K8sEvent) (string, error) {
 	var payload any = event

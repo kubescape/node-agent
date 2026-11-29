@@ -205,3 +205,10 @@ func TestFileWriteActivityRegisterAndLimits(t *testing.T) {
 	_, err = NewFileWriteActivity(DefaultFileWriteActivityLimits(), nil, nil)
 	assert.Error(t, err)
 }
+
+// The debug receiver (sandboxPolicyDebugExport) logs the hourly rows.
+var _ FileWriteActivityReceiver = DebugReceiver{}
+
+func TestDebugReceiverLogsFileWriteActivity(t *testing.T) {
+	DebugReceiver{}.ReportFileWriteActivity([]FileWriteActivityRow{{BucketStart: activityHour, Binding: Binding{ContainerID: "c1"}, Operation: FileWriteOperationWrite, Path: "/x", Count: 1}})
+}
