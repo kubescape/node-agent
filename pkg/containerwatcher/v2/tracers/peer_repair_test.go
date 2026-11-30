@@ -627,6 +627,3 @@ func TestPeerRepair_StaleFullyPopulatedPodEndpointClearedWhenAmbiguous(t *testin
 	require.NoError(t, err)
 	require.Empty(t, labels, "stale pod labels must be cleared")
 }
-
-
-

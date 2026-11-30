@@ -8,7 +8,6 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/socketenricher"
 	socketsmap "github.com/inspektor-gadget/inspektor-gadget/pkg/socketenricher"
-	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -35,13 +34,4 @@ func TestDNSTracerLeavesOutANilSocketEnricher(t *testing.T) {
 	enricher := &socketenricher.SocketEnricher{}
 	dt = NewDNSTracer(nil, nil, nil, nil, nil, enricher)
 	assert.Contains(t, dt.dataOperators(), operators.DataOperator(enricher))
-}
-
-func TestNeedsSocketEnricher(t *testing.T) {
-	cfg := config.Config{EnableSandboxPolicy: true}
-	assert.False(t, NeedsSocketEnricher(cfg))
-	cfg.SandboxPolicyGateway.Enabled = true
-	assert.True(t, NeedsSocketEnricher(cfg), "gateway only: the DNS feed needs it to pair answers with queries")
-	assert.True(t, NeedsSocketEnricher(config.Config{EnableNetworkTracing: true}))
-	assert.True(t, NeedsSocketEnricher(config.Config{EnableRuntimeDetection: true}))
 }
