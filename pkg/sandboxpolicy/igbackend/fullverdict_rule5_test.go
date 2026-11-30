@@ -84,44 +84,51 @@ func TestFullVerdictRule5Cases(t *testing.T) {
 		deny, mode uint32
 		reason     string
 		policy     string
+		rule       string // checked when set
 	}{
 		{"foreign allow beats default", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("flag", "deny", "", "/bin/tool")),
 			rule5Policy("uid-c", api.ModeAudit, "", nil, rule5Rule("grant", "allow", "", "/bin/tool")),
-		}, [][2]string{{"uid-b", "flag"}, {"uid-c", "grant"}}, 1, 1, "matching_rule", "uid-b"},
+		}, [][2]string{{"uid-b", "flag"}, {"uid-c", "grant"}}, 1, 1, "matching_rule", "uid-b", ""},
 		{"own default replaced", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil, rule5Rule("flag", "deny", "audit", "/bin/tool")),
 			rule5Policy("uid-b", api.ModeAudit, api.ActionDeny, nil),
-		}, [][2]string{{"uid-a", "flag"}}, 1, 1, "matching_rule", "uid-a"},
+		}, [][2]string{{"uid-a", "flag"}}, 1, 1, "matching_rule", "uid-a", ""},
 		{"foreign allow default", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeEnforce, api.ActionAllow, nil),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("flag", "deny", "", "/bin/tool")),
-		}, [][2]string{{"uid-b", "flag"}}, 1, 1, "matching_rule", "uid-b"},
+		}, [][2]string{{"uid-b", "flag"}}, 1, 1, "matching_rule", "uid-b", ""},
 		{"foreign no default", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeEnforce, "", nil),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("flag", "deny", "", "/bin/tool")),
-		}, [][2]string{{"uid-b", "flag"}}, 1, 1, "matching_rule", "uid-b"},
+		}, [][2]string{{"uid-b", "flag"}}, 1, 1, "matching_rule", "uid-b", ""},
 		{"enforced deny with foreign audit default", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeEnforce, "", nil, rule5Rule("block", "deny", "", "/bin/tool")),
 			rule5Policy("uid-b", api.ModeAudit, api.ActionDeny, nil),
-		}, [][2]string{{"uid-a", "block"}}, 1, 2, "matching_rule", "uid-a"},
+		}, [][2]string{{"uid-a", "block"}}, 1, 2, "matching_rule", "uid-a", ""},
+		// Pins the rule 5 guard (only audit denies matched): an enforced deny
+		// rule decides on its own, never a foreign enforced default.
+		{"enforced deny rule with foreign enforced default", []sandboxpolicy.CompiledPolicy{
+			rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil),
+			rule5Policy("uid-b", api.ModeEnforce, "", nil, rule5Rule("block", "deny", "", "/bin/tool")),
+		}, [][2]string{{"uid-b", "block"}}, 1, 2, "matching_rule", "uid-b", "block"},
 		{"two enforced foreign defaults", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, testOrigin("a/default")),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("flag", "deny", "", "/bin/tool")),
 			rule5Policy("uid-c", api.ModeEnforce, api.ActionDeny, testOrigin("c/default")),
-		}, [][2]string{{"uid-b", "flag"}}, 1, 2, "section_default", ""},
+		}, [][2]string{{"uid-b", "flag"}}, 1, 2, "section_default", "", ""},
 		{"highest policy default kept", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeAudit, "", nil, rule5Rule("flag", "deny", "", "/bin/tool")),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("flag", "deny", "", "/bin/tool")),
 			rule5Policy("uid-c", api.ModeEnforce, api.ActionDeny, nil),
-		}, [][2]string{{"uid-a", "flag"}, {"uid-b", "flag"}}, 1, 2, "section_default", "uid-c"},
+		}, [][2]string{{"uid-a", "flag"}, {"uid-b", "flag"}}, 1, 2, "section_default", "uid-c", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := verdictDecoder(t, sandboxpolicy.Plan{Revision: "combined", Policies: tc.policies})
 			r := RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Deny: tc.deny, Mode: tc.mode, Path: "/bin/tool", PathResult: 10}, MatchedRules: rule5Bits(t, d, tc.matched...)}
 			v, err := d.Decode(r)
-			if err != nil || v.Reason != tc.reason || string(v.Policy.UID) != tc.policy {
+			if err != nil || v.Reason != tc.reason || string(v.Policy.UID) != tc.policy || (tc.rule != "" && v.Rule != tc.rule) {
 				t.Fatalf("%+v %v", v, err)
 			}
 			r.Mode = 3 - tc.mode

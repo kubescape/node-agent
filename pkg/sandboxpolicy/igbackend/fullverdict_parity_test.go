@@ -62,10 +62,15 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 				t.Fatal(err)
 			}
 			var bits [4]uint64
+			ruleMatched, enforcedDefault := false, false
 			for _, m := range dec.Matches {
 				if m.Rule == "" {
-					continue // a default, not a rule bit
+					// An applied default, not a rule bit. Under rule 5 an
+					// enforced foreign default decides the outcome.
+					enforcedDefault = enforcedDefault || (m.Action == fullpolicy.Deny && m.Mode == fullpolicy.Enforce)
+					continue
 				}
+				ruleMatched = true
 				for i, r := range d.rules {
 					if string(r.Policy.UID) == m.PolicyID && r.Name == m.Rule {
 						bits[i/64] |= 1 << uint(i%64)
@@ -86,6 +91,17 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 			}
 			if (v.Verdict == api.ActionDeny) != (deny == 1) || (v.Mode == api.RuleEnforce) != (mode == 2) {
 				t.Fatalf("iter %d path %s: verdict %+v, IG deny=%d mode=%d", iter, path, v, deny, mode)
+			}
+			// The reason follows the reference's applied defaults exactly: no rule
+			// matched, or an enforced foreign default applied (rule 5), is
+			// section_default. An audit-only foreign default stays attributed to
+			// the matching rule (documented, telemetry only).
+			wantReason := "matching_rule"
+			if !ruleMatched || (enforcedDefault && mode == 2) {
+				wantReason = "section_default"
+			}
+			if v.Reason != wantReason {
+				t.Fatalf("iter %d path %s: reason %q, want %q; plan %+v; matches %+v", iter, path, v.Reason, wantReason, policies, dec.Matches)
 			}
 			raw.Mode = 3 - mode
 			if _, err := d.Decode(raw); err == nil {

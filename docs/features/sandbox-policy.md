@@ -163,10 +163,11 @@ most two containers per node are exec-enforced. A third exec binding is refused
 and each refresh retries the binding. A policy with only exec rules reports
 `Ready=False` with reason `ExecBindingCapacityExhausted`. A policy that also has
 other sections binds those, and reports `ProtectionUnconfirmed`. A slot frees
-when a binding is removed and its route is recycled. A slot kept by a refused
-adoption (for example an early fork) stays reserved for the rest of the run
-(kubescape/inspektor-gadget#44), so until that is fixed, recovery can need a
-node-agent restart.
+when a binding is removed and its route is recycled. A refused adoption (for
+example an early fork) frees its slot once its route is released
+(kubescape/inspektor-gadget#49): at once under Audit, and under Strict once the
+refused container's cgroup is empty. A refused Strict container that keeps
+running therefore keeps its slot while it runs (the fail-closed latch).
 
 The slot sections (privilege, network, file) load on every kernel IG admits,
 the same way as the shared exec engine and with no kernel list. The root

@@ -388,13 +388,18 @@ type Verdict struct {
 	Policy          PolicyIdentity
 	// Revision is always the aggregate Plan.Revision, independent of singular
 	// attribution. Policy-specific revisions belong to PolicySet and Matches.
-	Revision       string
-	Rule           string
-	Origin         string   // Legacy scalar; use Origins for presence-aware provenance.
-	Origins        []string `json:"origins"`
-	Mode           api.RuleMode
-	Verdict        api.Action
-	WouldDeny      bool
+	Revision  string
+	Rule      string
+	Origin    string   // Legacy scalar; use Origins for presence-aware provenance.
+	Origins   []string `json:"origins"`
+	Mode      api.RuleMode
+	Verdict   api.Action
+	WouldDeny bool
+	// Reason is "matching_rule" or "section_default" (also "operational_error"
+	// for exec). section_default with a non-empty Matches means merge contract
+	// rule 5 applied: the matching rules were audit denies only, and another
+	// policy's enforced default deny decided. Matches then lists those audit
+	// rules, not the cause; Policy and Origins name the default.
 	Reason         string
 	ContainerID    string
 	PodUID         types.UID

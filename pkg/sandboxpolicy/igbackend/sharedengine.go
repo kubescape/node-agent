@@ -493,7 +493,7 @@ func (e *SharedEngine) Start(ctx context.Context, id string, config FullStartCon
 // execCapacityDetail is the message of ExecBindingCapacityExhausted.
 const execCapacityDetail = "the node's exec binding limit is reached (slots bound, being bound, or still reserved); " +
 	"the container runs without exec enforcement; each refresh retries the binding, which can bind once a slot is recycled; " +
-	"a slot kept by a refused adoption stays reserved until node-agent restarts (kubescape/inspektor-gadget#44)"
+	"a refused adoption frees its slot once its route is released (under Strict, once its container's cgroup is empty)"
 
 func errNilSession(err error) error {
 	if err != nil {
