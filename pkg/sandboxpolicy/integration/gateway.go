@@ -12,6 +12,7 @@ import (
 
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/host"
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -261,6 +262,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 			return httpgateway.ReadRotation(ctx, s.options.Kubernetes, trust)
 		},
 		Report:   func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
+		Notice:   func(msg string) { logger.L().Info("sandbox gateway redirect: " + msg) },
 		OnStatus: s.queueRefresh,
 	})
 	if err != nil {

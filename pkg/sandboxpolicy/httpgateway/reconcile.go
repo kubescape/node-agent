@@ -222,6 +222,8 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 	for _, st := range states {
 		if st.Decision.Bound && r.Prime != nil {
 			if err := r.Prime(st.BindingID, st.Pod); err != nil {
+				// Like the static set: a binding whose AI set could not be written is not activated.
+				failed[st.BindingID], aiFailed[st.BindingID] = true, true
 				errs = append(errs, err)
 			}
 		}

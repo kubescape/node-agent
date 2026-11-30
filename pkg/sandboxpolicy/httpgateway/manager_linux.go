@@ -51,6 +51,8 @@ type ManagerOptions struct {
 
 	// Report receives errors that do not stop the manager (nil drops them).
 	Report func(error)
+	// Notice receives informational summaries, such as the DNS feed's dropped answers (nil drops them).
+	Notice func(string)
 	// OnStatus is called when a policy's status may have changed.
 	OnStatus func()
 	// Now replaces the clock (tests).
@@ -132,7 +134,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	m.gate.SetRowLock(m.rec.Rows)
 	m.rec.InitialGate = m.gate.InitialGate
 	if d := opts.DNS; d != nil {
-		fo := FeedOptions{Maps: redirect, Cache: d.Cache, Static: opts.StaticAI, MinTTL: d.MinTTL, FixedTTL: d.FixedTTL, ResolveEvery: d.ResolveEvery, Report: m.report}
+		fo := FeedOptions{Maps: redirect, Cache: d.Cache, Static: opts.StaticAI, MinTTL: d.MinTTL, FixedTTL: d.FixedTTL, ResolveEvery: d.ResolveEvery, Report: m.report, Notice: opts.Notice}
 		if d.SightingsSocket != "" {
 			fo.Post = NewSightingsClient(d.SightingsSocket)
 		}

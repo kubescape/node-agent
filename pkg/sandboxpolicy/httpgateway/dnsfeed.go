@@ -71,6 +71,9 @@ type FeedOptions struct {
 	RepostEvery time.Duration
 	// Report receives errors that do not stop the feed (nil drops them).
 	Report func(error)
+	// Notice receives the dropped-answer summary, at most once per NoticeEvery (nil drops it).
+	Notice      func(string)
+	NoticeEvery time.Duration
 	// Now replaces the wall clock (tests).
 	Now func() time.Time
 }
@@ -102,13 +105,16 @@ func listsOf(pod Pod) hostLists {
 		}
 		for _, raw := range p.Passthrough {
 			if strings.Contains(raw, "*") {
-				l.passPatterns = append(l.passPatterns, raw)
+				if !slices.Contains(l.passPatterns, raw) {
+					l.passPatterns = append(l.passPatterns, raw)
+				}
 			} else if h := dnscache.Normalize(raw); h != "" {
 				l.passExact[h] = true
 			}
 		}
 	}
 	slices.Sort(l.patterns)
+	slices.Sort(l.passPatterns)
 	return l
 }
 
@@ -159,7 +165,10 @@ type Feed struct {
 	cache  *dnscache.Cache
 	wake   chan struct{}
 	static map[netip.Addr]bool
-	drops  [dropReasons]atomic.Uint64
+	// drops counts since the last notice; dropTotals since start, for metrics.
+	drops      [dropReasons]atomic.Uint64
+	dropTotals [dropReasons]atomic.Uint64
+	noticedAt  atomic.Int64
 
 	mu       sync.Mutex
 	closed   bool // Stop ran: the maps may be gone
@@ -205,6 +214,9 @@ func NewFeed(opts FeedOptions) *Feed {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	if opts.NoticeEvery <= 0 {
+		opts.NoticeEvery = time.Minute
+	}
 	if opts.Resolve == nil {
 		opts.Resolve = func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
@@ -224,7 +236,19 @@ func (f *Feed) report(err error) {
 	}
 }
 
-func (f *Feed) drop(reason int) { f.drops[reason].Add(1) }
+func (f *Feed) drop(reason int) {
+	f.drops[reason].Add(1)
+	f.dropTotals[reason].Add(1)
+}
+
+// DropCounts returns the answers dropped since start, by reason.
+func (f *Feed) DropCounts() map[string]uint64 {
+	out := map[string]uint64{}
+	for i := range f.dropTotals {
+		out[dropNames[i]] = f.dropTotals[i].Load()
+	}
+	return out
+}
 
 // expiry returns the expiry of an address with the given TTL.
 func (f *Feed) expiry(ttl time.Duration, known bool) uint64 {
@@ -240,6 +264,11 @@ func (f *Feed) expiry(ttl time.Duration, known bool) uint64 {
 // applies only a response its pod received from one of its own nameservers,
 // for a query the same thread sent, and only to that pod's binding.
 func (f *Feed) Answer(a dnscache.Answer) {
+	// Most of the node's DNS traffic is for names no policy asks for: neither counted nor locked.
+	name := dnscache.Normalize(a.Name)
+	if !f.cache.Wanted(name) {
+		return
+	}
 	switch {
 	case !a.Inbound:
 		f.drop(dropOutbound)
@@ -249,10 +278,6 @@ func (f *Feed) Answer(a dnscache.Answer) {
 		return
 	case a.NetNS == 0:
 		f.drop(dropNoPod)
-		return
-	}
-	name := dnscache.Normalize(a.Name)
-	if !f.cache.Wanted(name) {
 		return
 	}
 	expiry := f.expiry(a.TTL, a.HasTTL)
@@ -510,10 +535,18 @@ func (f *Feed) ResolveNew(ctx context.Context, pods []Pod) error {
 	for _, pod := range pods {
 		for h := range listsOf(pod).exact {
 			f.newExact[h] = true
+			// Again after a failure, or once its addresses expired while its pod waited; never more than every 30 s.
 			t, ok := f.tried[h]
-			if (!ok || !t.ok && now.Sub(t.at) >= feedRetryFailedAfter) && !slices.Contains(hosts, h) {
+			again := !t.ok || len(f.cache.Entries(dnscache.NodeScope, h)) == 0
+			if (!ok || again && now.Sub(t.at) >= feedRetryFailedAfter) && !slices.Contains(hosts, h) {
 				hosts = append(hosts, h)
 			}
+		}
+	}
+	bound := f.exactHostsLocked()
+	for h := range f.tried {
+		if !f.newExact[h] && !slices.Contains(bound, h) {
+			delete(f.tried, h)
 		}
 	}
 	f.setInterestLocked()
@@ -650,8 +683,12 @@ func (f *Feed) Sweep() error {
 	return errors.Join(errs...)
 }
 
-// reportDrops reports, and resets, what was dropped since the last sweep.
+// reportDrops sends, and resets, what was dropped since the last notice, at most once per NoticeEvery.
 func (f *Feed) reportDrops() {
+	now := f.opts.Now()
+	if f.opts.Notice == nil || now.Sub(time.Unix(0, f.noticedAt.Load())) < f.opts.NoticeEvery {
+		return
+	}
 	var parts []string
 	for i := range f.drops {
 		if n := f.drops[i].Swap(0); n > 0 {
@@ -659,7 +696,8 @@ func (f *Feed) reportDrops() {
 		}
 	}
 	if len(parts) > 0 {
-		f.report(fmt.Errorf("httpgateway: dns feed: dropped since the last sweep: %s", strings.Join(parts, " ")))
+		f.noticedAt.Store(now.UnixNano())
+		f.opts.Notice("dns feed: answers for policy hosts dropped: " + strings.Join(parts, " "))
 	}
 }
 
@@ -704,6 +742,9 @@ func (f *Feed) postPending(ctx context.Context) error {
 	slices.Sort(names)
 	var errs []error
 	for _, name := range names {
+		if ctx.Err() != nil {
+			break // shutting down; the names stay pending
+		}
 		f.mu.Lock()
 		ids := f.patternBindingsLocked(name)
 		if len(ids) == 0 {

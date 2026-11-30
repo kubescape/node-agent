@@ -40,6 +40,7 @@ type feedEnv struct {
 	dns      map[string][]netip.Addr
 	asked    []string
 	reported []string
+	errors   []string
 }
 
 const sec = uint64(time.Second)
@@ -66,7 +67,8 @@ func newFeedEnv(t *testing.T, opts ...func(*FeedOptions)) *feedEnv {
 			}
 			return nil, errors.New("no such host")
 		},
-		Report: func(err error) { e.reported = append(e.reported, err.Error()) },
+		Report: func(err error) { e.errors = append(e.errors, err.Error()) },
+		Notice: func(msg string) { e.reported = append(e.reported, msg) },
 	}
 	for _, fn := range opts {
 		fn(&o)
@@ -570,5 +572,98 @@ func TestFeedStop(t *testing.T) {
 	_ = e.feed.ResolveNew(context.Background(), []Pod{feedPod("a", []string{"api.anthropic.com"}, nil, nil)})
 	if len(e.maps.order) != 0 {
 		t.Errorf("writes %v after Stop", e.maps.order)
+	}
+}
+
+func TestFeedPrimeFailureKeepsTheBindingInactive(t *testing.T) {
+	t.Parallel()
+	maps := newFakeMaps()
+	rec := NewReconciler(maps)
+	rec.Prime = func(uint32, Pod) error { return errors.New("ai_dsts is full") }
+	pod := feedPod("a", []string{"api.anthropic.com"}, nil, nil)
+	states, err := rec.Apply([]Pod{pod}, "aa11", Rotation{}, time.Now())
+	if err == nil {
+		t.Error("no error from a failed Prime")
+	}
+	if len(states) != 1 || states[0].Decision.Bound {
+		t.Errorf("states %+v, want the pod not bound", states)
+	}
+	if b, _ := maps.Bindings(); len(b) != 0 {
+		t.Errorf("bindings %v written although the AI set was not", b)
+	}
+}
+
+func TestListsOfSortsAndDedupesPassthroughPatterns(t *testing.T) {
+	t.Parallel()
+	pod := Pod{Policies: []Policy{
+		{Passthrough: []string{"*.b.example.com", "*.a.example.com"}},
+		{Passthrough: []string{"*.a.example.com"}},
+	}}
+	if got := listsOf(pod).passPatterns; !slices.Equal(got, []string{"*.a.example.com", "*.b.example.com"}) {
+		t.Errorf("passPatterns %v, want sorted and once each", got)
+	}
+}
+
+func TestFeedSightingsStopOnCancel(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.bind(map[uint32]Pod{1: feedPod("a", nil, []string{"*.openai.azure.com"}, nil)})
+	e.answer("a", "x.openai.azure.com", time.Minute, "5.5.5.5")
+	e.answer("a", "y.openai.azure.com", time.Minute, "5.5.5.6")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := e.feed.postPending(ctx); err != nil || len(e.posts) != 0 {
+		t.Errorf("err %v posts %v, want a clean stop with nothing posted", err, e.posts)
+	}
+	e.post()
+	if len(e.posts) != 2 {
+		t.Errorf("posts %v, want both names still pending after the stop", e.posts)
+	}
+}
+
+func TestFeedDropNoticeIsForPolicyHostsAndRateLimited(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.bind(map[uint32]Pod{1: feedPod("a", []string{"api.anthropic.com"}, nil, nil)})
+	unrelated := dnscache.Answer{Name: "pypi.org", Addrs: []netip.Addr{netip.MustParseAddr("9.9.9.9")}, Inbound: false}
+	for range 5 {
+		e.feed.Answer(unrelated)
+	}
+	e.sweep()
+	if len(e.reported) != 0 || len(e.errors) != 0 {
+		t.Errorf("notices %v errors %v for DNS traffic no policy asks for", e.reported, e.errors)
+	}
+	e.deliver(dnscache.Answer{Name: "api.anthropic.com", Inbound: false, Matched: true, NetNS: netnsOf("a"), Server: clusterDNS}, "6.6.6.6")
+	e.sweep()
+	e.deliver(dnscache.Answer{Name: "api.anthropic.com", Inbound: false, Matched: true, NetNS: netnsOf("a"), Server: clusterDNS}, "6.6.6.6")
+	e.sweep()
+	if len(e.reported) != 1 || !strings.Contains(e.reported[0], "sent-not-received=1") || len(e.errors) != 0 {
+		t.Errorf("notices %v errors %v, want one notice, not an error", e.reported, e.errors)
+	}
+	e.wall = e.wall.Add(time.Minute)
+	e.sweep()
+	if len(e.reported) != 2 || !strings.Contains(e.reported[1], "sent-not-received=1") {
+		t.Errorf("notices %v, want the held-back count a minute later", e.reported)
+	}
+	if got := e.feed.DropCounts()["sent-not-received"]; got != 2 {
+		t.Errorf("total %d, want 2 kept for metrics", got)
+	}
+}
+
+func TestFeedResolvesAWaitingPodsHostAgainAndPrunes(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.dns["api.anthropic.com"] = []netip.Addr{netip.MustParseAddr("1.1.1.1")}
+	pod := feedPod("a", []string{"api.anthropic.com"}, nil, nil)
+	_ = e.feed.ResolveNew(context.Background(), []Pod{pod})
+	e.clock += 301 * sec // the pod waited past the fixed expiry
+	e.wall = e.wall.Add(301 * time.Second)
+	_ = e.feed.ResolveNew(context.Background(), []Pod{pod})
+	if len(e.asked) != 2 {
+		t.Errorf("asked %v, want the expired host resolved again", e.asked)
+	}
+	_ = e.feed.ResolveNew(context.Background(), nil)
+	if len(e.feed.tried) != 0 {
+		t.Errorf("tried %v, want hosts no pod lists pruned", e.feed.tried)
 	}
 }
