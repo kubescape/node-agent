@@ -76,8 +76,8 @@ func (c *Cache) SetInterest(owner string, globs []string) {
 	}
 	slices.Sort(norm)
 	norm = slices.Compact(norm)
+	var dropped []string
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if len(norm) == 0 {
 		delete(c.interest, owner)
 	} else {
@@ -86,6 +86,15 @@ func (c *Cache) SetInterest(owner string, globs []string) {
 	for name := range c.names {
 		if !c.wantedLocked(name) {
 			delete(c.names, name)
+			dropped = append(dropped, name)
+		}
+	}
+	subs := slices.Clone(c.subs)
+	c.mu.Unlock()
+	slices.Sort(dropped)
+	for _, name := range dropped {
+		for _, fn := range subs {
+			fn(name)
 		}
 	}
 }

@@ -117,7 +117,12 @@ func TestCacheCapsAndInterest(t *testing.T) {
 	if c.Add("c.openai.azure.com", addrs("1.1.1.1"), 5000) || len(c.Names()) != 2 {
 		t.Errorf("names %v, want the cap 2", c.Names())
 	}
+	var notified []string
+	c.Subscribe(func(name string) { notified = append(notified, name) })
 	c.SetInterest("http", []string{"b.openai.azure.com"})
+	if !slices.Equal(notified, []string{"a.openai.azure.com"}) {
+		t.Errorf("notified %v, want the dropped name", notified)
+	}
 	if got := c.Names(); !slices.Equal(got, []string{"b.openai.azure.com"}) {
 		t.Errorf("after the interest narrowed: %v", got)
 	}
