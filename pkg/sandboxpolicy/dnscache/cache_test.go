@@ -219,3 +219,29 @@ func TestCacheCapsIgnoreExpiredEntries(t *testing.T) {
 		t.Errorf("err %v: expired names filled the node cap", err)
 	}
 }
+
+func TestCachePruningNotifies(t *testing.T) {
+	t.Parallel()
+	c, clock := newTestCache(Options{MaxNames: 1, MaxAddrs: 1})
+	var notified []Key
+	c.Subscribe(func(k Key) { notified = append(notified, k) })
+	_, _, _ = c.Add(podA, "a.openai.azure.com", addrs("1.1.1.1"), 2000)
+	clock.now = 3000
+	notified = nil
+	_, _, _ = c.Add(podA, "b.openai.azure.com", addrs("2.2.2.2"), 9000)
+	if !slices.Equal(notified, []Key{{podA, "a.openai.azure.com"}, {podA, "b.openai.azure.com"}}) {
+		t.Errorf("notified %v, want the pruned name and the new one", notified)
+	}
+	// Refreshing a live address while an expired one is pruned is still a change to report.
+	c2, clock2 := newTestCache(Options{MaxAddrs: 2})
+	var notified2 []Key
+	c2.Subscribe(func(k Key) { notified2 = append(notified2, k) })
+	_, _, _ = c2.Add(podA, "b.openai.azure.com", addrs("1.1.1.1"), 2000)
+	_, _, _ = c2.Add(podA, "b.openai.azure.com", addrs("2.2.2.2"), 9000)
+	clock2.now = 3000
+	notified2 = nil
+	_, _, _ = c2.Add(podA, "b.openai.azure.com", addrs("2.2.2.2"), 9500)
+	if !slices.Equal(notified2, []Key{{podA, "b.openai.azure.com"}}) {
+		t.Errorf("notified %v, want the name whose expired address was pruned", notified2)
+	}
+}

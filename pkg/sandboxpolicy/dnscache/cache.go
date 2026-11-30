@@ -175,9 +175,7 @@ func (c *Cache) deleteLocked(scope uint64, name string) {
 	}
 }
 
-// Add records addresses for a wanted name in one scope. It returns every live
-// address the name now holds in that scope, sorted, whether one became live,
-// and why any were dropped.
+// Add records a wanted name's addresses in a scope; it returns all its live addresses there, whether one became live, and any drop.
 func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64) (held []netip.Addr, changed bool, err error) {
 	name = Normalize(name)
 	now := c.opts.Now()
@@ -185,9 +183,20 @@ func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64
 		return nil, false, nil
 	}
 	c.mu.Lock()
+	held, changed, touched, err := c.addLocked(scope, name, addrs, expiry, now)
+	subs := slices.Clone(c.subs)
+	c.mu.Unlock()
+	if changed {
+		touched = append(touched, Key{scope, name})
+	}
+	notify(subs, slices.Compact(touched))
+	return held, changed, err
+}
+
+// addLocked is Add under the lock; touched are the entries whose addresses pruning removed.
+func (c *Cache) addLocked(scope uint64, name string, addrs []netip.Addr, expiry, now uint64) (held []netip.Addr, changed bool, touched []Key, err error) {
 	if !c.wantedLocked(name) {
-		c.mu.Unlock()
-		return nil, false, nil
+		return nil, false, nil, nil
 	}
 	names := c.scopes[scope]
 	entry, ok := names[name]
@@ -195,23 +204,20 @@ func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64
 		// Expired names still count until Expire runs: drop them before refusing a new one.
 		switch {
 		case scope == NodeScope && len(names) >= c.opts.MaxNodeNames:
-			c.pruneLocked(now, &scope)
+			touched = c.pruneLocked(now, &scope)
 		case scope != NodeScope && c.total >= c.opts.MaxNames:
-			c.pruneLocked(now, nil)
+			touched = c.pruneLocked(now, nil)
 		case scope != NodeScope && len(names) >= c.opts.MaxNamesPerScope:
-			c.pruneLocked(now, &scope)
+			touched = c.pruneLocked(now, &scope)
 		}
 		names = c.scopes[scope]
 		switch {
 		case scope == NodeScope && len(names) >= c.opts.MaxNodeNames:
-			c.mu.Unlock()
-			return nil, false, fmt.Errorf("%s: %w", name, ErrNodeScopeFull)
+			return nil, false, touched, fmt.Errorf("%s: %w", name, ErrNodeScopeFull)
 		case scope != NodeScope && c.total >= c.opts.MaxNames:
-			c.mu.Unlock()
-			return nil, false, fmt.Errorf("%s: %w", name, ErrNodeFull)
+			return nil, false, touched, fmt.Errorf("%s: %w", name, ErrNodeFull)
 		case scope != NodeScope && len(names) >= c.opts.MaxNamesPerScope:
-			c.mu.Unlock()
-			return nil, false, fmt.Errorf("%s: %w", name, ErrScopeFull)
+			return nil, false, touched, fmt.Errorf("%s: %w", name, ErrScopeFull)
 		}
 		if names == nil {
 			names = map[string]map[netip.Addr]uint64{}
@@ -224,7 +230,11 @@ func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64
 		}
 	}
 	if len(entry)+len(addrs) > c.opts.MaxAddrs {
+		n := len(entry)
 		maps.DeleteFunc(entry, func(_ netip.Addr, exp uint64) bool { return exp <= now })
+		if len(entry) < n {
+			touched = append(touched, Key{scope, name})
+		}
 	}
 	dropped := 0
 	for _, a := range addrs {
@@ -253,30 +263,30 @@ func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64
 	if len(entry) == 0 {
 		c.deleteLocked(scope, name)
 	}
-	subs := slices.Clone(c.subs)
-	c.mu.Unlock()
-	if changed {
-		notify(subs, []Key{{scope, name}})
-	}
 	if dropped > 0 {
 		err = fmt.Errorf("%s: %d address(es): %w", name, dropped, ErrAddrsFull)
 	}
-	return held, changed, err
+	return held, changed, touched, err
 }
 
 // pruneLocked drops expired addresses, and names left with none, in one scope or all of them.
-func (c *Cache) pruneLocked(now uint64, only *uint64) {
+func (c *Cache) pruneLocked(now uint64, only *uint64) (touched []Key) {
 	for scope, names := range c.scopes {
 		if only != nil && scope != *only {
 			continue
 		}
 		for name, entry := range names {
+			n := len(entry)
 			maps.DeleteFunc(entry, func(_ netip.Addr, exp uint64) bool { return exp <= now })
+			if len(entry) < n {
+				touched = append(touched, Key{scope, name})
+			}
 			if len(entry) == 0 {
 				c.deleteLocked(scope, name)
 			}
 		}
 	}
+	return touched
 }
 
 // Entries returns the live addresses of name in one scope, with their expiries.
