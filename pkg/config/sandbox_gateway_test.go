@@ -57,12 +57,12 @@ func TestSandboxGatewayKeys(t *testing.T) {
 func TestSandboxGatewayProxyKeys(t *testing.T) {
 	cfg, err := loadGatewayConfig(t, `{"kubernetesMode": true, "sandboxPolicyEnabled": true, "sandboxPolicyContainerdSocket": "/run/containerd/containerd.sock",
 		"sandboxPolicyGatewayEnabled": true, "sandboxPolicyGatewayProxyNamespace": "gateway", "sandboxPolicyGatewayProxyPodSelector": "app=gw,tier in (proxy)",
-		"sandboxPolicyGatewayProxyAllowedDestinations": ["10.96.0.10:53", "[fd00::10]:4317", "100.64.0.0/10", "169.254.20.10:53"]}`)
+		"sandboxPolicyGatewayProxyAllowedDestinations": ["10.96.0.10:53", "[fd00::10]:4317", "100.64.0.0/16", "169.254.20.10:53"]}`)
 	require.NoError(t, err)
 	g := cfg.SandboxPolicyGateway
 	assert.Equal(t, "gateway", g.ProxyNamespace)
 	assert.Equal(t, "app=gw,tier in (proxy)", g.ProxyPodSelector)
-	assert.Equal(t, []string{"10.96.0.10:53", "[fd00::10]:4317", "100.64.0.0/10", "169.254.20.10:53"}, g.ProxyAllowedDestinations)
+	assert.Equal(t, []string{"10.96.0.10:53", "[fd00::10]:4317", "100.64.0.0/16", "169.254.20.10:53"}, g.ProxyAllowedDestinations)
 }
 
 func TestSandboxGatewayRefusals(t *testing.T) {

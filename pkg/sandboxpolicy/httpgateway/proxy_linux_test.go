@@ -310,7 +310,7 @@ func rel(dir string) string { return strings.TrimPrefix(dir, testCgroupRoot) }
 // limit writes the test's deny and allow sets and attaches to the proxy cgroup.
 func (p *proxyEnv) limit() {
 	p.t.Helper()
-	deny, bad := ProxyDenySet([]string{"10.251.0.0/16"}, []string{"10.250.0.0/16"}, []string{nodeHost.String(), node6Host.String()}, nil)
+	deny, bad := ProxyDenySet(nil, nil, []string{nodeHost.String(), node6Host.String()}, nil)
 	if len(bad) > 0 {
 		p.t.Fatal(bad)
 	}
@@ -322,7 +322,8 @@ func (p *proxyEnv) limit() {
 		}
 		allow = append(allow, a)
 	}
-	if err := p.redirect.ReplaceProxyLimit(deny, allow, false); err != nil {
+	spec := ProxySpec{Deny: deny, Allow: allow, PodRanges: []netip.Prefix{netip.MustParsePrefix("10.251.0.0/16")}, ServiceRanges: []netip.Prefix{netip.MustParsePrefix("10.250.0.0/16")}}
+	if err := p.redirect.ReplaceProxyLimit(spec); err != nil {
 		p.t.Fatal(err)
 	}
 	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {
@@ -778,24 +779,27 @@ func TestProxyOrigDstNeedsIPv4Socket(t *testing.T) {
 	}
 }
 
-// TestProxyIncompleteKeepsDeny: a spec whose cluster ranges were never read adds deny entries and removes none.
-func TestProxyIncompleteKeepsDeny(t *testing.T) {
+// TestProxyKeptRangeSurvives: a range whose detection is not good keeps its entries; the others are replaced.
+func TestProxyKeptRangeSurvives(t *testing.T) {
 	p := newProxyEnv(t)
 	p.limit()
-	cluster := netip.AddrPortFrom(clusterIP, 443)
-	refused := func() bool { return strings.Contains(p.role(p.proxy, "dial,-,"+cluster.String()), eperm) }
-	if !refused() {
-		t.Fatal("ClusterIP not refused before the restart")
+	refused := func(dst netip.AddrPort) bool { return strings.Contains(p.role(p.proxy, "dial,-,"+dst.String()), eperm) }
+	cluster, pod, node := netip.AddrPortFrom(clusterIP, 443), netip.AddrPortFrom(podHost, 443), netip.AddrPortFrom(nodeHost, 10250)
+	if !refused(cluster) || !refused(pod) || !refused(node) {
+		t.Fatal("limit not in place before the restart")
 	}
-	fixed, _ := ProxyDenySet(nil, nil, []string{nodeHost.String()}, nil)
+	fixed, _ := ProxyDenySet(nil, nil, nil, nil)
 	m := &Manager{redirect: p.redirect, opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
-		return ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: fixed, Incomplete: true}, nil
+		return ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: fixed, KeepServices: true, NotReady: []string{"the service range is unknown"}}, nil
 	}}}
 	if err := m.refreshProxy(context.Background()); err == nil {
-		t.Error("an incomplete spec was not reported")
+		t.Error("a not-ready spec was not reported")
 	}
-	if !refused() {
-		t.Error("an incomplete spec removed the service range")
+	if !refused(cluster) {
+		t.Error("the kept service range was removed")
+	}
+	if refused(pod) || refused(node) {
+		t.Error("entries of ranges that are not kept stayed")
 	}
 	m.opts.Proxy = func(context.Context) (ProxySpec, error) {
 		return ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: fixed}, nil
@@ -803,8 +807,61 @@ func TestProxyIncompleteKeepsDeny(t *testing.T) {
 	if err := m.refreshProxy(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if refused() {
-		t.Error("a complete spec without the service range kept it")
+	if refused(cluster) {
+		t.Error("a service range no longer kept stayed")
+	}
+}
+
+// TestProxyStalePinDropped: a pin naming a program this object lacks is removed, and Load still succeeds.
+func TestProxyStalePinDropped(t *testing.T) {
+	p := newProxyEnv(t)
+	p.limit()
+	pins, _ := filepath.Glob(filepath.Join(p.pinDir, proxyPinPrefix+"*_proxy_connect4"))
+	if len(pins) != 1 {
+		t.Fatalf("pins %v", pins)
+	}
+	stale := strings.TrimSuffix(pins[0], "proxy_connect4") + "proxy_renamed"
+	if err := os.Rename(pins[0], stale); err != nil {
+		t.Fatal(err)
+	}
+	p.redirect.Close()
+	p.redirect = nil
+	p.load()
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("stale pin still there: %v", err)
+	}
+	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p.role(p.proxy, "dial,-,"+netip.AddrPortFrom(linkLocalHost, 443).String()), eperm) {
+		t.Error("limit not in place after the stale pin was dropped")
+	}
+}
+
+// TestProxyProbeKickRateLimited: an unlimited gateway pod asks for a refresh at most once per refresh interval.
+func TestProxyProbeKickRateLimited(t *testing.T) {
+	p := newProxyEnv(t)
+	now := time.Unix(1000, 0)
+	m := &Manager{redirect: p.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{RefreshInterval: 5 * time.Second, Now: func() time.Time { return now },
+		Proxy: func(context.Context) (ProxySpec, error) { return ProxySpec{Cgroups: []string{rel(p.proxy)}}, nil }}}
+	probe := limitedProber{Prober: proberFunc(func(context.Context) Health { return Health{Envoy: true, Processor: true} }), m: m}
+	kicks := 0
+	for range 4 {
+		_ = probe.Probe(context.Background())
+		select {
+		case <-m.kick:
+			kicks++
+		default:
+		}
+		now = now.Add(time.Second)
+	}
+	if kicks != 1 {
+		t.Errorf("%d kicks in 4 s, want 1", kicks)
+	}
+	now = now.Add(5 * time.Second)
+	_ = probe.Probe(context.Background())
+	if len(m.kick) != 1 {
+		t.Error("no kick after the refresh interval")
 	}
 }
 
@@ -841,6 +898,14 @@ func TestProxyReadiness(t *testing.T) {
 	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
 		t.Error("healthy with no gateway pod limited at all")
 	}
+	cgroups = []string{rel(p.proxy)}
+	notReady := []string{"the pod range is unknown"}
+	m.opts.Proxy = func(context.Context) (ProxySpec, error) {
+		return ProxySpec{Cgroups: cgroups, Deny: deny, NotReady: notReady}, nil
+	}
+	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
+		t.Error("healthy while the spec is not ready")
+	}
 }
 
 // TestProxyEKSOverride: with no detected ranges, the configured VPC range is denied and an allowed private endpoint is reached.
@@ -854,7 +919,7 @@ func TestProxyEKSOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.redirect.ReplaceProxyLimit(deny, []ProxyAllow{endpoint}, false); err != nil {
+	if err := p.redirect.ReplaceProxyLimit(ProxySpec{Deny: deny, Allow: []ProxyAllow{endpoint}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {

@@ -17,11 +17,40 @@ const (
 	ProxyAllowKeySize = 24
 )
 
-// FixedProxyDeny is never reachable: unspecified, loopback, link-local (metadata) and the EC2 IPv6 services.
-var FixedProxyDeny = []string{"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "::/128", "::1/128", "fe80::/10", "fd00:ec2::/32"}
+// FixedProxyDeny is never reachable: unspecified, loopback, link-local, and the clouds' metadata and host services.
+var FixedProxyDeny = []string{
+	"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "::/128", "::1/128", "fe80::/10",
+	"fd00:ec2::/32",      // AWS IPv6 metadata, credentials and time
+	"100.100.100.200/32", // Alibaba Cloud metadata
+	"168.63.129.16/32",   // Azure WireServer (also Azure's DNS, so one port of it may be allowed)
+	"192.0.0.192/32",     // Oracle Cloud legacy metadata
+}
 
 // metadataDeny cannot be allowed even one port at a time.
-var metadataDeny = []netip.Prefix{netip.MustParsePrefix("169.254.169.254/32"), netip.MustParsePrefix("fd00:ec2::/32")}
+var metadataDeny = []netip.Prefix{
+	netip.MustParsePrefix("169.254.169.254/32"), netip.MustParsePrefix("fd00:ec2::/32"),
+	netip.MustParsePrefix("100.100.100.200/32"), netip.MustParsePrefix("192.0.0.192/32"),
+}
+
+// kernelPrefix is p as the kernel matches it: IPv4 in its IPv6-mapped form.
+func kernelPrefix(p netip.Prefix) netip.Prefix {
+	if p.Addr().Is4() {
+		return netip.PrefixFrom(netip.AddrFrom16(p.Addr().As16()), p.Bits()+96)
+	}
+	return p
+}
+
+// overlapsInKernel reports whether a and b share an address in the kernel's address domain.
+func overlapsInKernel(a, b netip.Prefix) bool { return kernelPrefix(a).Overlaps(kernelPrefix(b)) }
+
+// DenyKind tags a proxy_deny entry with where it came from, so an unknown range keeps its own entries.
+type DenyKind uint8
+
+const (
+	DenyOther    DenyKind = 1 // fixed ranges, node addresses, configured ranges
+	DenyPods     DenyKind = 2
+	DenyServices DenyKind = 3
+)
 
 // ProxyAllow is a destination the gateway pod may reach although the deny set covers it.
 type ProxyAllow struct {
@@ -39,10 +68,14 @@ func (a ProxyAllow) String() string {
 // ProxySpec is the gateway pods' cgroups (relative to the cgroup root) and their outbound limit.
 type ProxySpec struct {
 	Cgroups []string
-	Deny    []netip.Prefix
-	Allow   []ProxyAllow
-	// Incomplete: a cluster range was never read, so deny entries are added and none removed.
-	Incomplete bool
+	// Deny holds the fixed ranges, node addresses and configured ranges; the cluster ranges are apart.
+	Deny                     []netip.Prefix
+	PodRanges, ServiceRanges []netip.Prefix
+	// KeepPods, KeepServices: detection of that range is not good now, so its existing entries stay.
+	KeepPods, KeepServices bool
+	Allow                  []ProxyAllow
+	// NotReady lists why the gateway must not count as healthy (a range nobody covers, an unlimited gateway pod).
+	NotReady []string
 }
 
 // ParseProxyAllow parses "ip:port", "[ipv6]:port", a CIDR or an IP, refusing ranges over the fixed deny set.
@@ -52,13 +85,13 @@ func ParseProxyAllow(s string) (ProxyAllow, error) {
 		return ProxyAllow{}, err
 	}
 	for _, m := range metadataDeny {
-		if a.Prefix.Overlaps(m) {
+		if overlapsInKernel(a.Prefix, m) {
 			return ProxyAllow{}, fmt.Errorf("%q: the metadata service cannot be allowed", s)
 		}
 	}
 	if a.Port == 0 || a.Prefix.Bits() != a.Prefix.Addr().BitLen() {
 		for _, f := range FixedProxyDeny {
-			if a.Prefix.Overlaps(netip.MustParsePrefix(f)) {
+			if overlapsInKernel(a.Prefix, netip.MustParsePrefix(f)) {
 				return ProxyAllow{}, fmt.Errorf("%q overlaps %s: allow one address and port there", s, f)
 			}
 		}
@@ -76,6 +109,9 @@ func parseProxyAllow(s string) (ProxyAllow, error) {
 		return ProxyAllow{Prefix: netip.PrefixFrom(a, a.BitLen()), Port: ap.Port()}, nil
 	}
 	if p, err := netip.ParsePrefix(s); err == nil {
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
 		return ProxyAllow{Prefix: p.Masked()}, nil
 	}
 	if a, err := netip.ParseAddr(s); err == nil && a.Zone() == "" {

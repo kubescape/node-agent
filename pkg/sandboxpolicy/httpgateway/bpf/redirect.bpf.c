@@ -377,7 +377,7 @@ int gw_sockops(struct bpf_sock_ops *skops)
 	return 1;
 }
 
-// Gateway pod cgroup programs, never attached at the root (the gateway is on the host network).
+// Gateway pod cgroup programs (Linux 5.7+, the gateway's floor is 6.5), never attached at the root.
 // getsockopt answers SO_ORIGINAL_DST from `conns` by the accepted socket's peer; a miss fails with EPERM.
 // connect4/6 and sendmsg4/6 refuse a `proxy_deny` destination unless `proxy_allow` has it.
 

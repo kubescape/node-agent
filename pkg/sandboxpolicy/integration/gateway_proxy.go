@@ -44,7 +44,7 @@ type gatewayRanges struct {
 	missing map[string]bool
 }
 
-// read returns the ranges, which parts were ever read, and the error of a read made by this call.
+// read returns the ranges, which parts detection ever read in this process, and the error of a read made by this call.
 func (g *gatewayRanges) read(ctx context.Context) (ranges sandboxpolicy.ClusterCIDRs, podsKnown, svcKnown bool, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -54,7 +54,6 @@ func (g *gatewayRanges) read(ctx context.Context) (ranges sandboxpolicy.ClusterC
 		g.observeMissing(err)
 	}
 	podsKnown, svcKnown = g.reader.Known()
-	podsKnown, svcKnown = podsKnown || g.override, svcKnown || g.override
 	return g.last, podsKnown, svcKnown, err
 }
 
@@ -178,7 +177,8 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 			continue
 		}
 		if !limitable(pod) {
-			g.report(fmt.Errorf("gateway pod limit: %s/%s matches the selector but is not a host-network DaemonSet pod; not attached", pod.Namespace, pod.Name))
+			// Not attached, and the gateway counts as down while it runs unlimited.
+			out.NotReady = append(out.NotReady, fmt.Sprintf("%s/%s matches the gateway selector but is not a host-network DaemonSet pod", pod.Namespace, pod.Name))
 			continue
 		}
 		path, ok := g.podCgroup(pod)
@@ -200,12 +200,22 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 	if readErr != nil {
 		g.report(fmt.Errorf("gateway pod limit: cluster ranges: %w", readErr))
 	}
-	deny, bad := httpgateway.ProxyDenySet(ranges.Pods, ranges.Services, nodeAddrs, g.extraDeny)
-	if len(bad) > 0 {
+	deny, bad := httpgateway.ProxyDenySet(nil, nil, nodeAddrs, g.extraDeny)
+	podRanges, badPods := httpgateway.ExemptSet(ranges.Pods, nil, nil, nil)
+	svcRanges, badSvc := httpgateway.ExemptSet(nil, ranges.Services, nil, nil)
+	if bad = append(append(bad, badPods...), badSvc...); len(bad) > 0 {
 		g.report(fmt.Errorf("gateway pod limit: ranges that do not parse: %v", bad))
 	}
-	out.Deny = deny
-	out.Incomplete = !podsKnown || !svcKnown
+	out.Deny, out.PodRanges, out.ServiceRanges = deny, podRanges, svcRanges
+	// Detection that is not good now keeps that range's entries, configured override or not.
+	out.KeepPods, out.KeepServices = !podsKnown || len(badPods) > 0, !svcKnown || len(badSvc) > 0
+	// A range neither detected nor configured leaves the limit open there: the gateway counts as down.
+	if len(podRanges) == 0 && len(g.extraDeny) == 0 {
+		out.NotReady = append(out.NotReady, "the pod range is unknown; set sandboxPolicyGatewayExemptCIDRs")
+	}
+	if len(svcRanges) == 0 && len(g.extraDeny) == 0 {
+		out.NotReady = append(out.NotReady, "the service range is unknown; set sandboxPolicyGatewayExemptCIDRs")
+	}
 	out.Allow = slices.Clone(g.allow)
 	if a, ok := apiServerAllow(); ok {
 		out.Allow = append(out.Allow, a)
@@ -226,11 +236,11 @@ func apiServerAllow() (httpgateway.ProxyAllow, bool) {
 	return a, err == nil
 }
 
-// nodePods keeps the pods of node, leaving out the gateway's own: they are never bound.
+// nodePods keeps the pods of node, leaving out the gateway's own (host-network DaemonSet pods): they are never bound.
 func nodePods(list []corev1.Pod, node string, proxy *gatewayProxy) []*corev1.Pod {
 	var out []*corev1.Pod
 	for i := range list {
-		if list[i].Spec.NodeName == node && !proxy.isGatewayPod(&list[i]) {
+		if list[i].Spec.NodeName == node && (!proxy.isGatewayPod(&list[i]) || !limitable(&list[i])) {
 			out = append(out, &list[i])
 		}
 	}

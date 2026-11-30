@@ -254,14 +254,18 @@ The SNI is never used.
 **Outbound limit.** `cgroup/connect4`, `connect6`, `sendmsg4` and `sendmsg6`
 programs refuse (EPERM) a destination in `proxy_deny` unless `proxy_allow` has
 it. The deny set is loopback, `0.0.0.0/8`, `169.254.0.0/16` (cloud metadata),
-`::1`, `::`, `fe80::/10`, `fd00:ec2::/32` (the EC2 IPv6 services), the
+`::1`, `::`, `fe80::/10`, the clouds' metadata and host services
+(`fd00:ec2::/32` on AWS, `100.100.100.200` on Alibaba Cloud, `168.63.129.16` on
+Azure, `192.0.0.192` on Oracle Cloud; the others use `169.254.169.254`), the
 cluster's pod and service ranges, every node's addresses and
 `sandboxPolicyGatewayExemptCIDRs`. The allow set is
 `sandboxPolicyGatewayProxyAllowedDestinations` plus the API server address
 node-agent itself uses (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`).
 An allow entry is one address and port, or a range on every port. A range that
-overlaps the fixed deny ranges is refused, and the metadata addresses
-(`169.254.169.254`, `fd00:ec2::/32`) cannot be allowed at all; one address and
+overlaps the fixed deny ranges is refused, compared as the kernel sees
+addresses (`::ffff:169.254.0.0/112` overlaps `169.254.0.0/16`), and the
+metadata addresses (`169.254.169.254`, `fd00:ec2::/32`, `100.100.100.200`,
+`192.0.0.192`) cannot be allowed at all; one address and
 port elsewhere in them (NodeLocal DNSCache on `169.254.20.10:53`) can. The
 destination checked is the one the process asked for, before kube-proxy
 translates a ClusterIP, so an exception for a service names its ClusterIP.
@@ -277,11 +281,14 @@ needs `list` on `networking.k8s.io/servicecidrs`, which the chart's node-agent
 ClusterRole does not grant yet. Where detection fails, the operator sets
 `sandboxPolicyGatewayExemptCIDRs`, which is both the redirect's exempt set and
 part of the gateway pod deny set; with it set, no range counts as missing. A
-range that is still unknown is reported: a warning in the log and the gauge
+range that is still unknown is reported: a warning in the log, the gauge
 `node_agent.sandbox_gateway.cluster_range_missing` (`part` = `pods` or
-`services`). While a range has never been read in this process and no
-override is set, deny entries are added and none are removed, so a restart
-cannot shrink the set a previous run wrote.
+`services`), and the gate counts the gateway as down, so no connection is
+redirected into a gateway whose limit has that hole. Each `proxy_deny` entry
+records which range it came from; while detection of a range has not read a
+good value in this process (it fails, or returns something that does not
+parse), that range's entries from an earlier run stay, override or not, so a
+restart cannot shrink the set.
 
 On EKS with the VPC CNI, set `sandboxPolicyGatewayExemptCIDRs` to the VPC
 range (for example `10.0.0.0/16`), which holds the pods and nodes, plus the
@@ -295,7 +302,9 @@ The gateway's pods are the pods on the node in
 `sandboxPolicyGatewayProxyNamespace` that match
 `sandboxPolicyGatewayProxyPodSelector`. The selector needs a `key=value` or
 `key in (...)` term, and only a matching pod on the host network run by a
-DaemonSet gets the programs; another matching pod is reported. Each reconcile
+DaemonSet gets the programs. Another matching pod gets no limit, makes the
+gate count the gateway as down, and stays subject to the redirect like any
+workload. Each reconcile
 writes the two sets and then attaches to the pods' cgroups; a gateway pod
 whose cgroup is not known yet, or a failed listing, leaves everything as it
 is. A gateway pod is never bound by the redirect. The links are pinned
@@ -305,7 +314,13 @@ down, and a gateway pod that is gone is released at the next reconcile.
 The health gate counts the gateway as down while any gateway pod on the node,
 including one that is still starting, has no limit attached, or no gateway pod
 has one. A new gateway pod therefore gets no redirected connection before its
-limit is in place; each probe that finds one unlimited asks for a reconcile.
+limit is in place; a probe that finds one unlimited asks for a reconcile, at
+most once per reconcile interval.
+
+The programs need Linux 5.7 (`cgroup/getsockopt` and cgroup links) and
+`openat2`; the gateway as a whole needs 6.5. On an older kernel the redirect
+does not load, the manager retries, and nothing is redirected. A pin left by
+an earlier version for a program this one lacks is removed at start.
 
 ## Socket kill
 

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -65,14 +66,17 @@ func (r *Redirect) adoptProxyLinks() error {
 		if !ok {
 			continue
 		}
+		pin := filepath.Join(r.pinDir, e.Name())
 		prog := r.coll.Programs[program]
 		if prog == nil {
-			return fmt.Errorf("pinned link %s has no program in this object", e.Name())
+			// A program an earlier version had: drop the leftover; wanted cgroups are attached again.
+			_ = os.Remove(pin)
+			continue
 		}
-		pin := filepath.Join(r.pinDir, e.Name())
 		l, err := link.LoadPinnedLink(pin, nil)
 		if err != nil {
-			return fmt.Errorf("open pinned link %s: %w", e.Name(), err)
+			_ = os.Remove(pin)
+			continue
 		}
 		if err := l.Update(prog); err != nil {
 			// The cgroup is gone; a wanted one is attached again on the next refresh.
@@ -85,40 +89,41 @@ func (r *Redirect) adoptProxyLinks() error {
 	return nil
 }
 
-// ReplaceProxyLimit makes the limit equal to deny and allow, adding before removing; addOnly removes no deny entry.
-func (r *Redirect) ReplaceProxyLimit(deny []netip.Prefix, allow []ProxyAllow, addOnly bool) error {
-	denyKeys := make([][ProxyDenyKeySize]byte, 0, len(deny))
-	for _, p := range deny {
-		denyKeys = append(denyKeys, encodeExemptKey(p))
+// ReplaceProxyLimit makes the limit equal to spec, adding before removing; a kept range keeps its old entries.
+func (r *Redirect) ReplaceProxyLimit(spec ProxySpec) error {
+	deny := map[[ProxyDenyKeySize]byte]uint8{}
+	for kind, list := range map[DenyKind][]netip.Prefix{DenyOther: spec.Deny, DenyPods: spec.PodRanges, DenyServices: spec.ServiceRanges} {
+		for _, p := range list {
+			deny[encodeExemptKey(p)] = max(deny[encodeExemptKey(p)], uint8(kind))
+		}
 	}
-	allowKeys := make([][ProxyAllowKeySize]byte, 0, len(allow))
-	for _, a := range allow {
-		allowKeys = append(allowKeys, encodeProxyAllowKey(a))
+	allow := map[[ProxyAllowKeySize]byte]uint8{}
+	for _, a := range spec.Allow {
+		allow[encodeProxyAllowKey(a)] = 1
+	}
+	kept := func(v uint8) bool {
+		return (DenyKind(v) == DenyPods && spec.KeepPods) || (DenyKind(v) == DenyServices && spec.KeepServices)
 	}
 	return errors.Join(
-		replaceKeys(r.coll.Maps["proxy_deny"], denyKeys, addOnly),
-		replaceKeys(r.coll.Maps["proxy_allow"], allowKeys, false),
+		replaceKeys(r.coll.Maps["proxy_deny"], deny, kept),
+		replaceKeys(r.coll.Maps["proxy_allow"], allow, func(uint8) bool { return false }),
 	)
 }
 
-func replaceKeys[K comparable](m *ebpf.Map, want []K, addOnly bool) error {
-	keep := make(map[K]bool, len(want))
+// replaceKeys writes want and removes every other entry whose value kept refuses.
+func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, kept func(uint8) bool) error {
 	var errs []error
-	for _, k := range want {
-		keep[k] = true
-		if err := m.Put(k, uint8(1)); err != nil {
+	for k, v := range want {
+		if err := m.Put(k, v); err != nil {
 			errs = append(errs, fmt.Errorf("httpgateway: write %s: %w", m.String(), err))
 		}
-	}
-	if addOnly {
-		return errors.Join(errs...)
 	}
 	var stale []K
 	var k K
 	var v uint8
 	it := m.Iterate()
 	for it.Next(&k, &v) {
-		if !keep[k] {
+		if _, ok := want[k]; !ok && !kept(v) {
 			stale = append(stale, k)
 		}
 	}
@@ -304,22 +309,41 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("httpgateway: gateway pods (their limit stays as it is): %w", err)
 	}
-	if err := m.redirect.ReplaceProxyLimit(spec.Deny, spec.Allow, spec.Incomplete); err != nil {
+	if err := m.redirect.ReplaceProxyLimit(spec); err != nil {
 		return err // a limit not fully written is not attached to new cgroups
 	}
 	if err := m.redirect.ReplaceProxyCgroups(spec.Cgroups); err != nil {
 		return err
 	}
-	if spec.Incomplete {
-		return errors.New("httpgateway: a cluster range was never read; the gateway pod deny set keeps its old entries")
+	if len(spec.NotReady) > 0 {
+		return fmt.Errorf("httpgateway: the gateway counts as down: %s", strings.Join(spec.NotReady, "; "))
 	}
 	return nil
 }
 
-// proxyReady reports whether every gateway pod known now has the limit attached.
+// proxyReady reports whether every gateway pod known now has a complete limit attached.
 func (m *Manager) proxyReady(ctx context.Context) bool {
 	spec, err := m.opts.Proxy(ctx)
-	return err == nil && m.redirect.ProxyAttached(spec.Cgroups)
+	return err == nil && len(spec.NotReady) == 0 && m.redirect.ProxyAttached(spec.Cgroups)
+}
+
+// kickForProxy asks for a refresh at most once per RefreshInterval.
+func (m *Manager) kickForProxy() {
+	now := time.Now()
+	if m.opts.Now != nil {
+		now = m.opts.Now()
+	}
+	interval := m.opts.RefreshInterval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	last := m.proxyKick.Load()
+	if last != 0 && now.Sub(time.Unix(0, last)) < interval {
+		return
+	}
+	if m.proxyKick.CompareAndSwap(last, now.UnixNano()) {
+		m.Kick()
+	}
 }
 
 // limitedProber reports the gateway unhealthy while a gateway pod has no limit attached.
@@ -332,7 +356,7 @@ func (p limitedProber) Probe(ctx context.Context) Health {
 	h := p.Prober.Probe(ctx)
 	if !p.m.proxyReady(ctx) {
 		h.ProxyUnlimited = true
-		p.m.Kick()
+		p.m.kickForProxy()
 	}
 	return h
 }

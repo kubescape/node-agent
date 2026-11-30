@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -71,6 +72,8 @@ type Manager struct {
 
 	mu       sync.Mutex
 	rotation Rotation
+	// proxyKick is when the probe last asked for a refresh for an unlimited gateway pod (unix ns).
+	proxyKick atomic.Int64
 }
 
 // StartManager loads the redirect and starts the loops. The pinned state of an

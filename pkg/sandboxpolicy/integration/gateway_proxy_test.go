@@ -54,7 +54,8 @@ func testGatewayProxy(client *fake.Clientset, metrics metricsmanager.MetricsMana
 }
 
 func denies(spec httpgateway.ProxySpec, addr string) bool {
-	return slices.ContainsFunc(spec.Deny, func(p netip.Prefix) bool { return p.Contains(netip.MustParseAddr(addr)) })
+	all := slices.Concat(spec.Deny, spec.PodRanges, spec.ServiceRanges)
+	return slices.ContainsFunc(all, func(p netip.Prefix) bool { return p.Contains(netip.MustParseAddr(addr)) })
 }
 
 func TestGatewayProxySpec(t *testing.T) {
@@ -89,16 +90,16 @@ func TestGatewayProxySpec(t *testing.T) {
 	if !slices.Equal(spec.Cgroups, []string{"/kubepods/burstable/poduid-gw-a"}) {
 		t.Errorf("cgroups %v, want only the running host-network DaemonSet gateway pod of this node", spec.Cgroups)
 	}
-	if len(reported) != 2 {
-		t.Errorf("reported %v, want the two pods that match but are not host-network DaemonSet pods", reported)
+	if len(spec.NotReady) != 2 {
+		t.Errorf("not ready %v, want the two pods that match but are not host-network DaemonSet pods", spec.NotReady)
 	}
 	for _, addr := range []string{"169.254.169.254", "127.0.0.1", "10.244.0.5", "10.244.1.5", "192.168.1.10", "192.168.1.11", "10.96.0.1", "10.111.0.1", "fd00:ec2::23"} {
 		if !denies(spec, addr) {
 			t.Errorf("%s is not covered by the deny set %v", addr, spec.Deny)
 		}
 	}
-	if spec.Incomplete {
-		t.Error("both ranges were read, but the spec is incomplete")
+	if spec.KeepPods || spec.KeepServices {
+		t.Error("both ranges were read, but a range is kept")
 	}
 	api := httpgateway.ProxyAllow{Prefix: netip.MustParsePrefix("10.96.0.1/32"), Port: 443}
 	if !slices.Equal(spec.Allow, []httpgateway.ProxyAllow{dns, api}) {
@@ -129,8 +130,8 @@ func TestGatewayProxySpecEKS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !spec.Incomplete {
-		t.Error("neither range was read, but the spec is complete")
+	if !spec.KeepServices || len(spec.NotReady) != 2 {
+		t.Errorf("keep services %t, not ready %v: want the service range kept and both ranges reported", spec.KeepServices, spec.NotReady)
 	}
 	for _, addr := range []string{"169.254.169.254", "127.0.0.1", "10.0.1.10", "10.0.2.20", "fd00:ec2::254"} {
 		if !denies(spec, addr) {
@@ -173,9 +174,12 @@ func TestNodePodsLeavesOutTheGateway(t *testing.T) {
 		*proxyTestPod("app", "default", "node-a", nil, corev1.PodRunning),
 		*proxyTestPod("far", "default", "node-b", nil, corev1.PodRunning),
 	}
+	impostor := proxyTestPod("impostor", "kubescape", "node-a", gatewayLabels, corev1.PodRunning)
+	impostor.Spec.HostNetwork = false
+	list = append(list, *impostor)
 	got := nodePods(list, "node-a", g)
-	if len(got) != 1 || got[0].Name != "app" {
-		t.Errorf("node pods %v, want only app", got)
+	if len(got) != 2 || got[0].Name != "app" || got[1].Name != "impostor" {
+		t.Errorf("node pods %v, want app and the labelled pod that is not a host-network DaemonSet pod", got)
 	}
 }
 
@@ -237,10 +241,35 @@ func TestGatewayProxySpecEKSOverride(t *testing.T) {
 	if denies(spec, "198.51.100.10") {
 		t.Error("a public host is denied")
 	}
-	if spec.Incomplete {
-		t.Error("the configured range did not make the spec complete")
+	if len(spec.NotReady) != 0 {
+		t.Errorf("not ready %v with the configured range covering both", spec.NotReady)
+	}
+	// The override covers readiness, but the unknown service range still keeps its old entries.
+	if !spec.KeepServices {
+		t.Error("an override released the service entries of an earlier run")
 	}
 	if metrics.GatewayRangeMissing["pods"] || metrics.GatewayRangeMissing["services"] {
 		t.Errorf("range-missing metric %v, want both covered by the configured range", metrics.GatewayRangeMissing)
+	}
+}
+
+// TestGatewayProxySpecBadRangeKeeps: a detected range that does not parse keeps the entries of that range.
+func TestGatewayProxySpecBadRangeKeeps(t *testing.T) {
+	client := fake.NewSimpleClientset(
+		proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning),
+		proxyTestNode("node-a", "10.244.0.0/24", "10.0.1.10"),
+		serviceCIDR("10.96.0.0/33"),
+	)
+	var reported []error
+	g := testGatewayProxy(client, nil, &reported)
+	spec, err := g.spec(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !spec.KeepServices || spec.KeepPods {
+		t.Errorf("keep pods %t services %t, want only the service range kept", spec.KeepPods, spec.KeepServices)
+	}
+	if len(reported) == 0 {
+		t.Error("the bad range was not reported")
 	}
 }
