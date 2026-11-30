@@ -171,6 +171,67 @@ func TestExecFenceKeepsStrictRefencedRouteIsNotOwned(t *testing.T) {
 	}
 }
 
+// An owned Strict route that fails its attestation and whose refence fails
+// too: neither the route nor the fence's deny-all is established, so the
+// status reports the protection unconfirmed, never that the fence denies
+// every exec (sections and section-less).
+func TestExecFenceKeepsStrictFailedRefenceIsUnknown(t *testing.T) {
+	for _, withSections := range []bool{false, true} {
+		c, probe, writer, client := keepsStrictSetup(t, withSections)
+		b := binding()
+		if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+			t.Fatal(err)
+		}
+		probe.replaceError = keepsStrictRefusal(true)
+		probe.backend.fail = true // the held route's attestation fails
+		probe.refenceError = errors.New("fence row write failed")
+		updatePolicy(t, client, execPolicy("exec", api.ModeAudit))
+		if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+			t.Fatal("refusal not reported")
+		}
+		if len(probe.refenced) == 0 {
+			t.Fatalf("sections %v: setup: no refence was tried", withSections)
+		}
+		status := writer.reports["exec"].Status
+		ready := status.Conditions[0]
+		if ready.Reason != "ProtectionUnconfirmed" || strings.Contains(ready.Message, "denies every exec") ||
+			strings.Contains(ready.Message, "Strict policy kept") || !strings.Contains(ready.Message, keepsStrictUnknownMessage) ||
+			!strings.Contains(status.Error, "fence row write failed") {
+			t.Fatalf("sections %v: failed refence reported as %q %q (error %q)", withSections, ready.Reason, ready.Message, status.Error)
+		}
+	}
+}
+
+// The fence could not be read when it refused Strict to Audit: whether a
+// route serves the child or the fence denies its every exec is unknown, so
+// the status claims neither.
+func TestExecFenceKeepsStrictUnreadFenceIsUnknown(t *testing.T) {
+	for _, withSections := range []bool{false, true} {
+		c, probe, writer, client := keepsStrictSetup(t, withSections)
+		b := binding()
+		if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+			t.Fatal(err)
+		}
+		probe.replaceError = fmt.Errorf("exec fence: %w", &ExecFenceKeepsStrictError{Unknown: true})
+		updatePolicy(t, client, execPolicy("exec", api.ModeAudit))
+		if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+			t.Fatal("refusal not reported")
+		}
+		message := writer.reports["exec"].Status.Conditions[0].Message
+		if strings.Contains(message, "denies every exec") || strings.Contains(message, "Strict policy kept") || !strings.Contains(message, keepsStrictUnknownMessage) {
+			t.Fatalf("sections %v: unread fence reported as %q", withSections, message)
+		}
+	}
+	// Counted forms: unknown refusals next to known ones.
+	if got := keepsStrictMessage(1, 0, 2); !strings.HasPrefix(got, keepsStrictOwnedMessage+"; ") || !strings.Contains(got, "for 2 live containers whose exec protection is unknown") {
+		t.Fatalf("mixed message %q", got)
+	}
+	unknown := &keepsStrictError{unknown: true, err: ErrExecFenceKeepsStrict}
+	if o, u, n := countKeepsStrict(errors.Join(unknown, unknown)); o != 0 || u != 0 || n != 1 {
+		t.Fatalf("unknown counted %d %d %d", o, u, n)
+	}
+}
+
 // keepsStrictSetup is a controller with one Strict exec policy and the
 // probe fence, over a section backend or a section-less one. The probe's
 // backend is the exec backend either way.
@@ -193,10 +254,10 @@ func TestCountKeepsStrictCountsEachRefusalOnce(t *testing.T) {
 	owned := &keepsStrictError{owned: true, err: ErrExecFenceKeepsStrict}
 	unowned := &keepsStrictError{err: ErrExecFenceKeepsStrict}
 	joined := errors.Join(owned, fmt.Errorf("exec section: %w", owned), &protectionError{errors.Join(unowned, unowned)}, errors.New("other"))
-	if o, u := countKeepsStrict(joined); o != 1 || u != 1 {
+	if o, u, n := countKeepsStrict(joined); o != 1 || u != 1 || n != 0 {
 		t.Fatalf("counted owned %d unowned %d, want 1 and 1", o, u)
 	}
-	if o, u := countKeepsStrict(errors.New("other")); o != 0 || u != 0 {
+	if o, u, n := countKeepsStrict(errors.New("other")); o != 0 || u != 0 || n != 0 {
 		t.Fatalf("counted owned %d unowned %d in an error without refusals", o, u)
 	}
 }

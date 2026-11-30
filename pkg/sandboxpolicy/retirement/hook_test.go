@@ -456,3 +456,57 @@ func TestHookConfigFromEnv(t *testing.T) {
 		t.Fatal("revision 0 accepted")
 	}
 }
+
+// A Create of R that fails with an error other than AlreadyExists has an
+// unknown outcome: the request may have been persisted. The failed hook then
+// deletes R only when it is the request it would have created (same spec),
+// by that object's UID; never another install's request.
+func TestHookUnknownCreateCleansUpOnlyItsOwnRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		persisted bool   // the failed Create still stored R
+		existing  string // another install's request already there (namespace UID)
+		wantGone  bool   // R does not exist after the hook
+		wantDel   bool   // the hook deleted R by its UID
+	}{
+		{"persisted despite the error", true, "", true, true},
+		{"not persisted", false, "", true, false},
+		{"another install's request", false, "other-ns-uid", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var existing []runtime.Object
+			if tc.existing != "" {
+				other := testSpec()
+				other.NamespaceUID = tc.existing
+				existing = append(existing, testRequest(other, "other-uid"))
+			}
+			c := newCluster(t, []string{"n1"}, 1, existing...)
+			c.dyn.PrependReactor("create", Resource, func(a clienttesting.Action) (bool, runtime.Object, error) {
+				if tc.persisted {
+					obj := a.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+					obj.SetUID("persisted-uid")
+					obj.SetGeneration(1)
+					if err := c.dyn.Tracker().Create(GVR, obj, ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return true, nil, apierrors.NewTimeoutError("create timed out", 1)
+			})
+			code, s, line := c.run(240 * time.Second)
+			if code != 1 || s.Result != "failed" || s.UID != "" {
+				t.Fatalf("unknown create: code %d %s", code, line)
+			}
+			deletes := c.deletes()
+			if gone := c.request() == nil; gone != tc.wantGone {
+				t.Fatalf("request gone %v, want %v (deletes %+v)", gone, tc.wantGone, deletes)
+			}
+			if tc.wantDel {
+				if len(deletes) != 1 || deletes[0].GetDeleteOptions().Preconditions == nil || *deletes[0].GetDeleteOptions().Preconditions.UID != "persisted-uid" {
+					t.Fatalf("delete %+v, want one by the persisted UID", deletes)
+				}
+			} else if len(deletes) != 0 {
+				t.Fatalf("deleted %+v without its own request", deletes)
+			}
+		})
+	}
+}

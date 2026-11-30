@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -17,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
@@ -92,6 +94,39 @@ type Config struct {
 type Consumer struct {
 	cfg   Config
 	state *requestState
+	// failedMu guards failed: the request (UID and generation) whose last
+	// attempt this node reported Observed (in flight) or Failed. Watch events
+	// of that same request (its own and other nodes' status writes) do not
+	// wake Run: a failed attempt is retried after Retry. A new generation, a
+	// new UID or a deletion still wakes it.
+	failedMu sync.Mutex
+	failed   *requestKey
+}
+
+type requestKey struct {
+	uid        types.UID
+	generation int64
+}
+
+func (c *Consumer) setFailed(k *requestKey) {
+	c.failedMu.Lock()
+	defer c.failedMu.Unlock()
+	c.failed = k
+}
+
+// quiet reports whether a watch event is of the request whose last attempt
+// failed (same UID and generation, not a deletion).
+func (c *Consumer) quiet(e watch.Event) bool {
+	if e.Type == watch.Deleted {
+		return false
+	}
+	obj, ok := e.Object.(metav1.Object)
+	if !ok {
+		return false
+	}
+	c.failedMu.Lock()
+	defer c.failedMu.Unlock()
+	return c.failed != nil && c.failed.uid == obj.GetUID() && c.failed.generation == obj.GetGeneration()
 }
 
 type requestState struct {
@@ -169,12 +204,17 @@ func (c *Consumer) Run(ctx context.Context) {
 }
 
 // watch turns watch events of R into wake-ups. Events are hints only: Step
-// always reads R afresh. A failed watch is retried every Retry.
+// always reads R afresh. A failed watch is retried every Retry. After a failed
+// attempt, events of the same request are dropped (see Consumer.failed), so
+// status writes never bypass Retry.
 func (c *Consumer) watch(ctx context.Context, wake chan<- struct{}) {
 	for ctx.Err() == nil {
 		w, err := c.cfg.Dynamic.Resource(GVR).Watch(ctx, metav1.ListOptions{FieldSelector: "metadata.name=" + c.cfg.Name})
 		if err == nil {
-			for range w.ResultChan() {
+			for e := range w.ResultChan() {
+				if c.quiet(e) {
+					continue
+				}
 				select {
 				case wake <- struct{}{}:
 				default:
@@ -371,6 +411,14 @@ func (c *Consumer) write(ctx context.Context, st *requestState, phase, reason st
 		if receipt.BootID != "" {
 			e.BootID = receipt.BootID
 		}
+	}
+	// From the Observed entry of an attempt until a final entry, events of
+	// the same request (this write's own included) do not wake Run.
+	switch phase {
+	case PhaseObserved, PhaseFailed:
+		c.setFailed(&requestKey{uid: st.uid, generation: st.generation})
+	default:
+		c.setFailed(nil)
 	}
 	if err := c.cfg.Entries.WriteEntry(ctx, c.cfg.Name, e); err != nil {
 		c.cfg.Report(fmt.Errorf("fence retirement: write %s entry: %w", phase, err))

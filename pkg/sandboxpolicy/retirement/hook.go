@@ -127,11 +127,19 @@ func RunHook(ctx context.Context, cfg HookConfig) int {
 		return 0
 	}
 	h.summary.Reason = err.Error()
-	if uid != "" {
+	var unknown *createUnknownError
+	if uid != "" || errors.As(err, &unknown) {
 		// Best effort and bounded on its own: the budget may be spent.
 		delCtx, cancelDel := context.WithTimeout(context.WithoutCancel(ctx), cfg.DeleteWait)
-		if derr := cfg.Dynamic.Resource(GVR).Delete(delCtx, cfg.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); derr != nil && !apierrors.IsNotFound(derr) {
-			h.summary.Reason += fmt.Sprintf("; delete %s: %v", cfg.Name, derr)
+		if uid == "" {
+			// The create's outcome is unknown: delete R only if it is the
+			// object this hook would have created (same spec), by its UID.
+			uid = h.createdUID(delCtx, unknown.want)
+		}
+		if uid != "" {
+			if derr := cfg.Dynamic.Resource(GVR).Delete(delCtx, cfg.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); derr != nil && !apierrors.IsNotFound(derr) {
+				h.summary.Reason += fmt.Sprintf("; delete %s: %v", cfg.Name, derr)
+			}
 		}
 		cancelDel()
 	}
@@ -220,6 +228,30 @@ func (h *hook) run(ctx context.Context) (types.UID, error) {
 	}
 }
 
+// createUnknownError is a Create of R that failed with an error other than
+// AlreadyExists: the request may still have been persisted.
+type createUnknownError struct {
+	err  error
+	want *unstructured.Unstructured
+}
+
+func (e *createUnknownError) Error() string { return e.err.Error() }
+func (e *createUnknownError) Unwrap() error { return e.err }
+
+// createdUID is the UID of R when it exists, is not being deleted and has
+// want's spec (the hook's own request, created although Create reported an
+// error); "" otherwise or when it cannot be read.
+func (h *hook) createdUID(ctx context.Context, want *unstructured.Unstructured) types.UID {
+	current, err := h.cfg.Dynamic.Resource(GVR).Get(ctx, h.cfg.Name, metav1.GetOptions{})
+	if err != nil || current.GetDeletionTimestamp() != nil || !apiequality.Semantic.DeepEqual(current.Object["spec"], want.Object["spec"]) {
+		if err != nil && !apierrors.IsNotFound(err) {
+			h.summary.Reason += fmt.Sprintf("; get %s after an unknown create: %v", h.cfg.Name, err)
+		}
+		return ""
+	}
+	return current.GetUID()
+}
+
 func (h *hook) createOrAdopt(ctx context.Context, spec Spec) (*unstructured.Unstructured, error) {
 	client := h.cfg.Dynamic.Resource(GVR)
 	want := spec.Object(h.cfg.Name)
@@ -229,7 +261,7 @@ func (h *hook) createOrAdopt(ctx context.Context, spec Spec) (*unstructured.Unst
 			return created, nil
 		}
 		if !apierrors.IsAlreadyExists(err) {
-			return nil, fmt.Errorf("create %s: %w", h.cfg.Name, err)
+			return nil, &createUnknownError{err: fmt.Errorf("create %s: %w", h.cfg.Name, err), want: want}
 		}
 		current, err := client.Get(ctx, h.cfg.Name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {

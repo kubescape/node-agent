@@ -266,8 +266,8 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// witness, a refused section, the kernel runtime check), so both
 		// stay visible. The diagnostic bound cuts from the end: the other
 		// cause is shortened, never the refusal.
-		if owned, unowned := countKeepsStrict(failure); owned+unowned > 0 {
-			refusal := keepsStrictMessage(owned, unowned)
+		if owned, unowned, unknown := countKeepsStrict(failure); owned+unowned+unknown > 0 {
+			refusal := keepsStrictMessage(owned, unowned, unknown)
 			head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(refusal)-2))
 			if message = refusal; head != "" {
 				message = head + "; " + refusal

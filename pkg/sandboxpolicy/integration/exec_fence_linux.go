@@ -508,31 +508,38 @@ func (m *ExecFenceManager) BeforeReplace(_ context.Context, b sandboxpolicy.Bind
 	key := fenceBindingID(b)
 	_, err := m.beforeReplace(key, revision)
 	if errors.Is(err, errExecFenceKeepsStrict) {
-		return &sandboxpolicy.ExecFenceKeepsStrictError{Bound: m.strictChildBound(m.bindings[key])}
+		bound, readErr := m.strictChildBound(m.bindings[key])
+		return &sandboxpolicy.ExecFenceKeepsStrictError{Bound: bound, Unknown: readErr != nil}
 	}
 	return err
 }
 
 // strictChildBound reports whether the pinned row shows the child Strict and
 // bound to a native generation of this agent's live incarnation: only then
-// does a route of this agent still serve its exec. A read error, a disarmed
-// fence or a refenced child (for example after a failed Audit to Strict
-// publication) is not bound.
-func (m *ExecFenceManager) strictChildBound(v fenceBinding) bool {
+// does a route of this agent still serve its exec. A disarmed fence or a
+// refenced child (for example after a failed Audit to Strict publication)
+// is not bound. A read error establishes neither: it is returned.
+func (m *ExecFenceManager) strictChildBound(v fenceBinding) (bool, error) {
 	s, err := m.kernel.Snapshot()
-	if err != nil || s.LiveIncarnation == 0 {
-		return false
+	if err != nil {
+		return false, err
+	}
+	if s.LiveIncarnation == 0 {
+		return false, nil
 	}
 	state, found, err := m.kernel.ReadPod(v.pod)
-	if err != nil || !found {
-		return false
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
 	}
 	for _, c := range state.Children {
 		if c.ChildRef == v.child {
-			return c.Mode == rf.Strict && c.Owner == s.LiveIncarnation && c.Generation != 0
+			return c.Mode == rf.Strict && c.Owner == s.LiveIncarnation && c.Generation != 0, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (m *ExecFenceManager) RetainNativeBinding(_ context.Context, b sandboxpolicy.Binding, revision string) (func(), error) {

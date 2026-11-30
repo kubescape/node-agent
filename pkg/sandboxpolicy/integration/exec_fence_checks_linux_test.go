@@ -172,22 +172,25 @@ func (f strictReadFake) ReadPod(id uint64) (rf.PodState, bool, error) {
 // A keeps-Strict refusal is bound only when the fence can read the child and
 // sees it bound: a Snapshot or ReadPod error, a pod row that is not found and
 // a child missing from the row each report it unbound, even when the row
-// would otherwise show it bound to the live route.
+// would otherwise show it bound to the live route. A read error establishes
+// nothing: it is reported unknown (neither bound nor denied), unlike a row
+// read as absent or without the child.
 func TestExecFenceKeepsStrictUnreadableChildIsUnbound(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		arrange func(*ExecFenceManager, *runtimeFenceFake)
 		bound   bool
+		unknown bool
 	}{
-		{"readable and bound (control)", func(*ExecFenceManager, *runtimeFenceFake) {}, true},
+		{"readable and bound (control)", func(*ExecFenceManager, *runtimeFenceFake) {}, true, false},
 		{"snapshot error", func(m *ExecFenceManager, f *runtimeFenceFake) {
 			m.kernel = strictReadFake{runtimeFenceFake: f, snapshotErr: errors.New("snapshot unreadable")}
-		}, false},
+		}, false, true},
 		{"pod read error", func(m *ExecFenceManager, f *runtimeFenceFake) {
 			m.kernel = strictReadFake{runtimeFenceFake: f, readErr: errors.New("pod unreadable")}
-		}, false},
-		{"pod row not found", func(_ *ExecFenceManager, f *runtimeFenceFake) { f.state.Revision = 0 }, false},
-		{"child not in the row", func(_ *ExecFenceManager, f *runtimeFenceFake) { f.state.Children[0].ChildRef.ID = 99 }, false},
+		}, false, true},
+		{"pod row not found", func(_ *ExecFenceManager, f *runtimeFenceFake) { f.state.Revision = 0 }, false, false},
+		{"child not in the row", func(_ *ExecFenceManager, f *runtimeFenceFake) { f.state.Children[0].ChildRef.ID = 99 }, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, f, b := testFenceManager()
@@ -200,8 +203,8 @@ func TestExecFenceKeepsStrictUnreadableChildIsUnbound(t *testing.T) {
 			tc.arrange(m, f)
 			err := m.BeforeReplace(t.Context(), b, "r")
 			var refusal *sandboxpolicy.ExecFenceKeepsStrictError
-			if !errors.Is(err, errExecFenceKeepsStrict) || !errors.As(err, &refusal) || refusal.Bound != tc.bound {
-				t.Fatalf("refusal %#v (%v), want bound %v", refusal, err, tc.bound)
+			if !errors.Is(err, errExecFenceKeepsStrict) || !errors.As(err, &refusal) || refusal.Bound != tc.bound || refusal.Unknown != tc.unknown {
+				t.Fatalf("refusal %#v (%v), want bound %v unknown %v", refusal, err, tc.bound, tc.unknown)
 			}
 		})
 	}

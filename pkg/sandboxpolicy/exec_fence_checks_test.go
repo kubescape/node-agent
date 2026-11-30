@@ -5,6 +5,7 @@ package sandboxpolicy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -489,5 +490,71 @@ func TestExecFenceMirrorPodRecreationRetiresOldBindingFirst(t *testing.T) {
 	}
 	if _, published := backend.plans[bindingKey(recreated)]; !published || !slices.Equal(probe.moved, []string{old.ContainerID, recreated.ContainerID}) || len(probe.removed) != 0 {
 		t.Fatalf("new binding not handed over: plans %v moved %v removed %v", backend.plans, probe.moved, probe.removed)
+	}
+}
+
+// An exec-section withdrawal of an inherited Off census that does not
+// commit and cannot confirm the route leaves the binding unconfirmed (as
+// withdrawHoldingExec and withdrawSealed do), with an error even when the
+// backend returned none.
+func TestExecFenceManagedWithdrawalNotCommittedIsUnconfirmed(t *testing.T) {
+	c, probe, execBackend, _, _, _, _ := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce))
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	old, ok := c.active[key]
+	if !ok || old.protectionUnconfirmed {
+		t.Fatalf("setup: binding %+v (owned %v)", old, ok)
+	}
+	probe.inherited = true
+	execBackend.withdrawFail, execBackend.protectionUnconfirmed = true, true
+	if err := c.withdrawManagedFence(t.Context(), b, old, true); err == nil {
+		t.Fatal("uncommitted exec withdrawal not reported")
+	}
+	if got := c.active[key]; !got.protectionUnconfirmed {
+		t.Fatalf("binding after an uncommitted, unconfirmed exec withdrawal claimed confirmed: %+v", got)
+	}
+	if len(probe.removed) != 0 {
+		t.Fatalf("fence child Off without a committed withdrawal: %v", probe.removed)
+	}
+}
+
+// A committed native withdrawal of an explicit removal whose fence
+// withdrawal fails keeps the removal intent in its tombstone: the retry
+// (which runs without explicit intent) completes ExecFence.Withdrawn before
+// the tombstone is cleared, and keeps the tombstone while it still fails.
+func TestExecFenceWithdrawnTombstoneKeepsRemovalIntent(t *testing.T) {
+	c, backend, _, _ := setup(t, execPolicy("exec", api.ModeEnforce))
+	probe := &reconcileFenceProbe{backend: backend}
+	c.options.ExecFence = probe
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	old := c.active[key]
+	probe.withdrawnError = errors.New("fence row write failed")
+	if err := c.withdrawWithIntent(t.Context(), old, true); err == nil {
+		t.Fatal("failed fence withdrawal not reported")
+	}
+	tomb, pending := c.withdrawals[key]
+	if !pending || !tomb.fenceWithdrawPending {
+		t.Fatalf("tombstone %+v (pending %v), want the fence withdrawal pending", tomb, pending)
+	}
+	// Still failing: the tombstone stays.
+	if err := c.withdraw(t.Context(), tomb); err == nil {
+		t.Fatal("retry with a failing fence withdrawal reported success")
+	}
+	if tomb, pending = c.withdrawals[key]; !pending || !tomb.fenceWithdrawPending || len(probe.removed) != 0 {
+		t.Fatalf("tombstone %+v (pending %v) removed %v", tomb, pending, probe.removed)
+	}
+	probe.withdrawnError = nil
+	if err := c.withdraw(t.Context(), tomb); err != nil {
+		t.Fatal(err)
+	}
+	if _, pending := c.withdrawals[key]; pending || !slices.Equal(probe.removed, []string{b.ContainerID}) {
+		t.Fatalf("retry did not complete the fence withdrawal: pending %v removed %v", pending, probe.removed)
 	}
 }

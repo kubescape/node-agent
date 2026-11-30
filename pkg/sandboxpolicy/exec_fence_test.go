@@ -34,6 +34,8 @@ type reconcileFenceProbe struct {
 	moved           []string
 	removed         []string
 	refenced        []string
+	refenceError    error
+	withdrawnError  error
 	deactivated     []string
 }
 
@@ -89,6 +91,9 @@ func (p *reconcileFenceProbe) VerifyAndMove(_ context.Context, b Binding, revisi
 }
 
 func (p *reconcileFenceProbe) Withdrawn(_ context.Context, b Binding) error {
+	if p.withdrawnError != nil {
+		return p.withdrawnError
+	}
 	if _, live := p.backend.plans[bindingKey(b)]; live {
 		return fmt.Errorf("attempted Off before native withdrawal commit")
 	}
@@ -101,7 +106,7 @@ func (p *reconcileFenceProbe) Withdrawn(_ context.Context, b Binding) error {
 
 func (p *reconcileFenceProbe) Refence(_ context.Context, b Binding) error {
 	p.refenced = append(p.refenced, b.ContainerID)
-	return nil
+	return p.refenceError
 }
 
 func (p *reconcileFenceProbe) Deactivate(_ context.Context, b Binding) error {

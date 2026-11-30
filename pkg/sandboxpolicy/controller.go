@@ -76,6 +76,10 @@ type installed struct {
 	// ioUringHeld: an Audit binding whose tasks held io_uring rings opened
 	// before it (ReplaceResult.IoUringHeld).
 	ioUringHeld bool
+	// fenceWithdrawPending (a tombstone): the native withdrawal committed
+	// for an explicit removal but ExecFence.Withdrawn failed; the retry must
+	// complete it before the tombstone is cleared.
+	fenceWithdrawPending bool
 }
 
 type Controller struct {
@@ -1430,7 +1434,9 @@ func (c *Controller) attest(ctx context.Context, old installed) error {
 		if c.options.ExecFence != nil {
 			// This is an explicit coordinator action after a read-only
 			// backend attestation, not a mutation hidden in that API.
-			err = errors.Join(err, c.options.ExecFence.Refence(ctx, old.binding))
+			if refErr := c.options.ExecFence.Refence(ctx, old.binding); refErr != nil {
+				err = errors.Join(err, &execRefenceError{refErr})
+			}
 		}
 		return &protectionError{err}
 	}
@@ -1466,9 +1472,10 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 			// Audit to Strict publication leaves an owned Audit route and a
 			// refenced Strict child that denies every exec).
 			var bound *ExecFenceKeepsStrictError
-			owned = owned && errors.As(refusal, &bound) && bound.Bound
+			attested := errors.As(refusal, &bound)
+			owned = owned && attested && bound.Bound && !bound.Unknown
 			if errors.Is(refusal, ErrExecFenceKeepsStrict) {
-				refusal = &keepsStrictError{owned: owned, err: refusal}
+				refusal = &keepsStrictError{owned: owned, unknown: attested && bound.Unknown, err: refusal}
 			}
 			if !hasSections {
 				// Refusing new publication does not revoke a healthy last-good
@@ -1476,7 +1483,8 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 				if _, owned := c.active[key]; owned {
 					attestErr := c.attest(ctx, old)
 					if attestErr != nil {
-						disownKeepsStrict(refusal)
+						var refenceFailed *execRefenceError
+						disownKeepsStrict(refusal, !errors.As(attestErr, &refenceFailed))
 					}
 					return errors.Join(refusal, attestErr)
 				}
@@ -1499,8 +1507,15 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 			// A held exec route that still attests keeps its handover:
 			// refencing it would deny every exec of a healthy Strict child.
 			if attestErr := sections.AttestExec(ctx, binding); attestErr != nil {
-				err = errors.Join(err, attestErr, c.options.ExecFence.Refence(ctx, binding))
-				disownKeepsStrict(census)
+				refErr := c.options.ExecFence.Refence(ctx, binding)
+				if refErr != nil {
+					// Neither the route nor the fence is established: the
+					// protection is unconfirmed, not deny-all.
+					err = errors.Join(err, &protectionError{errors.Join(attestErr, &execRefenceError{refErr}, errProtectionUnconfirmed)})
+				} else {
+					err = errors.Join(err, attestErr)
+				}
+				disownKeepsStrict(census, refErr == nil)
 			}
 		}
 	} else {
@@ -1633,6 +1648,15 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 	if sections, ok := c.backend.(execSections); ok {
 		result, err := sections.WithdrawExec(ctx, binding)
 		if !result.Committed {
+			// As in withdrawSealed: a withdrawal that did not commit and
+			// cannot confirm the route leaves it unconfirmed.
+			if result.ProtectionUnconfirmed && hasOld {
+				old.protectionUnconfirmed = true
+				c.active[bindingKey(binding)] = old
+			}
+			if err == nil {
+				err = fmt.Errorf("backend returned withdrawal success without committing removal")
+			}
 			return err
 		}
 		if hasOld {
@@ -1701,8 +1725,12 @@ func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicit
 	key := bindingKey(old.binding)
 	result, err := c.backend.Withdraw(ctx, old.binding)
 	if result.Committed {
-		if explicitPolicyRemoval && c.options.ExecFence != nil {
-			err = errors.Join(err, c.fenceWithdrawn(ctx, old.binding, result))
+		// A tombstone keeps the removal intent until the fence withdrawal
+		// completes (a retry runs without explicit intent).
+		if (explicitPolicyRemoval || old.fenceWithdrawPending) && c.options.ExecFence != nil {
+			fenceErr := c.fenceWithdrawn(ctx, old.binding, result)
+			old.fenceWithdrawPending = fenceErr != nil
+			err = errors.Join(err, fenceErr)
 		}
 		delete(c.active, key)
 		if err != nil {
