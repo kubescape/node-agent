@@ -1,9 +1,16 @@
 package tracers
 
 import (
+	"context"
 	"net/netip"
 	"testing"
 	"time"
+
+	gadgetcontext "github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-context"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadgets"
+	iglogger "github.com/inspektor-gadget/inspektor-gadget/pkg/logger"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/socketenricher"
 
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
@@ -96,7 +103,7 @@ func TestDNSAnswerHook(t *testing.T) {
 	var hook dnscache.Hook
 	var got []dnscache.Answer
 	hook.Set(func(a dnscache.Answer) { got = append(got, a) })
-	dt := NewDNSTracer(nil, nil, nil, nil, nil, nil, WithDNSAnswerHook(&hook, true))
+	dt := NewDNSGatewayTracer(nil, nil, nil, &hook)
 
 	dt.deliverAnswer(p.set(t, true, "api.anthropic.com.", 2, "1.2.3.4,2001::1", 42), p.f)
 	dt.deliverAnswer(p.set(t, true, "api.anthropic.com.", 1, "", 0), p.f) // a CNAME-only answer
@@ -116,53 +123,56 @@ func TestDNSAnswerHook(t *testing.T) {
 	assert.Equal(t, dnscache.Answer{Name: "api.anthropic.com.", Addrs: []netip.Addr{netip.MustParseAddr("1.2.3.4")}}, got[0], "no fields: everything unknown")
 }
 
-func TestDNSTracerHandleQueue(t *testing.T) {
-	for _, queue := range []bool{true, false} {
-		p := newDNSPacket(t)
-		var hook dnscache.Hook
-		answers, queued := 0, 0
-		hook.Set(func(dnscache.Answer) { answers++ })
-		dt := NewDNSTracer(nil, nil, nil, func(utils.K8sEvent, string, uint32) { queued++ }, nil, nil, WithDNSAnswerHook(&hook, queue))
-		p.set(t, true, "api.anthropic.com.", 1, "1.2.3.4", 42)
-		dt.handle(p.ds, p.data, p.f)
-		assert.Equal(t, 1, answers, "queue=%v: the hook always sees the answer", queue)
-		want := 0
-		if queue {
-			want = 1
-		}
-		assert.Equal(t, want, queued, "queue=%v", queue)
-	}
-}
-
-func TestDNSTracerOptions(t *testing.T) {
-	hook := &dnscache.Hook{}
-	build := func(cfg config.Config) *DNSTracer {
-		return NewDNSTracer(nil, nil, nil, nil, nil, nil, dnsTracerOptions(cfg, hook)...)
-	}
-	gateway := config.Config{EnableSandboxPolicy: true}
-	gateway.SandboxPolicyGateway.Enabled = true
-	dt := build(gateway)
-	assert.Same(t, hook, dt.answers)
-	assert.True(t, dt.noQueue, "gateway only: nothing is queued")
-
-	withTracing := gateway
-	withTracing.EnableNetworkTracing = true
-	assert.False(t, build(withTracing).noQueue, "network tracing still gets its events")
-
-	gatewayNoHook := NewDNSTracer(nil, nil, nil, nil, nil, nil, dnsTracerOptions(gateway, nil)...)
-	assert.True(t, gatewayNoHook.noQueue, "gateway only with no hook: still nothing queued")
-
-	off := build(config.Config{EnableNetworkTracing: true})
-	assert.Nil(t, off.answers)
-	assert.False(t, off.noQueue)
-}
-
-func TestDNSTracerEnabledForGateway(t *testing.T) {
+func TestDNSTracerIsTheRuntimeOneOnly(t *testing.T) {
 	dt := &DNSTracer{}
 	cfg := config.Config{EnableSandboxPolicy: true}
+	cfg.SandboxPolicyGateway.Enabled = true
+	assert.False(t, dt.IsEnabled(cfg), "the gateway alone does not start the runtime DNS tracer")
+	cfg.EnableNetworkTracing = true
+	assert.True(t, dt.IsEnabled(cfg))
+	assert.Empty(t, dnsTracerOptions(config.Config{EnableNetworkTracing: true}))
+	assert.Len(t, dnsTracerOptions(config.Config{EnableRuntimeDetection: true}), 1)
+}
+
+func TestDNSGatewayTracerEnabled(t *testing.T) {
+	dt := &DNSGatewayTracer{}
+	cfg := config.Config{EnableSandboxPolicy: true, EnableNetworkTracing: true}
 	assert.False(t, dt.IsEnabled(cfg))
 	cfg.SandboxPolicyGateway.Enabled = true
-	assert.True(t, dt.IsEnabled(cfg), "the gateway's DNS feed needs the tracer")
+	assert.True(t, dt.IsEnabled(cfg), "the gateway's DNS feed has its own tracer")
 	cfg.DDns = true
 	assert.False(t, dt.IsEnabled(cfg))
+	assert.Equal(t, utils.DnsGatewayEventType, dt.GetEventType(), "its own key, so it does not replace the runtime DNS tracer")
+}
+
+// The socket-map fill the review reproduced hides packets only while the mount namespace filter is on.
+func TestDNSGatewayTracerTurnsOffTheMntnsFilter(t *testing.T) {
+	gadgetCtx := gadgetcontext.New(context.Background(), dnsImageName)
+	gadgetCtx.SetVar(gadgets.FilterByMntNsName, true) // what the kube manager's PreStart does
+	instance, err := noMntnsFilter().InstantiateDataOperator(gadgetCtx, nil)
+	require.NoError(t, err)
+	require.NoError(t, instance.(operators.PreStart).PreStart(gadgetCtx))
+	v, _ := gadgetCtx.GetVar(gadgets.FilterByMntNsName)
+	assert.Equal(t, false, v)
+	assert.Greater(t, noMntnsFilter().Priority(), -1, "runs after the kube manager (priority -1)")
+
+	dt := NewDNSGatewayTracer(nil, nil, nil, &dnscache.Hook{})
+	var names []string
+	for _, op := range dt.dataOperators() {
+		if op != nil {
+			names = append(names, op.Name())
+		}
+		_, enricher := op.(*socketenricher.SocketEnricher)
+		assert.False(t, enricher, "no socket enricher: attribution is by network namespace")
+	}
+	assert.Contains(t, names, "dnsGatewayNoMntnsFilter")
+}
+
+func TestLostCountingLogger(t *testing.T) {
+	hook := &dnscache.Hook{}
+	l := lostCountingLogger{Logger: iglogger.DefaultLogger(), answers: hook}
+	l.Warnf("reading event: lost %d samples", uint64(7))
+	l.Warnf("something else %d", uint64(3))
+	assert.Equal(t, uint64(7), hook.TakeLost())
+	assert.Zero(t, hook.TakeLost())
 }

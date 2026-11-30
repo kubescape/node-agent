@@ -261,6 +261,8 @@ const (
 	BpfEventType          EventType = "bpf"
 	CapabilitiesEventType EventType = "capabilities"
 	DnsEventType          EventType = "dns"
+	// DnsGatewayEventType keys the sandbox gateway's own DNS tracer; its events never enter the queue.
+	DnsGatewayEventType EventType = "dnsGateway"
 	// DnsQueryRuleEventType is not a tracer event type. It is the rule-selection
 	// alias for DNS queries and error responses forwarded to the rule manager
 	// (see RuleEventType); such events still report DnsEventType from
