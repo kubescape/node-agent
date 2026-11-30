@@ -31,6 +31,9 @@ func TestMatch(t *testing.T) {
 		{"*.openai.azure.com", "a_b.openai.azure.com", false},
 		{"*.openai.azure.com", "-a.openai.azure.com", false},
 		{"api.anthropic.com", "api..anthropic.com", false},
+		{"*.openai.azure.com", ".openai.azure.com", false},
+		{"*.openai.azure.com", "..openai.azure.com", false},
+		{"*.openai.azure.com", "a..openai.azure.com", false},
 	}
 	for _, c := range cases {
 		if got := Match(c.pattern, c.name); got != c.want {

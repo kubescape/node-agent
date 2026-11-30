@@ -183,3 +183,34 @@ func TestHook(t *testing.T) {
 	var nilHook *Hook
 	nilHook.Deliver(Answer{})
 }
+
+func TestCacheAddReturnsTheMergedSet(t *testing.T) {
+	t.Parallel()
+	c, _ := newTestCache(Options{})
+	_, _, _ = c.Add(podA, "api.anthropic.com", addrs("1.1.1.1"), 5000)
+	held, _, _ := c.Add(podA, "api.anthropic.com", addrs("2.2.2.2", "2.2.2.2"), 5000)
+	if want := addrs("1.1.1.1", "2.2.2.2"); !slices.Equal(held, want) {
+		t.Errorf("held %v, want every address the name holds, once: %v", held, want)
+	}
+}
+
+func TestCacheCapsIgnoreExpiredEntries(t *testing.T) {
+	t.Parallel()
+	c, clock := newTestCache(Options{MaxNames: 2, MaxNamesPerScope: 1, MaxAddrs: 1})
+	_, _, _ = c.Add(podA, "a.openai.azure.com", addrs("1.1.1.1"), 2000)
+	_, _, _ = c.Add(podB, "b.openai.azure.com", addrs("1.1.1.1"), 2000)
+	clock.now = 3000 // both expired, no Expire ran
+	if held, _, err := c.Add(podA, "a.openai.azure.com", addrs("2.2.2.2"), 9000); err != nil || !slices.Equal(held, addrs("2.2.2.2")) {
+		t.Errorf("held %v err %v: an expired address took the name's only slot", held, err)
+	}
+	if _, _, err := c.Add(podA, "c.openai.azure.com", addrs("3.3.3.3"), 9000); !errors.Is(err, ErrScopeFull) {
+		t.Errorf("err %v, want the live name to keep the scope full", err)
+	}
+	clock.now = 10000
+	if _, _, err := c.Add(podA, "c.openai.azure.com", addrs("3.3.3.3"), 19000); err != nil {
+		t.Errorf("err %v: an expired name took the scope's only slot", err)
+	}
+	if _, _, err := c.Add(podB, "d.openai.azure.com", addrs("4.4.4.4"), 19000); err != nil {
+		t.Errorf("err %v: expired names filled the node cap", err)
+	}
+}
