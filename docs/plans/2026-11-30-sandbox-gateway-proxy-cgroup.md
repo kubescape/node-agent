@@ -128,7 +128,9 @@ reverted and the test is seen failing.
   over the fixed deny set, nor the metadata addresses. The selector needs a
   positive term, and only host-network DaemonSet pods are attached.
 - The getsockopt program zeroes `optlen` over a page on calls it passes on.
-- Open: how to learn the pod and service ranges on EKS VPC CNI.
+- Where the ranges cannot be detected (EKS VPC CNI), `sandboxPolicyGatewayExemptCIDRs`
+  is denied to the gateway pods too, and counts as the missing ranges; exact
+  private endpoints inside it go into `sandboxPolicyGatewayProxyAllowedDestinations`.
 
 ## Not in this change
 

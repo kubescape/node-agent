@@ -537,7 +537,7 @@ Redirects a bound pod's TLS connections to AI addresses into the node's sandbox 
 | `sandboxPolicyGatewayLookupSocket` | string | `/run/kubescape-sandbox/lookup.sock` | Unix socket for workload lookups; empty serves none |
 | `sandboxPolicyGatewayTrustNamespace` | string | node-agent's namespace | Namespace of the `sandbox-gateway-trust` ConfigMap |
 | `sandboxPolicyGatewayStaticAIAddresses` | []string | `[]` | IP addresses written to every bound pod's AI address set |
-| `sandboxPolicyGatewayExemptCIDRs` | []string | `[]` | Destinations that are never redirected, on top of the cluster's pod and service ranges and the node's addresses |
+| `sandboxPolicyGatewayExemptCIDRs` | []string | `[]` | Destinations that are never redirected, on top of the cluster's pod and service ranges and the node's addresses. Also denied to the gateway's own pods: set it to the VPC range where the ranges cannot be detected (EKS VPC CNI) |
 | `sandboxPolicyGatewayProbeInterval` | duration | `500ms` | Time between health probe rounds |
 | `sandboxPolicyGatewayProbeTimeout` | duration | `400ms` | Timeout of one round |
 | `sandboxPolicyGatewayHealthyFor` | duration | `10s` | How long the gateway must stay healthy before a fail-open window ends |

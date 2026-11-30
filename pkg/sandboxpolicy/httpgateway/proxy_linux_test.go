@@ -44,6 +44,9 @@ var (
 	node6Host     = netip.MustParseAddr("2001:db8::10")
 	public6Host   = netip.MustParseAddr("2001:db8::20")
 	loopback6Host = netip.MustParseAddr("::1")
+	vpcPod        = netip.MustParseAddr("10.0.5.5")
+	vpcClusterIP  = netip.MustParseAddr("10.0.200.1")
+	vpcEndpoint   = netip.MustParseAddr("10.0.9.9")
 )
 
 func init() {
@@ -245,7 +248,7 @@ func newProxyEnv(t *testing.T) *proxyEnv {
 	ip("link", "add", dev, "type", "dummy")
 	t.Cleanup(func() { _ = exec.Command("ip", "link", "del", dev).Run() })
 	ip("link", "set", dev, "up")
-	for _, a := range []netip.Addr{publicHost, linkLocalHost, clusterIP, dnsClusterIP, podHost, allowedPod, nodeHost} {
+	for _, a := range []netip.Addr{publicHost, linkLocalHost, clusterIP, dnsClusterIP, podHost, allowedPod, nodeHost, vpcPod, vpcClusterIP, vpcEndpoint} {
 		ip("addr", "add", a.String()+"/32", "dev", dev)
 	}
 	for _, a := range []netip.Addr{node6Host, public6Host} {
@@ -260,6 +263,7 @@ func newProxyEnv(t *testing.T) *proxyEnv {
 		netip.AddrPortFrom(dnsClusterIP, 53), netip.AddrPortFrom(dnsClusterIP, 54), netip.AddrPortFrom(podHost, 443),
 		netip.AddrPortFrom(allowedPod, 8080), netip.AddrPortFrom(nodeHost, 10250), netip.AddrPortFrom(loopbackHost, 443),
 		netip.AddrPortFrom(node6Host, 443), netip.AddrPortFrom(public6Host, 443), netip.AddrPortFrom(loopback6Host, 18460),
+		netip.AddrPortFrom(vpcPod, 443), netip.AddrPortFrom(vpcClusterIP, 443), netip.AddrPortFrom(vpcEndpoint, 443), netip.AddrPortFrom(vpcEndpoint, 8443),
 	} {
 		p.serveCounted(a)
 	}
@@ -306,7 +310,7 @@ func rel(dir string) string { return strings.TrimPrefix(dir, testCgroupRoot) }
 // limit writes the test's deny and allow sets and attaches to the proxy cgroup.
 func (p *proxyEnv) limit() {
 	p.t.Helper()
-	deny, bad := ProxyDenySet([]string{"10.251.0.0/16"}, []string{"10.250.0.0/16"}, []string{nodeHost.String(), node6Host.String()})
+	deny, bad := ProxyDenySet([]string{"10.251.0.0/16"}, []string{"10.250.0.0/16"}, []string{nodeHost.String(), node6Host.String()}, nil)
 	if len(bad) > 0 {
 		p.t.Fatal(bad)
 	}
@@ -783,7 +787,7 @@ func TestProxyIncompleteKeepsDeny(t *testing.T) {
 	if !refused() {
 		t.Fatal("ClusterIP not refused before the restart")
 	}
-	fixed, _ := ProxyDenySet(nil, nil, []string{nodeHost.String()})
+	fixed, _ := ProxyDenySet(nil, nil, []string{nodeHost.String()}, nil)
 	m := &Manager{redirect: p.redirect, opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
 		return ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: fixed, Incomplete: true}, nil
 	}}}
@@ -807,7 +811,7 @@ func TestProxyIncompleteKeepsDeny(t *testing.T) {
 // TestProxyReadiness: the probe reports the gateway unlimited until every gateway pod cgroup has the programs.
 func TestProxyReadiness(t *testing.T) {
 	p := newProxyEnv(t)
-	deny, _ := ProxyDenySet(nil, nil, nil)
+	deny, _ := ProxyDenySet(nil, nil, nil, nil)
 	cgroups := []string{rel(p.proxy)}
 	m := &Manager{redirect: p.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
 		return ProxySpec{Cgroups: cgroups, Deny: deny}, nil
@@ -836,5 +840,46 @@ func TestProxyReadiness(t *testing.T) {
 	cgroups = nil
 	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
 		t.Error("healthy with no gateway pod limited at all")
+	}
+}
+
+// TestProxyEKSOverride: with no detected ranges, the configured VPC range is denied and an allowed private endpoint is reached.
+func TestProxyEKSOverride(t *testing.T) {
+	p := newProxyEnv(t)
+	deny, bad := ProxyDenySet(nil, nil, []string{nodeHost.String()}, []string{"10.0.0.0/16"})
+	if len(bad) > 0 {
+		t.Fatal(bad)
+	}
+	endpoint, err := ParseProxyAllow(netip.AddrPortFrom(vpcEndpoint, 443).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.redirect.ReplaceProxyLimit(deny, []ProxyAllow{endpoint}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name    string
+		dst     netip.AddrPort
+		refused bool
+	}{
+		{"pod in the VPC", netip.AddrPortFrom(vpcPod, 443), true},
+		{"ClusterIP in the VPC", netip.AddrPortFrom(vpcClusterIP, 443), true},
+		{"allowed private endpoint", netip.AddrPortFrom(vpcEndpoint, 443), false},
+		{"private endpoint, another port", netip.AddrPortFrom(vpcEndpoint, 8443), true},
+		{"public host", netip.AddrPortFrom(publicHost, 443), false},
+	} {
+		got := p.role(p.proxy, "dial,-,"+c.dst.String())
+		if c.refused && !strings.Contains(got, eperm) {
+			t.Errorf("%s from the proxy: %q, want refused", c.name, got)
+		}
+		if !c.refused && got != "reached "+c.dst.String() {
+			t.Errorf("%s from the proxy: %q, want reached", c.name, got)
+		}
+		if got := p.role(p.sibling, "dial,-,"+c.dst.String()); got != "reached "+c.dst.String() {
+			t.Errorf("%s from a sibling: %q, want reached", c.name, got)
+		}
 	}
 }

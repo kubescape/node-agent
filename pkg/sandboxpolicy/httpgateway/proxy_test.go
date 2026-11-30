@@ -64,11 +64,11 @@ func TestParseProxyAllow(t *testing.T) {
 }
 
 func TestProxyDenySet(t *testing.T) {
-	set, bad := ProxyDenySet([]string{"10.244.0.0/16"}, []string{"10.96.0.0/12", "nope"}, []string{"192.168.1.10", "2001:db8::10"})
+	set, bad := ProxyDenySet([]string{"10.244.0.0/16"}, []string{"10.96.0.0/12", "nope"}, []string{"192.168.1.10", "2001:db8::10"}, []string{"10.0.0.0/16"})
 	if !slices.Equal(bad, []string{"nope"}) {
 		t.Errorf("bad %v", bad)
 	}
-	for _, want := range []string{"127.0.0.0/8", "0.0.0.0/8", "169.254.0.0/16", "::1/128", "::/128", "fe80::/10", "fd00:ec2::/32", "10.244.0.0/16", "10.96.0.0/12", "192.168.1.10/32", "2001:db8::10/128"} {
+	for _, want := range []string{"127.0.0.0/8", "0.0.0.0/8", "169.254.0.0/16", "::1/128", "::/128", "fe80::/10", "fd00:ec2::/32", "10.244.0.0/16", "10.96.0.0/12", "192.168.1.10/32", "2001:db8::10/128", "10.0.0.0/16"} {
 		if !slices.Contains(set, netip.MustParsePrefix(want)) {
 			t.Errorf("%s is not in the deny set %v", want, set)
 		}

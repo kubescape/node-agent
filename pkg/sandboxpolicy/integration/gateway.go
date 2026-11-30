@@ -229,7 +229,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		trust = s.options.AgentNamespace
 	}
 	// One cached read of the cluster ranges serves the exempt set and the gateway pod limit.
-	ranges := &gatewayRanges{reader: &ClusterCIDRReader{}, client: s.options.Kubernetes, metrics: s.options.Metrics, now: time.Now}
+	ranges := &gatewayRanges{reader: &ClusterCIDRReader{}, client: s.options.Kubernetes, metrics: s.options.Metrics, now: time.Now, override: len(o.ExemptCIDRs) > 0}
 	proxy := s.newGatewayProxy(ranges)
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	if err := proxy.watch(watchCtx); err != nil {

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -84,9 +85,9 @@ func parseProxyAllow(s string) (ProxyAllow, error) {
 	return ProxyAllow{}, fmt.Errorf("%q is not ip:port, a CIDR or an IP address", s)
 }
 
-// ProxyDenySet is the fixed ranges, the pod and service ranges and the nodes' addresses; bad holds what did not parse.
-func ProxyDenySet(podCIDRs, serviceCIDRs, nodeAddresses []string) (set []netip.Prefix, bad []string) {
-	return ExemptSet(podCIDRs, serviceCIDRs, nodeAddresses, FixedProxyDeny)
+// ProxyDenySet is the fixed ranges, the pod and service ranges, the nodes' addresses and extra; bad holds what did not parse.
+func ProxyDenySet(podCIDRs, serviceCIDRs, nodeAddresses, extra []string) (set []netip.Prefix, bad []string) {
+	return ExemptSet(podCIDRs, serviceCIDRs, nodeAddresses, append(slices.Clone(FixedProxyDeny), extra...))
 }
 
 // encodeProxyAllowKey is the LPM key: port in network order (0: any), then the address, IPv4 mapped.

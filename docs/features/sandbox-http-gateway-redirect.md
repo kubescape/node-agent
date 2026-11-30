@@ -255,7 +255,8 @@ The SNI is never used.
 programs refuse (EPERM) a destination in `proxy_deny` unless `proxy_allow` has
 it. The deny set is loopback, `0.0.0.0/8`, `169.254.0.0/16` (cloud metadata),
 `::1`, `::`, `fe80::/10`, `fd00:ec2::/32` (the EC2 IPv6 services), the
-cluster's pod and service ranges and every node's addresses. The allow set is
+cluster's pod and service ranges, every node's addresses and
+`sandboxPolicyGatewayExemptCIDRs`. The allow set is
 `sandboxPolicyGatewayProxyAllowedDestinations` plus the API server address
 node-agent itself uses (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`).
 An allow entry is one address and port, or a range on every port. A range that
@@ -273,11 +274,21 @@ export, and nothing leaks.
 The cluster ranges come from the reader the `network` section uses. On a
 VPC-routed CNI (EKS VPC CNI) nodes have no pod range, and the service range
 needs `list` on `networking.k8s.io/servicecidrs`, which the chart's node-agent
-ClusterRole does not grant yet. A range that is unknown is reported: a warning
-in the log and the gauge `node_agent.sandbox_gateway.cluster_range_missing`
-(`part` = `pods` or `services`). While a range has never been read in this
-process, deny entries are added and none are removed, so a restart cannot
-shrink the set a previous run wrote. The ranges are read at most every 30
+ClusterRole does not grant yet. Where detection fails, the operator sets
+`sandboxPolicyGatewayExemptCIDRs`, which is both the redirect's exempt set and
+part of the gateway pod deny set; with it set, no range counts as missing. A
+range that is still unknown is reported: a warning in the log and the gauge
+`node_agent.sandbox_gateway.cluster_range_missing` (`part` = `pods` or
+`services`). While a range has never been read in this process and no
+override is set, deny entries are added and none are removed, so a restart
+cannot shrink the set a previous run wrote.
+
+On EKS with the VPC CNI, set `sandboxPolicyGatewayExemptCIDRs` to the VPC
+range (for example `10.0.0.0/16`), which holds the pods and nodes, plus the
+service range if it lies outside the VPC. A private endpoint inside it that
+the gateway must reach (a PrivateLink or Azure private endpoint for an AI
+provider) goes into `sandboxPolicyGatewayProxyAllowedDestinations` as one
+address and port, for example `10.0.9.9:443`. The ranges are read at most every 30
 seconds; the Nodes and the gateway pods come from informer caches.
 
 The gateway's pods are the pods on the node in

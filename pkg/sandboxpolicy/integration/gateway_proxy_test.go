@@ -210,3 +210,37 @@ func TestAPIServerAllow(t *testing.T) {
 		t.Error("no API server address gave an entry")
 	}
 }
+
+// TestGatewayProxySpecEKSOverride: the configured VPC range covers what detection misses, and counts as present.
+func TestGatewayProxySpecEKSOverride(t *testing.T) {
+	client := fake.NewSimpleClientset(
+		proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning),
+		proxyTestNode("node-a", "", "10.0.1.10"),
+	)
+	client.PrependReactor("list", "servicecidrs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "networking.k8s.io", Resource: "servicecidrs"}, "", errors.New("no RBAC"))
+	})
+	metrics := &metricsmanager.MetricsMock{}
+	var reported []error
+	g := testGatewayProxy(client, metrics, &reported)
+	g.extraDeny = []string{"10.0.0.0/16"}
+	g.ranges.override = true
+	spec, err := g.spec(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{"10.0.5.5", "10.0.200.1", "169.254.169.254"} {
+		if !denies(spec, addr) {
+			t.Errorf("%s is not covered by the deny set %v", addr, spec.Deny)
+		}
+	}
+	if denies(spec, "198.51.100.10") {
+		t.Error("a public host is denied")
+	}
+	if spec.Incomplete {
+		t.Error("the configured range did not make the spec complete")
+	}
+	if metrics.GatewayRangeMissing["pods"] || metrics.GatewayRangeMissing["services"] {
+		t.Errorf("range-missing metric %v, want both covered by the configured range", metrics.GatewayRangeMissing)
+	}
+}

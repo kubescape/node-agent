@@ -35,6 +35,8 @@ type gatewayRanges struct {
 	client  kubernetes.Interface
 	metrics metricsmanager.MetricsManager
 	now     func() time.Time
+	// override: configured ranges (sandboxPolicyGatewayExemptCIDRs) stand in for a range detection misses.
+	override bool
 
 	mu      sync.Mutex
 	at      time.Time
@@ -52,6 +54,7 @@ func (g *gatewayRanges) read(ctx context.Context) (ranges sandboxpolicy.ClusterC
 		g.observeMissing(err)
 	}
 	podsKnown, svcKnown = g.reader.Known()
+	podsKnown, svcKnown = podsKnown || g.override, svcKnown || g.override
 	return g.last, podsKnown, svcKnown, err
 }
 
@@ -61,7 +64,7 @@ func (g *gatewayRanges) observeMissing(err error) {
 		g.missing = map[string]bool{}
 	}
 	for part, list := range map[string][]string{"pods": g.last.Pods, "services": g.last.Services} {
-		missing := len(list) == 0
+		missing := len(list) == 0 && !g.override
 		if g.metrics != nil {
 			g.metrics.SetSandboxGatewayRangeMissing(part, missing)
 		}
@@ -80,6 +83,7 @@ type gatewayProxy struct {
 	namespace string
 	selector  labels.Selector
 	allow     []httpgateway.ProxyAllow
+	extraDeny []string // sandboxPolicyGatewayExemptCIDRs, for ranges detection misses
 	ranges    *gatewayRanges
 	// nodes and pods are informer caches (nil: the API server is asked).
 	nodes corelisters.NodeLister
@@ -100,7 +104,7 @@ func (s *Service) newGatewayProxy(ranges *gatewayRanges) *gatewayProxy {
 		selector = labels.Nothing()
 	}
 	return &gatewayProxy{
-		client: s.options.Kubernetes, nodeName: s.options.NodeName, namespace: namespace, selector: selector, allow: o.ProxyAllow, ranges: ranges,
+		client: s.options.Kubernetes, nodeName: s.options.NodeName, namespace: namespace, selector: selector, allow: o.ProxyAllow, extraDeny: o.ExemptCIDRs, ranges: ranges,
 		podCgroup: func(pod *corev1.Pod) (string, bool) {
 			layout, known, _, _, _ := s.podCgroupLayout()
 			if !known {
@@ -196,7 +200,7 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 	if readErr != nil {
 		g.report(fmt.Errorf("gateway pod limit: cluster ranges: %w", readErr))
 	}
-	deny, bad := httpgateway.ProxyDenySet(ranges.Pods, ranges.Services, nodeAddrs)
+	deny, bad := httpgateway.ProxyDenySet(ranges.Pods, ranges.Services, nodeAddrs, g.extraDeny)
 	if len(bad) > 0 {
 		g.report(fmt.Errorf("gateway pod limit: ranges that do not parse: %v", bad))
 	}
