@@ -52,7 +52,7 @@ type ManagerOptions struct {
 	// Report receives errors that do not stop the manager (nil drops them).
 	Report func(error)
 	// Notice receives informational summaries, such as the DNS feed's dropped answers (nil drops them).
-	Notice func(string)
+	Notice func(msg string, warn bool)
 	// OnStatus is called when a policy's status may have changed.
 	OnStatus func()
 	// Now replaces the clock (tests).

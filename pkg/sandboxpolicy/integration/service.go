@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	stdmaps "maps"
-	"net/netip"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -189,9 +188,9 @@ type Service struct {
 	gateway atomic.Pointer[httpgateway.Manager]
 	// gatewayWG tracks the gateway startup retries.
 	gatewayWG sync.WaitGroup
-	// dnsCluster is the last detected cluster DNS (nil: none yet), read at dnsAt.
+	// dnsCurrent is the nameservers pods may use, read at dnsAt.
 	dnsMu      sync.Mutex
-	dnsCluster []netip.Addr
+	dnsCurrent gatewayDNS
 	dnsAt      time.Time
 }
 

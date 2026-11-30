@@ -274,6 +274,8 @@ type SandboxPolicyGatewayConfig struct {
 	DNSResolveInterval time.Duration `mapstructure:"sandboxPolicyGatewayDNSResolveInterval"`
 	// DNSServers replace the detected cluster DNS addresses (kube-system/kube-dns and NodeLocal DNSCache) the feed trusts answers from.
 	DNSServers []string `mapstructure:"sandboxPolicyGatewayDNSServers"`
+	// DNSService is the cluster DNS service, "<namespace>/<name>", whose addresses and endpoints are trusted.
+	DNSService string `mapstructure:"sandboxPolicyGatewayDNSService"`
 }
 
 // Validate checks the gateway keys of an enabled gateway redirect.
@@ -285,6 +287,9 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 		if port < 1 || port > 65535 {
 			return fmt.Errorf("%s must be a port number, got %d", name, port)
 		}
+	}
+	if ns, name, ok := strings.Cut(g.DNSService, "/"); g.DNSService != "" && (!ok || ns == "" || name == "") {
+		return fmt.Errorf("sandboxPolicyGatewayDNSService must be <namespace>/<name>, got %q", g.DNSService)
 	}
 	for name, path := range map[string]string{"sandboxPolicyGatewayLookupSocket": g.LookupSocket, "sandboxPolicyGatewaySightingsSocket": g.SightingsSocket} {
 		if path != "" && (!filepath.IsAbs(path) || filepath.Clean(path) != path) {
@@ -338,6 +343,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayStaticAIAddresses", []string{})
 	viper.SetDefault("sandboxPolicyGatewayExemptCIDRs", []string{})
 	viper.SetDefault("sandboxPolicyGatewayDNSServers", []string{})
+	viper.SetDefault("sandboxPolicyGatewayDNSService", "kube-system/kube-dns")
 	viper.SetDefault("sandboxPolicyGatewayProbeInterval", 500*time.Millisecond)
 	viper.SetDefault("sandboxPolicyGatewayProbeTimeout", 400*time.Millisecond)
 	viper.SetDefault("sandboxPolicyGatewayHealthyFor", 10*time.Second)

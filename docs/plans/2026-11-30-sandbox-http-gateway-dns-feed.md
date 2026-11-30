@@ -191,6 +191,16 @@ Tests, failing first (`dnsfeed_test.go` unless noted):
   reposted every 5 minutes. Pre-resolution uses fully qualified names and
   retries a failure after 30 seconds.
 
+- A second review found the gadget's query pairing fails open (its shared
+  1,024-entry query map, filled by unanswered queries, zeroed every later
+  answer's latency) and that shared caps let a self-poisoning pod starve
+  others. node-agent now pairs responses with queries in Go, per namespace;
+  each binding has its own share of names and entries, its own sighting
+  tokens and its own cache scope (keyed by binding id, so a reused namespace
+  inode inherits nothing); the node scope has room of its own. Nameservers
+  come from the kubelet's settings and a configurable DNS service, and
+  loopback addresses are never trusted.
+
 ## Not in this ticket
 
 - `dnsName` in the `network` section: making it enforceable needs the

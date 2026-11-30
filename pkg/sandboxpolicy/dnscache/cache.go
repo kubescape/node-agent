@@ -175,9 +175,7 @@ func (c *Cache) deleteLocked(scope uint64, name string) {
 	}
 }
 
-// Add records addresses for a wanted name in one scope. It returns every live
-// address the name now holds in that scope, sorted, whether one became live,
-// and why any were dropped.
+// Add records a wanted name's addresses in a scope; it returns all its live addresses there, whether one became live, and any drop.
 func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64) (held []netip.Addr, changed bool, err error) {
 	name = Normalize(name)
 	now := c.opts.Now()

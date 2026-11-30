@@ -1169,7 +1169,8 @@ func TestDNSFeedOnKernelMaps(t *testing.T) {
 	if matched, missed, wrong := e.counts(); matched+missed+wrong != 0 {
 		t.Errorf("before the answer the gateway saw %d connections", matched+missed+wrong)
 	}
-	feed.Answer(dnscache.Answer{Name: "ai.test.", Addrs: []netip.Addr{aiHost}, TTL: 2 * time.Second, HasTTL: true, NetNS: pod.NetNSID, Inbound: true, Matched: true, Server: dns})
+	feed.Answer(dnscache.Answer{IsQuery: true, Name: "ai.test.", NetNS: pod.NetNSID, ID: 7, LocalPort: 40001, Server: dns})
+	feed.Answer(dnscache.Answer{Name: "ai.test.", Addrs: []netip.Addr{aiHost}, TTL: 2 * time.Second, HasTTL: true, NetNS: pod.NetNSID, Inbound: true, ID: 7, LocalPort: 40001, Server: dns})
 	if res := one(); res.Replies["gateway"] != 1 {
 		t.Errorf("after the answer: replies %v errors %v, want the gateway", res.Replies, res.Errors)
 	}

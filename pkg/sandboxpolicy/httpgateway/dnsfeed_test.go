@@ -41,6 +41,8 @@ type feedEnv struct {
 	asked    []string
 	reported []string
 	errors   []string
+	warned   bool
+	nextID   uint16
 }
 
 const sec = uint64(time.Second)
@@ -68,7 +70,7 @@ func newFeedEnv(t *testing.T, opts ...func(*FeedOptions)) *feedEnv {
 			return nil, errors.New("no such host")
 		},
 		Report: func(err error) { e.errors = append(e.errors, err.Error()) },
-		Notice: func(msg string) { e.reported = append(e.reported, msg) },
+		Notice: func(msg string, warn bool) { e.reported = append(e.reported, msg); e.warned = e.warned || warn },
 	}
 	for _, fn := range opts {
 		fn(&o)
@@ -100,7 +102,21 @@ func (e *feedEnv) bind(pods map[uint32]Pod) {
 
 // answer delivers a response pod uid received from the cluster DNS for a query it sent.
 func (e *feedEnv) answer(uid, name string, ttl time.Duration, addrs ...string) {
-	e.deliver(dnscache.Answer{Name: name, TTL: ttl, HasTTL: true, NetNS: netnsOf(uid), Inbound: true, Matched: true, Server: clusterDNS}, addrs...)
+	e.answerFrom(uid, clusterDNS, name, ttl, addrs...)
+}
+
+// answerFrom delivers a query pod uid sent to server and the response it received.
+func (e *feedEnv) answerFrom(uid string, server netip.Addr, name string, ttl time.Duration, addrs ...string) {
+	q := e.query(uid, server, name)
+	e.deliver(dnscache.Answer{Name: name, TTL: ttl, HasTTL: true, NetNS: q.NetNS, Inbound: true, ID: q.ID, LocalPort: q.LocalPort, Server: server}, addrs...)
+}
+
+// query delivers a query pod uid sent to server, from a port and id of its own.
+func (e *feedEnv) query(uid string, server netip.Addr, name string) dnscache.Answer {
+	e.nextID++
+	q := dnscache.Answer{IsQuery: true, Name: name, NetNS: netnsOf(uid), ID: e.nextID, LocalPort: 30000 + e.nextID, Server: server}
+	e.feed.Answer(q)
+	return q
 }
 
 func (e *feedEnv) deliver(a dnscache.Answer, addrs ...string) {
@@ -174,30 +190,46 @@ func TestFeedForgedAnswerDoesNotReachAnotherPod(t *testing.T) {
 		1: feedPod("a", nil, []string{"*.openai.azure.com"}, nil),
 		2: feedPod("b", nil, []string{"*.openai.azure.com"}, nil),
 	})
-	forged := dnscache.Answer{Name: "myres.openai.azure.com", TTL: time.Minute, HasTTL: true, NetNS: netnsOf("a"), Inbound: true, Matched: true, Server: clusterDNS}
-	e.deliver(forged, "6.6.6.6")
+	// Pod a answers its own query: only binding 1 may get it.
+	e.answer("a", "myres.openai.azure.com", time.Minute, "6.6.6.6")
 	if got := e.maps.set(2); len(got) != 0 {
 		t.Errorf("binding 2 holds %v after pod a's answer", got)
 	}
+	q := e.query("b", clusterDNS, "myres.openai.azure.com")
+	resp := func(mod func(*dnscache.Answer)) dnscache.Answer {
+		a := dnscache.Answer{Name: q.Name, TTL: time.Minute, HasTTL: true, NetNS: q.NetNS, Inbound: true, ID: q.ID, LocalPort: q.LocalPort, Server: clusterDNS}
+		mod(&a)
+		return a
+	}
 	for name, a := range map[string]dnscache.Answer{
-		"sent by pod a, seen in pod b": {Inbound: false, Matched: true, NetNS: netnsOf("b"), Server: clusterDNS},
-		"no query paired with it":      {Inbound: true, Matched: false, NetNS: netnsOf("b"), Server: clusterDNS},
-		"not from b's nameserver":      {Inbound: true, Matched: true, NetNS: netnsOf("b"), Server: netip.MustParseAddr("10.0.0.66")},
-		"unknown namespace":            {Inbound: true, Matched: true, NetNS: 77, Server: clusterDNS},
-		"no namespace":                 {Inbound: true, Matched: true, Server: clusterDNS},
+		"sent, not received":          resp(func(a *dnscache.Answer) { a.Inbound = false }),
+		"another transaction id":      resp(func(a *dnscache.Answer) { a.ID++ }),
+		"another port":                resp(func(a *dnscache.Answer) { a.LocalPort++ }),
+		"another name":                resp(func(a *dnscache.Answer) { a.Name = "other.openai.azure.com" }),
+		"not from the query's server": resp(func(a *dnscache.Answer) { a.Server = netip.MustParseAddr("10.0.0.66") }),
+		"pod a's namespace":           resp(func(a *dnscache.Answer) { a.NetNS = netnsOf("a") }),
+		"unknown namespace":           resp(func(a *dnscache.Answer) { a.NetNS = 77 }),
+		"no namespace":                resp(func(a *dnscache.Answer) { a.NetNS = 0 }),
 	} {
-		a.Name, a.TTL, a.HasTTL = "myres.openai.azure.com", time.Minute, true
 		e.deliver(a, "6.6.6.7")
 		if got := e.maps.set(2); len(got) != 0 {
 			t.Errorf("%s: binding 2 holds %v", name, got)
 		}
 	}
+	// Paired, but the server is not one pod b uses.
+	e.answerFrom("b", netip.MustParseAddr("8.8.8.8"), "myres.openai.azure.com", time.Minute, "6.6.6.8")
+	if got := e.maps.set(2); len(got) != 0 {
+		t.Errorf("not b's nameserver: binding 2 holds %v", got)
+	}
 	e.sweep()
-	want := []string{"no-bound-pod=2", "not-the-pods-nameserver=1", "no-matching-query=1", "sent-not-received=1"}
+	want := []string{"no-bound-pod=2", "not-the-pods-nameserver=1", "no-matching-query=5", "sent-not-received=1"}
 	for _, w := range want {
 		if len(e.reported) == 0 || !strings.Contains(e.reported[len(e.reported)-1], w) {
 			t.Errorf("reported %v, want %s counted", e.reported, w)
 		}
+	}
+	if !e.warned {
+		t.Error("unpaired and unattributed drops were not a warning")
 	}
 }
 
@@ -510,7 +542,7 @@ func TestFeedRetriesAFailedPreResolve(t *testing.T) {
 	if len(e.asked) != 1 {
 		t.Errorf("asked %v: retried before the back-off", e.asked)
 	}
-	e.wall = e.wall.Add(feedRetryFailedAfter)
+	e.wall = e.wall.Add(feedRetryAfter)
 	if err := e.feed.ResolveNew(context.Background(), []Pod{pod}); err != nil || len(e.asked) != 2 {
 		t.Errorf("asked %v err %v, want a retry after the back-off", e.asked, err)
 	}
@@ -625,7 +657,7 @@ func TestFeedDropNoticeIsForPolicyHostsAndRateLimited(t *testing.T) {
 	t.Parallel()
 	e := newFeedEnv(t)
 	e.bind(map[uint32]Pod{1: feedPod("a", []string{"api.anthropic.com"}, nil, nil)})
-	unrelated := dnscache.Answer{Name: "pypi.org", Addrs: []netip.Addr{netip.MustParseAddr("9.9.9.9")}, Inbound: false}
+	unrelated := dnscache.Answer{Name: "pypi.org", Addrs: []netip.Addr{netip.MustParseAddr("9.9.9.9")}}
 	for range 5 {
 		e.feed.Answer(unrelated)
 	}
@@ -633,9 +665,9 @@ func TestFeedDropNoticeIsForPolicyHostsAndRateLimited(t *testing.T) {
 	if len(e.reported) != 0 || len(e.errors) != 0 {
 		t.Errorf("notices %v errors %v for DNS traffic no policy asks for", e.reported, e.errors)
 	}
-	e.deliver(dnscache.Answer{Name: "api.anthropic.com", Inbound: false, Matched: true, NetNS: netnsOf("a"), Server: clusterDNS}, "6.6.6.6")
+	e.deliver(dnscache.Answer{Name: "api.anthropic.com", Inbound: false, NetNS: netnsOf("a"), Server: clusterDNS}, "6.6.6.6")
 	e.sweep()
-	e.deliver(dnscache.Answer{Name: "api.anthropic.com", Inbound: false, Matched: true, NetNS: netnsOf("a"), Server: clusterDNS}, "6.6.6.6")
+	e.deliver(dnscache.Answer{Name: "api.anthropic.com", Inbound: false, NetNS: netnsOf("a"), Server: clusterDNS}, "6.6.6.6")
 	e.sweep()
 	if len(e.reported) != 1 || !strings.Contains(e.reported[0], "sent-not-received=1") || len(e.errors) != 0 {
 		t.Errorf("notices %v errors %v, want one notice, not an error", e.reported, e.errors)
@@ -665,5 +697,194 @@ func TestFeedResolvesAWaitingPodsHostAgainAndPrunes(t *testing.T) {
 	_ = e.feed.ResolveNew(context.Background(), nil)
 	if len(e.feed.tried) != 0 {
 		t.Errorf("tried %v, want hosts no pod lists pruned", e.feed.tried)
+	}
+}
+
+// The reviewer's exhaustion scenario: unanswered queries from pod a must not stop pod b.
+func TestFeedQueryFloodDoesNotStopAnotherPod(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.bind(map[uint32]Pod{
+		1: feedPod("a", nil, []string{"*.openai.azure.com"}, nil),
+		2: feedPod("b", nil, []string{"*.openai.azure.com"}, nil),
+	})
+	own := e.query("a", clusterDNS, "mine.openai.azure.com")
+	for i := range 2000 {
+		e.query("a", netip.MustParseAddr("192.0.2.1"), fmt.Sprintf("q%d.openai.azure.com", i))
+	}
+	e.answer("b", "myres.openai.azure.com", time.Minute, "5.6.7.8")
+	if got := addrSet(e.maps.set(2)); !slices.Equal(got, []string{"5.6.7.8"}) {
+		t.Errorf("pod b's matched answer after pod a's 2000 unanswered queries: %v", got)
+	}
+	// Pod a's flood evicts only its own oldest queries.
+	e.deliver(dnscache.Answer{Name: own.Name, TTL: time.Minute, HasTTL: true, NetNS: own.NetNS, Inbound: true, ID: own.ID, LocalPort: own.LocalPort, Server: clusterDNS}, "5.6.7.9")
+	if got := e.maps.set(1); len(got) != 0 {
+		t.Errorf("pod a's evicted query still paired: %v", got)
+	}
+	e.answer("a", "late.openai.azure.com", time.Minute, "5.6.7.10")
+	if got := addrSet(e.maps.set(1)); !slices.Equal(got, []string{"5.6.7.10"}) {
+		t.Errorf("pod a's own new query after its flood: %v", got)
+	}
+	e.feed.qmu.Lock()
+	n := len(e.feed.queries[netnsOf("a")])
+	e.feed.qmu.Unlock()
+	if n > DefaultQueriesPerNS {
+		t.Errorf("%d queries kept for pod a, want at most %d", n, DefaultQueriesPerNS)
+	}
+}
+
+func TestFeedQueryExpires(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.bind(map[uint32]Pod{1: feedPod("a", []string{"api.anthropic.com"}, nil, nil)})
+	q := e.query("a", clusterDNS, "api.anthropic.com")
+	e.wall = e.wall.Add(DefaultQueryTTL + time.Second)
+	e.deliver(dnscache.Answer{Name: q.Name, TTL: time.Minute, HasTTL: true, NetNS: q.NetNS, Inbound: true, ID: q.ID, LocalPort: q.LocalPort, Server: clusterDNS}, "1.1.1.1")
+	if got := e.maps.set(1); len(got) != 0 {
+		t.Errorf("a response to a query past its TTL was applied: %v", got)
+	}
+	e.query("a", clusterDNS, "api.anthropic.com")
+	e.sweep()
+	e.feed.qmu.Lock()
+	n := len(e.feed.queries[netnsOf("a")])
+	e.feed.qmu.Unlock()
+	if n != 1 {
+		t.Errorf("%d queries kept, want only the live one", n)
+	}
+	e.wall = e.wall.Add(DefaultQueryTTL + time.Second)
+	e.sweep()
+	e.feed.qmu.Lock()
+	n = len(e.feed.queries[netnsOf("a")])
+	e.feed.qmu.Unlock()
+	if n != 0 {
+		t.Errorf("%d queries kept past their TTL", n)
+	}
+}
+
+// The reviewer's starvation scenario: pods that fill their own share leave room for the next one.
+func TestFeedBindingShareLeavesRoomForOthers(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t, func(o *FeedOptions) { o.MaxLearnedPerBinding = 2; o.MaxLearned = 100 })
+	pods := map[uint32]Pod{}
+	for i, uid := range []string{"a", "b", "c", "d"} {
+		pods[uint32(i+1)] = feedPod(uid, nil, []string{"*.openai.azure.com"}, nil)
+	}
+	e.bind(pods)
+	for _, uid := range []string{"a", "b", "c"} {
+		for i := range 10 {
+			e.answer(uid, fmt.Sprintf("n%d.openai.azure.com", i), time.Minute, fmt.Sprintf("10.9.%d.%d", uid[0], i))
+		}
+	}
+	for id := uint32(1); id <= 3; id++ {
+		if got := len(e.maps.set(id)); got != 2 {
+			t.Errorf("binding %d holds %d learned entries, want its share of 2", id, got)
+		}
+	}
+	e.answer("d", "mine.openai.azure.com", time.Minute, "5.5.5.5")
+	if got := addrSet(e.maps.set(4)); !slices.Equal(got, []string{"5.5.5.5"}) {
+		t.Errorf("binding 4 after three pods filled their shares: %v", got)
+	}
+}
+
+func TestFeedPreResolvedIsNotLearned(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t, func(o *FeedOptions) { o.MaxLearnedPerBinding = 1 })
+	e.dns["api.anthropic.com"] = []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("1.1.1.2")}
+	pod := feedPod("a", []string{"api.anthropic.com"}, []string{"*.openai.azure.com"}, nil)
+	if err := e.feed.ResolveNew(context.Background(), []Pod{pod}); err != nil {
+		t.Fatal(err)
+	}
+	e.bind(map[uint32]Pod{1: pod})
+	e.answer("a", "x.openai.azure.com", time.Minute, "5.5.5.5")
+	if got := addrSet(e.maps.set(1)); !slices.Equal(got, []string{"1.1.1.1", "1.1.1.2", "5.5.5.5"}) {
+		t.Errorf("%v, want both pre-resolved addresses and the one learned entry the share allows", got)
+	}
+	if got := e.feed.bindings[1].learned; got != 1 {
+		t.Errorf("learned count %d, want 1: pre-resolved addresses are not learned", got)
+	}
+}
+
+func TestFeedNodeScopeNeverRefusedByLearnedNames(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.feed.cache = dnscache.New(dnscache.Options{MaxNames: 1, Now: func() uint64 { return e.clock }})
+	e.dns["api.anthropic.com"] = []netip.Addr{netip.MustParseAddr("1.1.1.1")}
+	pod := feedPod("a", []string{"api.anthropic.com"}, []string{"*.openai.azure.com"}, nil)
+	e.bind(map[uint32]Pod{1: pod})
+	e.answer("a", "x.openai.azure.com", time.Minute, "5.5.5.5") // fills the namespaces' room
+	if err := e.feed.ResolveNew(context.Background(), []Pod{pod}); err != nil {
+		t.Fatalf("pre-resolution refused while namespaces are full: %v", err)
+	}
+	if _, ok := e.maps.set(1)[netip.MustParseAddr("1.1.1.1")]; !ok {
+		t.Errorf("%v, want the pre-resolved address", addrSet(e.maps.set(1)))
+	}
+}
+
+func TestFeedSightingTokensAreTheBindingsOwn(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.bind(map[uint32]Pod{
+		1: feedPod("a", nil, []string{"*.openai.azure.com"}, nil),
+		2: feedPod("b", nil, []string{"*.openai.azure.com"}, nil),
+	})
+	for i := range 2 * DefaultSightingBurst {
+		e.answer("a", fmt.Sprintf("junk%d.openai.azure.com", i), time.Minute, "10.9.9.9")
+	}
+	e.post()
+	e.answer("b", "mine.openai.azure.com", time.Minute, "5.5.5.5")
+	e.post()
+	if last := e.posts[len(e.posts)-1]; last.Name != "mine.openai.azure.com" || !slices.Equal(last.BindingIDs, []uint32{2}) {
+		t.Errorf("last post %+v: pod a's flood spent pod b's tokens", last)
+	}
+	if got := e.feed.bindings[2].tokens; got != DefaultSightingBurst-1 {
+		t.Errorf("binding 2 has %v tokens, want one spent on its own name", got)
+	}
+}
+
+func TestFeedReusedNamespaceIsAnotherBinding(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	podA := feedPod("a", nil, []string{"*.openai.azure.com"}, nil)
+	e.bind(map[uint32]Pod{1: podA})
+	e.answer("a", "x.openai.azure.com", time.Minute, "6.6.6.6")
+	q := e.query("a", clusterDNS, "y.openai.azure.com")
+	// Pod a is gone; pod c gets the same namespace inode.
+	podC := feedPod("c", nil, []string{"*.openai.azure.com"}, nil)
+	podC.NetNSID = podA.NetNSID
+	e.bind(map[uint32]Pod{2: podC})
+	if got := e.maps.set(2); len(got) != 0 {
+		t.Errorf("binding 2 inherited %v from the namespace's previous pod", got)
+	}
+	e.deliver(dnscache.Answer{Name: q.Name, TTL: time.Minute, HasTTL: true, NetNS: q.NetNS, Inbound: true, ID: q.ID, LocalPort: q.LocalPort, Server: clusterDNS}, "6.6.6.7")
+	if got := e.maps.set(2); len(got) != 0 {
+		t.Errorf("a query of the previous pod was paired for the new one: %v", got)
+	}
+}
+
+func TestFeedKeepsNoQueriesOfUnboundNamespaces(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.bind(map[uint32]Pod{1: feedPod("a", []string{"api.anthropic.com"}, nil, nil)})
+	for range 10 {
+		e.query("z", clusterDNS, "api.anthropic.com")
+	}
+	e.feed.qmu.Lock()
+	n := len(e.feed.queries)
+	e.feed.qmu.Unlock()
+	if n != 0 {
+		t.Errorf("queries kept for %d namespaces, want none for a namespace no pod is bound in", n)
+	}
+}
+
+func TestFeedNeverTrustsALoopbackNameserver(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	resolved := netip.MustParseAddr("127.0.0.53")
+	pod := feedPod("a", []string{"api.anthropic.com"}, nil, nil)
+	pod.DNSServers = append(pod.DNSServers, resolved)
+	e.bind(map[uint32]Pod{1: pod})
+	e.answerFrom("a", resolved, "api.anthropic.com", time.Minute, "6.6.6.6")
+	if got := e.maps.set(1); len(got) != 0 {
+		t.Errorf("%v from a loopback nameserver the pod itself could run", got)
 	}
 }

@@ -104,19 +104,28 @@ has only the pre-resolved exact hosts.
 
 **Which answers count, and for whom.** The gadget reports DNS packets in both
 directions in every network namespace, so a pod could send a forged response
-as easily as receive a real one. The feed applies an answer only when all of
-these hold, and counts every other one as dropped:
+as easily as receive a real one. The hook gets queries as well as responses,
+and the feed applies a response only when all of these hold, counting every
+other one as dropped:
 
-- the packet was received (`PACKET_HOST`), not sent;
-- the gadget paired it with a query the same thread sent (its latency is set,
-  which needs the same thread and the same transaction id);
+- it was received (`PACKET_HOST`), not sent;
 - its network namespace is a bound pod's (a host-network pod has none of its
   own and gets no answers);
-- it came from one of that pod's nameservers: the cluster DNS for a
-  `ClusterFirst` pod (the `kube-system/kube-dns` service address, its
-  endpoints, and NodeLocal DNSCache at `169.254.20.10`, or
-  `sandboxPolicyGatewayDNSServers` when set), the node's `resolv.conf` for a
-  `Default` pod, and the pod's own `dnsConfig.nameservers`.
+- node-agent paired it, in Go, with a query sent from that namespace in the
+  last 10 seconds: same name and transaction id, sent from the port the
+  response arrives on, to the address the response comes from. The feed keeps
+  at most 256 queries per namespace, and a full table drops that namespace's
+  own oldest query, so one pod's unanswered queries never affect another's.
+  The gadget's own pairing (`latency_ns`) is not used: its query map is shared
+  by the node and fills up;
+- it came from one of that pod's nameservers: for a `ClusterFirst` pod the
+  kubelet's `clusterDNS`, the cluster DNS service's address and endpoints
+  (`sandboxPolicyGatewayDNSService`, default `kube-system/kube-dns`) and
+  NodeLocal DNSCache at `169.254.20.10`, or `sandboxPolicyGatewayDNSServers`
+  when set; for a `Default` pod the kubelet's `resolvConf` file; and the pod's
+  own `dnsConfig.nameservers`. The kubelet's settings come from its flags or
+  its config file. A loopback address is never trusted: any pod can listen on
+  its own loopback.
 
 An answer then goes to that pod's binding only, for a name its own lists
 cover: a name in `decrypt.exactHosts`, or under a `decrypt.hostPatterns` entry,
@@ -125,23 +134,32 @@ Pattern syntax, the pattern width rule (`CheckWidth`, with the shared test
 vectors), the hostname check and the passthrough subtraction are the node
 controller's, so node-agent redirects exactly the names the gateway can
 decrypt. A pattern that fails the width rule covers nothing and its traffic
-stays direct.
+stays direct. The cache scope of a binding is its binding id, which is never
+reused, so a pod that gets a namespace inode another pod had inherits nothing
+from it.
 
-**Trust model.** A pod can still put addresses into its own binding's set, by
-running its own resolver or forging a response in its own namespace. That is
-the same class as a hardcoded IP or DNS over HTTPS: it changes only which of
-the pod's own connections go through the gateway, and the kernel `network`
-rules are the backstop for where it may connect. It cannot reach another
-pod's set.
+**Trust model.** What is guaranteed: a response counts only for the binding of
+the pod in whose namespace it was received, and only within that binding's
+share. A pod can still put addresses into its own set, by running its own
+resolver behind one of its nameservers or forging a response in its own
+namespace (with `NET_RAW`). That is the same class as a hardcoded IP or DNS
+over HTTPS: it changes only which of the pod's own connections go through the
+gateway, and the kernel `network` rules are the backstop for where it may
+connect. Its effect on other pods is bounded by the caps below: it can fill
+its own share and no more.
 
-**Caps.** The name cache (`pkg/sandboxpolicy/dnscache`) is scoped per network
-namespace, with a node scope for pre-resolved hosts. It holds at most 4,096
-names, 64 per namespace and 16 addresses per name and scope; an address it does
-not take is not written either. Entries written from pods' own answers are
-capped at 16,384 for the node, well below the 65,536 `ai_dsts` holds.
-Pre-resolved addresses are in the node scope and do not count against these
-caps, so a pod's answers can never push them out. Every drop (by reason) is
-reported once per sweep.
+**Caps.** The name cache (`pkg/sandboxpolicy/dnscache`) is scoped per
+binding, with a node scope for pre-resolved hosts. Bindings hold at most 64
+names each and 16,384 in all, with 16 addresses per name; the node scope has
+its own room of 4,096 names, so pods' answers never take it and a pre-resolved
+host is refused only when policies list more than that (reported as an
+error). An address the cache does not take is not written either. Entries
+written from a pod's own answers are capped at 256 per binding and 32,768 in
+all, well below the 65,536 `ai_dsts` holds; pre-resolved entries count against
+neither. Drops by reason are counted (`Feed.DropCounts`) and summarised at most
+once a minute: at Info, or as a warning when answers were unpaired or
+unattributed, since those send pattern hosts direct (exact hosts stay covered
+by pre-resolution).
 
 **Expiry: the answer's TTL.** The gadget has no TTL field, but node-agent's
 own DNS operator decodes the whole message, so it keeps the lowest TTL of the
@@ -181,7 +199,9 @@ to the node controller's `POST /v1/sightings` on
 it. It posts when the name becomes live (its first answer, or the first after
 all its addresses expired) and when that set of bindings changes, not on every
 answer and not when only the addresses rotate. Each binding may post 20
-sightings at once and one more every 3 seconds; a name over the limit waits.
+sightings at once and one more every 3 seconds, from its own tokens: a name
+waits in the queue of the binding that learned it, and a name another binding
+already sighted costs nothing.
 A post that fails is retried on the next sweep, and every live learned name is
 posted again every 5 minutes, so a node controller that restarted or evicted
 a name learns it back. Exact hosts and pre-resolved names are never posted:

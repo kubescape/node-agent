@@ -39,6 +39,8 @@ type GatewayOptions struct {
 	Gate        httpgateway.GateConfig
 	// DNSServers replace the detected cluster DNS addresses when set.
 	DNSServers []netip.Addr
+	// DNSService is the cluster DNS service, "<namespace>/<name>", whose endpoints are trusted too.
+	DNSService string
 	// DNS configures the DNS feed of the AI address sets (nil Answers: no tracer answers, pre-resolution only).
 	DNS httpgateway.DNSOptions
 }
@@ -261,8 +263,14 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		Rotation: func(ctx context.Context) (httpgateway.Rotation, error) {
 			return httpgateway.ReadRotation(ctx, s.options.Kubernetes, trust)
 		},
-		Report:   func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
-		Notice:   func(msg string) { logger.L().Info("sandbox gateway redirect: " + msg) },
+		Report: func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
+		Notice: func(msg string, warn bool) {
+			if warn {
+				logger.L().Warning("sandbox gateway redirect: " + msg)
+				return
+			}
+			logger.L().Info("sandbox gateway redirect: " + msg)
+		},
 		OnStatus: s.queueRefresh,
 	})
 	if err != nil {
@@ -322,29 +330,44 @@ func (s *Service) gatewayPods(ctx context.Context) ([]httpgateway.Pod, error) {
 	return gatewayPods(pods, labels, policies, containers, podCgroup, host.HostProcFs, s.gatewayDNS(ctx)), nil
 }
 
-// gatewayDNS returns the nameservers pods may use, detecting the cluster DNS at most once a minute.
+// gatewayDNS returns the nameservers pods may use, reading the kubelet and the cluster DNS at most once a minute.
 func (s *Service) gatewayDNS(ctx context.Context) gatewayDNS {
-	d := gatewayDNS{Node: readResolvConf(filepath.Join(host.HostRoot, "etc/resolv.conf"))}
-	if configured := s.options.Gateway.DNSServers; len(configured) > 0 {
-		d.Cluster = configured
-		return d
-	}
 	s.dnsMu.Lock()
 	defer s.dnsMu.Unlock()
-	if s.dnsCluster == nil || time.Since(s.dnsAt) >= time.Minute {
-		cluster, err := detectClusterDNS(ctx, s.options.Kubernetes)
-		if err != nil {
-			// The last good list stays; with none, only NodeLocal DNSCache is trusted.
-			s.report(fmt.Errorf("sandbox gateway DNS feed: %w", err))
-			if s.dnsCluster == nil {
-				cluster = []netip.Addr{nodeLocalDNS}
-			} else {
-				cluster = s.dnsCluster
-			}
-		}
-		s.dnsCluster, s.dnsAt = cluster, time.Now()
+	if s.dnsAt.IsZero() || time.Since(s.dnsAt) >= time.Minute {
+		s.dnsAt = time.Now()
+		s.dnsCurrent = s.readGatewayDNS(ctx, s.dnsCurrent)
 	}
-	d.Cluster = s.dnsCluster
+	return s.dnsCurrent
+}
+
+// readGatewayDNS reads the nameservers; a part that cannot be read keeps its last value.
+func (s *Service) readGatewayDNS(ctx context.Context, last gatewayDNS) gatewayDNS {
+	o := s.options.Gateway
+	cluster, resolvConf, err := kubeletDNS(host.HostProcFs, host.HostRoot)
+	if err != nil {
+		s.report(fmt.Errorf("sandbox gateway DNS feed: kubelet DNS settings: %w", err))
+		resolvConf = "/etc/resolv.conf"
+	}
+	d := gatewayDNS{Node: readResolvConf(filepath.Join(host.HostRoot, resolvConf))}
+	if len(o.DNSServers) > 0 {
+		d.Cluster = o.DNSServers
+		return d
+	}
+	service := o.DNSService
+	if service == "" {
+		service = "kube-system/kube-dns"
+	}
+	detected, err := detectClusterDNS(ctx, s.options.Kubernetes, service)
+	if err != nil {
+		s.report(fmt.Errorf("sandbox gateway DNS feed: %w", err))
+		if len(cluster) == 0 && len(last.Cluster) > 0 {
+			d.Cluster = last.Cluster
+			return d
+		}
+		detected = []netip.Addr{nodeLocalDNS}
+	}
+	d.Cluster = append(cluster, detected...)
 	return d
 }
 

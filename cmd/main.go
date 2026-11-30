@@ -804,6 +804,7 @@ func sandboxGatewayOptions(g config.SandboxPolicyGatewayConfig, answers *sandbox
 			out.StaticAI = append(out.StaticAI, addr.Unmap())
 		}
 	}
+	out.DNSService = g.DNSService
 	for _, a := range g.DNSServers {
 		if addr, err := netip.ParseAddr(a); err == nil { // validated at load
 			out.DNSServers = append(out.DNSServers, addr.Unmap())
