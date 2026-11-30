@@ -10,8 +10,8 @@ import (
 
 	"github.com/cenkalti/backoff"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
-	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	gadgetcontext "github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-context"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
 	ocihandler "github.com/inspektor-gadget/inspektor-gadget/pkg/operators/oci-handler"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/simple"
@@ -208,8 +208,7 @@ func classifyDNS(e utils.DNSEvent, fwd *dnsForwarding) (forward bool, ruleOnly b
 	return true, true, dnsOutcomeErrorResponse
 }
 
-// dataOperators are the gadget's operators. A nil socket enricher is left out:
-// wrapped in the interface it would not be nil, and its PreStart would panic.
+// dataOperators are the gadget's operators; a nil socket enricher is left out, as its PreStart would panic.
 func (dt *DNSTracer) dataOperators() []operators.DataOperator {
 	ops := []operators.DataOperator{dt.kubeManager, ocihandler.OciHandler}
 	if dt.socketEnricherOp != nil {
@@ -218,8 +217,7 @@ func (dt *DNSTracer) dataOperators() []operators.DataOperator {
 	return append(ops, NewDnsOperator(), dt.eventOperator())
 }
 
-// NeedsSocketEnricher reports whether a tracer needs the socket enricher: the
-// gateway's DNS feed does too, since the gadget pairs a response with its query through it.
+// NeedsSocketEnricher reports whether a tracer needs the socket enricher, which trace_dns uses to attribute packets.
 func NeedsSocketEnricher(cfg config.Config) bool {
 	return cfg.EnableNetworkTracing || cfg.EnableRuntimeDetection || gatewayNeedsDNS(cfg)
 }
