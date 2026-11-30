@@ -251,10 +251,10 @@ func TestStopReportingWithoutFenceByBuild(t *testing.T) {
 		t.Fatalf("stop claimed readiness: %+v", got)
 	}
 	wantReason, wantMessage := AgentStoppingReason, "node-agent is stopping; enforcement is withdrawn until it restarts"
-	if execFenceDesignatedBuild {
+	if ExecFenceDesignatedBuild {
 		wantReason, wantMessage = AgentStoppingUnconfirmedReason, "node-agent is stopping; active exec restart fencing is not attested"
 	}
 	if c := got.Conditions[0]; c.Reason != wantReason || c.Message != wantMessage {
-		t.Fatalf("designated %v: stop %s %q, want %s %q", execFenceDesignatedBuild, c.Reason, c.Message, wantReason, wantMessage)
+		t.Fatalf("designated %v: stop %s %q, want %s %q", ExecFenceDesignatedBuild, c.Reason, c.Message, wantReason, wantMessage)
 	}
 }

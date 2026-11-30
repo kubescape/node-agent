@@ -289,11 +289,9 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	// The default build (not fence_designated_agent) has no exec fence: no
 	// manager, no native change guard and no controller coordination; its
 	// product engine is built as without a fence.
-	if execFenceDesignatedBuild {
-		hostCgroup := filepath.Join(host.HostRoot, "sys/fs/cgroup")
-		fenceRoot := filepath.Join(host.HostRoot, "sys/fs/bpf/kubescape/fence-v2")
-		s.execFence = newExecFenceManager(ctx, fenceRoot, host.HostProcFs, hostCgroup, openExecFence)
-	}
+	var statusWriter sandboxpolicy.StatusWriter
+	var controllerFence sandboxpolicy.ExecFence
+	s.execFence, statusWriter, controllerFence = serviceExecFence(ctx, host.HostRoot, host.HostProcFs, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic})
 	engine, err := productEngine(s.execFence, s.report, func() (igbackend.FullEngine, error) {
 		return newFullEngine(ctx, r, kubemanager.NewKubeManager(options.Containers, options.Tracers), store, options, s.report)
 	})
@@ -305,7 +303,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
-	if execFenceDesignatedBuild {
+	if sandboxpolicy.ExecFenceDesignatedBuild {
 		s.execFence.SetAttester(full)
 		if err := full.SetNativeChangeGuard(s.execFence); err != nil {
 			return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
@@ -420,11 +418,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, full))
 	}
 	s.backend = sections.WithNetwork(network, networkUnavailable).WithFile(file, fileUnavailable)
-	if execFenceDesignatedBuild {
-		s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: engineStatusWriter(engine, execFenceStatusWriter{inner: &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic}, fence: s.execFence}), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: s.execFence})
-	} else {
-		s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: engineStatusWriter(engine, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic}), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus})
-	}
+	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: engineStatusWriter(engine, statusWriter), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence})
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
 	}
@@ -432,11 +426,24 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	return s, nil
 }
 
+// serviceExecFence is NewService's build-dependent exec fence wiring. The
+// designated build attaches the fence (under hostRoot), wraps the status
+// writer inner with the fence's status and coordinates the controller
+// through it. The default build has no fence: no manager, inner unchanged
+// and no controller ExecFence (a nil interface, never a nil manager).
+func serviceExecFence(ctx context.Context, hostRoot, procRoot string, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence) {
+	if !sandboxpolicy.ExecFenceDesignatedBuild {
+		return nil, inner, nil
+	}
+	fence := newExecFenceManager(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), openExecFence)
+	return fence, execFenceStatusWriter{inner: inner, fence: fence}, fence
+}
+
 // productEngine builds the product engine only when the fence attached. A
 // refused fence selects an engine that cannot publish any native route, and
 // build is never called. The default build has no fence and always builds.
 func productEngine(fence *ExecFenceManager, report func(error), build func() (igbackend.FullEngine, error)) (igbackend.FullEngine, error) {
-	if !execFenceDesignatedBuild {
+	if !sandboxpolicy.ExecFenceDesignatedBuild {
 		return build()
 	}
 	if refusal := fence.Refusal(); refusal != nil {
@@ -449,13 +456,15 @@ func productEngine(fence *ExecFenceManager, report func(error), build func() (ig
 // opened. As in Close, the fence is armed before any of backends is closed,
 // and a fence that was not armed retains them (their links stay until the
 // process exits). A refused fence has nothing to arm. The default build has
-// no fence: it closes the backends and the runtime.
+// no fence: like before the fence, it closes the backends and the runtime
+// and discards their errors (NewService returns its own).
 func (s *Service) cleanupAfterProduct(ctx context.Context, backends ...serviceBackend) error {
-	if !execFenceDesignatedBuild {
+	if !sandboxpolicy.ExecFenceDesignatedBuild {
 		for _, b := range backends {
 			_ = b.Close(ctx)
 		}
-		return s.closeRuntime()
+		_ = s.closeRuntime()
+		return nil
 	}
 	var armErr error
 	if s.execFence.Refusal() == nil {
@@ -603,15 +612,18 @@ func (s *Service) Start(ctx context.Context) error {
 	}()
 	// The fence retirement consumer runs only in the designated build and
 	// only when the chart names the request; it starts whether or not fence
-	// adoption succeeded. Close joins it after cancelling runCtx.
-	retireDone := make(chan struct{})
-	s.mu.Lock()
-	s.retireDone = retireDone
-	s.mu.Unlock()
-	go func() {
-		defer close(retireDone)
-		runFenceRetirement(runCtx, s)
-	}()
+	// adoption succeeded. Close joins it after cancelling runCtx. The
+	// default build starts none (Close then has nothing to join).
+	if sandboxpolicy.ExecFenceDesignatedBuild {
+		retireDone := make(chan struct{})
+		s.mu.Lock()
+		s.retireDone = retireDone
+		s.mu.Unlock()
+		go func() {
+			defer close(retireDone)
+			runFenceRetirement(runCtx, s)
+		}()
+	}
 	// Like the exec exporter, it outlives runCtx: section verdicts reported
 	// while Close withdraws enforcement must still reach the receivers.
 	go func() {

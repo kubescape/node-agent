@@ -741,7 +741,7 @@ const AgentStoppingTimeout = 2500 * time.Millisecond
 // The default build has no exec restart fence: it writes AgentStopping
 // (enforcement withdrawn until the agent restarts), as before the fence.
 func (c *Controller) StopReporting(ctx context.Context) error {
-	return c.stopReporting(ctx, false, !execFenceDesignatedBuild)
+	return c.stopReporting(ctx, false, !ExecFenceDesignatedBuild)
 }
 
 // StopReportingFenced retains the non-ready stop state but only reports an

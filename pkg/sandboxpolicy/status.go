@@ -269,7 +269,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		if owned, unowned := countKeepsStrict(failure); owned+unowned > 0 {
 			refusal := keepsStrictMessage(owned, unowned)
 			head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(refusal)-2))
-			message = head + "; " + refusal
+			if message = refusal; head != "" {
+				message = head + "; " + refusal
+			}
 			status.Truncated = status.Truncated || cut
 		}
 	} else if r, m := notReady(network, file, p.identityStatus.NotReady); r != "" {

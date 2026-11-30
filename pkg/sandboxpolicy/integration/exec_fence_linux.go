@@ -78,8 +78,9 @@ type ExecFenceManager struct {
 	gcError     error
 	gcCursor    uint64
 	// retired is sticky: set under mu after an owner retirement read back
-	// retired; never cleared in this process (after a restart, Register's
-	// ErrRetired refusal carries it).
+	// retired, or when any successful fence read shows the graph retired;
+	// never cleared in this process (after a restart, Register's ErrRetired
+	// refusal carries it).
 	retired bool
 }
 
@@ -143,13 +144,22 @@ func (m *ExecFenceManager) RetireByOwner(ctx context.Context, retire func(contex
 	m.retired = true
 	return receipt, nil
 }
+
+// Snapshot reads the fence. A successful read that shows the graph retired
+// latches the sticky retirement flag (an owner retirement whose readback or
+// cleanup failed after IG wrote it is still a retirement): later failed
+// reads never clear it.
 func (m *ExecFenceManager) Snapshot() (rf.Snapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.refusal != nil {
 		return rf.Snapshot{}, m.refusal
 	}
-	return m.kernel.Snapshot()
+	s, err := m.kernel.Snapshot()
+	if err == nil && s.Retired {
+		m.retired = true
+	}
+	return s, err
 }
 func (m *ExecFenceManager) Close() error {
 	m.mu.Lock()
@@ -172,6 +182,7 @@ func (m *ExecFenceManager) ArmAndVerify() (bool, error) {
 		return false, err
 	}
 	if before.Retired {
+		m.retired = true // latched, as in Snapshot
 		return false, nil
 	}
 	if err = m.kernel.Arm(); err != nil {
@@ -182,6 +193,7 @@ func (m *ExecFenceManager) ArmAndVerify() (bool, error) {
 		return false, err
 	}
 	if after.Retired {
+		m.retired = true // latched, as in Snapshot
 		return false, nil
 	}
 	if after.LiveIncarnation != 0 {

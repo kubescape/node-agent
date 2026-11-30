@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 )
 
@@ -32,7 +33,7 @@ func TestDesignatedExecFenceUsesContextWithoutLegacyFallback(t *testing.T) {
 // In the designated build a refused fence still selects the unavailable
 // product engine: build is never called and no native route can publish.
 func TestDesignatedRefusedFenceKeepsProductEngineUnavailable(t *testing.T) {
-	if !execFenceDesignatedBuild {
+	if !sandboxpolicy.ExecFenceDesignatedBuild {
 		t.Fatal("designated build does not report the designated fence build")
 	}
 	ctx, cancel := context.WithCancel(t.Context())

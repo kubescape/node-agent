@@ -9,9 +9,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -535,19 +537,36 @@ func TestEnrolledGraphAbsent(t *testing.T) {
 	if !enrolledGraphAbsent() {
 		t.Fatal("missing root reported present")
 	}
-	// Any other error (here EACCES below an unsearchable directory) is not
-	// evidence of absence.
+	// Any other error is not evidence of absence. ENOTDIR (a path below a
+	// regular file) is returned whatever the caller's privileges.
+	file := t.TempDir() + "/file"
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	enrolledFenceRoot = file + "/root"
+	if _, err := os.Lstat(enrolledFenceRoot); !errors.Is(err, syscall.ENOTDIR) || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("test premise (ENOTDIR): %v", err)
+	}
+	if enrolledGraphAbsent() {
+		t.Fatal("ENOTDIR reported as an absent graph")
+	}
+	// EACCES below an unsearchable directory, where the caller can get it:
+	// root (CAP_DAC_OVERRIDE, as in CI) searches it and gets ENOENT.
 	locked := t.TempDir()
 	if err := os.Mkdir(locked+"/d", 0o000); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked+"/d", 0o700) })
 	enrolledFenceRoot = locked + "/d/root"
-	if _, err := os.Lstat(enrolledFenceRoot); !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("test premise (non-root): %v", err)
-	}
-	if enrolledGraphAbsent() {
-		t.Fatal("permission error reported as an absent graph")
+	switch _, err := os.Lstat(enrolledFenceRoot); {
+	case errors.Is(err, os.ErrPermission):
+		if enrolledGraphAbsent() {
+			t.Fatal("permission error reported as an absent graph")
+		}
+	case errors.Is(err, fs.ErrNotExist) && os.Geteuid() == 0:
+		t.Log("running as root: the unsearchable directory is searchable, EACCES case covered by ENOTDIR above")
+	default:
+		t.Fatalf("test premise (EACCES as non-root): %v", err)
 	}
 	if saved != "/sys/fs/bpf/kubescape/fence-v3-enrolled-v1" {
 		t.Fatalf("root %q drifted from IG enrolledHelperRoot", saved)

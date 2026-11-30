@@ -389,14 +389,14 @@ func TestServiceStartWaitsForExporterBeforeClose(t *testing.T) {
 // the fence, in the default build; AgentStoppingUnconfirmed in the designated
 // build.
 func unfencedStopReason() string {
-	if execFenceDesignatedBuild {
+	if sandboxpolicy.ExecFenceDesignatedBuild {
 		return sandboxpolicy.AgentStoppingUnconfirmedReason
 	}
 	return sandboxpolicy.AgentStoppingReason
 }
 
 func unfencedStopMessage() string {
-	if execFenceDesignatedBuild {
+	if sandboxpolicy.ExecFenceDesignatedBuild {
 		return "node-agent is stopping; active exec restart fencing is not attested"
 	}
 	return "node-agent is stopping; enforcement is withdrawn until it restarts"

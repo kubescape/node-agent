@@ -5,6 +5,7 @@
 
 package sandboxpolicy
 
-// execFenceDesignatedBuild is true: StopReporting without an armed-fence
-// attestation writes AgentStoppingUnconfirmed.
-const execFenceDesignatedBuild = true
+// ExecFenceDesignatedBuild is true: node-agent attaches the exec restart
+// fence, and StopReporting without an armed-fence attestation writes
+// AgentStoppingUnconfirmed.
+const ExecFenceDesignatedBuild = true

@@ -5,6 +5,7 @@
 
 package sandboxpolicy
 
-// execFenceDesignatedBuild is false: the default build has no exec restart
-// fence, and StopReporting writes AgentStopping as before the fence.
-const execFenceDesignatedBuild = false
+// ExecFenceDesignatedBuild is false: the default build has no exec restart
+// fence (node-agent builds no fence manager, guard or coordinator), and
+// StopReporting writes AgentStopping as before the fence.
+const ExecFenceDesignatedBuild = false

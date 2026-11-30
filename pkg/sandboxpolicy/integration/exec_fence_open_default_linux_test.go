@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 )
 
@@ -33,7 +34,7 @@ type defaultBuildEngine struct{ igbackend.FullEngine }
 // constructs no fence manager, and the product engine is always built (no
 // fence refusal selects the unavailable engine).
 func TestDefaultBuildBuildsProductEngineWithoutFence(t *testing.T) {
-	if execFenceDesignatedBuild {
+	if sandboxpolicy.ExecFenceDesignatedBuild {
 		t.Fatal("default build reports the designated fence build")
 	}
 	want := &defaultBuildEngine{}
@@ -62,7 +63,8 @@ func TestDefaultBuildBuildsProductEngineWithoutFence(t *testing.T) {
 }
 
 // Without a fence a failed NewService closes its backends and the runtime,
-// as before the fence existed (nothing is armed or retained).
+// as before the fence existed (nothing is armed or retained), and discards
+// their errors like main did.
 func TestDefaultBuildCleanupClosesWithoutFence(t *testing.T) {
 	calls := []string{}
 	s := &Service{closeRuntime: func() error { calls = append(calls, "runtime-close"); return nil }}
@@ -75,8 +77,9 @@ func TestDefaultBuildCleanupClosesWithoutFence(t *testing.T) {
 		t.Fatalf("calls %v, want %v", calls, want)
 	}
 	runtimeErr := errors.New("runtime close failed")
-	s.closeRuntime = func() error { return runtimeErr }
-	if err := s.cleanupAfterProduct(context.Background()); !errors.Is(err, runtimeErr) {
-		t.Fatalf("cleanupAfterProduct() = %v, want the runtime close error", err)
+	closed := false
+	s.closeRuntime = func() error { closed = true; return runtimeErr }
+	if err := s.cleanupAfterProduct(context.Background()); err != nil || !closed {
+		t.Fatalf("cleanupAfterProduct() = %v (runtime closed %v), want the runtime closed and its error discarded", err, closed)
 	}
 }

@@ -155,3 +155,21 @@ func TestExecFenceRetiredSurvivesBoundCondition(t *testing.T) {
 		})
 	}
 }
+
+// An existing True Degraded with an empty reason adds no empty item (and so
+// no spurious Truncated), and a reason already present is not merged again:
+// its message is not repeated.
+func TestExecFenceDegradedEmptyAndRepeatedReason(t *testing.T) {
+	for _, reason := range []string{"AgentOutageExecs", ExecFenceRetiredReason} {
+		status := &api.NodeStatus{Conditions: []metav1.Condition{{Type: "Degraded", Status: metav1.ConditionTrue, Message: "other"}}}
+		setExecFenceDegraded(status, reason, "ours")
+		if c := status.Conditions[0]; c.Reason != reason || status.Truncated {
+			t.Fatalf("%s over an empty reason: %q (truncated %v)", reason, c.Reason, status.Truncated)
+		}
+	}
+	status := &api.NodeStatus{Conditions: []metav1.Condition{{Type: "Degraded", Status: metav1.ConditionTrue, Reason: "Other,AgentOutageExecs", Message: "other; ours"}}}
+	setExecFenceDegraded(status, "AgentOutageExecs", "ours")
+	if c := status.Conditions[0]; c.Reason != "Other,AgentOutageExecs" || c.Message != "other; ours" || status.Truncated {
+		t.Fatalf("repeated reason merged again: %+v (truncated %v)", c, status.Truncated)
+	}
+}

@@ -238,12 +238,26 @@ func TestExecFenceKeepsStrictWithRefusedSectionOrKernelRuntime(t *testing.T) {
 			}
 		})
 	}
+	// An unreadable witness next to the refusal: the refusal is a real
+	// fault, so the protection is lost, not merely unknown (never
+	// WitnessUnknown, whose message would drop the refusal), and the
+	// message keeps both.
+	loaded, _ := NewSectionBackend(&fakeBackend{plans: map[string]Plan{}}, &fakeBackend{plans: map[string]Plan{}}, nil)
+	c.backend, c.options.KernelRuntime = loaded, nil
+	witness := &protectionError{errors.Join(fmt.Errorf("%w: node witness: EIO", ErrWitnessUnknown), errProtectionUnconfirmed)}
+	if ready := c.report(p, witness).Status.Conditions[0]; ready.Reason != "WitnessUnknown" {
+		t.Fatalf("setup: an unreadable witness alone is %q", ready.Reason)
+	}
+	ready := c.report(p, errors.Join(witness, refusal)).Status.Conditions[0]
+	if ready.Reason != "ProtectionUnconfirmed" || !strings.Contains(ready.Message, "protection cannot be confirmed") || !strings.HasSuffix(ready.Message, "; "+keepsStrictOwnedMessage) {
+		t.Fatalf("witness and refusal: reason %q message %q", ready.Reason, ready.Message)
+	}
 	// An overlong cause is cut, the refusal is kept whole.
 	c.options.KernelRuntime = func(string) error {
 		return &EnforcementUnavailableError{Section: "privilege", Reason: "FtraceDisabled", Detail: strings.Repeat("x", 2*api.MaxStatusDiagnosticLength)}
 	}
 	r := c.report(p, refusal)
-	ready := r.Status.Conditions[0]
+	ready = r.Status.Conditions[0]
 	if !r.Status.Truncated || len([]rune(ready.Message)) > api.MaxStatusDiagnosticLength || !strings.HasSuffix(ready.Message, "; "+keepsStrictOwnedMessage) || ready.Reason != "FtraceDisabled" {
 		t.Fatalf("overlong cause (truncated %v, %d runes): %+v", r.Status.Truncated, len([]rune(ready.Message)), ready)
 	}

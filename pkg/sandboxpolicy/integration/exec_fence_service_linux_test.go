@@ -135,7 +135,7 @@ func TestCleanupAfterProductArmsBeforeClosingBackends(t *testing.T) {
 			setup := len(calls)
 			err := s.cleanupAfterProduct(t.Context(), b)
 			want, wantErr := tc.want, tc.armErr
-			if !execFenceDesignatedBuild {
+			if !sandboxpolicy.ExecFenceDesignatedBuild {
 				// The default build has no fence (NewService never sets
 				// one): cleanup only closes the backends and the runtime.
 				want, wantErr = append(calls[:setup:setup], "backend-close", "runtime-close"), nil

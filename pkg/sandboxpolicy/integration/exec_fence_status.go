@@ -85,6 +85,11 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 		setExecFenceDegraded(status, "AgentOutageExecsUnavailable", fmt.Sprintf("exec fence outage counters unavailable: %v", err))
 		return w.inner.WriteStatus(ctx, copy)
 	}
+	// A successful read that shows the graph retired marks this write too
+	// (the manager latches it for later writes, even if their reads fail).
+	if snapshot.Retired && !retired {
+		setExecFenceDegraded(status, ExecFenceRetiredReason, execFenceRetiredMessage)
+	}
 	var denied, audit, lost uint64
 	for _, totals := range snapshot.PerCgroup {
 		denied += totals.OutageDenied
@@ -112,12 +117,15 @@ func setExecFenceDegraded(status *api.NodeStatus, reason, message string) {
 		}
 		switch current.Status {
 		case metav1.ConditionTrue:
-			reasons := strings.Split(current.Reason, ",")
-			if !slices.Contains(reasons, reason) {
+			// Empty items (an empty reason) are dropped, so the bound
+			// never reports a spurious cut.
+			reasons := slices.DeleteFunc(strings.Split(current.Reason, ","), func(r string) bool { return r == "" })
+			present := slices.Contains(reasons, reason)
+			if !present {
 				// A reason list already cut at the bound keeps its
 				// "More" marker last (sandboxpolicy.BoundConditionReason).
 				at := len(reasons)
-				if reasons[at-1] == "More" {
+				if at > 0 && reasons[at-1] == "More" {
 					at--
 				}
 				reasons = slices.Insert(reasons, at, reason)
@@ -126,12 +134,15 @@ func setExecFenceDegraded(status *api.NodeStatus, reason, message string) {
 				reasons = slices.Insert(slices.Delete(reasons, j, j+1), 0, ExecFenceRetiredReason)
 			}
 			condition.Reason = strings.Join(reasons, ",")
-			if current.Message != "" {
-				if reason == ExecFenceRetiredReason {
-					condition.Message = message + "; " + current.Message
-				} else {
-					condition.Message = current.Message + "; " + message
-				}
+			switch {
+			case current.Message == "":
+			case present:
+				// The reason is already there: its message is too.
+				condition.Message = current.Message
+			case reason == ExecFenceRetiredReason:
+				condition.Message = message + "; " + current.Message
+			default:
+				condition.Message = current.Message + "; " + message
 			}
 			condition.LastTransitionTime = current.LastTransitionTime
 		case metav1.ConditionUnknown:

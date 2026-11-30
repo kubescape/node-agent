@@ -1005,3 +1005,66 @@ func TestSharedEngineBindingCapacityRefusal(t *testing.T) {
 		})
 	}
 }
+
+// The node start retries only the kernel witness attach race, at once with
+// a fresh load and within a bound; every other refusal fails the start (and
+// ensureNode's backoff applies). The node configuration, with its native
+// attach refusal callback, reaches every load unchanged.
+func TestSharedNodeStartRetriesOnlyTheWitnessRace(t *testing.T) {
+	race := fmt.Errorf("kernel witness: unmarked exec (%w)", fullruntime.ErrSharedKernelWitnessRetryable)
+	permanent := errors.New("kernel witness: ftrace seen off")
+	node := new(fullruntime.NodeEnforcer)
+	for _, tc := range []struct {
+		name    string
+		results []error // one per load; nil starts the node
+		loads   int
+		want    error
+	}{
+		{"race then start", []error{race, race, nil}, 3, nil},
+		{"permanent refusal not retried", []error{permanent}, 1, permanent},
+		{"race on every load is bounded", []error{race, race, race, race, race}, sharedWitnessStartAttempts, fullruntime.ErrSharedKernelWitnessRetryable},
+		{"race then permanent", []error{race, permanent}, 2, permanent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saved := startSharedNode
+			t.Cleanup(func() { startSharedNode = saved })
+			loads, attached := 0, 0
+			startSharedNode = func(_ context.Context, config fullruntime.SharedNodeConfig) (*fullruntime.NodeEnforcer, error) {
+				if config.AttachState == nil {
+					t.Fatal("attach refusal callback lost")
+				}
+				config.AttachState(nil)
+				err := tc.results[loads]
+				loads++
+				if err != nil {
+					return nil, err
+				}
+				return node, nil
+			}
+			n, err := startSharedNodeRetrying(t.Context(), fullruntime.SharedNodeConfig{AttachState: func(error) { attached++ }})
+			if loads != tc.loads || attached != tc.loads {
+				t.Fatalf("loads %d (callbacks %d), want %d", loads, attached, tc.loads)
+			}
+			if tc.want == nil {
+				if err != nil || n != node {
+					t.Fatalf("start = %v, %v; want the node", n, err)
+				}
+			} else if !errors.Is(err, tc.want) || n != nil {
+				t.Fatalf("start = %v, %v; want %v", n, err, tc.want)
+			}
+		})
+	}
+	// A canceled context ends the wait after a race: no further load.
+	saved := startSharedNode
+	t.Cleanup(func() { startSharedNode = saved })
+	ctx, cancel := context.WithCancel(t.Context())
+	loads := 0
+	startSharedNode = func(context.Context, fullruntime.SharedNodeConfig) (*fullruntime.NodeEnforcer, error) {
+		loads++
+		cancel()
+		return nil, race
+	}
+	if _, err := startSharedNodeRetrying(ctx, fullruntime.SharedNodeConfig{}); loads != 1 || !errors.Is(err, context.Canceled) || !errors.Is(err, race) {
+		t.Fatalf("canceled: loads %d err %v", loads, err)
+	}
+}

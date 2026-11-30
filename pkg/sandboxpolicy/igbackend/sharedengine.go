@@ -69,6 +69,31 @@ const (
 	sharedStartBackoffMax = time.Minute
 )
 
+// Within one start, a kernel witness refusal of the attach race
+// (fullruntime.ErrSharedKernelWitnessRetryable: an exec or fork straddled
+// the attach) is retried at once with a fresh load, up to
+// sharedWitnessStartAttempts loads, waiting sharedWitnessRetryBackoff,
+// doubling up to sharedWitnessRetryBackoffMax. Every other refusal (and
+// the last retryable one) fails the start, which ensureNode then retries
+// after sharedStartBackoffMin.
+const (
+	sharedWitnessStartAttempts   = 4
+	sharedWitnessRetryBackoff    = 20 * time.Millisecond
+	sharedWitnessRetryBackoffMax = 100 * time.Millisecond
+)
+
+// startSharedNode is fullruntime.StartNode (a variable only so tests can
+// observe the witness retry; production never replaces it).
+var startSharedNode = fullruntime.StartNode
+
+// startSharedNodeRetrying starts the node, retrying only the kernel
+// witness attach race (see sharedWitnessStartAttempts); ctx ends the waits.
+func startSharedNodeRetrying(ctx context.Context, config fullruntime.SharedNodeConfig) (*fullruntime.NodeEnforcer, error) {
+	return fullruntime.StartNodeRetrying(ctx, sharedWitnessStartAttempts, sharedWitnessRetryBackoff, sharedWitnessRetryBackoffMax, func(ctx context.Context) (*fullruntime.NodeEnforcer, error) {
+		return startSharedNode(ctx, config)
+	})
+}
+
 // sharedEngineMode is how the engine's node starts and whether it can ever
 // report a binding protected.
 type sharedEngineMode int
@@ -278,7 +303,7 @@ func (e *SharedEngine) startNode(ctx context.Context, manager *instancemanager.M
 		}
 		return stop, done, err
 	}
-	n, err := fullruntime.StartNode(host(ctx, run), e.sharedNodeConfig(config))
+	n, err := startSharedNodeRetrying(host(ctx, run), e.sharedNodeConfig(config))
 	if err != nil {
 		return nil, err
 	}
