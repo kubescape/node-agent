@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -36,6 +37,11 @@ type GatewayOptions struct {
 	// ExemptCIDRs are added to the destinations that are never redirected.
 	ExemptCIDRs []string
 	Gate        httpgateway.GateConfig
+	// ProxyNamespace ("": the agent's namespace) and ProxySelector find the
+	// gateway's own pods; ProxyAllow is what they may reach past the limit.
+	ProxyNamespace string
+	ProxySelector  labels.Selector
+	ProxyAllow     []httpgateway.ProxyAllow
 }
 
 // gatewayPinDir is the directory of the redirect's pins under the pin root.
@@ -224,6 +230,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		trust = s.options.AgentNamespace
 	}
 	cidrs := &ClusterCIDRReader{} // used by the manager's refresh loop only
+	proxy := s.newGatewayProxy(cidrs)
 	manager, err := httpgateway.StartManager(ctx, httpgateway.ManagerOptions{
 		PinDir:       filepath.Join(root, gatewayPinDir),
 		CgroupRoot:   filepath.Join(host.HostRoot, "sys/fs/cgroup"),
@@ -232,7 +239,8 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		Gate:         o.Gate,
 		LookupSocket: o.LookupSocket,
 		StaticAI:     o.StaticAI,
-		Pods:         s.gatewayPods,
+		Pods:         func(ctx context.Context) ([]httpgateway.Pod, error) { return s.gatewayPods(ctx, proxy) },
+		Proxy:        proxy.spec,
 		Exempt: func(ctx context.Context) ([]netip.Prefix, error) {
 			// A failed read keeps the last good value of each part.
 			ranges, readErr := cidrs.Read(ctx, s.options.Kubernetes)
@@ -259,8 +267,9 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 }
 
 // gatewayPods reads the node's pods, the namespaces' labels, the policies
-// with an http section and the running containers.
-func (s *Service) gatewayPods(ctx context.Context) ([]httpgateway.Pod, error) {
+// with an http section and the running containers. The gateway's own pods
+// are never bound: their connections would be redirected into themselves.
+func (s *Service) gatewayPods(ctx context.Context, proxy *gatewayProxy) ([]httpgateway.Pod, error) {
 	policies := s.Controller.HTTPPolicies()
 	if len(policies) == 0 {
 		return nil, nil
@@ -280,7 +289,7 @@ func (s *Service) gatewayPods(ctx context.Context) ([]httpgateway.Pod, error) {
 	}
 	var pods []*corev1.Pod
 	for i := range list.Items {
-		if list.Items[i].Spec.NodeName == s.options.NodeName {
+		if list.Items[i].Spec.NodeName == s.options.NodeName && !proxy.isGatewayPod(&list.Items[i]) {
 			pods = append(pods, &list.Items[i])
 		}
 	}

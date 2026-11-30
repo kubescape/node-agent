@@ -1,0 +1,82 @@
+// Copyright 2026 The Kubescape Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package httpgateway
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net/netip"
+	"slices"
+	"testing"
+)
+
+func TestProxyMapsMatchObject(t *testing.T) {
+	spec, err := loadRedirect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, key := range map[string]uint32{"proxy_deny": ProxyDenyKeySize, "proxy_allow": ProxyAllowKeySize} {
+		m := spec.Maps[name]
+		if m == nil || m.KeySize != key || m.ValueSize != 1 {
+			t.Errorf("map %s: %v, want key %d bytes, value 1", name, m, key)
+		}
+	}
+	for _, name := range []string{"proxy_getsockopt", "proxy_connect4", "proxy_connect6", "proxy_sendmsg4", "proxy_sendmsg6"} {
+		if spec.Programs[name] == nil {
+			t.Errorf("program %s is missing from the object", name)
+		}
+	}
+}
+
+func TestParseProxyAllow(t *testing.T) {
+	tests := []struct {
+		in   string
+		want ProxyAllow
+		err  bool
+	}{
+		{in: "10.96.0.10:53", want: ProxyAllow{Prefix: netip.MustParsePrefix("10.96.0.10/32"), Port: 53}},
+		{in: "[fd00::a]:4317", want: ProxyAllow{Prefix: netip.MustParsePrefix("fd00::a/128"), Port: 4317}},
+		{in: "[::ffff:10.0.0.1]:443", want: ProxyAllow{Prefix: netip.MustParsePrefix("10.0.0.1/32"), Port: 443}},
+		{in: "10.0.0.0/8", want: ProxyAllow{Prefix: netip.MustParsePrefix("10.0.0.0/8")}},
+		{in: "10.1.2.3/8", want: ProxyAllow{Prefix: netip.MustParsePrefix("10.0.0.0/8")}},
+		{in: " 192.0.2.1 ", want: ProxyAllow{Prefix: netip.MustParsePrefix("192.0.2.1/32")}},
+		{in: "10.0.0.1:0", err: true},
+		{in: "kube-dns:53", err: true},
+		{in: "", err: true},
+		{in: "fe80::1%eth0", err: true},
+	}
+	for _, tt := range tests {
+		got, err := ParseProxyAllow(tt.in)
+		if (err != nil) != tt.err || got != tt.want {
+			t.Errorf("ParseProxyAllow(%q) = %v, %v; want %v, error %t", tt.in, got, err, tt.want, tt.err)
+		}
+	}
+}
+
+func TestProxyDenySet(t *testing.T) {
+	set, bad := ProxyDenySet([]string{"10.244.0.0/16"}, []string{"10.96.0.0/12", "nope"}, []string{"192.168.1.10", "2001:db8::10"})
+	if !slices.Equal(bad, []string{"nope"}) {
+		t.Errorf("bad %v", bad)
+	}
+	for _, want := range []string{"127.0.0.0/8", "0.0.0.0/8", "169.254.0.0/16", "::1/128", "::/128", "fe80::/10", "fd00:ec2::254/128", "10.244.0.0/16", "10.96.0.0/12", "192.168.1.10/32", "2001:db8::10/128"} {
+		if !slices.Contains(set, netip.MustParsePrefix(want)) {
+			t.Errorf("%s is not in the deny set %v", want, set)
+		}
+	}
+}
+
+func TestProxyAllowKeyBytes(t *testing.T) {
+	u32 := func(v uint32) []byte { return binary.NativeEndian.AppendUint32(nil, v) }
+	one := ProxyAllow{Prefix: netip.MustParsePrefix("10.96.0.10/32"), Port: 53}
+	key := encodeProxyAllowKey(one)
+	want := bytes.Join([][]byte{u32(16 + 128), {0, 53}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 96, 0, 10}, {0, 0}}, nil)
+	if !bytes.Equal(key[:], want) {
+		t.Errorf("key % x, want % x", key, want)
+	}
+	anyPort := encodeProxyAllowKey(ProxyAllow{Prefix: netip.MustParsePrefix("fd00::/8")})
+	want = bytes.Join([][]byte{u32(16 + 8), {0, 0}, {0xfd}, make([]byte, 17)}, nil)
+	if !bytes.Equal(anyPort[:], want) {
+		t.Errorf("any-port key % x, want % x", anyPort, want)
+	}
+}

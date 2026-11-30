@@ -20,7 +20,9 @@ import (
 	processtreecreator "github.com/kubescape/node-agent/pkg/processtree/config"
 	"github.com/kubescape/node-agent/pkg/rulemanager/cel/libraries/cache"
 	"github.com/kubescape/node-agent/pkg/rulemanager/rulecooldown"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	"github.com/spf13/viper"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 // Valid values for SeccompProfileBackend configuration
@@ -266,6 +268,14 @@ type SandboxPolicyGatewayConfig struct {
 	ProbeTimeout      time.Duration `mapstructure:"sandboxPolicyGatewayProbeTimeout"`
 	HealthyFor        time.Duration `mapstructure:"sandboxPolicyGatewayHealthyFor"`
 	CertificateMargin time.Duration `mapstructure:"sandboxPolicyGatewayCertificateMargin"`
+	// ProxyNamespace and ProxyPodSelector find the gateway's own pods, whose
+	// cgroups get the original destination answer and the outbound limit
+	// (empty namespace: node-agent's own).
+	ProxyNamespace   string `mapstructure:"sandboxPolicyGatewayProxyNamespace"`
+	ProxyPodSelector string `mapstructure:"sandboxPolicyGatewayProxyPodSelector"`
+	// ProxyAllowedDestinations are what the gateway pods may reach although
+	// the limit covers them: "ip:port", or a CIDR or an IP for every port.
+	ProxyAllowedDestinations []string `mapstructure:"sandboxPolicyGatewayProxyAllowedDestinations"`
 }
 
 // Validate checks the gateway keys of an enabled gateway redirect.
@@ -298,6 +308,15 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 			}
 		}
 	}
+	// An empty selector would match every pod of the namespace, node-agent's included.
+	if sel, err := labels.Parse(g.ProxyPodSelector); err != nil || sel.Empty() {
+		return fmt.Errorf("sandboxPolicyGatewayProxyPodSelector must be a non-empty label selector, got %q", g.ProxyPodSelector)
+	}
+	for _, d := range g.ProxyAllowedDestinations {
+		if _, err := httpgateway.ParseProxyAllow(d); err != nil {
+			return fmt.Errorf("sandboxPolicyGatewayProxyAllowedDestinations: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -328,6 +347,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayProbeTimeout", 400*time.Millisecond)
 	viper.SetDefault("sandboxPolicyGatewayHealthyFor", 10*time.Second)
 	viper.SetDefault("sandboxPolicyGatewayCertificateMargin", 5*time.Minute)
+	viper.SetDefault("sandboxPolicyGatewayProxyNamespace", "")
+	viper.SetDefault("sandboxPolicyGatewayProxyPodSelector", "app.kubernetes.io/component=sandbox-gateway")
+	viper.SetDefault("sandboxPolicyGatewayProxyAllowedDestinations", []string{})
 	viper.SetDefault("sandboxPolicyDebugExport", false)
 	viper.SetDefault("sandboxPolicyImage", "")
 	viper.SetDefault("sandboxPolicyPrivilegeImage", "")

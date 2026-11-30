@@ -81,6 +81,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/watcher/seccompprofilewatcher"
 	goruntime "go.opentelemetry.io/contrib/instrumentation/runtime"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 const defaultAPIURL = "api.armosec.io"
@@ -792,6 +793,16 @@ func sandboxGatewayOptions(g config.SandboxPolicyGatewayConfig) sandboxintegrati
 		Enabled: g.Enabled, ListenPort: g.ListenPort, HealthPort: g.HealthPort, LookupSocket: g.LookupSocket, TrustNamespace: g.TrustNamespace,
 		ExemptCIDRs: g.ExemptCIDRs,
 		Gate:        httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
+	}
+	out.ProxyNamespace = g.ProxyNamespace
+	// Validated at load; a selector that does not parse matches nothing.
+	if sel, err := labels.Parse(g.ProxyPodSelector); err == nil && !sel.Empty() {
+		out.ProxySelector = sel
+	}
+	for _, d := range g.ProxyAllowedDestinations {
+		if a, err := httpgateway.ParseProxyAllow(d); err == nil { // validated at load
+			out.ProxyAllow = append(out.ProxyAllow, a)
+		}
 	}
 	for _, a := range g.StaticAIAddresses {
 		if addr, err := netip.ParseAddr(a); err == nil { // validated at load

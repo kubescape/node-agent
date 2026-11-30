@@ -3,7 +3,8 @@
 
 // Gateway redirect for the http section of a sandbox policy.
 //
-// Attached once at the cgroup root. A task is covered when its cgroup, or the
+// Attached once at the cgroup root, except the proxy_ programs at the end of
+// the file. A task is covered when its cgroup, or the
 // nearest bound cgroup above it, has an entry in `bindings`. For a covered
 // task:
 //
@@ -374,4 +375,195 @@ int gw_sockops(struct bpf_sock_ops *skops)
 	bpf_sock_ops_cb_flags_set(skops, BPF_SOCK_OPS_STATE_CB_FLAG);
 	bump(STAT_ESTABLISHED);
 	return 1;
+}
+
+// The gateway pod's own cgroup. These programs are attached there, never at
+// the root: the gateway runs on the host network, and the limit must not
+// touch other host processes.
+//
+//   cgroup/getsockopt  answers SO_ORIGINAL_DST on the gateway listener's
+//       accepted sockets from `conns`. The peer of an accepted socket is the
+//       pod socket's own address and port, which is the `conns` key. With no
+//       entry the call fails (EPERM), so a passthrough connection has nowhere
+//       to go but the destination the pod connected to.
+//   cgroup/connect4, connect6, sendmsg4, sendmsg6  refuse (EPERM) a
+//       destination in `proxy_deny` unless `proxy_allow` has it.
+
+#define SOL_IP 0
+#define SOL_IPV6 41
+#define SO_ORIGINAL_DST 80
+
+// The allow key is the port (network order, 0 for any port) then the
+// address, so one LPM holds both "address and port" and "range, any port".
+// The last two bytes are alignment padding that no prefix reaches.
+struct proxy_allow_key {
+	__u32 prefixlen;
+	__u8 data[20];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 1024);
+	__type(key, struct exempt_key);
+	__type(value, __u8);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+} proxy_deny SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 256);
+	__type(key, struct proxy_allow_key);
+	__type(value, __u8);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+} proxy_allow SEC(".maps");
+
+enum {
+	PSTAT_ORIGDST_ANSWERED,
+	PSTAT_ORIGDST_REFUSED,
+	PSTAT_CONNECT_REFUSED,
+	PSTAT_MAX,
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, PSTAT_MAX);
+	__type(key, __u32);
+	__type(value, __u64);
+} proxy_stats SEC(".maps");
+
+static __always_inline void pbump(__u32 i)
+{
+	__u64 *v = bpf_map_lookup_elem(&proxy_stats, &i);
+	if (v)
+		*v += 1;
+}
+
+// orig_dst_refused fails the call with EPERM, also when the kernel had an
+// answer of its own.
+static __always_inline int orig_dst_refused(struct bpf_sockopt *ctx)
+{
+	*(volatile __s32 *)&ctx->retval = -1; // -EPERM
+	pbump(PSTAT_ORIGDST_REFUSED);
+	return 0;
+}
+
+SEC("cgroup/getsockopt")
+int proxy_getsockopt(struct bpf_sockopt *ctx)
+{
+	__s32 level = ctx->level;
+	__s32 optname = ctx->optname;
+	struct bpf_sock *sk;
+	struct sockaddr_in {
+		__u16 sin_family;
+		__u16 sin_port;
+		__u32 sin_addr;
+		__u8 zero[8];
+	} *sa;
+	struct conn_key k = {};
+	struct config *c;
+	struct conn *v;
+	__u32 zero = 0;
+	__u32 peer, dst[4];
+	__u16 peer_port, local_port;
+
+	if (optname != SO_ORIGINAL_DST || (level != SOL_IP && level != SOL_IPV6))
+		return 1;
+	sk = ctx->sk;
+	if (!sk)
+		return orig_dst_refused(ctx);
+	c = bpf_map_lookup_elem(&cfg, &zero);
+	if (!c || !c->gateway_ip4)
+		return orig_dst_refused(ctx);
+	if (level != SOL_IP || sk->family != AF_INET)
+		return orig_dst_refused(ctx);
+	local_port = sk->src_port; // host order
+	if (local_port != bpf_ntohs(c->gateway_port))
+		return orig_dst_refused(ctx);
+
+	peer = sk->dst_ip4;
+	peer_port = sk->dst_port; // network order
+	k.addr[10] = 0xff;
+	k.addr[11] = 0xff;
+	__builtin_memcpy(&k.addr[12], &peer, 4);
+	k.port = bpf_ntohs(peer_port);
+	v = bpf_map_lookup_elem(&conns, &k);
+	if (!v)
+		return orig_dst_refused(ctx);
+	__builtin_memcpy(dst, v->addr, sizeof(dst));
+	// The listener is IPv4: only an IPv4-mapped destination can be restored.
+	if (dst[0] || dst[1] || dst[2] != V4_MAPPED)
+		return orig_dst_refused(ctx);
+	// A connection made straight to the gateway would loop back into it.
+	if (dst[3] == c->gateway_ip4 && bpf_htons(v->port) == c->gateway_port)
+		return orig_dst_refused(ctx);
+
+	sa = ctx->optval;
+	if ((void *)(sa + 1) > ctx->optval_end)
+		return orig_dst_refused(ctx);
+	sa->sin_family = AF_INET;
+	sa->sin_port = bpf_htons(v->port);
+	sa->sin_addr = dst[3];
+	__builtin_memset(sa->zero, 0, sizeof(sa->zero));
+	// Separate 4-byte stores: the verifier refuses one merged 8-byte store.
+	*(volatile __s32 *)&ctx->optlen = sizeof(*sa);
+	*(volatile __s32 *)&ctx->retval = 0;
+	pbump(PSTAT_ORIGDST_ANSWERED);
+	return 1;
+}
+
+// proxy_permits reports whether the gateway pod may reach addr (IPv4 in its
+// mapped form) on port_net.
+static __always_inline int proxy_permits(const __u32 addr[4], __u16 port_net)
+{
+	struct proxy_allow_key ak = { .prefixlen = 16 + 128 };
+	struct exempt_key dk = { .prefixlen = 128 };
+
+	__builtin_memcpy(ak.data, &port_net, 2);
+	__builtin_memcpy(&ak.data[2], addr, 16);
+	if (bpf_map_lookup_elem(&proxy_allow, &ak))
+		return 1;
+	ak.data[0] = 0;
+	ak.data[1] = 0;
+	if (bpf_map_lookup_elem(&proxy_allow, &ak))
+		return 1;
+	__builtin_memcpy(dk.addr, addr, 16);
+	if (bpf_map_lookup_elem(&proxy_deny, &dk)) {
+		pbump(PSTAT_CONNECT_REFUSED);
+		return 0;
+	}
+	return 1;
+}
+
+SEC("cgroup/connect4")
+int proxy_connect4(struct bpf_sock_addr *ctx)
+{
+	__u32 addr[4] = { 0, 0, V4_MAPPED, ctx->user_ip4 };
+
+	return proxy_permits(addr, ctx->user_port);
+}
+
+SEC("cgroup/connect6")
+int proxy_connect6(struct bpf_sock_addr *ctx)
+{
+	__u32 addr[4] = { ctx->user_ip6[0], ctx->user_ip6[1], ctx->user_ip6[2],
+			  ctx->user_ip6[3] };
+
+	return proxy_permits(addr, ctx->user_port);
+}
+
+SEC("cgroup/sendmsg4")
+int proxy_sendmsg4(struct bpf_sock_addr *ctx)
+{
+	__u32 addr[4] = { 0, 0, V4_MAPPED, ctx->user_ip4 };
+
+	return proxy_permits(addr, ctx->user_port);
+}
+
+SEC("cgroup/sendmsg6")
+int proxy_sendmsg6(struct bpf_sock_addr *ctx)
+{
+	__u32 addr[4] = { ctx->user_ip6[0], ctx->user_ip6[1], ctx->user_ip6[2],
+			  ctx->user_ip6[3] };
+
+	return proxy_permits(addr, ctx->user_port);
 }

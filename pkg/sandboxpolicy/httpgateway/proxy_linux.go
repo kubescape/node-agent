@@ -1,0 +1,296 @@
+// Copyright 2026 The Kubescape Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package httpgateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
+)
+
+// proxyAttachments are the programs attached to each gateway pod cgroup. The
+// limit maps are written before any of them is attached.
+var proxyAttachments = []struct {
+	program string
+	attach  ebpf.AttachType
+}{
+	{"proxy_getsockopt", ebpf.AttachCGroupGetsockopt},
+	{"proxy_connect4", ebpf.AttachCGroupInet4Connect},
+	{"proxy_connect6", ebpf.AttachCGroupInet6Connect},
+	{"proxy_sendmsg4", ebpf.AttachCGroupUDP4Sendmsg},
+	{"proxy_sendmsg6", ebpf.AttachCGroupUDP6Sendmsg},
+}
+
+const proxyPinPrefix = "link_proxy_"
+
+func proxyLinkPin(dir string, cgroup uint64, program string) string {
+	return filepath.Join(dir, proxyPinPrefix+strconv.FormatUint(cgroup, 10)+"_"+program)
+}
+
+// parseProxyLinkPin returns the cgroup id and program of a proxy link pin name.
+func parseProxyLinkPin(name string) (uint64, string, bool) {
+	rest, ok := strings.CutPrefix(name, proxyPinPrefix)
+	if !ok {
+		return 0, "", false
+	}
+	id, program, ok := strings.Cut(rest, "_")
+	if !ok {
+		return 0, "", false
+	}
+	cgroup, err := strconv.ParseUint(id, 10, 64)
+	if err != nil || cgroup == 0 {
+		return 0, "", false
+	}
+	return cgroup, program, true
+}
+
+// adoptProxyLinks swaps this process's programs into the proxy links an
+// earlier process pinned, so a restart never leaves a gateway pod unlimited.
+func (r *Redirect) adoptProxyLinks() error {
+	entries, err := os.ReadDir(r.pinDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		cgroup, program, ok := parseProxyLinkPin(e.Name())
+		if !ok {
+			continue
+		}
+		prog := r.coll.Programs[program]
+		if prog == nil {
+			return fmt.Errorf("pinned link %s has no program in this object", e.Name())
+		}
+		pin := filepath.Join(r.pinDir, e.Name())
+		l, err := link.LoadPinnedLink(pin, nil)
+		if err != nil {
+			return fmt.Errorf("open pinned link %s: %w", e.Name(), err)
+		}
+		if err := l.Update(prog); err != nil {
+			// The cgroup is gone; a wanted one is attached again on the next refresh.
+			_ = l.Unpin()
+			_ = l.Close()
+			continue
+		}
+		r.proxyLinks[cgroup] = append(r.proxyLinks[cgroup], l)
+	}
+	return nil
+}
+
+// ReplaceProxyLimit makes the gateway pods' limit equal to deny and allow.
+// Entries are added before others are removed, so an entry in both sets
+// holds throughout.
+func (r *Redirect) ReplaceProxyLimit(deny []netip.Prefix, allow []ProxyAllow) error {
+	denyKeys := make([][ProxyDenyKeySize]byte, 0, len(deny))
+	for _, p := range deny {
+		denyKeys = append(denyKeys, encodeExemptKey(p))
+	}
+	allowKeys := make([][ProxyAllowKeySize]byte, 0, len(allow))
+	for _, a := range allow {
+		allowKeys = append(allowKeys, encodeProxyAllowKey(a))
+	}
+	return errors.Join(
+		replaceKeys(r.coll.Maps["proxy_deny"], denyKeys),
+		replaceKeys(r.coll.Maps["proxy_allow"], allowKeys),
+	)
+}
+
+func replaceKeys[K comparable](m *ebpf.Map, want []K) error {
+	keep := make(map[K]bool, len(want))
+	var errs []error
+	for _, k := range want {
+		keep[k] = true
+		if err := m.Put(k, uint8(1)); err != nil {
+			errs = append(errs, fmt.Errorf("httpgateway: write %s: %w", m.String(), err))
+		}
+	}
+	var stale []K
+	var k K
+	var v uint8
+	it := m.Iterate()
+	for it.Next(&k, &v) {
+		if !keep[k] {
+			stale = append(stale, k)
+		}
+	}
+	if err := it.Err(); err != nil {
+		errs = append(errs, fmt.Errorf("httpgateway: read %s: %w", m.String(), err))
+	}
+	for _, k := range stale {
+		if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, fmt.Errorf("httpgateway: remove from %s: %w", m.String(), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// ReplaceProxyCgroups attaches the gateway pod programs to each cgroup in
+// paths and detaches them from every other cgroup. A path is relative to the
+// cgroup root; the root itself, and anything outside it, is refused. When a
+// path fails, nothing is detached.
+func (r *Redirect) ReplaceProxyCgroups(paths []string) error {
+	var errs []error
+	want := map[uint64]bool{}
+	for _, p := range paths {
+		id, err := r.attachProxy(p)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		want[id] = true
+	}
+	if len(errs) > 0 {
+		// A wanted cgroup that failed to open may still hold its links.
+		return errors.Join(errs...)
+	}
+	for id, links := range r.proxyLinks {
+		if want[id] {
+			continue
+		}
+		for _, l := range links {
+			errs = append(errs, l.Unpin(), l.Close())
+		}
+		delete(r.proxyLinks, id)
+	}
+	return errors.Join(errs...)
+}
+
+// ProxyCgroups returns the ids of the cgroups the gateway pod programs are
+// attached to.
+func (r *Redirect) ProxyCgroups() []uint64 {
+	out := make([]uint64, 0, len(r.proxyLinks))
+	for id := range r.proxyLinks {
+		out = append(out, id)
+	}
+	return out
+}
+
+// openProxyCgroup opens a cgroup below the root, refusing the root itself,
+// symlinks and anything outside it.
+func (r *Redirect) openProxyCgroup(rel string) (*os.File, uint64, error) {
+	clean := path.Clean("/" + rel)
+	if rel == "" || clean == "/" {
+		return nil, 0, fmt.Errorf("httpgateway: refusing to attach the gateway pod limit at the cgroup root (%q)", rel)
+	}
+	root, err := os.Open(r.cgroupRoot)
+	if err != nil {
+		return nil, 0, fmt.Errorf("httpgateway: open cgroup root: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	var rootStat unix.Stat_t
+	if err := unix.Fstat(int(root.Fd()), &rootStat); err != nil {
+		return nil, 0, fmt.Errorf("httpgateway: stat cgroup root: %w", err)
+	}
+	fd, err := unix.Openat2(int(root.Fd()), strings.TrimPrefix(rel, "/"), &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS})
+	if err != nil {
+		return nil, 0, fmt.Errorf("httpgateway: open gateway pod cgroup %s: %w", rel, err)
+	}
+	f := os.NewFile(uintptr(fd), filepath.Join(r.cgroupRoot, clean))
+	var fs unix.Statfs_t
+	var st unix.Stat_t
+	if err := unix.Fstatfs(fd, &fs); err != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("httpgateway: %s is not a cgroup v2 directory", rel)
+	}
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("httpgateway: stat %s: %w", rel, err)
+	}
+	if st.Ino == rootStat.Ino && st.Dev == rootStat.Dev {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("httpgateway: refusing to attach the gateway pod limit at the cgroup root (%q)", rel)
+	}
+	return f, st.Ino, nil
+}
+
+// attachProxy attaches every gateway pod program to one cgroup, unless they
+// are attached already. It returns the cgroup's id.
+func (r *Redirect) attachProxy(rel string) (uint64, error) {
+	f, id, err := r.openProxyCgroup(rel)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+	if r.proxyLinks == nil {
+		r.proxyLinks = map[uint64][]link.Link{}
+	}
+	if len(r.proxyLinks[id]) == len(proxyAttachments) {
+		return id, nil
+	}
+	// A partial set from a failed attempt is replaced as a whole.
+	for _, l := range r.proxyLinks[id] {
+		_ = l.Unpin()
+		_ = l.Close()
+	}
+	delete(r.proxyLinks, id)
+	var links []link.Link
+	undo := func() {
+		for _, l := range links {
+			_ = l.Unpin()
+			_ = l.Close()
+		}
+	}
+	for _, a := range proxyAttachments {
+		prog := r.coll.Programs[a.program]
+		if prog == nil {
+			undo()
+			return 0, fmt.Errorf("httpgateway: program %s is missing from the object", a.program)
+		}
+		l, err := link.AttachRawLink(link.RawLinkOptions{Target: int(f.Fd()), Program: prog, Attach: a.attach})
+		if err != nil {
+			undo()
+			return 0, fmt.Errorf("httpgateway: attach %s to %s: %w", a.program, rel, err)
+		}
+		links = append(links, l)
+		if err := l.Pin(proxyLinkPin(r.pinDir, id, a.program)); err != nil {
+			undo()
+			return 0, fmt.Errorf("httpgateway: pin link of %s on %s: %w", a.program, rel, err)
+		}
+	}
+	r.proxyLinks[id] = links
+	return id, nil
+}
+
+// ProxyStats are the gateway pod programs' counters since the maps were created.
+type ProxyStats struct {
+	OrigDstAnswered, OrigDstRefused, ConnectRefused uint64
+}
+
+// ProxyStats reads the counters.
+func (r *Redirect) ProxyStats() (ProxyStats, error) {
+	var out ProxyStats
+	for i, f := range []*uint64{&out.OrigDstAnswered, &out.OrigDstRefused, &out.ConnectRefused} {
+		var perCPU []uint64
+		if err := r.coll.Maps["proxy_stats"].Lookup(uint32(i), &perCPU); err != nil {
+			return ProxyStats{}, fmt.Errorf("httpgateway: read proxy counter %d: %w", i, err)
+		}
+		for _, v := range perCPU {
+			*f += v
+		}
+	}
+	return out, nil
+}
+
+// refreshProxy writes the gateway pods' limit, then attaches it to their
+// cgroups. An error from Proxy keeps everything as it is.
+func (m *Manager) refreshProxy(ctx context.Context) error {
+	spec, err := m.opts.Proxy(ctx)
+	if err != nil {
+		return fmt.Errorf("httpgateway: gateway pods (their limit stays as it is): %w", err)
+	}
+	if err := m.redirect.ReplaceProxyLimit(spec.Deny, spec.Allow); err != nil {
+		// A limit not fully written is not attached to new cgroups.
+		return err
+	}
+	return m.redirect.ReplaceProxyCgroups(spec.Cgroups)
+}

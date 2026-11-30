@@ -42,6 +42,9 @@ type ManagerOptions struct {
 	// Rotation returns the root rotation state (nil: no rotation). An error
 	// keeps the last state read.
 	Rotation func(context.Context) (Rotation, error)
+	// Proxy returns the gateway pods' cgroups and their outbound limit (nil:
+	// nothing is attached to them).
+	Proxy func(context.Context) (ProxySpec, error)
 	// RefreshInterval is the longest time between two reconciles (0: 5 s).
 	// Kick asks for one sooner.
 	RefreshInterval time.Duration
@@ -181,6 +184,9 @@ func (m *Manager) Kick() {
 // Refresh reads the inputs and reconciles once.
 func (m *Manager) Refresh(ctx context.Context) error {
 	var errs []error
+	if m.opts.Proxy != nil {
+		errs = append(errs, m.refreshProxy(ctx))
+	}
 	if m.opts.Exempt != nil {
 		if set, err := m.opts.Exempt(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("httpgateway: exempt ranges (the last set stays): %w", err))

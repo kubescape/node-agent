@@ -46,6 +46,9 @@ var attachments = []struct {
 type Redirect struct {
 	coll  *ebpf.Collection
 	links []link.Link
+	// proxyLinks are the links on the gateway pod cgroups, by cgroup id.
+	proxyLinks         map[uint64][]link.Link
+	pinDir, cgroupRoot string
 	// Adopted reports whether Load found the links of an earlier process and
 	// kept them attached.
 	Adopted bool
@@ -79,7 +82,7 @@ func Load(opts Options) (*Redirect, error) {
 	if err != nil {
 		return nil, fmt.Errorf("httpgateway: load collection: %w", err)
 	}
-	r := &Redirect{coll: coll}
+	r := &Redirect{coll: coll, proxyLinks: map[uint64][]link.Link{}, pinDir: opts.PinDir, cgroupRoot: opts.CgroupRoot}
 	if err := r.SetGateway(opts.Gateway); err != nil {
 		r.Close()
 		return nil, err
@@ -117,6 +120,10 @@ func Load(opts Options) (*Redirect, error) {
 		}
 		r.links = append(r.links, l)
 	}
+	if err := r.adoptProxyLinks(); err != nil {
+		r.Close()
+		return nil, fmt.Errorf("httpgateway: adopt gateway pod links: %w", err)
+	}
 	return r, nil
 }
 
@@ -127,6 +134,12 @@ func (r *Redirect) Close() {
 		l.Close()
 	}
 	r.links = nil
+	for _, links := range r.proxyLinks {
+		for _, l := range links {
+			_ = l.Close()
+		}
+	}
+	r.proxyLinks = nil
 	if r.coll != nil {
 		r.coll.Close()
 		r.coll = nil

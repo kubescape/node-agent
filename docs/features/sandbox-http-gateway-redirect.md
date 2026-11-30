@@ -12,7 +12,7 @@ keys are in `docs/CONFIGURATION.md`. The plan this was built from is
 ## What the programs do
 
 The package loads its eBPF programs with `cilium/ebpf` and attaches them once,
-at the cgroup root. They are not Inspektor Gadget gadgets, because the gadget
+at the cgroup root (the gateway pod's programs are the exception, see below). They are not Inspektor Gadget gadgets, because the gadget
 runtime attaches no cgroup socket-address, sockops or iterator programs.
 
 A task is covered when its own cgroup has an entry in the `bindings` map, or
@@ -231,6 +231,46 @@ sections, so an uninstall, or turning `sandboxPolicyEnabled` off, removes them
 with the rest. Turning only `sandboxPolicyGatewayEnabled` off removes the
 redirect's own pins at the next start.
 
+## The gateway pod's own cgroup
+
+Two more programs from the same object attach to the cgroup of each of the
+gateway's own pods, never at the root. The gateway runs on the host network,
+where a NetworkPolicy does not apply, and a limit the gateway loaded itself
+could be removed by it. Other host processes are not affected.
+
+**Original destination.** The gateway forwards a passthrough connection with
+Envoy's `original_dst` listener filter, which calls
+`getsockopt(SOL_IP, SO_ORIGINAL_DST)` on the accepted socket. The redirect
+rewrote the destination before netfilter saw it, so the kernel has no answer.
+A `cgroup/getsockopt` program answers instead: on an IPv4 socket whose local
+port is the gateway port, it looks up the socket's peer address and port in
+`conns` (the peer of the accepted socket is the pod socket, which is the
+`conns` key) and returns the original destination. With no entry, an entry
+whose destination is the gateway listener itself or is not IPv4, or any other
+`SO_ORIGINAL_DST` call, it fails the call with EPERM, also when netfilter would
+have had an answer. Envoy then has no destination and resets the connection.
+The SNI is never used.
+
+**Outbound limit.** `cgroup/connect4`, `connect6`, `sendmsg4` and `sendmsg6`
+programs refuse (EPERM) a destination in `proxy_deny` unless `proxy_allow` has
+it. The deny set is loopback, `0.0.0.0/8`, `169.254.0.0/16` (cloud metadata),
+`::1`, `::`, `fe80::/10`, `fd00:ec2::254`, the cluster's pod and service ranges
+and every node's addresses. The allow set is
+`sandboxPolicyGatewayProxyAllowedDestinations` plus the API server address
+node-agent itself uses (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`).
+An allow entry is one address and port, or a range on every port. The
+destination checked is the one the process asked for, before kube-proxy
+translates a ClusterIP, so an exception for a service names its ClusterIP.
+
+The gateway's pods are the pods on the node in
+`sandboxPolicyGatewayProxyNamespace` that match
+`sandboxPolicyGatewayProxyPodSelector`. Each reconcile writes the two sets and
+then attaches to the pods' cgroups; a gateway pod whose cgroup is not known
+yet, or a failed listing, leaves everything as it is. A gateway pod is never
+bound by the redirect. The links are pinned (`link_proxy_<cgroup id>_<program>`),
+so the limit stays while node-agent is down, and a gateway pod that is gone is
+released at the next reconcile.
+
 ## Socket kill
 
 A connection that a pod opened before it was bound is not redirected, and can
@@ -274,8 +314,10 @@ order, IPv4 in its IPv6-mapped form (`::ffff:a.b.c.d`); an IPv4 prefix in
 matched, so it is always a key of `bindings`. `conns.pid` is the thread group
 id as the initial pid namespace sees it. `conns` is an LRU hash.
 
-The directory also holds the loader's own maps (`pending`, `cfg`, `stats`) and
-one `link_<program>` pin per attachment. They are not part of the contract.
+The directory also holds the loader's own maps (`pending`, `cfg`, `stats`,
+`proxy_deny`, `proxy_allow`, `proxy_stats`), one `link_<program>` pin per
+attachment at the root, and one `link_proxy_<cgroup id>_<program>` pin per
+gateway pod attachment. They are not part of the contract.
 
 ## Building the eBPF objects
 
@@ -295,4 +337,7 @@ kernel tests need root, cgroup v2 at `/sys/fs/cgroup`, a bpffs at
 `/sys/fs/bpf` and the initial pid namespace, and are skipped otherwise. They
 create their own cgroups and loopback listeners and bind only those, so
 nothing else on the machine is redirected. The hook-order test also needs BPF
-LSM to be active, and the kill test needs Linux 6.5.
+LSM to be active, and the kill test needs Linux 6.5. The gateway pod tests
+also need the `ip` command: their addresses live on a dummy interface they
+create. `TestProxyPassthroughThroughEnvoy` runs only when `HTTPGW_TEST_ENVOY`
+names an Envoy binary.
