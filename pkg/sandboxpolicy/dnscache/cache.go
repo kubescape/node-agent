@@ -161,8 +161,9 @@ func (c *Cache) deleteLocked(scope uint64, name string) {
 	}
 }
 
-// Add records addresses for a wanted name in one scope. It returns the
-// addresses now held, whether one became live, and why any were dropped.
+// Add records addresses for a wanted name in one scope. It returns every live
+// address the name now holds in that scope, sorted, whether one became live,
+// and why any were dropped.
 func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64) (held []netip.Addr, changed bool, err error) {
 	name = Normalize(name)
 	now := c.opts.Now()
@@ -177,6 +178,13 @@ func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64
 	names := c.scopes[scope]
 	entry, ok := names[name]
 	if !ok {
+		// Expired names still count until Expire runs: drop them before refusing a new one.
+		if c.total >= c.opts.MaxNames {
+			c.pruneLocked(now, nil)
+		} else if scope != NodeScope && len(names) >= c.opts.MaxNamesPerScope {
+			c.pruneLocked(now, &scope)
+		}
+		names = c.scopes[scope]
 		switch {
 		case c.total >= c.opts.MaxNames:
 			c.mu.Unlock()
@@ -192,6 +200,9 @@ func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64
 		entry = map[netip.Addr]uint64{}
 		names[name] = entry
 		c.total++
+	}
+	if len(entry)+len(addrs) > c.opts.MaxAddrs {
+		maps.DeleteFunc(entry, func(_ netip.Addr, exp uint64) bool { return exp <= now })
 	}
 	dropped := 0
 	for _, a := range addrs {
@@ -210,8 +221,13 @@ func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64
 		if expiry > old {
 			entry[a] = expiry
 		}
-		held = append(held, a)
 	}
+	for a, exp := range entry {
+		if exp > now {
+			held = append(held, a)
+		}
+	}
+	slices.SortFunc(held, func(a, b netip.Addr) int { return a.Compare(b) })
 	if len(entry) == 0 {
 		c.deleteLocked(scope, name)
 	}
@@ -224,6 +240,21 @@ func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64
 		err = fmt.Errorf("%s: %d address(es): %w", name, dropped, ErrAddrsFull)
 	}
 	return held, changed, err
+}
+
+// pruneLocked drops expired addresses, and names left with none, in one scope or all of them.
+func (c *Cache) pruneLocked(now uint64, only *uint64) {
+	for scope, names := range c.scopes {
+		if only != nil && scope != *only {
+			continue
+		}
+		for name, entry := range names {
+			maps.DeleteFunc(entry, func(_ netip.Addr, exp uint64) bool { return exp <= now })
+			if len(entry) == 0 {
+				c.deleteLocked(scope, name)
+			}
+		}
+	}
 }
 
 // Entries returns the live addresses of name in one scope, with their expiries.

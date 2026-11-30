@@ -208,6 +208,22 @@ func classifyDNS(e utils.DNSEvent, fwd *dnsForwarding) (forward bool, ruleOnly b
 	return true, true, dnsOutcomeErrorResponse
 }
 
+// dataOperators are the gadget's operators. A nil socket enricher is left out:
+// wrapped in the interface it would not be nil, and its PreStart would panic.
+func (dt *DNSTracer) dataOperators() []operators.DataOperator {
+	ops := []operators.DataOperator{dt.kubeManager, ocihandler.OciHandler}
+	if dt.socketEnricherOp != nil {
+		ops = append(ops, dt.socketEnricherOp)
+	}
+	return append(ops, NewDnsOperator(), dt.eventOperator())
+}
+
+// NeedsSocketEnricher reports whether a tracer needs the socket enricher: the
+// gateway's DNS feed does too, since the gadget pairs a response with its query through it.
+func NeedsSocketEnricher(cfg config.Config) bool {
+	return cfg.EnableNetworkTracing || cfg.EnableRuntimeDetection || gatewayNeedsDNS(cfg)
+}
+
 // newGadgetContext builds a fresh GadgetContext for a single run attempt and
 // records it as the tracer's current one, so Stop() always cancels whichever
 // attempt is in flight.
@@ -217,13 +233,7 @@ func (dt *DNSTracer) newGadgetContext(ctx context.Context) *gadgetcontext.Gadget
 		// This is the image that contains the gadget we want to run.
 		dnsImageName,
 		// List of operators that will be run with the gadget
-		gadgetcontext.WithDataOperators(
-			dt.kubeManager,
-			ocihandler.OciHandler, // pass singleton instance of the oci-handler
-			dt.socketEnricherOp,
-			NewDnsOperator(),
-			dt.eventOperator(),
-		),
+		gadgetcontext.WithDataOperators(dt.dataOperators()...),
 		gadgetcontext.WithName(dnsTraceName),
 		gadgetcontext.WithOrasReadonlyTarget(dt.ociStore),
 	)
