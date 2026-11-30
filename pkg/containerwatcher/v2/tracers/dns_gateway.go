@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
 	ocihandler "github.com/inspektor-gadget/inspektor-gadget/pkg/operators/oci-handler"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/simple"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/socketenricher"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -32,14 +34,15 @@ var _ containerwatcher.TracerInterface = (*DNSGatewayTracer)(nil)
 
 // DNSGatewayTracer runs a trace_dns instance of its own for the sandbox gateway's DNS feed.
 // It attaches to every container's network namespace through the kube manager but does not
-// filter by mount namespace: that filter needs each packet's socket in the gadget's
-// node-wide socket map, which any pod can fill to hide other pods' DNS. Packets are
-// attributed by network namespace only, which needs no socket map.
+// filter by mount namespace: that filter drops packets whose socket is missing from the
+// socket enricher's node-wide map, which any pod can fill to hide other pods' DNS. Packets
+// are attributed by network namespace only. The enricher still runs: the gadget needs its BTF to load.
 type DNSGatewayTracer struct {
-	answers     *dnscache.Hook
-	kubeManager operators.DataOperator
-	ociStore    *orasoci.ReadOnlyStore
-	runtime     runtime.Runtime
+	answers        *dnscache.Hook
+	kubeManager    operators.DataOperator
+	socketEnricher *socketenricher.SocketEnricher
+	ociStore       *orasoci.ReadOnlyStore
+	runtime        runtime.Runtime
 
 	mu        sync.Mutex
 	gadgetCtx *gadgetcontext.GadgetContext
@@ -47,8 +50,8 @@ type DNSGatewayTracer struct {
 }
 
 // NewDNSGatewayTracer returns the gateway's DNS tracer, which hands every query and answer to answers.
-func NewDNSGatewayTracer(kubeManager operators.DataOperator, runtime runtime.Runtime, ociStore *orasoci.ReadOnlyStore, answers *dnscache.Hook) *DNSGatewayTracer {
-	return &DNSGatewayTracer{answers: answers, kubeManager: kubeManager, ociStore: ociStore, runtime: runtime}
+func NewDNSGatewayTracer(kubeManager operators.DataOperator, runtime runtime.Runtime, ociStore *orasoci.ReadOnlyStore, socketEnricher *socketenricher.SocketEnricher, answers *dnscache.Hook) *DNSGatewayTracer {
+	return &DNSGatewayTracer{answers: answers, kubeManager: kubeManager, socketEnricher: socketEnricher, ociStore: ociStore, runtime: runtime}
 }
 
 // noMntnsFilter clears the mount namespace filter the kube manager turns on in its PreStart, before the eBPF operator applies it.
@@ -76,7 +79,11 @@ func (l lostCountingLogger) Warnf(format string, params ...any) {
 }
 
 func (dt *DNSGatewayTracer) dataOperators() []operators.DataOperator {
-	return []operators.DataOperator{dt.kubeManager, ocihandler.OciHandler, noMntnsFilter(), NewDnsOperator(), dt.eventOperator()}
+	ops := []operators.DataOperator{dt.kubeManager, ocihandler.OciHandler}
+	if dt.socketEnricher != nil {
+		ops = append(ops, dt.socketEnricher)
+	}
+	return append(ops, noMntnsFilter(), NewDnsOperator(), dt.eventOperator())
 }
 
 func (dt *DNSGatewayTracer) newGadgetContext(ctx context.Context) *gadgetcontext.GadgetContext {
@@ -143,7 +150,7 @@ func (dt *DNSGatewayTracer) eventOperator() operators.DataOperator {
 			for _, d := range gadgetCtx.GetDataSources() {
 				f := lookupDNSFields(d)
 				if err := d.Subscribe(func(_ datasource.DataSource, data datasource.Data) error {
-					dt.deliverAnswer(&utils.DatasourceEvent{Datasource: d, Data: data, EventType: utils.DnsEventType}, f)
+					dt.deliverAnswer(&utils.DatasourceEvent{Datasource: d, Data: data, EventType: utils.DnsGatewayEventType}, f)
 					return nil
 				}, opPriority); err != nil {
 					return err
@@ -164,18 +171,27 @@ func (dt *DNSGatewayTracer) deliverAnswer(view *utils.DatasourceEvent, f dnsFiel
 	}
 }
 
+// NeedsSocketEnricher reports whether a DNS or network tracer needs the socket enricher; the gateway's trace_dns needs its BTF to load.
+func NeedsSocketEnricher(cfg config.Config) bool {
+	return cfg.EnableNetworkTracing || cfg.EnableRuntimeDetection || gatewayNeedsDNS(cfg)
+}
+
 // gatewayNeedsDNS reports whether the sandbox gateway's DNS feed is on.
 func gatewayNeedsDNS(cfg config.Config) bool {
 	return cfg.EnableSandboxPolicy && cfg.SandboxPolicyGateway.Enabled
 }
 
 // dnsFields are the accessors the answer hook reads; a nil one reads as unknown.
+// The hook reads its own accessors: the shared accessor cache of utils.DatasourceEvent is keyed
+// by event type, so another datasource's layout could be read through it.
 type dnsFields struct {
+	name, qr, numAnswers, addresses                                  datasource.FieldAccessor
 	ttl, id, pktType, netns, srcPort, dstPort, nsVersion, nsV4, nsV6 datasource.FieldAccessor
 }
 
 func lookupDNSFields(d datasource.DataSource) dnsFields {
-	return dnsFields{ttl: d.GetField(dnsAnswerTTLField), id: d.GetField(dnsIDRawField), pktType: d.GetField("pkt_type_raw"), netns: d.GetField("netns_id"),
+	return dnsFields{name: d.GetField("name"), qr: d.GetField("qr_raw"), numAnswers: d.GetField("num_answers"), addresses: d.GetField("addresses"),
+		ttl: d.GetField(dnsAnswerTTLField), id: d.GetField(dnsIDRawField), pktType: d.GetField("pkt_type_raw"), netns: d.GetField("netns_id"),
 		srcPort: d.GetField("src.port"), dstPort: d.GetField("dst.port"),
 		nsVersion: d.GetField("nameserver.version"), nsV4: d.GetField("nameserver.addr_raw.v4"), nsV6: d.GetField("nameserver.addr_raw.v6")}
 }
@@ -185,17 +201,30 @@ const pktTypeHost = 0
 
 // dnsAnswer reads a query, or a response with A or AAAA records, and where it was seen.
 func dnsAnswer(e *utils.DatasourceEvent, f dnsFields) (dnscache.Answer, bool) {
-	a := dnscache.Answer{Name: e.GetDNSName(), IsQuery: e.GetQr() != utils.DNSPktTypeResponse}
+	if f.name == nil || f.qr == nil {
+		return dnscache.Answer{}, false
+	}
+	name, _ := f.name.String(e.Data)
+	response, _ := f.qr.Bool(e.Data)
+	a := dnscache.Answer{Name: name, IsQuery: !response}
 	if a.Name == "" {
 		return dnscache.Answer{}, false
 	}
 	if !a.IsQuery {
-		for _, s := range e.GetAddresses() {
+		var listed string
+		if f.addresses != nil {
+			listed, _ = f.addresses.String(e.Data)
+		}
+		for _, s := range strings.Split(listed, ",") {
 			if addr, err := netip.ParseAddr(s); err == nil {
 				a.Addrs = append(a.Addrs, addr)
 			}
 		}
-		if e.GetNumAnswers() == 0 || len(a.Addrs) == 0 {
+		var answers int32
+		if f.numAnswers != nil {
+			answers, _ = f.numAnswers.Int32(e.Data)
+		}
+		if answers == 0 || len(a.Addrs) == 0 {
 			return dnscache.Answer{}, false
 		}
 		if f.ttl != nil {
