@@ -107,6 +107,7 @@ type Service struct {
 	bindings      map[string]sandboxpolicy.Binding
 	snapshot      func(context.Context) ([]sandboxpolicy.Binding, error)
 	cancel        context.CancelFunc
+	retireDone    chan struct{} // closed when the fence retirement consumer has returned
 	done          chan struct{}
 	stopExporter  context.CancelFunc // exporter's own ctx; Close ends it after withdrawal and drain
 	closeMu       sync.Mutex
@@ -172,7 +173,11 @@ type Service struct {
 	matchedHint   bool                        // a replay may need to wake a retry if this pass fails
 	refreshFailed bool
 	// health is the shared engine's node health (nil for other engines).
-	health sharedHealth
+	health    sharedHealth
+	execFence *ExecFenceManager
+	// nodeUID is this node's UID (fence retirement entries).
+	nodeUID     types.UID
+	fenceClosed bool
 	// decodeErrors counts verdict events dropped by igbackend.ErrVerdictDecode.
 	decodeErrors atomic.Uint64
 	telemetry    verdictTelemetry // service loop goroutine only
@@ -188,6 +193,24 @@ type Service struct {
 	gateway atomic.Pointer[httpgateway.Manager]
 	// gatewayWG tracks the gateway startup retries.
 	gatewayWG sync.WaitGroup
+	// settleHeld is the last logged hold of restart survival by the live
+	// containers of a partial snapshot (service loop goroutine only).
+	settleHeld settleHold
+}
+
+// settleHold counts the live containers of a partial binding snapshot that
+// hold restart survival back: selected and not yet correlated (pending), and
+// claimed by no pod (unclaimed).
+type settleHold struct{ pending, unclaimed int }
+
+// logSettleHold logs that restart survival is held back: as a warning, or
+// else as information (replaced in tests).
+var logSettleHold = func(warning bool, message string, details ...helpers.IDetails) {
+	if warning {
+		logger.L().Warning(message, details...)
+		return
+	}
+	logger.L().Info(message, details...)
 }
 
 // prepareInterval is the longest time between two slot preparations.
@@ -227,7 +250,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, fmt.Errorf("sandbox native runtime: %w", err)
 	}
 	options.Receivers = withVerdictLog(options.Receivers)
-	s := &Service{options: options, bindings: map[string]sandboxpolicy.Binding{}, closeRuntime: r.Close, done: make(chan struct{}), wake: make(chan struct{}, 1)}
+	s := &Service{options: options, bindings: map[string]sandboxpolicy.Binding{}, closeRuntime: r.Close, done: make(chan struct{}), wake: make(chan struct{}, 1), nodeUID: node.UID}
 	cgroupRoot := filepath.Join(host.HostRoot, "sys/fs/cgroup")
 	s.podCgroupID = func(path string) (uint64, error) { return cgroupID(cgroupRoot, path) }
 	if options.slotSections() {
@@ -260,16 +283,26 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		}
 		return r.Close()
 	}
-	engine, err := newFullEngine(ctx, r, kubemanager.NewKubeManager(options.Containers, options.Tracers), store, options, s.report)
+	// Attach and register the fence before even constructing a product
+	// engine. Refusal retains existing pins and still starts the status
+	// loop, but selects an engine which cannot publish any native route.
+	hostCgroup := filepath.Join(host.HostRoot, "sys/fs/cgroup")
+	fenceRoot := filepath.Join(host.HostRoot, "sys/fs/bpf/kubescape/fence-v2")
+	s.execFence = newExecFenceManager(ctx, fenceRoot, host.HostProcFs, hostCgroup, openExecFence)
+	engine, err := productEngine(s.execFence, s.report, func() (igbackend.FullEngine, error) {
+		return newFullEngine(ctx, r, kubemanager.NewKubeManager(options.Containers, options.Tracers), store, options, s.report)
+	})
 	if err != nil {
-		_ = s.closeRuntime()
-		return nil, err
+		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
 	s.health, _ = engine.(sharedHealth)
 	full, err := igbackend.NewFull(engine, source, s.exporter, s.report)
 	if err != nil {
-		_ = s.closeRuntime()
-		return nil, err
+		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
+	}
+	s.execFence.SetAttester(full)
+	if err := full.SetNativeChangeGuard(s.execFence); err != nil {
+		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
 	var privilege sandboxpolicy.Backend
 	var privilegeUnavailable error
@@ -299,9 +332,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		if errors.As(err, &refusal) {
 			privilegeUnavailable = refusal
 		} else if err != nil {
-			_ = full.Close(ctx)
-			_ = s.closeRuntime()
-			return nil, err
+			return nil, errors.Join(err, s.cleanupAfterProduct(ctx, full))
 		}
 	}
 	var network sandboxpolicy.Backend
@@ -322,12 +353,11 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 			if errors.As(err, &refusal) {
 				networkUnavailable = refusal
 			} else if err != nil {
-				_ = full.Close(ctx)
+				open := []serviceBackend{full}
 				if privilege != nil {
-					_ = privilege.(serviceBackend).Close(ctx)
+					open = append(open, privilege.(serviceBackend))
 				}
-				_ = s.closeRuntime()
-				return nil, err
+				return nil, errors.Join(err, s.cleanupAfterProduct(ctx, open...))
 			}
 		}
 	}
@@ -352,14 +382,13 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		if errors.As(err, &refusal) {
 			fileUnavailable = refusal
 		} else if err != nil {
-			_ = full.Close(ctx)
+			open := []serviceBackend{full}
 			for _, b := range []sandboxpolicy.Backend{privilege, network} {
 				if b != nil {
-					_ = b.(serviceBackend).Close(ctx)
+					open = append(open, b.(serviceBackend))
 				}
 			}
-			_ = s.closeRuntime()
-			return nil, err
+			return nil, errors.Join(err, s.cleanupAfterProduct(ctx, open...))
 		}
 	}
 	owners := map[string]sectionOwner{}
@@ -381,19 +410,42 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	fileUnavailable = keptPins(fileUnavailable, kept[sandboxpolicy.SectionFile])
 	sections, err := sandboxpolicy.NewSectionBackend(full, privilege, privilegeUnavailable)
 	if err != nil {
-		_ = full.Close(ctx)
-		_ = s.closeRuntime()
-		return nil, err
+		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, full))
 	}
 	s.backend = sections.WithNetwork(network, networkUnavailable).WithFile(file, fileUnavailable)
-	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: engineStatusWriter(engine, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic}), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus})
+	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: engineStatusWriter(engine, execFenceStatusWriter{inner: &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic}, fence: s.execFence}), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: s.execFence})
 	if err != nil {
-		_ = s.backend.Close(ctx)
-		_ = s.closeRuntime()
-		return nil, err
+		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
 	}
 	s.Controller.SetClusterCIDRsReader(s.readClusterCIDRs)
 	return s, nil
+}
+
+// productEngine builds the product engine only when the fence attached. A
+// refused fence selects an engine that cannot publish any native route, and
+// build is never called.
+func productEngine(fence *ExecFenceManager, report func(error), build func() (igbackend.FullEngine, error)) (igbackend.FullEngine, error) {
+	if refusal := fence.Refusal(); refusal != nil {
+		return igbackend.NewUnavailableSharedEngine(refusal, report), nil
+	}
+	return build()
+}
+
+// cleanupAfterProduct releases a NewService that failed once the fence was
+// opened. As in Close, the fence is armed before any of backends is closed,
+// and a fence that was not armed retains them (their links stay until the
+// process exits). A refused fence has nothing to arm.
+func (s *Service) cleanupAfterProduct(ctx context.Context, backends ...serviceBackend) error {
+	var armErr error
+	if s.execFence.Refusal() == nil {
+		_, armErr = s.execFence.ArmAndVerify()
+	}
+	if armErr == nil {
+		for _, b := range backends {
+			_ = b.Close(ctx)
+		}
+	}
+	return errors.Join(armErr, s.execFence.Close(), s.closeRuntime())
 }
 
 // Watch events are hints only. Generic watcher queues may deliver old updates
@@ -528,6 +580,17 @@ func (s *Service) Start(ctx context.Context) error {
 			s.report(fmt.Errorf("sandbox verdict exporter: %w", err))
 		}
 	}()
+	// The fence retirement consumer runs only in the designated build and
+	// only when the chart names the request; it starts whether or not fence
+	// adoption succeeded. Close joins it after cancelling runCtx.
+	retireDone := make(chan struct{})
+	s.mu.Lock()
+	s.retireDone = retireDone
+	s.mu.Unlock()
+	go func() {
+		defer close(retireDone)
+		runFenceRetirement(runCtx, s)
+	}()
 	// Like the exec exporter, it outlives runCtx: section verdicts reported
 	// while Close withdraws enforcement must still reach the receivers.
 	go func() {
@@ -649,6 +712,9 @@ func (s *Service) refresh(ctx context.Context) {
 	// snapshot is the binding snapshot of this refresh, when it was complete.
 	var snapshot []sandboxpolicy.Binding
 	snapshotComplete := false
+	// held counts the pending and unclaimed live containers of a partial
+	// snapshot; it is known only when the snapshot was read (snapshotRead).
+	held, snapshotRead := settleHold{}, false
 	err := s.Controller.Refresh(ctx, func(ctx context.Context, selected func(sandboxpolicy.Binding) bool) ([]sandboxpolicy.Binding, error) {
 		s.hintMu.Lock()
 		for revision := range s.listingHints {
@@ -664,15 +730,20 @@ func (s *Service) refresh(ctx context.Context) {
 		var err error
 		if s.snapshot != nil {
 			bindings, err = s.snapshot(ctx)
+		} else if s.execFence != nil {
+			census, censusErr := SnapshotSelectedFenceBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected)
+			bindings, err = census.Members, censusErr
 		} else {
 			bindings, err = SnapshotSelectedBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected)
 		}
 		var pending *sandboxpolicy.BindingPendingError
 		if errors.As(err, &pending) && bindings != nil {
 			err = fmt.Errorf("sandbox binding snapshot partial: %w", err)
+			held = settleHold{pending: pending.Containers, unclaimed: len(pending.Unclaimed)}
 		} else if err != nil {
 			return nil, fmt.Errorf("sandbox binding snapshot retained: %w", err)
 		}
+		snapshotRead = true
 		// Publish exact correlation before native startup can emit its first verdict.
 		// This cache is metadata, not an enforcement readiness or commit declaration.
 		s.mu.Lock()
@@ -681,6 +752,16 @@ func (s *Service) refresh(ctx context.Context) {
 			b.PodLabels = copyLabels(b.PodLabels)
 			b.NamespaceLabels = copyLabels(b.NamespaceLabels)
 			next[b.ContainerID] = b
+		}
+		if pending != nil {
+			// The controller keeps the binding of a pending or unclaimed
+			// container of the same runtime identity: keep correlating its
+			// verdicts too.
+			for id, b := range s.bindings {
+				if _, ok := next[id]; !ok && pending.Keeps(b) {
+					next[id] = b
+				}
+			}
 		}
 		s.bindings = next
 		s.cgroups = make(map[uint64]sandboxpolicy.Binding, len(next))
@@ -724,6 +805,31 @@ func (s *Service) refresh(ctx context.Context) {
 	// Past the settle deadline, a binding whose policies are all gone from
 	// a complete listing is dropped without waiting for convergence.
 	s.listPolicies()
+	// While any pending or unclaimed container is live the snapshot is not
+	// complete: restart survival is held back node-wide, even with every
+	// policy Ready. The hold is logged when it starts or a count changes: a
+	// warning when an unclaimed container holds it, else information (a
+	// pending container is usual on every container start). A refresh that
+	// did not read the snapshot (an error) changes nothing: the log is not
+	// repeated when such an error flaps. It says adopted kernel bindings are
+	// kept only while a section has some not yet settled.
+	if snapshotRead {
+		if held != s.settleHeld && (held.pending > 0 || held.unclaimed > 0) {
+			details := []helpers.IDetails{helpers.Int("pendingContainers", held.pending), helpers.Int("unclaimedContainers", held.unclaimed)}
+			adopted := 0
+			if reporter, ok := s.backend.(sandboxpolicy.AdoptionReporter); ok {
+				adopted = len(reporter.Adopted())
+			}
+			if adopted > 0 {
+				logSettleHold(held.unclaimed > 0, "sandbox restart survival: not settling while the binding snapshot is incomplete (live containers not yet bound or claimed by no pod); adopted kernel bindings of sections not yet settled are kept",
+					append(details, helpers.Int("adoptedSlots", adopted))...)
+			} else {
+				logSettleHold(held.unclaimed > 0, "sandbox binding snapshot incomplete (live containers not yet bound or claimed by no pod); no adopted kernel binding waits for restart survival to settle",
+					details...)
+			}
+		}
+		s.settleHeld = held
+	}
 	if !snapshotComplete || !s.Controller.PlansComplete() || !podsBound {
 		return
 	}
@@ -1163,21 +1269,53 @@ func (s *Service) report(err error) {
 // AgentStopping status writes.
 const AgentStoppingTimeout = sandboxpolicy.AgentStoppingTimeout
 
+// retireJoinTimeout bounds Close's wait for the fence retirement consumer.
+var retireJoinTimeout = 5 * time.Second
+
+func (s *Service) joinFenceRetirement(ctx context.Context, done chan struct{}) {
+	if done == nil {
+		return
+	}
+	t := time.NewTimer(retireJoinTimeout)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+		s.report(fmt.Errorf("fence retirement consumer did not stop within %s (continuing shutdown; it ends with the process)", retireJoinTimeout))
+	case <-ctx.Done():
+		s.report(fmt.Errorf("fence retirement consumer still running when Close's context ended (continuing shutdown)"))
+	}
+}
+
 // Close withdraws exact owned bindings before releasing their runtime. It waits
 // for the reconciliation loop before cleanup so no concurrent pass can reinstall.
-// Before withdrawing, it reports Ready False (AgentStopping) for every exec
-// policy, best-effort within AgentStoppingTimeout; no status is written after.
+// With an exec restart fence it first arms the fence; if arming fails it
+// returns and retains every backend (their links stay until the process
+// exits), after removing the pinned sets on an uninstall and reporting
+// AgentStoppingUnconfirmed. Before withdrawing,
+// it reports Ready False for every exec policy, best-effort within
+// AgentStoppingTimeout: AgentStopping only when the fence was armed and
+// verified, else AgentStoppingUnconfirmed (also when there is no fence). No
+// status is written after.
 // Only after withdrawal does it stop the verdict exporter, which delivers the
 // verdicts still queued (including those reported during withdrawal) for at
 // most VerdictDrainTimeout within ctx; what is still queued then is counted as
 // dropped. If Close returns early (ctx ends while waiting for the loop, or
 // backend.Close fails), the exporter keeps delivering until a later Close.
+// A failed backend.Close also keeps the runtime and the exec fence's
+// descriptors open on purpose: the backend may still hold links, so the
+// fence maps stay held by this process until a later Close or its exit
+// (Close never removes the fence's pins or lifts its marks).
+// The fence retirement consumer is joined after arming, pin removal and the
+// AgentStopping report and before the backend closes, for at most
+// retireJoinTimeout or until ctx ends; on timeout the leak is reported and
+// shutdown continues (the consumer ends with the process).
 func (s *Service) Close(ctx context.Context) error {
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
 	s.mu.Lock()
 	s.closed = true
-	cancel := s.cancel
+	cancel, retireDone := s.cancel, s.retireDone
 	if s.subscribed {
 		s.options.Containers.Unsubscribe(s)
 		s.subscribed = false
@@ -1208,22 +1346,50 @@ func (s *Service) Close(ctx context.Context) error {
 	if manager := s.gateway.Swap(nil); manager != nil {
 		manager.Close()
 	}
+	reportStop := func(fenced bool) {
+		if s.stopReported || s.Controller == nil {
+			return
+		}
+		// The loop has joined: no reconciliation writes concurrently, and
+		// StopReporting ends every later write.
+		stopCtx, cancelStop := context.WithTimeout(ctx, AgentStoppingTimeout)
+		var err error
+		if s.execFence != nil {
+			err = s.Controller.StopReportingFenced(stopCtx, fenced)
+		} else {
+			err = s.Controller.StopReporting(stopCtx)
+		}
+		if err != nil {
+			s.report(fmt.Errorf("sandbox agent stopping status (continuing shutdown): %w", err))
+		}
+		cancelStop()
+		s.stopReported = true
+	}
+	var fenced bool
+	if !s.backendClosed && s.execFence != nil && s.execFence.Refusal() == nil {
+		var err error
+		fenced, err = s.execFence.ArmAndVerify()
+		if err != nil {
+			// The backends stay, so their links keep enforcing until the
+			// process exits; the pinned sets still go after an uninstall.
+			// Nothing attests protection now: replace the last Ready status.
+			s.removePinsOnUninstall()
+			reportStop(false)
+			return fmt.Errorf("retain backend: exec restart fence was not armed: %w", err)
+		}
+	}
 	// After an uninstall no node-agent takes the pinned sets over: remove
 	// them now, once the refresh loop can no longer pin a new set, and before
 	// the slower steps below (a SIGKILL at the end of the grace period would
 	// leave them). The running links stay held by this process until it
 	// exits, so enforcement goes on until then.
 	s.removePinsOnUninstall()
-	if !s.stopReported && s.Controller != nil {
-		// The loop has joined: no reconciliation writes concurrently, and
-		// StopReporting ends every later write.
-		stopCtx, cancelStop := context.WithTimeout(ctx, AgentStoppingTimeout)
-		if err := s.Controller.StopReporting(stopCtx); err != nil {
-			s.report(fmt.Errorf("sandbox agent stopping status (continuing shutdown): %w", err))
-		}
-		cancelStop()
-		s.stopReported = true
-	}
+	reportStop(fenced)
+	// Only now, after the fence is armed, the pins are handled and
+	// AgentStopping is written, join the fence retirement consumer (its ctx
+	// was cancelled above). It never blocks shutdown: a consumer stuck in an
+	// IG call is logged and left to the process exit.
+	s.joinFenceRetirement(ctx, retireDone)
 	if !s.backendClosed {
 		if err := s.backend.Close(ctx); err != nil {
 			return err
@@ -1254,6 +1420,12 @@ func (s *Service) Close(ctx context.Context) error {
 			return err
 		}
 		s.runtimeClosed = true
+	}
+	if s.execFence != nil && !s.fenceClosed {
+		if err := s.execFence.Close(); err != nil {
+			return err
+		}
+		s.fenceClosed = true
 	}
 	return nil
 }

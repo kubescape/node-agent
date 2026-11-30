@@ -1,0 +1,374 @@
+// Copyright 2026 The Kubescape authors
+// SPDX-License-Identifier: Apache-2.0
+
+package sandboxpolicy
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+// hold holds exec for b: a node-wide census refusal, or (podHold) a hold of
+// b's pod only.
+func hold(probe *reconcileFenceProbe, b Binding, podHold bool) {
+	err := errors.New("fence refused")
+	if podHold {
+		probe.held = map[types.UID]error{b.PodUID: err}
+		return
+	}
+	probe.prepareError = err
+}
+
+func readBindings(bindings ...Binding) func(context.Context, func(Binding) bool) ([]Binding, error) {
+	return func(context.Context, func(Binding) bool) ([]Binding, error) { return bindings, nil }
+}
+
+// Removing the only exec policy of a binding that also has a network policy
+// withdraws only the exec section: the network section is never withdrawn
+// (not even for a moment), the exec route goes, and the fence child goes Off
+// only after the exec section committed its removal. A failing replace of
+// the other sections still leaves them enforced.
+func TestExecFenceNoExecWithdrawsOnlyExecSection(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failNetwork bool
+	}{{"replace commits", false}, {"replace fails", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, probe, execBackend, _, network, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), networkOnlyPolicy("network"))
+			b := binding()
+			key := bindingKey(b)
+			if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(probe.moved, []string{b.ContainerID}) || len(network.plans[key].Policies) != 1 {
+				t.Fatalf("setup: moved %v network %+v", probe.moved, network.plans)
+			}
+			probe.inherited = true // the Strict child was handed over
+			if err := client.Resource(PolicyGVR).Namespace("ns").Delete(t.Context(), "exec", metav1.DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.failNetwork {
+				network.failKeys = map[string]bool{key: true}
+			}
+			err := c.Refresh(t.Context(), readBindings(b))
+			if tc.failNetwork != (err != nil) {
+				t.Fatalf("Refresh() = %v", err)
+			}
+			if network.withdrawals != 0 {
+				t.Fatalf("network section withdrawn %d time(s) for an exec-only change", network.withdrawals)
+			}
+			if p := network.plans[key]; len(p.Policies) != 1 || p.Policies[0].Identity.UID != "network" {
+				t.Fatalf("network section not enforced: %+v", network.plans)
+			}
+			if _, live := execBackend.plans[key]; live || execBackend.withdrawals != 1 {
+				t.Fatalf("exec route not removed: %+v withdrawals %d", execBackend.plans, execBackend.withdrawals)
+			}
+			if !slices.Equal(probe.removed, []string{b.ContainerID}) {
+				t.Fatalf("fence child not Off after the exec commit: %v", probe.removed)
+			}
+		})
+	}
+}
+
+// A native exec withdrawal that commits without confirmation never publishes
+// the fence child Off.
+func TestExecFenceUnconfirmedWithdrawalKeepsFence(t *testing.T) {
+	c, backend, _, client := setup(t, policy("selected", "ns"))
+	probe := &reconcileFenceProbe{backend: backend, inherited: true}
+	c.options.ExecFence = probe
+	b := binding()
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Resource(PolicyGVR).Namespace("ns").Delete(t.Context(), "selected", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	backend.withdrawUnconfirmed = true
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+		t.Fatal("unconfirmed native withdrawal not reported")
+	}
+	if len(probe.removed) != 0 {
+		t.Fatalf("fence child Off after an unconfirmed native withdrawal: %v", probe.removed)
+	}
+}
+
+// While exec is held (no committed census for its pod), the healthy
+// handed-over route is attested read-only and not refenced; only a route
+// that fails attestation is refenced. Exec-only and mixed bindings, with a
+// node-wide refusal and with a hold of the binding's pod.
+func TestExecFenceHeldExecRefencesOnlyUnattestedRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		objects []runtime.Object
+		podHold bool
+	}{
+		{"exec only, refused", []runtime.Object{execPolicy("exec", api.ModeEnforce)}, false},
+		{"mixed, refused", []runtime.Object{execPolicy("exec", api.ModeEnforce), networkOnlyPolicy("network")}, false},
+		{"exec only, pod held", []runtime.Object{execPolicy("exec", api.ModeEnforce)}, true},
+		{"mixed, pod held", []runtime.Object{execPolicy("exec", api.ModeEnforce), networkOnlyPolicy("network")}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, probe, execBackend, _, _, writer, _ := sectionFenceSetup(t, tc.objects...)
+			b := binding()
+			if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+				t.Fatal(err)
+			}
+			hold(probe, b, tc.podHold)
+			if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+				t.Fatal("hold not reported")
+			}
+			if len(probe.refenced) != 0 {
+				t.Fatalf("healthy handed-over route refenced while held: %v", probe.refenced)
+			}
+			if got := c.active[bindingKey(b)]; !got.protectionUnconfirmed {
+				t.Fatalf("held exec reported confirmed: %+v", got)
+			}
+			if r := writer.reports["exec"].Status.Conditions[0]; r.Status == metav1.ConditionTrue {
+				t.Fatalf("held exec policy Ready: %+v", r)
+			}
+			execBackend.protectionUnconfirmed = true // the route stops attesting
+			if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+				t.Fatal("hold not reported")
+			}
+			if !slices.Equal(probe.refenced, []string{b.ContainerID}) {
+				t.Fatalf("unattested held route not refenced: %v", probe.refenced)
+			}
+		})
+	}
+}
+
+// A held exec-only binding neither publishes a new exec plan nor withdraws
+// its last-good exec plan.
+func TestExecFenceHoldKeepsExecOnlyBinding(t *testing.T) {
+	for _, podHold := range []bool{false, true} {
+		c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce))
+		b := binding()
+		key := bindingKey(b)
+		if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+			t.Fatal(err)
+		}
+		last := execBackend.plans[key]
+		hold(probe, b, podHold)
+		edited := execPolicy("exec", api.ModeAudit)
+		edited.Generation = 2
+		raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(edited)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated, err := client.Resource(PolicyGVR).Namespace("ns").Get(t.Context(), "exec", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated.Object["spec"] = raw["spec"]
+		updated.SetGeneration(2)
+		if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(t.Context(), updated, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+			t.Fatal("hold not reported")
+		}
+		if got := execBackend.plans[key]; got.Revision != last.Revision || execBackend.replacements != 1 {
+			t.Fatalf("held exec published %q (replacements %d), want last-good %q", got.Revision, execBackend.replacements, last.Revision)
+		}
+		if err := client.Resource(PolicyGVR).Namespace("ns").Delete(t.Context(), "exec", metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+			t.Fatal("hold not reported")
+		}
+		if got := execBackend.plans[key]; got.Revision != last.Revision || execBackend.withdrawals != 0 {
+			t.Fatalf("held exec withdrawn: %+v withdrawals %d", execBackend.plans, execBackend.withdrawals)
+		}
+	}
+}
+
+// A partial commit in which only another section fails still hands over the
+// committed exec section; it is not refenced.
+func TestExecFencePartialSectionCommitMovesExec(t *testing.T) {
+	c, probe, execBackend, _, network, writer, _ := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), networkOnlyPolicy("network"))
+	b := binding()
+	network.failKeys = map[string]bool{bindingKey(b): true}
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+		t.Fatal("network failure not reported")
+	}
+	if len(execBackend.plans[bindingKey(b)].Policies) != 1 {
+		t.Fatalf("exec section not committed: %+v", execBackend.plans)
+	}
+	if !slices.Equal(probe.moved, []string{b.ContainerID}) || len(probe.refenced) != 0 {
+		t.Fatalf("committed exec section: moved %v refenced %v", probe.moved, probe.refenced)
+	}
+	if r := writer.reports["network"].Status.Conditions[0]; r.Status == metav1.ConditionTrue {
+		t.Fatalf("failed network section reported Ready: %+v", r)
+	}
+}
+
+// A failed handover leaves the binding unconfirmed.
+func TestExecFenceFailedMoveIsUnconfirmed(t *testing.T) {
+	c, backend, writer, _ := setup(t, policy("selected", "ns"))
+	probe := &reconcileFenceProbe{backend: backend, moveError: errors.New("generation not attested")}
+	c.options.ExecFence = probe
+	b := binding()
+	if err := c.Refresh(t.Context(), readBindings(b)); !errors.Is(err, probe.moveError) {
+		t.Fatalf("Refresh() = %v", err)
+	}
+	if got := c.active[bindingKey(b)]; !got.protectionUnconfirmed {
+		t.Fatalf("failed handover not unconfirmed: %+v", got)
+	}
+	if r := writer.reports["selected"].Status.Conditions[0]; r.Status == metav1.ConditionTrue {
+		t.Fatalf("failed handover Ready: %+v", r)
+	}
+}
+
+// The census candidate classification: any policy that can enforce (an
+// Enforce mode, sources, an Enforce rule) or an invalid policy whose scope
+// cannot be evaluated makes the pod possibly Strict; an invalid policy also
+// makes the candidate unknown.
+func TestExecFenceCandidateClassification(t *testing.T) {
+	audit := execPolicy("p", api.ModeAudit)
+	sourced := execPolicy("p", api.ModeAudit)
+	sourced.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	rule := execPolicy("p", api.ModeAudit)
+	rule.Spec.Exec.Rules[0].Mode = api.RuleEnforce
+	invalid := execPolicy("p", api.ModeAudit)
+	invalid.Spec.Containers = nil
+	for _, tc := range []struct {
+		name                    string
+		policy                  *api.SandboxPolicy
+		known, scope, mayStrict bool
+	}{
+		{"audit", audit, true, true, false},
+		{"enforce", execPolicy("p", api.ModeEnforce), true, true, true},
+		{"sources", sourced, true, true, true},
+		{"enforce rule", rule, true, true, true},
+		{"invalid", invalid, false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, backend, _, _ := setup(t, tc.policy)
+			c.resolver = containerResolver{}
+			probe := &reconcileFenceProbe{backend: backend}
+			c.options.ExecFence = probe
+			_ = c.Refresh(t.Context(), readBindings(binding()))
+			if len(probe.prepared) != 1 {
+				t.Fatalf("census %+v", probe.prepared)
+			}
+			got := probe.prepared[0]
+			if got.Known != tc.known || got.Scope != tc.scope || got.MayStrict != tc.mayStrict {
+				t.Fatalf("candidate known=%v scope=%v mayStrict=%v, want %v %v %v", got.Known, got.Scope, got.MayStrict, tc.known, tc.scope, tc.mayStrict)
+			}
+		})
+	}
+}
+
+// A pod whose census is held (a static/mirror pod whose kubelet UID fails
+// the cgroup proof, a container that exited since the snapshot) does not refuse the census of the node: the other pod
+// publishes and hands over exec, while the held pod gets no exec publication,
+// no withdrawal, no Off and no deactivation, and no exec policy that may
+// select it is reported Ready.
+func TestExecFenceHeldPodDoesNotRefuseCensus(t *testing.T) {
+	exec := execPolicy("exec", api.ModeEnforce)
+	exec.Spec.Containers = []string{"app"}
+	// future selects no current container, but may select a future one of
+	// every pod in its namespace, the held pod included.
+	future := execPolicy("future", api.ModeEnforce)
+	future.Spec.Containers = []string{"future"}
+	c, probe, execBackend, _, _, writer, _ := sectionFenceSetup(t, exec, future)
+	app := binding()
+	mirror := binding()
+	mirror.PodUID, mirror.PodName, mirror.ContainerID, mirror.CgroupID = "mirror", "mirror", "mirror-id", 20
+	unscoped := binding()
+	unscoped.PodUID, unscoped.PodName, unscoped.Namespace, unscoped.ContainerID, unscoped.CgroupID = "unscoped", "unscoped", "free-ns", "unscoped-id", 30
+	free := binding()
+	free.PodUID, free.PodName, free.Namespace, free.ContainerID, free.CgroupID = "free", "free", "free-ns", "free-id", 40
+	probe.held = map[types.UID]error{
+		mirror.PodUID:   errors.New("container has no verified kubelet pod ancestor"),
+		unscoped.PodUID: errors.New("container exited"),
+	}
+	if err := c.Refresh(t.Context(), readBindings(app, mirror, unscoped, free)); err == nil {
+		t.Fatal("held pods not reported")
+	}
+	if len(probe.prepared) != 4 {
+		t.Fatalf("census is not the full node: %+v", probe.prepared)
+	}
+	if len(execBackend.plans[bindingKey(app)].Policies) != 1 || !slices.Equal(probe.moved, []string{app.ContainerID}) {
+		t.Fatalf("committed pod not published and handed over: %+v moved %v", execBackend.plans, probe.moved)
+	}
+	if _, published := execBackend.plans[bindingKey(mirror)]; published {
+		t.Fatalf("held pod published: %+v", execBackend.plans)
+	}
+	for _, id := range append(slices.Clone(probe.withdrawalAsked), probe.deactivated...) {
+		if id == mirror.ContainerID || id == unscoped.ContainerID {
+			t.Fatalf("held pod withdrawn or deactivated: withdrawals %v deactivated %v", probe.withdrawalAsked, probe.deactivated)
+		}
+	}
+	if !slices.Contains(probe.deactivated, free.ContainerID) {
+		t.Fatalf("committed unscoped pod not deactivated: %v", probe.deactivated)
+	}
+	for _, name := range []string{"exec", "future"} {
+		if r := writer.reports[name].Status.Conditions[0]; r.Status == metav1.ConditionTrue {
+			t.Fatalf("policy %s that may select a held pod reported Ready: %+v", name, r)
+		}
+	}
+	// Without the hold, the scope-only policy is Ready.
+	probe.held = nil
+	if err := c.Refresh(t.Context(), readBindings(app, mirror, unscoped, free)); err != nil {
+		t.Fatal(err)
+	}
+	if r := writer.reports["future"].Status.Conditions[0]; r.Status != metav1.ConditionTrue {
+		t.Fatalf("scope-only policy not Ready without a hold: %+v", r)
+	}
+}
+
+// A held pod that no exec policy may select and that owns no binding (a
+// static pod outside every exec scope) is held silently: the pass and every
+// policy elsewhere still report success. Once an exec policy may select it,
+// the hold is a failure.
+func TestExecFenceUnscopedHeldPodIsSilent(t *testing.T) {
+	exec := execPolicy("exec", api.ModeEnforce)
+	c, probe, _, _, _, writer, _ := sectionFenceSetup(t, exec)
+	app := binding()
+	static := binding()
+	static.PodUID, static.PodName, static.Namespace, static.ContainerID, static.CgroupID = "static", "static", "kube-system", "static-id", 20
+	probe.held = map[types.UID]error{static.PodUID: errors.New("container has no verified kubelet pod ancestor")}
+	if err := c.Refresh(t.Context(), readBindings(app, static)); err != nil {
+		t.Fatalf("an unscoped held pod failed the pass: %v", err)
+	}
+	if r := writer.reports["exec"].Status.Conditions[0]; r.Status != metav1.ConditionTrue {
+		t.Fatalf("policy not selecting the held pod not Ready: %+v", r)
+	}
+	if slices.Contains(probe.deactivated, static.ContainerID) {
+		t.Fatalf("held pod deactivated: %v", probe.deactivated)
+	}
+	static.Namespace = "ns" // now in the exec policy's scope
+	if err := c.Refresh(t.Context(), readBindings(app, static)); err == nil {
+		t.Fatal("a scoped held pod not reported")
+	}
+}
+
+// Deleting the policy of an owned binding seals the handed-over child before
+// the native withdrawal, then publishes it Off.
+func TestExecFencePolicyRemovalSealsBeforeOff(t *testing.T) {
+	c, backend, _, client := setup(t, policy("selected", "ns"))
+	probe := &reconcileFenceProbe{backend: backend}
+	c.options.ExecFence = probe
+	b := binding()
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Resource(PolicyGVR).Namespace("ns").Delete(t.Context(), "selected", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	probe.inherited = true
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(probe.removed, []string{b.ContainerID}) || backend.withdrawals != 1 {
+		t.Fatalf("removed %v withdrawals %d", probe.removed, backend.withdrawals)
+	}
+}

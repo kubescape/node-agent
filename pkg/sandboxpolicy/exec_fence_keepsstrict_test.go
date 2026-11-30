@@ -1,0 +1,202 @@
+// Copyright 2026 The Kubescape authors
+// SPDX-License-Identifier: Apache-2.0
+
+package sandboxpolicy
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"k8s.io/client-go/dynamic/fake"
+)
+
+// otherBinding is a second container, in another pod, that the test
+// policies also select.
+func otherBinding() Binding {
+	other := binding()
+	other.ContainerID, other.CgroupID, other.PodUID = "other", 13, "other-pod"
+	return other
+}
+
+// Every keeps-Strict refusal of a policy counts, in any binding order: one
+// binding's Strict route is kept (owned and attested bound), the other's
+// container is held Strict with no route of this agent (the fence denies
+// every exec there). The status names both, the same on every pass, and
+// keeps the generic message.
+func TestExecFenceKeepsStrictStatusCountsEveryBinding(t *testing.T) {
+	const want = "Desired revision rejected; retaining existing last-good bindings; new bindings may be unprotected; " +
+		"Strict to Audit refused for 2 live containers: no Strict exec route of this agent serves 1 of them, and the exec restart fence denies every exec in those until they restart; " +
+		"this agent keeps the last-good Strict exec route of the other 1, which serves while it attests"
+	c, backend, writer, client := setup(t, execPolicy("exec", api.ModeEnforce))
+	probe := &reconcileFenceProbe{backend: backend}
+	c.options.ExecFence = probe
+	owned, unowned := binding(), otherBinding()
+	if err := c.Refresh(t.Context(), readBindings(owned, unowned)); err != nil {
+		t.Fatal(err)
+	}
+	probe.replaceErrors = map[string]error{bindingKey(owned): keepsStrictRefusal(true), bindingKey(unowned): keepsStrictRefusal(false)}
+	updatePolicy(t, client, execPolicy("exec", api.ModeAudit))
+	for pass := 0; pass < 40; pass++ {
+		if err := c.Refresh(t.Context(), readBindings(owned, unowned)); err == nil {
+			t.Fatal("refusal not reported")
+		}
+		status := writer.reports["exec"].Status
+		if got := status.Conditions[0].Message; got != want {
+			t.Fatalf("pass %d: message\n%q\nwant\n%q", pass, got, want)
+		}
+		// Each refusal is in the error once (cosmetic: no duplicate join).
+		for _, m := range []string{keepsStrictOwnedMessage, keepsStrictUnownedMessage} {
+			if n := strings.Count(status.Error, m); n != 1 {
+				t.Fatalf("pass %d: %q appears %d times in the error %q", pass, m, n, status.Error)
+			}
+		}
+	}
+}
+
+// Only owned refusals, or only unowned ones, each in two bindings: the
+// counted forms.
+func TestExecFenceKeepsStrictStatusCountedForms(t *testing.T) {
+	for _, tc := range []struct {
+		bound bool
+		want  string
+	}{
+		{true, "Desired revision rejected; retaining existing last-good bindings; new bindings may be unprotected; " +
+			"Strict policy kept on 2 bindings: the exec restart fence refuses Strict to Audit for live containers until they restart; this agent keeps their last-good Strict exec routes, which serve while they attest"},
+		{false, "Desired revision rejected; retaining existing last-good bindings; new bindings may be unprotected; " +
+			"Strict to Audit refused for 2 live containers, and no Strict exec route of this agent serves them: the exec restart fence denies every exec in them until they restart"},
+	} {
+		c, backend, writer, client := setup(t, execPolicy("exec", api.ModeEnforce))
+		probe := &reconcileFenceProbe{backend: backend}
+		c.options.ExecFence = probe
+		a, b := binding(), otherBinding()
+		if err := c.Refresh(t.Context(), readBindings(a, b)); err != nil {
+			t.Fatal(err)
+		}
+		probe.replaceError = keepsStrictRefusal(tc.bound)
+		updatePolicy(t, client, execPolicy("exec", api.ModeAudit))
+		if err := c.Refresh(t.Context(), readBindings(a, b)); err == nil {
+			t.Fatal("refusal not reported")
+		}
+		if got := writer.reports["exec"].Status.Conditions[0].Message; got != tc.want {
+			t.Fatalf("bound %v: message\n%q\nwant\n%q", tc.bound, got, tc.want)
+		}
+	}
+}
+
+// A keeps-Strict refusal next to another binding's failed publication keeps
+// the generic message (which names the failure), exactly, and adds the
+// refusal to it.
+func TestExecFenceKeepsStrictNextToFailedReplaceKeepsGenericMessage(t *testing.T) {
+	const want = "Desired revision rejected; retaining existing last-good bindings; new bindings may be unprotected; " + keepsStrictOwnedMessage
+	c, backend, writer, client := setup(t, execPolicy("exec", api.ModeEnforce))
+	probe := &reconcileFenceProbe{backend: backend}
+	c.options.ExecFence = probe
+	kept, failing := binding(), otherBinding()
+	if err := c.Refresh(t.Context(), readBindings(kept, failing)); err != nil {
+		t.Fatal(err)
+	}
+	probe.replaceErrors = map[string]error{bindingKey(kept): keepsStrictRefusal(true)}
+	backend.failKeys = map[string]bool{bindingKey(failing): true}
+	updatePolicy(t, client, execPolicy("exec", api.ModeAudit))
+	if err := c.Refresh(t.Context(), readBindings(kept, failing)); err == nil {
+		t.Fatal("failure not reported")
+	}
+	status := writer.reports["exec"].Status
+	if got := status.Conditions[0].Message; got != want {
+		t.Fatalf("message\n%q\nwant\n%q", got, want)
+	}
+	if !strings.Contains(status.Error, "candidate failed") {
+		t.Fatalf("failed publication lost from the error: %q", status.Error)
+	}
+}
+
+// A single keeps-Strict refusal keeps the message before it too, exactly:
+// the generic one (section-less), or, with sections, the unconfirmed one (the
+// held exec route is not attested by a committed publication).
+func TestExecFenceKeepsStrictSingleBindingExactMessage(t *testing.T) {
+	for _, withSections := range []bool{false, true} {
+		generic := "Desired revision rejected; retaining existing last-good bindings; new bindings may be unprotected; "
+		if withSections {
+			generic = "Owned binding protection cannot be confirmed: a Strict binding with a fault fails closed (the workload may be over-blocked), other bindings may be unprotected; ownership retained only for recovery/cleanup; "
+		}
+		for _, bound := range []bool{true, false} {
+			c, probe, writer, client := keepsStrictSetup(t, withSections)
+			b := binding()
+			if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+				t.Fatal(err)
+			}
+			probe.replaceError = keepsStrictRefusal(bound)
+			updatePolicy(t, client, execPolicy("exec", api.ModeAudit))
+			if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+				t.Fatal("refusal not reported")
+			}
+			want := generic + keepsStrictUnownedMessage
+			if bound {
+				want = generic + keepsStrictOwnedMessage
+			}
+			if got := writer.reports["exec"].Status.Conditions[0].Message; got != want {
+				t.Fatalf("sections %v bound %v: message\n%q\nwant\n%q", withSections, bound, got, want)
+			}
+		}
+	}
+}
+
+// An owned and bound Strict route that then fails its attestation in the
+// same pass is refenced: the fence then denies every exec of the container,
+// and the status says so, not that the route serves (sections and
+// section-less).
+func TestExecFenceKeepsStrictRefencedRouteIsNotOwned(t *testing.T) {
+	for _, withSections := range []bool{false, true} {
+		c, probe, writer, client := keepsStrictSetup(t, withSections)
+		b := binding()
+		if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+			t.Fatal(err)
+		}
+		probe.replaceError = keepsStrictRefusal(true)
+		probe.backend.fail = true // the held route's attestation fails
+		updatePolicy(t, client, execPolicy("exec", api.ModeAudit))
+		if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+			t.Fatal("refusal not reported")
+		}
+		if len(probe.refenced) == 0 {
+			t.Fatalf("sections %v: setup: the failed route was not refenced", withSections)
+		}
+		message := writer.reports["exec"].Status.Conditions[0].Message
+		if strings.Contains(message, "Strict policy kept") || !strings.Contains(message, keepsStrictUnownedMessage) {
+			t.Fatalf("sections %v: refenced route reported as serving: %q", withSections, message)
+		}
+	}
+}
+
+// keepsStrictSetup is a controller with one Strict exec policy and the
+// probe fence, over a section backend or a section-less one. The probe's
+// backend is the exec backend either way.
+func keepsStrictSetup(t *testing.T, withSections bool) (*Controller, *reconcileFenceProbe, *fakeWriter, *fake.FakeDynamicClient) {
+	t.Helper()
+	if withSections {
+		c, probe, _, _, _, writer, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce))
+		return c, probe, writer, client
+	}
+	c, backend, writer, client := setup(t, execPolicy("exec", api.ModeEnforce))
+	probe := &reconcileFenceProbe{backend: backend}
+	c.options.ExecFence = probe
+	return c, probe, writer, client
+}
+
+// countKeepsStrict counts each refusal once, however often it is joined (a
+// policy's failures may carry the same binding error more than once), and
+// finds refusals under single wraps and joins.
+func TestCountKeepsStrictCountsEachRefusalOnce(t *testing.T) {
+	owned := &keepsStrictError{owned: true, err: ErrExecFenceKeepsStrict}
+	unowned := &keepsStrictError{err: ErrExecFenceKeepsStrict}
+	joined := errors.Join(owned, fmt.Errorf("exec section: %w", owned), &protectionError{errors.Join(unowned, unowned)}, errors.New("other"))
+	if o, u := countKeepsStrict(joined); o != 1 || u != 1 {
+		t.Fatalf("counted owned %d unowned %d, want 1 and 1", o, u)
+	}
+	if o, u := countKeepsStrict(errors.New("other")); o != 0 || u != 0 {
+		t.Fatalf("counted owned %d unowned %d in an error without refusals", o, u)
+	}
+}

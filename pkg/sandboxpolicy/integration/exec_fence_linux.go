@@ -1,0 +1,673 @@
+//go:build linux
+
+package integration
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"sync"
+
+	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/retirement"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+var _ sandboxpolicy.ExecFence = (*ExecFenceManager)(nil)
+var _ igbackend.NativeChangeGuard = (*ExecFenceManager)(nil)
+var _ igbackend.NativeBindingRetainer = (*ExecFenceManager)(nil)
+
+type FenceGenerationAttester interface {
+	AttestFenceGeneration(context.Context, sandboxpolicy.Binding, string) (uint64, error)
+}
+type execFenceKernel interface {
+	PublishCensus(*os.File, uint64, uint64, rf.Mode, []rf.PodMember) (rf.PodRef, error)
+	ReadPod(uint64) (rf.PodState, bool, error)
+	RefenceChild(rf.PodRef, rf.ChildRef) (rf.PodRef, error)
+	MoveChild(rf.PodRef, rf.ChildRef, uint64) (rf.PodRef, error)
+	CommitPolicyWithdrawal(rf.PodRef, rf.ChildRef) (rf.PodRef, error)
+	DeactivateExecScope(rf.PodRef) (rf.PodRef, error)
+	Arm() error
+	Snapshot() (rf.Snapshot, error)
+	Close() error
+}
+
+type execFenceStartup interface {
+	execFenceKernel
+	Register() (uint64, error)
+}
+type fenceBinding struct {
+	pod      uint64
+	child    rf.ChildRef
+	revision string
+	mode     rf.Mode
+	desired  rf.Mode
+}
+
+// Native custody outlives current-census publication authority. A zero pod
+// means the exact current native route never needed a fence child at capture.
+type nativeFenceReceipt struct {
+	pod   uint64
+	child rf.ChildRef
+}
+
+// ExecFenceManager serializes census, native seals, and exact-generation handoff.
+// A refusal is sticky for this process. Close never removes pins or lifts marks.
+type ExecFenceManager struct {
+	mu        sync.Mutex
+	kernel    execFenceKernel
+	refusal   error
+	attester  FenceGenerationAttester
+	validator igbackend.Validator
+	open      func(sandboxpolicy.Binding) (*FenceCgroups, error)
+	pods      map[uint64]rf.PodRef
+	bindings  map[uint64]fenceBinding
+	scope     map[uint64]bool
+	unmarked  map[uint64]string
+	native    map[uint64]*nativeFenceReceipt
+	// Native mutation guards advance even if a child is already fenced
+	// and the pinned row revision does not change.
+	nativeEpoch uint64
+	exitProbe   func() (fenceExitProbe, error)
+	gcError     error
+	gcCursor    uint64
+	// retired is sticky: set under mu after an owner retirement read back
+	// retired; never cleared in this process (after a restart, Register's
+	// ErrRetired refusal carries it).
+	retired bool
+}
+
+func NewExecFenceManager(root, procRoot, cgroupRoot string) *ExecFenceManager {
+	return newExecFenceManager(context.Background(), root, procRoot, cgroupRoot, openExecFence)
+}
+
+func newExecFenceManager(ctx context.Context, root, procRoot, cgroupRoot string, open func(context.Context, string) (execFenceStartup, error)) *ExecFenceManager {
+	m := &ExecFenceManager{validator: igbackend.LinuxValidator{ProcRoot: procRoot, CgroupRoot: cgroupRoot}, pods: map[uint64]rf.PodRef{}, bindings: map[uint64]fenceBinding{}, scope: map[uint64]bool{}}
+	m.exitProbe = func() (fenceExitProbe, error) { return openFenceExitProbe(cgroupRoot) }
+	m.open = func(b sandboxpolicy.Binding) (*FenceCgroups, error) { return OpenFenceCgroups(cgroupRoot, b) }
+	f, err := open(ctx, root)
+	if err != nil {
+		m.refusal = err
+		return m
+	}
+	m.kernel = f
+	_, m.refusal = f.Register()
+	return m
+}
+func (m *ExecFenceManager) SetAttester(a FenceGenerationAttester) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.attester = a
+}
+func (m *ExecFenceManager) Refusal() error { m.mu.Lock(); defer m.mu.Unlock(); return m.refusal }
+
+// Retired is the sticky retirement flag: lifted by this process, or
+// adoption was refused because the graph is retired.
+func (m *ExecFenceManager) Retired() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.retiredLocked()
+}
+
+func (m *ExecFenceManager) retiredLocked() bool {
+	return m.retired || errors.Is(m.refusal, rf.ErrRetired)
+}
+
+// Adopted reports whether this process registered as the fence owner.
+func (m *ExecFenceManager) Adopted() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.refusal == nil }
+
+// errOwnerRetireNotBuilt: only the designated build has the IG owner-retire
+// entry.
+var errOwnerRetireNotBuilt = errors.New("exec fence owner retirement refused: this node-agent is not the designated fence agent build")
+
+// RetireByOwner calls retire (the IG owner-retire entry) once while holding
+// mu, so the agent's own fence operations are serialized with it; IG runs
+// recheck under the graph lock. Only a nil error from retire (IG read back
+// retired) sets the sticky flag. No status is written here.
+func (m *ExecFenceManager) RetireByOwner(ctx context.Context, retire func(context.Context, func(context.Context) error) (retirement.Receipt, error), recheck func(context.Context) error) (retirement.Receipt, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if retire == nil {
+		return retirement.Receipt{}, errOwnerRetireNotBuilt
+	}
+	receipt, err := retire(ctx, recheck)
+	if err != nil {
+		return retirement.Receipt{}, err
+	}
+	m.retired = true
+	return receipt, nil
+}
+func (m *ExecFenceManager) Snapshot() (rf.Snapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refusal != nil {
+		return rf.Snapshot{}, m.refusal
+	}
+	return m.kernel.Snapshot()
+}
+func (m *ExecFenceManager) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.kernel == nil {
+		return nil
+	}
+	err := m.kernel.Close()
+	m.refusal = errors.New("exec fence manager closed")
+	return err
+}
+func (m *ExecFenceManager) ArmAndVerify() (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refusal != nil {
+		return false, m.refusal
+	}
+	before, err := m.kernel.Snapshot()
+	if err != nil {
+		return false, err
+	}
+	if before.Retired {
+		return false, nil
+	}
+	if err = m.kernel.Arm(); err != nil {
+		return false, err
+	}
+	after, err := m.kernel.Snapshot()
+	if err != nil {
+		return false, err
+	}
+	if after.Retired {
+		return false, nil
+	}
+	if after.LiveIncarnation != 0 {
+		return false, errors.New("global fence arm not attested")
+	}
+	return true, nil
+}
+
+func fenceHash(v string) uint64 {
+	s := sha256.Sum256([]byte(v))
+	n := binary.LittleEndian.Uint64(s[:8])
+	if n == 0 {
+		return 1
+	}
+	return n
+}
+
+// fenceBindingID keys a child on the pod UID its cgroup is named after (the
+// kubelet's for a mirror pod), so re-creating a mirror object for the same
+// running static pod keeps the identity.
+func fenceBindingID(b sandboxpolicy.Binding) uint64 {
+	return fenceHash(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%d\x00%d\x00%d", b.RuntimePodUID(), b.Runtime, b.ContainerID, b.CgroupPath, b.CgroupID, b.PID, b.MountNamespace))
+}
+
+type preparedFenceChild struct {
+	candidate sandboxpolicy.ExecFenceCandidate
+	cgroups   *FenceCgroups
+	lease     igbackend.Lease
+	mode      rf.Mode
+	identity  uint64
+}
+
+// Prepare commits the census pod by pod. A pod whose containers cannot all be
+// acquired, opened or classified (a static/mirror pod whose kubelet UID
+// fails the cgroup proof, a container that exited since the snapshot), or
+// whose row cannot be published, is held on its own: its rows and native receipts stay as they are, none of its containers
+// gets a prepared classification (so none publishes, hands over or goes Off),
+// and the returned map says why. Every other pod commits. An error refuses
+// the whole census.
+func (m *ExecFenceManager) Prepare(ctx context.Context, candidates []sandboxpolicy.ExecFenceCandidate) (map[types.UID]error, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refusal != nil {
+		return nil, m.refusal
+	}
+	m.unmarked = map[uint64]string{}
+	// Current authority never flows from a prior census. Only backend-owned
+	// native lifetimes retain exact teardown receipts across discovery loss.
+	m.bindings = map[uint64]fenceBinding{}
+	m.scope = map[uint64]bool{}
+	held := map[types.UID]error{}
+	groups := map[uint64][]preparedFenceChild{}
+	for _, c := range candidates {
+		uid := c.Binding.PodUID
+		if held[uid] != nil {
+			continue
+		}
+		lease, err := m.validator.Acquire(ctx, c.Binding)
+		if err != nil {
+			held[uid] = err
+			continue
+		}
+		cg, err := m.open(c.Binding)
+		if err != nil {
+			held[uid] = errors.Join(err, lease.Close())
+			continue
+		}
+		mode := rf.Mode(0)
+		if c.Known {
+			if c.NoExec {
+				mode = rf.Off
+			} else {
+				mode, err = igbackend.ExecFenceMode(c.Binding, c.Plan)
+			}
+		}
+		if err != nil {
+			held[uid] = errors.Join(err, lease.Close(), cg.Close())
+			continue
+		}
+		groups[cg.PodID] = append(groups[cg.PodID], preparedFenceChild{c, cg, lease, mode, fenceBindingID(c.Binding)})
+	}
+	release := func(children []preparedFenceChild) {
+		for _, c := range children {
+			_ = c.lease.Close()
+			_ = c.cgroups.Close()
+		}
+	}
+	holdGroup := func(children []preparedFenceChild, err error) {
+		for _, c := range children {
+			uid := c.candidate.Binding.PodUID
+			held[uid] = errors.Join(held[uid], err)
+		}
+	}
+	// A pod with one held container is held as a whole.
+	for id, children := range groups {
+		for _, c := range children {
+			if held[c.candidate.Binding.PodUID] != nil {
+				holdGroup(children, errors.New("a container of the pod is held"))
+				release(children)
+				delete(groups, id)
+				break
+			}
+		}
+	}
+	m.reclaimExited(groups)
+	for id, children := range groups {
+		if err := m.preparePod(id, children); err != nil {
+			holdGroup(children, err)
+		}
+		// The descriptors stay open only through this pod's publication.
+		release(children)
+	}
+	return held, nil
+}
+
+// preparePod publishes one pod's census under m.mu. On error nothing of the
+// pod is prepared: no classification, no unmarked container, no receipt.
+func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) error {
+	state, found, err := m.kernel.ReadPod(id)
+	if err != nil {
+		return err
+	}
+	// The row is keyed on the UID the pod cgroup is named after (the kubelet's
+	// for a mirror pod), which the cgroup proof attested.
+	uid := fenceHash(string(children[0].candidate.Binding.RuntimePodUID()))
+	if found && state.UIDHash != uid {
+		return rf.ErrStalePod
+	}
+	scope := false
+	fallback := rf.Audit
+	for _, c := range children {
+		if fenceHash(string(c.candidate.Binding.RuntimePodUID())) != uid {
+			return rf.ErrStalePod
+		}
+		scope = scope || c.candidate.Scope
+		if c.candidate.MayStrict || c.mode == rf.Strict {
+			fallback = rf.Strict
+		}
+	}
+	// Historical Strict/unknown classifications cannot be silently weakened.
+	if found && state.Fallback == rf.Strict {
+		fallback = rf.Strict
+	}
+	if !scope && (!found || state.Inactive) {
+		for _, c := range children {
+			if !c.candidate.Known || c.mode != rf.Off {
+				return errors.New("unscoped pod lacks authoritative Off census")
+			}
+		}
+		for _, c := range children {
+			m.unmarked[c.identity] = c.candidate.Plan.Revision
+			if native := m.native[c.identity]; native != nil {
+				*native = nativeFenceReceipt{}
+			}
+		}
+		return nil
+	}
+	members := []rf.PodMember{}
+	prepared := map[uint64]fenceBinding{}
+	var refence []rf.ChildRef
+	for _, c := range children {
+		if err := c.lease.Check(); err != nil {
+			return err
+		}
+		mode := c.mode
+		for _, old := range state.Children {
+			if old.ID != c.cgroups.ContainerID {
+				continue
+			}
+			if old.Identity != c.identity {
+				return rf.ErrStalePod
+			}
+			switch {
+			case old.Mode == rf.Off:
+			case mode == 0:
+				// An unknown classification keeps the last-good one.
+				mode = old.Mode
+			case old.Mode == rf.Audit && mode == rf.Strict:
+				// Strengthening applies to the live child. IG requires a
+				// Strict fallback (set above, the child is Strict) and an
+				// unbound child; the native Strict route then hands it over.
+				if old.Owner != 0 {
+					refence = append(refence, old.ChildRef)
+				}
+			case mode != old.Mode:
+				// Weakening (Strict to Audit) or Off keeps the last-good
+				// class until the container restarts or an explicit
+				// committed withdrawal.
+				mode = old.Mode
+			}
+		}
+		// Unknown new children remain under the pod fallback, not invented Off.
+		if mode == 0 {
+			continue
+		}
+		members = append(members, rf.PodMember{Cgroup: c.cgroups.Container, Identity: c.identity, Mode: mode})
+		prepared[c.identity] = fenceBinding{
+			pod: id, child: rf.ChildRef{ID: c.cgroups.ContainerID, Identity: c.identity},
+			revision: c.candidate.Plan.Revision, mode: mode, desired: c.mode,
+		}
+	}
+	ref := state.PodRef
+	for _, child := range refence {
+		if ref, err = m.kernel.RefenceChild(ref, child); err != nil {
+			return err
+		}
+		m.pods[id] = ref
+	}
+	ref, err = m.kernel.PublishCensus(children[0].cgroups.Pod, uid, ref.Revision, fallback, members)
+	if err != nil {
+		return err
+	}
+	m.pods[id] = ref
+	m.scope[id] = scope
+	for k, v := range prepared {
+		m.bindings[k] = v
+		if native := m.native[k]; native != nil {
+			*native = nativeFenceReceipt{pod: v.pod, child: v.child}
+		}
+	}
+	return nil
+}
+func (m *ExecFenceManager) refence(b sandboxpolicy.Binding) error {
+	if m.refusal != nil {
+		return m.refusal
+	}
+	key := fenceBindingID(b)
+	if _, unmarked := m.unmarked[key]; unmarked {
+		return nil // authoritative current census proves no marked exec route
+	}
+	s, err := m.kernel.Snapshot()
+	if err != nil {
+		return err
+	}
+	// Only verified global arm or explicit retirement permits teardown without
+	// a child mutation. Arbitrary errors never authorize native destruction.
+	if s.LiveIncarnation == 0 {
+		return nil
+	}
+	var receipt nativeFenceReceipt
+	if v, ok := m.bindings[key]; ok {
+		receipt = nativeFenceReceipt{pod: v.pod, child: v.child}
+	} else if native := m.native[key]; native != nil {
+		receipt = *native
+		if receipt.pod == 0 {
+			return nil // retained native-only binding never owned an exec child
+		}
+	} else {
+		return errors.New("unclassified exec fence binding")
+	}
+	if gone, proofErr := m.bindingExited(receipt.child.ID); gone && proofErr == nil {
+		return nil
+	}
+	ref, err := m.kernel.RefenceChild(m.pods[receipt.pod], receipt.child)
+	if err == nil {
+		m.pods[receipt.pod] = ref
+	}
+	return err
+}
+func (m *ExecFenceManager) Refence(_ context.Context, b sandboxpolicy.Binding) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.refence(b)
+}
+func (m *ExecFenceManager) BeforeNativeChange(_ context.Context, b sandboxpolicy.Binding) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.nativeEpoch == math.MaxUint64 {
+		return fmt.Errorf("native fence mutation epoch exhausted")
+	}
+	if err := m.refence(b); err != nil {
+		return err
+	}
+	m.nativeEpoch++
+	return nil
+}
+
+// errExecFenceKeepsStrict: a live Strict child is never weakened to Audit.
+// Its last-good Strict route stays until the container restarts.
+var errExecFenceKeepsStrict = sandboxpolicy.ErrExecFenceKeepsStrict
+
+// Native class is fixed for a live binding, except that Prepare applies
+// Audit to Strict. Even a newly constructed native engine after restart must
+// not commit a different class than the persistent fence. Refusing
+// publication here preserves the predecessor's last good route.
+func (m *ExecFenceManager) beforeReplace(key uint64, revision string) (fenceBinding, error) {
+	if m.refusal != nil {
+		return fenceBinding{}, m.refusal
+	}
+	if revision == "" {
+		return fenceBinding{}, errors.New("empty native exec plan revision")
+	}
+	if unmarked, ok := m.unmarked[key]; ok && unmarked == revision {
+		return fenceBinding{mode: rf.Off}, nil
+	}
+	v, ok := m.bindings[key]
+	if !ok || v.revision != revision || v.desired == 0 {
+		return fenceBinding{}, errors.New("native publication has no exact prepared exec classification")
+	}
+	if v.mode != v.desired {
+		if v.mode == rf.Strict && v.desired == rf.Audit {
+			return fenceBinding{}, errExecFenceKeepsStrict
+		}
+		return fenceBinding{}, fmt.Errorf("native publication refused: exec fence has class %v, desired %v", v.mode, v.desired)
+	}
+	return v, nil
+}
+
+func (m *ExecFenceManager) BeforeReplace(_ context.Context, b sandboxpolicy.Binding, revision string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := fenceBindingID(b)
+	_, err := m.beforeReplace(key, revision)
+	if errors.Is(err, errExecFenceKeepsStrict) {
+		return &sandboxpolicy.ExecFenceKeepsStrictError{Bound: m.strictChildBound(m.bindings[key])}
+	}
+	return err
+}
+
+// strictChildBound reports whether the pinned row shows the child Strict and
+// bound to a native generation of this agent's live incarnation: only then
+// does a route of this agent still serve its exec. A read error, a disarmed
+// fence or a refenced child (for example after a failed Audit to Strict
+// publication) is not bound.
+func (m *ExecFenceManager) strictChildBound(v fenceBinding) bool {
+	s, err := m.kernel.Snapshot()
+	if err != nil || s.LiveIncarnation == 0 {
+		return false
+	}
+	state, found, err := m.kernel.ReadPod(v.pod)
+	if err != nil || !found {
+		return false
+	}
+	for _, c := range state.Children {
+		if c.ChildRef == v.child {
+			return c.Mode == rf.Strict && c.Owner == s.LiveIncarnation && c.Generation != 0
+		}
+	}
+	return false
+}
+
+func (m *ExecFenceManager) RetainNativeBinding(_ context.Context, b sandboxpolicy.Binding, revision string) (func(), error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := fenceBindingID(b)
+	v, err := m.beforeReplace(key, revision)
+	if err != nil {
+		return nil, err
+	}
+	if m.native[key] != nil {
+		return nil, errors.New("native fence custody already retained")
+	}
+	if m.native == nil {
+		m.native = map[uint64]*nativeFenceReceipt{}
+	}
+	receipt := &nativeFenceReceipt{pod: v.pod, child: v.child}
+	m.native[key] = receipt
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.native[key] == receipt {
+			delete(m.native, key)
+		}
+	}, nil
+}
+
+func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Binding, revision string) error {
+	key := fenceBindingID(b)
+	m.mu.Lock()
+	v, prepareErr := m.beforeReplace(key, revision)
+	if prepareErr != nil || v.mode == rf.Off {
+		m.mu.Unlock()
+		return prepareErr
+	}
+	if m.attester == nil {
+		err := errors.Join(errors.New("no native generation attester"), m.refence(b))
+		m.mu.Unlock()
+		return err
+	}
+	expectedPod, nativeEpoch, attester, validator := m.pods[v.pod], m.nativeEpoch, m.attester, m.validator
+	// Backend mutation takes the native record lock before entering our
+	// guard. Never call its attester while holding the manager lock.
+	m.mu.Unlock()
+
+	lease, err := validator.Acquire(ctx, b)
+	var generation uint64
+	if err == nil {
+		defer lease.Close()
+		generation, err = attester.AttestFenceGeneration(ctx, b, revision)
+		if err == nil {
+			if generation == 0 {
+				err = errors.New("zero native generation")
+			} else {
+				err = lease.Check()
+			}
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refusal != nil {
+		return errors.Join(err, m.refusal)
+	}
+	if m.bindings[key] != v || m.pods[v.pod] != expectedPod || m.nativeEpoch != nativeEpoch {
+		// Do not replay the old witness or refence the successor's receipt.
+		return errors.Join(err, errors.New("exec fence changed during native generation attestation"))
+	}
+	if err != nil {
+		return errors.Join(err, m.refence(b))
+	}
+	ref, err := m.kernel.MoveChild(expectedPod, v.child, generation)
+	if err != nil {
+		return errors.Join(err, m.refence(b))
+	}
+	m.pods[v.pod] = ref
+	return nil
+}
+
+func (m *ExecFenceManager) withdrawal(b sandboxpolicy.Binding) (uint64, fenceBinding, bool, error) {
+	key := fenceBindingID(b)
+	if m.refusal != nil {
+		return key, fenceBinding{}, false, m.refusal
+	}
+	if _, unmarked := m.unmarked[key]; unmarked {
+		return key, fenceBinding{}, false, nil
+	}
+	v, ok := m.bindings[key]
+	if !ok || v.desired != rf.Off {
+		return key, fenceBinding{}, false, errors.New("withdrawal lacks authoritative Off classification")
+	}
+	return key, v, v.mode != rf.Off, nil
+}
+
+func (m *ExecFenceManager) PrepareWithdrawal(_ context.Context, b sandboxpolicy.Binding) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, v, needed, err := m.withdrawal(b)
+	if !needed || err != nil {
+		return false, err
+	}
+	// Refence the exact inherited receipt even if its owner has already
+	// stopped. Off rejects any BoundSections, regardless of incarnation.
+	ref, err := m.kernel.RefenceChild(m.pods[v.pod], v.child)
+	if err != nil {
+		return false, err
+	}
+	m.pods[v.pod] = ref
+	return true, nil
+}
+
+func (m *ExecFenceManager) Withdrawn(_ context.Context, b sandboxpolicy.Binding) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key, v, needed, err := m.withdrawal(b)
+	if !needed || err != nil {
+		return err
+	}
+	ref, err := m.kernel.CommitPolicyWithdrawal(m.pods[v.pod], v.child)
+	if err != nil {
+		return err
+	}
+	m.pods[v.pod] = ref
+	v.mode = rf.Off
+	m.bindings[key] = v
+	return nil
+}
+func (m *ExecFenceManager) Deactivate(_ context.Context, b sandboxpolicy.Binding) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refusal != nil {
+		return m.refusal
+	}
+	if _, unmarked := m.unmarked[fenceBindingID(b)]; unmarked {
+		return nil
+	}
+	v, ok := m.bindings[fenceBindingID(b)]
+	if !ok {
+		return nil
+	}
+	scope, known := m.scope[v.pod]
+	if !known || scope {
+		return errors.New("pod may still have exec policy scope")
+	}
+	ref, err := m.kernel.DeactivateExecScope(m.pods[v.pod])
+	if err == nil {
+		m.pods[v.pod] = ref
+	}
+	return err
+}

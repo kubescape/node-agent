@@ -207,7 +207,14 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		}
 		var pending *BindingPendingError
 		if errors.As(failure, &pending) {
-			pendingMessage := fmt.Sprintf("%d live container(s) selected by policies on this node are not yet bound", pending.Containers)
+			var parts []string
+			if pending.Containers > 0 {
+				parts = append(parts, fmt.Sprintf("%d live container(s) selected by policies on this node are not yet bound", pending.Containers))
+			}
+			if pending.Kept > 0 {
+				parts = append(parts, fmt.Sprintf("%d live container(s) on this node claimed by no pod keep their existing binding (not newly bound)", pending.Kept))
+			}
+			pendingMessage := strings.Join(parts, "; ")
 			if _, joined := failure.(interface{ Unwrap() []error }); joined {
 				// Another failure also applies: keep its reason, add the count.
 				message += "; " + pendingMessage
@@ -236,6 +243,14 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			reason = "ProtectionUnconfirmed"
 			message = "Owned binding protection cannot be confirmed: a Strict binding with a fault fails closed (the workload may be over-blocked), other bindings may be unprotected; ownership retained only for recovery/cleanup"
 			stale = true
+		}
+		// Strict to Audit refused: say, over every binding of the policy,
+		// whether the Strict route still enforces or, owned by no one, the
+		// fence denies every exec. The message so far (the generic one, or
+		// pending, cleanup, unavailable, unconfirmed) is kept: the refusal
+		// is added to it.
+		if owned, unowned := countKeepsStrict(failure); owned+unowned > 0 {
+			message += "; " + keepsStrictMessage(owned, unowned)
 		}
 		if witnessUnknown && refused == nil && kernelRuntime == nil {
 			ready, reason = metav1.ConditionUnknown, "WitnessUnknown"

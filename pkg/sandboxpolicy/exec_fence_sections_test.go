@@ -1,0 +1,277 @@
+// Copyright 2026 The Kubescape authors
+// SPDX-License-Identifier: Apache-2.0
+
+package sandboxpolicy
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic/fake"
+)
+
+// sectionFenceSetup is setup with a real SectionBackend: setup's fake is the
+// exec backend, next to fake privilege and network backends.
+func sectionFenceSetup(t *testing.T, objects ...runtime.Object) (*Controller, *reconcileFenceProbe, *fakeBackend, *fakeBackend, *fakeBackend, *fakeWriter, *fake.FakeDynamicClient) {
+	t.Helper()
+	c, exec, writer, client := setup(t, objects...)
+	privilege, network := &fakeBackend{plans: map[string]Plan{}}, &fakeBackend{plans: map[string]Plan{}}
+	sections, err := NewSectionBackend(exec, privilege, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.backend = sections.WithNetwork(network, nil)
+	probe := &reconcileFenceProbe{backend: exec}
+	c.options.ExecFence = probe
+	return c, probe, exec, privilege, network, writer, client
+}
+
+// probeExecClass is the compiled execution class rule of the shared engine
+// (the maximum of the policy and rule modes), on the plan the fence was given.
+func probeExecClass(plan Plan) string {
+	class := "audit"
+	for _, p := range plan.Policies {
+		if p.Mode == api.ModeEnforce {
+			class = "strict"
+		}
+		for _, r := range p.Exec.Rules {
+			if r.Mode == api.RuleEnforce {
+				class = "strict"
+			}
+		}
+	}
+	return class
+}
+
+func execPolicy(name string, mode api.PolicyMode) *api.SandboxPolicy {
+	p := policy(name, "ns")
+	p.Spec.Mode = mode
+	return p
+}
+
+func networkOnlyPolicy(name string) *api.SandboxPolicy {
+	p := policy(name, "ns")
+	p.Spec.Exec = nil
+	p.Spec.Network = netSpec(api.ActionDeny).Network
+	return p
+}
+
+// The fence classifies and hands over the exact exec plan that the
+// SectionBackend gives its exec backend, never the whole binding plan.
+func TestExecFenceKeysOnSectionExecPlan(t *testing.T) {
+	privilegeOnly := policy("privilege", "ns")
+	privilegeOnly.Spec.Exec = nil
+	privilegeOnly.Spec.Privilege = privilegeSection(api.ActionDeny)
+	both := execPolicy("both", api.ModeEnforce)
+	both.Spec.Network = netSpec(api.ActionDeny).Network
+	for _, tc := range []struct {
+		name      string
+		objects   []runtime.Object
+		class     string
+		privilege bool
+		network   bool
+	}{
+		{"exec and privilege", []runtime.Object{execPolicy("exec", api.ModeEnforce), privilegeOnly}, "strict", true, false},
+		{"audit exec and enforced network", []runtime.Object{execPolicy("exec", api.ModeAudit), networkOnlyPolicy("network")}, "audit", false, true},
+		{"one object with exec and network", []runtime.Object{both}, "strict", false, true},
+		{"strict exec and network", []runtime.Object{execPolicy("exec", api.ModeEnforce), networkOnlyPolicy("network")}, "strict", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, probe, exec, privilege, network, writer, _ := sectionFenceSetup(t, tc.objects...)
+			b := binding()
+			if err := c.Refresh(t.Context(), func(context.Context, func(Binding) bool) ([]Binding, error) {
+				return []Binding{b}, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(probe.prepared) != 1 {
+				t.Fatalf("census %+v", probe.prepared)
+			}
+			candidate := probe.prepared[0]
+			published := exec.plans[bindingKey(b)]
+			if !candidate.Known || candidate.NoExec || candidate.Plan.Revision == "" || candidate.Plan.Revision != published.Revision {
+				t.Fatalf("census revision %q, exec backend revision %q (%+v)", candidate.Plan.Revision, published.Revision, candidate)
+			}
+			for _, p := range candidate.Plan.Policies {
+				if p.Exec.Default == "" || p.Network != nil || p.Privilege != nil || p.File != nil {
+					t.Fatalf("the fence classifies a non-exec section: %+v", p)
+				}
+			}
+			if got := probeExecClass(candidate.Plan); got != tc.class {
+				t.Fatalf("exec class %s, want %s", got, tc.class)
+			}
+			if !slices.Equal(probe.moved, []string{b.ContainerID}) {
+				t.Fatalf("not handed over: moved %v", probe.moved)
+			}
+			if got := len(privilege.plans[bindingKey(b)].Policies) > 0; got != tc.privilege {
+				t.Fatalf("privilege section bound %v, want %v", got, tc.privilege)
+			}
+			if got := len(network.plans[bindingKey(b)].Policies) > 0; got != tc.network {
+				t.Fatalf("network section bound %v, want %v", got, tc.network)
+			}
+			for uid, r := range writer.reports {
+				if r.Status.Conditions[0].Status != metav1.ConditionTrue {
+					t.Fatalf("%s not Ready: %+v", uid, r.Status.Conditions[0])
+				}
+			}
+		})
+	}
+}
+
+// A census that is not committed holds only exec: the network section still
+// reconciles (binds and withdraws), exec publishes nothing, no exec policy is
+// reported Ready, and a later committed census publishes and hands over exec.
+func TestExecFenceCensusRefusalHoldsOnlyExec(t *testing.T) {
+	exec := execPolicy("exec", api.ModeEnforce)
+	exec.Spec.Containers = []string{"app"}
+	idle := execPolicy("idle", api.ModeEnforce)
+	idle.Spec.Containers = []string{"none"} // selects no container
+	c, probe, execBackend, _, network, writer, client := sectionFenceSetup(t, exec, idle, networkOnlyPolicy("network"))
+	probe.prepareError = errors.New("fence refused")
+	app, web := binding(), binding()
+	web.ContainerID, web.ContainerName, web.CgroupID = "web-id", "web", 14
+	read := func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{app, web}, nil }
+	if err := c.Refresh(t.Context(), read); !errors.Is(err, probe.prepareError) {
+		t.Fatalf("census refusal not reported: %v", err)
+	}
+	if execBackend.replacements != 0 || len(execBackend.plans) != 0 || len(probe.moved) != 0 {
+		t.Fatalf("exec published without a census: %d %v moved %v", execBackend.replacements, execBackend.plans, probe.moved)
+	}
+	for _, b := range []Binding{app, web} {
+		if p := network.plans[bindingKey(b)]; len(p.Policies) != 1 || p.Policies[0].Identity.UID != "network" {
+			t.Fatalf("network section of %s not reconciled: %+v", b.ContainerID, p)
+		}
+	}
+	for _, name := range []string{"exec", "idle"} {
+		if ready := writer.reports[name].Status.Conditions[0]; ready.Status == metav1.ConditionTrue {
+			t.Fatalf("exec policy %s reported Ready without a census: %+v", name, ready)
+		}
+	}
+	if !c.PlansComplete() {
+		t.Fatal("a census refusal must not hold the other sections' settle back")
+	}
+
+	probe.prepareError = nil
+	if err := c.Refresh(t.Context(), read); err != nil {
+		t.Fatal(err)
+	}
+	if len(execBackend.plans[bindingKey(app)].Policies) != 1 || !slices.Equal(probe.moved, []string{app.ContainerID}) {
+		t.Fatalf("committed census did not publish and hand over exec: %+v moved %v", execBackend.plans, probe.moved)
+	}
+	if got := writer.reports["exec"].Status.Conditions[0]; got.Status != metav1.ConditionTrue {
+		t.Fatalf("exec not Ready after a committed census: %+v", got)
+	}
+
+	// Refused again, the network policy is deleted: its section withdraws
+	// from the network-only container; exec keeps its last-good plan.
+	probe.prepareError = errors.New("fence refused")
+	if err := client.Resource(PolicyGVR).Namespace("ns").Delete(t.Context(), "network", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Refresh(t.Context(), read); !errors.Is(err, probe.prepareError) {
+		t.Fatalf("census refusal not reported: %v", err)
+	}
+	if _, bound := network.plans[bindingKey(web)]; bound {
+		t.Fatalf("network section not withdrawn without a census: %+v", network.plans)
+	}
+	if len(execBackend.plans[bindingKey(app)].Policies) != 1 || execBackend.withdrawals != 0 {
+		t.Fatalf("exec changed without a census: %+v withdrawals %d", execBackend.plans, execBackend.withdrawals)
+	}
+	if got := writer.reports["exec"].Status.Conditions[0]; got.Status == metav1.ConditionTrue {
+		t.Fatalf("exec reported Ready without a census: %+v", got)
+	}
+}
+
+// Deactivate needs an Off census and no remaining native route: an
+// unconfirmed route keeps the pod's exec scope.
+func TestExecFenceDeactivateWaitsForRemainingRoute(t *testing.T) {
+	p := policy("empty", "ns")
+	p.Spec.Exec = nil
+	c, backend, _, _ := setup(t, p)
+	probe := &reconcileFenceProbe{backend: backend}
+	c.options.ExecFence = probe
+	read := func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{binding()}, nil }
+	probe.prepareError = errors.New("census not committed")
+	if err := c.Refresh(t.Context(), read); !errors.Is(err, probe.prepareError) {
+		t.Fatalf("census refusal not reported: %v", err)
+	}
+	if len(probe.deactivated) != 0 {
+		t.Fatalf("deactivated without a committed census: %v", probe.deactivated)
+	}
+	probe.prepareError = nil
+	backend.protectionUnconfirmed = true
+	if err := c.Refresh(t.Context(), read); err == nil {
+		t.Fatal("unconfirmed protection not reported")
+	}
+	if len(probe.deactivated) != 0 {
+		t.Fatalf("deactivated with an unconfirmed native route: %v", probe.deactivated)
+	}
+	backend.protectionUnconfirmed = false
+	if err := c.Refresh(t.Context(), read); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(probe.deactivated, []string{binding().ContainerID}) {
+		t.Fatalf("confirmed Off census not deactivated: %v", probe.deactivated)
+	}
+}
+
+// A refused publication whose last-good route no longer attests refences it.
+func TestExecFenceFailedAttestationRefences(t *testing.T) {
+	c, backend, writer, _ := setup(t, policy("selected", "ns"))
+	probe := &reconcileFenceProbe{backend: backend}
+	c.options.ExecFence = probe
+	read := func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{binding()}, nil }
+	if err := c.Refresh(t.Context(), read); err != nil {
+		t.Fatal(err)
+	}
+	if len(probe.refenced) != 0 {
+		t.Fatalf("healthy route refenced: %v", probe.refenced)
+	}
+	probe.replaceError = errors.New("retained class differs")
+	backend.fail = true // the last-good route no longer attests
+	if err := c.Refresh(t.Context(), read); !errors.Is(err, probe.replaceError) {
+		t.Fatalf("refusal not reported: %v", err)
+	}
+	if !slices.Equal(probe.refenced, []string{binding().ContainerID}) {
+		t.Fatalf("failed attestation did not refence: %v", probe.refenced)
+	}
+	if got := writer.reports["selected"].Status.Conditions[0]; got.Status == metav1.ConditionTrue {
+		t.Fatalf("unattested route reported Ready: %+v", got)
+	}
+}
+
+type containerResolver struct{ fail string }
+
+func (r containerResolver) ResolveExecs(_ context.Context, _, _, container string) ([]api.ExecRule, error) {
+	if container == r.fail {
+		return nil, errors.New("profile unavailable")
+	}
+	return nil, nil
+}
+
+// A compile failure on one binding is counted as a failed binding of the
+// policy, next to the binding where it applied.
+func TestExecFenceCountsCompileFailurePerBinding(t *testing.T) {
+	p := policy("sourced", "ns")
+	p.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	c, backend, writer, _ := setup(t, p)
+	c.resolver = containerResolver{fail: "web"}
+	c.options.ExecFence = &reconcileFenceProbe{backend: backend}
+	app, web := binding(), binding()
+	web.ContainerID, web.ContainerName, web.CgroupID = "web-id", "web", 14
+	if err := c.Refresh(t.Context(), func(context.Context, func(Binding) bool) ([]Binding, error) {
+		return []Binding{app, web}, nil
+	}); err == nil {
+		t.Fatal("compile failure not reported")
+	}
+	got := writer.reports["sourced"].Status.Conditions[0]
+	if got.Status == metav1.ConditionTrue || !strings.Contains(got.Message, "applied on 1 binding(s), failed on 1") {
+		t.Fatalf("compile failure not counted: %+v", got)
+	}
+}

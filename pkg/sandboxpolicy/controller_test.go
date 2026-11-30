@@ -31,6 +31,10 @@ type fakeBackend struct {
 	// unconfirmedErr, when set, is the health error of an unconfirmed
 	// binding.
 	unconfirmedErr error
+	// withdrawUnconfirmed: Withdraw commits but cannot confirm removal.
+	withdrawUnconfirmed bool
+	// withdrawFail fails Withdraw only (Replace still commits).
+	withdrawFail bool
 }
 
 func (b *fakeBackend) Replace(_ context.Context, binding Binding, plan Plan) (ReplaceResult, error) {
@@ -87,10 +91,13 @@ func (b *fakeBackend) Attest(_ context.Context, binding Binding, revision string
 
 func (b *fakeBackend) Withdraw(_ context.Context, binding Binding) (WithdrawResult, error) {
 	b.withdrawals++
-	if b.fail {
+	if b.fail || b.withdrawFail {
 		return WithdrawResult{ProtectionUnconfirmed: b.protectionUnconfirmed}, errors.New("withdraw failed")
 	}
 	delete(b.plans, bindingKey(binding))
+	if b.withdrawUnconfirmed {
+		return WithdrawResult{Committed: true, ProtectionUnconfirmed: true}, errors.New("withdrawal not confirmed")
+	}
 	if b.withdrawPostCommit {
 		return WithdrawResult{Committed: true}, errors.New("withdraw cleanup failed after commit")
 	}

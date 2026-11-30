@@ -1,0 +1,144 @@
+//go:build linux
+
+package integration
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+)
+
+// fencedStopService is stopTestService with a registered fake fence. Every
+// fence call, the pin removal, the backend close and the runtime close are
+// recorded in one sequence.
+func fencedStopService(t *testing.T, snapshot rf.Snapshot, armErr error) (*Service, *serviceTestBackend, *stopRecordingWriter, *[]string) {
+	t.Helper()
+	writer := &stopRecordingWriter{}
+	s, b, _ := stopTestService(t, writer)
+	calls := []string{}
+	f := &startupFenceFake{calls: &calls, snapshot: snapshot, armErr: armErr}
+	s.execFence = newExecFenceManager(t.Context(), "unused", "unused", "unused", func(context.Context, string) (execFenceStartup, error) { return f, nil })
+	old := removeRestartPins
+	removeRestartPins = func() error { calls = append(calls, "pins"); return nil }
+	t.Cleanup(func() { removeRestartPins = old })
+	b.onClose = func() { calls = append(calls, "backend-close") }
+	s.closeRuntime = func() error { calls = append(calls, "runtime-close"); return nil }
+	s.uninstallDecided, s.uninstall = true, true
+	s.refresh(t.Context())
+	return s, b, writer, &calls
+}
+
+// stopReasons lists the Ready reasons of the AgentStopping writes.
+func stopReasons(w *stopRecordingWriter) []string {
+	var reasons []string
+	for _, write := range w.snapshot() {
+		if r := write.conditions[0].Reason; r == sandboxpolicy.AgentStoppingReason || r == sandboxpolicy.AgentStoppingUnconfirmedReason {
+			reasons = append(reasons, r)
+		}
+	}
+	return reasons
+}
+
+// Close arms and verifies the fence before it removes the pins after an
+// uninstall, reports the armed fence, and only then closes the backends.
+func TestServiceCloseArmsFenceBeforePinsAndBackends(t *testing.T) {
+	s, b, writer, calls := fencedStopService(t, rf.Snapshot{Owner: 17}, nil)
+	if err := s.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"register", "snapshot", "arm", "snapshot", "pins", "backend-close", "runtime-close", "close"}
+	if !reflect.DeepEqual(*calls, want) || b.closes != 1 {
+		t.Fatalf("calls %v, want %v (closes %d)", *calls, want, b.closes)
+	}
+	if got := stopReasons(writer); !reflect.DeepEqual(got, []string{sandboxpolicy.AgentStoppingReason}) {
+		t.Fatalf("stop reports %v, want the attested fence", got)
+	}
+}
+
+// A fence that is not armed (retired here, or refused) is never reported as
+// armed.
+func TestServiceCloseUnarmedFenceReportsUnconfirmed(t *testing.T) {
+	s, _, writer, calls := fencedStopService(t, rf.Snapshot{Owner: 17, Retired: true}, nil)
+	if err := s.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range *calls {
+		if c == "arm" {
+			t.Fatalf("retired fence armed: %v", *calls)
+		}
+	}
+	if got := stopReasons(writer); !reflect.DeepEqual(got, []string{sandboxpolicy.AgentStoppingUnconfirmedReason}) {
+		t.Fatalf("stop reports %v, want unconfirmed", got)
+	}
+
+	refused, _, refusedWriter, _ := fencedStopService(t, rf.Snapshot{Owner: 17}, nil)
+	refused.execFence = newExecFenceManager(t.Context(), "unused", "unused", "unused", func(context.Context, string) (execFenceStartup, error) {
+		return nil, errors.New("not a designated build")
+	})
+	if err := refused.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := stopReasons(refusedWriter); !reflect.DeepEqual(got, []string{sandboxpolicy.AgentStoppingUnconfirmedReason}) {
+		t.Fatalf("refused fence stop reports %v, want unconfirmed", got)
+	}
+}
+
+// When arming fails, Close returns before any backend, runtime or fence
+// close: the backends keep their links until the process exits. The pinned
+// sets still go after an uninstall. The last Ready status is still replaced
+// by AgentStoppingUnconfirmed: nothing attests protection any more.
+func TestServiceCloseArmFailureRetainsBackends(t *testing.T) {
+	armErr := errors.New("arm failed")
+	s, b, writer, calls := fencedStopService(t, rf.Snapshot{Owner: 17}, armErr)
+	err := s.Close(t.Context())
+	if !errors.Is(err, armErr) || !strings.Contains(err.Error(), "not armed") {
+		t.Fatalf("Close() = %v, want the arm failure", err)
+	}
+	want := []string{"register", "snapshot", "arm", "pins"}
+	if !reflect.DeepEqual(*calls, want) || b.closes != 0 {
+		t.Fatalf("calls %v, want %v (closes %d)", *calls, want, b.closes)
+	}
+	if got := stopReasons(writer); !reflect.DeepEqual(got, []string{sandboxpolicy.AgentStoppingUnconfirmedReason}) {
+		t.Fatalf("stop reports after a failed arm %v, want unconfirmed", got)
+	}
+}
+
+// A NewService that fails after its backends exist arms the fence before
+// closing them, and retains them when arming fails.
+func TestCleanupAfterProductArmsBeforeClosingBackends(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		armErr  error
+		refused bool
+		want    []string
+	}{
+		{"armed", nil, false, []string{"register", "snapshot", "arm", "snapshot", "backend-close", "close", "runtime-close"}},
+		{"arm failed", errors.New("arm failed"), false, []string{"register", "snapshot", "arm", "close", "runtime-close"}},
+		{"refused", nil, true, []string{"backend-close", "runtime-close"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := []string{}
+			f := &startupFenceFake{calls: &calls, snapshot: rf.Snapshot{Owner: 17}, armErr: tc.armErr}
+			s := &Service{closeRuntime: func() error { calls = append(calls, "runtime-close"); return nil }}
+			s.execFence = newExecFenceManager(t.Context(), "unused", "unused", "unused", func(context.Context, string) (execFenceStartup, error) {
+				if tc.refused {
+					return nil, errors.New("not a designated build")
+				}
+				return f, nil
+			})
+			b := &serviceTestBackend{onClose: func() { calls = append(calls, "backend-close") }}
+			err := s.cleanupAfterProduct(t.Context(), b)
+			if !errors.Is(err, tc.armErr) || (tc.armErr == nil) != (err == nil) {
+				t.Fatalf("cleanupAfterProduct() = %v, want %v", err, tc.armErr)
+			}
+			if !reflect.DeepEqual(calls, tc.want) {
+				t.Fatalf("calls %v, want %v", calls, tc.want)
+			}
+		})
+	}
+}
