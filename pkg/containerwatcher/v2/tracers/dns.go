@@ -327,44 +327,55 @@ func (dt *DNSTracer) IsEnabled(cfg config.Config) bool {
 
 // dnsFields are the accessors the answer hook reads; a nil one reads as unknown.
 type dnsFields struct {
-	ttl, pktType, latency, netns, nsVersion, nsV4, nsV6 datasource.FieldAccessor
+	ttl, id, pktType, netns, srcPort, dstPort, nsVersion, nsV4, nsV6 datasource.FieldAccessor
 }
 
 func lookupDNSFields(d datasource.DataSource) dnsFields {
-	return dnsFields{ttl: d.GetField(dnsAnswerTTLField), pktType: d.GetField("pkt_type_raw"), latency: d.GetField("latency_ns_raw"),
-		netns: d.GetField("netns_id"), nsVersion: d.GetField("nameserver.version"), nsV4: d.GetField("nameserver.addr_raw.v4"), nsV6: d.GetField("nameserver.addr_raw.v6")}
+	return dnsFields{ttl: d.GetField(dnsAnswerTTLField), id: d.GetField(dnsIDRawField), pktType: d.GetField("pkt_type_raw"), netns: d.GetField("netns_id"),
+		srcPort: d.GetField("src.port"), dstPort: d.GetField("dst.port"),
+		nsVersion: d.GetField("nameserver.version"), nsV4: d.GetField("nameserver.addr_raw.v4"), nsV6: d.GetField("nameserver.addr_raw.v6")}
 }
 
 // pktTypeHost is the kernel's PACKET_HOST: a packet received by this host.
 const pktTypeHost = 0
 
-// dnsAnswer reads a response with A or AAAA records and where it was seen.
+// dnsAnswer reads a query, or a response with A or AAAA records, and where it was seen.
 func dnsAnswer(e *utils.DatasourceEvent, f dnsFields) (dnscache.Answer, bool) {
-	if e.GetQr() != utils.DNSPktTypeResponse || e.GetNumAnswers() == 0 {
+	a := dnscache.Answer{Name: e.GetDNSName(), IsQuery: e.GetQr() != utils.DNSPktTypeResponse}
+	if a.Name == "" {
 		return dnscache.Answer{}, false
 	}
-	a := dnscache.Answer{Name: e.GetDNSName()}
-	for _, s := range e.GetAddresses() {
-		if addr, err := netip.ParseAddr(s); err == nil {
-			a.Addrs = append(a.Addrs, addr)
+	if !a.IsQuery {
+		for _, s := range e.GetAddresses() {
+			if addr, err := netip.ParseAddr(s); err == nil {
+				a.Addrs = append(a.Addrs, addr)
+			}
+		}
+		if e.GetNumAnswers() == 0 || len(a.Addrs) == 0 {
+			return dnscache.Answer{}, false
+		}
+		if f.ttl != nil {
+			if v, err := f.ttl.Uint32(e.Data); err == nil {
+				a.TTL, a.HasTTL = time.Duration(v)*time.Second, true
+			}
 		}
 	}
-	if a.Name == "" || len(a.Addrs) == 0 {
-		return dnscache.Answer{}, false
-	}
-	if f.ttl != nil {
-		if v, err := f.ttl.Uint32(e.Data); err == nil {
-			a.TTL, a.HasTTL = time.Duration(v)*time.Second, true
-		}
+	if v, ok := readUint(f.id, e.Data); ok {
+		a.ID = uint16(v)
 	}
 	if v, ok := readUint(f.pktType, e.Data); ok {
 		a.Inbound = v == pktTypeHost
 	}
-	if v, ok := readUint(f.latency, e.Data); ok {
-		a.Matched = v != 0
-	}
 	if v, ok := readUint(f.netns, e.Data); ok {
 		a.NetNS = v
+	}
+	// The namespace's own port: the source of what it sends, the destination of what it receives.
+	port := f.dstPort
+	if !a.Inbound {
+		port = f.srcPort
+	}
+	if v, ok := readUint(port, e.Data); ok {
+		a.LocalPort = uint16(v)
 	}
 	if version, ok := readUint(f.nsVersion, e.Data); ok {
 		switch {

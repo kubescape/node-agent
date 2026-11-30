@@ -33,10 +33,10 @@ func TestAnswerAddressesLowestTTL(t *testing.T) {
 
 // dnsPacket is a datasource packet with the fields the answer hook and the queue read.
 type dnsPacket struct {
-	ds                                                    datasource.DataSource
-	data                                                  datasource.Data
-	qr, name, num, addrs, ttl, pkt, lat, netns, nsv, nsv4 datasource.FieldAccessor
-	f                                                     dnsFields
+	ds                                                                 datasource.DataSource
+	data                                                               datasource.Data
+	qr, name, num, addrs, ttl, id, pkt, netns, sport, dport, nsv, nsv4 datasource.FieldAccessor
+	f                                                                  dnsFields
 }
 
 func newDNSPacket(t *testing.T) *dnsPacket {
@@ -49,8 +49,9 @@ func newDNSPacket(t *testing.T) *dnsPacket {
 		name string
 		kind api.Kind
 	}{{&p.qr, "qr_raw", api.Kind_Bool}, {&p.name, "name", api.Kind_String}, {&p.num, "num_answers", api.Kind_Int32}, {&p.addrs, "addresses", api.Kind_String},
-		{&p.ttl, dnsAnswerTTLField, api.Kind_Uint32}, {&p.pkt, "pkt_type_raw", api.Kind_Uint8}, {&p.lat, "latency_ns_raw", api.Kind_Uint64},
-		{&p.netns, "netns_id", api.Kind_Uint64}, {&p.nsv, "nameserver.version", api.Kind_Uint8}, {&p.nsv4, "nameserver.addr_raw.v4", api.Kind_Uint32}} {
+		{&p.ttl, dnsAnswerTTLField, api.Kind_Uint32}, {&p.id, dnsIDRawField, api.Kind_Uint16}, {&p.pkt, "pkt_type_raw", api.Kind_Uint8},
+		{&p.netns, "netns_id", api.Kind_Uint64}, {&p.sport, "src.port", api.Kind_Uint16}, {&p.dport, "dst.port", api.Kind_Uint16},
+		{&p.nsv, "nameserver.version", api.Kind_Uint8}, {&p.nsv4, "nameserver.addr_raw.v4", api.Kind_Uint32}} {
 		*f.acc, err = ds.AddField(f.name, f.kind)
 		require.NoError(t, err)
 	}
@@ -72,8 +73,18 @@ func (p *dnsPacket) set(t *testing.T, response bool, name string, num int32, add
 	require.NoError(t, p.num.PutInt32(p.data, num))
 	require.NoError(t, p.addrs.PutString(p.data, addrs))
 	require.NoError(t, p.ttl.PutUint32(p.data, ttl))
-	require.NoError(t, p.pkt.PutUint8(p.data, 0))
-	require.NoError(t, p.lat.PutUint64(p.data, 1500))
+	pkt := uint8(0) // a response is received
+	if !response {
+		pkt = 4 // a query is sent (PACKET_OUTGOING)
+	}
+	require.NoError(t, p.pkt.PutUint8(p.data, pkt))
+	require.NoError(t, p.id.PutUint16(p.data, 0x7777))
+	require.NoError(t, p.sport.PutUint16(p.data, 40001))
+	require.NoError(t, p.dport.PutUint16(p.data, 53))
+	if response {
+		require.NoError(t, p.sport.PutUint16(p.data, 53))
+		require.NoError(t, p.dport.PutUint16(p.data, 40001))
+	}
 	require.NoError(t, p.netns.PutUint64(p.data, 4026532001))
 	require.NoError(t, p.nsv.PutUint8(p.data, 4))
 	require.NoError(t, p.nsv4.PutUint32(p.data, 0x0a00600a)) // 10.96.0.10, as the gadget stores it
@@ -88,22 +99,16 @@ func TestDNSAnswerHook(t *testing.T) {
 	dt := NewDNSTracer(nil, nil, nil, nil, nil, nil, WithDNSAnswerHook(&hook, true))
 
 	dt.deliverAnswer(p.set(t, true, "api.anthropic.com.", 2, "1.2.3.4,2001::1", 42), p.f)
-	dt.deliverAnswer(p.set(t, false, "api.anthropic.com.", 0, "", 0), p.f)
 	dt.deliverAnswer(p.set(t, true, "api.anthropic.com.", 1, "", 0), p.f) // a CNAME-only answer
 	dt.deliverAnswer(p.set(t, true, "nothing.example.", 0, "", 0), p.f)
+	dt.deliverAnswer(p.set(t, false, "api.anthropic.com.", 0, "", 0), p.f)
 
-	require.Len(t, got, 1, "only the response with addresses reaches the hook")
+	server := netip.MustParseAddr("10.96.0.10")
+	require.Len(t, got, 2, "the response with addresses and the query reach the hook")
 	assert.Equal(t, dnscache.Answer{Name: "api.anthropic.com.", Addrs: []netip.Addr{netip.MustParseAddr("1.2.3.4"), netip.MustParseAddr("2001::1")},
-		TTL: 42 * time.Second, HasTTL: true, NetNS: 4026532001, Inbound: true, Matched: true, Server: netip.MustParseAddr("10.96.0.10")}, got[0])
-
-	got = nil
-	view := p.set(t, true, "api.anthropic.com.", 1, "1.2.3.4", 42)
-	require.NoError(t, p.pkt.PutUint8(p.data, 4)) // PACKET_OUTGOING: the container sent it
-	require.NoError(t, p.lat.PutUint64(p.data, 0))
-	dt.deliverAnswer(view, p.f)
-	require.Len(t, got, 1)
-	assert.False(t, got[0].Inbound, "a response the container sent is not inbound")
-	assert.False(t, got[0].Matched, "no latency: no query was paired with it")
+		TTL: 42 * time.Second, HasTTL: true, NetNS: 4026532001, Inbound: true, ID: 0x7777, LocalPort: 40001, Server: server}, got[0])
+	assert.Equal(t, dnscache.Answer{IsQuery: true, Name: "api.anthropic.com.", NetNS: 4026532001, ID: 0x7777, LocalPort: 40001, Server: server}, got[1],
+		"a query: its own source port, the server it was sent to")
 
 	got = nil
 	dt.deliverAnswer(p.set(t, true, "api.anthropic.com.", 1, "1.2.3.4", 42), dnsFields{})
