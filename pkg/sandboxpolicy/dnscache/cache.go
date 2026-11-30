@@ -15,8 +15,10 @@ import (
 	"time"
 )
 
-// Answer is one DNS response with A or AAAA records, as the DNS tracer saw it.
+// Answer is one DNS query sent, or one response with A or AAAA records, as the DNS tracer saw it.
 type Answer struct {
+	// IsQuery: a query the namespace sent; Addrs and TTL are empty.
+	IsQuery bool
 	// Name is the question name.
 	Name  string
 	Addrs []netip.Addr
@@ -27,9 +29,11 @@ type Answer struct {
 	NetNS uint64
 	// Inbound: the packet was received in NetNS, not sent from it.
 	Inbound bool
-	// Matched: the gadget paired it with a query the same thread sent (its latency is set).
-	Matched bool
-	// Server is the address the response came from.
+	// ID is the DNS transaction id.
+	ID uint16
+	// LocalPort is the namespace's own port: the source of a query, the destination of a response.
+	LocalPort uint16
+	// Server is the query's destination, or the address the response came from.
 	Server netip.Addr
 }
 
@@ -38,22 +42,26 @@ const NodeScope uint64 = 0
 
 // Default caps.
 const (
-	DefaultMaxNames         = 4096
+	DefaultMaxNames         = 16384
+	DefaultMaxNodeNames     = 4096
 	DefaultMaxNamesPerScope = 64
 	DefaultMaxAddrs         = 16
 )
 
 // Why Add dropped addresses.
 var (
-	ErrNodeFull  = errors.New("the name cache is full")
-	ErrScopeFull = errors.New("the namespace's share of the name cache is full")
-	ErrAddrsFull = errors.New("the name holds the most addresses it may")
+	ErrNodeFull      = errors.New("the name cache's room for namespaces is full")
+	ErrNodeScopeFull = errors.New("the name cache's room for the node's own names is full")
+	ErrScopeFull     = errors.New("the namespace's share of the name cache is full")
+	ErrAddrsFull     = errors.New("the name holds the most addresses it may")
 )
 
 // Options configure a Cache.
 type Options struct {
-	// MaxNames caps the names held in all scopes (0: DefaultMaxNames).
+	// MaxNames caps the names held in all namespace scopes together (0: DefaultMaxNames).
 	MaxNames int
+	// MaxNodeNames caps NodeScope on its own, so namespaces never take its room (0: DefaultMaxNodeNames).
+	MaxNodeNames int
 	// MaxNamesPerScope caps one namespace scope's names (0: DefaultMaxNamesPerScope); NodeScope has only MaxNames.
 	MaxNamesPerScope int
 	// MaxAddrs caps the addresses held per name and scope (0: DefaultMaxAddrs).
@@ -75,14 +83,18 @@ type Cache struct {
 	mu       sync.Mutex
 	interest map[string][]string
 	scopes   map[uint64]map[string]map[netip.Addr]uint64
-	total    int
-	subs     []func(Key)
+	// total counts the names of namespace scopes, not NodeScope's.
+	total int
+	subs  []func(Key)
 }
 
 // New returns an empty cache.
 func New(opts Options) *Cache {
 	if opts.MaxNames <= 0 {
 		opts.MaxNames = DefaultMaxNames
+	}
+	if opts.MaxNodeNames <= 0 {
+		opts.MaxNodeNames = DefaultMaxNodeNames
 	}
 	if opts.MaxNamesPerScope <= 0 {
 		opts.MaxNamesPerScope = DefaultMaxNamesPerScope
@@ -155,7 +167,9 @@ func (c *Cache) deleteLocked(scope uint64, name string) {
 		return
 	}
 	delete(names, name)
-	c.total--
+	if scope != NodeScope {
+		c.total--
+	}
 	if len(names) == 0 {
 		delete(c.scopes, scope)
 	}
@@ -179,14 +193,20 @@ func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64
 	entry, ok := names[name]
 	if !ok {
 		// Expired names still count until Expire runs: drop them before refusing a new one.
-		if c.total >= c.opts.MaxNames {
+		switch {
+		case scope == NodeScope && len(names) >= c.opts.MaxNodeNames:
+			c.pruneLocked(now, &scope)
+		case scope != NodeScope && c.total >= c.opts.MaxNames:
 			c.pruneLocked(now, nil)
-		} else if scope != NodeScope && len(names) >= c.opts.MaxNamesPerScope {
+		case scope != NodeScope && len(names) >= c.opts.MaxNamesPerScope:
 			c.pruneLocked(now, &scope)
 		}
 		names = c.scopes[scope]
 		switch {
-		case c.total >= c.opts.MaxNames:
+		case scope == NodeScope && len(names) >= c.opts.MaxNodeNames:
+			c.mu.Unlock()
+			return nil, false, fmt.Errorf("%s: %w", name, ErrNodeScopeFull)
+		case scope != NodeScope && c.total >= c.opts.MaxNames:
 			c.mu.Unlock()
 			return nil, false, fmt.Errorf("%s: %w", name, ErrNodeFull)
 		case scope != NodeScope && len(names) >= c.opts.MaxNamesPerScope:
@@ -199,7 +219,9 @@ func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64
 		}
 		entry = map[netip.Addr]uint64{}
 		names[name] = entry
-		c.total++
+		if scope != NodeScope {
+			c.total++
+		}
 	}
 	if len(entry)+len(addrs) > c.opts.MaxAddrs {
 		maps.DeleteFunc(entry, func(_ netip.Addr, exp uint64) bool { return exp <= now })

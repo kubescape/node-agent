@@ -19,6 +19,7 @@ func TestDnsFields(t *testing.T) {
 		"dns": {
 			"addresses",
 			"answer_ttl",
+			"id_raw",
 			"cwd",
 			"data",
 			"data_len",
@@ -101,8 +102,8 @@ func TestDnsFields(t *testing.T) {
 	// The answer hook reads these as unsigned integers of any width; the gadget must keep them so.
 	f := lookupDNSFields(dataSources["dns"])
 	unsigned := []api.Kind{api.Kind_Uint8, api.Kind_Uint16, api.Kind_Uint32, api.Kind_Uint64}
-	for name, acc := range map[string]datasource.FieldAccessor{"answer_ttl": f.ttl, "pkt_type_raw": f.pktType, "latency_ns_raw": f.latency,
-		"netns_id": f.netns, "nameserver.version": f.nsVersion, "nameserver.addr_raw.v4": f.nsV4} {
+	for name, acc := range map[string]datasource.FieldAccessor{"answer_ttl": f.ttl, "id_raw": f.id, "pkt_type_raw": f.pktType, "netns_id": f.netns,
+		"src.port": f.srcPort, "dst.port": f.dstPort, "nameserver.version": f.nsVersion, "nameserver.addr_raw.v4": f.nsV4} {
 		if assert.NotNil(t, acc, name) {
 			assert.Contains(t, unsigned, acc.Type(), name)
 		}

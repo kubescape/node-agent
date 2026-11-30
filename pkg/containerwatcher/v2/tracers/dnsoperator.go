@@ -13,6 +13,9 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/simple"
 )
 
+// dnsIDRawField holds the transaction id as a number.
+const dnsIDRawField = "id_raw"
+
 // dnsAnswerTTLField holds the lowest TTL, in seconds, of a response's A and AAAA records.
 const dnsAnswerTTLField = "answer_ttl"
 
@@ -29,6 +32,11 @@ func NewDnsOperator() operators.DataOperator {
 			dnsOffF := ds.GetField("dns_off")
 
 			idF, err := ds.AddField("id", api.Kind_String)
+			if err != nil {
+				return fmt.Errorf("failed to add field: %s", err)
+			}
+
+			idRawF, err := ds.AddField(dnsIDRawField, api.Kind_Uint16)
 			if err != nil {
 				return fmt.Errorf("failed to add field: %s", err)
 			}
@@ -128,6 +136,9 @@ func NewDnsOperator() operators.DataOperator {
 				}
 
 				idF.PutString(data, fmt.Sprintf("%.4x", msg.ID))
+				if err := idRawF.PutUint16(data, msg.ID); err != nil {
+					return fmt.Errorf("failed to put id_raw: %w", err)
+				}
 
 				qrRawF.PutBool(data, msg.Header.Response)
 				if msg.Header.Response {

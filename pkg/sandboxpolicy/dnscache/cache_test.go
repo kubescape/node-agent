@@ -128,7 +128,7 @@ func TestCacheResolveGlob(t *testing.T) {
 
 func TestCacheCapsReportDrops(t *testing.T) {
 	t.Parallel()
-	c, _ := newTestCache(Options{MaxNames: 3, MaxNamesPerScope: 2, MaxAddrs: 2})
+	c, _ := newTestCache(Options{MaxNames: 3, MaxNodeNames: 1, MaxNamesPerScope: 2, MaxAddrs: 2})
 	held, _, err := c.Add(podA, "a.openai.azure.com", addrs("1.1.1.1", "2.2.2.2", "3.3.3.3"), 5000)
 	if len(held) != 2 || !errors.Is(err, ErrAddrsFull) {
 		t.Errorf("held %v err %v, want 2 held and ErrAddrsFull", held, err)
@@ -137,11 +137,16 @@ func TestCacheCapsReportDrops(t *testing.T) {
 	if _, _, err := c.Add(podA, "c.openai.azure.com", addrs("1.1.1.1"), 5000); !errors.Is(err, ErrScopeFull) {
 		t.Errorf("err %v, want ErrScopeFull past the per-scope cap", err)
 	}
-	if _, _, err := c.Add(NodeScope, "api.anthropic.com", addrs("1.1.1.1"), 5000); err != nil {
-		t.Errorf("node scope: %v; a namespace's cap must not apply", err)
+	_, _, _ = c.Add(podB, "d.openai.azure.com", addrs("1.1.1.1"), 5000)
+	if _, _, err := c.Add(podB, "f.openai.azure.com", addrs("1.1.1.1"), 5000); !errors.Is(err, ErrNodeFull) {
+		t.Errorf("err %v, want ErrNodeFull once namespaces hold MaxNames", err)
 	}
-	if _, _, err := c.Add(podB, "d.openai.azure.com", addrs("1.1.1.1"), 5000); !errors.Is(err, ErrNodeFull) {
-		t.Errorf("err %v, want ErrNodeFull past the node cap", err)
+	// The node's own names have their own room: full namespaces never refuse them.
+	if _, _, err := c.Add(NodeScope, "api.anthropic.com", addrs("1.1.1.1"), 5000); err != nil {
+		t.Errorf("node scope refused while namespaces are full: %v", err)
+	}
+	if _, _, err := c.Add(NodeScope, "e.openai.azure.com", addrs("1.1.1.1"), 5000); !errors.Is(err, ErrNodeScopeFull) {
+		t.Errorf("err %v, want ErrNodeScopeFull past the node scope's own cap", err)
 	}
 }
 
