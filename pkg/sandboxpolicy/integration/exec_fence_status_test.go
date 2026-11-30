@@ -6,6 +6,7 @@ package integration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -76,5 +77,81 @@ func TestExecFenceStatusDoesNotInventReadinessOrOutages(t *testing.T) {
 		if got := inner.last.Status.Conditions[0].Reason; got != reason {
 			t.Fatalf("stop reason %s replaced by %s", reason, got)
 		}
+	}
+}
+
+// A known Degraded True from the fence wins over an Unknown Degraded (an
+// unreadable witness): like igbackend.mergeDegraded, the Unknown reason and
+// message are kept in the message, not dropped.
+func TestExecFenceDegradedKeepsUnknownDiagnostic(t *testing.T) {
+	report := &api.SandboxPolicyNodeStatus{Status: &api.NodeStatus{Conditions: []metav1.Condition{
+		{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled"},
+		{Type: "Degraded", Status: metav1.ConditionUnknown, Reason: "WitnessUnreadable", Message: "file witness unreadable"},
+	}}}
+	inner := &fenceStatusCapture{}
+	w := execFenceStatusWriter{inner: inner, fence: fenceStatusProbe{snapshot: restartfence.Snapshot{
+		PerCgroup: map[uint64]restartfence.Totals{1: {OutageDenied: 2}},
+	}}}
+	if err := w.WriteStatus(context.Background(), report); err != nil {
+		t.Fatal(err)
+	}
+	c := inner.last.Status.Conditions[1]
+	if c.Type != "Degraded" || c.Status != metav1.ConditionTrue || c.Reason != "AgentOutageExecs" ||
+		!strings.HasPrefix(c.Message, "retained exec-fence outage totals: 2 denied") ||
+		!strings.HasSuffix(c.Message, "; WitnessUnreadable: file witness unreadable") {
+		t.Fatalf("Unknown diagnostic not kept on promotion to True: %+v", c)
+	}
+	// Without an Unknown diagnostic nothing is added.
+	status := &api.NodeStatus{Conditions: []metav1.Condition{{Type: "Degraded", Status: metav1.ConditionUnknown}}}
+	setExecFenceDegraded(status, "AgentOutageExecs", "ours")
+	if c := status.Conditions[0]; c.Status != metav1.ConditionTrue || c.Message != "ours" {
+		t.Fatalf("empty Unknown merged as %+v", c)
+	}
+}
+
+// retiredFenceProbe is an adopted fence retired by this process whose GC and
+// outage counters also degrade the node.
+type retiredFenceProbe struct{ fenceStatusProbe }
+
+func (retiredFenceProbe) Retired() bool           { return true }
+func (retiredFenceProbe) ReclamationError() error { return errors.New("cgroup exit proof unavailable") }
+
+// The sticky ExecFenceRetired marker survives the reason and message bounds,
+// whatever other sections already degrade and whatever the later GC and
+// outage merges add.
+func TestExecFenceRetiredSurvivesBoundCondition(t *testing.T) {
+	var others []string
+	for i := range 12 {
+		others = append(others, fmt.Sprintf("OtherSectionDegraded%02d", i))
+	}
+	longMessage := strings.Repeat("other section diagnostic ", 30)
+	for _, tc := range []struct {
+		name  string
+		fence execFenceStatus
+	}{
+		{"retired by this process", retiredFenceProbe{fenceStatusProbe{snapshot: restartfence.Snapshot{PerCgroup: map[uint64]restartfence.Totals{1: {OutageLost: 4}}}}}},
+		{"adoption refused retired", fenceStatusProbe{refusal: restartfence.ErrRetired}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := &api.SandboxPolicyNodeStatus{Status: &api.NodeStatus{Conditions: []metav1.Condition{
+				{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled"},
+				{Type: "Degraded", Status: metav1.ConditionTrue, Reason: strings.Join(others, ","), Message: longMessage},
+			}}}
+			inner := &fenceStatusCapture{}
+			if err := (execFenceStatusWriter{inner: inner, fence: tc.fence}).WriteStatus(context.Background(), report); err != nil {
+				t.Fatal(err)
+			}
+			got := inner.last.Status
+			c := got.Conditions[1]
+			if !got.Truncated || len(c.Reason) > api.MaxStatusConditionKeyLength || len([]rune(c.Message)) > api.MaxStatusDiagnosticLength {
+				t.Fatalf("condition not bounded (truncated %v): %+v", got.Truncated, c)
+			}
+			if !strings.HasPrefix(c.Reason, ExecFenceRetiredReason+",") || !strings.HasSuffix(c.Reason, ",More") || strings.Count(c.Reason, "More") != 1 {
+				t.Fatalf("ExecFenceRetired cut from the bounded reason %q", c.Reason)
+			}
+			if !strings.HasPrefix(c.Message, execFenceRetiredMessage+"; ") {
+				t.Fatalf("retired message cut from the bounded message %q", c.Message)
+			}
+		})
 	}
 }

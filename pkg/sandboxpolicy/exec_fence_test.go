@@ -232,3 +232,29 @@ func TestExecFenceStopReportOnlyClaimsAttestedArm(t *testing.T) {
 		})
 	}
 }
+
+// StopReporting (no fence attestation) writes main's AgentStopping in the
+// default build, which has no exec restart fence, and AgentStoppingUnconfirmed
+// in the designated build. StopReportingFenced is the same in both builds.
+func TestStopReportingWithoutFenceByBuild(t *testing.T) {
+	ctx := context.Background()
+	p := policy("selected", "ns")
+	c, _, writer, _ := setup(t, p)
+	if err := c.InitialSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.StopReporting(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := writer.reports[string(p.UID)].Status
+	if got.AppliedGeneration != 0 || got.Conditions[0].Status != metav1.ConditionFalse {
+		t.Fatalf("stop claimed readiness: %+v", got)
+	}
+	wantReason, wantMessage := AgentStoppingReason, "node-agent is stopping; enforcement is withdrawn until it restarts"
+	if execFenceDesignatedBuild {
+		wantReason, wantMessage = AgentStoppingUnconfirmedReason, "node-agent is stopping; active exec restart fencing is not attested"
+	}
+	if c := got.Conditions[0]; c.Reason != wantReason || c.Message != wantMessage {
+		t.Fatalf("designated %v: stop %s %q, want %s %q", execFenceDesignatedBuild, c.Reason, c.Message, wantReason, wantMessage)
+	}
+}

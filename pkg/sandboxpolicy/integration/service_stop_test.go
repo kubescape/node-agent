@@ -37,7 +37,7 @@ type stopWrite struct {
 }
 
 func (w *stopRecordingWriter) WriteStatus(ctx context.Context, r *api.SandboxPolicyNodeStatus) error {
-	if w.block != nil && r.Status.Conditions[0].Reason == sandboxpolicy.AgentStoppingUnconfirmedReason {
+	if w.block != nil && r.Status.Conditions[0].Reason == unfencedStopReason() {
 		select {
 		case w.entered <- struct{}{}:
 		default:
@@ -105,7 +105,7 @@ func TestServiceCloseReportsAgentStopping(t *testing.T) {
 	var stoppingBeforeWithdraw int
 	b.onClose = func() {
 		for _, w := range writer.snapshot()[before:] {
-			if w.conditions[0].Reason == sandboxpolicy.AgentStoppingUnconfirmedReason {
+			if w.conditions[0].Reason == unfencedStopReason() {
 				stoppingBeforeWithdraw++
 			}
 		}
@@ -118,7 +118,7 @@ func TestServiceCloseReportsAgentStopping(t *testing.T) {
 		t.Fatalf("stopping writes %+v (before withdraw %d, closes %d)", stopping, stoppingBeforeWithdraw, b.closes)
 	}
 	ready := stopping[0].conditions[0]
-	if ready.Type != "Ready" || ready.Status != metav1.ConditionFalse || ready.Reason != sandboxpolicy.AgentStoppingUnconfirmedReason || ready.Message != "node-agent is stopping; active exec restart fencing is not attested" {
+	if ready.Type != "Ready" || ready.Status != metav1.ConditionFalse || ready.Reason != unfencedStopReason() || ready.Message != unfencedStopMessage() {
 		t.Fatalf("ready %+v", ready)
 	}
 	if len(stopping[0].conditions) != 2 || stopping[0].conditions[1].Type != "ActiveRevision" || stopping[0].conditions[1].Status != metav1.ConditionTrue {
@@ -196,7 +196,7 @@ func TestServiceCloseAgentStoppingAfterSlowReconcile(t *testing.T) {
 	for {
 		writes := writer.snapshot()
 		last := writes[len(writes)-1]
-		if last.conditions[0].Reason == sandboxpolicy.AgentStoppingUnconfirmedReason {
+		if last.conditions[0].Reason == unfencedStopReason() {
 			if last.uid != "policy-uid" || last.conditions[0].Status != metav1.ConditionFalse {
 				t.Fatalf("last report %+v", last)
 			}
@@ -242,7 +242,7 @@ func TestServiceCloseAfterStartPanics(t *testing.T) {
 	}
 	stopping := 0
 	for _, w := range writer.snapshot()[before:] {
-		if w.conditions[0].Reason == sandboxpolicy.AgentStoppingUnconfirmedReason {
+		if w.conditions[0].Reason == unfencedStopReason() {
 			stopping++
 		}
 	}
@@ -382,4 +382,22 @@ func TestServiceStartWaitsForExporterBeforeClose(t *testing.T) {
 	if stats := s.ExporterStats(); stats.Delivered != 2 || stats.Dropped != 0 || len(receiver.received) != 2 {
 		t.Fatalf("stats %+v", stats)
 	}
+}
+
+// unfencedStopReason and unfencedStopMessage are the final Ready report of a
+// Close without an exec fence: AgentStopping (enforcement withdrawn), as before
+// the fence, in the default build; AgentStoppingUnconfirmed in the designated
+// build.
+func unfencedStopReason() string {
+	if execFenceDesignatedBuild {
+		return sandboxpolicy.AgentStoppingUnconfirmedReason
+	}
+	return sandboxpolicy.AgentStoppingReason
+}
+
+func unfencedStopMessage() string {
+	if execFenceDesignatedBuild {
+		return "node-agent is stopping; active exec restart fencing is not attested"
+	}
+	return "node-agent is stopping; enforcement is withdrawn until it restarts"
 }

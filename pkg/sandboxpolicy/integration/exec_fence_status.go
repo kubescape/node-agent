@@ -97,6 +97,12 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 	return w.inner.WriteStatus(ctx, copy)
 }
 
+// setExecFenceDegraded adds reason to the Degraded condition. An existing
+// True condition keeps its reasons and message; ours are added. A known True
+// wins over Unknown: like igbackend.mergeDegraded, the Unknown reason and
+// message move to the message. The sticky ExecFenceRetired reason and its
+// message always come first, so BoundCondition never cuts them, also when
+// later merges (GC, outage) add theirs.
 func setExecFenceDegraded(status *api.NodeStatus, reason, message string) {
 	condition := metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue,
 		Reason: reason, Message: message, ObservedGeneration: status.ObservedGeneration, LastTransitionTime: status.LastReported}
@@ -104,16 +110,34 @@ func setExecFenceDegraded(status *api.NodeStatus, reason, message string) {
 		if current.Type != condition.Type {
 			continue
 		}
-		if current.Status == metav1.ConditionTrue {
+		switch current.Status {
+		case metav1.ConditionTrue:
 			reasons := strings.Split(current.Reason, ",")
 			if !slices.Contains(reasons, reason) {
-				reasons = append(reasons, reason)
+				// A reason list already cut at the bound keeps its
+				// "More" marker last (sandboxpolicy.BoundConditionReason).
+				at := len(reasons)
+				if reasons[at-1] == "More" {
+					at--
+				}
+				reasons = slices.Insert(reasons, at, reason)
+			}
+			if j := slices.Index(reasons, ExecFenceRetiredReason); j > 0 {
+				reasons = slices.Insert(slices.Delete(reasons, j, j+1), 0, ExecFenceRetiredReason)
 			}
 			condition.Reason = strings.Join(reasons, ",")
 			if current.Message != "" {
-				condition.Message = current.Message + "; " + message
+				if reason == ExecFenceRetiredReason {
+					condition.Message = message + "; " + current.Message
+				} else {
+					condition.Message = current.Message + "; " + message
+				}
 			}
 			condition.LastTransitionTime = current.LastTransitionTime
+		case metav1.ConditionUnknown:
+			if current.Reason != "" || current.Message != "" {
+				condition.Message = message + "; " + current.Reason + ": " + current.Message
+			}
 		}
 		status.Truncated = sandboxpolicy.BoundCondition(&condition) || status.Truncated
 		status.Conditions[i] = condition

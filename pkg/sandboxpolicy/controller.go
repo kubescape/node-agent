@@ -716,7 +716,8 @@ func (c *Controller) RewriteExecStatuses(ctx context.Context) error {
 }
 
 // AgentStoppingReason identifies the final report when the restart fence
-// has been armed before product teardown.
+// has been armed before product teardown, or, in the default build (no exec
+// restart fence), every final report.
 const AgentStoppingReason = "AgentStopping"
 
 // AgentStoppingUnconfirmedReason never asserts fencing without attestation.
@@ -727,23 +728,29 @@ const AgentStoppingUnconfirmedReason = "AgentStoppingUnconfirmed"
 // in a committed census (a held pod keeps whatever its rows already held).
 const agentStoppingFencedMessage = "node-agent is stopping; the node's exec restart fence is armed, and it fences only containers of a committed census"
 
+// agentStoppingWithdrawnMessage is the default build's final report: without
+// an exec restart fence, nothing is enforced once the agent is gone.
+const agentStoppingWithdrawnMessage = "node-agent is stopping; enforcement is withdrawn until it restarts"
+
 // AgentStoppingTimeout bounds the AgentStopping writes once they start.
 const AgentStoppingTimeout = 2500 * time.Millisecond
 
 // StopReporting ends status reporting without an armed-fence attestation.
 // It writes Ready False for exec policies, never claiming the fence is armed.
 // A bounded final write waits for the controller lock after reconciliation.
+// The default build has no exec restart fence: it writes AgentStopping
+// (enforcement withdrawn until the agent restarts), as before the fence.
 func (c *Controller) StopReporting(ctx context.Context) error {
-	return c.stopReporting(ctx, false)
+	return c.stopReporting(ctx, false, !execFenceDesignatedBuild)
 }
 
 // StopReportingFenced retains the non-ready stop state but only reports an
 // armed fence when the caller attested it before product teardown.
 func (c *Controller) StopReportingFenced(ctx context.Context, fenced bool) error {
-	return c.stopReporting(ctx, fenced)
+	return c.stopReporting(ctx, fenced, false)
 }
 
-func (c *Controller) stopReporting(ctx context.Context, fenced bool) error {
+func (c *Controller) stopReporting(ctx context.Context, fenced, noFence bool) error {
 	c.stopped.Store(true)
 	done := make(chan error, 1)
 	go func() {
@@ -751,7 +758,7 @@ func (c *Controller) stopReporting(ctx context.Context, fenced bool) error {
 		defer c.mu.Unlock()
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), AgentStoppingTimeout)
 		defer cancel()
-		done <- c.reportStopping(writeCtx, fenced)
+		done <- c.reportStopping(writeCtx, fenced, noFence)
 	}()
 	select {
 	case err := <-done:
@@ -761,7 +768,7 @@ func (c *Controller) stopReporting(ctx context.Context, fenced bool) error {
 	}
 }
 
-func (c *Controller) reportStopping(ctx context.Context, fenced bool) error {
+func (c *Controller) reportStopping(ctx context.Context, fenced, noFence bool) error {
 	if c.writer == nil {
 		return nil
 	}
@@ -779,7 +786,10 @@ func (c *Controller) reportStopping(ctx context.Context, fenced bool) error {
 		}
 		report := c.report(p, nil)
 		report.Status.Conditions[0].Status = metav1.ConditionFalse
-		if fenced {
+		if noFence {
+			report.Status.Conditions[0].Reason = AgentStoppingReason
+			report.Status.Conditions[0].Message = agentStoppingWithdrawnMessage
+		} else if fenced {
 			report.Status.Conditions[0].Reason = AgentStoppingReason
 			report.Status.Conditions[0].Message = agentStoppingFencedMessage
 		} else {

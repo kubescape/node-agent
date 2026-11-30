@@ -132,12 +132,19 @@ func TestCleanupAfterProductArmsBeforeClosingBackends(t *testing.T) {
 				return f, nil
 			})
 			b := &serviceTestBackend{onClose: func() { calls = append(calls, "backend-close") }}
+			setup := len(calls)
 			err := s.cleanupAfterProduct(t.Context(), b)
-			if !errors.Is(err, tc.armErr) || (tc.armErr == nil) != (err == nil) {
-				t.Fatalf("cleanupAfterProduct() = %v, want %v", err, tc.armErr)
+			want, wantErr := tc.want, tc.armErr
+			if !execFenceDesignatedBuild {
+				// The default build has no fence (NewService never sets
+				// one): cleanup only closes the backends and the runtime.
+				want, wantErr = append(calls[:setup:setup], "backend-close", "runtime-close"), nil
 			}
-			if !reflect.DeepEqual(calls, tc.want) {
-				t.Fatalf("calls %v, want %v", calls, tc.want)
+			if !errors.Is(err, wantErr) || (wantErr == nil) != (err == nil) {
+				t.Fatalf("cleanupAfterProduct() = %v, want %v", err, wantErr)
+			}
+			if !reflect.DeepEqual(calls, want) {
+				t.Fatalf("calls %v, want %v", calls, want)
 			}
 		})
 	}

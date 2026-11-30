@@ -286,9 +286,14 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	// Attach and register the fence before even constructing a product
 	// engine. Refusal retains existing pins and still starts the status
 	// loop, but selects an engine which cannot publish any native route.
-	hostCgroup := filepath.Join(host.HostRoot, "sys/fs/cgroup")
-	fenceRoot := filepath.Join(host.HostRoot, "sys/fs/bpf/kubescape/fence-v2")
-	s.execFence = newExecFenceManager(ctx, fenceRoot, host.HostProcFs, hostCgroup, openExecFence)
+	// The default build (not fence_designated_agent) has no exec fence: no
+	// manager, no native change guard and no controller coordination; its
+	// product engine is built as without a fence.
+	if execFenceDesignatedBuild {
+		hostCgroup := filepath.Join(host.HostRoot, "sys/fs/cgroup")
+		fenceRoot := filepath.Join(host.HostRoot, "sys/fs/bpf/kubescape/fence-v2")
+		s.execFence = newExecFenceManager(ctx, fenceRoot, host.HostProcFs, hostCgroup, openExecFence)
+	}
 	engine, err := productEngine(s.execFence, s.report, func() (igbackend.FullEngine, error) {
 		return newFullEngine(ctx, r, kubemanager.NewKubeManager(options.Containers, options.Tracers), store, options, s.report)
 	})
@@ -300,9 +305,11 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
-	s.execFence.SetAttester(full)
-	if err := full.SetNativeChangeGuard(s.execFence); err != nil {
-		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
+	if execFenceDesignatedBuild {
+		s.execFence.SetAttester(full)
+		if err := full.SetNativeChangeGuard(s.execFence); err != nil {
+			return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
+		}
 	}
 	var privilege sandboxpolicy.Backend
 	var privilegeUnavailable error
@@ -413,7 +420,11 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, full))
 	}
 	s.backend = sections.WithNetwork(network, networkUnavailable).WithFile(file, fileUnavailable)
-	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: engineStatusWriter(engine, execFenceStatusWriter{inner: &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic}, fence: s.execFence}), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: s.execFence})
+	if execFenceDesignatedBuild {
+		s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: engineStatusWriter(engine, execFenceStatusWriter{inner: &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic}, fence: s.execFence}), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: s.execFence})
+	} else {
+		s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: engineStatusWriter(engine, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic}), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus})
+	}
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
 	}
@@ -423,8 +434,11 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 
 // productEngine builds the product engine only when the fence attached. A
 // refused fence selects an engine that cannot publish any native route, and
-// build is never called.
+// build is never called. The default build has no fence and always builds.
 func productEngine(fence *ExecFenceManager, report func(error), build func() (igbackend.FullEngine, error)) (igbackend.FullEngine, error) {
+	if !execFenceDesignatedBuild {
+		return build()
+	}
 	if refusal := fence.Refusal(); refusal != nil {
 		return igbackend.NewUnavailableSharedEngine(refusal, report), nil
 	}
@@ -434,8 +448,15 @@ func productEngine(fence *ExecFenceManager, report func(error), build func() (ig
 // cleanupAfterProduct releases a NewService that failed once the fence was
 // opened. As in Close, the fence is armed before any of backends is closed,
 // and a fence that was not armed retains them (their links stay until the
-// process exits). A refused fence has nothing to arm.
+// process exits). A refused fence has nothing to arm. The default build has
+// no fence: it closes the backends and the runtime.
 func (s *Service) cleanupAfterProduct(ctx context.Context, backends ...serviceBackend) error {
+	if !execFenceDesignatedBuild {
+		for _, b := range backends {
+			_ = b.Close(ctx)
+		}
+		return s.closeRuntime()
+	}
 	var armErr error
 	if s.execFence.Refusal() == nil {
 		_, armErr = s.execFence.ArmAndVerify()
@@ -1295,7 +1316,8 @@ func (s *Service) joinFenceRetirement(ctx context.Context, done chan struct{}) {
 // AgentStoppingUnconfirmed. Before withdrawing,
 // it reports Ready False for every exec policy, best-effort within
 // AgentStoppingTimeout: AgentStopping only when the fence was armed and
-// verified, else AgentStoppingUnconfirmed (also when there is no fence). No
+// verified, else AgentStoppingUnconfirmed (also when there is no fence in the
+// designated build; the default build, which has no fence, writes AgentStopping). No
 // status is written after.
 // Only after withdrawal does it stop the verdict exporter, which delivers the
 // verdicts still queued (including those reported during withdrawal) for at
