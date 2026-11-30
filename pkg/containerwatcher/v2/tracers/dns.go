@@ -2,6 +2,7 @@ package tracers
 
 import (
 	"context"
+	"encoding/binary"
 	"net/netip"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/cenkalti/backoff"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	gadgetcontext "github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-context"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
 	ocihandler "github.com/inspektor-gadget/inspektor-gadget/pkg/operators/oci-handler"
@@ -313,8 +315,21 @@ func (dt *DNSTracer) IsEnabled(cfg config.Config) bool {
 	return cfg.EnableNetworkTracing || cfg.EnableRuntimeDetection || gatewayNeedsDNS(cfg)
 }
 
-// dnsAnswer reads a response with A or AAAA records; ttl is the answer_ttl field (nil: unknown).
-func dnsAnswer(e *utils.DatasourceEvent, ttl datasource.FieldAccessor) (dnscache.Answer, bool) {
+// dnsFields are the accessors the answer hook reads; a nil one reads as unknown.
+type dnsFields struct {
+	ttl, pktType, latency, netns, nsVersion, nsV4, nsV6 datasource.FieldAccessor
+}
+
+func lookupDNSFields(d datasource.DataSource) dnsFields {
+	return dnsFields{ttl: d.GetField(dnsAnswerTTLField), pktType: d.GetField("pkt_type_raw"), latency: d.GetField("latency_ns_raw"),
+		netns: d.GetField("netns_id"), nsVersion: d.GetField("nameserver.version"), nsV4: d.GetField("nameserver.addr_raw.v4"), nsV6: d.GetField("nameserver.addr_raw.v6")}
+}
+
+// pktTypeHost is the kernel's PACKET_HOST: a packet received by this host.
+const pktTypeHost = 0
+
+// dnsAnswer reads a response with A or AAAA records and where it was seen.
+func dnsAnswer(e *utils.DatasourceEvent, f dnsFields) (dnscache.Answer, bool) {
 	if e.GetQr() != utils.DNSPktTypeResponse || e.GetNumAnswers() == 0 {
 		return dnscache.Answer{}, false
 	}
@@ -327,35 +342,82 @@ func dnsAnswer(e *utils.DatasourceEvent, ttl datasource.FieldAccessor) (dnscache
 	if a.Name == "" || len(a.Addrs) == 0 {
 		return dnscache.Answer{}, false
 	}
-	if ttl != nil {
-		if v, err := ttl.Uint32(e.Data); err == nil {
+	if f.ttl != nil {
+		if v, err := f.ttl.Uint32(e.Data); err == nil {
 			a.TTL, a.HasTTL = time.Duration(v)*time.Second, true
 		}
 	}
+	if v, ok := readUint(f.pktType, e.Data); ok {
+		a.Inbound = v == pktTypeHost
+	}
+	if v, ok := readUint(f.latency, e.Data); ok {
+		a.Matched = v != 0
+	}
+	if v, ok := readUint(f.netns, e.Data); ok {
+		a.NetNS = v
+	}
+	if version, ok := readUint(f.nsVersion, e.Data); ok {
+		switch {
+		case version == 4:
+			if v, ok := readUint(f.nsV4, e.Data); ok {
+				var b [4]byte
+				binary.LittleEndian.PutUint32(b[:], uint32(v))
+				a.Server = netip.AddrFrom4(b)
+			}
+		case version == 6 && f.nsV6 != nil:
+			if v, err := f.nsV6.Bytes(e.Data); err == nil && len(v) == 16 {
+				a.Server = netip.AddrFrom16([16]byte(v)).Unmap()
+			}
+		}
+	}
 	return a, true
+}
+
+// readUint reads an unsigned integer field of any width.
+func readUint(acc datasource.FieldAccessor, data datasource.Data) (uint64, bool) {
+	if acc == nil {
+		return 0, false
+	}
+	switch acc.Type() {
+	case api.Kind_Uint8:
+		v, err := acc.Uint8(data)
+		return uint64(v), err == nil
+	case api.Kind_Uint16:
+		v, err := acc.Uint16(data)
+		return uint64(v), err == nil
+	case api.Kind_Uint32:
+		v, err := acc.Uint32(data)
+		return uint64(v), err == nil
+	case api.Kind_Uint64:
+		v, err := acc.Uint64(data)
+		return v, err == nil
+	}
+	return 0, false
+}
+
+// handle is the subscribe callback: the answer hook first, then the queue.
+func (dt *DNSTracer) handle(d datasource.DataSource, data datasource.Data, f dnsFields) {
+	// Classify on the packet in place and copy only what is forwarded: most packets are dropped.
+	view := &utils.DatasourceEvent{Datasource: d, Data: data, EventType: utils.DnsEventType}
+	dt.deliverAnswer(view, f)
+	if dt.noQueue {
+		return
+	}
+	forward, ruleOnly, outcome := classifyDNS(view, dt.forwarding)
+	dt.forwarding.count(outcome)
+	if !forward {
+		return
+	}
+	dt.callback(&utils.DatasourceEvent{Datasource: d, Data: d.DeepCopy(data), EventType: utils.DnsEventType, RuleOnly: ruleOnly})
 }
 
 func (dt *DNSTracer) eventOperator() operators.DataOperator {
 	return simple.New(string(utils.DnsEventType),
 		simple.OnInit(func(gadgetCtx operators.GadgetContext) error {
 			for _, d := range gadgetCtx.GetDataSources() {
-				ttl := d.GetField(dnsAnswerTTLField)
-				err := d.Subscribe(func(source datasource.DataSource, data datasource.Data) error {
-					// Classify on the packet in place and copy only what is
-					// forwarded. Reads inside the subscribe callback are valid
-					// without a copy, and most packets are dropped, so this
-					// removes a DeepCopy per dropped packet.
-					view := &utils.DatasourceEvent{Datasource: d, Data: data, EventType: utils.DnsEventType}
-					dt.deliverAnswer(view, ttl)
-					if dt.noQueue {
-						return nil
-					}
-					forward, ruleOnly, outcome := classifyDNS(view, dt.forwarding)
-					dt.forwarding.count(outcome)
-					if !forward {
-						return nil
-					}
-					dt.callback(&utils.DatasourceEvent{Datasource: d, Data: source.DeepCopy(data), EventType: utils.DnsEventType, RuleOnly: ruleOnly})
+				f := lookupDNSFields(d)
+				err := d.Subscribe(func(_ datasource.DataSource, data datasource.Data) error {
+					dt.handle(d, data, f)
 					return nil
 				}, opPriority)
 				if err != nil {
@@ -368,11 +430,11 @@ func (dt *DNSTracer) eventOperator() operators.DataOperator {
 }
 
 // deliverAnswer hands a response with addresses to the answer hook, if one is set.
-func (dt *DNSTracer) deliverAnswer(view *utils.DatasourceEvent, ttl datasource.FieldAccessor) {
+func (dt *DNSTracer) deliverAnswer(view *utils.DatasourceEvent, f dnsFields) {
 	if !dt.answers.Active() {
 		return
 	}
-	if a, ok := dnsAnswer(view, ttl); ok {
+	if a, ok := dnsAnswer(view, f); ok {
 		dt.answers.Deliver(a)
 	}
 }

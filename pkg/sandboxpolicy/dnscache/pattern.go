@@ -13,7 +13,7 @@ func Normalize(name string) string {
 // Match reports whether name matches a host pattern in the node controller's syntax ("*." is one or more labels, "*" in a label stays in it).
 func Match(pattern, name string) bool {
 	pattern, name = Normalize(pattern), Normalize(name)
-	if pattern == "" || name == "" {
+	if pattern == "" || !ValidHostname(name) {
 		return false
 	}
 	if !strings.Contains(pattern, "*") {
@@ -73,6 +73,26 @@ func globLabel(p, s string) bool {
 			return false
 		}
 		s = s[j+len(part):]
+	}
+	return true
+}
+
+// ValidHostname reports whether name is a plain DNS hostname, as the node controller requires of a learned name.
+func ValidHostname(name string) bool {
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	for _, l := range strings.Split(name, ".") {
+		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(l); i++ {
+			switch c := l[i]; {
+			case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-':
+			default:
+				return false
+			}
+		}
 	}
 	return true
 }
