@@ -111,16 +111,18 @@ syntax, the pattern width rule (`CheckWidth`, with the shared test vectors)
 and the passthrough subtraction are the node controller's, so node-agent
 redirects exactly the names the gateway can decrypt. A pattern that fails the
 width rule covers nothing and its traffic stays direct. The cache holds only
-names some binding asks for, at most 4,096 names and 32 addresses per name.
+names some binding asks for, at most 4,096 names and 32 addresses per name;
+an address the cache does not take is not written either.
 
 **Expiry: the answer's TTL.** The gadget has no TTL field, but node-agent's
 own DNS operator decodes the whole message, so it keeps the lowest TTL of the
 answer's A and AAAA records (`answer_ttl`). An address expires that long after
 the answer, raised to `sandboxPolicyGatewayDNSMinTTL` (30 s): a TTL of zero or
 a few seconds would expire before the client connects, and clients that cache
-answers connect after the TTL. A pre-resolved address has no TTL (the Go
-resolver does not give one) and gets `sandboxPolicyGatewayDNSFixedTTL`
-(5 minutes). The kernel ignores an expired entry, so a new connection to an
+answers connect after the TTL. It is also capped at
+`sandboxPolicyGatewayDNSFixedTTL` (5 minutes), because an address can move to
+another owner long before a day-long TTL ends. A pre-resolved address has no
+TTL (the Go resolver does not give one) and gets that fixed expiry. The kernel ignores an expired entry, so a new connection to an
 expired address keeps its own route.
 
 **Pre-resolution.** The feed resolves every exact host itself, so its
@@ -135,8 +137,8 @@ pod's, and the pod's own answer then adds its addresses.
 **Removal.** Every 10 seconds the feed drops expired names from the cache and
 removes `ai_dsts` entries that have expired, or that it wrote for a name the
 binding's lists no longer cover. An entry whose binding and address match a
-live `conns` entry stays. Entries with expiry 0 belong to the static list and
-are never touched; a gone binding's entries are the reconciler's to remove.
+live `conns` entry stays. Entries with expiry 0, and any address on the static
+list, belong to the reconciler and are never written or removed by the feed; a gone binding's entries are the reconciler's to remove.
 After a restart the feed does not know which name an earlier process's entry
 was for, so such an entry stays until it expires.
 

@@ -277,3 +277,73 @@ func TestFeedPreResolvedAtBind(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFeedWritesOnlyWhatTheCacheHolds(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.feed.cache = dnscache.New(dnscache.Options{MaxNames: 1, Now: func() uint64 { return e.clock }})
+	e.bind(map[uint32]Pod{1: feedPod("a", nil, []string{"*.openai.azure.com"}, nil)})
+	e.answer("a.openai.azure.com", time.Minute, "1.1.1.1")
+	e.answer("b.openai.azure.com", time.Minute, "2.2.2.2") // past the cap
+	if got := addrSet(e.maps.set(1)); !slices.Equal(got, []string{"1.1.1.1"}) {
+		t.Errorf("%v, want only the cached name's address: the sweep would remove the other one while its TTL is live", got)
+	}
+}
+
+func TestFeedTTLCeilingAndStaticSet(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.feed.static = map[netip.Addr]bool{netip.MustParseAddr("9.9.9.9"): true}
+	e.bind(map[uint32]Pod{1: feedPod("a", []string{"api.anthropic.com"}, nil, nil)})
+	_ = e.maps.SetAIDst(1, netip.MustParseAddr("9.9.9.9"), 0)
+	e.answer("api.anthropic.com", 48*time.Hour, "1.1.1.1", "9.9.9.9")
+	if got := e.maps.set(1)[netip.MustParseAddr("1.1.1.1")]; got != e.clock+300*sec {
+		t.Errorf("expiry %d, want a two-day TTL capped at the fixed 5 minutes (%d)", got, e.clock+300*sec)
+	}
+	if got := e.maps.set(1)[netip.MustParseAddr("9.9.9.9")]; got != 0 {
+		t.Errorf("static address got expiry %d, want it left at 0", got)
+	}
+}
+
+func TestFeedResightsWithoutASweep(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.bind(map[uint32]Pod{1: feedPod("a", nil, []string{"*.openai.azure.com"}, nil)})
+	e.answer("myres.openai.azure.com", time.Minute, "5.6.7.8")
+	e.post()
+	e.clock += 61 * sec // expired, no sweep ran
+	e.answer("myres.openai.azure.com", time.Minute, "5.6.7.8")
+	e.post()
+	if len(e.posts) != 2 {
+		t.Errorf("posts %+v, want the name sighted again once it is live again", e.posts)
+	}
+}
+
+func TestFeedKeepsNewExactHostsUntilBound(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.dns["api.anthropic.com"] = []netip.Addr{netip.MustParseAddr("1.1.1.1")}
+	pod := feedPod("a", []string{"api.anthropic.com"}, nil, nil)
+	if err := e.feed.ResolveNew(context.Background(), []Pod{pod}); err != nil {
+		t.Fatal(err)
+	}
+	e.feed.SetBindings(nil) // the pod is not bound yet (the gateway's root is unknown)
+	if err := e.feed.ResolveNew(context.Background(), []Pod{pod}); err != nil {
+		t.Fatal(err)
+	}
+	e.bind(map[uint32]Pod{1: pod})
+	if got := addrSet(e.maps.set(1)); !slices.Equal(got, []string{"1.1.1.1"}) {
+		t.Errorf("%v, want the pre-resolved address at bind", got)
+	}
+}
+
+func TestFeedStop(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.bind(map[uint32]Pod{1: feedPod("a", []string{"api.anthropic.com"}, nil, nil)})
+	e.feed.Stop()
+	e.answer("api.anthropic.com", time.Minute, "1.1.1.1")
+	if len(e.maps.order) != 0 {
+		t.Errorf("writes %v after Stop", e.maps.order)
+	}
+}

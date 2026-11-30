@@ -53,6 +53,8 @@ type FeedOptions struct {
 	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
 	// MinTTL floors every expiry, FixedTTL is the expiry without a TTL, ResolveEvery re-resolves exact hosts (0: defaults).
 	MinTTL, FixedTTL, ResolveEvery time.Duration
+	// Static are the reconciler's addresses with no expiry; the feed never writes or removes them.
+	Static []netip.Addr
 	// Report receives errors that do not stop the feed (nil drops them).
 	Report func(error)
 }
@@ -121,11 +123,13 @@ func mapsEqual(a, b map[string]bool) bool {
 
 // Feed fills each binding's AI set from DNS answers and pre-resolved exact hosts, and reports pattern names.
 type Feed struct {
-	opts  FeedOptions
-	cache *dnscache.Cache
-	wake  chan struct{}
+	opts   FeedOptions
+	cache  *dnscache.Cache
+	wake   chan struct{}
+	static map[netip.Addr]bool
 
 	mu       sync.Mutex
+	closed   bool // Stop ran: the maps may be gone
 	ready    bool // SetBindings ran once; the sweep may remove entries
 	bindings map[uint32]hostLists
 	// newExact are exact hosts of pods not bound yet, kept in the cache's interest for ResolveNew.
@@ -158,7 +162,11 @@ func NewFeed(opts FeedOptions) *Feed {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		}
 	}
-	return &Feed{opts: opts, cache: opts.Cache, wake: make(chan struct{}, 1), bindings: map[uint32]hostLists{},
+	static := map[netip.Addr]bool{}
+	for _, a := range opts.Static {
+		static[a.Unmap()] = true
+	}
+	return &Feed{opts: opts, cache: opts.Cache, wake: make(chan struct{}, 1), static: static, bindings: map[uint32]hostLists{},
 		newExact: map[string]bool{}, written: map[AIDst]uint64{}, posted: map[string]string{}, pending: map[string]bool{}, tried: map[string]time.Time{}}
 }
 
@@ -173,6 +181,8 @@ func (f *Feed) expiry(ttl time.Duration, known bool) uint64 {
 	if !known {
 		ttl = f.opts.FixedTTL
 	}
+	// Capped too: an address can move to another owner long before a day-long TTL ends.
+	ttl = min(ttl, max(f.opts.FixedTTL, f.opts.MinTTL))
 	return f.cache.Now() + uint64(max(ttl, f.opts.MinTTL))
 }
 
@@ -184,14 +194,22 @@ func (f *Feed) Answer(a dnscache.Answer) {
 // add records a name's addresses and writes them to every binding that covers it.
 func (f *Feed) add(name string, addrs []netip.Addr, expiry uint64, sighted bool) error {
 	name = dnscache.Normalize(name)
-	f.cache.Add(name, addrs, expiry)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if len(f.cache.Entries(name)) == 0 {
+		// Live again after expiring, maybe before a sweep saw it: a change for the node controller.
+		delete(f.posted, name)
+	}
+	f.cache.Add(name, addrs, expiry)
+	// Only what the cache took: the sweep removes entries it does not hold.
+	live := f.cache.Entries(name)
 	var errs []error
 	for id, l := range f.bindings {
 		if covered, _ := l.covers(name); covered {
 			for _, a := range addrs {
-				errs = append(errs, f.writeLocked(id, a, expiry))
+				if exp, ok := live[a.Unmap()]; ok {
+					errs = append(errs, f.writeLocked(id, a, exp))
+				}
 			}
 		}
 	}
@@ -204,7 +222,7 @@ func (f *Feed) add(name string, addrs []netip.Addr, expiry uint64, sighted bool)
 // writeLocked writes one entry unless an equal or later expiry is already there.
 func (f *Feed) writeLocked(binding uint32, addr netip.Addr, expiry uint64) error {
 	k := AIDst{Binding: binding, Addr: addr.Unmap()}
-	if f.written[k] >= expiry {
+	if f.closed || f.static[k.Addr] || f.written[k] >= expiry {
 		return nil
 	}
 	if err := f.opts.Maps.SetAIDst(binding, k.Addr, expiry); err != nil {
@@ -279,9 +297,14 @@ func (f *Feed) SetBindings(states []PodState) {
 		}
 	}
 	f.bindings, f.ready = bindings, true
-	clear(f.newExact)
 	f.setInterestLocked()
-	for _, name := range f.cache.Names() {
+	names := f.cache.Names()
+	for name := range f.posted {
+		if !slices.Contains(names, name) {
+			delete(f.posted, name)
+		}
+	}
+	for _, name := range names {
 		f.checkSightingLocked(name)
 	}
 }
@@ -320,17 +343,17 @@ func (f *Feed) exactHostsLocked() []string {
 func (f *Feed) ResolveNew(ctx context.Context, pods []Pod) error {
 	var hosts []string
 	f.mu.Lock()
+	// Every candidate pod's exact hosts stay wanted, also while a pod waits to be bound.
+	clear(f.newExact)
 	for _, pod := range pods {
 		for h := range listsOf(pod).exact {
+			f.newExact[h] = true
 			if _, ok := f.tried[h]; !ok && !slices.Contains(hosts, h) {
 				hosts = append(hosts, h)
-				f.newExact[h] = true
 			}
 		}
 	}
-	if len(hosts) > 0 {
-		f.setInterestLocked()
-	}
+	f.setInterestLocked()
 	f.mu.Unlock()
 	return f.resolve(ctx, hosts)
 }
@@ -368,6 +391,9 @@ func (f *Feed) Sweep() error {
 	gone := f.cache.Expire()
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return nil
+	}
 	for _, name := range gone {
 		delete(f.posted, name)
 		delete(f.pending, name)
@@ -400,7 +426,7 @@ func (f *Feed) Sweep() error {
 	now := f.cache.Now()
 	var errs []error
 	for k, exp := range ai {
-		if exp == 0 {
+		if exp == 0 || f.static[k.Addr] {
 			continue // the static set's
 		}
 		if _, bound := f.bindings[k.Binding]; !bound {
@@ -423,6 +449,13 @@ func (f *Feed) Sweep() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// Stop makes the feed write and remove nothing more; call it before the maps close.
+func (f *Feed) Stop() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
 }
 
 // postPending sends the waiting sightings. A failed one stays pending.

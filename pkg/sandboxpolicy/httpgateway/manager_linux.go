@@ -132,7 +132,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	m.gate.SetRowLock(m.rec.Rows)
 	m.rec.InitialGate = m.gate.InitialGate
 	if d := opts.DNS; d != nil {
-		fo := FeedOptions{Maps: redirect, Cache: d.Cache, MinTTL: d.MinTTL, FixedTTL: d.FixedTTL, ResolveEvery: d.ResolveEvery, Report: m.report}
+		fo := FeedOptions{Maps: redirect, Cache: d.Cache, Static: opts.StaticAI, MinTTL: d.MinTTL, FixedTTL: d.FixedTTL, ResolveEvery: d.ResolveEvery, Report: m.report}
 		if d.SightingsSocket != "" {
 			fo.Post = NewSightingsClient(d.SightingsSocket)
 		}
@@ -291,8 +291,12 @@ func (m *Manager) GateStatus() GateStatus { return m.gate.Status() }
 // Close stops the loops and releases the handles. The redirect keeps running
 // from its pins, with the bindings and gate values as they are.
 func (m *Manager) Close() {
-	if m.feed != nil && m.opts.DNS.Answers != nil {
-		m.opts.DNS.Answers.Set(nil)
+	if m.feed != nil {
+		if m.opts.DNS.Answers != nil {
+			m.opts.DNS.Answers.Set(nil)
+		}
+		// An answer already running holds the feed's lock; after Stop it writes nothing.
+		m.feed.Stop()
 	}
 	m.cancel()
 	m.wg.Wait()

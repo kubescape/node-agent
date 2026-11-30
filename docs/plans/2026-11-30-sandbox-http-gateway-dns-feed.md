@@ -171,6 +171,16 @@ Tests, failing first (`dnsfeed_test.go` unless noted):
 8. `sightings_test.go`: the body the node controller's handler decodes (its
    struct copied into the test), over a unix socket.
 
+## What changed while building
+
+- The TTL is also capped at `sandboxPolicyGatewayDNSFixedTTL`, so a day-long
+  TTL does not keep an address that may have changed owner.
+- The feed writes only the addresses the cache took (past its caps the sweep
+  would otherwise remove a live entry), never writes or removes an address of
+  the static set, and stops writing once the manager closes.
+- A name that is answered again after expiring is sighted again even when no
+  sweep ran in between.
+
 ## Not in this ticket
 
 - `dnsName` in the `network` section: making it enforceable needs the
