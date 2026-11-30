@@ -782,8 +782,19 @@ type HTTPPolicy struct {
 	// Off: spec.mode is "off".
 	Off bool
 	// Deny: http.onUnavailable is "deny".
-	Deny   bool
-	policy desiredPolicy
+	Deny bool
+	// Decrypt is the http.decrypt lists.
+	Decrypt api.HTTPDecrypt
+	policy  desiredPolicy
+}
+
+// newHTTPPolicy builds the gateway's view of a parsed policy that has an http section.
+func newHTTPPolicy(p desiredPolicy) HTTPPolicy {
+	h := HTTPPolicy{Identity: p.identity, Off: p.spec.Mode == api.ModeOff, Deny: p.spec.HTTP.OnUnavailable == api.HTTPUnavailableDeny, policy: p}
+	if p.spec.HTTP.Decrypt != nil {
+		h.Decrypt = *p.spec.HTTP.Decrypt.DeepCopy()
+	}
+	return h
 }
 
 // Selects reports whether the policy selects the container b belongs to.
@@ -801,7 +812,7 @@ func (c *Controller) HTTPPolicies() []HTTPPolicy {
 		if p.err != nil || p.spec.HTTP == nil {
 			continue
 		}
-		out = append(out, HTTPPolicy{Identity: p.identity, Off: p.spec.Mode == api.ModeOff, Deny: p.spec.HTTP.OnUnavailable == api.HTTPUnavailableDeny, policy: p})
+		out = append(out, newHTTPPolicy(p))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Identity.UID < out[j].Identity.UID })
 	return out

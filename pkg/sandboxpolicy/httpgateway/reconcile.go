@@ -62,6 +62,8 @@ type Reconciler struct {
 	// StaticAI is written to every binding's AI set with no expiry. It
 	// stands in for the DNS feed until that exists.
 	StaticAI []netip.Addr
+	// Prime writes a bound pod's DNS addresses before its binding entries (nil: none).
+	Prime func(binding uint32, pod Pod) error
 	// InitialGate returns the gate value of a new binding (nil: redirecting).
 	// It is called under Rows.
 	InitialGate func(Posture) Gate
@@ -214,6 +216,13 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 			if err := r.maps.SetAIDst(id, addr, 0); err != nil {
 				failed[id], aiFailed[id] = true, true
 				errs = append(errs, fmt.Errorf("httpgateway: add %s to the AI set of binding %d: %w", addr, id, err))
+			}
+		}
+	}
+	for _, st := range states {
+		if st.Decision.Bound && r.Prime != nil {
+			if err := r.Prime(st.BindingID, st.Pod); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}

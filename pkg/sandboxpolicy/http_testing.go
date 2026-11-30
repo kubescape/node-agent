@@ -17,6 +17,7 @@ type HTTPPolicyForTest struct {
 	PodLabels, NamespaceLabels map[string]string
 	Containers                 []string
 	Off, Deny                  bool
+	Decrypt                    *api.HTTPDecrypt
 }
 
 // HTTPPoliciesForTest builds HTTPPolicy values through the same parser the
@@ -33,6 +34,7 @@ func HTTPPoliciesForTest(policies ...HTTPPolicyForTest) ([]HTTPPolicy, error) {
 		if t.Deny {
 			spec.HTTP.OnUnavailable = api.HTTPUnavailableDeny
 		}
+		spec.HTTP.Decrypt = t.Decrypt
 		meta := metav1.ObjectMeta{Name: t.UID, Namespace: t.Namespace, UID: types.UID(t.UID), Generation: t.Generation}
 		var object any
 		if t.Namespace != "" {
@@ -50,7 +52,7 @@ func HTTPPoliciesForTest(policies ...HTTPPolicyForTest) ([]HTTPPolicy, error) {
 		if p.err != nil {
 			return nil, p.err
 		}
-		out = append(out, HTTPPolicy{Identity: p.identity, Off: t.Off, Deny: t.Deny, policy: p})
+		out = append(out, newHTTPPolicy(p))
 	}
 	return out, nil
 }

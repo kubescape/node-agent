@@ -39,6 +39,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 	"golang.org/x/sys/unix"
 )
 
@@ -1141,5 +1142,38 @@ func TestKillNativeIPv6(t *testing.T) {
 	}
 	if got := held(); got != resetReply {
 		t.Errorf("the IPv6 connection after the kill: %q, want a reset", got)
+	}
+}
+
+// TestDNSFeedOnKernelMaps: a connection made before the DNS answer is processed
+// goes direct and works; after the answer it reaches the gateway; once the
+// answer's expiry has passed, new connections go direct again.
+func TestDNSFeedOnKernelMaps(t *testing.T) {
+	e := newEnv(t)
+	dir, id := e.mkcgroup("pod/ctr")
+	if err := e.redirect.SetBinding(id, Binding{ID: 7}); err != nil {
+		t.Fatal(err)
+	}
+	feed := NewFeed(FeedOptions{Maps: e.redirect, MinTTL: time.Second})
+	pod := Pod{UID: "u", Policies: []Policy{{Ref: PolicyRef{UID: "p"}, ExactHosts: []string{"ai.test"}}}}
+	if err := feed.Prime(7, pod); err != nil {
+		t.Fatal(err)
+	}
+	ai := netip.AddrPortFrom(aiHost, 443)
+	one := func() clientResult { t.Helper(); return e.client(dir, id, "tcp4", ai, 1)() }
+
+	if res := one(); res.Replies["direct"] != 1 {
+		t.Errorf("before the answer: replies %v errors %v, want direct", res.Replies, res.Errors)
+	}
+	if matched, missed, wrong := e.counts(); matched+missed+wrong != 0 {
+		t.Errorf("before the answer the gateway saw %d connections", matched+missed+wrong)
+	}
+	feed.Answer(dnscache.Answer{Name: "ai.test.", Addrs: []netip.Addr{aiHost}, TTL: 2 * time.Second, HasTTL: true})
+	if res := one(); res.Replies["gateway"] != 1 {
+		t.Errorf("after the answer: replies %v errors %v, want the gateway", res.Replies, res.Errors)
+	}
+	time.Sleep(2500 * time.Millisecond) // past the answer's expiry; the kernel compares it with bpf_ktime_get_ns
+	if res := one(); res.Replies["direct"] != 1 {
+		t.Errorf("after the expiry: replies %v errors %v, want direct", res.Replies, res.Errors)
 	}
 }

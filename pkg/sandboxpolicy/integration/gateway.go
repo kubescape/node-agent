@@ -36,6 +36,8 @@ type GatewayOptions struct {
 	// ExemptCIDRs are added to the destinations that are never redirected.
 	ExemptCIDRs []string
 	Gate        httpgateway.GateConfig
+	// DNS configures the DNS feed of the AI address sets (nil Answers: no tracer answers, pre-resolution only).
+	DNS httpgateway.DNSOptions
 }
 
 // gatewayPinDir is the directory of the redirect's pins under the pin root.
@@ -80,7 +82,8 @@ func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]strin
 		for _, p := range policies {
 			for _, b := range declared {
 				if p.Selects(b) {
-					selected = append(selected, httpgateway.Policy{Ref: httpgateway.PolicyRef{UID: string(p.Identity.UID), Generation: p.Identity.Generation}, Off: p.Off, Deny: p.Deny})
+					selected = append(selected, httpgateway.Policy{Ref: httpgateway.PolicyRef{UID: string(p.Identity.UID), Generation: p.Identity.Generation}, Off: p.Off, Deny: p.Deny,
+						ExactHosts: p.Decrypt.ExactHosts, HostPatterns: p.Decrypt.HostPatterns, Passthrough: p.Decrypt.Passthrough})
 					break
 				}
 			}
@@ -223,6 +226,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	if trust == "" {
 		trust = s.options.AgentNamespace
 	}
+	dns := o.DNS
 	cidrs := &ClusterCIDRReader{} // used by the manager's refresh loop only
 	manager, err := httpgateway.StartManager(ctx, httpgateway.ManagerOptions{
 		PinDir:       filepath.Join(root, gatewayPinDir),
@@ -232,6 +236,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		Gate:         o.Gate,
 		LookupSocket: o.LookupSocket,
 		StaticAI:     o.StaticAI,
+		DNS:          &dns,
 		Pods:         s.gatewayPods,
 		Exempt: func(ctx context.Context) ([]netip.Prefix, error) {
 			// A failed read keeps the last good value of each part.

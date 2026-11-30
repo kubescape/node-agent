@@ -542,6 +542,10 @@ Redirects a bound pod's TLS connections to AI addresses into the node's sandbox 
 | `sandboxPolicyGatewayProbeTimeout` | duration | `400ms` | Timeout of one round |
 | `sandboxPolicyGatewayHealthyFor` | duration | `10s` | How long the gateway must stay healthy before a fail-open window ends |
 | `sandboxPolicyGatewayCertificateMargin` | duration | `5m` | The gate applies each pod's fail posture when the gateway's certificates expire sooner than this |
+| `sandboxPolicyGatewaySightingsSocket` | string | `/run/kubescape-sandbox/gateway.sock` | The gateway node controller's unix socket; names learned under a host pattern are posted to its `/v1/sightings`. Empty posts nothing |
+| `sandboxPolicyGatewayDNSMinTTL` | duration | `30s` | Shortest time an address from a DNS answer stays in a pod's AI address set, whatever the answer's TTL |
+| `sandboxPolicyGatewayDNSFixedTTL` | duration | `5m` | How long a pre-resolved exact host's address stays in the set (the resolver gives no TTL) |
+| `sandboxPolicyGatewayDNSResolveInterval` | duration | `1m` | How often node-agent resolves every exact host again |
 
 See [features/sandbox-http-gateway-redirect.md](features/sandbox-http-gateway-redirect.md) for what the redirect does.
 

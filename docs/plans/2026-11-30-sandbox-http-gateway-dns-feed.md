@@ -138,7 +138,7 @@ kernel (the maps are an interface), plus one kernel test.
     two-second bound; `Manager.Refresh` calls it before `Apply`.
   - `Run(ctx)`: the sweep (10 s), re-resolution of every exact host
     (`ResolveEvery`), and the sighting poster.
-- `sightings.go`: `SightingsClient` posting over the unix socket, 1 s timeout.
+- `sightings.go`: `NewSightingsClient` posting over the unix socket, 1 s timeout.
 - `ManagerOptions.DNS` with the hook and the options; the manager builds the
   feed, sets the hook, and stops both on `Close`.
 - Configuration: `sandboxPolicyGatewaySightingsSocket` (default

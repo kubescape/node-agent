@@ -31,6 +31,8 @@ type Policy struct {
 	Off bool
 	// Deny: http.onUnavailable is "deny".
 	Deny bool
+	// The policy's http.decrypt lists.
+	ExactHosts, HostPatterns, Passthrough []string
 }
 
 // Pod is one pod of the node, with the policies that select it.

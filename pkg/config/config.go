@@ -266,6 +266,12 @@ type SandboxPolicyGatewayConfig struct {
 	ProbeTimeout      time.Duration `mapstructure:"sandboxPolicyGatewayProbeTimeout"`
 	HealthyFor        time.Duration `mapstructure:"sandboxPolicyGatewayHealthyFor"`
 	CertificateMargin time.Duration `mapstructure:"sandboxPolicyGatewayCertificateMargin"`
+	// SightingsSocket is the gateway node controller's socket for DNS sightings (empty: none sent).
+	SightingsSocket string `mapstructure:"sandboxPolicyGatewaySightingsSocket"`
+	// The DNS feed's timers: the shortest expiry of a DNS address, the expiry of a pre-resolved one, and the re-resolution interval.
+	DNSMinTTL          time.Duration `mapstructure:"sandboxPolicyGatewayDNSMinTTL"`
+	DNSFixedTTL        time.Duration `mapstructure:"sandboxPolicyGatewayDNSFixedTTL"`
+	DNSResolveInterval time.Duration `mapstructure:"sandboxPolicyGatewayDNSResolveInterval"`
 }
 
 // Validate checks the gateway keys of an enabled gateway redirect.
@@ -278,10 +284,13 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 			return fmt.Errorf("%s must be a port number, got %d", name, port)
 		}
 	}
-	if g.LookupSocket != "" && (!filepath.IsAbs(g.LookupSocket) || filepath.Clean(g.LookupSocket) != g.LookupSocket) {
-		return fmt.Errorf("sandboxPolicyGatewayLookupSocket must be a clean absolute path, got %q", g.LookupSocket)
+	for name, path := range map[string]string{"sandboxPolicyGatewayLookupSocket": g.LookupSocket, "sandboxPolicyGatewaySightingsSocket": g.SightingsSocket} {
+		if path != "" && (!filepath.IsAbs(path) || filepath.Clean(path) != path) {
+			return fmt.Errorf("%s must be a clean absolute path, got %q", name, path)
+		}
 	}
-	for name, d := range map[string]time.Duration{"sandboxPolicyGatewayProbeInterval": g.ProbeInterval, "sandboxPolicyGatewayProbeTimeout": g.ProbeTimeout, "sandboxPolicyGatewayHealthyFor": g.HealthyFor, "sandboxPolicyGatewayCertificateMargin": g.CertificateMargin} {
+	for name, d := range map[string]time.Duration{"sandboxPolicyGatewayProbeInterval": g.ProbeInterval, "sandboxPolicyGatewayProbeTimeout": g.ProbeTimeout, "sandboxPolicyGatewayHealthyFor": g.HealthyFor, "sandboxPolicyGatewayCertificateMargin": g.CertificateMargin,
+		"sandboxPolicyGatewayDNSMinTTL": g.DNSMinTTL, "sandboxPolicyGatewayDNSFixedTTL": g.DNSFixedTTL, "sandboxPolicyGatewayDNSResolveInterval": g.DNSResolveInterval} {
 		if d <= 0 {
 			return fmt.Errorf("%s must be positive, got %s", name, d)
 		}
@@ -328,6 +337,10 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayProbeTimeout", 400*time.Millisecond)
 	viper.SetDefault("sandboxPolicyGatewayHealthyFor", 10*time.Second)
 	viper.SetDefault("sandboxPolicyGatewayCertificateMargin", 5*time.Minute)
+	viper.SetDefault("sandboxPolicyGatewaySightingsSocket", "/run/kubescape-sandbox/gateway.sock")
+	viper.SetDefault("sandboxPolicyGatewayDNSMinTTL", 30*time.Second)
+	viper.SetDefault("sandboxPolicyGatewayDNSFixedTTL", 5*time.Minute)
+	viper.SetDefault("sandboxPolicyGatewayDNSResolveInterval", time.Minute)
 	viper.SetDefault("sandboxPolicyDebugExport", false)
 	viper.SetDefault("sandboxPolicyImage", "")
 	viper.SetDefault("sandboxPolicyPrivilegeImage", "")

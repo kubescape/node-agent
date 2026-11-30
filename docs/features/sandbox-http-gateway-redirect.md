@@ -66,8 +66,8 @@ map match. Each bound pod gets one binding id, written for its pod cgroup and
 for every container cgroup. The id stays the same while the pod lives, and a
 new id is never one that a connection, an AI set entry or a binding left by an
 earlier process still carries. When a binding goes, its `ai_dsts` entries go
-with it. Until the DNS feed exists, a static list of addresses from
-configuration is written to every binding's set.
+with it. A static list of addresses from configuration is written to every
+binding's set; the DNS feed (below) adds the rest.
 
 The static list owns the AI set entries with expiry 0: an address removed
 from the configuration is removed from every binding, also after a restart.
@@ -87,6 +87,76 @@ redirecting.
 
 `ExemptSet` builds the `exempt` map's content: the cluster's pod and service
 ranges, the node's own addresses, and extra ranges from configuration.
+
+## DNS feed
+
+The DNS feed (`Feed`, `dnsfeed.go`) fills each binding's `ai_dsts` set with
+the addresses of the hosts its policies decrypt, and tells the gateway's node
+controller about names learned under a pattern.
+
+**Where the answers come from.** The `trace_dns` gadget, through a hook called
+from the gadget's own callback, before the event is copied into the ordered
+event queue (`WithDNSAnswerHook`). The queue hands events to handlers about
+100 ms after the answer; the hook does not wait for it. With the redirect on,
+the DNS tracer runs even when network tracing and runtime detection are off,
+and then only feeds the hook. `dDns` turns the tracer off, and the feed then
+has only the pre-resolved exact hosts.
+
+**Which addresses go to which binding.** Answers from every container on the
+node go into one name-to-address cache (`pkg/sandboxpolicy/dnscache`). A
+binding gets the A and AAAA addresses of every live name its own lists cover:
+a name in `decrypt.exactHosts`, or under a `decrypt.hostPatterns` entry, and
+not in `decrypt.passthrough`, merged over the pod's active policies. Pattern
+syntax, the pattern width rule (`CheckWidth`, with the shared test vectors)
+and the passthrough subtraction are the node controller's, so node-agent
+redirects exactly the names the gateway can decrypt. A pattern that fails the
+width rule covers nothing and its traffic stays direct. The cache holds only
+names some binding asks for, at most 4,096 names and 32 addresses per name.
+
+**Expiry: the answer's TTL.** The gadget has no TTL field, but node-agent's
+own DNS operator decodes the whole message, so it keeps the lowest TTL of the
+answer's A and AAAA records (`answer_ttl`). An address expires that long after
+the answer, raised to `sandboxPolicyGatewayDNSMinTTL` (30 s): a TTL of zero or
+a few seconds would expire before the client connects, and clients that cache
+answers connect after the TTL. A pre-resolved address has no TTL (the Go
+resolver does not give one) and gets `sandboxPolicyGatewayDNSFixedTTL`
+(5 minutes). The kernel ignores an expired entry, so a new connection to an
+expired address keeps its own route.
+
+**Pre-resolution.** The feed resolves every exact host itself, so its
+addresses are there before the first workload asks. A host seen for the first
+time is resolved during the reconcile, before its pod is bound (at most two
+seconds); the cached addresses are written to a binding's set before its
+binding entries (`Reconciler.Prime`). Every host is resolved again every
+`sandboxPolicyGatewayDNSResolveInterval` (1 minute). node-agent resolves
+through the cluster DNS; for rotating or geo DNS its answer can differ from a
+pod's, and the pod's own answer then adds its addresses.
+
+**Removal.** Every 10 seconds the feed drops expired names from the cache and
+removes `ai_dsts` entries that have expired, or that it wrote for a name the
+binding's lists no longer cover. An entry whose binding and address match a
+live `conns` entry stays. Entries with expiry 0 belong to the static list and
+are never touched; a gone binding's entries are the reconciler's to remove.
+After a restart the feed does not know which name an earlier process's entry
+was for, so such an entry stays until it expires.
+
+**Sightings.** For a name under one of a binding's patterns, the feed posts
+`{"name","addresses","bindingIds"}` to the node controller's
+`POST /v1/sightings` on `sandboxPolicyGatewaySightingsSocket`
+(`/run/kubescape-sandbox/gateway.sock`); `bindingIds` are the bindings whose
+patterns cover the name. It posts when the name becomes live (its first
+answer, or the first after all its addresses expired) and when the set of
+covering bindings changes, not on every answer and not when only the
+addresses rotate. A post that fails is retried on the next sweep. Exact hosts
+and pre-resolved names are never posted: the node controller decrypts exact
+hosts without a sighting.
+
+**The race it does not close.** A pod that connects before its answer is
+processed goes direct, is recorded only by the TLS tap, and nothing fails.
+The hook keeps that window short; pre-resolution closes it for exact hosts.
+
+The cache also answers `Resolve(glob)`, which is what the `network` section's
+`dnsName` targets need; that section does not use it yet.
 
 ## Health gate
 
@@ -187,8 +257,8 @@ When the redirect is enabled, the sandbox policy service starts a `Manager`
 after its first policy listing. A start that fails (the API server is away,
 the lookup socket path is taken) is retried with backoff, from one second up
 to one minute, until it succeeds or node-agent stops. The manager loads the programs, then runs
-three loops: the health gate, a reconcile every five seconds and on every pod,
-container or policy change, and the lookup socket.
+four loops: the health gate, a reconcile every five seconds and on every pod,
+container or policy change, the lookup socket, and the DNS feed.
 
 Each reconcile lists the node's pods, keeps the ones that a policy with an
 `http` section selects (a policy selects a pod when it selects one of its
@@ -295,4 +365,7 @@ kernel tests need root, cgroup v2 at `/sys/fs/cgroup`, a bpffs at
 `/sys/fs/bpf` and the initial pid namespace, and are skipped otherwise. They
 create their own cgroups and loopback listeners and bind only those, so
 nothing else on the machine is redirected. The hook-order test also needs BPF
-LSM to be active, and the kill test needs Linux 6.5.
+LSM to be active, and the kill test needs Linux 6.5. `TestDNSFeedOnKernelMaps`
+runs the DNS feed against the real maps: a connection before the answer goes
+direct, the next one reaches the gateway, and once the answer's expiry has
+passed a new one goes direct again.

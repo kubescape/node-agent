@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
@@ -32,6 +33,8 @@ type ManagerOptions struct {
 	LookupSocket string
 	// StaticAI is written to every binding's AI set.
 	StaticAI []netip.Addr
+	// DNS turns on the DNS feed (nil: off).
+	DNS *DNSOptions
 
 	// Pods returns the pods of the node that a policy with an http section
 	// selects. An error keeps the bindings as they are.
@@ -54,6 +57,17 @@ type ManagerOptions struct {
 	Now func() time.Time
 }
 
+// DNSOptions configure the DNS feed of a Manager.
+type DNSOptions struct {
+	// Answers is where the DNS tracer delivers answers.
+	Answers *dnscache.Hook
+	// SightingsSocket is the node controller's socket ("" sends no sightings).
+	SightingsSocket string
+	// Cache is the node's name cache (nil: a new one).
+	Cache                          *dnscache.Cache
+	MinTTL, FixedTTL, ResolveEvery time.Duration
+}
+
 // Manager runs the redirect for one node: it loads the programs, keeps the
 // bindings equal to the binding decisions, runs the health gate and serves
 // the lookup socket.
@@ -62,6 +76,7 @@ type Manager struct {
 	redirect *Redirect
 	rec      *Reconciler
 	gate     *HealthGate
+	feed     *Feed
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -116,6 +131,14 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	m.gate = NewHealthGate(opts.Gate, redirect, NetNSKiller{Redirect: redirect}, m.rec.States, opts.Now)
 	m.gate.SetRowLock(m.rec.Rows)
 	m.rec.InitialGate = m.gate.InitialGate
+	if d := opts.DNS; d != nil {
+		fo := FeedOptions{Maps: redirect, Cache: d.Cache, MinTTL: d.MinTTL, FixedTTL: d.FixedTTL, ResolveEvery: d.ResolveEvery, Report: m.report}
+		if d.SightingsSocket != "" {
+			fo.Post = NewSightingsClient(d.SightingsSocket)
+		}
+		m.feed = NewFeed(fo)
+		m.rec.Prime = m.feed.Prime
+	}
 	// A change of the gate can change who is bindable (the root the gateway
 	// reports) and every policy's status.
 	m.gate.OnChange = func() {
@@ -133,6 +156,16 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 				m.report(fmt.Errorf("httpgateway: lookup socket: %w", err))
 			}
 		}()
+	}
+	if m.feed != nil {
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			m.feed.Run(runCtx)
+		}()
+		if opts.DNS.Answers != nil {
+			opts.DNS.Answers.Set(m.feed.Answer)
+		}
 	}
 	m.wg.Add(2)
 	go func() {
@@ -202,9 +235,16 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	if err != nil {
 		return errors.Join(append(errs, fmt.Errorf("httpgateway: pods (the bindings stay): %w", err))...)
 	}
+	if m.feed != nil {
+		// Bounded: a slow resolver delays a new pod's binding by two seconds at most.
+		errs = append(errs, m.feed.ResolveNew(ctx, pods))
+	}
 	before := m.rec.States()
 	states, err := m.rec.Apply(pods, m.gate.Status().RootFingerprint, rotation, m.opts.Now())
 	errs = append(errs, err)
+	if states != nil && m.feed != nil {
+		m.feed.SetBindings(states)
+	}
 	if states != nil {
 		bypass := m.gate.Status().PreAttachBypass
 		errs = append(errs, m.gate.Bound(ctx, states))
@@ -251,6 +291,9 @@ func (m *Manager) GateStatus() GateStatus { return m.gate.Status() }
 // Close stops the loops and releases the handles. The redirect keeps running
 // from its pins, with the bindings and gate values as they are.
 func (m *Manager) Close() {
+	if m.feed != nil && m.opts.DNS.Answers != nil {
+		m.opts.DNS.Answers.Set(nil)
+	}
 	m.cancel()
 	m.wg.Wait()
 	m.redirect.Close()

@@ -11,6 +11,7 @@ import (
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -43,7 +44,8 @@ func stubPolicies(t *testing.T, policies ...sandboxpolicy.HTTPPolicyForTest) []s
 
 func TestGatewayPods(t *testing.T) {
 	policies := stubPolicies(t,
-		sandboxpolicy.HTTPPolicyForTest{UID: "p-app", Namespace: "ns", Generation: 3, PodLabels: map[string]string{"app": "agent"}, Containers: []string{"main"}},
+		sandboxpolicy.HTTPPolicyForTest{UID: "p-app", Namespace: "ns", Generation: 3, PodLabels: map[string]string{"app": "agent"}, Containers: []string{"main"},
+			Decrypt: &api.HTTPDecrypt{ExactHosts: []string{"api.anthropic.com"}, HostPatterns: []string{"*.openai.azure.com"}, Passthrough: []string{"pinned.openai.azure.com"}}},
 		sandboxpolicy.HTTPPolicyForTest{UID: "p-deny", Namespace: "ns", Generation: 1, PodLabels: map[string]string{"tier": "strict"}, Containers: []string{"*"}, Deny: true},
 		sandboxpolicy.HTTPPolicyForTest{UID: "p-off", Namespace: "ns", Generation: 9, PodLabels: map[string]string{"app": "agent"}, Containers: []string{"*"}, Off: true},
 		sandboxpolicy.HTTPPolicyForTest{UID: "p-init-only", Namespace: "ns", Generation: 1, PodLabels: map[string]string{"app": "batch"}, Containers: []string{"init"}},
@@ -82,11 +84,11 @@ func TestGatewayPods(t *testing.T) {
 	}
 	want := []httpgateway.Pod{
 		{UID: "uid-agent", Namespace: "ns", Name: "agent", ControllerKind: "Deployment", ControllerName: "app", Prepared: "aa11,bb22",
-			Policies:  []httpgateway.Policy{{Ref: ref("p-app", 3)}, {Ref: ref("p-cluster", 2)}, {Ref: ref("p-deny", 1), Deny: true}, {Ref: ref("p-off", 9), Off: true}},
+			Policies:  []httpgateway.Policy{{Ref: ref("p-app", 3), ExactHosts: []string{"api.anthropic.com"}, HostPatterns: []string{"*.openai.azure.com"}, Passthrough: []string{"pinned.openai.azure.com"}}, {Ref: ref("p-cluster", 2)}, {Ref: ref("p-deny", 1), Deny: true}, {Ref: ref("p-off", 9), Off: true}},
 			PodCgroup: 10, Containers: map[string]uint64{"main": 11, "side": 12}, NetNS: "/host/proc/2001/ns/net"},
 		{UID: "uid-batch", Namespace: "ns", Name: "batch", Policies: []httpgateway.Policy{{Ref: ref("p-init-only", 1)}}, Containers: map[string]uint64{}},
 		{UID: "uid-hostnet", Namespace: "ns", Name: "hostnet", ControllerKind: "DaemonSet", ControllerName: "ds",
-			Policies:   []httpgateway.Policy{{Ref: ref("p-app", 3)}, {Ref: ref("p-cluster", 2)}, {Ref: ref("p-off", 9), Off: true}},
+			Policies:   []httpgateway.Policy{{Ref: ref("p-app", 3), ExactHosts: []string{"api.anthropic.com"}, HostPatterns: []string{"*.openai.azure.com"}, Passthrough: []string{"pinned.openai.azure.com"}}, {Ref: ref("p-cluster", 2)}, {Ref: ref("p-off", 9), Off: true}},
 			Containers: map[string]uint64{"main": 21}, HostNetwork: true},
 	}
 	if !reflect.DeepEqual(got, want) {

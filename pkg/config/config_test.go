@@ -50,6 +50,7 @@ func TestLoadConfig(t *testing.T) {
 					ListenPort: 18443, HealthPort: 18444, LookupSocket: "/run/kubescape-sandbox/lookup.sock",
 					StaticAIAddresses: []string{}, ExemptCIDRs: []string{},
 					ProbeInterval: 500 * time.Millisecond, ProbeTimeout: 400 * time.Millisecond, HealthyFor: 10 * time.Second, CertificateMargin: 5 * time.Minute,
+					SightingsSocket: "/run/kubescape-sandbox/gateway.sock", DNSMinTTL: 30 * time.Second, DNSFixedTTL: 5 * time.Minute, DNSResolveInterval: time.Minute,
 				},
 				HostSBOMRescanInterval:         24 * time.Hour,
 				HostSbomOffloadEnabled:         true,
