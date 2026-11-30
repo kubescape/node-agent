@@ -4,6 +4,7 @@
 package dnscache
 
 import (
+	"errors"
 	"net/netip"
 	"slices"
 	"testing"
@@ -29,46 +30,70 @@ func newTestCache(opts Options) (*Cache, *fakeClock) {
 	return c, clock
 }
 
+const podA, podB uint64 = 11, 22
+
 func TestCacheStoresOnlyWantedNames(t *testing.T) {
 	t.Parallel()
 	c, _ := newTestCache(Options{})
-	if c.Add("pypi.org", addrs("1.1.1.1"), 5000) {
+	if _, changed, _ := c.Add(podA, "pypi.org", addrs("1.1.1.1"), 5000); changed {
 		t.Error("a name nobody asked for reported a change")
 	}
-	if got := c.Names(); len(got) != 0 {
+	if got := c.Names(podA); len(got) != 0 {
 		t.Errorf("names %v, want none", got)
 	}
-	if !c.Add("API.anthropic.com.", addrs("1.1.1.1", "::ffff:2.2.2.2"), 5000) {
-		t.Error("a first answer reported no change")
+	held, changed, err := c.Add(podA, "API.anthropic.com.", addrs("1.1.1.1", "::ffff:2.2.2.2"), 5000)
+	if !changed || err != nil || len(held) != 2 {
+		t.Errorf("first answer: held %v changed %v err %v", held, changed, err)
 	}
-	if got, want := c.Addrs("api.anthropic.com"), addrs("1.1.1.1", "2.2.2.2"); !slices.Equal(got, want) {
+	if got, want := c.Addrs(podA, "api.anthropic.com"), addrs("1.1.1.1", "2.2.2.2"); !slices.Equal(got, want) {
 		t.Errorf("addrs %v, want %v (v4-mapped stored unmapped)", got, want)
+	}
+}
+
+func TestCacheScopesAreSeparate(t *testing.T) {
+	t.Parallel()
+	c, _ := newTestCache(Options{})
+	_, _, _ = c.Add(podA, "api.anthropic.com", addrs("6.6.6.6"), 5000)
+	_, _, _ = c.Add(NodeScope, "api.anthropic.com", addrs("1.1.1.1"), 5000)
+	if got := c.Addrs(podB, "api.anthropic.com"); len(got) != 0 {
+		t.Errorf("pod B's scope holds %v, want nothing from pod A's answer", got)
+	}
+	if got, want := c.Resolve(podB, "api.anthropic.com"), addrs("1.1.1.1"); !slices.Equal(got, want) {
+		t.Errorf("Resolve in pod B's scope = %v, want only the node's %v", got, want)
+	}
+	if got, want := c.Resolve(podA, "api.anthropic.com"), addrs("1.1.1.1", "6.6.6.6"); !slices.Equal(got, want) {
+		t.Errorf("Resolve in pod A's scope = %v, want its own and the node's %v", got, want)
+	}
+	c.DropScope(podA)
+	if got := c.Scopes(); !slices.Equal(got, []uint64{NodeScope}) {
+		t.Errorf("scopes after DropScope %v", got)
 	}
 }
 
 func TestCacheChangeOnlyOnNewAddress(t *testing.T) {
 	t.Parallel()
 	c, clock := newTestCache(Options{})
-	var notified []string
-	c.Subscribe(func(name string) { notified = append(notified, name) })
-	c.Add("api.anthropic.com", addrs("1.1.1.1"), 5000)
-	if c.Add("api.anthropic.com", addrs("1.1.1.1"), 6000) {
+	var notified []Key
+	c.Subscribe(func(k Key) { notified = append(notified, k) })
+	_, _, _ = c.Add(podA, "api.anthropic.com", addrs("1.1.1.1"), 5000)
+	if _, changed, _ := c.Add(podA, "api.anthropic.com", addrs("1.1.1.1"), 6000); changed {
 		t.Error("the same address again reported a change")
 	}
-	if got := c.Entries("api.anthropic.com")[netip.MustParseAddr("1.1.1.1")]; got != 6000 {
+	if got := c.Entries(podA, "api.anthropic.com")[netip.MustParseAddr("1.1.1.1")]; got != 6000 {
 		t.Errorf("expiry %d, want the later 6000", got)
 	}
-	if c.Add("api.anthropic.com", addrs("1.1.1.1"), 2000); c.Entries("api.anthropic.com")[netip.MustParseAddr("1.1.1.1")] != 6000 {
+	if _, _, _ = c.Add(podA, "api.anthropic.com", addrs("1.1.1.1"), 2000); c.Entries(podA, "api.anthropic.com")[netip.MustParseAddr("1.1.1.1")] != 6000 {
 		t.Error("an earlier expiry replaced a later one")
 	}
-	if !c.Add("api.anthropic.com", addrs("1.1.1.1", "3.3.3.3"), 6000) {
+	if _, changed, _ := c.Add(podA, "api.anthropic.com", addrs("1.1.1.1", "3.3.3.3"), 6000); !changed {
 		t.Error("a new address reported no change")
 	}
 	clock.now = 7000
-	if !c.Add("api.anthropic.com", addrs("1.1.1.1"), 9000) {
+	if _, changed, _ := c.Add(podA, "api.anthropic.com", addrs("1.1.1.1"), 9000); !changed {
 		t.Error("an address answered again after it expired reported no change")
 	}
-	if want := []string{"api.anthropic.com", "api.anthropic.com", "api.anthropic.com"}; !slices.Equal(notified, want) {
+	k := Key{podA, "api.anthropic.com"}
+	if want := []Key{k, k, k}; !slices.Equal(notified, want) {
 		t.Errorf("notified %v, want %v", notified, want)
 	}
 }
@@ -76,59 +101,67 @@ func TestCacheChangeOnlyOnNewAddress(t *testing.T) {
 func TestCacheExpire(t *testing.T) {
 	t.Parallel()
 	c, clock := newTestCache(Options{})
-	c.Add("api.anthropic.com", addrs("1.1.1.1"), 5000)
-	c.Add("api.anthropic.com", addrs("2.2.2.2"), 9000)
-	c.Add("a.openai.azure.com", addrs("3.3.3.3"), 5000)
+	_, _, _ = c.Add(podA, "api.anthropic.com", addrs("1.1.1.1"), 5000)
+	_, _, _ = c.Add(podA, "api.anthropic.com", addrs("2.2.2.2"), 9000)
+	_, _, _ = c.Add(podA, "a.openai.azure.com", addrs("3.3.3.3"), 5000)
 	clock.now = 5000
-	if got := c.Addrs("api.anthropic.com"); !slices.Equal(got, addrs("2.2.2.2")) {
+	if got := c.Addrs(podA, "api.anthropic.com"); !slices.Equal(got, addrs("2.2.2.2")) {
 		t.Errorf("before the sweep, live addrs %v, want only 2.2.2.2", got)
 	}
-	gone := c.Expire()
-	if !slices.Equal(gone, []string{"a.openai.azure.com"}) {
+	if gone := c.Expire(); !slices.Equal(gone, []Key{{podA, "a.openai.azure.com"}}) {
 		t.Errorf("gone %v", gone)
 	}
-	if got := c.Names(); !slices.Equal(got, []string{"api.anthropic.com"}) {
+	if got := c.Names(podA); !slices.Equal(got, []string{"api.anthropic.com"}) {
 		t.Errorf("names %v", got)
 	}
 }
 
-func TestCacheResolve(t *testing.T) {
+func TestCacheResolveGlob(t *testing.T) {
 	t.Parallel()
 	c, _ := newTestCache(Options{})
-	c.Add("a.openai.azure.com", addrs("3.3.3.3"), 5000)
-	c.Add("b.openai.azure.com", addrs("4.4.4.4", "3.3.3.3"), 5000)
-	c.Add("api.anthropic.com", addrs("1.1.1.1"), 5000)
-	if got, want := c.Resolve("*.openai.azure.com"), addrs("3.3.3.3", "4.4.4.4"); !slices.Equal(got, want) {
+	_, _, _ = c.Add(podA, "a.openai.azure.com", addrs("3.3.3.3"), 5000)
+	_, _, _ = c.Add(podA, "b.openai.azure.com", addrs("4.4.4.4", "3.3.3.3"), 5000)
+	if got, want := c.Resolve(podA, "*.openai.azure.com"), addrs("3.3.3.3", "4.4.4.4"); !slices.Equal(got, want) {
 		t.Errorf("Resolve(glob) = %v, want %v", got, want)
-	}
-	if got, want := c.Resolve("api.anthropic.com"), addrs("1.1.1.1"); !slices.Equal(got, want) {
-		t.Errorf("Resolve(exact) = %v, want %v", got, want)
 	}
 }
 
-func TestCacheCapsAndInterest(t *testing.T) {
+func TestCacheCapsReportDrops(t *testing.T) {
 	t.Parallel()
-	c, _ := newTestCache(Options{MaxNames: 2, MaxAddrs: 2})
-	c.Add("a.openai.azure.com", addrs("1.1.1.1", "2.2.2.2", "3.3.3.3"), 5000)
-	if got := len(c.Addrs("a.openai.azure.com")); got != 2 {
-		t.Errorf("%d addresses held, want the cap 2", got)
+	c, _ := newTestCache(Options{MaxNames: 3, MaxNamesPerScope: 2, MaxAddrs: 2})
+	held, _, err := c.Add(podA, "a.openai.azure.com", addrs("1.1.1.1", "2.2.2.2", "3.3.3.3"), 5000)
+	if len(held) != 2 || !errors.Is(err, ErrAddrsFull) {
+		t.Errorf("held %v err %v, want 2 held and ErrAddrsFull", held, err)
 	}
-	c.Add("b.openai.azure.com", addrs("1.1.1.1"), 5000)
-	if c.Add("c.openai.azure.com", addrs("1.1.1.1"), 5000) || len(c.Names()) != 2 {
-		t.Errorf("names %v, want the cap 2", c.Names())
+	_, _, _ = c.Add(podA, "b.openai.azure.com", addrs("1.1.1.1"), 5000)
+	if _, _, err := c.Add(podA, "c.openai.azure.com", addrs("1.1.1.1"), 5000); !errors.Is(err, ErrScopeFull) {
+		t.Errorf("err %v, want ErrScopeFull past the per-scope cap", err)
 	}
-	var notified []string
-	c.Subscribe(func(name string) { notified = append(notified, name) })
+	if _, _, err := c.Add(NodeScope, "api.anthropic.com", addrs("1.1.1.1"), 5000); err != nil {
+		t.Errorf("node scope: %v; a namespace's cap must not apply", err)
+	}
+	if _, _, err := c.Add(podB, "d.openai.azure.com", addrs("1.1.1.1"), 5000); !errors.Is(err, ErrNodeFull) {
+		t.Errorf("err %v, want ErrNodeFull past the node cap", err)
+	}
+}
+
+func TestCacheInterest(t *testing.T) {
+	t.Parallel()
+	c, _ := newTestCache(Options{})
+	_, _, _ = c.Add(podA, "a.openai.azure.com", addrs("1.1.1.1"), 5000)
+	_, _, _ = c.Add(podA, "b.openai.azure.com", addrs("1.1.1.1"), 5000)
+	var notified []Key
+	c.Subscribe(func(k Key) { notified = append(notified, k) })
 	c.SetInterest("http", []string{"b.openai.azure.com"})
-	if !slices.Equal(notified, []string{"a.openai.azure.com"}) {
+	if !slices.Equal(notified, []Key{{podA, "a.openai.azure.com"}}) {
 		t.Errorf("notified %v, want the dropped name", notified)
 	}
-	if got := c.Names(); !slices.Equal(got, []string{"b.openai.azure.com"}) {
+	if got := c.Names(podA); !slices.Equal(got, []string{"b.openai.azure.com"}) {
 		t.Errorf("after the interest narrowed: %v", got)
 	}
 	c.SetInterest("http", nil)
-	if c.Wanted("b.openai.azure.com") || len(c.Names()) != 0 {
-		t.Error("an owner with no globs still holds names")
+	if c.Wanted("b.openai.azure.com") || len(c.Names(podA)) != 0 || c.total != 0 {
+		t.Errorf("an owner with no globs still holds names (total %d)", c.total)
 	}
 }
 

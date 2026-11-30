@@ -1,10 +1,13 @@
 // Copyright 2026 The Kubescape Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package dnscache maps the names sandbox policies care about to the addresses DNS answers on the node gave.
+// Package dnscache maps the names sandbox policies care about to the addresses DNS answers gave, per network namespace.
 package dnscache
 
 import (
+	"cmp"
+	"errors"
+	"fmt"
 	"maps"
 	"net/netip"
 	"slices"
@@ -17,36 +20,63 @@ type Answer struct {
 	// Name is the question name.
 	Name  string
 	Addrs []netip.Addr
-	// TTL is the lowest TTL of the A and AAAA records; HasTTL is false when
-	// the tracer could not read it.
+	// TTL is the lowest TTL of the A and AAAA records; HasTTL is false when it could not be read.
 	TTL    time.Duration
 	HasTTL bool
+	// NetNS is the network namespace the packet was seen in (0: unknown).
+	NetNS uint64
+	// Inbound: the packet was received in NetNS, not sent from it.
+	Inbound bool
+	// Matched: the gadget paired it with a query the same thread sent (its latency is set).
+	Matched bool
+	// Server is the address the response came from.
+	Server netip.Addr
 }
+
+// NodeScope holds names the node resolved itself; every scope's lookups see them.
+const NodeScope uint64 = 0
 
 // Default caps.
 const (
-	DefaultMaxNames = 4096
-	DefaultMaxAddrs = 32
+	DefaultMaxNames         = 4096
+	DefaultMaxNamesPerScope = 64
+	DefaultMaxAddrs         = 16
+)
+
+// Why Add dropped addresses.
+var (
+	ErrNodeFull  = errors.New("the name cache is full")
+	ErrScopeFull = errors.New("the namespace's share of the name cache is full")
+	ErrAddrsFull = errors.New("the name holds the most addresses it may")
 )
 
 // Options configure a Cache.
 type Options struct {
-	// MaxNames caps the names held (0: DefaultMaxNames); a new name past it is dropped.
+	// MaxNames caps the names held in all scopes (0: DefaultMaxNames).
 	MaxNames int
-	// MaxAddrs caps the addresses held per name (0: DefaultMaxAddrs).
+	// MaxNamesPerScope caps one namespace scope's names (0: DefaultMaxNamesPerScope); NodeScope has only MaxNames.
+	MaxNamesPerScope int
+	// MaxAddrs caps the addresses held per name and scope (0: DefaultMaxAddrs).
 	MaxAddrs int
 	// Now returns the time on the clock of the expiries (nil: MonoNow).
 	Now func() uint64
 }
 
-// Cache maps wanted names to addresses, each expiring on the kernel's monotonic clock (ns).
+// Key names one cache entry.
+type Key struct {
+	Scope uint64
+	Name  string
+}
+
+// Cache maps wanted names to addresses per scope, each expiring on the kernel's monotonic clock (ns).
 type Cache struct {
 	opts Options
 
 	mu       sync.Mutex
 	interest map[string][]string
-	names    map[string]map[netip.Addr]uint64
-	subs     []func(name string)
+	scopes   map[uint64]map[string]map[netip.Addr]uint64
+	total    int
+	subs     []func(Key)
 }
 
 // New returns an empty cache.
@@ -54,13 +84,16 @@ func New(opts Options) *Cache {
 	if opts.MaxNames <= 0 {
 		opts.MaxNames = DefaultMaxNames
 	}
+	if opts.MaxNamesPerScope <= 0 {
+		opts.MaxNamesPerScope = DefaultMaxNamesPerScope
+	}
 	if opts.MaxAddrs <= 0 {
 		opts.MaxAddrs = DefaultMaxAddrs
 	}
 	if opts.Now == nil {
 		opts.Now = MonoNow
 	}
-	return &Cache{opts: opts, interest: map[string][]string{}, names: map[string]map[netip.Addr]uint64{}}
+	return &Cache{opts: opts, interest: map[string][]string{}, scopes: map[uint64]map[string]map[netip.Addr]uint64{}}
 }
 
 // Now returns the current time on the cache's clock.
@@ -76,27 +109,26 @@ func (c *Cache) SetInterest(owner string, globs []string) {
 	}
 	slices.Sort(norm)
 	norm = slices.Compact(norm)
-	var dropped []string
+	var dropped []Key
 	c.mu.Lock()
 	if len(norm) == 0 {
 		delete(c.interest, owner)
 	} else {
 		c.interest[owner] = norm
 	}
-	for name := range c.names {
-		if !c.wantedLocked(name) {
-			delete(c.names, name)
-			dropped = append(dropped, name)
+	for scope, names := range c.scopes {
+		for name := range names {
+			if !c.wantedLocked(name) {
+				dropped = append(dropped, Key{scope, name})
+			}
 		}
+	}
+	for _, k := range dropped {
+		c.deleteLocked(k.Scope, k.Name)
 	}
 	subs := slices.Clone(c.subs)
 	c.mu.Unlock()
-	slices.Sort(dropped)
-	for _, name := range dropped {
-		for _, fn := range subs {
-			fn(name)
-		}
-	}
+	notify(subs, dropped)
 }
 
 // Wanted reports whether some owner's glob matches name.
@@ -117,27 +149,51 @@ func (c *Cache) wantedLocked(name string) bool {
 	return false
 }
 
-// Add records addresses for a wanted name; changed means an address became live.
-func (c *Cache) Add(name string, addrs []netip.Addr, expiry uint64) (changed bool) {
+func (c *Cache) deleteLocked(scope uint64, name string) {
+	names := c.scopes[scope]
+	if _, ok := names[name]; !ok {
+		return
+	}
+	delete(names, name)
+	c.total--
+	if len(names) == 0 {
+		delete(c.scopes, scope)
+	}
+}
+
+// Add records addresses for a wanted name in one scope. It returns the
+// addresses now held, whether one became live, and why any were dropped.
+func (c *Cache) Add(scope uint64, name string, addrs []netip.Addr, expiry uint64) (held []netip.Addr, changed bool, err error) {
 	name = Normalize(name)
 	now := c.opts.Now()
 	if name == "" || len(addrs) == 0 || expiry <= now {
-		return false
+		return nil, false, nil
 	}
 	c.mu.Lock()
 	if !c.wantedLocked(name) {
 		c.mu.Unlock()
-		return false
+		return nil, false, nil
 	}
-	entry, ok := c.names[name]
+	names := c.scopes[scope]
+	entry, ok := names[name]
 	if !ok {
-		if len(c.names) >= c.opts.MaxNames {
+		switch {
+		case c.total >= c.opts.MaxNames:
 			c.mu.Unlock()
-			return false
+			return nil, false, fmt.Errorf("%s: %w", name, ErrNodeFull)
+		case scope != NodeScope && len(names) >= c.opts.MaxNamesPerScope:
+			c.mu.Unlock()
+			return nil, false, fmt.Errorf("%s: %w", name, ErrScopeFull)
+		}
+		if names == nil {
+			names = map[string]map[netip.Addr]uint64{}
+			c.scopes[scope] = names
 		}
 		entry = map[netip.Addr]uint64{}
-		c.names[name] = entry
+		names[name] = entry
+		c.total++
 	}
+	dropped := 0
 	for _, a := range addrs {
 		if !a.IsValid() {
 			continue
@@ -145,6 +201,7 @@ func (c *Cache) Add(name string, addrs []netip.Addr, expiry uint64) (changed boo
 		a = a.Unmap()
 		old, had := entry[a]
 		if !had && len(entry) >= c.opts.MaxAddrs {
+			dropped++
 			continue
 		}
 		if !had || old <= now {
@@ -153,28 +210,30 @@ func (c *Cache) Add(name string, addrs []netip.Addr, expiry uint64) (changed boo
 		if expiry > old {
 			entry[a] = expiry
 		}
+		held = append(held, a)
 	}
 	if len(entry) == 0 {
-		delete(c.names, name)
+		c.deleteLocked(scope, name)
 	}
 	subs := slices.Clone(c.subs)
 	c.mu.Unlock()
 	if changed {
-		for _, fn := range subs {
-			fn(name)
-		}
+		notify(subs, []Key{{scope, name}})
 	}
-	return changed
+	if dropped > 0 {
+		err = fmt.Errorf("%s: %d address(es): %w", name, dropped, ErrAddrsFull)
+	}
+	return held, changed, err
 }
 
-// Entries returns the live addresses of name with their expiries.
-func (c *Cache) Entries(name string) map[netip.Addr]uint64 {
+// Entries returns the live addresses of name in one scope, with their expiries.
+func (c *Cache) Entries(scope uint64, name string) map[netip.Addr]uint64 {
 	name = Normalize(name)
 	now := c.opts.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := map[netip.Addr]uint64{}
-	for a, exp := range c.names[name] {
+	for a, exp := range c.scopes[scope][name] {
 		if exp > now {
 			out[a] = exp
 		}
@@ -182,25 +241,27 @@ func (c *Cache) Entries(name string) map[netip.Addr]uint64 {
 	return out
 }
 
-// Addrs returns the live addresses of name, sorted.
-func (c *Cache) Addrs(name string) []netip.Addr {
-	out := slices.Collect(maps.Keys(c.Entries(name)))
+// Addrs returns the live addresses of name in one scope, sorted.
+func (c *Cache) Addrs(scope uint64, name string) []netip.Addr {
+	out := slices.Collect(maps.Keys(c.Entries(scope, name)))
 	slices.SortFunc(out, func(a, b netip.Addr) int { return a.Compare(b) })
 	return out
 }
 
-// Resolve returns the live addresses of every name that glob matches, sorted.
-func (c *Cache) Resolve(glob string) []netip.Addr {
+// Resolve returns the live addresses of every name glob matches in scope or NodeScope, sorted.
+func (c *Cache) Resolve(scope uint64, glob string) []netip.Addr {
 	now := c.opts.Now()
 	set := map[netip.Addr]bool{}
 	c.mu.Lock()
-	for name, entry := range c.names {
-		if !Match(glob, name) {
-			continue
-		}
-		for a, exp := range entry {
-			if exp > now {
-				set[a] = true
+	for _, s := range []uint64{scope, NodeScope} {
+		for name, entry := range c.scopes[s] {
+			if !Match(glob, name) {
+				continue
+			}
+			for a, exp := range entry {
+				if exp > now {
+					set[a] = true
+				}
 			}
 		}
 	}
@@ -210,47 +271,83 @@ func (c *Cache) Resolve(glob string) []netip.Addr {
 	return out
 }
 
-// Names returns the names held, sorted.
-func (c *Cache) Names() []string {
+// Names returns the names one scope holds, sorted.
+func (c *Cache) Names(scope uint64) []string {
 	c.mu.Lock()
-	out := slices.Collect(maps.Keys(c.names))
+	out := slices.Collect(maps.Keys(c.scopes[scope]))
 	c.mu.Unlock()
 	slices.Sort(out)
 	return out
 }
 
-// Expire drops expired addresses and returns the names left with none, which are dropped too.
-func (c *Cache) Expire() (gone []string) {
-	now := c.opts.Now()
-	var touched []string
+// Scopes returns the scopes that hold names, sorted.
+func (c *Cache) Scopes() []uint64 {
 	c.mu.Lock()
-	for name, entry := range c.names {
-		n := len(entry)
-		maps.DeleteFunc(entry, func(_ netip.Addr, exp uint64) bool { return exp <= now })
-		if len(entry) == n {
-			continue
-		}
-		touched = append(touched, name)
-		if len(entry) == 0 {
-			delete(c.names, name)
-			gone = append(gone, name)
-		}
+	defer c.mu.Unlock()
+	return slices.Sorted(maps.Keys(c.scopes))
+}
+
+// DropScope removes every name of a scope, for a namespace that is gone.
+func (c *Cache) DropScope(scope uint64) {
+	var dropped []Key
+	c.mu.Lock()
+	for name := range c.scopes[scope] {
+		dropped = append(dropped, Key{scope, name})
+	}
+	for _, k := range dropped {
+		c.deleteLocked(k.Scope, k.Name)
 	}
 	subs := slices.Clone(c.subs)
 	c.mu.Unlock()
-	slices.Sort(touched)
-	slices.Sort(gone)
-	for _, name := range touched {
-		for _, fn := range subs {
-			fn(name)
+	notify(subs, dropped)
+}
+
+// Expire drops expired addresses and returns the entries left with none, which are dropped too.
+func (c *Cache) Expire() (gone []Key) {
+	now := c.opts.Now()
+	var touched []Key
+	c.mu.Lock()
+	for scope, names := range c.scopes {
+		for name, entry := range names {
+			n := len(entry)
+			maps.DeleteFunc(entry, func(_ netip.Addr, exp uint64) bool { return exp <= now })
+			if len(entry) == n {
+				continue
+			}
+			touched = append(touched, Key{scope, name})
+			if len(entry) == 0 {
+				gone = append(gone, Key{scope, name})
+			}
 		}
 	}
+	for _, k := range gone {
+		c.deleteLocked(k.Scope, k.Name)
+	}
+	subs := slices.Clone(c.subs)
+	c.mu.Unlock()
+	notify(subs, touched)
+	sortKeys(gone)
 	return gone
 }
 
-// Subscribe calls fn, outside the lock, with each name whose live addresses changed.
-func (c *Cache) Subscribe(fn func(name string)) {
+// Subscribe calls fn, outside the lock, with each entry whose live addresses changed.
+func (c *Cache) Subscribe(fn func(Key)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.subs = append(c.subs, fn)
+}
+
+func notify(subs []func(Key), keys []Key) {
+	sortKeys(keys)
+	for _, k := range keys {
+		for _, fn := range subs {
+			fn(k)
+		}
+	}
+}
+
+func sortKeys(keys []Key) {
+	slices.SortFunc(keys, func(a, b Key) int {
+		return cmp.Or(cmp.Compare(a.Scope, b.Scope), cmp.Compare(a.Name, b.Name))
+	})
 }

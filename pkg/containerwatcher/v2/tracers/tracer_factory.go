@@ -246,15 +246,7 @@ func (tf *TracerFactory) CreateAllTracers(manager containerwatcher.TracerRegistr
 	manager.RegisterTracer(networkTracer)
 
 	// Create DNS tracer
-	dnsTracerOpts := []DNSTracerOption{}
-	// Forwarded queries only ever reach the rule manager, so without runtime
-	// detection there is nobody to consume them.
-	if tf.cfg.EnableRuntimeDetection {
-		dnsTracerOpts = append(dnsTracerOpts, WithDNSRuleForwarding(tf.cfg.DNSRuleForwarding))
-	}
-	if gatewayNeedsDNS(tf.cfg) {
-		dnsTracerOpts = append(dnsTracerOpts, WithDNSAnswerHook(tf.DNSAnswers, tf.cfg.EnableNetworkTracing || tf.cfg.EnableRuntimeDetection))
-	}
+	dnsTracerOpts := dnsTracerOptions(tf.cfg, tf.DNSAnswers)
 	dnsTracer := NewDNSTracer(
 		tf.kubeManager,
 		tf.runtime,
@@ -346,4 +338,18 @@ func (tf *TracerFactory) createEventCallback(eventType utils.EventType) containe
 	return func(event utils.K8sEvent, containerID string, processID uint32) {
 		tf.orderedEventQueue.AddEventDirect(eventType, event, containerID, processID)
 	}
+}
+
+// dnsTracerOptions returns the DNS tracer's options for cfg.
+func dnsTracerOptions(cfg config.Config, answers *dnscache.Hook) []DNSTracerOption {
+	var opts []DNSTracerOption
+	// Forwarded queries only ever reach the rule manager, so without runtime
+	// detection there is nobody to consume them.
+	if cfg.EnableRuntimeDetection {
+		opts = append(opts, WithDNSRuleForwarding(cfg.DNSRuleForwarding))
+	}
+	if gatewayNeedsDNS(cfg) {
+		opts = append(opts, WithDNSAnswerHook(answers, cfg.EnableNetworkTracing || cfg.EnableRuntimeDetection))
+	}
+	return opts
 }
