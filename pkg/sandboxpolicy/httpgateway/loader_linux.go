@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -51,6 +52,8 @@ type Redirect struct {
 	proxyMu            sync.Mutex
 	proxyLinks         map[uint64][]link.Link
 	pinDir, cgroupRoot string
+	// limitFailed: the last ReplaceProxyLimit did not write everything.
+	limitFailed atomic.Bool
 	// Adopted reports whether Load found the links of an earlier process and
 	// kept them attached.
 	Adopted bool

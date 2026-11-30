@@ -288,7 +288,10 @@ redirected into a gateway whose limit has that hole. Each `proxy_deny` entry
 records which range it came from; while detection of a range has not read a
 good value in this process (it fails, or returns something that does not
 parse), that range's entries from an earlier run stay, override or not, so a
-restart cannot shrink the set.
+restart cannot shrink the set. When a deny write fails (the map holds 1,024
+entries), no deny entry is removed in that pass and the gate counts the
+gateway as down until a later write succeeds; stale allow entries are still
+removed.
 
 On EKS with the VPC CNI, set `sandboxPolicyGatewayExemptCIDRs` to the VPC
 range (for example `10.0.0.0/16`), which holds the pods and nodes, plus the

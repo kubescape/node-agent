@@ -104,33 +104,46 @@ func (r *Redirect) ReplaceProxyLimit(spec ProxySpec) error {
 	kept := func(v uint8) bool {
 		return (DenyKind(v) == DenyPods && spec.KeepPods) || (DenyKind(v) == DenyServices && spec.KeepServices)
 	}
-	return errors.Join(
-		replaceKeys(r.coll.Maps["proxy_deny"], deny, kept),
-		replaceKeys(r.coll.Maps["proxy_allow"], allow, func(uint8) bool { return false }),
+	err := errors.Join(
+		replaceKeys(r.coll.Maps["proxy_deny"], deny, kept, true),
+		replaceKeys(r.coll.Maps["proxy_allow"], allow, func(uint8) bool { return false }, false),
 	)
+	r.limitFailed.Store(err != nil)
+	return err
 }
 
-// replaceKeys writes want and removes every other entry whose value kept refuses.
-func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, kept func(uint8) bool) error {
+// LimitFailed reports whether the last ReplaceProxyLimit left the limit not as asked.
+func (r *Redirect) LimitFailed() bool { return r.limitFailed.Load() }
+
+// replaceKeys writes want and removes every other entry kept refuses; holdOnFailure keeps them all after a failed write.
+func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, kept func(uint8) bool, holdOnFailure bool) error {
 	var errs []error
-	for k, v := range want {
-		if err := m.Put(k, v); err != nil {
-			errs = append(errs, fmt.Errorf("httpgateway: write %s: %w", m.String(), err))
-		}
-	}
-	var stale []K
+	have := map[K]uint8{}
 	var k K
 	var v uint8
 	it := m.Iterate()
 	for it.Next(&k, &v) {
-		if _, ok := want[k]; !ok && !kept(v) {
-			stale = append(stale, k)
-		}
+		have[k] = v
 	}
 	if err := it.Err(); err != nil {
-		errs = append(errs, fmt.Errorf("httpgateway: read %s: %w", m.String(), err))
+		return fmt.Errorf("httpgateway: read %s: %w", m.String(), err)
 	}
-	for _, k := range stale {
+	for k, v := range want {
+		// Unchanged entries are not rewritten: a full LPM trie refuses even an update in place.
+		if old, ok := have[k]; ok && old == v {
+			continue
+		}
+		if err := m.Put(k, v); err != nil {
+			errs = append(errs, fmt.Errorf("httpgateway: write %s: %w", m.String(), err))
+		}
+	}
+	if holdOnFailure && len(errs) > 0 {
+		return errors.Join(errs...) // a stale deny entry fails closed
+	}
+	for k, v := range have {
+		if _, ok := want[k]; ok || kept(v) {
+			continue
+		}
 		if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			errs = append(errs, fmt.Errorf("httpgateway: remove from %s: %w", m.String(), err))
 		}
@@ -324,7 +337,7 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 // proxyReady reports whether every gateway pod known now has a complete limit attached.
 func (m *Manager) proxyReady(ctx context.Context) bool {
 	spec, err := m.opts.Proxy(ctx)
-	return err == nil && len(spec.NotReady) == 0 && m.redirect.ProxyAttached(spec.Cgroups)
+	return err == nil && len(spec.NotReady) == 0 && !m.redirect.LimitFailed() && m.redirect.ProxyAttached(spec.Cgroups)
 }
 
 // kickForProxy asks for a refresh at most once per RefreshInterval.
