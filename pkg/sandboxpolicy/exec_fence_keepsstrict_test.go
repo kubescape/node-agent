@@ -200,3 +200,51 @@ func TestCountKeepsStrictCountsEachRefusalOnce(t *testing.T) {
 		t.Fatalf("counted owned %d unowned %d in an error without refusals", o, u)
 	}
 }
+
+// A keeps-Strict refusal next to a refused section or a failed kernel
+// runtime check: the section's or the check's reason names the cause, and
+// the message keeps both that cause and the refusal. When the message is too
+// long, the other cause is shortened, never the refusal.
+func TestExecFenceKeepsStrictWithRefusedSectionOrKernelRuntime(t *testing.T) {
+	c, _, _, _ := setup(t)
+	withPrivilege := policy("policy", "ns")
+	withPrivilege.Spec.Privilege = privilegeSection(api.ActionDeny)
+	p := parseTypedPolicy(t, withPrivilege)
+	b := binding()
+	c.active[bindingKey(b)] = installed{binding: b, plan: Plan{Policies: []CompiledPolicy{{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Revision: "r"}}}}
+	refusal := fmt.Errorf("exec fence: %w", &keepsStrictError{owned: true, err: ErrExecFenceKeepsStrict})
+	for _, tc := range []struct {
+		name, reason, cause string
+		arrange             func()
+	}{
+		{"refused section", "PrivilegeKernelUnqualified", "kernel check btf", func() {
+			refused, _ := NewSectionBackend(&fakeBackend{plans: map[string]Plan{}}, nil, &EnforcementUnavailableError{Section: "privilege", Reason: "PrivilegeKernelUnqualified", Detail: "kernel check btf"})
+			c.backend = refused
+			c.options.KernelRuntime = nil
+		}},
+		{"kernel runtime", "FtraceDisabled", "bindings are unprotected", func() {
+			loaded, _ := NewSectionBackend(&fakeBackend{plans: map[string]Plan{}}, &fakeBackend{plans: map[string]Plan{}}, nil)
+			c.backend = loaded
+			c.options.KernelRuntime = func(string) error {
+				return &EnforcementUnavailableError{Section: "privilege", Reason: "FtraceDisabled", Detail: "kernel check ftrace: ftrace_enabled is 0"}
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.arrange()
+			ready := c.report(p, refusal).Status.Conditions[0]
+			if ready.Reason != tc.reason || !strings.Contains(ready.Message, tc.cause) || !strings.HasSuffix(ready.Message, "; "+keepsStrictOwnedMessage) {
+				t.Fatalf("reason %q message %q, want %q with %q and the keeps-Strict refusal", ready.Reason, ready.Message, tc.reason, tc.cause)
+			}
+		})
+	}
+	// An overlong cause is cut, the refusal is kept whole.
+	c.options.KernelRuntime = func(string) error {
+		return &EnforcementUnavailableError{Section: "privilege", Reason: "FtraceDisabled", Detail: strings.Repeat("x", 2*api.MaxStatusDiagnosticLength)}
+	}
+	r := c.report(p, refusal)
+	ready := r.Status.Conditions[0]
+	if !r.Status.Truncated || len([]rune(ready.Message)) > api.MaxStatusDiagnosticLength || !strings.HasSuffix(ready.Message, "; "+keepsStrictOwnedMessage) || ready.Reason != "FtraceDisabled" {
+		t.Fatalf("overlong cause (truncated %v, %d runes): %+v", r.Status.Truncated, len([]rune(ready.Message)), ready)
+	}
+}
