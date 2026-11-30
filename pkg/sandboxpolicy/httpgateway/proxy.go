@@ -16,18 +16,16 @@ const (
 	ProxyAllowKeySize = 24
 )
 
-// FixedProxyDeny are the destinations the gateway pod may never reach, on top
-// of the cluster's ranges and the node addresses: loopback, the unspecified
-// address (which connects to the host itself), link-local (cloud metadata
-// included) and the IPv6 address of the EC2 metadata service.
-var FixedProxyDeny = []string{"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "::/128", "::1/128", "fe80::/10", "fd00:ec2::254/128"}
+// FixedProxyDeny is never reachable: unspecified, loopback, link-local (metadata) and the EC2 IPv6 services.
+var FixedProxyDeny = []string{"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "::/128", "::1/128", "fe80::/10", "fd00:ec2::/32"}
 
-// ProxyAllow is a destination the gateway pod may reach even when the deny
-// set covers it.
+// metadataDeny cannot be allowed even one port at a time.
+var metadataDeny = []netip.Prefix{netip.MustParsePrefix("169.254.169.254/32"), netip.MustParsePrefix("fd00:ec2::/32")}
+
+// ProxyAllow is a destination the gateway pod may reach although the deny set covers it.
 type ProxyAllow struct {
 	Prefix netip.Prefix
-	// Port is the destination port; 0 allows every port.
-	Port uint16
+	Port   uint16 // 0: every port
 }
 
 func (a ProxyAllow) String() string {
@@ -37,18 +35,37 @@ func (a ProxyAllow) String() string {
 	return netip.AddrPortFrom(a.Prefix.Addr(), a.Port).String()
 }
 
-// ProxySpec is what the gateway pods get: the cgroups the programs attach to
-// and the limit on their outbound connections.
+// ProxySpec is the gateway pods' cgroups (relative to the cgroup root) and their outbound limit.
 type ProxySpec struct {
-	// Cgroups are the gateway pods' cgroups, relative to the cgroup root.
 	Cgroups []string
 	Deny    []netip.Prefix
 	Allow   []ProxyAllow
+	// Incomplete: a cluster range was never read, so deny entries are added and none removed.
+	Incomplete bool
 }
 
-// ParseProxyAllow parses "ip:port" or "[ipv6]:port" (one address on one port),
-// or a CIDR or an IP (every port).
+// ParseProxyAllow parses "ip:port", "[ipv6]:port", a CIDR or an IP, refusing ranges over the fixed deny set.
 func ParseProxyAllow(s string) (ProxyAllow, error) {
+	a, err := parseProxyAllow(s)
+	if err != nil {
+		return ProxyAllow{}, err
+	}
+	for _, m := range metadataDeny {
+		if a.Prefix.Overlaps(m) {
+			return ProxyAllow{}, fmt.Errorf("%q: the metadata service cannot be allowed", s)
+		}
+	}
+	if a.Port == 0 || a.Prefix.Bits() != a.Prefix.Addr().BitLen() {
+		for _, f := range FixedProxyDeny {
+			if a.Prefix.Overlaps(netip.MustParsePrefix(f)) {
+				return ProxyAllow{}, fmt.Errorf("%q overlaps %s: allow one address and port there", s, f)
+			}
+		}
+	}
+	return a, nil
+}
+
+func parseProxyAllow(s string) (ProxyAllow, error) {
 	s = strings.TrimSpace(s)
 	if ap, err := netip.ParseAddrPort(s); err == nil {
 		if ap.Port() == 0 {
@@ -67,15 +84,12 @@ func ParseProxyAllow(s string) (ProxyAllow, error) {
 	return ProxyAllow{}, fmt.Errorf("%q is not ip:port, a CIDR or an IP address", s)
 }
 
-// ProxyDenySet returns what the gateway pod may not reach: the fixed ranges,
-// the cluster's pod and service ranges and the nodes' addresses. Entries that
-// do not parse are returned in bad.
+// ProxyDenySet is the fixed ranges, the pod and service ranges and the nodes' addresses; bad holds what did not parse.
 func ProxyDenySet(podCIDRs, serviceCIDRs, nodeAddresses []string) (set []netip.Prefix, bad []string) {
 	return ExemptSet(podCIDRs, serviceCIDRs, nodeAddresses, FixedProxyDeny)
 }
 
-// encodeProxyAllowKey returns the LPM key of an allow entry: the port in
-// network order (0 for any port), then the address, IPv4 in its mapped form.
+// encodeProxyAllowKey is the LPM key: port in network order (0: any), then the address, IPv4 mapped.
 func encodeProxyAllowKey(a ProxyAllow) [ProxyAllowKeySize]byte {
 	var out [ProxyAllowKeySize]byte
 	bits := a.Prefix.Bits()

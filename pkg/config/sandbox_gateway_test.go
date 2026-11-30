@@ -57,12 +57,12 @@ func TestSandboxGatewayKeys(t *testing.T) {
 func TestSandboxGatewayProxyKeys(t *testing.T) {
 	cfg, err := loadGatewayConfig(t, `{"kubernetesMode": true, "sandboxPolicyEnabled": true, "sandboxPolicyContainerdSocket": "/run/containerd/containerd.sock",
 		"sandboxPolicyGatewayEnabled": true, "sandboxPolicyGatewayProxyNamespace": "gateway", "sandboxPolicyGatewayProxyPodSelector": "app=gw,tier in (proxy)",
-		"sandboxPolicyGatewayProxyAllowedDestinations": ["10.96.0.10:53", "[fd00::10]:4317", "100.64.0.0/10"]}`)
+		"sandboxPolicyGatewayProxyAllowedDestinations": ["10.96.0.10:53", "[fd00::10]:4317", "100.64.0.0/10", "169.254.20.10:53"]}`)
 	require.NoError(t, err)
 	g := cfg.SandboxPolicyGateway
 	assert.Equal(t, "gateway", g.ProxyNamespace)
 	assert.Equal(t, "app=gw,tier in (proxy)", g.ProxyPodSelector)
-	assert.Equal(t, []string{"10.96.0.10:53", "[fd00::10]:4317", "100.64.0.0/10"}, g.ProxyAllowedDestinations)
+	assert.Equal(t, []string{"10.96.0.10:53", "[fd00::10]:4317", "100.64.0.0/10", "169.254.20.10:53"}, g.ProxyAllowedDestinations)
 }
 
 func TestSandboxGatewayRefusals(t *testing.T) {
@@ -76,6 +76,10 @@ func TestSandboxGatewayRefusals(t *testing.T) {
 		"exempt range":                     {`{` + base + `, "sandboxPolicyGatewayExemptCIDRs": ["10.0.0.0/33"]}`, "is not a CIDR"},
 		"empty proxy selector":             {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": ""}`, "sandboxPolicyGatewayProxyPodSelector"},
 		"bad proxy selector":               {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "a in ("}`, "sandboxPolicyGatewayProxyPodSelector"},
+		"negation-only proxy selector":     {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "!foo,app!=x"}`, "sandboxPolicyGatewayProxyPodSelector"},
+		"existence-only proxy selector":    {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "app"}`, "sandboxPolicyGatewayProxyPodSelector"},
+		"proxy allows everything":          {`{` + base + `, "sandboxPolicyGatewayProxyAllowedDestinations": ["0.0.0.0/0"]}`, "sandboxPolicyGatewayProxyAllowedDestinations"},
+		"proxy allows metadata":            {`{` + base + `, "sandboxPolicyGatewayProxyAllowedDestinations": ["169.254.169.254:80"]}`, "sandboxPolicyGatewayProxyAllowedDestinations"},
 		"proxy destination by name":        {`{` + base + `, "sandboxPolicyGatewayProxyAllowedDestinations": ["kube-dns:53"]}`, "sandboxPolicyGatewayProxyAllowedDestinations"},
 	} {
 		_, err := loadGatewayConfig(t, tc.json)

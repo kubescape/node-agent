@@ -42,8 +42,7 @@ type ManagerOptions struct {
 	// Rotation returns the root rotation state (nil: no rotation). An error
 	// keeps the last state read.
 	Rotation func(context.Context) (Rotation, error)
-	// Proxy returns the gateway pods' cgroups and their outbound limit (nil:
-	// nothing is attached to them).
+	// Proxy returns the gateway pods' cgroups and limit (nil: none); the gate is unhealthy until they are attached.
 	Proxy func(context.Context) (ProxySpec, error)
 	// RefreshInterval is the longest time between two reconciles (0: 5 s).
 	// Kick asks for one sooner.
@@ -140,7 +139,11 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	m.wg.Add(2)
 	go func() {
 		defer m.wg.Done()
-		m.gate.Run(runCtx, opts.Prober, m.report)
+		prober := opts.Prober
+		if opts.Proxy != nil {
+			prober = limitedProber{Prober: opts.Prober, m: m}
+		}
+		m.gate.Run(runCtx, prober, m.report)
 	}()
 	go func() {
 		defer m.wg.Done()

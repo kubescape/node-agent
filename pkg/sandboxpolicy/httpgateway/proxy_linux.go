@@ -19,8 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// proxyAttachments are the programs attached to each gateway pod cgroup. The
-// limit maps are written before any of them is attached.
+// proxyAttachments are attached to each gateway pod cgroup, after the limit maps are written.
 var proxyAttachments = []struct {
 	program string
 	attach  ebpf.AttachType
@@ -55,8 +54,7 @@ func parseProxyLinkPin(name string) (uint64, string, bool) {
 	return cgroup, program, true
 }
 
-// adoptProxyLinks swaps this process's programs into the proxy links an
-// earlier process pinned, so a restart never leaves a gateway pod unlimited.
+// adoptProxyLinks swaps this process's programs into pinned proxy links, so a restart keeps every limit.
 func (r *Redirect) adoptProxyLinks() error {
 	entries, err := os.ReadDir(r.pinDir)
 	if err != nil {
@@ -87,10 +85,8 @@ func (r *Redirect) adoptProxyLinks() error {
 	return nil
 }
 
-// ReplaceProxyLimit makes the gateway pods' limit equal to deny and allow.
-// Entries are added before others are removed, so an entry in both sets
-// holds throughout.
-func (r *Redirect) ReplaceProxyLimit(deny []netip.Prefix, allow []ProxyAllow) error {
+// ReplaceProxyLimit makes the limit equal to deny and allow, adding before removing; addOnly removes no deny entry.
+func (r *Redirect) ReplaceProxyLimit(deny []netip.Prefix, allow []ProxyAllow, addOnly bool) error {
 	denyKeys := make([][ProxyDenyKeySize]byte, 0, len(deny))
 	for _, p := range deny {
 		denyKeys = append(denyKeys, encodeExemptKey(p))
@@ -100,12 +96,12 @@ func (r *Redirect) ReplaceProxyLimit(deny []netip.Prefix, allow []ProxyAllow) er
 		allowKeys = append(allowKeys, encodeProxyAllowKey(a))
 	}
 	return errors.Join(
-		replaceKeys(r.coll.Maps["proxy_deny"], denyKeys),
-		replaceKeys(r.coll.Maps["proxy_allow"], allowKeys),
+		replaceKeys(r.coll.Maps["proxy_deny"], denyKeys, addOnly),
+		replaceKeys(r.coll.Maps["proxy_allow"], allowKeys, false),
 	)
 }
 
-func replaceKeys[K comparable](m *ebpf.Map, want []K) error {
+func replaceKeys[K comparable](m *ebpf.Map, want []K, addOnly bool) error {
 	keep := make(map[K]bool, len(want))
 	var errs []error
 	for _, k := range want {
@@ -113,6 +109,9 @@ func replaceKeys[K comparable](m *ebpf.Map, want []K) error {
 		if err := m.Put(k, uint8(1)); err != nil {
 			errs = append(errs, fmt.Errorf("httpgateway: write %s: %w", m.String(), err))
 		}
+	}
+	if addOnly {
+		return errors.Join(errs...)
 	}
 	var stale []K
 	var k K
@@ -134,11 +133,10 @@ func replaceKeys[K comparable](m *ebpf.Map, want []K) error {
 	return errors.Join(errs...)
 }
 
-// ReplaceProxyCgroups attaches the gateway pod programs to each cgroup in
-// paths and detaches them from every other cgroup. A path is relative to the
-// cgroup root; the root itself, and anything outside it, is refused. When a
-// path fails, nothing is detached.
+// ReplaceProxyCgroups attaches to each path (below the cgroup root) and detaches the rest, unless a path failed.
 func (r *Redirect) ReplaceProxyCgroups(paths []string) error {
+	r.proxyMu.Lock()
+	defer r.proxyMu.Unlock()
 	var errs []error
 	want := map[uint64]bool{}
 	for _, p := range paths {
@@ -165,9 +163,10 @@ func (r *Redirect) ReplaceProxyCgroups(paths []string) error {
 	return errors.Join(errs...)
 }
 
-// ProxyCgroups returns the ids of the cgroups the gateway pod programs are
-// attached to.
+// ProxyCgroups returns the ids of the cgroups the gateway pod programs are attached to.
 func (r *Redirect) ProxyCgroups() []uint64 {
+	r.proxyMu.Lock()
+	defer r.proxyMu.Unlock()
 	out := make([]uint64, 0, len(r.proxyLinks))
 	for id := range r.proxyLinks {
 		out = append(out, id)
@@ -175,8 +174,7 @@ func (r *Redirect) ProxyCgroups() []uint64 {
 	return out
 }
 
-// openProxyCgroup opens a cgroup below the root, refusing the root itself,
-// symlinks and anything outside it.
+// openProxyCgroup opens a cgroup strictly below the root, without following symlinks.
 func (r *Redirect) openProxyCgroup(rel string) (*os.File, uint64, error) {
 	clean := path.Clean("/" + rel)
 	if rel == "" || clean == "/" {
@@ -213,8 +211,7 @@ func (r *Redirect) openProxyCgroup(rel string) (*os.File, uint64, error) {
 	return f, st.Ino, nil
 }
 
-// attachProxy attaches every gateway pod program to one cgroup, unless they
-// are attached already. It returns the cgroup's id.
+// attachProxy attaches every gateway pod program to one cgroup unless already attached, and returns its id.
 func (r *Redirect) attachProxy(rel string) (uint64, error) {
 	f, id, err := r.openProxyCgroup(rel)
 	if err != nil {
@@ -281,16 +278,61 @@ func (r *Redirect) ProxyStats() (ProxyStats, error) {
 	return out, nil
 }
 
-// refreshProxy writes the gateway pods' limit, then attaches it to their
-// cgroups. An error from Proxy keeps everything as it is.
+// ProxyAttached reports whether every path has the full set of programs, and there is at least one.
+func (r *Redirect) ProxyAttached(paths []string) bool {
+	if len(paths) == 0 {
+		return false
+	}
+	r.proxyMu.Lock()
+	defer r.proxyMu.Unlock()
+	for _, p := range paths {
+		f, id, err := r.openProxyCgroup(p)
+		if err != nil {
+			return false
+		}
+		_ = f.Close()
+		if len(r.proxyLinks[id]) != len(proxyAttachments) {
+			return false
+		}
+	}
+	return true
+}
+
+// refreshProxy writes the limit, then attaches it; an error from Proxy keeps everything as it is.
 func (m *Manager) refreshProxy(ctx context.Context) error {
 	spec, err := m.opts.Proxy(ctx)
 	if err != nil {
 		return fmt.Errorf("httpgateway: gateway pods (their limit stays as it is): %w", err)
 	}
-	if err := m.redirect.ReplaceProxyLimit(spec.Deny, spec.Allow); err != nil {
-		// A limit not fully written is not attached to new cgroups.
+	if err := m.redirect.ReplaceProxyLimit(spec.Deny, spec.Allow, spec.Incomplete); err != nil {
+		return err // a limit not fully written is not attached to new cgroups
+	}
+	if err := m.redirect.ReplaceProxyCgroups(spec.Cgroups); err != nil {
 		return err
 	}
-	return m.redirect.ReplaceProxyCgroups(spec.Cgroups)
+	if spec.Incomplete {
+		return errors.New("httpgateway: a cluster range was never read; the gateway pod deny set keeps its old entries")
+	}
+	return nil
+}
+
+// proxyReady reports whether every gateway pod known now has the limit attached.
+func (m *Manager) proxyReady(ctx context.Context) bool {
+	spec, err := m.opts.Proxy(ctx)
+	return err == nil && m.redirect.ProxyAttached(spec.Cgroups)
+}
+
+// limitedProber reports the gateway unhealthy while a gateway pod has no limit attached.
+type limitedProber struct {
+	Prober
+	m *Manager
+}
+
+func (p limitedProber) Probe(ctx context.Context) Health {
+	h := p.Prober.Probe(ctx)
+	if !p.m.proxyReady(ctx) {
+		h.ProxyUnlimited = true
+		p.m.Kick()
+	}
+	return h
 }

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -46,7 +47,8 @@ var attachments = []struct {
 type Redirect struct {
 	coll  *ebpf.Collection
 	links []link.Link
-	// proxyLinks are the links on the gateway pod cgroups, by cgroup id.
+	// proxyLinks are the links on the gateway pod cgroups, by cgroup id, under proxyMu.
+	proxyMu            sync.Mutex
 	proxyLinks         map[uint64][]link.Link
 	pinDir, cgroupRoot string
 	// Adopted reports whether Load found the links of an earlier process and
@@ -134,12 +136,14 @@ func (r *Redirect) Close() {
 		l.Close()
 	}
 	r.links = nil
+	r.proxyMu.Lock()
 	for _, links := range r.proxyLinks {
 		for _, l := range links {
 			_ = l.Close()
 		}
 	}
 	r.proxyLinks = nil
+	r.proxyMu.Unlock()
 	if r.coll != nil {
 		r.coll.Close()
 		r.coll = nil

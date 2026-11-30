@@ -23,6 +23,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	"github.com/spf13/viper"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 )
 
 // Valid values for SeccompProfileBackend configuration
@@ -268,13 +269,10 @@ type SandboxPolicyGatewayConfig struct {
 	ProbeTimeout      time.Duration `mapstructure:"sandboxPolicyGatewayProbeTimeout"`
 	HealthyFor        time.Duration `mapstructure:"sandboxPolicyGatewayHealthyFor"`
 	CertificateMargin time.Duration `mapstructure:"sandboxPolicyGatewayCertificateMargin"`
-	// ProxyNamespace and ProxyPodSelector find the gateway's own pods, whose
-	// cgroups get the original destination answer and the outbound limit
-	// (empty namespace: node-agent's own).
+	// ProxyNamespace ("": node-agent's) and ProxyPodSelector find the gateway's own pods.
 	ProxyNamespace   string `mapstructure:"sandboxPolicyGatewayProxyNamespace"`
 	ProxyPodSelector string `mapstructure:"sandboxPolicyGatewayProxyPodSelector"`
-	// ProxyAllowedDestinations are what the gateway pods may reach although
-	// the limit covers them: "ip:port", or a CIDR or an IP for every port.
+	// ProxyAllowedDestinations: "ip:port", a CIDR or an IP the gateway pods may reach past their limit.
 	ProxyAllowedDestinations []string `mapstructure:"sandboxPolicyGatewayProxyAllowedDestinations"`
 }
 
@@ -308,9 +306,9 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 			}
 		}
 	}
-	// An empty selector would match every pod of the namespace, node-agent's included.
-	if sel, err := labels.Parse(g.ProxyPodSelector); err != nil || sel.Empty() {
-		return fmt.Errorf("sandboxPolicyGatewayProxyPodSelector must be a non-empty label selector, got %q", g.ProxyPodSelector)
+	// An empty or negation-only selector could match node-agent itself.
+	if !positiveSelector(g.ProxyPodSelector) {
+		return fmt.Errorf("sandboxPolicyGatewayProxyPodSelector must be a label selector with a key=value or key in (...) term, got %q", g.ProxyPodSelector)
 	}
 	for _, d := range g.ProxyAllowedDestinations {
 		if _, err := httpgateway.ParseProxyAllow(d); err != nil {
@@ -318,6 +316,22 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 		}
 	}
 	return nil
+}
+
+// positiveSelector reports whether s parses and has at least one equality or set-membership term.
+func positiveSelector(s string) bool {
+	sel, err := labels.Parse(s)
+	if err != nil {
+		return false
+	}
+	reqs, _ := sel.Requirements()
+	for _, r := range reqs {
+		switch r.Operator() {
+		case selection.Equals, selection.DoubleEquals, selection.In:
+			return true
+		}
+	}
+	return false
 }
 
 // LoadConfig reads configuration from file or environment variables.

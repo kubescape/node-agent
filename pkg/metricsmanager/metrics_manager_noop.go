@@ -64,3 +64,4 @@ func (m *MetricsNoop) ReportSandboxPolicySectionKernelEvents(_, _ string, _ uint
 func (m *MetricsNoop) ReportSandboxPolicyDecodeErrors(_ uint64)                           {}
 func (m *MetricsNoop) SetSandboxPolicyKernelStatsComplete(_ bool)                         {}
 func (m *MetricsNoop) SetSandboxPolicyAdoptedWithoutPolicy(_ string, _ int)               {}
+func (m *MetricsNoop) SetSandboxGatewayRangeMissing(_ string, _ bool)                     {}

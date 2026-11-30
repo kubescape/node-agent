@@ -3,11 +3,7 @@
 
 package httpgateway
 
-// Kernel tests of the gateway pod programs. Same needs as the redirect's
-// tests, plus the `ip` command: the test addresses (a public address, a link
-// local one, a ClusterIP, a pod address, a node address) live on a dummy
-// interface the test creates and removes. The processes in the test cgroups
-// are this binary again, in the role named by HTTPGW_TEST_PROXY_ROLE.
+// Kernel tests of the gateway pod programs: the redirect tests' needs plus `ip` for a dummy interface of test addresses.
 
 import (
 	"bufio"
@@ -45,6 +41,9 @@ var (
 	metadataHost  = netip.MustParseAddr("169.254.169.254")
 	proxyListen   = netip.MustParseAddrPort("127.0.0.3:18450")
 	proxyOther    = netip.MustParseAddrPort("127.0.0.3:18451")
+	node6Host     = netip.MustParseAddr("2001:db8::10")
+	public6Host   = netip.MustParseAddr("2001:db8::20")
+	loopback6Host = netip.MustParseAddr("::1")
 )
 
 func init() {
@@ -56,17 +55,22 @@ func init() {
 
 // runProxyRole runs one role:
 //
-//	passthrough        listen on proxyListen and proxyOther; for each
-//	                   connection ask SO_ORIGINAL_DST and splice to the answer
-//	dial,<src>,<dst>   connect (from src unless "-"), send a line, print the reply
-//	udp,<dst>          send one unconnected datagram, print "sent" or the error
-//	tls,<sni>,<dst>    start a TLS handshake naming sni, print how it ended
+//	passthrough[,<addr>...]  listen (default proxyListen, proxyOther); ask SO_ORIGINAL_DST and splice to it
+//	dial,<src>,<dst>         connect (from src unless "-"), send a line, print the reply
+//	dial6,<dst>              the same from an AF_INET6 socket (dst may be IPv4-mapped)
+//	udp,<dst>                send one unconnected datagram, print "sent" or the error
+//	udp6,<dst>               the same from an AF_INET6 socket
+//	tls,<sni>,<dst>          start a TLS handshake naming sni, print how it ended
 func runProxyRole(role string) {
 	parts := strings.Split(role, ",")
 	switch parts[0] {
 	case "passthrough":
-		for _, addr := range []netip.AddrPort{proxyListen, proxyOther} {
-			l, err := net.Listen("tcp4", addr.String())
+		addrs := []string{proxyListen.String(), proxyOther.String()}
+		if len(parts) > 1 {
+			addrs = parts[1:]
+		}
+		for _, addr := range addrs {
+			l, err := net.Listen("tcp", addr)
 			if err != nil {
 				fmt.Println("listen:", err)
 				return
@@ -85,6 +89,8 @@ func runProxyRole(role string) {
 		select {}
 	case "dial":
 		fmt.Println(proxyDial(parts[1], parts[2]))
+	case "dial6", "udp6":
+		fmt.Println(socket6(parts[0] == "udp6", netip.MustParseAddrPort(parts[1])))
 	case "udp":
 		c, err := net.ListenUDP("udp4", nil)
 		if err != nil {
@@ -154,6 +160,41 @@ func originalDst(c *net.TCPConn) (netip.AddrPort, error) {
 	return netip.AddrPortFrom(netip.AddrFrom4(sa.Addr), port), nil
 }
 
+// socket6 connects (or sends one datagram) from an AF_INET6 socket, to reach the connect6 and sendmsg6 hooks.
+func socket6(udp bool, dst netip.AddrPort) string {
+	typ := unix.SOCK_STREAM
+	if udp {
+		typ = unix.SOCK_DGRAM
+	}
+	fd, err := unix.Socket(unix.AF_INET6, typ|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	defer func() { _ = unix.Close(fd) }()
+	sa := &unix.SockaddrInet6{Port: int(dst.Port()), Addr: dst.Addr().As16()}
+	if udp {
+		if err := unix.Sendto(fd, []byte("x"), 0, sa); err != nil {
+			return "error: " + err.Error()
+		}
+		return "sent"
+	}
+	tv := unix.Timeval{Sec: 3}
+	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
+	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &tv)
+	if err := unix.Connect(fd, sa); err != nil {
+		return "error: connect: " + err.Error()
+	}
+	if _, err := unix.Write(fd, []byte("x\n")); err != nil {
+		return "error: " + err.Error()
+	}
+	buf := make([]byte, 128)
+	n, err := unix.Read(fd, buf)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	return strings.TrimSpace(string(buf[:n]))
+}
+
 func proxyDial(src, dst string) string {
 	d := net.Dialer{Timeout: 3 * time.Second}
 	if src != "-" {
@@ -207,6 +248,9 @@ func newProxyEnv(t *testing.T) *proxyEnv {
 	for _, a := range []netip.Addr{publicHost, linkLocalHost, clusterIP, dnsClusterIP, podHost, allowedPod, nodeHost} {
 		ip("addr", "add", a.String()+"/32", "dev", dev)
 	}
+	for _, a := range []netip.Addr{node6Host, public6Host} {
+		ip("-6", "addr", "add", a.String()+"/128", "dev", dev, "nodad")
+	}
 	p := &proxyEnv{env: e, hits: map[netip.AddrPort]*int{}}
 	p.proxy, p.proxyID = e.mkcgroup("proxy")
 	p.proxyCtr, _ = e.mkcgroup("proxy/ctr")
@@ -215,6 +259,7 @@ func newProxyEnv(t *testing.T) *proxyEnv {
 		netip.AddrPortFrom(publicHost, 443), netip.AddrPortFrom(linkLocalHost, 443), netip.AddrPortFrom(clusterIP, 443),
 		netip.AddrPortFrom(dnsClusterIP, 53), netip.AddrPortFrom(dnsClusterIP, 54), netip.AddrPortFrom(podHost, 443),
 		netip.AddrPortFrom(allowedPod, 8080), netip.AddrPortFrom(nodeHost, 10250), netip.AddrPortFrom(loopbackHost, 443),
+		netip.AddrPortFrom(node6Host, 443), netip.AddrPortFrom(public6Host, 443), netip.AddrPortFrom(loopback6Host, 18460),
 	} {
 		p.serveCounted(a)
 	}
@@ -224,7 +269,7 @@ func newProxyEnv(t *testing.T) *proxyEnv {
 // serveCounted answers "reached <addr>" and counts the connections.
 func (p *proxyEnv) serveCounted(addr netip.AddrPort) {
 	p.t.Helper()
-	l, err := net.Listen("tcp4", addr.String())
+	l, err := net.Listen("tcp", addr.String())
 	if err != nil {
 		p.t.Fatalf("listen %s: %v", addr, err)
 	}
@@ -261,7 +306,7 @@ func rel(dir string) string { return strings.TrimPrefix(dir, testCgroupRoot) }
 // limit writes the test's deny and allow sets and attaches to the proxy cgroup.
 func (p *proxyEnv) limit() {
 	p.t.Helper()
-	deny, bad := ProxyDenySet([]string{"10.251.0.0/16"}, []string{"10.250.0.0/16"}, []string{nodeHost.String()})
+	deny, bad := ProxyDenySet([]string{"10.251.0.0/16"}, []string{"10.250.0.0/16"}, []string{nodeHost.String(), node6Host.String()})
 	if len(bad) > 0 {
 		p.t.Fatal(bad)
 	}
@@ -273,7 +318,7 @@ func (p *proxyEnv) limit() {
 		}
 		allow = append(allow, a)
 	}
-	if err := p.redirect.ReplaceProxyLimit(deny, allow); err != nil {
+	if err := p.redirect.ReplaceProxyLimit(deny, allow, false); err != nil {
 		p.t.Fatal(err)
 	}
 	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {
@@ -306,9 +351,9 @@ func (p *proxyEnv) roleCmd(dir, role string) *exec.Cmd {
 }
 
 // startPassthrough runs the stand-in gateway in the proxy cgroup.
-func (p *proxyEnv) startPassthrough() {
+func (p *proxyEnv) startPassthrough(addrs ...string) {
 	p.t.Helper()
-	cmd := p.roleCmd(p.proxyCtr, "passthrough")
+	cmd := p.roleCmd(p.proxyCtr, strings.Join(append([]string{"passthrough"}, addrs...), ","))
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		p.t.Fatal(err)
@@ -339,11 +384,7 @@ func (p *proxyEnv) putConn(src netip.AddrPort, orig netip.AddrPort) {
 	}
 }
 
-// TestProxyOriginalDst: SO_ORIGINAL_DST on the gateway listener is answered
-// from the conns entry of the accepted socket's peer, and fails with no entry,
-// on another port, and for an entry that points back at the gateway. A
-// passthrough connection whose recorded destination is link-local, a
-// ClusterIP, a pod or a node never reaches it.
+// TestProxyOriginalDst: SO_ORIGINAL_DST is answered from the peer's conns entry, else EPERM; denied destinations stay unreached.
 func TestProxyOriginalDst(t *testing.T) {
 	p := newProxyEnv(t)
 	if err := p.redirect.SetGateway(proxyListen); err != nil {
@@ -420,10 +461,7 @@ func TestProxyOriginalDst(t *testing.T) {
 	}
 }
 
-// TestProxyOutboundLimit: the proxy cgroup, and a container cgroup below it,
-// cannot reach metadata, a ClusterIP, a pod, a node or loopback; it can reach
-// a public address and the allowed exceptions. Nothing changes for a sibling
-// cgroup or for the test process.
+// TestProxyOutboundLimit: the proxy cgroup reaches only allowed destinations; siblings and the test process are untouched.
 func TestProxyOutboundLimit(t *testing.T) {
 	p := newProxyEnv(t)
 	p.limit()
@@ -479,9 +517,7 @@ func TestProxyOutboundLimit(t *testing.T) {
 	}
 }
 
-// TestProxyCgroupsLifecycle: the root and paths outside it are refused; a
-// cgroup that is no longer wanted is released; a second Load adopts the links
-// and they keep refusing; Remove detaches them.
+// TestProxyCgroupsLifecycle: root refused, unwanted cgroups released, links adopted on Load, Remove detaches.
 func TestProxyCgroupsLifecycle(t *testing.T) {
 	p := newProxyEnv(t)
 	for _, bad := range []string{"", "/", ".", "..", "../..", "/../" + filepath.Base(testCgroupRoot)} {
@@ -560,9 +596,7 @@ func TestProxyCgroupsLifecycle(t *testing.T) {
 	p.load()
 }
 
-// TestProxyPassthroughThroughEnvoy runs a real Envoy with the gateway's
-// passthrough listener filters, tcp_proxy and ORIGINAL_DST cluster in the
-// proxy cgroup. HTTPGW_TEST_ENVOY names the Envoy binary.
+// TestProxyPassthroughThroughEnvoy runs the gateway's passthrough chain in a real Envoy (HTTPGW_TEST_ENVOY).
 func TestProxyPassthroughThroughEnvoy(t *testing.T) {
 	bin := os.Getenv("HTTPGW_TEST_ENVOY")
 	if bin == "" {
@@ -685,3 +719,122 @@ static_resources:
     lb_policy: CLUSTER_PROVIDED
     connect_timeout: 2s
 `
+
+// TestProxyOutboundLimitIPv6: the connect6 and sendmsg6 programs refuse IPv4-mapped and real IPv6 denied destinations.
+func TestProxyOutboundLimitIPv6(t *testing.T) {
+	p := newProxyEnv(t)
+	p.limit()
+	mapped := func(a netip.Addr, port uint16) netip.AddrPort {
+		return netip.AddrPortFrom(netip.AddrFrom16(v4Mapped(a)), port)
+	}
+	cases := []struct {
+		name, role string
+		dst        netip.AddrPort
+		refused    bool
+		want       string // what the sibling, and an allowed proxy, get
+	}{
+		{"mapped link-local", "dial6", mapped(linkLocalHost, 443), true, "reached 169.254.0.77:443"},
+		{"mapped ClusterIP", "dial6", mapped(clusterIP, 443), true, "reached 10.250.0.1:443"},
+		{"IPv6 loopback", "dial6", netip.AddrPortFrom(loopback6Host, 18460), true, "reached [::1]:18460"},
+		{"IPv6 node address", "dial6", netip.AddrPortFrom(node6Host, 443), true, "reached [2001:db8::10]:443"},
+		{"mapped public host", "dial6", mapped(publicHost, 443), false, "reached 198.51.100.10:443"},
+		{"IPv6 public host", "dial6", netip.AddrPortFrom(public6Host, 443), false, "reached [2001:db8::20]:443"},
+		{"UDP, mapped metadata", "udp6", mapped(metadataHost, 53), true, "sent"},
+		{"UDP, IPv6 loopback", "udp6", netip.AddrPortFrom(loopback6Host, 53), true, "sent"},
+		{"UDP, IPv6 public host", "udp6", netip.AddrPortFrom(public6Host, 53), false, "sent"},
+	}
+	for _, c := range cases {
+		role := c.role + "," + c.dst.String()
+		got := p.role(p.proxyCtr, role)
+		if c.refused && (!strings.HasPrefix(got, "error: ") || !strings.Contains(got, eperm)) {
+			t.Errorf("%s from the proxy: %q, want refused", c.name, got)
+		}
+		if !c.refused && got != c.want {
+			t.Errorf("%s from the proxy: %q, want %q", c.name, got, c.want)
+		}
+		if got := p.role(p.sibling, role); got != c.want {
+			t.Errorf("%s from a sibling cgroup: %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestProxyOrigDstNeedsIPv4Socket: a dual-stack listener on the gateway port gets no answer, even with an entry.
+func TestProxyOrigDstNeedsIPv4Socket(t *testing.T) {
+	p := newProxyEnv(t)
+	gw := netip.MustParseAddrPort("127.0.0.3:18453")
+	if err := p.redirect.SetGateway(gw); err != nil {
+		t.Fatal(err)
+	}
+	p.limit()
+	p.startPassthrough("[::]:18453")
+	src := netip.MustParseAddrPort("127.0.0.1:40005")
+	p.putConn(src, netip.AddrPortFrom(publicHost, 443))
+	if got := p.role(p.sibling, "dial,"+src.String()+","+gw.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
+		t.Errorf("AF_INET6 listener: %q, want SO_ORIGINAL_DST refused", got)
+	}
+}
+
+// TestProxyIncompleteKeepsDeny: a spec whose cluster ranges were never read adds deny entries and removes none.
+func TestProxyIncompleteKeepsDeny(t *testing.T) {
+	p := newProxyEnv(t)
+	p.limit()
+	cluster := netip.AddrPortFrom(clusterIP, 443)
+	refused := func() bool { return strings.Contains(p.role(p.proxy, "dial,-,"+cluster.String()), eperm) }
+	if !refused() {
+		t.Fatal("ClusterIP not refused before the restart")
+	}
+	fixed, _ := ProxyDenySet(nil, nil, []string{nodeHost.String()})
+	m := &Manager{redirect: p.redirect, opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
+		return ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: fixed, Incomplete: true}, nil
+	}}}
+	if err := m.refreshProxy(context.Background()); err == nil {
+		t.Error("an incomplete spec was not reported")
+	}
+	if !refused() {
+		t.Error("an incomplete spec removed the service range")
+	}
+	m.opts.Proxy = func(context.Context) (ProxySpec, error) {
+		return ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: fixed}, nil
+	}
+	if err := m.refreshProxy(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if refused() {
+		t.Error("a complete spec without the service range kept it")
+	}
+}
+
+// TestProxyReadiness: the probe reports the gateway unlimited until every gateway pod cgroup has the programs.
+func TestProxyReadiness(t *testing.T) {
+	p := newProxyEnv(t)
+	deny, _ := ProxyDenySet(nil, nil, nil)
+	cgroups := []string{rel(p.proxy)}
+	m := &Manager{redirect: p.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
+		return ProxySpec{Cgroups: cgroups, Deny: deny}, nil
+	}}}
+	probe := limitedProber{Prober: proberFunc(func(context.Context) Health { return Health{Envoy: true, Processor: true} }), m: m}
+	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
+		t.Error("healthy before the limit was attached")
+	}
+	select {
+	case <-m.kick:
+	default:
+		t.Error("an unlimited gateway pod did not ask for a refresh")
+	}
+	if err := m.refreshProxy(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if h := probe.Probe(context.Background()); h.ProxyUnlimited {
+		t.Error("unlimited after the limit was attached")
+	}
+	// A second gateway pod (a rolling update) is not limited yet.
+	second, _ := p.mkcgroup("proxy-next")
+	cgroups = append(cgroups, rel(second))
+	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
+		t.Error("healthy while the new gateway pod has no limit")
+	}
+	cgroups = nil
+	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
+		t.Error("healthy with no gateway pod limited at all")
+	}
+}

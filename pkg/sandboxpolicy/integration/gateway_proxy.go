@@ -8,31 +8,88 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"sync"
+	"time"
 
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/node-agent/pkg/metricsmanager"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 )
 
-// gatewayProxy finds the gateway's own pods and the limit on their outbound
-// connections.
+// gatewayRangesTTL is how long one read of the cluster ranges serves the exempt set and the gateway pod limit.
+const gatewayRangesTTL = 30 * time.Second
+
+// gatewayRanges reads the cluster ranges at most once per TTL and reports a missing part loudly.
+type gatewayRanges struct {
+	reader  *ClusterCIDRReader
+	client  kubernetes.Interface
+	metrics metricsmanager.MetricsManager
+	now     func() time.Time
+
+	mu      sync.Mutex
+	at      time.Time
+	last    sandboxpolicy.ClusterCIDRs
+	missing map[string]bool
+}
+
+// read returns the ranges, which parts were ever read, and the error of a read made by this call.
+func (g *gatewayRanges) read(ctx context.Context) (ranges sandboxpolicy.ClusterCIDRs, podsKnown, svcKnown bool, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.at.IsZero() || g.now().Sub(g.at) >= gatewayRangesTTL {
+		g.last, err = g.reader.Read(ctx, g.client)
+		g.at = g.now()
+		g.observeMissing(err)
+	}
+	podsKnown, svcKnown = g.reader.Known()
+	return g.last, podsKnown, svcKnown, err
+}
+
+// observeMissing sets the metric for each part and warns when a part becomes missing.
+func (g *gatewayRanges) observeMissing(err error) {
+	if g.missing == nil {
+		g.missing = map[string]bool{}
+	}
+	for part, list := range map[string][]string{"pods": g.last.Pods, "services": g.last.Services} {
+		missing := len(list) == 0
+		if g.metrics != nil {
+			g.metrics.SetSandboxGatewayRangeMissing(part, missing)
+		}
+		if was, seen := g.missing[part]; missing && (!seen || !was) {
+			logger.L().Warning("sandbox gateway: a cluster range is unknown; the gateway pod limit does not cover it",
+				helpers.String("range", part), helpers.Error(err))
+		}
+		g.missing[part] = missing
+	}
+}
+
+// gatewayProxy finds the gateway's own pods and the limit on their outbound connections.
 type gatewayProxy struct {
 	client    kubernetes.Interface
 	nodeName  string
 	namespace string
 	selector  labels.Selector
 	allow     []httpgateway.ProxyAllow
-	cidrs     *ClusterCIDRReader
-	// podCgroup returns a pod's cgroup path relative to the cgroup root, or
-	// false when it cannot be known yet.
+	ranges    *gatewayRanges
+	// nodes and pods are informer caches (nil: the API server is asked).
+	nodes corelisters.NodeLister
+	pods  corelisters.PodLister
+	// podCgroup returns a pod's cgroup path below the cgroup root, or false while it is not known.
 	podCgroup func(*corev1.Pod) (string, bool)
 	report    func(error)
 }
 
-func (s *Service) newGatewayProxy(cidrs *ClusterCIDRReader) *gatewayProxy {
+func (s *Service) newGatewayProxy(ranges *gatewayRanges) *gatewayProxy {
 	o := s.options.Gateway
 	namespace := o.ProxyNamespace
 	if namespace == "" {
@@ -43,7 +100,7 @@ func (s *Service) newGatewayProxy(cidrs *ClusterCIDRReader) *gatewayProxy {
 		selector = labels.Nothing()
 	}
 	return &gatewayProxy{
-		client: s.options.Kubernetes, nodeName: s.options.NodeName, namespace: namespace, selector: selector, allow: o.ProxyAllow, cidrs: cidrs,
+		client: s.options.Kubernetes, nodeName: s.options.NodeName, namespace: namespace, selector: selector, allow: o.ProxyAllow, ranges: ranges,
 		podCgroup: func(pod *corev1.Pod) (string, bool) {
 			layout, known, _, _, _ := s.podCgroupLayout()
 			if !known {
@@ -56,23 +113,68 @@ func (s *Service) newGatewayProxy(cidrs *ClusterCIDRReader) *gatewayProxy {
 	}
 }
 
+// watch starts the informers of the gateway pods and the Nodes and waits for them; cancel ctx to stop them.
+func (g *gatewayProxy) watch(ctx context.Context) error {
+	nodes := informers.NewSharedInformerFactory(g.client, 0)
+	pods := informers.NewSharedInformerFactoryWithOptions(g.client, 0, informers.WithNamespace(g.namespace), informers.WithTweakListOptions(func(o *metav1.ListOptions) {
+		o.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", g.nodeName).String()
+		o.LabelSelector = g.selector.String()
+	}))
+	nodeInformer, podInformer := nodes.Core().V1().Nodes(), pods.Core().V1().Pods()
+	synced := []cache.InformerSynced{nodeInformer.Informer().HasSynced, podInformer.Informer().HasSynced}
+	nodes.Start(ctx.Done())
+	pods.Start(ctx.Done())
+	waitCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if !cache.WaitForCacheSync(waitCtx.Done(), synced...) {
+		return fmt.Errorf("gateway pod and node caches did not sync")
+	}
+	g.nodes, g.pods = nodeInformer.Lister(), podInformer.Lister()
+	g.ranges.reader.Nodes = g.nodes
+	return nil
+}
+
 // isGatewayPod reports whether pod is one of the gateway's own pods.
 func (g *gatewayProxy) isGatewayPod(pod *corev1.Pod) bool {
 	return g != nil && pod.Namespace == g.namespace && g.selector.Matches(labels.Set(pod.Labels))
 }
 
-// spec is the manager's Proxy hook. An error keeps what the kernel has.
-func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) {
+// limitable reports whether a gateway pod looks like the gateway: host network, run by a DaemonSet.
+func limitable(pod *corev1.Pod) bool {
+	owner := metav1.GetControllerOf(pod)
+	return pod.Spec.HostNetwork && owner != nil && owner.Kind == "DaemonSet"
+}
+
+func (g *gatewayProxy) listPods(ctx context.Context) ([]*corev1.Pod, error) {
+	if g.pods != nil {
+		return g.pods.Pods(g.namespace).List(g.selector)
+	}
 	list, err := g.client.CoreV1().Pods(g.namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: g.selector.String(), FieldSelector: fields.OneTermEqualSelector("spec.nodeName", g.nodeName).String(), ResourceVersion: "0",
 	})
 	if err != nil {
+		return nil, err
+	}
+	out := make([]*corev1.Pod, 0, len(list.Items))
+	for i := range list.Items {
+		out = append(out, &list.Items[i])
+	}
+	return out, nil
+}
+
+// spec is the manager's Proxy hook. An error keeps what the kernel has.
+func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) {
+	pods, err := g.listPods(ctx)
+	if err != nil {
 		return httpgateway.ProxySpec{}, fmt.Errorf("list gateway pods: %w", err)
 	}
 	var out httpgateway.ProxySpec
-	for i := range list.Items {
-		pod := &list.Items[i]
+	for _, pod := range pods {
 		if pod.Spec.NodeName != g.nodeName || !g.isGatewayPod(pod) || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if !limitable(pod) {
+			g.report(fmt.Errorf("gateway pod limit: %s/%s matches the selector but is not a host-network DaemonSet pod; not attached", pod.Namespace, pod.Name))
 			continue
 		}
 		path, ok := g.podCgroup(pod)
@@ -82,16 +184,15 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 		}
 		out.Cgroups = append(out.Cgroups, path)
 	}
-	nodes, err := g.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+	nodes, err := listNodes(ctx, g.client, g.nodes)
 	if err != nil {
-		return httpgateway.ProxySpec{}, fmt.Errorf("list nodes: %w", err)
+		return httpgateway.ProxySpec{}, err
 	}
 	var nodeAddrs []string
-	for i := range nodes.Items {
-		nodeAddrs = append(nodeAddrs, httpgateway.NodeAddresses(&nodes.Items[i])...)
+	for i := range nodes {
+		nodeAddrs = append(nodeAddrs, httpgateway.NodeAddresses(&nodes[i])...)
 	}
-	// The reader keeps the last good ranges when a read fails.
-	ranges, readErr := g.cidrs.Read(ctx, g.client)
+	ranges, podsKnown, svcKnown, readErr := g.ranges.read(ctx)
 	if readErr != nil {
 		g.report(fmt.Errorf("gateway pod limit: cluster ranges: %w", readErr))
 	}
@@ -100,6 +201,7 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 		g.report(fmt.Errorf("gateway pod limit: ranges that do not parse: %v", bad))
 	}
 	out.Deny = deny
+	out.Incomplete = !podsKnown || !svcKnown
 	out.Allow = slices.Clone(g.allow)
 	if a, ok := apiServerAllow(); ok {
 		out.Allow = append(out.Allow, a)
@@ -107,8 +209,7 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 	return out, nil
 }
 
-// apiServerAllow returns the API server address node-agent itself uses: the
-// gateway's node controller reaches the same one.
+// apiServerAllow returns the API server address node-agent uses, which the gateway's node controller uses too.
 func apiServerAllow() (httpgateway.ProxyAllow, bool) {
 	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
 	if _, err := strconv.ParseUint(port, 10, 16); err != nil || host == "" {
@@ -119,4 +220,15 @@ func apiServerAllow() (httpgateway.ProxyAllow, bool) {
 	}
 	a, err := httpgateway.ParseProxyAllow(net.JoinHostPort(host, port))
 	return a, err == nil
+}
+
+// nodePods keeps the pods of node, leaving out the gateway's own: they are never bound.
+func nodePods(list []corev1.Pod, node string, proxy *gatewayProxy) []*corev1.Pod {
+	var out []*corev1.Pod
+	for i := range list {
+		if list[i].Spec.NodeName == node && !proxy.isGatewayPod(&list[i]) {
+			out = append(out, &list[i])
+		}
+	}
+	return out
 }

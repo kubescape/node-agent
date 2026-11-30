@@ -45,6 +45,15 @@ func TestParseProxyAllow(t *testing.T) {
 		{in: "kube-dns:53", err: true},
 		{in: "", err: true},
 		{in: "fe80::1%eth0", err: true},
+		{in: "169.254.20.10:53", want: ProxyAllow{Prefix: netip.MustParsePrefix("169.254.20.10/32"), Port: 53}},
+		{in: "127.0.0.1:4317", want: ProxyAllow{Prefix: netip.MustParsePrefix("127.0.0.1/32"), Port: 4317}},
+		{in: "0.0.0.0/0", err: true},
+		{in: "::/0", err: true},
+		{in: "169.254.0.0/16", err: true},
+		{in: "169.254.20.10", err: true},
+		{in: "169.254.169.254:80", err: true},
+		{in: "[fd00:ec2::254]:80", err: true},
+		{in: "[fd00:ec2::23]:123", err: true},
 	}
 	for _, tt := range tests {
 		got, err := ParseProxyAllow(tt.in)
@@ -59,7 +68,7 @@ func TestProxyDenySet(t *testing.T) {
 	if !slices.Equal(bad, []string{"nope"}) {
 		t.Errorf("bad %v", bad)
 	}
-	for _, want := range []string{"127.0.0.0/8", "0.0.0.0/8", "169.254.0.0/16", "::1/128", "::/128", "fe80::/10", "fd00:ec2::254/128", "10.244.0.0/16", "10.96.0.0/12", "192.168.1.10/32", "2001:db8::10/128"} {
+	for _, want := range []string{"127.0.0.0/8", "0.0.0.0/8", "169.254.0.0/16", "::1/128", "::/128", "fe80::/10", "fd00:ec2::/32", "10.244.0.0/16", "10.96.0.0/12", "192.168.1.10/32", "2001:db8::10/128"} {
 		if !slices.Contains(set, netip.MustParsePrefix(want)) {
 			t.Errorf("%s is not in the deny set %v", want, set)
 		}

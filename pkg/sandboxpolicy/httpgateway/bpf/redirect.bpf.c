@@ -377,25 +377,16 @@ int gw_sockops(struct bpf_sock_ops *skops)
 	return 1;
 }
 
-// The gateway pod's own cgroup. These programs are attached there, never at
-// the root: the gateway runs on the host network, and the limit must not
-// touch other host processes.
-//
-//   cgroup/getsockopt  answers SO_ORIGINAL_DST on the gateway listener's
-//       accepted sockets from `conns`. The peer of an accepted socket is the
-//       pod socket's own address and port, which is the `conns` key. With no
-//       entry the call fails (EPERM), so a passthrough connection has nowhere
-//       to go but the destination the pod connected to.
-//   cgroup/connect4, connect6, sendmsg4, sendmsg6  refuse (EPERM) a
-//       destination in `proxy_deny` unless `proxy_allow` has it.
+// Gateway pod cgroup programs, never attached at the root (the gateway is on the host network).
+// getsockopt answers SO_ORIGINAL_DST from `conns` by the accepted socket's peer; a miss fails with EPERM.
+// connect4/6 and sendmsg4/6 refuse a `proxy_deny` destination unless `proxy_allow` has it.
 
 #define SOL_IP 0
 #define SOL_IPV6 41
 #define SO_ORIGINAL_DST 80
+#define PAGE_SIZE 4096
 
-// The allow key is the port (network order, 0 for any port) then the
-// address, so one LPM holds both "address and port" and "range, any port".
-// The last two bytes are alignment padding that no prefix reaches.
+// Port (network order, 0: any) then address; the last two bytes are padding no prefix reaches.
 struct proxy_allow_key {
 	__u32 prefixlen;
 	__u8 data[20];
@@ -438,8 +429,7 @@ static __always_inline void pbump(__u32 i)
 		*v += 1;
 }
 
-// orig_dst_refused fails the call with EPERM, also when the kernel had an
-// answer of its own.
+// orig_dst_refused fails the call with EPERM, also over an answer the kernel had.
 static __always_inline int orig_dst_refused(struct bpf_sockopt *ctx)
 {
 	*(volatile __s32 *)&ctx->retval = -1; // -EPERM
@@ -466,8 +456,12 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 	__u32 peer, dst[4];
 	__u16 peer_port, local_port;
 
-	if (optname != SO_ORIGINAL_DST || (level != SOL_IP && level != SOL_IPV6))
+	if (optname != SO_ORIGINAL_DST || (level != SOL_IP && level != SOL_IPV6)) {
+		// Pass-through: a buffer over a page is the kernel's to keep.
+		if (ctx->optlen > PAGE_SIZE)
+			ctx->optlen = 0;
 		return 1;
+	}
 	sk = ctx->sk;
 	if (!sk)
 		return orig_dst_refused(ctx);
@@ -511,8 +505,7 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 	return 1;
 }
 
-// proxy_permits reports whether the gateway pod may reach addr (IPv4 in its
-// mapped form) on port_net.
+// proxy_permits reports whether the gateway pod may reach addr (IPv4 mapped) on port_net.
 static __always_inline int proxy_permits(const __u32 addr[4], __u16 port_net)
 {
 	struct proxy_allow_key ak = { .prefixlen = 16 + 128 };
