@@ -102,8 +102,11 @@ later. It attaches to every container's network namespace through the kube
 manager but turns off the mount namespace filter: with that filter on, the
 gadget drops every packet whose socket is not in its node-wide socket map
 (16,384 entries), which any pod can fill to hide other pods' DNS. Packets are
-attributed by network namespace only, which needs no socket map, and no
-socket enricher runs for it. The runtime-detection DNS tracer is a separate
+attributed by network namespace only. The socket enricher still runs for it
+(the gadget needs its BTF to load), but with the filter off a socket missing
+from its map no longer drops a packet. A kernel test
+(`TestDNSGatewayTracerFilterOffReachesTheLoadedProgram`) loads the gadget this
+way and checks both cases. The runtime-detection DNS tracer is a separate
 instance and is unchanged. Samples the gateway's instance loses are counted
 and reported like dropped answers. `dDns` turns both off, and the feed then
 has only the pre-resolved exact hosts.
