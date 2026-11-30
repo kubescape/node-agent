@@ -258,7 +258,7 @@ func (tf *TracerFactory) CreateAllTracers(manager containerwatcher.TracerRegistr
 	)
 	manager.RegisterTracer(dnsTracer)
 	if tf.DNSAnswers != nil {
-		manager.RegisterTracer(NewDNSGatewayTracer(tf.kubeManager, tf.runtime, tf.ociStore, tf.DNSAnswers))
+		manager.RegisterTracer(NewDNSGatewayTracer(tf.kubeManager, tf.runtime, tf.ociStore, tf.socketEnricher, tf.DNSAnswers))
 	}
 
 	// Create randomX tracer

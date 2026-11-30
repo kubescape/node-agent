@@ -103,7 +103,7 @@ func TestDNSAnswerHook(t *testing.T) {
 	var hook dnscache.Hook
 	var got []dnscache.Answer
 	hook.Set(func(a dnscache.Answer) { got = append(got, a) })
-	dt := NewDNSGatewayTracer(nil, nil, nil, &hook)
+	dt := NewDNSGatewayTracer(nil, nil, nil, nil, &hook)
 
 	dt.deliverAnswer(p.set(t, true, "api.anthropic.com.", 2, "1.2.3.4,2001::1", 42), p.f)
 	dt.deliverAnswer(p.set(t, true, "api.anthropic.com.", 1, "", 0), p.f) // a CNAME-only answer
@@ -118,9 +118,41 @@ func TestDNSAnswerHook(t *testing.T) {
 		"a query: its own source port, the server it was sent to")
 
 	got = nil
-	dt.deliverAnswer(p.set(t, true, "api.anthropic.com.", 1, "1.2.3.4", 42), dnsFields{})
+	only := dnsFields{name: p.f.name, qr: p.f.qr, numAnswers: p.f.numAnswers, addresses: p.f.addresses}
+	dt.deliverAnswer(p.set(t, true, "api.anthropic.com.", 1, "1.2.3.4", 42), only)
 	require.Len(t, got, 1)
-	assert.Equal(t, dnscache.Answer{Name: "api.anthropic.com.", Addrs: []netip.Addr{netip.MustParseAddr("1.2.3.4")}}, got[0], "no fields: everything unknown")
+	assert.Equal(t, dnscache.Answer{Name: "api.anthropic.com.", Addrs: []netip.Addr{netip.MustParseAddr("1.2.3.4")}}, got[0], "no other fields: the rest unknown")
+}
+
+// Another datasource with "name" at another offset, read through the shared accessor cache first,
+// must not change what the hook reads.
+func TestDNSAnswerHookIgnoresTheSharedAccessorCache(t *testing.T) {
+	other, err := datasource.New(datasource.TypeSingle, "dns")
+	require.NoError(t, err)
+	for _, pad := range []string{"padding1", "padding2", "padding3"} {
+		_, err = other.AddField(pad, api.Kind_String)
+		require.NoError(t, err)
+	}
+	otherName, err := other.AddField("name", api.Kind_String)
+	require.NoError(t, err)
+	od, err := other.NewPacketSingle()
+	require.NoError(t, err)
+	defer other.Release(od)
+	require.NoError(t, otherName.PutString(od, "other.example."))
+	for _, et := range []utils.EventType{utils.DnsEventType, utils.DnsGatewayEventType} {
+		_ = (&utils.DatasourceEvent{Datasource: other, Data: od, EventType: et}).GetDNSName()
+	}
+
+	p := newDNSPacket(t)
+	var hook dnscache.Hook
+	var got []dnscache.Answer
+	hook.Set(func(a dnscache.Answer) { got = append(got, a) })
+	dt := NewDNSGatewayTracer(nil, nil, nil, nil, &hook)
+	view := p.set(t, true, "api.anthropic.com.", 1, "1.2.3.4", 42)
+	view.EventType = utils.DnsGatewayEventType
+	dt.deliverAnswer(view, p.f)
+	require.Len(t, got, 1)
+	assert.Equal(t, "api.anthropic.com.", got[0].Name)
 }
 
 func TestDNSTracerIsTheRuntimeOneOnly(t *testing.T) {
@@ -156,16 +188,25 @@ func TestDNSGatewayTracerTurnsOffTheMntnsFilter(t *testing.T) {
 	assert.Equal(t, false, v)
 	assert.Greater(t, noMntnsFilter().Priority(), -1, "runs after the kube manager (priority -1)")
 
-	dt := NewDNSGatewayTracer(nil, nil, nil, &dnscache.Hook{})
+	enricher := &socketenricher.SocketEnricher{}
+	dt := NewDNSGatewayTracer(nil, nil, nil, enricher, &dnscache.Hook{})
 	var names []string
 	for _, op := range dt.dataOperators() {
 		if op != nil {
 			names = append(names, op.Name())
 		}
-		_, enricher := op.(*socketenricher.SocketEnricher)
-		assert.False(t, enricher, "no socket enricher: attribution is by network namespace")
 	}
 	assert.Contains(t, names, "dnsGatewayNoMntnsFilter")
+	assert.Contains(t, dt.dataOperators(), operators.DataOperator(enricher), "the gadget needs the enricher's BTF to load")
+	for _, op := range NewDNSGatewayTracer(nil, nil, nil, nil, &dnscache.Hook{}).dataOperators() {
+		_, isEnricher := op.(*socketenricher.SocketEnricher)
+		assert.False(t, isEnricher, "a nil enricher is left out")
+	}
+
+	cfg := config.Config{EnableSandboxPolicy: true}
+	assert.False(t, NeedsSocketEnricher(cfg))
+	cfg.SandboxPolicyGateway.Enabled = true
+	assert.True(t, NeedsSocketEnricher(cfg), "gateway only: trace_dns still needs the enricher to load")
 }
 
 func TestLostCountingLogger(t *testing.T) {
