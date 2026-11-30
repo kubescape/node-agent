@@ -55,10 +55,10 @@ func newSocketEnricher(t *testing.T) *socketenricher.SocketEnricher {
 	return e
 }
 
-// serveProbeDNS answers A queries for probeName on 127.0.0.53:53 with 192.0.2.7.
+// serveProbeDNS answers A queries for probeName on 127.0.0.77:53 (not .53: systemd-resolved holds it) with 192.0.2.7.
 func serveProbeDNS(t *testing.T) {
 	t.Helper()
-	conn, err := net.ListenPacket("udp4", "127.0.0.53:53")
+	conn, err := net.ListenPacket("udp4", "127.0.0.77:53")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	go func() {
@@ -91,7 +91,7 @@ func probe(t *testing.T, seen *atomic.Bool, wait time.Duration) bool {
 	require.NoError(t, err)
 	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) {
-		if c, err := net.Dial("udp4", "127.0.0.53:53"); err == nil {
+		if c, err := net.Dial("udp4", "127.0.0.77:53"); err == nil {
 			_, _ = c.Write(out)
 			_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 			_, _ = c.Read(make([]byte, 512))
