@@ -181,12 +181,25 @@ Tests, failing first (`dnsfeed_test.go` unless noted):
 - A name that is answered again after expiring is sighted again even when no
   sweep ran in between.
 
+- Independent review found the node-wide cache let any pod inject addresses
+  into other pods' sets: the gadget reports DNS packets in both directions.
+  The decision "one cache, node-wide" is replaced: an answer counts only when
+  it was received, paired with a query, in a bound pod's namespace, from one
+  of that pod's nameservers, and it goes to that pod's binding only. The cache
+  is scoped per namespace, with caps per namespace, per name and for the node,
+  and every drop is reported. Sightings are rate limited per binding and
+  reposted every 5 minutes. Pre-resolution uses fully qualified names and
+  retries a failure after 30 seconds.
+
 ## Not in this ticket
 
 - `dnsName` in the `network` section: making it enforceable needs the
   translator to take addresses from `Resolve`, recompile on every change, and
   the 30-second warm-up per container start. That changes kernel enforcement
   and gets its own ticket; the cache is the part it needs.
+- Chart: read access to the `kube-system/kube-dns` Service and its
+  EndpointSlices, for nameserver detection (SUB-9952); without it the feed
+  trusts only NodeLocal DNSCache and `sandboxPolicyGatewayDNSServers`.
 - Chart: the node-agent pod's mount of `/run/kubescape-sandbox` is the same
   one the lookup socket uses (SUB-9952).
 - The time from DNS answer to map entry on EKS, and the first decrypted call

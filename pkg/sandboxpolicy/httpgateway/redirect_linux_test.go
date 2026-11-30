@@ -1155,7 +1155,8 @@ func TestDNSFeedOnKernelMaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	feed := NewFeed(FeedOptions{Maps: e.redirect, MinTTL: time.Second})
-	pod := Pod{UID: "u", Policies: []Policy{{Ref: PolicyRef{UID: "p"}, ExactHosts: []string{"ai.test"}}}}
+	dns := netip.MustParseAddr("10.96.0.10")
+	pod := Pod{UID: "u", NetNSID: 4026532001, DNSServers: []netip.Addr{dns}, Policies: []Policy{{Ref: PolicyRef{UID: "p"}, ExactHosts: []string{"ai.test"}}}}
 	if err := feed.Prime(7, pod); err != nil {
 		t.Fatal(err)
 	}
@@ -1168,7 +1169,7 @@ func TestDNSFeedOnKernelMaps(t *testing.T) {
 	if matched, missed, wrong := e.counts(); matched+missed+wrong != 0 {
 		t.Errorf("before the answer the gateway saw %d connections", matched+missed+wrong)
 	}
-	feed.Answer(dnscache.Answer{Name: "ai.test.", Addrs: []netip.Addr{aiHost}, TTL: 2 * time.Second, HasTTL: true})
+	feed.Answer(dnscache.Answer{Name: "ai.test.", Addrs: []netip.Addr{aiHost}, TTL: 2 * time.Second, HasTTL: true, NetNS: pod.NetNSID, Inbound: true, Matched: true, Server: dns})
 	if res := one(); res.Replies["gateway"] != 1 {
 		t.Errorf("after the answer: replies %v errors %v, want the gateway", res.Replies, res.Errors)
 	}

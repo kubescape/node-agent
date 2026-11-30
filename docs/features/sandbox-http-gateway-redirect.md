@@ -102,17 +102,46 @@ the DNS tracer runs even when network tracing and runtime detection are off,
 and then only feeds the hook. `dDns` turns the tracer off, and the feed then
 has only the pre-resolved exact hosts.
 
-**Which addresses go to which binding.** Answers from every container on the
-node go into one name-to-address cache (`pkg/sandboxpolicy/dnscache`). A
-binding gets the A and AAAA addresses of every live name its own lists cover:
-a name in `decrypt.exactHosts`, or under a `decrypt.hostPatterns` entry, and
-not in `decrypt.passthrough`, merged over the pod's active policies. Pattern
-syntax, the pattern width rule (`CheckWidth`, with the shared test vectors)
-and the passthrough subtraction are the node controller's, so node-agent
-redirects exactly the names the gateway can decrypt. A pattern that fails the
-width rule covers nothing and its traffic stays direct. The cache holds only
-names some binding asks for, at most 4,096 names and 32 addresses per name;
-an address the cache does not take is not written either.
+**Which answers count, and for whom.** The gadget reports DNS packets in both
+directions in every network namespace, so a pod could send a forged response
+as easily as receive a real one. The feed applies an answer only when all of
+these hold, and counts every other one as dropped:
+
+- the packet was received (`PACKET_HOST`), not sent;
+- the gadget paired it with a query the same thread sent (its latency is set,
+  which needs the same thread and the same transaction id);
+- its network namespace is a bound pod's (a host-network pod has none of its
+  own and gets no answers);
+- it came from one of that pod's nameservers: the cluster DNS for a
+  `ClusterFirst` pod (the `kube-system/kube-dns` service address, its
+  endpoints, and NodeLocal DNSCache at `169.254.20.10`, or
+  `sandboxPolicyGatewayDNSServers` when set), the node's `resolv.conf` for a
+  `Default` pod, and the pod's own `dnsConfig.nameservers`.
+
+An answer then goes to that pod's binding only, for a name its own lists
+cover: a name in `decrypt.exactHosts`, or under a `decrypt.hostPatterns` entry,
+and not in `decrypt.passthrough`, merged over the pod's active policies.
+Pattern syntax, the pattern width rule (`CheckWidth`, with the shared test
+vectors), the hostname check and the passthrough subtraction are the node
+controller's, so node-agent redirects exactly the names the gateway can
+decrypt. A pattern that fails the width rule covers nothing and its traffic
+stays direct.
+
+**Trust model.** A pod can still put addresses into its own binding's set, by
+running its own resolver or forging a response in its own namespace. That is
+the same class as a hardcoded IP or DNS over HTTPS: it changes only which of
+the pod's own connections go through the gateway, and the kernel `network`
+rules are the backstop for where it may connect. It cannot reach another
+pod's set.
+
+**Caps.** The name cache (`pkg/sandboxpolicy/dnscache`) is scoped per network
+namespace, with a node scope for pre-resolved hosts. It holds at most 4,096
+names, 64 per namespace and 16 addresses per name and scope; an address it does
+not take is not written either. Entries written from pods' own answers are
+capped at 16,384 for the node, well below the 65,536 `ai_dsts` holds.
+Pre-resolved addresses are in the node scope and do not count against these
+caps, so a pod's answers can never push them out. Every drop (by reason) is
+reported once per sweep.
 
 **Expiry: the answer's TTL.** The gadget has no TTL field, but node-agent's
 own DNS operator decodes the whole message, so it keeps the lowest TTL of the
@@ -122,13 +151,15 @@ a few seconds would expire before the client connects, and clients that cache
 answers connect after the TTL. It is also capped at
 `sandboxPolicyGatewayDNSFixedTTL` (5 minutes), because an address can move to
 another owner long before a day-long TTL ends. A pre-resolved address has no
-TTL (the Go resolver does not give one) and gets that fixed expiry. The kernel ignores an expired entry, so a new connection to an
-expired address keeps its own route.
+TTL (the Go resolver does not give one) and gets that fixed expiry. The
+kernel ignores an expired entry, so a new connection to an expired address
+keeps its own route.
 
-**Pre-resolution.** The feed resolves every exact host itself, so its
-addresses are there before the first workload asks. A host seen for the first
-time is resolved during the reconcile, before its pod is bound (at most two
-seconds); the cached addresses are written to a binding's set before its
+**Pre-resolution.** The feed resolves every exact host itself, as a fully
+qualified name so search domains do not apply, so its addresses are there
+before the first workload asks. A host seen for the first time is resolved
+during the reconcile, before its pod is bound (at most two seconds; a host
+that failed is tried again after 30 seconds); the cached addresses are written to a binding's set before its
 binding entries (`Reconciler.Prime`). Every host is resolved again every
 `sandboxPolicyGatewayDNSResolveInterval` (1 minute). node-agent resolves
 through the cluster DNS; for rotating or geo DNS its answer can differ from a
@@ -142,23 +173,28 @@ list, belong to the reconciler and are never written or removed by the feed; a g
 After a restart the feed does not know which name an earlier process's entry
 was for, so such an entry stays until it expires.
 
-**Sightings.** For a name under one of a binding's patterns, the feed posts
-`{"name","addresses","bindingIds"}` to the node controller's
-`POST /v1/sightings` on `sandboxPolicyGatewaySightingsSocket`
-(`/run/kubescape-sandbox/gateway.sock`); `bindingIds` are the bindings whose
-patterns cover the name. It posts when the name becomes live (its first
-answer, or the first after all its addresses expired) and when the set of
-covering bindings changes, not on every answer and not when only the
-addresses rotate. A post that fails is retried on the next sweep. Exact hosts
-and pre-resolved names are never posted: the node controller decrypts exact
-hosts without a sighting.
+**Sightings.** For a name under one of a binding's own patterns, learned from
+that binding's own answers, the feed posts `{"name","addresses","bindingIds"}`
+to the node controller's `POST /v1/sightings` on
+`sandboxPolicyGatewaySightingsSocket` (`/run/kubescape-sandbox/gateway.sock`);
+`bindingIds` are the bindings that learned the name and whose patterns cover
+it. It posts when the name becomes live (its first answer, or the first after
+all its addresses expired) and when that set of bindings changes, not on every
+answer and not when only the addresses rotate. Each binding may post 20
+sightings at once and one more every 3 seconds; a name over the limit waits.
+A post that fails is retried on the next sweep, and every live learned name is
+posted again every 5 minutes, so a node controller that restarted or evicted
+a name learns it back. Exact hosts and pre-resolved names are never posted:
+the node controller decrypts exact hosts without a sighting.
 
 **The race it does not close.** A pod that connects before its answer is
 processed goes direct, is recorded only by the TLS tap, and nothing fails.
 The hook keeps that window short; pre-resolution closes it for exact hosts.
 
-The cache also answers `Resolve(glob)`, which is what the `network` section's
-`dnsName` targets need; that section does not use it yet.
+The cache also answers `Resolve(scope, glob)`, which is what the `network`
+section's `dnsName` targets need. It must not serve `dnsName` rules until
+those lookups are attributed the same way, per container namespace; the
+`network` section does not use it yet.
 
 ## Health gate
 

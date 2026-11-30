@@ -36,6 +36,8 @@ type GatewayOptions struct {
 	// ExemptCIDRs are added to the destinations that are never redirected.
 	ExemptCIDRs []string
 	Gate        httpgateway.GateConfig
+	// DNSServers replace the detected cluster DNS addresses when set.
+	DNSServers []netip.Addr
 	// DNS configures the DNS feed of the AI address sets (nil Answers: no tracer answers, pre-resolution only).
 	DNS httpgateway.DNSOptions
 }
@@ -49,6 +51,8 @@ type gatewayContainer struct {
 	Name     string
 	CgroupID uint64
 	PID      uint32
+	// NetNS is the inode of the container's network namespace.
+	NetNS uint64
 }
 
 // gatewayPods builds the gateway's view of the node: every pod that a policy
@@ -57,7 +61,7 @@ type gatewayContainer struct {
 // selects a pod when it selects one of the pod's declared containers.
 // podCgroup returns the id of a pod's cgroup, or 0. procRoot is the host's
 // /proc as node-agent sees it.
-func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]string, policies []sandboxpolicy.HTTPPolicy, containers []gatewayContainer, podCgroup func(*corev1.Pod) uint64, procRoot string) []httpgateway.Pod {
+func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]string, policies []sandboxpolicy.HTTPPolicy, containers []gatewayContainer, podCgroup func(*corev1.Pod) uint64, procRoot string, dns gatewayDNS) []httpgateway.Pod {
 	byPod := map[types.UID][]gatewayContainer{}
 	for _, c := range containers {
 		if c.PodUID != "" && c.Name != "" {
@@ -96,7 +100,7 @@ func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]strin
 		g := httpgateway.Pod{
 			UID: string(pod.UID), Namespace: pod.Namespace, Name: pod.Name, ControllerKind: kind, ControllerName: name,
 			Prepared: pod.Annotations[httpgateway.PreparedAnnotation], Policies: selected, HostNetwork: pod.Spec.HostNetwork,
-			Containers: map[string]uint64{},
+			Containers: map[string]uint64{}, DNSServers: podDNSServers(pod, dns),
 		}
 		if podCgroup != nil {
 			g.PodCgroup = podCgroup(pod)
@@ -109,6 +113,9 @@ func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]strin
 			}
 			if g.NetNS == "" && c.PID != 0 && !pod.Spec.HostNetwork {
 				g.NetNS = filepath.Join(procRoot, strconv.FormatUint(uint64(c.PID), 10), "ns", "net")
+			}
+			if g.NetNSID == 0 && !pod.Spec.HostNetwork {
+				g.NetNSID = c.NetNS
 			}
 		}
 		out = append(out, g)
@@ -292,7 +299,7 @@ func (s *Service) gatewayPods(ctx context.Context) ([]httpgateway.Pod, error) {
 	var containers []gatewayContainer
 	s.options.Containers.ContainerRange(func(c *containercollection.Container) {
 		if c != nil {
-			containers = append(containers, gatewayContainer{PodUID: types.UID(c.K8s.PodUID), Name: c.K8s.ContainerName, CgroupID: c.CgroupID, PID: c.ContainerPid()})
+			containers = append(containers, gatewayContainer{PodUID: types.UID(c.K8s.PodUID), Name: c.K8s.ContainerName, CgroupID: c.CgroupID, PID: c.ContainerPid(), NetNS: c.Netns})
 		}
 	})
 	layout, known, _, _, _ := s.podCgroupLayout()
@@ -310,7 +317,33 @@ func (s *Service) gatewayPods(ctx context.Context) ([]httpgateway.Pod, error) {
 		}
 		return id
 	}
-	return gatewayPods(pods, labels, policies, containers, podCgroup, host.HostProcFs), nil
+	return gatewayPods(pods, labels, policies, containers, podCgroup, host.HostProcFs, s.gatewayDNS(ctx)), nil
+}
+
+// gatewayDNS returns the nameservers pods may use, detecting the cluster DNS at most once a minute.
+func (s *Service) gatewayDNS(ctx context.Context) gatewayDNS {
+	d := gatewayDNS{Node: readResolvConf(filepath.Join(host.HostRoot, "etc/resolv.conf"))}
+	if configured := s.options.Gateway.DNSServers; len(configured) > 0 {
+		d.Cluster = configured
+		return d
+	}
+	s.dnsMu.Lock()
+	defer s.dnsMu.Unlock()
+	if s.dnsCluster == nil || time.Since(s.dnsAt) >= time.Minute {
+		cluster, err := detectClusterDNS(ctx, s.options.Kubernetes)
+		if err != nil {
+			// The last good list stays; with none, only NodeLocal DNSCache is trusted.
+			s.report(fmt.Errorf("sandbox gateway DNS feed: %w", err))
+			if s.dnsCluster == nil {
+				cluster = []netip.Addr{nodeLocalDNS}
+			} else {
+				cluster = s.dnsCluster
+			}
+		}
+		s.dnsCluster, s.dnsAt = cluster, time.Now()
+	}
+	d.Cluster = s.dnsCluster
+	return d
 }
 
 // httpStatus is the controller's HTTPStatus hook.

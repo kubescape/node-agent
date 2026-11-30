@@ -272,6 +272,8 @@ type SandboxPolicyGatewayConfig struct {
 	DNSMinTTL          time.Duration `mapstructure:"sandboxPolicyGatewayDNSMinTTL"`
 	DNSFixedTTL        time.Duration `mapstructure:"sandboxPolicyGatewayDNSFixedTTL"`
 	DNSResolveInterval time.Duration `mapstructure:"sandboxPolicyGatewayDNSResolveInterval"`
+	// DNSServers replace the detected cluster DNS addresses (kube-system/kube-dns and NodeLocal DNSCache) the feed trusts answers from.
+	DNSServers []string `mapstructure:"sandboxPolicyGatewayDNSServers"`
 }
 
 // Validate checks the gateway keys of an enabled gateway redirect.
@@ -295,9 +297,11 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 			return fmt.Errorf("%s must be positive, got %s", name, d)
 		}
 	}
-	for _, a := range g.StaticAIAddresses {
-		if _, err := netip.ParseAddr(a); err != nil {
-			return fmt.Errorf("sandboxPolicyGatewayStaticAIAddresses: %q is not an IP address", a)
+	for name, list := range map[string][]string{"sandboxPolicyGatewayStaticAIAddresses": g.StaticAIAddresses, "sandboxPolicyGatewayDNSServers": g.DNSServers} {
+		for _, a := range list {
+			if _, err := netip.ParseAddr(a); err != nil {
+				return fmt.Errorf("%s: %q is not an IP address", name, a)
+			}
 		}
 	}
 	for _, c := range g.ExemptCIDRs {
@@ -333,6 +337,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	// Registered so that AutomaticEnv reads them when the file omits them.
 	viper.SetDefault("sandboxPolicyGatewayStaticAIAddresses", []string{})
 	viper.SetDefault("sandboxPolicyGatewayExemptCIDRs", []string{})
+	viper.SetDefault("sandboxPolicyGatewayDNSServers", []string{})
 	viper.SetDefault("sandboxPolicyGatewayProbeInterval", 500*time.Millisecond)
 	viper.SetDefault("sandboxPolicyGatewayProbeTimeout", 400*time.Millisecond)
 	viper.SetDefault("sandboxPolicyGatewayHealthyFor", 10*time.Second)

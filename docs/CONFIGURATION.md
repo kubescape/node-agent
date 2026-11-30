@@ -546,6 +546,7 @@ Redirects a bound pod's TLS connections to AI addresses into the node's sandbox 
 | `sandboxPolicyGatewayDNSMinTTL` | duration | `30s` | Shortest time an address from a DNS answer stays in a pod's AI address set, whatever the answer's TTL |
 | `sandboxPolicyGatewayDNSFixedTTL` | duration | `5m` | How long a pre-resolved exact host's address stays in the set (the resolver gives no TTL) |
 | `sandboxPolicyGatewayDNSResolveInterval` | duration | `1m` | How often node-agent resolves every exact host again |
+| `sandboxPolicyGatewayDNSServers` | []string | `[]` | Nameservers a `ClusterFirst` pod's DNS answers must come from. Empty: the `kube-system/kube-dns` service address and endpoints, plus NodeLocal DNSCache (`169.254.20.10`) |
 
 See [features/sandbox-http-gateway-redirect.md](features/sandbox-http-gateway-redirect.md) for what the redirect does.
 

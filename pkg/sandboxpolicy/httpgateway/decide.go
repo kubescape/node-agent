@@ -6,6 +6,7 @@ package httpgateway
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -48,6 +49,10 @@ type Pod struct {
 	Containers map[string]uint64
 	// HostNetwork: the pod shares the node's network namespace.
 	HostNetwork bool
+	// NetNSID is the inode of the pod's network namespace (0: not known); the DNS feed attributes answers by it.
+	NetNSID uint64
+	// DNSServers are the nameservers the pod is configured with; the DNS feed takes answers only from them.
+	DNSServers []netip.Addr
 	// NetNS is a path to the pod's network namespace, for example
 	// /proc/<pid>/ns/net of one of its containers ("" when not known).
 	NetNS string

@@ -37,6 +37,8 @@ type fakeMaps struct {
 	// onBindings, when set, runs at the start of every Bindings call,
 	// outside the fake's own lock (tests pause a caller there).
 	onBindings func()
+	// onAIDsts, when set, runs at the start of every AIDsts call, outside the fake's lock.
+	onAIDsts func()
 }
 
 func newFakeMaps() *fakeMaps {
@@ -77,6 +79,12 @@ func (f *fakeMaps) DeleteBinding(cgroup uint64) error {
 	return nil
 }
 func (f *fakeMaps) AIDsts() (map[AIDst]uint64, error) {
+	f.mu.Lock()
+	hook := f.onAIDsts
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := map[AIDst]uint64{}

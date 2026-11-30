@@ -65,9 +65,9 @@ func TestGatewayPods(t *testing.T) {
 		gatewayTestPod("finished", map[string]string{"app": "agent"}, func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }),
 	}
 	containers := []gatewayContainer{
-		{PodUID: "uid-agent", Name: "side", CgroupID: 12, PID: 2002},
-		{PodUID: "uid-agent", Name: "main", CgroupID: 11, PID: 2001},
-		{PodUID: "uid-hostnet", Name: "main", CgroupID: 21, PID: 3001},
+		{PodUID: "uid-agent", Name: "side", CgroupID: 12, PID: 2002, NetNS: 4026532001},
+		{PodUID: "uid-agent", Name: "main", CgroupID: 11, PID: 2001, NetNS: 4026532001},
+		{PodUID: "uid-hostnet", Name: "main", CgroupID: 21, PID: 3001, NetNS: 4026531840},
 		{PodUID: "uid-unselected", Name: "main", CgroupID: 31, PID: 4001},
 		{PodUID: "", Name: "main", CgroupID: 41, PID: 5001}, // not enriched yet
 	}
@@ -77,19 +77,20 @@ func TestGatewayPods(t *testing.T) {
 		}
 		return 0
 	}
-	got := gatewayPods(pods, map[string]map[string]string{"ns": {"sandboxed": "yes"}}, policies, containers, podCgroup, "/host/proc")
+	got := gatewayPods(pods, map[string]map[string]string{"ns": {"sandboxed": "yes"}}, policies, containers, podCgroup, "/host/proc", gatewayDNS{Cluster: []netip.Addr{netip.MustParseAddr("10.96.0.10")}})
 
 	ref := func(uid string, generation int64) httpgateway.PolicyRef {
 		return httpgateway.PolicyRef{UID: uid, Generation: generation}
 	}
+	dns := []netip.Addr{netip.MustParseAddr("10.96.0.10")}
 	want := []httpgateway.Pod{
 		{UID: "uid-agent", Namespace: "ns", Name: "agent", ControllerKind: "Deployment", ControllerName: "app", Prepared: "aa11,bb22",
 			Policies:  []httpgateway.Policy{{Ref: ref("p-app", 3), ExactHosts: []string{"api.anthropic.com"}, HostPatterns: []string{"*.openai.azure.com"}, Passthrough: []string{"pinned.openai.azure.com"}}, {Ref: ref("p-cluster", 2)}, {Ref: ref("p-deny", 1), Deny: true}, {Ref: ref("p-off", 9), Off: true}},
-			PodCgroup: 10, Containers: map[string]uint64{"main": 11, "side": 12}, NetNS: "/host/proc/2001/ns/net"},
-		{UID: "uid-batch", Namespace: "ns", Name: "batch", Policies: []httpgateway.Policy{{Ref: ref("p-init-only", 1)}}, Containers: map[string]uint64{}},
+			PodCgroup: 10, Containers: map[string]uint64{"main": 11, "side": 12}, NetNS: "/host/proc/2001/ns/net", NetNSID: 4026532001, DNSServers: dns},
+		{UID: "uid-batch", Namespace: "ns", Name: "batch", Policies: []httpgateway.Policy{{Ref: ref("p-init-only", 1)}}, Containers: map[string]uint64{}, DNSServers: dns},
 		{UID: "uid-hostnet", Namespace: "ns", Name: "hostnet", ControllerKind: "DaemonSet", ControllerName: "ds",
 			Policies:   []httpgateway.Policy{{Ref: ref("p-app", 3), ExactHosts: []string{"api.anthropic.com"}, HostPatterns: []string{"*.openai.azure.com"}, Passthrough: []string{"pinned.openai.azure.com"}}, {Ref: ref("p-cluster", 2)}, {Ref: ref("p-off", 9), Off: true}},
-			Containers: map[string]uint64{"main": 21}, HostNetwork: true},
+			Containers: map[string]uint64{"main": 21}, HostNetwork: true, DNSServers: dns},
 	}
 	if !reflect.DeepEqual(got, want) {
 		for i := range got {
