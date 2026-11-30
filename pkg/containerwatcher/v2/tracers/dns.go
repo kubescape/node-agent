@@ -2,6 +2,7 @@ package tracers
 
 import (
 	"context"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	"github.com/kubescape/node-agent/pkg/otelsetup"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -60,6 +62,11 @@ type DNSTracer struct {
 	// the tracer behaves exactly as before: only answered responses enter the
 	// pipeline.
 	forwarding *dnsForwarding
+
+	// answers gets every response with addresses before the queue (nil: none).
+	answers *dnscache.Hook
+	// noQueue: only the hook needs the tracer, so nothing is queued.
+	noQueue bool
 }
 
 // DNSTracerOption configures optional DNSTracer behaviour.
@@ -75,6 +82,19 @@ func WithDNSRuleForwarding(cfg config.DNSRuleForwardingConfig) DNSTracerOption {
 		}
 		dt.forwarding = newDNSForwarding(cfg.ExcludedSuffixes)
 	}
+}
+
+// WithDNSAnswerHook hands responses with addresses to hook ahead of the queue; queue false queues nothing.
+func WithDNSAnswerHook(hook *dnscache.Hook, queue bool) DNSTracerOption {
+	return func(dt *DNSTracer) {
+		dt.answers = hook
+		dt.noQueue = !queue
+	}
+}
+
+// gatewayNeedsDNS reports whether the sandbox gateway's DNS feed is on.
+func gatewayNeedsDNS(cfg config.Config) bool {
+	return cfg.EnableSandboxPolicy && cfg.SandboxPolicyGateway.Enabled
 }
 
 // NewDNSTracer creates a new tracer
@@ -290,19 +310,46 @@ func (dt *DNSTracer) IsEnabled(cfg config.Config) bool {
 	if cfg.DDns {
 		return false
 	}
-	return cfg.EnableNetworkTracing || cfg.EnableRuntimeDetection
+	return cfg.EnableNetworkTracing || cfg.EnableRuntimeDetection || gatewayNeedsDNS(cfg)
+}
+
+// dnsAnswer reads a response with A or AAAA records; ttl is the answer_ttl field (nil: unknown).
+func dnsAnswer(e *utils.DatasourceEvent, ttl datasource.FieldAccessor) (dnscache.Answer, bool) {
+	if e.GetQr() != utils.DNSPktTypeResponse || e.GetNumAnswers() == 0 {
+		return dnscache.Answer{}, false
+	}
+	a := dnscache.Answer{Name: e.GetDNSName()}
+	for _, s := range e.GetAddresses() {
+		if addr, err := netip.ParseAddr(s); err == nil {
+			a.Addrs = append(a.Addrs, addr)
+		}
+	}
+	if a.Name == "" || len(a.Addrs) == 0 {
+		return dnscache.Answer{}, false
+	}
+	if ttl != nil {
+		if v, err := ttl.Uint32(e.Data); err == nil {
+			a.TTL, a.HasTTL = time.Duration(v)*time.Second, true
+		}
+	}
+	return a, true
 }
 
 func (dt *DNSTracer) eventOperator() operators.DataOperator {
 	return simple.New(string(utils.DnsEventType),
 		simple.OnInit(func(gadgetCtx operators.GadgetContext) error {
 			for _, d := range gadgetCtx.GetDataSources() {
+				ttl := d.GetField(dnsAnswerTTLField)
 				err := d.Subscribe(func(source datasource.DataSource, data datasource.Data) error {
 					// Classify on the packet in place and copy only what is
 					// forwarded. Reads inside the subscribe callback are valid
 					// without a copy, and most packets are dropped, so this
 					// removes a DeepCopy per dropped packet.
 					view := &utils.DatasourceEvent{Datasource: d, Data: data, EventType: utils.DnsEventType}
+					dt.deliverAnswer(view, ttl)
+					if dt.noQueue {
+						return nil
+					}
 					forward, ruleOnly, outcome := classifyDNS(view, dt.forwarding)
 					dt.forwarding.count(outcome)
 					if !forward {
@@ -318,6 +365,16 @@ func (dt *DNSTracer) eventOperator() operators.DataOperator {
 			return nil
 		}), simple.WithPriority(opPriority),
 	)
+}
+
+// deliverAnswer hands a response with addresses to the answer hook, if one is set.
+func (dt *DNSTracer) deliverAnswer(view *utils.DatasourceEvent, ttl datasource.FieldAccessor) {
+	if !dt.answers.Active() {
+		return
+	}
+	if a, ok := dnsAnswer(view, ttl); ok {
+		dt.answers.Deliver(a)
+	}
 }
 
 // callback hands an event that classifyDNS accepted to the pipeline.

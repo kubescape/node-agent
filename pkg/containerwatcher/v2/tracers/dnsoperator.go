@@ -13,6 +13,9 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/simple"
 )
 
+// dnsAnswerTTLField holds the lowest TTL, in seconds, of a response's A and AAAA records.
+const dnsAnswerTTLField = "answer_ttl"
+
 func NewDnsOperator() operators.DataOperator {
 	return simple.New("dns",
 		simple.OnInit(func(gadgetCtx operators.GadgetContext) error {
@@ -71,6 +74,11 @@ func NewDnsOperator() operators.DataOperator {
 			}
 
 			addressesF, err := ds.AddField("addresses", api.Kind_String)
+			if err != nil {
+				return fmt.Errorf("failed to add field: %s", err)
+			}
+
+			answerTTLF, err := ds.AddField(dnsAnswerTTLField, api.Kind_Uint32)
 			if err != nil {
 				return fmt.Errorf("failed to add field: %s", err)
 			}
@@ -145,24 +153,12 @@ func NewDnsOperator() operators.DataOperator {
 
 				numAnswersF.PutInt32(data, int32(len(msg.Answers)))
 
-				var addresses []string
-
-				for _, answer := range msg.Answers {
-					var str string
-					switch answer.Header.Type {
-					case dnsmessage.TypeA:
-						ipv4 := answer.Body.(*dnsmessage.AResource)
-						str = net.IP(ipv4.A[:]).String()
-					case dnsmessage.TypeAAAA:
-						ipv6 := answer.Body.(*dnsmessage.AAAAResource)
-						str = net.IP(ipv6.AAAA[:]).String()
-					}
-					if str != "" {
-						addresses = append(addresses, str)
-					}
-				}
-
+				addresses, minTTL := answerAddresses(msg.Answers)
 				addressesF.PutString(data, strings.Join(addresses, ","))
+				// Always written: packet buffers are pooled.
+				if err := answerTTLF.PutUint32(data, minTTL); err != nil {
+					return fmt.Errorf("failed to put answer_ttl: %w", err)
+				}
 				return nil
 			}
 
@@ -170,6 +166,27 @@ func NewDnsOperator() operators.DataOperator {
 		}),
 		simple.WithPriority(1),
 	)
+}
+
+// answerAddresses returns the addresses of the A and AAAA records and the lowest TTL among them.
+func answerAddresses(answers []dnsmessage.Resource) (addresses []string, minTTL uint32) {
+	for _, answer := range answers {
+		var str string
+		switch body := answer.Body.(type) {
+		case *dnsmessage.AResource:
+			str = net.IP(body.A[:]).String()
+		case *dnsmessage.AAAAResource:
+			str = net.IP(body.AAAA[:]).String()
+		}
+		if str == "" {
+			continue
+		}
+		if len(addresses) == 0 || answer.Header.TTL < minTTL {
+			minTTL = answer.Header.TTL
+		}
+		addresses = append(addresses, str)
+	}
+	return addresses, minTTL
 }
 
 /// Some helpers

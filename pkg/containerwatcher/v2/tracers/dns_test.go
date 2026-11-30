@@ -17,6 +17,7 @@ func TestDnsFields(t *testing.T) {
 	expectedFields := map[string][]string{
 		"dns": {
 			"addresses",
+			"answer_ttl",
 			"cwd",
 			"data",
 			"data_len",

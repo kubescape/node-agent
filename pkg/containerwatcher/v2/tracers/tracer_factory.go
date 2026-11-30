@@ -3,6 +3,8 @@ package tracers
 import (
 	"context"
 
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
+
 	mapset "github.com/deckarep/golang-set/v2"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
@@ -49,6 +51,8 @@ type TracerFactory struct {
 	thirdPartyEnricher      containerwatcher.TaskBasedEnricher
 	thirdPartyTracersInit   mapset.Set[containerwatcher.CustomTracerInitializer]
 	tracerCollection        *tracercollection.TracerCollection
+	// DNSAnswers gets DNS answers from the DNS tracer when the sandbox gateway is on (nil: none).
+	DNSAnswers *dnscache.Hook
 }
 
 // NewTracerFactory creates a new tracer factory
@@ -247,6 +251,9 @@ func (tf *TracerFactory) CreateAllTracers(manager containerwatcher.TracerRegistr
 	// detection there is nobody to consume them.
 	if tf.cfg.EnableRuntimeDetection {
 		dnsTracerOpts = append(dnsTracerOpts, WithDNSRuleForwarding(tf.cfg.DNSRuleForwarding))
+	}
+	if tf.DNSAnswers != nil && gatewayNeedsDNS(tf.cfg) {
+		dnsTracerOpts = append(dnsTracerOpts, WithDNSAnswerHook(tf.DNSAnswers, tf.cfg.EnableNetworkTracing || tf.cfg.EnableRuntimeDetection))
 	}
 	dnsTracer := NewDNSTracer(
 		tf.kubeManager,
