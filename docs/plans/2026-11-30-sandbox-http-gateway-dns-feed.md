@@ -16,8 +16,8 @@ Two stacked pull requests. Each leaves `main` working with the feature off.
   record counts into the event. It reads the TTL of each record but does not
   keep it. Events then go to the ordered event queue
   (`AddEventDirect`), which hands them to handlers about 100 ms later.
-- The tracer starts only when `enableNetworkTracing` or
-  `enableRuntimeDetection` is on, and never with `dDns`.
+- The tracer starts only when `networkServiceEnabled` or
+  `runtimeDetectionEnabled` is on, and never with `dDns`.
 - `httpgateway.Reconciler.Apply` writes every bound pod's static AI set
   (expiry 0) before its binding entries, keeps entries with a nonzero expiry
   for live bindings, and removes all entries of a binding that is gone. The
