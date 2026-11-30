@@ -543,8 +543,8 @@ Redirects a bound pod's TLS connections to AI addresses into the node's sandbox 
 | `sandboxPolicyGatewayHealthyFor` | duration | `10s` | How long the gateway must stay healthy before a fail-open window ends |
 | `sandboxPolicyGatewayCertificateMargin` | duration | `5m` | The gate applies each pod's fail posture when the gateway's certificates expire sooner than this |
 | `sandboxPolicyGatewayProxyNamespace` | string | node-agent's namespace | Namespace of the gateway's own pods |
-| `sandboxPolicyGatewayProxyPodSelector` | string | `app.kubernetes.io/component=sandbox-gateway` | Label selector of the gateway's own pods, whose cgroups get the original destination answer and the outbound limit. Must not be empty |
-| `sandboxPolicyGatewayProxyAllowedDestinations` | []string | `[]` | What the gateway pods may reach although the limit covers it: `ip:port`, `[ipv6]:port`, or a CIDR or IP for every port. List the DNS server and the OTLP endpoint the gateway uses; the API server address node-agent uses is added |
+| `sandboxPolicyGatewayProxyPodSelector` | string | `app.kubernetes.io/component=sandbox-gateway` | Label selector of the gateway's own pods (host-network DaemonSet pods), whose cgroups get the original destination answer and the outbound limit. Needs a `key=value` or `key in (...)` term |
+| `sandboxPolicyGatewayProxyAllowedDestinations` | []string | `[]` | What the gateway pods may reach although the limit covers it: `ip:port`, `[ipv6]:port`, or a CIDR or IP for every port. List the DNS server and the OTLP endpoint the gateway uses; the API server address node-agent uses is added. A range over loopback or link-local, and the metadata addresses, are refused |
 
 See [features/sandbox-http-gateway-redirect.md](features/sandbox-http-gateway-redirect.md) for what the redirect does.
 

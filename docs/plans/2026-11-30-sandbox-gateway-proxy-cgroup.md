@@ -1,4 +1,4 @@
-# Sandbox gateway: original destination and the proxy pod's outbound limit (SUB-10323)
+# Sandbox gateway: original destination and the proxy pod's outbound limit
 
 Two cgroup programs on the gateway pod's own cgroup, loaded by the redirect
 loader in `pkg/sandboxpolicy/httpgateway`. The loader owns `conns`, and a proxy
@@ -115,8 +115,24 @@ reverted and the test is seen failing.
 - The kernel tests ran on Linux 6.8 (arm64). `TestProxyPassthroughThroughEnvoy`
   ran with Envoy v1.40.2, the version the gateway pins.
 
-## Not in this ticket
+## After review
+
+- A spec whose pod or service range was never read is incomplete: deny
+  entries are added and none removed, and the refresh reports an error. A
+  missing range is a warning and the gauge
+  `node_agent.sandbox_gateway.cluster_range_missing`.
+- The gate counts the gateway as down while a gateway pod has no limit.
+- The Nodes and the gateway pods come from informers, and the cluster ranges
+  are read at most every 30 seconds.
+- `fd00:ec2::/32` replaces `fd00:ec2::254`. Allow entries may not be ranges
+  over the fixed deny set, nor the metadata addresses. The selector needs a
+  positive term, and only host-network DaemonSet pods are attached.
+- The getsockopt program zeroes `optlen` over a page on calls it passes on.
+- Open: how to learn the pod and service ranges on EKS VPC CNI.
+
+## Not in this change
 
 - Removing the gateway's loopback loop guard once passthrough no longer
   resolves SNI (a sandbox-gateway change).
-- The chart values that pass the selector and the exceptions (SUB-9952).
+- The chart values that pass the selector and the exceptions, and `list` on
+  `networking.k8s.io/servicecidrs` in node-agent's ClusterRole.

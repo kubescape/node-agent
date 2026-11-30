@@ -254,22 +254,47 @@ The SNI is never used.
 **Outbound limit.** `cgroup/connect4`, `connect6`, `sendmsg4` and `sendmsg6`
 programs refuse (EPERM) a destination in `proxy_deny` unless `proxy_allow` has
 it. The deny set is loopback, `0.0.0.0/8`, `169.254.0.0/16` (cloud metadata),
-`::1`, `::`, `fe80::/10`, `fd00:ec2::254`, the cluster's pod and service ranges
-and every node's addresses. The allow set is
+`::1`, `::`, `fe80::/10`, `fd00:ec2::/32` (the EC2 IPv6 services), the
+cluster's pod and service ranges and every node's addresses. The allow set is
 `sandboxPolicyGatewayProxyAllowedDestinations` plus the API server address
 node-agent itself uses (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`).
-An allow entry is one address and port, or a range on every port. The
+An allow entry is one address and port, or a range on every port. A range that
+overlaps the fixed deny ranges is refused, and the metadata addresses
+(`169.254.169.254`, `fd00:ec2::/32`) cannot be allowed at all; one address and
+port elsewhere in them (NodeLocal DNSCache on `169.254.20.10:53`) can. The
 destination checked is the one the process asked for, before kube-proxy
 translates a ClusterIP, so an exception for a service names its ClusterIP.
 
+The chart has to allow the DNS server the gateway resolves with (its
+ClusterIP and port 53, or the node's resolver) and the OTLP endpoint it
+exports to (address and port). Without them the gateway cannot resolve or
+export, and nothing leaks.
+
+The cluster ranges come from the reader the `network` section uses. On a
+VPC-routed CNI (EKS VPC CNI) nodes have no pod range, and the service range
+needs `list` on `networking.k8s.io/servicecidrs`, which the chart's node-agent
+ClusterRole does not grant yet. A range that is unknown is reported: a warning
+in the log and the gauge `node_agent.sandbox_gateway.cluster_range_missing`
+(`part` = `pods` or `services`). While a range has never been read in this
+process, deny entries are added and none are removed, so a restart cannot
+shrink the set a previous run wrote. The ranges are read at most every 30
+seconds; the Nodes and the gateway pods come from informer caches.
+
 The gateway's pods are the pods on the node in
 `sandboxPolicyGatewayProxyNamespace` that match
-`sandboxPolicyGatewayProxyPodSelector`. Each reconcile writes the two sets and
-then attaches to the pods' cgroups; a gateway pod whose cgroup is not known
-yet, or a failed listing, leaves everything as it is. A gateway pod is never
-bound by the redirect. The links are pinned (`link_proxy_<cgroup id>_<program>`),
-so the limit stays while node-agent is down, and a gateway pod that is gone is
-released at the next reconcile.
+`sandboxPolicyGatewayProxyPodSelector`. The selector needs a `key=value` or
+`key in (...)` term, and only a matching pod on the host network run by a
+DaemonSet gets the programs; another matching pod is reported. Each reconcile
+writes the two sets and then attaches to the pods' cgroups; a gateway pod
+whose cgroup is not known yet, or a failed listing, leaves everything as it
+is. A gateway pod is never bound by the redirect. The links are pinned
+(`link_proxy_<cgroup id>_<program>`), so the limit stays while node-agent is
+down, and a gateway pod that is gone is released at the next reconcile.
+
+The health gate counts the gateway as down while any gateway pod on the node,
+including one that is still starting, has no limit attached, or no gateway pod
+has one. A new gateway pod therefore gets no redirected connection before its
+limit is in place; each probe that finds one unlimited asks for a reconcile.
 
 ## Socket kill
 
