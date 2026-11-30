@@ -361,6 +361,8 @@ func (s *Service) readGatewayDNS(ctx context.Context, last gatewayDNS) gatewayDN
 	detected, err := detectClusterDNS(ctx, s.options.Kubernetes, service)
 	if err != nil {
 		s.report(fmt.Errorf("sandbox gateway DNS feed: %w", err))
+	}
+	if len(detected) == 0 {
 		if len(cluster) == 0 && len(last.Cluster) > 0 {
 			d.Cluster = last.Cluster
 			return d

@@ -23,8 +23,10 @@ const (
 	DefaultDNSMinTTL       = 30 * time.Second
 	DefaultDNSFixedTTL     = 5 * time.Minute
 	DefaultDNSResolveEvery = time.Minute
-	// DefaultMaxLearnedPerBinding is one pod's share of entries written from its own answers.
+	// DefaultMaxLearnedPerBinding is the most one pod's share of entries from its own answers can be.
 	DefaultMaxLearnedPerBinding = 256
+	// minLearnedShare floors a binding's share when many bindings divide the node total.
+	minLearnedShare = 16
 	// DefaultMaxLearned keeps all pods' learned entries well below ai_dsts' 65,536.
 	DefaultMaxLearned    = 32768
 	DefaultSightingBurst = 20
@@ -67,8 +69,10 @@ type FeedOptions struct {
 	MinTTL, FixedTTL, ResolveEvery time.Duration
 	// Static are the reconciler's addresses with no expiry; the feed never writes or removes them.
 	Static []netip.Addr
-	// MaxLearnedPerBinding and MaxLearned cap entries written from pods' own answers, per binding and in all (0: defaults).
+	// MaxLearned caps entries written from pods' own answers in all; each binding gets MaxLearned / bindings, at most MaxLearnedPerBinding (0: defaults).
 	MaxLearnedPerBinding, MaxLearned int
+	// Lost returns the samples the tracer lost since the last call (nil: none known).
+	Lost func() uint64
 	// Each binding may post SightingBurst sightings at once and one more every SightingEvery (0: defaults).
 	SightingBurst int
 	SightingEvery time.Duration
@@ -168,10 +172,11 @@ const (
 	dropLearnedCap
 	dropSightingRate
 	dropQueryCap
+	dropLostSamples
 	dropReasons
 )
 
-var dropNames = [dropReasons]string{"sent-not-received", "no-matching-query", "no-bound-pod", "not-the-pods-nameserver", "cache-cap", "learned-entry-cap", "sighting-rate", "query-table-cap"}
+var dropNames = [dropReasons]string{"sent-not-received", "no-matching-query", "no-bound-pod", "not-the-pods-nameserver", "cache-cap", "learned-entry-cap", "sighting-rate", "query-table-cap", "tracer-lost-samples"}
 
 type resolveTry struct {
 	at time.Time
@@ -427,7 +432,7 @@ func (f *Feed) writeLocked(binding uint32, addr netip.Addr, expiry uint64, learn
 	switch {
 	case !learned:
 		f.unlearnLocked(k)
-	case !had && b != nil && b.learned >= f.opts.MaxLearnedPerBinding, !had && len(f.learned) >= f.opts.MaxLearned:
+	case !had && b != nil && b.learned >= f.shareLocked(), !had && len(f.learned) >= f.opts.MaxLearned:
 		f.drop(dropLearnedCap)
 		return nil
 	}
@@ -445,6 +450,12 @@ func (f *Feed) writeLocked(binding uint32, addr netip.Addr, expiry uint64, learn
 		}
 	}
 	return nil
+}
+
+// shareLocked is one binding's share of learned entries: the node total divided by the bindings, within [16, MaxLearnedPerBinding].
+func (f *Feed) shareLocked() int {
+	share := f.opts.MaxLearned / max(1, len(f.bindings))
+	return max(min(share, f.opts.MaxLearnedPerBinding), min(minLearnedShare, f.opts.MaxLearnedPerBinding))
 }
 
 func (f *Feed) unlearnLocked(k AIDst) {
@@ -714,6 +725,12 @@ func (f *Feed) addResolved(name string, addrs []netip.Addr) error {
 func (f *Feed) Sweep() error {
 	gone := f.cache.Expire()
 	f.pruneQueries()
+	if f.opts.Lost != nil {
+		if n := f.opts.Lost(); n > 0 {
+			f.drops[dropLostSamples].Add(n)
+			f.dropTotals[dropLostSamples].Add(n)
+		}
+	}
 	ai, err := f.opts.Maps.AIDsts()
 	if err != nil {
 		return fmt.Errorf("httpgateway: dns feed: read ai_dsts: %w", err)
@@ -795,7 +812,7 @@ func (f *Feed) reportDrops() {
 	for i := range f.drops {
 		if n := f.drops[i].Swap(0); n > 0 {
 			parts = append(parts, fmt.Sprintf("%s=%d", dropNames[i], n))
-			warn = warn || i == dropUnmatched || i == dropNoPod
+			warn = warn || i == dropUnmatched || i == dropNoPod || i == dropServer || i == dropLostSamples
 		}
 	}
 	if len(parts) == 0 {
@@ -804,7 +821,7 @@ func (f *Feed) reportDrops() {
 	f.noticedAt.Store(now.UnixNano())
 	msg := "dns feed: answers for policy hosts dropped: " + strings.Join(parts, " ")
 	if warn {
-		msg += " (dropped answers send pattern hosts direct; exact hosts stay covered by pre-resolution)"
+		msg += " (dropped or lost answers send pattern hosts direct; exact hosts stay covered by pre-resolution)"
 	}
 	f.opts.Notice(msg, warn)
 }

@@ -135,6 +135,9 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	m.rec.InitialGate = m.gate.InitialGate
 	if d := opts.DNS; d != nil {
 		fo := FeedOptions{Maps: redirect, Cache: d.Cache, Static: opts.StaticAI, MinTTL: d.MinTTL, FixedTTL: d.FixedTTL, ResolveEvery: d.ResolveEvery, Report: m.report, Notice: opts.Notice}
+		if d.Answers != nil {
+			fo.Lost = d.Answers.TakeLost
+		}
 		if d.SightingsSocket != "" {
 			fo.Post = NewSightingsClient(d.SightingsSocket)
 		}

@@ -94,12 +94,18 @@ The DNS feed (`Feed`, `dnsfeed.go`) fills each binding's `ai_dsts` set with
 the addresses of the hosts its policies decrypt, and tells the gateway's node
 controller about names learned under a pattern.
 
-**Where the answers come from.** The `trace_dns` gadget, through a hook called
-from the gadget's own callback, before the event is copied into the ordered
-event queue (`WithDNSAnswerHook`). The queue hands events to handlers about
-100 ms after the answer; the hook does not wait for it. With the redirect on,
-the DNS tracer runs even when network tracing and runtime detection are off,
-and then only feeds the hook. `dDns` turns the tracer off, and the feed then
+**Where the answers come from.** A `trace_dns` instance of the gateway's own
+(`DNSGatewayTracer`, started when the redirect is on), which hands every query
+and response straight from the gadget's callback to the feed; nothing goes
+through the ordered event queue, which hands events to handlers about 100 ms
+later. It attaches to every container's network namespace through the kube
+manager but turns off the mount namespace filter: with that filter on, the
+gadget drops every packet whose socket is not in its node-wide socket map
+(16,384 entries), which any pod can fill to hide other pods' DNS. Packets are
+attributed by network namespace only, which needs no socket map, and no
+socket enricher runs for it. The runtime-detection DNS tracer is a separate
+instance and is unchanged. Samples the gateway's instance loses are counted
+and reported like dropped answers. `dDns` turns both off, and the feed then
 has only the pre-resolved exact hosts.
 
 **Which answers count, and for whom.** The gadget reports DNS packets in both
@@ -124,7 +130,11 @@ other one as dropped:
   NodeLocal DNSCache at `169.254.20.10`, or `sandboxPolicyGatewayDNSServers`
   when set; for a `Default` pod the kubelet's `resolvConf` file; and the pod's
   own `dnsConfig.nameservers`. The kubelet's settings come from its flags or
-  its config file. A loopback address is never trusted: any pod can listen on
+  its config file, read only from a kubelet process in the host's PID
+  namespace and only through clean absolute paths. If the DNS service's
+  EndpointSlices cannot be listed, its own address is kept and the error is
+  reported; node-agent needs `list` on `discovery.k8s.io` `endpointslices` and
+  `get` on the service, in the service's namespace. A loopback address is never trusted: any pod can listen on
   its own loopback.
 
 An answer then goes to that pod's binding only, for a name its own lists
@@ -154,12 +164,14 @@ names each and 16,384 in all, with 16 addresses per name; the node scope has
 its own room of 4,096 names, so pods' answers never take it and a pre-resolved
 host is refused only when policies list more than that (reported as an
 error). An address the cache does not take is not written either. Entries
-written from a pod's own answers are capped at 256 per binding and 32,768 in
-all, well below the 65,536 `ai_dsts` holds; pre-resolved entries count against
-neither. Drops by reason are counted (`Feed.DropCounts`) and summarised at most
-once a minute: at Info, or as a warning when answers were unpaired or
-unattributed, since those send pattern hosts direct (exact hosts stay covered
-by pre-resolution).
+written from pods' own answers are capped at 32,768 in all, well below the
+65,536 `ai_dsts` holds, and each binding's share is that total divided by the
+bound pods, at most 256 and at least 16: no pod can take more than its share,
+and up to 2,048 pods every one keeps room of its own. Pre-resolved entries
+count against neither. Drops by reason are counted (`Feed.DropCounts`) and summarised at most
+once a minute: at Info, or as a warning when answers were unpaired,
+unattributed, from a server the pod does not use, or lost by the tracer, since
+those send pattern hosts direct (exact hosts stay covered by pre-resolution).
 
 **Expiry: the answer's TTL.** The gadget has no TTL field, but node-agent's
 own DNS operator decodes the whole message, so it keeps the lowest TTL of the

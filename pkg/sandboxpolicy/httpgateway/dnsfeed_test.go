@@ -888,3 +888,99 @@ func TestFeedNeverTrustsALoopbackNameserver(t *testing.T) {
 		t.Errorf("%v from a loopback nameserver the pod itself could run", got)
 	}
 }
+
+// The reviewer's node-total scenario: with 250 bindings the share shrinks, so every binding still gets room.
+func TestFeedShareShrinksWithBindings(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	pods := map[uint32]Pod{}
+	for i := range 250 {
+		uid := fmt.Sprintf("p%03d", i)
+		p := feedPod(uid, nil, []string{"*.openai.azure.com"}, nil)
+		p.NetNSID = 5000000 + uint64(i)
+		pods[uint32(i+1)] = p
+	}
+	e.bind(pods)
+	share := e.feed.shareLocked()
+	if want := DefaultMaxLearned / 250; share != want {
+		t.Fatalf("share %d with 250 bindings, want %d", share, want)
+	}
+	answer := func(i int, name string, addr string) {
+		e.nextID++
+		q := dnscache.Answer{IsQuery: true, Name: name, NetNS: 5000000 + uint64(i), ID: e.nextID, LocalPort: e.nextID, Server: clusterDNS}
+		e.feed.Answer(q)
+		e.deliver(dnscache.Answer{Name: name, TTL: time.Minute, HasTTL: true, NetNS: q.NetNS, Inbound: true, ID: q.ID, LocalPort: q.LocalPort, Server: clusterDNS}, addr)
+	}
+	// 249 bindings fill their share, each name with one address.
+	for i := range 249 {
+		for n := range share + 5 {
+			answer(i, fmt.Sprintf("n%d.openai.azure.com", n%dnscache.DefaultMaxNamesPerScope), fmt.Sprintf("10.%d.%d.%d", i/250, n/250, n%250))
+		}
+	}
+	if got := len(e.maps.set(1)); got != share {
+		t.Errorf("binding 1 holds %d learned entries, want its share %d", got, share)
+	}
+	answer(249, "mine.openai.azure.com", "5.5.5.5")
+	if got := addrSet(e.maps.set(250)); !slices.Equal(got, []string{"5.5.5.5"}) {
+		t.Errorf("binding 250 after 249 bindings filled their shares: %v", got)
+	}
+	if got := len(e.feed.learned); got > DefaultMaxLearned {
+		t.Errorf("%d learned entries, over the node total %d", got, DefaultMaxLearned)
+	}
+	e.bind(map[uint32]Pod{1: pods[1]})
+	if got := e.feed.shareLocked(); got != DefaultMaxLearnedPerBinding {
+		t.Errorf("share %d with one binding, want the per-binding maximum %d", got, DefaultMaxLearnedPerBinding)
+	}
+}
+
+func TestFeedReportsLostSamples(t *testing.T) {
+	t.Parallel()
+	var lost uint64 = 12
+	e := newFeedEnv(t, func(o *FeedOptions) {
+		o.Lost = func() uint64 { n := lost; lost = 0; return n }
+	})
+	e.bind(map[uint32]Pod{1: feedPod("a", []string{"api.anthropic.com"}, nil, nil)})
+	e.sweep()
+	if len(e.reported) != 1 || !strings.Contains(e.reported[0], "tracer-lost-samples=12") || !e.warned {
+		t.Errorf("notices %v warned %v, want the lost samples as a warning", e.reported, e.warned)
+	}
+	if got := e.feed.DropCounts()["tracer-lost-samples"]; got != 12 {
+		t.Errorf("total %d, want 12 kept for metrics", got)
+	}
+}
+
+func TestFeedQueryTableEvictsTheOldest(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t, func(o *FeedOptions) { o.QueriesPerNS = 3 })
+	e.bind(map[uint32]Pod{1: feedPod("a", nil, []string{"*.openai.azure.com"}, nil)})
+	var qs []dnscache.Answer
+	for i := range 4 {
+		qs = append(qs, e.query("a", clusterDNS, fmt.Sprintf("q%d.openai.azure.com", i)))
+		e.wall = e.wall.Add(time.Millisecond)
+	}
+	respond := func(q dnscache.Answer, addr string) {
+		e.deliver(dnscache.Answer{Name: q.Name, TTL: time.Minute, HasTTL: true, NetNS: q.NetNS, Inbound: true, ID: q.ID, LocalPort: q.LocalPort, Server: clusterDNS}, addr)
+	}
+	respond(qs[0], "5.5.5.0")
+	for i, q := range qs[1:] {
+		respond(q, fmt.Sprintf("5.5.5.%d", i+1))
+	}
+	if got := addrSet(e.maps.set(1)); !slices.Equal(got, []string{"5.5.5.1", "5.5.5.2", "5.5.5.3"}) {
+		t.Errorf("%v, want only the oldest query evicted", got)
+	}
+}
+
+func TestFeedPrunesQueriesOfUnboundNamespaces(t *testing.T) {
+	t.Parallel()
+	e := newFeedEnv(t)
+	e.bind(map[uint32]Pod{1: feedPod("a", []string{"api.anthropic.com"}, nil, nil)})
+	e.query("a", clusterDNS, "api.anthropic.com")
+	e.feed.SetBindings(nil)
+	e.sweep()
+	e.feed.qmu.Lock()
+	n := len(e.feed.queries)
+	e.feed.qmu.Unlock()
+	if n != 0 {
+		t.Errorf("queries kept for %d namespaces after their pods were unbound", n)
+	}
+}

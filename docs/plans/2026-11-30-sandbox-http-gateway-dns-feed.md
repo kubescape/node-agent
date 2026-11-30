@@ -201,15 +201,25 @@ Tests, failing first (`dnsfeed_test.go` unless noted):
   come from the kubelet's settings and a configurable DNS service, and
   loopback addresses are never trusted.
 
+- A third review found the gadget's mount namespace filter depends on its
+  node-wide socket map, which any pod can fill to hide other pods' DNS. The
+  gateway now runs its own `trace_dns` instance without that filter,
+  attributed by network namespace only, and the runtime DNS tracer is back to
+  its behaviour on main. The per-binding share shrinks with the number of
+  bound pods; a failed EndpointSlices list keeps the service address; the
+  kubelet is read only from the host PID namespace through clean paths; lost
+  tracer samples are reported.
+
 ## Not in this ticket
 
 - `dnsName` in the `network` section: making it enforceable needs the
   translator to take addresses from `Resolve`, recompile on every change, and
   the 30-second warm-up per container start. That changes kernel enforcement
   and gets its own ticket; the cache is the part it needs.
-- Chart: read access to the `kube-system/kube-dns` Service and its
-  EndpointSlices, for nameserver detection (SUB-9952); without it the feed
-  trusts only NodeLocal DNSCache and `sandboxPolicyGatewayDNSServers`.
+- Chart (SUB-9952): `get` on the DNS Service and `list` on
+  `discovery.k8s.io` `endpointslices` in its namespace (default
+  `kube-system`); without the list the service address is still trusted, but
+  not its endpoints.
 - Chart: the node-agent pod's mount of `/run/kubescape-sandbox` is the same
   one the lookup socket uses (SUB-9952).
 - The time from DNS answer to map entry on EKS, and the first decrypted call

@@ -82,7 +82,8 @@ func detectClusterDNS(ctx context.Context, client kubernetes.Interface, service 
 	// With socket-level load balancing a pod's packets carry an endpoint's address, not the service's.
 	list, err := client.DiscoveryV1().EndpointSlices(namespace).List(ctx, metav1.ListOptions{LabelSelector: discoveryv1.LabelServiceName + "=" + name, ResourceVersion: "0"})
 	if err != nil {
-		return nil, fmt.Errorf("cluster DNS endpoints: %w", err)
+		// The service's own address still holds; only the endpoints, for socket-level load balancing, are missing.
+		return trusted(out), fmt.Errorf("cluster DNS endpoints of %s (needs list on discovery.k8s.io endpointslices): %w", service, err)
 	}
 	for _, s := range list.Items {
 		for _, ep := range s.Endpoints {
@@ -138,6 +139,9 @@ func kubeletDNS(procRoot, hostRoot string) (clusterDNS []netip.Addr, resolvConf 
 		ResolvConf *string  `json:"resolvConf"`
 	}
 	if path, ok := flag("config"); ok {
+		if !hostPath(path) {
+			return nil, "", fmt.Errorf("kubelet config path %q is not a clean absolute path", path)
+		}
 		data, err := os.ReadFile(filepath.Join(hostRoot, path))
 		if err != nil {
 			return nil, "", fmt.Errorf("kubelet config: %w", err)
@@ -156,6 +160,9 @@ func kubeletDNS(procRoot, hostRoot string) (clusterDNS []netip.Addr, resolvConf 
 	if v, ok := flag("resolv-conf"); ok {
 		resolvConf = v
 	}
+	if !hostPath(resolvConf) {
+		return nil, "", fmt.Errorf("kubelet resolvConf path %q is not a clean absolute path", resolvConf)
+	}
 	for _, s := range cfg.ClusterDNS {
 		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
 			clusterDNS = append(clusterDNS, a)
@@ -164,8 +171,18 @@ func kubeletDNS(procRoot, hostRoot string) (clusterDNS []netip.Addr, resolvConf 
 	return trusted(clusterDNS), resolvConf, nil
 }
 
-// kubeletArgs returns the command line of the kubelet process.
+// hostPath reports whether p is a clean absolute path, so joined to the host root it stays inside it.
+func hostPath(p string) bool {
+	return filepath.IsAbs(p) && filepath.Clean(p) == p
+}
+
+// kubeletArgs returns the command line of the kubelet process in the host's PID namespace;
+// a container process named kubelet is ignored.
 func kubeletArgs(procRoot string) ([]string, error) {
+	hostPID, err := os.Readlink(filepath.Join(procRoot, "1", "ns", "pid"))
+	if err != nil {
+		return nil, fmt.Errorf("host PID namespace: %w", err)
+	}
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
 		return nil, err
@@ -176,6 +193,9 @@ func kubeletArgs(procRoot string) ([]string, error) {
 		}
 		comm, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "comm"))
 		if err != nil || strings.TrimSpace(string(comm)) != "kubelet" {
+			continue
+		}
+		if ns, err := os.Readlink(filepath.Join(procRoot, e.Name(), "ns", "pid")); err != nil || ns != hostPID {
 			continue
 		}
 		cmdline, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "cmdline"))

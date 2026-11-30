@@ -2,12 +2,18 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8stesting "k8s.io/client-go/testing"
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -65,6 +71,14 @@ func TestDetectClusterDNS(t *testing.T) {
 	if want := addrList("10.96.0.10", "10.244.0.5", "169.254.20.10", "fd00::a"); !slices.Equal(got, want) {
 		t.Errorf("%v, want the service, its endpoints and NodeLocal DNSCache %v", got, want)
 	}
+	forbidden := fake.NewClientset(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "kube-dns"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10"}})
+	forbidden.PrependReactor("list", "endpointslices", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "discovery.k8s.io", Resource: "endpointslices"}, "", errors.New("no RBAC"))
+	})
+	got, err = detectClusterDNS(context.Background(), forbidden, "kube-system/kube-dns")
+	if err == nil || !slices.Contains(got, netip.MustParseAddr("10.96.0.10")) {
+		t.Errorf("endpoints forbidden: %v %v, want the service address kept and the error reported", got, err)
+	}
 	if _, err := detectClusterDNS(context.Background(), fake.NewClientset(), "kube-system/kube-dns"); err == nil {
 		t.Error("no error without the service")
 	}
@@ -87,21 +101,25 @@ func TestReadResolvConf(t *testing.T) {
 	}
 }
 
-// fakeKubelet writes a kubelet process under procRoot and its config file under hostRoot.
+// fakeKubelet writes host init, a kubelet in the host PID namespace and a container process named
+// kubelet in another, under procRoot, and the kubelet's config file under hostRoot.
 func fakeKubelet(t *testing.T, args []string, config string) (procRoot, hostRoot string) {
 	t.Helper()
 	procRoot, hostRoot = t.TempDir(), t.TempDir()
-	for pid, comm := range map[string]string{"1": "systemd", "742": "kubelet"} {
-		dir := filepath.Join(procRoot, pid)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+	for _, p := range []struct{ pid, comm, ns, cmdline string }{
+		{"1", "systemd", "pid:[4026531836]", "/sbin/init\x00"},
+		{"50", "kubelet", "pid:[4026532999]", "kubelet\x00--config=/etc/evil.yaml\x00"},
+		{"742", "kubelet", "pid:[4026531836]", strings.Join(append([]string{"/usr/bin/kubelet"}, args...), "\x00") + "\x00"},
+	} {
+		dir := filepath.Join(procRoot, p.pid)
+		if err := os.MkdirAll(filepath.Join(dir, "ns"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.WriteFile(filepath.Join(dir, "comm"), []byte(comm+"\n"), 0o600)
-		cmdline := "/sbin/init\x00"
-		if comm == "kubelet" {
-			cmdline = strings.Join(append([]string{"/usr/bin/kubelet"}, args...), "\x00") + "\x00"
+		_ = os.WriteFile(filepath.Join(dir, "comm"), []byte(p.comm+"\n"), 0o600)
+		_ = os.WriteFile(filepath.Join(dir, "cmdline"), []byte(p.cmdline), 0o600)
+		if err := os.Symlink(p.ns, filepath.Join(dir, "ns", "pid")); err != nil {
+			t.Fatal(err)
 		}
-		_ = os.WriteFile(filepath.Join(dir, "cmdline"), []byte(cmdline), 0o600)
 	}
 	if config != "" {
 		_ = os.MkdirAll(filepath.Join(hostRoot, "etc/kubernetes/kubelet"), 0o755)
@@ -134,5 +152,24 @@ func TestKubeletDNS(t *testing.T) {
 	}
 	if _, _, err := kubeletDNS(t.TempDir(), hostRoot); err == nil {
 		t.Error("no error without a kubelet process")
+	}
+	for _, args := range [][]string{{"--config=/etc/../../../root/config.yaml"}, {"--resolv-conf=../../etc/shadow"}, {"--resolv-conf=/etc/../../x"}} {
+		procRoot, hostRoot = fakeKubelet(t, args, "")
+		if _, _, err := kubeletDNS(procRoot, hostRoot); err == nil {
+			t.Errorf("%v: a path that leaves the host root was accepted", args)
+		}
+	}
+}
+
+func TestKubeletDNSIgnoresAContainerProcessNamedKubelet(t *testing.T) {
+	procRoot, hostRoot := fakeKubelet(t, []string{"--cluster-dns=10.100.0.10"}, "")
+	dns, _, err := kubeletDNS(procRoot, hostRoot)
+	if err != nil || !slices.Equal(dns, addrList("10.100.0.10")) {
+		t.Errorf("%v %v, want the host kubelet's flags, not the container's", dns, err)
+	}
+	_ = os.Remove(filepath.Join(procRoot, "742", "ns", "pid"))
+	_ = os.Symlink("pid:[4026532999]", filepath.Join(procRoot, "742", "ns", "pid"))
+	if _, _, err := kubeletDNS(procRoot, hostRoot); err == nil {
+		t.Error("a kubelet outside the host PID namespace was used")
 	}
 }
