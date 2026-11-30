@@ -252,7 +252,7 @@ func (tf *TracerFactory) CreateAllTracers(manager containerwatcher.TracerRegistr
 	if tf.cfg.EnableRuntimeDetection {
 		dnsTracerOpts = append(dnsTracerOpts, WithDNSRuleForwarding(tf.cfg.DNSRuleForwarding))
 	}
-	if tf.DNSAnswers != nil && gatewayNeedsDNS(tf.cfg) {
+	if gatewayNeedsDNS(tf.cfg) {
 		dnsTracerOpts = append(dnsTracerOpts, WithDNSAnswerHook(tf.DNSAnswers, tf.cfg.EnableNetworkTracing || tf.cfg.EnableRuntimeDetection))
 	}
 	dnsTracer := NewDNSTracer(
