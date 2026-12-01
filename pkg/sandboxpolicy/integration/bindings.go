@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"sort"
@@ -35,7 +36,7 @@ func SnapshotBindings(ctx context.Context, client kubernetes.Interface, collecti
 // the entire snapshot, so the caller can retain last-good rather than interpret
 // discovery lag as authorization to withdraw enforcement.
 func SnapshotBindingsFromContainers(ctx context.Context, client kubernetes.Interface, containers []*containercollection.Container, nodeName string) ([]sandboxpolicy.Binding, error) {
-	return snapshotBindings(ctx, client, containers, nodeName, nil)
+	return snapshotBindings(ctx, client, containers, nodeName, nil, nil)
 }
 
 // SnapshotSelectedBindings requires runtime identities only for authoritatively
@@ -61,7 +62,7 @@ func SnapshotSelectedBindingsFromContainers(ctx context.Context, client kubernet
 	if selector == nil {
 		return nil, fmt.Errorf("selected snapshot requires a policy selector")
 	}
-	return snapshotBindings(ctx, client, containers, nodeName, selector)
+	return snapshotBindings(ctx, client, containers, nodeName, selector, nil)
 }
 
 // ScheduledContainers returns API metadata (no runtime identity) for every
@@ -143,7 +144,67 @@ func podStarted(pod *corev1.Pod) bool {
 	return false
 }
 
-func snapshotBindings(ctx context.Context, client kubernetes.Interface, containers []*containercollection.Container, nodeName string, selector func(sandboxpolicy.Binding) bool) ([]sandboxpolicy.Binding, error) {
+// FenceBindingCensus includes every correlated running node container, not only
+// selected bindings. Uncorrelated live containers are only in the returned
+// *sandboxpolicy.BindingPendingError (untrusted runtime identities, never
+// authority for an Off row). Even an error-free snapshot is not a runtime
+// creation barrier: callers must retain default protection for children absent
+// from Members.
+type FenceBindingCensus struct {
+	Members []sandboxpolicy.Binding
+}
+
+func SnapshotFenceBindings(ctx context.Context, client kubernetes.Interface, collection *containercollection.ContainerCollection, nodeName string) (FenceBindingCensus, error) {
+	if collection == nil {
+		return FenceBindingCensus{}, fmt.Errorf("container collection is unavailable")
+	}
+	var containers []*containercollection.Container
+	collection.ContainerRange(func(c *containercollection.Container) { containers = append(containers, c) })
+	return SnapshotFenceBindingsFromContainers(ctx, client, containers, nodeName)
+}
+
+// SnapshotFenceBindingsFromContainers returns no authoritative Members on fatal
+// discovery errors. Pending errors retain the correlated set and carry each
+// uncorrelated container's runtime identity.
+func SnapshotFenceBindingsFromContainers(ctx context.Context, client kubernetes.Interface, containers []*containercollection.Container, nodeName string) (FenceBindingCensus, error) {
+	return snapshotFenceBindings(ctx, client, containers, nodeName, nil)
+}
+
+// SnapshotSelectedFenceBindings retains every exactly correlated container for
+// sibling classification and authorized withdrawal, but requires discovery only
+// for policy-selected containers. The selector comes from the same controller
+// configuration snapshot; observer exclusions never override explicit selection.
+func SnapshotSelectedFenceBindings(ctx context.Context, client kubernetes.Interface, collection *containercollection.ContainerCollection, nodeName string, selector func(sandboxpolicy.Binding) bool) (FenceBindingCensus, error) {
+	if collection == nil {
+		return FenceBindingCensus{}, fmt.Errorf("container collection is unavailable")
+	}
+	var containers []*containercollection.Container
+	collection.ContainerRange(func(c *containercollection.Container) { containers = append(containers, c) })
+	return SnapshotSelectedFenceBindingsFromContainers(ctx, client, containers, nodeName, selector)
+}
+
+// SnapshotSelectedFenceBindingsFromContainers never invents identities for
+// unselected, undiscovered siblings. Their absence is not Off authorization;
+// existing fence marks and unknown-child fallback remain the manager's concern.
+func SnapshotSelectedFenceBindingsFromContainers(ctx context.Context, client kubernetes.Interface, containers []*containercollection.Container, nodeName string, selector func(sandboxpolicy.Binding) bool) (FenceBindingCensus, error) {
+	if selector == nil {
+		return FenceBindingCensus{}, fmt.Errorf("selected fence snapshot requires a policy selector")
+	}
+	return snapshotFenceBindings(ctx, client, containers, nodeName, selector)
+}
+
+func snapshotFenceBindings(ctx context.Context, client kubernetes.Interface, containers []*containercollection.Container, nodeName string, selector func(sandboxpolicy.Binding) bool) (FenceBindingCensus, error) {
+	var census FenceBindingCensus
+	members, err := snapshotBindings(ctx, client, containers, nodeName, selector, &census)
+	var pending *sandboxpolicy.BindingPendingError
+	if err != nil && !errors.As(err, &pending) {
+		return FenceBindingCensus{}, err
+	}
+	census.Members = members
+	return census, err
+}
+
+func snapshotBindings(ctx context.Context, client kubernetes.Interface, containers []*containercollection.Container, nodeName string, selector func(sandboxpolicy.Binding) bool, census *FenceBindingCensus) ([]sandboxpolicy.Binding, error) {
 
 	if client == nil || nodeName == "" {
 		return nil, fmt.Errorf("kubernetes client and node name are required")
@@ -164,6 +225,9 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 	// For selected snapshots, kubelet's view of every runtime ID (selected or not)
 	// decides whether an uncorrelated live container is pending or settled.
 	nodePods := make(map[string]*corev1.Pod)
+	// mirrorPods: mirror pods by their kubelet UID (the runtime's pod UID for
+	// their containers); nil when two pods claim the same one.
+	mirrorPods := make(map[string]*corev1.Pod)
 	running := make(map[string]bool)
 	exited := make(map[string]bool)
 	for i := range pods.Items {
@@ -173,6 +237,14 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 			continue
 		}
 		nodePods[string(pod.UID)] = &pods.Items[i]
+		kubeletUID := mirrorPodKubeletUID(&pod)
+		if kubeletUID != "" {
+			if _, duplicate := mirrorPods[kubeletUID]; duplicate {
+				mirrorPods[kubeletUID] = nil
+			} else {
+				mirrorPods[kubeletUID] = &pods.Items[i]
+			}
+		}
 		for _, group := range []struct {
 			kind     string
 			statuses []corev1.ContainerStatus
@@ -194,9 +266,9 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 				if !ok {
 					return nil, fmt.Errorf("namespace %s missing from authoritative snapshot", pod.Namespace)
 				}
-				metadata := sandboxpolicy.Binding{PodUID: pod.UID, Namespace: pod.Namespace, PodName: pod.Name, ContainerName: status.Name, Kind: group.kind, PodLabels: copyLabels(pod.Labels), NamespaceLabels: copyLabels(labels)}
+				metadata := sandboxpolicy.Binding{PodUID: pod.UID, KubeletPodUID: types.UID(kubeletUID), Namespace: pod.Namespace, PodName: pod.Name, ContainerName: status.Name, Kind: group.kind, PodLabels: copyLabels(pod.Labels), NamespaceLabels: copyLabels(labels)}
 				running[status.ContainerID] = true
-				if selector != nil && !selector(metadata) {
+				if census == nil && selector != nil && !selector(metadata) {
 					continue
 				}
 				if pod.UID == "" || pod.Name == "" || pod.Namespace == "" || status.Name == "" || !containerDeclared(pod, group.kind, status.Name) {
@@ -221,8 +293,12 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 	seen := make(map[string]bool)
 	cgroups := make(map[uint64]string)
 	pending := 0
+	var live, unclaimed []sandboxpolicy.Binding
 	for _, container := range containers {
 		if container == nil {
+			if census != nil {
+				return nil, fmt.Errorf("nil live container in fence census")
+			}
 			if selector != nil {
 				continue
 			}
@@ -230,9 +306,20 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 		}
 		key := string(container.Runtime.RuntimeName) + "://" + container.Runtime.ContainerID
 		binding, matched := expected[key]
-		if !matched && selector != nil {
-			if bindingPending(container, key, nodePods, namespaceLabels, running, exited, selector) {
+		k := container.K8s
+		hint := sandboxpolicy.Binding{PodUID: types.UID(k.PodUID), Namespace: k.Namespace, PodName: k.PodName, ContainerName: k.ContainerName, Runtime: string(container.Runtime.RuntimeName), ContainerID: container.Runtime.ContainerID, CgroupID: container.CgroupID, CgroupPath: container.CgroupV2, PID: container.Runtime.ContainerPID, MountNamespace: container.Mntns}
+		if !matched && (census != nil || selector != nil) {
+			// The strict-all census (no selector) counts every uncorrelated
+			// Kubernetes container as pending.
+			isPending, isUnclaimed := k.Namespace != "" || k.PodName != "" || k.PodUID != "" || k.ContainerName != "", false
+			if selector != nil {
+				isPending, isUnclaimed = bindingPending(container, key, nodePods, mirrorPods, namespaceLabels, running, exited, selector)
+			}
+			if isPending {
+				live = append(live, hint)
 				pending++
+			} else if isUnclaimed {
+				unclaimed = append(unclaimed, hint)
 			}
 			continue
 		}
@@ -247,7 +334,11 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 			return nil, fmt.Errorf("duplicate runtime collection identity %s", key)
 		}
 		seen[key] = true
-		if container.K8s.Namespace != binding.Namespace || container.K8s.PodName != binding.PodName || container.K8s.PodUID != string(binding.PodUID) || container.K8s.ContainerName != binding.ContainerName {
+		// The runtime reports the kubelet's UID for a mirror pod's container
+		// (an IG enriched from the API may report the API UID): either is the
+		// same pod. Anything else contradicts, as for any pod.
+		runtimeUID := types.UID(container.K8s.PodUID)
+		if container.K8s.Namespace != binding.Namespace || container.K8s.PodName != binding.PodName || (runtimeUID != binding.PodUID && (binding.KubeletPodUID == "" || runtimeUID != binding.KubeletPodUID)) || container.K8s.ContainerName != binding.ContainerName {
 			return nil, fmt.Errorf("runtime/Kubernetes metadata mismatch for %s", key)
 		}
 		if container.CgroupID == 0 || container.Runtime.ContainerPID == 0 || container.Mntns == 0 || container.CgroupV2 == "" || !path.IsAbs(container.CgroupV2) || path.Clean(container.CgroupV2) != container.CgroupV2 || container.CgroupV2 == "/" {
@@ -265,8 +356,8 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 		binding.MountNamespace = container.Mntns
 		result = append(result, binding)
 	}
-	for key := range expected {
-		if !seen[key] {
+	for key, binding := range expected {
+		if !seen[key] && (selector == nil || selector(binding)) {
 			return nil, fmt.Errorf("running Kubernetes container %s missing from runtime discovery", key)
 		}
 	}
@@ -276,12 +367,21 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 		}
 		return result[i].ContainerID < result[j].ContainerID
 	})
-	if pending > 0 {
+	if pending > 0 || len(unclaimed) > 0 {
 		// Non-fatal: the correlated set is complete and still bound; only the
-		// pending containers wait (and keep every policy Ready False).
-		return result, &sandboxpolicy.BindingPendingError{Containers: pending}
+		// pending containers wait (and keep every policy Ready False). An
+		// unclaimed container only keeps an existing binding of its own.
+		return result, &sandboxpolicy.BindingPendingError{Containers: pending, Live: live, Unclaimed: unclaimed}
 	}
 	return result, nil
+}
+
+// mirrorPodKubeletUID is the kubelet's UID of a mirror (static) pod, from its
+// kubernetes.io/config.mirror annotation (the config hash, which the kubelet
+// sets to its own pod UID). Empty for any other pod. It is only a claim: the
+// exec restart fence proves it against the container's pod cgroup.
+func mirrorPodKubeletUID(pod *corev1.Pod) string {
+	return pod.Annotations[corev1.MirrorPodAnnotationKey]
 }
 
 // bindingPending reports whether a live runtime container that is not in the
@@ -290,37 +390,63 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 // selection cannot be evaluated. Settled cases are not pending:
 //   - non-Kubernetes discovery (out of scope);
 //   - kubelet reports the runtime ID Running: API selection already decided;
-//   - terminating: kubelet reports the runtime ID exited, the pod is being
-//     deleted or is terminal, or the pod UID is absent from the node pod list
-//     (containers are listed before pods, so the pod was deleted).
-func bindingPending(container *containercollection.Container, key string, nodePods map[string]*corev1.Pod, namespaceLabels map[string]map[string]string, running, exited map[string]bool, selector func(sandboxpolicy.Binding) bool) bool {
+//   - terminating: kubelet reports the runtime ID exited, or the pod is being
+//     deleted or is terminal;
+//   - no API pod claims its pod UID (as an API UID or as a mirror pod's
+//     kubelet UID) and it is not in the kubelet pod cgroup of that UID: not a
+//     kubelet pod container of this node.
+//
+// A live container in the kubelet pod cgroup of its pod UID that no API pod
+// claims is still running: typically a static pod whose mirror object is
+// absent (deleted, or not yet re-created), or a pod object removed ahead of
+// its containers. It is never settled by the API until the runtime reports it
+// gone: pending when IG's own labels select it (or selection is undecidable
+// without them), otherwise unclaimed (unclaimed true): IG's labels may be
+// stale, so an existing binding of it is kept, but it is not pending.
+func bindingPending(container *containercollection.Container, key string, nodePods, mirrorPods map[string]*corev1.Pod, namespaceLabels map[string]map[string]string, running, exited map[string]bool, selector func(sandboxpolicy.Binding) bool) (pending, unclaimed bool) {
 	k8s := container.K8s
 	if k8s.Namespace == "" && k8s.PodName == "" && k8s.PodUID == "" && k8s.ContainerName == "" {
-		return false
+		return false, false
 	}
 	if running[key] || exited[key] {
-		return false
+		return false, false
 	}
 	kinds := []string{"regular", "init", "ephemeral"}
 	var candidates []sandboxpolicy.Binding
 	if k8s.PodUID != "" {
 		pod, ok := nodePods[k8s.PodUID]
 		if !ok {
-			return false
-		}
-		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-			return false
-		}
-		var declared []string
-		for _, kind := range kinds {
-			if containerDeclared(*pod, kind, k8s.ContainerName) {
-				declared = append(declared, kind)
+			// A mirror pod's container carries the kubelet's UID.
+			if pod, ok = mirrorPods[k8s.PodUID]; ok && pod == nil {
+				return true, false // two mirror pods claim it: undecidable
+			}
+			// The annotation is only a claim: a pod that claims the kubelet
+			// UID under another name is not this container's pod (the real
+			// mirror pod may be absent), so the container stays undecided.
+			if ok && (pod.Namespace != k8s.Namespace || pod.Name != k8s.PodName) {
+				return true, false
 			}
 		}
-		if len(declared) > 0 {
-			kinds = declared
+		if !ok {
+			if _, kubeletPod := learnPodCgroupLayout(container.CgroupV2, types.UID(k8s.PodUID)); !kubeletPod {
+				return false, false
+			}
+			unclaimed = true
+		} else {
+			if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+				return false, false
+			}
+			var declared []string
+			for _, kind := range kinds {
+				if containerDeclared(*pod, kind, k8s.ContainerName) {
+					declared = append(declared, kind)
+				}
+			}
+			if len(declared) > 0 {
+				kinds = declared
+			}
+			candidates = append(candidates, sandboxpolicy.Binding{PodUID: pod.UID, Namespace: pod.Namespace, PodName: pod.Name, ContainerName: k8s.ContainerName, PodLabels: pod.Labels})
 		}
-		candidates = append(candidates, sandboxpolicy.Binding{PodUID: pod.UID, Namespace: pod.Namespace, PodName: pod.Name, ContainerName: k8s.ContainerName, PodLabels: pod.Labels})
 	}
 	// IG's own metadata may predate a label change: either view selecting it
 	// keeps it pending until kubelet reports the runtime ID.
@@ -328,22 +454,22 @@ func bindingPending(container *containercollection.Container, key string, nodePo
 		candidates = append(candidates, sandboxpolicy.Binding{Namespace: k8s.Namespace, PodName: k8s.PodName, ContainerName: k8s.ContainerName, PodLabels: k8s.PodLabels})
 	}
 	if len(candidates) == 0 || k8s.ContainerName == "" {
-		return true
+		return true, false
 	}
 	for _, candidate := range candidates {
 		labels, ok := namespaceLabels[candidate.Namespace]
 		if !ok {
-			return true
+			return true, false
 		}
 		candidate.NamespaceLabels = labels
 		for _, kind := range kinds {
 			candidate.Kind = kind
 			if selector(candidate) {
-				return true
+				return true, false
 			}
 		}
 	}
-	return false
+	return false, unclaimed
 }
 
 func containerDeclared(pod corev1.Pod, kind, name string) bool {
