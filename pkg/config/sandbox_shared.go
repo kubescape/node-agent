@@ -15,6 +15,10 @@ const (
 // sandboxPolicyMaxOwners key (a legacy key nothing reads).
 const SandboxPolicyMaxOwnersDefault = 2
 
+// SandboxPolicyFenceProvisionPathDefault is where the designated fence image
+// ships IG's fence-provision command (build/Dockerfile, FENCE_DESIGNATED).
+const SandboxPolicyFenceProvisionPathDefault = "/usr/bin/fence-provision"
+
 // SandboxSharedImage is one entry of the deprecated
 // sandboxPolicySharedImages key: an image reference, a profile file and a
 // manifest digest. The default build ignores it (the product image is

@@ -123,6 +123,9 @@ type execFenceProbes struct {
 	unsupported func() string
 	sleep       func(context.Context, time.Duration) error
 	retryBound  time.Duration
+	// provision is this start's node-local provisioning run (nil: not
+	// run). It only adds its outcome to the cause, never the class.
+	provision *execFenceProvision
 }
 
 // execFenceParent is the directory of IG's enrolled root, where every
@@ -305,7 +308,23 @@ func liveOtherIncarnation(f execFenceStartup) bool {
 // set), also on a node that probes unsupported (a contradiction), or an
 // absence that cannot be proven (the host bpffs is not verified), leaves an orphaned graph that may keep
 // Strict pods denied: the engine runs, but exec policies stay NotReady.
+//
+// The provisioning outcome (probes.provision) never changes the class: its
+// unsupported-node evidence counts only once absence is proven (a fence-*
+// entry left on such a node stays orphaned), and it is otherwise appended to
+// the cause.
 func classifyExecFenceRefusal(err error, probes execFenceProbes) (execFenceFallback, string) {
+	class, cause := classifyExecFenceRefusalProbed(err, probes)
+	if note := probes.provision.String(); note != "" {
+		if cause == "" {
+			return class, note
+		}
+		cause += "; " + note
+	}
+	return class, cause
+}
+
+func classifyExecFenceRefusalProbed(err error, probes execFenceProbes) (execFenceFallback, string) {
 	if errors.Is(err, rf.ErrRetired) {
 		return execFenceRetiredFallback, "retired by a previous uninstall"
 	}
@@ -313,6 +332,9 @@ func classifyExecFenceRefusal(err error, probes execFenceProbes) (execFenceFallb
 		return execFenceOrphaned, why
 	}
 	if why := probes.unsupported(); why != "" {
+		return execFenceUnavailable, "unsupported node: " + why
+	}
+	if why := probes.provision.unsupported(); why != "" {
 		return execFenceUnavailable, "unsupported node: " + why
 	}
 	return execFenceUnavailable, "not provisioned"

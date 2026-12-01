@@ -85,6 +85,10 @@ type ServiceOptions struct {
 	// Gateway configures the gateway redirect of the http section (off by
 	// default).
 	Gateway GatewayOptions
+	// FenceProvisionPath is IG's fence-provision command, run by the
+	// designated build as a child process before it opens the exec restart
+	// fence (see provisionExecFence). Empty: provisioning is not run.
+	FenceProvisionPath string
 }
 
 // slotSections reports whether a section with node-wide slots is enabled.
@@ -297,7 +301,9 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	// build's when the fence was not adopted.
 	var statusWriter sandboxpolicy.StatusWriter
 	var controllerFence sandboxpolicy.ExecFence
-	s.execFence, statusWriter, controllerFence, err = serviceExecFence(ctx, host.HostRoot, execFenceParent, host.HostProcFs, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic})
+	s.execFence, statusWriter, controllerFence, err = serviceExecFence(ctx, host.HostRoot, execFenceParent, host.HostProcFs, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic}, func(ctx context.Context) *execFenceProvision {
+		return provisionExecFence(ctx, options, execFenceReclaimGate{options: options, getenv: fenceRetirementGetenv, consumer: ownerRetire != nil})
+	})
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
@@ -442,11 +448,18 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 // nil interface, never a nil manager). A refusal is classified from the
 // host bpffs under hostRoot and from fenceParent, the fence-* directory the
 // designated open uses (execFenceParent); see nodeExecFenceProbes.
-func serviceExecFence(ctx context.Context, hostRoot, fenceParent, procRoot string, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
+// provision (nil: none) runs the node-local provisioner first, in the
+// designated build only; its outcome never blocks the open and only adds to
+// the classification's cause.
+func serviceExecFence(ctx context.Context, hostRoot, fenceParent, procRoot string, inner sandboxpolicy.StatusWriter, provision func(context.Context) *execFenceProvision) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
 	if !sandboxpolicy.ExecFenceDesignatedBuild {
 		return nil, inner, nil, nil
 	}
-	fence := newExecFenceManagerProbed(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), openExecFence, nodeExecFenceProbes(hostRoot, fenceParent))
+	probes := nodeExecFenceProbes(hostRoot, fenceParent)
+	if provision != nil {
+		probes.provision = provision(ctx)
+	}
+	fence := newExecFenceManagerProbed(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), openExecFence, probes)
 	return wireExecFence(fence, inner)
 }
 

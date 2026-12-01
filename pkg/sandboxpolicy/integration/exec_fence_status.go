@@ -120,7 +120,11 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 		if fallback == execFenceOrphaned {
 			// Degraded too, so the final AgentStopping report (whose Ready
 			// is kept) still carries the orphan.
-			message := fmt.Sprintf("an exec restart fence graph exists but cannot be adopted (%v); exec policies are enforced only while node-agent runs, and %s until the node reboots or the fence is retired", refusal, execFenceOrphanedStopNote)
+			why := refusal.Error()
+			if cause != "" {
+				why += "; " + cause
+			}
+			message := fmt.Sprintf("an exec restart fence graph exists but cannot be adopted (%s); exec policies are enforced only while node-agent runs, and %s until the node reboots or the fence is retired", why, execFenceOrphanedStopNote)
 			setExecFenceNotReady(status, ExecFenceOrphanedReason, message)
 			setExecFenceDegraded(status, ExecFenceOrphanedReason, message)
 			return w.inner.WriteStatus(ctx, copy)

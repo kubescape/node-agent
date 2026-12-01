@@ -5,6 +5,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -69,11 +70,22 @@ func TestServiceExecFenceWiringByBuild(t *testing.T) {
 				}
 			}
 			probed = nil
-			fence, writer, controllerFence, err := serviceExecFence(ctx, host, parent, "/", inner)
+			// The provisioner runs only in the designated build, before the
+			// open; a crashed child neither fails the wiring nor changes the
+			// class, it only adds its cause.
+			provisions := 0
+			crashed := &execFenceProvision{err: errors.New("signal: segmentation fault")}
+			fence, writer, controllerFence, err := serviceExecFence(ctx, host, parent, "/", inner, func(context.Context) *execFenceProvision {
+				provisions++
+				return crashed
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !sandboxpolicy.ExecFenceDesignatedBuild {
+				if provisions != 0 {
+					t.Fatalf("the default build ran the provisioner %d times", provisions)
+				}
 				if fence != nil || writer != sandboxpolicy.StatusWriter(inner) || controllerFence != nil {
 					t.Fatalf("default build wiring: fence %v, writer %T, controller fence %v; want none", fence, writer, controllerFence)
 				}
@@ -100,8 +112,15 @@ func TestServiceExecFenceWiringByBuild(t *testing.T) {
 			}
 			// On amd64 the canceled open is refused after the object loads;
 			// elsewhere the missing object names an unsupported node.
-			if runtime.GOARCH == "amd64" && cause != tc.cause {
-				t.Fatalf("cause %q, want %q", cause, tc.cause)
+			if provisions != 1 || !strings.HasSuffix(cause, crashed.String()) {
+				t.Fatalf("provisioner ran %d times, cause %q", provisions, cause)
+			}
+			want := crashed.String()
+			if tc.cause != "" {
+				want = tc.cause + "; " + want
+			}
+			if runtime.GOARCH == "amd64" && cause != want {
+				t.Fatalf("cause %q, want %q", cause, want)
 			}
 		})
 	}
