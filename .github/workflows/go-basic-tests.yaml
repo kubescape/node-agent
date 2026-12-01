@@ -104,9 +104,11 @@ jobs:
       - name: Build gadgets
         run: make gadgets SKIP_PRODUCT_IMAGES=1
 
-      # Compare the root barrier copy with the fork at the commit go.mod's
-      # replace pins (the merge of kubescape/inspektor-gadget#43); keep both
-      # in step when the pin moves.
+      # Compare the root barrier copy with the fork's gadgets/common at
+      # 7f7bccc6 (the merge of kubescape/inspektor-gadget#43). go.mod's replace
+      # now pins a later commit (8b17e1357, the merge of kubescape/inspektor-gadget#56) whose
+      # gadgets/common is identical; move this commit with the pin when that
+      # changes.
       - name: Check out the root barrier fork copy (kubescape/inspektor-gadget main)
         run: |
           dir="$RUNNER_TEMP/ig-root-barrier"

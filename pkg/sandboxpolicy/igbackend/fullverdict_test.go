@@ -11,6 +11,7 @@ import (
 	dsapi "github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"github.com/stretchr/testify/require"
 )
 
 func verdictPlan() sandboxpolicy.Plan {
@@ -704,5 +705,102 @@ func TestFullVerdictRejectsWrongSchemaBeforeActivation(t *testing.T) {
 		if err = subscribeFullVerdicts(ds, nil, nil); err == nil {
 			t.Fatalf("accepted wrong type for %s", bad)
 		}
+	}
+}
+
+// An uncertain pass (IG Audit isolation: a rule on UNKNOWN facts neither
+// matched nor failed) is never a known rule or default outcome: reason
+// uncertain_facts, partial matches, the kernel's action, and WouldDeny from
+// uncertain_deny ("may deny") unless a deny was taken.
+func TestFullVerdictUncertainFacts(t *testing.T) {
+	d := verdictDecoder(t, verdictPlan())
+	base := RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Mode: 1, PathResult: -1}, Shared: true, ExecClass: 1, Pass: 0, ExecID: 3, LoadEpoch: 11, Uncertain: 1, FactsUnknown: 0x55}
+	for name, tc := range map[string]struct {
+		change    func(*RawFullVerdict)
+		verdict   api.Action
+		wouldDeny bool
+	}{
+		"audit uncertain allow":          {func(*RawFullVerdict) {}, api.ActionAllow, false},
+		"audit uncertain allow may deny": {func(r *RawFullVerdict) { r.UncertainDeny = 1 }, api.ActionAllow, true},
+		"audit known deny":               {func(r *RawFullVerdict) { r.Deny, r.MatchedRules = 1, [4]uint64{2} }, api.ActionDeny, true},
+		"strict enforced deny":           {func(r *RawFullVerdict) { r.Deny, r.Mode, r.ExecClass, r.MatchedRules = 1, 2, 2, [4]uint64{4} }, api.ActionDeny, false},
+		"strict uncertain allow":         {func(r *RawFullVerdict) { r.Mode, r.ExecClass, r.UncertainDeny = 2, 2, 1 }, api.ActionAllow, true},
+	} {
+		r := base
+		tc.change(&r)
+		v, err := d.Decode(r)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if v.Reason != "uncertain_facts" || v.MatchesComplete || v.Verdict != tc.verdict || v.WouldDeny != tc.wouldDeny || v.Uncertain == nil || !*v.Uncertain || v.FactsUnknown == nil || *v.FactsUnknown != 0x55 {
+			t.Fatalf("%s: %+v", name, v)
+		}
+	}
+	// A certain pass is unchanged: a known allow match stays matching_rule.
+	certain := base
+	certain.Uncertain, certain.Mode, certain.ExecClass, certain.MatchedRules = 0, 2, 2, [4]uint64{1}
+	if v, err := d.Decode(certain); err != nil || v.Reason != "matching_rule" || !v.MatchesComplete {
+		t.Fatalf("certain: %+v %v", v, err)
+	}
+	for name, change := range map[string]func(*RawFullVerdict){
+		"uncertain_deny 2":             func(r *RawFullVerdict) { r.UncertainDeny = 2 },
+		"uncertain_deny not uncertain": func(r *RawFullVerdict) { r.Uncertain, r.UncertainDeny = 0, 1 },
+		"uncertain_deny on a fault":    func(r *RawFullVerdict) { r.Deny, r.Error, r.UncertainDeny = 1, 2, 1 },
+		"uncertain_deny not shared":    func(r *RawFullVerdict) { r.Shared, r.UncertainDeny = false, 1 },
+		"uncertain 2":                  func(r *RawFullVerdict) { r.Uncertain = 2 },
+	} {
+		r := base
+		change(&r)
+		if v, err := d.Decode(r); err == nil {
+			t.Fatalf("%s: accepted %+v", name, v)
+		}
+	}
+}
+
+// uncertain_deny is read in lockstep with the other additive fields.
+func TestReadFullVerdictUncertainDeny(t *testing.T) {
+	ds := sharedVerdictDataSource(t, false, "", "")
+	data, err := ds.NewPacketSingle()
+	require.NoError(t, err)
+	defer ds.Release(data)
+	for name, value := range map[string]uint32{"mode": 1, "exec_class": 1, "uncertain": 1, "uncertain_deny": 1, "facts_unknown": 0x55} {
+		require.NoError(t, ds.GetField(name).PutUint32(data, value))
+	}
+	for name, value := range map[string]uint64{"generation": 7, "cgroup": 19, "exec_id": 9, "load_epoch": 1} {
+		require.NoError(t, ds.GetField(name).PutUint64(data, value))
+	}
+	require.NoError(t, ds.GetField("path_result").PutInt32(data, -1))
+	require.NoError(t, ds.GetField("matched_rules").Set(data, make([]byte, 32)))
+	got, err := ReadFullVerdict(ds, data)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), got.UncertainDeny)
+	v, err := verdictDecoder(t, verdictPlan()).Decode(got)
+	require.NoError(t, err)
+	require.Equal(t, "uncertain_facts", v.Reason)
+	require.True(t, v.WouldDeny)
+	missing := sharedVerdictDataSource(t, false, "uncertain_deny", "")
+	require.Error(t, subscribeFullVerdicts(missing, nil, nil), "a shared schema without uncertain_deny must be refused")
+}
+
+// A known matched deny rule with deny 0 is refused (deny overrides, also
+// under Audit isolation); a known matched allow rule with deny 0 is accepted.
+func TestFullVerdictMatchedDenyRequiresDeny(t *testing.T) {
+	d := verdictDecoder(t, verdictPlan())
+	// verdictPlan rules: 0 allow (enforce), 1 deny (audit), 2 deny (enforce).
+	for _, uncertain := range []uint32{0, 1} {
+		for _, bits := range []uint64{2, 4, 3} {
+			r := RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Mode: 1, PathResult: -1}, MatchedRules: [4]uint64{bits}, Shared: true, ExecClass: 1, ExecID: 3, LoadEpoch: 11, Uncertain: uncertain}
+			if v, err := d.Decode(r); err == nil {
+				t.Fatalf("uncertain %d bits %#x: deny 0 with a matched deny accepted %+v", uncertain, bits, v)
+			}
+		}
+	}
+	allow := RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Mode: 2, PathResult: -1}, MatchedRules: [4]uint64{1}, Shared: true, ExecClass: 2, ExecID: 3, LoadEpoch: 11}
+	if v, err := d.Decode(allow); err != nil || v.Verdict != api.ActionAllow {
+		t.Fatalf("known allow: %+v %v", v, err)
+	}
+	allow.Uncertain = 1
+	if v, err := d.Decode(allow); err != nil || v.Reason != "uncertain_facts" {
+		t.Fatalf("uncertain known allow: %+v %v", v, err)
 	}
 }
