@@ -31,7 +31,9 @@ type fakeSharedSession struct {
 	// refuses a publication of the last compiled input before any commit.
 	inputs        []fullruntime.SharedBindingPolicy
 	publishErrFor func(fullruntime.SharedBindingPolicy) error
-	onPublish     func(fullruntime.SharedCompiled)
+	// compileErr fails Compile (IG answers ErrSharedBindingWithdrawn there).
+	compileErr error
+	onPublish  func(fullruntime.SharedCompiled)
 	// receiptScope overrides the scope PublishCompiled reports;
 	// receiptGeneration (nonzero) offsets the generation it reports.
 	receiptScope      *uint64
@@ -45,6 +47,9 @@ type fakeSharedSession struct {
 func (s *fakeSharedSession) Compile(p fullruntime.SharedBindingPolicy) (fullruntime.SharedCompiled, error) {
 	s.compiles++
 	s.inputs = append(s.inputs, p)
+	if s.compileErr != nil {
+		return fullruntime.SharedCompiled{}, s.compileErr
+	}
 	if p.Source == nil || p.Container == "" {
 		return fullruntime.SharedCompiled{}, fmt.Errorf("fake: invalid policy")
 	}

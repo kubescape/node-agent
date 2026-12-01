@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
 // EnforcementUnavailableError means a policy section cannot be enforced on this
@@ -98,8 +100,65 @@ func (e *BindingRefusedError) Error() string {
 	return fmt.Sprintf("%s binding refused: %s", e.Section, e.Detail)
 }
 
+// ExecBindingTerminal is the Ready reason of a policy whose Audit exec
+// binding IG will never publish again (ExecBindingTerminalError with Audit):
+// for example a refused root-task adoption at its first publication (the
+// container forked or exec'd while it was adopted, typically after an agent
+// restart), or a route IG withdrew after an unconfirmed first publication.
+// The route is gone for the cgroup's lifetime: the container runs without
+// exec coverage, nothing is retried, and coverage returns when the container
+// restarts (a new cgroup binds afresh).
+const ExecBindingTerminal = "ExecBindingTerminal"
+
+// execCoverageEndedMessage is the Ready message of ExecBindingTerminal.
+const execCoverageEndedMessage = "exec coverage ended for this container; it returns when the container restarts"
+
+// ExecBindingTerminalError is an exec binding that can never publish again:
+// IG refused its root-task adoption (the route was withdrawn, or under
+// Strict latched fail-closed until its cgroup is empty) or withdrew its
+// route. Every later publication is refused at once without asking IG.
+// Audit is derived from the binding's current plan on every call (see
+// ExecPlanAuditOnly), never from the class IG latched: only an Audit-only
+// plan reports ExecBindingTerminal, because nothing enforces it. Any other
+// terminal binding stays ProtectionUnconfirmed.
+type ExecBindingTerminalError struct {
+	Audit bool
+	Err   error
+}
+
+func (e *ExecBindingTerminalError) Error() string {
+	if e.Audit {
+		return fmt.Sprintf("%s: %v", execCoverageEndedMessage, e.Err)
+	}
+	return fmt.Sprintf("exec binding can no longer be published (IG refused its adoption or withdrew its route); its protection stays unconfirmed until the container restarts: %v", e.Err)
+}
+
+// ExecPlanAuditOnly reports whether every policy of an exec plan is Audit:
+// Audit mode and no exec rule in Enforce mode (profile sources are already
+// resolved into the plan's rules; compare the exec fence's MayStrict test,
+// fenceCandidate). An empty plan is not Audit-only.
+func ExecPlanAuditOnly(plan Plan) bool {
+	if len(plan.Policies) == 0 {
+		return false
+	}
+	for _, p := range plan.Policies {
+		if p.Mode != api.ModeAudit {
+			return false
+		}
+		for _, rule := range p.Exec.Rules {
+			if rule.Mode == api.RuleEnforce {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (e *ExecBindingTerminalError) Unwrap() error { return e.Err }
+
 // unavailableReason returns the reason and message of a node-wide cause
-// (EnforcementUnavailableError) or of a refused binding (BindingRefusedError).
+// (EnforcementUnavailableError), of a refused binding (BindingRefusedError)
+// or of a refused Audit exec adoption (ExecBindingTerminalError).
 func unavailableReason(err error) (string, string, bool) {
 	var u *EnforcementUnavailableError
 	if errors.As(err, &u) {
@@ -108,6 +167,10 @@ func unavailableReason(err error) (string, string, bool) {
 	var r *BindingRefusedError
 	if errors.As(err, &r) {
 		return r.Reason, r.Error(), true
+	}
+	var t *ExecBindingTerminalError
+	if errors.As(err, &t) && t.Audit {
+		return ExecBindingTerminal, execCoverageEndedMessage, true
 	}
 	return "", "", false
 }

@@ -233,14 +233,38 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 	b.mu.Unlock()
 	defer cancelOperation()
 	defer func() {
+		// A terminal binding is Audit only while both its latched route
+		// (its first and refused plans Audit-only, IG's refusal not
+		// Strict; see sharedInstance.endLocked) and the current plan are
+		// Audit-only: the plan may have changed since the refusal (Audit
+		// to Strict, or Strict to Audit with a latched Strict route). A
+		// refused rebind has no latched route of this agent to vouch for,
+		// so it is never Audit.
+		latchedAudit, cause := fullTerminal(r.instance)
+		audit := cause != nil && latchedAudit && sandboxpolicy.ExecPlanAuditOnly(plan)
+		var terminal *sandboxpolicy.ExecBindingTerminalError
+		if errors.As(resultErr, &terminal) {
+			terminal.Audit = audit
+		}
 		if r.instance != nil {
 			if r.retiring {
 				result.ProtectionUnconfirmed = true
 				return
 			}
+			if audit {
+				// An Audit-only plan whose route IG withdrew: nothing
+				// enforces and nothing remains to confirm
+				// (ExecBindingTerminal), unless a protocol fault is latched.
+				result.ProtectionUnconfirmed = result.ProtectionUnconfirmed || r.protocolFault
+				return
+			}
 			health := r.instance.Check(ctx)
 			result.ProtectionUnconfirmed = result.ProtectionUnconfirmed || r.protocolFault || health != nil
 			resultErr = errors.Join(resultErr, health)
+		} else if terminal != nil {
+			// A rebind IG refused (the cgroup is withdrawn): no route of
+			// this agent can confirm anything.
+			result.ProtectionUnconfirmed = true
 		}
 	}()
 	if !sameFullBindingMetadata(r.binding, binding) {
@@ -266,6 +290,19 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		b.mu.Unlock()
 		r.mu.Unlock()
 		r = next
+	}
+	if _, terminal := fullTerminal(r.instance); terminal != nil {
+		// IG never publishes this binding again: publish nothing, and drop
+		// any candidate the instance has already discarded.
+		if r.pending != 0 && r.instance.PendingGeneration() == 0 {
+			if err := r.catalog.Abort(r.pending); err != nil {
+				r.protocolFault = true
+				return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errors.Join(&sandboxpolicy.ExecBindingTerminalError{Err: terminal}, err)
+			}
+			r.pending = 0
+			r.pendingRevision = ""
+		}
+		return result, errors.Join(&sandboxpolicy.ExecBindingTerminalError{Err: terminal}, pendingError(r))
 	}
 	if r.pending != 0 && r.pendingRevision != plan.Revision && r.instance.Generation() != r.pending {
 		// An uncommitted candidate is not authority to publish a now-superseded
@@ -380,6 +417,10 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 			r.retiring = true
 			if err == nil {
 				err = fmt.Errorf("full engine returned no instance")
+			} else if r.instance == nil && sharedTerminal(err) {
+				// IG refused the rebind of a withdrawn cgroup: terminal for
+				// the container's lifetime, refused again at each refresh.
+				err = &sandboxpolicy.ExecBindingTerminalError{Err: err}
 			}
 			return result, errors.Join(err, b.stop(ctx, k, r))
 		}
@@ -407,11 +448,20 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		result.Committed = true
 		result.ActiveRevision = r.revision
 	}
-	if r.revision == "" && r.pending == 0 {
+	if _, cause := fullTerminal(r.instance); r.revision == "" && r.pending == 0 && cause == nil {
 		r.retiring = true
 		err = errors.Join(err, b.stop(ctx, k, r))
 	}
 	return result, errors.Join(err, pendingError(r))
+}
+
+// fullTerminal reports whether the instance's latched route can only audit
+// and its latched terminal refusal (FullTerminalReporter), or nil.
+func fullTerminal(instance FullInstance) (bool, error) {
+	if reporter, ok := instance.(FullTerminalReporter); ok {
+		return reporter.TerminalError()
+	}
+	return false, nil
 }
 
 func pendingError(r *fullRecord) error {
