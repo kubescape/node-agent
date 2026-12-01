@@ -27,6 +27,8 @@ type fakeSharedSession struct {
 	// stale: PublishCompiled refusals as stale (another commit moved the route).
 	stale      int
 	publishErr error
+	// compileErr fails Compile (IG answers ErrSharedBindingWithdrawn there).
+	compileErr error
 	onPublish  func(fullruntime.SharedCompiled)
 	// receiptScope overrides the scope PublishCompiled reports;
 	// receiptGeneration (nonzero) offsets the generation it reports.
@@ -40,6 +42,9 @@ type fakeSharedSession struct {
 
 func (s *fakeSharedSession) Compile(p fullruntime.SharedBindingPolicy) (fullruntime.SharedCompiled, error) {
 	s.compiles++
+	if s.compileErr != nil {
+		return fullruntime.SharedCompiled{}, s.compileErr
+	}
 	if p.Source == nil || p.Container == "" {
 		return fullruntime.SharedCompiled{}, fmt.Errorf("fake: invalid policy")
 	}

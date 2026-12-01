@@ -630,6 +630,15 @@ type sharedInstance struct {
 	// fails while it is set; only a later clean commit (the compiled
 	// generation, the registered nonzero scope) clears it.
 	fault error
+	// terminal latches IG's refusal of a binding it will never publish
+	// again (a refused root-task adoption, a withdrawn route; see
+	// sharedTerminal): every later publication is refused without calling
+	// IG. terminalAudit: the latched route can only audit (the first
+	// published plan, whose class IG froze for the route, and the refused
+	// plan were Audit-only, and IG did not report a Strict adoption); the
+	// backend also requires its current plan to be Audit-only.
+	terminal      error
+	terminalAudit bool
 	// Verdicts before the scope is known (the live commit-to-receipt window):
 	// at most one report per sharedUnboundReportInterval, the rest counted.
 	unknownReported   time.Time
@@ -639,6 +648,7 @@ type sharedInstance struct {
 var _ FullInstance = (*sharedInstance)(nil)
 var _ FullPlanUpdater = (*sharedInstance)(nil)
 var _ FullPendingAborter = (*sharedInstance)(nil)
+var _ FullTerminalReporter = (*sharedInstance)(nil)
 
 func (i *sharedInstance) deliver(raw RawFullVerdict) {
 	i.genMu.Lock()
@@ -787,6 +797,9 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	if i.removed {
 		return fullruntime.PublicationResult{}, fmt.Errorf("shared binding removed")
 	}
+	if i.terminal != nil {
+		return fullruntime.PublicationResult{}, &sandboxpolicy.ExecBindingTerminalError{Err: i.terminal}
+	}
 	if err := fullpolicy.ValidateKernelProgram(program); err != nil {
 		return fullruntime.PublicationResult{}, err
 	}
@@ -806,6 +819,10 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	for attempt := 0; attempt < SharedPublishAttempts; attempt++ {
 		compiled, err := i.session.Compile(input)
 		if err != nil {
+			if sharedTerminal(err) {
+				i.endLocked(0, err, plan)
+				return fullruntime.PublicationResult{}, &sandboxpolicy.ExecBindingTerminalError{Err: err}
+			}
 			return fullruntime.PublicationResult{}, err
 		}
 		if compiled.Program == nil || compiled.Generation == 0 || !reflect.DeepEqual(compiled.Program.Rules, program.Rules) {
@@ -821,6 +838,12 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			i.unstage(compiled.Generation)
 			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
 			continue
+		}
+		if sharedTerminal(err) {
+			// IG withdrew the route or latched it until the cgroup is
+			// empty: nothing of this publication can commit later.
+			i.endLocked(compiled.Generation, err, plan)
+			return fullruntime.PublicationResult{}, &sandboxpolicy.ExecBindingTerminalError{Err: err}
 		}
 		if err != nil {
 			// The outcome may be unknown (the kernel may have committed):
@@ -869,10 +892,49 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	return fullruntime.PublicationResult{}, fmt.Errorf("shared compilation stale after %d attempts: %w", SharedPublishAttempts, fullruntime.ErrSharedCompiledStale)
 }
 
+// sharedTerminal reports an IG refusal after which the binding never
+// publishes again: a refused root-task adoption (its route withdrawn, or
+// under Strict latched fail-closed until the cgroup is empty) or a withdrawn
+// route (also IG's answer to every publication after an unconfirmed first
+// one, and to a rebind of the cgroup).
+func sharedTerminal(err error) bool {
+	return errors.As(err, new(*fullruntime.ErrSharedAdoptionRefused)) || errors.Is(err, fullruntime.ErrSharedBindingWithdrawn)
+}
+
+// endLocked latches IG's terminal refusal of a publication of plan and
+// discards the pending publication with its route staging (route 0: nothing
+// of this attempt was staged). The latched route is Audit only if plan and
+// the first published plan (i.plan: IG froze the route's class at the first
+// publication) were Audit-only and IG did not refuse a Strict adoption
+// (AdoptionRefusedIdentity never reports Audit: Strict, the safe direction).
+func (i *sharedInstance) endLocked(route uint64, terminal error, plan sandboxpolicy.Plan) {
+	if route != 0 {
+		i.unstage(route)
+	}
+	if i.pending != 0 && i.pendingRoute != route {
+		i.unstage(i.pendingRoute)
+	}
+	i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
+	var adoption *fullruntime.ErrSharedAdoptionRefused
+	i.terminal = terminal
+	i.terminalAudit = sandboxpolicy.ExecPlanAuditOnly(plan) && sandboxpolicy.ExecPlanAuditOnly(i.plan) && (!errors.As(terminal, &adoption) || adoption.Audit)
+}
+
+// TerminalError reports whether the latched route can only audit and IG's
+// latched terminal refusal (nil: none).
+func (i *sharedInstance) TerminalError() (audit bool, cause error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.terminalAudit, i.terminal
+}
+
 // Resume republishes a publication whose outcome was unknown.
 func (i *sharedInstance) Resume(ctx context.Context) (fullruntime.PublicationResult, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.terminal != nil {
+		return fullruntime.PublicationResult{}, &sandboxpolicy.ExecBindingTerminalError{Err: i.terminal}
+	}
 	if i.pending == 0 {
 		return fullruntime.PublicationResult{}, fmt.Errorf("shared publication has nothing pending")
 	}

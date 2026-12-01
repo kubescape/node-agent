@@ -537,6 +537,30 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
 - node-agent is a "report NotReady" host in the sense of IG's host contract:
   a Strict adoption refusal does not fail the container start. The binding
   stays unprotected and its policy is reported NotReady.
+- A refused root-task adoption (IG `ErrSharedAdoptionRefused`, for example
+  `AdoptionCloneRefused` when the container forks or execs while a restarted
+  agent adopts it) is terminal for that container: IG withdraws its route for
+  the cgroup's lifetime (under Strict, after holding it latched fail-closed
+  until the cgroup is empty). The agent publishes nothing more for the
+  binding and keeps nothing pending; a route IG later answers with
+  `ErrSharedBindingWithdrawn` (also after an unconfirmed first publication)
+  is terminal the same way. The reason follows the binding's current exec
+  plan and the route IG latched, never IG's class alone: while the current
+  plan, the binding's first published plan (IG freezes the route's class at
+  the first publication) and the refused plan are all Audit-only (Audit mode,
+  no Enforce exec rule) and IG did not refuse a Strict adoption, Ready is
+  False with reason `ExecBindingTerminal` ("exec coverage ended for this
+  container; it returns when the container restarts"). Otherwise (a Strict
+  plan, also after an Audit to Strict edit) the binding stays
+  `ProtectionUnconfirmed`. If such a binding is withdrawn and selected again
+  while the container lives, IG refuses the rebind
+  (`ErrSharedBindingWithdrawn`) at each refresh, and the binding reports
+  `ProtectionUnconfirmed` (whatever its plan: no route of this agent vouches
+  for it). Known limit: a policy that also binds another section (privilege,
+  network, file) commits in part and reports `ProtectionUnconfirmed`, as for
+  `ExecBindingCapacityExhausted` (the safe direction). Coverage returns when
+  the container restarts (a new cgroup binds afresh); the binding is removed
+  when the container ends.
 - Node Ready (`NodeEnforcer.Ready`) fails on startup or attach receipts, the
   reaper, the witnesses (credit at exit, exec capsule, birth park, facts), a
   fail-closed NotReady or Unknown window, a refused Strict namespace, and
