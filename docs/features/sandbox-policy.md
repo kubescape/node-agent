@@ -1454,13 +1454,16 @@ The product exec engine is not pinned. It stops with the agent process.
 When node-agent returns, the designated build refuses to adopt each of the
 following, and never creates a fence graph:
 
-- an absent graph (no `fence-*` entry at all): it runs the product exec
+- an absent graph (no `fence-*` entry at all, seen on the host bpffs: the
+  deepest existing ancestor of `/sys/fs/bpf/kubescape` must be bpffs, else
+  absence is unproven and the graph is treated as orphaned, below): it runs the product exec
   engine without the fence, Ready from the engine, `Degraded`
   `ExecFenceUnavailable` (not provisioned);
 - a retired graph: the same, plus `ExecFenceRetired`;
 - a graph whose enrollment anchor names another boot (bpffs pins do not
   survive a reboot, so the graph itself is from this boot), or a leftover
-  `fence-*` entry: it runs the
+  `fence-*` entry, or a host bpffs that cannot be verified (not mounted into
+  the agent): it runs the
   product exec engine too, but exec policies report Ready False
   `ExecFenceOrphaned`, since an armed leftover graph may still deny exec in
   Strict pods. Reboot (or retire and remove it, above) to clear it.

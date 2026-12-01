@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"golang.org/x/sys/unix"
 )
 
 // NewService's build-dependent exec fence wiring. The default build has no
@@ -25,6 +26,10 @@ func TestServiceExecFenceWiringByBuild(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	inner := &sandboxpolicy.DynamicStatusWriter{}
+	// The temporary fence parent stands in for the host bpffs.
+	prev := fenceFsType
+	fenceFsType = func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil }
+	t.Cleanup(func() { fenceFsType = prev })
 	// A host root whose BPF LSM is active and whose cgroup mount is absent
 	// (not provably v1), and an injected fence parent: the class depends
 	// only on the fence-* entries.

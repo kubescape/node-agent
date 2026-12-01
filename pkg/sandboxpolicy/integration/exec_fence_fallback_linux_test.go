@@ -33,7 +33,7 @@ import (
 // wait.
 func fakeExecFenceProbes(absent bool, unsupported string) execFenceProbes {
 	return execFenceProbes{
-		graphAbsent: func() bool { return absent },
+		graphAbsent: func() (bool, string) { return absent, "" },
 		unsupported: func() string { return unsupported },
 		sleep:       func(context.Context, time.Duration) error { return nil },
 		retryBound:  execFenceRetryBound,
@@ -284,14 +284,16 @@ func TestWireExecFenceControllerOnlyWhenAdopted(t *testing.T) {
 
 // Absence needs proof: a missing parent or one without any fence-* entry.
 func TestFenceSetsAbsent(t *testing.T) {
+	isBPFFS := func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil }
+	absent := func(parent string) bool { a, _ := fenceSetsAbsent(parent, isBPFFS); return a }
 	dir := t.TempDir()
-	if !fenceSetsAbsent(filepath.Join(dir, "missing")) || !fenceSetsAbsent(dir) {
-		t.Fatal("missing or empty parent not absent")
+	if !absent(filepath.Join(dir, "missing", "deeper")) || !absent(dir) {
+		t.Fatal("missing or empty parent on bpffs not absent")
 	}
 	if err := os.Mkdir(filepath.Join(dir, "kubescape-sandbox"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if !fenceSetsAbsent(dir) {
+	if !absent(dir) {
 		t.Fatal("a non-fence entry is not a fence")
 	}
 	for _, name := range []string{"fence-v3-enrolled-v1_tmp", "fence-v3-enrolled-v1", "fence-v2"} {
@@ -299,7 +301,7 @@ func TestFenceSetsAbsent(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(sub, name), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if fenceSetsAbsent(sub) {
+		if absent(sub) {
 			t.Fatalf("%s counted as absent", name)
 		}
 	}
@@ -307,8 +309,39 @@ func TestFenceSetsAbsent(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if fenceSetsAbsent(file) {
+	if absent(file) {
 		t.Fatal("a read error proved absence")
+	}
+}
+
+// A missing fence proves nothing unless the deepest existing ancestor is the
+// host bpffs.
+func TestFenceSetsAbsentRequiresBPFFS(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "kubescape")
+	var asked string
+	tmpfs := func(p string) (int64, error) { asked = p; return unix.TMPFS_MAGIC, nil }
+	if a, why := fenceSetsAbsent(missing, tmpfs); a || !strings.Contains(why, "bpffs") || asked != dir {
+		t.Fatalf("non-bpffs root: absent=%v why=%q asked=%q", a, why, asked)
+	}
+	if a, why := fenceSetsAbsent(dir, tmpfs); a || why == "" {
+		t.Fatalf("empty existing non-bpffs parent: absent=%v why=%q", a, why)
+	}
+	failing := func(string) (int64, error) { return 0, errors.New("boom") }
+	if a, why := fenceSetsAbsent(missing, failing); a || !strings.Contains(why, "boom") {
+		t.Fatalf("statfs error: absent=%v why=%q", a, why)
+	}
+	// Classification: orphaned, with the cause, when bpffs is unverified.
+	probes := fakeExecFenceProbes(true, "")
+	probes.graphAbsent = func() (bool, string) { return fenceSetsAbsent(missing, tmpfs) }
+	if class, cause := classifyExecFenceRefusal(errors.New("refused"), probes); class != execFenceOrphaned || !strings.Contains(cause, "bpffs") {
+		t.Fatalf("class=%v cause=%q", class, cause)
+	}
+	probes.graphAbsent = func() (bool, string) {
+		return fenceSetsAbsent(missing, func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil })
+	}
+	if class, cause := classifyExecFenceRefusal(errors.New("refused"), probes); class != execFenceUnavailable || cause != "not provisioned" {
+		t.Fatalf("class=%v cause=%q", class, cause)
 	}
 }
 

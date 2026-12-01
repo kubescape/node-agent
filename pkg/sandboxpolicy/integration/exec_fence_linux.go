@@ -115,8 +115,9 @@ const (
 // retry (replaced in tests).
 type execFenceProbes struct {
 	// graphAbsent: no fence graph and no fence-* sibling in the parent
-	// directory of IG's enrolled root. False when that cannot be proven.
-	graphAbsent func() bool
+	// directory of IG's enrolled root, seen on the host bpffs. When it cannot
+	// be proven, why names the cause ("" when a fence-* entry exists).
+	graphAbsent func() (absent bool, why string)
 	// unsupported names why no fence can run on this node, or "". Consulted
 	// only once absence is proven, so it only names the cause.
 	unsupported func() string
@@ -132,29 +133,65 @@ var execFenceParent = filepath.Dir(enrolledFenceRoot)
 // securityfs and cgroup2 mounts are visible, parent is execFenceParent.
 func nodeExecFenceProbes(hostRoot, parent string) execFenceProbes {
 	return execFenceProbes{
-		graphAbsent: func() bool { return fenceSetsAbsent(parent) },
+		graphAbsent: func() (bool, string) { return fenceSetsAbsent(parent, fenceFsType) },
 		unsupported: func() string { return execFenceNodeUnsupported(hostRoot) },
 		sleep:       sleepContext,
 		retryBound:  execFenceRetryBound,
 	}
 }
 
-// fenceSetsAbsent: parent does not exist, or holds no fence-* entry (graph,
-// pending _tmp set or another ABI). A read error proves nothing.
-func fenceSetsAbsent(parent string) bool {
+// fenceFsType is the production filesystem type probe (replaced in tests that
+// use a temporary fence parent).
+var fenceFsType = bpffsStatfsType
+
+// bpffsStatfsType is the statfs filesystem type of path.
+func bpffsStatfsType(path string) (int64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Type), nil
+}
+
+// fenceSetsAbsent: parent holds no fence-* entry (graph, pending _tmp set or
+// another ABI), or does not exist, and the deepest existing ancestor of parent
+// is bpffs. Without that, a missing entry proves nothing about the host: the
+// agent may not see the host bpffs while an armed fence holds Strict pods. A
+// read or statfs error proves nothing either; why then names the cause.
+func fenceSetsAbsent(parent string, fsType func(string) (int64, error)) (bool, string) {
+	anchor := parent
+	for {
+		if _, err := os.Stat(anchor); err == nil {
+			break
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return false, fmt.Sprintf("cannot verify the host bpffs at %s: %v", anchor, err)
+		}
+		next := filepath.Dir(anchor)
+		if next == anchor {
+			return false, "cannot verify the host bpffs: no existing ancestor of " + parent
+		}
+		anchor = next
+	}
+	typ, err := fsType(anchor)
+	if err != nil {
+		return false, fmt.Sprintf("cannot verify the host bpffs at %s: %v", anchor, err)
+	}
+	if typ != unix.BPF_FS_MAGIC {
+		return false, fmt.Sprintf("cannot verify the host bpffs: %s is not bpffs", anchor)
+	}
 	entries, err := os.ReadDir(parent)
 	if errors.Is(err, fs.ErrNotExist) {
-		return true
+		return true, ""
 	}
 	if err != nil {
-		return false
+		return false, fmt.Sprintf("cannot read %s: %v", parent, err)
 	}
 	for _, e := range entries {
 		if strings.HasPrefix(e.Name(), "fence-") {
-			return false
+			return false, ""
 		}
 	}
-	return true
+	return true, ""
 }
 
 // execFenceNodeUnsupported names why no exec restart fence can run on this
@@ -247,14 +284,14 @@ func liveOtherIncarnation(f execFenceStartup) bool {
 // unsupported node when there is one). Any present fence-* entry
 // (enrollment mismatch, another boot, object skew, a leftover or pending
 // set), also on a node that probes unsupported (a contradiction), or an
-// absence that cannot be proven, leaves an orphaned graph that may keep
+// absence that cannot be proven (the host bpffs is not verified), leaves an orphaned graph that may keep
 // Strict pods denied: the engine runs, but exec policies stay NotReady.
 func classifyExecFenceRefusal(err error, probes execFenceProbes) (execFenceFallback, string) {
 	if errors.Is(err, rf.ErrRetired) {
 		return execFenceRetiredFallback, "retired by a previous uninstall"
 	}
-	if !probes.graphAbsent() {
-		return execFenceOrphaned, ""
+	if absent, why := probes.graphAbsent(); !absent {
+		return execFenceOrphaned, why
 	}
 	if why := probes.unsupported(); why != "" {
 		return execFenceUnavailable, "unsupported node: " + why
