@@ -917,8 +917,12 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
 		if input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable) && !errors.As(err, &outcomeUnknown) {
 			// Refused before any command, or a kernel refusal that BPF
-			// undid: nothing was committed.
+			// undid: nothing was committed. An older unknown outcome is
+			// replaced by this publication, so its staging goes too.
 			i.unstage(compiled.Generation)
+			if i.pending != 0 && i.pendingRoute != compiled.Generation {
+				i.unstage(i.pendingRoute)
+			}
 			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
 			if errors.Is(err, fullruntime.ErrSharedRetryableRefusal) && !retriedGate {
 				// A transient kernel refusal: try the gate once more.
@@ -926,10 +930,11 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 				attempt--
 				continue
 			}
-			// No sealed image set: publish without the gate. The next
-			// revision tries the gate again (IG builds the image set again
-			// until one is sealed); an unchanged revision is not published
-			// again. A policy that itself needs the index is refused again.
+			// No sealed image set: publish without the gate. IG keeps a
+			// binding's image set for the container's life (a revision does
+			// not build it again), so the gate returns only with a new
+			// binding (a container start). A policy that itself needs the
+			// index is refused again.
 			input.ExecMap = fullruntime.SharedExecMap{}
 			attempt-- // once (Judge is now off): not a stale race
 			continue

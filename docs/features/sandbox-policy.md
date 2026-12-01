@@ -1091,10 +1091,10 @@ filesystem, or a kernel whose overlay probe failed), IG refuses the gate. node-a
 publishes the exec section without it: the exec allowlist still enforces, but mappings are
 not judged. The status reports this in the `ExecMappingsNotEnforceable` condition (reason
 `NoImageIndex`, "mappings: NotEnforceable (no image index)") with the number of bindings.
-The policy stays Ready. node-agent tries the gate again on the next change of the
-binding's exec plan. An unchanged exec plan is not published again (a change to a
-privilege, network or file policy alone does not republish it), so the binding stays
-without the gate until an exec plan change or a container start finds an image index. A transient
+The policy stays Ready. IG keeps a binding's image set for the container's life
+(a revision does not build it again), so the binding stays without the gate until its
+container starts again. node-agent still asks for the gate on every publish of the exec
+plan. A transient
 failure to build the index (for example a containerd error) also ends in this state.
 
 Known limits:

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
@@ -51,8 +52,8 @@ func TestSharedEngineExecMapWithoutImageIndex(t *testing.T) {
 	if last.ExecMap.Judge || s.route != 10 {
 		t.Fatalf("last input %+v, route %d", last.ExecMap, s.route)
 	}
-	// A revision tries the gate again and falls back again while there is
-	// still no index.
+	// A revision tries the gate again and falls back again: IG keeps the
+	// binding's image set for the container's life, so the index stays absent.
 	next := singlePlan()
 	next.Revision, next.Policies[0].Revision = "next", "policy-next"
 	before := len(s.inputs)
@@ -136,7 +137,9 @@ func TestSharedEngineExecMapUnknownOutcomeKeepsGate(t *testing.T) {
 	}
 }
 
-// After a fallback, a revision that the gate accepts clears the state.
+// After a fallback, a revision that the gate accepts clears the state. (IG at
+// the pin never accepts it for the same binding: a revision keeps the image
+// set. node-agent still asks for the gate on every publish.)
 func TestSharedEngineExecMapGateReturns(t *testing.T) {
 	f := newSharedFixture(t)
 	index := false
@@ -158,6 +161,28 @@ func TestSharedEngineExecMapGateReturns(t *testing.T) {
 	s := f.node.sessions[0]
 	if !r.Committed || r.ExecMappingsNotEnforceable || !s.inputs[len(s.inputs)-1].ExecMap.Judge {
 		t.Fatalf("revision %+v inputs %+v", r, s.inputs)
+	}
+}
+
+// A terminal refusal (IG withdrew or latched the route) wins over the
+// image-index fallback, also when the error wraps both: the route is never
+// published again without the gate.
+func TestSharedEngineExecMapTerminalBeatsFallback(t *testing.T) {
+	f := newSharedFixture(t)
+	f.node.onBind = func(s *fakeSharedSession) {
+		s.publishErrFor = func(fullruntime.SharedBindingPolicy) error {
+			return fmt.Errorf("publish slot 0: %w: %w", fullruntime.ErrSharedBindingWithdrawn, fullruntime.ErrSharedImageIndexUnavailable)
+		}
+	}
+	r, err := f.backend.Replace(context.Background(), f.binding, singlePlan())
+	var terminal *sandboxpolicy.ExecBindingTerminalError
+	if r.Committed || r.ExecMappingsNotEnforceable || !errors.As(err, &terminal) {
+		t.Fatalf("terminal refusal: %+v %v", r, err)
+	}
+	for _, in := range f.node.sessions[0].inputs {
+		if !in.ExecMap.Judge {
+			t.Fatalf("published without the gate after a terminal refusal: %+v", f.node.sessions[0].inputs)
+		}
 	}
 }
 
