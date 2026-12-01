@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"strings"
@@ -23,7 +24,8 @@ import (
 // TestExecSlotRecycleE2EKernel checks that a refused adoption frees its
 // binding slot: one engine, IG_EXEC_E2E_ROUNDS rounds, each for two refusals:
 //
-//	fork    the init forked before Bind (AdoptionCloneRefused)
+//	fork    the init forked before Bind: IG's first adoption pass finds a
+//	        second task in the cgroup (AdoptionIdentity)
 //	userns  the init enters a new user namespace after node-agent's last
 //	        lease Check, before IG's adoption finish
 //	        (AdoptionUserNamespaceNotHost)
@@ -47,6 +49,7 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 		_, err := fmt.Sscan(v, &rounds)
 		require.NoError(t, err)
 	}
+	require.Positive(t, rounds, "IG_EXEC_E2E_ROUNDS")
 	if v := os.Getenv("IG_EXEC_E2E_RACE_AT"); v != "" {
 		_, err := fmt.Sscan(v, &raceAt)
 		require.NoError(t, err)
@@ -85,16 +88,21 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 		t.Logf("source close: %v", source.Close())
 	}()
 	pods := os.Getenv("IG_EXEC_E2E_PODS")
+	remove := func(name string) error {
+		out, err := exec.Command(pods, "remove", name).CombinedOutput()
+		t.Logf("remove %s: %v %s", name, err, strings.TrimSpace(string(out)))
+		return err
+	}
+	// create registers the pod's removal before it starts it, so a failure
+	// later in the round never leaves it running; the round still removes
+	// it explicitly where it checks the slot release.
 	create := func(name, kind string) string {
+		t.Cleanup(func() { _ = remove(name) })
 		out, err := exec.Command(pods, "create", name, kind).Output()
 		require.NoError(t, err, "create %s", name)
 		id := strings.TrimSpace(string(out))
 		require.True(t, fullContainerID(id), "create %s: %q", name, id)
 		return id
-	}
-	remove := func(name string) {
-		out, err := exec.Command(pods, "remove", name).CombinedOutput()
-		t.Logf("remove %s: %v %s", name, err, strings.TrimSpace(string(out)))
 	}
 	bind := func(id string, race bool) (sandboxpolicy.Binding, error) {
 		evidence, err := source.source.Evidence(ctx, id)
@@ -102,21 +110,7 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 		wrapped.checks.Store(0)
 		wrapped.raceAt, wrapped.race = 0, nil
 		if race {
-			pid := evidence.PID
-			wrapped.raceAt, wrapped.race = raceAt, func() error {
-				before, _ := os.Readlink(fmt.Sprintf("/proc/%d/ns/user", pid))
-				if err := os.WriteFile(fmt.Sprintf("/proc/%d/root/tmp/ctl", pid), []byte("race\n"), 0); err != nil {
-					return err
-				}
-				for range 300 {
-					if now, _ := os.Readlink(fmt.Sprintf("/proc/%d/ns/user", pid)); now != before {
-						t.Logf("RACE: init %d user namespace %s -> %s after lease Check %d", pid, before, now, raceAt)
-						return nil
-					}
-					time.Sleep(10 * time.Millisecond)
-				}
-				return fmt.Errorf("race trigger: init user namespace did not change")
-			}
+			wrapped.raceAt, wrapped.race = raceAt, e2eRaceTrigger(t, evidence.PID, raceAt)
 		}
 		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", evidence.PID))
 		require.NoError(t, err)
@@ -150,16 +144,24 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 		return out
 	}
 	health := func(label string) { t.Logf("SLOT %s node %s", label, degraded()) }
+	// waitEmpty waits up to 30 s for the cgroup to be empty or gone; any
+	// other read error never counts as empty.
 	waitEmpty := func(path string) {
+		var last error
 		for range 300 {
 			data, err := os.ReadFile("/sys/fs/cgroup" + path + "/cgroup.procs")
-			if err != nil || strings.TrimSpace(string(data)) == "" {
-				t.Logf("cgroup %s empty or gone (%v)", path, err)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				t.Logf("cgroup %s gone", path)
+				return
+			case err == nil && strings.TrimSpace(string(data)) == "":
+				t.Logf("cgroup %s empty", path)
 				return
 			}
+			last = err
 			time.Sleep(100 * time.Millisecond)
 		}
-		t.Fatalf("cgroup %s did not empty", path)
+		t.Fatalf("cgroup %s did not empty in 30 s (last read error: %v)", path, last)
 	}
 	// recycle runs one refusal of kind and reports whether its slot was
 	// released and both fresh pods then bound.
@@ -173,13 +175,13 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 			reason = adoption.Reason
 		}
 		t.Logf("SLOT round %d %s init: err=%v adoption=%q", round, kind, err, reason)
-		want := map[string]string{"fork": "", "userns": fullruntime.AdoptionUserNamespaceNotHost}[kind]
-		if err == nil || (want != "" && reason != want) {
+		want := map[string]string{"fork": fullruntime.AdoptionRefusedIdentity, "userns": fullruntime.AdoptionUserNamespaceNotHost}[kind]
+		if err == nil || reason != want {
 			t.Logf("SLOT round %d %s: want an adoption refusal %q", round, kind, want)
 			ok = false
 		}
 		health(fmt.Sprintf("round %d %s after refusal", round, kind))
-		remove(name)
+		require.NoError(t, remove(name), "remove refused pod %s", name)
 		waitEmpty(refusedBinding.CgroupPath)
 		_, werr := backend.Withdraw(ctx, refusedBinding)
 		t.Logf("SLOT round %d %s withdraw refused binding: %v", round, kind, werr)
@@ -210,7 +212,7 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 			if err != nil {
 				ok = false
 				_, _ = backend.Withdraw(ctx, b)
-				remove(pod)
+				require.NoError(t, remove(pod), "remove fresh pod %s", pod)
 				continue
 			}
 			bound = append(bound, b)
@@ -220,7 +222,8 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 			t.Logf("SLOT round %d %s withdraw fresh %s: %v", round, kind, b.ContainerID[:8], err)
 		}
 		for j := 1; j <= 2; j++ {
-			remove(fmt.Sprintf("serve-%s-%d-%d", kind, round, j))
+			pod := fmt.Sprintf("serve-%s-%d-%d", kind, round, j)
+			require.NoError(t, remove(pod), "remove fresh pod %s", pod)
 		}
 		for _, b := range bound {
 			waitEmpty(b.CgroupPath)

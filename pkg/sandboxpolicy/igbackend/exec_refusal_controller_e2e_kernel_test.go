@@ -127,26 +127,7 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 	refused := bindingOf(id, os.Getenv("IG_EXEC_E2E_POD_NAME"), os.Getenv("IG_EXEC_E2E_POD_UID"))
 	proc := func(pid uint32, name string) string { return fmt.Sprintf("/proc/%d/%s", pid, name) }
 
-	wrapped := &e2eSource{inner: source, raceAt: raceAt, race: func() error {
-		read := func() string {
-			u, _ := os.Readlink(proc(refused.PID, "ns/user"))
-			m, _ := os.Readlink(proc(refused.PID, "ns/mnt"))
-			r, _ := os.Readlink(proc(refused.PID, "root"))
-			return u + " " + m + " root=" + r
-		}
-		before := read()
-		if err := os.WriteFile(proc(refused.PID, "root/tmp/ctl"), []byte("race\n"), 0); err != nil {
-			return err
-		}
-		for range 300 {
-			if now := read(); now != before {
-				t.Logf("RACE: init changed after lease Check %d: %s -> %s", raceAt, before, now)
-				return nil
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		return fmt.Errorf("race trigger: init did not change")
-	}}
+	wrapped := &e2eSource{inner: source, raceAt: raceAt, race: e2eRaceTrigger(t, refused.PID, raceAt)}
 	verdicts := &e2eReceiver{}
 	full, err := NewFull(engine, wrapped, verdicts, func(err error) { t.Logf("backend report: %v", err) })
 	require.NoError(t, err)
@@ -221,29 +202,31 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 		fail("refused cgroup %d listed in IG's slot status: %v, want %v", refused.CgroupID, listed, igRefusal)
 	}
 
+	// create registers the pod's removal before it starts it, so a later
+	// failure never leaves it running.
 	create := func(name string) sandboxpolicy.Binding {
+		t.Cleanup(func() {
+			out, err := exec.Command(pods, "remove", name).CombinedOutput()
+			t.Logf("remove %s: %v %s", name, err, strings.TrimSpace(string(out)))
+		})
 		out, err := exec.Command(pods, "create", name, "serve").Output()
 		require.NoError(t, err, "create %s", name)
 		cid := strings.TrimSpace(string(out))
 		require.True(t, fullContainerID(cid), "create %s: %q", name, cid)
 		return bindingOf(cid, "slot-"+name, "uid-slot-"+name)
 	}
-	a, b := create("fresh-a"), create("fresh-b")
-	defer func() {
-		for _, n := range []string{"fresh-a", "fresh-b"} {
-			out, err := exec.Command(pods, "remove", n).CombinedOutput()
-			t.Logf("remove %s: %v %s", n, err, strings.TrimSpace(string(out)))
-		}
-	}()
+	a := create("fresh-a")
+	b := create("fresh-b")
 	// protected runs the denied path in each fresh pod and counts the pods
 	// whose exec was enforced (Strict: denied; Audit: ran) and reported a
-	// deny / would-deny verdict from their own cgroup.
+	// deny / would-deny verdict from their own cgroup. It waits up to 10 s
+	// for both verdicts: a pod without one after that is unprotected.
 	protected := func(label string) int {
 		mark := verdicts.count()
 		outs := map[uint64]string{}
 		for _, f := range []sandboxpolicy.Binding{a, b} {
 			before, _ := os.ReadFile(proc(f.PID, "root/tmp/result"))
-			require.NoError(t, os.WriteFile(proc(f.PID, "root/tmp/ctl"), []byte("go\n"), 0))
+			require.NoError(t, e2eSend(f.PID, "go"))
 			var out string
 			for range 200 {
 				data, _ := os.ReadFile(proc(f.PID, "root/tmp/result"))
@@ -254,15 +237,18 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 			}
 			outs[f.CgroupID] = out
 		}
-		time.Sleep(2 * time.Second)
-		verdicts.mu.Lock()
 		seen := map[uint64]bool{}
-		for _, v := range verdicts.verdicts[mark:] {
-			if v.TargetPath == "/tmp/x/true" && ((mode == api.ModeEnforce && v.Verdict == api.ActionDeny) || (mode == api.ModeAudit && v.WouldDeny)) {
-				seen[v.CgroupID] = true
+		for range 200 {
+			for _, v := range verdicts.since(mark) {
+				if v.TargetPath == "/tmp/x/true" && ((mode == api.ModeEnforce && v.Verdict == api.ActionDeny) || (mode == api.ModeAudit && v.WouldDeny)) {
+					seen[v.CgroupID] = true
+				}
 			}
+			if seen[a.CgroupID] && seen[b.CgroupID] {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
-		verdicts.mu.Unlock()
 		n := 0
 		for _, f := range []sandboxpolicy.Binding{a, b} {
 			out := outs[f.CgroupID]
@@ -295,6 +281,7 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 	// withdraws it). Its slot is released and both fresh pods bind.
 	out, err := exec.Command(pods, "remove-pod", refused.PodName).CombinedOutput()
 	t.Logf("remove refused %s: %v %s", refused.PodName, err, strings.TrimSpace(string(out)))
+	require.NoError(t, err, "the refused pod must be removed before recovery is tested")
 	released := false
 	for i := 0; i < 24; i++ {
 		err := refresh(a, b)

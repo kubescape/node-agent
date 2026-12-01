@@ -37,7 +37,12 @@ func TestContainerdRootContractKernel(t *testing.T) {
 	id := os.Getenv("IG_IMAGE_EVIDENCE_CONTAINER_ID")
 	expect := os.Getenv("IG_ROOT_CONTRACT_EXPECT")
 	require.True(t, fullContainerID(id))
-	require.NotEmpty(t, expect)
+	switch {
+	case expect == "ok", expect == "any":
+	case strings.HasPrefix(expect, "refused:") && expect != "refused:", strings.HasPrefix(expect, "error:") && expect != "error:":
+	default:
+		t.Fatalf("IG_ROOT_CONTRACT_EXPECT %q: want ok, any, refused:<Reason> or error:<text>", expect)
+	}
 	source, err := NewContainerdFullSource(socket, "/", "/proc", "/sys/fs/cgroup", ImageIndexLimits{})
 	require.NoError(t, err)
 	defer func() {

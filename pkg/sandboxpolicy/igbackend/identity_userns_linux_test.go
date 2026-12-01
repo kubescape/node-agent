@@ -164,11 +164,12 @@ func TestLinuxValidatorRequiresHostUserNamespacePin(t *testing.T) {
 	require.NoError(t, unix.Stat("/proc/self/ns/mnt", &mnt))
 	b := sandboxpolicy.Binding{Runtime: "containerd", ContainerID: "test", PID: uint32(pid), CgroupID: cg.Ino, CgroupPath: path, MountNamespace: mnt.Ino}
 	// /proc/1 must be readable to pin the host namespaces.
-	if _, err := pinInitialUserNamespace("/proc"); err != nil {
-		t.Skipf("cannot pin PID 1 namespaces here: %v", err)
-	}
-	if _, err := pinInitialCgroupNamespace("/proc"); err != nil {
-		t.Skipf("cannot pin PID 1 namespaces here: %v", err)
+	for _, pin := range []func(string) (*os.File, error){pinInitialUserNamespace, pinInitialCgroupNamespace} {
+		f, err := pin("/proc")
+		if err != nil {
+			t.Skipf("cannot pin PID 1 namespaces here: %v", err)
+		}
+		require.NoError(t, f.Close())
 	}
 	lease, err := (LinuxValidator{}).Acquire(context.Background(), b)
 	require.NoError(t, err)

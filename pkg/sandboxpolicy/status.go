@@ -401,7 +401,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			if rep.RootMismatches == 0 {
 				reason = "RootNotAnchored"
 			}
-			message := fmt.Sprintf("%d of %d exec binding(s) have no recorded root anchor; %d exec pass(es) ran outside a binding's anchored root (chroot or another mount namespace): their path facts were UNKNOWN (Strict denies, Audit reports uncertain)", rep.Unanchored, rep.Bindings, rep.RootMismatches)
+			message := fmt.Sprintf("%d of %d exec binding(s) have no recorded root anchor; %d exec pass(es) had UNKNOWN path facts: they ran outside a binding's anchored root (chroot or another mount namespace) or raced a root or cwd change of a task sharing their fs_struct (Strict denies, Audit reports uncertain)", rep.Unanchored, rep.Bindings, rep.RootMismatches)
 			status.Conditions = append(status.Conditions, metav1.Condition{Type: "ExecRootMismatch", Status: metav1.ConditionTrue, Reason: reason, Message: message, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
 		}
 	}

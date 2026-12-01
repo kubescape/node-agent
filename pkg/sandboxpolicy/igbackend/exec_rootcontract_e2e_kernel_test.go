@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,7 +41,7 @@ import (
 //	IG_IMAGE_EVIDENCE_CONTAINER_ID
 //	IG_EXEC_E2E_MODE           enforce (Strict) or audit
 //	IG_EXEC_E2E_EXPECT         enforce | refused:<Reason> | error:<text> |
-//	                           root-blind | any
+//	                           root-blind (a "blind" pod; see rootBlind) | any
 //	IG_EXEC_E2E_RACE_AT        optional N: after IG's N-th lease Check passes,
 //	                           send "race" and wait for the init's user or
 //	                           mount namespace or root to change before
@@ -64,6 +65,12 @@ func TestExecRootContractE2EKernel(t *testing.T) {
 	expect := os.Getenv("IG_EXEC_E2E_EXPECT")
 	require.True(t, fullContainerID(id))
 	require.Contains(t, []api.PolicyMode{api.ModeEnforce, api.ModeAudit}, mode)
+	switch {
+	case expect == "enforce", expect == "root-blind", expect == "any":
+	case strings.HasPrefix(expect, "refused:") && expect != "refused:", strings.HasPrefix(expect, "error:") && expect != "error:":
+	default:
+		t.Fatalf("IG_EXEC_E2E_EXPECT %q: want enforce, root-blind, any, refused:<Reason> or error:<text>", expect)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 
@@ -107,26 +114,7 @@ func TestExecRootContractE2EKernel(t *testing.T) {
 		_, err = fmt.Sscan(v, &raceAt)
 		require.NoError(t, err)
 	}
-	wrapped := &e2eSource{inner: source, raceAt: raceAt, race: func() error {
-		read := func() string {
-			user, _ := os.Readlink(proc("ns/user"))
-			mnt, _ := os.Readlink(proc("ns/mnt"))
-			root, _ := os.Readlink(proc("root"))
-			return user + " " + mnt + " root=" + root
-		}
-		before := read()
-		if err := os.WriteFile(proc("root/tmp/ctl"), []byte("race\n"), 0); err != nil {
-			return err
-		}
-		for range 300 {
-			if now := read(); now != before {
-				t.Logf("RACE: init changed after lease Check %d: %s -> %s", raceAt, before, now)
-				return nil
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		return fmt.Errorf("race trigger: init user namespace, mount namespace and root did not change")
-	}}
+	wrapped := &e2eSource{inner: source, raceAt: raceAt, race: e2eRaceTrigger(t, pid, raceAt)}
 	verdicts := &e2eReceiver{}
 	backend, err := NewFull(engine, wrapped, verdicts, onError)
 	require.NoError(t, err)
@@ -178,12 +166,9 @@ func TestExecRootContractE2EKernel(t *testing.T) {
 	case strings.HasPrefix(expect, "error:"):
 		require.ErrorContains(t, err, strings.TrimPrefix(expect, "error:"))
 		return
-	case expect == "root-blind":
-		rootBlind(t, ctx, backend, binding, plan, verdicts, proc, mode)
-		return
-	case expect != "enforce":
-		t.Fatalf("unknown IG_EXEC_E2E_EXPECT %q", expect)
 	}
+	// enforce and root-blind: the binding must be committed, attested and
+	// anchored before any exec is judged.
 	require.NoError(t, err)
 	require.True(t, result.Committed)
 	require.NoError(t, backend.Attest(ctx, binding, plan.Revision), "committed binding must attest (IG Protected)")
@@ -191,8 +176,12 @@ func TestExecRootContractE2EKernel(t *testing.T) {
 	t.Logf("RESULT root status %+v ok=%v", root, ok)
 	require.True(t, ok)
 	require.Zero(t, root.Unanchored, "kernel root anchor must be recorded")
+	if expect == "root-blind" {
+		rootBlind(t, backend, verdicts, pid, mode)
+		return
+	}
 
-	require.NoError(t, os.WriteFile(proc("root/tmp/ctl"), []byte("go\n"), 0))
+	require.NoError(t, e2eSend(pid, "go"))
 	var out string
 	for range 200 {
 		b, _ := os.ReadFile(proc("root/tmp/result"))
@@ -249,6 +238,14 @@ func (r *e2eReceiver) find(_ string, target string) *sandboxpolicy.Verdict {
 	}
 	return nil
 }
+
+// since returns a copy of the verdicts from index from on, so callers assert
+// without holding the lock ReportVerdict needs.
+func (r *e2eReceiver) since(from int) []sandboxpolicy.Verdict {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]sandboxpolicy.Verdict(nil), r.verdicts[from:]...)
+}
 func (r *e2eReceiver) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -287,30 +284,40 @@ func (l *e2eLease) Check(ctx context.Context) error {
 	return nil
 }
 
-// rootBlind records every verdict field of execs that leave the binding's
-// anchored root after adoption: "mnt" (a child unshares user and mount
-// namespaces, then execs the denied path) and "chroot" (a child chroots into
-// /w/fake, which holds a copy of the denied path, and execs it). Observe only.
-func rootBlind(t *testing.T, ctx context.Context, backend *FullBackend, binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, verdicts *e2eReceiver, proc func(string) string, mode api.PolicyMode) {
-	t.Logf("BLIND attest: %v", backend.Attest(ctx, binding, plan.Revision))
-	command := func(cmd string, lines int) string {
-		before, _ := os.ReadFile(proc("root/tmp/result"))
-		require.NoError(t, os.WriteFile(proc("root/tmp/ctl"), []byte(cmd+"\n"), 0))
-		var out string
+// rootBlind runs execs that leave the binding's anchored root after adoption,
+// on a "blind" pod (Unconfined seccomp and AppArmor, so only the root barrier
+// can refuse): "mnt" (a child unshares a user and mount namespace and runs
+// the denied path there) and "chroot" (a child chroots into /w/fake, which
+// holds a copy of the denied path, and runs it). Strict: the barrier refuses
+// the unshare or chroot with EPERM, the child never gets in, and no pass is
+// uncertain or counted as a root mismatch. Audit: the child gets in, each of
+// its execs is reported uncertain (uncertain_facts, may-deny, never a known
+// default), and each command adds root mismatches.
+func rootBlind(t *testing.T, backend *FullBackend, verdicts *e2eReceiver, pid uint32, mode api.PolicyMode) {
+	result := func() string {
+		b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/tmp/result", pid))
+		return string(b)
+	}
+	// command sends cmd and waits up to 10 s for the init's line starting
+	// with ack; it returns the command's output and that line. A fixture
+	// that ignores cmd fails here.
+	command := func(cmd, ack string) (string, string) {
+		before := result()
+		require.NoError(t, e2eSend(pid, cmd), "send %s", cmd)
 		for range 200 {
-			b, _ := os.ReadFile(proc("root/tmp/result"))
-			if out = strings.TrimPrefix(string(b), string(before)); strings.Count(out, "\n") >= lines {
-				break
+			out := strings.TrimPrefix(result(), before)
+			for _, line := range strings.SplitAfter(out, "\n") {
+				if strings.HasPrefix(line, ack) && strings.HasSuffix(line, "\n") {
+					return out, strings.TrimSpace(line)
+				}
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		return out
+		t.Fatalf("%s: no %q line from the init in 10 s (output %q)", cmd, ack, strings.TrimPrefix(result(), before))
+		return "", ""
 	}
-	dump := func(label string, from int) int {
-		time.Sleep(time.Second)
-		verdicts.mu.Lock()
-		defer verdicts.mu.Unlock()
-		for _, v := range verdicts.verdicts[from:] {
+	logVerdicts := func(label string, vs []sandboxpolicy.Verdict) {
+		for _, v := range vs {
 			u, fu, pass, class := "nil", "nil", "nil", "nil"
 			if v.Uncertain != nil {
 				u = fmt.Sprint(*v.Uncertain)
@@ -326,39 +333,159 @@ func rootBlind(t *testing.T, ctx context.Context, backend *FullBackend, binding 
 			}
 			t.Logf("BLIND %s verdict pid=%d pass=%s class=%s target=%q actor=%q verdict=%s wouldDeny=%v mode=%s rule=%q reason=%q complete=%v uncertain=%s factsUnknown=%s matches=%d", label, v.PID, pass, class, v.TargetPath, v.ActorPath, v.Verdict, v.WouldDeny, v.Mode, v.Rule, v.Reason, v.MatchesComplete, u, fu, len(v.Matches))
 		}
-		return len(verdicts.verdicts)
 	}
-	mark := verdicts.count()
-	for _, cmd := range []string{"go", "mnt", "chroot"} {
-		out := command(cmd, 2)
-		t.Logf("BLIND exec %s: %q", cmd, out)
-		from := mark
-		mark = dump(cmd, mark)
-		root, _ := backend.ExecRootStatus("uid-e2e")
-		t.Logf("BLIND root status after %s %+v", cmd, root)
-		if cmd == "go" {
-			continue
-		}
-		if mode == api.ModeEnforce {
-			// The root barrier refuses the namespace or root change.
-			require.NotContains(t, out, "deny rc=0", "%s: Strict let the denied path run", cmd)
-			continue
-		}
-		// Audit: every pass outside the anchored root is uncertain, reported
-		// as uncertain_facts and may-deny; never a known default allow.
-		verdicts.mu.Lock()
-		uncertain := 0
-		for _, v := range verdicts.verdicts[from:mark] {
+	uncertain := func(vs []sandboxpolicy.Verdict) int {
+		n := 0
+		for _, v := range vs {
 			if v.Uncertain != nil && *v.Uncertain {
-				uncertain++
+				n++
+			}
+		}
+		return n
+	}
+
+	// The binding enforces before any probe leaves the root.
+	from := verdicts.count()
+	out, _ := command("go", "allow rc=")
+	t.Logf("BLIND exec go: %q", out)
+	require.Contains(t, out, "allow rc=0")
+	if mode == api.ModeEnforce {
+		require.NotContains(t, out, "deny rc=0", "Strict must deny /tmp/x/true")
+	} else {
+		require.Contains(t, out, "deny rc=0", "Audit must not block")
+	}
+	for range 200 {
+		if verdicts.find("", "/tmp/x/true") != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	logVerdicts("go", verdicts.since(from))
+	require.NotNil(t, verdicts.find("", "/tmp/x/true"), "no verdict for /tmp/x/true")
+
+	for _, cmd := range []string{"mnt", "chroot"} {
+		before, _ := backend.ExecRootStatus("uid-e2e")
+		from := verdicts.count()
+		out, ack := command(cmd, cmd+" rc=")
+		t.Logf("BLIND exec %s: %q", cmd, out)
+		rc := strings.TrimPrefix(strings.Fields(ack)[1], "rc=")
+		var window []sandboxpolicy.Verdict
+		var root sandboxpolicy.ExecRootReport
+		if mode == api.ModeEnforce {
+			// The root barrier refuses the unshare or chroot itself.
+			require.NotEqual(t, "0", rc, "%s: Strict let the %s succeed: %q", cmd, cmd, ack)
+			require.Contains(t, ack, "Operation not permitted", "%s: the refusal is not the root barrier's EPERM: %q", cmd, ack)
+			require.NotContains(t, out, cmd+" deny rc=", "%s: Strict let the child leave the anchored root", cmd)
+			// Wait for the verdict of the refused tool's own exec (in the
+			// root), so the window holds this command's verdicts.
+			tool := map[string]string{"mnt": "/bin/unshare", "chroot": "/bin/chroot"}[cmd]
+			for range 200 {
+				if window = verdicts.since(from); slices.ContainsFunc(window, func(v sandboxpolicy.Verdict) bool { return v.TargetPath == tool }) {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			root, _ = backend.ExecRootStatus("uid-e2e")
+			logVerdicts(cmd, window)
+			t.Logf("BLIND root status after %s %+v", cmd, root)
+			require.True(t, slices.ContainsFunc(window, func(v sandboxpolicy.Verdict) bool { return v.TargetPath == tool }), "%s: no verdict for %s", cmd, tool)
+			require.Zero(t, uncertain(window), "%s: an uncertain pass under Strict", cmd)
+			require.Equal(t, before.RootMismatches, root.RootMismatches, "%s: a root mismatch under Strict", cmd)
+			continue
+		}
+		require.Equal(t, "0", rc, "%s: Audit: %q", cmd, ack)
+		require.Contains(t, out, cmd+" deny rc=0", "%s: Audit must not block", cmd)
+		// Every pass outside the anchored root is uncertain and counted as
+		// a root mismatch of this command.
+		for range 200 {
+			window = verdicts.since(from)
+			root, _ = backend.ExecRootStatus("uid-e2e")
+			if uncertain(window) > 0 && root.RootMismatches > before.RootMismatches {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		logVerdicts(cmd, window)
+		t.Logf("BLIND root status after %s %+v (before %+v)", cmd, root, before)
+		require.NotZero(t, uncertain(window), "%s: no uncertain verdict", cmd)
+		require.Greater(t, root.RootMismatches, before.RootMismatches, "%s: no root mismatch counted", cmd)
+		for _, v := range window {
+			if v.Uncertain != nil && *v.Uncertain {
 				require.Equal(t, "uncertain_facts", v.Reason, "%s: %+v", cmd, v)
 				require.True(t, v.WouldDeny, "%s: an undecided deny rule must report may-deny: %+v", cmd, v)
-				require.False(t, v.MatchesComplete)
+				require.False(t, v.MatchesComplete, "%s: %+v", cmd, v)
 			}
 			require.False(t, v.TargetPath == "" && v.Reason == "section_default", "%s: unknown target reported as a known default: %+v", cmd, v)
 		}
-		verdicts.mu.Unlock()
-		require.NotZero(t, uncertain, "%s: no uncertain verdict", cmd)
-		require.NotZero(t, root.RootMismatches)
+	}
+}
+
+// e2eSend writes one command line to the init's control FIFO
+// (/proc/<pid>/root/tmp/ctl). It never creates the file, refuses anything
+// but a FIFO, and gives up after 10 s without a reader: under O_NONBLOCK an
+// open for writing of a FIFO with no reader fails at once (ENXIO), so it
+// never blocks.
+func e2eSend(pid uint32, cmd string) error {
+	path := fmt.Sprintf("/proc/%d/root/tmp/ctl", pid)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		fd, err := unix.Open(path, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if errors.Is(err, unix.ENXIO) {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("send %q: no reader on %s in 10 s", cmd, path)
+			}
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("send %q: open %s: %w", cmd, path, err)
+		}
+		f := os.NewFile(uintptr(fd), path)
+		defer f.Close()
+		if st, err := f.Stat(); err != nil || st.Mode()&os.ModeNamedPipe == 0 {
+			return fmt.Errorf("send %q: %s is not a FIFO (%v)", cmd, path, err)
+		}
+		_, err = f.Write([]byte(cmd + "\n"))
+		return err
+	}
+}
+
+// e2eInitState reads the init's user and mount namespace and root. A failed
+// read is an error, never a changed state.
+func e2eInitState(pid uint32) (string, error) {
+	var state []string
+	for _, name := range []string{"ns/user", "ns/mnt", "root"} {
+		v, err := os.Readlink(fmt.Sprintf("/proc/%d/%s", pid, name))
+		if err != nil {
+			return "", fmt.Errorf("observe init %d: %w", pid, err)
+		}
+		state = append(state, name+"="+v)
+	}
+	return strings.Join(state, " "), nil
+}
+
+// e2eRaceTrigger sends the init "race" and waits up to 3 s for its user or
+// mount namespace or root to change.
+func e2eRaceTrigger(t *testing.T, pid uint32, raceAt int) func() error {
+	return func() error {
+		before, err := e2eInitState(pid)
+		if err != nil {
+			return err
+		}
+		if err := e2eSend(pid, "race"); err != nil {
+			return err
+		}
+		for range 300 {
+			now, err := e2eInitState(pid)
+			if err != nil {
+				return err
+			}
+			if now != before {
+				t.Logf("RACE: init %d changed after lease Check %d: %s -> %s", pid, raceAt, before, now)
+				return nil
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return fmt.Errorf("race trigger: init %d user namespace, mount namespace and root did not change", pid)
 	}
 }

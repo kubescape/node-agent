@@ -9,7 +9,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | --- | --- |
 | `TestExecRootContractE2EKernel` | one container through `FullBackend` + the shared product engine: commit and enforcement, or the expected refusal |
 | `TestExecRefusalControllerE2EKernel` | a refused container through the controller: Ready reason across refreshes, `status.error`, its slot |
-| `TestExecSlotRecycleE2EKernel` | refused adoptions (`fork`, `userns`) free their slot once removed |
+| `TestExecSlotRecycleE2EKernel` | refused adoptions (`fork`: `AdoptionIdentity`, `userns`: `AdoptionUserNamespaceNotHost`) free their slot once removed |
 
 Measured on Debian 13 (6.12, containerd 1.7, runc 1.1) and Ubuntu 26.04
 (7.0, containerd 2.2, runc 1.4).
@@ -39,8 +39,11 @@ Measured on Debian 13 (6.12, containerd 1.7, runc 1.1) and Ubuntu 26.04
   `make "$HOME/.cache/node-agent/product-images/$(make -s ig-product-commit).tar"`.
   Unpack it on the guest: `mkdir product-layout && tar -C product-layout -xf <commit>.tar`.
 - `pkg/sandboxpolicy/igbackend/testdata/kernel-e2e/pods.sh`: creates and
-  removes the pods (kinds `serve`, `fork`, `userns`, `chroot`, `userns-pre`,
-  `chroot-pre`; see its header).
+  removes the pods (kinds `serve`, `blind`, `fork`, `userns`, `chroot`,
+  `userns-pre`, `chroot-pre`; see its header). `create` returns once the
+  init reached its starting state (its control FIFO, or its final `sleep`),
+  and removes the pod if it does not within 60 s; `remove` matches the exact
+  pod name and fails on any CRI error.
 
 Copy the three to the guest. Common environment:
 
@@ -74,6 +77,16 @@ IG_IMAGE_EVIDENCE_CONTAINER_ID=$CID IG_EXEC_E2E_MODE=enforce IG_EXEC_E2E_EXPECT=
 | `userns-pre` | | `refused:ExecUserNamespaceNotHost` |
 | `userns` | 2 | `refused:ExecUserNamespaceNotHost` (IG's adoption) |
 | `chroot` | 2 | `refused:ExecContainerRootMoved` (IG's adoption) |
+| `blind` | | `root-blind` |
+
+`root-blind` binds the pod, then has a child leave the anchored root after
+adoption: `mnt` (unshare a user and mount namespace) and `chroot` (into
+`/w/fake`), each running the denied path there. The `blind` pod is
+Unconfined (seccomp and AppArmor), so only the root barrier can refuse.
+Strict: each call fails with EPERM (`Operation not permitted`), the child
+never gets in, and no pass is uncertain or counted in `RootMismatches`.
+Audit: the child gets in, its execs are reported uncertain
+(`uncertain_facts`, may-deny) and each command raises `RootMismatches`.
 
 `IG_EXEC_E2E_RACE_AT` is the lease Check after which the init is sent `race`:
 the last one before IG's adoption (2 per bind on both guests; the controller
@@ -109,8 +122,9 @@ IG_EXEC_E2E_MODE=enforce IG_EXEC_E2E_ROUNDS=3 \
   ./igbackend.test -test.run '^TestExecSlotRecycleE2EKernel$' -test.v -test.count=1 -test.timeout 40m
 ```
 
-Each round refuses a `fork` and a `userns` pod, removes it, waits for its slot
-to leave IG's status, then binds two fresh pods.
+Each round refuses a `fork` and a `userns` pod (each must name its IG adoption
+reason), removes it, waits for its slot to leave IG's status, then binds two
+fresh pods.
 
 ## Reading the logs
 
