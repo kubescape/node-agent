@@ -1341,7 +1341,8 @@ Each start of the designated build:
 | not run: the container's `/sys/fs/bpf` is not the host bpffs (for example no bpffs mounted at the host's `/sys/fs/bpf`) | not opened | Ready False `ExecFenceOrphaned` |
 | refused `graph-parent` (the parent cannot be created or verified on bpffs) | refused | Ready False `ExecFenceOrphaned` |
 | refused `pending-set`, `graph-without-record`, `unadoptable-graph` (for example a fence object change after an upgrade), `foreign-entry`, `record-mismatch`, `stale-record` | refused | Ready False `ExecFenceOrphaned`; reboot (or break-glass) to clear |
-| the command failed (missing, timed out, crashed, exited non-zero, no outcome) | as it finds the node | by the open and the probes alone: `ExecFenceUnavailable` (not provisioned) on a node without any `fence-*` entry, else `ExecFenceOrphaned` |
+| refused `canceled` (the command's own 60 s bound ended its run; a canceled reclaim resumes at the next run), or any other refusal not listed above | as it finds the node | by the open and the probes alone, as below; never adopted because of the outcome, never an unsupported node |
+| the command failed (missing, timed out, crashed, exited non-zero, including exit 3 when it could not print its outcome, no or unreadable outcome) | as it finds the node | by the open and the probes alone: `ExecFenceUnavailable` (not provisioned) on a node without any `fence-*` entry, else `ExecFenceOrphaned` |
 | `created` but the open refuses | refused | Ready False `ExecFenceOrphaned` |
 
 **The record.** IG writes this boot's enrollment as
@@ -1380,13 +1381,20 @@ The tombstone exists so that a start racing an uninstall cannot install a
 replacement: an agent that adopts a fresh graph and is then deleted leaves
 it armed with no owner. Without the flag the tombstone stays: the node runs
 the engine without the fence (`ExecFenceRetired,ExecFenceUnavailable`) until
-a reboot, or break-glass removal. A reclaim writes the evidence and the
-`retired-reclaim-<boot_id>` marker first, removes the record, then the
-graph; after it, every later reclaim or create that boot again needs the
-flag, so on that node a fresh graph is created again this boot only at a
-start whose conditions (a)-(c) hold (otherwise the outcome is refused
-`retired` and, with no graph left, the node reports `ExecFenceUnavailable`
-until a reboot).
+a reboot, or break-glass removal. A retired reclaim writes the evidence and the marker
+`/run/kubescape/fence-enrollment-v1/retired-reclaim-<boot_id>` before it
+removes anything, then removes the record, then the graph. The marker
+persists for the rest of the boot (only a reboot clears it, with `/run`):
+while it exists, every later create or reclaim that boot (no graph at all,
+a never-registered graph, or a pending set left by an interrupted reclaim)
+is refused `retired` unless `-reclaim-retired` is passed again. So on that
+node a fresh graph is created again this boot only at a start whose
+conditions (a)-(c) hold; otherwise, with no graph left, the node reports
+`ExecFenceUnavailable` until a reboot. Without the marker, a never-registered
+graph or pending set (for example one left by a provisioner that crashed
+before writing the record) is reclaimed without the flag, only with IG's
+proof (last issued incarnation 0, no live owner, empty census); otherwise it
+is refused and the node needs a reboot.
 
 A `FenceRetirement` request left behind, for example by an uninstall that
 failed after its pre-delete hook succeeded while the CRD was kept, fails (a)
@@ -1395,10 +1403,7 @@ tombstone at `ExecFenceRetired,ExecFenceUnavailable` until a reboot. Once no
 uninstall of that release is in progress any more, delete the stale request
 (`kubectl delete fenceretirements.kubescape.io <namespace>.<release>`; it is
 cluster-scoped) to allow the reclaim at each agent's next start (for
-example `kubectl delete pod` of the agent on the node). A never-registered graph or pending set (for example one left by a
-provisioner that crashed before writing the record) is reclaimed without the
-flag, only with IG's proof (last issued incarnation 0, no live owner, empty
-census); otherwise it is refused and the node needs a reboot.
+example `kubectl delete pod` of the agent on the node).
 
 **Startup cost.** Provisioning runs once per node-agent start, at the
 beginning of the sandbox policy service's start, before the fence open (and
@@ -1582,9 +1587,9 @@ node-agent kept off:
    node-agent is back); with it, provisioning refuses (`stale-record`) until
    a reboot. Keep the `outcome-*`, `reclaimed-*` and `retired-reclaim-*`
    files there for the audit. If a `retired-reclaim-<boot_id>` file exists
-   (a retired tombstone was already reclaimed this boot), IG refuses every
-   later create this boot (`retired`) unless node-agent passes
-   `-reclaim-retired`: the next start provisions only when the reclaim
+   (a retired reclaim ran this boot; the marker persists until a reboot),
+   IG refuses every later create or reclaim this boot (`retired`) unless
+   node-agent passes `-reclaim-retired` again: the next start provisions only when the reclaim
    conditions (a)-(c) hold (not, for example, when the chart renders no
    `FENCE_RETIREMENT_NAME` for the agent, or while the API server is
    unreachable; see
@@ -1634,11 +1639,12 @@ provisioning (see
 [Node-local fence provisioning](#node-local-fence-provisioning-designated-build)):
 with no `fence-*` entry and no record for this boot it creates and records a
 fresh graph, which the agent then adopts, and protection is back. After a
-retired-tombstone reclaim earlier in this boot (a
-`retired-reclaim-<boot_id>` marker in
-`/run/kubescape/fence-enrollment-v1/`), it creates one only at a start whose
-reclaim conditions (a)-(c) hold; otherwise it refuses `retired` and the node
-stays at `ExecFenceUnavailable` until a reboot. Removing
+retired reclaim earlier in this boot (the
+`/run/kubescape/fence-enrollment-v1/retired-reclaim-<boot_id>` marker, which
+persists until a reboot), every create or reclaim needs `-reclaim-retired`
+again, so it creates one only at a start whose reclaim conditions (a)-(c)
+hold; otherwise it refuses `retired` and the node stays at
+`ExecFenceUnavailable` until a reboot. Removing
 only the pins is not enough: a record of this boot without its graph makes
 the provisioner refuse (`stale-record`), so remove this boot's record too
 (`/run/kubescape/fence-enrollment-v1/enrollment-<boot_id>.json`, step 4 of

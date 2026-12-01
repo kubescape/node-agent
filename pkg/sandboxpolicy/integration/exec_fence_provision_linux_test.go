@@ -227,6 +227,12 @@ func TestRunExecFenceProvisionChild(t *testing.T) {
 		{name: "crash", script: `echo '{"format":1,"outcome":"created"}'; kill -SEGV $$`, errPart: "signal: segmentation fault"},
 		{name: "usage error", script: `echo 'flag provided but not defined' >&2; exit 2`, errPart: "exit status 2 (stderr: flag provided but not defined)"},
 		{name: "unprinted outcome", script: `exit 3`, errPart: "exit status 3"},
+		// IG exits 3 when it could not print its outcome: whatever reached
+		// stdout is never decoded as a success.
+		{name: "outcome print failed", script: `echo '{"format":1,"outcome":"created","bootID":"b","recorded":true}'; echo 'could not print the provisioning outcome' >&2; exit 3`,
+			errPart: "exit status 3 (stderr: could not print the provisioning outcome)"},
+		{name: "canceled is a refusal", script: `echo '{"format":1,"outcome":"refused","reason":"canceled","detail":"context deadline exceeded","recorded":true}'`,
+			outcome: fenceProvisionRefused, reason: "canceled"},
 		{name: "no output", script: `exit 0`, errPart: "printed no outcome"},
 		{name: "garbage", script: `echo 'not json'`, errPart: "unreadable outcome"},
 		{name: "unknown outcome", script: `echo '{"outcome":"maybe"}'`, errPart: `unknown outcome "maybe"`},
@@ -242,7 +248,7 @@ func TestRunExecFenceProvisionChild(t *testing.T) {
 				timeout = 10 * time.Second
 			}
 			start := time.Now()
-			p := runExecFenceProvision(t.Context(), path, []string{"-node", "n"}, timeout)
+			p := runExecFenceProvision(t.Context(), path, []string{"-node=n"}, timeout)
 			if elapsed := time.Since(start); elapsed > timeout+execFenceProvisionWaitDelay+2*time.Second {
 				t.Fatalf("took %s", elapsed)
 			}
@@ -257,6 +263,10 @@ func TestRunExecFenceProvisionChild(t *testing.T) {
 			}
 			if p.err != nil || p.outcome.Outcome != tc.outcome || p.outcome.Reason != tc.reason {
 				t.Fatalf("err %v outcome %+v", p.err, p.outcome)
+			}
+			// Only IG's unsupported-node reasons are evidence of anything.
+			if p.outcome.Outcome == fenceProvisionRefused && p.unsupported() != "" {
+				t.Fatalf("refused %s counted as an unsupported node", p.outcome.Reason)
 			}
 		})
 	}
@@ -339,6 +349,15 @@ func TestExecFenceProvisionOutcomeStatus(t *testing.T) {
 		{name: "child missing, absent", provision: failed(errors.New("fork/exec /usr/bin/fence-provision: no such file or directory")),
 			openErr: absentErr, absent: true, want: execFenceUnavailable, ready: metav1.ConditionTrue, degraded: ExecFenceUnavailableReason,
 			causePart: "no such file"},
+		{name: "canceled, absent", provision: refused("canceled", "context deadline exceeded"),
+			openErr: absentErr, absent: true, want: execFenceUnavailable, ready: metav1.ConditionTrue, degraded: ExecFenceUnavailableReason,
+			causePart: "fence-provision refused canceled"},
+		{name: "canceled, pending set left", provision: refused("canceled", "context deadline exceeded"),
+			openErr: errors.New("unreconciled fence ABI or pending set"), want: execFenceOrphaned, ready: metav1.ConditionFalse, degraded: ExecFenceOrphanedReason,
+			causePart: "fence-provision refused canceled"},
+		{name: "exit 3, absent", provision: failed(errors.New("exit status 3 (stderr: could not print the provisioning outcome)")),
+			openErr: absentErr, absent: true, want: execFenceUnavailable, ready: metav1.ConditionTrue, degraded: ExecFenceUnavailableReason,
+			causePart: "fence-provision failed: exit status 3"},
 		{name: "not run", openErr: absentErr, absent: true, want: execFenceUnavailable, ready: metav1.ConditionTrue, degraded: ExecFenceUnavailableReason,
 			causePart: "not provisioned"},
 	} {
