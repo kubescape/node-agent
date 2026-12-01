@@ -130,8 +130,13 @@ type execFenceProbes struct {
 var execFenceParent = filepath.Dir(enrolledFenceRoot)
 
 // nodeExecFenceProbes are the production probes; hostRoot is where the host's
-// securityfs and cgroup2 mounts are visible, parent is execFenceParent.
-func nodeExecFenceProbes(hostRoot, parent string) execFenceProbes {
+// root (its securityfs, cgroup2 and bpffs mounts) is visible. Absence is read
+// at execFenceParent under hostRoot, never in the container's own
+// /sys/fs/bpf: that can be a private bpffs node-agent mounted itself
+// (validator workaroundMounts) when the host had none there at container
+// start, and its emptiness proves nothing about the host.
+func nodeExecFenceProbes(hostRoot string) execFenceProbes {
+	parent := filepath.Join(hostRoot, execFenceParent)
 	return execFenceProbes{
 		graphAbsent: func() (bool, string) { return fenceSetsAbsent(parent, fenceFsType) },
 		unsupported: func() string { return execFenceNodeUnsupported(hostRoot) },
@@ -224,15 +229,17 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 func newExecFenceManager(ctx context.Context, root, procRoot, cgroupRoot string, open func(context.Context, string) (execFenceStartup, error)) *ExecFenceManager {
-	return newExecFenceManagerProbed(ctx, root, procRoot, cgroupRoot, open, nodeExecFenceProbes("/", execFenceParent))
+	return newExecFenceManagerProbed(ctx, root, procRoot, cgroupRoot, open, nodeExecFenceProbes("/"))
 }
 
 // newExecFenceManagerProbed opens and registers the fence. A refusal is
 // classified once (execFenceFallback) and the opened handle, if any, is
 // closed without Arm: an unadopted fence is never armed, registered over or
 // changed by this process. Only a live other incarnation is retried, with a
-// bounded backoff; if ctx ends meanwhile the refusal is ctx's error, without
-// a fallback class (wireExecFence returns it).
+// bounded backoff; if ctx ends meanwhile (during a wait, or seen after any
+// wait, as an open canceled by ctx may refuse for that reason only) the
+// refusal is ctx's error, without a fallback class (wireExecFence returns
+// it).
 func newExecFenceManagerProbed(ctx context.Context, root, procRoot, cgroupRoot string, open func(context.Context, string) (execFenceStartup, error), probes execFenceProbes) *ExecFenceManager {
 	m := &ExecFenceManager{validator: igbackend.LinuxValidator{ProcRoot: procRoot, CgroupRoot: cgroupRoot}, pods: map[uint64]rf.PodRef{}, bindings: map[uint64]fenceBinding{}, scope: map[uint64]bool{}}
 	m.exitProbe = func() (fenceExitProbe, error) { return openFenceExitProbe(cgroupRoot) }
@@ -259,6 +266,10 @@ func newExecFenceManagerProbed(ctx context.Context, root, procRoot, cgroupRoot s
 			}
 			waited += delay
 			continue
+		}
+		if ctxErr := ctx.Err(); waited > 0 && ctxErr != nil {
+			m.refusal = ctxErr
+			return m
 		}
 		m.refusal = err
 		if live {

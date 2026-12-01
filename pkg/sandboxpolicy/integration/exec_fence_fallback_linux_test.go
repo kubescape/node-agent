@@ -176,6 +176,59 @@ func TestExecFenceLiveIncarnationRetry(t *testing.T) {
 	}
 }
 
+// A context that ends after a retry wait, seen by the next open (which may
+// refuse only because of it) or after the retry bound, is the refusal
+// itself: no fallback class, so NewService returns it and never builds the
+// product engine, even when the fence parent is absent or orphaned.
+func TestExecFenceContextEndsAfterRetryWait(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		liveFor int
+		bound   time.Duration
+	}{
+		{name: "open refused by the canceled context", liveFor: 1, bound: execFenceRetryBound},
+		{name: "retry bound reached", liveFor: 1000, bound: time.Second},
+	} {
+		for _, absent := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s absent=%v", tc.name, absent), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				probes := fakeExecFenceProbes(absent, "")
+				probes.retryBound = tc.bound
+				probes.sleep = func(context.Context, time.Duration) error { cancel(); return nil }
+				var calls []string
+				opens := 0
+				m := newExecFenceManagerProbed(ctx, "root", "proc", "cgroup", func(ctx context.Context, _ string) (execFenceStartup, error) {
+					opens++
+					calls = append(calls, "open")
+					if opens <= tc.liveFor {
+						return &startupFenceFake{calls: &calls, registerErr: errLiveIncarnation, snapshot: rf.Snapshot{Owner: 4, LiveIncarnation: 4}}, nil
+					}
+					return nil, fmt.Errorf("open: %w", ctx.Err())
+				}, probes)
+				if slices.Contains(calls, "arm") {
+					t.Fatalf("armed: %v", calls)
+				}
+				if m.Adopted() || !errors.Is(m.Refusal(), context.Canceled) {
+					t.Fatalf("adopted %v refusal %v; want the context error", m.Adopted(), m.Refusal())
+				}
+				if got, cause := m.Fallback(); got != execFenceNoFallback || cause != "" {
+					t.Fatalf("Fallback() = %v %q, want none", got, cause)
+				}
+				built := false
+				if _, _, controllerFence, err := wireExecFence(m, &fenceStatusCapture{}); !errors.Is(err, context.Canceled) || controllerFence != nil {
+					t.Fatalf("wiring: %v %v; want the context error", controllerFence, err)
+				}
+				if sandboxpolicy.ExecFenceDesignatedBuild {
+					if _, err := productEngine(m, func(error) {}, func() (igbackend.FullEngine, error) { built = true; return nil, nil }); err != nil || built {
+						t.Fatalf("productEngine built %v, err %v", built, err)
+					}
+				}
+			})
+		}
+	}
+}
+
 // Exec-policy statuses per fallback. The engine's Ready stands unless the
 // graph is orphaned; nothing claims restart protection.
 func TestExecFenceFallbackStatus(t *testing.T) {

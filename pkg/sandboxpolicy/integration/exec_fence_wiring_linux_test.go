@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
@@ -19,28 +20,20 @@ import (
 // (a nil interface, so the controller never coordinates). The designated
 // build attaches the fence (here refused: no enrollment, canceled context),
 // wraps the status writer with the fence's status and classifies the refusal
-// from the injected fence parent, independent of the host. A refused fence
-// is not handed to the controller (TestWireExecFenceControllerOnlyWhenAdopted
+// from the fence parent under the host root (the host bpffs, never the
+// container's own /sys/fs/bpf), independent of the real host. A refused
+// fence is not handed to the controller (TestWireExecFenceControllerOnlyWhenAdopted
 // covers the adopted manager).
 func TestServiceExecFenceWiringByBuild(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	inner := &sandboxpolicy.DynamicStatusWriter{}
-	// The temporary fence parent stands in for the host bpffs.
+	// The temporary host root stands in for the host bpffs; every probed
+	// path must be under it.
+	var probed []string
 	prev := fenceFsType
-	fenceFsType = func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil }
+	fenceFsType = func(p string) (int64, error) { probed = append(probed, p); return unix.BPF_FS_MAGIC, nil }
 	t.Cleanup(func() { fenceFsType = prev })
-	// A host root whose BPF LSM is active and whose cgroup mount is absent
-	// (not provably v1), and an injected fence parent: the class depends
-	// only on the fence-* entries.
-	host := t.TempDir()
-	lsm := filepath.Join(host, "sys/kernel/security/lsm")
-	if err := os.MkdirAll(filepath.Dir(lsm), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(lsm, []byte("capability,bpf\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		name    string
 		entries []string
@@ -51,13 +44,25 @@ func TestServiceExecFenceWiringByBuild(t *testing.T) {
 		{"pending set", []string{"fence-v3-enrolled-v1_tmp"}, execFenceOrphaned, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			parent := filepath.Join(t.TempDir(), "kubescape")
+			// A host root whose BPF LSM is active and whose cgroup mount is
+			// absent (not provably v1): the class depends only on the fence-*
+			// entries under it.
+			host := t.TempDir()
+			lsm := filepath.Join(host, "sys/kernel/security/lsm")
+			if err := os.MkdirAll(filepath.Dir(lsm), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(lsm, []byte("capability,bpf\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			parent := filepath.Join(host, execFenceParent)
 			for _, e := range tc.entries {
 				if err := os.MkdirAll(filepath.Join(parent, e), 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}
-			fence, writer, controllerFence, err := serviceExecFence(ctx, host, parent, "/", inner)
+			probed = nil
+			fence, writer, controllerFence, err := serviceExecFence(ctx, host, "/", inner)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -73,6 +78,14 @@ func TestServiceExecFenceWiringByBuild(t *testing.T) {
 			w, ok := writer.(execFenceStatusWriter)
 			if !ok || w.inner != sandboxpolicy.StatusWriter(inner) || w.fence != execFenceStatus(fence) {
 				t.Fatalf("designated build writer %#v: want the fence status over inner", writer)
+			}
+			if len(probed) == 0 {
+				t.Fatal("the host bpffs was not probed")
+			}
+			for _, p := range probed {
+				if !strings.HasPrefix(p, host+string(filepath.Separator)) {
+					t.Fatalf("probed %s outside the host root %s", p, host)
+				}
 			}
 			got, cause := fence.Fallback()
 			if got != tc.want || controllerFence != nil {
