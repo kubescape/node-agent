@@ -931,14 +931,14 @@ func TestOverlayEvidenceOversizedLowerdirNotMaterialized(t *testing.T) {
 }
 
 func TestOverlaySameFilesystem(t *testing.T) {
-	host := t.TempDir()
-	for _, dir := range []string{"l1", "l2", "upper"} {
+	// tmpfs-backed like the other index tests: buildLowerIndex refuses an
+	// overlayfs t.TempDir() (containerized runs), and any other error is a failure.
+	host, _ := indexFixture(t)
+	for _, dir := range []string{"l2", "upper"} {
 		require.NoError(t, os.Mkdir(filepath.Join(host, dir), 0o700))
 	}
-	index, err := buildLowerIndex(context.Background(), host, []string{"/l1", "/l2"}, ImageIndexLimits{})
-	if err != nil {
-		t.Skipf("lower index on this filesystem: %v", err)
-	}
+	index, err := buildLowerIndex(context.Background(), host, []string{"/layer", "/l2"}, ImageIndexLimits{})
+	require.NoError(t, err)
 	defer index.Close()
 	same, err := overlaySameFilesystem(index, "/upper")
 	require.NoError(t, err)
