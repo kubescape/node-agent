@@ -226,7 +226,7 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 		outs := map[uint64]string{}
 		for _, f := range []sandboxpolicy.Binding{a, b} {
 			before, _ := os.ReadFile(proc(f.PID, "root/tmp/result"))
-			require.NoError(t, e2eSend(f.PID, "go"))
+			require.NoError(t, e2eSend(ctx, f.PID, "go"))
 			var out string
 			for range 200 {
 				data, _ := os.ReadFile(proc(f.PID, "root/tmp/result"))

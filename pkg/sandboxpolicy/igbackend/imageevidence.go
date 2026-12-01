@@ -925,8 +925,10 @@ const ExecContainerRootMoved = "ExecContainerRootMoved"
 //   - After binding, the kernel root barrier denies chroot, pivot_root, mount
 //     and namespace changes to a Strict binding. An Audit binding is not
 //     covered: a later chroot makes its path facts UNKNOWN (reported
-//     uncertain), and the lease re-check then fails, which blocks the
-//     binding's later revisions.
+//     uncertain). The lease checks are admission-time only: a revision
+//     Update of a bound container does not re-check the lease (see
+//     LinuxValidator), so its later revisions keep publishing and its
+//     passes outside the anchored root stay reported as uncertain.
 //   - The host user namespace pin (LinuxValidator.RequireHostUserNamespace)
 //     means the workload holds no capability over a mount namespace it built
 //     itself; without CAP_SYS_ADMIN it cannot make one in the host user

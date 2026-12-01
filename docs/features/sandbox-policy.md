@@ -1771,7 +1771,8 @@ receiver copies isolate the added slices from producer/receiver mutation.
 
 Trusted image evidence requires a stable container root: every path fact is
 judged against the root the binding records. node-agent admits an exec binding
-only when all of these hold, at Prepare and at every lease re-check:
+only when all of these hold, at Prepare and at every lease check IG makes while
+it binds the container (admission only; see the Audit note below):
 
 - **Capabilities:** every OCI capability set of the container holds only
   containerd's default capabilities (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`,
@@ -1855,10 +1856,13 @@ Audit bindings are not covered by the root barrier. After an Audit binding was
 adopted, a task that chroots (`CAP_SYS_CHROOT` is in the default set) or, under
 Unconfined, enters a new user and mount namespace gets UNKNOWN path facts: its
 execs are reported uncertain (counted as root mismatches), not falsely matched.
-If the init itself does it, the lease re-check fails (`ExecContainerRootMoved`,
-or a mount namespace change), so the policy's later revisions for that binding
-are refused until the container restarts. In Strict the barrier denies these
-calls.
+This holds for the init too. The lease checks that refuse a moved root
+(`ExecContainerRootMoved`), a changed mount namespace or a non-host user
+namespace run only at admission: at Prepare and while IG binds the container.
+A revision update of a bound container does not re-check the lease, so the
+policy's later revisions keep publishing to that binding, and its passes
+outside the anchored root stay reported as uncertain in `ExecRootMismatch`. In
+Strict the barrier denies these calls.
 
 [Exec root contract: kernel e2e](sandbox-policy-kernel-e2e.md) runs these
 cases on real CRI pods on a disposable guest.

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -177,11 +179,11 @@ func TestExecRootContractE2EKernel(t *testing.T) {
 	require.True(t, ok)
 	require.Zero(t, root.Unanchored, "kernel root anchor must be recorded")
 	if expect == "root-blind" {
-		rootBlind(t, backend, verdicts, pid, mode)
+		rootBlind(ctx, t, backend, verdicts, pid, uid, mode)
 		return
 	}
 
-	require.NoError(t, e2eSend(pid, "go"))
+	require.NoError(t, e2eSend(ctx, pid, "go"))
 	var out string
 	for range 200 {
 		b, _ := os.ReadFile(proc("root/tmp/result"))
@@ -227,11 +229,14 @@ func (r *e2eReceiver) ReportVerdict(_ context.Context, v sandboxpolicy.Verdict) 
 	r.verdicts = append(r.verdicts, v)
 	return nil
 }
-func (r *e2eReceiver) find(_ string, target string) *sandboxpolicy.Verdict {
+
+// find returns the first verdict for target attributed to the policy with UID
+// policyUID ("" matches any policy).
+func (r *e2eReceiver) find(policyUID, target string) *sandboxpolicy.Verdict {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := range r.verdicts {
-		if r.verdicts[i].TargetPath == target {
+		if r.verdicts[i].TargetPath == target && (policyUID == "" || string(r.verdicts[i].Policy.UID) == policyUID) {
 			v := r.verdicts[i]
 			return &v
 		}
@@ -257,7 +262,7 @@ func (r *e2eReceiver) count() int {
 type e2eSource struct {
 	inner  *ContainerdFullSource
 	raceAt int
-	race   func() error
+	race   func(context.Context) error
 	checks atomic.Int64
 }
 
@@ -279,7 +284,7 @@ func (l *e2eLease) Check(ctx context.Context) error {
 		return err
 	}
 	if n := l.source.checks.Add(1); l.source.raceAt != 0 && n == int64(l.source.raceAt) {
-		return l.source.race()
+		return l.source.race(ctx)
 	}
 	return nil
 }
@@ -293,7 +298,7 @@ func (l *e2eLease) Check(ctx context.Context) error {
 // uncertain or counted as a root mismatch. Audit: the child gets in, each of
 // its execs is reported uncertain (uncertain_facts, may-deny, never a known
 // default), and each command adds root mismatches.
-func rootBlind(t *testing.T, backend *FullBackend, verdicts *e2eReceiver, pid uint32, mode api.PolicyMode) {
+func rootBlind(ctx context.Context, t *testing.T, backend *FullBackend, verdicts *e2eReceiver, pid uint32, uid string, mode api.PolicyMode) {
 	result := func() string {
 		b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/tmp/result", pid))
 		return string(b)
@@ -303,7 +308,7 @@ func rootBlind(t *testing.T, backend *FullBackend, verdicts *e2eReceiver, pid ui
 	// that ignores cmd fails here.
 	command := func(cmd, ack string) (string, string) {
 		before := result()
-		require.NoError(t, e2eSend(pid, cmd), "send %s", cmd)
+		require.NoError(t, e2eSend(ctx, pid, cmd), "send %s", cmd)
 		for range 200 {
 			out := strings.TrimPrefix(result(), before)
 			for _, line := range strings.SplitAfter(out, "\n") {
@@ -355,13 +360,13 @@ func rootBlind(t *testing.T, backend *FullBackend, verdicts *e2eReceiver, pid ui
 		require.Contains(t, out, "deny rc=0", "Audit must not block")
 	}
 	for range 200 {
-		if verdicts.find("", "/tmp/x/true") != nil {
+		if verdicts.find(uid, "/tmp/x/true") != nil {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	logVerdicts("go", verdicts.since(from))
-	require.NotNil(t, verdicts.find("", "/tmp/x/true"), "no verdict for /tmp/x/true")
+	require.NotNil(t, verdicts.find(uid, "/tmp/x/true"), "no verdict for /tmp/x/true")
 
 	for _, cmd := range []string{"mnt", "chroot"} {
 		before, _ := backend.ExecRootStatus("uid-e2e")
@@ -421,18 +426,30 @@ func rootBlind(t *testing.T, backend *FullBackend, verdicts *e2eReceiver, pid ui
 }
 
 // e2eSend writes one command line to the init's control FIFO
-// (/proc/<pid>/root/tmp/ctl). It never creates the file, refuses anything
-// but a FIFO, and gives up after 10 s without a reader: under O_NONBLOCK an
-// open for writing of a FIFO with no reader fails at once (ENXIO), so it
-// never blocks.
-func e2eSend(pid uint32, cmd string) error {
-	path := fmt.Sprintf("/proc/%d/root/tmp/ctl", pid)
+// (/proc/<pid>/root/tmp/ctl).
+func e2eSend(ctx context.Context, pid uint32, cmd string) error {
+	return e2eSendPath(ctx, fmt.Sprintf("/proc/%d/root/tmp/ctl", pid), cmd)
+}
+
+// e2eSendPath writes cmd and a newline to the FIFO at path. It never creates
+// the file and refuses anything but a FIFO. The whole send, the open and the
+// write, ends after 10 s or when ctx ends, whichever is first: under
+// O_NONBLOCK an open for writing of a FIFO with no reader fails at once
+// (ENXIO) and is retried, and the write waits in Go's poller under a write
+// deadline, so a full FIFO whose reader stopped reading cannot block it.
+func e2eSendPath(ctx context.Context, path, cmd string) error {
 	deadline := time.Now().Add(10 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
 	for {
 		fd, err := unix.Open(path, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if errors.Is(err, unix.ENXIO) {
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("send %q: no reader on %s: %w", cmd, path, err)
+			}
 			if time.Now().After(deadline) {
-				return fmt.Errorf("send %q: no reader on %s in 10 s", cmd, path)
+				return fmt.Errorf("send %q: no reader on %s by the deadline", cmd, path)
 			}
 			time.Sleep(20 * time.Millisecond)
 			continue
@@ -440,14 +457,88 @@ func e2eSend(pid uint32, cmd string) error {
 		if err != nil {
 			return fmt.Errorf("send %q: open %s: %w", cmd, path, err)
 		}
+		// The fd is non-blocking, so os.NewFile registers it with the poller
+		// and the write deadline applies.
 		f := os.NewFile(uintptr(fd), path)
 		defer f.Close()
 		if st, err := f.Stat(); err != nil || st.Mode()&os.ModeNamedPipe == 0 {
 			return fmt.Errorf("send %q: %s is not a FIFO (%v)", cmd, path, err)
 		}
-		_, err = f.Write([]byte(cmd + "\n"))
+		if err := f.SetWriteDeadline(deadline); err != nil {
+			return fmt.Errorf("send %q: %w", cmd, err)
+		}
+		stop := context.AfterFunc(ctx, func() { _ = f.SetWriteDeadline(time.Unix(1, 0)) })
+		defer stop()
+		if _, err = f.Write([]byte(cmd + "\n")); err != nil {
+			return fmt.Errorf("send %q: write %s: %w", cmd, path, errors.Join(err, ctx.Err()))
+		}
+		return nil
+	}
+}
+
+// TestE2ESendBounded runs without root: the sender never blocks past its
+// deadline or a cancelled context, whether no reader opened the FIFO or the
+// FIFO is full and its reader stopped reading.
+func TestE2ESendBounded(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "ctl")
+	require.NoError(t, unix.Mkfifo(fifo, 0o600))
+	bounded := func(timeout time.Duration, send func(context.Context) error) error {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		start := time.Now()
+		err := send(ctx)
+		require.Less(t, time.Since(start), 5*time.Second, "send outlived its context")
 		return err
 	}
+
+	// No reader: the open retry ends with the context.
+	err := bounded(200*time.Millisecond, func(ctx context.Context) error { return e2eSendPath(ctx, fifo, "go") })
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// Never creates the path, refuses a regular file.
+	missing := filepath.Join(dir, "missing")
+	require.ErrorIs(t, e2eSendPath(context.Background(), missing, "go"), unix.ENOENT)
+	require.NoFileExists(t, missing)
+	regular := filepath.Join(dir, "regular")
+	require.NoError(t, os.WriteFile(regular, nil, 0o600))
+	require.ErrorContains(t, e2eSendPath(context.Background(), regular, "go"), "is not a FIFO")
+
+	// A reader that never reads, and a FIFO filled to capacity.
+	reader, err := os.OpenFile(fifo, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	require.NoError(t, err)
+	defer reader.Close()
+	filler, err := unix.Open(fifo, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	chunk := make([]byte, 4096)
+	for {
+		if _, err := unix.Write(filler, chunk); err != nil {
+			require.ErrorIs(t, err, unix.EAGAIN)
+			break
+		}
+	}
+	require.NoError(t, unix.Close(filler))
+
+	// Full FIFO: the write ends at the context's deadline.
+	err = bounded(300*time.Millisecond, func(ctx context.Context) error { return e2eSendPath(ctx, fifo, "go") })
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+
+	// Full FIFO: a cancelled context ends the write before its deadline.
+	err = bounded(time.Minute, func(ctx context.Context) error {
+		ctx, cancel := context.WithCancel(ctx)
+		time.AfterFunc(100*time.Millisecond, cancel)
+		return e2eSendPath(ctx, fifo, "go")
+	})
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Drained (EOF: no writer holds the FIFO open): the command arrives whole.
+	_, err = io.Copy(io.Discard, reader)
+	require.NoError(t, err)
+	require.NoError(t, e2eSendPath(context.Background(), fifo, "go"))
+	got := make([]byte, 16)
+	n, err := reader.Read(got)
+	require.NoError(t, err)
+	require.Equal(t, "go\n", string(got[:n]))
 }
 
 // e2eInitState reads the init's user and mount namespace and root. A failed
@@ -466,13 +557,13 @@ func e2eInitState(pid uint32) (string, error) {
 
 // e2eRaceTrigger sends the init "race" and waits up to 3 s for its user or
 // mount namespace or root to change.
-func e2eRaceTrigger(t *testing.T, pid uint32, raceAt int) func() error {
-	return func() error {
+func e2eRaceTrigger(t *testing.T, pid uint32, raceAt int) func(context.Context) error {
+	return func(ctx context.Context) error {
 		before, err := e2eInitState(pid)
 		if err != nil {
 			return err
 		}
-		if err := e2eSend(pid, "race"); err != nil {
+		if err := e2eSend(ctx, pid, "race"); err != nil {
 			return err
 		}
 		for range 300 {

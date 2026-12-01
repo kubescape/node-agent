@@ -15,18 +15,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// skipUnlessCI skips a test whose host lacks a prerequisite, but fails it in
-// CI: the unit job runs these tests as root on a plain runner (go test -exec
-// "sudo --preserve-env=CI"), where every prerequisite holds, so a skip there
-// would let CI pass without exercising the user namespace admission check.
-func skipUnlessCI(t *testing.T, format string, args ...any) {
-	t.Helper()
-	if os.Getenv("CI") != "" {
-		t.Fatalf(format, args...)
-	}
-	t.Skipf(format, args...)
-}
-
 // hostUserPin returns the test process's own user namespace, which must be
 // the initial one: the pin pinInitialUserNamespace would take from PID 1,
 // without needing access to PID 1.

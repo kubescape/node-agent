@@ -911,7 +911,7 @@ func TestOverlayModuleDefaults(t *testing.T) {
 	defer missing.Close()
 	require.ErrorIs(t, validateOverlayModuleDefaults(missing, false), os.ErrNotExist)
 	if _, err := os.Stat("/sys/module/overlay/parameters/index"); err != nil {
-		t.Skip("overlay module parameters not present on this host")
+		skipUnlessCI(t, "overlay module parameters not present on this host: %v", err)
 	}
 	root, err := os.Open("/")
 	require.NoError(t, err)
@@ -963,7 +963,7 @@ func TestRequireMountRoot(t *testing.T) {
 	var root, sub unix.Statx_t
 	require.NoError(t, unix.Statx(unix.AT_FDCWD, "/", 0, unix.STATX_BASIC_STATS, &root))
 	if root.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT == 0 {
-		t.Skip("kernel does not report STATX_ATTR_MOUNT_ROOT")
+		skipUnlessCI(t, "kernel does not report STATX_ATTR_MOUNT_ROOT")
 	}
 	require.NoError(t, requireMountRoot(root))
 	dir := filepath.Join(t.TempDir(), "fake")
