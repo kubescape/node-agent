@@ -64,3 +64,50 @@ func TestExecFenceModeClassifiesSectionExecPlan(t *testing.T) {
 		t.Fatalf("whole plan class %d, %v; want Strict", got, err)
 	}
 }
+
+// The fence denies every fault in every mode and Off is an allow, so no
+// compiled execution class maps to Off: only Audit (1) and Strict (2) are
+// accepted, and every other value (0, a future class, an engine per-task
+// category such as the untracked ENTRY class) fails classification, which
+// holds the pod; it is never Off.
+func TestExecFenceModeNoClassIsOff(t *testing.T) {
+	for _, class := range []uint32{0, 1, 2, 3, 4, 5, 7, 8, 16, 64, 255, 1 << 16, 1<<32 - 1} {
+		got, err := fenceModeOfClass(class)
+		if got == rf.Off {
+			t.Fatalf("class %d maps to Off", class)
+		}
+		want := map[uint32]rf.Mode{1: rf.Audit, 2: rf.Strict}[class]
+		if want == 0 {
+			if err == nil || got != 0 {
+				t.Fatalf("unknown class %d accepted as %d", class, got)
+			}
+			continue
+		}
+		if err != nil || got != want {
+			t.Fatalf("class %d: got %d, %v; want %d", class, got, err, want)
+		}
+	}
+}
+
+// A plan with an exec policy, in every policy mode, default and rule mode,
+// is never classified Off: Off is only for a binding without exec policies.
+func TestExecFenceModeExecPolicyIsNeverOff(t *testing.T) {
+	b := sandboxpolicy.Binding{ContainerName: "app"}
+	for _, mode := range []api.PolicyMode{api.ModeAudit, api.ModeEnforce} {
+		for _, def := range []api.Action{"", api.ActionAllow, "deny"} {
+			for _, rule := range []api.RuleMode{"", api.RuleAudit, api.RuleEnforce} {
+				p := sandboxpolicy.Plan{Revision: "plan", Policies: []sandboxpolicy.CompiledPolicy{{Identity: sandboxpolicy.PolicyIdentity{UID: "uid"}, Revision: "r", Mode: mode, RootRole: "agent", Exec: api.ExecSection{Default: def, Rules: []api.ExecRule{{Rule: api.Rule{Name: "rule", Action: "allow", Mode: rule}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/true"}}}}}}}}}
+				got, err := ExecFenceMode(b, p)
+				if err != nil {
+					t.Fatalf("mode=%s default=%q rule=%q: %v", mode, def, rule, err)
+				}
+				if got != rf.Audit && got != rf.Strict {
+					t.Fatalf("mode=%s default=%q rule=%q classified %d, want Audit or Strict", mode, def, rule, got)
+				}
+			}
+		}
+	}
+	if got, err := ExecFenceMode(b, sandboxpolicy.Plan{Revision: "empty"}); err != nil || got != rf.Off {
+		t.Fatalf("binding without exec policy: %d, %v; want Off", got, err)
+	}
+}

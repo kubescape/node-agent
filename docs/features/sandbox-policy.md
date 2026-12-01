@@ -711,7 +711,14 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   Audit children are not blocked by the fence. A child is classified from
   the exec plan its exec backend receives, with that plan's own revision:
   privilege, network and file sections are not part of it, so an enforced
-  network-only policy does not make an Audit exec child Strict. Siblings move
+  network-only policy does not make an Audit exec child Strict. The class
+  comes only from the plan's compiled execution class (Audit or Strict); a
+  child is Off only when its binding has no exec policy. Any other class
+  value fails classification and holds the pod, never Off: the fence denies
+  every fault in every mode, and Off is an allow. The engine's per-task
+  categories, such as the untracked (ENTRY) class of a `kubectl exec`
+  process, are not inputs, so such a process gets its container's Audit or
+  Strict class. Siblings move
   separately after their committed generations are verified. A live child
   may be strengthened from Audit to Strict: it is refenced (denied) first,
   republished Strict, and handed over again once its Strict route is

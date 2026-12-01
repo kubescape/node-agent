@@ -28,13 +28,28 @@ func ExecFenceMode(b sandboxpolicy.Binding, plan sandboxpolicy.Plan) (restartfen
 		if err != nil {
 			return 0, err
 		}
-		switch class {
-		case 1:
-		case 2:
+		classMode, err := fenceModeOfClass(class)
+		if err != nil {
+			return 0, err
+		}
+		if classMode == restartfence.Strict {
 			mode = restartfence.Strict
-		default:
-			return 0, fmt.Errorf("unknown compiled execution class %d", class)
 		}
 	}
 	return mode, nil
+}
+
+// fenceModeOfClass maps a compiled execution class to its fence child class.
+// The fence denies every fault in every mode and Off is an allow, so no
+// class, known or not, maps to Off: Off is only for a binding with no exec
+// policy (an empty plan, above). The engine's per-task categories (such as
+// the untracked ENTRY class) are not execution classes and never reach here.
+func fenceModeOfClass(class uint32) (restartfence.Mode, error) {
+	switch class {
+	case 1:
+		return restartfence.Audit, nil
+	case 2:
+		return restartfence.Strict, nil
+	}
+	return 0, fmt.Errorf("unknown compiled execution class %d", class)
 }
