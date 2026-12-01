@@ -577,11 +577,12 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   `AgentStoppingUnconfirmed`, so no earlier Ready status remains.
 - `ExecFenceAdoptionRefused`: report NotReady and start no product engine.
   Retain unknown pins without claiming that they protect anything.
-- Exec fence census not committed (a refused fence, which includes every
-  build without the designated fence, such as the default build, which
-  refuses explicitly): only exec is held, on every pod. No exec route is
-  published or changed, exec keeps its last-good plan unconfirmed, and
-  every active exec policy reports Ready False. The privilege, network and
+- Exec fence census not committed (designated build only, a refused
+  fence): only exec is held, on every pod. No exec route is published or
+  changed, exec keeps its last-good plan unconfirmed, and every active exec
+  policy reports Ready False. The default build has no fence (node-agent
+  builds no fence manager, guard or coordinator): it never holds exec for a
+  census and enforces exec as before the fence. The privilege, network and
   file sections still reconcile (bind, update and withdraw), and restart
   survival still settles them. A held route that still attests keeps its
   handover; only a route that fails read-only attestation is refenced.
