@@ -80,6 +80,9 @@ type installed struct {
 	// for an explicit removal but ExecFence.Withdrawn failed; the retry must
 	// complete it before the tombstone is cleared.
 	fenceWithdrawPending bool
+	// nativeOnly: the exec route was published while its pod's census was
+	// held, so no fence child was handed over to it (see replace).
+	nativeOnly bool
 }
 
 type Controller struct {
@@ -1208,7 +1211,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 				if why == nil {
 					why = errors.New("no reason given")
 				}
-				held[pod] = fmt.Errorf("exec fence census of pod %s not committed: %w", pod, why)
+				held[pod] = &execFencePodHold{fmt.Errorf("exec fence census of pod %s not committed: %w", pod, why)}
 			}
 			// A hold is a failure where exec may be enforced: a pod in an
 			// exec policy's scope or with an owned binding. A static pod
@@ -1309,8 +1312,12 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			if backendErr == nil {
 				backendErr = c.replace(ctx, binding, plan, census)
 			}
-		} else if hasOld && census != nil {
+		} else if hasOld && census != nil && !(old.nativeOnly && errors.As(census, new(*execFencePodHold))) {
 			backendErr = c.withdrawHoldingExec(ctx, old, census)
+		} else if hasOld && census != nil {
+			// A route published while its pod was held has no fence child of
+			// this agent: it is withdrawn as without the fence, never Off.
+			backendErr = c.withdraw(ctx, old)
 		} else if hasOld {
 			backendErr = c.withdrawWithIntent(ctx, old, candidateErr == nil && len(selected) == 0)
 		} else if c.options.ExecFence != nil && census == nil && candidateErr == nil && len(selected) == 0 {
@@ -1462,7 +1469,25 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 	// unmarked, so its exec is allowed during the next outage: a held exec
 	// section is then unconfirmed, never just not ready.
 	censusHeld := census != nil
-	if census == nil && c.options.ExecFence != nil {
+	// A hold of this pod's census (not a node-wide refusal) does not keep a
+	// binding without an owned exec route (or whose route was published so)
+	// from its product route: it is published as without the fence, and
+	// enforces while this agent runs. Only the fence part is skipped: no
+	// BeforeReplace, no handover. The restart protection stays unconfirmed.
+	// An owned route handed over by a committed census stays held as above.
+	var podHold *execFencePodHold
+	nativeOnly := false
+	if errors.As(census, &podHold) {
+		old, owned := c.active[key]
+		if hasSections {
+			owned = sections.OwnsExec(binding)
+		}
+		nativeOnly = !owned || old.nativeOnly
+	}
+	if nativeOnly {
+		census = nil
+	}
+	if census == nil && c.options.ExecFence != nil && !nativeOnly {
 		execRevision = c.execPlan(plan).Revision
 	}
 	if execRevision != "" {
@@ -1547,6 +1572,10 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 			}
 		}
 	}
+	if nativeOnly {
+		result.ProtectionUnconfirmed = true
+		err = errors.Join(podHold, err)
+	}
 	if result.ProtectionUnconfirmed {
 		err = &protectionError{errors.Join(err, errProtectionUnconfirmed)}
 	}
@@ -1554,7 +1583,7 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 		if result.ActiveRevision != plan.Revision {
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
-		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld}
+		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, nativeOnly: nativeOnly}
 		if err != nil && !result.ProtectionUnconfirmed {
 			return &cleanupError{err}
 		}
@@ -1575,6 +1604,11 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 }
 
 type protectionError struct{ error }
+
+// execFencePodHold: the exec fence census of one pod was not committed.
+type execFencePodHold struct{ error }
+
+func (e *execFencePodHold) Unwrap() error { return e.error }
 
 // errProtectionUnconfirmed notes that owned enforcement cannot be confirmed;
 // the cause, when known, is joined next to it.

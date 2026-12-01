@@ -70,7 +70,11 @@ type ExecFenceManager struct {
 	bindings  map[uint64]fenceBinding
 	scope     map[uint64]bool
 	unmarked  map[uint64]string
-	native    map[uint64]*nativeFenceReceipt
+	// heldNative: bindings of a pod whose census is held, with the exact
+	// exec plan revision whose product route may still be published (see
+	// RetainNativeBinding). Never a fence classification.
+	heldNative map[uint64]string
+	native     map[uint64]*nativeFenceReceipt
 	// Native mutation guards advance even if a child is already fenced
 	// and the pinned row revision does not change.
 	nativeEpoch uint64
@@ -240,6 +244,7 @@ func (m *ExecFenceManager) Prepare(ctx context.Context, candidates []sandboxpoli
 		return nil, m.refusal
 	}
 	m.unmarked = map[uint64]string{}
+	m.heldNative = map[uint64]string{}
 	// Current authority never flows from a prior census. Only backend-owned
 	// native lifetimes retain exact teardown receipts across discovery loss.
 	m.bindings = map[uint64]fenceBinding{}
@@ -305,6 +310,11 @@ func (m *ExecFenceManager) Prepare(ctx context.Context, candidates []sandboxpoli
 		}
 		// The descriptors stay open only through this pod's publication.
 		release(children)
+	}
+	for _, c := range candidates {
+		if held[c.Binding.PodUID] != nil && c.Known && !c.NoExec && c.Plan.Revision != "" {
+			m.heldNative[fenceBindingID(c.Binding)] = c.Plan.Revision
+		}
 	}
 	return held, nil
 }
@@ -548,7 +558,17 @@ func (m *ExecFenceManager) RetainNativeBinding(_ context.Context, b sandboxpolic
 	key := fenceBindingID(b)
 	v, err := m.beforeReplace(key, revision)
 	if err != nil {
-		return nil, err
+		// A pod whose census is held still gets its product route, as
+		// without the fence: the route enforces while this agent runs. Its
+		// custody is native-only (pod 0): no fence child is classified for
+		// it, so it is never handed over (BeforeReplace and VerifyAndMove
+		// still refuse), and a later native change or teardown has no child
+		// of this agent to refence. A committed census of the pod replaces
+		// the receipt with its exact child (preparePod).
+		if m.refusal != nil || revision == "" || m.heldNative[key] != revision {
+			return nil, err
+		}
+		v = fenceBinding{}
 	}
 	if m.native[key] != nil {
 		return nil, errors.New("native fence custody already retained")

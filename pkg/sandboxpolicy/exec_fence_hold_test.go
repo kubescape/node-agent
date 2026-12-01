@@ -268,9 +268,10 @@ func TestExecFenceCandidateClassification(t *testing.T) {
 
 // A pod whose census is held (a static/mirror pod whose kubelet UID fails
 // the cgroup proof, a container that exited since the snapshot) does not refuse the census of the node: the other pod
-// publishes and hands over exec, while the held pod gets no exec publication,
-// no withdrawal, no Off and no deactivation, and no exec policy that may
-// select it is reported Ready.
+// publishes and hands over exec, while the held pod gets its product route
+// but no fence part (no BeforeReplace, no handover), no withdrawal, no Off
+// and no deactivation, and no exec policy that may select it is reported
+// Ready. Once its census commits, its route is handed over.
 func TestExecFenceHeldPodDoesNotRefuseCensus(t *testing.T) {
 	exec := execPolicy("exec", api.ModeEnforce)
 	exec.Spec.Containers = []string{"app"}
@@ -299,8 +300,11 @@ func TestExecFenceHeldPodDoesNotRefuseCensus(t *testing.T) {
 	if len(execBackend.plans[bindingKey(app)].Policies) != 1 || !slices.Equal(probe.moved, []string{app.ContainerID}) {
 		t.Fatalf("committed pod not published and handed over: %+v moved %v", execBackend.plans, probe.moved)
 	}
-	if _, published := execBackend.plans[bindingKey(mirror)]; published {
-		t.Fatalf("held pod published: %+v", execBackend.plans)
+	if len(execBackend.plans[bindingKey(mirror)].Policies) != 1 {
+		t.Fatalf("held pod has no product route: %+v", execBackend.plans)
+	}
+	if slices.Contains(probe.beforeReplaced, mirror.ContainerID) || slices.Contains(probe.moved, mirror.ContainerID) {
+		t.Fatalf("held pod reached the fence: BeforeReplace %v moved %v", probe.beforeReplaced, probe.moved)
 	}
 	for _, id := range append(slices.Clone(probe.withdrawalAsked), probe.deactivated...) {
 		if id == mirror.ContainerID || id == unscoped.ContainerID {
@@ -322,6 +326,12 @@ func TestExecFenceHeldPodDoesNotRefuseCensus(t *testing.T) {
 	}
 	if r := writer.reports["future"].Status.Conditions[0]; r.Status != metav1.ConditionTrue {
 		t.Fatalf("scope-only policy not Ready without a hold: %+v", r)
+	}
+	if !slices.Contains(probe.moved, mirror.ContainerID) {
+		t.Fatalf("route of a pod whose census committed not handed over: %v", probe.moved)
+	}
+	if r := writer.reports["exec"].Status.Conditions[0]; r.Status != metav1.ConditionTrue {
+		t.Fatalf("exec policy not Ready once every census committed: %+v", r)
 	}
 }
 
@@ -378,7 +388,8 @@ func TestExecFencePolicyRemovalSealsBeforeOff(t *testing.T) {
 // exec is allowed during the next node-agent outage) is reported
 // ProtectionUnconfirmed, never Ready: exec only and mixed, with a hold of
 // its pod and with a node-wide census refusal, with and without a failing
-// other section.
+// other section. A hold of its pod still publishes its product route (as
+// without the fence) with no fence part; a node-wide refusal publishes none.
 func TestExecFenceUncommittedCensusOfNewPodIsUnconfirmed(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -402,13 +413,71 @@ func TestExecFenceUncommittedCensusOfNewPodIsUnconfirmed(t *testing.T) {
 			if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
 				t.Fatal("uncommitted census not reported")
 			}
-			if _, live := execBackend.plans[bindingKey(b)]; live {
-				t.Fatalf("exec published outside a committed census: %+v", execBackend.plans)
+			_, live := execBackend.plans[bindingKey(b)]
+			if live != tc.podHold {
+				t.Fatalf("product route published %v, want %v: %+v", live, tc.podHold, execBackend.plans)
+			}
+			if len(probe.beforeReplaced) != 0 || len(probe.moved) != 0 {
+				t.Fatalf("uncommitted census reached the fence: BeforeReplace %v moved %v", probe.beforeReplaced, probe.moved)
 			}
 			r := writer.reports["exec"].Status.Conditions[0]
 			if r.Status != metav1.ConditionFalse || r.Reason != "ProtectionUnconfirmed" {
 				t.Fatalf("new pod with an uncommitted census reported %s/%s, want False/ProtectionUnconfirmed: %s", r.Status, r.Reason, r.Message)
 			}
 		})
+	}
+}
+
+// A new Strict pod whose census stays held (a static pod whose proof fails,
+// a cgroup layout outside kubepods, a full fence table) gets the same exec
+// enforcement as without the fence while node-agent runs: its product route
+// is published, follows a policy edit and is withdrawn when the policy goes,
+// with no fence part (no BeforeReplace, handover, Off or refence). Only its
+// restart protection is reported unconfirmed.
+func TestExecFenceHeldNewStrictPodGetsProductRoute(t *testing.T) {
+	c, probe, execBackend, _, _, writer, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce))
+	b := binding()
+	key := bindingKey(b)
+	hold(probe, b, true)
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+		t.Fatal("hold not reported")
+	}
+	first := execBackend.plans[key]
+	if len(first.Policies) != 1 || first.Policies[0].Mode != api.ModeEnforce {
+		t.Fatalf("held Strict pod has no product route: %+v", execBackend.plans)
+	}
+	if r := writer.reports["exec"].Status.Conditions[0]; r.Status != metav1.ConditionFalse || r.Reason != "ProtectionUnconfirmed" {
+		t.Fatalf("held pod reported %s/%s, want False/ProtectionUnconfirmed", r.Status, r.Reason)
+	}
+	edited := execPolicy("exec", api.ModeEnforce)
+	edited.Spec.Exec.Rules[0].Target.Path = []string{"/bin/bash"}
+	raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(edited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := client.Resource(PolicyGVR).Namespace("ns").Get(t.Context(), "exec", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated.Object["spec"] = raw["spec"]
+	updated.SetGeneration(2)
+	if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(t.Context(), updated, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+		t.Fatal("hold not reported")
+	}
+	if got := execBackend.plans[key]; got.Revision == first.Revision || len(got.Policies) != 1 {
+		t.Fatalf("held pod's route did not follow the edit: %+v", got)
+	}
+	if err := client.Resource(PolicyGVR).Namespace("ns").Delete(t.Context(), "exec", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if _, live := execBackend.plans[key]; live {
+		t.Fatalf("held pod's route kept after its policy was deleted: %+v", execBackend.plans)
+	}
+	if len(probe.beforeReplaced)+len(probe.moved)+len(probe.removed)+len(probe.refenced) != 0 {
+		t.Fatalf("held pod reached the fence: BeforeReplace %v moved %v Off %v refenced %v", probe.beforeReplaced, probe.moved, probe.removed, probe.refenced)
 	}
 }

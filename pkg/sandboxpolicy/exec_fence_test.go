@@ -37,6 +37,8 @@ type reconcileFenceProbe struct {
 	refenceError    error
 	withdrawnError  error
 	deactivated     []string
+	// beforeReplaced lists the bindings BeforeReplace was called for.
+	beforeReplaced []string
 }
 
 func (p *reconcileFenceProbe) Prepare(_ context.Context, all []ExecFenceCandidate) (map[types.UID]error, error) {
@@ -49,6 +51,7 @@ func (p *reconcileFenceProbe) Prepare(_ context.Context, all []ExecFenceCandidat
 
 // BeforeReplace admits only the exact revision of the census candidate.
 func (p *reconcileFenceProbe) BeforeReplace(_ context.Context, b Binding, revision string) error {
+	p.beforeReplaced = append(p.beforeReplaced, b.ContainerID)
 	if p.replaceError != nil {
 		return p.replaceError
 	}

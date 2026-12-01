@@ -590,15 +590,30 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   containers cannot be acquired (for example it exited since the snapshot),
   opened under a verified kubelet pod cgroup, or classified (an exec plan the
   fence cannot compile), or when its row cannot be published (a stale or
-  foreign row, a failed lease check, a publication error). Exec of a held pod
-  is held as above, for that pod only, and every exec policy that may select
-  it reports Ready False; a held pod that no exec policy may select and that
-  owns no binding is held silently. Every other pod's census commits.
-  A new pod whose census is held or refused (for example IG's
-  `fence_cgroups` map, 4096 pods, or its 128-child cap is full, so the
-  publication fails) stays unmarked: during the next node-agent outage its
-  exec is allowed. Its exec policies report `ProtectionUnconfirmed`, never
-  plain `NotReady`, also when no other section of its binding commits.
+  foreign row, a failed lease check, a publication error). Every exec
+  policy that may select a held pod reports Ready False; a held pod that no
+  exec policy may select and that owns no binding is held silently. Every
+  other pod's census commits. A binding of a held pod whose exec route was
+  handed over by a committed census is held as above, for that pod only.
+  Any other binding of a held pod (a new pod, or a route first published
+  while held) still gets its product exec route, as without the fence: it is
+  published, updated and withdrawn normally and enforces while node-agent
+  runs. Only the fence part is skipped: no classification, no handover,
+  never Off, and its native custody names no fence child, so a native change
+  or teardown refences nothing. The route need not wait for the census
+  because the fence never relies on it: the fence hands over only a child of
+  a committed census, so publishing the route cannot release a fenced
+  child. Holding it instead would leave a pod that stays held (a static pod
+  whose proof fails, a cgroup layout outside `kubepods`/`kubepods.slice`, a
+  full table) without any exec enforcement while node-agent is up. What is
+  missing is the restart protection: a new pod whose census is held (for
+  example IG's `fence_cgroups` map, 4096 pods, or its 128-child cap is full,
+  so the publication fails) stays unmarked, so during the next node-agent
+  outage its exec is allowed. Its exec policies report
+  `ProtectionUnconfirmed`, never plain `NotReady` or Ready, also when no
+  other section of its binding commits. Once its census commits, its route
+  is handed over like any other. A node-wide refusal publishes no exec route
+  (above).
   What happens to a held pod's rows: the agent publishes no census for it
   (no new member, class, fallback or scope), never publishes a child Off,
   never deactivates its exec scope and hands nothing over. Two things still
