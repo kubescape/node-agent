@@ -1205,6 +1205,15 @@ provisioned and enrolled for it. Re-provisioning is not productized in F3.
 Exec policies on the node report `ExecFenceAdoptionRefused` (Ready False)
 meanwhile.
 
+**Authorized uninstall (designated build).** The chart's pre-delete hook
+creates a `FenceRetirement` request (R). node-agent checks R (name, release,
+namespace UID, its DaemonSet UID, release revision) and retires its fence
+through IG's owner path. Right before the write, under its manager lock and
+IG's graph lock, it re-reads R (same UID, not being deleted, same spec). That
+GET has its own 10 s bound, so a slow API server cannot stall the census and
+status reads behind those locks; a timeout, or an answer after it, refuses
+(`Failed`, nothing is lifted).
+
 None of the following turns enforcement off:
 
 - **Stopping, deleting or crash-looping node-agent.** This includes
