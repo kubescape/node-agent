@@ -541,10 +541,36 @@ func TestSharedEngineRefusesMultiPolicyPlans(t *testing.T) {
 	if !errors.Is(err, fullruntime.ErrSharedMultiPolicyUnsupported) {
 		t.Fatalf("multi-policy plan: %v", err)
 	}
-	s := f.node.sessions[0]
-	// Nothing compiled or published; the failed activation retired the binding.
-	if s.compiles != 0 || s.route != 9 || len(s.removedAt) != 1 || s.removedAt[0] != 9 || len(f.backend.records) != 0 {
-		t.Fatalf("compiles %d route %d removed %v records %d", s.compiles, s.route, s.removedAt, len(f.backend.records))
+	// Refused before Bind: no binding (so no route slot) was taken, and the
+	// untransferred lease is closed by the backend.
+	if len(f.node.sessions) != 0 || len(f.backend.records) != 0 || f.source.lease.closed != 1 {
+		t.Fatalf("multi-policy plan bound %d sessions, records %d, lease closed %d", len(f.node.sessions), len(f.backend.records), f.source.lease.closed)
+	}
+}
+
+// An argv predicate (D1) is refused before Bind with IG's own error, so the
+// refused container takes no route slot and the Ready reason is unchanged.
+// Stdin alone (StdinIsPipe) is not argv and still binds.
+func TestSharedEngineRefusesArgvPlans(t *testing.T) {
+	for _, argv := range []*api.ArgvPredicate{{Contains: []string{"--x"}}, {Prefix: []string{"sh"}}} {
+		f := newSharedFixture(t)
+		plan := singlePlan()
+		plan.Policies[0].Exec.Rules[1].Target.Argv = argv
+		_, err := f.backend.Replace(context.Background(), f.binding, plan)
+		var unsupported *fullruntime.SharedPredicateUnsupportedError
+		if !errors.Is(err, fullruntime.ErrSharedPredicateUnsupported) || !errors.As(err, &unsupported) || unsupported.Kind != fullruntime.SharedPredicateTargetArgv || unsupported.Rule != 1 {
+			t.Fatalf("argv plan %+v: %v", argv, err)
+		}
+		if len(f.node.sessions) != 0 || len(f.backend.records) != 0 || f.source.lease.closed != 1 {
+			t.Fatalf("argv plan %+v bound %d sessions, records %d, lease closed %d", argv, len(f.node.sessions), len(f.backend.records), f.source.lease.closed)
+		}
+	}
+	f := newSharedFixture(t)
+	plan := singlePlan()
+	pipe := true
+	plan.Policies[0].Exec.Rules[1].Target.Argv = &api.ArgvPredicate{StdinIsPipe: &pipe}
+	if _, err := f.backend.Replace(context.Background(), f.binding, plan); errors.Is(err, fullruntime.ErrSharedPredicateUnsupported) || len(f.node.sessions) != 1 {
+		t.Fatalf("stdin-only plan: %v, %d sessions", err, len(f.node.sessions))
 	}
 }
 
@@ -751,6 +777,38 @@ func TestApplySharedNodeHealthKeepsDegradedUnknown(t *testing.T) {
 			}
 			if tc.existing.Message != "" && !strings.Contains(deg.Message, tc.existing.Message) {
 				t.Fatalf("existing message lost: %+v", deg)
+			}
+		})
+	}
+}
+
+// A binding refused before the node started (an oversize exec-only first
+// install) keeps the controller's Ready=False reason and message; without
+// one the node reports SharedNodeNotStarted.
+func TestApplySharedNodeHealthNotStartedKeepsRefusal(t *testing.T) {
+	now := metav1.Now()
+	refused := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: ExecPolicyTooLarge, Message: "exec binding refused: exec policy p needs 257 cells; largest shared policy object holds 256"}
+	for _, tc := range []struct {
+		name       string
+		existing   []metav1.Condition
+		reason     string
+		inMessages []string
+	}{
+		{"refused before start", []metav1.Condition{refused}, ExecPolicyTooLarge, []string{"257 cells", "shared node not started"}},
+		{"no controller reason", nil, "SharedNodeNotStarted", []string{"shared node not started"}},
+		{"controller ready", []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Enforcing"}}, "SharedNodeNotStarted", []string{"shared node not started"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := &api.NodeStatus{Conditions: tc.existing}
+			ApplySharedNodeHealth(status, SharedNodeHealth{}, 1, now)
+			ready := status.Conditions[0]
+			if ready.Type != "Ready" || ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason {
+				t.Fatalf("ready %+v, want reason %s", ready, tc.reason)
+			}
+			for _, m := range tc.inMessages {
+				if !strings.Contains(ready.Message, m) {
+					t.Fatalf("ready message %q lacks %q", ready.Message, m)
+				}
 			}
 		})
 	}
@@ -1003,5 +1061,68 @@ func TestSharedEngineBindingCapacityRefusal(t *testing.T) {
 				t.Fatalf("cgroup reservations %d after a refused bind", reserved)
 			}
 		})
+	}
+}
+
+// The node start retries only the kernel witness attach race, at once with
+// a fresh load and within a bound; every other refusal fails the start (and
+// ensureNode's backoff applies). The node configuration, with its native
+// attach refusal callback, reaches every load unchanged.
+func TestSharedNodeStartRetriesOnlyTheWitnessRace(t *testing.T) {
+	race := fmt.Errorf("kernel witness: unmarked exec (%w)", fullruntime.ErrSharedKernelWitnessRetryable)
+	permanent := errors.New("kernel witness: ftrace seen off")
+	node := new(fullruntime.NodeEnforcer)
+	for _, tc := range []struct {
+		name    string
+		results []error // one per load; nil starts the node
+		loads   int
+		want    error
+	}{
+		{"race then start", []error{race, race, nil}, 3, nil},
+		{"permanent refusal not retried", []error{permanent}, 1, permanent},
+		{"race on every load is bounded", []error{race, race, race, race, race}, sharedWitnessStartAttempts, fullruntime.ErrSharedKernelWitnessRetryable},
+		{"race then permanent", []error{race, permanent}, 2, permanent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saved := startSharedNode
+			t.Cleanup(func() { startSharedNode = saved })
+			loads, attached := 0, 0
+			startSharedNode = func(_ context.Context, config fullruntime.SharedNodeConfig) (*fullruntime.NodeEnforcer, error) {
+				if config.AttachState == nil {
+					t.Fatal("attach refusal callback lost")
+				}
+				config.AttachState(nil)
+				err := tc.results[loads]
+				loads++
+				if err != nil {
+					return nil, err
+				}
+				return node, nil
+			}
+			n, err := startSharedNodeRetrying(t.Context(), fullruntime.SharedNodeConfig{AttachState: func(error) { attached++ }})
+			if loads != tc.loads || attached != tc.loads {
+				t.Fatalf("loads %d (callbacks %d), want %d", loads, attached, tc.loads)
+			}
+			if tc.want == nil {
+				if err != nil || n != node {
+					t.Fatalf("start = %v, %v; want the node", n, err)
+				}
+			} else if !errors.Is(err, tc.want) || n != nil {
+				t.Fatalf("start = %v, %v; want %v", n, err, tc.want)
+			}
+		})
+	}
+	// A canceled context ends the wait after a race: no further load.
+	saved := startSharedNode
+	t.Cleanup(func() { startSharedNode = saved })
+	ctx, cancel := context.WithCancel(t.Context())
+	loads := 0
+	startSharedNode = func(context.Context, fullruntime.SharedNodeConfig) (*fullruntime.NodeEnforcer, error) {
+		loads++
+		cancel()
+		return nil, race
+	}
+	if _, err := startSharedNodeRetrying(ctx, fullruntime.SharedNodeConfig{}); loads != 1 || !errors.Is(err, context.Canceled) || !errors.Is(err, race) {
+		t.Fatalf("canceled: loads %d err %v", loads, err)
 	}
 }

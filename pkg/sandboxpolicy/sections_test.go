@@ -172,7 +172,7 @@ func TestSectionBackendExecCapacityReason(t *testing.T) {
 			withSections.Spec.Privilege = tc.privilege
 			p := parseTypedPolicy(t, withSections)
 			compiled := CompiledPolicy{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Exec: api.ExecSection{Default: api.ActionDeny}, Privilege: tc.privilege}
-			failure := c.replace(context.Background(), Binding{ContainerID: "c"}, sectionPlan("r1", compiled))
+			failure := c.replace(context.Background(), Binding{ContainerID: "c"}, sectionPlan("r1", compiled), nil)
 			if failure == nil {
 				t.Fatal("a refused exec binding must fail")
 			}

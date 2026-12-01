@@ -30,7 +30,7 @@ const sharedProductProfile = "g19pkg128"
 // never replaces it.
 var compiledProductImage = igbackend.SharedProductImage{
 	Image:          "enforce-exec-shared:g19pkg128",
-	ManifestDigest: "sha256:48b5584528ce98f2b05463470a64ae994a73134f7d1ccf9434c2110e3bf5a182",
+	ManifestDigest: "sha256:8e17622dbcab5022a5949890bb786cb7c40c2056673a78fd6cc710badb01859a",
 	Profile:        pinnedProductProfile(sharedProductProfile),
 }
 

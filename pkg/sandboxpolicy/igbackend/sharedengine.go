@@ -69,6 +69,31 @@ const (
 	sharedStartBackoffMax = time.Minute
 )
 
+// Within one start, a kernel witness refusal of the attach race
+// (fullruntime.ErrSharedKernelWitnessRetryable: an exec or fork straddled
+// the attach) is retried at once with a fresh load, up to
+// sharedWitnessStartAttempts loads, waiting sharedWitnessRetryBackoff,
+// doubling up to sharedWitnessRetryBackoffMax. Every other refusal (and
+// the last retryable one) fails the start, which ensureNode then retries
+// after sharedStartBackoffMin.
+const (
+	sharedWitnessStartAttempts   = 4
+	sharedWitnessRetryBackoff    = 20 * time.Millisecond
+	sharedWitnessRetryBackoffMax = 100 * time.Millisecond
+)
+
+// startSharedNode is fullruntime.StartNode (a variable only so tests can
+// observe the witness retry; production never replaces it).
+var startSharedNode = fullruntime.StartNode
+
+// startSharedNodeRetrying starts the node, retrying only the kernel
+// witness attach race (see sharedWitnessStartAttempts); ctx ends the waits.
+func startSharedNodeRetrying(ctx context.Context, config fullruntime.SharedNodeConfig) (*fullruntime.NodeEnforcer, error) {
+	return fullruntime.StartNodeRetrying(ctx, sharedWitnessStartAttempts, sharedWitnessRetryBackoff, sharedWitnessRetryBackoffMax, func(ctx context.Context) (*fullruntime.NodeEnforcer, error) {
+		return startSharedNode(ctx, config)
+	})
+}
+
 // sharedEngineMode is how the engine's node starts and whether it can ever
 // report a binding protected.
 type sharedEngineMode int
@@ -278,7 +303,7 @@ func (e *SharedEngine) startNode(ctx context.Context, manager *instancemanager.M
 		}
 		return stop, done, err
 	}
-	n, err := fullruntime.StartNode(host(ctx, run), e.sharedNodeConfig(config))
+	n, err := startSharedNodeRetrying(host(ctx, run), e.sharedNodeConfig(config))
 	if err != nil {
 		return nil, err
 	}
@@ -425,6 +450,9 @@ func (e *SharedEngine) Start(ctx context.Context, id string, config FullStartCon
 	if id == "" || config.Program == nil || config.Acquire == nil || config.Binding.CgroupID == 0 || config.Binding.PID == 0 || config.Binding.ContainerName == "" {
 		return nil, fmt.Errorf("shared binding requires an instance ID, program, lease, cgroup, init PID and container name")
 	}
+	if _, _, err := sharedPublishInput(config.Binding, config.Plan, config.Program); err != nil {
+		return nil, err // refused before Bind: no route slot is reserved; the caller still owns its lease
+	}
 	node, err := e.ensureNode(ctx)
 	if err != nil {
 		return nil, err // Acquire never ran: the caller still owns its lease.
@@ -468,7 +496,64 @@ func (e *SharedEngine) Start(ctx context.Context, id string, config FullStartCon
 // execCapacityDetail is the message of ExecBindingCapacityExhausted.
 const execCapacityDetail = "the node's exec binding limit is reached (slots bound, being bound, or still reserved); " +
 	"the container runs without exec enforcement; each refresh retries the binding, which can bind once a slot is recycled; " +
-	"a slot kept by a refused adoption stays reserved until node-agent restarts (kubescape/inspektor-gadget#44)"
+	"a refused adoption frees its slot once its route is released (under Strict, once its container's cgroup is empty)"
+
+// sharedPublishInput runs the publication checks that need no binding
+// session: a valid kernel program, and a plan the shared engine can bind
+// (exactly one policy, D3, and no argv predicate, D1). Start runs them before
+// Bind, so a plan that would be refused at Activate never reserves one of the
+// node's route slots: IG keeps a removed, never-published binding's slot
+// until node teardown.
+func sharedPublishInput(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, program *fullpolicy.KernelProgram) (fullruntime.SharedBindingPolicy, fullpolicy.KernelHeader, error) {
+	if err := fullpolicy.ValidateKernelProgram(program); err != nil {
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	header, err := fullpolicy.Decode[fullpolicy.KernelHeader](program.Entries[0])
+	if err != nil {
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	policies, err := fullPolicies(binding, plan)
+	if err != nil {
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	source, err := fullruntime.SharedSinglePolicy(policies) // D3: multi-policy refused
+	if err != nil {
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	if err := sharedAdmitArgv(source); err != nil { // D1: argv refused
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	return fullruntime.SharedBindingPolicy{Source: source, Container: binding.ContainerName}, header, nil
+}
+
+// sharedAdmitArgv refuses an argv predicate (Target.Argv Contains or Prefix)
+// in any rule or exception while the shared product evaluator cannot produce
+// the argv fact. It returns IG's own error, so the refusal and the Ready
+// reason are the same as IG's admission at Compile; it only moves the refusal
+// before Bind. StdinIsPipe alone is the stdin fact, not argv.
+func sharedAdmitArgv(p *fullpolicy.Policy) error {
+	support := fullruntime.SharedProductFactSupport()[fullruntime.SharedPredicateTargetArgv]
+	if support == fullruntime.SharedFactSupported {
+		return nil
+	}
+	usesArgv := func(t fullpolicy.Target) bool {
+		return t.Argv != nil && (len(t.Argv.Contains) != 0 || len(t.Argv.Prefix) != 0)
+	}
+	refuse := func(rule, exception int) error {
+		return &fullruntime.SharedPredicateUnsupportedError{Policy: p.ID, Rule: rule, Exception: exception, Kind: fullruntime.SharedPredicateTargetArgv, Support: support}
+	}
+	for i, r := range p.Rules {
+		if usesArgv(r.Target) {
+			return refuse(i, -1)
+		}
+		for j, ex := range r.Except {
+			if usesArgv(ex.Target) {
+				return refuse(i, j)
+			}
+		}
+	}
+	return nil
+}
 
 func errNilSession(err error) error {
 	if err != nil {
@@ -762,22 +847,10 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	if i.removed {
 		return fullruntime.PublicationResult{}, fmt.Errorf("shared binding removed")
 	}
-	if err := fullpolicy.ValidateKernelProgram(program); err != nil {
-		return fullruntime.PublicationResult{}, err
-	}
-	header, err := fullpolicy.Decode[fullpolicy.KernelHeader](program.Entries[0])
+	input, header, err := sharedPublishInput(i.binding, plan, program)
 	if err != nil {
 		return fullruntime.PublicationResult{}, err
 	}
-	policies, err := fullPolicies(i.binding, plan)
-	if err != nil {
-		return fullruntime.PublicationResult{}, err
-	}
-	source, err := fullruntime.SharedSinglePolicy(policies) // D3: multi-policy refused
-	if err != nil {
-		return fullruntime.PublicationResult{}, err
-	}
-	input := fullruntime.SharedBindingPolicy{Source: source, Container: i.binding.ContainerName}
 	for attempt := 0; attempt < SharedPublishAttempts; attempt++ {
 		compiled, err := i.session.Compile(input)
 		if err != nil {
@@ -900,8 +973,15 @@ func (i *sharedInstance) Epochs() map[string]uint64 {
 // attached, published, not WithdrawPending, that generation, no refused
 // adoption, no fault).
 func (i *sharedInstance) Check(ctx context.Context) error {
+	_, err := i.attestFenceGeneration(ctx)
+	return err
+}
+
+// attestFenceGeneration observes the same native receipt used by Check.
+// committed is the shared route generation, not the backend publication counter.
+func (i *sharedInstance) attestFenceGeneration(ctx context.Context) (uint64, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, err
 	}
 	status := i.session.Inspect()
 	i.genMu.Lock()
@@ -911,9 +991,12 @@ func (i *sharedInstance) Check(ctx context.Context) error {
 		fault = fmt.Errorf("shared binding protocol fault: %w", fault)
 	}
 	if i.engine.mode == sharedQualification {
-		return errors.Join(errSharedQualificationOnly, status.Fault, fault)
+		return 0, errors.Join(errSharedQualificationOnly, status.Fault, fault)
 	}
-	return errors.Join(i.engine.nodeReady(), fault, status.Protected(committed))
+	if err := errors.Join(i.engine.nodeReady(), fault, status.Protected(committed)); err != nil {
+		return 0, err
+	}
+	return committed, nil
 }
 
 // protocolFault is the latched commit-time protocol fault (nil: none).
@@ -1038,7 +1121,8 @@ func (e *SharedEngine) bindingFaults() error {
 // retrying a native attach capacity refusal is False
 // (SharedNodeAttachCapacity, with the refusal), a node whose start failed is
 // False (SharedNodeStartFailed, with the error), a node not started is False
-// (SharedNodeNotStarted)
+// (SharedNodeNotStarted, or the controller's Ready=False reason when it gave
+// one: a binding refused before the node started)
 // and a node whose Ready fails, or whose fail-closed witness is NotReady or
 // unknown, is False (SharedNodeNotReady). A qualification node is otherwise
 // False (QualificationOnly). A Ready product node never raises Ready: the
@@ -1074,6 +1158,14 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		ready.Reason, ready.Message = "SharedNodeStartFailed", h.StartErr.Error()
 	case !h.Started:
 		ready.Reason, ready.Message = "SharedNodeNotStarted", "shared node not started"
+		// The node starts on the first binding. A binding refused before
+		// that (ExecPolicyTooLarge, a compile error) keeps the controller's
+		// more specific Ready=False reason.
+		for _, c := range status.Conditions {
+			if c.Type == "Ready" && c.Status == metav1.ConditionFalse && c.Reason != "" {
+				ready.Reason, ready.Message = c.Reason, c.Message+"; shared node not started"
+			}
+		}
 	default:
 		if !h.Qualification && h.Ready != nil {
 			notReady = append(notReady, "node: "+h.Ready.Error())
