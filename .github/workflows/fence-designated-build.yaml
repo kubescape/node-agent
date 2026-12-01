@@ -36,7 +36,8 @@ jobs:
       - name: Vet
         run: go vet -tags "$FENCE_TAGS" ./pkg/sandboxpolicy/...
 
-      # TestServiceReportsUnexpectedExporterExit hangs on main as well; it is
-      # not fence-specific.
+      # Run as root like go-basic-tests (-exec sudo): some igbackend tests
+      # open namespaces. TestServiceReportsUnexpectedExporterExit hangs on main
+      # as well; it is not fence-specific.
       - name: Test
-        run: go test -tags "$FENCE_TAGS" -count=1 -timeout 15m -skip '^TestServiceReportsUnexpectedExporterExit$' ./pkg/sandboxpolicy/...
+        run: go test -exec sudo -tags "$FENCE_TAGS" -count=1 -timeout 15m -skip '^TestServiceReportsUnexpectedExporterExit$' ./pkg/sandboxpolicy/...
