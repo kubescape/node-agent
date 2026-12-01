@@ -109,8 +109,9 @@ func hasRetiredReason(s *api.NodeStatus) bool {
 	return ok && c.Status == metav1.ConditionTrue && strings.Contains(c.Reason, ExecFenceRetiredReason)
 }
 
-// (f) On a retired graph the refusal branch carries both reasons and the
-// reinstall message.
+// (f) On a retired graph (an unclassified retired refusal) the product
+// engine's Ready stands, with Degraded ExecFenceRetired and
+// ExecFenceUnavailable.
 func TestExecFenceStatusRetiredRefusalCarriesBothReasons(t *testing.T) {
 	report := &api.SandboxPolicyNodeStatus{Status: &api.NodeStatus{AppliedGeneration: 3, Conditions: []metav1.Condition{
 		{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Ready"},
@@ -121,11 +122,11 @@ func TestExecFenceStatusRetiredRefusalCarriesBothReasons(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready, _ := condition(inner.last.Status, "Ready")
-	if ready.Status != metav1.ConditionFalse || ready.Reason != "ExecFenceAdoptionRefused" ||
-		!strings.Contains(ready.Message, "fence retired by a previous uninstall; reboot or break-glass required") {
+	if ready.Status != metav1.ConditionTrue || ready.Reason != "Ready" {
 		t.Fatalf("ready %+v", ready)
 	}
-	if !hasRetiredReason(inner.last.Status) || inner.last.Status.AppliedGeneration != 0 {
+	if degraded, _ := condition(inner.last.Status, "Degraded"); !hasRetiredReason(inner.last.Status) ||
+		degraded.Reason != ExecFenceRetiredReason+","+ExecFenceUnavailableReason || inner.last.Status.AppliedGeneration != 3 {
 		t.Fatalf("degraded missing: %+v", inner.last.Status)
 	}
 	// Another refusal is not retirement.

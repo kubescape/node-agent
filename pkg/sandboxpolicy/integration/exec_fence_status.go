@@ -37,8 +37,9 @@ const ExecFenceOrphanedReason = "ExecFenceOrphaned"
 type execFenceFallback int
 
 const (
-	// execFenceNoFallback: adopted, or a refusal that keeps the product
-	// engine unavailable (only a closed manager).
+	// execFenceNoFallback: adopted, or a refusal without a startup class (a
+	// context that ended during the retry: NewService fails; a closed
+	// manager). Statuses treat such a refusal as orphaned.
 	execFenceNoFallback execFenceFallback = iota
 	// execFenceUnavailable: no fence graph and no fence-* sibling, or an
 	// unsupported node (architecture, BPF LSM, cgroup v2). Nothing can hold
@@ -60,10 +61,11 @@ func (f execFenceFallback) runsEngine() bool {
 	return f == execFenceUnavailable || f == execFenceRetiredFallback || f == execFenceOrphaned
 }
 
-const (
-	execFenceRetiredMessage         = "exec restart fence retired by uninstall; no restart protection on this node"
-	execFenceRetiredAdoptionMessage = "fence retired by a previous uninstall; reboot or break-glass required"
-)
+const execFenceRetiredMessage = "exec restart fence retired by uninstall; no restart protection on this node"
+
+// execFenceOrphanedStopNote is the orphan sentence, also in the final
+// AgentStopping message.
+const execFenceOrphanedStopNote = "an orphaned exec restart fence keeps denying exec in the Strict pods it holds"
 
 type execFenceStatus interface {
 	Refusal() error
@@ -97,34 +99,34 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 	}); ok {
 		fallback, cause = f.Fallback()
 	}
-	if fallback == execFenceOrphaned && retired {
-		// The orphaned graph was retired since (owner retirement): it
-		// denies nothing any more.
-		fallback, cause = execFenceRetiredFallback, "retired by uninstall"
-	}
-	if refusal != nil && fallback.runsEngine() {
-		// The product engine runs without the fence: its Ready stands, and
-		// nothing claims restart protection.
+	if refusal != nil {
+		if !fallback.runsEngine() {
+			// Unclassified (no startup class): fail closed as orphaned,
+			// unless retired.
+			fallback = execFenceOrphaned
+		}
+		if fallback == execFenceOrphaned && retired {
+			// Only this agent's owner retirement (or a retired refusal)
+			// sets the flag: then the graph denies nothing any more. A
+			// retirement from outside keeps ExecFenceOrphaned until the
+			// agent restarts.
+			fallback, cause = execFenceRetiredFallback, "retired by uninstall"
+		}
+		// The product engine runs without the fence; nothing claims
+		// restart protection.
 		if retired {
 			setExecFenceDegraded(status, ExecFenceRetiredReason, execFenceRetiredMessage)
 		}
 		if fallback == execFenceOrphaned {
-			message := fmt.Sprintf("an exec restart fence graph exists but cannot be adopted (%v); exec policies are enforced only while node-agent runs, and the orphaned fence keeps denying exec in the Strict pods it holds until the node reboots or the fence is retired", refusal)
+			// Degraded too, so the final AgentStopping report (whose Ready
+			// is kept) still carries the orphan.
+			message := fmt.Sprintf("an exec restart fence graph exists but cannot be adopted (%v); exec policies are enforced only while node-agent runs, and %s until the node reboots or the fence is retired", refusal, execFenceOrphanedStopNote)
 			setExecFenceNotReady(status, ExecFenceOrphanedReason, message)
+			setExecFenceDegraded(status, ExecFenceOrphanedReason, message)
 			return w.inner.WriteStatus(ctx, copy)
 		}
+		// Ready from the engine stands.
 		setExecFenceDegraded(status, ExecFenceUnavailableReason, fmt.Sprintf("exec restart fence not adopted (%s: %v); exec policies are enforced only while node-agent runs, with no restart protection", cause, refusal))
-		return w.inner.WriteStatus(ctx, copy)
-	}
-	if err := refusal; err != nil {
-		message := fmt.Sprintf("exec fence adoption refused; product enforcement cannot be reported: %v", err)
-		if errors.Is(err, restartfence.ErrRetired) {
-			message = "exec fence adoption refused: " + execFenceRetiredAdoptionMessage
-		}
-		setExecFenceNotReady(status, "ExecFenceAdoptionRefused", message)
-		if retired {
-			setExecFenceDegraded(status, ExecFenceRetiredReason, execFenceRetiredMessage)
-		}
 		return w.inner.WriteStatus(ctx, copy)
 	}
 	if retired {

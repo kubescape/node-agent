@@ -297,7 +297,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	// build's when the fence was not adopted.
 	var statusWriter sandboxpolicy.StatusWriter
 	var controllerFence sandboxpolicy.ExecFence
-	s.execFence, statusWriter, controllerFence, err = serviceExecFence(ctx, host.HostRoot, host.HostProcFs, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic})
+	s.execFence, statusWriter, controllerFence, err = serviceExecFence(ctx, host.HostRoot, execFenceParent, host.HostProcFs, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic})
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
@@ -312,11 +312,8 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
-	if sandboxpolicy.ExecFenceDesignatedBuild && s.execFence.Adopted() {
-		s.execFence.SetAttester(full)
-		if err := full.SetNativeChangeGuard(s.execFence); err != nil {
-			return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
-		}
+	if err := guardNativeChanges(s.execFence, full); err != nil {
+		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
 	var privilege sandboxpolicy.Backend
 	var privilegeUnavailable error
@@ -443,24 +440,57 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 // other incarnation past the bounded retry is an error. The default build
 // has no fence: no manager, inner unchanged and no controller ExecFence (a
 // nil interface, never a nil manager).
-func serviceExecFence(ctx context.Context, hostRoot, procRoot string, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
+// fenceParent is the directory of the fence-* sets (execFenceParent).
+func serviceExecFence(ctx context.Context, hostRoot, fenceParent, procRoot string, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
 	if !sandboxpolicy.ExecFenceDesignatedBuild {
 		return nil, inner, nil, nil
 	}
-	fence := newExecFenceManagerProbed(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), openExecFence, nodeExecFenceProbes(hostRoot))
+	fence := newExecFenceManagerProbed(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), openExecFence, nodeExecFenceProbes(hostRoot, fenceParent))
 	return wireExecFence(fence, inner)
 }
 
+// wireExecFence errors on a live other incarnation past the bounded retry,
+// and on a context that ended during it (that refusal has no fallback
+// class).
 func wireExecFence(fence *ExecFenceManager, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
 	writer := execFenceStatusWriter{inner: inner, fence: fence}
 	if fence.Adopted() {
 		return fence, writer, fence, nil
 	}
-	if fallback, cause := fence.Fallback(); fallback == execFenceLiveIncarnation {
+	switch fallback, cause := fence.Fallback(); fallback {
+	case execFenceLiveIncarnation:
 		return fence, writer, nil, fmt.Errorf("exec restart fence adoption: %s (restart to retry): %w", cause, fence.Refusal())
+	case execFenceNoFallback:
+		return fence, writer, nil, fence.Refusal()
 	}
 	return fence, writer, nil, nil
 }
+
+// nativeFenceGuarded is the product backend's side of the fence handoff.
+type nativeFenceGuarded interface {
+	FenceGenerationAttester
+	SetNativeChangeGuard(igbackend.NativeChangeGuard) error
+}
+
+// guardNativeChanges hands an adopted fence the backend's generation
+// attester and makes it the backend's native change guard. Without an
+// adopted fence (the default build, or a fallback) neither is set: a guard
+// on an unadopted manager would refuse every native change.
+func guardNativeChanges(fence *ExecFenceManager, full nativeFenceGuarded) error {
+	if !sandboxpolicy.ExecFenceDesignatedBuild || fence == nil || !fence.Adopted() {
+		return nil
+	}
+	fence.SetAttester(full)
+	return full.SetNativeChangeGuard(fence)
+}
+
+// The refresh's binding snapshots (replaced in tests). The fence census one
+// is used only with an adopted fence; otherwise bindings are snapshotted as in
+// the default build.
+var (
+	snapshotSelectedFenceBindings = SnapshotSelectedFenceBindings
+	snapshotSelectedBindings      = SnapshotSelectedBindings
+)
 
 // productEngine builds the product engine when the fence attached or when
 // its refusal falls back to running without it (execFenceFallback). Any
@@ -790,10 +820,10 @@ func (s *Service) refresh(ctx context.Context) {
 		if s.snapshot != nil {
 			bindings, err = s.snapshot(ctx)
 		} else if s.execFence != nil && s.execFence.Adopted() {
-			census, censusErr := SnapshotSelectedFenceBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected)
+			census, censusErr := snapshotSelectedFenceBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected)
 			bindings, err = census.Members, censusErr
 		} else {
-			bindings, err = SnapshotSelectedBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected)
+			bindings, err = snapshotSelectedBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected)
 		}
 		var pending *sandboxpolicy.BindingPendingError
 		if errors.As(err, &pending) && bindings != nil {
@@ -1420,8 +1450,13 @@ func (s *Service) Close(ctx context.Context) error {
 			err = s.Controller.StopReporting(stopCtx)
 		case !s.execFence.Adopted():
 			// The designated build ran its product engine without the fence:
-			// as in the default build, enforcement is withdrawn.
-			err = s.Controller.StopReportingWithdrawn(stopCtx)
+			// as in the default build, its enforcement is withdrawn. An
+			// orphaned graph (not retired by this agent) keeps denying.
+			note := ""
+			if fallback, _ := s.execFence.Fallback(); fallback == execFenceOrphaned && !s.execFence.Retired() {
+				note = execFenceOrphanedStopNote
+			}
+			err = s.Controller.StopReportingWithdrawn(stopCtx, note)
 		default:
 			err = s.Controller.StopReportingFenced(stopCtx, fenced)
 		}

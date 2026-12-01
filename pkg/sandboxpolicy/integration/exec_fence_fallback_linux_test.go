@@ -19,10 +19,14 @@ import (
 	"time"
 
 	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
+	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/retirement"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"golang.org/x/sys/unix"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 )
 
 // fakeExecFenceProbes proves absence and unsupported as given; sleeps never
@@ -39,9 +43,10 @@ func fakeExecFenceProbes(absent bool, unsupported string) execFenceProbes {
 var errLiveIncarnation = errors.New("another fence incarnation is live")
 
 // Each refused adoption is classified once, and an opened handle is closed
-// without Arm. Only "nothing can hold exec" (no graph and no fence-* sibling,
-// an unsupported node, a retired graph) runs the engine with Ready from it;
-// a graph that exists but cannot be adopted is orphaned.
+// without Arm. Only "nothing can hold exec" (a retired graph, or no graph and
+// no fence-* sibling, the cause naming an unsupported node when there is one)
+// runs the engine with Ready from it; any present fence-* entry, also on a
+// node that probes unsupported, is orphaned.
 func TestExecFenceRefusalClassification(t *testing.T) {
 	enrollment := errors.New("fence graph does not match independent enrollment")
 	absent := fmt.Errorf("existing enrolled fence is absent: %w", unix.ENOENT)
@@ -57,10 +62,10 @@ func TestExecFenceRefusalClassification(t *testing.T) {
 		calls       []string
 	}{
 		{name: "not provisioned", openErr: absent, absent: true, want: execFenceUnavailable, cause: "not provisioned", calls: []string{"open"}},
-		{name: "unsupported node", openErr: errors.New("exec restart fence requires a unified cgroup v2 host"), unsupported: "BPF LSM is not active",
+		{name: "unsupported node", openErr: errors.New("exec restart fence requires a unified cgroup v2 host"), absent: true, unsupported: "BPF LSM is not active",
 			want: execFenceUnavailable, cause: "unsupported node: BPF LSM is not active", calls: []string{"open"}},
-		{name: "unsupported wins over a leftover set", openErr: absent, unsupported: "no embedded exec restart fence for linux/arm64",
-			want: execFenceUnavailable, cause: "unsupported node: no embedded exec restart fence for linux/arm64", calls: []string{"open"}},
+		{name: "a leftover set wins over unsupported", openErr: absent, unsupported: "no embedded exec restart fence for linux/arm64",
+			want: execFenceOrphaned, calls: []string{"open"}},
 		{name: "retired at register", registerErr: rf.ErrRetired, want: execFenceRetiredFallback, cause: "retired by a previous uninstall", calls: []string{"open", "register", "close"}},
 		{name: "retired at open", openErr: fmt.Errorf("open: %w", rf.ErrRetired), absent: true, want: execFenceRetiredFallback, cause: "retired by a previous uninstall", calls: []string{"open"}},
 		{name: "enrollment mismatch", openErr: enrollment, want: execFenceOrphaned, calls: []string{"open"}},
@@ -95,9 +100,10 @@ func TestExecFenceRefusalClassification(t *testing.T) {
 }
 
 // Another live incarnation is retried with a bounded backoff (each handle
-// closed without Arm), then adopted; one that outlasts the bound, or a
-// cancelled context, ends as execFenceLiveIncarnation and NewService fails
-// (wireExecFence), so kubelet restarts the agent.
+// closed without Arm), then adopted; one that outlasts the bound ends as
+// execFenceLiveIncarnation and NewService fails (wireExecFence), so kubelet
+// restarts the agent. A context that ends during the retry is the refusal
+// itself (no fallback class), and NewService returns it.
 func TestExecFenceLiveIncarnationRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -110,7 +116,7 @@ func TestExecFenceLiveIncarnationRetry(t *testing.T) {
 		{name: "adopted after retry", liveFor: 2, adopted: true, sleeps: []time.Duration{time.Second, 2 * time.Second}},
 		{name: "bounded", liveFor: 1000, want: execFenceLiveIncarnation,
 			sleeps: []time.Duration{1, 2, 4, 8, 8, 8, 8, 8, 8, 8}},
-		{name: "context ends", liveFor: 1000, sleepErr: context.Canceled, want: execFenceLiveIncarnation, sleeps: []time.Duration{time.Second}},
+		{name: "context ends", liveFor: 1000, sleepErr: context.Canceled, want: execFenceNoFallback, sleeps: []time.Duration{time.Second}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls, sleptLog []string
@@ -156,8 +162,15 @@ func TestExecFenceLiveIncarnationRetry(t *testing.T) {
 			if got, _ := m.Fallback(); got != tc.want || got.runsEngine() {
 				t.Fatalf("Fallback() = %v, want %v", got, tc.want)
 			}
-			if err == nil || !errors.Is(err, errLiveIncarnation) || controllerFence != nil {
-				t.Fatalf("wiring after a live incarnation: %v %v; want an error", controllerFence, err)
+			wantErr := errLiveIncarnation
+			if tc.sleepErr != nil {
+				wantErr = tc.sleepErr
+				if m.Refusal() != tc.sleepErr {
+					t.Fatalf("refusal %v, want exactly the context error", m.Refusal())
+				}
+			}
+			if err == nil || !errors.Is(err, wantErr) || controllerFence != nil {
+				t.Fatalf("wiring after a live incarnation: %v %v; want %v", controllerFence, err, wantErr)
 			}
 		})
 	}
@@ -183,7 +196,9 @@ func TestExecFenceFallbackStatus(t *testing.T) {
 		{"retired", fallbackFence{refusal: fmt.Errorf("register: %w", rf.ErrRetired), fallback: execFenceRetiredFallback, cause: "retired by a previous uninstall"},
 			metav1.ConditionTrue, "Reconciled", []string{ExecFenceRetiredReason, ExecFenceUnavailableReason}, "retired by a previous uninstall", 5},
 		{"orphaned", fallbackFence{refusal: refusal, fallback: execFenceOrphaned},
-			metav1.ConditionFalse, ExecFenceOrphanedReason, nil, "adoption refused", 0},
+			metav1.ConditionFalse, ExecFenceOrphanedReason, []string{ExecFenceOrphanedReason}, "keeps denying exec in the Strict pods", 0},
+		{"unclassified", fenceStatusProbe{refusal: refusal},
+			metav1.ConditionFalse, ExecFenceOrphanedReason, []string{ExecFenceOrphanedReason}, "keeps denying exec in the Strict pods", 0},
 		{"orphaned then retired", fallbackFence{refusal: refusal, fallback: execFenceOrphaned, retired: true},
 			metav1.ConditionTrue, "Reconciled", []string{ExecFenceRetiredReason, ExecFenceUnavailableReason}, "retired by uninstall", 5},
 	} {
@@ -212,6 +227,12 @@ func TestExecFenceFallbackStatus(t *testing.T) {
 			}
 			if !ok || degraded.Status != metav1.ConditionTrue || degraded.Reason != strings.Join(tc.degraded, ",") || !strings.Contains(degraded.Message, tc.messagePart) {
 				t.Fatalf("Degraded %+v", degraded)
+			}
+			if tc.readyStatus == metav1.ConditionFalse {
+				if !strings.Contains(ready.Message, tc.messagePart) {
+					t.Fatalf("Ready message %q", ready.Message)
+				}
+				return
 			}
 			if strings.Contains(degraded.Message, "armed") || !strings.Contains(degraded.Message, "no restart protection") {
 				t.Fatalf("Degraded message %q must not claim restart protection", degraded.Message)
@@ -291,8 +312,10 @@ func TestFenceSetsAbsent(t *testing.T) {
 	}
 }
 
-// Unsupported needs positive evidence: an inactive BPF LSM is; an unreadable
-// lsm list or cgroup mount is not.
+// The unsupported cause (consulted only once absence is proven): no fence
+// object, BPF LSM not active per igbackend.CheckNodeBPFLSM (also when the lsm
+// list is unreadable), or a cgroup mount that is not cgroup2. An unreadable
+// cgroup mount names nothing.
 func TestExecFenceNodeUnsupported(t *testing.T) {
 	host := t.TempDir()
 	if runtime.GOARCH != "amd64" {
@@ -301,8 +324,8 @@ func TestExecFenceNodeUnsupported(t *testing.T) {
 		}
 		return
 	}
-	if got := execFenceNodeUnsupported(host); got != "" {
-		t.Fatalf("nothing readable: %q", got)
+	if got := execFenceNodeUnsupported(host); !strings.Contains(got, "securityfs not mounted") {
+		t.Fatalf("no lsm list: %q", got)
 	}
 	lsm := filepath.Join(host, "sys/kernel/security/lsm")
 	if err := os.MkdirAll(filepath.Dir(lsm), 0o755); err != nil {
@@ -317,7 +340,7 @@ func TestExecFenceNodeUnsupported(t *testing.T) {
 	if err := os.WriteFile(lsm, []byte("lockdown,capability,selinux\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := execFenceNodeUnsupported(host); got != "BPF LSM is not active" {
+	if got := execFenceNodeUnsupported(host); !strings.Contains(got, "BPF LSM is not active") {
 		t.Fatalf("bpf inactive: %q", got)
 	}
 	// A cgroup path that is not cgroup2 (a tmp directory).
@@ -334,19 +357,34 @@ func TestExecFenceNodeUnsupported(t *testing.T) {
 
 // Close of a service whose product engine ran without the fence writes the
 // default build's withdrawn AgentStopping, never arms and never claims
-// fencing, for every engine-running fallback.
+// fencing, for every engine-running fallback. With an orphaned graph (not
+// retired by this agent) the message adds that it keeps denying.
 func TestServiceCloseWithoutAdoptedFenceReportsWithdrawn(t *testing.T) {
-	for name, probes := range map[string]execFenceProbes{
-		"not provisioned": fakeExecFenceProbes(true, ""),
-		"unsupported":     fakeExecFenceProbes(false, "BPF LSM is not active"),
-		"orphaned":        fakeExecFenceProbes(false, ""),
+	withdrawn := "node-agent is stopping; enforcement is withdrawn until it restarts"
+	for _, tc := range []struct {
+		name    string
+		probes  execFenceProbes
+		retire  bool
+		message string
+	}{
+		{"not provisioned", fakeExecFenceProbes(true, ""), false, withdrawn},
+		{"unsupported", fakeExecFenceProbes(true, "BPF LSM is not active"), false, withdrawn},
+		{"orphaned", fakeExecFenceProbes(false, ""), false, withdrawn + "; " + execFenceOrphanedStopNote},
+		{"orphaned, retired by this agent", fakeExecFenceProbes(false, ""), true, withdrawn},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			s, _, writer, calls := fencedStopService(t, rf.Snapshot{Owner: 17}, nil)
 			*calls = nil
 			s.execFence = newExecFenceManagerProbed(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
 				return nil, errors.New("refused")
-			}, probes)
+			}, tc.probes)
+			if tc.retire {
+				if _, err := s.execFence.RetireByOwner(t.Context(), func(context.Context, func(context.Context) error) (retirement.Receipt, error) {
+					return retirement.Receipt{}, nil
+				}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := s.Close(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -359,8 +397,87 @@ func TestServiceCloseWithoutAdoptedFenceReportsWithdrawn(t *testing.T) {
 					stops = append(stops, c)
 				}
 			}
-			if len(stops) != 1 || stops[0].Reason != sandboxpolicy.AgentStoppingReason || stops[0].Message != "node-agent is stopping; enforcement is withdrawn until it restarts" {
+			if len(stops) != 1 || stops[0].Reason != sandboxpolicy.AgentStoppingReason || stops[0].Message != tc.message {
 				t.Fatalf("stop reports %+v, want withdrawn", stops)
+			}
+		})
+	}
+}
+
+// guardRecorder records the native fence handoff.
+type guardRecorder struct {
+	calls []string
+}
+
+func (g *guardRecorder) AttestFenceGeneration(context.Context, sandboxpolicy.Binding, string) (uint64, error) {
+	return 0, nil
+}
+func (g *guardRecorder) SetNativeChangeGuard(igbackend.NativeChangeGuard) error {
+	g.calls = append(g.calls, "guard")
+	return nil
+}
+
+// Only an adopted fence gets the backend's attester and becomes its native
+// change guard (designated build); a fallback manager gets neither, and the
+// default build never does.
+func TestGuardNativeChangesOnlyWhenAdopted(t *testing.T) {
+	adopted := newExecFenceManagerProbed(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
+		return &startupFenceFake{calls: &[]string{}}, nil
+	}, fakeExecFenceProbes(false, ""))
+	for name, m := range map[string]*ExecFenceManager{
+		"adopted": adopted,
+		"not provisioned": newExecFenceManagerProbed(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
+			return nil, errors.New("absent")
+		}, fakeExecFenceProbes(true, "")),
+		"orphaned": newExecFenceManagerProbed(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
+			return nil, errors.New("enrollment")
+		}, fakeExecFenceProbes(false, "")),
+	} {
+		g := &guardRecorder{}
+		if err := guardNativeChanges(m, g); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		m.mu.Lock()
+		attester := m.attester
+		m.mu.Unlock()
+		want := sandboxpolicy.ExecFenceDesignatedBuild && name == "adopted"
+		if (len(g.calls) == 1) != want || (attester != nil) != want {
+			t.Fatalf("%s: guard calls %v, attester %v; want set %v", name, g.calls, attester, want)
+		}
+	}
+}
+
+// The refresh snapshots bindings with the fence census only for an adopted
+// fence; a fallback manager snapshots as the default build.
+func TestRefreshBindingSnapshotByAdoption(t *testing.T) {
+	for name, adopt := range map[string]bool{"adopted": true, "fallback": false} {
+		t.Run(name, func(t *testing.T) {
+			var used []string
+			oldFence, oldPlain := snapshotSelectedFenceBindings, snapshotSelectedBindings
+			snapshotSelectedFenceBindings = func(context.Context, kubernetes.Interface, *containercollection.ContainerCollection, string, func(sandboxpolicy.Binding) bool) (FenceBindingCensus, error) {
+				used = append(used, "census")
+				return FenceBindingCensus{}, nil
+			}
+			snapshotSelectedBindings = func(context.Context, kubernetes.Interface, *containercollection.ContainerCollection, string, func(sandboxpolicy.Binding) bool) ([]sandboxpolicy.Binding, error) {
+				used = append(used, "plain")
+				return nil, nil
+			}
+			t.Cleanup(func() { snapshotSelectedFenceBindings, snapshotSelectedBindings = oldFence, oldPlain })
+			s, _ := testService(t)
+			s.snapshot = nil
+			s.execFence = newExecFenceManagerProbed(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
+				if adopt {
+					return &startupFenceFake{calls: &[]string{}}, nil
+				}
+				return nil, errors.New("absent")
+			}, fakeExecFenceProbes(true, ""))
+			s.refresh(t.Context())
+			want := "plain"
+			if adopt {
+				want = "census"
+			}
+			if len(used) == 0 || slices.ContainsFunc(used, func(u string) bool { return u != want }) {
+				t.Fatalf("snapshots %v, want only %s", used, want)
 			}
 		})
 	}

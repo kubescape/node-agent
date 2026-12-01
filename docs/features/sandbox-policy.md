@@ -607,7 +607,9 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   `AgentStoppingUnconfirmed`, so no earlier Ready status remains. A
   designated build that runs without an adopted fence (below) writes the
   default build's `AgentStopping`: enforcement is withdrawn until the agent
-  restarts.
+  restarts. With an orphaned graph (below) that message adds that the
+  orphaned fence keeps denying exec in the Strict pods it holds, and the
+  final status keeps `Degraded` `ExecFenceOrphaned`.
 - Exec fence not adopted (designated build). The refusal is classified once
   at start. The opened fence handle, if any, is closed without being armed;
   existing pins are retained and nothing claims that they protect anything.
@@ -615,27 +617,35 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   build: no census, no native change guard, routes publish normally, and
   there is no restart protection.
   - `ExecFenceUnavailable` (`Degraded` True, Ready from the engine): nothing
-    on the node can hold exec. The message names the cause: not provisioned
-    (no fence graph and no `fence-*` entry under `/sys/fs/bpf/kubescape/`),
-    an unsupported node (no fence object for the architecture, BPF LSM not
-    active, or a host that is not on cgroup v2), or a retired graph (with
-    the sticky `ExecFenceRetired` too).
-  - `ExecFenceOrphaned` (Ready False): a fence graph or another `fence-*`
-    entry exists but cannot be adopted (enrollment mismatch, another boot,
-    object skew, a leftover or pending set). The engine runs, but an armed
-    orphaned graph keeps every exec of the Strict pods of its census denied
-    until the node reboots or the fence is retired, so exec policies stay
-    NotReady. Once the orphaned graph is retired (an authorized uninstall),
-    it denies nothing: the policies report as for a retired graph.
+    on the node can hold exec. The message names the cause: a retired graph
+    (with the sticky `ExecFenceRetired` too), or no fence graph and no
+    `fence-*` entry under `/sys/fs/bpf/kubescape/`, either not provisioned
+    or on an unsupported node (no fence object for the architecture, BPF
+    LSM not active, or a host that is not on cgroup v2).
+  - `ExecFenceOrphaned` (Ready False and `Degraded` True): a fence graph or
+    another `fence-*` entry exists but cannot be adopted (enrollment
+    mismatch, an enrollment from another boot, object skew, a leftover or
+    pending set), also on a node that otherwise looks unsupported, or the
+    `fence-*` entries cannot be read. The engine runs, but an armed orphaned
+    graph keeps every exec of the Strict pods of its census denied until the
+    node reboots or the fence is retired, so exec policies stay NotReady.
+    Only when this agent's own uninstall consumer retires the orphaned graph
+    do the policies report as for a retired graph; a retirement from outside
+    (break-glass) keeps `ExecFenceOrphaned` until the agent restarts.
   - Another live fence incarnation (an agent that has not stopped yet): the
-    agent retries adoption with a backoff (1 s doubling to 8 s) for about a
-    minute, then exits so that kubelet restarts it. A skewed graph is
-    reported (`ExecFenceOrphaned`), never restart-looped.
+    agent retries adoption with a backoff (1 s doubling to 8 s) for at most
+    about 63 s, then exits so that kubelet restarts it. A skewed graph is
+    reported (`ExecFenceOrphaned`), never restart-looped. The retry counts
+    against the sandbox policy service's start bound (150 s, which also
+    covers the product engine's 120 s start). Two designated node-agent
+    DaemonSets on one node (two releases) leave a permanent live
+    incarnation: one of the agents restart-loops. That setup is not
+    supported.
 
   This reverses two earlier rules for those cases only: "a fence-object load
   failure must refuse (NotReady), never run unfenced" and "an adoption
-  refusal after a restart is treated as fenced". `ExecFenceAdoptionRefused`
-  remains only for a refusal without such a classification.
+  refusal after a restart is treated as fenced". There is no other refusal
+  status: an unclassified refusal reports as `ExecFenceOrphaned`.
 - Exec fence census not committed (designated build only, an adopted
   fence): only exec is held, on every pod. No exec route is published or
   changed, exec keeps its last-good plan unconfirmed, and every active exec
@@ -1448,7 +1458,9 @@ following, and never creates a fence graph:
   engine without the fence, Ready from the engine, `Degraded`
   `ExecFenceUnavailable` (not provisioned);
 - a retired graph: the same, plus `ExecFenceRetired`;
-- a graph from an earlier boot, or a leftover `fence-*` entry: it runs the
+- a graph whose enrollment anchor names another boot (bpffs pins do not
+  survive a reboot, so the graph itself is from this boot), or a leftover
+  `fence-*` entry: it runs the
   product exec engine too, but exec policies report Ready False
   `ExecFenceOrphaned`, since an armed leftover graph may still deny exec in
   Strict pods. Reboot (or retire and remove it, above) to clear it.

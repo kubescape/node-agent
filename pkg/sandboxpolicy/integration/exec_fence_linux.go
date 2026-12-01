@@ -12,7 +12,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -118,18 +117,22 @@ type execFenceProbes struct {
 	// graphAbsent: no fence graph and no fence-* sibling in the parent
 	// directory of IG's enrolled root. False when that cannot be proven.
 	graphAbsent func() bool
-	// unsupported names why no fence can run on this node, or "" when that
-	// is not proven.
+	// unsupported names why no fence can run on this node, or "". Consulted
+	// only once absence is proven, so it only names the cause.
 	unsupported func() string
 	sleep       func(context.Context, time.Duration) error
 	retryBound  time.Duration
 }
 
+// execFenceParent is the directory of IG's enrolled root, where every
+// fence-* set (graph, pending _tmp set, other ABI) lives.
+var execFenceParent = filepath.Dir(enrolledFenceRoot)
+
 // nodeExecFenceProbes are the production probes; hostRoot is where the host's
-// securityfs and cgroup2 mounts are visible.
-func nodeExecFenceProbes(hostRoot string) execFenceProbes {
+// securityfs and cgroup2 mounts are visible, parent is execFenceParent.
+func nodeExecFenceProbes(hostRoot, parent string) execFenceProbes {
 	return execFenceProbes{
-		graphAbsent: func() bool { return fenceSetsAbsent(filepath.Dir(enrolledFenceRoot)) },
+		graphAbsent: func() bool { return fenceSetsAbsent(parent) },
 		unsupported: func() string { return execFenceNodeUnsupported(hostRoot) },
 		sleep:       sleepContext,
 		retryBound:  execFenceRetryBound,
@@ -154,18 +157,16 @@ func fenceSetsAbsent(parent string) bool {
 	return true
 }
 
-// execFenceNodeUnsupported reports positive evidence that no exec restart
-// fence can hold anything on this node: IG has no fence object for this
-// architecture, BPF LSM is not active (fence programs cannot attach), or the
-// host is not on cgroup v2 (IG creates no fence there). A failed read proves
-// nothing and returns "".
+// execFenceNodeUnsupported names why no exec restart fence can run on this
+// node: IG has no fence object for this architecture, BPF LSM is not active
+// (igbackend.CheckNodeBPFLSM), or the host is not on cgroup v2 (IG creates no
+// fence there). "" otherwise.
 func execFenceNodeUnsupported(hostRoot string) string {
 	if _, err := rf.Object(); err != nil {
 		return err.Error()
 	}
-	if lsm, err := os.ReadFile(filepath.Join(hostRoot, "sys/kernel/security/lsm")); err == nil &&
-		!slices.Contains(strings.Split(strings.TrimSpace(string(lsm)), ","), "bpf") {
-		return "BPF LSM is not active"
+	if err := igbackend.CheckNodeBPFLSM(hostRoot); err != nil {
+		return err.Error()
 	}
 	var st unix.Statfs_t
 	if unix.Statfs(filepath.Join(hostRoot, "sys/fs/cgroup"), &st) == nil && st.Type != unix.CGROUP2_SUPER_MAGIC {
@@ -186,14 +187,15 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 func newExecFenceManager(ctx context.Context, root, procRoot, cgroupRoot string, open func(context.Context, string) (execFenceStartup, error)) *ExecFenceManager {
-	return newExecFenceManagerProbed(ctx, root, procRoot, cgroupRoot, open, nodeExecFenceProbes("/"))
+	return newExecFenceManagerProbed(ctx, root, procRoot, cgroupRoot, open, nodeExecFenceProbes("/", execFenceParent))
 }
 
 // newExecFenceManagerProbed opens and registers the fence. A refusal is
 // classified once (execFenceFallback) and the opened handle, if any, is
 // closed without Arm: an unadopted fence is never armed, registered over or
 // changed by this process. Only a live other incarnation is retried, with a
-// bounded backoff.
+// bounded backoff; if ctx ends meanwhile the refusal is ctx's error, without
+// a fallback class (wireExecFence returns it).
 func newExecFenceManagerProbed(ctx context.Context, root, procRoot, cgroupRoot string, open func(context.Context, string) (execFenceStartup, error), probes execFenceProbes) *ExecFenceManager {
 	m := &ExecFenceManager{validator: igbackend.LinuxValidator{ProcRoot: procRoot, CgroupRoot: cgroupRoot}, pods: map[uint64]rf.PodRef{}, bindings: map[uint64]fenceBinding{}, scope: map[uint64]bool{}}
 	m.exitProbe = func() (fenceExitProbe, error) { return openFenceExitProbe(cgroupRoot) }
@@ -213,7 +215,11 @@ func newExecFenceManagerProbed(ctx context.Context, root, procRoot, cgroupRoot s
 				err = errors.Join(err, closeErr)
 			}
 		}
-		if live && waited < probes.retryBound && probes.sleep(ctx, delay) == nil {
+		if live && waited < probes.retryBound {
+			if sleepErr := probes.sleep(ctx, delay); sleepErr != nil {
+				m.refusal = sleepErr
+				return m
+			}
 			waited += delay
 			continue
 		}
@@ -236,22 +242,24 @@ func liveOtherIncarnation(f execFenceStartup) bool {
 }
 
 // classifyExecFenceRefusal decides the narrow fallback. The engine runs
-// with Ready from it only when nothing can hold exec: a retired graph, an
-// unsupported node, or no fence graph and no fence-* sibling at all. Any
-// other refusal (enrollment mismatch, another boot, object skew, a leftover
-// or pending set) leaves an orphaned graph that may keep Strict pods denied:
-// the engine runs, but exec policies stay NotReady.
+// with Ready from it only when nothing can hold exec: a retired graph, or no
+// fence graph and no fence-* sibling at all (the cause then names an
+// unsupported node when there is one). Any present fence-* entry
+// (enrollment mismatch, another boot, object skew, a leftover or pending
+// set), also on a node that probes unsupported (a contradiction), or an
+// absence that cannot be proven, leaves an orphaned graph that may keep
+// Strict pods denied: the engine runs, but exec policies stay NotReady.
 func classifyExecFenceRefusal(err error, probes execFenceProbes) (execFenceFallback, string) {
 	if errors.Is(err, rf.ErrRetired) {
 		return execFenceRetiredFallback, "retired by a previous uninstall"
 	}
+	if !probes.graphAbsent() {
+		return execFenceOrphaned, ""
+	}
 	if why := probes.unsupported(); why != "" {
 		return execFenceUnavailable, "unsupported node: " + why
 	}
-	if probes.graphAbsent() {
-		return execFenceUnavailable, "not provisioned"
-	}
-	return execFenceOrphaned, ""
+	return execFenceUnavailable, "not provisioned"
 }
 
 // Fallback reports the startup classification of a refusal and its cause.
