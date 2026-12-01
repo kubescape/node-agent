@@ -351,7 +351,10 @@ func (c *Consumer) check(ctx context.Context, obj *unstructured.Unstructured) (s
 }
 
 // recheck is check 6: a fresh quorum GET of R under the graph lock with the
-// same UID, no deletion and an identical spec.
+// same UID, no deletion and an identical spec. Only R is re-read under the
+// lock: the namespace UID, the DaemonSet UID and the release revision are
+// checked before it (check), outside the lock, and a change of one of them
+// between that check and the write is not seen here.
 func (c *Consumer) recheck(validated *unstructured.Unstructured) func(context.Context) error {
 	return func(ctx context.Context) error {
 		// It runs while the manager's lock (census, status reads) and IG's
