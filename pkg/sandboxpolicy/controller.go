@@ -1704,6 +1704,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 		if hasOld {
 			// Its exec part is gone until the replace that follows commits.
 			old.protectionUnconfirmed = true
+			old.execMappingsNotEnforceable = false // no exec route: no gate to report
 			c.active[bindingKey(binding)] = old
 		}
 		return errors.Join(err, c.fenceWithdrawn(ctx, binding, result))
