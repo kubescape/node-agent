@@ -1216,7 +1216,11 @@ through IG's owner path. Right before the write, under its manager lock and
 IG's graph lock, it re-reads R (same UID, not being deleted, same spec). That
 GET has its own 10 s bound, so a slow API server cannot stall the census and
 status reads behind those locks; a timeout, or an answer after it, refuses
-(`Failed`, nothing is lifted).
+(`Failed`, nothing is lifted). A successful hook leaves R in place until the
+CRD is deleted. If the uninstall stops after the hook, a node-agent pod
+that starts later (for example on a new node) still finds a valid R and
+retires its fence at start; its exec-policy statuses show it (`Degraded`
+`ExecFenceRetired`).
 
 None of the following turns enforcement off:
 
