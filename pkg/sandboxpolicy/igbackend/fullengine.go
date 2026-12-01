@@ -101,3 +101,15 @@ type FullPlanUpdater interface {
 type FullPendingAborter interface {
 	AbortPending(context.Context) error
 }
+
+// FullTerminalReporter optionally reports that an instance can never publish
+// again: TerminalError reports whether the latched route can only audit and
+// IG's refusal (a refused root-task adoption or a withdrawn route; nil:
+// none).
+// Its pending publication is already discarded; the backend keeps the
+// instance until Withdraw, publishes nothing, and returns a
+// *sandboxpolicy.ExecBindingTerminalError on every Replace, Audit only while
+// the latched route and the current plan are both Audit-only.
+type FullTerminalReporter interface {
+	TerminalError() (audit bool, cause error)
+}
