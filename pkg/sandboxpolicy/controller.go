@@ -748,6 +748,15 @@ func (c *Controller) StopReporting(ctx context.Context) error {
 	return c.stopReporting(ctx, false, !ExecFenceDesignatedBuild)
 }
 
+// StopReportingWithdrawn writes the default build's AgentStopping
+// (enforcement withdrawn until the agent restarts) in either build. The
+// designated build uses it when it ran its product engine without an adopted
+// fence: whether a fence protects anything is a runtime fact there, not the
+// build's.
+func (c *Controller) StopReportingWithdrawn(ctx context.Context) error {
+	return c.stopReporting(ctx, false, true)
+}
+
 // StopReportingFenced retains the non-ready stop state but only reports an
 // armed fence when the caller attested it before product teardown.
 func (c *Controller) StopReportingFenced(ctx context.Context, fenced bool) error {

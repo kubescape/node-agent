@@ -284,14 +284,23 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return r.Close()
 	}
 	// Attach and register the fence before even constructing a product
-	// engine. Refusal retains existing pins and still starts the status
-	// loop, but selects an engine which cannot publish any native route.
+	// engine. A refusal retains existing pins (the handle is closed without
+	// Arm) and is classified once: with no graph to adopt, on an unsupported
+	// node or on a retired graph the product engine runs without the fence
+	// (Degraded ExecFenceUnavailable); on a graph that exists but cannot be
+	// adopted it runs too, but exec policies stay NotReady
+	// (ExecFenceOrphaned); a live other incarnation that outlasts the retry
+	// fails NewService so that kubelet restarts the agent.
 	// The default build (not fence_designated_agent) has no exec fence: no
 	// manager, no native change guard and no controller coordination; its
-	// product engine is built as without a fence.
+	// product engine is built as without a fence. So is the designated
+	// build's when the fence was not adopted.
 	var statusWriter sandboxpolicy.StatusWriter
 	var controllerFence sandboxpolicy.ExecFence
-	s.execFence, statusWriter, controllerFence = serviceExecFence(ctx, host.HostRoot, host.HostProcFs, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic})
+	s.execFence, statusWriter, controllerFence, err = serviceExecFence(ctx, host.HostRoot, host.HostProcFs, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic})
+	if err != nil {
+		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
+	}
 	engine, err := productEngine(s.execFence, s.report, func() (igbackend.FullEngine, error) {
 		return newFullEngine(ctx, r, kubemanager.NewKubeManager(options.Containers, options.Tracers), store, options, s.report)
 	})
@@ -303,7 +312,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
-	if sandboxpolicy.ExecFenceDesignatedBuild {
+	if sandboxpolicy.ExecFenceDesignatedBuild && s.execFence.Adopted() {
 		s.execFence.SetAttester(full)
 		if err := full.SetNativeChangeGuard(s.execFence); err != nil {
 			return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
@@ -427,27 +436,44 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 }
 
 // serviceExecFence is NewService's build-dependent exec fence wiring. The
-// designated build attaches the fence (under hostRoot), wraps the status
-// writer inner with the fence's status and coordinates the controller
-// through it. The default build has no fence: no manager, inner unchanged
-// and no controller ExecFence (a nil interface, never a nil manager).
-func serviceExecFence(ctx context.Context, hostRoot, procRoot string, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence) {
+// designated build attaches the fence (under hostRoot) and wraps the status
+// writer inner with the fence's status. Only an adopted fence coordinates the
+// controller; an unadopted one leaves no controller ExecFence, so routes
+// publish as in the default build (never "exec held on every pod"). A live
+// other incarnation past the bounded retry is an error. The default build
+// has no fence: no manager, inner unchanged and no controller ExecFence (a
+// nil interface, never a nil manager).
+func serviceExecFence(ctx context.Context, hostRoot, procRoot string, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
 	if !sandboxpolicy.ExecFenceDesignatedBuild {
-		return nil, inner, nil
+		return nil, inner, nil, nil
 	}
-	fence := newExecFenceManager(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), openExecFence)
-	return fence, execFenceStatusWriter{inner: inner, fence: fence}, fence
+	fence := newExecFenceManagerProbed(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), openExecFence, nodeExecFenceProbes(hostRoot))
+	return wireExecFence(fence, inner)
 }
 
-// productEngine builds the product engine only when the fence attached. A
-// refused fence selects an engine that cannot publish any native route, and
+func wireExecFence(fence *ExecFenceManager, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
+	writer := execFenceStatusWriter{inner: inner, fence: fence}
+	if fence.Adopted() {
+		return fence, writer, fence, nil
+	}
+	if fallback, cause := fence.Fallback(); fallback == execFenceLiveIncarnation {
+		return fence, writer, nil, fmt.Errorf("exec restart fence adoption: %s (restart to retry): %w", cause, fence.Refusal())
+	}
+	return fence, writer, nil, nil
+}
+
+// productEngine builds the product engine when the fence attached or when
+// its refusal falls back to running without it (execFenceFallback). Any
+// other refusal selects an engine that cannot publish any native route, and
 // build is never called. The default build has no fence and always builds.
 func productEngine(fence *ExecFenceManager, report func(error), build func() (igbackend.FullEngine, error)) (igbackend.FullEngine, error) {
 	if !sandboxpolicy.ExecFenceDesignatedBuild {
 		return build()
 	}
 	if refusal := fence.Refusal(); refusal != nil {
-		return igbackend.NewUnavailableSharedEngine(refusal, report), nil
+		if fallback, _ := fence.Fallback(); !fallback.runsEngine() {
+			return igbackend.NewUnavailableSharedEngine(refusal, report), nil
+		}
 	}
 	return build()
 }
@@ -763,7 +789,7 @@ func (s *Service) refresh(ctx context.Context) {
 		var err error
 		if s.snapshot != nil {
 			bindings, err = s.snapshot(ctx)
-		} else if s.execFence != nil {
+		} else if s.execFence != nil && s.execFence.Adopted() {
 			census, censusErr := SnapshotSelectedFenceBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected)
 			bindings, err = census.Members, censusErr
 		} else {
@@ -1329,8 +1355,9 @@ func (s *Service) joinFenceRetirement(ctx context.Context, done chan struct{}) {
 // it reports Ready False for every exec policy, best-effort within
 // AgentStoppingTimeout: AgentStopping only when the fence was armed and
 // verified, else AgentStoppingUnconfirmed (also when there is no fence in the
-// designated build; the default build, which has no fence, writes AgentStopping). No
-// status is written after.
+// designated build). The default build, which has no fence, and the
+// designated build running without an adopted fence write AgentStopping with
+// the withdrawn message. No status is written after.
 // Only after withdrawal does it stop the verdict exporter, which delivers the
 // verdicts still queued (including those reported during withdrawal) for at
 // most VerdictDrainTimeout within ctx; what is still queued then is counted as
@@ -1388,10 +1415,15 @@ func (s *Service) Close(ctx context.Context) error {
 		// StopReporting ends every later write.
 		stopCtx, cancelStop := context.WithTimeout(ctx, AgentStoppingTimeout)
 		var err error
-		if s.execFence != nil {
-			err = s.Controller.StopReportingFenced(stopCtx, fenced)
-		} else {
+		switch {
+		case s.execFence == nil:
 			err = s.Controller.StopReporting(stopCtx)
+		case !s.execFence.Adopted():
+			// The designated build ran its product engine without the fence:
+			// as in the default build, enforcement is withdrawn.
+			err = s.Controller.StopReportingWithdrawn(stopCtx)
+		default:
+			err = s.Controller.StopReportingFenced(stopCtx, fenced)
 		}
 		if err != nil {
 			s.report(fmt.Errorf("sandbox agent stopping status (continuing shutdown): %w", err))

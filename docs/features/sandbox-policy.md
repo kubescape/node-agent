@@ -604,10 +604,39 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   intentional teardown: the backends are retained, so their links enforce
   until the process exits (after an uninstall the pinned section sets are
   still removed), and the stop report is still written, as
-  `AgentStoppingUnconfirmed`, so no earlier Ready status remains.
-- `ExecFenceAdoptionRefused`: report NotReady and start no product engine.
-  Retain unknown pins without claiming that they protect anything.
-- Exec fence census not committed (designated build only, a refused
+  `AgentStoppingUnconfirmed`, so no earlier Ready status remains. A
+  designated build that runs without an adopted fence (below) writes the
+  default build's `AgentStopping`: enforcement is withdrawn until the agent
+  restarts.
+- Exec fence not adopted (designated build). The refusal is classified once
+  at start. The opened fence handle, if any, is closed without being armed;
+  existing pins are retained and nothing claims that they protect anything.
+  The product exec engine then runs without the fence, as in the default
+  build: no census, no native change guard, routes publish normally, and
+  there is no restart protection.
+  - `ExecFenceUnavailable` (`Degraded` True, Ready from the engine): nothing
+    on the node can hold exec. The message names the cause: not provisioned
+    (no fence graph and no `fence-*` entry under `/sys/fs/bpf/kubescape/`),
+    an unsupported node (no fence object for the architecture, BPF LSM not
+    active, or a host that is not on cgroup v2), or a retired graph (with
+    the sticky `ExecFenceRetired` too).
+  - `ExecFenceOrphaned` (Ready False): a fence graph or another `fence-*`
+    entry exists but cannot be adopted (enrollment mismatch, another boot,
+    object skew, a leftover or pending set). The engine runs, but an armed
+    orphaned graph keeps every exec of the Strict pods of its census denied
+    until the node reboots or the fence is retired, so exec policies stay
+    NotReady. Once the orphaned graph is retired (an authorized uninstall),
+    it denies nothing: the policies report as for a retired graph.
+  - Another live fence incarnation (an agent that has not stopped yet): the
+    agent retries adoption with a backoff (1 s doubling to 8 s) for about a
+    minute, then exits so that kubelet restarts it. A skewed graph is
+    reported (`ExecFenceOrphaned`), never restart-looped.
+
+  This reverses two earlier rules for those cases only: "a fence-object load
+  failure must refuse (NotReady), never run unfenced" and "an adoption
+  refusal after a restart is treated as fenced". `ExecFenceAdoptionRefused`
+  remains only for a refusal without such a classification.
+- Exec fence census not committed (designated build only, an adopted
   fence): only exec is held, on every pod. No exec route is published or
   changed, exec keeps its last-good plan unconfirmed, and every active exec
   policy reports Ready False. The default build has no fence (node-agent
@@ -1247,10 +1276,14 @@ the `fence-designated-build` CI job builds it and runs `pkg/sandboxpolicy`
 tests with those tags.
 
 **Known limitation (F3):** after break-glass, or after an uninstall
-retirement, the node runs without exec enforcement until a new fence graph is
-provisioned and enrolled for it. Re-provisioning is not productized in F3.
-Exec policies on the node report `ExecFenceAdoptionRefused` (Ready False)
-meanwhile.
+retirement, the node runs without exec restart protection until a new fence
+graph is provisioned and enrolled for it. Re-provisioning is not productized
+in F3. Meanwhile node-agent enforces exec policies without the fence, only
+while it runs: they report `Degraded` `ExecFenceUnavailable` (and
+`ExecFenceRetired` on a retired graph), or Ready False `ExecFenceOrphaned`
+while a graph that cannot be adopted is left (see "Re-enabling"). A fence
+provisioned later in the same boot is adopted only at the agent's next
+restart.
 
 **Authorized uninstall (designated build).** The chart's pre-delete hook
 creates a `FenceRetirement` request (R). node-agent checks R (name, release,
@@ -1408,18 +1441,21 @@ The product exec engine is not pinned. It stops with the agent process.
 
 ### Re-enabling
 
-When node-agent returns, the designated build refuses each of the following:
+When node-agent returns, the designated build refuses to adopt each of the
+following, and never creates a fence graph:
 
-- an absent graph;
-- a retired graph;
-- a graph from an earlier boot;
-- a leftover `fence-*` entry.
+- an absent graph (no `fence-*` entry at all): it runs the product exec
+  engine without the fence, Ready from the engine, `Degraded`
+  `ExecFenceUnavailable` (not provisioned);
+- a retired graph: the same, plus `ExecFenceRetired`;
+- a graph from an earlier boot, or a leftover `fence-*` entry: it runs the
+  product exec engine too, but exec policies report Ready False
+  `ExecFenceOrphaned`, since an armed leftover graph may still deny exec in
+  Strict pods. Reboot (or retire and remove it, above) to clear it.
 
-It never creates a fence graph, and it starts no product exec engine. Its
-exec policies report `ExecFenceAdoptionRefused` (Ready False). Policies
-without exec rules may report Ready, because the privilege, network and file
-sections start again. This is the known limitation above. Nothing in F3
-restores exec enforcement on that node.
+Exec policies are then enforced only while node-agent runs; there is no
+restart protection. This is the known limitation above. Nothing in F3
+restores the restart fence on that node.
 
 ## Role-entry authoring
 
