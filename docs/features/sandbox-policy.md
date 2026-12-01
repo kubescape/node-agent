@@ -594,14 +594,17 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   foreign row, a failed lease check, a publication error). Every exec
   policy that may select a held pod reports Ready False; a held pod that no
   exec policy may select and that owns no binding is held silently. Every
-  other pod's census commits. A binding of a held pod whose exec route was
-  handed over by a committed census is held as above, for that pod only.
-  Any other binding of a held pod (a new pod, or a route first published
-  while held) still gets its product exec route, as without the fence: it is
-  published, updated and withdrawn normally and enforces while node-agent
-  runs. Only the fence part is skipped: no classification, no handover,
-  never Off, and its native custody names no fence child, so a native change
-  or teardown refences nothing. The route need not wait for the census
+  other pod's census commits. A binding of a held pod whose native custody
+  names a fence child of this agent process (its route was published or
+  handed over under a committed census of this process) is held as above,
+  for that pod only. Any other binding of a held pod (a new pod, a route
+  first published while held, or, after an agent restart, a route the
+  previous agent handed over) still gets its product exec route, as without
+  the fence: it is published, updated and withdrawn normally and enforces
+  while node-agent runs. The fence decides which, from its custody receipt,
+  not the controller's memory of the binding. Only the fence part is
+  skipped: no classification, no handover, never Off, and its native custody
+  names no fence child, so a native change or teardown refences nothing. The route need not wait for the census
   because the fence never relies on it: the fence hands over only a child of
   a committed census, so publishing the route cannot release a fenced
   child. Holding it instead would leave a pod that stays held (a static pod

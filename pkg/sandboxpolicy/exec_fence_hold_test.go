@@ -481,3 +481,70 @@ func TestExecFenceHeldNewStrictPodGetsProductRoute(t *testing.T) {
 		t.Fatalf("held pod reached the fence: BeforeReplace %v moved %v Off %v refenced %v", probe.beforeReplaced, probe.moved, probe.removed, probe.refenced)
 	}
 }
+
+// A route published native-only and later handed over is never native-only
+// again, also when the binding never committed in between (another section
+// keeps failing): held again with a policy edit, its exec stays held (an
+// update would refence the handed-over Strict child and deny every exec),
+// and removing its policies withdraws holding exec.
+func TestExecFenceHandedOverRouteIsNotNativeOnlyAfterPartialCommit(t *testing.T) {
+	c, probe, execBackend, _, network, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), networkOnlyPolicy("network"))
+	b := binding()
+	key := bindingKey(b)
+	network.failKeys = map[string]bool{key: true} // persistently failing
+	// N: held, native-only publication, partial commit.
+	hold(probe, b, true)
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+		t.Fatal("hold not reported")
+	}
+	published := execBackend.plans[key]
+	if len(published.Policies) != 1 || len(probe.moved) != 0 {
+		t.Fatalf("N: route %+v moved %v", execBackend.plans, probe.moved)
+	}
+	// N+1: the census commits, same plan: the route is handed over, but the
+	// network section still fails, so the binding does not commit.
+	probe.held = nil
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+		t.Fatal("network failure not reported")
+	}
+	if !slices.Equal(probe.moved, []string{b.ContainerID}) {
+		t.Fatalf("N+1: route not handed over: %v", probe.moved)
+	}
+	// N+2: held again, plus a policy edit.
+	hold(probe, b, true)
+	edited := execPolicy("exec", api.ModeEnforce)
+	edited.Spec.Exec.Rules[0].Target.Path = []string{"/bin/bash"}
+	raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(edited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := client.Resource(PolicyGVR).Namespace("ns").Get(t.Context(), "exec", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated.Object["spec"] = raw["spec"]
+	updated.SetGeneration(2)
+	if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(t.Context(), updated, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+		t.Fatal("hold not reported")
+	}
+	if got := execBackend.plans[key]; got.Revision != published.Revision {
+		t.Fatalf("N+2: handed-over route updated while held (would refence its child): %q, want %q", got.Revision, published.Revision)
+	}
+	if len(probe.refenced) != 0 {
+		t.Fatalf("N+2: handed-over child refenced: %v", probe.refenced)
+	}
+	// Removing every policy while held withdraws holding exec
+	// (withdrawHoldingExec), never as a native-only route.
+	for _, name := range []string{"exec", "network"} {
+		if err := client.Resource(PolicyGVR).Namespace("ns").Delete(t.Context(), name, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if got := execBackend.plans[key]; got.Revision != published.Revision || execBackend.withdrawals != 0 {
+		t.Fatalf("handed-over route withdrawn while held: %+v withdrawals %d", execBackend.plans, execBackend.withdrawals)
+	}
+}

@@ -80,9 +80,6 @@ type installed struct {
 	// for an explicit removal but ExecFence.Withdrawn failed; the retry must
 	// complete it before the tombstone is cleared.
 	fenceWithdrawPending bool
-	// nativeOnly: the exec route was published while its pod's census was
-	// held, so no fence child was handed over to it (see replace).
-	nativeOnly bool
 }
 
 type Controller struct {
@@ -1312,7 +1309,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			if backendErr == nil {
 				backendErr = c.replace(ctx, binding, plan, census)
 			}
-		} else if hasOld && census != nil && !(old.nativeOnly && errors.As(census, new(*execFencePodHold))) {
+		} else if hasOld && census != nil && !(errors.As(census, new(*execFencePodHold)) && c.options.ExecFence.NativeOnly(ctx, old.binding)) {
 			backendErr = c.withdrawHoldingExec(ctx, old, census)
 		} else if hasOld && census != nil {
 			// A route published while its pod was held has no fence child of
@@ -1470,19 +1467,19 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 	// section is then unconfirmed, never just not ready.
 	censusHeld := census != nil
 	// A hold of this pod's census (not a node-wide refusal) does not keep a
-	// binding without an owned exec route (or whose route was published so)
-	// from its product route: it is published as without the fence, and
-	// enforces while this agent runs. Only the fence part is skipped: no
-	// BeforeReplace, no handover. The restart protection stays unconfirmed.
-	// An owned route handed over by a committed census stays held as above.
+	// native-only binding from its product route: the fence says its native
+	// custody names no fence child of this agent process (no route yet, or
+	// one published while held), so it was never handed over. Its route is
+	// published as without the fence and enforces while this agent runs.
+	// Only the fence part is skipped: no BeforeReplace, no handover. The
+	// restart protection stays unconfirmed. A route whose custody names a
+	// child of this agent process stays held as above: updating it would
+	// refence that child. The fence decides, not controller memory, so a
+	// route handed over without a committed binding is never native-only.
 	var podHold *execFencePodHold
 	nativeOnly := false
 	if errors.As(census, &podHold) {
-		old, owned := c.active[key]
-		if hasSections {
-			owned = sections.OwnsExec(binding)
-		}
-		nativeOnly = !owned || old.nativeOnly
+		nativeOnly = c.options.ExecFence.NativeOnly(ctx, binding)
 	}
 	if nativeOnly {
 		census = nil
@@ -1583,7 +1580,7 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 		if result.ActiveRevision != plan.Revision {
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
-		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, nativeOnly: nativeOnly}
+		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld}
 		if err != nil && !result.ProtectionUnconfirmed {
 			return &cleanupError{err}
 		}

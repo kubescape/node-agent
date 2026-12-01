@@ -687,6 +687,25 @@ func (m *ExecFenceManager) Withdrawn(_ context.Context, b sandboxpolicy.Binding)
 	m.bindings[key] = v
 	return nil
 }
+
+// NativeOnly: no native custody, or a receipt without a pod (custody taken
+// while the pod's census was held, never given its child by a committed
+// census since). False while the fence is refused or the binding is
+// classified in the current census.
+func (m *ExecFenceManager) NativeOnly(_ context.Context, b sandboxpolicy.Binding) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refusal != nil {
+		return false
+	}
+	key := fenceBindingID(b)
+	if _, classified := m.bindings[key]; classified {
+		return false
+	}
+	native := m.native[key]
+	return native == nil || native.pod == 0
+}
+
 func (m *ExecFenceManager) Deactivate(_ context.Context, b sandboxpolicy.Binding) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

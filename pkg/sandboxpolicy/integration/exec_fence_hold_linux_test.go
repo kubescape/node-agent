@@ -383,9 +383,15 @@ func TestExecFenceHeldPodTakesNativeOnlyCustody(t *testing.T) {
 			if _, err := m.RetainNativeBinding(t.Context(), tc.b, "other"); err == nil {
 				t.Fatal("custody of another revision")
 			}
+			if !m.NativeOnly(t.Context(), tc.b) {
+				t.Fatal("held binding without custody not native-only")
+			}
 			release, err := m.RetainNativeBinding(t.Context(), tc.b, "r")
 			if err != nil || release == nil {
 				t.Fatalf("held pod refused its product route: %v", err)
+			}
+			if !m.NativeOnly(t.Context(), tc.b) {
+				t.Fatal("native-only custody not reported native-only")
 			}
 			if err := m.BeforeReplace(t.Context(), tc.b, "r"); err == nil {
 				t.Fatal("held pod admitted by the fence")
@@ -424,6 +430,18 @@ func TestExecFenceHeldPodTakesNativeOnlyCustody(t *testing.T) {
 	}
 	if got := *m.native[fenceBindingID(b)]; got.pod == 0 || got.child.ID != b.CgroupID {
 		t.Fatalf("receipt after the committed census: %+v", got)
+	}
+	// Held again: the custody names its child, so it is not native-only.
+	k.publishErr = map[uint64]error{fenceHash(exitingPodUID): errors.New("full")}
+	if held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{strictCandidate(b)}); err != nil || held[b.PodUID] == nil {
+		t.Fatalf("pod not held again: %v %v", held, err)
+	}
+	if m.NativeOnly(t.Context(), b) {
+		t.Fatal("custody that names a child reported native-only")
+	}
+	k.publishErr = nil
+	if held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{strictCandidate(b)}); err != nil || len(held) != 0 {
+		t.Fatalf("census not committed: %v %v", held, err)
 	}
 	k.readState = true
 	if err := m.BeforeNativeChange(t.Context(), b); err != nil || len(k.sealed) != 1 {
