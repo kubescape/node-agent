@@ -21,29 +21,97 @@ type Binding struct {
 	ContainerID    string
 	CgroupID       uint64
 	PodUID         types.UID
-	Namespace      string
-	PodName        string
-	ContainerName  string
+	// KubeletPodUID is set only for a container of a mirror (static) pod: the
+	// kubelet's own pod UID, from the mirror pod's kubernetes.io/config.mirror
+	// annotation, that the runtime also reports for the container. The pod's
+	// cgroup and its runtime sandbox are named after it, not after PodUID. It
+	// is a claim, not a proof: the exec restart fence accepts it only after
+	// verifying a kubelet pod cgroup with exactly this UID above the container.
+	KubeletPodUID types.UID
+	Namespace     string
+	PodName       string
+	ContainerName string
 	// Kind is regular, init, or ephemeral. Wildcard policy selectors match regular only.
 	Kind            string
 	PodLabels       map[string]string
 	NamespaceLabels map[string]string
 }
 
+// RuntimePodUID is the pod UID that the container runtime and the kubelet's
+// pod cgroup use: KubeletPodUID for a mirror pod, PodUID otherwise.
+func (b Binding) RuntimePodUID() types.UID {
+	if b.KubeletPodUID != "" {
+		return b.KubeletPodUID
+	}
+	return b.PodUID
+}
+
 // BindingPendingError accompanies a selected runtime snapshot while live
 // Kubernetes containers that a policy selects, or may select, are not yet
-// correlated with a running node pod (kubelet has not reported them Running).
-// Returned together with the correlated bindings, it is non-fatal: Refresh binds
-// those as usual, and every policy reports Ready False with reason
-// BindingPending until a snapshot has no pending container. Returned without
-// bindings, it is an ordinary failed snapshot.
+// correlated with a running node pod (kubelet has not reported them Running),
+// or while live containers run in their kubelet pod cgroup with no API pod
+// claiming them (Unclaimed). Returned together with the correlated bindings,
+// it is non-fatal: Refresh binds those as usual, and every policy reports
+// Ready False with reason BindingPending while the snapshot has a pending
+// container (Containers) or the controller keeps an existing binding for an
+// unclaimed one (Kept). A snapshot whose only live uncorrelated containers
+// are unclaimed and keep no binding leaves every policy Ready; it is still
+// not a complete snapshot, so restart survival does not settle. Returned
+// without bindings, it is an ordinary failed snapshot.
 type BindingPendingError struct {
 	// Containers counts the selected, uncorrelated live containers on the node.
 	Containers int
+	// Live is the runtime identity (runtime, container ID, cgroup ID and
+	// path, PID, mount namespace) of each of them, with untrusted Kubernetes
+	// metadata. The controller keeps an existing binding only on an exact
+	// match of that identity: a live container is never settled by its pod's
+	// absence from the API.
+	Live []Binding
+	// Unclaimed is the runtime identity, as in Live, of each live container
+	// in the kubelet pod cgroup of its runtime pod UID that no API pod claims
+	// (a static pod without its mirror object, a pod object removed before
+	// its containers) and that no policy selects by the labels at hand (IG's
+	// own, possibly stale). It is not counted in Containers and never creates
+	// a binding: the controller keeps an existing binding of exactly that
+	// identity, and only a binding so kept counts as pending (Kept).
+	Unclaimed []Binding
+	// Kept counts the existing bindings that the controller keeps for an
+	// Unclaimed container that is not also in Live (one also in Live counts
+	// in Containers only): each is kept, not newly bound, and its refresh in
+	// the same pass may still fail. The binding snapshots do not set it, and
+	// the controller ignores the snapshot's value and never modifies the
+	// snapshot's error. When no container is pending and none is kept, the
+	// controller reports no pending error; otherwise, when the snapshot's
+	// value differs from the number kept, it reports a copy with Kept set to
+	// that number, under the snapshot's message prefix.
+	Kept int
+}
+
+// Keeps reports whether b's exact runtime identity is a pending or an
+// unclaimed live container: an existing binding of it is kept.
+func (e *BindingPendingError) Keeps(b Binding) bool {
+	return sameRuntimeIdentity(e.Live, b) || sameRuntimeIdentity(e.Unclaimed, b)
+}
+
+// sameRuntimeIdentity reports whether one of live has b's exact runtime identity.
+func sameRuntimeIdentity(live []Binding, b Binding) bool {
+	for _, l := range live {
+		if l.Runtime == b.Runtime && l.ContainerID == b.ContainerID && l.CgroupID == b.CgroupID && l.CgroupPath == b.CgroupPath && l.PID == b.PID && l.MountNamespace == b.MountNamespace {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *BindingPendingError) Error() string {
-	return fmt.Sprintf("binding pending: %d selected live container(s) not yet correlated with a running node pod", e.Containers)
+	message := fmt.Sprintf("binding pending: %d selected live container(s) not yet correlated with a running node pod", e.Containers)
+	if e.Kept > 0 {
+		message += fmt.Sprintf("; %d binding(s) kept for live container(s) in their kubelet pod cgroup claimed by no pod", e.Kept)
+	}
+	if other := len(e.Unclaimed) - e.Kept; other > 0 {
+		message += fmt.Sprintf("; %d other live container(s) in their kubelet pod cgroup claimed by no pod, holding no binding", other)
+	}
+	return message
 }
 
 type PolicyIdentity struct {
@@ -320,13 +388,18 @@ type Verdict struct {
 	Policy          PolicyIdentity
 	// Revision is always the aggregate Plan.Revision, independent of singular
 	// attribution. Policy-specific revisions belong to PolicySet and Matches.
-	Revision       string
-	Rule           string
-	Origin         string   // Legacy scalar; use Origins for presence-aware provenance.
-	Origins        []string `json:"origins"`
-	Mode           api.RuleMode
-	Verdict        api.Action
-	WouldDeny      bool
+	Revision  string
+	Rule      string
+	Origin    string   // Legacy scalar; use Origins for presence-aware provenance.
+	Origins   []string `json:"origins"`
+	Mode      api.RuleMode
+	Verdict   api.Action
+	WouldDeny bool
+	// Reason is "matching_rule" or "section_default" (also "operational_error"
+	// for exec). section_default with a non-empty Matches means merge contract
+	// rule 5 applied: the matching rules were audit denies only, and another
+	// policy's enforced default deny decided. Matches then lists those audit
+	// rules, not the cause; Policy and Origins name the default.
 	Reason         string
 	ContainerID    string
 	PodUID         types.UID

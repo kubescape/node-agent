@@ -273,6 +273,72 @@ func TestIoUringHeldRefusalIsReported(t *testing.T) {
 	}
 }
 
+// An exec binding refused because the node has no free exec binding slot
+// reports NotReady with the reason the shared engine names.
+func TestExecBindingCapacityRefusalIsReported(t *testing.T) {
+	c, _, _, _ := setup(t)
+	p := parseTypedPolicy(t, policy("policy", "ns"))
+	refused := errors.Join(errors.New("shared binding capacity exhausted"), &BindingRefusedError{Section: "exec", Reason: ExecBindingCapacityExhausted, Detail: "every exec binding slot of this node is in use"})
+	r := c.report(p, refused)
+	if ready := r.Status.Conditions[0]; ready.Status != metav1.ConditionFalse || ready.Reason != ExecBindingCapacityExhausted || !strings.Contains(ready.Message, "slot") {
+		t.Fatalf("ready %+v", ready)
+	}
+}
+
+// A refused exec adoption is terminal for the container: the backend
+// returns the same typed error on every reconcile, and the Ready reason
+// stays stable. Audit (nothing enforces, ProtectionUnconfirmed false) is
+// ExecBindingTerminal and is never refenced; Strict keeps
+// ProtectionUnconfirmed and is refenced at each reconcile, as before. A
+// terminal error that is not Audit never reads ExecBindingTerminal, even
+// without ProtectionUnconfirmed.
+func TestExecBindingTerminalReasonIsStable(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		audit       bool
+		unconfirmed bool
+		reason      string
+	}{
+		{"audit", true, false, ExecBindingTerminal},
+		{"strict", false, true, "ProtectionUnconfirmed"},
+		{"not audit, confirmed", false, false, "NotReady"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c, b, w, _ := setup(t, policy("policy", "ns"))
+			probe := &reconcileFenceProbe{backend: b}
+			c.options.ExecFence = probe
+			bound := binding()
+			read := func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{bound}, nil }
+			b.failKeys = map[string]bool{bindingKey(bound): true}
+			b.protectionUnconfirmed = tc.unconfirmed
+			b.failErr = fmt.Errorf("exec section: %w", &ExecBindingTerminalError{Audit: tc.audit, Err: errors.New("publish route slot 1: Audit adoption refused (AdoptionCloneRefused)")})
+			var first metav1.Condition
+			for i := range 4 {
+				if err := c.Refresh(ctx, read); err == nil {
+					t.Fatal("a refused adoption is reported")
+				}
+				ready := w.reports["policy"].Status.Conditions[0]
+				if i == 0 {
+					first = ready
+				}
+				if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason || ready.Reason != first.Reason || ready.Message != first.Message {
+					t.Fatalf("reconcile %d: ready %+v, first %+v", i, ready, first)
+				}
+				if strings.Contains(ready.Message, "exec coverage ended") != tc.audit {
+					t.Fatalf("reconcile %d: message %q (audit %v)", i, ready.Message, tc.audit)
+				}
+				if refenced := len(probe.refenced); refenced != map[bool]int{true: i + 1, false: 0}[tc.unconfirmed] {
+					t.Fatalf("reconcile %d: refenced %v (unconfirmed %v)", i, probe.refenced, tc.unconfirmed)
+				}
+			}
+			if tc.audit && first.Message != "exec coverage ended for this container; it returns when the container restarts" {
+				t.Fatalf("message %q", first.Message)
+			}
+		})
+	}
+}
+
 // An Audit binding whose container holds io_uring rings opened before it
 // binds, and the policy reports it: Degraded, reason IoUringHeld.
 func TestIoUringHeldAuditIsReported(t *testing.T) {
@@ -1031,6 +1097,29 @@ func TestStatusSlotWithoutPoliciesIsNotUnreadable(t *testing.T) {
 	for _, cond := range c.report(p, nil).Status.Conditions {
 		if cond.Type == "AdoptedLastGood" {
 			t.Fatalf("a slot of no known policy must not show: %+v", cond)
+		}
+	}
+}
+
+// ExecPlanAuditOnly: every policy Audit with no Enforce exec rule; an empty
+// plan, an Enforce policy or an Enforce rule is not Audit-only.
+func TestExecPlanAuditOnly(t *testing.T) {
+	audit := CompiledPolicy{Mode: api.ModeAudit, Exec: api.ExecSection{Rules: []api.ExecRule{{Rule: api.Rule{Name: "a", Action: api.ActionDeny, Mode: api.RuleAudit}}, {Rule: api.Rule{Name: "b", Action: api.ActionDeny}}}}}
+	enforceRule := audit
+	enforceRule.Exec.Rules = append(append([]api.ExecRule(nil), audit.Exec.Rules...), api.ExecRule{Rule: api.Rule{Name: "c", Action: api.ActionDeny, Mode: api.RuleEnforce}})
+	enforce := CompiledPolicy{Mode: api.ModeEnforce}
+	for _, tc := range []struct {
+		name string
+		plan Plan
+		want bool
+	}{
+		{"empty", Plan{}, false},
+		{"audit", Plan{Policies: []CompiledPolicy{audit}}, true},
+		{"enforce rule", Plan{Policies: []CompiledPolicy{enforceRule}}, false},
+		{"enforce policy", Plan{Policies: []CompiledPolicy{audit, enforce}}, false},
+	} {
+		if got := ExecPlanAuditOnly(tc.plan); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

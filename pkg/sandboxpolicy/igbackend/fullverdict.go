@@ -98,6 +98,8 @@ type FullVerdictDecoder struct {
 	defaults       []fullpolicy.KernelPolicy
 	defaultOrigins [][]string
 	rules          []sandboxpolicy.RuleMatch
+	// rulePolicy is the policy index (into policies/defaults) of each rule.
+	rulePolicy []int
 	// sharedAuditFaults admits the shared engine's Audit fault (G020 D1:
 	// deny 1, mode 1, error 1) as a would-deny operational error. Only the
 	// shared node engine enables it. The flag gates only shared events:
@@ -159,6 +161,7 @@ func NewFullVerdictDecoder(binding sandboxpolicy.Binding, plan sandboxpolicy.Pla
 			origins = []string{m.Origin}
 		}
 		d.rules = append(d.rules, sandboxpolicy.RuleMatch{Policy: d.policies[m.PolicyIndex].Policy, Revision: m.Revision, Name: m.Name, Origin: m.Origin, Origins: origins, Action: action, Mode: fullMode(r.Mode)})
+		d.rulePolicy = append(d.rulePolicy, int(m.PolicyIndex))
 	}
 	return d, nil
 }
@@ -225,10 +228,12 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 			return bad()
 		}
 	}
+	matchedPolicy := make([]bool, len(d.defaults))
 	for i, m := range d.rules {
 		if r.MatchedRules[i/64]&(uint64(1)<<uint(i%64)) != 0 {
 			m.Origins = append([]string{}, m.Origins...)
 			out.Matches = append(out.Matches, m)
+			matchedPolicy[d.rulePolicy[i]] = true
 		}
 	}
 	if r.Error != 0 {
@@ -267,8 +272,29 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 		}
 	}
 	out.Reason = "matching_rule"
+	allowMatched := false
 	for _, m := range out.Matches {
 		consider(m.Action, m.Mode)
+		allowMatched = allowMatched || m.Action == api.ActionAllow
+	}
+	// Merge contract rule 5 (pkg/ebpf/gadgets/common/merge/CONTRACT.md; IG
+	// enforce_exec evaluator since kubescape/inspektor-gadget#48): when the only
+	// matching rules are audit denies, the default deny of each policy without
+	// a matching rule still applies. A policy's own matching rule replaces its
+	// own default, and any matching allow beats another policy's default deny.
+	// foreignDefaults lists the policies whose enforce default deny raised the
+	// outcome to an enforced denial.
+	var foreignDefaults []int
+	if len(out.Matches) > 0 && !allowMatched && denyMode == api.RuleAudit {
+		for i, p := range d.defaults {
+			if p.Default != 2 || matchedPolicy[i] {
+				continue
+			}
+			consider(api.ActionDeny, fullMode(p.Mode))
+			if fullMode(p.Mode) == api.RuleEnforce {
+				foreignDefaults = append(foreignDefaults, i)
+			}
+		}
 	}
 	if len(out.Matches) == 0 {
 		out.Reason = "section_default"
@@ -291,7 +317,21 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 		return bad()
 	}
 	// Attribute only a unique contributor to the global outcome. Defaults apply
-	// only when the entire rule union is empty, never per unmatched policy.
+	// when the entire rule union is empty, or per unmatched policy under rule 5.
+	if len(foreignDefaults) > 0 {
+		// The audit deny rules matched, but the enforced outcome comes from
+		// the default deny of other policies: attribute it to them.
+		out.Reason = "section_default"
+		for _, i := range foreignDefaults {
+			out.Origins = append(out.Origins, d.defaultOrigins[i]...)
+		}
+		sort.Strings(out.Origins)
+		out.Origins = distinctOrigins(out.Origins)
+		if len(foreignDefaults) == 1 {
+			out.Policy = d.policies[foreignDefaults[0]].Policy
+		}
+		return out, nil
+	}
 	decisive := []sandboxpolicy.RuleMatch{}
 	for _, m := range out.Matches {
 		if m.Action == out.Verdict && m.Mode == out.Mode {
