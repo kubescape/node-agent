@@ -367,10 +367,10 @@ func classifyExecFenceRefusal(err error, probes execFenceProbes) (execFenceFallb
 		return execFenceOrphaned, why
 	}
 	if why := probes.unsupported(); why != "" {
-		return execFenceUnavailable, "unsupported node: " + why
+		return execFenceUnavailable, execFenceUnsupportedCause + why
 	}
 	if why := probes.provision.unsupported(); why != "" {
-		return execFenceUnavailable, "unsupported node: " + why
+		return execFenceUnavailable, execFenceUnsupportedCause + why
 	}
 	return execFenceUnavailable, "not provisioned"
 }

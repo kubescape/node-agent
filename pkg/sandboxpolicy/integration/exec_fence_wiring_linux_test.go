@@ -13,7 +13,9 @@ import (
 	"testing"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"golang.org/x/sys/unix"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // NewService's build-dependent exec fence wiring. The default build has no
@@ -217,5 +219,18 @@ func TestServiceExecFencePrivateBPFFS(t *testing.T) {
 	}
 	if _, ok := writer.(execFenceStatusWriter); !ok {
 		t.Fatalf("writer %T", writer)
+	}
+	report := &api.SandboxPolicyNodeStatus{Status: &api.NodeStatus{AppliedGeneration: 5, Conditions: []metav1.Condition{
+		{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled"},
+	}}}
+	capture := &fenceStatusCapture{}
+	if err := (execFenceStatusWriter{inner: capture, fence: fence}).WriteStatus(context.Background(), report); err != nil {
+		t.Fatal(err)
+	}
+	degraded, _ := condition(capture.last.Status, "Degraded")
+	viewErr := fence.Refusal().Error()
+	wantMsg := "the exec restart fence was neither provisioned nor opened: " + viewErr + "; exec policies are enforced only while node-agent runs, and " + execFenceOrphanedStopNote + " until the node reboots or the fence is retired"
+	if degraded.Message != wantMsg || strings.Count(degraded.Message, viewErr) != 1 || len(degraded.Message) >= api.MaxStatusDiagnosticLength {
+		t.Fatalf("message %q (%d chars), want %q", degraded.Message, len(degraded.Message), wantMsg)
 	}
 }

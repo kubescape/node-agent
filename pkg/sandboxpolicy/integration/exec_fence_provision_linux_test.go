@@ -401,10 +401,47 @@ func TestExecFenceProvisionOutcomeStatus(t *testing.T) {
 				t.Fatalf("Ready %+v Degraded %+v", ready, degraded)
 			}
 			// The provisioning summary comes last, after the guidance.
-			if note != "" && (!strings.HasSuffix(degraded.Message, "; "+note) || (tc.want == execFenceOrphaned && !strings.HasSuffix(ready.Message, "; "+note))) {
+			// (An unsupported-node refusal's summary repeats the cause and is dropped.)
+			if note != "" && !strings.HasPrefix(cause, execFenceUnsupportedCause) && (!strings.HasSuffix(degraded.Message, "; "+note) || (tc.want == execFenceOrphaned && !strings.HasSuffix(ready.Message, "; "+note))) {
 				t.Fatalf("summary %q is not last: Ready %q Degraded %q", note, ready.Message, degraded.Message)
 			}
 		})
+	}
+}
+
+// The unsupported-node message states the node's evidence once: the cause
+// (the LSM list), not again as the refusal or the provisioning summary, and
+// stays well under the status bound.
+func TestExecFenceUnsupportedNodeMessageOnce(t *testing.T) {
+	const detail = "sandbox policy enforcement is unavailable on this node: BPF LSM is not active (active LSMs: lockdown,capability,landlock,yama,apparmor,tomoyo,ipe,ima,evm); add bpf to the lsm= kernel parameter"
+	probes := fakeExecFenceProbes(true, "")
+	probes.provision = &execFenceProvision{outcome: fenceProvisionOutcome{Format: 1, Outcome: fenceProvisionRefused, Reason: fenceProvisionBPFLSMInactive,
+		Detail: "exec restart fence is not supported on this node: BPF LSM is not active (lsm list \"lockdown,capability\")"}}
+	probes.unsupported = func() string { return detail }
+	absentErr := fmt.Errorf("%w: enrolled fence parent is absent: open fence ancestor \"kubescape\": no such file or directory", rf.ErrGraphAbsent)
+	m := newExecFenceManagerProbed(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
+		return nil, absentErr
+	}, probes)
+	_, writer, _, err := wireExecFence(m, &fenceStatusCapture{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := &api.SandboxPolicyNodeStatus{Status: &api.NodeStatus{AppliedGeneration: 5, Conditions: []metav1.Condition{
+		{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled"},
+	}}}
+	if err := writer.WriteStatus(context.Background(), report); err != nil {
+		t.Fatal(err)
+	}
+	degraded, ok := condition(writer.(execFenceStatusWriter).inner.(*fenceStatusCapture).last.Status, "Degraded")
+	if !ok {
+		t.Fatal("no Degraded condition")
+	}
+	want := "exec restart fence not adopted (unsupported node: " + detail + "); exec policies are enforced only while node-agent runs, with no restart protection"
+	if degraded.Message != want {
+		t.Fatalf("message %q, want %q", degraded.Message, want)
+	}
+	if n := strings.Count(degraded.Message, "lockdown,capability"); n != 1 || len(degraded.Message) >= api.MaxStatusDiagnosticLength {
+		t.Fatalf("LSM list %d times in %d chars", n, len(degraded.Message))
 	}
 }
 

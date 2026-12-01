@@ -460,7 +460,7 @@ func serviceExecFence(ctx context.Context, hostRoot, fenceParent, procRoot strin
 	probes := nodeExecFenceProbes(hostRoot, fenceParent)
 	open := openExecFence
 	if viewErr := execFenceHostView(hostRoot, filepath.Dir(fenceParent)); viewErr != nil {
-		why := viewErr.Error() + "; the exec fence was neither provisioned nor opened"
+		why := execFenceNotOpenedCause + viewErr.Error()
 		logger.L().Warning("exec fence not provisioned or opened: the agent does not see the host bpffs", helpers.Error(viewErr))
 		probes.graphAbsent = func() (bool, string) { return false, why }
 		open = func(context.Context, string) (execFenceStartup, error) { return nil, viewErr }
