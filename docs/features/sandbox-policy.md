@@ -157,6 +157,17 @@ its bind is then refused (`IoUringHeld`) and its old binding stays enforced but
 its rings open, until it restarts without them). An Audit binding with rings binds; the policy reports
 `Degraded=True` with reason `IoUringHeld`, and the agent logs a warning.
 
+The shared exec engine has 2 binding slots per node (IG product objects), so at
+most two containers per node are exec-enforced. A third exec binding is refused
+(IG `ErrSharedBindingCapacity`): the container runs without exec enforcement,
+and each refresh retries the binding. A policy with only exec rules reports
+`Ready=False` with reason `ExecBindingCapacityExhausted`. A policy that also has
+other sections binds those, and reports `ProtectionUnconfirmed`. A slot frees
+when a binding is removed and its route is recycled. A slot kept by a refused
+adoption (for example an early fork) stays reserved for the rest of the run
+(kubescape/inspektor-gadget#44), so until that is fixed, recovery can need a
+node-agent restart.
+
 The slot sections (privilege, network, file) load on every kernel IG admits,
 the same way as the shared exec engine and with no kernel list. The root
 barrier loads with the file section, so the file section's check gates it
@@ -409,9 +420,9 @@ Treat a node whose shared Ready fails as unprotected; this is an accepted,
 detected limitation. IG also checks the loaded eBPF object: its sha256 must
 be one of IG's product objects, on every kernel alike.
 
-### Compiled-in image
+### Compiled-in enforcement images
 
-The agent compiles in one product image and ships it inside the agent image's
+The agent pins one exec product image and ships it inside the agent image's
 `tracers.tar`. A product image is kernel-neutral (one CO-RE object per
 profile), so the same image runs on every admitted kernel:
 
@@ -433,9 +444,9 @@ profile), so the same image runs on every admitted kernel:
   `enforce-exec-shared:g19pkg128` into `tracers.tar` next to the other
   gadgets. It needs git, docker, go and `sudo ig`.
 - `make check-product-images` opens the built `tracers.tar` and runs the
-  agent's manifest selection on the compiled-in image for amd64 (not the
-  builder's architecture), then fetches every blob the selected manifest
-  references, digest-verified (`igbackend.VerifySharedImage`).
+  agent's manifest selection on the amd64 exec, privilege, network and file
+  images. It verifies the digest of each selected manifest and every blob
+  that manifest references (`igbackend.VerifySharedImage`).
   `make docker-build` and the release workflow run it before building the
   agent image, so an agent image cannot ship with a missing or different
   product image.
@@ -449,6 +460,18 @@ profile), so the same image runs on every admitted kernel:
   chart takes them as `sandboxPolicy.imageProcRoot` and `imageHostRoot`.
 - `sandboxPolicyImage` is a legacy key: not required and ignored; a
   non-empty value is reported once at start.
+
+The privilege, network and file engines accept a configured image reference
+when its amd64 manifest matches that section's compiled-in digest. A missing
+or unpinned image leaves that section unavailable. Policies using it report
+`Ready=False` with reason `SectionImageNotAdmitted`.
+
+To rotate a section pin, build its gadget from the reviewed source with the
+release's IG version and the section Makefile. The Makefile fixes
+`SOURCE_DATE_EPOCH` because the build timestamp is part of the manifest.
+Update the amd64 manifest digest in
+`pkg/sandboxpolicy/igbackend/section_images.go`, then run
+`make check-product-images` on the rebuilt archive.
 
 **Release note.** Upgrading to this version turns enforcement on for every
 node that IG's gate admits and that has `sandboxPolicyEnabled: true`: the
@@ -651,13 +674,6 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
 
 The likely combination is (4) for evidence claims, with (3) and (1) only as a
 pre-check, never as a Ready claim.
-
-### Follow-ups
-
-- node-agent does not yet consume IG's `SharedNodeConfig.AttachState` or
-  `ErrSharedBindingCapacity`. Both would give more specific NotReady reasons.
-  Today the node stays unstarted (Ready False) during IG's bounded attach
-  retry, and a capacity refusal surfaces as a generic Bind error.
 
 ## Reconciliation and failure behavior
 
