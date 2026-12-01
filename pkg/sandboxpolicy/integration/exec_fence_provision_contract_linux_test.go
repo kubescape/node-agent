@@ -23,6 +23,12 @@ func TestFenceProvisionOutcomeContract(t *testing.T) {
 	if fenceProvisionCreated != rf.NodeProvisionCreated || fenceProvisionNoOp != rf.NodeProvisionNoOp || fenceProvisionRefused != rf.NodeProvisionRefused {
 		t.Fatal("outcome names differ from IG's")
 	}
+	// Hand-kept: sync this list (and the outcomes below) with the
+	// NodeProvisionReason and NodeProvision* constants of IG's
+	// gadgets/enforce_exec/restartfence/node_provision_linux.go at the pinned
+	// version. IG exports no list of them (and builds that file only with
+	// fence_retirement_provisioner), so a reason or outcome IG adds is not
+	// caught here until it is added to this list.
 	reasons := []rf.NodeProvisionReason{
 		rf.ReasonInvalidRequest, rf.ReasonNotRoot, rf.ReasonBootUnknown, rf.ReasonRecordDirUntrusted,
 		rf.ReasonUnsupportedArch, rf.ReasonBPFLSMInactive, rf.ReasonCgroupV1, rf.ReasonNodeCheckFailed,

@@ -37,6 +37,9 @@ func TestServiceExecFenceWiringByBuild(t *testing.T) {
 	prev := fenceFsType
 	fenceFsType = func(p string) (int64, error) { probed = append(probed, p); return unix.BPF_FS_MAGIC, nil }
 	t.Cleanup(func() { fenceFsType = prev })
+	// The container's /sys/fs/bpf is the host bpffs (TestServiceExecFencePrivateBPFFS
+	// covers a private one).
+	stubFenceStatDev(t, func(string) (uint64, error) { return 1, nil })
 	for _, tc := range []struct {
 		name       string
 		host, open []string // fence-* entries in each view
@@ -111,17 +114,108 @@ func TestServiceExecFenceWiringByBuild(t *testing.T) {
 				t.Fatalf("fallback %v %q, controller fence %v; want %v and no controller fence", got, cause, controllerFence, tc.want)
 			}
 			// On amd64 the canceled open is refused after the object loads;
-			// elsewhere the missing object names an unsupported node.
-			if provisions != 1 || !strings.HasSuffix(cause, crashed.String()) {
-				t.Fatalf("provisioner ran %d times, cause %q", provisions, cause)
+			// elsewhere the missing object names an unsupported node. The
+			// provisioning summary is kept apart from the cause.
+			if provisions != 1 || fence.ProvisionNote() != crashed.String() {
+				t.Fatalf("provisioner ran %d times, note %q", provisions, fence.ProvisionNote())
 			}
-			want := crashed.String()
-			if tc.cause != "" {
-				want = tc.cause + "; " + want
-			}
-			if runtime.GOARCH == "amd64" && cause != want {
-				t.Fatalf("cause %q, want %q", cause, want)
+			if runtime.GOARCH == "amd64" && cause != tc.cause {
+				t.Fatalf("cause %q, want %q", cause, tc.cause)
 			}
 		})
+	}
+}
+
+func stubFenceStatDev(t *testing.T, fn func(string) (uint64, error)) {
+	t.Helper()
+	saved := fenceStatDev
+	fenceStatDev = fn
+	t.Cleanup(func() { fenceStatDev = saved })
+}
+
+// The fence view (the container's /sys/fs/bpf) must be the host bpffs: the
+// host path is bpffs and both are the same filesystem (st_dev). Any doubt is
+// an error.
+func TestExecFenceHostView(t *testing.T) {
+	const host, view = "/host", "/sys/fs/bpf"
+	statErr := errors.New("stat failed")
+	for _, tc := range []struct {
+		name    string
+		fsType  int64
+		fsErr   error
+		devs    map[string]uint64
+		devErr  string // path whose stat fails
+		errPart string // "" : the host view
+	}{
+		{name: "host bpffs", fsType: unix.BPF_FS_MAGIC, devs: map[string]uint64{"/host/sys/fs/bpf": 7, view: 7}},
+		{name: "host bpffs not mounted", fsType: unix.SYSFS_MAGIC, devs: map[string]uint64{"/host/sys/fs/bpf": 7, view: 7}, errPart: "host bpffs not mounted"},
+		{name: "host statfs fails", fsErr: statErr, errPart: "cannot verify the host bpffs"},
+		{name: "private bpffs in the container", fsType: unix.BPF_FS_MAGIC, devs: map[string]uint64{"/host/sys/fs/bpf": 7, view: 9}, errPart: "is not the host bpffs"},
+		{name: "host stat fails", fsType: unix.BPF_FS_MAGIC, devs: map[string]uint64{view: 7}, devErr: "/host/sys/fs/bpf", errPart: "cannot verify the host bpffs"},
+		{name: "container stat fails", fsType: unix.BPF_FS_MAGIC, devs: map[string]uint64{"/host/sys/fs/bpf": 7}, devErr: view, errPart: "cannot verify the container bpffs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := fenceFsType
+			fenceFsType = func(p string) (int64, error) {
+				if p != "/host/sys/fs/bpf" {
+					t.Fatalf("statfs of %s", p)
+				}
+				return tc.fsType, tc.fsErr
+			}
+			t.Cleanup(func() { fenceFsType = prev })
+			stubFenceStatDev(t, func(p string) (uint64, error) {
+				if p == tc.devErr {
+					return 0, statErr
+				}
+				dev, ok := tc.devs[p]
+				if !ok {
+					t.Fatalf("stat of %s", p)
+				}
+				return dev, nil
+			})
+			err := execFenceHostView(host, view)
+			if (tc.errPart == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.errPart)) {
+				t.Fatalf("execFenceHostView: %v, want %q", err, tc.errPart)
+			}
+		})
+	}
+}
+
+// A container whose /sys/fs/bpf is not the host bpffs (the validator mounted
+// a private one): the designated build neither runs the provisioner nor opens
+// the fence, and fails closed as orphaned, never claiming restart protection
+// from a graph that dies with the container.
+func TestServiceExecFencePrivateBPFFS(t *testing.T) {
+	if !sandboxpolicy.ExecFenceDesignatedBuild {
+		t.Skip("the default build has no fence")
+	}
+	prev := fenceFsType
+	fenceFsType = func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil }
+	t.Cleanup(func() { fenceFsType = prev })
+	host, adopt := t.TempDir(), t.TempDir()
+	parent := filepath.Join(adopt, "kubescape")
+	stubFenceStatDev(t, func(p string) (uint64, error) {
+		if p == adopt {
+			return 2, nil
+		}
+		return 1, nil
+	})
+	inner := &sandboxpolicy.DynamicStatusWriter{}
+	fence, writer, controllerFence, err := serviceExecFence(t.Context(), host, parent, "/", inner, func(context.Context) *execFenceProvision {
+		t.Fatal("the provisioner ran on a private bpffs")
+		return nil
+	})
+	if err != nil || controllerFence != nil || fence == nil || fence.Adopted() || fence.kernel != nil {
+		t.Fatalf("wiring: fence %v, controller fence %v, err %v; want a refused manager", fence, controllerFence, err)
+	}
+	if refusal := fence.Refusal(); refusal == nil || !strings.Contains(refusal.Error(), "is not the host bpffs") {
+		t.Fatalf("refusal %v: want the view error (the fence was not opened)", refusal)
+	}
+	got, cause := fence.Fallback()
+	if got != execFenceOrphaned || !strings.Contains(cause, "neither provisioned nor opened") || fence.ProvisionNote() != "" {
+		t.Fatalf("fallback %v %q, note %q; want orphaned", got, cause, fence.ProvisionNote())
+	}
+	if _, ok := writer.(execFenceStatusWriter); !ok {
+		t.Fatalf("writer %T", writer)
 	}
 }

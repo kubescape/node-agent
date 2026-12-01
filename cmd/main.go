@@ -601,7 +601,7 @@ func main() {
 				NetworkImageName:       cfg.SandboxPolicyNetworkImage,
 				FileImageName:          cfg.SandboxPolicyFileImage,
 				RuntimeHelperExemption: cfg.SandboxPolicyHelperExemption, PodName: cfg.PodName,
-				ContainerdSocket: cfg.SandboxPolicyContainerdSocket, ControlRoot: cfg.SandboxPolicyControlRoot, MaxOwners: cfg.SandboxPolicyMaxOwners, FenceProvisionPath: cfg.SandboxPolicyFenceProvisionPath,
+				ContainerdSocket: cfg.SandboxPolicyContainerdSocket, ControlRoot: cfg.SandboxPolicyControlRoot, MaxOwners: cfg.SandboxPolicyMaxOwners,
 				Engine:    cfg.SandboxPolicyEngine,
 				Gateway:   sandboxGatewayOptions(cfg.SandboxPolicyGateway),
 				Sources:   sandboxintegration.NewProfileResolver(storageClient.GetStorageClient()),

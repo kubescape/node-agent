@@ -99,6 +99,12 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 	}); ok {
 		fallback, cause = f.Fallback()
 	}
+	// The provisioning summary goes last, after the operator guidance, so
+	// that BoundCondition cuts it first.
+	provisionNote := ""
+	if p, ok := w.fence.(interface{ ProvisionNote() string }); ok && p.ProvisionNote() != "" {
+		provisionNote = "; " + p.ProvisionNote()
+	}
 	if refusal != nil {
 		if !fallback.runsEngine() {
 			// Unclassified (no startup class): fail closed as orphaned,
@@ -124,13 +130,13 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 			if cause != "" {
 				why += "; " + cause
 			}
-			message := fmt.Sprintf("an exec restart fence graph exists but cannot be adopted (%s); exec policies are enforced only while node-agent runs, and %s until the node reboots or the fence is retired", why, execFenceOrphanedStopNote)
+			message := fmt.Sprintf("an exec restart fence graph exists but cannot be adopted (%s); exec policies are enforced only while node-agent runs, and %s until the node reboots or the fence is retired%s", why, execFenceOrphanedStopNote, provisionNote)
 			setExecFenceNotReady(status, ExecFenceOrphanedReason, message)
 			setExecFenceDegraded(status, ExecFenceOrphanedReason, message)
 			return w.inner.WriteStatus(ctx, copy)
 		}
 		// Ready from the engine stands.
-		setExecFenceDegraded(status, ExecFenceUnavailableReason, fmt.Sprintf("exec restart fence not adopted (%s: %v); exec policies are enforced only while node-agent runs, with no restart protection", cause, refusal))
+		setExecFenceDegraded(status, ExecFenceUnavailableReason, fmt.Sprintf("exec restart fence not adopted (%s: %v); exec policies are enforced only while node-agent runs, with no restart protection%s", cause, refusal, provisionNote))
 		return w.inner.WriteStatus(ctx, copy)
 	}
 	if retired {

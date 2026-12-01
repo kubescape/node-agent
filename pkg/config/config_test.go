@@ -46,8 +46,6 @@ func TestLoadConfig(t *testing.T) {
 				NetworkStreamingInterval:  2 * time.Minute,
 				InitialDelay:              2 * time.Minute,
 				SandboxPolicyMaxOwners:    SandboxPolicyMaxOwnersDefault,
-				// The designated fence build runs it; others ignore it.
-				SandboxPolicyFenceProvisionPath: SandboxPolicyFenceProvisionPathDefault,
 				SandboxPolicyGateway: SandboxPolicyGatewayConfig{
 					ListenPort: 18443, HealthPort: 18444, LookupSocket: "/run/kubescape-sandbox/lookup.sock",
 					StaticAIAddresses: []string{}, ExemptCIDRs: []string{},
@@ -1033,9 +1031,6 @@ func TestSandboxPolicyOptIn(t *testing.T) {
 		{"whitespace-image", `{"sandboxPolicyEnabled":true,"sandboxPolicyImage":" ","sandboxPolicyContainerdSocket":"/run/containerd/containerd.sock"}`, true, false},
 		{"non-canonical-control-root", `{"sandboxPolicyEnabled":true,"sandboxPolicyContainerdSocket":"/run/containerd/containerd.sock","sandboxPolicyControlRoot":"relative/"}`, true, false},
 		{"relative-socket", `{"sandboxPolicyEnabled":true,"sandboxPolicyContainerdSocket":"run/containerd.sock"}`, false, true},
-		{"fence-provision-path", `{"sandboxPolicyEnabled":true,"sandboxPolicyContainerdSocket":"/run/containerd/containerd.sock","sandboxPolicyFenceProvisionPath":"/opt/kubescape/fence-provision"}`, true, false},
-		{"relative-fence-provision-path", `{"sandboxPolicyEnabled":true,"sandboxPolicyContainerdSocket":"/run/containerd/containerd.sock","sandboxPolicyFenceProvisionPath":"fence-provision"}`, false, true},
-		{"empty-fence-provision-path", `{"sandboxPolicyEnabled":true,"sandboxPolicyContainerdSocket":"/run/containerd/containerd.sock","sandboxPolicyFenceProvisionPath":""}`, false, true},
 		{"zero-owners", `{"sandboxPolicyEnabled":true,"sandboxPolicyContainerdSocket":"/run/containerd/containerd.sock","sandboxPolicyMaxOwners":0}`, true, false},
 		{"owners-above-old-cap", `{"sandboxPolicyEnabled":true,"sandboxPolicyImage":"enforce_exec:test","sandboxPolicyContainerdSocket":"/run/containerd/containerd.sock","sandboxPolicyControlRoot":"/sys/fs/cgroup","sandboxPolicyMaxOwners":3}`, true, false},
 		{"missing-runtime-no-image", `{"sandboxPolicyEnabled":true}`, false, true},
@@ -1082,7 +1077,6 @@ func TestSandboxPolicyEnvironmentOnlyConfig(t *testing.T) {
 	assert.True(t, cfg.EnableSandboxPolicy)
 	assert.Equal(t, "enforce_exec:test", cfg.SandboxPolicyImage)
 	assert.Equal(t, "/run/containerd/containerd.sock", cfg.SandboxPolicyContainerdSocket)
-	assert.Equal(t, SandboxPolicyFenceProvisionPathDefault, cfg.SandboxPolicyFenceProvisionPath)
 	assert.Equal(t, "/sys/fs/cgroup", cfg.SandboxPolicyControlRoot)
 	assert.Equal(t, uint64(1), cfg.SandboxPolicyMaxOwners)
 }

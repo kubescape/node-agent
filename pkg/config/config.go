@@ -190,11 +190,6 @@ type Config struct {
 	// SandboxPolicyGateway holds the keys of the gateway redirect for the
 	// http section of sandbox policies.
 	SandboxPolicyGateway SandboxPolicyGatewayConfig `mapstructure:",squash"`
-	// SandboxPolicyFenceProvisionPath is IG's fence-provision command, which
-	// the designated fence build runs as a child process before it opens the
-	// exec restart fence (default SandboxPolicyFenceProvisionPathDefault, where
-	// the designated image ships it). The default build never runs it.
-	SandboxPolicyFenceProvisionPath string `mapstructure:"sandboxPolicyFenceProvisionPath"`
 
 	// namespaceFilter is shared by Config copies; published snapshots are immutable.
 	namespaceFilter *atomic.Pointer[NamespaceFilter]
@@ -342,7 +337,6 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	// in a pod cgroup binding are not judged). Off by default.
 	viper.SetDefault("sandboxPolicyRuntimeHelperExemption", false)
 	viper.SetDefault("sandboxPolicyContainerdSocket", "")
-	viper.SetDefault("sandboxPolicyFenceProvisionPath", SandboxPolicyFenceProvisionPathDefault)
 	viper.SetDefault("sandboxPolicyEngine", "")
 	viper.SetDefault("sandboxPolicySharedProfileFile", "")
 	viper.SetDefault("sandboxPolicySharedImageProcRoot", "")
@@ -480,9 +474,6 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		}
 		if value := config.SandboxPolicyContainerdSocket; !filepath.IsAbs(value) || filepath.Clean(value) != value || value == "/" {
 			return Config{}, fmt.Errorf("sandboxPolicyEnabled requires an explicit canonical non-root sandboxPolicyContainerdSocket")
-		}
-		if value := config.SandboxPolicyFenceProvisionPath; !filepath.IsAbs(value) || filepath.Clean(value) != value || value == "/" {
-			return Config{}, fmt.Errorf("sandboxPolicyFenceProvisionPath must be a canonical absolute path, got %q", value)
 		}
 	}
 

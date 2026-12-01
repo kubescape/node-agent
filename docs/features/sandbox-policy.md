@@ -30,11 +30,10 @@ default builds ignore them, and a non-empty `sandboxPolicyImage` or
 `sandboxPolicyControlRoot`, or a `sandboxPolicyMaxOwners` other than 2, is
 reported once at start at Warning level. None is required. (A `sandbox_shared_qualification` build still
 reads `sandboxPolicyImage` as its shared candidate image.)
-The designated exec restart fence build also reads
-`sandboxPolicyFenceProvisionPath` (default `/usr/bin/fence-provision`, where
-the designated image ships it; a canonical absolute path): IG's node-local
-fence provisioner, which it runs as a child process before it opens the
-fence (see
+The designated exec restart fence build runs IG's node-local fence
+provisioner, `/usr/bin/fence-provision` (shipped in the designated image; the
+path is fixed, not a configuration key), as a child process before it opens
+the fence (see
 [Node-local fence provisioning](#node-local-fence-provisioning-designated-build)).
 The default build never runs it. No image is implicitly
 downloaded, trusted or published by this change. IG treats an explicit local OCI target as pretrusted and skips its signature
@@ -624,7 +623,7 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   there is no restart protection.
   - `ExecFenceUnavailable` (`Degraded` True, Ready from the engine): nothing
     on the node can hold exec. The message names the cause (with this
-    start's node-local provisioning outcome appended, see
+    start's node-local provisioning outcome appended at the end, capped, see
     [Node-local fence provisioning](#node-local-fence-provisioning-designated-build);
     the outcome never changes the class): a retired graph
     (with the sticky `ExecFenceRetired` too), or no fence graph and no
@@ -638,7 +637,9 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
     another `fence-*` entry exists but cannot be adopted (enrollment
     mismatch, an enrollment from another boot, object skew, a leftover or
     pending set), also on a node that otherwise looks unsupported, or the
-    `fence-*` entries cannot be read. The engine runs, but an armed orphaned
+    `fence-*` entries cannot be read, or the container's `/sys/fs/bpf` is
+    not the host bpffs (then nothing was provisioned or opened; see
+    [Node-local fence provisioning](#node-local-fence-provisioning-designated-build)). The engine runs, but an armed orphaned
     graph keeps every exec of the Strict pods of its census denied until the
     node reboots or the fence is retired, so exec policies stay NotReady.
     Only when this agent's own uninstall consumer retires the orphaned graph
@@ -1291,9 +1292,8 @@ Not covered:
 
 The designated build adopts only an existing fence graph that is enrolled
 for the current boot; the serving binary never creates one. Before it opens
-the fence, node-agent runs IG's node-local provisioner (`fence-provision`,
-`sandboxPolicyFenceProvisionPath`, default `/usr/bin/fence-provision`) as a
-child process, from the same image and built from the same IG module
+the fence, node-agent runs IG's node-local provisioner
+(`/usr/bin/fence-provision`, a fixed path) as a child process, from the same image and built from the same IG module
 version, so both embed the same fence object. The creation code lives only
 in that command. The child runs in node-agent's container (its privileges,
 SELinux context, host `/run` and host bpffs at `/sys/fs/bpf`), so the
@@ -1301,8 +1301,18 @@ graph's creator context is the agent's.
 
 Each start of the designated build:
 
-1. Decides whether to allow a retired-tombstone reclaim (below).
-2. Runs `fence-provision -node <node> -namespace <ns> -release <release>
+1. Checks that the container's `/sys/fs/bpf`, where the child creates and
+   the open finds the graph, is the host bpffs: `/host/sys/fs/bpf` is bpffs
+   and both have the same `st_dev`. If not (the host had no bpffs at
+   `/sys/fs/bpf` when the container started, so node-agent's validator
+   mounted a private one there, or the check itself fails), it neither runs
+   the provisioner nor opens the fence: a graph in a private bpffs dies with
+   the container and would protect nothing across a restart. Exec policies
+   then report Ready False `ExecFenceOrphaned` (fail closed, never a claim of
+   restart protection) until node-agent restarts with the host bpffs
+   mounted.
+2. Decides whether to allow a retired-tombstone reclaim (below).
+3. Runs `fence-provision -node=<node> -namespace=<ns> -release=<release>
    [-reclaim-retired]` with a 70 s bound (the command bounds its own run to
    60 s). The command checks root, the boot ID, the record directory, the
    node (fence object for the architecture, BPF LSM active, cgroup v2),
@@ -1311,15 +1321,16 @@ Each start of the designated build:
    (`created`), finds this boot's recorded graph (`no-op`), or refuses with
    a reason. It never changes an armed or registered graph. IG's restart
    fence README ("Node-local provisioning") has the full decision table.
-3. Logs the outcome (Info for `created`/`no-op`, Warning otherwise, with
+4. Logs the outcome (Info for `created`/`no-op`, Warning otherwise, with
    reason, detail, boot, birth, object digest and whether `-reclaim-retired`
    was passed or why not). A command whose embedded fence object differs
    from node-agent's is logged as an object skew.
-4. Opens the fence (`OpenDesignated`) whatever the outcome. **A refusal,
+5. Opens the fence (`OpenDesignated`) whatever the outcome. **A refusal,
    a crash, a non-zero exit, unreadable output or a timeout never blocks or
    restarts node-agent.** The open and the presence probes decide the
-   status, exactly as without provisioning; the outcome only adds its cause
-   to the `ExecFenceUnavailable` or `ExecFenceOrphaned` message:
+   status, exactly as without provisioning; the outcome's summary (at most
+   200 characters) is only appended at the end of the `ExecFenceUnavailable`
+   or `ExecFenceOrphaned` message, after its guidance:
 
 | Provisioning | Open | Exec-policy status |
 |---|---|---|
@@ -1327,7 +1338,8 @@ Each start of the designated build:
 | refused `unsupported-arch`, `bpf-lsm-inactive`, `cgroup-v1`, with no `fence-*` entry and bpffs verified | refused | Ready from the engine, `Degraded` `ExecFenceUnavailable` (unsupported node) |
 | refused `unsupported-*`, but a `fence-*` entry is left | refused | Ready False `ExecFenceOrphaned` (an unsupported outcome never skips the presence check) |
 | refused `retired` (a tombstone, no reclaim) | `ErrRetired` | Ready from the engine, `Degraded` `ExecFenceRetired,ExecFenceUnavailable` |
-| refused `graph-parent` (for example host bpffs not mounted: absence unproven) | refused | Ready False `ExecFenceOrphaned` |
+| not run: the container's `/sys/fs/bpf` is not the host bpffs (for example no bpffs mounted at the host's `/sys/fs/bpf`) | not opened | Ready False `ExecFenceOrphaned` |
+| refused `graph-parent` (the parent cannot be created or verified on bpffs) | refused | Ready False `ExecFenceOrphaned` |
 | refused `pending-set`, `graph-without-record`, `unadoptable-graph` (for example a fence object change after an upgrade), `foreign-entry`, `record-mismatch`, `stale-record` | refused | Ready False `ExecFenceOrphaned`; reboot (or break-glass) to clear |
 | the command failed (missing, timed out, crashed, exited non-zero, no outcome) | as it finds the node | by the open and the probes alone: `ExecFenceUnavailable` (not provisioned) on a node without any `fence-*` entry, else `ExecFenceOrphaned` |
 | `created` but the open refuses | refused | Ready False `ExecFenceOrphaned` |
@@ -1351,7 +1363,9 @@ The provisioner removes it and creates a fresh graph only with
 passed):
 
 - (a) **No `FenceRetirement` request exists for this namespace and
-  release**: a GET of the request `<namespace>.<release>` returns NotFound.
+  release**: a GET of the request `<namespace>.<release>` returns NotFound
+  (also when the `FenceRetirement` CRD is missing: then no request can
+  exist, and Helm deletes the CRD only after the DaemonSet).
 - (b) node-agent's own DaemonSet (the controller of its pod, with the same
   UID) exists and has no `deletionTimestamp`.
 - (c) node-agent runs the retirement consumer for its release (the chart
@@ -1369,7 +1383,19 @@ the engine without the fence (`ExecFenceRetired,ExecFenceUnavailable`) until
 a reboot, or break-glass removal. A reclaim writes the evidence and the
 `retired-reclaim-<boot_id>` marker first, removes the record, then the
 graph; after it, every later reclaim or create that boot again needs the
-flag. A never-registered graph or pending set (for example one left by a
+flag, so on that node a fresh graph is created again this boot only at a
+start whose conditions (a)-(c) hold (otherwise the outcome is refused
+`retired` and, with no graph left, the node reports `ExecFenceUnavailable`
+until a reboot).
+
+A `FenceRetirement` request left behind, for example by an uninstall that
+failed after its pre-delete hook succeeded while the CRD was kept, fails (a)
+for every later install of the same release: their agents keep a retired
+tombstone at `ExecFenceRetired,ExecFenceUnavailable` until a reboot. Once no
+uninstall of that release is in progress any more, delete the stale request
+(`kubectl delete fenceretirements.kubescape.io <namespace>.<release>`; it is
+cluster-scoped) to allow the reclaim at each agent's next start (for
+example `kubectl delete pod` of the agent on the node). A never-registered graph or pending set (for example one left by a
 provisioner that crashed before writing the record) is reclaimed without the
 flag, only with IG's proof (last issued incarnation 0, no live owner, empty
 census); otherwise it is refused and the node needs a reboot.
@@ -1377,9 +1403,19 @@ census); otherwise it is refused and the node needs a reboot.
 **Startup cost.** Provisioning runs once per node-agent start, at the
 beginning of the sandbox policy service's start, before the fence open (and
 its live-incarnation retry) and the product engine's start. It normally
-takes well under a second; a hung command adds at most 70 s. Like the
-retry, that can pass the 150 s tracer-delay bound, which is not a start
-deadline (see the live-incarnation item under "Health"). After a reboot
+takes well under a second. Its worst case is 85 s: the reclaim decision's
+API reads (10 s), the command (70 s; it bounds itself to 60 s) and the wait
+for its output after it was killed (5 s). Then come the live-incarnation
+retry (about 63 s) and the engine's start (`FullStartupTimeout`, 120 s), so
+the service's start can take about 268 s. The agent's readiness (`/readyz`,
+which the chart's startupProbe polls for up to 30 × 10 s = 300 s) does not
+wait for all of it: the agent is ready once its eBPF tracers have started,
+and they wait for the service's start for at most the 150 s tracer-delay
+bound, which is not a start deadline (see the live-incarnation item under
+"Health"); past it the service's start goes on after Ready. Provisioning
+therefore does not lengthen the startupProbe's worst case, which stays the
+agent's setup before its container collection is ready, plus at most 150 s,
+plus the tracers' own start. After a reboot
 nothing holds exec until node-agent starts (after the chart's startup
 jitter) and provisions: that pre-Ready window is out of scope here (design
 stage 2/3).
@@ -1545,7 +1581,17 @@ node-agent kept off:
    next node-agent start provisions a fresh graph (protection returns once
    node-agent is back); with it, provisioning refuses (`stale-record`) until
    a reboot. Keep the `outcome-*`, `reclaimed-*` and `retired-reclaim-*`
-   files there for the audit.
+   files there for the audit. If a `retired-reclaim-<boot_id>` file exists
+   (a retired tombstone was already reclaimed this boot), IG refuses every
+   later create this boot (`retired`) unless node-agent passes
+   `-reclaim-retired`: the next start provisions only when the reclaim
+   conditions (a)-(c) hold (not, for example, when the chart renders no
+   `FENCE_RETIREMENT_NAME` for the agent, or while the API server is
+   unreachable; see
+   [Node-local fence provisioning](#node-local-fence-provisioning-designated-build),
+   "Retired-tombstone reclaim"); otherwise the node stays without the fence
+   (`ExecFenceUnavailable`) until a reboot. Do not remove that marker to get
+   around it.
 5. Remove the section sets with `rm -r /sys/fs/bpf/kubescape-sandbox`. Also
    remove any `sbx1_*` pins if present: node-agent creates them in its own
    container's `/sys/fs/bpf`, which is the host bpffs only when that is what
@@ -1587,7 +1633,12 @@ When node-agent returns, the designated build first runs node-local
 provisioning (see
 [Node-local fence provisioning](#node-local-fence-provisioning-designated-build)):
 with no `fence-*` entry and no record for this boot it creates and records a
-fresh graph, which the agent then adopts, and protection is back. Removing
+fresh graph, which the agent then adopts, and protection is back. After a
+retired-tombstone reclaim earlier in this boot (a
+`retired-reclaim-<boot_id>` marker in
+`/run/kubescape/fence-enrollment-v1/`), it creates one only at a start whose
+reclaim conditions (a)-(c) hold; otherwise it refuses `retired` and the node
+stays at `ExecFenceUnavailable` until a reboot. Removing
 only the pins is not enough: a record of this boot without its graph makes
 the provisioner refuse (`stale-record`), so remove this boot's record too
 (`/run/kubescape/fence-enrollment-v1/enrollment-<boot_id>.json`, step 4 of

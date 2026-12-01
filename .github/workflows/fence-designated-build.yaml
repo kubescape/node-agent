@@ -58,7 +58,7 @@ jobs:
       # its outcome and exits 0: the wire format node-agent decodes.
       - name: Smoke-run fence-provision
         run: |
-          out=$("$RUNNER_TEMP/fence-provision" -node ci-node -namespace kubescape -release kubescape)
+          out=$("$RUNNER_TEMP/fence-provision" -node=ci-node -namespace=kubescape -release=kubescape)
           echo "$out"
           echo "$out" | jq -e '.outcome == "refused" and .reason == "not-root" and .recorded == false'
 

@@ -34,8 +34,8 @@ import (
 // never changes an armed or registered graph. Whatever it does, the agent
 // goes on to OpenDesignated: a refusal, a crash, a non-zero exit or a timeout
 // never blocks or restarts the agent; the open and the fallback
-// classification (classifyExecFenceRefusal) decide, and the outcome only
-// adds its cause.
+// classification (classifyExecFenceRefusal) decide, and statuses only
+// append the outcome's summary (ExecFenceManager.ProvisionNote).
 const (
 	// execFenceProvisionTimeout bounds the child. The command bounds its own
 	// run to 60 s and then prints a refused "canceled" outcome; the margin
@@ -49,6 +49,10 @@ const (
 	execFenceProvisionOutputLimit = 64 << 10
 	// execFenceReclaimAPITimeout bounds the API reads of the reclaim gate.
 	execFenceReclaimAPITimeout = 10 * time.Second
+	// execFenceProvisionPath is where the designated image ships the command
+	// (build/Dockerfile, FENCE_DESIGNATED). Fixed, not configurable: it must
+	// be built from the same IG module as this binary.
+	execFenceProvisionPath = "/usr/bin/fence-provision"
 )
 
 // The outcomes and the unsupported-node reasons of IG's
@@ -133,6 +137,20 @@ func (p *execFenceProvision) String() string {
 	}
 	if p.objectSkew {
 		s += " (its fence object differs from node-agent's)"
+	}
+	return s
+}
+
+// execFenceProvisionNoteLimit caps the provisioning summary in statuses (in
+// runes), so it never crowds out the status message's own text.
+const execFenceProvisionNoteLimit = 200
+
+// note is String capped to execFenceProvisionNoteLimit runes ("..." marks a
+// cut), for status messages.
+func (p *execFenceProvision) note() string {
+	s := p.String()
+	if r := []rune(s); len(r) > execFenceProvisionNoteLimit {
+		return string(r[:execFenceProvisionNoteLimit-3]) + "..."
 	}
 	return s
 }
@@ -284,6 +302,11 @@ func (g execFenceReclaimGate) reclaimRetired(ctx context.Context) (bool, string)
 	if ds.DeletionTimestamp != nil {
 		return false, "the agent's DaemonSet is being deleted"
 	}
+	// IsNotFound also matches a missing FenceRetirement CRD (a 404 for the
+	// resource type), so (a) passes without the CRD. That is safe: without
+	// the CRD no request R can exist, and Helm deletes the CRD only after the
+	// DaemonSet (whose deletion (b) checks) in its uninstall order; an R
+	// created later is still honoured by the consumer (c).
 	_, err = o.Dynamic.Resource(retirement.GVR).Get(ctx, name, metav1.GetOptions{})
 	switch {
 	case err == nil:
@@ -294,21 +317,19 @@ func (g execFenceReclaimGate) reclaimRetired(ctx context.Context) (bool, string)
 	return true, ""
 }
 
-// provisionExecFence runs the provisioner once, before the designated open
-// (nil when FenceProvisionPath is empty). Never fatal.
+// provisionExecFence runs the provisioner once, before the designated open.
+// Never fatal. Flags are passed as -name=value, so a value can never be read
+// as a flag.
 func provisionExecFence(ctx context.Context, o ServiceOptions, gate execFenceReclaimGate) *execFenceProvision {
-	if o.FenceProvisionPath == "" {
-		return nil
-	}
-	args := []string{"-node", o.NodeName, "-namespace", o.AgentNamespace}
+	args := []string{"-node=" + o.NodeName, "-namespace=" + o.AgentNamespace}
 	if release := gate.getenv(retirement.EnvReleaseName); release != "" {
-		args = append(args, "-release", release)
+		args = append(args, "-release="+release)
 	}
 	reclaim, skipped := gate.reclaimRetired(ctx)
 	if reclaim {
 		args = append(args, "-reclaim-retired")
 	}
-	p := runExecFenceProvision(ctx, o.FenceProvisionPath, args, execFenceProvisionTimeout)
+	p := runExecFenceProvision(ctx, execFenceProvisionPath, args, execFenceProvisionTimeout)
 	p.reclaimRetired, p.reclaimSkipped = reclaim, skipped
 	if p.err == nil && p.outcome.ObjectSHA256 != "" {
 		if object, err := rf.Object(); err == nil {

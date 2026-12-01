@@ -158,27 +158,30 @@ func TestProvisionExecFenceArgs(t *testing.T) {
 			gotPath, gotArgs = path, args
 			return []byte(`{"format":1,"outcome":"no-op","bootID":"b","recorded":true}` + "\n"), nil, nil
 		})
-		o := r.gate.options
-		o.FenceProvisionPath = "/usr/bin/fence-provision"
-		p := provisionExecFence(t.Context(), o, r.gate)
-		want := []string{"-node", "node-1", "-namespace", provisionTestNS, "-release", provisionTestRelease}
+		p := provisionExecFence(t.Context(), r.gate.options, r.gate)
+		// -name=value: a value is never read as a flag.
+		want := []string{"-node=node-1", "-namespace=" + provisionTestNS, "-release=" + provisionTestRelease}
 		if !request {
 			want = append(want, "-reclaim-retired")
 		}
-		if gotPath != o.FenceProvisionPath || !slices.Equal(gotArgs, want) {
+		if gotPath != "/usr/bin/fence-provision" || !slices.Equal(gotArgs, want) {
 			t.Fatalf("request=%v: ran %s %v, want %v", request, gotPath, gotArgs, want)
 		}
 		if p == nil || p.err != nil || p.outcome.Outcome != fenceProvisionNoOp || p.reclaimRetired == request || (p.reclaimSkipped == "") != !request {
 			t.Fatalf("request=%v: provision %+v", request, p)
 		}
 	}
-	// No path: nothing runs.
-	stubFenceProvisionCommand(t, func(context.Context, string, []string) ([]byte, []byte, error) {
-		t.Fatal("ran without a path")
-		return nil, nil, nil
+	// A value that looks like a flag stays the flag's value.
+	r := newProvisionGateRig(t, nil, true)
+	r.env[retirement.EnvReleaseName] = "-reclaim-retired"
+	var gotArgs []string
+	stubFenceProvisionCommand(t, func(_ context.Context, _ string, args []string) ([]byte, []byte, error) {
+		gotArgs = args
+		return []byte(`{"format":1,"outcome":"no-op","bootID":"b","recorded":true}` + "\n"), nil, nil
 	})
-	if p := provisionExecFence(t.Context(), ServiceOptions{}, execFenceReclaimGate{getenv: func(string) string { return "" }}); p != nil {
-		t.Fatalf("provision without a path: %+v", p)
+	provisionExecFence(t.Context(), r.gate.options, r.gate)
+	if !slices.Equal(gotArgs, []string{"-node=node-1", "-namespace=" + provisionTestNS, "-release=-reclaim-retired"}) {
+		t.Fatalf("ran with %v", gotArgs)
 	}
 }
 
@@ -329,7 +332,7 @@ func TestExecFenceProvisionOutcomeStatus(t *testing.T) {
 			causePart: "fence-provision created"},
 		{name: "child timed out, absent", provision: failed(errors.New("no outcome within 1m10s: signal: killed")),
 			openErr: absentErr, absent: true, want: execFenceUnavailable, ready: metav1.ConditionTrue, degraded: ExecFenceUnavailableReason,
-			causePart: "not provisioned; fence-provision failed: no outcome within"},
+			causePart: "fence-provision failed: no outcome within"},
 		{name: "child crashed, graph left", provision: failed(errors.New("signal: segmentation fault")),
 			openErr: errors.New("refused"), want: execFenceOrphaned, ready: metav1.ConditionFalse, degraded: ExecFenceOrphanedReason,
 			causePart: "segmentation fault"},
@@ -356,8 +359,12 @@ func TestExecFenceProvisionOutcomeStatus(t *testing.T) {
 				t.Fatalf("NewService would fail: %v", err)
 			}
 			got, cause := m.Fallback()
-			if got != tc.want || m.Adopted() != (tc.want == execFenceNoFallback) || !strings.Contains(cause, tc.causePart) {
-				t.Fatalf("Fallback() = %v %q adopted %v, want %v containing %q", got, cause, m.Adopted(), tc.want, tc.causePart)
+			note := m.ProvisionNote()
+			if note != tc.provision.String() || (note != "" && strings.Contains(cause, note)) {
+				t.Fatalf("provision note %q, cause %q: want the summary %q, outside the cause", note, cause, tc.provision.String())
+			}
+			if got != tc.want || m.Adopted() != (tc.want == execFenceNoFallback) || !strings.Contains(cause+"; "+note, tc.causePart) {
+				t.Fatalf("Fallback() = %v %q (note %q) adopted %v, want %v containing %q", got, cause, note, m.Adopted(), tc.want, tc.causePart)
 			}
 			if m.Adopted() {
 				return
@@ -373,6 +380,10 @@ func TestExecFenceProvisionOutcomeStatus(t *testing.T) {
 			degraded, ok := condition(inner.last.Status, "Degraded")
 			if ready.Status != tc.ready || !ok || degraded.Reason != tc.degraded || !strings.Contains(degraded.Message, tc.causePart) {
 				t.Fatalf("Ready %+v Degraded %+v", ready, degraded)
+			}
+			// The provisioning summary comes last, after the guidance.
+			if note != "" && (!strings.HasSuffix(degraded.Message, "; "+note) || (tc.want == execFenceOrphaned && !strings.HasSuffix(ready.Message, "; "+note))) {
+				t.Fatalf("summary %q is not last: Ready %q Degraded %q", note, ready.Message, degraded.Message)
 			}
 		})
 	}
@@ -395,5 +406,59 @@ func TestExecFenceProvisionString(t *testing.T) {
 	p.err = errors.New("x")
 	if p.unsupported() != "" {
 		t.Fatal("a failed run is no evidence")
+	}
+}
+
+// A long provisioning summary is capped and goes after the operator guidance,
+// so the status bound (api.MaxStatusDiagnosticLength) cuts the summary, never
+// the guidance.
+func TestExecFenceProvisionNoteLast(t *testing.T) {
+	long := &execFenceProvision{outcome: fenceProvisionOutcome{Outcome: fenceProvisionRefused, Reason: "pending-set", Detail: strings.Repeat("é", 2000)}}
+	if n := len([]rune(long.note())); n != execFenceProvisionNoteLimit || !strings.HasSuffix(long.note(), "...") || !strings.HasPrefix(long.note(), "fence-provision refused pending-set: ") {
+		t.Fatalf("note of %d runes: %q", n, long.note())
+	}
+	short := &execFenceProvision{outcome: fenceProvisionOutcome{Outcome: fenceProvisionCreated}}
+	if short.note() != short.String() {
+		t.Fatalf("short note %q", short.note())
+	}
+	for _, tc := range []struct {
+		name     string
+		absent   bool
+		want     execFenceFallback
+		guidance string
+	}{
+		{"orphaned", false, execFenceOrphaned, "until the node reboots or the fence is retired"},
+		{"unavailable", true, execFenceUnavailable, "with no restart protection"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probes := fakeExecFenceProbes(tc.absent, "")
+			probes.provision = long
+			m := newExecFenceManagerProbed(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
+				return nil, errors.New("refused")
+			}, probes)
+			if got, cause := m.Fallback(); got != tc.want || strings.Contains(cause, "fence-provision") {
+				t.Fatalf("Fallback() = %v %q", got, cause)
+			}
+			_, writer, _, err := wireExecFence(m, &fenceStatusCapture{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := &api.SandboxPolicyNodeStatus{Status: &api.NodeStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled"}}}}
+			if err := writer.WriteStatus(context.Background(), report); err != nil {
+				t.Fatal(err)
+			}
+			inner := writer.(execFenceStatusWriter).inner.(*fenceStatusCapture)
+			degraded, _ := condition(inner.last.Status, "Degraded")
+			messages := []string{degraded.Message}
+			if tc.want == execFenceOrphaned {
+				ready, _ := condition(inner.last.Status, "Ready")
+				messages = append(messages, ready.Message)
+			}
+			for _, msg := range messages {
+				if !strings.Contains(msg, tc.guidance) || !strings.HasSuffix(msg, "; "+long.note()) || len([]rune(msg)) > api.MaxStatusDiagnosticLength {
+					t.Fatalf("message (%d runes) %q", len([]rune(msg)), msg)
+				}
+			}
+		})
 	}
 }

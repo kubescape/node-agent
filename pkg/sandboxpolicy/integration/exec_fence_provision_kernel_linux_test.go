@@ -32,11 +32,11 @@ func TestFenceProvisionKernel(t *testing.T) {
 	if os.Geteuid() != 0 || bin == "" {
 		t.Skip("needs root and FENCE_PROVISION_BIN")
 	}
-	first := runExecFenceProvision(t.Context(), bin, []string{"-node", "kernel-test"}, execFenceProvisionTimeout)
+	first := runExecFenceProvision(t.Context(), bin, []string{"-node=kernel-test"}, execFenceProvisionTimeout)
 	if first.err != nil || (first.outcome.Outcome != fenceProvisionCreated && first.outcome.Outcome != fenceProvisionNoOp) || !first.outcome.Recorded {
 		t.Fatalf("first run: %s (%+v)", first.String(), first.outcome)
 	}
-	second := runExecFenceProvision(t.Context(), bin, []string{"-node", "kernel-test"}, execFenceProvisionTimeout)
+	second := runExecFenceProvision(t.Context(), bin, []string{"-node=kernel-test"}, execFenceProvisionTimeout)
 	if second.err != nil || second.outcome.Outcome != fenceProvisionNoOp || second.outcome.Birth != first.outcome.Birth {
 		t.Fatalf("second run: %s (%+v)", second.String(), second.outcome)
 	}
