@@ -475,9 +475,10 @@ const execCapacityDetail = "the node's exec binding limit is reached (slots boun
 
 // sharedPublishInput runs the publication checks that need no binding
 // session: a valid kernel program, and a plan the shared engine can bind
-// (exactly one policy, D3). Start runs them before Bind, so a plan that would
-// be refused at Activate never reserves one of the node's route slots: IG
-// keeps a removed, never-published binding's slot until node teardown.
+// (exactly one policy, D3, and no argv predicate, D1). Start runs them before
+// Bind, so a plan that would be refused at Activate never reserves one of the
+// node's route slots: IG keeps a removed, never-published binding's slot
+// until node teardown.
 func sharedPublishInput(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, program *fullpolicy.KernelProgram) (fullruntime.SharedBindingPolicy, fullpolicy.KernelHeader, error) {
 	if err := fullpolicy.ValidateKernelProgram(program); err != nil {
 		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
@@ -494,7 +495,39 @@ func sharedPublishInput(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, 
 	if err != nil {
 		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
 	}
+	if err := sharedAdmitArgv(source); err != nil { // D1: argv refused
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
 	return fullruntime.SharedBindingPolicy{Source: source, Container: binding.ContainerName}, header, nil
+}
+
+// sharedAdmitArgv refuses an argv predicate (Target.Argv Contains or Prefix)
+// in any rule or exception while the shared product evaluator cannot produce
+// the argv fact. It returns IG's own error, so the refusal and the Ready
+// reason are the same as IG's admission at Compile; it only moves the refusal
+// before Bind. StdinIsPipe alone is the stdin fact, not argv.
+func sharedAdmitArgv(p *fullpolicy.Policy) error {
+	support := fullruntime.SharedProductFactSupport()[fullruntime.SharedPredicateTargetArgv]
+	if support == fullruntime.SharedFactSupported {
+		return nil
+	}
+	usesArgv := func(t fullpolicy.Target) bool {
+		return t.Argv != nil && (len(t.Argv.Contains) != 0 || len(t.Argv.Prefix) != 0)
+	}
+	refuse := func(rule, exception int) error {
+		return &fullruntime.SharedPredicateUnsupportedError{Policy: p.ID, Rule: rule, Exception: exception, Kind: fullruntime.SharedPredicateTargetArgv, Support: support}
+	}
+	for i, r := range p.Rules {
+		if usesArgv(r.Target) {
+			return refuse(i, -1)
+		}
+		for j, ex := range r.Except {
+			if usesArgv(ex.Target) {
+				return refuse(i, j)
+			}
+		}
+	}
+	return nil
 }
 
 func errNilSession(err error) error {
