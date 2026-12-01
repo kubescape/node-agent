@@ -512,8 +512,8 @@ require (
 	zombiezen.com/go/sqlite v1.4.0 // indirect
 )
 
-// kubescape/inspektor-gadget main at the merge of #50 (exec restart fence).
-replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261201113408-6c9e64bb47b2
+// Temporary: the IG fork branch of kubescape/inspektor-gadget#47 (SUB-10297). Re-pinned to the kubescape merge commit after #47 merges.
+replace github.com/inspektor-gadget/inspektor-gadget => github.com/AlonLiwsky/inspektor-gadget v0.0.0-20261201152831-f63687b3a416
 
 // Carried over from the inspektor-gadget fork go.mod; keep in sync with it.
 replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3
