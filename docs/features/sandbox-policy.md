@@ -1401,9 +1401,11 @@ are in IG's restart fence README
 "Emergency removal (break-glass)"). The cross-repository links resolve once
 the respective changes merge. This applies to the designated fence build;
 the default build never attaches the fence. The designated build is the one
-built with Go 1.27 and the tags `fence_designated_agent,fence_retirement_helper`;
-the `fence-designated-build` CI job builds it and runs `pkg/sandboxpolicy`
-tests with those tags.
+built with Go 1.27 and the tags `fence_designated_agent,fence_retirement_helper`
+(`build/Dockerfile` with `FENCE_DESIGNATED=true`, which also ships IG's
+`fence-provision` command); the `fence-designated-build` CI job builds it,
+runs `pkg/sandboxpolicy` tests with those tags, and builds, smoke-runs and
+tests `fence-provision` at the IG version `go.mod` pins.
 
 **Known limitation:** after break-glass, or after an uninstall
 retirement, the node runs without exec restart protection until node-local

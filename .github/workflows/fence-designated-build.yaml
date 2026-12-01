@@ -1,8 +1,12 @@
 name: Exec Fence Designated Build
 
 # Builds and tests the designated build, the only one that carries the exec
-# restart fence (fence_designated_agent + fence_retirement_helper, Go 1.27).
-# The default build (no tags) is covered by the other workflows.
+# restart fence (fence_designated_agent + fence_retirement_helper, Go 1.27),
+# and IG's node-local fence provisioner that the designated image ships and
+# node-agent runs as a child process (cmd/fence-provision, tags
+# fence_retirement_helper + fence_retirement_provisioner, Go 1.27, from the
+# IG module version go.mod pins). The default build (no tags) is covered by
+# the other workflows.
 
 on:
   pull_request:
@@ -10,6 +14,7 @@ on:
       - "go.mod"
       - "go.sum"
       - "**.go"
+      - "build/Dockerfile"
       - ".github/workflows/fence-designated-build.yaml"
 
 permissions: read-all
@@ -21,6 +26,8 @@ jobs:
     timeout-minutes: 30
     env:
       FENCE_TAGS: fence_designated_agent,fence_retirement_helper
+      PROVISION_TAGS: fence_retirement_helper,fence_retirement_provisioner
+      PROVISION_PKG: github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence
     steps:
       - name: Checkout code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -41,3 +48,25 @@ jobs:
       # as well; it is not fence-specific.
       - name: Test
         run: go test -exec sudo -tags "$FENCE_TAGS" -count=1 -timeout 15m -skip '^TestServiceReportsUnexpectedExporterExit$' ./pkg/sandboxpolicy/...
+
+      # The provisioner is built from the IG module go.mod pins, exactly as
+      # build/Dockerfile (FENCE_DESIGNATED=true) builds it.
+      - name: Build fence-provision
+        run: go build -tags "$PROVISION_TAGS" -o "$RUNNER_TEMP/fence-provision" "$PROVISION_PKG/cmd/fence-provision"
+
+      # Unprivileged, it refuses before touching the host and still prints
+      # its outcome and exits 0: the wire format node-agent decodes.
+      - name: Smoke-run fence-provision
+        run: |
+          out=$("$RUNNER_TEMP/fence-provision" -node ci-node -namespace kubescape -release kubescape)
+          echo "$out"
+          echo "$out" | jq -e '.outcome == "refused" and .reason == "not-root" and .recorded == false'
+
+      # IG's provisioner, record and command tests at the pinned version
+      # (kernel tests skip without IG_RESTARTFENCE_KERNEL_TEST).
+      - name: Test IG fence provisioning
+        run: go test -tags "$PROVISION_TAGS" -count=1 -timeout 10m "$PROVISION_PKG/..."
+
+      # node-agent's decoding of the outcome against IG's own type.
+      - name: Test the provisioning contract
+        run: go test -tags "$FENCE_TAGS,fence_retirement_provisioner" -count=1 -run '^TestFenceProvisionOutcomeContract$' ./pkg/sandboxpolicy/integration/
