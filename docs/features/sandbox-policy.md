@@ -1188,6 +1188,13 @@ None of the following turns enforcement off:
   armed by its exit hook. Either way, every exec in a Strict pod of the
   committed census stays denied, with no time limit. On an uninstall,
   node-agent removes only the section sets (below), never the fence.
+  A container of a committed-census pod that starts or restarts while
+  node-agent is down is not a listed fence child, so it gets its pod's
+  fallback class, which is Strict when any child of the pod is Strict. It
+  cannot exec its entrypoint and crash-loops until node-agent is back and
+  hands it over: in a mixed pod this includes an Audit or Off container.
+  This is the intended fail-closed trade-off, and the one exception to
+  "Audit never blocks".
 - **Starting node-agent with `sandboxPolicy` disabled.** It removes
   `kubescape-sandbox` and its `sbx1_*` state map pins, but never the fence
   under `/sys/fs/bpf/kubescape/`.
