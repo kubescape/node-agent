@@ -450,6 +450,9 @@ func (e *SharedEngine) Start(ctx context.Context, id string, config FullStartCon
 	if id == "" || config.Program == nil || config.Acquire == nil || config.Binding.CgroupID == 0 || config.Binding.PID == 0 || config.Binding.ContainerName == "" {
 		return nil, fmt.Errorf("shared binding requires an instance ID, program, lease, cgroup, init PID and container name")
 	}
+	if _, _, err := sharedPublishInput(config.Binding, config.Plan, config.Program); err != nil {
+		return nil, err // refused before Bind: no route slot is reserved; the caller still owns its lease
+	}
 	node, err := e.ensureNode(ctx)
 	if err != nil {
 		return nil, err // Acquire never ran: the caller still owns its lease.
@@ -494,6 +497,63 @@ func (e *SharedEngine) Start(ctx context.Context, id string, config FullStartCon
 const execCapacityDetail = "the node's exec binding limit is reached (slots bound, being bound, or still reserved); " +
 	"the container runs without exec enforcement; each refresh retries the binding, which can bind once a slot is recycled; " +
 	"a refused adoption frees its slot once its route is released (under Strict, once its container's cgroup is empty)"
+
+// sharedPublishInput runs the publication checks that need no binding
+// session: a valid kernel program, and a plan the shared engine can bind
+// (exactly one policy, D3, and no argv predicate, D1). Start runs them before
+// Bind, so a plan that would be refused at Activate never reserves one of the
+// node's route slots: IG keeps a removed, never-published binding's slot
+// until node teardown.
+func sharedPublishInput(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, program *fullpolicy.KernelProgram) (fullruntime.SharedBindingPolicy, fullpolicy.KernelHeader, error) {
+	if err := fullpolicy.ValidateKernelProgram(program); err != nil {
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	header, err := fullpolicy.Decode[fullpolicy.KernelHeader](program.Entries[0])
+	if err != nil {
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	policies, err := fullPolicies(binding, plan)
+	if err != nil {
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	source, err := fullruntime.SharedSinglePolicy(policies) // D3: multi-policy refused
+	if err != nil {
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	if err := sharedAdmitArgv(source); err != nil { // D1: argv refused
+		return fullruntime.SharedBindingPolicy{}, fullpolicy.KernelHeader{}, err
+	}
+	return fullruntime.SharedBindingPolicy{Source: source, Container: binding.ContainerName}, header, nil
+}
+
+// sharedAdmitArgv refuses an argv predicate (Target.Argv Contains or Prefix)
+// in any rule or exception while the shared product evaluator cannot produce
+// the argv fact. It returns IG's own error, so the refusal and the Ready
+// reason are the same as IG's admission at Compile; it only moves the refusal
+// before Bind. StdinIsPipe alone is the stdin fact, not argv.
+func sharedAdmitArgv(p *fullpolicy.Policy) error {
+	support := fullruntime.SharedProductFactSupport()[fullruntime.SharedPredicateTargetArgv]
+	if support == fullruntime.SharedFactSupported {
+		return nil
+	}
+	usesArgv := func(t fullpolicy.Target) bool {
+		return t.Argv != nil && (len(t.Argv.Contains) != 0 || len(t.Argv.Prefix) != 0)
+	}
+	refuse := func(rule, exception int) error {
+		return &fullruntime.SharedPredicateUnsupportedError{Policy: p.ID, Rule: rule, Exception: exception, Kind: fullruntime.SharedPredicateTargetArgv, Support: support}
+	}
+	for i, r := range p.Rules {
+		if usesArgv(r.Target) {
+			return refuse(i, -1)
+		}
+		for j, ex := range r.Except {
+			if usesArgv(ex.Target) {
+				return refuse(i, j)
+			}
+		}
+	}
+	return nil
+}
 
 func errNilSession(err error) error {
 	if err != nil {
@@ -800,22 +860,10 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	if i.terminal != nil {
 		return fullruntime.PublicationResult{}, &sandboxpolicy.ExecBindingTerminalError{Err: i.terminal}
 	}
-	if err := fullpolicy.ValidateKernelProgram(program); err != nil {
-		return fullruntime.PublicationResult{}, err
-	}
-	header, err := fullpolicy.Decode[fullpolicy.KernelHeader](program.Entries[0])
+	input, header, err := sharedPublishInput(i.binding, plan, program)
 	if err != nil {
 		return fullruntime.PublicationResult{}, err
 	}
-	policies, err := fullPolicies(i.binding, plan)
-	if err != nil {
-		return fullruntime.PublicationResult{}, err
-	}
-	source, err := fullruntime.SharedSinglePolicy(policies) // D3: multi-policy refused
-	if err != nil {
-		return fullruntime.PublicationResult{}, err
-	}
-	input := fullruntime.SharedBindingPolicy{Source: source, Container: i.binding.ContainerName}
 	for attempt := 0; attempt < SharedPublishAttempts; attempt++ {
 		compiled, err := i.session.Compile(input)
 		if err != nil {
