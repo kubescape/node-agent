@@ -1226,8 +1226,11 @@ None of the following turns enforcement off:
 
 - **Stopping, deleting or crash-looping node-agent.** This includes
   `kubectl delete daemonset`, `kubectl delete namespace`, and a Helm
-  uninstall without the authorized pre-delete hook. The chart does not ship
-  that hook yet: `fenceRetirement.enabled` refuses to render. A graceful stop
+  uninstall without the authorized pre-delete hook. The chart ships that
+  hook behind `nodeAgent.sandboxPolicy.fenceRetirement.enabled`, which
+  renders only with `fenceBuild: true` (declaring that `nodeAgent.image` is
+  the designated fence build) and a digest-pinned image
+  (`nodeAgent.image.tag` of the form `<tag>@sha256:<digest>`). A graceful stop
   arms the exec fence before it withdraws routes. A crash leaves the fence
   armed by its exit hook. Either way, every exec in a Strict pod of the
   committed census stays denied, with no time limit. On an uninstall,
