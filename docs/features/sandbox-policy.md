@@ -594,6 +594,11 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   is held as above, for that pod only, and every exec policy that may select
   it reports Ready False; a held pod that no exec policy may select and that
   owns no binding is held silently. Every other pod's census commits.
+  A new pod whose census is held or refused (for example IG's
+  `fence_cgroups` map, 4096 pods, or its 128-child cap is full, so the
+  publication fails) stays unmarked: during the next node-agent outage its
+  exec is allowed. Its exec policies report `ProtectionUnconfirmed`, never
+  plain `NotReady`, also when no other section of its binding commits.
   What happens to a held pod's rows: the agent publishes no census for it
   (no new member, class, fallback or scope), never publishes a child Off,
   never deactivates its exec scope and hands nothing over. Two things still

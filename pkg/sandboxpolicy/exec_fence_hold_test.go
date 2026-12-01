@@ -372,3 +372,43 @@ func TestExecFencePolicyRemovalSealsBeforeOff(t *testing.T) {
 		t.Fatalf("removed %v withdrawals %d", probe.removed, backend.withdrawals)
 	}
 }
+
+// A new pod whose census was not committed (IG's fence_cgroups map or its
+// child cap is full, so PublishCensus fails and the pod stays unmarked; its
+// exec is allowed during the next node-agent outage) is reported
+// ProtectionUnconfirmed, never Ready: exec only and mixed, with a hold of
+// its pod and with a node-wide census refusal, with and without a failing
+// other section.
+func TestExecFenceUncommittedCensusOfNewPodIsUnconfirmed(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		objects     []runtime.Object
+		podHold     bool
+		failNetwork bool
+	}{
+		{"exec only, pod held", []runtime.Object{execPolicy("exec", api.ModeEnforce)}, true, false},
+		{"exec only, refused", []runtime.Object{execPolicy("exec", api.ModeEnforce)}, false, false},
+		{"audit exec only, pod held", []runtime.Object{execPolicy("exec", api.ModeAudit)}, true, false},
+		{"mixed, pod held", []runtime.Object{execPolicy("exec", api.ModeEnforce), networkOnlyPolicy("network")}, true, false},
+		{"mixed, pod held, network fails", []runtime.Object{execPolicy("exec", api.ModeEnforce), networkOnlyPolicy("network")}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, probe, execBackend, _, network, writer, _ := sectionFenceSetup(t, tc.objects...)
+			b := binding()
+			if tc.failNetwork {
+				network.failKeys = map[string]bool{bindingKey(b): true}
+			}
+			hold(probe, b, tc.podHold)
+			if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+				t.Fatal("uncommitted census not reported")
+			}
+			if _, live := execBackend.plans[bindingKey(b)]; live {
+				t.Fatalf("exec published outside a committed census: %+v", execBackend.plans)
+			}
+			r := writer.reports["exec"].Status.Conditions[0]
+			if r.Status != metav1.ConditionFalse || r.Reason != "ProtectionUnconfirmed" {
+				t.Fatalf("new pod with an uncommitted census reported %s/%s, want False/ProtectionUnconfirmed: %s", r.Status, r.Reason, r.Message)
+			}
+		})
+	}
+}

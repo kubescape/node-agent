@@ -1457,6 +1457,11 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 	var exec ExecSectionResult
 	var err error
 	var execRevision string
+	// A census that was not committed (node-wide or this pod's: a full
+	// fence_cgroups map or child cap, a held container) leaves a new pod
+	// unmarked, so its exec is allowed during the next outage: a held exec
+	// section is then unconfirmed, never just not ready.
+	censusHeld := census != nil
 	if census == nil && c.options.ExecFence != nil {
 		execRevision = c.execPlan(plan).Revision
 	}
@@ -1503,6 +1508,9 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 			return &protectionError{errors.Join(census, errProtectionUnconfirmed)}
 		}
 		result, exec, err = sections.ReplaceExec(ctx, binding, plan, census)
+		if exec.Held && censusHeld {
+			result.ProtectionUnconfirmed = true
+		}
 		if exec.Held {
 			// A held exec route that still attests keeps its handover:
 			// refencing it would deny every exec of a healthy Strict child.

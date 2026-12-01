@@ -52,6 +52,9 @@ type holdKernel struct {
 	rows [][]rf.PodMember
 	// readState: ReadPod returns the embedded fake's row.
 	readState bool
+	// publishErr: PublishCensus of the pod with this UID hash fails (a full
+	// fence_cgroups map or child cap).
+	publishErr map[uint64]error
 }
 
 func (k *holdKernel) ReadPod(id uint64) (rf.PodState, bool, error) {
@@ -63,6 +66,9 @@ func (k *holdKernel) ReadPod(id uint64) (rf.PodState, bool, error) {
 func (k *holdKernel) PublishCensus(pod *os.File, uid, revision uint64, mode rf.Mode, members []rf.PodMember) (rf.PodRef, error) {
 	k.closedAtPublish = append(k.closedAtPublish, k.v.closed)
 	k.uids, k.rows = append(k.uids, uid), append(k.rows, members)
+	if err := k.publishErr[uid]; err != nil {
+		return rf.PodRef{}, err
+	}
 	return k.runtimeFenceFake.PublishCensus(pod, uid, revision, mode, members)
 }
 
@@ -315,5 +321,33 @@ func TestExecFenceWithdrawalNeedsOffClassification(t *testing.T) {
 	}
 	if len(f.sealed) != 0 {
 		t.Fatalf("sealed %v", f.sealed)
+	}
+}
+
+// A pod whose census publication fails (IG's fence_cgroups map or its child
+// cap is full) is held on its own, with the cause, so the controller reports
+// it unconfirmed; it gets no classification (no handover). The other pod
+// commits.
+func TestExecFencePrepareHoldsPodWhoseCensusPublicationFails(t *testing.T) {
+	m, k, v := holdTestManager()
+	full := errors.New("fence_cgroups: no space left on device")
+	k.publishErr = map[uint64]error{fenceHash(exitingPodUID): full}
+	normal := kubeletBinding(normalPodUID, normalPodUID, "app", 11)
+	unmarked := kubeletBinding(exitingPodUID, exitingPodUID, "new", 41)
+	held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{strictCandidate(unmarked), strictCandidate(normal)})
+	if err != nil {
+		t.Fatalf("one pod's failed publication refused the node's census: %v", err)
+	}
+	if len(held) != 1 || !errors.Is(held[unmarked.PodUID], full) {
+		t.Fatalf("held %v, want only the pod whose publication failed, with the cause", held)
+	}
+	if err := m.BeforeReplace(t.Context(), unmarked, "r"); err == nil {
+		t.Fatal("a pod without a committed census may publish exec")
+	}
+	if err := m.BeforeReplace(t.Context(), normal, "r"); err != nil {
+		t.Fatalf("normal pod held: %v", err)
+	}
+	if v.closed != v.acquired {
+		t.Fatalf("leases closed %d of %d", v.closed, v.acquired)
 	}
 }
