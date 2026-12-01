@@ -1198,7 +1198,10 @@ are in IG's restart fence README
 ([`gadgets/enforce_exec/restartfence/README.md`](https://github.com/kubescape/inspektor-gadget/blob/main/gadgets/enforce_exec/restartfence/README.md),
 "Emergency removal (break-glass)"). The cross-repository links resolve once
 the respective changes merge. This applies to the designated fence build;
-the default build never attaches the fence.
+the default build never attaches the fence. The designated build is the one
+built with Go 1.27 and the tags `fence_designated_agent,fence_retirement_helper`;
+the `fence-designated-build` CI job builds it and runs `pkg/sandboxpolicy`
+tests with those tags.
 
 **Known limitation (F3):** after break-glass, or after an uninstall
 retirement, the node runs without exec enforcement until a new fence graph is
