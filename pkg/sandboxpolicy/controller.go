@@ -136,6 +136,10 @@ type Controller struct {
 	// retiring binding, no binding over the policy limit). Restart survival
 	// settles only then (PlansComplete).
 	plansComplete atomic.Bool
+	// fileWriteActivity maps the container ID of each binding selected by a
+	// valid, not-off policy with FileWriteActivityAnnotation "true" to that
+	// binding; set after each reconcile (see FileWriteActivityBinding).
+	fileWriteActivity atomic.Pointer[map[string]Binding]
 }
 
 var _ watcher.Adaptor = (*Controller)(nil)
@@ -1080,6 +1084,7 @@ func fenceCandidate(binding Binding, plan preparedExecBinding, execPlan Plan, po
 }
 
 func (c *Controller) reconcile(ctx context.Context) error {
+	defer c.publishFileWriteActivity()
 	c.plansComplete.Store(false)
 	if c.configError != nil {
 		return c.reportConfigFailure(ctx)
@@ -2113,4 +2118,48 @@ func (c *Controller) withdrawDisabled(ctx context.Context) error {
 		failures = append(failures, c.replace(ctx, old.binding, retained, nil))
 	}
 	return errors.Join(failures...)
+}
+
+// publishFileWriteActivity recomputes the containers whose file writes are
+// counted, from the stored policies and bindings. Call with c.mu held.
+func (c *Controller) publishFileWriteActivity() {
+	var policies []desiredPolicy
+	for _, obj := range c.objects {
+		if obj.GetKind() != "SandboxPolicy" && obj.GetKind() != "ClusterSandboxPolicy" {
+			continue
+		}
+		if obj.GetAnnotations()[FileWriteActivityAnnotation] != "true" {
+			continue
+		}
+		if p := parsePolicy(obj); p.err == nil && p.spec.Mode != api.ModeOff {
+			policies = append(policies, p)
+		}
+	}
+	selected := make(map[string]Binding)
+	if len(policies) > 0 {
+		for _, b := range c.bindings {
+			for _, p := range policies {
+				if p.matches(b) {
+					// Pod labels stay: the exporter's enrollment gate reads them
+					// after the hour, when the pod may be gone.
+					b.NamespaceLabels = nil
+					selected[b.ContainerID] = b
+					break
+				}
+			}
+		}
+	}
+	c.fileWriteActivity.Store(&selected)
+}
+
+// FileWriteActivityBinding returns the binding of a container whose file
+// writes are counted (a policy with FileWriteActivityAnnotation "true"
+// selects it). Nonblocking.
+func (c *Controller) FileWriteActivityBinding(containerID string) (Binding, bool) {
+	m := c.fileWriteActivity.Load()
+	if m == nil {
+		return Binding{}, false
+	}
+	b, ok := (*m)[containerID]
+	return b, ok
 }

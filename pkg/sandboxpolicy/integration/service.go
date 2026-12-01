@@ -85,6 +85,9 @@ type ServiceOptions struct {
 	// Gateway configures the gateway redirect of the http section (off by
 	// default).
 	Gateway GatewayOptions
+	// FileWriteActivity bounds the file-write activity counts (zero: the
+	// defaults). A policy annotation switches counting on per workload.
+	FileWriteActivity sandboxpolicy.FileWriteActivityLimits
 }
 
 // slotSections reports whether a section with node-wide slots is enabled.
@@ -157,6 +160,9 @@ type Service struct {
 	// sectionExporter queues the privilege, network and file verdicts apart
 	// from exec's, so section denies never fill exec's queue.
 	sectionExporter *sandboxpolicy.SectionExporter
+	// fileWrites counts the write opens of containers selected by a policy
+	// with the file-write activity annotation.
+	fileWrites *sandboxpolicy.FileWriteActivity
 	// summaryErrors: the last verdict summary drain error of each section
 	// (logged once while it repeats).
 	summaryErrors sync.Map
@@ -423,7 +429,42 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
 	}
 	s.Controller.SetClusterCIDRsReader(s.readClusterCIDRs)
+	s.fileWrites, err = newServiceFileWrites(options, s.Controller.FileWriteActivityBinding)
+	if err != nil {
+		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
+	}
 	return s, nil
+}
+
+// newServiceFileWrites builds the file-write activity counter and registers
+// it for open events. It counts only containers that selected returns (a
+// policy with the annotation selects them). A bad cap never stops
+// enforcement: it is reported on OnWarning, and the defaults are used.
+func newServiceFileWrites(options ServiceOptions, selected func(string) (sandboxpolicy.Binding, bool)) (*sandboxpolicy.FileWriteActivity, error) {
+	limits := options.FileWriteActivity
+	if limits == (sandboxpolicy.FileWriteActivityLimits{}) {
+		limits = sandboxpolicy.DefaultFileWriteActivityLimits()
+	}
+	if err := limits.Validate(); err != nil {
+		if options.OnWarning != nil {
+			options.OnWarning(fmt.Errorf("%w; using the defaults", err))
+		}
+		limits = sandboxpolicy.DefaultFileWriteActivityLimits()
+	}
+	fileWrites, err := sandboxpolicy.NewFileWriteActivity(limits, selected, options.Receivers)
+	if err != nil {
+		return nil, err
+	}
+	fileWrites.Register()
+	return fileWrites, nil
+}
+
+// FileWriteActivityStats are the totals of the file-write activity counter.
+func (s *Service) FileWriteActivityStats() sandboxpolicy.FileWriteActivityStats {
+	if s.fileWrites == nil {
+		return sandboxpolicy.FileWriteActivityStats{}
+	}
+	return s.fileWrites.Stats()
 }
 
 // serviceExecFence is NewService's build-dependent exec fence wiring. The
@@ -631,6 +672,10 @@ func (s *Service) Start(ctx context.Context) error {
 			s.report(fmt.Errorf("sandbox section verdict exporter: %w", err))
 		}
 	}()
+	// It delivers each closed hour, and the open hours when the exporters stop.
+	if s.fileWrites != nil {
+		go s.fileWrites.Run(exporterCtx)
+	}
 	// Close's Stop must find the exporter started, or it drops the queue
 	// instead of draining it.
 	select {
@@ -1446,6 +1491,17 @@ func (s *Service) Close(ctx context.Context) error {
 		s.mu.Unlock()
 		if stopExporter != nil {
 			stopExporter()
+		}
+		// The counter delivers its open hours when the exporters stop. It
+		// runs only after Start; without Start there is nothing to wait for.
+		if s.fileWrites != nil && stopExporter != nil {
+			wait := time.NewTimer(5 * time.Second)
+			select {
+			case <-s.fileWrites.Done():
+			case <-ctx.Done():
+			case <-wait.C:
+			}
+			wait.Stop()
 		}
 		s.exporterDone = true
 	}
