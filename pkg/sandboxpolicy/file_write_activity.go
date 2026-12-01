@@ -67,7 +67,8 @@ func DefaultFileWriteActivityLimits() FileWriteActivityLimits {
 // Validate refuses limits that are not positive or over their maximum. A row
 // costs up to about 900 bytes (a 512-byte path, and, when each row is in its
 // own directory, the directory entry and its files map), and two hours are
-// live at a time (the open hour and the closed one in its grace minute). So
+// live at a time (the open hour and the closed one in its grace minute), as
+// long as each receiver returns quickly (see FileWriteActivityReceiver). So
 // the worst case is rows × containers × 2 × 900 B: about 90 MB at the defaults
 // (200 × 250) and about 1.8 GB at the maximums (2000 × 500). A delivery adds
 // the row slice it builds for a short time.
@@ -108,7 +109,10 @@ type FileWriteActivityRow struct {
 
 // FileWriteActivityReceiver is a file verdict receiver that also takes the
 // hourly file-write activity rows. Receivers without it get none. It is
-// called from the counter's goroutine and must not block.
+// called from the counter's goroutine and must not block: hand the rows off
+// (for example to a buffered channel) and return. A blocked receiver stops
+// the 30-second flush, so the closed hours are not freed and the two-live-hour
+// memory bound in Validate no longer holds.
 type FileWriteActivityReceiver interface {
 	ReportFileWriteActivity([]FileWriteActivityRow)
 }

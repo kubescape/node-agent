@@ -54,7 +54,7 @@ Each hour (UTC, by event time) and each container gets rows of (operation, path,
 
 The caps are in [CONFIGURATION.md](../CONFIGURATION.md#sandbox-policy-file-write-activity).
 A row holds at most a 512-byte path. With its directory entry it costs up to about 900 bytes.
-Two hours are live at a time. Worst case: rows × containers × 2 × ~900 bytes, which is about
+Two hours are live at a time, as long as each receiver returns quickly (see Delivery). Worst case: rows × containers × 2 × ~900 bytes, which is about
 90 MB at the defaults (200 × 250) and about 1.8 GB at the maximums (2000 × 500). A delivery
 adds its row slice for a short time. Typical (short paths, a few annotated
 containers): under 1 MB.
@@ -68,7 +68,10 @@ uses the defaults for all three caps, not only for the bad one; it never stops e
 
 About one minute after an hour closes, node-agent calls `ReportFileWriteActivity(rows)` on each
 receiver registered under the file authorization event type that implements
-`sandboxpolicy.FileWriteActivityReceiver`. Receivers without it get nothing. At shutdown the open
+`sandboxpolicy.FileWriteActivityReceiver`. Receivers without it get nothing. A receiver must not
+block: it is called from the counter's goroutine, so a blocked receiver stops the 30-second flush,
+the closed hours stay in memory, and the two-live-hour bound above no longer holds. Hand the rows
+off (for example to a buffered channel) and return. At shutdown the open
 hours are delivered as partial rows (node-agent waits up to 5 seconds for it); the receiver sums
 counts of the same key.
 
