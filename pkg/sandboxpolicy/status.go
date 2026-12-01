@@ -207,7 +207,14 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		}
 		var pending *BindingPendingError
 		if errors.As(failure, &pending) {
-			pendingMessage := fmt.Sprintf("%d live container(s) selected by policies on this node are not yet bound", pending.Containers)
+			var parts []string
+			if pending.Containers > 0 {
+				parts = append(parts, fmt.Sprintf("%d live container(s) selected by policies on this node are not yet bound", pending.Containers))
+			}
+			if pending.Kept > 0 {
+				parts = append(parts, fmt.Sprintf("%d live container(s) on this node claimed by no pod keep their existing binding (not newly bound)", pending.Kept))
+			}
+			pendingMessage := strings.Join(parts, "; ")
 			if _, joined := failure.(interface{ Unwrap() []error }); joined {
 				// Another failure also applies: keep its reason, add the count.
 				message += "; " + pendingMessage
@@ -252,6 +259,21 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			reason, message, stale = r, m+"; bindings are unprotected", true
 		}
 		status.Error, status.Truncated = boundedText(stableErrorText(failure), api.MaxStatusErrorLength)
+		// Strict to Audit refused: say, over every binding of the policy,
+		// whether the Strict route still enforces or, owned by no one, the
+		// fence denies every exec. It is added last, after every cause that
+		// replaces the message (pending, cleanup, unavailable, unconfirmed,
+		// witness, a refused section, the kernel runtime check), so both
+		// stay visible. The diagnostic bound cuts from the end: the other
+		// cause is shortened, never the refusal.
+		if owned, unowned, unknown := countKeepsStrict(failure); owned+unowned+unknown > 0 {
+			refusal := keepsStrictMessage(owned, unowned, unknown)
+			head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(refusal)-2))
+			if message = refusal; head != "" {
+				message = head + "; " + refusal
+			}
+			status.Truncated = status.Truncated || cut
+		}
 	} else if r, m := notReady(network, file, p.identityStatus.NotReady); r != "" {
 		// The policy enforces, with degraded defaults (see Degraded).
 		ready, reason, message = metav1.ConditionFalse, r, m

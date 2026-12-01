@@ -89,8 +89,9 @@ type BindingRefusedError struct {
 // ErrSharedBindingCapacity: 2 per node in the product objects; slots bound,
 // being bound, or still reserved). The container runs without exec
 // enforcement; the binding is retried at each refresh and can bind once a
-// slot is recycled. A slot kept by a refused adoption stays reserved until
-// node-agent restarts (kubescape/inspektor-gadget#44).
+// slot is recycled. A refused adoption frees its slot once its route is
+// released (kubescape/inspektor-gadget#49): at once under Audit, and under
+// Strict once the refused container's cgroup is empty.
 const ExecBindingCapacityExhausted = "ExecBindingCapacityExhausted"
 
 func (e *BindingRefusedError) Error() string {

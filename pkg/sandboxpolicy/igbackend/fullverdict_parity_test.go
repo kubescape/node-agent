@@ -1,0 +1,121 @@
+package igbackend
+
+import (
+	"fmt"
+	"math/rand"
+	"testing"
+
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+)
+
+// TestFullVerdictMatchesIGEvaluator checks the decoder against IG's Go
+// reference evaluator (which the kernel evaluator matches by IG's Go/C parity
+// tests): for random plans of 1-4 policies with random modes, defaults and up
+// to two rules over three paths, every IG decision {deny, mode, matched rules}
+// is accepted with the same verdict and mode, and the flipped mode is refused.
+// The seed is fixed, so the case set is deterministic.
+func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	paths := []string{"/bin/sh", "/bin/tool", "/app/run"}
+	modes := []api.PolicyMode{api.ModeAudit, api.ModeEnforce}
+	defaults := []api.Action{"", api.ActionAllow, api.ActionDeny}
+	ruleModes := []api.RuleMode{"", api.RuleAudit, api.RuleEnforce}
+	actions := []api.Action{api.ActionAllow, api.ActionDeny}
+	yes := true
+	checked, foreignDefaults := 0, 0
+	for iter := 0; iter < 2000; iter++ {
+		var policies []sandboxpolicy.CompiledPolicy
+		for i, n := 0, 1+rng.Intn(4); i < n; i++ {
+			var rules []api.ExecRule
+			for j := rng.Intn(3); j > 0; j-- {
+				rules = append(rules, rule5Rule(fmt.Sprintf("r%d", j), actions[rng.Intn(2)], ruleModes[rng.Intn(3)], paths[rng.Intn(3)]))
+			}
+			var origin *string
+			if rng.Intn(2) == 0 {
+				origin = testOrigin(fmt.Sprintf("o%d", i))
+			}
+			policies = append(policies, rule5Policy(fmt.Sprintf("uid-%d", i), modes[rng.Intn(2)], defaults[rng.Intn(3)], origin, rules...))
+		}
+		plan := sandboxpolicy.Plan{Revision: "combined", Policies: policies}
+		b := sandboxpolicy.Binding{CgroupID: 19, ContainerName: "app"}
+		k, err := CompileFull(b, plan, 7, nil)
+		if err != nil {
+			continue
+		}
+		d, err := NewFullVerdictDecoder(b, plan, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fp, err := fullPolicies(b, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prog, err := fullpolicy.Compile(fp)
+		if err != nil {
+			continue
+		}
+		for _, path := range paths {
+			dec, err := prog.Evaluate(fullpolicy.Facts{TargetPath: path, TargetFromImage: &yes, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var bits [4]uint64
+			ruleMatched, enforcedDefault := false, false
+			for _, m := range dec.Matches {
+				if m.Rule == "" {
+					// An applied default, not a rule bit. Under rule 5 an
+					// enforced foreign default decides the outcome.
+					enforcedDefault = enforcedDefault || (m.Action == fullpolicy.Deny && m.Mode == fullpolicy.Enforce)
+					continue
+				}
+				ruleMatched = true
+				for i, r := range d.rules {
+					if string(r.Policy.UID) == m.PolicyID && r.Name == m.Rule {
+						bits[i/64] |= 1 << uint(i%64)
+					}
+				}
+			}
+			deny, mode := uint32(0), uint32(1)
+			if dec.Action == fullpolicy.Deny {
+				deny = 1
+			}
+			if dec.Mode == fullpolicy.Enforce {
+				mode = 2
+			}
+			raw := RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Deny: deny, Mode: mode, Path: path, PathResult: int32(len(path) + 1)}, MatchedRules: bits}
+			v, err := d.Decode(raw)
+			if err != nil {
+				t.Fatalf("iter %d path %s: IG decision deny=%d mode=%d refused: %v; plan %+v; matches %+v", iter, path, deny, mode, err, policies, dec.Matches)
+			}
+			if (v.Verdict == api.ActionDeny) != (deny == 1) || (v.Mode == api.RuleEnforce) != (mode == 2) {
+				t.Fatalf("iter %d path %s: verdict %+v, IG deny=%d mode=%d", iter, path, v, deny, mode)
+			}
+			// The reason follows the reference's applied defaults exactly: no rule
+			// matched, or an enforced foreign default applied (rule 5), is
+			// section_default. An audit-only foreign default stays attributed to
+			// the matching rule (documented, telemetry only).
+			wantReason := "matching_rule"
+			if !ruleMatched || (enforcedDefault && mode == 2) {
+				wantReason = "section_default"
+			}
+			if v.Reason != wantReason {
+				t.Fatalf("iter %d path %s: reason %q, want %q; plan %+v; matches %+v", iter, path, v.Reason, wantReason, policies, dec.Matches)
+			}
+			raw.Mode = 3 - mode
+			if _, err := d.Decode(raw); err == nil {
+				t.Fatalf("iter %d path %s: flipped mode %d accepted", iter, path, raw.Mode)
+			}
+			if v.Reason == "section_default" && len(v.Matches) > 0 {
+				foreignDefaults++
+			}
+			checked++
+		}
+	}
+	// The generator must reach rule 5 (an enforced foreign default under audit denies).
+	if checked == 0 || foreignDefaults == 0 {
+		t.Fatalf("checked %d decisions, %d rule 5 attributions: the generator does not cover rule 5", checked, foreignDefaults)
+	}
+	t.Logf("checked %d decisions, %d rule 5 attributions", checked, foreignDefaults)
+}

@@ -554,7 +554,9 @@ func validateEvidencePodIdentity(e containerdImageEvidence, process *linuxLease)
 	if process.identity.Namespace != "" && e.PodNamespace != process.identity.Namespace {
 		return fmt.Errorf("runtime pod namespace does not match binding")
 	}
-	if process.identity.PodUID != "" && e.PodUID != string(process.identity.PodUID) {
+	// The CRI sandbox carries the kubelet's pod UID: for a mirror pod, the
+	// binding's KubeletPodUID, never its API UID.
+	if uid := process.identity.RuntimePodUID(); uid != "" && e.PodUID != string(uid) {
 		return fmt.Errorf("runtime pod UID does not match binding")
 	}
 	return nil
