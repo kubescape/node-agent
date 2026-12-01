@@ -9,38 +9,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The annotation selects the policy's containers; an annotation-only edit
-// (same generation, same spec) switches counting on and off.
+// The annotation selects the policy's containers, without changing
+// enforcement; each reconcile reads it again. (In node-agent the integration
+// Service is the watcher adaptor: an annotation edit refreshes it, see
+// TestServiceFileWriteActivityWiring.)
 func TestControllerFileWriteActivitySelection(t *testing.T) {
 	ctx := context.Background()
+	plain := policy("policy", "ns")
+	c0, b0, _, _ := setup(t, plain)
+	require.NoError(t, c0.SetBindings(ctx, []Binding{binding()}))
+	require.NoError(t, c0.InitialSync(ctx))
+	_, ok := c0.FileWriteActivityBinding("container")
+	assert.False(t, ok, "off by default")
+
 	p := policy("policy", "ns")
+	p.Annotations = map[string]string{FileWriteActivityAnnotation: "true"}
 	c, b, _, _ := setup(t, p)
 	require.NoError(t, c.SetBindings(ctx, []Binding{binding()}))
 	require.NoError(t, c.InitialSync(ctx))
-	_, ok := c.FileWriteActivityBinding("container")
-	assert.False(t, ok, "off by default")
-
-	replacements := b.replacements
-	p.ResourceVersion = "2"
-	p.Annotations = map[string]string{FileWriteActivityAnnotation: "true"}
-	c.ModifyHandler(ctx, p)
 	got, ok := c.FileWriteActivityBinding("container")
-	require.True(t, ok, "an annotation edit keeps the generation and must still be applied")
+	require.True(t, ok)
 	assert.Equal(t, "pod", got.PodName)
 	assert.Equal(t, map[string]string{"app": "test"}, got.PodLabels, "kept for the exporter's enrollment gate")
 	assert.Nil(t, got.NamespaceLabels)
-	assert.Equal(t, replacements, b.replacements, "the annotation changes no enforcement")
+	assert.Equal(t, b0.replacements, b.replacements, "the annotation changes no enforcement")
 	_, ok = c.FileWriteActivityBinding("other")
 	assert.False(t, ok)
 
-	// Another annotation is not a reason to reconcile, and keeps the state.
-	p.ResourceVersion = "3"
-	p.Annotations["unrelated"] = "x"
-	c.ModifyHandler(ctx, p)
-	_, ok = c.FileWriteActivityBinding("container")
-	assert.True(t, ok)
-
-	p.ResourceVersion = "4"
+	// A new generation with another value is reconciled and reads it again.
+	p.ResourceVersion = "2"
+	p.Generation = 2
 	p.Annotations[FileWriteActivityAnnotation] = "false"
 	c.ModifyHandler(ctx, p)
 	_, ok = c.FileWriteActivityBinding("container")

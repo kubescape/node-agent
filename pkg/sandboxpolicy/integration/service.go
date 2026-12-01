@@ -429,24 +429,34 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
 	}
 	s.Controller.SetClusterCIDRsReader(s.readClusterCIDRs)
+	s.fileWrites, err = newServiceFileWrites(options, s.Controller.FileWriteActivityBinding)
+	if err != nil {
+		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
+	}
+	return s, nil
+}
+
+// newServiceFileWrites builds the file-write activity counter and registers
+// it for open events. It counts only containers that selected returns (a
+// policy with the annotation selects them). A bad cap never stops
+// enforcement: it is reported on OnWarning, and the defaults are used.
+func newServiceFileWrites(options ServiceOptions, selected func(string) (sandboxpolicy.Binding, bool)) (*sandboxpolicy.FileWriteActivity, error) {
 	limits := options.FileWriteActivity
 	if limits == (sandboxpolicy.FileWriteActivityLimits{}) {
 		limits = sandboxpolicy.DefaultFileWriteActivityLimits()
 	}
-	// A bad cap never stops enforcement: warn and keep the defaults.
 	if err := limits.Validate(); err != nil {
 		if options.OnWarning != nil {
 			options.OnWarning(fmt.Errorf("%w; using the defaults", err))
 		}
 		limits = sandboxpolicy.DefaultFileWriteActivityLimits()
 	}
-	s.fileWrites, err = sandboxpolicy.NewFileWriteActivity(limits, s.Controller.FileWriteActivityBinding, options.Receivers)
+	fileWrites, err := sandboxpolicy.NewFileWriteActivity(limits, selected, options.Receivers)
 	if err != nil {
-		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
+		return nil, err
 	}
-	// Counts only containers a policy with the annotation selects.
-	s.fileWrites.Register()
-	return s, nil
+	fileWrites.Register()
+	return fileWrites, nil
 }
 
 // FileWriteActivityStats are the totals of the file-write activity counter.
@@ -1482,12 +1492,16 @@ func (s *Service) Close(ctx context.Context) error {
 		if stopExporter != nil {
 			stopExporter()
 		}
-		// The counter delivers its open hours when the exporters stop.
-		if s.fileWrites != nil {
+		// The counter delivers its open hours when the exporters stop. It
+		// runs only after Start; without Start there is nothing to wait for.
+		if s.fileWrites != nil && stopExporter != nil {
+			wait := time.NewTimer(5 * time.Second)
 			select {
 			case <-s.fileWrites.Done():
-			case <-time.After(5 * time.Second):
+			case <-ctx.Done():
+			case <-wait.C:
 			}
+			wait.Stop()
 		}
 		s.exporterDone = true
 	}

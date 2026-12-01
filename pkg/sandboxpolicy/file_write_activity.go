@@ -64,13 +64,18 @@ func DefaultFileWriteActivityLimits() FileWriteActivityLimits {
 	return FileWriteActivityLimits{MaxPathsPerContainer: FileWriteActivityMaxPathsDefault, MaxFilesPerDirectory: FileWriteActivityMaxFilesDirDefault, MaxContainers: FileWriteActivityMaxContainersDefault}
 }
 
-// Validate refuses limits that are not positive or that could hold more
-// than about 1 GiB (2000 rows × 512-byte paths × 1000 containers × 2 hours).
+// Validate refuses limits that are not positive or over their maximum. A row
+// costs up to about 900 bytes (a 512-byte path, and, when each row is in its
+// own directory, the directory entry and its files map), and two hours are
+// live at a time (the open hour and the closed one in its grace minute). So
+// the worst case is rows × containers × 2 × 900 B: about 90 MB at the defaults
+// (200 × 250) and about 1.8 GB at the maximums (2000 × 500). A delivery adds
+// the row slice it builds for a short time.
 func (l FileWriteActivityLimits) Validate() error {
 	for name, v := range map[string]struct{ value, max int }{
 		"maxPathsPerContainerHour": {l.MaxPathsPerContainer, 2000},
 		"maxFilesPerDirectory":     {l.MaxFilesPerDirectory, 1000},
-		"maxContainersPerHour":     {l.MaxContainers, 1000},
+		"maxContainersPerHour":     {l.MaxContainers, 500},
 	} {
 		if v.value < 1 || v.value > v.max {
 			return fmt.Errorf("file write activity %s must be between 1 and %d, got %d", name, v.max, v.value)

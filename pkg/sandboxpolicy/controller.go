@@ -212,10 +212,7 @@ func (c *Controller) change(ctx context.Context, obj runtime.Object, deleted boo
 		if previous != nil && previous.GetUID() == u.GetUID() && previous.GetGeneration() > u.GetGeneration() {
 			return
 		}
-		// An annotation edit keeps the generation: compare the one annotation
-		// the controller reads, so switching file-write activity takes effect.
-		if previous != nil && previous.GetUID() == u.GetUID() && previous.GetGeneration() == u.GetGeneration() && digest(previous.Object["spec"]) == digest(u.Object["spec"]) &&
-			previous.GetAnnotations()[FileWriteActivityAnnotation] == u.GetAnnotations()[FileWriteActivityAnnotation] {
+		if previous != nil && previous.GetUID() == u.GetUID() && previous.GetGeneration() == u.GetGeneration() && digest(previous.Object["spec"]) == digest(u.Object["spec"]) {
 			return
 		}
 		c.objects[key] = u.DeepCopy()

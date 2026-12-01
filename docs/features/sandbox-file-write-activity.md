@@ -18,8 +18,10 @@ metadata:
 - Only the value `"true"` switches it on. A policy with `mode: off`, or a policy that does not
   decode or validate, counts nothing. A policy that decodes but that reconcile later refuses
   (for example a missing class) still counts.
-- The annotation changes no enforcement. An edit of only this annotation (same generation, same
-  spec) is applied; other annotation edits are ignored as before.
+- The annotation changes no enforcement.
+- A container that node-agent's ignore settings skip (a namespace in `excludeNamespaces` or not
+  in a set `includeNamespaces`, `excludeLabels`, or node-agent's own pods) has no open events, so it is never counted, even when an annotated
+  policy selects it.
 
 ## What is counted
 
@@ -47,16 +49,20 @@ Each hour (UTC, by event time) and each container gets rows of (operation, path,
   fold.
 - At `maxPathsPerContainerHour` (200) rows, a new path goes to one overflow row
   (operation and path `*`, `Overflow` true).
-- At `maxContainersPerHour` (250) containers, the writes of a new container are not counted.
+- At `maxContainersPerHour` (250, at most 500) containers, the writes of a new container are not
+  counted.
 
 The caps are in [CONFIGURATION.md](../CONFIGURATION.md#sandbox-policy-file-write-activity).
-A row holds at most a 512-byte path. Worst case at the defaults: 200 rows × ~600 bytes × 250
-containers × 2 live hours ≈ 60 MB. Typical (short paths, a few annotated containers): under 1 MB.
+A row holds at most a 512-byte path. With its directory entry it costs up to about 900 bytes.
+Two hours are live at a time. Worst case: rows × containers × 2 × ~900 bytes, which is about
+90 MB at the defaults (200 × 250) and about 1.8 GB at the maximums (2000 × 500). A delivery
+adds its row slice for a short time. Typical (short paths, a few annotated
+containers): under 1 MB.
 
 Every delivery logs one `sandbox file write activity` line with the totals: rows, counted,
 overflow, containerCapDrops (writes of containers over the cap), late (writes of an hour already
 delivered) and receiverErrors. A cap value out of range is logged as a warning, and node-agent
-uses the defaults; it never stops enforcement.
+uses the defaults for all three caps, not only for the bad one; it never stops enforcement.
 
 ## Delivery
 
