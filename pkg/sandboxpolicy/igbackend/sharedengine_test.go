@@ -795,17 +795,21 @@ func TestApplySharedNodeHealthNotStartedKeepsRefusal(t *testing.T) {
 	refused := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: ExecPolicyTooLarge, Message: "exec binding refused: exec policy p needs 257 cells; largest shared policy object holds 256"}
 	for _, tc := range []struct {
 		name       string
+		health     SharedNodeHealth
 		existing   []metav1.Condition
 		reason     string
 		inMessages []string
 	}{
-		{"refused before start", []metav1.Condition{refused}, ExecPolicyTooLarge, []string{"257 cells", "shared node not started"}},
-		{"no controller reason", nil, "SharedNodeNotStarted", []string{"shared node not started"}},
-		{"controller ready", []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Enforcing"}}, "SharedNodeNotStarted", []string{"shared node not started"}},
+		{"refused before start", SharedNodeHealth{}, []metav1.Condition{refused}, ExecPolicyTooLarge, []string{"257 cells", "shared node not started"}},
+		{"no controller reason", SharedNodeHealth{}, nil, "SharedNodeNotStarted", []string{"shared node not started"}},
+		{"controller ready", SharedNodeHealth{}, []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Enforcing"}}, "SharedNodeNotStarted", []string{"shared node not started"}},
+		{"controller unknown", SharedNodeHealth{}, []metav1.Condition{{Type: "Ready", Status: metav1.ConditionUnknown, Reason: "WitnessUnknown"}}, "SharedNodeNotStarted", []string{"shared node not started"}},
+		{"start failed wins", SharedNodeHealth{StartErr: errors.New("start boom")}, []metav1.Condition{refused}, "SharedNodeStartFailed", []string{"start boom"}},
+		{"attach refusal wins", SharedNodeHealth{AttachRefusal: errors.New("attach full")}, []metav1.Condition{refused}, "SharedNodeAttachCapacity", []string{"attach full"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status := &api.NodeStatus{Conditions: tc.existing}
-			ApplySharedNodeHealth(status, SharedNodeHealth{}, 1, now)
+			ApplySharedNodeHealth(status, tc.health, 1, now)
 			ready := status.Conditions[0]
 			if ready.Type != "Ready" || ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason {
 				t.Fatalf("ready %+v, want reason %s", ready, tc.reason)
