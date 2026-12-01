@@ -1247,8 +1247,11 @@ None of the following turns enforcement off:
   under `/sys/fs/bpf/kubescape/`.
 - **Removing only some pins, or renaming a pin directory.** The links stay
   attached and keep denying (see the IG README).
-- **Retiring the fence while node-agent runs.** The agent's status does not
-  look at retirement, so it keeps reporting Ready. Stop the agent first.
+- **Retiring the fence while node-agent runs.** The running agent does not
+  stop or re-arm anything. Each status write reads the fence and, once a
+  read shows the graph retired, adds `Degraded` `ExecFenceRetired` (sticky
+  for the process, also when later reads fail); `Ready` is not changed by
+  it. Stop the agent first.
 
 ### Keep node-agent off the node
 
