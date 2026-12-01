@@ -20,28 +20,32 @@ import (
 // (a nil interface, so the controller never coordinates). The designated
 // build attaches the fence (here refused: no enrollment, canceled context),
 // wraps the status writer with the fence's status and classifies the refusal
-// from the fence parent under the host root (the host bpffs, never the
-// container's own /sys/fs/bpf), independent of the real host. A refused
+// from both fence views (under the host root, and the injected parent the
+// designated open uses), independent of the real host: a fence-* entry in
+// either view is orphaned. A refused
 // fence is not handed to the controller (TestWireExecFenceControllerOnlyWhenAdopted
 // covers the adopted manager).
 func TestServiceExecFenceWiringByBuild(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	inner := &sandboxpolicy.DynamicStatusWriter{}
-	// The temporary host root stands in for the host bpffs; every probed
-	// path must be under it.
+	// The temporary host root and adoption parent stand in for the host
+	// bpffs and the container's own /sys/fs/bpf; every probed path must be
+	// under one of them.
 	var probed []string
 	prev := fenceFsType
 	fenceFsType = func(p string) (int64, error) { probed = append(probed, p); return unix.BPF_FS_MAGIC, nil }
 	t.Cleanup(func() { fenceFsType = prev })
 	for _, tc := range []struct {
-		name    string
-		entries []string
-		want    execFenceFallback
-		cause   string
+		name       string
+		host, open []string // fence-* entries in each view
+		want       execFenceFallback
+		cause      string
 	}{
-		{"absent", nil, execFenceUnavailable, "not provisioned"},
-		{"pending set", []string{"fence-v3-enrolled-v1_tmp"}, execFenceOrphaned, ""},
+		{"absent", nil, nil, execFenceUnavailable, "not provisioned"},
+		{"pending set in both views", []string{"fence-v3-enrolled-v1_tmp"}, []string{"fence-v3-enrolled-v1_tmp"}, execFenceOrphaned, ""},
+		{"graph only on the host", []string{"fence-v3-enrolled-v1"}, nil, execFenceOrphaned, ""},
+		{"pending set only in the adoption view", nil, []string{"fence-v3-enrolled-v1_tmp"}, execFenceOrphaned, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// A host root whose BPF LSM is active and whose cgroup mount is
@@ -55,14 +59,17 @@ func TestServiceExecFenceWiringByBuild(t *testing.T) {
 			if err := os.WriteFile(lsm, []byte("capability,bpf\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			parent := filepath.Join(host, execFenceParent)
-			for _, e := range tc.entries {
-				if err := os.MkdirAll(filepath.Join(parent, e), 0o700); err != nil {
-					t.Fatal(err)
+			adopt := t.TempDir()
+			parent := filepath.Join(adopt, "kubescape")
+			for dir, entries := range map[string][]string{filepath.Join(host, execFenceParent): tc.host, parent: tc.open} {
+				for _, e := range entries {
+					if err := os.MkdirAll(filepath.Join(dir, e), 0o700); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			probed = nil
-			fence, writer, controllerFence, err := serviceExecFence(ctx, host, "/", inner)
+			fence, writer, controllerFence, err := serviceExecFence(ctx, host, parent, "/", inner)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -83,8 +90,8 @@ func TestServiceExecFenceWiringByBuild(t *testing.T) {
 				t.Fatal("the host bpffs was not probed")
 			}
 			for _, p := range probed {
-				if !strings.HasPrefix(p, host+string(filepath.Separator)) {
-					t.Fatalf("probed %s outside the host root %s", p, host)
+				if !strings.HasPrefix(p, host+string(filepath.Separator)) && !strings.HasPrefix(p, adopt) {
+					t.Fatalf("probed %s outside the host root %s and the adoption parent %s", p, host, parent)
 				}
 			}
 			got, cause := fence.Fallback()

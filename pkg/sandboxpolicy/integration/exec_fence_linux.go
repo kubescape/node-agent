@@ -130,15 +130,23 @@ type execFenceProbes struct {
 var execFenceParent = filepath.Dir(enrolledFenceRoot)
 
 // nodeExecFenceProbes are the production probes; hostRoot is where the host's
-// root (its securityfs, cgroup2 and bpffs mounts) is visible. Absence is read
-// at execFenceParent under hostRoot, never in the container's own
-// /sys/fs/bpf: that can be a private bpffs node-agent mounted itself
-// (validator workaroundMounts) when the host had none there at container
-// start, and its emptiness proves nothing about the host.
-func nodeExecFenceProbes(hostRoot string) execFenceProbes {
-	parent := filepath.Join(hostRoot, execFenceParent)
+// root (its securityfs, cgroup2 and bpffs mounts) is visible, and
+// adoptParent is the fence parent the designated open uses (execFenceParent
+// in the container's own /sys/fs/bpf). Absence must be proven in both views:
+// the container's /sys/fs/bpf can be a private bpffs node-agent mounted
+// itself (validator workaroundMounts) when the host had none there at
+// container start, and its emptiness proves nothing about the host, while a
+// fence-* entry in the view the open used is never ignored either. If either
+// view cannot prove absence, why names that view's cause.
+func nodeExecFenceProbes(hostRoot, adoptParent string) execFenceProbes {
+	hostParent := filepath.Join(hostRoot, execFenceParent)
 	return execFenceProbes{
-		graphAbsent: func() (bool, string) { return fenceSetsAbsent(parent, fenceFsType) },
+		graphAbsent: func() (bool, string) {
+			if absent, why := fenceSetsAbsent(hostParent, fenceFsType); !absent || hostParent == adoptParent {
+				return absent, why
+			}
+			return fenceSetsAbsent(adoptParent, fenceFsType)
+		},
 		unsupported: func() string { return execFenceNodeUnsupported(hostRoot) },
 		sleep:       sleepContext,
 		retryBound:  execFenceRetryBound,
@@ -229,7 +237,7 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 func newExecFenceManager(ctx context.Context, root, procRoot, cgroupRoot string, open func(context.Context, string) (execFenceStartup, error)) *ExecFenceManager {
-	return newExecFenceManagerProbed(ctx, root, procRoot, cgroupRoot, open, nodeExecFenceProbes("/"))
+	return newExecFenceManagerProbed(ctx, root, procRoot, cgroupRoot, open, nodeExecFenceProbes("/", execFenceParent))
 }
 
 // newExecFenceManagerProbed opens and registers the fence. A refusal is

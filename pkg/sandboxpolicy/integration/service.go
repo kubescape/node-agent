@@ -297,7 +297,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	// build's when the fence was not adopted.
 	var statusWriter sandboxpolicy.StatusWriter
 	var controllerFence sandboxpolicy.ExecFence
-	s.execFence, statusWriter, controllerFence, err = serviceExecFence(ctx, host.HostRoot, host.HostProcFs, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic})
+	s.execFence, statusWriter, controllerFence, err = serviceExecFence(ctx, host.HostRoot, execFenceParent, host.HostProcFs, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic})
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
@@ -440,12 +440,13 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 // other incarnation past the bounded retry is an error. The default build
 // has no fence: no manager, inner unchanged and no controller ExecFence (a
 // nil interface, never a nil manager). A refusal is classified from the
-// host bpffs under hostRoot (nodeExecFenceProbes).
-func serviceExecFence(ctx context.Context, hostRoot, procRoot string, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
+// host bpffs under hostRoot and from fenceParent, the fence-* directory the
+// designated open uses (execFenceParent); see nodeExecFenceProbes.
+func serviceExecFence(ctx context.Context, hostRoot, fenceParent, procRoot string, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
 	if !sandboxpolicy.ExecFenceDesignatedBuild {
 		return nil, inner, nil, nil
 	}
-	fence := newExecFenceManagerProbed(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), openExecFence, nodeExecFenceProbes(hostRoot))
+	fence := newExecFenceManagerProbed(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), openExecFence, nodeExecFenceProbes(hostRoot, fenceParent))
 	return wireExecFence(fence, inner)
 }
 

@@ -619,9 +619,10 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   - `ExecFenceUnavailable` (`Degraded` True, Ready from the engine): nothing
     on the node can hold exec. The message names the cause: a retired graph
     (with the sticky `ExecFenceRetired` too), or no fence graph and no
-    `fence-*` entry under the host's `/sys/fs/bpf/kubescape/` (read under the
-    host root, `/host`, never in the container's own `/sys/fs/bpf`, which can
-    be a private bpffs that node-agent mounted itself), either not provisioned
+    `fence-*` entry under `/sys/fs/bpf/kubescape/`, both on the host (read
+    under the host root, `/host`) and in the container's own `/sys/fs/bpf`
+    that the fence open uses (which alone proves nothing: it can be a private
+    bpffs that node-agent mounted itself), either not provisioned
     or on an unsupported node (no fence object for the architecture, BPF
     LSM not active, or a host that is not on cgroup v2).
   - `ExecFenceOrphaned` (Ready False and `Degraded` True): a fence graph or
@@ -1464,10 +1465,11 @@ The product exec engine is not pinned. It stops with the agent process.
 When node-agent returns, the designated build refuses to adopt each of the
 following, and never creates a fence graph:
 
-- an absent graph (no `fence-*` entry at all, seen on the host bpffs under
-  the host root, `/host/sys/fs/bpf/kubescape`, not the container's own
-  `/sys/fs/bpf`: the deepest existing ancestor of that path must be bpffs,
-  else absence is unproven and the graph is treated as orphaned, below): it runs the product exec
+- an absent graph (no `fence-*` entry at all, seen both on the host bpffs
+  under the host root, `/host/sys/fs/bpf/kubescape`, and in the container's
+  own `/sys/fs/bpf/kubescape`, which can be a private bpffs: in each view the
+  deepest existing ancestor of that path must be bpffs, else absence is
+  unproven and the graph is treated as orphaned, below): it runs the product exec
   engine without the fence, Ready from the engine, `Degraded`
   `ExecFenceUnavailable` (not provisioned);
 - a retired graph: the same, plus `ExecFenceRetired`;
