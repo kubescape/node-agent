@@ -120,13 +120,13 @@ jobs:
 
       - name: Test race conditions
         if: ${{ env.CGO_ENABLED == 1 }}
-        run: go test -exec sudo -v -race $(go list ${{ inputs.UNIT_TESTS_PATH }} | grep -v /e2e | grep -v /forkdrift)
+        run: go test -exec "sudo --preserve-env=CI" -v -race $(go list ${{ inputs.UNIT_TESTS_PATH }} | grep -v /e2e | grep -v /forkdrift)
 
       - name: Test without race conditions
         if: ${{ env.CGO_ENABLED != 1 }}
-        run: go test -exec sudo -v $(go list ${{ inputs.UNIT_TESTS_PATH }} | grep -v /e2e | grep -v /forkdrift)
+        run: go test -exec "sudo --preserve-env=CI" -v $(go list ${{ inputs.UNIT_TESTS_PATH }} | grep -v /e2e | grep -v /forkdrift)
 
-      # Without sudo, so the test sees CI and ROOT_BARRIER_FORK_DIR: it fails
+      # Without sudo, so the test sees ROOT_BARRIER_FORK_DIR (sudo keeps only CI): it fails
       # when it cannot compare.
       - name: Root barrier fork drift
         if: ${{ !cancelled() }}

@@ -15,6 +15,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// skipUnlessCI skips a test whose host lacks a prerequisite, but fails it in
+// CI: the unit job runs these tests as root on a plain runner (go test -exec
+// "sudo --preserve-env=CI"), where every prerequisite holds, so a skip there
+// would let CI pass without exercising the user namespace admission check.
+func skipUnlessCI(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("CI") != "" {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 // hostUserPin returns the test process's own user namespace, which must be
 // the initial one: the pin pinInitialUserNamespace would take from PID 1,
 // without needing access to PID 1.
@@ -26,7 +38,7 @@ func hostUserPin(t *testing.T) *os.File {
 	require.NoError(t, err)
 	if id[1] != initialUserNamespaceInode {
 		_ = ns.Close()
-		t.Skip("test process is not in the initial user namespace")
+		skipUnlessCI(t, "test process is not in the initial user namespace")
 	}
 	return ns
 }
@@ -42,7 +54,7 @@ func startInUserNamespace(t *testing.T) int {
 		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
 	}
 	if err := cmd.Start(); err != nil {
-		t.Skipf("cannot create a user namespace here: %v", err)
+		skipUnlessCI(t, "cannot create a user namespace here: %v", err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	return cmd.Process.Pid
@@ -58,7 +70,7 @@ func TestPinInitialUserNamespace(t *testing.T) {
 	hostUserPin(t).Close()
 	ns, err := pinInitialUserNamespace("/proc")
 	if errors.Is(err, os.ErrPermission) {
-		t.Skip("PID 1 namespaces need root")
+		skipUnlessCI(t, "PID 1 namespaces need root")
 	}
 	require.NoError(t, err)
 	require.NoError(t, ns.Close())
@@ -90,7 +102,7 @@ func TestLinuxLeaseCheckRefusesForeignUserNamespace(t *testing.T) {
 	require.NoError(t, err)
 	if requireInitialCgroupNamespace(own) != nil {
 		_ = own.Close()
-		t.Skip("test process is not in the initial cgroup namespace")
+		skipUnlessCI(t, "test process is not in the initial cgroup namespace")
 	}
 	pid := startInUserNamespace(t)
 	proc, err := os.Open("/proc/" + strconv.Itoa(pid))
@@ -150,16 +162,16 @@ func TestLinuxValidatorRequiresHostUserNamespacePin(t *testing.T) {
 	initial := requireInitialCgroupNamespace(own) == nil
 	require.NoError(t, own.Close())
 	if !initial {
-		t.Skip("test process is not in the initial cgroup namespace")
+		skipUnlessCI(t, "test process is not in the initial cgroup namespace")
 	}
 	pid := startInUserNamespace(t)
 	var cg, mnt unix.Stat_t
 	path := unifiedCgroup(t, "/proc/"+strconv.Itoa(pid)+"/cgroup")
 	if path == "/" {
-		t.Skip("test process is in the root cgroup")
+		skipUnlessCI(t, "test process is in the root cgroup")
 	}
 	if err := unix.Stat("/sys/fs/cgroup"+path, &cg); err != nil {
-		t.Skipf("cgroup v2 not mounted at /sys/fs/cgroup: %v", err)
+		skipUnlessCI(t, "cgroup v2 not mounted at /sys/fs/cgroup: %v", err)
 	}
 	require.NoError(t, unix.Stat("/proc/self/ns/mnt", &mnt))
 	b := sandboxpolicy.Binding{Runtime: "containerd", ContainerID: "test", PID: uint32(pid), CgroupID: cg.Ino, CgroupPath: path, MountNamespace: mnt.Ino}
@@ -167,7 +179,7 @@ func TestLinuxValidatorRequiresHostUserNamespacePin(t *testing.T) {
 	for _, pin := range []func(string) (*os.File, error){pinInitialUserNamespace, pinInitialCgroupNamespace} {
 		f, err := pin("/proc")
 		if err != nil {
-			t.Skipf("cannot pin PID 1 namespaces here: %v", err)
+			skipUnlessCI(t, "cannot pin PID 1 namespaces here: %v", err)
 		}
 		require.NoError(t, f.Close())
 	}
