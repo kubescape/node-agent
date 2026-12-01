@@ -640,9 +640,13 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
     about 63 s, then exits so that kubelet restarts it. If the agent's
     start is canceled during that retry, the refusal is not classified and
     the start fails. A skewed graph is
-    reported (`ExecFenceOrphaned`), never restart-looped. The retry counts
-    against the sandbox policy service's start bound (150 s, which also
-    covers the product engine's 120 s start). Two designated node-agent
+    reported (`ExecFenceOrphaned`), never restart-looped. The retry comes
+    before the product engine's own start (up to `FullStartupTimeout`,
+    120 s), so the service's start can take about 63 s plus 120 s. That can
+    pass the 150 s tracer-delay bound, which is not a start deadline: past
+    it the agent only logs an error and starts the eBPF tracers, and still
+    waits for the service's start; nothing is canceled or restarted there.
+    Two designated node-agent
     DaemonSets on one node (two releases) leave a permanent live
     incarnation: one of the agents restart-loops. That setup is not
     supported.
