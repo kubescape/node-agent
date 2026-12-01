@@ -541,10 +541,36 @@ func TestSharedEngineRefusesMultiPolicyPlans(t *testing.T) {
 	if !errors.Is(err, fullruntime.ErrSharedMultiPolicyUnsupported) {
 		t.Fatalf("multi-policy plan: %v", err)
 	}
-	s := f.node.sessions[0]
-	// Nothing compiled or published; the failed activation retired the binding.
-	if s.compiles != 0 || s.route != 9 || len(s.removedAt) != 1 || s.removedAt[0] != 9 || len(f.backend.records) != 0 {
-		t.Fatalf("compiles %d route %d removed %v records %d", s.compiles, s.route, s.removedAt, len(f.backend.records))
+	// Refused before Bind: no binding (so no route slot) was taken, and the
+	// untransferred lease is closed by the backend.
+	if len(f.node.sessions) != 0 || len(f.backend.records) != 0 || f.source.lease.closed != 1 {
+		t.Fatalf("multi-policy plan bound %d sessions, records %d, lease closed %d", len(f.node.sessions), len(f.backend.records), f.source.lease.closed)
+	}
+}
+
+// An argv predicate (D1) is refused before Bind with IG's own error, so the
+// refused container takes no route slot and the Ready reason is unchanged.
+// Stdin alone (StdinIsPipe) is not argv and still binds.
+func TestSharedEngineRefusesArgvPlans(t *testing.T) {
+	for _, argv := range []*api.ArgvPredicate{{Contains: []string{"--x"}}, {Prefix: []string{"sh"}}} {
+		f := newSharedFixture(t)
+		plan := singlePlan()
+		plan.Policies[0].Exec.Rules[1].Target.Argv = argv
+		_, err := f.backend.Replace(context.Background(), f.binding, plan)
+		var unsupported *fullruntime.SharedPredicateUnsupportedError
+		if !errors.Is(err, fullruntime.ErrSharedPredicateUnsupported) || !errors.As(err, &unsupported) || unsupported.Kind != fullruntime.SharedPredicateTargetArgv || unsupported.Rule != 1 {
+			t.Fatalf("argv plan %+v: %v", argv, err)
+		}
+		if len(f.node.sessions) != 0 || len(f.backend.records) != 0 || f.source.lease.closed != 1 {
+			t.Fatalf("argv plan %+v bound %d sessions, records %d, lease closed %d", argv, len(f.node.sessions), len(f.backend.records), f.source.lease.closed)
+		}
+	}
+	f := newSharedFixture(t)
+	plan := singlePlan()
+	pipe := true
+	plan.Policies[0].Exec.Rules[1].Target.Argv = &api.ArgvPredicate{StdinIsPipe: &pipe}
+	if _, err := f.backend.Replace(context.Background(), f.binding, plan); errors.Is(err, fullruntime.ErrSharedPredicateUnsupported) || len(f.node.sessions) != 1 {
+		t.Fatalf("stdin-only plan: %v, %d sessions", err, len(f.node.sessions))
 	}
 }
 
