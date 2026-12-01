@@ -567,7 +567,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   ftrace off or livepatch. Any of these makes every policy's Ready False with
   reason `SharedNodeNotReady`. Ready may be nil with zero bindings, but the node
   starts on the first binding; before that Ready is False
-  (`SharedNodeNotStarted`). While a node start is still retrying a native
+  (`SharedNodeNotStarted`). A policy whose binding was refused before the node
+  started (for example `ExecPolicyTooLarge`) keeps that Ready=False reason. While a node start is still retrying a native
   attach capacity refusal (IG's bounded attach retry), Ready is False
   (`SharedNodeAttachCapacity`, with the refusal); each refusal is also logged,
   at most once per 10 s with the count suppressed since. It returns to the
@@ -601,11 +602,12 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   `AgentStoppingUnconfirmed`, so no earlier Ready status remains.
 - `ExecFenceAdoptionRefused`: report NotReady and start no product engine.
   Retain unknown pins without claiming that they protect anything.
-- Exec fence census not committed (a refused fence, which includes every
-  build without the designated fence, such as the default build, which
-  refuses explicitly): only exec is held, on every pod. No exec route is
-  published or changed, exec keeps its last-good plan unconfirmed, and
-  every active exec policy reports Ready False. The privilege, network and
+- Exec fence census not committed (designated build only, a refused
+  fence): only exec is held, on every pod. No exec route is published or
+  changed, exec keeps its last-good plan unconfirmed, and every active exec
+  policy reports Ready False. The default build has no fence (node-agent
+  builds no fence manager, guard or coordinator): it never holds exec for a
+  census and enforces exec as before the fence. The privilege, network and
   file sections still reconcile (bind, update and withdraw), and restart
   survival still settles them. A held route that still attests keeps its
   handover; only a route that fails read-only attestation is refenced.
@@ -614,10 +616,33 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   containers cannot be acquired (for example it exited since the snapshot),
   opened under a verified kubelet pod cgroup, or classified (an exec plan the
   fence cannot compile), or when its row cannot be published (a stale or
-  foreign row, a failed lease check, a publication error). Exec of a held pod
-  is held as above, for that pod only, and every exec policy that may select
-  it reports Ready False; a held pod that no exec policy may select and that
-  owns no binding is held silently. Every other pod's census commits.
+  foreign row, a failed lease check, a publication error). Every exec
+  policy that may select a held pod reports Ready False; a held pod that no
+  exec policy may select and that owns no binding is held silently. Every
+  other pod's census commits. A binding of a held pod whose native custody
+  names a fence child of this agent process (its route was published or
+  handed over under a committed census of this process) is held as above,
+  for that pod only. Any other binding of a held pod (a new pod, a route
+  first published while held, or, after an agent restart, a route the
+  previous agent handed over) still gets its product exec route, as without
+  the fence: it is published, updated and withdrawn normally and enforces
+  while node-agent runs. The fence decides which, from its custody receipt,
+  not the controller's memory of the binding. Only the fence part is
+  skipped: no classification, no handover, never Off, and its native custody
+  names no fence child, so a native change or teardown refences nothing. The route need not wait for the census
+  because the fence never relies on it: the fence hands over only a child of
+  a committed census, so publishing the route cannot release a fenced
+  child. Holding it instead would leave a pod that stays held (a static pod
+  whose proof fails, a cgroup layout outside `kubepods`/`kubepods.slice`, a
+  full table) without any exec enforcement while node-agent is up. What is
+  missing is the restart protection: a new pod whose census is held (for
+  example IG's `fence_cgroups` map, 4096 pods, or its 128-child cap is full,
+  so the publication fails) stays unmarked, so during the next node-agent
+  outage its exec is allowed. Its exec policies report
+  `ProtectionUnconfirmed`, never plain `NotReady` or Ready, also when no
+  other section of its binding commits. Once its census commits, its route
+  is handed over like any other. A node-wide refusal publishes no exec route
+  (above).
   What happens to a held pod's rows: the agent publishes no census for it
   (no new member, class, fallback or scope), never publishes a child Off,
   never deactivates its exec scope and hands nothing over. Two things still
@@ -730,7 +755,14 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   Audit children are not blocked by the fence. A child is classified from
   the exec plan its exec backend receives, with that plan's own revision:
   privilege, network and file sections are not part of it, so an enforced
-  network-only policy does not make an Audit exec child Strict. Siblings move
+  network-only policy does not make an Audit exec child Strict. The class
+  comes only from the plan's compiled execution class (Audit or Strict); a
+  child is Off only when its binding has no exec policy. Any other class
+  value fails classification and holds the pod, never Off: the fence denies
+  every fault in every mode, and Off is an allow. The engine's per-task
+  categories, such as the untracked (ENTRY) class of a `kubectl exec`
+  process, are not inputs, so such a process gets its container's Audit or
+  Strict class. Siblings move
   separately after their committed generations are verified. A live child
   may be strengthened from Audit to Strict: it is refenced (denied) first,
   republished Strict, and handed over again once its Strict route is
@@ -1194,7 +1226,10 @@ are in IG's restart fence README
 ([`gadgets/enforce_exec/restartfence/README.md`](https://github.com/kubescape/inspektor-gadget/blob/main/gadgets/enforce_exec/restartfence/README.md),
 "Emergency removal (break-glass)"). The cross-repository links resolve once
 the respective changes merge. This applies to the designated fence build;
-the default build never attaches the fence.
+the default build never attaches the fence. The designated build is the one
+built with Go 1.27 and the tags `fence_designated_agent,fence_retirement_helper`;
+the `fence-designated-build` CI job builds it and runs `pkg/sandboxpolicy`
+tests with those tags.
 
 **Known limitation (F3):** after break-glass, or after an uninstall
 retirement, the node runs without exec enforcement until a new fence graph is
@@ -1202,23 +1237,56 @@ provisioned and enrolled for it. Re-provisioning is not productized in F3.
 Exec policies on the node report `ExecFenceAdoptionRefused` (Ready False)
 meanwhile.
 
+**Authorized uninstall (designated build).** The chart's pre-delete hook
+creates a `FenceRetirement` request (R). node-agent checks R (name, release,
+namespace UID, its DaemonSet UID, release revision) and retires its fence
+through IG's owner path. Right before the write, under its manager lock and
+IG's graph lock, it re-reads R (same UID, not being deleted, same spec). That
+GET has its own 10 s bound, so a slow API server cannot stall the census and
+status reads behind those locks; a timeout, or an answer after it, refuses
+(`Failed`, nothing is lifted). A successful hook leaves R in place until the
+CRD is deleted. If the uninstall stops after the hook, a node-agent pod
+that starts later (for example on a new node) still finds a valid R and
+retires its fence at start; its exec-policy statuses show it (`Degraded`
+`ExecFenceRetired`).
+
 None of the following turns enforcement off:
 
 - **Stopping, deleting or crash-looping node-agent.** This includes
   `kubectl delete daemonset`, `kubectl delete namespace`, and a Helm
-  uninstall without the authorized pre-delete hook. The chart does not ship
-  that hook yet: `fenceRetirement.enabled` refuses to render. A graceful stop
+  uninstall without the authorized pre-delete hook. The chart ships that
+  hook behind `nodeAgent.sandboxPolicy.fenceRetirement.enabled`, which
+  renders only with `fenceBuild: true` (declaring that `nodeAgent.image` is
+  the designated fence build) and a digest-pinned image
+  (`nodeAgent.image.tag` of the form `<tag>@sha256:<digest>`). A graceful stop
   arms the exec fence before it withdraws routes. A crash leaves the fence
   armed by its exit hook. Either way, every exec in a Strict pod of the
   committed census stays denied, with no time limit. On an uninstall,
   node-agent removes only the section sets (below), never the fence.
+  A container of a committed-census pod that starts or restarts while
+  node-agent is down is not a listed fence child, so it gets its pod's
+  fallback class, which is Strict when any child of the pod is Strict. It
+  cannot exec its entrypoint and crash-loops until node-agent is back and
+  hands it over: in a mixed pod this includes an Audit or Off container.
+  This is the intended fail-closed trade-off, and the one exception to
+  "Audit never blocks".
+- **Going back from the designated build to the default build.** The
+  default build never opens the fence, so an armed fence stays with no
+  owner: every exec of a Strict child stays denied, and a restarted Audit or
+  Off container of a mixed pod crash-loops, while the default build reports
+  Ready (it does not look at the fence). The way back is an authorized
+  uninstall with the designated build first (or break-glass, below); only
+  then install the default build.
 - **Starting node-agent with `sandboxPolicy` disabled.** It removes
   `kubescape-sandbox` and its `sbx1_*` state map pins, but never the fence
   under `/sys/fs/bpf/kubescape/`.
 - **Removing only some pins, or renaming a pin directory.** The links stay
   attached and keep denying (see the IG README).
-- **Retiring the fence while node-agent runs.** The agent's status does not
-  look at retirement, so it keeps reporting Ready. Stop the agent first.
+- **Retiring the fence while node-agent runs.** The running agent does not
+  stop or re-arm anything. Each status write reads the fence and, once a
+  read shows the graph retired, adds `Degraded` `ExecFenceRetired` (sticky
+  for the process, also when later reads fail); `Ready` is not changed by
+  it. Stop the agent first.
 
 ### Keep node-agent off the node
 

@@ -85,7 +85,10 @@ type Config struct {
 	// (default 20 × 250 ms).
 	LockAttempts int
 	LockDelay    time.Duration
-	Now          func() time.Time
+	// RecheckTimeout bounds the recheck GET, which runs under the manager's
+	// lock and IG's graph lock (default 10 s). A timeout refuses.
+	RecheckTimeout time.Duration
+	Now            func() time.Time
 	// Sleep waits d or until ctx ends (tests replace it).
 	Sleep func(ctx context.Context, d time.Duration) error
 }
@@ -158,6 +161,9 @@ func NewConsumer(cfg Config) (*Consumer, error) {
 	}
 	if cfg.LockDelay <= 0 {
 		cfg.LockDelay = 250 * time.Millisecond
+	}
+	if cfg.RecheckTimeout <= 0 {
+		cfg.RecheckTimeout = 10 * time.Second
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -345,10 +351,21 @@ func (c *Consumer) check(ctx context.Context, obj *unstructured.Unstructured) (s
 }
 
 // recheck is check 6: a fresh quorum GET of R under the graph lock with the
-// same UID, no deletion and an identical spec.
+// same UID, no deletion and an identical spec. Only R is re-read under the
+// lock: the namespace UID, the DaemonSet UID and the release revision are
+// checked before it (check), outside the lock, and a change of one of them
+// between that check and the write is not seen here.
 func (c *Consumer) recheck(validated *unstructured.Unstructured) func(context.Context) error {
 	return func(ctx context.Context) error {
+		// It runs while the manager's lock (census, status reads) and IG's
+		// graph lock are held: a slow API server must not stall them. An
+		// answer after the bound is refused too (fail closed).
+		ctx, cancel := context.WithTimeout(ctx, c.cfg.RecheckTimeout)
+		defer cancel()
 		now, err := c.cfg.Dynamic.Resource(GVR).Get(ctx, c.cfg.Name, metav1.GetOptions{})
+		if err == nil {
+			err = ctx.Err()
+		}
 		if err != nil {
 			return fmt.Errorf("%w: %w", errRequestChanged, err)
 		}

@@ -183,6 +183,11 @@ type ExecFence interface {
 	PrepareWithdrawal(context.Context, Binding) (bool, error)
 	Withdrawn(context.Context, Binding) error
 	Deactivate(context.Context, Binding) error
+	// NativeOnly reports whether the binding's native custody names no
+	// fence child of this agent process: no custody, or custody taken while
+	// its pod's census was held and never given a child since. A route of
+	// such a binding was never handed over. False when unknown.
+	NativeOnly(context.Context, Binding) bool
 }
 
 // execPlanner is a Backend that gives its exec backend a plan derived from

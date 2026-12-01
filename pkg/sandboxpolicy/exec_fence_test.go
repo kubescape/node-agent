@@ -37,6 +37,28 @@ type reconcileFenceProbe struct {
 	refenceError    error
 	withdrawnError  error
 	deactivated     []string
+	// beforeReplaced lists the bindings BeforeReplace was called for.
+	beforeReplaced []string
+	// fenced: bindings whose native custody names a fence child (as
+	// ExecFenceManager's receipt): set by a handover, or by a committed
+	// census while the route exists; gone with the route.
+	fenced map[string]bool
+}
+
+func (p *reconcileFenceProbe) NativeOnly(_ context.Context, b Binding) bool {
+	key := bindingKey(b)
+	if _, live := p.backend.plans[key]; !live {
+		delete(p.fenced, key)
+		return true
+	}
+	return !p.fenced[key]
+}
+
+func (p *reconcileFenceProbe) fence(key string) {
+	if p.fenced == nil {
+		p.fenced = map[string]bool{}
+	}
+	p.fenced[key] = true
 }
 
 func (p *reconcileFenceProbe) Prepare(_ context.Context, all []ExecFenceCandidate) (map[types.UID]error, error) {
@@ -44,11 +66,17 @@ func (p *reconcileFenceProbe) Prepare(_ context.Context, all []ExecFenceCandidat
 	if p.prepareError != nil {
 		return nil, p.prepareError
 	}
+	for _, c := range all {
+		if _, live := p.backend.plans[bindingKey(c.Binding)]; live && p.held[c.Binding.PodUID] == nil {
+			p.fence(bindingKey(c.Binding))
+		}
+	}
 	return p.held, nil
 }
 
 // BeforeReplace admits only the exact revision of the census candidate.
 func (p *reconcileFenceProbe) BeforeReplace(_ context.Context, b Binding, revision string) error {
+	p.beforeReplaced = append(p.beforeReplaced, b.ContainerID)
 	if p.replaceError != nil {
 		return p.replaceError
 	}
@@ -84,6 +112,7 @@ func (p *reconcileFenceProbe) VerifyAndMove(_ context.Context, b Binding, revisi
 	for _, c := range p.prepared {
 		if bindingKey(c.Binding) == bindingKey(b) && c.Known && c.Plan.Revision == revision {
 			p.moved = append(p.moved, b.ContainerID)
+			p.fence(bindingKey(b))
 			return nil
 		}
 	}

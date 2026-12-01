@@ -1208,7 +1208,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 				if why == nil {
 					why = errors.New("no reason given")
 				}
-				held[pod] = fmt.Errorf("exec fence census of pod %s not committed: %w", pod, why)
+				held[pod] = &execFencePodHold{fmt.Errorf("exec fence census of pod %s not committed: %w", pod, why)}
 			}
 			// A hold is a failure where exec may be enforced: a pod in an
 			// exec policy's scope or with an owned binding. A static pod
@@ -1309,8 +1309,12 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			if backendErr == nil {
 				backendErr = c.replace(ctx, binding, plan, census)
 			}
-		} else if hasOld && census != nil {
+		} else if hasOld && census != nil && !(errors.As(census, new(*execFencePodHold)) && c.options.ExecFence.NativeOnly(ctx, old.binding)) {
 			backendErr = c.withdrawHoldingExec(ctx, old, census)
+		} else if hasOld && census != nil {
+			// A route published while its pod was held has no fence child of
+			// this agent: it is withdrawn as without the fence, never Off.
+			backendErr = c.withdraw(ctx, old)
 		} else if hasOld {
 			backendErr = c.withdrawWithIntent(ctx, old, candidateErr == nil && len(selected) == 0)
 		} else if c.options.ExecFence != nil && census == nil && candidateErr == nil && len(selected) == 0 {
@@ -1457,7 +1461,30 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 	var exec ExecSectionResult
 	var err error
 	var execRevision string
-	if census == nil && c.options.ExecFence != nil {
+	// A census that was not committed (node-wide or this pod's: a full
+	// fence_cgroups map or child cap, a held container) leaves a new pod
+	// unmarked, so its exec is allowed during the next outage: a held exec
+	// section is then unconfirmed, never just not ready.
+	censusHeld := census != nil
+	// A hold of this pod's census (not a node-wide refusal) does not keep a
+	// native-only binding from its product route: the fence says its native
+	// custody names no fence child of this agent process (no route yet, or
+	// one published while held), so it was never handed over. Its route is
+	// published as without the fence and enforces while this agent runs.
+	// Only the fence part is skipped: no BeforeReplace, no handover. The
+	// restart protection stays unconfirmed. A route whose custody names a
+	// child of this agent process stays held as above: updating it would
+	// refence that child. The fence decides, not controller memory, so a
+	// route handed over without a committed binding is never native-only.
+	var podHold *execFencePodHold
+	nativeOnly := false
+	if errors.As(census, &podHold) {
+		nativeOnly = c.options.ExecFence.NativeOnly(ctx, binding)
+	}
+	if nativeOnly {
+		census = nil
+	}
+	if census == nil && c.options.ExecFence != nil && !nativeOnly {
 		execRevision = c.execPlan(plan).Revision
 	}
 	if execRevision != "" {
@@ -1503,6 +1530,9 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 			return &protectionError{errors.Join(census, errProtectionUnconfirmed)}
 		}
 		result, exec, err = sections.ReplaceExec(ctx, binding, plan, census)
+		if exec.Held && censusHeld {
+			result.ProtectionUnconfirmed = true
+		}
 		if exec.Held {
 			// A held exec route that still attests keeps its handover:
 			// refencing it would deny every exec of a healthy Strict child.
@@ -1539,6 +1569,10 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 			}
 		}
 	}
+	if nativeOnly {
+		result.ProtectionUnconfirmed = true
+		err = errors.Join(podHold, err)
+	}
 	if result.ProtectionUnconfirmed {
 		err = &protectionError{errors.Join(err, errProtectionUnconfirmed)}
 	}
@@ -1567,6 +1601,11 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 }
 
 type protectionError struct{ error }
+
+// execFencePodHold: the exec fence census of one pod was not committed.
+type execFencePodHold struct{ error }
+
+func (e *execFencePodHold) Unwrap() error { return e.error }
 
 // errProtectionUnconfirmed notes that owned enforcement cannot be confirmed;
 // the cause, when known, is joined next to it.

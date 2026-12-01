@@ -406,3 +406,29 @@ func TestApplyEntriesFieldManager(t *testing.T) {
 		t.Fatalf("patch body %s", body)
 	}
 }
+
+// The recheck GET runs under the manager's lock and IG's graph lock, so it
+// has its own bound (default 10 s): an answer after it refuses, with no
+// lift, also when the client does not stop at the deadline.
+func TestRecheckTimeoutRefuses(t *testing.T) {
+	if r := newRig(t, newKube("3")); r.c.cfg.RecheckTimeout != 10*time.Second {
+		t.Fatalf("default recheck timeout %v", r.c.cfg.RecheckTimeout)
+	}
+	r := newRig(t, newKube("3"), testRequest(testSpec(), "r-uid"))
+	r.c.cfg.RecheckTimeout = time.Millisecond
+	r.fence.retire = func(ctx context.Context, recheck func(context.Context) error) (Receipt, error) {
+		// A slow API server: the GET answers after the bound.
+		r.dyn.PrependReactor("get", Resource, func(clienttesting.Action) (bool, runtime.Object, error) {
+			time.Sleep(20 * time.Millisecond)
+			return false, nil, nil
+		})
+		if err := recheck(ctx); err != nil {
+			return Receipt{}, err
+		}
+		return Receipt{}, nil
+	}
+	r.c.Step(context.Background())
+	if r.fence.retired || r.statuses.calls != 0 || r.entries.last().Phase != PhaseFailed || r.entries.last().Reason != ReasonRequestChanged {
+		t.Fatalf("retired=%v statuses=%d entries=%v", r.fence.retired, r.statuses.calls, r.phases())
+	}
+}

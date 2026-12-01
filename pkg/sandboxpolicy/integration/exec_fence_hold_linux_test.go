@@ -52,6 +52,9 @@ type holdKernel struct {
 	rows [][]rf.PodMember
 	// readState: ReadPod returns the embedded fake's row.
 	readState bool
+	// publishErr: PublishCensus of the pod with this UID hash fails (a full
+	// fence_cgroups map or child cap).
+	publishErr map[uint64]error
 }
 
 func (k *holdKernel) ReadPod(id uint64) (rf.PodState, bool, error) {
@@ -63,6 +66,9 @@ func (k *holdKernel) ReadPod(id uint64) (rf.PodState, bool, error) {
 func (k *holdKernel) PublishCensus(pod *os.File, uid, revision uint64, mode rf.Mode, members []rf.PodMember) (rf.PodRef, error) {
 	k.closedAtPublish = append(k.closedAtPublish, k.v.closed)
 	k.uids, k.rows = append(k.uids, uid), append(k.rows, members)
+	if err := k.publishErr[uid]; err != nil {
+		return rf.PodRef{}, err
+	}
 	return k.runtimeFenceFake.PublishCensus(pod, uid, revision, mode, members)
 }
 
@@ -315,5 +321,130 @@ func TestExecFenceWithdrawalNeedsOffClassification(t *testing.T) {
 	}
 	if len(f.sealed) != 0 {
 		t.Fatalf("sealed %v", f.sealed)
+	}
+}
+
+// A pod whose census publication fails (IG's fence_cgroups map or its child
+// cap is full) is held on its own, with the cause, so the controller reports
+// it unconfirmed; it gets no classification (no handover). The other pod
+// commits.
+func TestExecFencePrepareHoldsPodWhoseCensusPublicationFails(t *testing.T) {
+	m, k, v := holdTestManager()
+	full := errors.New("fence_cgroups: no space left on device")
+	k.publishErr = map[uint64]error{fenceHash(exitingPodUID): full}
+	normal := kubeletBinding(normalPodUID, normalPodUID, "app", 11)
+	unmarked := kubeletBinding(exitingPodUID, exitingPodUID, "new", 41)
+	held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{strictCandidate(unmarked), strictCandidate(normal)})
+	if err != nil {
+		t.Fatalf("one pod's failed publication refused the node's census: %v", err)
+	}
+	if len(held) != 1 || !errors.Is(held[unmarked.PodUID], full) {
+		t.Fatalf("held %v, want only the pod whose publication failed, with the cause", held)
+	}
+	if err := m.BeforeReplace(t.Context(), unmarked, "r"); err == nil {
+		t.Fatal("a pod without a committed census may publish exec")
+	}
+	if err := m.BeforeReplace(t.Context(), normal, "r"); err != nil {
+		t.Fatalf("normal pod held: %v", err)
+	}
+	if v.closed != v.acquired {
+		t.Fatalf("leases closed %d of %d", v.closed, v.acquired)
+	}
+}
+
+// A pod whose census stays held (a static pod whose proof fails, a cgroup
+// layout outside kubepods, a full fence table) may still take native custody
+// of its exact exec plan, so its product route is published as without the
+// fence. The custody is native-only: BeforeReplace and VerifyAndMove still
+// refuse (no handover), and a native change or teardown refences nothing.
+// Another revision, or a binding of no held pod, is still refused. A
+// committed census of the pod then gives the receipt its exact child.
+func TestExecFenceHeldPodTakesNativeOnlyCustody(t *testing.T) {
+	outside := kubeletBinding(normalPodUID, normalPodUID, "app", 11)
+	outside.CgroupPath = "/system.slice/containerd-app.scope"
+	for _, tc := range []struct {
+		name string
+		b    sandboxpolicy.Binding
+		full bool
+	}{
+		{"static pod proof fails", kubeletBinding(mirrorPodUID, kubeletUID, "static", 21), false},
+		{"layout outside kubepods", outside, false},
+		{"full fence table", kubeletBinding(exitingPodUID, exitingPodUID, "new", 41), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, k, _ := holdTestManager()
+			if tc.full {
+				k.publishErr = map[uint64]error{fenceHash(string(tc.b.PodUID)): errors.New("fence_cgroups: no space left on device")}
+			}
+			held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{strictCandidate(tc.b)})
+			if err != nil || held[tc.b.PodUID] == nil {
+				t.Fatalf("pod not held: %v %v", held, err)
+			}
+			if _, err := m.RetainNativeBinding(t.Context(), tc.b, "other"); err == nil {
+				t.Fatal("custody of another revision")
+			}
+			if !m.NativeOnly(t.Context(), tc.b) {
+				t.Fatal("held binding without custody not native-only")
+			}
+			release, err := m.RetainNativeBinding(t.Context(), tc.b, "r")
+			if err != nil || release == nil {
+				t.Fatalf("held pod refused its product route: %v", err)
+			}
+			if !m.NativeOnly(t.Context(), tc.b) {
+				t.Fatal("native-only custody not reported native-only")
+			}
+			if err := m.BeforeReplace(t.Context(), tc.b, "r"); err == nil {
+				t.Fatal("held pod admitted by the fence")
+			}
+			m.SetAttester(fenceTestAttester{generation: 7})
+			if err := m.VerifyAndMove(t.Context(), tc.b, "r"); err == nil || len(k.moved) != 0 {
+				t.Fatalf("held pod handed over: %v moved %v", err, k.moved)
+			}
+			if err := m.BeforeNativeChange(t.Context(), tc.b); err != nil || len(k.sealed) != 0 {
+				t.Fatalf("native change of a native-only route: %v refenced %v", err, k.sealed)
+			}
+			if _, err := m.PrepareWithdrawal(t.Context(), tc.b); err == nil {
+				t.Fatal("held pod may go Off")
+			}
+			release()
+			other := kubeletBinding(normalPodUID, normalPodUID, "other", 51)
+			if _, err := m.RetainNativeBinding(t.Context(), other, "r"); err == nil {
+				t.Fatal("custody of a binding outside the census")
+			}
+		})
+	}
+	// The census of the pod commits after native-only custody: the receipt
+	// is the exact child, which a native change refences.
+	m, k, _ := holdTestManager()
+	b := kubeletBinding(exitingPodUID, exitingPodUID, "new", 41)
+	k.publishErr = map[uint64]error{fenceHash(exitingPodUID): errors.New("full")}
+	if held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{strictCandidate(b)}); err != nil || held[b.PodUID] == nil {
+		t.Fatalf("pod not held: %v %v", held, err)
+	}
+	if _, err := m.RetainNativeBinding(t.Context(), b, "r"); err != nil {
+		t.Fatal(err)
+	}
+	k.publishErr = nil
+	if held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{strictCandidate(b)}); err != nil || len(held) != 0 {
+		t.Fatalf("census not committed: %v %v", held, err)
+	}
+	if got := *m.native[fenceBindingID(b)]; got.pod == 0 || got.child.ID != b.CgroupID {
+		t.Fatalf("receipt after the committed census: %+v", got)
+	}
+	// Held again: the custody names its child, so it is not native-only.
+	k.publishErr = map[uint64]error{fenceHash(exitingPodUID): errors.New("full")}
+	if held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{strictCandidate(b)}); err != nil || held[b.PodUID] == nil {
+		t.Fatalf("pod not held again: %v %v", held, err)
+	}
+	if m.NativeOnly(t.Context(), b) {
+		t.Fatal("custody that names a child reported native-only")
+	}
+	k.publishErr = nil
+	if held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{strictCandidate(b)}); err != nil || len(held) != 0 {
+		t.Fatalf("census not committed: %v %v", held, err)
+	}
+	k.readState = true
+	if err := m.BeforeNativeChange(t.Context(), b); err != nil || len(k.sealed) != 1 {
+		t.Fatalf("committed child not refenced before a native change: %v %v", err, k.sealed)
 	}
 }
