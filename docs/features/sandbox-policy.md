@@ -1232,6 +1232,13 @@ None of the following turns enforcement off:
   hands it over: in a mixed pod this includes an Audit or Off container.
   This is the intended fail-closed trade-off, and the one exception to
   "Audit never blocks".
+- **Going back from the designated build to the default build.** The
+  default build never opens the fence, so an armed fence stays with no
+  owner: every exec of a Strict child stays denied, and a restarted Audit or
+  Off container of a mixed pod crash-loops, while the default build reports
+  Ready (it does not look at the fence). The way back is an authorized
+  uninstall with the designated build first (or break-glass, below); only
+  then install the default build.
 - **Starting node-agent with `sandboxPolicy` disabled.** It removes
   `kubescape-sandbox` and its `sbx1_*` state map pins, but never the fence
   under `/sys/fs/bpf/kubescape/`.
