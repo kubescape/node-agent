@@ -750,8 +750,11 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   this image embeds or from the one `fence-provision` reported. The chart's
   upgrade guard then did not protect this upgrade, and a graph created by
   another object cannot be adopted (`ExecFenceOrphaned` until a reboot);
-  set `fenceObjectSHA256` to the image's digest. Both digests are in the
-  message and logged once at Warning. It never changes Ready, adoption,
+  set `fenceObjectSHA256` to the image's digest. The message gives the
+  image's digest in full and the others as 12-character prefixes (a
+  malformed value quoted and cut to 40 characters, escapes included), so it
+  fits whole after `ExecFenceRetired`'s in the 512-character message; every
+  digest is logged in full, once, at Warning. It never changes Ready, adoption,
   provisioning or the fence class, and merges with the other fence reasons,
   right after `ExecFenceRetired`, so the 128-character reason cut keeps it
   ahead of the engine's reasons. Unset or empty: no check. A dormant fence

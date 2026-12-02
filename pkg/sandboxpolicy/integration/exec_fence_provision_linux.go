@@ -15,8 +15,10 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
 	"github.com/kubescape/go-logger"
@@ -488,7 +490,7 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 	}
 	const guard = "the chart's upgrade guard did not protect this upgrade, and a graph from another object cannot be adopted (" + ExecFenceOrphanedReason + " until a reboot); set fenceObjectSHA256 to the image's digest"
 	if !execFenceDigestPattern.MatchString(declared) {
-		message := fmt.Sprintf("chart fenceObjectSHA256 %.80q is malformed (not 64 lowercase hex) and cannot match this node-agent image's fence object (sha256 %s): %s", declared, image, guard)
+		message := fmt.Sprintf("chart fenceObjectSHA256 %s is malformed (not 64 lowercase hex) and cannot match this node-agent image's fence object (sha256 %s): %s", quotePreview(declared, execFenceDeclaredPreview), image, guard)
 		logger.L().Warning("exec fence object digest declared by the chart is malformed", helpers.String("declared", declared), helpers.String("image", image))
 		return message
 	}
@@ -501,11 +503,46 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 		mismatched = append(mismatched, "this node-agent image's fence object (sha256 "+image+")")
 	}
 	if provisioned != "" && provisioned != declared && provisioned != image {
-		mismatched = append(mismatched, "fence-provision's object (sha256 "+provisioned+")")
+		mismatched = append(mismatched, "fence-provision's object (sha256 "+shortDigest(provisioned)+")")
 	}
 	if len(mismatched) == 0 {
 		return ""
 	}
 	logger.L().Warning("exec fence object digest declared by the chart does not match the fence object", helpers.String("declared", declared), helpers.String("image", image), helpers.String("provisioned", provisioned))
-	return fmt.Sprintf("chart fenceObjectSHA256 %s does not match %s: %s", declared, strings.Join(mismatched, " or "), guard)
+	// Only the image's digest, the value to set, is given in full; the
+	// others are prefixes (the Warning above has them in full), so the
+	// message fits after the ExecFenceRetired one in the 512-character
+	// condition message.
+	return fmt.Sprintf("chart fenceObjectSHA256 %s does not match %s: %s", shortDigest(declared), strings.Join(mismatched, " or "), guard)
+}
+
+// execFenceDeclaredPreview bounds a malformed declared value in the
+// condition message (quoted, escapes included).
+const execFenceDeclaredPreview = 40
+
+// shortDigest is a digest's first 12 hex characters and an ellipsis.
+func shortDigest(d string) string {
+	if len(d) <= 12 {
+		return d
+	}
+	return d[:12] + "..."
+}
+
+// quotePreview quotes s like %q, but cuts the quoted text (escapes
+// included, never inside one) at max bytes and marks the cut with "...".
+// %.Nq bounds the input's runes, not the escaped output: N backslashes
+// quote to 2N characters.
+func quotePreview(s string, max int) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		_, size := utf8.DecodeRuneInString(s[i:])
+		q := strconv.Quote(s[i : i+size])
+		piece := q[1 : len(q)-1]
+		if b.Len()+len(piece) > max {
+			return `"` + b.String() + `..."`
+		}
+		b.WriteString(piece)
+		i += size
+	}
+	return `"` + b.String() + `"`
 }

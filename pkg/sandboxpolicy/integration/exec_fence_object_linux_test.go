@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
@@ -48,16 +49,23 @@ func TestExecFenceObjectCheck(t *testing.T) {
 		{name: "match without a provisioning run", declared: digestImage, image: imageDigest(digestImage, nil)},
 		{name: "no embedded object and no reported one", declared: digestImage, image: imageDigest("", errors.New("no fence object for this architecture"))},
 		{name: "mismatch with the image", declared: digestOther, image: imageDigest(digestImage, nil),
-			want: []string{"chart fenceObjectSHA256 " + digestOther + " does not match this node-agent image's fence object (sha256 " + digestImage + ")", "upgrade guard did not protect this upgrade", "cannot be adopted (ExecFenceOrphaned until a reboot)", "set fenceObjectSHA256 to the image's digest"}},
+			want: []string{"chart fenceObjectSHA256 " + digestOther[:12] + "... does not match this node-agent image's fence object (sha256 " + digestImage + ")", "upgrade guard did not protect this upgrade", "cannot be adopted (ExecFenceOrphaned until a reboot)", "set fenceObjectSHA256 to the image's digest"}},
 		{name: "mismatch with the provisioner only", declared: digestImage, image: imageDigest(digestImage, nil), provision: provisionedObject(digestOther),
-			want: []string{"does not match fence-provision's object (sha256 " + digestOther + ")"}},
+			want: []string{"does not match fence-provision's object (sha256 " + digestOther[:12] + "...)"}},
 		{name: "mismatch with both", declared: digestThird, image: imageDigest(digestImage, nil), provision: provisionedObject(digestOther),
-			want: []string{"image's fence object (sha256 " + digestImage + ") or fence-provision's object (sha256 " + digestOther + ")", "set fenceObjectSHA256 to the image's digest"}},
+			want: []string{"chart fenceObjectSHA256 " + digestThird[:12] + "... does not match", "image's fence object (sha256 " + digestImage + ") or fence-provision's object (sha256 " + digestOther[:12] + "...)", "set fenceObjectSHA256 to the image's digest"}},
 		{name: "a failed provisioning run is not compared", declared: digestImage, image: imageDigest(digestImage, nil), provision: &execFenceProvision{err: errors.New("crashed"), outcome: fenceProvisionOutcome{ObjectSHA256: digestOther}}},
 		{name: "malformed: uppercase", declared: strings.ToUpper(digestImage), image: imageDigest(digestImage, nil),
-			want: []string{`chart fenceObjectSHA256 "` + strings.ToUpper(digestImage) + `" is malformed`, "sha256 " + digestImage, "set fenceObjectSHA256 to the image's digest"}},
+			want: []string{`chart fenceObjectSHA256 "` + strings.ToUpper(digestImage)[:40] + `..." is malformed`, "sha256 " + digestImage, "set fenceObjectSHA256 to the image's digest"}},
 		{name: "malformed: short", declared: "abc", image: imageDigest(digestImage, nil), want: []string{`"abc" is malformed`}},
 		{name: "malformed: long value is capped", declared: strings.Repeat("x", 2000), image: imageDigest(digestImage, nil), want: []string{"is malformed", "set fenceObjectSHA256 to the image's digest"}},
+		// Copilot on #1210: %.80q bounded the input, not the escapes, so 80
+		// backslashes quoted to 160 characters and pushed the guidance past
+		// the bound. The preview is cut on whole escapes.
+		{name: "malformed: escape-heavy value is capped", declared: strings.Repeat(`\`, 2000), image: imageDigest(digestImage, nil),
+			want: []string{`chart fenceObjectSHA256 "` + strings.Repeat(`\\`, 20) + `..." is malformed`, "set fenceObjectSHA256 to the image's digest"}},
+		{name: "malformed: multi-byte value is cut on a whole escape", declared: strings.Repeat("\x00é", 100), image: imageDigest(digestImage, nil),
+			want: []string{`chart fenceObjectSHA256 "` + strings.Repeat(`\x00é`, 6) + `\x00..." is malformed`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := execFenceObjectCheck(tc.declared, tc.image, tc.provision)
@@ -198,6 +206,34 @@ func TestExecFenceObjectMismatchStatus(t *testing.T) {
 			}
 			if tc.name == "retired" && !strings.HasPrefix(degraded.Message, execFenceRetiredMessage+"; "+mismatch+"; ") {
 				t.Fatalf("message order %q", degraded.Message)
+			}
+		})
+	}
+}
+
+// Copilot on #1210: the worst-case messages (every digest different, or the
+// longest malformed value) merged after ExecFenceRetired keep both messages
+// whole within the 512-character bound: the reboot and digest guidance is
+// never cut.
+func TestExecFenceObjectMismatchFitsAfterRetired(t *testing.T) {
+	for name, mismatch := range map[string]string{
+		"every digest differs": execFenceObjectCheck(digestThird, imageDigest(digestImage, nil), provisionedObject(digestOther)),
+		"malformed, escapes":   execFenceObjectCheck(strings.Repeat(`\`, 2000), imageDigest(digestImage, nil), provisionedObject(digestOther)),
+		"malformed, multibyte": execFenceObjectCheck(strings.Repeat("é\x00", 500), imageDigest(digestImage, nil), nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if mismatch == "" {
+				t.Fatal("no mismatch message")
+			}
+			engine := &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: "EngineReason", Message: strings.Repeat("engine detail ", 40)}
+			status := writeObjectFence(t, objectFence{fallbackFence{refusal: rf.ErrRetired, fallback: execFenceRetiredFallback, cause: "retired"}, mismatch}, engine)
+			degraded, _ := condition(status, "Degraded")
+			// The bound counts characters (sandboxpolicy.BoundCondition).
+			if n := utf8.RuneCountInString(degraded.Message); n > api.MaxStatusDiagnosticLength {
+				t.Fatalf("message is %d chars", n)
+			}
+			if !strings.HasPrefix(degraded.Message, execFenceRetiredMessage+"; "+mismatch) {
+				t.Fatalf("message %q (%d chars): want the retired and the whole mismatch message first", degraded.Message, len(degraded.Message))
 			}
 		})
 	}
