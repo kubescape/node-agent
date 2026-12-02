@@ -26,15 +26,97 @@ import (
 // agent (containerd on cgroup v2 gives every non-host container a private
 // cgroupns) would read "0::/../<path>", so membership is re-read only from
 // the pinned initial cgroup namespace of ProcRoot's PID 1.
-type LinuxValidator struct{ ProcRoot, CgroupRoot string }
+//
+// RequireHostUserNamespace additionally pins ProcRoot's PID 1 user namespace
+// and refuses a process in any other user namespace, at Acquire and on every
+// lease Check. Exec protection sets it: without it a workload could build its
+// own mount namespace (unshare -Urm) before binding. Privilege and network
+// leave it unset, so hostUsers: false pods keep those sections.
+//
+// Where it is checked for exec: Prepare and the lease Checks IG makes while
+// binding. The window from the last lease Check to IG's adoption finish is
+// closed by IG's adoption-finish user namespace check. A revision Update of a
+// bound container does not re-check the lease (measured on Debian 13 and
+// Ubuntu 26.04): after adoption a Strict init cannot change its user
+// namespace (the root barrier denies userns_create), and an Audit re-check
+// would only let a workload freeze its own revisions.
+type LinuxValidator struct {
+	ProcRoot, CgroupRoot     string
+	RequireHostUserNamespace bool
+}
 type linuxLease struct {
-	proc, cgroup, namespace, hostCgroup *os.File
-	identity                            sandboxpolicy.Binding
-	start                               string
+	proc, cgroup, namespace, hostCgroup, hostUser *os.File
+	identity                                      sandboxpolicy.Binding
+	start                                         string
 }
 
-// Linux UAPI include/uapi/linux/nsfs.h: enum init_ns_ino PROC_CGROUP_INIT_INO.
-const initialCgroupNamespaceInode = uint64(0xEFFFFFFB)
+// Linux UAPI include/uapi/linux/nsfs.h: enum init_ns_ino PROC_CGROUP_INIT_INO
+// and PROC_USER_INIT_INO.
+const (
+	initialCgroupNamespaceInode = uint64(0xEFFFFFFB)
+	initialUserNamespaceInode   = uint64(0xEFFFFFFD)
+)
+
+// ExecUserNamespaceNotHost is the Ready reason of an exec binding refused
+// because the container is not in the host's initial user namespace
+// (hostUsers: false, or a user namespace the workload created before binding).
+const ExecUserNamespaceNotHost = "ExecUserNamespaceNotHost"
+
+// pinInitialUserNamespace pins PID 1's user namespace from a procfs root and
+// refuses anything but the kernel's initial user namespace.
+func pinInitialUserNamespace(procRoot string) (*os.File, error) {
+	fd, err := unix.Openat2(unix.AT_FDCWD, filepath.Join(procRoot, "1"), &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
+	if err != nil {
+		return nil, err
+	}
+	init := os.NewFile(uintptr(fd), "host init proc")
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(fd, &fs); err != nil {
+		return nil, errors.Join(err, init.Close())
+	}
+	if fs.Type != unix.PROC_SUPER_MAGIC {
+		return nil, errors.Join(fmt.Errorf("host proc is not procfs"), init.Close())
+	}
+	ns, err := openNamespace(init, "user")
+	if closeErr := init.Close(); err != nil || closeErr != nil {
+		if ns != nil {
+			closeErr = errors.Join(closeErr, ns.Close())
+		}
+		return nil, errors.Join(err, closeErr)
+	}
+	id, err := namespaceIdentity(ns, unix.CLONE_NEWUSER)
+	if err == nil && id[1] != initialUserNamespaceInode {
+		err = fmt.Errorf("host user namespace is not the initial user namespace")
+	}
+	if err != nil {
+		return nil, errors.Join(err, ns.Close())
+	}
+	return ns, nil
+}
+
+// checkHostUserNamespace requires the pinned process to be in the pinned host
+// user namespace (same nsfs device and inode). Any read error fails closed.
+func (l *linuxLease) checkHostUserNamespace() (err error) {
+	host, err := namespaceIdentity(l.hostUser, unix.CLONE_NEWUSER)
+	if err != nil {
+		return fmt.Errorf("host user namespace pin: %w", err)
+	}
+	fd, err := unix.Openat(int(l.proc.Fd()), "ns/user", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("process user namespace: %w", err)
+	}
+	ns := os.NewFile(uintptr(fd), "process user namespace")
+	defer func() { err = errors.Join(err, ns.Close()) }()
+	workload, err := namespaceIdentity(ns, unix.CLONE_NEWUSER)
+	if err != nil {
+		return fmt.Errorf("process user namespace: %w", err)
+	}
+	if workload != host {
+		return &sandboxpolicy.BindingRefusedError{Section: "exec", Reason: ExecUserNamespaceNotHost,
+			Detail: "the container's user namespace is not the host's (hostUsers: false, or one the workload created); exec protection requires the host user namespace"}
+	}
+	return nil
+}
 
 // restoreThreadCgroupNamespace is a test seam for the post-read restore setns.
 var restoreThreadCgroupNamespace = func(fd int) error { return unix.Setns(fd, unix.CLONE_NEWCGROUP) }
@@ -106,6 +188,11 @@ func (v LinuxValidator) Acquire(ctx context.Context, b sandboxpolicy.Binding) (L
 	}
 	if lease.hostCgroup, err = pinInitialCgroupNamespace(procRoot); err != nil {
 		return fail(err)
+	}
+	if v.RequireHostUserNamespace {
+		if lease.hostUser, err = pinInitialUserNamespace(procRoot); err != nil {
+			return fail(err)
+		}
 	}
 	root, err := os.Open(cgRoot)
 	if err != nil {
@@ -222,6 +309,9 @@ func (l *linuxLease) Check() (err error) {
 	if stat.Ino != l.identity.MountNamespace {
 		return fmt.Errorf("process mount namespace changed")
 	}
+	if l.hostUser != nil {
+		return l.checkHostUserNamespace()
+	}
 	return nil
 }
 
@@ -297,11 +387,11 @@ func (l *linuxLease) readCgroupIn(host [2]uint64) (data []byte, restored bool, e
 }
 func (l *linuxLease) Close() error {
 	var errs []error
-	for _, f := range []*os.File{l.namespace, l.cgroup, l.hostCgroup, l.proc} {
+	for _, f := range []*os.File{l.namespace, l.cgroup, l.hostCgroup, l.hostUser, l.proc} {
 		if f != nil {
 			errs = append(errs, f.Close())
 		}
 	}
-	l.namespace, l.cgroup, l.hostCgroup, l.proc = nil, nil, nil, nil
+	l.namespace, l.cgroup, l.hostCgroup, l.hostUser, l.proc = nil, nil, nil, nil, nil
 	return errors.Join(errs...)
 }

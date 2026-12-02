@@ -883,6 +883,14 @@ func (s *SectionBackend) PolicyRates(uid types.UID, now time.Time) (RateReport, 
 	return joined, found
 }
 
+// ExecRootStatus is the exec backend's ExecRootReporter, if it has one.
+func (s *SectionBackend) ExecRootStatus(uid types.UID) (ExecRootReport, bool) {
+	if r, ok := s.exec.(ExecRootReporter); ok {
+		return r.ExecRootStatus(uid)
+	}
+	return ExecRootReport{}, false
+}
+
 // RestartSurvival lists, per section with restart survival on, whether its
 // enforcement survives a node-agent restart. Exec enforcement is not pinned:
 // it is listed as not surviving whenever the slot sections are.

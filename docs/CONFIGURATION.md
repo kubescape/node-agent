@@ -545,6 +545,24 @@ Redirects a bound pod's TLS connections to AI addresses into the node's sandbox 
 
 See [features/sandbox-http-gateway-redirect.md](features/sandbox-http-gateway-redirect.md) for what the redirect does.
 
+### Sandbox policy file-write activity
+
+Caps of the hourly file-write counts. Counting is on only for containers that a
+`SandboxPolicy` or `ClusterSandboxPolicy` with the annotation
+`kubescape.io/file-write-activity: "true"` selects. It needs `sandboxPolicyEnabled` and the
+open tracer (`applicationProfileServiceEnabled` or `runtimeDetectionEnabled`). A value out of
+range is logged, and the defaults are used for all three keys, not only for the bad one. Memory
+worst case is `maxPathsPerContainerHour` × `maxContainersPerHour` × 2 live hours × ~900 bytes:
+about 90 MB at the defaults and about 1.8 GB at the maximums:
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `sandboxPolicyFileWriteActivity::maxPathsPerContainerHour` | int | `200` | Most rows of one container in one hour (a folded directory is one row); more paths go to one overflow row. 1 to 2000 |
+| `sandboxPolicyFileWriteActivity::maxFilesPerDirectory` | int | `20` | Distinct files of one directory kept by name; one more folds the directory to `dir/**`. 1 to 1000 |
+| `sandboxPolicyFileWriteActivity::maxContainersPerHour` | int | `250` | Most containers counted in one hour on the node. 1 to 500 |
+
+See [features/sandbox-file-write-activity.md](features/sandbox-file-write-activity.md).
+
 ### Advanced Settings
 
 #### Ordered Event Queue
