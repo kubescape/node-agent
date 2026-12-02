@@ -529,6 +529,22 @@ func sharedPublishInput(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, 
 	return fullruntime.SharedBindingPolicy{Source: source, Container: binding.ContainerName}, header, nil
 }
 
+// imageOnlyExec reports whether an exec section asks for image provenance:
+// its default is deny and every allow rule's target has fromImage: true.
+// Only such a section gets the executable-mapping gate; every other one is
+// published without it.
+func imageOnlyExec(p *fullpolicy.Policy) bool {
+	if p == nil || p.Default != fullpolicy.Deny {
+		return false
+	}
+	for _, r := range p.Rules {
+		if r.Action == fullpolicy.Allow && (r.Target.FromImage == nil || !*r.Target.FromImage) {
+			return false
+		}
+	}
+	return true
+}
+
 // sharedAdmitArgv refuses an argv predicate (Target.Argv Contains or Prefix)
 // in any rule or exception while the shared product evaluator cannot produce
 // the argv fact. It returns IG's own error, so the refusal and the Ready
@@ -910,12 +926,13 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	if err != nil {
 		return fullruntime.PublicationResult{}, err
 	}
-	// The executable-mapping gate is on for every exec section (V1: no
-	// opt-out), in the same publish as the policy. Without an image index
-	// IG refuses it before any command runs: the policy is published again
-	// without the gate, and the status says the mappings are not
-	// enforceable (the exec allowlist still enforces).
-	input.ExecMap = fullruntime.SharedExecMap{Judge: true}
+	// The executable-mapping gate is on only for an image-only exec section
+	// (imageOnlyExec), in the same publish as the policy. Without an image
+	// index IG refuses it before any command runs: the policy is published
+	// again without the gate, and the status says the mappings are not
+	// enforceable.
+	wantGate := imageOnlyExec(input.Source)
+	input.ExecMap = fullruntime.SharedExecMap{Judge: wantGate}
 	retriedGate := false
 	for attempt := 0; attempt < SharedPublishAttempts; attempt++ {
 		compiled, err := i.session.Compile(input)
@@ -999,7 +1016,7 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		}
 		i.genMu.Lock()
 		i.fault = mismatch
-		i.mappingsNotEnforceable = !input.ExecMap.Judge
+		i.mappingsNotEnforceable = wantGate && !input.ExecMap.Judge
 		i.genMu.Unlock()
 		i.generation = header.Generation
 		// IG epochs are route generations; the backend compiles its

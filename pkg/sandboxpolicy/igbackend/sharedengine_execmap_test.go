@@ -11,28 +11,69 @@ import (
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
-// The executable-mapping gate is on for every exec section (V1: no opt-out),
-// in the same publish as the policy.
-func TestSharedEngineTurnsExecMapGateOn(t *testing.T) {
-	f := newSharedFixture(t)
-	r, _ := f.backend.Replace(context.Background(), f.binding, singlePlan())
-	if !r.Committed || r.ExecMappingsNotEnforceable {
-		t.Fatalf("replace %+v", r)
-	}
-	s := f.node.sessions[0]
-	if len(s.inputs) == 0 {
-		t.Fatal("nothing compiled")
-	}
-	for _, in := range s.inputs {
-		if !in.ExecMap.Judge || in.ExecMap.DenyAnonymous {
-			t.Fatalf("compiled without the gate: %+v", in.ExecMap)
+// imageOnlyPlan is singlePlan with an image-only exec section: default deny,
+// and its one allow rule's target has fromImage: true.
+func imageOnlyPlan() sandboxpolicy.Plan {
+	p := singlePlan()
+	yes := true
+	p.Policies[0].Exec.Default = api.ActionDeny
+	for i := range p.Policies[0].Exec.Rules {
+		if p.Policies[0].Exec.Rules[i].Action == api.ActionAllow {
+			p.Policies[0].Exec.Rules[i].Target.FromImage = &yes
 		}
+	}
+	return p
+}
+
+// The executable-mapping gate is on only for an image-only exec section, in
+// the same publish as the policy. Every other exec section publishes
+// without it and reports no condition, also on a node with no image index.
+func TestSharedEngineTurnsExecMapGateOn(t *testing.T) {
+	defaultAllow := singlePlan()
+	defaultAllow.Policies[0].Exec.Default = api.ActionAllow
+	pathAllow := imageOnlyPlan()
+	pathAllow.Policies[0].Exec.Rules[0].Target.FromImage = nil
+	for _, tc := range []struct {
+		name string
+		plan sandboxpolicy.Plan
+		gate bool
+	}{
+		{"image-only", imageOnlyPlan(), true},
+		{"default allow", defaultAllow, false},
+		{"default deny, one allow without fromImage", pathAllow, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, index := range []bool{true, false} {
+				f := newSharedFixture(t)
+				if !index {
+					f.node.onBind = func(s *fakeSharedSession) {
+						s.publishErrFor = func(p fullruntime.SharedBindingPolicy) error {
+							if p.ExecMap.Judge {
+								return fmt.Errorf("%w: no sealed image set", fullruntime.ErrSharedImageIndexUnavailable)
+							}
+							return nil
+						}
+					}
+				}
+				r, _ := f.backend.Replace(context.Background(), f.binding, tc.plan)
+				s := f.node.sessions[0]
+				if !r.Committed || r.ExecMappingsNotEnforceable != (tc.gate && !index) || len(s.inputs) == 0 {
+					t.Fatalf("index %v: replace %+v, inputs %+v", index, r, s.inputs)
+				}
+				if first := s.inputs[0].ExecMap; first.Judge != tc.gate || first.DenyAnonymous {
+					t.Fatalf("index %v: first input %+v", index, first)
+				}
+				if !tc.gate && len(s.inputs) != 1 {
+					t.Fatalf("index %v: published again: %+v", index, s.inputs)
+				}
+			}
+		})
 	}
 }
 
-// No image index on the node: the publisher refuses the gate before any
-// commit. The policy is published again without it, the exec allowlist keeps
-// enforcing, and the result says the mappings are not enforceable.
+// No image index on the node: the publisher refuses the gate of an
+// image-only section before any commit. The policy is published again
+// without it, and the result says the mappings are not enforceable.
 func TestSharedEngineExecMapWithoutImageIndex(t *testing.T) {
 	f := newSharedFixture(t)
 	f.node.onBind = func(s *fakeSharedSession) {
@@ -43,7 +84,7 @@ func TestSharedEngineExecMapWithoutImageIndex(t *testing.T) {
 			return nil
 		}
 	}
-	r, _ := f.backend.Replace(context.Background(), f.binding, singlePlan())
+	r, _ := f.backend.Replace(context.Background(), f.binding, imageOnlyPlan())
 	if !r.Committed || r.ActiveRevision != "combined-revision" || !r.ExecMappingsNotEnforceable {
 		t.Fatalf("replace %+v", r)
 	}
@@ -54,7 +95,7 @@ func TestSharedEngineExecMapWithoutImageIndex(t *testing.T) {
 	}
 	// A revision tries the gate again and falls back again: IG keeps the
 	// binding's image set for the container's life, so the index stays absent.
-	next := singlePlan()
+	next := imageOnlyPlan()
 	next.Revision, next.Policies[0].Revision = "next", "policy-next"
 	before := len(s.inputs)
 	r, _ = f.backend.Replace(context.Background(), f.binding, next)
@@ -66,7 +107,7 @@ func TestSharedEngineExecMapWithoutImageIndex(t *testing.T) {
 	f2.node.onBind = func(s *fakeSharedSession) {
 		s.publishErrFor = func(fullruntime.SharedBindingPolicy) error { return errors.New("boom") }
 	}
-	if r, err := f2.backend.Replace(context.Background(), f2.binding, singlePlan()); r.Committed || err == nil {
+	if r, err := f2.backend.Replace(context.Background(), f2.binding, imageOnlyPlan()); r.Committed || err == nil {
 		t.Fatalf("unrelated refusal committed: %+v %v", r, err)
 	}
 	for _, in := range f2.node.sessions[0].inputs {
@@ -90,7 +131,7 @@ func TestSharedEngineExecMapRetryableRefusal(t *testing.T) {
 			return nil
 		}
 	}
-	r, _ := f.backend.Replace(context.Background(), f.binding, singlePlan())
+	r, _ := f.backend.Replace(context.Background(), f.binding, imageOnlyPlan())
 	s := f.node.sessions[0]
 	if !r.Committed || r.ExecMappingsNotEnforceable || refusals != 1 || !s.inputs[len(s.inputs)-1].ExecMap.Judge {
 		t.Fatalf("replace %+v refusals %d inputs %+v", r, refusals, s.inputs)
@@ -111,7 +152,7 @@ func TestSharedEngineExecMapRetryableRefusalTwice(t *testing.T) {
 			return nil
 		}
 	}
-	r, _ := f.backend.Replace(context.Background(), f.binding, singlePlan())
+	r, _ := f.backend.Replace(context.Background(), f.binding, imageOnlyPlan())
 	s := f.node.sessions[0]
 	if !r.Committed || !r.ExecMappingsNotEnforceable || refusals != 2 || s.inputs[len(s.inputs)-1].ExecMap.Judge {
 		t.Fatalf("replace %+v refusals %d inputs %+v", r, refusals, s.inputs)
@@ -127,7 +168,7 @@ func TestSharedEngineExecMapUnknownOutcomeKeepsGate(t *testing.T) {
 			return &fullruntime.ErrSharedPublishUnknown{Err: fmt.Errorf("commit: %w", fullruntime.ErrSharedImageIndexUnavailable)}
 		}
 	}
-	if r, err := f.backend.Replace(context.Background(), f.binding, singlePlan()); r.Committed || err == nil || r.ExecMappingsNotEnforceable {
+	if r, err := f.backend.Replace(context.Background(), f.binding, imageOnlyPlan()); r.Committed || err == nil || r.ExecMappingsNotEnforceable {
 		t.Fatalf("unknown outcome: %+v %v", r, err)
 	}
 	for _, in := range f.node.sessions[0].inputs {
@@ -139,7 +180,8 @@ func TestSharedEngineExecMapUnknownOutcomeKeepsGate(t *testing.T) {
 
 // After a fallback, a revision that the gate accepts clears the state. (IG at
 // the pin never accepts it for the same binding: a revision keeps the image
-// set. node-agent still asks for the gate on every publish.)
+// set. node-agent still asks for the gate on every publish of an
+// image-only section.)
 func TestSharedEngineExecMapGateReturns(t *testing.T) {
 	f := newSharedFixture(t)
 	index := false
@@ -151,11 +193,11 @@ func TestSharedEngineExecMapGateReturns(t *testing.T) {
 			return nil
 		}
 	}
-	if r, _ := f.backend.Replace(context.Background(), f.binding, singlePlan()); !r.Committed || !r.ExecMappingsNotEnforceable {
+	if r, _ := f.backend.Replace(context.Background(), f.binding, imageOnlyPlan()); !r.Committed || !r.ExecMappingsNotEnforceable {
 		t.Fatalf("fallback %+v", r)
 	}
 	index = true
-	next := singlePlan()
+	next := imageOnlyPlan()
 	next.Revision, next.Policies[0].Revision = "next", "policy-next"
 	r, _ := f.backend.Replace(context.Background(), f.binding, next)
 	s := f.node.sessions[0]
@@ -174,7 +216,7 @@ func TestSharedEngineExecMapTerminalBeatsFallback(t *testing.T) {
 			return fmt.Errorf("publish slot 0: %w: %w", fullruntime.ErrSharedBindingWithdrawn, fullruntime.ErrSharedImageIndexUnavailable)
 		}
 	}
-	r, err := f.backend.Replace(context.Background(), f.binding, singlePlan())
+	r, err := f.backend.Replace(context.Background(), f.binding, imageOnlyPlan())
 	var terminal *sandboxpolicy.ExecBindingTerminalError
 	if r.Committed || r.ExecMappingsNotEnforceable || !errors.As(err, &terminal) {
 		t.Fatalf("terminal refusal: %+v %v", r, err)
@@ -194,7 +236,7 @@ func execMapEvent(scope, route uint64, class, reason uint32) RawFullVerdict {
 // the mapping's hook and reason, attributed only to its binding's scope.
 func TestSharedEngineRoutesExecMapVerdicts(t *testing.T) {
 	f := newSharedFixture(t)
-	if _, err := f.backend.Replace(context.Background(), f.binding, singlePlan()); !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) {
+	if _, err := f.backend.Replace(context.Background(), f.binding, imageOnlyPlan()); !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) {
 		t.Fatal(err)
 	}
 	s := f.node.sessions[0]

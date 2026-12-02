@@ -1177,9 +1177,9 @@ func TestStatusSlotWithoutPoliciesIsNotUnreadable(t *testing.T) {
 	}
 }
 
-// A binding whose exec section runs without the executable-mapping gate (no
-// image index): the policy reports it, and stays Ready (the exec allowlist
-// still enforces).
+// A binding whose image-only exec section runs without the
+// executable-mapping gate (no image index): the policy reports it, and stays
+// Ready.
 func TestExecMappingsNotEnforceableIsReported(t *testing.T) {
 	c, _, _, _ := setup(t)
 	p := parseTypedPolicy(t, policy("policy", "ns"))

@@ -159,11 +159,11 @@ type ReplaceResult struct {
 	// before it (a Strict one is refused instead). Reported in status, never
 	// blocking.
 	IoUringHeld bool
-	// ExecMappingsNotEnforceable: the exec section is published without the
-	// executable-mapping gate because the binding has no image index. The
-	// exec allowlist still enforces; mappings of files that are not from the
-	// image (LD_PRELOAD, dlopen, an explicit loader) are not judged. Reported
-	// in status, never blocking.
+	// ExecMappingsNotEnforceable: an image-only exec section is published
+	// without the executable-mapping gate because the binding has no image
+	// index. Mappings of files that are not from the image (LD_PRELOAD,
+	// dlopen, an explicit loader) are not judged. Reported in status, never
+	// blocking.
 	ExecMappingsNotEnforceable bool
 }
 
