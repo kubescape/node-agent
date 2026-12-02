@@ -103,7 +103,17 @@ func newDormantRig(t *testing.T, fsType func(string) (int64, error)) *dormantRig
 		return nil, nil, errors.New("not allowed")
 	}
 	t.Cleanup(func() { fenceProvisionCommand = prevCommand })
+	stubDormantRetired(t, func(context.Context) (bool, string) { return false, "" })
 	return r
+}
+
+// stubDormantRetired replaces IG's read-only graph inspection (an armed graph
+// by default in newDormantRig, so the probe tests see the plain orphan).
+func stubDormantRetired(t *testing.T, inspect func(context.Context) (bool, string)) {
+	t.Helper()
+	prev := dormantRetiredFenceGraph
+	dormantRetiredFenceGraph = inspect
+	t.Cleanup(func() { dormantRetiredFenceGraph = prev })
 }
 
 func (r *dormantRig) wire(t *testing.T, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter) {
@@ -369,4 +379,111 @@ func TestDormantStartsNoRetirementConsumer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Alon's case on #1209: the documented way off (uninstall with the fence
+// active, then the fence turned off) leaves the retired graph pinned until a
+// reboot. A dormant agent that IG proves sees exactly that tombstone reports
+// it like an active one does (Degraded ExecFenceRetired and
+// ExecFenceUnavailable, Ready from the engine), never ExecFenceOrphaned.
+// Anything short of that proof stays ExecFenceOrphaned.
+func TestDormantOverRetiredGraph(t *testing.T) {
+	stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{})
+	const retiredCause = "a retired exec restart fence graph, which denies nothing, stays pinned until the node reboots, and the exec restart fence is not enabled for this node-agent"
+	graph := func(t *testing.T, r *dormantRig) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(r.host, execFenceParent, "fence-v3-enrolled-v1", "pin"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("retired tombstone keeps Ready", func(t *testing.T) {
+		r := newDormantRig(t, func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil })
+		graph(t, r)
+		calls := 0
+		stubDormantRetired(t, func(context.Context) (bool, string) { calls++; return true, "" })
+		before := tree(t, r.host, r.adopt)
+		fence, writer := r.wire(t, &fenceStatusCapture{})
+		if fence == nil || !fence.Dormant() || fence.Adopted() || !fence.Retired() || calls != 1 {
+			t.Fatalf("fence %+v, inspections %d: want a dormant retired manager, inspected once", fence, calls)
+		}
+		status := writeReadyReport(t, writer)
+		ready, _ := condition(status, "Ready")
+		degraded, _ := condition(status, "Degraded")
+		if ready.Status != metav1.ConditionTrue || ready.Reason != "Reconciled" || status.AppliedGeneration != 5 {
+			t.Fatalf("Ready %+v (generation %d), want the engine's Ready kept", ready, status.AppliedGeneration)
+		}
+		if degraded.Status != metav1.ConditionTrue || !strings.HasPrefix(degraded.Reason, ExecFenceRetiredReason) ||
+			!strings.Contains(degraded.Reason, ExecFenceUnavailableReason) || strings.Contains(degraded.Reason, ExecFenceOrphanedReason) ||
+			!strings.Contains(degraded.Message, retiredCause) {
+			t.Fatalf("Degraded %+v, want %s then %s naming the tombstone", degraded, ExecFenceRetiredReason, ExecFenceUnavailableReason)
+		}
+		if after := tree(t, r.host, r.adopt); !reflect.DeepEqual(after, before) {
+			t.Fatalf("the probe changed the fence parents:\n%v\n%v", before, after)
+		}
+	})
+	t.Run("retired with a gate problem names both", func(t *testing.T) {
+		stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{Problem: "EXEC_RESTART_FENCE=yes is not a valid value"})
+		r := newDormantRig(t, func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil })
+		graph(t, r)
+		stubDormantRetired(t, func(context.Context) (bool, string) { return true, "" })
+		_, writer := r.wire(t, &fenceStatusCapture{})
+		status := writeReadyReport(t, writer)
+		ready, _ := condition(status, "Ready")
+		degraded, _ := condition(status, "Degraded")
+		if ready.Status != metav1.ConditionTrue || !strings.Contains(degraded.Message, retiredCause+"; EXEC_RESTART_FENCE=yes is not a valid value") {
+			t.Fatalf("Ready %+v, Degraded %+v: want Ready kept and both causes", ready, degraded)
+		}
+	})
+	for _, tc := range []struct {
+		name, why string
+		// statDev splits the container view from the host bpffs.
+		privateView bool
+		// The inspection must not run: the view is not the host's.
+		wantCalls  int
+		wantPinned string
+	}{
+		{name: "not proven retired", why: "fence entries other than the enrolled graph: fence-v3-enrolled-v1, fence-v3-enrolled-v1_tmp", wantCalls: 1,
+			wantPinned: "a fence graph is pinned on this node (not proven retired: fence entries other than the enrolled graph: fence-v3-enrolled-v1, fence-v3-enrolled-v1_tmp)"},
+		{name: "armed", wantCalls: 1, wantPinned: "a fence graph is pinned on this node"},
+		{name: "private bpffs in the container", privateView: true,
+			wantPinned: "a fence graph is pinned on this node (not proven retired: container "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newDormantRig(t, func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil })
+			graph(t, r)
+			if tc.privateView {
+				hostBPF := filepath.Join(r.host, "sys/fs/bpf")
+				stubFenceStatDev(t, func(path string) (uint64, error) {
+					if path == hostBPF {
+						return 1, nil
+					}
+					return 2, nil
+				})
+			}
+			calls := 0
+			retired := tc.why == "" && !strings.HasPrefix(tc.name, "armed")
+			stubDormantRetired(t, func(context.Context) (bool, string) { calls++; return retired, tc.why })
+			fence, writer := r.wire(t, &fenceStatusCapture{})
+			if fence == nil || fence.Retired() || calls != tc.wantCalls {
+				t.Fatalf("fence %+v, inspections %d (want %d): want a dormant orphan", fence, calls, tc.wantCalls)
+			}
+			status := writeReadyReport(t, writer)
+			ready, _ := condition(status, "Ready")
+			if ready.Status != metav1.ConditionFalse || ready.Reason != ExecFenceOrphanedReason ||
+				!strings.HasPrefix(ready.Message, tc.wantPinned) || !strings.HasSuffix(ready.Message, dormantGuidance) {
+				t.Fatalf("Ready %+v, want False %s starting %q", ready, ExecFenceOrphanedReason, tc.wantPinned)
+			}
+		})
+	}
+	t.Run("unprovable absence is never inspected", func(t *testing.T) {
+		r := newDormantRig(t, func(string) (int64, error) { return 0, errors.New("statfs failed") })
+		calls := 0
+		stubDormantRetired(t, func(context.Context) (bool, string) { calls++; return true, "" })
+		fence, writer := r.wire(t, &fenceStatusCapture{})
+		status := writeReadyReport(t, writer)
+		ready, _ := condition(status, "Ready")
+		if fence == nil || fence.Retired() || calls != 0 || ready.Reason != ExecFenceOrphanedReason {
+			t.Fatalf("fence %+v, inspections %d, Ready %+v: want an uninspected orphan", fence, calls, ready)
+		}
+	})
 }

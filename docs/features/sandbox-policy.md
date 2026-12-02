@@ -53,7 +53,20 @@ ConfigMap key does):
   proven (a stat, statfs or read error), is a graph no agent owns that may deny exec in Strict pods, so exec policies report
   Ready False `ExecFenceOrphaned` (re-enable
   `nodeAgent.sandboxPolicy.fenceRetirement`, or reboot or break-glass the
-  node). With none, there is no fence reason at all.
+  node). The one exception is a **retired** graph, the tombstone that the
+  documented way off leaves until a reboot (uninstall with the fence active,
+  then turn it off). With a `fence-*` entry, the dormant agent asks IG
+  (`restartfence.InspectNodeGraph`, read-only: it creates, writes and locks
+  nothing) whether the graph is retired. Only when the container's
+  `/sys/fs/bpf` is the host bpffs, the only `fence-*` entry is the
+  enrolled graph of this image's fence object and this boot, and its state
+  is retired, does it report what an active agent reports for that graph:
+  `Degraded` `ExecFenceRetired` and `ExecFenceUnavailable`, with `Ready`
+  from the engine. Anything else (another entry next to it, another object
+  or boot, a private bpffs in the container, an armed graph, or an
+  inspection error) stays `ExecFenceOrphaned`, and its message says why the
+  graph is not proven retired. With no entry, there is no fence reason at
+  all.
 
 Any other `EXEC_RESTART_FENCE` value, or a set gate in a binary built
 without `fence_retirement_helper`, is a configuration error: it is logged,
@@ -1564,9 +1577,11 @@ are in IG's restart fence README
 "Emergency removal (break-glass)"). The cross-repository links resolve once
 the respective changes merge. It applies to a fence attached by an active
 node-agent; a dormant one never attaches it, but still reports a leftover
-graph (`ExecFenceOrphaned`). The `exec-fence-build` CI job builds the image,
-smoke-runs and tests `fence-provision` at the IG version `go.mod` pins, and
-runs the decoder contract test; the Go unit tests run with
+graph (`ExecFenceOrphaned`, or `ExecFenceRetired` for a proven retired
+one). The `exec-fence-build` CI job builds the image,
+smoke-runs and tests `fence-provision` at the IG version `go.mod` pins,
+runs the decoder contract test, and vets and tests the build without
+`fence_retirement_helper`; the Go unit tests run with
 `fence_retirement_helper`.
 
 **Known limitation:** after break-glass, or after an uninstall
@@ -1621,7 +1636,9 @@ None of the following turns enforcement off:
   crash-loops. Exec policies report Ready False `ExecFenceOrphaned` (not a
   false Ready), but nothing removes the fence. The way back is an
   authorized uninstall with the fence active first (or break-glass, below);
-  only then turn it off.
+  only then turn it off. The retired graph that uninstall leaves stays
+  pinned until a reboot; a dormant agent proves it retired and reports
+  `ExecFenceRetired` with `Ready` kept, not `ExecFenceOrphaned`.
 - **Starting node-agent with `sandboxPolicy` disabled.** It removes
   `kubescape-sandbox` and its `sbx1_*` state map pins, but never the fence
   under `/sys/fs/bpf/kubescape/`.

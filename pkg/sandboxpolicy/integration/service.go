@@ -502,7 +502,7 @@ func (s *Service) FileWriteActivityStats() sandboxpolicy.FileWriteActivityStats 
 func serviceExecFence(ctx context.Context, hostRoot, fenceParent, procRoot string, inner sandboxpolicy.StatusWriter, provision func(context.Context) *execFenceProvision) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
 	gate := execFenceGate()
 	if !gate.Active {
-		fence, writer := dormantExecFence(hostRoot, fenceParent, gate.Problem, inner)
+		fence, writer := dormantExecFence(ctx, hostRoot, fenceParent, gate.Problem, inner)
 		return fence, writer, nil, nil
 	}
 	logger.L().Info("exec restart fence active (" + sandboxpolicy.ExecRestartFenceEnv + ")")
@@ -532,13 +532,20 @@ var errExecFenceDormant = errors.New("exec restart fence not enabled for this no
 // only reads (stat, statfs, readdir; it creates nothing) the fence parent in
 // the host bpffs and in the container's view (dormantFenceSetsAbsent: the
 // active fence's presence probe, except that a view with no bpffs mounted
-// proves absence): a fence-* entry, or an absence that cannot be proven (a
-// stat, statfs or read error), is a graph no agent owns that may deny exec in Strict
-// pods, so exec policies report ExecFenceOrphaned (Ready False). problem, a
-// gate configuration error, is reported too (with no leftover: Degraded
-// ExecFenceUnavailable). With neither, the fence leaves no trace: no
-// manager and inner unchanged.
-func dormantExecFence(hostRoot, fenceParent, problem string, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter) {
+// proves absence). With a fence-* entry it then asks IG, read-only, whether
+// the graph is retired (dormantRetiredFenceGraph): only when the container's
+// view is the host bpffs (execFenceHostBPF) and IG proves the only fence-*
+// entry is this object's enrolled graph, retired, is it a tombstone that
+// denies nothing. That is what the documented way off leaves (uninstall with
+// the fence active, then the fence turned off) until a reboot: exec policies
+// report ExecFenceRetired and ExecFenceUnavailable (Degraded) and Ready
+// stands, as with an active fence. Any other entry, an absence that cannot be
+// proven (a stat, statfs or read error), or a graph not proven retired is a
+// graph no agent owns that may deny exec in Strict pods, so exec policies
+// report ExecFenceOrphaned (Ready False). problem, a gate configuration
+// error, is reported too (with no leftover: Degraded ExecFenceUnavailable).
+// With neither, the fence leaves no trace: no manager and inner unchanged.
+func dormantExecFence(ctx context.Context, hostRoot, fenceParent, problem string, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter) {
 	if problem != "" {
 		logger.L().Warning("exec restart fence gate misconfigured; the fence stays off", helpers.String("problem", problem))
 	}
@@ -548,9 +555,26 @@ func dormantExecFence(hostRoot, fenceParent, problem string, inner sandboxpolicy
 	}
 	m := &ExecFenceManager{refusal: errExecFenceDormant, dormant: true, fallback: execFenceUnavailable, fallbackCause: problem}
 	if !absent {
+		var retired bool
+		var notRetired string
+		if why == "" {
+			retired, notRetired = dormantGraphRetired(ctx, hostRoot, filepath.Dir(fenceParent))
+		}
+		if retired {
+			cause := "a retired exec restart fence graph, which denies nothing, stays pinned until the node reboots, and the exec restart fence is not enabled for this node-agent"
+			if problem != "" {
+				cause += "; " + problem
+			}
+			m.retired = true
+			m.fallback, m.fallbackCause = execFenceRetiredFallback, cause
+			logger.L().Info("exec restart fence dormant over a retired fence graph; exec policies report "+ExecFenceRetiredReason, helpers.String("cause", cause))
+			return m, execFenceStatusWriter{inner: inner, fence: m}
+		}
 		pinned := "a fence graph is pinned on this node"
 		if why != "" {
 			pinned = "a fence graph may be pinned on this node (its absence cannot be proven: " + why + ")"
+		} else if notRetired != "" {
+			pinned = "a fence graph is pinned on this node (not proven retired: " + notRetired + ")"
 		}
 		cause := pinned + " but the exec restart fence is not enabled for this node-agent, so it may deny exec in Strict pods; re-enable nodeAgent.sandboxPolicy.fenceRetirement, or reboot or break-glass the node"
 		if problem != "" {
@@ -560,6 +584,17 @@ func dormantExecFence(hostRoot, fenceParent, problem string, inner sandboxpolicy
 		logger.L().Warning("exec restart fence dormant with a leftover fence graph; exec policies report "+ExecFenceOrphanedReason, helpers.String("cause", cause))
 	}
 	return m, execFenceStatusWriter{inner: inner, fence: m}
+}
+
+// dormantGraphRetired reports whether the leftover graph is proven retired:
+// viewRoot (the container's /sys/fs/bpf, where IG looks) must be the host
+// bpffs, and IG's read-only inspection must prove it. notRetired says why
+// not, "" for a graph IG found armed.
+func dormantGraphRetired(ctx context.Context, hostRoot, viewRoot string) (retired bool, notRetired string) {
+	if err := execFenceHostBPF(hostRoot, viewRoot); err != nil {
+		return false, err.Error()
+	}
+	return dormantRetiredFenceGraph(ctx)
 }
 
 // wireExecFence errors on a live other incarnation past the bounded retry,
