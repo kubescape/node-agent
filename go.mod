@@ -512,8 +512,8 @@ require (
 	zombiezen.com/go/sqlite v1.4.0 // indirect
 )
 
-// Pinned to the merge commit of kubescape/inspektor-gadget#58 (22d0fdb2f); main there includes #56.
-replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261202083122-22d0fdb2fb5d
+// TEMP: kubescape/inspektor-gadget#60 head (6726394), InspectNodeGraph; repin to its merge commit before merging.
+replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261202122820-67263944454f
 
 // Carried over from the inspektor-gadget fork go.mod; keep in sync with it.
 replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3

@@ -207,6 +207,28 @@ var fenceStatDev = func(path string) (uint64, error) {
 // which has no type to check, so the test is the same filesystem (st_dev)
 // only. With hostRoot "/" the paths are the same.
 func execFenceHostView(hostRoot, viewRoot, runView string) error {
+	if err := execFenceHostBPF(hostRoot, viewRoot); err != nil {
+		return err
+	}
+	hostRun := filepath.Join(hostRoot, "run")
+	hostDev, err := fenceStatDev(hostRun)
+	if err != nil {
+		return fmt.Errorf("cannot verify the host /run at %s: %w", hostRun, err)
+	}
+	viewDev, err := fenceStatDev(runView)
+	if err != nil {
+		return fmt.Errorf("cannot verify the container /run at %s: %w", runView, err)
+	}
+	if hostDev != viewDev {
+		return fmt.Errorf("container %s is not the host /run (%s): the per-boot fence record would be lost at every restart", runView, hostRun)
+	}
+	return nil
+}
+
+// execFenceHostBPF is execFenceHostView's bpffs half: viewRoot is the host
+// bpffs at hostRoot/sys/fs/bpf (bpffs, and the same filesystem). It only
+// stats and statfs's.
+func execFenceHostBPF(hostRoot, viewRoot string) error {
 	hostBPF := filepath.Join(hostRoot, "sys/fs/bpf")
 	typ, err := fenceFsType(hostBPF)
 	if err != nil {
@@ -225,18 +247,6 @@ func execFenceHostView(hostRoot, viewRoot, runView string) error {
 	}
 	if hostDev != viewDev {
 		return fmt.Errorf("container %s is not the host bpffs (%s): a private bpffs dies with the container", viewRoot, hostBPF)
-	}
-	hostRun := filepath.Join(hostRoot, "run")
-	hostDev, err = fenceStatDev(hostRun)
-	if err != nil {
-		return fmt.Errorf("cannot verify the host /run at %s: %w", hostRun, err)
-	}
-	viewDev, err = fenceStatDev(runView)
-	if err != nil {
-		return fmt.Errorf("cannot verify the container /run at %s: %w", runView, err)
-	}
-	if hostDev != viewDev {
-		return fmt.Errorf("container %s is not the host /run (%s): the per-boot fence record would be lost at every restart", runView, hostRun)
 	}
 	return nil
 }

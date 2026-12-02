@@ -16,3 +16,9 @@ var errExecFenceNotBuilt = errors.New("exec restart fence refused: this node-age
 func openExecFence(context.Context, string) (execFenceStartup, error) {
 	return nil, errExecFenceNotBuilt
 }
+
+// dormantRetiredFenceGraph cannot inspect a graph without fence support: a
+// leftover graph stays ExecFenceOrphaned. Replaced in tests.
+var dormantRetiredFenceGraph = func(context.Context) (bool, string) {
+	return false, errExecFenceNotBuilt.Error()
+}

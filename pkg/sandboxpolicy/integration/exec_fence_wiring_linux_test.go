@@ -58,6 +58,9 @@ func TestServiceExecFenceWiringByMode(t *testing.T) {
 		for _, active := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s active=%v", tc.name, active), func(t *testing.T) {
 				stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{Active: active})
+				// The dormant fence's IG inspection never reads this host's
+				// bpffs in a unit test; here it is an armed graph.
+				stubDormantRetired(t, func(context.Context) (bool, string) { return false, "" })
 				// A host root whose BPF LSM is active and whose cgroup mount is
 				// absent (not provably v1): the class depends only on the fence-*
 				// entries under it.

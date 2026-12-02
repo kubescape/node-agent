@@ -17,3 +17,23 @@ import (
 func openExecFence(ctx context.Context, _ string) (execFenceStartup, error) {
 	return rf.OpenDesignated(ctx)
 }
+
+// dormantRetiredFenceGraph is the dormant fence's read-only check of the
+// leftover graph in the container's bpffs (IG InspectNodeGraph: it creates,
+// writes and locks nothing). Only NodeGraphRetired is retired; an armed graph
+// gives "" and anything IG cannot prove gives its error. Replaced in tests.
+var dormantRetiredFenceGraph = func(ctx context.Context) (bool, string) {
+	state, err := rf.InspectNodeGraph(ctx)
+	switch {
+	case err != nil:
+		return false, err.Error()
+	case state == rf.NodeGraphRetired:
+		return true, ""
+	case state == rf.NodeGraphArmed:
+		return false, ""
+	default:
+		// Absent here, though the presence probe saw a fence-* entry: the
+		// two reads disagree, so nothing is proven.
+		return false, "the fence graph inspection found " + state.String()
+	}
+}
