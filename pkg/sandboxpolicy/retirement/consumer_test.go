@@ -303,6 +303,31 @@ func TestNoGraphOnlyForAbsentRootWithoutAdoption(t *testing.T) {
 	}
 }
 
+// The tombstone reclaim (node-agent passes fence-provision -reclaim-retired)
+// relies on this: a request whose status already lists this node as done
+// (Retired, NoGraph or AlreadyRetired, same UID and generation, from an
+// earlier agent on this node) still retires the graph a fresh agent adopted.
+// The consumer decides from R's spec and the fence, never from R's status.
+func TestAdoptedGraphRetiredEvenIfStatusListsNodeDone(t *testing.T) {
+	for _, phase := range []string{PhaseRetired, PhaseNoGraph, PhaseRefused} {
+		obj := testRequest(testSpec(), "r-uid")
+		done := Entry{Node: testNode, NodeUID: "node-uid", BootID: "boot-1", Phase: phase, RequestUID: "r-uid", ObservedGeneration: 1, KernelRetired: phase == PhaseRetired}
+		if err := unstructured.SetNestedSlice(obj.Object, []any{done.object()}, "status", "nodes"); err != nil {
+			t.Fatal(err)
+		}
+		if got := Entries(obj); len(got) != 1 || got[0].Phase != phase {
+			t.Fatalf("fixture status %+v", got)
+		}
+		r := newRig(t, newKube("3"), obj)
+		r.fence.adopted = true
+		r.c.Step(context.Background())
+		want := []string{"entry:Observed/", "retire", "statuses", "entry:Retired/"}
+		if got := r.t.list(); !reflect.DeepEqual(got, want) || r.fence.calls != 1 || !r.fence.retired {
+			t.Fatalf("status %s: order %v calls %d, want %v", phase, got, r.fence.calls, want)
+		}
+	}
+}
+
 // A crash or restart never calls the retire entry without a request.
 func TestNoRequestNeverCallsIG(t *testing.T) {
 	r := newRig(t, newKube("3"))

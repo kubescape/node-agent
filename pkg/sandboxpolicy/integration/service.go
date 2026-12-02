@@ -303,7 +303,9 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	// build's when the fence was not adopted.
 	var statusWriter sandboxpolicy.StatusWriter
 	var controllerFence sandboxpolicy.ExecFence
-	s.execFence, statusWriter, controllerFence, err = serviceExecFence(ctx, host.HostRoot, execFenceParent, host.HostProcFs, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic})
+	s.execFence, statusWriter, controllerFence, err = serviceExecFence(ctx, host.HostRoot, execFenceParent, host.HostProcFs, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic}, func(ctx context.Context) *execFenceProvision {
+		return provisionExecFence(ctx, options, execFenceReclaimGate{options: options, getenv: fenceRetirementGetenv, consumer: ownerRetire != nil})
+	})
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
@@ -442,6 +444,10 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	return s, nil
 }
 
+// execFenceRunView is the container's /run, where IG's provisioner and
+// designated open keep the per-boot record (fixed in IG).
+const execFenceRunView = "/run"
+
 // newServiceFileWrites builds the file-write activity counter and registers
 // it for open events. It counts only containers that selected returns (a
 // policy with the annotation selects them). A bad cap never stops
@@ -483,11 +489,32 @@ func (s *Service) FileWriteActivityStats() sandboxpolicy.FileWriteActivityStats 
 // nil interface, never a nil manager). A refusal is classified from the
 // host bpffs under hostRoot and from fenceParent, the fence-* directory the
 // designated open uses (execFenceParent); see nodeExecFenceProbes.
-func serviceExecFence(ctx context.Context, hostRoot, fenceParent, procRoot string, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
+// provision (nil: none) runs the node-local provisioner first, in the
+// designated build only; its outcome never blocks the open and only adds to
+// the classification's cause.
+//
+// Both the provisioner and the open use the bpffs at fenceParent's parent
+// (the container's /sys/fs/bpf) and the per-boot record under the
+// container's /run (execFenceRunView). Unless those are the host bpffs and
+// the host /run (execFenceHostView), neither runs: the refusal is classified
+// orphaned (fail closed), so a graph in a private bpffs, which dies with the
+// container, or a record that dies with it, is never created, adopted or
+// reported as restart protection.
+func serviceExecFence(ctx context.Context, hostRoot, fenceParent, procRoot string, inner sandboxpolicy.StatusWriter, provision func(context.Context) *execFenceProvision) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
 	if !sandboxpolicy.ExecFenceDesignatedBuild {
 		return nil, inner, nil, nil
 	}
-	fence := newExecFenceManagerProbed(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), openExecFence, nodeExecFenceProbes(hostRoot, fenceParent))
+	probes := nodeExecFenceProbes(hostRoot, fenceParent)
+	open := openExecFence
+	if viewErr := execFenceHostView(hostRoot, filepath.Dir(fenceParent), execFenceRunView); viewErr != nil {
+		why := execFenceNotOpenedCause + viewErr.Error()
+		logger.L().Warning("exec fence not provisioned or opened: the agent does not see the host bpffs and /run", helpers.Error(viewErr))
+		probes.graphAbsent = func() (bool, string) { return false, why }
+		open = func(context.Context, string) (execFenceStartup, error) { return nil, viewErr }
+	} else if provision != nil {
+		probes.provision = provision(ctx)
+	}
+	fence := newExecFenceManagerProbed(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), open, probes)
 	return wireExecFence(fence, inner)
 }
 

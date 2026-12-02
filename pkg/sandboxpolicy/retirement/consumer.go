@@ -249,6 +249,11 @@ func (c *Consumer) Step(ctx context.Context) {
 		c.state = &requestState{uid: obj.GetUID(), generation: obj.GetGeneration()}
 	}
 	st := c.state
+	// done is this process's own record. R's status (also entries an
+	// earlier agent on this node wrote) is never read: a fresh process
+	// retires the graph it adopted whenever a valid R exists, which the
+	// node-local tombstone reclaim relies on (integration
+	// execFenceReclaimGate).
 	if st.done {
 		return
 	}

@@ -16,6 +16,18 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// Cause and note texts the status message logic keys on.
+const (
+	// execFenceUnsupportedCause starts the cause of an unsupported node.
+	execFenceUnsupportedCause = "unsupported node: "
+	// execFenceNotOpenedCause starts the cause of a container that does not
+	// see the host bpffs; it already carries the refusal.
+	execFenceNotOpenedCause = "the exec restart fence was neither provisioned nor opened: "
+	// execFenceProvisionRefusedPrefix starts the provisioning summary of a
+	// refused run.
+	execFenceProvisionRefusedPrefix = "fence-provision refused "
+)
+
 // ExecFenceRetiredReason marks every exec-policy status on a node whose
 // exec restart fence was retired (sticky).
 const ExecFenceRetiredReason = "ExecFenceRetired"
@@ -99,6 +111,12 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 	}); ok {
 		fallback, cause = f.Fallback()
 	}
+	// The provisioning summary goes last, after the operator guidance, so
+	// that BoundCondition cuts it first.
+	provisionNote := ""
+	if p, ok := w.fence.(interface{ ProvisionNote() string }); ok && p.ProvisionNote() != "" {
+		provisionNote = "; " + p.ProvisionNote()
+	}
 	if refusal != nil {
 		if !fallback.runsEngine() {
 			// Unclassified (no startup class): fail closed as orphaned,
@@ -120,13 +138,32 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 		if fallback == execFenceOrphaned {
 			// Degraded too, so the final AgentStopping report (whose Ready
 			// is kept) still carries the orphan.
-			message := fmt.Sprintf("an exec restart fence graph exists but cannot be adopted (%v); exec policies are enforced only while node-agent runs, and %s until the node reboots or the fence is retired", refusal, execFenceOrphanedStopNote)
+			var message string
+			if strings.HasPrefix(cause, execFenceNotOpenedCause) {
+				// The cause already carries the refusal (nothing was inspected).
+				message = fmt.Sprintf("%s; exec policies are enforced only while node-agent runs, and %s until the node reboots or the fence is retired%s", cause, execFenceOrphanedStopNote, provisionNote)
+			} else {
+				why := refusal.Error()
+				if cause != "" {
+					why += "; " + cause
+				}
+				message = fmt.Sprintf("an exec restart fence graph exists but cannot be adopted (%s); exec policies are enforced only while node-agent runs, and %s until the node reboots or the fence is retired%s", why, execFenceOrphanedStopNote, provisionNote)
+			}
 			setExecFenceNotReady(status, ExecFenceOrphanedReason, message)
 			setExecFenceDegraded(status, ExecFenceOrphanedReason, message)
 			return w.inner.WriteStatus(ctx, copy)
 		}
 		// Ready from the engine stands.
-		setExecFenceDegraded(status, ExecFenceUnavailableReason, fmt.Sprintf("exec restart fence not adopted (%s: %v); exec policies are enforced only while node-agent runs, with no restart protection", cause, refusal))
+		// An unsupported-node cause is the proven evidence: the refusal
+		// (the absent graph) and the provisioner's refusal summary repeat it.
+		detail := fmt.Sprintf("%s: %v", cause, refusal)
+		if strings.HasPrefix(cause, execFenceUnsupportedCause) {
+			detail = cause
+			if strings.HasPrefix(provisionNote, "; "+execFenceProvisionRefusedPrefix) {
+				provisionNote = ""
+			}
+		}
+		setExecFenceDegraded(status, ExecFenceUnavailableReason, fmt.Sprintf("exec restart fence not adopted (%s); exec policies are enforced only while node-agent runs, with no restart protection%s", detail, provisionNote))
 		return w.inner.WriteStatus(ctx, copy)
 	}
 	if retired {

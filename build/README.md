@@ -31,6 +31,19 @@ docker buildx build \
   --push .
 ```
 
+### Designated Exec Restart Fence Build
+
+The designated fence build (see `docs/features/sandbox-policy.md`) compiles
+node-agent with the tags `fence_designated_agent,fence_retirement_helper`
+and ships IG's node-local fence provisioner as `/usr/bin/fence-provision`,
+built from the same Inspektor Gadget module version as node-agent:
+
+```bash
+docker buildx build --build-arg FENCE_DESIGNATED=true -t node-agent:fence -f build/Dockerfile --load .
+# or
+make docker-build FENCE_DESIGNATED=true
+```
+
 ### Debug Build
 
 Build with debug symbols and tools:
