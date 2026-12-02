@@ -160,6 +160,9 @@ type Service struct {
 	// sectionExporter queues the privilege, network and file verdicts apart
 	// from exec's, so section denies never fill exec's queue.
 	sectionExporter *sandboxpolicy.SectionExporter
+	// mappingExporter queues the executable-mapping verdicts apart from the
+	// other exec verdicts, so a mapping burst never fills exec's queue.
+	mappingExporter *sandboxpolicy.VerdictExporter
 	// fileWrites counts the write opens of containers selected by a policy
 	// with the file-write activity annotation.
 	fileWrites *sandboxpolicy.FileWriteActivity
@@ -276,6 +279,11 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		_ = r.Close()
 		return nil, err
 	}
+	s.mappingExporter, err = sandboxpolicy.NewVerdictExporter(sandboxpolicy.ExporterOptions{Capacity: 1024, Receivers: options.Receivers, Enricher: options.Enricher, ResolveBinding: s.resolveBinding})
+	if err != nil {
+		_ = r.Close()
+		return nil, err
+	}
 	source, err := igbackend.NewContainerdFullSource(options.ContainerdSocket, host.HostRoot, host.HostProcFs, filepath.Join(host.HostRoot, "sys/fs/cgroup"), igbackend.ImageIndexLimits{})
 	if err != nil {
 		_ = r.Close()
@@ -314,7 +322,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
 	s.health, _ = engine.(sharedHealth)
-	full, err := igbackend.NewFull(engine, source, s.exporter, s.report)
+	full, err := igbackend.NewFull(engine, source, sandboxpolicy.MappingVerdictSplit{Exec: s.exporter, Mapping: s.mappingExporter}, s.report)
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
@@ -727,6 +735,11 @@ func (s *Service) Start(ctx context.Context) error {
 	go func() {
 		if err := s.sectionExporter.Run(exporterCtx); err != nil && !errors.Is(err, context.Canceled) {
 			s.report(fmt.Errorf("sandbox section verdict exporter: %w", err))
+		}
+	}()
+	go func() {
+		if err := s.mappingExporter.Run(exporterCtx); err != nil && !errors.Is(err, context.Canceled) {
+			s.report(fmt.Errorf("sandbox mapping verdict exporter: %w", err))
 		}
 	}()
 	// It delivers each closed hour, and the open hours when the exporters stop.
