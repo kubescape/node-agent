@@ -1,0 +1,75 @@
+name: Exec Fence Build
+
+# Builds the single node-agent image, which always carries the exec restart
+# fence (node-agent with fence_retirement_helper, Go 1.27) and IG's node-local
+# fence provisioner (cmd/fence-provision, tags fence_retirement_helper +
+# fence_retirement_provisioner, Go 1.27, from the IG module version go.mod
+# pins), and tests the provisioner and node-agent's decoding of its outcome.
+# The fence is switched on at runtime (EXEC_RESTART_FENCE=enabled); the Go
+# unit tests (go-basic-tests) run with fence_retirement_helper.
+
+on:
+  pull_request:
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "**.go"
+      - "build/Dockerfile"
+      - ".github/workflows/exec-fence-build.yaml"
+
+permissions: read-all
+
+jobs:
+  image:
+    name: exec-fence-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PROVISION_TAGS: fence_retirement_helper,fence_retirement_provisioner
+      PROVISION_PKG: github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        name: Setup Go
+        with:
+          go-version: "1.27.4"
+
+      # The Dockerfile copies tracers.tar; an empty stand-in is enough to
+      # build the binaries and check the image layout.
+      - name: Build the image
+        run: |
+          tar -cf tracers.tar --files-from /dev/null
+          docker build -f build/Dockerfile -t node-agent:fence-ci .
+
+      - name: Check the image ships fence-provision
+        run: |
+          id=$(docker create node-agent:fence-ci)
+          docker cp "$id:/usr/bin/fence-provision" "$RUNNER_TEMP/fence-provision"
+          docker rm "$id"
+          test -x "$RUNNER_TEMP/fence-provision"
+
+      - name: Refuse the removed FENCE_DESIGNATED build arg
+        run: |
+          if docker build -f build/Dockerfile --build-arg FENCE_DESIGNATED=true . > "$RUNNER_TEMP/designated.log" 2>&1; then
+            echo "FENCE_DESIGNATED=true built" >&2; exit 1
+          fi
+          grep -Eq "^#[0-9]+ [0-9.]+ FENCE_DESIGNATED is gone" "$RUNNER_TEMP/designated.log"
+
+      # Unprivileged, it refuses before touching the host and still prints
+      # its outcome and exits 0: the wire format node-agent decodes.
+      - name: Smoke-run fence-provision
+        run: |
+          out=$("$RUNNER_TEMP/fence-provision" -node=ci-node -namespace=kubescape -release=kubescape)
+          echo "$out"
+          echo "$out" | jq -e '.outcome == "refused" and .reason == "not-root" and .recorded == false'
+
+      # IG's provisioner, record and command tests at the pinned version
+      # (kernel tests skip without IG_RESTARTFENCE_KERNEL_TEST).
+      - name: Test IG fence provisioning
+        run: go test -tags "$PROVISION_TAGS" -count=1 -timeout 10m "$PROVISION_PKG/..."
+
+      # node-agent's decoding of the outcome against IG's own type.
+      - name: Test the provisioning contract
+        run: go test -tags "$PROVISION_TAGS" -count=1 -run '^TestFenceProvisionOutcomeContract$' ./pkg/sandboxpolicy/integration/

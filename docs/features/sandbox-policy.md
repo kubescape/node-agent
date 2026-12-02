@@ -1509,7 +1509,10 @@ are in IG's restart fence README
 "Emergency removal (break-glass)"). The cross-repository links resolve once
 the respective changes merge. It applies to a fence attached by an active
 node-agent; a dormant one never attaches it, but still reports a leftover
-graph (`ExecFenceOrphaned`).
+graph (`ExecFenceOrphaned`). The `exec-fence-build` CI job builds the image,
+smoke-runs and tests `fence-provision` at the IG version `go.mod` pins, and
+runs the decoder contract test; the Go unit tests run with
+`fence_retirement_helper`.
 
 **Known limitation:** after break-glass, or after an uninstall
 retirement, the node runs without exec restart protection until node-local

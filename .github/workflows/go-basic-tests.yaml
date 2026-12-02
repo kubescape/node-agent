@@ -116,13 +116,15 @@ jobs:
           git -C "$dir" log --oneline -1
           echo "ROOT_BARRIER_FORK_DIR=$dir" >> "$GITHUB_ENV"
 
+      # fence_retirement_helper: test the exec restart fence code that every
+      # image carries (build/Dockerfile); without it the fence is not compiled.
       - name: Test race conditions
         if: ${{ env.CGO_ENABLED == 1 }}
-        run: go test -exec sudo -v -race $(go list ${{ inputs.UNIT_TESTS_PATH }} | grep -v /e2e | grep -v /forkdrift)
+        run: go test -exec sudo -v -race -tags fence_retirement_helper $(go list -tags fence_retirement_helper ${{ inputs.UNIT_TESTS_PATH }} | grep -v /e2e | grep -v /forkdrift)
 
       - name: Test without race conditions
         if: ${{ env.CGO_ENABLED != 1 }}
-        run: go test -exec sudo -v $(go list ${{ inputs.UNIT_TESTS_PATH }} | grep -v /e2e | grep -v /forkdrift)
+        run: go test -exec sudo -v -tags fence_retirement_helper $(go list -tags fence_retirement_helper ${{ inputs.UNIT_TESTS_PATH }} | grep -v /e2e | grep -v /forkdrift)
 
       # Without sudo, so the test sees CI and ROOT_BARRIER_FORK_DIR: it fails
       # when it cannot compare.
