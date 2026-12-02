@@ -558,7 +558,7 @@ func dormantExecFence(ctx context.Context, hostRoot, fenceParent, problem string
 		var retired bool
 		var notRetired string
 		if why == "" {
-			retired, notRetired = dormantGraphRetired(ctx, hostRoot, filepath.Dir(fenceParent))
+			retired, notRetired = dormantGraphRetired(ctx, hostRoot, fenceParent)
 		}
 		if retired {
 			cause := "a retired exec restart fence graph, which denies nothing, stays pinned until the node reboots, and the exec restart fence is not enabled for this node-agent"
@@ -587,12 +587,28 @@ func dormantExecFence(ctx context.Context, hostRoot, fenceParent, problem string
 }
 
 // dormantGraphRetired reports whether the leftover graph is proven retired:
-// viewRoot (the container's /sys/fs/bpf, where IG looks) must be the host
-// bpffs, and IG's read-only inspection must prove it. notRetired says why
-// not, "" for a graph IG found armed.
-func dormantGraphRetired(ctx context.Context, hostRoot, viewRoot string) (retired bool, notRetired string) {
-	if err := execFenceHostBPF(hostRoot, viewRoot); err != nil {
+// the container's /sys/fs/bpf must be the host bpffs, its fence parent (where
+// IG looks) must be the very directory the host probe read (same device and
+// inode: a parent bind-mounted from elsewhere on the same bpffs is not), and
+// IG's read-only inspection must prove it. notRetired says why not, "" for
+// a graph IG found armed.
+func dormantGraphRetired(ctx context.Context, hostRoot, fenceParent string) (retired bool, notRetired string) {
+	if err := execFenceHostBPF(hostRoot, filepath.Dir(fenceParent)); err != nil {
 		return false, err.Error()
+	}
+	hostParent := filepath.Join(hostRoot, execFenceParent)
+	if hostParent != fenceParent {
+		host, err := fenceStatID(hostParent)
+		if err != nil {
+			return false, fmt.Sprintf("cannot stat the host fence parent %s: %v", hostParent, err)
+		}
+		view, err := fenceStatID(fenceParent)
+		if err != nil {
+			return false, fmt.Sprintf("cannot stat the container fence parent %s: %v", fenceParent, err)
+		}
+		if host != view {
+			return false, fmt.Sprintf("container %s is not the host fence parent %s", fenceParent, hostParent)
+		}
 	}
 	return dormantRetiredFenceGraph(ctx)
 }

@@ -191,6 +191,17 @@ var fenceStatDev = func(path string) (uint64, error) {
 	return uint64(st.Dev), nil
 }
 
+// fenceStatID is a directory's identity (device, inode), from stat, which
+// follows no final symlink trap here: both callers pass fixed parents
+// (replaced in tests).
+var fenceStatID = func(path string) ([2]uint64, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return [2]uint64{}, err
+	}
+	return [2]uint64{uint64(st.Dev), st.Ino}, nil
+}
+
 // execFenceHostView checks that viewRoot, the bpffs the active fence
 // provisions and opens the fence in (the container's own /sys/fs/bpf; the
 // provisioner child inherits the agent's mount namespace), is the host bpffs
