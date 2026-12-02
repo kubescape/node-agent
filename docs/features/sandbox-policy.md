@@ -58,7 +58,9 @@ ConfigMap key does):
   then turn it off). With a `fence-*` entry, the dormant agent asks IG
   (`restartfence.InspectNodeGraph`, read-only: it creates, writes and locks
   nothing) whether the graph is retired. Only when the container's
-  `/sys/fs/bpf` is the host bpffs, the only `fence-*` entry is the
+  `/sys/fs/bpf` is the host bpffs, its `/sys/fs/bpf/kubescape` is the very
+  directory the host view shows (same device and inode, so not a directory
+  bind-mounted from elsewhere), the only `fence-*` entry is the
   enrolled graph of this image's fence object and this boot, and its state
   is retired, does it report what an active agent reports for that graph:
   `Degraded` `ExecFenceRetired` and `ExecFenceUnavailable`, with `Ready`

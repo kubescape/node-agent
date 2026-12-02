@@ -109,7 +109,16 @@ func newDormantRig(t *testing.T, fsType func(string) (int64, error)) *dormantRig
 	}
 	t.Cleanup(func() { fenceProvisionCommand = prevCommand })
 	stubDormantRetired(t, func(context.Context) (bool, string) { return false, "" })
+	// One fence parent seen in both views by default.
+	stubFenceStatID(t, func(string) ([2]uint64, error) { return [2]uint64{1, 7}, nil })
 	return r
+}
+
+func stubFenceStatID(t *testing.T, stat func(string) ([2]uint64, error)) {
+	t.Helper()
+	prev := fenceStatID
+	fenceStatID = stat
+	t.Cleanup(func() { fenceStatID = prev })
 }
 
 // stubDormantRetired replaces IG's read-only graph inspection (an armed graph
@@ -443,6 +452,9 @@ func TestDormantOverRetiredGraph(t *testing.T) {
 		name, why string
 		// statDev splits the container view from the host bpffs.
 		privateView bool
+		// The container's fence parent is another directory on the same
+		// bpffs (bind-mounted from elsewhere): Copilot on #1209.
+		otherParent bool
 		// The inspection must not run: the view is not the host's.
 		wantCalls  int
 		wantPinned string
@@ -451,6 +463,8 @@ func TestDormantOverRetiredGraph(t *testing.T) {
 			wantPinned: "a fence graph is pinned on this node (not proven retired: fence entries other than the enrolled graph: fence-v3-enrolled-v1, fence-v3-enrolled-v1_tmp)"},
 		{name: "armed", wantCalls: 1, wantPinned: "a fence graph is pinned on this node"},
 		{name: "private bpffs in the container", privateView: true,
+			wantPinned: "a fence graph is pinned on this node (not proven retired: container "},
+		{name: "fence parent bind-mounted from elsewhere on the host bpffs", otherParent: true,
 			wantPinned: "a fence graph is pinned on this node (not proven retired: container "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -463,6 +477,15 @@ func TestDormantOverRetiredGraph(t *testing.T) {
 						return 1, nil
 					}
 					return 2, nil
+				})
+			}
+			if tc.otherParent {
+				hostParent := filepath.Join(r.host, execFenceParent)
+				stubFenceStatID(t, func(path string) ([2]uint64, error) {
+					if path == hostParent {
+						return [2]uint64{1, 7}, nil
+					}
+					return [2]uint64{1, 8}, nil
 				})
 			}
 			calls := 0

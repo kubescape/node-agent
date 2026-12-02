@@ -61,6 +61,7 @@ func TestServiceExecFenceWiringByMode(t *testing.T) {
 				// The dormant fence's IG inspection never reads this host's
 				// bpffs in a unit test; here it is an armed graph.
 				stubDormantRetired(t, func(context.Context) (bool, string) { return false, "" })
+				stubFenceStatID(t, func(string) ([2]uint64, error) { return [2]uint64{1, 7}, nil })
 				// A host root whose BPF LSM is active and whose cgroup mount is
 				// absent (not provably v1): the class depends only on the fence-*
 				// entries under it.
