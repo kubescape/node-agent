@@ -1,4 +1,4 @@
-//go:build linux && fence_designated_agent && fence_retirement_helper && go1.27
+//go:build linux && fence_retirement_helper && go1.27
 
 // Copyright 2026 The Kubescape authors
 // SPDX-License-Identifier: Apache-2.0
@@ -17,12 +17,12 @@ import (
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/retirement"
 )
 
-// The designated build wires IG's owner-retire entry; its ErrGraphLocked
+// A build with fence support wires IG's owner-retire entry; its ErrGraphLocked
 // (and only it) becomes the consumer's bounded-retry signal; the receipt
 // is passed on only on success.
 func TestDesignatedOwnerRetireMapping(t *testing.T) {
 	if ownerRetire == nil {
-		t.Fatal("designated build has no owner-retire entry")
+		t.Fatal("a build with fence support has no owner-retire entry")
 	}
 	saved := rfRetireDesignatedByOwner
 	defer func() { rfRetireDesignatedByOwner = saved }()

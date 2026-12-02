@@ -1,4 +1,4 @@
-//go:build linux && fence_designated_agent && fence_retirement_helper && go1.27
+//go:build linux && fence_retirement_helper && go1.27
 
 // Copyright 2026 The Kubescape authors
 // SPDX-License-Identifier: Apache-2.0
@@ -12,7 +12,7 @@ import (
 
 // The child-process flow on a real kernel: IG's fence-provision command
 // creates (or finds) this boot's graph and record, a second run is a no-op,
-// and the designated open adopts the graph. It changes the HOST
+// and the fence open adopts the graph. It changes the HOST
 // (/sys/fs/bpf/kubescape, /run/kubescape/fence-enrollment-v1): run it only
 // on a disposable BPF LSM VM, as root, with the command built from this
 // module's IG version, for example
@@ -20,7 +20,7 @@ import (
 //	go build -tags fence_retirement_helper,fence_retirement_provisioner -o /tmp/fence-provision \
 //	  github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence/cmd/fence-provision
 //	go test -exec "sudo env NODE_AGENT_FENCE_PROVISION_KERNEL_TEST=1 FENCE_PROVISION_BIN=/tmp/fence-provision" \
-//	  -tags fence_designated_agent,fence_retirement_helper -run TestFenceProvisionKernel ./pkg/sandboxpolicy/integration/
+//	  -tags fence_retirement_helper -run TestFenceProvisionKernel ./pkg/sandboxpolicy/integration/
 //
 // The graph is left registered but unarmed (Close without Arm); the next
 // run on that boot is a no-op.

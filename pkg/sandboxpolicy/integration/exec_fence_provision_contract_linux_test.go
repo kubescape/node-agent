@@ -15,7 +15,7 @@ import (
 
 // The serving binary decodes fence-provision's stdout without linking the
 // provisioner. This contract test links it (fence_retirement_provisioner,
-// test binary only; the fence-designated-build CI job runs it) and checks
+// test binary only; the exec-fence-build CI job runs it) and checks
 // node-agent's decoder and unsupported-node reasons against IG's own type:
 // every outcome IG can print decodes, and node-agent's "unsupported" is
 // exactly IG's ErrUnsupportedNode mapping.

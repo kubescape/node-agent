@@ -31,18 +31,15 @@ docker buildx build \
   --push .
 ```
 
-### Designated Exec Restart Fence Build
+### Exec Restart Fence
 
-The designated fence build (see `docs/features/sandbox-policy.md`) compiles
-node-agent with the tags `fence_designated_agent,fence_retirement_helper`
-and ships IG's node-local fence provisioner as `/usr/bin/fence-provision`,
-built from the same Inspektor Gadget module version as node-agent:
-
-```bash
-docker buildx build --build-arg FENCE_DESIGNATED=true -t node-agent:fence -f build/Dockerfile --load .
-# or
-make docker-build FENCE_DESIGNATED=true
-```
+Every image carries the exec restart fence (see
+`docs/features/sandbox-policy.md`): node-agent is built with the tag
+`fence_retirement_helper`, and IG's node-local fence provisioner ships as
+`/usr/bin/fence-provision`, built from the same Inspektor Gadget module
+version as node-agent. The fence stays dormant unless the DaemonSet sets
+`EXEC_RESTART_FENCE=enabled`. The former `FENCE_DESIGNATED` build argument is
+gone; setting it fails the build.
 
 ### Debug Build
 
@@ -109,7 +106,7 @@ docker buildx build \
 | Image | Dockerfile | Description |
 |-------|------------|-------------|
 | `node-agent:latest` | `Dockerfile` | Production image, minimal size |
-| `node-agent:debug` | `Dockerfile.debug` | Includes debug tools (delve, shell) |
+| `node-agent:debug` | `Dockerfile.debug` | Includes debug tools (delve, shell); like the release image, it ships `/usr/bin/fence-provision` |
 
 ## Building Gadgets
 

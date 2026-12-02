@@ -219,10 +219,9 @@ func TestExecFenceContextEndsAfterRetryWait(t *testing.T) {
 				if _, _, controllerFence, err := wireExecFence(m, &fenceStatusCapture{}); !errors.Is(err, context.Canceled) || controllerFence != nil {
 					t.Fatalf("wiring: %v %v; want the context error", controllerFence, err)
 				}
-				if sandboxpolicy.ExecFenceDesignatedBuild {
-					if _, err := productEngine(m, func(error) {}, func() (igbackend.FullEngine, error) { built = true; return nil, nil }); err != nil || built {
-						t.Fatalf("productEngine built %v, err %v", built, err)
-					}
+				stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{Active: true})
+				if _, err := productEngine(m, func(error) {}, func() (igbackend.FullEngine, error) { built = true; return nil, nil }); err != nil || built {
+					t.Fatalf("productEngine built %v, err %v", built, err)
 				}
 			})
 		}
@@ -307,7 +306,7 @@ func (f fallbackFence) Fallback() (execFenceFallback, string) { return f.fallbac
 func (f fallbackFence) Retired() bool                         { return f.retired || errors.Is(f.refusal, rf.ErrRetired) }
 
 // Only an adopted fence coordinates the controller; any fallback leaves no
-// controller ExecFence, so routes publish as in the default build.
+// controller ExecFence, so routes publish as with a dormant fence.
 func TestWireExecFenceControllerOnlyWhenAdopted(t *testing.T) {
 	adopted := newExecFenceManagerProbed(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
 		return &startupFenceFake{calls: &[]string{}}, nil
@@ -442,7 +441,7 @@ func TestExecFenceNodeUnsupported(t *testing.T) {
 }
 
 // Close of a service whose product engine ran without the fence writes the
-// default build's withdrawn AgentStopping, never arms and never claims
+// withdrawn AgentStopping, never arms and never claims
 // fencing, for every engine-running fallback. With an orphaned graph (not
 // retired by this agent) the message adds that it keeps denying.
 func TestServiceCloseWithoutAdoptedFenceReportsWithdrawn(t *testing.T) {
@@ -504,9 +503,18 @@ func (g *guardRecorder) SetNativeChangeGuard(igbackend.NativeChangeGuard) error 
 }
 
 // Only an adopted fence gets the backend's attester and becomes its native
-// change guard (designated build); a fallback manager gets neither, and the
-// default build never does.
+// change guard (active fence); a fallback manager gets neither, and a dormant
+// fence never does.
 func TestGuardNativeChangesOnlyWhenAdopted(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		t.Run(fmt.Sprintf("active=%v", active), func(t *testing.T) {
+			stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{Active: active})
+			guardNativeChangesByAdoption(t, active)
+		})
+	}
+}
+
+func guardNativeChangesByAdoption(t *testing.T, active bool) {
 	adopted := newExecFenceManagerProbed(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
 		return &startupFenceFake{calls: &[]string{}}, nil
 	}, fakeExecFenceProbes(false, ""))
@@ -526,7 +534,7 @@ func TestGuardNativeChangesOnlyWhenAdopted(t *testing.T) {
 		m.mu.Lock()
 		attester := m.attester
 		m.mu.Unlock()
-		want := sandboxpolicy.ExecFenceDesignatedBuild && name == "adopted"
+		want := active && name == "adopted"
 		if (len(g.calls) == 1) != want || (attester != nil) != want {
 			t.Fatalf("%s: guard calls %v, attester %v; want set %v", name, g.calls, attester, want)
 		}
@@ -534,7 +542,7 @@ func TestGuardNativeChangesOnlyWhenAdopted(t *testing.T) {
 }
 
 // The refresh snapshots bindings with the fence census only for an adopted
-// fence; a fallback manager snapshots as the default build.
+// fence; a fallback manager snapshots as a dormant fence.
 func TestRefreshBindingSnapshotByAdoption(t *testing.T) {
 	for name, adopt := range map[string]bool{"adopted": true, "fallback": false} {
 		t.Run(name, func(t *testing.T) {

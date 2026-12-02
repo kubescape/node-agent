@@ -385,19 +385,12 @@ func TestServiceStartWaitsForExporterBeforeClose(t *testing.T) {
 }
 
 // unfencedStopReason and unfencedStopMessage are the final Ready report of a
-// Close without an exec fence: AgentStopping (enforcement withdrawn), as before
-// the fence, in the default build; AgentStoppingUnconfirmed in the designated
-// build.
-func unfencedStopReason() string {
-	if sandboxpolicy.ExecFenceDesignatedBuild {
-		return sandboxpolicy.AgentStoppingUnconfirmedReason
-	}
-	return sandboxpolicy.AgentStoppingReason
-}
+// Close without an exec fence manager by these tests' controllers, built
+// without Options.ExecRestartFence: AgentStopping (enforcement withdrawn), as
+// before the fence. The active fence's AgentStoppingUnconfirmed is covered by
+// sandboxpolicy's TestStopReportingWithoutFenceByMode.
+func unfencedStopReason() string { return sandboxpolicy.AgentStoppingReason }
 
 func unfencedStopMessage() string {
-	if sandboxpolicy.ExecFenceDesignatedBuild {
-		return "node-agent is stopping; active exec restart fencing is not attested"
-	}
 	return "node-agent is stopping; enforcement is withdrawn until it restarts"
 }

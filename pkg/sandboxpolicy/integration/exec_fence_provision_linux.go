@@ -25,7 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// The designated build runs IG's node-local provisioner (cmd/fence-provision,
+// The active fence runs IG's node-local provisioner (cmd/fence-provision,
 // built with fence_retirement_helper,fence_retirement_provisioner from the
 // same IG module as this binary) as a child process before it opens the
 // fence, so the graph-creation code is never linked into the serving binary.
@@ -62,8 +62,8 @@ const (
 	// command is never killed before its own 60 s bound) and retries never
 	// lengthen the worst case.
 	execFenceProvisionBudget = execFenceReclaimAPITimeout + execFenceProvisionTimeout + execFenceProvisionWaitDelay
-	// execFenceProvisionPath is where the designated image ships the command
-	// (build/Dockerfile, FENCE_DESIGNATED). Fixed, not configurable: it must
+	// execFenceProvisionPath is where the image ships the command
+	// (build/Dockerfile). Fixed, not configurable: it must
 	// be built from the same IG module as this binary.
 	execFenceProvisionPath = "/usr/bin/fence-provision"
 )
@@ -365,7 +365,7 @@ var provisionClock = struct {
 	sleep func(context.Context, time.Duration) error
 }{time.Now, sleepContext}
 
-// provisionExecFence runs the provisioner before the designated open,
+// provisionExecFence runs the provisioner before the fence open,
 // retrying a transient result (see transient) at most
 // execFenceProvisionAttempts runs in all, within execFenceProvisionBudget.
 // The reclaim gate is decided once, before the first run, and every run gets

@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -62,7 +63,7 @@ func TestServiceCloseArmsFenceBeforePinsAndBackends(t *testing.T) {
 
 // An adopted fence that is not armed (retired here) is never reported as
 // armed. A refused fence (the product engine ran without it) reports the
-// default build's withdrawn AgentStopping.
+// withdrawn AgentStopping.
 func TestServiceCloseUnarmedFenceReportsUnconfirmed(t *testing.T) {
 	s, _, writer, calls := fencedStopService(t, rf.Snapshot{Owner: 17, Retired: true}, nil)
 	if err := s.Close(t.Context()); err != nil {
@@ -79,7 +80,7 @@ func TestServiceCloseUnarmedFenceReportsUnconfirmed(t *testing.T) {
 
 	refused, _, refusedWriter, _ := fencedStopService(t, rf.Snapshot{Owner: 17}, nil)
 	refused.execFence = newExecFenceManager(t.Context(), "unused", "unused", "unused", func(context.Context, string) (execFenceStartup, error) {
-		return nil, errors.New("not a designated build")
+		return nil, errors.New("not provisioned")
 	})
 	if err := refused.Close(t.Context()); err != nil {
 		t.Fatal(err)
@@ -127,31 +128,34 @@ func TestCleanupAfterProductArmsBeforeClosingBackends(t *testing.T) {
 		{"arm failed", errors.New("arm failed"), false, []string{"register", "snapshot", "arm", "close", "runtime-close"}},
 		{"refused", nil, true, []string{"backend-close", "runtime-close"}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			calls := []string{}
-			f := &startupFenceFake{calls: &calls, snapshot: rf.Snapshot{Owner: 17}, armErr: tc.armErr}
-			s := &Service{closeRuntime: func() error { calls = append(calls, "runtime-close"); return nil }}
-			s.execFence = newExecFenceManager(t.Context(), "unused", "unused", "unused", func(context.Context, string) (execFenceStartup, error) {
-				if tc.refused {
-					return nil, errors.New("not a designated build")
+		for _, active := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s active=%v", tc.name, active), func(t *testing.T) {
+				stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{Active: active})
+				calls := []string{}
+				f := &startupFenceFake{calls: &calls, snapshot: rf.Snapshot{Owner: 17}, armErr: tc.armErr}
+				s := &Service{closeRuntime: func() error { calls = append(calls, "runtime-close"); return nil }}
+				s.execFence = newExecFenceManager(t.Context(), "unused", "unused", "unused", func(context.Context, string) (execFenceStartup, error) {
+					if tc.refused {
+						return nil, errors.New("not provisioned")
+					}
+					return f, nil
+				})
+				b := &serviceTestBackend{onClose: func() { calls = append(calls, "backend-close") }}
+				setup := len(calls)
+				err := s.cleanupAfterProduct(t.Context(), b)
+				want, wantErr := tc.want, tc.armErr
+				if !active {
+					// A dormant fence has nothing to arm: cleanup only closes
+					// the backends and the runtime.
+					want, wantErr = append(calls[:setup:setup], "backend-close", "runtime-close"), nil
 				}
-				return f, nil
+				if !errors.Is(err, wantErr) || (wantErr == nil) != (err == nil) {
+					t.Fatalf("cleanupAfterProduct() = %v, want %v", err, wantErr)
+				}
+				if !reflect.DeepEqual(calls, want) {
+					t.Fatalf("calls %v, want %v", calls, want)
+				}
 			})
-			b := &serviceTestBackend{onClose: func() { calls = append(calls, "backend-close") }}
-			setup := len(calls)
-			err := s.cleanupAfterProduct(t.Context(), b)
-			want, wantErr := tc.want, tc.armErr
-			if !sandboxpolicy.ExecFenceDesignatedBuild {
-				// The default build has no fence (NewService never sets
-				// one): cleanup only closes the backends and the runtime.
-				want, wantErr = append(calls[:setup:setup], "backend-close", "runtime-close"), nil
-			}
-			if !errors.Is(err, wantErr) || (wantErr == nil) != (err == nil) {
-				t.Fatalf("cleanupAfterProduct() = %v, want %v", err, wantErr)
-			}
-			if !reflect.DeepEqual(calls, want) {
-				t.Fatalf("calls %v, want %v", calls, want)
-			}
-		})
+		}
 	}
 }
