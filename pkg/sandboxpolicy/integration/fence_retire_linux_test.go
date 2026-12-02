@@ -109,8 +109,9 @@ func hasRetiredReason(s *api.NodeStatus) bool {
 	return ok && c.Status == metav1.ConditionTrue && strings.Contains(c.Reason, ExecFenceRetiredReason)
 }
 
-// (f) On a retired graph the refusal branch carries both reasons and the
-// reinstall message.
+// (f) On a retired graph (an unclassified retired refusal) the product
+// engine's Ready stands, with Degraded ExecFenceRetired and
+// ExecFenceUnavailable.
 func TestExecFenceStatusRetiredRefusalCarriesBothReasons(t *testing.T) {
 	report := &api.SandboxPolicyNodeStatus{Status: &api.NodeStatus{AppliedGeneration: 3, Conditions: []metav1.Condition{
 		{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Ready"},
@@ -121,11 +122,11 @@ func TestExecFenceStatusRetiredRefusalCarriesBothReasons(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready, _ := condition(inner.last.Status, "Ready")
-	if ready.Status != metav1.ConditionFalse || ready.Reason != "ExecFenceAdoptionRefused" ||
-		!strings.Contains(ready.Message, "fence retired by a previous uninstall; reboot or break-glass required") {
+	if ready.Status != metav1.ConditionTrue || ready.Reason != "Ready" {
 		t.Fatalf("ready %+v", ready)
 	}
-	if !hasRetiredReason(inner.last.Status) || inner.last.Status.AppliedGeneration != 0 {
+	if degraded, _ := condition(inner.last.Status, "Degraded"); !hasRetiredReason(inner.last.Status) ||
+		degraded.Reason != ExecFenceRetiredReason+","+ExecFenceUnavailableReason || inner.last.Status.AppliedGeneration != 3 {
 		t.Fatalf("degraded missing: %+v", inner.last.Status)
 	}
 	// Another refusal is not retirement.
@@ -458,8 +459,9 @@ func TestBlockingStatusWriterDoesNotBlockFenceOperations(t *testing.T) {
 	<-done
 }
 
-// (d) A restarted agent on a retired graph: refusal + both reasons, then
-// Retired (AlreadyRetired) without any IG write.
+// (d) A restarted agent on a retired graph: refusal, the product engine runs
+// without the fence (Ready stands, Degraded ExecFenceRetired and
+// ExecFenceUnavailable), then Retired (AlreadyRetired) without any IG write.
 func TestRestartOnRetiredGraph(t *testing.T) {
 	var startup []string
 	m := newExecFenceManager(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
@@ -473,7 +475,9 @@ func TestRestartOnRetiredGraph(t *testing.T) {
 	s.refresh(t.Context())
 	got := storedStatus(t, s, api.NodeStatusName("policy-uid", "node-uid"))
 	ready, _ := condition(got, "Ready")
-	if ready.Reason != "ExecFenceAdoptionRefused" || !strings.Contains(ready.Message, "reboot or break-glass required") || !hasRetiredReason(got) {
+	degraded, _ := condition(got, "Degraded")
+	if ready.Status != metav1.ConditionTrue || !hasRetiredReason(got) || !strings.Contains(degraded.Reason, ExecFenceUnavailableReason) ||
+		!strings.Contains(degraded.Message, "retired by a previous uninstall") {
 		t.Fatalf("restart status %+v", got.Conditions)
 	}
 	calls := 0
@@ -595,15 +599,20 @@ func TestRetireBeforeFirstListingStaysPending(t *testing.T) {
 	}
 }
 
-// Adoption refused for another reason (graph present, not adoptable): the
-// entry is still tried; IG's confirm checks the enrolled receipt.
+// Adoption refused for another reason (graph present, not adoptable): exec
+// policies report ExecFenceOrphaned, and the entry is still tried; IG's
+// confirm checks the enrolled receipt. Once retired, the orphaned graph
+// denies nothing: Ready stands, Degraded ExecFenceRetired.
 func TestRetireTriedWhenAdoptionRefusedForAnotherReason(t *testing.T) {
-	m := newExecFenceManager(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
+	m := newExecFenceManagerProbed(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
 		return nil, errors.New("old ABI cannot be attested")
-	})
+	}, fakeExecFenceProbes(false, ""))
 	s, tap, _ := retiredService(t)
 	tap.inner = execFenceStatusWriter{inner: &sandboxpolicy.DynamicStatusWriter{Client: s.options.Dynamic}, fence: m}
 	s.refresh(t.Context())
+	if ready, _ := condition(storedStatus(t, s, api.NodeStatusName("policy-uid", "node-uid")), "Ready"); ready.Reason != ExecFenceOrphanedReason {
+		t.Fatalf("orphaned status %+v", ready)
+	}
 	calls := 0
 	c, log := newRetireConsumer(t, m, s.Controller, succeedingIG(&calls), retireRequest())
 	c.Step(t.Context())
@@ -612,7 +621,7 @@ func TestRetireTriedWhenAdoptionRefusedForAnotherReason(t *testing.T) {
 		t.Fatalf("calls %d entries %v", calls, got)
 	}
 	st := storedStatus(t, s, api.NodeStatusName("policy-uid", "node-uid"))
-	if ready, _ := condition(st, "Ready"); ready.Reason != "ExecFenceAdoptionRefused" || !hasRetiredReason(st) {
+	if ready, _ := condition(st, "Ready"); ready.Status != metav1.ConditionTrue || !hasRetiredReason(st) {
 		t.Fatalf("status %+v", st.Conditions)
 	}
 }

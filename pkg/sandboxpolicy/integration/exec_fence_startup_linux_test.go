@@ -102,7 +102,9 @@ func TestExecFenceStartupOpenRefusalIsStickyAndNeverRegisters(t *testing.T) {
 	}
 }
 
-func TestExecFenceStartupRegisterRefusalRetainedUntilHandleClose(t *testing.T) {
+// A registration refusal closes the opened handle at startup, without Arm
+// (after reading whether another incarnation is live).
+func TestExecFenceStartupRegisterRefusalClosesHandleWithoutArm(t *testing.T) {
 	refusal := errors.New("registration proof changed")
 	var calls []string
 	f := &startupFenceFake{calls: &calls, registerErr: refusal, snapshot: rf.Snapshot{Owner: 17}}
@@ -126,8 +128,8 @@ func TestExecFenceStartupRegisterRefusalRetainedUntilHandleClose(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"open", "register", "close"}; !reflect.DeepEqual(calls, want) {
-		t.Fatalf("calls = %v, want %v; no retry or protection publication", calls, want)
+	if want := []string{"open", "register", "snapshot", "close"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls = %v, want %v; no retry, arm or protection publication", calls, want)
 	}
 	if _, err := m.Snapshot(); err == nil {
 		t.Fatal("closed refused manager published a snapshot")

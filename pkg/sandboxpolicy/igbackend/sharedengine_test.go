@@ -805,17 +805,21 @@ func TestApplySharedNodeHealthNotStartedKeepsRefusal(t *testing.T) {
 	refused := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: ExecPolicyTooLarge, Message: "exec binding refused: exec policy p needs 257 cells; largest shared policy object holds 256"}
 	for _, tc := range []struct {
 		name       string
+		health     SharedNodeHealth
 		existing   []metav1.Condition
 		reason     string
 		inMessages []string
 	}{
-		{"refused before start", []metav1.Condition{refused}, ExecPolicyTooLarge, []string{"257 cells", "shared node not started"}},
-		{"no controller reason", nil, "SharedNodeNotStarted", []string{"shared node not started"}},
-		{"controller ready", []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Enforcing"}}, "SharedNodeNotStarted", []string{"shared node not started"}},
+		{"refused before start", SharedNodeHealth{}, []metav1.Condition{refused}, ExecPolicyTooLarge, []string{"257 cells", "shared node not started"}},
+		{"no controller reason", SharedNodeHealth{}, nil, "SharedNodeNotStarted", []string{"shared node not started"}},
+		{"controller ready", SharedNodeHealth{}, []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Enforcing"}}, "SharedNodeNotStarted", []string{"shared node not started"}},
+		{"controller unknown", SharedNodeHealth{}, []metav1.Condition{{Type: "Ready", Status: metav1.ConditionUnknown, Reason: "WitnessUnknown"}}, "SharedNodeNotStarted", []string{"shared node not started"}},
+		{"start failed wins", SharedNodeHealth{StartErr: errors.New("start boom")}, []metav1.Condition{refused}, "SharedNodeStartFailed", []string{"start boom"}},
+		{"attach refusal wins", SharedNodeHealth{AttachRefusal: errors.New("attach full")}, []metav1.Condition{refused}, "SharedNodeAttachCapacity", []string{"attach full"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status := &api.NodeStatus{Conditions: tc.existing}
-			ApplySharedNodeHealth(status, SharedNodeHealth{}, 1, now)
+			ApplySharedNodeHealth(status, tc.health, 1, now)
 			ready := status.Conditions[0]
 			if ready.Type != "Ready" || ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason {
 				t.Fatalf("ready %+v, want reason %s", ready, tc.reason)
@@ -1139,5 +1143,34 @@ func TestSharedNodeStartRetriesOnlyTheWitnessRace(t *testing.T) {
 	}
 	if _, err := startSharedNodeRetrying(ctx, fullruntime.SharedNodeConfig{}); loads != 1 || !errors.Is(err, context.Canceled) || !errors.Is(err, race) {
 		t.Fatalf("canceled: loads %d err %v", loads, err)
+	}
+}
+
+// IG's root contract adoption refusals carry node-agent's exec reasons;
+// other adoption refusals and other errors are unchanged.
+func TestAdoptionRefusalReason(t *testing.T) {
+	for reason, want := range map[string]string{fullruntime.AdoptionRootRefused: ExecContainerRootMoved, fullruntime.AdoptionUserNamespaceNotHost: ExecUserNamespaceNotHost} {
+		err := adoptionRefusalReason(fmt.Errorf("publish: %w", &fullruntime.ErrSharedAdoptionRefused{Reason: reason, Err: errors.New("finish")}))
+		var refused *sandboxpolicy.BindingRefusedError
+		if !errors.As(err, &refused) || refused.Reason != want || refused.Section != "exec" {
+			t.Fatalf("%s: %v", reason, err)
+		}
+		// An Audit-only plan reports this message as its Ready message: it
+		// says the refusal lasts until the container restarts.
+		if !strings.Contains(refused.Error(), "until the container restarts") {
+			t.Fatalf("%s: message %q", reason, refused.Error())
+		}
+		var adoption *fullruntime.ErrSharedAdoptionRefused
+		if !errors.As(err, &adoption) {
+			t.Fatalf("%s: the IG refusal must stay in the chain: %v", reason, err)
+		}
+	}
+	other := &fullruntime.ErrSharedAdoptionRefused{Reason: fullruntime.AdoptionCloneRefused}
+	var refused *sandboxpolicy.BindingRefusedError
+	if err := adoptionRefusalReason(other); err != other || errors.As(err, &refused) {
+		t.Fatalf("clone refusal changed: %v", err)
+	}
+	if adoptionRefusalReason(nil) != nil {
+		t.Fatal("nil changed")
 	}
 }

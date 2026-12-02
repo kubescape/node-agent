@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/runtime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // FullBindingLease is authenticated runtime evidence, never policy input. Origins
@@ -45,6 +48,58 @@ type fullRecord struct {
 	pending                   uint64
 	retiring                  bool
 	protocolFault             bool
+	pendingPolicies           []types.UID
+	// committed is the committed plan's policies and instance, for
+	// ExecRootStatus without r.mu (set at commit, under r.mu).
+	committed atomic.Pointer[fullCommitted]
+}
+
+type fullCommitted struct {
+	policies []types.UID
+	instance FullInstance
+}
+
+func planPolicies(plan sandboxpolicy.Plan) []types.UID {
+	out := make([]types.UID, len(plan.Policies))
+	for i, p := range plan.Policies {
+		out[i] = p.Identity.UID
+	}
+	return out
+}
+
+// fullRootReporter is an instance whose engine reports its binding's root
+// anchor (the shared engine).
+type fullRootReporter interface {
+	RootStatus() (mismatches uint64, anchored bool)
+}
+
+// ExecRootStatus reports the root anchor state of uid's committed bindings
+// (a terminal binding's commit is cleared: see Replace).
+func (b *FullBackend) ExecRootStatus(uid types.UID) (sandboxpolicy.ExecRootReport, bool) {
+	b.mu.Lock()
+	records := make([]*fullRecord, 0, len(b.records))
+	for _, r := range b.records {
+		records = append(records, r)
+	}
+	b.mu.Unlock()
+	var report sandboxpolicy.ExecRootReport
+	for _, r := range records {
+		c := r.committed.Load()
+		if c == nil || !slices.Contains(c.policies, uid) {
+			continue
+		}
+		reporter, ok := c.instance.(fullRootReporter)
+		if !ok {
+			continue
+		}
+		mismatches, anchored := reporter.RootStatus()
+		report.Bindings++
+		report.RootMismatches += mismatches
+		if !anchored {
+			report.Unanchored++
+		}
+	}
+	return report, report.Bindings > 0
 }
 
 // FullBackendMaxBindings includes owners awaiting cleanup.
@@ -242,6 +297,11 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		// so it is never Audit.
 		latchedAudit, cause := fullTerminal(r.instance)
 		audit := cause != nil && latchedAudit && sandboxpolicy.ExecPlanAuditOnly(plan)
+		if cause != nil {
+			// A terminal binding has no root anchor to report: its policy's
+			// Ready reason names it, ExecRootStatus no longer counts it.
+			r.committed.Store(nil)
+		}
 		var terminal *sandboxpolicy.ExecBindingTerminalError
 		if errors.As(resultErr, &terminal) {
 			terminal.Audit = audit
@@ -297,12 +357,12 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		if r.pending != 0 && r.instance.PendingGeneration() == 0 {
 			if err := r.catalog.Abort(r.pending); err != nil {
 				r.protocolFault = true
-				return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errors.Join(&sandboxpolicy.ExecBindingTerminalError{Err: terminal}, err)
+				return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errors.Join(terminalBindingError(terminal), err)
 			}
 			r.pending = 0
 			r.pendingRevision = ""
 		}
-		return result, errors.Join(&sandboxpolicy.ExecBindingTerminalError{Err: terminal}, pendingError(r))
+		return result, errors.Join(terminalBindingError(terminal), pendingError(r))
 	}
 	if r.pending != 0 && r.pendingRevision != plan.Revision && r.instance.Generation() != r.pending {
 		// An uncommitted candidate is not authority to publish a now-superseded
@@ -390,7 +450,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 			}
 			return result, err
 		}
-		r.lease, r.catalog, r.pending, r.pendingRevision = lease, catalog, generation, plan.Revision
+		r.lease, r.catalog, r.pending, r.pendingRevision, r.pendingPolicies = lease, catalog, generation, plan.Revision, planPolicies(plan)
 		// Acquisition is synchronous during Start. Ownership transfers exactly once;
 		// a failure before Acquire leaves the lease here for ordered cleanup.
 		acquire := func(ctx context.Context) (fullruntime.BindingLease, error) {
@@ -402,6 +462,8 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 			return owned, nil
 		}
 		origins := lease.ImageOrigins()
+		// A new instance has no committed root state until it commits.
+		r.committed.Store(nil)
 		r.instance, err = b.engine.Start(ctx, fmt.Sprintf("sandbox-full-%d-%d", binding.CgroupID, generation), FullStartConfig{Binding: binding, Program: program, Acquire: acquire, ImageOrigins: origins, Plan: plan}, func(raw RawFullVerdict) {
 			verdict, e := catalog.Decode(raw)
 			if e != nil {
@@ -420,7 +482,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 			} else if r.instance == nil && sharedTerminal(err) {
 				// IG refused the rebind of a withdrawn cgroup: terminal for
 				// the container's lifetime, refused again at each refresh.
-				err = &sandboxpolicy.ExecBindingTerminalError{Err: err}
+				err = terminalBindingError(err)
 			}
 			return result, errors.Join(err, b.stop(ctx, k, r))
 		}
@@ -435,6 +497,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		}
 		r.pending = generation
 		r.pendingRevision = plan.Revision
+		r.pendingPolicies = planPolicies(plan)
 		var publication fullruntime.PublicationResult
 		var e error
 		if updater, ok := r.instance.(FullPlanUpdater); ok {
@@ -484,6 +547,7 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 			return err
 		}
 		r.revision = r.pendingRevision
+		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance})
 	}
 	if r.instance.PendingGeneration() == 0 {
 		if !p.Committed {
@@ -512,6 +576,8 @@ func (b *FullBackend) stop(ctx context.Context, _ identity, r *fullRecord) error
 		}
 		b.retainKernelCounters(r.instance)
 		r.instance = nil
+		// A stopped instance reports no root state (ExecRootStatus).
+		r.committed.Store(nil)
 	}
 	if r.lease != nil {
 		if err := r.lease.Close(); err != nil {

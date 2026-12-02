@@ -9,7 +9,11 @@ import (
 )
 
 // The tagged designated build cannot choose a legacy root or create graph
-// pins. A refusal stays a refusal and keeps the product engine unavailable.
+// pins. A refusal stays a refusal for the process; newExecFenceManagerProbed
+// classifies it (execFenceFallback). Contrary to IG's "callers must refuse
+// readiness", the product engine then runs without the fence where nothing
+// can hold exec (Ready, Degraded ExecFenceUnavailable) or where an orphaned
+// graph remains (exec NotReady, ExecFenceOrphaned).
 func openExecFence(ctx context.Context, _ string) (execFenceStartup, error) {
 	return rf.OpenDesignated(ctx)
 }

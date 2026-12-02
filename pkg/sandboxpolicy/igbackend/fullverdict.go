@@ -26,9 +26,15 @@ type RawFullVerdict struct {
 	// optional within that ABI: HasTaskCookie reports its presence.
 	Shared                                   bool
 	ExecClass, Pass, Uncertain, FactsUnknown uint32
-	Scope, ExecID, LoadEpoch                 uint64
-	HasTaskCookie                            bool
-	TaskCookie                               uint64
+	// UncertainDeny (0/1, event field uncertain_deny): on an uncertain pass,
+	// the decision may deny: an Audit deny rule was left undecided by an
+	// UNKNOWN fact, or the Audit deny fallback was suppressed only because an
+	// Audit allow rule's match was UNKNOWN (IG FE_AUDIT_GLOBAL_SUPPRESS). IG
+	// never sets it on a fault or fail-closed event (error != 0).
+	UncertainDeny            uint32
+	Scope, ExecID, LoadEpoch uint64
+	HasTaskCookie            bool
+	TaskCookie               uint64
 	// Mapping marks an event of the executable-mapping gate (the "execmap"
 	// datasource, execmapverdict.go): Hook (1 mmap_file, 2 file_mprotect),
 	// MapReason (IG's enum em_cell), and the mapped file's Ino and Dev. It
@@ -47,7 +53,7 @@ const sharedVerdictPassUnknown = ^uint32(0)
 // none must be present. sharedVerdictTaskCookie is optional within them.
 // load_epoch is the agent's nonzero per-load epoch: task_cookie restarts on
 // every load, so an exec is keyed on (load_epoch, task_cookie, exec_id).
-var sharedVerdictFields = map[string]dsapi.Kind{"exec_class": dsapi.Kind_Uint32, "scope": dsapi.Kind_Uint64, "exec_id": dsapi.Kind_Uint64, "pass": dsapi.Kind_Uint32, "uncertain": dsapi.Kind_Uint32, "facts_unknown": dsapi.Kind_Uint32, "load_epoch": dsapi.Kind_Uint64}
+var sharedVerdictFields = map[string]dsapi.Kind{"exec_class": dsapi.Kind_Uint32, "scope": dsapi.Kind_Uint64, "exec_id": dsapi.Kind_Uint64, "pass": dsapi.Kind_Uint32, "uncertain": dsapi.Kind_Uint32, "facts_unknown": dsapi.Kind_Uint32, "uncertain_deny": dsapi.Kind_Uint32, "load_epoch": dsapi.Kind_Uint64}
 
 const sharedVerdictTaskCookie = "task_cookie"
 
@@ -189,6 +195,10 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 	if r.Shared && (r.LoadEpoch == 0 || r.ExecClass < 1 || r.ExecClass > 2 || r.Uncertain > 1 || (r.Pass > 5 && r.Pass != sharedVerdictPassUnknown)) {
 		return bad()
 	}
+	// uncertain_deny qualifies only an uncertain decision (never a fault).
+	if r.UncertainDeny > 1 || (r.UncertainDeny == 1 && (!r.Shared || r.Uncertain != 1 || r.Error != 0)) {
+		return bad()
+	}
 	for i := len(d.rules); i < 256; i++ {
 		if r.MatchedRules[i/64]&(uint64(1)<<uint(i%64)) != 0 {
 			return bad()
@@ -227,6 +237,12 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 	matchedPolicy := make([]bool, len(d.defaults))
 	for i, m := range d.rules {
 		if r.MatchedRules[i/64]&(uint64(1)<<uint(i%64)) != 0 {
+			// Deny overrides in the kernel, also under Audit isolation: a
+			// known matched deny rule always sets deny. Its bit with deny 0
+			// is a malformed event, uncertain or not.
+			if m.Action == api.ActionDeny && r.Deny == 0 {
+				return bad()
+			}
 			m.Origins = append([]string{}, m.Origins...)
 			out.Matches = append(out.Matches, m)
 			matchedPolicy[d.rulePolicy[i]] = true
@@ -250,6 +266,24 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 		}
 		out.Reason = "operational_error"
 		return out, nil // partial matches never imply a semantic decisive rule
+	}
+	if r.Shared && r.Uncertain == 1 {
+		// Audit isolation (IG FE_AUDIT_ISOLATION): a rule whose facts were
+		// UNKNOWN (for example a target path outside the binding's anchored
+		// root) neither matched nor failed the pass; the kernel decided on the
+		// rules it could evaluate and reported uncertain 1. The decision is
+		// not a known rule or default outcome: never matching_rule or
+		// section_default, and the matched set is partial. Verdict is the
+		// kernel's action; WouldDeny is the known Audit deny or, when no deny
+		// was taken, uncertain_deny: an undecided deny rule MAY deny.
+		out.Reason = "uncertain_facts"
+		out.MatchesComplete = false
+		if r.Deny == 1 {
+			out.WouldDeny = r.Mode == 1
+		} else {
+			out.WouldDeny = r.UncertainDeny == 1
+		}
+		return out, nil
 	}
 	deny, allowMode, denyMode := false, api.RuleAudit, api.RuleAudit
 	consider := func(action api.Action, mode api.RuleMode) {
@@ -406,7 +440,7 @@ func ReadFullVerdict(ds datasource.DataSource, data datasource.Data) (RawFullVer
 		return RawFullVerdict{}, err
 	}
 	if shared {
-		var errs [8]error
+		var errs [9]error
 		out.Shared = true
 		out.ExecClass, errs[0] = ds.GetField("exec_class").Uint32(data)
 		out.Scope, errs[1] = ds.GetField("scope").Uint64(data)
@@ -414,6 +448,7 @@ func ReadFullVerdict(ds datasource.DataSource, data datasource.Data) (RawFullVer
 		out.Pass, errs[3] = ds.GetField("pass").Uint32(data)
 		out.Uncertain, errs[4] = ds.GetField("uncertain").Uint32(data)
 		out.FactsUnknown, errs[5] = ds.GetField("facts_unknown").Uint32(data)
+		out.UncertainDeny, errs[8] = ds.GetField("uncertain_deny").Uint32(data)
 		out.LoadEpoch, errs[7] = ds.GetField("load_epoch").Uint64(data)
 		if cookie {
 			out.HasTaskCookie = true
