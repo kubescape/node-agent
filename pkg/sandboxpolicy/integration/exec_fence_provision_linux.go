@@ -488,9 +488,16 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 		logger.L().Warning("exec fence object digest check cannot read this image's fence object; comparing the chart's digest with fence-provision's only", helpers.String("declared", declared), helpers.Error(err))
 		image = ""
 	}
-	const guard = "the chart's upgrade guard did not protect this upgrade, and a graph from another object cannot be adopted (" + ExecFenceOrphanedReason + " until a reboot); set fenceObjectSHA256 to the image's digest"
+	const consequence = "the chart's upgrade guard did not protect this upgrade, and a graph from another object cannot be adopted (" + ExecFenceOrphanedReason + " until a reboot); "
+	guard := consequence + "set fenceObjectSHA256 to the image's digest"
+	imageSide := "this node-agent image's fence object (sha256 " + image + ")"
+	if image == "" {
+		// No digest to recommend: point at the release's documented one.
+		guard = consequence + "set fenceObjectSHA256 to the digest documented for this node-agent release"
+		imageSide = "the digest this release documents (this image's own fence object digest is unavailable)"
+	}
 	if !execFenceDigestPattern.MatchString(declared) {
-		message := fmt.Sprintf("chart fenceObjectSHA256 %s is malformed (not 64 lowercase hex) and cannot match this node-agent image's fence object (sha256 %s): %s", quotePreview(declared, execFenceDeclaredPreview), image, guard)
+		message := fmt.Sprintf("chart fenceObjectSHA256 %s is malformed (not 64 lowercase hex) and cannot match %s: %s", quotePreview(declared, execFenceDeclaredPreview), imageSide, guard)
 		logger.L().Warning("exec fence object digest declared by the chart is malformed", helpers.String("declared", declared), helpers.String("image", image))
 		return message
 	}
@@ -519,7 +526,11 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 	// others are prefixes (the Warning above has them in full), so the
 	// message fits after the ExecFenceRetired one in the 512-character
 	// condition message.
-	return fmt.Sprintf("chart fenceObjectSHA256 %s does not match %s: %s", shortDigest(declared), strings.Join(mismatched, " or "), guard)
+	against := strings.Join(mismatched, " or ")
+	if image == "" {
+		against += " (this image's own fence object digest is unavailable)"
+	}
+	return fmt.Sprintf("chart fenceObjectSHA256 %s does not match %s: %s", shortDigest(declared), against, guard)
 }
 
 // execFenceDeclaredPreview bounds a malformed declared value in the

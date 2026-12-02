@@ -765,7 +765,9 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   right after `ExecFenceRetired`, so the 128-character reason cut keeps it
   ahead of the engine's reasons. Unset or empty: no check. A dormant fence
   ignores the env. If this image's embedded object cannot be read, a Warning
-  says so and only `fence-provision`'s reported digest is compared.
+  says so and only `fence-provision`'s reported digest is compared; the
+  message then says the image's digest is unavailable and points at the
+  digest documented for the release instead.
 - Exec fence census not committed (active fence only, adopted): only exec
   is held, on every pod. No exec route is published or changed, exec keeps
   its last-good plan unconfirmed, and every active exec policy reports

@@ -62,6 +62,14 @@ func TestExecFenceObjectCheck(t *testing.T) {
 		{name: "a failed provisioning run is not compared", declared: digestImage, image: imageDigest(digestImage, nil), provision: &execFenceProvision{err: errors.New("crashed"), outcome: fenceProvisionOutcome{ObjectSHA256: digestOther}}},
 		{name: "malformed: uppercase", declared: strings.ToUpper(digestImage), image: imageDigest(digestImage, nil),
 			want: []string{`chart fenceObjectSHA256 "` + strings.ToUpper(digestImage)[:40] + `..." is malformed`, "sha256 " + digestImage, "set fenceObjectSHA256 to the image's digest"}},
+		// Copilot on #1210: without the image's digest no message prints
+		// an empty digest or recommends it.
+		{name: "malformed, image digest unavailable", declared: "abc", image: imageDigest("", errors.New("no fence object for this architecture")),
+			want:    []string{`"abc" is malformed`, "this image's own fence object digest is unavailable", "set fenceObjectSHA256 to the digest documented for this node-agent release"},
+			notWant: []string{"(sha256 )", "to the image's digest"}},
+		{name: "provisioner mismatch, image digest unavailable", declared: digestImage, image: imageDigest("", errors.New("no fence object for this architecture")), provision: provisionedObject(digestOther),
+			want:    []string{"does not match fence-provision's object (sha256 " + digestOther[:12] + "...) (this image's own fence object digest is unavailable)", "set fenceObjectSHA256 to the digest documented for this node-agent release"},
+			notWant: []string{"(sha256 )", "to the image's digest", "matches this node-agent's fence object"}},
 		{name: "malformed: short", declared: "abc", image: imageDigest(digestImage, nil), want: []string{`"abc" is malformed`}},
 		{name: "malformed: long value is capped", declared: strings.Repeat("x", 2000), image: imageDigest(digestImage, nil), want: []string{"is malformed", "set fenceObjectSHA256 to the image's digest"}},
 		// Copilot on #1210: %.80q bounded the input, not the escapes, so 80
@@ -229,6 +237,7 @@ func TestExecFenceObjectMismatchFitsAfterRetired(t *testing.T) {
 	for name, mismatch := range map[string]string{
 		"every digest differs": execFenceObjectCheck(digestThird, imageDigest(digestImage, nil), provisionedObject(digestOther)),
 		"provisioner only":     execFenceObjectCheck(digestImage, imageDigest(digestImage, nil), provisionedObject(digestOther)),
+		"no image digest":      execFenceObjectCheck(strings.Repeat(`\`, 2000), imageDigest("", errors.New("no fence object for this architecture")), provisionedObject(digestOther)),
 		"malformed, escapes":   execFenceObjectCheck(strings.Repeat(`\`, 2000), imageDigest(digestImage, nil), provisionedObject(digestOther)),
 		"malformed, multibyte": execFenceObjectCheck(strings.Repeat("é\x00", 500), imageDigest(digestImage, nil), nil),
 	} {
