@@ -31,10 +31,13 @@ import (
 // fence, so the graph-creation code is never linked into the serving binary.
 // The command creates a pristine graph and its per-boot record under
 // /run/kubescape/fence-enrollment-v1/ (or finds them: no-op), or refuses. It
-// never changes an armed or registered graph. Whatever it does, the agent
-// goes on to OpenDesignated: a refusal, a crash, a non-zero exit or a timeout
-// never blocks or restarts the agent; the open and the fallback
-// classification (classifyExecFenceRefusal) decide, and statuses only
+// never changes an armed or registered graph. A transient result (the
+// command failed or timed out, or refused "canceled") is retried, at most
+// execFenceProvisionAttempts runs within execFenceProvisionBudget; any other
+// outcome is final. Whatever the last run did, the agent goes on to
+// OpenDesignated: a refusal, a crash, a non-zero exit or a timeout never
+// blocks or restarts the agent; the open and the fallback classification
+// (classifyExecFenceRefusal) decide, once per process, and statuses only
 // append the outcome's summary (ExecFenceManager.ProvisionNote).
 const (
 	// execFenceProvisionTimeout bounds the child. The command bounds its own
@@ -49,6 +52,16 @@ const (
 	execFenceProvisionOutputLimit = 64 << 10
 	// execFenceReclaimAPITimeout bounds the API reads of the reclaim gate.
 	execFenceReclaimAPITimeout = 10 * time.Second
+	// execFenceProvisionAttempts caps the runs of the command per start.
+	execFenceProvisionAttempts = 3
+	// execFenceProvisionBudget bounds provisioning as a whole, from before
+	// the reclaim gate to the end of the last run: the gate's API reads plus
+	// one run's worst case (85 s). A run after the first starts only if its
+	// own worst case (execFenceProvisionTimeout + execFenceProvisionWaitDelay)
+	// still ends within the budget, so a run's bound is never shortened (the
+	// command is never killed before its own 60 s bound) and retries never
+	// lengthen the worst case.
+	execFenceProvisionBudget = execFenceReclaimAPITimeout + execFenceProvisionTimeout + execFenceProvisionWaitDelay
 	// execFenceProvisionPath is where the designated image ships the command
 	// (build/Dockerfile, FENCE_DESIGNATED). Fixed, not configurable: it must
 	// be built from the same IG module as this binary.
@@ -63,6 +76,10 @@ const (
 	fenceProvisionCreated = "created"
 	fenceProvisionNoOp    = "no-op"
 	fenceProvisionRefused = "refused"
+
+	// fenceProvisionCanceled: the command's own bound (or a signal) ended
+	// its run before it decided; the only refusal that is retried.
+	fenceProvisionCanceled = "canceled"
 
 	fenceProvisionUnsupportedArch = "unsupported-arch"
 	fenceProvisionBPFLSMInactive  = "bpf-lsm-inactive"
@@ -102,6 +119,27 @@ type execFenceProvision struct {
 	// objectSkew: the command's embedded fence object differs from this
 	// binary's (a mismatched image); the open then refuses the graph.
 	objectSkew bool
+	// attempts is the number of runs this result is the last of (0 or 1:
+	// one run).
+	attempts int
+}
+
+// transient reports a result worth another run: the command failed (could
+// not start, crashed, exited non-zero, timed out, printed no valid outcome)
+// or refused "canceled". Every other refusal (unsupported-*, retired,
+// stale-record, unadoptable-graph, pending-set, graph-without-record,
+// foreign-entry, record-mismatch, graph-parent, ...) and every success is
+// final.
+func (p *execFenceProvision) transient() bool {
+	return p.err != nil || (p.outcome.Outcome == fenceProvisionRefused && p.outcome.Reason == fenceProvisionCanceled)
+}
+
+// attemptsNote is " after N attempts" for a result of more than one run.
+func (p *execFenceProvision) attemptsNote() string {
+	if p.attempts > 1 {
+		return fmt.Sprintf(" after %d attempts", p.attempts)
+	}
+	return ""
 }
 
 // unsupported is the command's positive evidence of an unsupported node, or
@@ -126,12 +164,13 @@ func (p *execFenceProvision) String() string {
 		return ""
 	}
 	if p.err != nil {
-		return "fence-provision failed: " + p.err.Error()
+		return "fence-provision failed" + p.attemptsNote() + ": " + p.err.Error()
 	}
 	s := "fence-provision " + p.outcome.Outcome
 	if p.outcome.Reason != "" {
 		s += " " + p.outcome.Reason
 	}
+	s += p.attemptsNote()
 	if p.outcome.Detail != "" {
 		s += ": " + p.outcome.Detail
 	}
@@ -317,10 +356,24 @@ func (g execFenceReclaimGate) reclaimRetired(ctx context.Context) (bool, string)
 	return true, ""
 }
 
-// provisionExecFence runs the provisioner once, before the designated open.
-// Never fatal. Flags are passed as -name=value, so a value can never be read
-// as a flag.
+// execFenceProvisionBackoff[i] is the pause before run i+2.
+var execFenceProvisionBackoff = [execFenceProvisionAttempts - 1]time.Duration{1 * time.Second, 2 * time.Second}
+
+// provisionClock is the retry's clock (replaced in tests).
+var provisionClock = struct {
+	now   func() time.Time
+	sleep func(context.Context, time.Duration) error
+}{time.Now, sleepContext}
+
+// provisionExecFence runs the provisioner before the designated open,
+// retrying a transient result (see transient) at most
+// execFenceProvisionAttempts runs in all, within execFenceProvisionBudget.
+// The reclaim gate is decided once, before the first run, and every run gets
+// the same flags: a retry never re-reads the API, so the uninstall-race
+// reasoning of reclaimRetired holds unchanged. Never fatal. Flags are passed
+// as -name=value, so a value can never be read as a flag.
 func provisionExecFence(ctx context.Context, o ServiceOptions, gate execFenceReclaimGate) *execFenceProvision {
+	deadline := provisionClock.now().Add(execFenceProvisionBudget)
 	args := []string{"-node=" + o.NodeName, "-namespace=" + o.AgentNamespace}
 	if release := gate.getenv(retirement.EnvReleaseName); release != "" {
 		args = append(args, "-release="+release)
@@ -329,25 +382,53 @@ func provisionExecFence(ctx context.Context, o ServiceOptions, gate execFenceRec
 	if reclaim {
 		args = append(args, "-reclaim-retired")
 	}
-	p := runExecFenceProvision(ctx, execFenceProvisionPath, args, execFenceProvisionTimeout)
-	p.reclaimRetired, p.reclaimSkipped = reclaim, skipped
-	if p.err == nil && p.outcome.ObjectSHA256 != "" {
-		if object, err := rf.Object(); err == nil {
-			digest := sha256.Sum256(object)
-			p.objectSkew = p.outcome.ObjectSHA256 != hex.EncodeToString(digest[:])
+	for attempt := 1; ; attempt++ {
+		p := runExecFenceProvision(ctx, execFenceProvisionPath, args, execFenceProvisionTimeout)
+		p.attempts = attempt
+		p.reclaimRetired, p.reclaimSkipped = reclaim, skipped
+		if p.err == nil && p.outcome.ObjectSHA256 != "" {
+			if object, err := rf.Object(); err == nil {
+				digest := sha256.Sum256(object)
+				p.objectSkew = p.outcome.ObjectSHA256 != hex.EncodeToString(digest[:])
+			}
+		}
+		backoff, final := time.Duration(0), ""
+		switch {
+		case !p.transient():
+		case attempt == execFenceProvisionAttempts:
+			final = fmt.Sprintf("%d attempts made", attempt)
+		case ctx.Err() != nil:
+			final = "the start was canceled"
+		default:
+			backoff = execFenceProvisionBackoff[attempt-1]
+			if provisionClock.now().Add(backoff + execFenceProvisionTimeout + execFenceProvisionWaitDelay).After(deadline) {
+				backoff, final = 0, fmt.Sprintf("another attempt would not end within the %s provisioning budget", execFenceProvisionBudget)
+			}
+		}
+		logExecFenceProvision(&p, backoff, final)
+		if backoff == 0 || provisionClock.sleep(ctx, backoff) != nil {
+			return &p
 		}
 	}
-	logExecFenceProvision(&p)
-	return &p
 }
 
-func logExecFenceProvision(p *execFenceProvision) {
-	details := []helpers.IDetails{helpers.String("reclaimRetired", fmt.Sprint(p.reclaimRetired))}
+// logExecFenceProvision logs one run. retryIn > 0: it is retried after that
+// pause; otherwise the fence is opened next, and final (for a transient
+// result) says why it was not retried.
+func logExecFenceProvision(p *execFenceProvision, retryIn time.Duration, final string) {
+	next := "opening the fence anyway"
+	if retryIn > 0 {
+		next = "retrying in " + retryIn.String()
+	}
+	details := []helpers.IDetails{helpers.Int("attempt", p.attempts), helpers.String("reclaimRetired", fmt.Sprint(p.reclaimRetired))}
 	if p.reclaimSkipped != "" {
 		details = append(details, helpers.String("reclaimSkipped", p.reclaimSkipped))
 	}
+	if final != "" {
+		details = append(details, helpers.String("notRetried", final))
+	}
 	if p.err != nil {
-		logger.L().Warning("exec fence provisioning failed; opening the fence anyway", append(details, helpers.Error(p.err))...)
+		logger.L().Warning("exec fence provisioning failed; "+next, append(details, helpers.Error(p.err))...)
 		return
 	}
 	o := p.outcome
@@ -362,7 +443,7 @@ func logExecFenceProvision(p *execFenceProvision) {
 		details = append(details, helpers.String("reclaimed", o.Reclaimed.Kind+" "+o.Reclaimed.Set))
 	}
 	if o.Outcome == fenceProvisionRefused || p.objectSkew {
-		logger.L().Warning("exec fence provisioning refused; opening the fence anyway", append(details, helpers.String("objectSkew", fmt.Sprint(p.objectSkew)))...)
+		logger.L().Warning("exec fence provisioning refused; "+next, append(details, helpers.String("objectSkew", fmt.Sprint(p.objectSkew)))...)
 		return
 	}
 	logger.L().Info("exec fence provisioned", details...)

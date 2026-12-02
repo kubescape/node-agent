@@ -434,6 +434,10 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	return s, nil
 }
 
+// execFenceRunView is the container's /run, where IG's provisioner and
+// designated open keep the per-boot record (fixed in IG).
+const execFenceRunView = "/run"
+
 // serviceExecFence is NewService's build-dependent exec fence wiring. The
 // designated build attaches the fence (under hostRoot) and wraps the status
 // writer inner with the fence's status. Only an adopted fence coordinates the
@@ -449,19 +453,21 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 // the classification's cause.
 //
 // Both the provisioner and the open use the bpffs at fenceParent's parent
-// (the container's /sys/fs/bpf). Unless that is the host bpffs
-// (execFenceHostView), neither runs: the refusal is classified orphaned
-// (fail closed), so a graph in a private bpffs, which dies with the
-// container, is never created, adopted or reported as restart protection.
+// (the container's /sys/fs/bpf) and the per-boot record under the
+// container's /run (execFenceRunView). Unless those are the host bpffs and
+// the host /run (execFenceHostView), neither runs: the refusal is classified
+// orphaned (fail closed), so a graph in a private bpffs, which dies with the
+// container, or a record that dies with it, is never created, adopted or
+// reported as restart protection.
 func serviceExecFence(ctx context.Context, hostRoot, fenceParent, procRoot string, inner sandboxpolicy.StatusWriter, provision func(context.Context) *execFenceProvision) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
 	if !sandboxpolicy.ExecFenceDesignatedBuild {
 		return nil, inner, nil, nil
 	}
 	probes := nodeExecFenceProbes(hostRoot, fenceParent)
 	open := openExecFence
-	if viewErr := execFenceHostView(hostRoot, filepath.Dir(fenceParent)); viewErr != nil {
+	if viewErr := execFenceHostView(hostRoot, filepath.Dir(fenceParent), execFenceRunView); viewErr != nil {
 		why := execFenceNotOpenedCause + viewErr.Error()
-		logger.L().Warning("exec fence not provisioned or opened: the agent does not see the host bpffs", helpers.Error(viewErr))
+		logger.L().Warning("exec fence not provisioned or opened: the agent does not see the host bpffs and /run", helpers.Error(viewErr))
 		probes.graphAbsent = func() (bool, string) { return false, why }
 		open = func(context.Context, string) (execFenceStartup, error) { return nil, viewErr }
 	} else if provision != nil {

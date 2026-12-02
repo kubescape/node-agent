@@ -136,11 +136,15 @@ func stubFenceStatDev(t *testing.T, fn func(string) (uint64, error)) {
 }
 
 // The fence view (the container's /sys/fs/bpf) must be the host bpffs: the
-// host path is bpffs and both are the same filesystem (st_dev). Any doubt is
-// an error.
+// host path is bpffs and both are the same filesystem (st_dev). The
+// container's /run, which holds the per-boot record, must be the host /run
+// (same st_dev; a tmpfs has no type to check). Any doubt is an error.
 func TestExecFenceHostView(t *testing.T) {
-	const host, view = "/host", "/sys/fs/bpf"
+	const host, view, run = "/host", "/sys/fs/bpf", "/run"
 	statErr := errors.New("stat failed")
+	hostViews := func(bpf, run uint64) map[string]uint64 {
+		return map[string]uint64{"/host/sys/fs/bpf": 7, view: bpf, "/host/run": 5, "/run": run}
+	}
 	for _, tc := range []struct {
 		name    string
 		fsType  int64
@@ -149,12 +153,20 @@ func TestExecFenceHostView(t *testing.T) {
 		devErr  string // path whose stat fails
 		errPart string // "" : the host view
 	}{
-		{name: "host bpffs", fsType: unix.BPF_FS_MAGIC, devs: map[string]uint64{"/host/sys/fs/bpf": 7, view: 7}},
+		{name: "host bpffs and /run", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, 5)},
 		{name: "host bpffs not mounted", fsType: unix.SYSFS_MAGIC, devs: map[string]uint64{"/host/sys/fs/bpf": 7, view: 7}, errPart: "host bpffs not mounted"},
 		{name: "host statfs fails", fsErr: statErr, errPart: "cannot verify the host bpffs"},
 		{name: "private bpffs in the container", fsType: unix.BPF_FS_MAGIC, devs: map[string]uint64{"/host/sys/fs/bpf": 7, view: 9}, errPart: "is not the host bpffs"},
 		{name: "host stat fails", fsType: unix.BPF_FS_MAGIC, devs: map[string]uint64{view: 7}, devErr: "/host/sys/fs/bpf", errPart: "cannot verify the host bpffs"},
 		{name: "container stat fails", fsType: unix.BPF_FS_MAGIC, devs: map[string]uint64{"/host/sys/fs/bpf": 7}, devErr: view, errPart: "cannot verify the container bpffs"},
+		// /run: a custom mount set that drops the host /run loses the record
+		// at every restart.
+		{name: "private /run in the container", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, 6), errPart: "container /run is not the host /run (/host/run)"},
+		{name: "host /run stat fails", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, 5), devErr: "/host/run", errPart: "cannot verify the host /run at /host/run"},
+		{name: "container /run stat fails", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, 5), devErr: "/run", errPart: "cannot verify the container /run at /run"},
+		// The bpffs is checked first: a private bpffs is named even when /run
+		// is private too.
+		{name: "private bpffs and /run", fsType: unix.BPF_FS_MAGIC, devs: hostViews(9, 6), errPart: "is not the host bpffs"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prev := fenceFsType
@@ -175,7 +187,7 @@ func TestExecFenceHostView(t *testing.T) {
 				}
 				return dev, nil
 			})
-			err := execFenceHostView(host, view)
+			err := execFenceHostView(host, view, run)
 			if (tc.errPart == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.errPart)) {
 				t.Fatalf("execFenceHostView: %v, want %q", err, tc.errPart)
 			}
@@ -184,9 +196,10 @@ func TestExecFenceHostView(t *testing.T) {
 }
 
 // A container whose /sys/fs/bpf is not the host bpffs (the validator mounted
-// a private one): the designated build neither runs the provisioner nor opens
-// the fence, and fails closed as orphaned, never claiming restart protection
-// from a graph that dies with the container.
+// a private one), or whose /run is not the host /run (a custom mount set): the
+// designated build neither runs the provisioner nor opens the fence, and
+// fails closed as orphaned, never claiming restart protection from a graph or
+// a per-boot record that dies with the container.
 func TestServiceExecFencePrivateBPFFS(t *testing.T) {
 	if !sandboxpolicy.ExecFenceDesignatedBuild {
 		t.Skip("the default build has no fence")
@@ -194,43 +207,60 @@ func TestServiceExecFencePrivateBPFFS(t *testing.T) {
 	prev := fenceFsType
 	fenceFsType = func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil }
 	t.Cleanup(func() { fenceFsType = prev })
-	host, adopt := t.TempDir(), t.TempDir()
-	parent := filepath.Join(adopt, "kubescape")
-	stubFenceStatDev(t, func(p string) (uint64, error) {
-		if p == adopt {
-			return 2, nil
-		}
-		return 1, nil
-	})
-	inner := &sandboxpolicy.DynamicStatusWriter{}
-	fence, writer, controllerFence, err := serviceExecFence(t.Context(), host, parent, "/", inner, func(context.Context) *execFenceProvision {
-		t.Fatal("the provisioner ran on a private bpffs")
-		return nil
-	})
-	if err != nil || controllerFence != nil || fence == nil || fence.Adopted() || fence.kernel != nil {
-		t.Fatalf("wiring: fence %v, controller fence %v, err %v; want a refused manager", fence, controllerFence, err)
-	}
-	if refusal := fence.Refusal(); refusal == nil || !strings.Contains(refusal.Error(), "is not the host bpffs") {
-		t.Fatalf("refusal %v: want the view error (the fence was not opened)", refusal)
-	}
-	got, cause := fence.Fallback()
-	if got != execFenceOrphaned || !strings.Contains(cause, "neither provisioned nor opened") || fence.ProvisionNote() != "" {
-		t.Fatalf("fallback %v %q, note %q; want orphaned", got, cause, fence.ProvisionNote())
-	}
-	if _, ok := writer.(execFenceStatusWriter); !ok {
-		t.Fatalf("writer %T", writer)
-	}
-	report := &api.SandboxPolicyNodeStatus{Status: &api.NodeStatus{AppliedGeneration: 5, Conditions: []metav1.Condition{
-		{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled"},
-	}}}
-	capture := &fenceStatusCapture{}
-	if err := (execFenceStatusWriter{inner: capture, fence: fence}).WriteStatus(context.Background(), report); err != nil {
-		t.Fatal(err)
-	}
-	degraded, _ := condition(capture.last.Status, "Degraded")
-	viewErr := fence.Refusal().Error()
-	wantMsg := "the exec restart fence was neither provisioned nor opened: " + viewErr + "; exec policies are enforced only while node-agent runs, and " + execFenceOrphanedStopNote + " until the node reboots or the fence is retired"
-	if degraded.Message != wantMsg || strings.Count(degraded.Message, viewErr) != 1 || len(degraded.Message) >= api.MaxStatusDiagnosticLength {
-		t.Fatalf("message %q (%d chars), want %q", degraded.Message, len(degraded.Message), wantMsg)
+	for _, tc := range []struct {
+		name, private, errPart string
+	}{
+		{name: "private bpffs", errPart: "is not the host bpffs"},
+		{name: "private /run", private: execFenceRunView, errPart: "container /run is not the host /run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host, adopt := t.TempDir(), t.TempDir()
+			parent := filepath.Join(adopt, "kubescape")
+			private := tc.private
+			if private == "" {
+				private = adopt
+			}
+			stubFenceStatDev(t, func(p string) (uint64, error) {
+				if p == private {
+					return 2, nil
+				}
+				return 1, nil
+			})
+			inner := &sandboxpolicy.DynamicStatusWriter{}
+			fence, writer, controllerFence, err := serviceExecFence(t.Context(), host, parent, "/", inner, func(context.Context) *execFenceProvision {
+				t.Fatal("the provisioner ran on a private view")
+				return nil
+			})
+			if err != nil || controllerFence != nil || fence == nil || fence.Adopted() || fence.kernel != nil {
+				t.Fatalf("wiring: fence %v, controller fence %v, err %v; want a refused manager", fence, controllerFence, err)
+			}
+			if refusal := fence.Refusal(); refusal == nil || !strings.Contains(refusal.Error(), tc.errPart) {
+				t.Fatalf("refusal %v: want the view error %q (the fence was not opened)", refusal, tc.errPart)
+			}
+			got, cause := fence.Fallback()
+			if got != execFenceOrphaned || !strings.Contains(cause, "neither provisioned nor opened") || fence.ProvisionNote() != "" {
+				t.Fatalf("fallback %v %q, note %q; want orphaned", got, cause, fence.ProvisionNote())
+			}
+			if _, ok := writer.(execFenceStatusWriter); !ok {
+				t.Fatalf("writer %T", writer)
+			}
+			report := &api.SandboxPolicyNodeStatus{Status: &api.NodeStatus{AppliedGeneration: 5, Conditions: []metav1.Condition{
+				{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled"},
+			}}}
+			capture := &fenceStatusCapture{}
+			if err := (execFenceStatusWriter{inner: capture, fence: fence}).WriteStatus(context.Background(), report); err != nil {
+				t.Fatal(err)
+			}
+			ready, _ := condition(capture.last.Status, "Ready")
+			degraded, _ := condition(capture.last.Status, "Degraded")
+			viewErr := fence.Refusal().Error()
+			wantMsg := "the exec restart fence was neither provisioned nor opened: " + viewErr + "; exec policies are enforced only while node-agent runs, and " + execFenceOrphanedStopNote + " until the node reboots or the fence is retired"
+			if ready.Status != metav1.ConditionFalse || ready.Reason != ExecFenceOrphanedReason || degraded.Reason != ExecFenceOrphanedReason {
+				t.Fatalf("Ready %+v Degraded %+v; want Ready False %s", ready, degraded, ExecFenceOrphanedReason)
+			}
+			if degraded.Message != wantMsg || strings.Count(degraded.Message, viewErr) != 1 || len(degraded.Message) >= api.MaxStatusDiagnosticLength {
+				t.Fatalf("message %q (%d chars), want %q", degraded.Message, len(degraded.Message), wantMsg)
+			}
+		})
 	}
 }

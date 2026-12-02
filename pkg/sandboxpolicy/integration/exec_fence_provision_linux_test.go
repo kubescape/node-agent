@@ -518,3 +518,258 @@ func TestExecFenceProvisionNoteLast(t *testing.T) {
 		})
 	}
 }
+
+// fakeProvisionClock replaces the retry's clock: sleeping advances it, and
+// so does each fake run (its duration).
+type fakeProvisionClock struct {
+	now       time.Time
+	sleeps    []time.Duration
+	runStarts []time.Time
+}
+
+func stubProvisionClock(t *testing.T) *fakeProvisionClock {
+	t.Helper()
+	c := &fakeProvisionClock{now: time.Unix(1_000_000, 0)}
+	saved := provisionClock
+	provisionClock.now = func() time.Time { return c.now }
+	provisionClock.sleep = func(ctx context.Context, d time.Duration) error {
+		c.sleeps = append(c.sleeps, d)
+		c.now = c.now.Add(d)
+		return ctx.Err()
+	}
+	t.Cleanup(func() { provisionClock = saved })
+	return c
+}
+
+// fakeRun is one fake run of the command: how long it takes and what it
+// leaves.
+type fakeRun struct {
+	took   time.Duration
+	stdout string
+	err    error
+}
+
+var (
+	runCreated = fakeRun{took: 400 * time.Millisecond, stdout: `{"format":1,"outcome":"created","bootID":"b","birth":"aa","recorded":true}`}
+	runCrashed = fakeRun{took: 50 * time.Millisecond, err: errors.New("signal: segmentation fault")}
+	runExit3   = fakeRun{took: 50 * time.Millisecond, stdout: `{"format":1,"outcome":"created"}`, err: errors.New("exit status 3")}
+	runGarbage = fakeRun{took: 50 * time.Millisecond, stdout: "not json"}
+)
+
+func refusedRun(reason string) fakeRun {
+	return fakeRun{took: 30 * time.Millisecond, stdout: `{"format":1,"outcome":"refused","reason":"` + reason + `","detail":"d","recorded":true}`}
+}
+
+// stubFenceProvisionRuns plays runs in order (the last one repeats) on the
+// fake clock and records every run's arguments.
+func stubFenceProvisionRuns(t *testing.T, c *fakeProvisionClock, runs ...fakeRun) *[][]string {
+	t.Helper()
+	var calls [][]string
+	stubFenceProvisionCommand(t, func(_ context.Context, _ string, args []string) ([]byte, []byte, error) {
+		r := runs[min(len(calls), len(runs)-1)]
+		calls = append(calls, slices.Clone(args))
+		c.runStarts = append(c.runStarts, c.now)
+		c.now = c.now.Add(r.took)
+		return []byte(r.stdout + "\n"), nil, r.err
+	})
+	return &calls
+}
+
+// A transient result (the command failed, or refused "canceled") is retried,
+// at most three runs in all with a 1 s then 2 s pause; every run gets the
+// flags of the one reclaim decision made before the first run (the gate reads
+// the API once). The last run's result is what the open and the status see.
+func TestProvisionExecFenceRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		runs     []fakeRun
+		attempts int
+		outcome  string
+		reason   string
+		failed   bool
+		sleeps   []time.Duration
+		summary  string
+	}{
+		{name: "fails once, then created", runs: []fakeRun{runCrashed, runCreated}, attempts: 2, outcome: fenceProvisionCreated,
+			sleeps: []time.Duration{time.Second}, summary: "fence-provision created after 2 attempts"},
+		{name: "exit 3, garbage, then created", runs: []fakeRun{runExit3, runGarbage, runCreated}, attempts: 3, outcome: fenceProvisionCreated,
+			sleeps: []time.Duration{time.Second, 2 * time.Second}, summary: "fence-provision created after 3 attempts"},
+		{name: "canceled, then no-op", runs: []fakeRun{{took: 2 * time.Second, stdout: refusedRun(fenceProvisionCanceled).stdout}, {took: 100 * time.Millisecond, stdout: `{"format":1,"outcome":"no-op","bootID":"b","recorded":true}`}},
+			attempts: 2, outcome: fenceProvisionNoOp, sleeps: []time.Duration{time.Second}, summary: "fence-provision no-op after 2 attempts"},
+		{name: "always fails", runs: []fakeRun{runCrashed}, attempts: 3, failed: true,
+			sleeps: []time.Duration{time.Second, 2 * time.Second}, summary: "fence-provision failed after 3 attempts: signal: segmentation fault"},
+		{name: "always canceled", runs: []fakeRun{refusedRun(fenceProvisionCanceled)}, attempts: 3, outcome: fenceProvisionRefused, reason: fenceProvisionCanceled,
+			sleeps: []time.Duration{time.Second, 2 * time.Second}, summary: "fence-provision refused canceled after 3 attempts: d"},
+		{name: "fails, then a definitive refusal", runs: []fakeRun{runCrashed, refusedRun("pending-set"), runCreated}, attempts: 2, outcome: fenceProvisionRefused, reason: "pending-set",
+			sleeps: []time.Duration{time.Second}, summary: "fence-provision refused pending-set after 2 attempts: d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := stubProvisionClock(t)
+			start := c.now
+			r := newProvisionGateRig(t, nil, false)
+			calls := stubFenceProvisionRuns(t, c, tc.runs...)
+			p := provisionExecFence(t.Context(), r.gate.options, r.gate)
+			if len(*calls) != tc.attempts || p.attempts != tc.attempts {
+				t.Fatalf("%d runs, attempts %d; want %d", len(*calls), p.attempts, tc.attempts)
+			}
+			if (p.err != nil) != tc.failed || p.outcome.Outcome != tc.outcome || p.outcome.Reason != tc.reason {
+				t.Fatalf("result err %v outcome %+v", p.err, p.outcome)
+			}
+			if !slices.Equal(c.sleeps, tc.sleeps) || p.String() != tc.summary {
+				t.Fatalf("pauses %v, summary %q; want %v %q", c.sleeps, p.String(), tc.sleeps, tc.summary)
+			}
+			if elapsed := c.now.Sub(start); elapsed > execFenceProvisionBudget {
+				t.Fatalf("took %s, over the %s budget", elapsed, execFenceProvisionBudget)
+			}
+			// One reclaim decision: the gate's three reads happened once, and
+			// every run got its flag.
+			if n := len(r.kube.Actions()) + len(r.dyn.Actions()); n != 3 || !p.reclaimRetired {
+				t.Fatalf("%d API reads, reclaim %v; want 3 and the flag", n, p.reclaimRetired)
+			}
+			for _, args := range *calls {
+				if !slices.Equal(args, (*calls)[0]) || !slices.Contains(args, "-reclaim-retired") {
+					t.Fatalf("runs got %v", *calls)
+				}
+			}
+		})
+	}
+}
+
+// A transient failure followed by a created run ends adopted: the open sees
+// only the last run.
+func TestProvisionExecFenceRetryAdopted(t *testing.T) {
+	c := stubProvisionClock(t)
+	r := newProvisionGateRig(t, nil, false)
+	stubFenceProvisionRuns(t, c, runCrashed, runCreated)
+	probes := fakeExecFenceProbes(false, "")
+	probes.provision = provisionExecFence(t.Context(), r.gate.options, r.gate)
+	m := newExecFenceManagerProbed(t.Context(), "root", "proc", "cgroup", func(context.Context, string) (execFenceStartup, error) {
+		return &startupFenceFake{calls: &[]string{}}, nil
+	}, probes)
+	fence, _, controllerFence, err := wireExecFence(m, &fenceStatusCapture{})
+	if err != nil || !fence.Adopted() || controllerFence == nil {
+		t.Fatalf("adopted %v, controller fence %v, err %v", fence.Adopted(), controllerFence, err)
+	}
+	if note := m.ProvisionNote(); note != "fence-provision created after 2 attempts" {
+		t.Fatalf("note %q", note)
+	}
+}
+
+// Success and every definitive refusal end after exactly one run.
+func TestProvisionExecFenceNoRetry(t *testing.T) {
+	runs := map[string]fakeRun{
+		"created": runCreated,
+		"no-op":   {took: 100 * time.Millisecond, stdout: `{"format":1,"outcome":"no-op","bootID":"b","recorded":true}`},
+	}
+	for _, reason := range []string{fenceProvisionUnsupportedArch, fenceProvisionBPFLSMInactive, fenceProvisionCgroupV1, "retired", "stale-record",
+		"unadoptable-graph", "pending-set", "graph-without-record", "foreign-entry", "record-mismatch", "graph-parent"} {
+		runs["refused "+reason] = refusedRun(reason)
+	}
+	for name, run := range runs {
+		t.Run(name, func(t *testing.T) {
+			c := stubProvisionClock(t)
+			r := newProvisionGateRig(t, nil, false)
+			calls := stubFenceProvisionRuns(t, c, run, runCreated)
+			p := provisionExecFence(t.Context(), r.gate.options, r.gate)
+			if len(*calls) != 1 || p.attempts != 1 || len(c.sleeps) != 0 || p.err != nil || p.transient() {
+				t.Fatalf("%d runs, attempts %d, pauses %v, err %v", len(*calls), p.attempts, c.sleeps, p.err)
+			}
+			if strings.Contains(p.String(), "attempts") {
+				t.Fatalf("summary %q names attempts for a single run", p.String())
+			}
+		})
+	}
+}
+
+// A run after the first starts only if its own worst case (70 s + 5 s) ends
+// within the 85 s budget that began before the gate: a slow failure, a
+// timeout or a canceled run (the command's 60 s bound) leaves no room, so
+// retries never lengthen the start's worst case and never shorten a run's
+// bound. A start canceled during the pause stops too.
+func TestProvisionExecFenceRetryDeadline(t *testing.T) {
+	if execFenceProvisionBudget != 85*time.Second {
+		t.Fatalf("budget %s, the docs state 85 s", execFenceProvisionBudget)
+	}
+	timedOut := fakeRun{took: execFenceProvisionTimeout, err: errors.New("no outcome within 1m10s: signal: killed")}
+	slow := fakeRun{took: 5 * time.Second, err: errors.New("exit status 1")}
+	for _, tc := range []struct {
+		name     string
+		gate     time.Duration // API latency of each of the gate's reads
+		runs     []fakeRun
+		attempts int
+		sleeps   []time.Duration
+	}{
+		{name: "timed out", runs: []fakeRun{timedOut}, attempts: 1},
+		{name: "canceled at the command's bound", runs: []fakeRun{{took: 60 * time.Second, stdout: refusedRun(fenceProvisionCanceled).stdout}}, attempts: 1},
+		// 5 s + 1 s + 75 s = 81 s fits; 11 s + 2 s + 75 s = 88 s does not.
+		{name: "slow failures", runs: []fakeRun{slow}, attempts: 2, sleeps: []time.Duration{time.Second}},
+		// A slow API (3 reads × 2.5 s): 7.55 s + 1 s + 75 s = 83.55 s fits,
+		// 8.6 s + 2 s + 75 s = 85.6 s does not.
+		{name: "slow gate", gate: 2500 * time.Millisecond, runs: []fakeRun{runCrashed}, attempts: 2, sleeps: []time.Duration{time.Second}},
+		// 3 reads × 3 s: 9.05 s + 1 s + 75 s = 85.05 s, no retry at all.
+		{name: "slower gate", gate: 3 * time.Second, runs: []fakeRun{runCrashed}, attempts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := stubProvisionClock(t)
+			start := c.now
+			r := newProvisionGateRig(t, nil, false)
+			if tc.gate > 0 {
+				slowRead := func(clienttesting.Action) (bool, runtime.Object, error) {
+					c.now = c.now.Add(tc.gate)
+					return false, nil, nil
+				}
+				r.kube.PrependReactor("get", "*", slowRead)
+				r.dyn.PrependReactor("get", "*", slowRead)
+			}
+			calls := stubFenceProvisionRuns(t, c, tc.runs...)
+			p := provisionExecFence(t.Context(), r.gate.options, r.gate)
+			if len(*calls) != tc.attempts || p.attempts != tc.attempts || !slices.Equal(c.sleeps, tc.sleeps) {
+				t.Fatalf("%d runs, attempts %d, pauses %v; want %d %v", len(*calls), p.attempts, c.sleeps, tc.attempts, tc.sleeps)
+			}
+			if !p.transient() {
+				t.Fatalf("result %+v", p)
+			}
+			// Every run after the first could have run its whole bound within
+			// the budget.
+			for _, at := range c.runStarts[1:] {
+				if end := at.Add(execFenceProvisionTimeout + execFenceProvisionWaitDelay).Sub(start); end > execFenceProvisionBudget {
+					t.Fatalf("a run started at %s could end at %s, over the budget", at.Sub(start), end)
+				}
+			}
+		})
+	}
+	t.Run("start canceled during the pause", func(t *testing.T) {
+		c := stubProvisionClock(t)
+		r := newProvisionGateRig(t, nil, false)
+		ctx, cancel := context.WithCancel(t.Context())
+		calls := stubFenceProvisionRuns(t, c, runCrashed)
+		provisionClock.sleep = func(context.Context, time.Duration) error { cancel(); return context.Canceled }
+		p := provisionExecFence(ctx, r.gate.options, r.gate)
+		if len(*calls) != 1 || p.attempts != 1 {
+			t.Fatalf("%d runs after the start was canceled", len(*calls))
+		}
+	})
+}
+
+// A real child that fails once and then prints created: retried once, on the
+// real clock.
+func TestProvisionExecFenceRetryChild(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh")
+	}
+	marker := filepath.Join(t.TempDir(), "ran")
+	script := writeScript(t, `if [ -e '`+marker+`' ]; then echo '{"format":1,"outcome":"created","bootID":"b","recorded":true}'; else : > '`+marker+`'; echo 'transient' >&2; exit 1; fi`)
+	saved := fenceProvisionCommand
+	stubFenceProvisionCommand(t, func(ctx context.Context, _ string, args []string) ([]byte, []byte, error) {
+		return saved(ctx, script, args)
+	})
+	r := newProvisionGateRig(t, nil, false)
+	start := time.Now()
+	p := provisionExecFence(t.Context(), r.gate.options, r.gate)
+	if p.err != nil || p.outcome.Outcome != fenceProvisionCreated || p.attempts != 2 {
+		t.Fatalf("err %v outcome %+v attempts %d", p.err, p.outcome, p.attempts)
+	}
+	if elapsed := time.Since(start); elapsed < time.Second || elapsed > 10*time.Second {
+		t.Fatalf("took %s, want the 1 s pause and two short runs", elapsed)
+	}
+}

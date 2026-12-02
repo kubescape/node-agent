@@ -638,7 +638,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
     mismatch, an enrollment from another boot, object skew, a leftover or
     pending set), also on a node that otherwise looks unsupported, or the
     `fence-*` entries cannot be read, or the container's `/sys/fs/bpf` is
-    not the host bpffs (then nothing was provisioned or opened; see
+    not the host bpffs or its `/run` not the host `/run` (then nothing was
+    provisioned or opened; see
     [Node-local fence provisioning](#node-local-fence-provisioning-designated-build)). The engine runs, but an armed orphaned
     graph keeps every exec of the Strict pods of its census denied until the
     node reboots or the fence is retired, so exec policies stay NotReady.
@@ -1301,31 +1302,42 @@ graph's creator context is the agent's.
 
 Each start of the designated build:
 
-1. Checks that the container's `/sys/fs/bpf`, where the child creates and
-   the open finds the graph, is the host bpffs: `/host/sys/fs/bpf` is bpffs
-   and both have the same `st_dev`. If not (the host had no bpffs at
-   `/sys/fs/bpf` when the container started, so node-agent's validator
-   mounted a private one there, or the check itself fails), it neither runs
-   the provisioner nor opens the fence: a graph in a private bpffs dies with
-   the container and would protect nothing across a restart. Exec policies
-   then report Ready False `ExecFenceOrphaned` (fail closed, never a claim of
-   restart protection) until node-agent restarts with the host bpffs
-   mounted.
-2. Decides whether to allow a retired-tombstone reclaim (below).
+1. Checks that the container sees the host's fence state:
+   - its `/sys/fs/bpf`, where the child creates and the open finds the
+     graph, is the host bpffs: `/host/sys/fs/bpf` is bpffs and both have the
+     same `st_dev`;
+   - its `/run`, where IG keeps the per-boot record (below), is the host
+     `/run`: `/run` and `/host/run` have the same `st_dev` (a tmpfs has no
+     type to check, so the same filesystem is the whole test).
+
+   If either fails (the host had no bpffs at `/sys/fs/bpf` when the
+   container started, so node-agent's validator mounted a private one
+   there; a custom mount set gives the container its own `/run`; or the
+   check itself fails), it neither runs the provisioner nor opens the
+   fence: a graph in a private bpffs dies with the container and protects
+   nothing across a restart, and a record in a private `/run` is lost at
+   every restart, so each later start would find an unrecorded graph and end
+   orphaned. Exec policies then report Ready False `ExecFenceOrphaned` (fail
+   closed, never a claim of restart protection), with a message naming the
+   bpffs or `/run`, until node-agent restarts with the host bpffs mounted
+   at its `/sys/fs/bpf` and the host `/run` at its `/run`.
+2. Decides whether to allow a retired-tombstone reclaim (below), once per
+   start, before the first run of the command.
 3. Runs `fence-provision -node=<node> -namespace=<ns> -release=<release>
    [-reclaim-retired]` with a 70 s bound (the command bounds its own run to
-   60 s). The command checks root, the boot ID, the record directory, the
-   node (fence object for the architecture, BPF LSM active, cgroup v2),
-   creates the bpffs parent `/sys/fs/bpf/kubescape` if missing, and then,
+   60 s), retried only for a transient result (below). The command checks
+   root, the boot ID, the record directory, the node (fence object for the
+   architecture, BPF LSM active, cgroup v2), creates the bpffs parent `/sys/fs/bpf/kubescape` if missing, and then,
    under the parent's lock, creates a pristine graph and its per-boot record
    (`created`), finds this boot's recorded graph (`no-op`), or refuses with
    a reason. It never changes an armed or registered graph. IG's restart
    fence README ("Node-local provisioning") has the full decision table.
-4. Logs the outcome (Info for `created`/`no-op`, Warning otherwise, with
-   reason, detail, boot, birth, object digest and whether `-reclaim-retired`
-   was passed or why not). A command whose embedded fence object differs
-   from node-agent's is logged as an object skew.
-5. Opens the fence (`OpenDesignated`) whatever the outcome. **A refusal,
+4. Logs each run's outcome (Info for `created`/`no-op`, Warning otherwise,
+   with the attempt number, reason, detail, boot, birth, object digest,
+   whether `-reclaim-retired` was passed or why not, and for a transient
+   result whether it is retried or why not). A command whose embedded fence
+   object differs from node-agent's is logged as an object skew.
+5. Opens the fence (`OpenDesignated`) whatever the last run's outcome. **A refusal,
    a crash, a non-zero exit, unreadable output or a timeout never blocks or
    restarts node-agent.** The open and the presence probes decide the
    status, exactly as without provisioning; the outcome's summary (at most
@@ -1344,6 +1356,34 @@ Each start of the designated build:
 | refused `canceled` (the command's own 60 s bound ended its run; a canceled reclaim resumes at the next run), or any other refusal not listed above | as it finds the node | by the open and the probes alone, as below; never adopted because of the outcome, never an unsupported node |
 | the command failed (missing, timed out, crashed, exited non-zero, including exit 3 when it could not print its outcome, no or unreadable outcome) | as it finds the node | by the open and the probes alone: `ExecFenceUnavailable` (not provisioned) on a node without any `fence-*` entry, else `ExecFenceOrphaned` |
 | `created` but the open refuses | refused | Ready False `ExecFenceOrphaned` |
+| not run: the container's `/run` is not the host `/run` (for example a custom mount set without the host `/run`) | not opened | Ready False `ExecFenceOrphaned` |
+
+**Retries.** Only a transient result is run again: the command failed
+(could not start, crashed, timed out, exited non-zero, including exit 3, or
+printed no or an unreadable outcome) or it refused `canceled`. A success
+(`created`, `no-op`) and every other refusal (`unsupported-*`, `retired`,
+`stale-record`, `unadoptable-graph`, `pending-set`, `graph-without-record`,
+`foreign-entry`, `record-mismatch`, `graph-parent`, and any reason not
+listed as transient) are final after one run. There are at most 3 runs,
+with a 1 s pause before the second and 2 s before the third, all within one
+85 s provisioning budget that starts before the reclaim decision (the
+startup-cost worst case below). A run after the first starts only if its
+own whole bound (70 s plus the 5 s output wait) still ends within that
+budget, so no run's bound is shortened and the worst case is not
+lengthened. In practice a quick failure (a crash, a non-zero exit) is
+retried within a few seconds, while a timeout or a `canceled` refusal
+(after the command's own 60 s bound) leaves no room for another run. Every
+run passes the same flags: the reclaim decision (a)-(c) below is made once,
+before the first run, and never re-read between runs. The status shows the
+last run's summary, with "after N attempts" when there was more than one.
+
+**The class is fixed per process.** The fence class (adopted, or the
+fallback status in the table) is decided once, at the start, from the last
+run's outcome and the open. Whatever still fails after the retries stays at
+its start status (for example Ready with `Degraded` `ExecFenceUnavailable`,
+or Ready False `ExecFenceOrphaned`) until the next node-agent restart: there
+is no later retry within the process. Restart node-agent on the node (for
+example `kubectl delete pod` of the agent) once the cause is fixed.
 
 **The record.** IG writes this boot's enrollment as
 `/run/kubescape/fence-enrollment-v1/enrollment-<boot_id>.json` (format 3,
@@ -1405,12 +1445,15 @@ uninstall of that release is in progress any more, delete the stale request
 cluster-scoped) to allow the reclaim at each agent's next start (for
 example `kubectl delete pod` of the agent on the node).
 
-**Startup cost.** Provisioning runs once per node-agent start, at the
-beginning of the sandbox policy service's start, before the fence open (and
-its live-incarnation retry) and the product engine's start. It normally
-takes well under a second. Its worst case is 85 s: the reclaim decision's
-API reads (10 s), the command (70 s; it bounds itself to 60 s) and the wait
-for its output after it was killed (5 s). Then come the live-incarnation
+**Startup cost.** Provisioning runs once per node-agent start (at most 3
+runs of the command, see "Retries"), at the beginning of the sandbox policy
+service's start, before the fence open (and its live-incarnation retry) and
+the product engine's start. It normally takes well under a second; a retried
+quick failure adds its 1 s or 2 s pause. Its worst case is 85 s, retries
+included: the reclaim decision's API reads (10 s), the command (70 s; it
+bounds itself to 60 s) and the wait for its output after it was killed
+(5 s); a further run starts only when its whole 75 s still fits in that
+budget. Then come the live-incarnation
 retry (about 63 s) and the engine's start (`FullStartupTimeout`, 120 s), so
 the service's start can take about 268 s. The agent's readiness (`/readyz`,
 which the chart's startupProbe polls for up to 30 × 10 s = 300 s) does not
