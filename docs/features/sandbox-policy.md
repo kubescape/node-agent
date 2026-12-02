@@ -650,6 +650,10 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
     DaemonSets on one node (two releases) leave a permanent live
     incarnation: one of the agents restart-loops. That setup is not
     supported.
+  - The fence class is decided once, at start. A fence graph that appears
+    later in the same boot (for example once provisioning exists, or after an
+    operator creates one) is adopted only at node-agent's next restart. Until
+    then the node keeps the status it reported at start.
 
   This reverses two earlier rules for those cases only: "a fence-object load
   failure must refuse (NotReady), never run unfenced" and "an adoption
