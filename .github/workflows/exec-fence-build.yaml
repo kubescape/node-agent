@@ -73,3 +73,11 @@ jobs:
       # node-agent's decoding of the outcome against IG's own type.
       - name: Test the provisioning contract
         run: go test -tags "$PROVISION_TAGS" -count=1 -run '^TestFenceProvisionOutcomeContract$' ./pkg/sandboxpolicy/integration/
+
+      # A build without fence_retirement_helper (a plain `go build`/`go test`)
+      # compiles the no-fence files instead: it must still build, refuse the
+      # gate loudly and report the status the docs describe.
+      - name: Vet and test without the fence tag
+        run: |
+          go vet ./pkg/sandboxpolicy/... ./cmd/...
+          go test -exec "sudo --preserve-env=CI" -count=1 -timeout 20m ./pkg/sandboxpolicy/ ./pkg/sandboxpolicy/integration/ ./pkg/config/...
