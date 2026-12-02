@@ -11,7 +11,6 @@ import (
 	"net"
 	"os"
 	"path"
-	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +22,7 @@ import (
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/errdefs"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/opencontainers/go-digest"
 	imageidentity "github.com/opencontainers/image-spec/identity"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -356,7 +356,7 @@ func validateSandboxShmPins(source, destination *os.File, sourceMounts, destinat
 			if readErr != nil {
 				return readErr
 			}
-			if fallbackErr := validateSandboxShmDestinationFacts(fs, stat.Mode, pin.mounts, sx.Mnt_id, evidence.Spec, status); fallbackErr != nil {
+			if fallbackErr := validateSandboxShmDestinationFacts(fs, stat.Mode, pin.mounts, sx.Mnt_id, evidence.Spec, status, process); fallbackErr != nil {
 				return fallbackErr
 			}
 		}
@@ -371,21 +371,26 @@ func validateSandboxShmFacts(fs unix.Statfs_t, mode uint32, mountinfo []byte, id
 	return validateRestrictedMountInfo(mountinfo, id, "tmpfs", true, []string{"nosuid", "nodev", "noexec"})
 }
 
-// This compatibility matrix is deliberately narrower than ordinary root
-// admission. No-new-privileges plus empty capabilities prevent set-ID/file-cap
-// privilege acquisition on a destination bind that lost nosuid. The exact OCI
-// baseline device rule admits only the trusted runc default safe-device rules;
-// it is NOT a claim that effective device access is literally deny-all. Runtime
-// and current cgroup authority are the same trusted prerequisites as seccomp.
-func validateSandboxShmUnprivileged(spec *specs.Spec, status []byte) error {
-	if spec == nil || spec.Process == nil || !spec.Process.NoNewPrivileges || spec.Process.Capabilities == nil || spec.Linux == nil || spec.Linux.Resources == nil {
-		return fmt.Errorf("sandbox shm destination requires explicit unprivileged runtime evidence")
+// runc may drop nosuid, nodev and noexec on the /dev/shm destination bind
+// (runc 1.4, Ubuntu 26.04). The source tmpfs keeps them and is proved
+// separately. On the destination, losing them is safe under these conditions:
+//   - noexec: an exec from /dev/shm is a tmpfs exec, which the gadget judges
+//     like any other path (never FromImage).
+//   - nosuid: set-ID and file capabilities can grant at most the bounding set.
+//     The live CapBnd holds neither CAP_SYS_ADMIN nor CAP_CHECKPOINT_RESTORE,
+//     and the OCI sets are the containerd default (validateImageSpec), so a
+//     set-ID binary gains nothing a container root does not already hold.
+//   - nodev: a node made with CAP_MKNOD opens only what the device cgroup
+//     allows: the exact OCI baseline (deny all; runc then adds only its safe
+//     default devices). This is not a deny-every-device claim.
+//   - All of it is in the host user namespace (the process lease's pin), so
+//     the bounding set is measured against the host.
+func validateSandboxShmUnprivileged(spec *specs.Spec, status []byte, process *linuxLease) error {
+	if spec == nil || spec.Process == nil || spec.Process.Capabilities == nil || spec.Linux == nil || spec.Linux.Resources == nil {
+		return fmt.Errorf("sandbox shm destination requires explicit runtime evidence")
 	}
-	caps := spec.Process.Capabilities
-	for _, set := range [][]string{caps.Bounding, caps.Effective, caps.Permitted, caps.Inheritable, caps.Ambient} {
-		if len(set) != 0 {
-			return fmt.Errorf("sandbox shm destination requires empty OCI capability sets")
-		}
+	if process == nil || process.hostUser == nil {
+		return fmt.Errorf("sandbox shm destination requires the host user namespace pin")
 	}
 	devices := spec.Linux.Resources.Devices
 	if len(devices) != 1 {
@@ -398,48 +403,31 @@ func validateSandboxShmUnprivileged(spec *specs.Spec, status []byte) error {
 	if len(status) > 65536 {
 		return fmt.Errorf("sandbox shm process status budget exceeded")
 	}
-	required := map[string]bool{"CapBnd:": false, "CapEff:": false, "CapPrm:": false, "CapInh:": false, "CapAmb:": false, "NoNewPrivs:": false, "Seccomp:": false}
+	found := false
 	for _, line := range strings.Split(string(status), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 0 {
+		if len(fields) == 0 || fields[0] != "CapBnd:" {
 			continue
 		}
-		seen, wanted := required[fields[0]]
-		if !wanted {
-			continue
-		}
-		if seen || len(fields) != 2 {
+		if found || len(fields) != 2 {
 			return fmt.Errorf("ambiguous sandbox shm process status")
 		}
-		required[fields[0]] = true
-		switch fields[0] {
-		case "NoNewPrivs:":
-			if fields[1] != "1" {
-				return fmt.Errorf("sandbox shm destination requires live no-new-privileges")
-			}
-		case "Seccomp:":
-			if fields[1] != "2" {
-				return fmt.Errorf("sandbox shm destination requires live seccomp filter")
-			}
-		default:
-			value, err := strconv.ParseUint(fields[1], 16, 64)
-			if err != nil {
-				return err
-			}
-			if value != 0 {
-				return fmt.Errorf("sandbox shm destination requires empty live capability sets")
-			}
+		found = true
+		value, err := strconv.ParseUint(fields[1], 16, 64)
+		if err != nil {
+			return err
+		}
+		if value&rootChangingCapabilities != 0 {
+			return fmt.Errorf("sandbox shm destination requires a bounding set without CAP_SYS_ADMIN and CAP_CHECKPOINT_RESTORE")
 		}
 	}
-	for _, present := range required {
-		if !present {
-			return fmt.Errorf("incomplete sandbox shm process status")
-		}
+	if !found {
+		return fmt.Errorf("incomplete sandbox shm process status")
 	}
 	return nil
 }
-func validateSandboxShmDestinationFacts(fs unix.Statfs_t, mode uint32, mountinfo []byte, id uint64, spec *specs.Spec, status []byte) error {
-	if err := validateSandboxShmUnprivileged(spec, status); err != nil {
+func validateSandboxShmDestinationFacts(fs unix.Statfs_t, mode uint32, mountinfo []byte, id uint64, spec *specs.Spec, status []byte, process *linuxLease) error {
+	if err := validateSandboxShmUnprivileged(spec, status, process); err != nil {
 		return err
 	}
 	if mode&unix.S_IFMT != unix.S_IFDIR || fs.Type != unix.TMPFS_MAGIC {
@@ -627,7 +615,10 @@ func parseOverlayEvidence(options []string) (overlayEvidence, error) {
 		// seclabel is the SELinux superblock marker for xattr security labels
 		// (security_sb_show_options); it is not an overlay parameter and has no
 		// layer or provenance meaning.
-		case "rw", "relatime", "nosuid", "nodev", "noexec", "seclabel":
+		// nouserxattr is the default (overlay xattrs in trusted.*, the
+		// privileged layout this evidence assumes when it is absent); newer
+		// kernels print it (Linux 7.0 on Ubuntu 26.04). userxattr stays refused.
+		case "rw", "relatime", "nosuid", "nodev", "noexec", "seclabel", "nouserxattr":
 			if hasValue {
 				return fail(fmt.Errorf("invalid overlay flag"))
 			}
@@ -682,16 +673,27 @@ func parseOverlayEvidence(options []string) (overlayEvidence, error) {
 // an absent option cannot stand for index=on, xino=auto, redirect_dir=on or
 // metacopy=on. redirect_always_follow may be Y (follow redirects that stay
 // within the layers) or N (nofollow, stricter).
+//
+// xino_auto=Y (Ubuntu 26.04) is accepted only when sameFS: the upper dir and
+// every lower dir are on one filesystem. The kernel then never enables xino,
+// whatever the option says: ovl_get_layers (fs/overlayfs/super.c, 6.12 and
+// 6.18) gives every lower layer on the upper's superblock fsid 0
+// (ovl_get_fsid), so numfs stays 1, and "if (ofs->numfs - !ovl_upper_mnt(ofs)
+// == 1) ofs->xino_mode = 0" ("all layers on same fs ... can use real inode
+// numbers"). Overlay inode numbers then are the real ones, as without xino.
 var overlayModuleParameters = []struct{ name, allowed string }{
 	{"index", "N"}, {"xino_auto", "N"}, {"redirect_dir", "N"}, {"metacopy", "N"}, {"nfs_export", "N"}, {"redirect_always_follow", "YN"},
 }
 
-func checkOverlayModuleParameters(read func(name string) (string, error)) error {
+func checkOverlayModuleParameters(read func(name string) (string, error), sameFS bool) error {
 	var unsupported []string
 	for _, p := range overlayModuleParameters {
 		value, err := read(p.name)
 		if err != nil {
 			return fmt.Errorf("overlay module parameter %s unavailable: %w", p.name, err)
+		}
+		if p.name == "xino_auto" && sameFS && value == "Y" {
+			continue
 		}
 		if len(value) != 1 || !strings.Contains(p.allowed, value) {
 			unsupported = append(unsupported, strconv.Quote(p.name+"="+value))
@@ -704,8 +706,8 @@ func checkOverlayModuleParameters(read func(name string) (string, error)) error 
 }
 
 // validateOverlayModuleDefaults reads the overlay module parameters from sysfs
-// beneath the pinned host root.
-func validateOverlayModuleDefaults(host *os.File) error {
+// beneath the pinned host root. sameFS as in checkOverlayModuleParameters.
+func validateOverlayModuleDefaults(host *os.File, sameFS bool) error {
 	if host == nil {
 		return fmt.Errorf("pinned host root required for overlay module defaults")
 	}
@@ -732,8 +734,32 @@ func validateOverlayModuleDefaults(host *os.File) error {
 			return "", err
 		}
 		return strings.TrimSuffix(string(data), "\n"), nil
-	})
+	}, sameFS)
 	return errors.Join(err, dir.Close())
+}
+
+// overlaySameFilesystem reports whether the upper dir and every pinned lower
+// layer have one st_dev (one superblock), opened beneath the pinned host root.
+// A different st_dev on one superblock (btrfs subvolumes) reads as false,
+// which keeps xino_auto=Y refused: the safe direction.
+func overlaySameFilesystem(index *lowerIndexLease, upper string) (bool, error) {
+	if index == nil || len(index.layers) == 0 || !simpleEvidencePath(upper) {
+		return false, fmt.Errorf("overlay layer evidence required")
+	}
+	file, err := indexOpen(int(index.host.Fd()), strings.TrimPrefix(upper, "/"), unix.O_RDONLY|unix.O_DIRECTORY, false)
+	if err != nil {
+		return false, err
+	}
+	identity, err := indexStat(file)
+	if err = errors.Join(err, file.Close()); err != nil {
+		return false, err
+	}
+	for _, layer := range index.layers {
+		if layer.identity.Dev != identity.Dev {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func unsupportedOverlayOptions(options []string) error {
@@ -763,11 +789,14 @@ func validateImageSpec(spec *specs.Spec) error {
 	if len(encoded) > 1<<20 {
 		return fmt.Errorf("OCI spec evidence budget exceeded")
 	}
+	// The containerd/runc default set. CAP_SYS_ADMIN and CAP_CHECKPOINT_RESTORE
+	// stay refused (see rootChangingCapabilities); any other capability outside
+	// this allowlist is refused too.
 	allowedCaps := map[string]bool{}
-	for _, name := range []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_NET_RAW", "CAP_MKNOD", "CAP_AUDIT_WRITE", "CAP_SETFCAP"} {
+	for _, name := range []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_NET_RAW", "CAP_SYS_CHROOT", "CAP_MKNOD", "CAP_AUDIT_WRITE", "CAP_SETFCAP"} {
 		allowedCaps[name] = true
 	}
-	if err := validateRootSeccomp(spec.Linux.Seccomp); err != nil {
+	if err := validateSeccompProfile(spec.Linux.Seccomp); err != nil {
 		return err
 	}
 	caps := spec.Process.Capabilities
@@ -777,7 +806,8 @@ func validateImageSpec(spec *specs.Spec) error {
 		}
 		for _, cap := range set {
 			if !allowedCaps[cap] {
-				return fmt.Errorf("unsupported OCI capability %s", cap)
+				return &sandboxpolicy.BindingRefusedError{Section: "exec", Reason: ExecCapabilityUnsupported,
+					Detail: fmt.Sprintf("the container's OCI spec grants %s; exec protection accepts only the containerd default capabilities and never CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE", cap)}
 			}
 		}
 	}
@@ -844,68 +874,70 @@ func validateImageSpec(spec *specs.Spec) error {
 	return nil
 }
 
-// This is deliberately a canonical-template checker, not a general seccomp
-// implication solver. The syscall barrier is needed because periodic root
-// checks cannot prevent chroot/user-namespace changes between observations.
-//
-// Contract (native x86_64 only, defaultAction ALLOW):
-//   - chroot, pivot_root, unshare, setns: unconditional ERRNO(EPERM).
-//   - clone3: unconditional ERRNO(ENOSYS). Its flags live in a user-memory
-//     struct seccomp cannot inspect, so it is denied outright. It must be
-//     ENOSYS: libc thread creation (glibc >= 2.34 pthread_create) falls back to
-//     clone(2) only on ENOSYS, so EPERM breaks every threaded workload.
-//   - clone: ERRNO(EPERM) for arg0 MASKED_EQ CLONE_NEWUSER and for arg0
-//     MASKED_EQ CLONE_NEWNS. The clone(2) fallback hits these rules; the
-//     kernel reads only the low 32 flag bits, which the masks cover.
-//
-// A user namespace can only be created by clone, clone3 or unshare, all
-// covered above, and it is the only unprivileged route to CAP_SYS_ADMIN.
-// mount, the new mount API (fsopen, fsmount, open_tree, move_mount,
-// mount_setattr), pivot_root and new mount namespaces also need CAP_SYS_ADMIN
-// and chroot needs CAP_SYS_CHROOT; validateImageSpec and validateLiveRootBarrier
-// require both absent. Foreign ABIs (i386, x32) hit the bad-arch kill action.
-func validateRootSeccomp(profile *specs.LinuxSeccomp) error {
-	if goruntime.GOARCH != "amd64" || profile == nil || profile.DefaultAction != specs.ActAllow || len(profile.Architectures) != 1 || profile.Architectures[0] != specs.ArchX86_64 || len(profile.Syscalls) > 512 {
-		return fmt.Errorf("stable-root evidence requires the canonical native-x86_64 seccomp barrier")
+// ExecCapabilityUnsupported is the Ready reason of an exec binding refused
+// because the container's OCI spec or its live init holds a capability exec
+// protection does not accept (CAP_SYS_ADMIN, CAP_CHECKPOINT_RESTORE, or any
+// capability outside the containerd default set).
+const ExecCapabilityUnsupported = "ExecCapabilityUnsupported"
+
+// ExecSeccompNotifyUnsupported is the Ready reason of an exec binding refused
+// because its seccomp profile hands syscalls to a user-space supervisor
+// (SCMP_ACT_NOTIFY or a listener path). The supervisor runs outside the
+// container with its own privileges and can perform mount or chroot on the
+// workload's behalf, which the root contract does not cover.
+const ExecSeccompNotifyUnsupported = "ExecSeccompNotifyUnsupported"
+
+// validateSeccompProfile refuses a profile that notifies a user-space
+// supervisor. Any other profile is accepted, Unconfined included: the root
+// contract does not depend on seccomp (see rootChangingCapabilities). An init
+// that unshares a user and mount namespace before IG adopts it is refused by
+// IG's adoption (AdoptionUserNamespaceNotHost), which releases the binding
+// slot (kubescape/inspektor-gadget#52).
+func validateSeccompProfile(profile *specs.LinuxSeccomp) error {
+	if profile == nil {
+		return nil
 	}
-	required := map[string]bool{"chroot": false, "pivot_root": false, "unshare": false, "setns": false, "clone3": false}
-	flags := map[uint64]bool{uint64(unix.CLONE_NEWUSER): false, uint64(unix.CLONE_NEWNS): false}
+	notify := profile.ListenerPath != "" || profile.DefaultAction == specs.ActNotify
 	for _, rule := range profile.Syscalls {
-		for _, name := range rule.Names {
-			if _, ok := required[name]; ok {
-				errno := uint(unix.EPERM)
-				if name == "clone3" {
-					errno = uint(unix.ENOSYS)
-				}
-				if rule.Action != specs.ActErrno || rule.ErrnoRet == nil || *rule.ErrnoRet != errno || len(rule.Args) != 0 {
-					return fmt.Errorf("seccomp rule for root-changing syscall %s must be an unconditional ERRNO(%d)", name, errno)
-				}
-				required[name] = true
-			}
-			if name == "clone" {
-				if len(rule.Names) != 1 || rule.Action != specs.ActErrno || rule.ErrnoRet == nil || *rule.ErrnoRet != uint(unix.EPERM) || len(rule.Args) != 1 {
-					return fmt.Errorf("ambiguous clone namespace seccomp rule")
-				}
-				arg := rule.Args[0]
-				if _, ok := flags[arg.Value]; !ok || arg.Index != 0 || arg.Op != specs.OpMaskedEqual || arg.ValueTwo != arg.Value {
-					return fmt.Errorf("clone rule is not a canonical namespace-bit deny")
-				}
-				flags[arg.Value] = true
-			}
-		}
+		notify = notify || rule.Action == specs.ActNotify
 	}
-	for name, found := range required {
-		if !found {
-			return fmt.Errorf("missing unconditional seccomp errno deny for %s", name)
-		}
-	}
-	for flag, found := range flags {
-		if !found {
-			return fmt.Errorf("missing clone namespace-bit deny %#x", flag)
-		}
+	if notify {
+		return &sandboxpolicy.BindingRefusedError{Section: "exec", Reason: ExecSeccompNotifyUnsupported,
+			Detail: "the container's seccomp profile notifies a user-space supervisor (SCMP_ACT_NOTIFY or listenerPath); exec protection refuses it because the supervisor can change the container's mounts"}
 	}
 	return nil
 }
+
+// ExecContainerRootMoved is the Ready reason of an exec binding refused because
+// the container init's root is not the runtime's container root (it chrooted
+// or pivoted), or changed since the binding was attested.
+const ExecContainerRootMoved = "ExecContainerRootMoved"
+
+// The root contract. Trusted image evidence needs a container root that cannot
+// move under the binding:
+//   - Before binding, observeProcessRoot proves the init's root is the root of
+//     its mount namespace (/proc/<pid>/mountinfo shows the root mount with
+//     root and mount point "/": after a chroot below it the kernel omits that
+//     line). IG's adoption re-checks this in the kernel when it records the
+//     binding's anchor, which closes the window after the last user-space
+//     observation. This contract requires that IG adoption root check and must
+//     ship with it.
+//   - After binding, the kernel root barrier denies chroot, pivot_root, mount
+//     and namespace changes to a Strict binding. An Audit binding is not
+//     covered: a later chroot makes its path facts UNKNOWN (reported
+//     uncertain). The lease checks are admission-time only: a revision
+//     Update of a bound container does not re-check the lease (see
+//     LinuxValidator), so its later revisions keep publishing and its
+//     passes outside the anchored root stay reported as uncertain.
+//   - The host user namespace pin (LinuxValidator.RequireHostUserNamespace)
+//     means the workload holds no capability over a mount namespace it built
+//     itself; without CAP_SYS_ADMIN it cannot make one in the host user
+//     namespace, so the root contract needs no particular seccomp profile
+//     (only a user-space notifier is refused: ExecSeccompNotifyUnsupported).
+//   - CAP_SYS_ADMIN (mount, namespaces) and CAP_CHECKPOINT_RESTORE
+//     (PR_SET_MM_EXE_FILE rewrites the executable the actor fact reads) stay
+//     refused in every OCI and live capability set. CAP_SYS_CHROOT is accepted.
+const rootChangingCapabilities = uint64(1)<<unix.CAP_SYS_ADMIN | uint64(1)<<unix.CAP_CHECKPOINT_RESTORE
 
 func containsEvidence(values []string, target string) bool {
 	for _, value := range values {
@@ -979,6 +1011,11 @@ func parseProcessRootEvidence(data []byte, mountID uint64) (overlayEvidence, err
 	if len(data) > 65536 {
 		return result, fmt.Errorf("mountinfo budget exceeded")
 	}
+	// The kernel renders mountinfo relative to the process root and skips
+	// every mount outside it: a chroot into a plain directory leaves none.
+	if strings.TrimSpace(string(data)) == "" {
+		return result, rootMoved("process mountinfo shows no mount")
+	}
 	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 10 {
@@ -992,7 +1029,7 @@ func parseProcessRootEvidence(data []byte, mountID uint64) (overlayEvidence, err
 			continue
 		}
 		if found || fields[3] != "/" || fields[4] != "/" {
-			return result, fmt.Errorf("pivoted/ambiguous process root")
+			return result, rootMoved("pivoted/ambiguous process root")
 		}
 		found = true
 		separator := -1
@@ -1011,37 +1048,57 @@ func parseProcessRootEvidence(data []byte, mountID uint64) (overlayEvidence, err
 		}
 	}
 	if !found {
-		return result, fmt.Errorf("pinned process root mount missing")
+		return result, rootMoved("pinned process root mount missing")
 	}
 	return result, nil
 }
+
+// requireMountRoot proves the pinned root fd itself is the root of its
+// mount. mountinfo is read separately, so an init that toggles its root could
+// otherwise have the fd pinned at a subdirectory and mountinfo read while it
+// is back at the real root. The kernel must report the attribute (Linux 5.8+).
+func requireMountRoot(stat unix.Statx_t) error {
+	if stat.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT == 0 {
+		return fmt.Errorf("kernel does not report STATX_ATTR_MOUNT_ROOT")
+	}
+	if stat.Attributes&unix.STATX_ATTR_MOUNT_ROOT == 0 {
+		return rootMoved("pinned process root is not a mount root")
+	}
+	return nil
+}
+
+// rootMoved reports a container root that is not the runtime's: mountinfo,
+// rendered relative to the process root, omits or relocates the root mount.
+func rootMoved(what string) error {
+	return &sandboxpolicy.BindingRefusedError{Section: "exec", Reason: ExecContainerRootMoved,
+		Detail: what + ": the container init's root is not its mount namespace root (chroot or pivot_root); exec protection requires the runtime's container root"}
+}
+
 func validateLiveRootBarrier(status []byte) error {
-	seccomp := false
 	sets := map[string]bool{"CapBnd:": false, "CapEff:": false, "CapPrm:": false, "CapInh:": false, "CapAmb:": false}
 	for _, line := range strings.Split(string(status), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 2 {
 			continue
 		}
-		if fields[0] == "Seccomp:" {
-			if fields[1] != "2" {
-				return fmt.Errorf("process seccomp filter is not active")
+		if seen, ok := sets[fields[0]]; ok {
+			if seen {
+				return fmt.Errorf("ambiguous live capability state")
 			}
-			seccomp = true
-		}
-		if _, ok := sets[fields[0]]; ok {
 			value, err := strconv.ParseUint(fields[1], 16, 64)
 			if err != nil {
 				return err
 			}
-			if value&(uint64(1)<<unix.CAP_SYS_ADMIN|uint64(1)<<unix.CAP_SYS_CHROOT|uint64(1)<<unix.CAP_CHECKPOINT_RESTORE) != 0 {
-				return fmt.Errorf("live process retains root-changing capabilities")
+			if held := value & rootChangingCapabilities; held != 0 {
+				name := "CAP_SYS_ADMIN"
+				if held&(uint64(1)<<unix.CAP_SYS_ADMIN) == 0 {
+					name = "CAP_CHECKPOINT_RESTORE"
+				}
+				return &sandboxpolicy.BindingRefusedError{Section: "exec", Reason: ExecCapabilityUnsupported,
+					Detail: fmt.Sprintf("the container init retains %s (%s); exec protection never accepts CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE", name, strings.TrimSuffix(fields[0], ":"))}
 			}
 			sets[fields[0]] = true
 		}
-	}
-	if !seccomp {
-		return fmt.Errorf("missing live seccomp state")
 	}
 	for _, found := range sets {
 		if !found {
@@ -1053,6 +1110,11 @@ func validateLiveRootBarrier(status []byte) error {
 
 func observeProcessRoot(process *linuxLease) (*os.File, processRootEvidence, error) {
 	var result processRootEvidence
+	// The user namespace pin is what makes the root contract hold without a
+	// seccomp profile; process.Check re-checks it on every observation.
+	if process.hostUser == nil {
+		return nil, result, fmt.Errorf("host user namespace pin required")
+	}
 	if err := process.Check(); err != nil {
 		return nil, result, err
 	}
@@ -1084,6 +1146,9 @@ func observeProcessRoot(process *linuxLease) (*os.File, processRootEvidence, err
 	}
 	if stat.Mask&unix.STATX_MNT_ID == 0 {
 		return fail(fmt.Errorf("root mount identity unavailable"))
+	}
+	if err = requireMountRoot(stat); err != nil {
+		return fail(err)
 	}
 	data, err := process.read("mountinfo")
 	if err != nil {
@@ -1414,6 +1479,7 @@ type trustedImageLease struct {
 	index        *lowerIndexLease
 	rootEvidence processRootEvidence
 	evidenceHash [32]byte
+	sameFS       bool // upper and lowers on one filesystem: the kernel disables xino
 	failure      error
 	closed       bool
 }
@@ -1460,6 +1526,9 @@ func acquireImageEvidence(ctx context.Context, source imageEvidenceSource, proce
 	}
 	lease.index, err = buildLowerIndex(ctx, hostRoot, overlay.Lower, limits)
 	if err != nil {
+		return fail(err)
+	}
+	if lease.sameFS, err = overlaySameFilesystem(lease.index, overlay.Upper); err != nil {
 		return fail(err)
 	}
 	if err = lease.check(ctx); err != nil {
@@ -1529,7 +1598,7 @@ func (l *trustedImageLease) check(ctx context.Context) error {
 	if sum != l.evidenceHash {
 		return fmt.Errorf("runtime image evidence changed")
 	}
-	if err = validateOverlayModuleDefaults(l.index.host); err != nil {
+	if err = validateOverlayModuleDefaults(l.index.host, l.sameFS); err != nil {
 		return err
 	}
 	root, current, err := observeProcessRoot(l.process)
@@ -1539,12 +1608,12 @@ func (l *trustedImageLease) check(ctx context.Context) error {
 	if err = root.Close(); err != nil {
 		return err
 	}
-	if err = validateOverlayModuleDefaults(l.index.host); err != nil {
+	if err = validateOverlayModuleDefaults(l.index.host, l.sameFS); err != nil {
 		return err
 	}
 	before := l.rootEvidence
 	if current.MountID != before.MountID || current.Device != before.Device || current.Inode != before.Inode || !sameOverlay(current.Overlay, before.Overlay) {
-		return fmt.Errorf("process root evidence changed")
+		return rootMoved("process root evidence changed")
 	}
 	if err := l.index.CheckContext(ctx); err != nil {
 		return err

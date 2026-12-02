@@ -99,10 +99,14 @@ cgroup namespace; cgroup membership is read there because a pod-confined agent
 sees namespace-relative paths. Container root overlays must use the overlay
 module defaults below (`/sys/module/overlay/parameters`: `index`,
 `xino_auto`, `redirect_dir`, `metacopy` and `nfs_export` N;
-`redirect_always_follow` Y or N). These are checked before and after every root
+`redirect_always_follow` Y or N). `xino_auto` Y (Ubuntu 26.04) is accepted
+only when the upper dir and every lower dir have one `st_dev`: with all layers
+on one filesystem the kernel never enables xino (`ovl_get_layers`), so overlay
+inode numbers are the real ones. These are checked before and after every root
 observation, because mountinfo omits options equal to the current defaults.
 Accepted overlay options are `lowerdir`, `upperdir`, `workdir`, `rw`,
-`relatime`, `nosuid`, `nodev`, `noexec`, `seclabel`, `uuid=on`, `index=off`,
+`relatime`, `nosuid`, `nodev`, `noexec`, `seclabel`, `nouserxattr` (the
+default, printed by Linux 7.0), `uuid=on`, `index=off`,
 `xino=off`, `metacopy=off` and `redirect_dir=off|nofollow`; anything else,
 including `metacopy=on`, is refused.
 
@@ -196,10 +200,19 @@ and each refresh retries the binding. A policy with only exec rules reports
 `Ready=False` with reason `ExecBindingCapacityExhausted`. A policy that also has
 other sections binds those, and reports `ProtectionUnconfirmed`. A slot frees
 when a binding is removed and its route is recycled. A refused adoption (for
-example an early fork) frees its slot once its route is released
-(kubescape/inspektor-gadget#49): at once under Audit, and under Strict once the
-refused container's cgroup is empty. A refused Strict container that keeps
-running therefore keeps its slot while it runs (the fail-closed latch).
+example an early fork, or IG's root contract refusal of an init that chrooted
+or left the host user namespace after node-agent's last lease Check) frees its
+slot once IG's poller releases its route (kubescape/inspektor-gadget#49, #52):
+under Strict the route stays latched fail-closed until the refused
+container's cgroup is empty; under Audit it is withdrawn at once, but the slot
+is recycled only after the container's adopted tasks are gone. In practice a
+refused container keeps its slot until it is removed, in either mode: it costs
+the one slot a normal binding of it would, never more (measured on Debian 13
+and Ubuntu 26.04: of two fresh pods only one binds while the refused
+container runs, the other is refused for capacity, and both bind once it is
+removed). A refusal
+node-agent makes itself, before IG binds (at Prepare or a lease Check), takes
+no slot.
 
 The slot sections (privilege, network, file) load on every kernel IG admits,
 the same way as the shared exec engine and with no kernel list. The root
@@ -420,6 +433,14 @@ above does not probe, so a kernel can pass the gate and still fail here:
 The barrier's faults are a fail-closed class of their own in IG's health; they
 reach the policy status through the shared node's Degraded and NotReady states.
 
+The barrier is what keeps a Strict binding's root fixed after adoption, so
+workloads need no particular seccomp profile (RuntimeDefault, Localhost and
+Unconfined are accepted) and may hold `CAP_SYS_CHROOT` (containerd's default
+capabilities). Before adoption, node-agent's lease and IG's adoption
+root check hold it. See [Workload root contract](#workload-root-contract) for
+what is refused (`CAP_SYS_ADMIN`, `CAP_CHECKPOINT_RESTORE`, a user namespace
+other than the host's, a moved root) and for the Audit limits.
+
 ### What is and is not proved
 
 On every admitted kernel, at start and while it runs:
@@ -461,7 +482,7 @@ profile), so the same image runs on every admitted kernel:
 
 | Image (in `tracers.tar`) | Profile | amd64 manifest digest |
 |---|---|---|
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | `sha256:2fc43094093f63f87530d1b09edf466062706db10dbbe8f3663e94ceb8ca426d` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | `sha256:006390e91b2a770083320db28e05099f0166ed39c00f385a60b184dee341262f` |
 
 - The name, the manifest digest and the profile (`SharedProfile`) are IG's
   `fullruntime.SharedProductImagePins()` entry for `g19pkg128`
@@ -584,7 +605,21 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   False with reason `ExecBindingTerminal` ("exec coverage ended for this
   container; it returns when the container restarts"). Otherwise (a Strict
   plan, also after an Audit to Strict edit) the binding stays
-  `ProtectionUnconfirmed`. If such a binding is withdrawn and selected again
+  `ProtectionUnconfirmed`. A refusal by IG's root contract checks
+  (`AdoptionRootNotNamespaceRoot`,
+  `AdoptionUserNamespaceNotHost`; see
+  [Workload root contract](#workload-root-contract)) is terminal the same way.
+  Under an Audit-only plan whose route IG latched as Audit it keeps the specific reason,
+  `ExecContainerRootMoved` or `ExecUserNamespaceNotHost`, at the refusal and
+  at every later refresh (in place of `ExecBindingTerminal`). After an Audit
+  to Strict to Audit edit the route is latched Strict (a live Strict binding
+  is never weakened to Audit), so the binding reports `ProtectionUnconfirmed`
+  even though the current plan is Audit-only. Under a Strict
+  plan the binding stays `ProtectionUnconfirmed` (IG holds the route latched
+  fail-closed while the container runs); the IG reason is in `status.error`.
+  After an agent restart both report `ProtectionUnconfirmed` (the rebind
+  below). Either way the refused container keeps its exec binding slot until
+  it is removed (see the slot paragraph above). If such a binding is withdrawn and selected again
   while the container lives, IG refuses the rebind
   (`ErrSharedBindingWithdrawn`) at each refresh, and the binding reports
   `ProtectionUnconfirmed` (whatever its plan: no route of this agent vouches
@@ -2055,71 +2090,124 @@ revisions are explicit in `PolicySet` and `Matches`. Fields absent from the kern
 event remain absent, including argv, UID and actor/image facts. Export queues and
 receiver copies isolate the added slices from producer/receiver mutation.
 
-## Workload seccomp contract
+## Workload root contract
 
-Trusted image evidence requires a stable container root. Periodic root checks
-cannot see a chroot or namespace change between observations, so every admitted
-workload must run under an OCI seccomp profile with exactly this shape. Anything
-else is refused (`validateRootSeccomp`):
+Trusted image evidence requires a stable container root: every path fact is
+judged against the root the binding records. node-agent admits an exec binding
+only when all of these hold, at Prepare and at every lease check IG makes while
+it binds the container (admission only; see the Audit note below):
 
-- `defaultAction` `SCMP_ACT_ALLOW`, `architectures` exactly `["SCMP_ARCH_X86_64"]`
-  (amd64 only). The i386 and x32 ABIs hit the bad-arch action and are killed.
-  This assumes runc leaves libseccomp's default bad-arch action (KILL) in place,
-  as runc 1.3.x does; it cannot be expressed or checked in the OCI profile.
-- `chroot`, `pivot_root`, `unshare`, `setns`: unconditional
-  `SCMP_ACT_ERRNO` with `errnoRet` 1 (EPERM), no `args`.
-- `clone3`: unconditional `SCMP_ACT_ERRNO` with `errnoRet` 38 (ENOSYS), no
-  `args`. EPERM is refused. Its flags are in a user-memory struct that seccomp
-  cannot inspect, so it is blocked outright. It must be ENOSYS because glibc
-  (2.34 and later) `pthread_create` falls back to `clone(2)` only
-  on ENOSYS. With EPERM, thread creation fails and most real workloads
-  (cgo-linked Go, Java, threaded C) break. Docker's and containerd's default profiles use ENOSYS for
-  the same reason.
-- `clone`: two rules, each alone in its own entry, `SCMP_ACT_ERRNO` with
-  `errnoRet` 1 and one arg `{"index":0,"op":"SCMP_CMP_MASKED_EQ"}`, where
-  `value`=`valueTwo`=`CLONE_NEWUSER` (268435456) in one rule and `CLONE_NEWNS`
-  (131072) in the other. The `clone(2)` fallback still hits these rules.
+- **Capabilities:** every OCI capability set of the container holds only
+  containerd's default capabilities (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`,
+  `CAP_FSETID`, `CAP_FOWNER`, `CAP_MKNOD`, `CAP_NET_RAW`, `CAP_SETGID`,
+  `CAP_SETUID`, `CAP_SETFCAP`, `CAP_SETPCAP`, `CAP_NET_BIND_SERVICE`,
+  `CAP_SYS_CHROOT`, `CAP_KILL`, `CAP_AUDIT_WRITE`); any capability outside
+  that list is refused. The live `/proc/<pid>/status` sets of the container
+  init (bounding, effective, permitted, inheritable, ambient) are checked for
+  `CAP_SYS_ADMIN` (mount, new mount and user-namespace powers) and
+  `CAP_CHECKPOINT_RESTORE` (`PR_SET_MM_EXE_FILE` rewrites the executable the
+  actor fact reads) only: either is always refused. The OCI bounding set
+  already bounds the live sets. Reason: `ExecCapabilityUnsupported`.
+- **User namespace:** the init must be in the host's initial user namespace
+  (same nsfs device and inode as PID 1's `ns/user` in the host proc). A pod
+  with `hostUsers: false`, or a workload that created its own user namespace
+  before binding, is refused. Reason: `ExecUserNamespaceNotHost`. Any read
+  error refuses the binding too. Privilege and network bindings do not need it.
+  It is checked at Prepare and at every lease Check IG makes while binding;
+  IG's adoption finish checks the user namespace again, which closes the
+  window after the last lease Check. A revision Update of a bound container
+  does not re-check it: after adoption a Strict container cannot change its
+  user namespace (the root barrier denies it), and an Audit container that
+  does gets UNKNOWN path facts (below).
+- **Container root:** the init's root must be the root of its mount namespace:
+  the overlay root mount with root and mount point `/` in its mountinfo, equal
+  to the containerd snapshot, and unchanged since the lease was taken. A chroot
+  or pivot_root is refused. Reason: `ExecContainerRootMoved`.
+- **Container root:** additionally, the pinned `/proc/<pid>/root` must itself
+  be a mount root (`STATX_ATTR_MOUNT_ROOT`; a kernel that does not report it
+  refuses), so an init that toggles its root cannot have the pin taken in a
+  subdirectory while mountinfo is read at the real root.
+- **Seccomp:** any profile is accepted (RuntimeDefault, Localhost,
+  Unconfined, allow-by-default), except one that notifies a user-space
+  supervisor (`SCMP_ACT_NOTIFY` or a `listenerPath`): the supervisor runs
+  outside the container and can mount or chroot for it. Reason:
+  `ExecSeccompNotifyUnsupported`. An init that unshares a user and mount
+  namespace before IG adopts it is refused by IG's adoption
+  (`AdoptionUserNamespaceNotHost`: `ExecUserNamespaceNotHost` under Audit,
+  `ProtectionUnconfirmed` under Strict; see [Health](#health)). IG releases
+  that binding's slot once the container is removed
+  (kubescape/inspektor-gadget#52), so such a workload holds at most its own
+  slot and cannot exhaust the node's exec slots.
 
-```json
-{"defaultAction":"SCMP_ACT_ALLOW","architectures":["SCMP_ARCH_X86_64"],"syscalls":[
- {"names":["chroot","pivot_root","unshare","setns"],"action":"SCMP_ACT_ERRNO","errnoRet":1},
- {"names":["clone3"],"action":"SCMP_ACT_ERRNO","errnoRet":38},
- {"names":["clone"],"action":"SCMP_ACT_ERRNO","errnoRet":1,"args":[{"index":0,"value":268435456,"valueTwo":268435456,"op":"SCMP_CMP_MASKED_EQ"}]},
- {"names":["clone"],"action":"SCMP_ACT_ERRNO","errnoRet":1,"args":[{"index":0,"value":131072,"valueTwo":131072,"op":"SCMP_CMP_MASKED_EQ"}]}]}
-```
+Why the root contract holds without a specific seccomp profile:
 
-The profile is one half of the barrier. A user namespace can only be created by
-`clone`, `clone3` or `unshare`, and it is the only unprivileged way to gain
-CAP_SYS_ADMIN. `mount`, the new mount API (`fsopen`, `fsmount`, `open_tree`,
-`move_mount`, `mount_setattr`), `pivot_root` and new mount namespaces also need
-CAP_SYS_ADMIN, and `chroot` needs CAP_SYS_CHROOT. The OCI spec and live
-`/proc/<pid>/status` checks refuse both capabilities, so those calls fail even
-though the profile allows them.
+- In the host user namespace and without `CAP_SYS_ADMIN`, the workload cannot
+  mount or build its own mount namespace. A user namespace it creates later
+  (allowed under Unconfined) gives it no power over the binding's mount
+  namespace, and creating a mount namespace in it changes the init's mount
+  namespace, which the lease and IG's adoption both compare.
+- With `CAP_SYS_CHROOT` the init can chroot. Before binding, the lease refuses
+  it (the kernel omits the root mount from a chrooted task's mountinfo). In the
+  window between node-agent's last observation and IG's adoption, IG's
+  adoption refuses an init whose root is not its mount namespace root when it
+  records the binding's root anchor. After adoption, the kernel root barrier
+  denies chroot, pivot_root, mount and namespace changes to Strict bindings.
+- **This contract requires the IG adoption root check. It must ship with the
+  IG pin that carries it, never before.** The code enforces it:
+  `fulllease_linux.go` references `fullruntime.AdoptionRootRefused`, which
+  only IG builds with the rule have, so an older IG pin does not compile.
+  `go.mod` pins the kubescape/inspektor-gadget#56 merge commit, and the
+  compiled-in product image digest is that commit's build. Without the rule,
+  an init that chroots
+  between the last lease check and adoption makes IG record the chrooted
+  root, and every Strict path rule is then judged against attacker-chosen
+  paths.
 
-runc must link libseccomp 2.4.2 or later, the first release whose syscall table
-includes `clone3`. runc silently ignores syscall names libseccomp does not know,
-so an older libseccomp drops the `clone3` rule and leaves `clone3` allowed.
+Each policy reports its exec bindings' root anchor in an `ExecRootMismatch`
+condition (a report, never a fault: Ready and Degraded are unchanged), when a
+binding's anchor is not recorded (reason `RootNotAnchored`) or exec passes ran
+outside the anchored root (reason `RootMismatch`). A terminal binding (IG
+refused its adoption or withdrew its route) is not counted: under an Audit-only
+plan its Ready reason already names it; under Strict the reason is in
+`status.error` (Ready is `ProtectionUnconfirmed`). The count comes from IG's
+per-binding `RootMismatches`: it counts evaluation passes, not execs, and also
+counts passes whose root read raced a root change of another task sharing the
+fs struct (a seqcount change), so it is evidence of root activity, not an exec
+count. When a status has more conditions than the CRD allows (8), `ExecRootMismatch`
+is cut before `ExecLoaderAllowed`, so it never pushes out the loader-allow notice.
+
+Audit bindings are not covered by the root barrier. After an Audit binding was
+adopted, a task that chroots (`CAP_SYS_CHROOT` is in the default set) or, under
+Unconfined, enters a new user and mount namespace gets UNKNOWN path facts: its
+execs are reported uncertain (counted as root mismatches), not falsely matched.
+This holds for the init too. The lease checks that refuse a moved root
+(`ExecContainerRootMoved`), a changed mount namespace or a non-host user
+namespace run only at admission: at Prepare and while IG binds the container.
+A revision update of a bound container does not re-check the lease, so the
+policy's later revisions keep publishing to that binding, and its passes
+outside the anchored root stay reported as uncertain in `ExecRootMismatch`. In
+Strict the barrier denies these calls.
+
+[Exec root contract: kernel e2e](sandbox-policy-kernel-e2e.md) runs these
+cases on real CRI pods on a disposable guest.
 
 The barrier covers changes of the root and namespaces only. It does not cover
 file descriptors supplied from outside, such as a directory fd received over
 `SCM_RIGHTS` or leaked by the runtime, which can reach paths outside the root
 without changing it.
 
-`TestRootSeccompKernelThreadsWorkAndNamespacesDenied` loads this profile into a
-real kernel in a child that is root with full capabilities in its own user and
-mount namespaces. A no-filter control first shows that none of the denied calls
-returns EPERM there. With the filter, Go and libc threads work and every
-namespace and root change returns EPERM.
-
 ## Container admission details
 
 CRI shared-memory admission authenticates sandbox metadata and its runtime-owned
 OCI spec, then compares actual source/destination inode/device and whole TMPFS
 mount roots. The protected host source retains nosuid/nodev/noexec. Some runc
-binds drop these flags on the application mount. That case requires **all five
-capability sets empty in both OCI and live proc status, no-new-privileges in both,
-and exactly the canonical restrictive OCI device-policy baseline with no authored
-allows**. Trusted runc still permits OCI default safe devices; this is not a
+binds drop these flags on the application mount (runc 1.4, Ubuntu 26.04). That
+case requires **a live bounding set without `CAP_SYS_ADMIN` and
+`CAP_CHECKPOINT_RESTORE`, the host user namespace pin, and exactly the canonical
+restrictive OCI device-policy baseline with no authored allows**: a set-ID or
+file-capability binary there gains at most the bounding set (already the
+container's), and a device node made with `CAP_MKNOD` opens only what the device
+cgroup allows. Trusted runc still permits OCI default safe devices; this is not a
 literal deny-every-device claim. Ordinary TMPFS execution is enforced by the gadget, not assumed impossible.
 
 Read-only cgroup mounts must be actual cgroup v2 with readonly/nosuid/nodev/noexec

@@ -24,7 +24,7 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 	ruleModes := []api.RuleMode{"", api.RuleAudit, api.RuleEnforce}
 	actions := []api.Action{api.ActionAllow, api.ActionDeny}
 	yes := true
-	checked, foreignDefaults := 0, 0
+	checked, foreignDefaults, uncertain, mayDeny := 0, 0, 0, 0
 	for iter := 0; iter < 2000; iter++ {
 		var policies []sandboxpolicy.CompiledPolicy
 		for i, n := 0, 1+rng.Intn(4); i < n; i++ {
@@ -112,10 +112,53 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 			}
 			checked++
 		}
+		// An UNKNOWN target path: Audit rules on it are UNKNOWN (IG Audit
+		// isolation), an Enforce one is an evaluation error (a fault, not
+		// covered here). IG's Decision.UncertainDeny is the kernel's
+		// uncertain_deny: the decoder reports WouldDeny from it when no deny
+		// was taken.
+		dec, err := prog.Evaluate(fullpolicy.Facts{ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"})
+		if err != nil || len(dec.AuditUnknown) == 0 {
+			continue
+		}
+		var bits [4]uint64
+		for _, m := range dec.Matches {
+			for i, r := range d.rules {
+				if m.Rule != "" && string(r.Policy.UID) == m.PolicyID && r.Name == m.Rule {
+					bits[i/64] |= 1 << uint(i%64)
+				}
+			}
+		}
+		deny, mode, uncertainDeny := uint32(0), uint32(1), uint32(0)
+		if dec.Action == fullpolicy.Deny {
+			deny = 1
+		}
+		if dec.Mode == fullpolicy.Enforce {
+			mode = 2
+		}
+		if dec.UncertainDeny {
+			uncertainDeny = 1
+			mayDeny++
+		}
+		raw := RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Deny: deny, Mode: mode, PathResult: -1}, MatchedRules: bits,
+			Shared: true, ExecClass: mode, ExecID: 3, LoadEpoch: 11, Uncertain: 1, UncertainDeny: uncertainDeny}
+		v, err := d.Decode(raw)
+		if err != nil {
+			t.Fatalf("iter %d unknown path: IG decision %+v refused: %v; plan %+v", iter, dec, err, policies)
+		}
+		wantWouldDeny := (deny == 1 && mode == 1) || (deny == 0 && dec.UncertainDeny)
+		if v.Reason != "uncertain_facts" || v.MatchesComplete || (v.Verdict == api.ActionDeny) != (deny == 1) || v.WouldDeny != wantWouldDeny {
+			t.Fatalf("iter %d unknown path: verdict %+v, IG decision %+v", iter, v, dec)
+		}
+		uncertain++
 	}
-	// The generator must reach rule 5 (an enforced foreign default under audit denies).
+	// The generator must reach rule 5 (an enforced foreign default under
+	// audit denies) and uncertain passes that may deny.
 	if checked == 0 || foreignDefaults == 0 {
 		t.Fatalf("checked %d decisions, %d rule 5 attributions: the generator does not cover rule 5", checked, foreignDefaults)
 	}
-	t.Logf("checked %d decisions, %d rule 5 attributions", checked, foreignDefaults)
+	if uncertain == 0 || mayDeny == 0 || mayDeny == uncertain {
+		t.Fatalf("%d uncertain decisions, %d may deny: the generator does not cover uncertain_deny", uncertain, mayDeny)
+	}
+	t.Logf("checked %d decisions, %d rule 5 attributions, %d uncertain (%d may deny)", checked, foreignDefaults, uncertain, mayDeny)
 }
