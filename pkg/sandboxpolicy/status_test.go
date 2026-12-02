@@ -916,6 +916,27 @@ func TestCapConditions(t *testing.T) {
 	}
 }
 
+// With more reasons than the cap, ExecLoaderAllowed outranks ExecRootMismatch
+// (a loader-allow notice must not be pushed out by the uncertainty detail).
+func TestCapConditionsKeepsExecLoaderAllowedOverRootMismatch(t *testing.T) {
+	var conds []metav1.Condition
+	for _, typ := range []string{"ActiveRevision", "RuntimeHelperExemption", "ExecRootMismatch", "ExecLoaderAllowed", "IdentityNotEnforced", "FileNotEnforced", "NetworkNotEnforced", "RestartSurvival", "AdoptedLastGood", "Degraded", "Ready"} {
+		conds = append(conds, metav1.Condition{Type: typ})
+	}
+	got, cut := capConditions(conds)
+	if !cut || len(got) != api.MaxStatusConditions {
+		t.Fatalf("cap: %v %+v", cut, got)
+	}
+	var loader, mismatch bool
+	for _, c := range got {
+		loader = loader || c.Type == "ExecLoaderAllowed"
+		mismatch = mismatch || c.Type == "ExecRootMismatch"
+	}
+	if !loader || mismatch {
+		t.Fatalf("ExecLoaderAllowed must survive and ExecRootMismatch go first: %+v", got)
+	}
+}
+
 // conditionReasonSyntax is the API server's metav1.Condition reason syntax.
 var conditionReasonSyntax = regexp.MustCompile(`^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`)
 

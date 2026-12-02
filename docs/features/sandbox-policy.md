@@ -1850,7 +1850,8 @@ plan its Ready reason already names it; under Strict the reason is in
 per-binding `RootMismatches`: it counts evaluation passes, not execs, and also
 counts passes whose root read raced a root change of another task sharing the
 fs struct (a seqcount change), so it is evidence of root activity, not an exec
-count.
+count. When a status has more conditions than the CRD allows (8), `ExecRootMismatch`
+is cut before `ExecLoaderAllowed`, so it never pushes out the loader-allow notice.
 
 Audit bindings are not covered by the root barrier. After an Audit binding was
 adopted, a task that chroots (`CAP_SYS_CHROOT` is in the default set) or, under
