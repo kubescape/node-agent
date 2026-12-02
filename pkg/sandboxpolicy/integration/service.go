@@ -476,6 +476,7 @@ func serviceExecFence(ctx context.Context, hostRoot, fenceParent, procRoot strin
 		probes.provision = provision(ctx)
 	}
 	fence := newExecFenceManagerProbed(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), open, probes)
+	fence.objectMismatch = execFenceObjectCheck(fenceRetirementGetenv(execFenceObjectEnv), execFenceObjectDigest, probes.provision)
 	return wireExecFence(fence, inner)
 }
 

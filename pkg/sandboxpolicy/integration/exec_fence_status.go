@@ -39,6 +39,18 @@ const ExecFenceRetiredReason = "ExecFenceRetired"
 // Exec policies are enforced only while node-agent runs.
 const ExecFenceUnavailableReason = "ExecFenceUnavailable"
 
+// ExecFenceObjectMismatchReason (Degraded, reporting only) marks every
+// exec-policy status of an active fence whose chart-declared fence object
+// digest (FENCE_OBJECT_SHA256) is malformed or differs from the fence object
+// this image embeds or fence-provision reported. It never changes Ready,
+// adoption, provisioning or the fence class.
+const ExecFenceObjectMismatchReason = "ExecFenceObjectMismatch"
+
+// execFencePriorityReasons come first in Degraded, in this order, so the
+// reason bound (sandboxpolicy.BoundConditionReason) never cuts them before
+// other reasons; their messages likewise come first.
+var execFencePriorityReasons = []string{ExecFenceRetiredReason, ExecFenceObjectMismatchReason}
+
 // ExecFenceOrphanedReason (Ready False) marks every exec-policy status on a
 // node where a fence graph exists but this agent cannot adopt it, or will not
 // (a dormant fence). The product engine runs, but the orphaned graph keeps
@@ -118,6 +130,10 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 	provisionNote := ""
 	if p, ok := w.fence.(interface{ ProvisionNote() string }); ok && p.ProvisionNote() != "" {
 		provisionNote = "; " + p.ProvisionNote()
+	}
+	// Reporting only: added first, whatever the class below.
+	if o, ok := w.fence.(interface{ ObjectMismatch() string }); ok && o.ObjectMismatch() != "" {
+		setExecFenceDegraded(status, ExecFenceObjectMismatchReason, o.ObjectMismatch())
 	}
 	// A dormant fence's cause is the whole message (dormantExecFence).
 	dormant := false
@@ -227,7 +243,8 @@ func setExecFenceNotReady(status *api.NodeStatus, reason, message string) {
 // True condition keeps its reasons and message; ours are added. A known True
 // wins over Unknown: like igbackend.mergeDegraded, the Unknown reason and
 // message move to the message. The sticky ExecFenceRetired reason and its
-// message always come first, so BoundCondition never cuts them, also when
+// message always come first, then ExecFenceObjectMismatch's
+// (execFencePriorityReasons), so BoundCondition never cuts them, also when
 // later merges (GC, outage) add theirs.
 func setExecFenceDegraded(status *api.NodeStatus, reason, message string) {
 	condition := metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue,
@@ -251,8 +268,12 @@ func setExecFenceDegraded(status *api.NodeStatus, reason, message string) {
 				}
 				reasons = slices.Insert(reasons, at, reason)
 			}
-			if j := slices.Index(reasons, ExecFenceRetiredReason); j > 0 {
-				reasons = slices.Insert(slices.Delete(reasons, j, j+1), 0, ExecFenceRetiredReason)
+			at := 0
+			for _, priority := range execFencePriorityReasons {
+				if j := slices.Index(reasons, priority); j >= 0 {
+					reasons = slices.Insert(slices.Delete(reasons, j, j+1), at, priority)
+					at++
+				}
 			}
 			condition.Reason = strings.Join(reasons, ",")
 			switch {
@@ -262,6 +283,13 @@ func setExecFenceDegraded(status *api.NodeStatus, reason, message string) {
 				condition.Message = current.Message
 			case reason == ExecFenceRetiredReason:
 				condition.Message = message + "; " + current.Message
+			case reason == ExecFenceObjectMismatchReason:
+				// After the retired message, before every other one.
+				if rest, ok := strings.CutPrefix(current.Message, execFenceRetiredMessage); ok {
+					condition.Message = execFenceRetiredMessage + "; " + message + rest
+				} else {
+					condition.Message = message + "; " + current.Message
+				}
 			default:
 				condition.Message = current.Message + "; " + message
 			}

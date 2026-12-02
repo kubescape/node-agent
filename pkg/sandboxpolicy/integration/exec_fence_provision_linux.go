@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
@@ -447,4 +448,61 @@ func logExecFenceProvision(p *execFenceProvision, retryIn time.Duration, final s
 		return
 	}
 	logger.L().Info("exec fence provisioned", details...)
+}
+
+// execFenceObjectEnv is the chart's declared fence object digest
+// (nodeAgent.sandboxPolicy.fenceRetirement.fenceObjectSHA256), rendered
+// whenever fenceRetirement is enabled.
+const execFenceObjectEnv = "FENCE_OBJECT_SHA256"
+
+// execFenceObjectDigest is the hex sha256 of the fence object this binary
+// embeds (replaced in tests).
+var execFenceObjectDigest = func() (string, error) {
+	object, err := rf.Object()
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(object)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+var execFenceDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// execFenceObjectCheck is the active fence's start-time check of the chart's
+// declared fence object digest (declared, read once) against this image's
+// embedded object and, when present, fence-provision's reported one. It
+// returns the ExecFenceObjectMismatch message, "" when nothing is declared
+// or everything matches (or no object is embedded and fence-provision
+// reported none), and logs a problem once at Warning. Reporting only: the
+// provisioner's own object skew (execFenceProvision.objectSkew) is unchanged.
+func execFenceObjectCheck(declared string, imageDigest func() (string, error), provision *execFenceProvision) string {
+	if declared == "" {
+		return ""
+	}
+	image, err := imageDigest()
+	if err != nil {
+		image = ""
+	}
+	const guard = "the chart's upgrade guard did not protect this upgrade, and a graph from another object cannot be adopted (" + ExecFenceOrphanedReason + " until a reboot); set fenceObjectSHA256 to the image's digest"
+	if !execFenceDigestPattern.MatchString(declared) {
+		message := fmt.Sprintf("chart fenceObjectSHA256 %.80q is malformed (not 64 lowercase hex) and cannot match this node-agent image's fence object (sha256 %s): %s", declared, image, guard)
+		logger.L().Warning("exec fence object digest declared by the chart is malformed", helpers.String("declared", declared), helpers.String("image", image))
+		return message
+	}
+	var provisioned string
+	if provision != nil && provision.err == nil {
+		provisioned = provision.outcome.ObjectSHA256
+	}
+	var mismatched []string
+	if image != "" && image != declared {
+		mismatched = append(mismatched, "this node-agent image's fence object (sha256 "+image+")")
+	}
+	if provisioned != "" && provisioned != declared && provisioned != image {
+		mismatched = append(mismatched, "fence-provision's object (sha256 "+provisioned+")")
+	}
+	if len(mismatched) == 0 {
+		return ""
+	}
+	logger.L().Warning("exec fence object digest declared by the chart does not match the fence object", helpers.String("declared", declared), helpers.String("image", image), helpers.String("provisioned", provisioned))
+	return fmt.Sprintf("chart fenceObjectSHA256 %s does not match %s: %s", declared, strings.Join(mismatched, " or "), guard)
 }
