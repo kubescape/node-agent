@@ -55,10 +55,17 @@ func TestExecFenceObjectCheck(t *testing.T) {
 			// Copilot on #1210: the chart is right here, so the message
 			// never tells the operator to change it.
 			want: []string{"chart fenceObjectSHA256 " + digestImage[:12] + "... matches this node-agent's fence object but not fence-provision's (sha256 " + digestOther[:12] + "...)",
-				"embed different fence objects", "deploy a node-agent image whose two binaries are built from one inspektor-gadget version"},
+				"embed different fence objects", "deploy an image whose binaries share one inspektor-gadget version"},
 			notWant: []string{"set fenceObjectSHA256"}},
 		{name: "mismatch with both", declared: digestThird, image: imageDigest(digestImage, nil), provision: provisionedObject(digestOther),
-			want: []string{"chart fenceObjectSHA256 " + digestThird[:12] + "... does not match", "image's fence object (sha256 " + digestImage + ") or fence-provision's object (sha256 " + digestOther[:12] + "...)", "set fenceObjectSHA256 to the image's digest"}},
+			// Copilot on #1210: the image is skewed too, so the chart fix
+			// alone is never the advice.
+			want: []string{"chart fenceObjectSHA256 " + digestThird[:12] + "... does not match node-agent's fence object (sha256 " + digestImage[:12] + "...); fence-provision's is " + digestOther[:12] + "...",
+				"embed different fence objects", "deploy an image whose binaries share one inspektor-gadget version, then set fenceObjectSHA256 to its digest"},
+			notWant: []string{"to the image's digest"}},
+		{name: "chart matches only fence-provision", declared: digestOther, image: imageDigest(digestImage, nil), provision: provisionedObject(digestOther),
+			want:    []string{"does not match node-agent's fence object (sha256 " + digestImage[:12] + "...)", "embed different fence objects", "then set fenceObjectSHA256 to its digest"},
+			notWant: []string{"to the image's digest"}},
 		{name: "a failed provisioning run is not compared", declared: digestImage, image: imageDigest(digestImage, nil), provision: &execFenceProvision{err: errors.New("crashed"), outcome: fenceProvisionOutcome{ObjectSHA256: digestOther}}},
 		{name: "malformed: uppercase", declared: strings.ToUpper(digestImage), image: imageDigest(digestImage, nil),
 			want: []string{`chart fenceObjectSHA256 "` + strings.ToUpper(digestImage)[:40] + `..." is malformed`, "sha256 " + digestImage, "set fenceObjectSHA256 to the image's digest"}},
@@ -237,6 +244,7 @@ func TestExecFenceObjectMismatchFitsAfterRetired(t *testing.T) {
 	for name, mismatch := range map[string]string{
 		"every digest differs": execFenceObjectCheck(digestThird, imageDigest(digestImage, nil), provisionedObject(digestOther)),
 		"provisioner only":     execFenceObjectCheck(digestImage, imageDigest(digestImage, nil), provisionedObject(digestOther)),
+		"chart = provisioner":  execFenceObjectCheck(digestOther, imageDigest(digestImage, nil), provisionedObject(digestOther)),
 		"no image digest":      execFenceObjectCheck(strings.Repeat(`\`, 2000), imageDigest("", errors.New("no fence object for this architecture")), provisionedObject(digestOther)),
 		"malformed, escapes":   execFenceObjectCheck(strings.Repeat(`\`, 2000), imageDigest(digestImage, nil), provisionedObject(digestOther)),
 		"malformed, multibyte": execFenceObjectCheck(strings.Repeat("é\x00", 500), imageDigest(digestImage, nil), nil),

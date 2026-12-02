@@ -516,11 +516,18 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 		return ""
 	}
 	logger.L().Warning("exec fence object digest declared by the chart does not match the fence object", helpers.String("declared", declared), helpers.String("image", image), helpers.String("provisioned", provisioned))
-	if image != "" && image == declared {
-		// Only fence-provision differs: the chart is right, and changing
-		// it cannot help. The image itself is skewed (its node-agent and
-		// fence-provision embed different objects).
-		return fmt.Sprintf("chart fenceObjectSHA256 %s matches this node-agent's fence object but not fence-provision's (sha256 %s): this image's node-agent and fence-provision embed different fence objects, so a graph fence-provision creates cannot be adopted (%s until a reboot); deploy a node-agent image whose two binaries are built from one inspektor-gadget version", shortDigest(declared), shortDigest(provisioned), ExecFenceOrphanedReason)
+	// The image is skewed when its two binaries embed different objects:
+	// then no chart value helps, the image must be replaced.
+	const skewed = "this image's node-agent and fence-provision embed different fence objects, so a graph fence-provision creates cannot be adopted (" + ExecFenceOrphanedReason + " until a reboot); deploy an image whose binaries share one inspektor-gadget version"
+	skew := image != "" && provisioned != "" && provisioned != image
+	if skew && image == declared {
+		// Only fence-provision differs: the chart is right.
+		return fmt.Sprintf("chart fenceObjectSHA256 %s matches this node-agent's fence object but not fence-provision's (sha256 %s): %s", shortDigest(declared), shortDigest(provisioned), skewed)
+	}
+	if skew {
+		// The chart differs from node-agent's object too (it may match
+		// fence-provision's): the image and the chart both need fixing.
+		return fmt.Sprintf("chart fenceObjectSHA256 %s does not match node-agent's fence object (sha256 %s); fence-provision's is %s: %s, then set fenceObjectSHA256 to its digest", shortDigest(declared), shortDigest(image), shortDigest(provisioned), skewed)
 	}
 	// Only the image's digest, the value to set, is given in full; the
 	// others are prefixes (the Warning above has them in full), so the
