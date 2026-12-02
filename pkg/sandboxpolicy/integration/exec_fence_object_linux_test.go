@@ -42,6 +42,7 @@ func TestExecFenceObjectCheck(t *testing.T) {
 		image     func() (string, error)
 		provision *execFenceProvision
 		want      []string // substrings; nil: no mismatch
+		notWant   []string
 	}{
 		{name: "unset", image: imageDigest(digestImage, nil)},
 		{name: "unset with a skewed provisioner", image: imageDigest(digestImage, nil), provision: provisionedObject(digestOther)},
@@ -51,7 +52,11 @@ func TestExecFenceObjectCheck(t *testing.T) {
 		{name: "mismatch with the image", declared: digestOther, image: imageDigest(digestImage, nil),
 			want: []string{"chart fenceObjectSHA256 " + digestOther[:12] + "... does not match this node-agent image's fence object (sha256 " + digestImage + ")", "upgrade guard did not protect this upgrade", "cannot be adopted (ExecFenceOrphaned until a reboot)", "set fenceObjectSHA256 to the image's digest"}},
 		{name: "mismatch with the provisioner only", declared: digestImage, image: imageDigest(digestImage, nil), provision: provisionedObject(digestOther),
-			want: []string{"does not match fence-provision's object (sha256 " + digestOther[:12] + "...)"}},
+			// Copilot on #1210: the chart is right here, so the message
+			// never tells the operator to change it.
+			want: []string{"chart fenceObjectSHA256 " + digestImage[:12] + "... matches this node-agent's fence object but not fence-provision's (sha256 " + digestOther[:12] + "...)",
+				"embed different fence objects", "deploy a node-agent image whose two binaries are built from one inspektor-gadget version"},
+			notWant: []string{"set fenceObjectSHA256"}},
 		{name: "mismatch with both", declared: digestThird, image: imageDigest(digestImage, nil), provision: provisionedObject(digestOther),
 			want: []string{"chart fenceObjectSHA256 " + digestThird[:12] + "... does not match", "image's fence object (sha256 " + digestImage + ") or fence-provision's object (sha256 " + digestOther[:12] + "...)", "set fenceObjectSHA256 to the image's digest"}},
 		{name: "a failed provisioning run is not compared", declared: digestImage, image: imageDigest(digestImage, nil), provision: &execFenceProvision{err: errors.New("crashed"), outcome: fenceProvisionOutcome{ObjectSHA256: digestOther}}},
@@ -75,6 +80,11 @@ func TestExecFenceObjectCheck(t *testing.T) {
 			for _, w := range tc.want {
 				if !strings.Contains(got, w) {
 					t.Fatalf("message %q lacks %q", got, w)
+				}
+			}
+			for _, w := range tc.notWant {
+				if strings.Contains(got, w) {
+					t.Fatalf("message %q has %q", got, w)
 				}
 			}
 			if len(got) >= api.MaxStatusDiagnosticLength {
@@ -218,6 +228,7 @@ func TestExecFenceObjectMismatchStatus(t *testing.T) {
 func TestExecFenceObjectMismatchFitsAfterRetired(t *testing.T) {
 	for name, mismatch := range map[string]string{
 		"every digest differs": execFenceObjectCheck(digestThird, imageDigest(digestImage, nil), provisionedObject(digestOther)),
+		"provisioner only":     execFenceObjectCheck(digestImage, imageDigest(digestImage, nil), provisionedObject(digestOther)),
 		"malformed, escapes":   execFenceObjectCheck(strings.Repeat(`\`, 2000), imageDigest(digestImage, nil), provisionedObject(digestOther)),
 		"malformed, multibyte": execFenceObjectCheck(strings.Repeat("é\x00", 500), imageDigest(digestImage, nil), nil),
 	} {

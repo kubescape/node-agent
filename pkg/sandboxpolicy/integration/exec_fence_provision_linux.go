@@ -509,6 +509,12 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 		return ""
 	}
 	logger.L().Warning("exec fence object digest declared by the chart does not match the fence object", helpers.String("declared", declared), helpers.String("image", image), helpers.String("provisioned", provisioned))
+	if image != "" && image == declared {
+		// Only fence-provision differs: the chart is right, and changing
+		// it cannot help. The image itself is skewed (its node-agent and
+		// fence-provision embed different objects).
+		return fmt.Sprintf("chart fenceObjectSHA256 %s matches this node-agent's fence object but not fence-provision's (sha256 %s): this image's node-agent and fence-provision embed different fence objects, so a graph fence-provision creates cannot be adopted (%s until a reboot); deploy a node-agent image whose two binaries are built from one inspektor-gadget version", shortDigest(declared), shortDigest(provisioned), ExecFenceOrphanedReason)
+	}
 	// Only the image's digest, the value to set, is given in full; the
 	// others are prefixes (the Warning above has them in full), so the
 	// message fits after the ExecFenceRetired one in the 512-character
