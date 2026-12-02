@@ -496,14 +496,21 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 		guard = consequence + "set fenceObjectSHA256 to the digest documented for this node-agent release"
 		imageSide = "the digest this release documents (this image's own fence object digest is unavailable)"
 	}
-	if !execFenceDigestPattern.MatchString(declared) {
-		message := fmt.Sprintf("chart fenceObjectSHA256 %s is malformed (not 64 lowercase hex) and cannot match %s: %s", quotePreview(declared, execFenceDeclaredPreview), imageSide, guard)
-		logger.L().Warning("exec fence object digest declared by the chart is malformed", helpers.String("declared", declared), helpers.String("image", image))
-		return message
-	}
 	var provisioned string
 	if provision != nil && provision.err == nil {
 		provisioned = provision.outcome.ObjectSHA256
+	}
+	// The image is skewed when its two binaries embed different objects:
+	// then no chart value helps, the image must be replaced.
+	const skewed = "the image's two binaries embed different fence objects, so graphs fence-provision creates cannot be adopted (" + ExecFenceOrphanedReason + " until a reboot); deploy an image whose binaries share one inspektor-gadget version"
+	skew := image != "" && provisioned != "" && provisioned != image
+	if !execFenceDigestPattern.MatchString(declared) {
+		logger.L().Warning("exec fence object digest declared by the chart is malformed", helpers.String("declared", declared), helpers.String("image", image), helpers.String("provisioned", provisioned))
+		if skew {
+			// A malformed value never hides the image's own skew.
+			return fmt.Sprintf("chart fenceObjectSHA256 %s is malformed; node-agent's fence object %s is not fence-provision's %s: %s, then set fenceObjectSHA256 to its digest", quotePreview(declared, execFenceDeclaredPreview), shortDigest(image), shortDigest(provisioned), skewed)
+		}
+		return fmt.Sprintf("chart fenceObjectSHA256 %s is malformed (not 64 lowercase hex) and cannot match %s: %s", quotePreview(declared, execFenceDeclaredPreview), imageSide, guard)
 	}
 	var mismatched []string
 	if image != "" && image != declared {
@@ -516,10 +523,6 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 		return ""
 	}
 	logger.L().Warning("exec fence object digest declared by the chart does not match the fence object", helpers.String("declared", declared), helpers.String("image", image), helpers.String("provisioned", provisioned))
-	// The image is skewed when its two binaries embed different objects:
-	// then no chart value helps, the image must be replaced.
-	const skewed = "this image's node-agent and fence-provision embed different fence objects, so a graph fence-provision creates cannot be adopted (" + ExecFenceOrphanedReason + " until a reboot); deploy an image whose binaries share one inspektor-gadget version"
-	skew := image != "" && provisioned != "" && provisioned != image
 	if skew && image == declared {
 		// Only fence-provision differs: the chart is right.
 		return fmt.Sprintf("chart fenceObjectSHA256 %s matches this node-agent's fence object but not fence-provision's (sha256 %s): %s", shortDigest(declared), shortDigest(provisioned), skewed)

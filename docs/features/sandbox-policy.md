@@ -756,8 +756,9 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   `fence-provision`'s objects differ, the image itself is skewed (its two
   binaries embed different objects) and no chart value helps: the message
   says so and asks for an image whose binaries share one inspektor-gadget
-  version, and, if the chart also differs from node-agent's object, then
-  for `fenceObjectSHA256` to be set to that image's digest. Otherwise the
+  version, and, if the chart also differs from node-agent's object (or is
+  malformed, which never hides the skew), then for `fenceObjectSHA256` to
+  be set to that image's digest. Otherwise the
   message gives the image's digest in full and the others as 12-character
   prefixes (a
   malformed value quoted and cut to 40 characters, escapes included), so it
