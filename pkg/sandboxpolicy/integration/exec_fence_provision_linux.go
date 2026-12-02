@@ -481,6 +481,9 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 	}
 	image, err := imageDigest()
 	if err != nil {
+		// Only the provisioner's reported object can still be compared;
+		// say why the image side of the check did not run.
+		logger.L().Warning("exec fence object digest check cannot read this image's fence object; comparing the chart's digest with fence-provision's only", helpers.String("declared", declared), helpers.Error(err))
 		image = ""
 	}
 	const guard = "the chart's upgrade guard did not protect this upgrade, and a graph from another object cannot be adopted (" + ExecFenceOrphanedReason + " until a reboot); set fenceObjectSHA256 to the image's digest"
