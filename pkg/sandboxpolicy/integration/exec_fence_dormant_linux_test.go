@@ -44,7 +44,12 @@ func TestDormantBuildsProductEngineWithoutFence(t *testing.T) {
 	}
 	// A refused manager (a dormant one, or as NewExecFenceManager returns
 	// without fence support) does not select the unavailable engine either.
-	refused := newExecFenceManager(t.Context(), t.TempDir(), "/", "/", openExecFence)
+	// A synthetic refusal: with fence_retirement_helper the real
+	// openExecFence opens the host's enrolled graph, which a unit test must
+	// never touch.
+	refused := newExecFenceManager(t.Context(), t.TempDir(), "/", "/", func(context.Context, string) (execFenceStartup, error) {
+		return nil, errExecFenceDormant
+	})
 	engine, err = productEngine(refused, nil, func() (igbackend.FullEngine, error) {
 		built++
 		return want, nil

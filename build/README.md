@@ -106,7 +106,7 @@ docker buildx build \
 | Image | Dockerfile | Description |
 |-------|------------|-------------|
 | `node-agent:latest` | `Dockerfile` | Production image, minimal size |
-| `node-agent:debug` | `Dockerfile.debug` | Includes debug tools (delve, shell) |
+| `node-agent:debug` | `Dockerfile.debug` | Includes debug tools (delve, shell); like the release image, it ships `/usr/bin/fence-provision` |
 
 ## Building Gadgets
 
