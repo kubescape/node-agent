@@ -515,7 +515,7 @@ require (
 // TEMPORARY: kubescape/inspektor-gadget #58 head (node-local fence provisioning,
 // feat/restartfence-node-provision), based on main at the merge of #52. Re-pin
 // to #58's merge commit on main before merging.
-replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261201181628-7765033df343
+replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261202075631-e8fe27c9dfad
 
 // Carried over from the inspektor-gadget fork go.mod; keep in sync with it.
 replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3
