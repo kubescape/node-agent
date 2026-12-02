@@ -60,7 +60,7 @@ func TestRetireByOwnerRunsRecheckUnderManagerLock(t *testing.T) {
 		t.Fatalf("failed IG call set the flag: %v", err)
 	}
 	if _, err := m.RetireByOwner(t.Context(), nil, recheck); !errors.Is(err, errOwnerRetireNotBuilt) || m.Retired() {
-		t.Fatalf("non-designated build: %v", err)
+		t.Fatalf("no owner-retire entry: %v", err)
 	}
 	if r, err := m.RetireByOwner(t.Context(), igCall, recheck); err != nil || r.BootID != "b" || !underLock || !m.Retired() {
 		t.Fatalf("receipt %+v err %v underLock %v retired %v", r, err, underLock, m.Retired())
@@ -522,7 +522,7 @@ func TestRestartWithoutRequestNeverRetires(t *testing.T) {
 		t.Fatalf("misconfiguration not reported: %v", reported)
 	}
 	if ownerRetire == nil && !errors.Is(reported[0], errOwnerRetireNotBuilt) {
-		t.Fatalf("default build: %v", reported[0])
+		t.Fatalf("no fence support: %v", reported[0])
 	}
 	if m.Retired() {
 		t.Fatal("retired")

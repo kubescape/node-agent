@@ -1,4 +1,4 @@
-//go:build linux && fence_designated_agent && fence_retirement_helper && go1.27
+//go:build linux && fence_retirement_helper && go1.27
 
 package integration
 
@@ -24,21 +24,22 @@ func TestDesignatedExecFenceUsesContextWithoutLegacyFallback(t *testing.T) {
 	manager := newExecFenceManager(ctx, neverLegacyRoot, "/", "/", openExecFence)
 	err := manager.Refusal()
 	if err == nil || runtime.GOARCH == "amd64" && !errors.Is(err, context.Canceled) {
-		t.Fatalf("designated build didn't preserve the refusal: %v", err)
+		t.Fatalf("the fence open didn't preserve the refusal: %v", err)
 	}
 	if strings.Contains(err.Error(), neverLegacyRoot) || manager.kernel != nil {
 		t.Fatalf("fallback or a partial kernel handle: %v", err)
 	}
 }
 
-// In the designated build every refusal that falls back runs the real
-// product engine without the fence (not provisioned, unsupported node,
-// retired, orphaned). Only a refusal without fallback (a closed manager)
-// keeps the unavailable engine: build is never called.
+// With the active fence every refusal that falls back runs the real product
+// engine without the fence (not provisioned, unsupported node, retired,
+// orphaned). Only a refusal without fallback (a closed manager) keeps the
+// unavailable engine: build is never called.
 func TestDesignatedProductEngineByFallback(t *testing.T) {
-	if !sandboxpolicy.ExecFenceDesignatedBuild {
-		t.Fatal("designated build does not report the designated fence build")
+	if !sandboxpolicy.ExecFenceBuilt {
+		t.Fatal("a fence_retirement_helper build does not report fence support")
 	}
+	stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{Active: true})
 	refused := func(err error, probes execFenceProbes) *ExecFenceManager {
 		return newExecFenceManagerProbed(t.Context(), "root", "/", "/", func(context.Context, string) (execFenceStartup, error) { return nil, err }, probes)
 	}

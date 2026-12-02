@@ -51,7 +51,8 @@ func runFenceRetirement(ctx context.Context, s *Service) {
 	c.Run(ctx)
 }
 
-func newFenceRetirementConsumer(s *Service, name, release string) (*retirement.Consumer, error) {
+// newFenceRetirementConsumer builds the consumer (replaced in tests).
+var newFenceRetirementConsumer = func(s *Service, name, release string) (*retirement.Consumer, error) {
 	return retirement.NewConsumer(retirement.Config{
 		Name: name, ReleaseName: release, Namespace: s.options.AgentNamespace, PodName: s.options.PodName,
 		NodeName: s.options.NodeName, NodeUID: string(s.nodeUID),

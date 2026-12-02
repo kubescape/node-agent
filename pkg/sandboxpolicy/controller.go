@@ -56,6 +56,9 @@ type Options struct {
 	HooksUnproven func(section string) HooksUnproven
 	// ExecFence coordinates the exec restart fence (nil: none).
 	ExecFence ExecFence
+	// ExecRestartFence: the exec restart fence is active on this node
+	// (ExecRestartFence().Active); it selects StopReporting's final report.
+	ExecRestartFence bool
 }
 
 // HooksUnproven lists the hooks of a section not proven to run (hook ->
@@ -724,8 +727,8 @@ func (c *Controller) RewriteExecStatuses(ctx context.Context) error {
 }
 
 // AgentStoppingReason identifies the final report when the restart fence
-// has been armed before product teardown, or, in the default build (no exec
-// restart fence), every final report.
+// has been armed before product teardown, or, with the fence dormant (no
+// exec restart fence), every final report.
 const AgentStoppingReason = "AgentStopping"
 
 // AgentStoppingUnconfirmedReason never asserts fencing without attestation.
@@ -736,8 +739,8 @@ const AgentStoppingUnconfirmedReason = "AgentStoppingUnconfirmed"
 // in a committed census (a held pod keeps whatever its rows already held).
 const agentStoppingFencedMessage = "node-agent is stopping; the node's exec restart fence is armed, and it fences only containers of a committed census"
 
-// agentStoppingWithdrawnMessage is the default build's final report: without
-// an exec restart fence, nothing is enforced once the agent is gone.
+// agentStoppingWithdrawnMessage is the final report without an active exec
+// restart fence: nothing is enforced once the agent is gone.
 const agentStoppingWithdrawnMessage = "node-agent is stopping; enforcement is withdrawn until it restarts"
 
 // AgentStoppingTimeout bounds the AgentStopping writes once they start.
@@ -746,20 +749,21 @@ const AgentStoppingTimeout = 2500 * time.Millisecond
 // StopReporting ends status reporting without an armed-fence attestation.
 // It writes Ready False for exec policies, never claiming the fence is armed.
 // A bounded final write waits for the controller lock after reconciliation.
-// The default build has no exec restart fence: it writes AgentStopping
-// (enforcement withdrawn until the agent restarts), as before the fence.
+// With the fence dormant (Options.ExecRestartFence false) it writes
+// AgentStopping (enforcement withdrawn until the agent restarts), as before
+// the fence.
 func (c *Controller) StopReporting(ctx context.Context) error {
-	if ExecFenceDesignatedBuild {
+	if c.options.ExecRestartFence {
 		return c.stopReporting(ctx, AgentStoppingUnconfirmedReason, agentStoppingUnconfirmedMessage)
 	}
 	return c.stopReporting(ctx, AgentStoppingReason, agentStoppingWithdrawnMessage)
 }
 
-// StopReportingWithdrawn writes the default build's AgentStopping
-// (enforcement withdrawn until the agent restarts) in either build. The
-// designated build uses it when it ran its product engine without an adopted
-// fence: whether a fence protects anything is a runtime fact there, not the
-// build's. A non-empty note is appended to the message (an orphaned fence
+// StopReportingWithdrawn writes the dormant fence's AgentStopping
+// (enforcement withdrawn until the agent restarts) in either mode. The active
+// fence uses it when it ran its product engine without an adopted fence, and
+// a dormant one when it reports a leftover graph or a gate problem. A
+// non-empty note is appended to the message (an orphaned fence
 // that keeps denying).
 func (c *Controller) StopReportingWithdrawn(ctx context.Context, note string) error {
 	message := agentStoppingWithdrawnMessage

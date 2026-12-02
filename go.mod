@@ -513,7 +513,7 @@ require (
 )
 
 // Temporary: the IG fork branch of kubescape/inspektor-gadget#47 (SUB-10297). Re-pinned to the kubescape merge commit after #47 merges.
-replace github.com/inspektor-gadget/inspektor-gadget => github.com/AlonLiwsky/inspektor-gadget v0.0.0-20261202113302-e0e5d6de70a6
+replace github.com/inspektor-gadget/inspektor-gadget => github.com/AlonLiwsky/inspektor-gadget v0.0.0-20261202161100-680b92c75d86
 
 // Carried over from the inspektor-gadget fork go.mod; keep in sync with it.
 replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3

@@ -96,6 +96,16 @@ type ExecFenceManager struct {
 	// whether the product engine runs without the fence, and why.
 	fallback      execFenceFallback
 	fallbackCause string
+	// provisionNote summarizes this start's node-local provisioning run
+	// ("" without one), capped; statuses append it after the operator
+	// guidance.
+	provisionNote string
+	// objectMismatch is the ExecFenceObjectMismatch message ("" none),
+	// fixed at startup (execFenceObjectCheck). Reporting only.
+	objectMismatch string
+	// dormant: the runtime gate is off (dormantExecFence). The refusal is
+	// errExecFenceDormant and fallbackCause is the whole status message.
+	dormant bool
 }
 
 func NewExecFenceManager(root, procRoot, cgroupRoot string) *ExecFenceManager {
@@ -123,6 +133,9 @@ type execFenceProbes struct {
 	unsupported func() string
 	sleep       func(context.Context, time.Duration) error
 	retryBound  time.Duration
+	// provision is this start's node-local provisioning run (nil: not
+	// run). It only adds its outcome to the cause, never the class.
+	provision *execFenceProvision
 }
 
 // execFenceParent is the directory of IG's enrolled root, where every
@@ -131,7 +144,7 @@ var execFenceParent = filepath.Dir(enrolledFenceRoot)
 
 // nodeExecFenceProbes are the production probes; hostRoot is where the host's
 // root (its securityfs, cgroup2 and bpffs mounts) is visible, and
-// adoptParent is the fence parent the designated open uses (execFenceParent
+// adoptParent is the fence parent the active fence's open uses (execFenceParent
 // in the container's own /sys/fs/bpf). Absence must be proven in both views:
 // the container's /sys/fs/bpf can be a private bpffs node-agent mounted
 // itself (validator workaroundMounts) when the host had none there at
@@ -153,9 +166,104 @@ func nodeExecFenceProbes(hostRoot, adoptParent string) execFenceProbes {
 	}
 }
 
+// dormantFenceSetsAbsent is the dormant fence's read-only presence probe:
+// nodeExecFenceProbes' graphAbsent (host view, then the container's view),
+// except that a view statfs proves is not bpffs proves absence for that view
+// (fenceSetsAbsentIn). A stat, statfs or read error stays unproven.
+func dormantFenceSetsAbsent(hostRoot, adoptParent string) (bool, string) {
+	hostParent := filepath.Join(hostRoot, execFenceParent)
+	if absent, why := fenceSetsAbsentIn(hostParent, fenceFsType, true); !absent || hostParent == adoptParent {
+		return absent, why
+	}
+	return fenceSetsAbsentIn(adoptParent, fenceFsType, true)
+}
+
 // fenceFsType is the production filesystem type probe (replaced in tests that
 // use a temporary fence parent).
 var fenceFsType = bpffsStatfsType
+
+// fenceStatDev is the production st_dev probe (replaced in tests).
+var fenceStatDev = func(path string) (uint64, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return 0, err
+	}
+	return uint64(st.Dev), nil
+}
+
+// fenceStatID is a directory's identity (device, inode), from stat, which
+// follows no final symlink trap here: both callers pass fixed parents
+// (replaced in tests).
+var fenceStatID = func(path string) ([2]uint64, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return [2]uint64{}, err
+	}
+	return [2]uint64{uint64(st.Dev), st.Ino}, nil
+}
+
+// execFenceHostView checks that viewRoot, the bpffs the active fence
+// provisions and opens the fence in (the container's own /sys/fs/bpf; the
+// provisioner child inherits the agent's mount namespace), is the host bpffs
+// at hostRoot/sys/fs/bpf: that is bpffs, and both are the same filesystem
+// (each bpffs mount is its own instance with its own st_dev). The validator
+// (workaroundMounts) mounts a private bpffs over the container's /sys/fs/bpf
+// when the host had none there at container start: a graph created or found
+// there dies with the container's mount namespace and protects nothing
+// across a restart, so it must never be provisioned, adopted or reported as
+// restart protection.
+//
+// runView, the container's /run, must likewise be the host /run at
+// hostRoot/run: IG keeps the per-boot record (and the retired-reclaim
+// marker) under /run/kubescape/fence-enrollment-v1/ in the child's view, and
+// a /run private to the container loses them at every restart, so each
+// restart would find an unrecorded graph and end orphaned. /run is a tmpfs,
+// which has no type to check, so the test is the same filesystem (st_dev)
+// only. With hostRoot "/" the paths are the same.
+func execFenceHostView(hostRoot, viewRoot, runView string) error {
+	if err := execFenceHostBPF(hostRoot, viewRoot); err != nil {
+		return err
+	}
+	hostRun := filepath.Join(hostRoot, "run")
+	hostDev, err := fenceStatDev(hostRun)
+	if err != nil {
+		return fmt.Errorf("cannot verify the host /run at %s: %w", hostRun, err)
+	}
+	viewDev, err := fenceStatDev(runView)
+	if err != nil {
+		return fmt.Errorf("cannot verify the container /run at %s: %w", runView, err)
+	}
+	if hostDev != viewDev {
+		return fmt.Errorf("container %s is not the host /run (%s): the per-boot fence record would be lost at every restart", runView, hostRun)
+	}
+	return nil
+}
+
+// execFenceHostBPF is execFenceHostView's bpffs half: viewRoot is the host
+// bpffs at hostRoot/sys/fs/bpf (bpffs, and the same filesystem). It only
+// stats and statfs's.
+func execFenceHostBPF(hostRoot, viewRoot string) error {
+	hostBPF := filepath.Join(hostRoot, "sys/fs/bpf")
+	typ, err := fenceFsType(hostBPF)
+	if err != nil {
+		return fmt.Errorf("cannot verify the host bpffs at %s: %w", hostBPF, err)
+	}
+	if typ != unix.BPF_FS_MAGIC {
+		return fmt.Errorf("host bpffs not mounted: %s is not bpffs", hostBPF)
+	}
+	hostDev, err := fenceStatDev(hostBPF)
+	if err != nil {
+		return fmt.Errorf("cannot verify the host bpffs at %s: %w", hostBPF, err)
+	}
+	viewDev, err := fenceStatDev(viewRoot)
+	if err != nil {
+		return fmt.Errorf("cannot verify the container bpffs at %s: %w", viewRoot, err)
+	}
+	if hostDev != viewDev {
+		return fmt.Errorf("container %s is not the host bpffs (%s): a private bpffs dies with the container", viewRoot, hostBPF)
+	}
+	return nil
+}
 
 // bpffsStatfsType is the statfs filesystem type of path.
 func bpffsStatfsType(path string) (int64, error) {
@@ -172,6 +280,15 @@ func bpffsStatfsType(path string) (int64, error) {
 // agent may not see the host bpffs while an armed fence holds Strict pods. A
 // read or statfs error proves nothing either; why then names the cause.
 func fenceSetsAbsent(parent string, fsType func(string) (int64, error)) (bool, string) {
+	return fenceSetsAbsentIn(parent, fsType, false)
+}
+
+// fenceSetsAbsentIn is fenceSetsAbsent; with noBPFFSAbsent, an ancestor that
+// statfs proves is not bpffs proves absence too (no pin can live where no
+// bpffs is mounted), unless parent itself exists and holds a fence-* entry.
+// Only the dormant fence's read-only probe uses it: the active fence must
+// see the host bpffs to create or adopt anything.
+func fenceSetsAbsentIn(parent string, fsType func(string) (int64, error), noBPFFSAbsent bool) (bool, string) {
 	anchor := parent
 	for {
 		if _, err := os.Stat(anchor); err == nil {
@@ -189,7 +306,7 @@ func fenceSetsAbsent(parent string, fsType func(string) (int64, error)) (bool, s
 	if err != nil {
 		return false, fmt.Sprintf("cannot verify the host bpffs at %s: %v", anchor, err)
 	}
-	if typ != unix.BPF_FS_MAGIC {
+	if typ != unix.BPF_FS_MAGIC && !noBPFFSAbsent {
 		return false, fmt.Sprintf("cannot verify the host bpffs: %s is not bpffs", anchor)
 	}
 	entries, err := os.ReadDir(parent)
@@ -249,7 +366,7 @@ func newExecFenceManager(ctx context.Context, root, procRoot, cgroupRoot string,
 // refusal is ctx's error, without a fallback class (wireExecFence returns
 // it).
 func newExecFenceManagerProbed(ctx context.Context, root, procRoot, cgroupRoot string, open func(context.Context, string) (execFenceStartup, error), probes execFenceProbes) *ExecFenceManager {
-	m := &ExecFenceManager{validator: igbackend.LinuxValidator{ProcRoot: procRoot, CgroupRoot: cgroupRoot}, pods: map[uint64]rf.PodRef{}, bindings: map[uint64]fenceBinding{}, scope: map[uint64]bool{}}
+	m := &ExecFenceManager{validator: igbackend.LinuxValidator{ProcRoot: procRoot, CgroupRoot: cgroupRoot}, pods: map[uint64]rf.PodRef{}, bindings: map[uint64]fenceBinding{}, scope: map[uint64]bool{}, provisionNote: probes.provision.note()}
 	m.exitProbe = func() (fenceExitProbe, error) { return openFenceExitProbe(cgroupRoot) }
 	m.open = func(b sandboxpolicy.Binding) (*FenceCgroups, error) { return OpenFenceCgroups(cgroupRoot, b) }
 	var waited time.Duration
@@ -305,6 +422,11 @@ func liveOtherIncarnation(f execFenceStartup) bool {
 // set), also on a node that probes unsupported (a contradiction), or an
 // absence that cannot be proven (the host bpffs is not verified), leaves an orphaned graph that may keep
 // Strict pods denied: the engine runs, but exec policies stay NotReady.
+//
+// The provisioning outcome (probes.provision) never changes the class: its
+// unsupported-node evidence counts only once absence is proven (a fence-*
+// entry left on such a node stays orphaned). Its summary is not part of the
+// cause either: statuses append it last (ProvisionNote).
 func classifyExecFenceRefusal(err error, probes execFenceProbes) (execFenceFallback, string) {
 	if errors.Is(err, rf.ErrRetired) {
 		return execFenceRetiredFallback, "retired by a previous uninstall"
@@ -313,7 +435,10 @@ func classifyExecFenceRefusal(err error, probes execFenceProbes) (execFenceFallb
 		return execFenceOrphaned, why
 	}
 	if why := probes.unsupported(); why != "" {
-		return execFenceUnavailable, "unsupported node: " + why
+		return execFenceUnavailable, execFenceUnsupportedCause + why
+	}
+	if why := probes.provision.unsupported(); why != "" {
+		return execFenceUnavailable, execFenceUnsupportedCause + why
 	}
 	return execFenceUnavailable, "not provisioned"
 }
@@ -324,6 +449,18 @@ func (m *ExecFenceManager) Fallback() (execFenceFallback, string) {
 	defer m.mu.Unlock()
 	return m.fallback, m.fallbackCause
 }
+
+// ObjectMismatch is the start-time fence object digest check's message (""
+// when the chart declared none, or it matches).
+func (m *ExecFenceManager) ObjectMismatch() string { return m.objectMismatch }
+
+// Dormant reports a manager of a dormant fence (the runtime gate off): it
+// never opened anything and only reports a leftover graph or a gate problem.
+func (m *ExecFenceManager) Dormant() bool { return m.dormant }
+
+// ProvisionNote is this start's capped provisioning summary ("" without a
+// run). It is fixed at startup.
+func (m *ExecFenceManager) ProvisionNote() string { return m.provisionNote }
 func (m *ExecFenceManager) SetAttester(a FenceGenerationAttester) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -346,9 +483,9 @@ func (m *ExecFenceManager) retiredLocked() bool {
 // Adopted reports whether this process registered as the fence owner.
 func (m *ExecFenceManager) Adopted() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.refusal == nil }
 
-// errOwnerRetireNotBuilt: only the designated build has the IG owner-retire
-// entry.
-var errOwnerRetireNotBuilt = errors.New("exec fence owner retirement refused: this node-agent is not the designated fence agent build")
+// errOwnerRetireNotBuilt: only a binary with fence support has the IG
+// owner-retire entry.
+var errOwnerRetireNotBuilt = errors.New("exec fence owner retirement refused: this node-agent binary has no exec restart fence support (built without fence_retirement_helper)")
 
 // RetireByOwner calls retire (the IG owner-retire entry) once while holding
 // mu, so the agent's own fence operations are serialized with it; IG runs
