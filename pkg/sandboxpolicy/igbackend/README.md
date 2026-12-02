@@ -13,8 +13,8 @@ actual detach and release; failed cleanup remains owned and retryable. The
 trusted containerd client closes only after every lease has been consumed.
 
 The combined lease pins the exact proc allocation, cgroup, workload mount
-namespace, initial-host PID/mount namespaces, stable root and complete lower
-image inode index. It authenticates containerd task/image/CRI metadata, never
+namespace, initial-host PID/mount/user namespaces (the workload must share the
+host user namespace), stable root and complete lower image inode index. It authenticates containerd task/image/CRI metadata, never
 policy annotations. The protected socket and administrator host mounts are
 trusted deployment inputs, not proven authentic merely by their path names.
 No inferred helper exemptions exist.

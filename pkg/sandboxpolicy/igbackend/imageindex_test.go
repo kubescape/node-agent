@@ -17,7 +17,7 @@ func indexFixture(t *testing.T) (string, string) {
 	t.Helper()
 	root, err := os.MkdirTemp("/dev/shm", "ig-lower-index-")
 	if err != nil {
-		t.Skipf("tmpfs fixture unavailable: %v", err)
+		skipUnlessCI(t, "tmpfs fixture unavailable: %v", err)
 	}
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(root)) })
 	lower := filepath.Join(root, "layer")

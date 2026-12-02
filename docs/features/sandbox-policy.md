@@ -67,10 +67,14 @@ cgroup namespace; cgroup membership is read there because a pod-confined agent
 sees namespace-relative paths. Container root overlays must use the overlay
 module defaults below (`/sys/module/overlay/parameters`: `index`,
 `xino_auto`, `redirect_dir`, `metacopy` and `nfs_export` N;
-`redirect_always_follow` Y or N). These are checked before and after every root
+`redirect_always_follow` Y or N). `xino_auto` Y (Ubuntu 26.04) is accepted
+only when the upper dir and every lower dir have one `st_dev`: with all layers
+on one filesystem the kernel never enables xino (`ovl_get_layers`), so overlay
+inode numbers are the real ones. These are checked before and after every root
 observation, because mountinfo omits options equal to the current defaults.
 Accepted overlay options are `lowerdir`, `upperdir`, `workdir`, `rw`,
-`relatime`, `nosuid`, `nodev`, `noexec`, `seclabel`, `uuid=on`, `index=off`,
+`relatime`, `nosuid`, `nodev`, `noexec`, `seclabel`, `nouserxattr` (the
+default, printed by Linux 7.0), `uuid=on`, `index=off`,
 `xino=off`, `metacopy=off` and `redirect_dir=off|nofollow`; anything else,
 including `metacopy=on`, is refused.
 
@@ -164,10 +168,19 @@ and each refresh retries the binding. A policy with only exec rules reports
 `Ready=False` with reason `ExecBindingCapacityExhausted`. A policy that also has
 other sections binds those, and reports `ProtectionUnconfirmed`. A slot frees
 when a binding is removed and its route is recycled. A refused adoption (for
-example an early fork) frees its slot once its route is released
-(kubescape/inspektor-gadget#49): at once under Audit, and under Strict once the
-refused container's cgroup is empty. A refused Strict container that keeps
-running therefore keeps its slot while it runs (the fail-closed latch).
+example an early fork, or IG's root contract refusal of an init that chrooted
+or left the host user namespace after node-agent's last lease Check) frees its
+slot once IG's poller releases its route (kubescape/inspektor-gadget#49, #52):
+under Strict the route stays latched fail-closed until the refused
+container's cgroup is empty; under Audit it is withdrawn at once, but the slot
+is recycled only after the container's adopted tasks are gone. In practice a
+refused container keeps its slot until it is removed, in either mode: it costs
+the one slot a normal binding of it would, never more (measured on Debian 13
+and Ubuntu 26.04: of two fresh pods only one binds while the refused
+container runs, the other is refused for capacity, and both bind once it is
+removed). A refusal
+node-agent makes itself, before IG binds (at Prepare or a lease Check), takes
+no slot.
 
 The slot sections (privilege, network, file) load on every kernel IG admits,
 the same way as the shared exec engine and with no kernel list. The root
@@ -388,6 +401,14 @@ above does not probe, so a kernel can pass the gate and still fail here:
 The barrier's faults are a fail-closed class of their own in IG's health; they
 reach the policy status through the shared node's Degraded and NotReady states.
 
+The barrier is what keeps a Strict binding's root fixed after adoption, so
+workloads need no particular seccomp profile (RuntimeDefault, Localhost and
+Unconfined are accepted) and may hold `CAP_SYS_CHROOT` (containerd's default
+capabilities). Before adoption, node-agent's lease and IG's adoption
+root check hold it. See [Workload root contract](#workload-root-contract) for
+what is refused (`CAP_SYS_ADMIN`, `CAP_CHECKPOINT_RESTORE`, a user namespace
+other than the host's, a moved root) and for the Audit limits.
+
 ### What is and is not proved
 
 On every admitted kernel, at start and while it runs:
@@ -429,7 +450,7 @@ profile), so the same image runs on every admitted kernel:
 
 | Image (in `tracers.tar`) | Profile | amd64 manifest digest |
 |---|---|---|
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | `sha256:4757c88f56753e2d1eed7fe25857ba185cf009da60ceb9f0f17d8d777acc143c` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | `sha256:006390e91b2a770083320db28e05099f0166ed39c00f385a60b184dee341262f` |
 
 - The name, the manifest digest and the profile (`SharedProfile`) are IG's
   `fullruntime.SharedProductImagePins()` entry for `g19pkg128`
@@ -552,7 +573,21 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   False with reason `ExecBindingTerminal` ("exec coverage ended for this
   container; it returns when the container restarts"). Otherwise (a Strict
   plan, also after an Audit to Strict edit) the binding stays
-  `ProtectionUnconfirmed`. If such a binding is withdrawn and selected again
+  `ProtectionUnconfirmed`. A refusal by IG's root contract checks
+  (`AdoptionRootNotNamespaceRoot`,
+  `AdoptionUserNamespaceNotHost`; see
+  [Workload root contract](#workload-root-contract)) is terminal the same way.
+  Under an Audit-only plan whose route IG latched as Audit it keeps the specific reason,
+  `ExecContainerRootMoved` or `ExecUserNamespaceNotHost`, at the refusal and
+  at every later refresh (in place of `ExecBindingTerminal`). After an Audit
+  to Strict to Audit edit the route is latched Strict (a live Strict binding
+  is never weakened to Audit), so the binding reports `ProtectionUnconfirmed`
+  even though the current plan is Audit-only. Under a Strict
+  plan the binding stays `ProtectionUnconfirmed` (IG holds the route latched
+  fail-closed while the container runs); the IG reason is in `status.error`.
+  After an agent restart both report `ProtectionUnconfirmed` (the rebind
+  below). Either way the refused container keeps its exec binding slot until
+  it is removed (see the slot paragraph above). If such a binding is withdrawn and selected again
   while the container lives, IG refuses the rebind
   (`ErrSharedBindingWithdrawn`) at each refresh, and the binding reports
   `ProtectionUnconfirmed` (whatever its plan: no route of this agent vouches
@@ -567,8 +602,13 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   ftrace off or livepatch. Any of these makes every policy's Ready False with
   reason `SharedNodeNotReady`. Ready may be nil with zero bindings, but the node
   starts on the first binding; before that Ready is False
-  (`SharedNodeNotStarted`). A policy whose binding was refused before the node
-  started (for example `ExecPolicyTooLarge`) keeps that Ready=False reason. While a node start is still retrying a native
+  (`SharedNodeNotStarted`). A policy with any controller Ready=False reason
+  keeps that reason, with "; shared node not started" added to the message. An
+  example is a binding refused before the node started (`ExecPolicyTooLarge`).
+  A controller Ready=Unknown (`WitnessUnknown`) is not kept. A failed start
+  (`SharedNodeStartFailed`) and an attach capacity refusal
+  (`SharedNodeAttachCapacity`) take precedence over a controller reason.
+  While a node start is still retrying a native
   attach capacity refusal (IG's bounded attach retry), Ready is False
   (`SharedNodeAttachCapacity`, with the refusal); each refusal is also logged,
   at most once per 10 s with the count suppressed since. It returns to the
@@ -576,37 +616,13 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   is status only: enforcement is unchanged. A failed node start is Ready False
   (`SharedNodeStartFailed`, with the error) and is retried after a backoff
   of 1 s doubling up to 1 min, not on every reconcile.
-- An exec or fork of a task without birth lineage (a runtime entry such as
-  `kubectl exec`) is IG's ENTRY class: it is not an engine fault, so it never
-  moves the fail-closed rate (SUB-10297, needs the IG pin that carries the
-  ENTRY fork class) and does not make the policies NotReady through that rate.
-  Strict refuses it; Audit leaves it unevaluated. Other readiness rules still
-  apply: an entrant without accepted birth lineage can still quarantine the
-  owner (see the enforcement scope notes above), and those revisions then stay
-  NotReady/protection-unconfirmed. ENTRY stays visible: the policies report
-  Degraded `RuntimeEntry` for the 60 s window after one (never NotReady), with
-  the count in the message. A managed task that lost its lineage would show
-  there too.
-- An owned exec that no policy program evaluated (ENTRY, or an engine fault
-  before the policy, such as a failed open or reader begin) emits one fault
-  event. IG fills its scope and route generation from the pass's route
-  claim, so it routes like any other event (a stopped binding's buffered
-  fault never reaches a new binding). It exports as a verdict (Strict:
-  enforced deny; Audit: would-deny) with `exec_id` 0 and no task cookie, and
-  reason `runtime_entry` for ENTRY (event error 4: a runtime entry refused by
-  design) or `operational_error` for an engine fault (error 1). It carries
-  the exec file's path as `TargetPath` when IG resolved one; a fault's path
-  is best effort, so an invalid one (relative, unclean, wrong length) is
-  dropped and the verdict is still exported. A decision event with an
-  invalid path is still refused.
 - A binding whose commit receipt was inconsistent (another route generation
   than compiled, a zero or mismatched scope) stays unprotected until a later
   clean commit, and the node reports Degraded `BindingProtocolFault`.
   The same policy revision is not republished, so to recover, change the
   policy (a new revision is published and committed) or restart the agent.
 - Degraded (`NodeEnforcer.Degraded`, never NotReady on its own, D2): a
-  fail-closed Degraded window (`FailClosedDegraded`), a refused task without
-  birth lineage in that window (`RuntimeEntry`), verdict event loss
+  fail-closed Degraded window (`FailClosedDegraded`), verdict event loss
   (`VerdictEventLoss`), the image ledger fault (`ImageLedger`), and a refused
   adoption, a revision report or the overlay layout (`SharedNodeDegraded`).
 - A Ready node never raises Ready: the controller's own Ready condition (True
@@ -623,10 +639,62 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   intentional teardown: the backends are retained, so their links enforce
   until the process exits (after an uninstall the pinned section sets are
   still removed), and the stop report is still written, as
-  `AgentStoppingUnconfirmed`, so no earlier Ready status remains.
-- `ExecFenceAdoptionRefused`: report NotReady and start no product engine.
-  Retain unknown pins without claiming that they protect anything.
-- Exec fence census not committed (designated build only, a refused
+  `AgentStoppingUnconfirmed`, so no earlier Ready status remains. A
+  designated build that runs without an adopted fence (below) writes the
+  default build's `AgentStopping`: enforcement is withdrawn until the agent
+  restarts. With an orphaned graph (below) that message adds that the
+  orphaned fence keeps denying exec in the Strict pods it holds, and the
+  final status keeps `Degraded` `ExecFenceOrphaned`.
+- Exec fence not adopted (designated build). The refusal is classified once
+  at start. The opened fence handle, if any, is closed without being armed;
+  existing pins are retained and nothing claims that they protect anything.
+  The product exec engine then runs without the fence, as in the default
+  build: no census, no native change guard, routes publish normally, and
+  there is no restart protection.
+  - `ExecFenceUnavailable` (`Degraded` True, Ready from the engine): nothing
+    on the node can hold exec. The message names the cause: a retired graph
+    (with the sticky `ExecFenceRetired` too), or no fence graph and no
+    `fence-*` entry under `/sys/fs/bpf/kubescape/`, both on the host (read
+    under the host root, `/host`) and in the container's own `/sys/fs/bpf`
+    that the fence open uses (which alone proves nothing: it can be a private
+    bpffs that node-agent mounted itself), either not provisioned
+    or on an unsupported node (no fence object for the architecture, BPF
+    LSM not active, or a host that is not on cgroup v2).
+  - `ExecFenceOrphaned` (Ready False and `Degraded` True): a fence graph or
+    another `fence-*` entry exists but cannot be adopted (enrollment
+    mismatch, an enrollment from another boot, object skew, a leftover or
+    pending set), also on a node that otherwise looks unsupported, or the
+    `fence-*` entries cannot be read. The engine runs, but an armed orphaned
+    graph keeps every exec of the Strict pods of its census denied until the
+    node reboots or the fence is retired, so exec policies stay NotReady.
+    Only when this agent's own uninstall consumer retires the orphaned graph
+    do the policies report as for a retired graph; a retirement from outside
+    (break-glass) keeps `ExecFenceOrphaned` until the agent restarts.
+  - Another live fence incarnation (an agent that has not stopped yet): the
+    agent retries adoption with a backoff (1 s doubling to 8 s) for at most
+    about 63 s, then exits so that kubelet restarts it. If the agent's
+    start is canceled during that retry, the refusal is not classified and
+    the start fails. A skewed graph is
+    reported (`ExecFenceOrphaned`), never restart-looped. The retry comes
+    before the product engine's own start (up to `FullStartupTimeout`,
+    120 s), so the service's start can take about 63 s plus 120 s. That can
+    pass the 150 s tracer-delay bound, which is not a start deadline: past
+    it the agent only logs an error and starts the eBPF tracers, and still
+    waits for the service's start; nothing is canceled or restarted there.
+    Two designated node-agent
+    DaemonSets on one node (two releases) leave a permanent live
+    incarnation: one of the agents restart-loops. That setup is not
+    supported.
+  - The fence class is decided once, at start. A fence graph that appears
+    later in the same boot (for example once provisioning exists, or after an
+    operator creates one) is adopted only at node-agent's next restart. Until
+    then the node keeps the status it reported at start.
+
+  This reverses two earlier rules for those cases only: "a fence-object load
+  failure must refuse (NotReady), never run unfenced" and "an adoption
+  refusal after a restart is treated as fenced". There is no other refusal
+  status: an unclassified refusal reports as `ExecFenceOrphaned`.
+- Exec fence census not committed (designated build only, an adopted
   fence): only exec is held, on every pod. No exec route is published or
   changed, exec keeps its last-good plan unconfirmed, and every active exec
   policy reports Ready False. The default build has no fence (node-agent
@@ -818,8 +886,12 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   other sections. Without an armed fence,
   enforcement is off between agent processes during a restart, for
   already-running pods too. A graceful stop writes Ready False before
-  enforcement is withdrawn: `AgentStopping` only when the fence was attested
-  armed, `AgentStoppingUnconfirmed` otherwise. The agent starts the service as
+  enforcement is withdrawn: with an adopted fence, `AgentStopping` (fence
+  attested armed) or `AgentStoppingUnconfirmed`; the default build, and a
+  designated build running without an adopted fence, write `AgentStopping`
+  with the withdrawn message (enforcement withdrawn until the agent
+  restarts, no restart protection). Only the `AgentStopping` message says
+  whether a fence is armed; the reason alone proves nothing. The agent starts the service as
   soon as the container collection is initialized, before the
   `procfsScanInterval` wait (default 30 s) and the observability tracers' 2 s
   staggered start. The collection then holds the containers
@@ -853,8 +925,9 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   collection itself fails while sandbox policy is enabled, the agent exits
   even with FIM enabled: it does not continue in FIM-only mode without
   enforcement while the previous agent's last report stands. The restart gap
-  has not been measured. A graceful stop is reported by `AgentStopping` (fence
-  attested armed) or `AgentStoppingUnconfirmed`; a crash restart was not exercised. A crash or SIGKILL cannot write anything, so the last report
+  has not been measured. A graceful stop is reported by `AgentStopping` (its
+  message says either that the fence was attested armed or that enforcement
+  is withdrawn) or `AgentStoppingUnconfirmed`; a crash restart was not exercised. A crash or SIGKILL cannot write anything, so the last report
   (possibly Ready True) stays. The agent writes a report when its content
   changes (within one refresh, about 5 s; within one minute when only the
   counts in a condition message change) and otherwise refreshes
@@ -1266,10 +1339,14 @@ the `fence-designated-build` CI job builds it and runs `pkg/sandboxpolicy`
 tests with those tags.
 
 **Known limitation (F3):** after break-glass, or after an uninstall
-retirement, the node runs without exec enforcement until a new fence graph is
-provisioned and enrolled for it. Re-provisioning is not productized in F3.
-Exec policies on the node report `ExecFenceAdoptionRefused` (Ready False)
-meanwhile.
+retirement, the node runs without exec restart protection until a new fence
+graph is provisioned and enrolled for it. Re-provisioning is not productized
+in F3. Meanwhile node-agent enforces exec policies without the fence, only
+while it runs: they report `Degraded` `ExecFenceUnavailable` (and
+`ExecFenceRetired` on a retired graph), or Ready False `ExecFenceOrphaned`
+while a graph that cannot be adopted is left (see "Re-enabling"). A fence
+provisioned later in the same boot is adopted only at the agent's next
+restart.
 
 **Authorized uninstall (designated build).** The chart's pre-delete hook
 creates a `FenceRetirement` request (R). node-agent checks R (name, release,
@@ -1410,8 +1487,9 @@ The product exec engine is not pinned. It stops with the agent process.
 ### Status and audit
 
 - **Mandatory:** delete this node's `SandboxPolicyNodeStatus` objects. A
-  graceful stop's last report (`AgentStopping`) says that the node's exec
-  restart fence is armed. Nothing rewrites it while node-agent is off the
+  graceful stop's last report (`AgentStopping`) can say that the node's exec
+  restart fence is armed (or, without an adopted fence, that enforcement is
+  withdrawn). Nothing rewrites it while node-agent is off the
   node, so it would stay wrong. After a crash, the last report can even read
   Ready True.
 
@@ -1427,18 +1505,28 @@ The product exec engine is not pinned. It stops with the agent process.
 
 ### Re-enabling
 
-When node-agent returns, the designated build refuses each of the following:
+When node-agent returns, the designated build refuses to adopt each of the
+following, and never creates a fence graph:
 
-- an absent graph;
-- a retired graph;
-- a graph from an earlier boot;
-- a leftover `fence-*` entry.
+- an absent graph (no `fence-*` entry at all, seen both on the host bpffs
+  under the host root, `/host/sys/fs/bpf/kubescape`, and in the container's
+  own `/sys/fs/bpf/kubescape`, which can be a private bpffs: in each view the
+  deepest existing ancestor of that path must be bpffs, else absence is
+  unproven and the graph is treated as orphaned, below): it runs the product exec
+  engine without the fence, Ready from the engine, `Degraded`
+  `ExecFenceUnavailable` (not provisioned);
+- a retired graph: the same, plus `ExecFenceRetired`;
+- a graph whose enrollment anchor names another boot (bpffs pins do not
+  survive a reboot, so the graph itself is from this boot), or a leftover
+  `fence-*` entry, or a host bpffs that cannot be verified (not mounted on
+  the host, or not visible under `/host`): it runs the
+  product exec engine too, but exec policies report Ready False
+  `ExecFenceOrphaned`, since an armed leftover graph may still deny exec in
+  Strict pods. Reboot (or retire and remove it, above) to clear it.
 
-It never creates a fence graph, and it starts no product exec engine. Its
-exec policies report `ExecFenceAdoptionRefused` (Ready False). Policies
-without exec rules may report Ready, because the privilege, network and file
-sections start again. This is the known limitation above. Nothing in F3
-restores exec enforcement on that node.
+Exec policies are then enforced only while node-agent runs; there is no
+restart protection. This is the known limitation above. Nothing in F3
+restores the restart fence on that node.
 
 ## Role-entry authoring
 
@@ -1751,71 +1839,124 @@ revisions are explicit in `PolicySet` and `Matches`. Fields absent from the kern
 event remain absent, including argv, UID and actor/image facts. Export queues and
 receiver copies isolate the added slices from producer/receiver mutation.
 
-## Workload seccomp contract
+## Workload root contract
 
-Trusted image evidence requires a stable container root. Periodic root checks
-cannot see a chroot or namespace change between observations, so every admitted
-workload must run under an OCI seccomp profile with exactly this shape. Anything
-else is refused (`validateRootSeccomp`):
+Trusted image evidence requires a stable container root: every path fact is
+judged against the root the binding records. node-agent admits an exec binding
+only when all of these hold, at Prepare and at every lease check IG makes while
+it binds the container (admission only; see the Audit note below):
 
-- `defaultAction` `SCMP_ACT_ALLOW`, `architectures` exactly `["SCMP_ARCH_X86_64"]`
-  (amd64 only). The i386 and x32 ABIs hit the bad-arch action and are killed.
-  This assumes runc leaves libseccomp's default bad-arch action (KILL) in place,
-  as runc 1.3.x does; it cannot be expressed or checked in the OCI profile.
-- `chroot`, `pivot_root`, `unshare`, `setns`: unconditional
-  `SCMP_ACT_ERRNO` with `errnoRet` 1 (EPERM), no `args`.
-- `clone3`: unconditional `SCMP_ACT_ERRNO` with `errnoRet` 38 (ENOSYS), no
-  `args`. EPERM is refused. Its flags are in a user-memory struct that seccomp
-  cannot inspect, so it is blocked outright. It must be ENOSYS because glibc
-  (2.34 and later) `pthread_create` falls back to `clone(2)` only
-  on ENOSYS. With EPERM, thread creation fails and most real workloads
-  (cgo-linked Go, Java, threaded C) break. Docker's and containerd's default profiles use ENOSYS for
-  the same reason.
-- `clone`: two rules, each alone in its own entry, `SCMP_ACT_ERRNO` with
-  `errnoRet` 1 and one arg `{"index":0,"op":"SCMP_CMP_MASKED_EQ"}`, where
-  `value`=`valueTwo`=`CLONE_NEWUSER` (268435456) in one rule and `CLONE_NEWNS`
-  (131072) in the other. The `clone(2)` fallback still hits these rules.
+- **Capabilities:** every OCI capability set of the container holds only
+  containerd's default capabilities (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`,
+  `CAP_FSETID`, `CAP_FOWNER`, `CAP_MKNOD`, `CAP_NET_RAW`, `CAP_SETGID`,
+  `CAP_SETUID`, `CAP_SETFCAP`, `CAP_SETPCAP`, `CAP_NET_BIND_SERVICE`,
+  `CAP_SYS_CHROOT`, `CAP_KILL`, `CAP_AUDIT_WRITE`); any capability outside
+  that list is refused. The live `/proc/<pid>/status` sets of the container
+  init (bounding, effective, permitted, inheritable, ambient) are checked for
+  `CAP_SYS_ADMIN` (mount, new mount and user-namespace powers) and
+  `CAP_CHECKPOINT_RESTORE` (`PR_SET_MM_EXE_FILE` rewrites the executable the
+  actor fact reads) only: either is always refused. The OCI bounding set
+  already bounds the live sets. Reason: `ExecCapabilityUnsupported`.
+- **User namespace:** the init must be in the host's initial user namespace
+  (same nsfs device and inode as PID 1's `ns/user` in the host proc). A pod
+  with `hostUsers: false`, or a workload that created its own user namespace
+  before binding, is refused. Reason: `ExecUserNamespaceNotHost`. Any read
+  error refuses the binding too. Privilege and network bindings do not need it.
+  It is checked at Prepare and at every lease Check IG makes while binding;
+  IG's adoption finish checks the user namespace again, which closes the
+  window after the last lease Check. A revision Update of a bound container
+  does not re-check it: after adoption a Strict container cannot change its
+  user namespace (the root barrier denies it), and an Audit container that
+  does gets UNKNOWN path facts (below).
+- **Container root:** the init's root must be the root of its mount namespace:
+  the overlay root mount with root and mount point `/` in its mountinfo, equal
+  to the containerd snapshot, and unchanged since the lease was taken. A chroot
+  or pivot_root is refused. Reason: `ExecContainerRootMoved`.
+- **Container root:** additionally, the pinned `/proc/<pid>/root` must itself
+  be a mount root (`STATX_ATTR_MOUNT_ROOT`; a kernel that does not report it
+  refuses), so an init that toggles its root cannot have the pin taken in a
+  subdirectory while mountinfo is read at the real root.
+- **Seccomp:** any profile is accepted (RuntimeDefault, Localhost,
+  Unconfined, allow-by-default), except one that notifies a user-space
+  supervisor (`SCMP_ACT_NOTIFY` or a `listenerPath`): the supervisor runs
+  outside the container and can mount or chroot for it. Reason:
+  `ExecSeccompNotifyUnsupported`. An init that unshares a user and mount
+  namespace before IG adopts it is refused by IG's adoption
+  (`AdoptionUserNamespaceNotHost`: `ExecUserNamespaceNotHost` under Audit,
+  `ProtectionUnconfirmed` under Strict; see [Health](#health)). IG releases
+  that binding's slot once the container is removed
+  (kubescape/inspektor-gadget#52), so such a workload holds at most its own
+  slot and cannot exhaust the node's exec slots.
 
-```json
-{"defaultAction":"SCMP_ACT_ALLOW","architectures":["SCMP_ARCH_X86_64"],"syscalls":[
- {"names":["chroot","pivot_root","unshare","setns"],"action":"SCMP_ACT_ERRNO","errnoRet":1},
- {"names":["clone3"],"action":"SCMP_ACT_ERRNO","errnoRet":38},
- {"names":["clone"],"action":"SCMP_ACT_ERRNO","errnoRet":1,"args":[{"index":0,"value":268435456,"valueTwo":268435456,"op":"SCMP_CMP_MASKED_EQ"}]},
- {"names":["clone"],"action":"SCMP_ACT_ERRNO","errnoRet":1,"args":[{"index":0,"value":131072,"valueTwo":131072,"op":"SCMP_CMP_MASKED_EQ"}]}]}
-```
+Why the root contract holds without a specific seccomp profile:
 
-The profile is one half of the barrier. A user namespace can only be created by
-`clone`, `clone3` or `unshare`, and it is the only unprivileged way to gain
-CAP_SYS_ADMIN. `mount`, the new mount API (`fsopen`, `fsmount`, `open_tree`,
-`move_mount`, `mount_setattr`), `pivot_root` and new mount namespaces also need
-CAP_SYS_ADMIN, and `chroot` needs CAP_SYS_CHROOT. The OCI spec and live
-`/proc/<pid>/status` checks refuse both capabilities, so those calls fail even
-though the profile allows them.
+- In the host user namespace and without `CAP_SYS_ADMIN`, the workload cannot
+  mount or build its own mount namespace. A user namespace it creates later
+  (allowed under Unconfined) gives it no power over the binding's mount
+  namespace, and creating a mount namespace in it changes the init's mount
+  namespace, which the lease and IG's adoption both compare.
+- With `CAP_SYS_CHROOT` the init can chroot. Before binding, the lease refuses
+  it (the kernel omits the root mount from a chrooted task's mountinfo). In the
+  window between node-agent's last observation and IG's adoption, IG's
+  adoption refuses an init whose root is not its mount namespace root when it
+  records the binding's root anchor. After adoption, the kernel root barrier
+  denies chroot, pivot_root, mount and namespace changes to Strict bindings.
+- **This contract requires the IG adoption root check. It must ship with the
+  IG pin that carries it, never before.** The code enforces it:
+  `fulllease_linux.go` references `fullruntime.AdoptionRootRefused`, which
+  only IG builds with the rule have, so an older IG pin does not compile.
+  `go.mod` pins the kubescape/inspektor-gadget#56 merge commit, and the
+  compiled-in product image digest is that commit's build. Without the rule,
+  an init that chroots
+  between the last lease check and adoption makes IG record the chrooted
+  root, and every Strict path rule is then judged against attacker-chosen
+  paths.
 
-runc must link libseccomp 2.4.2 or later, the first release whose syscall table
-includes `clone3`. runc silently ignores syscall names libseccomp does not know,
-so an older libseccomp drops the `clone3` rule and leaves `clone3` allowed.
+Each policy reports its exec bindings' root anchor in an `ExecRootMismatch`
+condition (a report, never a fault: Ready and Degraded are unchanged), when a
+binding's anchor is not recorded (reason `RootNotAnchored`) or exec passes ran
+outside the anchored root (reason `RootMismatch`). A terminal binding (IG
+refused its adoption or withdrew its route) is not counted: under an Audit-only
+plan its Ready reason already names it; under Strict the reason is in
+`status.error` (Ready is `ProtectionUnconfirmed`). The count comes from IG's
+per-binding `RootMismatches`: it counts evaluation passes, not execs, and also
+counts passes whose root read raced a root change of another task sharing the
+fs struct (a seqcount change), so it is evidence of root activity, not an exec
+count. When a status has more conditions than the CRD allows (8), `ExecRootMismatch`
+is cut before `ExecLoaderAllowed`, so it never pushes out the loader-allow notice.
+
+Audit bindings are not covered by the root barrier. After an Audit binding was
+adopted, a task that chroots (`CAP_SYS_CHROOT` is in the default set) or, under
+Unconfined, enters a new user and mount namespace gets UNKNOWN path facts: its
+execs are reported uncertain (counted as root mismatches), not falsely matched.
+This holds for the init too. The lease checks that refuse a moved root
+(`ExecContainerRootMoved`), a changed mount namespace or a non-host user
+namespace run only at admission: at Prepare and while IG binds the container.
+A revision update of a bound container does not re-check the lease, so the
+policy's later revisions keep publishing to that binding, and its passes
+outside the anchored root stay reported as uncertain in `ExecRootMismatch`. In
+Strict the barrier denies these calls.
+
+[Exec root contract: kernel e2e](sandbox-policy-kernel-e2e.md) runs these
+cases on real CRI pods on a disposable guest.
 
 The barrier covers changes of the root and namespaces only. It does not cover
 file descriptors supplied from outside, such as a directory fd received over
 `SCM_RIGHTS` or leaked by the runtime, which can reach paths outside the root
 without changing it.
 
-`TestRootSeccompKernelThreadsWorkAndNamespacesDenied` loads this profile into a
-real kernel in a child that is root with full capabilities in its own user and
-mount namespaces. A no-filter control first shows that none of the denied calls
-returns EPERM there. With the filter, Go and libc threads work and every
-namespace and root change returns EPERM.
-
 ## Container admission details
 
 CRI shared-memory admission authenticates sandbox metadata and its runtime-owned
 OCI spec, then compares actual source/destination inode/device and whole TMPFS
 mount roots. The protected host source retains nosuid/nodev/noexec. Some runc
-binds drop these flags on the application mount. That case requires **all five
-capability sets empty in both OCI and live proc status, no-new-privileges in both,
-and exactly the canonical restrictive OCI device-policy baseline with no authored
-allows**. Trusted runc still permits OCI default safe devices; this is not a
+binds drop these flags on the application mount (runc 1.4, Ubuntu 26.04). That
+case requires **a live bounding set without `CAP_SYS_ADMIN` and
+`CAP_CHECKPOINT_RESTORE`, the host user namespace pin, and exactly the canonical
+restrictive OCI device-policy baseline with no authored allows**: a set-ID or
+file-capability binary there gains at most the bounding set (already the
+container's), and a device node made with `CAP_MKNOD` opens only what the device
+cgroup allows. Trusted runc still permits OCI default safe devices; this is not a
 literal deny-every-device claim. Ordinary TMPFS execution is enforced by the gadget, not assumed impossible.
 
 Read-only cgroup mounts must be actual cgroup v2 with readonly/nosuid/nodev/noexec

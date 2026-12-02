@@ -8,14 +8,19 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/retirement"
+	"golang.org/x/sys/unix"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -86,24 +91,238 @@ type ExecFenceManager struct {
 	// never cleared in this process (after a restart, Register's ErrRetired
 	// refusal carries it).
 	retired bool
+
+	// fallback classifies a refusal from startup (fixed for the process):
+	// whether the product engine runs without the fence, and why.
+	fallback      execFenceFallback
+	fallbackCause string
 }
 
 func NewExecFenceManager(root, procRoot, cgroupRoot string) *ExecFenceManager {
 	return newExecFenceManager(context.Background(), root, procRoot, cgroupRoot, openExecFence)
 }
 
+// Adoption retry while another fence incarnation is live (an agent of an
+// overlapping rollout that has not armed and exited yet): delays double from
+// the first up to the cap, until their sum reaches the bound.
+const (
+	execFenceRetryFirst = time.Second
+	execFenceRetryCap   = 8 * time.Second
+	execFenceRetryBound = time.Minute
+)
+
+// execFenceProbes classify a refused adoption and pace the live-incarnation
+// retry (replaced in tests).
+type execFenceProbes struct {
+	// graphAbsent: no fence graph and no fence-* sibling in the parent
+	// directory of IG's enrolled root, seen on the host bpffs. When it cannot
+	// be proven, why names the cause ("" when a fence-* entry exists).
+	graphAbsent func() (absent bool, why string)
+	// unsupported names why no fence can run on this node, or "". Consulted
+	// only once absence is proven, so it only names the cause.
+	unsupported func() string
+	sleep       func(context.Context, time.Duration) error
+	retryBound  time.Duration
+}
+
+// execFenceParent is the directory of IG's enrolled root, where every
+// fence-* set (graph, pending _tmp set, other ABI) lives.
+var execFenceParent = filepath.Dir(enrolledFenceRoot)
+
+// nodeExecFenceProbes are the production probes; hostRoot is where the host's
+// root (its securityfs, cgroup2 and bpffs mounts) is visible, and
+// adoptParent is the fence parent the designated open uses (execFenceParent
+// in the container's own /sys/fs/bpf). Absence must be proven in both views:
+// the container's /sys/fs/bpf can be a private bpffs node-agent mounted
+// itself (validator workaroundMounts) when the host had none there at
+// container start, and its emptiness proves nothing about the host, while a
+// fence-* entry in the view the open used is never ignored either. If either
+// view cannot prove absence, why names that view's cause.
+func nodeExecFenceProbes(hostRoot, adoptParent string) execFenceProbes {
+	hostParent := filepath.Join(hostRoot, execFenceParent)
+	return execFenceProbes{
+		graphAbsent: func() (bool, string) {
+			if absent, why := fenceSetsAbsent(hostParent, fenceFsType); !absent || hostParent == adoptParent {
+				return absent, why
+			}
+			return fenceSetsAbsent(adoptParent, fenceFsType)
+		},
+		unsupported: func() string { return execFenceNodeUnsupported(hostRoot) },
+		sleep:       sleepContext,
+		retryBound:  execFenceRetryBound,
+	}
+}
+
+// fenceFsType is the production filesystem type probe (replaced in tests that
+// use a temporary fence parent).
+var fenceFsType = bpffsStatfsType
+
+// bpffsStatfsType is the statfs filesystem type of path.
+func bpffsStatfsType(path string) (int64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Type), nil
+}
+
+// fenceSetsAbsent: parent holds no fence-* entry (graph, pending _tmp set or
+// another ABI), or does not exist, and the deepest existing ancestor of parent
+// is bpffs. Without that, a missing entry proves nothing about the host: the
+// agent may not see the host bpffs while an armed fence holds Strict pods. A
+// read or statfs error proves nothing either; why then names the cause.
+func fenceSetsAbsent(parent string, fsType func(string) (int64, error)) (bool, string) {
+	anchor := parent
+	for {
+		if _, err := os.Stat(anchor); err == nil {
+			break
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return false, fmt.Sprintf("cannot verify the host bpffs at %s: %v", anchor, err)
+		}
+		next := filepath.Dir(anchor)
+		if next == anchor {
+			return false, "cannot verify the host bpffs: no existing ancestor of " + parent
+		}
+		anchor = next
+	}
+	typ, err := fsType(anchor)
+	if err != nil {
+		return false, fmt.Sprintf("cannot verify the host bpffs at %s: %v", anchor, err)
+	}
+	if typ != unix.BPF_FS_MAGIC {
+		return false, fmt.Sprintf("cannot verify the host bpffs: %s is not bpffs", anchor)
+	}
+	entries, err := os.ReadDir(parent)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, ""
+	}
+	if err != nil {
+		return false, fmt.Sprintf("cannot read %s: %v", parent, err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "fence-") {
+			return false, ""
+		}
+	}
+	return true, ""
+}
+
+// execFenceNodeUnsupported names why no exec restart fence can run on this
+// node: IG has no fence object for this architecture, BPF LSM is not active
+// (igbackend.CheckNodeBPFLSM), or the host is not on cgroup v2 (IG creates no
+// fence there). "" otherwise.
+func execFenceNodeUnsupported(hostRoot string) string {
+	if _, err := rf.Object(); err != nil {
+		return err.Error()
+	}
+	if err := igbackend.CheckNodeBPFLSM(hostRoot); err != nil {
+		return err.Error()
+	}
+	var st unix.Statfs_t
+	if unix.Statfs(filepath.Join(hostRoot, "sys/fs/cgroup"), &st) == nil && st.Type != unix.CGROUP2_SUPER_MAGIC {
+		return "the host is not on unified cgroup v2"
+	}
+	return ""
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func newExecFenceManager(ctx context.Context, root, procRoot, cgroupRoot string, open func(context.Context, string) (execFenceStartup, error)) *ExecFenceManager {
+	return newExecFenceManagerProbed(ctx, root, procRoot, cgroupRoot, open, nodeExecFenceProbes("/", execFenceParent))
+}
+
+// newExecFenceManagerProbed opens and registers the fence. A refusal is
+// classified once (execFenceFallback) and the opened handle, if any, is
+// closed without Arm: an unadopted fence is never armed, registered over or
+// changed by this process. Only a live other incarnation is retried, with a
+// bounded backoff; if ctx ends meanwhile (during a wait, or seen after any
+// wait, as an open canceled by ctx may refuse for that reason only) the
+// refusal is ctx's error, without a fallback class (wireExecFence returns
+// it).
+func newExecFenceManagerProbed(ctx context.Context, root, procRoot, cgroupRoot string, open func(context.Context, string) (execFenceStartup, error), probes execFenceProbes) *ExecFenceManager {
 	m := &ExecFenceManager{validator: igbackend.LinuxValidator{ProcRoot: procRoot, CgroupRoot: cgroupRoot}, pods: map[uint64]rf.PodRef{}, bindings: map[uint64]fenceBinding{}, scope: map[uint64]bool{}}
 	m.exitProbe = func() (fenceExitProbe, error) { return openFenceExitProbe(cgroupRoot) }
 	m.open = func(b sandboxpolicy.Binding) (*FenceCgroups, error) { return OpenFenceCgroups(cgroupRoot, b) }
-	f, err := open(ctx, root)
-	if err != nil {
+	var waited time.Duration
+	for delay := execFenceRetryFirst; ; delay = min(2*delay, execFenceRetryCap) {
+		f, err := open(ctx, root)
+		live := false
+		if err == nil {
+			if _, err = f.Register(); err == nil {
+				m.kernel = f
+				return m
+			}
+			live = !errors.Is(err, rf.ErrRetired) && liveOtherIncarnation(f)
+			// Never armed: the graph keeps exactly what it holds.
+			if closeErr := f.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}
+		if live && waited < probes.retryBound {
+			if sleepErr := probes.sleep(ctx, delay); sleepErr != nil {
+				m.refusal = sleepErr
+				return m
+			}
+			waited += delay
+			continue
+		}
+		if ctxErr := ctx.Err(); waited > 0 && ctxErr != nil {
+			m.refusal = ctxErr
+			return m
+		}
 		m.refusal = err
+		if live {
+			m.fallback, m.fallbackCause = execFenceLiveIncarnation, fmt.Sprintf("another exec fence incarnation stayed live for %s", waited)
+		} else {
+			m.fallback, m.fallbackCause = classifyExecFenceRefusal(err, probes)
+		}
 		return m
 	}
-	m.kernel = f
-	_, m.refusal = f.Register()
-	return m
+}
+
+// liveOtherIncarnation: the opened (unregistered) graph reads back a live
+// owner that is not retired. Register then refused because another agent
+// process still owns the fence; that owner arms it when it stops.
+func liveOtherIncarnation(f execFenceStartup) bool {
+	s, err := f.Snapshot()
+	return err == nil && !s.Retired && s.LiveIncarnation != 0
+}
+
+// classifyExecFenceRefusal decides the narrow fallback. The engine runs
+// with Ready from it only when nothing can hold exec: a retired graph, or no
+// fence graph and no fence-* sibling at all (the cause then names an
+// unsupported node when there is one). Any present fence-* entry
+// (enrollment mismatch, another boot, object skew, a leftover or pending
+// set), also on a node that probes unsupported (a contradiction), or an
+// absence that cannot be proven (the host bpffs is not verified), leaves an orphaned graph that may keep
+// Strict pods denied: the engine runs, but exec policies stay NotReady.
+func classifyExecFenceRefusal(err error, probes execFenceProbes) (execFenceFallback, string) {
+	if errors.Is(err, rf.ErrRetired) {
+		return execFenceRetiredFallback, "retired by a previous uninstall"
+	}
+	if absent, why := probes.graphAbsent(); !absent {
+		return execFenceOrphaned, why
+	}
+	if why := probes.unsupported(); why != "" {
+		return execFenceUnavailable, "unsupported node: " + why
+	}
+	return execFenceUnavailable, "not provisioned"
+}
+
+// Fallback reports the startup classification of a refusal and its cause.
+func (m *ExecFenceManager) Fallback() (execFenceFallback, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.fallback, m.fallbackCause
 }
 func (m *ExecFenceManager) SetAttester(a FenceGenerationAttester) {
 	m.mu.Lock()

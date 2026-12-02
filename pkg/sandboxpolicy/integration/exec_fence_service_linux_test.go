@@ -60,8 +60,9 @@ func TestServiceCloseArmsFenceBeforePinsAndBackends(t *testing.T) {
 	}
 }
 
-// A fence that is not armed (retired here, or refused) is never reported as
-// armed.
+// An adopted fence that is not armed (retired here) is never reported as
+// armed. A refused fence (the product engine ran without it) reports the
+// default build's withdrawn AgentStopping.
 func TestServiceCloseUnarmedFenceReportsUnconfirmed(t *testing.T) {
 	s, _, writer, calls := fencedStopService(t, rf.Snapshot{Owner: 17, Retired: true}, nil)
 	if err := s.Close(t.Context()); err != nil {
@@ -83,8 +84,13 @@ func TestServiceCloseUnarmedFenceReportsUnconfirmed(t *testing.T) {
 	if err := refused.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got := stopReasons(refusedWriter); !reflect.DeepEqual(got, []string{sandboxpolicy.AgentStoppingUnconfirmedReason}) {
-		t.Fatalf("refused fence stop reports %v, want unconfirmed", got)
+	if got := stopReasons(refusedWriter); !reflect.DeepEqual(got, []string{sandboxpolicy.AgentStoppingReason}) {
+		t.Fatalf("refused fence stop reports %v, want withdrawn", got)
+	}
+	for _, write := range refusedWriter.snapshot() {
+		if c := write.conditions[0]; c.Reason == sandboxpolicy.AgentStoppingReason && !strings.Contains(c.Message, "enforcement is withdrawn") {
+			t.Fatalf("refused fence stop message %q, want withdrawn", c.Message)
+		}
 	}
 }
 

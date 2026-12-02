@@ -20,10 +20,52 @@ import (
 // exec restart fence was retired (sticky).
 const ExecFenceRetiredReason = "ExecFenceRetired"
 
+// ExecFenceUnavailableReason (Degraded) marks every exec-policy status on a
+// node where the designated build runs the product exec engine without the
+// fence: no fence graph to adopt, an unsupported node, or a retired graph.
+// Exec policies are enforced only while node-agent runs.
+const ExecFenceUnavailableReason = "ExecFenceUnavailable"
+
+// ExecFenceOrphanedReason (Ready False) marks every exec-policy status on a
+// node where a fence graph exists but this agent cannot adopt it. The product
+// engine runs, but the orphaned graph keeps holding what it holds.
+const ExecFenceOrphanedReason = "ExecFenceOrphaned"
+
+// execFenceFallback classifies a refused adoption (Refusal() != nil). It
+// decides whether the designated build runs the product engine without the
+// fence and how exec-policy statuses report it.
+type execFenceFallback int
+
 const (
-	execFenceRetiredMessage         = "exec restart fence retired by uninstall; no restart protection on this node"
-	execFenceRetiredAdoptionMessage = "fence retired by a previous uninstall; reboot or break-glass required"
+	// execFenceNoFallback: adopted, or a refusal without a startup class (a
+	// context that ended during the retry: NewService fails; a closed
+	// manager). Statuses treat such a refusal as orphaned.
+	execFenceNoFallback execFenceFallback = iota
+	// execFenceUnavailable: no fence graph and no fence-* sibling, or an
+	// unsupported node (architecture, BPF LSM, cgroup v2). Nothing can hold
+	// exec, so the engine runs and Ready comes from it.
+	execFenceUnavailable
+	// execFenceRetiredFallback: the graph is retired (it denies nothing). As
+	// execFenceUnavailable, plus the sticky ExecFenceRetired.
+	execFenceRetiredFallback
+	// execFenceOrphaned: a graph (or a fence-* sibling) exists but cannot be
+	// adopted. The engine runs; exec policies stay NotReady.
+	execFenceOrphaned
+	// execFenceLiveIncarnation: another fence incarnation stayed live past
+	// the bounded retry. NewService fails so that kubelet restarts the agent.
+	execFenceLiveIncarnation
 )
+
+// runsEngine: the product engine runs without the fence.
+func (f execFenceFallback) runsEngine() bool {
+	return f == execFenceUnavailable || f == execFenceRetiredFallback || f == execFenceOrphaned
+}
+
+const execFenceRetiredMessage = "exec restart fence retired by uninstall; no restart protection on this node"
+
+// execFenceOrphanedStopNote is the orphan sentence, also in the final
+// AgentStopping message.
+const execFenceOrphanedStopNote = "an orphaned exec restart fence keeps denying exec in the Strict pods it holds"
 
 type execFenceStatus interface {
 	Refusal() error
@@ -51,25 +93,40 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 	if r, ok := w.fence.(interface{ Retired() bool }); ok && r.Retired() {
 		retired = true
 	}
-	if err := refusal; err != nil {
-		message := fmt.Sprintf("exec fence adoption refused; product enforcement cannot be reported: %v", err)
-		if errors.Is(err, restartfence.ErrRetired) {
-			message = "exec fence adoption refused: " + execFenceRetiredAdoptionMessage
+	fallback, cause := execFenceNoFallback, ""
+	if f, ok := w.fence.(interface {
+		Fallback() (execFenceFallback, string)
+	}); ok {
+		fallback, cause = f.Fallback()
+	}
+	if refusal != nil {
+		if !fallback.runsEngine() {
+			// Unclassified (no startup class): fail closed as orphaned,
+			// unless retired.
+			fallback = execFenceOrphaned
 		}
-		for i, c := range status.Conditions {
-			if c.Type != "Ready" || c.Reason == sandboxpolicy.AgentStoppingReason || c.Reason == sandboxpolicy.AgentStoppingUnconfirmedReason {
-				continue
-			}
-			c.Status = metav1.ConditionFalse
-			c.Reason = "ExecFenceAdoptionRefused"
-			c.Message = message
-			status.Truncated = sandboxpolicy.BoundCondition(&c) || status.Truncated
-			status.Conditions[i] = c
+		if fallback == execFenceOrphaned && retired {
+			// Only this agent's owner retirement (or a retired refusal)
+			// sets the flag: then the graph denies nothing any more. A
+			// retirement from outside keeps ExecFenceOrphaned until the
+			// agent restarts.
+			fallback, cause = execFenceRetiredFallback, "retired by uninstall"
 		}
-		status.AppliedGeneration = 0
+		// The product engine runs without the fence; nothing claims
+		// restart protection.
 		if retired {
 			setExecFenceDegraded(status, ExecFenceRetiredReason, execFenceRetiredMessage)
 		}
+		if fallback == execFenceOrphaned {
+			// Degraded too, so the final AgentStopping report (whose Ready
+			// is kept) still carries the orphan.
+			message := fmt.Sprintf("an exec restart fence graph exists but cannot be adopted (%v); exec policies are enforced only while node-agent runs, and %s until the node reboots or the fence is retired", refusal, execFenceOrphanedStopNote)
+			setExecFenceNotReady(status, ExecFenceOrphanedReason, message)
+			setExecFenceDegraded(status, ExecFenceOrphanedReason, message)
+			return w.inner.WriteStatus(ctx, copy)
+		}
+		// Ready from the engine stands.
+		setExecFenceDegraded(status, ExecFenceUnavailableReason, fmt.Sprintf("exec restart fence not adopted (%s: %v); exec policies are enforced only while node-agent runs, with no restart protection", cause, refusal))
 		return w.inner.WriteStatus(ctx, copy)
 	}
 	if retired {
@@ -100,6 +157,22 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 		setExecFenceDegraded(status, "AgentOutageExecs", fmt.Sprintf("retained exec-fence outage totals: %d denied, %d Audit unevaluated, %d lost observations", denied, audit, lost))
 	}
 	return w.inner.WriteStatus(ctx, copy)
+}
+
+// setExecFenceNotReady sets Ready False with reason and message (a stop
+// report keeps its own) and clears the applied generation.
+func setExecFenceNotReady(status *api.NodeStatus, reason, message string) {
+	for i, c := range status.Conditions {
+		if c.Type != "Ready" || c.Reason == sandboxpolicy.AgentStoppingReason || c.Reason == sandboxpolicy.AgentStoppingUnconfirmedReason {
+			continue
+		}
+		c.Status = metav1.ConditionFalse
+		c.Reason = reason
+		c.Message = message
+		status.Truncated = sandboxpolicy.BoundCondition(&c) || status.Truncated
+		status.Conditions[i] = c
+	}
+	status.AppliedGeneration = 0
 }
 
 // setExecFenceDegraded adds reason to the Degraded condition. An existing

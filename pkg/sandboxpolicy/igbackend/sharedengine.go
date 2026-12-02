@@ -837,6 +837,38 @@ func (i *sharedInstance) Activate(ctx context.Context) (fullruntime.PublicationR
 	return i.publishLocked(ctx, i.plan, i.program)
 }
 
+// terminalBindingError is an IG refusal after which the binding never
+// publishes again (sharedTerminal). Every adoption refusal is terminal; a
+// root contract refusal also carries its exec reason (adoptionRefusalReason)
+// on the first refusal and on every later one. The policy's Ready reason is
+// that reason only under an Audit-only plan: a Strict binding stays
+// ProtectionUnconfirmed (the controller's unconfirmed latch wins; the reason
+// is in status.error), and after an agent restart the rebind IG refuses
+// (ErrSharedBindingWithdrawn) is ProtectionUnconfirmed in either mode.
+func terminalBindingError(err error) error {
+	return adoptionRefusalReason(&sandboxpolicy.ExecBindingTerminalError{Err: err})
+}
+
+// adoptionRefusalReason adds the exec reason of IG's root contract adoption
+// refusals (the kernel's own root and user namespace checks at the adoption
+// finish, after node-agent's last lease Check): the same reasons as
+// node-agent's own refusals of these conditions.
+func adoptionRefusalReason(err error) error {
+	var refused *fullruntime.ErrSharedAdoptionRefused
+	if !errors.As(err, &refused) {
+		return err
+	}
+	switch refused.Reason {
+	case fullruntime.AdoptionRootRefused:
+		return errors.Join(err, &sandboxpolicy.BindingRefusedError{Section: "exec", Reason: ExecContainerRootMoved,
+			Detail: "IG refused the adoption: the container init's root is not its mount namespace root (chroot or pivot_root); exec protection requires the runtime's container root; the binding is not published again until the container restarts"})
+	case fullruntime.AdoptionUserNamespaceNotHost:
+		return errors.Join(err, &sandboxpolicy.BindingRefusedError{Section: "exec", Reason: ExecUserNamespaceNotHost,
+			Detail: "IG refused the adoption: the container init is not in the host's user namespace (hostUsers: false, or one the workload created); exec protection requires the host user namespace; the binding is not published again until the container restarts"})
+	}
+	return err
+}
+
 // Update cannot publish without the plan; the backend uses UpdatePlan.
 func (i *sharedInstance) Update(context.Context, *fullpolicy.KernelProgram) (fullruntime.PublicationResult, error) {
 	return fullruntime.PublicationResult{}, fmt.Errorf("shared engine publishes resolved plans only (UpdatePlan)")
@@ -858,7 +890,7 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		return fullruntime.PublicationResult{}, fmt.Errorf("shared binding removed")
 	}
 	if i.terminal != nil {
-		return fullruntime.PublicationResult{}, &sandboxpolicy.ExecBindingTerminalError{Err: i.terminal}
+		return fullruntime.PublicationResult{}, terminalBindingError(i.terminal)
 	}
 	input, header, err := sharedPublishInput(i.binding, plan, program)
 	if err != nil {
@@ -869,7 +901,7 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		if err != nil {
 			if sharedTerminal(err) {
 				i.endLocked(0, err, plan)
-				return fullruntime.PublicationResult{}, &sandboxpolicy.ExecBindingTerminalError{Err: err}
+				return fullruntime.PublicationResult{}, terminalBindingError(err)
 			}
 			return fullruntime.PublicationResult{}, err
 		}
@@ -891,7 +923,7 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			// IG withdrew the route or latched it until the cgroup is
 			// empty: nothing of this publication can commit later.
 			i.endLocked(compiled.Generation, err, plan)
-			return fullruntime.PublicationResult{}, &sandboxpolicy.ExecBindingTerminalError{Err: err}
+			return fullruntime.PublicationResult{}, terminalBindingError(err)
 		}
 		if err != nil {
 			// The outcome may be unknown (the kernel may have committed):
@@ -981,7 +1013,7 @@ func (i *sharedInstance) Resume(ctx context.Context) (fullruntime.PublicationRes
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.terminal != nil {
-		return fullruntime.PublicationResult{}, &sandboxpolicy.ExecBindingTerminalError{Err: i.terminal}
+		return fullruntime.PublicationResult{}, terminalBindingError(i.terminal)
 	}
 	if i.pending == 0 {
 		return fullruntime.PublicationResult{}, fmt.Errorf("shared publication has nothing pending")
@@ -1059,6 +1091,13 @@ func (i *sharedInstance) attestFenceGeneration(ctx context.Context) (uint64, err
 		return 0, err
 	}
 	return committed, nil
+}
+
+// RootStatus is IG's per-binding root anchor report: exec passes outside the
+// anchored root, and whether the kernel recorded the anchor.
+func (i *sharedInstance) RootStatus() (uint64, bool) {
+	status := i.session.Inspect()
+	return status.RootMismatches, status.RootAnchored
 }
 
 // protocolFault is the latched commit-time protocol fault (nil: none).
@@ -1183,8 +1222,8 @@ func (e *SharedEngine) bindingFaults() error {
 // retrying a native attach capacity refusal is False
 // (SharedNodeAttachCapacity, with the refusal), a node whose start failed is
 // False (SharedNodeStartFailed, with the error), a node not started is False
-// (SharedNodeNotStarted, or the controller's Ready=False reason when it gave
-// one: a binding refused before the node started)
+// (SharedNodeNotStarted, or any controller Ready=False reason, such as a
+// binding refused before the node started)
 // and a node whose Ready fails, or whose fail-closed witness is NotReady or
 // unknown, is False (SharedNodeNotReady). A qualification node is otherwise
 // False (QualificationOnly). A Ready product node never raises Ready: the
@@ -1221,9 +1260,10 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		ready.Reason, ready.Message = "SharedNodeStartFailed", h.StartErr.Error()
 	case !h.Started:
 		ready.Reason, ready.Message = "SharedNodeNotStarted", "shared node not started"
-		// The node starts on the first binding. A binding refused before
-		// that (ExecPolicyTooLarge, a compile error) keeps the controller's
-		// more specific Ready=False reason.
+		// The node starts on the first binding. Any controller Ready=False
+		// reason (a binding refused before that, such as ExecPolicyTooLarge
+		// or a compile error, but also NotReady or CleanupPending) is more
+		// specific and is kept. A controller Ready=Unknown is not kept.
 		for _, c := range status.Conditions {
 			if c.Type == "Ready" && c.Status == metav1.ConditionFalse && c.Reason != "" {
 				ready.Reason, ready.Message = c.Reason, c.Message+"; shared node not started"

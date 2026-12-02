@@ -136,6 +136,10 @@ type Controller struct {
 	// retiring binding, no binding over the policy limit). Restart survival
 	// settles only then (PlansComplete).
 	plansComplete atomic.Bool
+	// fileWriteActivity maps the container ID of each binding selected by a
+	// valid, not-off policy with FileWriteActivityAnnotation "true" to that
+	// binding; set after each reconcile (see FileWriteActivityBinding).
+	fileWriteActivity atomic.Pointer[map[string]Binding]
 }
 
 var _ watcher.Adaptor = (*Controller)(nil)
@@ -745,16 +749,38 @@ const AgentStoppingTimeout = 2500 * time.Millisecond
 // The default build has no exec restart fence: it writes AgentStopping
 // (enforcement withdrawn until the agent restarts), as before the fence.
 func (c *Controller) StopReporting(ctx context.Context) error {
-	return c.stopReporting(ctx, false, !ExecFenceDesignatedBuild)
+	if ExecFenceDesignatedBuild {
+		return c.stopReporting(ctx, AgentStoppingUnconfirmedReason, agentStoppingUnconfirmedMessage)
+	}
+	return c.stopReporting(ctx, AgentStoppingReason, agentStoppingWithdrawnMessage)
+}
+
+// StopReportingWithdrawn writes the default build's AgentStopping
+// (enforcement withdrawn until the agent restarts) in either build. The
+// designated build uses it when it ran its product engine without an adopted
+// fence: whether a fence protects anything is a runtime fact there, not the
+// build's. A non-empty note is appended to the message (an orphaned fence
+// that keeps denying).
+func (c *Controller) StopReportingWithdrawn(ctx context.Context, note string) error {
+	message := agentStoppingWithdrawnMessage
+	if note != "" {
+		message += "; " + note
+	}
+	return c.stopReporting(ctx, AgentStoppingReason, message)
 }
 
 // StopReportingFenced retains the non-ready stop state but only reports an
 // armed fence when the caller attested it before product teardown.
 func (c *Controller) StopReportingFenced(ctx context.Context, fenced bool) error {
-	return c.stopReporting(ctx, fenced, false)
+	if fenced {
+		return c.stopReporting(ctx, AgentStoppingReason, agentStoppingFencedMessage)
+	}
+	return c.stopReporting(ctx, AgentStoppingUnconfirmedReason, agentStoppingUnconfirmedMessage)
 }
 
-func (c *Controller) stopReporting(ctx context.Context, fenced, noFence bool) error {
+const agentStoppingUnconfirmedMessage = "node-agent is stopping; active exec restart fencing is not attested"
+
+func (c *Controller) stopReporting(ctx context.Context, reason, message string) error {
 	c.stopped.Store(true)
 	done := make(chan error, 1)
 	go func() {
@@ -762,7 +788,7 @@ func (c *Controller) stopReporting(ctx context.Context, fenced, noFence bool) er
 		defer c.mu.Unlock()
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), AgentStoppingTimeout)
 		defer cancel()
-		done <- c.reportStopping(writeCtx, fenced, noFence)
+		done <- c.reportStopping(writeCtx, reason, message)
 	}()
 	select {
 	case err := <-done:
@@ -772,7 +798,7 @@ func (c *Controller) stopReporting(ctx context.Context, fenced, noFence bool) er
 	}
 }
 
-func (c *Controller) reportStopping(ctx context.Context, fenced, noFence bool) error {
+func (c *Controller) reportStopping(ctx context.Context, reason, message string) error {
 	if c.writer == nil {
 		return nil
 	}
@@ -790,16 +816,8 @@ func (c *Controller) reportStopping(ctx context.Context, fenced, noFence bool) e
 		}
 		report := c.report(p, nil)
 		report.Status.Conditions[0].Status = metav1.ConditionFalse
-		if noFence {
-			report.Status.Conditions[0].Reason = AgentStoppingReason
-			report.Status.Conditions[0].Message = agentStoppingWithdrawnMessage
-		} else if fenced {
-			report.Status.Conditions[0].Reason = AgentStoppingReason
-			report.Status.Conditions[0].Message = agentStoppingFencedMessage
-		} else {
-			report.Status.Conditions[0].Reason = AgentStoppingUnconfirmedReason
-			report.Status.Conditions[0].Message = "node-agent is stopping; active exec restart fencing is not attested"
-		}
+		report.Status.Conditions[0].Reason = reason
+		report.Status.Conditions[0].Message = message
 		// The fence does not attest the product policy generation.
 		report.Status.AppliedGeneration = 0
 		if err := c.writer.WriteStatus(WithPolicyExec(ctx, true), report); err != nil {
@@ -1080,6 +1098,7 @@ func fenceCandidate(binding Binding, plan preparedExecBinding, execPlan Plan, po
 }
 
 func (c *Controller) reconcile(ctx context.Context) error {
+	defer c.publishFileWriteActivity()
 	c.plansComplete.Store(false)
 	if c.configError != nil {
 		return c.reportConfigFailure(ctx)
@@ -2113,4 +2132,48 @@ func (c *Controller) withdrawDisabled(ctx context.Context) error {
 		failures = append(failures, c.replace(ctx, old.binding, retained, nil))
 	}
 	return errors.Join(failures...)
+}
+
+// publishFileWriteActivity recomputes the containers whose file writes are
+// counted, from the stored policies and bindings. Call with c.mu held.
+func (c *Controller) publishFileWriteActivity() {
+	var policies []desiredPolicy
+	for _, obj := range c.objects {
+		if obj.GetKind() != "SandboxPolicy" && obj.GetKind() != "ClusterSandboxPolicy" {
+			continue
+		}
+		if obj.GetAnnotations()[FileWriteActivityAnnotation] != "true" {
+			continue
+		}
+		if p := parsePolicy(obj); p.err == nil && p.spec.Mode != api.ModeOff {
+			policies = append(policies, p)
+		}
+	}
+	selected := make(map[string]Binding)
+	if len(policies) > 0 {
+		for _, b := range c.bindings {
+			for _, p := range policies {
+				if p.matches(b) {
+					// Pod labels stay: the exporter's enrollment gate reads them
+					// after the hour, when the pod may be gone.
+					b.NamespaceLabels = nil
+					selected[b.ContainerID] = b
+					break
+				}
+			}
+		}
+	}
+	c.fileWriteActivity.Store(&selected)
+}
+
+// FileWriteActivityBinding returns the binding of a container whose file
+// writes are counted (a policy with FileWriteActivityAnnotation "true"
+// selects it). Nonblocking.
+func (c *Controller) FileWriteActivityBinding(containerID string) (Binding, bool) {
+	m := c.fileWriteActivity.Load()
+	if m == nil {
+		return Binding{}, false
+	}
+	b, ok := (*m)[containerID]
+	return b, ok
 }
