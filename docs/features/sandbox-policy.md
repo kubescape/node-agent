@@ -616,13 +616,37 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   is status only: enforcement is unchanged. A failed node start is Ready False
   (`SharedNodeStartFailed`, with the error) and is retried after a backoff
   of 1 s doubling up to 1 min, not on every reconcile.
+- An exec or fork of a task without birth lineage (a runtime entry such as
+  `kubectl exec`) is IG's ENTRY class: it is not an engine fault, so it never
+  moves the fail-closed rate (SUB-10297, needs the IG pin that carries the
+  ENTRY fork class) and does not make the policies NotReady through that rate.
+  Strict refuses it; Audit leaves it unevaluated. Other readiness rules still
+  apply: an entrant without accepted birth lineage can still quarantine the
+  owner (see the enforcement scope notes above), and those revisions then stay
+  NotReady/protection-unconfirmed. ENTRY stays visible: the policies report
+  Degraded `RuntimeEntry` for the 60 s window after one (never NotReady), with
+  the count in the message. A managed task that lost its lineage would show
+  there too.
+- An owned exec that no policy program evaluated (ENTRY, or an engine fault
+  before the policy, such as a failed open or reader begin) emits one fault
+  event. IG fills its scope and route generation from the pass's route
+  claim, so it routes like any other event (a stopped binding's buffered
+  fault never reaches a new binding). It exports as a verdict (Strict:
+  enforced deny; Audit: would-deny) with `exec_id` 0 and no task cookie, and
+  reason `runtime_entry` for ENTRY (event error 4: a runtime entry refused by
+  design) or `operational_error` for an engine fault (error 1). It carries
+  the exec file's path as `TargetPath` when IG resolved one; a fault's path
+  is best effort, so an invalid one (relative, unclean, wrong length) is
+  dropped and the verdict is still exported. A decision event with an
+  invalid path is still refused.
 - A binding whose commit receipt was inconsistent (another route generation
   than compiled, a zero or mismatched scope) stays unprotected until a later
   clean commit, and the node reports Degraded `BindingProtocolFault`.
   The same policy revision is not republished, so to recover, change the
   policy (a new revision is published and committed) or restart the agent.
 - Degraded (`NodeEnforcer.Degraded`, never NotReady on its own, D2): a
-  fail-closed Degraded window (`FailClosedDegraded`), verdict event loss
+  fail-closed Degraded window (`FailClosedDegraded`), a refused task without
+  birth lineage in that window (`RuntimeEntry`), verdict event loss
   (`VerdictEventLoss`), the image ledger fault (`ImageLedger`), and a refused
   adoption, a revision report or the overlay layout (`SharedNodeDegraded`).
 - A Ready node never raises Ready: the controller's own Ready condition (True
