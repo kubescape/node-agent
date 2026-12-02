@@ -463,6 +463,27 @@ type RateReport struct {
 	SuppressedUnknown string
 }
 
+// ExecRootReport is the root anchor state of a policy's exec bindings on
+// this node (IG SharedBindingStatus.RootAnchored and RootMismatches). It is a
+// report, never a fault: a Strict binding fails closed on a root mismatch,
+// an Audit binding reports those execs uncertain.
+type ExecRootReport struct {
+	// Bindings counts the policy's committed exec bindings; Unanchored those
+	// whose kernel root anchor is not recorded (yet).
+	Bindings, Unanchored int
+	// RootMismatches counts exec passes that ran outside the binding's
+	// anchored root (a chroot or another mount namespace): their path facts
+	// were UNKNOWN. Root changes (seqcount) also count, and a pass is not an
+	// exec: the count is evidence, not an exec count.
+	RootMismatches uint64
+}
+
+// ExecRootReporter optionally reports ExecRootReport per policy (ok false:
+// the policy has no committed exec binding with root state).
+type ExecRootReporter interface {
+	ExecRootStatus(uid types.UID) (ExecRootReport, bool)
+}
+
 // RateReporter samples the reporting counters (SampleRates, periodically)
 // and applies the rule to a policy (PolicyRates; ok false when no section
 // slot has it).

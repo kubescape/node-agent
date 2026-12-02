@@ -395,6 +395,16 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		status.Truncated = status.Truncated || truncated
 		status.Conditions = append(status.Conditions, metav1.Condition{Type: "IdentityNotEnforced", Status: metav1.ConditionTrue, Reason: "NotExpressible", Message: summary, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
 	}
+	if rr, ok := c.backend.(ExecRootReporter); ok && p.spec.Mode != api.ModeOff {
+		if rep, ok := rr.ExecRootStatus(p.identity.UID); ok && (rep.RootMismatches > 0 || rep.Unanchored > 0) {
+			reason := "RootMismatch"
+			if rep.RootMismatches == 0 {
+				reason = "RootNotAnchored"
+			}
+			message := fmt.Sprintf("%d of %d exec binding(s) have no recorded root anchor; %d exec pass(es) had UNKNOWN path facts: they ran outside a binding's anchored root (chroot or another mount namespace) or raced a root or cwd change of a task sharing their fs_struct (Strict denies, Audit reports uncertain)", rep.Unanchored, rep.Bindings, rep.RootMismatches)
+			status.Conditions = append(status.Conditions, metav1.Condition{Type: "ExecRootMismatch", Status: metav1.ConditionTrue, Reason: reason, Message: message, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
+		}
+	}
 	if loaderNote != "" && p.spec.Mode != api.ModeOff {
 		summary, truncated := boundedText(loaderNote, api.MaxStatusDiagnosticLength)
 		status.Truncated = status.Truncated || truncated
@@ -856,7 +866,7 @@ func degradedCondition(rep RateReport) *metav1.Condition {
 // than api.MaxStatusConditions (the CRD's limit): enforcement state first,
 // then what is not enforced, then details. Unlisted types go last.
 var conditionPriority = []string{"Ready", "Degraded", "AdoptedLastGood", "RestartSurvival",
-	"NetworkNotEnforced", "FileNotEnforced", "IdentityNotEnforced", "ExecLoaderAllowed", "RuntimeHelperExemption", "ActiveRevision"}
+	"NetworkNotEnforced", "FileNotEnforced", "IdentityNotEnforced", "ExecLoaderAllowed", "ExecRootMismatch", "RuntimeHelperExemption", "ActiveRevision"}
 
 // capConditions keeps at most api.MaxStatusConditions conditions, by
 // conditionPriority, in their original order; dropped reports a cut.

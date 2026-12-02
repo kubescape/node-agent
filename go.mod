@@ -512,10 +512,8 @@ require (
 	zombiezen.com/go/sqlite v1.4.0 // indirect
 )
 
-// TEMPORARY: kubescape/inspektor-gadget #58 head (node-local fence provisioning,
-// feat/restartfence-node-provision), based on main at the merge of #52. Re-pin
-// to #58's merge commit on main before merging.
-replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261202075631-e8fe27c9dfad
+// Pinned to the merge commit of kubescape/inspektor-gadget#58 (22d0fdb2f); main there includes #56.
+replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261202083122-22d0fdb2fb5d
 
 // Carried over from the inspektor-gadget fork go.mod; keep in sync with it.
 replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3

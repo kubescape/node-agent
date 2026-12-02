@@ -284,3 +284,70 @@ func TestSharedRebindOfWithdrawnCgroupIsTerminal(t *testing.T) {
 		}
 	}
 }
+
+// IG's root contract refusals (the init chrooted, or is not in the host user
+// namespace, at the adoption finish) are terminal like every adoption
+// refusal and carry their exec reason in the backend error at the refusal and
+// at every later refresh, in either mode. The controller reports it as the
+// Ready reason (over ExecBindingTerminal) only under an Audit-only plan; a
+// Strict binding is ProtectionUnconfirmed (TestExecRootContractRefusalReadyReason
+// in package sandboxpolicy).
+func TestSharedRootContractRefusalKeepsReason(t *testing.T) {
+	for igReason, want := range map[string]string{fullruntime.AdoptionRootRefused: ExecContainerRootMoved, fullruntime.AdoptionUserNamespaceNotHost: ExecUserNamespaceNotHost} {
+		for name, plan := range map[string]sandboxpolicy.Plan{"audit": auditPlan(), "strict": singlePlan()} {
+			t.Run(igReason+"/"+name, func(t *testing.T) {
+				ctx := context.Background()
+				f := newProductFixture(t)
+				refused := &fullruntime.ErrSharedAdoptionRefused{Reason: igReason, Slot: 1, Cgroup: 19, Audit: name == "audit", Err: errors.New("finish")}
+				f.node.onBind = func(s *fakeSharedSession) {
+					s.status = func(st *fullruntime.SharedBindingStatus) { st.Attached = true }
+					s.publishErr = fmt.Errorf("publish route slot 1: %w", refused)
+				}
+				for i := 1; i <= 3; i++ {
+					r, err := f.backend.Replace(ctx, f.binding, plan)
+					var reason *sandboxpolicy.BindingRefusedError
+					if !errors.As(err, &reason) || reason.Reason != want || reason.Section != "exec" {
+						t.Fatalf("replace %d: want reason %s, got %v", i, want, err)
+					}
+					checkTerminal(t, f, fmt.Sprintf("replace %d", i), name == "audit", r, err)
+					if i == 1 {
+						s := f.node.sessions[0]
+						s.publishErr, s.compileErr = fullruntime.ErrSharedBindingWithdrawn, fullruntime.ErrSharedBindingWithdrawn
+					}
+				}
+			})
+		}
+	}
+}
+
+// A committed binding that turns terminal (IG answers a later publication
+// ErrSharedBindingWithdrawn) leaves ExecRootStatus: its policy reports the
+// terminal reason, never RootNotAnchored next to it.
+func TestSharedTerminalClearsRootStatus(t *testing.T) {
+	ctx := context.Background()
+	f := newProductFixture(t)
+	f.node.onBind = func(s *fakeSharedSession) {
+		s.status = func(st *fullruntime.SharedBindingStatus) { st.Attached = true }
+	}
+	plan := singlePlan()
+	uid := plan.Policies[0].Identity.UID
+	if r, err := f.backend.Replace(ctx, f.binding, plan); !r.Committed {
+		t.Fatalf("first replace %+v %v", r, err)
+	}
+	if report, ok := f.backend.ExecRootStatus(uid); !ok || report.Bindings != 1 {
+		t.Fatalf("committed: report %+v ok %v", report, ok)
+	}
+	s := f.node.sessions[0]
+	s.publishErr, s.compileErr = fullruntime.ErrSharedBindingWithdrawn, fullruntime.ErrSharedBindingWithdrawn
+	next := singlePlan()
+	next.Revision, next.Policies[0].Revision = "next", "policy-next"
+	for i := range 2 {
+		_, err := f.backend.Replace(ctx, f.binding, next)
+		if !errors.As(err, new(*sandboxpolicy.ExecBindingTerminalError)) {
+			t.Fatalf("replace %d: want terminal, got %v", i, err)
+		}
+		if report, ok := f.backend.ExecRootStatus(uid); ok {
+			t.Fatalf("replace %d: terminal binding still reported %+v", i, report)
+		}
+	}
+}
