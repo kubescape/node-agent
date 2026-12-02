@@ -62,7 +62,8 @@ func TestExecFenceStatusDoesNotInventReadinessOrOutages(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = inner.last.Status
-	if got.AppliedGeneration != 0 || got.Conditions[0].Reason != "ExecFenceAdoptionRefused" {
+	// An unclassified refusal fails closed as orphaned.
+	if got.AppliedGeneration != 0 || got.Conditions[0].Reason != ExecFenceOrphanedReason {
 		t.Fatalf("adoption refusal asserted an unproven generation: %+v", got)
 	}
 	if report.Status.AppliedGeneration != 8 {

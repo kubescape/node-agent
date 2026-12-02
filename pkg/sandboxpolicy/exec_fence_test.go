@@ -292,3 +292,34 @@ func TestStopReportingWithoutFenceByBuild(t *testing.T) {
 		t.Fatalf("designated %v: stop %s %q, want %s %q", ExecFenceDesignatedBuild, c.Reason, c.Message, wantReason, wantMessage)
 	}
 }
+
+// StopReportingWithdrawn writes the default build's withdrawn AgentStopping in
+// either build (the designated build without an adopted fence).
+func TestStopReportingWithdrawnInEitherBuild(t *testing.T) {
+	ctx := context.Background()
+	p := policy("selected", "ns")
+	c, _, writer, _ := setup(t, p)
+	if err := c.InitialSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.StopReportingWithdrawn(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	got := writer.reports[string(p.UID)].Status
+	if c := got.Conditions[0]; got.AppliedGeneration != 0 || c.Status != metav1.ConditionFalse ||
+		c.Reason != AgentStoppingReason || c.Message != agentStoppingWithdrawnMessage {
+		t.Fatalf("stop %+v", got)
+	}
+	// A note (an orphaned fence that keeps denying) is appended.
+	c, _, writer, _ = setup(t, p)
+	if err := c.InitialSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.StopReportingWithdrawn(ctx, "an orphaned fence keeps denying"); err != nil {
+		t.Fatal(err)
+	}
+	if got := writer.reports[string(p.UID)].Status.Conditions[0]; got.Reason != AgentStoppingReason ||
+		got.Message != agentStoppingWithdrawnMessage+"; an orphaned fence keeps denying" {
+		t.Fatalf("stop %+v", got)
+	}
+}
