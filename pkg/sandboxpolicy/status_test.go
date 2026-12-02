@@ -920,7 +920,7 @@ func TestCapConditions(t *testing.T) {
 // (a loader-allow notice must not be pushed out by the uncertainty detail).
 func TestCapConditionsKeepsExecLoaderAllowedOverRootMismatch(t *testing.T) {
 	var conds []metav1.Condition
-	for _, typ := range []string{"ActiveRevision", "RuntimeHelperExemption", "ExecRootMismatch", "ExecLoaderAllowed", "IdentityNotEnforced", "FileNotEnforced", "NetworkNotEnforced", "RestartSurvival", "AdoptedLastGood", "Degraded", "Ready"} {
+	for _, typ := range []string{"ActiveRevision", "RuntimeHelperExemption", "ExecRootMismatch", "ExecMappingsNotEnforceable", "ExecLoaderAllowed", "IdentityNotEnforced", "FileNotEnforced", "NetworkNotEnforced", "RestartSurvival", "AdoptedLastGood", "Degraded", "Ready"} {
 		conds = append(conds, metav1.Condition{Type: typ})
 	}
 	got, cut := capConditions(conds)
@@ -934,6 +934,13 @@ func TestCapConditionsKeepsExecLoaderAllowedOverRootMismatch(t *testing.T) {
 	}
 	if !loader || mismatch {
 		t.Fatalf("ExecLoaderAllowed must survive and ExecRootMismatch go first: %+v", got)
+	}
+	// ExecMappingsNotEnforceable ranks below ExecLoaderAllowed: with every
+	// condition present it is the first one cut after ExecRootMismatch.
+	for _, c := range got {
+		if c.Type == "ExecMappingsNotEnforceable" {
+			t.Fatalf("ExecMappingsNotEnforceable must not push ExecLoaderAllowed out: %+v", got)
+		}
 	}
 }
 

@@ -880,7 +880,7 @@ func degradedCondition(rep RateReport) *metav1.Condition {
 // than api.MaxStatusConditions (the CRD's limit): enforcement state first,
 // then what is not enforced, then details. Unlisted types go last.
 var conditionPriority = []string{"Ready", "Degraded", "AdoptedLastGood", "RestartSurvival",
-	"NetworkNotEnforced", "FileNotEnforced", "IdentityNotEnforced", "ExecMappingsNotEnforceable", "ExecLoaderAllowed", "ExecRootMismatch", "RuntimeHelperExemption", "ActiveRevision"}
+	"NetworkNotEnforced", "FileNotEnforced", "IdentityNotEnforced", "ExecLoaderAllowed", "ExecMappingsNotEnforceable", "ExecRootMismatch", "RuntimeHelperExemption", "ActiveRevision"}
 
 // capConditions keeps at most api.MaxStatusConditions conditions, by
 // conditionPriority, in their original order; dropped reports a cut.

@@ -1191,8 +1191,10 @@ not judged. The status reports this in the `ExecMappingsNotEnforceable` conditio
 The policy stays Ready. IG keeps a binding's image set for the container's life
 (a revision does not build it again), so the binding stays without the gate until its
 container starts again. node-agent still asks for the gate on every publish of the exec
-plan. A transient
-failure to build the index (for example a containerd error) also ends in this state.
+plan. A transient failure to build the index (for example a containerd error) also ends
+in this state. When a status has more conditions than the CRD allows (8),
+`ExecMappingsNotEnforceable` is cut after `ExecRootMismatch` and before
+`ExecLoaderAllowed`.
 
 Known limits:
 
