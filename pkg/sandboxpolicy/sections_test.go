@@ -1253,8 +1253,8 @@ func TestSectionBackendWithdrawsAFailedSectionOnExecOnlyAndWithdraw(t *testing.T
 
 // The exec section's "mappings not enforceable" state follows the exec plan
 // that runs: an exec-only Replace reports it, a mixed Replace reports it, and
-// a failed exec move keeps the last-good plan's state while another section
-// moves.
+// a failed exec move or withdrawal keeps the last-good plan's state while
+// another section moves.
 func TestSectionBackendKeepsExecMappingsState(t *testing.T) {
 	exec := &fakeBackend{plans: map[string]Plan{}, mappingsNotEnforceable: true}
 	privilege := &fakeBackend{plans: map[string]Plan{}}
@@ -1276,5 +1276,16 @@ func TestSectionBackendKeepsExecMappingsState(t *testing.T) {
 	r, err := s.Replace(context.Background(), b, sectionPlan("r2", execPolicy, privPolicy))
 	if err == nil || !r.Committed || !r.ExecMappingsNotEnforceable {
 		t.Fatalf("partial: %+v %v", r, err)
+	}
+	// The exec withdrawal fails; the privilege section withdraws. The
+	// retained exec plan keeps its state for a later partial Replace.
+	if w, err := s.Withdraw(context.Background(), b); err == nil || w.Committed {
+		t.Fatalf("withdraw: %+v %v", w, err)
+	}
+	execPolicy.Revision = "e3"
+	privPolicy = CompiledPolicy{Revision: "p3", Privilege: privilegeSection(api.ActionAllow)}
+	r, err = s.Replace(context.Background(), b, sectionPlan("r3", execPolicy, privPolicy))
+	if err == nil || !r.Committed || !r.ExecMappingsNotEnforceable {
+		t.Fatalf("after a failed exec withdrawal: %+v %v", r, err)
 	}
 }

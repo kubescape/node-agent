@@ -762,7 +762,7 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	errs := []error{eerr}
 	left := s.normalize(sectionPlans{})
 	if !e.Committed {
-		left.exec = old.exec
+		left.exec, left.execMappingsNotEnforceable = old.exec, old.execMappingsNotEnforceable
 	}
 	someCommitted, cleanup := e.Committed, false
 	sectionFailed := make([]bool, len(s.sections))

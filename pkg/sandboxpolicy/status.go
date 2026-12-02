@@ -421,7 +421,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		if mappingsUnjudged == 1 {
 			plural = ""
 		}
-		message := fmt.Sprintf("mappings: NotEnforceable (no image index) on %d binding%s: the exec allowlist enforces, but a file that is not from the image can still run through a mapping (LD_PRELOAD, dlopen, an explicit loader)", mappingsUnjudged, plural)
+		message := fmt.Sprintf("mappings: NotEnforceable (no image index) on %d binding%s: the exec section was published without the mapping gate, so a file that is not from the image can still run through a mapping (LD_PRELOAD, dlopen, an explicit loader)", mappingsUnjudged, plural)
 		status.Conditions = append(status.Conditions, metav1.Condition{Type: "ExecMappingsNotEnforceable", Status: metav1.ConditionTrue, Reason: "NoImageIndex", Message: message, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
 	}
 	if len(revisions) > 0 {
