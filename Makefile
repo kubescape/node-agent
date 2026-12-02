@@ -55,7 +55,7 @@ httpgateway-bpf:
 		'apt-get update -qq && apt-get install -y -qq --no-install-recommends clang llvm libbpf-dev linux-libc-dev >/dev/null && BPF_ASM_INCLUDE=/usr/include/$$(uname -m)-linux-gnu go generate ./...'
 
 binary:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o $(BINARY_NAME) ./cmd
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags fence_retirement_helper -o $(BINARY_NAME) ./cmd
 
 .PHONY: check-legacy-packages
 check-legacy-packages:

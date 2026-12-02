@@ -47,9 +47,10 @@ ConfigMap key does):
 - **Dormant** (otherwise): no provisioner, no open, adoption, arming or
   registration, no retirement consumer; exec is enforced as before the
   fence. At start it only reads (creates nothing) `/sys/fs/bpf/kubescape/`
-  on the host and in the container, with the active mode's presence probe:
-  a `fence-*` entry, or an absence that cannot be proven, is a graph no
-  agent owns that may deny exec in Strict pods, so exec policies report
+  on the host and in the container, with the active mode's presence probe,
+  except that a view where statfs shows no bpffs mounted proves absence
+  (no pin can live there): a `fence-*` entry, or an absence that cannot be
+  proven (a stat, statfs or read error), is a graph no agent owns that may deny exec in Strict pods, so exec policies report
   Ready False `ExecFenceOrphaned` (re-enable
   `nodeAgent.sandboxPolicy.fenceRetirement`, or reboot or break-glass the
   node). With none, there is no fence reason at all.
@@ -57,7 +58,11 @@ ConfigMap key does):
 Any other `EXEC_RESTART_FENCE` value, or a set gate in a binary built
 without `fence_retirement_helper`, is a configuration error: it is logged,
 the fence stays dormant, and exec policies report it (`Degraded`
-`ExecFenceUnavailable`, or in the `ExecFenceOrphaned` message). No image is implicitly
+`ExecFenceUnavailable`, or in the `ExecFenceOrphaned` message). An invalid
+`EXEC_RESTART_FENCE` beside `FENCE_RETIREMENT_NAME` also leaves no
+retirement consumer, so an uninstall's pre-delete hook waits until its
+timeout and fails: fail closed, with the gate problem in the status; fix
+the env value. No image is implicitly
 downloaded, trusted or published by this change. IG treats an explicit local OCI target as pretrusted and skips its signature
 verification. The archive must therefore be authenticated by the administrator
 as part of the agent-image supply chain; the verification flag alone does not

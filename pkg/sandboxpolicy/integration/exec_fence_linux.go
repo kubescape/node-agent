@@ -163,6 +163,18 @@ func nodeExecFenceProbes(hostRoot, adoptParent string) execFenceProbes {
 	}
 }
 
+// dormantFenceSetsAbsent is the dormant fence's read-only presence probe:
+// nodeExecFenceProbes' graphAbsent (host view, then the container's view),
+// except that a view statfs proves is not bpffs proves absence for that view
+// (fenceSetsAbsentIn). A stat, statfs or read error stays unproven.
+func dormantFenceSetsAbsent(hostRoot, adoptParent string) (bool, string) {
+	hostParent := filepath.Join(hostRoot, execFenceParent)
+	if absent, why := fenceSetsAbsentIn(hostParent, fenceFsType, true); !absent || hostParent == adoptParent {
+		return absent, why
+	}
+	return fenceSetsAbsentIn(adoptParent, fenceFsType, true)
+}
+
 // fenceFsType is the production filesystem type probe (replaced in tests that
 // use a temporary fence parent).
 var fenceFsType = bpffsStatfsType
@@ -244,6 +256,15 @@ func bpffsStatfsType(path string) (int64, error) {
 // agent may not see the host bpffs while an armed fence holds Strict pods. A
 // read or statfs error proves nothing either; why then names the cause.
 func fenceSetsAbsent(parent string, fsType func(string) (int64, error)) (bool, string) {
+	return fenceSetsAbsentIn(parent, fsType, false)
+}
+
+// fenceSetsAbsentIn is fenceSetsAbsent; with noBPFFSAbsent, an ancestor that
+// statfs proves is not bpffs proves absence too (no pin can live where no
+// bpffs is mounted), unless parent itself exists and holds a fence-* entry.
+// Only the dormant fence's read-only probe uses it: the active fence must
+// see the host bpffs to create or adopt anything.
+func fenceSetsAbsentIn(parent string, fsType func(string) (int64, error), noBPFFSAbsent bool) (bool, string) {
 	anchor := parent
 	for {
 		if _, err := os.Stat(anchor); err == nil {
@@ -261,7 +282,7 @@ func fenceSetsAbsent(parent string, fsType func(string) (int64, error)) (bool, s
 	if err != nil {
 		return false, fmt.Sprintf("cannot verify the host bpffs at %s: %v", anchor, err)
 	}
-	if typ != unix.BPF_FS_MAGIC {
+	if typ != unix.BPF_FS_MAGIC && !noBPFFSAbsent {
 		return false, fmt.Sprintf("cannot verify the host bpffs: %s is not bpffs", anchor)
 	}
 	entries, err := os.ReadDir(parent)

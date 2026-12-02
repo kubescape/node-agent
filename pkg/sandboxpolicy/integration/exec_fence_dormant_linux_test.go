@@ -8,14 +8,18 @@ package integration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/retirement"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"golang.org/x/sys/unix"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -220,33 +224,67 @@ func TestDormantNoLeftoverHasNoFenceReason(t *testing.T) {
 	}
 }
 
-// A dormant fence that cannot prove absence (the host path is not bpffs, or
-// its statfs fails) fails closed: ExecFenceOrphaned, naming why.
+// A dormant fence whose host view statfs proves is not bpffs has proven
+// absence (no pin can live there): no fence reason, nothing created. A stat or
+// statfs error proves nothing: it fails closed, ExecFenceOrphaned naming why.
 func TestDormantUnprovableAbsenceReportsOrphaned(t *testing.T) {
 	stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{})
-	for name, fsType := range map[string]func(string) (int64, error){
-		"not bpffs":     func(string) (int64, error) { return unix.TMPFS_MAGIC, nil },
-		"statfs failed": func(string) (int64, error) { return 0, errors.New("statfs failed") },
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := newDormantRig(t, fsType)
-			before := tree(t, r.host, r.adopt)
-			fence, writer := r.wire(t, &fenceStatusCapture{})
-			if fence == nil || !fence.Dormant() || fence.kernel != nil {
-				t.Fatalf("fence %+v: want a dormant manager", fence)
-			}
-			status := writeReadyReport(t, writer)
-			ready, _ := condition(status, "Ready")
-			if ready.Status != metav1.ConditionFalse || ready.Reason != ExecFenceOrphanedReason ||
-				!strings.HasPrefix(ready.Message, "a fence graph may be pinned on this node (its absence cannot be proven: cannot verify the host bpffs") ||
-				!strings.HasSuffix(ready.Message, dormantGuidance) {
-				t.Fatalf("Ready %+v: want ExecFenceOrphaned naming the unproven absence", ready)
-			}
-			if after := tree(t, r.host, r.adopt); !reflect.DeepEqual(after, before) {
-				t.Fatalf("the probe created paths:\n%v\n%v", before, after)
-			}
-		})
-	}
+	t.Run("not bpffs", func(t *testing.T) {
+		r := newDormantRig(t, func(string) (int64, error) { return unix.TMPFS_MAGIC, nil })
+		before := tree(t, r.host, r.adopt)
+		inner := &fenceStatusCapture{}
+		if fence, writer := r.wire(t, inner); fence != nil || writer != sandboxpolicy.StatusWriter(inner) {
+			t.Fatalf("fence %+v, writer %T: want no fence reason", fence, writer)
+		}
+		if after := tree(t, r.host, r.adopt); !reflect.DeepEqual(after, before) {
+			t.Fatalf("the probe created paths:\n%v\n%v", before, after)
+		}
+	})
+	t.Run("not bpffs but a fence-* entry", func(t *testing.T) {
+		r := newDormantRig(t, func(string) (int64, error) { return unix.TMPFS_MAGIC, nil })
+		if err := os.MkdirAll(filepath.Join(r.host, execFenceParent, "fence-v3-enrolled-v1"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fence, _ := r.wire(t, &fenceStatusCapture{})
+		if got, _ := fence.Fallback(); fence == nil || got != execFenceOrphaned {
+			t.Fatalf("fence %+v: want orphaned", fence)
+		}
+	})
+	t.Run("statfs failed", func(t *testing.T) {
+		r := newDormantRig(t, func(string) (int64, error) { return 0, errors.New("statfs failed") })
+		before := tree(t, r.host, r.adopt)
+		fence, writer := r.wire(t, &fenceStatusCapture{})
+		if fence == nil || !fence.Dormant() || fence.kernel != nil {
+			t.Fatalf("fence %+v: want a dormant manager", fence)
+		}
+		ready, _ := condition(writeReadyReport(t, writer), "Ready")
+		if ready.Status != metav1.ConditionFalse || ready.Reason != ExecFenceOrphanedReason ||
+			!strings.HasPrefix(ready.Message, "a fence graph may be pinned on this node (its absence cannot be proven: cannot verify the host bpffs") ||
+			!strings.Contains(ready.Message, "statfs failed") || !strings.HasSuffix(ready.Message, dormantGuidance) {
+			t.Fatalf("Ready %+v: want ExecFenceOrphaned naming the unproven absence", ready)
+		}
+		if after := tree(t, r.host, r.adopt); !reflect.DeepEqual(after, before) {
+			t.Fatalf("the probe created paths:\n%v\n%v", before, after)
+		}
+	})
+	t.Run("stat failed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads through a 0 mode directory")
+		}
+		r := newDormantRig(t, func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil })
+		locked := filepath.Join(r.host, "sys")
+		if err := os.MkdirAll(filepath.Join(locked, "fs"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(locked, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+		fence, _ := r.wire(t, &fenceStatusCapture{})
+		if got, cause := fence.Fallback(); fence == nil || got != execFenceOrphaned || !strings.Contains(cause, "its absence cannot be proven") {
+			t.Fatalf("fence %+v: want orphaned (unproven)", fence)
+		}
+	})
 }
 
 // A misconfigured gate leaves the fence dormant and is reported: alone as
@@ -283,27 +321,52 @@ func TestDormantGateProblemIsReported(t *testing.T) {
 }
 
 // The retirement consumer starts only with the active fence: a dormant one
-// never runs it, even with FENCE_RETIREMENT_NAME set.
+// never runs it, even with FENCE_RETIREMENT_NAME set (the chart's name), and
+// never reaches the consumer or reports it not started.
 func TestDormantStartsNoRetirementConsumer(t *testing.T) {
 	for _, active := range []bool{false, true} {
-		stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{Active: active})
-		saved := fenceRetirementGetenv
-		fenceRetirementGetenv = func(string) string { return "" }
-		s, _ := testService(t)
-		ctx, cancel := context.WithCancel(t.Context())
-		if err := s.Start(ctx); err != nil {
-			t.Fatal(err)
-		}
-		s.mu.Lock()
-		started := s.retireDone != nil
-		s.mu.Unlock()
-		cancel()
-		if err := s.Close(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		fenceRetirementGetenv = saved
-		if started != active {
-			t.Fatalf("active %v: retirement consumer started %v", active, started)
-		}
+		t.Run(fmt.Sprintf("active=%v", active), func(t *testing.T) {
+			stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{Active: active})
+			savedEnv, savedNew := fenceRetirementGetenv, newFenceRetirementConsumer
+			t.Cleanup(func() { fenceRetirementGetenv, newFenceRetirementConsumer = savedEnv, savedNew })
+			env := map[string]string{retirement.EnvName: "kubescape.ks", retirement.EnvReleaseName: "ks"}
+			fenceRetirementGetenv = func(k string) string { return env[k] }
+			var built atomic.Int32
+			newFenceRetirementConsumer = func(*Service, string, string) (*retirement.Consumer, error) {
+				built.Add(1)
+				return nil, errors.New("test consumer")
+			}
+			s, _ := testService(t)
+			var mu sync.Mutex
+			var reported []error
+			s.options.OnError = func(err error) { mu.Lock(); reported = append(reported, err); mu.Unlock() }
+			ctx, cancel := context.WithCancel(t.Context())
+			if err := s.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			s.mu.Lock()
+			started := s.retireDone != nil
+			s.mu.Unlock()
+			cancel()
+			if err := s.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if started != active {
+				t.Fatalf("retirement consumer started %v", started)
+			}
+			if active {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, err := range reported {
+				if strings.Contains(err.Error(), "consumer not started") {
+					t.Fatalf("dormant fence reported %v", err)
+				}
+			}
+			if built.Load() != 0 {
+				t.Fatal("dormant fence built the retirement consumer")
+			}
+		})
 	}
 }

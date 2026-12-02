@@ -488,9 +488,10 @@ var errExecFenceDormant = errors.New("exec restart fence not enabled for this no
 // dormantExecFence is the wiring with the runtime gate off. It never runs
 // the provisioner and never opens, adopts, arms or registers a fence. It
 // only reads (stat, statfs, readdir; it creates nothing) the fence parent in
-// the host bpffs and in the container's view, with the active fence's
-// presence probe (nodeExecFenceProbes): a fence-* entry, or an absence that
-// cannot be proven, is a graph no agent owns that may deny exec in Strict
+// the host bpffs and in the container's view (dormantFenceSetsAbsent: the
+// active fence's presence probe, except that a view with no bpffs mounted
+// proves absence): a fence-* entry, or an absence that cannot be proven (a
+// stat, statfs or read error), is a graph no agent owns that may deny exec in Strict
 // pods, so exec policies report ExecFenceOrphaned (Ready False). problem, a
 // gate configuration error, is reported too (with no leftover: Degraded
 // ExecFenceUnavailable). With neither, the fence leaves no trace: no
@@ -499,7 +500,7 @@ func dormantExecFence(hostRoot, fenceParent, problem string, inner sandboxpolicy
 	if problem != "" {
 		logger.L().Warning("exec restart fence gate misconfigured; the fence stays off", helpers.String("problem", problem))
 	}
-	absent, why := nodeExecFenceProbes(hostRoot, fenceParent).graphAbsent()
+	absent, why := dormantFenceSetsAbsent(hostRoot, fenceParent)
 	if absent && problem == "" {
 		return nil, inner
 	}
