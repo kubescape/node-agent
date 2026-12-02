@@ -429,7 +429,7 @@ profile), so the same image runs on every admitted kernel:
 
 | Image (in `tracers.tar`) | Profile | amd64 manifest digest |
 |---|---|---|
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | `sha256:5198b5932d91ba470bb040bc3673b6bd71188375cd6c5560e438894a6a8dfdeb` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | `sha256:4757c88f56753e2d1eed7fe25857ba185cf009da60ceb9f0f17d8d777acc143c` |
 
 - The name, the manifest digest and the profile (`SharedProfile`) are IG's
   `fullruntime.SharedProductImagePins()` entry for `g19pkg128`
