@@ -100,6 +100,9 @@ type ExecFenceManager struct {
 	// ("" without one), capped; statuses append it after the operator
 	// guidance.
 	provisionNote string
+	// objectMismatch is the ExecFenceObjectMismatch message ("" none),
+	// fixed at startup (execFenceObjectCheck). Reporting only.
+	objectMismatch string
 	// dormant: the runtime gate is off (dormantExecFence). The refusal is
 	// errExecFenceDormant and fallbackCause is the whole status message.
 	dormant bool
@@ -446,6 +449,10 @@ func (m *ExecFenceManager) Fallback() (execFenceFallback, string) {
 	defer m.mu.Unlock()
 	return m.fallback, m.fallbackCause
 }
+
+// ObjectMismatch is the start-time fence object digest check's message (""
+// when the chart declared none, or it matches).
+func (m *ExecFenceManager) ObjectMismatch() string { return m.objectMismatch }
 
 // Dormant reports a manager of a dormant fence (the runtime gate off): it
 // never opened anything and only reports a leftover graph or a gate problem.

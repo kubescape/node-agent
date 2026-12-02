@@ -746,6 +746,31 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   failure must refuse (NotReady), never run unfenced" and "an adoption
   refusal after a restart is treated as fenced". There is no other refusal
   status: an unclassified refusal reports as `ExecFenceOrphaned`.
+- `ExecFenceObjectMismatch` (`Degraded` True, active fence only, reporting
+  only): the chart's `fenceObjectSHA256` (env `FENCE_OBJECT_SHA256`, read
+  once at start) is not 64 lowercase hex, or differs from the fence object
+  this image embeds or from the one `fence-provision` reported. The chart's
+  upgrade guard then did not protect this upgrade, and a graph created by
+  another object cannot be adopted (`ExecFenceOrphaned` until a reboot);
+  set `fenceObjectSHA256` to the image's digest. Whenever node-agent's and
+  `fence-provision`'s objects differ, the image itself is skewed (its two
+  binaries embed different objects) and no chart value helps: the message
+  says so and asks for an image whose binaries share one inspektor-gadget
+  version, and, if the chart also differs from node-agent's object (or is
+  malformed, which never hides the skew), then for `fenceObjectSHA256` to
+  be set to that image's digest. Otherwise the
+  message gives the image's digest in full and the others as 12-character
+  prefixes (a
+  malformed value quoted and cut to 40 characters, escapes included), so it
+  fits whole after `ExecFenceRetired`'s in the 512-character message; every
+  digest is logged in full, once, at Warning. It never changes Ready, adoption,
+  provisioning or the fence class, and merges with the other fence reasons,
+  right after `ExecFenceRetired`, so the 128-character reason cut keeps it
+  ahead of the engine's reasons. Unset or empty: no check. A dormant fence
+  ignores the env. If this image's embedded object cannot be read, a Warning
+  says so and only `fence-provision`'s reported digest is compared; the
+  message then says the image's digest is unavailable and points at the
+  digest documented for the release instead.
 - Exec fence census not committed (active fence only, adopted): only exec
   is held, on every pod. No exec route is published or changed, exec keeps
   its last-good plan unconfirmed, and every active exec policy reports
@@ -1415,7 +1440,9 @@ Each start with the fence active:
    with the attempt number, reason, detail, boot, birth, object digest,
    whether `-reclaim-retired` was passed or why not, and for a transient
    result whether it is retried or why not). A command whose embedded fence
-   object differs from node-agent's is logged as an object skew.
+   object differs from node-agent's is logged as an object skew. When the
+   chart declares `FENCE_OBJECT_SHA256`, it is also checked against both
+   objects (`ExecFenceObjectMismatch`, reporting only).
 5. Opens the fence (`OpenDesignated`) whatever the last run's outcome. **A refusal,
    a crash, a non-zero exit, unreadable output or a timeout never blocks or
    restarts node-agent.** The open and the presence probes decide the
