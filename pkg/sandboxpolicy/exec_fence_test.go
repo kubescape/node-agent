@@ -267,35 +267,41 @@ func TestExecFenceStopReportOnlyClaimsAttestedArm(t *testing.T) {
 	}
 }
 
-// StopReporting (no fence attestation) writes main's AgentStopping in the
-// default build, which has no exec restart fence, and AgentStoppingUnconfirmed
-// in the designated build. StopReportingFenced is the same in both builds.
-func TestStopReportingWithoutFenceByBuild(t *testing.T) {
-	ctx := context.Background()
-	p := policy("selected", "ns")
-	c, _, writer, _ := setup(t, p)
-	if err := c.InitialSync(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.StopReporting(ctx); err != nil {
-		t.Fatal(err)
-	}
-	got := writer.reports[string(p.UID)].Status
-	if got.AppliedGeneration != 0 || got.Conditions[0].Status != metav1.ConditionFalse {
-		t.Fatalf("stop claimed readiness: %+v", got)
-	}
-	wantReason, wantMessage := AgentStoppingReason, "node-agent is stopping; enforcement is withdrawn until it restarts"
-	if ExecFenceDesignatedBuild {
-		wantReason, wantMessage = AgentStoppingUnconfirmedReason, "node-agent is stopping; active exec restart fencing is not attested"
-	}
-	if c := got.Conditions[0]; c.Reason != wantReason || c.Message != wantMessage {
-		t.Fatalf("designated %v: stop %s %q, want %s %q", ExecFenceDesignatedBuild, c.Reason, c.Message, wantReason, wantMessage)
+// StopReporting (no fence attestation) writes main's AgentStopping with the
+// fence dormant, as before the fence, and AgentStoppingUnconfirmed with the
+// fence active (Options.ExecRestartFence). StopReportingFenced is the same in
+// both modes.
+func TestStopReportingWithoutFenceByMode(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		t.Run(fmt.Sprintf("active=%v", active), func(t *testing.T) {
+			ctx := context.Background()
+			p := policy("selected", "ns")
+			c, _, writer, _ := setup(t, p)
+			c.options.ExecRestartFence = active
+			if err := c.InitialSync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.StopReporting(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got := writer.reports[string(p.UID)].Status
+			if got.AppliedGeneration != 0 || got.Conditions[0].Status != metav1.ConditionFalse {
+				t.Fatalf("stop claimed readiness: %+v", got)
+			}
+			wantReason, wantMessage := AgentStoppingReason, "node-agent is stopping; enforcement is withdrawn until it restarts"
+			if active {
+				wantReason, wantMessage = AgentStoppingUnconfirmedReason, "node-agent is stopping; active exec restart fencing is not attested"
+			}
+			if c := got.Conditions[0]; c.Reason != wantReason || c.Message != wantMessage {
+				t.Fatalf("stop %s %q, want %s %q", c.Reason, c.Message, wantReason, wantMessage)
+			}
+		})
 	}
 }
 
-// StopReportingWithdrawn writes the default build's withdrawn AgentStopping in
-// either build (the designated build without an adopted fence).
-func TestStopReportingWithdrawnInEitherBuild(t *testing.T) {
+// StopReportingWithdrawn writes the withdrawn AgentStopping in either mode
+// (a dormant fence, or an active one without an adopted fence).
+func TestStopReportingWithdrawnInEitherMode(t *testing.T) {
 	ctx := context.Background()
 	p := policy("selected", "ns")
 	c, _, writer, _ := setup(t, p)

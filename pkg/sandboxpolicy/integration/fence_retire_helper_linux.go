@@ -1,4 +1,4 @@
-//go:build linux && fence_designated_agent && fence_retirement_helper && go1.27
+//go:build linux && fence_retirement_helper && go1.27
 
 // Copyright 2026 The Kubescape authors
 // SPDX-License-Identifier: Apache-2.0

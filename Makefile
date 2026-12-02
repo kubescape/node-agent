@@ -67,16 +67,12 @@ check-legacy-packages:
 check-ig-pin:
 	./scripts/check-inspektor-gadget-pin.sh go.mod
 
-# FENCE_DESIGNATED=true builds the designated exec restart fence image
-# (fence tags, plus IG's fence-provision command; see build/Dockerfile).
-FENCE_DESIGNATED?=
-
 docker-build-only: check-product-images
-	docker buildx build --platform linux/amd64 --build-arg FENCE_DESIGNATED=$(FENCE_DESIGNATED) -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
+	docker buildx build --platform linux/amd64 -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
 
 docker-build: gadgets
 	$(MAKE) check-product-images
-	docker buildx build --platform linux/amd64 --build-arg FENCE_DESIGNATED=$(FENCE_DESIGNATED) -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
+	docker buildx build --platform linux/amd64 -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
 
 docker-push: docker-build
 	docker push $(IMAGE):$(TAG)

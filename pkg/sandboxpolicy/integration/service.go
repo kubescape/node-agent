@@ -291,10 +291,11 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	// adopted it runs too, but exec policies stay NotReady
 	// (ExecFenceOrphaned); a live other incarnation that outlasts the retry
 	// fails NewService so that kubelet restarts the agent.
-	// The default build (not fence_designated_agent) has no exec fence: no
-	// manager, no native change guard and no controller coordination; its
-	// product engine is built as without a fence. So is the designated
-	// build's when the fence was not adopted.
+	// A dormant fence (the runtime gate off, ExecRestartFence) attaches
+	// nothing: no native change guard and no controller coordination; its
+	// product engine is built as without a fence. It only reads the host
+	// bpffs for a leftover graph (dormantExecFence). So is an active fence's
+	// product engine built when the fence was not adopted.
 	var statusWriter sandboxpolicy.StatusWriter
 	var controllerFence sandboxpolicy.ExecFence
 	s.execFence, statusWriter, controllerFence, err = serviceExecFence(ctx, host.HostRoot, execFenceParent, host.HostProcFs, &sandboxpolicy.DynamicStatusWriter{Client: options.Dynamic}, func(ctx context.Context) *execFenceProvision {
@@ -426,7 +427,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, full))
 	}
 	s.backend = sections.WithNetwork(network, networkUnavailable).WithFile(file, fileUnavailable)
-	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: engineStatusWriter(engine, statusWriter), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence})
+	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: engineStatusWriter(engine, statusWriter), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active})
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
 	}
@@ -435,22 +436,20 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 }
 
 // execFenceRunView is the container's /run, where IG's provisioner and
-// designated open keep the per-boot record (fixed in IG).
+// the fence open keep the per-boot record (fixed in IG).
 const execFenceRunView = "/run"
 
-// serviceExecFence is NewService's build-dependent exec fence wiring. The
-// designated build attaches the fence (under hostRoot) and wraps the status
-// writer inner with the fence's status. Only an adopted fence coordinates the
-// controller; an unadopted one leaves no controller ExecFence, so routes
-// publish as in the default build (never "exec held on every pod"). A live
-// other incarnation past the bounded retry is an error. The default build
-// has no fence: no manager, inner unchanged and no controller ExecFence (a
-// nil interface, never a nil manager). A refusal is classified from the
-// host bpffs under hostRoot and from fenceParent, the fence-* directory the
-// designated open uses (execFenceParent); see nodeExecFenceProbes.
-// provision (nil: none) runs the node-local provisioner first, in the
-// designated build only; its outcome never blocks the open and only adds to
-// the classification's cause.
+// serviceExecFence is NewService's exec fence wiring, selected by the
+// runtime gate (execFenceGate). The active fence attaches (under hostRoot)
+// and wraps the status writer inner with the fence's status. Only an adopted
+// fence coordinates the controller; an unadopted one leaves no controller
+// ExecFence, so routes publish as with a dormant fence (never "exec held on
+// every pod"). A live other incarnation past the bounded retry is an error.
+// A dormant fence is dormantExecFence. A refusal is classified from the host
+// bpffs under hostRoot and from fenceParent, the fence-* directory the open
+// uses (execFenceParent); see nodeExecFenceProbes. provision (nil: none)
+// runs the node-local provisioner first, with the active fence only; its
+// outcome never blocks the open and only adds to the classification's cause.
 //
 // Both the provisioner and the open use the bpffs at fenceParent's parent
 // (the container's /sys/fs/bpf) and the per-boot record under the
@@ -460,9 +459,12 @@ const execFenceRunView = "/run"
 // container, or a record that dies with it, is never created, adopted or
 // reported as restart protection.
 func serviceExecFence(ctx context.Context, hostRoot, fenceParent, procRoot string, inner sandboxpolicy.StatusWriter, provision func(context.Context) *execFenceProvision) (*ExecFenceManager, sandboxpolicy.StatusWriter, sandboxpolicy.ExecFence, error) {
-	if !sandboxpolicy.ExecFenceDesignatedBuild {
-		return nil, inner, nil, nil
+	gate := execFenceGate()
+	if !gate.Active {
+		fence, writer := dormantExecFence(hostRoot, fenceParent, gate.Problem, inner)
+		return fence, writer, nil, nil
 	}
+	logger.L().Info("exec restart fence active (" + sandboxpolicy.ExecRestartFenceEnv + ")")
 	probes := nodeExecFenceProbes(hostRoot, fenceParent)
 	open := openExecFence
 	if viewErr := execFenceHostView(hostRoot, filepath.Dir(fenceParent), execFenceRunView); viewErr != nil {
@@ -475,6 +477,46 @@ func serviceExecFence(ctx context.Context, hostRoot, fenceParent, procRoot strin
 	}
 	fence := newExecFenceManagerProbed(ctx, filepath.Join(hostRoot, "sys/fs/bpf/kubescape/fence-v2"), procRoot, filepath.Join(hostRoot, "sys/fs/cgroup"), open, probes)
 	return wireExecFence(fence, inner)
+}
+
+// execFenceGate is the process's runtime gate (replaced in tests).
+var execFenceGate = sandboxpolicy.ExecRestartFence
+
+// errExecFenceDormant is a dormant fence's refusal: the runtime gate is off.
+var errExecFenceDormant = errors.New("exec restart fence not enabled for this node-agent (" + sandboxpolicy.ExecRestartFenceEnv + ")")
+
+// dormantExecFence is the wiring with the runtime gate off. It never runs
+// the provisioner and never opens, adopts, arms or registers a fence. It
+// only reads (stat, statfs, readdir; it creates nothing) the fence parent in
+// the host bpffs and in the container's view, with the active fence's
+// presence probe (nodeExecFenceProbes): a fence-* entry, or an absence that
+// cannot be proven, is a graph no agent owns that may deny exec in Strict
+// pods, so exec policies report ExecFenceOrphaned (Ready False). problem, a
+// gate configuration error, is reported too (with no leftover: Degraded
+// ExecFenceUnavailable). With neither, the fence leaves no trace: no
+// manager and inner unchanged.
+func dormantExecFence(hostRoot, fenceParent, problem string, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter) {
+	if problem != "" {
+		logger.L().Warning("exec restart fence gate misconfigured; the fence stays off", helpers.String("problem", problem))
+	}
+	absent, why := nodeExecFenceProbes(hostRoot, fenceParent).graphAbsent()
+	if absent && problem == "" {
+		return nil, inner
+	}
+	m := &ExecFenceManager{refusal: errExecFenceDormant, dormant: true, fallback: execFenceUnavailable, fallbackCause: problem}
+	if !absent {
+		pinned := "a fence graph is pinned on this node"
+		if why != "" {
+			pinned = "a fence graph may be pinned on this node (its absence cannot be proven: " + why + ")"
+		}
+		cause := pinned + " but the exec restart fence is not enabled for this node-agent, so it may deny exec in Strict pods; re-enable nodeAgent.sandboxPolicy.fenceRetirement, or reboot or break-glass the node"
+		if problem != "" {
+			cause += "; " + problem
+		}
+		m.fallback, m.fallbackCause = execFenceOrphaned, cause
+		logger.L().Warning("exec restart fence dormant with a leftover fence graph; exec policies report "+ExecFenceOrphanedReason, helpers.String("cause", cause))
+	}
+	return m, execFenceStatusWriter{inner: inner, fence: m}
 }
 
 // wireExecFence errors on a live other incarnation past the bounded retry,
@@ -502,10 +544,10 @@ type nativeFenceGuarded interface {
 
 // guardNativeChanges hands an adopted fence the backend's generation
 // attester and makes it the backend's native change guard. Without an
-// adopted fence (the default build, or a fallback) neither is set: a guard
-// on an unadopted manager would refuse every native change.
+// adopted fence (dormant, or a fallback) neither is set: a guard on an
+// unadopted manager would refuse every native change.
 func guardNativeChanges(fence *ExecFenceManager, full nativeFenceGuarded) error {
-	if !sandboxpolicy.ExecFenceDesignatedBuild || fence == nil || !fence.Adopted() {
+	if !execFenceGate().Active || fence == nil || !fence.Adopted() {
 		return nil
 	}
 	fence.SetAttester(full)
@@ -513,8 +555,8 @@ func guardNativeChanges(fence *ExecFenceManager, full nativeFenceGuarded) error 
 }
 
 // The refresh's binding snapshots (replaced in tests). The fence census one
-// is used only with an adopted fence; otherwise bindings are snapshotted as in
-// the default build.
+// is used only with an adopted fence; otherwise bindings are snapshotted as
+// with a dormant fence.
 var (
 	snapshotSelectedFenceBindings = SnapshotSelectedFenceBindings
 	snapshotSelectedBindings      = SnapshotSelectedBindings
@@ -523,9 +565,9 @@ var (
 // productEngine builds the product engine when the fence attached or when
 // its refusal falls back to running without it (execFenceFallback). Any
 // other refusal selects an engine that cannot publish any native route, and
-// build is never called. The default build has no fence and always builds.
+// build is never called. A dormant fence always builds.
 func productEngine(fence *ExecFenceManager, report func(error), build func() (igbackend.FullEngine, error)) (igbackend.FullEngine, error) {
-	if !sandboxpolicy.ExecFenceDesignatedBuild {
+	if !execFenceGate().Active {
 		return build()
 	}
 	if refusal := fence.Refusal(); refusal != nil {
@@ -539,11 +581,11 @@ func productEngine(fence *ExecFenceManager, report func(error), build func() (ig
 // cleanupAfterProduct releases a NewService that failed once the fence was
 // opened. As in Close, the fence is armed before any of backends is closed,
 // and a fence that was not armed retains them (their links stay until the
-// process exits). A refused fence has nothing to arm. The default build has
-// no fence: like before the fence, it closes the backends and the runtime
-// and discards their errors (NewService returns its own).
+// process exits). A refused fence has nothing to arm. A dormant fence has
+// nothing to arm either: like before the fence, it closes the backends and
+// the runtime and discards their errors (NewService returns its own).
 func (s *Service) cleanupAfterProduct(ctx context.Context, backends ...serviceBackend) error {
-	if !sandboxpolicy.ExecFenceDesignatedBuild {
+	if !execFenceGate().Active {
 		for _, b := range backends {
 			_ = b.Close(ctx)
 		}
@@ -694,11 +736,11 @@ func (s *Service) Start(ctx context.Context) error {
 			s.report(fmt.Errorf("sandbox verdict exporter: %w", err))
 		}
 	}()
-	// The fence retirement consumer runs only in the designated build and
+	// The fence retirement consumer runs only with the active fence and
 	// only when the chart names the request; it starts whether or not fence
-	// adoption succeeded. Close joins it after cancelling runCtx. The
-	// default build starts none (Close then has nothing to join).
-	if sandboxpolicy.ExecFenceDesignatedBuild {
+	// adoption succeeded. Close joins it after cancelling runCtx. A dormant
+	// fence starts none (Close then has nothing to join).
+	if execFenceGate().Active {
 		retireDone := make(chan struct{})
 		s.mu.Lock()
 		s.retireDone = retireDone
@@ -1412,10 +1454,9 @@ func (s *Service) joinFenceRetirement(ctx context.Context, done chan struct{}) {
 // AgentStoppingUnconfirmed. Before withdrawing,
 // it reports Ready False for every exec policy, best-effort within
 // AgentStoppingTimeout: AgentStopping only when the fence was armed and
-// verified, else AgentStoppingUnconfirmed (also when there is no fence in the
-// designated build). The default build, which has no fence, and the
-// designated build running without an adopted fence write AgentStopping with
-// the withdrawn message. No status is written after.
+// verified, else AgentStoppingUnconfirmed (also when there is no fence
+// manager with the fence active). A dormant fence, and an active one running
+// without an adopted fence, write AgentStopping with the withdrawn message. No status is written after.
 // Only after withdrawal does it stop the verdict exporter, which delivers the
 // verdicts still queued (including those reported during withdrawal) for at
 // most VerdictDrainTimeout within ctx; what is still queued then is counted as
@@ -1477,9 +1518,9 @@ func (s *Service) Close(ctx context.Context) error {
 		case s.execFence == nil:
 			err = s.Controller.StopReporting(stopCtx)
 		case !s.execFence.Adopted():
-			// The designated build ran its product engine without the fence:
-			// as in the default build, its enforcement is withdrawn. An
-			// orphaned graph (not retired by this agent) keeps denying.
+			// The product engine ran without the fence (dormant, or not
+			// adopted): its enforcement is withdrawn. An orphaned graph (not
+			// retired by this agent) keeps denying.
 			note := ""
 			if fallback, _ := s.execFence.Fallback(); fallback == execFenceOrphaned && !s.execFence.Retired() {
 				note = execFenceOrphanedStopNote

@@ -33,18 +33,20 @@ const (
 const ExecFenceRetiredReason = "ExecFenceRetired"
 
 // ExecFenceUnavailableReason (Degraded) marks every exec-policy status on a
-// node where the designated build runs the product exec engine without the
-// fence: no fence graph to adopt, an unsupported node, or a retired graph.
+// node where the active fence runs the product exec engine without the
+// fence: no fence graph to adopt, an unsupported node, or a retired graph;
+// or where a misconfigured runtime gate left the fence dormant.
 // Exec policies are enforced only while node-agent runs.
 const ExecFenceUnavailableReason = "ExecFenceUnavailable"
 
 // ExecFenceOrphanedReason (Ready False) marks every exec-policy status on a
-// node where a fence graph exists but this agent cannot adopt it. The product
-// engine runs, but the orphaned graph keeps holding what it holds.
+// node where a fence graph exists but this agent cannot adopt it, or will not
+// (a dormant fence). The product engine runs, but the orphaned graph keeps
+// holding what it holds.
 const ExecFenceOrphanedReason = "ExecFenceOrphaned"
 
 // execFenceFallback classifies a refused adoption (Refusal() != nil). It
-// decides whether the designated build runs the product engine without the
+// decides whether the active fence runs the product engine without the
 // fence and how exec-policy statuses report it.
 type execFenceFallback int
 
@@ -117,6 +119,11 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 	if p, ok := w.fence.(interface{ ProvisionNote() string }); ok && p.ProvisionNote() != "" {
 		provisionNote = "; " + p.ProvisionNote()
 	}
+	// A dormant fence's cause is the whole message (dormantExecFence).
+	dormant := false
+	if d, ok := w.fence.(interface{ Dormant() bool }); ok {
+		dormant = d.Dormant()
+	}
 	if refusal != nil {
 		if !fallback.runsEngine() {
 			// Unclassified (no startup class): fail closed as orphaned,
@@ -139,7 +146,9 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 			// Degraded too, so the final AgentStopping report (whose Ready
 			// is kept) still carries the orphan.
 			var message string
-			if strings.HasPrefix(cause, execFenceNotOpenedCause) {
+			if dormant {
+				message = cause
+			} else if strings.HasPrefix(cause, execFenceNotOpenedCause) {
 				// The cause already carries the refusal (nothing was inspected).
 				message = fmt.Sprintf("%s; exec policies are enforced only while node-agent runs, and %s until the node reboots or the fence is retired%s", cause, execFenceOrphanedStopNote, provisionNote)
 			} else {
@@ -157,7 +166,9 @@ func (w execFenceStatusWriter) WriteStatus(ctx context.Context, report *api.Sand
 		// An unsupported-node cause is the proven evidence: the refusal
 		// (the absent graph) and the provisioner's refusal summary repeat it.
 		detail := fmt.Sprintf("%s: %v", cause, refusal)
-		if strings.HasPrefix(cause, execFenceUnsupportedCause) {
+		if dormant {
+			detail = cause
+		} else if strings.HasPrefix(cause, execFenceUnsupportedCause) {
 			detail = cause
 			if strings.HasPrefix(provisionNote, "; "+execFenceProvisionRefusedPrefix) {
 				provisionNote = ""

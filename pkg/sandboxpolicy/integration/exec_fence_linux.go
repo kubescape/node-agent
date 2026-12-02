@@ -100,6 +100,9 @@ type ExecFenceManager struct {
 	// ("" without one), capped; statuses append it after the operator
 	// guidance.
 	provisionNote string
+	// dormant: the runtime gate is off (dormantExecFence). The refusal is
+	// errExecFenceDormant and fallbackCause is the whole status message.
+	dormant bool
 }
 
 func NewExecFenceManager(root, procRoot, cgroupRoot string) *ExecFenceManager {
@@ -138,7 +141,7 @@ var execFenceParent = filepath.Dir(enrolledFenceRoot)
 
 // nodeExecFenceProbes are the production probes; hostRoot is where the host's
 // root (its securityfs, cgroup2 and bpffs mounts) is visible, and
-// adoptParent is the fence parent the designated open uses (execFenceParent
+// adoptParent is the fence parent the active fence's open uses (execFenceParent
 // in the container's own /sys/fs/bpf). Absence must be proven in both views:
 // the container's /sys/fs/bpf can be a private bpffs node-agent mounted
 // itself (validator workaroundMounts) when the host had none there at
@@ -173,7 +176,7 @@ var fenceStatDev = func(path string) (uint64, error) {
 	return uint64(st.Dev), nil
 }
 
-// execFenceHostView checks that viewRoot, the bpffs the designated build
+// execFenceHostView checks that viewRoot, the bpffs the active fence
 // provisions and opens the fence in (the container's own /sys/fs/bpf; the
 // provisioner child inherits the agent's mount namespace), is the host bpffs
 // at hostRoot/sys/fs/bpf: that is bpffs, and both are the same filesystem
@@ -402,6 +405,10 @@ func (m *ExecFenceManager) Fallback() (execFenceFallback, string) {
 	return m.fallback, m.fallbackCause
 }
 
+// Dormant reports a manager of a dormant fence (the runtime gate off): it
+// never opened anything and only reports a leftover graph or a gate problem.
+func (m *ExecFenceManager) Dormant() bool { return m.dormant }
+
 // ProvisionNote is this start's capped provisioning summary ("" without a
 // run). It is fixed at startup.
 func (m *ExecFenceManager) ProvisionNote() string { return m.provisionNote }
@@ -427,9 +434,9 @@ func (m *ExecFenceManager) retiredLocked() bool {
 // Adopted reports whether this process registered as the fence owner.
 func (m *ExecFenceManager) Adopted() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.refusal == nil }
 
-// errOwnerRetireNotBuilt: only the designated build has the IG owner-retire
-// entry.
-var errOwnerRetireNotBuilt = errors.New("exec fence owner retirement refused: this node-agent is not the designated fence agent build")
+// errOwnerRetireNotBuilt: only a binary with fence support has the IG
+// owner-retire entry.
+var errOwnerRetireNotBuilt = errors.New("exec fence owner retirement refused: this node-agent binary has no exec restart fence support (built without fence_retirement_helper)")
 
 // RetireByOwner calls retire (the IG owner-retire entry) once while holding
 // mu, so the agent's own fence operations are serialized with it; IG runs

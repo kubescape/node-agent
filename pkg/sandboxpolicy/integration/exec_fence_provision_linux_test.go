@@ -286,7 +286,7 @@ func TestCappedBuffer(t *testing.T) {
 }
 
 // Outcome → fallback class → exec-policy status. The provisioning outcome
-// never decides the class: the designated open and the presence probes do
+// never decides the class: the fence open and the presence probes do
 // (an unsupported outcome counts only once absence is proven, and a fence-*
 // entry left on such a node stays orphaned). It only adds its cause. No row
 // makes NewService fail, whatever the child did.

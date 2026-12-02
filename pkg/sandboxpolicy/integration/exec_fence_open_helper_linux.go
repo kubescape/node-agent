@@ -1,4 +1,4 @@
-//go:build linux && fence_designated_agent && fence_retirement_helper && go1.27
+//go:build linux && fence_retirement_helper && go1.27
 
 package integration
 
@@ -8,8 +8,8 @@ import (
 	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
 )
 
-// The tagged designated build cannot choose a legacy root or create graph
-// pins. A refusal stays a refusal for the process; newExecFenceManagerProbed
+// With fence support the active fence cannot choose a legacy root or create
+// graph pins (NewService opens only when the runtime gate is active). A refusal stays a refusal for the process; newExecFenceManagerProbed
 // classifies it (execFenceFallback). Contrary to IG's "callers must refuse
 // readiness", the product engine then runs without the fence where nothing
 // can hold exec (Ready, Degraded ExecFenceUnavailable) or where an orphaned

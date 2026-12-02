@@ -1,0 +1,309 @@
+//go:build linux
+
+// Copyright 2026 The Kubescape authors
+// SPDX-License-Identifier: Apache-2.0
+
+package integration
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"golang.org/x/sys/unix"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// dormantTestEngine is a product engine stand-in: productEngine must return
+// exactly what build returned.
+type dormantTestEngine struct{ igbackend.FullEngine }
+
+// A dormant fence, as before the fence existed: the product engine is always
+// built (no fence refusal selects the unavailable engine), in either build.
+func TestDormantBuildsProductEngineWithoutFence(t *testing.T) {
+	stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{})
+	want := &dormantTestEngine{}
+	built := 0
+	engine, err := productEngine(nil, nil, func() (igbackend.FullEngine, error) {
+		built++
+		return want, nil
+	})
+	if err != nil || built != 1 || engine != igbackend.FullEngine(want) {
+		t.Fatalf("productEngine() = %T %v, built %d; want the built engine", engine, err, built)
+	}
+	// A refused manager (a dormant one, or as NewExecFenceManager returns
+	// without fence support) does not select the unavailable engine either.
+	refused := newExecFenceManager(t.Context(), t.TempDir(), "/", "/", openExecFence)
+	engine, err = productEngine(refused, nil, func() (igbackend.FullEngine, error) {
+		built++
+		return want, nil
+	})
+	if err != nil || built != 2 || engine != igbackend.FullEngine(want) {
+		t.Fatalf("productEngine(refused) = %T %v, built %d; want the built engine", engine, err, built)
+	}
+	buildErr := errors.New("engine build failed")
+	if _, err := productEngine(nil, nil, func() (igbackend.FullEngine, error) { return nil, buildErr }); !errors.Is(err, buildErr) {
+		t.Fatalf("productEngine() error %v, want the build error", err)
+	}
+}
+
+// With a dormant fence a failed NewService closes its backends and the
+// runtime, as before the fence existed (nothing is armed or retained), and
+// discards their errors like main did.
+func TestDormantCleanupClosesWithoutFence(t *testing.T) {
+	stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{})
+	calls := []string{}
+	s := &Service{closeRuntime: func() error { calls = append(calls, "runtime-close"); return nil }}
+	b1 := &serviceTestBackend{onClose: func() { calls = append(calls, "backend-close-1") }}
+	b2 := &serviceTestBackend{onClose: func() { calls = append(calls, "backend-close-2") }}
+	if err := s.cleanupAfterProduct(context.Background(), b1, b2); err != nil {
+		t.Fatalf("cleanupAfterProduct() = %v", err)
+	}
+	if want := []string{"backend-close-1", "backend-close-2", "runtime-close"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls %v, want %v", calls, want)
+	}
+	runtimeErr := errors.New("runtime close failed")
+	closed := false
+	s.closeRuntime = func() error { closed = true; return runtimeErr }
+	if err := s.cleanupAfterProduct(context.Background()); err != nil || !closed {
+		t.Fatalf("cleanupAfterProduct() = %v (runtime closed %v), want the runtime closed and its error discarded", err, closed)
+	}
+}
+
+// dormantRig is a host root and an adoption parent (the container's view)
+// whose bpffs probes are stubbed, with the provisioner command and the
+// provision callback set to fail the test if anything runs them.
+type dormantRig struct {
+	host, adopt, parent string
+	provisions          int
+}
+
+func newDormantRig(t *testing.T, fsType func(string) (int64, error)) *dormantRig {
+	t.Helper()
+	r := &dormantRig{host: t.TempDir(), adopt: t.TempDir()}
+	r.parent = filepath.Join(r.adopt, "kubescape")
+	prev := fenceFsType
+	fenceFsType = fsType
+	t.Cleanup(func() { fenceFsType = prev })
+	stubFenceStatDev(t, func(string) (uint64, error) { return 1, nil })
+	prevCommand := fenceProvisionCommand
+	fenceProvisionCommand = func(context.Context, string, []string) ([]byte, []byte, error) {
+		t.Error("the dormant fence ran fence-provision")
+		return nil, nil, errors.New("not allowed")
+	}
+	t.Cleanup(func() { fenceProvisionCommand = prevCommand })
+	return r
+}
+
+func (r *dormantRig) wire(t *testing.T, inner sandboxpolicy.StatusWriter) (*ExecFenceManager, sandboxpolicy.StatusWriter) {
+	t.Helper()
+	fence, writer, controllerFence, err := serviceExecFence(t.Context(), r.host, r.parent, "/", inner, func(ctx context.Context) *execFenceProvision {
+		r.provisions++
+		return provisionExecFence(ctx, ServiceOptions{}, execFenceReclaimGate{getenv: func(string) string { return "" }})
+	})
+	if err != nil || controllerFence != nil || r.provisions != 0 {
+		t.Fatalf("dormant wiring: controller fence %v, err %v, provisions %d; want none", controllerFence, err, r.provisions)
+	}
+	return fence, writer
+}
+
+// tree lists every path under the roots, to prove the probe created nothing.
+func tree(t *testing.T, roots ...string) []string {
+	t.Helper()
+	var out []string
+	for _, root := range roots {
+		if err := filepath.WalkDir(root, func(p string, _ os.DirEntry, err error) error {
+			out = append(out, p)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out
+}
+
+func writeReadyReport(t *testing.T, writer sandboxpolicy.StatusWriter) *api.NodeStatus {
+	t.Helper()
+	capture := &fenceStatusCapture{}
+	w, ok := writer.(execFenceStatusWriter)
+	if !ok {
+		t.Fatalf("writer %T: want the fence status", writer)
+	}
+	w.inner = capture
+	report := &api.SandboxPolicyNodeStatus{Status: &api.NodeStatus{AppliedGeneration: 5, Conditions: []metav1.Condition{
+		{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled", Message: "engine ready"},
+	}}}
+	if err := w.WriteStatus(context.Background(), report); err != nil {
+		t.Fatal(err)
+	}
+	return capture.last.Status
+}
+
+const dormantGuidance = " but the exec restart fence is not enabled for this node-agent, so it may deny exec in Strict pods; re-enable nodeAgent.sandboxPolicy.fenceRetirement, or reboot or break-glass the node"
+
+// A dormant fence with a leftover fence-* entry in either view: exec policies
+// report ExecFenceOrphaned (Ready False, Degraded), nothing is provisioned,
+// opened or changed, and the entries stay as they are.
+func TestDormantLeftoverGraphReportsOrphaned(t *testing.T) {
+	stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{})
+	for _, tc := range []struct {
+		name       string
+		host, open []string
+	}{
+		{"graph on the host", []string{"fence-v3-enrolled-v1"}, nil},
+		{"pending set on the host", []string{"fence-v3-enrolled-v1_tmp"}, nil},
+		{"other ABI in the container view", nil, []string{"fence-v2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newDormantRig(t, func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil })
+			for dir, entries := range map[string][]string{filepath.Join(r.host, execFenceParent): tc.host, r.parent: tc.open} {
+				for _, e := range entries {
+					if err := os.MkdirAll(filepath.Join(dir, e, "pin"), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			before := tree(t, r.host, r.adopt)
+			fence, writer := r.wire(t, &fenceStatusCapture{})
+			if fence == nil || !fence.Dormant() || fence.kernel != nil || fence.Adopted() || !errors.Is(fence.Refusal(), errExecFenceDormant) {
+				t.Fatalf("fence %+v: want a dormant refused manager", fence)
+			}
+			status := writeReadyReport(t, writer)
+			want := "a fence graph is pinned on this node" + dormantGuidance
+			ready, _ := condition(status, "Ready")
+			degraded, _ := condition(status, "Degraded")
+			if ready.Status != metav1.ConditionFalse || ready.Reason != ExecFenceOrphanedReason || ready.Message != want || status.AppliedGeneration != 0 {
+				t.Fatalf("Ready %+v (generation %d), want False %s %q", ready, status.AppliedGeneration, ExecFenceOrphanedReason, want)
+			}
+			if degraded.Status != metav1.ConditionTrue || degraded.Reason != ExecFenceOrphanedReason || degraded.Message != want {
+				t.Fatalf("Degraded %+v, want %s", degraded, ExecFenceOrphanedReason)
+			}
+			if after := tree(t, r.host, r.adopt); !reflect.DeepEqual(after, before) {
+				t.Fatalf("the probe changed the fence parents:\n%v\n%v", before, after)
+			}
+		})
+	}
+}
+
+// A dormant fence with no fence-* entry and a sound probe leaves no trace, as
+// before the fence: no manager, the writer unchanged, and nothing created
+// (not even the fence parent).
+func TestDormantNoLeftoverHasNoFenceReason(t *testing.T) {
+	stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{})
+	for name, mkParent := range map[string]bool{"no parent": false, "empty parent": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newDormantRig(t, func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil })
+			if mkParent {
+				for _, dir := range []string{filepath.Join(r.host, execFenceParent), r.parent} {
+					if err := os.MkdirAll(filepath.Join(dir, "other-pins"), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			before := tree(t, r.host, r.adopt)
+			inner := &fenceStatusCapture{}
+			fence, writer := r.wire(t, inner)
+			if fence != nil || writer != sandboxpolicy.StatusWriter(inner) {
+				t.Fatalf("fence %v, writer %T: want none and the writer unchanged", fence, writer)
+			}
+			if after := tree(t, r.host, r.adopt); !reflect.DeepEqual(after, before) {
+				t.Fatalf("the probe created paths:\n%v\n%v", before, after)
+			}
+		})
+	}
+}
+
+// A dormant fence that cannot prove absence (the host path is not bpffs, or
+// its statfs fails) fails closed: ExecFenceOrphaned, naming why.
+func TestDormantUnprovableAbsenceReportsOrphaned(t *testing.T) {
+	stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{})
+	for name, fsType := range map[string]func(string) (int64, error){
+		"not bpffs":     func(string) (int64, error) { return unix.TMPFS_MAGIC, nil },
+		"statfs failed": func(string) (int64, error) { return 0, errors.New("statfs failed") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newDormantRig(t, fsType)
+			before := tree(t, r.host, r.adopt)
+			fence, writer := r.wire(t, &fenceStatusCapture{})
+			if fence == nil || !fence.Dormant() || fence.kernel != nil {
+				t.Fatalf("fence %+v: want a dormant manager", fence)
+			}
+			status := writeReadyReport(t, writer)
+			ready, _ := condition(status, "Ready")
+			if ready.Status != metav1.ConditionFalse || ready.Reason != ExecFenceOrphanedReason ||
+				!strings.HasPrefix(ready.Message, "a fence graph may be pinned on this node (its absence cannot be proven: cannot verify the host bpffs") ||
+				!strings.HasSuffix(ready.Message, dormantGuidance) {
+				t.Fatalf("Ready %+v: want ExecFenceOrphaned naming the unproven absence", ready)
+			}
+			if after := tree(t, r.host, r.adopt); !reflect.DeepEqual(after, before) {
+				t.Fatalf("the probe created paths:\n%v\n%v", before, after)
+			}
+		})
+	}
+}
+
+// A misconfigured gate leaves the fence dormant and is reported: alone as
+// Degraded ExecFenceUnavailable (Ready from the engine stands), and after the
+// guidance of an orphaned leftover.
+func TestDormantGateProblemIsReported(t *testing.T) {
+	const problem = `EXEC_RESTART_FENCE="yes" is invalid (only "enabled" turns the exec restart fence on)`
+	stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{Problem: problem})
+	t.Run("no leftover", func(t *testing.T) {
+		r := newDormantRig(t, func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil })
+		fence, writer := r.wire(t, &fenceStatusCapture{})
+		if fence == nil || !fence.Dormant() {
+			t.Fatalf("fence %+v: want a dormant manager", fence)
+		}
+		status := writeReadyReport(t, writer)
+		ready, _ := condition(status, "Ready")
+		degraded, _ := condition(status, "Degraded")
+		want := "exec restart fence not adopted (" + problem + "); exec policies are enforced only while node-agent runs, with no restart protection"
+		if ready.Status != metav1.ConditionTrue || status.AppliedGeneration != 5 || degraded.Reason != ExecFenceUnavailableReason || degraded.Message != want {
+			t.Fatalf("Ready %+v, Degraded %+v; want Ready and Degraded %s %q", ready, degraded, ExecFenceUnavailableReason, want)
+		}
+	})
+	t.Run("leftover", func(t *testing.T) {
+		r := newDormantRig(t, func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil })
+		if err := os.MkdirAll(filepath.Join(r.host, execFenceParent, "fence-v3-enrolled-v1"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, writer := r.wire(t, &fenceStatusCapture{})
+		ready, _ := condition(writeReadyReport(t, writer), "Ready")
+		if want := "a fence graph is pinned on this node" + dormantGuidance + "; " + problem; ready.Reason != ExecFenceOrphanedReason || ready.Message != want {
+			t.Fatalf("Ready %+v, want %q", ready, want)
+		}
+	})
+}
+
+// The retirement consumer starts only with the active fence: a dormant one
+// never runs it, even with FENCE_RETIREMENT_NAME set.
+func TestDormantStartsNoRetirementConsumer(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{Active: active})
+		saved := fenceRetirementGetenv
+		fenceRetirementGetenv = func(string) string { return "" }
+		s, _ := testService(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		if err := s.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		s.mu.Lock()
+		started := s.retireDone != nil
+		s.mu.Unlock()
+		cancel()
+		if err := s.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		fenceRetirementGetenv = saved
+		if started != active {
+			t.Fatalf("active %v: retirement consumer started %v", active, started)
+		}
+	}
+}

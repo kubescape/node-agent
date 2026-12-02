@@ -6,6 +6,7 @@ package integration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,17 +19,18 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// NewService's build-dependent exec fence wiring. The default build has no
-// fence: no manager, the status writer unchanged and no controller ExecFence
-// (a nil interface, so the controller never coordinates). The designated
-// build attaches the fence (here refused: no enrollment, canceled context),
-// wraps the status writer with the fence's status and classifies the refusal
-// from both fence views (under the host root, and the injected parent the
-// designated open uses), independent of the real host: a fence-* entry in
-// either view is orphaned. A refused
-// fence is not handed to the controller (TestWireExecFenceControllerOnlyWhenAdopted
-// covers the adopted manager).
-func TestServiceExecFenceWiringByBuild(t *testing.T) {
+// NewService's exec fence wiring by runtime gate. A dormant fence never runs
+// the provisioner or opens anything: with no fence-* entry it leaves no
+// trace (no manager, the status writer unchanged and no controller
+// ExecFence, a nil interface), and with one in either view it reports the
+// leftover graph as orphaned. The active fence attaches (here refused: no
+// enrollment, canceled context), wraps the status writer with the fence's
+// status and classifies the refusal from both fence views (under the host
+// root, and the injected parent the open uses), independent of the real
+// host: a fence-* entry in either view is orphaned. Neither hands a refused
+// fence to the controller (TestWireExecFenceControllerOnlyWhenAdopted covers
+// the adopted manager).
+func TestServiceExecFenceWiringByMode(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	inner := &sandboxpolicy.DynamicStatusWriter{}
@@ -53,78 +55,93 @@ func TestServiceExecFenceWiringByBuild(t *testing.T) {
 		{"graph only on the host", []string{"fence-v3-enrolled-v1"}, nil, execFenceOrphaned, ""},
 		{"pending set only in the adoption view", nil, []string{"fence-v3-enrolled-v1_tmp"}, execFenceOrphaned, ""},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// A host root whose BPF LSM is active and whose cgroup mount is
-			// absent (not provably v1): the class depends only on the fence-*
-			// entries under it.
-			host := t.TempDir()
-			lsm := filepath.Join(host, "sys/kernel/security/lsm")
-			if err := os.MkdirAll(filepath.Dir(lsm), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(lsm, []byte("capability,bpf\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			adopt := t.TempDir()
-			parent := filepath.Join(adopt, "kubescape")
-			for dir, entries := range map[string][]string{filepath.Join(host, execFenceParent): tc.host, parent: tc.open} {
-				for _, e := range entries {
-					if err := os.MkdirAll(filepath.Join(dir, e), 0o700); err != nil {
-						t.Fatal(err)
+		for _, active := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s active=%v", tc.name, active), func(t *testing.T) {
+				stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{Active: active})
+				// A host root whose BPF LSM is active and whose cgroup mount is
+				// absent (not provably v1): the class depends only on the fence-*
+				// entries under it.
+				host := t.TempDir()
+				lsm := filepath.Join(host, "sys/kernel/security/lsm")
+				if err := os.MkdirAll(filepath.Dir(lsm), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(lsm, []byte("capability,bpf\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				adopt := t.TempDir()
+				parent := filepath.Join(adopt, "kubescape")
+				for dir, entries := range map[string][]string{filepath.Join(host, execFenceParent): tc.host, parent: tc.open} {
+					for _, e := range entries {
+						if err := os.MkdirAll(filepath.Join(dir, e), 0o700); err != nil {
+							t.Fatal(err)
+						}
 					}
 				}
-			}
-			probed = nil
-			// The provisioner runs only in the designated build, before the
-			// open; a crashed child neither fails the wiring nor changes the
-			// class, it only adds its cause.
-			provisions := 0
-			crashed := &execFenceProvision{err: errors.New("signal: segmentation fault")}
-			fence, writer, controllerFence, err := serviceExecFence(ctx, host, parent, "/", inner, func(context.Context) *execFenceProvision {
-				provisions++
-				return crashed
+				probed = nil
+				// The provisioner runs only with the active fence, before the
+				// open; a crashed child neither fails the wiring nor changes the
+				// class, it only adds its cause.
+				provisions := 0
+				crashed := &execFenceProvision{err: errors.New("signal: segmentation fault")}
+				fence, writer, controllerFence, err := serviceExecFence(ctx, host, parent, "/", inner, func(context.Context) *execFenceProvision {
+					provisions++
+					return crashed
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !active {
+					if provisions != 0 {
+						t.Fatalf("the dormant fence ran the provisioner %d times", provisions)
+					}
+					if tc.want != execFenceOrphaned {
+						if fence != nil || writer != sandboxpolicy.StatusWriter(inner) || controllerFence != nil {
+							t.Fatalf("dormant wiring: fence %v, writer %T, controller fence %v; want none", fence, writer, controllerFence)
+						}
+						return
+					}
+					if fence == nil || !fence.Dormant() || !errors.Is(fence.Refusal(), errExecFenceDormant) || fence.kernel != nil || controllerFence != nil {
+						t.Fatalf("dormant fence %+v, controller fence %v: want a dormant manager", fence, controllerFence)
+					}
+					if got, cause := fence.Fallback(); got != execFenceOrphaned || !strings.HasPrefix(cause, "a fence graph is pinned on this node but the exec restart fence is not enabled") {
+						t.Fatalf("dormant fallback %v %q, want orphaned", got, cause)
+					}
+					if w, ok := writer.(execFenceStatusWriter); !ok || w.inner != sandboxpolicy.StatusWriter(inner) || w.fence != execFenceStatus(fence) {
+						t.Fatalf("dormant writer %#v: want the fence status over inner", writer)
+					}
+					return
+				}
+				if fence == nil || fence.Refusal() == nil || fence.kernel != nil || fence.Dormant() {
+					t.Fatalf("active fence %v: want a refused manager without enrollment", fence)
+				}
+				w, ok := writer.(execFenceStatusWriter)
+				if !ok || w.inner != sandboxpolicy.StatusWriter(inner) || w.fence != execFenceStatus(fence) {
+					t.Fatalf("active writer %#v: want the fence status over inner", writer)
+				}
+				if len(probed) == 0 {
+					t.Fatal("the host bpffs was not probed")
+				}
+				for _, p := range probed {
+					if !strings.HasPrefix(p, host+string(filepath.Separator)) && !strings.HasPrefix(p, adopt) {
+						t.Fatalf("probed %s outside the host root %s and the adoption parent %s", p, host, parent)
+					}
+				}
+				got, cause := fence.Fallback()
+				if got != tc.want || controllerFence != nil {
+					t.Fatalf("fallback %v %q, controller fence %v; want %v and no controller fence", got, cause, controllerFence, tc.want)
+				}
+				// On amd64 the canceled open is refused after the object loads;
+				// elsewhere the missing object names an unsupported node. The
+				// provisioning summary is kept apart from the cause.
+				if provisions != 1 || fence.ProvisionNote() != crashed.String() {
+					t.Fatalf("provisioner ran %d times, note %q", provisions, fence.ProvisionNote())
+				}
+				if runtime.GOARCH == "amd64" && cause != tc.cause {
+					t.Fatalf("cause %q, want %q", cause, tc.cause)
+				}
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !sandboxpolicy.ExecFenceDesignatedBuild {
-				if provisions != 0 {
-					t.Fatalf("the default build ran the provisioner %d times", provisions)
-				}
-				if fence != nil || writer != sandboxpolicy.StatusWriter(inner) || controllerFence != nil {
-					t.Fatalf("default build wiring: fence %v, writer %T, controller fence %v; want none", fence, writer, controllerFence)
-				}
-				return
-			}
-			if fence == nil || fence.Refusal() == nil || fence.kernel != nil {
-				t.Fatalf("designated build fence %v: want a refused manager without enrollment", fence)
-			}
-			w, ok := writer.(execFenceStatusWriter)
-			if !ok || w.inner != sandboxpolicy.StatusWriter(inner) || w.fence != execFenceStatus(fence) {
-				t.Fatalf("designated build writer %#v: want the fence status over inner", writer)
-			}
-			if len(probed) == 0 {
-				t.Fatal("the host bpffs was not probed")
-			}
-			for _, p := range probed {
-				if !strings.HasPrefix(p, host+string(filepath.Separator)) && !strings.HasPrefix(p, adopt) {
-					t.Fatalf("probed %s outside the host root %s and the adoption parent %s", p, host, parent)
-				}
-			}
-			got, cause := fence.Fallback()
-			if got != tc.want || controllerFence != nil {
-				t.Fatalf("fallback %v %q, controller fence %v; want %v and no controller fence", got, cause, controllerFence, tc.want)
-			}
-			// On amd64 the canceled open is refused after the object loads;
-			// elsewhere the missing object names an unsupported node. The
-			// provisioning summary is kept apart from the cause.
-			if provisions != 1 || fence.ProvisionNote() != crashed.String() {
-				t.Fatalf("provisioner ran %d times, note %q", provisions, fence.ProvisionNote())
-			}
-			if runtime.GOARCH == "amd64" && cause != tc.cause {
-				t.Fatalf("cause %q, want %q", cause, tc.cause)
-			}
-		})
+		}
 	}
 }
 
@@ -197,13 +214,11 @@ func TestExecFenceHostView(t *testing.T) {
 
 // A container whose /sys/fs/bpf is not the host bpffs (the validator mounted
 // a private one), or whose /run is not the host /run (a custom mount set): the
-// designated build neither runs the provisioner nor opens the fence, and
+// active fence neither runs the provisioner nor opens the fence, and
 // fails closed as orphaned, never claiming restart protection from a graph or
 // a per-boot record that dies with the container.
 func TestServiceExecFencePrivateBPFFS(t *testing.T) {
-	if !sandboxpolicy.ExecFenceDesignatedBuild {
-		t.Skip("the default build has no fence")
-	}
+	stubExecFenceGate(t, sandboxpolicy.ExecFenceGate{Active: true})
 	prev := fenceFsType
 	fenceFsType = func(string) (int64, error) { return unix.BPF_FS_MAGIC, nil }
 	t.Cleanup(func() { fenceFsType = prev })
