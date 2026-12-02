@@ -449,7 +449,9 @@ func e2eSendPath(ctx context.Context, path, cmd string) error {
 				return fmt.Errorf("send %q: no reader on %s: %w", cmd, path, err)
 			}
 			if time.Now().After(deadline) {
-				return fmt.Errorf("send %q: no reader on %s by the deadline", cmd, path)
+				// ctx's timer may not have fired yet when deadline is ctx's
+				// own, so name the cause instead of relying on ctx.Err().
+				return fmt.Errorf("send %q: no reader on %s by the deadline: %w", cmd, path, context.DeadlineExceeded)
 			}
 			time.Sleep(20 * time.Millisecond)
 			continue

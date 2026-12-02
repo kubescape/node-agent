@@ -30,7 +30,54 @@ default builds ignore them, and a non-empty `sandboxPolicyImage` or
 `sandboxPolicyControlRoot`, or a `sandboxPolicyMaxOwners` other than 2, is
 reported once at start at Warning level. None is required. (A `sandbox_shared_qualification` build still
 reads `sandboxPolicyImage` as its shared candidate image.)
-No image is implicitly
+Every image carries the exec restart fence (node-agent built with
+`fence_retirement_helper` and Go 1.27, plus IG's node-local fence
+provisioner `/usr/bin/fence-provision`; see `build/README.md`). The fence
+runs in one of two modes, fixed at start by the container's environment
+(only someone who can edit the DaemonSet sets it; no config file or
+ConfigMap key does):
+
+- **Active**: `EXEC_RESTART_FENCE=enabled`, or, while that is unset, a
+  non-empty `FENCE_RETIREMENT_NAME` (the chart renders it only with
+  `fenceRetirement.enabled`). node-agent runs the provisioner (a fixed path,
+  not a configuration key) as a child process, then opens, adopts and arms
+  the fence (see
+  [Node-local fence provisioning](#node-local-fence-provisioning-active-fence)),
+  and runs the retirement consumer.
+- **Dormant** (otherwise): no provisioner, no open, adoption, arming or
+  registration, no retirement consumer; exec is enforced as before the
+  fence. At start it only reads (creates nothing) `/sys/fs/bpf/kubescape/`
+  on the host and in the container, with the active mode's presence probe,
+  except that a view where statfs shows no bpffs mounted proves absence
+  (no pin can live there): a `fence-*` entry, or an absence that cannot be
+  proven (a stat, statfs or read error), is a graph no agent owns that may deny exec in Strict pods, so exec policies report
+  Ready False `ExecFenceOrphaned` (re-enable
+  `nodeAgent.sandboxPolicy.fenceRetirement`, or reboot or break-glass the
+  node). The one exception is a **retired** graph, the tombstone that the
+  documented way off leaves until a reboot (uninstall with the fence active,
+  then turn it off). With a `fence-*` entry, the dormant agent asks IG
+  (`restartfence.InspectNodeGraph`, read-only: it creates, writes and locks
+  nothing) whether the graph is retired. Only when the container's
+  `/sys/fs/bpf` is the host bpffs, its `/sys/fs/bpf/kubescape` is the very
+  directory the host view shows (same device and inode, so not a directory
+  bind-mounted from elsewhere), the only `fence-*` entry is the
+  enrolled graph of this image's fence object and this boot, and its state
+  is retired, does it report what an active agent reports for that graph:
+  `Degraded` `ExecFenceRetired` and `ExecFenceUnavailable`, with `Ready`
+  from the engine. Anything else (another entry next to it, another object
+  or boot, a private bpffs in the container, an armed graph, or an
+  inspection error) stays `ExecFenceOrphaned`, and its message says why the
+  graph is not proven retired. With no entry, there is no fence reason at
+  all.
+
+Any other `EXEC_RESTART_FENCE` value, or a set gate in a binary built
+without `fence_retirement_helper`, is a configuration error: it is logged,
+the fence stays dormant, and exec policies report it (`Degraded`
+`ExecFenceUnavailable`, or in the `ExecFenceOrphaned` message). An invalid
+`EXEC_RESTART_FENCE` beside `FENCE_RETIREMENT_NAME` also leaves no
+retirement consumer, so an uninstall's pre-delete hook waits until its
+timeout and fails: fail closed, with the gate problem in the status; fix
+the env value. No image is implicitly
 downloaded, trusted or published by this change. IG treats an explicit local OCI target as pretrusted and skips its signature
 verification. The archive must therefore be authenticated by the administrator
 as part of the agent-image supply chain; the verification flag alone does not
@@ -640,19 +687,22 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   until the process exits (after an uninstall the pinned section sets are
   still removed), and the stop report is still written, as
   `AgentStoppingUnconfirmed`, so no earlier Ready status remains. A
-  designated build that runs without an adopted fence (below) writes the
-  default build's `AgentStopping`: enforcement is withdrawn until the agent
+  dormant fence, and an active one that runs without an adopted fence
+  (below), write `AgentStopping`: enforcement is withdrawn until the agent
   restarts. With an orphaned graph (below) that message adds that the
   orphaned fence keeps denying exec in the Strict pods it holds, and the
   final status keeps `Degraded` `ExecFenceOrphaned`.
-- Exec fence not adopted (designated build). The refusal is classified once
+- Exec fence not adopted (active fence). The refusal is classified once
   at start. The opened fence handle, if any, is closed without being armed;
   existing pins are retained and nothing claims that they protect anything.
-  The product exec engine then runs without the fence, as in the default
-  build: no census, no native change guard, routes publish normally, and
+  The product exec engine then runs without the fence, as with a dormant
+  fence: no census, no native change guard, routes publish normally, and
   there is no restart protection.
   - `ExecFenceUnavailable` (`Degraded` True, Ready from the engine): nothing
-    on the node can hold exec. The message names the cause: a retired graph
+    on the node can hold exec. The message names the cause (with this
+    start's node-local provisioning outcome appended at the end, capped, see
+    [Node-local fence provisioning](#node-local-fence-provisioning-active-fence);
+    the outcome never changes the class): a retired graph
     (with the sticky `ExecFenceRetired` too), or no fence graph and no
     `fence-*` entry under `/sys/fs/bpf/kubescape/`, both on the host (read
     under the host root, `/host`) and in the container's own `/sys/fs/bpf`
@@ -664,7 +714,10 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
     another `fence-*` entry exists but cannot be adopted (enrollment
     mismatch, an enrollment from another boot, object skew, a leftover or
     pending set), also on a node that otherwise looks unsupported, or the
-    `fence-*` entries cannot be read. The engine runs, but an armed orphaned
+    `fence-*` entries cannot be read, or the container's `/sys/fs/bpf` is
+    not the host bpffs or its `/run` not the host `/run` (then nothing was
+    provisioned or opened; see
+    [Node-local fence provisioning](#node-local-fence-provisioning-active-fence)). The engine runs, but an armed orphaned
     graph keeps every exec of the Strict pods of its census denied until the
     node reboots or the fence is retired, so exec policies stay NotReady.
     Only when this agent's own uninstall consumer retires the orphaned graph
@@ -681,8 +734,7 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
     pass the 150 s tracer-delay bound, which is not a start deadline: past
     it the agent only logs an error and starts the eBPF tracers, and still
     waits for the service's start; nothing is canceled or restarted there.
-    Two designated node-agent
-    DaemonSets on one node (two releases) leave a permanent live
+    Two node-agent DaemonSets with the fence active on one node (two releases) leave a permanent live
     incarnation: one of the agents restart-loops. That setup is not
     supported.
   - The fence class is decided once, at start. A fence graph that appears
@@ -694,12 +746,36 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   failure must refuse (NotReady), never run unfenced" and "an adoption
   refusal after a restart is treated as fenced". There is no other refusal
   status: an unclassified refusal reports as `ExecFenceOrphaned`.
-- Exec fence census not committed (designated build only, an adopted
-  fence): only exec is held, on every pod. No exec route is published or
-  changed, exec keeps its last-good plan unconfirmed, and every active exec
-  policy reports Ready False. The default build has no fence (node-agent
-  builds no fence manager, guard or coordinator): it never holds exec for a
-  census and enforces exec as before the fence. The privilege, network and
+- `ExecFenceObjectMismatch` (`Degraded` True, active fence only, reporting
+  only): the chart's `fenceObjectSHA256` (env `FENCE_OBJECT_SHA256`, read
+  once at start) is not 64 lowercase hex, or differs from the fence object
+  this image embeds or from the one `fence-provision` reported. The chart's
+  upgrade guard then did not protect this upgrade, and a graph created by
+  another object cannot be adopted (`ExecFenceOrphaned` until a reboot);
+  set `fenceObjectSHA256` to the image's digest. Whenever node-agent's and
+  `fence-provision`'s objects differ, the image itself is skewed (its two
+  binaries embed different objects) and no chart value helps: the message
+  says so and asks for an image whose binaries share one inspektor-gadget
+  version, and, if the chart also differs from node-agent's object (or is
+  malformed, which never hides the skew), then for `fenceObjectSHA256` to
+  be set to that image's digest. Otherwise the
+  message gives the image's digest in full and the others as 12-character
+  prefixes (a
+  malformed value quoted and cut to 40 characters, escapes included), so it
+  fits whole after `ExecFenceRetired`'s in the 512-character message; every
+  digest is logged in full, once, at Warning. It never changes Ready, adoption,
+  provisioning or the fence class, and merges with the other fence reasons,
+  right after `ExecFenceRetired`, so the 128-character reason cut keeps it
+  ahead of the engine's reasons. Unset or empty: no check. A dormant fence
+  ignores the env. If this image's embedded object cannot be read, a Warning
+  says so and only `fence-provision`'s reported digest is compared; the
+  message then says the image's digest is unavailable and points at the
+  digest documented for the release instead.
+- Exec fence census not committed (active fence only, adopted): only exec
+  is held, on every pod. No exec route is published or changed, exec keeps
+  its last-good plan unconfirmed, and every active exec policy reports
+  Ready False. A dormant fence has no fence manager, guard or coordinator:
+  it never holds exec for a census and enforces exec as before the fence. The privilege, network and
   file sections still reconcile (bind, update and withdraw), and restart
   survival still settles them. A held route that still attests keeps its
   handover; only a route that fails read-only attestation is refenced.
@@ -887,8 +963,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   enforcement is off between agent processes during a restart, for
   already-running pods too. A graceful stop writes Ready False before
   enforcement is withdrawn: with an adopted fence, `AgentStopping` (fence
-  attested armed) or `AgentStoppingUnconfirmed`; the default build, and a
-  designated build running without an adopted fence, write `AgentStopping`
+  attested armed) or `AgentStoppingUnconfirmed`; a dormant fence, and an
+  active one running without an adopted fence, write `AgentStopping`
   with the withdrawn message (enforcement withdrawn until the agent
   restarts, no restart protection). Only the `AgentStopping` message says
   whether a fence is armed; the reason alone proves nothing. The agent starts the service as
@@ -1383,6 +1459,187 @@ Not covered:
   policy until the section is available again, or the node reboots.
 - The exec section (the Inspektor Gadget engine) is not pinned.
 
+## Node-local fence provisioning (active fence)
+
+The active fence adopts only an existing fence graph that is enrolled
+for the current boot; the serving binary never creates one. Before it opens
+the fence, node-agent runs IG's node-local provisioner
+(`/usr/bin/fence-provision`, a fixed path) as a child process, from the same image and built from the same IG module
+version, so both embed the same fence object. The creation code lives only
+in that command. The child runs in node-agent's container (its privileges,
+SELinux context, host `/run` and host bpffs at `/sys/fs/bpf`), so the
+graph's creator context is the agent's.
+
+Each start with the fence active:
+
+1. Checks that the container sees the host's fence state:
+   - its `/sys/fs/bpf`, where the child creates and the open finds the
+     graph, is the host bpffs: `/host/sys/fs/bpf` is bpffs and both have the
+     same `st_dev`;
+   - its `/run`, where IG keeps the per-boot record (below), is the host
+     `/run`: `/run` and `/host/run` have the same `st_dev` (a tmpfs has no
+     type to check, so the same filesystem is the whole test).
+
+   If either fails (the host had no bpffs at `/sys/fs/bpf` when the
+   container started, so node-agent's validator mounted a private one
+   there; a custom mount set gives the container its own `/run`; or the
+   check itself fails), it neither runs the provisioner nor opens the
+   fence: a graph in a private bpffs dies with the container and protects
+   nothing across a restart, and a record in a private `/run` is lost at
+   every restart, so each later start would find an unrecorded graph and end
+   orphaned. Exec policies then report Ready False `ExecFenceOrphaned` (fail
+   closed, never a claim of restart protection), with a message naming the
+   bpffs or `/run`, until node-agent restarts with the host bpffs mounted
+   at its `/sys/fs/bpf` and the host `/run` at its `/run`.
+2. Decides whether to allow a retired-tombstone reclaim (below), once per
+   start, before the first run of the command.
+3. Runs `fence-provision -node=<node> -namespace=<ns> -release=<release>
+   [-reclaim-retired]` with a 70 s bound (the command bounds its own run to
+   60 s), retried only for a transient result (below). The command checks
+   root, the boot ID, the record directory, the node (fence object for the
+   architecture, BPF LSM active, cgroup v2), creates the bpffs parent `/sys/fs/bpf/kubescape` if missing, and then,
+   under the parent's lock, creates a pristine graph and its per-boot record
+   (`created`), finds this boot's recorded graph (`no-op`), or refuses with
+   a reason. It never changes an armed or registered graph. IG's restart
+   fence README ("Node-local provisioning") has the full decision table.
+4. Logs each run's outcome (Info for `created`/`no-op`, Warning otherwise,
+   with the attempt number, reason, detail, boot, birth, object digest,
+   whether `-reclaim-retired` was passed or why not, and for a transient
+   result whether it is retried or why not). A command whose embedded fence
+   object differs from node-agent's is logged as an object skew. When the
+   chart declares `FENCE_OBJECT_SHA256`, it is also checked against both
+   objects (`ExecFenceObjectMismatch`, reporting only).
+5. Opens the fence (`OpenDesignated`) whatever the last run's outcome. **A refusal,
+   a crash, a non-zero exit, unreadable output or a timeout never blocks or
+   restarts node-agent.** The open and the presence probes decide the
+   status, exactly as without provisioning; the outcome's summary (at most
+   200 characters) is only appended at the end of the `ExecFenceUnavailable`
+   or `ExecFenceOrphaned` message, after its guidance:
+
+| Provisioning | Open | Exec-policy status |
+|---|---|---|
+| `created` / `no-op` | adopted | as an adopted fence (restart protection) |
+| refused `unsupported-arch`, `bpf-lsm-inactive`, `cgroup-v1`, with no `fence-*` entry and bpffs verified | refused | Ready from the engine, `Degraded` `ExecFenceUnavailable` (unsupported node) |
+| refused `unsupported-*`, but a `fence-*` entry is left | refused | Ready False `ExecFenceOrphaned` (an unsupported outcome never skips the presence check) |
+| refused `retired` (a tombstone, no reclaim) | `ErrRetired` | Ready from the engine, `Degraded` `ExecFenceRetired,ExecFenceUnavailable` |
+| not run: the container's `/sys/fs/bpf` is not the host bpffs (for example no bpffs mounted at the host's `/sys/fs/bpf`) | not opened | Ready False `ExecFenceOrphaned` |
+| refused `graph-parent` (the parent cannot be created or verified on bpffs) | refused | Ready False `ExecFenceOrphaned` |
+| refused `pending-set`, `graph-without-record`, `unadoptable-graph` (for example a fence object change after an upgrade), `foreign-entry`, `record-mismatch`, `stale-record` | refused | Ready False `ExecFenceOrphaned`; reboot (or break-glass) to clear |
+| refused `canceled` (the command's own 60 s bound ended its run; a canceled reclaim resumes at the next run), or any other refusal not listed above | as it finds the node | by the open and the probes alone, as below; never adopted because of the outcome, never an unsupported node |
+| the command failed (missing, timed out, crashed, exited non-zero, including exit 3 when it could not print its outcome, no or unreadable outcome) | as it finds the node | by the open and the probes alone: `ExecFenceUnavailable` (not provisioned) on a node without any `fence-*` entry, else `ExecFenceOrphaned` |
+| `created` but the open refuses | refused | Ready False `ExecFenceOrphaned` |
+| not run: the container's `/run` is not the host `/run` (for example a custom mount set without the host `/run`) | not opened | Ready False `ExecFenceOrphaned` |
+
+**Retries.** Only a transient result is run again: the command failed
+(could not start, crashed, timed out, exited non-zero, including exit 3, or
+printed no or an unreadable outcome) or it refused `canceled`. A success
+(`created`, `no-op`) and every other refusal (`unsupported-*`, `retired`,
+`stale-record`, `unadoptable-graph`, `pending-set`, `graph-without-record`,
+`foreign-entry`, `record-mismatch`, `graph-parent`, and any reason not
+listed as transient) are final after one run. There are at most 3 runs,
+with a 1 s pause before the second and 2 s before the third, all within one
+85 s provisioning budget that starts before the reclaim decision (the
+startup-cost worst case below). A run after the first starts only if its
+own whole bound (70 s plus the 5 s output wait) still ends within that
+budget, so no run's bound is shortened and the worst case is not
+lengthened. In practice a quick failure (a crash, a non-zero exit) is
+retried within a few seconds, while a timeout or a `canceled` refusal
+(after the command's own 60 s bound) leaves no room for another run. Every
+run passes the same flags: the reclaim decision (a)-(c) below is made once,
+before the first run, and never re-read between runs. The status shows the
+last run's summary, with "after N attempts" when there was more than one.
+
+**The class is fixed per process.** The fence class (adopted, or the
+fallback status in the table) is decided once, at the start, from the last
+run's outcome and the open. Whatever still fails after the retries stays at
+its start status (for example Ready with `Degraded` `ExecFenceUnavailable`,
+or Ready False `ExecFenceOrphaned`) until the next node-agent restart: there
+is no later retry within the process. Restart node-agent on the node (for
+example `kubectl delete pod` of the agent) once the cause is fixed.
+
+**The record.** IG writes this boot's enrollment as
+`/run/kubescape/fence-enrollment-v1/enrollment-<boot_id>.json` (format 3,
+0400, never replaced) on the host's `/run` (tmpfs, so it does not survive a
+reboot, like the bpffs pins), plus `outcome-<boot_id>.json` with the last
+outcome, and `reclaimed-<boot_id>-<birth>.json` evidence (graph identity and
+counters) before any reclaim. The designated open reads this boot's record
+(and, only without one, the fleet-wide qualification enrollment; a node with
+both is refused). The directory and the record must be owned by root and not
+group- or other-writable. This is defense in depth, not a boundary against a
+root process on the node: node-agent itself has the host `/run` writable.
+
+**Retired-tombstone reclaim.** An uninstall retirement (or break-glass
+step 2) leaves the retired graph pinned as a tombstone; it denies nothing.
+The provisioner removes it and creates a fresh graph only with
+`-reclaim-retired`, which node-agent passes only when **all** of these hold
+(any API error, including an unreachable API server, means the flag is not
+passed):
+
+- (a) **No `FenceRetirement` request exists for this namespace and
+  release**: a GET of the request `<namespace>.<release>` returns NotFound
+  (also when the `FenceRetirement` CRD is missing: then no request can
+  exist, and Helm deletes the CRD only after the DaemonSet).
+- (b) node-agent's own DaemonSet (the controller of its pod, with the same
+  UID) exists and has no `deletionTimestamp`.
+- (c) node-agent runs the retirement consumer for its release (the chart
+  renders `FENCE_RETIREMENT_NAME` and `FENCE_RELEASE_NAME`, the request name
+  is `<namespace>.<release>`, and the fence is active).
+  The consumer retires any graph the agent adopted whenever a valid request
+  for its release exists, even one whose status already lists this node as
+  done (it never reads the request's status), so a request created after
+  (a) still retires the fresh graph.
+
+The tombstone exists so that a start racing an uninstall cannot install a
+replacement: an agent that adopts a fresh graph and is then deleted leaves
+it armed with no owner. Without the flag the tombstone stays: the node runs
+the engine without the fence (`ExecFenceRetired,ExecFenceUnavailable`) until
+a reboot, or break-glass removal. A retired reclaim writes the evidence and the marker
+`/run/kubescape/fence-enrollment-v1/retired-reclaim-<boot_id>` before it
+removes anything, then removes the record, then the graph. The marker
+persists for the rest of the boot (only a reboot clears it, with `/run`):
+while it exists, every later create or reclaim that boot (no graph at all,
+a never-registered graph, or a pending set left by an interrupted reclaim)
+is refused `retired` unless `-reclaim-retired` is passed again. So on that
+node a fresh graph is created again this boot only at a start whose
+conditions (a)-(c) hold; otherwise, with no graph left, the node reports
+`ExecFenceUnavailable` until a reboot. Without the marker, a never-registered
+graph or pending set (for example one left by a provisioner that crashed
+before writing the record) is reclaimed without the flag, only with IG's
+proof (last issued incarnation 0, no live owner, empty census); otherwise it
+is refused and the node needs a reboot.
+
+A `FenceRetirement` request left behind, for example by an uninstall that
+failed after its pre-delete hook succeeded while the CRD was kept, fails (a)
+for every later install of the same release: their agents keep a retired
+tombstone at `ExecFenceRetired,ExecFenceUnavailable` until a reboot. Once no
+uninstall of that release is in progress any more, delete the stale request
+(`kubectl delete fenceretirements.kubescape.io <namespace>.<release>`; it is
+cluster-scoped) to allow the reclaim at each agent's next start (for
+example `kubectl delete pod` of the agent on the node).
+
+**Startup cost.** Provisioning runs once per node-agent start (at most 3
+runs of the command, see "Retries"), at the beginning of the sandbox policy
+service's start, before the fence open (and its live-incarnation retry) and
+the product engine's start. It normally takes well under a second; a retried
+quick failure adds its 1 s or 2 s pause. Its worst case is 85 s, retries
+included: the reclaim decision's API reads (10 s), the command (70 s; it
+bounds itself to 60 s) and the wait for its output after it was killed
+(5 s); a further run starts only when its whole 75 s still fits in that
+budget. Then come the live-incarnation
+retry (about 63 s) and the engine's start (`FullStartupTimeout`, 120 s), so
+the service's start can take about 268 s. The agent's readiness (`/readyz`,
+which the chart's startupProbe polls for up to 30 × 10 s = 300 s) does not
+wait for all of it: the agent is ready once its eBPF tracers have started,
+and they wait for the service's start for at most the 150 s tracer-delay
+bound, which is not a start deadline (see the live-incarnation item under
+"Health"); past it the service's start goes on after Ready. Provisioning
+therefore does not lengthen the startupProbe's worst case, which stays the
+agent's setup before its container collection is ready, plus at most 150 s,
+plus the tracers' own start. After a reboot
+nothing holds exec until node-agent starts (after the chart's startup
+jitter) and provisions: that pre-Ready window is out of scope here (design
+stage 2/3).
+
 ## Emergency removal of exec enforcement on a node (break-glass)
 
 Use this only when all SandboxPolicy enforcement on one node must be turned
@@ -1398,23 +1655,29 @@ unlink does not imply being allowed to retire (IG README). The kernel-side effec
 are in IG's restart fence README
 ([`gadgets/enforce_exec/restartfence/README.md`](https://github.com/kubescape/inspektor-gadget/blob/main/gadgets/enforce_exec/restartfence/README.md),
 "Emergency removal (break-glass)"). The cross-repository links resolve once
-the respective changes merge. This applies to the designated fence build;
-the default build never attaches the fence. The designated build is the one
-built with Go 1.27 and the tags `fence_designated_agent,fence_retirement_helper`;
-the `fence-designated-build` CI job builds it and runs `pkg/sandboxpolicy`
-tests with those tags.
+the respective changes merge. It applies to a fence attached by an active
+node-agent; a dormant one never attaches it, but still reports a leftover
+graph (`ExecFenceOrphaned`, or `ExecFenceRetired` for a proven retired
+one). The `exec-fence-build` CI job builds the image,
+smoke-runs and tests `fence-provision` at the IG version `go.mod` pins,
+runs the decoder contract test, and vets and tests the build without
+`fence_retirement_helper`; the Go unit tests run with
+`fence_retirement_helper`.
 
-**Known limitation (F3):** after break-glass, or after an uninstall
-retirement, the node runs without exec restart protection until a new fence
-graph is provisioned and enrolled for it. Re-provisioning is not productized
-in F3. Meanwhile node-agent enforces exec policies without the fence, only
-while it runs: they report `Degraded` `ExecFenceUnavailable` (and
-`ExecFenceRetired` on a retired graph), or Ready False `ExecFenceOrphaned`
-while a graph that cannot be adopted is left (see "Re-enabling"). A fence
-provisioned later in the same boot is adopted only at the agent's next
-restart.
+**Known limitation:** after break-glass, or after an uninstall
+retirement, the node runs without exec restart protection until node-local
+provisioning creates a fresh graph and records it for the boot (see
+[Node-local fence provisioning](#node-local-fence-provisioning-active-fence)
+and "Re-enabling"): at the next node-agent start once every `fence-*` entry
+and this boot's record are gone, after a reboot, or, for a retired
+tombstone, at a start whose reclaim conditions hold. Meanwhile node-agent
+enforces exec policies without the fence, only while it runs: they report
+`Degraded` `ExecFenceUnavailable` (and `ExecFenceRetired` on a retired
+graph), or Ready False `ExecFenceOrphaned` while a graph that cannot be
+adopted is left. A fence provisioned later in the same boot is adopted only
+at the agent's next restart.
 
-**Authorized uninstall (designated build).** The chart's pre-delete hook
+**Authorized uninstall (active fence).** The chart's pre-delete hook
 creates a `FenceRetirement` request (R). node-agent checks R (name, release,
 namespace UID, its DaemonSet UID, release revision) and retires its fence
 through IG's owner path. Right before the write, under its manager lock and
@@ -1433,8 +1696,8 @@ None of the following turns enforcement off:
   `kubectl delete daemonset`, `kubectl delete namespace`, and a Helm
   uninstall without the authorized pre-delete hook. The chart ships that
   hook behind `nodeAgent.sandboxPolicy.fenceRetirement.enabled`, which
-  renders only with `fenceBuild: true` (declaring that `nodeAgent.image` is
-  the designated fence build) and a digest-pinned image
+  renders only with `fenceBuild: true` (declaring that `nodeAgent.image`
+  carries the exec restart fence) and a digest-pinned image
   (`nodeAgent.image.tag` of the form `<tag>@sha256:<digest>`). A graceful stop
   arms the exec fence before it withdraws routes. A crash leaves the fence
   armed by its exit hook. Either way, every exec in a Strict pod of the
@@ -1447,13 +1710,15 @@ None of the following turns enforcement off:
   hands it over: in a mixed pod this includes an Audit or Off container.
   This is the intended fail-closed trade-off, and the one exception to
   "Audit never blocks".
-- **Going back from the designated build to the default build.** The
-  default build never opens the fence, so an armed fence stays with no
-  owner: every exec of a Strict child stays denied, and a restarted Audit or
-  Off container of a mixed pod crash-loops, while the default build reports
-  Ready (it does not look at the fence). The way back is an authorized
-  uninstall with the designated build first (or break-glass, below); only
-  then install the default build.
+- **Turning the fence off (dormant).** A dormant node-agent never opens
+  the fence, so an armed fence stays with no owner: every exec of a Strict
+  child stays denied, and a restarted Audit or Off container of a mixed pod
+  crash-loops. Exec policies report Ready False `ExecFenceOrphaned` (not a
+  false Ready), but nothing removes the fence. The way back is an
+  authorized uninstall with the fence active first (or break-glass, below);
+  only then turn it off. The retired graph that uninstall leaves stays
+  pinned until a reboot; a dormant agent proves it retired and reports
+  `ExecFenceRetired` with `Ready` kept, not `ExecFenceOrphaned`.
 - **Starting node-agent with `sandboxPolicy` disabled.** It removes
   `kubescape-sandbox` and its `sbx1_*` state map pins, but never the fence
   under `/sys/fs/bpf/kubescape/`.
@@ -1533,7 +1798,23 @@ node-agent kept off:
    3).
 3. Check that a formerly denied exec in a Strict pod succeeds.
 4. Run `rm -r` on every `fence-*` entry there, even one whose retirement
-   failed. Keep the parent directory.
+   failed. Keep the parent directory. Also remove this boot's node-local
+   record, `/run/kubescape/fence-enrollment-v1/enrollment-<boot_id>.json`
+   (`<boot_id>` from `/proc/sys/kernel/random/boot_id`): without it, the
+   next node-agent start provisions a fresh graph (protection returns once
+   node-agent is back); with it, provisioning refuses (`stale-record`) until
+   a reboot. Keep the `outcome-*`, `reclaimed-*` and `retired-reclaim-*`
+   files there for the audit. If a `retired-reclaim-<boot_id>` file exists
+   (a retired reclaim ran this boot; the marker persists until a reboot),
+   IG refuses every later create or reclaim this boot (`retired`) unless
+   node-agent passes `-reclaim-retired` again: the next start provisions only when the reclaim
+   conditions (a)-(c) hold (not, for example, when the chart renders no
+   `FENCE_RETIREMENT_NAME` for the agent, or while the API server is
+   unreachable; see
+   [Node-local fence provisioning](#node-local-fence-provisioning-active-fence),
+   "Retired-tombstone reclaim"); otherwise the node stays without the fence
+   (`ExecFenceUnavailable`) until a reboot. Do not remove that marker to get
+   around it.
 5. Remove the section sets with `rm -r /sys/fs/bpf/kubescape-sandbox`. Also
    remove any `sbx1_*` pins if present: node-agent creates them in its own
    container's `/sys/fs/bpf`, which is the host bpffs only when that is what
@@ -1571,8 +1852,23 @@ The product exec engine is not pinned. It stops with the agent process.
 
 ### Re-enabling
 
-When node-agent returns, the designated build refuses to adopt each of the
-following, and never creates a fence graph:
+When node-agent returns with the fence active, it first runs node-local
+provisioning (see
+[Node-local fence provisioning](#node-local-fence-provisioning-active-fence)):
+with no `fence-*` entry and no record for this boot it creates and records a
+fresh graph, which the agent then adopts, and protection is back. After a
+retired reclaim earlier in this boot (the
+`/run/kubescape/fence-enrollment-v1/retired-reclaim-<boot_id>` marker, which
+persists until a reboot), every create or reclaim needs `-reclaim-retired`
+again, so it creates one only at a start whose reclaim conditions (a)-(c)
+hold; otherwise it refuses `retired` and the node stays at
+`ExecFenceUnavailable` until a reboot. Removing
+only the pins is not enough: a record of this boot without its graph makes
+the provisioner refuse (`stale-record`), so remove this boot's record too
+(`/run/kubescape/fence-enrollment-v1/enrollment-<boot_id>.json`, step 4 of
+the alternative procedure). The serving agent itself never creates a fence
+graph. When provisioning refuses (its outcome is logged and added to the
+status message), the agent does not adopt each of the following:
 
 - an absent graph (no `fence-*` entry at all, seen both on the host bpffs
   under the host root, `/host/sys/fs/bpf/kubescape`, and in the container's
@@ -1591,8 +1887,9 @@ following, and never creates a fence graph:
   Strict pods. Reboot (or retire and remove it, above) to clear it.
 
 Exec policies are then enforced only while node-agent runs; there is no
-restart protection. This is the known limitation above. Nothing in F3
-restores the restart fence on that node.
+restart protection. This is the known limitation above. A reboot always
+clears it: the graph and the record are gone, and the next start
+provisions.
 
 ## Role-entry authoring
 
