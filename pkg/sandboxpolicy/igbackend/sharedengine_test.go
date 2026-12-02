@@ -1135,3 +1135,32 @@ func TestSharedNodeStartRetriesOnlyTheWitnessRace(t *testing.T) {
 		t.Fatalf("canceled: loads %d err %v", loads, err)
 	}
 }
+
+// IG's root contract adoption refusals carry node-agent's exec reasons;
+// other adoption refusals and other errors are unchanged.
+func TestAdoptionRefusalReason(t *testing.T) {
+	for reason, want := range map[string]string{fullruntime.AdoptionRootRefused: ExecContainerRootMoved, fullruntime.AdoptionUserNamespaceNotHost: ExecUserNamespaceNotHost} {
+		err := adoptionRefusalReason(fmt.Errorf("publish: %w", &fullruntime.ErrSharedAdoptionRefused{Reason: reason, Err: errors.New("finish")}))
+		var refused *sandboxpolicy.BindingRefusedError
+		if !errors.As(err, &refused) || refused.Reason != want || refused.Section != "exec" {
+			t.Fatalf("%s: %v", reason, err)
+		}
+		// An Audit-only plan reports this message as its Ready message: it
+		// says the refusal lasts until the container restarts.
+		if !strings.Contains(refused.Error(), "until the container restarts") {
+			t.Fatalf("%s: message %q", reason, refused.Error())
+		}
+		var adoption *fullruntime.ErrSharedAdoptionRefused
+		if !errors.As(err, &adoption) {
+			t.Fatalf("%s: the IG refusal must stay in the chain: %v", reason, err)
+		}
+	}
+	other := &fullruntime.ErrSharedAdoptionRefused{Reason: fullruntime.AdoptionCloneRefused}
+	var refused *sandboxpolicy.BindingRefusedError
+	if err := adoptionRefusalReason(other); err != other || errors.As(err, &refused) {
+		t.Fatalf("clone refusal changed: %v", err)
+	}
+	if adoptionRefusalReason(nil) != nil {
+		t.Fatal("nil changed")
+	}
+}

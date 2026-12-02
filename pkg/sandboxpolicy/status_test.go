@@ -339,6 +339,54 @@ func TestExecBindingTerminalReasonIsStable(t *testing.T) {
 	}
 }
 
+// IG's root contract adoption refusals (AdoptionUserNamespaceNotHost,
+// AdoptionRootNotNamespaceRoot) reach the controller as the terminal error
+// joined with the exec reason (igbackend's terminalBindingError). An
+// Audit-only plan reports that reason as Ready (over ExecBindingTerminal);
+// a Strict plan reports ProtectionUnconfirmed (the latched route fails
+// closed) and is refenced, with IG's reason in status.error. Both are stable
+// across refreshes.
+func TestExecRootContractRefusalReadyReason(t *testing.T) {
+	for igReason, reason := range map[string]string{"AdoptionUserNamespaceNotHost": "ExecUserNamespaceNotHost", "AdoptionRootNotNamespaceRoot": "ExecContainerRootMoved"} {
+		for _, audit := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/audit=%v", igReason, audit), func(t *testing.T) {
+				ctx := context.Background()
+				c, b, w, _ := setup(t, policy("policy", "ns"))
+				probe := &reconcileFenceProbe{backend: b}
+				c.options.ExecFence = probe
+				bound := binding()
+				read := func(context.Context, func(Binding) bool) ([]Binding, error) { return []Binding{bound}, nil }
+				class := map[bool]string{true: "Audit", false: "Strict"}[audit]
+				ig := fmt.Errorf("publish route slot 0: %s adoption refused (%s) on slot 0 cgroup 19", class, igReason)
+				b.failKeys = map[string]bool{bindingKey(bound): true}
+				b.protectionUnconfirmed = !audit
+				b.failErr = fmt.Errorf("exec section: %w", errors.Join(&ExecBindingTerminalError{Audit: audit, Err: ig},
+					&BindingRefusedError{Section: "exec", Reason: reason, Detail: "IG refused the adoption; the binding is not published again until the container restarts"}))
+				want := map[bool]string{true: reason, false: "ProtectionUnconfirmed"}[audit]
+				for i := range 4 {
+					if err := c.Refresh(ctx, read); err == nil {
+						t.Fatal("a refused adoption is reported")
+					}
+					status := w.reports["policy"].Status
+					ready := status.Conditions[0]
+					if ready.Status != metav1.ConditionFalse || ready.Reason != want {
+						t.Fatalf("reconcile %d: ready %+v, want %s", i, ready, want)
+					}
+					if audit && !strings.Contains(ready.Message, "until the container restarts") {
+						t.Fatalf("reconcile %d: message %q", i, ready.Message)
+					}
+					if !strings.Contains(status.Error, igReason) {
+						t.Fatalf("reconcile %d: status.error %q lacks %s", i, status.Error, igReason)
+					}
+					if refenced := len(probe.refenced); refenced != map[bool]int{true: 0, false: i + 1}[audit] {
+						t.Fatalf("reconcile %d: refenced %v (audit %v)", i, probe.refenced, audit)
+					}
+				}
+			})
+		}
+	}
+}
+
 // An Audit binding whose container holds io_uring rings opened before it
 // binds, and the policy reports it: Degraded, reason IoUringHeld.
 func TestIoUringHeldAuditIsReported(t *testing.T) {
@@ -868,6 +916,27 @@ func TestCapConditions(t *testing.T) {
 	}
 }
 
+// With more reasons than the cap, ExecLoaderAllowed outranks ExecRootMismatch
+// (a loader-allow notice must not be pushed out by the uncertainty detail).
+func TestCapConditionsKeepsExecLoaderAllowedOverRootMismatch(t *testing.T) {
+	var conds []metav1.Condition
+	for _, typ := range []string{"ActiveRevision", "RuntimeHelperExemption", "ExecRootMismatch", "ExecLoaderAllowed", "IdentityNotEnforced", "FileNotEnforced", "NetworkNotEnforced", "RestartSurvival", "AdoptedLastGood", "Degraded", "Ready"} {
+		conds = append(conds, metav1.Condition{Type: typ})
+	}
+	got, cut := capConditions(conds)
+	if !cut || len(got) != api.MaxStatusConditions {
+		t.Fatalf("cap: %v %+v", cut, got)
+	}
+	var loader, mismatch bool
+	for _, c := range got {
+		loader = loader || c.Type == "ExecLoaderAllowed"
+		mismatch = mismatch || c.Type == "ExecRootMismatch"
+	}
+	if !loader || mismatch {
+		t.Fatalf("ExecLoaderAllowed must survive and ExecRootMismatch go first: %+v", got)
+	}
+}
+
 // conditionReasonSyntax is the API server's metav1.Condition reason syntax.
 var conditionReasonSyntax = regexp.MustCompile(`^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`)
 
@@ -1120,6 +1189,56 @@ func TestExecPlanAuditOnly(t *testing.T) {
 	} {
 		if got := ExecPlanAuditOnly(tc.plan); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+type execRootBackend struct {
+	fakeBackend
+	report ExecRootReport
+	ok     bool
+}
+
+func (r *execRootBackend) ExecRootStatus(types.UID) (ExecRootReport, bool) { return r.report, r.ok }
+
+// The exec root anchor is reported in its own condition, never as a fault:
+// Ready and Degraded are unchanged.
+func TestStatusReportsExecRootMismatch(t *testing.T) {
+	c, _, _, _ := setup(t)
+	p := parseTypedPolicy(t, policy("policy", "ns"))
+	r := &execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}}
+	c.backend = r
+	for name, tc := range map[string]struct {
+		report ExecRootReport
+		ok     bool
+		reason string // "": no condition
+	}{
+		"no binding":   {ExecRootReport{}, false, ""},
+		"anchored":     {ExecRootReport{Bindings: 2}, true, ""},
+		"mismatches":   {ExecRootReport{Bindings: 2, RootMismatches: 3}, true, "RootMismatch"},
+		"not anchored": {ExecRootReport{Bindings: 2, Unanchored: 1}, true, "RootNotAnchored"},
+	} {
+		r.report, r.ok = tc.report, tc.ok
+		conds := c.report(p, nil).Status.Conditions
+		if conds[0].Status != metav1.ConditionTrue || conds[0].Reason != "Reconciled" {
+			t.Errorf("%s: Ready %s/%s, want True/Reconciled", name, conds[0].Status, conds[0].Reason)
+		}
+		var got *metav1.Condition
+		for i := range conds {
+			if conds[i].Type == "ExecRootMismatch" {
+				got = &conds[i]
+			}
+			if conds[i].Type == "Degraded" && conds[i].Status == metav1.ConditionTrue {
+				t.Errorf("%s: root report made the policy Degraded", name)
+			}
+		}
+		switch {
+		case tc.reason == "" && got != nil:
+			t.Errorf("%s: unexpected condition %+v", name, *got)
+		case tc.reason != "" && (got == nil || got.Reason != tc.reason || got.Status != metav1.ConditionTrue):
+			t.Errorf("%s: condition %+v, want reason %s", name, got, tc.reason)
+		case tc.reason == "RootMismatch" && !strings.Contains(got.Message, "3 exec pass(es)"):
+			t.Errorf("%s: message %q", name, got.Message)
 		}
 	}
 }
