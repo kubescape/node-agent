@@ -497,7 +497,7 @@ profile), so the same image runs on every admitted kernel:
 
 | Image (in `tracers.tar`) | Profile | amd64 manifest digest |
 |---|---|---|
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | `sha256:006390e91b2a770083320db28e05099f0166ed39c00f385a60b184dee341262f` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | `sha256:a2b974aa14766b1bb49d281e51f058dcc7f287e7de2cf11f545be198835e25fa` |
 
 - The name, the manifest digest and the profile (`SharedProfile`) are IG's
   `fullruntime.SharedProductImagePins()` entry for `g19pkg128`
@@ -663,13 +663,37 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   is status only: enforcement is unchanged. A failed node start is Ready False
   (`SharedNodeStartFailed`, with the error) and is retried after a backoff
   of 1 s doubling up to 1 min, not on every reconcile.
+- An exec or fork of a task without birth lineage (a runtime entry such as
+  `kubectl exec`) is IG's ENTRY class: it is not an engine fault, so it never
+  moves the fail-closed rate (SUB-10297, needs the IG pin that carries the
+  ENTRY fork class) and does not make the policies NotReady through that rate.
+  Strict refuses it; Audit leaves it unevaluated. Other readiness rules still
+  apply: an entrant without accepted birth lineage can still quarantine the
+  owner (see the enforcement scope notes above), and those revisions then stay
+  NotReady/protection-unconfirmed. ENTRY stays visible: the policies report
+  Degraded `RuntimeEntry` for the 60 s window after one (never NotReady), with
+  the count in the message. A managed task that lost its lineage would show
+  there too.
+- An owned exec that no policy program evaluated (ENTRY, or an engine fault
+  before the policy, such as a failed open or reader begin) emits one fault
+  event. IG fills its scope and route generation from the pass's route
+  claim, so it routes like any other event (a stopped binding's buffered
+  fault never reaches a new binding). It exports as a verdict (Strict:
+  enforced deny; Audit: would-deny) with `exec_id` 0 and no task cookie, and
+  reason `runtime_entry` for ENTRY (event error 4: a runtime entry refused by
+  design) or `operational_error` for an engine fault (error 1). It carries
+  the exec file's path as `TargetPath` when IG resolved one; a fault's path
+  is best effort, so an invalid one (relative, unclean, wrong length) is
+  dropped and the verdict is still exported. A decision event with an
+  invalid path is still refused.
 - A binding whose commit receipt was inconsistent (another route generation
   than compiled, a zero or mismatched scope) stays unprotected until a later
   clean commit, and the node reports Degraded `BindingProtocolFault`.
   The same policy revision is not republished, so to recover, change the
   policy (a new revision is published and committed) or restart the agent.
 - Degraded (`NodeEnforcer.Degraded`, never NotReady on its own, D2): a
-  fail-closed Degraded window (`FailClosedDegraded`), verdict event loss
+  fail-closed Degraded window (`FailClosedDegraded`), a refused task without
+  birth lineage in that window (`RuntimeEntry`), verdict event loss
   (`VerdictEventLoss`), the image ledger fault (`ImageLedger`), and a refused
   adoption, a revision report or the overlay layout (`SharedNodeDegraded`).
 - A Ready node never raises Ready: the controller's own Ready condition (True
@@ -1176,6 +1200,18 @@ ContainerProfile import currently requires a completed profile with full
 coverage, an unambiguous selected container and literal paths. Exact argv-length,
 argument-wildcard and environment constraints cannot be represented faithfully by
 the CRD exec vocabulary and are refused rather than broadened.
+
+With several policies on one container, only an enforced rule changes another
+policy's exec default deny (merge contract rules 4 and 5). When no enforced rule
+matches, each policy without a matching rule applies its default deny: an audit
+deny or an audit allow never lifts another policy's default deny, it only reports.
+So an enforced default deny still blocks, and an audit default deny stays a
+would-deny. An enforced allow from any policy still beats another policy's default
+deny. When a default deny decided the outcome (no matching deny rule has its mode),
+the exec verdict has reason `section_default` and names that policy if exactly one
+default decided it; the audit rules stay in its matches. The IG fork evaluator
+applies the same rules since kubescape/inspektor-gadget#57, which the IG pin
+includes.
 
 When an exec section denies by path (a deny rule with paths, or `default: deny`),
 the compiler adds the deny rule `node-agent-loader-deny` (origin `node-agent/loader`,
@@ -2202,8 +2238,8 @@ Why the root contract holds without a specific seccomp profile:
   IG pin that carries it, never before.** The code enforces it:
   `fulllease_linux.go` references `fullruntime.AdoptionRootRefused`, which
   only IG builds with the rule have, so an older IG pin does not compile.
-  `go.mod` pins the kubescape/inspektor-gadget#56 merge commit, and the
-  compiled-in product image digest is that commit's build. Without the rule,
+  `go.mod` pins the kubescape/inspektor-gadget#47 merge commit (after #56), and the
+  compiled-in product image digest is that commit's product pin. Without the rule,
   an init that chroots
   between the last lease check and adoption makes IG record the chrooted
   root, and every Strict path rule is then judged against attacker-chosen

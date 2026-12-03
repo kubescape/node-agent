@@ -41,6 +41,11 @@ type RawFullVerdict struct {
 // (fullruntime.SharedVerdictPassUnknown); real passes are 0..5.
 const sharedVerdictPassUnknown = ^uint32(0)
 
+// sharedVerdictErrorEntry is the error of a fault event whose pass was ENTRY
+// (IG SE_VERDICT_ERROR_ENTRY): a task without birth lineage, such as a
+// runtime exec entry, refused by design. Other faults carry error 1.
+const sharedVerdictErrorEntry = 4
+
 // sharedVerdictFields are the additive shared-engine event fields: all or
 // none must be present. sharedVerdictTaskCookie is optional within them.
 // load_epoch is the agent's nonzero per-load epoch: task_cookie restarts on
@@ -177,10 +182,14 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 	bad := func() (sandboxpolicy.Verdict, error) {
 		return sandboxpolicy.Verdict{}, fmt.Errorf("invalid full verdict identity or decision")
 	}
-	if d == nil || d.generation == 0 || len(d.policies) == 0 || r.Generation != d.generation || r.Cgroup != d.binding.CgroupID || r.Deny > 1 || r.Mode < 1 || r.Mode > 2 || r.Error > 3 {
+	if d == nil || d.generation == 0 || len(d.policies) == 0 || r.Generation != d.generation || r.Cgroup != d.binding.CgroupID || r.Deny > 1 || r.Mode < 1 || r.Mode > 2 || r.Error > sharedVerdictErrorEntry {
 		return bad()
 	}
 	// A shared event without its load epoch cannot be correlated: refuse it.
+	// error 4 (ENTRY) is a shared fault only.
+	if r.Error == sharedVerdictErrorEntry && (!r.Shared || r.Pass != sharedVerdictPassUnknown) {
+		return bad()
+	}
 	if r.Shared && (r.LoadEpoch == 0 || r.ExecClass < 1 || r.ExecClass > 2 || r.Uncertain > 1 || (r.Pass > 5 && r.Pass != sharedVerdictPassUnknown)) {
 		return bad()
 	}
@@ -218,10 +227,16 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 	// A nonpositive path result is unavailable, even if the raw buffer contains
 	// stale or partial bytes. It says nothing about UID-only matching success.
 	if r.PathResult > 0 {
-		if r.PathResult > 256 || int(r.PathResult) != len(r.Path)+1 || !path.IsAbs(r.Path) || path.Clean(r.Path) != r.Path || strings.ContainsRune(r.Path, 0) {
+		valid := r.PathResult <= 256 && int(r.PathResult) == len(r.Path)+1 && path.IsAbs(r.Path) && path.Clean(r.Path) == r.Path && !strings.ContainsRune(r.Path, 0)
+		switch {
+		case valid:
+			out.TargetPath = r.Path
+		case r.Error != 0:
+			// A fault's path is best effort (IG's unevaluated-exec fault
+			// event, SUB-10297): an invalid one is dropped, the verdict kept.
+		default:
 			return bad()
 		}
-		out.TargetPath = r.Path
 	}
 	matchedPolicy := make([]bool, len(d.defaults))
 	for i, m := range d.rules {
@@ -254,6 +269,11 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 			return bad()
 		}
 		out.Reason = "operational_error"
+		if r.Error == sharedVerdictErrorEntry {
+			// A runtime entry (kubectl exec) refused by design, not an
+			// engine fault (SUB-10297).
+			out.Reason = "runtime_entry"
+		}
 		return out, nil // partial matches never imply a semantic decisive rule
 	}
 	if r.Shared && r.Uncertain == 1 {
@@ -286,28 +306,26 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 		}
 	}
 	out.Reason = "matching_rule"
-	allowMatched := false
 	for _, m := range out.Matches {
 		consider(m.Action, m.Mode)
-		allowMatched = allowMatched || m.Action == api.ActionAllow
 	}
-	// Merge contract rule 5 (pkg/ebpf/gadgets/common/merge/CONTRACT.md; IG
-	// enforce_exec evaluator since kubescape/inspektor-gadget#48): when the only
-	// matching rules are audit denies, the default deny of each policy without
-	// a matching rule still applies. A policy's own matching rule replaces its
-	// own default, and any matching allow beats another policy's default deny.
-	// foreignDefaults lists the policies whose enforce default deny raised the
-	// outcome to an enforced denial.
-	var foreignDefaults []int
-	if len(out.Matches) > 0 && !allowMatched && denyMode == api.RuleAudit {
+	// Merge contract rules 4 and 5 (pkg/ebpf/gadgets/common/merge/CONTRACT.md;
+	// IG enforce_exec evaluator since kubescape/inspektor-gadget#48 and
+	// kubescape/inspektor-gadget#57): when no enforced rule matched, the
+	// default deny of each policy without a matching rule still applies.
+	// Audit denies lift no default deny (rule 5). Only an enforced allow lifts
+	// another policy's default deny; an audit allow only reports, so an audit
+	// default deny stays a would-deny (rule 4). A policy's own matching rule
+	// replaces its own default. applied lists the policies whose default deny
+	// still applied.
+	var applied []int
+	if len(out.Matches) > 0 && allowMode == api.RuleAudit && denyMode == api.RuleAudit {
 		for i, p := range d.defaults {
 			if p.Default != 2 || matchedPolicy[i] {
 				continue
 			}
 			consider(api.ActionDeny, fullMode(p.Mode))
-			if fullMode(p.Mode) == api.RuleEnforce {
-				foreignDefaults = append(foreignDefaults, i)
-			}
+			applied = append(applied, i)
 		}
 	}
 	if len(out.Matches) == 0 {
@@ -331,10 +349,26 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 		return bad()
 	}
 	// Attribute only a unique contributor to the global outcome. Defaults apply
-	// when the entire rule union is empty, or per unmatched policy under rule 5.
+	// when the entire rule union is empty, or per unmatched policy under rules 4
+	// and 5.
+	// The applied defaults decide when no matching deny rule has the outcome's
+	// mode: an enforced default under audit rules, or an audit default under
+	// audit allows only. They are then the unique contributors.
+	var foreignDefaults []int
+	if deny {
+		ruleDecides := false
+		for _, m := range out.Matches {
+			ruleDecides = ruleDecides || (m.Action == api.ActionDeny && m.Mode == out.Mode)
+		}
+		for _, i := range applied {
+			if !ruleDecides && fullMode(d.defaults[i].Mode) == out.Mode {
+				foreignDefaults = append(foreignDefaults, i)
+			}
+		}
+	}
 	if len(foreignDefaults) > 0 {
-		// The audit deny rules matched, but the enforced outcome comes from
-		// the default deny of other policies: attribute it to them.
+		// Only audit rules matched, and the outcome comes from the default
+		// deny of other policies: attribute it to them.
 		out.Reason = "section_default"
 		for _, i := range foreignDefaults {
 			out.Origins = append(out.Origins, d.defaultOrigins[i]...)

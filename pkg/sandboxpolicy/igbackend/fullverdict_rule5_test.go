@@ -86,11 +86,6 @@ func TestFullVerdictRule5Cases(t *testing.T) {
 		policy     string
 		rule       string // checked when set
 	}{
-		{"foreign allow beats default", []sandboxpolicy.CompiledPolicy{
-			rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil),
-			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("flag", "deny", "", "/bin/tool")),
-			rule5Policy("uid-c", api.ModeAudit, "", nil, rule5Rule("grant", "allow", "", "/bin/tool")),
-		}, [][2]string{{"uid-b", "flag"}, {"uid-c", "grant"}}, 1, 1, "matching_rule", "uid-b", ""},
 		{"own default replaced", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil, rule5Rule("flag", "deny", "audit", "/bin/tool")),
 			rule5Policy("uid-b", api.ModeAudit, api.ActionDeny, nil),

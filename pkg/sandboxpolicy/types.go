@@ -397,9 +397,11 @@ type Verdict struct {
 	WouldDeny bool
 	// Reason is "matching_rule" or "section_default" (also "operational_error"
 	// for exec). section_default with a non-empty Matches means merge contract
-	// rule 5 applied: the matching rules were audit denies only, and another
-	// policy's enforced default deny decided. Matches then lists those audit
-	// rules, not the cause; Policy and Origins name the default.
+	// rule 4 or 5 applied: no enforced rule matched, and the default deny of
+	// other policies decided the outcome (no matching deny rule has its mode).
+	// Matches then lists those audit rules, not the cause; Origins name the
+	// deciding defaults, and Policy names the default's policy when exactly
+	// one decided.
 	Reason         string
 	ContainerID    string
 	PodUID         types.UID

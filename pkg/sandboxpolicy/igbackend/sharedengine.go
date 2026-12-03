@@ -1235,7 +1235,8 @@ func (e *SharedEngine) bindingFaults() error {
 // gains ours; an existing Unknown one is kept, or, when ours is True, becomes
 // ours with the Unknown reason and message added to the message. A healthy
 // node never turns it into Healthy. Ours reports a fail-closed Degraded
-// window, verdict event loss, the image ledger fault, any other Degraded
+// window, a refused task without birth lineage in that window
+// (RuntimeEntry), verdict event loss, the image ledger fault, any other Degraded
 // condition of a product node (SharedNodeDegraded), a binding's latched
 // protocol fault (BindingProtocolFault) and unavailable witnesses.
 func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedGeneration int64, now metav1.Time) {
@@ -1287,6 +1288,15 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		}
 		if errors.Is(conditions, fullruntime.ErrSharedVerdictEventLoss) {
 			reasons["VerdictEventLoss"] = struct{}{}
+		}
+		// ENTRY (a task without birth lineage, such as a runtime exec entry)
+		// is outside the fail-closed rate, so it never makes a policy
+		// NotReady. It stays visible: Degraded for the 60 s window after one
+		// (SUB-10297). A managed task that lost its lineage would show here
+		// too.
+		if h.FailClosedErr == nil && h.FailClosed.Recent.Entry > 0 {
+			reasons["RuntimeEntry"] = struct{}{}
+			details = append(details, fmt.Sprintf("tasks without birth lineage refused (ENTRY, outside the fail-closed rate): %d in %s", h.FailClosed.Recent.Entry, h.FailClosed.RecentSpan))
 		}
 		if h.Degraded != nil {
 			if errors.Is(h.Degraded, fullruntime.ErrSharedImageLedger) {

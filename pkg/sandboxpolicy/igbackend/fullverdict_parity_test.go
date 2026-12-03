@@ -25,6 +25,10 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 	actions := []api.Action{api.ActionAllow, api.ActionDeny}
 	yes := true
 	checked, foreignDefaults, uncertain, mayDeny := 0, 0, 0, 0
+	// rule4Kept counts foreign defaults kept under an audit allow (rule 4,
+	// kubescape/inspektor-gadget#57); rule4Lifted counts the same case with
+	// the default lifted, which the pinned evaluator must never do.
+	rule4Kept, rule4Lifted := 0, 0
 	for iter := 0; iter < 2000; iter++ {
 		var policies []sandboxpolicy.CompiledPolicy
 		for i, n := 0, 1+rng.Intn(4); i < n; i++ {
@@ -62,21 +66,37 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 				t.Fatal(err)
 			}
 			var bits [4]uint64
-			ruleMatched, enforcedDefault := false, false
+			ruleMatched, defaultDecides, ruleDecides, defaultApplied := false, false, false, false
+			allowMatched, enforcedRule := false, false
+			matchedPolicy := make([]bool, len(d.defaults))
 			for _, m := range dec.Matches {
 				if m.Rule == "" {
-					// An applied default, not a rule bit. Under rule 5 an
-					// enforced foreign default decides the outcome.
-					enforcedDefault = enforcedDefault || (m.Action == fullpolicy.Deny && m.Mode == fullpolicy.Enforce)
+					// An applied default, not a rule bit. Under rules 4 and 5
+					// a foreign default deny with the outcome's mode decides it,
+					// unless a matching deny rule has that mode.
+					defaultApplied = true
+					defaultDecides = defaultDecides || (m.Action == fullpolicy.Deny && m.Mode == dec.Mode)
 					continue
 				}
 				ruleMatched = true
+				ruleDecides = ruleDecides || (m.Action == fullpolicy.Deny && m.Mode == dec.Mode)
+				allowMatched = allowMatched || m.Action == fullpolicy.Allow
+				enforcedRule = enforcedRule || m.Mode == fullpolicy.Enforce
 				for i, r := range d.rules {
 					if string(r.Policy.UID) == m.PolicyID && r.Name == m.Rule {
 						bits[i/64] |= 1 << uint(i%64)
+						matchedPolicy[d.rulePolicy[i]] = true
 					}
 				}
 			}
+			// Rule 4 changes the outcome only here: an allow matched, no
+			// enforced rule matched, and a policy without a matching rule has
+			// a default deny.
+			foreignDefault := false
+			for i, p := range d.defaults {
+				foreignDefault = foreignDefault || (p.Default == 2 && !matchedPolicy[i])
+			}
+			rule4Case := ruleMatched && allowMatched && !enforcedRule && foreignDefault
 			deny, mode := uint32(0), uint32(1)
 			if dec.Action == fullpolicy.Deny {
 				deny = 1
@@ -93,19 +113,32 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 				t.Fatalf("iter %d path %s: verdict %+v, IG deny=%d mode=%d", iter, path, v, deny, mode)
 			}
 			// The reason follows the reference's applied defaults exactly: no rule
-			// matched, or an enforced foreign default applied (rule 5), is
-			// section_default. An audit-only foreign default stays attributed to
-			// the matching rule (documented, telemetry only).
+			// matched, or a foreign default decided the outcome (rules 4 and 5),
+			// is section_default. A foreign default with the same mode as a
+			// matching deny rule stays attributed to that rule.
 			wantReason := "matching_rule"
-			if !ruleMatched || (enforcedDefault && mode == 2) {
+			if !ruleMatched || (dec.Action == fullpolicy.Deny && defaultDecides && !ruleDecides) {
 				wantReason = "section_default"
 			}
 			if v.Reason != wantReason {
 				t.Fatalf("iter %d path %s: reason %q, want %q; plan %+v; matches %+v", iter, path, v.Reason, wantReason, policies, dec.Matches)
 			}
+			if rule4Case {
+				if defaultApplied {
+					rule4Kept++
+				} else {
+					rule4Lifted++
+				}
+			}
 			raw.Mode = 3 - mode
 			if _, err := d.Decode(raw); err == nil {
 				t.Fatalf("iter %d path %s: flipped mode %d accepted", iter, path, raw.Mode)
+			}
+			// The other action is refused too: the decoder accepts exactly one
+			// rule 4 outcome.
+			raw.Mode, raw.Deny = mode, 1-deny
+			if _, err := d.Decode(raw); err == nil {
+				t.Fatalf("iter %d path %s: flipped deny %d accepted", iter, path, raw.Deny)
 			}
 			if v.Reason == "section_default" && len(v.Matches) > 0 {
 				foreignDefaults++
@@ -152,13 +185,18 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 		}
 		uncertain++
 	}
-	// The generator must reach rule 5 (an enforced foreign default under
-	// audit denies) and uncertain passes that may deny.
+	// The generator must reach foreign default attributions (rules 4 and 5)
+	// and uncertain passes that may deny.
 	if checked == 0 || foreignDefaults == 0 {
-		t.Fatalf("checked %d decisions, %d rule 5 attributions: the generator does not cover rule 5", checked, foreignDefaults)
+		t.Fatalf("checked %d decisions, %d foreign default attributions: the generator does not cover rules 4 and 5", checked, foreignDefaults)
 	}
 	if uncertain == 0 || mayDeny == 0 || mayDeny == uncertain {
 		t.Fatalf("%d uncertain decisions, %d may deny: the generator does not cover uncertain_deny", uncertain, mayDeny)
 	}
-	t.Logf("checked %d decisions, %d rule 5 attributions, %d uncertain (%d may deny)", checked, foreignDefaults, uncertain, mayDeny)
+	// The pinned evaluator must reach the rule 4 case and keep the foreign
+	// default there every time.
+	if rule4Kept == 0 || rule4Lifted > 0 {
+		t.Fatalf("%d rule 4 decisions kept the foreign default, %d lifted it: want only kept", rule4Kept, rule4Lifted)
+	}
+	t.Logf("checked %d decisions, %d foreign default attributions, %d uncertain (%d may deny), %d rule 4 decisions", checked, foreignDefaults, uncertain, mayDeny, rule4Kept)
 }
