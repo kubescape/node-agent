@@ -1,6 +1,8 @@
 DOCKERFILE_PATH=./build/Dockerfile
 BINARY_NAME=node-agent
 
+# Release images are built for linux/amd64 and linux/arm64 by
+# .github/workflows/pr-merged.yaml when a PR labeled "release" merges.
 IMAGE?=quay.io/kubescape/$(BINARY_NAME)
 # GADGETS are pulled unmodified from upstream IG. trace_open is intentionally NOT
 # here: it is vendored and built from source (see BUILT_GADGETS) so the fpath
