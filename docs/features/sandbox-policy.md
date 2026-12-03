@@ -235,8 +235,8 @@ barrier loads with the file section, so the file section's check gates it
 too. At start each section runs IG's kernel admission
 (`fullruntime.AdmitKernel`, the same checks as the shared exec engine's gate;
 see [Shared engine: supported kernels](#shared-engine-supported-kernels)):
-amd64 or arm64 (the agent's own architecture), `bpf` in the active LSM list,
-`ftrace_enabled=1`, no livepatch and a readable identity (BTF sha256,
+amd64 or arm64 (the agent's own architecture; on arm64 a release of 6.0 or
+newer), `bpf` in the active LSM list, `ftrace_enabled=1`, no livepatch and a readable identity (BTF sha256,
 release, GNU build-id). The section's own load
 then checks its types and attach targets (CO-RE and the verifier).
 Configuration never changes the check. When it fails, the section's gadget is not loaded, nothing
@@ -426,6 +426,13 @@ product object of that architecture.
 | Any kernel IG's gate admits | shared engine on the compiled-in image | as below (`SharedNodeNotReady`, ...) |
 | A kernel failing bpf LSM, ftrace or livepatch | none | Ready False, `SharedEngineUnavailable` (the check) |
 | A kernel of another architecture, an arm64 kernel older than 6.0 (`min-release`), or one with an unreadable BTF digest, release or build-id | none | Ready False, `KernelNotQualified` (the failed check) |
+
+The arm64 6.0 floor is only IG's first cut (arm64 BPF trampolines, which
+BPF LSM needs, start at 6.0), not the product's real floor: the product also
+needs the `userns_create` LSM hook (6.1) and the kfuncs `bpf_path_d_path`
+and `bpf_get_task_exe_file` (6.12). A 6.0 to 6.11 kernel, on either
+architecture, passes the gate and still fails when the engine loads its
+object.
 
 Nothing falls back to another engine or image. The shared engine runs IG's
 gate again when it is built (at agent start) and right before the node
@@ -1060,7 +1067,11 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   and each binding confirmed).
 - **Unproven:** SELinux enforcing; lockdown modes other than none; other BPF
   users beyond the synthetic coexistence tests; arm64 beyond AWS Graviton on
-  AL2023 6.12 and 6.18 (IG's product-load and fence kernel suites); hook ordering and
+  AL2023 6.12 and 6.18. On those two arm64 kernels IG's product-load and fence
+  kernel suites passed, and so did the section kernel suites
+  (`sandboxpolicy_kernel`: the section canary, the privilege backend and the
+  privilege, network and file verdict export) on the shipped section images;
+  restart survival of the sections on arm64 is not yet proven; hook ordering and
   verdict semantics on any kernel no kernel suite ran on (admitted, but not
   proved). Taints other than livepatch (out-of-tree or unsigned modules) are
   allowed. The default build has no fact counters.

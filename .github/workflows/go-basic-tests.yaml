@@ -106,9 +106,9 @@ jobs:
 
       # Compare the root barrier copy with the fork's gadgets/common at
       # 7f7bccc6 (the merge of kubescape/inspektor-gadget#43). go.mod's replace
-      # now pins a later commit (5c9167b33, the merge of kubescape/inspektor-gadget#47) whose
-      # gadgets/common is identical; move this commit with the pin when that
-      # changes.
+      # now pins a later commit (c5f01340, the merge of
+      # kubescape/inspektor-gadget#64) whose gadgets/common is identical to
+      # 7f7bccc6's; move this commit with the pin when that changes.
       - name: Check out the root barrier fork copy (kubescape/inspektor-gadget main)
         run: |
           dir="$RUNNER_TEMP/ig-root-barrier"
