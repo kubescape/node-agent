@@ -8,8 +8,8 @@ The exec section merges in the IG fork's exec evaluator, not here. That
 evaluator applies rule 5, and for exec a narrower rule 4: only an enforced
 allow beats another policy's default deny; an audit allow only reports, so an
 audit default deny stays a would-deny (since kubescape/inspektor-gadget#57).
-The exec verdict decoder (`pkg/sandboxpolicy/igbackend/fullverdict.go`)
-applies the same rules, so it accepts and attributes the evaluator's result.
+The agent's exec verdict decoder applies the same rules, so it accepts and
+attributes the evaluator's result.
 
 ## Rule
 
