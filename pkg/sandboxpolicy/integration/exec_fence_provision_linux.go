@@ -498,7 +498,15 @@ func execFenceObjectArchCheck(getenv func(string) string, arch string, imageDige
 	if err == nil && image != "" {
 		set = image
 	}
-	logger.L().Warning("exec fence object digest: the chart declares none for this architecture", helpers.String("arch", arch), helpers.String("declared", strings.Join(declaredArches, ",")), helpers.String("image", image))
+	var provisioned string
+	if provision != nil && provision.err == nil {
+		provisioned = provision.outcome.ObjectSHA256
+	}
+	logger.L().Warning("exec fence object digest: the chart declares none for this architecture", helpers.String("arch", arch), helpers.String("declared", strings.Join(declaredArches, ",")), helpers.String("image", image), helpers.String("provisioned", provisioned))
+	if set == image && provisioned != "" && provisioned != image {
+		// The image is skewed too: a chart entry alone cannot fix adoption.
+		return fmt.Sprintf("chart fenceObjectSHA256 has no %s entry (it declares %s); node-agent's fence object %s is not fence-provision's %s: %s, then set fenceObjectSHA256.%s to its digest", arch, strings.Join(declaredArches, ", "), shortDigest(image), shortDigest(provisioned), execFenceSkewedAdvice, arch)
+	}
 	return fmt.Sprintf("chart fenceObjectSHA256 has no %s entry (it declares %s): the chart's upgrade guard does not protect this node's fence object, and a graph from another object cannot be adopted (%s until a reboot); set fenceObjectSHA256.%s to %s", arch, strings.Join(declaredArches, ", "), ExecFenceOrphanedReason, arch, set)
 }
 
@@ -514,6 +522,11 @@ var execFenceObjectDigest = func() (string, error) {
 }
 
 var execFenceDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// execFenceSkewedAdvice is the remedy when the image is skewed (its two
+// binaries embed different fence objects): no chart value helps, the image
+// must be replaced.
+const execFenceSkewedAdvice = "the image's two binaries embed different fence objects, so graphs fence-provision creates cannot be adopted (" + ExecFenceOrphanedReason + " until a reboot); deploy an image whose binaries share one inspektor-gadget version"
 
 // execFenceObjectCheck is the active fence's start-time check of the chart's
 // declared fence object digest (declared, read once, from the chart value
@@ -547,9 +560,7 @@ func execFenceObjectCheck(key, declared string, imageDigest func() (string, erro
 	if provision != nil && provision.err == nil {
 		provisioned = provision.outcome.ObjectSHA256
 	}
-	// The image is skewed when its two binaries embed different objects:
-	// then no chart value helps, the image must be replaced.
-	const skewed = "the image's two binaries embed different fence objects, so graphs fence-provision creates cannot be adopted (" + ExecFenceOrphanedReason + " until a reboot); deploy an image whose binaries share one inspektor-gadget version"
+	skewed := execFenceSkewedAdvice
 	skew := image != "" && provisioned != "" && provisioned != image
 	if !execFenceDigestPattern.MatchString(declared) {
 		logger.L().Warning("exec fence object digest declared by the chart is malformed", helpers.String("declared", declared), helpers.String("image", image), helpers.String("provisioned", provisioned))

@@ -307,6 +307,7 @@ func TestExecFenceObjectArchCheck(t *testing.T) {
 		image   func() (string, error)
 		prov    *execFenceProvision
 		want    []string
+		notWant []string
 		wantNil bool
 	}{
 		{name: "nothing declared", arch: "arm64", env: nil, image: imageDigest(digestImage, nil), wantNil: true},
@@ -315,6 +316,11 @@ func TestExecFenceObjectArchCheck(t *testing.T) {
 		{name: "own entry matches, legacy scalar differs", arch: "amd64", env: map[string]string{"FENCE_OBJECT_SHA256": digestOther, "FENCE_OBJECT_SHA256_AMD64": digestImage}, image: imageDigest(digestImage, nil), wantNil: true},
 		{name: "own entry differs", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestImage, "FENCE_OBJECT_SHA256_ARM64": digestOther}, image: imageDigest(digestImage, nil), want: []string{"does not match", digestImage}},
 		{name: "another architecture's entry is never used", arch: "amd64", env: map[string]string{"FENCE_OBJECT_SHA256_ARM64": digestImage}, image: imageDigest(digestImage, nil), want: []string{"no amd64 entry", "it declares arm64", "fenceObjectSHA256.amd64 to " + digestImage, ExecFenceOrphanedReason}},
+		// Copilot on #1214: with the image skewed, a chart entry alone
+		// cannot fix adoption, so the image's digest is not the advice.
+		{name: "missing entry, image skewed", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestOther}, image: imageDigest(digestImage, nil), prov: provisionedObject(digestOther),
+			want:    []string{"no arm64 entry", "node-agent's fence object " + digestImage[:12] + "... is not fence-provision's " + digestOther[:12] + "...", "embed different fence objects", "then set fenceObjectSHA256.arm64 to its digest"},
+			notWant: []string{"fenceObjectSHA256.arm64 to " + digestImage}},
 		{name: "missing entry, no image digest", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestOther}, image: imageDigest("", errors.New("no fence object for this architecture")), want: []string{"no arm64 entry", "the digest documented for this node-agent release"}},
 		{name: "own entry malformed beside another architecture's", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestImage, "FENCE_OBJECT_SHA256_ARM64": "abc"}, image: imageDigest(digestImage, nil), want: []string{`"abc" is malformed`}},
 		{name: "own entry matches the image, not fence-provision", arch: "amd64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestImage}, image: imageDigest(digestImage, nil), prov: provisionedObject(digestOther), want: []string{"fence-provision"}},
@@ -331,6 +337,11 @@ func TestExecFenceObjectArchCheck(t *testing.T) {
 			for _, w := range tc.want {
 				if !strings.Contains(got, w) {
 					t.Fatalf("message %q lacks %q", got, w)
+				}
+			}
+			for _, w := range tc.notWant {
+				if strings.Contains(got, w) {
+					t.Fatalf("message %q has %q", got, w)
 				}
 			}
 			if len(got) >= api.MaxStatusDiagnosticLength {
