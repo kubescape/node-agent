@@ -488,40 +488,37 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 // rule or default of a section other than http overrides its mode to
 // enforce, as the exec fence classes an Audit policy with an enforce exec
 // rule Strict (fenceCandidate, igbackend.ExecFenceMode).
+//
+// p.spec is the spec after expandIdentity, which removes the identity
+// section: whether it had one and what it requested is in p.identityStatus.
+// An identity section counts even when it expands to nothing (a deny default
+// only).
 func (p desiredPolicy) gateStrict() bool {
 	s := p.spec
 	switch s.Mode {
 	case api.ModeEnforce:
-		httpOnly := s.HTTP != nil && s.Exec == nil && s.File == nil && s.Network == nil && s.Privilege == nil && s.Identity == nil && len(s.Sources) == 0
+		httpOnly := s.HTTP != nil && s.Exec == nil && s.File == nil && s.Network == nil && s.Privilege == nil && s.Identity == nil && !p.identityStatus.Section && len(s.Sources) == 0
 		return !httpOnly
 	case api.ModeAudit:
-		return slices.ContainsFunc([]string{sectionExec, sectionIdentity, SectionPrivilege, SectionNetwork, SectionFile}, func(section string) bool {
+		return p.identityStatus.EnforceOverride || slices.ContainsFunc([]string{sectionExec, SectionPrivilege, SectionNetwork, SectionFile}, func(section string) bool {
 			return enforceOverride(s, section)
 		})
 	}
 	return false
 }
 
-// Section names of enforceOverride that have no SectionPlan.
-const (
-	sectionExec     = "exec"
-	sectionIdentity = "identity"
-)
+// sectionExec is the exec section for enforceOverride; it has no SectionPlan.
+const sectionExec = "exec"
 
 // enforceOverride reports whether a rule or the default of a section of spec
-// overrides the policy mode to enforce. http has no mode overrides.
+// overrides the policy mode to enforce. http is not checked: it never makes
+// a pod gate-Strict (owner decision batch 7 F2). An expanded spec has no
+// identity section (identityReport.EnforceOverride).
 func enforceOverride(spec api.PolicySpec, section string) bool {
 	var modes []api.RuleMode
 	switch section {
 	case sectionExec:
 		if s := spec.Exec; s != nil {
-			modes = append(modes, s.DefaultMode)
-			for _, r := range s.Rules {
-				modes = append(modes, r.Mode)
-			}
-		}
-	case sectionIdentity:
-		if s := spec.Identity; s != nil {
 			modes = append(modes, s.DefaultMode)
 			for _, r := range s.Rules {
 				modes = append(modes, r.Mode)

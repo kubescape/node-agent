@@ -873,3 +873,38 @@ func TestClassifyAuditPolicyWithEnforceOverrideIsStrict(t *testing.T) {
 		t.Fatalf("audit overrides: %+v", got)
 	}
 }
+
+// expandIdentity removes the identity section before classification, so the
+// gate reads what it requested from identityStatus: an identity default with an
+// enforce override makes an Audit policy Strict, and identity next to http is
+// not an http-only policy.
+func TestClassifyIdentityDefaultSurvivesExpansion(t *testing.T) {
+	pod, facts := testPod("ns", "pod")
+	withIdentity := func(name string, mode api.PolicyMode, id api.IdentitySection) *api.SandboxPolicy {
+		p := policy(name, "ns")
+		p.Spec.Exec = nil
+		p.Spec.Mode = mode
+		p.Spec.Identity = &id
+		return p
+	}
+	got := classifyOne(t, syncedController(t, withIdentity("audit-enforce", api.ModeAudit, api.IdentitySection{Default: api.ActionDeny, DefaultMode: api.RuleEnforce})), pod, facts)
+	if got.Class != PodSelected || !got.Strict {
+		t.Errorf("Audit identity default enforce: %+v", got)
+	}
+	httpAndIdentity := withIdentity("http-identity", api.ModeEnforce, api.IdentitySection{Default: api.ActionDeny})
+	httpAndIdentity.Spec.HTTP = httpSection("")
+	got = classifyOne(t, syncedController(t, httpAndIdentity), pod, facts)
+	if got.Class != PodSelected || !got.Strict {
+		t.Errorf("enforce http and identity: %+v", got)
+	}
+	no := false
+	imdsFalse := api.IdentitySection{Default: api.ActionAllow, Rules: []api.IdentityRule{{Rule: api.Rule{Name: "imds", Action: api.ActionDeny, Mode: api.RuleEnforce}, Target: api.IdentityTarget{IMDS: &no}}}}
+	got = classifyOne(t, syncedController(t, withIdentity("audit-rule", api.ModeAudit, imdsFalse)), pod, facts)
+	if got.Class != PodSelected || !got.Strict {
+		t.Errorf("Audit identity rule enforce (imds false): %+v", got)
+	}
+	got = classifyOne(t, syncedController(t, withIdentity("audit", api.ModeAudit, api.IdentitySection{Default: api.ActionDeny})), pod, facts)
+	if got.Class != PodSelected || got.Strict {
+		t.Fatalf("Audit identity default: %+v", got)
+	}
+}
