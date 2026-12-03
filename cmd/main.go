@@ -70,6 +70,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 	sandboxintegration "github.com/kubescape/node-agent/pkg/sandboxpolicy/integration"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/retirement"
 	"github.com/kubescape/node-agent/pkg/sbommanager"
 	sbommanagerv1 "github.com/kubescape/node-agent/pkg/sbommanager/v1"
 	sbomscanner "github.com/kubescape/node-agent/pkg/sbomscanner/v1"
@@ -82,6 +83,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/watcher/seccompprofilewatcher"
 	goruntime "go.opentelemetry.io/contrib/instrumentation/runtime"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 )
 
 const defaultAPIURL = "api.armosec.io"
@@ -106,6 +108,12 @@ func resolveSbomFailureReportReceiverURL(
 
 func main() {
 	ctx := context.Background()
+
+	// The FenceRetirement pre-delete hook runs from the same binary and
+	// image: it needs no node-agent configuration.
+	if len(os.Args) == 2 && os.Args[1] == retirement.HookSubcommand {
+		os.Exit(retirement.HookMain(ctx, os.Getenv, os.Stdout, rest.InClusterConfig))
+	}
 
 	configDir := "/etc/config"
 	if envPath := os.Getenv("CONFIG_DIR"); envPath != "" {
@@ -598,8 +606,13 @@ func main() {
 				FileImageName:          cfg.SandboxPolicyFileImage,
 				RuntimeHelperExemption: cfg.SandboxPolicyHelperExemption, PodName: cfg.PodName,
 				ContainerdSocket: cfg.SandboxPolicyContainerdSocket, ControlRoot: cfg.SandboxPolicyControlRoot, MaxOwners: cfg.SandboxPolicyMaxOwners,
-				Engine:    cfg.SandboxPolicyEngine,
-				Gateway:   sandboxGatewayOptions(cfg.SandboxPolicyGateway, dnsAnswers),
+				Engine:  cfg.SandboxPolicyEngine,
+				Gateway: sandboxGatewayOptions(cfg.SandboxPolicyGateway, dnsAnswers),
+				FileWriteActivity: sandboxpolicy.FileWriteActivityLimits{
+					MaxPathsPerContainer: cfg.SandboxPolicyFileWriteActivity.MaxPathsPerContainerHour,
+					MaxFilesPerDirectory: cfg.SandboxPolicyFileWriteActivity.MaxFilesPerDirectory,
+					MaxContainers:        cfg.SandboxPolicyFileWriteActivity.MaxContainersPerHour,
+				},
 				Sources:   sandboxintegration.NewProfileResolver(storageClient.GetStorageClient()),
 				Receivers: thirdPartyTracers.ThirdPartyEventReceivers,
 				OnError:   func(err error) { logger.L().Ctx(ctx).Error("sandbox policy service diagnostic", helpers.Error(err)) },
@@ -795,7 +808,7 @@ func sandboxGatewayOptions(g config.SandboxPolicyGatewayConfig, answers *sandbox
 	out := sandboxintegration.GatewayOptions{
 		Enabled: g.Enabled, ListenPort: g.ListenPort, HealthPort: g.HealthPort, LookupSocket: g.LookupSocket, TrustNamespace: g.TrustNamespace,
 		ExemptCIDRs: g.ExemptCIDRs, DNSAnswers: answers,
-		Gate:        httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
+		Gate: httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
 	}
 	for _, a := range g.StaticAIAddresses {
 		if addr, err := netip.ParseAddr(a); err == nil { // validated at load

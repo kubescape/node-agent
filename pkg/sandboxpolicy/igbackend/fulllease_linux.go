@@ -11,6 +11,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/runtime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"golang.org/x/sys/unix"
@@ -36,6 +37,16 @@ type ContainerdFullSource struct {
 	closing, closed bool
 }
 
+// requireIGAdoptionRootRule ties the relaxed exec root contract (default
+// capabilities with CAP_SYS_CHROOT, any seccomp profile; see validateImageSpec)
+// to IG's adoption root rule. Without it, an init that chroots between the
+// last lease Check and IG's adoption finish has its chrooted root recorded as
+// the binding's anchor, and every Strict path rule is judged against paths
+// it chose. The symbol exists only in IG builds that refuse such an adoption
+// (AdoptionRootNotNamespaceRoot), so an IG pin without the rule does not
+// compile. Do not remove it unless the contract is tightened again.
+const requireIGAdoptionRootRule = fullruntime.AdoptionRootRefused
+
 func NewContainerdFullSource(socket, hostRoot, procRoot, cgroupRoot string, limits ImageIndexLimits) (*ContainerdFullSource, error) {
 	for _, p := range []string{hostRoot, procRoot, cgroupRoot} {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
@@ -50,7 +61,7 @@ func NewContainerdFullSource(socket, hostRoot, procRoot, cgroupRoot string, limi
 	if err != nil {
 		return nil, err
 	}
-	return &ContainerdFullSource{source: source, closeSource: source.Close, hostRoot: hostRoot, validator: LinuxValidator{ProcRoot: procRoot, CgroupRoot: cgroupRoot}, limits: normalized}, nil
+	return &ContainerdFullSource{source: source, closeSource: source.Close, hostRoot: hostRoot, validator: LinuxValidator{ProcRoot: procRoot, CgroupRoot: cgroupRoot, RequireHostUserNamespace: true}, limits: normalized}, nil
 }
 
 func (s *ContainerdFullSource) Prepare(ctx context.Context, binding sandboxpolicy.Binding) (FullBindingLease, error) {

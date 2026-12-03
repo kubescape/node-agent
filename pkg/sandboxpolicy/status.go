@@ -66,6 +66,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		}
 	}
 	ioUringHeld := 0
+	// mappingsUnjudged: bindings whose exec section runs without the
+	// executable-mapping gate (no image index).
+	mappingsUnjudged := 0
 	for _, installed := range c.active {
 		for _, compiled := range installed.plan.Policies {
 			if compiled.Identity.UID != p.identity.UID {
@@ -73,6 +76,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			}
 			if installed.ioUringHeld {
 				ioUringHeld++
+			}
+			if installed.execMappingsNotEnforceable {
+				mappingsUnjudged++
 			}
 			if installed.protectionUnconfirmed {
 				unconfirmed = true
@@ -207,7 +213,14 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		}
 		var pending *BindingPendingError
 		if errors.As(failure, &pending) {
-			pendingMessage := fmt.Sprintf("%d live container(s) selected by policies on this node are not yet bound", pending.Containers)
+			var parts []string
+			if pending.Containers > 0 {
+				parts = append(parts, fmt.Sprintf("%d live container(s) selected by policies on this node are not yet bound", pending.Containers))
+			}
+			if pending.Kept > 0 {
+				parts = append(parts, fmt.Sprintf("%d live container(s) on this node claimed by no pod keep their existing binding (not newly bound)", pending.Kept))
+			}
+			pendingMessage := strings.Join(parts, "; ")
 			if _, joined := failure.(interface{ Unwrap() []error }); joined {
 				// Another failure also applies: keep its reason, add the count.
 				message += "; " + pendingMessage
@@ -252,6 +265,21 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			reason, message, stale = r, m+"; bindings are unprotected", true
 		}
 		status.Error, status.Truncated = boundedText(stableErrorText(failure), api.MaxStatusErrorLength)
+		// Strict to Audit refused: say, over every binding of the policy,
+		// whether the Strict route still enforces or, owned by no one, the
+		// fence denies every exec. It is added last, after every cause that
+		// replaces the message (pending, cleanup, unavailable, unconfirmed,
+		// witness, a refused section, the kernel runtime check), so both
+		// stay visible. The diagnostic bound cuts from the end: the other
+		// cause is shortened, never the refusal.
+		if owned, unowned, unknown := countKeepsStrict(failure); owned+unowned+unknown > 0 {
+			refusal := keepsStrictMessage(owned, unowned, unknown)
+			head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(refusal)-2))
+			if message = refusal; head != "" {
+				message = head + "; " + refusal
+			}
+			status.Truncated = status.Truncated || cut
+		}
 	} else if r, m := notReady(network, file, p.identityStatus.NotReady); r != "" {
 		// The policy enforces, with degraded defaults (see Degraded).
 		ready, reason, message = metav1.ConditionFalse, r, m
@@ -373,10 +401,28 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		status.Truncated = status.Truncated || truncated
 		status.Conditions = append(status.Conditions, metav1.Condition{Type: "IdentityNotEnforced", Status: metav1.ConditionTrue, Reason: "NotExpressible", Message: summary, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
 	}
+	if rr, ok := c.backend.(ExecRootReporter); ok && p.spec.Mode != api.ModeOff {
+		if rep, ok := rr.ExecRootStatus(p.identity.UID); ok && (rep.RootMismatches > 0 || rep.Unanchored > 0) {
+			reason := "RootMismatch"
+			if rep.RootMismatches == 0 {
+				reason = "RootNotAnchored"
+			}
+			message := fmt.Sprintf("%d of %d exec binding(s) have no recorded root anchor; %d exec pass(es) had UNKNOWN path facts: they ran outside a binding's anchored root (chroot or another mount namespace) or raced a root or cwd change of a task sharing their fs_struct (Strict denies, Audit reports uncertain)", rep.Unanchored, rep.Bindings, rep.RootMismatches)
+			status.Conditions = append(status.Conditions, metav1.Condition{Type: "ExecRootMismatch", Status: metav1.ConditionTrue, Reason: reason, Message: message, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
+		}
+	}
 	if loaderNote != "" && p.spec.Mode != api.ModeOff {
 		summary, truncated := boundedText(loaderNote, api.MaxStatusDiagnosticLength)
 		status.Truncated = status.Truncated || truncated
 		status.Conditions = append(status.Conditions, metav1.Condition{Type: "ExecLoaderAllowed", Status: metav1.ConditionTrue, Reason: "LoaderAllowRule", Message: summary, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
+	}
+	if mappingsUnjudged > 0 && p.spec.Mode != api.ModeOff && p.hasExec() {
+		plural := "s"
+		if mappingsUnjudged == 1 {
+			plural = ""
+		}
+		message := fmt.Sprintf("mappings: NotEnforceable (no image index) on %d binding%s: the exec section was published without the mapping gate, so a file that is not from the image can still run through a mapping (LD_PRELOAD, dlopen, an explicit loader)", mappingsUnjudged, plural)
+		status.Conditions = append(status.Conditions, metav1.Condition{Type: "ExecMappingsNotEnforceable", Status: metav1.ConditionTrue, Reason: "NoImageIndex", Message: message, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
 	}
 	if len(revisions) > 0 {
 		ordered := make([]string, 0, len(revisions))
@@ -834,7 +880,7 @@ func degradedCondition(rep RateReport) *metav1.Condition {
 // than api.MaxStatusConditions (the CRD's limit): enforcement state first,
 // then what is not enforced, then details. Unlisted types go last.
 var conditionPriority = []string{"Ready", "Degraded", "AdoptedLastGood", "RestartSurvival",
-	"NetworkNotEnforced", "FileNotEnforced", "IdentityNotEnforced", "ExecLoaderAllowed", "RuntimeHelperExemption", "ActiveRevision"}
+	"NetworkNotEnforced", "FileNotEnforced", "IdentityNotEnforced", "ExecLoaderAllowed", "ExecMappingsNotEnforceable", "ExecRootMismatch", "RuntimeHelperExemption", "ActiveRevision"}
 
 // capConditions keeps at most api.MaxStatusConditions conditions, by
 // conditionPriority, in their original order; dropped reports a cut.

@@ -2384,8 +2384,8 @@ github.com/kubescape/backend v0.0.39 h1:B1QRfKCSFlzuE+jWOnk/l7EpH71/Q3n14KKq0QSn
 github.com/kubescape/backend v0.0.39/go.mod h1:cMEGP8cXUZgY89YU4GRBGIla9HZW7grZsUtlCwvZgAE=
 github.com/kubescape/go-logger v0.0.35 h1:o4zVrmRjP74ytfM0iNHhmJHnmCHjmyChwgP+aUmu2dw=
 github.com/kubescape/go-logger v0.0.35/go.mod h1:tNhDWN8Yn8Tf6h+eIIjT5s//Aqxx2kAJ/HO18souZ18=
-github.com/kubescape/inspektor-gadget v0.0.0-20261124161341-7f7bccc6c5d5 h1:JD0kskR7rZqPNd6lObxr4dnFMY2Aqe05XII1yC+vBZ4=
-github.com/kubescape/inspektor-gadget v0.0.0-20261124161341-7f7bccc6c5d5/go.mod h1:oFRKHULH2M1UcPYJztDRw1o6RwhiHJqvbb4Tj3GZR8M=
+github.com/kubescape/inspektor-gadget v0.0.0-20261203072749-5c9167b33702 h1:oU3oJUREt6NEr/LQ7cNEN8sMsZ2Obw61NdjFfpyC53o=
+github.com/kubescape/inspektor-gadget v0.0.0-20261203072749-5c9167b33702/go.mod h1:a0+Y4SarfeThsdk2ymO9rpgumP7aV4mAVaFmQkZnuNc=
 github.com/kubescape/k8s-interface v0.0.214 h1:j7KP0/5VvYOoQdBGV2+gRM3qnR8PWLAGF8RM/k/DmJ0=
 github.com/kubescape/k8s-interface v0.0.214/go.mod h1:WNYUG93aZ5kDmuaRKFLtVhp18Yc6EfaHdD1gLYtVTN4=
 github.com/kubescape/storage v0.0.418 h1:86yhNMQAGCbfYZNli3Re6mslXhg7OO0iWVNG965faWE=
@@ -2421,8 +2421,8 @@ github.com/mailru/easyjson v0.0.0-20190312143242-1de009706dbe/go.mod h1:C1wdFJiN
 github.com/mailru/easyjson v0.7.7/go.mod h1:xzfreul335JAWq5oZzymOObrkdz5UnU4kGfJJLY9Nlc=
 github.com/maruel/natural v1.3.0 h1:VsmCsBmEyrR46RomtgHs5hbKADGRVtliHTyCOLFBpsg=
 github.com/maruel/natural v1.3.0/go.mod h1:v+Rfd79xlw1AgVBjbO0BEQmptqb5HvL/k9GRHB7ZKEg=
-github.com/matthyx/ebpf v0.0.0-20261031204108-354976c37b37 h1:j26AsX8DiNwNosOdBtG32sEYYZPc9lHVvXRySv2Khmw=
-github.com/matthyx/ebpf v0.0.0-20261031204108-354976c37b37/go.mod h1:J3kv+BlRWZ0gFOgd3hTV3CRgqR2s7GgX6Vxd0uGsbwY=
+github.com/matthyx/ebpf v0.0.0-20261202160929-072c8ca4121e h1:hkH2SG/iD1b5l1jc0PtRduGRqxrRXiyKC0GF1nefsnE=
+github.com/matthyx/ebpf v0.0.0-20261202160929-072c8ca4121e/go.mod h1:J3kv+BlRWZ0gFOgd3hTV3CRgqR2s7GgX6Vxd0uGsbwY=
 github.com/mattn/go-colorable v0.0.9/go.mod h1:9vuHe8Xs5qXnSaW/c/ABM9alt+Vo+STaOChaDxuIBZU=
 github.com/mattn/go-colorable v0.1.4/go.mod h1:U0ppj6V5qS13XJ6of8GYAs25YV2eR4EVcfRqFIhoBtE=
 github.com/mattn/go-colorable v0.1.6/go.mod h1:u6P/XSegPjTcexA+o6vUJrdnUu04hMope9wVRipJSqc=

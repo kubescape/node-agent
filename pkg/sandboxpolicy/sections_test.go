@@ -172,13 +172,53 @@ func TestSectionBackendExecCapacityReason(t *testing.T) {
 			withSections.Spec.Privilege = tc.privilege
 			p := parseTypedPolicy(t, withSections)
 			compiled := CompiledPolicy{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Exec: api.ExecSection{Default: api.ActionDeny}, Privilege: tc.privilege}
-			failure := c.replace(context.Background(), Binding{ContainerID: "c"}, sectionPlan("r1", compiled))
+			failure := c.replace(context.Background(), Binding{ContainerID: "c"}, sectionPlan("r1", compiled), nil)
 			if failure == nil {
 				t.Fatal("a refused exec binding must fail")
 			}
 			ready := c.report(p, failure).Status.Conditions[0]
 			if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason {
 				t.Fatalf("ready %+v, want reason %s", ready, tc.reason)
+			}
+		})
+	}
+}
+
+// Known limit (review M): a terminal Audit exec binding names
+// ExecBindingTerminal only when nothing else of the policy bound. With
+// another section committed the binding is partial and stays
+// ProtectionUnconfirmed (the safe direction), also on every retry, as for
+// ExecBindingCapacityExhausted.
+func TestSectionBackendExecBindingTerminalReason(t *testing.T) {
+	refused := fmt.Errorf("exec section: %w", &ExecBindingTerminalError{Audit: true, Err: errors.New("Audit adoption refused (AdoptionCloneRefused)")})
+	for _, tc := range []struct {
+		name      string
+		privilege *api.PrivilegeSection
+		reason    string
+	}{
+		{"exec only", nil, ExecBindingTerminal},
+		{"exec and privilege", privilegeSection(api.ActionDeny), "ProtectionUnconfirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, _, _ := setup(t)
+			s, err := NewSectionBackend(refusingBackend{&fakeBackend{plans: map[string]Plan{}}, refused}, &fakeBackend{plans: map[string]Plan{}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.backend = s
+			withSections := policy("policy", "ns")
+			withSections.Spec.Privilege = tc.privilege
+			p := parseTypedPolicy(t, withSections)
+			compiled := CompiledPolicy{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Mode: api.ModeAudit, Exec: api.ExecSection{Default: api.ActionDeny}, Privilege: tc.privilege}
+			for i := range 3 {
+				failure := c.replace(context.Background(), Binding{ContainerID: "c"}, sectionPlan("r1", compiled), nil)
+				if failure == nil {
+					t.Fatal("a refused exec binding must fail")
+				}
+				ready := c.report(p, failure).Status.Conditions[0]
+				if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason {
+					t.Fatalf("replace %d: ready %+v, want reason %s", i, ready, tc.reason)
+				}
 			}
 		})
 	}
@@ -1208,5 +1248,44 @@ func TestSectionBackendWithdrawsAFailedSectionOnExecOnlyAndWithdraw(t *testing.T
 		if network.withdrawals != 1 {
 			t.Fatalf("withdraw=%v: the failed network section must be withdrawn: %d", viaWithdraw, network.withdrawals)
 		}
+	}
+}
+
+// The exec section's "mappings not enforceable" state follows the exec plan
+// that runs: an exec-only Replace reports it, a mixed Replace reports it, and
+// a failed exec move or withdrawal keeps the last-good plan's state while
+// another section moves.
+func TestSectionBackendKeepsExecMappingsState(t *testing.T) {
+	exec := &fakeBackend{plans: map[string]Plan{}, mappingsNotEnforceable: true}
+	privilege := &fakeBackend{plans: map[string]Plan{}}
+	s, _ := NewSectionBackend(exec, privilege, nil)
+	b := Binding{ContainerID: "c"}
+	execPolicy := CompiledPolicy{Revision: "e", Exec: api.ExecSection{Default: api.ActionDeny}}
+	if r, err := s.Replace(context.Background(), b, sectionPlan("r0", execPolicy)); err != nil || !r.ExecMappingsNotEnforceable {
+		t.Fatalf("exec-only: %+v %v", r, err)
+	}
+	privPolicy := CompiledPolicy{Revision: "p", Privilege: privilegeSection(api.ActionAllow)}
+	if r, err := s.Replace(context.Background(), b, sectionPlan("r1", execPolicy, privPolicy)); err != nil || !r.ExecMappingsNotEnforceable {
+		t.Fatalf("mixed: %+v %v", r, err)
+	}
+	// The exec move fails; the privilege section moves. Exec keeps its
+	// last-good plan, which still has no gate.
+	exec.fail = true
+	execPolicy.Revision = "e2"
+	privPolicy = CompiledPolicy{Revision: "p2", Privilege: privilegeSection(api.ActionDeny)}
+	r, err := s.Replace(context.Background(), b, sectionPlan("r2", execPolicy, privPolicy))
+	if err == nil || !r.Committed || !r.ExecMappingsNotEnforceable {
+		t.Fatalf("partial: %+v %v", r, err)
+	}
+	// The exec withdrawal fails; the privilege section withdraws. The
+	// retained exec plan keeps its state for a later partial Replace.
+	if w, err := s.Withdraw(context.Background(), b); err == nil || w.Committed {
+		t.Fatalf("withdraw: %+v %v", w, err)
+	}
+	execPolicy.Revision = "e3"
+	privPolicy = CompiledPolicy{Revision: "p3", Privilege: privilegeSection(api.ActionAllow)}
+	r, err = s.Replace(context.Background(), b, sectionPlan("r3", execPolicy, privPolicy))
+	if err == nil || !r.Committed || !r.ExecMappingsNotEnforceable {
+		t.Fatalf("after a failed exec withdrawal: %+v %v", r, err)
 	}
 }
