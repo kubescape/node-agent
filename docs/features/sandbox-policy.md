@@ -2239,7 +2239,7 @@ Why the root contract holds without a specific seccomp profile:
   `fulllease_linux.go` references `fullruntime.AdoptionRootRefused`, which
   only IG builds with the rule have, so an older IG pin does not compile.
   `go.mod` pins the kubescape/inspektor-gadget#47 merge commit (after #56), and the
-  compiled-in product image digest is that commit's build. Without the rule,
+  compiled-in product image digest is that commit's product pin. Without the rule,
   an init that chroots
   between the last lease check and adoption makes IG record the chrooted
   root, and every Strict path rule is then judged against attacker-chosen

@@ -134,6 +134,12 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 			if _, err := d.Decode(raw); err == nil {
 				t.Fatalf("iter %d path %s: flipped mode %d accepted", iter, path, raw.Mode)
 			}
+			// The other action is refused too: the decoder accepts exactly one
+			// rule 4 outcome.
+			raw.Mode, raw.Deny = mode, 1-deny
+			if _, err := d.Decode(raw); err == nil {
+				t.Fatalf("iter %d path %s: flipped deny %d accepted", iter, path, raw.Deny)
+			}
 			if v.Reason == "section_default" && len(v.Matches) > 0 {
 				foreignDefaults++
 			}
@@ -179,10 +185,10 @@ func TestFullVerdictMatchesIGEvaluator(t *testing.T) {
 		}
 		uncertain++
 	}
-	// The generator must reach rule 5 (an enforced foreign default under
-	// audit denies) and uncertain passes that may deny.
+	// The generator must reach foreign default attributions (rules 4 and 5)
+	// and uncertain passes that may deny.
 	if checked == 0 || foreignDefaults == 0 {
-		t.Fatalf("checked %d decisions, %d rule 5 attributions: the generator does not cover rule 5", checked, foreignDefaults)
+		t.Fatalf("checked %d decisions, %d foreign default attributions: the generator does not cover rules 4 and 5", checked, foreignDefaults)
 	}
 	if uncertain == 0 || mayDeny == 0 || mayDeny == uncertain {
 		t.Fatalf("%d uncertain decisions, %d may deny: the generator does not cover uncertain_deny", uncertain, mayDeny)

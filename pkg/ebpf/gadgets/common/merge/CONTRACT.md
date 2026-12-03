@@ -22,8 +22,8 @@ applies the same rules, so it accepts and attributes the evaluator's result.
    strictest mode of the policies whose default equals the merged default.
 4. An explicit allow beats another policy's default deny. Exception for exec:
    only an enforced allow beats another policy's default deny; an audit allow
-   only reports there. The privilege compiler and `vectors.yaml`
-   still use the general form.
+   only reports there. The privilege, network and file compilers and
+   `vectors.yaml` still use the general form.
 5. An audit deny never weakens another policy's enforce default deny. When a
    key is denied by rules only in audit mode, the enforce default deny of each
    policy without a rule on that key still applies. So an audit deny rule
