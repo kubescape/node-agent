@@ -242,6 +242,37 @@ func TestQueueAndShutdownLossAreExplicit(t *testing.T) {
 	}
 }
 
+// A full mapping queue drops only mapping verdicts: the exec verdicts have
+// their own queue.
+func TestMappingVerdictSplitDropsOnlyMappingVerdicts(t *testing.T) {
+	exec, err := NewVerdictExporter(ExporterOptions{Capacity: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapping, err := NewVerdictExporter(ExporterOptions{Capacity: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	split := MappingVerdictSplit{Exec: exec, Mapping: mapping}
+	m := sampleVerdict()
+	m.MappingHook = "mmap_file"
+	for i := 0; i < 3; i++ {
+		err := split.ReportVerdict(context.Background(), m)
+		if (i == 0) != (err == nil) || i > 0 && !errors.Is(err, ErrVerdictQueueFull) {
+			t.Fatalf("mapping verdict %d: %v", i, err)
+		}
+	}
+	if err := split.ReportVerdict(context.Background(), sampleVerdict()); err != nil {
+		t.Fatalf("exec verdict behind a full mapping queue: %v", err)
+	}
+	if stats := exec.Stats(); stats.Enqueued != 1 || stats.Dropped != 0 {
+		t.Fatalf("exec queue %+v", stats)
+	}
+	if stats := mapping.Stats(); stats.Enqueued != 1 || stats.Dropped != 2 {
+		t.Fatalf("mapping queue %+v", stats)
+	}
+}
+
 func TestMissingBindingDoesNotUseReusedIdentity(t *testing.T) {
 	wrong := binding()
 	wrong.CgroupID++

@@ -188,3 +188,17 @@ func TestServiceExportsSectionTelemetry(t *testing.T) {
 		t.Fatalf("loss reports %v", *reported)
 	}
 }
+
+// Mapping verdicts have their own queue: its loss reaches the loss report on
+// its own line, and its counts the exec exporter's metric.
+func TestServiceExportsMappingTelemetry(t *testing.T) {
+	s, metrics, reported := telemetryService(t)
+	for range 10 { // capacity 8, no Run: 2 dropped
+		_ = s.mappingExporter.ReportVerdict(context.Background(), sandboxpolicy.Verdict{MappingHook: "mmap_file"})
+	}
+	s.exportTelemetry(context.Background(), time.Unix(1000, 0))
+	assertSandboxCounters(t, metrics, map[string]uint64{"exporter/enqueued": 8, "exporter/dropped": 2})
+	if len(*reported) != 1 || !strings.Contains((*reported)[0].Error(), "exporter dropped=0 ") || !strings.Contains((*reported)[0].Error(), "mapping exporter dropped=2 ") {
+		t.Fatalf("loss reports %v", *reported)
+	}
+}

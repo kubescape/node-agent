@@ -1,6 +1,8 @@
 DOCKERFILE_PATH=./build/Dockerfile
 BINARY_NAME=node-agent
 
+# Release images are built for linux/amd64 and linux/arm64 by
+# .github/workflows/pr-merged.yaml when a PR labeled "release" merges.
 IMAGE?=quay.io/kubescape/$(BINARY_NAME)
 # GADGETS are pulled unmodified from upstream IG. trace_open is intentionally NOT
 # here: it is vendored and built from source (see BUILT_GADGETS) so the fpath
@@ -45,8 +47,22 @@ endif
 # (TAG, IMAGE, ...), which IG's Makefile would otherwise pick up.
 IG_PRODUCT_MAKE=env -u MAKEFLAGS -u MAKEOVERRIDES -u MFLAGS $(foreach o,$(MAKEOVERRIDES),-u $(firstword $(subst =, ,$(o)))) GOWORK=off GOFLAGS= $(MAKE)
 
+# Rebuild the committed eBPF objects of pkg/sandboxpolicy/httpgateway (the
+# gateway redirect is loaded with cilium/ebpf, not as a gadget image). Needs
+# docker; run it after changing a .bpf.c file there and commit the result.
+HTTPGATEWAY_BPF_IMAGE?=golang:1.27.4-trixie
+.PHONY: httpgateway-bpf
+httpgateway-bpf:
+	docker run --rm -v $(CURDIR):/src -w /src/pkg/sandboxpolicy/httpgateway -e GOFLAGS=-buildvcs=false $(HTTPGATEWAY_BPF_IMAGE) sh -c \
+		'apt-get update -qq && apt-get install -y -qq --no-install-recommends clang llvm libbpf-dev linux-libc-dev >/dev/null && BPF_ASM_INCLUDE=/usr/include/$$(uname -m)-linux-gnu go generate ./...'
+
+# The architecture of `make binary` and of the local docker builds (the
+# release workflows build linux/amd64 and linux/arm64 with buildx).
+BINARY_GOARCH ?= amd64
+DOCKER_PLATFORM ?= linux/$(BINARY_GOARCH)
+
 binary:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o $(BINARY_NAME) ./cmd
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(BINARY_GOARCH) go build -tags fence_retirement_helper -o $(BINARY_NAME) ./cmd
 
 .PHONY: check-legacy-packages
 check-legacy-packages:
@@ -59,11 +75,11 @@ check-ig-pin:
 	./scripts/check-inspektor-gadget-pin.sh go.mod
 
 docker-build-only: check-product-images
-	docker buildx build --platform linux/amd64 -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
+	docker buildx build --platform $(DOCKER_PLATFORM) -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
 
 docker-build: gadgets
 	$(MAKE) check-product-images
-	docker buildx build --platform linux/amd64 -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
+	docker buildx build --platform $(DOCKER_PLATFORM) -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
 
 docker-push: docker-build
 	docker push $(IMAGE):$(TAG)
@@ -92,9 +108,10 @@ product-images: $(PRODUCT_IMAGES_TAR)
 ig-product-commit:
 	@echo $(IG_PRODUCT_COMMIT)
 
-# Check the product images in tracers.tar with the agent's own start check
-# against the compiled-in table (each must resolve to its pinned amd64
-# manifest). docker-build and the release workflow run it.
+# Check the exec, privilege, network and file images with the agent's start check
+# against the compiled-in table (each must resolve to its pinned manifest for
+# every architecture, amd64 and arm64). docker-build and the release workflow
+# run it.
 .PHONY: check-product-images
 check-product-images:
 	GOWORK=off GOFLAGS= CGO_ENABLED=0 go run ./cmd/check-product-images tracers.tar

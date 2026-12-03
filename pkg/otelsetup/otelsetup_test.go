@@ -12,7 +12,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/log/logtest"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -174,9 +173,9 @@ func TestZapWarning_AttachesSpanContext(t *testing.T) {
 	// BEFORE constructing the zap logger — otelzap captures the provider
 	// at construction time.
 	logRec := logtest.NewRecorder()
-	prevLogProvider := global.GetLoggerProvider()
-	global.SetLoggerProvider(logRec)
-	defer global.SetLoggerProvider(prevLogProvider)
+	prevLogProvider := otel.GetLoggerProvider()
+	otel.SetLoggerProvider(logRec)
+	defer otel.SetLoggerProvider(prevLogProvider)
 
 	// 3. Switch go-logger to zap so logger.L() routes warnings through
 	// otelzap → the global LoggerProvider we just installed.
@@ -233,9 +232,9 @@ func TestEmitAlertLogRecord_PreservesContents(t *testing.T) {
 	for _, signature := range []string{"", "test-signature"} {
 		t.Run("signature="+signature, func(t *testing.T) {
 			recorder := logtest.NewRecorder()
-			previous := global.GetLoggerProvider()
-			global.SetLoggerProvider(recorder)
-			t.Cleanup(func() { global.SetLoggerProvider(previous) })
+			previous := otel.GetLoggerProvider()
+			otel.SetLoggerProvider(recorder)
+			t.Cleanup(func() { otel.SetLoggerProvider(previous) })
 			spanContext := trace.NewSpanContext(trace.SpanContextConfig{
 				TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2}, TraceFlags: trace.FlagsSampled,
 			})
