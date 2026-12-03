@@ -557,8 +557,8 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 	struct config *c;
 	struct conn *v;
 	__u32 zero = 0;
-	__u32 peer[4] = { 0, 0, V4_MAPPED, 0 }, dst[4];
-	__u32 family, d4, q0, q1, q2, q3;
+	__u32 peer[4] = { 0, 0, V4_MAPPED, 0 }, local[4] = { 0, 0, V4_MAPPED, 0 }, dst[4];
+	__u32 family, d4, q0, q1, q2, q3, s4, l0, l1, l2, l3;
 	__u16 peer_port, local_port;
 
 	if (optname != SO_ORIGINAL_DST || (level != SOL_IP && level != SOL_IPV6)) {
@@ -583,19 +583,33 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 	q2 = sk->dst_ip6[2];
 	q3 = sk->dst_ip6[3];
 	asm volatile("" : "+r"(d4), "+r"(q0), "+r"(q1), "+r"(q2), "+r"(q3));
+	s4 = sk->src_ip4;
+	l0 = sk->src_ip6[0];
+	l1 = sk->src_ip6[1];
+	l2 = sk->src_ip6[2];
+	l3 = sk->src_ip6[3];
+	asm volatile("" : "+r"(s4), "+r"(l0), "+r"(l1), "+r"(l2), "+r"(l3));
 	if (local_port != bpf_ntohs(c->gateway_port))
 		return orig_dst_refused(ctx);
 	if (family == AF_INET) {
 		peer[3] = d4;
+		local[3] = s4;
 	} else if (family == AF_INET6) {
 		// A dual-stack listener sees an IPv4 peer in its mapped form.
 		peer[0] = q0;
 		peer[1] = q1;
 		peer[2] = q2;
 		peer[3] = q3;
+		local[0] = l0;
+		local[1] = l1;
+		local[2] = l2;
+		local[3] = l3;
 	} else {
 		return orig_dst_refused(ctx);
 	}
+	// Only a connection accepted on the gateway's own address is answered.
+	if (!is_gateway(c, local, c->gateway_port))
+		return orig_dst_refused(ctx);
 	__builtin_memcpy(k.addr, peer, sizeof(k.addr));
 	k.port = bpf_ntohs(peer_port);
 	v = bpf_map_lookup_elem(&conns, &k);

@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -104,9 +106,11 @@ func (r *Redirect) ReplaceProxyLimit(spec ProxySpec) error {
 	kept := func(v uint8) bool {
 		return (DenyKind(v) == DenyPods && spec.KeepPods) || (DenyKind(v) == DenyServices && spec.KeepServices)
 	}
+	// A failed deny write may reclaim room from stale entries of fixed, node and configured ranges.
+	stale := func(v uint8) bool { return DenyKind(v) == DenyOther }
 	err := errors.Join(
-		replaceKeys(r.coll.Maps["proxy_deny"], deny, kept, true),
-		replaceKeys(r.coll.Maps["proxy_allow"], allow, func(uint8) bool { return false }, false),
+		replaceKeys(r.coll.Maps["proxy_deny"], deny, kept, true, stale),
+		replaceKeys(r.coll.Maps["proxy_allow"], allow, func(uint8) bool { return false }, false, nil),
 	)
 	r.limitFailed.Store(err != nil)
 	return err
@@ -115,8 +119,11 @@ func (r *Redirect) ReplaceProxyLimit(spec ProxySpec) error {
 // LimitFailed reports whether the last ReplaceProxyLimit left the limit not as asked.
 func (r *Redirect) LimitFailed() bool { return r.limitFailed.Load() }
 
-// replaceKeys writes want and removes every other entry kept refuses; holdOnFailure keeps them all after a failed write.
-func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, kept func(uint8) bool, holdOnFailure bool) error {
+// replaceKeys writes want and removes every other entry kept refuses;
+// holdOnFailure keeps them all after a failed write, except that the stale
+// entries reclaim accepts are removed first and the failed writes retried once
+// (a full map then recovers to a set that fits).
+func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, kept func(uint8) bool, holdOnFailure bool, reclaim func(uint8) bool) error {
 	var errs []error
 	have := map[K]uint8{}
 	var k K
@@ -128,13 +135,31 @@ func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, kept func(uint8) b
 	if err := it.Err(); err != nil {
 		return fmt.Errorf("httpgateway: read %s: %w", m.String(), err)
 	}
+	failed := map[K]uint8{}
 	for k, v := range want {
 		// Unchanged entries are not rewritten: a full LPM trie refuses even an update in place.
 		if old, ok := have[k]; ok && old == v {
 			continue
 		}
 		if err := m.Put(k, v); err != nil {
+			failed[k] = v
 			errs = append(errs, fmt.Errorf("httpgateway: write %s: %w", m.String(), err))
+		}
+	}
+	if holdOnFailure && len(failed) > 0 && reclaim != nil {
+		for k, v := range have {
+			if _, ok := want[k]; ok || kept(v) || !reclaim(v) {
+				continue
+			}
+			if err := m.Delete(k); err == nil || errors.Is(err, ebpf.ErrKeyNotExist) {
+				delete(have, k)
+			}
+		}
+		errs = nil
+		for k, v := range failed {
+			if err := m.Put(k, v); err != nil {
+				errs = append(errs, fmt.Errorf("httpgateway: write %s: %w", m.String(), err))
+			}
 		}
 	}
 	if holdOnFailure && len(errs) > 0 {
@@ -153,13 +178,23 @@ func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, kept func(uint8) b
 
 // ReplaceProxyCgroups attaches to each path (below the cgroup root) and detaches the rest, unless a path failed.
 func (r *Redirect) ReplaceProxyCgroups(paths []string) error {
+	return r.ReplaceProxyCgroupsTerminating(paths, nil)
+}
+
+// ReplaceProxyCgroupsTerminating is ReplaceProxyCgroups with the cgroups of
+// terminating gateway pods too: one that is already gone is skipped, so it
+// does not hold back the release of stale links.
+func (r *Redirect) ReplaceProxyCgroupsTerminating(paths, terminating []string) error {
 	r.proxyMu.Lock()
 	defer r.proxyMu.Unlock()
 	var errs []error
 	want := map[uint64]bool{}
-	for _, p := range paths {
+	for i, p := range append(slices.Clone(paths), terminating...) {
 		id, err := r.attachProxy(p)
 		if err != nil {
+			if i >= len(paths) && errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			errs = append(errs, err)
 			continue
 		}
@@ -242,16 +277,11 @@ func (r *Redirect) attachProxy(rel string) (uint64, error) {
 	if len(r.proxyLinks[id]) == len(proxyAttachments) {
 		return id, nil
 	}
-	// A partial set from a failed attempt is replaced as a whole.
-	for _, l := range r.proxyLinks[id] {
-		_ = l.Unpin()
-		_ = l.Close()
-	}
-	delete(r.proxyLinks, id)
+	// A partial set from a failed attempt is replaced as a whole, the new set
+	// attached before the old one goes, so the pod is never unlimited.
 	var links []link.Link
 	undo := func() {
 		for _, l := range links {
-			_ = l.Unpin()
 			_ = l.Close()
 		}
 	}
@@ -267,13 +297,21 @@ func (r *Redirect) attachProxy(rel string) (uint64, error) {
 			return 0, fmt.Errorf("httpgateway: attach %s to %s: %w", a.program, rel, err)
 		}
 		links = append(links, l)
-		if err := l.Pin(proxyLinkPin(r.pinDir, id, a.program)); err != nil {
-			undo()
-			return 0, fmt.Errorf("httpgateway: pin link of %s on %s: %w", a.program, rel, err)
+	}
+	for _, l := range r.proxyLinks[id] {
+		_ = l.Unpin()
+		_ = l.Close()
+	}
+	delete(r.proxyLinks, id)
+	var errs []error
+	for i, a := range proxyAttachments {
+		if err := links[i].Pin(proxyLinkPin(r.pinDir, id, a.program)); err != nil {
+			// Still attached through this process's handle; the next refresh pins it again.
+			errs = append(errs, fmt.Errorf("httpgateway: pin link of %s on %s: %w", a.program, rel, err))
 		}
 	}
 	r.proxyLinks[id] = links
-	return id, nil
+	return id, errors.Join(errs...)
 }
 
 // ProxyStats are the gateway pod programs' counters since the maps were created.
@@ -335,7 +373,7 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 	if err := m.redirect.ReplaceProxyLimit(spec); err != nil {
 		return err // a limit not fully written is not attached to new cgroups
 	}
-	if err := m.redirect.ReplaceProxyCgroups(spec.Cgroups); err != nil {
+	if err := m.redirect.ReplaceProxyCgroupsTerminating(spec.Cgroups, spec.Terminating); err != nil {
 		return err
 	}
 	if len(spec.NotReady) > 0 {

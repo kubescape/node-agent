@@ -1000,7 +1000,8 @@ func TestProxyFailedLimitWrite(t *testing.T) {
 	if !refused(node) || refused(dns) {
 		t.Fatal("limit not in place")
 	}
-	// More entries than either map holds: some writes fail.
+	// More entries than either map holds: some writes fail even after the
+	// stale entries made room.
 	var many []netip.Prefix
 	var manyAllow []ProxyAllow
 	for i := range 65536 + 100 {
@@ -1011,13 +1012,13 @@ func TestProxyFailedLimitWrite(t *testing.T) {
 		}
 	}
 	fixed, _ := ProxyDenySet(nil, nil, nil, nil)
-	spec := ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: append(fixed, many...), Allow: manyAllow}
+	spec := ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: append(slices.Clone(fixed), many...), Allow: manyAllow}
 	m := &Manager{redirect: p.redirect, opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) { return spec, nil }}}
 	if err := m.refreshProxy(context.Background()); err == nil {
 		t.Fatal("overfilled maps gave no error")
 	}
-	if !refused(node) {
-		t.Error("a failed deny write removed the old node entry")
+	if !refused(netip.AddrPortFrom(linkLocalHost, 443)) {
+		t.Error("a fixed range was lost after a failed write")
 	}
 	if !refused(dns) {
 		t.Error("a failed allow write kept the stale allow entry")
@@ -1025,11 +1026,149 @@ func TestProxyFailedLimitWrite(t *testing.T) {
 	if m.proxyReady(context.Background()) {
 		t.Error("ready after a failed limit write")
 	}
-	spec = ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: fixed}
+	// The deny map is full of entries the next spec no longer wants. A spec
+	// that fits, with a key not installed yet, still gets written: the stale
+	// entries make room first.
+	fresh := netip.MustParsePrefix("192.0.2.77/32") // never installed before
+	spec = ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: append(slices.Clone(fixed), fresh)}
 	if err := m.refreshProxy(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	var one uint8
+	if err := p.redirect.coll.Maps["proxy_deny"].Lookup(encodeExemptKey(fresh), &one); err != nil {
+		t.Errorf("the new entry was not written into the full map: %v", err)
+	}
+	if refused(node) {
+		t.Error("a stale node entry is still denied")
+	}
 	if !m.proxyReady(context.Background()) {
 		t.Error("still not ready after a good limit write")
+	}
+	n := 0
+	var k [ProxyDenyKeySize]byte
+	var v uint8
+	for it := p.redirect.coll.Maps["proxy_deny"].Iterate(); it.Next(&k, &v); {
+		n++
+	}
+	if n != len(spec.Deny) {
+		t.Errorf("%d deny entries, want the %d of the spec", n, len(spec.Deny))
+	}
+}
+
+// TestProxyLimitFailedUntilWritten: a fresh Load counts the limit as failed
+// until this process has written it, also when the maps are adopted.
+func TestProxyLimitFailedUntilWritten(t *testing.T) {
+	p := newProxyEnv(t)
+	if !p.redirect.LimitFailed() {
+		t.Error("limit counted as written before any write")
+	}
+	p.limit()
+	if p.redirect.LimitFailed() {
+		t.Fatal("limit counted as failed after a good write")
+	}
+	p.redirect.Close()
+	p.redirect = nil
+	p.load()
+	if !p.redirect.LimitFailed() {
+		t.Error("an adopted, possibly partial, limit counted as written")
+	}
+}
+
+// TestProxyPartialSetNeverUnlimited: a partial set of links is replaced by a
+// full one attached first; when that attach fails, the partial set stays.
+func TestProxyPartialSetNeverUnlimited(t *testing.T) {
+	p := newProxyEnv(t)
+	p.limit()
+	meta := netip.AddrPortFrom(linkLocalHost, 443)
+	refused := func() bool { return strings.Contains(p.role(p.proxy, "dial,-,"+meta.String()), eperm) }
+	// Make the set partial: keep getsockopt, connect4 and connect6.
+	p.redirect.proxyMu.Lock()
+	links := p.redirect.proxyLinks[p.proxyID]
+	for _, l := range links[3:] {
+		_ = l.Unpin()
+		_ = l.Close()
+	}
+	p.redirect.proxyLinks[p.proxyID] = links[:3]
+	p.redirect.proxyMu.Unlock()
+	if !refused() {
+		t.Fatal("connect4 not limited with the partial set")
+	}
+	// The next attach fails on the last program: the partial set must stay.
+	last := proxyAttachments[len(proxyAttachments)-1].program
+	prog := p.redirect.coll.Programs[last]
+	delete(p.redirect.coll.Programs, last)
+	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err == nil {
+		t.Error("an attach with a missing program succeeded")
+	}
+	if !refused() {
+		t.Error("the pod went unlimited after a failed re-attach")
+	}
+	if got := len(p.redirect.proxyLinks[p.proxyID]); got != 3 {
+		t.Errorf("%d links after the failed re-attach, want the 3 of the partial set", got)
+	}
+	p.redirect.coll.Programs[last] = prog
+	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {
+		t.Fatal(err)
+	}
+	if !refused() || !p.redirect.ProxyAttached([]string{rel(p.proxy)}) {
+		t.Error("the full set is not in place")
+	}
+	if pins, _ := filepath.Glob(filepath.Join(p.pinDir, proxyPinPrefix+"*")); len(pins) != len(proxyAttachments) {
+		t.Errorf("pins %v, want one per program", pins)
+	}
+}
+
+// TestProxyTerminatingGoneSkipped: a terminating gateway pod whose cgroup is
+// gone does not hold back the release of another pod's stale links.
+func TestProxyTerminatingGoneSkipped(t *testing.T) {
+	p := newProxyEnv(t)
+	p.limit()
+	old, _ := p.mkcgroup("proxy-old")
+	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy), rel(old)}); err != nil {
+		t.Fatal(err)
+	}
+	gone := rel(p.cgroup) + "/proxy-gone"
+	if err := p.redirect.ReplaceProxyCgroupsTerminating([]string{rel(p.proxy)}, []string{gone}); err != nil {
+		t.Fatalf("a gone terminating cgroup blocked the refresh: %v", err)
+	}
+	if got := p.redirect.ProxyCgroups(); len(got) != 1 || got[0] != p.proxyID {
+		t.Errorf("cgroups %v, want only the running pod's", got)
+	}
+	// A terminating pod whose cgroup still exists keeps its limit.
+	if err := p.redirect.ReplaceProxyCgroupsTerminating([]string{rel(p.proxy)}, []string{rel(old)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.redirect.ProxyCgroups(); len(got) != 2 {
+		t.Errorf("cgroups %v, want the terminating pod still limited", got)
+	}
+	// A running pod whose cgroup is gone is an error, and releases nothing.
+	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy), gone}); err == nil {
+		t.Error("a gone running cgroup was accepted")
+	}
+	if got := p.redirect.ProxyCgroups(); len(got) != 2 {
+		t.Errorf("cgroups %v released after a failed refresh", got)
+	}
+}
+
+// TestProxyOrigDstOnlyOnTheGatewayAddress: a connection accepted on the
+// gateway port but on another local address gets no answer, even with an entry.
+func TestProxyOrigDstOnlyOnTheGatewayAddress(t *testing.T) {
+	p := newProxyEnv(t)
+	gw := netip.MustParseAddrPort("127.0.0.3:18455")
+	if err := p.redirect.SetGateway(gw, netip.Addr{}); err != nil {
+		t.Fatal(err)
+	}
+	p.limit()
+	p.startPassthrough("0.0.0.0:18455")
+	pub := netip.AddrPortFrom(publicHost, 443)
+	src := netip.MustParseAddrPort("127.0.0.1:40011")
+	p.putConn(src, pub)
+	if got := p.role(p.sibling, "dial,"+src.String()+","+gw.String()); got != "reached "+pub.String() {
+		t.Errorf("on the gateway address: %q", got)
+	}
+	other := netip.MustParseAddrPort("127.0.0.1:40012")
+	p.putConn(other, pub)
+	if got := p.role(p.sibling, "dial,"+other.String()+",127.0.0.1:18455"); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
+		t.Errorf("on another local address: %q, want SO_ORIGINAL_DST refused", got)
 	}
 }

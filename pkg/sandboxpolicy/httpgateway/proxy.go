@@ -21,6 +21,7 @@ const (
 var FixedProxyDeny = []string{
 	"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "::/128", "::1/128", "fe80::/10",
 	"fd00:ec2::/32",      // AWS IPv6 metadata, credentials and time
+	"fd20:ce::254/128",   // GCP IPv6 metadata
 	"100.100.100.200/32", // Alibaba Cloud metadata
 	"168.63.129.16/32",   // Azure WireServer (also Azure's DNS, so one port of it may be allowed)
 	"192.0.0.192/32",     // Oracle Cloud legacy metadata
@@ -28,7 +29,7 @@ var FixedProxyDeny = []string{
 
 // metadataDeny cannot be allowed even one port at a time.
 var metadataDeny = []netip.Prefix{
-	netip.MustParsePrefix("169.254.169.254/32"), netip.MustParsePrefix("fd00:ec2::/32"),
+	netip.MustParsePrefix("169.254.169.254/32"), netip.MustParsePrefix("fd00:ec2::/32"), netip.MustParsePrefix("fd20:ce::254/128"),
 	netip.MustParsePrefix("100.100.100.200/32"), netip.MustParsePrefix("192.0.0.192/32"),
 }
 
@@ -68,6 +69,8 @@ func (a ProxyAllow) String() string {
 // ProxySpec is the gateway pods' cgroups (relative to the cgroup root) and their outbound limit.
 type ProxySpec struct {
 	Cgroups []string
+	// Terminating are the cgroups of gateway pods being deleted: limited while they exist, skipped once gone.
+	Terminating []string
 	// Deny holds the fixed ranges, node addresses and configured ranges; the cluster ranges are apart.
 	Deny                     []netip.Prefix
 	PodRanges, ServiceRanges []netip.Prefix
@@ -79,6 +82,7 @@ type ProxySpec struct {
 }
 
 // ParseProxyAllow parses "ip:port", "[ipv6]:port", a CIDR or an IP, refusing ranges over the fixed deny set.
+// A zoned address is refused in every form: the limit matches addresses, not interfaces.
 func ParseProxyAllow(s string) (ProxyAllow, error) {
 	a, err := parseProxyAllow(s)
 	if err != nil {
@@ -101,11 +105,14 @@ func ParseProxyAllow(s string) (ProxyAllow, error) {
 
 func parseProxyAllow(s string) (ProxyAllow, error) {
 	s = strings.TrimSpace(s)
+	if strings.Contains(s, "%") {
+		return ProxyAllow{}, fmt.Errorf("%q: a zoned address is not supported", s)
+	}
 	if ap, err := netip.ParseAddrPort(s); err == nil {
 		if ap.Port() == 0 {
 			return ProxyAllow{}, fmt.Errorf("%q: port 0", s)
 		}
-		a := ap.Addr().Unmap().WithZone("")
+		a := ap.Addr().Unmap()
 		return ProxyAllow{Prefix: netip.PrefixFrom(a, a.BitLen()), Port: ap.Port()}, nil
 	}
 	if p, err := netip.ParsePrefix(s); err == nil {
@@ -114,7 +121,7 @@ func parseProxyAllow(s string) (ProxyAllow, error) {
 		}
 		return ProxyAllow{Prefix: p.Masked()}, nil
 	}
-	if a, err := netip.ParseAddr(s); err == nil && a.Zone() == "" {
+	if a, err := netip.ParseAddr(s); err == nil {
 		a = a.Unmap()
 		return ProxyAllow{Prefix: netip.PrefixFrom(a, a.BitLen())}, nil
 	}

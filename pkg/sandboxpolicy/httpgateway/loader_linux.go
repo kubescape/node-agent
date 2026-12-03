@@ -116,6 +116,8 @@ func Load(opts Options) (*Redirect, error) {
 		return nil, fmt.Errorf("httpgateway: load collection: %w", err)
 	}
 	r := &Redirect{coll: coll, proxyLinks: map[uint64][]link.Link{}, pinDir: opts.PinDir, cgroupRoot: opts.CgroupRoot}
+	// Not ready until this process has written the limit once: a pinned map may hold a partial write.
+	r.limitFailed.Store(true)
 	if err := r.SetGateway(opts.Gateway, opts.Gateway6); err != nil {
 		r.Close()
 		return nil, err
