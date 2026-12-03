@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
@@ -325,12 +326,16 @@ func fenceSetsAbsentIn(parent string, fsType func(string) (int64, error), noBPFF
 }
 
 // execFenceNodeUnsupported names why no exec restart fence can run on this
-// node: IG has no fence object for this architecture, BPF LSM is not active
-// (igbackend.CheckNodeBPFLSM), or the host is not on cgroup v2 (IG creates no
-// fence there). "" otherwise.
+// node: IG has no fence object for this architecture, the kernel is below
+// IG's release floor for it (execFenceReleaseUnsupported), BPF LSM is not
+// active (igbackend.CheckNodeBPFLSM), or the host is not on cgroup v2 (IG
+// creates no fence there). "" otherwise.
 func execFenceNodeUnsupported(hostRoot string) string {
 	if _, err := rf.Object(); err != nil {
 		return err.Error()
+	}
+	if reason := execFenceReleaseUnsupported(); reason != "" {
+		return reason
 	}
 	if err := igbackend.CheckNodeBPFLSM(hostRoot); err != nil {
 		return err.Error()
@@ -338,6 +343,23 @@ func execFenceNodeUnsupported(hostRoot string) string {
 	var st unix.Statfs_t
 	if unix.Statfs(filepath.Join(hostRoot, "sys/fs/cgroup"), &st) == nil && st.Type != unix.CGROUP2_SUPER_MAGIC {
 		return "the host is not on unified cgroup v2"
+	}
+	return ""
+}
+
+// execFenceKernelAdmit is IG's kernel admission (replaced in tests).
+var execFenceKernelAdmit = fullruntime.AdmitKernel
+
+// execFenceReleaseUnsupported is IG's min-release refusal, if any: on arm64
+// a release older than 6.0, or one without a readable major.minor (no BPF
+// trampolines, so the fence object cannot load). It reuses IG's admission so
+// the parsing and the floor are IG's; any other admission failure is left to
+// the other checks and to the load itself.
+func execFenceReleaseUnsupported() string {
+	_, err := execFenceKernelAdmit()
+	var check *fullruntime.KernelCheckError
+	if errors.As(err, &check) && check.Check == fullruntime.KernelCheckMinRelease {
+		return err.Error()
 	}
 	return ""
 }

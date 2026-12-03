@@ -791,13 +791,15 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   this image embeds or from the one `fence-provision` reported. The chart's
   upgrade guard then did not protect this upgrade, and a graph created by
   another object cannot be adopted (`ExecFenceOrphaned` until a reboot);
-  set `fenceObjectSHA256` to the image's digest. Whenever node-agent's and
+  set this architecture's entry (`fenceObjectSHA256.amd64` or
+  `fenceObjectSHA256.arm64`; the message names it) to the image's digest.
+  Whenever node-agent's and
   `fence-provision`'s objects differ, the image itself is skewed (its two
   binaries embed different objects) and no chart value helps: the message
   says so and asks for an image whose binaries share one inspektor-gadget
   version, and, if the chart also differs from node-agent's object (or is
-  malformed, which never hides the skew), then for `fenceObjectSHA256` to
-  be set to that image's digest. Otherwise the
+  malformed, which never hides the skew), then for that entry to be set to
+  that image's digest. Otherwise the
   message gives the image's digest in full and the others as 12-character
   prefixes (a
   malformed value quoted and cut to 40 characters, escapes included), so it

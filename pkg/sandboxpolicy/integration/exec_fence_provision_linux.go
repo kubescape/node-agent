@@ -491,7 +491,7 @@ func execFenceObjectArchCheck(getenv func(string) string, arch string, imageDige
 	}
 	declared := getenv(execFenceObjectEnvPrefix + strings.ToUpper(arch))
 	if declared != "" {
-		return execFenceObjectCheck(declared, imageDigest, provision)
+		return execFenceObjectCheck("fenceObjectSHA256."+arch, declared, imageDigest, provision)
 	}
 	image, err := imageDigest()
 	set := "the digest documented for this node-agent release"
@@ -516,13 +516,15 @@ var execFenceObjectDigest = func() (string, error) {
 var execFenceDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // execFenceObjectCheck is the active fence's start-time check of the chart's
-// declared fence object digest (declared, read once) against this image's
-// embedded object and, when present, fence-provision's reported one. It
+// declared fence object digest (declared, read once, from the chart value
+// key, such as fenceObjectSHA256.arm64, which the message names) against
+// this image's embedded object and, when present, fence-provision's reported
+// one. It
 // returns the ExecFenceObjectMismatch message, "" when nothing is declared
 // or everything matches (or no object is embedded and fence-provision
 // reported none), and logs a problem once at Warning. Reporting only: the
 // provisioner's own object skew (execFenceProvision.objectSkew) is unchanged.
-func execFenceObjectCheck(declared string, imageDigest func() (string, error), provision *execFenceProvision) string {
+func execFenceObjectCheck(key, declared string, imageDigest func() (string, error), provision *execFenceProvision) string {
 	if declared == "" {
 		return ""
 	}
@@ -534,12 +536,12 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 		image = ""
 	}
 	const consequence = "the chart's upgrade guard did not protect this upgrade, and a graph from another object cannot be adopted (" + ExecFenceOrphanedReason + " until a reboot); "
-	guard := consequence + "set fenceObjectSHA256 to the image's digest"
+	guard := consequence + "set " + key + " to the image's digest"
 	imageSide := "this node-agent image's fence object (sha256 " + image + ")"
 	if image == "" {
 		// No digest to recommend: point at the release's documented one.
-		guard = consequence + "set fenceObjectSHA256 to the digest documented for this node-agent release"
-		imageSide = "the digest this release documents (this image's own fence object digest is unavailable)"
+		guard = consequence + "set " + key + " to the digest documented for this node-agent release"
+		imageSide = "the documented digest (this image's own fence object digest is unavailable)"
 	}
 	var provisioned string
 	if provision != nil && provision.err == nil {
@@ -553,9 +555,9 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 		logger.L().Warning("exec fence object digest declared by the chart is malformed", helpers.String("declared", declared), helpers.String("image", image), helpers.String("provisioned", provisioned))
 		if skew {
 			// A malformed value never hides the image's own skew.
-			return fmt.Sprintf("chart fenceObjectSHA256 %s is malformed; node-agent's fence object %s is not fence-provision's %s: %s, then set fenceObjectSHA256 to its digest", quotePreview(declared, execFenceDeclaredPreview), shortDigest(image), shortDigest(provisioned), skewed)
+			return fmt.Sprintf("chart %s %s is malformed; node-agent's fence object %s is not fence-provision's %s: %s, then set %s to its digest", key, quotePreview(declared, execFenceDeclaredPreview), shortDigest(image), shortDigest(provisioned), skewed, key)
 		}
-		return fmt.Sprintf("chart fenceObjectSHA256 %s is malformed (not 64 lowercase hex) and cannot match %s: %s", quotePreview(declared, execFenceDeclaredPreview), imageSide, guard)
+		return fmt.Sprintf("chart %s %s is malformed (not 64 lowercase hex) and cannot match %s: %s", key, quotePreview(declared, execFenceDeclaredPreview), imageSide, guard)
 	}
 	var mismatched []string
 	if image != "" && image != declared {
@@ -570,12 +572,12 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 	logger.L().Warning("exec fence object digest declared by the chart does not match the fence object", helpers.String("declared", declared), helpers.String("image", image), helpers.String("provisioned", provisioned))
 	if skew && image == declared {
 		// Only fence-provision differs: the chart is right.
-		return fmt.Sprintf("chart fenceObjectSHA256 %s matches this node-agent's fence object but not fence-provision's (sha256 %s): %s", shortDigest(declared), shortDigest(provisioned), skewed)
+		return fmt.Sprintf("chart %s %s matches this node-agent's fence object but not fence-provision's (sha256 %s): %s", key, shortDigest(declared), shortDigest(provisioned), skewed)
 	}
 	if skew {
 		// The chart differs from node-agent's object too (it may match
 		// fence-provision's): the image and the chart both need fixing.
-		return fmt.Sprintf("chart fenceObjectSHA256 %s does not match node-agent's fence object (sha256 %s); fence-provision's is %s: %s, then set fenceObjectSHA256 to its digest", shortDigest(declared), shortDigest(image), shortDigest(provisioned), skewed)
+		return fmt.Sprintf("chart %s %s does not match node-agent's fence object (sha256 %s); fence-provision's is %s: %s, then set %s to its digest", key, shortDigest(declared), shortDigest(image), shortDigest(provisioned), skewed, key)
 	}
 	// Only the image's digest, the value to set, is given in full; the
 	// others are prefixes (the Warning above has them in full), so the
@@ -585,7 +587,7 @@ func execFenceObjectCheck(declared string, imageDigest func() (string, error), p
 	if image == "" {
 		against += " (this image's own fence object digest is unavailable)"
 	}
-	return fmt.Sprintf("chart fenceObjectSHA256 %s does not match %s: %s", shortDigest(declared), against, guard)
+	return fmt.Sprintf("chart %s %s does not match %s: %s", key, shortDigest(declared), against, guard)
 }
 
 // execFenceDeclaredPreview bounds a malformed declared value in the
