@@ -233,7 +233,7 @@ func replaceKeysIn[K comparable](m keyStore, have, want map[K]uint8, holdOnFailu
 		errs = append(errs, err)
 	}
 	if holdOnFailure && len(errs) > 0 {
-		return errors.Join(append(errs, restoreWide(m, wide, written, relation)...)...)
+		return errors.Join(append(errs, restoreWide(m, wide, written, want, relation)...)...)
 	}
 	for k := range have {
 		if !obsolete(k) {
@@ -246,19 +246,40 @@ func replaceKeysIn[K comparable](m keyStore, have, want map[K]uint8, holdOnFailu
 	return errors.Join(errs...)
 }
 
-// restoreWide puts each wide entry back in place of the keys written inside it, so the call leaves no range it found denied undenied.
-func restoreWide[K comparable](m keyStore, wide map[K]uint8, written map[K]bool, relation func(a, b K) (overlap, inside bool)) []error {
+// restoreWide puts each wide entry back before removing the keys written inside it, so no range the call found denied
+// is left undenied; on a full map one inside key makes room, and goes back if the wide entry still cannot be written.
+func restoreWide[K comparable](m keyStore, wide map[K]uint8, written map[K]bool, want map[K]uint8, relation func(a, b K) (overlap, inside bool)) []error {
 	var errs []error
 	for o, v := range wide {
+		var inside []K
 		for k := range written {
-			if _, inside := relation(k, o); inside {
-				if err := m.Delete(k); err == nil || errors.Is(err, ebpf.ErrKeyNotExist) {
+			if _, in := relation(k, o); in {
+				inside = append(inside, k)
+			}
+		}
+		err := m.Put(o, v)
+		if errors.Is(err, unix.ENOSPC) && len(inside) > 0 {
+			k := inside[0]
+			if derr := m.Delete(k); derr == nil || errors.Is(derr, ebpf.ErrKeyNotExist) {
+				if err = m.Put(o, v); err != nil {
+					if perr := m.Put(k, want[k]); perr != nil {
+						errs = append(errs, fmt.Errorf("httpgateway: put back %s entry: %w", m.String(), perr))
+					}
+				} else {
 					delete(written, k)
+					inside = inside[1:]
 				}
 			}
 		}
-		if err := m.Put(o, v); err != nil {
+		if err != nil {
+			// The keys written inside it stay: part of the range is still denied.
 			errs = append(errs, fmt.Errorf("httpgateway: put back %s entry: %w", m.String(), err))
+			continue
+		}
+		for _, k := range inside {
+			if derr := m.Delete(k); derr == nil || errors.Is(derr, ebpf.ErrKeyNotExist) {
+				delete(written, k)
+			}
 		}
 	}
 	return errs

@@ -259,6 +259,12 @@ func TestMeshPodsAskForAReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitKicks(3)
+	// The same UID gaining a second mesh's mark is news: that mesh's proxy becomes eligible.
+	replaced.Labels = map[string]string{"linkerd.io/control-plane-ns": "linkerd"}
+	if _, err := pods.Update(ctx, replaced, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitKicks(4)
 	var s Service
 	s.kickGateway() // no manager yet: nothing to ask
 }

@@ -194,6 +194,44 @@ func TestReplaceKeysFailedWriteAfterWideSwapRestoresCoverage(t *testing.T) {
 	}
 }
 
+// TestReplaceKeysFailedRestoreKeepsWrittenKeys: when the wide entry cannot be
+// put back (ENOMEM), the keys written inside it stay, so their ranges stay denied.
+func TestReplaceKeysFailedRestoreKeepsWrittenKeys(t *testing.T) {
+	old := prefixes("10.0.0.0/8", "10.1.0.0/16")
+	want := prefixes("10.1.1.0/24", "10.3.1.0/24")
+	for range 100 {
+		f := &refusing{fakeLPM: fakeLPM{t: t, max: len(old), keys: denyKeys(old)}, refuse: encodePrefixKey(want[1])}
+		r := &refusingRestore{refusing: f, wide: encodePrefixKey(old[0])}
+		if err := replaceKeysIn(r, denyKeys(old), denyKeys(want), true, denyRelation); err == nil {
+			t.Fatal("no error for a prefix that cannot be written")
+		}
+		if a := netip.MustParseAddr("10.1.1.5"); !f.covered(a) {
+			t.Fatalf("%s denied before the call is not denied after it: map %v (ops %v)", a, decodedKeys(f.keys), f.ops)
+		}
+	}
+}
+
+// refusingRestore fails, with ENOMEM, every write of the wide key after it was deleted once.
+type refusingRestore struct {
+	*refusing
+	wide    denyKey
+	deleted bool
+}
+
+func (r *refusingRestore) Delete(key any) error {
+	if key.(denyKey) == r.wide {
+		r.deleted = true
+	}
+	return r.refusing.Delete(key)
+}
+
+func (r *refusingRestore) Put(key, value any) error {
+	if r.deleted && key.(denyKey) == r.wide {
+		return unix.ENOMEM
+	}
+	return r.refusing.Put(key, value)
+}
+
 // refusing fails every write of one key with EPERM once the map has room.
 type refusing struct {
 	fakeLPM

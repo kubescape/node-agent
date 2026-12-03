@@ -111,7 +111,7 @@ are read from a watch of the node's pods (field selector `spec.nodeName`),
 which keeps only those keys and the pod UID. The cached pod must have the
 container's pod UID, so a replacement pod with the same name does not inherit
 the old pod's mark while the cache still holds the old pod. When the watch
-gains a marked pod (a new one, or one whose UID changed), it asks for a
+gains a marked pod (a new one, one whose UID changed, or one that gained another mesh's mark), it asks for a
 reconcile, so a proxy that started before its pod reached the cache gets its
 entry without waiting for the next refresh. Each
 reconcile also rewrites the map from the running containers. The connect
@@ -456,8 +456,9 @@ writes; the other entries under the prefix are removed once it is in. When
 the only old entries are wider than the new prefixes (a range narrowed), the
 same swap leaves the new prefixes under the deleted entry undenied until
 they are written in the same pass; if any write still fails at the end, each
-such wide entry is put back (the keys written inside it are deleted to make
-room), so a failed pass leaves no range it found denied undenied. A swap
+such wide entry is put back first and only then are the keys written inside it
+deleted (on a full map one of them makes room, and goes back if the wide entry
+still cannot be written), so a failed pass leaves no range it found denied undenied. A swap
 whose write fails puts the deleted entry back. A set that cannot fit removes nothing. If a write still
 fails, no other old deny entry is removed in that pass and the gate counts
 the gateway as down until a later write succeeds; stale allow entries are

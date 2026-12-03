@@ -101,14 +101,22 @@ func meshMarked(pod *corev1.Pod) bool {
 	return false
 }
 
-// markedChange reports whether an update gives the cache a marked pod it did not have.
+// markedChange reports whether an update gives the cache a mesh mark it did not have: a new pod UID or a newly marked mesh.
 func markedChange(oldObj, newObj any) bool {
 	n, _ := newObj.(*corev1.Pod)
 	if !meshMarked(n) {
 		return false
 	}
 	o, _ := oldObj.(*corev1.Pod)
-	return !meshMarked(o) || o.UID != n.UID
+	if o == nil || o.UID != n.UID {
+		return true
+	}
+	for _, mark := range meshProxyContainers {
+		if mark.injected(n.Annotations, n.Labels) && !mark.injected(o.Annotations, o.Labels) {
+			return true
+		}
+	}
+	return false
 }
 
 // slimPod keeps only what the mesh marks read, so the cache stays small.
