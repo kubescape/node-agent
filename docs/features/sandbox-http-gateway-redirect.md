@@ -129,10 +129,27 @@ mesh's injector sets, the annotation `sidecar.istio.io/status` for
 `istio-proxy`, and the annotation `linkerd.io/proxy-version` or the label
 `linkerd.io/control-plane-ns` for `linkerd-proxy`. A container with one of the
 names in a pod without its mesh's mark is redirected like any other. The marks
-are read from the cluster-wide pod watch, which keeps those keys. Each reconcile also rewrites the map from the running containers. The
-connect programs look at the task's own cgroup in `skip` before they look for
-a binding, so the pod cgroup stays bound and a container that starts later is
+are read from the cluster-wide pod watch, which keeps those keys. Each
+reconcile also rewrites the map from the running containers. The connect
+programs look at the task's own cgroup in `skip` before they look for a
+binding, so the pod cgroup stays bound and a container that starts later is
 still covered.
+
+The app's own connection must not be captured by the sidecar either. The
+mesh's iptables rules would send the redirected connection (now to the
+gateway port) into the sidecar, which then dials the gateway from its own
+socket, with no `conns` entry, and the connection fails. So the gateway's
+admission webhook adds the gateway ports to the mesh's outbound exclusions
+(`traffic.sidecar.istio.io/excludeOutboundPorts`,
+`config.linkerd.io/skip-outbound-ports`) when it prepares a pod, and
+node-agent binds only pods the webhook prepared (see "Which pods are bound").
+A meshed pod that is bound therefore always has the exclusion.
+
+The skip by name and mark is a trust boundary of the same kind as the bypass
+annotation. Whoever can write a pod's spec could give an app container a
+proxy's name and the mark, but could just as well drop the sandbox label and
+take the pod out of the sandbox. The kernel `network` rules still apply to a
+skipped container.
 
 The entry is keyed by the container's cgroup, which changes on every restart.
 Between a sidecar's start and the event, its connections to destinations
@@ -354,6 +371,8 @@ the gateway pods' deny list. When it is the only one set, it is read as
 `sandboxPolicyGatewayProxyDeniedCIDRs`, and node-agent logs a deprecation
 warning at start; it no longer exempts anything from the redirect. When
 `sandboxPolicyGatewayProxyDeniedCIDRs` is also set, the old key is ignored.
+The change of meaning is deliberate: the gateway has not been released, so no
+installation relies on the old key exempting destinations from the redirect.
 
 ### Permissions the chart must grant
 
