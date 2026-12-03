@@ -119,3 +119,56 @@ func TestCopilot1PrunedPodPayloadDropped(t *testing.T) {
 		t.Fatal("reclassification re-created the gate entry of a pruned pod")
 	}
 }
+
+// TestCopilot1AuditSourcesEnforceRuleKeepsMark (independent review A,
+// MEDIUM): an Audit policy with ContainerProfile sources and a file rule in
+// enforce mode is Strict for the gate (the S4 enforceOverride fix) with no
+// section (sources). A refresh must keep its Strict mark: the sectionless
+// unmark applies only to pods that are not Strict.
+func TestCopilot1AuditSourcesEnforceRuleKeepsMark(t *testing.T) {
+	s, backend := nriTestService(t)
+	n := readyNRIGate(t, s, backend)
+	s.nriGate = n
+	req := sandboxpolicy.ClassifyRequest{Pod: sandboxpolicy.NRIPod{UID: "pod-uid", Namespace: "ns", Name: "pod"}}
+	c := n.Classify(t.Context(), req)
+	sb, err := n.Sandbox(nriTestPod("sb1", 42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.JoinAndMark(t.Context(), sb, c, soon()); err != nil {
+		t.Fatal(err)
+	}
+	spec := api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeAudit,
+		Sources: []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}},
+		File:    &api.FileSection{Default: api.ActionAllow, Rules: []api.FileRule{{Rule: api.Rule{Name: "no-etc", Action: api.ActionDeny, Mode: api.RuleEnforce}, Target: api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/etc/**"}}, Access: []string{"write"}}}}}}
+	p := &api.SandboxPolicy{TypeMeta: metav1.TypeMeta{APIVersion: api.SchemeGroupVersion.String(), Kind: "SandboxPolicy"}, ObjectMeta: metav1.ObjectMeta{Name: "sourced", Namespace: "ns", UID: "sourced-uid", Generation: 1}}
+	p.Spec.PolicySpec = spec
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{sandboxpolicy.PolicyGVR: "SandboxPolicyList", sandboxpolicy.ClusterPolicyGVR: "ClusterSandboxPolicyList", sandboxpolicy.ClassesGVR: "SandboxPolicyClassesList"})
+	if _, err := client.Resource(sandboxpolicy.PolicyGVR).Namespace("ns").Create(t.Context(), &unstructured.Unstructured{Object: obj}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ctl, err := sandboxpolicy.NewController(client, backend, nil, nil, sandboxpolicy.Options{Node: api.NodeReference{Name: "node", UID: "node-uid"}, AgentNamespace: "agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctl.InitialSync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.Controller = ctl
+	s.inputEpoch.Add(1)
+	c2 := n.Classify(t.Context(), req)
+	if c2.Class != sandboxpolicy.PodSelected || !c2.Strict || len(c2.Sections) != 0 || c2.Shape&sandboxpolicy.ShapeSources == 0 {
+		t.Fatalf("an Audit policy with sources and an enforce file rule: %+v", c2)
+	}
+	s.podSeq = &c2.Seq
+	for range 3 {
+		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+	}
+	if backend.count("UnmarkPod") != 0 || !n.HoldsMark("pod-uid") {
+		t.Fatalf("a Strict sectionless pod lost its mark: calls %v", backend.calls)
+	}
+}
