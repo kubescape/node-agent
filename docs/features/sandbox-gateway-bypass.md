@@ -90,10 +90,18 @@ These are deliberate choices, beyond the bare format:
   nameserver's source address drops every name the pod learned, with their
   map entries, and its answers are ignored for 10 minutes (see "Forged
   answers").
-- **No names for pods that can forge answers.** A pod with a privileged
-  container, or a container that adds `NET_ADMIN`, `SYS_ADMIN` or `ALL`, gets
-  no name entries resolved, nor does a host-network pod. Its address, CIDR and
-  `kubernetes-api` entries still apply.
+- **No names for pods that can forge answers.** Name entries are resolved only
+  when every container of the pod (init and ephemeral ones included) drops
+  `NET_RAW`, with `drop: [NET_RAW]` or `drop: [ALL]`, and does not add it
+  back. A pod with a privileged container, or a container that adds
+  `NET_ADMIN`, `SYS_ADMIN` or `ALL`, gets no name entries resolved, nor does a
+  host-network pod. Its address, CIDR and `kubernetes-api` entries still
+  apply, and the counts say why names are off (see "Forged answers").
+- **No names with Istio's DNS capture.** Name entries are not supported with
+  Istio's DNS capture (`ISTIO_META_DNS_CAPTURE`, the in-pod DNS proxy). The
+  sidecar answers the pod's queries from inside the pod, and its replies are
+  sent with the nameserver's source address, so they look like forgeries and
+  quarantine the pod. Address and CIDR entries are unaffected.
 
 ## Names
 
@@ -122,17 +130,26 @@ An answer counts only when all of these hold:
 
 An answer is never shared with another pod, even one that lists the same name.
 
-**Forged answers.** A process with `CAP_NET_RAW` can send itself a packet
-that looks like it came from the nameserver; it loops back and is received.
-Such a packet is first seen leaving the pod with the nameserver's source
-address, which a real answer never does. When node-agent sees that, it drops
-every name the pod has learned, removes their map entries, and ignores the
-pod's answers for 10 minutes. The count is reported per pod. The packet can
-be delivered just before its outgoing copy is seen; its addresses are then
-removed a moment later. A process with `NET_ADMIN` or `SYS_ADMIN`, or a
+**Forged answers.** With `CAP_NET_RAW`, which container runtimes grant by
+default, a process can send a DNS answer that carries its nameserver's source
+address. On a CNI without anti-spoofing the node routes it back into the pod,
+where it is received like a real answer. An `AF_PACKET` socket with
+`PACKET_QDISC_BYPASS` sends it past the point where the tracer sees outgoing
+packets, so node-agent cannot tell it from a real answer. Names are therefore
+resolved only for pods whose containers all drop `NET_RAW`; for any other pod
+the counts say "container may send raw packets (NET_RAW not dropped)". A
+container runtime that leaves `NET_RAW` out of its default set still needs
+the explicit drop, because node-agent cannot see the runtime's set.
+
+A DNS response seen leaving the pod with its nameserver's source address,
+which a real answer never does, is still treated as a forgery: node-agent
+drops every name the pod has learned, removes their map entries, and ignores
+the pod's answers for 10 minutes. The count is reported per pod. The packet
+can be delivered just before its outgoing copy is seen; its addresses are
+then removed a moment later. A process with `NET_ADMIN` or `SYS_ADMIN`, or a
 privileged container, could forge answers that are not seen leaving (a tun
-device, NAT rules), so for such a pod names are not resolved at all; its
-address entries still apply.
+device, NAT rules), so for such a pod names are not resolved at all. In every
+case the pod's address entries still apply.
 
 **Bounds.** Each pod holds at most 64 names (a wildcard can match many), each
 name at most 16 addresses, and the node at most 16,384 names. An address

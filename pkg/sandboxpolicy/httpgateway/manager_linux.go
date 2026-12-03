@@ -352,8 +352,8 @@ func bypassNamesOff(pod Pod) string {
 	switch {
 	case pod.HostNetwork:
 		return "the pod shares the node's network namespace, so its DNS answers cannot be told from other workloads'"
-	case pod.CanForgeDNS:
-		return "a container is privileged or has NET_ADMIN or SYS_ADMIN, so it could forge its own DNS answers"
+	case pod.ForgeDNS != "":
+		return pod.ForgeDNS
 	case pod.NetNSID == 0:
 		return "the pod's network namespace is not known yet"
 	case len(pod.DNSServers) == 0:

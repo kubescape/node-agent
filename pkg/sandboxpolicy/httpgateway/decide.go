@@ -56,8 +56,8 @@ type Pod struct {
 	Bypass string
 	// DNSServers are the nameservers the pod is configured with; only their answers resolve its bypass names.
 	DNSServers []netip.Addr
-	// CanForgeDNS: a container is privileged or has NET_ADMIN or SYS_ADMIN, so it could forge its own DNS answers.
-	CanForgeDNS bool
+	// ForgeDNS says why a container could forge its own DNS answers ("" when none can).
+	ForgeDNS string
 }
 
 // Rotation is the root rotation state the operator publishes.

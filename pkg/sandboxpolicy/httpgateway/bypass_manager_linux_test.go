@@ -94,7 +94,7 @@ func TestBypassNamesOff(t *testing.T) {
 	}
 	for name, mutate := range map[string]func(*Pod){
 		"host network":   func(p *Pod) { p.HostNetwork = true },
-		"can forge":      func(p *Pod) { p.CanForgeDNS = true },
+		"can forge":      func(p *Pod) { p.ForgeDNS = "container may send raw packets (NET_RAW not dropped)" },
 		"no namespace":   func(p *Pod) { p.NetNSID = 0 },
 		"no nameservers": func(p *Pod) { p.DNSServers = nil },
 	} {
@@ -106,7 +106,7 @@ func TestBypassNamesOff(t *testing.T) {
 	}
 	// A pod with names off keeps its address entries but takes no answer.
 	m, maps, _ := newBypassManager(nil)
-	st := boundState(1, "a", func(p *Pod) { p.Bypass = "db.example.com, 10.0.0.1"; p.CanForgeDNS = true })
+	st := boundState(1, "a", func(p *Pod) { p.Bypass = "db.example.com, 10.0.0.1"; p.ForgeDNS = "raw" })
 	_ = m.applyBypass(context.Background(), []PodState{st})
 	m.names.Answer(dnscache.Answer{IsQuery: true, Name: "db.example.com", NetNS: st.Pod.NetNSID, ID: 1, LocalPort: 5000, Server: clusterDNS})
 	m.names.Answer(dnscache.Answer{Name: "db.example.com", NetNS: st.Pod.NetNSID, ID: 1, LocalPort: 5000, Server: clusterDNS, Inbound: true,
@@ -114,7 +114,7 @@ func TestBypassNamesOff(t *testing.T) {
 	if maps.bypassed(1, "192.0.2.1:443", 0) || !maps.bypassed(1, "10.0.0.1:1", 0) {
 		t.Error("a pod that can forge answers had its name resolved, or lost its address entry")
 	}
-	if c := m.BypassCounts()["a"]; c.NamesOff == "" {
+	if c := m.BypassCounts()["a"]; c.NamesOff != "raw" {
 		t.Errorf("counts %+v", c)
 	}
 }

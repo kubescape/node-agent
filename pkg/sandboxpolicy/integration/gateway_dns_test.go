@@ -55,24 +55,35 @@ func TestPodDNSServers(t *testing.T) {
 	}
 }
 
-func TestPodCanForgeDNS(t *testing.T) {
+func TestPodForgeDNS(t *testing.T) {
 	yes := true
 	no := false
+	caps := func(add, drop []corev1.Capability) *corev1.SecurityContext {
+		return &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: add, Drop: drop}}
+	}
+	all := []corev1.Capability{"ALL"}
 	for name, tc := range map[string]struct {
 		sc   *corev1.SecurityContext
-		want bool
+		want string
 	}{
-		"none":            {nil, false},
-		"privileged":      {&corev1.SecurityContext{Privileged: &yes}, true},
-		"not privileged":  {&corev1.SecurityContext{Privileged: &no}, false},
-		"NET_ADMIN":       {&corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"NET_ADMIN"}}}, true},
-		"cap_sys_admin":   {&corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"cap_sys_admin"}}}, true},
-		"ALL":             {&corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"ALL"}}}, true},
-		"NET_RAW only":    {&corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"NET_RAW"}}}, false},
-		"NET_ADMIN drops": {&corev1.SecurityContext{Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"NET_ADMIN"}}}, false},
+		"no context":                {nil, forgeDNSRaw},
+		"no capabilities":           {&corev1.SecurityContext{Privileged: &no}, forgeDNSRaw},
+		"privileged":                {&corev1.SecurityContext{Privileged: &yes}, forgeDNSPrivileged},
+		"privileged drops ALL":      {&corev1.SecurityContext{Privileged: &yes, Capabilities: &corev1.Capabilities{Drop: all}}, forgeDNSPrivileged},
+		"NET_ADMIN":                 {caps([]corev1.Capability{"NET_ADMIN"}, all), forgeDNSPrivileged},
+		"cap_sys_admin":             {caps([]corev1.Capability{"cap_sys_admin"}, all), forgeDNSPrivileged},
+		"adds ALL":                  {caps(all, all), forgeDNSPrivileged},
+		"adds NET_RAW":              {caps([]corev1.Capability{"NET_RAW"}, all), forgeDNSRaw},
+		"drops NET_ADMIN only":      {caps(nil, []corev1.Capability{"NET_ADMIN"}), forgeDNSRaw},
+		"drops NET_RAW":             {caps(nil, []corev1.Capability{"NET_RAW"}), ""},
+		"drops cap_net_raw":         {caps(nil, []corev1.Capability{"cap_net_raw"}), ""},
+		"drops ALL":                 {caps(nil, all), ""},
+		"drops ALL, adds others":    {caps([]corev1.Capability{"NET_BIND_SERVICE"}, all), ""},
+		"drops NET_RAW, privileged": {&corev1.SecurityContext{Privileged: &yes, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}}}, forgeDNSPrivileged},
 	} {
+		// The other container drops ALL, so the verdict is the one container's under test.
 		for _, where := range []string{"container", "init", "ephemeral"} {
-			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "plain"}}}}
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "plain", SecurityContext: caps(nil, all)}}}}
 			switch where {
 			case "container":
 				pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "x", SecurityContext: tc.sc})
@@ -81,10 +92,20 @@ func TestPodCanForgeDNS(t *testing.T) {
 			case "ephemeral":
 				pod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "x", SecurityContext: tc.sc}}}
 			}
-			if got := podCanForgeDNS(pod); got != tc.want {
-				t.Errorf("%s in an %s container: %v, want %v", name, where, got, tc.want)
+			if got := podForgeDNS(pod); got != tc.want {
+				t.Errorf("%s in an %s container: %q, want %q", name, where, got, tc.want)
 			}
 		}
+	}
+	// Every container must drop it: one that keeps the default set turns names off for the pod.
+	both := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{
+		{Name: "a", SecurityContext: caps(nil, all)}, {Name: "b", SecurityContext: caps(nil, []corev1.Capability{"NET_RAW"})}}}}
+	if got := podForgeDNS(both); got != "" {
+		t.Errorf("every container drops NET_RAW: %q", got)
+	}
+	both.Spec.Containers[1].SecurityContext = nil
+	if got := podForgeDNS(both); got != forgeDNSRaw {
+		t.Errorf("one container keeps NET_RAW: %q", got)
 	}
 }
 

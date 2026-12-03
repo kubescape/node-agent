@@ -54,6 +54,11 @@ func TestGatewayPods(t *testing.T) {
 		gatewayTestPod("agent", map[string]string{"app": "agent", "tier": "strict", "pod-template-hash": "5d4f8c"}, func(p *corev1.Pod) {
 			p.Annotations = map[string]string{httpgateway.PreparedAnnotation: "aa11,bb22", httpgateway.BypassAnnotation: "kubernetes-api, *.mongodb.net:27017"}
 			p.Spec.DNSConfig = &corev1.PodDNSConfig{Nameservers: []string{"10.0.0.53", "127.0.0.1"}}
+			for _, cs := range [][]corev1.Container{p.Spec.Containers, p.Spec.InitContainers} {
+				for i := range cs {
+					cs[i].SecurityContext = &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}}
+				}
+			}
 		}),
 		gatewayTestPod("hostnet", map[string]string{"app": "agent"}, func(p *corev1.Pod) {
 			p.Spec.HostNetwork = true
@@ -99,10 +104,10 @@ func TestGatewayPods(t *testing.T) {
 			PodCgroup: 10, Containers: map[string]uint64{"main": 11, "side": 12}, NetNS: "/host/proc/2001/ns/net", NetNSID: 4026532001,
 			Bypass: "kubernetes-api, *.mongodb.net:27017", DNSServers: addrs("10.0.0.53", "10.96.0.10")},
 		{UID: "uid-batch", Namespace: "ns", Name: "batch", Policies: []httpgateway.Policy{{Ref: ref("p-init-only", 1)}}, Containers: map[string]uint64{},
-			DNSServers: addrs("192.168.1.2"), CanForgeDNS: true},
+			DNSServers: addrs("192.168.1.2"), ForgeDNS: forgeDNSPrivileged},
 		{UID: "uid-hostnet", Namespace: "ns", Name: "hostnet", ControllerKind: "DaemonSet", ControllerName: "ds",
 			Policies:   []httpgateway.Policy{{Ref: ref("p-app", 3)}, {Ref: ref("p-cluster", 2)}, {Ref: ref("p-off", 9), Off: true}},
-			Containers: map[string]uint64{"main": 21}, HostNetwork: true, DNSServers: addrs("192.168.1.2")},
+			Containers: map[string]uint64{"main": 21}, HostNetwork: true, DNSServers: addrs("192.168.1.2"), ForgeDNS: forgeDNSRaw},
 	}
 	if !reflect.DeepEqual(got, want) {
 		for i := range got {

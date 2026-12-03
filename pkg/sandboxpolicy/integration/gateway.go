@@ -100,7 +100,7 @@ func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]strin
 			UID: string(pod.UID), Namespace: pod.Namespace, Name: pod.Name, ControllerKind: kind, ControllerName: name,
 			Prepared: pod.Annotations[httpgateway.PreparedAnnotation], Policies: selected, HostNetwork: pod.Spec.HostNetwork,
 			Containers: map[string]uint64{}, Bypass: pod.Annotations[httpgateway.BypassAnnotation],
-			DNSServers: podDNSServers(pod, dns), CanForgeDNS: podCanForgeDNS(pod),
+			DNSServers: podDNSServers(pod, dns), ForgeDNS: podForgeDNS(pod),
 		}
 		if podCgroup != nil {
 			g.PodCgroup = podCgroup(pod)

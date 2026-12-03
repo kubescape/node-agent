@@ -69,8 +69,14 @@ func podDNSServers(pod *corev1.Pod, d gatewayDNS) []netip.Addr {
 	return trusted(out)
 }
 
-// podCanForgeDNS reports whether a container could forge DNS answers that look received from its nameserver.
-func podCanForgeDNS(pod *corev1.Pod) bool {
+// Reasons a pod's containers could forge DNS answers that look received from its nameserver.
+const (
+	forgeDNSPrivileged = "a container is privileged or has NET_ADMIN or SYS_ADMIN, so it could forge its own DNS answers"
+	forgeDNSRaw        = "container may send raw packets (NET_RAW not dropped)"
+)
+
+// podForgeDNS says why a container could forge DNS answers that look received from its nameserver ("" when none can).
+func podForgeDNS(pod *corev1.Pod) string {
 	var contexts []*corev1.SecurityContext
 	for _, c := range pod.Spec.Containers {
 		contexts = append(contexts, c.SecurityContext)
@@ -81,24 +87,36 @@ func podCanForgeDNS(pod *corev1.Pod) bool {
 	for _, c := range pod.Spec.EphemeralContainers {
 		contexts = append(contexts, c.SecurityContext)
 	}
+	raw := false
 	for _, sc := range contexts {
-		if sc == nil {
-			continue
+		if sc != nil && sc.Privileged != nil && *sc.Privileged {
+			return forgeDNSPrivileged
 		}
-		if sc.Privileged != nil && *sc.Privileged {
-			return true
+		var add, drop []corev1.Capability
+		if sc != nil && sc.Capabilities != nil {
+			add, drop = sc.Capabilities.Add, sc.Capabilities.Drop
 		}
-		if sc.Capabilities == nil {
-			continue
-		}
-		for _, c := range sc.Capabilities.Add {
-			switch strings.TrimPrefix(strings.ToUpper(string(c)), "CAP_") {
+		for _, c := range add {
+			switch capName(c) {
 			case "NET_ADMIN", "SYS_ADMIN", "ALL":
-				return true
+				return forgeDNSPrivileged
+			case "NET_RAW":
+				raw = true
 			}
 		}
+		// The runtime's default set may hold NET_RAW (an AF_PACKET socket can inject an answer the tracer never sees leave).
+		if !slices.ContainsFunc(drop, func(c corev1.Capability) bool { n := capName(c); return n == "NET_RAW" || n == "ALL" }) {
+			raw = true
+		}
 	}
-	return false
+	if raw {
+		return forgeDNSRaw
+	}
+	return ""
+}
+
+func capName(c corev1.Capability) string {
+	return strings.TrimPrefix(strings.ToUpper(string(c)), "CAP_")
 }
 
 // clusterDNSServers returns the kubelet's clusterDNS plus the ClusterIPs and endpoints of the kube-system service behind it
