@@ -15,9 +15,9 @@ import (
 
 // This is an optional real containerd root-discovery proof, not a host test.
 // Provision a disposable k8s.io namespace task first, with an exact 64-hex ID.
-// The task must use io.containerd.runc.v2, drop CAP_SYS_CHROOT from every
-// capability set, and use canonicalRootSeccomp's exact native-x86_64 errno
-// barrier. Default OCI capabilities/seccomp do NOT satisfy this matrix.
+// The task must use io.containerd.runc.v2, the host user namespace and at
+// most containerd's default capabilities (any seccomp profile); see
+// TestContainerdRootContractKernel for the refused cases.
 // The fixture never creates, deletes or mutates containers or mount namespaces.
 func TestContainerdImageEvidenceKernel(t *testing.T) {
 	if os.Getenv("IG_IMAGE_EVIDENCE_KERNEL_TEST") != "1" {
@@ -54,7 +54,7 @@ func TestContainerdImageEvidenceKernel(t *testing.T) {
 	require.NoError(t, unix.Stat("/sys/fs/cgroup"+cg, &cgroup))
 	require.NoError(t, unix.Stat(fmt.Sprintf("/proc/%d/ns/mnt", evidence.PID), &mountns))
 	binding := sandboxpolicy.Binding{Runtime: "containerd", ContainerID: id, PID: evidence.PID, CgroupID: cgroup.Ino, CgroupPath: cg, MountNamespace: mountns.Ino}
-	process, err := (LinuxValidator{}).Acquire(ctx, binding)
+	process, err := (LinuxValidator{RequireHostUserNamespace: true}).Acquire(ctx, binding)
 	require.NoError(t, err)
 	defer func() {
 		if err := process.Close(); err != nil {

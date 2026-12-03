@@ -15,9 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/oci"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime/local"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
@@ -440,7 +442,7 @@ func withSharedProductKernel(t *testing.T, gate func() (fullruntime.KernelIdenti
 }
 
 // testProductKernel is a kernel IG's product gate admits in these tests.
-var testProductKernel = fullruntime.KernelIdentity{Arch: "amd64", Release: "6.1.158", BTF: testKernelBTF, BuildID: "00"}
+var testProductKernel = fullruntime.KernelIdentity{Arch: goruntime.GOARCH, Release: "6.1.158", BTF: testKernelBTF, BuildID: "00"}
 
 // IG's gate and the image binding run at construction (agent start). Any
 // refusal, a malformed admission included, leaves an engine that never
@@ -483,7 +485,8 @@ func TestSharedProductEngineSelection(t *testing.T) {
 	}{
 		{"refused kernel", config, refused, "ftrace off"},
 		{"untyped gate error", config, untyped, "untyped"},
-		{"malformed admission: architecture", config, malformed(func(k *fullruntime.KernelIdentity) { k.Arch = "arm64" }), "malformed"},
+		{"malformed admission: another architecture", config, malformed(func(k *fullruntime.KernelIdentity) { k.Arch = otherProductArch() }), "malformed"},
+		{"malformed admission: unknown architecture", config, malformed(func(k *fullruntime.KernelIdentity) { k.Arch = "riscv64" }), "malformed"},
 		{"malformed admission: no release", config, malformed(func(k *fullruntime.KernelIdentity) { k.Release = "" }), "malformed"},
 		{"malformed admission: no BTF", config, malformed(func(k *fullruntime.KernelIdentity) { k.BTF = "" }), "malformed"},
 		{"malformed admission: no build-id", config, malformed(func(k *fullruntime.KernelIdentity) { k.BuildID = "" }), "malformed"},
@@ -896,4 +899,73 @@ func TestApplySharedNodeHealthProductAppliedGeneration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProductLoaderPolicyCellCapacity(t *testing.T) {
+	f := newProductFixture(t)
+	profile := fullruntime.SharedProductImagePins()[0].SharedProfile
+	f.engine.profile = &profile
+	rule := execRule("allow-tool", api.ActionAllow, "/bin/tool")
+	rule.Actor = &api.Actor{UID: []int64{0}}
+	plan := loaderPlan(api.ActionDeny, rule)
+	encodedCells := func() int {
+		t.Helper()
+		policies, err := fullPolicies(f.binding, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		object, err := fullpolicy.CompileSharedPolicy(policies[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return int(object.EntryCount())
+	}
+	// Each additional UID occupies one cell. Size the fixture using the
+	// shared-object encoder independently of the backend's size check.
+	for i, more := 1, 256-encodedCells(); i <= more; i++ {
+		rule.Actor.UID = append(rule.Actor.UID, int64(i))
+	}
+	if cells := encodedCells(); cells != 256 {
+		t.Fatalf("fixture has %d cells", cells)
+	}
+	if result, err := f.backend.Replace(t.Context(), f.binding, plan); err != nil || !result.Committed {
+		t.Fatalf("256-cell policy: %+v, %v", result, err)
+	}
+	rule.Actor.UID = append(rule.Actor.UID, int64(len(rule.Actor.UID)))
+	plan.Revision = "oversized"
+	plan.Policies[0].Revision = "oversized"
+	if cells := encodedCells(); cells != 257 {
+		t.Fatalf("fixture has %d cells", cells)
+	}
+	session := f.node.sessions[0]
+	route := session.route
+	if result, err := f.backend.Replace(t.Context(), f.binding, plan); result.Committed || !isRefusal(err, ExecPolicyTooLarge) || !strings.Contains(err.Error(), "257 cells including the generated loader deny") || !strings.Contains(err.Error(), "stays enforced") || session.route != route {
+		t.Fatalf("257-cell update: %+v, %v, route %d", result, err, session.route)
+	}
+	fresh := newProductFixture(t)
+	fresh.engine.profile = &profile
+	if _, err := fresh.backend.Replace(t.Context(), fresh.binding, plan); !isRefusal(err, ExecPolicyTooLarge) || fresh.source.calls != 0 || fresh.starts != 0 {
+		t.Fatalf("oversized first install: %v, lease preparations %d, starts %d", err, fresh.source.calls, fresh.starts)
+	}
+	// The same revision fits an image with a larger policy-object class.
+	larger := newProductFixture(t)
+	largerProfile := profile
+	largerProfile.PolicySlots[1] = 1
+	larger.engine.profile = &largerProfile
+	if result, err := larger.backend.Replace(t.Context(), larger.binding, plan); err != nil || !result.Committed {
+		t.Fatalf("257 cells in a larger object: %+v, %v", result, err)
+	}
+	// Without a path deny the same authored rule still fits.
+	plan.Policies[0].Exec.Default = api.ActionAllow
+	plan.Revision = "fits"
+	plan.Policies[0].Revision = "fits"
+	if result, err := f.backend.Replace(t.Context(), f.binding, plan); err != nil || !result.Committed {
+		t.Fatalf("policy without the loader rule: %+v, %v", result, err)
+	}
+}
+
+// isRefusal reports whether err carries a BindingRefusedError with reason.
+func isRefusal(err error, reason string) bool {
+	var refused *sandboxpolicy.BindingRefusedError
+	return errors.As(err, &refused) && refused.Section == "exec" && refused.Reason == reason
 }

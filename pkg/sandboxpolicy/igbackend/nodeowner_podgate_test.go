@@ -195,7 +195,7 @@ func seq(config, epoch uint64) sandboxpolicy.Seq {
 var (
 	strictPlan  = privPlan("", privPolicy("strict", api.ActionDeny, denyMount))
 	strictPlan2 = privPlan("", privPolicy("strict2", api.ActionDeny))
-	auditPlan   = privPlan("", auditPolicy("audit"))
+	privAuditPlan   = privPlan("", auditPolicy("audit"))
 )
 
 func auditPolicy(uid string) sandboxpolicy.CompiledPolicy {
@@ -237,16 +237,16 @@ func TestMarkPodTransitions(t *testing.T) {
 		// writes is the number of kernel writes of the call.
 		writes int
 	}{
-		{name: "absent to Audit pending", plan: auditPlan, seq: seq(1, 1), wantPlan: auditPlan, wantSeq: seq(1, 1), writes: 1},
+		{name: "absent to Audit pending", plan: privAuditPlan, seq: seq(1, 1), wantPlan: privAuditPlan, wantSeq: seq(1, 1), writes: 1},
 		{name: "absent to Strict pending", plan: strictPlan, seq: seq(1, 1), wantStrict: true, wantPlan: strictPlan, wantSeq: seq(1, 1), writes: 1},
-		{name: "Audit to Strict, equal", setup: markAt(auditPlan, seq(5, 5)), plan: strictPlan, seq: seq(5, 5), wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5), writes: 1},
-		{name: "Audit to Strict, newer", setup: markAt(auditPlan, seq(5, 5)), plan: strictPlan, seq: seq(6, 5), wantStrict: true, wantPlan: strictPlan, wantSeq: seq(6, 5), writes: 1},
-		{name: "Audit to Strict, older", setup: markAt(auditPlan, seq(5, 5)), plan: strictPlan, seq: seq(4, 5), stale: true, wantPlan: auditPlan, wantSeq: seq(5, 5)},
-		{name: "Audit to Strict, incomparable", setup: markAt(auditPlan, seq(5, 5)), plan: strictPlan, seq: seq(6, 4), stale: true, wantPlan: auditPlan, wantSeq: seq(5, 5)},
-		{name: "Strict to Audit, newer", setup: markAt(strictPlan, seq(5, 5)), plan: auditPlan, seq: seq(5, 6), wantPlan: auditPlan, wantSeq: seq(5, 6), writes: 1},
-		{name: "Strict to Audit, equal", setup: markAt(strictPlan, seq(5, 5)), plan: auditPlan, seq: seq(5, 5), stale: true, wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
-		{name: "Strict to Audit, older", setup: markAt(strictPlan, seq(5, 5)), plan: auditPlan, seq: seq(4, 4), stale: true, wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
-		{name: "Strict to Audit, incomparable", setup: markAt(strictPlan, seq(5, 5)), plan: auditPlan, seq: seq(4, 6), stale: true, wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
+		{name: "Audit to Strict, equal", setup: markAt(privAuditPlan, seq(5, 5)), plan: strictPlan, seq: seq(5, 5), wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5), writes: 1},
+		{name: "Audit to Strict, newer", setup: markAt(privAuditPlan, seq(5, 5)), plan: strictPlan, seq: seq(6, 5), wantStrict: true, wantPlan: strictPlan, wantSeq: seq(6, 5), writes: 1},
+		{name: "Audit to Strict, older", setup: markAt(privAuditPlan, seq(5, 5)), plan: strictPlan, seq: seq(4, 5), stale: true, wantPlan: privAuditPlan, wantSeq: seq(5, 5)},
+		{name: "Audit to Strict, incomparable", setup: markAt(privAuditPlan, seq(5, 5)), plan: strictPlan, seq: seq(6, 4), stale: true, wantPlan: privAuditPlan, wantSeq: seq(5, 5)},
+		{name: "Strict to Audit, newer", setup: markAt(strictPlan, seq(5, 5)), plan: privAuditPlan, seq: seq(5, 6), wantPlan: privAuditPlan, wantSeq: seq(5, 6), writes: 1},
+		{name: "Strict to Audit, equal", setup: markAt(strictPlan, seq(5, 5)), plan: privAuditPlan, seq: seq(5, 5), stale: true, wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
+		{name: "Strict to Audit, older", setup: markAt(strictPlan, seq(5, 5)), plan: privAuditPlan, seq: seq(4, 4), stale: true, wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
+		{name: "Strict to Audit, incomparable", setup: markAt(strictPlan, seq(5, 5)), plan: privAuditPlan, seq: seq(4, 6), stale: true, wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
 		{name: "plan change, same class, equal", setup: markAt(strictPlan, seq(5, 5)), plan: strictPlan2, seq: seq(5, 5), wantStrict: true, wantPlan: strictPlan2, wantSeq: seq(5, 5)},
 		{name: "plan change, same class, older", setup: markAt(strictPlan, seq(5, 5)), plan: strictPlan2, seq: seq(5, 4), stale: true, wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
 		{name: "same mark, older: nothing to write", setup: markAt(strictPlan, seq(5, 5)), plan: strictPlan, seq: seq(4, 4), wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
@@ -324,8 +324,8 @@ func TestMarkPodNeverOverwritesARealSlotEntry(t *testing.T) {
 		wantPolicyEntry bool
 	}{
 		{name: "adopted Strict slot, Strict plan", entryStrict: true, plan: strictPlan, wantPolicyEntry: true},
-		{name: "adopted Strict slot, Audit plan", entryStrict: true, plan: auditPlan, wantPolicyEntry: true},
-		{name: "adopted Audit slot, Audit plan", plan: auditPlan, wantPolicyEntry: true},
+		{name: "adopted Strict slot, Audit plan", entryStrict: true, plan: privAuditPlan, wantPolicyEntry: true},
+		{name: "adopted Audit slot, Audit plan", plan: privAuditPlan, wantPolicyEntry: true},
 		{name: "adopted Audit slot, Strict plan", plan: strictPlan},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -362,7 +362,7 @@ func TestMarkPodNeverOverwritesARealSlotEntry(t *testing.T) {
 		if p := b.pods["u"]; p.sequenced || p.pendingMark {
 			t.Fatalf("a record main bound stays unordered (no sequence to seed it from): %+v", p)
 		}
-		if err := b.MarkPod(ctx, gatePod(auditPlan), seq(4, 4)); err == nil || errors.Is(err, sandboxpolicy.ErrPolicyEntry) || i.entries[podCgroup] != bound {
+		if err := b.MarkPod(ctx, gatePod(privAuditPlan), seq(4, 4)); err == nil || errors.Is(err, sandboxpolicy.ErrPolicyEntry) || i.entries[podCgroup] != bound {
 			t.Fatalf("another plan is not covered: %v, entry %+v", err, i.entries[podCgroup])
 		}
 		b.pods["u"].bindPending = true // a failed bind: nothing protects it
@@ -375,7 +375,7 @@ func TestMarkPodNeverOverwritesARealSlotEntry(t *testing.T) {
 		i := e.last()
 		i.entries[podCgroup] = enforcement.Binding{Container: enforcement.ContainerIdentity{Runtime: podRuntime, ID: "u", CgroupID: podCgroup}, Slot: enforcement.PendingSlot, Strict: true, Subtree: true}
 		i.adopted[podCgroup] = true
-		if err := b.MarkPod(ctx, gatePod(auditPlan), seq(1, 1)); err != nil {
+		if err := b.MarkPod(ctx, gatePod(privAuditPlan), seq(1, 1)); err != nil {
 			t.Fatal(err)
 		}
 		if entry := i.entries[podCgroup]; entry.Strict || i.adopted[podCgroup] || entry.Slot != enforcement.PendingSlot {
@@ -491,7 +491,7 @@ func TestConfirmPod(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	pending := func(t *testing.T, b *PrivilegeBackend, i *gateInstance) { mustMark(t, b, auditPlan, seq(1, 1)) }
+	pending := func(t *testing.T, b *PrivilegeBackend, i *gateInstance) { mustMark(t, b, privAuditPlan, seq(1, 1)) }
 	slotOf := func(b *PrivilegeBackend) uint32 { key, _ := Combination(strictPlan); return b.slots[key] }
 	tests := []struct {
 		name   string
@@ -502,7 +502,7 @@ func TestConfirmPod(t *testing.T) {
 		reason string
 	}{
 		{name: "bound", setup: bound, plan: strictPlan, state: sandboxpolicy.PodSectionConfirmed},
-		{name: "Audit pending mark", setup: pending, plan: auditPlan, state: sandboxpolicy.PodSectionPending, reason: "pending mark"},
+		{name: "Audit pending mark", setup: pending, plan: privAuditPlan, state: sandboxpolicy.PodSectionPending, reason: "pending mark"},
 		{name: "Strict pending mark", setup: func(t *testing.T, b *PrivilegeBackend, _ *gateInstance) { mustMark(t, b, strictPlan, seq(1, 1)) },
 			plan: strictPlan, state: sandboxpolicy.PodSectionPending, reason: "pending mark"},
 		{name: "no record", plan: strictPlan, reason: "no pod binding"},
@@ -527,7 +527,7 @@ func TestConfirmPod(t *testing.T) {
 			e := i.entries[podCgroup]
 			e.Strict = true
 			i.entries[podCgroup] = e
-		}, plan: auditPlan, reason: "read-back"},
+		}, plan: privAuditPlan, reason: "read-back"},
 		{name: "read-back: no entry", setup: func(t *testing.T, b *PrivilegeBackend, i *gateInstance) {
 			bound(t, b, i)
 			delete(i.entries, podCgroup)
@@ -539,7 +539,7 @@ func TestConfirmPod(t *testing.T) {
 		{name: "the mark's write into a new instance failed", setup: func(t *testing.T, b *PrivilegeBackend, i *gateInstance) {
 			pending(t, b, i)
 			b.pods["u"].bindPending = true
-		}, plan: auditPlan, reason: "last bind"},
+		}, plan: privAuditPlan, reason: "last bind"},
 		{name: "being removed", setup: func(t *testing.T, b *PrivilegeBackend, i *gateInstance) {
 			bound(t, b, i)
 			b.pods["u"].pendingUnbind = true
@@ -708,17 +708,17 @@ func TestBindPodsOrdersStartGateRecords(t *testing.T) {
 		{name: "unselected, bound, equal: refused", mark: strictPlan, bound: true, pods: unselected, seq: ptrSeq(5, 5), stale: true, want: "bound", strict: true, lastSeq: seq(5, 5)},
 		{name: "unselected, bound, newer: unbound", mark: strictPlan, bound: true, pods: unselected, seq: ptrSeq(6, 5), want: "absent"},
 		{name: "same plan, older: bound (sequence-neutral)", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq: ptrSeq(1, 1), want: "bound", strict: true, lastSeq: seq(5, 5)},
-		{name: "same plan, no sequence: bound", mark: auditPlan, pods: []sandboxpolicy.PodBinding{gatePod(auditPlan)}, want: "bound", lastSeq: seq(5, 5)},
+		{name: "same plan, no sequence: bound", mark: privAuditPlan, pods: []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, want: "bound", lastSeq: seq(5, 5)},
 		{name: "same plan, newer: bound, order moves on", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq: ptrSeq(8, 8), want: "bound", strict: true, lastSeq: seq(8, 8)},
-		{name: "Strict to Audit, equal: refused", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(auditPlan)}, seq: ptrSeq(5, 5), stale: true, want: "pending", strict: true, lastSeq: seq(5, 5)},
-		{name: "Strict to Audit, newer: bound to Audit", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(auditPlan)}, seq: ptrSeq(6, 6), want: "bound", lastSeq: seq(6, 6)},
-		{name: "Strict to Audit, no sequence: kept, no error", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(auditPlan)}, want: "pending", strict: true, lastSeq: seq(5, 5)},
-		{name: "Audit to Strict, equal: bound to Strict", mark: auditPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq: ptrSeq(5, 5), want: "bound", strict: true, lastSeq: seq(5, 5)},
-		{name: "Audit to Strict, older: refused", mark: auditPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq: ptrSeq(5, 4), stale: true, want: "pending", lastSeq: seq(5, 5)},
-		{name: "Audit to Strict, no sequence: bound to Strict (a raise)", mark: auditPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan)}, want: "bound", strict: true, lastSeq: seq(5, 5)},
-		{name: "bound Audit to Strict, no sequence: moved (a raise)", mark: auditPlan, bound: true, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan)}, want: "bound", strict: true, lastSeq: seq(5, 5)},
+		{name: "Strict to Audit, equal: refused", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq: ptrSeq(5, 5), stale: true, want: "pending", strict: true, lastSeq: seq(5, 5)},
+		{name: "Strict to Audit, newer: bound to Audit", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq: ptrSeq(6, 6), want: "bound", lastSeq: seq(6, 6)},
+		{name: "Strict to Audit, no sequence: kept, no error", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, want: "pending", strict: true, lastSeq: seq(5, 5)},
+		{name: "Audit to Strict, equal: bound to Strict", mark: privAuditPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq: ptrSeq(5, 5), want: "bound", strict: true, lastSeq: seq(5, 5)},
+		{name: "Audit to Strict, older: refused", mark: privAuditPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq: ptrSeq(5, 4), stale: true, want: "pending", lastSeq: seq(5, 5)},
+		{name: "Audit to Strict, no sequence: bound to Strict (a raise)", mark: privAuditPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan)}, want: "bound", strict: true, lastSeq: seq(5, 5)},
+		{name: "bound Audit to Strict, no sequence: moved (a raise)", mark: privAuditPlan, bound: true, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan)}, want: "bound", strict: true, lastSeq: seq(5, 5)},
 		{name: "Strict to another Strict, no sequence: kept", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan2)}, want: "pending", strict: true, lastSeq: seq(5, 5)},
-		{name: "bound, Strict to Audit, equal: refused", mark: strictPlan, bound: true, pods: []sandboxpolicy.PodBinding{gatePod(auditPlan)}, seq: ptrSeq(5, 5), stale: true, want: "bound", strict: true, lastSeq: seq(5, 5)},
+		{name: "bound, Strict to Audit, equal: refused", mark: strictPlan, bound: true, pods: []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq: ptrSeq(5, 5), stale: true, want: "bound", strict: true, lastSeq: seq(5, 5)},
 		{name: "empty plan keeps the mark", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(sandboxpolicy.Plan{})}, want: "pending", strict: true, lastSeq: seq(5, 5)},
 	}
 	for _, tt := range tests {
@@ -726,7 +726,7 @@ func TestBindPodsOrdersStartGateRecords(t *testing.T) {
 			b, e := newGate(t)
 			i := e.last()
 			// Every plan's slot is ready, so a wanted pod can bind.
-			if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, strictPlan2, auditPlan}); err != nil {
+			if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, strictPlan2, privAuditPlan}); err != nil {
 				t.Fatal(err)
 			}
 			mustMark(t, b, tt.mark, seq(5, 5))
@@ -905,10 +905,10 @@ func TestFailedSequencedMoveRecordsTheTarget(t *testing.T) {
 	ctx := context.Background()
 	b, e := newGate(t)
 	i := e.last()
-	if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, auditPlan}); err != nil {
+	if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, privAuditPlan}); err != nil {
 		t.Fatal(err)
 	}
-	mustMark(t, b, auditPlan, seq(5, 5))
+	mustMark(t, b, privAuditPlan, seq(5, 5))
 	if err := b.EnsurePodBound(ctx, "u"); err != nil {
 		t.Fatal(err)
 	}
@@ -1013,7 +1013,7 @@ func TestReplacementCarriesAPendingMark(t *testing.T) {
 // (currentStrict), and its plan keeps its slot wanted.
 func TestPendingRecordReaders(t *testing.T) {
 	b, _ := newGate(t)
-	mustMark(t, b, auditPlan, seq(1, 1))
+	mustMark(t, b, privAuditPlan, seq(1, 1))
 	if strict, ok := b.currentStrict(podCgroup); !ok || strict {
 		t.Fatalf("Audit pending: %v %v", strict, ok)
 	}
@@ -1134,7 +1134,7 @@ func TestBindPodsRemovesAMissingPodOfAGoneCgroup(t *testing.T) {
 func TestReleasedPodOnlyUnbinds(t *testing.T) {
 	ctx := context.Background()
 	b, e := newGate(t)
-	if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, auditPlan}); err != nil {
+	if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, privAuditPlan}); err != nil {
 		t.Fatal(err)
 	}
 	mustMark(t, b, strictPlan, seq(5, 5))
@@ -1143,14 +1143,14 @@ func TestReleasedPodOnlyUnbinds(t *testing.T) {
 	if err := b.ReleasePod(ctx, "u", podCgroup); err == nil || !b.pods["u"].released {
 		t.Fatalf("release pending: %v", err)
 	}
-	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(auditPlan)}); err != nil {
+	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}); err != nil {
 		t.Fatal(err)
 	}
 	if p := b.pods["u"]; p == nil || !p.pendingUnbind || !p.pendingMark {
 		t.Fatalf("not ready: the release waits, untouched: %+v", p)
 	}
 	i.readyErr = nil
-	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(auditPlan)}); err != nil {
+	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := i.entries[podCgroup]; ok || b.pods["u"] != nil {
