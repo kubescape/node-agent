@@ -1012,7 +1012,7 @@ func (b *nodeOwner[C]) pendingCovered(cgroup uint64, strict, ready bool) bool {
 		// A bound record covers only with a known class (class() counts
 		// an unknown one as Strict, which is fail-closed for a kept
 		// binding, not for a dropped mark).
-		if policies, known := b.combinations[p.combination]; known && (!strict || strictPolicies(policies)) {
+		if policies, known := b.combinations[p.combination]; known && (!strict || b.gateStrict(p.pod.Plan, policies)) {
 			return true
 		}
 	}

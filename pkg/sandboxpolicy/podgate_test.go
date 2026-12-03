@@ -188,6 +188,35 @@ func TestSectionBackendPodGate(t *testing.T) {
 	}
 }
 
+// Copilot #1165 4792384813: a section that GateStrict names has a Strict
+// start gate class although its policies are Audit (MarkPod and ConfirmPod
+// results, and the Unavailable answer); a section it does not name keeps the
+// policy mode.
+func TestSectionBackendGateStrict(t *testing.T) {
+	ctx := context.Background()
+	exec := &fakeBackend{plans: map[string]Plan{}}
+	privilege := &gateBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}}
+	s, err := NewSectionBackend(exec, privilege, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.WithNetwork(&fakeBackend{plans: map[string]Plan{}}, nil) // no pod gate
+	auditPriv := CompiledPolicy{Identity: PolicyIdentity{UID: "p"}, Mode: api.ModeAudit, Privilege: privilegeSection(api.ActionDeny)}
+	auditNet := CompiledPolicy{Identity: PolicyIdentity{UID: "n"}, Mode: api.ModeAudit, Network: &NetworkPlan{}}
+	plan := Plan{Policies: []CompiledPolicy{auditPriv, auditNet}, GateStrict: map[string]bool{SectionPrivilege: true, SectionFile: true}}
+	for _, r := range s.MarkPod(ctx, PodBinding{PodUID: "u", CgroupID: 7, Plan: plan}, Seq{1, 1}) {
+		if r.Strict != (r.Section == SectionPrivilege) {
+			t.Fatalf("MarkPod %s: Strict %v (GateStrict names privilege; file has no policy)", r.Section, r.Strict)
+		}
+	}
+	s.set(SectionPrivilege, nil, errors.New("no privilege image"), "PrivilegeNotConfigured", "")
+	for _, c := range s.ConfirmPod("u", 7, plan) {
+		if c.Strict != (c.Section == SectionPrivilege) {
+			t.Fatalf("ConfirmPod %s: %+v", c.Section, c)
+		}
+	}
+}
+
 // The previous run's pod marks (no policy) are reported to every policy of
 // their section, never hidden and never "policies not known".
 func TestStatusAdoptedPendingMarks(t *testing.T) {
