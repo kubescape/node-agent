@@ -18,10 +18,10 @@
 //       moves to `conns`, keyed by the socket's local address and port; it is
 //       deleted when the socket closes.
 //
-// Checked in this order, each one leaving the call alone: loopback and IPv6
-// link-local destinations, a task whose own cgroup is in `skip`, an unbound
-// task, a binding whose gate is failing open, an `exempt` destination, and a
-// live `bypass` entry of the binding.
+// Checked in this order, each one leaving the call alone: loopback and
+// link-local destinations (IPv4 and IPv6), a task whose own cgroup is in
+// `skip`, an unbound task, a binding whose gate is failing open, an `exempt`
+// destination, and a live `bypass` entry of the binding.
 //
 // The layout of `bindings`, `conns`, `exempt` and `bypass` is a contract with
 // the readers of the pinned maps (layout.go, bypass_map.go). Integers are in
@@ -215,11 +215,11 @@ static __always_inline int is_mapped(const __u32 addr[4])
 	return addr[0] == 0 && addr[1] == 0 && addr[2] == V4_MAPPED;
 }
 
-// is_local reports loopback (127.0.0.0/8, ::1) and IPv6 link-local (fe80::/10).
+// is_local reports loopback (127.0.0.0/8, ::1) and link-local (169.254.0.0/16, fe80::/10).
 static __always_inline int is_local(const __u32 addr[4])
 {
 	if (is_mapped(addr))
-		return (bpf_ntohl(addr[3]) >> 24) == 127;
+		return (bpf_ntohl(addr[3]) >> 24) == 127 || (bpf_ntohl(addr[3]) >> 16) == 0xa9fe;
 	if (addr[0] == 0 && addr[1] == 0 && addr[2] == 0 && addr[3] == bpf_htonl(1))
 		return 1;
 	return (bpf_ntohl(addr[0]) & 0xffc00000) == 0xfe800000;

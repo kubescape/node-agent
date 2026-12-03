@@ -5,10 +5,10 @@
 // outbound connections that the redirect would now send to the gateway (or
 // refuse). The application reconnects, and the new connection is redirected.
 //
-// Left alone, as by the connect hook: loopback and IPv6 link-local
-// destinations, the gateway listener itself (where redirected connections
-// go), `exempt` destinations, live `bypass` entries of the binding, and
-// sockets of a cgroup in `skip`. Inbound connections are left alone too: the
+// Left alone, as by the connect hook: loopback and link-local destinations,
+// the gateway listener itself (where redirected connections go), `exempt`
+// destinations, live `bypass` entries of the binding, and sockets of a cgroup
+// in `skip`. Inbound connections are left alone too: the
 // iterator runs twice, first noting the namespace's listening ports, then
 // killing, and a socket whose local port is listened on is accepted, not
 // connected.
@@ -162,7 +162,7 @@ static __always_inline int left_alone(const __u32 a[4], __u16 dport_net)
 	__u32 zero = 0;
 	int mapped = a[0] == 0 && a[1] == 0 && a[2] == V4_MAPPED;
 
-	if (mapped && (bpf_ntohl(a[3]) >> 24) == 127)
+	if (mapped && ((bpf_ntohl(a[3]) >> 24) == 127 || (bpf_ntohl(a[3]) >> 16) == 0xa9fe))
 		return 1;
 	if (!mapped && a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == bpf_htonl(1))
 		return 1;

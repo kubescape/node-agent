@@ -33,8 +33,8 @@ task, `cgroup/connect4` and `cgroup/connect6` rewrite every TCP connection, on
 any port, to the gateway listener. These are checked first, in this order, and
 each leaves the call alone:
 
-1. a loopback destination (`127.0.0.0/8`, `::1`) or an IPv6 link-local one
-   (`fe80::/10`);
+1. a loopback destination (`127.0.0.0/8`, `::1`) or a link-local one
+   (`169.254.0.0/16`, `fe80::/10`);
 2. a task whose own cgroup is in `skip` (a mesh proxy container, see "Mesh
    proxies");
 3. a task that is not covered;
@@ -101,11 +101,16 @@ starts only after both watches have listed, and adopts the pinned map without
 first emptying it. A write that fails is retried by rewriting the whole map,
 at most every 30 seconds.
 
+Link-local destinations (`169.254.0.0/16`, `fe80::/10`) are left alone too,
+checked in the programs themselves like loopback. NodeLocal DNSCache
+(`169.254.20.10`) and the cloud metadata service (`169.254.169.254`) are
+reached directly, never through the gateway, which could not reach them
+anyway. The kernel `network` rules (`noMetadataService`) stay the control for
+the metadata service.
+
 What stays redirected: private addresses outside these sets (VPC endpoints,
-peered networks), NodeLocal DNSCache's link-local address (add
-`169.254.20.10` to `sandboxPolicyGatewayRedirectExemptCIDRs` for TCP DNS through it),
-and an API server endpoint outside the cluster's ranges, which needs
-`kubernetes-api` in the bypass annotation.
+peered networks, databases in the VPC), and an API server endpoint outside the
+cluster's ranges, which needs `kubernetes-api` in the bypass annotation.
 
 ## Mesh proxies
 
@@ -462,7 +467,7 @@ A connection that a pod opened before it was bound is not redirected, and can
 carry requests for hours. `KillDirect` closes such connections with a
 `bpf_sock_destroy` socket iterator: every outbound TCP connection that the
 redirect would now send to the gateway or refuse. Left alone, by the same
-rules as the connect programs: loopback and IPv6 link-local destinations, the
+rules as the connect programs: loopback and link-local destinations, the
 gateway listener (where redirected connections go), `exempt` destinations,
 live `bypass` entries of the binding, and sockets whose cgroup is in `skip`.
 The destination is read in full, so a real IPv6 connection made while the gate

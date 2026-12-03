@@ -56,6 +56,8 @@ var (
 	otherHost   = netip.MustParseAddr("198.51.100.4")
 	gatewayAddr = netip.MustParseAddrPort("198.51.100.3:18443")
 	loHost      = netip.MustParseAddr("127.0.0.6")
+	llHost      = netip.MustParseAddr("169.254.0.9")
+	nearLLHost  = netip.MustParseAddr("169.253.255.9") // just outside 169.254.0.0/16
 	ext6Host    = netip.MustParseAddr("2001:db8::2")
 	gateway6    = netip.MustParseAddr("2001:db8::3")
 	// envSeq names each env's dummy interface.
@@ -231,6 +233,8 @@ func newEnv(t *testing.T) *env {
 	e.serve(netip.AddrPortFrom(extHost, 8080), "direct-8080")
 	e.serve(netip.AddrPortFrom(otherHost, 443), "direct-other")
 	e.serve(netip.AddrPortFrom(loHost, 443), "loopback")
+	e.serve(netip.AddrPortFrom(llHost, 80), "link-local")
+	e.serve(netip.AddrPortFrom(nearLLHost, 80), "near-link-local")
 	e.serveGateway()
 	return e
 }
@@ -249,7 +253,7 @@ func (e *env) addresses() {
 	ip("link", "add", dev, "type", "dummy")
 	t.Cleanup(func() { _ = exec.Command("ip", "link", "del", dev).Run() })
 	ip("link", "set", dev, "up")
-	for _, a := range []netip.Addr{extHost, otherHost, gatewayAddr.Addr()} {
+	for _, a := range []netip.Addr{extHost, otherHost, gatewayAddr.Addr(), llHost, nearLLHost} {
 		ip("addr", "add", a.String()+"/32", "dev", dev)
 	}
 	for _, a := range []netip.Addr{ext6Host, gateway6} {
@@ -537,6 +541,10 @@ func TestRedirectAllTCP(t *testing.T) {
 	e.expectReply("bound pod, another address", e.reply(bound, boundID, "tcp4", other), "gateway")
 	e.expectReply("bound pod, dual-stack socket", e.reply(bound, boundID, "mapped", ext8080), "gateway")
 	e.expectReply("bound pod, loopback", e.reply(bound, boundID, "tcp4", lo), "loopback")
+	// Link-local (NodeLocal DNSCache, IMDS) goes direct; the address next to the range does not.
+	e.expectReply("bound pod, link-local", e.reply(bound, boundID, "tcp4", netip.AddrPortFrom(llHost, 80)), "link-local")
+	e.expectReply("bound pod, link-local, dual-stack socket", e.reply(bound, boundID, "mapped", netip.AddrPortFrom(llHost, 80)), "link-local")
+	e.expectReply("bound pod, next to link-local", e.reply(bound, boundID, "tcp4", netip.AddrPortFrom(nearLLHost, 80)), "gateway")
 	e.expectReply("bound pod, UDP to 443", e.reply(bound, boundID, "udp4", ext), "error")
 	e.expectReply("bound pod, UDP to 8080", e.reply(bound, boundID, "udp4", ext8080), "sent")
 	e.expectReply("unbound pod", e.reply(unbound, unboundID, "tcp4", ext), "direct")
@@ -927,6 +935,7 @@ func TestKillDirect(t *testing.T) {
 	toExempt := hold(other, "direct-other")
 	toBypassed := hold(ext8080, "direct-8080")
 	toLoopback := hold(lo, "loopback")
+	toLinkLocal := hold(netip.AddrPortFrom(llHost, 80), "link-local")
 	fromProxy := e.hold(proxyDir, podID, ext, "direct")
 	if err := e.redirect.AddExempt(netip.PrefixFrom(otherHost, 32)); err != nil {
 		t.Fatal(err)
@@ -958,7 +967,7 @@ func TestKillDirect(t *testing.T) {
 	if got := beforeBind(); got != resetReply {
 		t.Errorf("pre-bind connection after the kill: %q, want a reset", got)
 	}
-	for name, ended := range map[string]func() string{"exempt": toExempt, "bypassed": toBypassed, "loopback": toLoopback, "skipped container": fromProxy, "through the gateway": afterBind} {
+	for name, ended := range map[string]func() string{"exempt": toExempt, "bypassed": toBypassed, "loopback": toLoopback, "link-local": toLinkLocal, "skipped container": fromProxy, "through the gateway": afterBind} {
 		if got := ended(); got != "still open" {
 			t.Errorf("%s connection after the kill: %q", name, got)
 		}

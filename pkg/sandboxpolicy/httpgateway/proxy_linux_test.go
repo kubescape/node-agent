@@ -421,8 +421,12 @@ func TestProxyOriginalDst(t *testing.T) {
 		if got := p.role(bound, "dial,-,"+pub.String()); got != "reached "+pub.String() {
 			t.Errorf("bound pod to %s: %q", pub, got)
 		}
+		// Link-local is never redirected; the gateway would refuse it.
+		if ll := netip.AddrPortFrom(linkLocalHost, 443); p.role(bound, "dial,-,"+ll.String()) != "reached "+ll.String() {
+			t.Errorf("bound pod to %s: want reached directly", ll)
+		}
 		for _, dst := range []netip.AddrPort{
-			netip.AddrPortFrom(linkLocalHost, 443), netip.AddrPortFrom(clusterIP, 443),
+			netip.AddrPortFrom(clusterIP, 443),
 			netip.AddrPortFrom(podHost, 443), netip.AddrPortFrom(nodeHost, 443),
 		} {
 			before := 0
@@ -678,7 +682,7 @@ func TestProxyPassthroughThroughEnvoy(t *testing.T) {
 			t.Errorf("ClientHello for %s reached another destination: %v -> %v", sni, before, after)
 		}
 	}
-	for _, dst := range []netip.AddrPort{netip.AddrPortFrom(linkLocalHost, 443), netip.AddrPortFrom(clusterIP, 443), netip.AddrPortFrom(podHost, 443)} {
+	for _, dst := range []netip.AddrPort{netip.AddrPortFrom(clusterIP, 443), netip.AddrPortFrom(podHost, 443)} {
 		before := p.hitCount(dst)
 		if got := p.role(bound, "dial,-,"+dst.String()); strings.HasPrefix(got, "reached") {
 			t.Errorf("through Envoy to %s: %q, want reset", dst, got)
