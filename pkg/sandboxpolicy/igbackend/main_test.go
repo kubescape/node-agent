@@ -42,6 +42,18 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// skipUnlessCI skips a test whose host lacks a prerequisite, but fails it in
+// CI: the unit job runs these tests as root on a plain runner (go test -exec
+// "sudo --preserve-env=CI"), where every prerequisite holds, so a skip there
+// would let CI pass without exercising the admission check under test.
+func skipUnlessCI(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("CI") != "" {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 // realPinReset gives a kernel test the real reset until it ends.
 func realPinReset(t *testing.T) {
 	t.Helper()

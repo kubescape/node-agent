@@ -24,7 +24,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	promexporter "go.opentelemetry.io/otel/exporters/prometheus"
 	otellog "go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -54,7 +53,7 @@ func Tracer() trace.Tracer {
 
 // Logger returns the global node-agent Logger.
 func Logger() otellog.Logger {
-	return global.GetLoggerProvider().Logger("node-agent")
+	return otel.GetLoggerProvider().Logger("node-agent")
 }
 
 // Meter returns the global node-agent Meter.

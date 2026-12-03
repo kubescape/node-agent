@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
+
 	mapset "github.com/deckarep/golang-set/v2"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	containerutilsTypes "github.com/inspektor-gadget/inspektor-gadget/pkg/container-utils/types"
@@ -92,6 +94,7 @@ type ContainerWatcher struct {
 
 	// Third party components
 	thirdPartyTracersInitializers mapset.Set[containerwatcher.CustomTracerInitializer]
+	dnsAnswers                    *dnscache.Hook
 	thirdPartyEnricher            containerwatcher.TaskBasedEnricher
 	thirdPartyContainerReceivers  mapset.Set[containerwatcher.ContainerReceiver]
 
@@ -249,6 +252,7 @@ func CreateContainerWatcher(
 
 		// Third party components
 		thirdPartyTracersInitializers: thirdPartyTracers.ThirdPartyTracersInitializers,
+		dnsAnswers:                    thirdPartyTracers.DNSAnswers,
 		thirdPartyEnricher:            thirdPartyEnricher,
 		thirdPartyContainerReceivers:  mapset.NewSet[containerwatcher.ContainerReceiver](),
 
@@ -425,6 +429,7 @@ func (cw *ContainerWatcher) startTracingPipeline(ctx context.Context, collection
 		cw.processTreeManager,
 		cw.gadgetRuntime,
 	)
+	tracerFactory.DNSAnswers = cw.dnsAnswers
 
 	// Initialize tracer manager
 	tracerManagerV2 := NewTracerManager(cw.cfg, tracerFactory)

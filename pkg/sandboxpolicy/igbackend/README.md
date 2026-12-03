@@ -13,8 +13,8 @@ actual detach and release; failed cleanup remains owned and retryable. The
 trusted containerd client closes only after every lease has been consumed.
 
 The combined lease pins the exact proc allocation, cgroup, workload mount
-namespace, initial-host PID/mount namespaces, stable root and complete lower
-image inode index. It authenticates containerd task/image/CRI metadata, never
+namespace, initial-host PID/mount/user namespaces (the workload must share the
+host user namespace), stable root and complete lower image inode index. It authenticates containerd task/image/CRI metadata, never
 policy annotations. The protected socket and administrator host mounts are
 trusted deployment inputs, not proven authentic merely by their path names.
 No inferred helper exemptions exist.
@@ -58,15 +58,23 @@ generation before `PublishCompiled`, and retry stale compilations a bounded
 number of times. The binding's route scope (its registration's scope cookie) is
 recorded before anything is staged. A publication whose outcome is unknown
 stays pending with its staging (Resume republishes it, AbortPending discards
-it). Verdict events are demultiplexed by the bound cgroup (so events between
-the kernel commit and its receipt are delivered), must carry the registered
-scope, and are translated from route generations to backend generations;
-stopped bindings tombstone their (cgroup, scope), so a reused cgroup ID never
-receives a retired binding's in-flight events. A first publication whose
-outcome is unknown (`fullruntime.ErrSharedPublishUnknown`) carries the scope IG
-minted for it; that scope is kept only so Stop tombstones it too (the latched
-route's late events are dropped, not reported as unbound), and never
-attributes an event. Unbound-cgroup reports are
+it). A refused root-task adoption (`fullruntime.ErrSharedAdoptionRefused`) or
+a withdrawn route (`fullruntime.ErrSharedBindingWithdrawn`) is terminal: the
+instance discards its pending publication, latches IG's refusal
+(`FullTerminalReporter`) and refuses every later publication without calling
+IG; `FullBackend.Replace` then keeps the instance until Withdraw and returns a
+`sandboxpolicy.ExecBindingTerminalError` on every call. It is Audit only while
+the current plan is Audit-only, the first published plan (whose class IG froze
+for the route) and the refused plan were Audit-only, and IG's refusal was not
+Strict. Verdict events are demultiplexed by the bound cgroup (so events
+between the kernel commit and its receipt are delivered), must carry the
+registered scope, and are translated from route generations to backend
+generations; stopped bindings tombstone their (cgroup, scope), so a reused
+cgroup ID never receives a retired binding's in-flight events. A first
+publication whose outcome is unknown (`fullruntime.ErrSharedPublishUnknown`)
+carries the scope IG minted for it; that scope is kept only so Stop tombstones
+it too (the latched route's late events are dropped, not reported as unbound),
+and never attributes an event. Unbound-cgroup reports are
 rate-limited. Shared events must carry a nonzero `load_epoch` (a missing or
 zero epoch is refused); consumers key an exec on `Verdict.LoadEpoch`,
 `TaskCookie` and `ExecID` together, since task cookies restart on every load.

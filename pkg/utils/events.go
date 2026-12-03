@@ -221,6 +221,10 @@ type OpenEvent interface {
 	GetFlags() []string
 	GetFlagsRaw() uint32
 	GetFullPath() string
+	// GetNsPID returns the process ID (thread group) as seen in the
+	// process's own PID namespace when the open happened: the number it
+	// sees for itself in /proc. 0 means unknown.
+	GetNsPID() uint32
 	GetPath() string
 	IsDir() bool
 }
@@ -257,6 +261,8 @@ const (
 	BpfEventType          EventType = "bpf"
 	CapabilitiesEventType EventType = "capabilities"
 	DnsEventType          EventType = "dns"
+	// DnsGatewayEventType keys the sandbox gateway's own DNS tracer; its events never enter the queue.
+	DnsGatewayEventType EventType = "dnsGateway"
 	// DnsQueryRuleEventType is not a tracer event type. It is the rule-selection
 	// alias for DNS queries and error responses forwarded to the rule manager
 	// (see RuleEventType); such events still report DnsEventType from
