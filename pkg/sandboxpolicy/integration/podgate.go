@@ -178,6 +178,12 @@ type podGate struct {
 	// write decided after it (a release, a new sandbox's mark), never over
 	// one. Taken before podMu, never under it.
 	writeMu sync.RWMutex
+	// sent are the pods a refresh sent with a plan (merge), by pod UID, with
+	// the cgroup sent: the pods whose binding an authoritative Unselected
+	// classification unmarks (unmarkDeselected; owner batch 8, Copilot
+	// #1165 4790513686). An entry goes when an unmark of that cgroup is
+	// accepted, when the pod is released, or when its cgroup is proven gone.
+	sent map[types.UID]uint64
 }
 
 type releasedEntry struct {
@@ -187,7 +193,7 @@ type releasedEntry struct {
 
 func newPodGate(ctx context.Context, backend gateBackend, gone func(uint64) bool) *podGate {
 	ctx, cancel := context.WithCancel(ctx)
-	return &podGate{backend: backend, ctx: ctx, cancel: cancel, gone: gone, pods: map[types.UID]*gatePod{}, tombstones: map[string]tombstone{}, workers: map[types.UID]*podWorker{}}
+	return &podGate{backend: backend, ctx: ctx, cancel: cancel, gone: gone, pods: map[types.UID]*gatePod{}, tombstones: map[string]tombstone{}, workers: map[types.UID]*podWorker{}, sent: map[types.UID]uint64{}}
 }
 
 // classificationPlan is the pod plan of a Selected classification: the
@@ -531,13 +537,29 @@ func (g *podGate) Unmark(ctx context.Context, sb gateSandbox, seq sandboxpolicy.
 		g.podMu.Unlock()
 		return errNoCgroup
 	}
-	job := g.enqueueLocked(sb.UID, &gateJob{
+	job := g.enqueueUnmarkLocked(sb.UID, cgroupID, seq)
+	g.podMu.Unlock()
+	res, err := await(ctx, job, deadline)
+	if err != nil {
+		return err
+	}
+	return replyError(res.err)
+}
+
+// enqueueUnmarkLocked queues the pod's UnmarkPod at seq on its worker (the
+// handlers' Unmark and the refresh's unmarkDeselected share it). Runs under
+// podMu.
+func (g *podGate) enqueueUnmarkLocked(uid types.UID, cgroupID uint64, seq sandboxpolicy.Seq) *gateJob {
+	return g.enqueueLocked(uid, &gateJob{
 		key: fmt.Sprintf("unmark/%d/%d/%d", cgroupID, seq.Config, seq.Input),
 		run: func(ctx context.Context) gateResult {
-			err := g.backend.UnmarkPod(ctx, sb.UID, cgroupID, seq)
+			err := g.backend.UnmarkPod(ctx, uid, cgroupID, seq)
 			g.podMu.Lock()
 			defer g.podMu.Unlock()
-			p := g.pods[sb.UID]
+			if err == nil && g.sent[uid] == cgroupID {
+				delete(g.sent, uid) // its binding is gone: nothing left to unmark
+			}
+			p := g.pods[uid]
 			switch {
 			case p == nil || p.released:
 			case err == nil:
@@ -561,12 +583,37 @@ func (g *podGate) Unmark(ctx context.Context, sb gateSandbox, seq sandboxpolicy.
 			return gateResult{err: err}
 		},
 	})
-	g.podMu.Unlock()
-	res, err := await(ctx, job, deadline)
-	if err != nil {
-		return err
+}
+
+// deselectCandidates are the pods a refresh sent with a plan and no
+// accepted unmark has removed since (sent), by pod UID.
+func (g *podGate) deselectCandidates() map[types.UID]uint64 {
+	g.podMu.Lock()
+	defer g.podMu.Unlock()
+	return maps.Clone(g.sent)
+}
+
+// unmarkDeselected queues, without waiting, the UnmarkPod of a pod that an
+// authoritative classification at seq found Unselected while it is still
+// scheduled (owner batch 8, Copilot #1165 4790513686): the refresh's
+// counterpart of Unmark. The backend orders it (a loosening applies only at
+// a strictly newer sequence), so a mark or bind at a newer sequence wins
+// whichever runs first. An entry whose plan is newer than seq, a released
+// pod and a pod with no known cgroup are left alone.
+func (g *podGate) unmarkDeselected(uid types.UID, seq sandboxpolicy.Seq) {
+	g.podMu.Lock()
+	defer g.podMu.Unlock()
+	cgroupID, ok := g.sent[uid]
+	if p := g.pods[uid]; p != nil {
+		if p.released || (len(p.plan.Policies) > 0 && seq.Compare(p.seq) != sandboxpolicy.SeqNewer) {
+			return
+		}
+		cgroupID = cmp.Or(p.sandbox.CgroupID, cgroupID)
 	}
-	return replyError(res.err)
+	if !ok || cgroupID == 0 {
+		return
+	}
+	g.enqueueUnmarkLocked(uid, cgroupID, seq)
 }
 
 // ReleaseSandbox is RemovePodSandbox: it tombstones the sandbox ID first, so
@@ -623,6 +670,7 @@ func (g *podGate) ReleaseSandbox(ctx context.Context, sb gateSandbox, deadline t
 	}
 	g.releases++
 	p.released, p.releasedAt = true, g.releases
+	delete(g.sent, sb.UID) // the release removes its binding
 	// A sandbox whose cgroup was not resolved releases the pod's known one.
 	p.sandbox.CgroupID = cmp.Or(cgroupID, p.sandbox.CgroupID)
 	job := g.enqueueReleaseLocked(sb.UID, p.sandbox.CgroupID, false)
@@ -746,6 +794,11 @@ func (g *podGate) merge(pods []sandboxpolicy.PodBinding, seq sandboxpolicy.Seq, 
 		}
 		return 0
 	})
+	for _, p := range out {
+		if len(p.Plan.Policies) > 0 && p.CgroupID != 0 {
+			g.sent[p.PodUID] = p.CgroupID
+		}
+	}
 	return out, g.releases
 }
 
@@ -785,6 +838,9 @@ func (g *podGate) prune() {
 	for _, t := range g.tombstones {
 		cgroups[t.cgroupID] = false
 	}
+	for _, id := range g.sent {
+		cgroups[id] = false
+	}
 	g.podMu.Unlock()
 	found := false
 	for id := range cgroups {
@@ -818,6 +874,11 @@ func (g *podGate) prune() {
 		kept = append(kept, id)
 	}
 	g.tombOrder = kept
+	for uid, id := range g.sent {
+		if cgroups[id] {
+			delete(g.sent, uid)
+		}
+	}
 }
 
 // cgroups are the pod cgroups the entry tracks.
