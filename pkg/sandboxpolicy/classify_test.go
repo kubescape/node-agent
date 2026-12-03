@@ -920,3 +920,64 @@ func TestClassifyIdentityDefaultSurvivesExpansion(t *testing.T) {
 		t.Fatalf("Audit identity default: %+v", got)
 	}
 }
+
+// PodPlansAt names in GateStrict a section that an Audit policy enforces
+// through a rule or default override, so a refresh does not bring a Strict
+// pending mark down to Audit. A section that a policy enforces by its mode,
+// or that only Audit modes cover, is not named.
+func TestPodPlansAtGateStrict(t *testing.T) {
+	b := Binding{PodUID: "pod", Namespace: "ns", PodName: "pod", ContainerName: "app", Kind: "regular", PodLabels: map[string]string{"app": "test"}}
+	audit := policy("audit", "ns")
+	audit.Spec.PolicySpec = fileSpec(api.ActionAllow, api.FileRule{Rule: api.Rule{Name: "no-etc", Action: api.ActionDeny, Mode: api.RuleEnforce}, Target: api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/etc/**"}}, Access: []string{"write"}}})
+	audit.Spec.Mode = api.ModeAudit
+	audit.Spec.Privilege = privilegeSection(api.ActionAllow)
+	audit.Spec.HTTP = httpSection("")
+	plans, _, ok := syncedController(t, audit).PodPlansAt([]Binding{b})
+	if got := plans["pod"].GateStrict; !ok || len(got) != 1 || !got[SectionFile] {
+		t.Fatalf("Audit policy with an enforce file rule: %v %+v", ok, plans["pod"])
+	}
+	enforce := policy("enforce", "ns")
+	enforce.Spec.PolicySpec = fileSpec(api.ActionAllow, api.FileRule{Rule: api.Rule{Name: "no-etc", Action: api.ActionDeny, Mode: api.RuleEnforce}, Target: api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/etc/**"}}, Access: []string{"write"}}})
+	plans, _, ok = syncedController(t, enforce).PodPlansAt([]Binding{b})
+	if got := plans["pod"].GateStrict; !ok || len(plans["pod"].Policies) != 1 || len(got) != 0 {
+		t.Fatalf("enforce policy: %v %+v", ok, plans["pod"])
+	}
+	// A last-good version kept for a policy that now fails: its overrides
+	// are not known, so its sections are named (fail-closed).
+	priv := privPolicy("priv", "ns")
+	priv.Spec.Mode = api.ModeAudit
+	priv.Spec.Exec = nil
+	c := syncedController(t, priv)
+	if plans, _, ok = c.PodPlansAt([]Binding{b}); !ok || len(plans["pod"].Policies) != 1 || len(plans["pod"].GateStrict) != 0 {
+		t.Fatalf("Audit privilege: %v %+v", ok, plans["pod"])
+	}
+	broken := priv.DeepCopy()
+	broken.Generation = 2
+	broken.Spec.Containers = nil
+	c.ModifyHandler(context.Background(), broken)
+	plans, _, ok = c.PodPlansAt([]Binding{b})
+	if got := plans["pod"]; !ok || len(got.Policies) != 1 || got.Policies[0].Identity.Generation != 1 || len(got.GateStrict) != 1 || !got.GateStrict[SectionPrivilege] {
+		t.Fatalf("last-good version: %v %+v", ok, got)
+	}
+}
+
+// ClassifyPod's section plan carries the same GateStrict as PodPlansAt: an
+// Audit policy's enforce file rule names file, in the file plan only.
+func TestClassifySectionPlanGateStrict(t *testing.T) {
+	audit := policy("audit", "ns")
+	audit.Spec.PolicySpec = fileSpec(api.ActionAllow, api.FileRule{Rule: api.Rule{Name: "no-etc", Action: api.ActionDeny, Mode: api.RuleEnforce}, Target: api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/etc/**"}}, Access: []string{"write"}}})
+	audit.Spec.Mode = api.ModeAudit
+	audit.Spec.Privilege = privilegeSection(api.ActionAllow)
+	pod, facts := testPod("ns", "pod")
+	got := classifyOne(t, syncedController(t, audit), pod, facts)
+	f, p := got.Sections[SectionFile], got.Sections[SectionPrivilege]
+	if got.Class != PodSelected || !f.Strict || len(f.Plan.GateStrict) != 1 || !f.Plan.GateStrict[SectionFile] || p.Strict || len(p.Plan.GateStrict) != 0 {
+		t.Fatalf("section plans: file %+v privilege %+v", f, p)
+	}
+	enforce := audit.DeepCopy()
+	enforce.Spec.Mode = api.ModeEnforce
+	got = classifyOne(t, syncedController(t, enforce), pod, facts)
+	if f := got.Sections[SectionFile]; !f.Strict || len(f.Plan.GateStrict) != 0 {
+		t.Fatalf("enforce policy: %+v", f)
+	}
+}

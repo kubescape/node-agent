@@ -476,6 +476,8 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 		strict := slices.ContainsFunc(plan.Policies, func(p CompiledPolicy) bool {
 			return p.Mode == api.ModeEnforce || enforceOverride(selecting[p.Identity.UID], sec.name)
 		})
+		// The plan holds this section only, so only it can be named.
+		plan.GateStrict = gateStrictSections(plan, snap.policies)
 		out.Sections[sec.name] = SectionPlan{Plan: plan, Digest: SectionDigest(plan, sec.name), Strict: strict}
 	}
 	return out
