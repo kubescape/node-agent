@@ -131,13 +131,18 @@ func (t *ExemptTable) Detach() {
 }
 
 // Sync rewrites the map after a failed write, at most once per backoff.
-func (t *ExemptTable) Sync() error {
+// Without prune it only adds, and stays dirty for a later Sync that may.
+func (t *ExemptTable) Sync(prune bool) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.sink == nil || !t.dirty || t.now().Sub(t.lastSync) < exemptResyncBackoff {
 		return nil
 	}
-	return t.syncLocked(true)
+	err := t.syncLocked(prune)
+	if !prune {
+		t.dirty = true
+	}
+	return err
 }
 
 func (t *ExemptTable) syncLocked(prune bool) error {

@@ -78,6 +78,22 @@ type gatewayExempt struct {
 	pods cache.Indexer
 }
 
+// podAddrs returns the addresses of every pod in the watch's cache (nil before the watch).
+func (e *gatewayExempt) podAddrs() []netip.Addr {
+	if e == nil || e.pods == nil {
+		return nil
+	}
+	var out []netip.Addr
+	for _, obj := range e.pods.List() {
+		if pod, ok := obj.(*corev1.Pod); ok {
+			for _, p := range podPrefixes(pod) {
+				out = append(out, p.Addr())
+			}
+		}
+	}
+	return out
+}
+
 // meshProxy reports whether a container is a mesh proxy its pod's mesh injected.
 func (e *gatewayExempt) meshProxy(namespace, pod, container string) bool {
 	if e == nil || e.pods == nil {

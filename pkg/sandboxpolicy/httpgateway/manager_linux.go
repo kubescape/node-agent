@@ -96,6 +96,11 @@ type Manager struct {
 	annotations map[string]parsedBypass
 	// proxyKick is when the probe last asked for a refresh for an unlimited gateway pod (unix ns).
 	proxyKick atomic.Int64
+	// proxyState is the outcome of the last refreshProxy (nil: none yet).
+	proxyState atomic.Pointer[proxyState]
+
+	// rangesRead: the Exempt hook has answered once; until then nothing adopted is pruned.
+	rangesRead atomic.Bool
 
 	// skipMu orders the container events' skip writes with the reconcile's.
 	skipMu sync.Mutex
@@ -151,6 +156,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			m.report(fmt.Errorf("httpgateway: exempt ranges (the pinned entries stay): %w", err))
 			prune = false
 		} else {
+			m.rangesRead.Store(true)
 			m.report(opts.ExemptTable.Set(exemptRangesSource, set))
 		}
 	}
@@ -269,10 +275,12 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		if set, err := m.opts.Exempt(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("httpgateway: exempt ranges (the last set stays): %w", err))
 		} else {
+			m.rangesRead.Store(true)
 			errs = append(errs, m.opts.ExemptTable.Set(exemptRangesSource, set))
 		}
 	}
-	errs = append(errs, m.opts.ExemptTable.Sync())
+	// Entries an earlier process left are pruned only once the ranges have been read.
+	errs = append(errs, m.opts.ExemptTable.Sync(m.opts.Exempt == nil || m.rangesRead.Load()))
 	if m.opts.Skips != nil {
 		errs = append(errs, m.syncSkips())
 	}

@@ -115,11 +115,11 @@ func TestExemptTableAttachWithoutPrune(t *testing.T) {
 	if got := m.sorted(); !slices.Equal(got, pfx("10.0.0.5/32", "10.96.0.0/12")) {
 		t.Errorf("without prune %v: the adopted range must stay", got)
 	}
-	if err := table.Sync(); err != nil || len(m.set) != 2 {
+	if err := table.Sync(true); err != nil || len(m.set) != 2 {
 		t.Errorf("a sync inside the backoff touched the map: %v %v", m.sorted(), err)
 	}
 	clock = clock.Add(exemptResyncBackoff)
-	if err := table.Sync(); err != nil {
+	if err := table.Sync(true); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.sorted(); !slices.Equal(got, pfx("10.0.0.5/32")) {
@@ -141,7 +141,7 @@ func TestExemptTableFailedWriteIsRetried(t *testing.T) {
 	}
 	m.failAdd = false
 	clock = clock.Add(exemptResyncBackoff)
-	if err := table.Sync(); err != nil {
+	if err := table.Sync(true); err != nil {
 		t.Fatal(err)
 	}
 	if !m.set[netip.MustParsePrefix("10.0.0.5/32")] {
@@ -149,7 +149,37 @@ func TestExemptTableFailedWriteIsRetried(t *testing.T) {
 	}
 	adds := m.adds
 	clock = clock.Add(exemptResyncBackoff)
-	if err := table.Sync(); err != nil || m.adds != adds {
+	if err := table.Sync(true); err != nil || m.adds != adds {
 		t.Errorf("a clean table rewrote the map: %d adds, %v", m.adds-adds, err)
+	}
+}
+
+// Without prune, a sync only adds: adopted entries stay while the ranges are unknown.
+func TestExemptTableSyncWithoutPrune(t *testing.T) {
+	m := &fakeExempt{set: map[netip.Prefix]bool{netip.MustParsePrefix("10.96.0.0/12"): true}}
+	clock := time.Unix(1000, 0)
+	table := NewExemptTable()
+	table.now = func() time.Time { return clock }
+	if err := table.Attach(m, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := table.Set("pod/ns/a", pfx("10.0.0.5/32")); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		clock = clock.Add(exemptResyncBackoff)
+		if err := table.Sync(false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := m.sorted(); !slices.Equal(got, pfx("10.0.0.5/32", "10.96.0.0/12")) {
+		t.Errorf("after syncs without prune: %v", got)
+	}
+	clock = clock.Add(exemptResyncBackoff)
+	if err := table.Sync(true); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.sorted(); !slices.Equal(got, pfx("10.0.0.5/32")) {
+		t.Errorf("after a sync with prune: %v", got)
 	}
 }

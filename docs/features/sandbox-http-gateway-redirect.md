@@ -97,10 +97,14 @@ The watches update the map on each event, one entry at a time. An address
 that two objects give (a pod's address while the pod that had it is still
 being deleted) stays until both drop it. A new pod that is not in the map yet
 is redirected for a moment, so the race errs toward inspection, never toward
-bypass. The service ranges are read at most every 30 seconds. The manager
-starts only after both watches have listed, and adopts the pinned map without
-first emptying it. A write that fails is retried by rewriting the whole map,
-at most every 30 seconds.
+bypass. The service ranges are read at most every 30 seconds, and a failed
+read is retried after 5 seconds. The manager starts only after both watches
+have listed, and fills the map before the programs are attached. It adopts
+the pinned map without first emptying it: until the service ranges and the
+API server's ClusterIP have been read once, nothing in the map is removed, so
+a restart while the API server is away keeps the service ranges exempt. A
+write that fails is retried by rewriting the whole map, at most every 30
+seconds.
 
 Link-local destinations (`169.254.0.0/16`, `fe80::/10`) are left alone too,
 checked in the programs themselves like loopback. NodeLocal DNSCache
@@ -418,9 +422,11 @@ VPC-routed CNI (EKS VPC CNI) nodes have no pod range, and the service range
 needs `list` on `networking.k8s.io/servicecidrs`, which the chart's node-agent
 ClusterRole does not grant yet. Where detection fails, the operator sets
 `sandboxPolicyGatewayProxyDeniedCIDRs`, which only adds to the gateway pod
-deny set; with it set, no range counts as missing. It does not exempt anything
-from the redirect. A
-range that is still unknown is reported: a warning in the log, the gauge
+deny set. It does not exempt anything from the redirect. It stands in for a
+range detection misses only when it covers the addresses known to be in that
+range: every pod address the cluster-wide pod watch knows (at least one) for
+the pod range, and the API server's ClusterIP for the service range. A
+range that is still unknown and not covered is reported: a warning in the log, the gauge
 `node_agent.sandbox_gateway.cluster_range_missing` (`part` = `pods` or
 `services`), and the gate counts the gateway as down, so no connection is
 redirected into a gateway whose limit has that hole. Each `proxy_deny` entry
@@ -456,11 +462,13 @@ is. A gateway pod is never bound by the redirect. The links are pinned
 (`link_proxy_<cgroup id>_<program>`), so the limit stays while node-agent is
 down, and a gateway pod that is gone is released at the next reconcile.
 
-The health gate counts the gateway as down while any gateway pod on the node,
-including one that is still starting, has no limit attached, or no gateway pod
-has one. A new gateway pod therefore gets no redirected connection before its
-limit is in place; a probe that finds one unlimited asks for a reconcile, at
-most once per reconcile interval.
+The health gate counts the gateway as down while the last reconcile found a
+gateway pod on the node, including one that is still starting, with no limit
+attached, found no gateway pod with one, or found the spec not ready. Each
+probe uses that result and only checks that the links are still attached; it
+lists nothing. A probe that finds the gateway unlimited asks for a reconcile,
+at most once per reconcile interval, and a new gateway pod is seen at the next
+reconcile (one runs on every pod change).
 
 The programs need Linux 5.7 (`cgroup/getsockopt` and cgroup links) and
 `openat2`; the gateway as a whole needs 6.5. On an older kernel the redirect

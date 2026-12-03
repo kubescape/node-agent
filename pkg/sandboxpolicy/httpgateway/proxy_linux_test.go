@@ -888,17 +888,22 @@ func TestProxyProbeKickRateLimited(t *testing.T) {
 	}
 }
 
-// TestProxyReadiness: the probe reports the gateway unlimited until every gateway pod cgroup has the programs.
+// TestProxyReadiness: the probe reports the gateway unlimited until a refresh
+// has attached the limit to every gateway pod cgroup, and again as soon as a
+// link goes; it never asks Proxy itself.
 func TestProxyReadiness(t *testing.T) {
 	p := newProxyEnv(t)
 	deny, _ := ProxyDenySet(nil, nil, nil, nil)
 	cgroups := []string{rel(p.proxy)}
+	var notReady []string
+	calls := 0
 	m := &Manager{redirect: p.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
-		return ProxySpec{Cgroups: cgroups, Deny: deny}, nil
+		calls++
+		return ProxySpec{Cgroups: cgroups, Deny: deny, NotReady: notReady}, nil
 	}}}
 	probe := limitedProber{Prober: proberFunc(func(context.Context) Health { return Health{Envoy: true, Processor: true} }), m: m}
 	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
-		t.Error("healthy before the limit was attached")
+		t.Error("healthy before any refresh")
 	}
 	select {
 	case <-m.kick:
@@ -911,23 +916,37 @@ func TestProxyReadiness(t *testing.T) {
 	if h := probe.Probe(context.Background()); h.ProxyUnlimited {
 		t.Error("unlimited after the limit was attached")
 	}
-	// A second gateway pod (a rolling update) is not limited yet.
-	second, _ := p.mkcgroup("proxy-next")
-	cgroups = append(cgroups, rel(second))
+	// A link that goes is seen by the next probe, with no refresh.
+	if err := p.redirect.ReplaceProxyCgroups(nil); err != nil {
+		t.Fatal(err)
+	}
+	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
+		t.Error("healthy after the limit was detached")
+	}
+	// A second gateway pod (a rolling update) whose cgroup cannot be attached yet.
+	cgroups = append(cgroups, rel(p.cgroup)+"/proxy-next-missing")
+	if err := m.refreshProxy(context.Background()); err == nil {
+		t.Error("a missing gateway pod cgroup was attached")
+	}
 	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
 		t.Error("healthy while the new gateway pod has no limit")
 	}
 	cgroups = nil
+	_ = m.refreshProxy(context.Background())
 	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
 		t.Error("healthy with no gateway pod limited at all")
 	}
-	cgroups = []string{rel(p.proxy)}
-	notReady := []string{"the pod range is unknown"}
-	m.opts.Proxy = func(context.Context) (ProxySpec, error) {
-		return ProxySpec{Cgroups: cgroups, Deny: deny, NotReady: notReady}, nil
-	}
+	cgroups, notReady = []string{rel(p.proxy)}, []string{"the pod range is unknown"}
+	_ = m.refreshProxy(context.Background())
 	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
 		t.Error("healthy while the spec is not ready")
+	}
+	refreshes := calls
+	for range 5 {
+		_ = probe.Probe(context.Background())
+	}
+	if calls != refreshes {
+		t.Errorf("the probe asked Proxy %d times", calls-refreshes)
 	}
 }
 

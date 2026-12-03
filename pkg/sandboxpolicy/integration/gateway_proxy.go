@@ -29,6 +29,9 @@ import (
 // gatewayRangesTTL is how long one read of the cluster ranges serves the exempt set and the gateway pod limit.
 const gatewayRangesTTL = 30 * time.Second
 
+// gatewayRangesRetry is how soon a failed read is tried again.
+const gatewayRangesRetry = 5 * time.Second
+
 // gatewayRanges reads the cluster ranges at most once per TTL and reports a missing part loudly.
 type gatewayRanges struct {
 	reader  *ClusterCIDRReader
@@ -42,34 +45,72 @@ type gatewayRanges struct {
 	at      time.Time
 	last    sandboxpolicy.ClusterCIDRs
 	missing map[string]bool
-	// apiIPs are the kubernetes.default ClusterIPs, read at apiAt.
+	// apiIPs are the kubernetes.default ClusterIPs, read at apiAt (apiOK: read once).
 	apiIPs []netip.Addr
 	apiAt  time.Time
+	apiOK  bool
+	// failed: the last read of the ranges (or of the ClusterIPs) failed.
+	failed, apiFailed bool
+}
+
+// fresh reports whether a read at `at` still serves: a good one for the TTL, a failed one for the retry time.
+func (g *gatewayRanges) fresh(at time.Time, failed bool) bool {
+	ttl := gatewayRangesTTL
+	if failed {
+		ttl = gatewayRangesRetry
+	}
+	return !at.IsZero() && g.now().Sub(at) < ttl
 }
 
 // kubernetesClusterIPs returns the default/kubernetes ClusterIPs, read at most once per TTL; a failed read keeps the last ones.
 func (g *gatewayRanges) kubernetesClusterIPs(ctx context.Context) ([]netip.Addr, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.apiAt.IsZero() && g.now().Sub(g.apiAt) < gatewayRangesTTL {
+	if g.fresh(g.apiAt, g.apiFailed) {
 		return g.apiIPs, nil
 	}
 	g.apiAt = g.now()
 	svc, err := g.client.CoreV1().Services(metav1.NamespaceDefault).Get(ctx, "kubernetes", metav1.GetOptions{ResourceVersion: "0"})
+	g.apiFailed = err != nil
 	if err != nil {
 		return g.apiIPs, fmt.Errorf("get default/kubernetes: %w", err)
 	}
-	g.apiIPs = serviceIPs(svc)
+	g.apiIPs, g.apiOK = serviceIPs(svc), true
 	return g.apiIPs, nil
+}
+
+// redirectExempt is the manager's Exempt hook. It fails until the service
+// ranges and the kubernetes.default ClusterIPs have been read once, so the
+// manager keeps adopted entries instead of pruning them.
+func (g *gatewayRanges) redirectExempt(ctx context.Context, configured []string, report func(error)) ([]netip.Prefix, error) {
+	cluster, _, svcKnown, readErr := g.read(ctx)
+	if readErr != nil {
+		report(fmt.Errorf("sandbox gateway redirect: cluster ranges: %w", readErr))
+	}
+	api, apiErr := g.kubernetesClusterIPs(ctx)
+	if apiErr != nil {
+		report(fmt.Errorf("sandbox gateway redirect: %w", apiErr))
+	}
+	g.mu.Lock()
+	apiOK := g.apiOK
+	g.mu.Unlock()
+	if !svcKnown || !apiOK {
+		return nil, fmt.Errorf("the service ranges or the API server's ClusterIP have not been read yet")
+	}
+	set, bad := redirectExemptRanges(cluster.Services, api, configured)
+	if len(bad) > 0 {
+		report(fmt.Errorf("sandbox gateway redirect: exempt ranges that do not parse: %v", bad))
+	}
+	return set, nil
 }
 
 // read returns the ranges, which parts detection ever read in this process, and the error of a read made by this call.
 func (g *gatewayRanges) read(ctx context.Context) (ranges sandboxpolicy.ClusterCIDRs, podsKnown, svcKnown bool, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.at.IsZero() || g.now().Sub(g.at) >= gatewayRangesTTL {
+	if !g.fresh(g.at, g.failed) {
 		g.last, err = g.reader.Read(ctx, g.client)
-		g.at = g.now()
+		g.at, g.failed = g.now(), err != nil
 		g.observeMissing(err)
 	}
 	podsKnown, svcKnown = g.reader.Known()
@@ -102,7 +143,9 @@ type gatewayProxy struct {
 	selector  labels.Selector
 	allow     []httpgateway.ProxyAllow
 	extraDeny []string // sandboxPolicyGatewayProxyDeniedCIDRs, for ranges detection misses
-	ranges    *gatewayRanges
+	// podIPs returns the pod addresses the cluster-wide pod watch knows (nil: none known).
+	podIPs func() []netip.Addr
+	ranges *gatewayRanges
 	// nodes and pods are informer caches (nil: the API server is asked).
 	nodes corelisters.NodeLister
 	pods  corelisters.PodLister
@@ -235,17 +278,52 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 	// Detection that is not good now keeps that range's entries, configured override or not.
 	out.KeepPods, out.KeepServices = !podsKnown || len(badPods) > 0, !svcKnown || len(badSvc) > 0
 	// A range neither detected nor configured leaves the limit open there: the gateway counts as down.
-	if len(podRanges) == 0 && len(g.extraDeny) == 0 {
-		out.NotReady = append(out.NotReady, "the pod range is unknown; set sandboxPolicyGatewayProxyDeniedCIDRs")
+	// A configured range stands in for a missing one only when it covers the addresses known to be in it.
+	if len(podRanges) == 0 {
+		var podIPs []netip.Addr
+		if g.podIPs != nil {
+			podIPs = g.podIPs()
+		}
+		if !coveredBy(g.extraDeny, podIPs) {
+			out.NotReady = append(out.NotReady, "the pod range is unknown and sandboxPolicyGatewayProxyDeniedCIDRs does not cover the pods' addresses")
+		}
 	}
-	if len(svcRanges) == 0 && len(g.extraDeny) == 0 {
-		out.NotReady = append(out.NotReady, "the service range is unknown; set sandboxPolicyGatewayProxyDeniedCIDRs")
+	if len(svcRanges) == 0 {
+		api, err := g.ranges.kubernetesClusterIPs(ctx)
+		if err != nil {
+			g.report(fmt.Errorf("gateway pod limit: %w", err))
+		}
+		if !coveredBy(g.extraDeny, api) {
+			out.NotReady = append(out.NotReady, "the service range is unknown and sandboxPolicyGatewayProxyDeniedCIDRs does not cover the API server's ClusterIP")
+		}
 	}
 	out.Allow = slices.Clone(g.allow)
 	if a, ok := apiServerAllow(); ok {
 		out.Allow = append(out.Allow, a)
 	}
 	return out, nil
+}
+
+// coveredBy reports whether every address is inside one of the ranges; no address proves nothing.
+func coveredBy(ranges []string, addrs []netip.Addr) bool {
+	if len(addrs) == 0 {
+		return false
+	}
+	var prefixes []netip.Prefix
+	for _, r := range ranges {
+		if p, err := netip.ParsePrefix(r); err == nil {
+			prefixes = append(prefixes, p)
+		} else if a, err := netip.ParseAddr(r); err == nil {
+			prefixes = append(prefixes, netip.PrefixFrom(a, a.BitLen()))
+		}
+	}
+	for _, a := range addrs {
+		a = a.Unmap()
+		if !slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(a) }) {
+			return false
+		}
+	}
+	return true
 }
 
 // apiServerAllow returns the API server address node-agent uses, which the gateway's node controller uses too.

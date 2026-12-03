@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -215,11 +216,16 @@ func TestAPIServerAllow(t *testing.T) {
 	}
 }
 
+func kubernetesService(clusterIP string) *corev1.Service {
+	return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "kubernetes"}, Spec: corev1.ServiceSpec{ClusterIP: clusterIP}}
+}
+
 // TestGatewayProxySpecEKSOverride: the configured VPC range covers what detection misses, and counts as present.
 func TestGatewayProxySpecEKSOverride(t *testing.T) {
 	client := fake.NewSimpleClientset(
 		proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning),
 		proxyTestNode("node-a", "", "10.0.1.10"),
+		kubernetesService("10.0.200.1"),
 	)
 	client.PrependReactor("list", "servicecidrs", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "networking.k8s.io", Resource: "servicecidrs"}, "", errors.New("no RBAC"))
@@ -229,6 +235,9 @@ func TestGatewayProxySpecEKSOverride(t *testing.T) {
 	g := testGatewayProxy(client, metrics, &reported)
 	g.extraDeny = []string{"10.0.0.0/16"}
 	g.ranges.override = true
+	g.podIPs = func() []netip.Addr {
+		return []netip.Addr{netip.MustParseAddr("10.0.5.5"), netip.MustParseAddr("10.0.7.9")}
+	}
 	spec, err := g.spec(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -253,6 +262,50 @@ func TestGatewayProxySpecEKSOverride(t *testing.T) {
 	}
 }
 
+// TestGatewayProxySpecOverrideMustCover: a configured range that does not cover
+// the known pod addresses, or the API server's ClusterIP, leaves the gateway not
+// ready, as does a pod range with no known pod address.
+func TestGatewayProxySpecOverrideMustCover(t *testing.T) {
+	for name, tc := range map[string]struct {
+		podIPs    []string
+		clusterIP string
+		want      []string
+	}{
+		"both covered":         {[]string{"10.0.5.5"}, "10.0.200.1", nil},
+		"a pod outside":        {[]string{"10.0.5.5", "100.64.1.2"}, "10.0.200.1", []string{"pod range"}},
+		"no pod address known": {nil, "10.0.200.1", []string{"pod range"}},
+		"ClusterIP outside":    {[]string{"10.0.5.5"}, "172.20.0.1", []string{"service range"}},
+		"neither covered":      {[]string{"100.64.1.2"}, "172.20.0.1", []string{"pod range", "service range"}},
+	} {
+		client := fake.NewSimpleClientset(proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning), proxyTestNode("node-a", "", "10.0.1.10"), kubernetesService(tc.clusterIP))
+		client.PrependReactor("list", "servicecidrs", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "networking.k8s.io", Resource: "servicecidrs"}, "", errors.New("no RBAC"))
+		})
+		var reported []error
+		g := testGatewayProxy(client, &metricsmanager.MetricsMock{}, &reported)
+		g.extraDeny = []string{"10.0.0.0/16"}
+		g.ranges.override = true
+		var ips []netip.Addr
+		for _, a := range tc.podIPs {
+			ips = append(ips, netip.MustParseAddr(a))
+		}
+		g.podIPs = func() []netip.Addr { return ips }
+		spec, err := g.spec(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(spec.NotReady) != len(tc.want) {
+			t.Errorf("%s: not ready %v, want %v", name, spec.NotReady, tc.want)
+			continue
+		}
+		for i, w := range tc.want {
+			if !strings.Contains(spec.NotReady[i], w) {
+				t.Errorf("%s: not ready %v, want %v", name, spec.NotReady, tc.want)
+			}
+		}
+	}
+}
+
 // TestGatewayProxySpecBadRangeKeeps: a detected range that does not parse keeps the entries of that range.
 func TestGatewayProxySpecBadRangeKeeps(t *testing.T) {
 	client := fake.NewSimpleClientset(
@@ -271,5 +324,49 @@ func TestGatewayProxySpecBadRangeKeeps(t *testing.T) {
 	}
 	if len(reported) == 0 {
 		t.Error("the bad range was not reported")
+	}
+}
+
+// TestRedirectExemptWaitsForTheRanges: until the service ranges and the API
+// server's ClusterIP have been read once, the hook fails so the manager keeps
+// adopted entries; a failed read is retried after gatewayRangesRetry, not the TTL.
+func TestRedirectExemptWaitsForTheRanges(t *testing.T) {
+	client := fake.NewSimpleClientset(proxyTestNode("node-a", "10.244.0.0/24", "10.0.1.10"), serviceCIDR("10.96.0.0/12"), kubernetesService("10.96.0.1"))
+	broken, lists := true, 0
+	client.PrependReactor("list", "servicecidrs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		lists++
+		if broken {
+			return true, nil, errors.New("api server away")
+		}
+		return false, nil, nil
+	})
+	now := time.Unix(1000, 0)
+	r := &gatewayRanges{reader: &ClusterCIDRReader{}, client: client, now: func() time.Time { return now }}
+	var reported []error
+	report := func(err error) { reported = append(reported, err) }
+	if _, err := r.redirectExempt(context.Background(), nil, report); err == nil {
+		t.Fatal("no error before the service ranges were read")
+	}
+	if len(reported) == 0 {
+		t.Error("the failed read was not reported")
+	}
+	broken = false
+	now = now.Add(time.Second)
+	if _, err := r.redirectExempt(context.Background(), nil, report); err == nil || lists != 1 {
+		t.Errorf("inside the retry time: %v, %d lists", err, lists)
+	}
+	now = now.Add(gatewayRangesRetry)
+	set, err := r.redirectExempt(context.Background(), []string{"198.51.100.0/24"}, report)
+	if err != nil || lists != 2 {
+		t.Fatalf("after the retry time: %v, %d lists", err, lists)
+	}
+	if !slices.Equal(set, []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12"), netip.MustParsePrefix("10.96.0.1/32"), netip.MustParsePrefix("198.51.100.0/24")}) {
+		t.Errorf("set %v", set)
+	}
+	// Once read, a later failure keeps the last good value.
+	broken = true
+	now = now.Add(gatewayRangesTTL)
+	if set, err := r.redirectExempt(context.Background(), nil, report); err != nil || !slices.Contains(set, netip.MustParsePrefix("10.96.0.0/12")) {
+		t.Errorf("after a later failure: %v %v", set, err)
 	}
 }

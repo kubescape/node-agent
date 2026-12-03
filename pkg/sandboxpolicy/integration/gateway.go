@@ -276,6 +276,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		return err
 	}
 	s.gatewayPodCache.Store(exempt)
+	proxy.podIPs = exempt.podAddrs
 	manager, err := httpgateway.StartManager(ctx, httpgateway.ManagerOptions{
 		PinDir:       filepath.Join(root, gatewayPinDir),
 		CgroupRoot:   filepath.Join(host.HostRoot, "sys/fs/cgroup"),
@@ -289,20 +290,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		Proxy:        proxy.spec,
 		ExemptTable:  exempt.table,
 		Exempt: func(ctx context.Context) ([]netip.Prefix, error) {
-			// A failed read keeps the last good value of each part.
-			cluster, _, _, readErr := ranges.read(ctx)
-			if readErr != nil {
-				s.report(fmt.Errorf("sandbox gateway redirect: cluster ranges: %w", readErr))
-			}
-			api, apiErr := ranges.kubernetesClusterIPs(ctx)
-			if apiErr != nil {
-				s.report(fmt.Errorf("sandbox gateway redirect: %w", apiErr))
-			}
-			set, bad := redirectExemptRanges(cluster.Services, api, o.RedirectExemptCIDRs)
-			if len(bad) > 0 {
-				s.report(fmt.Errorf("sandbox gateway redirect: exempt ranges that do not parse: %v", bad))
-			}
-			return set, nil
+			return ranges.redirectExempt(ctx, o.RedirectExemptCIDRs, s.report)
 		},
 		Skips: s.meshProxyCgroups,
 		Rotation: func(ctx context.Context) (httpgateway.Rotation, error) {

@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
@@ -26,16 +27,18 @@ import (
 // are fields the test changes; the manager reads them on each refresh.
 type managerEnv struct {
 	*env
-	mu       sync.Mutex
-	pods     []Pod
-	podsErr  error
-	up       bool
-	exempt   []netip.Prefix
-	skips    map[uint64]bool
-	probes   atomic.Int64
-	statuses atomic.Int64
-	socket   string
-	m        *Manager
+	mu        sync.Mutex
+	pods      []Pod
+	podsErr   error
+	up        bool
+	exempt    []netip.Prefix
+	exemptErr error
+	table     *ExemptTable
+	skips     map[uint64]bool
+	probes    atomic.Int64
+	statuses  atomic.Int64
+	socket    string
+	m         *Manager
 }
 
 func (e *managerEnv) Probe(context.Context) Health {
@@ -89,10 +92,11 @@ func (e *managerEnv) start() {
 			defer e.mu.Unlock()
 			return e.pods, e.podsErr
 		},
+		ExemptTable: e.table,
 		Exempt: func(context.Context) ([]netip.Prefix, error) {
 			e.mu.Lock()
 			defer e.mu.Unlock()
-			return slices.Clone(e.exempt), nil
+			return slices.Clone(e.exempt), e.exemptErr
 		},
 		Skips: func() map[uint64]bool {
 			e.mu.Lock()
@@ -309,5 +313,38 @@ func TestManagerLifecycle(t *testing.T) {
 	if code, _ := e.lookup(id); code != http.StatusNotFound {
 		t.Errorf("lookup of an unbound cgroup: %d", code)
 	}
+	e.stop()
+}
+
+// TestManagerKeepsAdoptedRangesUntilRead: while the Exempt hook has never
+// answered, entries an earlier process pinned stay, through the start and
+// every later sync; once it answers, they are pruned.
+func TestManagerKeepsAdoptedRangesUntilRead(t *testing.T) {
+	e := newManagerEnv(t)
+	adopted := netip.MustParsePrefix("10.96.0.0/12")
+	pinned, err := ebpf.LoadPinnedMap(filepath.Join(e.pinDir, MapExempt), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pinned.Put(encodeExemptKey(adopted), uint8(1)); err != nil {
+		t.Fatal(err)
+	}
+	_ = pinned.Close()
+	// Every call moves the table's clock an hour, so the resync backoff never holds a sync back.
+	var hours atomic.Int64
+	e.table = NewExemptTable()
+	e.table.now = func() time.Time { return time.Unix(0, 0).Add(time.Duration(hours.Add(1)) * time.Hour) }
+	e.exempt, e.exemptErr = nil, errors.New("service ranges not read yet")
+	e.start()
+	has := func() bool {
+		got, err := e.m.redirect.Exempt()
+		return err == nil && slices.Contains(got, adopted)
+	}
+	time.Sleep(300 * time.Millisecond) // several reconciles
+	if !has() {
+		t.Fatal("an adopted range was pruned before the ranges were read")
+	}
+	e.set(func() { e.exemptErr = nil })
+	e.eventually("the adopted range to go once the ranges were read", func() bool { return !has() })
 	e.stop()
 }

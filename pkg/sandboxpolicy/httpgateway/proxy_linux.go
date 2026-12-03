@@ -316,12 +316,22 @@ func (r *Redirect) ProxyAttached(paths []string) bool {
 	return true
 }
 
+// proxyState is what the last refreshProxy found: the gateway pods' cgroups,
+// and whether the limit was written and attached with nothing not ready.
+type proxyState struct {
+	cgroups []string
+	ready   bool
+}
+
 // refreshProxy writes the limit, then attaches it; an error from Proxy keeps everything as it is.
 func (m *Manager) refreshProxy(ctx context.Context) error {
+	state := &proxyState{}
+	defer m.proxyState.Store(state)
 	spec, err := m.opts.Proxy(ctx)
 	if err != nil {
 		return fmt.Errorf("httpgateway: gateway pods (their limit stays as it is): %w", err)
 	}
+	state.cgroups = spec.Cgroups
 	if err := m.redirect.ReplaceProxyLimit(spec); err != nil {
 		return err // a limit not fully written is not attached to new cgroups
 	}
@@ -331,13 +341,15 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 	if len(spec.NotReady) > 0 {
 		return fmt.Errorf("httpgateway: the gateway counts as down: %s", strings.Join(spec.NotReady, "; "))
 	}
+	state.ready = true
 	return nil
 }
 
-// proxyReady reports whether every gateway pod known now has a complete limit attached.
-func (m *Manager) proxyReady(ctx context.Context) bool {
-	spec, err := m.opts.Proxy(ctx)
-	return err == nil && len(spec.NotReady) == 0 && !m.redirect.LimitFailed() && m.redirect.ProxyAttached(spec.Cgroups)
+// proxyReady reports whether the last refresh found every gateway pod limited,
+// and the limit is still attached. It lists nothing: it runs on every probe.
+func (m *Manager) proxyReady(context.Context) bool {
+	state := m.proxyState.Load()
+	return state != nil && state.ready && !m.redirect.LimitFailed() && m.redirect.ProxyAttached(state.cgroups)
 }
 
 // kickForProxy asks for a refresh at most once per RefreshInterval.
