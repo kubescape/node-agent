@@ -788,3 +788,38 @@ func TestClassifyExemptButSelectedContainerForm(t *testing.T) {
 		t.Fatalf("pod form: %+v", got)
 	}
 }
+
+// The start gate does not gate http (batch 7 F2): an enforce policy whose
+// only section is http selects the pod without making it Strict, so the gate
+// lets it start and the gateway binds it later. http next to a markable
+// section keeps the pod Strict.
+func TestClassifyHTTPOnlyIsNotGateStrict(t *testing.T) {
+	httpOnly := policy("http", "ns")
+	httpOnly.Spec.Exec = nil
+	httpOnly.Spec.HTTP = httpSection("")
+	pod, facts := testPod("ns", "pod")
+	got := classifyOne(t, syncedController(t, httpOnly), pod, facts)
+	if got.Class != PodSelected || got.Strict || got.Exec || len(got.Sections) != 0 || got.Shape != 0 {
+		t.Fatalf("http only: %+v", got)
+	}
+	withNet := policy("http-net", "ns")
+	withNet.Spec.PolicySpec = netSpec(api.ActionDeny)
+	withNet.Spec.HTTP = httpSection("")
+	got = classifyOne(t, syncedController(t, withNet), pod, facts)
+	if got.Class != PodSelected || !got.Strict || !got.Sections[SectionNetwork].Strict {
+		t.Fatalf("http and network: %+v", got)
+	}
+	audit := privPolicy("priv", "ns")
+	audit.Spec.Mode = api.ModeAudit
+	audit.Spec.Exec = nil
+	got = classifyOne(t, syncedController(t, httpOnly, audit), pod, facts)
+	if got.Class != PodSelected || got.Strict || got.Sections[SectionPrivilege].Strict || len(got.Sections) != 1 {
+		t.Fatalf("http only and Audit privilege: %+v", got)
+	}
+	// An enforce policy with no section at all stays Strict (refused by the gate, D1).
+	empty := policy("empty", "ns")
+	empty.Spec.Exec = nil
+	if got = classifyOne(t, syncedController(t, empty), pod, facts); !got.Strict {
+		t.Fatalf("no section: %+v", got)
+	}
+}

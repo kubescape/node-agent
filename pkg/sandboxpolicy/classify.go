@@ -402,7 +402,7 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 			}
 			count++
 			selecting[p.identity.UID] = true
-			out.Strict = out.Strict || p.spec.Mode == api.ModeEnforce
+			out.Strict = out.Strict || p.gateStrict()
 			out.Exec = out.Exec || p.hasExec()
 			if len(p.spec.Sources) > 0 {
 				// Needs the ContainerProfile, which only the container
@@ -474,4 +474,18 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 		out.Sections[sec.name] = SectionPlan{Plan: plan, Digest: SectionDigest(plan, sec.name), Strict: strict}
 	}
 	return out
+}
+
+// gateStrict reports whether p makes a pod it selects Strict for the start
+// gate. An enforce policy whose only section is http does not: no pod mark
+// holds http, and the gateway binds the pod after it starts, as without the
+// gate (owner decision, 2026-12-03 batch 7 F2). Any other enforce policy
+// does, including one with no section at all.
+func (p desiredPolicy) gateStrict() bool {
+	if p.spec.Mode != api.ModeEnforce {
+		return false
+	}
+	s := p.spec
+	httpOnly := s.HTTP != nil && s.Exec == nil && s.File == nil && s.Network == nil && s.Privilege == nil && s.Identity == nil && len(s.Sources) == 0
+	return !httpOnly
 }
