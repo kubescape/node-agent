@@ -129,7 +129,7 @@ func serveHeld(addr string) {
 			return
 		}
 		go func() {
-			defer c.Close()
+			defer func() { _ = c.Close() }()
 			r := bufio.NewReader(c)
 			_, _ = r.ReadString('\n')
 			_, _ = c.Write([]byte("served\n"))
@@ -1211,7 +1211,7 @@ func (e *env) serveIn(dir string, addr netip.AddrPort) (connect func(netip.AddrP
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cg.Close()
+	defer func() { _ = cg.Close() }()
 	cmd := exec.Command(os.Args[0])
 	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=serve,%s,0", clientEnv, addr), "GODEBUG=asyncpreemptoff=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(cg.Fd())}

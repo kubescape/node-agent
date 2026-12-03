@@ -752,7 +752,7 @@ func TestProxyPassthroughThroughEnvoy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := p.role(p.sibling, "dial,-,"+gw.String()); !strings.HasPrefix(got, "error: ") || !(strings.Contains(got, "reset") || strings.Contains(got, "EOF")) {
+	if got := p.role(p.sibling, "dial,-,"+gw.String()); !strings.HasPrefix(got, "error: ") || (!strings.Contains(got, "reset") && !strings.Contains(got, "EOF")) {
 		t.Errorf("no entry: %q, want reset or EOF", got)
 	}
 	if after, err := p.redirect.ProxyStats(); err != nil || after.OrigDstRefused <= before.OrigDstRefused {
@@ -1216,7 +1216,7 @@ func TestProxyPinRetried(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer blocker.Close()
+	defer func() { _ = blocker.Close() }()
 	if err := blocker.Pin(pin); err != nil {
 		t.Fatal(err)
 	}
