@@ -49,6 +49,15 @@ type DNSGatewayTracer struct {
 	cancel    context.CancelFunc
 }
 
+// gatewayTracer returns the gateway's DNS tracer, or nil when the feature is off: then nothing of it is created.
+func gatewayTracer(cfg config.Config, kubeManager operators.DataOperator, runtime runtime.Runtime, ociStore *orasoci.ReadOnlyStore,
+	socketEnricher *socketenricher.SocketEnricher, answers *dnscache.Hook) *DNSGatewayTracer {
+	if answers == nil || !gatewayNeedsDNS(cfg) || cfg.DDns {
+		return nil
+	}
+	return NewDNSGatewayTracer(kubeManager, runtime, ociStore, socketEnricher, answers)
+}
+
 // NewDNSGatewayTracer returns the gateway's DNS tracer, which hands every query and answer to answers.
 func NewDNSGatewayTracer(kubeManager operators.DataOperator, runtime runtime.Runtime, ociStore *orasoci.ReadOnlyStore, socketEnricher *socketenricher.SocketEnricher, answers *dnscache.Hook) *DNSGatewayTracer {
 	return &DNSGatewayTracer{answers: answers, kubeManager: kubeManager, socketEnricher: socketEnricher, ociStore: ociStore, runtime: runtime}
@@ -83,7 +92,7 @@ func (dt *DNSGatewayTracer) dataOperators() []operators.DataOperator {
 	if dt.socketEnricher != nil {
 		ops = append(ops, dt.socketEnricher)
 	}
-	return append(ops, noMntnsFilter(), NewDnsOperator(), dt.eventOperator())
+	return append(ops, noMntnsFilter(), newGatewayDnsOperator(), dt.eventOperator())
 }
 
 func (dt *DNSGatewayTracer) newGadgetContext(ctx context.Context) *gadgetcontext.GadgetContext {

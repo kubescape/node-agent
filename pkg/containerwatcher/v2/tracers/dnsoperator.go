@@ -19,7 +19,12 @@ const dnsIDRawField = "id_raw"
 // dnsAnswerTTLField holds the lowest TTL, in seconds, of a response's A and AAAA records.
 const dnsAnswerTTLField = "answer_ttl"
 
-func NewDnsOperator() operators.DataOperator {
+func NewDnsOperator() operators.DataOperator { return newDnsOperator(false) }
+
+// newGatewayDnsOperator adds the fields only the gateway's DNS feed reads, so the runtime tracer decodes nothing extra.
+func newGatewayDnsOperator() operators.DataOperator { return newDnsOperator(true) }
+
+func newDnsOperator(gatewayFields bool) operators.DataOperator {
 	return simple.New("dns",
 		simple.OnInit(func(gadgetCtx operators.GadgetContext) error {
 			ds, ok := gadgetCtx.GetDataSources()["dns"]
@@ -36,9 +41,14 @@ func NewDnsOperator() operators.DataOperator {
 				return fmt.Errorf("failed to add field: %s", err)
 			}
 
-			idRawF, err := ds.AddField(dnsIDRawField, api.Kind_Uint16)
-			if err != nil {
-				return fmt.Errorf("failed to add field: %s", err)
+			var idRawF, answerTTLF datasource.FieldAccessor
+			if gatewayFields {
+				if idRawF, err = ds.AddField(dnsIDRawField, api.Kind_Uint16); err != nil {
+					return fmt.Errorf("failed to add field: %s", err)
+				}
+				if answerTTLF, err = ds.AddField(dnsAnswerTTLField, api.Kind_Uint32); err != nil {
+					return fmt.Errorf("failed to add field: %s", err)
+				}
 			}
 
 			qrRawF, err := ds.AddField("qr_raw", api.Kind_Bool)
@@ -82,11 +92,6 @@ func NewDnsOperator() operators.DataOperator {
 			}
 
 			addressesF, err := ds.AddField("addresses", api.Kind_String)
-			if err != nil {
-				return fmt.Errorf("failed to add field: %s", err)
-			}
-
-			answerTTLF, err := ds.AddField(dnsAnswerTTLField, api.Kind_Uint32)
 			if err != nil {
 				return fmt.Errorf("failed to add field: %s", err)
 			}
@@ -136,8 +141,10 @@ func NewDnsOperator() operators.DataOperator {
 				}
 
 				idF.PutString(data, fmt.Sprintf("%.4x", msg.ID))
-				if err := idRawF.PutUint16(data, msg.ID); err != nil {
-					return fmt.Errorf("failed to put id_raw: %w", err)
+				if idRawF != nil {
+					if err := idRawF.PutUint16(data, msg.ID); err != nil {
+						return fmt.Errorf("failed to put id_raw: %w", err)
+					}
 				}
 
 				qrRawF.PutBool(data, msg.Header.Response)
@@ -166,9 +173,11 @@ func NewDnsOperator() operators.DataOperator {
 
 				addresses, minTTL := answerAddresses(msg.Answers)
 				addressesF.PutString(data, strings.Join(addresses, ","))
-				// Always written: packet buffers are pooled.
-				if err := answerTTLF.PutUint32(data, minTTL); err != nil {
-					return fmt.Errorf("failed to put answer_ttl: %w", err)
+				// Always written when present: packet buffers are pooled.
+				if answerTTLF != nil {
+					if err := answerTTLF.PutUint32(data, minTTL); err != nil {
+						return fmt.Errorf("failed to put answer_ttl: %w", err)
+					}
 				}
 				return nil
 			}

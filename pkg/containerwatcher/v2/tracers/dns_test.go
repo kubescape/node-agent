@@ -18,8 +18,6 @@ func TestDnsFields(t *testing.T) {
 	expectedFields := map[string][]string{
 		"dns": {
 			"addresses",
-			"answer_ttl",
-			"id_raw",
 			"cwd",
 			"data",
 			"data_len",
@@ -99,18 +97,6 @@ func TestDnsFields(t *testing.T) {
 	require.NoError(t, err)
 	defer dnsOperator.Close(gadgetCtx)
 	dataSources := gadgetCtx.GetDataSources()
-	// The answer hook reads these as unsigned integers of any width; the gadget must keep them so.
-	f := lookupDNSFields(dataSources["dns"])
-	unsigned := []api.Kind{api.Kind_Uint8, api.Kind_Uint16, api.Kind_Uint32, api.Kind_Uint64}
-	for name, acc := range map[string]datasource.FieldAccessor{"answer_ttl": f.ttl, "id_raw": f.id, "pkt_type_raw": f.pktType, "netns_id": f.netns,
-		"src.port": f.srcPort, "dst.port": f.dstPort, "nameserver.version": f.nsVersion, "nameserver.addr_raw.v4": f.nsV4} {
-		if assert.NotNil(t, acc, name) {
-			assert.Contains(t, unsigned, acc.Type(), name)
-		}
-	}
-	if assert.NotNil(t, f.nsV6) {
-		assert.Equal(t, uint32(16), f.nsV6.Size(), "nameserver.addr_raw.v6")
-	}
 	for name, fields := range expectedFields {
 		actualDS, exists := dataSources[name]
 		require.True(t, exists, "data source %q not found", name)
@@ -122,5 +108,33 @@ func TestDnsFields(t *testing.T) {
 				t.Errorf("unexpected field %q in data source %q", field.FullName, name)
 			}
 		}
+	}
+}
+
+// The gateway's DNS operator adds the fields its hook reads, as unsigned integers of any width;
+// the runtime tracer's operator (TestDnsFields) does not.
+func TestDnsGatewayFields(t *testing.T) {
+	ociStore, err := orasoci.NewFromTar(context.Background(), "../../../../tracers.tar")
+	require.NoError(t, err)
+	gadgetCtx := gadgetcontext.New(context.TODO(), dnsImageName,
+		gadgetcontext.WithDataOperators(ocihandler.OciHandler), gadgetcontext.WithName(dnsGatewayTraceName), gadgetcontext.WithOrasReadonlyTarget(ociStore))
+	operator, err := ocihandler.OciHandler.InstantiateDataOperator(gadgetCtx, api.ParamValues{"validate-metadata": "true", "pull": "missing", "annotate": ""})
+	require.NoError(t, err)
+	defer operator.Close(gadgetCtx)
+	dnsOperator, err := newGatewayDnsOperator().InstantiateDataOperator(gadgetCtx, api.ParamValues{})
+	require.NoError(t, err)
+	defer dnsOperator.Close(gadgetCtx)
+	dataSources := gadgetCtx.GetDataSources()
+	// The answer hook reads these as unsigned integers of any width; the gadget must keep them so.
+	f := lookupDNSFields(dataSources["dns"])
+	unsigned := []api.Kind{api.Kind_Uint8, api.Kind_Uint16, api.Kind_Uint32, api.Kind_Uint64}
+	for name, acc := range map[string]datasource.FieldAccessor{"answer_ttl": f.ttl, "id_raw": f.id, "pkt_type_raw": f.pktType, "netns_id": f.netns,
+		"src.port": f.srcPort, "dst.port": f.dstPort, "nameserver.version": f.nsVersion, "nameserver.addr_raw.v4": f.nsV4} {
+		if assert.NotNil(t, acc, name) {
+			assert.Contains(t, unsigned, acc.Type(), name)
+		}
+	}
+	if assert.NotNil(t, f.nsV6) {
+		assert.Equal(t, uint32(16), f.nsV6.Size(), "nameserver.addr_raw.v6")
 	}
 }

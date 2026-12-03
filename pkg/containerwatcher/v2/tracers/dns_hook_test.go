@@ -217,3 +217,17 @@ func TestLostCountingLogger(t *testing.T) {
 	assert.Equal(t, uint64(7), hook.TakeLost())
 	assert.Zero(t, hook.TakeLost())
 }
+
+// With the feature off nothing of the gateway's DNS tracer exists: no tracer, no second gadget, no extra fields.
+func TestGatewayTracerNotCreatedWhenOff(t *testing.T) {
+	hook := &dnscache.Hook{}
+	off := config.Config{EnableNetworkTracing: true, EnableRuntimeDetection: true}
+	assert.Nil(t, gatewayTracer(off, nil, nil, nil, nil, hook), "gateway off")
+	sandboxOnly := config.Config{EnableSandboxPolicy: true}
+	assert.Nil(t, gatewayTracer(sandboxOnly, nil, nil, nil, nil, hook), "sandbox policy on, gateway off")
+	on := config.Config{EnableSandboxPolicy: true}
+	on.SandboxPolicyGateway.Enabled = true
+	assert.Nil(t, gatewayTracer(on, nil, nil, nil, nil, nil), "no hook")
+	assert.NotNil(t, gatewayTracer(on, nil, nil, nil, nil, hook), "gateway on")
+	assert.False(t, NeedsSocketEnricher(config.Config{EnableSandboxPolicy: true}), "no enricher for the gateway when it is off")
+}
