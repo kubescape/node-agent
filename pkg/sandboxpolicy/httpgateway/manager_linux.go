@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
@@ -50,6 +51,8 @@ type ManagerOptions struct {
 	// DNSAnswers is where the gateway's DNS tracer delivers answers for the
 	// bypass names (nil: names never resolve).
 	DNSAnswers *dnscache.Hook
+	// Proxy returns the gateway pods' cgroups and limit (nil: none); the gate is unhealthy until they are attached.
+	Proxy func(context.Context) (ProxySpec, error)
 	// RefreshInterval is the longest time between two reconciles (0: 5 s).
 	// Kick asks for one sooner.
 	RefreshInterval time.Duration
@@ -85,6 +88,8 @@ type Manager struct {
 	kubeAPI  []netip.AddrPort
 	// annotations is each bound pod's last parsed annotation, by pod UID.
 	annotations map[string]parsedBypass
+	// proxyKick is when the probe last asked for a refresh for an unlimited gateway pod (unix ns).
+	proxyKick atomic.Int64
 }
 
 // parsedBypass is a pod's annotation value and its parse, kept so errors are reported once per change.
@@ -178,7 +183,11 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	m.wg.Add(2)
 	go func() {
 		defer m.wg.Done()
-		m.gate.Run(runCtx, opts.Prober, m.report)
+		prober := opts.Prober
+		if opts.Proxy != nil {
+			prober = limitedProber{Prober: opts.Prober, m: m}
+		}
+		m.gate.Run(runCtx, prober, m.report)
 	}()
 	go func() {
 		defer m.wg.Done()
@@ -222,6 +231,9 @@ func (m *Manager) Kick() {
 // Refresh reads the inputs and reconciles once.
 func (m *Manager) Refresh(ctx context.Context) error {
 	var errs []error
+	if m.opts.Proxy != nil {
+		errs = append(errs, m.refreshProxy(ctx))
+	}
 	if m.opts.Exempt != nil {
 		if set, err := m.opts.Exempt(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("httpgateway: exempt ranges (the last set stays): %w", err))

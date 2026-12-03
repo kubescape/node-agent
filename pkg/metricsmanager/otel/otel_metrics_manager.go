@@ -88,6 +88,7 @@ type OTELMetricsManager struct {
 	sandboxDecodeErrorsTotal    metric.Int64Counter
 	sandboxKernelStatsComplete  metric.Float64Gauge
 	sandboxAdoptedNoPolicy      metric.Float64Gauge
+	sandboxGatewayRangeMissing  metric.Float64Gauge
 
 	// Live container count — incremented on start, decremented on stop.
 	// Exposed as node_agent.container.count observable gauge.
@@ -278,6 +279,8 @@ func NewOTELMetricsManager(ownContainerID, ownPodUID string, hostCgroupMounted b
 		"Whether every SandboxPolicy kernel verdict counter was readable (1) or the kernel totals are a lower bound (0)")
 	m.sandboxAdoptedNoPolicy = mustGauge("node_agent.sandbox_policy.adopted_without_policy",
 		"Kernel bindings a previous node-agent run left (restart survival) whose policy no longer exists, by section")
+	m.sandboxGatewayRangeMissing = mustGauge("node_agent.sandbox_gateway.cluster_range_missing",
+		"Whether a cluster range (pods, services) of the sandbox gateway pod limit is unknown (1) or known (0)")
 
 	registerResourceMetrics(meter, &m.containerCount, ownContainerID, ownPodUID, hostCgroupMounted)
 
@@ -640,4 +643,12 @@ func (m *OTELMetricsManager) SetSandboxPolicyKernelStatsComplete(complete bool) 
 
 func (m *OTELMetricsManager) SetSandboxPolicyAdoptedWithoutPolicy(section string, bindings int) {
 	m.sandboxAdoptedNoPolicy.Record(context.Background(), float64(bindings), metric.WithAttributes(attribute.String("section", section)))
+}
+
+func (m *OTELMetricsManager) SetSandboxGatewayRangeMissing(part string, missing bool) {
+	v := 0.0
+	if missing {
+		v = 1.0
+	}
+	m.sandboxGatewayRangeMissing.Record(context.Background(), v, metric.WithAttributes(attribute.String("part", part)))
 }

@@ -537,11 +537,14 @@ Redirects a bound pod's TLS connections to AI addresses into the node's sandbox 
 | `sandboxPolicyGatewayLookupSocket` | string | `/run/kubescape-sandbox/lookup.sock` | Unix socket for workload lookups; empty serves none |
 | `sandboxPolicyGatewayTrustNamespace` | string | node-agent's namespace | Namespace of the `sandbox-gateway-trust` ConfigMap |
 | `sandboxPolicyGatewayStaticAIAddresses` | []string | `[]` | IP addresses written to every bound pod's AI address set |
-| `sandboxPolicyGatewayExemptCIDRs` | []string | `[]` | Destinations that are never redirected, on top of the cluster's pod and service ranges and the node's addresses |
+| `sandboxPolicyGatewayExemptCIDRs` | []string | `[]` | Destinations that are never redirected, on top of the cluster's pod and service ranges and the node's addresses. Also denied to the gateway's own pods: set it to the VPC range where the ranges cannot be detected (EKS VPC CNI) |
 | `sandboxPolicyGatewayProbeInterval` | duration | `500ms` | Time between health probe rounds |
 | `sandboxPolicyGatewayProbeTimeout` | duration | `400ms` | Timeout of one round |
 | `sandboxPolicyGatewayHealthyFor` | duration | `10s` | How long the gateway must stay healthy before a fail-open window ends |
 | `sandboxPolicyGatewayCertificateMargin` | duration | `5m` | The gate applies each pod's fail posture when the gateway's certificates expire sooner than this |
+| `sandboxPolicyGatewayProxyNamespace` | string | node-agent's namespace | Namespace of the gateway's own pods |
+| `sandboxPolicyGatewayProxyPodSelector` | string | `app.kubernetes.io/component=sandbox-gateway` | Label selector of the gateway's own pods (host-network DaemonSet pods), whose cgroups get the original destination answer and the outbound limit. Needs a `key=value` or `key in (...)` term |
+| `sandboxPolicyGatewayProxyAllowedDestinations` | []string | `[]` | What the gateway pods may reach although the limit covers it: `ip:port`, `[ipv6]:port`, or a CIDR or IP for every port. List the DNS server and the OTLP endpoint the gateway uses; the API server address node-agent uses is added. A range over loopback or link-local, and the metadata addresses, are refused |
 
 See [features/sandbox-http-gateway-redirect.md](features/sandbox-http-gateway-redirect.md) for what the redirect does.
 

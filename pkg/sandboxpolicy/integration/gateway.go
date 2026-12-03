@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -40,6 +41,10 @@ type GatewayOptions struct {
 	Gate        httpgateway.GateConfig
 	// DNSAnswers is where the gateway's DNS tracer delivers answers for bypass names (nil: names never resolve).
 	DNSAnswers *dnscache.Hook
+	// ProxyNamespace ("": the agent's), ProxySelector: the gateway's pods; ProxyAllow: past their limit.
+	ProxyNamespace string
+	ProxySelector  labels.Selector
+	ProxyAllow     []httpgateway.ProxyAllow
 }
 
 // gatewayPinDir is the directory of the redirect's pins under the pin root.
@@ -233,7 +238,14 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	if trust == "" {
 		trust = s.options.AgentNamespace
 	}
-	cidrs := &ClusterCIDRReader{} // used by the manager's refresh loop only
+	// One cached read of the cluster ranges serves the exempt set and the gateway pod limit.
+	ranges := &gatewayRanges{reader: &ClusterCIDRReader{}, client: s.options.Kubernetes, metrics: s.options.Metrics, now: time.Now, override: len(o.ExemptCIDRs) > 0}
+	proxy := s.newGatewayProxy(ranges)
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	if err := proxy.watch(watchCtx); err != nil {
+		stopWatch()
+		return err
+	}
 	manager, err := httpgateway.StartManager(ctx, httpgateway.ManagerOptions{
 		PinDir:       filepath.Join(root, gatewayPinDir),
 		CgroupRoot:   filepath.Join(host.HostRoot, "sys/fs/cgroup"),
@@ -242,11 +254,12 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		Gate:         o.Gate,
 		LookupSocket: o.LookupSocket,
 		StaticAI:     o.StaticAI,
-		Pods:         s.gatewayPods,
+		Pods:         func(ctx context.Context) ([]httpgateway.Pod, error) { return s.gatewayPods(ctx, proxy) },
+		Proxy:        proxy.spec,
 		Exempt: func(ctx context.Context) ([]netip.Prefix, error) {
 			// A failed read keeps the last good value of each part.
-			ranges, readErr := cidrs.Read(ctx, s.options.Kubernetes)
-			set, bad := httpgateway.ExemptSet(ranges.Pods, ranges.Services, httpgateway.NodeAddresses(node), o.ExemptCIDRs)
+			cluster, _, _, readErr := ranges.read(ctx)
+			set, bad := httpgateway.ExemptSet(cluster.Pods, cluster.Services, httpgateway.NodeAddresses(node), o.ExemptCIDRs)
 			if len(bad) > 0 {
 				s.report(fmt.Errorf("sandbox gateway redirect: exempt ranges that do not parse: %v", bad))
 			}
@@ -264,15 +277,17 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		OnStatus:      s.queueRefresh,
 	})
 	if err != nil {
+		stopWatch()
 		return err
 	}
 	s.gateway.Store(manager)
+	context.AfterFunc(ctx, stopWatch) // the caches live as long as the service
 	return nil
 }
 
 // gatewayPods reads the node's pods, the namespaces' labels, the policies
-// with an http section and the running containers.
-func (s *Service) gatewayPods(ctx context.Context) ([]httpgateway.Pod, error) {
+// with an http section and the running containers, leaving out the gateway's own pods.
+func (s *Service) gatewayPods(ctx context.Context, proxy *gatewayProxy) ([]httpgateway.Pod, error) {
 	policies := s.Controller.HTTPPolicies()
 	if len(policies) == 0 {
 		return nil, nil
@@ -290,12 +305,7 @@ func (s *Service) gatewayPods(ctx context.Context) ([]httpgateway.Pod, error) {
 	for _, ns := range namespaces.Items {
 		labels[ns.Name] = ns.Labels
 	}
-	var pods []*corev1.Pod
-	for i := range list.Items {
-		if list.Items[i].Spec.NodeName == s.options.NodeName {
-			pods = append(pods, &list.Items[i])
-		}
-	}
+	pods := nodePods(list.Items, s.options.NodeName, proxy)
 	var containers []gatewayContainer
 	s.options.Containers.ContainerRange(func(c *containercollection.Container) {
 		if c != nil {

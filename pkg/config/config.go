@@ -20,7 +20,10 @@ import (
 	processtreecreator "github.com/kubescape/node-agent/pkg/processtree/config"
 	"github.com/kubescape/node-agent/pkg/rulemanager/cel/libraries/cache"
 	"github.com/kubescape/node-agent/pkg/rulemanager/rulecooldown"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	"github.com/spf13/viper"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 )
 
 // Valid values for SeccompProfileBackend configuration
@@ -278,6 +281,11 @@ type SandboxPolicyGatewayConfig struct {
 	ProbeTimeout      time.Duration `mapstructure:"sandboxPolicyGatewayProbeTimeout"`
 	HealthyFor        time.Duration `mapstructure:"sandboxPolicyGatewayHealthyFor"`
 	CertificateMargin time.Duration `mapstructure:"sandboxPolicyGatewayCertificateMargin"`
+	// ProxyNamespace ("": node-agent's) and ProxyPodSelector find the gateway's own pods.
+	ProxyNamespace   string `mapstructure:"sandboxPolicyGatewayProxyNamespace"`
+	ProxyPodSelector string `mapstructure:"sandboxPolicyGatewayProxyPodSelector"`
+	// ProxyAllowedDestinations: "ip:port", a CIDR or an IP the gateway pods may reach past their limit.
+	ProxyAllowedDestinations []string `mapstructure:"sandboxPolicyGatewayProxyAllowedDestinations"`
 }
 
 // Validate checks the gateway keys of an enabled gateway redirect.
@@ -310,7 +318,32 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 			}
 		}
 	}
+	// An empty or negation-only selector could match node-agent itself.
+	if !positiveSelector(g.ProxyPodSelector) {
+		return fmt.Errorf("sandboxPolicyGatewayProxyPodSelector must be a label selector with a key=value or key in (...) term, got %q", g.ProxyPodSelector)
+	}
+	for _, d := range g.ProxyAllowedDestinations {
+		if _, err := httpgateway.ParseProxyAllow(d); err != nil {
+			return fmt.Errorf("sandboxPolicyGatewayProxyAllowedDestinations: %w", err)
+		}
+	}
 	return nil
+}
+
+// positiveSelector reports whether s parses and has at least one equality or set-membership term.
+func positiveSelector(s string) bool {
+	sel, err := labels.Parse(s)
+	if err != nil {
+		return false
+	}
+	reqs, _ := sel.Requirements()
+	for _, r := range reqs {
+		switch r.Operator() {
+		case selection.Equals, selection.DoubleEquals, selection.In:
+			return true
+		}
+	}
+	return false
 }
 
 // LoadConfig reads configuration from file or environment variables.
@@ -340,6 +373,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayProbeTimeout", 400*time.Millisecond)
 	viper.SetDefault("sandboxPolicyGatewayHealthyFor", 10*time.Second)
 	viper.SetDefault("sandboxPolicyGatewayCertificateMargin", 5*time.Minute)
+	viper.SetDefault("sandboxPolicyGatewayProxyNamespace", "")
+	viper.SetDefault("sandboxPolicyGatewayProxyPodSelector", "app.kubernetes.io/component=sandbox-gateway")
+	viper.SetDefault("sandboxPolicyGatewayProxyAllowedDestinations", []string{})
 	viper.SetDefault("sandboxPolicyDebugExport", false)
 	viper.SetDefault("sandboxPolicyImage", "")
 	viper.SetDefault("sandboxPolicyPrivilegeImage", "")

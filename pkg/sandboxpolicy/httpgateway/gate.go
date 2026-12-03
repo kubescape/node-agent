@@ -38,6 +38,8 @@ type Health struct {
 	DecryptValidUntil time.Time
 	// RootFingerprint is the root CA the node's intermediate chains to.
 	RootFingerprint string
+	// ProxyUnlimited: a gateway pod on the node has no outbound limit attached yet.
+	ProxyUnlimited bool
 }
 
 // Prober asks the gateway for its health. The context carries the timeout.
@@ -333,7 +335,7 @@ func (g *HealthGate) observe(ctx context.Context, h Health, pods []PodState) err
 	// The certificate signal is the last answer, whether or not the node
 	// controller still answers. Before the first answer there is none.
 	certs := g.haveCerts && (!g.canDecrypt || g.validUntil.Sub(now) < g.cfg.CertMargin)
-	g.unhealthy = !h.Envoy || !h.Processor || certs
+	g.unhealthy = !h.Envoy || !h.Processor || certs || h.ProxyUnlimited
 
 	if g.unhealthy {
 		g.healthySince = time.Time{}

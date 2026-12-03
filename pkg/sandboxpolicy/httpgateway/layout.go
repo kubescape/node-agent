@@ -5,7 +5,7 @@
 // into the node's sandbox gateway and records which pod owns each connection.
 //
 // The eBPF programs are loaded by this package with cilium/ebpf and attached
-// once at the cgroup root. They are not Inspektor Gadget gadgets: the gadget
+// once at the cgroup root, except the gateway pod's own (proxy_linux.go). They are not Inspektor Gadget gadgets: the gadget
 // runtime attaches no cgroup socket-address, sockops or iterator programs.
 package httpgateway
 

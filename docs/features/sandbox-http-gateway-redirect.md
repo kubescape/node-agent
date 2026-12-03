@@ -12,7 +12,7 @@ keys are in `docs/CONFIGURATION.md`. The plan this was built from is
 ## What the programs do
 
 The package loads its eBPF programs with `cilium/ebpf` and attaches them once,
-at the cgroup root. They are not Inspektor Gadget gadgets, because the gadget
+at the cgroup root (the gateway pod's programs are the exception, see below). They are not Inspektor Gadget gadgets, because the gadget
 runtime attaches no cgroup socket-address, sockops or iterator programs.
 
 A task is covered when its own cgroup has an entry in the `bindings` map, or
@@ -231,6 +231,100 @@ sections, so an uninstall, or turning `sandboxPolicyEnabled` off, removes them
 with the rest. Turning only `sandboxPolicyGatewayEnabled` off removes the
 redirect's own pins at the next start.
 
+## The gateway pod's own cgroup
+
+Two more programs from the same object attach to the cgroup of each of the
+gateway's own pods, never at the root. The gateway runs on the host network,
+where a NetworkPolicy does not apply, and a limit the gateway loaded itself
+could be removed by it. Other host processes are not affected.
+
+**Original destination.** The gateway forwards a passthrough connection with
+Envoy's `original_dst` listener filter, which calls
+`getsockopt(SOL_IP, SO_ORIGINAL_DST)` on the accepted socket. The redirect
+rewrote the destination before netfilter saw it, so the kernel has no answer.
+A `cgroup/getsockopt` program answers instead: on an IPv4 socket whose local
+port is the gateway port, it looks up the socket's peer address and port in
+`conns` (the peer of the accepted socket is the pod socket, which is the
+`conns` key) and returns the original destination. With no entry, an entry
+whose destination is the gateway listener itself or is not IPv4, or any other
+`SO_ORIGINAL_DST` call, it fails the call with EPERM, also when netfilter would
+have had an answer. Envoy then has no destination and resets the connection.
+The SNI is never used.
+
+**Outbound limit.** `cgroup/connect4`, `connect6`, `sendmsg4` and `sendmsg6`
+programs refuse (EPERM) a destination in `proxy_deny` unless `proxy_allow` has
+it. The deny set is loopback, `0.0.0.0/8`, `169.254.0.0/16` (cloud metadata),
+`::1`, `::`, `fe80::/10`, the clouds' metadata and host services
+(`fd00:ec2::/32` on AWS, `100.100.100.200` on Alibaba Cloud, `168.63.129.16` on
+Azure, `192.0.0.192` on Oracle Cloud; the others use `169.254.169.254`), the
+cluster's pod and service ranges, every node's addresses and
+`sandboxPolicyGatewayExemptCIDRs`. The allow set is
+`sandboxPolicyGatewayProxyAllowedDestinations` plus the API server address
+node-agent itself uses (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`).
+An allow entry is one address and port, or a range on every port. A range that
+overlaps the fixed deny ranges is refused, compared as the kernel sees
+addresses (`::ffff:169.254.0.0/112` overlaps `169.254.0.0/16`), and the
+metadata addresses (`169.254.169.254`, `fd00:ec2::/32`, `100.100.100.200`,
+`192.0.0.192`) cannot be allowed at all; one address and
+port elsewhere in them (NodeLocal DNSCache on `169.254.20.10:53`) can. The
+destination checked is the one the process asked for, before kube-proxy
+translates a ClusterIP, so an exception for a service names its ClusterIP.
+
+The chart has to allow the DNS server the gateway resolves with (its
+ClusterIP and port 53, or the node's resolver) and the OTLP endpoint it
+exports to (address and port). Without them the gateway cannot resolve or
+export, and nothing leaks.
+
+The cluster ranges come from the reader the `network` section uses. On a
+VPC-routed CNI (EKS VPC CNI) nodes have no pod range, and the service range
+needs `list` on `networking.k8s.io/servicecidrs`, which the chart's node-agent
+ClusterRole does not grant yet. Where detection fails, the operator sets
+`sandboxPolicyGatewayExemptCIDRs`, which is both the redirect's exempt set and
+part of the gateway pod deny set; with it set, no range counts as missing. A
+range that is still unknown is reported: a warning in the log, the gauge
+`node_agent.sandbox_gateway.cluster_range_missing` (`part` = `pods` or
+`services`), and the gate counts the gateway as down, so no connection is
+redirected into a gateway whose limit has that hole. Each `proxy_deny` entry
+records which range it came from; while detection of a range has not read a
+good value in this process (it fails, or returns something that does not
+parse), that range's entries from an earlier run stay, override or not, so a
+restart cannot shrink the set. When a deny write fails (the map holds 1,024
+entries), no deny entry is removed in that pass and the gate counts the
+gateway as down until a later write succeeds; stale allow entries are still
+removed.
+
+On EKS with the VPC CNI, set `sandboxPolicyGatewayExemptCIDRs` to the VPC
+range (for example `10.0.0.0/16`), which holds the pods and nodes, plus the
+service range if it lies outside the VPC. A private endpoint inside it that
+the gateway must reach (a PrivateLink or Azure private endpoint for an AI
+provider) goes into `sandboxPolicyGatewayProxyAllowedDestinations` as one
+address and port, for example `10.0.9.9:443`. The ranges are read at most every 30
+seconds; the Nodes and the gateway pods come from informer caches.
+
+The gateway's pods are the pods on the node in
+`sandboxPolicyGatewayProxyNamespace` that match
+`sandboxPolicyGatewayProxyPodSelector`. The selector needs a `key=value` or
+`key in (...)` term, and only a matching pod on the host network run by a
+DaemonSet gets the programs. Another matching pod gets no limit, makes the
+gate count the gateway as down, and stays subject to the redirect like any
+workload. Each reconcile
+writes the two sets and then attaches to the pods' cgroups; a gateway pod
+whose cgroup is not known yet, or a failed listing, leaves everything as it
+is. A gateway pod is never bound by the redirect. The links are pinned
+(`link_proxy_<cgroup id>_<program>`), so the limit stays while node-agent is
+down, and a gateway pod that is gone is released at the next reconcile.
+
+The health gate counts the gateway as down while any gateway pod on the node,
+including one that is still starting, has no limit attached, or no gateway pod
+has one. A new gateway pod therefore gets no redirected connection before its
+limit is in place; a probe that finds one unlimited asks for a reconcile, at
+most once per reconcile interval.
+
+The programs need Linux 5.7 (`cgroup/getsockopt` and cgroup links) and
+`openat2`; the gateway as a whole needs 6.5. On an older kernel the redirect
+does not load, the manager retries, and nothing is redirected. A pin left by
+an earlier version for a program this one lacks is removed at start.
+
 ## Socket kill
 
 A connection that a pod opened before it was bound is not redirected, and can
@@ -279,8 +373,10 @@ bound pod's `sandbox.kubescape.io/gateway-bypass` annotation; its layout and
 the lookup the connect programs must make are in
 `docs/features/sandbox-gateway-bypass.md`.
 
-The directory also holds the loader's own maps (`pending`, `cfg`, `stats`) and
-one `link_<program>` pin per attachment. They are not part of the contract.
+The directory also holds the loader's own maps (`pending`, `cfg`, `stats`,
+`proxy_deny`, `proxy_allow`, `proxy_stats`), one `link_<program>` pin per
+attachment at the root, and one `link_proxy_<cgroup id>_<program>` pin per
+gateway pod attachment. They are not part of the contract.
 
 ## Building the eBPF objects
 
@@ -300,4 +396,7 @@ kernel tests need root, cgroup v2 at `/sys/fs/cgroup`, a bpffs at
 `/sys/fs/bpf` and the initial pid namespace, and are skipped otherwise. They
 create their own cgroups and loopback listeners and bind only those, so
 nothing else on the machine is redirected. The hook-order test also needs BPF
-LSM to be active, and the kill test needs Linux 6.5.
+LSM to be active, and the kill test needs Linux 6.5. The gateway pod tests
+also need the `ip` command: their addresses live on a dummy interface they
+create. `TestProxyPassthroughThroughEnvoy` runs only when `HTTPGW_TEST_ENVOY`
+names an Envoy binary.
