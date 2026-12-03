@@ -160,9 +160,13 @@ func (c *cgroupGoneChecker) notePath(id uint64, path string) {
 	c.paths[id] = notedPath{path: path, noted: now}
 }
 
-// liveByPath reports whether the noted path of id exists and is the
-// cgroup with that ID: the cgroup is then live. A path only ever vetoes;
-// a missing path proves nothing (it may be another name of a live cgroup).
+// liveByPath reports whether the noted path of id may still name the
+// cgroup: it exists with that ID, or its check could not decide. Only
+// ENOENT, ENOTDIR or another ID dismiss the veto; any other error (ENOMEM,
+// EMFILE, ...) keeps it, as forgetPaths does (Copilot #1165 4792384738):
+// the same pressure makes transient ESTALE answers. A path only ever
+// vetoes; a missing path proves nothing (it may be another name of a live
+// cgroup).
 func (c *cgroupGoneChecker) liveByPath(id uint64) bool {
 	c.mu.Lock()
 	noted, ok := c.paths[id]
@@ -171,7 +175,16 @@ func (c *cgroupGoneChecker) liveByPath(id uint64) bool {
 		return false
 	}
 	got, err := c.sys.pathID(c.root, noted.path)
-	return err == nil && got == id
+	return pathMayName(id, got, err)
+}
+
+// pathMayName reads a path check (got, err) of cgroup id: false only when
+// the path is gone (ENOENT, ENOTDIR) or names another cgroup.
+func pathMayName(id, got uint64, err error) bool {
+	if err != nil {
+		return !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR)
+	}
+	return got == id
 }
 
 // forgetPaths drops the paths of old that no longer name their ID (ENOENT,
@@ -189,12 +202,7 @@ func (c *cgroupGoneChecker) forgetPaths(old map[uint64]notedPath, now time.Time)
 	live := map[uint64]bool{}
 	for id, p := range old {
 		got, err := c.sys.pathID(c.root, p.path)
-		switch {
-		case err == nil:
-			live[id] = got == id
-		default:
-			live[id] = !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR)
-		}
+		live[id] = pathMayName(id, got, err)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
