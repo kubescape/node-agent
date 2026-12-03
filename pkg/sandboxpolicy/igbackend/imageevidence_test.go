@@ -29,7 +29,7 @@ func goodImageEvidence() containerdImageEvidence {
 	diff := digest.FromString("layer")
 	chain := imageidentity.ChainID([]digest.Digest{diff}).String()
 	return containerdImageEvidence{Namespace: "k8s.io", RuntimeName: "io.containerd.runc.v2", ID: strings.Repeat("a", 64), Image: "registry/image@sha256:" + strings.Repeat("b", 64), Snapshotter: "overlayfs", SnapshotKey: "active", PID: 42, Running: true,
-		Spec:    &specs.Spec{Root: &specs.Root{Path: "rootfs"}, Process: &specs.Process{Capabilities: &specs.LinuxCapabilities{Bounding: []string{"CAP_CHOWN"}}}, Linux: &specs.Linux{Seccomp: canonicalRootSeccomp(), Namespaces: []specs.LinuxNamespace{{Type: specs.MountNamespace}, {Type: specs.PIDNamespace}}}},
+		Spec:    &specs.Spec{Root: &specs.Root{Path: "rootfs"}, Process: &specs.Process{Capabilities: &specs.LinuxCapabilities{Bounding: []string{"CAP_CHOWN"}}}, Linux: &specs.Linux{Seccomp: runtimeDefaultSeccomp(), Namespaces: []specs.LinuxNamespace{{Type: specs.MountNamespace}, {Type: specs.PIDNamespace}}}},
 		DiffIDs: []digest.Digest{diff}, Active: snapshots.Info{Name: "active", Kind: snapshots.KindActive, Parent: chain}, Parents: []snapshots.Info{{Name: chain, Kind: snapshots.KindCommitted}},
 		Mounts: []mount.Mount{{Type: "overlay", Source: "overlay", Options: []string{"lowerdir=/snapshots/1/fs", "upperdir=/snapshots/2/fs", "workdir=/snapshots/2/work"}}}}
 }
@@ -262,6 +262,15 @@ func TestAuthenticatedSandboxGeneratedFiles(t *testing.T) {
 	require.Error(t, validateEvidencePodIdentity(e, process))
 }
 
+// runtimeDefaultSeccomp is a deny-by-default profile of containerd's
+// RuntimeDefault shape.
+func runtimeDefaultSeccomp() *specs.LinuxSeccomp {
+	enosys := uint(unix.ENOSYS)
+	return &specs.LinuxSeccomp{DefaultAction: specs.ActErrno, DefaultErrnoRet: &enosys,
+		Architectures: []specs.Arch{specs.ArchX86_64, specs.ArchX86, specs.ArchX32},
+		Syscalls:      []specs.LinuxSyscall{{Names: []string{"read", "write", "chroot"}, Action: specs.ActAllow}}}
+}
+
 func canonicalRootSeccomp() *specs.LinuxSeccomp {
 	errno, enosys := uint(unix.EPERM), uint(unix.ENOSYS)
 	return &specs.LinuxSeccomp{DefaultAction: specs.ActAllow, Architectures: []specs.Arch{specs.ArchX86_64}, Syscalls: []specs.LinuxSyscall{
@@ -271,66 +280,112 @@ func canonicalRootSeccomp() *specs.LinuxSeccomp {
 		{Names: []string{"clone"}, Action: specs.ActErrno, ErrnoRet: &errno, Args: []specs.LinuxSeccompArg{{Index: 0, Value: uint64(unix.CLONE_NEWNS), ValueTwo: uint64(unix.CLONE_NEWNS), Op: specs.OpMaskedEqual}}},
 	}}
 }
-func TestRootChangesRequireSynchronousSeccompBarrier(t *testing.T) {
-	e := goodImageEvidence()
-	require.NoError(t, validateImageSpec(e.Spec))
-	e.Spec.Process.Capabilities.Bounding = append(e.Spec.Process.Capabilities.Bounding, "CAP_SYS_CHROOT")
-	require.ErrorContains(t, validateImageSpec(e.Spec), "CAP_SYS_CHROOT")
-	for _, mutate := range []func(*specs.LinuxSeccomp){
-		func(p *specs.LinuxSeccomp) { p.DefaultAction = specs.ActErrno }, func(p *specs.LinuxSeccomp) { p.Architectures = nil }, func(p *specs.LinuxSeccomp) { p.Architectures = append(p.Architectures, specs.ArchX86) },
-		func(p *specs.LinuxSeccomp) {
-			p.Syscalls[0].Args = []specs.LinuxSeccompArg{{Index: 0, Value: 0, Op: specs.OpEqualTo}}
-		}, func(p *specs.LinuxSeccomp) { p.Syscalls[0].Action = specs.ActAllow },
-		func(p *specs.LinuxSeccomp) { p.Syscalls[0].Names = p.Syscalls[0].Names[1:] }, func(p *specs.LinuxSeccomp) { p.Syscalls[0].ErrnoRet = nil },
-		func(p *specs.LinuxSeccomp) { p.Syscalls[2].Args[0].Index = 1 }, func(p *specs.LinuxSeccomp) { p.Syscalls[2].Args[0].ValueTwo = 0 }, func(p *specs.LinuxSeccomp) { p.Syscalls = p.Syscalls[:3] },
-	} {
-		profile := canonicalRootSeccomp()
-		mutate(profile)
-		require.Error(t, validateRootSeccomp(profile))
-	}
-	require.Error(t, validateRootSeccomp(nil))
+
+// containerdDefaultCaps is containerd's and runc's default capability set
+// (containerd oci.defaultUnixCaps), the set of a default Kubernetes pod.
+var containerdDefaultCaps = []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW", "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE"}
+
+func requireExecRefusal(t *testing.T, err error, reason, contains string) {
+	t.Helper()
+	var refused *sandboxpolicy.BindingRefusedError
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, "exec", refused.Section)
+	require.Equal(t, reason, refused.Reason)
+	require.ErrorContains(t, err, contains)
 }
 
-// clone3 must be ERRNO(ENOSYS) so libc falls back to the arg-filtered clone(2);
-// EPERM breaks pthread_create. Every other root-changing syscall stays EPERM.
-func TestRootSeccompClone3RequiresENOSYS(t *testing.T) {
-	require.NoError(t, validateRootSeccomp(canonicalRootSeccomp()))
-	eperm, enosys, eacces := uint(unix.EPERM), uint(unix.ENOSYS), uint(unix.EACCES)
-	for name, mutate := range map[string]func(*specs.LinuxSeccomp){
-		"clone3 missing":  func(p *specs.LinuxSeccomp) { p.Syscalls = append(p.Syscalls[:1], p.Syscalls[2:]...) },
-		"clone3 allow":    func(p *specs.LinuxSeccomp) { p.Syscalls[1].Action, p.Syscalls[1].ErrnoRet = specs.ActAllow, nil },
-		"clone3 eperm":    func(p *specs.LinuxSeccomp) { p.Syscalls[1].ErrnoRet = &eperm },
-		"clone3 eacces":   func(p *specs.LinuxSeccomp) { p.Syscalls[1].ErrnoRet = &eacces },
-		"clone3 no errno": func(p *specs.LinuxSeccomp) { p.Syscalls[1].ErrnoRet = nil },
-		"clone3 log":      func(p *specs.LinuxSeccomp) { p.Syscalls[1].Action = specs.ActLog },
-		"clone3 conditional": func(p *specs.LinuxSeccomp) {
-			p.Syscalls[1].Args = []specs.LinuxSeccompArg{{Index: 1, Value: 0, Op: specs.OpEqualTo}}
-		},
-		"clone3 in EPERM group": func(p *specs.LinuxSeccomp) {
-			p.Syscalls[0].Names = append(p.Syscalls[0].Names, "clone3")
-			p.Syscalls = append(p.Syscalls[:1], p.Syscalls[2:]...)
-		},
-		"others enosys": func(p *specs.LinuxSeccomp) { p.Syscalls[0].ErrnoRet = &enosys },
-		"unshare enosys": func(p *specs.LinuxSeccomp) {
-			p.Syscalls[0].Names = []string{"chroot", "pivot_root", "setns"}
-			p.Syscalls[1].Names = []string{"clone3", "unshare"}
-		},
-		"clone newuser enosys":     func(p *specs.LinuxSeccomp) { p.Syscalls[2].ErrnoRet = &enosys },
-		"clone newns missing":      func(p *specs.LinuxSeccomp) { p.Syscalls = p.Syscalls[:3] },
-		"clone unconditional deny": func(p *specs.LinuxSeccomp) { p.Syscalls[2].Args = nil },
-	} {
-		profile := canonicalRootSeccomp()
-		mutate(profile)
-		require.Error(t, validateRootSeccomp(profile), name)
+func TestImageSpecAcceptsContainerdDefaultCapabilities(t *testing.T) {
+	e := goodImageEvidence()
+	set := append([]string(nil), containerdDefaultCaps...)
+	e.Spec.Process.Capabilities = &specs.LinuxCapabilities{Bounding: set, Effective: set, Permitted: set}
+	require.NoError(t, validateImageSpec(e.Spec))
+}
+
+func TestImageSpecRefusesRootChangingAndUnknownCapabilities(t *testing.T) {
+	for _, capability := range []string{"CAP_SYS_ADMIN", "CAP_CHECKPOINT_RESTORE", "CAP_SYS_PTRACE", "CAP_DAC_READ_SEARCH", "CAP_NOT_A_CAPABILITY"} {
+		for set := 0; set < 5; set++ {
+			e := goodImageEvidence()
+			caps := &specs.LinuxCapabilities{}
+			target := []*[]string{&caps.Bounding, &caps.Effective, &caps.Permitted, &caps.Inheritable, &caps.Ambient}[set]
+			*target = append(append([]string(nil), containerdDefaultCaps...), capability)
+			e.Spec.Process.Capabilities = caps
+			requireExecRefusal(t, validateImageSpec(e.Spec), ExecCapabilityUnsupported, capability)
+		}
 	}
+}
+
+// Every seccomp shape is accepted, Unconfined and allow-by-default included:
+// the root contract does not depend on seccomp, and IG releases the slot of
+// an adoption it refuses after an unshare (kubescape/inspektor-gadget#52).
+// Only a user-space notifier is refused (TestImageSpecRefusesSeccompNotify).
+func TestImageSpecSeccompShapes(t *testing.T) {
+	errno := uint(unix.EPERM)
+	for name, tc := range map[string]struct {
+		profile *specs.LinuxSeccomp
+	}{
+		"runtime default":           {runtimeDefaultSeccomp()},
+		"localhost deny by default": {&specs.LinuxSeccomp{DefaultAction: specs.ActErrno, DefaultErrnoRet: &errno, Syscalls: []specs.LinuxSyscall{{Names: []string{"unshare", "read"}, Action: specs.ActAllow}}}},
+		"localhost kill by default": {&specs.LinuxSeccomp{DefaultAction: specs.ActKillProcess}},
+		"unconfined (no profile)":   {nil},
+		"allow by default":          {canonicalRootSeccomp()},
+		"log by default":            {&specs.LinuxSeccomp{DefaultAction: specs.ActLog}},
+	} {
+		e := goodImageEvidence()
+		set := append([]string(nil), containerdDefaultCaps...)
+		e.Spec.Process.Capabilities = &specs.LinuxCapabilities{Bounding: set, Effective: set, Permitted: set}
+		e.Spec.Linux.Seccomp = tc.profile
+		require.NoError(t, validateImageSpec(e.Spec), name)
+	}
+}
+
+func liveCapStatus(bnd, eff, prm, inh, amb uint64) string {
+	return fmt.Sprintf("Seccomp:\t2\nCapInh:\t%016x\nCapPrm:\t%016x\nCapEff:\t%016x\nCapBnd:\t%016x\nCapAmb:\t%016x\n", inh, prm, eff, bnd, amb)
 }
 
 func TestLiveRootBarrierStatus(t *testing.T) {
-	good := []byte("Seccomp:\t2\nCapBnd:\t0\nCapEff:\t0\nCapPrm:\t0\nCapInh:\t0\nCapAmb:\t0\n")
-	require.NoError(t, validateLiveRootBarrier(good))
-	require.Error(t, validateLiveRootBarrier([]byte("Seccomp:\t0\n")))
-	bad := strings.Replace(string(good), "CapBnd:\t0", fmt.Sprintf("CapBnd:\t%x", uint64(1)<<unix.CAP_SYS_CHROOT), 1)
-	require.Error(t, validateLiveRootBarrier([]byte(bad)))
+	defaults := uint64(0)
+	for _, bit := range []int{unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_FSETID, unix.CAP_FOWNER, unix.CAP_MKNOD, unix.CAP_NET_RAW, unix.CAP_SETGID, unix.CAP_SETUID, unix.CAP_SETFCAP, unix.CAP_SETPCAP, unix.CAP_NET_BIND_SERVICE, unix.CAP_SYS_CHROOT, unix.CAP_KILL, unix.CAP_AUDIT_WRITE} {
+		defaults |= uint64(1) << bit
+	}
+	require.Equal(t, uint64(0xa80425fb), defaults)
+	// A default pod's live init: CAP_SYS_CHROOT held. The seccomp mode is not
+	// part of the live check (an Unconfined init is accepted).
+	for _, mode := range []string{"0", "1", "2"} {
+		require.NoError(t, validateLiveRootBarrier([]byte(strings.Replace(liveCapStatus(defaults, defaults, defaults, 0, 0), "Seccomp:\t2", "Seccomp:\t"+mode, 1))), mode)
+	}
+	for name, bit := range map[string]int{"CAP_SYS_ADMIN": unix.CAP_SYS_ADMIN, "CAP_CHECKPOINT_RESTORE": unix.CAP_CHECKPOINT_RESTORE} {
+		held := defaults | uint64(1)<<bit
+		for _, status := range []string{
+			liveCapStatus(held, defaults, defaults, 0, 0), liveCapStatus(defaults, held, defaults, 0, 0), liveCapStatus(defaults, defaults, held, 0, 0),
+			liveCapStatus(defaults, defaults, defaults, held, 0), liveCapStatus(defaults, defaults, defaults, 0, held),
+		} {
+			requireExecRefusal(t, validateLiveRootBarrier([]byte(status)), ExecCapabilityUnsupported, "retains "+name)
+		}
+	}
+	require.ErrorContains(t, validateLiveRootBarrier([]byte("Seccomp:\t2\nCapBnd:\t0\n")), "incomplete live capability state")
+	require.ErrorContains(t, validateLiveRootBarrier([]byte(liveCapStatus(0, 0, 0, 0, 0)+"CapEff:\t0\n")), "ambiguous live capability state")
+	require.Error(t, validateLiveRootBarrier([]byte(strings.Replace(liveCapStatus(0, 0, 0, 0, 0), "CapEff:\t0000000000000000", "CapEff:\tzz", 1))))
+}
+
+func TestProcessRootRequiresHostUserNamespacePin(t *testing.T) {
+	_, _, err := observeProcessRoot(&linuxLease{})
+	require.ErrorContains(t, err, "host user namespace pin required")
+}
+
+func TestMovedProcessRootHasDistinctReason(t *testing.T) {
+	good := "123 2 0:7 / / rw,relatime - overlay overlay rw,lowerdir=/a,upperdir=/b,workdir=/c\n"
+	_, err := parseProcessRootEvidence([]byte(good), 124)
+	requireExecRefusal(t, err, ExecContainerRootMoved, "pinned process root mount missing")
+	_, err = parseProcessRootEvidence([]byte(strings.Replace(good, " / / ", " /w/fake / ", 1)), 123)
+	requireExecRefusal(t, err, ExecContainerRootMoved, "pivoted/ambiguous process root")
+	// K1 on Debian 13 and Ubuntu 26.04: chroot into a writable directory
+	// leaves an empty mountinfo.
+	for _, empty := range []string{"", "\n"} {
+		_, err = parseProcessRootEvidence([]byte(empty), 123)
+		requireExecRefusal(t, err, ExecContainerRootMoved, "process mountinfo shows no mount")
+	}
+	_, err = parseProcessRootEvidence([]byte("broken\n"), 123)
+	require.ErrorContains(t, err, "malformed mountinfo")
 }
 
 func sandboxShmEvidence() (containerdImageEvidence, specs.Mount) {
@@ -512,31 +567,44 @@ func unprivilegedShmSpec() *specs.Spec {
 	return spec
 }
 
-const unprivilegedShmStatus = "Seccomp:\t2\nNoNewPrivs:\t1\nCapBnd:\t0000000000000000\nCapEff:\t0000000000000000\nCapPrm:\t0000000000000000\nCapInh:\t0000000000000000\nCapAmb:\t0000000000000000\n"
+// A default pod's live status: containerd's default caps (CAP_SYS_CHROOT
+// included), no no_new_privs, no seccomp filter.
+const unprivilegedShmStatus = "Seccomp:\t0\nNoNewPrivs:\t0\nCapBnd:\t00000000a80425fb\nCapEff:\t00000000a80425fb\nCapPrm:\t00000000a80425fb\nCapInh:\t0000000000000000\nCapAmb:\t0000000000000000\n"
+
+// shmPinnedLease is a process lease with a host user namespace pin.
+func shmPinnedLease(t *testing.T) *linuxLease {
+	t.Helper()
+	pin, err := os.Open("/proc/self/ns/user")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pin.Close() })
+	return &linuxLease{hostUser: pin}
+}
 
 func TestSandboxShmDestinationRequiresNarrowUnprivilegedMatrix(t *testing.T) {
-	require.NoError(t, validateSandboxShmUnprivileged(unprivilegedShmSpec(), []byte(unprivilegedShmStatus)))
+	lease := shmPinnedLease(t)
+	require.NoError(t, validateSandboxShmUnprivileged(unprivilegedShmSpec(), []byte(unprivilegedShmStatus), lease))
 	spec := unprivilegedShmSpec()
 	spec.Linux.Resources.Devices[0].Type = "a"
-	require.NoError(t, validateSandboxShmUnprivileged(spec, []byte(unprivilegedShmStatus)))
+	require.NoError(t, validateSandboxShmUnprivileged(spec, []byte(unprivilegedShmStatus), lease))
+	// Default OCI capabilities and no no-new-privileges are accepted.
+	spec = unprivilegedShmSpec()
+	spec.Process.NoNewPrivileges = false
+	spec.Process.Capabilities = &specs.LinuxCapabilities{Bounding: containerdDefaultCaps, Effective: containerdDefaultCaps, Permitted: containerdDefaultCaps}
+	require.NoError(t, validateSandboxShmUnprivileged(spec, []byte(unprivilegedShmStatus), lease))
+	require.ErrorContains(t, validateSandboxShmUnprivileged(unprivilegedShmSpec(), []byte(unprivilegedShmStatus), nil), "host user namespace pin")
+	require.ErrorContains(t, validateSandboxShmUnprivileged(unprivilegedShmSpec(), []byte(unprivilegedShmStatus), &linuxLease{}), "host user namespace pin")
 	pointer := func(v int64) *int64 { return &v }
 	for name, mutate := range map[string]func(*specs.Spec){
-		"no-new-privileges-false": func(s *specs.Spec) { s.Process.NoNewPrivileges = false },
-		"capabilities-missing":    func(s *specs.Spec) { s.Process.Capabilities = nil },
-		"bounding-cap":            func(s *specs.Spec) { s.Process.Capabilities.Bounding = []string{"CAP_CHOWN"} },
-		"effective-cap":           func(s *specs.Spec) { s.Process.Capabilities.Effective = []string{"CAP_CHOWN"} },
-		"permitted-cap":           func(s *specs.Spec) { s.Process.Capabilities.Permitted = []string{"CAP_CHOWN"} },
-		"inheritable-cap":         func(s *specs.Spec) { s.Process.Capabilities.Inheritable = []string{"CAP_CHOWN"} },
-		"ambient-cap":             func(s *specs.Spec) { s.Process.Capabilities.Ambient = []string{"CAP_CHOWN"} },
-		"resources-missing":       func(s *specs.Spec) { s.Linux.Resources = nil },
-		"devices-missing":         func(s *specs.Spec) { s.Linux.Resources.Devices = nil },
-		"baseline-allow":          func(s *specs.Spec) { s.Linux.Resources.Devices[0].Allow = true },
-		"typed-char-baseline":     func(s *specs.Spec) { s.Linux.Resources.Devices[0].Type = "c" },
-		"typed-block-baseline":    func(s *specs.Spec) { s.Linux.Resources.Devices[0].Type = "b" },
-		"major-zero-pointer":      func(s *specs.Spec) { s.Linux.Resources.Devices[0].Major = pointer(0) },
-		"minor-pointer":           func(s *specs.Spec) { s.Linux.Resources.Devices[0].Minor = pointer(1) },
-		"narrow-access":           func(s *specs.Spec) { s.Linux.Resources.Devices[0].Access = "rw" },
-		"reordered-access":        func(s *specs.Spec) { s.Linux.Resources.Devices[0].Access = "mrw" },
+		"capabilities-missing": func(s *specs.Spec) { s.Process.Capabilities = nil },
+		"resources-missing":    func(s *specs.Spec) { s.Linux.Resources = nil },
+		"devices-missing":      func(s *specs.Spec) { s.Linux.Resources.Devices = nil },
+		"baseline-allow":       func(s *specs.Spec) { s.Linux.Resources.Devices[0].Allow = true },
+		"typed-char-baseline":  func(s *specs.Spec) { s.Linux.Resources.Devices[0].Type = "c" },
+		"typed-block-baseline": func(s *specs.Spec) { s.Linux.Resources.Devices[0].Type = "b" },
+		"major-zero-pointer":   func(s *specs.Spec) { s.Linux.Resources.Devices[0].Major = pointer(0) },
+		"minor-pointer":        func(s *specs.Spec) { s.Linux.Resources.Devices[0].Minor = pointer(1) },
+		"narrow-access":        func(s *specs.Spec) { s.Linux.Resources.Devices[0].Access = "rw" },
+		"reordered-access":     func(s *specs.Spec) { s.Linux.Resources.Devices[0].Access = "mrw" },
 		"appended-allow": func(s *specs.Spec) {
 			s.Linux.Resources.Devices = append(s.Linux.Resources.Devices, specs.LinuxDeviceCgroup{Allow: true, Type: "c", Access: "rwm"})
 		},
@@ -547,30 +615,27 @@ func TestSandboxShmDestinationRequiresNarrowUnprivilegedMatrix(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			spec := unprivilegedShmSpec()
 			mutate(spec)
-			require.Error(t, validateSandboxShmUnprivileged(spec, []byte(unprivilegedShmStatus)))
+			require.Error(t, validateSandboxShmUnprivileged(spec, []byte(unprivilegedShmStatus), lease))
 		})
 	}
 }
-func TestSandboxShmDestinationRequiresLiveUnprivilegedFacts(t *testing.T) {
-	for _, field := range []string{"CapBnd:", "CapEff:", "CapPrm:", "CapInh:", "CapAmb:"} {
-		t.Run(field, func(t *testing.T) {
-			status := strings.Replace(unprivilegedShmStatus, field+"\t0000000000000000", field+"\t0000000000000001", 1)
-			require.Error(t, validateSandboxShmUnprivileged(unprivilegedShmSpec(), []byte(status)))
+func TestSandboxShmDestinationRequiresLiveBoundingWithoutRootCaps(t *testing.T) {
+	lease := shmPinnedLease(t)
+	for name, bit := range map[string]int{"sys-admin": unix.CAP_SYS_ADMIN, "checkpoint-restore": unix.CAP_CHECKPOINT_RESTORE} {
+		t.Run(name, func(t *testing.T) {
+			status := strings.Replace(unprivilegedShmStatus, "CapBnd:\t00000000a80425fb", fmt.Sprintf("CapBnd:\t%016x", uint64(0xa80425fb)|uint64(1)<<bit), 1)
+			require.ErrorContains(t, validateSandboxShmUnprivileged(unprivilegedShmSpec(), []byte(status), lease), "bounding set without CAP_SYS_ADMIN")
 		})
 	}
 	for name, status := range map[string]string{
-		"nnp-zero":      strings.Replace(unprivilegedShmStatus, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1),
-		"nnp-missing":   strings.Replace(unprivilegedShmStatus, "NoNewPrivs:\t1\n", "", 1),
-		"nnp-duplicate": unprivilegedShmStatus + "NoNewPrivs:\t1\n",
-		"seccomp-zero":  strings.Replace(unprivilegedShmStatus, "Seccomp:\t2", "Seccomp:\t0", 1),
-		"cap-missing":   strings.Replace(unprivilegedShmStatus, "CapBnd:\t0000000000000000\n", "", 1),
+		"cap-missing":   strings.Replace(unprivilegedShmStatus, "CapBnd:\t00000000a80425fb\n", "", 1),
 		"cap-duplicate": unprivilegedShmStatus + "CapBnd:\t0\n",
-		"cap-malformed": strings.Replace(unprivilegedShmStatus, "CapBnd:\t0000000000000000", "CapBnd:\tgarbage", 1),
-		"cap-overflow":  strings.Replace(unprivilegedShmStatus, "CapBnd:\t0000000000000000", "CapBnd:\t10000000000000000", 1),
+		"cap-malformed": strings.Replace(unprivilegedShmStatus, "CapBnd:\t00000000a80425fb", "CapBnd:\tgarbage", 1),
+		"cap-overflow":  strings.Replace(unprivilegedShmStatus, "CapBnd:\t00000000a80425fb", "CapBnd:\t10000000000000000", 1),
 		"oversized":     strings.Repeat("x", 65537),
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.Error(t, validateSandboxShmUnprivileged(unprivilegedShmSpec(), []byte(status)))
+			require.Error(t, validateSandboxShmUnprivileged(unprivilegedShmSpec(), []byte(status), lease))
 		})
 	}
 }
@@ -578,8 +643,9 @@ func TestSandboxShmDestinationWaivesOnlyMountFlags(t *testing.T) {
 	const mounts = "123 1 0:42 / /dev/shm rw,relatime - tmpfs shm rw,size=65536k\n"
 	fs := unix.Statfs_t{Type: unix.TMPFS_MAGIC}
 	require.Error(t, validateSandboxShmFacts(fs, unix.S_IFDIR, []byte(mounts), 123), "source must always retain restrictive flags")
-	require.NoError(t, validateSandboxShmDestinationFacts(fs, unix.S_IFDIR, []byte(mounts), 123, unprivilegedShmSpec(), []byte(unprivilegedShmStatus)))
-	require.Error(t, validateSandboxShmDestinationFacts(fs, unix.S_IFDIR, []byte(mounts), 123, goodImageEvidence().Spec, []byte(unprivilegedShmStatus)))
+	lease := shmPinnedLease(t)
+	require.NoError(t, validateSandboxShmDestinationFacts(fs, unix.S_IFDIR, []byte(mounts), 123, unprivilegedShmSpec(), []byte(unprivilegedShmStatus), lease))
+	require.Error(t, validateSandboxShmDestinationFacts(fs, unix.S_IFDIR, []byte(mounts), 123, goodImageEvidence().Spec, []byte(unprivilegedShmStatus), lease))
 	for name, tc := range map[string]struct {
 		fs     unix.Statfs_t
 		mode   uint32
@@ -593,7 +659,7 @@ func TestSandboxShmDestinationWaivesOnlyMountFlags(t *testing.T) {
 		"wrong-mount-fstype": {fs, unix.S_IFDIR, strings.Replace(mounts, "- tmpfs", "- ext4", 1), 123},
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.Error(t, validateSandboxShmDestinationFacts(tc.fs, tc.mode, []byte(tc.mounts), tc.id, unprivilegedShmSpec(), []byte(unprivilegedShmStatus)))
+			require.Error(t, validateSandboxShmDestinationFacts(tc.fs, tc.mode, []byte(tc.mounts), tc.id, unprivilegedShmSpec(), []byte(unprivilegedShmStatus), lease))
 		})
 	}
 }
@@ -729,6 +795,8 @@ func TestOverlayEvidenceDefaultOptionMatrix(t *testing.T) {
 		"rw,seclabel," + dirs,
 		"rw,seclabel," + dirs + ",redirect_dir=nofollow",
 		"rw," + dirs + ",index=off,redirect_dir=off,xino=off,metacopy=off,uuid=on",
+		// Linux 7.0 (Ubuntu 26.04) prints the default xattr namespace.
+		"rw," + dirs + ",uuid=on,nouserxattr",
 	} {
 		got, err := parseProcessRootEvidence(line(super), 123)
 		require.NoError(t, err, super)
@@ -748,6 +816,7 @@ func TestOverlayEvidenceDefaultOptionMatrix(t *testing.T) {
 		{"xino-auto", []string{"xino=auto"}, "unsupported overlay option \"xino=auto\""},
 		{"xino-on", []string{"xino=on"}, "unsupported overlay option \"xino=on\""},
 		{"userxattr", []string{"userxattr"}, "unsupported overlay option \"userxattr\""},
+		{"nouserxattr-value", []string{"nouserxattr=1"}, "invalid overlay flag"},
 		{"volatile", []string{"fsync=volatile"}, "unsupported overlay option \"fsync\""},
 		{"lowerdir-add", []string{"lowerdir+=/snapshots/3/fs"}, "unsupported overlay option \"lowerdir+\""},
 		{"datadir-add", []string{"datadir+=/snapshots/3/fs"}, "unsupported overlay option \"datadir+\""},
@@ -809,18 +878,25 @@ func TestOverlayModuleDefaults(t *testing.T) {
 		}
 		return out
 	}
-	require.NoError(t, checkOverlayModuleParameters(reader(defaults)))
-	require.NoError(t, checkOverlayModuleParameters(reader(with("redirect_always_follow", "N"))))
+	require.NoError(t, checkOverlayModuleParameters(reader(defaults), false))
+	require.NoError(t, checkOverlayModuleParameters(reader(with("redirect_always_follow", "N")), false))
 	for _, name := range []string{"index", "xino_auto", "redirect_dir", "metacopy", "nfs_export"} {
-		require.EqualError(t, checkOverlayModuleParameters(reader(with(name, "Y"))), "unsupported overlay module defaults \""+name+"=Y\"", name)
-		require.ErrorIs(t, checkOverlayModuleParameters(reader(with(name, ""))), os.ErrNotExist, name)
+		require.EqualError(t, checkOverlayModuleParameters(reader(with(name, "Y")), false), "unsupported overlay module defaults \""+name+"=Y\"", name)
+		require.ErrorIs(t, checkOverlayModuleParameters(reader(with(name, "")), false), os.ErrNotExist, name)
 	}
-	require.EqualError(t, checkOverlayModuleParameters(reader(with("redirect_always_follow", "YY"))), "unsupported overlay module defaults \"redirect_always_follow=YY\"")
+	// xino_auto=Y only when the upper and every lower share one filesystem
+	// (the kernel then never enables xino); the other defaults never.
+	require.NoError(t, checkOverlayModuleParameters(reader(with("xino_auto", "Y")), true))
+	for _, name := range []string{"index", "redirect_dir", "metacopy", "nfs_export"} {
+		require.EqualError(t, checkOverlayModuleParameters(reader(with(name, "Y")), true), "unsupported overlay module defaults \""+name+"=Y\"", name)
+	}
+	require.EqualError(t, checkOverlayModuleParameters(reader(with("xino_auto", "?")), true), "unsupported overlay module defaults \"xino_auto=?\"")
+	require.EqualError(t, checkOverlayModuleParameters(reader(with("redirect_always_follow", "YY")), false), "unsupported overlay module defaults \"redirect_always_follow=YY\"")
 	both := with("index", "Y")
 	both["metacopy"] = "Y"
-	require.EqualError(t, checkOverlayModuleParameters(reader(both)), "unsupported overlay module defaults \"index=Y\", \"metacopy=Y\"")
+	require.EqualError(t, checkOverlayModuleParameters(reader(both), false), "unsupported overlay module defaults \"index=Y\", \"metacopy=Y\"")
 
-	require.EqualError(t, validateOverlayModuleDefaults(nil), "pinned host root required for overlay module defaults")
+	require.EqualError(t, validateOverlayModuleDefaults(nil, false), "pinned host root required for overlay module defaults")
 	fake := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(fake, "sys/module/overlay/parameters"), 0o700))
 	for name, value := range defaults {
@@ -829,18 +905,18 @@ func TestOverlayModuleDefaults(t *testing.T) {
 	host, err := os.Open(fake)
 	require.NoError(t, err)
 	defer host.Close()
-	require.EqualError(t, validateOverlayModuleDefaults(host), "overlay module parameters are not on sysfs")
+	require.EqualError(t, validateOverlayModuleDefaults(host, false), "overlay module parameters are not on sysfs")
 	missing, err := os.Open(t.TempDir())
 	require.NoError(t, err)
 	defer missing.Close()
-	require.ErrorIs(t, validateOverlayModuleDefaults(missing), os.ErrNotExist)
+	require.ErrorIs(t, validateOverlayModuleDefaults(missing, false), os.ErrNotExist)
 	if _, err := os.Stat("/sys/module/overlay/parameters/index"); err != nil {
-		t.Skip("overlay module parameters not present on this host")
+		skipUnlessCI(t, "overlay module parameters not present on this host: %v", err)
 	}
 	root, err := os.Open("/")
 	require.NoError(t, err)
 	defer root.Close()
-	if err := validateOverlayModuleDefaults(root); err != nil {
+	if err := validateOverlayModuleDefaults(root, false); err != nil {
 		require.Contains(t, err.Error(), "unsupported overlay module defaults", "real sysfs must be readable")
 	}
 }
@@ -852,4 +928,63 @@ func TestOverlayEvidenceOversizedLowerdirNotMaterialized(t *testing.T) {
 		require.Equal(t, "/upper", got.Upper)
 		require.Nil(t, got.Lower, "rejected lowerdir must not be split into a slice")
 	}
+}
+
+func TestOverlaySameFilesystem(t *testing.T) {
+	// tmpfs-backed like the other index tests: buildLowerIndex refuses an
+	// overlayfs t.TempDir() (containerized runs), and any other error is a failure.
+	host, _ := indexFixture(t)
+	for _, dir := range []string{"l2", "upper"} {
+		require.NoError(t, os.Mkdir(filepath.Join(host, dir), 0o700))
+	}
+	index, err := buildLowerIndex(context.Background(), host, []string{"/layer", "/l2"}, ImageIndexLimits{})
+	require.NoError(t, err)
+	defer index.Close()
+	same, err := overlaySameFilesystem(index, "/upper")
+	require.NoError(t, err)
+	require.True(t, same)
+	index.layers[1].identity.Dev++
+	same, err = overlaySameFilesystem(index, "/upper")
+	require.NoError(t, err)
+	require.False(t, same, "a lower on another filesystem keeps xino_auto=Y refused")
+	_, err = overlaySameFilesystem(index, "/missing")
+	require.Error(t, err)
+	_, err = overlaySameFilesystem(index, "relative")
+	require.Error(t, err)
+	_, err = overlaySameFilesystem(nil, "/upper")
+	require.Error(t, err)
+}
+
+func TestRequireMountRoot(t *testing.T) {
+	require.ErrorContains(t, requireMountRoot(unix.Statx_t{}), "does not report STATX_ATTR_MOUNT_ROOT")
+	requireExecRefusal(t, requireMountRoot(unix.Statx_t{Attributes_mask: unix.STATX_ATTR_MOUNT_ROOT}), ExecContainerRootMoved, "not a mount root")
+	require.NoError(t, requireMountRoot(unix.Statx_t{Attributes_mask: unix.STATX_ATTR_MOUNT_ROOT, Attributes: unix.STATX_ATTR_MOUNT_ROOT}))
+	// Real kernel: "/" is a mount root, a fresh subdirectory is not.
+	var root, sub unix.Statx_t
+	require.NoError(t, unix.Statx(unix.AT_FDCWD, "/", 0, unix.STATX_BASIC_STATS, &root))
+	if root.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT == 0 {
+		skipUnlessCI(t, "kernel does not report STATX_ATTR_MOUNT_ROOT")
+	}
+	require.NoError(t, requireMountRoot(root))
+	dir := filepath.Join(t.TempDir(), "fake")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	require.NoError(t, unix.Statx(unix.AT_FDCWD, dir, 0, unix.STATX_BASIC_STATS, &sub))
+	requireExecRefusal(t, requireMountRoot(sub), ExecContainerRootMoved, "not a mount root")
+}
+
+func TestImageSpecRefusesSeccompNotify(t *testing.T) {
+	for name, profile := range map[string]*specs.LinuxSeccomp{
+		"listener path":  {DefaultAction: specs.ActAllow, ListenerPath: "/run/agent.sock"},
+		"notify rule":    {DefaultAction: specs.ActAllow, Syscalls: []specs.LinuxSyscall{{Names: []string{"mount"}, Action: specs.ActNotify}}},
+		"notify default": {DefaultAction: specs.ActNotify},
+	} {
+		e := goodImageEvidence()
+		e.Spec.Linux.Seccomp = profile
+		t.Run(name, func(t *testing.T) {
+			requireExecRefusal(t, validateImageSpec(e.Spec), ExecSeccompNotifyUnsupported, "user-space supervisor")
+		})
+	}
+	e := goodImageEvidence()
+	e.Spec.Linux.Seccomp = &specs.LinuxSeccomp{DefaultAction: specs.ActErrno, Syscalls: []specs.LinuxSyscall{{Names: []string{"read"}, Action: specs.ActAllow}}}
+	require.NoError(t, validateImageSpec(e.Spec))
 }

@@ -73,7 +73,7 @@ func (c markCondition) apply(b *PrivilegeBackend) {
 	if c.record != "" {
 		plan := strictPlan
 		if c.record == "committed-audit" {
-			plan = auditPlan
+			plan = privAuditPlan
 		}
 		key, policies := Combination(plan)
 		b.pods["r"] = &podBinding{pod: testPodBinding("r", markCgroup, plan), combination: key, policies: policies,
@@ -678,7 +678,7 @@ func TestUnmarkPodRetryWhilePending(t *testing.T) {
 func TestRefusedPlanChangeKeepsTheRemoval(t *testing.T) {
 	ctx := context.Background()
 	b, e := newGate(t)
-	if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, auditPlan}); err != nil {
+	if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, privAuditPlan}); err != nil {
 		t.Fatal(err)
 	}
 	mustMark(t, b, strictPlan, seq(5, 5))
@@ -690,14 +690,14 @@ func TestRefusedPlanChangeKeepsTheRemoval(t *testing.T) {
 	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
 		t.Fatal("pending expected")
 	}
-	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(auditPlan)}); err != nil {
+	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}); err != nil {
 		t.Fatal(err)
 	}
 	if p := b.pods["u"]; p == nil || !p.pendingUnbind || !p.strict {
 		t.Fatalf("the refused loosening leaves the removal pending: %+v", p)
 	}
 	i.readyErr = nil
-	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(auditPlan)}); err != nil {
+	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := i.entries[podCgroup]; ok || b.pods["u"] != nil {

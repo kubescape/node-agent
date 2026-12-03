@@ -3,6 +3,8 @@ package tracers
 import (
 	"context"
 
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
+
 	mapset "github.com/deckarep/golang-set/v2"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
@@ -49,6 +51,8 @@ type TracerFactory struct {
 	thirdPartyEnricher      containerwatcher.TaskBasedEnricher
 	thirdPartyTracersInit   mapset.Set[containerwatcher.CustomTracerInitializer]
 	tracerCollection        *tracercollection.TracerCollection
+	// DNSAnswers gets DNS answers from the DNS tracer when the sandbox gateway is on (nil: none).
+	DNSAnswers *dnscache.Hook
 }
 
 // NewTracerFactory creates a new tracer factory
@@ -242,12 +246,7 @@ func (tf *TracerFactory) CreateAllTracers(manager containerwatcher.TracerRegistr
 	manager.RegisterTracer(networkTracer)
 
 	// Create DNS tracer
-	dnsTracerOpts := []DNSTracerOption{}
-	// Forwarded queries only ever reach the rule manager, so without runtime
-	// detection there is nobody to consume them.
-	if tf.cfg.EnableRuntimeDetection {
-		dnsTracerOpts = append(dnsTracerOpts, WithDNSRuleForwarding(tf.cfg.DNSRuleForwarding))
-	}
+	dnsTracerOpts := dnsTracerOptions(tf.cfg)
 	dnsTracer := NewDNSTracer(
 		tf.kubeManager,
 		tf.runtime,
@@ -258,6 +257,9 @@ func (tf *TracerFactory) CreateAllTracers(manager containerwatcher.TracerRegistr
 		dnsTracerOpts...,
 	)
 	manager.RegisterTracer(dnsTracer)
+	if gt := gatewayTracer(tf.cfg, tf.kubeManager, tf.runtime, tf.ociStore, tf.socketEnricher, tf.DNSAnswers); gt != nil {
+		manager.RegisterTracer(gt)
+	}
 
 	// Create randomX tracer
 	randomXTracer := NewRandomXTracer(
@@ -339,4 +341,15 @@ func (tf *TracerFactory) createEventCallback(eventType utils.EventType) containe
 	return func(event utils.K8sEvent, containerID string, processID uint32) {
 		tf.orderedEventQueue.AddEventDirect(eventType, event, containerID, processID)
 	}
+}
+
+// dnsTracerOptions returns the DNS tracer's options for cfg.
+func dnsTracerOptions(cfg config.Config) []DNSTracerOption {
+	var opts []DNSTracerOption
+	// Forwarded queries only ever reach the rule manager, so without runtime
+	// detection there is nobody to consume them.
+	if cfg.EnableRuntimeDetection {
+		opts = append(opts, WithDNSRuleForwarding(cfg.DNSRuleForwarding))
+	}
+	return opts
 }

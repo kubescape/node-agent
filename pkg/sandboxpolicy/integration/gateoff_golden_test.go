@@ -109,6 +109,10 @@ func gateOffScenario(t *testing.T) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mappings, err := sandboxpolicy.NewVerdictExporter(sandboxpolicy.ExporterOptions{Capacity: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
 	kube := kubefake.NewClientset(
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns"}},
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns", UID: "pod-uid"}, Spec: corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "app"}}},
@@ -119,7 +123,7 @@ func gateOffScenario(t *testing.T) []string {
 	running.K8s.PodUID = "other-uid"
 	containers.AddContainer(running)
 	want := "/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podpod_uid.slice"
-	s := &Service{Controller: controller, backend: backend, exporter: exporter, sectionExporter: sections, closeRuntime: func() error { return nil },
+	s := &Service{Controller: controller, backend: backend, exporter: exporter, sectionExporter: sections, mappingExporter: mappings, closeRuntime: func() error { return nil },
 		options:  ServiceOptions{Dynamic: client, Kubernetes: kube, Containers: containers, NodeName: "node"},
 		bindings: map[string]sandboxpolicy.Binding{}, done: make(chan struct{}), wake: make(chan struct{}, 1),
 		scheduled: []sandboxpolicy.Binding{{PodUID: "pod-uid", Namespace: "ns", PodName: "pod", ContainerName: "app", Kind: "regular"}},

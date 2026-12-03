@@ -3,6 +3,7 @@ package igbackend
 import (
 	"errors"
 	"fmt"
+	goruntime "runtime"
 	"strings"
 	"testing"
 
@@ -41,7 +42,7 @@ func TestVerifySectionKernelRefusal(t *testing.T) {
 		t.Fatalf("an error naming no check: %v", err)
 	}
 	admitKernel = func() (fullruntime.KernelIdentity, error) {
-		return fullruntime.KernelIdentity{Arch: "amd64", Release: "6.1.158", BTF: strings.Repeat("a", 64), BuildID: "00"}, nil
+		return fullruntime.KernelIdentity{Arch: goruntime.GOARCH, Release: "6.1.158", BTF: strings.Repeat("a", 64), BuildID: "00"}, nil
 	}
 	if err := VerifySectionKernel("privilege"); err != nil {
 		t.Fatalf("an admitted kernel loads the section: %v", err)
