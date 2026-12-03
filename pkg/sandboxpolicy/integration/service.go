@@ -1223,6 +1223,13 @@ func (s *Service) pollPods(ctx context.Context) {
 // bindPodPlans reports whether every pod binding is in place: no error and
 // no pod cgroup still awaited.
 func (s *Service) bindPodPlans(ctx context.Context, scheduled []sandboxpolicy.Binding, qos map[types.UID]corev1.PodQOSClass, apiStarted map[types.UID]bool, known map[types.UID]sandboxpolicy.Plan, poll bool) bool {
+	if gate := s.gate.Load(); gate != nil {
+		// From the pod cgroup lookup to afterBind, no pod gate worker writes
+		// (podGate.writeMu): a release or a new sandbox's mark decided
+		// meanwhile is written after this snapshot, never under it.
+		gate.writeMu.Lock()
+		defer gate.writeMu.Unlock()
+	}
 	binder := s.backend.(sandboxpolicy.PodBinder)
 	plans := make(map[types.UID]sandboxpolicy.Plan, len(known))
 	for k, v := range known {

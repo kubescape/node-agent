@@ -78,7 +78,7 @@ check-ig-pin:
 # (scripts/check-startgate-release.sh). Run it on the binary the image ships.
 .PHONY: check-startgate-release
 check-startgate-release: binary
-	./scripts/check-startgate-release.sh --tags none $(BINARY_NAME)
+	./scripts/check-startgate-release.sh --tags fence_retirement_helper $(BINARY_NAME)
 
 docker-build-only: check-product-images
 	docker buildx build --platform $(DOCKER_PLATFORM) -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .

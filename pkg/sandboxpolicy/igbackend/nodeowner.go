@@ -185,6 +185,63 @@ type podBinding struct {
 	// ready. The record only waits for its unbind: no call binds, marks or
 	// takes it back.
 	released bool
+	// oldPod: an unbind the record owes: the identity (the pod's previous
+	// cgroup after a move, or its own) whose Unbind failed. Its kernel
+	// entry may still exist (Unbind can fail before or after deleting it),
+	// so it is kept until an unbind of it succeeds (unbindOld), which goes
+	// before anything else: until then nothing binds the record, no path
+	// deletes it, and status never confirms it. A record that owes one
+	// has nothing of its own known bound (bindPending).
+	oldPod *sandboxpolicy.PodBinding
+}
+
+// unbindOld retries the unbind the record owes (oldPod). Runs under mu with
+// a ready instance.
+func (b *nodeOwner[C]) unbindOld(p *podBinding) error {
+	if p.oldPod == nil {
+		return nil
+	}
+	if err := b.instance.Unbind(b.nativePod(*p.oldPod, 0).Container); err != nil {
+		return fmt.Errorf("%s pod %s/%s: unbinding its previous cgroup %d: %w", b.section.name, p.oldPod.Namespace, p.oldPod.PodName, p.oldPod.CgroupID, err)
+	}
+	p.oldPod = nil
+	return nil
+}
+
+// unbindPod removes the record's kernel entries: the unbind it owes first,
+// then its own binding unless nothing of it is bound. A failed unbind of its
+// own binding is owed (oldPod), and nothing of it is known bound
+// (bindPending). Runs under mu with a ready instance.
+func (b *nodeOwner[C]) unbindPod(p *podBinding) error {
+	if err := b.unbindOld(p); err != nil {
+		return err
+	}
+	if p.bindPending && !p.pendingMark && !p.pendingUnbind {
+		return nil // nothing bound
+	}
+	if err := b.instance.Unbind(b.nativePod(p.pod, 0).Container); err != nil {
+		owed := p.pod
+		p.oldPod, p.bindPending = &owed, true
+		return err
+	}
+	return nil
+}
+
+// failedTarget records that nothing is bound for the pod after its move:
+// the target p as a failed bind (bindPending). A start gate record keeps its
+// order: the target was admitted at seq, so an older write must not loosen
+// it (EnsurePodBound binds it sequence-neutrally). Status reports it
+// faulted, never the new plan as confirmed. Runs under mu.
+func (b *nodeOwner[C]) failedTarget(uid types.UID, current *podBinding, p sandboxpolicy.PodBinding, combination string, policies []sandboxpolicy.CompiledPolicy, seq *sandboxpolicy.Seq) *podBinding {
+	if current.sequenced {
+		current.pod, current.combination, current.policies, current.strict = p, combination, policies, strictPolicies(policies)
+		current.pendingMark, current.bindPending = false, true
+		current.advance(seq)
+		return current
+	}
+	next := &podBinding{pod: p, combination: combination, bindPending: true}
+	b.pods[uid] = next
+	return next
 }
 
 // admits reports whether a write at seq applies to the record (see
@@ -1201,7 +1258,7 @@ func (b *nodeOwner[C]) BoundPodPlans() (confirmed, faulted []sandboxpolicy.Plan)
 		}
 		slot, ok := b.slots[p.combination]
 		switch {
-		case !ready || !ok || p.bindPending || p.pendingUnbind || b.instance.SlotHealth(slot) != nil:
+		case !ready || !ok || p.bindPending || p.pendingUnbind || p.oldPod != nil || b.instance.SlotHealth(slot) != nil:
 			faulted = append(faulted, p.pod.Plan)
 		case p.confirmed:
 			confirmed = append(confirmed, p.pod.Plan)
@@ -1287,6 +1344,15 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 	// refusedNow: listed pods whose pending removal the input could not
 	// take back; the wanted loop leaves them alone in this call.
 	refusedNow := map[types.UID]bool{}
+	if ready {
+		// A moved pod's previous cgroup goes first: until it does, the pod
+		// binds nothing (one binding identity per pod) and is not removed.
+		for _, current := range b.pods {
+			if err := b.unbindOld(current); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
 	for uid, current := range b.pods {
 		// unordered: a removal no sequence decides (a released pod, or a
 		// gone cgroup).
@@ -1331,6 +1397,12 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		// has one). While the instance is not ready, keep the record and
 		// unbind at the next ready call, as a container's pending unbind.
 		switch {
+		case current.oldPod != nil:
+			// An owed unbind (it failed again above, or the instance is not
+			// ready): the removal waits for it, and the record stays.
+			current.pendingUnbind = true
+			current.advance(seq)
+			continue
 		case current.bindPending && !current.pendingMark && !current.pendingUnbind:
 			// Nothing bound. (A record waiting for its unbind may hold an
 			// adopted entry: Unbind removes it, or does nothing.)
@@ -1339,8 +1411,16 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			current.advance(seq)
 			continue
 		default:
-			if err := b.instance.Unbind(b.nativePod(current.pod, 0).Container); err != nil {
+			if err := b.unbindPod(current); err != nil {
+				// The removal is admitted and pending, as while not ready.
+				// The failed unbind is owed (oldPod): the next ready call
+				// retries it before anything else, and a take-back binds
+				// again only after it.
 				errs = append(errs, err)
+				current.pendingUnbind = true
+				if !unordered {
+					current.advance(seq)
+				}
 				continue
 			}
 		}
@@ -1372,6 +1452,9 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 				continue
 			}
 			current.pendingUnbind = false
+		}
+		if current != nil && current.oldPod != nil {
+			continue // its owed unbind failed again (above): nothing binds it
 		}
 		if len(policies) == 0 {
 			continue
@@ -1432,26 +1515,21 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		if moved && !unbound {
 			// The new cgroup's slot is ready: remove the old cgroup, then
 			// bind the new one (one binding identity per pod). A failed
-			// unbind keeps the record, so the next call retries.
+			// unbind keeps the old cgroup (oldPod) until an unbind of it
+			// succeeds, and records the target as a failed bind.
 			if err := b.instance.Unbind(b.nativePod(current.pod, 0).Container); err != nil {
 				errs = append(errs, err)
+				old := current.pod
+				b.failedTarget(uid, current, p, combination, policies, seq).oldPod = &old
 				continue
 			}
 			unbound = true
 		}
 		if err := b.instance.Bind(b.nativePod(p, slot)); err != nil {
 			errs = append(errs, err)
-			switch {
-			case unbound && current != nil && current.sequenced:
-				// Nothing is bound for the pod now: a failed bind of the
-				// target (not a mark), which keeps its order. Status
-				// reports it faulted, never the new plan as confirmed.
-				current.pod, current.combination, current.policies, current.strict = p, combination, policies, strict
-				current.pendingMark, current.bindPending = false, true
-			case unbound:
-				// Nothing is bound for the pod now: keep a pending record,
-				// so the next call retries and status reports it.
-				b.pods[uid] = &podBinding{pod: p, combination: combination, bindPending: true}
+			if unbound {
+				// Nothing is bound for the pod now: the next call retries.
+				b.failedTarget(uid, current, p, combination, policies, seq)
 			}
 			continue
 		}
@@ -1527,7 +1605,11 @@ func (b *nodeOwner[C]) SetNRIDisconnected(epoch uint64) {
 		d := epoch
 		b.nriDisconnect = &d
 	}
-	b.nriProven = nil
+	if epoch >= b.nriEpoch {
+		// An older connection's late disconnect keeps the newer one's
+		// completion.
+		b.nriProven = nil
+	}
 }
 
 // SetCgroupGone sets the proof that a cgroup no longer exists, by cgroup ID
@@ -1569,6 +1651,11 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 	}
 	if b.pins == nil {
 		return errors.Join(fmt.Errorf("%s: restart survival is off, a pod mark would not outlive node-agent", b.section.name), b.survivalOff)
+	}
+	if _, pinned := b.pins.dirs[b.instance]; !pinned || b.pins.pinErr != nil {
+		// pinStarted failed (a full bpffs): the instance is ready, but its
+		// protection would not outlive node-agent.
+		return errors.Join(fmt.Errorf("%s: the running instance is not pinned, a pod mark would not outlive node-agent", b.section.name), b.pins.pinErr)
 	}
 	combination, policies := b.section.combination(pod.Plan)
 	if len(policies) == 0 {
@@ -1613,6 +1700,9 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 	}
 	if current.pendingUnbind {
 		return fmt.Errorf("%s pod %s/%s: its binding is being removed", b.section.name, pod.Namespace, pod.PodName)
+	}
+	if err := b.unbindOld(current); err != nil {
+		return err // an owed unbind goes before any write
 	}
 	if !current.pendingMark {
 		// Bound (or a bind that failed): never written over. Bound to the
@@ -1687,6 +1777,9 @@ func (b *nodeOwner[C]) EnsurePodBound(ctx context.Context, uid types.UID) error 
 	if err := b.readyInstance(); err != nil {
 		return err
 	}
+	if err := b.unbindOld(p); err != nil {
+		return err // one binding identity per pod: the old cgroup goes first
+	}
 	policies := p.policies
 	if len(policies) == 0 {
 		policies = b.combinations[p.combination]
@@ -1751,6 +1844,8 @@ func (b *nodeOwner[C]) ConfirmPod(uid types.UID, cgroupID uint64, plan sandboxpo
 		return faulted("the pod binding holds cgroup %d, not %d", p.pod.CgroupID, cgroupID)
 	case p.pendingUnbind:
 		return faulted("the pod binding is being removed")
+	case p.oldPod != nil:
+		return faulted("the unbind of the pod's previous cgroup %d failed", p.oldPod.CgroupID)
 	case p.bindPending:
 		return faulted("the last bind of the pod failed")
 	case p.combination != combination:
@@ -1819,11 +1914,11 @@ func (b *nodeOwner[C]) ReleasePod(ctx context.Context, uid types.UID, cgroupID u
 	if p == nil {
 		return b.unbindAdoptedMark(uid, cgroupID)
 	}
-	if p.pendingMark || !p.bindPending || p.pendingUnbind {
-		if err := b.instance.Unbind(b.nativePod(p.pod, 0).Container); err != nil {
-			p.pendingUnbind = true
-			return err
-		}
+	if err := b.unbindPod(p); err != nil {
+		// As while not ready: released, so no call takes it back; the
+		// failed unbind is owed (oldPod) and retried first.
+		p.pendingUnbind, p.sequenced, p.released = true, false, true
+		return err
 	}
 	delete(b.pods, uid)
 	return errors.Join(b.sweep(), b.retire(ctx))
@@ -1895,10 +1990,14 @@ func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID ui
 		b.rememberRemoval(cgroupID, p.lastSeq)
 		return fmt.Errorf("%s pod unmark pending: %w", b.section.name, err)
 	}
-	if p.pendingMark || !p.bindPending || p.pendingUnbind {
-		if err := b.instance.Unbind(b.nativePod(p.pod, 0).Container); err != nil {
-			return err
-		}
+	if err := b.unbindPod(p); err != nil {
+		// The unmark is admitted and pending, as while not ready. The
+		// failed unbind is owed (oldPod) and retried first; a take-back
+		// binds again only after it.
+		p.pendingUnbind = true
+		p.advance(&seq)
+		b.rememberRemoval(cgroupID, p.lastSeq)
+		return err
 	}
 	delete(b.pods, uid)
 	p.advance(&seq)
@@ -1924,7 +2023,7 @@ func (b *nodeOwner[C]) replaceInstance(ctx context.Context, prepared, extra map[
 				// record is carried, so the next ready BindPods unbinds the
 				// entry (an adopted one, whatever its identity) and the
 				// sweep keeps no removed mark.
-				if b.section.inPlace && (p.pendingMark || p.sequenced || p.released) {
+				if b.section.inPlace && (p.pendingMark || p.sequenced || p.released || p.oldPod != nil) {
 					carried := *p
 					pods[uid] = &carried
 				}
@@ -1934,6 +2033,15 @@ func (b *nodeOwner[C]) replaceInstance(ctx context.Context, prepared, extra map[
 			// mark is carried as a mark (PendingSlot, with its class).
 			carried := *p
 			carried.bindPending, carried.confirmed = false, !p.pendingMark && b.podConfirmed(p.pod)
+			if p.oldPod != nil {
+				if b.section.inPlace {
+					// Its owed unbind goes first (the candidate adopts that
+					// entry from the shared state): nothing is bound for it.
+					carried.bindPending, carried.confirmed = true, false
+				} else {
+					carried.oldPod = nil // a new instance has none of the old one's entries
+				}
+			}
 			pods[uid] = &carried
 		}
 	}
@@ -2174,6 +2282,12 @@ func (b *nodeOwner[C]) startInPlace(ctx context.Context, prepared, wanted map[st
 			if !p.pendingMark {
 				p.bindPending = true
 			}
+			continue
+		}
+		if p.oldPod != nil {
+			// An owed unbind goes first (the next ready BindPods or
+			// EnsurePodBound): this instance binds nothing for it yet.
+			p.bindPending = true
 			continue
 		}
 		if _, ok := b.slots[p.combination]; ok || p.pendingMark {

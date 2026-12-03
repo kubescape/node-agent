@@ -60,7 +60,9 @@ type nriGate struct {
 
 	// payloads are the NRI payloads of the marked pods, for the
 	// reclassification of pods the API path never lists (S3 review v1
-	// LOW 7). Released pods are dropped.
+	// LOW 7). Released pods are dropped, and so are pods whose gate entry
+	// prune removed (reclassifyUnbound). mu is taken before gate.podMu
+	// when both are held.
 	mu       sync.Mutex
 	payloads map[types.UID]nriPayload
 }
@@ -334,15 +336,15 @@ func (n *nriGate) Registration() error {
 //     keeps a start gate record that is missing from its list, so only
 //     this unmarks it.
 //
-// A Selected pod is marked at the new classification, an Unselected one
+// A Selected pod is marked at the new classification, an Unselected one,
+// or a Selected one that is not Strict and has no section a mark holds,
 // unmarked (which drops its payload), and an Unknown one keeps its mark
-// (fail-closed). The refresh stays bounded (S5 review v1 F6): a pod is
+// (fail-closed). A pod whose gate entry prune removed is dropped. The refresh stays bounded (S5 review v1 F6): a pod is
 // reclassified only when the refresh's sequence (seq: configSeq and input
 // epoch) differs from its payload's memo, and the whole pass stops at
 // reclassifyBudget. The memo advances only on a definitive outcome (S5
-// review v3 V3-1, V3-2): an Unselected pod's unmark succeeded, or a
-// Selected pod's mark succeeded in every section (or it has no section to
-// mark). An Unknown classification (often a transient GET failure, or the
+// review v3 V3-1, V3-2): an unmark succeeded, or a Selected pod's mark
+// succeeded in every section (or it is Strict with no section to mark). An Unknown classification (often a transient GET failure, or the
 // budget expiring mid-GET), a write error, a section's mark failure, or a
 // budget cut-off leaves the memo unchanged, so a later refresh tries the
 // pod again. (For a failed section of a Selected pod, merge would also
@@ -371,6 +373,17 @@ func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]boo
 	n.mu.Lock()
 	now := n.now()
 	var todo []nriPayload
+	// A pod with no gate entry is dead (prune proved its cgroups gone
+	// after a missed RemovePodSandbox): it has no mark to reclassify.
+	// Both locks are held, so a concurrent join, which creates the entry
+	// before it stores its payload, is never dropped (Copilot round 1).
+	n.gate.podMu.Lock()
+	for uid := range n.payloads {
+		if n.gate.pods[uid] == nil {
+			delete(n.payloads, uid)
+		}
+	}
+	n.gate.podMu.Unlock()
 	for uid, p := range n.payloads {
 		if bound[uid] || p.seq == seq {
 			continue
@@ -404,6 +417,12 @@ func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]boo
 						err = fmt.Errorf("section %s: %w", r.Section, r.Err)
 					}
 				}
+			} else if !c.Strict {
+				// Audit or http only (batch 7 F2): no section a pod mark
+				// holds, so an older mark goes, as for an Unselected pod
+				// (Copilot round 1). A Strict one keeps its mark
+				// (fail-closed): the plugin refuses it (D1).
+				err = n.Unmark(ctx, p.sb, c.Seq, deadline)
 			}
 		case sandboxpolicy.PodUnselected:
 			err = n.Unmark(ctx, p.sb, c.Seq, deadline)

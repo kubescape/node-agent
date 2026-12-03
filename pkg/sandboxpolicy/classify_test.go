@@ -843,3 +843,53 @@ func TestClassifyHTTPOnlyIsNotGateStrict(t *testing.T) {
 		t.Fatalf("no section: %+v", got)
 	}
 }
+
+// An Audit policy whose rule or default overrides its mode to enforce makes
+// the pod and that section Strict, as the exec fence does for an enforce exec
+// rule (igbackend.ExecFenceMode, controller fenceCandidate). Audit overrides
+// leave it Audit.
+func TestClassifyAuditPolicyWithEnforceOverrideIsStrict(t *testing.T) {
+	pod, facts := testPod("ns", "pod")
+	audit := func(name string, spec api.PolicySpec) *api.SandboxPolicy {
+		p := policy(name, "ns")
+		p.Spec.PolicySpec = spec
+		p.Spec.Mode = api.ModeAudit
+		return p
+	}
+	execRule := execSpec()
+	execRule.Exec.Rules[0].Action, execRule.Exec.Rules[0].Mode = api.ActionDeny, api.RuleEnforce
+	priv := api.PolicySpec{Containers: []string{"*"}, Privilege: privilegeSection(api.ActionAllow)}
+	priv.Privilege.Rules[0].Mode = api.RuleEnforce
+	privDefault := api.PolicySpec{Containers: []string{"*"}, Privilege: &api.PrivilegeSection{Default: api.ActionDeny, DefaultMode: api.RuleEnforce}}
+	netDefault := netSpec(api.ActionDeny)
+	netDefault.Network.DefaultMode = &api.NetworkDefaultModes{Egress: api.RuleEnforce}
+	fileRule := fileSpec(api.ActionAllow, api.FileRule{Rule: api.Rule{Name: "no-etc", Action: api.ActionDeny, Mode: api.RuleEnforce}, Target: api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/etc/**"}}, Access: []string{"write"}}})
+	for _, tc := range []struct {
+		name    string
+		spec    api.PolicySpec
+		section string
+	}{
+		{"exec rule", execRule, ""},
+		{"privilege rule", priv, SectionPrivilege},
+		{"privilege default", privDefault, SectionPrivilege},
+		{"network default", netDefault, SectionNetwork},
+		{"file rule", fileRule, SectionFile},
+	} {
+		got := classifyOne(t, syncedController(t, audit("p", tc.spec)), pod, facts)
+		if got.Class != PodSelected || !got.Strict {
+			t.Errorf("%s: pod not Strict: %+v", tc.name, got)
+		}
+		if tc.section != "" && !got.Sections[tc.section].Strict {
+			t.Errorf("%s: section %s not Strict: %+v", tc.name, tc.section, got.Sections)
+		}
+	}
+	auditRule := execSpec()
+	auditRule.Exec.Rules[0].Mode = api.RuleAudit
+	privAudit := api.PolicySpec{Containers: []string{"*"}, Privilege: privilegeSection(api.ActionDeny)}
+	privAudit.Privilege.Rules[0].Mode = api.RuleAudit
+	privAudit.Privilege.DefaultMode = api.RuleAudit
+	got := classifyOne(t, syncedController(t, audit("a", auditRule), audit("b", privAudit)), pod, facts)
+	if got.Class != PodSelected || got.Strict || got.Sections[SectionPrivilege].Strict {
+		t.Fatalf("audit overrides: %+v", got)
+	}
+}

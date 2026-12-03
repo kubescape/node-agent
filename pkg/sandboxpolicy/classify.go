@@ -114,7 +114,8 @@ const (
 type SectionPlan struct {
 	Plan   Plan
 	Digest string
-	// Strict: a policy of the section is in enforce mode.
+	// Strict: a policy of the section is in enforce mode, or a rule or
+	// default of the section overrides its mode to enforce.
 	Strict bool
 }
 
@@ -144,7 +145,7 @@ type PodClassification struct {
 	Sections map[string]SectionPlan
 	// Exec: a selecting policy has exec rules (an exec section or sources).
 	Exec bool
-	// Strict: a selecting policy is in enforce mode.
+	// Strict: a selecting policy enforces (gateStrict).
 	Strict bool
 	Shape  PodShape
 	// Policies are the identities of the policies that select a container
@@ -390,6 +391,8 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 	}
 	out := PodClassification{Class: PodSelected, Seq: seq}
 	selecting := map[types.UID]PolicyIdentity{}
+	// specs holds the spec of each policy selecting a container.
+	specs := map[types.UID]api.PolicySpec{}
 	// most is the largest number of policies selecting one container: the
 	// cap is per container, as for a container binding.
 	most := 0
@@ -406,6 +409,7 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 			}
 			count++
 			selecting[p.identity.UID] = p.identity
+			specs[p.identity.UID] = p.spec
 			out.Strict = out.Strict || p.gateStrict()
 			out.Exec = out.Exec || p.hasExec()
 			if len(p.spec.Sources) > 0 {
@@ -478,7 +482,9 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 		}
 		plan := Plan{Policies: sets[0]}
 		plan.Revision = digest(plan.Policies)
-		strict := slices.ContainsFunc(plan.Policies, func(p CompiledPolicy) bool { return p.Mode == api.ModeEnforce })
+		strict := slices.ContainsFunc(plan.Policies, func(p CompiledPolicy) bool {
+			return p.Mode == api.ModeEnforce || enforceOverride(specs[p.Identity.UID], sec.name)
+		})
 		out.Sections[sec.name] = SectionPlan{Plan: plan, Digest: SectionDigest(plan, sec.name), Strict: strict}
 	}
 	return out
@@ -488,12 +494,75 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 // gate. An enforce policy whose only section is http does not: no pod mark
 // holds http, and the gateway binds the pod after it starts, as without the
 // gate (owner decision, 2026-12-03 batch 7 F2). Any other enforce policy
-// does, including one with no section at all.
+// does, including one with no section at all. An Audit policy does when a
+// rule or default of a section other than http overrides its mode to
+// enforce, as the exec fence classes an Audit policy with an enforce exec
+// rule Strict (fenceCandidate, igbackend.ExecFenceMode).
 func (p desiredPolicy) gateStrict() bool {
-	if p.spec.Mode != api.ModeEnforce {
-		return false
-	}
 	s := p.spec
-	httpOnly := s.HTTP != nil && s.Exec == nil && s.File == nil && s.Network == nil && s.Privilege == nil && s.Identity == nil && len(s.Sources) == 0
-	return !httpOnly
+	switch s.Mode {
+	case api.ModeEnforce:
+		httpOnly := s.HTTP != nil && s.Exec == nil && s.File == nil && s.Network == nil && s.Privilege == nil && s.Identity == nil && len(s.Sources) == 0
+		return !httpOnly
+	case api.ModeAudit:
+		return slices.ContainsFunc([]string{sectionExec, sectionIdentity, SectionPrivilege, SectionNetwork, SectionFile}, func(section string) bool {
+			return enforceOverride(s, section)
+		})
+	}
+	return false
+}
+
+// Section names of enforceOverride that have no SectionPlan.
+const (
+	sectionExec     = "exec"
+	sectionIdentity = "identity"
+)
+
+// enforceOverride reports whether a rule or the default of a section of spec
+// overrides the policy mode to enforce. http has no mode overrides.
+func enforceOverride(spec api.PolicySpec, section string) bool {
+	var modes []api.RuleMode
+	switch section {
+	case sectionExec:
+		if s := spec.Exec; s != nil {
+			modes = append(modes, s.DefaultMode)
+			for _, r := range s.Rules {
+				modes = append(modes, r.Mode)
+			}
+		}
+	case sectionIdentity:
+		if s := spec.Identity; s != nil {
+			modes = append(modes, s.DefaultMode)
+			for _, r := range s.Rules {
+				modes = append(modes, r.Mode)
+			}
+		}
+	case SectionPrivilege:
+		if s := spec.Privilege; s != nil {
+			modes = append(modes, s.DefaultMode)
+			for _, r := range s.Rules {
+				modes = append(modes, r.Mode)
+			}
+		}
+	case SectionNetwork:
+		if s := spec.Network; s != nil {
+			if m := s.DefaultMode; m != nil {
+				modes = append(modes, m.Egress, m.Listen)
+			}
+			for _, r := range s.Rules {
+				modes = append(modes, r.Mode)
+			}
+		}
+	case SectionFile:
+		if s := spec.File; s != nil {
+			modes = append(modes, s.DefaultMode)
+			if m := s.DefaultModeByAccess; m != nil {
+				modes = append(modes, m.Read, m.Write, m.Create, m.Delete, m.Rename, m.Chmod, m.ExecMap)
+			}
+			for _, r := range s.Rules {
+				modes = append(modes, r.Mode)
+			}
+		}
+	}
+	return slices.Contains(modes, api.RuleEnforce)
 }
