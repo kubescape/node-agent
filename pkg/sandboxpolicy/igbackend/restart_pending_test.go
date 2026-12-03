@@ -197,6 +197,7 @@ func TestPendingMarkDropPaths(t *testing.T) {
 			if err := b.Settle(ctx); err != nil {
 				t.Fatal(err)
 			}
+			keptOnlyMarks(t, pins)
 			return !pins.dirs["/bpf/privilege/old"]
 		}},
 		{name: "settleGoneWithoutInstance", withoutInstance: true, run: func(t *testing.T, c markCondition) bool {
@@ -207,6 +208,7 @@ func TestPendingMarkDropPaths(t *testing.T) {
 			if err := b.PoliciesListed(map[string]bool{}, nil); err != nil {
 				t.Fatal(err)
 			}
+			keptOnlyMarks(t, pins)
 			gone := !pins.dirs["/bpf/privilege/old"]
 			if gone != b.pins.settled {
 				t.Fatalf("the set goes with the settle: gone %v settled %v", gone, b.pins.settled)
@@ -229,6 +231,106 @@ func TestPendingMarkDropPaths(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// keptOnlyMarks fails the test when a kept old set lost its uncovered mark
+// or kept its real-slot binding (Copilot #1162 round 2, 4792141688: the
+// no-instance settle paths prune all but the marks).
+func keptOnlyMarks(t *testing.T, pins *fakePins) {
+	t.Helper()
+	if !pins.dirs["/bpf/privilege/old"] {
+		return
+	}
+	set := pins.bindings["/bpf/privilege/old"]
+	if _, real := set[4]; real {
+		t.Fatal("a kept set keeps only its uncovered marks: the real-slot binding of a removed policy goes")
+	}
+	if _, mark := set[markCgroup]; !mark {
+		t.Fatal("a kept set keeps its uncovered mark")
+	}
+}
+
+// Copilot #1162 round 2, 4792141688: past the deadline with no instance and
+// no plan, another state's set that keeps only an uncovered pending mark does
+// not hold the settle back: the restored state's own set (a real-slot binding
+// of a removed policy) goes, and the mark stays.
+func TestSettleGoneWithoutInstanceKeepsOnlyMarks(t *testing.T) {
+	defer func(d time.Duration) { settleDeadline = d }(settleDeadline)
+	settleDeadline = 0
+	b, _, pins, resets := newPinnedBindings(t, map[string]error{"/bpf/privilege/a": nil, "/bpf/privilege/b": nil},
+		map[string]map[uint64]enforcement.PinnedBinding{
+			"/bpf/privilege/a": {4: {Slot: 5, Strict: true}, markCgroup: {Slot: enforcement.PendingSlot, Strict: true}},
+			"/bpf/privilege/b": {3: {Slot: 5, Strict: true}},
+		}, nil, nil)
+	other := b.pins.sets["/bpf/privilege/a"]
+	other.StateMaps = []enforcement.PinnedMap{{Pin: "map_bindings", Name: "bindings", MapID: 77}}
+	b.pins.sets["/bpf/privilege/a"] = other
+	if err := b.PoliciesListed(map[string]bool{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !pins.dirs["/bpf/privilege/a"] || pins.dirs["/bpf/privilege/b"] {
+		t.Fatalf("the mark's set stays, the restored set goes: %v", pins.dirs)
+	}
+	a := pins.bindings["/bpf/privilege/a"]
+	if _, mark := a[markCgroup]; !mark || len(a) != 1 {
+		t.Fatalf("only the uncovered mark stays: %v", a)
+	}
+	if *resets != 1 || b.pins.settled {
+		t.Fatalf("the restored state resets; a kept mark keeps the section unsettled: resets %d settled %v", *resets, b.pins.settled)
+	}
+}
+
+// Review of Copilot round 2 (MEDIUM-1): a converged settle without a plan
+// keeps the restored state while the restored set itself holds an uncovered
+// mark (its links judge on those maps); once the mark is covered, the set
+// goes, the state resets and the section settles.
+func TestSettleWithoutPlanKeepsTheRestoredStateForItsMark(t *testing.T) {
+	ctx := context.Background()
+	b, _, pins, resets := newPinnedBindings(t, map[string]error{"/bpf/privilege/old": nil},
+		map[string]map[uint64]enforcement.PinnedBinding{"/bpf/privilege/old": {
+			4: {Slot: 5, Strict: true}, markCgroup: {Slot: enforcement.PendingSlot, Strict: true}}}, nil, nil)
+	if !b.pins.restored {
+		t.Fatal("the set is restored")
+	}
+	if err := b.Settle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	keptOnlyMarks(t, pins)
+	if *resets != 0 || !b.pins.restored || !pins.dirs["/bpf/privilege/old"] || b.pins.settled {
+		t.Fatalf("the kept mark keeps the restored state: resets %d restored %v kept %v settled %v", *resets, b.pins.restored, pins.dirs["/bpf/privilege/old"], b.pins.settled)
+	}
+	b.SetCgroupGone(func(cgroup uint64) bool { return cgroup == markCgroup })
+	if err := b.Settle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if *resets != 1 || b.pins.restored || pins.dirs["/bpf/privilege/old"] || !b.pins.settled {
+		t.Fatalf("the covered mark goes: resets %d restored %v kept %v settled %v", *resets, b.pins.restored, pins.dirs["/bpf/privilege/old"], b.pins.settled)
+	}
+}
+
+// Review of Copilot round 2 (LOW-1): past the deadline, a restored section
+// with no instance that keeps only an uncovered mark is degraded, as the
+// not-restored path reports it; once the mark is covered, it settles.
+func TestSettleGoneWithoutInstanceKeptMarkIsDegraded(t *testing.T) {
+	defer func(d time.Duration) { settleDeadline = d }(settleDeadline)
+	settleDeadline = 0
+	b, _, pins, _ := newPinnedBindings(t, map[string]error{"/bpf/privilege/old": nil},
+		map[string]map[uint64]enforcement.PinnedBinding{"/bpf/privilege/old": {
+			4: {Slot: 5, Strict: true}, markCgroup: {Slot: enforcement.PendingSlot, Strict: true}}}, nil, nil)
+	if err := b.PoliciesListed(map[string]bool{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	keptOnlyMarks(t, pins)
+	if !pins.dirs["/bpf/privilege/old"] || !b.pins.deadline || b.pins.settled {
+		t.Fatalf("the kept mark is degraded: kept %v deadline %v settled %v", pins.dirs["/bpf/privilege/old"], b.pins.deadline, b.pins.settled)
+	}
+	b.SetCgroupGone(func(cgroup uint64) bool { return cgroup == markCgroup })
+	if err := b.PoliciesListed(map[string]bool{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if pins.dirs["/bpf/privilege/old"] || b.pins.deadline || !b.pins.settled {
+		t.Fatalf("settled: kept %v deadline %v settled %v", pins.dirs["/bpf/privilege/old"], b.pins.deadline, b.pins.settled)
 	}
 }
 
