@@ -403,7 +403,9 @@ destination before netfilter saw it, so the kernel has no answer. A
 the gateway port, it looks up the socket's peer address and port in `conns`
 (the peer of the accepted socket is the pod socket, which is the `conns` key;
 a dual-stack listener sees an IPv4 peer in its mapped form) and returns the
-original destination. At `SOL_IP` it answers a `sockaddr_in` for an IPv4
+original destination. It answers only a socket accepted on the gateway's own
+address (`gateway_ip4`, the IPv6 gateway address, or the mapped IPv4 one on a
+dual-stack listener), as defence in depth. At `SOL_IP` it answers a `sockaddr_in` for an IPv4
 destination; at `SOL_IPV6` (`IP6T_SO_ORIGINAL_DST`) a `sockaddr_in6`, with an
 IPv4 destination in its mapped form. With no entry, an entry whose
 destination is the gateway listener itself, an IPv6 destination asked at
@@ -415,8 +417,9 @@ The SNI is never used.
 programs refuse (EPERM) a destination in `proxy_deny` unless `proxy_allow` has
 it. The deny set is loopback, `0.0.0.0/8`, `169.254.0.0/16` (cloud metadata),
 `::1`, `::`, `fe80::/10`, the clouds' metadata and host services
-(`fd00:ec2::/32` on AWS, `100.100.100.200` on Alibaba Cloud, `168.63.129.16` on
-Azure, `192.0.0.192` on Oracle Cloud; the others use `169.254.169.254`), the
+(`fd00:ec2::/32` on AWS, `fd20:ce::254` on GCP over IPv6, `100.100.100.200` on
+Alibaba Cloud, `168.63.129.16` on Azure, `192.0.0.192` on Oracle Cloud; the
+others use `169.254.169.254`), the
 cluster's pod and service ranges, every node's addresses and
 `sandboxPolicyGatewayProxyDeniedCIDRs`. In-cluster destinations are exempt from the
 redirect, so the gateway never needs to reach them. The allow set is
@@ -425,8 +428,10 @@ node-agent itself uses (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`).
 An allow entry is one address and port, or a range on every port. A range that
 overlaps the fixed deny ranges is refused, compared as the kernel sees
 addresses (`::ffff:169.254.0.0/112` overlaps `169.254.0.0/16`), and the
-metadata addresses (`169.254.169.254`, `fd00:ec2::/32`, `100.100.100.200`,
-`192.0.0.192`) cannot be allowed at all; one address and
+metadata addresses (`169.254.169.254`, `fd00:ec2::/32`, `fd20:ce::254`,
+`100.100.100.200`, `192.0.0.192`) cannot be allowed at all. A zoned address
+(`fe80::1%eth0`, `[fe80::1%eth0]:443`) is refused in every form, since the
+limit matches addresses, not interfaces. One address and
 port elsewhere in them (NodeLocal DNSCache on `169.254.20.10:53`) can. The
 destination checked is the one the process asked for, before kube-proxy
 translates a ClusterIP, so an exception for a service names its ClusterIP.
@@ -453,9 +458,13 @@ records which range it came from; while detection of a range has not read a
 good value in this process (it fails, or returns something that does not
 parse), that range's entries from an earlier run stay, override or not, so a
 restart cannot shrink the set. When a deny write fails (the map holds 65,536
-entries), no deny entry is removed in that pass and the gate counts the
-gateway as down until a later write succeeds; stale allow entries are still
-removed.
+entries), the stale entries of fixed, node and configured ranges (those the
+new set no longer has) are removed and the failed writes are tried again, so
+a full map recovers to a set that fits. If a write still fails, no other deny
+entry is removed in that pass and the gate counts the gateway as down until a
+later write succeeds; stale allow entries are still removed. After every
+start the limit counts as not written until this process has written it once,
+since a pinned map may hold a partial write.
 
 On EKS with the VPC CNI, set `sandboxPolicyGatewayProxyDeniedCIDRs` to the VPC
 range (for example `10.0.0.0/16`), which holds the pods and nodes, plus the
@@ -466,7 +475,8 @@ VPC endpoints) stay redirected. A private endpoint inside it that
 the gateway must reach (a PrivateLink or Azure private endpoint for an AI
 provider) goes into `sandboxPolicyGatewayProxyAllowedDestinations` as one
 address and port, for example `10.0.9.9:443`. The ranges are read at most every 30
-seconds; the Nodes and the gateway pods come from informer caches.
+seconds; the Nodes and the gateway pods come from informer caches. The Node
+cache keeps only each node's name, addresses and pod ranges.
 
 The gateway's pods are the pods on the node in
 `sandboxPolicyGatewayProxyNamespace` that match
@@ -479,7 +489,23 @@ writes the two sets and then attaches to the pods' cgroups; a gateway pod
 whose cgroup is not known yet, or a failed listing, leaves everything as it
 is. A gateway pod is never bound by the redirect. The links are pinned
 (`link_proxy_<cgroup id>_<program>`), so the limit stays while node-agent is
-down, and a gateway pod that is gone is released at the next reconcile.
+down, and a gateway pod that is gone is released at the next reconcile. A pod
+left with part of the programs (a failed attempt, or an adopted partial set)
+gets a full new set attached before the old links go, so it is never without
+a limit; when that attach fails, the old links stay. A terminating gateway pod
+(with a deletion timestamp) stays limited while its cgroup exists; once the
+cgroup is gone it is skipped, so it does not hold back the release of other
+stale links.
+
+**Capabilities.** The limit sits on the cgroup socket hooks. Raw and packet
+sockets skip them, and with `CAP_BPF` or `CAP_SYS_ADMIN` a process can detach
+the links. Every container of the gateway pod (init and ephemeral ones too)
+must therefore drop ALL capabilities and add none of these back. node-agent
+still attaches the limit to a pod that does not, but the gate counts the
+gateway as down while any container could hold one of them: a privileged
+container holds all; `NET_RAW` is in the runtime's default set, so it is held
+unless dropped (by name or `ALL`); `BPF` and `SYS_ADMIN` are not, so they are
+held only when added (by name or `ALL`).
 
 The health gate counts the gateway as down while the last reconcile found a
 gateway pod on the node, including one that is still starting, with no limit

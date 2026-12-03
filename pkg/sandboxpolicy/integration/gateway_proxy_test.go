@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 )
 
 var gatewayLabels = map[string]string{"app.kubernetes.io/component": "sandbox-gateway"}
@@ -368,5 +369,98 @@ func TestRedirectExemptWaitsForTheRanges(t *testing.T) {
 	now = now.Add(gatewayRangesTTL)
 	if set, err := r.redirectExempt(context.Background(), nil, report); err != nil || !slices.Contains(set, netip.MustParsePrefix("10.96.0.0/12")) {
 		t.Errorf("after a later failure: %v %v", set, err)
+	}
+}
+
+func TestHeldEscapeCapabilities(t *testing.T) {
+	yes := true
+	sc := func(add, drop []corev1.Capability) *corev1.SecurityContext {
+		return &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: add, Drop: drop}}
+	}
+	for name, tc := range map[string]struct {
+		sc   *corev1.SecurityContext
+		want []string
+	}{
+		"drop ALL":                       {sc(nil, []corev1.Capability{"ALL"}), nil},
+		"drop all, lower case, CAP_":     {sc(nil, []corev1.Capability{"cap_all"}), nil},
+		"drop ALL, add NET_BIND_SERVICE": {sc([]corev1.Capability{"NET_BIND_SERVICE"}, []corev1.Capability{"ALL"}), nil},
+		"drop NET_RAW only":              {sc(nil, []corev1.Capability{"NET_RAW"}), nil},
+		"no security context":            {nil, []string{"gw: NET_RAW"}},
+		"drop other":                     {sc(nil, []corev1.Capability{"CHOWN"}), []string{"gw: NET_RAW"}},
+		"drop ALL, add CAP_BPF":          {sc([]corev1.Capability{"CAP_BPF"}, []corev1.Capability{"ALL"}), []string{"gw: BPF"}},
+		"drop ALL, add SYS_ADMIN":        {sc([]corev1.Capability{"SYS_ADMIN"}, []corev1.Capability{"ALL"}), []string{"gw: SYS_ADMIN"}},
+		"drop ALL, add NET_RAW":          {sc([]corev1.Capability{"NET_RAW"}, []corev1.Capability{"ALL"}), []string{"gw: NET_RAW"}},
+		"add ALL":                        {sc([]corev1.Capability{"ALL"}, []corev1.Capability{"ALL"}), []string{"gw: NET_RAW", "gw: BPF", "gw: SYS_ADMIN"}},
+		"privileged":                     {&corev1.SecurityContext{Privileged: &yes, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}}, []string{"gw: NET_RAW", "gw: BPF", "gw: SYS_ADMIN"}},
+	} {
+		pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "gw", SecurityContext: tc.sc}}}}
+		if got := heldEscapeCapabilities(pod); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+	}
+	// Every container counts, init and ephemeral ones too.
+	dropAll := sc(nil, []corev1.Capability{"ALL"})
+	pod := &corev1.Pod{Spec: corev1.PodSpec{
+		InitContainers:      []corev1.Container{{Name: "init"}},
+		Containers:          []corev1.Container{{Name: "gw", SecurityContext: dropAll}},
+		EphemeralContainers: []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug"}}},
+	}}
+	if got := heldEscapeCapabilities(pod); !slices.Equal(got, []string{"init: NET_RAW", "debug: NET_RAW"}) {
+		t.Errorf("init and ephemeral: %v", got)
+	}
+}
+
+// A gateway pod that could hold an escape capability is still limited, and the gateway counts as down.
+func TestGatewayProxySpecCapabilities(t *testing.T) {
+	pod := proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning)
+	pod.Spec.Containers = []corev1.Container{{Name: "envoy"}}
+	client := fake.NewSimpleClientset(pod, proxyTestNode("node-a", "10.244.0.0/24", "10.0.1.10"), serviceCIDR("10.96.0.0/12"))
+	var reported []error
+	g := testGatewayProxy(client, &metricsmanager.MetricsMock{}, &reported)
+	spec, err := g.spec(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.Cgroups) != 1 || len(spec.NotReady) != 1 || !strings.Contains(spec.NotReady[0], "envoy: NET_RAW") {
+		t.Errorf("cgroups %v not ready %v", spec.Cgroups, spec.NotReady)
+	}
+	pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}}
+	if _, err := client.CoreV1().Pods("kubescape").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if spec, _ := g.spec(context.Background()); len(spec.NotReady) != 0 {
+		t.Errorf("drop ALL: not ready %v", spec.NotReady)
+	}
+}
+
+// A terminating gateway pod's cgroup is listed apart, so a gone one does not block the cleanup.
+func TestGatewayProxySpecTerminating(t *testing.T) {
+	running := proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning)
+	leaving := proxyTestPod("gw-b", "kubescape", "node-a", gatewayLabels, corev1.PodRunning)
+	now := metav1.Now()
+	leaving.DeletionTimestamp = &now
+	client := fake.NewSimpleClientset(running, leaving, proxyTestNode("node-a", "10.244.0.0/24", "10.0.1.10"), serviceCIDR("10.96.0.0/12"))
+	var reported []error
+	spec, err := testGatewayProxy(client, &metricsmanager.MetricsMock{}, &reported).spec(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(spec.Cgroups, []string{"/kubepods/burstable/poduid-gw-a"}) || !slices.Equal(spec.Terminating, []string{"/kubepods/burstable/poduid-gw-b"}) {
+		t.Errorf("cgroups %v terminating %v", spec.Cgroups, spec.Terminating)
+	}
+}
+
+func TestSlimNode(t *testing.T) {
+	node := proxyTestNode("n1", "10.244.1.0/24", "10.0.1.11")
+	node.Status.Images = []corev1.ContainerImage{{Names: []string{"big"}}}
+	node.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kubelet"}}
+	out, _ := slimNode(node)
+	slim := out.(*corev1.Node)
+	if len(slim.Status.Images) != 0 || len(slim.ManagedFields) != 0 || slim.Name != "n1" || slim.Spec.PodCIDR != "10.244.1.0/24" || len(slim.Spec.PodCIDRs) != 1 || len(slim.Status.Addresses) != 1 {
+		t.Errorf("slim node %+v", slim)
+	}
+	tomb := cache.DeletedFinalStateUnknown{Key: "n1", Obj: node}
+	if got, _ := slimNode(tomb); got != tomb {
+		t.Error("a tombstone was changed")
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -181,7 +182,7 @@ func (s *Service) newGatewayProxy(ranges *gatewayRanges) *gatewayProxy {
 // watch starts the informers of the gateway pods and the Nodes and waits for
 // them; onNode (nil: none) also gets the Node events. Cancel ctx to stop them.
 func (g *gatewayProxy) watch(ctx context.Context, onNode cache.ResourceEventHandler) error {
-	nodes := informers.NewSharedInformerFactory(g.client, 0)
+	nodes := informers.NewSharedInformerFactoryWithOptions(g.client, 0, informers.WithTransform(slimNode))
 	pods := informers.NewSharedInformerFactoryWithOptions(g.client, 0, informers.WithNamespace(g.namespace), informers.WithTweakListOptions(func(o *metav1.ListOptions) {
 		o.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", g.nodeName).String()
 		o.LabelSelector = g.selector.String()
@@ -214,6 +215,68 @@ func (g *gatewayProxy) isGatewayPod(pod *corev1.Pod) bool {
 func limitable(pod *corev1.Pod) bool {
 	owner := metav1.GetControllerOf(pod)
 	return pod.Spec.HostNetwork && owner != nil && owner.Kind == "DaemonSet"
+}
+
+// escapeCapabilities could take a gateway pod around its limit: raw and packet
+// sockets skip the cgroup socket hooks, and BPF or SYS_ADMIN can detach them.
+var escapeCapabilities = []string{"NET_RAW", "BPF", "SYS_ADMIN"}
+
+// heldEscapeCapabilities returns "<container>: <capability>" for each escape
+// capability a container of the pod could hold. A privileged container holds
+// all. NET_RAW is in the runtime's default set, so it is held unless dropped
+// (by name or ALL); BPF and SYS_ADMIN are not, so they are held only when
+// added (by name or ALL). Names compare case-insensitively, with or without
+// the CAP_ prefix.
+func heldEscapeCapabilities(pod *corev1.Pod) []string {
+	var out []string
+	check := func(name string, sc *corev1.SecurityContext) {
+		var add, drop []corev1.Capability
+		privileged := false
+		if sc != nil {
+			privileged = sc.Privileged != nil && *sc.Privileged
+			if sc.Capabilities != nil {
+				add, drop = sc.Capabilities.Add, sc.Capabilities.Drop
+			}
+		}
+		has := func(list []corev1.Capability, c string) bool {
+			return slices.ContainsFunc(list, func(v corev1.Capability) bool {
+				n := strings.TrimPrefix(strings.ToUpper(string(v)), "CAP_")
+				return n == "ALL" || n == c
+			})
+		}
+		for _, c := range escapeCapabilities {
+			held := privileged || has(add, c)
+			if c == "NET_RAW" && !has(drop, c) {
+				held = true
+			}
+			if held {
+				out = append(out, name+": "+c)
+			}
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		check(c.Name, c.SecurityContext)
+	}
+	for _, c := range pod.Spec.Containers {
+		check(c.Name, c.SecurityContext)
+	}
+	for _, c := range pod.Spec.EphemeralContainers {
+		check(c.Name, c.SecurityContext)
+	}
+	return out
+}
+
+// slimNode keeps only what the gateway reads of a Node, so the cluster-wide cache stays small.
+func slimNode(obj any) (any, error) {
+	node, ok := obj.(*corev1.Node)
+	if !ok {
+		return obj, nil
+	}
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: node.Name, UID: node.UID, ResourceVersion: node.ResourceVersion},
+		Spec:       corev1.NodeSpec{PodCIDR: node.Spec.PodCIDR, PodCIDRs: node.Spec.PodCIDRs},
+		Status:     corev1.NodeStatus{Addresses: node.Status.Addresses},
+	}, nil
 }
 
 func (g *gatewayProxy) listPods(ctx context.Context) ([]*corev1.Pod, error) {
@@ -249,10 +312,18 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 			out.NotReady = append(out.NotReady, fmt.Sprintf("%s/%s matches the gateway selector but is not a host-network DaemonSet pod", pod.Namespace, pod.Name))
 			continue
 		}
+		if held := heldEscapeCapabilities(pod); len(held) > 0 {
+			// Still limited, but the limit can be gone around: the gateway counts as down.
+			out.NotReady = append(out.NotReady, fmt.Sprintf("gateway pod %s/%s could hold capabilities that bypass its limit (%s); drop ALL", pod.Namespace, pod.Name, strings.Join(held, ", ")))
+		}
 		path, ok := g.podCgroup(pod)
 		if !ok {
 			// Releasing the others now could drop a running pod's limit.
 			return httpgateway.ProxySpec{}, fmt.Errorf("gateway pod %s/%s: its cgroup is not known yet", pod.Namespace, pod.Name)
+		}
+		if pod.DeletionTimestamp != nil {
+			out.Terminating = append(out.Terminating, path)
+			continue
 		}
 		out.Cgroups = append(out.Cgroups, path)
 	}
