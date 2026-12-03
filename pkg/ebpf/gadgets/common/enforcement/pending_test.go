@@ -5,6 +5,7 @@ package enforcement
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -438,5 +439,47 @@ func TestPendingSlotHasNoCounters(t *testing.T) {
 	f.b.attempts, f.b.unevaluated = fakeFaults{}, fakeFaults{}
 	if _, err := f.b.Counters(PendingSlot); err == nil {
 		t.Fatal("Counters(PendingSlot) must be an error, not zero counts")
+	}
+}
+
+// A same-value hand-over from a SkipArming binding to one that arms walks the
+// cgroup: the tasks the mark left unarmed are armed and their io_uring rings
+// checked. A held ring leaves the Strict binding unconfirmed, never confirmed.
+func TestRebindFromSkipArmingArms(t *testing.T) {
+	for _, ring := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ring held %v", ring), func(t *testing.T) {
+			f := newPublishFixture(t)
+			f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+			var armedPaths []string
+			f.b.armExisting = func(_ Map, path string) error { armedPaths = append(armedPaths, path); return nil }
+			walks := 0
+			f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { walks++; return ring, nil }
+			mark := pendingMark(true)
+			mark.SkipArming = true
+			if err := f.b.Bind(mark); err != nil || len(armedPaths) != 0 || walks != 0 {
+				t.Fatalf("a SkipArming mark arms nothing: %v %v %d", err, armedPaths, walks)
+			}
+			next := pendingMark(true)
+			next.Container = containerInParent
+			if err := f.b.Rebind(parentIdentity, next); err != nil {
+				t.Fatal(err)
+			}
+			if len(armedPaths) != 1 || armedPaths[0] != parentIdentity.CgroupPath || walks != 1 {
+				t.Fatalf("the hand-over must arm and walk the cgroup: %v %d", armedPaths, walks)
+			}
+			if c := f.b.active[parentIdentity.CgroupID]; c != next {
+				t.Fatalf("active binding %+v, want %+v", c, next)
+			}
+			if got := f.b.RingUnconfirmed(PendingSlot); got != map[bool]int{false: 0, true: 1}[ring] {
+				t.Fatalf("RingUnconfirmed = %d with ring held %v", got, ring)
+			}
+			// A further identical bind walks only while the ring keeps it unconfirmed.
+			if err := f.b.Bind(next); err != nil {
+				t.Fatal(err)
+			}
+			if want := map[bool]int{false: 1, true: 2}[ring]; walks != want {
+				t.Fatalf("walks after a refresh = %d, want %d", walks, want)
+			}
+		})
 	}
 }

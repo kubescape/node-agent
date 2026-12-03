@@ -509,8 +509,10 @@ func (b *Bindings) bind(c Binding) error {
 		return fmt.Errorf("cgroup identity conflicts with active binding")
 	}
 	// A Strict binding that is unconfirmed binds again, so the walk can
-	// confirm it (a refresh re-binds the same value).
+	// confirm it (a refresh re-binds the same value). A SkipArming binding
+	// that becomes one that arms binds again too: its tasks were never armed.
 	if bound && b.value(previous) == b.value(c) && !b.unarmed[id.CgroupID] &&
+		(!previous.SkipArming || c.SkipArming) &&
 		!(b.ringUnconfirmed[id.CgroupID] && b.classOf(c) && b.checkable(c)) {
 		return nil
 	}
@@ -556,7 +558,9 @@ func (b *Bindings) bind(c Binding) error {
 				// armed (arm armed the tasks before the ring check) and
 				// unconfirmed, as a heal keeps it (healArm). Not a failure:
 				// the caller commits and reports ProtectionUnconfirmed.
-				b.markUnchecked(id.CgroupID, previous, b.classOf(previous), false)
+				// c, not previous: a SkipArming previous binding is not
+				// checkable, yet c armed and found the ring.
+				b.markUnchecked(id.CgroupID, c, b.classOf(previous), false)
 				delete(b.unarmed, id.CgroupID)
 				delete(b.ioUringAudit, id.CgroupID) // a Strict entry
 				return nil
