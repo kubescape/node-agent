@@ -392,6 +392,12 @@ func stale(results []sandboxpolicy.PodSectionResult, err error) bool {
 // Strict policy: the shapes a pod binding cannot express, and exec, which is
 // not start-gated before S8. nil when the pod has no Strict policy or none
 // of these.
+//
+// The start gate never covers http: no pod mark holds it, and the gateway
+// binds a pod after it starts. An enforce policy whose only section is http
+// does not make a pod Strict (sandboxpolicy classification, batch 7 F2), so
+// such a pod starts as NotStartGated; next to another section, only that
+// section is gated, and StartGatePods says nothing about http.
 func strictRefusal(c sandboxpolicy.PodClassification) error {
 	if !c.Strict {
 		return nil
