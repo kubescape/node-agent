@@ -34,8 +34,6 @@ type GatewayOptions struct {
 	LookupSocket string
 	// TrustNamespace holds the rotation ConfigMap ("": the agent's namespace).
 	TrustNamespace string
-	// RedirectExemptCIDRs are added to the destinations that are never redirected.
-	RedirectExemptCIDRs []string
 	// ProxyDeniedCIDRs are added to the ranges the gateway's own pods may not reach.
 	ProxyDeniedCIDRs []string
 	// IPv6 redirects real IPv6 to the gateway on the node's IPv6 address.
@@ -260,23 +258,19 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	if trust == "" {
 		trust = s.options.AgentNamespace
 	}
-	// One cached read of the cluster ranges serves the exempt set and the gateway pod limit.
-	ranges := &gatewayRanges{reader: &ClusterCIDRReader{}, client: s.options.Kubernetes, metrics: s.options.Metrics, now: time.Now, override: len(o.ProxyDeniedCIDRs) > 0}
-	proxy := s.newGatewayProxy(ranges)
-	// Pod and node addresses go into the table from the watches, before the
-	// manager attaches it, so an adopted map is not emptied first.
-	exempt := &gatewayExempt{table: httpgateway.NewExemptTable(), report: s.report}
+	proxy := s.newGatewayProxy()
+	// The node's pods answer which mesh proxy containers to skip.
+	mesh := &meshPods{}
 	watchCtx, stopWatch := context.WithCancel(ctx)
-	if err := proxy.watch(watchCtx, exempt.nodeHandler()); err != nil {
+	if err := proxy.watch(watchCtx); err != nil {
 		stopWatch()
 		return err
 	}
-	if err := exempt.watchPods(watchCtx, s.options.Kubernetes); err != nil {
+	if err := mesh.watch(watchCtx, s.options.Kubernetes, s.options.NodeName); err != nil {
 		stopWatch()
 		return err
 	}
-	s.gatewayPodCache.Store(exempt)
-	proxy.podIPs = exempt.podAddrs
+	s.gatewayMeshPods.Store(mesh)
 	manager, err := httpgateway.StartManager(ctx, httpgateway.ManagerOptions{
 		PinDir:       filepath.Join(root, gatewayPinDir),
 		CgroupRoot:   filepath.Join(host.HostRoot, "sys/fs/cgroup"),
@@ -288,11 +282,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		LookupSocket: o.LookupSocket,
 		Pods:         func(ctx context.Context) ([]httpgateway.Pod, error) { return s.gatewayPods(ctx, proxy) },
 		Proxy:        proxy.spec,
-		ExemptTable:  exempt.table,
-		Exempt: func(ctx context.Context) ([]netip.Prefix, error) {
-			return ranges.redirectExempt(ctx, o.RedirectExemptCIDRs, s.report)
-		},
-		Skips: s.meshProxyCgroups,
+		Skips:        s.meshProxyCgroups,
 		Rotation: func(ctx context.Context) (httpgateway.Rotation, error) {
 			return httpgateway.ReadRotation(ctx, s.options.Kubernetes, trust)
 		},
@@ -369,23 +359,13 @@ func (s *Service) gatewayInputs() *gatewayInputs {
 	return s.gatewayInputsVal
 }
 
-// redirectExemptRanges is the exempt map's range source: the service ranges,
-// the kubernetes.default ClusterIPs and the configured redirect exemption.
-func redirectExemptRanges(services []string, api []netip.Addr, configured []string) ([]netip.Prefix, []string) {
-	extra := slices.Clone(configured)
-	for _, a := range api {
-		extra = append(extra, a.String())
-	}
-	return httpgateway.ExemptSet(nil, services, nil, extra)
-}
-
 // meshProxyCgroups returns the cgroups of the node's running mesh proxy containers.
 func (s *Service) meshProxyCgroups() map[uint64]bool {
 	out := map[uint64]bool{}
 	if s.options.Containers == nil {
 		return out
 	}
-	pods := s.gatewayPodCache.Load()
+	pods := s.gatewayMeshPods.Load()
 	s.options.Containers.ContainerRange(func(c *containercollection.Container) {
 		if c != nil && c.CgroupID != 0 && pods.meshProxy(c.K8s.Namespace, c.K8s.PodName, c.K8s.ContainerName) {
 			out[c.CgroupID] = true
@@ -411,7 +391,7 @@ func (s *Service) skipMeshProxy(ev containercollection.PubSubEvent) {
 	switch ev.Type {
 	case containercollection.EventTypeAddContainer:
 		// Skipped only when the pod's mesh injected it.
-		if !s.gatewayPodCache.Load().meshProxy(c.K8s.Namespace, c.K8s.PodName, c.K8s.ContainerName) {
+		if !s.gatewayMeshPods.Load().meshProxy(c.K8s.Namespace, c.K8s.PodName, c.K8s.ContainerName) {
 			return
 		}
 		if err := manager.SkipContainer(c.CgroupID, true); err != nil {

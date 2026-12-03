@@ -1,9 +1,9 @@
 // Copyright 2026 The Kubescape Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package httpgateway redirects a bound pod's TCP connections to destinations
-// outside the cluster into the node's sandbox gateway and records which pod
-// owns each connection.
+// Package httpgateway redirects a bound pod's TCP connections, in-cluster ones
+// included, into the node's sandbox gateway and records which pod owns each
+// connection.
 //
 // The eBPF programs are loaded by this package with cilium/ebpf and attached
 // once at the kubelet's pods cgroup, except the gateway pod's own
@@ -26,8 +26,6 @@ import (
 //	bindings value  binding:u32 posture:u8 gate:u8                      6 bytes, padded to 8
 //	conns key       addr[16] port:u16                                  18 bytes
 //	conns value     cgroup:u64 pid:u32 binding:u32 addr[16] port:u16   34 bytes, padded to 40
-//	exempt key      prefixlen:u32 addr[16]                             20 bytes
-//	exempt value    u8                                                  1 byte
 //	skip key        cgroup:u64                                          8 bytes
 //	skip value      u8                                                  1 byte
 //
@@ -38,19 +36,14 @@ const (
 	BindingValueSize = 8
 	ConnKeySize      = 18
 	ConnValueSize    = 40
-	ExemptKeySize    = 20
-	ExemptValueSize  = 1
 	SkipKeySize      = 8
 	SkipValueSize    = 1
-	// ExemptMaxEntries bounds the in-cluster addresses: every pod and node address plus the service ranges.
-	ExemptMaxEntries = 262144
 )
 
 // Names of the pinned maps under the pin directory.
 const (
 	MapBindings = "bindings"
 	MapConns    = "conns"
-	MapExempt   = "exempt"
 	MapSkip     = "skip"
 )
 
@@ -146,10 +139,13 @@ func decodeConn(b []byte) (Conn, error) {
 	}, nil
 }
 
-// encodeExemptKey returns the LPM key of a prefix. An IPv4 prefix is stored
+// prefixKeySize is an address LPM key: prefixlen:u32 addr[16].
+const prefixKeySize = 20
+
+// encodePrefixKey returns the LPM key of a prefix. An IPv4 prefix is stored
 // under its IPv6-mapped form, 96 bits longer.
-func encodeExemptKey(p netip.Prefix) [ExemptKeySize]byte {
-	var out [ExemptKeySize]byte
+func encodePrefixKey(p netip.Prefix) [prefixKeySize]byte {
+	var out [prefixKeySize]byte
 	bits := p.Bits()
 	if p.Addr().Is4() {
 		bits += 96
@@ -160,14 +156,14 @@ func encodeExemptKey(p netip.Prefix) [ExemptKeySize]byte {
 	return out
 }
 
-func decodeExemptKey(b []byte) (netip.Prefix, error) {
-	if len(b) != ExemptKeySize {
-		return netip.Prefix{}, fmt.Errorf("exempt key is %d bytes, want %d", len(b), ExemptKeySize)
+func decodePrefixKey(b []byte) (netip.Prefix, error) {
+	if len(b) != prefixKeySize {
+		return netip.Prefix{}, fmt.Errorf("prefix key is %d bytes, want %d", len(b), prefixKeySize)
 	}
 	bits := int(binary.NativeEndian.Uint32(b))
 	addr := netip.AddrFrom16([16]byte(b[4:]))
 	if bits > 128 {
-		return netip.Prefix{}, fmt.Errorf("exempt key has prefix length %d", bits)
+		return netip.Prefix{}, fmt.Errorf("prefix key has prefix length %d", bits)
 	}
 	if addr.Is4In6() && bits >= 96 {
 		return netip.PrefixFrom(addr.Unmap(), bits-96), nil

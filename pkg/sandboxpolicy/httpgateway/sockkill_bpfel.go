@@ -18,7 +18,6 @@ import (
 const (
 	sockkillMapBypass    = "bypass"
 	sockkillMapCfg       = "cfg"
-	sockkillMapExempt    = "exempt"
 	sockkillMapListening = "listening"
 	sockkillMapSkip      = "skip"
 	sockkillProgGwKill   = "gw_kill"
@@ -79,7 +78,6 @@ type sockkillProgramSpecs struct {
 type sockkillMapSpecs struct {
 	Bypass    *ebpf.MapSpec `ebpf:"bypass"`
 	Cfg       *ebpf.MapSpec `ebpf:"cfg"`
-	Exempt    *ebpf.MapSpec `ebpf:"exempt"`
 	Listening *ebpf.MapSpec `ebpf:"listening"`
 	Skip      *ebpf.MapSpec `ebpf:"skip"`
 }
@@ -116,7 +114,6 @@ func (o *sockkillObjects) Close() error {
 type sockkillMaps struct {
 	Bypass    *ebpf.Map `ebpf:"bypass"`
 	Cfg       *ebpf.Map `ebpf:"cfg"`
-	Exempt    *ebpf.Map `ebpf:"exempt"`
 	Listening *ebpf.Map `ebpf:"listening"`
 	Skip      *ebpf.Map `ebpf:"skip"`
 }
@@ -125,7 +122,6 @@ func (m *sockkillMaps) Close() error {
 	return _SockkillClose(
 		m.Bypass,
 		m.Cfg,
-		m.Exempt,
 		m.Listening,
 		m.Skip,
 	)

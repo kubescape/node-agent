@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -91,39 +90,41 @@ func (r *Redirect) adoptProxyLinks() error {
 	return nil
 }
 
-// ReplaceProxyLimit makes the limit equal to spec, adding before removing; a kept range keeps its old entries.
+// ReplaceProxyLimit makes the limit equal to spec, adding before removing.
 func (r *Redirect) ReplaceProxyLimit(spec ProxySpec) error {
 	deny := map[[ProxyDenyKeySize]byte]uint8{}
-	for kind, list := range map[DenyKind][]netip.Prefix{DenyOther: spec.Deny, DenyPods: spec.PodRanges, DenyServices: spec.ServiceRanges} {
-		for _, p := range list {
-			deny[encodeExemptKey(p)] = max(deny[encodeExemptKey(p)], uint8(kind))
-		}
+	for _, p := range spec.Deny {
+		deny[encodePrefixKey(p)] = 1
 	}
 	allow := map[[ProxyAllowKeySize]byte]uint8{}
 	for _, a := range spec.Allow {
 		allow[encodeProxyAllowKey(a)] = 1
 	}
-	kept := func(v uint8) bool {
-		return (DenyKind(v) == DenyPods && spec.KeepPods) || (DenyKind(v) == DenyServices && spec.KeepServices)
-	}
-	// A failed deny write may reclaim room from stale entries of fixed, node and configured ranges.
-	stale := func(v uint8) bool { return DenyKind(v) == DenyOther }
 	err := errors.Join(
-		replaceKeys(r.coll.Maps["proxy_deny"], deny, kept, true, stale),
-		replaceKeys(r.coll.Maps["proxy_allow"], allow, func(uint8) bool { return false }, false, nil),
+		replaceKeys(r.coll.Maps["proxy_deny"], deny, true, denyOverlaps),
+		replaceKeys(r.coll.Maps["proxy_allow"], allow, false, nil),
 	)
 	r.limitFailed.Store(err != nil)
 	return err
 }
 
+// denyOverlaps reports whether two deny keys share an address.
+func denyOverlaps(a, b [ProxyDenyKeySize]byte) bool {
+	pa, errA := decodePrefixKey(a[:])
+	pb, errB := decodePrefixKey(b[:])
+	return errA != nil || errB != nil || overlapsInKernel(pa, pb)
+}
+
 // LimitFailed reports whether the last ReplaceProxyLimit left the limit not as asked.
 func (r *Redirect) LimitFailed() bool { return r.limitFailed.Load() }
 
-// replaceKeys writes want and removes every other entry kept refuses;
-// holdOnFailure keeps them all after a failed write, except that the stale
-// entries reclaim accepts are removed first and the failed writes retried once
-// (a full map then recovers to a set that fits).
-func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, kept func(uint8) bool, holdOnFailure bool, reclaim func(uint8) bool) error {
+// replaceKeys writes want and then removes every other entry. With
+// holdOnFailure, a failed write keeps every old entry (a stale deny entry
+// fails closed), except that when want fits in the map, the old entries that
+// overlap no failed key are removed to make room and the failed writes are
+// retried once. An old entry that overlaps a failed key stays until that key
+// is written.
+func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, holdOnFailure bool, overlaps func(a, b K) bool) error {
 	var errs []error
 	have := map[K]uint8{}
 	var k K
@@ -146,9 +147,19 @@ func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, kept func(uint8) b
 			errs = append(errs, fmt.Errorf("httpgateway: write %s: %w", m.String(), err))
 		}
 	}
-	if holdOnFailure && len(failed) > 0 && reclaim != nil {
-		for k, v := range have {
-			if _, ok := want[k]; ok || kept(v) || !reclaim(v) {
+	if holdOnFailure && len(failed) > 0 && overlaps != nil && len(want) <= int(m.MaxEntries()) {
+		for k := range have {
+			if _, ok := want[k]; ok {
+				continue
+			}
+			covering := false
+			for f := range failed {
+				if overlaps(k, f) {
+					covering = true
+					break
+				}
+			}
+			if covering {
 				continue
 			}
 			if err := m.Delete(k); err == nil || errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -163,10 +174,10 @@ func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, kept func(uint8) b
 		}
 	}
 	if holdOnFailure && len(errs) > 0 {
-		return errors.Join(errs...) // a stale deny entry fails closed
+		return errors.Join(errs...)
 	}
-	for k, v := range have {
-		if _, ok := want[k]; ok || kept(v) {
+	for k := range have {
+		if _, ok := want[k]; ok {
 			continue
 		}
 		if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {

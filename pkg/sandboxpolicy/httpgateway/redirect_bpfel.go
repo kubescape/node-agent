@@ -20,7 +20,6 @@ const (
 	redirectMapBypass           = "bypass"
 	redirectMapCfg              = "cfg"
 	redirectMapConns            = "conns"
-	redirectMapExempt           = "exempt"
 	redirectMapPending          = "pending"
 	redirectMapProxyAllow       = "proxy_allow"
 	redirectMapProxyDeny        = "proxy_deny"
@@ -101,7 +100,6 @@ type redirectMapSpecs struct {
 	Bypass     *ebpf.MapSpec `ebpf:"bypass"`
 	Cfg        *ebpf.MapSpec `ebpf:"cfg"`
 	Conns      *ebpf.MapSpec `ebpf:"conns"`
-	Exempt     *ebpf.MapSpec `ebpf:"exempt"`
 	Pending    *ebpf.MapSpec `ebpf:"pending"`
 	ProxyAllow *ebpf.MapSpec `ebpf:"proxy_allow"`
 	ProxyDeny  *ebpf.MapSpec `ebpf:"proxy_deny"`
@@ -140,7 +138,6 @@ type redirectMaps struct {
 	Bypass     *ebpf.Map `ebpf:"bypass"`
 	Cfg        *ebpf.Map `ebpf:"cfg"`
 	Conns      *ebpf.Map `ebpf:"conns"`
-	Exempt     *ebpf.Map `ebpf:"exempt"`
 	Pending    *ebpf.Map `ebpf:"pending"`
 	ProxyAllow *ebpf.Map `ebpf:"proxy_allow"`
 	ProxyDeny  *ebpf.Map `ebpf:"proxy_deny"`
@@ -155,7 +152,6 @@ func (m *redirectMaps) Close() error {
 		m.Bypass,
 		m.Cfg,
 		m.Conns,
-		m.Exempt,
 		m.Pending,
 		m.ProxyAllow,
 		m.ProxyDeny,

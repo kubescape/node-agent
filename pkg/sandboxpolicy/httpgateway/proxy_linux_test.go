@@ -319,10 +319,17 @@ func (p *proxyEnv) hitCount(addr netip.AddrPort) int {
 // rel is a test cgroup's path relative to the cgroup root.
 func rel(dir string) string { return strings.TrimPrefix(dir, testCgroupRoot) }
 
-// limit writes the test's deny and allow sets and attaches to the proxy cgroup.
-func (p *proxyEnv) limit() {
+// operatorDeny stands in for sandboxPolicyGatewayProxyDeniedCIDRs: an
+// operator who denies the gateway the test's cluster ranges and node addresses.
+var operatorDeny = []string{"10.250.0.0/16", "10.251.0.0/16", nodeHost.String(), node6Host.String()}
+
+// limit writes the default deny set with operatorDeny, and the test's allow set, and attaches to the proxy cgroup.
+func (p *proxyEnv) limit() { p.limitWith(operatorDeny) }
+
+// limitWith writes the default deny set plus extra, and the test's allow set, and attaches to the proxy cgroup.
+func (p *proxyEnv) limitWith(extra []string) {
 	p.t.Helper()
-	deny, bad := ProxyDenySet(nil, nil, []string{nodeHost.String(), node6Host.String()}, nil)
+	deny, bad := ProxyDenySet(extra)
 	if len(bad) > 0 {
 		p.t.Fatal(bad)
 	}
@@ -334,7 +341,7 @@ func (p *proxyEnv) limit() {
 		}
 		allow = append(allow, a)
 	}
-	spec := ProxySpec{Deny: deny, Allow: allow, PodRanges: []netip.Prefix{netip.MustParsePrefix("10.251.0.0/16")}, ServiceRanges: []netip.Prefix{netip.MustParsePrefix("10.250.0.0/16")}}
+	spec := ProxySpec{Deny: deny, Allow: allow}
 	if err := p.redirect.ReplaceProxyLimit(spec); err != nil {
 		p.t.Fatal(err)
 	}
@@ -401,17 +408,26 @@ func (p *proxyEnv) putConn(src netip.AddrPort, orig netip.AddrPort) {
 	}
 }
 
-// TestProxyOriginalDst: SO_ORIGINAL_DST is answered from the peer's conns entry, else EPERM; denied destinations stay unreached.
+// TestProxyOriginalDst: SO_ORIGINAL_DST is answered from the peer's conns
+// entry, else EPERM. With the default limit, redirected in-cluster traffic is
+// forwarded (the gateway reaches a ClusterIP, a pod and a node), and the
+// metadata address stays unreached.
 func TestProxyOriginalDst(t *testing.T) {
 	p := newProxyEnv(t)
 	if err := p.redirect.SetGateway(proxyListen, netip.Addr{}); err != nil {
 		t.Fatal(err)
 	}
-	p.limit()
+	p.limitWith(nil)
 	p.startPassthrough()
+	answered := func() uint64 {
+		t.Helper()
+		stats, err := p.redirect.ProxyStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stats.OrigDstAnswered
+	}
 
-	// A redirected connection reaches its original destination, unless the
-	// limit refuses it.
 	{
 		bound, id := p.mkcgroup("bound/ctr")
 		if err := p.redirect.SetBinding(id, Binding{ID: 5}); err != nil {
@@ -421,24 +437,26 @@ func TestProxyOriginalDst(t *testing.T) {
 		if got := p.role(bound, "dial,-,"+pub.String()); got != "reached "+pub.String() {
 			t.Errorf("bound pod to %s: %q", pub, got)
 		}
-		// Link-local is never redirected; the gateway would refuse it.
+		// Link-local is never redirected.
 		if ll := netip.AddrPortFrom(linkLocalHost, 443); p.role(bound, "dial,-,"+ll.String()) != "reached "+ll.String() {
 			t.Errorf("bound pod to %s: want reached directly", ll)
 		}
 		for _, dst := range []netip.AddrPort{
-			netip.AddrPortFrom(clusterIP, 443),
-			netip.AddrPortFrom(podHost, 443), netip.AddrPortFrom(nodeHost, 443),
+			netip.AddrPortFrom(clusterIP, 443), netip.AddrPortFrom(podHost, 443), netip.AddrPortFrom(nodeHost, 10250),
 		} {
-			before := 0
-			if p.hits[dst] != nil {
-				before = p.hitCount(dst)
+			before, hits := answered(), p.hitCount(dst)
+			if got := p.role(bound, "dial,-,"+dst.String()); got != "reached "+dst.String() {
+				t.Errorf("bound pod to %s through the gateway: %q, want reached", dst, got)
 			}
-			if got := p.role(bound, "dial,-,"+dst.String()); !strings.HasPrefix(got, "dial: ") || !strings.Contains(got, eperm) {
-				t.Errorf("bound pod to %s through the gateway: %q, want the gateway's dial refused", dst, got)
+			if answered() != before+1 || p.hitCount(dst) != hits+1 {
+				t.Errorf("%s was not reached through the gateway", dst)
 			}
-			if p.hits[dst] != nil && p.hitCount(dst) != before {
-				t.Errorf("%s was reached through the gateway", dst)
-			}
+		}
+		// A recorded connection to the metadata address: the gateway's dial is refused.
+		meta, src := netip.AddrPortFrom(metadataHost, 80), netip.MustParseAddrPort("127.0.0.1:40010")
+		p.putConn(src, meta)
+		if got := p.role(p.sibling, "dial,"+src.String()+","+proxyListen.String()); !strings.HasPrefix(got, "dial: ") || !strings.Contains(got, eperm) {
+			t.Errorf("gateway to the metadata address: %q, want the gateway's dial refused", got)
 		}
 		if got := p.role(bound, "dial,-,"+proxyListen.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
 			t.Errorf("bound pod straight to the gateway: %q, want SO_ORIGINAL_DST refused", got)
@@ -530,6 +548,40 @@ func TestProxyOutboundLimit(t *testing.T) {
 	}
 	if got := p.role(p.sibling, "udp,"+netip.AddrPortFrom(metadataHost, 53).String()); got != "sent" {
 		t.Errorf("unconnected UDP to metadata from a sibling: %q, want sent", got)
+	}
+}
+
+// TestProxyDefaultLimit: with no configured ranges the gateway reaches pod,
+// service and node addresses (it forwards redirected in-cluster traffic), and
+// is refused the metadata, link-local and loopback addresses.
+func TestProxyDefaultLimit(t *testing.T) {
+	p := newProxyEnv(t)
+	p.limitWith(nil)
+	for _, c := range []struct {
+		name, role string
+		dst        netip.AddrPort
+		refused    bool
+	}{
+		{"ClusterIP", "dial", netip.AddrPortFrom(clusterIP, 443), false},
+		{"pod", "dial", netip.AddrPortFrom(podHost, 443), false},
+		{"node", "dial", netip.AddrPortFrom(nodeHost, 10250), false},
+		{"IPv6 node address", "dial6", netip.AddrPortFrom(node6Host, 443), false},
+		{"public host", "dial", netip.AddrPortFrom(publicHost, 443), false},
+		{"metadata", "dial", netip.AddrPortFrom(metadataHost, 80), true},
+		{"link-local", "dial", netip.AddrPortFrom(linkLocalHost, 443), true},
+		{"loopback", "dial", netip.AddrPortFrom(loopbackHost, 443), true},
+	} {
+		role := c.role + ",-," + c.dst.String()
+		if c.role == "dial6" {
+			role = "dial6," + c.dst.String()
+		}
+		got := p.role(p.proxy, role)
+		if c.refused && !strings.Contains(got, eperm) {
+			t.Errorf("%s from the proxy: %q, want refused", c.name, got)
+		}
+		if !c.refused && got != "reached "+c.dst.String() {
+			t.Errorf("%s from the proxy: %q, want reached", c.name, got)
+		}
 	}
 }
 
@@ -802,39 +854,6 @@ func TestProxyOrigDstDualStack(t *testing.T) {
 	}
 }
 
-// TestProxyKeptRangeSurvives: a range whose detection is not good keeps its entries; the others are replaced.
-func TestProxyKeptRangeSurvives(t *testing.T) {
-	p := newProxyEnv(t)
-	p.limit()
-	refused := func(dst netip.AddrPort) bool { return strings.Contains(p.role(p.proxy, "dial,-,"+dst.String()), eperm) }
-	cluster, pod, node := netip.AddrPortFrom(clusterIP, 443), netip.AddrPortFrom(podHost, 443), netip.AddrPortFrom(nodeHost, 10250)
-	if !refused(cluster) || !refused(pod) || !refused(node) {
-		t.Fatal("limit not in place before the restart")
-	}
-	fixed, _ := ProxyDenySet(nil, nil, nil, nil)
-	m := &Manager{redirect: p.redirect, opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
-		return ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: fixed, KeepServices: true, NotReady: []string{"the service range is unknown"}}, nil
-	}}}
-	if err := m.refreshProxy(context.Background()); err == nil {
-		t.Error("a not-ready spec was not reported")
-	}
-	if !refused(cluster) {
-		t.Error("the kept service range was removed")
-	}
-	if refused(pod) || refused(node) {
-		t.Error("entries of ranges that are not kept stayed")
-	}
-	m.opts.Proxy = func(context.Context) (ProxySpec, error) {
-		return ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: fixed}, nil
-	}
-	if err := m.refreshProxy(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if refused(cluster) {
-		t.Error("a service range no longer kept stayed")
-	}
-}
-
 // TestProxyStalePinDropped: a pin naming a program this object lacks is removed, and Load still succeeds.
 func TestProxyStalePinDropped(t *testing.T) {
 	p := newProxyEnv(t)
@@ -893,7 +912,7 @@ func TestProxyProbeKickRateLimited(t *testing.T) {
 // link goes; it never asks Proxy itself.
 func TestProxyReadiness(t *testing.T) {
 	p := newProxyEnv(t)
-	deny, _ := ProxyDenySet(nil, nil, nil, nil)
+	deny, _ := ProxyDenySet(nil)
 	cgroups := []string{rel(p.proxy)}
 	var notReady []string
 	calls := 0
@@ -936,7 +955,7 @@ func TestProxyReadiness(t *testing.T) {
 	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
 		t.Error("healthy with no gateway pod limited at all")
 	}
-	cgroups, notReady = []string{rel(p.proxy)}, []string{"the pod range is unknown"}
+	cgroups, notReady = []string{rel(p.proxy)}, []string{"gateway pod ns/gw could hold capabilities that bypass its limit"}
 	_ = m.refreshProxy(context.Background())
 	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
 		t.Error("healthy while the spec is not ready")
@@ -950,10 +969,10 @@ func TestProxyReadiness(t *testing.T) {
 	}
 }
 
-// TestProxyEKSOverride: with no detected ranges, the configured VPC range is denied and an allowed private endpoint is reached.
-func TestProxyEKSOverride(t *testing.T) {
+// TestProxyConfiguredDeny: a configured range (an EKS VPC) is denied, and an allowed private endpoint in it is reached.
+func TestProxyConfiguredDeny(t *testing.T) {
 	p := newProxyEnv(t)
-	deny, bad := ProxyDenySet(nil, nil, []string{nodeHost.String()}, []string{"10.0.0.0/16"})
+	deny, bad := ProxyDenySet([]string{"10.0.0.0/16"})
 	if len(bad) > 0 {
 		t.Fatal(bad)
 	}
@@ -1011,7 +1030,7 @@ func TestProxyFailedLimitWrite(t *testing.T) {
 			manyAllow = append(manyAllow, ProxyAllow{Prefix: netip.PrefixFrom(a, 32), Port: 443})
 		}
 	}
-	fixed, _ := ProxyDenySet(nil, nil, nil, nil)
+	fixed, _ := ProxyDenySet(nil)
 	spec := ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: append(slices.Clone(fixed), many...), Allow: manyAllow}
 	m := &Manager{redirect: p.redirect, opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) { return spec, nil }}}
 	if err := m.refreshProxy(context.Background()); err == nil {
@@ -1019,6 +1038,10 @@ func TestProxyFailedLimitWrite(t *testing.T) {
 	}
 	if !refused(netip.AddrPortFrom(linkLocalHost, 443)) {
 		t.Error("a fixed range was lost after a failed write")
+	}
+	// A spec that cannot fit reclaims nothing: the old configured entries stay.
+	if !refused(node) {
+		t.Error("a stale configured entry was dropped by a write that could never fit")
 	}
 	if !refused(dns) {
 		t.Error("a failed allow write kept the stale allow entry")
@@ -1035,11 +1058,11 @@ func TestProxyFailedLimitWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	var one uint8
-	if err := p.redirect.coll.Maps["proxy_deny"].Lookup(encodeExemptKey(fresh), &one); err != nil {
+	if err := p.redirect.coll.Maps["proxy_deny"].Lookup(encodePrefixKey(fresh), &one); err != nil {
 		t.Errorf("the new entry was not written into the full map: %v", err)
 	}
 	if refused(node) {
-		t.Error("a stale node entry is still denied")
+		t.Error("a stale configured entry is still denied")
 	}
 	if !m.proxyReady(context.Background()) {
 		t.Error("still not ready after a good limit write")

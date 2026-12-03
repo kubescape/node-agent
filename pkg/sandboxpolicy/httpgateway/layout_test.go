@@ -20,7 +20,6 @@ func TestLayoutMatchesObject(t *testing.T) {
 	for name, want := range map[string][2]uint32{
 		MapBindings: {BindingKeySize, BindingValueSize},
 		MapConns:    {ConnKeySize, ConnValueSize},
-		MapExempt:   {ExemptKeySize, ExemptValueSize},
 		MapSkip:     {SkipKeySize, SkipValueSize},
 		MapBypass:   {BypassKeySize, BypassValueSize},
 	} {
@@ -33,22 +32,21 @@ func TestLayoutMatchesObject(t *testing.T) {
 			t.Errorf("map %s: key %d value %d bytes, layout.go says %d and %d", name, m.KeySize, m.ValueSize, want[0], want[1])
 		}
 	}
-	if m := spec.Maps[MapExempt]; m.MaxEntries != ExemptMaxEntries {
-		t.Errorf("exempt holds %d entries, layout.go says %d", m.MaxEntries, ExemptMaxEntries)
-	}
 	// The object's bypass map is the one the writer pins.
 	b, want := spec.Maps[MapBypass], BypassMapSpec()
 	if b.Type != want.Type || b.KeySize != want.KeySize || b.ValueSize != want.ValueSize || b.MaxEntries != want.MaxEntries || b.Flags != want.Flags {
 		t.Errorf("bypass map in the object %v, the writer's %v", b, want)
 	}
-	if _, ok := spec.Maps["ai_dsts"]; ok {
-		t.Error("the object still declares ai_dsts")
+	for _, name := range staleMaps {
+		if _, ok := spec.Maps[name]; ok {
+			t.Errorf("the object still declares %s", name)
+		}
 	}
 	kill, err := loadSockkill()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{MapExempt, MapBypass, MapSkip, "cfg"} {
+	for _, name := range []string{MapBypass, MapSkip, "cfg"} {
 		a, b := spec.Maps[name], kill.Maps[name]
 		if b == nil || a.Type != b.Type || a.KeySize != b.KeySize || a.ValueSize != b.ValueSize || a.MaxEntries != b.MaxEntries || a.Flags != b.Flags {
 			t.Errorf("map %s differs between the redirect and the kill objects: %v and %v", name, a, b)
@@ -99,12 +97,12 @@ func TestLayoutKnownBytes(t *testing.T) {
 		t.Error("decode a 34-byte conns value: no error")
 	}
 
-	v4 := encodeExemptKey(netip.MustParsePrefix("10.96.1.1/12"))
+	v4 := encodePrefixKey(netip.MustParsePrefix("10.96.1.1/12"))
 	if want := cat(u32(96+12), mapped(10, 96, 0, 0)); !bytes.Equal(v4[:], want) {
-		t.Errorf("exempt key of an IPv4 prefix % x, want % x", v4, want)
+		t.Errorf("prefix key of an IPv4 prefix % x, want % x", v4, want)
 	}
-	v6 := encodeExemptKey(netip.MustParsePrefix("fd00::/8"))
+	v6 := encodePrefixKey(netip.MustParsePrefix("fd00::/8"))
 	if want := cat(u32(8), []byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}); !bytes.Equal(v6[:], want) {
-		t.Errorf("exempt key of an IPv6 prefix % x, want % x", v6, want)
+		t.Errorf("prefix key of an IPv6 prefix % x, want % x", v6, want)
 	}
 }

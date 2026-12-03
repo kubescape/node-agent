@@ -13,7 +13,7 @@ import (
 
 // Sizes of the proxy limit maps' keys.
 const (
-	ProxyDenyKeySize  = ExemptKeySize
+	ProxyDenyKeySize  = prefixKeySize
 	ProxyAllowKeySize = 24
 )
 
@@ -44,15 +44,6 @@ func kernelPrefix(p netip.Prefix) netip.Prefix {
 // overlapsInKernel reports whether a and b share an address in the kernel's address domain.
 func overlapsInKernel(a, b netip.Prefix) bool { return kernelPrefix(a).Overlaps(kernelPrefix(b)) }
 
-// DenyKind tags a proxy_deny entry with where it came from, so an unknown range keeps its own entries.
-type DenyKind uint8
-
-const (
-	DenyOther    DenyKind = 1 // fixed ranges, node addresses, configured ranges
-	DenyPods     DenyKind = 2
-	DenyServices DenyKind = 3
-)
-
 // ProxyAllow is a destination the gateway pod may reach although the deny set covers it.
 type ProxyAllow struct {
 	Prefix netip.Prefix
@@ -71,13 +62,11 @@ type ProxySpec struct {
 	Cgroups []string
 	// Terminating are the cgroups of gateway pods being deleted: limited while they exist, skipped once gone.
 	Terminating []string
-	// Deny holds the fixed ranges, node addresses and configured ranges; the cluster ranges are apart.
-	Deny                     []netip.Prefix
-	PodRanges, ServiceRanges []netip.Prefix
-	// KeepPods, KeepServices: detection of that range is not good now, so its existing entries stay.
-	KeepPods, KeepServices bool
-	Allow                  []ProxyAllow
-	// NotReady lists why the gateway must not count as healthy (a range nobody covers, an unlimited gateway pod).
+	// Deny holds the fixed ranges and the configured ranges. Pod, service and
+	// node addresses are not in it: the gateway forwards redirected in-cluster traffic.
+	Deny  []netip.Prefix
+	Allow []ProxyAllow
+	// NotReady lists why the gateway must not count as healthy (an unlimited gateway pod).
 	NotReady []string
 }
 
@@ -128,9 +117,34 @@ func parseProxyAllow(s string) (ProxyAllow, error) {
 	return ProxyAllow{}, fmt.Errorf("%q is not ip:port, a CIDR or an IP address", s)
 }
 
-// ProxyDenySet is the fixed ranges, the pod and service ranges, the nodes' addresses and extra; bad holds what did not parse.
-func ProxyDenySet(podCIDRs, serviceCIDRs, nodeAddresses, extra []string) (set []netip.Prefix, bad []string) {
-	return ExemptSet(podCIDRs, serviceCIDRs, nodeAddresses, append(slices.Clone(FixedProxyDeny), extra...))
+// ProxyDenySet is the fixed ranges and extra, sorted and without duplicates; bad holds what did not parse.
+func ProxyDenySet(extra []string) (set []netip.Prefix, bad []string) {
+	seen := map[netip.Prefix]bool{}
+	for _, s := range append(slices.Clone(FixedProxyDeny), extra...) {
+		var p netip.Prefix
+		if v, err := netip.ParsePrefix(s); err == nil {
+			p = v
+		} else if a, err := netip.ParseAddr(s); err == nil {
+			p = netip.PrefixFrom(a, a.BitLen())
+		} else {
+			bad = append(bad, s)
+			continue
+		}
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		if p = p.Masked(); !seen[p] {
+			seen[p] = true
+			set = append(set, p)
+		}
+	}
+	slices.SortFunc(set, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return a.Bits() - b.Bits()
+	})
+	return set, bad
 }
 
 // encodeProxyAllowKey is the LPM key: port in network order (0: any), then the address, IPv4 mapped.

@@ -39,12 +39,10 @@ type Options struct {
 	// Gateway6 is the IPv6 listener's address, on Gateway's port. The zero
 	// value refuses real IPv6 so that clients fall back to IPv4.
 	Gateway6 netip.Addr
-	// BeforeAttach (nil: none) fills the maps before the programs are attached or swapped in.
-	BeforeAttach func(*Redirect)
 }
 
 // staleMaps are pins an earlier version left that nothing reads any more.
-var staleMaps = []string{"ai_dsts"}
+var staleMaps = []string{"ai_dsts", "exempt"}
 
 // attachments are the programs and where they attach, in attach order.
 var attachments = []struct {
@@ -121,9 +119,6 @@ func Load(opts Options) (*Redirect, error) {
 	if err := r.SetGateway(opts.Gateway, opts.Gateway6); err != nil {
 		r.Close()
 		return nil, err
-	}
-	if opts.BeforeAttach != nil {
-		opts.BeforeAttach(r)
 	}
 	for _, a := range attachments {
 		prog := coll.Programs[a.program]
@@ -354,20 +349,6 @@ func (r *Redirect) DeleteBinding(cgroup uint64) error {
 	return err
 }
 
-// AddExempt adds a destination range that always keeps its own route.
-func (r *Redirect) AddExempt(p netip.Prefix) error {
-	return r.coll.Maps[MapExempt].Put(encodeExemptKey(p), uint8(1))
-}
-
-// DeleteExempt removes a range; a missing one is not an error.
-func (r *Redirect) DeleteExempt(p netip.Prefix) error {
-	err := r.coll.Maps[MapExempt].Delete(encodeExemptKey(p))
-	if errors.Is(err, ebpf.ErrKeyNotExist) {
-		return nil
-	}
-	return err
-}
-
 // SetSkip marks a container cgroup whose own connections are never touched.
 func (r *Redirect) SetSkip(cgroup uint64) error {
 	return r.coll.Maps[MapSkip].Put(cgroup, uint8(1))
@@ -390,22 +371,6 @@ func (r *Redirect) Skips() (map[uint64]bool, error) {
 	it := r.coll.Maps[MapSkip].Iterate()
 	for it.Next(&cgroup, &value) {
 		out[cgroup] = true
-	}
-	return out, it.Err()
-}
-
-// Exempt returns the exempt ranges.
-func (r *Redirect) Exempt() ([]netip.Prefix, error) {
-	var out []netip.Prefix
-	var key [ExemptKeySize]byte
-	var value uint8
-	it := r.coll.Maps[MapExempt].Iterate()
-	for it.Next(&key, &value) {
-		p, err := decodeExemptKey(key[:])
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, p)
 	}
 	return out, it.Err()
 }
@@ -451,15 +416,15 @@ type Stats struct {
 	Redirected, RecordedDirect, Established, Closed uint64
 	// QUICRefused counts sendmsg refusals; UDPConnectRefused connect ones,
 	// which getaddrinfo also makes to sort addresses.
-	QUICRefused, IPv6Refused, Exempted, GateOpen uint64
-	Bypassed, Skipped, UDPConnectRefused         uint64
-	Redirected6                                  uint64
+	QUICRefused, IPv6Refused, GateOpen   uint64
+	Bypassed, Skipped, UDPConnectRefused uint64
+	Redirected6                          uint64
 }
 
 // Stats reads the counters.
 func (r *Redirect) Stats() (Stats, error) {
 	var out Stats
-	fields := []*uint64{&out.Redirected, &out.RecordedDirect, &out.Established, &out.Closed, &out.QUICRefused, &out.IPv6Refused, &out.Exempted, &out.GateOpen,
+	fields := []*uint64{&out.Redirected, &out.RecordedDirect, &out.Established, &out.Closed, &out.QUICRefused, &out.IPv6Refused, &out.GateOpen,
 		&out.Bypassed, &out.Skipped, &out.UDPConnectRefused, &out.Redirected6}
 	for i, f := range fields {
 		var perCPU []uint64

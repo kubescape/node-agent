@@ -30,7 +30,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,6 +60,9 @@ var (
 	llHost                 = netip.MustParseAddr("169.254.0.9")
 	nearLLHost             = netip.MustParseAddr("169.253.255.9") // just outside 169.254.0.0/16
 	ext6Host               = netip.MustParseAddr("2001:db8::2")
+	// podIPHost and clusterIPHost stand in for a pod IP and a ClusterIP.
+	podIPHost     = netip.MustParseAddr("10.244.250.5")
+	clusterIPHost = netip.MustParseAddr("10.96.250.10")
 	gateway6               = netip.MustParseAddr("2001:db8::3")
 	// envSeq names each env's dummy interface.
 	envSeq atomic.Int32
@@ -238,6 +240,8 @@ func newEnv(t *testing.T) *env {
 	e.serve(netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), unspecifiedPort), "unspecified")
 	e.serve(netip.AddrPortFrom(llHost, 80), "link-local")
 	e.serve(netip.AddrPortFrom(nearLLHost, 80), "near-link-local")
+	e.serve(netip.AddrPortFrom(podIPHost, 8080), "direct-pod")
+	e.serve(netip.AddrPortFrom(clusterIPHost, 80), "direct-service")
 	e.serveGateway()
 	return e
 }
@@ -256,7 +260,7 @@ func (e *env) addresses() {
 	ip("link", "add", dev, "type", "dummy")
 	t.Cleanup(func() { _ = exec.Command("ip", "link", "del", dev).Run() })
 	ip("link", "set", dev, "up")
-	for _, a := range []netip.Addr{extHost, otherHost, gatewayAddr.Addr(), llHost, nearLLHost} {
+	for _, a := range []netip.Addr{extHost, otherHost, gatewayAddr.Addr(), llHost, nearLLHost, podIPHost, clusterIPHost} {
 		ip("addr", "add", a.String()+"/32", "dev", dev)
 	}
 	for _, a := range []netip.Addr{ext6Host, gateway6} {
@@ -574,51 +578,31 @@ func TestRedirectAllTCP(t *testing.T) {
 	}
 }
 
-// TestExemption: an exempt destination keeps its own route; the same pod's
-// connection to an address the map lacks is redirected (miss), and removing
-// the entry sends the exempt address to the gateway again (negative control).
-func TestExemption(t *testing.T) {
+// TestInClusterRedirected: a bound pod's connections to a pod IP and to a
+// ClusterIP go to the gateway like any other; only loopback and link-local
+// keep their own route. An unbound pod reaches both directly (the control).
+func TestInClusterRedirected(t *testing.T) {
 	e := newEnv(t)
 	dir, id := e.mkcgroup("pod/ctr")
+	unbound, unboundID := e.mkcgroup("unbound/ctr")
 	if err := e.redirect.SetBinding(id, Binding{ID: 7}); err != nil {
 		t.Fatal(err)
 	}
-	ext, other := netip.AddrPortFrom(extHost, 443), netip.AddrPortFrom(otherHost, 443)
-	e.expectReply("before the entry", e.reply(dir, id, "tcp4", ext), "gateway")
-	table := NewExemptTable()
-	if err := table.Attach(e.redirect, true); err != nil {
-		t.Fatal(err)
+	pod, svc := netip.AddrPortFrom(podIPHost, 8080), netip.AddrPortFrom(clusterIPHost, 80)
+	e.expectReply("unbound pod to a pod IP", e.reply(unbound, unboundID, "tcp4", pod), "direct-pod")
+	e.expectReply("unbound pod to a ClusterIP", e.reply(unbound, unboundID, "tcp4", svc), "direct-service")
+	e.expectReply("bound pod to a pod IP", e.reply(dir, id, "tcp4", pod), "gateway")
+	e.expectReply("bound pod to a ClusterIP", e.reply(dir, id, "tcp4", svc), "gateway")
+	e.expectReply("bound pod to a ClusterIP, dual-stack socket", e.reply(dir, id, "mapped", svc), "gateway")
+	e.expectReply("bound pod to link-local", e.reply(dir, id, "tcp4", netip.AddrPortFrom(llHost, 80)), "link-local")
+	e.mu.Lock()
+	last := e.lastOrigDst
+	e.mu.Unlock()
+	if last != svc {
+		t.Errorf("last original destination %s, want the ClusterIP %s", last, svc)
 	}
-	if err := table.Set("pod/ns/a", []netip.Prefix{netip.PrefixFrom(extHost, 32)}); err != nil {
-		t.Fatal(err)
-	}
-	e.expectReply("exempt pod address", e.reply(dir, id, "tcp4", ext), "direct")
-	e.expectReply("exempt pod address, port 8080", e.reply(dir, id, "tcp4", netip.AddrPortFrom(extHost, 8080)), "direct-8080")
-	e.expectReply("exempt pod address, dual-stack socket", e.reply(dir, id, "mapped", ext), "direct")
-	e.expectReply("exempt pod address, UDP to 443", e.reply(dir, id, "udp4", ext), "sent")
-	e.expectReply("miss", e.reply(dir, id, "tcp4", other), "gateway")
-	// A range covers its addresses; two sources of one address keep it until both drop it.
-	if err := table.Set("ranges", []netip.Prefix{netip.MustParsePrefix("198.51.100.4/31")}); err != nil {
-		t.Fatal(err)
-	}
-	e.expectReply("exempt range", e.reply(dir, id, "tcp4", other), "direct-other")
-	if err := table.Set("node/n", []netip.Prefix{netip.PrefixFrom(extHost, 32)}); err != nil {
-		t.Fatal(err)
-	}
-	if err := table.Set("pod/ns/a", nil); err != nil {
-		t.Fatal(err)
-	}
-	e.expectReply("still exempt through the node", e.reply(dir, id, "tcp4", ext), "direct")
-	if err := table.Set("node/n", nil); err != nil {
-		t.Fatal(err)
-	}
-	e.expectReply("entry removed", e.reply(dir, id, "tcp4", ext), "gateway")
-	stats, err := e.redirect.Stats()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stats.Exempted != 6 {
-		t.Errorf("stats %+v, want 6 exempted", stats)
+	if matched, missed, wrong := e.counts(); matched != 3 || missed != 0 || wrong != 0 {
+		t.Errorf("attribution: %d matched, %d missed, %d wrong", matched, missed, wrong)
 	}
 }
 
@@ -789,18 +773,22 @@ func TestAttachMoves(t *testing.T) {
 	if err := Remove(e.pinDir); err != nil {
 		t.Fatal(err)
 	}
-	// An earlier version's pins: links at a narrower cgroup, a smaller exempt map, ai_dsts.
+	// An earlier version's pins: links at a narrower cgroup, a smaller stats map, and the exempt and ai_dsts maps.
 	narrow, _ := e.mkcgroup("narrow")
 	old, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: rel(narrow), Gateway: gatewayAddr})
 	if err != nil {
 		t.Fatal(err)
 	}
 	old.Close()
-	if err := os.Remove(filepath.Join(e.pinDir, MapExempt)); err != nil {
+	if err := os.Remove(filepath.Join(e.pinDir, "stats")); err != nil {
 		t.Fatal(err)
 	}
-	for name, max := range map[string]uint32{MapExempt: 1024, "ai_dsts": 16} {
-		spec := &ebpf.MapSpec{Name: name, Type: ebpf.LPMTrie, KeySize: ExemptKeySize, ValueSize: 1, MaxEntries: max, Flags: 1, Pinning: ebpf.PinByName}
+	for _, spec := range []*ebpf.MapSpec{
+		{Name: "stats", Type: ebpf.PerCPUArray, KeySize: 4, ValueSize: 8, MaxEntries: 12},
+		{Name: "exempt", Type: ebpf.LPMTrie, KeySize: prefixKeySize, ValueSize: 1, MaxEntries: 1024, Flags: 1},
+		{Name: "ai_dsts", Type: ebpf.LPMTrie, KeySize: prefixKeySize, ValueSize: 1, MaxEntries: 16, Flags: 1},
+	} {
+		spec.Pinning = ebpf.PinByName
 		m, err := ebpf.NewMapWithOptions(spec, ebpf.MapOptions{PinPath: e.pinDir})
 		if err != nil {
 			t.Fatal(err)
@@ -830,11 +818,13 @@ func TestAttachMoves(t *testing.T) {
 		}
 		_ = l.Close()
 	}
-	if info, err := e.redirect.coll.Maps[MapExempt].Info(); err != nil || info.MaxEntries != ExemptMaxEntries {
-		t.Errorf("exempt map %+v %v, want %d entries", info, err, ExemptMaxEntries)
+	if info, err := e.redirect.coll.Maps["stats"].Info(); err != nil || info.MaxEntries == 12 {
+		t.Errorf("stats map %+v %v: the old definition was kept", info, err)
 	}
-	if _, err := os.Stat(filepath.Join(e.pinDir, "ai_dsts")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the ai_dsts pin is still there: %v", err)
+	for _, name := range staleMaps {
+		if _, err := os.Stat(filepath.Join(e.pinDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the %s pin is still there: %v", name, err)
+		}
 	}
 }
 
@@ -918,16 +908,16 @@ func TestLSMSeesOriginalDestination(t *testing.T) {
 }
 
 // TestKillDirect: a connection opened before the bind is direct and stays so;
-// the kill resets it, and leaves alone connections to an exempt address, to a
-// bypassed one and to loopback, a skipped container's connection, the pod's
-// connection that went through the gateway, and the listeners' accepted
-// sockets in the same namespace.
+// the kill resets it, and connections to a pod IP and a ClusterIP, and leaves
+// alone connections to a bypassed address, to loopback and to link-local, a
+// skipped container's connection, the pod's connection that went through the
+// gateway, and the listeners' accepted sockets in the same namespace.
 func TestKillDirect(t *testing.T) {
 	e := newEnv(t)
 	_, podID := e.mkcgroup("pod")
 	dir, id := e.mkcgroup("pod/ctr")
 	proxyDir, proxyID := e.mkcgroup("pod/istio-proxy")
-	ext, ext8080, other, lo := netip.AddrPortFrom(extHost, 443), netip.AddrPortFrom(extHost, 8080), netip.AddrPortFrom(otherHost, 443), netip.AddrPortFrom(loHost, 443)
+	ext, ext8080, lo := netip.AddrPortFrom(extHost, 443), netip.AddrPortFrom(extHost, 8080), netip.AddrPortFrom(loHost, 443)
 
 	hold := func(target netip.AddrPort, wantReply string) func() string { return e.hold(dir, id, target, wantReply) }
 
@@ -937,14 +927,12 @@ func TestKillDirect(t *testing.T) {
 		t.Fatalf("before the bind: replies %v errors %v", res.Replies, res.Errors)
 	}
 	beforeBind := hold(ext, "direct")
-	toExempt := hold(other, "direct-other")
+	toPod := hold(netip.AddrPortFrom(podIPHost, 8080), "direct-pod")
+	toService := hold(netip.AddrPortFrom(clusterIPHost, 80), "direct-service")
 	toBypassed := hold(ext8080, "direct-8080")
 	toLoopback := hold(lo, "loopback")
 	toLinkLocal := hold(netip.AddrPortFrom(llHost, 80), "link-local")
 	fromProxy := e.hold(proxyDir, podID, ext, "direct")
-	if err := e.redirect.AddExempt(netip.PrefixFrom(otherHost, 32)); err != nil {
-		t.Fatal(err)
-	}
 	if err := e.bypassMap().SetBypass(BypassKey{Binding: 9, Port: 8080, Prefix: netip.PrefixFrom(extHost, 32)}, BypassValue{Source: BypassFromAddress}); err != nil {
 		t.Fatal(err)
 	}
@@ -966,13 +954,15 @@ func TestKillDirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Destroyed != 1 {
-		t.Errorf("destroyed %d sockets of %d seen, want 1", res.Destroyed, res.Seen)
+	if res.Destroyed != 3 {
+		t.Errorf("destroyed %d sockets of %d seen, want 3", res.Destroyed, res.Seen)
 	}
-	if got := beforeBind(); got != resetReply {
-		t.Errorf("pre-bind connection after the kill: %q, want a reset", got)
+	for name, ended := range map[string]func() string{"pre-bind": beforeBind, "to a pod IP": toPod, "to a ClusterIP": toService} {
+		if got := ended(); got != resetReply {
+			t.Errorf("%s connection after the kill: %q, want a reset", name, got)
+		}
 	}
-	for name, ended := range map[string]func() string{"exempt": toExempt, "bypassed": toBypassed, "loopback": toLoopback, "link-local": toLinkLocal, "skipped container": fromProxy, "through the gateway": afterBind} {
+	for name, ended := range map[string]func() string{"bypassed": toBypassed, "loopback": toLoopback, "link-local": toLinkLocal, "skipped container": fromProxy, "through the gateway": afterBind} {
 		if got := ended(); got != "still open" {
 			t.Errorf("%s connection after the kill: %q", name, got)
 		}
@@ -1032,8 +1022,7 @@ func (e *env) serve6(addr netip.AddrPort, reply string) {
 
 // TestRealIPv6: without an IPv6 gateway, real IPv6 leaving the cluster is
 // refused so the client falls back to IPv4; with one, it is redirected to it
-// and recorded under the real IPv6 local address. IPv6 loopback and exempt
-// IPv6 addresses keep their own route.
+// and recorded under the real IPv6 local address. IPv6 loopback keeps its own route.
 func TestRealIPv6(t *testing.T) {
 	e := newEnv(t)
 	if !ipv6Ready(t) {
@@ -1075,10 +1064,6 @@ func TestRealIPv6(t *testing.T) {
 		t.Errorf("last original destination %s", e.lastOrigDst)
 	}
 	e.mu.Unlock()
-	if err := e.redirect.AddExempt(netip.PrefixFrom(ext6Host, 128)); err != nil {
-		t.Fatal(err)
-	}
-	e.expectReply("exempt IPv6 address", e.reply(dir, id, "tcp6", ext6), "direct6")
 	stats, err := e.redirect.Stats()
 	if err != nil {
 		t.Fatal(err)
@@ -1089,7 +1074,6 @@ func TestRealIPv6(t *testing.T) {
 }
 
 var _ Maps = (*Redirect)(nil)
-var _ ExemptMap = (*Redirect)(nil)
 
 // TestReconcilerOnKernelMaps runs the reconciler against the real maps: the
 // entries it writes are the ones the programs read, and the listings decode
@@ -1149,28 +1133,6 @@ func TestReconcilerOnKernelMaps(t *testing.T) {
 		t.Errorf("after the pods went: bindings %+v", bindings)
 	}
 
-	// The exempt table against the kernel map: attach rewrites, Set adds and removes.
-	if err := e.redirect.AddExempt(netip.MustParsePrefix("192.168.1.10/32")); err != nil {
-		t.Fatal(err)
-	}
-	table := NewExemptTable()
-	if err := table.Set("ranges", []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12"), netip.MustParsePrefix("fd00::/8")}); err != nil {
-		t.Fatal(err)
-	}
-	if err := table.Attach(e.redirect, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := table.Set("pod/ns/a", []netip.Prefix{netip.MustParsePrefix("10.244.0.5/32"), netip.MustParsePrefix("fd01::5/128")}); err != nil {
-		t.Fatal(err)
-	}
-	got, err := e.redirect.Exempt()
-	if err != nil {
-		t.Fatal(err)
-	}
-	slices.SortFunc(got, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
-	if wantSet := table.Prefixes(); !slices.Equal(got, wantSet) || len(got) != 4 {
-		t.Errorf("exempt %v, want %v", got, wantSet)
-	}
 }
 
 // hold starts a client that keeps one connection open; it returns once
@@ -1378,8 +1340,8 @@ func TestGateRecoveryResetsWindowConnections(t *testing.T) {
 }
 
 // TestKillFollowsTheRedirectsTest: the kill leaves alone what the redirect
-// would leave direct, an exempt destination and a live bypass entry, and resets
-// the same connection once the entry has expired and the address is not exempt.
+// would leave direct (a live bypass entry), and resets the same connection
+// once the entry has expired.
 func TestKillFollowsTheRedirectsTest(t *testing.T) {
 	e := newEnv(t)
 	dir, id := e.mkcgroup("pod/ctr")
@@ -1407,23 +1369,14 @@ func TestKillFollowsTheRedirectsTest(t *testing.T) {
 	if res := kill(); res.Destroyed != 0 {
 		t.Errorf("live bypass entry: destroyed %d", res.Destroyed)
 	}
+	if got := held(); got != "still open" {
+		t.Fatalf("the connection after a kill that must not touch it: %q", got)
+	}
 	if err := bm.SetBypass(key, BypassValue{Expiry: 1}); err != nil { // expired long ago
 		t.Fatal(err)
 	}
-	if err := e.redirect.AddExempt(netip.MustParsePrefix("198.51.100.0/29")); err != nil {
-		t.Fatal(err)
-	}
-	if res := kill(); res.Destroyed != 0 {
-		t.Errorf("exempt destination: destroyed %d", res.Destroyed)
-	}
-	if got := held(); got != "still open" {
-		t.Fatalf("the connection after two kills that must not touch it: %q", got)
-	}
-	if err := e.redirect.DeleteExempt(netip.MustParsePrefix("198.51.100.0/29")); err != nil {
-		t.Fatal(err)
-	}
 	if res := kill(); res.Destroyed != 1 {
-		t.Errorf("expired entry, not exempt: destroyed %d, want 1", res.Destroyed)
+		t.Errorf("expired entry: destroyed %d, want 1", res.Destroyed)
 	}
 	if got := held(); got != resetReply {
 		t.Errorf("the connection after the kill: %q, want a reset", got)
@@ -1460,38 +1413,4 @@ func TestKillNativeIPv6(t *testing.T) {
 	if got := held(); got != resetReply {
 		t.Errorf("the IPv6 connection after the kill: %q, want a reset", got)
 	}
-}
-
-// TestBeforeAttachRunsFirst: the hook fills the maps before any link exists,
-// so the programs never run against an empty exempt map.
-func TestBeforeAttachRunsFirst(t *testing.T) {
-	e := newEnv(t)
-	e.redirect.Close()
-	e.redirect = nil
-	if err := Remove(e.pinDir); err != nil {
-		t.Fatal(err)
-	}
-	linked := true
-	r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup), Gateway: gatewayAddr,
-		BeforeAttach: func(r *Redirect) {
-			_, err := os.Stat(linkPin(e.pinDir, attachments[0].program))
-			linked = err == nil
-			if err := r.AddExempt(netip.PrefixFrom(extHost, 32)); err != nil {
-				t.Error(err)
-			}
-		}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.mu.Lock()
-	e.redirect = r
-	e.mu.Unlock()
-	if linked {
-		t.Error("a link was pinned before the hook ran")
-	}
-	dir, id := e.mkcgroup("pod/ctr")
-	if err := r.SetBinding(id, Binding{ID: 1}); err != nil {
-		t.Fatal(err)
-	}
-	e.expectReply("exempt from the hook", e.reply(dir, id, "tcp4", netip.AddrPortFrom(extHost, 443)), "direct")
 }

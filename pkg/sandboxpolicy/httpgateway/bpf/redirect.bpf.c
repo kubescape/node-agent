@@ -20,10 +20,11 @@
 //
 // Checked in this order, each one leaving the call alone: loopback, unspecified
 // and link-local destinations (IPv4 and IPv6), a task whose own cgroup is in
-// `skip`, an unbound task, a binding whose gate is failing open, an `exempt`
-// destination, and a live `bypass` entry of the binding.
+// `skip`, an unbound task, a binding whose gate is failing open, and a live
+// `bypass` entry of the binding. In-cluster destinations (pods, services,
+// nodes) are redirected like any other.
 //
-// The layout of `bindings`, `conns`, `exempt` and `bypass` is a contract with
+// The layout of `bindings`, `conns`, `skip` and `bypass` is a contract with
 // the readers of the pinned maps (layout.go, bypass_map.go). Integers are in
 // host byte order; addresses are 16 bytes in network order, IPv4 in its
 // IPv6-mapped form.
@@ -74,7 +75,7 @@ struct conn {
 	__u8 pad[6];
 };
 
-struct exempt_key {
+struct prefix_key {
 	__u32 prefixlen;
 	__u32 addr[4];
 };
@@ -113,15 +114,6 @@ struct {
 	__type(key, struct conn_key);
 	__type(value, struct conn);
 } conns SEC(".maps");
-
-// In-cluster destinations: pod and node addresses, service ranges.
-struct {
-	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-	__uint(max_entries, 262144);
-	__type(key, struct exempt_key);
-	__type(value, __u8);
-	__uint(map_flags, BPF_F_NO_PREALLOC);
-} exempt SEC(".maps");
 
 // Per-binding destinations from the bypass annotation (bypass_map.go).
 struct {
@@ -162,7 +154,6 @@ enum {
 	STAT_CLOSED,
 	STAT_QUIC_REFUSED, // sendmsg
 	STAT_IPV6_REFUSED,
-	STAT_EXEMPTED,
 	STAT_GATE_OPEN,
 	STAT_BYPASSED,
 	STAT_SKIPPED,
@@ -244,14 +235,6 @@ static __always_inline int is_gateway(const struct config *c, const __u32 addr[4
 	       addr[2] == c->gateway_ip6[2] && addr[3] == c->gateway_ip6[3];
 }
 
-static __always_inline int is_exempt(const __u32 addr[4])
-{
-	struct exempt_key ek = { .prefixlen = 128 };
-
-	__builtin_memcpy(ek.addr, addr, sizeof(ek.addr));
-	return bpf_map_lookup_elem(&exempt, &ek) != 0;
-}
-
 // is_bypassed looks up {binding, port, addr}, then {binding, 0, addr}; an
 // entry counts while its expiry is 0 or in the future.
 static __always_inline int is_bypassed(__u32 binding, const __u32 addr[4], __u16 port_net)
@@ -327,10 +310,6 @@ static __always_inline enum verdict judge(struct bpf_sock_addr *ctx, const __u32
 	}
 	if (b->gate == GATE_FAILING_OPEN) {
 		bump(STAT_GATE_OPEN);
-		return PASS;
-	}
-	if (is_exempt(addr)) {
-		bump(STAT_EXEMPTED);
 		return PASS;
 	}
 	if (is_bypassed(b->id, addr, port)) {
@@ -491,8 +470,8 @@ struct proxy_allow_key {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-	__uint(max_entries, 65536); // every node's addresses, plus the fixed and cluster ranges
-	__type(key, struct exempt_key);
+	__uint(max_entries, 65536); // the fixed ranges and sandboxPolicyGatewayProxyDeniedCIDRs
+	__type(key, struct prefix_key);
 	__type(value, __u8);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 } proxy_deny SEC(".maps");
@@ -657,7 +636,7 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 static __always_inline int proxy_permits(const __u32 addr[4], __u16 port_net)
 {
 	struct proxy_allow_key ak = { .prefixlen = 16 + 128 };
-	struct exempt_key dk = { .prefixlen = 128 };
+	struct prefix_key dk = { .prefixlen = 128 };
 
 	__builtin_memcpy(ak.data, &port_net, 2);
 	__builtin_memcpy(&ak.data[2], addr, 16);

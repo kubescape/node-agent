@@ -6,9 +6,8 @@
 // refuse). The application reconnects, and the new connection is redirected.
 //
 // Left alone, as by the connect hook: loopback and link-local destinations,
-// the gateway listener itself (where redirected connections go), `exempt`
-// destinations, live `bypass` entries of the binding, and sockets of a cgroup
-// in `skip`. Inbound connections are left alone too: the
+// the gateway listener itself (where redirected connections go), live
+// `bypass` entries of the binding, and sockets of a cgroup in `skip`. Inbound connections are left alone too: the
 // iterator runs twice, first noting the namespace's listening ports, then
 // killing, and a socket whose local port is listened on is accepted, not
 // connected.
@@ -81,11 +80,6 @@ struct bpf_iter__tcp {
 
 extern int bpf_sock_destroy(struct sock_common *sk) __ksym;
 
-struct exempt_key {
-	__u32 prefixlen;
-	__u32 addr[4];
-};
-
 struct bypass_key {
 	__u32 prefixlen;
 	__u32 binding;
@@ -108,14 +102,6 @@ struct config {
 };
 
 // Shared with the redirect object: the loader passes its maps in.
-struct {
-	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-	__uint(max_entries, 262144);
-	__type(key, struct exempt_key);
-	__type(value, __u8);
-	__uint(map_flags, BPF_F_NO_PREALLOC);
-} exempt SEC(".maps");
-
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
 	__uint(max_entries, 65536);
@@ -155,7 +141,6 @@ __u64 destroyed;
 // left_alone reports a destination the connect hook would not redirect.
 static __always_inline int left_alone(const __u32 a[4], __u16 dport_net)
 {
-	struct exempt_key ek = { .prefixlen = 128 };
 	struct bypass_key bk = { .prefixlen = BYPASS_FULL_PREFIX, .binding = binding_id };
 	struct bypass_value *bv;
 	struct config *c;
@@ -176,9 +161,6 @@ static __always_inline int left_alone(const __u32 a[4], __u16 dport_net)
 		    a[2] == c->gateway_ip6[2] && a[3] == c->gateway_ip6[3])
 			return 1;
 	}
-	__builtin_memcpy(ek.addr, a, sizeof(ek.addr));
-	if (bpf_map_lookup_elem(&exempt, &ek))
-		return 1;
 	bk.port = bpf_ntohs(dport_net);
 	__builtin_memcpy(bk.addr, a, sizeof(bk.addr));
 	bv = bpf_map_lookup_elem(&bypass, &bk);

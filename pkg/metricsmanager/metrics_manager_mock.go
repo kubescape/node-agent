@@ -30,9 +30,7 @@ type MetricsMock struct {
 	SandboxPolicyKernelStatsComplete atomic.Value
 	// AdoptedWithoutPolicy holds the last count per section.
 	AdoptedWithoutPolicy map[string]int
-	// GatewayRangeMissing holds the last value per part.
-	GatewayRangeMissing map[string]bool
-	adoptedMu           sync.Mutex
+	adoptedMu            sync.Mutex
 }
 
 func NewMetricsMock() *MetricsMock {
@@ -138,16 +136,6 @@ func (m *MetricsMock) ReportSandboxPolicySectionKernelEvents(section, result str
 }
 func (m *MetricsMock) ReportSandboxPolicyDecodeErrors(delta uint64) {
 	m.SandboxPolicyCounter.Set("decode_error", m.SandboxPolicyCounter.Get("decode_error")+delta)
-}
-
-// SetSandboxGatewayRangeMissing records the last value per part.
-func (m *MetricsMock) SetSandboxGatewayRangeMissing(part string, missing bool) {
-	m.adoptedMu.Lock()
-	defer m.adoptedMu.Unlock()
-	if m.GatewayRangeMissing == nil {
-		m.GatewayRangeMissing = map[string]bool{}
-	}
-	m.GatewayRangeMissing[part] = missing
 }
 
 // SetSandboxPolicyAdoptedWithoutPolicy records the last count per section.

@@ -310,30 +310,7 @@ func TestReconcilerPodWithoutCgroup(t *testing.T) {
 	}
 }
 
-func TestExemptSet(t *testing.T) {
-	set, bad := ExemptSet(
-		[]string{"10.244.0.0/16", "fd00:10:244::/56"},
-		[]string{"10.96.0.1/12"},
-		[]string{"192.168.1.10", "::ffff:192.168.1.10", "fe80::1"},
-		[]string{"169.254.169.254", "not-a-range", "10.96.0.0/12"},
-	)
-	want := []netip.Prefix{
-		netip.MustParsePrefix("10.96.0.0/12"),
-		netip.MustParsePrefix("10.244.0.0/16"),
-		netip.MustParsePrefix("169.254.169.254/32"),
-		netip.MustParsePrefix("192.168.1.10/32"),
-		netip.MustParsePrefix("fd00:10:244::/56"),
-		netip.MustParsePrefix("fe80::1/128"),
-	}
-	if !reflect.DeepEqual(set, want) {
-		t.Errorf("set %v\nwant %v", set, want)
-	}
-	if !reflect.DeepEqual(bad, []string{"not-a-range"}) {
-		t.Errorf("bad %v", bad)
-	}
-}
-
-func TestReadRotationAndNodeAddresses(t *testing.T) {
+func TestReadRotation(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewSimpleClientset()
 	if got, err := ReadRotation(ctx, client, "kubescape"); err != nil || got != (Rotation{}) {
@@ -346,14 +323,6 @@ func TestReadRotationAndNodeAddresses(t *testing.T) {
 	got, err := ReadRotation(ctx, client, "kubescape")
 	if err != nil || got != (Rotation{CurrentRoot: "aa11", NextRoot: "bb22", Emergency: true}) {
 		t.Errorf("got %+v %v", got, err)
-	}
-	node := &corev1.Node{Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
-		{Type: corev1.NodeInternalIP, Address: "192.168.1.10"},
-		{Type: corev1.NodeHostName, Address: "node-1"},
-		{Type: corev1.NodeExternalIP, Address: "198.51.100.7"},
-	}}}
-	if got := NodeAddresses(node); !reflect.DeepEqual(got, []string{"192.168.1.10", "198.51.100.7"}) {
-		t.Errorf("node addresses %v", got)
 	}
 }
 

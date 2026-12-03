@@ -38,12 +38,6 @@ type ManagerOptions struct {
 	// Pods returns the pods of the node that a policy with an http section
 	// selects. An error keeps the bindings as they are.
 	Pods func(context.Context) ([]Pod, error)
-	// ExemptTable holds the in-cluster destinations; its other sources (pod
-	// and node watches) write to it directly (nil: a table of its own).
-	ExemptTable *ExemptTable
-	// Exempt returns the service and configured ranges, which go into
-	// ExemptTable on every reconcile (nil: none). An error keeps them.
-	Exempt func(context.Context) ([]netip.Prefix, error)
 	// Skips returns the container cgroups whose own connections are never
 	// touched, read on every reconcile (nil: none).
 	Skips func() map[uint64]bool
@@ -99,9 +93,6 @@ type Manager struct {
 	// proxyState is the outcome of the last refreshProxy (nil: none yet).
 	proxyState atomic.Pointer[proxyState]
 
-	// rangesRead: the Exempt hook has answered once; until then nothing adopted is pruned.
-	rangesRead atomic.Bool
-
 	// skipMu orders the container events' skip writes with the reconcile's.
 	skipMu sync.Mutex
 }
@@ -144,37 +135,14 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			return nil, err
 		}
 	}
-	if opts.ExemptTable == nil {
-		opts.ExemptTable = NewExemptTable()
-	}
-	m := &Manager{opts: opts, kick: make(chan struct{}, 1), annotations: map[string]parsedBypass{}}
-	// The ranges before the attach, so adopted entries are not dropped and re-added.
-	prune := true
-	if opts.Exempt != nil {
-		set, err := opts.Exempt(ctx)
-		if err != nil {
-			m.report(fmt.Errorf("httpgateway: exempt ranges (the pinned entries stay): %w", err))
-			prune = false
-		} else {
-			m.rangesRead.Store(true)
-			m.report(opts.ExemptTable.Set(exemptRangesSource, set))
-		}
-	}
-	// The exempt map is filled before the programs go live: a map the load
-	// replaced starts empty, and every TCP connection would be redirected.
-	// A failed write is retried by Sync on a later reconcile.
-	var attachErr error
-	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6,
-		BeforeAttach: func(r *Redirect) { attachErr = opts.ExemptTable.Attach(r, prune) }})
+	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6})
 	if err != nil {
-		opts.ExemptTable.Detach()
 		if lookup != nil {
 			lookup.Close()
 		}
 		return nil, err
 	}
-	m.redirect = redirect
-	m.report(attachErr)
+	m := &Manager{opts: opts, redirect: redirect, kick: make(chan struct{}, 1), annotations: map[string]parsedBypass{}}
 	m.rec = NewReconciler(redirect)
 	m.gate = NewHealthGate(opts.Gate, redirect, NetNSKiller{Redirect: redirect}, m.rec.States, opts.Now)
 	m.gate.SetRowLock(m.rec.Rows)
@@ -271,16 +239,6 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	if m.opts.Proxy != nil {
 		errs = append(errs, m.refreshProxy(ctx))
 	}
-	if m.opts.Exempt != nil {
-		if set, err := m.opts.Exempt(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("httpgateway: exempt ranges (the last set stays): %w", err))
-		} else {
-			m.rangesRead.Store(true)
-			errs = append(errs, m.opts.ExemptTable.Set(exemptRangesSource, set))
-		}
-	}
-	// Entries an earlier process left are pruned only once the ranges have been read.
-	errs = append(errs, m.opts.ExemptTable.Sync(m.opts.Exempt == nil || m.rangesRead.Load()))
 	if m.opts.Skips != nil {
 		errs = append(errs, m.syncSkips())
 	}
@@ -315,9 +273,6 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	}
 	return errors.Join(errs...)
 }
-
-// exemptRangesSource is the ExemptTable source of the Exempt hook's ranges.
-const exemptRangesSource = "ranges"
 
 // highestBypassID returns the highest binding id in the bypass map.
 func highestBypassID(bm BypassMaps) (uint32, error) {

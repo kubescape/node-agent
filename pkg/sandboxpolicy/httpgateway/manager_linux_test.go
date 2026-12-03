@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cilium/ebpf"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
@@ -27,18 +26,15 @@ import (
 // are fields the test changes; the manager reads them on each refresh.
 type managerEnv struct {
 	*env
-	mu        sync.Mutex
-	pods      []Pod
-	podsErr   error
-	up        bool
-	exempt    []netip.Prefix
-	exemptErr error
-	table     *ExemptTable
-	skips     map[uint64]bool
-	probes    atomic.Int64
-	statuses  atomic.Int64
-	socket    string
-	m         *Manager
+	mu       sync.Mutex
+	pods     []Pod
+	podsErr  error
+	up       bool
+	skips    map[uint64]bool
+	probes   atomic.Int64
+	statuses atomic.Int64
+	socket   string
+	m        *Manager
 }
 
 func (e *managerEnv) Probe(context.Context) Health {
@@ -61,7 +57,7 @@ func (e *managerEnv) set(f func()) {
 }
 
 func newManagerEnv(t *testing.T) *managerEnv {
-	e := &managerEnv{env: newEnv(t), up: true, exempt: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12"), netip.PrefixFrom(otherHost, 32)}, skips: map[uint64]bool{}}
+	e := &managerEnv{env: newEnv(t), up: true, skips: map[uint64]bool{}}
 	// The manager owns the redirect; the env keeps none of its own.
 	e.mu.Lock()
 	e.env.mu.Lock()
@@ -91,12 +87,6 @@ func (e *managerEnv) start() {
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			return e.pods, e.podsErr
-		},
-		ExemptTable: e.table,
-		Exempt: func(context.Context) ([]netip.Prefix, error) {
-			e.mu.Lock()
-			defer e.mu.Unlock()
-			return slices.Clone(e.exempt), e.exemptErr
 		},
 		Skips: func() map[uint64]bool {
 			e.mu.Lock()
@@ -196,15 +186,8 @@ func TestManagerLifecycle(t *testing.T) {
 		t.Errorf("attribution: %d matched, %d wrong", matched, wrong)
 	}
 	e.expectReply("a pod without the node's root", e.reply(oldDir, oldID, "tcp4", ai), "direct")
-	e.expectReply("exempt address", e.reply(dir, id, "tcp4", other), "direct-other")
-	// The table's other sources (the pod and node watches) apply at once.
-	if err := e.m.opts.ExemptTable.Set("pod/ns/peer", []netip.Prefix{netip.PrefixFrom(extHost, 32)}); err != nil {
-		t.Fatal(err)
-	}
-	e.expectReply("a pod address from the watch", e.reply(dir, id, "tcp4", ai), "direct")
-	if err := e.m.opts.ExemptTable.Set("pod/ns/peer", nil); err != nil {
-		t.Fatal(err)
-	}
+	// No destination is exempt: another address goes to the gateway too.
+	e.expectReply("another address", e.reply(dir, id, "tcp4", other), "gateway")
 	// Mesh proxy containers from the Skips hook go direct; once gone, they are redirected again.
 	e.set(func() { e.skips = map[uint64]bool{id: true} })
 	e.eventually("the reconcile to write the skip", func() bool {
@@ -220,7 +203,7 @@ func TestManagerLifecycle(t *testing.T) {
 	if res := e.client(dir, id, "tcp4", ai, 3)(); res.Replies["gateway"] != 3 {
 		t.Fatalf("bound pod after the skip went: replies %v errors %v", res.Replies, res.Errors)
 	}
-	if matched, _, wrong := e.counts(); matched != 6 || wrong != 0 {
+	if matched, _, wrong := e.counts(); matched != 7 || wrong != 0 {
 		t.Errorf("attribution: %d matched, %d wrong", matched, wrong)
 	}
 	code, w := e.lookup(id)
@@ -228,9 +211,6 @@ func TestManagerLifecycle(t *testing.T) {
 		t.Errorf("lookup: %d %+v", code, w)
 	}
 	binding := w.BindingID
-	if exempt, err := e.m.redirect.Exempt(); err != nil || len(exempt) != 2 {
-		t.Errorf("exempt %v %v", exempt, err)
-	}
 	if e.statuses.Load() == 0 {
 		t.Error("OnStatus was never called")
 	}
@@ -257,20 +237,26 @@ func TestManagerLifecycle(t *testing.T) {
 	}
 
 	// Restart. While nothing runs, connections still go to the gateway. A
-	// connection made now to an address that only the next process stops
-	// exempting is direct: if the next process ran the kill again for an
+	// connection made now from a container that only the next process stops
+	// skipping is direct: if the next process ran the kill again for an
 	// adopted pod, it would be reset.
+	sideDir, sideID := e.mkcgroup("pod/side")
+	e.set(func() { e.skips = map[uint64]bool{sideID: true} })
+	e.eventually("the reconcile to write the side skip", func() bool {
+		skips, err := e.m.redirect.Skips()
+		return err == nil && skips[sideID]
+	})
 	e.stop()
 	if res := e.client(dir, id, "tcp4", ai, 2)(); res.Replies["gateway"] != 2 {
 		t.Errorf("while node-agent is down: replies %v errors %v", res.Replies, res.Errors)
 	}
-	acrossRestart := e.hold(dir, id, other, "direct-other")
-	e.set(func() { e.exempt = []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")} })
+	acrossRestart := e.hold(sideDir, podID, ai, "direct")
+	e.set(func() { e.skips = map[uint64]bool{} })
 	probesBefore := e.probes.Load()
 	e.start()
 	e.eventually("a probe right after start", func() bool { return e.probes.Load() > probesBefore })
-	e.eventually("the address no longer exempt to be redirected", func() bool {
-		res := e.client(dir, id, "tcp4", other, 1)()
+	e.eventually("the container no longer skipped to be redirected", func() bool {
+		res := e.client(sideDir, podID, "tcp4", ai, 1)()
 		return res.Replies["gateway"] == 1
 	})
 	states := e.m.States()
@@ -313,38 +299,5 @@ func TestManagerLifecycle(t *testing.T) {
 	if code, _ := e.lookup(id); code != http.StatusNotFound {
 		t.Errorf("lookup of an unbound cgroup: %d", code)
 	}
-	e.stop()
-}
-
-// TestManagerKeepsAdoptedRangesUntilRead: while the Exempt hook has never
-// answered, entries an earlier process pinned stay, through the start and
-// every later sync; once it answers, they are pruned.
-func TestManagerKeepsAdoptedRangesUntilRead(t *testing.T) {
-	e := newManagerEnv(t)
-	adopted := netip.MustParsePrefix("10.96.0.0/12")
-	pinned, err := ebpf.LoadPinnedMap(filepath.Join(e.pinDir, MapExempt), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pinned.Put(encodeExemptKey(adopted), uint8(1)); err != nil {
-		t.Fatal(err)
-	}
-	_ = pinned.Close()
-	// Every call moves the table's clock an hour, so the resync backoff never holds a sync back.
-	var hours atomic.Int64
-	e.table = NewExemptTable()
-	e.table.now = func() time.Time { return time.Unix(0, 0).Add(time.Duration(hours.Add(1)) * time.Hour) }
-	e.exempt, e.exemptErr = nil, errors.New("service ranges not read yet")
-	e.start()
-	has := func() bool {
-		got, err := e.m.redirect.Exempt()
-		return err == nil && slices.Contains(got, adopted)
-	}
-	time.Sleep(300 * time.Millisecond) // several reconciles
-	if !has() {
-		t.Fatal("an adopted range was pruned before the ranges were read")
-	}
-	e.set(func() { e.exemptErr = nil })
-	e.eventually("the adopted range to go once the ranges were read", func() bool { return !has() })
 	e.stop()
 }

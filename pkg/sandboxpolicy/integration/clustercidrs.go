@@ -9,12 +9,9 @@ import (
 	"strings"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
-	corelisters "k8s.io/client-go/listers/core/v1"
 	"sigs.k8s.io/yaml"
 )
 
@@ -40,8 +37,6 @@ import (
 //
 // TODO: Read lists Nodes on every call. Watch them with an informer instead.
 type ClusterCIDRReader struct {
-	// Nodes, when set, is read instead of listing Nodes from the API server.
-	Nodes          corelisters.NodeLister
 	pods, services []string
 	// podsOK and svcOK: a source has answered for the part at least once.
 	podsOK, svcOK bool
@@ -50,7 +45,7 @@ type ClusterCIDRReader struct {
 // Read reads the sources. err joins the read errors of the parts that kept
 // their last good value (or stayed Missing); the result is usable either way.
 func (r *ClusterCIDRReader) Read(ctx context.Context, client kubernetes.Interface) (sandboxpolicy.ClusterCIDRs, error) {
-	pods, podsErr := nodePodCIDRs(ctx, client, r.Nodes)
+	pods, podsErr := nodePodCIDRs(ctx, client)
 	services, svcErr := serviceCIDRs(ctx, client)
 	podsFallback := podsErr == nil && len(pods) == 0
 	svcFallback := svcErr == nil && len(services) == 0
@@ -86,42 +81,19 @@ func (r *ClusterCIDRReader) Read(ctx context.Context, client kubernetes.Interfac
 	return out, err
 }
 
-// Known reports which parts a source has answered for at least once.
-func (r *ClusterCIDRReader) Known() (pods, services bool) { return r.podsOK, r.svcOK }
-
-func nodePodCIDRs(ctx context.Context, client kubernetes.Interface, lister corelisters.NodeLister) ([]string, error) {
-	nodes, err := listNodes(ctx, client, lister)
+func nodePodCIDRs(ctx context.Context, client kubernetes.Interface) ([]string, error) {
+	nodes, err := client.CoreV1().Nodes().List(ctx, metav1.ListOptions{ResourceVersion: "0"})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list nodes: %w", err)
 	}
 	var out []string
-	for _, n := range nodes {
+	for _, n := range nodes.Items {
 		out = append(out, n.Spec.PodCIDRs...)
 		if len(n.Spec.PodCIDRs) == 0 && n.Spec.PodCIDR != "" {
 			out = append(out, n.Spec.PodCIDR)
 		}
 	}
 	return out, nil
-}
-
-// listNodes reads the Nodes from lister, or from the API server without one.
-func listNodes(ctx context.Context, client kubernetes.Interface, lister corelisters.NodeLister) ([]corev1.Node, error) {
-	if lister != nil {
-		nodes, err := lister.List(labels.Everything())
-		if err != nil {
-			return nil, fmt.Errorf("list nodes: %w", err)
-		}
-		out := make([]corev1.Node, 0, len(nodes))
-		for _, n := range nodes {
-			out = append(out, *n)
-		}
-		return out, nil
-	}
-	list, err := client.CoreV1().Nodes().List(ctx, metav1.ListOptions{ResourceVersion: "0"})
-	if err != nil {
-		return nil, fmt.Errorf("list nodes: %w", err)
-	}
-	return list.Items, nil
 }
 
 // serviceCIDRs lists ServiceCIDR objects. A cluster without the API (before

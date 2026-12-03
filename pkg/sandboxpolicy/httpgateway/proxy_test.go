@@ -77,15 +77,31 @@ func TestParseProxyAllow(t *testing.T) {
 	}
 }
 
+// TestProxyDenySet: the default deny set is the loopback, link-local and
+// metadata ranges plus the configured ones; pod, service and node addresses
+// are not in it, because the gateway forwards redirected in-cluster traffic.
 func TestProxyDenySet(t *testing.T) {
-	set, bad := ProxyDenySet([]string{"10.244.0.0/16"}, []string{"10.96.0.0/12", "nope"}, []string{"192.168.1.10", "2001:db8::10"}, []string{"10.0.0.0/16"})
+	set, bad := ProxyDenySet([]string{"10.0.0.0/16", "nope", "::ffff:10.1.0.0/112", "10.0.0.0/16"})
 	if !slices.Equal(bad, []string{"nope"}) {
 		t.Errorf("bad %v", bad)
 	}
-	for _, want := range []string{"127.0.0.0/8", "0.0.0.0/8", "169.254.0.0/16", "::1/128", "::/128", "fe80::/10", "fd00:ec2::/32", "fd20:ce::254/128", "100.100.100.200/32", "168.63.129.16/32", "192.0.0.192/32", "10.244.0.0/16", "10.96.0.0/12", "192.168.1.10/32", "2001:db8::10/128", "10.0.0.0/16"} {
+	for _, want := range []string{"127.0.0.0/8", "0.0.0.0/8", "169.254.0.0/16", "::1/128", "::/128", "fe80::/10", "fd00:ec2::/32", "fd20:ce::254/128", "100.100.100.200/32", "168.63.129.16/32", "192.0.0.192/32", "10.0.0.0/16", "10.1.0.0/16"} {
 		if !slices.Contains(set, netip.MustParsePrefix(want)) {
 			t.Errorf("%s is not in the deny set %v", want, set)
 		}
+	}
+	if len(set) != len(FixedProxyDeny)+2 {
+		t.Errorf("deny set %v: want the %d fixed ranges and the 2 configured ones, no duplicates", set, len(FixedProxyDeny))
+	}
+	defaults, _ := ProxyDenySet(nil)
+	for _, reachable := range []string{"10.244.1.5", "10.96.0.1", "192.168.1.10", "fd00:10:244::5"} {
+		a := netip.MustParseAddr(reachable)
+		if slices.ContainsFunc(defaults, func(p netip.Prefix) bool { return p.Contains(a) }) {
+			t.Errorf("the default deny set covers the in-cluster address %s", a)
+		}
+	}
+	if !slices.ContainsFunc(defaults, func(p netip.Prefix) bool { return p.Contains(netip.MustParseAddr("169.254.169.254")) }) {
+		t.Error("the default deny set does not cover the metadata address")
 	}
 }
 

@@ -200,8 +200,8 @@ type Service struct {
 	adoptedWithoutPolicy map[string]int
 	// gateway is the gateway redirect (nil: off, or it did not start yet).
 	gateway atomic.Pointer[httpgateway.Manager]
-	// gatewayPodCache is the gateway's cluster-wide pod cache, for the mesh marks (nil: not started).
-	gatewayPodCache atomic.Pointer[gatewayExempt]
+	// gatewayMeshPods is the watch of the node's pods, for the mesh marks (nil: not started).
+	gatewayMeshPods atomic.Pointer[meshPods]
 	// gatewayWG tracks the gateway startup retries.
 	gatewayWG sync.WaitGroup
 	// gatewayInputsVal reads the nameservers and the API server's addresses for bypass entries.

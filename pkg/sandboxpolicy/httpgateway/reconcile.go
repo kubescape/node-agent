@@ -6,7 +6,6 @@ package httpgateway
 import (
 	"errors"
 	"fmt"
-	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -332,45 +331,4 @@ func workloadOf(pod Pod, container string, binding uint32, policies []PolicyRef)
 	w := Workload{Namespace: pod.Namespace, Pod: pod.Name, Container: container, BindingID: binding, Policies: slices.Clone(policies)}
 	w.Controller.Kind, w.Controller.Name = pod.ControllerKind, pod.ControllerName
 	return w
-}
-
-// ExemptSet returns the destinations that always keep their own route: the
-// cluster's pod and service ranges, the node's own addresses, and extra ranges
-// from configuration. Entries that do not parse are returned in bad.
-func ExemptSet(podCIDRs, serviceCIDRs, nodeAddresses, extra []string) (set []netip.Prefix, bad []string) {
-	seen := map[netip.Prefix]bool{}
-	add := func(p netip.Prefix) {
-		p = p.Masked()
-		if !seen[p] {
-			seen[p] = true
-			set = append(set, p)
-		}
-	}
-	for _, list := range [][]string{podCIDRs, serviceCIDRs, extra} {
-		for _, s := range list {
-			if p, err := netip.ParsePrefix(s); err == nil {
-				add(p)
-			} else if a, err := netip.ParseAddr(s); err == nil {
-				add(netip.PrefixFrom(a, a.BitLen()))
-			} else {
-				bad = append(bad, s)
-			}
-		}
-	}
-	for _, s := range nodeAddresses {
-		a, err := netip.ParseAddr(s)
-		if err != nil {
-			bad = append(bad, s)
-			continue
-		}
-		a = a.Unmap()
-		add(netip.PrefixFrom(a, a.BitLen()))
-	}
-	slices.SortFunc(set, func(a, b netip.Prefix) int {
-		if c := a.Addr().Compare(b.Addr()); c != 0 {
-			return c
-		}
-		return a.Bits() - b.Bits()
-	})
-	return set, bad
 }

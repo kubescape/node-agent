@@ -115,6 +115,4 @@ type MetricsManager interface {
 	// longer exists, per section: a node-level signal (no policy status
 	// carries them).
 	SetSandboxPolicyAdoptedWithoutPolicy(section string, bindings int)
-	// SetSandboxGatewayRangeMissing is 1 while a cluster range (pods, services) of the gateway pod limit is unknown.
-	SetSandboxGatewayRangeMissing(part string, missing bool)
 }
