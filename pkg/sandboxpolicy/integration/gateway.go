@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/host"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
@@ -36,6 +38,8 @@ type GatewayOptions struct {
 	// ExemptCIDRs are added to the destinations that are never redirected.
 	ExemptCIDRs []string
 	Gate        httpgateway.GateConfig
+	// DNSAnswers is where the gateway's DNS tracer delivers answers for bypass names (nil: names never resolve).
+	DNSAnswers *dnscache.Hook
 }
 
 // gatewayPinDir is the directory of the redirect's pins under the pin root.
@@ -47,6 +51,8 @@ type gatewayContainer struct {
 	Name     string
 	CgroupID uint64
 	PID      uint32
+	// NetNS is the inode of the container's network namespace.
+	NetNS uint64
 }
 
 // gatewayPods builds the gateway's view of the node: every pod that a policy
@@ -54,8 +60,8 @@ type gatewayContainer struct {
 // prepared annotation and the cgroups of its running containers. A policy
 // selects a pod when it selects one of the pod's declared containers.
 // podCgroup returns the id of a pod's cgroup, or 0. procRoot is the host's
-// /proc as node-agent sees it.
-func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]string, policies []sandboxpolicy.HTTPPolicy, containers []gatewayContainer, podCgroup func(*corev1.Pod) uint64, procRoot string) []httpgateway.Pod {
+// /proc as node-agent sees it. dns are the nameservers pods may be configured with.
+func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]string, policies []sandboxpolicy.HTTPPolicy, containers []gatewayContainer, podCgroup func(*corev1.Pod) uint64, procRoot string, dns gatewayDNS) []httpgateway.Pod {
 	byPod := map[types.UID][]gatewayContainer{}
 	for _, c := range containers {
 		if c.PodUID != "" && c.Name != "" {
@@ -93,7 +99,8 @@ func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]strin
 		g := httpgateway.Pod{
 			UID: string(pod.UID), Namespace: pod.Namespace, Name: pod.Name, ControllerKind: kind, ControllerName: name,
 			Prepared: pod.Annotations[httpgateway.PreparedAnnotation], Policies: selected, HostNetwork: pod.Spec.HostNetwork,
-			Containers: map[string]uint64{},
+			Containers: map[string]uint64{}, Bypass: pod.Annotations[httpgateway.BypassAnnotation],
+			DNSServers: podDNSServers(pod, dns), ForgeDNS: podForgeDNS(pod),
 		}
 		if podCgroup != nil {
 			g.PodCgroup = podCgroup(pod)
@@ -106,6 +113,9 @@ func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]strin
 			}
 			if g.NetNS == "" && c.PID != 0 && !pod.Spec.HostNetwork {
 				g.NetNS = filepath.Join(procRoot, strconv.FormatUint(uint64(c.PID), 10), "ns", "net")
+			}
+			if g.NetNSID == 0 && !pod.Spec.HostNetwork {
+				g.NetNSID = c.NetNS
 			}
 		}
 		out = append(out, g)
@@ -248,8 +258,10 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		Rotation: func(ctx context.Context) (httpgateway.Rotation, error) {
 			return httpgateway.ReadRotation(ctx, s.options.Kubernetes, trust)
 		},
-		Report:   func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
-		OnStatus: s.queueRefresh,
+		KubernetesAPI: s.gatewayInputs().KubernetesAPI,
+		DNSAnswers:    o.DNSAnswers,
+		Report:        func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
+		OnStatus:      s.queueRefresh,
 	})
 	if err != nil {
 		return err
@@ -287,7 +299,7 @@ func (s *Service) gatewayPods(ctx context.Context) ([]httpgateway.Pod, error) {
 	var containers []gatewayContainer
 	s.options.Containers.ContainerRange(func(c *containercollection.Container) {
 		if c != nil {
-			containers = append(containers, gatewayContainer{PodUID: types.UID(c.K8s.PodUID), Name: c.K8s.ContainerName, CgroupID: c.CgroupID, PID: c.ContainerPid()})
+			containers = append(containers, gatewayContainer{PodUID: types.UID(c.K8s.PodUID), Name: c.K8s.ContainerName, CgroupID: c.CgroupID, PID: c.ContainerPid(), NetNS: c.Netns})
 		}
 	})
 	layout, known, _, _, _ := s.podCgroupLayout()
@@ -305,7 +317,21 @@ func (s *Service) gatewayPods(ctx context.Context) ([]httpgateway.Pod, error) {
 		}
 		return id
 	}
-	return gatewayPods(pods, labels, policies, containers, podCgroup, host.HostProcFs), nil
+	// The nameservers matter only to bypass names: no annotation, no reads.
+	var dns gatewayDNS
+	if slices.ContainsFunc(pods, func(p *corev1.Pod) bool { return p.Annotations[httpgateway.BypassAnnotation] != "" }) {
+		dns = s.gatewayInputs().DNS(ctx)
+	}
+	return gatewayPods(pods, labels, policies, containers, podCgroup, host.HostProcFs, dns), nil
+}
+
+// gatewayInputs returns the reader of the nameservers and the API server's addresses, made on first use.
+func (s *Service) gatewayInputs() *gatewayInputs {
+	s.gatewayInputsOnce.Do(func() {
+		s.gatewayInputsVal = &gatewayInputs{client: s.options.Kubernetes, procRoot: host.HostProcFs, hostRoot: host.HostRoot,
+			interval: 30 * time.Second, report: s.report}
+	})
+	return s.gatewayInputsVal
 }
 
 // httpStatus is the controller's HTTPStatus hook.

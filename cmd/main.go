@@ -66,6 +66,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/rulemanager/rulecreator"
 	"github.com/kubescape/node-agent/pkg/rulemanager/ruleswatcher"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	sandboxdns "github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 	sandboxintegration "github.com/kubescape/node-agent/pkg/sandboxpolicy/integration"
@@ -518,9 +519,12 @@ func main() {
 		}
 	}
 
+	// The gateway's DNS tracer hands answers to the bypass name feed through this hook, once the feed starts.
+	dnsAnswers := &sandboxdns.Hook{}
 	thirdPartyTracers := containerwatcher.ThirdPartyTracers{
 		ThirdPartyTracersInitializers: mapset.NewSet[containerwatcher.CustomTracerInitializer](),
 		ThirdPartyEventReceivers:      maps.NewSafeMap[utils.EventType, mapset.Set[containerwatcher.GenericEventReceiver]](),
+		DNSAnswers:                    dnsAnswers,
 	}
 
 	// Create the container handler
@@ -603,7 +607,7 @@ func main() {
 				RuntimeHelperExemption: cfg.SandboxPolicyHelperExemption, PodName: cfg.PodName,
 				ContainerdSocket: cfg.SandboxPolicyContainerdSocket, ControlRoot: cfg.SandboxPolicyControlRoot, MaxOwners: cfg.SandboxPolicyMaxOwners,
 				Engine:  cfg.SandboxPolicyEngine,
-				Gateway: sandboxGatewayOptions(cfg.SandboxPolicyGateway),
+				Gateway: sandboxGatewayOptions(cfg.SandboxPolicyGateway, dnsAnswers),
 				FileWriteActivity: sandboxpolicy.FileWriteActivityLimits{
 					MaxPathsPerContainer: cfg.SandboxPolicyFileWriteActivity.MaxPathsPerContainerHour,
 					MaxFilesPerDirectory: cfg.SandboxPolicyFileWriteActivity.MaxFilesPerDirectory,
@@ -800,11 +804,11 @@ func newPprofServer(addr string) *http.Server {
 
 // sandboxGatewayOptions turns the validated gateway keys into the service's
 // options.
-func sandboxGatewayOptions(g config.SandboxPolicyGatewayConfig) sandboxintegration.GatewayOptions {
+func sandboxGatewayOptions(g config.SandboxPolicyGatewayConfig, answers *sandboxdns.Hook) sandboxintegration.GatewayOptions {
 	out := sandboxintegration.GatewayOptions{
 		Enabled: g.Enabled, ListenPort: g.ListenPort, HealthPort: g.HealthPort, LookupSocket: g.LookupSocket, TrustNamespace: g.TrustNamespace,
-		ExemptCIDRs: g.ExemptCIDRs,
-		Gate:        httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
+		ExemptCIDRs: g.ExemptCIDRs, DNSAnswers: answers,
+		Gate: httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
 	}
 	for _, a := range g.StaticAIAddresses {
 		if addr, err := netip.ParseAddr(a); err == nil { // validated at load

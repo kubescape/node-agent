@@ -202,6 +202,9 @@ type Service struct {
 	gateway atomic.Pointer[httpgateway.Manager]
 	// gatewayWG tracks the gateway startup retries.
 	gatewayWG sync.WaitGroup
+	// gatewayInputsVal reads the nameservers and the API server's addresses for bypass entries.
+	gatewayInputsOnce sync.Once
+	gatewayInputsVal  *gatewayInputs
 	// settleHeld is the last logged hold of restart survival by the live
 	// containers of a partial snapshot (service loop goroutine only).
 	settleHeld settleHold
