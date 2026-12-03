@@ -193,9 +193,9 @@ func seq(config, epoch uint64) sandboxpolicy.Seq {
 }
 
 var (
-	strictPlan  = privPlan("", privPolicy("strict", api.ActionDeny, denyMount))
-	strictPlan2 = privPlan("", privPolicy("strict2", api.ActionDeny))
-	privAuditPlan   = privPlan("", auditPolicy("audit"))
+	strictPlan    = privPlan("", privPolicy("strict", api.ActionDeny, denyMount))
+	strictPlan2   = privPlan("", privPolicy("strict2", api.ActionDeny))
+	privAuditPlan = privPlan("", auditPolicy("audit"))
 )
 
 func auditPolicy(uid string) sandboxpolicy.CompiledPolicy {
