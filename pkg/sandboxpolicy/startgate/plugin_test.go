@@ -184,6 +184,14 @@ func withShape(c sandboxpolicy.PodClassification, shape sandboxpolicy.PodShape) 
 	return c
 }
 
+// noSections is a Selected classification with no section a pod mark holds:
+// for example an enforce policy whose only section is http, which classifies
+// as not Strict (batch 7 F2).
+func noSections(c sandboxpolicy.PodClassification) sandboxpolicy.PodClassification {
+	c.Sections = nil
+	return c
+}
+
 func withExec(c sandboxpolicy.PodClassification) sandboxpolicy.PodClassification {
 	c.Exec = true
 	return c
@@ -283,6 +291,8 @@ func TestS5RunPodSandboxDecisions(t *testing.T) {
 		{name: "strict different sets (D1)", class: withShape(sel(true), sandboxpolicy.ShapeDifferentSets), wantErr: "(D1)", wantCalls: []string{"JoinUnselected sb7"}, state: StateFaulted},
 		{name: "strict exec (D2)", class: withExec(sel(true)), wantErr: "(D2)", wantCalls: []string{"JoinUnselected sb7"}, state: StateFaulted},
 		{name: "audit sources: not start-gated", class: withShape(sel(false), sandboxpolicy.ShapeSources), wantCalls: []string{"JoinUnselected sb7"}, state: StateNotStartGated},
+		{name: "no section, not Strict (http only): not start-gated", class: noSections(sel(false)), wantCalls: []string{"JoinUnselected sb7"}, state: StateNotStartGated},
+		{name: "strict no section (D1)", class: noSections(sel(true)), wantErr: "(D1)", wantCalls: []string{"JoinUnselected sb7"}, state: StateFaulted},
 		{name: "audit exec: marked", class: withExec(sel(false)), marks: [][]sandboxpolicy.PodSectionResult{ok()}, wantCalls: []string{"JoinAndMark sb7"}},
 	}
 	for _, tc := range tests {
@@ -349,6 +359,8 @@ func TestS5CreateContainerDecisions(t *testing.T) {
 		{name: "strict exec (D2)", class: withExec(sel(true)), wantErr: "(D2)", state: StateFaulted},
 		{name: "strict sources (D1)", class: withShape(sel(true), sandboxpolicy.ShapeSources), wantErr: "(D1)", state: StateFaulted},
 		{name: "audit sources: not start-gated", class: withShape(sel(false), sandboxpolicy.ShapeSources), state: StateNotStartGated},
+		{name: "no section, not Strict (http only): not start-gated", class: noSections(sel(false)), state: StateNotStartGated},
+		{name: "strict no section (D1)", class: noSections(sel(true)), wantErr: "(D1)", state: StateFaulted},
 		{name: "unknown", class: unknownCls, wantErr: "cannot be classified"},
 		{name: "unselected", class: unselected},
 	}
