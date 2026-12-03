@@ -197,6 +197,19 @@ type VerdictExporter struct {
 
 var _ VerdictReceiver = (*VerdictExporter)(nil)
 
+// MappingVerdictSplit sends the verdicts of the executable-mapping gate
+// (MappingHook set) to Mapping and every other exec verdict to Exec. With an
+// exporter each, a mapping burst fills only its own queue and never drops an
+// exec verdict.
+type MappingVerdictSplit struct{ Exec, Mapping VerdictReceiver }
+
+func (s MappingVerdictSplit) ReportVerdict(ctx context.Context, verdict Verdict) error {
+	if verdict.MappingHook != "" {
+		return s.Mapping.ReportVerdict(ctx, verdict)
+	}
+	return s.Exec.ReportVerdict(ctx, verdict)
+}
+
 func NewVerdictExporter(options ExporterOptions) (*VerdictExporter, error) {
 	if options.Capacity <= 0 || options.Capacity > MaxVerdictQueueCapacity {
 		return nil, fmt.Errorf("verdict queue capacity must be between 1 and %d", MaxVerdictQueueCapacity)

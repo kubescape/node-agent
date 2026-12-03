@@ -27,6 +27,10 @@ type fakeSharedSession struct {
 	// stale: PublishCompiled refusals as stale (another commit moved the route).
 	stale      int
 	publishErr error
+	// inputs records every policy Compile saw; publishErrFor, when set,
+	// refuses a publication of the last compiled input before any commit.
+	inputs        []fullruntime.SharedBindingPolicy
+	publishErrFor func(fullruntime.SharedBindingPolicy) error
 	// compileErr fails Compile (IG answers ErrSharedBindingWithdrawn there).
 	compileErr error
 	onPublish  func(fullruntime.SharedCompiled)
@@ -42,6 +46,7 @@ type fakeSharedSession struct {
 
 func (s *fakeSharedSession) Compile(p fullruntime.SharedBindingPolicy) (fullruntime.SharedCompiled, error) {
 	s.compiles++
+	s.inputs = append(s.inputs, p)
 	if s.compileErr != nil {
 		return fullruntime.SharedCompiled{}, s.compileErr
 	}
@@ -75,6 +80,11 @@ func (s *fakeSharedSession) PublishCompiled(_ context.Context, c fullruntime.Sha
 	}
 	if s.publishErr != nil {
 		return fullruntime.SharedRouteState{}, s.publishErr
+	}
+	if s.publishErrFor != nil && len(s.inputs) > 0 {
+		if err := s.publishErrFor(s.inputs[len(s.inputs)-1]); err != nil {
+			return fullruntime.SharedRouteState{}, err
+		}
 	}
 	if s.onPublish != nil {
 		s.onPublish(c) // kernel commit precedes the Go receipt

@@ -79,6 +79,9 @@ type installed struct {
 	// ioUringHeld: an Audit binding whose tasks held io_uring rings opened
 	// before it (ReplaceResult.IoUringHeld).
 	ioUringHeld bool
+	// execMappingsNotEnforceable: the exec section runs without the
+	// executable-mapping gate (ReplaceResult.ExecMappingsNotEnforceable).
+	execMappingsNotEnforceable bool
 	// fenceWithdrawPending (a tombstone): the native withdrawal committed
 	// for an explicit removal but ExecFence.Withdrawn failed; the retry must
 	// complete it before the tombstone is cleared.
@@ -1603,7 +1606,7 @@ func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, ce
 		if result.ActiveRevision != plan.Revision {
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
-		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld}
+		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable}
 		if err != nil && !result.ProtectionUnconfirmed {
 			return &cleanupError{err}
 		}
@@ -1724,6 +1727,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 		if hasOld {
 			// Its exec part is gone until the replace that follows commits.
 			old.protectionUnconfirmed = true
+			old.execMappingsNotEnforceable = false // no exec route: no gate to report
 			c.active[bindingKey(binding)] = old
 		}
 		return errors.Join(err, c.fenceWithdrawn(ctx, binding, result))

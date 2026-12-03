@@ -95,6 +95,24 @@ func (s *Service) exportTelemetry(ctx context.Context, now time.Time) {
 			m.ReportSandboxPolicySectionExporterEvents(c.result, delta)
 		}
 	}
+	// The executable-mapping verdicts: their own queue and loss counters,
+	// counted in the exec exporter's metric as before.
+	mapping := s.mappingExporter.Stats()
+	for _, c := range []struct {
+		result string
+		value  uint64
+		loss   bool
+	}{
+		{"enqueued", mapping.Enqueued, false},
+		{"delivered", mapping.Delivered, false},
+		{"dropped", mapping.Dropped, true},
+		{"receiver_error", mapping.ReceiverErrors, true},
+		{"enrichment_error", mapping.EnrichmentErrors, true},
+	} {
+		if delta := t.advance("mapping_exporter/"+c.result, c.value, c.loss); delta != 0 {
+			m.ReportSandboxPolicyExporterEvents(c.result, delta)
+		}
+	}
 	for name, v := range s.SectionVerdictStats() {
 		live, retired := v.Live, v.Retired
 		for _, c := range []struct {
@@ -149,9 +167,11 @@ func (s *Service) exportTelemetry(ctx context.Context, now time.Time) {
 	if len(t.lost) == 0 || !t.reported.IsZero() && now.Sub(t.reported) < lossReportInterval {
 		return
 	}
-	s.report(fmt.Errorf("sandbox verdict telemetry loss (enforcement unchanged): exporter dropped=%d receiverErrors=%d enrichmentErrors=%d, decodeErrors=%d, kernel lost=%d observationErrors=%d, section exporter dropped=%d receiverErrors=%d enrichmentErrors=%d, section kernel dropped=%d rateLimited=%d since the last report",
+	s.report(fmt.Errorf("sandbox verdict telemetry loss (enforcement unchanged): exporter dropped=%d receiverErrors=%d enrichmentErrors=%d, decodeErrors=%d, kernel lost=%d observationErrors=%d, section exporter dropped=%d receiverErrors=%d enrichmentErrors=%d, mapping exporter dropped=%d receiverErrors=%d enrichmentErrors=%d, section kernel dropped=%d rateLimited=%d since the last report",
 		t.lost["exporter/dropped"], t.lost["exporter/receiver_error"], t.lost["exporter/enrichment_error"], t.lost["decode_error"], t.lost["kernel/lost"], t.lost["kernel/observation_error"],
-		t.lost["section_exporter/dropped"], t.lost["section_exporter/receiver_error"], t.lost["section_exporter/enrichment_error"], t.lost["section_kernel/dropped"], t.lost["section_kernel/rate_limited"]))
+		t.lost["section_exporter/dropped"], t.lost["section_exporter/receiver_error"], t.lost["section_exporter/enrichment_error"],
+		t.lost["mapping_exporter/dropped"], t.lost["mapping_exporter/receiver_error"], t.lost["mapping_exporter/enrichment_error"],
+		t.lost["section_kernel/dropped"], t.lost["section_kernel/rate_limited"]))
 	clear(t.lost)
 	t.reported = now
 }

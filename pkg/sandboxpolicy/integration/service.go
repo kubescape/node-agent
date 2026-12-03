@@ -160,6 +160,9 @@ type Service struct {
 	// sectionExporter queues the privilege, network and file verdicts apart
 	// from exec's, so section denies never fill exec's queue.
 	sectionExporter *sandboxpolicy.SectionExporter
+	// mappingExporter queues the executable-mapping verdicts apart from the
+	// other exec verdicts, so a mapping burst never fills exec's queue.
+	mappingExporter *sandboxpolicy.VerdictExporter
 	// fileWrites counts the write opens of containers selected by a policy
 	// with the file-write activity annotation.
 	fileWrites *sandboxpolicy.FileWriteActivity
@@ -276,6 +279,11 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		_ = r.Close()
 		return nil, err
 	}
+	s.mappingExporter, err = sandboxpolicy.NewVerdictExporter(sandboxpolicy.ExporterOptions{Capacity: 1024, Receivers: options.Receivers, Enricher: options.Enricher, ResolveBinding: s.resolveBinding})
+	if err != nil {
+		_ = r.Close()
+		return nil, err
+	}
 	source, err := igbackend.NewContainerdFullSource(options.ContainerdSocket, host.HostRoot, host.HostProcFs, filepath.Join(host.HostRoot, "sys/fs/cgroup"), igbackend.ImageIndexLimits{})
 	if err != nil {
 		_ = r.Close()
@@ -317,7 +325,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
 	s.health, _ = engine.(sharedHealth)
-	full, err := igbackend.NewFull(engine, source, s.exporter, s.report)
+	full, err := igbackend.NewFull(engine, source, sandboxpolicy.MappingVerdictSplit{Exec: s.exporter, Mapping: s.mappingExporter}, s.report)
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
@@ -851,16 +859,23 @@ func (s *Service) Start(ctx context.Context) error {
 			s.report(fmt.Errorf("sandbox section verdict exporter: %w", err))
 		}
 	}()
+	go func() {
+		if err := s.mappingExporter.Run(exporterCtx); err != nil && !errors.Is(err, context.Canceled) {
+			s.report(fmt.Errorf("sandbox mapping verdict exporter: %w", err))
+		}
+	}()
 	// It delivers each closed hour, and the open hours when the exporters stop.
 	if s.fileWrites != nil {
 		go s.fileWrites.Run(exporterCtx)
 	}
-	// Close's Stop must find the exporter started, or it drops the queue
-	// instead of draining it.
-	select {
-	case <-s.exporter.Started():
-	case <-ctx.Done():
-		return ctx.Err()
+	// Close's Stop must find the exporters started, or they drop their
+	// queues instead of draining them.
+	for _, started := range []<-chan struct{}{s.exporter.Started(), s.mappingExporter.Started(), s.sectionExporter.Started()} {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	if s.pods != nil {
 		s.pods.Start(runCtx.Done())
@@ -1555,11 +1570,12 @@ func (s *Service) joinFenceRetirement(ctx context.Context, done chan struct{}) {
 // verified, else AgentStoppingUnconfirmed (also when there is no fence
 // manager with the fence active). A dormant fence, and an active one running
 // without an adopted fence, write AgentStopping with the withdrawn message. No status is written after.
-// Only after withdrawal does it stop the verdict exporter, which delivers the
-// verdicts still queued (including those reported during withdrawal) for at
-// most VerdictDrainTimeout within ctx; what is still queued then is counted as
-// dropped. If Close returns early (ctx ends while waiting for the loop, or
-// backend.Close fails), the exporter keeps delivering until a later Close.
+// Only after withdrawal does it stop the exec, mapping and section verdict
+// exporters, which deliver the verdicts still queued (including those
+// reported during withdrawal) for at most VerdictDrainTimeout within ctx, all
+// three at once; what is still queued then is counted as dropped. If Close
+// returns early (ctx ends while waiting for the loop, or backend.Close
+// fails), the exporters keep delivering until a later Close.
 // A failed backend.Close also keeps the runtime and the exec fence's
 // descriptors open on purpose: the backend may still hold links, so the
 // fence maps stay held by this process until a later Close or its exit
@@ -1670,11 +1686,33 @@ func (s *Service) Close(ctx context.Context) error {
 	if !s.exporterDone {
 		// Bounded separately so a stuck receiver cannot spend Close's whole
 		// budget before the runtime is released.
+		// The exec, mapping and section exporters drain at the same time,
+		// within one budget.
 		drainCtx, cancelDrain := context.WithTimeout(ctx, sandboxpolicy.VerdictDrainTimeout)
-		if err := s.exporter.Stop(drainCtx); err != nil {
-			s.report(fmt.Errorf("sandbox verdict exporter drain (continuing shutdown): %w", err))
+		drains := []struct {
+			name string
+			stop func(context.Context) error
+			err  error
+		}{
+			{name: "sandbox verdict exporter", stop: s.exporter.Stop},
+			{name: "sandbox mapping verdict exporter", stop: s.mappingExporter.Stop},
+			{name: "sandbox section verdict exporter", stop: s.sectionExporter.Stop},
 		}
+		var wg sync.WaitGroup
+		for i := range drains {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				drains[i].err = drains[i].stop(drainCtx)
+			}()
+		}
+		wg.Wait()
 		cancelDrain()
+		for _, d := range drains {
+			if d.err != nil {
+				s.report(fmt.Errorf("%s drain (continuing shutdown): %w", d.name, d.err))
+			}
+		}
 		s.mu.Lock()
 		stopExporter := s.stopExporter
 		s.mu.Unlock()

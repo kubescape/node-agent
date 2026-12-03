@@ -279,7 +279,10 @@ func (e *SharedEngine) startNode(ctx context.Context, manager *instancemanager.M
 	real := &realSharedNode{}
 	events := simple.New("sandbox-exec-shared-verdict", simple.WithPriority(100), simple.OnInit(func(gc operators.GadgetContext) error {
 		real.setContext(gc)
-		return subscribeFullVerdicts(gc.GetDataSources()[fullruntime.SharedVerdictDataSource], e.route, e.onError)
+		if err := subscribeFullVerdicts(gc.GetDataSources()[fullruntime.SharedVerdictDataSource], e.route, e.onError); err != nil {
+			return err
+		}
+		return subscribeExecMapVerdicts(gc.GetDataSources()[fullruntime.SharedExecMapDataSource], e.route, e.onError)
 	}))
 	run := func(ctx context.Context, opt gadgetcontext.Option) (func(context.Context) error, <-chan error, error) {
 		desired := &gadgetapi.GadgetInstance{Id: sharedGadgetID, GadgetConfig: &gadgetapi.GadgetRunRequest{Version: gadgetapi.VersionGadgetRunProtocol, ImageName: config.Image}}
@@ -526,6 +529,22 @@ func sharedPublishInput(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, 
 	return fullruntime.SharedBindingPolicy{Source: source, Container: binding.ContainerName}, header, nil
 }
 
+// imageOnlyExec reports whether an exec section asks for image provenance:
+// its default is deny and every allow rule's target has fromImage: true.
+// A deny-all section (no allow rule) counts too. Only such a section gets the
+// executable-mapping gate; every other one is published without it.
+func imageOnlyExec(p *fullpolicy.Policy) bool {
+	if p == nil || p.Default != fullpolicy.Deny {
+		return false
+	}
+	for _, r := range p.Rules {
+		if r.Action == fullpolicy.Allow && (r.Target.FromImage == nil || !*r.Target.FromImage) {
+			return false
+		}
+	}
+	return true
+}
+
 // sharedAdmitArgv refuses an argv predicate (Target.Argv Contains or Prefix)
 // in any rule or exception while the shared product evaluator cannot produce
 // the argv fact. It returns IG's own error, so the refusal and the Ready
@@ -653,6 +672,9 @@ type sharedInstance struct {
 	session sharedSession
 	binding sandboxpolicy.Binding
 	emit    func(RawFullVerdict)
+	// mappingsNotEnforceable: the committed publication has no
+	// executable-mapping gate (no image index). Under genMu.
+	mappingsNotEnforceable bool
 
 	mu sync.Mutex // lifecycle (also serialized by the backend)
 	// plan/program are the first activation's inputs (FullStartConfig).
@@ -744,6 +766,14 @@ func (i *sharedInstance) deliver(raw RawFullVerdict) {
 	if i.emit != nil {
 		i.emit(raw)
 	}
+}
+
+// ExecMappingsNotEnforceable reports that the committed publication runs
+// without the executable-mapping gate (the binding has no image index).
+func (i *sharedInstance) ExecMappingsNotEnforceable() bool {
+	i.genMu.Lock()
+	defer i.genMu.Unlock()
+	return i.mappingsNotEnforceable
 }
 
 // stage installs route->backend generation provenance before the kernel
@@ -896,6 +926,14 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	if err != nil {
 		return fullruntime.PublicationResult{}, err
 	}
+	// The executable-mapping gate is on only for an image-only exec section
+	// (imageOnlyExec), in the same publish as the policy. Without an image
+	// index IG refuses it before any command runs: the policy is published
+	// again without the gate, and the status says the mappings are not
+	// enforceable.
+	wantGate := imageOnlyExec(input.Source)
+	input.ExecMap = fullruntime.SharedExecMap{Judge: wantGate}
+	retriedGate := false
 	for attempt := 0; attempt < SharedPublishAttempts; attempt++ {
 		compiled, err := i.session.Compile(input)
 		if err != nil {
@@ -925,6 +963,31 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			i.endLocked(compiled.Generation, err, plan)
 			return fullruntime.PublicationResult{}, terminalBindingError(err)
 		}
+		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
+		if input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable) && !errors.As(err, &outcomeUnknown) {
+			// Refused before any command, or a kernel refusal that BPF
+			// undid: nothing was committed. An older unknown outcome is
+			// replaced by this publication, so its staging goes too.
+			i.unstage(compiled.Generation)
+			if i.pending != 0 && i.pendingRoute != compiled.Generation {
+				i.unstage(i.pendingRoute)
+			}
+			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
+			if errors.Is(err, fullruntime.ErrSharedRetryableRefusal) && !retriedGate {
+				// A transient kernel refusal: try the gate once more.
+				retriedGate = true
+				attempt--
+				continue
+			}
+			// No sealed image set: publish without the gate. IG keeps a
+			// binding's image set for the container's life (a revision does
+			// not build it again), so the gate returns only with a new
+			// binding (a container start). A policy that itself needs the
+			// index is refused again.
+			input.ExecMap = fullruntime.SharedExecMap{}
+			attempt-- // once (Judge is now off): not a stale race
+			continue
+		}
 		if err != nil {
 			// The outcome may be unknown (the kernel may have committed):
 			// keep the staging pending until Resume or AbortPending.
@@ -953,6 +1016,7 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		}
 		i.genMu.Lock()
 		i.fault = mismatch
+		i.mappingsNotEnforceable = wantGate && !input.ExecMap.Judge
 		i.genMu.Unlock()
 		i.generation = header.Generation
 		// IG epochs are route generations; the backend compiles its

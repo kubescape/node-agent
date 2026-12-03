@@ -109,6 +109,10 @@ var sectionParts = []struct {
 type sectionPlans struct {
 	revision string
 	exec     Plan
+	// execMappingsNotEnforceable: the exec plan that runs has no
+	// executable-mapping gate. Kept with exec: a failed exec move keeps the
+	// last-good plan and its state.
+	execMappingsNotEnforceable bool
 	// other and cleanup have one entry per SectionBackend.sections. cleanup:
 	// a withdraw committed with a cleanup error; later calls retry it.
 	other   []Plan
@@ -463,7 +467,10 @@ func (s *SectionBackend) hasOtherSection(p CompiledPolicy) bool {
 
 type sectionResult struct {
 	committed, unconfirmed, ioUringHeld bool
-	err                                 error
+	// mappingsNotEnforceable: the exec section runs without the
+	// executable-mapping gate (ReplaceResult.ExecMappingsNotEnforceable).
+	mappingsNotEnforceable bool
+	err                    error
 }
 
 // apply moves one section from old to want.
@@ -480,13 +487,13 @@ func apply(ctx context.Context, backend Backend, binding Binding, old, want Plan
 		if !committed && err == nil {
 			err = fmt.Errorf("replace not committed")
 		}
-		return sectionResult{committed, r.ProtectionUnconfirmed, r.IoUringHeld, err}
+		return sectionResult{committed, r.ProtectionUnconfirmed, r.IoUringHeld, r.ExecMappingsNotEnforceable, err}
 	default:
 		r, err := backend.Withdraw(ctx, binding)
 		if !r.Committed && err == nil {
 			err = fmt.Errorf("withdraw not committed")
 		}
-		return sectionResult{r.Committed, r.ProtectionUnconfirmed, false, err}
+		return sectionResult{r.Committed, r.ProtectionUnconfirmed, false, false, err}
 	}
 }
 
@@ -535,6 +542,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		r, err := s.exec.Replace(ctx, binding, plan)
 		exec := ExecSectionResult{Committed: r.Committed && r.ActiveRevision == plan.Revision, Unconfirmed: r.ProtectionUnconfirmed}
 		if r.Committed {
+			want.execMappingsNotEnforceable = r.ExecMappingsNotEnforceable
 			s.active[k] = want
 		} else {
 			r.ProtectionUnconfirmed = r.ProtectionUnconfirmed || partial
@@ -611,6 +619,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		if e.committed {
 			moved = moved || want.exec.Revision != old.exec.Revision
 			next.exec = want.exec
+			next.execMappingsNotEnforceable = e.mappingsNotEnforceable
 			errs = append(errs, e.err)
 		} else {
 			failed = append(failed, fmt.Errorf("exec section: %w", e.err))
@@ -640,7 +649,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	if len(failed) == 0 {
 		next.revision = want.revision
 		s.active[k] = next
-		return ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: unconfirmed, IoUringHeld: ioUringHeld}, exec, errors.Join(errs...)
+		return ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: unconfirmed, IoUringHeld: ioUringHeld, ExecMappingsNotEnforceable: next.execMappingsNotEnforceable}, exec, errors.Join(errs...)
 	}
 	err := errors.Join(append(failed, errs...)...)
 	if !moved {
@@ -657,7 +666,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	// withdraws) the binding, but never confirmed.
 	next.revision = "" // Attest fails until every section runs the desired plan
 	s.active[k] = next
-	return ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: true, IoUringHeld: ioUringHeld}, exec, err
+	return ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: true, IoUringHeld: ioUringHeld, ExecMappingsNotEnforceable: next.execMappingsNotEnforceable}, exec, err
 }
 
 // AttestExec attests, read-only, the exec section's active plan for the
@@ -706,7 +715,7 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 		if old.execOnly() {
 			delete(s.active, k)
 		} else {
-			old.exec, old.revision = Plan{}, ""
+			old.exec, old.revision, old.execMappingsNotEnforceable = Plan{}, "", false
 			s.active[k] = old
 		}
 	}
@@ -753,7 +762,7 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	errs := []error{eerr}
 	left := s.normalize(sectionPlans{})
 	if !e.Committed {
-		left.exec = old.exec
+		left.exec, left.execMappingsNotEnforceable = old.exec, old.execMappingsNotEnforceable
 	}
 	someCommitted, cleanup := e.Committed, false
 	sectionFailed := make([]bool, len(s.sections))

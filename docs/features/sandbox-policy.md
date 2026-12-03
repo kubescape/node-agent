@@ -1265,6 +1265,73 @@ or a copy of the loader, still runs from any writable directory where exec is al
 Use `default: deny` with `allow fromImage`, or a read-only root filesystem with `noexec`
 volumes, when the deny must hold.
 
+### Executable mappings
+
+The exec verdict sees only the program that starts. Code can also run through a
+mapping, with no exec: `LD_PRELOAD`, `dlopen` (Python `ctypes`) and the loader started by
+hand map a library or a program into a running process. node-agent turns on IG's
+executable-mapping gate only for an image-only exec section: its `default` is `deny` and
+every `allow` rule's target has `fromImage: true`. A deny-all section (`default: deny`
+with no `allow` rule) also counts as image-only, so it gets the gate: it is the strictest
+case. The policy author opts in by writing such a section; there is no other switch. The gate goes in the same publish as the policy
+(`SharedBindingPolicy.ExecMap`). Every other exec section (`default: allow`, or an
+`allow` rule without `fromImage: true`) is published without the gate: mappings are not
+judged, no mapping verdict is reported and no condition is set. A section that changes to
+or from image-only gets or loses the gate at the next publish of its exec plan. The gate
+judges each executable file mapping (`mmap` with `PROT_EXEC`, an `mprotect` that adds
+`PROT_EXEC`) only by whether the file is from the container image, never by path:
+
+- From the image: allowed.
+- Not from the image, or unknown: a Strict (`enforce`) section denies the mapping
+  (`EACCES`); an Audit section allows it and reports a would-deny verdict.
+- Anonymous memory is allowed: a JIT (`MAP_ANONYMOUS`), a memfd, shared anonymous memory,
+  SysV shared memory and `/dev/zero`, including a JIT that maps its code twice (one
+  writable view, one executable view). So is a private file mapping that the process
+  wrote and then made executable.
+- Where the exec verdict can let a program that is not from the image run (an Audit
+  section, or a rule in `audit` mode), that program may map its own file (text
+  relocations work); its other non-image libraries are judged as above.
+
+Each denied or would-deny mapping is an exec verdict with `MappingHook` (`mmap_file` or
+`file_mprotect`), the reason (`mapping_not_from_image` or `mapping_unknown`; IG also
+defines `mapping_anonymous` and `mapping_written` for a gate that denies anonymous memory,
+which node-agent does not turn on, and `mapping_other` stands for a reason node-agent does
+not know) and, for `mmap_file`, the file path as
+information. The verdicts come from their own kernel ring, so a `dlopen` loop in Audit
+does not push out exec verdicts in the kernel. In node-agent they also have their own
+bounded export queue (1,024 entries, its own loss counter in the telemetry loss report),
+delivered to the same receivers: a long loop can fill that queue and drop mapping
+verdicts, never exec verdicts.
+
+Without an image index for the binding (no containerd snapshot, an unsupported root
+filesystem, or a kernel whose overlay probe failed), IG refuses the gate. node-agent then
+publishes the image-only exec section without it, and mappings are not judged. (IG also
+refuses a section whose rules use `fromImage` without an index, so in practice this
+applies only to a deny-all section: it is the only realistic way to reach this state.) The status reports this in
+the `ExecMappingsNotEnforceable` condition (reason `NoImageIndex`, "mappings:
+NotEnforceable (no image index)") with the number of bindings. The policy stays Ready. IG
+keeps a binding's image set for the container's life (a revision does not build it
+again), so the binding stays without the gate until its container starts again.
+node-agent still asks for the gate on every publish of an image-only exec plan. A
+transient failure to build the index (for example a containerd error) also ends in this
+state. When a status has more conditions than the CRD allows (8),
+`ExecMappingsNotEnforceable` is cut after `ExecRootMismatch` and before
+`ExecLoaderAllowed`.
+
+Known limits:
+
+- Libraries that a device hook injects from the host are not from the image. For example,
+  the NVIDIA container toolkit bind-mounts `libcuda.so` and `libnvidia-ml.so`. A Strict
+  GPU workload cannot load them.
+- Native code installed at run time is not from the image: `pip install` of a native
+  wheel, a native addon built in a writable `node_modules`, a Java library that unpacks a
+  `.so` to `/tmp`. Strict denies it.
+- A file on a tmpfs that the workload can see (`/dev/shm`, POSIX `shm_open`) is a file,
+  not anonymous memory: Strict denies it as executable code.
+- Code that the workload copies or writes into memory itself runs: that is the anonymous
+  class. The gate stops loading a file that is not from the image, not running code.
+- Run new workloads in Audit first: the would-deny verdicts show these cases.
+
 ## Node-agent restart (privilege, network and file sections)
 
 The node gadgets of the privilege, network and file sections keep enforcing when
@@ -1946,8 +2013,9 @@ trace_exec's successful-exec filters and do not mutate the process tree as an ex
 On a graceful stop the exporter outlives enforcement: `Service.Close` stops the
 reconciliation loop, arms the fence, reports `AgentStopping`, and
 withdraws the product routes first,
-and only then stops the exporter (`VerdictExporter.Stop`). Verdicts reported
-during withdrawal are still queued. Stopping refuses new verdicts at once
+and only then stops the exporters: the exec exporter, the mapping exporter and
+the section exporter (`VerdictExporter.Stop`, `SectionExporter.Stop`), all three at
+once within one drain bound. Verdicts reported during withdrawal are still queued. Stopping refuses new verdicts at once
 (counted as dropped) and delivers those already queued to the receivers for at
 most `VerdictDrainTimeout` (2 s), within `Close`'s context; only verdicts still
 queued at that deadline are counted as dropped, and `Close` then continues
