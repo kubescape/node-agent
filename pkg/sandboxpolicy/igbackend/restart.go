@@ -539,23 +539,33 @@ func (b *nodeOwner[C]) Settle(ctx context.Context) error {
 // refresh (its last policy went away during the downtime): it never starts an
 // instance, so nothing else would remove the old sets, and their links would
 // keep denying stale policy. A section that has plans but no running instance
-// (its start keeps failing) keeps them: fail closed. Runs under mu.
+// (its start keeps failing) keeps them: fail closed. A set that holds an
+// uncovered pending mark (setHoldsMarks) keeps only its marks
+// (pruneExceptMarks): its other entries judge by policies that are gone.
+// Runs under mu.
 func (b *nodeOwner[C]) settleWithoutPlan() error {
-	if len(b.desired) > 0 || len(b.bindings) > 0 || len(b.pods) > 0 || len(b.prepared) > 0 || b.oldSetsHoldMarks() {
+	if len(b.desired) > 0 || len(b.bindings) > 0 || len(b.pods) > 0 || len(b.prepared) > 0 {
 		return nil
 	}
 	var errs []error
 	var kept []string
+	keptState := false
 	for _, dir := range b.pins.old {
+		if b.setHoldsMarks(dir) {
+			errs = append(errs, b.pruneExceptMarks(dir))
+			kept = append(kept, dir)
+			keptState = keptState || b.sameState(b.pins.sets[dir])
+			continue
+		}
 		if err := b.pins.remove(dir); err != nil {
 			kept = append(kept, dir)
 			errs = append(errs, err)
 		}
 	}
 	b.pins.old = kept
-	if b.pins.restored && b.section.resetState != nil {
+	if b.pins.restored && b.section.resetState != nil && !keptState {
 		// The restored state was for policies that are gone: a later
-		// start begins fresh.
+		// start begins fresh (unless a kept set's marks run on it).
 		errs = append(errs, b.section.resetState())
 		b.pins.restored = false
 	}
@@ -751,7 +761,9 @@ func (b *nodeOwner[C]) settleGoneWithoutInstance() error {
 			return nil
 		}
 		if !b.sameState(b.pins.sets[dir]) {
-			if empty, err := b.pruneOldSet(dir, true); err != nil || !empty {
+			// Its uncovered pending marks stay (settleWithoutPlan keeps
+			// only them); any other entry left keeps everything.
+			if empty, err := b.pruneOldSet(dir, true); err != nil || (!empty && !b.onlyMarksLeft(dir)) {
 				b.pins.deadline = true
 				return err
 			}
@@ -765,9 +777,9 @@ func (b *nodeOwner[C]) settleGoneWithoutInstance() error {
 			b.pins.deadline = true
 			return nil
 		}
-		for cgroup, v := range bindings {
-			if v.Slot == enforcement.PendingSlot && b.pendingCovered(cgroup, v.Strict, false) {
-				continue
+		for _, v := range bindings {
+			if v.Slot == enforcement.PendingSlot {
+				continue // a mark: settleWithoutPlan keeps it unless covered
 			}
 			if s, ok := b.pins.adopted[v.Slot]; !ok || !b.policiesGone(s.Policies) {
 				b.pins.deadline = true
@@ -775,7 +787,11 @@ func (b *nodeOwner[C]) settleGoneWithoutInstance() error {
 			}
 		}
 	}
-	return b.settleWithoutPlan()
+	err := b.settleWithoutPlan()
+	// Kept marks past the deadline are degraded, as on the not-restored
+	// path (settleOldSets).
+	b.pins.deadline = len(b.pins.old) > 0
+	return err
 }
 
 // policiesGone reports whether a complete policy listing was seen and none
@@ -1052,15 +1068,19 @@ func (b *nodeOwner[C]) keepPending(keep func(cgroup uint64, slot uint32, strict 
 	}
 }
 
-// oldSetsHoldMarks reports whether an old set holds a pending mark that is
-// not covered (setHoldsMarks). Runs under mu.
-func (b *nodeOwner[C]) oldSetsHoldMarks() bool {
-	for _, dir := range b.pins.old {
-		if b.setHoldsMarks(dir) {
-			return true
+// onlyMarksLeft reports whether every entry of an old set is a pending mark
+// (none, or its bindings cannot be read: false). Runs under mu.
+func (b *nodeOwner[C]) onlyMarksLeft(dir string) bool {
+	bindings, err := b.pins.bindingsOf(enforcement.PinnedSet{Dir: dir, Manifest: b.pins.sets[dir]})
+	if err != nil || len(bindings) == 0 {
+		return false
+	}
+	for _, v := range bindings {
+		if v.Slot != enforcement.PendingSlot {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // setHoldsMarks reports whether an old set holds a pending mark that is not
