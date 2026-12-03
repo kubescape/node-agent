@@ -1235,8 +1235,9 @@ The exec verdict sees only the program that starts. Code can also run through a
 mapping, with no exec: `LD_PRELOAD`, `dlopen` (Python `ctypes`) and the loader started by
 hand map a library or a program into a running process. node-agent turns on IG's
 executable-mapping gate only for an image-only exec section: its `default` is `deny` and
-every `allow` rule's target has `fromImage: true`. The policy author opts in by writing
-such a section; there is no other switch. The gate goes in the same publish as the policy
+every `allow` rule's target has `fromImage: true`. A deny-all section (`default: deny`
+with no `allow` rule) also counts as image-only, so it gets the gate: it is the strictest
+case. The policy author opts in by writing such a section; there is no other switch. The gate goes in the same publish as the policy
 (`SharedBindingPolicy.ExecMap`). Every other exec section (`default: allow`, or an
 `allow` rule without `fromImage: true`) is published without the gate: mappings are not
 judged, no mapping verdict is reported and no condition is set. A section that changes to
@@ -1270,7 +1271,7 @@ Without an image index for the binding (no containerd snapshot, an unsupported r
 filesystem, or a kernel whose overlay probe failed), IG refuses the gate. node-agent then
 publishes the image-only exec section without it, and mappings are not judged. (IG also
 refuses a section whose rules use `fromImage` without an index, so in practice this
-applies to a `default: deny` section with no `fromImage` rule.) The status reports this in
+applies only to a deny-all section: it is the only realistic way to reach this state.) The status reports this in
 the `ExecMappingsNotEnforceable` condition (reason `NoImageIndex`, "mappings:
 NotEnforceable (no image index)") with the number of bindings. The policy stays Ready. IG
 keeps a binding's image set for the container's life (a revision does not build it
@@ -1976,8 +1977,9 @@ trace_exec's successful-exec filters and do not mutate the process tree as an ex
 On a graceful stop the exporter outlives enforcement: `Service.Close` stops the
 reconciliation loop, arms the fence, reports `AgentStopping`, and
 withdraws the product routes first,
-and only then stops the exporter (`VerdictExporter.Stop`). Verdicts reported
-during withdrawal are still queued. Stopping refuses new verdicts at once
+and only then stops the exporters: the exec exporter, the mapping exporter and
+the section exporter (`VerdictExporter.Stop`, `SectionExporter.Stop`), all three at
+once within one drain bound. Verdicts reported during withdrawal are still queued. Stopping refuses new verdicts at once
 (counted as dropped) and delivers those already queued to the receivers for at
 most `VerdictDrainTimeout` (2 s), within `Close`'s context; only verdicts still
 queued at that deadline are counted as dropped, and `Close` then continues

@@ -25,6 +25,21 @@ func imageOnlyPlan() sandboxpolicy.Plan {
 	return p
 }
 
+// denyAllPlan is an exec section with no allow rule: default deny and only
+// deny rules. It counts as image-only (no allow rule lacks fromImage), so it
+// gets the gate.
+func denyAllPlan() sandboxpolicy.Plan {
+	p := imageOnlyPlan()
+	var rules []api.ExecRule
+	for _, r := range p.Policies[0].Exec.Rules {
+		if r.Action != api.ActionAllow {
+			rules = append(rules, r)
+		}
+	}
+	p.Policies[0].Exec.Rules = rules
+	return p
+}
+
 // The executable-mapping gate is on only for an image-only exec section, in
 // the same publish as the policy. Every other exec section publishes
 // without it and reports no condition, also on a node with no image index.
@@ -39,6 +54,7 @@ func TestSharedEngineTurnsExecMapGateOn(t *testing.T) {
 		gate bool
 	}{
 		{"image-only", imageOnlyPlan(), true},
+		{"deny-all (no allow rule)", denyAllPlan(), true},
 		{"default allow", defaultAllow, false},
 		{"default deny, one allow without fromImage", pathAllow, false},
 	} {
@@ -113,6 +129,61 @@ func TestSharedEngineExecMapWithoutImageIndex(t *testing.T) {
 	for _, in := range f2.node.sessions[0].inputs {
 		if !in.ExecMap.Judge {
 			t.Fatalf("gate dropped on an unrelated refusal: %+v", f2.node.sessions[0].inputs)
+		}
+	}
+}
+
+// A deny-all section (no allow rule) on a node with no image index: it is
+// image-only, so it asks for the gate, falls back to a publish without it,
+// and reports the condition. IG refuses a fromImage allow without an index,
+// so this is the realistic way to reach ExecMappingsNotEnforceable.
+func TestSharedEngineExecMapDenyAllWithoutImageIndex(t *testing.T) {
+	f := newSharedFixture(t)
+	f.node.onBind = func(s *fakeSharedSession) {
+		s.publishErrFor = func(p fullruntime.SharedBindingPolicy) error {
+			if p.ExecMap.Judge {
+				return fmt.Errorf("%w: no sealed image set", fullruntime.ErrSharedImageIndexUnavailable)
+			}
+			return nil
+		}
+	}
+	r, _ := f.backend.Replace(context.Background(), f.binding, denyAllPlan())
+	s := f.node.sessions[0]
+	if !r.Committed || !r.ExecMappingsNotEnforceable || len(s.inputs) != 2 {
+		t.Fatalf("replace %+v, inputs %+v", r, s.inputs)
+	}
+	if !s.inputs[0].ExecMap.Judge || s.inputs[1].ExecMap.Judge {
+		t.Fatalf("inputs %+v", s.inputs)
+	}
+}
+
+// The same binding republished from image-only to not image-only: the next
+// publish has no gate, and the condition clears.
+func TestSharedEngineExecMapGateOffWhenNoLongerImageOnly(t *testing.T) {
+	for _, index := range []bool{true, false} {
+		f := newSharedFixture(t)
+		if !index {
+			f.node.onBind = func(s *fakeSharedSession) {
+				s.publishErrFor = func(p fullruntime.SharedBindingPolicy) error {
+					if p.ExecMap.Judge {
+						return fmt.Errorf("%w: no sealed image set", fullruntime.ErrSharedImageIndexUnavailable)
+					}
+					return nil
+				}
+			}
+		}
+		r, _ := f.backend.Replace(context.Background(), f.binding, imageOnlyPlan())
+		s := f.node.sessions[0]
+		if !r.Committed || r.ExecMappingsNotEnforceable == index || !s.inputs[0].ExecMap.Judge {
+			t.Fatalf("index %v: image-only %+v, inputs %+v", index, r, s.inputs)
+		}
+		next := imageOnlyPlan()
+		next.Revision, next.Policies[0].Revision = "next", "policy-next"
+		next.Policies[0].Exec.Default = api.ActionAllow
+		before := len(s.inputs)
+		r, _ = f.backend.Replace(context.Background(), f.binding, next)
+		if !r.Committed || r.ExecMappingsNotEnforceable || r.ActiveRevision != "next" || len(f.node.sessions) != 1 || len(s.inputs) != before+1 || s.inputs[before].ExecMap.Judge {
+			t.Fatalf("index %v: not image-only %+v, inputs %+v", index, r, s.inputs[before:])
 		}
 	}
 }

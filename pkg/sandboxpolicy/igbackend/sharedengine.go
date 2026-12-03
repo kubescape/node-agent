@@ -531,8 +531,8 @@ func sharedPublishInput(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, 
 
 // imageOnlyExec reports whether an exec section asks for image provenance:
 // its default is deny and every allow rule's target has fromImage: true.
-// Only such a section gets the executable-mapping gate; every other one is
-// published without it.
+// A deny-all section (no allow rule) counts too. Only such a section gets the
+// executable-mapping gate; every other one is published without it.
 func imageOnlyExec(p *fullpolicy.Policy) bool {
 	if p == nil || p.Default != fullpolicy.Deny {
 		return false
