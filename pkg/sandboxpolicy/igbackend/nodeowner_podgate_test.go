@@ -3,6 +3,7 @@ package igbackend
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,11 @@ type gateInstance struct {
 	entries map[uint64]enforcement.Binding
 	adopted map[uint64]bool
 	readErr error
+	// unbindErr fails an unbind after its entry is deleted, as
+	// enforcement.Bindings.unbind does when forgetCreds fails.
+	unbindErr error
+	// unbindBeforeErr fails an unbind before its entry is deleted.
+	unbindBeforeErr error
 	// binds counts the binds per cgroup; health counts SlotHealth calls.
 	binds  map[uint64]int
 	health int
@@ -60,12 +66,15 @@ func (i *gateInstance) Bind(b enforcement.Binding) error {
 }
 
 func (i *gateInstance) Unbind(c enforcement.ContainerIdentity) error {
+	if i.unbindBeforeErr != nil {
+		return i.unbindBeforeErr
+	}
 	if e, ok := i.entries[c.CgroupID]; ok && (i.adopted[c.CgroupID] || e.Container == c) {
 		delete(i.entries, c.CgroupID)
 		delete(i.adopted, c.CgroupID)
 		delete(i.bound, c.CgroupID)
 	}
-	return nil
+	return i.unbindErr
 }
 
 func (i *gateInstance) SlotHealth(slot uint32) error {
@@ -182,10 +191,11 @@ func newGate(t *testing.T) (*PrivilegeBackend, *gateEngine) {
 }
 
 // survive turns restart survival on (a mark must outlive node-agent), with
-// nothing left to settle from a previous run.
+// the running instance pinned and nothing left to settle from a previous run.
 func survive(b *PrivilegeBackend) {
 	b.pins = &pinning{settled: true, adopted: map[uint32]enforcement.PinnedSlot{}, sets: map[string]enforcement.PinManifest{},
-		dirs: map[NodeInstance]string{}, restoredMaps: map[uint32]bool{}, start: time.Now()}
+		dirs: map[NodeInstance]string{b.instance: "/bpf/privilege/test"}, restoredMaps: map[uint32]bool{}, start: time.Now(),
+		update: func(string, func(*enforcement.PinManifest)) error { return nil }, remove: func(string) error { return nil }}
 }
 
 func seq(config, epoch uint64) sandboxpolicy.Seq {
@@ -400,6 +410,8 @@ func TestMarkPodRefusals(t *testing.T) {
 		{name: "restart survival off", setup: func(b *PrivilegeBackend, _ *gateInstance) { b.pins, b.survivalOff = nil, errors.New("no boot id") }, pod: gatePod(strictPlan), want: "restart survival is off"},
 		{name: "survival never enabled", setup: func(b *PrivilegeBackend, _ *gateInstance) { b.pins = nil }, pod: gatePod(strictPlan), want: "restart survival is off"},
 		{name: "survival never enabled, gate on", setup: func(b *PrivilegeBackend, _ *gateInstance) { b.pins = nil; b.SetStartGate(true) }, pod: gatePod(strictPlan), want: "restart survival is off"},
+		{name: "the instance's pin failed", setup: func(b *PrivilegeBackend, _ *gateInstance) { b.pins.pinErr = errors.New("bpffs full") }, pod: gatePod(strictPlan), want: "bpffs full"},
+		{name: "the instance is not pinned", setup: func(b *PrivilegeBackend, _ *gateInstance) { delete(b.pins.dirs, b.instance) }, pod: gatePod(strictPlan), want: "not pinned"},
 		{name: "plan without the section", pod: gatePod(privPlan("", sandboxpolicy.CompiledPolicy{Identity: sandboxpolicy.PolicyIdentity{UID: "x"}, Mode: api.ModeEnforce})), want: "plan has no privilege section"},
 		{name: "read-back fails", setup: func(_ *PrivilegeBackend, i *gateInstance) { i.readErr = errors.New("EIO") }, pod: gatePod(strictPlan), want: "EIO"},
 		{name: "a record of another cgroup", setup: func(b *PrivilegeBackend, _ *gateInstance) {
@@ -653,6 +665,33 @@ func TestReleasePod(t *testing.T) {
 			t.Fatal("ReleasePod with no record removes only a pending mark, never a policy entry")
 		}
 	})
+	t.Run("a failed unbind is released", func(t *testing.T) {
+		// Copilot #1162 4790439853: Unbind fails after deleting the entry;
+		// a later BindPods listing the pod must not take the release back.
+		b, e := newGate(t)
+		i := e.last()
+		mustMark(t, b, strictPlan, seq(1, 1))
+		if err := b.EnsurePodBound(ctx, "u"); err != nil {
+			t.Fatal(err)
+		}
+		i.unbindErr = errors.New("forget creds")
+		if err := b.ReleasePod(ctx, "u", podCgroup); err == nil {
+			t.Fatal("the unbind fails")
+		}
+		if p := b.pods["u"]; p == nil || !p.pendingUnbind || !p.released {
+			t.Fatalf("released: %+v", p)
+		}
+		i.unbindErr = nil
+		if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := i.entries[podCgroup]; ok || b.pods["u"] != nil {
+			t.Fatalf("only its unbind is left: %+v", b.pods["u"])
+		}
+		if confirmed, _ := b.BoundPodPlans(); len(confirmed) != 0 {
+			t.Fatal("a released pod is never confirmed")
+		}
+	})
 	t.Run("instance not ready", func(t *testing.T) {
 		b, e := newGate(t)
 		mustMark(t, b, strictPlan, seq(1, 1))
@@ -865,6 +904,54 @@ func TestUnmarkPod(t *testing.T) {
 			}
 		})
 	}
+	// Copilot #1162 4790439927: Unbind fails after deleting the entry. The
+	// unmark stays pending at its sequence, status never confirms the pod,
+	// an older classification is stale, and a newer take-back binds again.
+	failedUnmark := func(t *testing.T) (*PrivilegeBackend, *gateInstance) {
+		b, e := newGate(t)
+		i := e.last()
+		mustMark(t, b, strictPlan, seq(5, 5))
+		if err := b.EnsurePodBound(ctx, "u"); err != nil {
+			t.Fatal(err)
+		}
+		i.unbindErr = errors.New("forget creds")
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
+			t.Fatal("the unbind fails")
+		}
+		i.unbindErr = nil
+		if p := b.pods["u"]; p == nil || !p.pendingUnbind || !p.bindPending || p.lastSeq != seq(6, 6) {
+			t.Fatalf("record %+v", p)
+		}
+		if confirmed, _ := b.BoundPodPlans(); len(confirmed) != 0 {
+			t.Fatal("no entry: never confirmed")
+		}
+		return b, i
+	}
+	t.Run("a failed unbind, retried", func(t *testing.T) {
+		b, i := failedUnmark(t)
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err != nil || b.pods["u"] != nil {
+			t.Fatalf("the retry: %v %+v", err, b.pods["u"])
+		}
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(5, 5)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+			t.Fatalf("an older classification: %v", err)
+		}
+		if _, ok := i.entries[podCgroup]; ok || b.pods["u"] != nil {
+			t.Fatal("removed")
+		}
+	})
+	t.Run("a failed unbind, taken back", func(t *testing.T) {
+		b, i := failedUnmark(t)
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(7, 7)); err != nil {
+			t.Fatal(err)
+		}
+		key, _ := Combination(strictPlan)
+		if entry, ok := i.entries[podCgroup]; !ok || entry.Slot != b.slots[key] {
+			t.Fatalf("the take-back binds again: %+v %v", entry, ok)
+		}
+		if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State != sandboxpolicy.PodSectionConfirmed {
+			t.Fatalf("ConfirmPod %+v", c)
+		}
+	})
 	t.Run("main's record", func(t *testing.T) {
 		b, _ := newGate(t)
 		if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan}); err != nil {
@@ -940,6 +1027,300 @@ func TestFailedSequencedMoveRecordsTheTarget(t *testing.T) {
 	}
 }
 
+// Copilot #1162 4790439711: a failed move records its target at the move's
+// sequence, so an older loosening is stale after the target is bound.
+func TestFailedSequencedMoveKeepsItsSequence(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, privAuditPlan}); err != nil {
+		t.Fatal(err)
+	}
+	mustMark(t, b, strictPlan, seq(5, 5))
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	i.bindErr = map[uint64]error{podCgroup + 1: errors.New("map full")}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{testPodBinding("u", podCgroup+1, strictPlan)}, seq(9, 9)); err == nil {
+		t.Fatal("the bind fails")
+	}
+	if p := b.pods["u"]; !p.bindPending || p.lastSeq != seq(9, 9) {
+		t.Fatalf("record %+v", p)
+	}
+	i.bindErr = nil
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{testPodBinding("u", podCgroup+1, privAuditPlan)}, seq(6, 6))
+	key, _ := Combination(strictPlan)
+	if !errors.Is(err, sandboxpolicy.ErrStaleSequence) || b.pods["u"].combination != key {
+		t.Fatalf("an older Audit classification: %v %+v", err, b.pods["u"])
+	}
+}
+
+// Lead follow-up to Copilot #1162 (BindPods removal path): Unbind fails after
+// deleting the entry. The removal stays pending at its sequence, status never
+// confirms the pod, and an older classification is stale (the next call
+// completes the removal).
+func TestBindPodsFailedUnbindStaysPending(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	mustMark(t, b, strictPlan, seq(5, 5))
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	unselected := gatePod(privPlan("", sandboxpolicy.CompiledPolicy{Identity: sandboxpolicy.PolicyIdentity{UID: "x"}, Mode: api.ModeEnforce}))
+	i.unbindErr = errors.New("forget creds")
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{unselected}, seq(6, 6)); err == nil {
+		t.Fatal("the unbind fails")
+	}
+	i.unbindErr = nil
+	if p := b.pods["u"]; p == nil || !p.pendingUnbind || !p.bindPending || p.lastSeq != seq(6, 6) {
+		t.Fatalf("record %+v", p)
+	}
+	if confirmed, _ := b.BoundPodPlans(); len(confirmed) != 0 {
+		t.Fatal("no entry: never confirmed")
+	}
+	if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State == sandboxpolicy.PodSectionConfirmed {
+		t.Fatalf("ConfirmPod %+v", c)
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(5, 5)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+		t.Fatalf("an older classification: %v", err)
+	}
+	if _, ok := i.entries[podCgroup]; ok || b.pods["u"] != nil {
+		t.Fatalf("the pending removal completes: %+v", b.pods["u"])
+	}
+}
+
+// A take-back of a failed BindPods removal binds again.
+func TestBindPodsFailedUnbindTakenBack(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	mustMark(t, b, strictPlan, seq(5, 5))
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	unselected := gatePod(privPlan("", sandboxpolicy.CompiledPolicy{Identity: sandboxpolicy.PolicyIdentity{UID: "x"}, Mode: api.ModeEnforce}))
+	i.unbindErr = errors.New("forget creds")
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{unselected}, seq(6, 6)); err == nil {
+		t.Fatal("the unbind fails")
+	}
+	i.unbindErr = nil
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(7, 7)); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := Combination(strictPlan)
+	if entry, ok := i.entries[podCgroup]; !ok || entry.Slot != b.slots[key] {
+		t.Fatalf("the take-back binds again: %+v %v", entry, ok)
+	}
+	if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State != sandboxpolicy.PodSectionConfirmed {
+		t.Fatalf("ConfirmPod %+v", c)
+	}
+}
+
+// Lead follow-up to Copilot #1162 (move path): the unbind of a moving pod's
+// old cgroup fails, before or after deleting its entry. The old cgroup stays
+// tracked (oldPod), the target is a failed bind at the move's sequence, the
+// pod is never confirmed and binds nothing until a retry (BindPods or
+// EnsurePodBound) removes the old cgroup; then the target is bound and
+// confirmed.
+func TestFailedMoveUnbindKeepsTheOldCgroup(t *testing.T) {
+	ctx := context.Background()
+	key, _ := Combination(strictPlan)
+	moved := testPodBinding("u", podCgroup+1, strictPlan)
+	for _, before := range []bool{true, false} {
+		for _, retry := range []string{"BindPods", "EnsurePodBound"} {
+			t.Run(fmt.Sprintf("before the delete %v, retried by %s", before, retry), func(t *testing.T) {
+				b, e := newGate(t)
+				i := e.last()
+				mustMark(t, b, strictPlan, seq(5, 5))
+				if err := b.EnsurePodBound(ctx, "u"); err != nil {
+					t.Fatal(err)
+				}
+				fail := func(err error) {
+					if before {
+						i.unbindBeforeErr = err
+					} else {
+						i.unbindErr = err
+					}
+				}
+				fail(errors.New("unbind"))
+				if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{moved}, seq(9, 9)); err == nil {
+					t.Fatal("the unbind fails")
+				}
+				p := b.pods["u"]
+				if p == nil || p.oldPod == nil || p.oldPod.CgroupID != podCgroup || p.pod.CgroupID != podCgroup+1 || !p.bindPending || p.lastSeq != seq(9, 9) {
+					t.Fatalf("record %+v", p)
+				}
+				if _, ok := i.entries[podCgroup]; ok != before {
+					t.Fatalf("the old entry: %v", ok)
+				}
+				// While the old cgroup's unbind fails, nothing binds the target.
+				if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{moved}, seq(9, 9)); err == nil {
+					t.Fatal("the retry fails too")
+				}
+				if err := b.EnsurePodBound(ctx, "u"); err == nil {
+					t.Fatal("EnsurePodBound fails too")
+				}
+				if i.binds[podCgroup+1] != 0 || b.pods["u"].oldPod == nil {
+					t.Fatalf("the target is bound before the old cgroup goes: %+v", b.pods["u"])
+				}
+				if confirmed, _ := b.BoundPodPlans(); len(confirmed) != 0 {
+					t.Fatal("never confirmed while the old cgroup's unbind is pending")
+				}
+				if c := b.ConfirmPod("u", podCgroup+1, strictPlan); c.State == sandboxpolicy.PodSectionConfirmed {
+					t.Fatalf("ConfirmPod %+v", c)
+				}
+				fail(nil)
+				var err error
+				if retry == "BindPods" {
+					err = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{moved}, seq(9, 9))
+				} else {
+					err = b.EnsurePodBound(ctx, "u")
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := i.entries[podCgroup]; ok {
+					t.Fatal("the old cgroup's entry goes")
+				}
+				if p := b.pods["u"]; p.oldPod != nil || i.entries[podCgroup+1].Slot != b.slots[key] {
+					t.Fatalf("the target is bound: %+v %+v", p, i.entries[podCgroup+1])
+				}
+				if c := b.ConfirmPod("u", podCgroup+1, strictPlan); c.State != sandboxpolicy.PodSectionConfirmed {
+					t.Fatalf("ConfirmPod %+v", c)
+				}
+				if confirmed, _ := b.BoundPodPlans(); len(confirmed) != 1 {
+					t.Fatal("confirmed once both succeeded")
+				}
+			})
+		}
+	}
+}
+
+// A release while the old cgroup's unbind fails keeps the old cgroup
+// tracked: the next ready call removes both.
+func TestFailedMoveReleaseWaitsForTheOldCgroup(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	mustMark(t, b, strictPlan, seq(5, 5))
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	i.unbindBeforeErr = errors.New("unbind")
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{testPodBinding("u", podCgroup+1, strictPlan)}, seq(9, 9)); err == nil {
+		t.Fatal("the unbind fails")
+	}
+	if err := b.ReleasePod(ctx, "u", podCgroup+1); err == nil {
+		t.Fatal("the old cgroup's unbind fails again")
+	}
+	if p := b.pods["u"]; p == nil || p.oldPod == nil || !p.released {
+		t.Fatalf("the old cgroup stays tracked: %+v", p)
+	}
+	if err := b.BindPods(ctx, nil); err == nil || b.pods["u"] == nil {
+		t.Fatalf("still failing: %v", err)
+	}
+	i.unbindBeforeErr = nil
+	if err := b.BindPods(ctx, nil); err != nil || b.pods["u"] != nil {
+		t.Fatalf("removed: %v %+v", err, b.pods["u"])
+	}
+	if len(i.entries) != 0 {
+		t.Fatalf("no entry is left: %v", i.entries)
+	}
+}
+
+// Review b HIGH-1 (rev-b's repro): an unmark whose Unbind fails before the
+// delete owes that unbind (oldPod). A take-back whose bind fails, and a newer
+// unmark, never strand the kernel entry: the record stays until an unbind
+// succeeds, and then the sweep frees the slot.
+func TestOwedUnbindIsNeverStranded(t *testing.T) {
+	ctx := context.Background()
+	for _, recovered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unbind recovered before the take-back %v", recovered), func(t *testing.T) {
+			b, e := newGate(t)
+			i := e.last()
+			mustMark(t, b, strictPlan, seq(5, 5))
+			if err := b.EnsurePodBound(ctx, "u"); err != nil {
+				t.Fatal(err)
+			}
+			i.unbindBeforeErr = errors.New("unbind")
+			if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
+				t.Fatal("the unbind fails")
+			}
+			if p := b.pods["u"]; p == nil || p.oldPod == nil || p.oldPod.CgroupID != podCgroup {
+				t.Fatalf("the unbind is owed: %+v", p)
+			}
+			if recovered {
+				i.unbindBeforeErr = nil
+			}
+			i.bindErr = map[uint64]error{podCgroup: errors.New("map full")}
+			if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(7, 7)); err == nil {
+				t.Fatal("the take-back fails")
+			}
+			if _, ok := i.entries[podCgroup]; ok == recovered {
+				t.Fatalf("the entry: %v (the owed unbind goes first)", ok)
+			}
+			if confirmed, _ := b.BoundPodPlans(); len(confirmed) != 0 {
+				t.Fatal("never confirmed")
+			}
+			err := b.UnmarkPod(ctx, "u", podCgroup, seq(8, 8))
+			if !recovered {
+				if err == nil || b.pods["u"] == nil || b.pods["u"].oldPod == nil {
+					t.Fatalf("the record stays while its unbind is owed: %v %+v", err, b.pods["u"])
+				}
+				i.unbindBeforeErr = nil
+				err = b.UnmarkPod(ctx, "u", podCgroup, seq(8, 8))
+			}
+			if err != nil || b.pods["u"] != nil {
+				t.Fatalf("removed: %v %+v", err, b.pods["u"])
+			}
+			if _, ok := i.entries[podCgroup]; ok || len(b.slots) != 0 {
+				t.Fatalf("nothing is stranded: entry %v slots %v", ok, b.slots)
+			}
+		})
+	}
+}
+
+// The moved variant: a take-back that moves the pod to a new cgroup removes
+// the owed entry of the old cgroup before it binds the new one.
+func TestOwedUnbindMovedTakeBack(t *testing.T) {
+	ctx := context.Background()
+	key, _ := Combination(strictPlan)
+	moved := testPodBinding("u", podCgroup+1, strictPlan)
+	b, e := newGate(t)
+	i := e.last()
+	mustMark(t, b, strictPlan, seq(5, 5))
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	i.unbindBeforeErr = errors.New("unbind")
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
+		t.Fatal("the unbind fails")
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{moved}, seq(7, 7)); err == nil {
+		t.Fatal("the owed unbind fails again")
+	}
+	if _, ok := i.entries[podCgroup]; !ok || i.binds[podCgroup+1] != 0 || b.pods["u"].oldPod == nil {
+		t.Fatalf("nothing binds before the owed unbind: %+v", b.pods["u"])
+	}
+	i.unbindBeforeErr = nil
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{moved}, seq(7, 7)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := i.entries[podCgroup]; ok {
+		t.Fatal("the old cgroup's entry is not stranded")
+	}
+	if entry := i.entries[podCgroup+1]; entry.Slot != b.slots[key] {
+		t.Fatalf("the new cgroup is bound: %+v", entry)
+	}
+	if c := b.ConfirmPod("u", podCgroup+1, strictPlan); c.State != sandboxpolicy.PodSectionConfirmed {
+		t.Fatalf("ConfirmPod %+v", c)
+	}
+}
+
 // A replacement carries a pending mark as a mark (PendingSlot, its class),
 // never as its target slot: in place (a new instance on the same state) and
 // with a new instance's initial bindings.
@@ -985,6 +1366,7 @@ func TestReplacementCarriesAPendingMark(t *testing.T) {
 			t.Fatal("the sweep must not drop the state's mark while the pod's mark is unwritten")
 		}
 		i.bindErr = nil
+		survive(b) // the new instance is pinned (the fake cannot pin)
 		if err := b.MarkPod(ctx, gatePod(strictPlan), seq(1, 1)); err != nil || b.pods["u"].bindPending || i.adopted[podCgroup] {
 			t.Fatalf("a mark writes it again: %v %+v", err, b.pods["u"])
 		}
@@ -1060,9 +1442,17 @@ func TestSetNRISyncedEpoch(t *testing.T) {
 		t.Fatalf("a completion older than the last one is stale: %d %v", b.nriEpoch, b.nriProven)
 	}
 	b.SetNRIDisconnected(1) // an older disconnect does not lower the bound
+	if b.nriProven == nil {
+		// Copilot #1162 4790440011.
+		t.Fatal("an older connection's late disconnect keeps the newer completion")
+	}
 	b.SetNRISynced(2, map[uint64]bool{})
 	if b.nriEpoch != 4 {
 		t.Fatalf("still stale at epoch 2: %d", b.nriEpoch)
+	}
+	b.SetNRIDisconnected(4)
+	if b.nriProven != nil {
+		t.Fatalf("the synced connection's disconnect: %v", b.nriProven)
 	}
 }
 
