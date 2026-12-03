@@ -234,7 +234,7 @@ func (b *nodeOwner[C]) unbindPod(p *podBinding) error {
 // faulted, never the new plan as confirmed. Runs under mu.
 func (b *nodeOwner[C]) failedTarget(uid types.UID, current *podBinding, p sandboxpolicy.PodBinding, combination string, policies []sandboxpolicy.CompiledPolicy, seq *sandboxpolicy.Seq) *podBinding {
 	if current.sequenced {
-		current.pod, current.combination, current.policies, current.strict = p, combination, policies, strictPolicies(policies)
+		current.pod, current.combination, current.policies, current.strict = p, combination, policies, b.gateStrict(p.Plan, policies)
 		current.pendingMark, current.bindPending = false, true
 		current.advance(seq)
 		return current
@@ -276,21 +276,32 @@ func (b *nodeOwner[C]) takesBack(current *podBinding, p sandboxpolicy.PodBinding
 		return false
 	}
 	combination, policies := b.section.combination(p.Plan)
-	if !current.sequenced || len(policies) == 0 ||
-		(current.combination == combination && p.CgroupID == current.pod.CgroupID && p.CgroupPath == current.pod.CgroupPath) {
+	if !current.sequenced || len(policies) == 0 {
 		return true
 	}
-	was, strict := b.class(current), strictPolicies(policies)
+	was, strict := b.class(current), b.gateStrict(p.Plan, policies)
+	if current.combination == combination && was == strict && p.CgroupID == current.pod.CgroupID && p.CgroupPath == current.pod.CgroupPath {
+		return true
+	}
 	return current.admits(seq, was && !strict, !was && strict)
 }
 
-// class is the record's class: its own for a pending mark, else its plan's.
+// gateStrict is the start gate class of a pod plan's policies of the
+// section: Strict when one of them is in enforce mode, or when the plan's
+// GateStrict names the section (an Audit policy with an enforce override).
+// The policy slots and their rates keep the policy mode (strictPolicies).
+func (b *nodeOwner[C]) gateStrict(plan sandboxpolicy.Plan, policies []sandboxpolicy.CompiledPolicy) bool {
+	return strictPolicies(policies) || plan.GateStrict[b.section.name]
+}
+
+// class is the record's class: its own for a pending mark, else its plan's
+// (gateStrict; an unknown combination counts as Strict).
 func (b *nodeOwner[C]) class(p *podBinding) bool {
 	if p.pendingMark {
 		return p.strict
 	}
 	policies, known := b.combinations[p.combination]
-	return !known || strictPolicies(policies)
+	return !known || b.gateStrict(p.pod.Plan, policies)
 }
 
 // errStale is ErrStaleSequence for one pod of the section.
@@ -1435,7 +1446,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 	}
 	for uid, p := range wanted {
 		combination, policies := b.section.combination(p.Plan)
-		strict := strictPolicies(policies)
+		strict := b.gateStrict(p.Plan, policies)
 		current := b.pods[uid]
 		if releasedNow[uid] || refusedNow[uid] || (current != nil && current.released) {
 			continue // only its unbind is left (above)
@@ -1468,11 +1479,11 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			}
 		}
 		moved := current != nil && (p.CgroupID != current.pod.CgroupID || p.CgroupPath != current.pod.CgroupPath)
-		if current != nil && current.sequenced && (moved || current.combination != combination) {
-			// A plan change (or a new cgroup) of a start gate record: a
-			// loosening when the class drops, a raise when it goes from
-			// Audit to Strict (which needs no sequence: it cannot fail
-			// open).
+		if current != nil && current.sequenced && (moved || current.combination != combination || b.class(current) != strict) {
+			// A plan change (or a new cgroup, or a class change such as a
+			// lost GateStrict) of a start gate record: a loosening when the
+			// class drops, a raise when it goes from Audit to Strict (which
+			// needs no sequence: it cannot fail open).
 			was := b.class(current)
 			if !current.admits(seq, was && !strict, !was && strict) {
 				stale(p)
@@ -1495,6 +1506,9 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			// and the containers' state for status and verdicts.
 			current.pod.Plan = p.Plan
 			current.pod.ContainersStarted = current.pod.ContainersStarted || p.ContainersStarted
+			if current.sequenced {
+				current.strict = strict // admitted above when it changed
+			}
 			current.advance(seq)
 			b.refresh(combination, policies)
 			continue
@@ -1670,7 +1684,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 	if len(policies) == 0 {
 		return fmt.Errorf("plan has no %s section", b.section.name)
 	}
-	strict := strictPolicies(policies)
+	strict := b.gateStrict(pod.Plan, policies)
 	current := b.pods[pod.PodUID]
 	if current == nil {
 		if last, ok := b.removed[pod.CgroupID]; ok && !seq.Admits(last, false) {
@@ -1722,6 +1736,14 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 			// the caller can count on.
 			return fmt.Errorf("%s pod %s/%s: %w", b.section.name, pod.Namespace, pod.PodName, errEntryNotCovering)
 		}
+		if was := b.class(current); current.sequenced && was != strict {
+			// The same slot, another class (GateStrict gained or lost):
+			// ordered as any class change.
+			if !seq.Admits(current.lastSeq, was && !strict) {
+				return b.errStale(pod)
+			}
+			current.pod.Plan, current.strict = pod.Plan, strict
+		}
 		current.advance(&seq)
 		return nil
 	}
@@ -1750,7 +1772,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 // mark again only when the class changes or the last write failed. Runs
 // under mu with a ready instance.
 func (b *nodeOwner[C]) remark(p *podBinding, pod sandboxpolicy.PodBinding, combination string, policies []sandboxpolicy.CompiledPolicy) error {
-	strict := strictPolicies(policies)
+	strict := b.gateStrict(pod.Plan, policies)
 	if strict != p.strict || p.bindPending {
 		mark := b.nativeMark(p)
 		mark.Strict = strict
@@ -1834,7 +1856,7 @@ func (b *nodeOwner[C]) ConfirmPod(uid types.UID, cgroupID uint64, plan sandboxpo
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	combination, policies := b.section.combination(plan)
-	c := sandboxpolicy.PodSectionConfirmation{Section: b.section.name, Strict: strictPolicies(policies)}
+	c := sandboxpolicy.PodSectionConfirmation{Section: b.section.name, Strict: b.gateStrict(plan, policies)}
 	faulted := func(format string, args ...any) sandboxpolicy.PodSectionConfirmation {
 		c.Reason = fmt.Sprintf(format, args...)
 		return c
@@ -1859,6 +1881,8 @@ func (b *nodeOwner[C]) ConfirmPod(uid types.UID, cgroupID uint64, plan sandboxpo
 		return faulted("the last bind of the pod failed")
 	case p.combination != combination:
 		return faulted("the pod binding holds another plan")
+	case p.pendingMark && p.strict != c.Strict:
+		return faulted("the pending mark's class is not the plan's")
 	}
 	reader, ok := b.instance.(entryReader)
 	if !ok {

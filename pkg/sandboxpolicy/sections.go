@@ -273,14 +273,16 @@ func (s *SectionBackend) BindPods(ctx context.Context, pods []PodBinding) error 
 }
 
 // gatePlan returns the policies of plan that have the section, and whether
-// one of them is Strict (enforce mode).
+// its start gate class is Strict: one of them is in enforce mode, or the
+// plan's GateStrict names the section (an Audit policy with an enforce
+// override).
 func (sec *section) gatePlan(plan Plan) (has, strict bool) {
 	for _, p := range plan.Policies {
 		if sec.part(p) != nil {
 			has, strict = true, strict || p.Mode == api.ModeEnforce
 		}
 	}
-	return has, strict
+	return has, has && (strict || plan.GateStrict[sec.name])
 }
 
 // gate returns the section's pod gate, or why it has none (an unavailable
