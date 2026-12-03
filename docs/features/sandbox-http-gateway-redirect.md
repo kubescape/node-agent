@@ -458,7 +458,10 @@ same swap leaves the new prefixes under the deleted entry undenied until
 they are written in the same pass; if any write still fails at the end, each
 such wide entry is put back first and only then are the keys written inside it
 deleted (on a full map one of them makes room, and goes back if the wide entry
-still cannot be written), so a failed pass leaves no range it found denied undenied. A swap
+still cannot be written), so a failed pass leaves no range it found denied undenied. The one
+exception is a double fault (a wanted write fails, then the wide entry's restore fails with ENOMEM): the
+keys written inside it stay, the rest of its range is undenied, the probe reports `ProxyUnlimited` and
+every refresh retries; deny-posture pods keep going through the gateway's L7 policy meanwhile. A swap
 whose write fails puts the deleted entry back. A set that cannot fit removes nothing. If a write still
 fails, no other old deny entry is removed in that pass and the gate counts
 the gateway as down until a later write succeeds; stale allow entries are
