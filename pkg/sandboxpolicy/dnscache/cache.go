@@ -90,8 +90,13 @@ func (w *wantedSet) has(name string) bool {
 	if w.exact[name] {
 		return true
 	}
-	_, rest, ok := strings.Cut(name, ".")
-	return ok && w.suffixes[rest]
+	// Every parent domain of name, never name itself: "*" is at least one label.
+	for _, rest, ok := strings.Cut(name, "."); ok; _, rest, ok = strings.Cut(rest, ".") {
+		if w.suffixes[rest] {
+			return true
+		}
+	}
+	return false
 }
 
 // Cache maps each scope's wanted names to addresses, each expiring on the kernel's monotonic clock (ns).

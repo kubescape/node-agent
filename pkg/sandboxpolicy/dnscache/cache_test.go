@@ -74,7 +74,8 @@ func TestCacheWantedAnywhere(t *testing.T) {
 	c, _ := newTestCache(Options{})
 	for name, want := range map[string]bool{
 		"db.example.com": true, "DB.EXAMPLE.COM.": true, "a.mongodb.net": true,
-		"mongodb.net": false, "a.b.mongodb.net": false, "pypi.org": false, "x.db.example.com": false,
+		"a.b.mongodb.net": true, "cluster0-shard-00-00.abcde.mongodb.net": true,
+		"mongodb.net": false, "net": false, "evilmongodb.net": false, "pypi.org": false, "x.db.example.com": false,
 	} {
 		if got := c.WantedAnywhere(name); got != want {
 			t.Errorf("WantedAnywhere(%q) = %v, want %v", name, got, want)

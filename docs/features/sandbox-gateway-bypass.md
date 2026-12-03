@@ -34,7 +34,7 @@ Each entry is one of these:
 |---|---|---|
 | `kubernetes-api` | `kubernetes-api` | The API server: the `default/kubernetes` ClusterIPs on the service's ports, and the ready addresses of its EndpointSlices on their ports. It takes no port of its own |
 | Name | `db.example.com`, `db.example.com:5432` | The addresses the pod's own DNS answers gave for that name |
-| Wildcard | `*.mongodb.net:27017` | The same, for any name with exactly one more label: `a.mongodb.net`, but not `mongodb.net` or `a.b.mongodb.net` |
+| Wildcard | `*.mongodb.net:27017` | The same, for any name under the suffix at any depth: `a.mongodb.net` and `cluster0-shard-00-00.abcde.mongodb.net`, but never `mongodb.net` itself or `evilmongodb.net` |
 | IP address | `203.0.113.7`, `2001:db8::1`, `[2001:db8::1]:443` | That address |
 | CIDR | `10.0.0.0/8:5432`, `[2001:db8::/32]:22` | That range |
 
@@ -46,7 +46,7 @@ address). IPv4-mapped IPv6 forms are stored as IPv4.
 The parser is strict. These are rejected:
 
 - a wildcard that is not the whole leading label (`db*.example.com`,
-  `db.*.example.com`, `*.*.example.com`), or that covers a single label
+  `db.*.example.com`, `*.*.example.com`), or whose suffix is a single label
   (`*.com`);
 - a single-label name (`redis`): DNS answers carry the full name, so it would
   never match. Use the full name, for example
@@ -71,6 +71,29 @@ entry's position, the entry (quoted and cut to 64 bytes) and the reason.
 The annotation is read on every reconcile, so `kubectl annotate pod` applies
 within seconds without a restart. Removing an entry, or the annotation,
 removes its map entries on the next reconcile.
+
+## Rules
+
+These are deliberate choices, beyond the bare format:
+
+- **Wildcard depth.** `*.<suffix>` matches any name with one or more labels
+  in front of the suffix, never the suffix itself. The suffix needs at least
+  two labels, and `*` is allowed only as the whole leading label.
+- **Range width.** An IPv4 range must be /8 or longer and an IPv6 range /16 or
+  longer. A wider range is not a bypass but leaving the sandbox; drop the
+  sandbox label instead.
+- **`kubernetes-api` ports.** The keyword covers the API server only on its
+  own ports: the `default/kubernetes` service ports on its ClusterIPs, and the
+  EndpointSlice ports on its endpoints (every port only when a slice lists
+  none). It takes no port of its own.
+- **Forgery quarantine.** A DNS response seen leaving a pod with its
+  nameserver's source address drops every name the pod learned, with their
+  map entries, and its answers are ignored for 10 minutes (see "Forged
+  answers").
+- **No names for pods that can forge answers.** A pod with a privileged
+  container, or a container that adds `NET_ADMIN`, `SYS_ADMIN` or `ALL`, gets
+  no name entries resolved, nor does a host-network pod. Its address, CIDR and
+  `kubernetes-api` entries still apply.
 
 ## Names
 

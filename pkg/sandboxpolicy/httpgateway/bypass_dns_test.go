@@ -111,6 +111,20 @@ func TestBypassDNSFeedsThePodThatAsked(t *testing.T) {
 	}
 }
 
+// A wildcard covers names at any depth under its suffix, as Atlas shard hosts are.
+func TestBypassDNSWildcardAnyDepth(t *testing.T) {
+	t.Parallel()
+	e := newDNSEnv(t)
+	e.exchange(nsA, "cluster0-shard-00-00.abcde.mongodb.net", clusterDNS, "52.1.1.1")
+	e.exchange(nsA, "mongodb.net", clusterDNS, "52.9.9.9")
+	if !e.bypassed(bindA, "52.1.1.1:27017") {
+		t.Error("an Atlas shard host under the wildcard was not bypassed")
+	}
+	if e.bypassed(bindA, "52.9.9.9:27017") {
+		t.Error("the bare suffix matched its own wildcard")
+	}
+}
+
 // Negative control for the nameserver check: the same exchange from another server counts for nothing.
 func TestBypassDNSOnlyThePodsNameservers(t *testing.T) {
 	t.Parallel()
@@ -171,8 +185,8 @@ func TestBypassDNSIgnoresOtherNamesAndNamespaces(t *testing.T) {
 	t.Parallel()
 	e := newDNSEnv(t)
 	e.exchange(nsA, "pypi.org", clusterDNS, "1.1.1.1")
-	e.exchange(nsA, "a.b.mongodb.net", clusterDNS, "1.1.1.1") // two labels under the wildcard
-	e.exchange(nsA, "mongodb.net", clusterDNS, "1.1.1.1")
+	e.exchange(nsA, "mongodb.net", clusterDNS, "1.1.1.1") // the bare suffix
+	e.exchange(nsA, "evilmongodb.net", clusterDNS, "1.1.1.1")
 	if len(e.maps.entries) != 0 {
 		t.Errorf("entries %v from names no annotation lists", e.maps.entries)
 	}

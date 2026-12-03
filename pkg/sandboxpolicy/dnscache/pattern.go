@@ -10,7 +10,7 @@ func Normalize(name string) string {
 	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
 }
 
-// Match reports whether name matches pattern: an exact name, or "*.<suffix>", where "*" stands for exactly one label.
+// Match reports whether name matches pattern: an exact name, or "*.<suffix>", where "*" stands for one or more labels, never none.
 func Match(pattern, name string) bool {
 	pattern, name = Normalize(pattern), Normalize(name)
 	if pattern == "" || !ValidHostname(name) {
@@ -23,8 +23,7 @@ func Match(pattern, name string) bool {
 	if !ValidHostname(suffix) {
 		return false
 	}
-	_, rest, ok := strings.Cut(name, ".")
-	return ok && rest == suffix
+	return strings.HasSuffix(name, "."+suffix)
 }
 
 // ValidHostname reports whether name is a plain DNS hostname: letters, digits and hyphens in labels of 1 to 63 bytes.

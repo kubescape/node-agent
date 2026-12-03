@@ -16,9 +16,12 @@ func TestMatch(t *testing.T) {
 		{"db.example.com", "x.db.example.com", false},
 		{"*.mongodb.net", "shard0.mongodb.net", true},
 		{"*.mongodb.net", "SHARD0.mongodb.net.", true},
-		// "*" is exactly one label: neither zero nor two.
+		// "*" is one or more labels, never none.
 		{"*.mongodb.net", "mongodb.net", false},
-		{"*.mongodb.net", "a.b.mongodb.net", false},
+		{"*.mongodb.net", "a.b.mongodb.net", true},
+		{"*.mongodb.net", "cluster0-shard-00-00.abcde.mongodb.net", true},
+		{"*.abcde.mongodb.net", "abcde.mongodb.net", false},
+		{"*.abcde.mongodb.net", "x.other.mongodb.net", false},
 		// A label boundary, not a string suffix.
 		{"*.mongodb.net", "evilmongodb.net", false},
 		{"*.mongodb.net", "x.evilmongodb.net", false},
