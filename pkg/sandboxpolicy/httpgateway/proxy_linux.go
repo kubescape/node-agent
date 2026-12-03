@@ -219,10 +219,22 @@ func (r *Redirect) ReplaceProxyCgroupsTerminating(paths, terminating []string) e
 		if want[id] {
 			continue
 		}
+		// A link whose pin cannot be removed stays listed, so the next refresh retries it.
+		var left []link.Link
 		for _, l := range links {
-			errs = append(errs, l.Unpin(), l.Close())
+			if err := l.Unpin(); err != nil {
+				errs = append(errs, err)
+				left = append(left, l)
+				continue
+			}
+			errs = append(errs, l.Close())
 		}
-		delete(r.proxyLinks, id)
+		delete(r.proxyUnpinned, id)
+		if len(left) == 0 {
+			delete(r.proxyLinks, id)
+		} else {
+			r.proxyLinks[id] = left
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -285,8 +297,20 @@ func (r *Redirect) attachProxy(rel string) (uint64, error) {
 	if r.proxyLinks == nil {
 		r.proxyLinks = map[uint64][]link.Link{}
 	}
+	if r.proxyUnpinned == nil {
+		r.proxyUnpinned = map[uint64]map[string]link.Link{}
+	}
 	if len(r.proxyLinks[id]) == len(proxyAttachments) {
-		return id, nil
+		// Attached; a pin that failed earlier is tried again, so the limit outlives the process.
+		var errs []error
+		for program, l := range r.proxyUnpinned[id] {
+			if err := l.Pin(proxyLinkPin(r.pinDir, id, program)); err != nil {
+				errs = append(errs, fmt.Errorf("httpgateway: pin link of %s on %s: %w", program, rel, err))
+				continue
+			}
+			delete(r.proxyUnpinned[id], program)
+		}
+		return id, errors.Join(errs...)
 	}
 	// A partial set from a failed attempt is replaced as a whole, the new set
 	// attached before the old one goes, so the pod is never unlimited.
@@ -314,11 +338,16 @@ func (r *Redirect) attachProxy(rel string) (uint64, error) {
 		_ = l.Close()
 	}
 	delete(r.proxyLinks, id)
+	delete(r.proxyUnpinned, id)
 	var errs []error
 	for i, a := range proxyAttachments {
 		if err := links[i].Pin(proxyLinkPin(r.pinDir, id, a.program)); err != nil {
 			// Still attached through this process's handle; the next refresh pins it again.
 			errs = append(errs, fmt.Errorf("httpgateway: pin link of %s on %s: %w", a.program, rel, err))
+			if r.proxyUnpinned[id] == nil {
+				r.proxyUnpinned[id] = map[string]link.Link{}
+			}
+			r.proxyUnpinned[id][a.program] = links[i]
 		}
 	}
 	r.proxyLinks[id] = links

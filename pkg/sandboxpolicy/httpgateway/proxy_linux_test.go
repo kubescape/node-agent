@@ -24,6 +24,8 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 	"golang.org/x/sys/unix"
 )
 
@@ -601,14 +603,16 @@ func TestProxyCgroupsLifecycle(t *testing.T) {
 		t.Helper()
 		return strings.Contains(p.role(dir, "dial,-,"+meta.String()), eperm)
 	}
-	// The kernel releases an unpinned link after an RCU grace period.
+	// The kernel releases an unpinned link after an RCU grace period; released means the dial reaches the listener.
 	released := func(dir string) bool {
 		t.Helper()
+		last := ""
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-			if !refused(dir) {
+			if last = p.role(dir, "dial,-,"+meta.String()); last == "reached "+meta.String() {
 				return true
 			}
 		}
+		t.Logf("last dial from %s: %q", rel(dir), last)
 		return false
 	}
 	p.limit()
@@ -743,9 +747,16 @@ func TestProxyPassthroughThroughEnvoy(t *testing.T) {
 			t.Errorf("%s was reached through Envoy", dst)
 		}
 	}
-	// No conns entry: Envoy has no destination and resets.
-	if got := p.role(p.sibling, "dial,-,"+gw.String()); strings.HasPrefix(got, "reached") {
-		t.Errorf("no entry: %q, want reset", got)
+	// No conns entry: Envoy's SO_ORIGINAL_DST query is refused, and it resets.
+	before, err := p.redirect.ProxyStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.role(p.sibling, "dial,-,"+gw.String()); !strings.HasPrefix(got, "error: ") || !(strings.Contains(got, "reset") || strings.Contains(got, "EOF")) {
+		t.Errorf("no entry: %q, want reset or EOF", got)
+	}
+	if after, err := p.redirect.ProxyStats(); err != nil || after.OrigDstRefused <= before.OrigDstRefused {
+		t.Errorf("no entry: refused %d before, %+v %v after: the query was not refused", before.OrigDstRefused, after, err)
 	}
 	stats, err := p.redirect.ProxyStats()
 	if err != nil {
@@ -1193,5 +1204,66 @@ func TestProxyOrigDstOnlyOnTheGatewayAddress(t *testing.T) {
 	p.putConn(other, pub)
 	if got := p.role(p.sibling, "dial,"+other.String()+",127.0.0.1:18455"); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
 		t.Errorf("on another local address: %q, want SO_ORIGINAL_DST refused", got)
+	}
+}
+
+// TestProxyPinRetried: a link whose pin failed is attached through this
+// process's handle, and the next refresh pins it, so the limit outlives the process.
+func TestProxyPinRetried(t *testing.T) {
+	p := newProxyEnv(t)
+	pin := proxyLinkPin(p.pinDir, p.proxyID, "proxy_connect4")
+	blocker, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: 1, MaxEntries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	if err := blocker.Pin(pin); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err == nil {
+		t.Fatal("a pin over an existing file did not fail")
+	}
+	if err := blocker.Unpin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {
+		t.Fatalf("refresh after the blocker went: %v", err)
+	}
+	l, err := link.LoadPinnedLink(pin, nil)
+	if err != nil {
+		t.Fatalf("the failed pin was not retried: %v", err)
+	}
+	_ = l.Close()
+}
+
+// TestProxyUnpinRetried: an unwanted cgroup whose pin cannot be removed stays
+// listed, and the next refresh removes it.
+func TestProxyUnpinRetried(t *testing.T) {
+	p := newProxyEnv(t)
+	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {
+		t.Fatal(err)
+	}
+	// A non-empty directory where the pin was: removing it fails.
+	pin := proxyLinkPin(p.pinDir, p.proxyID, "proxy_connect4")
+	if err := os.Remove(pin); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(pin, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.redirect.ReplaceProxyCgroups(nil); err == nil {
+		t.Fatal("an unpin that cannot succeed gave no error")
+	}
+	if got := p.redirect.ProxyCgroups(); !slices.Equal(got, []uint64{p.proxyID}) {
+		t.Errorf("cgroups %v after a failed unpin, want [%d] kept for the retry", got, p.proxyID)
+	}
+	if err := os.RemoveAll(pin); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.redirect.ReplaceProxyCgroups(nil); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got := p.redirect.ProxyCgroups(); len(got) != 0 {
+		t.Errorf("cgroups %v after the retry", got)
 	}
 }

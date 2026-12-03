@@ -93,8 +93,10 @@ type Manager struct {
 	// proxyState is the outcome of the last refreshProxy (nil: none yet).
 	proxyState atomic.Pointer[proxyState]
 
-	// skipMu orders the container events' skip writes with the reconcile's.
+	// skipMu orders the container events' skip writes with the reconcile's;
+	// closed (under it) stops them once Close has begun.
 	skipMu sync.Mutex
+	closed bool
 }
 
 // parsedBypass is a pod's annotation value and its parse, kept so errors are reported once per change.
@@ -294,6 +296,9 @@ func (m *Manager) SkipContainer(cgroup uint64, on bool) error {
 	}
 	m.skipMu.Lock()
 	defer m.skipMu.Unlock()
+	if m.closed {
+		return nil
+	}
 	if on {
 		return m.redirect.SetSkip(cgroup)
 	}
@@ -435,6 +440,10 @@ func (m *Manager) BypassCounts() map[string]BypassCounts {
 // Close stops the loops and releases the handles. The redirect keeps running
 // from its pins, with the bindings, gate values and bypass entries as they are.
 func (m *Manager) Close() {
+	// Container events keep arriving: none may reach the redirect once it closes.
+	m.skipMu.Lock()
+	m.closed = true
+	m.skipMu.Unlock()
 	if m.names != nil && m.opts.DNSAnswers != nil {
 		m.opts.DNSAnswers.Set(nil)
 	}

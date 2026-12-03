@@ -301,3 +301,21 @@ func TestManagerLifecycle(t *testing.T) {
 	}
 	e.stop()
 }
+
+// TestManagerSkipAfterClose: a container event that arrives after Close does
+// not reach the closed redirect.
+func TestManagerSkipAfterClose(t *testing.T) {
+	e := newManagerEnv(t)
+	e.start()
+	m := e.m
+	if err := m.SkipContainer(42, true); err != nil {
+		t.Fatal(err)
+	}
+	e.stop()
+	if err := m.SkipContainer(43, true); err != nil {
+		t.Errorf("skip after Close: %v", err)
+	}
+	if err := m.SkipContainer(42, false); err != nil {
+		t.Errorf("unskip after Close: %v", err)
+	}
+}

@@ -55,8 +55,29 @@ func TestSandboxGatewayDeprecatedExemptKey(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"10.1.0.0/16"}, cfg.SandboxPolicyGateway.ProxyDeniedCIDRs)
 
+	// An explicitly empty new key is set too: the old list is not copied in.
+	cfg, err = loadGatewayConfig(t, `{"sandboxPolicyGatewayExemptCIDRs": ["10.0.0.0/16"], "sandboxPolicyGatewayProxyDeniedCIDRs": []}`)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.SandboxPolicyGateway.ProxyDeniedCIDRs)
+	t.Setenv("SANDBOXPOLICYGATEWAYPROXYDENIEDCIDRS", "")
+	cfg, err = loadGatewayConfig(t, `{}`)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.SandboxPolicyGateway.ProxyDeniedCIDRs, "set empty in the environment")
+
 	g = SandboxPolicyGatewayConfig{}
-	assert.Equal(t, "", g.Normalize(), "no note without the old key")
+	assert.Equal(t, "", g.Normalize(false), "no note without the old key")
+}
+
+// An ignored deprecated list is not validated; one that is read is, under its own key.
+func TestSandboxGatewayDeprecatedKeyValidation(t *testing.T) {
+	base := `"kubernetesMode": true, "sandboxPolicyEnabled": true, "sandboxPolicyContainerdSocket": "/run/containerd/containerd.sock", "sandboxPolicyGatewayEnabled": true`
+	cfg, err := loadGatewayConfig(t, `{`+base+`, "sandboxPolicyGatewayExemptCIDRs": ["obsolete"], "sandboxPolicyGatewayProxyDeniedCIDRs": ["10.1.0.0/16"]}`)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"10.1.0.0/16"}, cfg.SandboxPolicyGateway.ProxyDeniedCIDRs)
+	_, err = loadGatewayConfig(t, `{`+base+`, "sandboxPolicyGatewayExemptCIDRs": ["obsolete"]}`)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "sandboxPolicyGatewayExemptCIDRs")
+	}
 }
 
 func TestSandboxGatewayKeys(t *testing.T) {
@@ -94,6 +115,9 @@ func TestSandboxGatewayRefusals(t *testing.T) {
 		"timer":                            {`{` + base + `, "sandboxPolicyGatewayHealthyFor": "0s"}`, "sandboxPolicyGatewayHealthyFor"},
 		"exempt range":                     {`{` + base + `, "sandboxPolicyGatewayExemptCIDRs": ["10.0.0.0/33"]}`, "is not a CIDR"},
 		"proxy denied range":               {`{` + base + `, "sandboxPolicyGatewayProxyDeniedCIDRs": ["10.0.0.0/33"]}`, "sandboxPolicyGatewayProxyDeniedCIDRs"},
+		"zoned proxy denied address":       {`{` + base + `, "sandboxPolicyGatewayProxyDeniedCIDRs": ["fe80::1%eth0"]}`, "zoned"},
+		"zoned exempt address":             {`{` + base + `, "sandboxPolicyGatewayExemptCIDRs": ["fe80::1%eth0"]}`, "zoned"},
+		"zoned prefix":                     {`{` + base + `, "sandboxPolicyGatewayProxyDeniedCIDRs": ["fe80::%eth0/64"]}`, "sandboxPolicyGatewayProxyDeniedCIDRs"},
 		"empty proxy selector":             {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": ""}`, "sandboxPolicyGatewayProxyPodSelector"},
 		"bad proxy selector":               {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "a in ("}`, "sandboxPolicyGatewayProxyPodSelector"},
 		"negation-only proxy selector":     {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "!foo,app!=x"}`, "sandboxPolicyGatewayProxyPodSelector"},

@@ -565,9 +565,10 @@ func (e *env) reply(dir string, id uint64, network string, target netip.AddrPort
 	return "nothing"
 }
 
+// expectReply compares a reply; want "error" means the call was refused (EPERM).
 func (e *env) expectReply(name, got, want string) {
 	e.t.Helper()
-	if got != want && (want != "error" || !strings.HasPrefix(got, "error")) {
+	if got != want && (want != "error" || !strings.HasPrefix(got, "error") || !strings.Contains(got, "operation not permitted")) {
 		e.t.Errorf("%s: %q, want %q", name, got, want)
 	}
 }

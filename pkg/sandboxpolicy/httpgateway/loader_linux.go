@@ -60,9 +60,11 @@ var attachments = []struct {
 type Redirect struct {
 	coll  *ebpf.Collection
 	links []link.Link
-	// proxyLinks are the links on the gateway pod cgroups, by cgroup id, under proxyMu.
+	// proxyLinks are the links on the gateway pod cgroups, by cgroup id, and
+	// proxyUnpinned those whose pin failed, by program, under proxyMu.
 	proxyMu            sync.Mutex
 	proxyLinks         map[uint64][]link.Link
+	proxyUnpinned      map[uint64]map[string]link.Link
 	pinDir, cgroupRoot string
 	// limitFailed: the last ReplaceProxyLimit did not write everything.
 	limitFailed atomic.Bool
@@ -154,7 +156,7 @@ func (r *Redirect) Close() {
 			_ = l.Close()
 		}
 	}
-	r.proxyLinks = nil
+	r.proxyLinks, r.proxyUnpinned = nil, nil
 	r.proxyMu.Unlock()
 	if r.coll != nil {
 		r.coll.Close()

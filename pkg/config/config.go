@@ -288,21 +288,24 @@ type SandboxPolicyGatewayConfig struct {
 	ProxyPodSelector string `mapstructure:"sandboxPolicyGatewayProxyPodSelector"`
 	// ProxyAllowedDestinations: "ip:port", a CIDR or an IP the gateway pods may reach past their limit.
 	ProxyAllowedDestinations []string `mapstructure:"sandboxPolicyGatewayProxyAllowedDestinations"`
+	// deniedKey is the key ProxyDeniedCIDRs was read from ("": its own).
+	deniedKey string
 }
 
 // Normalize reads the deprecated sandboxPolicyGatewayExemptCIDRs as
-// sandboxPolicyGatewayProxyDeniedCIDRs, its original meaning, when only the
-// old key is set. It returns a deprecation note ("" when the old key is unset).
-func (g *SandboxPolicyGatewayConfig) Normalize() string {
+// sandboxPolicyGatewayProxyDeniedCIDRs, its original meaning, when the new key
+// is not configured (deniedSet false; an empty list configured counts as set).
+// It returns a deprecation note ("" when the old key is unset).
+func (g *SandboxPolicyGatewayConfig) Normalize(deniedSet bool) string {
 	if len(g.ExemptCIDRs) == 0 {
 		return ""
 	}
 	old := g.ExemptCIDRs
 	g.ExemptCIDRs = nil
-	if len(g.ProxyDeniedCIDRs) > 0 {
+	if deniedSet {
 		return "sandboxPolicyGatewayExemptCIDRs is deprecated and ignored because sandboxPolicyGatewayProxyDeniedCIDRs is set"
 	}
-	g.ProxyDeniedCIDRs = old
+	g.ProxyDeniedCIDRs, g.deniedKey = old, "sandboxPolicyGatewayExemptCIDRs"
 	return "sandboxPolicyGatewayExemptCIDRs is deprecated; read as sandboxPolicyGatewayProxyDeniedCIDRs (the gateway pods' deny list). It no longer exempts destinations from the redirect: every destination but loopback and link-local is redirected, and the bypass annotation is the only per-pod exception"
 }
 
@@ -324,12 +327,17 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 			return fmt.Errorf("%s must be positive, got %s", name, d)
 		}
 	}
-	for key, list := range map[string][]string{"sandboxPolicyGatewayProxyDeniedCIDRs": g.ProxyDeniedCIDRs, "sandboxPolicyGatewayExemptCIDRs": g.ExemptCIDRs} {
-		for _, c := range list {
-			if _, err := netip.ParsePrefix(c); err != nil {
-				if _, err := netip.ParseAddr(c); err != nil {
-					return fmt.Errorf("%s: %q is not a CIDR or an IP address", key, c)
-				}
+	deniedKey := g.deniedKey
+	if deniedKey == "" {
+		deniedKey = "sandboxPolicyGatewayProxyDeniedCIDRs"
+	}
+	for _, l := range []struct {
+		key  string
+		list []string
+	}{{deniedKey, g.ProxyDeniedCIDRs}, {"sandboxPolicyGatewayExemptCIDRs", g.ExemptCIDRs}} {
+		for _, c := range l.list {
+			if err := checkCIDROrIP(c); err != nil {
+				return fmt.Errorf("%s: %w", l.key, err)
 			}
 		}
 	}
@@ -341,6 +349,22 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 		if _, err := httpgateway.ParseProxyAllow(d); err != nil {
 			return fmt.Errorf("sandboxPolicyGatewayProxyAllowedDestinations: %w", err)
 		}
+	}
+	return nil
+}
+
+// checkCIDROrIP accepts a CIDR or an IP address without a zone: the gateway
+// limit matches addresses, not interfaces.
+func checkCIDROrIP(s string) error {
+	if _, err := netip.ParsePrefix(s); err == nil {
+		return nil
+	}
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return fmt.Errorf("%q is not a CIDR or an IP address", s)
+	}
+	if a.Zone() != "" {
+		return fmt.Errorf("%q: a zoned address is not supported", s)
 	}
 	return nil
 }
@@ -532,11 +556,16 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	if config.SandboxPolicyGateway.Enabled && !config.EnableSandboxPolicy {
 		return Config{}, fmt.Errorf("sandboxPolicyGatewayEnabled requires sandboxPolicyEnabled")
 	}
+	// The deprecated deny key is resolved first, so a list that is ignored is not validated.
+	deniedSet := viper.InConfig("sandboxPolicyGatewayProxyDeniedCIDRs")
+	if _, ok := os.LookupEnv("SANDBOXPOLICYGATEWAYPROXYDENIEDCIDRS"); ok {
+		deniedSet = true
+	}
+	if note := config.SandboxPolicyGateway.Normalize(deniedSet); note != "" {
+		logger.L().Warning(note)
+	}
 	if err := config.SandboxPolicyGateway.Validate(); err != nil {
 		return Config{}, err
-	}
-	if note := config.SandboxPolicyGateway.Normalize(); note != "" {
-		logger.L().Warning(note)
 	}
 	if config.EnableSandboxPolicy {
 		if !config.KubernetesMode {
