@@ -310,6 +310,78 @@ func TestServiceCloseDeliversVerdictsReportedDuringWithdrawal(t *testing.T) {
 	}
 }
 
+// Mapping and section verdicts queued before Close stops the exporters are
+// delivered, or counted as dropped when their receiver blocks past the drain
+// budget (each drain error is reported); none is lost without a count. The
+// exporters drain at the same time: blocked receivers hold Close for one
+// budget, not one per exporter.
+func TestServiceCloseDrainsMappingAndSectionExporters(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		mapping := &closeVerdictReceiver{received: make(chan utils.K8sEvent, 4)}
+		section := &closeVerdictReceiver{received: make(chan utils.K8sEvent, 4)}
+		if blocked {
+			mapping.gate, section.gate = make(chan struct{}), make(chan struct{})
+		}
+		s, b, reported := stopTestService(t, &stopRecordingWriter{})
+		var mu sync.Mutex
+		s.options.OnError = func(err error) { mu.Lock(); defer mu.Unlock(); *reported = append(*reported, err) }
+		receivers := &maps.SafeMap[utils.EventType, mapset.Set[containerwatcher.GenericEventReceiver]]{}
+		receivers.Set(utils.ExecAuthorizationEventType, mapset.NewSet[containerwatcher.GenericEventReceiver](mapping))
+		receivers.Set(utils.FileAuthorizationEventType, mapset.NewSet[containerwatcher.GenericEventReceiver](section))
+		var err error
+		if s.mappingExporter, err = sandboxpolicy.NewVerdictExporter(sandboxpolicy.ExporterOptions{Capacity: 8, Receivers: receivers}); err != nil {
+			t.Fatal(err)
+		}
+		if s.sectionExporter, err = sandboxpolicy.NewSectionExporter(sandboxpolicy.SectionExporterOptions{Capacity: 8, Receivers: receivers}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		b.onClose = func() {
+			for range 2 {
+				if err := s.mappingExporter.ReportVerdict(context.Background(), sandboxpolicy.Verdict{ContainerID: "exact-id", CgroupID: 42, MappingHook: "mmap_file"}); err != nil {
+					t.Errorf("mapping verdict refused: %v", err)
+				}
+				if err := s.sectionExporter.ReportSection(context.Background(), sandboxpolicy.NewFileVerdictEvent(sandboxpolicy.SectionVerdict{}, sandboxpolicy.Binding{}, sandboxpolicy.FileTarget{})); err != nil {
+					t.Errorf("section verdict refused: %v", err)
+				}
+			}
+		}
+		start := time.Now()
+		if err := s.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		elapsed := time.Since(start)
+		drainErr := func(name string) bool {
+			for _, err := range *reported {
+				if strings.Contains(err.Error(), name+" drain") && errors.Is(err, context.DeadlineExceeded) {
+					return true
+				}
+			}
+			return false
+		}
+		mappingStats, sectionStats := s.mappingExporter.Stats(), s.sectionExporter.Stats()
+		if !blocked && (len(mapping.received) != 2 || mappingStats.Delivered != 2 || mappingStats.Dropped != 0 ||
+			len(section.received) != 2 || sectionStats.Delivered != 2 || sectionStats.Dropped != 0 || drainErr("sandbox mapping verdict exporter") || drainErr("sandbox section verdict exporter")) {
+			t.Fatalf("mapping %+v, section %+v, errors %v", mappingStats, sectionStats, *reported)
+		}
+		// One event of each is held in its blocked receiver (counted when
+		// it returns); the one queued behind it is counted dropped.
+		if blocked {
+			if mappingStats.Delivered != 0 || mappingStats.Dropped != 1 || !drainErr("sandbox mapping verdict exporter") ||
+				sectionStats.Delivered != 0 || sectionStats.Dropped != 1 || !drainErr("sandbox section verdict exporter") {
+				t.Fatalf("blocked: mapping %+v, section %+v, errors %v", mappingStats, sectionStats, *reported)
+			}
+			if elapsed < sandboxpolicy.VerdictDrainTimeout || elapsed > sandboxpolicy.VerdictDrainTimeout*3/2 {
+				t.Fatalf("close took %s with two blocked exporters", elapsed)
+			}
+			close(mapping.gate)
+			close(section.gate)
+		}
+	}
+}
+
 // A receiver that never returns holds Close at most VerdictDrainTimeout, even
 // with a much longer ctx: Close still releases the runtime, and the verdict
 // queued behind it is counted dropped.
