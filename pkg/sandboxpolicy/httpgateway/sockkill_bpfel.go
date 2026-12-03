@@ -20,6 +20,7 @@ const (
 	sockkillMapBypass    = "bypass"
 	sockkillMapCfg       = "cfg"
 	sockkillMapListening = "listening"
+	sockkillMapPassive   = "passive"
 	sockkillMapSkip      = "skip"
 	sockkillProgGwKill   = "gw_kill"
 	sockkillVarBindingId = "binding_id"
@@ -81,6 +82,7 @@ type sockkillMapSpecs struct {
 	Bypass    *ebpf.MapSpec `ebpf:"bypass"`
 	Cfg       *ebpf.MapSpec `ebpf:"cfg"`
 	Listening *ebpf.MapSpec `ebpf:"listening"`
+	Passive   *ebpf.MapSpec `ebpf:"passive"`
 	Skip      *ebpf.MapSpec `ebpf:"skip"`
 }
 
@@ -118,6 +120,7 @@ type sockkillMaps struct {
 	Bypass    *ebpf.Map `ebpf:"bypass"`
 	Cfg       *ebpf.Map `ebpf:"cfg"`
 	Listening *ebpf.Map `ebpf:"listening"`
+	Passive   *ebpf.Map `ebpf:"passive"`
 	Skip      *ebpf.Map `ebpf:"skip"`
 }
 
@@ -127,6 +130,7 @@ func (m *sockkillMaps) Close() error {
 		m.Bypass,
 		m.Cfg,
 		m.Listening,
+		m.Passive,
 		m.Skip,
 	)
 }

@@ -259,8 +259,8 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		trust = s.options.AgentNamespace
 	}
 	proxy := s.newGatewayProxy()
-	// The node's pods answer which mesh proxy containers to skip.
-	mesh := &meshPods{}
+	// The node's pods answer which mesh proxy containers to skip; a newly cached marked pod asks for a reconcile.
+	mesh := &meshPods{onMarked: s.kickGateway}
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	if err := proxy.watch(watchCtx); err != nil {
 		stopWatch()
@@ -359,6 +359,13 @@ func (s *Service) gatewayInputs() *gatewayInputs {
 	return s.gatewayInputsVal
 }
 
+// kickGateway asks the running manager for a reconcile, so a skip is written without waiting for the next tick.
+func (s *Service) kickGateway() {
+	if m := s.gateway.Load(); m != nil {
+		m.Kick()
+	}
+}
+
 // meshProxyCgroups returns the cgroups of the node's running mesh proxy containers.
 func (s *Service) meshProxyCgroups() map[uint64]bool {
 	out := map[uint64]bool{}
@@ -367,7 +374,7 @@ func (s *Service) meshProxyCgroups() map[uint64]bool {
 	}
 	pods := s.gatewayMeshPods.Load()
 	s.options.Containers.ContainerRange(func(c *containercollection.Container) {
-		if c != nil && c.CgroupID != 0 && pods.meshProxy(c.K8s.Namespace, c.K8s.PodName, c.K8s.ContainerName) {
+		if c != nil && c.CgroupID != 0 && pods.meshProxy(c.K8s.Namespace, c.K8s.PodName, c.K8s.PodUID, c.K8s.ContainerName) {
 			out[c.CgroupID] = true
 		}
 	})
@@ -391,7 +398,7 @@ func (s *Service) skipMeshProxy(ev containercollection.PubSubEvent) {
 	switch ev.Type {
 	case containercollection.EventTypeAddContainer:
 		// Skipped only when the pod's mesh injected it.
-		if !s.gatewayMeshPods.Load().meshProxy(c.K8s.Namespace, c.K8s.PodName, c.K8s.ContainerName) {
+		if !s.gatewayMeshPods.Load().meshProxy(c.K8s.Namespace, c.K8s.PodName, c.K8s.PodUID, c.K8s.ContainerName) {
 			return
 		}
 		if err := manager.SkipContainer(c.CgroupID, true); err != nil {

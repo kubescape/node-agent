@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,7 +120,7 @@ func TestMeshProxyNeedsTheInjectionMark(t *testing.T) {
 		return false, nil, nil
 	})
 	e := &meshPods{}
-	if e.meshProxy("ns", "i", "istio-proxy") {
+	if e.meshProxy("ns", "i", "uid-i", "istio-proxy") {
 		t.Error("answered before the watch")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -130,14 +131,14 @@ func TestMeshProxyNeedsTheInjectionMark(t *testing.T) {
 	if len(listed) == 0 || listed[0] != "spec.nodeName=node-a" {
 		t.Errorf("pod lists %q, want them scoped to the node", listed)
 	}
-	if !e.meshProxy("ns", "i", "istio-proxy") {
+	if !e.meshProxy("ns", "i", "uid-i", "istio-proxy") {
 		t.Error("injected istio-proxy not a mesh proxy")
 	}
-	if e.meshProxy("ns", "p", "istio-proxy") || e.meshProxy("ns", "gone", "istio-proxy") {
+	if e.meshProxy("ns", "p", "uid-p", "istio-proxy") || e.meshProxy("ns", "gone", "uid-gone", "istio-proxy") {
 		t.Error("istio-proxy without the mark, or of an unknown pod, is a mesh proxy")
 	}
 	var none *meshPods
-	if none.meshProxy("ns", "i", "istio-proxy") {
+	if none.meshProxy("ns", "i", "uid-i", "istio-proxy") {
 		t.Error("a nil cache answered")
 	}
 }
@@ -167,6 +168,7 @@ func TestMeshProxyCgroups(t *testing.T) {
 		c := &containercollection.Container{CgroupID: id}
 		c.Runtime.ContainerID = name + pod
 		c.K8s.Namespace, c.K8s.PodName, c.K8s.ContainerName = "ns", pod, name
+		c.K8s.PodUID = "uid-" + pod
 		containers.AddContainer(c)
 	}
 	add(1, "i", "istio-proxy")
@@ -180,4 +182,83 @@ func TestMeshProxyCgroups(t *testing.T) {
 	if got := s.meshProxyCgroups(); len(got) != 1 || !got[1] {
 		t.Errorf("skip set %v, want only cgroup 1", got)
 	}
+}
+
+// A replacement pod with the same name does not inherit the old pod's mesh mark.
+func TestMeshProxyNeedsThePodUID(t *testing.T) {
+	istio := meshPod("i", map[string]string{"sidecar.istio.io/status": "x"}, nil)
+	e := &meshPods{}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.watch(ctx, fake.NewClientset(istio), "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if !e.meshProxy("ns", "i", "uid-i", "istio-proxy") {
+		t.Fatal("the injected pod's own proxy is not a mesh proxy")
+	}
+	if e.meshProxy("ns", "i", "uid-replacement", "istio-proxy") || e.meshProxy("ns", "i", "", "istio-proxy") {
+		t.Error("a container of another pod with the cached pod's name is a mesh proxy")
+	}
+	containers := &containercollection.ContainerCollection{}
+	for id, uid := range map[uint64]string{1: "uid-i", 2: "uid-replacement"} {
+		c := &containercollection.Container{CgroupID: id}
+		c.Runtime.ContainerID = uid
+		c.K8s.Namespace, c.K8s.PodName, c.K8s.ContainerName, c.K8s.PodUID = "ns", "i", "istio-proxy", uid
+		containers.AddContainer(c)
+	}
+	s := &Service{options: ServiceOptions{Containers: containers}}
+	s.gatewayMeshPods.Store(e)
+	if got := s.meshProxyCgroups(); len(got) != 1 || !got[1] {
+		t.Errorf("skip set %v, want only cgroup 1", got)
+	}
+}
+
+// The watch asks for a reconcile when its cache gains a marked pod, and only then.
+func TestMeshPodsAskForAReconcile(t *testing.T) {
+	istio := meshPod("i", map[string]string{"sidecar.istio.io/status": "x"}, nil)
+	client := fake.NewClientset(istio)
+	var kicks atomic.Int32
+	e := &meshPods{onMarked: func() { kicks.Add(1) }}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.watch(ctx, client, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	waitKicks := func(want int32) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for kicks.Load() < want && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		// Let a wrong extra event arrive before comparing.
+		time.Sleep(100 * time.Millisecond)
+		if got := kicks.Load(); got != want {
+			t.Fatalf("%d reconcile requests, want %d", got, want)
+		}
+	}
+	waitKicks(1) // the first list
+	pods := client.CoreV1().Pods("ns")
+	if _, err := pods.Create(ctx, meshPod("plain", nil, nil), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitKicks(1)
+	if _, err := pods.Create(ctx, meshPod("l", nil, map[string]string{"linkerd.io/control-plane-ns": "linkerd"}), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitKicks(2)
+	// The same pod with a new UID (a replacement seen as an update) counts as new.
+	replaced := meshPod("i", map[string]string{"sidecar.istio.io/status": "x"}, nil)
+	replaced.UID = "uid-i-2"
+	if _, err := pods.Update(ctx, replaced, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitKicks(3)
+	// An update that keeps the UID and the mark is not news.
+	replaced.Annotations["sidecar.istio.io/status"] = "y"
+	if _, err := pods.Update(ctx, replaced, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitKicks(3)
+	var s Service
+	s.kickGateway() // no manager yet: nothing to ask
 }

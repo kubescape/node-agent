@@ -17,8 +17,8 @@ import (
 // KillDirect destroys, in the network namespace of the calling thread, the
 // outbound TCP connections the redirect would now send to the gateway for this
 // binding: sockets whose cgroup the binding covers, to destinations that are
-// not loopback or link-local, not the gateway and not bypassed, and not from a
-// skipped cgroup. The caller enters the pod's network namespace first,
+// not loopback or link-local, not the gateway and not bypassed, not from a
+// skipped cgroup, and not accepted. The caller enters the pod's network namespace first,
 // on a locked OS thread.
 func (r *Redirect) KillDirect(binding uint32) (KillResult, error) {
 	spec, err := loadSockkill()
@@ -33,6 +33,7 @@ func (r *Redirect) KillDirect(binding uint32) (KillResult, error) {
 		MapBypass:   r.coll.Maps[MapBypass],
 		MapSkip:     r.coll.Maps[MapSkip],
 		"cfg":       r.coll.Maps["cfg"],
+		"passive":   r.coll.Maps["passive"],
 	}})
 	if err != nil {
 		if errors.Is(err, ebpf.ErrNotSupported) {

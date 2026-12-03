@@ -160,7 +160,7 @@ func TestAPIServerAllow(t *testing.T) {
 
 // TestGatewayProxySpecConfiguredDeny: sandboxPolicyGatewayProxyDeniedCIDRs
 // joins the default deny set, needs no cluster range read, and a range that
-// does not parse is reported.
+// does not parse is reported and keeps the gateway not ready.
 func TestGatewayProxySpecConfiguredDeny(t *testing.T) {
 	client := fake.NewSimpleClientset(proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning))
 	client.PrependReactor("*", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
@@ -184,11 +184,15 @@ func TestGatewayProxySpecConfiguredDeny(t *testing.T) {
 	if denies(spec, "198.51.100.10") || denies(spec, "10.1.0.1") {
 		t.Error("an address outside the configured range is denied")
 	}
-	if len(spec.NotReady) != 0 {
-		t.Errorf("not ready %v", spec.NotReady)
+	if len(spec.NotReady) != 1 || !strings.Contains(spec.NotReady[0], "nope") {
+		t.Errorf("not ready %v, want the range that does not parse", spec.NotReady)
 	}
 	if len(reported) != 1 || !strings.Contains(reported[0].Error(), "nope") {
 		t.Errorf("reported %v, want the range that does not parse", reported)
+	}
+	g.extraDeny = []string{"10.0.0.0/16"}
+	if spec, err := g.spec(context.Background()); err != nil || len(spec.NotReady) != 0 {
+		t.Errorf("valid ranges: not ready %v, %v", spec.NotReady, err)
 	}
 }
 

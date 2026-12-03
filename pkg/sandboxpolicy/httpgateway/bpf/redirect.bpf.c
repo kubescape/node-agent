@@ -16,7 +16,8 @@
 //   cgroup/sendmsg4, sendmsg6  the same refusal for unconnected UDP.
 //   sockops                    when the connection is established the record
 //       moves to `conns`, keyed by the socket's local address and port; it is
-//       deleted when the socket closes.
+//       deleted when the socket closes. Every accepted socket below the attach
+//       point, bound or not, is marked in `passive`.
 //
 // Checked in this order, each one leaving the call alone: loopback, unspecified
 // and link-local destinations (IPv4 and IPv6), a task whose own cgroup is in
@@ -131,6 +132,14 @@ struct {
 	__type(key, __u64);
 	__type(value, __u8);
 } skip SEC(".maps");
+
+// Accepted (passive) TCP sockets, marked when they are established: the kill leaves them alone.
+struct {
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, __u8);
+} passive SEC(".maps");
 
 // Connections between connect and establish, by socket cookie.
 struct {
@@ -414,12 +423,18 @@ int gw_sockops(struct bpf_sock_ops *skops)
 	__u32 w3 = skops->local_ip6[3];
 	__u32 port = skops->local_port; // host order
 	__u32 state = skops->args[1];
+	struct bpf_sock *sk = skops->sk;
 	__u32 addr[4] = { 0, 0, V4_MAPPED, 0 };
 	struct conn_key k = {};
 	struct conn *c;
 	__u64 cookie;
 
 	asm volatile("" : "+r"(local4), "+r"(w0), "+r"(w1), "+r"(w2), "+r"(w3));
+	if (op == BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB) {
+		if (sk)
+			bpf_sk_storage_get(&passive, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
+		return 1;
+	}
 	if (op != BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB &&
 	    !(op == BPF_SOCK_OPS_STATE_CB && state == BPF_TCP_CLOSE))
 		return 1;

@@ -13,10 +13,14 @@
 //
 // Left alone, as by the connect hook: loopback and link-local destinations,
 // the gateway listener itself (where redirected connections go), live
-// `bypass` entries of the binding, and sockets of a cgroup in `skip`. Inbound connections are left alone too: the
-// iterator runs twice, first noting the namespace's listening ports, then
-// killing, and a socket whose local port is listened on is accepted, not
-// connected.
+// `bypass` entries of the binding, and sockets of a cgroup in `skip`. Inbound
+// connections are left alone too: a socket the redirect's sockops program
+// marked in `passive` when it was accepted, also after its listener closed.
+// A socket accepted before the redirect was loaded has no mark; for it the
+// iterator runs twice, first noting the namespace's listeners, then killing,
+// and a socket on a listener's family, address and port is taken as
+// accepted. A wildcard IPv6 listener counts for IPv4-mapped sockets only when
+// it is not IPV6_V6ONLY.
 //
 // The iterator walks the network namespace of the task that opens it, so the
 // loader opens it inside the pod's network namespace. It needs
@@ -65,6 +69,7 @@ struct sock_common {
 	__u16 skc_num;
 	unsigned short skc_family;
 	volatile unsigned char skc_state;
+	unsigned char skc_ipv6only : 1;
 } __attribute__((preserve_access_index));
 
 struct kernfs_node {
@@ -90,6 +95,8 @@ struct bpf_iter__tcp {
 	struct sock_common *sk_common;
 } __attribute__((preserve_access_index));
 
+struct tcp_sock;
+
 extern int bpf_sock_destroy(struct sock_common *sk) __ksym;
 
 struct binding {
@@ -99,12 +106,17 @@ struct binding {
 	__u8 pad[2];
 };
 
-// A listening socket's local address (all zero for a wildcard) and port (host order).
+// A listening socket's local address (all zero for a wildcard), port (host order) and family.
 struct listen_key {
 	__u32 addr[4];
 	__u16 port;
-	__u8 pad[2];
+	__u8 family;
+	__u8 pad;
 };
+
+// What a wildcard IPv6 listener accepts: IPv4-mapped peers unless V6ONLY, real IPv6 unless bound to ::ffff:0.0.0.0.
+#define ACCEPTS_MAPPED 1
+#define ACCEPTS_V6 2
 
 struct bypass_key {
 	__u32 prefixlen;
@@ -157,7 +169,14 @@ struct {
 	__type(value, struct config);
 } cfg SEC(".maps");
 
-// Listening addresses and ports of the namespace, filled by the first pass.
+struct {
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, __u8);
+} passive SEC(".maps");
+
+// Listening addresses and ports of the namespace, filled by the first pass, with what each accepts.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 4096);
@@ -234,9 +253,12 @@ static __always_inline int owned(struct sock_common *sk)
 	return 0;
 }
 
-// local_key fills k with the socket's local address (all zero for a wildcard) and port.
-static __always_inline void local_key(struct sock_common *sk, struct listen_key *k)
+// local_key fills k with the local address (all zero for a wildcard), port and family; it reports an IPv4 or IPv4-mapped address.
+static __always_inline int local_key(struct sock_common *sk, struct listen_key *k)
 {
+	int mapped;
+
+	k->family = sk->skc_family;
 	if (bpf_core_field_exists(sk->skc_v6_rcv_saddr) && sk->skc_family == AF_INET6) {
 		k->addr[0] = sk->skc_v6_rcv_saddr.in6_u.u6_addr32[0];
 		k->addr[1] = sk->skc_v6_rcv_saddr.in6_u.u6_addr32[1];
@@ -246,11 +268,13 @@ static __always_inline void local_key(struct sock_common *sk, struct listen_key 
 		k->addr[2] = V4_MAPPED;
 		k->addr[3] = sk->skc_rcv_saddr;
 	}
+	mapped = k->addr[0] == 0 && k->addr[1] == 0 && k->addr[2] == V4_MAPPED;
 	// 0.0.0.0, ::ffff:0.0.0.0 and :: are the wildcard.
 	if (k->addr[0] == 0 && k->addr[1] == 0 && (k->addr[2] == 0 || k->addr[2] == V4_MAPPED) &&
 	    k->addr[3] == 0)
 		k->addr[2] = 0;
 	k->port = sk->skc_num;
+	return mapped;
 }
 
 SEC("iter/tcp")
@@ -259,8 +283,10 @@ int gw_kill(struct bpf_iter__tcp *ctx)
 	struct sock_common *sk = ctx->sk_common;
 	__u32 a[4] = { 0, 0, V4_MAPPED, 0 };
 	struct listen_key lk = {};
+	struct tcp_sock *tp;
 	__u64 cgroup = 0;
-	__u8 one = 1;
+	__u8 accepts, *have;
+	int mapped;
 	__u8 state;
 
 	if (!sk)
@@ -268,10 +294,20 @@ int gw_kill(struct bpf_iter__tcp *ctx)
 	if (sk->skc_family != AF_INET && sk->skc_family != AF_INET6)
 		return 0;
 	state = sk->skc_state;
-	local_key(sk, &lk);
+	mapped = local_key(sk, &lk);
 	if (phase == 0) {
-		if (state == TCP_LISTEN)
-			bpf_map_update_elem(&listening, &lk, &one, BPF_ANY);
+		if (state != TCP_LISTEN)
+			return 0;
+		accepts = ACCEPTS_MAPPED | ACCEPTS_V6;
+		if (sk->skc_family == AF_INET6 && BPF_CORE_READ_BITFIELD(sk, skc_ipv6only))
+			accepts = ACCEPTS_V6;
+		else if (sk->skc_family == AF_INET6 && mapped)
+			accepts = ACCEPTS_MAPPED; // ::ffff:0.0.0.0, which local_key made the wildcard
+		// Listeners sharing a key (SO_REUSEPORT) accept what any of them does.
+		have = bpf_map_lookup_elem(&listening, &lk);
+		if (have)
+			accepts |= *have;
+		bpf_map_update_elem(&listening, &lk, &accepts, BPF_ANY);
 		return 0;
 	}
 	if (state == TCP_TIME_WAIT || state == TCP_CLOSE || state == TCP_LISTEN ||
@@ -280,10 +316,16 @@ int gw_kill(struct bpf_iter__tcp *ctx)
 	if (!owned(sk))
 		return 0;
 	seen += 1;
+	// Marked by the redirect when the kernel established it as accepted.
+	tp = bpf_skc_to_tcp_sock(sk);
+	if (tp && bpf_sk_storage_get(&passive, tp, 0, 0))
+		return 0;
 	if (bpf_map_lookup_elem(&listening, &lk))
 		return 0;
 	__builtin_memset(lk.addr, 0, sizeof(lk.addr));
-	if (bpf_map_lookup_elem(&listening, &lk))
+	have = bpf_map_lookup_elem(&listening, &lk);
+	// An IPv4 socket is accepted only by an IPv4 listener (its family is in the key).
+	if (have && (sk->skc_family == AF_INET || (*have & (mapped ? ACCEPTS_MAPPED : ACCEPTS_V6))))
 		return 0;
 	// An IPv6 socket's destination as it is: IPv4-mapped on a dual-stack
 	// socket, or real IPv6. An IPv4 socket's in its mapped form.

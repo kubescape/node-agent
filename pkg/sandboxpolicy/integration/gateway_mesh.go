@@ -71,19 +71,44 @@ func meshKeys(m map[string]string, labels bool) map[string]string {
 type meshPods struct {
 	// pods is the watch's cache (nil before the watch).
 	pods cache.Indexer
+	// onMarked, when set, runs each time the cache gains a pod with a mesh mark.
+	onMarked func()
 }
 
-// meshProxy reports whether a container is a mesh proxy its pod's mesh injected.
-func (e *meshPods) meshProxy(namespace, pod, container string) bool {
-	if e == nil || e.pods == nil {
+// meshProxy reports whether a container is a mesh proxy its pod's mesh injected; the cached pod must have the container's pod UID.
+func (e *meshPods) meshProxy(namespace, pod, uid, container string) bool {
+	if e == nil || e.pods == nil || uid == "" {
 		return false
 	}
 	obj, ok, err := e.pods.GetByKey(namespace + "/" + pod)
 	if err != nil || !ok {
 		return false
 	}
-	p, _ := obj.(*corev1.Pod)
+	p, ok := obj.(*corev1.Pod)
+	if !ok || string(p.UID) != uid {
+		return false
+	}
 	return meshProxyOf(p, container)
+}
+
+// meshMarked reports whether a pod carries any mesh's injection mark.
+func meshMarked(pod *corev1.Pod) bool {
+	for _, mark := range meshProxyContainers {
+		if pod != nil && mark.injected(pod.Annotations, pod.Labels) {
+			return true
+		}
+	}
+	return false
+}
+
+// markedChange reports whether an update gives the cache a marked pod it did not have.
+func markedChange(oldObj, newObj any) bool {
+	n, _ := newObj.(*corev1.Pod)
+	if !meshMarked(n) {
+		return false
+	}
+	o, _ := oldObj.(*corev1.Pod)
+	return !meshMarked(o) || o.UID != n.UID
 }
 
 // slimPod keeps only what the mesh marks read, so the cache stays small.
@@ -105,6 +130,23 @@ func (e *meshPods) watch(ctx context.Context, client kubernetes.Interface, node 
 			o.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", node).String()
 		}))
 	informer := factory.Core().V1().Pods().Informer()
+	if e.onMarked != nil {
+		onMarked := e.onMarked
+		if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc: func(obj any) {
+				if p, _ := obj.(*corev1.Pod); meshMarked(p) {
+					onMarked()
+				}
+			},
+			UpdateFunc: func(oldObj, newObj any) {
+				if markedChange(oldObj, newObj) {
+					onMarked()
+				}
+			},
+		}); err != nil {
+			return fmt.Errorf("watch the node's pods: %w", err)
+		}
+	}
 	factory.Start(ctx.Done())
 	waitCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()

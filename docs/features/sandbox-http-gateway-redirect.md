@@ -108,7 +108,12 @@ mesh's injector sets, the annotation `sidecar.istio.io/status` for
 `linkerd.io/control-plane-ns` for `linkerd-proxy`. A container with one of the
 names in a pod without its mesh's mark is redirected like any other. The marks
 are read from a watch of the node's pods (field selector `spec.nodeName`),
-which keeps only those keys. Each
+which keeps only those keys and the pod UID. The cached pod must have the
+container's pod UID, so a replacement pod with the same name does not inherit
+the old pod's mark while the cache still holds the old pod. When the watch
+gains a marked pod (a new one, or one whose UID changed), it asks for a
+reconcile, so a proxy that started before its pod reached the cache gets its
+entry without waiting for the next refresh. Each
 reconcile also rewrites the map from the running containers. The connect
 programs look at the task's own cgroup in `skip` before they look for a
 binding, so the pod cgroup stays bound and a container that starts later is
@@ -442,9 +447,20 @@ cluster DNS ClusterIP are reachable without an entry.
 When a deny write fails (the map holds 65,536 entries) and the new set fits,
 the old entries the new set no longer has are removed to make room, except
 any that overlaps a write still failing, and the failed writes are tried
-again. A set that cannot fit removes nothing. If a write still fails, no old
-deny entry is removed in that pass and the gate counts the gateway as down
-until a later write succeeds; stale allow entries are still removed. After
+again. If the map is still full because every old entry overlaps a failed
+write (old `/32` entries under a new `/8`), old entries are swapped for the
+failed writes one at a time: an old entry that a new prefix covers is
+deleted and that prefix is written in its slot right after, so the only
+range left undenied is that one entry, for the time between the two
+writes; the other entries under the prefix are removed once it is in. When
+the only old entries are wider than the new prefixes (a range narrowed), the
+same swap leaves the new prefixes under the deleted entry undenied until
+they are written in the same pass. A swap whose write fails puts the
+deleted entry back. A set that cannot fit removes nothing. If a write still
+fails, no other old deny entry is removed in that pass and the gate counts
+the gateway as down until a later write succeeds; stale allow entries are
+still removed. A configured deny range that does not parse is reported and
+also counts the gateway as down, since that range is not denied. After
 every start the limit counts as not written until this process has written it
 once, since a pinned map may hold a partial write. The gateway pods come from
 an informer cache.
@@ -512,12 +528,23 @@ destination is read in full, so a real IPv6 connection made while the gate
 failed open matches as well as an IPv4 or IPv4-mapped one. Sockets that are
 not live connections (TIME_WAIT and the like) are skipped.
 
-The iterator runs twice over the namespace: the first pass notes the
-listening addresses and ports, and the second leaves alone every socket whose
-local address and port a listener has, or whose port a wildcard listener
-(`0.0.0.0`, `::`) has. Those are inbound connections the pod accepted, not
-ones it made. An outbound socket bound to a port that a listener on another
-address uses is still killed. The application reconnects and the new
+Inbound connections the pod accepted are left alone. The redirect's sockops
+program marks every socket the kernel establishes as accepted (passive)
+below the attach point, bound pod or not, in the `passive` socket-storage
+map; the mark lives as long as the socket, so an accepted connection stays
+open after its listener closes, and a connection the pod made never carries
+it. A socket accepted before the redirect was first loaded has no mark; for
+those the iterator runs twice over the namespace: the first pass notes the
+listeners' family, address and port, and the second leaves alone a socket
+of the same family on a listener's address and port, or on a wildcard
+listener's port (`0.0.0.0` for IPv4 sockets, `::` for IPv6 sockets). An
+accepted socket has its listener's family, so a dual-stack `::` listener's
+IPv4 connections are IPv6 sockets with an IPv4-mapped address and still
+match it, while an `IPV6_V6ONLY` `::` listener does not match an
+IPv4-mapped socket, and a `0.0.0.0` listener does not match an IPv6 socket.
+An outbound socket bound to a port that a listener on another address, or
+of another family, uses is still killed. An unmarked accepted socket whose
+listener has closed is killed. The application reconnects and the new
 connection is redirected.
 
 The iterator walks the network namespace of the thread that runs it. It needs
@@ -554,7 +581,7 @@ the lookup the connect programs make are in
 `docs/features/sandbox-gateway-bypass.md`. The redirect object declares the
 same map, so both open one pin.
 
-The directory also holds the loader's own maps (`pending`, `cfg`, `stats`,
+The directory also holds the loader's own maps (`pending`, `cfg`, `stats`, `passive`,
 `proxy_deny`, `proxy_allow`, `proxy_stats`), one `link_<program>` pin per
 attachment at the pods cgroup, and one `link_proxy_<cgroup id>_<program>` pin per
 gateway pod attachment. They are not part of the contract.
@@ -583,7 +610,10 @@ interface. They cover the redirect on any port, in-cluster destinations (a
 pod IP and a ClusterIP go to the gateway), the bypass lookup with its expiry, the skip, an unbound pod, the bind rule, the move of
 the attach point, real IPv6, and the kill, which counts and closes only
 the test's own bound cgroups' sockets, so other sockets in the namespace (a CI
-runner's) do not change the result. The hook-order test also needs BPF
+runner's) do not change the result. The kill tests include accepted
+connections whose listener closed, and listeners of each family
+(`TestKillListenerFamilies` drops the passive mark to test the listener pass).
+`TestReplaceKeys*` check the deny map replacement on a full map. The hook-order test also needs BPF
 LSM to be active, and the kill tests need Linux 6.5.
 `TestProxyPassthroughThroughEnvoy` runs only when `HTTPGW_TEST_ENVOY` names an
 Envoy binary.

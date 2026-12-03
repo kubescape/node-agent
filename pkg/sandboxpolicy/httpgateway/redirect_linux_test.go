@@ -91,7 +91,7 @@ func TestMain(m *testing.M) {
 func runClient(spec string) {
 	parts := strings.Split(spec, ",")
 	if parts[0] == "serve" {
-		serveHeld(parts[1])
+		serveHeld(parts[1], parts[2])
 		return
 	}
 	count, _ := strconv.Atoi(parts[2])
@@ -115,9 +115,25 @@ func runClient(spec string) {
 }
 
 // serveHeld listens on addr, says "ready", and answers "served" to each
-// connection, keeping it until the other side ends it.
-func serveHeld(addr string) {
-	l, err := net.Listen("tcp4", addr)
+// connection, keeping it until the other side ends it. opts, joined by "+":
+// v6only (a tcp6 listener), dual (a dual-stack one), once (close the listener
+// after the first accept), unmark=<pinned passive map> (drop the accepted
+// socket's passive mark, as for a socket accepted before the redirect loaded).
+func serveHeld(addr, opts string) {
+	network, once, unmark := "tcp4", false, ""
+	for _, o := range strings.Split(opts, "+") {
+		switch {
+		case o == "v6only":
+			network = "tcp6"
+		case o == "dual":
+			network = "tcp"
+		case o == "once":
+			once = true
+		case strings.HasPrefix(o, "unmark="):
+			unmark = strings.TrimPrefix(o, "unmark=")
+		}
+	}
+	l, err := net.Listen(network, addr)
 	if err != nil {
 		fmt.Println("listen:", err)
 		return
@@ -128,27 +144,64 @@ func serveHeld(addr string) {
 		if err != nil {
 			return
 		}
+		if once {
+			_ = l.Close()
+		}
 		go func() {
 			defer func() { _ = c.Close() }()
 			r := bufio.NewReader(c)
 			_, _ = r.ReadString('\n')
-			_, _ = c.Write([]byte("served\n"))
+			reply := "served"
+			if unmark != "" {
+				if err := dropPassiveMark(c, unmark); err != nil {
+					reply = "unmark: " + err.Error()
+				}
+			}
+			_, _ = c.Write([]byte(reply + "\n"))
 			_, _ = r.ReadString('\n')
 		}()
+		if once {
+			select {}
+		}
 	}
+}
+
+// dropPassiveMark deletes the accepted socket's entry in the pinned passive map.
+func dropPassiveMark(c net.Conn, path string) error {
+	m, err := ebpf.LoadPinnedMap(path, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = m.Close() }()
+	rc, err := c.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		return err
+	}
+	var derr error
+	if err := rc.Control(func(fd uintptr) { derr = m.Delete(int32(fd)) }); err != nil {
+		return err
+	}
+	return derr
 }
 
 func dialOnce(network string, target netip.AddrPort, pid int) (string, error) {
 	family, typ := unix.AF_INET, unix.SOCK_STREAM
-	var sa unix.Sockaddr
-	var src *unix.SockaddrInet4
-	if rest, ok := strings.CutPrefix(network, "hold4@"); ok {
+	var sa, src unix.Sockaddr
+	if kind, rest, ok := strings.Cut(network, "@"); ok {
+		// hold4@, hold6@ and holdmapped@ bind the socket to this local address first.
 		ap := netip.MustParseAddrPort(rest)
-		src = &unix.SockaddrInet4{Port: int(ap.Port()), Addr: ap.Addr().As4()}
-		network = "hold4"
+		switch kind {
+		case "hold4":
+			src = &unix.SockaddrInet4{Port: int(ap.Port()), Addr: ap.Addr().As4()}
+		case "hold6":
+			src = &unix.SockaddrInet6{Port: int(ap.Port()), Addr: ap.Addr().As16()}
+		case "holdmapped":
+			src = &unix.SockaddrInet6{Port: int(ap.Port()), Addr: v4Mapped(ap.Addr())}
+		}
+		network = kind
 	}
 	switch network {
-	case "mapped":
+	case "mapped", "holdmapped":
 		family = unix.AF_INET6
 		sa = &unix.SockaddrInet6{Port: int(target.Port()), Addr: v4Mapped(target.Addr())}
 	case "tcp6", "hold6":
@@ -192,7 +245,7 @@ func dialOnce(network string, target netip.AddrPort, pid int) (string, error) {
 		return "", fmt.Errorf("read: %w", err)
 	}
 	reply := strings.TrimSpace(string(buf[:n]))
-	if network != "hold4" && network != "hold6" {
+	if network != "hold4" && network != "hold6" && network != "holdmapped" {
 		return reply, nil
 	}
 	// Say where the connection went, then wait for its end.
@@ -1205,6 +1258,12 @@ func (e *env) hold(dir string, id uint64, target netip.AddrPort, wantReply strin
 // serveIn runs a listener on addr in the cgroup at dir; connect opens a
 // connection to it from the test process and returns whether it is still open.
 func (e *env) serveIn(dir string, addr netip.AddrPort) (connect func(netip.AddrPort) func() string) {
+	e.t.Helper()
+	return e.serveInWith(dir, addr, "")
+}
+
+// serveInWith is serveIn with serveHeld's options.
+func (e *env) serveInWith(dir string, addr netip.AddrPort, opts string) (connect func(netip.AddrPort) func() string) {
 	t := e.t
 	t.Helper()
 	cg, err := os.Open(dir)
@@ -1213,7 +1272,7 @@ func (e *env) serveIn(dir string, addr netip.AddrPort) (connect func(netip.AddrP
 	}
 	defer func() { _ = cg.Close() }()
 	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=serve,%s,0", clientEnv, addr), "GODEBUG=asyncpreemptoff=1")
+	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=serve,%s,%s", clientEnv, addr, opts), "GODEBUG=asyncpreemptoff=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(cg.Fd())}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -1525,5 +1584,98 @@ func TestKillNativeIPv6(t *testing.T) {
 	}
 	if got := held(); got != resetReply {
 		t.Errorf("the IPv6 connection after the kill: %q, want a reset", got)
+	}
+}
+
+// TestKillAcceptedAfterListenerCloses: a connection the pod accepted stays
+// open after its listener is closed, while the pod's outbound connection is reset.
+func TestKillAcceptedAfterListenerCloses(t *testing.T) {
+	e := newEnv(t)
+	_, podID := e.mkcgroup("pod")
+	dir, id := e.mkcgroup("pod/ctr")
+	at := netip.AddrPortFrom(otherHost, 18470)
+	accepted := e.serveInWith(dir, at, "once")(at)
+	outbound := e.hold(dir, id, netip.AddrPortFrom(extHost, 443), "direct")
+	if err := e.redirect.SetBinding(podID, Binding{ID: 9}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.redirect.KillDirect(9)
+	if errors.Is(err, ErrKillUnsupported) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := accepted(); got != "still open" {
+		t.Errorf("accepted connection with its listener closed: %q", got)
+	}
+	if got := outbound(); got != resetReply {
+		t.Errorf("outbound connection: %q, want a reset", got)
+	}
+	if res.Destroyed != 1 {
+		t.Errorf("destroyed %d of %d seen, want 1", res.Destroyed, res.Seen)
+	}
+}
+
+// TestKillListenerFamilies: for sockets with no passive mark (accepted before
+// the redirect loaded), a listener protects only the sockets it can have
+// accepted. A dual-stack [::] listener's IPv4 connection and a 0.0.0.0
+// listener's stay open; an outbound IPv4 or IPv4-mapped socket on a V6ONLY
+// [::] listener's port, and an outbound IPv6 socket on a 0.0.0.0 listener's
+// port, are reset.
+func TestKillListenerFamilies(t *testing.T) {
+	e := newEnv(t)
+	_, podID := e.mkcgroup("pod")
+	dir, id := e.mkcgroup("pod/ctr")
+	unmark := "unmark=" + filepath.Join(e.pinDir, "passive")
+	ext := netip.AddrPortFrom(extHost, 443)
+	wild6 := func(port uint16) netip.AddrPort { return netip.AddrPortFrom(netip.IPv6Unspecified(), port) }
+	wild4 := func(port uint16) netip.AddrPort { return netip.AddrPortFrom(netip.IPv4Unspecified(), port) }
+	other := func(port uint16) netip.AddrPort { return netip.AddrPortFrom(otherHost, port) }
+	// Outbound connections go direct while the gate fails open.
+	if err := e.redirect.SetBinding(podID, Binding{ID: 9, Gate: GateFailingOpen}); err != nil {
+		t.Fatal(err)
+	}
+	dual := e.serveInWith(dir, wild6(18471), "dual+"+unmark)(other(18471))
+	v4 := e.serveInWith(dir, wild4(18472), unmark)(other(18472))
+	// Positive control: an unmarked connection whose listener closed is reset.
+	orphan := e.serveInWith(dir, other(18476), "once+"+unmark)(other(18476))
+	e.serveInWith(dir, wild6(18473), "v6only")
+	from4 := e.holdFrom(dir, id, other(18473), ext, "direct")
+	e.serveInWith(dir, wild6(18474), "v6only")
+	fromMapped := e.holdNet(dir, id, "holdmapped@"+other(18474).String(), ext, "direct")
+	reset := map[string]func() string{"IPv4 on a V6ONLY listener's port": from4, "IPv4-mapped on a V6ONLY listener's port": fromMapped}
+	if ipv6Ready(t) {
+		ext6 := netip.AddrPortFrom(ext6Host, 443)
+		e.serve6(ext6, "direct6")
+		e.serveInWith(dir, wild4(18475), "")
+		reset["IPv6 on a 0.0.0.0 listener's port"] = e.holdNet(dir, id, "hold6@"+netip.AddrPortFrom(ext6Host, 18475).String(), ext6, "direct6")
+	}
+	if err := e.redirect.SetBinding(podID, Binding{ID: 9, Gate: GateRecovering}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.redirect.KillDirect(9)
+	if errors.Is(err, ErrKillUnsupported) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, ended := range map[string]func() string{"dual-stack listener's IPv4": dual, "0.0.0.0 listener's": v4} {
+		if got := ended(); got != "still open" {
+			t.Errorf("%s accepted connection: %q", name, got)
+		}
+	}
+	for name, ended := range reset {
+		if got := ended(); got != resetReply {
+			t.Errorf("%s: %q, want a reset", name, got)
+		}
+	}
+	// Seen from the peer: the destroyed accepted socket sent a reset.
+	if got := orphan(); !strings.Contains(got, "reset by peer") {
+		t.Errorf("unmarked accepted connection with its listener closed: %q, want a reset", got)
+	}
+	if int(res.Destroyed) != len(reset)+1 {
+		t.Errorf("destroyed %d of %d seen, want %d", res.Destroyed, res.Seen, len(reset)+1)
 	}
 }

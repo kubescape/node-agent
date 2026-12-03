@@ -190,6 +190,8 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 	deny, bad := httpgateway.ProxyDenySet(g.extraDeny)
 	if len(bad) > 0 {
 		g.report(fmt.Errorf("gateway pod limit: denied ranges that do not parse: %v", bad))
+		// A deny entry that is not in the kernel is lost protection: the gateway counts as down.
+		out.NotReady = append(out.NotReady, fmt.Sprintf("gateway deny list has entries that do not parse: %v", bad))
 	}
 	out.Deny = deny
 	out.Allow = slices.Clone(g.allow)

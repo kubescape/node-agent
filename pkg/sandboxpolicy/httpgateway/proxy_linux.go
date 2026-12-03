@@ -101,31 +101,37 @@ func (r *Redirect) ReplaceProxyLimit(spec ProxySpec) error {
 		allow[encodeProxyAllowKey(a)] = 1
 	}
 	err := errors.Join(
-		replaceKeys(r.coll.Maps["proxy_deny"], deny, true, denyOverlaps),
+		replaceKeys(r.coll.Maps["proxy_deny"], deny, true, denyRelation),
 		replaceKeys(r.coll.Maps["proxy_allow"], allow, false, nil),
 	)
 	r.limitFailed.Store(err != nil)
 	return err
 }
 
-// denyOverlaps reports whether two deny keys share an address.
-func denyOverlaps(a, b [ProxyDenyKeySize]byte) bool {
+// denyRelation reports whether deny keys a and b share an address, and whether a lies inside b.
+func denyRelation(a, b [ProxyDenyKeySize]byte) (overlap, inside bool) {
 	pa, errA := decodePrefixKey(a[:])
 	pb, errB := decodePrefixKey(b[:])
-	return errA != nil || errB != nil || overlapsInKernel(pa, pb)
+	if errA != nil || errB != nil {
+		return true, false
+	}
+	ka, kb := kernelPrefix(pa), kernelPrefix(pb)
+	return ka.Overlaps(kb), ka.Overlaps(kb) && ka.Bits() >= kb.Bits()
 }
 
 // LimitFailed reports whether the last ReplaceProxyLimit left the limit not as asked.
 func (r *Redirect) LimitFailed() bool { return r.limitFailed.Load() }
 
-// replaceKeys writes want and then removes every other entry. With
-// holdOnFailure, a failed write keeps every old entry (a stale deny entry
-// fails closed), except that when want fits in the map, the old entries that
-// overlap no failed key are removed to make room and the failed writes are
-// retried once. An old entry that overlaps a failed key stays until that key
-// is written.
-func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, holdOnFailure bool, overlaps func(a, b K) bool) error {
-	var errs []error
+// keyStore is what replaceKeys writes to: an *ebpf.Map.
+type keyStore interface {
+	Put(key, value any) error
+	Delete(key any) error
+	MaxEntries() uint32
+	String() string
+}
+
+// replaceKeys writes want into m and then removes every other entry.
+func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, holdOnFailure bool, relation func(a, b K) (overlap, inside bool)) error {
 	have := map[K]uint8{}
 	var k K
 	var v uint8
@@ -136,48 +142,95 @@ func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, holdOnFailure bool
 	if err := it.Err(); err != nil {
 		return fmt.Errorf("httpgateway: read %s: %w", m.String(), err)
 	}
-	failed := map[K]uint8{}
+	return replaceKeysIn(m, have, want, holdOnFailure, relation)
+}
+
+// replaceKeysIn makes m, which holds have, equal to want. With holdOnFailure,
+// a failed write keeps every old entry (a stale deny entry fails closed),
+// except that when want fits in the map, room is made for it: first the old
+// entries that overlap no failed key are removed; then, while the map is
+// still full, old entries are swapped for failed keys, each key written right
+// after the delete. A swap is the only time a wanted range goes uncovered.
+func replaceKeysIn[K comparable](m keyStore, have, want map[K]uint8, holdOnFailure bool, relation func(a, b K) (overlap, inside bool)) error {
+	failed := map[K]error{}
+	full := false
+	write := func(k K) bool {
+		err := m.Put(k, want[k])
+		if err == nil {
+			delete(failed, k)
+			return true
+		}
+		failed[k] = fmt.Errorf("httpgateway: write %s: %w", m.String(), err)
+		full = full || errors.Is(err, unix.ENOSPC)
+		return false
+	}
 	for k, v := range want {
 		// Unchanged entries are not rewritten: a full LPM trie refuses even an update in place.
 		if old, ok := have[k]; ok && old == v {
 			continue
 		}
-		if err := m.Put(k, v); err != nil {
-			failed[k] = v
-			errs = append(errs, fmt.Errorf("httpgateway: write %s: %w", m.String(), err))
-		}
+		write(k)
 	}
-	if holdOnFailure && len(failed) > 0 && overlaps != nil && len(want) <= int(m.MaxEntries()) {
+	obsolete := func(k K) bool { _, ok := want[k]; return !ok }
+	// swap deletes old and writes key in its slot; on a failed write old goes back.
+	swap := func(old, key K) bool {
+		if err := m.Delete(old); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false
+		}
+		if write(key) {
+			delete(have, old)
+			return true
+		}
+		if m.Put(old, have[old]) != nil {
+			delete(have, old)
+		}
+		return false
+	}
+	for holdOnFailure && relation != nil && len(failed) > 0 && len(want) <= int(m.MaxEntries()) {
 		for k := range have {
-			if _, ok := want[k]; ok {
-				continue
-			}
-			covering := false
-			for f := range failed {
-				if overlaps(k, f) {
-					covering = true
-					break
+			if obsolete(k) && !overlapsAny(k, failed, relation) {
+				if err := m.Delete(k); err == nil || errors.Is(err, ebpf.ErrKeyNotExist) {
+					delete(have, k)
 				}
 			}
-			if covering {
+		}
+		full = false
+		for k := range failed {
+			write(k)
+		}
+		if len(failed) == 0 || !full {
+			break
+		}
+		// Still full: first old entries inside a failed key (the gap is the entry, until the write).
+		swapped := false
+		for o := range have {
+			if !obsolete(o) {
 				continue
 			}
-			if err := m.Delete(k); err == nil || errors.Is(err, ebpf.ErrKeyNotExist) {
-				delete(have, k)
+			if f, ok := keyAround(o, failed, relation); ok {
+				if !swap(o, f) {
+					break
+				}
+				swapped = true
 			}
 		}
-		errs = nil
-		for k, v := range failed {
-			if err := m.Put(k, v); err != nil {
-				errs = append(errs, fmt.Errorf("httpgateway: write %s: %w", m.String(), err))
+		if !swapped {
+			// Only old entries wider than the failed keys: the gap is the failed keys inside the entry.
+			o, f, ok := wideSwap(have, failed, obsolete, relation)
+			if !ok || !swap(o, f) {
+				break
 			}
 		}
+	}
+	var errs []error
+	for _, err := range failed {
+		errs = append(errs, err)
 	}
 	if holdOnFailure && len(errs) > 0 {
 		return errors.Join(errs...)
 	}
 	for k := range have {
-		if _, ok := want[k]; ok {
+		if !obsolete(k) {
 			continue
 		}
 		if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -185,6 +238,42 @@ func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, holdOnFailure bool
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// overlapsAny reports whether k shares an address with any key of keys.
+func overlapsAny[K comparable](k K, keys map[K]error, relation func(a, b K) (overlap, inside bool)) bool {
+	for f := range keys {
+		if overlap, _ := relation(k, f); overlap {
+			return true
+		}
+	}
+	return false
+}
+
+// keyAround returns a key of keys that k lies inside.
+func keyAround[K comparable](k K, keys map[K]error, relation func(a, b K) (overlap, inside bool)) (K, bool) {
+	for f := range keys {
+		if _, inside := relation(k, f); inside {
+			return f, true
+		}
+	}
+	var zero K
+	return zero, false
+}
+
+// wideSwap returns an obsolete entry of have that overlaps a failed key, and that key.
+func wideSwap[K comparable](have map[K]uint8, failed map[K]error, obsolete func(K) bool, relation func(a, b K) (overlap, inside bool)) (old, key K, ok bool) {
+	for o := range have {
+		if !obsolete(o) {
+			continue
+		}
+		for f := range failed {
+			if overlap, _ := relation(o, f); overlap {
+				return o, f, true
+			}
+		}
+	}
+	return old, key, false
 }
 
 // ReplaceProxyCgroups attaches to each path (below the cgroup root) and detaches the rest, unless a path failed.
