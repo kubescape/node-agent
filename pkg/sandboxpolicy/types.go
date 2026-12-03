@@ -141,6 +141,12 @@ type CompiledPolicy struct {
 type Plan struct {
 	Revision string           `json:"revision"`
 	Policies []CompiledPolicy `json:"policies"`
+	// GateStrict names the sections whose start-gate pending class is
+	// Strict although no policy of the plan is in enforce mode (an Audit
+	// policy with an enforce rule or default override). A pod mark or pod
+	// binding uses it for its pending class only; policy slots and rates
+	// keep the policy mode. Not part of the revision or combination keys.
+	GateStrict map[string]bool `json:"-"`
 }
 
 // ReplaceResult distinguishes a failed candidate from a committed candidate whose
