@@ -11,7 +11,7 @@ import (
 // authored allow that names a loader on purpose (LoaderAllowRule); they are not
 // the list of denied loaders, which is the full compiler's glob. A loader
 // missing here (ld-linux.so.2, ld-linux-armhf.so.3) fails closed: an allow of
-// it does not turn the loader deny off. V1 targets amd64 only.
+// it does not turn the loader deny off. V1 targets amd64 and arm64.
 var loaderNames = []string{"ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1", "ld-musl-x86_64.so.1", "ld-musl-aarch64.so.1", "ld-2.31.so"}
 
 // ExecDeniesByPath reports whether an exec section denies by path: a deny

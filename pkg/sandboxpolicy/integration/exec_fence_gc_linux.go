@@ -50,12 +50,13 @@ func (p *handleExitProbe) Gone(id uint64) (bool, error) {
 	return false, unix.Close(fd)
 }
 
-// On the supported 64-bit amd64 kernfs cohort, the hierarchy root is the
-// first allocation (full ID 1). This prevents a namespace-relative subtree
-// presented as mountinfo root "/" from authorizing negative lookup proofs.
-// Other layouts/architectures remain retained, not guessed compatible.
+// On the supported 64-bit little-endian kernfs cohort (amd64, arm64), the
+// hierarchy root is the first allocation (full ID 1). This prevents a
+// namespace-relative subtree presented as mountinfo root "/" from
+// authorizing negative lookup proofs. Other layouts/architectures remain
+// retained, not guessed compatible.
 func validateFenceRootHandle(h unix.FileHandle, arch string) error {
-	if arch != "amd64" || h.Type() != 0xfe || len(h.Bytes()) != 8 {
+	if (arch != "amd64" && arch != "arm64") || h.Type() != 0xfe || len(h.Bytes()) != 8 {
 		return errors.New("unsupported host kernfs root handle")
 	}
 	if binary.NativeEndian.Uint64(h.Bytes()) != 1 {

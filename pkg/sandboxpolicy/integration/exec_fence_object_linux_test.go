@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -50,49 +51,49 @@ func TestExecFenceObjectCheck(t *testing.T) {
 		{name: "match without a provisioning run", declared: digestImage, image: imageDigest(digestImage, nil)},
 		{name: "no embedded object and no reported one", declared: digestImage, image: imageDigest("", errors.New("no fence object for this architecture"))},
 		{name: "mismatch with the image", declared: digestOther, image: imageDigest(digestImage, nil),
-			want: []string{"chart fenceObjectSHA256 " + digestOther[:12] + "... does not match this node-agent image's fence object (sha256 " + digestImage + ")", "upgrade guard did not protect this upgrade", "cannot be adopted (ExecFenceOrphaned until a reboot)", "set fenceObjectSHA256 to the image's digest"}},
+			want: []string{"chart fenceObjectSHA256.amd64 " + digestOther[:12] + "... does not match this node-agent image's fence object (sha256 " + digestImage + ")", "upgrade guard did not protect this upgrade", "cannot be adopted (ExecFenceOrphaned until a reboot)", "set fenceObjectSHA256.amd64 to the image's digest"}},
 		{name: "mismatch with the provisioner only", declared: digestImage, image: imageDigest(digestImage, nil), provision: provisionedObject(digestOther),
 			// Copilot on #1210: the chart is right here, so the message
 			// never tells the operator to change it.
-			want: []string{"chart fenceObjectSHA256 " + digestImage[:12] + "... matches this node-agent's fence object but not fence-provision's (sha256 " + digestOther[:12] + "...)",
+			want: []string{"chart fenceObjectSHA256.amd64 " + digestImage[:12] + "... matches this node-agent's fence object but not fence-provision's (sha256 " + digestOther[:12] + "...)",
 				"embed different fence objects", "deploy an image whose binaries share one inspektor-gadget version"},
 			notWant: []string{"set fenceObjectSHA256"}},
 		{name: "mismatch with both", declared: digestThird, image: imageDigest(digestImage, nil), provision: provisionedObject(digestOther),
 			// Copilot on #1210: the image is skewed too, so the chart fix
 			// alone is never the advice.
-			want: []string{"chart fenceObjectSHA256 " + digestThird[:12] + "... does not match node-agent's fence object (sha256 " + digestImage[:12] + "...); fence-provision's is " + digestOther[:12] + "...",
-				"embed different fence objects", "deploy an image whose binaries share one inspektor-gadget version, then set fenceObjectSHA256 to its digest"},
+			want: []string{"chart fenceObjectSHA256.amd64 " + digestThird[:12] + "... does not match node-agent's fence object (sha256 " + digestImage[:12] + "...); fence-provision's is " + digestOther[:12] + "...",
+				"embed different fence objects", "deploy an image whose binaries share one inspektor-gadget version, then set fenceObjectSHA256.amd64 to its digest"},
 			notWant: []string{"to the image's digest"}},
 		{name: "chart matches only fence-provision", declared: digestOther, image: imageDigest(digestImage, nil), provision: provisionedObject(digestOther),
-			want:    []string{"does not match node-agent's fence object (sha256 " + digestImage[:12] + "...)", "embed different fence objects", "then set fenceObjectSHA256 to its digest"},
+			want:    []string{"does not match node-agent's fence object (sha256 " + digestImage[:12] + "...)", "embed different fence objects", "then set fenceObjectSHA256.amd64 to its digest"},
 			notWant: []string{"to the image's digest"}},
 		{name: "a failed provisioning run is not compared", declared: digestImage, image: imageDigest(digestImage, nil), provision: &execFenceProvision{err: errors.New("crashed"), outcome: fenceProvisionOutcome{ObjectSHA256: digestOther}}},
 		{name: "malformed: uppercase", declared: strings.ToUpper(digestImage), image: imageDigest(digestImage, nil),
-			want: []string{`chart fenceObjectSHA256 "` + strings.ToUpper(digestImage)[:40] + `..." is malformed`, "sha256 " + digestImage, "set fenceObjectSHA256 to the image's digest"}},
+			want: []string{`chart fenceObjectSHA256.amd64 "` + strings.ToUpper(digestImage)[:40] + `..." is malformed`, "sha256 " + digestImage, "set fenceObjectSHA256.amd64 to the image's digest"}},
 		// Copilot on #1210: without the image's digest no message prints
 		// an empty digest or recommends it.
 		{name: "malformed, image digest unavailable", declared: "abc", image: imageDigest("", errors.New("no fence object for this architecture")),
-			want:    []string{`"abc" is malformed`, "this image's own fence object digest is unavailable", "set fenceObjectSHA256 to the digest documented for this node-agent release"},
+			want:    []string{`"abc" is malformed`, "this image's own fence object digest is unavailable", "set fenceObjectSHA256.amd64 to the digest documented for this node-agent release"},
 			notWant: []string{"(sha256 )", "to the image's digest"}},
 		{name: "provisioner mismatch, image digest unavailable", declared: digestImage, image: imageDigest("", errors.New("no fence object for this architecture")), provision: provisionedObject(digestOther),
-			want:    []string{"does not match fence-provision's object (sha256 " + digestOther[:12] + "...) (this image's own fence object digest is unavailable)", "set fenceObjectSHA256 to the digest documented for this node-agent release"},
+			want:    []string{"does not match fence-provision's object (sha256 " + digestOther[:12] + "...) (this image's own fence object digest is unavailable)", "set fenceObjectSHA256.amd64 to the digest documented for this node-agent release"},
 			notWant: []string{"(sha256 )", "to the image's digest", "matches this node-agent's fence object"}},
 		// Copilot on #1210: a malformed value never hides image skew.
 		{name: "malformed, image skewed", declared: "abc", image: imageDigest(digestImage, nil), provision: provisionedObject(digestOther),
-			want:    []string{`"abc" is malformed`, "node-agent's fence object " + digestImage[:12] + "... is not fence-provision's " + digestOther[:12] + "...", "embed different fence objects", "then set fenceObjectSHA256 to its digest"},
+			want:    []string{`"abc" is malformed`, "node-agent's fence object " + digestImage[:12] + "... is not fence-provision's " + digestOther[:12] + "...", "embed different fence objects", "then set fenceObjectSHA256.amd64 to its digest"},
 			notWant: []string{"to the image's digest"}},
 		{name: "malformed: short", declared: "abc", image: imageDigest(digestImage, nil), want: []string{`"abc" is malformed`}},
-		{name: "malformed: long value is capped", declared: strings.Repeat("x", 2000), image: imageDigest(digestImage, nil), want: []string{"is malformed", "set fenceObjectSHA256 to the image's digest"}},
+		{name: "malformed: long value is capped", declared: strings.Repeat("x", 2000), image: imageDigest(digestImage, nil), want: []string{"is malformed", "set fenceObjectSHA256.amd64 to the image's digest"}},
 		// Copilot on #1210: %.80q bounded the input, not the escapes, so 80
 		// backslashes quoted to 160 characters and pushed the guidance past
 		// the bound. The preview is cut on whole escapes.
 		{name: "malformed: escape-heavy value is capped", declared: strings.Repeat(`\`, 2000), image: imageDigest(digestImage, nil),
-			want: []string{`chart fenceObjectSHA256 "` + strings.Repeat(`\\`, 20) + `..." is malformed`, "set fenceObjectSHA256 to the image's digest"}},
+			want: []string{`chart fenceObjectSHA256.amd64 "` + strings.Repeat(`\\`, 20) + `..." is malformed`, "set fenceObjectSHA256.amd64 to the image's digest"}},
 		{name: "malformed: multi-byte value is cut on a whole escape", declared: strings.Repeat("\x00é", 100), image: imageDigest(digestImage, nil),
-			want: []string{`chart fenceObjectSHA256 "` + strings.Repeat(`\x00é`, 6) + `\x00..." is malformed`}},
+			want: []string{`chart fenceObjectSHA256.amd64 "` + strings.Repeat(`\x00é`, 6) + `\x00..." is malformed`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := execFenceObjectCheck(tc.declared, tc.image, tc.provision)
+			got := execFenceObjectCheck("fenceObjectSHA256.amd64", tc.declared, tc.image, tc.provision)
 			if (tc.want == nil) != (got == "") {
 				t.Fatalf("check = %q, want mismatch %v", got, tc.want != nil)
 			}
@@ -117,7 +118,7 @@ func stubObjectEnv(t *testing.T, declared string) {
 	t.Helper()
 	saved, savedDigest := fenceRetirementGetenv, execFenceObjectDigest
 	fenceRetirementGetenv = func(k string) string {
-		if k == execFenceObjectEnv {
+		if k == execFenceObjectEnvPrefix+strings.ToUpper(goruntime.GOARCH) {
 			return declared
 		}
 		return ""
@@ -245,14 +246,19 @@ func TestExecFenceObjectMismatchStatus(t *testing.T) {
 // whole within the 512-character bound: the reboot and digest guidance is
 // never cut.
 func TestExecFenceObjectMismatchFitsAfterRetired(t *testing.T) {
+	const key = "fenceObjectSHA256.arm64"
 	for name, mismatch := range map[string]string{
-		"every digest differs": execFenceObjectCheck(digestThird, imageDigest(digestImage, nil), provisionedObject(digestOther)),
-		"provisioner only":     execFenceObjectCheck(digestImage, imageDigest(digestImage, nil), provisionedObject(digestOther)),
-		"chart = provisioner":  execFenceObjectCheck(digestOther, imageDigest(digestImage, nil), provisionedObject(digestOther)),
-		"malformed and skewed": execFenceObjectCheck(strings.Repeat(`\`, 2000), imageDigest(digestImage, nil), provisionedObject(digestOther)),
-		"no image digest":      execFenceObjectCheck(strings.Repeat(`\`, 2000), imageDigest("", errors.New("no fence object for this architecture")), provisionedObject(digestOther)),
-		"malformed, escapes":   execFenceObjectCheck(strings.Repeat(`\`, 2000), imageDigest(digestImage, nil), provisionedObject(digestOther)),
-		"malformed, multibyte": execFenceObjectCheck(strings.Repeat("é\x00", 500), imageDigest(digestImage, nil), nil),
+		"every digest differs": execFenceObjectCheck(key, digestThird, imageDigest(digestImage, nil), provisionedObject(digestOther)),
+		"provisioner only":     execFenceObjectCheck(key, digestImage, imageDigest(digestImage, nil), provisionedObject(digestOther)),
+		"chart = provisioner":  execFenceObjectCheck(key, digestOther, imageDigest(digestImage, nil), provisionedObject(digestOther)),
+		"malformed and skewed": execFenceObjectCheck(key, strings.Repeat(`\`, 2000), imageDigest(digestImage, nil), provisionedObject(digestOther)),
+		"no image digest":      execFenceObjectCheck(key, strings.Repeat(`\`, 2000), imageDigest("", errors.New("no fence object for this architecture")), provisionedObject(digestOther)),
+		"malformed, escapes":   execFenceObjectCheck(key, strings.Repeat(`\`, 2000), imageDigest(digestImage, nil), provisionedObject(digestOther)),
+		"malformed, multibyte": execFenceObjectCheck(key, strings.Repeat("é\x00", 500), imageDigest(digestImage, nil), nil),
+		// The per-architecture messages: a missing entry, and a malformed
+		// entry reached through the architecture check.
+		"missing arch entry":   execFenceObjectArchCheck(archEnv(map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestImage}), "arm64", imageDigest(digestImage, nil), provisionedObject(digestOther)),
+		"malformed arch entry": execFenceObjectArchCheck(archEnv(map[string]string{"FENCE_OBJECT_SHA256_ARM64": strings.Repeat(`\`, 2000)}), "arm64", imageDigest(digestImage, nil), provisionedObject(digestOther)),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if mismatch == "" {
@@ -285,4 +291,67 @@ func TestExecFenceObjectMismatchSurvivesReasonBound(t *testing.T) {
 	if len(degraded.Reason) > api.MaxStatusConditionKeyLength || !strings.HasPrefix(degraded.Reason, "ExecFenceRetired,ExecFenceObjectMismatch,") || !strings.HasSuffix(degraded.Reason, ",More") || !status.Truncated {
 		t.Fatalf("reason %q (truncated %v)", degraded.Reason, status.Truncated)
 	}
+}
+
+// The chart declares one digest per architecture; a node checks only its
+// own, ignores the legacy scalar, and refuses (reports) a declaration that
+// covers other architectures but not its own.
+func TestExecFenceObjectArchCheck(t *testing.T) {
+	env := func(kv map[string]string) func(string) string {
+		return func(k string) string { return kv[k] }
+	}
+	cases := []struct {
+		name    string
+		arch    string
+		env     map[string]string
+		image   func() (string, error)
+		prov    *execFenceProvision
+		want    []string
+		notWant []string
+		wantNil bool
+	}{
+		{name: "nothing declared", arch: "arm64", env: nil, image: imageDigest(digestImage, nil), wantNil: true},
+		{name: "legacy scalar only is ignored", arch: "amd64", env: map[string]string{"FENCE_OBJECT_SHA256": digestOther}, image: imageDigest(digestImage, nil), wantNil: true},
+		{name: "own entry matches", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestOther, "FENCE_OBJECT_SHA256_ARM64": digestImage}, image: imageDigest(digestImage, nil), wantNil: true},
+		{name: "own entry matches, legacy scalar differs", arch: "amd64", env: map[string]string{"FENCE_OBJECT_SHA256": digestOther, "FENCE_OBJECT_SHA256_AMD64": digestImage}, image: imageDigest(digestImage, nil), wantNil: true},
+		{name: "own entry differs", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestImage, "FENCE_OBJECT_SHA256_ARM64": digestOther}, image: imageDigest(digestImage, nil), want: []string{"does not match", digestImage}},
+		{name: "another architecture's entry is never used", arch: "amd64", env: map[string]string{"FENCE_OBJECT_SHA256_ARM64": digestImage}, image: imageDigest(digestImage, nil), want: []string{"no amd64 entry", "it declares arm64", "fenceObjectSHA256.amd64 to " + digestImage, ExecFenceOrphanedReason}},
+		// Copilot on #1214: with the image skewed, a chart entry alone
+		// cannot fix adoption, so the image's digest is not the advice.
+		{name: "missing entry, image skewed", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestOther}, image: imageDigest(digestImage, nil), prov: provisionedObject(digestOther),
+			want:    []string{"no arm64 entry", "node-agent's fence object " + digestImage[:12] + "... is not fence-provision's " + digestOther[:12] + "...", "embed different fence objects", "then set fenceObjectSHA256.arm64 to its digest"},
+			notWant: []string{"fenceObjectSHA256.arm64 to " + digestImage}},
+		{name: "missing entry, no image digest", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestOther}, image: imageDigest("", errors.New("no fence object for this architecture")), want: []string{"no arm64 entry", "the digest documented for this node-agent release"}},
+		{name: "own entry malformed beside another architecture's", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestImage, "FENCE_OBJECT_SHA256_ARM64": "abc"}, image: imageDigest(digestImage, nil), want: []string{`"abc" is malformed`}},
+		{name: "own entry matches the image, not fence-provision", arch: "amd64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestImage}, image: imageDigest(digestImage, nil), prov: provisionedObject(digestOther), want: []string{"fence-provision"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := execFenceObjectArchCheck(env(tc.env), tc.arch, tc.image, tc.prov)
+			if tc.wantNil {
+				if got != "" {
+					t.Fatalf("message %q, want none", got)
+				}
+				return
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Fatalf("message %q lacks %q", got, w)
+				}
+			}
+			for _, w := range tc.notWant {
+				if strings.Contains(got, w) {
+					t.Fatalf("message %q has %q", got, w)
+				}
+			}
+			if len(got) >= api.MaxStatusDiagnosticLength {
+				t.Fatalf("message is %d chars, over the status bound", len(got))
+			}
+		})
+	}
+}
+
+// archEnv is a getenv over env.
+func archEnv(env map[string]string) func(string) string {
+	return func(k string) string { return env[k] }
 }

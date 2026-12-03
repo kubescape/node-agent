@@ -21,8 +21,18 @@ permissions: read-all
 
 jobs:
   image:
-    name: exec-fence-build
-    runs-on: ubuntu-latest
+    # Native on each architecture the fence and the product images support:
+    # the image, fence-provision and the provisioning tests run as built.
+    name: exec-fence-build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
       PROVISION_TAGS: fence_retirement_helper,fence_retirement_provisioner
@@ -80,4 +90,4 @@ jobs:
       - name: Vet and test without the fence tag
         run: |
           go vet ./pkg/sandboxpolicy/... ./cmd/...
-          go test -exec "sudo --preserve-env=CI" -count=1 -timeout 20m ./pkg/sandboxpolicy/ ./pkg/sandboxpolicy/integration/ ./pkg/config/...
+          go test -exec "sudo --preserve-env=CI" -count=1 -timeout 20m ./pkg/sandboxpolicy/ ./pkg/sandboxpolicy/igbackend/ ./pkg/sandboxpolicy/integration/ ./pkg/config/...

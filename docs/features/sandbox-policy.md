@@ -20,8 +20,8 @@ Disabled by default:
 
 The exec engine runs the product image compiled into the agent (in
 `tracers.tar`, built from the pinned IG revision); configuration never selects
-an image. The G020 shared node engine runs on any x86_64 kernel with the bpf
-LSM active, ftrace on, no livepatch and a readable identity, the same way on
+an image. The G020 shared node engine runs on any amd64 (x86_64) or arm64
+kernel with the bpf LSM active, ftrace on, no livepatch and a readable identity, the same way on
 every kernel; see
 [Shared engine: supported kernels](#shared-engine-supported-kernels).
 `sandboxPolicyImage`, `sandboxPolicyControlRoot` and `sandboxPolicyMaxOwners`
@@ -235,8 +235,9 @@ barrier loads with the file section, so the file section's check gates it
 too. At start each section runs IG's kernel admission
 (`fullruntime.AdmitKernel`, the same checks as the shared exec engine's gate;
 see [Shared engine: supported kernels](#shared-engine-supported-kernels)):
-x86_64, `bpf` in the active LSM list, `ftrace_enabled=1`, no livepatch and a
-readable identity (BTF sha256, release, GNU build-id). The section's own load
+amd64 or arm64 (the agent's own architecture; on arm64 a release of 6.0 or
+newer), `bpf` in the active LSM list, `ftrace_enabled=1`, no livepatch and a readable identity (BTF sha256,
+release, GNU build-id). The section's own load
 then checks its types and attach targets (CO-RE and the verifier).
 Configuration never changes the check. When it fails, the section's gadget is not loaded, nothing
 falls back, and every policy with that section reports `tier: none` and
@@ -414,15 +415,24 @@ contract is in the IG `gadgets/enforce_exec/fullruntime/README.md`, section
 Every kernel is admitted the same way, by IG's probes; there is no kernel
 list. At start the agent
 (`pkg/sandboxpolicy/integration/engine_kernels.go`, `selectKernelEngine`)
-runs IG's product kernel gate (`fullruntime.SharedProductKernel`): x86_64, a readable vmlinux BTF sha256,
+runs IG's product kernel gate (`fullruntime.SharedProductKernel`): amd64 or arm64, a readable vmlinux BTF sha256,
 release and GNU build-id, `bpf` in the active LSM list, `ftrace_enabled=1`
-and no livepatch. It logs the admitted kernel's release at start.
+and no livepatch. It logs the admitted kernel's release at start. The
+admitted architecture must be the agent's own (`GOARCH`); IG picks the
+product object of that architecture.
 
 | Running kernel | Engine | Policy node status |
 |---|---|---|
 | Any kernel IG's gate admits | shared engine on the compiled-in image | as below (`SharedNodeNotReady`, ...) |
 | A kernel failing bpf LSM, ftrace or livepatch | none | Ready False, `SharedEngineUnavailable` (the check) |
-| A kernel of another architecture, or with an unreadable BTF digest, release or build-id | none | Ready False, `KernelNotQualified` (the failed check) |
+| A kernel of another architecture, an arm64 kernel older than 6.0 (`min-release`), or one with an unreadable BTF digest, release or build-id | none | Ready False, `KernelNotQualified` (the failed check) |
+
+The arm64 6.0 floor is only IG's first cut (arm64 BPF trampolines, which
+BPF LSM needs, start at 6.0), not the product's real floor: the product also
+needs the `userns_create` LSM hook (6.1) and the kfuncs `bpf_path_d_path`
+and `bpf_get_task_exe_file` (6.12). A 6.0 to 6.11 kernel, on either
+architecture, passes the gate and still fails when the engine loads its
+object.
 
 Nothing falls back to another engine or image. The shared engine runs IG's
 gate again when it is built (at agent start) and right before the node
@@ -493,16 +503,20 @@ be one of IG's product objects, on every kernel alike.
 
 The agent pins one exec product image and ships it inside the agent image's
 `tracers.tar`. A product image is kernel-neutral (one CO-RE object per
-profile), so the same image runs on every admitted kernel:
+profile and architecture), so the same image runs on every admitted kernel.
+Its index has one manifest per architecture; the agent pins both and uses its
+own architecture's:
 
-| Image (in `tracers.tar`) | Profile | amd64 manifest digest |
-|---|---|---|
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | `sha256:a2b974aa14766b1bb49d281e51f058dcc7f287e7de2cf11f545be198835e25fa` |
+| Image (in `tracers.tar`) | Profile | Architecture | Manifest digest |
+|---|---|---|---|
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:355b2beba0615b53a9f6a02f7939f05657fd75171e8bfaf03bf0774910846be7` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:98b753c550f83c9aa00bcd55caf6f34e173c8546e4ed8881468e7c772769780e` |
 
-- The name, the manifest digest and the profile (`SharedProfile`) are IG's
-  `fullruntime.SharedProductImagePins()` entry for `g19pkg128`
-  (`compiledProductImage`); `TestCompiledInImageMatchesIGPin` fails when an
-  IG bump rotates the pin until the agent is updated.
+- The name, the manifest digests (`compiledProductManifests`) and the profile
+  (`SharedProfile`) are IG's `fullruntime.SharedProductImagePins()` entry for
+  `g19pkg128` (its `Platforms`); `TestCompiledInImageMatchesIGPin` fails when
+  an IG bump rotates a pin until the agent is updated. An architecture
+  without a pin is refused.
 - The image is never pulled from a registry. `make gadgets` (target
   `product-images`) checks out the IG commit that `go.mod` pins, runs its
   `make enforce-exec-product-images` there (the pinned clang container, then
@@ -513,16 +527,17 @@ profile), so the same image runs on every admitted kernel:
   `enforce-exec-shared:g19pkg128` into `tracers.tar` next to the other
   gadgets. It needs git, docker, go and `sudo ig`.
 - `make check-product-images` opens the built `tracers.tar` and runs the
-  agent's manifest selection on the amd64 exec, privilege, network and file
-  images. It verifies the digest of each selected manifest and every blob
+  agent's manifest selection on the exec, privilege, network and file
+  images, for amd64 and for arm64 (one `tracers.tar` serves both agent
+  images). It verifies the digest of each selected manifest and every blob
   that manifest references (`igbackend.VerifySharedImage`).
   `make docker-build` and the release workflow run it before building the
   agent image, so an agent image cannot ship with a missing or different
   product image.
 - At start, and again before the node starts, the agent resolves the image
-  in `tracers.tar` the way IG does and refuses an image whose `amd64`
-  manifest digest differs, or an index with more than one `amd64` manifest or
-  a manifest without a platform. The manifest content-addresses the config
+  in `tracers.tar` the way IG does and refuses an image whose manifest for
+  its own architecture differs from the pin, or an index with more than one
+  manifest of that architecture or a manifest without a platform. The manifest content-addresses the config
   and the eBPF layer.
 - `sandboxPolicySharedImageProcRoot` and `sandboxPolicySharedImageHostRoot`
   (default `/host/proc` and `/host`) locate the host procfs and root; the
@@ -531,14 +546,16 @@ profile), so the same image runs on every admitted kernel:
   non-empty value is reported once at start.
 
 The privilege, network and file engines accept a configured image reference
-when its amd64 manifest matches that section's compiled-in digest. A missing
+when its manifest for the agent's architecture matches that section's
+compiled-in digest for that architecture (`sectionManifests`, amd64 and
+arm64; `ig image build` always builds both). A missing
 or unpinned image leaves that section unavailable. Policies using it report
 `Ready=False` with reason `SectionImageNotAdmitted`.
 
 To rotate a section pin, build its gadget from the reviewed source with the
 release's IG version and the section Makefile. The Makefile fixes
 `SOURCE_DATE_EPOCH` because the build timestamp is part of the manifest.
-Update the amd64 manifest digest in
+Update both architectures' manifest digests in
 `pkg/sandboxpolicy/igbackend/section_images.go`, then run
 `make check-product-images` on the rebuilt archive.
 
@@ -771,18 +788,25 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   refusal after a restart is treated as fenced". There is no other refusal
   status: an unclassified refusal reports as `ExecFenceOrphaned`.
 - `ExecFenceObjectMismatch` (`Degraded` True, active fence only, reporting
-  only): the chart's `fenceObjectSHA256` (env `FENCE_OBJECT_SHA256`, read
-  once at start) is not 64 lowercase hex, or differs from the fence object
+  only): the chart's `fenceObjectSHA256` entry for this node's architecture
+  (env `FENCE_OBJECT_SHA256_AMD64` or `FENCE_OBJECT_SHA256_ARM64`, read once
+  at start; another architecture's entry is never used. The single
+  `FENCE_OBJECT_SHA256` that older charts rendered is ignored, with a
+  Warning when a chart renders it alone; the chart's version guard requires
+  a node-agent that reads the per-architecture entries) is missing while the chart
+  declares other architectures, is not 64 lowercase hex, or differs from the fence object
   this image embeds or from the one `fence-provision` reported. The chart's
   upgrade guard then did not protect this upgrade, and a graph created by
   another object cannot be adopted (`ExecFenceOrphaned` until a reboot);
-  set `fenceObjectSHA256` to the image's digest. Whenever node-agent's and
+  set this architecture's entry (`fenceObjectSHA256.amd64` or
+  `fenceObjectSHA256.arm64`; the message names it) to the image's digest.
+  Whenever node-agent's and
   `fence-provision`'s objects differ, the image itself is skewed (its two
   binaries embed different objects) and no chart value helps: the message
   says so and asks for an image whose binaries share one inspektor-gadget
   version, and, if the chart also differs from node-agent's object (or is
-  malformed, which never hides the skew), then for `fenceObjectSHA256` to
-  be set to that image's digest. Otherwise the
+  malformed, which never hides the skew), then for that entry to be set to
+  that image's digest. Otherwise the
   message gives the image's digest in full and the others as 12-character
   prefixes (a
   malformed value quoted and cut to 40 characters, escapes included), so it
@@ -1042,7 +1066,12 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   reports Ready True only after its bindings are protected again (node Ready
   and each binding confirmed).
 - **Unproven:** SELinux enforcing; lockdown modes other than none; other BPF
-  users beyond the synthetic coexistence tests; arm64; hook ordering and
+  users beyond the synthetic coexistence tests; arm64 beyond AWS Graviton on
+  AL2023 6.12 and 6.18. On those two arm64 kernels IG's product-load and fence
+  kernel suites passed, and so did the section kernel suites
+  (`sandboxpolicy_kernel`: the section canary, the privilege backend, the
+  privilege, network and file verdict export and their restart survival) on
+  the shipped section images; hook ordering and
   verdict semantics on any kernel no kernel suite ran on (admitted, but not
   proved). Taints other than livepatch (out-of-tree or unsigned modules) are
   allowed. The default build has no fact counters.
@@ -1544,7 +1573,8 @@ Each start with the fence active:
    whether `-reclaim-retired` was passed or why not, and for a transient
    result whether it is retried or why not). A command whose embedded fence
    object differs from node-agent's is logged as an object skew. When the
-   chart declares `FENCE_OBJECT_SHA256`, it is also checked against both
+   chart declares a `fenceObjectSHA256` entry for this architecture
+   (`FENCE_OBJECT_SHA256_<ARCH>`), it is also checked against both
    objects (`ExecFenceObjectMismatch`, reporting only).
 5. Opens the fence (`OpenDesignated`) whatever the last run's outcome. **A refusal,
    a crash, a non-zero exit, unreadable output or a timeout never blocks or

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -135,13 +134,14 @@ func TestServiceExecFenceWiringByMode(t *testing.T) {
 				if got != tc.want || controllerFence != nil {
 					t.Fatalf("fallback %v %q, controller fence %v; want %v and no controller fence", got, cause, controllerFence, tc.want)
 				}
-				// On amd64 the canceled open is refused after the object loads;
-				// elsewhere the missing object names an unsupported node. The
+				// Where IG embeds a fence object (amd64, arm64) the canceled
+				// open is refused after the object loads; elsewhere the
+				// missing object names an unsupported node. The
 				// provisioning summary is kept apart from the cause.
 				if provisions != 1 || fence.ProvisionNote() != crashed.String() {
 					t.Fatalf("provisioner ran %d times, note %q", provisions, fence.ProvisionNote())
 				}
-				if runtime.GOARCH == "amd64" && cause != tc.cause {
+				if fenceObjectEmbedded() && cause != tc.cause {
 					t.Fatalf("cause %q, want %q", cause, tc.cause)
 				}
 			})

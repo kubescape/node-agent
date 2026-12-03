@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
@@ -402,8 +403,10 @@ func TestFenceSetsAbsentRequiresBPFFS(t *testing.T) {
 // list is unreadable), or a cgroup mount that is not cgroup2. An unreadable
 // cgroup mount names nothing.
 func TestExecFenceNodeUnsupported(t *testing.T) {
+	stubExecFenceKernelAdmit(t, nil)
 	host := t.TempDir()
-	if runtime.GOARCH != "amd64" {
+	// An architecture IG embeds no fence object for (not amd64 or arm64).
+	if _, err := rf.Object(); err != nil {
 		if !strings.Contains(execFenceNodeUnsupported(host), runtime.GOARCH) {
 			t.Fatal("no fence object is not unsupported")
 		}
@@ -437,6 +440,49 @@ func TestExecFenceNodeUnsupported(t *testing.T) {
 	}
 	if got := execFenceNodeUnsupported(host); got != "the host is not on unified cgroup v2" {
 		t.Fatalf("non-cgroup2 mount: %q", got)
+	}
+}
+
+// stubExecFenceKernelAdmit replaces IG's kernel admission for one test.
+func stubExecFenceKernelAdmit(t *testing.T, err error) {
+	t.Helper()
+	saved := execFenceKernelAdmit
+	execFenceKernelAdmit = func() (fullruntime.KernelIdentity, error) { return fullruntime.KernelIdentity{}, err }
+	t.Cleanup(func() { execFenceKernelAdmit = saved })
+}
+
+// IG's min-release refusal (arm64 below 6.0, or an unparseable release) is
+// the unsupported cause, before the BPF LSM check; any other admission
+// failure is not.
+func TestExecFenceNodeUnsupportedReleaseFloor(t *testing.T) {
+	if _, err := rf.Object(); err != nil {
+		t.Skipf("%s has no fence object", runtime.GOARCH)
+	}
+	host := t.TempDir()
+	lsm := filepath.Join(host, "sys/kernel/security/lsm")
+	if err := os.MkdirAll(filepath.Dir(lsm), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lsm, []byte("bpf\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"arm64 5.15", &fullruntime.KernelCheckError{Check: fullruntime.KernelCheckMinRelease, Err: errors.New("kernel 5.15.0-1051-aws is older than 6.0, the oldest arm64 kernel with BPF trampolines (BPF LSM)")}, "older than 6.0"},
+		{"unparseable release", &fullruntime.KernelCheckError{Check: fullruntime.KernelCheckMinRelease, Err: errors.New(`kernel release "linux-aws" has no major.minor version; arm64 needs 6.0 or newer`)}, "no major.minor version"},
+		{"other check", &fullruntime.KernelCheckError{Check: fullruntime.KernelCheckBTF, Err: errors.New("kernel BTF: missing")}, ""},
+		{"admitted", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubExecFenceKernelAdmit(t, tc.err)
+			got := execFenceNodeUnsupported(host)
+			if tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

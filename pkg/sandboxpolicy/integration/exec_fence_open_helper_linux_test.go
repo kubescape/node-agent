@@ -5,7 +5,6 @@ package integration
 import (
 	"context"
 	"errors"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -23,7 +22,7 @@ func TestDesignatedExecFenceUsesContextWithoutLegacyFallback(t *testing.T) {
 	const neverLegacyRoot = "not-a-fence-root"
 	manager := newExecFenceManager(ctx, neverLegacyRoot, "/", "/", openExecFence)
 	err := manager.Refusal()
-	if err == nil || runtime.GOARCH == "amd64" && !errors.Is(err, context.Canceled) {
+	if err == nil || fenceObjectEmbedded() && !errors.Is(err, context.Canceled) {
 		t.Fatalf("the fence open didn't preserve the refusal: %v", err)
 	}
 	if strings.Contains(err.Error(), neverLegacyRoot) || manager.kernel != nil {

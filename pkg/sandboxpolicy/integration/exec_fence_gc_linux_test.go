@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
+	"runtime"
 	"testing"
 
 	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
@@ -256,7 +258,10 @@ func TestExecFenceGCRootHandleRejectsNamespaceSubtree(t *testing.T) {
 		{"generation-not-root", "amd64", 0xfe, 0x100000001, 8, false},
 		{"wrong-type", "amd64", 1, 1, 8, false},
 		{"short", "amd64", 0xfe, 1, 4, false},
-		{"unqualified-arch", "arm64", 0xfe, 1, 8, false},
+		{"whole-arm64", "arm64", 0xfe, 1, 8, true},
+		{"subtree-arm64", "arm64", 0xfe, 2, 8, false},
+		{"unqualified-arch", "riscv64", 0xfe, 1, 8, false},
+		{"unqualified-arch-32bit", "386", 0xfe, 1, 8, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := make([]byte, 8)
@@ -266,5 +271,42 @@ func TestExecFenceGCRootHandleRejectsNamespaceSubtree(t *testing.T) {
 				t.Fatalf("validation %v", err)
 			}
 		})
+	}
+}
+
+// On a real host (root, the host cgroup2 mount at /sys/fs/cgroup), the exit
+// probe proves the root by its kernfs handle on this architecture: amd64 and
+// arm64 encode the same 64-bit kernfs ID. Set IG_FENCE_HOST_ROOT_TEST=1 to
+// run it (a disposable test machine; it only reads).
+func TestFenceExitProbeHostRoot(t *testing.T) {
+	if os.Getenv("IG_FENCE_HOST_ROOT_TEST") != "1" {
+		t.Skip("set IG_FENCE_HOST_ROOT_TEST=1 on a test host")
+	}
+	probe, err := openFenceExitProbe("/sys/fs/cgroup")
+	if err != nil {
+		t.Fatalf("open the host cgroup root on %s: %v", runtime.GOARCH, err)
+	}
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fenceObjectEmbedded reports whether IG embeds a fence object for this
+// architecture (amd64 and arm64 do).
+func fenceObjectEmbedded() bool {
+	_, err := rf.Object()
+	return err == nil
+}
+
+// TestFenceObjectEmbeddedOnProductArches keeps the fenceObjectEmbedded guards
+// honest: on amd64 and arm64 IG must embed a fence object, so a pin that drops
+// one fails here instead of turning the guarded tests into the unsupported
+// branch.
+func TestFenceObjectEmbeddedOnProductArches(t *testing.T) {
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		t.Skipf("%s has no fence object", runtime.GOARCH)
+	}
+	if _, err := rf.Object(); err != nil {
+		t.Fatalf("IG embeds no fence object on %s: %v", runtime.GOARCH, err)
 	}
 }

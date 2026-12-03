@@ -442,7 +442,7 @@ func withSharedProductKernel(t *testing.T, gate func() (fullruntime.KernelIdenti
 }
 
 // testProductKernel is a kernel IG's product gate admits in these tests.
-var testProductKernel = fullruntime.KernelIdentity{Arch: "amd64", Release: "6.1.158", BTF: testKernelBTF, BuildID: "00"}
+var testProductKernel = fullruntime.KernelIdentity{Arch: goruntime.GOARCH, Release: "6.1.158", BTF: testKernelBTF, BuildID: "00"}
 
 // IG's gate and the image binding run at construction (agent start). Any
 // refusal, a malformed admission included, leaves an engine that never
@@ -485,7 +485,8 @@ func TestSharedProductEngineSelection(t *testing.T) {
 	}{
 		{"refused kernel", config, refused, "ftrace off"},
 		{"untyped gate error", config, untyped, "untyped"},
-		{"malformed admission: architecture", config, malformed(func(k *fullruntime.KernelIdentity) { k.Arch = "arm64" }), "malformed"},
+		{"malformed admission: another architecture", config, malformed(func(k *fullruntime.KernelIdentity) { k.Arch = otherProductArch() }), "malformed"},
+		{"malformed admission: unknown architecture", config, malformed(func(k *fullruntime.KernelIdentity) { k.Arch = "riscv64" }), "malformed"},
 		{"malformed admission: no release", config, malformed(func(k *fullruntime.KernelIdentity) { k.Release = "" }), "malformed"},
 		{"malformed admission: no BTF", config, malformed(func(k *fullruntime.KernelIdentity) { k.BTF = "" }), "malformed"},
 		{"malformed admission: no build-id", config, malformed(func(k *fullruntime.KernelIdentity) { k.BuildID = "" }), "malformed"},
