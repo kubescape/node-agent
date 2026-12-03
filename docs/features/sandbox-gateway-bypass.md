@@ -3,18 +3,22 @@
 A pod bound to the sandbox gateway can take destinations out of the gateway
 with one annotation. Connections to those destinations go direct: they are not
 decrypted and the gateway never sees them. The kernel `network` rules still
-apply to them. This is how the Kubernetes API, mTLS services, pinned clients
-and SSH keep working.
+apply to them. This is how the Kubernetes API, mTLS services (in-mesh
+services included), pinned clients and SSH keep working.
 
 node-agent parses the annotation of every bound pod, turns its entries into
 addresses, and writes them into the pinned `bypass` map. The code is in
 `pkg/sandboxpolicy/httpgateway` (`bypass*.go`) and
 `pkg/sandboxpolicy/dnscache`.
 
-The `bypass` map is separate from `exempt`, the node-wide in-cluster
-destinations that are never redirected (every pod and node address, the
-service ranges). A destination is left alone if either says so; neither
-replaces the other.
+The annotation is the only per-pod exception to the redirect. In-cluster
+destinations (pod IPs, ClusterIPs, node addresses) are redirected like any
+other, and there is no node-wide or operator-configured exemption; only
+loopback, unspecified and link-local destinations, the gateway listener and
+mesh proxy containers' own connections go direct without an entry. A pod that
+must reach an in-cluster service directly (the API server, a service in a
+mesh that requires mTLS) lists it here, as `kubernetes-api`, its ClusterIP or
+a CIDR, or its full DNS name.
 
 The connect programs and the socket kill read the map as "Contract for the
 connect hook" below describes (`redirect.bpf.c`, `sockkill.bpf.c`).
@@ -192,7 +196,8 @@ answer rewrites only its pod's entries, at once, on the tracer's goroutine.
 ### Contract for the connect hook
 
 For a bound pod's connect to `addr:port` (IPv4 in its mapped form), outside
-loopback and the gateway's own listener, and after the `exempt` check:
+loopback, unspecified and link-local destinations and the gateway's own
+listener, and once the binding's gate is not failing open:
 
 1. Look up `{176, binding, port, addr}`, then `{176, binding, 0, addr}`.
 2. If either finds an entry whose expiry is 0 or later than

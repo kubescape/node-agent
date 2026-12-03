@@ -28,8 +28,11 @@ listener port.
 1. `bpf/redirect.bpf.c`, in the same object so the programs share `conns` and
    `cfg` with the redirect:
    - `proxy_getsockopt` (`cgroup/getsockopt`). For `SO_ORIGINAL_DST` at
-     `SOL_IP` or `SOL_IPV6`: answer only for an IPv4 socket whose local port is
-     the gateway port in `cfg`, from the `conns` entry of its peer. No entry,
+     `SOL_IP` or `SOL_IPV6`: answer only for a socket whose local port is the
+     gateway port in `cfg`, from the `conns` entry of its peer. At `SOL_IP` the
+     answer is a `sockaddr_in` and exists only for an IPv4 destination; at
+     `SOL_IPV6` it is a `sockaddr_in6`, a real IPv6 destination as recorded or
+     an IPv4 one in its mapped form (`TestProxyOrigDstDualStack`). No entry,
      an entry whose destination is the gateway itself, any other socket, or no
      gateway configured: return 0, so the call fails with EPERM whatever the
      kernel would have said. Other options pass untouched.
@@ -128,13 +131,35 @@ reverted and the test is seen failing.
   over the fixed deny set, nor the metadata addresses. The selector needs a
   positive term, and only host-network DaemonSet pods are attached.
 - The getsockopt program zeroes `optlen` over a page on calls it passes on.
-- Where the ranges cannot be detected (EKS VPC CNI), `sandboxPolicyGatewayExemptCIDRs`
-  is denied to the gateway pods too, and counts as the missing ranges; exact
-  private endpoints inside it go into `sandboxPolicyGatewayProxyAllowedDestinations`.
+- Where the ranges cannot be detected (EKS VPC CNI), the operator listed the
+  VPC range in `sandboxPolicyGatewayProxyDeniedCIDRs`, the replacement of the
+  deprecated `sandboxPolicyGatewayExemptCIDRs`, which is read as it only when
+  the new key is not configured. That key only denies ranges to the gateway
+  pods; it never kept a destination off the redirect. Exact private endpoints
+  inside it go into `sandboxPolicyGatewayProxyAllowedDestinations`.
+
+## After in-cluster destinations were redirected too
+
+Review reversed the in-cluster exemption: a bound pod's connections to pods,
+services and nodes now go to the gateway, so the gateway must reach them.
+
+- The default deny set is the fixed ranges only: loopback, `0.0.0.0/8`,
+  link-local and the metadata addresses. `sandboxPolicyGatewayProxyDeniedCIDRs`
+  adds to it. The pod and service ranges and the node addresses are gone from
+  it, and with them the cluster range reads, the per-range entry kinds, the
+  "range unknown" not-ready checks and the
+  `node_agent.sandbox_gateway.cluster_range_missing` gauge.
+- The Node informer is gone; the gateway pods still come from an informer.
+- A deny write that cannot fit reclaims nothing, and one that fits never
+  drops an old entry that overlaps a write still failing.
+- `TestProxyOriginalDst` checks that a bound pod reaches a ClusterIP, a pod and
+  a node through the gateway, and that the gateway is refused the metadata
+  address; `TestProxyDefaultLimit` checks the same from the gateway's cgroup.
+  The other kernel tests use a configured deny list that holds the test's
+  cluster ranges.
 
 ## Not in this change
 
 - Removing the gateway's loopback loop guard once passthrough no longer
   resolves SNI (a sandbox-gateway change).
-- The chart values that pass the selector and the exceptions, and `list` on
-  `networking.k8s.io/servicecidrs` in node-agent's ClusterRole.
+- The chart values that pass the selector and the exceptions.

@@ -60,7 +60,7 @@ const (
 type Gate uint8
 
 const (
-	// GateRedirecting: connections leaving the cluster go to the gateway.
+	// GateRedirecting: connections go to the gateway.
 	GateRedirecting Gate = 0
 	// GateFailingOpen: new connections keep their own route.
 	GateFailingOpen Gate = 1
