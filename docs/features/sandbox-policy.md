@@ -1201,6 +1201,18 @@ coverage, an unambiguous selected container and literal paths. Exact argv-length
 argument-wildcard and environment constraints cannot be represented faithfully by
 the CRD exec vocabulary and are refused rather than broadened.
 
+With several policies on one container, only an enforced rule changes another
+policy's exec default deny (merge contract rules 4 and 5). When no enforced rule
+matches, each policy without a matching rule applies its default deny: an audit
+deny or an audit allow never lifts another policy's default deny, it only reports.
+So an enforced default deny still blocks, and an audit default deny stays a
+would-deny. An enforced allow from any policy still beats another policy's default
+deny. When a default deny decided the outcome (no matching deny rule has its mode),
+the exec verdict has reason `section_default` and names that policy if exactly one
+default decided it; the audit rules stay in its matches. The IG fork evaluator
+applies the same rules since kubescape/inspektor-gadget#57, which the IG pin
+includes.
+
 When an exec section denies by path (a deny rule with paths, or `default: deny`),
 the compiler adds the deny rule `node-agent-loader-deny` (origin `node-agent/loader`,
 the strongest mode of those denies) on `/**/ld-*.so*`, the glibc and musl dynamic

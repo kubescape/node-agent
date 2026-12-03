@@ -306,28 +306,26 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 		}
 	}
 	out.Reason = "matching_rule"
-	allowMatched := false
 	for _, m := range out.Matches {
 		consider(m.Action, m.Mode)
-		allowMatched = allowMatched || m.Action == api.ActionAllow
 	}
-	// Merge contract rule 5 (pkg/ebpf/gadgets/common/merge/CONTRACT.md; IG
-	// enforce_exec evaluator since kubescape/inspektor-gadget#48): when the only
-	// matching rules are audit denies, the default deny of each policy without
-	// a matching rule still applies. A policy's own matching rule replaces its
-	// own default, and any matching allow beats another policy's default deny.
-	// foreignDefaults lists the policies whose enforce default deny raised the
-	// outcome to an enforced denial.
-	var foreignDefaults []int
-	if len(out.Matches) > 0 && !allowMatched && denyMode == api.RuleAudit {
+	// Merge contract rules 4 and 5 (pkg/ebpf/gadgets/common/merge/CONTRACT.md;
+	// IG enforce_exec evaluator since kubescape/inspektor-gadget#48 and
+	// kubescape/inspektor-gadget#57): when no enforced rule matched, the
+	// default deny of each policy without a matching rule still applies.
+	// Audit denies lift no default deny (rule 5). Only an enforced allow lifts
+	// another policy's default deny; an audit allow only reports, so an audit
+	// default deny stays a would-deny (rule 4). A policy's own matching rule
+	// replaces its own default. applied lists the policies whose default deny
+	// still applied.
+	var applied []int
+	if len(out.Matches) > 0 && allowMode == api.RuleAudit && denyMode == api.RuleAudit {
 		for i, p := range d.defaults {
 			if p.Default != 2 || matchedPolicy[i] {
 				continue
 			}
 			consider(api.ActionDeny, fullMode(p.Mode))
-			if fullMode(p.Mode) == api.RuleEnforce {
-				foreignDefaults = append(foreignDefaults, i)
-			}
+			applied = append(applied, i)
 		}
 	}
 	if len(out.Matches) == 0 {
@@ -351,10 +349,26 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 		return bad()
 	}
 	// Attribute only a unique contributor to the global outcome. Defaults apply
-	// when the entire rule union is empty, or per unmatched policy under rule 5.
+	// when the entire rule union is empty, or per unmatched policy under rules 4
+	// and 5.
+	// The applied defaults decide when no matching deny rule has the outcome's
+	// mode: an enforced default under audit rules, or an audit default under
+	// audit allows only. They are then the unique contributors.
+	var foreignDefaults []int
+	if deny {
+		ruleDecides := false
+		for _, m := range out.Matches {
+			ruleDecides = ruleDecides || (m.Action == api.ActionDeny && m.Mode == out.Mode)
+		}
+		for _, i := range applied {
+			if !ruleDecides && fullMode(d.defaults[i].Mode) == out.Mode {
+				foreignDefaults = append(foreignDefaults, i)
+			}
+		}
+	}
 	if len(foreignDefaults) > 0 {
-		// The audit deny rules matched, but the enforced outcome comes from
-		// the default deny of other policies: attribute it to them.
+		// Only audit rules matched, and the outcome comes from the default
+		// deny of other policies: attribute it to them.
 		out.Reason = "section_default"
 		for _, i := range foreignDefaults {
 			out.Origins = append(out.Origins, d.defaultOrigins[i]...)
