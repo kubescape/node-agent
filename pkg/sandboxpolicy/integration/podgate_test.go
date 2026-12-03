@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -98,8 +99,11 @@ func planKeyOf(plan sandboxpolicy.Plan) string {
 	return strings.Join(uids, ",")
 }
 
+// strictPlan is the fake's class (one record stands for every section), as
+// the node owner's gateStrict: an enforce policy, or GateStrict naming a
+// section.
 func strictPlan(plan sandboxpolicy.Plan) bool {
-	return slices.ContainsFunc(plan.Policies, func(p sandboxpolicy.CompiledPolicy) bool { return p.Mode == api.ModeEnforce })
+	return slices.Contains(slices.Collect(maps.Values(plan.GateStrict)), true) || slices.ContainsFunc(plan.Policies, func(p sandboxpolicy.CompiledPolicy) bool { return p.Mode == api.ModeEnforce })
 }
 
 func (b *fakeGateBackend) BindPods(_ context.Context, pods []sandboxpolicy.PodBinding) error {
@@ -141,7 +145,7 @@ func (b *fakeGateBackend) MarkPod(ctx context.Context, pod sandboxpolicy.PodBind
 			break
 		}
 		b.records[pod.PodUID] = &gateRecord{plan: key, seq: seq, cgroup: pod.CgroupID, strict: strictPlan(pod.Plan)}
-	case r.plan == key:
+	case r.plan == key && r.strict == strictPlan(pod.Plan):
 	case !seq.Admits(r.seq, loosen):
 		res.Err = sandboxpolicy.ErrStaleSequence
 	default:
@@ -222,16 +226,16 @@ func (b *fakeGateBackend) BindPodsAt(_ context.Context, pods []sandboxpolicy.Pod
 		switch {
 		case r == nil:
 			b.records[p.PodUID] = &gateRecord{plan: key, seq: seq, cgroup: p.CgroupID, bound: true, strict: strictPlan(p.Plan)}
-		case r.plan == key && r.cgroup == p.CgroupID:
+		case r.plan == key && r.cgroup == p.CgroupID && r.strict == strictPlan(p.Plan):
 			r.bound = true // sequence-neutral
 		case r.plan == key:
-			// A cgroup move, as the node owner: a tightening or same-class
-			// change admitted at a newer or equal sequence.
-			if !seq.Admits(r.seq, false) {
+			// A cgroup move or a class change (GateStrict), as the node
+			// owner: a loosening only at a newer sequence.
+			if !seq.Admits(r.seq, r.strict && !strictPlan(p.Plan)) {
 				errs = append(errs, fmt.Errorf("privilege pod %s: %w", p.PodUID, sandboxpolicy.ErrStaleSequence))
 				break
 			}
-			r.cgroup, r.bound, r.seq = p.CgroupID, true, seq
+			r.cgroup, r.bound, r.seq, r.strict = p.CgroupID, true, seq, strictPlan(p.Plan)
 		case seq.Admits(r.seq, r.strict && !strictPlan(p.Plan)):
 			r.plan, r.strict, r.bound, r.seq, r.cgroup = key, strictPlan(p.Plan), true, seq, p.CgroupID
 		default:

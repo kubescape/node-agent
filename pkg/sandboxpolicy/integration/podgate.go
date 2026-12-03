@@ -233,6 +233,18 @@ func classificationPlan(c sandboxpolicy.PodClassification) sandboxpolicy.Plan {
 				q.File = p.File
 			}
 		}
+		// The section's start-gate pending class (an Audit policy with an
+		// enforce override is Strict) rides on the plan: the backend reads
+		// it for the mark and the confirmation (Copilot #1165 4792384813,
+		// rev-b MERGE-1).
+		for section, strict := range c.Sections[name].Plan.GateStrict {
+			if strict {
+				if plan.GateStrict == nil {
+					plan.GateStrict = map[string]bool{}
+				}
+				plan.GateStrict[section] = true
+			}
+		}
 	}
 	return plan
 }
@@ -443,6 +455,11 @@ func planKey(c sandboxpolicy.PodClassification) string {
 	key := ""
 	for _, name := range names {
 		key += name + "=" + c.Sections[name].Digest + ";"
+	}
+	// The digests cover the policies only: the pending class (GateStrict)
+	// is part of the key too, so a Strict mark never joins an Audit one.
+	for _, section := range slices.Sorted(maps.Keys(classificationPlan(c).GateStrict)) {
+		key += "strict:" + section + ";"
 	}
 	return key
 }
