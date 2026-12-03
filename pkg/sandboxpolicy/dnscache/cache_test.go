@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 )
 
 type fakeClock struct{ now uint64 }
@@ -250,6 +251,29 @@ func TestHook(t *testing.T) {
 	}
 	var nilHook *Hook
 	nilHook.Deliver(Answer{})
+}
+
+// Set(nil) returns only after a running consumer call has returned, so Close can release what the consumer writes to.
+func TestHookSetWaitsForRunningCall(t *testing.T) {
+	t.Parallel()
+	var h Hook
+	entered, release := make(chan struct{}), make(chan struct{})
+	h.Set(func(Answer) { close(entered); <-release })
+	go h.Deliver(Answer{})
+	<-entered
+	done := make(chan struct{})
+	go func() { h.Set(nil); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("Set(nil) returned while the consumer was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Set(nil) did not return after the consumer did")
+	}
 }
 
 func TestCacheCapsIgnoreExpiredEntries(t *testing.T) {

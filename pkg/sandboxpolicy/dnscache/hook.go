@@ -3,10 +3,14 @@
 
 package dnscache
 
-import "sync/atomic"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // Hook carries DNS answers from the tracer to a consumer that is set later.
 type Hook struct {
+	mu   sync.RWMutex // held for reading while the consumer runs
 	fn   atomic.Pointer[func(Answer)]
 	lost atomic.Uint64
 }
@@ -26,8 +30,10 @@ func (h *Hook) TakeLost() uint64 {
 	return h.lost.Swap(0)
 }
 
-// Set installs the consumer (nil removes it).
+// Set installs the consumer (nil removes it). It returns after every running call of the old consumer has returned.
 func (h *Hook) Set(fn func(Answer)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	if fn == nil {
 		h.fn.Store(nil)
 		return
@@ -43,6 +49,11 @@ func (h *Hook) Deliver(a Answer) {
 	if h == nil {
 		return
 	}
+	if h.fn.Load() == nil {
+		return
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	if fn := h.fn.Load(); fn != nil {
 		(*fn)(a)
 	}
