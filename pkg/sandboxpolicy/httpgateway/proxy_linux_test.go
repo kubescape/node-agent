@@ -984,10 +984,12 @@ func TestProxyFailedLimitWrite(t *testing.T) {
 	// More entries than either map holds: some writes fail.
 	var many []netip.Prefix
 	var manyAllow []ProxyAllow
-	for i := range 1100 {
-		a := netip.AddrFrom4([4]byte{203, 0, byte(i >> 8), byte(i)})
+	for i := range 65536 + 100 {
+		a := netip.AddrFrom4([4]byte{203, byte(i >> 16), byte(i >> 8), byte(i)})
 		many = append(many, netip.PrefixFrom(a, 32))
-		manyAllow = append(manyAllow, ProxyAllow{Prefix: netip.PrefixFrom(a, 32), Port: 443})
+		if i < 300 {
+			manyAllow = append(manyAllow, ProxyAllow{Prefix: netip.PrefixFrom(a, 32), Port: 443})
+		}
 	}
 	fixed, _ := ProxyDenySet(nil, nil, nil, nil)
 	spec := ProxySpec{Cgroups: []string{rel(p.proxy)}, Deny: append(fixed, many...), Allow: manyAllow}

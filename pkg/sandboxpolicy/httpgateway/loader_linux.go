@@ -39,6 +39,8 @@ type Options struct {
 	// Gateway6 is the IPv6 listener's address, on Gateway's port. The zero
 	// value refuses real IPv6 so that clients fall back to IPv4.
 	Gateway6 netip.Addr
+	// BeforeAttach (nil: none) fills the maps before the programs are attached or swapped in.
+	BeforeAttach func(*Redirect)
 }
 
 // staleMaps are pins an earlier version left that nothing reads any more.
@@ -117,6 +119,9 @@ func Load(opts Options) (*Redirect, error) {
 	if err := r.SetGateway(opts.Gateway, opts.Gateway6); err != nil {
 		r.Close()
 		return nil, err
+	}
+	if opts.BeforeAttach != nil {
+		opts.BeforeAttach(r)
 	}
 	for _, a := range attachments {
 		prog := coll.Programs[a.program]

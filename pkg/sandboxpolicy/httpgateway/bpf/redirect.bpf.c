@@ -18,8 +18,8 @@
 //       moves to `conns`, keyed by the socket's local address and port; it is
 //       deleted when the socket closes.
 //
-// Checked in this order, each one leaving the call alone: loopback and
-// link-local destinations (IPv4 and IPv6), a task whose own cgroup is in
+// Checked in this order, each one leaving the call alone: loopback, unspecified
+// and link-local destinations (IPv4 and IPv6), a task whose own cgroup is in
 // `skip`, an unbound task, a binding whose gate is failing open, an `exempt`
 // destination, and a live `bypass` entry of the binding.
 //
@@ -215,12 +215,15 @@ static __always_inline int is_mapped(const __u32 addr[4])
 	return addr[0] == 0 && addr[1] == 0 && addr[2] == V4_MAPPED;
 }
 
-// is_local reports loopback (127.0.0.0/8, ::1) and link-local (169.254.0.0/16, fe80::/10).
+// is_local reports loopback (127.0.0.0/8, ::1), unspecified (0.0.0.0/8, ::; the kernel
+// connects those to loopback) and link-local (169.254.0.0/16, fe80::/10).
 static __always_inline int is_local(const __u32 addr[4])
 {
 	if (is_mapped(addr))
-		return (bpf_ntohl(addr[3]) >> 24) == 127 || (bpf_ntohl(addr[3]) >> 16) == 0xa9fe;
-	if (addr[0] == 0 && addr[1] == 0 && addr[2] == 0 && addr[3] == bpf_htonl(1))
+		return (bpf_ntohl(addr[3]) >> 24) == 127 || (bpf_ntohl(addr[3]) >> 24) == 0 ||
+		       (bpf_ntohl(addr[3]) >> 16) == 0xa9fe;
+	if (addr[0] == 0 && addr[1] == 0 && addr[2] == 0 &&
+	    (addr[3] == bpf_htonl(1) || addr[3] == 0))
 		return 1;
 	return (bpf_ntohl(addr[0]) & 0xffc00000) == 0xfe800000;
 }
@@ -488,7 +491,7 @@ struct proxy_allow_key {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-	__uint(max_entries, 1024);
+	__uint(max_entries, 65536); // every node's addresses, plus the fixed and cluster ranges
 	__type(key, struct exempt_key);
 	__type(value, __u8);
 	__uint(map_flags, BPF_F_NO_PREALLOC);

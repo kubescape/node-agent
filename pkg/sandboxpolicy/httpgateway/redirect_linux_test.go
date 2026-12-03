@@ -56,10 +56,12 @@ var (
 	otherHost   = netip.MustParseAddr("198.51.100.4")
 	gatewayAddr = netip.MustParseAddrPort("198.51.100.3:18443")
 	loHost      = netip.MustParseAddr("127.0.0.6")
-	llHost      = netip.MustParseAddr("169.254.0.9")
-	nearLLHost  = netip.MustParseAddr("169.253.255.9") // just outside 169.254.0.0/16
-	ext6Host    = netip.MustParseAddr("2001:db8::2")
-	gateway6    = netip.MustParseAddr("2001:db8::3")
+	// unspecifiedPort is a 127.0.0.1 listener that a connect to 0.0.0.0 reaches.
+	unspecifiedPort uint16 = 18447
+	llHost                 = netip.MustParseAddr("169.254.0.9")
+	nearLLHost             = netip.MustParseAddr("169.253.255.9") // just outside 169.254.0.0/16
+	ext6Host               = netip.MustParseAddr("2001:db8::2")
+	gateway6               = netip.MustParseAddr("2001:db8::3")
 	// envSeq names each env's dummy interface.
 	envSeq atomic.Int32
 )
@@ -233,6 +235,7 @@ func newEnv(t *testing.T) *env {
 	e.serve(netip.AddrPortFrom(extHost, 8080), "direct-8080")
 	e.serve(netip.AddrPortFrom(otherHost, 443), "direct-other")
 	e.serve(netip.AddrPortFrom(loHost, 443), "loopback")
+	e.serve(netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), unspecifiedPort), "unspecified")
 	e.serve(netip.AddrPortFrom(llHost, 80), "link-local")
 	e.serve(netip.AddrPortFrom(nearLLHost, 80), "near-link-local")
 	e.serveGateway()
@@ -541,6 +544,8 @@ func TestRedirectAllTCP(t *testing.T) {
 	e.expectReply("bound pod, another address", e.reply(bound, boundID, "tcp4", other), "gateway")
 	e.expectReply("bound pod, dual-stack socket", e.reply(bound, boundID, "mapped", ext8080), "gateway")
 	e.expectReply("bound pod, loopback", e.reply(bound, boundID, "tcp4", lo), "loopback")
+	// The kernel connects 0.0.0.0 to loopback, so it goes direct too.
+	e.expectReply("bound pod, unspecified", e.reply(bound, boundID, "tcp4", netip.AddrPortFrom(netip.IPv4Unspecified(), unspecifiedPort)), "unspecified")
 	// Link-local (NodeLocal DNSCache, IMDS) goes direct; the address next to the range does not.
 	e.expectReply("bound pod, link-local", e.reply(bound, boundID, "tcp4", netip.AddrPortFrom(llHost, 80)), "link-local")
 	e.expectReply("bound pod, link-local, dual-stack socket", e.reply(bound, boundID, "mapped", netip.AddrPortFrom(llHost, 80)), "link-local")
@@ -1455,4 +1460,38 @@ func TestKillNativeIPv6(t *testing.T) {
 	if got := held(); got != resetReply {
 		t.Errorf("the IPv6 connection after the kill: %q, want a reset", got)
 	}
+}
+
+// TestBeforeAttachRunsFirst: the hook fills the maps before any link exists,
+// so the programs never run against an empty exempt map.
+func TestBeforeAttachRunsFirst(t *testing.T) {
+	e := newEnv(t)
+	e.redirect.Close()
+	e.redirect = nil
+	if err := Remove(e.pinDir); err != nil {
+		t.Fatal(err)
+	}
+	linked := true
+	r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup), Gateway: gatewayAddr,
+		BeforeAttach: func(r *Redirect) {
+			_, err := os.Stat(linkPin(e.pinDir, attachments[0].program))
+			linked = err == nil
+			if err := r.AddExempt(netip.PrefixFrom(extHost, 32)); err != nil {
+				t.Error(err)
+			}
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.redirect = r
+	e.mu.Unlock()
+	if linked {
+		t.Error("a link was pinned before the hook ran")
+	}
+	dir, id := e.mkcgroup("pod/ctr")
+	if err := r.SetBinding(id, Binding{ID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	e.expectReply("exempt from the hook", e.reply(dir, id, "tcp4", netip.AddrPortFrom(extHost, 443)), "direct")
 }

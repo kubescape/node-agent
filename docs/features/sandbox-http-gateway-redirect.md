@@ -33,8 +33,9 @@ task, `cgroup/connect4` and `cgroup/connect6` rewrite every TCP connection, on
 any port, to the gateway listener. These are checked first, in this order, and
 each leaves the call alone:
 
-1. a loopback destination (`127.0.0.0/8`, `::1`) or a link-local one
-   (`169.254.0.0/16`, `fe80::/10`);
+1. a loopback destination (`127.0.0.0/8`, `::1`), an unspecified one
+   (`0.0.0.0/8`, `::`, which the kernel connects to loopback) or a link-local
+   one (`169.254.0.0/16`, `fe80::/10`);
 2. a task whose own cgroup is in `skip` (a mesh proxy container, see "Mesh
    proxies");
 3. a task that is not covered;
@@ -426,7 +427,7 @@ redirected into a gateway whose limit has that hole. Each `proxy_deny` entry
 records which range it came from; while detection of a range has not read a
 good value in this process (it fails, or returns something that does not
 parse), that range's entries from an earlier run stay, override or not, so a
-restart cannot shrink the set. When a deny write fails (the map holds 1,024
+restart cannot shrink the set. When a deny write fails (the map holds 65,536
 entries), no deny entry is removed in that pass and the gate counts the
 gateway as down until a later write succeeds; stale allow entries are still
 removed.

@@ -139,17 +139,10 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			return nil, err
 		}
 	}
-	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6})
-	if err != nil {
-		if lookup != nil {
-			lookup.Close()
-		}
-		return nil, err
-	}
 	if opts.ExemptTable == nil {
 		opts.ExemptTable = NewExemptTable()
 	}
-	m := &Manager{opts: opts, redirect: redirect, kick: make(chan struct{}, 1), annotations: map[string]parsedBypass{}}
+	m := &Manager{opts: opts, kick: make(chan struct{}, 1), annotations: map[string]parsedBypass{}}
 	// The ranges before the attach, so adopted entries are not dropped and re-added.
 	prune := true
 	if opts.Exempt != nil {
@@ -161,8 +154,21 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			m.report(opts.ExemptTable.Set(exemptRangesSource, set))
 		}
 	}
+	// The exempt map is filled before the programs go live: a map the load
+	// replaced starts empty, and every TCP connection would be redirected.
 	// A failed write is retried by Sync on a later reconcile.
-	m.report(opts.ExemptTable.Attach(redirect, prune))
+	var attachErr error
+	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6,
+		BeforeAttach: func(r *Redirect) { attachErr = opts.ExemptTable.Attach(r, prune) }})
+	if err != nil {
+		opts.ExemptTable.Detach()
+		if lookup != nil {
+			lookup.Close()
+		}
+		return nil, err
+	}
+	m.redirect = redirect
+	m.report(attachErr)
 	m.rec = NewReconciler(redirect)
 	m.gate = NewHealthGate(opts.Gate, redirect, NetNSKiller{Redirect: redirect}, m.rec.States, opts.Now)
 	m.gate.SetRowLock(m.rec.Rows)

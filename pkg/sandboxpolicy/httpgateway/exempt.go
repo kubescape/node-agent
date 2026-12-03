@@ -123,6 +123,13 @@ func (t *ExemptTable) Attach(m ExemptMap, prune bool) error {
 	return err
 }
 
+// Detach drops the map; later changes stay in the table only.
+func (t *ExemptTable) Detach() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sink = nil
+}
+
 // Sync rewrites the map after a failed write, at most once per backoff.
 func (t *ExemptTable) Sync() error {
 	t.mu.Lock()
