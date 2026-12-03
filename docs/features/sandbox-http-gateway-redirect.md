@@ -86,10 +86,11 @@ The `exempt` map holds:
 - **Node addresses.** Every node's internal and external addresses, from a
   watch on `Node` objects.
 - **Service ranges.** From `ServiceCIDR` objects (Kubernetes 1.33 and later),
-  else from `kubeadm-config`, plus `sandboxPolicyGatewayExemptCIDRs` and the
-  `kubernetes.default` ClusterIPs. On a cluster where neither source answers,
-  set the service range in `sandboxPolicyGatewayExemptCIDRs`; until then only
-  the API server's ClusterIP is exempt, and the missing range is reported.
+  else from `kubeadm-config`, plus `sandboxPolicyGatewayRedirectExemptCIDRs`
+  and the `kubernetes.default` ClusterIPs. On a cluster where neither source
+  answers, set the service range in `sandboxPolicyGatewayRedirectExemptCIDRs`;
+  until then only the API server's ClusterIP is exempt, and the missing range
+  is reported.
 
 The watches update the map on each event, one entry at a time. An address
 that two objects give (a pod's address while the pod that had it is still
@@ -102,7 +103,7 @@ at most every 30 seconds.
 
 What stays redirected: private addresses outside these sets (VPC endpoints,
 peered networks), NodeLocal DNSCache's link-local address (add
-`169.254.20.10` to `sandboxPolicyGatewayExemptCIDRs` for TCP DNS through it),
+`169.254.20.10` to `sandboxPolicyGatewayRedirectExemptCIDRs` for TCP DNS through it),
 and an API server endpoint outside the cluster's ranges, which needs
 `kubernetes-api` in the bypass annotation.
 
@@ -320,6 +321,39 @@ sections, so an uninstall, or turning `sandboxPolicyEnabled` off, removes them
 with the rest. Turning only `sandboxPolicyGatewayEnabled` off removes the
 redirect's own pins at the next start.
 
+## Configuration and permissions
+
+The keys are in `docs/CONFIGURATION.md`. Two of them add ranges, and they do
+different things:
+
+- `sandboxPolicyGatewayRedirectExemptCIDRs`: extra destinations the redirect
+  leaves alone. Empty by default. Use it for a service range that cannot be
+  detected, never for a VPC range.
+- `sandboxPolicyGatewayProxyDeniedCIDRs`: extra ranges the gateway's own pods
+  may not reach (see "The gateway pod's own cgroup").
+
+### Deprecated key
+
+`sandboxPolicyGatewayExemptCIDRs` used to feed both the redirect exemption and
+the gateway pods' deny list. When it is the only one set, it is read as
+`sandboxPolicyGatewayProxyDeniedCIDRs`, and node-agent logs a deprecation
+warning at start; it no longer exempts anything from the redirect. When
+`sandboxPolicyGatewayProxyDeniedCIDRs` is also set, the old key is ignored.
+
+### Permissions the chart must grant
+
+node-agent's ClusterRole needs, for the redirect:
+
+| Resource | Verbs | Scope | Why |
+|---|---|---|---|
+| `pods` | `get`, `list`, `watch` | all namespaces | the pod watch that feeds the exemption, the node's pods to bind, the gateway's own pods |
+| `nodes` | `get`, `list`, `watch` | cluster | node addresses for the exemption and the deny list |
+| `namespaces` | `list` | cluster | namespace labels for policy selection |
+| `networking.k8s.io/servicecidrs` | `list` | cluster | the service ranges (not granted yet) |
+| `configmaps` | `get` | `kube-system/kubeadm-config`, the trust namespace's `sandbox-gateway-trust` | service range fallback, root rotation state |
+| `services` | `get` on `default/kubernetes`, `list` in `kube-system` | | the API server's ClusterIP, the cluster DNS service for bypass names |
+| `discovery.k8s.io/endpointslices` | `list` | `default`, `kube-system` | the `kubernetes-api` bypass keyword and the DNS endpoints |
+
 ## The gateway pod's own cgroup
 
 Two more programs from the same object attach to the cgroup of each of the
@@ -350,7 +384,7 @@ it. The deny set is loopback, `0.0.0.0/8`, `169.254.0.0/16` (cloud metadata),
 (`fd00:ec2::/32` on AWS, `100.100.100.200` on Alibaba Cloud, `168.63.129.16` on
 Azure, `192.0.0.192` on Oracle Cloud; the others use `169.254.169.254`), the
 cluster's pod and service ranges, every node's addresses and
-`sandboxPolicyGatewayExemptCIDRs`. In-cluster destinations are exempt from the
+`sandboxPolicyGatewayProxyDeniedCIDRs`. In-cluster destinations are exempt from the
 redirect, so the gateway never needs to reach them. The allow set is
 `sandboxPolicyGatewayProxyAllowedDestinations` plus the API server address
 node-agent itself uses (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`).
@@ -372,9 +406,9 @@ The cluster ranges come from the reader the `network` section uses. On a
 VPC-routed CNI (EKS VPC CNI) nodes have no pod range, and the service range
 needs `list` on `networking.k8s.io/servicecidrs`, which the chart's node-agent
 ClusterRole does not grant yet. Where detection fails, the operator sets
-`sandboxPolicyGatewayExemptCIDRs`, which is both part of the redirect's exempt
-set and part of the gateway pod deny set; with it set, no range counts as
-missing. A
+`sandboxPolicyGatewayProxyDeniedCIDRs`, which only adds to the gateway pod
+deny set; with it set, no range counts as missing. It does not exempt anything
+from the redirect. A
 range that is still unknown is reported: a warning in the log, the gauge
 `node_agent.sandbox_gateway.cluster_range_missing` (`part` = `pods` or
 `services`), and the gate counts the gateway as down, so no connection is
@@ -387,11 +421,12 @@ entries), no deny entry is removed in that pass and the gate counts the
 gateway as down until a later write succeeds; stale allow entries are still
 removed.
 
-On EKS with the VPC CNI, set `sandboxPolicyGatewayExemptCIDRs` to the VPC
+On EKS with the VPC CNI, set `sandboxPolicyGatewayProxyDeniedCIDRs` to the VPC
 range (for example `10.0.0.0/16`), which holds the pods and nodes, plus the
-service range if it lies outside the VPC. That also exempts every other host in
-the VPC from the redirect; the pod and node watches alone exempt only the
-cluster's own addresses. A private endpoint inside it that
+service range if it lies outside the VPC. Do not put the VPC range in
+`sandboxPolicyGatewayRedirectExemptCIDRs`: the pod and node watches already
+exempt the cluster's own addresses, and other hosts in the VPC (databases,
+VPC endpoints) stay redirected. A private endpoint inside it that
 the gateway must reach (a PrivateLink or Azure private endpoint for an AI
 provider) goes into `sandboxPolicyGatewayProxyAllowedDestinations` as one
 address and port, for example `10.0.9.9:443`. The ranges are read at most every 30

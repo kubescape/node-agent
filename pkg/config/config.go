@@ -14,6 +14,7 @@ import (
 	"github.com/kubescape/backend/pkg/servicediscovery"
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	servicediscoveryv3 "github.com/kubescape/backend/pkg/servicediscovery/v3"
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/node-agent/pkg/exporters"
 	"github.com/kubescape/node-agent/pkg/gvisor"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor/v1"
@@ -270,8 +271,12 @@ type SandboxPolicyGatewayConfig struct {
 	// TrustNamespace is the namespace of the sandbox-gateway-trust ConfigMap
 	// (empty: node-agent's own namespace).
 	TrustNamespace string `mapstructure:"sandboxPolicyGatewayTrustNamespace"`
-	// ExemptCIDRs are added to the destinations that are never redirected
-	// (every pod and node address and the service ranges are always there).
+	// RedirectExemptCIDRs are added to the destinations that are never
+	// redirected (every pod and node address and the service ranges are always there).
+	RedirectExemptCIDRs []string `mapstructure:"sandboxPolicyGatewayRedirectExemptCIDRs"`
+	// ProxyDeniedCIDRs are added to the ranges the gateway's own pods may not reach.
+	ProxyDeniedCIDRs []string `mapstructure:"sandboxPolicyGatewayProxyDeniedCIDRs"`
+	// ExemptCIDRs is the deprecated name of ProxyDeniedCIDRs (see Normalize).
 	ExemptCIDRs []string `mapstructure:"sandboxPolicyGatewayExemptCIDRs"`
 	// IPv6 redirects real IPv6 to the gateway's listener on the node's IPv6
 	// address; off, real IPv6 is refused so clients fall back to IPv4.
@@ -286,6 +291,22 @@ type SandboxPolicyGatewayConfig struct {
 	ProxyPodSelector string `mapstructure:"sandboxPolicyGatewayProxyPodSelector"`
 	// ProxyAllowedDestinations: "ip:port", a CIDR or an IP the gateway pods may reach past their limit.
 	ProxyAllowedDestinations []string `mapstructure:"sandboxPolicyGatewayProxyAllowedDestinations"`
+}
+
+// Normalize reads the deprecated sandboxPolicyGatewayExemptCIDRs as
+// sandboxPolicyGatewayProxyDeniedCIDRs, its original meaning, when only the
+// old key is set. It returns a deprecation note ("" when the old key is unset).
+func (g *SandboxPolicyGatewayConfig) Normalize() string {
+	if len(g.ExemptCIDRs) == 0 {
+		return ""
+	}
+	old := g.ExemptCIDRs
+	g.ExemptCIDRs = nil
+	if len(g.ProxyDeniedCIDRs) > 0 {
+		return "sandboxPolicyGatewayExemptCIDRs is deprecated and ignored because sandboxPolicyGatewayProxyDeniedCIDRs is set"
+	}
+	g.ProxyDeniedCIDRs = old
+	return "sandboxPolicyGatewayExemptCIDRs is deprecated; read as sandboxPolicyGatewayProxyDeniedCIDRs (the gateway pods' deny list). It no longer exempts destinations from the redirect: use sandboxPolicyGatewayRedirectExemptCIDRs"
 }
 
 // Validate checks the gateway keys of an enabled gateway redirect.
@@ -306,10 +327,12 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 			return fmt.Errorf("%s must be positive, got %s", name, d)
 		}
 	}
-	for _, c := range g.ExemptCIDRs {
-		if _, err := netip.ParsePrefix(c); err != nil {
-			if _, err := netip.ParseAddr(c); err != nil {
-				return fmt.Errorf("sandboxPolicyGatewayExemptCIDRs: %q is not a CIDR or an IP address", c)
+	for key, list := range map[string][]string{"sandboxPolicyGatewayRedirectExemptCIDRs": g.RedirectExemptCIDRs, "sandboxPolicyGatewayProxyDeniedCIDRs": g.ProxyDeniedCIDRs, "sandboxPolicyGatewayExemptCIDRs": g.ExemptCIDRs} {
+		for _, c := range list {
+			if _, err := netip.ParsePrefix(c); err != nil {
+				if _, err := netip.ParseAddr(c); err != nil {
+					return fmt.Errorf("%s: %q is not a CIDR or an IP address", key, c)
+				}
 			}
 		}
 	}
@@ -362,6 +385,8 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayLookupSocket", "/run/kubescape-sandbox/lookup.sock")
 	viper.SetDefault("sandboxPolicyGatewayTrustNamespace", "")
 	// Registered so that AutomaticEnv reads them when the file omits them.
+	viper.SetDefault("sandboxPolicyGatewayRedirectExemptCIDRs", []string{})
+	viper.SetDefault("sandboxPolicyGatewayProxyDeniedCIDRs", []string{})
 	viper.SetDefault("sandboxPolicyGatewayExemptCIDRs", []string{})
 	viper.SetDefault("sandboxPolicyGatewayIPv6", false)
 	viper.SetDefault("sandboxPolicyGatewayProbeInterval", 500*time.Millisecond)
@@ -513,6 +538,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	}
 	if err := config.SandboxPolicyGateway.Validate(); err != nil {
 		return Config{}, err
+	}
+	if note := config.SandboxPolicyGateway.Normalize(); note != "" {
+		logger.L().Warning(note)
 	}
 	if config.EnableSandboxPolicy {
 		if !config.KubernetesMode {

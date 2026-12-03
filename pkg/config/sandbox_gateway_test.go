@@ -23,30 +23,55 @@ func TestSandboxGatewayDefaults(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, SandboxPolicyGatewayConfig{
 		ListenPort: 18443, HealthPort: 18444, LookupSocket: "/run/kubescape-sandbox/lookup.sock",
-		ExemptCIDRs:   []string{},
+		RedirectExemptCIDRs: []string{}, ProxyDeniedCIDRs: []string{}, ExemptCIDRs: []string{},
 		ProbeInterval: 500 * time.Millisecond, ProbeTimeout: 400 * time.Millisecond, HealthyFor: 10 * time.Second, CertificateMargin: 5 * time.Minute,
 		ProxyPodSelector: "app.kubernetes.io/component=sandbox-gateway", ProxyAllowedDestinations: []string{},
 	}, cfg.SandboxPolicyGateway)
 }
 
-// The list key is read from the environment when the file omits it.
+// The list keys are read from the environment when the file omits them.
 func TestSandboxGatewayListsFromEnvironment(t *testing.T) {
-	t.Setenv("SANDBOXPOLICYGATEWAYEXEMPTCIDRS", "100.64.0.0/10")
+	t.Setenv("SANDBOXPOLICYGATEWAYREDIRECTEXEMPTCIDRS", "100.64.0.0/10")
+	t.Setenv("SANDBOXPOLICYGATEWAYPROXYDENIEDCIDRS", "10.0.0.0/16")
 	cfg, err := loadGatewayConfig(t, `{}`)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"100.64.0.0/10"}, cfg.SandboxPolicyGateway.ExemptCIDRs)
+	assert.Equal(t, []string{"100.64.0.0/10"}, cfg.SandboxPolicyGateway.RedirectExemptCIDRs)
+	assert.Equal(t, []string{"10.0.0.0/16"}, cfg.SandboxPolicyGateway.ProxyDeniedCIDRs)
+}
+
+// The deprecated key is the gateway pods' deny list, never the redirect exemption.
+func TestSandboxGatewayDeprecatedExemptKey(t *testing.T) {
+	cfg, err := loadGatewayConfig(t, `{"sandboxPolicyGatewayExemptCIDRs": ["10.0.0.0/16"]}`)
+	require.NoError(t, err)
+	g := cfg.SandboxPolicyGateway
+	assert.Equal(t, []string{"10.0.0.0/16"}, g.ProxyDeniedCIDRs)
+	assert.Empty(t, g.RedirectExemptCIDRs)
+	assert.Empty(t, g.ExemptCIDRs)
+
+	t.Setenv("SANDBOXPOLICYGATEWAYEXEMPTCIDRS", "100.64.0.0/10")
+	cfg, err = loadGatewayConfig(t, `{}`)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"100.64.0.0/10"}, cfg.SandboxPolicyGateway.ProxyDeniedCIDRs)
+
+	// With the new key set, the old one is ignored.
+	cfg, err = loadGatewayConfig(t, `{"sandboxPolicyGatewayExemptCIDRs": ["10.0.0.0/16"], "sandboxPolicyGatewayProxyDeniedCIDRs": ["10.1.0.0/16"]}`)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"10.1.0.0/16"}, cfg.SandboxPolicyGateway.ProxyDeniedCIDRs)
+
+	g = SandboxPolicyGatewayConfig{}
+	assert.Equal(t, "", g.Normalize(), "no note without the old key")
 }
 
 func TestSandboxGatewayKeys(t *testing.T) {
 	cfg, err := loadGatewayConfig(t, `{"kubernetesMode": true, "sandboxPolicyEnabled": true, "sandboxPolicyContainerdSocket": "/run/containerd/containerd.sock",
 		"sandboxPolicyGatewayEnabled": true, "sandboxPolicyGatewayListenPort": 28443, "sandboxPolicyGatewayHealthPort": 28444,
 		"sandboxPolicyGatewayLookupSocket": "/run/other/lookup.sock", "sandboxPolicyGatewayTrustNamespace": "kubescape",
-		"sandboxPolicyGatewayExemptCIDRs": ["169.254.169.254", "100.64.0.0/10"], "sandboxPolicyGatewayIPv6": true,
+		"sandboxPolicyGatewayRedirectExemptCIDRs": ["198.51.100.0/24"], "sandboxPolicyGatewayProxyDeniedCIDRs": ["169.254.169.254", "100.64.0.0/10"], "sandboxPolicyGatewayIPv6": true,
 		"sandboxPolicyGatewayProbeInterval": "1s", "sandboxPolicyGatewayProbeTimeout": "800ms", "sandboxPolicyGatewayHealthyFor": "30s", "sandboxPolicyGatewayCertificateMargin": "10m"}`)
 	require.NoError(t, err)
 	assert.Equal(t, SandboxPolicyGatewayConfig{
 		Enabled: true, ListenPort: 28443, HealthPort: 28444, LookupSocket: "/run/other/lookup.sock", TrustNamespace: "kubescape",
-		ExemptCIDRs: []string{"169.254.169.254", "100.64.0.0/10"}, IPv6: true,
+		RedirectExemptCIDRs: []string{"198.51.100.0/24"}, ProxyDeniedCIDRs: []string{"169.254.169.254", "100.64.0.0/10"}, ExemptCIDRs: []string{}, IPv6: true,
 		ProbeInterval: time.Second, ProbeTimeout: 800 * time.Millisecond, HealthyFor: 30 * time.Second, CertificateMargin: 10 * time.Minute,
 		ProxyPodSelector: "app.kubernetes.io/component=sandbox-gateway", ProxyAllowedDestinations: []string{},
 	}, cfg.SandboxPolicyGateway)
@@ -71,6 +96,8 @@ func TestSandboxGatewayRefusals(t *testing.T) {
 		"socket path":                      {`{` + base + `, "sandboxPolicyGatewayLookupSocket": "run/lookup.sock"}`, "sandboxPolicyGatewayLookupSocket"},
 		"timer":                            {`{` + base + `, "sandboxPolicyGatewayHealthyFor": "0s"}`, "sandboxPolicyGatewayHealthyFor"},
 		"exempt range":                     {`{` + base + `, "sandboxPolicyGatewayExemptCIDRs": ["10.0.0.0/33"]}`, "is not a CIDR"},
+		"redirect exempt range":            {`{` + base + `, "sandboxPolicyGatewayRedirectExemptCIDRs": ["nope"]}`, "sandboxPolicyGatewayRedirectExemptCIDRs"},
+		"proxy denied range":               {`{` + base + `, "sandboxPolicyGatewayProxyDeniedCIDRs": ["10.0.0.0/33"]}`, "sandboxPolicyGatewayProxyDeniedCIDRs"},
 		"empty proxy selector":             {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": ""}`, "sandboxPolicyGatewayProxyPodSelector"},
 		"bad proxy selector":               {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "a in ("}`, "sandboxPolicyGatewayProxyPodSelector"},
 		"negation-only proxy selector":     {`{` + base + `, "sandboxPolicyGatewayProxyPodSelector": "!foo,app!=x"}`, "sandboxPolicyGatewayProxyPodSelector"},

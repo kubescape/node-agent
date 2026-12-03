@@ -34,8 +34,10 @@ type GatewayOptions struct {
 	LookupSocket string
 	// TrustNamespace holds the rotation ConfigMap ("": the agent's namespace).
 	TrustNamespace string
-	// ExemptCIDRs are added to the destinations that are never redirected.
-	ExemptCIDRs []string
+	// RedirectExemptCIDRs are added to the destinations that are never redirected.
+	RedirectExemptCIDRs []string
+	// ProxyDeniedCIDRs are added to the ranges the gateway's own pods may not reach.
+	ProxyDeniedCIDRs []string
 	// IPv6 redirects real IPv6 to the gateway on the node's IPv6 address.
 	IPv6 bool
 	Gate httpgateway.GateConfig
@@ -259,7 +261,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		trust = s.options.AgentNamespace
 	}
 	// One cached read of the cluster ranges serves the exempt set and the gateway pod limit.
-	ranges := &gatewayRanges{reader: &ClusterCIDRReader{}, client: s.options.Kubernetes, metrics: s.options.Metrics, now: time.Now, override: len(o.ExemptCIDRs) > 0}
+	ranges := &gatewayRanges{reader: &ClusterCIDRReader{}, client: s.options.Kubernetes, metrics: s.options.Metrics, now: time.Now, override: len(o.ProxyDeniedCIDRs) > 0}
 	proxy := s.newGatewayProxy(ranges)
 	// Pod and node addresses go into the table from the watches, before the
 	// manager attaches it, so an adopted map is not emptied first.
@@ -295,11 +297,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 			if apiErr != nil {
 				s.report(fmt.Errorf("sandbox gateway redirect: %w", apiErr))
 			}
-			extra := slices.Clone(o.ExemptCIDRs)
-			for _, a := range api {
-				extra = append(extra, a.String())
-			}
-			set, bad := httpgateway.ExemptSet(nil, cluster.Services, nil, extra)
+			set, bad := redirectExemptRanges(cluster.Services, api, o.RedirectExemptCIDRs)
 			if len(bad) > 0 {
 				s.report(fmt.Errorf("sandbox gateway redirect: exempt ranges that do not parse: %v", bad))
 			}
@@ -380,6 +378,16 @@ func (s *Service) gatewayInputs() *gatewayInputs {
 			interval: 30 * time.Second, report: s.report}
 	})
 	return s.gatewayInputsVal
+}
+
+// redirectExemptRanges is the exempt map's range source: the service ranges,
+// the kubernetes.default ClusterIPs and the configured redirect exemption.
+func redirectExemptRanges(services []string, api []netip.Addr, configured []string) ([]netip.Prefix, []string) {
+	extra := slices.Clone(configured)
+	for _, a := range api {
+		extra = append(extra, a.String())
+	}
+	return httpgateway.ExemptSet(nil, services, nil, extra)
 }
 
 // meshProxyCgroups returns the cgroups of the node's running mesh proxy containers.

@@ -35,7 +35,7 @@ type gatewayRanges struct {
 	client  kubernetes.Interface
 	metrics metricsmanager.MetricsManager
 	now     func() time.Time
-	// override: configured ranges (sandboxPolicyGatewayExemptCIDRs) stand in for a range detection misses.
+	// override: configured ranges (sandboxPolicyGatewayProxyDeniedCIDRs) stand in for a range detection misses.
 	override bool
 
 	mu      sync.Mutex
@@ -101,7 +101,7 @@ type gatewayProxy struct {
 	namespace string
 	selector  labels.Selector
 	allow     []httpgateway.ProxyAllow
-	extraDeny []string // sandboxPolicyGatewayExemptCIDRs, for ranges detection misses
+	extraDeny []string // sandboxPolicyGatewayProxyDeniedCIDRs, for ranges detection misses
 	ranges    *gatewayRanges
 	// nodes and pods are informer caches (nil: the API server is asked).
 	nodes corelisters.NodeLister
@@ -122,7 +122,7 @@ func (s *Service) newGatewayProxy(ranges *gatewayRanges) *gatewayProxy {
 		selector = labels.Nothing()
 	}
 	return &gatewayProxy{
-		client: s.options.Kubernetes, nodeName: s.options.NodeName, namespace: namespace, selector: selector, allow: o.ProxyAllow, extraDeny: o.ExemptCIDRs, ranges: ranges,
+		client: s.options.Kubernetes, nodeName: s.options.NodeName, namespace: namespace, selector: selector, allow: o.ProxyAllow, extraDeny: o.ProxyDeniedCIDRs, ranges: ranges,
 		podCgroup: func(pod *corev1.Pod) (string, bool) {
 			layout, known, _, _, _ := s.podCgroupLayout()
 			if !known {
@@ -236,10 +236,10 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 	out.KeepPods, out.KeepServices = !podsKnown || len(badPods) > 0, !svcKnown || len(badSvc) > 0
 	// A range neither detected nor configured leaves the limit open there: the gateway counts as down.
 	if len(podRanges) == 0 && len(g.extraDeny) == 0 {
-		out.NotReady = append(out.NotReady, "the pod range is unknown; set sandboxPolicyGatewayExemptCIDRs")
+		out.NotReady = append(out.NotReady, "the pod range is unknown; set sandboxPolicyGatewayProxyDeniedCIDRs")
 	}
 	if len(svcRanges) == 0 && len(g.extraDeny) == 0 {
-		out.NotReady = append(out.NotReady, "the service range is unknown; set sandboxPolicyGatewayExemptCIDRs")
+		out.NotReady = append(out.NotReady, "the service range is unknown; set sandboxPolicyGatewayProxyDeniedCIDRs")
 	}
 	out.Allow = slices.Clone(g.allow)
 	if a, ok := apiServerAllow(); ok {

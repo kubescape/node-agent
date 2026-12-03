@@ -536,7 +536,9 @@ Redirects a bound pod's TCP connections to destinations outside the cluster into
 | `sandboxPolicyGatewayHealthPort` | int | `18444` | The gateway's health listener on the node address |
 | `sandboxPolicyGatewayLookupSocket` | string | `/run/kubescape-sandbox/lookup.sock` | Unix socket for workload lookups; empty serves none |
 | `sandboxPolicyGatewayTrustNamespace` | string | node-agent's namespace | Namespace of the `sandbox-gateway-trust` ConfigMap |
-| `sandboxPolicyGatewayExemptCIDRs` | []string | `[]` | Destinations that are never redirected, on top of every pod and node address, the service ranges and the `kubernetes.default` ClusterIP. Set the service range here on clusters without the `ServiceCIDR` API or `kubeadm-config`. Also denied to the gateway's own pods |
+| `sandboxPolicyGatewayRedirectExemptCIDRs` | []string | `[]` | Extra destinations the redirect leaves alone, on top of every pod and node address, the service ranges, the `kubernetes.default` ClusterIP and link-local. Set the service range here on clusters without the `ServiceCIDR` API or `kubeadm-config`. Do not list a VPC range: hosts outside the cluster stay redirected |
+| `sandboxPolicyGatewayProxyDeniedCIDRs` | []string | `[]` | Extra ranges the gateway's own pods may not reach, on top of the detected pod and service ranges and node addresses. Set the VPC range here where the ranges cannot be detected (EKS VPC CNI) |
+| `sandboxPolicyGatewayExemptCIDRs` | []string | `[]` | Deprecated. Read as `sandboxPolicyGatewayProxyDeniedCIDRs` when that key is unset, with a warning at start; ignored otherwise |
 | `sandboxPolicyGatewayIPv6` | bool | `false` | Redirect real IPv6 to the gateway's listener on the node's IPv6 address. Off, real IPv6 to a destination outside the cluster is refused, so clients fall back to IPv4 |
 | `sandboxPolicyGatewayProbeInterval` | duration | `500ms` | Time between health probe rounds |
 | `sandboxPolicyGatewayProbeTimeout` | duration | `400ms` | Timeout of one round |

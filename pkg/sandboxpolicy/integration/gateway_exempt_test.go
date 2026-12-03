@@ -170,3 +170,20 @@ func TestSkipMeshProxyBeforeTheManager(t *testing.T) {
 		}
 	}
 }
+
+// The gateway pods' deny list takes only the deny key, never the redirect exemption.
+func TestGatewayProxyDenyKey(t *testing.T) {
+	s := &Service{}
+	s.options.Gateway = GatewayOptions{RedirectExemptCIDRs: []string{"198.51.100.0/24"}, ProxyDeniedCIDRs: []string{"10.0.0.0/16"}}
+	g := s.newGatewayProxy(&gatewayRanges{})
+	if !slices.Equal(g.extraDeny, []string{"10.0.0.0/16"}) {
+		t.Errorf("deny list extras %v", g.extraDeny)
+	}
+}
+
+func TestRedirectExemptRanges(t *testing.T) {
+	set, bad := redirectExemptRanges([]string{"10.96.0.0/12"}, []netip.Addr{netip.MustParseAddr("10.96.0.1")}, []string{"198.51.100.0/24", "nope"})
+	if !slices.Equal(set, prefixes("10.96.0.0/12", "10.96.0.1/32", "198.51.100.0/24")) || !slices.Equal(bad, []string{"nope"}) {
+		t.Errorf("set %v bad %v", set, bad)
+	}
+}
