@@ -153,11 +153,13 @@ func replaceKeys[K comparable](m *ebpf.Map, want map[K]uint8, holdOnFailure bool
 // after the delete. A swap is the only time a wanted range goes uncovered.
 func replaceKeysIn[K comparable](m keyStore, have, want map[K]uint8, holdOnFailure bool, relation func(a, b K) (overlap, inside bool)) error {
 	failed := map[K]error{}
+	written := map[K]bool{}
 	full := false
 	write := func(k K) bool {
 		err := m.Put(k, want[k])
 		if err == nil {
 			delete(failed, k)
+			written[k] = true
 			return true
 		}
 		failed[k] = fmt.Errorf("httpgateway: write %s: %w", m.String(), err)
@@ -172,6 +174,8 @@ func replaceKeysIn[K comparable](m keyStore, have, want map[K]uint8, holdOnFailu
 		write(k)
 	}
 	obsolete := func(k K) bool { _, ok := want[k]; return !ok }
+	// wide are the old entries a narrower key replaced, put back if any write still fails.
+	wide := map[K]uint8{}
 	// swap deletes old and writes key in its slot; on a failed write old goes back.
 	swap := func(old, key K) bool {
 		if err := m.Delete(old); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -217,9 +221,11 @@ func replaceKeysIn[K comparable](m keyStore, have, want map[K]uint8, holdOnFailu
 		if !swapped {
 			// Only old entries wider than the failed keys: the gap is the failed keys inside the entry.
 			o, f, ok := wideSwap(have, failed, obsolete, relation)
+			v := have[o]
 			if !ok || !swap(o, f) {
 				break
 			}
+			wide[o] = v
 		}
 	}
 	var errs []error
@@ -227,7 +233,7 @@ func replaceKeysIn[K comparable](m keyStore, have, want map[K]uint8, holdOnFailu
 		errs = append(errs, err)
 	}
 	if holdOnFailure && len(errs) > 0 {
-		return errors.Join(errs...)
+		return errors.Join(append(errs, restoreWide(m, wide, written, relation)...)...)
 	}
 	for k := range have {
 		if !obsolete(k) {
@@ -238,6 +244,24 @@ func replaceKeysIn[K comparable](m keyStore, have, want map[K]uint8, holdOnFailu
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// restoreWide puts each wide entry back in place of the keys written inside it, so the call leaves no range it found denied undenied.
+func restoreWide[K comparable](m keyStore, wide map[K]uint8, written map[K]bool, relation func(a, b K) (overlap, inside bool)) []error {
+	var errs []error
+	for o, v := range wide {
+		for k := range written {
+			if _, inside := relation(k, o); inside {
+				if err := m.Delete(k); err == nil || errors.Is(err, ebpf.ErrKeyNotExist) {
+					delete(written, k)
+				}
+			}
+		}
+		if err := m.Put(o, v); err != nil {
+			errs = append(errs, fmt.Errorf("httpgateway: put back %s entry: %w", m.String(), err))
+		}
+	}
+	return errs
 }
 
 // overlapsAny reports whether k shares an address with any key of keys.

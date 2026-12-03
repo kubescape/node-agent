@@ -455,8 +455,10 @@ range left undenied is that one entry, for the time between the two
 writes; the other entries under the prefix are removed once it is in. When
 the only old entries are wider than the new prefixes (a range narrowed), the
 same swap leaves the new prefixes under the deleted entry undenied until
-they are written in the same pass. A swap whose write fails puts the
-deleted entry back. A set that cannot fit removes nothing. If a write still
+they are written in the same pass; if any write still fails at the end, each
+such wide entry is put back (the keys written inside it are deleted to make
+room), so a failed pass leaves no range it found denied undenied. A swap
+whose write fails puts the deleted entry back. A set that cannot fit removes nothing. If a write still
 fails, no other old deny entry is removed in that pass and the gate counts
 the gateway as down until a later write succeeds; stale allow entries are
 still removed. A configured deny range that does not parse is reported and

@@ -173,6 +173,27 @@ func TestReplaceKeysFailedSwapPutsTheOldEntryBack(t *testing.T) {
 	}
 }
 
+// TestReplaceKeysFailedWriteAfterWideSwapRestoresCoverage: a wide entry
+// swapped for one new prefix comes back when another new prefix it covered
+// cannot be written, so every range denied before the call is still denied.
+func TestReplaceKeysFailedWriteAfterWideSwapRestoresCoverage(t *testing.T) {
+	old := prefixes("10.0.0.0/8", "10.1.0.0/16")
+	want := prefixes("10.1.1.0/24", "10.3.1.0/24")
+	probes := []netip.Addr{netip.MustParseAddr("10.1.1.5"), netip.MustParseAddr("10.3.1.5"), netip.MustParseAddr("10.200.0.1"), netip.MustParseAddr("10.1.200.1")}
+	// The swap order follows map iteration: repeat so the /8 is swapped first in some runs.
+	for range 100 {
+		f := &refusing{fakeLPM: fakeLPM{t: t, max: len(old), keys: denyKeys(old)}, refuse: encodePrefixKey(want[1])}
+		if err := replaceKeysIn(f, denyKeys(old), denyKeys(want), true, denyRelation); err == nil {
+			t.Fatal("no error for a prefix that cannot be written")
+		}
+		for _, a := range probes {
+			if !f.covered(a) {
+				t.Fatalf("%s denied before the call is not denied after it: map %v (ops %v)", a, decodedKeys(f.keys), f.ops)
+			}
+		}
+	}
+}
+
 // refusing fails every write of one key with EPERM once the map has room.
 type refusing struct {
 	fakeLPM
