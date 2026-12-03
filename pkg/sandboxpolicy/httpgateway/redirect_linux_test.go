@@ -63,7 +63,7 @@ var (
 	// podIPHost and clusterIPHost stand in for a pod IP and a ClusterIP.
 	podIPHost     = netip.MustParseAddr("10.244.250.5")
 	clusterIPHost = netip.MustParseAddr("10.96.250.10")
-	gateway6               = netip.MustParseAddr("2001:db8::3")
+	gateway6      = netip.MustParseAddr("2001:db8::3")
 	// envSeq names each env's dummy interface.
 	envSeq atomic.Int32
 )
@@ -90,6 +90,10 @@ func TestMain(m *testing.M) {
 // keep the connection until the other side or the kernel ends it).
 func runClient(spec string) {
 	parts := strings.Split(spec, ",")
+	if parts[0] == "serve" {
+		serveHeld(parts[1])
+		return
+	}
 	count, _ := strconv.Atoi(parts[2])
 	target := netip.MustParseAddrPort(parts[1])
 	out := clientResult{PID: os.Getpid(), Replies: map[string]int{}}
@@ -110,9 +114,39 @@ func runClient(spec string) {
 	_ = json.NewEncoder(os.Stdout).Encode(out)
 }
 
+// serveHeld listens on addr, says "ready", and answers "served" to each
+// connection, keeping it until the other side ends it.
+func serveHeld(addr string) {
+	l, err := net.Listen("tcp4", addr)
+	if err != nil {
+		fmt.Println("listen:", err)
+		return
+	}
+	fmt.Println("ready")
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer c.Close()
+			r := bufio.NewReader(c)
+			_, _ = r.ReadString('\n')
+			_, _ = c.Write([]byte("served\n"))
+			_, _ = r.ReadString('\n')
+		}()
+	}
+}
+
 func dialOnce(network string, target netip.AddrPort, pid int) (string, error) {
 	family, typ := unix.AF_INET, unix.SOCK_STREAM
 	var sa unix.Sockaddr
+	var src *unix.SockaddrInet4
+	if rest, ok := strings.CutPrefix(network, "hold4@"); ok {
+		ap := netip.MustParseAddrPort(rest)
+		src = &unix.SockaddrInet4{Port: int(ap.Port()), Addr: ap.Addr().As4()}
+		network = "hold4"
+	}
 	switch network {
 	case "mapped":
 		family = unix.AF_INET6
@@ -136,6 +170,12 @@ func dialOnce(network string, target netip.AddrPort, pid int) (string, error) {
 			return "", fmt.Errorf("sendto: %w", err)
 		}
 		return "sent", nil
+	}
+	if src != nil {
+		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
+		if err := unix.Bind(fd, src); err != nil {
+			return "", fmt.Errorf("bind: %w", err)
+		}
 	}
 	tv := unix.Timeval{Sec: 5}
 	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
@@ -933,6 +973,20 @@ func TestKillDirect(t *testing.T) {
 	toLoopback := hold(lo, "loopback")
 	toLinkLocal := hold(netip.AddrPortFrom(llHost, 80), "link-local")
 	fromProxy := e.hold(proxyDir, podID, ext, "direct")
+	// An outbound connection from a port a listener on another address has.
+	e.serve(netip.AddrPortFrom(loHost, 18460), "loopback-18460")
+	fromListenedPort := e.holdFrom(dir, id, netip.AddrPortFrom(otherHost, 18460), ext, "direct")
+	// Connections the pod accepted, on a wildcard and on an address listener.
+	wildcard := e.serveIn(dir, netip.MustParseAddrPort("0.0.0.0:18461"))(netip.AddrPortFrom(extHost, 18461))
+	exact := e.serveIn(dir, netip.AddrPortFrom(otherHost, 18462))(netip.AddrPortFrom(otherHost, 18462))
+	// Another binding's pod and an unbound pod in the same namespace.
+	otherDir, otherID := e.mkcgroup("other/ctr")
+	fromOtherBinding := e.hold(otherDir, otherID, ext, "direct")
+	unboundDir, unboundID := e.mkcgroup("unbound/ctr")
+	fromUnbound := e.hold(unboundDir, unboundID, ext, "direct")
+	if err := e.redirect.SetBinding(otherID, Binding{ID: 10}); err != nil {
+		t.Fatal(err)
+	}
 	if err := e.bypassMap().SetBypass(BypassKey{Binding: 9, Port: 8080, Prefix: netip.PrefixFrom(extHost, 32)}, BypassValue{Source: BypassFromAddress}); err != nil {
 		t.Fatal(err)
 	}
@@ -954,15 +1008,15 @@ func TestKillDirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Destroyed != 3 {
-		t.Errorf("destroyed %d sockets of %d seen, want 3", res.Destroyed, res.Seen)
+	if res.Destroyed != 4 {
+		t.Errorf("destroyed %d sockets of %d seen, want 4", res.Destroyed, res.Seen)
 	}
-	for name, ended := range map[string]func() string{"pre-bind": beforeBind, "to a pod IP": toPod, "to a ClusterIP": toService} {
+	for name, ended := range map[string]func() string{"pre-bind": beforeBind, "to a pod IP": toPod, "to a ClusterIP": toService, "from a listened port on another address": fromListenedPort} {
 		if got := ended(); got != resetReply {
 			t.Errorf("%s connection after the kill: %q, want a reset", name, got)
 		}
 	}
-	for name, ended := range map[string]func() string{"bypassed": toBypassed, "loopback": toLoopback, "link-local": toLinkLocal, "skipped container": fromProxy, "through the gateway": afterBind} {
+	for name, ended := range map[string]func() string{"another binding's": fromOtherBinding, "unbound pod's": fromUnbound, "accepted on a wildcard listener": wildcard, "accepted on an address listener": exact, "bypassed": toBypassed, "loopback": toLoopback, "link-local": toLinkLocal, "skipped container": fromProxy, "through the gateway": afterBind} {
 		if got := ended(); got != "still open" {
 			t.Errorf("%s connection after the kill: %q", name, got)
 		}
@@ -1139,6 +1193,17 @@ func TestReconcilerOnKernelMaps(t *testing.T) {
 // the client said where the connection went. ended reports "still open" or
 // how the connection ended.
 func (e *env) hold(dir string, id uint64, target netip.AddrPort, wantReply string) (ended func() string) {
+	e.t.Helper()
+	network := "hold4"
+	if target.Addr().Is6() && !target.Addr().Is4In6() {
+		network = "hold6"
+	}
+	return e.holdNet(dir, id, network, target, wantReply)
+}
+
+// serveIn runs a listener on addr in the cgroup at dir; connect opens a
+// connection to it from the test process and returns whether it is still open.
+func (e *env) serveIn(dir string, addr netip.AddrPort) (connect func(netip.AddrPort) func() string) {
 	t := e.t
 	t.Helper()
 	cg, err := os.Open(dir)
@@ -1147,10 +1212,57 @@ func (e *env) hold(dir string, id uint64, target netip.AddrPort, wantReply strin
 	}
 	defer cg.Close()
 	cmd := exec.Command(os.Args[0])
-	network := "hold4"
-	if target.Addr().Is6() && !target.Addr().Is4In6() {
-		network = "hold6"
+	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=serve,%s,0", clientEnv, addr), "GODEBUG=asyncpreemptoff=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(cg.Fd())}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	if line, _ := bufio.NewReader(stdout).ReadString('\n'); strings.TrimSpace(line) != "ready" {
+		t.Fatalf("server on %s: %q", addr, line)
+	}
+	return func(to netip.AddrPort) func() string {
+		t.Helper()
+		c, err := net.Dial("tcp4", to.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		_, _ = c.Write([]byte("0\n"))
+		r := bufio.NewReader(c)
+		if line, _ := r.ReadString('\n'); strings.TrimSpace(line) != "served" {
+			t.Fatalf("connection to %s: %q", to, line)
+		}
+		return func() string {
+			_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			_, err := r.ReadByte()
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return "still open"
+			}
+			return fmt.Sprintf("ended: %v", err)
+		}
+	}
+}
+
+// holdFrom is hold from the IPv4 source address and port src.
+func (e *env) holdFrom(dir string, id uint64, src, target netip.AddrPort, wantReply string) (ended func() string) {
+	e.t.Helper()
+	return e.holdNet(dir, id, "hold4@"+src.String(), target, wantReply)
+}
+
+func (e *env) holdNet(dir string, id uint64, network string, target netip.AddrPort, wantReply string) (ended func() string) {
+	t := e.t
+	t.Helper()
+	cg, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cg.Close()
+	cmd := exec.Command(os.Args[0])
 	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%s,%s,1", clientEnv, network, target), "GODEBUG=asyncpreemptoff=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(cg.Fd())}
 	stdout, err := cmd.StdoutPipe()

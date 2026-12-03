@@ -16,6 +16,7 @@ import (
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	sockkillMapBindings  = "bindings"
 	sockkillMapBypass    = "bypass"
 	sockkillMapCfg       = "cfg"
 	sockkillMapListening = "listening"
@@ -76,6 +77,7 @@ type sockkillProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type sockkillMapSpecs struct {
+	Bindings  *ebpf.MapSpec `ebpf:"bindings"`
 	Bypass    *ebpf.MapSpec `ebpf:"bypass"`
 	Cfg       *ebpf.MapSpec `ebpf:"cfg"`
 	Listening *ebpf.MapSpec `ebpf:"listening"`
@@ -112,6 +114,7 @@ func (o *sockkillObjects) Close() error {
 //
 // It can be passed to loadSockkillObjects or ebpf.CollectionSpec.LoadAndAssign.
 type sockkillMaps struct {
+	Bindings  *ebpf.Map `ebpf:"bindings"`
 	Bypass    *ebpf.Map `ebpf:"bypass"`
 	Cfg       *ebpf.Map `ebpf:"cfg"`
 	Listening *ebpf.Map `ebpf:"listening"`
@@ -120,6 +123,7 @@ type sockkillMaps struct {
 
 func (m *sockkillMaps) Close() error {
 	return _SockkillClose(
+		m.Bindings,
 		m.Bypass,
 		m.Cfg,
 		m.Listening,

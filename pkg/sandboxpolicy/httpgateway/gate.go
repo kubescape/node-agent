@@ -133,7 +133,8 @@ type Killer interface {
 // 6.5): connections opened before the bind cannot be closed from here.
 var ErrKillUnsupported = errors.New("httpgateway: this kernel cannot destroy sockets from eBPF (needs Linux 6.5)")
 
-// KillResult counts one run of the socket kill.
+// KillResult counts one run of the socket kill: Seen is the binding's
+// connected sockets it looked at, Destroyed those it closed.
 type KillResult struct {
 	Seen, Destroyed uint64
 }

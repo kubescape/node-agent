@@ -5,6 +5,12 @@
 // outbound connections that the redirect would now send to the gateway (or
 // refuse). The application reconnects, and the new connection is redirected.
 //
+// Only a socket whose cgroup is covered by the binding is touched: its own
+// cgroup, or the nearest cgroup above it with a `bindings` entry, must carry
+// binding_id, as the connect hook decides. Every other socket in the namespace
+// (an unbound container of the pod, another process that entered it) is left
+// alone, and so is every socket when the kernel does not say its cgroup.
+//
 // Left alone, as by the connect hook: loopback and link-local destinations,
 // the gateway listener itself (where redirected connections go), live
 // `bypass` entries of the binding, and sockets of a cgroup in `skip`. Inbound connections are left alone too: the
@@ -39,6 +45,9 @@ char LICENSE[] SEC("license") = "GPL";
 
 #define BYPASS_FULL_PREFIX (48 + 128)
 
+// Cgroup levels checked for a bound cgroup, as in the connect hook.
+#define MAX_CGROUP_LEVELS 12
+
 // The kernel types, with only the fields read here (CO-RE).
 struct in6_addr {
 	union {
@@ -49,6 +58,7 @@ struct in6_addr {
 
 struct sock_common {
 	struct in6_addr skc_v6_daddr;
+	struct in6_addr skc_v6_rcv_saddr;
 	__be32 skc_daddr;
 	__be32 skc_rcv_saddr;
 	__be16 skc_dport;
@@ -63,6 +73,8 @@ struct kernfs_node {
 
 struct cgroup {
 	struct kernfs_node *kn;
+	int level;
+	struct cgroup *ancestors[];
 } __attribute__((preserve_access_index));
 
 struct sock_cgroup_data {
@@ -79,6 +91,20 @@ struct bpf_iter__tcp {
 } __attribute__((preserve_access_index));
 
 extern int bpf_sock_destroy(struct sock_common *sk) __ksym;
+
+struct binding {
+	__u32 id;
+	__u8 posture;
+	__u8 gate;
+	__u8 pad[2];
+};
+
+// A listening socket's local address (all zero for a wildcard) and port (host order).
+struct listen_key {
+	__u32 addr[4];
+	__u16 port;
+	__u8 pad[2];
+};
 
 struct bypass_key {
 	__u32 prefixlen;
@@ -103,6 +129,13 @@ struct config {
 
 // Shared with the redirect object: the loader passes its maps in.
 struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, struct binding);
+} bindings SEC(".maps");
+
+struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
 	__uint(max_entries, 65536);
 	__type(key, struct bypass_key);
@@ -124,11 +157,11 @@ struct {
 	__type(value, struct config);
 } cfg SEC(".maps");
 
-// Listening ports of the namespace (host order), filled by the first pass.
+// Listening addresses and ports of the namespace, filled by the first pass.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 4096);
-	__type(key, __u16);
+	__type(key, struct listen_key);
 	__type(value, __u8);
 } listening SEC(".maps");
 
@@ -171,13 +204,62 @@ static __always_inline int left_alone(const __u32 a[4], __u16 dport_net)
 	return bv && (bv->expiry == 0 || bv->expiry > bpf_ktime_get_ns());
 }
 
+// owned reports whether the socket's cgroup is covered by binding_id: the
+// nearest cgroup with a `bindings` entry, from the socket's own upwards.
+static __always_inline int owned(struct sock_common *sk)
+{
+	struct cgroup *cg, *anc;
+	struct binding *b;
+	__u64 id;
+	int level;
+
+	if (!bpf_core_field_exists(((struct sock *)0)->sk_cgrp_data) ||
+	    !bpf_core_field_exists(((struct cgroup *)0)->ancestors))
+		return 0;
+	cg = BPF_CORE_READ((struct sock *)sk, sk_cgrp_data.cgroup);
+	if (!cg)
+		return 0;
+	level = BPF_CORE_READ(cg, level);
+	for (int i = 0; i < MAX_CGROUP_LEVELS; i++) {
+		if (level - i < 0)
+			return 0;
+		anc = 0;
+		if (bpf_core_read(&anc, sizeof(anc), &cg->ancestors[level - i]) || !anc)
+			return 0;
+		id = BPF_CORE_READ(anc, kn, id);
+		b = bpf_map_lookup_elem(&bindings, &id);
+		if (b)
+			return b->id == binding_id;
+	}
+	return 0;
+}
+
+// local_key fills k with the socket's local address (all zero for a wildcard) and port.
+static __always_inline void local_key(struct sock_common *sk, struct listen_key *k)
+{
+	if (bpf_core_field_exists(sk->skc_v6_rcv_saddr) && sk->skc_family == AF_INET6) {
+		k->addr[0] = sk->skc_v6_rcv_saddr.in6_u.u6_addr32[0];
+		k->addr[1] = sk->skc_v6_rcv_saddr.in6_u.u6_addr32[1];
+		k->addr[2] = sk->skc_v6_rcv_saddr.in6_u.u6_addr32[2];
+		k->addr[3] = sk->skc_v6_rcv_saddr.in6_u.u6_addr32[3];
+	} else {
+		k->addr[2] = V4_MAPPED;
+		k->addr[3] = sk->skc_rcv_saddr;
+	}
+	// 0.0.0.0, ::ffff:0.0.0.0 and :: are the wildcard.
+	if (k->addr[0] == 0 && k->addr[1] == 0 && (k->addr[2] == 0 || k->addr[2] == V4_MAPPED) &&
+	    k->addr[3] == 0)
+		k->addr[2] = 0;
+	k->port = sk->skc_num;
+}
+
 SEC("iter/tcp")
 int gw_kill(struct bpf_iter__tcp *ctx)
 {
 	struct sock_common *sk = ctx->sk_common;
 	__u32 a[4] = { 0, 0, V4_MAPPED, 0 };
+	struct listen_key lk = {};
 	__u64 cgroup = 0;
-	__u16 port;
 	__u8 one = 1;
 	__u8 state;
 
@@ -186,17 +268,22 @@ int gw_kill(struct bpf_iter__tcp *ctx)
 	if (sk->skc_family != AF_INET && sk->skc_family != AF_INET6)
 		return 0;
 	state = sk->skc_state;
-	port = sk->skc_num;
+	local_key(sk, &lk);
 	if (phase == 0) {
 		if (state == TCP_LISTEN)
-			bpf_map_update_elem(&listening, &port, &one, BPF_ANY);
+			bpf_map_update_elem(&listening, &lk, &one, BPF_ANY);
 		return 0;
 	}
-	seen += 1;
 	if (state == TCP_TIME_WAIT || state == TCP_CLOSE || state == TCP_LISTEN ||
 	    state == TCP_NEW_SYN_RECV)
 		return 0;
-	if (bpf_map_lookup_elem(&listening, &port))
+	if (!owned(sk))
+		return 0;
+	seen += 1;
+	if (bpf_map_lookup_elem(&listening, &lk))
+		return 0;
+	__builtin_memset(lk.addr, 0, sizeof(lk.addr));
+	if (bpf_map_lookup_elem(&listening, &lk))
 		return 0;
 	// An IPv6 socket's destination as it is: IPv4-mapped on a dual-stack
 	// socket, or real IPv6. An IPv4 socket's in its mapped form.
