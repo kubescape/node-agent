@@ -406,14 +406,15 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 			selecting[p.identity.UID] = p.spec
 			out.Strict = out.Strict || p.gateStrict()
 			out.Exec = out.Exec || p.hasExec()
+			// Before sources: a source must not hide a known class error.
+			if err := policyClassError(p, snap.classErrors); err != nil {
+				return unknown("policy %s/%s: class error: %v", p.identity.Namespace, p.identity.Name, err)
+			}
 			if len(p.spec.Sources) > 0 {
 				// Needs the ContainerProfile, which only the container
 				// binding resolves.
 				out.Shape |= ShapeSources
 				continue
-			}
-			if err := policyClassError(p, snap.classErrors); err != nil {
-				return unknown("policy %s/%s: class error: %v", p.identity.Namespace, p.identity.Name, err)
 			}
 			if _, err := Compile(context.Background(), p.identity, p.spec, snap.classes, b, nil); err != nil {
 				return unknown("policy %s/%s does not compile: %v", p.identity.Namespace, p.identity.Name, err)
@@ -475,6 +476,8 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 		strict := slices.ContainsFunc(plan.Policies, func(p CompiledPolicy) bool {
 			return p.Mode == api.ModeEnforce || enforceOverride(selecting[p.Identity.UID], sec.name)
 		})
+		// The plan holds this section only, so only it can be named.
+		plan.GateStrict = gateStrictSections(plan, snap.policies)
 		out.Sections[sec.name] = SectionPlan{Plan: plan, Digest: SectionDigest(plan, sec.name), Strict: strict}
 	}
 	return out
