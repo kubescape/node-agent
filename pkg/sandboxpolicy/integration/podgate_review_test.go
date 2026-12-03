@@ -262,6 +262,18 @@ func TestPodGateCgroupPerSandbox(t *testing.T) {
 		t.Fatal("prune dropped an entry with a live cgroup")
 	}
 	gone[99] = true
+	// Copilot #1165 4790513599: sandbox Z's cgroup is not resolved, so it
+	// may be live: it keeps the entry.
+	g.prune()
+	g.podMu.Lock()
+	kept = g.pods["pod-uid"] != nil
+	g.podMu.Unlock()
+	if !kept {
+		t.Fatal("prune dropped an entry with an unresolved joined sandbox")
+	}
+	if err := g.ReleaseSandbox(t.Context(), zero, soon()); err != nil {
+		t.Fatal(err)
+	}
 	g.prune()
 	g.podMu.Lock()
 	kept = g.pods["pod-uid"] != nil

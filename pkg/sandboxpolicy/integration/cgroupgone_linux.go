@@ -99,6 +99,10 @@ func cgroupHandle(id uint64) unix.FileHandle {
 type cgroupGoneChecker struct {
 	sys    handleSyscalls
 	rootFD int
+	// probe serializes gone: a check's answers and its verdict are one step,
+	// so no other check's answer lands between them (Copilot #1165
+	// 4790513401). notePath takes only mu.
+	probe sync.Mutex
 	// mu guards stale: when each cgroup ID first answered ESTALE, and when
 	// it last did (the sections' sweeps call gone concurrently).
 	root      string
@@ -106,8 +110,9 @@ type cgroupGoneChecker struct {
 	stale     map[uint64]staleSeen
 	lastForgo time.Time
 	// paths are the cgroup paths noted for IDs (notePath), for the live
-	// veto. Dropped when the ID is proven gone, or not noted again for
-	// staleForget.
+	// veto. Dropped when the ID is proven gone, or when, not noted again for
+	// staleForget, the path no longer names the ID (a live cgroup's path is
+	// kept whoever stopped noting it: Copilot #1165 4790513329).
 	paths map[uint64]notedPath
 	// failures counts the checks that could not decide (logged on the
 	// first one only, so a missing capability does not flood the log).
@@ -167,6 +172,42 @@ func (c *cgroupGoneChecker) liveByPath(id uint64) bool {
 	}
 	got, err := c.sys.pathID(c.root, noted.path)
 	return err == nil && got == id
+}
+
+// forgetPaths drops the paths of old that no longer name their ID (ENOENT,
+// ENOTDIR, or another ID), and keeps the others as noted at now: a live
+// cgroup keeps its veto even when nothing notes its path any more (an
+// NRI-only pod the refresh leaves out). Any other error (ENOMEM, EMFILE,
+// ...) proves nothing and keeps the veto: the same pressure makes the
+// transient ESTALE answers the veto is for (review b M1).
+// The path checks are I/O: outside mu. A path noted again meanwhile is left
+// as noted. Runs under probe.
+func (c *cgroupGoneChecker) forgetPaths(old map[uint64]notedPath, now time.Time) {
+	if len(old) == 0 {
+		return
+	}
+	live := map[uint64]bool{}
+	for id, p := range old {
+		got, err := c.sys.pathID(c.root, p.path)
+		switch {
+		case err == nil:
+			live[id] = got == id
+		default:
+			live[id] = !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, p := range old {
+		if cur, ok := c.paths[id]; !ok || cur != p {
+			continue
+		}
+		if live[id] {
+			c.paths[id] = notedPath{path: p.path, noted: now}
+		} else {
+			delete(c.paths, id)
+		}
+	}
 }
 
 // selfTest proves the check can answer on this node before the gate uses it
@@ -230,6 +271,8 @@ func (c *cgroupGoneChecker) gone(id uint64) bool {
 	if id == 0 {
 		return false
 	}
+	c.probe.Lock()
+	defer c.probe.Unlock()
 	fd, err := c.sys.openByHandle(c.rootFD, cgroupHandle(id), unix.O_PATH|unix.O_CLOEXEC)
 	stale := errors.Is(err, unix.ESTALE)
 	if err == nil {
@@ -246,6 +289,7 @@ func (c *cgroupGoneChecker) gone(id uint64) bool {
 	default:
 		c.stale[id] = staleSeen{first: seen.first, last: now}
 	}
+	var old map[uint64]notedPath
 	if now.Sub(c.lastForgo) >= staleForget {
 		c.lastForgo = now
 		for k, v := range c.stale {
@@ -253,13 +297,15 @@ func (c *cgroupGoneChecker) gone(id uint64) bool {
 				delete(c.stale, k)
 			}
 		}
+		old = map[uint64]notedPath{}
 		for k, v := range c.paths {
 			if now.Sub(v.noted) >= staleForget {
-				delete(c.paths, k)
+				old[k] = v
 			}
 		}
 	}
 	c.mu.Unlock()
+	c.forgetPaths(old, now)
 	if err == nil {
 		return false
 	}
@@ -270,6 +316,19 @@ func (c *cgroupGoneChecker) gone(id uint64) bool {
 		// The live veto (S3 review v2 N2): a noted path that still names
 		// this ID wins over any number of ESTALE answers.
 		if c.liveByPath(id) {
+			c.mu.Lock()
+			delete(c.stale, id)
+			c.mu.Unlock()
+			return false
+		}
+		// The evidence is revalidated after the veto (review b M2, Copilot
+		// #1165 4790513401): a cgroup that answers anything but ESTALE now
+		// is not gone, and its ESTALE answers start over.
+		fd, err := c.sys.openByHandle(c.rootFD, cgroupHandle(id), unix.O_PATH|unix.O_CLOEXEC)
+		if !errors.Is(err, unix.ESTALE) {
+			if err == nil {
+				_ = c.sys.close(fd)
+			}
 			c.mu.Lock()
 			delete(c.stale, id)
 			c.mu.Unlock()

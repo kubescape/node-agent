@@ -18,7 +18,7 @@ func TestReleasePodRetriedAfterUnbindFailure(t *testing.T) {
 		b.SetStartGate(true)
 		mustMark(t, b, strictPlan, seq(1, 1))
 		i := e.last()
-		i.unbindErr = map[uint64]error{podCgroup: errors.New("map busy")}
+		i.unbindErrBy = map[uint64]error{podCgroup: errors.New("map busy")}
 		if err := b.ReleasePod(ctx, "u", podCgroup); err == nil {
 			t.Fatal("the failed unbind must be reported")
 		}
@@ -28,7 +28,7 @@ func TestReleasePodRetriedAfterUnbindFailure(t *testing.T) {
 		if _, ok := i.entries[podCgroup]; !ok {
 			t.Fatal("setup: the mark must still be in the kernel")
 		}
-		i.unbindErr = nil
+		i.unbindErrBy = nil
 		var err error
 		if sequenced {
 			err = b.BindPodsAt(ctx, nil, seq(1, 1))
