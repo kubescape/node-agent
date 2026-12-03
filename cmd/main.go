@@ -482,7 +482,7 @@ func main() {
 	// Create the SBOM scanner sidecar client (if configured)
 	var scannerClient sbomscanner.SBOMScannerClient
 	if socket, ok := os.LookupEnv("SBOM_SCANNER_SOCKET"); ok {
-		scannerClient, err = sbomscanner.NewSBOMScannerClient(socket)
+		scannerClient, err = sbomscanner.NewSBOMScannerClient(ctx, socket, sbomscanner.DefaultReadinessTimeout)
 		if err != nil {
 			logger.L().Ctx(ctx).Warning("SBOM scanner sidecar not available, falling back to in-process scanning", helpers.Error(err))
 		}
