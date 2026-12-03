@@ -370,6 +370,18 @@ func TestClassifyClassAndCompileErrors(t *testing.T) {
 	if got := classifyOne(t, c, pod, facts); got.Class != PodUnselected {
 		t.Fatalf("not selected by the broken policies: %+v", got)
 	}
+	// A ContainerProfile source does not hide the class error (an Audit
+	// Sources pod may start; an Unknown one is refused).
+	sourced := dependent.DeepCopy()
+	sourced.Name, sourced.UID = "sourced", "sourced"
+	sourced.Spec.Mode = api.ModeAudit
+	sourced.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	sourced.Spec.Selector.PodSelector = metav1.LabelSelector{MatchLabels: map[string]string{"role": "sourced"}}
+	pod, facts = testPod("ns", "sourced")
+	facts.Labels = map[string]string{"role": "sourced"}
+	if got := classifyOne(t, syncedController(t, sourced, classes, duplicate), pod, facts); got.Class != PodUnknown || !strings.Contains(got.Reason, "class error") {
+		t.Fatalf("sources with a class error: %+v", got)
+	}
 }
 
 func TestClassifyTooManyPolicies(t *testing.T) {
