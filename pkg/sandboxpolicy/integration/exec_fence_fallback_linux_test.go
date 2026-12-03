@@ -403,7 +403,8 @@ func TestFenceSetsAbsentRequiresBPFFS(t *testing.T) {
 // cgroup mount names nothing.
 func TestExecFenceNodeUnsupported(t *testing.T) {
 	host := t.TempDir()
-	if runtime.GOARCH != "amd64" {
+	// An architecture IG embeds no fence object for (not amd64 or arm64).
+	if _, err := rf.Object(); err != nil {
 		if !strings.Contains(execFenceNodeUnsupported(host), runtime.GOARCH) {
 			t.Fatal("no fence object is not unsupported")
 		}

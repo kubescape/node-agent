@@ -54,8 +54,13 @@ httpgateway-bpf:
 	docker run --rm -v $(CURDIR):/src -w /src/pkg/sandboxpolicy/httpgateway -e GOFLAGS=-buildvcs=false $(HTTPGATEWAY_BPF_IMAGE) sh -c \
 		'apt-get update -qq && apt-get install -y -qq --no-install-recommends clang llvm libbpf-dev linux-libc-dev >/dev/null && BPF_ASM_INCLUDE=/usr/include/$$(uname -m)-linux-gnu go generate ./...'
 
+# The architecture of `make binary` and of the local docker builds (the
+# release workflows build linux/amd64 and linux/arm64 with buildx).
+BINARY_GOARCH ?= amd64
+DOCKER_PLATFORM ?= linux/$(BINARY_GOARCH)
+
 binary:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags fence_retirement_helper -o $(BINARY_NAME) ./cmd
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(BINARY_GOARCH) go build -tags fence_retirement_helper -o $(BINARY_NAME) ./cmd
 
 .PHONY: check-legacy-packages
 check-legacy-packages:
@@ -68,11 +73,11 @@ check-ig-pin:
 	./scripts/check-inspektor-gadget-pin.sh go.mod
 
 docker-build-only: check-product-images
-	docker buildx build --platform linux/amd64 -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
+	docker buildx build --platform $(DOCKER_PLATFORM) -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
 
 docker-build: gadgets
 	$(MAKE) check-product-images
-	docker buildx build --platform linux/amd64 -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
+	docker buildx build --platform $(DOCKER_PLATFORM) -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
 
 docker-push: docker-build
 	docker push $(IMAGE):$(TAG)
@@ -102,8 +107,9 @@ ig-product-commit:
 	@echo $(IG_PRODUCT_COMMIT)
 
 # Check the exec, privilege, network and file images with the agent's start check
-# against the compiled-in table (each must resolve to its pinned amd64
-# manifest). docker-build and the release workflow run it.
+# against the compiled-in table (each must resolve to its pinned manifest for
+# every architecture, amd64 and arm64). docker-build and the release workflow
+# run it.
 .PHONY: check-product-images
 check-product-images:
 	GOWORK=off GOFLAGS= CGO_ENABLED=0 go run ./cmd/check-product-images tracers.tar

@@ -121,7 +121,8 @@ func (e *SharedEngine) refuse(reason error) {
 }
 
 // admitSharedProductKernel runs IG's product kernel gate and refuses a
-// malformed admission (an identity that is not amd64 or has an empty field).
+// malformed admission (an identity of another architecture than this
+// binary's, or with an empty field).
 // Every refusal wraps fullruntime.ErrSharedNativeUnavailable.
 func admitSharedProductKernel() (fullruntime.KernelIdentity, error) {
 	kernel, err := sharedProductKernel()
@@ -131,7 +132,7 @@ func admitSharedProductKernel() (fullruntime.KernelIdentity, error) {
 		}
 		return fullruntime.KernelIdentity{}, err
 	}
-	if kernel.Arch != "amd64" || kernel.Release == "" || kernel.BTF == "" || kernel.BuildID == "" {
+	if kernel.Arch != goruntime.GOARCH || kernel.Release == "" || kernel.BTF == "" || kernel.BuildID == "" {
 		return fullruntime.KernelIdentity{}, fmt.Errorf("product kernel gate admitted a malformed kernel identity %+v: %w", kernel, fullruntime.ErrSharedNativeUnavailable)
 	}
 	return kernel, nil
@@ -173,6 +174,9 @@ func verifySharedManifest(ctx context.Context, store oras.ReadOnlyTarget, image,
 // than one manifest of arch, is refused.
 func selectSharedManifest(ctx context.Context, store oras.ReadOnlyTarget, image, expected, arch string) (ocispec.Manifest, error) {
 	var manifest ocispec.Manifest
+	if expected == "" {
+		return manifest, fmt.Errorf("shared image %q: no pinned manifest for %s", image, arch)
+	}
 	ref, err := normalizeSharedImage(image)
 	if err != nil {
 		return manifest, err
@@ -222,7 +226,7 @@ func selectSharedManifest(ctx context.Context, store oras.ReadOnlyTarget, image,
 
 // VerifySharedImage is the build-time check of a product image in the
 // agent's tracers.tar: the agent's start check for arch (the image's
-// architecture, amd64, not the builder's), then every blob the manifest references
+// architecture, amd64 or arm64, not the builder's), then every blob the manifest references
 // (its config and layers) is fetched digest- and size-verified, so the
 // archive cannot ship content other than the pinned image's.
 func VerifySharedImage(ctx context.Context, store oras.ReadOnlyTarget, image, expected, arch string) error {

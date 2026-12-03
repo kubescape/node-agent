@@ -50,7 +50,7 @@ Copy the three to the guest. Common environment:
 ```sh
 export IG_EXEC_E2E=1 IG_EXEC_E2E_LAYOUT=/root/product-layout \
   IG_EXEC_E2E_IMAGE=enforce-exec-shared:g19pkg128 \
-  IG_EXEC_E2E_DIGEST=sha256:a2b974aa14766b1bb49d281e51f058dcc7f287e7de2cf11f545be198835e25fa \
+  IG_EXEC_E2E_DIGEST=sha256:355b2beba0615b53a9f6a02f7939f05657fd75171e8bfaf03bf0774910846be7 \
   IG_EXEC_E2E_PODS=/root/pods.sh
 ```
 

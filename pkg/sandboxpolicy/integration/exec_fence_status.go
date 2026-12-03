@@ -41,8 +41,9 @@ const ExecFenceUnavailableReason = "ExecFenceUnavailable"
 
 // ExecFenceObjectMismatchReason (Degraded, reporting only) marks every
 // exec-policy status of an active fence whose chart-declared fence object
-// digest (FENCE_OBJECT_SHA256) is malformed or differs from the fence object
-// this image embeds or fence-provision reported. It never changes Ready,
+// digest (FENCE_OBJECT_SHA256_<ARCH> for the node's architecture) is
+// malformed, missing while the chart declares another architecture, or differs
+// from the fence object this image embeds or fence-provision reported. It never changes Ready,
 // adoption, provisioning or the fence class.
 const ExecFenceObjectMismatchReason = "ExecFenceObjectMismatch"
 

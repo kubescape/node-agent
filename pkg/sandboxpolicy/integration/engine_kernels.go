@@ -6,31 +6,40 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	goruntime "runtime"
+	"slices"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 	"oras.land/oras-go/v2"
 )
 
-// sharedProductImageArch is the architecture of the product image (IG's
-// product objects target x86 and its gate admits only amd64 kernels).
-const sharedProductImageArch = "amd64"
-
 // sharedProductProfile is the product object geometry compiled in.
 const sharedProductProfile = "g19pkg128"
 
+// compiledProductManifests are the linux/<arch> manifest digests of the
+// product image, one per product architecture: IG's
+// fullruntime.SharedProductImagePins() entry for sharedProductProfile (its
+// Platforms), copied here so that a pin rotation in IG needs a reviewed
+// change here (TestCompiledInImageMatchesIGPin).
+var compiledProductManifests = map[string]string{
+	"amd64": "sha256:355b2beba0615b53a9f6a02f7939f05657fd75171e8bfaf03bf0774910846be7",
+	"arm64": "sha256:98b753c550f83c9aa00bcd55caf6f34e173c8546e4ed8881468e7c772769780e",
+}
+
 // compiledProductImage is the one product image the shared engine runs, on
 // every kernel IG's product kernel gate admits: the image is kernel-neutral
-// (one CO-RE object per profile). Its local name and manifest digest are
-// IG's fullruntime.SharedProductImagePins() entry for sharedProductProfile,
-// copied here so that a pin rotation in IG needs a reviewed change here
-// (TestCompiledInImageMatchesIGPin); its profile is the pin's SharedProfile.
-// `make gadgets` rebuilds the image from the pinned IG checkout into
-// tracers.tar and `make check-product-images` checks it there. Configuration
-// never replaces it.
+// (one CO-RE object per profile and architecture). Its manifest is the
+// running architecture's compiledProductManifests entry; an architecture
+// without one has an empty digest, which no manifest matches, so the engine
+// refuses there. Its profile is the pin's SharedProfile. `make gadgets`
+// rebuilds the image from the pinned IG checkout into tracers.tar and `make
+// check-product-images` checks every architecture's manifest there.
+// Configuration never replaces it.
 var compiledProductImage = igbackend.SharedProductImage{
 	Image:          "enforce-exec-shared:g19pkg128",
-	ManifestDigest: "sha256:a2b974aa14766b1bb49d281e51f058dcc7f287e7de2cf11f545be198835e25fa",
+	ManifestDigest: compiledProductManifests[goruntime.GOARCH],
 	Profile:        pinnedProductProfile(sharedProductProfile),
 }
 
@@ -47,14 +56,18 @@ func pinnedProductProfile(profile string) *fullruntime.SharedProfile {
 }
 
 // VerifyCompiledInImages checks the exec and section product images in store (the
-// agent's tracers.tar) with the agent's own start check, for amd64: each name
-// resolves to an index with exactly one amd64 manifest, whose digest is the
-// compiled-in one, and every blob that manifest references is present and
-// digest-verified. `make check-product-images` runs it on the built archive,
-// so an agent image cannot ship with a missing or different product image.
+// agent's tracers.tar) with the agent's own start check, for every product
+// architecture: each name resolves to an index with exactly one manifest of
+// that architecture, whose digest is the compiled-in one, and every blob that
+// manifest references is present and digest-verified. `make
+// check-product-images` runs it on the built archive, so an agent image (one
+// archive for every architecture) cannot ship with a missing or different
+// product image.
 func VerifyCompiledInImages(ctx context.Context, store oras.ReadOnlyTarget) error {
-	if err := igbackend.VerifySharedImage(ctx, store, compiledProductImage.Image, compiledProductImage.ManifestDigest, sharedProductImageArch); err != nil {
-		return fmt.Errorf("product image %s: %w", compiledProductImage.Image, err)
+	for _, arch := range slices.Sorted(maps.Keys(compiledProductManifests)) {
+		if err := igbackend.VerifySharedImage(ctx, store, compiledProductImage.Image, compiledProductManifests[arch], arch); err != nil {
+			return fmt.Errorf("product image %s (%s): %w", compiledProductImage.Image, arch, err)
+		}
 	}
 	return igbackend.VerifySectionImages(ctx, store)
 }
@@ -74,12 +87,14 @@ const (
 
 // selectKernelEngine selects the engine from the running kernel, never from
 // configuration: a kernel IG's product kernel gate admits
-// (fullruntime.SharedProductKernel: amd64, readable BTF digest, release and
-// build-id, bpf LSM active, ftrace enabled, no livepatch) selects the shared
+// (fullruntime.SharedProductKernel: the agent's own arch, amd64 or arm64;
+// readable BTF digest, release and build-id; on arm64 a release of 6.0 or
+// newer; bpf LSM active, ftrace enabled, no livepatch) selects the shared
 // engine and returns its identity. Every kernel is admitted the same way;
-// there is no kernel list. A refusal keeps the reason: the architecture or an
-// identity check with igbackend.ErrKernelNotQualified, a failed control
-// check (bpf LSM, ftrace, livepatch) with that check's error.
+// there is no kernel list. A refusal keeps the reason: the architecture, the
+// arm64 release floor or an identity check with
+// igbackend.ErrKernelNotQualified, a failed control check (bpf LSM, ftrace,
+// livepatch) with that check's error.
 func selectKernelEngine() (kernelEngine, fullruntime.KernelIdentity, error) {
 	id, err := sharedProductKernel()
 	if err == nil {
@@ -88,7 +103,7 @@ func selectKernelEngine() (kernelEngine, fullruntime.KernelIdentity, error) {
 	var check *fullruntime.KernelCheckError
 	if errors.As(err, &check) {
 		switch check.Check {
-		case fullruntime.KernelCheckArch, fullruntime.KernelCheckBTF, fullruntime.KernelCheckRelease, fullruntime.KernelCheckBuildID:
+		case fullruntime.KernelCheckArch, fullruntime.KernelCheckMinRelease, fullruntime.KernelCheckBTF, fullruntime.KernelCheckRelease, fullruntime.KernelCheckBuildID:
 			return engineRefused, fullruntime.KernelIdentity{}, fmt.Errorf("%w: %s check: %w", igbackend.ErrKernelNotQualified, check.Check, err)
 		}
 	}

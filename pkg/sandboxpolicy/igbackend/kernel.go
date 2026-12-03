@@ -17,7 +17,7 @@ var (
 )
 
 // VerifySectionKernel runs IG's kernel admission (fullruntime.AdmitKernel:
-// amd64, a readable BTF digest, release and build-id, bpf LSM active, ftrace
+// amd64 or arm64, a readable BTF digest, release and build-id, bpf LSM active, ftrace
 // enabled, no livepatch). Every kernel is admitted the same way; no build
 // list is consulted. On a failure the section must not load: the error is an
 // EnforcementUnavailableError whose reason names the failed check. It runs

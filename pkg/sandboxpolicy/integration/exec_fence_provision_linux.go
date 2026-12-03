@@ -452,10 +452,55 @@ func logExecFenceProvision(p *execFenceProvision, retryIn time.Duration, final s
 	logger.L().Info("exec fence provisioned", details...)
 }
 
-// execFenceObjectEnv is the chart's declared fence object digest
-// (nodeAgent.sandboxPolicy.fenceRetirement.fenceObjectSHA256), rendered
-// whenever fenceRetirement is enabled.
-const execFenceObjectEnv = "FENCE_OBJECT_SHA256"
+// execFenceObjectEnvPrefix names the chart's declared fence object digests,
+// one per architecture (nodeAgent.sandboxPolicy.fenceRetirement
+// .fenceObjectSHA256.<arch>): FENCE_OBJECT_SHA256_AMD64 and
+// FENCE_OBJECT_SHA256_ARM64, rendered for each entry when fenceRetirement is
+// enabled. A node compares only its own architecture's entry.
+const execFenceObjectEnvPrefix = "FENCE_OBJECT_SHA256_"
+
+// execFenceObjectLegacyEnv is the single digest (the amd64 entry) older
+// charts rendered. It is ignored: one digest cannot describe a fleet of two
+// architectures, and the chart's version guard requires a node-agent that
+// reads the per-architecture entries. A chart that renders it alone (an older
+// chart) gets a Warning; beside the per-architecture entries it stays silent.
+const execFenceObjectLegacyEnv = "FENCE_OBJECT_SHA256"
+
+// execFenceObjectArches are the architectures the chart can declare a fence
+// object for (IG embeds one per architecture).
+var execFenceObjectArches = []string{"amd64", "arm64"}
+
+// execFenceObjectArchCheck is execFenceObjectCheck for this node's
+// architecture arch. The chart declares nothing when it renders no
+// per-architecture entry (the check does not run); when it declares other
+// architectures but not arch, this node's fence object is not covered by the
+// chart's upgrade guard, and the mismatch names the missing entry and the
+// image's digest to set (reported as a mismatch, reporting only).
+func execFenceObjectArchCheck(getenv func(string) string, arch string, imageDigest func() (string, error), provision *execFenceProvision) string {
+	var declaredArches []string
+	for _, a := range execFenceObjectArches {
+		if getenv(execFenceObjectEnvPrefix+strings.ToUpper(a)) != "" {
+			declaredArches = append(declaredArches, a)
+		}
+	}
+	if len(declaredArches) == 0 {
+		if legacy := getenv(execFenceObjectLegacyEnv); legacy != "" {
+			logger.L().Warning("exec fence object digest "+execFenceObjectLegacyEnv+" is ignored: this node-agent reads "+execFenceObjectEnvPrefix+"<ARCH> (fenceObjectSHA256 per architecture)", helpers.String("arch", arch))
+		}
+		return ""
+	}
+	declared := getenv(execFenceObjectEnvPrefix + strings.ToUpper(arch))
+	if declared != "" {
+		return execFenceObjectCheck(declared, imageDigest, provision)
+	}
+	image, err := imageDigest()
+	set := "the digest documented for this node-agent release"
+	if err == nil && image != "" {
+		set = image
+	}
+	logger.L().Warning("exec fence object digest: the chart declares none for this architecture", helpers.String("arch", arch), helpers.String("declared", strings.Join(declaredArches, ",")), helpers.String("image", image))
+	return fmt.Sprintf("chart fenceObjectSHA256 has no %s entry (it declares %s): the chart's upgrade guard does not protect this node's fence object, and a graph from another object cannot be adopted (%s until a reboot); set fenceObjectSHA256.%s to %s", arch, strings.Join(declaredArches, ", "), ExecFenceOrphanedReason, arch, set)
+}
 
 // execFenceObjectDigest is the hex sha256 of the fence object this binary
 // embeds (replaced in tests).

@@ -92,7 +92,7 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 	for _, pin := range fullruntime.SharedProductImagePins() {
 		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
 			profile = &pin.SharedProfile
-			require.Equal(t, pin.ManifestDigest, os.Getenv("IG_EXEC_E2E_DIGEST"))
+			require.Equal(t, productPinManifest(pin), os.Getenv("IG_EXEC_E2E_DIGEST"))
 		}
 	}
 	require.NotNil(t, profile)

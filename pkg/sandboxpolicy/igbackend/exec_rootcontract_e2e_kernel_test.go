@@ -82,7 +82,7 @@ func TestExecRootContractE2EKernel(t *testing.T) {
 	for _, pin := range fullruntime.SharedProductImagePins() {
 		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
 			profile = &pin.SharedProfile
-			require.Equal(t, pin.ManifestDigest, os.Getenv("IG_EXEC_E2E_DIGEST"), "image digest is not IG's pin")
+			require.Equal(t, productPinManifest(pin), os.Getenv("IG_EXEC_E2E_DIGEST"), "image digest is not IG's pin")
 		}
 	}
 	require.NotNil(t, profile, "IG pins no such image")

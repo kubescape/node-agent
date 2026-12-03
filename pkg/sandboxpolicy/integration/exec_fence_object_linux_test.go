@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -117,7 +118,7 @@ func stubObjectEnv(t *testing.T, declared string) {
 	t.Helper()
 	saved, savedDigest := fenceRetirementGetenv, execFenceObjectDigest
 	fenceRetirementGetenv = func(k string) string {
-		if k == execFenceObjectEnv {
+		if k == execFenceObjectEnvPrefix+strings.ToUpper(goruntime.GOARCH) {
 			return declared
 		}
 		return ""
@@ -284,5 +285,52 @@ func TestExecFenceObjectMismatchSurvivesReasonBound(t *testing.T) {
 	degraded, _ := condition(status, "Degraded")
 	if len(degraded.Reason) > api.MaxStatusConditionKeyLength || !strings.HasPrefix(degraded.Reason, "ExecFenceRetired,ExecFenceObjectMismatch,") || !strings.HasSuffix(degraded.Reason, ",More") || !status.Truncated {
 		t.Fatalf("reason %q (truncated %v)", degraded.Reason, status.Truncated)
+	}
+}
+
+// The chart declares one digest per architecture; a node checks only its
+// own, ignores the legacy scalar, and refuses (reports) a declaration that
+// covers other architectures but not its own.
+func TestExecFenceObjectArchCheck(t *testing.T) {
+	env := func(kv map[string]string) func(string) string {
+		return func(k string) string { return kv[k] }
+	}
+	cases := []struct {
+		name    string
+		arch    string
+		env     map[string]string
+		image   func() (string, error)
+		prov    *execFenceProvision
+		want    []string
+		wantNil bool
+	}{
+		{name: "nothing declared", arch: "arm64", env: nil, image: imageDigest(digestImage, nil), wantNil: true},
+		{name: "legacy scalar only is ignored", arch: "amd64", env: map[string]string{"FENCE_OBJECT_SHA256": digestOther}, image: imageDigest(digestImage, nil), wantNil: true},
+		{name: "own entry matches", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestOther, "FENCE_OBJECT_SHA256_ARM64": digestImage}, image: imageDigest(digestImage, nil), wantNil: true},
+		{name: "own entry matches, legacy scalar differs", arch: "amd64", env: map[string]string{"FENCE_OBJECT_SHA256": digestOther, "FENCE_OBJECT_SHA256_AMD64": digestImage}, image: imageDigest(digestImage, nil), wantNil: true},
+		{name: "own entry differs", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestImage, "FENCE_OBJECT_SHA256_ARM64": digestOther}, image: imageDigest(digestImage, nil), want: []string{"does not match", digestImage}},
+		{name: "another architecture's entry is never used", arch: "amd64", env: map[string]string{"FENCE_OBJECT_SHA256_ARM64": digestImage}, image: imageDigest(digestImage, nil), want: []string{"no amd64 entry", "it declares arm64", "fenceObjectSHA256.amd64 to " + digestImage, ExecFenceOrphanedReason}},
+		{name: "missing entry, no image digest", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestOther}, image: imageDigest("", errors.New("no fence object for this architecture")), want: []string{"no arm64 entry", "the digest documented for this node-agent release"}},
+		{name: "own entry malformed beside another architecture's", arch: "arm64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestImage, "FENCE_OBJECT_SHA256_ARM64": "abc"}, image: imageDigest(digestImage, nil), want: []string{`"abc" is malformed`}},
+		{name: "own entry matches the image, not fence-provision", arch: "amd64", env: map[string]string{"FENCE_OBJECT_SHA256_AMD64": digestImage}, image: imageDigest(digestImage, nil), prov: provisionedObject(digestOther), want: []string{"fence-provision"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := execFenceObjectArchCheck(env(tc.env), tc.arch, tc.image, tc.prov)
+			if tc.wantNil {
+				if got != "" {
+					t.Fatalf("message %q, want none", got)
+				}
+				return
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Fatalf("message %q lacks %q", got, w)
+				}
+			}
+			if len(got) >= api.MaxStatusDiagnosticLength {
+				t.Fatalf("message is %d chars, over the status bound", len(got))
+			}
+		})
 	}
 }
