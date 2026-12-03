@@ -1069,9 +1069,9 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   users beyond the synthetic coexistence tests; arm64 beyond AWS Graviton on
   AL2023 6.12 and 6.18. On those two arm64 kernels IG's product-load and fence
   kernel suites passed, and so did the section kernel suites
-  (`sandboxpolicy_kernel`: the section canary, the privilege backend and the
-  privilege, network and file verdict export) on the shipped section images;
-  restart survival of the sections on arm64 is not yet proven; hook ordering and
+  (`sandboxpolicy_kernel`: the section canary, the privilege backend, the
+  privilege, network and file verdict export and their restart survival) on
+  the shipped section images; hook ordering and
   verdict semantics on any kernel no kernel suite ran on (admitted, but not
   proved). Taints other than livepatch (out-of-tree or unsigned modules) are
   allowed. The default build has no fact counters.
