@@ -69,6 +69,10 @@ func runProxyRole(role string) {
 	switch parts[0] {
 	case "passthrough":
 		addrs := []string{proxyListen.String(), proxyOther.String()}
+		v6 := len(parts) > 1 && parts[1] == "6"
+		if v6 {
+			parts = parts[1:]
+		}
 		if len(parts) > 1 {
 			addrs = parts[1:]
 		}
@@ -84,7 +88,7 @@ func runProxyRole(role string) {
 					if err != nil {
 						return
 					}
-					go passthrough(c.(*net.TCPConn))
+					go passthrough(c.(*net.TCPConn), v6)
 				}
 			}()
 		}
@@ -122,14 +126,14 @@ func runProxyRole(role string) {
 // passthrough is what Envoy's original_dst filter, tcp_proxy and ORIGINAL_DST
 // cluster do, without looking at the bytes: the destination is only the
 // answer to SO_ORIGINAL_DST.
-func passthrough(c *net.TCPConn) {
+func passthrough(c *net.TCPConn, v6 bool) {
 	defer func() { _ = c.Close() }()
-	dst, err := originalDst(c)
+	dst, err := originalDst(c, v6)
 	if err != nil {
 		_, _ = fmt.Fprintf(c, "origdst: %v\n", err)
 		return
 	}
-	up, err := net.DialTimeout("tcp4", dst.String(), 3*time.Second)
+	up, err := net.DialTimeout("tcp", dst.String(), 3*time.Second)
 	if err != nil {
 		_, _ = fmt.Fprintf(c, "dial: %v\n", err)
 		return
@@ -139,16 +143,20 @@ func passthrough(c *net.TCPConn) {
 	_, _ = io.Copy(c, up)
 }
 
-func originalDst(c *net.TCPConn) (netip.AddrPort, error) {
+func originalDst(c *net.TCPConn, v6 bool) (netip.AddrPort, error) {
 	raw, err := c.SyscallConn()
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
 	var sa unix.RawSockaddrInet4
+	var sa6 unix.RawSockaddrInet6
 	var sysErr error
 	err = raw.Control(func(fd uintptr) {
-		size := uint32(unsafe.Sizeof(sa))
-		_, _, errno := unix.Syscall6(unix.SYS_GETSOCKOPT, fd, unix.SOL_IP, 80, uintptr(unsafe.Pointer(&sa)), uintptr(unsafe.Pointer(&size)), 0)
+		level, ptr, size := unix.SOL_IP, unsafe.Pointer(&sa), uint32(unsafe.Sizeof(sa))
+		if v6 {
+			level, ptr, size = unix.SOL_IPV6, unsafe.Pointer(&sa6), uint32(unsafe.Sizeof(sa6))
+		}
+		_, _, errno := unix.Syscall6(unix.SYS_GETSOCKOPT, fd, uintptr(level), 80, uintptr(ptr), uintptr(unsafe.Pointer(&size)), 0)
 		if errno != 0 {
 			sysErr = errno
 		}
@@ -158,6 +166,10 @@ func originalDst(c *net.TCPConn) (netip.AddrPort, error) {
 	}
 	if sysErr != nil {
 		return netip.AddrPort{}, sysErr
+	}
+	if v6 {
+		port := binary.BigEndian.Uint16((*[2]byte)(unsafe.Pointer(&sa6.Port))[:])
+		return netip.AddrPortFrom(netip.AddrFrom16(sa6.Addr).Unmap(), port), nil
 	}
 	port := binary.BigEndian.Uint16((*[2]byte)(unsafe.Pointer(&sa.Port))[:])
 	return netip.AddrPortFrom(netip.AddrFrom4(sa.Addr), port), nil
@@ -392,7 +404,7 @@ func (p *proxyEnv) putConn(src netip.AddrPort, orig netip.AddrPort) {
 // TestProxyOriginalDst: SO_ORIGINAL_DST is answered from the peer's conns entry, else EPERM; denied destinations stay unreached.
 func TestProxyOriginalDst(t *testing.T) {
 	p := newProxyEnv(t)
-	if err := p.redirect.SetGateway(proxyListen); err != nil {
+	if err := p.redirect.SetGateway(proxyListen, netip.Addr{}); err != nil {
 		t.Fatal(err)
 	}
 	p.limit()
@@ -404,11 +416,6 @@ func TestProxyOriginalDst(t *testing.T) {
 		bound, id := p.mkcgroup("bound/ctr")
 		if err := p.redirect.SetBinding(id, Binding{ID: 5}); err != nil {
 			t.Fatal(err)
-		}
-		for _, a := range []netip.Addr{publicHost, linkLocalHost, clusterIP, podHost, nodeHost} {
-			if err := p.redirect.SetAIDst(5, a, 0); err != nil {
-				t.Fatal(err)
-			}
 		}
 		pub := netip.AddrPortFrom(publicHost, 443)
 		if got := p.role(bound, "dial,-,"+pub.String()); got != "reached "+pub.String() {
@@ -609,7 +616,7 @@ func TestProxyPassthroughThroughEnvoy(t *testing.T) {
 	}
 	p := newProxyEnv(t)
 	gw := netip.MustParseAddrPort("127.0.0.3:18452")
-	if err := p.redirect.SetGateway(gw); err != nil {
+	if err := p.redirect.SetGateway(gw, netip.Addr{}); err != nil {
 		t.Fatal(err)
 	}
 	p.limit()
@@ -646,11 +653,6 @@ func TestProxyPassthroughThroughEnvoy(t *testing.T) {
 	bound, id := p.mkcgroup("bound/ctr")
 	if err := p.redirect.SetBinding(id, Binding{ID: 9}); err != nil {
 		t.Fatal(err)
-	}
-	for _, a := range []netip.Addr{publicHost, linkLocalHost, clusterIP, podHost, nodeHost} {
-		if err := p.redirect.SetAIDst(9, a, 0); err != nil {
-			t.Fatal(err)
-		}
 	}
 	pub := netip.AddrPortFrom(publicHost, 443)
 	if got := p.role(bound, "dial,-,"+pub.String()); got != "reached "+pub.String() {
@@ -763,19 +765,36 @@ func TestProxyOutboundLimitIPv6(t *testing.T) {
 	}
 }
 
-// TestProxyOrigDstNeedsIPv4Socket: a dual-stack listener on the gateway port gets no answer, even with an entry.
-func TestProxyOrigDstNeedsIPv4Socket(t *testing.T) {
+// TestProxyOrigDstDualStack: a dual-stack listener on the gateway port is
+// answered at SOL_IP for an IPv4 peer, and at SOL_IPV6 for a real IPv6 peer
+// with a real IPv6 destination; an IPv6 destination has no SOL_IP answer.
+func TestProxyOrigDstDualStack(t *testing.T) {
 	p := newProxyEnv(t)
 	gw := netip.MustParseAddrPort("127.0.0.3:18453")
-	if err := p.redirect.SetGateway(gw); err != nil {
+	if err := p.redirect.SetGateway(gw, node6Host); err != nil {
 		t.Fatal(err)
 	}
 	p.limit()
 	p.startPassthrough("[::]:18453")
 	src := netip.MustParseAddrPort("127.0.0.1:40005")
 	p.putConn(src, netip.AddrPortFrom(publicHost, 443))
-	if got := p.role(p.sibling, "dial,"+src.String()+","+gw.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
-		t.Errorf("AF_INET6 listener: %q, want SO_ORIGINAL_DST refused", got)
+	if got := p.role(p.sibling, "dial,"+src.String()+","+gw.String()); got != "reached "+netip.AddrPortFrom(publicHost, 443).String() {
+		t.Errorf("IPv4 peer on an AF_INET6 listener: %q", got)
+	}
+	src6 := netip.MustParseAddrPort("[2001:db8::10]:40006")
+	p.putConn(src6, netip.AddrPortFrom(public6Host, 443))
+	gw6 := netip.AddrPortFrom(node6Host, gw.Port())
+	if got := p.role(p.sibling, "dial,"+src6.String()+","+gw6.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
+		t.Errorf("IPv6 destination asked at SOL_IP: %q, want refused", got)
+	}
+	p.startPassthrough("6,[::]:18454")
+	if err := p.redirect.SetGateway(netip.AddrPortFrom(gw.Addr(), 18454), node6Host); err != nil {
+		t.Fatal(err)
+	}
+	src6b := netip.MustParseAddrPort("[2001:db8::10]:40007")
+	p.putConn(src6b, netip.AddrPortFrom(public6Host, 443))
+	if got := p.role(p.sibling, "dial,"+src6b.String()+",[2001:db8::10]:18454"); got != "reached "+netip.AddrPortFrom(public6Host, 443).String() {
+		t.Errorf("IPv6 peer asked at SOL_IPV6: %q", got)
 	}
 }
 

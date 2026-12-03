@@ -122,7 +122,7 @@ type GateMaps interface {
 	SetBinding(cgroup uint64, b Binding) error
 }
 
-// Killer closes a pod's direct connections to AI addresses. It returns
+// Killer closes a pod's direct connections the redirect would now take. It returns
 // ErrKillUnsupported when the kernel cannot, and ErrKillSkipped when it must
 // not (a pod that shares the node's network namespace).
 type Killer interface {
@@ -151,7 +151,7 @@ var ErrKillNotReady = errors.New("httpgateway: the pod has no network namespace 
 type GateStatus struct {
 	// State is the node-wide state. In GateFailingOpen and GateRecovering,
 	// pods with posture allow are not covered; pods with posture deny keep
-	// redirecting and their AI connections fail.
+	// redirecting and their connections fail.
 	State Gate
 	// Unhealthy: the last round found the gateway unable to serve.
 	Unhealthy bool
@@ -162,7 +162,7 @@ type GateStatus struct {
 	// DecryptValidUntil is the last known value (zero until then).
 	DecryptValidUntil time.Time
 	// PreAttachBypass counts, per pod UID, the kills that did not run: the
-	// pod may still hold direct connections to AI addresses.
+	// pod may still hold direct connections the redirect would now take.
 	PreAttachBypass map[string]int64
 }
 

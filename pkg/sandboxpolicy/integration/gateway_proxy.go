@@ -42,6 +42,25 @@ type gatewayRanges struct {
 	at      time.Time
 	last    sandboxpolicy.ClusterCIDRs
 	missing map[string]bool
+	// apiIPs are the kubernetes.default ClusterIPs, read at apiAt.
+	apiIPs []netip.Addr
+	apiAt  time.Time
+}
+
+// kubernetesClusterIPs returns the default/kubernetes ClusterIPs, read at most once per TTL; a failed read keeps the last ones.
+func (g *gatewayRanges) kubernetesClusterIPs(ctx context.Context) ([]netip.Addr, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.apiAt.IsZero() && g.now().Sub(g.apiAt) < gatewayRangesTTL {
+		return g.apiIPs, nil
+	}
+	g.apiAt = g.now()
+	svc, err := g.client.CoreV1().Services(metav1.NamespaceDefault).Get(ctx, "kubernetes", metav1.GetOptions{ResourceVersion: "0"})
+	if err != nil {
+		return g.apiIPs, fmt.Errorf("get default/kubernetes: %w", err)
+	}
+	g.apiIPs = serviceIPs(svc)
+	return g.apiIPs, nil
 }
 
 // read returns the ranges, which parts detection ever read in this process, and the error of a read made by this call.
@@ -116,14 +135,20 @@ func (s *Service) newGatewayProxy(ranges *gatewayRanges) *gatewayProxy {
 	}
 }
 
-// watch starts the informers of the gateway pods and the Nodes and waits for them; cancel ctx to stop them.
-func (g *gatewayProxy) watch(ctx context.Context) error {
+// watch starts the informers of the gateway pods and the Nodes and waits for
+// them; onNode (nil: none) also gets the Node events. Cancel ctx to stop them.
+func (g *gatewayProxy) watch(ctx context.Context, onNode cache.ResourceEventHandler) error {
 	nodes := informers.NewSharedInformerFactory(g.client, 0)
 	pods := informers.NewSharedInformerFactoryWithOptions(g.client, 0, informers.WithNamespace(g.namespace), informers.WithTweakListOptions(func(o *metav1.ListOptions) {
 		o.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", g.nodeName).String()
 		o.LabelSelector = g.selector.String()
 	}))
 	nodeInformer, podInformer := nodes.Core().V1().Nodes(), pods.Core().V1().Pods()
+	if onNode != nil {
+		if _, err := nodeInformer.Informer().AddEventHandler(onNode); err != nil {
+			return fmt.Errorf("node watch: %w", err)
+		}
+	}
 	synced := []cache.InformerSynced{nodeInformer.Informer().HasSynced, podInformer.Informer().HasSynced}
 	nodes.Start(ctx.Done())
 	pods.Start(ctx.Done())

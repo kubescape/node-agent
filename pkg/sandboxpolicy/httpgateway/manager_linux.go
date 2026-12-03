@@ -21,10 +21,12 @@ import (
 
 // ManagerOptions configure the node-agent side of the gateway.
 type ManagerOptions struct {
-	// PinDir and CgroupRoot are the loader's (Options).
-	PinDir, CgroupRoot string
-	// Gateway is the gateway's redirect listener on this node.
-	Gateway netip.AddrPort
+	// PinDir, CgroupRoot and AttachCgroup are the loader's (Options).
+	PinDir, CgroupRoot, AttachCgroup string
+	// Gateway is the gateway's redirect listener on this node, and Gateway6
+	// its IPv6 address (zero: real IPv6 is refused).
+	Gateway  netip.AddrPort
+	Gateway6 netip.Addr
 	// HealthURL is the base of the gateway's health listener, for example
 	// "http://192.168.1.10:18444". Prober replaces it when set.
 	HealthURL string
@@ -32,15 +34,19 @@ type ManagerOptions struct {
 	Gate      GateConfig
 	// LookupSocket is the path of the workload lookup socket ("" serves none).
 	LookupSocket string
-	// StaticAI is written to every binding's AI set.
-	StaticAI []netip.Addr
 
 	// Pods returns the pods of the node that a policy with an http section
 	// selects. An error keeps the bindings as they are.
 	Pods func(context.Context) ([]Pod, error)
-	// Exempt returns the destinations that keep their own route (nil: none).
-	// An error keeps the set as it is.
+	// ExemptTable holds the in-cluster destinations; its other sources (pod
+	// and node watches) write to it directly (nil: a table of its own).
+	ExemptTable *ExemptTable
+	// Exempt returns the service and configured ranges, which go into
+	// ExemptTable on every reconcile (nil: none). An error keeps them.
 	Exempt func(context.Context) ([]netip.Prefix, error)
+	// Skips returns the container cgroups whose own connections are never
+	// touched, read on every reconcile (nil: none).
+	Skips func() map[uint64]bool
 	// Rotation returns the root rotation state (nil: no rotation). An error
 	// keeps the last state read.
 	Rotation func(context.Context) (Rotation, error)
@@ -90,6 +96,9 @@ type Manager struct {
 	annotations map[string]parsedBypass
 	// proxyKick is when the probe last asked for a refresh for an unlimited gateway pod (unix ns).
 	proxyKick atomic.Int64
+
+	// skipMu orders the container events' skip writes with the reconcile's.
+	skipMu sync.Mutex
 }
 
 // parsedBypass is a pod's annotation value and its parse, kept so errors are reported once per change.
@@ -130,16 +139,31 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			return nil, err
 		}
 	}
-	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, Gateway: opts.Gateway})
+	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6})
 	if err != nil {
 		if lookup != nil {
 			lookup.Close()
 		}
 		return nil, err
 	}
+	if opts.ExemptTable == nil {
+		opts.ExemptTable = NewExemptTable()
+	}
 	m := &Manager{opts: opts, redirect: redirect, kick: make(chan struct{}, 1), annotations: map[string]parsedBypass{}}
+	// The ranges before the attach, so adopted entries are not dropped and re-added.
+	prune := true
+	if opts.Exempt != nil {
+		set, err := opts.Exempt(ctx)
+		if err != nil {
+			m.report(fmt.Errorf("httpgateway: exempt ranges (the pinned entries stay): %w", err))
+			prune = false
+		} else {
+			m.report(opts.ExemptTable.Set(exemptRangesSource, set))
+		}
+	}
+	// A failed write is retried by Sync on a later reconcile.
+	m.report(opts.ExemptTable.Attach(redirect, prune))
 	m.rec = NewReconciler(redirect)
-	m.rec.StaticAI = opts.StaticAI
 	m.gate = NewHealthGate(opts.Gate, redirect, NetNSKiller{Redirect: redirect}, m.rec.States, opts.Now)
 	m.gate.SetRowLock(m.rec.Rows)
 	m.rec.InitialGate = m.gate.InitialGate
@@ -157,6 +181,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		m.bypassMap = bm
 		m.names = NewBypassDNS(BypassDNSOptions{Report: m.report, OnChange: func(id uint32) { m.report(m.bypass.Refresh(id)) }})
 		m.bypass = NewBypassWriter(bm, m.names.Cache())
+		m.rec.UsedIDs = func() (uint32, error) { return highestBypassID(bm) }
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -237,9 +262,13 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	if m.opts.Exempt != nil {
 		if set, err := m.opts.Exempt(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("httpgateway: exempt ranges (the last set stays): %w", err))
-		} else if err := m.redirect.ReplaceExempt(set); err != nil {
-			errs = append(errs, err)
+		} else {
+			errs = append(errs, m.opts.ExemptTable.Set(exemptRangesSource, set))
 		}
+	}
+	errs = append(errs, m.opts.ExemptTable.Sync())
+	if m.opts.Skips != nil {
+		errs = append(errs, m.syncSkips())
 	}
 	m.mu.Lock()
 	if m.opts.Rotation != nil {
@@ -268,6 +297,58 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		// changing any decision.
 		if !sameStates(before, states) || !maps.Equal(bypass, m.gate.Status().PreAttachBypass) {
 			m.statusChanged()
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// exemptRangesSource is the ExemptTable source of the Exempt hook's ranges.
+const exemptRangesSource = "ranges"
+
+// highestBypassID returns the highest binding id in the bypass map.
+func highestBypassID(bm BypassMaps) (uint32, error) {
+	entries, err := bm.BypassEntries()
+	if err != nil {
+		return 0, err
+	}
+	highest := uint32(0)
+	for k := range entries {
+		highest = max(highest, k.Binding)
+	}
+	return highest, nil
+}
+
+// SkipContainer adds (on) or removes a container cgroup's skip entry, from a container event.
+func (m *Manager) SkipContainer(cgroup uint64, on bool) error {
+	if cgroup == 0 {
+		return nil
+	}
+	m.skipMu.Lock()
+	defer m.skipMu.Unlock()
+	if on {
+		return m.redirect.SetSkip(cgroup)
+	}
+	return m.redirect.DeleteSkip(cgroup)
+}
+
+// syncSkips makes the skip map equal to the Skips hook.
+func (m *Manager) syncSkips() error {
+	m.skipMu.Lock()
+	defer m.skipMu.Unlock()
+	want := m.opts.Skips()
+	have, err := m.redirect.Skips()
+	if err != nil {
+		return fmt.Errorf("httpgateway: read skip: %w", err)
+	}
+	var errs []error
+	for cgroup := range want {
+		if !have[cgroup] && cgroup != 0 {
+			errs = append(errs, m.redirect.SetSkip(cgroup))
+		}
+	}
+	for cgroup := range have {
+		if !want[cgroup] {
+			errs = append(errs, m.redirect.DeleteSkip(cgroup))
 		}
 	}
 	return errors.Join(errs...)

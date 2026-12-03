@@ -270,12 +270,12 @@ type SandboxPolicyGatewayConfig struct {
 	// TrustNamespace is the namespace of the sandbox-gateway-trust ConfigMap
 	// (empty: node-agent's own namespace).
 	TrustNamespace string `mapstructure:"sandboxPolicyGatewayTrustNamespace"`
-	// StaticAIAddresses are written to every bound pod's AI address set.
-	StaticAIAddresses []string `mapstructure:"sandboxPolicyGatewayStaticAIAddresses"`
 	// ExemptCIDRs are added to the destinations that are never redirected
-	// (the cluster's pod and service ranges and the node's addresses are
-	// always there).
+	// (every pod and node address and the service ranges are always there).
 	ExemptCIDRs []string `mapstructure:"sandboxPolicyGatewayExemptCIDRs"`
+	// IPv6 redirects real IPv6 to the gateway's listener on the node's IPv6
+	// address; off, real IPv6 is refused so clients fall back to IPv4.
+	IPv6 bool `mapstructure:"sandboxPolicyGatewayIPv6"`
 	// The health gate's timers.
 	ProbeInterval     time.Duration `mapstructure:"sandboxPolicyGatewayProbeInterval"`
 	ProbeTimeout      time.Duration `mapstructure:"sandboxPolicyGatewayProbeTimeout"`
@@ -304,11 +304,6 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 	for name, d := range map[string]time.Duration{"sandboxPolicyGatewayProbeInterval": g.ProbeInterval, "sandboxPolicyGatewayProbeTimeout": g.ProbeTimeout, "sandboxPolicyGatewayHealthyFor": g.HealthyFor, "sandboxPolicyGatewayCertificateMargin": g.CertificateMargin} {
 		if d <= 0 {
 			return fmt.Errorf("%s must be positive, got %s", name, d)
-		}
-	}
-	for _, a := range g.StaticAIAddresses {
-		if _, err := netip.ParseAddr(a); err != nil {
-			return fmt.Errorf("sandboxPolicyGatewayStaticAIAddresses: %q is not an IP address", a)
 		}
 	}
 	for _, c := range g.ExemptCIDRs {
@@ -367,8 +362,8 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayLookupSocket", "/run/kubescape-sandbox/lookup.sock")
 	viper.SetDefault("sandboxPolicyGatewayTrustNamespace", "")
 	// Registered so that AutomaticEnv reads them when the file omits them.
-	viper.SetDefault("sandboxPolicyGatewayStaticAIAddresses", []string{})
 	viper.SetDefault("sandboxPolicyGatewayExemptCIDRs", []string{})
+	viper.SetDefault("sandboxPolicyGatewayIPv6", false)
 	viper.SetDefault("sandboxPolicyGatewayProbeInterval", 500*time.Millisecond)
 	viper.SetDefault("sandboxPolicyGatewayProbeTimeout", 400*time.Millisecond)
 	viper.SetDefault("sandboxPolicyGatewayHealthyFor", 10*time.Second)

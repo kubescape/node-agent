@@ -16,11 +16,15 @@ import (
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	sockkillMapAiDsts    = "ai_dsts"
+	sockkillMapBypass    = "bypass"
+	sockkillMapCfg       = "cfg"
 	sockkillMapExempt    = "exempt"
+	sockkillMapListening = "listening"
+	sockkillMapSkip      = "skip"
 	sockkillProgGwKill   = "gw_kill"
 	sockkillVarBindingId = "binding_id"
 	sockkillVarDestroyed = "destroyed"
+	sockkillVarPhase     = "phase"
 	sockkillVarSeen      = "seen"
 )
 
@@ -73,8 +77,11 @@ type sockkillProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type sockkillMapSpecs struct {
-	AiDsts *ebpf.MapSpec `ebpf:"ai_dsts"`
-	Exempt *ebpf.MapSpec `ebpf:"exempt"`
+	Bypass    *ebpf.MapSpec `ebpf:"bypass"`
+	Cfg       *ebpf.MapSpec `ebpf:"cfg"`
+	Exempt    *ebpf.MapSpec `ebpf:"exempt"`
+	Listening *ebpf.MapSpec `ebpf:"listening"`
+	Skip      *ebpf.MapSpec `ebpf:"skip"`
 }
 
 // sockkillVariableSpecs contains global variables before they are loaded into the kernel.
@@ -83,6 +90,7 @@ type sockkillMapSpecs struct {
 type sockkillVariableSpecs struct {
 	BindingId *ebpf.VariableSpec `ebpf:"binding_id"`
 	Destroyed *ebpf.VariableSpec `ebpf:"destroyed"`
+	Phase     *ebpf.VariableSpec `ebpf:"phase"`
 	Seen      *ebpf.VariableSpec `ebpf:"seen"`
 }
 
@@ -106,14 +114,20 @@ func (o *sockkillObjects) Close() error {
 //
 // It can be passed to loadSockkillObjects or ebpf.CollectionSpec.LoadAndAssign.
 type sockkillMaps struct {
-	AiDsts *ebpf.Map `ebpf:"ai_dsts"`
-	Exempt *ebpf.Map `ebpf:"exempt"`
+	Bypass    *ebpf.Map `ebpf:"bypass"`
+	Cfg       *ebpf.Map `ebpf:"cfg"`
+	Exempt    *ebpf.Map `ebpf:"exempt"`
+	Listening *ebpf.Map `ebpf:"listening"`
+	Skip      *ebpf.Map `ebpf:"skip"`
 }
 
 func (m *sockkillMaps) Close() error {
 	return _SockkillClose(
-		m.AiDsts,
+		m.Bypass,
+		m.Cfg,
 		m.Exempt,
+		m.Listening,
+		m.Skip,
 	)
 }
 
@@ -123,6 +137,7 @@ func (m *sockkillMaps) Close() error {
 type sockkillVariables struct {
 	BindingId *ebpf.Variable `ebpf:"binding_id"`
 	Destroyed *ebpf.Variable `ebpf:"destroyed"`
+	Phase     *ebpf.Variable `ebpf:"phase"`
 	Seen      *ebpf.Variable `ebpf:"seen"`
 }
 

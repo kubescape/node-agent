@@ -16,8 +16,8 @@ import (
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	redirectMapAiDsts           = "ai_dsts"
 	redirectMapBindings         = "bindings"
+	redirectMapBypass           = "bypass"
 	redirectMapCfg              = "cfg"
 	redirectMapConns            = "conns"
 	redirectMapExempt           = "exempt"
@@ -25,6 +25,7 @@ const (
 	redirectMapProxyAllow       = "proxy_allow"
 	redirectMapProxyDeny        = "proxy_deny"
 	redirectMapProxyStats       = "proxy_stats"
+	redirectMapSkip             = "skip"
 	redirectMapStats            = "stats"
 	redirectProgGwConnect4      = "gw_connect4"
 	redirectProgGwConnect6      = "gw_connect6"
@@ -96,8 +97,8 @@ type redirectProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type redirectMapSpecs struct {
-	AiDsts     *ebpf.MapSpec `ebpf:"ai_dsts"`
 	Bindings   *ebpf.MapSpec `ebpf:"bindings"`
+	Bypass     *ebpf.MapSpec `ebpf:"bypass"`
 	Cfg        *ebpf.MapSpec `ebpf:"cfg"`
 	Conns      *ebpf.MapSpec `ebpf:"conns"`
 	Exempt     *ebpf.MapSpec `ebpf:"exempt"`
@@ -105,6 +106,7 @@ type redirectMapSpecs struct {
 	ProxyAllow *ebpf.MapSpec `ebpf:"proxy_allow"`
 	ProxyDeny  *ebpf.MapSpec `ebpf:"proxy_deny"`
 	ProxyStats *ebpf.MapSpec `ebpf:"proxy_stats"`
+	Skip       *ebpf.MapSpec `ebpf:"skip"`
 	Stats      *ebpf.MapSpec `ebpf:"stats"`
 }
 
@@ -134,8 +136,8 @@ func (o *redirectObjects) Close() error {
 //
 // It can be passed to loadRedirectObjects or ebpf.CollectionSpec.LoadAndAssign.
 type redirectMaps struct {
-	AiDsts     *ebpf.Map `ebpf:"ai_dsts"`
 	Bindings   *ebpf.Map `ebpf:"bindings"`
+	Bypass     *ebpf.Map `ebpf:"bypass"`
 	Cfg        *ebpf.Map `ebpf:"cfg"`
 	Conns      *ebpf.Map `ebpf:"conns"`
 	Exempt     *ebpf.Map `ebpf:"exempt"`
@@ -143,13 +145,14 @@ type redirectMaps struct {
 	ProxyAllow *ebpf.Map `ebpf:"proxy_allow"`
 	ProxyDeny  *ebpf.Map `ebpf:"proxy_deny"`
 	ProxyStats *ebpf.Map `ebpf:"proxy_stats"`
+	Skip       *ebpf.Map `ebpf:"skip"`
 	Stats      *ebpf.Map `ebpf:"stats"`
 }
 
 func (m *redirectMaps) Close() error {
 	return _RedirectClose(
-		m.AiDsts,
 		m.Bindings,
+		m.Bypass,
 		m.Cfg,
 		m.Conns,
 		m.Exempt,
@@ -157,6 +160,7 @@ func (m *redirectMaps) Close() error {
 		m.ProxyAllow,
 		m.ProxyDeny,
 		m.ProxyStats,
+		m.Skip,
 		m.Stats,
 	)
 }

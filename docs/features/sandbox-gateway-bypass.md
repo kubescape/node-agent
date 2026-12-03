@@ -11,13 +11,13 @@ addresses, and writes them into the pinned `bypass` map. The code is in
 `pkg/sandboxpolicy/httpgateway` (`bypass*.go`) and
 `pkg/sandboxpolicy/dnscache`.
 
-The `bypass` map is separate from `exempt`, the node-wide ranges that are
-never redirected (cluster pod and service ranges, node addresses). A
-destination is left alone if either says so; neither replaces the other.
+The `bypass` map is separate from `exempt`, the node-wide in-cluster
+destinations that are never redirected (every pod and node address, the
+service ranges). A destination is left alone if either says so; neither
+replaces the other.
 
-**Status.** node-agent fills the map, but the connect programs do not read it
-yet. Until they do, the annotation has no effect on traffic. "Contract for the
-connect hook" below describes what the programs must do.
+The connect programs and the socket kill read the map as "Contract for the
+connect hook" below describes (`redirect.bpf.c`, `sockkill.bpf.c`).
 
 ## The annotation
 
@@ -191,8 +191,8 @@ answer rewrites only its pod's entries, at once, on the tracer's goroutine.
 
 ### Contract for the connect hook
 
-For a bound pod's TCP connect to `addr:port` (IPv4 in its mapped form),
-outside loopback and the gateway's own listener:
+For a bound pod's connect to `addr:port` (IPv4 in its mapped form), outside
+loopback and the gateway's own listener, and after the `exempt` check:
 
 1. Look up `{176, binding, port, addr}`, then `{176, binding, 0, addr}`.
 2. If either finds an entry whose expiry is 0 or later than
@@ -203,9 +203,10 @@ outside loopback and the gateway's own listener:
 An LPM lookup returns only the longest match. So that an expiring entry never
 hides a wider static one, the writer does not write a name's address that a
 static entry of the same binding (on the same port or on every port) already
-covers. The socket kill at bind time and on recovery must skip bypassed
-connections by the same rule. Counting bypassed connections per pod needs a
-counter the programs write; node-agent does not have one yet.
+covers. The socket kill at bind time and on recovery skips bypassed
+connections by the same rule. The programs count bypassed connections for the
+node (`Stats().Bypassed`); a count per pod needs a per-binding counter, which
+does not exist yet.
 
 ## Counts
 

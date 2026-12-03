@@ -12,21 +12,12 @@ import (
 	"time"
 )
 
-// AIDst is one entry of a binding's AI set.
-type AIDst struct {
-	Binding uint32
-	Addr    netip.Addr
-}
-
 // Maps is what the reconciler needs from the pinned maps. *Redirect
 // implements it.
 type Maps interface {
 	Bindings() (map[uint64]Binding, error)
 	SetBinding(cgroup uint64, b Binding) error
 	DeleteBinding(cgroup uint64) error
-	AIDsts() (map[AIDst]uint64, error)
-	SetAIDst(binding uint32, addr netip.Addr, expiry uint64) error
-	DeleteAIDst(binding uint32, addr netip.Addr) error
 	Conns() (map[ConnKey]Conn, error)
 }
 
@@ -59,9 +50,9 @@ type PodState struct {
 // asks InitialGate for the value of a new one.
 type Reconciler struct {
 	maps Maps
-	// StaticAI is written to every binding's AI set with no expiry. It
-	// stands in for the DNS feed until that exists.
-	StaticAI []netip.Addr
+	// UsedIDs returns the highest binding id other maps carry (nil: none),
+	// so a new binding never inherits an earlier process's entries.
+	UsedIDs func() (uint32, error)
 	// InitialGate returns the gate value of a new binding (nil: redirecting).
 	// It is called under Rows.
 	InitialGate func(Posture) Gate
@@ -89,7 +80,7 @@ func NewReconciler(maps Maps) *Reconciler {
 }
 
 // start reads the ids already in the kernel, so a new binding never gets an
-// id that a live connection, an AI set entry or an adopted binding carries.
+// id that a live connection, a bypass entry or an adopted binding carries.
 func (r *Reconciler) start(existing map[uint64]Binding) error {
 	if r.started {
 		return nil
@@ -98,12 +89,12 @@ func (r *Reconciler) start(existing map[uint64]Binding) error {
 	for _, b := range existing {
 		highest = max(highest, b.ID)
 	}
-	ai, err := r.maps.AIDsts()
-	if err != nil {
-		return fmt.Errorf("httpgateway: read ai_dsts: %w", err)
-	}
-	for k := range ai {
-		highest = max(highest, k.Binding)
+	if r.UsedIDs != nil {
+		used, err := r.UsedIDs()
+		if err != nil {
+			return fmt.Errorf("httpgateway: read the ids in use: %w", err)
+		}
+		highest = max(highest, used)
 	}
 	conns, err := r.maps.Conns()
 	if err != nil {
@@ -126,19 +117,15 @@ func (r *Reconciler) start(existing map[uint64]Binding) error {
 // While nodeRoot is "" no pod is newly bound, and a bound pod stays bound
 // unless the rotation rule unbinds it.
 //
-// A pod is reported bound only once its AI set and every binding entry are
-// written. When a write fails, the pod keeps its binding id, is reported not
-// bound (the entries it already had stay), and the next Apply tries again;
-// until all writes succeed it is reported New.
+// A pod is reported bound only once every binding entry is written. When a
+// write fails, the pod keeps its binding id, is reported not bound (the
+// entries it already had stay), and the next Apply tries again; until all
+// writes succeed it is reported New.
 //
 // New also means a binding got a first entry on a cgroup that no bound pod
 // cgroup of its own already covered (a container that started after the pod
 // was bound, when the pod cgroup is not bound): connections made from it
 // before were direct, so the caller's bind-time kill runs again.
-//
-// AI set entries with expiry 0 belong to StaticAI: an address that is no
-// longer in StaticAI is removed from every binding. Other writers of the AI
-// set use a nonzero expiry.
 func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now time.Time) ([]PodState, error) {
 	existing, err := r.maps.Bindings()
 	if err != nil {
@@ -201,22 +188,7 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 		states = append(states, state)
 	}
 
-	// The AI set before the binding: a connect that sees the binding finds
-	// its addresses. A binding whose set could not be written is not
-	// activated; its pods are retried on the next Apply.
-	live := map[uint32]bool{}
-	for _, b := range want {
-		live[b.ID] = true
-	}
-	failed, aiFailed := map[uint32]bool{}, map[uint32]bool{}
-	for id := range live {
-		for _, addr := range r.StaticAI {
-			if err := r.maps.SetAIDst(id, addr, 0); err != nil {
-				failed[id], aiFailed[id] = true, true
-				errs = append(errs, fmt.Errorf("httpgateway: add %s to the AI set of binding %d: %w", addr, id, err))
-			}
-		}
-	}
+	failed := map[uint32]bool{}
 	// The binding writes, under the row lock, against the rows as they are
 	// under it: the gate may have changed a gate value since existing was
 	// read, and it must not change one between this read and the write.
@@ -281,9 +253,8 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 	if r.Rows != nil {
 		r.Rows.Unlock()
 	}
-	// A pod whose writes failed is reported bound only if its AI set was
-	// written and every one of its cgroups carries its binding id with the
-	// posture decided. The lookup socket answers for each cgroup that
+	// A pod whose writes failed is reported bound only if every one of its
+	// cgroups carries its binding id with the posture decided. The lookup socket answers for each cgroup that
 	// carries the binding id, since the kernel redirects it whatever the
 	// report says.
 	unsettled := map[string]bool{}
@@ -299,9 +270,6 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 			continue
 		}
 		unsettled[st.Pod.UID] = true
-		if aiFailed[st.BindingID] {
-			st.Decision.Bound = false
-		}
 		for _, c := range podCgroups(st.Pod) {
 			if !exact[c.id] {
 				// Not applied as decided: reported not bound until the
@@ -314,24 +282,6 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 		}
 		if !st.Decision.Bound {
 			st.Decision.Reason = "the binding could not be written; retrying"
-		}
-	}
-	// The AI set of a binding that is gone goes with it, and a static
-	// address that is no longer configured goes from every binding.
-	static := map[netip.Addr]bool{}
-	for _, a := range r.StaticAI {
-		static[a.Unmap()] = true
-	}
-	ai, err := r.maps.AIDsts()
-	if err != nil {
-		errs = append(errs, fmt.Errorf("httpgateway: read ai_dsts: %w", err))
-	}
-	for k, expiry := range ai {
-		if live[k.Binding] && (expiry != 0 || static[k.Addr]) {
-			continue
-		}
-		if err := r.maps.DeleteAIDst(k.Binding, k.Addr); err != nil {
-			errs = append(errs, fmt.Errorf("httpgateway: remove %s from the AI set of binding %d: %w", k.Addr, k.Binding, err))
 		}
 	}
 	r.unsettled = unsettled

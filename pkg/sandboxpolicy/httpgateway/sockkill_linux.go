@@ -14,10 +14,11 @@ import (
 
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -go-package httpgateway -cc clang -cflags "-O2 -g -Wall -Werror" -target bpfel -no-global-types sockkill bpf/sockkill.bpf.c -- -I$BPF_ASM_INCLUDE
 
-// KillDirect destroys, in the network namespace of the calling thread, the TCP
-// connections to port 443 of an address the redirect would send to the
-// gateway for this binding: a live AI set entry that is not exempt. The caller enters the pod's network namespace first, on a
-// locked OS thread.
+// KillDirect destroys, in the network namespace of the calling thread, the
+// outbound TCP connections the redirect would now send to the gateway for this
+// binding: not loopback, not to the gateway, not exempt, not bypassed and not
+// from a skipped cgroup. The caller enters the pod's network namespace first,
+// on a locked OS thread.
 func (r *Redirect) KillDirect(binding uint32) (KillResult, error) {
 	spec, err := loadSockkill()
 	if err != nil {
@@ -27,8 +28,10 @@ func (r *Redirect) KillDirect(binding uint32) (KillResult, error) {
 		return KillResult{}, err
 	}
 	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{
-		MapAIDsts: r.coll.Maps[MapAIDsts],
 		MapExempt: r.coll.Maps[MapExempt],
+		MapBypass: r.coll.Maps[MapBypass],
+		MapSkip:   r.coll.Maps[MapSkip],
+		"cfg":     r.coll.Maps["cfg"],
 	}})
 	if err != nil {
 		if errors.Is(err, ebpf.ErrNotSupported) {
@@ -45,15 +48,14 @@ func (r *Redirect) KillDirect(binding uint32) (KillResult, error) {
 		return KillResult{}, fmt.Errorf("httpgateway: attach kill: %w", err)
 	}
 	defer it.Close()
-	reader, err := it.Open()
-	if err != nil {
-		return KillResult{}, fmt.Errorf("httpgateway: open kill: %w", err)
-	}
-	// Reading the iterator to its end runs the program on every socket.
-	_, err = io.Copy(io.Discard, reader)
-	reader.Close()
-	if err != nil {
-		return KillResult{}, fmt.Errorf("httpgateway: run kill: %w", err)
+	// Two passes over every socket: the listening ports, then the kill.
+	for phase := uint32(0); phase < 2; phase++ {
+		if err := coll.Variables["phase"].Set(phase); err != nil {
+			return KillResult{}, err
+		}
+		if err := drainIter(it); err != nil {
+			return KillResult{}, err
+		}
 	}
 	var out KillResult
 	if err := coll.Variables["seen"].Get(&out.Seen); err != nil {
@@ -63,4 +65,17 @@ func (r *Redirect) KillDirect(binding uint32) (KillResult, error) {
 		return KillResult{}, err
 	}
 	return out, nil
+}
+
+// drainIter runs the iterator's program on every socket.
+func drainIter(it *link.Iter) error {
+	reader, err := it.Open()
+	if err != nil {
+		return fmt.Errorf("httpgateway: open kill: %w", err)
+	}
+	defer func() { _ = reader.Close() }()
+	if _, err := io.Copy(io.Discard, reader); err != nil {
+		return fmt.Errorf("httpgateway: run kill: %w", err)
+	}
+	return nil
 }

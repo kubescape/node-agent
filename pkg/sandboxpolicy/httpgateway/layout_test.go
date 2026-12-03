@@ -19,9 +19,10 @@ func TestLayoutMatchesObject(t *testing.T) {
 	}
 	for name, want := range map[string][2]uint32{
 		MapBindings: {BindingKeySize, BindingValueSize},
-		MapAIDsts:   {AIDstKeySize, AIDstValueSize},
 		MapConns:    {ConnKeySize, ConnValueSize},
 		MapExempt:   {ExemptKeySize, ExemptValueSize},
+		MapSkip:     {SkipKeySize, SkipValueSize},
+		MapBypass:   {BypassKeySize, BypassValueSize},
 	} {
 		m := spec.Maps[name]
 		if m == nil {
@@ -32,11 +33,22 @@ func TestLayoutMatchesObject(t *testing.T) {
 			t.Errorf("map %s: key %d value %d bytes, layout.go says %d and %d", name, m.KeySize, m.ValueSize, want[0], want[1])
 		}
 	}
+	if m := spec.Maps[MapExempt]; m.MaxEntries != ExemptMaxEntries {
+		t.Errorf("exempt holds %d entries, layout.go says %d", m.MaxEntries, ExemptMaxEntries)
+	}
+	// The object's bypass map is the one the writer pins.
+	b, want := spec.Maps[MapBypass], BypassMapSpec()
+	if b.Type != want.Type || b.KeySize != want.KeySize || b.ValueSize != want.ValueSize || b.MaxEntries != want.MaxEntries || b.Flags != want.Flags {
+		t.Errorf("bypass map in the object %v, the writer's %v", b, want)
+	}
+	if _, ok := spec.Maps["ai_dsts"]; ok {
+		t.Error("the object still declares ai_dsts")
+	}
 	kill, err := loadSockkill()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{MapAIDsts, MapExempt} {
+	for _, name := range []string{MapExempt, MapBypass, MapSkip, "cfg"} {
 		a, b := spec.Maps[name], kill.Maps[name]
 		if b == nil || a.Type != b.Type || a.KeySize != b.KeySize || a.ValueSize != b.ValueSize || a.MaxEntries != b.MaxEntries || a.Flags != b.Flags {
 			t.Errorf("map %s differs between the redirect and the kill objects: %v and %v", name, a, b)
@@ -64,11 +76,6 @@ func TestLayoutKnownBytes(t *testing.T) {
 		if _, err := decodeBinding(bad); err == nil {
 			t.Errorf("decode binding % x: no error", bad)
 		}
-	}
-
-	ai := encodeAIDstKey(7, netip.MustParseAddr("203.0.113.9"))
-	if want := cat(u32(7), mapped(203, 0, 113, 9)); !bytes.Equal(ai[:], want) {
-		t.Errorf("ai_dsts key % x, want % x", ai, want)
 	}
 
 	key := encodeConnKey(ConnKey{Addr: netip.MustParseAddr("10.1.2.3"), Port: 40000})

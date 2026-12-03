@@ -1,12 +1,14 @@
 // Copyright 2026 The Kubescape Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package httpgateway redirects a bound pod's TLS connections to AI addresses
-// into the node's sandbox gateway and records which pod owns each connection.
+// Package httpgateway redirects a bound pod's TCP connections to destinations
+// outside the cluster into the node's sandbox gateway and records which pod
+// owns each connection.
 //
 // The eBPF programs are loaded by this package with cilium/ebpf and attached
-// once at the cgroup root, except the gateway pod's own (proxy_linux.go). They are not Inspektor Gadget gadgets: the gadget
-// runtime attaches no cgroup socket-address, sockops or iterator programs.
+// once at the kubelet's pods cgroup, except the gateway pod's own
+// (proxy_linux.go). They are not Inspektor Gadget gadgets: the gadget runtime
+// attaches no cgroup socket-address, sockops or iterator programs.
 package httpgateway
 
 import (
@@ -22,34 +24,37 @@ import (
 //
 //	bindings key    cgroup:u64                                          8 bytes
 //	bindings value  binding:u32 posture:u8 gate:u8                      6 bytes, padded to 8
-//	ai_dsts key     binding:u32 addr[16]                               20 bytes
-//	ai_dsts value   expiry:u64 (kernel monotonic ns, 0: no expiry)      8 bytes
 //	conns key       addr[16] port:u16                                  18 bytes
 //	conns value     cgroup:u64 pid:u32 binding:u32 addr[16] port:u16   34 bytes, padded to 40
 //	exempt key      prefixlen:u32 addr[16]                             20 bytes
 //	exempt value    u8                                                  1 byte
+//	skip key        cgroup:u64                                          8 bytes
+//	skip value      u8                                                  1 byte
 //
-// A change here is a change for every reader.
+// The bypass map's layout is in bypass_map.go. A change here is a change for
+// every reader.
 const (
 	BindingKeySize   = 8
 	BindingValueSize = 8
-	AIDstKeySize     = 20
-	AIDstValueSize   = 8
 	ConnKeySize      = 18
 	ConnValueSize    = 40
 	ExemptKeySize    = 20
 	ExemptValueSize  = 1
+	SkipKeySize      = 8
+	SkipValueSize    = 1
+	// ExemptMaxEntries bounds the in-cluster addresses: every pod and node address plus the service ranges.
+	ExemptMaxEntries = 262144
 )
 
 // Names of the pinned maps under the pin directory.
 const (
 	MapBindings = "bindings"
-	MapAIDsts   = "ai_dsts"
 	MapConns    = "conns"
 	MapExempt   = "exempt"
+	MapSkip     = "skip"
 )
 
-// Posture is what happens to a bound pod's AI connections while the gateway
+// Posture is what happens to a bound pod's connections while the gateway
 // cannot serve them.
 type Posture uint8
 
@@ -62,7 +67,7 @@ const (
 type Gate uint8
 
 const (
-	// GateRedirecting: AI connections go to the gateway.
+	// GateRedirecting: connections leaving the cluster go to the gateway.
 	GateRedirecting Gate = 0
 	// GateFailingOpen: new connections keep their own route.
 	GateFailingOpen Gate = 1
@@ -114,14 +119,6 @@ func decodeBinding(b []byte) (Binding, error) {
 	return out, nil
 }
 
-func encodeAIDstKey(binding uint32, addr netip.Addr) [AIDstKeySize]byte {
-	var out [AIDstKeySize]byte
-	binary.NativeEndian.PutUint32(out[0:], binding)
-	a := addr.As16()
-	copy(out[4:], a[:])
-	return out
-}
-
 func encodeConnKey(k ConnKey) [ConnKeySize]byte {
 	var out [ConnKeySize]byte
 	a := k.Addr.As16()
@@ -161,13 +158,6 @@ func encodeExemptKey(p netip.Prefix) [ExemptKeySize]byte {
 	a := p.Masked().Addr().As16()
 	copy(out[4:], a[:])
 	return out
-}
-
-func decodeAIDstKey(b []byte) (AIDst, error) {
-	if len(b) != AIDstKeySize {
-		return AIDst{}, fmt.Errorf("ai_dsts key is %d bytes, want %d", len(b), AIDstKeySize)
-	}
-	return AIDst{Binding: binary.NativeEndian.Uint32(b), Addr: netip.AddrFrom16([16]byte(b[4:])).Unmap()}, nil
 }
 
 func decodeExemptKey(b []byte) (netip.Prefix, error) {

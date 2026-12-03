@@ -3,30 +3,30 @@
 
 // Gateway redirect for the http section of a sandbox policy.
 //
-// Attached once at the cgroup root, except the proxy_ programs at the end of
-// the file. A task is covered when its cgroup, or the
-// nearest bound cgroup above it, has an entry in `bindings`. For a covered
-// task:
+// Attached once at the kubelet's pods cgroup, except the proxy_ programs at
+// the end of the file. A task is covered when its cgroup, or the nearest bound
+// cgroup above it, has an entry in `bindings`. For a covered task:
 //
-//   cgroup/connect4, connect6  a TCP connection to port 443 whose destination
-//       is in the binding's `ai_dsts` set is rewritten to the node's gateway
-//       listener. The original destination is kept under the socket cookie.
-//       A connection straight to the gateway listener is recorded too, with
-//       no rewrite. UDP to port 443 and real IPv6 to port 443 are refused
-//       (EPERM) for destinations in the same set, so clients fall back to
-//       TCP over IPv4.
+//   cgroup/connect4, connect6  every TCP connection is rewritten to the
+//       node's gateway listener, and the original destination is kept under
+//       the socket cookie. A connection straight to the gateway listener is
+//       recorded too, with no rewrite. UDP to port 443 is refused (EPERM) so
+//       QUIC falls back to TCP. Real IPv6 goes to the IPv6 listener, or is
+//       refused when there is none.
 //   cgroup/sendmsg4, sendmsg6  the same refusal for unconnected UDP.
 //   sockops                    when the connection is established the record
 //       moves to `conns`, keyed by the socket's local address and port; it is
 //       deleted when the socket closes.
 //
-// Nothing else is touched: another port, a destination outside the set, an
-// exempt destination, an unbound task, or a binding whose gate is failing
-// open all keep their own route.
+// Checked in this order, each one leaving the call alone: loopback and IPv6
+// link-local destinations, a task whose own cgroup is in `skip`, an unbound
+// task, a binding whose gate is failing open, an `exempt` destination, and a
+// live `bypass` entry of the binding.
 //
-// The layout of `bindings`, `ai_dsts`, `conns` and `exempt` is a contract with
-// the readers of the pinned maps (layout.go). Integers are in host byte order;
-// addresses are 16 bytes in network order, IPv4 in its IPv6-mapped form.
+// The layout of `bindings`, `conns`, `exempt` and `bypass` is a contract with
+// the readers of the pinned maps (layout.go, bypass_map.go). Integers are in
+// host byte order; addresses are 16 bytes in network order, IPv4 in its
+// IPv6-mapped form.
 
 #include <linux/bpf.h>
 #include <linux/types.h>
@@ -40,7 +40,7 @@ char LICENSE[] SEC("license") = "GPL";
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
 
-#define PORT_HTTPS bpf_htons(443)
+#define PORT_QUIC bpf_htons(443)
 #define V4_MAPPED bpf_htonl(0xffff)
 
 // Cgroup levels checked for a bound cgroup above the task's own.
@@ -50,16 +50,14 @@ char LICENSE[] SEC("license") = "GPL";
 #define GATE_FAILING_OPEN 1
 #define GATE_RECOVERING 2
 
+// Prefix length of a full bypass key: binding, port and address.
+#define BYPASS_FULL_PREFIX (48 + 128)
+
 struct binding {
 	__u32 id;
 	__u8 posture; // 0 allow, 1 deny
 	__u8 gate;
 	__u8 pad[2];
-};
-
-struct ai_key {
-	__u32 binding;
-	__u32 addr[4];
 };
 
 struct conn_key {
@@ -81,10 +79,25 @@ struct exempt_key {
 	__u32 addr[4];
 };
 
+struct bypass_key {
+	__u32 prefixlen;
+	__u32 binding;
+	__u16 port; // host order, 0: every port
+	__u8 addr[16];
+	__u8 pad[2];
+};
+
+struct bypass_value {
+	__u64 expiry; // bpf_ktime_get_ns clock; 0: no expiry
+	__u8 source;
+	__u8 pad[7];
+};
+
 struct config {
 	__u32 gateway_ip4; // network order; 0: no gateway, nothing is redirected
 	__u16 gateway_port; // network order
 	__u16 pad;
+	__u32 gateway_ip6[4]; // network order; all 0: real IPv6 is refused
 };
 
 struct {
@@ -95,26 +108,37 @@ struct {
 } bindings SEC(".maps");
 
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 65536);
-	__type(key, struct ai_key);
-	__type(value, __u64); // expiry, bpf_ktime_get_ns clock; 0: no expiry
-} ai_dsts SEC(".maps");
-
-struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 65536);
 	__type(key, struct conn_key);
 	__type(value, struct conn);
 } conns SEC(".maps");
 
+// In-cluster destinations: pod and node addresses, service ranges.
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-	__uint(max_entries, 1024);
+	__uint(max_entries, 262144);
 	__type(key, struct exempt_key);
 	__type(value, __u8);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 } exempt SEC(".maps");
+
+// Per-binding destinations from the bypass annotation (bypass_map.go).
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 65536);
+	__type(key, struct bypass_key);
+	__type(value, struct bypass_value);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+} bypass SEC(".maps");
+
+// Container cgroups whose own connections are never touched (mesh proxies).
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, __u8);
+} skip SEC(".maps");
 
 // Connections between connect and establish, by socket cookie.
 struct {
@@ -136,10 +160,14 @@ enum {
 	STAT_RECORDED_DIRECT,
 	STAT_ESTABLISHED,
 	STAT_CLOSED,
-	STAT_QUIC_REFUSED,
+	STAT_QUIC_REFUSED, // sendmsg
 	STAT_IPV6_REFUSED,
 	STAT_EXEMPTED,
 	STAT_GATE_OPEN,
+	STAT_BYPASSED,
+	STAT_SKIPPED,
+	STAT_UDP_CONNECT_REFUSED, // connect; also address sorting in getaddrinfo
+	STAT_REDIRECTED6,
 	STAT_MAX,
 };
 
@@ -157,16 +185,16 @@ static __always_inline void bump(__u32 i)
 		*v += 1;
 }
 
-// covering returns the binding of the task's own cgroup, or else of the
+// covering returns the binding of the task's own cgroup (own), or else of the
 // nearest bound cgroup above it, and the id of that cgroup.
-static __always_inline struct binding *covering(__u64 *cgroup)
+static __always_inline struct binding *covering(__u64 own, __u64 *cgroup)
 {
-	__u64 id = bpf_get_current_cgroup_id();
-	struct binding *found = bpf_map_lookup_elem(&bindings, &id);
+	struct binding *found = bpf_map_lookup_elem(&bindings, &own);
 	struct binding *b;
+	__u64 id;
 
 	if (found) {
-		*cgroup = id;
+		*cgroup = own;
 		return found;
 	}
 	for (int level = 1; level < MAX_CGROUP_LEVELS; level++) {
@@ -182,28 +210,64 @@ static __always_inline struct binding *covering(__u64 *cgroup)
 	return found;
 }
 
-// in_ai_set reports whether addr is a live entry of the binding's set and is
-// not exempt.
-static __always_inline int in_ai_set(struct binding *b, const __u32 addr[4])
+static __always_inline int is_mapped(const __u32 addr[4])
+{
+	return addr[0] == 0 && addr[1] == 0 && addr[2] == V4_MAPPED;
+}
+
+// is_local reports loopback (127.0.0.0/8, ::1) and IPv6 link-local (fe80::/10).
+static __always_inline int is_local(const __u32 addr[4])
+{
+	if (is_mapped(addr))
+		return (bpf_ntohl(addr[3]) >> 24) == 127;
+	if (addr[0] == 0 && addr[1] == 0 && addr[2] == 0 && addr[3] == bpf_htonl(1))
+		return 1;
+	return (bpf_ntohl(addr[0]) & 0xffc00000) == 0xfe800000;
+}
+
+static __always_inline int has_gateway6(const struct config *c)
+{
+	return c->gateway_ip6[0] | c->gateway_ip6[1] | c->gateway_ip6[2] | c->gateway_ip6[3];
+}
+
+// is_gateway reports a destination that is the gateway listener itself.
+static __always_inline int is_gateway(const struct config *c, const __u32 addr[4], __u16 port_net)
+{
+	if (!c || port_net != c->gateway_port)
+		return 0;
+	if (is_mapped(addr))
+		return c->gateway_ip4 && addr[3] == c->gateway_ip4;
+	return has_gateway6(c) && addr[0] == c->gateway_ip6[0] && addr[1] == c->gateway_ip6[1] &&
+	       addr[2] == c->gateway_ip6[2] && addr[3] == c->gateway_ip6[3];
+}
+
+static __always_inline int is_exempt(const __u32 addr[4])
 {
 	struct exempt_key ek = { .prefixlen = 128 };
-	struct ai_key ak = { .binding = b->id };
-	__u64 *expiry;
 
 	__builtin_memcpy(ek.addr, addr, sizeof(ek.addr));
-	if (bpf_map_lookup_elem(&exempt, &ek)) {
-		bump(STAT_EXEMPTED);
-		return 0;
-	}
-	__builtin_memcpy(ak.addr, addr, sizeof(ak.addr));
-	expiry = bpf_map_lookup_elem(&ai_dsts, &ak);
-	if (!expiry)
-		return 0;
-	return *expiry == 0 || *expiry > bpf_ktime_get_ns();
+	return bpf_map_lookup_elem(&exempt, &ek) != 0;
+}
+
+// is_bypassed looks up {binding, port, addr}, then {binding, 0, addr}; an
+// entry counts while its expiry is 0 or in the future.
+static __always_inline int is_bypassed(__u32 binding, const __u32 addr[4], __u16 port_net)
+{
+	struct bypass_key k = { .prefixlen = BYPASS_FULL_PREFIX, .binding = binding };
+	struct bypass_value *v;
+
+	k.port = bpf_ntohs(port_net);
+	__builtin_memcpy(k.addr, addr, sizeof(k.addr));
+	v = bpf_map_lookup_elem(&bypass, &k);
+	if (v && (v->expiry == 0 || v->expiry > bpf_ktime_get_ns()))
+		return 1;
+	k.port = 0;
+	v = bpf_map_lookup_elem(&bypass, &k);
+	return v && (v->expiry == 0 || v->expiry > bpf_ktime_get_ns());
 }
 
 static __always_inline void remember(void *ctx, struct binding *b, __u64 cgroup,
-				     const __u32 addr[4], __u16 port_net)
+				     const __u32 addr[4], __u16 port_net, __u64 flags)
 {
 	struct conn c = {};
 	__u64 cookie = bpf_get_socket_cookie(ctx);
@@ -213,42 +277,47 @@ static __always_inline void remember(void *ctx, struct binding *b, __u64 cgroup,
 	c.binding = b->id;
 	__builtin_memcpy(c.addr, addr, sizeof(c.addr));
 	c.port = bpf_ntohs(port_net);
-	bpf_map_update_elem(&pending, &cookie, &c, BPF_ANY);
+	bpf_map_update_elem(&pending, &cookie, &c, flags);
 }
 
 enum verdict {
 	PASS, // leave the call alone
 	REFUSE, // EPERM
-	REDIRECT, // rewrite the destination to the gateway
+	REDIRECT, // rewrite the destination to the gateway (IPv4 or IPv4-mapped)
+	REDIRECT6, // rewrite a real IPv6 destination to the IPv6 gateway
 };
 
 // judge decides one connect or sendmsg to addr (IPv4 in its mapped form).
-static __always_inline enum verdict judge(struct bpf_sock_addr *ctx,
-					  const __u32 addr[4], struct config **cfgp)
+static __always_inline enum verdict judge(struct bpf_sock_addr *ctx, const __u32 addr[4],
+					  int sendmsg, struct config **cfgp)
 {
 	__u32 zero = 0;
 	struct config *c = bpf_map_lookup_elem(&cfg, &zero);
 	__u16 port = ctx->user_port;
 	__u32 proto = ctx->protocol;
-	int mapped = addr[0] == 0 && addr[1] == 0 && addr[2] == V4_MAPPED;
-	int to_gateway = c && c->gateway_ip4 && mapped &&
-			 addr[3] == c->gateway_ip4 && port == c->gateway_port;
+	__u64 own, cgroup = 0;
 	struct binding *b;
-	__u64 cgroup = 0;
+	int mapped = is_mapped(addr);
 
 	*cfgp = c;
-	if (port != PORT_HTTPS && !to_gateway)
-		return PASS;
 	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP)
 		return PASS;
-	b = covering(&cgroup);
+	if (is_local(addr))
+		return PASS;
+	own = bpf_get_current_cgroup_id();
+	if (bpf_map_lookup_elem(&skip, &own)) {
+		bump(STAT_SKIPPED);
+		return PASS;
+	}
+	b = covering(own, &cgroup);
 	if (!b)
 		return PASS;
-	if (to_gateway) {
+	if (is_gateway(c, addr, port)) {
 		// Recorded, so every connection a bound pod makes to the gateway
-		// has an identity the kernel observed.
+		// has an identity the kernel observed. NOEXIST: a redirect made by
+		// a program below this cgroup is kept.
 		if (proto == IPPROTO_TCP) {
-			remember(ctx, b, cgroup, addr, port);
+			remember(ctx, b, cgroup, addr, port, BPF_NOEXIST);
 			bump(STAT_RECORDED_DIRECT);
 		}
 		return PASS;
@@ -257,19 +326,32 @@ static __always_inline enum verdict judge(struct bpf_sock_addr *ctx,
 		bump(STAT_GATE_OPEN);
 		return PASS;
 	}
-	if (!in_ai_set(b, addr))
+	if (is_exempt(addr)) {
+		bump(STAT_EXEMPTED);
 		return PASS;
+	}
+	if (is_bypassed(b->id, addr, port)) {
+		bump(STAT_BYPASSED);
+		return PASS;
+	}
 	if (proto == IPPROTO_UDP) {
-		bump(STAT_QUIC_REFUSED);
+		if (port != PORT_QUIC)
+			return PASS;
+		bump(sendmsg ? STAT_QUIC_REFUSED : STAT_UDP_CONNECT_REFUSED);
 		return REFUSE;
 	}
-	if (!mapped) {
-		bump(STAT_IPV6_REFUSED);
-		return REFUSE;
-	}
-	if (!c || !c->gateway_ip4)
+	if (sendmsg || !c || !c->gateway_ip4)
 		return PASS;
-	remember(ctx, b, cgroup, addr, port);
+	if (!mapped) {
+		if (!has_gateway6(c)) {
+			bump(STAT_IPV6_REFUSED);
+			return REFUSE;
+		}
+		remember(ctx, b, cgroup, addr, port, BPF_ANY);
+		bump(STAT_REDIRECTED6);
+		return REDIRECT6;
+	}
+	remember(ctx, b, cgroup, addr, port, BPF_ANY);
 	bump(STAT_REDIRECTED);
 	return REDIRECT;
 }
@@ -280,7 +362,7 @@ int gw_connect4(struct bpf_sock_addr *ctx)
 	__u32 addr[4] = { 0, 0, V4_MAPPED, ctx->user_ip4 };
 	struct config *c;
 
-	switch (judge(ctx, addr, &c)) {
+	switch (judge(ctx, addr, 0, &c)) {
 	case REFUSE:
 		return 0;
 	case REDIRECT:
@@ -298,12 +380,19 @@ int gw_connect6(struct bpf_sock_addr *ctx)
 			  ctx->user_ip6[3] };
 	struct config *c;
 
-	switch (judge(ctx, addr, &c)) {
+	switch (judge(ctx, addr, 0, &c)) {
 	case REFUSE:
 		return 0;
 	case REDIRECT:
-		// judge redirects only an IPv4-mapped destination.
+		// An IPv4-mapped destination keeps its mapped prefix.
 		ctx->user_ip6[3] = c->gateway_ip4;
+		ctx->user_port = c->gateway_port;
+		return 1;
+	case REDIRECT6:
+		ctx->user_ip6[0] = c->gateway_ip6[0];
+		ctx->user_ip6[1] = c->gateway_ip6[1];
+		ctx->user_ip6[2] = c->gateway_ip6[2];
+		ctx->user_ip6[3] = c->gateway_ip6[3];
 		ctx->user_port = c->gateway_port;
 	default:
 		return 1;
@@ -316,7 +405,7 @@ int gw_sendmsg4(struct bpf_sock_addr *ctx)
 	__u32 addr[4] = { 0, 0, V4_MAPPED, ctx->user_ip4 };
 	struct config *c;
 
-	return judge(ctx, addr, &c) != REFUSE;
+	return judge(ctx, addr, 1, &c) != REFUSE;
 }
 
 SEC("cgroup/sendmsg6")
@@ -326,7 +415,7 @@ int gw_sendmsg6(struct bpf_sock_addr *ctx)
 			  ctx->user_ip6[3] };
 	struct config *c;
 
-	return judge(ctx, addr, &c) != REFUSE;
+	return judge(ctx, addr, 1, &c) != REFUSE;
 }
 
 SEC("sockops")
@@ -348,16 +437,21 @@ int gw_sockops(struct bpf_sock_ops *skops)
 	struct conn *c;
 	__u64 cookie;
 
-	asm volatile("" : "+r"(local4), "+r"(w3));
+	asm volatile("" : "+r"(local4), "+r"(w0), "+r"(w1), "+r"(w2), "+r"(w3));
 	if (op != BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB &&
 	    !(op == BPF_SOCK_OPS_STATE_CB && state == BPF_TCP_CLOSE))
 		return 1;
-	if (family == AF_INET)
+	if (family == AF_INET) {
 		addr[3] = local4;
-	else if (family == AF_INET6 && w0 == 0 && w1 == 0 && w2 == V4_MAPPED)
+	} else if (family == AF_INET6) {
+		// IPv4-mapped on a dual-stack socket, or real IPv6.
+		addr[0] = w0;
+		addr[1] = w1;
+		addr[2] = w2;
 		addr[3] = w3;
-	else
+	} else {
 		return 1;
+	}
 	__builtin_memcpy(k.addr, addr, sizeof(k.addr));
 	k.port = port;
 
@@ -449,11 +543,19 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 		__u32 sin_addr;
 		__u8 zero[8];
 	} *sa;
+	struct sockaddr_in6 {
+		__u16 sin6_family;
+		__u16 sin6_port;
+		__u32 sin6_flowinfo;
+		__u32 sin6_addr[4];
+		__u32 sin6_scope_id;
+	} *sa6;
 	struct conn_key k = {};
 	struct config *c;
 	struct conn *v;
 	__u32 zero = 0;
-	__u32 peer, dst[4];
+	__u32 peer[4] = { 0, 0, V4_MAPPED, 0 }, dst[4];
+	__u32 family, d4, q0, q1, q2, q3;
 	__u16 peer_port, local_port;
 
 	if (optname != SO_ORIGINAL_DST || (level != SOL_IP && level != SOL_IPV6)) {
@@ -468,38 +570,67 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 	c = bpf_map_lookup_elem(&cfg, &zero);
 	if (!c || !c->gateway_ip4)
 		return orig_dst_refused(ctx);
-	if (level != SOL_IP || sk->family != AF_INET)
-		return orig_dst_refused(ctx);
+	// Every field is loaded before any branch, as in sockops.
+	family = sk->family;
 	local_port = sk->src_port; // host order
+	peer_port = sk->dst_port; // network order
+	d4 = sk->dst_ip4;
+	q0 = sk->dst_ip6[0];
+	q1 = sk->dst_ip6[1];
+	q2 = sk->dst_ip6[2];
+	q3 = sk->dst_ip6[3];
+	asm volatile("" : "+r"(d4), "+r"(q0), "+r"(q1), "+r"(q2), "+r"(q3));
 	if (local_port != bpf_ntohs(c->gateway_port))
 		return orig_dst_refused(ctx);
-
-	peer = sk->dst_ip4;
-	peer_port = sk->dst_port; // network order
-	k.addr[10] = 0xff;
-	k.addr[11] = 0xff;
-	__builtin_memcpy(&k.addr[12], &peer, 4);
+	if (family == AF_INET) {
+		peer[3] = d4;
+	} else if (family == AF_INET6) {
+		// A dual-stack listener sees an IPv4 peer in its mapped form.
+		peer[0] = q0;
+		peer[1] = q1;
+		peer[2] = q2;
+		peer[3] = q3;
+	} else {
+		return orig_dst_refused(ctx);
+	}
+	__builtin_memcpy(k.addr, peer, sizeof(k.addr));
 	k.port = bpf_ntohs(peer_port);
 	v = bpf_map_lookup_elem(&conns, &k);
 	if (!v)
 		return orig_dst_refused(ctx);
 	__builtin_memcpy(dst, v->addr, sizeof(dst));
-	// The listener is IPv4: only an IPv4-mapped destination can be restored.
-	if (dst[0] || dst[1] || dst[2] != V4_MAPPED)
-		return orig_dst_refused(ctx);
 	// A connection made straight to the gateway would loop back into it.
-	if (dst[3] == c->gateway_ip4 && bpf_htons(v->port) == c->gateway_port)
+	if (is_gateway(c, dst, bpf_htons(v->port)))
 		return orig_dst_refused(ctx);
 
-	sa = ctx->optval;
-	if ((void *)(sa + 1) > ctx->optval_end)
-		return orig_dst_refused(ctx);
-	sa->sin_family = AF_INET;
-	sa->sin_port = bpf_htons(v->port);
-	sa->sin_addr = dst[3];
-	__builtin_memset(sa->zero, 0, sizeof(sa->zero));
-	// Separate 4-byte stores: the verifier refuses one merged 8-byte store.
-	*(volatile __s32 *)&ctx->optlen = sizeof(*sa);
+	if (level == SOL_IP) {
+		// Only an IPv4-mapped destination has an IPv4 answer.
+		if (!is_mapped(dst))
+			return orig_dst_refused(ctx);
+		sa = ctx->optval;
+		if ((void *)(sa + 1) > ctx->optval_end)
+			return orig_dst_refused(ctx);
+		sa->sin_family = AF_INET;
+		sa->sin_port = bpf_htons(v->port);
+		sa->sin_addr = dst[3];
+		__builtin_memset(sa->zero, 0, sizeof(sa->zero));
+		// Separate 4-byte stores: the verifier refuses one merged 8-byte store.
+		*(volatile __s32 *)&ctx->optlen = sizeof(*sa);
+	} else {
+		// IP6T_SO_ORIGINAL_DST is also 80; an IPv4 destination stays mapped.
+		sa6 = ctx->optval;
+		if ((void *)(sa6 + 1) > ctx->optval_end)
+			return orig_dst_refused(ctx);
+		sa6->sin6_family = AF_INET6;
+		sa6->sin6_port = bpf_htons(v->port);
+		sa6->sin6_flowinfo = 0;
+		sa6->sin6_addr[0] = dst[0];
+		sa6->sin6_addr[1] = dst[1];
+		sa6->sin6_addr[2] = dst[2];
+		sa6->sin6_addr[3] = dst[3];
+		sa6->sin6_scope_id = 0;
+		*(volatile __s32 *)&ctx->optlen = sizeof(*sa6);
+	}
 	*(volatile __s32 *)&ctx->retval = 0;
 	pbump(PSTAT_ORIGDST_ANSWERED);
 	return 1;

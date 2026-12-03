@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/pprof"
-	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -808,7 +807,7 @@ func newPprofServer(addr string) *http.Server {
 func sandboxGatewayOptions(g config.SandboxPolicyGatewayConfig, answers *sandboxdns.Hook) sandboxintegration.GatewayOptions {
 	out := sandboxintegration.GatewayOptions{
 		Enabled: g.Enabled, ListenPort: g.ListenPort, HealthPort: g.HealthPort, LookupSocket: g.LookupSocket, TrustNamespace: g.TrustNamespace,
-		ExemptCIDRs: g.ExemptCIDRs, DNSAnswers: answers,
+		ExemptCIDRs: g.ExemptCIDRs, IPv6: g.IPv6, DNSAnswers: answers,
 		Gate: httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
 	}
 	out.ProxyNamespace = g.ProxyNamespace
@@ -819,11 +818,6 @@ func sandboxGatewayOptions(g config.SandboxPolicyGatewayConfig, answers *sandbox
 	for _, d := range g.ProxyAllowedDestinations {
 		if a, err := httpgateway.ParseProxyAllow(d); err == nil { // validated at load
 			out.ProxyAllow = append(out.ProxyAllow, a)
-		}
-	}
-	for _, a := range g.StaticAIAddresses {
-		if addr, err := netip.ParseAddr(a); err == nil { // validated at load
-			out.StaticAI = append(out.StaticAI, addr.Unmap())
 		}
 	}
 	return out
