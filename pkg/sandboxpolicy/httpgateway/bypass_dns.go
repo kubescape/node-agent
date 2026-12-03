@@ -172,12 +172,8 @@ func (f *BypassDNS) SetPods(pods []BypassDNSPod) {
 		}
 	}
 	f.qmu.Unlock()
+	// Quarantines are kept until Sweep expires them, so a pod that drops out for one pass is not cleared early.
 	f.tmu.Lock()
-	for ns := range f.tainted {
-		if _, ok := byNS[ns]; !ok {
-			delete(f.tainted, ns)
-		}
-	}
 	for id := range f.forged {
 		if !keep[uint64(id)] {
 			delete(f.forged, id)

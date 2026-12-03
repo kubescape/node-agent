@@ -348,7 +348,8 @@ func (g *gatewayInputs) DNS(ctx context.Context) gatewayDNS {
 	if err != nil {
 		g.report(fmt.Errorf("sandbox gateway bypass names: cluster DNS: %w", err))
 	}
-	if len(next.Cluster) == 0 {
+	if len(next.Cluster) == 0 || (err != nil && len(g.dns.Cluster) > 0) {
+		// A partial read (endpoints missing) must not replace the last full list.
 		next.Cluster = g.dns.Cluster
 	}
 	if len(next.Node) == 0 {

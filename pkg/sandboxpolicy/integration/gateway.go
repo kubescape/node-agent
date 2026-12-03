@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -259,8 +260,8 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		},
 		KubernetesAPI: s.gatewayInputs().KubernetesAPI,
 		DNSAnswers:    o.DNSAnswers,
-		Report:   func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
-		OnStatus: s.queueRefresh,
+		Report:        func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
+		OnStatus:      s.queueRefresh,
 	})
 	if err != nil {
 		return err
@@ -316,7 +317,12 @@ func (s *Service) gatewayPods(ctx context.Context) ([]httpgateway.Pod, error) {
 		}
 		return id
 	}
-	return gatewayPods(pods, labels, policies, containers, podCgroup, host.HostProcFs, s.gatewayInputs().DNS(ctx)), nil
+	// The nameservers matter only to bypass names: no annotation, no reads.
+	var dns gatewayDNS
+	if slices.ContainsFunc(pods, func(p *corev1.Pod) bool { return p.Annotations[httpgateway.BypassAnnotation] != "" }) {
+		dns = s.gatewayInputs().DNS(ctx)
+	}
+	return gatewayPods(pods, labels, policies, containers, podCgroup, host.HostProcFs, dns), nil
 }
 
 // gatewayInputs returns the reader of the nameservers and the API server's addresses, made on first use.

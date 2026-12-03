@@ -90,7 +90,9 @@ func (e *dnsEnv) response(netns uint64, name string, server netip.Addr, port, id
 	e.feed.Answer(a)
 }
 
-func (e *dnsEnv) bypassed(binding uint32, dst string) bool { return e.maps.bypassed(binding, dst, *e.mono) }
+func (e *dnsEnv) bypassed(binding uint32, dst string) bool {
+	return e.maps.bypassed(binding, dst, *e.mono)
+}
 
 func TestBypassDNSFeedsThePodThatAsked(t *testing.T) {
 	t.Parallel()

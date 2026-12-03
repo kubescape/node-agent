@@ -167,6 +167,9 @@ func newDnsOperator(gatewayFields bool) operators.DataOperator {
 					qtypeRawF.PutUint16(data, uint16(question.Type))
 					qtypeF.PutString(data, Type(question.Type).String())
 					nameF.PutString(data, question.Name.String())
+				} else {
+					// Packet buffers are pooled: never leave the previous packet's name.
+					nameF.PutString(data, "")
 				}
 
 				numAnswersF.PutInt32(data, int32(len(msg.Answers)))
