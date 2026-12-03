@@ -91,7 +91,8 @@ type gatePod struct {
 	// sequence (see merge), so S5 must reclassify such pods.
 	plan sandboxpolicy.Plan
 	seq  sandboxpolicy.Seq
-	// unmarked: an UnmarkPod at unmarkSeq completed and no mark followed.
+	// unmarked: an UnmarkPod at unmarkSeq completed and no mark, and no
+	// refresh bind at a sequence not older (merge), followed.
 	unmarked  bool
 	unmarkSeq sandboxpolicy.Seq
 	// fresh: no classification was recorded yet (a new entry, or one that
@@ -165,8 +166,23 @@ type podGate struct {
 	// releases counts the releases; a refresh compares it before and
 	// after its BindPodsAt.
 	releases uint64
-	closed   bool
-	running  sync.WaitGroup
+	// releasedOrder are the released entries that track no cgroup (prune
+	// never drops them), oldest first; bounded by maxTombstones.
+	releasedOrder []releasedEntry
+	closed        bool
+	running       sync.WaitGroup
+	// writeMu orders the refresh's write against the workers' (Copilot
+	// #1165 4790513541): a refresh holds it from its pod cgroup lookup to
+	// its afterBind (Service.bindPodPlans), a worker job holds it shared.
+	// So a refresh's snapshot of a pod is written before any lifecycle
+	// write decided after it (a release, a new sandbox's mark), never over
+	// one. Taken before podMu, never under it.
+	writeMu sync.RWMutex
+}
+
+type releasedEntry struct {
+	uid types.UID
+	e   *gatePod
 }
 
 func newPodGate(ctx context.Context, backend gateBackend, gone func(uint64) bool) *podGate {
@@ -290,7 +306,9 @@ func (g *podGate) drain(uid types.UID, w *podWorker) {
 		w.queue = w.queue[1:]
 		w.current = job
 		g.podMu.Unlock()
+		g.writeMu.RLock()
 		job.res = job.run(g.ctx)
+		g.writeMu.RUnlock()
 		close(job.done)
 	}
 }
@@ -528,7 +546,11 @@ func (g *podGate) Unmark(ctx context.Context, sb gateSandbox, seq sandboxpolicy.
 				if seq.Compare(p.seq) == sandboxpolicy.SeqNewer {
 					p.plan, p.seq = sandboxpolicy.Plan{}, seq
 				}
-				if !p.unmarked || seq.Compare(p.unmarkSeq) == sandboxpolicy.SeqNewer {
+				// Recorded as done only while no mark is newer: a mark
+				// queued after this unmark (JoinAndMark records its plan
+				// first) must not be read as unmarked (Copilot #1165
+				// 4790513478).
+				if len(p.plan.Policies) == 0 && (!p.unmarked || seq.Compare(p.unmarkSeq) == sandboxpolicy.SeqNewer) {
 					p.unmarked, p.unmarkSeq = true, seq
 				}
 			case sandboxpolicy.OnlyStale(err) && p.unmarked:
@@ -605,6 +627,9 @@ func (g *podGate) ReleaseSandbox(ctx context.Context, sb gateSandbox, deadline t
 	p.sandbox.CgroupID = cmp.Or(cgroupID, p.sandbox.CgroupID)
 	job := g.enqueueReleaseLocked(sb.UID, p.sandbox.CgroupID, false)
 	p.release = job
+	if p.sandbox.CgroupID == 0 {
+		g.retireReleasedLocked(releasedEntry{uid: sb.UID, e: p})
+	}
 	g.podMu.Unlock()
 	res, err := await(ctx, job, deadline)
 	if err != nil {
@@ -638,6 +663,29 @@ func (g *podGate) enqueueReleaseLocked(uid types.UID, cgroupID uint64, again boo
 	return job
 }
 
+// retireReleasedLocked records a released entry that tracks no cgroup, and
+// drops the oldest such entries beyond maxTombstones whose release is done
+// (Copilot #1165 4790513803): prune can never prove them gone. A dropped
+// entry is maxTombstones releases old; only an entry still released and
+// still the pod's is dropped. Runs under podMu.
+func (g *podGate) retireReleasedLocked(r releasedEntry) {
+	g.releasedOrder = append(g.releasedOrder, r)
+	for len(g.releasedOrder) > maxTombstones {
+		old := g.releasedOrder[0]
+		if old.e.release != nil {
+			select {
+			case <-old.e.release.done:
+			default:
+				return // its release is still queued or running: kept
+			}
+		}
+		g.releasedOrder = g.releasedOrder[1:]
+		if g.pods[old.uid] == old.e && old.e.released {
+			delete(g.pods, old.uid)
+		}
+	}
+}
+
 // tombstoneLocked records a removed sandbox ID. Runs under podMu.
 func (g *podGate) tombstoneLocked(sandboxID string, uid types.UID, cgroupID uint64) {
 	if _, ok := g.tombstones[sandboxID]; ok {
@@ -669,8 +717,15 @@ func (g *podGate) merge(pods []sandboxpolicy.PodBinding, seq sandboxpolicy.Seq, 
 	out := make([]sandboxpolicy.PodBinding, 0, len(pods)+len(g.pods))
 	listed := make(map[types.UID]bool, len(pods))
 	for _, p := range pods {
-		if e := g.pods[p.PodUID]; e != nil && e.released {
+		e := g.pods[p.PodUID]
+		if e != nil && e.released {
 			continue
+		}
+		// A refresh that binds the pod at a sequence not older than its
+		// completed unmark may bind it again: a retry of that unmark is no
+		// longer done (Copilot #1165 4790513478).
+		if e != nil && e.unmarked && len(p.Plan.Policies) > 0 && seq.Compare(e.unmarkSeq) != sandboxpolicy.SeqOlder {
+			e.unmarked = false
 		}
 		listed[p.PodUID] = true
 		out = append(out, p)
@@ -744,7 +799,9 @@ func (g *podGate) prune() {
 	defer g.podMu.Unlock()
 	for uid, e := range g.pods {
 		ids := e.cgroups()
-		all := len(ids) > 0
+		// A joined sandbox whose cgroup is not resolved may be live: it
+		// keeps the entry (Copilot #1165 4790513599).
+		all := len(ids) > 0 && !slices.Contains(slices.Collect(maps.Values(e.sandboxes)), 0)
 		for _, id := range ids {
 			all = all && cgroups[id]
 		}
@@ -765,8 +822,9 @@ func (g *podGate) prune() {
 
 // cgroups are the pod cgroups the entry tracks.
 // ID 0 (a sandbox whose cgroup was not resolved) is left out: it can never
-// be proven gone. An entry that tracks no cgroup at all is never pruned
-// (bounded by the pods of the node's lifetime; see S3-S5-NOTES.md).
+// be proven gone, and while such a sandbox is joined prune keeps the entry.
+// An entry that tracks no cgroup at all is never pruned; once released, it
+// is retired by retireReleasedLocked.
 func (e *gatePod) cgroups() []uint64 {
 	var out []uint64
 	for _, id := range append([]uint64{e.sandbox.CgroupID}, slices.Collect(maps.Values(e.sandboxes))...) {

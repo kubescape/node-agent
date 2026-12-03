@@ -849,17 +849,25 @@ func TestServiceStartGateStaleBindIsNotNothingChanged(t *testing.T) {
 	reports := 0
 	s.options.OnError = func(error) { reports++ }
 	// The pod's last sandbox is removed while BindPodsAt runs, and the call
-	// reports a stale write.
+	// reports a stale write. The release is decided during the call; its
+	// write waits for the refresh (podGate.writeMu).
+	released := make(chan error, 1)
 	b.onBindAt = func() {
 		b.onBindAt = nil
-		if err := g.ReleaseSandbox(t.Context(), testSandbox("sb1"), soon()); err != nil {
-			t.Error(err)
+		go func() { released <- g.ReleaseSandbox(t.Context(), testSandbox("sb1"), soon()) }()
+		for decided := false; !decided; time.Sleep(time.Millisecond) {
+			g.podMu.Lock()
+			decided = g.pods["pod-uid"].released
+			g.podMu.Unlock()
 		}
 		b.mu.Lock()
 		b.bindErr = fmt.Errorf("privilege pod ns/pod: %w", sandboxpolicy.ErrStaleSequence)
 		b.mu.Unlock()
 	}
 	s.bindPods(t.Context())
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
 	g.wait()
 	if got := b.count("ReleasePod"); got != 2 {
 		t.Fatalf("a release during a stale BindPodsAt must be repeated after it: %d (%v)", got, b.callNames())

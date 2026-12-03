@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -68,7 +69,8 @@ func TestCgroupGoneChecker(t *testing.T) {
 			t.Errorf("second check: gone(%d) = %v, want %v", id, got, want)
 		}
 	}
-	if len(opened) != 9 || slices.Contains(opened, 0) {
+	// 9 checks, plus the re-probe before 7's verdict (review b M2).
+	if len(opened) != 10 || slices.Contains(opened, 0) {
 		t.Fatalf("cgroup ID 0 must not be looked up: %v", opened)
 	}
 	if len(closed) != 2 || closed[0] != 48 || closed[1] != 48 {
@@ -240,6 +242,15 @@ func TestCgroupHandleMatchesTheKernel(t *testing.T) {
 	if rel == "" {
 		t.Fatalf("no cgroup v2 entry in /proc/self/cgroup: %q", data)
 	}
+	// In a private cgroup namespace the path is relative to the
+	// namespace's root ("/", or "/.." above it), not to the mount (Copilot
+	// #1165 4790513752): the mount's own root, a live cgroup, is probed.
+	if local := strings.TrimPrefix(rel, "/"); local == "" || !filepath.IsLocal(local) {
+		rel = "."
+	} else if _, err := os.Stat(filepath.Join(root, local)); err != nil {
+		t.Logf("%s is not under %s (%v): probing the mount's root", rel, root, err)
+		rel = "."
+	}
 	dir := filepath.Join(root, rel)
 	id, err := cgroupID(root, rel)
 	if err != nil {
@@ -370,5 +381,156 @@ func TestCgroupGoneLiveVeto(t *testing.T) {
 	c.mu.Unlock()
 	if kept8 {
 		t.Fatal("the path of a cgroup proven gone was kept")
+	}
+}
+
+// Copilot #1165 4790513329: a live cgroup's noted path keeps its veto after
+// staleForget even when nothing notes it again (an NRI-only pod the refresh
+// leaves out); a path that no longer names its ID is dropped then.
+func TestCgroupGoneLiveVetoOutlivesStaleForget(t *testing.T) {
+	clock := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	live := map[string]uint64{"/kubepods/pod-a": 7}
+	sys := handleSyscalls{
+		openRoot:     func(string) (int, error) { return 3, nil },
+		fstatfsType:  func(int) (int64, error) { return unix.CGROUP2_SUPER_MAGIC, nil },
+		openByHandle: func(int, unix.FileHandle, int) (int, error) { return -1, unix.ESTALE },
+		close:        func(int) error { return nil },
+		pathID: func(_, rel string) (uint64, error) {
+			if id, ok := live[rel]; ok {
+				return id, nil
+			}
+			return 0, unix.ENOENT
+		},
+		now: func() time.Time { return clock },
+	}
+	c, err := newCgroupGoneChecker("/cg", sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.notePath(7, "/kubepods/pod-a")
+	c.notePath(8, "/kubepods/pod-b") // removed: its path is gone
+	clock = clock.Add(staleForget + time.Second)
+	c.gone(99) // any check runs the forget sweep
+	c.mu.Lock()
+	_, kept7 := c.paths[7]
+	_, kept8 := c.paths[8]
+	c.mu.Unlock()
+	if !kept7 || kept8 {
+		t.Fatalf("after staleForget: live path kept %v, dead path kept %v", kept7, kept8)
+	}
+	c.gone(7)
+	clock = clock.Add(2 * goneConfirmAfter)
+	if c.gone(7) {
+		t.Fatal("two ESTALE answers proved a live cgroup gone after its path was no longer noted")
+	}
+}
+
+// Copilot #1165 4790513401: a check's evidence and verdict are one step; no
+// other check of the same ID answers while one is between them.
+func TestCgroupGoneChecksAreSerialized(t *testing.T) {
+	var mu sync.Mutex
+	clock := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	stale := true
+	inPath, release := make(chan struct{}), make(chan struct{})
+	secondOpened := make(chan struct{}, 2)
+	sys := handleSyscalls{
+		openRoot:    func(string) (int, error) { return 3, nil },
+		fstatfsType: func(int) (int64, error) { return unix.CGROUP2_SUPER_MAGIC, nil },
+		openByHandle: func(int, unix.FileHandle, int) (int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if stale {
+				return -1, unix.ESTALE
+			}
+			secondOpened <- struct{}{}
+			return 4, nil
+		},
+		close: func(int) error { return nil },
+		pathID: func(string, string) (uint64, error) {
+			inPath <- struct{}{}
+			<-release
+			return 0, unix.ENOENT
+		},
+		now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return clock
+		},
+	}
+	c, err := newCgroupGoneChecker("/cg", sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.notePath(7, "/kubepods/pod-a")
+	c.gone(7)
+	mu.Lock()
+	clock = clock.Add(2 * goneConfirmAfter)
+	mu.Unlock()
+	first := make(chan bool)
+	go func() { first <- c.gone(7) }()
+	<-inPath // the first check has its two ESTALE answers, and checks the path
+	mu.Lock()
+	stale = false // the cgroup answers now: the ESTALE answers were transient
+	mu.Unlock()
+	second := make(chan bool)
+	go func() { second <- c.gone(7) }()
+	select {
+	case <-secondOpened:
+		t.Error("another check answered between a check's evidence and its verdict")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	if <-first {
+		t.Fatal("the paused check called gone a cgroup that answers live before its verdict")
+	}
+	if <-second {
+		t.Fatal("a live answer was called gone")
+	}
+}
+
+// Review b M1: at the staleForget sweep, a path check that fails with
+// anything but ENOENT/ENOTDIR (here EMFILE) proves nothing: the live veto
+// is kept, and two ESTALE answers do not prove the cgroup gone.
+func TestCgroupGoneLiveVetoKeptOnUndecidedPathCheck(t *testing.T) {
+	clock := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	pathErr := map[string]error{"/kubepods/pod-a": unix.EMFILE, "/kubepods/pod-b": unix.ENOENT, "/kubepods/pod-c": unix.ENOTDIR}
+	sys := handleSyscalls{
+		openRoot:     func(string) (int, error) { return 3, nil },
+		fstatfsType:  func(int) (int64, error) { return unix.CGROUP2_SUPER_MAGIC, nil },
+		openByHandle: func(int, unix.FileHandle, int) (int, error) { return -1, unix.ESTALE },
+		close:        func(int) error { return nil },
+		pathID:       func(_, rel string) (uint64, error) { return 0, pathErr[rel] },
+		now:          func() time.Time { return clock },
+	}
+	c, err := newCgroupGoneChecker("/cg", sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.notePath(7, "/kubepods/pod-a")
+	c.notePath(8, "/kubepods/pod-b")
+	c.notePath(9, "/kubepods/pod-c")
+	clock = clock.Add(staleForget + time.Second)
+	c.gone(99) // the forget sweep: pod-a's check fails with EMFILE
+	c.mu.Lock()
+	_, kept7 := c.paths[7]
+	_, kept8 := c.paths[8]
+	_, kept9 := c.paths[9]
+	c.mu.Unlock()
+	if !kept7 || kept8 || kept9 {
+		t.Fatalf("after staleForget: EMFILE path kept %v, ENOENT kept %v, ENOTDIR kept %v", kept7, kept8, kept9)
+	}
+	// The path check answers now: it names the ID.
+	pathErr["/kubepods/pod-a"] = nil
+	sys.pathID = func(_, rel string) (uint64, error) {
+		if rel == "/kubepods/pod-a" {
+			return 7, nil
+		}
+		return 0, unix.ENOENT
+	}
+	c.sys = sys
+	c.gone(7)
+	clock = clock.Add(2 * goneConfirmAfter)
+	if c.gone(7) {
+		t.Fatal("two ESTALE answers proved a live cgroup gone after an undecided path check dropped its veto")
 	}
 }
