@@ -7,16 +7,16 @@ import (
 	"testing"
 
 	"github.com/kubescape/node-agent/pkg/gvisor"
+	"go.opentelemetry.io/otel"
 	otellog "go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/log/logtest"
 )
 
 func TestGVisorHealthReportsStateAndLossWithoutIdentity(t *testing.T) {
 	recorder := logtest.NewRecorder()
-	previous := global.GetLoggerProvider()
-	global.SetLoggerProvider(recorder)
-	t.Cleanup(func() { global.SetLoggerProvider(previous) })
+	previous := otel.GetLoggerProvider()
+	otel.SetLoggerProvider(recorder)
+	t.Cleanup(func() { otel.SetLoggerProvider(previous) })
 	for _, h := range []gvisor.Health{
 		{},
 		{Running: true, ListenerFailures: 2},

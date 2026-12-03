@@ -28,9 +28,17 @@ type fakeBackend struct {
 	fail                         bool
 	// failKeys fails Replace for these binding keys only.
 	failKeys map[string]bool
+	// failErr, when set, is the error of a failing Replace.
+	failErr error
 	// unconfirmedErr, when set, is the health error of an unconfirmed
 	// binding.
 	unconfirmedErr error
+	// mappingsNotEnforceable is reported on every committed Replace.
+	mappingsNotEnforceable bool
+	// withdrawUnconfirmed: Withdraw commits but cannot confirm removal.
+	withdrawUnconfirmed bool
+	// withdrawFail fails Withdraw only (Replace still commits).
+	withdrawFail bool
 }
 
 func (b *fakeBackend) Replace(_ context.Context, binding Binding, plan Plan) (ReplaceResult, error) {
@@ -46,9 +54,12 @@ func (b *fakeBackend) Replace(_ context.Context, binding Binding, plan Plan) (Re
 		b.replacements++
 	}
 	if b.fail || b.failKeys[key] {
+		if b.failErr != nil {
+			return ReplaceResult{ProtectionUnconfirmed: b.protectionUnconfirmed}, b.failErr
+		}
 		return ReplaceResult{ProtectionUnconfirmed: b.protectionUnconfirmed}, errors.New("candidate failed")
 	}
-	result := ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: b.protectionUnconfirmed}
+	result := ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: b.protectionUnconfirmed, ExecMappingsNotEnforceable: b.mappingsNotEnforceable}
 	if same {
 		if b.protectionUnconfirmed {
 			if b.unconfirmedErr != nil {
@@ -87,10 +98,13 @@ func (b *fakeBackend) Attest(_ context.Context, binding Binding, revision string
 
 func (b *fakeBackend) Withdraw(_ context.Context, binding Binding) (WithdrawResult, error) {
 	b.withdrawals++
-	if b.fail {
+	if b.fail || b.withdrawFail {
 		return WithdrawResult{ProtectionUnconfirmed: b.protectionUnconfirmed}, errors.New("withdraw failed")
 	}
 	delete(b.plans, bindingKey(binding))
+	if b.withdrawUnconfirmed {
+		return WithdrawResult{Committed: true, ProtectionUnconfirmed: true}, errors.New("withdrawal not confirmed")
+	}
 	if b.withdrawPostCommit {
 		return WithdrawResult{Committed: true}, errors.New("withdraw cleanup failed after commit")
 	}

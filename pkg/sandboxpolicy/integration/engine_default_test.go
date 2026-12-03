@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -45,7 +47,7 @@ func fakeKernel(t *testing.T, btf, check string) {
 		if check != "" {
 			return fullruntime.KernelIdentity{}, fmt.Errorf("shared product node refused: %w: %w", &fullruntime.KernelCheckError{Check: check, Err: errors.New("fake " + check + " failure")}, fullruntime.ErrSharedNativeUnavailable)
 		}
-		return fullruntime.KernelIdentity{Arch: "amd64", Release: testRelease, BTF: btf, BuildID: "00"}, nil
+		return fullruntime.KernelIdentity{Arch: goruntime.GOARCH, Release: testRelease, BTF: btf, BuildID: "00"}, nil
 	}
 }
 
@@ -70,12 +72,25 @@ func TestCompiledInImageMatchesIGPin(t *testing.T) {
 	}
 	pin := pins[i]
 	image := compiledProductImage
-	if image.Image != pin.Image || image.Image != "enforce-exec-shared:"+sharedProductProfile || image.ManifestDigest != pin.ManifestDigest || image.ProfileFile != "" {
+	if image.Image != pin.Image || image.Image != "enforce-exec-shared:"+sharedProductProfile || image.ProfileFile != "" {
 		t.Fatalf("compiled-in image %+v, IG pin %+v", image, pin)
 	}
-	d, err := digest.Parse(image.ManifestDigest)
-	if err != nil || d.Algorithm() != digest.SHA256 {
-		t.Fatalf("manifest digest %q: %v", image.ManifestDigest, err)
+	// One compiled-in manifest per IG platform, and no other.
+	pinned := map[string]string{}
+	for _, p := range pin.Platforms {
+		pinned[p.Arch] = p.ManifestDigest
+	}
+	if !maps.Equal(compiledProductManifests, pinned) {
+		t.Fatalf("compiled-in manifests %v, IG pin platforms %v", compiledProductManifests, pinned)
+	}
+	for arch, m := range compiledProductManifests {
+		d, err := digest.Parse(m)
+		if err != nil || d.Algorithm() != digest.SHA256 {
+			t.Fatalf("%s manifest digest %q: %v", arch, m, err)
+		}
+	}
+	if image.ManifestDigest != compiledProductManifests[goruntime.GOARCH] {
+		t.Fatalf("running %s, compiled-in image manifest %q", goruntime.GOARCH, image.ManifestDigest)
 	}
 	if image.Profile == nil || *image.Profile != pin.SharedProfile {
 		t.Fatalf("compiled-in profile %+v, IG pin %+v", image.Profile, pin.SharedProfile)
@@ -108,6 +123,7 @@ func TestDefaultEngineSelection(t *testing.T) {
 		{name: "admitted kernel, ignored image entries", btf: testOtherBTF, engine: config.SandboxPolicyEngineConfig{SharedImages: testProductImages()}, want: "shared"},
 		// The architecture or an identity check: KernelNotQualified.
 		{name: "other architecture", btf: testOtherBTF, check: fullruntime.KernelCheckArch, want: "KernelNotQualified", message: "arch check"},
+		{name: "arm64 below the release floor", btf: testOtherBTF, check: fullruntime.KernelCheckMinRelease, want: "KernelNotQualified", message: "min-release check"},
 		{name: "unreadable BTF", btf: testOtherBTF, check: fullruntime.KernelCheckBTF, want: "KernelNotQualified", message: "btf check"},
 		{name: "unreadable release", btf: testOtherBTF, check: fullruntime.KernelCheckRelease, want: "KernelNotQualified", message: "release check"},
 		{name: "unreadable build-id", btf: testOtherBTF, check: fullruntime.KernelCheckBuildID, want: "KernelNotQualified", message: "build-id check"},

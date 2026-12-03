@@ -5,6 +5,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
+
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/goradd/maps"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
@@ -71,4 +73,6 @@ type TaskBasedEnricher interface {
 type ThirdPartyTracers struct {
 	ThirdPartyTracersInitializers mapset.Set[CustomTracerInitializer]
 	ThirdPartyEventReceivers      *maps.SafeMap[utils.EventType, mapset.Set[GenericEventReceiver]] // TODO: either EventReceiver or EnrichedEventReceiver
+	// DNSAnswers receives DNS answers straight from the DNS tracer, ahead of the event queue (nil: none).
+	DNSAnswers *dnscache.Hook
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/runtime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type fullTestLease struct{ closed int }
@@ -60,6 +61,7 @@ type fullTestInstance struct {
 	generation, pending                 uint64
 	epochs                              map[string]uint64
 	failUpdate, commitFailure, failStop bool
+	rootMismatches                      uint64
 	updates, stops, resumes             int
 	lease                               fullruntime.BindingLease
 	emit                                func(RawFullVerdict)
@@ -260,5 +262,76 @@ func TestFullBackendDecodeErrorIsTyped(t *testing.T) {
 	e.instance.emit(RawFullVerdict{Generation: e.instance.generation + 100, Cgroup: binding.CgroupID})
 	if len(reported) != 1 || !errors.Is(reported[0], ErrVerdictDecode) {
 		t.Fatalf("decode failure not typed: %v", reported)
+	}
+}
+
+type rootReportingInstance struct {
+	FullInstance
+	mismatches uint64
+	anchored   bool
+}
+
+func (i rootReportingInstance) RootStatus() (uint64, bool) { return i.mismatches, i.anchored }
+
+// ExecRootStatus sums the committed bindings of one policy; uncommitted
+// records and other policies do not count.
+func TestFullBackendExecRootStatus(t *testing.T) {
+	b := &FullBackend{records: map[identity]*fullRecord{}}
+	add := func(cgroup uint64, policies []types.UID, instance FullInstance) {
+		r := &fullRecord{}
+		if instance != nil {
+			r.committed.Store(&fullCommitted{policies: policies, instance: instance})
+		}
+		b.records[identity{cgroup: cgroup}] = r
+	}
+	add(1, []types.UID{"a"}, rootReportingInstance{mismatches: 2, anchored: true})
+	add(2, []types.UID{"a"}, rootReportingInstance{anchored: false})
+	add(3, []types.UID{"b"}, rootReportingInstance{mismatches: 9, anchored: true})
+	add(4, []types.UID{"a"}, nil)
+	report, ok := b.ExecRootStatus("a")
+	if !ok || report != (sandboxpolicy.ExecRootReport{Bindings: 2, Unanchored: 1, RootMismatches: 2}) {
+		t.Fatalf("report %+v ok %v", report, ok)
+	}
+	if _, ok := b.ExecRootStatus("c"); ok {
+		t.Fatal("a policy without bindings reported")
+	}
+}
+
+// RootStatus reports rootMismatches; the zero value reports nothing to the
+// status (anchored, no mismatches).
+func (i *fullTestInstance) RootStatus() (uint64, bool) { return i.rootMismatches, true }
+
+// A stopped instance, or a record that starts a new instance, reports no
+// stale root state.
+func TestFullBackendExecRootStatusClearedOnStopAndRestart(t *testing.T) {
+	b, e, _, binding := fullBackendFixture(t)
+	e.instance.rootMismatches = 1
+	ctx := context.Background()
+	p := verdictPlan()
+	uid := p.Policies[0].Identity.UID
+	if _, err := b.Replace(ctx, binding, p); err != nil {
+		t.Fatal(err)
+	}
+	if report, ok := b.ExecRootStatus(uid); !ok || report != (sandboxpolicy.ExecRootReport{Bindings: 1, RootMismatches: 1}) {
+		t.Fatalf("committed: %+v %v", report, ok)
+	}
+	var k identity
+	var r *fullRecord
+	for key, record := range b.records {
+		k, r = key, record
+	}
+	if err := b.stop(ctx, k, r); err != nil {
+		t.Fatal(err)
+	}
+	if report, ok := b.ExecRootStatus(uid); ok {
+		t.Fatalf("stopped instance still reports %+v", report)
+	}
+	// A new instance that fails to start leaves no committed root state.
+	r.committed.Store(&fullCommitted{policies: []types.UID{uid}, instance: e.instance})
+	e.startErr = errors.New("start refused")
+	r.revision = ""
+	_, _ = b.Replace(ctx, binding, p)
+	if report, ok := b.ExecRootStatus(uid); ok {
+		t.Fatalf("failed restart still reports %+v", report)
 	}
 }

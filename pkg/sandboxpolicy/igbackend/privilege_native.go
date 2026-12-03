@@ -16,6 +16,9 @@ import (
 	apihelpers "github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api-helpers"
 	instancemanager "github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/instance-manager"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
+	// The engines start gadgets: register IG's eBPF operator here, not
+	// through another package of the binary.
+	_ "github.com/inspektor-gadget/inspektor-gadget/pkg/operators/ebpf"
 	ocihandler "github.com/inspektor-gadget/inspektor-gadget/pkg/operators/oci-handler"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/simple"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime"
@@ -24,6 +27,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/ebpf/gadgets/common/enforcement"
 	privruntime "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_privilege/runtime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	sbxapi "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"oras.land/oras-go/v2"
 )
 
@@ -31,14 +35,12 @@ import (
 // Each Start is one node-wide instance.
 // Privilege verdicts are logged and passed to report (nil: logged only).
 func NewNativePrivilegeEngine(rt runtime.Runtime, kube operators.DataOperator, store oras.ReadOnlyTarget, image string, report SectionReporter) (PrivilegeEngine, error) {
-	if rt == nil || kube == nil || store == nil || image == "" {
-		return nil, fmt.Errorf("runtime, Kubernetes operator, OCI store and privilege image are required")
-	}
-	manager, err := instancemanager.New(rt)
+	engine, err := newNativeNodeEngine(rt, kube, store, image, sandboxpolicy.SectionPrivilege, report)
 	if err != nil {
 		return nil, err
 	}
-	return &nativePrivilegeEngine{nativeNodeEngine{manager: manager, kube: kube, store: store, image: image, report: report}}, nil
+	engine.canary = newSectionCanary(sandboxpolicy.SectionPrivilege, privruntime.Programs)
+	return &nativePrivilegeEngine{engine}, nil
 }
 
 // ImageIdentity names the gadget image the engine starts (its name and the
@@ -69,6 +71,29 @@ type nativeNodeEngine struct {
 	store   oras.ReadOnlyTarget
 	image   string
 	report  SectionReporter
+	// canary proves the section's hooks run (canary.go); nil in tests.
+	canary *sectionCanary
+}
+
+// proveHooks starts the section canary on a started instance: its first
+// check runs at once in the background (the start does not wait for it; the
+// section is not Ready until its first result), then every canaryInterval
+// while the instance runs. A failure never fails the start: it is read by
+// CanaryErr at each status write.
+func (e *nativeNodeEngine) proveHooks(i *nativeNodeInstance) {
+	if e.canary == nil {
+		return
+	}
+	i.stopCanary = e.canary.watch(gcReceipts(i.gc))
+}
+
+// CanaryErr returns why the section's hooks are not proven to run on this
+// node (latched, or the last unknown result), or nil.
+func (e *nativeNodeEngine) CanaryErr() error { return e.canary.Err() }
+
+// HooksUnproven returns the section's hooks that the canary does not prove.
+func (e *nativeNodeEngine) HooksUnproven() sandboxpolicy.HooksUnproven {
+	return e.canary.HooksUnproven()
 }
 
 type nativePrivilegeEngine struct{ nativeNodeEngine }
@@ -117,6 +142,8 @@ type nativeNodeInstance struct {
 	retired  []retiredTable
 	onForget func(generation uint64)
 	now      func() time.Time
+	// stopCanary stops the live section canary (proveHooks).
+	stopCanary func()
 }
 
 // retiredTable is a table that Collect drops after its time.
@@ -340,6 +367,42 @@ func (i *nativeNodeInstance) Ready() error {
 	return nil
 }
 
+// summaryDrainMax bounds one drain of an instance's summaries: the map's
+// size (VERDICT_SUMMARY_KEYS), so one refresh empties it.
+const summaryDrainMax = 4096
+
+// VerdictSummaries drains the instance's lost-verdict summaries
+// (common/verdict.h) as records: rule names from the generation's table,
+// hook and detail names from the gadget's enums (summary_names.go).
+func (i *nativeNodeInstance) VerdictSummaries() ([]sandboxpolicy.VerdictSummary, error) {
+	if i.bindings == nil {
+		return nil, fmt.Errorf("%s: no bindings", i.section)
+	}
+	raw, err := i.bindings.DrainVerdictSummaries(summaryDrainMax)
+	out := make([]sandboxpolicy.VerdictSummary, 0, len(raw))
+	for _, r := range raw {
+		out = append(out, i.summaryRecord(r))
+	}
+	return out, err
+}
+
+func (i *nativeNodeInstance) summaryRecord(r enforcement.VerdictSummary) sandboxpolicy.VerdictSummary {
+	s := sandboxpolicy.VerdictSummary{Section: i.section, Generation: r.Generation, Slot: r.Slot, CgroupID: r.CgroupID,
+		FirstPID: r.FirstPID, LastPID: r.LastPID, FirstComm: r.FirstComm, LastComm: r.LastComm,
+		IsDefault: r.IsDefault, Mode: sbxapi.RuleAudit, Reason: "dropped", Count: r.Count, First: r.First, Last: r.Last}
+	if r.Enforce {
+		s.Mode = sbxapi.RuleEnforce
+	}
+	if r.RateLimited {
+		s.Reason = "rate_limited"
+	}
+	if names, _ := i.ids(r.Generation); int(r.RuleID) < len(names) {
+		s.Rule = names[r.RuleID]
+	}
+	s.Hook, s.Detail = summaryNames(i.section, r.Hook, r.Detail)
+	return s
+}
+
 // VerdictCounters reads the gadget's verdict counters (common/verdict.h).
 func (i *nativeNodeInstance) VerdictCounters() (enforcement.VerdictCounters, error) {
 	if i.bindings == nil {
@@ -520,6 +583,10 @@ func (i *nativeNodeInstance) Unbind(identity enforcement.ContainerIdentity) erro
 }
 
 func (i *nativeNodeInstance) Stop(ctx context.Context) error {
+	// The canary reads the instance's programs: stop it first.
+	if i.stopCanary != nil {
+		i.stopCanary()
+	}
 	err := i.manager.StopGadget(ctx, i.id)
 	if errors.Is(err, instancemanager.ErrNotFound) {
 		return nil
@@ -534,7 +601,7 @@ func (e *nativeNodeEngine) start(ctx context.Context, id string, params map[stri
 	if err := handlerParams.Set("allow-enforcement", "true"); err != nil {
 		return err
 	}
-	// Same trust model as NewNative: the archive is administrator-supplied.
+	// The handler reads the image admitted when the engine was constructed.
 	if err := handler.Init(handlerParams); err != nil {
 		return err
 	}
@@ -626,5 +693,6 @@ func (e *nativePrivilegeEngine) Start(ctx context.Context, id string, config pri
 	if err != nil {
 		return nil, enforcement.AsAttachCapacity(err, privruntime.Programs)
 	}
+	e.proveHooks(instance)
 	return instance, nil
 }

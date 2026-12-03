@@ -7,16 +7,16 @@ import (
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/gvisor"
+	"go.opentelemetry.io/otel"
 	otellog "go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/log/logtest"
 )
 
 func TestGVisorObservationUsesDistinctLogContract(t *testing.T) {
 	recorder := logtest.NewRecorder()
-	previous := global.GetLoggerProvider()
-	global.SetLoggerProvider(recorder)
-	t.Cleanup(func() { global.SetLoggerProvider(previous) })
+	previous := otel.GetLoggerProvider()
+	otel.SetLoggerProvider(recorder)
+	t.Cleanup(func() { otel.SetLoggerProvider(previous) })
 	when := time.Now()
 	EmitRuntimeStart(context.Background(), gvisor.Observation{
 		Start:    gvisor.Start{Source: "gvisor_trace", ContainerID: "cid", ObservedAt: when, Dropped: 3},
@@ -45,9 +45,9 @@ func TestGVisorObservationUsesDistinctLogContract(t *testing.T) {
 
 func TestGVisorStopUsesObservationContract(t *testing.T) {
 	recorder := logtest.NewRecorder()
-	previous := global.GetLoggerProvider()
-	global.SetLoggerProvider(recorder)
-	t.Cleanup(func() { global.SetLoggerProvider(previous) })
+	previous := otel.GetLoggerProvider()
+	otel.SetLoggerProvider(recorder)
+	t.Cleanup(func() { otel.SetLoggerProvider(previous) })
 	when := time.Now()
 	identity := gvisor.Identity{ContainerID: "cid", SandboxID: "sid", RuntimeHandler: "runsc", Namespace: "apps", PodName: "pod", PodUID: "uid", ContainerName: "app"}
 	EmitRuntimeStop(context.Background(), gvisor.StopObservation{
