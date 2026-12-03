@@ -442,7 +442,7 @@ type instance struct {
 
 // Ready attests the root barrier, then completes the binding controller. A
 // failed attestation refuses activation when an initial binding is on an
-// enforcing slot. Otherwise the instance starts, and Barrier.Err reports the
+// enforcing slot or is a Strict pending binding. Otherwise the instance starts, and Barrier.Err reports the
 // failure: the owner then refuses bindings to enforcing slots.
 func (i *instance) Ready(gc operators.GadgetContext) error {
 	var value any
@@ -460,7 +460,8 @@ func (i *instance) Ready(gc operators.GadgetContext) error {
 	if err != nil {
 		err = fmt.Errorf("root barrier: %w", err)
 		for _, b := range i.initial {
-			if Enforcing(i.policy, b.Slot) {
+			// A pending binding has no slot: its class is its own.
+			if (b.Slot == enforcement.PendingSlot && b.Strict) || Enforcing(i.policy, b.Slot) {
 				return err
 			}
 		}

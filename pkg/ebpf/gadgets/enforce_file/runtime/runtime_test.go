@@ -260,6 +260,22 @@ func TestReadyRootBarrier(t *testing.T) {
 		t.Fatalf("audit-only initial binding: want the barrier error kept, got %v", err)
 	}
 
+	// A pending initial binding has no slot to take its class from: a
+	// Strict one refuses activation like an enforcing slot, an Audit one
+	// does not.
+	for _, strict := range []bool{true, false} {
+		i = newInstance(t, 1)
+		i.initial = []enforcement.Binding{{Slot: enforcement.PendingSlot, Strict: strict, Container: enforcement.ContainerIdentity{
+			Runtime: "docker", ID: "pending", CgroupID: 200, CgroupPath: "/pending"}}}
+		err := i.Ready(nil)
+		if strict && (err == nil || !strings.Contains(err.Error(), "no live LSM link")) {
+			t.Fatalf("Strict pending initial binding: want the barrier error, got %v", err)
+		}
+		if !strict && (err == nil || err.Error() != notRunning) {
+			t.Fatalf("Audit pending initial binding: Ready must go on to the controller, got %v", err)
+		}
+	}
+
 	verifyBarrier = func(operators.GadgetContext, []rootbarrier.Hook) error { return nil }
 	i = newInstance(t, 0)
 	if err := i.Ready(nil); err == nil || err.Error() != notRunning {
