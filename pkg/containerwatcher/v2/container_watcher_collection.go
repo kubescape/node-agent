@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/kubescape/node-agent/pkg/containerwatcher/v2/tracers"
+
 	"github.com/armosec/armoapi-go/armotypes"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	containerutils "github.com/inspektor-gadget/inspektor-gadget/pkg/container-utils"
@@ -38,7 +40,7 @@ func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error 
 	}
 
 	// Initialize socket enricher for network tracers
-	if cw.cfg.EnableNetworkTracing || cw.cfg.EnableRuntimeDetection {
+	if tracers.NeedsSocketEnricher(cw.cfg) {
 		socketEnricherFields := params.ParamDescs{
 			{
 				Key:         "socket-enricher-fields",

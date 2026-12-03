@@ -15,7 +15,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/cilium/ebpf v0.22.0
 	github.com/containerd/containerd/api v1.12.0
-	github.com/containerd/containerd/v2 v2.4.1
+	github.com/containerd/containerd/v2 v2.4.2
 	github.com/containerd/errdefs v1.0.0
 	github.com/containerd/platforms v1.0.0-rc.5
 	github.com/crewjam/rfc5424 v0.1.0
@@ -40,7 +40,7 @@ require (
 	github.com/kubescape/backend v0.0.39
 	github.com/kubescape/go-logger v0.0.35
 	github.com/kubescape/k8s-interface v0.0.214
-	github.com/kubescape/storage v0.0.411
+	github.com/kubescape/storage v0.0.418
 	github.com/kubescape/storage/pkg/apiauth v0.1.0
 	github.com/kubescape/workerpool v0.0.0-20250526074519-0e4a4e7f44cf
 	github.com/moby/sys/mountinfo v0.7.2
@@ -512,7 +512,8 @@ require (
 	zombiezen.com/go/sqlite v1.4.0 // indirect
 )
 
-replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261123172356-5a51a04a7ce3
+// Pinned to the merge commit of kubescape/inspektor-gadget#64 (c5f01340b); main there includes #63 and #61.
+replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261203093504-c5f01340ba4c
 
 // Carried over from the inspektor-gadget fork go.mod; keep in sync with it.
 replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3
@@ -523,4 +524,4 @@ replace github.com/anchore/syft => github.com/kubescape/syft v1.55.0-ks.3
 
 // Carried over from the inspektor-gadget fork go.mod (replaces do not
 // propagate to dependents); keep in sync with it.
-replace github.com/cilium/ebpf => github.com/matthyx/ebpf v0.0.0-20261031204108-354976c37b37
+replace github.com/cilium/ebpf => github.com/matthyx/ebpf v0.0.0-20261202160929-072c8ca4121e

@@ -109,6 +109,10 @@ var sectionParts = []struct {
 type sectionPlans struct {
 	revision string
 	exec     Plan
+	// execMappingsNotEnforceable: the exec plan that runs has no
+	// executable-mapping gate. Kept with exec: a failed exec move keeps the
+	// last-good plan and its state.
+	execMappingsNotEnforceable bool
 	// other and cleanup have one entry per SectionBackend.sections. cleanup:
 	// a withdraw committed with a cleanup error; later calls retry it.
 	other   []Plan
@@ -366,6 +370,15 @@ func (s *SectionBackend) RuntimeHelperStatus() (enabled bool, plans []Plan, exem
 // Exec returns the exec section backend.
 func (s *SectionBackend) Exec() Backend { return s.exec }
 
+// ExecPlan returns the plan that Replace gives the exec backend for plan,
+// with its own revision (empty when no policy reaches exec). The exec restart
+// fence classifies and hands over exactly this plan.
+func (s *SectionBackend) ExecPlan(plan Plan) Plan {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.split(plan).exec
+}
+
 func (s *SectionBackend) split(plan Plan) sectionPlans {
 	out := s.normalize(sectionPlans{revision: plan.Revision})
 	// A section compiler reads each policy's identity, mode and section.
@@ -454,7 +467,10 @@ func (s *SectionBackend) hasOtherSection(p CompiledPolicy) bool {
 
 type sectionResult struct {
 	committed, unconfirmed, ioUringHeld bool
-	err                                 error
+	// mappingsNotEnforceable: the exec section runs without the
+	// executable-mapping gate (ReplaceResult.ExecMappingsNotEnforceable).
+	mappingsNotEnforceable bool
+	err                    error
 }
 
 // apply moves one section from old to want.
@@ -471,17 +487,44 @@ func apply(ctx context.Context, backend Backend, binding Binding, old, want Plan
 		if !committed && err == nil {
 			err = fmt.Errorf("replace not committed")
 		}
-		return sectionResult{committed, r.ProtectionUnconfirmed, r.IoUringHeld, err}
+		return sectionResult{committed, r.ProtectionUnconfirmed, r.IoUringHeld, r.ExecMappingsNotEnforceable, err}
 	default:
 		r, err := backend.Withdraw(ctx, binding)
 		if !r.Committed && err == nil {
 			err = fmt.Errorf("withdraw not committed")
 		}
-		return sectionResult{r.Committed, r.ProtectionUnconfirmed, false, err}
+		return sectionResult{r.Committed, r.ProtectionUnconfirmed, false, false, err}
 	}
 }
 
 func (s *SectionBackend) Replace(ctx context.Context, binding Binding, plan Plan) (ReplaceResult, error) {
+	r, _, err := s.replace(ctx, binding, plan, nil)
+	return r, err
+}
+
+// ExecSectionResult is the exec section's own outcome of a SectionBackend
+// call. The exec restart fence acts on it, never on the other sections: a
+// failing network section does not refence a committed exec section.
+type ExecSectionResult struct {
+	// Held: exec was held; the exec backend was not called and keeps its
+	// last-good plan, which nothing attests now.
+	Held bool
+	// Committed: the exec backend runs the wanted exec plan.
+	Committed bool
+	// Unconfirmed: the exec backend reported its protection unconfirmed.
+	Unconfirmed bool
+}
+
+// ReplaceExec is Replace that also returns the exec section's own outcome.
+// With held (not nil: says why), exec must not change: the exec backend is
+// not called and keeps its last-good plan, which is then unconfirmed. The
+// other sections move as in Replace, so the binding commits only in part,
+// never confirmed, while exec is involved.
+func (s *SectionBackend) ReplaceExec(ctx context.Context, binding Binding, plan Plan, held error) (ReplaceResult, ExecSectionResult, error) {
+	return s.replace(ctx, binding, plan, held)
+}
+
+func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan, held error) (ReplaceResult, ExecSectionResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := bindingKey(binding)
@@ -493,13 +536,18 @@ func (s *SectionBackend) Replace(ctx context.Context, binding Binding, plan Plan
 	partial := exists && old.revision == ""
 	if old.execOnly() && want.execOnly() {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
+		if held != nil {
+			return ReplaceResult{ProtectionUnconfirmed: exists}, ExecSectionResult{Held: true}, fmt.Errorf("exec section: %w", held)
+		}
 		r, err := s.exec.Replace(ctx, binding, plan)
+		exec := ExecSectionResult{Committed: r.Committed && r.ActiveRevision == plan.Revision, Unconfirmed: r.ProtectionUnconfirmed}
 		if r.Committed {
+			want.execMappingsNotEnforceable = r.ExecMappingsNotEnforceable
 			s.active[k] = want
 		} else {
 			r.ProtectionUnconfirmed = r.ProtectionUnconfirmed || partial
 		}
-		return r, err
+		return r, exec, err
 	}
 	// Each section moves on its own. A section that fails (unavailable, a
 	// refused exec plan, a slot that does not fit, a failed bind) stays on
@@ -514,6 +562,7 @@ func (s *SectionBackend) Replace(ctx context.Context, binding Binding, plan Plan
 	next.other, next.cleanup = append([]Plan(nil), old.other...), append([]bool(nil), old.cleanup...)
 	unconfirmed, moved, ioUringHeld := false, false, false
 	var failed, errs []error
+	var exec ExecSectionResult
 	skip := make([]bool, len(s.sections))
 	sectionFailed := make([]bool, len(s.sections))
 	defer func() { s.track(k, sectionFailed) }()
@@ -558,14 +607,23 @@ func (s *SectionBackend) Replace(ctx context.Context, binding Binding, plan Plan
 		next.other[i], next.cleanup[i] = Plan{}, r.err != nil
 		errs = append(errs, r.err)
 	}
-	e := apply(ctx, s.exec, binding, old.exec, want.exec)
-	unconfirmed = unconfirmed || e.unconfirmed
-	if e.committed {
-		moved = moved || want.exec.Revision != old.exec.Revision
-		next.exec = want.exec
-		errs = append(errs, e.err)
+	if held != nil && (old.exec.Revision != "" || want.exec.Revision != "") {
+		// Exec keeps its last-good plan, which nothing attests now.
+		unconfirmed = unconfirmed || old.exec.Revision != ""
+		failed = append(failed, fmt.Errorf("exec section: %w", held))
+		exec.Held = true
 	} else {
-		failed = append(failed, fmt.Errorf("exec section: %w", e.err))
+		e := apply(ctx, s.exec, binding, old.exec, want.exec)
+		exec.Committed, exec.Unconfirmed = e.committed, e.unconfirmed
+		unconfirmed = unconfirmed || e.unconfirmed
+		if e.committed {
+			moved = moved || want.exec.Revision != old.exec.Revision
+			next.exec = want.exec
+			next.execMappingsNotEnforceable = e.mappingsNotEnforceable
+			errs = append(errs, e.err)
+		} else {
+			failed = append(failed, fmt.Errorf("exec section: %w", e.err))
+		}
 	}
 	for i, sec := range s.sections {
 		if sec.backend == nil || skip[i] {
@@ -591,7 +649,7 @@ func (s *SectionBackend) Replace(ctx context.Context, binding Binding, plan Plan
 	if len(failed) == 0 {
 		next.revision = want.revision
 		s.active[k] = next
-		return ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: unconfirmed, IoUringHeld: ioUringHeld}, errors.Join(errs...)
+		return ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: unconfirmed, IoUringHeld: ioUringHeld, ExecMappingsNotEnforceable: next.execMappingsNotEnforceable}, exec, errors.Join(errs...)
 	}
 	err := errors.Join(append(failed, errs...)...)
 	if !moved {
@@ -601,35 +659,110 @@ func (s *SectionBackend) Replace(ctx context.Context, binding Binding, plan Plan
 			next.revision = old.revision
 			s.active[k] = next
 		}
-		return ReplaceResult{ProtectionUnconfirmed: unconfirmed || partial}, err
+		return ReplaceResult{ProtectionUnconfirmed: unconfirmed || partial}, exec, err
 	}
 	// In part: the sections that moved enforce the desired plan, the others
 	// their last-good plan. Committed, so the caller owns (and later
 	// withdraws) the binding, but never confirmed.
 	next.revision = "" // Attest fails until every section runs the desired plan
 	s.active[k] = next
-	return ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: true, IoUringHeld: ioUringHeld}, err
+	return ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: true, IoUringHeld: ioUringHeld, ExecMappingsNotEnforceable: next.execMappingsNotEnforceable}, exec, err
+}
+
+// AttestExec attests, read-only, the exec section's active plan for the
+// binding. Nil when exec has no plan for it: there is no exec route.
+func (s *SectionBackend) AttestExec(ctx context.Context, binding Binding) error {
+	s.mu.Lock()
+	plans, ok := s.active[bindingKey(binding)]
+	s.mu.Unlock()
+	plans = s.normalize(plans)
+	if !ok || plans.exec.Revision == "" {
+		return nil
+	}
+	a, isAttester := s.exec.(ProtectionAttester)
+	if !isAttester {
+		return fmt.Errorf("exec backend cannot attest")
+	}
+	return a.Attest(ctx, binding, plans.exec.Revision)
+}
+
+// OwnsExec reports whether the exec section runs a plan for the binding in
+// this process (committed by this backend, not inherited).
+func (s *SectionBackend) OwnsExec(binding Binding) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	plans, ok := s.active[bindingKey(binding)]
+	return ok && s.normalize(plans).exec.Revision != ""
+}
+
+// WithdrawExec withdraws only the exec section of the binding, also an exec
+// route this backend does not track (inherited): the other sections keep
+// their plans and are never withdrawn. The binding's plan then runs only in
+// part until the next Replace moves every section.
+func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (WithdrawResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := bindingKey(binding)
+	r, err := s.exec.Withdraw(ctx, binding)
+	if !r.Committed {
+		if err == nil {
+			err = fmt.Errorf("exec section: withdraw not committed")
+		}
+		return r, err
+	}
+	if old, exists := s.active[k]; exists {
+		old = s.normalize(old)
+		if old.execOnly() {
+			delete(s.active, k)
+		} else {
+			old.exec, old.revision, old.execMappingsNotEnforceable = Plan{}, "", false
+			s.active[k] = old
+		}
+	}
+	return r, err
 }
 
 func (s *SectionBackend) Withdraw(ctx context.Context, binding Binding) (WithdrawResult, error) {
+	return s.withdraw(ctx, binding, nil)
+}
+
+// WithdrawHoldingExec is Withdraw while exec must not change (held says why):
+// the exec backend is not called and keeps its last-good plan, unconfirmed,
+// so the withdrawal commits only when exec has no plan for the binding.
+func (s *SectionBackend) WithdrawHoldingExec(ctx context.Context, binding Binding, held error) (WithdrawResult, error) {
+	if held == nil {
+		return WithdrawResult{}, fmt.Errorf("exec hold requires a reason")
+	}
+	return s.withdraw(ctx, binding, held)
+}
+
+func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held error) (WithdrawResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := bindingKey(binding)
 	old := s.withFailing(k, s.normalize(s.active[k]))
 	if old.execOnly() {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
+		if held != nil {
+			return WithdrawResult{ProtectionUnconfirmed: old.exec.Revision != ""}, fmt.Errorf("exec section: %w", held)
+		}
 		r, err := s.exec.Withdraw(ctx, binding)
 		if r.Committed {
 			delete(s.active, k)
 		}
 		return r, err
 	}
-	e, eerr := s.exec.Withdraw(ctx, binding)
+	e, eerr := WithdrawResult{Committed: true}, error(nil)
+	if held != nil && old.exec.Revision != "" {
+		e, eerr = WithdrawResult{ProtectionUnconfirmed: true}, fmt.Errorf("exec section: %w", held)
+	} else if held == nil {
+		e, eerr = s.exec.Withdraw(ctx, binding)
+	}
 	result := WithdrawResult{Committed: e.Committed, ProtectionUnconfirmed: e.ProtectionUnconfirmed}
 	errs := []error{eerr}
 	left := s.normalize(sectionPlans{})
 	if !e.Committed {
-		left.exec = old.exec
+		left.exec, left.execMappingsNotEnforceable = old.exec, old.execMappingsNotEnforceable
 	}
 	someCommitted, cleanup := e.Committed, false
 	sectionFailed := make([]bool, len(s.sections))
@@ -745,6 +878,7 @@ func (s *SectionBackend) PolicyRates(uid types.UID, now time.Time) (RateReport, 
 		messages = append(messages, rep.Message)
 		if rep.Suppressed > 0 {
 			joined.Suppressed += rep.Suppressed
+			joined.SummaryOverflow += rep.SummaryOverflow
 			notes = append(notes, rep.SuppressedNote)
 		}
 		if rep.SuppressedUnknown != "" {
@@ -756,6 +890,14 @@ func (s *SectionBackend) PolicyRates(uid types.UID, now time.Time) (RateReport, 
 	joined.SuppressedNote = strings.Join(notes, ", ")
 	joined.SuppressedUnknown = strings.Join(lossUnknown, ", ")
 	return joined, found
+}
+
+// ExecRootStatus is the exec backend's ExecRootReporter, if it has one.
+func (s *SectionBackend) ExecRootStatus(uid types.UID) (ExecRootReport, bool) {
+	if r, ok := s.exec.(ExecRootReporter); ok {
+		return r.ExecRootStatus(uid)
+	}
+	return ExecRootReport{}, false
 }
 
 // RestartSurvival lists, per section with restart survival on, whether its

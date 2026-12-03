@@ -13,7 +13,18 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/simple"
 )
 
-func NewDnsOperator() operators.DataOperator {
+// dnsIDRawField holds the transaction id as a number.
+const dnsIDRawField = "id_raw"
+
+// dnsAnswerTTLField holds the lowest TTL, in seconds, of a response's A and AAAA records.
+const dnsAnswerTTLField = "answer_ttl"
+
+func NewDnsOperator() operators.DataOperator { return newDnsOperator(false) }
+
+// newGatewayDnsOperator adds the fields only the gateway's DNS feed reads, so the runtime tracer decodes nothing extra.
+func newGatewayDnsOperator() operators.DataOperator { return newDnsOperator(true) }
+
+func newDnsOperator(gatewayFields bool) operators.DataOperator {
 	return simple.New("dns",
 		simple.OnInit(func(gadgetCtx operators.GadgetContext) error {
 			ds, ok := gadgetCtx.GetDataSources()["dns"]
@@ -28,6 +39,16 @@ func NewDnsOperator() operators.DataOperator {
 			idF, err := ds.AddField("id", api.Kind_String)
 			if err != nil {
 				return fmt.Errorf("failed to add field: %s", err)
+			}
+
+			var idRawF, answerTTLF datasource.FieldAccessor
+			if gatewayFields {
+				if idRawF, err = ds.AddField(dnsIDRawField, api.Kind_Uint16); err != nil {
+					return fmt.Errorf("failed to add field: %s", err)
+				}
+				if answerTTLF, err = ds.AddField(dnsAnswerTTLField, api.Kind_Uint32); err != nil {
+					return fmt.Errorf("failed to add field: %s", err)
+				}
 			}
 
 			qrRawF, err := ds.AddField("qr_raw", api.Kind_Bool)
@@ -120,6 +141,11 @@ func NewDnsOperator() operators.DataOperator {
 				}
 
 				idF.PutString(data, fmt.Sprintf("%.4x", msg.ID))
+				if idRawF != nil {
+					if err := idRawF.PutUint16(data, msg.ID); err != nil {
+						return fmt.Errorf("failed to put id_raw: %w", err)
+					}
+				}
 
 				qrRawF.PutBool(data, msg.Header.Response)
 				if msg.Header.Response {
@@ -141,28 +167,21 @@ func NewDnsOperator() operators.DataOperator {
 					qtypeRawF.PutUint16(data, uint16(question.Type))
 					qtypeF.PutString(data, Type(question.Type).String())
 					nameF.PutString(data, question.Name.String())
+				} else {
+					// Packet buffers are pooled: never leave the previous packet's name.
+					_ = nameF.PutString(data, "")
 				}
 
 				numAnswersF.PutInt32(data, int32(len(msg.Answers)))
 
-				var addresses []string
-
-				for _, answer := range msg.Answers {
-					var str string
-					switch answer.Header.Type {
-					case dnsmessage.TypeA:
-						ipv4 := answer.Body.(*dnsmessage.AResource)
-						str = net.IP(ipv4.A[:]).String()
-					case dnsmessage.TypeAAAA:
-						ipv6 := answer.Body.(*dnsmessage.AAAAResource)
-						str = net.IP(ipv6.AAAA[:]).String()
-					}
-					if str != "" {
-						addresses = append(addresses, str)
+				addresses, minTTL := answerAddresses(msg.Answers)
+				_ = addressesF.PutString(data, strings.Join(addresses, ","))
+				// Always written when present: packet buffers are pooled.
+				if answerTTLF != nil {
+					if err := answerTTLF.PutUint32(data, minTTL); err != nil {
+						return fmt.Errorf("failed to put answer_ttl: %w", err)
 					}
 				}
-
-				addressesF.PutString(data, strings.Join(addresses, ","))
 				return nil
 			}
 
@@ -170,6 +189,27 @@ func NewDnsOperator() operators.DataOperator {
 		}),
 		simple.WithPriority(1),
 	)
+}
+
+// answerAddresses returns the addresses of the A and AAAA records and the lowest TTL among them.
+func answerAddresses(answers []dnsmessage.Resource) (addresses []string, minTTL uint32) {
+	for _, answer := range answers {
+		var str string
+		switch body := answer.Body.(type) {
+		case *dnsmessage.AResource:
+			str = net.IP(body.A[:]).String()
+		case *dnsmessage.AAAAResource:
+			str = net.IP(body.AAAA[:]).String()
+		}
+		if str == "" {
+			continue
+		}
+		if len(addresses) == 0 || answer.Header.TTL < minTTL {
+			minTTL = answer.Header.TTL
+		}
+		addresses = append(addresses, str)
+	}
+	return addresses, minTTL
 }
 
 /// Some helpers

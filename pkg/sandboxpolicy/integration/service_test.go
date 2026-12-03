@@ -70,7 +70,11 @@ func testService(t *testing.T) (*Service, *serviceTestBackend) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Service{Controller: controller, backend: backend, exporter: exporter, sectionExporter: sections, closeRuntime: func() error { return nil }, options: ServiceOptions{Dynamic: client}, bindings: map[string]sandboxpolicy.Binding{}, done: make(chan struct{}), wake: make(chan struct{}, 1)}, backend
+	mappings, err := sandboxpolicy.NewVerdictExporter(sandboxpolicy.ExporterOptions{Capacity: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Service{Controller: controller, backend: backend, exporter: exporter, sectionExporter: sections, mappingExporter: mappings, closeRuntime: func() error { return nil }, options: ServiceOptions{Dynamic: client}, bindings: map[string]sandboxpolicy.Binding{}, done: make(chan struct{}), wake: make(chan struct{}, 1)}, backend
 }
 func serviceBinding() sandboxpolicy.Binding {
 	return sandboxpolicy.Binding{Runtime: "containerd", ContainerID: "exact-id", CgroupID: 42, CgroupPath: "/pod/container", PID: 10, MountNamespace: 99, PodUID: "pod-uid", PodName: "pod", Namespace: "ns", ContainerName: "app", Kind: "regular", PodLabels: map[string]string{"app": "test"}}
@@ -302,7 +306,7 @@ func TestServiceDrainsStartupChurnBeforeReady(t *testing.T) {
 		t.Fatal("startup hint not replayed")
 	}
 	// Close's last report is AgentStopping; the one before it is the replay's.
-	if stopping := capture.reports[len(capture.reports)-1]; stopping.Status.Conditions[0].Reason != sandboxpolicy.AgentStoppingReason {
+	if stopping := capture.reports[len(capture.reports)-1]; stopping.Status.Conditions[0].Reason != unfencedStopReason() {
 		t.Fatalf("close did not report AgentStopping: %+v", stopping.Status.Conditions)
 	}
 	first, last := capture.reports[0], capture.reports[len(capture.reports)-2]
