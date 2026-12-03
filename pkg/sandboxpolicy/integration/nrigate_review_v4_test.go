@@ -258,6 +258,17 @@ func strictRecordV4(b *nriTestBackend) bool {
 	return r != nil && r.strict
 }
 
+// unmarkedV4 reports whether the pod's mark is gone from the backend: an
+// UnmarkPod call that failed (a stale sequence) leaves the record and does
+// not count as recovery (Copilot review on #1178).
+func unmarkedV4(b *nriTestBackend) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, held := b.records["pod-uid"]
+	_, removed := b.removed["pod-uid"]
+	return !held && removed
+}
+
 // v4OutageRecovery refreshes every 5 s, at one sequence, until done() or
 // 80 refreshes, and returns when done() first held (-1: never).
 func v4OutageRecovery(s *Service, n *nriGate, clock *time.Time, start time.Time, done func() bool) time.Duration {
@@ -321,7 +332,7 @@ func TestReviewV4UnmarkOnFirstRefreshAfterOutage(t *testing.T) {
 		s.inputEpoch.Add(1)
 		seq := sandboxpolicy.Seq{Config: c.Seq.Config + 100, Input: s.inputEpoch.Load()}
 		s.podSeq = &seq
-		at := v4OutageRecovery(s, n, &clock, start, func() bool { return backend.count("UnmarkPod") > 0 })
+		at := v4OutageRecovery(s, n, &clock, start, func() bool { return backend.count("UnmarkPod") > 0 && unmarkedV4(backend) })
 		t.Logf("outage %v: unmarked at +%v", outage, at)
 		if at != outage {
 			t.Fatalf("outage %v: unmarked at +%v, want +%v (the first refresh after recovery)", outage, at, outage)
