@@ -120,10 +120,10 @@ func TestDnsGatewayFields(t *testing.T) {
 		gadgetcontext.WithDataOperators(ocihandler.OciHandler), gadgetcontext.WithName(dnsGatewayTraceName), gadgetcontext.WithOrasReadonlyTarget(ociStore))
 	operator, err := ocihandler.OciHandler.InstantiateDataOperator(gadgetCtx, api.ParamValues{"validate-metadata": "true", "pull": "missing", "annotate": ""})
 	require.NoError(t, err)
-	defer operator.Close(gadgetCtx)
+	defer func() { _ = operator.Close(gadgetCtx) }()
 	dnsOperator, err := newGatewayDnsOperator().InstantiateDataOperator(gadgetCtx, api.ParamValues{})
 	require.NoError(t, err)
-	defer dnsOperator.Close(gadgetCtx)
+	defer func() { _ = dnsOperator.Close(gadgetCtx) }()
 	dataSources := gadgetCtx.GetDataSources()
 	// The answer hook reads these as unsigned integers of any width; the gadget must keep them so.
 	f := lookupDNSFields(dataSources["dns"])

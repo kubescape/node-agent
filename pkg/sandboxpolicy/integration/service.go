@@ -188,6 +188,9 @@ type Service struct {
 	gateway atomic.Pointer[httpgateway.Manager]
 	// gatewayWG tracks the gateway startup retries.
 	gatewayWG sync.WaitGroup
+	// gatewayInputsVal reads the nameservers and the API server's addresses for bypass entries.
+	gatewayInputsOnce sync.Once
+	gatewayInputsVal  *gatewayInputs
 }
 
 // prepareInterval is the longest time between two slot preparations.

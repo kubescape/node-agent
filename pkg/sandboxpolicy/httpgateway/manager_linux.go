@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
@@ -42,6 +43,13 @@ type ManagerOptions struct {
 	// Rotation returns the root rotation state (nil: no rotation). An error
 	// keeps the last state read.
 	Rotation func(context.Context) (Rotation, error)
+	// KubernetesAPI returns the API server's ClusterIP and endpoint addresses
+	// with their ports, for the kubernetes-api bypass keyword (nil: none). An
+	// error keeps the last addresses read.
+	KubernetesAPI func(context.Context) ([]netip.AddrPort, error)
+	// DNSAnswers is where the gateway's DNS tracer delivers answers for the
+	// bypass names (nil: names never resolve).
+	DNSAnswers *dnscache.Hook
 	// RefreshInterval is the longest time between two reconciles (0: 5 s).
 	// Kick asks for one sooner.
 	RefreshInterval time.Duration
@@ -67,8 +75,22 @@ type Manager struct {
 	wg     sync.WaitGroup
 	kick   chan struct{}
 
+	// bypass is nil when the bypass map could not be opened.
+	bypass    *BypassWriter
+	bypassMap *BypassMap
+	names     *BypassDNS
+
 	mu       sync.Mutex
 	rotation Rotation
+	kubeAPI  []netip.AddrPort
+	// annotations is each bound pod's last parsed annotation, by pod UID.
+	annotations map[string]parsedBypass
+}
+
+// parsedBypass is a pod's annotation value and its parse, kept so errors are reported once per change.
+type parsedBypass struct {
+	value string
+	spec  BypassSpec
 }
 
 // StartManager loads the redirect and starts the loops. The pinned state of an
@@ -110,7 +132,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		}
 		return nil, err
 	}
-	m := &Manager{opts: opts, redirect: redirect, kick: make(chan struct{}, 1)}
+	m := &Manager{opts: opts, redirect: redirect, kick: make(chan struct{}, 1), annotations: map[string]parsedBypass{}}
 	m.rec = NewReconciler(redirect)
 	m.rec.StaticAI = opts.StaticAI
 	m.gate = NewHealthGate(opts.Gate, redirect, NetNSKiller{Redirect: redirect}, m.rec.States, opts.Now)
@@ -123,8 +145,27 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		m.statusChanged()
 	}
 
+	if bm, err := OpenBypassMap(opts.PinDir); err != nil {
+		// The redirect runs without bypass entries; the next start retries.
+		m.report(err)
+	} else {
+		m.bypassMap = bm
+		m.names = NewBypassDNS(BypassDNSOptions{Report: m.report, OnChange: func(id uint32) { m.report(m.bypass.Refresh(id)) }})
+		m.bypass = NewBypassWriter(bm, m.names.Cache())
+	}
+
 	runCtx, cancel := context.WithCancel(ctx)
 	m.cancel = cancel
+	if m.names != nil {
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			m.names.Run(runCtx)
+		}()
+		if opts.DNSAnswers != nil {
+			opts.DNSAnswers.Set(m.names.Answer)
+		}
+	}
 	if lookup != nil {
 		m.wg.Add(1)
 		go func() {
@@ -205,6 +246,9 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	before := m.rec.States()
 	states, err := m.rec.Apply(pods, m.gate.Status().RootFingerprint, rotation, m.opts.Now())
 	errs = append(errs, err)
+	if states != nil && m.bypass != nil {
+		errs = append(errs, m.applyBypass(ctx, states))
+	}
 	if states != nil {
 		bypass := m.gate.Status().PreAttachBypass
 		errs = append(errs, m.gate.Bound(ctx, states))
@@ -248,10 +292,94 @@ func (m *Manager) States() []PodState { return m.rec.States() }
 // GateStatus returns the health gate as it is now.
 func (m *Manager) GateStatus() GateStatus { return m.gate.Status() }
 
+// applyBypass writes the bypass entries of the bound pods.
+func (m *Manager) applyBypass(ctx context.Context, states []PodState) error {
+	var errs []error
+	pods := make([]BypassPod, 0, len(states))
+	dnsPods := make([]BypassDNSPod, 0, len(states))
+	needAPI := false
+	m.mu.Lock()
+	seen := map[string]bool{}
+	for _, st := range states {
+		if !st.Decision.Bound || st.BindingID == 0 {
+			continue
+		}
+		seen[st.Pod.UID] = true
+		parsed, ok := m.annotations[st.Pod.UID]
+		if !ok || parsed.value != st.Pod.Bypass {
+			parsed = parsedBypass{value: st.Pod.Bypass, spec: ParseBypass(st.Pod.Bypass)}
+			m.annotations[st.Pod.UID] = parsed
+			for _, e := range parsed.spec.Errors {
+				errs = append(errs, fmt.Errorf("httpgateway: pod %s/%s: %w", st.Pod.Namespace, st.Pod.Name, e))
+			}
+		}
+		off := bypassNamesOff(st.Pod)
+		pods = append(pods, BypassPod{BindingID: st.BindingID, UID: st.Pod.UID, Spec: parsed.spec, NamesOff: off})
+		dns := BypassDNSPod{BindingID: st.BindingID, NetNS: st.Pod.NetNSID, Servers: st.Pod.DNSServers}
+		if off == "" {
+			dns.Patterns = parsed.spec.Patterns()
+		}
+		dnsPods = append(dnsPods, dns)
+		needAPI = needAPI || parsed.spec.HasKubernetesAPI()
+	}
+	for uid := range m.annotations {
+		if !seen[uid] {
+			delete(m.annotations, uid)
+		}
+	}
+	m.mu.Unlock()
+	if needAPI && m.opts.KubernetesAPI != nil {
+		api, err := m.opts.KubernetesAPI(ctx)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("httpgateway: the API server's addresses: %w", err))
+		}
+		if err == nil || len(api) > 0 {
+			m.mu.Lock()
+			m.kubeAPI = api
+			m.mu.Unlock()
+		}
+	}
+	m.mu.Lock()
+	api := m.kubeAPI
+	m.mu.Unlock()
+	m.names.SetPods(dnsPods)
+	errs = append(errs, m.bypass.Apply(pods, api))
+	return errors.Join(errs...)
+}
+
+// bypassNamesOff says why a pod's bypass names cannot be resolved from its own answers ("" when they can).
+func bypassNamesOff(pod Pod) string {
+	switch {
+	case pod.HostNetwork:
+		return "the pod shares the node's network namespace, so its DNS answers cannot be told from other workloads'"
+	case pod.CanForgeDNS:
+		return "a container is privileged or has NET_ADMIN or SYS_ADMIN, so it could forge its own DNS answers"
+	case pod.NetNSID == 0:
+		return "the pod's network namespace is not known yet"
+	case len(pod.DNSServers) == 0:
+		return "the pod has no nameserver whose answers node-agent trusts"
+	}
+	return ""
+}
+
+// BypassCounts returns each bound pod's bypass counts, by pod UID.
+func (m *Manager) BypassCounts() map[string]BypassCounts {
+	if m.bypass == nil {
+		return nil
+	}
+	return m.bypass.Counts(m.names.Forged())
+}
+
 // Close stops the loops and releases the handles. The redirect keeps running
-// from its pins, with the bindings and gate values as they are.
+// from its pins, with the bindings, gate values and bypass entries as they are.
 func (m *Manager) Close() {
+	if m.names != nil && m.opts.DNSAnswers != nil {
+		m.opts.DNSAnswers.Set(nil)
+	}
 	m.cancel()
 	m.wg.Wait()
+	if m.bypassMap != nil {
+		_ = m.bypassMap.Close()
+	}
 	m.redirect.Close()
 }

@@ -52,20 +52,25 @@ func TestGatewayPods(t *testing.T) {
 	)
 	pods := []*corev1.Pod{
 		gatewayTestPod("agent", map[string]string{"app": "agent", "tier": "strict", "pod-template-hash": "5d4f8c"}, func(p *corev1.Pod) {
-			p.Annotations = map[string]string{httpgateway.PreparedAnnotation: "aa11,bb22"}
+			p.Annotations = map[string]string{httpgateway.PreparedAnnotation: "aa11,bb22", httpgateway.BypassAnnotation: "kubernetes-api, *.mongodb.net:27017"}
+			p.Spec.DNSConfig = &corev1.PodDNSConfig{Nameservers: []string{"10.0.0.53", "127.0.0.1"}}
 		}),
 		gatewayTestPod("hostnet", map[string]string{"app": "agent"}, func(p *corev1.Pod) {
 			p.Spec.HostNetwork = true
 			p.OwnerReferences[0].Kind, p.OwnerReferences[0].Name = "DaemonSet", "ds"
 		}),
-		gatewayTestPod("batch", map[string]string{"app": "batch"}, func(p *corev1.Pod) { p.OwnerReferences = nil }),
+		gatewayTestPod("batch", map[string]string{"app": "batch"}, func(p *corev1.Pod) {
+			p.OwnerReferences = nil
+			p.Spec.DNSPolicy = corev1.DNSDefault
+			p.Spec.InitContainers[0].SecurityContext = &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"NET_ADMIN"}}}
+		}),
 		gatewayTestPod("unselected", map[string]string{"app": "web"}, nil),
 		gatewayTestPod("finished", map[string]string{"app": "agent"}, func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }),
 	}
 	containers := []gatewayContainer{
-		{PodUID: "uid-agent", Name: "side", CgroupID: 12, PID: 2002},
-		{PodUID: "uid-agent", Name: "main", CgroupID: 11, PID: 2001},
-		{PodUID: "uid-hostnet", Name: "main", CgroupID: 21, PID: 3001},
+		{PodUID: "uid-agent", Name: "side", CgroupID: 12, PID: 2002, NetNS: 4026532001},
+		{PodUID: "uid-agent", Name: "main", CgroupID: 11, PID: 2001, NetNS: 4026532001},
+		{PodUID: "uid-hostnet", Name: "main", CgroupID: 21, PID: 3001, NetNS: 4026531840},
 		{PodUID: "uid-unselected", Name: "main", CgroupID: 31, PID: 4001},
 		{PodUID: "", Name: "main", CgroupID: 41, PID: 5001}, // not enriched yet
 	}
@@ -75,7 +80,15 @@ func TestGatewayPods(t *testing.T) {
 		}
 		return 0
 	}
-	got := gatewayPods(pods, map[string]map[string]string{"ns": {"sandboxed": "yes"}}, policies, containers, podCgroup, "/host/proc")
+	dns := gatewayDNS{Cluster: []netip.Addr{netip.MustParseAddr("10.96.0.10")}, Node: []netip.Addr{netip.MustParseAddr("192.168.1.2")}}
+	got := gatewayPods(pods, map[string]map[string]string{"ns": {"sandboxed": "yes"}}, policies, containers, podCgroup, "/host/proc", dns)
+	addrs := func(s ...string) []netip.Addr {
+		var out []netip.Addr
+		for _, a := range s {
+			out = append(out, netip.MustParseAddr(a))
+		}
+		return out
+	}
 
 	ref := func(uid string, generation int64) httpgateway.PolicyRef {
 		return httpgateway.PolicyRef{UID: uid, Generation: generation}
@@ -83,11 +96,13 @@ func TestGatewayPods(t *testing.T) {
 	want := []httpgateway.Pod{
 		{UID: "uid-agent", Namespace: "ns", Name: "agent", ControllerKind: "Deployment", ControllerName: "app", Prepared: "aa11,bb22",
 			Policies:  []httpgateway.Policy{{Ref: ref("p-app", 3)}, {Ref: ref("p-cluster", 2)}, {Ref: ref("p-deny", 1), Deny: true}, {Ref: ref("p-off", 9), Off: true}},
-			PodCgroup: 10, Containers: map[string]uint64{"main": 11, "side": 12}, NetNS: "/host/proc/2001/ns/net"},
-		{UID: "uid-batch", Namespace: "ns", Name: "batch", Policies: []httpgateway.Policy{{Ref: ref("p-init-only", 1)}}, Containers: map[string]uint64{}},
+			PodCgroup: 10, Containers: map[string]uint64{"main": 11, "side": 12}, NetNS: "/host/proc/2001/ns/net", NetNSID: 4026532001,
+			Bypass: "kubernetes-api, *.mongodb.net:27017", DNSServers: addrs("10.0.0.53", "10.96.0.10")},
+		{UID: "uid-batch", Namespace: "ns", Name: "batch", Policies: []httpgateway.Policy{{Ref: ref("p-init-only", 1)}}, Containers: map[string]uint64{},
+			DNSServers: addrs("192.168.1.2"), CanForgeDNS: true},
 		{UID: "uid-hostnet", Namespace: "ns", Name: "hostnet", ControllerKind: "DaemonSet", ControllerName: "ds",
 			Policies:   []httpgateway.Policy{{Ref: ref("p-app", 3)}, {Ref: ref("p-cluster", 2)}, {Ref: ref("p-off", 9), Off: true}},
-			Containers: map[string]uint64{"main": 21}, HostNetwork: true},
+			Containers: map[string]uint64{"main": 21}, HostNetwork: true, DNSServers: addrs("192.168.1.2")},
 	}
 	if !reflect.DeepEqual(got, want) {
 		for i := range got {

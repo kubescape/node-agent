@@ -6,6 +6,7 @@ package httpgateway
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -49,6 +50,14 @@ type Pod struct {
 	// NetNS is a path to the pod's network namespace, for example
 	// /proc/<pid>/ns/net of one of its containers ("" when not known).
 	NetNS string
+	// NetNSID is the inode of the pod's network namespace (0: not known); DNS answers are attributed by it.
+	NetNSID uint64
+	// Bypass is the value of BypassAnnotation ("" when absent).
+	Bypass string
+	// DNSServers are the nameservers the pod is configured with; only their answers resolve its bypass names.
+	DNSServers []netip.Addr
+	// CanForgeDNS: a container is privileged or has NET_ADMIN or SYS_ADMIN, so it could forge its own DNS answers.
+	CanForgeDNS bool
 }
 
 // Rotation is the root rotation state the operator publishes.

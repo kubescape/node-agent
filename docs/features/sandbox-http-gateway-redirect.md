@@ -274,6 +274,11 @@ order, IPv4 in its IPv6-mapped form (`::ffff:a.b.c.d`); an IPv4 prefix in
 matched, so it is always a key of `bindings`. `conns.pid` is the thread group
 id as the initial pid namespace sees it. `conns` is an LRU hash.
 
+The directory also holds the `bypass` map, which node-agent fills from each
+bound pod's `sandbox.kubescape.io/gateway-bypass` annotation; its layout and
+the lookup the connect programs must make are in
+`docs/features/sandbox-gateway-bypass.md`.
+
 The directory also holds the loader's own maps (`pending`, `cfg`, `stats`) and
 one `link_<program>` pin per attachment. They are not part of the contract.
 

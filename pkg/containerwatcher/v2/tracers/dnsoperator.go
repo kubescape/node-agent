@@ -172,7 +172,7 @@ func newDnsOperator(gatewayFields bool) operators.DataOperator {
 				numAnswersF.PutInt32(data, int32(len(msg.Answers)))
 
 				addresses, minTTL := answerAddresses(msg.Answers)
-				addressesF.PutString(data, strings.Join(addresses, ","))
+				_ = addressesF.PutString(data, strings.Join(addresses, ","))
 				// Always written when present: packet buffers are pooled.
 				if answerTTLF != nil {
 					if err := answerTTLF.PutUint32(data, minTTL); err != nil {

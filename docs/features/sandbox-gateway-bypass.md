@@ -8,14 +8,15 @@ and SSH keep working.
 
 node-agent parses the annotation of every bound pod, turns its entries into
 addresses, and writes them into the pinned `bypass` map. The code is in
-`pkg/sandboxpolicy/httpgateway` (`bypass*.go`).
+`pkg/sandboxpolicy/httpgateway` (`bypass*.go`) and
+`pkg/sandboxpolicy/dnscache`.
 
 The `bypass` map is separate from `exempt`, the node-wide ranges that are
 never redirected (cluster pod and service ranges, node addresses). A
 destination is left alone if either says so; neither replaces the other.
 
-**Status.** The writer is not run by the gateway manager yet, and the connect
-programs do not read the map yet. Until they do, the annotation has no effect on traffic. "Contract for the
+**Status.** node-agent fills the map, but the connect programs do not read it
+yet. Until they do, the annotation has no effect on traffic. "Contract for the
 connect hook" below describes what the programs must do.
 
 ## The annotation
@@ -64,14 +65,62 @@ most 64 distinct entries (the rest are skipped), and an entry at most 260
 bytes. Duplicate entries count once.
 
 A bad entry never fails the pod. It is skipped, the other entries still apply,
-and the error names the entry's position, the entry (quoted and cut to 64
-bytes) and the reason.
+and node-agent reports it once per annotation change, with the pod, the
+entry's position, the entry (quoted and cut to 64 bytes) and the reason.
+
+The annotation is read on every reconcile, so `kubectl annotate pod` applies
+within seconds without a restart. Removing an entry, or the annotation,
+removes its map entries on the next reconcile.
 
 ## Names
 
-A name or wildcard entry is resolved from a per-pod cache of the pod's own
-DNS answers (`BypassNames`). Until that cache is wired in, name entries are
-counted but write nothing.
+At `connect()` only an address is known, so a name has to become addresses.
+node-agent uses the addresses the pod itself resolved, so a CDN or geo DNS
+answer is the one the client got. It keeps a small cache per pod, fed by the
+gateway's own `trace_dns` instance through a hook that runs before the event
+queue. The cache keeps only names that match the pod's own annotation.
+
+An answer counts only when all of these hold:
+
+- it was received in the pod's own network namespace (attributed by the
+  namespace inode; a host-network pod gets no names);
+- it came from one of the pod's nameservers. These come from the pod's spec,
+  as the kubelet writes its `resolv.conf`: for `ClusterFirst`, the kubelet's
+  `clusterDNS` plus the ClusterIPs and endpoints of the `kube-system` service
+  behind it (with socket-level load balancing the answer comes from an
+  endpoint); for `Default`, the kubelet's `resolvConf` file; plus
+  `dnsConfig.nameservers`. Loopback is never trusted. The `resolv.conf`
+  inside the container is not read, because a process in the pod can rewrite
+  it;
+- it answers a query the same namespace sent to that nameserver within the
+  last 10 seconds, with the same transaction id, local port and name. The
+  query table holds 256 queries per namespace; a flood evicts only that
+  namespace's oldest.
+
+An answer is never shared with another pod, even one that lists the same name.
+
+**Forged answers.** A process with `CAP_NET_RAW` can send itself a packet
+that looks like it came from the nameserver; it loops back and is received.
+Such a packet is first seen leaving the pod with the nameserver's source
+address, which a real answer never does. When node-agent sees that, it drops
+every name the pod has learned, removes their map entries, and ignores the
+pod's answers for 10 minutes. The count is reported per pod. The packet can
+be delivered just before its outgoing copy is seen; its addresses are then
+removed a moment later. A process with `NET_ADMIN` or `SYS_ADMIN`, or a
+privileged container, could forge answers that are not seen leaving (a tun
+device, NAT rules), so for such a pod names are not resolved at all; its
+address entries still apply.
+
+**Bounds.** Each pod holds at most 64 names (a wildcard can match many), each
+name at most 16 addresses, and the node at most 16,384 names. An address
+expires after the answer's TTL, raised to 1 minute and capped at 15 minutes
+(5 minutes when the TTL is unknown). The expiry is written into the map too,
+so the kernel stops honouring an address on time even while node-agent is
+down. A sweep every 10 seconds removes expired entries.
+
+A connection made before a name's addresses are known goes to the gateway, as
+if the annotation were not there. A name on a shared CDN address bypasses
+every name on that address, because the map holds addresses.
 
 ## The bypass map
 
@@ -96,9 +145,9 @@ Each pod has at most 512 entries. Addresses, CIDRs and the API server's
 addresses are written first, so names cannot push them out. Entries past the
 cap, and writes that fail, are counted.
 
-`Apply` rewrites the whole map: entries of pods that are no longer bound,
-including those an earlier process left, are removed. `Refresh` rewrites one
-pod's entries after its names changed.
+The writer rewrites the whole map on every reconcile: entries of pods that are
+no longer bound, including those an earlier process left, are removed. A new
+answer rewrites only its pod's entries, at once, on the tracer's goroutine.
 
 ### Contract for the connect hook
 
@@ -120,15 +169,25 @@ counter the programs write; node-agent does not have one yet.
 
 ## Counts
 
-`BypassWriter.Counts` returns, per bound pod: valid and rejected entries,
+`Manager.BypassCounts` returns, per bound pod: valid and rejected entries,
 name entries and those with at least one live address, the pod's entries in
-the map, and entries dropped (cap or failed write). The policy node status
-has no field for them yet.
+the map, entries dropped (cap or failed write), why names are off, and how
+many forged answers were seen. The policy node status has no field for them
+yet.
+
+## Permissions
+
+The API server reads are cached for 30 seconds: `get` on the
+`default/kubernetes` service, `list` on services in `kube-system`, and `list`
+on `discovery.k8s.io` EndpointSlices in `default` and `kube-system`. node-agent
+also reads the kubelet's command line and config file through the host's
+`/proc` and root mount to learn `clusterDNS` and `resolvConf`.
 
 ## Tests
 
-`go test ./pkg/sandboxpolicy/httpgateway/` runs
-the parser (with `FuzzParseBypass`), the map layout and the writer against a
-fake map with the kernel's longest-prefix lookup, anywhere.
+`go test ./pkg/sandboxpolicy/httpgateway/ ./pkg/sandboxpolicy/dnscache/` runs
+the parser (with `FuzzParseBypass`), the map layout, the writer against a fake
+map with the kernel's longest-prefix lookup, and the name feed, anywhere.
 `TestBypassMapKernelLookup` checks the same cases against a real LPM trie and
-needs root and a bpffs at `/sys/fs/bpf`.
+needs root and a bpffs at `/sys/fs/bpf`. The integration package's tests cover
+the nameserver discovery and the API server's addresses with a fake client.

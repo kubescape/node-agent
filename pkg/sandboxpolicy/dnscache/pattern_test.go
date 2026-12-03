@@ -11,29 +11,28 @@ func TestMatch(t *testing.T) {
 		pattern, name string
 		want          bool
 	}{
-		{"api.anthropic.com", "api.anthropic.com", true},
-		{"api.anthropic.com", "API.Anthropic.com.", true},
-		{"api.anthropic.com", "x.api.anthropic.com", false},
-		{"*.openai.azure.com", "myres.openai.azure.com", true},
-		{"*.openai.azure.com", "a.b.openai.azure.com", true},
-		{"*.openai.azure.com", "openai.azure.com", false},
-		{"bedrock-runtime.*.amazonaws.com", "bedrock-runtime.us-east-1.amazonaws.com", true},
-		{"bedrock-runtime.*.amazonaws.com", "bedrock-runtime.a.b.amazonaws.com", false},
-		{"bedrock-runtime.*.amazonaws.com", "s3.us-east-1.amazonaws.com", false},
-		{"bedrock-runtime.eu-*.amazonaws.com", "bedrock-runtime.eu-west-1.amazonaws.com", true},
-		{"bedrock-runtime.eu-*.amazonaws.com", "bedrock-runtime.us-east-1.amazonaws.com", false},
-		{"*-aiplatform.googleapis.com", "us-central1-aiplatform.googleapis.com", true},
-		{"*-aiplatform.googleapis.com", "aiplatform.googleapis.com", false},
-		{"*.com", "a.com", false},
-		{"foo.*", "foo.com", false},
+		{"db.example.com", "db.example.com", true},
+		{"db.example.com", "DB.Example.com.", true},
+		{"db.example.com", "x.db.example.com", false},
+		{"*.mongodb.net", "shard0.mongodb.net", true},
+		{"*.mongodb.net", "SHARD0.mongodb.net.", true},
+		// "*" is exactly one label: neither zero nor two.
+		{"*.mongodb.net", "mongodb.net", false},
+		{"*.mongodb.net", "a.b.mongodb.net", false},
+		// A label boundary, not a string suffix.
+		{"*.mongodb.net", "evilmongodb.net", false},
+		{"*.mongodb.net", "x.evilmongodb.net", false},
+		// "*" only as the whole leading label.
+		{"db*.mongodb.net", "db1.mongodb.net", false},
+		{"db.*.net", "db.mongodb.net", false},
+		{"*.*.net", "a.b.net", false},
 		{"", "a.com", false},
 		{"*", "a.com", false},
-		{"*.openai.azure.com", "a_b.openai.azure.com", false},
-		{"*.openai.azure.com", "-a.openai.azure.com", false},
-		{"api.anthropic.com", "api..anthropic.com", false},
-		{"*.openai.azure.com", ".openai.azure.com", false},
-		{"*.openai.azure.com", "..openai.azure.com", false},
-		{"*.openai.azure.com", "a..openai.azure.com", false},
+		{"*.", "a.com", false},
+		{"*.mongodb.net", "a_b.mongodb.net", false},
+		{"*.mongodb.net", "-a.mongodb.net", false},
+		{"*.mongodb.net", ".mongodb.net", false},
+		{"db.example.com", "db..example.com", false},
 	}
 	for _, c := range cases {
 		if got := Match(c.pattern, c.name); got != c.want {
