@@ -1542,6 +1542,15 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			// A pod BindPodsAt binds first is ordered from its sequence.
 			next.sequenced, next.lastSeq = true, *seq
 			delete(b.removed, p.CgroupID)
+		case current == nil:
+			// Main's sequence-less bind of a cgroup a sequenced write
+			// removed is not refused (it binds the pod), but it keeps that
+			// removal's order: a classification older than the removal
+			// cannot loosen it (Copilot #1162 round 3).
+			if last, ok := b.removed[p.CgroupID]; ok {
+				next.sequenced, next.lastSeq = true, last
+				delete(b.removed, p.CgroupID)
+			}
 		}
 		if next.sequenced {
 			next.strict, next.policies = strict, policies
@@ -1890,13 +1899,18 @@ func (b *nodeOwner[C]) ConfirmPod(uid types.UID, cgroupID uint64, plan sandboxpo
 // by sequence. With no record, it removes only a pending mark a previous run
 // left on cgroupID (adopted), never an entry on a policy slot. While the
 // instance is not ready, the record waits for the unbind (pendingUnbind) and
-// the call returns an error. See PodGate.ReleasePod for the tombstone
-// contract.
+// the call returns an error. A release of another cgroup than the record's
+// (an older sandbox of the pod, which has moved since) leaves the record: as
+// with no record, only a previous run's pending mark on cgroupID goes. See
+// PodGate.ReleasePod for the tombstone contract.
 func (b *nodeOwner[C]) ReleasePod(ctx context.Context, uid types.UID, cgroupID uint64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.removed, cgroupID)
 	p := b.pods[uid]
+	if p != nil && cgroupID != 0 && p.pod.CgroupID != cgroupID {
+		p = nil // not this release's sandbox (Copilot #1162 round 3)
+	}
 	if p == nil && cgroupID == 0 {
 		return nil
 	}

@@ -1321,6 +1321,79 @@ func TestOwedUnbindMovedTakeBack(t *testing.T) {
 	}
 }
 
+// Copilot #1162 round 3 (a): after an unmark at (9,9), main's sequence-less
+// BindPods binds the cgroup again (never refused), but the record keeps the
+// removal's order: an older Audit classification at (6,6) cannot loosen it,
+// and a newer one can.
+func TestMainRebindKeepsTheRemovalOrder(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, privAuditPlan}); err != nil {
+		t.Fatal(err)
+	}
+	mustMark(t, b, strictPlan, seq(5, 5))
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(9, 9)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}); err != nil {
+		t.Fatal(err)
+	}
+	strictKey, _ := Combination(strictPlan)
+	if p := b.pods["u"]; p == nil || p.combination != strictKey || i.entries[podCgroup].Slot != b.slots[strictKey] {
+		t.Fatalf("main binds the pod again: %+v", p)
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(6, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+		t.Fatalf("an Audit classification older than the removal: %v", err)
+	}
+	if p := b.pods["u"]; p.combination != strictKey || i.entries[podCgroup].Slot != b.slots[strictKey] {
+		t.Fatalf("the Strict binding stays: %+v", p)
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(10, 10)); err != nil {
+		t.Fatal(err)
+	}
+	auditKey, _ := Combination(privAuditPlan)
+	if p := b.pods["u"]; p.combination != auditKey {
+		t.Fatalf("a newer classification applies: %+v", p)
+	}
+}
+
+// Copilot #1162 round 3 (b): a delayed ReleasePod for an older sandbox's
+// cgroup leaves the pod's current record and binding; a release of the
+// current cgroup removes it.
+func TestReleasePodOfAnOlderCgroup(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	if err := b.MarkPod(ctx, testPodBinding("u", podCgroup+1, strictPlan), seq(5, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ReleasePod(ctx, "u", podCgroup); err != nil {
+		t.Fatal(err)
+	}
+	if p := b.pods["u"]; p == nil || p.pendingUnbind || p.released {
+		t.Fatalf("the current record stays: %+v", p)
+	}
+	if _, ok := i.entries[podCgroup+1]; !ok {
+		t.Fatal("the current binding stays")
+	}
+	if c := b.ConfirmPod("u", podCgroup+1, strictPlan); c.State != sandboxpolicy.PodSectionConfirmed {
+		t.Fatalf("ConfirmPod %+v", c)
+	}
+	if err := b.ReleasePod(ctx, "u", podCgroup+1); err != nil || b.pods["u"] != nil {
+		t.Fatalf("its own release: %v %+v", err, b.pods["u"])
+	}
+	if _, ok := i.entries[podCgroup+1]; ok {
+		t.Fatal("released")
+	}
+}
+
 // A replacement carries a pending mark as a mark (PendingSlot, its class),
 // never as its target slot: in place (a new instance on the same state) and
 // with a new instance's initial bindings.
