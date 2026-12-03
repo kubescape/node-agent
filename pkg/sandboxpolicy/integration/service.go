@@ -1382,7 +1382,62 @@ func (s *Service) bindGatePods(ctx context.Context, gate *podGate) bool {
 	seq := sandboxpolicy.Seq{Config: configSeq, Input: epoch}
 	s.podPods, s.podQoS, s.podStarted, s.podPlans, s.podSeq = got.scheduled, got.qos, got.started, plans, &seq
 	s.podPollErr = ""
-	return s.bindPodPlans(ctx, got.scheduled, got.qos, got.started, plans, false)
+	bound := s.bindPodPlans(ctx, got.scheduled, got.qos, got.started, plans, false)
+	s.unmarkDeselected(ctx, gate, got.scheduled, plans, epoch)
+	return bound
+}
+
+// unmarkDeselected unmarks the pods a refresh bound before that are still
+// scheduled and now authoritatively Unselected: their last policy was
+// deleted, disabled, or no longer selects them (owner batch 8, Copilot
+// #1165 4790513686; supersedes design §5's keep-until-gone for this case).
+// Each such pod is classified (ClassifyPod) from this refresh's own pod list
+// at its input epoch, so the unmark carries the sequence of the data that
+// decided it. Only PodUnselected unmarks: a pod with a plan (or an empty
+// one: incomplete input) is not looked at, Unknown keeps the binding, and a
+// pod missing from the pod list (an informer miss) is never classified. The
+// unmarks are queued on the pods' workers (podGate.unmarkDeselected) and
+// not awaited.
+func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled []sandboxpolicy.Binding, plans map[types.UID]sandboxpolicy.Plan, epoch uint64) {
+	candidates := gate.deselectCandidates()
+	if len(candidates) == 0 {
+		return
+	}
+	type pod struct {
+		ref   sandboxpolicy.NRIPod
+		facts sandboxpolicy.PodFacts
+	}
+	pods := map[types.UID]*pod{}
+	var order []types.UID
+	for _, b := range scheduled {
+		if _, candidate := candidates[b.PodUID]; !candidate {
+			continue
+		}
+		if _, planned := plans[b.PodUID]; planned {
+			continue
+		}
+		p := pods[b.PodUID]
+		if p == nil {
+			p = &pod{ref: sandboxpolicy.NRIPod{UID: b.PodUID, Namespace: b.Namespace, Name: b.PodName},
+				facts: sandboxpolicy.PodFacts{UID: b.PodUID, Labels: b.PodLabels, NamespaceLabels: b.NamespaceLabels}}
+			pods[b.PodUID] = p
+			order = append(order, b.PodUID)
+		}
+		p.facts.Containers = append(p.facts.Containers, sandboxpolicy.PodContainer{Name: b.ContainerName, Kind: b.Kind})
+	}
+	for _, uid := range order {
+		p := pods[uid]
+		c := s.Controller.ClassifyPod(ctx, sandboxpolicy.ClassifyRequest{Pod: p.ref}, sandboxpolicy.PodSource{
+			// The data is this refresh's capture, read at epoch.
+			InputEpoch: func() uint64 { return epoch },
+			Lookup: func(namespace, name string) (sandboxpolicy.PodFacts, bool) {
+				return p.facts, namespace == p.ref.Namespace && name == p.ref.Name
+			},
+		})
+		if c.Class == sandboxpolicy.PodUnselected && !c.Exempt {
+			gate.unmarkDeselected(uid, c.Seq)
+		}
+	}
 }
 
 // bindGatePodPlans is the start gate's end of bindPodPlans: it merges the

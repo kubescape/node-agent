@@ -35,6 +35,8 @@ func expandIdentity(spec api.PolicySpec) (api.PolicySpec, identityReport, error)
 		return spec, report, nil
 	}
 	spec.Identity = nil
+	report.Section = true
+	report.EnforceOverride = id.DefaultMode == api.RuleEnforce || slices.ContainsFunc(id.Rules, func(r api.IdentityRule) bool { return r.Mode == api.RuleEnforce })
 	if id.Default != api.ActionAllow && id.Default != api.ActionDeny {
 		return spec, report, fmt.Errorf("identity requires an allow/deny default")
 	}
@@ -164,6 +166,13 @@ type identityReport struct {
 	OtherProcess map[string]bool
 	// Provisioned names the generated allow rules of provisioned files.
 	Provisioned map[string]bool
+	// Section: the policy had an identity section, which expandIdentity
+	// removes (the start gate's gateStrict reads it).
+	Section bool
+	// EnforceOverride: a rule or the default of the identity section
+	// overrides the policy mode to enforce, including one that expands to
+	// nothing (the default, imds or envRead false).
+	EnforceOverride bool
 }
 
 // environPaths are the environ files of a process and of its threads, under

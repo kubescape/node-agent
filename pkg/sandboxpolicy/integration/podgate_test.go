@@ -614,6 +614,13 @@ func TestPodGateUnmarkStaleRetryIsDone(t *testing.T) {
 // loaded its policy, and backend.
 func gateTestService(t *testing.T, backend *fakeGateBackend) *Service {
 	t.Helper()
+	s, _ := gateTestServiceClient(t, backend)
+	return s
+}
+
+// gateTestServiceClient is gateTestService, with the policies' client.
+func gateTestServiceClient(t *testing.T, backend *fakeGateBackend) (*Service, *dynamicfake.FakeDynamicClient) {
+	t.Helper()
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{sandboxpolicy.PolicyGVR: "SandboxPolicyList", sandboxpolicy.ClusterPolicyGVR: "ClusterSandboxPolicyList", sandboxpolicy.ClassesGVR: "SandboxPolicyClassesList"})
 	p := &unstructured.Unstructured{Object: map[string]any{"apiVersion": api.SchemeGroupVersion.String(), "kind": "SandboxPolicy", "metadata": map[string]any{"name": "priv", "namespace": "ns", "uid": "policy-uid", "generation": int64(1)}, "spec": map[string]any{"selector": map[string]any{"podSelector": map[string]any{}}, "mode": "enforce", "containers": []any{"*"}, "privilege": map[string]any{"default": "allow", "rules": []any{map[string]any{"name": "no-chroot", "action": "deny", "target": map[string]any{"syscall": []any{"chroot"}}}}}}}}
 	if _, err := client.Resource(sandboxpolicy.PolicyGVR).Namespace("ns").Create(t.Context(), p, metav1.CreateOptions{}); err != nil {
@@ -646,7 +653,7 @@ func gateTestService(t *testing.T, backend *fakeGateBackend) *Service {
 				return 0, errors.New("no such cgroup")
 			}
 			return 77, nil
-		}}
+		}}, client
 }
 
 // mainSequence runs main's pod binding steps: two bindPods (as one refresh
