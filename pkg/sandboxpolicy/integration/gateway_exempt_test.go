@@ -164,10 +164,66 @@ func TestSkipMeshProxyBeforeTheManager(t *testing.T) {
 	if got := s.meshProxyCgroups(); len(got) != 0 {
 		t.Errorf("no container collection: %v", got)
 	}
-	for name, want := range map[string]bool{"istio-proxy": true, "linkerd-proxy": true, "istio-init": false, "app": false} {
-		if meshProxyContainers[name] != want {
-			t.Errorf("%s: mesh proxy %v", name, !want)
+}
+
+func meshPod(name string, annotations, labels map[string]string) *corev1.Pod {
+	p := exemptPod(name, "Running", false, "10.0.0.5")
+	p.Annotations, p.Labels = annotations, labels
+	return p
+}
+
+// A container with a mesh proxy's name is a mesh proxy only when its pod carries that mesh's mark.
+func TestMeshProxyNeedsTheInjectionMark(t *testing.T) {
+	istio := meshPod("i", map[string]string{"sidecar.istio.io/status": `{"containers":["istio-proxy"]}`}, nil)
+	linkerdAnn := meshPod("la", map[string]string{"linkerd.io/proxy-version": "edge-26.11.1"}, nil)
+	linkerdLabel := meshPod("ll", nil, map[string]string{"linkerd.io/control-plane-ns": "linkerd"})
+	plain := meshPod("p", map[string]string{"other": "x"}, map[string]string{"app": "x"})
+	for name, tc := range map[string]struct {
+		pod       *corev1.Pod
+		container string
+		want      bool
+	}{
+		"istio pod, istio-proxy":                  {istio, "istio-proxy", true},
+		"linkerd pod by annotation":               {linkerdAnn, "linkerd-proxy", true},
+		"linkerd pod by label":                    {linkerdLabel, "linkerd-proxy", true},
+		"no mark, istio-proxy":                    {plain, "istio-proxy", false},
+		"no mark, linkerd-proxy":                  {plain, "linkerd-proxy", false},
+		"linkerd mark does not cover istio-proxy": {linkerdAnn, "istio-proxy", false},
+		"istio mark does not cover linkerd-proxy": {istio, "linkerd-proxy", false},
+		"istio pod, another container":            {istio, "app", false},
+		"no pod":                                  {nil, "istio-proxy", false},
+	} {
+		if got := meshProxyOf(tc.pod, tc.container); got != tc.want {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
 		}
+	}
+	// The cluster-wide cache keeps the marks and nothing else.
+	slim, _ := slimPod(meshPod("s", map[string]string{"sidecar.istio.io/status": "x", "big": "y"}, map[string]string{"linkerd.io/control-plane-ns": "linkerd", "app": "z"}))
+	sp := slim.(*corev1.Pod)
+	if len(sp.Annotations) != 1 || len(sp.Labels) != 1 || sp.Annotations["sidecar.istio.io/status"] != "x" || sp.Labels["linkerd.io/control-plane-ns"] != "linkerd" {
+		t.Errorf("slim pod metadata %v %v", sp.Annotations, sp.Labels)
+	}
+
+	// Through the watch's cache, as the skip writers ask.
+	client := fake.NewClientset(istio, plain)
+	e := &gatewayExempt{table: httpgateway.NewExemptTable(), report: func(err error) { t.Error(err) }}
+	if e.meshProxy("ns", "i", "istio-proxy") {
+		t.Error("answered before the watch")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.watchPods(ctx, client); err != nil {
+		t.Fatal(err)
+	}
+	if !e.meshProxy("ns", "i", "istio-proxy") {
+		t.Error("injected istio-proxy not a mesh proxy")
+	}
+	if e.meshProxy("ns", "p", "istio-proxy") || e.meshProxy("ns", "gone", "istio-proxy") {
+		t.Error("istio-proxy without the mark, or of an unknown pod, is a mesh proxy")
+	}
+	var none *gatewayExempt
+	if none.meshProxy("ns", "i", "istio-proxy") {
+		t.Error("a nil cache answered")
 	}
 }
 
@@ -185,5 +241,35 @@ func TestRedirectExemptRanges(t *testing.T) {
 	set, bad := redirectExemptRanges([]string{"10.96.0.0/12"}, []netip.Addr{netip.MustParseAddr("10.96.0.1")}, []string{"198.51.100.0/24", "nope"})
 	if !slices.Equal(set, prefixes("10.96.0.0/12", "10.96.0.1/32", "198.51.100.0/24")) || !slices.Equal(bad, []string{"nope"}) {
 		t.Errorf("set %v bad %v", set, bad)
+	}
+}
+
+// The reconcile's skip set holds only mesh proxies whose pod carries the mark.
+func TestMeshProxyCgroups(t *testing.T) {
+	istio := meshPod("i", map[string]string{"sidecar.istio.io/status": "x"}, nil)
+	plain := meshPod("p", nil, nil)
+	e := &gatewayExempt{table: httpgateway.NewExemptTable(), report: func(err error) { t.Error(err) }}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.watchPods(ctx, fake.NewClientset(istio, plain)); err != nil {
+		t.Fatal(err)
+	}
+	containers := &containercollection.ContainerCollection{}
+	add := func(id uint64, pod, name string) {
+		c := &containercollection.Container{CgroupID: id}
+		c.Runtime.ContainerID = name + pod
+		c.K8s.Namespace, c.K8s.PodName, c.K8s.ContainerName = "ns", pod, name
+		containers.AddContainer(c)
+	}
+	add(1, "i", "istio-proxy")
+	add(2, "i", "app")
+	add(3, "p", "istio-proxy") // named like the proxy, no mark
+	s := &Service{options: ServiceOptions{Containers: containers}}
+	if got := s.meshProxyCgroups(); len(got) != 0 {
+		t.Errorf("before the pod cache: %v", got)
+	}
+	s.gatewayPodCache.Store(e)
+	if got := s.meshProxyCgroups(); len(got) != 1 || !got[1] {
+		t.Errorf("skip set %v, want only cgroup 1", got)
 	}
 }

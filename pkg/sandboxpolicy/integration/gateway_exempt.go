@@ -14,8 +14,59 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
-// Mesh proxy containers: their own connections are never redirected.
-var meshProxyContainers = map[string]bool{"istio-proxy": true, "linkerd-proxy": true}
+// meshMark is what a mesh's injector sets on a pod it injected: an
+// annotation, or a label (one is enough).
+type meshMark struct {
+	annotations, labels []string
+}
+
+// Mesh proxy containers, by name, and the mark their pod must carry: a
+// container is skipped only when its pod was injected by that mesh.
+var meshProxyContainers = map[string]meshMark{
+	"istio-proxy":   {annotations: []string{"sidecar.istio.io/status"}},
+	"linkerd-proxy": {annotations: []string{"linkerd.io/proxy-version"}, labels: []string{"linkerd.io/control-plane-ns"}},
+}
+
+// injected reports whether the pod carries the mark.
+func (m meshMark) injected(annotations, labels map[string]string) bool {
+	for _, k := range m.annotations {
+		if annotations[k] != "" {
+			return true
+		}
+	}
+	for _, k := range m.labels {
+		if labels[k] != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// meshProxyOf reports whether a container of the pod is a mesh proxy the pod's mesh injected.
+func meshProxyOf(pod *corev1.Pod, container string) bool {
+	mark, ok := meshProxyContainers[container]
+	return ok && pod != nil && mark.injected(pod.Annotations, pod.Labels)
+}
+
+// meshKeys returns the subset of m that a mesh mark reads.
+func meshKeys(m map[string]string, labels bool) map[string]string {
+	var out map[string]string
+	for _, mark := range meshProxyContainers {
+		keys := mark.annotations
+		if labels {
+			keys = mark.labels
+		}
+		for _, k := range keys {
+			if v, ok := m[k]; ok {
+				if out == nil {
+					out = map[string]string{}
+				}
+				out[k] = v
+			}
+		}
+	}
+	return out
+}
 
 // gatewayExempt feeds the exempt table: every pod's addresses from a
 // cluster-wide pod watch and every node's from the Node watch, one source
@@ -23,6 +74,21 @@ var meshProxyContainers = map[string]bool{"istio-proxy": true, "linkerd-proxy": 
 type gatewayExempt struct {
 	table  *httpgateway.ExemptTable
 	report func(error)
+	// pods is the watch's cache, which also answers the mesh marks (nil before the watch).
+	pods cache.Indexer
+}
+
+// meshProxy reports whether a container is a mesh proxy its pod's mesh injected.
+func (e *gatewayExempt) meshProxy(namespace, pod, container string) bool {
+	if e == nil || e.pods == nil {
+		return false
+	}
+	obj, ok, err := e.pods.GetByKey(namespace + "/" + pod)
+	if err != nil || !ok {
+		return false
+	}
+	p, _ := obj.(*corev1.Pod)
+	return meshProxyOf(p, container)
 }
 
 // podPrefixes returns a pod's own addresses as /32 and /128 entries. A
@@ -55,16 +121,17 @@ func hostPrefixes(ips []string) []netip.Prefix {
 	return out
 }
 
-// slimPod keeps only what the exempt table reads, so the cluster-wide cache stays small.
+// slimPod keeps only what the exempt table and the mesh marks read, so the cluster-wide cache stays small.
 func slimPod(obj any) (any, error) {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
 		return obj, nil
 	}
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace, UID: pod.UID, ResourceVersion: pod.ResourceVersion},
-		Spec:       corev1.PodSpec{HostNetwork: pod.Spec.HostNetwork},
-		Status:     corev1.PodStatus{Phase: pod.Status.Phase, PodIP: pod.Status.PodIP, PodIPs: pod.Status.PodIPs},
+		ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace, UID: pod.UID, ResourceVersion: pod.ResourceVersion,
+			Annotations: meshKeys(pod.Annotations, false), Labels: meshKeys(pod.Labels, true)},
+		Spec:   corev1.PodSpec{HostNetwork: pod.Spec.HostNetwork},
+		Status: corev1.PodStatus{Phase: pod.Status.Phase, PodIP: pod.Status.PodIP, PodIPs: pod.Status.PodIPs},
 	}, nil
 }
 
@@ -124,5 +191,6 @@ func (e *gatewayExempt) watchPods(ctx context.Context, client kubernetes.Interfa
 	if !cache.WaitForCacheSync(waitCtx.Done(), informer.HasSynced) {
 		return fmt.Errorf("the cluster-wide pod cache did not sync")
 	}
+	e.pods = informer.GetIndexer()
 	return nil
 }

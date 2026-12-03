@@ -119,7 +119,12 @@ cluster would break, and its own connections must not be attributed to the
 app. node-agent writes a `skip` entry for the cgroup of every running
 `istio-proxy` and `linkerd-proxy` container, native sidecar init containers
 included, from its container start events, and removes it when the container
-stops. Each reconcile also rewrites the map from the running containers. The
+stops. The name alone is not enough: the pod must also carry the mark its
+mesh's injector sets, the annotation `sidecar.istio.io/status` for
+`istio-proxy`, and the annotation `linkerd.io/proxy-version` or the label
+`linkerd.io/control-plane-ns` for `linkerd-proxy`. A container with one of the
+names in a pod without its mesh's mark is redirected like any other. The marks
+are read from the cluster-wide pod watch, which keeps those keys. Each reconcile also rewrites the map from the running containers. The
 connect programs look at the task's own cgroup in `skip` before they look for
 a binding, so the pod cgroup stays bound and a container that starts later is
 still covered.

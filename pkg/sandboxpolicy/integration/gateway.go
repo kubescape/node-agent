@@ -275,6 +275,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		stopWatch()
 		return err
 	}
+	s.gatewayPodCache.Store(exempt)
 	manager, err := httpgateway.StartManager(ctx, httpgateway.ManagerOptions{
 		PinDir:       filepath.Join(root, gatewayPinDir),
 		CgroupRoot:   filepath.Join(host.HostRoot, "sys/fs/cgroup"),
@@ -396,8 +397,9 @@ func (s *Service) meshProxyCgroups() map[uint64]bool {
 	if s.options.Containers == nil {
 		return out
 	}
+	pods := s.gatewayPodCache.Load()
 	s.options.Containers.ContainerRange(func(c *containercollection.Container) {
-		if c != nil && c.CgroupID != 0 && meshProxyContainers[c.K8s.ContainerName] {
+		if c != nil && c.CgroupID != 0 && pods.meshProxy(c.K8s.Namespace, c.K8s.PodName, c.K8s.ContainerName) {
 			out[c.CgroupID] = true
 		}
 	})
@@ -405,9 +407,13 @@ func (s *Service) meshProxyCgroups() map[uint64]bool {
 }
 
 // skipMeshProxy writes or removes a mesh proxy container's skip entry as it starts or stops.
+// A container with a mesh proxy's name is skipped only when its pod carries that mesh's injection mark.
 func (s *Service) skipMeshProxy(ev containercollection.PubSubEvent) {
 	c := ev.Container
-	if c == nil || c.CgroupID == 0 || !meshProxyContainers[c.K8s.ContainerName] {
+	if c == nil || c.CgroupID == 0 {
+		return
+	}
+	if _, named := meshProxyContainers[c.K8s.ContainerName]; !named {
 		return
 	}
 	manager := s.gateway.Load()
@@ -416,6 +422,10 @@ func (s *Service) skipMeshProxy(ev containercollection.PubSubEvent) {
 	}
 	switch ev.Type {
 	case containercollection.EventTypeAddContainer:
+		// Skipped only when the pod's mesh injected it.
+		if !s.gatewayPodCache.Load().meshProxy(c.K8s.Namespace, c.K8s.PodName, c.K8s.ContainerName) {
+			return
+		}
 		if err := manager.SkipContainer(c.CgroupID, true); err != nil {
 			s.report(fmt.Errorf("sandbox gateway: skip mesh proxy %s/%s: %w", c.K8s.Namespace, c.K8s.PodName, err))
 		}
