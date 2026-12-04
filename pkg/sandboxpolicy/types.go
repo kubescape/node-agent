@@ -350,13 +350,16 @@ type PodGate interface {
 	// pending (instance not ready) returns the same pending error, never
 	// nil and never ErrStaleSequence: nil means the binding is removed. A
 	// retry at the sequence of a removal that completed (its record gone,
-	// whichever call finished it) returns nil: done.
+	// whichever call finished it) returns nil: done. The initiating
+	// unmark's sequence stays a retry (pending or done) after a newer
+	// refresh advanced or completed its removal; an older one is stale.
 	// With no record, it only
 	// records the removal's order
 	// (a later stale mark is refused); a previous run's mark on cgroupID is
 	// never dropped by UnmarkPod, on any call: Synchronize's proof
 	// (SetNRISynced), the gone proof or a committed entry decides it. A
-	// released pod (its removal under way) returns nil.
+	// released pod (its removal under way) returns nil once its unbind
+	// ran, and the pending error while it cannot run yet.
 	UnmarkPod(ctx context.Context, uid types.UID, cgroupID uint64, seq Seq) error
 	// ReleasePod removes the pod's binding, pending or bound, whatever the
 	// sequence: the pod's last sandbox is gone. With no record, it removes
