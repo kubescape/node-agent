@@ -50,13 +50,13 @@ func TestReviewV3SectionFailureMemoized(t *testing.T) {
 	backend.mu.Lock()
 	backend.markErr = errors.New("section not ready")
 	backend.mu.Unlock()
-	s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+	s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	backend.mu.Lock()
 	backend.markErr = nil
 	backend.mu.Unlock()
 	marks := backend.count("MarkPod")
 	for range 3 {
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	backend.mu.Lock()
 	r := backend.records["pod-uid"]
@@ -107,7 +107,7 @@ func TestReviewV3TransientUnknownMemoized(t *testing.T) {
 	seq := sandboxpolicy.Seq{Config: c.Seq.Config + 100, Input: s.inputEpoch.Load()}
 	s.podSeq = &seq
 	for range 4 {
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	backend.mu.Lock()
 	_, kept := backend.records["pod-uid"]
@@ -148,7 +148,7 @@ func TestReviewV3ControlNoFailure(t *testing.T) {
 	seq := sandboxpolicy.Seq{Config: c.Seq.Config + 100, Input: s.inputEpoch.Load()}
 	s.podSeq = &seq
 	for range 4 {
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	backend.mu.Lock()
 	_, kept := backend.records["pod-uid"]
@@ -193,7 +193,7 @@ func TestReviewV3TransientUnknownKeepsAudit(t *testing.T) {
 	seq := sandboxpolicy.Seq{Config: c.Seq.Config + 100, Input: s.inputEpoch.Load()}
 	s.podSeq = &seq
 	for range 4 {
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	backend.mu.Lock()
 	r := backend.records["pod-uid"]

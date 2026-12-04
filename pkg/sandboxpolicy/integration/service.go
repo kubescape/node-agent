@@ -1223,12 +1223,15 @@ func (s *Service) pollPods(ctx context.Context) {
 // bindPodPlans reports whether every pod binding is in place: no error and
 // no pod cgroup still awaited.
 func (s *Service) bindPodPlans(ctx context.Context, scheduled []sandboxpolicy.Binding, qos map[types.UID]corev1.PodQOSClass, apiStarted map[types.UID]bool, known map[types.UID]sandboxpolicy.Plan, poll bool) bool {
-	if gate := s.gate.Load(); gate != nil {
+	gate := s.gate.Load()
+	unlock := func() {}
+	if gate != nil {
 		// From the pod cgroup lookup to afterBind, no pod gate worker writes
 		// (podGate.writeMu): a release or a new sandbox's mark decided
 		// meanwhile is written after this snapshot, never under it.
 		gate.writeMu.Lock()
-		defer gate.writeMu.Unlock()
+		unlock = sync.OnceFunc(gate.writeMu.Unlock)
+		defer unlock()
 	}
 	binder := s.backend.(sandboxpolicy.PodBinder)
 	plans := make(map[types.UID]sandboxpolicy.Plan, len(known))
@@ -1284,8 +1287,14 @@ func (s *Service) bindPodPlans(ctx context.Context, scheduled []sandboxpolicy.Bi
 	s.mu.Lock()
 	s.podCgroups = podCgroups
 	s.mu.Unlock()
-	if gate := s.gate.Load(); gate != nil {
-		return s.bindGatePodPlans(ctx, gate, pods, apiStarted, poll) && !polling && !unresolved
+	if gate != nil {
+		bound := s.bindGatePodPlans(ctx, gate, pods, apiStarted, poll)
+		// The reclassification awaits pod gate workers, which write under
+		// writeMu shared: it runs after the exclusive section (Copilot #1176
+		// 4792357705, review b M3).
+		unlock()
+		s.reclassifyNRIPods(ctx, pods, poll)
+		return bound && !polling && !unresolved
 	}
 	if err := binder.BindPods(ctx, pods); err != nil {
 		// The poll runs every 50 ms: report a repeated error once.
@@ -1448,17 +1457,6 @@ func (s *Service) bindGatePodPlans(ctx context.Context, gate *podGate, pods []sa
 		return false // the gate was turned on after the last bindPods
 	}
 	seq := *s.podSeq
-	if n := s.nriGate; n != nil && !poll {
-		// The pods this bind sends with a plan. Every other marked pod is
-		// reclassified: one the API never lists (S3 review v1 LOW 7), and one
-		// it lists with no plan, such as a pod its policy no longer selects,
-		// which only reclassification unmarks (S5 review v2 N1).
-		bound := make(map[types.UID]bool, len(pods))
-		for _, p := range pods {
-			bound[p.PodUID] = true
-		}
-		n.reclassifyUnbound(ctx, bound, seq)
-	}
 	_, _, _, started, containerPaths := s.podCgroupLayout()
 	pods, releases := gate.merge(pods, seq, func(uid types.UID, path string) bool {
 		return started[uid] || apiStarted[uid] || underPod(containerPaths, path)
@@ -1490,6 +1488,31 @@ func (s *Service) bindGatePodPlans(ctx context.Context, gate *podGate, pods []sa
 	// The section backend tracks the failure per section (a stale write
 	// alone does not hold its Settle back).
 	return true
+}
+
+// reclassifyNRIPods reclassifies the NRI-marked pods that a refresh's
+// bindPodPlans did not send with a plan (pods, before the merge): one the
+// API never lists (S3 review v1 LOW 7), and one it lists with no plan, such
+// as a pod its policy no longer selects, which only reclassification
+// unmarks (S5 review v2 N1). The poll never reclassifies.
+//
+// It runs after the bind, outside writeMu (Copilot #1176 4792357705): its
+// marks and unmarks are pod gate jobs, which take writeMu shared, and it
+// awaits them. The bind does not need it first: merge leaves out an NRI
+// entry whose plan is older than the refresh's sequence (missing never
+// removes a start gate record), and every write the reclassification makes
+// is at its own classification's sequence, read after the refresh's, so
+// never older than the bind's.
+func (s *Service) reclassifyNRIPods(ctx context.Context, pods []sandboxpolicy.PodBinding, poll bool) {
+	n := s.nriGate
+	if n == nil || poll || s.podSeq == nil {
+		return
+	}
+	bound := make(map[types.UID]bool, len(pods))
+	for _, p := range pods {
+		bound[p.PodUID] = true
+	}
+	n.reclassifyUnbound(ctx, bound, *s.podSeq)
 }
 
 // reportAdoptedWithoutPolicy reports the kernel bindings of the previous
