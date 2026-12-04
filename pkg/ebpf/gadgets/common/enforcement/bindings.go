@@ -390,12 +390,19 @@ func (b *Bindings) rebind(old ContainerIdentity, next Binding) error {
 	swapped := previous
 	swapped.Container = id
 	b.active[id.CgroupID] = swapped
+	move, moved := b.moves[id.CgroupID]
 	err := b.bind(next)
 	c, ok := b.active[id.CgroupID]
 	switch {
 	case ok && c == swapped && err != nil:
-		// The undo put the previous entry back: it is old's again.
+		// The undo put the previous entry back: it is old's again, with
+		// old's refused move (bind replaced it with next's wish).
 		b.active[id.CgroupID] = previous
+		if moved {
+			b.moves[id.CgroupID] = move
+		} else {
+			delete(b.moves, id.CgroupID)
+		}
 	case ok && c == swapped:
 		// The kernel value did not change (bind returned early): record
 		// next itself, so its other fields (SkipArming) are current.

@@ -295,6 +295,15 @@ func (b *Bindings) Free(slot uint32) error {
 			return fmt.Errorf("slot %d still has adopted bindings", slot)
 		}
 	}
+	for _, w := range b.moves {
+		if w.Slot == slot {
+			// The owner records that cgroup on this slot: as a bound slot,
+			// it is not freed (a reuse for another policy would receive
+			// the heal's move). The record goes with a bind or unbind of
+			// the cgroup, so the slot is never stranded.
+			return fmt.Errorf("slot %d is still the target of a refused move", slot)
+		}
+	}
 	if err := b.slotState.Put(slot, SlotState{}); err != nil {
 		return fmt.Errorf("clearing slot %d: %w", slot, err)
 	}
