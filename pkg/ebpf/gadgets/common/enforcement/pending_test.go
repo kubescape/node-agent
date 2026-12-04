@@ -1688,3 +1688,108 @@ func TestHealSkipArmingRingOnlyIsNotUnhealable(t *testing.T) {
 		}
 	})
 }
+
+// A move from a Strict pending entry (it denies more) to a real Strict slot
+// walks while the pending entry stays installed: the real-slot entry is
+// written only after the check passed, and a refused move writes nothing.
+func TestPendingToRealSlotChecksBeforeWriting(t *testing.T) {
+	c70 := ContainerIdentity{Runtime: "containerd", ID: "c70", CgroupID: 70, CgroupPath: "/workloads.slice/c70"}
+	pendingValue := bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers}
+	for _, tt := range []struct {
+		name    string
+		adopted bool
+		ring    bool
+	}{
+		{"active, ring held", false, true},
+		{"active, no ring", false, false},
+		{"adopted, ring held", true, true},
+		{"adopted, no ring", true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newPublishFixtureWith(t, func(f *publishFixture) {
+				f.state.data[uint32(1)] = slotState(0, 4)
+				f.strictAt[Storage(1, 0)] = true
+				if tt.adopted {
+					f.members.data[c70.CgroupID] = pendingValue
+				}
+				f.armed = &fakeMap{typ: ebpf.TaskStorage}
+			})
+			if !tt.adopted {
+				f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+				if err := f.b.Bind(Binding{Container: c70, Slot: PendingSlot, Strict: true, Subtree: true, RuntimeHelpers: true}); err != nil {
+					t.Fatal(err)
+				}
+				// Unconfirmed, as after a purge or a failed check.
+				f.members.data[c70.CgroupID] = pendingValue
+				f.b.setRingChecked(c70.CgroupID, false)
+				f.b.ringUnconfirmed[c70.CgroupID] = true
+			}
+			var during []bindingValue
+			f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) {
+				during = append(during, f.members.data[c70.CgroupID].(bindingValue))
+				return tt.ring, nil
+			}
+			before := puts(*f.members.log)
+			err := f.b.Bind(Binding{Container: c70, Slot: 1})
+			if len(during) != 1 || during[0] != pendingValue {
+				t.Fatalf("the pending entry stays during the walk: %+v", during)
+			}
+			v := f.members.data[c70.CgroupID].(bindingValue)
+			if tt.ring {
+				if !errors.Is(err, ErrIoUringHeld) || v != pendingValue || puts(*f.members.log) != before {
+					t.Fatalf("refused, nothing written: %v, %+v, puts %d", err, v, puts(*f.members.log)-before)
+				}
+				if !f.b.CgroupRingUnconfirmed(c70.CgroupID) {
+					t.Fatal("the pending binding stays unconfirmed")
+				}
+				return
+			}
+			if err != nil || v != (bindingValue{Slot: 1, Flags: bindingStrict | bindingRingChecked}) || puts(*f.members.log)-before != 1 {
+				t.Fatalf("moved after the check, one write: %v, %+v, puts %d", err, v, puts(*f.members.log)-before)
+			}
+			if f.b.CgroupRingUnconfirmed(c70.CgroupID) {
+				t.Fatal("confirmed")
+			}
+		})
+	}
+}
+
+// A refused startup move retried while its write fails (round 15): the
+// deferred move never leaves a binding the heal cannot clear. Once the ring
+// is closed, a heal of the slot moves the cgroup and the slot is healthy.
+func TestRefusedMoveRetryWithFailedWriteClears(t *testing.T) {
+	ring := true
+	f, c9 := refusedMoveFixture(t, &ring)
+	f.b.members = &failNthPut{fakeMap: f.members, n: 2}
+	if err := f.b.Heal(1); err != nil {
+		t.Fatalf("heal with the ring held: %v", err)
+	}
+	if err := f.b.Heal(1); err != nil {
+		t.Fatalf("heal again: %v", err)
+	}
+	ring = false
+	if err := f.b.Heal(1); err != nil {
+		t.Fatalf("heal after the ring closed: %v", err)
+	}
+	if err := f.b.Heal(1); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.b.RingUnconfirmed(1); n != 0 || len(f.b.moves) != 0 {
+		t.Fatalf("slot 1 healthy: %d, moves %+v", n, f.b.moves)
+	}
+	if v := f.members.data[c9.CgroupID].(bindingValue); v.Slot != 1 {
+		t.Fatalf("moved to slot 1: %+v", v)
+	}
+}
+
+// keepFailed keeps the new binding's entry: a deferred move of the cgroup is
+// moot and goes.
+func TestKeepFailedClearsDeferredMove(t *testing.T) {
+	ring := true
+	f, c9 := refusedMoveFixture(t, &ring)
+	w := f.b.moves[c9.CgroupID]
+	f.b.keepFailed(w, false)
+	if len(f.b.moves) != 0 {
+		t.Fatalf("moves %+v", f.b.moves)
+	}
+}

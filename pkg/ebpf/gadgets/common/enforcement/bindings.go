@@ -629,16 +629,56 @@ func (b *Bindings) bind(c Binding) error {
 		(wasAdopted && adopted.Flags&bindingStrict != 0 && adopted.Flags&bindingRingChecked != 0 && !b.credsPurged)
 	strict := b.classOf(c)
 	checked := wasChecked && strict
+	walked := false
+	// A move off a Strict pending entry (it denies what it judges) to a
+	// Strict real slot walks first, with the pending entry still installed:
+	// the real policy is written only once the check passed, so no task
+	// runs under it while the check can still refuse it. Arming marks tasks
+	// (armed_tasks, one mark per task, whatever the slot) and the record
+	// keys credentials by cgroup, so the walk is the same under either
+	// entry. A refused walk writes nothing: the pending entry stays.
+	prevPending := (bound && previous.Slot == PendingSlot && b.classOf(previous)) ||
+		(wasAdopted && adopted.Slot == PendingSlot && adopted.Flags&bindingStrict != 0)
+	prechecked := prevPending && c.Slot != PendingSlot && strict && b.armed != nil && !c.SkipArming
+	if prechecked {
+		newStrict := !wasChecked
+		if err := b.arm(c, newStrict); err != nil {
+			if errors.Is(err, ErrContainerGone) {
+				// Gone: nothing to protect; drop it as a failed fresh bind.
+				if derr := b.members.Delete(id.CgroupID); derr != nil && !errors.Is(derr, ebpf.ErrKeyNotExist) {
+					return errors.Join(err, derr)
+				}
+				delete(b.adopted, id.CgroupID)
+				delete(b.active, id.CgroupID)
+				delete(b.unarmed, id.CgroupID)
+				return errors.Join(err, b.forgetCreds(id.CgroupID))
+			}
+			// Nothing was published: the pending entry is as it was, now
+			// unconfirmed (it walked, the walk refused c or failed), with
+			// c as the move a heal retries when a move was deferred.
+			if hadMove && errors.Is(err, ErrIoUringHeld) {
+				b.moves[id.CgroupID] = c
+			}
+			b.setRingChecked(id.CgroupID, false)
+			if b.walksCreds() {
+				b.ringUnconfirmed[id.CgroupID] = true
+			}
+			return err
+		}
+		walked = b.walksCreds()
+		if newStrict && walked {
+			checked = true
+		}
+	}
 	if err := b.members.Put(id.CgroupID, b.kernelValue(c, checked)); err != nil {
 		return fmt.Errorf("writing container binding: %w", err)
 	}
 	delete(b.uncheckPending, id.CgroupID) // the entry is written as the state holds it
 	delete(b.adopted, id.CgroupID)        // this run owns the entry now
-	walked := false
 	// A slot move arms again too: a task that the old slot left unarmed (an
 	// audit slot allows a fork whose child mark failed) must not escape the
 	// new slot. A SkipArming binding never arms.
-	if b.armed != nil && !c.SkipArming {
+	if b.armed != nil && !c.SkipArming && !prechecked {
 		newStrict := strict && !wasChecked
 		if err := b.arm(c, newStrict); err != nil {
 			// The walk of this cgroup found tasks whose credentials the
@@ -829,6 +869,7 @@ func (b *Bindings) setRingChecked(cgroup uint64, checked bool) {
 // retry or an adopter checks again, and it is unconfirmed until then.
 func (b *Bindings) keepFailed(c Binding, checked bool) {
 	id := c.Container.CgroupID
+	delete(b.moves, id) // the kernel keeps c's entry: a deferred move is moot
 	b.active[id] = c
 	b.unarmed[id] = true
 	b.setRingChecked(id, checked)
