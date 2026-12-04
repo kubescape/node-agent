@@ -347,6 +347,13 @@ func (g *podGate) drain(uid types.UID, w *podWorker) {
 		g.writeMu.RLock()
 		job.res = job.run(g.ctx)
 		g.writeMu.RUnlock()
+		// A finished job is no longer current before its waiters see it
+		// done: enqueueLocked joins a request only to a job that has not
+		// finished, so a retry after a finished job runs again instead of
+		// taking that job's old result.
+		g.podMu.Lock()
+		w.current = nil
+		g.podMu.Unlock()
 		close(job.done)
 	}
 }
