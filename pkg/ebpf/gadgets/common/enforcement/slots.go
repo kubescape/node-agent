@@ -414,6 +414,7 @@ func (b *Bindings) Heal(slot uint32) error {
 			errs = append(errs, err)
 		}
 	}
+	errs = append(errs, b.retryMoves(func(w Binding) bool { return w.Slot == slot })...)
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -474,6 +475,7 @@ func (b *Bindings) HealNode() error {
 			errs = append(errs, err)
 		}
 	}
+	errs = append(errs, b.retryMoves(func(Binding) bool { return true })...)
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -482,6 +484,24 @@ func (b *Bindings) HealNode() error {
 	}
 	b.nodeFaultBase = count
 	return nil
+}
+
+// retryMoves binds again the refused moves (moves) that match, after the
+// heal walked their pending bindings: a pending binding the walk confirmed
+// moves without a new ring check; one that still holds a ring is refused
+// again (ErrIoUringHeld, not a heal failure: the slot stays unconfirmed).
+// A success clears the move (bind). Called with mu held.
+func (b *Bindings) retryMoves(match func(Binding) bool) []error {
+	var errs []error
+	for _, w := range b.moves {
+		if !match(w) {
+			continue
+		}
+		if err := b.bind(w); err != nil && !errors.Is(err, ErrIoUringHeld) && !errors.Is(err, ErrContainerGone) {
+			errs = append(errs, err)
+		}
+	}
+	return errs
 }
 
 // healArm arms a binding again in a heal. A Strict binding that is

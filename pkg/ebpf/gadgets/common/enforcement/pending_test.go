@@ -1033,3 +1033,195 @@ func TestAdoptedRealSlotCheckIsTrusted(t *testing.T) {
 		t.Fatalf("a checked real-slot entry is trusted: %v", err)
 	}
 }
+
+// A startup take-over that moves an adopted Strict pending entry to a real
+// Strict slot and finds a held ring is refused: the pending entry stays (no
+// real slot before the ring check passes), unchecked, as an active Strict
+// pending binding under the container's identity, unconfirmed, so a heal
+// walks it and a later bind moves it. The start does not fail.
+func TestStartRefusedMoveToRealSlotKeepsPending(t *testing.T) {
+	pending := ContainerIdentity{Runtime: "containerd", ID: "c9", CgroupID: 77, CgroupPath: "/workloads.slice/parent-uid-9"}
+	real := Binding{Container: pending, Slot: 1}
+	b, policy, members, _ := newFixture(t, func(Map) error { return nil })
+	b.config.StrictSlot = func(uint32) bool { return true }
+	b.desired[selector(pending)] = real
+	b.armExisting = func(Map, string) error { return nil }
+	ring := true
+	b.recordCreds = func(cgroup uint64, _ string, _, _ uint32) (bool, error) {
+		return cgroup == pending.CgroupID && ring, nil
+	}
+	stale := bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers | bindingRingChecked}
+	members.data[pending.CgroupID] = stale
+	b.adopted[pending.CgroupID] = stale
+	if err := b.start(policy, members, &fakeMap{typ: ebpf.TaskStorage}, nil, fakeWitness{0: 2}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if v := members.data[pending.CgroupID].(bindingValue); v != (bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers}) {
+		t.Fatalf("the pending entry stays, unchecked: %+v", v)
+	}
+	kept := Binding{Container: pending, Slot: PendingSlot, Strict: true, Subtree: true, RuntimeHelpers: true}
+	if c := b.active[pending.CgroupID]; c != kept || b.RingUnconfirmed(PendingSlot) != 1 {
+		t.Fatalf("active %+v, unconfirmed %d", c, b.RingUnconfirmed(PendingSlot))
+	}
+	if _, ok := b.adopted[pending.CgroupID]; ok {
+		t.Fatal("the entry is this run's binding now")
+	}
+	// The ring closes: a heal confirms the pending binding, then the move
+	// to the real slot binds.
+	ring = false
+	if err := b.Ready(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.HealNode(); err != nil || b.RingUnconfirmed(PendingSlot) != 0 {
+		t.Fatalf("heal: %v, unconfirmed %d", err, b.RingUnconfirmed(PendingSlot))
+	}
+	if err := b.Bind(real); err != nil {
+		t.Fatal(err)
+	}
+	if v := members.data[pending.CgroupID].(bindingValue); v.Slot != 1 || v.Flags&bindingStrict == 0 {
+		t.Fatalf("moved entry %+v", v)
+	}
+}
+
+// A live take-over of an adopted Strict pending entry refused by a held ring
+// succeeds once the ring is closed.
+func TestLiveTakeOverRefusedThenSucceeds(t *testing.T) {
+	id := parentIdentity.CgroupID
+	stale := bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers | bindingRingChecked}
+	f := newPublishFixtureWith(t, func(f *publishFixture) { f.members.data[id] = stale })
+	f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+	ring := true
+	f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return ring, nil }
+	if err := f.b.Bind(pendingMark(true)); !errors.Is(err, ErrIoUringHeld) {
+		t.Fatalf("a held ring refuses the take-over: %v", err)
+	}
+	if _, ok := f.b.adopted[id]; !ok {
+		t.Fatal("the refused take-over keeps the adopted entry")
+	}
+	ring = false
+	if err := f.b.Bind(pendingMark(true)); err != nil {
+		t.Fatalf("take-over after the ring closed: %v", err)
+	}
+	v := f.members.data[id].(bindingValue)
+	if v.Flags&bindingRingChecked == 0 || f.b.RingUnconfirmed(PendingSlot) != 0 || f.b.active[id] != pendingMark(true) {
+		t.Fatalf("entry %+v, unconfirmed %d, active %+v", v, f.b.RingUnconfirmed(PendingSlot), f.b.active[id])
+	}
+	if _, ok := f.b.adopted[id]; ok {
+		t.Fatal("taken over")
+	}
+}
+
+// A move from an adopted Strict pending entry to a real Strict slot that a
+// held ring refused at start is recorded: the slot counts it as unconfirmed
+// (its health fails while the cgroup is not there), and a heal of the slot
+// moves the cgroup once the ring is closed; the slot is then healthy.
+func TestRefusedStartMoveIsRetriedByHeal(t *testing.T) {
+	c9 := ContainerIdentity{Runtime: "containerd", ID: "c9", CgroupID: 77, CgroupPath: "/workloads.slice/parent-uid-9"}
+	wanted := Binding{Container: c9, Slot: 1}
+	ring := true
+	f := newPublishFixtureWith(t, func(f *publishFixture) {
+		f.members.data[c9.CgroupID] = bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers | bindingRingChecked}
+		f.b.config.InitialPublications = []Publication{f.publication(1, 10, true)}
+		f.b.desired[selector(c9)] = wanted
+		f.b.recordCreds = func(cgroup uint64, _ string, _, _ uint32) (bool, error) { return cgroup == c9.CgroupID && ring, nil }
+		f.armed = &fakeMap{typ: ebpf.TaskStorage}
+	})
+	if !f.b.Strict(1) {
+		t.Fatal("fixture: slot 1 is Strict")
+	}
+	if v := f.members.data[c9.CgroupID].(bindingValue); v.Slot != PendingSlot {
+		t.Fatalf("the refused move keeps the pending entry: %+v", v)
+	}
+	if f.b.RingUnconfirmed(1) != 1 || f.b.moves[c9.CgroupID] != wanted {
+		t.Fatalf("slot 1 must not look healthy: unconfirmed %d, moves %+v", f.b.RingUnconfirmed(1), f.b.moves)
+	}
+	// Still held: the heal keeps the pending entry and the record.
+	if err := f.b.Heal(1); err != nil || f.b.RingUnconfirmed(1) != 1 {
+		t.Fatalf("heal with the ring held: %v, unconfirmed %d", err, f.b.RingUnconfirmed(1))
+	}
+	ring = false
+	if err := f.b.Heal(1); err != nil {
+		t.Fatalf("heal: %v", err)
+	}
+	if v := f.members.data[c9.CgroupID].(bindingValue); v.Slot != 1 || v.Flags&bindingStrict == 0 || v.Flags&bindingRingChecked == 0 {
+		t.Fatalf("the heal moves the cgroup to slot 1: %+v", v)
+	}
+	if f.b.RingUnconfirmed(1) != 0 || f.b.RingUnconfirmed(PendingSlot) != 0 || len(f.b.moves) != 0 || f.b.active[c9.CgroupID] != wanted {
+		t.Fatalf("healthy: unconfirmed %d/%d, moves %+v, active %+v", f.b.RingUnconfirmed(1), f.b.RingUnconfirmed(PendingSlot), f.b.moves, f.b.active[c9.CgroupID])
+	}
+}
+
+// A bind or an unbind of the cgroup replaces a refused move.
+func TestRefusedStartMoveClearedByBindOrUnbind(t *testing.T) {
+	c9 := ContainerIdentity{Runtime: "containerd", ID: "c9", CgroupID: 77, CgroupPath: "/workloads.slice/parent-uid-9"}
+	for _, unbind := range []bool{false, true} {
+		f := newPublishFixtureWith(t, func(f *publishFixture) {
+			f.members.data[c9.CgroupID] = bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers | bindingRingChecked}
+			f.b.config.InitialPublications = []Publication{f.publication(1, 10, true)}
+			f.b.desired[selector(c9)] = Binding{Container: c9, Slot: 1}
+			f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return true, nil }
+			f.armed = &fakeMap{typ: ebpf.TaskStorage}
+		})
+		if len(f.b.moves) != 1 {
+			t.Fatal("fixture: a refused move")
+		}
+		var err error
+		if unbind {
+			err = f.b.Unbind(c9)
+		} else {
+			// The pending binding again (a refresh that walks it: unconfirmed).
+			f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+			err = f.b.Bind(f.b.active[c9.CgroupID])
+		}
+		if err != nil || len(f.b.moves) != 0 || f.b.RingUnconfirmed(1) != 0 {
+			t.Fatalf("unbind %v: %v, moves %+v", unbind, err, f.b.moves)
+		}
+	}
+}
+
+// Any bind attempt for a cgroup with a refused start move replaces the
+// recorded wish: a same-value bind clears it, and a failed move to another
+// slot that a held ring refuses records the newer wish, so a heal never
+// moves the cgroup to the older one.
+func TestBindAttemptReplacesRefusedMove(t *testing.T) {
+	c9 := ContainerIdentity{Runtime: "containerd", ID: "c9", CgroupID: 77, CgroupPath: "/workloads.slice/parent-uid-9"}
+	setup := func(ring *bool) func(*publishFixture) {
+		return func(f *publishFixture) {
+			f.members.data[c9.CgroupID] = bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers | bindingRingChecked}
+			f.b.config.InitialPublications = []Publication{f.publication(1, 10, true), f.publication(2, 20, true)}
+			f.b.desired[selector(c9)] = Binding{Container: c9, Slot: 1}
+			f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return *ring, nil }
+			f.armed = &fakeMap{typ: ebpf.TaskStorage}
+			f.witness = fakeWitness{0: 2}
+		}
+	}
+	t.Run("failed move to another slot records the newer wish", func(t *testing.T) {
+		ring := true
+		f := newPublishFixtureWith(t, setup(&ring))
+		newer := Binding{Container: c9, Slot: 2}
+		if err := f.b.Bind(newer); !errors.Is(err, ErrIoUringHeld) {
+			t.Fatalf("Bind: %v", err)
+		}
+		if f.b.moves[c9.CgroupID] != newer || f.b.RingUnconfirmed(1) != 0 || f.b.RingUnconfirmed(2) != 1 {
+			t.Fatalf("moves %+v, unconfirmed slot 1 %d, slot 2 %d", f.b.moves, f.b.RingUnconfirmed(1), f.b.RingUnconfirmed(2))
+		}
+		ring = false
+		if err := f.b.HealNode(); err != nil {
+			t.Fatal(err)
+		}
+		if v := f.members.data[c9.CgroupID].(bindingValue); v.Slot != 2 {
+			t.Fatalf("the heal moves the cgroup to the newer wish: %+v", v)
+		}
+	})
+	t.Run("same-value bind clears it", func(t *testing.T) {
+		ring := true
+		f := newPublishFixtureWith(t, setup(&ring))
+		delete(f.b.ringUnconfirmed, c9.CgroupID) // the fast path
+		if err := f.b.Bind(f.b.active[c9.CgroupID]); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.b.moves) != 0 || f.b.RingUnconfirmed(1) != 0 {
+			t.Fatalf("moves %+v", f.b.moves)
+		}
+	})
+}
