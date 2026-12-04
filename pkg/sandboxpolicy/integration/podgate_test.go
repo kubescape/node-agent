@@ -184,10 +184,13 @@ func (b *fakeGateBackend) ConfirmPod(uid types.UID, cgroupID uint64, plan sandbo
 	return []sandboxpolicy.PodSectionConfirmation{c}
 }
 
-func (b *fakeGateBackend) ReleasePod(_ context.Context, uid types.UID, _ uint64) error {
+func (b *fakeGateBackend) ReleasePod(_ context.Context, uid types.UID, cgroupID uint64) error {
 	b.record("ReleasePod " + string(uid))
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if r := b.records[uid]; r != nil && cgroupID != 0 && r.cgroup != cgroupID {
+		return nil // as the node owner: not this release's record, kept
+	}
 	delete(b.records, uid)
 	delete(b.removed, uid) // ReleasePod forgets the pod's order
 	return nil

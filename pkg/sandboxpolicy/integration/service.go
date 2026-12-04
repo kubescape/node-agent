@@ -1280,14 +1280,9 @@ func (s *Service) bindPodPlans(ctx context.Context, scheduled []sandboxpolicy.Bi
 		}
 	}
 	s.podFirstSeen, s.podPolling = firstSeen, polling
-	podCgroups := make(map[uint64]sandboxpolicy.Binding, len(pods))
-	for _, p := range pods {
-		podCgroups[p.CgroupID] = sandboxpolicy.Binding{CgroupID: p.CgroupID, CgroupPath: p.CgroupPath, PodUID: p.PodUID, Namespace: p.Namespace, PodName: p.PodName}
-	}
-	s.mu.Lock()
-	s.podCgroups = podCgroups
-	s.mu.Unlock()
 	if gate != nil {
+		// The gate writes the index (bindGatePodPlans): it keeps the
+		// bindings this batch leaves out but the backend still holds.
 		bound := s.bindGatePodPlans(ctx, gate, pods, apiStarted, poll)
 		// The reclassification awaits pod gate workers, which write under
 		// writeMu shared: it runs after the exclusive section (Copilot #1176
@@ -1296,6 +1291,13 @@ func (s *Service) bindPodPlans(ctx context.Context, scheduled []sandboxpolicy.Bi
 		s.reclassifyNRIPods(ctx, pods, poll)
 		return bound && !polling && !unresolved
 	}
+	podCgroups := make(map[uint64]sandboxpolicy.Binding, len(pods))
+	for _, p := range pods {
+		podCgroups[p.CgroupID] = sandboxpolicy.Binding{CgroupID: p.CgroupID, CgroupPath: p.CgroupPath, PodUID: p.PodUID, Namespace: p.Namespace, PodName: p.PodName}
+	}
+	s.mu.Lock()
+	s.podCgroups = podCgroups
+	s.mu.Unlock()
 	if err := binder.BindPods(ctx, pods); err != nil {
 		// The poll runs every 50 ms: report a repeated error once.
 		if !poll || err.Error() != s.podPollErr {
@@ -1470,7 +1472,22 @@ func (s *Service) bindGatePodPlans(ctx context.Context, gate *podGate, pods []sa
 			gate.notePath(p.CgroupID, p.CgroupPath)
 		}
 	}
+	// A binding this batch leaves out (a pod the refresh misses, an older
+	// NRI mark) stays in the backend until an accepted unmark, a release or
+	// the gone proof: its verdicts keep their pod (Copilot #1165
+	// 4796305772).
+	retained := gate.retainedBindings()
 	s.mu.Lock()
+	for id, r := range retained {
+		if _, ok := podCgroups[id]; ok {
+			continue
+		}
+		if b, ok := s.podCgroups[id]; ok && b.PodUID == r.PodUID {
+			podCgroups[id] = b
+		} else if r.Namespace != "" {
+			podCgroups[id] = r
+		}
+	}
 	s.podCgroups = podCgroups
 	s.mu.Unlock()
 	err := gate.backend.BindPodsAt(ctx, pods, seq)

@@ -486,8 +486,14 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 		strict := slices.ContainsFunc(plan.Policies, func(p CompiledPolicy) bool {
 			return p.Mode == api.ModeEnforce || enforceOverride(specs[p.Identity.UID], sec.name)
 		})
-		// The plan holds this section only, so only it can be named.
-		plan.GateStrict = gateStrictSections(plan, snap.policies)
+		// The plan holds this section only, so only it can be named. Every
+		// selecting policy is valid here (an errored one in scope made the
+		// pod Unknown above), so its overrides are known.
+		gate, known := gateStrictSections(plan, validSpecs(snap.policies), nil)
+		if !known {
+			return unknown("section %s: a policy's overrides are not known", sec.name)
+		}
+		plan.GateStrict = gate
 		out.Sections[sec.name] = SectionPlan{Plan: plan, Digest: SectionDigest(plan, sec.name), Strict: strict}
 	}
 	return out
