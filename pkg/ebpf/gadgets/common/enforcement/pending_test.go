@@ -1408,3 +1408,179 @@ func TestSkipArmingCheckOnlyWalk(t *testing.T) {
 		t.Fatalf("re-bind with the ring closed: %v, unconfirmed %v, arms %d", err, f.b.CgroupRingUnconfirmed(id), arms)
 	}
 }
+
+// An adopted Strict entry without bindingRingChecked (a real slot too, for
+// example after an interrupted Audit to Strict rewrite) has not passed the io_uring
+// check: in a section that walks credentials it is unconfirmed from the
+// adoption on (slot health and the per-cgroup query report it), and the
+// take-over walk confirms it. A checked one, an Audit one, and any entry in
+// a section that walks no credentials are not.
+func TestAdoptedStrictWithoutCheckIsUnconfirmed(t *testing.T) {
+	seed := func(walks bool) func(*publishFixture) {
+		return func(f *publishFixture) {
+			f.state.data[uint32(1)] = slotState(0, 4)
+			f.strictAt[Storage(1, 0)] = true
+			f.members.data[uint64(70)] = bindingValue{Slot: 1, Flags: bindingStrict}                      // not checked
+			f.members.data[uint64(71)] = bindingValue{Slot: 1, Flags: bindingStrict | bindingRingChecked} // checked
+			if walks {
+				f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+			}
+		}
+	}
+	f := newPublishFixtureWith(t, seed(true))
+	if !f.b.CgroupRingUnconfirmed(70) || f.b.CgroupRingUnconfirmed(71) || f.b.RingUnconfirmed(1) != 1 {
+		t.Fatalf("unchecked %v, checked %v, slot %d", f.b.CgroupRingUnconfirmed(70), f.b.CgroupRingUnconfirmed(71), f.b.RingUnconfirmed(1))
+	}
+	f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+	c := Binding{Container: ContainerIdentity{Runtime: "containerd", ID: "c70", CgroupID: 70, CgroupPath: "/workloads.slice/c70"}, Slot: 1}
+	if err := f.b.Bind(c); err != nil {
+		t.Fatal(err)
+	}
+	if f.b.CgroupRingUnconfirmed(70) || f.b.RingUnconfirmed(1) != 0 {
+		t.Fatalf("the take-over walk confirms it: %d", f.b.RingUnconfirmed(1))
+	}
+	// No credential walk in the section: nothing to confirm.
+	f = newPublishFixtureWith(t, seed(false))
+	if f.b.RingUnconfirmed(1) != 0 {
+		t.Fatalf("a section without credential walks: %d", f.b.RingUnconfirmed(1))
+	}
+}
+
+// A startup take-over of an adopted unconfirmed Strict real-slot entry that a
+// held ring refuses does not fail the start, and installs the wanted binding
+// unconfirmed (a move to another real slot is never weaker than keeping the
+// old policy: the ring exposure is the same): its slot reports it, and a heal
+// of that slot confirms it once the ring is closed.
+func TestStartKeepsUnconfirmedRealSlotTakeOverWithRing(t *testing.T) {
+	c70 := ContainerIdentity{Runtime: "containerd", ID: "c70", CgroupID: 70, CgroupPath: "/workloads.slice/c70"}
+	for _, slot := range []uint32{1, 2} {
+		t.Run(fmt.Sprintf("wanted slot %d", slot), func(t *testing.T) {
+			ring := true
+			wanted := Binding{Container: c70, Slot: slot}
+			f := newPublishFixtureWith(t, func(f *publishFixture) {
+				f.state.data[uint32(1)] = slotState(0, 4)
+				f.state.data[uint32(2)] = slotState(0, 5)
+				f.strictAt[Storage(1, 0)] = true
+				f.strictAt[Storage(2, 0)] = true
+				f.members.data[c70.CgroupID] = bindingValue{Slot: 1, Flags: bindingStrict}
+				f.b.desired[selector(c70)] = wanted
+				f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return ring, nil }
+				f.armed = &fakeMap{typ: ebpf.TaskStorage}
+			})
+			if v := f.members.data[c70.CgroupID].(bindingValue); v != (bindingValue{Slot: slot, Flags: bindingStrict}) {
+				t.Fatalf("the wanted Strict entry, unchecked: %+v", v)
+			}
+			other := 3 - slot
+			if f.b.active[c70.CgroupID] != wanted || !f.b.CgroupRingUnconfirmed(c70.CgroupID) || f.b.RingUnconfirmed(slot) != 1 || f.b.RingUnconfirmed(other) != 0 || len(f.b.moves) != 0 {
+				t.Fatalf("active %+v, unconfirmed %v, slot %d: %d, moves %+v", f.b.active[c70.CgroupID], f.b.CgroupRingUnconfirmed(c70.CgroupID), slot, f.b.RingUnconfirmed(slot), f.b.moves)
+			}
+			ring = false
+			if err := f.b.Heal(slot); err != nil {
+				t.Fatalf("heal: %v", err)
+			}
+			if v := f.members.data[c70.CgroupID].(bindingValue); v != (bindingValue{Slot: slot, Flags: bindingStrict | bindingRingChecked}) || f.b.RingUnconfirmed(slot) != 0 {
+				t.Fatalf("confirmed: %+v", v)
+			}
+		})
+	}
+}
+
+// A live take-over or move from an unconfirmed Strict real-slot binding
+// (adopted or active) to another Strict real slot that a held ring refuses
+// installs the wanted binding unconfirmed (never weaker than the old policy);
+// a heal confirms it. From an Audit binding the refusal keeps the Audit
+// entry, as before; from a Strict pending one the pending entry stays.
+func TestLiveRealSlotMoveWithRingInstallsUnconfirmed(t *testing.T) {
+	c70 := ContainerIdentity{Runtime: "containerd", ID: "c70", CgroupID: 70, CgroupPath: "/workloads.slice/c70"}
+	wanted := Binding{Container: c70, Slot: 2}
+	for _, tt := range []struct {
+		name    string
+		adopted bindingValue
+		bound   *Binding // an active previous binding instead
+		install bool
+	}{
+		{name: "adopted Strict real slot", adopted: bindingValue{Slot: 1, Flags: bindingStrict}, install: true},
+		{name: "active unconfirmed Strict real slot", bound: &Binding{Container: c70, Slot: 1}, install: true},
+		{name: "adopted Audit real slot", adopted: bindingValue{Slot: 3}},
+		{name: "adopted Strict pending", adopted: bindingValue{Slot: PendingSlot, Flags: bindingStrict}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ring := false
+			f := newPublishFixtureWith(t, func(f *publishFixture) {
+				f.state.data[uint32(1)] = slotState(0, 4)
+				f.state.data[uint32(2)] = slotState(0, 5)
+				f.state.data[uint32(3)] = slotState(0, 6)
+				f.strictAt[Storage(1, 0)] = true
+				f.strictAt[Storage(2, 0)] = true
+				if tt.bound == nil {
+					f.members.data[c70.CgroupID] = tt.adopted
+				}
+				f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return ring, nil }
+				f.armed = &fakeMap{typ: ebpf.TaskStorage}
+			})
+			if tt.bound != nil {
+				if err := f.b.Bind(*tt.bound); err != nil {
+					t.Fatal(err)
+				}
+				f.b.ringUnconfirmed[c70.CgroupID] = true // as kept at start
+				f.b.setRingChecked(c70.CgroupID, false)
+			}
+			before := f.members.data[c70.CgroupID].(bindingValue)
+			ring = true
+			err := f.b.Bind(wanted)
+			v := f.members.data[c70.CgroupID].(bindingValue)
+			if !tt.install {
+				if !errors.Is(err, ErrIoUringHeld) || v.Slot != before.Slot || v.Flags&bindingStrict != before.Flags&bindingStrict {
+					t.Fatalf("refused, the entry stays: %v, %+v (was %+v)", err, v, before)
+				}
+				return
+			}
+			if err != nil || v != (bindingValue{Slot: 2, Flags: bindingStrict}) || f.b.active[c70.CgroupID] != wanted || f.b.RingUnconfirmed(2) != 1 {
+				t.Fatalf("installed unconfirmed: %v, %+v, active %+v, unconfirmed %d", err, v, f.b.active[c70.CgroupID], f.b.RingUnconfirmed(2))
+			}
+			if _, adopted := f.b.adopted[c70.CgroupID]; adopted || len(f.b.moves) != 0 {
+				t.Fatalf("adopted %v, moves %+v", adopted, f.b.moves)
+			}
+			ring = false
+			if err := f.b.Heal(2); err != nil || f.b.RingUnconfirmed(2) != 0 || f.members.data[c70.CgroupID].(bindingValue).Flags&bindingRingChecked == 0 {
+				t.Fatalf("heal confirms: %v, unconfirmed %d", err, f.b.RingUnconfirmed(2))
+			}
+		})
+	}
+}
+
+// A Strict pending c (it denies more than any policy) refused by a held ring
+// over an unconfirmed Strict real-slot entry (adopted or active) is
+// installed unchecked and unconfirmed, never the real-slot entry restored.
+func TestPendingMarkOverRealSlotWithRingInstallsUnconfirmed(t *testing.T) {
+	c70 := ContainerIdentity{Runtime: "containerd", ID: "c70", CgroupID: 70, CgroupPath: "/workloads.slice/c70"}
+	mark := Binding{Container: c70, Slot: PendingSlot, Strict: true, Subtree: true, RuntimeHelpers: true}
+	for _, bound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("active %v", bound), func(t *testing.T) {
+			ring := false
+			f := newPublishFixtureWith(t, func(f *publishFixture) {
+				f.state.data[uint32(1)] = slotState(0, 4)
+				f.strictAt[Storage(1, 0)] = true
+				if !bound {
+					f.members.data[c70.CgroupID] = bindingValue{Slot: 1, Flags: bindingStrict}
+				}
+				f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return ring, nil }
+				f.armed = &fakeMap{typ: ebpf.TaskStorage}
+			})
+			if bound {
+				if err := f.b.Bind(Binding{Container: c70, Slot: 1}); err != nil {
+					t.Fatal(err)
+				}
+				f.b.ringUnconfirmed[c70.CgroupID] = true
+				f.b.setRingChecked(c70.CgroupID, false)
+			}
+			ring = true
+			err := f.b.Bind(mark)
+			v := f.members.data[c70.CgroupID].(bindingValue)
+			if err != nil || v != (bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers}) ||
+				f.b.active[c70.CgroupID] != mark || !f.b.CgroupRingUnconfirmed(c70.CgroupID) || f.b.RingUnconfirmed(PendingSlot) != 1 {
+				t.Fatalf("installed unconfirmed: %v, entry %+v, active %+v", err, v, f.b.active[c70.CgroupID])
+			}
+		})
+	}
+}
