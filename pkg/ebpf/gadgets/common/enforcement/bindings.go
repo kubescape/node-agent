@@ -390,12 +390,19 @@ func (b *Bindings) rebind(old ContainerIdentity, next Binding) error {
 	swapped := previous
 	swapped.Container = id
 	b.active[id.CgroupID] = swapped
+	move, moved := b.moves[id.CgroupID]
 	err := b.bind(next)
 	c, ok := b.active[id.CgroupID]
 	switch {
 	case ok && c == swapped && err != nil:
-		// The undo put the previous entry back: it is old's again.
+		// The undo put the previous entry back: it is old's again, with
+		// old's refused move (bind replaced it with next's wish).
 		b.active[id.CgroupID] = previous
+		if moved {
+			b.moves[id.CgroupID] = move
+		} else {
+			delete(b.moves, id.CgroupID)
+		}
 	case ok && c == swapped:
 		// The kernel value did not change (bind returned early): record
 		// next itself, so its other fields (SkipArming) are current.
@@ -563,6 +570,20 @@ func (b *Bindings) bind(c Binding) error {
 	_, hadMove := b.moves[id.CgroupID]
 	if hadMove && b.moves[id.CgroupID] != c {
 		delete(b.moves, id.CgroupID)
+	}
+	// A SkipArming Strict binding never arms, so the walk below never runs
+	// for it: a re-bind of the same value while it is unconfirmed checks it
+	// without arming (checkOnly). A held ring keeps it unconfirmed (not a
+	// failure, as a refresh below); a failed record too (the error).
+	if bound && b.value(previous) == b.value(c) && !b.unarmed[id.CgroupID] &&
+		!b.uncheckPending[id.CgroupID] && c.SkipArming &&
+		b.ringUnconfirmed[id.CgroupID] && b.classOf(c) && b.walksCreds() {
+		err := b.checkOnly(c)
+		if err != nil && !errors.Is(err, ErrIoUringHeld) {
+			return err
+		}
+		b.active[id.CgroupID] = c
+		return nil
 	}
 	// A Strict binding that is unconfirmed binds again, so the walk can
 	// confirm it (a refresh re-binds the same value). A SkipArming binding
@@ -869,6 +890,33 @@ func (b *Bindings) RingUnconfirmed(slot uint32) int {
 	return n
 }
 
+// CgroupRingUnconfirmed reports whether the protection of a cgroup's binding
+// is not attested: true while its Strict binding (active or adopted) has not
+// passed the io_uring check (ringUnconfirmed: a held ring, credentials the
+// record lacks, a class change), while the write of its unchecked entry is
+// owed (uncheckPending), while a held ring keeps it from its wanted slot
+// (moves), and for an adopted Strict pending entry, whose check is never
+// trusted (see bind). It is also true for a cgroup this instance does not
+// bind (unknown): a caller must never read an absent binding as confirmed.
+// It is false only for an active or adopted binding that is Audit (it claims
+// no protection) or that passed the check.
+func (b *Bindings) CgroupRingUnconfirmed(cgroup uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.moves[cgroup]; ok || b.uncheckPending[cgroup] {
+		return true
+	}
+	if v, ok := b.adopted[cgroup]; ok {
+		strict := v.Flags&bindingStrict != 0
+		return strict && (v.Slot == PendingSlot || b.ringUnconfirmed[cgroup])
+	}
+	c, ok := b.active[cgroup]
+	if !ok {
+		return true // unknown: not attested
+	}
+	return b.classOf(c) && b.ringUnconfirmed[cgroup]
+}
+
 func (b *Bindings) unbind(c ContainerIdentity) error {
 	if b.desired[selector(c)].Container == c {
 		delete(b.desired, selector(c))
@@ -942,6 +990,31 @@ func (b *Bindings) arm(c Binding, newStrict bool) error {
 	default:
 		delete(b.ioUringAudit, c.Container.CgroupID)
 	}
+	return nil
+}
+
+// checkOnly checks an unconfirmed SkipArming Strict binding without arming
+// its tasks: it records their credentials and scans their io_uring rings.
+// With no ring the binding is confirmed (bindingRingChecked); a ring
+// (ErrIoUringHeld) or a failed record keeps it unconfirmed. Called with mu
+// held.
+func (b *Bindings) checkOnly(c Binding) error {
+	id := c.Container.CgroupID
+	record := b.recordCreds
+	if record == nil {
+		record = b.creds.record // walksCreds: one of them is set
+	}
+	v := b.value(c)
+	ring, err := record(id, c.Container.CgroupPath, v.Flags, v.Slot)
+	if err != nil {
+		return err
+	}
+	if ring {
+		return fmt.Errorf("%w (container %s, cgroup %d)", ErrIoUringHeld, c.Container.ID, id)
+	}
+	delete(b.ringUnconfirmed, id)
+	b.setRingChecked(id, true)
+	_ = b.members.Put(id, b.kernelValue(c, true)) // not retried: an adopter checks again
 	return nil
 }
 

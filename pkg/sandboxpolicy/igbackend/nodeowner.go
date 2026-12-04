@@ -54,6 +54,11 @@ type NodeInstance interface {
 	// baseline, so the faults an earlier instance counted do not fail the
 	// health of this one.
 	ResetFaults() error
+	// CgroupRingUnconfirmed reports whether the protection of the cgroup's
+	// binding is not attested (enforcement.Bindings.CgroupRingUnconfirmed):
+	// true for a Strict binding that has not passed the io_uring check, and
+	// for a cgroup the instance does not bind (unknown).
+	CgroupRingUnconfirmed(cgroup uint64) bool
 }
 
 // NodeStats counts how container binds found their policy slot.
@@ -1570,6 +1575,18 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			continue
 		}
 		slot, ok := b.slots[combination]
+		if !ok && ready && current != nil && current.pendingMark && !current.bindPending && !moved && current.strict &&
+			b.instance.CgroupRingUnconfirmed(current.pod.CgroupID) {
+			// A Strict pending mark whose slot is not ready and whose
+			// check did not pass: the same mark is bound again, so the
+			// bind walks it (the enforcement layer's early return lets
+			// an unconfirmed Strict binding walk again). At the refresh
+			// and poll cadence only; a failed walk keeps it Strict and
+			// unconfirmed.
+			if err := b.instance.Bind(b.nativeMark(current)); err != nil {
+				errs = append(errs, fmt.Errorf("%s pod %s/%s: walking its unconfirmed pending mark again: %w", b.section.name, p.Namespace, p.PodName, err))
+			}
+		}
 		if !ok || !ready {
 			continue
 		}
@@ -1997,6 +2014,12 @@ func (b *nodeOwner[C]) ConfirmPod(uid types.UID, cgroupID uint64, plan sandboxpo
 		return faulted("read-back: the kernel entry is %+v, not %+v", got, want)
 	}
 	if p.pendingMark {
+		if p.strict && b.instance.CgroupRingUnconfirmed(cgroupID) {
+			// The Strict mark reads back, but its protection is not
+			// attested (a held ring, credentials the record lacks):
+			// never Pending, which admits a create (S5).
+			return faulted("the pending mark has not passed the io_uring check")
+		}
 		c.State, c.Reason = sandboxpolicy.PodSectionPending, "pending mark"
 		return c
 	}
