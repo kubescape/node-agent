@@ -483,3 +483,42 @@ func TestRebindFromSkipArmingArms(t *testing.T) {
 		})
 	}
 }
+
+// A direct Bind that turns a same-value Strict SkipArming binding into one
+// that arms, and finds a held ring, records the new binding: a heal then
+// arms it and, once the ring is closed, confirms it.
+func TestBindFromSkipArmingRingHeldHeals(t *testing.T) {
+	f := newPublishFixture(t)
+	f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+	f.b.witness = fakeWitness{0: 2}
+	walks, ring := 0, true
+	f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { walks++; return ring, nil }
+	mark := pendingMark(true)
+	mark.SkipArming = true
+	if err := f.b.Bind(mark); err != nil {
+		t.Fatal(err)
+	}
+	next := pendingMark(true)
+	if err := f.b.Bind(next); err != nil {
+		t.Fatal(err)
+	}
+	if walks != 1 || f.b.RingUnconfirmed(PendingSlot) != 1 {
+		t.Fatalf("the bind must walk and stay unconfirmed: walks %d, unconfirmed %d", walks, f.b.RingUnconfirmed(PendingSlot))
+	}
+	if c := f.b.active[parentIdentity.CgroupID]; c != next {
+		t.Fatalf("active binding %+v, want %+v", c, next)
+	}
+	if v := f.members.data[parentIdentity.CgroupID].(bindingValue); v != f.b.value(next) {
+		t.Fatalf("the Strict entry must stay unchanged and unchecked: %+v", v)
+	}
+	ring = false
+	if err := f.b.HealNode(); err != nil {
+		t.Fatalf("a heal after the ring closed: %v", err)
+	}
+	if walks != 2 || f.b.RingUnconfirmed(PendingSlot) != 0 || f.b.nodeFaultBase != 2 {
+		t.Fatalf("the heal must check and confirm: walks %d, unconfirmed %d, base %d", walks, f.b.RingUnconfirmed(PendingSlot), f.b.nodeFaultBase)
+	}
+	if v := f.members.data[parentIdentity.CgroupID].(bindingValue); v.Flags&bindingRingChecked == 0 {
+		t.Fatalf("a confirmed entry carries bindingRingChecked: %+v", v)
+	}
+}
