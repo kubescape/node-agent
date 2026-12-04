@@ -942,8 +942,15 @@ func TestPodPlansAtGateStrict(t *testing.T) {
 	if got := plans["pod"].GateStrict; !ok || len(plans["pod"].Policies) != 1 || len(got) != 0 {
 		t.Fatalf("enforce policy: %v %+v", ok, plans["pod"])
 	}
-	// A last-good version kept for a policy that now fails: its overrides
-	// are not known, so its sections are named (fail-closed).
+	// A last-good version kept for a policy that now fails keeps the class
+	// recorded while it was valid: a pure Audit version stays Audit
+	// (Copilot 4796305669), an override stays Strict.
+	broken := func(p *api.SandboxPolicy) *api.SandboxPolicy {
+		out := p.DeepCopy()
+		out.Generation = 2
+		out.Spec.Containers = nil
+		return out
+	}
 	priv := privPolicy("priv", "ns")
 	priv.Spec.Mode = api.ModeAudit
 	priv.Spec.Exec = nil
@@ -951,13 +958,42 @@ func TestPodPlansAtGateStrict(t *testing.T) {
 	if plans, _, ok = c.PodPlansAt([]Binding{b}); !ok || len(plans["pod"].Policies) != 1 || len(plans["pod"].GateStrict) != 0 {
 		t.Fatalf("Audit privilege: %v %+v", ok, plans["pod"])
 	}
-	broken := priv.DeepCopy()
-	broken.Generation = 2
-	broken.Spec.Containers = nil
-	c.ModifyHandler(context.Background(), broken)
+	c.ModifyHandler(context.Background(), broken(priv))
+	for i := 0; i < 2; i++ { // the record survives more than one refresh
+		plans, _, ok = c.PodPlansAt([]Binding{b})
+		if got := plans["pod"]; !ok || len(got.Policies) != 1 || got.Policies[0].Identity.Generation != 1 || len(got.GateStrict) != 0 {
+			t.Fatalf("pure Audit last-good version, refresh %d: %v %+v", i, ok, got)
+		}
+	}
+	override := privPolicy("override", "ns")
+	override.Spec.Mode = api.ModeAudit
+	override.Spec.Exec = nil
+	override.Spec.Privilege.Rules[0].Mode = api.RuleEnforce
+	c = syncedController(t, override)
+	if plans, _, ok = c.PodPlansAt([]Binding{b}); !ok || !plans["pod"].GateStrict[SectionPrivilege] {
+		t.Fatalf("Audit privilege with an enforce rule: %v %+v", ok, plans["pod"])
+	}
+	c.ModifyHandler(context.Background(), broken(override))
 	plans, _, ok = c.PodPlansAt([]Binding{b})
 	if got := plans["pod"]; !ok || len(got.Policies) != 1 || got.Policies[0].Identity.Generation != 1 || len(got.GateStrict) != 1 || !got.GateStrict[SectionPrivilege] {
-		t.Fatalf("last-good version: %v %+v", ok, got)
+		t.Fatalf("overriding last-good version: %v %+v", ok, got)
+	}
+	// A kept version with no record (not reachable through PodPlansAt):
+	// the pod keeps its current binding and class (an empty plan), neither
+	// raised to Strict nor lowered to Audit; the last-good plan stays.
+	c = syncedController(t, priv)
+	if _, _, ok = c.PodPlansAt([]Binding{b}); !ok {
+		t.Fatal("first refresh")
+	}
+	c.ModifyHandler(context.Background(), broken(priv))
+	// Forces a branch normal operation never reaches: every kept version is
+	// recorded when it enters podLastGood.
+	c.podOverrides = nil
+	for i := 0; i < 2; i++ {
+		plans, _, ok = c.PodPlansAt([]Binding{b})
+		if got, listed := plans["pod"]; !ok || !listed || len(got.Policies) != 0 || len(got.GateStrict) != 0 || len(c.podLastGood["pod"].Policies) != 1 {
+			t.Fatalf("unrecorded last-good version, refresh %d: %v %+v %+v", i, ok, got, c.podLastGood)
+		}
 	}
 }
 
@@ -979,5 +1015,50 @@ func TestClassifySectionPlanGateStrict(t *testing.T) {
 	got = classifyOne(t, syncedController(t, enforce), pod, facts)
 	if f := got.Sections[SectionFile]; !f.Strict || len(f.Plan.GateStrict) != 0 {
 		t.Fatalf("enforce policy: %+v", f)
+	}
+}
+
+// The override record of a policy version does not depend on which pod's
+// copy recorded it: podPlan strips a section per pod, so a copy without the
+// file part must not erase the file override another pod's copy keeps (rev-c
+// HIGH on round 4). The iteration order of the pods is random, so the check
+// runs on fresh controllers.
+func TestPodPlansAtOverrideRecordIsPodIndependent(t *testing.T) {
+	p := privPolicy("p", "ns")
+	p.Spec.Mode = api.ModeAudit
+	p.Spec.Exec = nil
+	p.Spec.Privilege = privilegeSection(api.ActionAllow)
+	p.Spec.File = fileSpec(api.ActionAllow, api.FileRule{Rule: api.Rule{Name: "no-etc", Action: api.ActionDeny, Mode: api.RuleEnforce}, Target: api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/etc/**"}}, Access: []string{"write"}}}).File
+	p.Spec.Containers = []string{"app", "side"}
+	q := policy("q", "ns")
+	q.Spec.PolicySpec = fileSpec(api.ActionAllow)
+	q.Spec.Mode = api.ModeAudit
+	q.Spec.Containers = []string{"side"}
+	bind := func(pod, container string) Binding {
+		return Binding{PodUID: types.UID(pod), Namespace: "ns", PodName: pod, ContainerName: container, Kind: "regular", PodLabels: map[string]string{"app": "test"}}
+	}
+	// Pod a: app and side, its file sets differ (q selects side only), so
+	// a's copy of p has no file part. Pod b: app only, file kept.
+	bindings := []Binding{bind("a", "app"), bind("a", "side"), bind("b", "app")}
+	broken := p.DeepCopy()
+	broken.Generation = 2
+	broken.Spec.Containers = nil
+	for i := 0; i < 30; i++ {
+		c := syncedController(t, p, q)
+		plans, _, ok := c.PodPlansAt(bindings)
+		if !ok || plans["a"].Policies[0].File != nil || len(plans["a"].GateStrict) != 0 || !plans["b"].GateStrict[SectionFile] {
+			t.Fatalf("before the edit: %v a=%+v b=%+v", ok, plans["a"], plans["b"])
+		}
+		c.ModifyHandler(context.Background(), broken)
+		plans, _, ok = c.PodPlansAt(bindings)
+		b := plans["b"]
+		if !ok || len(b.Policies) != 1 || b.Policies[0].Identity.Generation != 1 || !b.GateStrict[SectionFile] {
+			t.Fatalf("run %d: pod b's kept version lost GateStrict[file]: %v %+v", i, ok, b)
+		}
+		// Pod a's kept copy has no file part: the record never names a
+		// section the pod's plan does not have.
+		if a := plans["a"]; len(a.Policies) != 1 || a.Policies[0].File != nil || len(a.GateStrict) != 0 {
+			t.Fatalf("run %d: pod a: %+v", i, a)
+		}
 	}
 }
