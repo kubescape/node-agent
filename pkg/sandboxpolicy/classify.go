@@ -410,14 +410,19 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 			if err := policyClassError(p, snap.classErrors); err != nil {
 				return unknown("policy %s/%s: class error: %v", p.identity.Namespace, p.identity.Name, err)
 			}
+			// Compile the authored part (without sources, which need the
+			// ContainerProfile) before the sources branch too: a source must
+			// not hide an authored rule that cannot compile.
+			authored := p.spec
+			authored.Sources = nil
+			if _, err := Compile(context.Background(), p.identity, authored, snap.classes, b, nil); err != nil {
+				return unknown("policy %s/%s does not compile: %v", p.identity.Namespace, p.identity.Name, err)
+			}
 			if len(p.spec.Sources) > 0 {
 				// Needs the ContainerProfile, which only the container
 				// binding resolves.
 				out.Shape |= ShapeSources
 				continue
-			}
-			if _, err := Compile(context.Background(), p.identity, p.spec, snap.classes, b, nil); err != nil {
-				return unknown("policy %s/%s does not compile: %v", p.identity.Namespace, p.identity.Name, err)
 			}
 			cp := CompiledPolicy{Identity: p.identity, Mode: p.spec.Mode, Privilege: p.spec.Privilege.DeepCopy(), Network: snap.networkPlans[p.identity.UID], File: snap.filePlans[p.identity.UID]}
 			if cp.Privilege != nil || cp.Network != nil || cp.File != nil {
