@@ -601,10 +601,18 @@ func (b *Bindings) bind(c Binding) error {
 	// entry. A refused walk writes nothing: the pending entry stays.
 	prevPending := (bound && previous.Slot == PendingSlot && b.classOf(previous)) ||
 		(wasAdopted && adopted.Slot == PendingSlot && adopted.Flags&bindingStrict != 0)
-	prechecked := prevPending && c.Slot != PendingSlot && strict && b.armed != nil && !c.SkipArming
+	// A SkipArming c (a parent cgroup binding) gets the same preflight without
+	// arming: its check-only scan (scan), unless the pending binding's check
+	// holds already (wasChecked, as an arming c is not refused then).
+	prechecked := prevPending && c.Slot != PendingSlot && strict &&
+		((b.armed != nil && !c.SkipArming) || (c.SkipArming && !wasChecked && b.walksCreds()))
 	if prechecked {
 		newStrict := !wasChecked
-		if err := b.arm(c, newStrict); err != nil {
+		check := func() error { return b.arm(c, newStrict) }
+		if c.SkipArming {
+			check = func() error { return b.scan(c) }
+		}
+		if err := check(); err != nil {
 			if errors.Is(err, ErrContainerGone) {
 				// Gone: nothing to protect; drop it as a failed fresh bind.
 				if derr := b.members.Delete(id.CgroupID); derr != nil && !errors.Is(derr, ebpf.ErrKeyNotExist) {
@@ -1053,22 +1061,32 @@ func (b *Bindings) arm(c Binding, newStrict bool) error {
 // (ErrIoUringHeld) or a failed record keeps it unconfirmed. Called with mu
 // held.
 func (b *Bindings) checkOnly(c Binding) error {
+	if err := b.scan(c); err != nil {
+		return err
+	}
 	id := c.Container.CgroupID
+	delete(b.ringUnconfirmed, id)
+	b.setRingChecked(id, true)
+	_ = b.members.Put(id, b.kernelValue(c, true)) // not retried: an adopter checks again
+	return nil
+}
+
+// scan records the credentials of c's tasks and scans their io_uring rings,
+// without arming them and without changing any state: ErrIoUringHeld when a
+// task holds a ring, the record's error when it fails. Called with mu held.
+func (b *Bindings) scan(c Binding) error {
 	record := b.recordCreds
 	if record == nil {
 		record = b.creds.record // walksCreds: one of them is set
 	}
 	v := b.value(c)
-	ring, err := record(id, c.Container.CgroupPath, v.Flags, v.Slot)
+	ring, err := record(c.Container.CgroupID, c.Container.CgroupPath, v.Flags, v.Slot)
 	if err != nil {
 		return err
 	}
 	if ring {
-		return fmt.Errorf("%w (container %s, cgroup %d)", ErrIoUringHeld, c.Container.ID, id)
+		return fmt.Errorf("%w (container %s, cgroup %d)", ErrIoUringHeld, c.Container.ID, c.Container.CgroupID)
 	}
-	delete(b.ringUnconfirmed, id)
-	b.setRingChecked(id, true)
-	_ = b.members.Put(id, b.kernelValue(c, true)) // not retried: an adopter checks again
 	return nil
 }
 

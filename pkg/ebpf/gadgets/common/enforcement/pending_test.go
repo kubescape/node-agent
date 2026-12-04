@@ -1714,3 +1714,66 @@ func TestKeepFailedClearsDeferredMove(t *testing.T) {
 		t.Fatalf("moves %+v", f.b.moves)
 	}
 }
+
+// The same check-before-write for a SkipArming c (a parent cgroup binding taking over
+// a Strict pending mark): a check-only preflight (credentials recorded, rings
+// scanned, no task armed) runs with the pending entry still installed; a held
+// ring refuses the move and nothing is written.
+func TestPendingToRealSlotSkipArmingChecksBeforeWriting(t *testing.T) {
+	c70 := ContainerIdentity{Runtime: "containerd", ID: "c70", CgroupID: 70, CgroupPath: "/workloads.slice/c70"}
+	pendingValue := bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers}
+	want := Binding{Container: c70, Slot: 1, Subtree: true, SkipArming: true}
+	for _, tt := range []struct {
+		name    string
+		adopted bool
+		ring    bool
+	}{
+		{"active, ring held", false, true},
+		{"active, no ring", false, false},
+		{"adopted, ring held", true, true},
+		{"adopted, no ring", true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newPublishFixtureWith(t, func(f *publishFixture) {
+				f.state.data[uint32(1)] = slotState(0, 4)
+				f.strictAt[Storage(1, 0)] = true
+				if tt.adopted {
+					f.members.data[c70.CgroupID] = pendingValue
+				}
+				f.armed = &fakeMap{typ: ebpf.TaskStorage}
+			})
+			arms := 0
+			f.b.armExisting = func(Map, string) error { arms++; return nil }
+			if !tt.adopted {
+				f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+				if err := f.b.Bind(Binding{Container: c70, Slot: PendingSlot, Strict: true, Subtree: true, RuntimeHelpers: true, SkipArming: true}); err != nil {
+					t.Fatal(err)
+				}
+				f.members.data[c70.CgroupID] = pendingValue // unconfirmed
+				f.b.setRingChecked(c70.CgroupID, false)
+				f.b.ringUnconfirmed[c70.CgroupID] = true
+			}
+			var during []bindingValue
+			f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) {
+				during = append(during, f.members.data[c70.CgroupID].(bindingValue))
+				return tt.ring, nil
+			}
+			before := puts(*f.members.log)
+			err := f.b.Bind(want)
+			if len(during) != 1 || during[0] != pendingValue || arms != 0 {
+				t.Fatalf("the pending entry stays during the check, nothing armed: %+v, arms %d", during, arms)
+			}
+			v := f.members.data[c70.CgroupID].(bindingValue)
+			if tt.ring {
+				if !errors.Is(err, ErrIoUringHeld) || v != pendingValue || puts(*f.members.log) != before || !f.b.CgroupRingUnconfirmed(c70.CgroupID) {
+					t.Fatalf("refused, nothing written: %v, %+v, puts %d", err, v, puts(*f.members.log)-before)
+				}
+				return
+			}
+			if err != nil || v != (bindingValue{Slot: 1, Flags: bindingStrict | bindingSubtree | bindingRingChecked}) ||
+				puts(*f.members.log)-before != 1 || f.b.CgroupRingUnconfirmed(c70.CgroupID) || f.b.active[c70.CgroupID] != want {
+				t.Fatalf("moved after the check: %v, %+v, puts %d", err, v, puts(*f.members.log)-before)
+			}
+		})
+	}
+}
