@@ -214,15 +214,14 @@ func (b *nodeOwner[C]) unbindOld(p *podBinding) error {
 }
 
 // unbindPod removes the record's kernel entries: the unbind it owes first,
-// then its own binding unless nothing of it is bound. A failed unbind of its
-// own binding is owed (oldPod), and nothing of it is known bound
-// (bindPending). Runs under mu with a ready instance.
+// then its own binding, also when bindPending: a failed replay into a new
+// instance leaves its old entry adopted there, and an unbind of an absent
+// entry does nothing (Copilot #1162 round 14). A failed unbind of its own
+// binding is owed (oldPod), and nothing of it is known bound (bindPending).
+// Runs under mu with a ready instance, for an authorised removal only.
 func (b *nodeOwner[C]) unbindPod(p *podBinding) error {
 	if err := b.unbindOld(p); err != nil {
 		return err
-	}
-	if p.bindPending && !p.pendingMark && !p.pendingUnbind {
-		return nil // nothing bound
 	}
 	if err := b.instance.Unbind(b.nativePod(p.pod, 0).Container); err != nil {
 		owed := p.pod
@@ -1449,9 +1448,11 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			stale(current.pod)
 			continue
 		}
-		// Remove the old identity. A pending bind has none (a pending mark
-		// has one). While the instance is not ready, keep the record and
-		// unbind at the next ready call, as a container's pending unbind.
+		// Remove the old identity, also of a pending bind: a failed replay
+		// leaves its old entry adopted, and an unbind of an absent entry
+		// does nothing (Copilot #1162 round 14). While the instance is not
+		// ready, keep the record and unbind at the next ready call, as a
+		// container's pending unbind.
 		switch {
 		case current.oldPod != nil:
 			// An owed unbind (it failed again above, or the instance is not
@@ -1459,9 +1460,6 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			current.pendingUnbind = true
 			current.advance(seq)
 			continue
-		case current.bindPending && !current.pendingMark && !current.pendingUnbind:
-			// Nothing bound. (A record waiting for its unbind may hold an
-			// adopted entry: Unbind removes it, or does nothing.)
 		case !ready:
 			current.pendingUnbind = true
 			current.advance(seq)
