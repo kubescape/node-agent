@@ -162,6 +162,12 @@ func (p *nodeBinding) close() error {
 type podBinding struct {
 	pod         sandboxpolicy.PodBinding
 	combination string
+	// refusedPlan: the last bindPods that listed the pod refused its write
+	// (a stale sequence: another policy set at an equal sequence, owner
+	// batch 16): the binding enforces a plan the input no longer asks for.
+	// Status reports it faulted, never confirmed (CodeRabbit #1165
+	// 4806793247), until a call applies the input.
+	refusedPlan bool
 	// confirmed: the binding judges every task of the pod's containers. With
 	// arming, only when it was bound in the current instance before any
 	// container of the pod started (a pod binding arms no running task).
@@ -1358,7 +1364,7 @@ func (b *nodeOwner[C]) BoundPodPlans() (confirmed, faulted []sandboxpolicy.Plan)
 		}
 		slot, ok := b.slots[p.combination]
 		switch {
-		case !ready || !ok || p.bindPending || p.pendingUnbind || p.oldPod != nil || b.instance.SlotHealth(slot) != nil:
+		case !ready || !ok || p.bindPending || p.pendingUnbind || p.oldPod != nil || p.refusedPlan || b.instance.SlotHealth(slot) != nil:
 			faulted = append(faulted, p.pod.Plan)
 		case p.confirmed:
 			confirmed = append(confirmed, p.pod.Plan)
@@ -1426,6 +1432,9 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 	// the section's Settle back.
 	refused := 0
 	stale := func(p sandboxpolicy.PodBinding) {
+		if current := b.pods[p.PodUID]; current != nil {
+			current.refusedPlan = true
+		}
 		if seq == nil {
 			refused++
 			return
@@ -1433,6 +1442,12 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		errs = append(errs, b.errStale(p))
 	}
 	b.absentKept = 0
+	// Each listed pod's refusal is decided again by this call (stale).
+	for uid := range wanted {
+		if current := b.pods[uid]; current != nil {
+			current.refusedPlan = false
+		}
+	}
 	// The gone proof is I/O under mu: checked for missing pods once every
 	// removedPruneEvery calls.
 	b.binds++

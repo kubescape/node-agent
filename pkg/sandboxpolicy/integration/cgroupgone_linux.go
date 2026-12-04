@@ -56,7 +56,7 @@ var linuxHandleSyscalls = handleSyscalls{
 		if err := unix.Fstatfs(fd, &fs); err != nil {
 			return 0, err
 		}
-		return fs.Type, nil
+		return int64(fs.Type), nil // int32 on 32-bit Linux (CodeRabbit #1165 4806793306)
 	},
 	openByHandle: unix.OpenByHandleAt,
 	handleOf: func(fd int) (unix.FileHandle, error) {
@@ -235,18 +235,22 @@ func (c *cgroupGoneChecker) forgetPaths(old map[uint64]notedPath, now time.Time)
 
 // findCgroupID searches the cgroup v2 hierarchy under root for the
 // directory whose inode (the cgroup ID) is id, and returns its path
-// relative to root ("/" prefixed). A directory removed during the walk is
-// skipped; any other error stops it (undecided).
+// relative to root ("/" prefixed). A descendant removed during the walk is
+// skipped; a root that cannot be searched (missing, not a directory) and
+// any other error stop it (undecided: CodeRabbit #1165 4806793317).
 func findCgroupID(root string, id uint64) (string, bool, error) {
 	var rel string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
+			if errors.Is(err, fs.ErrNotExist) && path != root {
 				return nil
 			}
 			return err
 		}
 		if !d.IsDir() {
+			if path == root {
+				return fmt.Errorf("%s is not a directory", root)
+			}
 			return nil
 		}
 		info, err := d.Info()
@@ -422,7 +426,11 @@ func (c *cgroupGoneChecker) gone(id uint64) bool {
 			c.mu.Lock()
 			if err != nil || found {
 				if found {
-					c.paths[id] = notedPath{path: rel, noted: c.sys.now()}
+					// A path noted during the search wins: it is newer
+					// (CodeRabbit #1165 4806793333).
+					if _, noted := c.paths[id]; !noted {
+						c.paths[id] = notedPath{path: rel, noted: c.sys.now()}
+					}
 					delete(c.stale, id)
 				}
 				return false

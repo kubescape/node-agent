@@ -1406,6 +1406,9 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 	type pod struct {
 		ref   sandboxpolicy.NRIPod
 		facts sandboxpolicy.PodFacts
+		// mirror is the API UID the facts came from (the mirror pod's for
+		// a static pod).
+		mirror types.UID
 	}
 	// A static pod joined under its NRI (kubelet) UID is listed as its
 	// mirror pod, under the API UID (Copilot #1165 4797461161). Only a
@@ -1420,7 +1423,7 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 	var static map[types.UID]types.UID // API UID -> kubelet UID
 	for uid, id := range candidates {
 		if !listed[uid] && id.Name != "" && id.Static {
-			static = s.staticPodMirrors(ctx, candidates, epoch)
+			static = s.staticPodMirrors(ctx, candidates, epoch, false)
 			break
 		}
 	}
@@ -1439,7 +1442,7 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 		p := pods[uid]
 		if p == nil {
 			p = &pod{ref: sandboxpolicy.NRIPod{UID: uid, Namespace: b.Namespace, Name: b.PodName},
-				facts: sandboxpolicy.PodFacts{UID: b.PodUID, Labels: b.PodLabels, NamespaceLabels: b.NamespaceLabels}}
+				facts: sandboxpolicy.PodFacts{UID: b.PodUID, Labels: b.PodLabels, NamespaceLabels: b.NamespaceLabels}, mirror: b.PodUID}
 			if uid != b.PodUID {
 				// Classified as ClassifyPod classifies a static pod: from
 				// its mirror pod, which names the kubelet UID.
@@ -1465,6 +1468,12 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 		// no pod binding is wanted any more (Copilot #1165 4796605589).
 		noPodSections := c.Class == sandboxpolicy.PodSelected && len(c.Sections) == 0 && c.Shape == 0
 		if (c.Class == sandboxpolicy.PodUnselected && !c.Exempt) || noPodSections {
+			// A static pod's mirror claim may be up to mirrorCacheTTL old:
+			// before its unmark it is read again, uncached, and must still
+			// be the only claim (CodeRabbit #1165 4806793402).
+			if p.mirror != uid && s.staticPodMirrors(ctx, map[types.UID]nriIdentity{uid: candidates[uid]}, epoch, true)[p.mirror] != uid {
+				continue
+			}
 			gate.unmarkDeselected(uid, c.Seq)
 		}
 	}
@@ -1484,12 +1493,13 @@ const configSourceAnnotation = "kubernetes.io/config.source"
 // read at most once per input epoch and mirrorCacheTTL (mirrorCache):
 // without the informer that is an
 // API List. A failed read maps nothing.
-func (s *Service) staticPodMirrors(ctx context.Context, candidates map[types.UID]nriIdentity, epoch uint64) map[types.UID]types.UID {
+// fresh bypasses the cache (an unmark's final check).
+func (s *Service) staticPodMirrors(ctx context.Context, candidates map[types.UID]nriIdentity, epoch uint64, fresh bool) map[types.UID]types.UID {
 	// As the NRI path: the pod is looked up by the runtime's own namespace
 	// and name, and only then is its annotation checked.
 	byName := map[nriIdentity]*corev1.Pod{} // by namespace and name (Static unset)
 	claims := map[types.UID]int{}
-	for _, pod := range s.mirrorPods(ctx, epoch) {
+	for _, pod := range s.mirrorPods(ctx, epoch, fresh) {
 		byName[nriIdentity{Namespace: pod.Namespace, Name: pod.Name}] = pod
 		claims[types.UID(pod.Annotations[corev1.MirrorPodAnnotationKey])]++
 	}
@@ -1519,9 +1529,9 @@ var mirrorNow = time.Now
 
 // mirrorPods are the pods of this node that carry a mirror annotation, read
 // at most once per input epoch and mirrorCacheTTL.
-func (s *Service) mirrorPods(ctx context.Context, epoch uint64) []*corev1.Pod {
+func (s *Service) mirrorPods(ctx context.Context, epoch uint64, fresh bool) []*corev1.Pod {
 	now := mirrorNow()
-	if s.mirrorCache.ok && s.mirrorCache.epoch == epoch && now.Sub(s.mirrorCache.at) < mirrorCacheTTL {
+	if !fresh && s.mirrorCache.ok && s.mirrorCache.epoch == epoch && now.Sub(s.mirrorCache.at) < mirrorCacheTTL {
 		return s.mirrorCache.pods
 	}
 	var pods []*corev1.Pod

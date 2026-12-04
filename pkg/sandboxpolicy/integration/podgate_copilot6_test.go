@@ -115,7 +115,11 @@ func TestIndexKeepsMarkedCgroups(t *testing.T) {
 	if r := b.rec("pod-uid"); r == nil || r.cgroup != 77 {
 		t.Fatalf("setup: the backend must hold 77: %+v", r)
 	}
-	got, ok := s.resolveCgroup(77)
+	// The published index itself, not resolveCgroup: its gate fallback
+	// (bindingFor) would mask a missing entry (CodeRabbit #1165 4806793366).
+	s.mu.RLock()
+	got, ok := s.podCgroups[77]
+	s.mu.RUnlock()
 	if !ok || got.PodUID != "pod-uid" || got.Namespace != "ns" || got.PodName != "pod" || got.CgroupPath != "/kubepods/podpod_uid" {
 		t.Fatalf("the still-held cgroup 77 lost its index entry: %+v %v", got, ok)
 	}
@@ -210,12 +214,12 @@ func TestMirrorPodsListedOncePerEpoch(t *testing.T) {
 		return n
 	}
 	before := lists()
-	s.mirrorPods(t.Context(), 3)
-	s.mirrorPods(t.Context(), 3)
+	s.mirrorPods(t.Context(), 3, false)
+	s.mirrorPods(t.Context(), 3, false)
 	if got := lists() - before; got != 1 {
 		t.Fatalf("pod lists at one epoch: %d", got)
 	}
-	s.mirrorPods(t.Context(), 4)
+	s.mirrorPods(t.Context(), 4, false)
 	if got := lists() - before; got != 2 {
 		t.Fatalf("pod lists after a new epoch: %d", got)
 	}

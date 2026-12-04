@@ -212,6 +212,12 @@ type podGate struct {
 	// refresh recorded again (CodeRabbit #1165 4803927724).
 	ownerAt  map[types.UID]map[uint64]uint64
 	ownerGen uint64
+	// unreleased are released entries whose release has not succeeded
+	// (gatePod.releasePending) that a new sandbox's join replaced: the
+	// backend may still hold their release owners, so the pod index keeps
+	// them (CodeRabbit #1165 4806793392). One goes when its release
+	// succeeds or prune proves its cgroups gone.
+	unreleased map[types.UID][]*gatePod
 }
 
 type releasedEntry struct {
@@ -424,9 +430,17 @@ func (g *podGate) JoinAndMark(ctx context.Context, sb gateSandbox, c sandboxpoli
 	job := g.enqueueLocked(sb.UID, &gateJob{
 		key: fmt.Sprintf("mark/%s/%d/%d/%d/%s", sb.SandboxID, sb.CgroupID, seq.Config, seq.Input, planKey(c)),
 		run: func(ctx context.Context) gateResult {
-			// A worker for a sandbox removed meanwhile never marks it again.
+			// A worker for a sandbox removed meanwhile never marks it again:
+			// tombstoned, or no longer a live joined sandbox of the pod's
+			// entry with this cgroup (prune may have dropped its tombstone
+			// once the cgroup was proven gone: CodeRabbit #1165 4806793378).
 			g.podMu.Lock()
-			removed := g.tombstonedLocked(sb.SandboxID)
+			p := g.pods[sb.UID]
+			cgroup, joined := uint64(0), false
+			if p != nil && !p.released {
+				cgroup, joined = p.sandboxes[sb.SandboxID]
+			}
+			removed := g.tombstonedLocked(sb.SandboxID) || !joined || cgroup != sb.CgroupID
 			g.podMu.Unlock()
 			if removed {
 				return gateResult{err: errSandboxRemoved}
@@ -449,6 +463,13 @@ func (g *podGate) JoinAndMark(ctx context.Context, sb gateSandbox, c sandboxpoli
 func (g *podGate) joinLocked(sb gateSandbox) *gatePod {
 	p := g.pods[sb.UID]
 	if p == nil || p.released {
+		// Only an entry with a cgroup may hold a binding the index needs.
+		if p != nil && p.releasePending() && len(p.cgroups()) > 0 {
+			if g.unreleased == nil {
+				g.unreleased = map[types.UID][]*gatePod{}
+			}
+			g.unreleased[sb.UID] = append(g.unreleased[sb.UID], p)
+		}
 		p = &gatePod{sandbox: sb, sandboxes: map[string]uint64{}, fresh: true}
 		g.pods[sb.UID] = p
 	}
@@ -797,15 +818,7 @@ func (g *podGate) retainedBindings() map[uint64]sandboxpolicy.Binding {
 			// or failed): the backend may still hold every release owner
 			// (Copilot #1165 4797717678). Kept until a release succeeds or
 			// prune proves the cgroups gone.
-			if p.releasePending() {
-				for _, id := range p.releaseOwners {
-					path := p.markedPaths[id]
-					if id == sb.CgroupID {
-						path = sb.CgroupPath
-					}
-					out[id] = sandboxpolicy.Binding{CgroupID: id, CgroupPath: path, PodUID: uid, Namespace: sb.Namespace, PodName: sb.Name}
-				}
-			}
+			p.exportReleaseOwners(uid, out)
 			continue
 		}
 		// Every cgroup a mark of the entry was written to may hold it (a
@@ -818,7 +831,32 @@ func (g *podGate) retainedBindings() map[uint64]sandboxpolicy.Binding {
 			out[sb.CgroupID] = sandboxpolicy.Binding{CgroupID: sb.CgroupID, CgroupPath: sb.CgroupPath, PodUID: uid, Namespace: sb.Namespace, PodName: sb.Name}
 		}
 	}
+	for uid, olds := range g.unreleased {
+		for _, p := range olds {
+			p.exportReleaseOwners(uid, out)
+		}
+	}
 	return out
+}
+
+// exportReleaseOwners adds to out the release owners of a released entry
+// whose release is pending, with its identity; an identity already in out
+// wins. Runs under podMu.
+func (p *gatePod) exportReleaseOwners(uid types.UID, out map[uint64]sandboxpolicy.Binding) {
+	if !p.released || !p.releasePending() {
+		return
+	}
+	sb := p.sandbox
+	for _, id := range p.releaseOwners {
+		if _, ok := out[id]; ok {
+			continue
+		}
+		path := p.markedPaths[id]
+		if id == sb.CgroupID {
+			path = sb.CgroupPath
+		}
+		out[id] = sandboxpolicy.Binding{CgroupID: id, CgroupPath: path, PodUID: uid, Namespace: sb.Namespace, PodName: sb.Name}
+	}
 }
 
 // bindingFor is the identity of a cgroup a live or not yet released entry
@@ -837,6 +875,15 @@ func (g *podGate) bindingFor(id uint64) (sandboxpolicy.Binding, bool) {
 			return sandboxpolicy.Binding{CgroupID: id, CgroupPath: sb.CgroupPath, PodUID: uid, Namespace: sb.Namespace, PodName: sb.Name}, true
 		case slices.Contains(p.marked, id) && (!p.released || p.releasePending()):
 			return sandboxpolicy.Binding{CgroupID: id, CgroupPath: p.markedPaths[id], PodUID: uid, Namespace: sb.Namespace, PodName: sb.Name}, true
+		}
+	}
+	for uid, olds := range g.unreleased {
+		for _, p := range olds {
+			out := map[uint64]sandboxpolicy.Binding{}
+			p.exportReleaseOwners(uid, out)
+			if b, ok := out[id]; ok {
+				return b, true
+			}
 		}
 	}
 	return sandboxpolicy.Binding{}, false
@@ -1129,10 +1176,18 @@ func (g *podGate) prune() {
 		return
 	}
 	g.podMu.Lock()
+	g.trimUnreleasedLocked(nil)
 	cgroups := map[uint64]bool{}
 	for _, e := range g.pods {
 		for _, id := range e.cgroups() {
 			cgroups[id] = false
+		}
+	}
+	for _, olds := range g.unreleased {
+		for _, e := range olds {
+			for _, id := range e.cgroups() {
+				cgroups[id] = false
+			}
 		}
 	}
 	for _, t := range g.tombstones {
@@ -1188,6 +1243,31 @@ func (g *podGate) prune() {
 	}
 	for uid := range g.ownerAt {
 		g.trimOwnersLocked(uid)
+	}
+	g.trimUnreleasedLocked(cgroups)
+}
+
+// trimUnreleasedLocked drops the unreleased entries whose release
+// succeeded, and (gone given) those whose cgroups are all proven gone.
+// Runs under podMu.
+func (g *podGate) trimUnreleasedLocked(gone map[uint64]bool) {
+	for uid, olds := range g.unreleased {
+		olds = slices.DeleteFunc(olds, func(e *gatePod) bool {
+			ids := e.cgroups()
+			if !e.releasePending() || len(ids) == 0 {
+				return true // released, or nothing it could hold (rev-c LOW)
+			}
+			all := gone != nil && len(ids) > 0
+			for _, id := range ids {
+				all = all && gone[id]
+			}
+			return all
+		})
+		if len(olds) == 0 {
+			delete(g.unreleased, uid)
+		} else {
+			g.unreleased[uid] = olds
+		}
 	}
 }
 

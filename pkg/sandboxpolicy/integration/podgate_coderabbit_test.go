@@ -2,7 +2,9 @@ package integration
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -29,11 +31,7 @@ func TestUnmarkKeepsOwnersOfLaterMarks(t *testing.T) {
 	}
 	// Hold the pod's worker, so the unmark (owners [77]) and then a newer
 	// mark on 88 queue behind it.
-	hold, holding := make(chan struct{}), make(chan struct{})
-	g.podMu.Lock()
-	g.enqueueLocked("pod-uid", &gateJob{key: "hold", run: func(context.Context) gateResult { close(holding); <-hold; return gateResult{} }})
-	g.podMu.Unlock()
-	<-holding // the worker runs the hold: the queue is empty
+	release := holdWorker(t, g)
 	unmarked := make(chan error, 1)
 	go func() {
 		unmarked <- g.Unmark(t.Context(), testSandbox("sb1"), sandboxpolicy.Seq{Config: 3, Input: 3}, soon())
@@ -42,7 +40,7 @@ func TestUnmarkKeepsOwnersOfLaterMarks(t *testing.T) {
 	marked := make(chan error, 1)
 	go func() { marked <- mark("sb2", 88, 4) }()
 	waitQueued(t, g, "pod-uid", 2)
-	close(hold)
+	release()
 	if err := <-unmarked; err != nil {
 		t.Fatal(err)
 	}
@@ -72,15 +70,32 @@ func TestUnmarkKeepsOwnersOfLaterMarks(t *testing.T) {
 
 // holdWorker runs a job on the pod's worker that holds it until the
 // returned func is called; it returns once the job runs (the queue is
-// empty behind it).
+// empty behind it). The release is idempotent and registered as cleanup
+// before any wait, so a test that fails during setup never leaves the
+// worker blocked (CodeRabbit #1165 4806793351); the hold also ends with the
+// gate's context.
 func holdWorker(t *testing.T, g *podGate) func() {
 	t.Helper()
 	hold, holding := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(hold) }) }
+	t.Cleanup(release)
 	g.podMu.Lock()
-	g.enqueueLocked("pod-uid", &gateJob{key: "hold", run: func(context.Context) gateResult { close(holding); <-hold; return gateResult{} }})
+	g.enqueueLocked("pod-uid", &gateJob{key: "hold", run: func(ctx context.Context) gateResult {
+		close(holding)
+		select {
+		case <-hold:
+		case <-ctx.Done():
+		}
+		return gateResult{}
+	}})
 	g.podMu.Unlock()
-	<-holding
-	return func() { close(hold) }
+	select {
+	case <-holding:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the hold job never ran")
+	}
+	return release
 }
 
 // rev-c MEDIUM: the unmark covers 77, and a sandbox restart on the same pod
