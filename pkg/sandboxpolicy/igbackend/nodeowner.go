@@ -190,6 +190,11 @@ type podBinding struct {
 	// ready. The record only waits for its unbind: no call binds, marks or
 	// takes it back.
 	released bool
+	// unmarkFrom: the sequence of the UnmarkPod that made this removal
+	// pending. A retry at any sequence from it up to lastSeq is a retry of
+	// the same removal, also after a refresh advanced lastSeq (Copilot
+	// #1162 4802103543). A take-back clears it.
+	unmarkFrom *sandboxpolicy.Seq
 	// oldPod: an unbind the record owes: the identity (the pod's previous
 	// cgroup after a move, or its own) whose Unbind failed. Its kernel
 	// entry may still exist (Unbind can fail before or after deleting it),
@@ -567,6 +572,11 @@ type nodeOwner[C any] struct {
 	// a sequenced record: a stale write must not mark or bind the pod
 	// again. ReleasePod, a mark, and the sweep (cgroup gone) clear it.
 	removed map[uint64]sandboxpolicy.Seq
+	// unmarkFrom holds, per cgroup in removed, the sequence of the unmark
+	// that initiated its completed removal (podBinding.unmarkFrom): an
+	// UnmarkPod retry from it up to removed's sequence is done. Cleared
+	// with removed (forgetRemoval).
+	unmarkFrom map[uint64]sandboxpolicy.Seq
 	// absentKept: the start gate pods the last BindPods kept although its
 	// input missed them (missing is not Unselected).
 	absentKept int
@@ -588,6 +598,31 @@ type nodeOwner[C any] struct {
 // removedPruneEvery: the sweep checks the removed cgroups' gone proof once
 // every removedPruneEvery sweeps (it is I/O under mu).
 const removedPruneEvery = 32
+
+// forgetRemoval forgets a cgroup's removal order (removed and unmarkFrom).
+func (b *nodeOwner[C]) forgetRemoval(cgroup uint64) {
+	delete(b.removed, cgroup)
+	delete(b.unmarkFrom, cgroup)
+}
+
+// completeRemoval records the removal of record p, deleted after its unbind:
+// its order (rememberRemoval at lastSeq) and, when an UnmarkPod initiated it,
+// that unmark's sequence, so its retry is done. Runs under mu.
+func (b *nodeOwner[C]) completeRemoval(p *podBinding) {
+	b.rememberRemoval(p.pod.CgroupID, p.lastSeq)
+	if p.unmarkFrom != nil {
+		if b.unmarkFrom == nil {
+			b.unmarkFrom = map[uint64]sandboxpolicy.Seq{}
+		}
+		b.unmarkFrom[p.pod.CgroupID] = *p.unmarkFrom
+	}
+}
+
+// seqWithin reports whether seq is at or after lo and at or before hi.
+func seqWithin(seq, lo, hi sandboxpolicy.Seq) bool {
+	o1, o2 := seq.Compare(lo), seq.Compare(hi)
+	return (o1 == sandboxpolicy.SeqEqual || o1 == sandboxpolicy.SeqNewer) && (o2 == sandboxpolicy.SeqEqual || o2 == sandboxpolicy.SeqOlder)
+}
 
 // rememberRemoval records the sequence of a sequenced record's removal.
 func (b *nodeOwner[C]) rememberRemoval(cgroup uint64, seq sandboxpolicy.Seq) {
@@ -1134,7 +1169,7 @@ func (b *nodeOwner[C]) sweep() error {
 	if b.cgroupGone != nil && b.sweeps%removedPruneEvery == 0 {
 		for cgroup := range b.removed {
 			if b.cgroupGone(cgroup) {
-				delete(b.removed, cgroup)
+				b.forgetRemoval(cgroup)
 			}
 		}
 	}
@@ -1484,7 +1519,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		}
 		if current.sequenced && !unordered {
 			current.advance(seq)
-			b.rememberRemoval(current.pod.CgroupID, current.lastSeq)
+			b.completeRemoval(current)
 		}
 	}
 	for uid, p := range wanted {
@@ -1512,7 +1547,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 				stale(p)
 				continue
 			}
-			current.pendingUnbind = false
+			current.pendingUnbind, current.unmarkFrom = false, nil
 		}
 		if current != nil && current.oldPod != nil {
 			continue // its owed unbind failed again (above): nothing binds it
@@ -1640,7 +1675,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		if next.sequenced {
 			// The record orders its cgroup now, with a bound at least as
 			// new as the removal's (keepTargetOrder): the entry goes.
-			delete(b.removed, p.CgroupID)
+			b.forgetRemoval(p.CgroupID)
 			next.strict, next.policies = strict, policies
 		}
 		b.pods[uid] = next
@@ -1816,7 +1851,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 			return err
 		}
 		b.pods[pod.PodUID] = next
-		delete(b.removed, pod.CgroupID)
+		b.forgetRemoval(pod.CgroupID)
 		return nil
 	}
 	if current.pod.CgroupID != pod.CgroupID || current.pod.CgroupPath != pod.CgroupPath {
@@ -2037,7 +2072,7 @@ func (b *nodeOwner[C]) ConfirmPod(uid types.UID, cgroupID uint64, plan sandboxpo
 func (b *nodeOwner[C]) ReleasePod(ctx context.Context, uid types.UID, cgroupID uint64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.removed, cgroupID)
+	b.forgetRemoval(cgroupID)
 	p := b.pods[uid]
 	if p != nil && cgroupID != 0 && p.pod.CgroupID != cgroupID {
 		p = nil // not this release's sandbox (Copilot #1162 round 3)
@@ -2046,7 +2081,7 @@ func (b *nodeOwner[C]) ReleasePod(ctx context.Context, uid types.UID, cgroupID u
 		return nil
 	}
 	if p != nil {
-		delete(b.removed, p.pod.CgroupID)
+		b.forgetRemoval(p.pod.CgroupID)
 	}
 	if err := b.readyInstance(); err != nil {
 		if p != nil {
@@ -2094,7 +2129,8 @@ func (b *nodeOwner[C]) unbindAdoptedMark(uid types.UID, cgroupID uint64) error {
 // removes it. A pod with no record only keeps the removal's order (a stale
 // mark is refused): a previous run's mark on its cgroup is decided by
 // keepPending alone (Synchronize's proof, the gone proof, or a committed
-// entry), whatever the call. A released record's removal is under way: nil.
+// entry), whatever the call. A released record's removal is under way: its
+// pending unbind runs (nil once it ran; the pending error while not ready).
 // A record main bound is not the start gate's: refused.
 func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID uint64, seq sandboxpolicy.Seq) error {
 	b.mu.Lock()
@@ -2102,7 +2138,8 @@ func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID ui
 	p := b.pods[uid]
 	if p == nil {
 		last, known := b.removed[cgroupID]
-		if known && seq.Compare(last) == sandboxpolicy.SeqEqual {
+		from, initiated := b.unmarkFrom[cgroupID]
+		if known && (seq.Compare(last) == sandboxpolicy.SeqEqual || initiated && seqWithin(seq, from, last)) {
 			// A retry of the removal that completed at this sequence: done
 			// (rev-b on Copilot #1176 4801294391; the refresh's bindPods may
 			// have finished a pending unmark). removed holds it with no
@@ -2121,7 +2158,19 @@ func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID ui
 	}
 	switch {
 	case p.released:
-		return nil // its removal is under way already (ReleasePod)
+		// Its removal is under way (ReleasePod), and its unbind is still
+		// pending: done (nil) only once the unbind ran, never while the
+		// binding may deny (rev-b MEDIUM-1 on Copilot #1162 4802103543, the
+		// class of #1176 4801294391). The release's unbind runs here when
+		// the instance is ready; a failed one stays owed.
+		if err := b.readyInstance(); err != nil {
+			return fmt.Errorf("%s pod unmark pending (released): %w", b.section.name, err)
+		}
+		if err := b.unbindPod(p); err != nil {
+			return err
+		}
+		delete(b.pods, uid)
+		return errors.Join(b.sweep(), b.retire(ctx))
 	case p.pod.CgroupID != cgroupID:
 		return fmt.Errorf("%s pod %s/%s: its record holds cgroup %d, not %d", b.section.name, p.pod.Namespace, p.pod.PodName, p.pod.CgroupID, cgroupID)
 	case !p.sequenced:
@@ -2131,31 +2180,39 @@ func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID ui
 	// stale. While the instance is not ready it is still pending, and says
 	// so (never nil: a caller reads nil as removed, and the binding may
 	// still deny; Copilot #1176 4801294391); once ready it unbinds.
-	retry := p.pendingUnbind && seq == p.lastSeq
+	// A retry is any sequence from the initiating unmark up to lastSeq: a
+	// refresh may have advanced lastSeq since (Copilot #1162 4802103543).
+	// An unmark older than the initiating one stays stale.
+	retry := p.pendingUnbind && (seq == p.lastSeq || p.unmarkFrom != nil && seqWithin(seq, *p.unmarkFrom, p.lastSeq))
 	if !retry && !p.admits(&seq, true, false) {
 		return b.errStale(p.pod)
+	}
+	pending := func() {
+		p.pendingUnbind = true
+		if p.unmarkFrom == nil {
+			s := seq
+			p.unmarkFrom = &s
+		}
+		p.advance(&seq)
+		b.rememberRemoval(cgroupID, p.lastSeq)
 	}
 	if err := b.readyInstance(); err != nil {
 		if retry {
 			return fmt.Errorf("%s pod unmark pending: %w", b.section.name, err)
 		}
-		p.pendingUnbind = true
-		p.advance(&seq)
-		b.rememberRemoval(cgroupID, p.lastSeq)
+		pending()
 		return fmt.Errorf("%s pod unmark pending: %w", b.section.name, err)
 	}
 	if err := b.unbindPod(p); err != nil {
 		// The unmark is admitted and pending, as while not ready. The
 		// failed unbind is owed (oldPod) and retried first; a take-back
 		// binds again only after it.
-		p.pendingUnbind = true
-		p.advance(&seq)
-		b.rememberRemoval(cgroupID, p.lastSeq)
+		pending()
 		return err
 	}
 	delete(b.pods, uid)
 	p.advance(&seq)
-	b.rememberRemoval(cgroupID, p.lastSeq)
+	b.completeRemoval(p)
 	return errors.Join(b.sweep(), b.retire(ctx))
 }
 

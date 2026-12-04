@@ -2194,6 +2194,164 @@ func TestRemovalAfterAFailedReplayUnbinds(t *testing.T) {
 	}
 }
 
+// Copilot #1162 4802103543: a refresh at a newer sequence (7,7) that
+// advances, or completes, a removal an UnmarkPod at (6,6) left pending keeps
+// that unmark's retry: pending while the removal is, nil (done) once it
+// completed. An unmark older than the initiating one, and an older MarkPod,
+// stay stale.
+func TestUnmarkRetryAfterANewerRefresh(t *testing.T) {
+	ctx := context.Background()
+	notReady := errors.New("link detached")
+	setup := func(t *testing.T) (*PrivilegeBackend, *gateInstance) {
+		b, e := newGate(t)
+		i := e.last()
+		mustMark(t, b, strictPlan, seq(5, 5))
+		i.readyErr = notReady
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil || errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+			t.Fatalf("the unmark is pending: %v", err)
+		}
+		return b, i
+	}
+	t.Run("pending", func(t *testing.T) {
+		b, i := setup(t)
+		if err := b.BindPodsAt(ctx, nil, seq(7, 7)); err != nil {
+			t.Fatal(err)
+		}
+		if p := b.pods["u"]; p == nil || !p.pendingUnbind || p.lastSeq != seq(7, 7) {
+			t.Fatalf("the refresh advanced the pending removal: %+v", p)
+		}
+		err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6))
+		if err == nil || errors.Is(err, sandboxpolicy.ErrStaleSequence) || !strings.Contains(err.Error(), "unmark pending") {
+			t.Fatalf("the retry while still pending: %v, want the pending error", err)
+		}
+		if _, ok := i.entries[podCgroup]; !ok || b.pods["u"] == nil {
+			t.Fatal("nothing removed while pending")
+		}
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(5, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+			t.Fatalf("an unmark older than the initiating one: %v", err)
+		}
+		i.readyErr = nil
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err != nil {
+			t.Fatalf("the retry once ready unbinds: %v", err)
+		}
+		if _, ok := i.entries[podCgroup]; ok || b.pods["u"] != nil {
+			t.Fatal("removed")
+		}
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err != nil {
+			t.Fatalf("a further retry is done: %v", err)
+		}
+	})
+	t.Run("completed by the refresh", func(t *testing.T) {
+		b, i := setup(t)
+		i.readyErr = nil
+		if err := b.BindPodsAt(ctx, nil, seq(7, 7)); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := i.entries[podCgroup]; ok || b.pods["u"] != nil || b.removed[podCgroup] != seq(7, 7) {
+			t.Fatalf("the refresh completed the removal at (7,7): %+v %v", b.pods["u"], b.removed[podCgroup])
+		}
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err != nil {
+			t.Fatalf("the initiating unmark's retry is done: %v", err)
+		}
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(5, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+			t.Fatalf("an unmark older than the initiating one: %v", err)
+		}
+		if err := b.MarkPod(ctx, gatePod(strictPlan), seq(6, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+			t.Fatalf("a mark older than the removal: %v", err)
+		}
+		// A newer mark creates a record: the retry at (6,6) is stale again
+		// (a binding that denies is in place).
+		mustMark(t, b, strictPlan, seq(8, 8))
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+			t.Fatalf("after a newer mark, the old unmark's retry: %v", err)
+		}
+	})
+}
+
+// rev-b on Copilot #1162 4802103543, MEDIUM-1: UnmarkPod of a released record
+// whose unbind is still pending is never nil: the pending error while not
+// ready, the release's unbind once ready (then nil). A release that never had
+// a record answers nil. LOW-1: a take-back clears unmarkFrom.
+func TestUnmarkPodOfAReleasedRecord(t *testing.T) {
+	ctx := context.Background()
+	t.Run("unbind pending", func(t *testing.T) {
+		b, e := newGate(t)
+		i := e.last()
+		mustMark(t, b, strictPlan, seq(5, 5))
+		i.readyErr = errors.New("link detached")
+		if err := b.ReleasePod(ctx, "u", podCgroup); err == nil || !b.pods["u"].released {
+			t.Fatalf("the release is pending: %v", err)
+		}
+		err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6))
+		if err == nil || errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+			t.Fatalf("an unmark while the release's unbind is pending: %v, want the pending error", err)
+		}
+		if _, ok := i.entries[podCgroup]; !ok || b.pods["u"] == nil {
+			t.Fatal("nothing removed yet")
+		}
+		i.readyErr = nil
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err != nil {
+			t.Fatalf("once ready, the release's unbind runs: %v", err)
+		}
+		if _, ok := i.entries[podCgroup]; ok || b.pods["u"] != nil {
+			t.Fatal("removed")
+		}
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err != nil {
+			t.Fatalf("a further retry: %v", err)
+		}
+	})
+	t.Run("unbind fails", func(t *testing.T) {
+		b, e := newGate(t)
+		i := e.last()
+		mustMark(t, b, strictPlan, seq(5, 5))
+		i.unbindBeforeErr = errors.New("unbind")
+		if err := b.ReleasePod(ctx, "u", podCgroup); err == nil {
+			t.Fatal("the release's unbind fails")
+		}
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
+			t.Fatal("never nil while the unbind fails")
+		}
+		i.unbindBeforeErr = nil
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err != nil || b.pods["u"] != nil {
+			t.Fatalf("the retry finishes it: %v", err)
+		}
+	})
+	t.Run("never bound", func(t *testing.T) {
+		b, _ := newGate(t)
+		if err := b.ReleasePod(ctx, "u", podCgroup); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err != nil {
+			t.Fatalf("no record: done: %v", err)
+		}
+	})
+	t.Run("take-back clears unmarkFrom", func(t *testing.T) {
+		b, e := newGate(t)
+		e.last().readyErr = errors.New("link detached")
+		mustMarkReady := func() {
+			e.last().readyErr = nil
+			mustMark(t, b, strictPlan, seq(5, 5))
+			e.last().readyErr = errors.New("link detached")
+		}
+		mustMarkReady()
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
+			t.Fatal("pending")
+		}
+		if p := b.pods["u"]; p.unmarkFrom == nil || *p.unmarkFrom != seq(6, 6) {
+			t.Fatalf("unmarkFrom: %+v", p)
+		}
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(7, 7)); err != nil {
+			t.Fatal(err)
+		}
+		if p := b.pods["u"]; p.pendingUnbind || p.unmarkFrom != nil {
+			t.Fatalf("a take-back clears the pending removal and unmarkFrom: %+v", p)
+		}
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+			t.Fatalf("the taken-back unmark's retry is stale: %v", err)
+		}
+	})
+}
+
 // A replacement carries a pending mark as a mark (PendingSlot, its class),
 // never as its target slot: in place (a new instance on the same state) and
 // with a new instance's initial bindings.
@@ -2464,8 +2622,15 @@ func TestUnmarkPodWithoutARecord(t *testing.T) {
 		if err := b.ReleasePod(ctx, "u", podCgroup); err == nil {
 			t.Fatal("release pending")
 		}
-		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(9, 9)); err != nil {
-			t.Fatalf("a released pod's removal is under way: %v", err)
+		// Its removal is under way, but its unbind is pending: never nil
+		// while the binding may deny (rev-b MEDIUM-1 on Copilot #1162
+		// 4802103543); nil once the unbind ran.
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(9, 9)); err == nil || errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+			t.Fatalf("a released pod's pending removal: %v, want the pending error", err)
+		}
+		e.last().readyErr = nil
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(9, 9)); err != nil || b.pods["u"] != nil {
+			t.Fatalf("once its unbind ran: %v", err)
 		}
 	})
 }
