@@ -1846,6 +1846,13 @@ func (s *Service) Close(ctx context.Context) error {
 	s.mu.Unlock()
 	// First, while node-agent's RBAC still exists: an uninstall removes it.
 	s.decideUninstall(ctx)
+	if gate := s.gate.Load(); gate != nil {
+		// Before the loop is joined: a gate worker waiting on its context
+		// holds writeMu shared, and a refresh of the loop may wait for
+		// writeMu (Copilot #1165 4792385009). The workers are joined below,
+		// before the backend closes.
+		gate.stop()
+	}
 	if cancel != nil {
 		cancel()
 		select {

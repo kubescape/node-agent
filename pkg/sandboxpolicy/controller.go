@@ -457,6 +457,7 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 	pods := map[types.UID]Plan{}
 	for uid, plans := range containerPlans {
 		if plan := podPlan(plans); len(plan.Policies) > 0 {
+			plan.GateStrict = gateStrictSections(plan, policies)
 			pods[uid] = plan
 		}
 	}
@@ -472,6 +473,42 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 	}
 	c.podLastGood = next
 	return pods, snap.configSeq, true
+}
+
+// gateStrictSections returns the sections of a pod plan that are Strict for
+// the start gate although no policy of the section is in enforce mode: an
+// Audit policy overrides a rule or default of the section to enforce
+// (enforceOverride, as classify's SectionPlan.Strict). A plan policy that is
+// not a valid policy of the snapshot at its generation (a last-good version
+// kept for a policy that now fails) counts as an override: its overrides are
+// not known here (fail-closed). http has no section here (F2). nil when no
+// section is named.
+func gateStrictSections(plan Plan, policies []desiredPolicy) map[string]bool {
+	specs := map[PolicyIdentity]api.PolicySpec{}
+	for _, p := range policies {
+		if p.err == nil {
+			specs[p.identity] = p.spec
+		}
+	}
+	var out map[string]bool
+	for _, sec := range sectionParts {
+		enforced, override := false, false
+		for _, p := range plan.Policies {
+			if sec.part(p) == nil {
+				continue
+			}
+			enforced = enforced || p.Mode == api.ModeEnforce
+			spec, ok := specs[p.Identity]
+			override = override || !ok || enforceOverride(spec, sec.name)
+		}
+		if override && !enforced {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[sec.name] = true
+		}
+	}
+	return out
 }
 
 // podPlan keeps, from the container plans of one pod, each section whose

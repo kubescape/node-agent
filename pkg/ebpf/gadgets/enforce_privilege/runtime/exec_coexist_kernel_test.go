@@ -40,6 +40,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/rlimit"
+	igrootbarrier "github.com/inspektor-gadget/inspektor-gadget/gadgets/common/rootbarrier"
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	gadgetcontext "github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-context"
@@ -68,8 +69,16 @@ var execProfile = fullruntime.SharedProfile{
 
 // cloneHelper forks once with raw clone(2), with CLONE_NEWNS when its
 // argument is "newns". It exits with the clone errno, 0 when the child ran.
+//
+// "enter <cgroup.procs> <path>" enters a cgroup the way a runtime exec does
+// (runc exec joins the mount namespace, then the cgroup): it unshares its
+// mount namespace while still outside the cgroup (where the root barrier of
+// a Strict route does not cover it), moves itself into the cgroup, and
+// execs path ("plain"). It exits 200 or 201 when the unshare or the move
+// fails, else with the exec errno (0 when the exec ran and path exited 0).
 const cloneHelper = `#define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <signal.h>
 #include <string.h>
@@ -77,6 +86,16 @@ const cloneHelper = `#define _GNU_SOURCE
 #include <sys/wait.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
+	if (argc > 3 && !strcmp(argv[1], "enter")) {
+		if (unshare(CLONE_NEWNS))
+			return 200;
+		int fd = open(argv[2], O_WRONLY | O_CLOEXEC);
+		if (fd < 0 || write(fd, "0", 1) != 1)
+			return 201;
+		close(fd);
+		execl(argv[3], argv[3], "plain", (char *)0);
+		return errno;
+	}
 	unsigned long flags = SIGCHLD;
 	if (argc > 1 && !strcmp(argv[1], "newns"))
 		flags |= CLONE_NEWNS;
@@ -135,6 +154,14 @@ func TestTaskAllocWithSharedExec(t *testing.T) {
 					return
 				}
 				t.Logf("the shared node built a TASK for the denied fork before the privilege deny: privilege first %v, privilege last %v", ran[true], ran[false])
+				// A Strict exec route: the root barrier refuses the clone
+				// before the shared node claims a birth, in both orders.
+				if execMode == fullpolicy.Enforce {
+					if ran[true] || ran[false] {
+						t.Fatalf("the shared node built a TASK for a clone its root barrier refuses: privilege first %v, privilege last %v", ran[true], ran[false])
+					}
+					return
+				}
 				if ran[true] == ran[false] {
 					t.Fatalf("the shared node built a TASK for the denied fork in %v of both orders; want exactly one order", ran[true])
 				}
@@ -216,35 +243,61 @@ func (c coexistCase) run(t *testing.T) bool {
 	if v := f.cloneVerdicts(0); len(v) != 0 {
 		t.Fatalf("plain fork: privilege verdicts %v, want none", v)
 	}
+	// A Strict exec route covers the init with enforce_exec's root barrier,
+	// which refuses a CLONE_NEWNS clone (EPERM, counted in
+	// root_barrier_counters) in the shared node's task_alloc program, before
+	// it claims a birth. The barrier runs only when that program runs before
+	// this gadget's (privilege attached first), or after this gadget allowed
+	// the clone (Audit).
+	barrier := c.execMode == fullpolicy.Enforce
+	barrierBefore := n.barrierDenials(t, igrootbarrier.OpCloneNS)
 	code, denied := round("CLONE_NEWNS fork", "newns")
-	want := 0
+	barrierAfter := n.barrierDenials(t, igrootbarrier.OpCloneNS)
+	want, wantBarrier, wantVerdicts := 0, false, 1
 	if c.privMode == "enforce" {
 		want = int(unix.EPERM)
 	}
+	if barrier && (c.privilegeFirst || c.privMode != "enforce") {
+		want, wantBarrier = int(unix.EPERM), true
+	}
+	if barrier && c.privilegeFirst {
+		// The barrier refused the clone first: this gadget never judged it.
+		wantVerdicts = 0
+	}
+	t.Logf("CLONE_NEWNS fork: exit %d, root barrier clone denials %d -> %d", code, barrierBefore, barrierAfter)
 	if code != want {
-		t.Fatalf("CLONE_NEWNS fork: exit %d, want %d (privilege %s)", code, want, c.privMode)
+		t.Fatalf("CLONE_NEWNS fork: exit %d, want %d (exec %s, privilege %s)", code, want, c.execMode, c.privMode)
+	}
+	if (barrierAfter > barrierBefore) != wantBarrier {
+		t.Fatalf("CLONE_NEWNS fork: root barrier clone denials %d -> %d, want a denial %v", barrierBefore, barrierAfter, wantBarrier)
 	}
 	// The verdict shows that this gadget judged the fork, in both modes:
-	// an EPERM alone could also come from the shared node.
-	if v := f.cloneVerdicts(1); len(v) != 1 {
-		t.Fatalf("CLONE_NEWNS fork: privilege task_alloc verdicts %v, want exactly one", v)
+	// an EPERM alone could also come from the shared node. Wait for one
+	// even when none is wanted, so that a late verdict is seen.
+	if v := f.cloneVerdicts(max(wantVerdicts, 1)); len(v) != wantVerdicts {
+		t.Fatalf("CLONE_NEWNS fork: privilege task_alloc verdicts %v, want exactly %d", v, wantVerdicts)
 	}
 	if code, _ := round("next plain fork", "plain"); code != 0 {
 		t.Fatalf("next plain fork: exit %d, want 0", code)
 	}
-	if v := f.cloneVerdicts(1); len(v) != 1 {
-		t.Fatalf("after the next plain fork: privilege task_alloc verdicts %v, want still one", v)
+	if v := f.cloneVerdicts(max(wantVerdicts, 1)); len(v) != wantVerdicts {
+		t.Fatalf("after the next plain fork: privilege task_alloc verdicts %v, want still %d", v, wantVerdicts)
 	}
 	// The plain and the denied round differ only in the clone flag: the
 	// denied round parks as many births when the shared node ran for the
 	// denied fork, one fewer when this gadget denied it first.
 	switch {
 	case denied.Parked == control.Parked:
+		if wantBarrier {
+			// The barrier refuses the clone before the shared node parks
+			// its birth: an equal count means a birth was parked first.
+			t.Fatalf("the root barrier denied the fork, but the denied round parked as many births as the plain one: %+v vs %+v", denied, control)
+		}
 		if c.privMode == "enforce" && (denied.Taken != denied.Parked || denied.Abandoned != 0) {
 			t.Fatalf("the shared node ran for the denied fork but did not build its TASK: %+v", denied)
 		}
 		return c.privMode == "enforce"
-	case denied.Parked+1 == control.Parked && c.privMode == "enforce":
+	case denied.Parked+1 == control.Parked && (c.privMode == "enforce" || barrier):
 		return false
 	}
 	t.Fatalf("the denied fork parked %d births, the plain fork %d", denied.Parked, control.Parked)
@@ -416,6 +469,21 @@ func (n *sharedExec) failClosedCell(t *testing.T, cell int) uint64 {
 	return v
 }
 
+// barrierDenials reads the denials of one root barrier operation in the
+// shared node's root_barrier_counters (a per-CPU array: summed).
+func (n *sharedExec) barrierDenials(t *testing.T, op igrootbarrier.Op) uint64 {
+	t.Helper()
+	var perCPU []uint64
+	if err := n.mapOf(t, igrootbarrier.CountersMap).Lookup(uint32(op), &perCPU); err != nil {
+		t.Fatalf("root barrier counter %s: %v", op, err)
+	}
+	var sum uint64
+	for _, v := range perCPU {
+		sum += v
+	}
+	return sum
+}
+
 func (n *sharedExec) park(t *testing.T) fullruntime.SharedBirthParkHealth {
 	t.Helper()
 	h, err := n.node.BirthParkHealth()
@@ -480,9 +548,10 @@ func (n *sharedExec) round(t *testing.T, label string, tasks, works uint32, acti
 // shared node, where this gadget refuses an exec in bprm_check_security
 // (-EPERM: every exec mark fails, Strict) after enforce_exec may have built
 // its exec state, in both attach orders; and where enforce_exec itself denies
-// an exec. Every round keeps the shared node's invariants (TASK/WORK credits,
-// birth park, capsule faults, fail-closed witness). Requirements as in
-// TestTaskAllocWithSharedExec.
+// an exec; and where enforce_exec's root barrier refuses a new mount
+// namespace inside the Strict route before any exec. Every round keeps the
+// shared node's invariants (TASK/WORK credits, birth park, capsule faults,
+// fail-closed witness). Requirements as in TestTaskAllocWithSharedExec.
 func TestExecRefusalWithSharedExec(t *testing.T) {
 	if os.Getenv("PRIVILEGE_KERNEL_TEST") != "1" {
 		t.Skip("explicit disposable kernel fixture opt-in required")
@@ -577,15 +646,56 @@ func execRefusalRound(t *testing.T, object, cgroup, helper string, privilegeFirs
 	// A task that enters the cgroup unarmed (its own mount namespace, like a
 	// runtime exec) needs an exec mark: this gadget refuses its exec under
 	// Strict. enforce_exec may refuse it first in one attach order; either
-	// way the exec fails and nothing leaks.
+	// way the exec fails and nothing leaks. The helper unshares its mount
+	// namespace before it moves into the cgroup, as runc exec does: inside a
+	// Strict route, enforce_exec's root barrier refuses the unshare itself,
+	// and the exec would never run (the barrier round below).
 	before, err := f.bindings.Counters(0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	execBefore := n.entryRefusals(t)
 	admBefore := n.failClosedCell(t, fullruntime.FailClosedRateAdmission)
-	var startErr error
+	unshareBefore := n.barrierDenials(t, igrootbarrier.OpUnshareNS)
 	code, _ := n.round(t, "unarmed exec", tasks, works, func() int {
+		cmd := exec.Command(helper, "enter", filepath.Join(cgroup, "cgroup.procs"), helper)
+		_ = cmd.Run()
+		return cmd.ProcessState.ExitCode()
+	})
+	after, err := f.bindings.Counters(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execAfter := n.entryRefusals(t)
+	admAfter := n.failClosedCell(t, fullruntime.FailClosedRateAdmission)
+	unshareAfter := n.barrierDenials(t, igrootbarrier.OpUnshareNS)
+	t.Logf("unarmed exec: exit %d; privilege faults %d -> %d; enforce_exec ENTRY refusals %d -> %d, ADMISSION %d -> %d; root barrier unshare denials %d -> %d",
+		code, before.Faults, after.Faults, execBefore, execAfter, admBefore, admAfter, unshareBefore, unshareAfter)
+	if code == 200 || code == 201 || unshareAfter != unshareBefore {
+		t.Fatalf("fixture error: the unarmed task did not reach its exec (exit %d, root barrier unshare denials %d -> %d)", code, unshareBefore, unshareAfter)
+	}
+	// Both gadgets refuse with EPERM, so the errno does not tell which one
+	// decided: the attach order does. The newest link runs first and the
+	// kernel stops at the first nonzero return.
+	if !privilegeFirst {
+		// This gadget is the newest link: it refuses the exec itself.
+		if code != int(syscall.EPERM) || after.Faults <= before.Faults {
+			t.Fatalf("attached last, this gadget must refuse the exec (EPERM) and count a fault: exit %d, %+v -> %+v", code, before, after)
+		}
+	} else if code != int(syscall.EPERM) || (after.Faults <= before.Faults && execAfter <= execBefore) {
+		// enforce_exec runs first: either it refused the exec (EPERM,
+		// counted in its live ENTRY cell), or it allowed it and this gadget
+		// refused it (EPERM, a fault).
+		t.Fatalf("the refused exec must fail with EPERM and be counted by one gadget: exit %d; privilege %+v -> %+v, enforce_exec ENTRY %d -> %d", code, before, after, execBefore, execAfter)
+	}
+	// Inside the Strict route, a new mount namespace is refused before any
+	// exec: enforce_exec's root barrier denies the unshare(CLONE_NEWNS) of a
+	// task started in the cgroup (clone3 CLONE_INTO_CGROUP; Go unshares in
+	// the child) and counts it in root_barrier_counters. No exec hook runs,
+	// so neither this gadget nor enforce_exec's exec verdict counts it.
+	before, execBefore, unshareBefore = after, execAfter, unshareAfter
+	var startErr error
+	n.round(t, "unshare in the Strict route", tasks, works, func() int {
 		dir, err := os.Open(cgroup)
 		if err != nil {
 			t.Fatal(err)
@@ -599,29 +709,16 @@ func execRefusalRound(t *testing.T, object, cgroup, helper string, privilegeFirs
 		_ = cmd.Wait()
 		return cmd.ProcessState.ExitCode()
 	})
-	if code == 0 || startErr == nil {
-		t.Fatalf("unarmed exec under a Strict slot whose exec marks fail: exit %d (%v), want a refused exec", code, startErr)
-	}
-	after, err := f.bindings.Counters(0)
-	if err != nil {
+	if after, err = f.bindings.Counters(0); err != nil {
 		t.Fatal(err)
 	}
-	execAfter := n.entryRefusals(t)
-	admAfter := n.failClosedCell(t, fullruntime.FailClosedRateAdmission)
-	t.Logf("unarmed exec refused: %v; privilege faults %d -> %d; enforce_exec ENTRY refusals %d -> %d, ADMISSION %d -> %d", startErr, before.Faults, after.Faults, execBefore, execAfter, admBefore, admAfter)
-	// Both gadgets refuse with EPERM, so the errno does not tell which one
-	// decided: the attach order does. The newest link runs first and the
-	// kernel stops at the first nonzero return.
-	if !privilegeFirst {
-		// This gadget is the newest link: it refuses the exec itself.
-		if !errors.Is(startErr, syscall.EPERM) || after.Faults <= before.Faults {
-			t.Fatalf("attached last, this gadget must refuse the exec (EPERM) and count a fault: %v, %+v -> %+v", startErr, before, after)
-		}
-	} else if !errors.Is(startErr, syscall.EPERM) || (after.Faults <= before.Faults && execAfter <= execBefore) {
-		// enforce_exec runs first: either it refused the exec (EPERM,
-		// counted in its live ENTRY cell), or it allowed it and this gadget
-		// refused it (EPERM, a fault).
-		t.Fatalf("the refused exec must fail with EPERM and be counted by one gadget: %v; privilege %+v -> %+v, enforce_exec ENTRY %d -> %d", startErr, before, after, execBefore, execAfter)
+	execAfter = n.entryRefusals(t)
+	unshareAfter = n.barrierDenials(t, igrootbarrier.OpUnshareNS)
+	t.Logf("unshare in the Strict route: %v; root barrier unshare denials %d -> %d; privilege %+v -> %+v; enforce_exec ENTRY %d -> %d",
+		startErr, unshareBefore, unshareAfter, before, after, execBefore, execAfter)
+	if !errors.Is(startErr, syscall.EPERM) || unshareAfter <= unshareBefore || after.Faults != before.Faults || after.Attempts != before.Attempts || execAfter != execBefore {
+		t.Fatalf("the root barrier must refuse the unshare (EPERM) and count it, with no exec verdict: %v; root barrier unshare denials %d -> %d; privilege %+v -> %+v; enforce_exec ENTRY %d -> %d",
+			startErr, unshareBefore, unshareAfter, before, after, execBefore, execAfter)
 	}
 	// enforce_exec denies an exec of uid 1000 (EPERM; a missing permission
 	// would be EACCES); this gadget does not judge it (the armed init's child

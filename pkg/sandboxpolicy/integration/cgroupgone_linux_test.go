@@ -534,3 +534,38 @@ func TestCgroupGoneLiveVetoKeptOnUndecidedPathCheck(t *testing.T) {
 		t.Fatal("two ESTALE answers proved a live cgroup gone after an undecided path check dropped its veto")
 	}
 }
+
+// Copilot #1165 4792384738: at the verdict, a path check that cannot decide
+// (ENOMEM) keeps the live veto; only ENOENT, ENOTDIR or another ID dismiss
+// it.
+func TestCgroupGoneVetoKeptOnUndecidedVerdictCheck(t *testing.T) {
+	clock := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	pathErr := map[string]error{"/a": unix.ENOMEM, "/b": unix.ENOENT, "/c": unix.ENOTDIR}
+	sys := handleSyscalls{
+		openRoot:     func(string) (int, error) { return 3, nil },
+		fstatfsType:  func(int) (int64, error) { return unix.CGROUP2_SUPER_MAGIC, nil },
+		openByHandle: func(int, unix.FileHandle, int) (int, error) { return -1, unix.ESTALE },
+		close:        func(int) error { return nil },
+		pathID: func(_, rel string) (uint64, error) {
+			if rel == "/d" {
+				return 99, nil // another cgroup
+			}
+			return 0, pathErr[rel]
+		},
+		now: func() time.Time { return clock },
+	}
+	c, err := newCgroupGoneChecker("/cg", sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, path := range map[uint64]string{7: "/a", 8: "/b", 9: "/c", 10: "/d"} {
+		c.notePath(id, path)
+		c.gone(id)
+	}
+	clock = clock.Add(2 * goneConfirmAfter)
+	for id, want := range map[uint64]bool{7: false, 8: true, 9: true, 10: true} {
+		if got := c.gone(id); got != want {
+			t.Errorf("gone(%d) = %v, want %v", id, got, want)
+		}
+	}
+}
