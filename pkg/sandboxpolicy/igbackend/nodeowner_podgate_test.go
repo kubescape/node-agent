@@ -2125,6 +2125,80 @@ func TestUnconfirmedPendingMark(t *testing.T) {
 	})
 }
 
+// Copilot #1162 round 14 (4799526748): an in-place heal that fails to
+// replay a bound pod leaves the record bindPending while its old Strict entry
+// stays adopted in the new instance. Every authorised removal (UnmarkPod,
+// ReleasePod, BindPodsAt with a plan without the section) unbinds that entry
+// (an unbind of an absent entry does nothing); a failed unbind keeps the
+// record (owed) until a retry succeeds.
+func TestRemovalAfterAFailedReplayUnbinds(t *testing.T) {
+	ctx := context.Background()
+	unselected := gatePod(privPlan("", sandboxpolicy.CompiledPolicy{Identity: sandboxpolicy.PolicyIdentity{UID: "x"}, Mode: api.ModeEnforce}))
+	failedReplay := func(t *testing.T) (*PrivilegeBackend, *gateInstance) {
+		b, e := newGate(t)
+		if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan}); err != nil {
+			t.Fatal(err)
+		}
+		mustMark(t, b, strictPlan, seq(5, 5))
+		if err := b.EnsurePodBound(ctx, "u"); err != nil {
+			t.Fatal(err)
+		}
+		e.last().readyErr = errors.New("link detached")
+		e.onStart = func(i *gateInstance) { i.bindErr = map[uint64]error{podCgroup: errors.New("map full")} }
+		if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan}); err != nil {
+			t.Fatal(err)
+		}
+		i := e.last()
+		i.bindErr = nil
+		if p := b.pods["u"]; p == nil || !p.bindPending || p.pendingMark || !i.adopted[podCgroup] || i.entries[podCgroup].Slot == enforcement.PendingSlot {
+			t.Fatalf("a failed replay of a bound pod keeps its old entry adopted: %+v %+v", p, i.entries[podCgroup])
+		}
+		// During a restored state's adoption the sweep drops no adopted
+		// entry before Settle (dropPending is set at an adopting start):
+		// only the removal's own unbind removes it.
+		b.dropPending = false
+		return b, i
+	}
+	removals := map[string]func(b *PrivilegeBackend) error{
+		"UnmarkPod":  func(b *PrivilegeBackend) error { return b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)) },
+		"ReleasePod": func(b *PrivilegeBackend) error { return b.ReleasePod(ctx, "u", podCgroup) },
+		"BindPodsAt": func(b *PrivilegeBackend) error {
+			return b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{unselected}, seq(6, 6))
+		},
+	}
+	for name, remove := range removals {
+		t.Run(name, func(t *testing.T) {
+			b, i := failedReplay(t)
+			if err := remove(b); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := i.entries[podCgroup]; ok || b.pods["u"] != nil {
+				t.Fatalf("the adopted entry goes with the record: %+v %+v", i.entries[podCgroup], b.pods["u"])
+			}
+		})
+		t.Run(name+", unbind fails", func(t *testing.T) {
+			b, i := failedReplay(t)
+			i.unbindBeforeErr = errors.New("unbind")
+			if err := remove(b); err == nil {
+				t.Fatal("the unbind fails")
+			}
+			if p := b.pods["u"]; p == nil || p.oldPod == nil {
+				t.Fatalf("the record stays and owes the unbind: %+v", p)
+			}
+			if _, ok := i.entries[podCgroup]; !ok {
+				t.Fatal("the entry stays until its unbind succeeds")
+			}
+			i.unbindBeforeErr = nil
+			if err := remove(b); err != nil { // the retry (UnmarkPod: the same sequence)
+				t.Fatal(err)
+			}
+			if _, ok := i.entries[podCgroup]; ok || b.pods["u"] != nil {
+				t.Fatalf("the retry finishes the removal: %+v %+v", i.entries[podCgroup], b.pods["u"])
+			}
+		})
+	}
+}
+
 // A replacement carries a pending mark as a mark (PendingSlot, its class),
 // never as its target slot: in place (a new instance on the same state) and
 // with a new instance's initial bindings.
