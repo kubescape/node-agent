@@ -31,8 +31,8 @@
 
 #include "privilege_policy.h"
 #include "../common/arming.h"
-#include "../common/creds.h"
 #include "../common/verdict.h"
+#include "../common/creds.h"
 
 char LICENSE[] SEC("license") = "GPL";
 
