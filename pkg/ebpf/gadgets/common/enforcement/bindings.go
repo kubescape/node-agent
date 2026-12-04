@@ -676,6 +676,42 @@ func (b *Bindings) bind(c Binding) error {
 				b.active[id.CgroupID] = c
 				return nil
 			}
+			// A held ring refused c (Strict: on a real slot, or Strict
+			// pending) while the entry it replaces is a different
+			// unconfirmed Strict one on a real slot (active, or adopted and
+			// not trusted): keeping the old policy could be weaker than
+			// c's (a Strict pending c denies more than any policy), and
+			// the ring exposure is the same for both, so c is installed.
+			// Its entry (written above, unchecked) stays; it is active and
+			// unconfirmed, and a heal walks it and confirms it once the
+			// ring is closed (healArm for a real slot; HealNode or a
+			// re-bind for a pending one). Not a failure: the caller
+			// commits and reports ProtectionUnconfirmed.
+			// Restored below instead, with the error, as before:
+			//   - an adopted entry equal to c's (a same-value active one is
+			//     the refresh above);
+			//   - a Strict pending entry: it denies more than c's policy;
+			//   - an Audit entry: Audit to Strict needs a passed check, so
+			//     c is not installed. Fail-closed at the owner level: the
+			//     bind error makes the owner report the binding as not
+			//     committed (unconfirmed) and retry it, so status never
+			//     claims c's Strict protection while the cgroup runs the
+			//     Audit entry.
+			unchecked := adopted
+			unchecked.Flags &^= bindingRingChecked
+			prevStrictReal := (bound && b.classOf(previous) && previous.Slot != PendingSlot) ||
+				(wasAdopted && adopted.Flags&bindingStrict != 0 && adopted.Slot != PendingSlot && unchecked != b.value(c))
+			if errors.Is(err, ErrIoUringHeld) && prevStrictReal && b.classOf(c) {
+				b.active[id.CgroupID] = c
+				delete(b.adopted, id.CgroupID)
+				delete(b.unarmed, id.CgroupID)
+				delete(b.ioUringAudit, id.CgroupID)
+				delete(b.moves, id.CgroupID)
+				b.setRingChecked(id.CgroupID, false)
+				b.ringUnconfirmed[id.CgroupID] = true
+				b.setCredActive()
+				return nil
+			}
 			if bound && !errors.Is(err, ErrContainerGone) {
 				// Undo the move, so a retry moves and arms again.
 				prevChecked := b.ringChecked[id.CgroupID] && !uncheckPrevious
@@ -744,9 +780,22 @@ func (b *Bindings) bind(c Binding) error {
 		}
 	}
 	delete(b.unarmed, id.CgroupID)
-	if walked || !strict {
+	switch {
+	case strict && !checked && !walked && c.SkipArming && b.walksCreds():
+		// A Strict binding that does not arm is checked without arming
+		// (checkOnly): confirmed when no task holds a ring and every
+		// credential is recorded; otherwise it binds unconfirmed (a
+		// re-bind or a heal checks it again). Never refused: the walk
+		// below would refuse an arming binding, but status reports this
+		// one as unconfirmed.
+		if b.checkOnly(c) == nil {
+			checked = true
+		} else {
+			b.ringUnconfirmed[id.CgroupID] = true
+		}
+	case walked || !strict:
 		// The walk found no ring that refuses a Strict binding, or the
-		// binding is not Strict. A SkipArming bind walks nothing.
+		// binding is not Strict.
 		delete(b.ringUnconfirmed, id.CgroupID)
 	}
 	b.setRingChecked(id.CgroupID, checked)
@@ -797,7 +846,9 @@ func (b *Bindings) checkable(c Binding) bool {
 // tasks were not walked, so rings opened before it may run under credentials
 // the record lacks. The next bind walks it (see the early return in bind).
 func (b *Bindings) markUnchecked(cgroup uint64, c Binding, strictEntry, checked bool) {
-	if strictEntry && !checked && b.checkable(c) {
+	// A SkipArming binding too: its check-only walk (a re-bind, a heal)
+	// confirms it, and a heal does not reload for it (see Heal).
+	if strictEntry && !checked && b.walksCreds() {
 		b.ringUnconfirmed[cgroup] = true
 	}
 }
@@ -1267,15 +1318,14 @@ func (b *Bindings) SlotFaults(slot uint32) (uint64, error) {
 
 // keepUnrecorded installs a startup binding whose walk armed its tasks but
 // could not record all their credentials (ErrCredUnrecorded, a Strict pending
-// binding), or the Strict pending binding kept when a take-over of an adopted
-// Strict pending entry found a ring (ErrIoUringHeld): one binding must not
-// stop the start of the whole section, and
-// dropping it would leave its cgroup unprotected. Its kernel entry is
-// written without bindingRingChecked (a Strict pending entry denies what it
-// judges), it is active, and it is unconfirmed (RingUnconfirmed), so a heal
-// walks it again and confirms it once the record has room and no ring is
-// held. A failed write
-// fails the start. Called with mu held.
+// binding), or the binding kept when a take-over of an adopted Strict entry
+// whose check is not trusted found a ring (ErrIoUringHeld; c itself, or the
+// pending entry's own flags, see start): one binding must not stop the start of the
+// whole section, and dropping it would leave its cgroup unprotected. Its
+// kernel entry is written without bindingRingChecked (a Strict entry denies
+// what it judges), it is active, and it is unconfirmed (RingUnconfirmed), so
+// a heal walks it again and confirms it once the record has room and no ring
+// is held. A failed write fails the start. Called with mu held.
 func (b *Bindings) keepUnrecorded(c Binding) error {
 	id := c.Container.CgroupID
 	if err := b.members.Put(id, b.kernelValue(c, false)); err != nil {
@@ -1351,29 +1401,41 @@ func (b *Bindings) start(policy Map, members BindingMap, armed Map, faults, witn
 	}
 	for _, c := range b.desired {
 		v, adopted := b.adopted[c.Container.CgroupID]
-		distrusted := adopted && v.Slot == PendingSlot && v.Flags&bindingStrict != 0
+		// An adopted Strict entry whose check is not trusted: a pending
+		// one (see bind), or one adopt found unconfirmed (no
+		// bindingRingChecked). Its take-over walks as a new Strict binding.
+		distrusted := adopted && v.Flags&bindingStrict != 0 &&
+			(v.Slot == PendingSlot || b.ringUnconfirmed[c.Container.CgroupID])
 		err := b.bind(c)
 		switch {
 		case errors.Is(err, ErrCredUnrecorded):
 			err = b.keepUnrecorded(c)
 		case distrusted && errors.Is(err, ErrIoUringHeld) && c.Slot == PendingSlot && c.Strict:
-			// A take-over of a Strict pending entry whose check is not
-			// trusted (see bind) found a ring. Not a start failure: a
+			// The take-over found a ring. Not a start failure: a
 			// replacement must not be blocked (the instance it replaces
 			// may enforce nothing). c is Strict pending too: kept,
 			// unchecked and unconfirmed.
 			err = b.keepUnrecorded(c)
+		case distrusted && errors.Is(err, ErrIoUringHeld) && v.Slot != PendingSlot:
+			// The same for c equal to the adopted Strict real-slot entry
+			// (a different one is installed by bind itself): the entry is
+			// c's, kept as the kernel holds it, unchecked and unconfirmed;
+			// a heal of its slot walks it and confirms it.
+			err = b.keepUnrecorded(c)
 		case distrusted && errors.Is(err, ErrIoUringHeld):
-			// The same, for a move to another slot: the pending entry is
-			// kept, never moved before the check passes. It becomes an
+			// The same for a move off an adopted Strict pending entry:
+			// the pending entry is kept as the kernel holds it, never
+			// moved before the check passes (it denies more than c's
+			// policy). It becomes an
 			// active Strict pending binding with the entry's flags under
-			// c's identity, unchecked and unconfirmed. c is recorded
+			// c's identity, unchecked and unconfirmed, and c is recorded
 			// (moves): a heal of c's slot (or a node heal) binds c again
-			// once the ring is closed, which moves it (retryMoves); a
-			// bind or unbind of the cgroup by the owner replaces it.
-			err = b.keepUnrecorded(Binding{Container: c.Container, Slot: PendingSlot, Strict: true,
-				Subtree: v.Flags&bindingSubtree != 0, RuntimeHelpers: v.Flags&bindingRuntimeHelpers != 0})
-			if err == nil {
+			// once the ring is closed, which moves it (retryMoves); a bind
+			// or unbind of the cgroup by the owner replaces it.
+			kept := Binding{Container: c.Container, Slot: PendingSlot, Strict: true,
+				Subtree: v.Flags&bindingSubtree != 0, RuntimeHelpers: v.Flags&bindingRuntimeHelpers != 0}
+			err = b.keepUnrecorded(kept)
+			if err == nil && kept != c {
 				// The owner records c on its slot: that slot is not
 				// healthy until a heal moves the cgroup there.
 				b.moves[c.Container.CgroupID] = c
