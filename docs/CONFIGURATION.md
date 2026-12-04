@@ -527,7 +527,7 @@ See [ALERT_BULKING.md](ALERT_BULKING.md) for detailed documentation.
 
 ### Sandbox policy gateway redirect
 
-Redirects a bound pod's TLS connections to AI addresses into the node's sandbox gateway. It needs `sandboxPolicyEnabled` and a host bpffs:
+Redirects every TCP connection of a bound pod, in-cluster destinations included, into the node's sandbox gateway. Only loopback, unspecified and link-local destinations, the gateway listener, the pod's bypass annotation (`docs/features/sandbox-gateway-bypass.md`) and mesh proxy containers go direct. It needs `sandboxPolicyEnabled` and a host bpffs:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -536,12 +536,16 @@ Redirects a bound pod's TLS connections to AI addresses into the node's sandbox 
 | `sandboxPolicyGatewayHealthPort` | int | `18444` | The gateway's health listener on the node address |
 | `sandboxPolicyGatewayLookupSocket` | string | `/run/kubescape-sandbox/lookup.sock` | Unix socket for workload lookups; empty serves none |
 | `sandboxPolicyGatewayTrustNamespace` | string | node-agent's namespace | Namespace of the `sandbox-gateway-trust` ConfigMap |
-| `sandboxPolicyGatewayStaticAIAddresses` | []string | `[]` | IP addresses written to every bound pod's AI address set |
-| `sandboxPolicyGatewayExemptCIDRs` | []string | `[]` | Destinations that are never redirected, on top of the cluster's pod and service ranges and the node's addresses |
+| `sandboxPolicyGatewayProxyDeniedCIDRs` | []string | `[]` | Extra ranges the gateway's own pods may not reach, on top of the default deny set: loopback, `0.0.0.0/8`, link-local and the clouds' metadata addresses (`169.254.169.254`, `fd00:ec2::/32`, `fd20:ce::254`, `100.100.100.200`, `168.63.129.16`, `192.0.0.192`). Pod, service and node addresses are reachable by default, because the gateway forwards redirected in-cluster traffic; list a range here to refuse it through the gateway. Zoned addresses are refused |
+| `sandboxPolicyGatewayExemptCIDRs` | []string | `[]` | Deprecated. Read as `sandboxPolicyGatewayProxyDeniedCIDRs` when that key is not configured, with a warning at start; ignored (and not validated) when it is, even as an empty list. It exempts nothing from the redirect |
+| `sandboxPolicyGatewayIPv6` | bool | `false` | Redirect real IPv6 to the gateway's listener on the node's IPv6 address. Off, real IPv6 is refused, so clients fall back to IPv4 |
 | `sandboxPolicyGatewayProbeInterval` | duration | `500ms` | Time between health probe rounds |
 | `sandboxPolicyGatewayProbeTimeout` | duration | `400ms` | Timeout of one round |
 | `sandboxPolicyGatewayHealthyFor` | duration | `10s` | How long the gateway must stay healthy before a fail-open window ends |
 | `sandboxPolicyGatewayCertificateMargin` | duration | `5m` | The gate applies each pod's fail posture when the gateway's certificates expire sooner than this |
+| `sandboxPolicyGatewayProxyNamespace` | string | node-agent's namespace | Namespace of the gateway's own pods |
+| `sandboxPolicyGatewayProxyPodSelector` | string | `app.kubernetes.io/component=sandbox-gateway` | Label selector of the gateway's own pods (host-network DaemonSet pods), whose cgroups get the original destination answer and the outbound limit. Needs a `key=value` or `key in (...)` term |
+| `sandboxPolicyGatewayProxyAllowedDestinations` | []string | `[]` | What the gateway pods may reach although the limit covers it: `ip:port`, `[ipv6]:port`, or a CIDR or IP for every port. List the gateway's resolver when it is on a fixed range (NodeLocal DNSCache, `169.254.20.10:53`); the API server address node-agent uses is added. A range over loopback or link-local, the metadata addresses (including GCP's `fd20:ce::254`) and zoned addresses are refused |
 
 See [features/sandbox-http-gateway-redirect.md](features/sandbox-http-gateway-redirect.md) for what the redirect does.
 

@@ -215,6 +215,8 @@ type Service struct {
 	adoptedWithoutPolicy map[string]int
 	// gateway is the gateway redirect (nil: off, or it did not start yet).
 	gateway atomic.Pointer[httpgateway.Manager]
+	// gatewayMeshPods is the watch of the node's pods, for the mesh marks (nil: not started).
+	gatewayMeshPods atomic.Pointer[meshPods]
 	// gatewayWG tracks the gateway startup retries.
 	gatewayWG sync.WaitGroup
 	// gatewayInputsVal reads the nameservers and the API server's addresses for bypass entries.
@@ -1725,7 +1727,8 @@ func underPod(containerPaths []string, podPath string) bool {
 
 // ContainerCallback is deliberately nonblocking: event delivery must never hold
 // discovery locks while a gadget is loading or Kubernetes is unavailable.
-func (s *Service) ContainerCallback(containercollection.PubSubEvent) {
+func (s *Service) ContainerCallback(ev containercollection.PubSubEvent) {
+	s.skipMeshProxy(ev)
 	s.invalidateInputs()
 }
 

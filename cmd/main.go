@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/pprof"
-	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -22,6 +21,7 @@ import (
 
 	igconfig "github.com/inspektor-gadget/inspektor-gadget/pkg/config"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	containerhook "github.com/inspektor-gadget/inspektor-gadget/pkg/container-hook"
 	iglogger "github.com/inspektor-gadget/inspektor-gadget/pkg/logger"
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	beUtils "github.com/kubescape/backend/pkg/utils"
@@ -83,6 +83,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/watcher/seccompprofilewatcher"
 	goruntime "go.opentelemetry.io/contrib/instrumentation/runtime"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/rest"
 )
 
@@ -226,6 +227,10 @@ func main() {
 
 	// Start the health manager
 	healthManager := healthmanager.NewHealthManager()
+	// Restart when the container hook's fanotify gatekeeper was lost or a
+	// watcher is stuck: the node keeps working, but containers are no longer
+	// detected until node-agent restarts.
+	healthManager.AddLivenessCheck("container-hook", containerhook.Health)
 	healthManager.Start(ctx)
 
 	// Create clients
@@ -807,12 +812,17 @@ func newPprofServer(addr string) *http.Server {
 func sandboxGatewayOptions(g config.SandboxPolicyGatewayConfig, answers *sandboxdns.Hook) sandboxintegration.GatewayOptions {
 	out := sandboxintegration.GatewayOptions{
 		Enabled: g.Enabled, ListenPort: g.ListenPort, HealthPort: g.HealthPort, LookupSocket: g.LookupSocket, TrustNamespace: g.TrustNamespace,
-		ExemptCIDRs: g.ExemptCIDRs, DNSAnswers: answers,
+		ProxyDeniedCIDRs: g.ProxyDeniedCIDRs, IPv6: g.IPv6, DNSAnswers: answers,
 		Gate: httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
 	}
-	for _, a := range g.StaticAIAddresses {
-		if addr, err := netip.ParseAddr(a); err == nil { // validated at load
-			out.StaticAI = append(out.StaticAI, addr.Unmap())
+	out.ProxyNamespace = g.ProxyNamespace
+	// Validated at load; a selector that does not parse matches nothing.
+	if sel, err := labels.Parse(g.ProxyPodSelector); err == nil && !sel.Empty() {
+		out.ProxySelector = sel
+	}
+	for _, d := range g.ProxyAllowedDestinations {
+		if a, err := httpgateway.ParseProxyAllow(d); err == nil { // validated at load
+			out.ProxyAllow = append(out.ProxyAllow, a)
 		}
 	}
 	return out

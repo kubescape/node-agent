@@ -41,6 +41,16 @@ version as node-agent. The fence stays dormant unless the DaemonSet sets
 `EXEC_RESTART_FENCE=enabled`. The former `FENCE_DESIGNATED` build argument is
 gone; setting it fails the build.
 
+### Container-hook gatekeeper
+
+Every image ships IG's fanotify gatekeeper as
+`/usr/bin/ig-container-hook-gatekeeper`, built from the same Inspektor Gadget
+module version as node-agent so it speaks the hook's protocol. The container
+hook runs it to answer runc's fanotify permission events with a deadline, so
+a stalled node-agent cannot freeze `runc` on the node. Without it the hook
+re-executes node-agent as the gatekeeper (more memory, charged to
+node-agent's cgroup). See `docs/features/liveness-checks.md`.
+
 ### Debug Build
 
 Build with debug symbols and tools:
@@ -106,7 +116,7 @@ docker buildx build \
 | Image | Dockerfile | Description |
 |-------|------------|-------------|
 | `node-agent:latest` | `Dockerfile` | Production image, minimal size |
-| `node-agent:debug` | `Dockerfile.debug` | Includes debug tools (delve, shell); like the release image, it ships `/usr/bin/fence-provision` |
+| `node-agent:debug` | `Dockerfile.debug` | Includes debug tools (delve, shell); like the release image, it ships `/usr/bin/fence-provision` and `/usr/bin/ig-container-hook-gatekeeper` |
 
 ## Building Gadgets
 

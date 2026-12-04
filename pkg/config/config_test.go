@@ -48,8 +48,9 @@ func TestLoadConfig(t *testing.T) {
 				SandboxPolicyMaxOwners:    SandboxPolicyMaxOwnersDefault,
 				SandboxPolicyGateway: SandboxPolicyGatewayConfig{
 					ListenPort: 18443, HealthPort: 18444, LookupSocket: "/run/kubescape-sandbox/lookup.sock",
-					StaticAIAddresses: []string{}, ExemptCIDRs: []string{},
+					ProxyDeniedCIDRs: []string{}, ExemptCIDRs: []string{},
 					ProbeInterval: 500 * time.Millisecond, ProbeTimeout: 400 * time.Millisecond, HealthyFor: 10 * time.Second, CertificateMargin: 5 * time.Minute,
+					ProxyPodSelector: "app.kubernetes.io/component=sandbox-gateway", ProxyAllowedDestinations: []string{},
 				},
 				SandboxPolicyFileWriteActivity: SandboxPolicyFileWriteActivityConfig{
 					MaxPathsPerContainerHour: 200, MaxFilesPerDirectory: 20, MaxContainersPerHour: 250,

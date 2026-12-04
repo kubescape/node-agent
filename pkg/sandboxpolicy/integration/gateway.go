@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -33,13 +34,17 @@ type GatewayOptions struct {
 	LookupSocket string
 	// TrustNamespace holds the rotation ConfigMap ("": the agent's namespace).
 	TrustNamespace string
-	// StaticAI is written to every bound pod's AI address set.
-	StaticAI []netip.Addr
-	// ExemptCIDRs are added to the destinations that are never redirected.
-	ExemptCIDRs []string
-	Gate        httpgateway.GateConfig
+	// ProxyDeniedCIDRs are added to the ranges the gateway's own pods may not reach.
+	ProxyDeniedCIDRs []string
+	// IPv6 redirects real IPv6 to the gateway on the node's IPv6 address.
+	IPv6 bool
+	Gate httpgateway.GateConfig
 	// DNSAnswers is where the gateway's DNS tracer delivers answers for bypass names (nil: names never resolve).
 	DNSAnswers *dnscache.Hook
+	// ProxyNamespace ("": the agent's), ProxySelector: the gateway's pods; ProxyAllow: past their limit.
+	ProxyNamespace string
+	ProxySelector  labels.Selector
+	ProxyAllow     []httpgateway.ProxyAllow
 }
 
 // gatewayPinDir is the directory of the redirect's pins under the pin root.
@@ -156,11 +161,20 @@ func podController(pod *corev1.Pod) (kind, name string) {
 
 // nodeIPv4 returns the node's first internal IPv4 address.
 func nodeIPv4(node *corev1.Node) (netip.Addr, bool) {
+	return nodeInternalIP(node, func(a netip.Addr) bool { return a.Is4() })
+}
+
+// nodeIPv6 returns the node's first internal IPv6 address that is not link-local.
+func nodeIPv6(node *corev1.Node) (netip.Addr, bool) {
+	return nodeInternalIP(node, func(a netip.Addr) bool { return a.Is6() && !a.IsLinkLocalUnicast() })
+}
+
+func nodeInternalIP(node *corev1.Node, want func(netip.Addr) bool) (netip.Addr, bool) {
 	for _, a := range node.Status.Addresses {
 		if a.Type != corev1.NodeInternalIP {
 			continue
 		}
-		if addr, err := netip.ParseAddr(a.Address); err == nil && addr.Unmap().Is4() {
+		if addr, err := netip.ParseAddr(a.Address); err == nil && want(addr.Unmap()) {
 			return addr.Unmap(), true
 		}
 	}
@@ -228,33 +242,47 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	if !ok {
 		return fmt.Errorf("node %s has no internal IPv4 address", node.Name)
 	}
+	var addr6 netip.Addr
+	if s.options.Gateway.IPv6 {
+		if addr6, ok = nodeIPv6(node); !ok {
+			s.report(fmt.Errorf("sandbox gateway redirect: node %s has no internal IPv6 address; real IPv6 is refused", node.Name))
+		}
+	}
+	// The programs attach at the kubelet's pods cgroup, learned from a running pod container.
+	layout, known, _, _, _ := s.podCgroupLayout()
+	if !known {
+		return fmt.Errorf("the kubelet's pods cgroup is not known yet")
+	}
 	o := s.options.Gateway
 	trust := o.TrustNamespace
 	if trust == "" {
 		trust = s.options.AgentNamespace
 	}
-	cidrs := &ClusterCIDRReader{} // used by the manager's refresh loop only
+	proxy := s.newGatewayProxy()
+	// The node's pods answer which mesh proxy containers to skip; a newly cached marked pod asks for a reconcile.
+	mesh := &meshPods{onMarked: s.kickGateway}
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	if err := proxy.watch(watchCtx); err != nil {
+		stopWatch()
+		return err
+	}
+	if err := mesh.watch(watchCtx, s.options.Kubernetes, s.options.NodeName); err != nil {
+		stopWatch()
+		return err
+	}
+	s.gatewayMeshPods.Store(mesh)
 	manager, err := httpgateway.StartManager(ctx, httpgateway.ManagerOptions{
 		PinDir:       filepath.Join(root, gatewayPinDir),
 		CgroupRoot:   filepath.Join(host.HostRoot, "sys/fs/cgroup"),
+		AttachCgroup: layout.root,
 		Gateway:      netip.AddrPortFrom(addr, uint16(o.ListenPort)),
+		Gateway6:     addr6,
 		HealthURL:    "http://" + netip.AddrPortFrom(addr, uint16(o.HealthPort)).String(),
 		Gate:         o.Gate,
 		LookupSocket: o.LookupSocket,
-		StaticAI:     o.StaticAI,
-		Pods:         s.gatewayPods,
-		Exempt: func(ctx context.Context) ([]netip.Prefix, error) {
-			// A failed read keeps the last good value of each part.
-			ranges, readErr := cidrs.Read(ctx, s.options.Kubernetes)
-			set, bad := httpgateway.ExemptSet(ranges.Pods, ranges.Services, httpgateway.NodeAddresses(node), o.ExemptCIDRs)
-			if len(bad) > 0 {
-				s.report(fmt.Errorf("sandbox gateway redirect: exempt ranges that do not parse: %v", bad))
-			}
-			if readErr != nil {
-				s.report(fmt.Errorf("sandbox gateway redirect: cluster ranges: %w", readErr))
-			}
-			return set, nil
-		},
+		Pods:         func(ctx context.Context) ([]httpgateway.Pod, error) { return s.gatewayPods(ctx, proxy) },
+		Proxy:        proxy.spec,
+		Skips:        s.meshProxyCgroups,
 		Rotation: func(ctx context.Context) (httpgateway.Rotation, error) {
 			return httpgateway.ReadRotation(ctx, s.options.Kubernetes, trust)
 		},
@@ -264,15 +292,17 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		OnStatus:      s.queueRefresh,
 	})
 	if err != nil {
+		stopWatch()
 		return err
 	}
 	s.gateway.Store(manager)
+	context.AfterFunc(ctx, stopWatch) // the caches live as long as the service
 	return nil
 }
 
 // gatewayPods reads the node's pods, the namespaces' labels, the policies
-// with an http section and the running containers.
-func (s *Service) gatewayPods(ctx context.Context) ([]httpgateway.Pod, error) {
+// with an http section and the running containers, leaving out the gateway's own pods.
+func (s *Service) gatewayPods(ctx context.Context, proxy *gatewayProxy) ([]httpgateway.Pod, error) {
 	policies := s.Controller.HTTPPolicies()
 	if len(policies) == 0 {
 		return nil, nil
@@ -290,12 +320,7 @@ func (s *Service) gatewayPods(ctx context.Context) ([]httpgateway.Pod, error) {
 	for _, ns := range namespaces.Items {
 		labels[ns.Name] = ns.Labels
 	}
-	var pods []*corev1.Pod
-	for i := range list.Items {
-		if list.Items[i].Spec.NodeName == s.options.NodeName {
-			pods = append(pods, &list.Items[i])
-		}
-	}
+	pods := nodePods(list.Items, s.options.NodeName, proxy)
 	var containers []gatewayContainer
 	s.options.Containers.ContainerRange(func(c *containercollection.Container) {
 		if c != nil {
@@ -332,6 +357,58 @@ func (s *Service) gatewayInputs() *gatewayInputs {
 			interval: 30 * time.Second, report: s.report}
 	})
 	return s.gatewayInputsVal
+}
+
+// kickGateway asks the running manager for a reconcile, so a skip is written without waiting for the next tick.
+func (s *Service) kickGateway() {
+	if m := s.gateway.Load(); m != nil {
+		m.Kick()
+	}
+}
+
+// meshProxyCgroups returns the cgroups of the node's running mesh proxy containers.
+func (s *Service) meshProxyCgroups() map[uint64]bool {
+	out := map[uint64]bool{}
+	if s.options.Containers == nil {
+		return out
+	}
+	pods := s.gatewayMeshPods.Load()
+	s.options.Containers.ContainerRange(func(c *containercollection.Container) {
+		if c != nil && c.CgroupID != 0 && pods.meshProxy(c.K8s.Namespace, c.K8s.PodName, c.K8s.PodUID, c.K8s.ContainerName) {
+			out[c.CgroupID] = true
+		}
+	})
+	return out
+}
+
+// skipMeshProxy writes or removes a mesh proxy container's skip entry as it starts or stops.
+// A container with a mesh proxy's name is skipped only when its pod carries that mesh's injection mark.
+func (s *Service) skipMeshProxy(ev containercollection.PubSubEvent) {
+	c := ev.Container
+	if c == nil || c.CgroupID == 0 {
+		return
+	}
+	if _, named := meshProxyContainers[c.K8s.ContainerName]; !named {
+		return
+	}
+	manager := s.gateway.Load()
+	if manager == nil {
+		return // the manager's first reconcile reads every running container
+	}
+	switch ev.Type {
+	case containercollection.EventTypeAddContainer:
+		// Skipped only when the pod's mesh injected it.
+		if !s.gatewayMeshPods.Load().meshProxy(c.K8s.Namespace, c.K8s.PodName, c.K8s.PodUID, c.K8s.ContainerName) {
+			return
+		}
+		if err := manager.SkipContainer(c.CgroupID, true); err != nil {
+			s.report(fmt.Errorf("sandbox gateway: skip mesh proxy %s/%s: %w", c.K8s.Namespace, c.K8s.PodName, err))
+		}
+	case containercollection.EventTypeRemoveContainer:
+		if err := manager.SkipContainer(c.CgroupID, false); err != nil {
+			s.report(fmt.Errorf("sandbox gateway: unskip mesh proxy %s/%s: %w", c.K8s.Namespace, c.K8s.PodName, err))
+		}
+	}
 }
 
 // httpStatus is the controller's HTTPStatus hook.

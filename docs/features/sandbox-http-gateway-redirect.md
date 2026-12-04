@@ -1,9 +1,10 @@
 # Sandbox policy http section: gateway redirect
 
 The `http` section of a `SandboxPolicy` is enforced by a gateway that runs on
-each node. node-agent's part is to send a bound pod's TLS connections to AI
-addresses into that gateway and to record, in the kernel, which pod owns each
-connection. The code is in `pkg/sandboxpolicy/httpgateway`.
+each node. node-agent's part is to send a bound pod's TCP connections, to
+destinations inside the cluster as well as outside it, into that gateway and
+to record, in the kernel, which pod owns each connection. The code is in
+`pkg/sandboxpolicy/httpgateway`.
 
 The redirect is off by default. `sandboxPolicyGatewayEnabled` turns it on; the
 keys are in `docs/CONFIGURATION.md`. The plan this was built from is
@@ -12,32 +13,151 @@ keys are in `docs/CONFIGURATION.md`. The plan this was built from is
 ## What the programs do
 
 The package loads its eBPF programs with `cilium/ebpf` and attaches them once,
-at the cgroup root. They are not Inspektor Gadget gadgets, because the gadget
-runtime attaches no cgroup socket-address, sockops or iterator programs.
+at the kubelet's pods cgroup (`kubepods.slice`, `/kubepods` with the cgroupfs
+driver, or `kubelet.slice/kubelet-kubepods.slice` in kind). The gateway pod's
+programs are the exception, see below. They are not Inspektor Gadget gadgets,
+because the gadget runtime attaches no cgroup socket-address, sockops or
+iterator programs.
+
+The attach point matters. Programs on a child cgroup run before those on its
+ancestors. Cilium's socket load balancer (and GKE Dataplane V2) attaches at
+the cgroup root, so at the pods cgroup the redirect runs first and sees the
+ClusterIP the pod asked for, not the backend that the load balancer picks.
+node-agent learns the pods cgroup from the cgroup path of a running pod
+container. A connection from a process outside the pods cgroup (a node shell,
+a systemd service) is never seen.
 
 A task is covered when its own cgroup has an entry in the `bindings` map, or
-else when a cgroup above it has one (the nearest one wins). For a covered task:
+else when a cgroup above it has one (the nearest one wins). For a covered
+task, `cgroup/connect4` and `cgroup/connect6` rewrite every TCP connection, on
+any port, to the gateway listener. These are checked first, in this order, and
+each leaves the call alone:
 
-- A TCP connection to port 443 whose destination is in the binding's `ai_dsts`
-  set is rewritten to the gateway listener (`cgroup/connect4`, and
-  `cgroup/connect6` for an IPv4-mapped destination on a dual-stack socket).
+1. a loopback destination (`127.0.0.0/8`, `::1`), an unspecified one
+   (`0.0.0.0/8`, `::`, which the kernel connects to loopback) or a link-local
+   one (`169.254.0.0/16`, `fe80::/10`);
+2. a task whose own cgroup is in `skip` (a mesh proxy container, see "Mesh
+   proxies");
+3. a task that is not covered;
+4. a connection straight to the gateway listener: it is recorded, with no
+   rewrite;
+5. a binding whose gate is failing open;
+6. a destination in the binding's `bypass` entries: the entry on the port,
+   then the one on every port, while its expiry is 0 or in the future (see
+   `docs/features/sandbox-gateway-bypass.md`).
+
+Then:
+
+- UDP to port 443 is refused with EPERM, so QUIC falls back to TCP. Other UDP
+  passes. The refusal applies to connected UDP (`connect4`, `connect6`) and to
+  unconnected UDP (`sendmsg4`, `sendmsg6`). They are counted apart:
+  `getaddrinfo` connects a UDP socket to each address it resolved, on the
+  requested port, to sort them, so each lookup for port 443 is counted as a
+  connect refusal, while QUIC itself shows up as a sendmsg refusal.
+- An IPv4 destination, or an IPv4-mapped one on a dual-stack socket, goes to
+  the IPv4 gateway listener.
+- A real IPv6 destination goes to the IPv6 gateway listener when one is
+  configured (`sandboxPolicyGatewayIPv6`), and is refused with EPERM
+  otherwise, so the client falls back to IPv4.
 - Once the connection is established, a sockops program writes its entry to
-  `conns`, keyed by the socket's own address and port. The entry holds the
-  bound cgroup, the pid, the binding id and the original destination. It is
-  deleted when the socket closes.
-- A connection made straight to the gateway listener is recorded the same way,
-  with no rewrite.
-- UDP to port 443 and real IPv6 to port 443 are refused with EPERM when the
-  destination is in the same set, so the client falls back to TCP over IPv4.
+  `conns`, keyed by the socket's own address and port (real IPv6 or
+  IPv4-mapped). The entry holds the bound cgroup, the pid, the binding id and
+  the original destination. It is deleted when the socket closes.
 
-Everything else keeps its own route: another port, a destination outside the
-set, an entry that has expired, a destination in `exempt`, a task that is not
-covered, and a binding whose gate is failing open. In that last case the UDP
-and IPv6 refusals lift too.
+With no gateway configured nothing is redirected. A binding that is failing
+open lifts the UDP and IPv6 refusals too.
 
 A BPF LSM `socket_connect` program, such as the one the `network` section
 uses, runs before the rewrite. It sees the destination the pod asked for, and
 when it denies, the redirect never runs.
+
+## In-cluster destinations are redirected
+
+A sandbox is a sandbox: a bound pod's connections to pod IPs, ClusterIPs and
+node addresses go to the gateway like any other, so `http` rules cover
+in-cluster HTTP too. There is no cluster-wide exemption and no
+operator-configured one. What goes direct is only:
+
+- loopback, unspecified and link-local destinations, checked in the programs
+  themselves. NodeLocal DNSCache (`169.254.20.10`) and the cloud metadata
+  service (`169.254.169.254`) are reached directly, never through the
+  gateway, which may not reach them. The kernel `network` rules
+  (`noMetadataService`) stay the control for the metadata service;
+- a connection straight to the gateway listener;
+- the destinations in the pod's bypass annotation, the only per-pod exception
+  (`docs/features/sandbox-gateway-bypass.md`);
+- the mesh proxy containers' own connections (see "Mesh proxies");
+- every connection of a binding whose gate is failing open.
+
+Because the gateway forwards redirected in-cluster traffic, its own pods may
+reach pod, service and node addresses (see "The gateway pod's own cgroup").
+The gateway forwards with its own source address: the destination sees the
+gateway's node, not the pod, so a NetworkPolicy that admits a client by pod
+selector does not admit it through the gateway. Preserving the pod's identity
+at the destination is not built yet.
+
+## Mesh proxies
+
+A mesh sidecar must not be redirected: its mTLS would break, and its own
+connections must not be attributed to the app. node-agent writes a `skip` entry for the cgroup of every running
+`istio-proxy` and `linkerd-proxy` container, native sidecar init containers
+included, from its container start events, and removes it when the container
+stops. The name alone is not enough: the pod must also carry the mark its
+mesh's injector sets, the annotation `sidecar.istio.io/status` for
+`istio-proxy`, and the annotation `linkerd.io/proxy-version` or the label
+`linkerd.io/control-plane-ns` for `linkerd-proxy`. A container with one of the
+names in a pod without its mesh's mark is redirected like any other. The marks
+are read from a watch of the node's pods (field selector `spec.nodeName`),
+which keeps only those keys and the pod UID. The cached pod must have the
+container's pod UID, so a replacement pod with the same name does not inherit
+the old pod's mark while the cache still holds the old pod. When the watch
+gains a marked pod (a new one, one whose UID changed, or one that gained another mesh's mark), it asks for a
+reconcile, so a proxy that started before its pod reached the cache gets its
+entry without waiting for the next refresh. Each
+reconcile also rewrites the map from the running containers. The connect
+programs look at the task's own cgroup in `skip` before they look for a
+binding, so the pod cgroup stays bound and a container that starts later is
+still covered.
+
+The app's own connection must not be captured by the sidecar either. The
+mesh's iptables rules would send the redirected connection (now to the
+gateway port) into the sidecar, which then dials the gateway from its own
+socket, with no `conns` entry, and the connection fails. So the gateway's
+admission webhook adds the gateway ports to the mesh's outbound exclusions
+(`traffic.sidecar.istio.io/excludeOutboundPorts`,
+`config.linkerd.io/skip-outbound-ports`) when it prepares a pod, and
+node-agent binds only pods the webhook prepared (see "Which pods are bound").
+A meshed pod that is bound therefore always has the exclusion.
+
+With in-cluster destinations redirected, the app's connections to services in
+the mesh go to the gateway, not through the sidecar, so they cannot keep the
+mesh's mTLS. Until the pod's identity can be preserved through the gateway
+(a separate piece of work), this is the defined behaviour:
+
+- a destination in the mesh that must keep mTLS needs a bypass entry for the
+  pod (a ClusterIP, a CIDR or a name in `sandbox.kubescape.io/gateway-bypass`);
+  the connection then goes direct, the sidecar captures it, and the mesh
+  applies as before;
+- without one, the gateway forwards in plaintext. A destination whose mesh
+  policy requires mTLS (Istio `PeerAuthentication` STRICT, a Linkerd
+  `Server` that requires identity) refuses the connection, and one in
+  permissive mode accepts it as plaintext. Both are to be reported by the
+  gateway, with the pod that made the connection: a refused one as an upstream
+  failure, a downgraded one as a plaintext passthrough to an in-cluster
+  destination.
+
+The skip by name and mark is a trust boundary of the same kind as the bypass
+annotation. Whoever can write a pod's spec could give an app container a
+proxy's name and the mark, but could just as well drop the sandbox label and
+take the pod out of the sandbox. The kernel `network` rules still apply to a
+skipped container.
+
+The entry is keyed by the container's cgroup, which changes on every restart.
+Between a sidecar's start and the event, its connections go to the gateway and
+can fail; a synchronous NRI hook
+would close that window and is not built. The skip is not narrowed by the
+proxy's UID: an app container in the same pod that runs as that UID would
+bypass the gateway.
 
 ## Which pods are bound
 
@@ -47,8 +167,9 @@ when it denies, the redirect never runs.
   not `off`;
 - the pod has the annotation `sandbox.kubescape.io/gateway-prepared`, which the
   gateway's admission webhook sets when it injects the trust bundle;
-- the annotation holds the fingerprint of the root CA that this node's gateway
-  chains to.
+- the annotation holds the fingerprint of the root CA that signed this node's
+  intermediate: the `rootFingerprint` the gateway's health listener returns on
+  `/healthz/certs`. Until the gateway has answered, no pod is newly bound.
 
 The binding's posture is `deny` when any covering policy has
 `onUnavailable: deny`, and `allow` otherwise.
@@ -64,17 +185,10 @@ needing a restart.
 `Reconciler.Apply` takes the pods that policies select and makes the `bindings`
 map match. Each bound pod gets one binding id, written for its pod cgroup and
 for every container cgroup. The id stays the same while the pod lives, and a
-new id is never one that a connection, an AI set entry or a binding left by an
-earlier process still carries. When a binding goes, its `ai_dsts` entries go
-with it. Until the DNS feed exists, a static list of addresses from
-configuration is written to every binding's set.
+new id is never one that a connection, a bypass entry or a binding left by an
+earlier process still carries.
 
-The static list owns the AI set entries with expiry 0: an address removed
-from the configuration is removed from every binding, also after a restart.
-Any other writer of the set uses a nonzero expiry.
-
-A pod is reported bound only once its AI set and all its binding entries are
-written. When a write fails, the pod keeps its binding id and is retried on
+A pod is reported bound only once all its binding entries are written. When a write fails, the pod keeps its binding id and is retried on
 the next reconcile, and it counts as newly bound until every write succeeds,
 so its socket kill runs then. The lookup socket answers for each cgroup the
 kernel already redirects. A pod also counts as newly bound when one of its
@@ -85,12 +199,9 @@ The reconciler never changes the gate value of an entry it rewrites; that
 value belongs to the health gate. A `deny` binding's gate is always
 redirecting.
 
-`ExemptSet` builds the `exempt` map's content: the cluster's pod and service
-ranges, the node's own addresses, and extra ranges from configuration.
-
 ## Health gate
 
-The redirect must not make a pod's AI calls depend on a gateway that is down,
+The redirect must not make a pod's connections depend on a gateway that is down,
 unless the policy asks for that. `HealthGate` probes the gateway's health
 listener and turns the answer into the gate value of each binding.
 
@@ -153,7 +264,8 @@ The kill cannot run on a kernel before 6.5, for a pod on the host network (the
 iterator walks a whole network namespace, which that pod shares with every
 other host-network workload), or for a pod whose network namespace is not
 known. Each such case is counted per pod (`PreAttachBypass` in `Status`): the
-pod may still hold direct connections to AI addresses.
+pod may still hold direct connections that the redirect would now send to the
+gateway.
 
 ## Workload lookup socket
 
@@ -198,7 +310,18 @@ the bindings stay as they are.
 
 The gateway listener is the node's first internal IPv4 address with
 `sandboxPolicyGatewayListenPort`; the health listener is the same address with
-`sandboxPolicyGatewayHealthPort`.
+`sandboxPolicyGatewayHealthPort`. With `sandboxPolicyGatewayIPv6`, the IPv6
+listener is the node's first internal IPv6 address that is not link-local, on
+the same port; the gateway must listen there too.
+
+The programs attach at the pods cgroup, which node-agent learns from a running
+pod container; until it knows it, the start is retried. Links that an earlier
+version pinned at another cgroup (the cgroup root) are replaced: the new link
+is attached first, then the old one is detached, so there is no moment with
+neither. A connection made in the microseconds both run can lose its
+original destination and be reset by the gateway. A pinned map whose definition changed (the
+`cfg` and `stats` maps of an earlier version) is replaced by an empty one, and
+the `ai_dsts` and `exempt` pins of an earlier version are removed.
 
 ### Node status
 
@@ -209,7 +332,7 @@ carries an `http` block on a node that runs the redirect:
 |---|---|
 | `boundPods` | Pods the policy covers that are bound |
 | `needRestart` | `<namespace>/<pod>` of covered pods that cannot be bound until they restart: no prepared annotation, another root, or no next root after a rotation window. At most 64 names; `truncated` is set when names were left out |
-| `preAttachBypass` | Bound pods that may still hold direct connections to AI addresses, because the socket kill could not run for them |
+| `preAttachBypass` | Bound pods that may still hold direct connections the redirect would now send to the gateway, because the socket kill could not run for them |
 | `gate` | `not_bound` with no bound pod. `failing_open` while a fail-open window is open, until its direct connections are closed, when a bound pod has posture `allow`. `failing_closed` while the gateway cannot serve and the bound pods have posture `deny`. Otherwise `redirecting` |
 | `nodeControllerDegraded` | The gateway's certificate probe is not answering |
 
@@ -231,18 +354,204 @@ sections, so an uninstall, or turning `sandboxPolicyEnabled` off, removes them
 with the rest. Turning only `sandboxPolicyGatewayEnabled` off removes the
 redirect's own pins at the next start.
 
+## Configuration and permissions
+
+The keys are in `docs/CONFIGURATION.md`. One of them adds ranges:
+`sandboxPolicyGatewayProxyDeniedCIDRs`, extra ranges the gateway's own pods
+may not reach (see "The gateway pod's own cgroup"). No key exempts a
+destination from the redirect.
+
+### Deprecated key
+
+`sandboxPolicyGatewayExemptCIDRs` used to feed both the redirect exemption and
+the gateway pods' deny list. When it is the only one set, it is read as
+`sandboxPolicyGatewayProxyDeniedCIDRs`, and node-agent logs a deprecation
+warning at start; it no longer exempts anything from the redirect. When
+`sandboxPolicyGatewayProxyDeniedCIDRs` is also set, even to an empty list, the
+old key is ignored and not validated.
+The change of meaning is deliberate: the gateway has not been released, so no
+installation relies on the old key exempting destinations from the redirect.
+
+### Permissions the chart must grant
+
+node-agent's ClusterRole needs, for the redirect:
+
+| Resource | Verbs | Scope | Why |
+|---|---|---|---|
+| `pods` | `get`, `list`, `watch` | all namespaces (field selector `spec.nodeName`) | the node's pods to bind, their mesh marks, the gateway's own pods |
+| `nodes` | `get` | the node itself | the node's addresses for the gateway listeners |
+| `namespaces` | `list` | cluster | namespace labels for policy selection |
+| `configmaps` | `get` | the trust namespace's `sandbox-gateway-trust` | root rotation state |
+| `services` | `get` on `default/kubernetes`, `list` in `kube-system` | | the API server's ClusterIP for the `kubernetes-api` bypass keyword, the cluster DNS service for bypass names |
+| `discovery.k8s.io/endpointslices` | `list` | `default`, `kube-system` | the `kubernetes-api` bypass keyword and the DNS endpoints |
+
+The `network` section reads the cluster ranges (`networking.k8s.io/servicecidrs`,
+`kube-system/kubeadm-config`, Node pod ranges) for its own `clusterInternal`
+class; the redirect no longer does.
+
+## The gateway pod's own cgroup
+
+Two more programs from the same object attach to the cgroup of each of the
+gateway's own pods, never at the root. The gateway runs on the host network,
+where a NetworkPolicy does not apply, and a limit the gateway loaded itself
+could be removed by it. Other host processes are not affected.
+
+**Original destination.** The gateway forwards a passthrough connection with
+Envoy's `original_dst` listener filter, which calls
+`getsockopt(SO_ORIGINAL_DST)` on the accepted socket. The redirect rewrote the
+destination before netfilter saw it, so the kernel has no answer. A
+`cgroup/getsockopt` program answers instead: on a socket whose local port is
+the gateway port, it looks up the socket's peer address and port in `conns`
+(the peer of the accepted socket is the pod socket, which is the `conns` key;
+a dual-stack listener sees an IPv4 peer in its mapped form) and returns the
+original destination. It answers only a socket accepted on the gateway's own
+address (`gateway_ip4`, the IPv6 gateway address, or the mapped IPv4 one on a
+dual-stack listener), as defence in depth. At `SOL_IP` it answers a `sockaddr_in` for an IPv4
+destination; at `SOL_IPV6` (`IP6T_SO_ORIGINAL_DST`) a `sockaddr_in6`, with an
+IPv4 destination in its mapped form. With no entry, an entry whose
+destination is the gateway listener itself, an IPv6 destination asked at
+`SOL_IP`, or any other `SO_ORIGINAL_DST` call, it fails the call with EPERM,
+also when netfilter would have had an answer. Envoy then has no destination and resets the connection.
+The SNI is never used.
+
+**Outbound limit.** `cgroup/connect4`, `connect6`, `sendmsg4` and `sendmsg6`
+programs refuse (EPERM) a destination in `proxy_deny` unless `proxy_allow` has
+it. The default deny set is loopback, `0.0.0.0/8`, `169.254.0.0/16` (cloud
+metadata), `::1`, `::`, `fe80::/10`, and the clouds' metadata and host
+services (`fd00:ec2::/32` on AWS, `fd20:ce::254` on GCP over IPv6,
+`100.100.100.200` on Alibaba Cloud, `168.63.129.16` on Azure, `192.0.0.192` on
+Oracle Cloud; the others use `169.254.169.254`). `sandboxPolicyGatewayProxyDeniedCIDRs`
+adds to it. Pod, service and node addresses are not in the default set: the
+gateway forwards redirected in-cluster traffic and must reach them. An
+operator who wants the gateway kept off part of the cluster (the control
+plane's nodes, a namespace's pod range) lists those ranges there; a bound
+pod's connection to them is then refused at the gateway. The allow set is
+`sandboxPolicyGatewayProxyAllowedDestinations` plus the API server address
+node-agent itself uses (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`).
+An allow entry is one address and port, or a range on every port. A range that
+overlaps the fixed deny ranges is refused, compared as the kernel sees
+addresses (`::ffff:169.254.0.0/112` overlaps `169.254.0.0/16`), and the
+metadata addresses (`169.254.169.254`, `fd00:ec2::/32`, `fd20:ce::254`,
+`100.100.100.200`, `192.0.0.192`) cannot be allowed at all. A zoned address
+(`fe80::1%eth0`, `[fe80::1%eth0]:443`) is refused in every form, in the allow
+and the deny lists, since the limit matches addresses, not interfaces. One
+address and port elsewhere in the fixed ranges (NodeLocal DNSCache on
+`169.254.20.10:53`) can be allowed. The destination checked is the one the
+process asked for, before kube-proxy translates a ClusterIP, so an exception
+for a service names its ClusterIP.
+
+The chart has to allow the gateway's own resolver if it is on a fixed range
+(NodeLocal DNSCache, the node's resolver on loopback). Its OTLP endpoint and a
+cluster DNS ClusterIP are reachable without an entry.
+
+When a deny write fails (the map holds 65,536 entries) and the new set fits,
+the old entries the new set no longer has are removed to make room, except
+any that overlaps a write still failing, and the failed writes are tried
+again. If the map is still full because every old entry overlaps a failed
+write (old `/32` entries under a new `/8`), old entries are swapped for the
+failed writes one at a time: an old entry that a new prefix covers is
+deleted and that prefix is written in its slot right after, so the only
+range left undenied is that one entry, for the time between the two
+writes; the other entries under the prefix are removed once it is in. When
+the only old entries are wider than the new prefixes (a range narrowed), the
+same swap leaves the new prefixes under the deleted entry undenied until
+they are written in the same pass; if any write still fails at the end, each
+such wide entry is put back first and only then are the keys written inside it
+deleted (on a full map one of them makes room, and goes back if the wide entry
+still cannot be written), so a failed pass leaves no range it found denied undenied. The one
+exception is a double fault (a wanted write fails, then the wide entry's restore fails with ENOMEM): the
+keys written inside it stay, the rest of its range is undenied, the probe reports `ProxyUnlimited` and
+every refresh retries; deny-posture pods keep going through the gateway's L7 policy meanwhile. A swap
+whose write fails puts the deleted entry back. A set that cannot fit removes nothing. If a write still
+fails, no other old deny entry is removed in that pass and the gate counts
+the gateway as down until a later write succeeds; stale allow entries are
+still removed. A configured deny range that does not parse is reported and
+also counts the gateway as down, since that range is not denied. After
+every start the limit counts as not written until this process has written it
+once, since a pinned map may hold a partial write. The gateway pods come from
+an informer cache.
+
+The gateway's pods are the pods on the node in
+`sandboxPolicyGatewayProxyNamespace` that match
+`sandboxPolicyGatewayProxyPodSelector`. The selector needs a `key=value` or
+`key in (...)` term, and only a matching pod on the host network run by a
+DaemonSet gets the programs. Another matching pod gets no limit, makes the
+gate count the gateway as down, and stays subject to the redirect like any
+workload. Each reconcile
+writes the two sets and then attaches to the pods' cgroups; a gateway pod
+whose cgroup is not known yet, or a failed listing, leaves everything as it
+is. A gateway pod is never bound by the redirect. The links are pinned
+(`link_proxy_<cgroup id>_<program>`), so the limit stays while node-agent is
+down, and a gateway pod that is gone is released at the next reconcile. A pin
+that fails is tried again on every reconcile, and so is the removal of a pin
+of a gateway pod that is gone. A pod
+left with part of the programs (a failed attempt, or an adopted partial set)
+gets a full new set attached before the old links go, so it is never without
+a limit; when that attach fails, the old links stay. A terminating gateway pod
+(with a deletion timestamp) stays limited while its cgroup exists; once the
+cgroup is gone it is skipped, so it does not hold back the release of other
+stale links.
+
+**Capabilities.** The limit sits on the cgroup socket hooks. Raw and packet
+sockets skip them, and with `CAP_BPF` or `CAP_SYS_ADMIN` a process can detach
+the links. Every container of the gateway pod (init and ephemeral ones too)
+must therefore drop ALL capabilities and add none of these back. node-agent
+still attaches the limit to a pod that does not, but the gate counts the
+gateway as down while any container could hold one of them: a privileged
+container holds all; `NET_RAW` is in the runtime's default set, so it is held
+unless dropped (by name or `ALL`); `BPF` and `SYS_ADMIN` are not, so they are
+held only when added (by name or `ALL`).
+
+The health gate counts the gateway as down while the last reconcile found a
+gateway pod on the node, including one that is still starting, with no limit
+attached, found no gateway pod with one, or found a gateway pod that is not
+limitable or could hold an escape capability. Each
+probe uses that result and only checks that the links are still attached; it
+lists nothing. A probe that finds the gateway unlimited asks for a reconcile,
+at most once per reconcile interval, and a new gateway pod is seen at the next
+reconcile (one runs on every pod change).
+
+The programs need Linux 5.7 (`cgroup/getsockopt` and cgroup links) and
+`openat2`; the gateway as a whole needs 6.5. On an older kernel the redirect
+does not load, the manager retries, and nothing is redirected. A pin left by
+an earlier version for a program this one lacks is removed at start.
+
 ## Socket kill
 
 A connection that a pod opened before it was bound is not redirected, and can
 carry requests for hours. `KillDirect` closes such connections with a
-`bpf_sock_destroy` socket iterator: TCP connections to port 443 of an address
-the redirect would now send to the gateway (a live entry of the binding's AI
-set that is not exempt). The destination is read in full, so a real IPv6
-connection made while the gate failed open matches as well as an IPv4 or
-IPv4-mapped one. A connection that went through the gateway has the gateway as
-its destination, so it never matches. Sockets that are not live
-connections (TIME_WAIT and the like) are skipped. The application reconnects
-and the new connection is redirected.
+`bpf_sock_destroy` socket iterator: every outbound TCP connection of the
+binding that the redirect would now send to the gateway or refuse, in-cluster
+ones included. A socket is the binding's when its cgroup, or the nearest
+cgroup above it with a `bindings` entry, carries the binding id, as the
+connect programs decide; every other socket in the namespace (an unbound
+container of the pod, a process that entered the namespace) is left alone, and
+so is every socket when the kernel does not report its cgroup. Left alone too,
+by the same rules as the connect programs: loopback and link-local
+destinations, the gateway listener (where redirected connections go), live
+`bypass` entries of the binding, and sockets whose cgroup is in `skip`. The
+destination is read in full, so a real IPv6 connection made while the gate
+failed open matches as well as an IPv4 or IPv4-mapped one. Sockets that are
+not live connections (TIME_WAIT and the like) are skipped.
+
+Inbound connections the pod accepted are left alone. The redirect's sockops
+program marks every socket the kernel establishes as accepted (passive)
+below the attach point, bound pod or not, in the `passive` socket-storage
+map; the mark lives as long as the socket, so an accepted connection stays
+open after its listener closes, and a connection the pod made never carries
+it. A socket accepted before the redirect was first loaded has no mark; for
+those the iterator runs twice over the namespace: the first pass notes the
+listeners' family, address and port, and the second leaves alone a socket
+of the same family on a listener's address and port, or on a wildcard
+listener's port (`0.0.0.0` for IPv4 sockets, `::` for IPv6 sockets). An
+accepted socket has its listener's family, so a dual-stack `::` listener's
+IPv4 connections are IPv6 sockets with an IPv4-mapped address and still
+match it, while an `IPV6_V6ONLY` `::` listener does not match an
+IPv4-mapped socket, and a `0.0.0.0` listener does not match an IPv6 socket.
+An outbound socket bound to a port that a listener on another address, or
+of another family, uses is still killed. An unmarked accepted socket whose
+listener has closed is killed. The application reconnects and the new
+connection is redirected.
 
 The iterator walks the network namespace of the thread that runs it. It needs
 Linux 6.5. On an older kernel `KillDirect` returns `ErrKillUnsupported` and the
@@ -257,30 +566,31 @@ keeps filling. On the next start the loader reopens the maps with their
 content and swaps its programs into the links that are already attached.
 `Remove` detaches everything and deletes the pins.
 
-Other components read four of the maps. Their layout is a contract; the
+Other components read three of the maps here, and the `bypass` map below. Their layout is a contract; the
 constants and codecs are in `layout.go`, and `layout_test.go` fails when the
 compiled object and the constants disagree.
 
 | Map | Key | Value |
 |---|---|---|
 | `bindings` | cgroup id, u64 (8 bytes) | binding id u32, posture u8 (0 allow, 1 deny), gate u8 (0 redirecting, 1 failing open, 2 recovering), padded to 8 bytes |
-| `ai_dsts` | binding id u32, address 16 bytes (20 bytes) | expiry u64, on the clock of `bpf_ktime_get_ns`; 0 never expires |
 | `conns` | the pod socket's address 16 bytes, port u16 (18 bytes) | cgroup id u64, pid u32, binding id u32, original destination address 16 bytes and port u16, padded to 40 bytes |
-| `exempt` | LPM trie: prefix length u32, address 16 bytes (20 bytes) | u8 |
+| `skip` | cgroup id, u64 (8 bytes) | u8 |
 
 Integers are in host byte order, ports included. Addresses are in network
-order, IPv4 in its IPv6-mapped form (`::ffff:a.b.c.d`); an IPv4 prefix in
-`exempt` is stored 96 bits longer. `conns.cgroup` is the cgroup whose binding
+order, IPv4 in its IPv6-mapped form (`::ffff:a.b.c.d`). `conns.cgroup` is the cgroup whose binding
 matched, so it is always a key of `bindings`. `conns.pid` is the thread group
 id as the initial pid namespace sees it. `conns` is an LRU hash.
 
 The directory also holds the `bypass` map, which node-agent fills from each
 bound pod's `sandbox.kubescape.io/gateway-bypass` annotation; its layout and
-the lookup the connect programs must make are in
-`docs/features/sandbox-gateway-bypass.md`.
+the lookup the connect programs make are in
+`docs/features/sandbox-gateway-bypass.md`. The redirect object declares the
+same map, so both open one pin.
 
-The directory also holds the loader's own maps (`pending`, `cfg`, `stats`) and
-one `link_<program>` pin per attachment. They are not part of the contract.
+The directory also holds the loader's own maps (`pending`, `cfg`, `stats`, `passive`,
+`proxy_deny`, `proxy_allow`, `proxy_stats`), one `link_<program>` pin per
+attachment at the pods cgroup, and one `link_proxy_<cgroup id>_<program>` pin per
+gateway pod attachment. They are not part of the contract.
 
 ## Building the eBPF objects
 
@@ -295,9 +605,28 @@ make httpgateway-bpf
 
 ## Tests
 
-`go test ./pkg/sandboxpolicy/httpgateway/` runs the layout tests anywhere. The
-kernel tests need root, cgroup v2 at `/sys/fs/cgroup`, a bpffs at
-`/sys/fs/bpf` and the initial pid namespace, and are skipped otherwise. They
-create their own cgroups and loopback listeners and bind only those, so
-nothing else on the machine is redirected. The hook-order test also needs BPF
-LSM to be active, and the kill test needs Linux 6.5.
+`go test ./pkg/sandboxpolicy/httpgateway/` runs the layout, reconciler and
+gate tests anywhere. The kernel tests need root, cgroup v2 at
+`/sys/fs/cgroup`, a bpffs at `/sys/fs/bpf`, the initial pid namespace and the
+`ip` command, and are skipped otherwise. They create their own cgroups (the
+programs attach at their parent), a dummy interface with their addresses, and
+their listeners, so nothing else on the machine is redirected; loopback is
+never redirected, so the destinations and the gateway are on the dummy
+interface. They cover the redirect on any port, in-cluster destinations (a
+pod IP and a ClusterIP go to the gateway), the bypass lookup with its expiry, the skip, an unbound pod, the bind rule, the move of
+the attach point, real IPv6, and the kill, which counts and closes only
+the test's own bound cgroups' sockets, so other sockets in the namespace (a CI
+runner's) do not change the result. The kill tests include accepted
+connections whose listener closed, and listeners of each family
+(`TestKillListenerFamilies` drops the passive mark to test the listener pass).
+`TestReplaceKeys*` check the deny map replacement on a full map. The hook-order test also needs BPF
+LSM to be active, and the kill tests need Linux 6.5.
+`TestProxyPassthroughThroughEnvoy` runs only when `HTTPGW_TEST_ENVOY` names an
+Envoy binary.
+
+One way to run them on a Linux host or VM, one container at a time:
+
+```
+docker run --rm --privileged --pid=host -v /sys/fs/bpf:/sys/fs/bpf \
+  -v $PWD:/src -w /src/pkg/sandboxpolicy/httpgateway <golang image with iproute2> go test .
+```

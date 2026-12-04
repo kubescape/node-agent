@@ -19,7 +19,9 @@ RUN --mount=target=. \
     if [ -n "$FENCE_DESIGNATED" ]; then echo "FENCE_DESIGNATED is gone: every image carries the exec restart fence, enabled at runtime with EXEC_RESTART_FENCE=enabled (see build/README.md); drop the build arg" >&2; exit 1; fi; \
     GOOS=$TARGETOS GOARCH=$TARGETARCH GOEXPERIMENT=greenteagc go build -tags fence_retirement_helper -o /out/node-agent -ldflags="-s -w" ./cmd; \
     GOOS=$TARGETOS GOARCH=$TARGETARCH GOEXPERIMENT=greenteagc go build -tags fence_retirement_helper,fence_retirement_provisioner \
-      -o /out/fence-provision -ldflags="-s -w" github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence/cmd/fence-provision
+      -o /out/fence-provision -ldflags="-s -w" github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence/cmd/fence-provision; \
+    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/ig-container-hook-gatekeeper \
+      github.com/inspektor-gadget/inspektor-gadget/cmd/container-hook-gatekeeper
 
 RUN --mount=target=. \
     --mount=type=cache,target=/root/.cache/go-build \
@@ -31,6 +33,9 @@ FROM gcr.io/distroless/static-debian13:latest
 COPY --from=builder /out/node-agent /usr/bin/node-agent
 COPY --from=builder /out/sbom-scanner /usr/bin/sbom-scanner
 COPY --from=builder /out/fence-provision /usr/bin/fence-provision
+# The container hook's fanotify gatekeeper, from the same IG module version;
+# the hook looks for it here first (else it re-executes node-agent).
+COPY --from=builder /out/ig-container-hook-gatekeeper /usr/bin/ig-container-hook-gatekeeper
 COPY tracers.tar /root/tracers.tar
 COPY configuration/ig-config.yaml /root/.ig/config.yaml
 

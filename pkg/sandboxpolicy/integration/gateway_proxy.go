@@ -1,0 +1,226 @@
+package integration
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
+)
+
+// gatewayProxy finds the gateway's own pods and the limit on their outbound connections.
+type gatewayProxy struct {
+	client    kubernetes.Interface
+	nodeName  string
+	namespace string
+	selector  labels.Selector
+	allow     []httpgateway.ProxyAllow
+	extraDeny []string // sandboxPolicyGatewayProxyDeniedCIDRs
+	// pods is the informer cache of the gateway pods (nil: the API server is asked).
+	pods corelisters.PodLister
+	// podCgroup returns a pod's cgroup path below the cgroup root, or false while it is not known.
+	podCgroup func(*corev1.Pod) (string, bool)
+	report    func(error)
+}
+
+func (s *Service) newGatewayProxy() *gatewayProxy {
+	o := s.options.Gateway
+	namespace := o.ProxyNamespace
+	if namespace == "" {
+		namespace = s.options.AgentNamespace
+	}
+	selector := o.ProxySelector
+	if selector == nil {
+		selector = labels.Nothing()
+	}
+	return &gatewayProxy{
+		client: s.options.Kubernetes, nodeName: s.options.NodeName, namespace: namespace, selector: selector, allow: o.ProxyAllow, extraDeny: o.ProxyDeniedCIDRs,
+		podCgroup: func(pod *corev1.Pod) (string, bool) {
+			layout, known, _, _, _ := s.podCgroupLayout()
+			if !known {
+				return "", false
+			}
+			path := layout.path(pod.UID, pod.Status.QOSClass)
+			return path, path != ""
+		},
+		report: func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
+	}
+}
+
+// watch starts the informer of the gateway pods and waits for it. Cancel ctx to stop it.
+func (g *gatewayProxy) watch(ctx context.Context) error {
+	pods := informers.NewSharedInformerFactoryWithOptions(g.client, 0, informers.WithNamespace(g.namespace), informers.WithTweakListOptions(func(o *metav1.ListOptions) {
+		o.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", g.nodeName).String()
+		o.LabelSelector = g.selector.String()
+	}))
+	podInformer := pods.Core().V1().Pods()
+	synced := podInformer.Informer().HasSynced
+	pods.Start(ctx.Done())
+	waitCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if !cache.WaitForCacheSync(waitCtx.Done(), synced) {
+		return fmt.Errorf("the gateway pod cache did not sync")
+	}
+	g.pods = podInformer.Lister()
+	return nil
+}
+
+// isGatewayPod reports whether pod is one of the gateway's own pods.
+func (g *gatewayProxy) isGatewayPod(pod *corev1.Pod) bool {
+	return g != nil && pod.Namespace == g.namespace && g.selector.Matches(labels.Set(pod.Labels))
+}
+
+// limitable reports whether a gateway pod looks like the gateway: host network, run by a DaemonSet.
+func limitable(pod *corev1.Pod) bool {
+	owner := metav1.GetControllerOf(pod)
+	return pod.Spec.HostNetwork && owner != nil && owner.Kind == "DaemonSet"
+}
+
+// escapeCapabilities could take a gateway pod around its limit: raw and packet
+// sockets skip the cgroup socket hooks, and BPF or SYS_ADMIN can detach them.
+var escapeCapabilities = []string{"NET_RAW", "BPF", "SYS_ADMIN"}
+
+// heldEscapeCapabilities returns "<container>: <capability>" for each escape
+// capability a container of the pod could hold. A privileged container holds
+// all. NET_RAW is in the runtime's default set, so it is held unless dropped
+// (by name or ALL); BPF and SYS_ADMIN are not, so they are held only when
+// added (by name or ALL). Names compare case-insensitively, with or without
+// the CAP_ prefix.
+func heldEscapeCapabilities(pod *corev1.Pod) []string {
+	var out []string
+	check := func(name string, sc *corev1.SecurityContext) {
+		var add, drop []corev1.Capability
+		privileged := false
+		if sc != nil {
+			privileged = sc.Privileged != nil && *sc.Privileged
+			if sc.Capabilities != nil {
+				add, drop = sc.Capabilities.Add, sc.Capabilities.Drop
+			}
+		}
+		has := func(list []corev1.Capability, c string) bool {
+			return slices.ContainsFunc(list, func(v corev1.Capability) bool {
+				n := strings.TrimPrefix(strings.ToUpper(string(v)), "CAP_")
+				return n == "ALL" || n == c
+			})
+		}
+		for _, c := range escapeCapabilities {
+			held := privileged || has(add, c)
+			if c == "NET_RAW" && !has(drop, c) {
+				held = true
+			}
+			if held {
+				out = append(out, name+": "+c)
+			}
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		check(c.Name, c.SecurityContext)
+	}
+	for _, c := range pod.Spec.Containers {
+		check(c.Name, c.SecurityContext)
+	}
+	for _, c := range pod.Spec.EphemeralContainers {
+		check(c.Name, c.SecurityContext)
+	}
+	return out
+}
+
+func (g *gatewayProxy) listPods(ctx context.Context) ([]*corev1.Pod, error) {
+	if g.pods != nil {
+		return g.pods.Pods(g.namespace).List(g.selector)
+	}
+	list, err := g.client.CoreV1().Pods(g.namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: g.selector.String(), FieldSelector: fields.OneTermEqualSelector("spec.nodeName", g.nodeName).String(), ResourceVersion: "0",
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*corev1.Pod, 0, len(list.Items))
+	for i := range list.Items {
+		out = append(out, &list.Items[i])
+	}
+	return out, nil
+}
+
+// spec is the manager's Proxy hook. An error keeps what the kernel has.
+func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) {
+	pods, err := g.listPods(ctx)
+	if err != nil {
+		return httpgateway.ProxySpec{}, fmt.Errorf("list gateway pods: %w", err)
+	}
+	var out httpgateway.ProxySpec
+	for _, pod := range pods {
+		if pod.Spec.NodeName != g.nodeName || !g.isGatewayPod(pod) || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if !limitable(pod) {
+			// Not attached, and the gateway counts as down while it runs unlimited.
+			out.NotReady = append(out.NotReady, fmt.Sprintf("%s/%s matches the gateway selector but is not a host-network DaemonSet pod", pod.Namespace, pod.Name))
+			continue
+		}
+		if held := heldEscapeCapabilities(pod); len(held) > 0 {
+			// Still limited, but the limit can be gone around: the gateway counts as down.
+			out.NotReady = append(out.NotReady, fmt.Sprintf("gateway pod %s/%s could hold capabilities that bypass its limit (%s); drop ALL", pod.Namespace, pod.Name, strings.Join(held, ", ")))
+		}
+		path, ok := g.podCgroup(pod)
+		if !ok {
+			// Releasing the others now could drop a running pod's limit.
+			return httpgateway.ProxySpec{}, fmt.Errorf("gateway pod %s/%s: its cgroup is not known yet", pod.Namespace, pod.Name)
+		}
+		if pod.DeletionTimestamp != nil {
+			out.Terminating = append(out.Terminating, path)
+			continue
+		}
+		out.Cgroups = append(out.Cgroups, path)
+	}
+	deny, bad := httpgateway.ProxyDenySet(g.extraDeny)
+	if len(bad) > 0 {
+		g.report(fmt.Errorf("gateway pod limit: denied ranges that do not parse: %v", bad))
+		// A deny entry that is not in the kernel is lost protection: the gateway counts as down.
+		out.NotReady = append(out.NotReady, fmt.Sprintf("gateway deny list has entries that do not parse: %v", bad))
+	}
+	out.Deny = deny
+	out.Allow = slices.Clone(g.allow)
+	if a, ok := apiServerAllow(); ok {
+		out.Allow = append(out.Allow, a)
+	}
+	return out, nil
+}
+
+// apiServerAllow returns the API server address node-agent uses, which the gateway's node controller uses too.
+func apiServerAllow() (httpgateway.ProxyAllow, bool) {
+	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil || host == "" {
+		return httpgateway.ProxyAllow{}, false
+	}
+	if _, err := netip.ParseAddr(host); err != nil {
+		return httpgateway.ProxyAllow{}, false
+	}
+	a, err := httpgateway.ParseProxyAllow(net.JoinHostPort(host, port))
+	return a, err == nil
+}
+
+// nodePods keeps the pods of node, leaving out the gateway's own (host-network DaemonSet pods): they are never bound.
+func nodePods(list []corev1.Pod, node string, proxy *gatewayProxy) []*corev1.Pod {
+	var out []*corev1.Pod
+	for i := range list {
+		if list[i].Spec.NodeName == node && (!proxy.isGatewayPod(&list[i]) || !limitable(&list[i])) {
+			out = append(out, &list[i])
+		}
+	}
+	return out
+}
