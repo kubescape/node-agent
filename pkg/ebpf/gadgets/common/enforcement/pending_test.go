@@ -1225,3 +1225,186 @@ func TestBindAttemptReplacesRefusedMove(t *testing.T) {
 		}
 	})
 }
+
+// refusedMoveFixture starts with a refused start move of c9 to slot 1
+// (Strict), slot 2 published too (Audit), and a held ring (*ring).
+func refusedMoveFixture(t *testing.T, ring *bool) (*publishFixture, ContainerIdentity) {
+	t.Helper()
+	c9 := ContainerIdentity{Runtime: "containerd", ID: "c9", CgroupID: 77, CgroupPath: "/workloads.slice/parent-uid-9"}
+	f := newPublishFixtureWith(t, func(f *publishFixture) {
+		f.members.data[c9.CgroupID] = bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers | bindingRingChecked}
+		f.b.config.InitialPublications = []Publication{f.publication(1, 10, true), f.publication(2, 20, false)}
+		f.b.desired[selector(c9)] = Binding{Container: c9, Slot: 1}
+		f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return *ring, nil }
+		f.armed = &fakeMap{typ: ebpf.TaskStorage}
+		f.witness = fakeWitness{0: 2}
+	})
+	if len(f.b.moves) != 1 {
+		t.Fatal("fixture: a refused move")
+	}
+	return f, c9
+}
+
+// Free refuses a slot that a refused move still targets: reused for another
+// policy (an Audit one), the heal's retry would move the Strict pending
+// cgroup there. Once the move record goes (an unbind), Free frees it.
+func TestFreeRefusesSlotOfRefusedMove(t *testing.T) {
+	ring := true
+	f, c9 := refusedMoveFixture(t, &ring)
+	if err := f.b.Free(1); err == nil || !strings.Contains(err.Error(), "refused move") {
+		t.Fatalf("Free: %v", err)
+	}
+	if s := f.slotState(1); s.Generation() != 10 {
+		t.Fatalf("slot 1 must stay published: %+v", s)
+	}
+	if err := f.b.Unbind(c9); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.b.Free(1); err != nil {
+		t.Fatalf("Free after the unbind: %v", err)
+	}
+}
+
+// A Rebind refused by a held ring rolls back the move record with the
+// identity: the old identity keeps its recorded move, so a heal moves it once
+// the ring is closed (no identity conflict).
+func TestRefusedRebindRestoresMoveRecord(t *testing.T) {
+	ring := true
+	f, c9 := refusedMoveFixture(t, &ring)
+	before := f.b.moves[c9.CgroupID]
+	next := Binding{Container: ContainerIdentity{Runtime: "containerd", ID: "c10", CgroupID: c9.CgroupID, CgroupPath: c9.CgroupPath}, Slot: 1}
+	if err := f.b.Rebind(c9, next); !errors.Is(err, ErrIoUringHeld) {
+		t.Fatalf("Rebind: %v", err)
+	}
+	if f.b.active[c9.CgroupID].Container != c9 || f.b.moves[c9.CgroupID] != before {
+		t.Fatalf("active %+v, moves %+v", f.b.active[c9.CgroupID], f.b.moves)
+	}
+	ring = false
+	if err := f.b.HealNode(); err != nil {
+		t.Fatalf("heal: %v", err)
+	}
+	if v := f.members.data[c9.CgroupID].(bindingValue); v.Slot != 1 || f.b.active[c9.CgroupID] != before || len(f.b.moves) != 0 {
+		t.Fatalf("entry %+v, active %+v, moves %+v", v, f.b.active[c9.CgroupID], f.b.moves)
+	}
+}
+
+// CgroupRingUnconfirmed is false only for a binding that claims no
+// protection (Audit) or whose Strict check passed; an unknown cgroup, an
+// adopted Strict pending entry, an unconfirmed binding, an owed unchecked
+// write and a refused move all read as not attested.
+func TestCgroupRingUnconfirmed(t *testing.T) {
+	t.Run("active", func(t *testing.T) {
+		f := newPublishFixture(t)
+		if err := f.b.Publish(f.publication(1, 10, false)); err != nil {
+			t.Fatal(err)
+		}
+		f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+		f.b.witness = fakeWitness{0: 2}
+		f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+		id := parentIdentity.CgroupID
+		if !f.b.CgroupRingUnconfirmed(id) {
+			t.Fatal("an unknown cgroup is not attested")
+		}
+		if err := f.b.Bind(pendingMark(true)); err != nil {
+			t.Fatal(err)
+		}
+		if f.b.CgroupRingUnconfirmed(id) {
+			t.Fatal("a checked Strict pending binding is attested")
+		}
+		unrecordedAt(f.b, map[uint64]bool{id: true})
+		_ = f.b.HealNode()
+		if !f.b.CgroupRingUnconfirmed(id) {
+			t.Fatal("unrecorded credentials: not attested")
+		}
+		f.b.ringUnconfirmed = map[uint64]bool{} // isolate the owed write
+		f.b.uncheckPending[id] = true
+		if !f.b.CgroupRingUnconfirmed(id) {
+			t.Fatal("an owed unchecked write: not attested")
+		}
+		delete(f.b.uncheckPending, id)
+		audit := ContainerIdentity{Runtime: "containerd", ID: "a1", CgroupID: 50, CgroupPath: "/workloads.slice/audit"}
+		if err := f.b.Bind(Binding{Container: audit, Slot: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if f.b.CgroupRingUnconfirmed(audit.CgroupID) {
+			t.Fatal("an Audit binding claims no protection")
+		}
+	})
+	t.Run("adopted", func(t *testing.T) {
+		f := newPublishFixtureWith(t, func(f *publishFixture) {
+			f.members.data[uint64(60)] = bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingRingChecked}
+			f.members.data[uint64(61)] = bindingValue{Slot: 1, Flags: bindingStrict | bindingRingChecked}
+			f.members.data[uint64(62)] = bindingValue{Slot: PendingSlot}
+		})
+		if !f.b.CgroupRingUnconfirmed(60) {
+			t.Fatal("an adopted Strict pending check is never trusted")
+		}
+		if f.b.CgroupRingUnconfirmed(61) {
+			t.Fatal("an adopted checked real-slot entry is trusted")
+		}
+		if f.b.CgroupRingUnconfirmed(62) {
+			t.Fatal("an adopted Audit pending entry claims no protection")
+		}
+		f.b.ringUnconfirmed[61] = true
+		if !f.b.CgroupRingUnconfirmed(61) {
+			t.Fatal("an unconfirmed adopted Strict entry is not attested")
+		}
+	})
+	t.Run("refused move", func(t *testing.T) {
+		ring := true
+		f, c9 := refusedMoveFixture(t, &ring)
+		delete(f.b.ringUnconfirmed, c9.CgroupID) // the move alone
+		if !f.b.CgroupRingUnconfirmed(c9.CgroupID) {
+			t.Fatal("a refused move: not attested")
+		}
+	})
+}
+
+// A SkipArming Strict binding that is unconfirmed (an adopted entry flagged
+// by the purge at start, taken over without a walk) is checked by a re-bind
+// of the same value with a check-only walk: the credentials are recorded and
+// the rings scanned, no task is armed. A held ring or a failed record keeps
+// it unconfirmed; once the ring is closed the re-bind confirms it. A heal
+// does the same check, and still reports the binding as not healable (its
+// tasks are not armed).
+func TestSkipArmingCheckOnlyWalk(t *testing.T) {
+	f := newPublishFixture(t)
+	f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+	f.b.witness = fakeWitness{0: 2}
+	arms, walks := 0, 0
+	f.b.armExisting = func(Map, string) error { arms++; return nil }
+	ring := true
+	var recordErr error
+	f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { walks++; return ring, recordErr }
+	id := parentIdentity.CgroupID
+	mark := pendingMark(true)
+	mark.SkipArming = true
+	if err := f.b.Bind(mark); err != nil || walks != 0 {
+		t.Fatalf("a SkipArming bind walks nothing: %v (walks %d)", err, walks)
+	}
+	f.b.ringUnconfirmed[id] = true // as after the purge at start
+	if err := f.b.Bind(mark); err != nil || walks != 1 || !f.b.CgroupRingUnconfirmed(id) {
+		t.Fatalf("held ring: %v, walks %d, unconfirmed %v", err, walks, f.b.CgroupRingUnconfirmed(id))
+	}
+	recordErr = fmt.Errorf("%w: 1 tasks", ErrCredUnrecorded)
+	ring = false
+	if err := f.b.Bind(mark); !errors.Is(err, ErrCredUnrecorded) || !f.b.CgroupRingUnconfirmed(id) {
+		t.Fatalf("a failed record keeps it unconfirmed: %v", err)
+	}
+	recordErr = nil
+	if err := f.b.HealNode(); !errors.Is(err, ErrNotHealable) {
+		t.Fatalf("HealNode: %v", err)
+	}
+	if f.b.CgroupRingUnconfirmed(id) || f.members.data[id].(bindingValue).Flags&bindingRingChecked == 0 {
+		t.Fatalf("the heal's check confirms it: entry %+v", f.members.data[id])
+	}
+	if arms != 0 {
+		t.Fatalf("no task is armed: %d", arms)
+	}
+	// And the re-bind path confirms it as well.
+	f.b.ringUnconfirmed[id] = true
+	f.b.setRingChecked(id, false)
+	if err := f.b.Bind(mark); err != nil || f.b.CgroupRingUnconfirmed(id) || arms != 0 {
+		t.Fatalf("re-bind with the ring closed: %v, unconfirmed %v, arms %d", err, f.b.CgroupRingUnconfirmed(id), arms)
+	}
+}

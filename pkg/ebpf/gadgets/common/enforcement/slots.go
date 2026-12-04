@@ -295,6 +295,15 @@ func (b *Bindings) Free(slot uint32) error {
 			return fmt.Errorf("slot %d still has adopted bindings", slot)
 		}
 	}
+	for _, w := range b.moves {
+		if w.Slot == slot {
+			// The owner records that cgroup on this slot: as a bound slot,
+			// it is not freed (a reuse for another policy would receive
+			// the heal's move). The record goes with a bind or unbind of
+			// the cgroup, so the slot is never stranded.
+			return fmt.Errorf("slot %d is still the target of a refused move", slot)
+		}
+	}
 	if err := b.slotState.Put(slot, SlotState{}); err != nil {
 		return fmt.Errorf("clearing slot %d: %w", slot, err)
 	}
@@ -397,6 +406,12 @@ func (b *Bindings) Heal(slot uint32) error {
 		}
 		if !armable(c) {
 			skipped = true
+			if b.ringUnconfirmed[c.Container.CgroupID] && b.classOf(c) && b.walksCreds() && !b.uncheckPending[c.Container.CgroupID] {
+				// Not armed, but checked (checkOnly): confirmed once its
+				// ring is closed. A failure keeps it unconfirmed; the heal
+				// still reports it as not healable.
+				_ = b.checkOnly(c)
+			}
 			if b.uncheckPending[c.Container.CgroupID] {
 				// Not armed, but its owed unchecked entry is written. A
 				// safeguard: no bind leaves a binding that does not arm
@@ -460,6 +475,9 @@ func (b *Bindings) HealNode() error {
 		if !armable(c) {
 			// Node faults concern Strict slots only.
 			skipped = skipped || b.classOf(c)
+			if b.ringUnconfirmed[c.Container.CgroupID] && b.classOf(c) && b.walksCreds() && !b.uncheckPending[c.Container.CgroupID] {
+				_ = b.checkOnly(c) // as in Heal
+			}
 			if b.uncheckPending[c.Container.CgroupID] {
 				// Not armed, but its owed unchecked entry is written. A
 				// safeguard: no bind leaves a binding that does not arm
