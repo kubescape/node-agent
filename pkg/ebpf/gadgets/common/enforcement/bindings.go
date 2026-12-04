@@ -1453,7 +1453,12 @@ func (b *Bindings) start(policy Map, members BindingMap, armed Map, faults, witn
 			// (moves): a heal of c's slot (or a node heal) binds c again
 			// once the ring is closed, which moves it (retryMoves); a bind
 			// or unbind of the cgroup by the owner replaces it.
-			kept := Binding{Container: c.Container, Slot: PendingSlot, Strict: true,
+			// The kernel's flags come from the entry (what it enforces);
+			// the identity and SkipArming, which the kernel does not hold,
+			// from c: a binding that must not arm (a parent cgroup binding,
+			// its runtime helpers exempt) stays one, so a heal takes the
+			// check-only path for it, never healArm.
+			kept := Binding{Container: c.Container, Slot: PendingSlot, Strict: true, SkipArming: c.SkipArming,
 				Subtree: v.Flags&bindingSubtree != 0, RuntimeHelpers: v.Flags&bindingRuntimeHelpers != 0}
 			err = b.keepUnrecorded(kept)
 			if err == nil && kept != c {
