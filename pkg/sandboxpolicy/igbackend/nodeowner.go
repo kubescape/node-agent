@@ -1448,6 +1448,13 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		combination, policies := b.section.combination(p.Plan)
 		strict := b.gateStrict(p.Plan, policies)
 		current := b.pods[uid]
+		if current != nil && p.CgroupID == current.pod.CgroupID && p.CgroupPath != current.pod.CgroupPath {
+			// The same cgroup (by ID) under another path is not a move: an
+			// in-place update that keeps the identity the kernel holds, so
+			// nothing of the live cgroup is unbound (rev-b on Copilot #1162
+			// round 4).
+			p.CgroupPath = current.pod.CgroupPath
+		}
 		if releasedNow[uid] || refusedNow[uid] || (current != nil && current.released) {
 			continue // only its unbind is left (above)
 		}
@@ -1526,11 +1533,14 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			continue
 		}
 		unbound := current != nil && current.bindPending
-		if moved && !unbound {
+		if moved && p.CgroupID != current.pod.CgroupID {
 			// The new cgroup's slot is ready: remove the old cgroup, then
-			// bind the new one (one binding identity per pod). A failed
-			// unbind keeps the old cgroup (oldPod) until an unbind of it
-			// succeeds, and records the target as a failed bind.
+			// bind the new one (one binding identity per pod). Also when
+			// bindPending: a failed replay into a new instance leaves the
+			// old entry adopted in the kernel, and an unbind of an absent
+			// entry does nothing (Copilot #1162 round 4). A failed unbind
+			// keeps the old cgroup (oldPod) until an unbind of it succeeds,
+			// and records the target as a failed bind.
 			if err := b.instance.Unbind(b.nativePod(current.pod, 0).Container); err != nil {
 				errs = append(errs, err)
 				old := current.pod
