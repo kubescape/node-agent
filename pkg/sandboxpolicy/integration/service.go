@@ -1435,6 +1435,12 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 			},
 		})
 		if c.Class == sandboxpolicy.PodUnselected && !c.Exempt {
+			// An NRI-marked pod whose unmark keeps failing at this
+			// sequence waits for the reclassification's backoff on this
+			// path too (Copilot #1178 4792364036).
+			if n := s.nriGate; n != nil && n.backingOff(uid, c.Seq, unselectedKey) {
+				continue
+			}
 			gate.unmarkDeselected(uid, c.Seq)
 		}
 	}

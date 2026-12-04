@@ -77,7 +77,7 @@ func TestReviewV4PolicyEntryAdvancesMemo(t *testing.T) {
 	backend.mu.Unlock()
 	before := backend.count("MarkPod")
 	for range 4 {
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	p := v4Payload(n)
 	t.Logf("MarkPod %d -> %d, memo %v, refresh seq %v, mark held %v", before, backend.count("MarkPod"), p.seq, seq, n.HoldsMark("pod-uid"))
@@ -89,13 +89,14 @@ func TestReviewV4PolicyEntryAdvancesMemo(t *testing.T) {
 	}
 }
 
-// TestReviewV4SectionFailureBacksOff (V4-2, probe P2): a section that fails
-// for good is retried, and reported, at most on the backoff schedule (the
+// TestReviewV4SectionFailureBacksOff (V4-2, probe P2): an Audit section
+// that fails for good (a failed Strict mark never backs off, Copilot #1178
+// 4792364075) is retried, and reported, at most on the backoff schedule (the
 // next refresh, then 5 s doubling to 60 s), never on every refresh. The
 // mark and the memo stay. A new sequence retries at once, and a recovery
 // clears the backoff.
 func TestReviewV4SectionFailureBacksOff(t *testing.T) {
-	s, backend, n, seq := v4AuditMarkedThenEnforce(t)
+	s, backend, n, seq := v4AuditMarkedThenAuditChanged(t)
 	clock := v4Clock(n)
 	var reports atomic.Int32
 	s.options.OnError = func(error) { reports.Add(1) }
@@ -106,7 +107,7 @@ func TestReviewV4SectionFailureBacksOff(t *testing.T) {
 	// No time passes: the first failure and its one immediate retry.
 	before := backend.count("MarkPod")
 	for range 10 {
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	if got := backend.count("MarkPod") - before; got != 2 || reports.Load() != 2 {
 		t.Fatalf("10 refreshes with no time passing: %d MarkPod, %d reports; want 2, 2", got, reports.Load())
@@ -118,7 +119,7 @@ func TestReviewV4SectionFailureBacksOff(t *testing.T) {
 	before, reports0 := backend.count("MarkPod"), reports.Load()
 	for range 30 {
 		*clock = clock.Add(5 * time.Second)
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	p := v4Payload(n)
 	got := backend.count("MarkPod") - before
@@ -133,7 +134,7 @@ func TestReviewV4SectionFailureBacksOff(t *testing.T) {
 		t.Fatalf("after 7 failures: fails %d, next retry in %v; want 7, 45s", p.fails, p.retryAt.Sub(*clock))
 	}
 	*clock = p.retryAt
-	s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+	s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	if p = v4Payload(n); p.fails != 8 || p.retryAt.Sub(*clock) != 60*time.Second {
 		t.Fatalf("the 8th failure: fails %d, next retry in %v; want 8, 60s (the cap)", p.fails, p.retryAt.Sub(*clock))
 	}
@@ -149,7 +150,7 @@ func TestReviewV4SectionFailureBacksOff(t *testing.T) {
 	}
 	s.podSeq = &seq2
 	before = backend.count("MarkPod")
-	s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+	s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	if backend.count("MarkPod") != before+1 {
 		t.Fatalf("a new sequence did not retry at once: MarkPod %d -> %d", before, backend.count("MarkPod"))
 	}
@@ -159,17 +160,17 @@ func TestReviewV4SectionFailureBacksOff(t *testing.T) {
 	backend.mu.Lock()
 	backend.markErr = nil
 	backend.mu.Unlock()
-	s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+	s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	p = v4Payload(n)
 	if p.seq != seq2 || p.fails != 0 || !p.retryAt.IsZero() {
 		t.Fatalf("a recovery did not clear the backoff: payload %+v", p)
 	}
 	backend.mu.Lock()
 	r := backend.records["pod-uid"]
-	strict := r != nil && r.strict
+	marked := r != nil && !r.strict // the fake keys a plan by its policies, not its digest
 	backend.mu.Unlock()
-	if !strict {
-		t.Fatal("the pod is not Strict-marked after the recovery")
+	if !marked {
+		t.Fatalf("the pod does not hold the changed Audit mark after the recovery: %+v", r)
 	}
 
 	// A later failure starts the schedule again: its first retry is
@@ -182,7 +183,7 @@ func TestReviewV4SectionFailureBacksOff(t *testing.T) {
 	s.podSeq = &seq3
 	before = backend.count("MarkPod")
 	for range 3 {
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	if backend.count("MarkPod") != before+2 {
 		t.Fatalf("after a recovery, a new failure did not restart the backoff: MarkPod %d -> %d", before, backend.count("MarkPod"))
@@ -193,13 +194,13 @@ func TestReviewV4SectionFailureBacksOff(t *testing.T) {
 // container's JoinAndMark) mid-backoff replaces the payload and starts
 // with no backoff, instead of inheriting the old one.
 func TestReviewV4NewMarkClearsBackoff(t *testing.T) {
-	s, backend, n, _ := v4AuditMarkedThenEnforce(t)
+	s, backend, n, _ := v4AuditMarkedThenAuditChanged(t)
 	v4Clock(n)
 	backend.mu.Lock()
 	backend.markErr = errors.New("privilege: instance not ready")
 	backend.mu.Unlock()
 	for range 3 {
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	if p := v4Payload(n); p.fails != 2 || p.retryAt.IsZero() {
 		t.Fatalf("no backoff after 2 failures: payload %+v", p)
@@ -273,7 +274,7 @@ func unmarkedV4(b *nriTestBackend) bool {
 // 80 refreshes, and returns when done() first held (-1: never).
 func v4OutageRecovery(s *Service, n *nriGate, clock *time.Time, start time.Time, done func() bool) time.Duration {
 	for range 80 {
-		s.bindGatePodPlans(context.Background(), n.gate, nil, nil, false)
+		s.bindPodPlans(context.Background(), nil, nil, nil, nil, false)
 		if done() {
 			return clock.Sub(start)
 		}
@@ -374,7 +375,7 @@ func TestReviewV4PermanentUnknownNoBackoff(t *testing.T) {
 		if i > 0 {
 			*clock = clock.Add(5 * time.Second)
 		}
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	p := v4Payload(n)
 	t.Logf("10 refreshes over 45 s: pod GETs %d, UnmarkPod %d, payload %+v", gets.Load(), backend.count("UnmarkPod"), p)
