@@ -171,6 +171,17 @@ func TestResolvePodCgroup(t *testing.T) {
 		{name: "no layout, no CgroupParent",
 			sandbox:    podSandbox{UID: testPodUID, PausePID: 42},
 			procCgroup: pause(cgroupfsPod), ids: map[string]uint64{cgroupfsPod: 9}, wantErr: "neither a path nor a slice"},
+		// The kubelet's systemd driver passes the expanded slice path, and
+		// containerd forwards it to NRI as is.
+		{name: "absolute systemd CgroupParent fallback",
+			sandbox:    podSandbox{UID: testPodUID, CgroupParent: systemdPod, PausePID: 42},
+			procCgroup: pause(systemdPod), ids: map[string]uint64{systemdPod: 7}, want: systemdPod, wantID: 7},
+		{name: "absolute systemd CgroupParent, pause process elsewhere",
+			sandbox:    podSandbox{UID: testPodUID, CgroupParent: systemdPod, PausePID: 42},
+			procCgroup: pause("/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod" + u + "x.slice"), ids: map[string]uint64{systemdPod: 7}, wantErr: "not under the pod cgroup"},
+		{name: "absolute systemd CgroupParent of another pod",
+			sandbox:    podSandbox{UID: testPodUID, CgroupParent: "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podother.slice", PausePID: 42},
+			procCgroup: pause(systemdPod), ids: map[string]uint64{systemdPod: 7}, wantErr: "is not the slice of pod"},
 		{name: "CgroupParent of another pod",
 			sandbox:    podSandbox{UID: testPodUID, CgroupParent: "/kubepods/besteffort/podother", PausePID: 42},
 			procCgroup: pause(cgroupfsPod), ids: map[string]uint64{cgroupfsPod: 9}, wantErr: "is not the cgroup of pod"},
@@ -205,6 +216,9 @@ func TestCgroupParentPath(t *testing.T) {
 		{"kubepods-pod" + u + ".slice", string(testPodUID), "/kubepods.slice/kubepods-pod" + u + ".slice"},
 		{"kubelet-kubepods-besteffort-pod" + u + ".slice", string(testPodUID), "/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod" + u + ".slice"},
 		{"/kubepods/burstable/pod" + string(testPodUID), string(testPodUID), "/kubepods/burstable/pod" + string(testPodUID)},
+		{"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod" + u + ".slice", string(testPodUID), "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod" + u + ".slice"},
+		{"/kubepods.slice/kubepods-pod" + u + ".slice", string(testPodUID), "/kubepods.slice/kubepods-pod" + u + ".slice"},
+		{"/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod" + u + ".slice", string(testPodUID), "/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod" + u + ".slice"},
 		// Refused.
 		{"kubepods-burstable-podother.slice", string(testPodUID), ""},
 		{"kubepods--pod" + u + ".slice", string(testPodUID), ""},
@@ -214,6 +228,18 @@ func TestCgroupParentPath(t *testing.T) {
 		{"kubepods/pod" + string(testPodUID), string(testPodUID), ""},
 		{"/kubepods/pod" + string(testPodUID), "", ""},
 		{"/kubepods/poda/b", "a/b", ""},
+		// Absolute systemd paths: another pod, an unescaped UID, a path
+		// that is not the slice's expansion, an unclean path, the
+		// "slice:prefix:name" form (a CgroupsPath, not a parent).
+		{"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podother.slice", string(testPodUID), ""},
+		{"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod" + string(testPodUID) + ".slice", string(testPodUID), ""},
+		{"/kubepods.slice/kubepods-pod" + u + "x.slice", string(testPodUID), ""},
+		{"/kubepods.slice/kubepods-besteffort.slice/kubepods-burstable-pod" + u + ".slice", string(testPodUID), ""},
+		{"/other.slice/kubepods-burstable.slice/kubepods-burstable-pod" + u + ".slice", string(testPodUID), ""},
+		{"/kubepods-burstable-pod" + u + ".slice", string(testPodUID), ""},
+		{"/x/kubepods.slice/kubepods-pod" + u + ".slice", string(testPodUID), ""},
+		{"/kubepods.slice/kubepods-pod" + u + ".slice/", string(testPodUID), ""},
+		{"kubepods-burstable.slice:cri-containerd:kubepods-burstable-pod" + u + ".slice", string(testPodUID), ""},
 	} {
 		got, err := cgroupParentPath(tc.parent, types.UID(tc.uid))
 		if tc.want == "" {
