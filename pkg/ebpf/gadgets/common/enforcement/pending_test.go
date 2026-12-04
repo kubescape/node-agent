@@ -1146,3 +1146,65 @@ func TestBindAttemptReplacesRefusedMove(t *testing.T) {
 		}
 	})
 }
+
+// refusedMoveFixture starts with a refused start move of c9 to slot 1
+// (Strict), slot 2 published too (Audit), and a held ring (*ring).
+func refusedMoveFixture(t *testing.T, ring *bool) (*publishFixture, ContainerIdentity) {
+	t.Helper()
+	c9 := ContainerIdentity{Runtime: "containerd", ID: "c9", CgroupID: 77, CgroupPath: "/workloads.slice/parent-uid-9"}
+	f := newPublishFixtureWith(t, func(f *publishFixture) {
+		f.members.data[c9.CgroupID] = bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers | bindingRingChecked}
+		f.b.config.InitialPublications = []Publication{f.publication(1, 10, true), f.publication(2, 20, false)}
+		f.b.desired[selector(c9)] = Binding{Container: c9, Slot: 1}
+		f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return *ring, nil }
+		f.armed = &fakeMap{typ: ebpf.TaskStorage}
+		f.witness = fakeWitness{0: 2}
+	})
+	if len(f.b.moves) != 1 {
+		t.Fatal("fixture: a refused move")
+	}
+	return f, c9
+}
+
+// Free refuses a slot that a refused move still targets: reused for another
+// policy (an Audit one), the heal's retry would move the Strict pending
+// cgroup there. Once the move record goes (an unbind), Free frees it.
+func TestFreeRefusesSlotOfRefusedMove(t *testing.T) {
+	ring := true
+	f, c9 := refusedMoveFixture(t, &ring)
+	if err := f.b.Free(1); err == nil || !strings.Contains(err.Error(), "refused move") {
+		t.Fatalf("Free: %v", err)
+	}
+	if s := f.slotState(1); s.Generation() != 10 {
+		t.Fatalf("slot 1 must stay published: %+v", s)
+	}
+	if err := f.b.Unbind(c9); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.b.Free(1); err != nil {
+		t.Fatalf("Free after the unbind: %v", err)
+	}
+}
+
+// A Rebind refused by a held ring rolls back the move record with the
+// identity: the old identity keeps its recorded move, so a heal moves it once
+// the ring is closed (no identity conflict).
+func TestRefusedRebindRestoresMoveRecord(t *testing.T) {
+	ring := true
+	f, c9 := refusedMoveFixture(t, &ring)
+	before := f.b.moves[c9.CgroupID]
+	next := Binding{Container: ContainerIdentity{Runtime: "containerd", ID: "c10", CgroupID: c9.CgroupID, CgroupPath: c9.CgroupPath}, Slot: 1}
+	if err := f.b.Rebind(c9, next); !errors.Is(err, ErrIoUringHeld) {
+		t.Fatalf("Rebind: %v", err)
+	}
+	if f.b.active[c9.CgroupID].Container != c9 || f.b.moves[c9.CgroupID] != before {
+		t.Fatalf("active %+v, moves %+v", f.b.active[c9.CgroupID], f.b.moves)
+	}
+	ring = false
+	if err := f.b.HealNode(); err != nil {
+		t.Fatalf("heal: %v", err)
+	}
+	if v := f.members.data[c9.CgroupID].(bindingValue); v.Slot != 1 || f.b.active[c9.CgroupID] != before || len(f.b.moves) != 0 {
+		t.Fatalf("entry %+v, active %+v, moves %+v", v, f.b.active[c9.CgroupID], f.b.moves)
+	}
+}
