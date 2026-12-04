@@ -955,17 +955,19 @@ func TestAdoptedEntryIsReadAtBind(t *testing.T) {
 	}
 }
 
-// A SkipArming bind (a parent cgroup binding) walks nothing, so it keeps an unconfirmed
-// binding unconfirmed; an unbind clears it.
+// A SkipArming bind (a parent cgroup binding) arms nothing; its check-only
+// walk keeps an unconfirmed binding unconfirmed while a task holds a ring;
+// an unbind clears it.
 func TestSkipArmingBindKeepsRingUnconfirmed(t *testing.T) {
 	adopted := bindingValue{Slot: 1, Flags: bindingStrict | bindingSubtree}
-	f, _ := strictRingFixture(t, &adopted)
+	f, ring := strictRingFixture(t, &adopted)
+	*ring = true
 	f.b.ringUnconfirmed[identity.CgroupID] = true // as recordAdopted after a purge
 	if err := f.b.Bind(Binding{Container: identity, Slot: 1, Subtree: true, SkipArming: true}); err != nil {
 		t.Fatal(err)
 	}
 	if n := f.b.RingUnconfirmed(1); n != 1 {
-		t.Fatalf("a bind that walked nothing keeps it unconfirmed: %d", n)
+		t.Fatalf("a held ring keeps it unconfirmed: %d", n)
 	}
 	if err := f.b.Unbind(identity); err != nil {
 		t.Fatal(err)
