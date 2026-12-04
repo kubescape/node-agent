@@ -381,6 +381,7 @@ func (b *Bindings) Heal(slot uint32) error {
 		}
 	}
 	skipped := false
+	var errs []error
 	for _, c := range b.active {
 		if c.Slot != slot {
 			continue
@@ -389,9 +390,15 @@ func (b *Bindings) Heal(slot uint32) error {
 			skipped = true
 			continue
 		}
+		// Every binding is armed again, even after one fails: a failure
+		// (a pending binding whose credentials stay unrecorded) must not
+		// leave the others unarmed. The faults then stay counted.
 		if err := b.healArm(c); err != nil && !errors.Is(err, ErrContainerGone) {
-			return err
+			errs = append(errs, err)
 		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 	if skipped {
 		// A binding that never arms covers tasks this heal did not mark:
@@ -430,15 +437,20 @@ func (b *Bindings) HealNode() error {
 		}
 	}
 	skipped := false
+	var errs []error
 	for _, c := range b.active {
 		if !armable(c) {
 			// Node faults concern Strict slots only.
 			skipped = skipped || b.classOf(c)
 			continue
 		}
+		// As Heal: arm every binding, then report the failures.
 		if err := b.healArm(c); err != nil && !errors.Is(err, ErrContainerGone) {
-			return err
+			errs = append(errs, err)
 		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 	if skipped {
 		return fmt.Errorf("%w: Strict bindings that do not arm", ErrNotHealable)
@@ -463,6 +475,17 @@ func (b *Bindings) healArm(c Binding) error {
 		_ = b.members.Put(id, b.kernelValue(c, true)) // not retried: an adopter checks again
 	case errors.Is(err, ErrIoUringHeld):
 		return nil
+	case errors.Is(err, ErrCredUnrecorded):
+		// Tasks whose credentials the record lacks: unconfirmed, and the
+		// entry loses bindingRingChecked, until a heal walk records them
+		// all (check above). The heal fails.
+		b.ringUnconfirmed[id] = true
+		if b.ringChecked[id] {
+			b.setRingChecked(id, false)
+			if perr := b.members.Put(id, b.kernelValue(c, false)); perr != nil {
+				return errors.Join(err, perr)
+			}
+		}
 	}
 	return err
 }

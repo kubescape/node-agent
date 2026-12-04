@@ -601,3 +601,124 @@ func TestBindFromSkipArmingRingHeldHeals(t *testing.T) {
 		t.Fatalf("a confirmed entry carries bindingRingChecked: %+v", v)
 	}
 }
+
+// unrecordedAt makes the credential walk of the given cgroups fail as a
+// Strict pending walk that cannot record every task does; other walks pass.
+func unrecordedAt(b *Bindings, cgroups map[uint64]bool) *int {
+	walks := 0
+	b.recordCreds = func(cgroup uint64, _ string, _, _ uint32) (bool, error) {
+		walks++
+		if cgroups[cgroup] {
+			return false, fmt.Errorf("%w: 1 tasks", ErrCredUnrecorded)
+		}
+		return false, nil
+	}
+	return &walks
+}
+
+// A live Bind whose walk leaves credentials unrecorded fails and never marks
+// the entry checked: a fresh bind leaves no entry, a move from Audit keeps
+// the Audit entry.
+func TestBindUnrecordedCredentials(t *testing.T) {
+	f := newPublishFixture(t)
+	f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+	unrecordedAt(f.b, map[uint64]bool{parentIdentity.CgroupID: true})
+	if err := f.b.Bind(pendingMark(true)); !errors.Is(err, ErrCredUnrecorded) {
+		t.Fatalf("fresh Strict pending bind: %v", err)
+	}
+	if _, ok := f.members.data[parentIdentity.CgroupID]; ok {
+		t.Fatal("a failed fresh bind leaves no entry")
+	}
+	f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+	if err := f.b.Bind(pendingMark(false)); err != nil {
+		t.Fatal(err)
+	}
+	unrecordedAt(f.b, map[uint64]bool{parentIdentity.CgroupID: true})
+	if err := f.b.Bind(pendingMark(true)); !errors.Is(err, ErrCredUnrecorded) {
+		t.Fatalf("Audit to Strict pending bind: %v", err)
+	}
+	if v := f.members.data[parentIdentity.CgroupID].(bindingValue); v.Flags&(bindingStrict|bindingRingChecked) != 0 {
+		t.Fatalf("the Audit entry stays, never checked: %+v", v)
+	}
+}
+
+// HealNode arms every binding even when one walk leaves credentials
+// unrecorded; it then fails without moving the base, and that binding becomes
+// unconfirmed (its entry loses bindingRingChecked). Once the record has room,
+// a heal confirms it.
+func TestHealNodeUnrecordedCredentials(t *testing.T) {
+	other := ContainerIdentity{Runtime: "parent", ID: "uid-2", CgroupID: 43, CgroupPath: "/workloads.slice/parent-uid-2"}
+	for range 8 { // map order varies: the failing binding must not stop the others
+		f := newPublishFixture(t)
+		f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+		f.b.witness = fakeWitness{0: 2}
+		f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+		second := pendingMark(true)
+		second.Container = other
+		for _, c := range []Binding{pendingMark(true), second} {
+			if err := f.b.Bind(c); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if v := f.members.data[parentIdentity.CgroupID].(bindingValue); v.Flags&bindingRingChecked == 0 {
+			t.Fatalf("a bind with every credential recorded is checked: %+v", v)
+		}
+		armed := map[string]int{}
+		f.b.armExisting = func(_ Map, path string) error { armed[path]++; return nil }
+		unrecordedAt(f.b, map[uint64]bool{parentIdentity.CgroupID: true})
+		if err := f.b.HealNode(); !errors.Is(err, ErrCredUnrecorded) {
+			t.Fatalf("HealNode: %v", err)
+		}
+		if armed[parentIdentity.CgroupPath] != 1 || armed[other.CgroupPath] != 1 {
+			t.Fatalf("every binding is armed again: %v", armed)
+		}
+		if f.b.nodeFaultBase != 0 || f.b.RingUnconfirmed(PendingSlot) != 1 {
+			t.Fatalf("no rebase, still unconfirmed: base %d, unconfirmed %d", f.b.nodeFaultBase, f.b.RingUnconfirmed(PendingSlot))
+		}
+		if v := f.members.data[parentIdentity.CgroupID].(bindingValue); v.Flags&bindingRingChecked != 0 {
+			t.Fatalf("an unrecorded binding is never checked: %+v", v)
+		}
+		f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+		if err := f.b.HealNode(); err != nil || f.b.nodeFaultBase != 2 || f.b.RingUnconfirmed(PendingSlot) != 0 {
+			t.Fatalf("a heal with room confirms: %v, base %d, unconfirmed %d", err, f.b.nodeFaultBase, f.b.RingUnconfirmed(PendingSlot))
+		}
+	}
+}
+
+// A startup binding whose walk leaves credentials unrecorded does not stop
+// the start: its Strict pending entry is written (it keeps denying), without
+// bindingRingChecked, active and unconfirmed, so a heal walks it again.
+// Another error still fails the start.
+func TestStartKeepsUnrecordedPendingBinding(t *testing.T) {
+	pending := ContainerIdentity{Runtime: "parent", ID: "uid-9", CgroupID: 77, CgroupPath: "/workloads.slice/parent-uid-9"}
+	mark := Binding{Container: pending, Slot: PendingSlot, Strict: true, Subtree: true, RuntimeHelpers: true}
+	b, policy, members, _ := newFixture(t, func(Map) error { return nil })
+	b.desired[selector(pending)] = mark
+	b.armExisting = func(Map, string) error { return nil }
+	unrecordedAt(b, map[uint64]bool{pending.CgroupID: true})
+	if err := b.start(policy, members, &fakeMap{typ: ebpf.TaskStorage}, nil, nil); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err := b.Ready(nil); err != nil {
+		t.Fatalf("Ready: %v", err)
+	}
+	if v := members.data[pending.CgroupID].(bindingValue); v != (bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers}) {
+		t.Fatalf("the Strict pending entry, unchecked: %+v", v)
+	}
+	if c := b.active[pending.CgroupID]; c != mark || b.RingUnconfirmed(PendingSlot) != 1 {
+		t.Fatalf("active %+v, unconfirmed %d", c, b.RingUnconfirmed(PendingSlot))
+	}
+
+	b, policy, members, _ = newFixture(t, func(Map) error { return nil })
+	b.desired[selector(pending)] = mark
+	b.armExisting = func(Map, string) error { return nil }
+	b.recordCreds = func(cgroup uint64, _ string, _, _ uint32) (bool, error) {
+		if cgroup == pending.CgroupID {
+			return false, errors.New("listing container tasks: permission denied")
+		}
+		return false, nil
+	}
+	if err := b.start(policy, members, &fakeMap{typ: ebpf.TaskStorage}, nil, nil); err == nil {
+		t.Fatal("another walk error still fails the start")
+	}
+}

@@ -68,6 +68,12 @@ type credWalkArgs struct {
 // retried once the rings are closed.
 var ErrIoUringHeld = errors.New("the container holds io_uring rings opened before its Strict binding")
 
+// ErrCredUnrecorded: the walk of a Strict PendingSlot binding could not
+// record the credentials of some tasks (record full or over quota), and the
+// program counted nothing (see pendingRecordFault). The tasks are armed; the
+// binding stays unconfirmed until a walk records them all.
+var ErrCredUnrecorded = errors.New("credentials of a Strict pending binding not recorded")
+
 // CredConstants returns the native constants of the credential record:
 // quota, pressure and size (0 keeps the program's defaults), and the number of
 // possible CPUs for the per-CPU total. The pressure level must be below the
@@ -409,8 +415,10 @@ func (r *credRecord) fill() (uint64, error) {
 // cgroup.threads files of its cgroup and child cgroups, except tasks in the
 // runtime's mount namespace (as ArmExisting). A record over the binding's
 // quota or into a full record counts a slot fault (Strict) or an unevaluated
-// judgement (Audit) in the program; it is not an error here.
+// judgement (Audit) in the program; it is not an error here, except for a
+// Strict PendingSlot binding (see pendingRecordFault).
 func (r *credRecord) record(cgroupID uint64, cgroupPath string, flags, slot uint32) (ring bool, err error) {
+	unrecorded := 0
 	delete(r.draining, cgroupID) // bound again: its counter stays
 	hostMntns, err := mntnsOf("1")
 	if err != nil {
@@ -460,10 +468,26 @@ func (r *credRecord) record(cgroupID uint64, cgroupPath string, flags, slot uint
 				return fmt.Errorf("recording the credentials of task %d: %w", tid, err)
 			}
 			ring = ring || res&credIoUring != 0
+			if pendingRecordFault(res, flags, slot) {
+				unrecorded++
+			}
 		}
 		return scanner.Err()
 	})
+	if err == nil && unrecorded > 0 {
+		// After the whole walk, so the other tasks are recorded.
+		err = fmt.Errorf("%w: %d tasks (record full or over quota)", ErrCredUnrecorded, unrecorded)
+	}
 	return ring, err
+}
+
+// pendingRecordFault reports a walk result whose failed record nothing
+// counts: the program counts a Strict binding's failed record as a fault of
+// its slot, and PendingSlot has no slot counter. The bind or heal then fails,
+// so it never reports a binding whose tasks' credentials are not recorded.
+func pendingRecordFault(res, flags, slot uint32) bool {
+	failed := res&^credIoUring == credFull || res&^credIoUring == credOverQuota
+	return failed && slot == PendingSlot && flags&bindingStrict != 0
 }
 
 // forget marks the counter of an unbound cgroup for deletion. It stays
@@ -576,14 +600,18 @@ func (b *Bindings) recordAdopted() error {
 			continue // the cgroup is gone
 		}
 		ring, err := b.creds.record(id, path, v.Flags, v.Slot)
-		if err != nil && !errors.Is(err, ErrContainerGone) {
+		unrecorded := errors.Is(err, ErrCredUnrecorded)
+		if err != nil && !unrecorded && !errors.Is(err, ErrContainerGone) {
 			errs = append(errs, err)
 		}
 		// The purge lost the credentials of requests queued before it: a
 		// Strict adopted binding with rings is unconfirmed until a bind walk
 		// finds no ring. Its entry loses bindingRingChecked, so an instance
-		// that adopts it next to this one (no purge) checks it again.
-		if ring && v.Flags&bindingStrict != 0 {
+		// that adopts it next to this one (no purge) checks it again. An
+		// adopted Strict pending binding whose tasks the walk could not all
+		// record stays too (not a start failure: its entry keeps denying),
+		// unconfirmed the same way.
+		if (ring || unrecorded) && v.Flags&bindingStrict != 0 {
 			b.ringUnconfirmed[id] = true
 			if v.Flags&bindingRingChecked != 0 {
 				v.Flags &^= bindingRingChecked

@@ -626,8 +626,11 @@ func (b *Bindings) bind(c Binding) error {
 					adopted.Flags&bindingRingChecked != 0 && !b.credsPurged)
 				return err
 			}
-			// A container that is gone needs no protection; a startup
-			// replay skips it (see start).
+			// A fresh bind (not bound, not adopted) that failed, for any
+			// reason: remove the entry it wrote, so the cgroup is as before
+			// the call and the caller sees the error. A container that is
+			// gone needs no protection; a startup replay skips it, and keeps
+			// an unrecorded Strict pending binding (see start).
 			if derr := b.members.Delete(id.CgroupID); derr != nil {
 				b.keepFailed(c, checked)
 				return errors.Join(err, derr)
@@ -768,7 +771,9 @@ func countBindings(m Map) (int, error) {
 // RingUnconfirmed returns how many Strict bindings of a slot (adopted or
 // active) may run io_uring requests under credentials the record lacks
 // (ringUnconfirmed): their protection is unconfirmed until a bind walk finds
-// no ring.
+// no ring. It also counts a Strict pending binding kept at start or after a
+// purge whose walk could not record every task (ErrCredUnrecorded) until a
+// walk records them all.
 func (b *Bindings) RingUnconfirmed(slot uint32) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1106,6 +1111,33 @@ func (b *Bindings) SlotFaults(slot uint32) (uint64, error) {
 	return count, nil
 }
 
+// keepUnrecorded installs a startup binding whose walk armed its tasks but
+// could not record all their credentials (ErrCredUnrecorded, a Strict pending
+// binding): one binding must not stop the start of the whole section, and
+// dropping it would leave its cgroup unprotected. Its kernel entry is
+// written without bindingRingChecked (a Strict pending entry denies what it
+// judges), it is active, and it is unconfirmed (RingUnconfirmed), so a heal
+// walks it again and confirms it once the record has room. A failed write
+// fails the start. Called with mu held.
+func (b *Bindings) keepUnrecorded(c Binding) error {
+	id := c.Container.CgroupID
+	if err := b.members.Put(id, b.kernelValue(c, false)); err != nil {
+		return fmt.Errorf("keeping an unrecorded Strict pending binding: %w", err)
+	}
+	delete(b.adopted, id)
+	if b.creds != nil {
+		// A fresh bind's failure path forgot its counter: it counts again.
+		delete(b.creds.draining, id)
+	}
+	b.active[id] = c
+	delete(b.unarmed, id)
+	delete(b.ioUringAudit, id)
+	b.setRingChecked(id, false)
+	b.ringUnconfirmed[id] = true
+	b.setCredActive()
+	return nil
+}
+
 // start writes and freezes the policy before any binding is written.
 func (b *Bindings) start(policy Map, members BindingMap, armed Map, faults, witness FaultMap) error {
 	b.mu.Lock()
@@ -1160,7 +1192,11 @@ func (b *Bindings) start(policy Map, members BindingMap, armed Map, faults, witn
 		}
 	}
 	for _, c := range b.desired {
-		if err := b.bind(c); err != nil && !errors.Is(err, ErrContainerGone) {
+		err := b.bind(c)
+		if errors.Is(err, ErrCredUnrecorded) {
+			err = b.keepUnrecorded(c)
+		}
+		if err != nil && !errors.Is(err, ErrContainerGone) {
 			return b.recordError(err)
 		}
 	}
