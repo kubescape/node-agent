@@ -515,7 +515,10 @@ func (b *Bindings) bind(c Binding) error {
 	// A Strict binding that is unconfirmed binds again, so the walk can
 	// confirm it (a refresh re-binds the same value). A SkipArming binding
 	// that becomes one that arms binds again too: its tasks were never armed.
+	// So does a binding whose unchecked entry is owed (uncheckPending): the
+	// write below publishes it, and the bind fails while it fails.
 	if bound && b.value(previous) == b.value(c) && !b.unarmed[id.CgroupID] &&
+		!b.uncheckPending[id.CgroupID] &&
 		(!previous.SkipArming || c.SkipArming) &&
 		!(b.ringUnconfirmed[id.CgroupID] && b.classOf(c) && b.checkable(c)) {
 		return nil

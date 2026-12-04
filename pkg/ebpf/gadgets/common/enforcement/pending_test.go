@@ -668,7 +668,7 @@ func TestHealRetriesUncheckedEntryWrite(t *testing.T) {
 	}
 	// The ring is now held: the walk alone would let the heal succeed.
 	f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return true, nil }
-	if err := f.b.HealNode(); err == nil || !strings.Contains(err.Error(), "map busy") || f.b.nodeFaultBase != 0 {
+	if err := f.b.HealNode(); !errors.Is(err, ErrUncheckedWriteOwed) || !strings.Contains(err.Error(), "map busy") || f.b.nodeFaultBase != 0 {
 		t.Fatalf("a heal with the unchecked write still pending must fail: %v (base %d)", err, f.b.nodeFaultBase)
 	}
 	if entry().Flags&bindingRingChecked == 0 {
@@ -821,5 +821,66 @@ func TestUnrecordedUndoKeepsRealSlotCheck(t *testing.T) {
 	}
 	if v := f.members.data[id].(bindingValue); v != (bindingValue{Slot: 1, Flags: bindingStrict | bindingRingChecked}) || !f.b.ringChecked[id] || f.b.RingUnconfirmed(1) != 0 {
 		t.Fatalf("entry %+v, checked %v, unconfirmed %d", v, f.b.ringChecked[id], f.b.RingUnconfirmed(1))
+	}
+}
+
+// A same-value hand-over never skips an owed unchecked write (uncheckPending):
+// a SkipArming next binding is skipped by heals, so the hand-over writes the
+// unchecked entry, and fails while that write fails.
+func TestRebindWritesOwedUncheckedEntry(t *testing.T) {
+	f := newPublishFixture(t)
+	f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+	f.b.witness = fakeWitness{0: 2}
+	f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+	id := parentIdentity.CgroupID
+	entry := func() bindingValue { return f.members.data[id].(bindingValue) }
+	if err := f.b.Bind(pendingMark(true)); err != nil {
+		t.Fatal(err)
+	}
+	unrecordedAt(f.b, map[uint64]bool{id: true})
+	f.members.putErr = errors.New("map busy")
+	if err := f.b.HealNode(); err == nil || !f.b.uncheckPending[id] || entry().Flags&bindingRingChecked == 0 {
+		t.Fatalf("fixture: the unchecked write is owed: %v, pending %v, entry %+v", err, f.b.uncheckPending[id], entry())
+	}
+	next := pendingMark(true)
+	next.Container, next.SkipArming = containerInParent, true
+	// Still failing: the hand-over fails and the old identity keeps the cgroup.
+	if err := f.b.Rebind(parentIdentity, next); err == nil {
+		t.Fatal("a hand-over whose owed write fails must fail")
+	}
+	if c := f.b.active[id]; c != pendingMark(true) || !f.b.uncheckPending[id] {
+		t.Fatalf("active %+v, pending %v", c, f.b.uncheckPending[id])
+	}
+	f.members.putErr = nil
+	if err := f.b.Rebind(parentIdentity, next); err != nil {
+		t.Fatal(err)
+	}
+	if c := f.b.active[id]; c != next || f.b.uncheckPending[id] || entry().Flags&bindingRingChecked != 0 || entry().Flags&bindingStrict == 0 {
+		t.Fatalf("active %+v, pending %v, entry %+v", c, f.b.uncheckPending[id], entry())
+	}
+	if f.b.RingUnconfirmed(PendingSlot) != 1 {
+		t.Fatalf("still unconfirmed: %d", f.b.RingUnconfirmed(PendingSlot))
+	}
+}
+
+// A heal skips a binding that does not arm, but still writes its owed
+// unchecked entry (defensive: no bind path leaves one now).
+func TestHealWritesOwedEntryOfUnarmableBinding(t *testing.T) {
+	f := newPublishFixture(t)
+	f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+	f.b.witness = fakeWitness{0: 2}
+	skip := pendingMark(true)
+	skip.SkipArming = true
+	if err := f.b.Bind(skip); err != nil {
+		t.Fatal(err)
+	}
+	id := parentIdentity.CgroupID
+	f.members.data[id] = bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers | bindingRingChecked}
+	f.b.uncheckPending[id] = true
+	if err := f.b.HealNode(); !errors.Is(err, ErrNotHealable) {
+		t.Fatalf("HealNode: %v", err)
+	}
+	if v := f.members.data[id].(bindingValue); v.Flags&bindingRingChecked != 0 || f.b.uncheckPending[id] {
+		t.Fatalf("entry %+v, pending %v", v, f.b.uncheckPending[id])
 	}
 }

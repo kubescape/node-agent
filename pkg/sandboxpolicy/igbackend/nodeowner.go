@@ -438,9 +438,12 @@ func (b *nodeOwner[C]) Replace(ctx context.Context, binding sandboxpolicy.Bindin
 		if b.section.inPlace {
 			err := b.instance.Heal(slot)
 			switch {
-			case errors.Is(err, enforcement.ErrNotHealable):
+			case errors.Is(err, enforcement.ErrNotHealable) && !errors.Is(err, enforcement.ErrUncheckedWriteOwed):
 				// Tasks a heal cannot arm (a pod binding never arms):
 				// a new instance heals, as without in-place publishing.
+				// Not while an unchecked entry is owed: the new instance
+				// would adopt its stale check (the error is returned, and
+				// the next heal retries the write).
 				reload = true
 			case err != nil:
 				return result, errors.Join(health, err)

@@ -1113,6 +1113,32 @@ func TestPrivilegeHealFallsBackToReload(t *testing.T) {
 	}
 }
 
+// No reload while a heal owes an unchecked entry write: the new instance
+// would adopt the stale check. The error is returned and the next heal
+// retries; once the write is no longer owed, ErrNotHealable reloads.
+func TestPrivilegeHealOwedWriteDoesNotReload(t *testing.T) {
+	e := &fakePrivilegeEngine{}
+	b, _ := NewPrivilege(e, nil, "n")
+	ctx := context.Background()
+	plan := privPlan("r1", privPolicy("p1", api.ActionAllow, denyMount))
+	if _, err := b.Replace(ctx, privBinding(1), plan); err != nil {
+		t.Fatal(err)
+	}
+	i := e.instances[0]
+	i.faults = map[uint32]uint64{i.bound[1]: 1}
+	i.healErr = errors.Join(fmt.Errorf("%w: map busy", enforcement.ErrUncheckedWriteOwed),
+		fmt.Errorf("%w: Strict bindings that do not arm", enforcement.ErrNotHealable))
+	r, err := b.Replace(ctx, privBinding(1), plan)
+	if !errors.Is(err, enforcement.ErrUncheckedWriteOwed) || r.Committed || len(e.instances) != 1 || i.stops != 0 {
+		t.Fatalf("an owed write must not reload: %+v %v instances=%d", r, err, len(e.instances))
+	}
+	i.healErr = fmt.Errorf("%w: Strict bindings that do not arm", enforcement.ErrNotHealable)
+	b.lastHeal = time.Time{} // past healRetry
+	if r, err := b.Replace(ctx, privBinding(1), plan); err != nil || !r.Committed || len(e.instances) != 2 || i.stops != 1 {
+		t.Fatalf("reload once nothing is owed: %+v %v instances=%d", r, err, len(e.instances))
+	}
+}
+
 // A bind into a slot with faults does not heal it: the result stays
 // unconfirmed.
 func TestPrivilegeBindOnFaultedSlotStaysUnconfirmed(t *testing.T) {
