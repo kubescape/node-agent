@@ -110,6 +110,9 @@ type gatePod struct {
 	// refused, and after 77's sandbox is removed (Copilot #1165
 	// 4796605626). ownersLocked names them; an accepted unmark clears them.
 	marked []uint64
+	// markedPaths are the cgroup paths of marked, for the pod index
+	// (retainedBindings).
+	markedPaths map[uint64]string
 	// fresh: no classification was recorded yet (a new entry, or one that
 	// a recreated sandbox restarted); the next one is taken whatever its
 	// sequence.
@@ -397,6 +400,11 @@ func (g *podGate) JoinAndMark(ctx context.Context, sb gateSandbox, c sandboxpoli
 	}
 	g.notePathLocked(sb.CgroupID, sb.CgroupPath)
 	p.marked = appendOwner(p.marked, sb.CgroupID)
+	if p.markedPaths == nil {
+		p.markedPaths = map[uint64]string{}
+	}
+	p.markedPaths[sb.CgroupID] = sb.CgroupPath
+	maps.DeleteFunc(p.markedPaths, func(id uint64, _ string) bool { return !slices.Contains(p.marked, id) })
 	if p.fresh || c.Seq.Compare(p.seq) == sandboxpolicy.SeqNewer || c.Seq.Compare(p.seq) == sandboxpolicy.SeqEqual {
 		p.sandbox, p.plan, p.seq, p.unmarked, p.fresh = sb, plan, c.Seq, false, false
 	}
@@ -637,7 +645,7 @@ func (g *podGate) enqueueUnmarkLocked(uid types.UID, cgroups []uint64, seq sandb
 			if err == nil {
 				delete(g.sent, uid) // its binding is gone: nothing left to unmark
 				if p != nil && !p.released {
-					p.marked = nil
+					p.marked, p.markedPaths = nil, nil
 				}
 			}
 			switch {
@@ -727,11 +735,19 @@ func (g *podGate) retainedBindings() map[uint64]sandboxpolicy.Binding {
 		}
 	}
 	for uid, p := range g.pods {
-		if p.released || len(p.plan.Policies) == 0 || p.sandbox.CgroupID == 0 {
+		if p.released {
 			continue
 		}
 		sb := p.sandbox
-		out[sb.CgroupID] = sandboxpolicy.Binding{CgroupID: sb.CgroupID, CgroupPath: sb.CgroupPath, PodUID: uid, Namespace: sb.Namespace, PodName: sb.Name}
+		// Every cgroup a mark of the entry was written to may hold it (a
+		// newer join's mark may have been refused: Copilot #1165
+		// 4797461211), and its own sandbox's when it has a plan.
+		for _, id := range p.marked {
+			out[id] = sandboxpolicy.Binding{CgroupID: id, CgroupPath: p.markedPaths[id], PodUID: uid, Namespace: sb.Namespace, PodName: sb.Name}
+		}
+		if len(p.plan.Policies) > 0 && sb.CgroupID != 0 {
+			out[sb.CgroupID] = sandboxpolicy.Binding{CgroupID: sb.CgroupID, CgroupPath: sb.CgroupPath, PodUID: uid, Namespace: sb.Namespace, PodName: sb.Name}
+		}
 	}
 	return out
 }
@@ -740,20 +756,32 @@ func (g *podGate) retainedBindings() map[uint64]sandboxpolicy.Binding {
 // those a refresh sent with a plan and no accepted unmark has removed since
 // (sent), and the live entries with a plan of their own (a mark no refresh
 // sent yet: Copilot #1165 4792384890).
-func (g *podGate) deselectCandidates() map[types.UID]bool {
+//
+// Each maps to the NRI identity of its live entry (the sandbox's namespace
+// and name from the NRI payload), or to the zero identity for a pod only a
+// refresh sent: only an NRI identity may be correlated with a mirror pod.
+func (g *podGate) deselectCandidates() map[types.UID]nriIdentity {
 	g.podMu.Lock()
 	defer g.podMu.Unlock()
-	out := make(map[types.UID]bool, len(g.sent))
+	out := make(map[types.UID]nriIdentity, len(g.sent))
 	for uid := range g.sent {
-		out[uid] = true
+		out[uid] = nriIdentity{}
 	}
 	for uid, p := range g.pods {
-		if !p.released && len(p.plan.Policies) > 0 {
-			out[uid] = true
+		if !p.released {
+			if len(p.plan.Policies) > 0 {
+				out[uid] = nriIdentity{}
+			}
+			if _, ok := out[uid]; ok {
+				out[uid] = nriIdentity{Namespace: p.sandbox.Namespace, Name: p.sandbox.Name}
+			}
 		}
 	}
 	return out
 }
+
+// nriIdentity is a pod's namespace and name as the NRI payload gave them.
+type nriIdentity struct{ Namespace, Name string }
 
 // unmarkDeselected queues, without waiting, the UnmarkPod of a pod that an
 // authoritative classification at seq found Unselected while it is still
@@ -1032,6 +1060,9 @@ func (g *podGate) prune() {
 	g.podMu.Lock()
 	defer g.podMu.Unlock()
 	for uid, e := range g.pods {
+		// A marked cgroup proven gone holds nothing any more (rev-b LOW-1).
+		e.marked = slices.DeleteFunc(e.marked, func(id uint64) bool { return cgroups[id] })
+		maps.DeleteFunc(e.markedPaths, func(id uint64, _ string) bool { return cgroups[id] })
 		ids := e.cgroups()
 		// A joined sandbox whose cgroup is not resolved may be live: it
 		// keeps the entry (Copilot #1165 4790513599).
@@ -1068,7 +1099,10 @@ func (g *podGate) prune() {
 // is retired by retireReleasedLocked.
 func (e *gatePod) cgroups() []uint64 {
 	var out []uint64
-	for _, id := range append([]uint64{e.sandbox.CgroupID}, slices.Collect(maps.Values(e.sandboxes))...) {
+	// marked too: a cgroup only a mark holds keeps the entry, and its
+	// owner, until it is proven gone (Copilot #1165 4796605626).
+	ids := append([]uint64{e.sandbox.CgroupID}, slices.Collect(maps.Values(e.sandboxes))...)
+	for _, id := range append(ids, e.marked...) {
 		if id != 0 && !slices.Contains(out, id) {
 			out = append(out, id)
 		}

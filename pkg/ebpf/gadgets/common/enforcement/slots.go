@@ -295,6 +295,15 @@ func (b *Bindings) Free(slot uint32) error {
 			return fmt.Errorf("slot %d still has adopted bindings", slot)
 		}
 	}
+	for _, w := range b.moves {
+		if w.Slot == slot {
+			// The owner records that cgroup on this slot: as a bound slot,
+			// it is not freed (a reuse for another policy would receive
+			// the heal's move). The record goes with a bind or unbind of
+			// the cgroup, so the slot is never stranded.
+			return fmt.Errorf("slot %d is still the target of a refused move", slot)
+		}
+	}
 	if err := b.slotState.Put(slot, SlotState{}); err != nil {
 		return fmt.Errorf("clearing slot %d: %w", slot, err)
 	}
@@ -397,6 +406,12 @@ func (b *Bindings) Heal(slot uint32) error {
 		}
 		if !armable(c) {
 			skipped = true
+			if b.ringUnconfirmed[c.Container.CgroupID] && b.classOf(c) && b.walksCreds() && !b.uncheckPending[c.Container.CgroupID] {
+				// Not armed, but checked (checkOnly): confirmed once its
+				// ring is closed. A failure keeps it unconfirmed; the heal
+				// still reports it as not healable.
+				_ = b.checkOnly(c)
+			}
 			if b.uncheckPending[c.Container.CgroupID] {
 				// Not armed, but its owed unchecked entry is written. A
 				// safeguard: no bind leaves a binding that does not arm
@@ -414,6 +429,7 @@ func (b *Bindings) Heal(slot uint32) error {
 			errs = append(errs, err)
 		}
 	}
+	errs = append(errs, b.retryMoves(func(w Binding) bool { return w.Slot == slot })...)
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -459,6 +475,9 @@ func (b *Bindings) HealNode() error {
 		if !armable(c) {
 			// Node faults concern Strict slots only.
 			skipped = skipped || b.classOf(c)
+			if b.ringUnconfirmed[c.Container.CgroupID] && b.classOf(c) && b.walksCreds() && !b.uncheckPending[c.Container.CgroupID] {
+				_ = b.checkOnly(c) // as in Heal
+			}
 			if b.uncheckPending[c.Container.CgroupID] {
 				// Not armed, but its owed unchecked entry is written. A
 				// safeguard: no bind leaves a binding that does not arm
@@ -474,6 +493,7 @@ func (b *Bindings) HealNode() error {
 			errs = append(errs, err)
 		}
 	}
+	errs = append(errs, b.retryMoves(func(Binding) bool { return true })...)
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -482,6 +502,24 @@ func (b *Bindings) HealNode() error {
 	}
 	b.nodeFaultBase = count
 	return nil
+}
+
+// retryMoves binds again the refused moves (moves) that match, after the
+// heal walked their pending bindings: a pending binding the walk confirmed
+// moves without a new ring check; one that still holds a ring is refused
+// again (ErrIoUringHeld, not a heal failure: the slot stays unconfirmed).
+// A success clears the move (bind). Called with mu held.
+func (b *Bindings) retryMoves(match func(Binding) bool) []error {
+	var errs []error
+	for _, w := range b.moves {
+		if !match(w) {
+			continue
+		}
+		if err := b.bind(w); err != nil && !errors.Is(err, ErrIoUringHeld) && !errors.Is(err, ErrContainerGone) {
+			errs = append(errs, err)
+		}
+	}
+	return errs
 }
 
 // healArm arms a binding again in a heal. A Strict binding that is
