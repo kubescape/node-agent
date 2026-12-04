@@ -78,6 +78,17 @@ type nriGate struct {
 	// at an older sequence is refused, so the order of the jobs does not
 	// matter. A release, or prune, drops the pod. Under mu.
 	mayStrict map[types.UID]map[string][]sandboxpolicy.Seq
+	// batchStrict are, per pod and section, the sequences of the Strict
+	// plans a refresh's BindPodsAt sent (only the maximal ones), noted
+	// before the write for every pod of the batch, tracked or not (rev-a
+	// round 7 LOW 1 and 2: a pod may join, or be released and join again,
+	// while the write runs). HeldMarkStrict counts them as mayStrict, and
+	// they clear by the same rule (clearStrictLocked); a release keeps them
+	// (the API path binds the pod again whatever its sandboxes), and a pod
+	// the gate does not track is forgotten once a batch no longer has it
+	// and gate.sent holds no binding of it.
+	// Under mu.
+	batchStrict map[types.UID]map[string][]sandboxpolicy.Seq
 	// meta orders the drops of a pod's payload and mayStrict against its
 	// marks (Copilot #1176 4796599256; round 3d review LOW 1 and 2): a
 	// mark is in flight from before it notes or joins until it returns,
@@ -138,25 +149,35 @@ func (n *nriGate) noteStrictLocked(uid types.UID, section string, seq sandboxpol
 	if n.mayStrict == nil {
 		n.mayStrict = map[types.UID]map[string][]sandboxpolicy.Seq{}
 	}
-	if n.mayStrict[uid] == nil {
-		n.mayStrict[uid] = map[string][]sandboxpolicy.Seq{}
+	noteSeq(n.mayStrict, uid, section, seq)
+}
+
+// noteSeq adds seq to m[uid][section], keeping only the maximal
+// sequences: a write newer than seq is newer than any it is newer than.
+func noteSeq(m map[types.UID]map[string][]sandboxpolicy.Seq, uid types.UID, section string, seq sandboxpolicy.Seq) {
+	if m[uid] == nil {
+		m[uid] = map[string][]sandboxpolicy.Seq{}
 	}
 	kept := []sandboxpolicy.Seq{seq}
-	for _, old := range n.mayStrict[uid][section] {
-		// Only the maximal sequences matter: a write newer than seq is
-		// newer than any it is newer than.
+	for _, old := range m[uid][section] {
 		if o := seq.Compare(old); o != sandboxpolicy.SeqNewer && o != sandboxpolicy.SeqEqual {
 			kept = append(kept, old)
 		}
 	}
-	n.mayStrict[uid][section] = kept
+	m[uid][section] = kept
 }
 
 // clearStrictLocked drops the Strict sequences of uid's sections (nil: all
 // of them) that seq, the sequence of an accepted write that replaced them,
-// is strictly newer than. Runs under mu.
+// is strictly newer than: the gate's notes and the refresh's (batchStrict).
+// Runs under mu.
 func (n *nriGate) clearStrictLocked(uid types.UID, sections []string, seq sandboxpolicy.Seq) {
-	m := n.mayStrict[uid]
+	clearSeqs(n.mayStrict, uid, sections, seq)
+	clearSeqs(n.batchStrict, uid, sections, seq)
+}
+
+func clearSeqs(all map[types.UID]map[string][]sandboxpolicy.Seq, uid types.UID, sections []string, seq sandboxpolicy.Seq) {
+	m := all[uid]
 	if m == nil {
 		return
 	}
@@ -172,8 +193,66 @@ func (n *nriGate) clearStrictLocked(uid types.UID, sections []string, seq sandbo
 		}
 	}
 	if len(m) == 0 {
-		delete(n.mayStrict, uid)
+		delete(all, uid)
 	}
+}
+
+// noteRefreshStrict records, before a refresh's BindPodsAt writes them,
+// the Strict sections of the plans it sends, for every pod of the batch,
+// tracked by the gate or not (Copilot #1176 4799235745; rev-a round 7 LOW
+// 1 and 2): such a bind can raise a pod's binding to Strict without going
+// through the gate entry's plan, and the pod may join, or be released and
+// join again, while the write runs. A section is Strict when a policy of
+// the plan that has it enforces, or the plan's GateStrict names it. The
+// notes (batchStrict) clear only by an accepted write at a strictly newer
+// sequence; a pod the gate does not track is forgotten once the batch no
+// longer has it and no binding the refresh sent is left for it
+// (gate.sent): then the backend holds nothing of it, and it has no gate
+// entry for HeldMarkStrict to answer for.
+func (n *nriGate) noteRefreshStrict(pods []sandboxpolicy.PodBinding, seq sandboxpolicy.Seq) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.batchStrict == nil {
+		n.batchStrict = map[types.UID]map[string][]sandboxpolicy.Seq{}
+	}
+	inBatch := make(map[types.UID]bool, len(pods))
+	for _, p := range pods {
+		inBatch[p.PodUID] = true
+		for _, section := range strictSections(p.Plan) {
+			noteSeq(n.batchStrict, p.PodUID, section, seq)
+		}
+	}
+	n.gate.podMu.Lock()
+	for uid := range n.batchStrict {
+		// Kept while the backend may still hold a binding the refresh sent
+		// (gate.sent: cleared by an accepted unmark, a release or the gone
+		// proof), so an informer miss does not forget it (rev-a round 7b
+		// residual LOW).
+		if e := n.gate.pods[uid]; !inBatch[uid] && (e == nil || e.released) && len(n.gate.sent[uid]) == 0 {
+			delete(n.batchStrict, uid)
+		}
+	}
+	n.gate.podMu.Unlock()
+}
+
+// strictSections are the pod-bindable sections of plan that are Strict:
+// one a policy of the plan that has it enforces, or that GateStrict names.
+func strictSections(plan sandboxpolicy.Plan) []string {
+	var out []string
+	for _, section := range []string{sandboxpolicy.SectionPrivilege, sandboxpolicy.SectionNetwork, sandboxpolicy.SectionFile} {
+		has, enforced := false, false
+		for _, p := range plan.Policies {
+			in := section == sandboxpolicy.SectionPrivilege && p.Privilege != nil ||
+				section == sandboxpolicy.SectionNetwork && p.Network != nil ||
+				section == sandboxpolicy.SectionFile && p.File != nil
+			has = has || in
+			enforced = enforced || in && p.Mode == sandboxapi.ModeEnforce
+		}
+		if has && (enforced || plan.GateStrict[section]) {
+			out = append(out, section)
+		}
+	}
+	return out
 }
 
 // mark is the pod gate's JoinAndMark with mayStrict kept: the Strict
@@ -467,7 +546,7 @@ func (n *nriGate) HeldMarkStrict(uid types.UID) (strict, known bool) {
 	if p == nil || p.released || len(p.plan.Policies) == 0 {
 		return false, false
 	}
-	return planStrict(p.plan) || len(n.mayStrict[uid]) > 0, true
+	return planStrict(p.plan) || len(n.mayStrict[uid]) > 0 || len(n.batchStrict[uid]) > 0, true
 }
 
 // planStrict reports whether a held plan is Strict for some section: a

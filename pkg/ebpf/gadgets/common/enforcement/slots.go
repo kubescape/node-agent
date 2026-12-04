@@ -269,6 +269,14 @@ func (b *Bindings) rewriteClass(slot uint32, strict bool) error {
 			continue
 		}
 		b.adopted[cgroup] = v
+		// Written without bindingRingChecked: a Strict entry is
+		// unconfirmed until a walk checks it (adopt's rule); an Audit one
+		// claims no protection.
+		if strict && b.walksCreds() {
+			b.ringUnconfirmed[cgroup] = true
+		} else {
+			delete(b.ringUnconfirmed, cgroup)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -433,9 +441,12 @@ func (b *Bindings) Heal(slot uint32) error {
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
-	if skipped {
+	if skipped && (count != r.faultBase || r.faultUnknown) {
 		// A binding that never arms covers tasks this heal did not mark:
-		// the faults stay counted.
+		// the faults stay counted. Without a fault to heal (the slot is
+		// unhealthy only because a binding is unconfirmed) a binding that
+		// does not arm needs no reload: its check-only walk above checks
+		// it, and it stays unconfirmed until that passes.
 		return fmt.Errorf("%w: slot %d has bindings that do not arm", ErrNotHealable, slot)
 	}
 	r.faultBase, r.faultUnknown = count, false
@@ -497,7 +508,8 @@ func (b *Bindings) HealNode() error {
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
-	if skipped {
+	if skipped && count != b.nodeFaultBase {
+		// As in Heal: only node faults need the tasks re-armed.
 		return fmt.Errorf("%w: Strict bindings that do not arm", ErrNotHealable)
 	}
 	b.nodeFaultBase = count
@@ -673,6 +685,19 @@ func (b *Bindings) adopt() error {
 			continue
 		}
 		adopted[cgroup] = v
+	}
+	if b.walksCreds() {
+		// A Strict entry that has not passed the io_uring check (no
+		// bindingRingChecked: an interrupted Audit to Strict rewrite, a
+		// failed check write), or a Strict pending one (its check is never
+		// trusted, see bind), is unconfirmed until a walk checks it: the
+		// take-over (bind), or recordAdopted after a purge. Not a start
+		// failure.
+		for cgroup, v := range adopted {
+			if v.Flags&bindingStrict != 0 && (v.Flags&bindingRingChecked == 0 || v.Slot == PendingSlot) {
+				b.ringUnconfirmed[cgroup] = true
+			}
+		}
 	}
 	b.adopted = adopted
 	return errors.Join(errs...)

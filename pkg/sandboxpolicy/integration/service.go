@@ -1607,6 +1607,11 @@ func (s *Service) bindGatePodPlans(ctx context.Context, gate *podGate, pods []sa
 	}
 	s.podCgroups = podCgroups
 	s.mu.Unlock()
+	if n := s.nriGate; n != nil {
+		// Before the write: the held answer counts a Strict plan from
+		// the moment it may be in force (Copilot #1176 4799235745).
+		n.noteRefreshStrict(pods, seq)
+	}
 	err := gate.backend.BindPodsAt(ctx, pods, seq)
 	// Whatever err says: an ErrStaleSequence never means nothing changed.
 	gate.afterBind(pods, releases)

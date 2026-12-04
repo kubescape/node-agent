@@ -120,3 +120,39 @@ func TestCopilot3dStrictMarkInForceRefuses(t *testing.T) {
 		}
 	}
 }
+
+// TestCopilot7cMissedStrictBindingRefusesAfterJoin (rev-a round 7b
+// residual LOW), through the plugin and the real nriGate and pod gate: the
+// pod is bound Strict by a refresh before it joins, the next refresh
+// misses it (informer miss) while the backend keeps the binding, the pod
+// then joins with an Audit mark, its policy becomes http-only and its
+// unmark fails: the container is refused (D9(a)).
+func TestCopilot7cMissedStrictBindingRefusesAfterJoin(t *testing.T) {
+	s, inner, n, strictPlan, audit := c7Setup(t)
+	s.backend = &c3cUnmarkFailBackend{nriTestBackend: inner}
+	n.gate.backend = s.backend.(gateBackend)
+	sb, err := n.Sandbox(nriTestPod("sb1", 42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c7cStrictBoundThenMissed(t, s, n, strictPlan, audit, sb)
+	if _, err := n.JoinAndMark(t.Context(), sb, audit, soon()); err != nil {
+		t.Fatal(err)
+	}
+	useHTTPOnlyPolicy(t, s, inner.fakeGateBackend)
+	s.inputEpoch.Add(100)
+	p, err := startgate.NewPlugin(n, startgate.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Configure(t.Context(), "", "containerd", "v2.3.7"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = p.CreateContainer(t.Context(), nriTestPod("sb1", 42), &nriapi.Container{Id: "c-app", Name: "app", PodSandboxId: "sb1", Linux: &nriapi.LinuxContainer{CgroupsPath: "kubepods-besteffort-podpod_uid.slice:cri-containerd:c-app"}})
+	if inner.count("UnmarkPod") != 1 {
+		t.Fatalf("the unmark was not tried: %v", inner.calls)
+	}
+	if err == nil || !strings.Contains(err.Error(), "holds a Strict mark") {
+		t.Fatalf("a pod whose refresh Strict binding is retained was admitted: %v", err)
+	}
+}
