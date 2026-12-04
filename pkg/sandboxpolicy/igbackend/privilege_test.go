@@ -29,7 +29,10 @@ type fakePrivilegeInstance struct {
 	publishErr error
 	freeErr    error
 	healErr    error
-	heals      int
+	// unconfirmed: the cgroups CgroupRingUnconfirmed reports (bound ones
+	// otherwise read as confirmed, unbound ones as unconfirmed).
+	unconfirmed map[uint64]bool
+	heals       int
 	// capacity > 0 limits the slots the instance has.
 	capacity int
 	// adopted counts the kernel bindings of a restored state per slot;
@@ -144,6 +147,12 @@ func (i *fakePrivilegeInstance) AdoptedBindings() map[uint32]int {
 	return out
 }
 func (i *fakePrivilegeInstance) ResetFaults() error { i.resets++; return nil }
+func (i *fakePrivilegeInstance) CgroupRingUnconfirmed(cgroup uint64) bool {
+	if _, bound := i.bound[cgroup]; !bound {
+		return true
+	}
+	return i.unconfirmed[cgroup]
+}
 
 func (i *fakePrivilegeInstance) Ready() error { return i.readyErr }
 func (i *fakePrivilegeInstance) SlotHealth(slot uint32) error {
@@ -1423,5 +1432,13 @@ func TestPrivilegeInPlaceStartRetriesCarriedPod(t *testing.T) {
 				t.Fatalf("a bound pod is not faulted: %d", len(faulted))
 			}
 		})
+	}
+}
+
+// An instance without a binding controller reports every cgroup as not
+// attested: unknown never reads as confirmed.
+func TestNativeCgroupRingUnconfirmedUnknown(t *testing.T) {
+	if !(&nativeNodeInstance{}).CgroupRingUnconfirmed(42) {
+		t.Fatal("no controller: not attested")
 	}
 }

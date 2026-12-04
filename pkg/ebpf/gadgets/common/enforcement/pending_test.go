@@ -1287,3 +1287,75 @@ func TestRefusedRebindRestoresMoveRecord(t *testing.T) {
 		t.Fatalf("entry %+v, active %+v, moves %+v", v, f.b.active[c9.CgroupID], f.b.moves)
 	}
 }
+
+// CgroupRingUnconfirmed is false only for a binding that claims no
+// protection (Audit) or whose Strict check passed; an unknown cgroup, an
+// adopted Strict pending entry, an unconfirmed binding, an owed unchecked
+// write and a refused move all read as not attested.
+func TestCgroupRingUnconfirmed(t *testing.T) {
+	t.Run("active", func(t *testing.T) {
+		f := newPublishFixture(t)
+		if err := f.b.Publish(f.publication(1, 10, false)); err != nil {
+			t.Fatal(err)
+		}
+		f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+		f.b.witness = fakeWitness{0: 2}
+		f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+		id := parentIdentity.CgroupID
+		if !f.b.CgroupRingUnconfirmed(id) {
+			t.Fatal("an unknown cgroup is not attested")
+		}
+		if err := f.b.Bind(pendingMark(true)); err != nil {
+			t.Fatal(err)
+		}
+		if f.b.CgroupRingUnconfirmed(id) {
+			t.Fatal("a checked Strict pending binding is attested")
+		}
+		unrecordedAt(f.b, map[uint64]bool{id: true})
+		_ = f.b.HealNode()
+		if !f.b.CgroupRingUnconfirmed(id) {
+			t.Fatal("unrecorded credentials: not attested")
+		}
+		f.b.ringUnconfirmed = map[uint64]bool{} // isolate the owed write
+		f.b.uncheckPending[id] = true
+		if !f.b.CgroupRingUnconfirmed(id) {
+			t.Fatal("an owed unchecked write: not attested")
+		}
+		delete(f.b.uncheckPending, id)
+		audit := ContainerIdentity{Runtime: "containerd", ID: "a1", CgroupID: 50, CgroupPath: "/workloads.slice/audit"}
+		if err := f.b.Bind(Binding{Container: audit, Slot: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if f.b.CgroupRingUnconfirmed(audit.CgroupID) {
+			t.Fatal("an Audit binding claims no protection")
+		}
+	})
+	t.Run("adopted", func(t *testing.T) {
+		f := newPublishFixtureWith(t, func(f *publishFixture) {
+			f.members.data[uint64(60)] = bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingRingChecked}
+			f.members.data[uint64(61)] = bindingValue{Slot: 1, Flags: bindingStrict | bindingRingChecked}
+			f.members.data[uint64(62)] = bindingValue{Slot: PendingSlot}
+		})
+		if !f.b.CgroupRingUnconfirmed(60) {
+			t.Fatal("an adopted Strict pending check is never trusted")
+		}
+		if f.b.CgroupRingUnconfirmed(61) {
+			t.Fatal("an adopted checked real-slot entry is trusted")
+		}
+		if f.b.CgroupRingUnconfirmed(62) {
+			t.Fatal("an adopted Audit pending entry claims no protection")
+		}
+		f.b.ringUnconfirmed[61] = true
+		if !f.b.CgroupRingUnconfirmed(61) {
+			t.Fatal("an unconfirmed adopted Strict entry is not attested")
+		}
+	})
+	t.Run("refused move", func(t *testing.T) {
+		ring := true
+		f, c9 := refusedMoveFixture(t, &ring)
+		delete(f.b.ringUnconfirmed, c9.CgroupID) // the move alone
+		if !f.b.CgroupRingUnconfirmed(c9.CgroupID) {
+			t.Fatal("a refused move: not attested")
+		}
+	})
+}
