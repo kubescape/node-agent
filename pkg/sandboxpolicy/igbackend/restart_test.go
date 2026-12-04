@@ -648,7 +648,10 @@ func TestRestartStatusReportsPinFailure(t *testing.T) {
 }
 
 func TestRestartFailedRestoreStartsFresh(t *testing.T) {
-	b, e, pins, resets := newPinned(t, map[string]error{"/bpf/privilege/old": nil}, errors.New("incompatible"), nil)
+	// The old set's bindings are readable (and hold no pod mark): an
+	// unreadable set is kept, gate on or off (Copilot #1162 round 16).
+	b, e, pins, resets := newPinnedBindings(t, map[string]error{"/bpf/privilege/old": nil},
+		map[string]map[uint64]enforcement.PinnedBinding{"/bpf/privilege/old": {}}, errors.New("incompatible"), nil)
 	ctx := context.Background()
 	if _, err := b.Replace(ctx, privBinding(1), privPlan("r1", privPolicy("p1", api.ActionDeny, denyMount))); err != nil {
 		t.Fatal(err)

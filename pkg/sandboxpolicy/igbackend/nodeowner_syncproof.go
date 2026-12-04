@@ -1,0 +1,40 @@
+package igbackend
+
+import "github.com/kubescape/node-agent/pkg/sandboxpolicy"
+
+// SetNRISyncSeq records the classification sequence at which the NRI
+// plugin's Synchronize on connection epoch completed (sandboxpolicy
+// NRISyncSequencer): a lower bound, captured before Synchronize classified
+// the sandboxes. It applies only to the completion SetNRISynced recorded for
+// that same epoch; a later completion or a disconnect clears it. Within the
+// completion it never goes down: a second call keeps the join of both
+// (joinSeq), so an older or incomparable sequence never widens the proof
+// (rev-b on owner batch 12).
+func (b *nodeOwner[C]) SetNRISyncSeq(epoch uint64, seq sandboxpolicy.Seq) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.nriProven == nil || epoch != b.nriEpoch {
+		return // not this completion: no proof
+	}
+	s := seq
+	if b.nriSyncSeq != nil {
+		s = joinSeq(*b.nriSyncSeq, seq)
+	}
+	b.nriSyncSeq = &s
+}
+
+// auditRetires reports whether a write at seq is this run's classification
+// of its pod after Synchronize, which the owner accepts as the proof that
+// retires the pod cgroup's inherited Strict pending mark (owner batch 12:
+// "Yes, after Synchronize"): the gate is on, Synchronize completed
+// (nriProven) with its sequence known (nriSyncSeq), and seq is at or after
+// that sequence. A write without a sequence (main's BindPods), with the gate
+// off, before Synchronize, or older than or incomparable with its sequence
+// is no proof. Runs under mu.
+func (b *nodeOwner[C]) auditRetires(seq *sandboxpolicy.Seq) bool {
+	if !b.gate || b.nriProven == nil || b.nriSyncSeq == nil || seq == nil {
+		return false
+	}
+	o := seq.Compare(*b.nriSyncSeq)
+	return o == sandboxpolicy.SeqNewer || o == sandboxpolicy.SeqEqual
+}

@@ -17,7 +17,7 @@ import (
 //   - needRestart: "<namespace>/<pod>" of the covered pods that cannot be bound
 //     until they restart.
 //   - preAttachBypass: the bound pods that may still hold direct connections
-//     to AI addresses, because the socket kill could not run for them.
+//     the redirect would now take, because the socket kill could not run for them.
 //   - gate: not_bound with no bound pod. Otherwise failing_open while the
 //     window is open (until its direct connections are closed) and a bound pod
 //     has posture allow; failing_closed while the gateway cannot serve and the

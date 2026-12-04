@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -35,15 +34,4 @@ func ReadRotation(ctx context.Context, client kubernetes.Interface, namespace st
 		return Rotation{}, nil
 	}
 	return ParseRotation([]byte(data))
-}
-
-// NodeAddresses returns the node's own IP addresses from its status.
-func NodeAddresses(node *corev1.Node) []string {
-	var out []string
-	for _, a := range node.Status.Addresses {
-		if a.Type == corev1.NodeInternalIP || a.Type == corev1.NodeExternalIP {
-			out = append(out, a.Address)
-		}
-	}
-	return out
 }

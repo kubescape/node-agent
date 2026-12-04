@@ -339,9 +339,10 @@ func TestCredRecordFailureErrno(t *testing.T) {
 	}
 }
 
-// TestPendingCredRecordFailureBind: the program counts nothing for a failed
-// walk record of a PendingSlot binding (no slot counter), so a Strict pending
-// Bind whose walk cannot record a task's credentials fails; an Audit one binds.
+// TestPendingCredRecordFailureBind: a PendingSlot binding has no slot
+// counter, so a Strict pending Bind whose walk cannot record a task's
+// credentials fails; an Audit one binds (Audit never blocks). Both walks'
+// failed records count in the node-wide section error counter.
 func TestPendingCredRecordFailureBind(t *testing.T) {
 	f := newKernelFixture(t)
 	compiled, err := filepolicy.CompileSlots([][]filepolicy.Document{{labDocument("pending-cred", "enforce")}}, 1)
@@ -349,13 +350,23 @@ func TestPendingCredRecordFailureBind(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.startExtra(t, compiled, map[string]string{"cred-record-fail": "1"})
+	before := f.sectionErrors(t)
 	err = f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: enforcement.PendingSlot, Strict: true})
 	if err == nil || !strings.Contains(err.Error(), "Strict pending binding") {
 		f.bindings.Unbind(f.container)
 		t.Fatalf("a Strict pending bind with unrecorded credentials must fail: %v", err)
 	}
+	// PendingSlot has no slot counter: the walk's failed records count in
+	// the node-wide section error counter (cred_walk), Strict and Audit.
+	strictErrors := f.sectionErrors(t)
+	if strictErrors <= before {
+		t.Fatalf("the Strict pending walk's failures count a section error: %d -> %d", before, strictErrors)
+	}
 	if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: enforcement.PendingSlot}); err != nil {
 		t.Fatalf("an Audit pending bind never fails on a record: %v", err)
+	}
+	if after := f.sectionErrors(t); after <= strictErrors {
+		t.Fatalf("the Audit pending walk's lost coverage counts a section error: %d -> %d", strictErrors, after)
 	}
 	if err := f.bindings.Unbind(f.container); err != nil {
 		t.Fatal(err)

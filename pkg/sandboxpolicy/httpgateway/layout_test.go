@@ -19,9 +19,9 @@ func TestLayoutMatchesObject(t *testing.T) {
 	}
 	for name, want := range map[string][2]uint32{
 		MapBindings: {BindingKeySize, BindingValueSize},
-		MapAIDsts:   {AIDstKeySize, AIDstValueSize},
 		MapConns:    {ConnKeySize, ConnValueSize},
-		MapExempt:   {ExemptKeySize, ExemptValueSize},
+		MapSkip:     {SkipKeySize, SkipValueSize},
+		MapBypass:   {BypassKeySize, BypassValueSize},
 	} {
 		m := spec.Maps[name]
 		if m == nil {
@@ -32,11 +32,21 @@ func TestLayoutMatchesObject(t *testing.T) {
 			t.Errorf("map %s: key %d value %d bytes, layout.go says %d and %d", name, m.KeySize, m.ValueSize, want[0], want[1])
 		}
 	}
+	// The object's bypass map is the one the writer pins.
+	b, want := spec.Maps[MapBypass], BypassMapSpec()
+	if b.Type != want.Type || b.KeySize != want.KeySize || b.ValueSize != want.ValueSize || b.MaxEntries != want.MaxEntries || b.Flags != want.Flags {
+		t.Errorf("bypass map in the object %v, the writer's %v", b, want)
+	}
+	for _, name := range staleMaps {
+		if _, ok := spec.Maps[name]; ok {
+			t.Errorf("the object still declares %s", name)
+		}
+	}
 	kill, err := loadSockkill()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{MapAIDsts, MapExempt} {
+	for _, name := range []string{MapBindings, MapBypass, MapSkip, "cfg"} {
 		a, b := spec.Maps[name], kill.Maps[name]
 		if b == nil || a.Type != b.Type || a.KeySize != b.KeySize || a.ValueSize != b.ValueSize || a.MaxEntries != b.MaxEntries || a.Flags != b.Flags {
 			t.Errorf("map %s differs between the redirect and the kill objects: %v and %v", name, a, b)
@@ -66,11 +76,6 @@ func TestLayoutKnownBytes(t *testing.T) {
 		}
 	}
 
-	ai := encodeAIDstKey(7, netip.MustParseAddr("203.0.113.9"))
-	if want := cat(u32(7), mapped(203, 0, 113, 9)); !bytes.Equal(ai[:], want) {
-		t.Errorf("ai_dsts key % x, want % x", ai, want)
-	}
-
 	key := encodeConnKey(ConnKey{Addr: netip.MustParseAddr("10.1.2.3"), Port: 40000})
 	if want := cat(mapped(10, 1, 2, 3), u16(40000)); !bytes.Equal(key[:], want) {
 		t.Errorf("conns key % x, want % x", key, want)
@@ -92,12 +97,12 @@ func TestLayoutKnownBytes(t *testing.T) {
 		t.Error("decode a 34-byte conns value: no error")
 	}
 
-	v4 := encodeExemptKey(netip.MustParsePrefix("10.96.1.1/12"))
+	v4 := encodePrefixKey(netip.MustParsePrefix("10.96.1.1/12"))
 	if want := cat(u32(96+12), mapped(10, 96, 0, 0)); !bytes.Equal(v4[:], want) {
-		t.Errorf("exempt key of an IPv4 prefix % x, want % x", v4, want)
+		t.Errorf("prefix key of an IPv4 prefix % x, want % x", v4, want)
 	}
-	v6 := encodeExemptKey(netip.MustParsePrefix("fd00::/8"))
+	v6 := encodePrefixKey(netip.MustParsePrefix("fd00::/8"))
 	if want := cat(u32(8), []byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}); !bytes.Equal(v6[:], want) {
-		t.Errorf("exempt key of an IPv6 prefix % x, want % x", v6, want)
+		t.Errorf("prefix key of an IPv6 prefix % x, want % x", v6, want)
 	}
 }

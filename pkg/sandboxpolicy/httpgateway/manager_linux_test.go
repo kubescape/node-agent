@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,7 +30,7 @@ type managerEnv struct {
 	pods     []Pod
 	podsErr  error
 	up       bool
-	staticAI []netip.Addr
+	skips    map[uint64]bool
 	probes   atomic.Int64
 	statuses atomic.Int64
 	socket   string
@@ -55,7 +57,7 @@ func (e *managerEnv) set(f func()) {
 }
 
 func newManagerEnv(t *testing.T) *managerEnv {
-	e := &managerEnv{env: newEnv(t), up: true, staticAI: []netip.Addr{aiHost}}
+	e := &managerEnv{env: newEnv(t), up: true, skips: map[uint64]bool{}}
 	// The manager owns the redirect; the env keeps none of its own.
 	e.mu.Lock()
 	e.env.mu.Lock()
@@ -76,21 +78,20 @@ func newManagerEnv(t *testing.T) *managerEnv {
 
 func (e *managerEnv) start() {
 	e.t.Helper()
-	e.mu.Lock()
-	static := e.staticAI
-	e.mu.Unlock()
 	gate := DefaultGateConfig()
 	gate.Interval, gate.HealthyFor = 20*time.Millisecond, 200*time.Millisecond
 	m, err := StartManager(context.Background(), ManagerOptions{
-		PinDir: e.pinDir, CgroupRoot: testCgroupRoot, Gateway: gatewayAddr, Prober: e, Gate: gate,
-		LookupSocket: e.socket, StaticAI: static, RefreshInterval: 50 * time.Millisecond,
+		PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup), Gateway: gatewayAddr, Prober: e, Gate: gate,
+		LookupSocket: e.socket, RefreshInterval: 50 * time.Millisecond,
 		Pods: func(context.Context) ([]Pod, error) {
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			return e.pods, e.podsErr
 		},
-		Exempt: func(context.Context) ([]netip.Prefix, error) {
-			return []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}, nil
+		Skips: func() map[uint64]bool {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			return maps.Clone(e.skips)
 		},
 		Rotation: func(context.Context) (Rotation, error) { return Rotation{CurrentRoot: "aa11"}, nil },
 		Report:   func(err error) { e.t.Logf("manager: %v", err) },
@@ -163,15 +164,19 @@ func TestManagerLifecycle(t *testing.T) {
 	bound := Pod{UID: "u1", Namespace: "ns", Name: "bound", Prepared: "aa11", PodCgroup: podID, Containers: map[string]uint64{"ctr": id}, NetNS: "/proc/self/ns/net",
 		ControllerKind: "Deployment", ControllerName: "app", Policies: []Policy{{Ref: PolicyRef{UID: "p", Generation: 4}}}}
 	unprepared := Pod{UID: "u2", Namespace: "ns", Name: "unprepared", PodCgroup: 1 << 40, Policies: []Policy{{Ref: PolicyRef{UID: "p", Generation: 4}}}}
-	e.pods = []Pod{bound, unprepared}
-	ai, other := netip.AddrPortFrom(aiHost, 443), netip.AddrPortFrom(otherHost, 443)
+	_, oldPodID := e.mkcgroup("old")
+	oldDir, oldID := e.mkcgroup("old/ctr")
+	oldRoot := Pod{UID: "u3", Namespace: "ns", Name: "old-root", Prepared: "bb22", PodCgroup: oldPodID, Containers: map[string]uint64{"ctr": oldID},
+		Policies: []Policy{{Ref: PolicyRef{UID: "p", Generation: 4}}}}
+	e.pods = []Pod{bound, unprepared, oldRoot}
+	ai, other := netip.AddrPortFrom(extHost, 443), netip.AddrPortFrom(otherHost, 443)
 
 	e.start()
 	e.eventually("the pod to be bound", func() bool { return e.status("p").BoundPods == 1 })
 	if e.probes.Load() == 0 {
 		t.Error("bound before any probe")
 	}
-	if st := e.status("p"); st.Gate != api.HTTPGateRedirecting || len(st.NeedRestart) != 1 || st.NeedRestart[0] != "ns/unprepared" || st.PreAttachBypass != 0 {
+	if st := e.status("p"); st.Gate != api.HTTPGateRedirecting || !slices.Equal(st.NeedRestart, []string{"ns/old-root", "ns/unprepared"}) || st.PreAttachBypass != 0 {
 		t.Errorf("status %+v", st)
 	}
 	if res := e.client(dir, id, "tcp4", ai, 3)(); res.Replies["gateway"] != 3 {
@@ -180,14 +185,32 @@ func TestManagerLifecycle(t *testing.T) {
 	if matched, _, wrong := e.counts(); matched != 3 || wrong != 0 {
 		t.Errorf("attribution: %d matched, %d wrong", matched, wrong)
 	}
+	e.expectReply("a pod without the node's root", e.reply(oldDir, oldID, "tcp4", ai), "direct")
+	// No destination is exempt: another address goes to the gateway too.
+	e.expectReply("another address", e.reply(dir, id, "tcp4", other), "gateway")
+	// Mesh proxy containers from the Skips hook go direct; once gone, they are redirected again.
+	e.set(func() { e.skips = map[uint64]bool{id: true} })
+	e.eventually("the reconcile to write the skip", func() bool {
+		skips, err := e.m.redirect.Skips()
+		return err == nil && skips[id]
+	})
+	e.expectReply("a skipped container", e.reply(dir, podID, "tcp4", ai), "direct")
+	e.set(func() { e.skips = map[uint64]bool{} })
+	e.eventually("the skip to go", func() bool {
+		skips, err := e.m.redirect.Skips()
+		return err == nil && len(skips) == 0
+	})
+	if res := e.client(dir, id, "tcp4", ai, 3)(); res.Replies["gateway"] != 3 {
+		t.Fatalf("bound pod after the skip went: replies %v errors %v", res.Replies, res.Errors)
+	}
+	if matched, _, wrong := e.counts(); matched != 7 || wrong != 0 {
+		t.Errorf("attribution: %d matched, %d wrong", matched, wrong)
+	}
 	code, w := e.lookup(id)
 	if code != http.StatusOK || w.Pod != "bound" || w.Container != "ctr" || w.Controller.Name != "app" || len(w.Policies) != 1 || w.Policies[0] != (PolicyRef{UID: "p", Generation: 4}) {
 		t.Errorf("lookup: %d %+v", code, w)
 	}
 	binding := w.BindingID
-	if exempt, err := e.m.redirect.Exempt(); err != nil || len(exempt) != 1 {
-		t.Errorf("exempt %v %v", exempt, err)
-	}
 	if e.statuses.Load() == 0 {
 		t.Error("OnStatus was never called")
 	}
@@ -214,20 +237,26 @@ func TestManagerLifecycle(t *testing.T) {
 	}
 
 	// Restart. While nothing runs, connections still go to the gateway. A
-	// connection made now to an address that only the next process adds to the
-	// AI set is direct: if the next process ran the kill again for an adopted
-	// pod, it would be reset.
+	// connection made now from a container that only the next process stops
+	// skipping is direct: if the next process ran the kill again for an
+	// adopted pod, it would be reset.
+	sideDir, sideID := e.mkcgroup("pod/side")
+	e.set(func() { e.skips = map[uint64]bool{sideID: true} })
+	e.eventually("the reconcile to write the side skip", func() bool {
+		skips, err := e.m.redirect.Skips()
+		return err == nil && skips[sideID]
+	})
 	e.stop()
 	if res := e.client(dir, id, "tcp4", ai, 2)(); res.Replies["gateway"] != 2 {
 		t.Errorf("while node-agent is down: replies %v errors %v", res.Replies, res.Errors)
 	}
-	acrossRestart := e.hold(dir, id, other, "direct-other")
-	e.set(func() { e.staticAI = []netip.Addr{aiHost, otherHost} })
+	acrossRestart := e.hold(sideDir, podID, ai, "direct")
+	e.set(func() { e.skips = map[uint64]bool{} })
 	probesBefore := e.probes.Load()
 	e.start()
 	e.eventually("a probe right after start", func() bool { return e.probes.Load() > probesBefore })
-	e.eventually("the new address to be redirected", func() bool {
-		res := e.client(dir, id, "tcp4", other, 1)()
+	e.eventually("the container no longer skipped to be redirected", func() bool {
+		res := e.client(sideDir, podID, "tcp4", ai, 1)()
 		return res.Replies["gateway"] == 1
 	})
 	states := e.m.States()
@@ -271,4 +300,22 @@ func TestManagerLifecycle(t *testing.T) {
 		t.Errorf("lookup of an unbound cgroup: %d", code)
 	}
 	e.stop()
+}
+
+// TestManagerSkipAfterClose: a container event that arrives after Close does
+// not reach the closed redirect.
+func TestManagerSkipAfterClose(t *testing.T) {
+	e := newManagerEnv(t)
+	e.start()
+	m := e.m
+	if err := m.SkipContainer(42, true); err != nil {
+		t.Fatal(err)
+	}
+	e.stop()
+	if err := m.SkipContainer(43, true); err != nil {
+		t.Errorf("skip after Close: %v", err)
+	}
+	if err := m.SkipContainer(42, false); err != nil {
+		t.Errorf("unskip after Close: %v", err)
+	}
 }

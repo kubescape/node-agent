@@ -37,6 +37,14 @@ var ErrSlotBusy = errors.New("policy slot in quarantine")
 // map, or a binding that never arms). The faults stay counted.
 var ErrNotHealable = errors.New("faults cannot heal in place")
 
+// ErrUncheckedWriteOwed: a heal could not write a binding's unchecked entry,
+// so the pinned entry may still carry a check (bindingRingChecked) that no
+// longer holds. The heal fails (no rebase) and the next one retries. A new
+// instance never trusts that check (only a Strict pending entry can owe one,
+// and bind never trusts an adopted Strict pending entry's check), so a
+// replacement is safe.
+var ErrUncheckedWriteOwed = errors.New("an unchecked binding entry is still owed")
+
 // SlotState matches struct slot_state in ../slots.h: generation << 1 |
 // active buffer, one 8-byte value that a hook reads with one load.
 type SlotState struct {
@@ -230,6 +238,7 @@ func (b *Bindings) rewriteClass(slot uint32, strict bool) error {
 				errs = append(errs, fmt.Errorf("rewriting binding class: %w", err))
 				continue
 			}
+			delete(b.uncheckPending, id) // the entry is written as the state holds it
 			// Made Strict without a walk: unconfirmed until a bind walks
 			// it (an Audit binding may hold rings it opened after its own
 			// walk, under credentials the record lacks).
@@ -260,6 +269,14 @@ func (b *Bindings) rewriteClass(slot uint32, strict bool) error {
 			continue
 		}
 		b.adopted[cgroup] = v
+		// Written without bindingRingChecked: a Strict entry is
+		// unconfirmed until a walk checks it (adopt's rule); an Audit one
+		// claims no protection.
+		if strict && b.walksCreds() {
+			b.ringUnconfirmed[cgroup] = true
+		} else {
+			delete(b.ringUnconfirmed, cgroup)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -284,6 +301,15 @@ func (b *Bindings) Free(slot uint32) error {
 	for _, v := range b.adopted {
 		if v.Slot == slot {
 			return fmt.Errorf("slot %d still has adopted bindings", slot)
+		}
+	}
+	for _, w := range b.moves {
+		if w.Slot == slot {
+			// The owner records that cgroup on this slot: as a bound slot,
+			// it is not freed (a reuse for another policy would receive
+			// the heal's move). The record goes with a bind or unbind of
+			// the cgroup, so the slot is never stranded.
+			return fmt.Errorf("slot %d is still the target of a refused move", slot)
 		}
 	}
 	if err := b.slotState.Put(slot, SlotState{}); err != nil {
@@ -388,6 +414,20 @@ func (b *Bindings) Heal(slot uint32) error {
 		}
 		if !armable(c) {
 			skipped = true
+			if b.ringUnconfirmed[c.Container.CgroupID] && b.classOf(c) && b.walksCreds() && !b.uncheckPending[c.Container.CgroupID] {
+				// Not armed, but checked (checkOnly): confirmed once its
+				// ring is closed. A failure keeps it unconfirmed; the heal
+				// still reports it as not healable.
+				_ = b.checkOnly(c)
+			}
+			if b.uncheckPending[c.Container.CgroupID] {
+				// Not armed, but its owed unchecked entry is written. A
+				// safeguard: no bind leaves a binding that does not arm
+				// with a write owed (the fast path in bind writes it).
+				if err := b.putUnchecked(c.Container.CgroupID, c); err != nil {
+					errs = append(errs, err)
+				}
+			}
 			continue
 		}
 		// Every binding is armed again, even after one fails: a failure
@@ -397,12 +437,16 @@ func (b *Bindings) Heal(slot uint32) error {
 			errs = append(errs, err)
 		}
 	}
+	errs = append(errs, b.retryMoves(func(w Binding) bool { return w.Slot == slot })...)
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
-	if skipped {
+	if skipped && (count != r.faultBase || r.faultUnknown) {
 		// A binding that never arms covers tasks this heal did not mark:
-		// the faults stay counted.
+		// the faults stay counted. Without a fault to heal (the slot is
+		// unhealthy only because a binding is unconfirmed) a binding that
+		// does not arm needs no reload: its check-only walk above checks
+		// it, and it stays unconfirmed until that passes.
 		return fmt.Errorf("%w: slot %d has bindings that do not arm", ErrNotHealable, slot)
 	}
 	r.faultBase, r.faultUnknown = count, false
@@ -442,6 +486,17 @@ func (b *Bindings) HealNode() error {
 		if !armable(c) {
 			// Node faults concern Strict slots only.
 			skipped = skipped || b.classOf(c)
+			if b.ringUnconfirmed[c.Container.CgroupID] && b.classOf(c) && b.walksCreds() && !b.uncheckPending[c.Container.CgroupID] {
+				_ = b.checkOnly(c) // as in Heal
+			}
+			if b.uncheckPending[c.Container.CgroupID] {
+				// Not armed, but its owed unchecked entry is written. A
+				// safeguard: no bind leaves a binding that does not arm
+				// with a write owed (the fast path in bind writes it).
+				if err := b.putUnchecked(c.Container.CgroupID, c); err != nil {
+					errs = append(errs, err)
+				}
+			}
 			continue
 		}
 		// As Heal: arm every binding, then report the failures.
@@ -449,14 +504,34 @@ func (b *Bindings) HealNode() error {
 			errs = append(errs, err)
 		}
 	}
+	errs = append(errs, b.retryMoves(func(Binding) bool { return true })...)
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
-	if skipped {
+	if skipped && count != b.nodeFaultBase {
+		// As in Heal: only node faults need the tasks re-armed.
 		return fmt.Errorf("%w: Strict bindings that do not arm", ErrNotHealable)
 	}
 	b.nodeFaultBase = count
 	return nil
+}
+
+// retryMoves binds again the refused moves (moves) that match, after the
+// heal walked their pending bindings: a pending binding the walk confirmed
+// moves without a new ring check; one that still holds a ring is refused
+// again (ErrIoUringHeld, not a heal failure: the slot stays unconfirmed).
+// A success clears the move (bind). Called with mu held.
+func (b *Bindings) retryMoves(match func(Binding) bool) []error {
+	var errs []error
+	for _, w := range b.moves {
+		if !match(w) {
+			continue
+		}
+		if err := b.bind(w); err != nil && !errors.Is(err, ErrIoUringHeld) && !errors.Is(err, ErrContainerGone) {
+			errs = append(errs, err)
+		}
+	}
+	return errs
 }
 
 // healArm arms a binding again in a heal. A Strict binding that is
@@ -466,15 +541,26 @@ func (b *Bindings) HealNode() error {
 // slot health reports it; the heal goes on). Called with mu held.
 func (b *Bindings) healArm(c Binding) error {
 	id := c.Container.CgroupID
+	// An entry that still carries a stale bindingRingChecked (an earlier
+	// write of the unchecked value failed) is written again first; the heal
+	// fails until that write succeeds, whatever the walk finds.
+	var perr error
+	if b.uncheckPending[id] {
+		perr = b.putUnchecked(id, c)
+	}
 	check := b.ringUnconfirmed[id] && b.classOf(c) && b.checkable(c)
 	err := b.arm(c, check)
 	switch {
 	case check && err == nil:
 		delete(b.ringUnconfirmed, id)
 		b.setRingChecked(id, true)
-		_ = b.members.Put(id, b.kernelValue(c, true)) // not retried: an adopter checks again
+		// Not retried: an adopter checks again.
+		if b.members.Put(id, b.kernelValue(c, true)) == nil {
+			delete(b.uncheckPending, id)
+			perr = nil
+		}
 	case errors.Is(err, ErrIoUringHeld):
-		return nil
+		err = nil
 	case errors.Is(err, ErrCredUnrecorded):
 		// Tasks whose credentials the record lacks: unconfirmed, and the
 		// entry loses bindingRingChecked, until a heal walk records them
@@ -482,12 +568,29 @@ func (b *Bindings) healArm(c Binding) error {
 		b.ringUnconfirmed[id] = true
 		if b.ringChecked[id] {
 			b.setRingChecked(id, false)
-			if perr := b.members.Put(id, b.kernelValue(c, false)); perr != nil {
-				return errors.Join(err, perr)
-			}
+			b.uncheckPending[id] = true
+			perr = b.putUnchecked(id, c)
 		}
 	}
-	return err
+	if perr != nil && (err == nil || errors.Is(err, ErrContainerGone)) {
+		// Never hidden behind a success or a gone container: the entry
+		// may still claim a check.
+		return perr
+	}
+	return errors.Join(err, perr)
+}
+
+// putUnchecked writes the entry of an active binding without
+// bindingRingChecked. On a failure it stays pending (uncheckPending): every
+// heal of the binding writes it again and fails until it succeeds, so a
+// replacement instance never adopts a check that no longer holds. Called
+// with mu held.
+func (b *Bindings) putUnchecked(id uint64, c Binding) error {
+	if err := b.members.Put(id, b.kernelValue(c, false)); err != nil {
+		return fmt.Errorf("%w: clearing the io_uring check of a binding: %w", ErrUncheckedWriteOwed, err)
+	}
+	delete(b.uncheckPending, id)
+	return nil
 }
 
 // armable reports whether a heal can arm the tasks a binding covers: a
@@ -583,6 +686,19 @@ func (b *Bindings) adopt() error {
 		}
 		adopted[cgroup] = v
 	}
+	if b.walksCreds() {
+		// A Strict entry that has not passed the io_uring check (no
+		// bindingRingChecked: an interrupted Audit to Strict rewrite, a
+		// failed check write), or a Strict pending one (its check is never
+		// trusted, see bind), is unconfirmed until a walk checks it: the
+		// take-over (bind), or recordAdopted after a purge. Not a start
+		// failure.
+		for cgroup, v := range adopted {
+			if v.Flags&bindingStrict != 0 && (v.Flags&bindingRingChecked == 0 || v.Slot == PendingSlot) {
+				b.ringUnconfirmed[cgroup] = true
+			}
+		}
+	}
 	b.adopted = adopted
 	return errors.Join(errs...)
 }
@@ -662,8 +778,22 @@ func (b *Bindings) AdoptedBindings() map[uint32]int {
 	return out
 }
 
+// AdoptedEntries returns the adopted kernel bindings that no Bind took over,
+// per cgroup (as Entry, without bindingRingChecked).
+func (b *Bindings) AdoptedEntries() map[uint64]Entry {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make(map[uint64]Entry, len(b.adopted))
+	for cgroup, v := range b.adopted {
+		out[cgroup] = entryOf(v)
+	}
+	return out
+}
+
 // DropAdopted deletes the adopted kernel bindings that no Bind took over,
 // except those keep accepts (by cgroup, slot and class). It returns how many remain.
+// keep runs with the controller's lock held: it must not call back into the
+// controller (Status, Ready, Bind, ...), which would deadlock.
 func (b *Bindings) DropAdopted(keep func(cgroup uint64, slot uint32, strict bool) bool) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
