@@ -51,6 +51,11 @@ type NodeInstance interface {
 	// baseline, so the faults an earlier instance counted do not fail the
 	// health of this one.
 	ResetFaults() error
+	// CgroupRingUnconfirmed reports whether the protection of the cgroup's
+	// binding is not attested (enforcement.Bindings.CgroupRingUnconfirmed):
+	// true for a Strict binding that has not passed the io_uring check, and
+	// for a cgroup the instance does not bind (unknown).
+	CgroupRingUnconfirmed(cgroup uint64) bool
 }
 
 // NodeStats counts how container binds found their policy slot.

@@ -838,6 +838,33 @@ func (b *Bindings) RingUnconfirmed(slot uint32) int {
 	return n
 }
 
+// CgroupRingUnconfirmed reports whether the protection of a cgroup's binding
+// is not attested: true while its Strict binding (active or adopted) has not
+// passed the io_uring check (ringUnconfirmed: a held ring, credentials the
+// record lacks, a class change), while the write of its unchecked entry is
+// owed (uncheckPending), while a held ring keeps it from its wanted slot
+// (moves), and for an adopted Strict pending entry, whose check is never
+// trusted (see bind). It is also true for a cgroup this instance does not
+// bind (unknown): a caller must never read an absent binding as confirmed.
+// It is false only for an active or adopted binding that is Audit (it claims
+// no protection) or that passed the check.
+func (b *Bindings) CgroupRingUnconfirmed(cgroup uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.moves[cgroup]; ok || b.uncheckPending[cgroup] {
+		return true
+	}
+	if v, ok := b.adopted[cgroup]; ok {
+		strict := v.Flags&bindingStrict != 0
+		return strict && (v.Slot == PendingSlot || b.ringUnconfirmed[cgroup])
+	}
+	c, ok := b.active[cgroup]
+	if !ok {
+		return true // unknown: not attested
+	}
+	return b.classOf(c) && b.ringUnconfirmed[cgroup]
+}
+
 func (b *Bindings) unbind(c ContainerIdentity) error {
 	if b.desired[selector(c)].Container == c {
 		delete(b.desired, selector(c))
