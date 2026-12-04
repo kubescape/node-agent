@@ -1359,3 +1359,52 @@ func TestCgroupRingUnconfirmed(t *testing.T) {
 		}
 	})
 }
+
+// A SkipArming Strict binding that is unconfirmed (an adopted entry flagged
+// by the purge at start, taken over without a walk) is checked by a re-bind
+// of the same value with a check-only walk: the credentials are recorded and
+// the rings scanned, no task is armed. A held ring or a failed record keeps
+// it unconfirmed; once the ring is closed the re-bind confirms it. A heal
+// does the same check, and still reports the binding as not healable (its
+// tasks are not armed).
+func TestSkipArmingCheckOnlyWalk(t *testing.T) {
+	f := newPublishFixture(t)
+	f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+	f.b.witness = fakeWitness{0: 2}
+	arms, walks := 0, 0
+	f.b.armExisting = func(Map, string) error { arms++; return nil }
+	ring := true
+	var recordErr error
+	f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { walks++; return ring, recordErr }
+	id := parentIdentity.CgroupID
+	mark := pendingMark(true)
+	mark.SkipArming = true
+	if err := f.b.Bind(mark); err != nil || walks != 0 {
+		t.Fatalf("a SkipArming bind walks nothing: %v (walks %d)", err, walks)
+	}
+	f.b.ringUnconfirmed[id] = true // as after the purge at start
+	if err := f.b.Bind(mark); err != nil || walks != 1 || !f.b.CgroupRingUnconfirmed(id) {
+		t.Fatalf("held ring: %v, walks %d, unconfirmed %v", err, walks, f.b.CgroupRingUnconfirmed(id))
+	}
+	recordErr = fmt.Errorf("%w: 1 tasks", ErrCredUnrecorded)
+	ring = false
+	if err := f.b.Bind(mark); !errors.Is(err, ErrCredUnrecorded) || !f.b.CgroupRingUnconfirmed(id) {
+		t.Fatalf("a failed record keeps it unconfirmed: %v", err)
+	}
+	recordErr = nil
+	if err := f.b.HealNode(); !errors.Is(err, ErrNotHealable) {
+		t.Fatalf("HealNode: %v", err)
+	}
+	if f.b.CgroupRingUnconfirmed(id) || f.members.data[id].(bindingValue).Flags&bindingRingChecked == 0 {
+		t.Fatalf("the heal's check confirms it: entry %+v", f.members.data[id])
+	}
+	if arms != 0 {
+		t.Fatalf("no task is armed: %d", arms)
+	}
+	// And the re-bind path confirms it as well.
+	f.b.ringUnconfirmed[id] = true
+	f.b.setRingChecked(id, false)
+	if err := f.b.Bind(mark); err != nil || f.b.CgroupRingUnconfirmed(id) || arms != 0 {
+		t.Fatalf("re-bind with the ring closed: %v, unconfirmed %v, arms %d", err, f.b.CgroupRingUnconfirmed(id), arms)
+	}
+}

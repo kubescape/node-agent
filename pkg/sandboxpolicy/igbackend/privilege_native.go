@@ -457,13 +457,13 @@ func (i *nativeNodeInstance) SlotHealth(slot uint32) error {
 	return errors.Join(errs...)
 }
 
-// IoUringHeld reports whether an Audit binding's tasks held io_uring rings
-// opened before it (enforcement.Bindings.IoUringHeld).
 // CgroupRingUnconfirmed: unknown (no controller) reads as not attested.
 func (i *nativeNodeInstance) CgroupRingUnconfirmed(cgroup uint64) bool {
 	return i.bindings == nil || i.bindings.CgroupRingUnconfirmed(cgroup)
 }
 
+// IoUringHeld reports whether an Audit binding's tasks held io_uring rings
+// opened before it (enforcement.Bindings.IoUringHeld).
 func (i *nativeNodeInstance) IoUringHeld(cgroup uint64) bool {
 	return i.bindings != nil && i.bindings.IoUringHeld(cgroup)
 }

@@ -571,6 +571,20 @@ func (b *Bindings) bind(c Binding) error {
 	if hadMove && b.moves[id.CgroupID] != c {
 		delete(b.moves, id.CgroupID)
 	}
+	// A SkipArming Strict binding never arms, so the walk below never runs
+	// for it: a re-bind of the same value while it is unconfirmed checks it
+	// without arming (checkOnly). A held ring keeps it unconfirmed (not a
+	// failure, as a refresh below); a failed record too (the error).
+	if bound && b.value(previous) == b.value(c) && !b.unarmed[id.CgroupID] &&
+		!b.uncheckPending[id.CgroupID] && c.SkipArming &&
+		b.ringUnconfirmed[id.CgroupID] && b.classOf(c) && b.walksCreds() {
+		err := b.checkOnly(c)
+		if err != nil && !errors.Is(err, ErrIoUringHeld) {
+			return err
+		}
+		b.active[id.CgroupID] = c
+		return nil
+	}
 	// A Strict binding that is unconfirmed binds again, so the walk can
 	// confirm it (a refresh re-binds the same value). A SkipArming binding
 	// that becomes one that arms binds again too: its tasks were never armed.
@@ -976,6 +990,31 @@ func (b *Bindings) arm(c Binding, newStrict bool) error {
 	default:
 		delete(b.ioUringAudit, c.Container.CgroupID)
 	}
+	return nil
+}
+
+// checkOnly checks an unconfirmed SkipArming Strict binding without arming
+// its tasks: it records their credentials and scans their io_uring rings.
+// With no ring the binding is confirmed (bindingRingChecked); a ring
+// (ErrIoUringHeld) or a failed record keeps it unconfirmed. Called with mu
+// held.
+func (b *Bindings) checkOnly(c Binding) error {
+	id := c.Container.CgroupID
+	record := b.recordCreds
+	if record == nil {
+		record = b.creds.record // walksCreds: one of them is set
+	}
+	v := b.value(c)
+	ring, err := record(id, c.Container.CgroupPath, v.Flags, v.Slot)
+	if err != nil {
+		return err
+	}
+	if ring {
+		return fmt.Errorf("%w (container %s, cgroup %d)", ErrIoUringHeld, c.Container.ID, id)
+	}
+	delete(b.ringUnconfirmed, id)
+	b.setRingChecked(id, true)
+	_ = b.members.Put(id, b.kernelValue(c, true)) // not retried: an adopter checks again
 	return nil
 }
 
