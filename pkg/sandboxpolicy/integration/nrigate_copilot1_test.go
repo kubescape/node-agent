@@ -1,6 +1,8 @@
 package integration
 
 import (
+	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -10,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 )
 
@@ -248,5 +251,139 @@ func TestCopilot3bHeldMarkStrict(t *testing.T) {
 		if strict, known := n.HeldMarkStrict("pod-uid"); known || strict {
 			t.Fatalf("audit=%v: released: strict %v known %v, want unknown", audit, strict, known)
 		}
+	}
+}
+
+// TestCopilot3cHeldMarkGateStrict (round 3c): a mark held for an Audit
+// policy with an enforce override (Plan.GateStrict, no enforce policy) is
+// Strict for HeldMarkStrict, as the backend classes it; a failed unmark of
+// it refuses the pod.
+func TestCopilot3cHeldMarkGateStrict(t *testing.T) {
+	s, backend := nriTestService(t)
+	n := readyNRIGate(t, s, backend)
+	sb, err := n.Sandbox(nriTestPod("sb1", 42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := auditWithEnforceFileRule(sandboxpolicy.Seq{Config: 1, Input: 1})
+	if _, err := n.JoinAndMark(t.Context(), sb, c, soon()); err != nil {
+		t.Fatal(err)
+	}
+	if r := backend.rec("pod-uid"); r == nil || !r.strict {
+		t.Fatalf("setup: the backend holds no Strict mark: %+v", r)
+	}
+	if strict, known := n.HeldMarkStrict("pod-uid"); !known || !strict {
+		t.Fatalf("GateStrict-held mark: strict %v known %v, want a known Strict mark", strict, known)
+	}
+	if planStrict(sandboxpolicy.Plan{Policies: c.Sections[sandboxpolicy.SectionFile].Plan.Policies}) {
+		t.Fatal("an Audit plan with no GateStrict is Strict")
+	}
+}
+
+// auditOf is c in audit mode at seq: every policy of every section in
+// audit mode, with no enforce override.
+func auditOf(c sandboxpolicy.PodClassification, seq sandboxpolicy.Seq) sandboxpolicy.PodClassification {
+	out := c
+	out.Strict, out.Seq = false, seq
+	out.Sections = map[string]sandboxpolicy.SectionPlan{}
+	for name, sec := range c.Sections {
+		plan := sec.Plan
+		plan.Policies = slices.Clone(plan.Policies)
+		for i := range plan.Policies {
+			plan.Policies[i].Mode = api.ModeAudit
+		}
+		plan.GateStrict = nil
+		out.Sections[name] = sandboxpolicy.SectionPlan{Plan: plan, Digest: planKeyOf(plan), Strict: false}
+	}
+	return out
+}
+
+// strictThenAudit Strict-marks the test pod at its classification's
+// sequence S, then records an Audit plan for it at audit(S) with the
+// backend's mark answering markErr (nil: the backend decides). It returns
+// the nriGate and S.
+func strictThenAudit(t *testing.T, s *Service, backend *nriTestBackend, audit func(sandboxpolicy.Seq) sandboxpolicy.Seq, markErr error) (*nriGate, sandboxpolicy.Seq) {
+	t.Helper()
+	n := readyNRIGate(t, s, backend)
+	c := n.Classify(t.Context(), sandboxpolicy.ClassifyRequest{Pod: sandboxpolicy.NRIPod{UID: "pod-uid", Namespace: "ns", Name: "pod"}})
+	if !c.Strict {
+		t.Fatalf("setup: classification %+v", c)
+	}
+	sb, err := n.Sandbox(nriTestPod("sb1", 42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.JoinAndMark(t.Context(), sb, c, soon()); err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	backend.markErr = markErr
+	backend.mu.Unlock()
+	_, _ = n.JoinAndMark(t.Context(), sb, auditOf(c, audit(c.Seq)), soon())
+	backend.mu.Lock()
+	backend.markErr = nil
+	backend.mu.Unlock()
+	return n, c.Seq
+}
+
+// TestCopilot3dHeldMarkStrictIsSticky (round 3d, rev-a NEW MEDIUM): the
+// gate entry records an Audit plan before its MarkPod runs and keeps it
+// when the mark fails, while the backend keeps the Strict record. The held
+// answer stays Strict until a write proven to replace the Strict plan was
+// accepted.
+func TestCopilot3dHeldMarkStrictIsSticky(t *testing.T) {
+	same := func(seq sandboxpolicy.Seq) sandboxpolicy.Seq { return seq }
+	newer := func(seq sandboxpolicy.Seq) sandboxpolicy.Seq {
+		return sandboxpolicy.Seq{Config: seq.Config, Input: seq.Input + 1}
+	}
+	notReady := errors.New("privilege: instance not ready")
+	for _, tc := range []struct {
+		name       string
+		audit      func(sandboxpolicy.Seq) sandboxpolicy.Seq
+		markErr    error
+		wantStrict bool
+	}{
+		{name: "Audit at the same sequence, refused as stale", audit: same, wantStrict: true},
+		{name: "Audit at a newer sequence, not ready", audit: newer, markErr: notReady, wantStrict: true},
+		{name: "Audit at a newer sequence, accepted", audit: newer, wantStrict: false},
+	} {
+		s, backend := nriTestService(t)
+		n, _ := strictThenAudit(t, s, backend, tc.audit, tc.markErr)
+		if r := backend.rec("pod-uid"); r == nil || r.strict != tc.wantStrict {
+			t.Fatalf("%s: setup: backend record %+v", tc.name, r)
+		}
+		if strict, known := n.HeldMarkStrict("pod-uid"); !known || strict != tc.wantStrict {
+			t.Fatalf("%s: HeldMarkStrict = strict %v known %v, want strict %v (the backend's record)", tc.name, strict, known, tc.wantStrict)
+		}
+	}
+}
+
+// TestCopilot3dStickyClearedOnlyByANewerWrite (round 3d): an older Audit
+// mark accepted after a newer Strict plan was sent does not clear the held
+// Strict answer, whatever the jobs' order; an accepted unmark at a newer
+// sequence, or a release, does.
+func TestCopilot3dStickyClearedOnlyByANewerWrite(t *testing.T) {
+	s, backend := nriTestService(t)
+	n := readyNRIGate(t, s, backend)
+	uid := types.UID("pod-uid")
+	s1, s2, s3 := sandboxpolicy.Seq{Config: 1, Input: 1}, sandboxpolicy.Seq{Config: 1, Input: 2}, sandboxpolicy.Seq{Config: 1, Input: 3}
+	priv := []string{sandboxpolicy.SectionPrivilege}
+	n.mu.Lock()
+	n.noteStrictLocked(uid, sandboxpolicy.SectionPrivilege, s2)
+	n.clearStrictLocked(uid, priv, s1) // an older Audit job finished last
+	n.clearStrictLocked(uid, priv, s2) // an Audit job at the same sequence
+	held := len(n.mayStrict[uid]) > 0
+	n.mu.Unlock()
+	if !held {
+		t.Fatal("an Audit write not newer than the Strict plan cleared it")
+	}
+	n.mu.Lock()
+	n.clearStrictLocked(uid, []string{sandboxpolicy.SectionFile}, s3) // another section
+	held = len(n.mayStrict[uid]) > 0
+	n.clearStrictLocked(uid, nil, s3) // an unmark at a newer sequence
+	gone := n.mayStrict[uid] == nil
+	n.mu.Unlock()
+	if !held || !gone {
+		t.Fatalf("another section's write cleared it (%v), or a newer unmark did not (%v)", !held, !gone)
 	}
 }

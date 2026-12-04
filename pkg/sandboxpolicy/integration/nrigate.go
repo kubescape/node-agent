@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -55,6 +56,94 @@ type nriGate struct {
 	// when both are held.
 	mu       sync.Mutex
 	payloads map[types.UID]nriPayload
+	// mayStrict are, per pod and section, the sequences of the Strict
+	// plans a mark was sent for (only the maximal ones) that no accepted
+	// write has been proven to replace: the backend may hold a Strict
+	// record even when the gate entry's plan is Audit, since JoinAndMark
+	// records its plan before its MarkPod job runs and keeps it when the
+	// job fails or is refused as stale (round 3d). HeldMarkStrict answers
+	// Strict while any is left. A section's sequences go when a write at a
+	// strictly newer sequence than each of them is accepted (an Audit mark
+	// of that section, or an unmark of the pod): a Strict job run after it
+	// at an older sequence is refused, so the order of the jobs does not
+	// matter. A release, or prune, drops the pod. Under mu.
+	mayStrict map[types.UID]map[string][]sandboxpolicy.Seq
+}
+
+// noteStrictLocked records that a Strict plan of section was sent for uid
+// at seq. Runs under mu.
+func (n *nriGate) noteStrictLocked(uid types.UID, section string, seq sandboxpolicy.Seq) {
+	if n.mayStrict == nil {
+		n.mayStrict = map[types.UID]map[string][]sandboxpolicy.Seq{}
+	}
+	if n.mayStrict[uid] == nil {
+		n.mayStrict[uid] = map[string][]sandboxpolicy.Seq{}
+	}
+	kept := []sandboxpolicy.Seq{seq}
+	for _, old := range n.mayStrict[uid][section] {
+		// Only the maximal sequences matter: a write newer than seq is
+		// newer than any it is newer than.
+		if o := seq.Compare(old); o != sandboxpolicy.SeqNewer && o != sandboxpolicy.SeqEqual {
+			kept = append(kept, old)
+		}
+	}
+	n.mayStrict[uid][section] = kept
+}
+
+// clearStrictLocked drops the Strict sequences of uid's sections (nil: all
+// of them) that seq, the sequence of an accepted write that replaced them,
+// is strictly newer than. Runs under mu.
+func (n *nriGate) clearStrictLocked(uid types.UID, sections []string, seq sandboxpolicy.Seq) {
+	m := n.mayStrict[uid]
+	if m == nil {
+		return
+	}
+	for section, seqs := range m {
+		if sections != nil && !slices.Contains(sections, section) {
+			continue
+		}
+		seqs = slices.DeleteFunc(seqs, func(old sandboxpolicy.Seq) bool { return seq.Compare(old) == sandboxpolicy.SeqNewer })
+		if len(seqs) == 0 {
+			delete(m, section)
+		} else {
+			m[section] = seqs
+		}
+	}
+	if len(m) == 0 {
+		delete(n.mayStrict, uid)
+	}
+}
+
+// mark is the pod gate's JoinAndMark with mayStrict kept: the Strict
+// sections are noted before the job is queued; the Audit sections whose
+// mark was accepted (no error, not an adopted entry) are cleared after.
+func (n *nriGate) mark(ctx context.Context, sb gateSandbox, c sandboxpolicy.PodClassification, deadline time.Time) ([]sandboxpolicy.PodSectionResult, error) {
+	gateStrict := classificationPlan(c).GateStrict
+	if sb.CgroupID != 0 {
+		n.mu.Lock()
+		for name, sec := range c.Sections {
+			if sec.Strict || gateStrict[name] {
+				n.noteStrictLocked(sb.UID, name, c.Seq)
+			}
+		}
+		n.mu.Unlock()
+	}
+	res, err := n.gate.JoinAndMark(ctx, sb, c, deadline)
+	if err != nil {
+		return res, err
+	}
+	var accepted []string
+	for _, r := range res {
+		if sec, ok := c.Sections[r.Section]; ok && r.Err == nil && !sec.Strict && !gateStrict[r.Section] {
+			accepted = append(accepted, r.Section)
+		}
+	}
+	if len(accepted) > 0 {
+		n.mu.Lock()
+		n.clearStrictLocked(sb.UID, accepted, c.Seq)
+		n.mu.Unlock()
+	}
+	return res, err
 }
 
 type nriPayload struct {
@@ -206,7 +295,7 @@ func (n *nriGate) Sandbox(pod *api.PodSandbox) (startgate.Sandbox, error) {
 }
 
 func (n *nriGate) JoinAndMark(ctx context.Context, sb startgate.Sandbox, c sandboxpolicy.PodClassification, deadline time.Time) ([]sandboxpolicy.PodSectionResult, error) {
-	res, err := n.gate.JoinAndMark(ctx, toGate(sb), c, deadline)
+	res, err := n.mark(ctx, toGate(sb), c, deadline)
 	if sb.CgroupID != 0 {
 		n.mu.Lock()
 		n.payloads[sb.UID] = nriPayload{pod: sandboxpolicy.NRIPod{UID: sb.UID, Namespace: sb.Namespace, Name: sb.Name, Annotations: sb.Annotations}, sb: sb, seq: c.Seq}
@@ -249,23 +338,31 @@ func (n *nriGate) HoldsMark(uid types.UID) bool {
 	return p != nil && !p.released && len(p.plan.Policies) > 0
 }
 
-// HeldMarkStrict reports whether the plan the gate holds for the pod is
-// Strict for some section; known is false when it holds none (no entry, a
-// released pod, or no plan).
+// HeldMarkStrict reports whether the mark held for the pod may be Strict
+// for some section: the plan the gate holds is Strict, or a Strict plan
+// sent for it was not proven replaced (mayStrict, round 3d); known is false
+// when the gate holds no plan (no entry, a released pod, or no plan).
 func (n *nriGate) HeldMarkStrict(uid types.UID) (strict, known bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	n.gate.podMu.Lock()
 	defer n.gate.podMu.Unlock()
 	p := n.gate.pods[uid]
 	if p == nil || p.released || len(p.plan.Policies) == 0 {
 		return false, false
 	}
-	return planStrict(p.plan), true
+	return planStrict(p.plan) || len(n.mayStrict[uid]) > 0, true
 }
 
 // planStrict reports whether a held plan is Strict for some section: a
-// policy in enforce mode. (It errs Strict for an enforce policy whose only
-// section is http, which a mark plan does not carry.)
+// policy in enforce mode, or a section its GateStrict names (an Audit policy
+// with an enforce rule or default override), as the backend classes the
+// mark (igbackend nodeOwner strict). It errs Strict for an enforce policy
+// whose only section is http, which a mark plan does not carry.
 func planStrict(plan sandboxpolicy.Plan) bool {
+	if slices.Contains(slices.Collect(maps.Values(plan.GateStrict)), true) {
+		return true
+	}
 	return slices.ContainsFunc(plan.Policies, func(p sandboxpolicy.CompiledPolicy) bool { return p.Mode == sandboxapi.ModeEnforce })
 }
 
@@ -279,8 +376,10 @@ func (n *nriGate) Unmark(ctx context.Context, sb startgate.Sandbox, seq sandboxp
 		return err
 	}
 	// Unselected and unmarked: nothing left to reclassify (S5 review v1 F6).
+	// The accepted unmark replaced every Strict plan older than seq.
 	n.mu.Lock()
 	delete(n.payloads, sb.UID)
+	n.clearStrictLocked(sb.UID, nil, seq)
 	n.mu.Unlock()
 	return nil
 }
@@ -298,6 +397,7 @@ func (n *nriGate) ReleaseSandbox(ctx context.Context, sb startgate.Sandbox, dead
 	if released {
 		n.mu.Lock()
 		delete(n.payloads, sb.UID)
+		delete(n.mayStrict, sb.UID)
 		n.mu.Unlock()
 	}
 	return err
@@ -367,6 +467,11 @@ func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]boo
 			delete(n.payloads, uid)
 		}
 	}
+	for uid := range n.mayStrict {
+		if n.gate.pods[uid] == nil {
+			delete(n.mayStrict, uid)
+		}
+	}
 	n.gate.podMu.Unlock()
 	for uid, p := range n.payloads {
 		if !bound[uid] && p.seq != seq {
@@ -391,7 +496,7 @@ func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]boo
 		case sandboxpolicy.PodSelected:
 			if len(c.Sections) > 0 {
 				var results []sandboxpolicy.PodSectionResult
-				results, err = n.gate.JoinAndMark(ctx, toGate(p.sb), c, deadline)
+				results, err = n.mark(ctx, toGate(p.sb), c, deadline)
 				for _, r := range results {
 					if err == nil && r.Err != nil && !errors.Is(r.Err, sandboxpolicy.ErrPolicyEntry) {
 						err = fmt.Errorf("section %s: %w", r.Section, r.Err)
