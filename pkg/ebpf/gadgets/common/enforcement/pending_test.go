@@ -1688,3 +1688,209 @@ func TestHealSkipArmingRingOnlyIsNotUnhealable(t *testing.T) {
 		}
 	})
 }
+
+// A move from a Strict pending entry (it denies more) to a real Strict slot
+// walks while the pending entry stays installed: the real-slot entry is
+// written only after the check passed, and a refused move writes nothing.
+func TestPendingToRealSlotChecksBeforeWriting(t *testing.T) {
+	c70 := ContainerIdentity{Runtime: "containerd", ID: "c70", CgroupID: 70, CgroupPath: "/workloads.slice/c70"}
+	pendingValue := bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers}
+	for _, tt := range []struct {
+		name    string
+		adopted bool
+		ring    bool
+	}{
+		{"active, ring held", false, true},
+		{"active, no ring", false, false},
+		{"adopted, ring held", true, true},
+		{"adopted, no ring", true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newPublishFixtureWith(t, func(f *publishFixture) {
+				f.state.data[uint32(1)] = slotState(0, 4)
+				f.strictAt[Storage(1, 0)] = true
+				if tt.adopted {
+					f.members.data[c70.CgroupID] = pendingValue
+				}
+				f.armed = &fakeMap{typ: ebpf.TaskStorage}
+			})
+			if !tt.adopted {
+				f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+				if err := f.b.Bind(Binding{Container: c70, Slot: PendingSlot, Strict: true, Subtree: true, RuntimeHelpers: true}); err != nil {
+					t.Fatal(err)
+				}
+				// Unconfirmed, as after a purge or a failed check.
+				f.members.data[c70.CgroupID] = pendingValue
+				f.b.setRingChecked(c70.CgroupID, false)
+				f.b.ringUnconfirmed[c70.CgroupID] = true
+			}
+			var during []bindingValue
+			f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) {
+				during = append(during, f.members.data[c70.CgroupID].(bindingValue))
+				return tt.ring, nil
+			}
+			before := puts(*f.members.log)
+			err := f.b.Bind(Binding{Container: c70, Slot: 1})
+			if len(during) != 1 || during[0] != pendingValue {
+				t.Fatalf("the pending entry stays during the walk: %+v", during)
+			}
+			v := f.members.data[c70.CgroupID].(bindingValue)
+			if tt.ring {
+				if !errors.Is(err, ErrIoUringHeld) || v != pendingValue || puts(*f.members.log) != before {
+					t.Fatalf("refused, nothing written: %v, %+v, puts %d", err, v, puts(*f.members.log)-before)
+				}
+				if !f.b.CgroupRingUnconfirmed(c70.CgroupID) {
+					t.Fatal("the pending binding stays unconfirmed")
+				}
+				return
+			}
+			if err != nil || v != (bindingValue{Slot: 1, Flags: bindingStrict | bindingRingChecked}) || puts(*f.members.log)-before != 1 {
+				t.Fatalf("moved after the check, one write: %v, %+v, puts %d", err, v, puts(*f.members.log)-before)
+			}
+			if f.b.CgroupRingUnconfirmed(c70.CgroupID) {
+				t.Fatal("confirmed")
+			}
+		})
+	}
+}
+
+// A refused startup move retried while its write fails (round 15): the
+// deferred move never leaves a binding the heal cannot clear. Once the ring
+// is closed, a heal of the slot moves the cgroup and the slot is healthy.
+func TestRefusedMoveRetryWithFailedWriteClears(t *testing.T) {
+	ring := true
+	f, c9 := refusedMoveFixture(t, &ring)
+	f.b.members = &failNthPut{fakeMap: f.members, n: 2}
+	if err := f.b.Heal(1); err != nil {
+		t.Fatalf("heal with the ring held: %v", err)
+	}
+	if err := f.b.Heal(1); err != nil {
+		t.Fatalf("heal again: %v", err)
+	}
+	ring = false
+	if err := f.b.Heal(1); err != nil {
+		t.Fatalf("heal after the ring closed: %v", err)
+	}
+	if err := f.b.Heal(1); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.b.RingUnconfirmed(1); n != 0 || len(f.b.moves) != 0 {
+		t.Fatalf("slot 1 healthy: %d, moves %+v", n, f.b.moves)
+	}
+	if v := f.members.data[c9.CgroupID].(bindingValue); v.Slot != 1 {
+		t.Fatalf("moved to slot 1: %+v", v)
+	}
+}
+
+// keepFailed keeps the new binding's entry: a deferred move of the cgroup is
+// moot and goes.
+func TestKeepFailedClearsDeferredMove(t *testing.T) {
+	ring := true
+	f, c9 := refusedMoveFixture(t, &ring)
+	w := f.b.moves[c9.CgroupID]
+	f.b.keepFailed(w, false)
+	if len(f.b.moves) != 0 {
+		t.Fatalf("moves %+v", f.b.moves)
+	}
+}
+
+// The same check-before-write for a SkipArming c (a parent cgroup binding taking over
+// a Strict pending mark): a check-only preflight (credentials recorded, rings
+// scanned, no task armed) runs with the pending entry still installed; a held
+// ring refuses the move and nothing is written.
+func TestPendingToRealSlotSkipArmingChecksBeforeWriting(t *testing.T) {
+	c70 := ContainerIdentity{Runtime: "containerd", ID: "c70", CgroupID: 70, CgroupPath: "/workloads.slice/c70"}
+	pendingValue := bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers}
+	want := Binding{Container: c70, Slot: 1, Subtree: true, SkipArming: true}
+	for _, tt := range []struct {
+		name    string
+		adopted bool
+		ring    bool
+	}{
+		{"active, ring held", false, true},
+		{"active, no ring", false, false},
+		{"adopted, ring held", true, true},
+		{"adopted, no ring", true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newPublishFixtureWith(t, func(f *publishFixture) {
+				f.state.data[uint32(1)] = slotState(0, 4)
+				f.strictAt[Storage(1, 0)] = true
+				if tt.adopted {
+					f.members.data[c70.CgroupID] = pendingValue
+				}
+				f.armed = &fakeMap{typ: ebpf.TaskStorage}
+			})
+			arms := 0
+			f.b.armExisting = func(Map, string) error { arms++; return nil }
+			if !tt.adopted {
+				f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+				if err := f.b.Bind(Binding{Container: c70, Slot: PendingSlot, Strict: true, Subtree: true, RuntimeHelpers: true, SkipArming: true}); err != nil {
+					t.Fatal(err)
+				}
+				f.members.data[c70.CgroupID] = pendingValue // unconfirmed
+				f.b.setRingChecked(c70.CgroupID, false)
+				f.b.ringUnconfirmed[c70.CgroupID] = true
+			}
+			var during []bindingValue
+			f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) {
+				during = append(during, f.members.data[c70.CgroupID].(bindingValue))
+				return tt.ring, nil
+			}
+			before := puts(*f.members.log)
+			err := f.b.Bind(want)
+			if len(during) != 1 || during[0] != pendingValue || arms != 0 {
+				t.Fatalf("the pending entry stays during the check, nothing armed: %+v, arms %d", during, arms)
+			}
+			v := f.members.data[c70.CgroupID].(bindingValue)
+			if tt.ring {
+				if !errors.Is(err, ErrIoUringHeld) || v != pendingValue || puts(*f.members.log) != before || !f.b.CgroupRingUnconfirmed(c70.CgroupID) {
+					t.Fatalf("refused, nothing written: %v, %+v, puts %d", err, v, puts(*f.members.log)-before)
+				}
+				return
+			}
+			if err != nil || v != (bindingValue{Slot: 1, Flags: bindingStrict | bindingSubtree | bindingRingChecked}) ||
+				puts(*f.members.log)-before != 1 || f.b.CgroupRingUnconfirmed(c70.CgroupID) || f.b.active[c70.CgroupID] != want {
+				t.Fatalf("moved after the check: %v, %+v, puts %d", err, v, puts(*f.members.log)-before)
+			}
+		})
+	}
+}
+
+// A startup move of a SkipArming binding (a parent cgroup binding) off an
+// adopted Strict pending entry that a held ring refuses keeps the pending
+// entry as a binding that does not arm either: the heal then takes the
+// check-only path and arms nothing (runtime helpers stay exempt), and moves
+// the cgroup once the ring is closed.
+func TestRefusedStartMoveKeepsSkipArming(t *testing.T) {
+	c9 := ContainerIdentity{Runtime: "parent", ID: "uid-9", CgroupID: 77, CgroupPath: "/workloads.slice/parent-uid-9"}
+	wanted := Binding{Container: c9, Slot: 1, Subtree: true, RuntimeHelpers: true, SkipArming: true}
+	ring := true
+	arms := 0
+	f := newPublishFixtureWith(t, func(f *publishFixture) {
+		f.members.data[c9.CgroupID] = bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers}
+		f.b.config.InitialPublications = []Publication{f.publication(1, 10, true)}
+		f.b.desired[selector(c9)] = wanted
+		f.b.armExisting = func(Map, string) error { arms++; return nil }
+		f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return ring, nil }
+		f.armed = &fakeMap{typ: ebpf.TaskStorage}
+		f.witness = fakeWitness{0: 0}
+	})
+	kept := f.b.active[c9.CgroupID]
+	if kept.Slot != PendingSlot || !kept.SkipArming || f.b.moves[c9.CgroupID] != wanted {
+		t.Fatalf("kept %+v, moves %+v", kept, f.b.moves)
+	}
+	if err := f.b.HealNode(); err != nil {
+		t.Fatalf("heal with the ring held: %v", err)
+	}
+	ring = false
+	if err := f.b.HealNode(); err != nil {
+		t.Fatalf("heal: %v", err)
+	}
+	if arms != 0 {
+		t.Fatalf("nothing is armed: %d", arms)
+	}
+	if v := f.members.data[c9.CgroupID].(bindingValue); v.Slot != 1 || f.b.active[c9.CgroupID] != wanted || len(f.b.moves) != 0 || f.b.RingUnconfirmed(1) != 0 {
+		t.Fatalf("moved: %+v, active %+v, moves %+v", v, f.b.active[c9.CgroupID], f.b.moves)
+	}
+}
