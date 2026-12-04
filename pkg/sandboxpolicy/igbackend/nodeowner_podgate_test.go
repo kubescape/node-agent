@@ -1629,6 +1629,72 @@ func TestSameCgroupIDOtherPathIsNotAMove(t *testing.T) {
 	}
 }
 
+// Copilot #1162 round 5 (4796520178): a move to a cgroup that a newer write
+// removed is refused at an older sequence before anything of the source is
+// touched (its Strict binding and record stay), and applies at a newer one.
+// Main's sequence-less move there keeps the removal's order (as
+// TestMainRebindKeepsTheRemovalOrder).
+func TestMoveKeepsTheTargetsRemovalOrder(t *testing.T) {
+	ctx := context.Background()
+	key, _ := Combination(strictPlan)
+	target := testPodBinding("u", podCgroup+1, strictPlan)
+	t.Run("start gate record", func(t *testing.T) {
+		b, e := newGate(t)
+		i := e.last()
+		if err := b.UnmarkPod(ctx, "u", podCgroup+1, seq(9, 9)); err != nil {
+			t.Fatal(err)
+		}
+		mustMark(t, b, strictPlan, seq(5, 5))
+		if err := b.EnsurePodBound(ctx, "u"); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{target}, seq(6, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+			t.Fatalf("a move older than the target's removal: %v", err)
+		}
+		if p := b.pods["u"]; p.pod.CgroupID != podCgroup || p.bindPending || p.oldPod != nil || p.lastSeq != seq(5, 5) {
+			t.Fatalf("the record stays: %+v", p)
+		}
+		if entry := i.entries[podCgroup]; entry.Slot != b.slots[key] {
+			t.Fatalf("the source binding stays: %+v", entry)
+		}
+		if _, ok := i.entries[podCgroup+1]; ok {
+			t.Fatal("the removed target is not bound")
+		}
+		if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State != sandboxpolicy.PodSectionConfirmed {
+			t.Fatalf("ConfirmPod %+v", c)
+		}
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{target}, seq(10, 10)); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := i.entries[podCgroup]; ok || i.entries[podCgroup+1].Slot != b.slots[key] {
+			t.Fatalf("a newer move applies: %+v", i.entries)
+		}
+		if _, ok := b.removed[podCgroup+1]; ok {
+			t.Fatal("the target's removal order is superseded by the record")
+		}
+	})
+	t.Run("main's sequence-less move", func(t *testing.T) {
+		b, _ := newGate(t)
+		if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, privAuditPlan}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}); err != nil || b.pods["u"].sequenced {
+			t.Fatalf("main's record: %v", err)
+		}
+		b.rememberRemoval(podCgroup+1, seq(9, 9))
+		if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{target}); err != nil {
+			t.Fatal(err)
+		}
+		if p := b.pods["u"]; p.pod.CgroupID != podCgroup+1 || !p.sequenced || p.lastSeq != seq(9, 9) {
+			t.Fatalf("main's move keeps the target's removal order: %+v", p)
+		}
+		audit := testPodBinding("u", podCgroup+1, privAuditPlan)
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{audit}, seq(6, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) || b.pods["u"].combination != key {
+			t.Fatalf("an older Audit classification: %v", err)
+		}
+	})
+}
+
 // A replacement carries a pending mark as a mark (PendingSlot, its class),
 // never as its target slot: in place (a new instance on the same state) and
 // with a new instance's initial bindings.

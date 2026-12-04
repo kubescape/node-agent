@@ -1477,15 +1477,16 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		if len(policies) == 0 {
 			continue
 		}
-		if current == nil && seq != nil {
-			// A pod a newer write removed is not bound again by an older
-			// classification.
+		moved := current != nil && (p.CgroupID != current.pod.CgroupID || p.CgroupPath != current.pod.CgroupPath)
+		if (current == nil || moved) && seq != nil {
+			// A cgroup a newer write removed is not bound again by an older
+			// classification, also as the target of a move: decided before
+			// anything of the source is touched (Copilot #1162 round 5).
 			if last, ok := b.removed[p.CgroupID]; ok && !seq.Admits(last, false) {
 				stale(p)
 				continue
 			}
 		}
-		moved := current != nil && (p.CgroupID != current.pod.CgroupID || p.CgroupPath != current.pod.CgroupPath)
 		if current != nil && current.sequenced && (moved || current.combination != combination || b.class(current) != strict) {
 			// A plan change (or a new cgroup, or a class change such as a
 			// lost GateStrict) of a start gate record: a loosening when the
@@ -1565,18 +1566,21 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		case current == nil && seq != nil:
 			// A pod BindPodsAt binds first is ordered from its sequence.
 			next.sequenced, next.lastSeq = true, *seq
-			delete(b.removed, p.CgroupID)
-		case current == nil:
+		default:
 			// Main's sequence-less bind of a cgroup a sequenced write
-			// removed is not refused (it binds the pod), but it keeps that
-			// removal's order: a classification older than the removal
-			// cannot loosen it (Copilot #1162 round 3).
+			// removed (a new record, or main's record moving there) is not
+			// refused (it binds the pod), but it keeps that removal's
+			// order: a classification older than the removal cannot loosen
+			// it (Copilot #1162 rounds 3 and 5).
 			if last, ok := b.removed[p.CgroupID]; ok {
 				next.sequenced, next.lastSeq = true, last
-				delete(b.removed, p.CgroupID)
+				next.advance(seq) // BindPodsAt moving main's record: admitted above
 			}
 		}
 		if next.sequenced {
+			// The record orders its cgroup now (a sequenced move was
+			// admitted against the target's removal above).
+			delete(b.removed, p.CgroupID)
 			next.strict, next.policies = strict, policies
 		}
 		b.pods[uid] = next
