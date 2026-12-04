@@ -2447,8 +2447,17 @@ func TestUnmarkPodWithoutARecord(t *testing.T) {
 			t.Fatalf("call %d: the order is recorded: %v", n+1, b.removed[podCgroup])
 		}
 	}
-	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
-		t.Fatalf("an equal sequence is stale: %v", err)
+	// A retry at the recorded removal's sequence is done (rev-b on Copilot
+	// #1176 4801294391), as the call that recorded it; the adopted mark
+	// stays (UnmarkPod never drops it). An older one is stale.
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err != nil {
+		t.Fatalf("an equal sequence is done: %v", err)
+	}
+	if _, ok := i.entries[podCgroup]; !ok {
+		t.Fatal("the equal-sequence retry dropped the adopted mark")
+	}
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(5, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+		t.Fatalf("an older sequence is stale: %v", err)
 	}
 	if err := b.MarkPod(ctx, gatePod(strictPlan), seq(6, 5)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
 		t.Fatalf("a mark older than the removal: %v", err)

@@ -347,7 +347,11 @@ type PodGate interface {
 	// because an authoritative classification at seq found it Unselected.
 	// Only a strictly newer sequence removes it; otherwise
 	// ErrStaleSequence; a retry at the sequence of an unmark that is still
-	// pending (instance not ready) returns nil. With no record, it only
+	// pending (instance not ready) returns the same pending error, never
+	// nil and never ErrStaleSequence: nil means the binding is removed. A
+	// retry at the sequence of a removal that completed (its record gone,
+	// whichever call finished it) returns nil: done.
+	// With no record, it only
 	// records the removal's order
 	// (a later stale mark is refused); a previous run's mark on cgroupID is
 	// never dropped by UnmarkPod, on any call: Synchronize's proof
