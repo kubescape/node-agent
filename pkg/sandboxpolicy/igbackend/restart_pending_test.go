@@ -334,6 +334,45 @@ func TestSettleGoneWithoutInstanceKeptMarkIsDegraded(t *testing.T) {
 	}
 }
 
+// Copilot #1162 round 7 (4796798507): at a converged Settle, an uncovered
+// pending mark of the restored state keeps that state's set (it shares the
+// instance's maps) and the section unsettled, but another state's set is
+// independent of it: its obsolete policy binding goes and its own uncovered
+// mark stays.
+func TestConvergedSettleWithAKeptMarkSettlesOtherStates(t *testing.T) {
+	ctx := context.Background()
+	b, e, pins, _ := newPinnedBindings(t, map[string]error{"/bpf/privilege/a": nil, "/bpf/privilege/b": nil},
+		map[string]map[uint64]enforcement.PinnedBinding{
+			"/bpf/privilege/a": {4: {Slot: 5, Strict: true}, 8: {Slot: enforcement.PendingSlot, Strict: true}},
+			"/bpf/privilege/b": {},
+		}, nil, pendingState)
+	other := b.pins.sets["/bpf/privilege/a"]
+	other.StateMaps = []enforcement.PinnedMap{{Pin: "map_bindings", Name: "bindings", MapID: 77}}
+	b.pins.sets["/bpf/privilege/a"] = other
+	if err := b.Prepare(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Settle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, kept := e.instances[0].adoptedCgroups[markCgroup]; !kept {
+		t.Fatal("the restored state's uncovered mark stays")
+	}
+	a := pins.bindings["/bpf/privilege/a"]
+	if _, real := a[4]; real {
+		t.Fatal("the other state's obsolete policy binding goes")
+	}
+	if _, mark := a[8]; !mark || !pins.dirs["/bpf/privilege/a"] {
+		t.Fatalf("the other state's uncovered mark stays: %v %v", a, pins.dirs)
+	}
+	if b.pins.settled {
+		t.Fatal("a kept mark keeps the section unsettled")
+	}
+	if a := b.Adopted(); len(a) == 0 {
+		t.Fatal("status reports the kept marks")
+	}
+}
+
 // With the gate on, settleWithoutPlan keeps an old set whose bindings cannot
 // be read (it may hold a mark); with the gate off it goes as on main.
 func TestSettleWithoutPlanUnreadableSet(t *testing.T) {
