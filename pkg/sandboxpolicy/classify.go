@@ -394,6 +394,8 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 	// perContainer holds, per container, the compiled policies that have a
 	// privilege, network or file section.
 	perContainer := make([][]CompiledPolicy, 0, len(facts.Containers))
+	// over: a container has more than MaxPoliciesPerBinding policies.
+	over := false
 	for _, pc := range facts.Containers {
 		b := Binding{PodUID: req.Pod.UID, Namespace: req.Pod.Namespace, PodName: req.Pod.Name, ContainerName: pc.Name, Kind: pc.Kind, PodLabels: facts.Labels, NamespaceLabels: facts.NamespaceLabels}
 		var compiled []CompiledPolicy
@@ -403,6 +405,14 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 				continue
 			}
 			count++
+			if count > MaxPoliciesPerBinding {
+				// Unknown below: only count from here (the reason names
+				// the largest count), compile nothing more.
+				over = true
+			}
+			if over {
+				continue
+			}
 			selecting[p.identity.UID] = p.spec
 			out.Strict = out.Strict || p.gateStrict()
 			out.Exec = out.Exec || p.hasExec()

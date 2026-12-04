@@ -1097,3 +1097,29 @@ func TestClassifySourcesDoNotHideCompileErrors(t *testing.T) {
 		t.Fatalf("source with an empty exec section: %+v", got)
 	}
 }
+
+// Past the per-container cap, classification compiles no further policy
+// (Copilot 4797461119): a policy after the 65th that does not compile is
+// never compiled, so the result is the cap's Unknown with the full count,
+// not its compile error. Policies are in object-key order, so "zz-broken"
+// is the last one.
+func TestClassifyStopsCompilingPastPolicyCap(t *testing.T) {
+	var objects []runtime.Object
+	for i := 0; i <= MaxPoliciesPerBinding; i++ {
+		objects = append(objects, privPolicy(fmt.Sprintf("priv-%02d", i), "ns"))
+	}
+	broken := policy("zz-broken", "ns")
+	broken.Spec.Exec.Rules[0].Target.PathClass = []string{"nowhere"}
+	objects = append(objects, broken)
+	pod, facts := testPod("ns", "pod")
+	got := classifyOne(t, syncedController(t, objects...), pod, facts)
+	want := fmt.Sprintf("%d policies select one container of the pod (at most %d)", MaxPoliciesPerBinding+2, MaxPoliciesPerBinding)
+	if got.Class != PodUnknown || got.Reason != want {
+		t.Fatalf("got %+v, want reason %q", got, want)
+	}
+	// Under the cap, the same broken policy is compiled and reported.
+	got = classifyOne(t, syncedController(t, objects[0], broken), pod, facts)
+	if got.Class != PodUnknown || !strings.Contains(got.Reason, "does not compile") {
+		t.Fatalf("under the cap: %+v", got)
+	}
+}
