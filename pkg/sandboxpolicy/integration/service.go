@@ -158,6 +158,13 @@ type Service struct {
 	// gate on, reused by the poll (nil with the gate off).
 	gate   atomic.Pointer[podGate]
 	podSeq *sandboxpolicy.Seq
+	// mirrorCache holds the node's mirror pods read at an input epoch
+	// (mirrorPods; refresh goroutine only).
+	mirrorCache struct {
+		epoch uint64
+		pods  []*corev1.Pod
+		ok    bool
+	}
 	// gateEnabling: enableStartGate ran (or runs) and did not fail.
 	gateEnabling atomic.Bool
 	// podCgroupID returns the cgroup ID of a pod cgroup path (replaced in tests).
@@ -1397,21 +1404,47 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 		ref   sandboxpolicy.NRIPod
 		facts sandboxpolicy.PodFacts
 	}
+	// A static pod joined under its NRI (kubelet) UID is listed as its
+	// mirror pod, under the API UID (Copilot #1165 4797461161). Only a
+	// mirror pod with the static pod's own namespace and name (from the NRI
+	// payload), the only one on this node to name its kubelet UID, stands
+	// for it: any API pod can carry the mirror annotation (rev-b review of
+	// round 6, HIGH).
+	listed := map[types.UID]bool{}
+	for _, b := range scheduled {
+		listed[b.PodUID] = true
+	}
+	var static map[types.UID]types.UID // API UID -> kubelet UID
+	for uid, id := range candidates {
+		if !listed[uid] && id.Name != "" {
+			static = s.staticPodMirrors(ctx, candidates, epoch)
+			break
+		}
+	}
 	pods := map[types.UID]*pod{}
 	var order []types.UID
 	for _, b := range scheduled {
-		if _, candidate := candidates[b.PodUID]; !candidate {
-			continue
-		}
 		if _, planned := plans[b.PodUID]; planned {
 			continue
 		}
-		p := pods[b.PodUID]
+		uid := b.PodUID
+		if _, candidate := candidates[uid]; !candidate {
+			if uid = static[b.PodUID]; uid == "" {
+				continue
+			}
+		}
+		p := pods[uid]
 		if p == nil {
-			p = &pod{ref: sandboxpolicy.NRIPod{UID: b.PodUID, Namespace: b.Namespace, Name: b.PodName},
+			p = &pod{ref: sandboxpolicy.NRIPod{UID: uid, Namespace: b.Namespace, Name: b.PodName},
 				facts: sandboxpolicy.PodFacts{UID: b.PodUID, Labels: b.PodLabels, NamespaceLabels: b.NamespaceLabels}}
-			pods[b.PodUID] = p
-			order = append(order, b.PodUID)
+			if uid != b.PodUID {
+				// Classified as ClassifyPod classifies a static pod: from
+				// its mirror pod, which names the kubelet UID.
+				p.ref.Annotations = map[string]string{configSourceAnnotation: "file"}
+				p.facts.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: string(uid)}
+			}
+			pods[uid] = p
+			order = append(order, uid)
 		}
 		p.facts.Containers = append(p.facts.Containers, sandboxpolicy.PodContainer{Name: b.ContainerName, Kind: b.Kind})
 	}
@@ -1432,6 +1465,77 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 			gate.unmarkDeselected(uid, c.Seq)
 		}
 	}
+}
+
+// configSourceAnnotation is the kubelet's pod source annotation: a value
+// other than "api" marks a static pod (sandboxpolicy.ClassifyPod).
+const configSourceAnnotation = "kubernetes.io/config.source"
+
+// staticPodMirrors maps the mirror pod (API UID) of each NRI candidate that
+// is a static pod to the candidate's kubelet UID. A mirror pod counts only
+// when its kubernetes.io/config.mirror names the candidate, it is on this
+// node, its namespace and name are the candidate's NRI ones, and no other
+// API pod names that kubelet UID: a claim by any other pod, or more than one
+// claim, maps nothing (no unmark: fail-closed). The mirror annotations are
+// read once per input epoch (mirrorCache): without the informer that is an
+// API List. A failed read maps nothing.
+func (s *Service) staticPodMirrors(ctx context.Context, candidates map[types.UID]nriIdentity, epoch uint64) map[types.UID]types.UID {
+	// As the NRI path: the pod is looked up by the runtime's own namespace
+	// and name, and only then is its annotation checked.
+	byName := map[nriIdentity]*corev1.Pod{}
+	claims := map[types.UID]int{}
+	for _, pod := range s.mirrorPods(ctx, epoch) {
+		byName[nriIdentity{Namespace: pod.Namespace, Name: pod.Name}] = pod
+		claims[types.UID(pod.Annotations[corev1.MirrorPodAnnotationKey])]++
+	}
+	out := map[types.UID]types.UID{}
+	for uid, id := range candidates {
+		if id.Name == "" {
+			continue
+		}
+		pod := byName[id]
+		if pod == nil || types.UID(pod.Annotations[corev1.MirrorPodAnnotationKey]) != uid || claims[uid] != 1 {
+			continue
+		}
+		out[pod.UID] = uid
+	}
+	return out
+}
+
+// mirrorPods are the pods of this node that carry a mirror annotation, read
+// at most once per input epoch (a mirror annotation never changes; a new
+// pod bumps the epoch).
+func (s *Service) mirrorPods(ctx context.Context, epoch uint64) []*corev1.Pod {
+	if s.mirrorCache.ok && s.mirrorCache.epoch == epoch {
+		return s.mirrorCache.pods
+	}
+	var pods []*corev1.Pod
+	switch {
+	case s.pods != nil:
+		listed, err := s.pods.Core().V1().Pods().Lister().List(labels.Everything())
+		if err != nil {
+			return nil
+		}
+		pods = listed
+	case s.options.Kubernetes != nil && s.options.NodeName != "":
+		list, err := s.options.Kubernetes.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("spec.nodeName", s.options.NodeName).String()})
+		if err != nil {
+			return nil
+		}
+		for i := range list.Items {
+			pods = append(pods, &list.Items[i])
+		}
+	default:
+		return nil
+	}
+	var out []*corev1.Pod
+	for _, pod := range pods {
+		if pod.Spec.NodeName == s.options.NodeName && pod.Annotations[corev1.MirrorPodAnnotationKey] != "" {
+			out = append(out, pod)
+		}
+	}
+	s.mirrorCache.epoch, s.mirrorCache.pods, s.mirrorCache.ok = epoch, out, true
+	return out
 }
 
 // bindGatePodPlans is the start gate's end of bindPodPlans: it merges the
