@@ -39,9 +39,10 @@ var ErrNotHealable = errors.New("faults cannot heal in place")
 
 // ErrUncheckedWriteOwed: a heal could not write a binding's unchecked entry,
 // so the pinned entry may still carry a check (bindingRingChecked) that no
-// longer holds. A new instance would adopt it: the owner must not replace
-// the instance (ErrNotHealable) while this error is returned, and retries
-// the heal instead.
+// longer holds. The heal fails (no rebase) and the next one retries. A new
+// instance never trusts that check (only a Strict pending entry can owe one,
+// and bind never trusts an adopted Strict pending entry's check), so a
+// replacement is safe.
 var ErrUncheckedWriteOwed = errors.New("an unchecked binding entry is still owed")
 
 // SlotState matches struct slot_state in ../slots.h: generation << 1 |

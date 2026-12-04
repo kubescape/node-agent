@@ -884,3 +884,73 @@ func TestHealWritesOwedEntryOfUnarmableBinding(t *testing.T) {
 		t.Fatalf("entry %+v, pending %v", v, f.b.uncheckPending[id])
 	}
 }
+
+// An adopted Strict pending entry's bindingRingChecked is never trusted: an
+// earlier instance may have owed its unchecked write (uncheckPending) when it
+// was replaced or stopped. A take-over walks it as a new Strict binding: a held
+// ring refuses it, and the entry restored is unchecked and unconfirmed.
+func TestAdoptedPendingCheckIsNotTrusted(t *testing.T) {
+	id := parentIdentity.CgroupID
+	stale := bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers | bindingRingChecked}
+	for _, ring := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ring held %v", ring), func(t *testing.T) {
+			f := newPublishFixtureWith(t, func(f *publishFixture) { f.members.data[id] = stale })
+			f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+			f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return ring, nil }
+			err := f.b.Bind(pendingMark(true))
+			v := f.members.data[id].(bindingValue)
+			if ring {
+				if !errors.Is(err, ErrIoUringHeld) || v.Flags&bindingRingChecked != 0 || v.Flags&bindingStrict == 0 || f.b.RingUnconfirmed(PendingSlot) != 1 {
+					t.Fatalf("a held ring refuses the take-over: %v, entry %+v, unconfirmed %d", err, v, f.b.RingUnconfirmed(PendingSlot))
+				}
+				return
+			}
+			if err != nil || v.Flags&bindingRingChecked == 0 || f.b.RingUnconfirmed(PendingSlot) != 0 {
+				t.Fatalf("a walk with no ring confirms it: %v, entry %+v", err, v)
+			}
+		})
+	}
+}
+
+// A startup take-over of an adopted Strict pending entry whose tasks hold a
+// ring does not stop the start (a replacement of an instance that enforces
+// nothing must not be blocked): the binding is kept, its entry unchecked,
+// and it is unconfirmed until a walk finds no ring.
+func TestStartKeepsDistrustedPendingTakeOverWithRing(t *testing.T) {
+	pending := ContainerIdentity{Runtime: "parent", ID: "uid-9", CgroupID: 77, CgroupPath: "/workloads.slice/parent-uid-9"}
+	mark := Binding{Container: pending, Slot: PendingSlot, Strict: true, Subtree: true, RuntimeHelpers: true}
+	b, policy, members, _ := newFixture(t, func(Map) error { return nil })
+	b.desired[selector(pending)] = mark
+	b.armExisting = func(Map, string) error { return nil }
+	b.recordCreds = func(cgroup uint64, _ string, _, _ uint32) (bool, error) { return cgroup == pending.CgroupID, nil }
+	stale := bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers | bindingRingChecked}
+	members.data[pending.CgroupID] = stale
+	b.adopted[pending.CgroupID] = stale
+	if err := b.start(policy, members, &fakeMap{typ: ebpf.TaskStorage}, nil, nil); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if v := members.data[pending.CgroupID].(bindingValue); v.Flags&bindingRingChecked != 0 || v.Flags&bindingStrict == 0 {
+		t.Fatalf("entry %+v", v)
+	}
+	if c := b.active[pending.CgroupID]; c != mark || b.RingUnconfirmed(PendingSlot) != 1 || b.ringChecked[pending.CgroupID] {
+		t.Fatalf("active %+v, unconfirmed %d", c, b.RingUnconfirmed(PendingSlot))
+	}
+}
+
+// An adopted entry on a real slot keeps its trusted check (its owed writes
+// never exist: only a Strict pending binding's walk leaves credentials
+// unrecorded).
+func TestAdoptedRealSlotCheckIsTrusted(t *testing.T) {
+	id := parentIdentity.CgroupID
+	f := newPublishFixtureWith(t, func(f *publishFixture) {
+		f.members.data[id] = bindingValue{Slot: 1, Flags: bindingStrict | bindingRingChecked}
+	})
+	if err := f.b.Publish(f.publication(1, 10, true)); err != nil {
+		t.Fatal(err)
+	}
+	f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+	f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return true, nil }
+	if err := f.b.Bind(Binding{Container: parentIdentity, Slot: 1}); err != nil {
+		t.Fatalf("a checked real-slot entry is trusted: %v", err)
+	}
+}
