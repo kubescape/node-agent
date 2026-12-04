@@ -772,6 +772,15 @@ func TestS5ContainerInPodCgroup(t *testing.T) {
 		{"/kubepods/besteffort/podu", "/kubepods/besteffort/podu/../x", true},
 		{"", "/kubepods/besteffort/podu/abc", true},
 		{"/kubepods/besteffort/podu", "", true},
+		// Copilot #1176 4799235793: the kubelet's systemd driver passes the
+		// expanded absolute pod slice, and the container is systemd.
+		{"/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podu.slice", "kubepods-besteffort-podu.slice:cri-containerd:abc", false},
+		{"/kubepods.slice/kubepods-besteffort-podu.slice", "kubepods-besteffort-podu.slice:cri-containerd:abc", true},                                   // not the slice's expansion
+		{"/x.slice/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podu.slice", "kubepods-besteffort-podu.slice:cri-containerd:abc", true}, // not the slice's expansion
+		{"/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podu.slice", "kubepods-besteffort-podother.slice:cri-containerd:abc", true},     // another slice
+		{"/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podu.slice", "kubepods-besteffort-podu.slice::abc", true},                       // no prefix
+		{"/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podu.slice/", "kubepods-besteffort-podu.slice:cri-containerd:abc", true},        // not clean
+		{"/kubepods.slice/kubepods-besteffort.slice/kubepods--besteffort-podu.slice", "kubepods--besteffort-podu.slice:cri-containerd:abc", true},       // empty slice level
 	} {
 		pod := &api.PodSandbox{Linux: &api.LinuxPodSandbox{CgroupParent: tc.parent}}
 		ctr := &api.Container{Linux: &api.LinuxContainer{CgroupsPath: tc.path}}

@@ -825,6 +825,10 @@ func (p *Plugin) RemovePodSandbox(ctx context.Context, pod *api.PodSandbox) erro
 //   - systemd: the container's CgroupsPath is "<slice>:<prefix>:<name>"; it
 //     has its own scope when <slice> is the pod's CgroupParent and
 //     <prefix>, <name> are set.
+//     The kubelet's systemd driver may pass the parent as the expanded
+//     absolute path of the slice (/a.slice/a-b.slice/a-b-c.slice, which
+//     containerd forwards as is): it counts as its slice only when it is
+//     exactly that expansion (Copilot #1176 4799235793).
 //   - cgroupfs: the container's CgroupsPath is a path; it has its own
 //     cgroup when its parent directory is the pod's CgroupParent.
 func ContainerInPodCgroup(pod *api.PodSandbox, ctr *api.Container) bool {
@@ -833,11 +837,39 @@ func ContainerInPodCgroup(pod *api.PodSandbox, ctr *api.Container) bool {
 	if parent == "" || cpath == "" {
 		return true
 	}
+	if strings.HasPrefix(parent, "/") && strings.Contains(cpath, ":") {
+		// A systemd container under an absolute parent: the parent must be
+		// its last element's systemd expansion, then compares as that slice.
+		slice := path.Base(parent)
+		if expanded, ok := systemdSlicePath(slice); !ok || expanded != parent {
+			return true
+		}
+		parent = slice
+	}
 	if strings.HasPrefix(parent, "/") {
 		return path.Clean(cpath) != cpath || path.Dir(cpath) != parent || cpath == parent
 	}
 	parts := strings.Split(cpath, ":")
 	return len(parts) != 3 || parts[0] != parent || parts[1] == "" || parts[2] == ""
+}
+
+// systemdSlicePath expands a systemd slice name to its cgroup path as
+// systemd does: a-b-c.slice is /a.slice/a-b.slice/a-b-c.slice. A name that
+// is not a slice, has an empty level, or holds "/" or ":" is refused.
+func systemdSlicePath(slice string) (string, bool) {
+	name, ok := strings.CutSuffix(slice, ".slice")
+	if !ok || name == "" || strings.ContainsAny(name, "/:") {
+		return "", false
+	}
+	parts := strings.Split(name, "-")
+	dir := ""
+	for i := range parts {
+		if parts[i] == "" {
+			return "", false
+		}
+		dir += "/" + strings.Join(parts[:i+1], "-") + ".slice"
+	}
+	return dir, true
 }
 
 // admitContainer is CreateContainer (mark set) and StartContainer.
