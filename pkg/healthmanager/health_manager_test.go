@@ -2,6 +2,7 @@ package healthmanager
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	_ "net/http/pprof"
@@ -118,4 +119,28 @@ func TestNewServer_ServesOnlyProbes(t *testing.T) {
 		srv.Handler.ServeHTTP(w, req)
 		assert.Equal(t, want, w.Code, path)
 	}
+}
+
+func TestLivenessProbe_Checks(t *testing.T) {
+	hm := NewHealthManager()
+	var failing error
+	hm.AddLivenessCheck("ok", func() error { return nil })
+	hm.AddLivenessCheck("container-hook", func() error { return failing })
+
+	probe := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/livez", nil)
+		w := httptest.NewRecorder()
+		hm.livenessProbe(w, req)
+		return w
+	}
+
+	assert.Equal(t, http.StatusOK, probe().Code)
+
+	failing = errors.New("gatekeeper lost")
+	w := probe()
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.Contains(t, w.Body.String(), "container-hook: gatekeeper lost")
+
+	failing = nil
+	assert.Equal(t, http.StatusOK, probe().Code)
 }
