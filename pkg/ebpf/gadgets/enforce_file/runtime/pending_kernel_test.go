@@ -22,7 +22,8 @@ import (
 
 // Same fixture and environment as runtime_kernel_test.go.
 // TestForkMarkFaultErrno needs FILE_HELPER_BINARY with a `fork -` command
-// (one fork, the child exits; on failure "fork -: <strerror>", exit 1).
+// (one fork, the child exits; on failure "fork -: <strerror>", exit 1). It
+// skips without one, but fails when CI is set.
 
 // pinnedBinding reads the kernel entry of a cgroup in the section's pinned
 // binding map: its slot and flags (struct sandbox_binding, ../../common/bindings.h).
@@ -245,6 +246,10 @@ func TestForkMarkFaultErrno(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f := newKernelFixture(t)
 			if helper == "" {
+				// A CI run must not pass without checking the errno.
+				if os.Getenv("CI") != "" {
+					t.Fatal("FILE_HELPER_BINARY is not set: CI must check the fork errno")
+				}
 				t.Skip("FILE_HELPER_BINARY is not set")
 			}
 			compiled, err := filepolicy.CompileSlots([][]filepolicy.Document{{labDocument("fork-errno-"+mode, mode)}}, 1)
