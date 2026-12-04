@@ -33,6 +33,11 @@ type gateInstance struct {
 	// ringHeld: the cgroups whose bind walk does not pass the io_uring
 	// check (a held ring); a bind of any other cgroup passes it.
 	ringHeld map[uint64]bool
+	// armed counts the walks that arm a cgroup's tasks (a binding without
+	// SkipArming); checked counts S1's check-only walks: a same-value
+	// re-bind of an unconfirmed SkipArming Strict binding records and checks
+	// without arming (enforcement.Bindings.checkOnly).
+	armed, checked map[uint64]int
 	// binds counts the binds per cgroup; health counts SlotHealth calls.
 	binds  map[uint64]int
 	health int
@@ -57,6 +62,13 @@ func (i *gateInstance) Bind(b enforcement.Binding) error {
 	}
 	if e, ok := i.entries[cgroup]; ok && !i.adopted[cgroup] && e.Container != b.Container {
 		return errors.New("cgroup identity conflicts with active binding")
+	}
+	previous, had := i.entries[cgroup]
+	switch {
+	case !b.SkipArming:
+		i.count(&i.armed, cgroup)
+	case had && previous == b && i.class(b) && i.unconfirmed[cgroup]:
+		i.count(&i.checked, cgroup)
 	}
 	i.entries[cgroup], i.binds[cgroup] = b, i.binds[cgroup]+1
 	delete(i.adopted, cgroup)
@@ -86,6 +98,13 @@ func (i *gateInstance) Unbind(c enforcement.ContainerIdentity) error {
 		delete(i.bound, c.CgroupID)
 	}
 	return i.unbindErr
+}
+
+func (i *gateInstance) count(m *map[uint64]int, cgroup uint64) {
+	if *m == nil {
+		*m = map[uint64]int{}
+	}
+	(*m)[cgroup]++
 }
 
 // CgroupRingUnconfirmed follows enforcement.Bindings.CgroupRingUnconfirmed:
@@ -2046,6 +2065,46 @@ func TestUnconfirmedPendingMark(t *testing.T) {
 	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}); err != nil || i.binds[podCgroup] != walked {
 		t.Fatalf("a confirmed mark is not bound again: %v %d -> %d", err, walked, i.binds[podCgroup])
 	}
+	// rev-c LOW: the privilege section arms, so the pod mark is SkipArming.
+	// Its re-walk is S1's check-only walk (cda2148b): a held ring keeps it
+	// unconfirmed, a closed one confirms it, and no task is ever armed.
+	t.Run("SkipArming mark: check-only walk", func(t *testing.T) {
+		b, e := newGate(t)
+		i := e.last()
+		if !b.section.arming {
+			t.Fatal("the privilege section arms")
+		}
+		i.ringHeld = map[uint64]bool{podCgroup: true}
+		mustMark(t, b, strictPlan, seq(5, 5))
+		if !i.entries[podCgroup].SkipArming {
+			t.Fatalf("a pod mark of an arming section is SkipArming: %+v", i.entries[podCgroup])
+		}
+		if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State != sandboxpolicy.PodSectionFaulted {
+			t.Fatalf("unconfirmed: %+v", c)
+		}
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(5, 5)); err != nil {
+			t.Fatal(err)
+		}
+		if i.checked[podCgroup] != 1 || !i.CgroupRingUnconfirmed(podCgroup) {
+			t.Fatalf("a held ring keeps it unconfirmed after a check-only walk: checks %d", i.checked[podCgroup])
+		}
+		if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State != sandboxpolicy.PodSectionFaulted {
+			t.Fatalf("still unconfirmed: %+v", c)
+		}
+		delete(i.ringHeld, podCgroup)
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(5, 5)); err != nil {
+			t.Fatal(err)
+		}
+		if i.checked[podCgroup] != 2 || i.CgroupRingUnconfirmed(podCgroup) {
+			t.Fatalf("the next check-only walk confirms it: checks %d", i.checked[podCgroup])
+		}
+		if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State != sandboxpolicy.PodSectionPending || !c.Strict {
+			t.Fatalf("Pending and Strict: %+v", c)
+		}
+		if i.armed[podCgroup] != 0 {
+			t.Fatalf("no task is armed: %d", i.armed[podCgroup])
+		}
+	})
 	t.Run("Audit mark", func(t *testing.T) {
 		b, e := newGate(t)
 		i := e.last()
