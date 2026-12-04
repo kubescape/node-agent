@@ -556,6 +556,25 @@ func (b *Bindings) bind(c Binding) error {
 	if b.armed != nil && !c.SkipArming {
 		newStrict := strict && !wasChecked
 		if err := b.arm(c, newStrict); err != nil {
+			// The walk of this cgroup found tasks whose credentials the
+			// record lacks (the program counted nothing: PendingSlot). No
+			// pending or adopted entry restored or kept below claims a
+			// check (bindingRingChecked); a Strict one is unconfirmed. A
+			// previous binding on a real slot keeps its check: its own
+			// failed records are counted as faults of its slot.
+			unrecorded := errors.Is(err, ErrCredUnrecorded)
+			uncheckPrevious := unrecorded && previous.Slot == PendingSlot && b.classOf(previous)
+			if checked && unrecorded {
+				// The entry written for c carries bindingRingChecked (the
+				// previous check), but c's walk found tasks whose
+				// credentials the record lacks. If that entry stays (a
+				// failed undo, keepFailed), it is unchecked and
+				// unconfirmed, and a heal writes the unchecked value
+				// (uncheckPending). A successful undo or restore writes
+				// the entry it restores and clears uncheckPending.
+				checked = false
+				b.uncheckPending[id.CgroupID] = true
+			}
 			if bound && errors.Is(err, ErrIoUringHeld) && b.value(previous) == b.value(c) {
 				// A re-bind of the same value (a refresh of an unconfirmed
 				// binding): the entry already holds that value, so there is
@@ -574,20 +593,37 @@ func (b *Bindings) bind(c Binding) error {
 			}
 			if bound && !errors.Is(err, ErrContainerGone) {
 				// Undo the move, so a retry moves and arms again.
-				if perr := b.members.Put(id.CgroupID, b.kernelValue(previous, b.ringChecked[id.CgroupID])); perr != nil {
+				prevChecked := b.ringChecked[id.CgroupID] && !uncheckPrevious
+				if perr := b.members.Put(id.CgroupID, b.kernelValue(previous, prevChecked)); perr != nil {
 					b.keepFailed(c, checked)
 					return errors.Join(err, perr)
+				}
+				// The previous entry is back as the state holds it.
+				delete(b.uncheckPending, id.CgroupID)
+				if uncheckPrevious {
+					// A Strict pending previous binding is restored
+					// unchecked and unconfirmed, also when it does not arm
+					// (SkipArming): a re-bind that arms walks it again; a
+					// heal cannot (ErrNotHealable).
+					b.setRingChecked(id.CgroupID, false)
+					b.ringUnconfirmed[id.CgroupID] = true
+					return err
 				}
 				b.markUnchecked(id.CgroupID, previous, b.classOf(previous), b.ringChecked[id.CgroupID])
 				return err
 			}
 			if wasAdopted && !errors.Is(err, ErrContainerGone) {
 				// Keep the entry the state had, so the container stays
-				// protected until a retry binds it.
+				// protected until a retry binds it; without the check after
+				// an unrecorded walk (unconfirmed by markUnchecked below).
+				if unrecorded {
+					adopted.Flags &^= bindingRingChecked
+				}
 				if perr := b.members.Put(id.CgroupID, adopted); perr != nil {
 					b.keepFailed(c, checked)
 					return errors.Join(err, perr)
 				}
+				delete(b.uncheckPending, id.CgroupID) // the adopted entry is back
 				b.adopted[id.CgroupID] = adopted
 				b.markUnchecked(id.CgroupID, c, adopted.Flags&bindingStrict != 0,
 					adopted.Flags&bindingRingChecked != 0 && !b.credsPurged)
