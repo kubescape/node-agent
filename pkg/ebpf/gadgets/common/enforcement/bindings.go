@@ -608,9 +608,16 @@ func (b *Bindings) bind(c Binding) error {
 		((b.armed != nil && !c.SkipArming) || (c.SkipArming && !wasChecked && b.walksCreds()))
 	if prechecked {
 		newStrict := !wasChecked
-		check := func() error { return b.arm(c, newStrict) }
+		// The walk runs with the pending entry's semantics (Strict,
+		// PendingSlot), the entry still in force: a credential the record
+		// cannot hold (full, over quota) is then an error
+		// (ErrCredUnrecorded, pendingRecordFault), never a fault of c's
+		// slot that would let the move publish without the credentials.
+		probe := c
+		probe.Slot, probe.Strict = PendingSlot, true
+		check := func() error { return b.arm(probe, newStrict) }
 		if c.SkipArming {
-			check = func() error { return b.scan(c) }
+			check = func() error { return b.scan(probe) }
 		}
 		if err := check(); err != nil {
 			if errors.Is(err, ErrContainerGone) {
@@ -626,7 +633,7 @@ func (b *Bindings) bind(c Binding) error {
 			// Nothing was published: the pending entry is as it was, now
 			// unconfirmed (it walked, the walk refused c or failed), with
 			// c as the move a heal retries when a move was deferred.
-			if hadMove && errors.Is(err, ErrIoUringHeld) {
+			if hadMove && (errors.Is(err, ErrIoUringHeld) || errors.Is(err, ErrCredUnrecorded)) {
 				b.moves[id.CgroupID] = c
 			}
 			b.setRingChecked(id.CgroupID, false)
@@ -1367,6 +1374,30 @@ func (b *Bindings) keepUnrecorded(c Binding) error {
 	return nil
 }
 
+// keepRefusedMove keeps the adopted Strict pending entry v when a startup
+// move to c (another slot) was refused: the pending entry stays as the kernel
+// holds it, never moved before the check passes (it denies more than c's
+// policy). It becomes an active Strict pending binding with the entry's
+// flags under c's identity, unchecked and unconfirmed, and c is recorded
+// (moves): a heal of c's slot (or a node heal) binds c again once the ring is
+// closed and the record has room, which moves it (retryMoves); a bind or
+// unbind of the cgroup by the owner replaces it. The kernel's flags come from
+// the entry (what it enforces); the identity and SkipArming, which the kernel
+// does not hold, from c: a binding that must not arm (a parent cgroup binding,
+// its runtime helpers exempt) stays one, so a heal takes the check-only path
+// for it, never healArm. Called with mu held.
+func (b *Bindings) keepRefusedMove(c Binding, v bindingValue) error {
+	kept := Binding{Container: c.Container, Slot: PendingSlot, Strict: true, SkipArming: c.SkipArming,
+		Subtree: v.Flags&bindingSubtree != 0, RuntimeHelpers: v.Flags&bindingRuntimeHelpers != 0}
+	if err := b.keepUnrecorded(kept); err != nil {
+		return err
+	}
+	// The owner records c on its slot: that slot is not healthy until a
+	// heal moves the cgroup there.
+	b.moves[c.Container.CgroupID] = c
+	return nil
+}
+
 // start writes and freezes the policy before any binding is written.
 func (b *Bindings) start(policy Map, members BindingMap, armed Map, faults, witness FaultMap) error {
 	b.mu.Lock()
@@ -1428,8 +1459,17 @@ func (b *Bindings) start(policy Map, members BindingMap, armed Map, faults, witn
 		distrusted := adopted && v.Flags&bindingStrict != 0 &&
 			(v.Slot == PendingSlot || b.ringUnconfirmed[c.Container.CgroupID])
 		err := b.bind(c)
+		refused := errors.Is(err, ErrIoUringHeld) || errors.Is(err, ErrCredUnrecorded)
 		switch {
+		case distrusted && refused && v.Slot == PendingSlot && c.Slot != PendingSlot:
+			// A move off an adopted Strict pending entry that the preflight
+			// refused (a held ring, or credentials the record cannot
+			// hold). Not a start failure: the pending entry is kept and c
+			// recorded (keepRefusedMove), never c installed.
+			err = b.keepRefusedMove(c, v)
 		case errors.Is(err, ErrCredUnrecorded):
+			// A Strict pending c whose walk could not record every task
+			// (only a walk with pending semantics reports it).
 			err = b.keepUnrecorded(c)
 		case distrusted && errors.Is(err, ErrIoUringHeld) && c.Slot == PendingSlot && c.Strict:
 			// The take-over found a ring. Not a start failure: a
@@ -1443,29 +1483,6 @@ func (b *Bindings) start(policy Map, members BindingMap, armed Map, faults, witn
 			// c's, kept as the kernel holds it, unchecked and unconfirmed;
 			// a heal of its slot walks it and confirms it.
 			err = b.keepUnrecorded(c)
-		case distrusted && errors.Is(err, ErrIoUringHeld):
-			// The same for a move off an adopted Strict pending entry:
-			// the pending entry is kept as the kernel holds it, never
-			// moved before the check passes (it denies more than c's
-			// policy). It becomes an
-			// active Strict pending binding with the entry's flags under
-			// c's identity, unchecked and unconfirmed, and c is recorded
-			// (moves): a heal of c's slot (or a node heal) binds c again
-			// once the ring is closed, which moves it (retryMoves); a bind
-			// or unbind of the cgroup by the owner replaces it.
-			// The kernel's flags come from the entry (what it enforces);
-			// the identity and SkipArming, which the kernel does not hold,
-			// from c: a binding that must not arm (a parent cgroup binding,
-			// its runtime helpers exempt) stays one, so a heal takes the
-			// check-only path for it, never healArm.
-			kept := Binding{Container: c.Container, Slot: PendingSlot, Strict: true, SkipArming: c.SkipArming,
-				Subtree: v.Flags&bindingSubtree != 0, RuntimeHelpers: v.Flags&bindingRuntimeHelpers != 0}
-			err = b.keepUnrecorded(kept)
-			if err == nil && kept != c {
-				// The owner records c on its slot: that slot is not
-				// healthy until a heal moves the cgroup there.
-				b.moves[c.Container.CgroupID] = c
-			}
 		}
 		if err != nil && !errors.Is(err, ErrContainerGone) {
 			return b.recordError(err)
