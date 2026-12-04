@@ -483,12 +483,17 @@ func pidAliveWith(pidfdOpen func(pid, flags int) (int, error), pid uint32) bool 
 	return true
 }
 
-// HoldsMark reports whether the gate holds a plan (a mark) for the pod.
+// HoldsMark reports whether the gate holds a mark or binding for the pod
+// that an unmark must remove: a plan (a mark) in its entry, or a binding a
+// refresh sent that the backend may still hold (gate.sent; Copilot #1176
+// 4800270715: a refresh can bind the pod before it has an NRI plan, and
+// Unmark must then remove that binding, not report success with nothing
+// done). The pod gate's Unmark unmarks every such owner cgroup.
 func (n *nriGate) HoldsMark(uid types.UID) bool {
 	n.gate.podMu.Lock()
 	defer n.gate.podMu.Unlock()
 	p := n.gate.pods[uid]
-	return p != nil && !p.released && len(p.plan.Policies) > 0
+	return p != nil && !p.released && len(p.plan.Policies) > 0 || len(n.gate.sent[uid]) > 0
 }
 
 // HeldMarkStrict reports whether the mark held for the pod may be Strict
