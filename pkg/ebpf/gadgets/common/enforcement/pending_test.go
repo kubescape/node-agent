@@ -643,3 +643,42 @@ func TestStartKeepsUnrecordedPendingBinding(t *testing.T) {
 		t.Fatal("another walk error still fails the start")
 	}
 }
+
+// A failed write of the unchecked entry stays pending: the pinned entry may
+// still carry bindingRingChecked, which a replacement instance would trust.
+// Every heal writes it again and fails until the write succeeds, also when
+// the walk finds a held ring (a heal that otherwise succeeds).
+func TestHealRetriesUncheckedEntryWrite(t *testing.T) {
+	f := newPublishFixture(t)
+	f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+	f.b.witness = fakeWitness{0: 2}
+	f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+	if err := f.b.Bind(pendingMark(true)); err != nil {
+		t.Fatal(err)
+	}
+	entry := func() bindingValue { return f.members.data[parentIdentity.CgroupID].(bindingValue) }
+	if entry().Flags&bindingRingChecked == 0 {
+		t.Fatalf("a bind with every credential recorded is checked: %+v", entry())
+	}
+	// The walk leaves credentials unrecorded and the unchecked write fails.
+	unrecordedAt(f.b, map[uint64]bool{parentIdentity.CgroupID: true})
+	f.members.putErr = errors.New("map busy")
+	if err := f.b.HealNode(); !errors.Is(err, ErrCredUnrecorded) || !strings.Contains(err.Error(), "map busy") {
+		t.Fatalf("first heal: %v", err)
+	}
+	// The ring is now held: the walk alone would let the heal succeed.
+	f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return true, nil }
+	if err := f.b.HealNode(); err == nil || !strings.Contains(err.Error(), "map busy") || f.b.nodeFaultBase != 0 {
+		t.Fatalf("a heal with the unchecked write still pending must fail: %v (base %d)", err, f.b.nodeFaultBase)
+	}
+	if entry().Flags&bindingRingChecked == 0 {
+		t.Fatal("fixture: the failed writes must leave the stale flag")
+	}
+	f.members.putErr = nil
+	if err := f.b.HealNode(); err != nil || f.b.nodeFaultBase != 2 {
+		t.Fatalf("the write succeeds, the held ring keeps the binding unconfirmed: %v (base %d)", err, f.b.nodeFaultBase)
+	}
+	if entry().Flags&bindingRingChecked != 0 || f.b.RingUnconfirmed(PendingSlot) != 1 || f.b.uncheckPending[parentIdentity.CgroupID] {
+		t.Fatalf("entry %+v, unconfirmed %d, pending %v", entry(), f.b.RingUnconfirmed(PendingSlot), f.b.uncheckPending[parentIdentity.CgroupID])
+	}
+}
