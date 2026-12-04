@@ -1543,6 +1543,97 @@ func TestGateStrictRecordCoversAStrictMark(t *testing.T) {
 	}
 }
 
+// Copilot #1162 round 4 (4796260725): an in-place heal whose replay of a
+// pending mark fails leaves the record bindPending while the old Strict mark
+// stays in the kernel (adopted). A move then removes that old cgroup's entry
+// (or owes its unbind, oldPod) before it binds the new cgroup: never an
+// orphaned mark.
+func TestMoveAfterAFailedReplayUnbindsTheOldCgroup(t *testing.T) {
+	ctx := context.Background()
+	key, _ := Combination(strictPlan)
+	moved := testPodBinding("u", podCgroup+1, strictPlan)
+	for _, unbindFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unbind fails %v", unbindFails), func(t *testing.T) {
+			b, e := newGate(t)
+			mustMark(t, b, strictPlan, seq(5, 5))
+			e.last().readyErr = errors.New("link detached")
+			e.onStart = func(i *gateInstance) { i.bindErr = map[uint64]error{podCgroup: errors.New("map full")} }
+			if err := b.Prepare(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			i := e.last()
+			if p := b.pods["u"]; !p.bindPending || !p.pendingMark || !i.adopted[podCgroup] || !i.entries[podCgroup].Strict {
+				t.Fatalf("a failed replay keeps the adopted Strict mark: %+v %v", p, i.adopted[podCgroup])
+			}
+			i.bindErr = nil
+			if _, ok := b.slots[key]; !ok {
+				t.Fatal("the mark's plan slot is published")
+			}
+			if unbindFails {
+				i.unbindBeforeErr = errors.New("unbind")
+				if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{moved}, seq(6, 6)); err == nil {
+					t.Fatal("the old cgroup's unbind fails")
+				}
+				p := b.pods["u"]
+				if p.oldPod == nil || p.oldPod.CgroupID != podCgroup || i.binds[podCgroup+1] != 0 {
+					t.Fatalf("the old cgroup's unbind is owed: %+v", p)
+				}
+				if _, ok := i.entries[podCgroup]; !ok {
+					t.Fatal("the old mark stays until its unbind succeeds")
+				}
+				i.unbindBeforeErr = nil
+			}
+			if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{moved}, seq(6, 6)); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := i.entries[podCgroup]; ok {
+				t.Fatalf("an orphaned mark on the old cgroup: %+v", i.entries[podCgroup])
+			}
+			if entry := i.entries[podCgroup+1]; entry.Slot != b.slots[key] || b.pods["u"].oldPod != nil {
+				t.Fatalf("the new cgroup is bound: %+v %+v", entry, b.pods["u"])
+			}
+		})
+	}
+}
+
+// rev-b on Copilot #1162 round 4: the same cgroup ID under another path is
+// not a move (an in-place update): the record keeps the identity the kernel
+// holds, nothing is unbound, and the Strict mark stays through a failing
+// bind.
+func TestSameCgroupIDOtherPathIsNotAMove(t *testing.T) {
+	ctx := context.Background()
+	key, _ := Combination(strictPlan)
+	b, e := newGate(t)
+	mustMark(t, b, strictPlan, seq(5, 5))
+	e.last().readyErr = errors.New("link detached")
+	e.onStart = func(i *gateInstance) { i.bindErr = map[uint64]error{podCgroup: errors.New("map full")} }
+	if err := b.Prepare(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	i := e.last()
+	if !i.adopted[podCgroup] || !i.entries[podCgroup].Strict || !b.pods["u"].bindPending {
+		t.Fatalf("a failed replay keeps the adopted Strict mark: %+v", b.pods["u"])
+	}
+	renamed := gatePod(strictPlan)
+	renamed.CgroupPath = "/kubepods/renamed"
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{renamed}, seq(6, 6)); err == nil {
+		t.Fatal("the bind fails")
+	}
+	if entry, ok := i.entries[podCgroup]; !ok || !entry.Strict {
+		t.Fatalf("the live cgroup's Strict mark stays: %+v %v", entry, ok)
+	}
+	if p := b.pods["u"]; p.pod.CgroupPath != "/kubepods/podu" || p.oldPod != nil {
+		t.Fatalf("the record keeps the kernel's identity: %+v", p)
+	}
+	i.bindErr = nil
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{renamed}, seq(6, 6)); err != nil {
+		t.Fatal(err)
+	}
+	if entry := i.entries[podCgroup]; entry.Slot != b.slots[key] || entry.Container.CgroupPath != "/kubepods/podu" {
+		t.Fatalf("bound in place: %+v", entry)
+	}
+}
+
 // A replacement carries a pending mark as a mark (PendingSlot, its class),
 // never as its target slot: in place (a new instance on the same state) and
 // with a new instance's initial bindings.
