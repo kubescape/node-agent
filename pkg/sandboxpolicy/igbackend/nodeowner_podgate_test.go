@@ -30,6 +30,9 @@ type gateInstance struct {
 	unbindErr error
 	// unbindBeforeErr fails an unbind before its entry is deleted.
 	unbindBeforeErr error
+	// ringHeld: the cgroups whose bind walk does not pass the io_uring
+	// check (a held ring); a bind of any other cgroup passes it.
+	ringHeld map[uint64]bool
 	// binds counts the binds per cgroup; health counts SlotHealth calls.
 	binds  map[uint64]int
 	health int
@@ -57,6 +60,14 @@ func (i *gateInstance) Bind(b enforcement.Binding) error {
 	}
 	i.entries[cgroup], i.binds[cgroup] = b, i.binds[cgroup]+1
 	delete(i.adopted, cgroup)
+	if i.ringHeld[cgroup] {
+		if i.unconfirmed == nil {
+			i.unconfirmed = map[uint64]bool{}
+		}
+		i.unconfirmed[cgroup] = true
+	} else {
+		delete(i.unconfirmed, cgroup) // the walk passed the check
+	}
 	if b.Slot != enforcement.PendingSlot {
 		i.bound[cgroup] = b.Slot // the slot is in use (Free refuses it)
 	} else {
@@ -75,6 +86,22 @@ func (i *gateInstance) Unbind(c enforcement.ContainerIdentity) error {
 		delete(i.bound, c.CgroupID)
 	}
 	return i.unbindErr
+}
+
+// CgroupRingUnconfirmed follows enforcement.Bindings.CgroupRingUnconfirmed:
+// true for a cgroup with no entry, and for an adopted Strict pending entry;
+// false for an Audit entry; else whether the last walk failed the check.
+func (i *gateInstance) CgroupRingUnconfirmed(cgroup uint64) bool {
+	e, ok := i.entries[cgroup]
+	switch {
+	case !ok:
+		return true
+	case !i.class(e):
+		return false
+	case i.adopted[cgroup] && e.Slot == enforcement.PendingSlot:
+		return true
+	}
+	return i.unconfirmed[cgroup]
 }
 
 func (i *gateInstance) SlotHealth(slot uint32) error {
@@ -1979,6 +2006,59 @@ func TestSetNRISyncSeqNeverWidensTheProof(t *testing.T) {
 	if b.nriSyncSeq != nil || b.auditRetires(&sandboxpolicy.Seq{Config: 9, Input: 9}) {
 		t.Fatal("a new completion needs its own sequence")
 	}
+}
+
+// pending-unconfirmed (cop-s3's analysis): a Strict pending mark whose io_uring
+// check did not pass is never Pending for ConfirmPod (it would admit a
+// create); while its slot is not ready, each refresh binds the same mark
+// again so the walk re-checks it; once the walk passes, it is Pending again.
+// An Audit mark claims no protection: Pending, and not walked again.
+func TestUnconfirmedPendingMark(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	i.ringHeld = map[uint64]bool{podCgroup: true}
+	mustMark(t, b, strictPlan, seq(5, 5))
+	if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State != sandboxpolicy.PodSectionFaulted || !strings.Contains(c.Reason, "io_uring") {
+		t.Fatalf("an unattested Strict mark is faulted: %+v", c)
+	}
+	if _, ok := b.slots[func() string { k, _ := Combination(strictPlan); return k }()]; ok {
+		t.Fatal("the slot is not ready in this test")
+	}
+	before := i.binds[podCgroup]
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(5, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if i.binds[podCgroup] != before+1 || i.entries[podCgroup].Slot != enforcement.PendingSlot || !i.entries[podCgroup].Strict {
+		t.Fatalf("the refresh walks the same mark again: binds %d -> %d, entry %+v", before, i.binds[podCgroup], i.entries[podCgroup])
+	}
+	if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State != sandboxpolicy.PodSectionFaulted {
+		t.Fatalf("the held ring keeps it unattested: %+v", c)
+	}
+	delete(i.ringHeld, podCgroup) // the ring closes
+	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}); err != nil {
+		t.Fatal(err)
+	}
+	if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State != sandboxpolicy.PodSectionPending || !c.Strict {
+		t.Fatalf("after a passed walk, Pending and Strict: %+v", c)
+	}
+	walked := i.binds[podCgroup]
+	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}); err != nil || i.binds[podCgroup] != walked {
+		t.Fatalf("a confirmed mark is not bound again: %v %d -> %d", err, walked, i.binds[podCgroup])
+	}
+	t.Run("Audit mark", func(t *testing.T) {
+		b, e := newGate(t)
+		i := e.last()
+		i.ringHeld = map[uint64]bool{podCgroup: true}
+		mustMark(t, b, privAuditPlan, seq(5, 5))
+		if c := b.ConfirmPod("u", podCgroup, privAuditPlan); c.State != sandboxpolicy.PodSectionPending || c.Strict {
+			t.Fatalf("an Audit mark claims no protection: %+v", c)
+		}
+		n := i.binds[podCgroup]
+		if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}); err != nil || i.binds[podCgroup] != n {
+			t.Fatalf("an Audit mark is not walked again: %v", err)
+		}
+	})
 }
 
 // A replacement carries a pending mark as a mark (PendingSlot, its class),
