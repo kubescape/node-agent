@@ -59,7 +59,7 @@
 // runs. A delete that fails leaves a stale address: credentials allocated
 // there later are judged, never skipped.
 //
-// Include it after bindings.h and arming.h.
+// Include it after bindings.h, arming.h and verdict.h.
 
 #ifndef __ENFORCEMENT_CREDS_H
 #define __ENFORCEMENT_CREDS_H
@@ -396,6 +396,12 @@ fail:
 			arming_slot_fault(args->slot);
 		else
 			arming_slot_unevaluated(args->slot);
+		// A pending binding (enforcement.PendingSlot) has no slot
+		// counter: both lookups above miss. Its lost coverage counts in
+		// the node-wide section error counter (Audit and Strict alike;
+		// it never blocks here: the owner refuses a Strict pending bind).
+		if (args->slot >= ARMING_FAULT_SLOTS)
+			verdict_count(VERDICT_COUNT_SECTION_ERROR);
 	}
 	return ret | ring;
 }

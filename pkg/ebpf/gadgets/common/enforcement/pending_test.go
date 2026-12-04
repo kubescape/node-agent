@@ -1894,3 +1894,62 @@ func TestRefusedStartMoveKeepsSkipArming(t *testing.T) {
 		t.Fatalf("moved: %+v, active %+v, moves %+v", v, f.b.active[c9.CgroupID], f.b.moves)
 	}
 }
+
+// fullRecordFor models a full credential record (or a binding over its
+// quota): the walk fails for every task, and only a walk with Strict pending
+// semantics reports it (pendingRecordFault); a real slot's failure is a
+// fault the program counts, not an error.
+func fullRecordFor(flags, slot uint32) error {
+	if pendingRecordFault(credFull, flags, slot) {
+		return fmt.Errorf("%w: 1 tasks (record full or over quota)", ErrCredUnrecorded)
+	}
+	return nil
+}
+
+// A move off a Strict pending entry to a Strict real slot, arming or not,
+// whose walk cannot record every credential is refused with the pending
+// entry kept: the preflight walks with the pending entry's semantics, so the
+// failure is an error, not a fault of the destination slot. At start the
+// pending entry is kept too (never c installed), with the move recorded.
+func TestPendingToRealSlotRecordFailureKeepsPending(t *testing.T) {
+	c70 := ContainerIdentity{Runtime: "containerd", ID: "c70", CgroupID: 70, CgroupPath: "/workloads.slice/c70"}
+	pendingValue := bindingValue{Slot: PendingSlot, Flags: bindingStrict | bindingSubtree | bindingRuntimeHelpers}
+	record := func(_ uint64, _ string, flags, slot uint32) (bool, error) { return false, fullRecordFor(flags, slot) }
+	for _, skip := range []bool{false, true} {
+		want := Binding{Container: c70, Slot: 1, Subtree: true, SkipArming: skip}
+		t.Run(fmt.Sprintf("live SkipArming %v", skip), func(t *testing.T) {
+			f := newPublishFixtureWith(t, func(f *publishFixture) {
+				f.state.data[uint32(1)] = slotState(0, 4)
+				f.strictAt[Storage(1, 0)] = true
+				f.members.data[c70.CgroupID] = pendingValue
+				f.armed = &fakeMap{typ: ebpf.TaskStorage}
+			})
+			f.b.recordCreds = record
+			before := puts(*f.members.log)
+			err := f.b.Bind(want)
+			if !errors.Is(err, ErrCredUnrecorded) || f.members.data[c70.CgroupID] != pendingValue || puts(*f.members.log) != before {
+				t.Fatalf("refused, the pending entry kept: %v, %+v", err, f.members.data[c70.CgroupID])
+			}
+			if !f.b.CgroupRingUnconfirmed(c70.CgroupID) {
+				t.Fatal("unconfirmed")
+			}
+		})
+		t.Run(fmt.Sprintf("start SkipArming %v", skip), func(t *testing.T) {
+			f := newPublishFixtureWith(t, func(f *publishFixture) {
+				f.state.data[uint32(1)] = slotState(0, 4)
+				f.strictAt[Storage(1, 0)] = true
+				f.members.data[c70.CgroupID] = pendingValue
+				f.b.desired[selector(c70)] = want
+				f.b.recordCreds = record
+				f.armed = &fakeMap{typ: ebpf.TaskStorage}
+			})
+			if v := f.members.data[c70.CgroupID].(bindingValue); v != pendingValue {
+				t.Fatalf("start keeps the pending entry: %+v", v)
+			}
+			c := f.b.active[c70.CgroupID]
+			if c.Slot != PendingSlot || !c.Strict || c.SkipArming != skip || f.b.moves[c70.CgroupID] != want || f.b.RingUnconfirmed(1) != 1 {
+				t.Fatalf("kept %+v, moves %+v, slot 1 unconfirmed %d", c, f.b.moves, f.b.RingUnconfirmed(1))
+			}
+		})
+	}
+}
