@@ -380,16 +380,81 @@ func TestMarkPodNeverOverwritesARealSlotEntry(t *testing.T) {
 			t.Fatalf("a failed bind is not covered: %v", err)
 		}
 	})
-	t.Run("adopted pending mark", func(t *testing.T) {
+	// Copilot #1162 round 8 (4796954989): a previous run's Strict pending
+	// mark (adopted) is never lowered by an Audit mark without the proof
+	// that retires it (pendingCovered): ErrPolicyEntry, and its entry stays.
+	// A Strict mark takes it over; so does an Audit one once a proof exists.
+	for _, tt := range []struct {
+		name      string
+		plan      sandboxpolicy.Plan
+		gate      bool
+		proof     func(b *PrivilegeBackend)
+		takesOver bool
+	}{
+		{name: "adopted Strict mark, Audit plan, no proof", plan: privAuditPlan},
+		{name: "adopted Strict mark, Audit plan, gate on before Synchronize", plan: privAuditPlan, gate: true},
+		// Owner batch 12: with the gate on, this run's Audit classification
+		// at or after Synchronize's sequence retires the mark; before
+		// Synchronize, before its sequence, without it, incomparable with
+		// it, after a disconnect, or with the gate off, it does not.
+		{name: "adopted Strict mark, Audit plan, gate on, synced, not proven, Audit at Synchronize's sequence", plan: privAuditPlan, gate: true, takesOver: true,
+			proof: func(b *PrivilegeBackend) { b.SetNRISynced(1, nil); b.SetNRISyncSeq(1, seq(1, 1)) }},
+		{name: "adopted Strict mark, Audit plan, gate on, synced, Audit after Synchronize's sequence", plan: privAuditPlan, gate: true, takesOver: true,
+			proof: func(b *PrivilegeBackend) { b.SetNRISynced(1, nil); b.SetNRISyncSeq(1, seq(0, 1)) }},
+		{name: "adopted Strict mark, Audit plan, gate on, pre-Synchronize classification", plan: privAuditPlan, gate: true,
+			proof: func(b *PrivilegeBackend) { b.SetNRISynced(1, nil); b.SetNRISyncSeq(1, seq(2, 2)) }},
+		{name: "adopted Strict mark, Audit plan, gate on, synced, sequence not given", plan: privAuditPlan, gate: true,
+			proof: func(b *PrivilegeBackend) { b.SetNRISynced(1, nil) }},
+		{name: "adopted Strict mark, Audit plan, gate on, incomparable with Synchronize's sequence", plan: privAuditPlan, gate: true,
+			proof: func(b *PrivilegeBackend) { b.SetNRISynced(1, nil); b.SetNRISyncSeq(1, seq(2, 0)) }},
+		{name: "adopted Strict mark, Audit plan, gate on, sequence before the completion", plan: privAuditPlan, gate: true,
+			proof: func(b *PrivilegeBackend) { b.SetNRISyncSeq(1, seq(1, 1)); b.SetNRISynced(1, nil) }},
+		{name: "adopted Strict mark, Audit plan, gate on, disconnected after Synchronize", plan: privAuditPlan, gate: true,
+			proof: func(b *PrivilegeBackend) {
+				b.SetNRISynced(1, nil)
+				b.SetNRISyncSeq(1, seq(1, 1))
+				b.SetNRIDisconnected(1)
+			}},
+		{name: "adopted Strict mark, Audit plan, gate off, synced", plan: privAuditPlan,
+			proof: func(b *PrivilegeBackend) { b.SetNRISynced(1, nil); b.SetNRISyncSeq(1, seq(1, 1)) }},
+		{name: "adopted Strict mark, Audit plan, cgroup gone", plan: privAuditPlan, takesOver: true,
+			proof: func(b *PrivilegeBackend) { b.SetCgroupGone(func(c uint64) bool { return c == podCgroup }) }},
+		{name: "adopted Strict mark, Audit plan, Synchronize proved Unselected", plan: privAuditPlan, gate: true, takesOver: true,
+			proof: func(b *PrivilegeBackend) { b.SetNRISynced(1, map[uint64]bool{podCgroup: true}) }},
+		{name: "adopted Strict mark, Strict plan", plan: strictPlan, takesOver: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b, e := newGate(t)
+			i := e.last()
+			b.SetStartGate(tt.gate)
+			adopted := enforcement.Binding{Container: enforcement.ContainerIdentity{Runtime: podRuntime, ID: "u", CgroupID: podCgroup}, Slot: enforcement.PendingSlot, Strict: true, Subtree: true}
+			i.entries[podCgroup], i.adopted[podCgroup] = adopted, true
+			if tt.proof != nil {
+				tt.proof(b)
+			}
+			err := b.MarkPod(ctx, gatePod(tt.plan), seq(1, 1))
+			if !tt.takesOver {
+				if !errors.Is(err, sandboxpolicy.ErrPolicyEntry) || i.entries[podCgroup] != adopted || !i.adopted[podCgroup] || b.pods["u"] != nil {
+					t.Fatalf("the Strict mark stays: %v, entry %+v adopted %v", err, i.entries[podCgroup], i.adopted[podCgroup])
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantStrict := strictPolicies(tt.plan.Policies)
+			if entry := i.entries[podCgroup]; entry.Strict != wantStrict || i.adopted[podCgroup] || entry.Slot != enforcement.PendingSlot {
+				t.Fatalf("this run's mark takes the previous run's over: %+v adopted %v", entry, i.adopted[podCgroup])
+			}
+		})
+	}
+	t.Run("adopted Audit mark, Audit plan", func(t *testing.T) {
 		b, e := newGate(t)
 		i := e.last()
-		i.entries[podCgroup] = enforcement.Binding{Container: enforcement.ContainerIdentity{Runtime: podRuntime, ID: "u", CgroupID: podCgroup}, Slot: enforcement.PendingSlot, Strict: true, Subtree: true}
+		i.entries[podCgroup] = enforcement.Binding{Container: enforcement.ContainerIdentity{Runtime: podRuntime, ID: "u", CgroupID: podCgroup}, Slot: enforcement.PendingSlot, Subtree: true}
 		i.adopted[podCgroup] = true
-		if err := b.MarkPod(ctx, gatePod(privAuditPlan), seq(1, 1)); err != nil {
-			t.Fatal(err)
-		}
-		if entry := i.entries[podCgroup]; entry.Strict || i.adopted[podCgroup] || entry.Slot != enforcement.PendingSlot {
-			t.Fatalf("this run's mark takes the previous run's over: %+v adopted %v", entry, i.adopted[podCgroup])
+		if err := b.MarkPod(ctx, gatePod(privAuditPlan), seq(1, 1)); err != nil || i.adopted[podCgroup] {
+			t.Fatalf("an Audit mark lowers nothing: %v", err)
 		}
 	})
 }
@@ -1755,6 +1820,165 @@ func TestMoveMergesBothOrderBounds(t *testing.T) {
 			t.Fatalf("newer than both: %v", err)
 		}
 	})
+}
+
+// Copilot #1162 round 8, the bind path: an Audit bind (main's BindPods, or a
+// refresh's BindPodsAt) of a cgroup that holds a previous run's Strict
+// pending mark is refused while no proof retires the mark, as an Audit
+// MarkPod is: the mark stays. With the proof, the pod binds.
+func TestAuditBindNeverLowersAnAdoptedStrictMark(t *testing.T) {
+	ctx := context.Background()
+	auditKey, _ := Combination(privAuditPlan)
+	for _, via := range []string{"BindPods", "BindPodsAt"} {
+		t.Run(via, func(t *testing.T) {
+			b, e := newGate(t)
+			i := e.last()
+			if err := b.Prepare(ctx, []sandboxpolicy.Plan{privAuditPlan}); err != nil {
+				t.Fatal(err)
+			}
+			adopted := enforcement.Binding{Container: enforcement.ContainerIdentity{Runtime: podRuntime, ID: "u", CgroupID: podCgroup}, Slot: enforcement.PendingSlot, Strict: true, Subtree: true}
+			i.entries[podCgroup], i.adopted[podCgroup] = adopted, true
+			bind := func() error {
+				if via == "BindPods" {
+					return b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)})
+				}
+				return b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(1, 1))
+			}
+			if err := bind(); !errors.Is(err, sandboxpolicy.ErrPolicyEntry) || i.entries[podCgroup] != adopted || b.pods["u"] != nil {
+				t.Fatalf("the Strict mark stays: %v, entry %+v", err, i.entries[podCgroup])
+			}
+			b.SetCgroupGone(func(c uint64) bool { return c == podCgroup })
+			if err := bind(); err != nil || i.entries[podCgroup].Slot != b.slots[auditKey] {
+				t.Fatalf("with the proof, the pod binds: %v %+v", err, i.entries[podCgroup])
+			}
+		})
+	}
+	// Owner batch 12: after Synchronize (gate on), a refresh's Audit
+	// BindPodsAt at or after its sequence retires the mark; main's
+	// sequence-less BindPods is never that proof.
+	t.Run("after Synchronize", func(t *testing.T) {
+		b, e := newGate(t)
+		i := e.last()
+		if err := b.Prepare(ctx, []sandboxpolicy.Plan{privAuditPlan}); err != nil {
+			t.Fatal(err)
+		}
+		b.SetStartGate(true)
+		adopted := enforcement.Binding{Container: enforcement.ContainerIdentity{Runtime: podRuntime, ID: "u", CgroupID: podCgroup}, Slot: enforcement.PendingSlot, Strict: true, Subtree: true}
+		i.entries[podCgroup], i.adopted[podCgroup] = adopted, true
+		b.SetNRISynced(1, nil)
+		b.SetNRISyncSeq(1, seq(3, 3))
+		if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}); !errors.Is(err, sandboxpolicy.ErrPolicyEntry) || i.entries[podCgroup] != adopted {
+			t.Fatalf("main's sequence-less bind is no proof: %v", err)
+		}
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(2, 2)); !errors.Is(err, sandboxpolicy.ErrPolicyEntry) || i.entries[podCgroup] != adopted {
+			t.Fatalf("a classification before Synchronize's sequence is no proof: %v", err)
+		}
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(3, 4)); err != nil || i.entries[podCgroup].Slot != b.slots[auditKey] {
+			t.Fatalf("an Audit classification after Synchronize binds: %v %+v", err, i.entries[podCgroup])
+		}
+	})
+}
+
+// rev-b on Copilot #1162 round 8, LOWs 1-3: the bind path's check of an
+// inherited Strict pending mark covers a move target (the source stays), a
+// failed entry read and an instance without read-back (both refuse), and is
+// silent for a pod that gets no pod bind (its containers started).
+func TestAuditBindAdoptedMarkEdges(t *testing.T) {
+	ctx := context.Background()
+	auditKey, _ := Combination(privAuditPlan)
+	strictMark := func(cgroup uint64) enforcement.Binding {
+		return enforcement.Binding{Container: enforcement.ContainerIdentity{Runtime: podRuntime, ID: "old", CgroupID: cgroup}, Slot: enforcement.PendingSlot, Strict: true, Subtree: true}
+	}
+	t.Run("move target", func(t *testing.T) {
+		b, e := newGate(t)
+		i := e.last()
+		if err := b.Prepare(ctx, []sandboxpolicy.Plan{privAuditPlan}); err != nil {
+			t.Fatal(err)
+		}
+		mustMark(t, b, privAuditPlan, seq(5, 5))
+		if err := b.EnsurePodBound(ctx, "u"); err != nil {
+			t.Fatal(err)
+		}
+		source := i.entries[podCgroup]
+		i.entries[podCgroup+1], i.adopted[podCgroup+1] = strictMark(podCgroup+1), true
+		target := testPodBinding("u", podCgroup+1, privAuditPlan)
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{target}, seq(6, 6)); !errors.Is(err, sandboxpolicy.ErrPolicyEntry) {
+			t.Fatalf("a move onto an inherited Strict mark: %v", err)
+		}
+		if i.entries[podCgroup] != source || b.pods["u"].pod.CgroupID != podCgroup || i.entries[podCgroup+1] != strictMark(podCgroup+1) {
+			t.Fatalf("the source and the target's mark stay: %+v %+v", i.entries, b.pods["u"])
+		}
+		b.SetCgroupGone(func(c uint64) bool { return c == podCgroup+1 })
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{target}, seq(6, 6)); err != nil || i.entries[podCgroup+1].Slot != b.slots[auditKey] {
+			t.Fatalf("with the proof, the move applies: %v %+v", err, i.entries[podCgroup+1])
+		}
+	})
+	t.Run("failed entry read", func(t *testing.T) {
+		b, e := newGate(t)
+		i := e.last()
+		if err := b.Prepare(ctx, []sandboxpolicy.Plan{privAuditPlan}); err != nil {
+			t.Fatal(err)
+		}
+		i.readErr = errors.New("EIO")
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(1, 1)); !errors.Is(err, sandboxpolicy.ErrPolicyEntry) || b.pods["u"] != nil || i.binds[podCgroup] != 0 {
+			t.Fatalf("an unknown entry refuses the Audit bind: %v", err)
+		}
+	})
+	t.Run("containers started", func(t *testing.T) {
+		b, e := newGate(t)
+		i := e.last()
+		if err := b.Prepare(ctx, []sandboxpolicy.Plan{privAuditPlan}); err != nil {
+			t.Fatal(err)
+		}
+		i.entries[podCgroup], i.adopted[podCgroup] = strictMark(podCgroup), true
+		started := gatePod(privAuditPlan)
+		started.ContainersStarted = true
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{started}, seq(1, 1)); err != nil || i.entries[podCgroup] != strictMark(podCgroup) {
+			t.Fatalf("no pod bind, no error, the mark stays: %v", err)
+		}
+	})
+	t.Run("no read-back", func(t *testing.T) {
+		b, err := NewPrivilege(&fakePrivilegeEngine{}, nil, "n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Prepare(ctx, []sandboxpolicy.Plan{privAuditPlan}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}); !errors.Is(err, sandboxpolicy.ErrPolicyEntry) || b.pods["u"] != nil {
+			t.Fatalf("an instance without read-back refuses the Audit bind: %v", err)
+		}
+		if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}); err != nil {
+			t.Fatalf("a Strict bind lowers nothing: %v", err)
+		}
+	})
+}
+
+// rev-b on owner batch 12: Synchronize's sequence never goes down within a
+// completion (an older or incomparable second call keeps the join), and a
+// call for another epoch than the recorded completion is ignored.
+func TestSetNRISyncSeqNeverWidensTheProof(t *testing.T) {
+	b, _ := newGate(t)
+	b.SetStartGate(true)
+	b.SetNRISynced(2, nil)
+	b.SetNRISyncSeq(2, seq(5, 5))
+	b.SetNRISyncSeq(2, seq(3, 3)) // older: kept at (5,5)
+	if *b.nriSyncSeq != seq(5, 5) || b.auditRetires(&sandboxpolicy.Seq{Config: 4, Input: 4}) {
+		t.Fatalf("an older call widens the proof: %v", *b.nriSyncSeq)
+	}
+	b.SetNRISyncSeq(2, seq(7, 2)) // incomparable: the join (7,5)
+	if *b.nriSyncSeq != seq(7, 5) || b.auditRetires(&sandboxpolicy.Seq{Config: 5, Input: 5}) || !b.auditRetires(&sandboxpolicy.Seq{Config: 7, Input: 5}) {
+		t.Fatalf("an incomparable call keeps the join: %v", *b.nriSyncSeq)
+	}
+	b.SetNRISyncSeq(1, seq(1, 1)) // an older epoch's: ignored
+	b.SetNRISyncSeq(3, seq(1, 1)) // an epoch with no completion: ignored
+	if *b.nriSyncSeq != seq(7, 5) {
+		t.Fatalf("another epoch's call: %v", *b.nriSyncSeq)
+	}
+	b.SetNRISynced(3, nil) // a newer completion starts without a sequence
+	if b.nriSyncSeq != nil || b.auditRetires(&sandboxpolicy.Seq{Config: 9, Input: 9}) {
+		t.Fatal("a new completion needs its own sequence")
+	}
 }
 
 // A replacement carries a pending mark as a mark (PendingSlot, its class),

@@ -419,6 +419,26 @@ func (s *SectionBackend) SetNRISynced(epoch uint64, proven map[uint64]bool) {
 	}
 }
 
+// NRISyncSequencer is implemented by a pod gate that accepts this run's
+// Audit classification after Synchronize as the proof that retires an
+// inherited Strict pending mark (owner batch 12). SetNRISyncSeq gives the
+// classification sequence at which Synchronize on epoch completed: a lower
+// bound captured before Synchronize classified the sandboxes. Without it, no
+// Audit write retires such a mark (fail-closed).
+type NRISyncSequencer interface {
+	SetNRISyncSeq(epoch uint64, seq Seq)
+}
+
+// SetNRISyncSeq records in every section whose pod gate takes it the
+// classification sequence of the Synchronize on epoch (NRISyncSequencer).
+func (s *SectionBackend) SetNRISyncSeq(epoch uint64, seq Seq) {
+	for _, sec := range s.sections {
+		if gate, ok := sec.backend.(NRISyncSequencer); ok {
+			gate.SetNRISyncSeq(epoch, seq)
+		}
+	}
+}
+
 // SetNRIDisconnected records in every section with a pod gate that the NRI
 // plugin's connection epoch closed (PodGate.SetNRIDisconnected).
 func (s *SectionBackend) SetNRIDisconnected(epoch uint64) {

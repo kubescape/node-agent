@@ -573,6 +573,12 @@ type nodeOwner[C any] struct {
 	// stale).
 	sweeps, binds uint64
 	nriDisconnect *uint64
+	// nriSyncSeq: the classification sequence at which the NRI plugin's
+	// Synchronize on nriEpoch completed (SetNRISyncSeq; nil: not given, or
+	// that completion is gone). With the gate on, an Audit write at or after
+	// it retires an inherited Strict pending mark (owner batch 12,
+	// auditRetires).
+	nriSyncSeq *sandboxpolicy.Seq
 }
 
 // removedPruneEvery: the sweep checks the removed cgroups' gone proof once
@@ -1564,6 +1570,15 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		if !ok || !ready {
 			continue
 		}
+		if (current == nil || moved) && !strict && !b.auditRetires(seq) && b.lowersAdoptedMark(p.CgroupID) {
+			// The bind would lower a previous run's Strict pending mark
+			// that no proof retires, as an Audit MarkPod would (Copilot
+			// #1162 round 8): refused, the mark stays. Decided just
+			// before the unbind and bind (rev-b LOW-1): a pod that gets
+			// no pod bind (its containers started) reports nothing.
+			errs = append(errs, fmt.Errorf("%s pod %s/%s: an inherited Strict pending mark stays until a proof retires it: %w", b.section.name, p.Namespace, p.PodName, sandboxpolicy.ErrPolicyEntry))
+			continue
+		}
 		unbound := current != nil && current.bindPending
 		if moved && p.CgroupID != current.pod.CgroupID {
 			// The new cgroup's slot is ready: remove the old cgroup, then
@@ -1621,6 +1636,23 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 	return errors.Join(append(errs, b.sweep(), b.retire(ctx))...)
 }
 
+// lowersAdoptedMark reports whether cgroup holds a previous run's Strict
+// pending mark (adopted: no record holds the cgroup) that no proof retires
+// (pendingCovered), which an Audit mark or bind would lower. An instance
+// without read-back cannot prove there is none: true, as MarkPod refuses
+// (rev-b LOW-2). Runs under mu with a ready instance.
+func (b *nodeOwner[C]) lowersAdoptedMark(cgroup uint64) bool {
+	reader, ok := b.instance.(entryReader)
+	if !ok {
+		return true
+	}
+	entry, found, err := reader.ReadEntry(cgroup)
+	if err != nil {
+		return true // not known: fail closed
+	}
+	return found && entry.Slot == enforcement.PendingSlot && entry.Strict && !b.pendingCovered(cgroup, true, true)
+}
+
 // errEntryNotCovering: MarkPod found the pod cgroup bound, or about to be,
 // in a way that does not protect it as its plan asks (nothing bound after a
 // failed bind, another plan, or an adopted policy entry of a looser class).
@@ -1653,6 +1685,7 @@ func (b *nodeOwner[C]) SetNRISynced(epoch uint64, proven map[uint64]bool) {
 		return // an older connection's completion, or one that is gone
 	}
 	b.nriEpoch, b.nriProven = epoch, make(map[uint64]bool, len(proven))
+	b.nriSyncSeq = nil // this completion's sequence comes with SetNRISyncSeq
 	for cgroup, ok := range proven {
 		if ok {
 			b.nriProven[cgroup] = true
@@ -1672,7 +1705,7 @@ func (b *nodeOwner[C]) SetNRIDisconnected(epoch uint64) {
 	if epoch >= b.nriEpoch {
 		// An older connection's late disconnect keeps the newer one's
 		// completion.
-		b.nriProven = nil
+		b.nriProven, b.nriSyncSeq = nil, nil
 	}
 }
 
@@ -1749,7 +1782,16 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 			}
 			return fmt.Errorf("%s pod %s/%s: %w", b.section.name, pod.Namespace, pod.PodName, errEntryNotCovering)
 		}
-		// No entry, or a previous run's mark (adopted): this run's mark
+		if found && entry.Strict && !strict && !b.auditRetires(&seq) && !b.pendingCovered(pod.CgroupID, true, true) {
+			// A previous run's Strict mark (adopted) is never lowered to an
+			// Audit mark without the proof that retires it (pendingCovered:
+			// the cgroup is gone, Synchronize proved the pod Unselected or
+			// absent, or a committed entry covers it). It keeps denying, and
+			// its entry stays as it is (Copilot #1162 round 8).
+			return fmt.Errorf("%s pod %s/%s: an inherited Strict pending mark stays until a proof retires it: %w", b.section.name, pod.Namespace, pod.PodName, sandboxpolicy.ErrPolicyEntry)
+		}
+		// No entry, or a previous run's mark (adopted) that the plan's
+		// class does not lower, or that a proof retires: this run's mark
 		// takes it over with one write.
 		next := &podBinding{pod: pod, combination: combination, policies: policies, pendingMark: true, strict: strict, sequenced: true, lastSeq: seq}
 		if err := b.instance.Bind(b.nativeMark(next)); err != nil {
