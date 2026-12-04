@@ -1111,7 +1111,10 @@ func (b *nodeOwner[C]) onlyMarksLeft(dir string) bool {
 func (b *nodeOwner[C]) setHoldsMarks(dir string) bool {
 	bindings, err := b.pins.bindingsOf(enforcement.PinnedSet{Dir: dir, Manifest: b.pins.sets[dir]})
 	if err != nil {
-		return b.gate
+		// Unreadable: it may hold a live Strict mark, whatever the gate's
+		// current setting (a previous run may have had it on). Kept until
+		// a later read proves otherwise (Copilot #1162 round 16).
+		return true
 	}
 	ready := b.instance != nil && b.instance.Ready() == nil
 	for cgroup, v := range bindings {

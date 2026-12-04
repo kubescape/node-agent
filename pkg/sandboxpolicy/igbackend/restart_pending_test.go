@@ -373,8 +373,9 @@ func TestConvergedSettleWithAKeptMarkSettlesOtherStates(t *testing.T) {
 	}
 }
 
-// With the gate on, settleWithoutPlan keeps an old set whose bindings cannot
-// be read (it may hold a mark); with the gate off it goes as on main.
+// An old set whose bindings cannot be read may hold a live Strict pending
+// mark, whatever the gate's current setting (a previous run may have had it
+// on): settleWithoutPlan keeps it, gate on or off (Copilot #1162 round 16).
 func TestSettleWithoutPlanUnreadableSet(t *testing.T) {
 	for _, gate := range []bool{false, true} {
 		b, _, pins, _ := newPinned(t, map[string]error{"/bpf/privilege/old": nil}, nil, previousRun)
@@ -382,10 +383,62 @@ func TestSettleWithoutPlanUnreadableSet(t *testing.T) {
 		if err := b.Settle(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if pins.dirs["/bpf/privilege/old"] != gate {
-			t.Fatalf("gate %v: the unreadable set kept %v", gate, pins.dirs["/bpf/privilege/old"])
+		if !pins.dirs["/bpf/privilege/old"] || b.pins.settled {
+			t.Fatalf("gate %v: the unreadable set is kept and the section unsettled: kept %v settled %v", gate, pins.dirs["/bpf/privilege/old"], b.pins.settled)
 		}
 	}
+}
+
+// Copilot #1162 round 16: with the gate off, an unreadable set is kept
+// (reported Unreadable) until a later read decides it: a set that holds an
+// uncovered Strict mark keeps only the mark, one that holds none goes and
+// the section settles. Both no-instance settle paths and the converged one
+// with an instance keep it while unreadable.
+func TestUnreadableSetKeptWithTheGateOff(t *testing.T) {
+	ctx := context.Background()
+	t.Run("settleWithoutPlan, then readable", func(t *testing.T) {
+		b, _, pins, _ := newPinned(t, map[string]error{"/bpf/privilege/old": nil}, nil, previousRun)
+		if err := b.Settle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		unreadable := false
+		for _, a := range b.Adopted() {
+			unreadable = unreadable || a.Unreadable || a.LinkError != nil
+		}
+		if !pins.dirs["/bpf/privilege/old"] || !unreadable {
+			t.Fatalf("kept and reported: kept %v adopted %+v", pins.dirs["/bpf/privilege/old"], b.Adopted())
+		}
+		pins.bindings["/bpf/privilege/old"] = map[uint64]enforcement.PinnedBinding{markCgroup: {Slot: enforcement.PendingSlot, Strict: true}}
+		if err := b.Settle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !pins.dirs["/bpf/privilege/old"] || b.pins.settled {
+			t.Fatal("readable now, with an uncovered Strict mark: kept")
+		}
+		pins.bindings["/bpf/privilege/old"] = map[uint64]enforcement.PinnedBinding{}
+		if err := b.Settle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if pins.dirs["/bpf/privilege/old"] || !b.pins.settled {
+			t.Fatalf("readable and without a mark: removed and settled: kept %v settled %v", pins.dirs["/bpf/privilege/old"], b.pins.settled)
+		}
+	})
+	t.Run("converged Settle with an instance (another state)", func(t *testing.T) {
+		b, _, pins, _ := newPinnedBindings(t, map[string]error{"/bpf/privilege/a": nil, "/bpf/privilege/b": nil},
+			map[string]map[uint64]enforcement.PinnedBinding{"/bpf/privilege/b": {}}, nil, nil)
+		other := b.pins.sets["/bpf/privilege/a"]
+		other.StateMaps = []enforcement.PinnedMap{{Pin: "map_bindings", Name: "bindings", MapID: 77}}
+		b.pins.sets["/bpf/privilege/a"] = other
+		if err := b.Prepare(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Settle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !pins.dirs["/bpf/privilege/a"] || b.pins.settled {
+			t.Fatalf("another state's unreadable set is kept: kept %v settled %v", pins.dirs["/bpf/privilege/a"], b.pins.settled)
+		}
+	})
 }
 
 // S1 review finding 7: restart reporting names a previous run's pending marks
