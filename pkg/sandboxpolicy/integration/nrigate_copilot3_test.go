@@ -254,3 +254,56 @@ func v4AuditMarkedThenAuditChanged(t *testing.T) (*Service, *nriTestBackend, *nr
 	s.podSeq = &c2.Seq
 	return s, backend, n, c2.Seq
 }
+
+// TestCopilot10ExecOnlyReplacementSharesUnmarkBackoff (Copilot #1178
+// 4802098741): the pod's policy is replaced by an enforce exec-only one
+// (Selected, Strict, no section, no shape: no pod binding wanted). Through
+// full bindGatePods refreshes with a failing unmark, the reclassification
+// and unmarkDeselected share one backoff for that outcome: at one
+// sequence, with no time passing, two refreshes try it, then nothing until
+// the retry is due.
+func TestCopilot10ExecOnlyReplacementSharesUnmarkBackoff(t *testing.T) {
+	s, inner := nriTestService(t)
+	backend := &c3UnmarkFailBackend{nriTestBackend: inner}
+	s.backend = backend
+	s.inputEpoch.Store(1)
+	n := readyNRIGate(t, s, inner)
+	s.nriGate = n
+	clock := v4Clock(n)
+	s.bindPods(t.Context())
+	s.gate.Load().wait()
+	if inner.rec("pod-uid") == nil {
+		t.Fatalf("the first refresh did not bind the pod: %v", inner.callNames())
+	}
+	req := sandboxpolicy.ClassifyRequest{Pod: sandboxpolicy.NRIPod{UID: "pod-uid", Namespace: "ns", Name: "pod"}}
+	sb, err := n.Sandbox(nriTestPod("sb1", 42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.JoinAndMark(t.Context(), sb, n.Classify(t.Context(), req), soon()); err != nil {
+		t.Fatal(err)
+	}
+	execOnly := &unstructured.Unstructured{Object: map[string]any{"apiVersion": api.SchemeGroupVersion.String(), "kind": "SandboxPolicy", "metadata": map[string]any{"name": "exec", "namespace": "ns", "uid": "exec-uid", "generation": int64(1)}, "spec": map[string]any{"selector": map[string]any{"podSelector": map[string]any{}}, "mode": "enforce", "containers": []any{"*"}, "exec": map[string]any{"default": "deny"}}}}
+	c3UsePolicies(t, s, inner.fakeGateBackend, execOnly)
+	s.inputEpoch.Add(1)
+	if c := n.Classify(t.Context(), req); c.Class != sandboxpolicy.PodSelected || !c.Strict || len(c.Sections) != 0 || c.Shape != 0 {
+		t.Fatalf("setup: exec-only classification %+v", c)
+	}
+	backend.fail.Store(true)
+	refresh := func() {
+		s.bindPods(t.Context())
+		s.gate.Load().wait()
+	}
+	refresh()
+	refresh()
+	if p := v4Payload(n); p.fails != 2 || !p.retryAt.After(*clock) {
+		t.Fatalf("no shared backoff after 2 failed exec-only unmarks: payload %+v", p)
+	}
+	before := backend.unmarks.Load()
+	for range 5 {
+		refresh()
+	}
+	if got := backend.unmarks.Load() - before; got != 0 {
+		t.Fatalf("5 refreshes mid-backoff at one sequence: %d UnmarkPod, want 0 (both paths wait)", got)
+	}
+}

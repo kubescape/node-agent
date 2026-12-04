@@ -815,11 +815,16 @@ func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]boo
 						err = fmt.Errorf("section %s: %w", r.Section, r.Err)
 					}
 				}
-			} else if !c.Strict {
+			} else if !c.Strict || c.Shape == 0 {
 				// Audit or http only (batch 7 F2): no section a pod mark
 				// holds, so an older mark goes, as for an Unselected pod
-				// (Copilot round 1). A Strict one keeps its mark
-				// (fail-closed): the plugin refuses it (D1).
+				// (Copilot round 1). So does a Strict one with no shape
+				// (exec or http policies only): no pod binding is wanted,
+				// as the refresh's unmarkDeselected decides (Copilot #1165
+				// 4796605589), and the unmark here enters the shared
+				// failure accounting that path's backoff reads (Copilot
+				// #1178 4802098741). A Strict one with a shape keeps its
+				// mark (fail-closed): the plugin refuses it (D1).
 				err = n.Unmark(ctx, p.sb, c.Seq, deadline)
 			}
 		case sandboxpolicy.PodUnselected:
