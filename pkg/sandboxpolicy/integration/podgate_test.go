@@ -136,6 +136,11 @@ func (b *fakeGateBackend) MarkPod(ctx context.Context, pod sandboxpolicy.PodBind
 		return []sandboxpolicy.PodSectionResult{res}
 	}
 	r := b.records[pod.PodUID]
+	if r != nil && r.cgroup != pod.CgroupID {
+		// As the node owner: a mark never moves a record.
+		res.Err = fmt.Errorf("privilege pod %s: its record holds cgroup %d (ReleasePod removes it)", pod.PodUID, r.cgroup)
+		return []sandboxpolicy.PodSectionResult{res}
+	}
 	key := planKeyOf(pod.Plan)
 	loosen := r != nil && r.strict && !strictPlan(pod.Plan)
 	switch {

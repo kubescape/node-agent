@@ -1381,9 +1381,11 @@ func (s *Service) bindGatePods(ctx context.Context, gate *podGate) bool {
 // #1165 4790513686; supersedes design §5's keep-until-gone for this case).
 // Each such pod is classified (ClassifyPod) from this refresh's own pod list
 // at its input epoch, so the unmark carries the sequence of the data that
-// decided it. Only PodUnselected unmarks: a pod with a plan (or an empty
-// one: incomplete input) is not looked at, Unknown keeps the binding, and a
-// pod missing from the pod list (an informer miss) is never classified. The
+// decided it. Only PodUnselected, or PodSelected with no pod-bindable
+// section (exec or http policies only) and no unexpressible shape, unmarks:
+// a pod with a plan (or an empty one: incomplete input) is not looked at,
+// Unknown keeps the binding, and a pod missing from the pod list (an
+// informer miss) is never classified. The
 // unmarks are queued on the pods' workers (podGate.unmarkDeselected) and
 // not awaited.
 func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled []sandboxpolicy.Binding, plans map[types.UID]sandboxpolicy.Plan, epoch uint64) {
@@ -1422,7 +1424,11 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 				return p.facts, namespace == p.ref.Namespace && name == p.ref.Name
 			},
 		})
-		if c.Class == sandboxpolicy.PodUnselected && !c.Exempt {
+		// Selected with no pod-bindable section and no shape a pod binding
+		// cannot express: only exec or http policies select the pod, so
+		// no pod binding is wanted any more (Copilot #1165 4796605589).
+		noPodSections := c.Class == sandboxpolicy.PodSelected && len(c.Sections) == 0 && c.Shape == 0
+		if (c.Class == sandboxpolicy.PodUnselected && !c.Exempt) || noPodSections {
 			gate.unmarkDeselected(uid, c.Seq)
 		}
 	}

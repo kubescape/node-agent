@@ -99,6 +99,12 @@ type gatePod struct {
 	// refresh bind at a sequence not older (merge), followed.
 	unmarked  bool
 	unmarkSeq sandboxpolicy.Seq
+	// marked are the cgroups the gate's marks of this entry were written
+	// to (distinct, the newest last, at most maxSentCgroups): a mark on 77
+	// may hold the pod after a newer join on 88 whose mark the backend
+	// refused, and after 77's sandbox is removed (Copilot #1165
+	// 4796605626). ownersLocked names them; an accepted unmark clears them.
+	marked []uint64
 	// fresh: no classification was recorded yet (a new entry, or one that
 	// a recreated sandbox restarted); the next one is taken whatever its
 	// sequence.
@@ -385,6 +391,7 @@ func (g *podGate) JoinAndMark(ctx context.Context, sb gateSandbox, c sandboxpoli
 		return nil, errNoCgroup
 	}
 	g.notePathLocked(sb.CgroupID, sb.CgroupPath)
+	p.marked = appendOwner(p.marked, sb.CgroupID)
 	if p.fresh || c.Seq.Compare(p.seq) == sandboxpolicy.SeqNewer || c.Seq.Compare(p.seq) == sandboxpolicy.SeqEqual {
 		p.sandbox, p.plan, p.seq, p.unmarked, p.fresh = sb, plan, c.Seq, false, false
 	}
@@ -587,10 +594,21 @@ func (g *podGate) ownersLocked(uid types.UID, extra uint64) []uint64 {
 		add(sent[i])
 	}
 	if p := g.pods[uid]; p != nil && !p.released {
+		for i := len(p.marked) - 1; i >= 0; i-- {
+			add(p.marked[i])
+		}
 		add(p.sandbox.CgroupID)
 	}
 	add(extra)
 	return out
+}
+
+// appendOwner moves (or adds) id to the end of owners, keeping at most
+// maxSentCgroups (the oldest go first).
+func appendOwner(owners []uint64, id uint64) []uint64 {
+	owners = slices.DeleteFunc(owners, func(o uint64) bool { return o == id })
+	owners = append(owners, id)
+	return owners[max(0, len(owners)-maxSentCgroups):]
 }
 
 // enqueueUnmarkLocked queues the pod's UnmarkPod at seq on its worker (the
@@ -610,10 +628,13 @@ func (g *podGate) enqueueUnmarkLocked(uid types.UID, cgroups []uint64, seq sandb
 			err := g.unmarkOwners(ctx, uid, cgroups, seq)
 			g.podMu.Lock()
 			defer g.podMu.Unlock()
+			p := g.pods[uid]
 			if err == nil {
 				delete(g.sent, uid) // its binding is gone: nothing left to unmark
+				if p != nil && !p.released {
+					p.marked = nil
+				}
 			}
-			p := g.pods[uid]
 			switch {
 			case p == nil || p.released:
 			case err == nil:
@@ -941,9 +962,7 @@ func (g *podGate) merge(pods []sandboxpolicy.PodBinding, seq sandboxpolicy.Seq, 
 	})
 	for _, p := range out {
 		if len(p.Plan.Policies) > 0 && p.CgroupID != 0 {
-			sent := slices.DeleteFunc(g.sent[p.PodUID], func(id uint64) bool { return id == p.CgroupID })
-			sent = append(sent, p.CgroupID)
-			g.sent[p.PodUID] = sent[max(0, len(sent)-maxSentCgroups):]
+			g.sent[p.PodUID] = appendOwner(g.sent[p.PodUID], p.CgroupID)
 		}
 	}
 	return out, g.releases
