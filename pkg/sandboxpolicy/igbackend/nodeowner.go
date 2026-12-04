@@ -2102,6 +2102,14 @@ func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID ui
 	p := b.pods[uid]
 	if p == nil {
 		last, known := b.removed[cgroupID]
+		if known && seq.Compare(last) == sandboxpolicy.SeqEqual {
+			// A retry of the removal that completed at this sequence: done
+			// (rev-b on Copilot #1176 4801294391; the refresh's bindPods may
+			// have finished a pending unmark). removed holds it with no
+			// record only after the unbind ran (or the cgroup is gone): a
+			// pending removal keeps its record and never reaches here.
+			return nil
+		}
 		if known && !seq.Admits(last, true) {
 			return fmt.Errorf("%s pod %s: %w", b.section.name, uid, sandboxpolicy.ErrStaleSequence)
 		}
@@ -2120,15 +2128,16 @@ func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID ui
 		return fmt.Errorf("%s pod %s/%s: not a start gate binding", b.section.name, p.pod.Namespace, p.pod.PodName)
 	}
 	// A retry of the unmark that is pending already (same sequence): not
-	// stale. While the instance is not ready it returns nil; once ready it
-	// unbinds.
+	// stale. While the instance is not ready it is still pending, and says
+	// so (never nil: a caller reads nil as removed, and the binding may
+	// still deny; Copilot #1176 4801294391); once ready it unbinds.
 	retry := p.pendingUnbind && seq == p.lastSeq
 	if !retry && !p.admits(&seq, true, false) {
 		return b.errStale(p.pod)
 	}
 	if err := b.readyInstance(); err != nil {
 		if retry {
-			return nil
+			return fmt.Errorf("%s pod unmark pending: %w", b.section.name, err)
 		}
 		p.pendingUnbind = true
 		p.advance(&seq)
