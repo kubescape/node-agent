@@ -204,6 +204,12 @@ type podGate struct {
 	// Copilot #1165 4790513686). An entry goes when an unmark is accepted,
 	// when the pod is released, or when its cgroups are proven gone.
 	sent map[types.UID][]uint64
+	// ownerAt is when each cgroup of sent and of an entry's marked was last
+	// recorded (ownerGen, counted up on every record), by pod: an accepted
+	// unmark retires only the cgroups it covered that no later mark or
+	// refresh recorded again (CodeRabbit #1165 4803927724).
+	ownerAt  map[types.UID]map[uint64]uint64
+	ownerGen uint64
 }
 
 type releasedEntry struct {
@@ -213,7 +219,7 @@ type releasedEntry struct {
 
 func newPodGate(ctx context.Context, backend gateBackend, gone func(uint64) bool) *podGate {
 	ctx, cancel := context.WithCancel(ctx)
-	return &podGate{backend: backend, ctx: ctx, cancel: cancel, gone: gone, pods: map[types.UID]*gatePod{}, tombstones: map[string]tombstone{}, workers: map[types.UID]*podWorker{}, sent: map[types.UID][]uint64{}}
+	return &podGate{backend: backend, ctx: ctx, cancel: cancel, gone: gone, pods: map[types.UID]*gatePod{}, tombstones: map[string]tombstone{}, workers: map[types.UID]*podWorker{}, sent: map[types.UID][]uint64{}, ownerAt: map[types.UID]map[uint64]uint64{}}
 }
 
 // classificationPlan is the pod plan of a Selected classification: the
@@ -402,6 +408,7 @@ func (g *podGate) JoinAndMark(ctx context.Context, sb gateSandbox, c sandboxpoli
 	}
 	g.notePathLocked(sb.CgroupID, sb.CgroupPath)
 	p.marked = appendOwner(p.marked, sb.CgroupID)
+	g.noteOwnerLocked(sb.UID, sb.CgroupID)
 	if p.markedPaths == nil {
 		p.markedPaths = map[uint64]string{}
 	}
@@ -618,6 +625,49 @@ func (g *podGate) ownersLocked(uid types.UID, extra uint64) []uint64 {
 	return out
 }
 
+// noteOwnerLocked records that id was just added to the pod's sent or
+// marked (ownerAt). Runs under podMu.
+func (g *podGate) noteOwnerLocked(uid types.UID, id uint64) {
+	g.ownerGen++
+	if g.ownerAt[uid] == nil {
+		g.ownerAt[uid] = map[uint64]uint64{}
+	}
+	g.ownerAt[uid][id] = g.ownerGen
+	g.trimOwnersLocked(uid)
+}
+
+// trimOwnersLocked keeps in ownerAt only the pod's cgroups still in sent or
+// in its entry's marked. Runs under podMu.
+func (g *podGate) trimOwnersLocked(uid types.UID) {
+	at := g.ownerAt[uid]
+	p := g.pods[uid]
+	maps.DeleteFunc(at, func(id uint64, _ uint64) bool {
+		return !slices.Contains(g.sent[uid], id) && (p == nil || !slices.Contains(p.marked, id))
+	})
+	if len(at) == 0 {
+		delete(g.ownerAt, uid)
+	}
+}
+
+// retireOwnersLocked removes from the pod's sent and marked the cgroups of
+// an accepted unmark (covered) that nothing recorded after it was queued
+// (at or before gen): a mark or a refresh queued after the unmark keeps its
+// cgroup (CodeRabbit #1165 4803927724). Runs under podMu.
+func (g *podGate) retireOwnersLocked(uid types.UID, covered []uint64, gen uint64) {
+	at := g.ownerAt[uid]
+	retired := func(id uint64) bool { return slices.Contains(covered, id) && at[id] <= gen }
+	if sent := slices.DeleteFunc(g.sent[uid], retired); len(sent) == 0 {
+		delete(g.sent, uid)
+	} else {
+		g.sent[uid] = sent
+	}
+	if p := g.pods[uid]; p != nil && !p.released {
+		p.marked = slices.DeleteFunc(p.marked, retired)
+		maps.DeleteFunc(p.markedPaths, func(id uint64, _ string) bool { return !slices.Contains(p.marked, id) })
+	}
+	g.trimOwnersLocked(uid)
+}
+
 // appendOwner moves (or adds) id to the end of owners, keeping at most
 // maxSentCgroups (the oldest go first).
 func appendOwner(owners []uint64, id uint64) []uint64 {
@@ -637,6 +687,7 @@ func appendOwner(owners []uint64, id uint64) []uint64 {
 // unbind error), not their refusals of the other cgroups (unmarkError).
 // Runs under podMu.
 func (g *podGate) enqueueUnmarkLocked(uid types.UID, cgroups []uint64, seq sandboxpolicy.Seq) *gateJob {
+	gen := g.ownerGen
 	return g.enqueueLocked(uid, &gateJob{
 		key: fmt.Sprintf("unmark/%v/%d/%d", cgroups, seq.Config, seq.Input),
 		run: func(ctx context.Context) gateResult {
@@ -645,10 +696,9 @@ func (g *podGate) enqueueUnmarkLocked(uid types.UID, cgroups []uint64, seq sandb
 			defer g.podMu.Unlock()
 			p := g.pods[uid]
 			if err == nil {
-				delete(g.sent, uid) // its binding is gone: nothing left to unmark
-				if p != nil && !p.released {
-					p.marked, p.markedPaths = nil, nil
-				}
+				// Its binding is gone: the cgroups it covered have nothing
+				// left to unmark, unless a later write recorded them again.
+				g.retireOwnersLocked(uid, cgroups, gen)
 			}
 			switch {
 			case p == nil || p.released:
@@ -862,6 +912,7 @@ func (g *podGate) ReleaseSandbox(ctx context.Context, sb gateSandbox, deadline t
 	g.releases++
 	p.released, p.releasedAt = true, g.releases
 	delete(g.sent, sb.UID) // the release removes its binding
+	delete(g.ownerAt, sb.UID)
 	job := g.enqueueReleaseLocked(sb.UID, p.releaseOwners, false)
 	p.release = job
 	if p.sandbox.CgroupID == 0 {
@@ -998,6 +1049,7 @@ func (g *podGate) merge(pods []sandboxpolicy.PodBinding, seq sandboxpolicy.Seq, 
 	for _, p := range out {
 		if len(p.Plan.Policies) > 0 && p.CgroupID != 0 {
 			g.sent[p.PodUID] = appendOwner(g.sent[p.PodUID], p.CgroupID)
+			g.noteOwnerLocked(p.PodUID, p.CgroupID)
 		}
 	}
 	return out, g.releases
@@ -1091,6 +1143,9 @@ func (g *podGate) prune() {
 		} else {
 			g.sent[uid] = ids
 		}
+	}
+	for uid := range g.ownerAt {
+		g.trimOwnersLocked(uid)
 	}
 }
 
