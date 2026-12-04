@@ -1326,6 +1326,223 @@ func TestOwedUnbindMovedTakeBack(t *testing.T) {
 	}
 }
 
+// Copilot #1162 round 3 (a): after an unmark at (9,9), main's sequence-less
+// BindPods binds the cgroup again (never refused), but the record keeps the
+// removal's order: an older Audit classification at (6,6) cannot loosen it,
+// and a newer one can.
+func TestMainRebindKeepsTheRemovalOrder(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, privAuditPlan}); err != nil {
+		t.Fatal(err)
+	}
+	mustMark(t, b, strictPlan, seq(5, 5))
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(9, 9)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}); err != nil {
+		t.Fatal(err)
+	}
+	strictKey, _ := Combination(strictPlan)
+	if p := b.pods["u"]; p == nil || p.combination != strictKey || i.entries[podCgroup].Slot != b.slots[strictKey] {
+		t.Fatalf("main binds the pod again: %+v", p)
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(6, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+		t.Fatalf("an Audit classification older than the removal: %v", err)
+	}
+	if p := b.pods["u"]; p.combination != strictKey || i.entries[podCgroup].Slot != b.slots[strictKey] {
+		t.Fatalf("the Strict binding stays: %+v", p)
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(10, 10)); err != nil {
+		t.Fatal(err)
+	}
+	auditKey, _ := Combination(privAuditPlan)
+	if p := b.pods["u"]; p.combination != auditKey {
+		t.Fatalf("a newer classification applies: %+v", p)
+	}
+}
+
+// Copilot #1162 round 3 (b): a delayed ReleasePod for an older sandbox's
+// cgroup leaves the pod's current record and binding; a release of the
+// current cgroup removes it.
+func TestReleasePodOfAnOlderCgroup(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	if err := b.MarkPod(ctx, testPodBinding("u", podCgroup+1, strictPlan), seq(5, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ReleasePod(ctx, "u", podCgroup); err != nil {
+		t.Fatal(err)
+	}
+	if p := b.pods["u"]; p == nil || p.pendingUnbind || p.released {
+		t.Fatalf("the current record stays: %+v", p)
+	}
+	if _, ok := i.entries[podCgroup+1]; !ok {
+		t.Fatal("the current binding stays")
+	}
+	if c := b.ConfirmPod("u", podCgroup+1, strictPlan); c.State != sandboxpolicy.PodSectionConfirmed {
+		t.Fatalf("ConfirmPod %+v", c)
+	}
+	if err := b.ReleasePod(ctx, "u", podCgroup+1); err != nil || b.pods["u"] != nil {
+		t.Fatalf("its own release: %v %+v", err, b.pods["u"])
+	}
+	if _, ok := i.entries[podCgroup+1]; ok {
+		t.Fatal("released")
+	}
+}
+
+// gateStrictAudit is an Audit plan whose start gate class is Strict
+// (GateStrict: an Audit policy with an enforce override).
+func gateStrictAudit() sandboxpolicy.Plan {
+	p := privPlan("", auditPolicy("audit"))
+	p.GateStrict = map[string]bool{"privilege": true}
+	return p
+}
+
+// Copilot #1165 4792384813: an Audit plan that GateStrict names marks the pod
+// Strict; ConfirmPod reports Strict; the record stays Strict across a
+// refresh and once bound. Losing GateStrict is a loosening: refused without a
+// sequence or at an equal one, applied at a newer one.
+func TestGateStrictMarksStrict(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	gs := gateStrictAudit()
+	mustMark(t, b, gs, seq(5, 5))
+	if entry := i.entries[podCgroup]; entry.Slot != enforcement.PendingSlot || !entry.Strict || !b.pods["u"].strict {
+		t.Fatalf("a Strict pending mark: %+v %+v", entry, b.pods["u"])
+	}
+	if c := b.ConfirmPod("u", podCgroup, gs); c.State != sandboxpolicy.PodSectionPending || !c.Strict {
+		t.Fatalf("ConfirmPod %+v", c)
+	}
+	if c := b.ConfirmPod("u", podCgroup, privAuditPlan); c.State == sandboxpolicy.PodSectionPending {
+		t.Fatalf("an Audit plan never reads the Strict mark as its own: %+v", c)
+	}
+	// A refresh with the same class keeps it; main's BindPods (no
+	// GateStrict, no sequence) and an equal Audit classification cannot
+	// lower it. (A pending mark's refresh is sequence-neutral: lastSeq
+	// stays (5,5).)
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(gs)}, seq(6, 6)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.BindPods(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(5, 5)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+		t.Fatalf("losing GateStrict at an equal sequence: %v", err)
+	}
+	if err := b.MarkPod(ctx, gatePod(privAuditPlan), seq(5, 5)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+		t.Fatalf("an Audit mark at an equal sequence: %v", err)
+	}
+	if entry := i.entries[podCgroup]; !entry.Strict || !b.pods["u"].strict {
+		t.Fatalf("still Strict: %+v", entry)
+	}
+	// Bound to its plan's slot (the policy keeps its Audit mode there):
+	// the record's class stays Strict.
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := Combination(gs)
+	if !b.class(b.pods["u"]) || i.strictSlots[b.slots[key]] {
+		t.Fatalf("a Strict record on an Audit slot: class %v slot strict %v", b.class(b.pods["u"]), i.strictSlots[b.slots[key]])
+	}
+	if c := b.ConfirmPod("u", podCgroup, gs); c.State != sandboxpolicy.PodSectionConfirmed || !c.Strict {
+		t.Fatalf("ConfirmPod %+v", c)
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(gs)}, seq(7, 7)); err != nil || !b.class(b.pods["u"]) {
+		t.Fatalf("a refresh keeps it Strict: %v", err)
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(7, 7)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) || !b.class(b.pods["u"]) {
+		t.Fatalf("losing GateStrict at an equal sequence, bound: %v", err)
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(8, 8)); err != nil || b.class(b.pods["u"]) {
+		t.Fatalf("a newer classification without GateStrict loosens it: %v", err)
+	}
+}
+
+// rev-a (gatestrict-review-s4, MEDIUM): GateStrict alone changes the class.
+// The same policies with GateStrict going false to true at a newer sequence
+// rewrite an Audit pending mark Strict (BindPodsAt, and MarkPod), and raise a
+// bound record's class; going back to false needs a newer sequence again.
+func TestGateStrictAloneIsAChange(t *testing.T) {
+	ctx := context.Background()
+	for _, via := range []string{"BindPodsAt", "MarkPod"} {
+		t.Run(via, func(t *testing.T) {
+			b, e := newGate(t)
+			i := e.last()
+			mustMark(t, b, privAuditPlan, seq(5, 5))
+			if i.entries[podCgroup].Strict {
+				t.Fatal("an Audit pending mark")
+			}
+			gs := gateStrictAudit()
+			var err error
+			if via == "BindPodsAt" {
+				err = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(gs)}, seq(6, 6))
+			} else {
+				err = b.MarkPod(ctx, gatePod(gs), seq(6, 6))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if entry := i.entries[podCgroup]; entry.Slot != enforcement.PendingSlot || !entry.Strict || !b.pods["u"].strict || b.pods["u"].lastSeq != seq(6, 6) {
+				t.Fatalf("a Strict pending mark at (6,6): %+v %+v", entry, b.pods["u"])
+			}
+			if c := b.ConfirmPod("u", podCgroup, gs); c.State != sandboxpolicy.PodSectionPending || !c.Strict {
+				t.Fatalf("ConfirmPod %+v", c)
+			}
+			if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(6, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) || !i.entries[podCgroup].Strict {
+				t.Fatalf("GateStrict lost at an equal sequence: %v", err)
+			}
+			if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(7, 7)); err != nil || i.entries[podCgroup].Strict {
+				t.Fatalf("GateStrict lost at a newer sequence: %v %+v", err, i.entries[podCgroup])
+			}
+		})
+	}
+	t.Run("bound", func(t *testing.T) {
+		b, _ := newGate(t)
+		mustMark(t, b, privAuditPlan, seq(5, 5))
+		if err := b.EnsurePodBound(ctx, "u"); err != nil {
+			t.Fatal(err)
+		}
+		if b.class(b.pods["u"]) {
+			t.Fatal("an Audit record")
+		}
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(gateStrictAudit())}, seq(6, 6)); err != nil || !b.class(b.pods["u"]) || b.pods["u"].lastSeq != seq(6, 6) {
+			t.Fatalf("raised: %v %+v", err, b.pods["u"])
+		}
+	})
+}
+
+// A pod record bound to a GateStrict plan's (Audit) slot has a Strict class:
+// it covers an old Strict pending mark of its cgroup (restart.go
+// pendingCovered), as a record of an enforce plan does; an Audit plan's
+// record does not.
+func TestGateStrictRecordCoversAStrictMark(t *testing.T) {
+	ctx := context.Background()
+	for _, gs := range []bool{true, false} {
+		b, _ := newGate(t)
+		plan := privAuditPlan
+		if gs {
+			plan = gateStrictAudit()
+		}
+		mustMark(t, b, plan, seq(5, 5))
+		if err := b.EnsurePodBound(ctx, "u"); err != nil {
+			t.Fatal(err)
+		}
+		if got := b.pendingCovered(podCgroup, true, true); got != gs {
+			t.Fatalf("GateStrict %v: a Strict mark covered %v", gs, got)
+		}
+	}
+}
+
 // A replacement carries a pending mark as a mark (PendingSlot, its class),
 // never as its target slot: in place (a new instance on the same state) and
 // with a new instance's initial bindings.

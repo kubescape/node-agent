@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,6 +65,9 @@ var (
 
 // holdRetry is the pause between two bind attempts of a held create.
 const holdRetry = 20 * time.Millisecond
+
+// maxSentCgroups bounds the cgroups sent kept per pod (podGate.sent).
+const maxSentCgroups = 4
 
 // maxTombstones bounds the sandbox tombstones kept without a cgroup-gone
 // proof; the oldest go first. A sandbox ID is never reused, so a dropped
@@ -184,11 +188,14 @@ type podGate struct {
 	// one. Taken before podMu, never under it.
 	writeMu sync.RWMutex
 	// sent are the pods a refresh sent with a plan (merge), by pod UID, with
-	// the cgroup sent: the pods whose binding an authoritative Unselected
-	// classification unmarks (unmarkDeselected; owner batch 8, Copilot
-	// #1165 4790513686). An entry goes when an unmark of that cgroup is
-	// accepted, when the pod is released, or when its cgroup is proven gone.
-	sent map[types.UID]uint64
+	// the cgroups sent (distinct, the newest last, at most maxSentCgroups):
+	// a refresh may move a pod's binding to another cgroup, in some
+	// sections only, so each may hold it (ownersLocked). With the gate's
+	// own marks, these are the pods whose binding an authoritative
+	// Unselected classification unmarks (unmarkDeselected; owner batch 8,
+	// Copilot #1165 4790513686). An entry goes when an unmark is accepted,
+	// when the pod is released, or when its cgroups are proven gone.
+	sent map[types.UID][]uint64
 }
 
 type releasedEntry struct {
@@ -198,7 +205,7 @@ type releasedEntry struct {
 
 func newPodGate(ctx context.Context, backend gateBackend, gone func(uint64) bool) *podGate {
 	ctx, cancel := context.WithCancel(ctx)
-	return &podGate{backend: backend, ctx: ctx, cancel: cancel, gone: gone, pods: map[types.UID]*gatePod{}, tombstones: map[string]tombstone{}, workers: map[types.UID]*podWorker{}, sent: map[types.UID]uint64{}}
+	return &podGate{backend: backend, ctx: ctx, cancel: cancel, gone: gone, pods: map[types.UID]*gatePod{}, tombstones: map[string]tombstone{}, workers: map[types.UID]*podWorker{}, sent: map[types.UID][]uint64{}}
 }
 
 // classificationPlan is the pod plan of a Selected classification: the
@@ -229,6 +236,18 @@ func classificationPlan(c sandboxpolicy.PodClassification) sandboxpolicy.Plan {
 			}
 			if p.File != nil {
 				q.File = p.File
+			}
+		}
+		// The section's start-gate pending class (an Audit policy with an
+		// enforce override is Strict) rides on the plan: the backend reads
+		// it for the mark and the confirmation (Copilot #1165 4792384813,
+		// rev-b MERGE-1).
+		for section, strict := range c.Sections[name].Plan.GateStrict {
+			if strict {
+				if plan.GateStrict == nil {
+					plan.GateStrict = map[string]bool{}
+				}
+				plan.GateStrict[section] = true
 			}
 		}
 	}
@@ -442,6 +461,11 @@ func planKey(c sandboxpolicy.PodClassification) string {
 	for _, name := range names {
 		key += name + "=" + c.Sections[name].Digest + ";"
 	}
+	// The digests cover the policies only: the pending class (GateStrict)
+	// is part of the key too, so a Strict mark never joins an Audit one.
+	for _, section := range slices.Sorted(maps.Keys(classificationPlan(c).GateStrict)) {
+		key += "strict:" + section + ";"
+	}
 	return key
 }
 
@@ -534,15 +558,12 @@ func (g *podGate) Unmark(ctx context.Context, sb gateSandbox, seq sandboxpolicy.
 		g.podMu.Unlock()
 		return errSandboxRemoved
 	}
-	cgroupID := sb.CgroupID
-	if p := g.pods[sb.UID]; p != nil && !p.released {
-		cgroupID = p.sandbox.CgroupID
-	}
-	if cgroupID == 0 {
+	cgroups := g.ownersLocked(sb.UID, sb.CgroupID)
+	if len(cgroups) == 0 {
 		g.podMu.Unlock()
 		return errNoCgroup
 	}
-	job := g.enqueueUnmarkLocked(sb.UID, cgroupID, seq)
+	job := g.enqueueUnmarkLocked(sb.UID, cgroups, seq)
 	g.podMu.Unlock()
 	res, err := await(ctx, job, deadline)
 	if err != nil {
@@ -551,17 +572,46 @@ func (g *podGate) Unmark(ctx context.Context, sb gateSandbox, seq sandboxpolicy.
 	return replyError(res.err)
 }
 
+// ownersLocked are the cgroups that may hold the pod's binding, the most
+// likely first (Copilot #1165 4792384951): those the refresh sent, newest
+// first (a move applies per section, and may fail in some), then the gate
+// entry's own, then extra. Zero is left out. Runs under podMu.
+func (g *podGate) ownersLocked(uid types.UID, extra uint64) []uint64 {
+	var out []uint64
+	add := func(id uint64) {
+		if id != 0 && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	sent := g.sent[uid]
+	for i := len(sent) - 1; i >= 0; i-- {
+		add(sent[i])
+	}
+	if p := g.pods[uid]; p != nil && !p.released {
+		add(p.sandbox.CgroupID)
+	}
+	add(extra)
+	return out
+}
+
 // enqueueUnmarkLocked queues the pod's UnmarkPod at seq on its worker (the
-// handlers' Unmark and the refresh's unmarkDeselected share it). Runs under
-// podMu.
-func (g *podGate) enqueueUnmarkLocked(uid types.UID, cgroupID uint64, seq sandboxpolicy.Seq) *gateJob {
+// handlers' Unmark and the refresh's unmarkDeselected share it). It tries
+// each of cgroups (ownersLocked) until one is accepted: a section whose
+// record holds another cgroup refuses the call, a section with no record
+// (or one an earlier call removed) accepts it, so an accepted call means no
+// section holds the pod any more. Each section orders its own record, so
+// every cgroup is tried. When none is accepted, the error is what the
+// sections said about the cgroup their record holds (a stale refusal, an
+// unbind error), not their refusals of the other cgroups (unmarkError).
+// Runs under podMu.
+func (g *podGate) enqueueUnmarkLocked(uid types.UID, cgroups []uint64, seq sandboxpolicy.Seq) *gateJob {
 	return g.enqueueLocked(uid, &gateJob{
-		key: fmt.Sprintf("unmark/%d/%d/%d", cgroupID, seq.Config, seq.Input),
+		key: fmt.Sprintf("unmark/%v/%d/%d", cgroups, seq.Config, seq.Input),
 		run: func(ctx context.Context) gateResult {
-			err := g.backend.UnmarkPod(ctx, uid, cgroupID, seq)
+			err := g.unmarkOwners(ctx, uid, cgroups, seq)
 			g.podMu.Lock()
 			defer g.podMu.Unlock()
-			if err == nil && g.sent[uid] == cgroupID {
+			if err == nil {
 				delete(g.sent, uid) // its binding is gone: nothing left to unmark
 			}
 			p := g.pods[uid]
@@ -590,12 +640,69 @@ func (g *podGate) enqueueUnmarkLocked(uid types.UID, cgroupID uint64, seq sandbo
 	})
 }
 
-// deselectCandidates are the pods a refresh sent with a plan and no
-// accepted unmark has removed since (sent), by pod UID.
-func (g *podGate) deselectCandidates() map[types.UID]uint64 {
+// unmarkOwners runs UnmarkPod for each of cgroups until one is accepted
+// (enqueueUnmarkLocked), and returns nil or unmarkError's result.
+func (g *podGate) unmarkOwners(ctx context.Context, uid types.UID, cgroups []uint64, seq sandboxpolicy.Seq) error {
+	var tries []error
+	for _, id := range cgroups {
+		err := g.backend.UnmarkPod(ctx, uid, id, seq)
+		if err == nil {
+			return nil
+		}
+		tries = append(tries, err)
+	}
+	return unmarkError(tries)
+}
+
+// unmarkError joins the section errors of tries that are not "the record
+// holds another cgroup" (node owner UnmarkPod): those come from the cgroup
+// a section's record holds (Copilot #1165 review LOW-1), so an only-stale
+// result keeps its meaning. When every one is a mismatch (a cgroup none of
+// the tries named), the last try's error is returned.
+func unmarkError(tries []error) error {
+	if len(tries) == 0 {
+		return nil
+	}
+	var relevant []error
+	for _, err := range tries {
+		leaves := []error{err}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			leaves = joined.Unwrap() // one per section (SectionBackend.UnmarkPod)
+		}
+		for _, leaf := range leaves {
+			if leaf != nil && !strings.Contains(leaf.Error(), recordHoldsOther) {
+				relevant = append(relevant, leaf)
+			}
+		}
+	}
+	if len(relevant) == 0 {
+		return tries[len(tries)-1]
+	}
+	return errors.Join(relevant...)
+}
+
+// recordHoldsOther is the node owner's UnmarkPod refusal of a cgroup its
+// record does not hold ("its record holds cgroup X, not Y",
+// igbackend/nodeowner.go).
+const recordHoldsOther = "its record holds cgroup"
+
+// deselectCandidates are the pods that may hold a binding the gate wrote:
+// those a refresh sent with a plan and no accepted unmark has removed since
+// (sent), and the live entries with a plan of their own (a mark no refresh
+// sent yet: Copilot #1165 4792384890).
+func (g *podGate) deselectCandidates() map[types.UID]bool {
 	g.podMu.Lock()
 	defer g.podMu.Unlock()
-	return maps.Clone(g.sent)
+	out := make(map[types.UID]bool, len(g.sent))
+	for uid := range g.sent {
+		out[uid] = true
+	}
+	for uid, p := range g.pods {
+		if !p.released && len(p.plan.Policies) > 0 {
+			out[uid] = true
+		}
+	}
+	return out
 }
 
 // unmarkDeselected queues, without waiting, the UnmarkPod of a pod that an
@@ -608,17 +715,12 @@ func (g *podGate) deselectCandidates() map[types.UID]uint64 {
 func (g *podGate) unmarkDeselected(uid types.UID, seq sandboxpolicy.Seq) {
 	g.podMu.Lock()
 	defer g.podMu.Unlock()
-	cgroupID, ok := g.sent[uid]
-	if p := g.pods[uid]; p != nil {
-		if p.released || (len(p.plan.Policies) > 0 && seq.Compare(p.seq) != sandboxpolicy.SeqNewer) {
-			return
-		}
-		cgroupID = cmp.Or(p.sandbox.CgroupID, cgroupID)
-	}
-	if !ok || cgroupID == 0 {
+	if p := g.pods[uid]; p != nil && (p.released || (len(p.plan.Policies) > 0 && seq.Compare(p.seq) != sandboxpolicy.SeqNewer)) {
 		return
 	}
-	g.enqueueUnmarkLocked(uid, cgroupID, seq)
+	if cgroups := g.ownersLocked(uid, 0); len(cgroups) > 0 {
+		g.enqueueUnmarkLocked(uid, cgroups, seq)
+	}
 }
 
 // ReleaseSandbox is RemovePodSandbox: it tombstones the sandbox ID first, so
@@ -801,7 +903,9 @@ func (g *podGate) merge(pods []sandboxpolicy.PodBinding, seq sandboxpolicy.Seq, 
 	})
 	for _, p := range out {
 		if len(p.Plan.Policies) > 0 && p.CgroupID != 0 {
-			g.sent[p.PodUID] = p.CgroupID
+			sent := slices.DeleteFunc(g.sent[p.PodUID], func(id uint64) bool { return id == p.CgroupID })
+			sent = append(sent, p.CgroupID)
+			g.sent[p.PodUID] = sent[max(0, len(sent)-maxSentCgroups):]
 		}
 	}
 	return out, g.releases
@@ -843,8 +947,10 @@ func (g *podGate) prune() {
 	for _, t := range g.tombstones {
 		cgroups[t.cgroupID] = false
 	}
-	for _, id := range g.sent {
-		cgroups[id] = false
+	for _, ids := range g.sent {
+		for _, id := range ids {
+			cgroups[id] = false
+		}
 	}
 	g.podMu.Unlock()
 	found := false
@@ -879,9 +985,11 @@ func (g *podGate) prune() {
 		kept = append(kept, id)
 	}
 	g.tombOrder = kept
-	for uid, id := range g.sent {
-		if cgroups[id] {
+	for uid, ids := range g.sent {
+		if ids = slices.DeleteFunc(ids, func(id uint64) bool { return cgroups[id] }); len(ids) == 0 {
 			delete(g.sent, uid)
+		} else {
+			g.sent[uid] = ids
 		}
 	}
 }
@@ -906,10 +1014,7 @@ func (e *gatePod) cgroups() []uint64 {
 // the backend returns on the canceled context) until ctx ends. The
 // service calls it before it closes the backend.
 func (g *podGate) close(ctx context.Context) error {
-	g.podMu.Lock()
-	g.closed = true
-	g.podMu.Unlock()
-	g.cancel()
+	g.stop()
 	done := make(chan struct{})
 	go func() {
 		g.running.Wait()
@@ -921,6 +1026,17 @@ func (g *podGate) close(ctx context.Context) error {
 	case <-ctx.Done():
 		return fmt.Errorf("start gate: workers still running at close: %w", ctx.Err())
 	}
+}
+
+// stop queues no new job and cancels the workers' context, without waiting
+// for them (close joins them). A worker that waits on its context holds
+// writeMu shared, so the refresh it blocks can end only after stop
+// (Copilot #1165 4792385009). Idempotent.
+func (g *podGate) stop() {
+	g.podMu.Lock()
+	g.closed = true
+	g.podMu.Unlock()
+	g.cancel()
 }
 
 // wait waits for every worker to finish (tests).

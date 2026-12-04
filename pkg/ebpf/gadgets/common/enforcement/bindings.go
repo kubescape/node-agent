@@ -601,6 +601,8 @@ func (b *Bindings) bind(c Binding) error {
 				b.markUnchecked(id.CgroupID, c, b.classOf(previous), false)
 				delete(b.unarmed, id.CgroupID)
 				delete(b.ioUringAudit, id.CgroupID) // a Strict entry
+				// c armed: a heal arms it and checks the ring again.
+				b.active[id.CgroupID] = c
 				return nil
 			}
 			if bound && !errors.Is(err, ErrContainerGone) {

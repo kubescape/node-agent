@@ -2,6 +2,7 @@ package integration
 
 import (
 	"testing"
+	"time"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -62,7 +63,7 @@ func TestCopilot1SectionlessSelectedUnmarks(t *testing.T) {
 	}
 	s.podSeq = &c2.Seq
 	for range 3 {
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	backend.mu.Lock()
 	_, kept := backend.records["pod-uid"]
@@ -166,9 +167,86 @@ func TestCopilot1AuditSourcesEnforceRuleKeepsMark(t *testing.T) {
 	}
 	s.podSeq = &c2.Seq
 	for range 3 {
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	if backend.count("UnmarkPod") != 0 || !n.HoldsMark("pod-uid") {
 		t.Fatalf("a Strict sectionless pod lost its mark: calls %v", backend.calls)
+	}
+}
+
+// TestCopilot3ReclassifyOutsideTheWriteLock (Copilot #1176 4792357705,
+// review b M3): through bindPodPlans, which holds the pod gate's writeMu
+// exclusively from its pod cgroup lookup to afterBind, the reclassification
+// of an unbound marked pod awaits a worker that needs writeMu shared. It
+// must run after the exclusive section: the unmark completes at once, the
+// refresh does not stall for the reclassification budget, and nothing is
+// reported.
+func TestCopilot3ReclassifyOutsideTheWriteLock(t *testing.T) {
+	s, backend := nriTestService(t)
+	n := readyNRIGate(t, s, backend)
+	s.nriGate = n
+	var reported []error
+	s.options.OnError = func(err error) { reported = append(reported, err) }
+	req := sandboxpolicy.ClassifyRequest{Pod: sandboxpolicy.NRIPod{UID: "pod-uid", Namespace: "ns", Name: "pod"}}
+	c := n.Classify(t.Context(), req)
+	sb, err := n.Sandbox(nriTestPod("sb1", 42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.JoinAndMark(t.Context(), sb, c, soon()); err != nil {
+		t.Fatal(err)
+	}
+	useNoPolicy(t, s, backend)
+	s.inputEpoch.Add(1)
+	c2 := n.Classify(t.Context(), req)
+	if c2.Class != sandboxpolicy.PodUnselected {
+		t.Fatalf("after deleting the policy: %+v", c2)
+	}
+	s.podSeq = &c2.Seq
+	start := time.Now()
+	s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
+	took := time.Since(start)
+	backend.mu.Lock()
+	_, kept := backend.records["pod-uid"]
+	backend.mu.Unlock()
+	n.mu.Lock()
+	left := len(n.payloads)
+	n.mu.Unlock()
+	if took >= reclassifyBudget/2 || len(reported) != 0 || kept || left != 0 {
+		t.Fatalf("the refresh took %v (budget %v), reported %v, record kept %v, %d payloads; calls %v", took, reclassifyBudget, reported, kept, left, backend.calls)
+	}
+}
+
+// TestCopilot3bHeldMarkStrict (round 3b): the plugin refuses a failed
+// unmark only while the held mark may deny. HeldMarkStrict reads the plan
+// the pod gate holds: Strict for an enforce policy, Audit for an audit
+// one, and unknown with no plan (no entry, or after a release).
+func TestCopilot3bHeldMarkStrict(t *testing.T) {
+	for _, audit := range []bool{false, true} {
+		s, backend := nriTestService(t)
+		if audit {
+			useAuditPolicy(t, s, backend.fakeGateBackend)
+		}
+		n := readyNRIGate(t, s, backend)
+		if strict, known := n.HeldMarkStrict("pod-uid"); known || strict {
+			t.Fatalf("audit=%v: no entry: strict %v known %v, want unknown", audit, strict, known)
+		}
+		c := n.Classify(t.Context(), sandboxpolicy.ClassifyRequest{Pod: sandboxpolicy.NRIPod{UID: "pod-uid", Namespace: "ns", Name: "pod"}})
+		sb, err := n.Sandbox(nriTestPod("sb1", 42))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := n.JoinAndMark(t.Context(), sb, c, soon()); err != nil {
+			t.Fatal(err)
+		}
+		if strict, known := n.HeldMarkStrict("pod-uid"); !known || strict == audit {
+			t.Fatalf("audit=%v: marked: strict %v known %v", audit, strict, known)
+		}
+		if err := n.ReleaseSandbox(t.Context(), sb, soon()); err != nil {
+			t.Fatal(err)
+		}
+		if strict, known := n.HeldMarkStrict("pod-uid"); known || strict {
+			t.Fatalf("audit=%v: released: strict %v known %v, want unknown", audit, strict, known)
+		}
 	}
 }

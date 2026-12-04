@@ -37,6 +37,8 @@ type fakeGate struct {
 	// dead names the sandboxes whose pause process is gone.
 	dead        map[string]bool
 	holdsMark   bool
+	heldStrict  bool // HeldMarkStrict: the held mark is Strict
+	heldUnknown bool // HeldMarkStrict: the gate cannot tell
 	synced      []string
 	disconnects []uint64
 }
@@ -108,6 +110,13 @@ func (g *fakeGate) JoinAndMark(_ context.Context, sb Sandbox, _ sandboxpolicy.Po
 func (g *fakeGate) JoinUnselected(sb Sandbox) error {
 	g.record("JoinUnselected %s", sb.ID)
 	return g.joinErr
+}
+
+// HeldMarkStrict answers heldStrict, known unless heldUnknown.
+func (g *fakeGate) HeldMarkStrict(types.UID) (bool, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.heldStrict, !g.heldUnknown
 }
 
 func (g *fakeGate) HoldsMark(types.UID) bool {
@@ -290,8 +299,8 @@ func TestS5RunPodSandboxDecisions(t *testing.T) {
 		{name: "strict sources (D1)", class: withShape(sel(true), sandboxpolicy.ShapeSources), wantErr: "(D1)", wantCalls: []string{"JoinUnselected sb7"}, state: StateFaulted},
 		{name: "strict different sets (D1)", class: withShape(sel(true), sandboxpolicy.ShapeDifferentSets), wantErr: "(D1)", wantCalls: []string{"JoinUnselected sb7"}, state: StateFaulted},
 		{name: "strict exec (D2)", class: withExec(sel(true)), wantErr: "(D2)", wantCalls: []string{"JoinUnselected sb7"}, state: StateFaulted},
-		{name: "audit sources: not start-gated", class: withShape(sel(false), sandboxpolicy.ShapeSources), wantCalls: []string{"JoinUnselected sb7"}, state: StateNotStartGated},
-		{name: "no section, not Strict (http only): not start-gated", class: noSections(sel(false)), wantCalls: []string{"JoinUnselected sb7"}, state: StateNotStartGated},
+		{name: "audit sources: not start-gated", class: withShape(sel(false), sandboxpolicy.ShapeSources), wantCalls: []string{"JoinUnselected sb7", "Unmark sb7"}, state: StateNotStartGated},
+		{name: "no section, not Strict (http only): not start-gated", class: noSections(sel(false)), wantCalls: []string{"JoinUnselected sb7", "Unmark sb7"}, state: StateNotStartGated},
 		{name: "strict no section (D1)", class: noSections(sel(true)), wantErr: "(D1)", wantCalls: []string{"JoinUnselected sb7"}, state: StateFaulted},
 		{name: "audit exec: marked", class: withExec(sel(false)), marks: [][]sandboxpolicy.PodSectionResult{ok()}, wantCalls: []string{"JoinAndMark sb7"}},
 	}

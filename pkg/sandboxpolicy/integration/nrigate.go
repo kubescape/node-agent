@@ -291,6 +291,26 @@ func (n *nriGate) HoldsMark(uid types.UID) bool {
 	return p != nil && !p.released && len(p.plan.Policies) > 0
 }
 
+// HeldMarkStrict reports whether the plan the gate holds for the pod is
+// Strict for some section; known is false when it holds none (no entry, a
+// released pod, or no plan).
+func (n *nriGate) HeldMarkStrict(uid types.UID) (strict, known bool) {
+	n.gate.podMu.Lock()
+	defer n.gate.podMu.Unlock()
+	p := n.gate.pods[uid]
+	if p == nil || p.released || len(p.plan.Policies) == 0 {
+		return false, false
+	}
+	return planStrict(p.plan), true
+}
+
+// planStrict reports whether a held plan is Strict for some section: a
+// policy in enforce mode. (It errs Strict for an enforce policy whose only
+// section is http, which a mark plan does not carry.)
+func planStrict(plan sandboxpolicy.Plan) bool {
+	return slices.ContainsFunc(plan.Policies, func(p sandboxpolicy.CompiledPolicy) bool { return p.Mode == sandboxapi.ModeEnforce })
+}
+
 // Unmark removes the mark the gate holds for the pod (an older
 // classification's plan); nil when it holds none.
 func (n *nriGate) Unmark(ctx context.Context, sb startgate.Sandbox, seq sandboxpolicy.Seq, deadline time.Time) error {

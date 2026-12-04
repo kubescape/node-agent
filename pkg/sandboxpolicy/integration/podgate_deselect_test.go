@@ -230,10 +230,14 @@ func TestDeselectNewerSelectionWins(t *testing.T) {
 			s.bindPods(t.Context())
 			close(refreshed)
 		}()
-		// Let the refresh reach podGate.writeMu: a waiting writer goes
-		// before the worker's next job, so the newer bind is written
-		// before the queued unmark runs.
-		time.Sleep(200 * time.Millisecond)
+		// Wait until the refresh waits for podGate.writeMu (TryRLock fails
+		// once a writer waits): a waiting writer goes before the worker's
+		// next job, so the newer bind is written before the queued unmark
+		// runs.
+		for g.writeMu.TryRLock() {
+			g.writeMu.RUnlock()
+			time.Sleep(time.Millisecond)
+		}
 		close(hold)
 		<-refreshed
 		<-marked

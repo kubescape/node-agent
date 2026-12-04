@@ -110,6 +110,10 @@ type Gate interface {
 	// HoldsMark reports whether the gate holds a mark (a plan) for the pod.
 	// It takes no I/O and does not wait.
 	HoldsMark(uid types.UID) bool
+	// HeldMarkStrict reports whether the mark the gate holds for the pod is
+	// Strict for some section (known), or that it cannot tell (no plan
+	// held, or the pod was released). It takes no I/O and does not wait.
+	HeldMarkStrict(uid types.UID) (strict, known bool)
 	// Unmark removes the mark the gate wrote for the pod at an older
 	// classification; nil when the gate holds no mark for it.
 	Unmark(ctx context.Context, sb Sandbox, seq sandboxpolicy.Seq, deadline time.Time) error
@@ -417,6 +421,28 @@ func strictRefusal(c sandboxpolicy.PodClassification) error {
 	return nil
 }
 
+// unmarkFailed decides a pod that is admitted as not start-gated (Selected,
+// not Strict, no section a pod mark holds) when removing its older mark
+// failed (unmarkErr). The pod is refused while that mark may deny: when
+// the gate holds a Strict one, or cannot tell what it holds (fail-closed).
+// An older Audit mark never blocks (D9(a); Copilot round 3 review MEDIUM):
+// the pod is admitted, the failure is reported and kept in its status, and
+// the refresh's reclassification retries the unmark. nil admits.
+func (p *Plugin) unmarkFailed(pod *api.PodSandbox, sb Sandbox, c sandboxpolicy.PodClassification, unmarkErr error) error {
+	strict, known := p.gate.HeldMarkStrict(sb.UID)
+	if !known || strict {
+		held := "a Strict mark"
+		if !known {
+			held = "a mark the gate cannot tell is Audit"
+		}
+		p.setStatus(pod, c, StateFaulted, "removing its mark failed: "+unmarkErr.Error())
+		return fmt.Errorf("the pod is not start-gated but holds %s; removing it failed: %v", held, unmarkErr)
+	}
+	p.report(fmt.Errorf("start gate: pod %s: removing its older Audit mark failed (the refresh retries): %w", podName(pod), unmarkErr))
+	p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold; removing its older Audit mark failed: "+unmarkErr.Error())
+	return nil
+}
+
 // classLabel is "Strict" or "Audit".
 func classLabel(strict bool) string {
 	if strict {
@@ -598,9 +624,22 @@ func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadlin
 		}
 		if len(c.Sections) == 0 {
 			// Audit only (a Strict one was refused above): nothing a pod
-			// mark holds; Audit never blocks.
+			// mark holds; Audit never blocks. An older mark (a Strict one)
+			// goes first, as for an Unselected pod: the pod is never
+			// admitted as not start-gated while it still denies (D9(a);
+			// Copilot #1176 4792357641).
 			if err := p.gate.JoinUnselected(sb); err != nil {
 				out.err = fmt.Errorf("pod %s: %v", podName(pod), err)
+				return out
+			}
+			if err := p.gate.Unmark(ctx, sb, c.Seq, deadline); err != nil {
+				if retry && sandboxpolicy.OnlyStale(err) {
+					c = p.classify(ctx, req, deadline)
+					continue
+				}
+				if err := p.unmarkFailed(pod, sb, c, err); err != nil {
+					out.err = fmt.Errorf("pod %s: %v", podName(pod), err)
+				}
 				return out
 			}
 			p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold")
@@ -821,6 +860,18 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 			return fmt.Errorf("start gate: container %s of %s: %v", ctr.GetName(), podName(pod), err)
 		}
 		if len(c.Sections) == 0 {
+			// An older mark goes first, as in reportSandbox (D9(a);
+			// Copilot #1176 4792357641).
+			if err := p.gate.Unmark(ctx, sb, c.Seq, deadline); err != nil {
+				if retry && sandboxpolicy.OnlyStale(err) {
+					c = p.classify(ctx, req, deadline)
+					continue
+				}
+				if err := p.unmarkFailed(pod, sb, c, err); err != nil {
+					return fmt.Errorf("start gate: container %s of %s: %v", ctr.GetName(), podName(pod), err)
+				}
+				return nil
+			}
 			p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold")
 			return nil
 		}

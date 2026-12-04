@@ -153,7 +153,7 @@ func TestReviewV2F6ListedUnselectedPodNeverUnmarked(t *testing.T) {
 	s.podSeq = &c2.Seq
 	// The API lists the pod (scheduled), with no plan: pods is empty.
 	for range 3 {
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	backend.mu.Lock()
 	_, kept := backend.records["pod-uid"]
@@ -189,12 +189,14 @@ func TestS5ReviewV2N1BoundPodNotReclassified(t *testing.T) {
 	moved := sandboxpolicy.Seq{Config: c.Seq.Config, Input: c.Seq.Input + 1}
 	s.podSeq = &moved
 	bound := []sandboxpolicy.PodBinding{{PodUID: "pod-uid", Namespace: "ns", PodName: "pod", CgroupID: 77, CgroupPath: nriTestPodPath, Plan: c.Sections[sandboxpolicy.SectionPrivilege].Plan}}
+	// bindPodPlans' gate step for a bind that sends the pod with a plan.
 	s.bindGatePodPlans(t.Context(), n.gate, bound, nil, false)
+	s.reclassifyNRIPods(t.Context(), bound, false)
 	if backend.count("MarkPod") != marks {
 		t.Fatalf("a bound pod was reclassified: %v", backend.calls)
 	}
 	for range 3 {
-		s.bindGatePodPlans(t.Context(), n.gate, nil, nil, false)
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	}
 	if backend.count("MarkPod") != marks+1 {
 		t.Fatalf("an unbound pod was not reclassified exactly once at the new sequence: %v", backend.calls)
@@ -202,7 +204,7 @@ func TestS5ReviewV2N1BoundPodNotReclassified(t *testing.T) {
 	// The poll never reclassifies.
 	again := sandboxpolicy.Seq{Config: c.Seq.Config, Input: c.Seq.Input + 2}
 	s.podSeq = &again
-	s.bindGatePodPlans(t.Context(), n.gate, nil, nil, true)
+	s.bindPodPlans(t.Context(), nil, nil, nil, nil, true)
 	if backend.count("MarkPod") != marks+1 {
 		t.Fatalf("the poll reclassified: %v", backend.calls)
 	}
