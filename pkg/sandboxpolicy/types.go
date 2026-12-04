@@ -271,7 +271,12 @@ var ErrStaleSequence = errors.New("stale sequence: a newer classification wrote 
 
 // ErrPolicyEntry: the pod cgroup already holds an entry on a policy slot
 // that a previous run left (adopted), of a class at least as strict as the
-// plan asks. PodGate.MarkPod never writes a pending mark over it. For the
+// plan asks; or a previous run's Strict pending mark (adopted) that an Audit
+// plan would lower while no proof retires it (the cgroup gone, Synchronize
+// proving the pod Unselected or absent, a committed entry covering it, or,
+// with the gate on, the write itself being this run's classification at or
+// after Synchronize's sequence: NRISyncSequencer, owner batch 12).
+// PodGate.MarkPod never writes a pending mark over it. For the
 // caller (S3) such a pod is not failed: the entry protects it until BindPods
 // moves it to its plan. It never admits a container by itself: a Strict
 // create needs PodGate.ConfirmPod to answer Confirmed, or Pending with
@@ -326,8 +331,9 @@ type PodGate interface {
 	// Audit-pending to Strict-pending, and a plan change of a pending mark
 	// (newer or equal sequence); Strict-pending to Audit-pending only with a
 	// newer sequence. It never writes over an entry on a policy slot and
-	// never removes a mark: an adopted entry as strict as the plan is
-	// ErrPolicyEntry, every other such entry another error. Neither admits
+	// never removes a mark: an adopted entry as strict as the plan, or an
+	// adopted Strict mark an Audit plan would lower without the proof that
+	// retires it, is ErrPolicyEntry; every other such entry another error. Neither admits
 	// a create: a Strict create needs ConfirmPod to answer Confirmed, or
 	// Pending with Strict. Restart survival must be on (the mark must
 	// outlive node-agent).
