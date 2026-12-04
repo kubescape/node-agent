@@ -1113,6 +1113,28 @@ func TestPrivilegeHealFallsBackToReload(t *testing.T) {
 	}
 }
 
+// A heal that owes an unchecked entry write (ErrUncheckedWriteOwed) and
+// cannot arm every task still reloads: the new instance never trusts an
+// adopted Strict pending entry's check (enforcement bind), so a replacement
+// is never blocked by an owed write, even when the running instance enforces
+// nothing.
+func TestPrivilegeHealOwedWriteStillReloads(t *testing.T) {
+	e := &fakePrivilegeEngine{}
+	b, _ := NewPrivilege(e, nil, "n")
+	ctx := context.Background()
+	plan := privPlan("r1", privPolicy("p1", api.ActionAllow, denyMount))
+	if _, err := b.Replace(ctx, privBinding(1), plan); err != nil {
+		t.Fatal(err)
+	}
+	i := e.instances[0]
+	i.faults = map[uint32]uint64{i.bound[1]: 1}
+	i.healErr = errors.Join(fmt.Errorf("%w: map busy", enforcement.ErrUncheckedWriteOwed),
+		fmt.Errorf("%w: Strict bindings that do not arm", enforcement.ErrNotHealable))
+	if r, err := b.Replace(ctx, privBinding(1), plan); err != nil || !r.Committed || len(e.instances) != 2 || i.stops != 1 {
+		t.Fatalf("reload: %+v %v instances=%d", r, err, len(e.instances))
+	}
+}
+
 // A bind into a slot with faults does not heal it: the result stays
 // unconfirmed.
 func TestPrivilegeBindOnFaultedSlotStaysUnconfirmed(t *testing.T) {

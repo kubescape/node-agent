@@ -237,11 +237,42 @@ func (b *nodeOwner[C]) failedTarget(uid types.UID, current *podBinding, p sandbo
 		current.pod, current.combination, current.policies, current.strict = p, combination, policies, b.gateStrict(p.Plan, policies)
 		current.pendingMark, current.bindPending = false, true
 		current.advance(seq)
+		b.keepTargetOrder(current, p.CgroupID, seq)
 		return current
 	}
 	next := &podBinding{pod: p, combination: combination, bindPending: true}
+	b.keepTargetOrder(next, p.CgroupID, seq)
+	if next.sequenced {
+		next.strict, next.policies = b.gateStrict(p.Plan, policies), policies
+	}
 	b.pods[uid] = next
 	return next
+}
+
+// keepTargetOrder merges the removal order of cgroup (removed), which record
+// p now holds, into p: p's lastSeq becomes the join of both bounds
+// (joinSeq), so a write applies only when it is admitted against each, an
+// incomparable pair included. A record main wrote becomes ordered from the
+// removal. The removed entry stays (a successful bind's record clears it).
+// Runs under mu.
+func (b *nodeOwner[C]) keepTargetOrder(p *podBinding, cgroup uint64, seq *sandboxpolicy.Seq) {
+	last, ok := b.removed[cgroup]
+	if !ok {
+		return
+	}
+	if p.sequenced {
+		p.lastSeq = joinSeq(p.lastSeq, last)
+	} else {
+		p.sequenced, p.lastSeq = true, last
+	}
+	p.advance(seq)
+}
+
+// joinSeq is the least sequence at least as new as a and b in each component
+// (their componentwise maximum). A sequence newer than or equal to it is
+// newer than or equal to both, so it admits no write that a or b refuses.
+func joinSeq(a, b sandboxpolicy.Seq) sandboxpolicy.Seq {
+	return sandboxpolicy.Seq{Config: max(a.Config, b.Config), Input: max(a.Input, b.Input)}
 }
 
 // admits reports whether a write at seq applies to the record (see
@@ -542,6 +573,12 @@ type nodeOwner[C any] struct {
 	// stale).
 	sweeps, binds uint64
 	nriDisconnect *uint64
+	// nriSyncSeq: the classification sequence at which the NRI plugin's
+	// Synchronize on nriEpoch completed (SetNRISyncSeq; nil: not given, or
+	// that completion is gone). With the gate on, an Audit write at or after
+	// it retires an inherited Strict pending mark (owner batch 12,
+	// auditRetires).
+	nriSyncSeq *sandboxpolicy.Seq
 }
 
 // removedPruneEvery: the sweep checks the removed cgroups' gone proof once
@@ -639,6 +676,9 @@ func (b *nodeOwner[C]) Replace(ctx context.Context, binding sandboxpolicy.Bindin
 			case errors.Is(err, enforcement.ErrNotHealable):
 				// Tasks a heal cannot arm (a pod binding never arms):
 				// a new instance heals, as without in-place publishing.
+				// Also while an unchecked entry is owed
+				// (ErrUncheckedWriteOwed): a new instance never trusts
+				// the check of an adopted Strict pending entry.
 				reload = true
 			case err != nil:
 				return result, errors.Join(health, err)
@@ -1477,15 +1517,16 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		if len(policies) == 0 {
 			continue
 		}
-		if current == nil && seq != nil {
-			// A pod a newer write removed is not bound again by an older
-			// classification.
+		moved := current != nil && (p.CgroupID != current.pod.CgroupID || p.CgroupPath != current.pod.CgroupPath)
+		if (current == nil || moved) && seq != nil {
+			// A cgroup a newer write removed is not bound again by an older
+			// classification, also as the target of a move: decided before
+			// anything of the source is touched (Copilot #1162 round 5).
 			if last, ok := b.removed[p.CgroupID]; ok && !seq.Admits(last, false) {
 				stale(p)
 				continue
 			}
 		}
-		moved := current != nil && (p.CgroupID != current.pod.CgroupID || p.CgroupPath != current.pod.CgroupPath)
 		if current != nil && current.sequenced && (moved || current.combination != combination || b.class(current) != strict) {
 			// A plan change (or a new cgroup, or a class change such as a
 			// lost GateStrict) of a start gate record: a loosening when the
@@ -1532,6 +1573,15 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		if !ok || !ready {
 			continue
 		}
+		if (current == nil || moved) && !strict && !b.auditRetires(seq) && b.lowersAdoptedMark(p.CgroupID) {
+			// The bind would lower a previous run's Strict pending mark
+			// that no proof retires, as an Audit MarkPod would (Copilot
+			// #1162 round 8): refused, the mark stays. Decided just
+			// before the unbind and bind (rev-b LOW-1): a pod that gets
+			// no pod bind (its containers started) reports nothing.
+			errs = append(errs, fmt.Errorf("%s pod %s/%s: an inherited Strict pending mark stays until a proof retires it: %w", b.section.name, p.Namespace, p.PodName, sandboxpolicy.ErrPolicyEntry))
+			continue
+		}
 		unbound := current != nil && current.bindPending
 		if moved && p.CgroupID != current.pod.CgroupID {
 			// The new cgroup's slot is ready: remove the old cgroup, then
@@ -1565,18 +1615,17 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		case current == nil && seq != nil:
 			// A pod BindPodsAt binds first is ordered from its sequence.
 			next.sequenced, next.lastSeq = true, *seq
-			delete(b.removed, p.CgroupID)
-		case current == nil:
-			// Main's sequence-less bind of a cgroup a sequenced write
-			// removed is not refused (it binds the pod), but it keeps that
-			// removal's order: a classification older than the removal
-			// cannot loosen it (Copilot #1162 round 3).
-			if last, ok := b.removed[p.CgroupID]; ok {
-				next.sequenced, next.lastSeq = true, last
-				delete(b.removed, p.CgroupID)
-			}
 		}
+		// The target cgroup's removal order (a sequenced write removed it)
+		// is merged in, whatever the path: main's sequence-less bind (a new
+		// record, or a record moving there) is not refused, but a
+		// classification older than the removal cannot loosen the record
+		// (Copilot #1162 rounds 3, 5 and 6).
+		b.keepTargetOrder(next, p.CgroupID, seq)
 		if next.sequenced {
+			// The record orders its cgroup now, with a bound at least as
+			// new as the removal's (keepTargetOrder): the entry goes.
+			delete(b.removed, p.CgroupID)
 			next.strict, next.policies = strict, policies
 		}
 		b.pods[uid] = next
@@ -1588,6 +1637,23 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			helpers.Int("refusedWithoutSequence", refused))
 	}
 	return errors.Join(append(errs, b.sweep(), b.retire(ctx))...)
+}
+
+// lowersAdoptedMark reports whether cgroup holds a previous run's Strict
+// pending mark (adopted: no record holds the cgroup) that no proof retires
+// (pendingCovered), which an Audit mark or bind would lower. An instance
+// without read-back cannot prove there is none: true, as MarkPod refuses
+// (rev-b LOW-2). Runs under mu with a ready instance.
+func (b *nodeOwner[C]) lowersAdoptedMark(cgroup uint64) bool {
+	reader, ok := b.instance.(entryReader)
+	if !ok {
+		return true
+	}
+	entry, found, err := reader.ReadEntry(cgroup)
+	if err != nil {
+		return true // not known: fail closed
+	}
+	return found && entry.Slot == enforcement.PendingSlot && entry.Strict && !b.pendingCovered(cgroup, true, true)
 }
 
 // errEntryNotCovering: MarkPod found the pod cgroup bound, or about to be,
@@ -1622,6 +1688,7 @@ func (b *nodeOwner[C]) SetNRISynced(epoch uint64, proven map[uint64]bool) {
 		return // an older connection's completion, or one that is gone
 	}
 	b.nriEpoch, b.nriProven = epoch, make(map[uint64]bool, len(proven))
+	b.nriSyncSeq = nil // this completion's sequence comes with SetNRISyncSeq
 	for cgroup, ok := range proven {
 		if ok {
 			b.nriProven[cgroup] = true
@@ -1641,7 +1708,7 @@ func (b *nodeOwner[C]) SetNRIDisconnected(epoch uint64) {
 	if epoch >= b.nriEpoch {
 		// An older connection's late disconnect keeps the newer one's
 		// completion.
-		b.nriProven = nil
+		b.nriProven, b.nriSyncSeq = nil, nil
 	}
 }
 
@@ -1718,7 +1785,16 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 			}
 			return fmt.Errorf("%s pod %s/%s: %w", b.section.name, pod.Namespace, pod.PodName, errEntryNotCovering)
 		}
-		// No entry, or a previous run's mark (adopted): this run's mark
+		if found && entry.Strict && !strict && !b.auditRetires(&seq) && !b.pendingCovered(pod.CgroupID, true, true) {
+			// A previous run's Strict mark (adopted) is never lowered to an
+			// Audit mark without the proof that retires it (pendingCovered:
+			// the cgroup is gone, Synchronize proved the pod Unselected or
+			// absent, or a committed entry covers it). It keeps denying, and
+			// its entry stays as it is (Copilot #1162 round 8).
+			return fmt.Errorf("%s pod %s/%s: an inherited Strict pending mark stays until a proof retires it: %w", b.section.name, pod.Namespace, pod.PodName, sandboxpolicy.ErrPolicyEntry)
+		}
+		// No entry, or a previous run's mark (adopted) that the plan's
+		// class does not lower, or that a proof retires: this run's mark
 		// takes it over with one write.
 		next := &podBinding{pod: pod, combination: combination, policies: policies, pendingMark: true, strict: strict, sequenced: true, lastSeq: seq}
 		if err := b.instance.Bind(b.nativeMark(next)); err != nil {

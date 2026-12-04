@@ -626,28 +626,49 @@ func (b *nodeOwner[C]) settleAdopted(keep func(cgroup uint64, slot uint32, stric
 		}
 	}
 	b.pins.old = kept
+	// settle decides one old set once no adopted binding blocks it: it goes,
+	// except one that holds an uncovered pending mark (it loses its other
+	// entries and stays). A restored state's own set shares the instance's
+	// maps: its marks are the adopted ones decided above.
+	settle := func(dir string) (stays bool) {
+		independent := !b.pins.restored || !b.sameState(b.pins.sets[dir])
+		if independent && b.setHoldsMarks(dir) {
+			errs = append(errs, b.pruneExceptMarks(dir))
+			return true
+		}
+		if err := b.pins.remove(dir); err != nil {
+			errs = append(errs, err)
+			return true
+		}
+		return false
+	}
 	if remaining > 0 {
+		// Adopted bindings remain (an uncovered pending mark of the
+		// restored state): the sets on the restored maps stay with it, but
+		// at a converged Settle the sets of another state are independent
+		// of it and are settled now (Copilot #1162 round 7). The section
+		// stays unsettled.
+		if keep == nil {
+			kept = nil
+			for _, dir := range b.pins.old {
+				if b.pins.restored && b.sameState(b.pins.sets[dir]) || settle(dir) {
+					kept = append(kept, dir)
+				}
+			}
+			b.pins.old = kept
+		}
 		return errors.Join(append(errs, b.writeManifest())...)
 	}
 	// No adopted binding is left: the sets that ran on the restored maps go
-	// (at a converged Settle, every old set goes, except one that holds an
-	// uncovered pending mark: it loses its other entries and stays).
+	// (at a converged Settle, every old set is settled).
 	kept = nil
 	for _, dir := range b.pins.old {
 		if keep != nil && (b.isUnvalidated(dir) || !b.sameState(b.pins.sets[dir])) {
 			kept = append(kept, dir)
 			continue
 		}
-		// A restored state's own set shares the instance's maps: its marks
-		// are the adopted ones decided above.
-		if (!b.pins.restored || !b.sameState(b.pins.sets[dir])) && b.setHoldsMarks(dir) {
-			errs = append(errs, b.pruneExceptMarks(dir))
+		if settle(dir) {
 			kept = append(kept, dir)
-			continue
-		}
-		if err := b.pins.remove(dir); err != nil {
-			kept = append(kept, dir)
-			errs = append(errs, err)
 		}
 	}
 	b.pins.old = kept
