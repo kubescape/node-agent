@@ -14,13 +14,17 @@ import (
 	"github.com/kubescape/backend/pkg/servicediscovery"
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	servicediscoveryv3 "github.com/kubescape/backend/pkg/servicediscovery/v3"
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/node-agent/pkg/exporters"
 	"github.com/kubescape/node-agent/pkg/gvisor"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor/v1"
 	processtreecreator "github.com/kubescape/node-agent/pkg/processtree/config"
 	"github.com/kubescape/node-agent/pkg/rulemanager/cel/libraries/cache"
 	"github.com/kubescape/node-agent/pkg/rulemanager/rulecooldown"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	"github.com/spf13/viper"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 )
 
 // Valid values for SeccompProfileBackend configuration
@@ -267,17 +271,42 @@ type SandboxPolicyGatewayConfig struct {
 	// TrustNamespace is the namespace of the sandbox-gateway-trust ConfigMap
 	// (empty: node-agent's own namespace).
 	TrustNamespace string `mapstructure:"sandboxPolicyGatewayTrustNamespace"`
-	// StaticAIAddresses are written to every bound pod's AI address set.
-	StaticAIAddresses []string `mapstructure:"sandboxPolicyGatewayStaticAIAddresses"`
-	// ExemptCIDRs are added to the destinations that are never redirected
-	// (the cluster's pod and service ranges and the node's addresses are
-	// always there).
+	// ProxyDeniedCIDRs are added to the ranges the gateway's own pods may not reach.
+	ProxyDeniedCIDRs []string `mapstructure:"sandboxPolicyGatewayProxyDeniedCIDRs"`
+	// ExemptCIDRs is the deprecated name of ProxyDeniedCIDRs (see Normalize).
 	ExemptCIDRs []string `mapstructure:"sandboxPolicyGatewayExemptCIDRs"`
+	// IPv6 redirects real IPv6 to the gateway's listener on the node's IPv6
+	// address; off, real IPv6 is refused so clients fall back to IPv4.
+	IPv6 bool `mapstructure:"sandboxPolicyGatewayIPv6"`
 	// The health gate's timers.
 	ProbeInterval     time.Duration `mapstructure:"sandboxPolicyGatewayProbeInterval"`
 	ProbeTimeout      time.Duration `mapstructure:"sandboxPolicyGatewayProbeTimeout"`
 	HealthyFor        time.Duration `mapstructure:"sandboxPolicyGatewayHealthyFor"`
 	CertificateMargin time.Duration `mapstructure:"sandboxPolicyGatewayCertificateMargin"`
+	// ProxyNamespace ("": node-agent's) and ProxyPodSelector find the gateway's own pods.
+	ProxyNamespace   string `mapstructure:"sandboxPolicyGatewayProxyNamespace"`
+	ProxyPodSelector string `mapstructure:"sandboxPolicyGatewayProxyPodSelector"`
+	// ProxyAllowedDestinations: "ip:port", a CIDR or an IP the gateway pods may reach past their limit.
+	ProxyAllowedDestinations []string `mapstructure:"sandboxPolicyGatewayProxyAllowedDestinations"`
+	// deniedKey is the key ProxyDeniedCIDRs was read from ("": its own).
+	deniedKey string
+}
+
+// Normalize reads the deprecated sandboxPolicyGatewayExemptCIDRs as
+// sandboxPolicyGatewayProxyDeniedCIDRs, its original meaning, when the new key
+// is not configured (deniedSet false; an empty list configured counts as set).
+// It returns a deprecation note ("" when the old key is unset).
+func (g *SandboxPolicyGatewayConfig) Normalize(deniedSet bool) string {
+	if len(g.ExemptCIDRs) == 0 {
+		return ""
+	}
+	old := g.ExemptCIDRs
+	g.ExemptCIDRs = nil
+	if deniedSet {
+		return "sandboxPolicyGatewayExemptCIDRs is deprecated and ignored because sandboxPolicyGatewayProxyDeniedCIDRs is set"
+	}
+	g.ProxyDeniedCIDRs, g.deniedKey = old, "sandboxPolicyGatewayExemptCIDRs"
+	return "sandboxPolicyGatewayExemptCIDRs is deprecated; read as sandboxPolicyGatewayProxyDeniedCIDRs (the gateway pods' deny list). It no longer exempts destinations from the redirect: every destination but loopback and link-local is redirected, and the bypass annotation is the only per-pod exception"
 }
 
 // Validate checks the gateway keys of an enabled gateway redirect.
@@ -298,19 +327,62 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 			return fmt.Errorf("%s must be positive, got %s", name, d)
 		}
 	}
-	for _, a := range g.StaticAIAddresses {
-		if _, err := netip.ParseAddr(a); err != nil {
-			return fmt.Errorf("sandboxPolicyGatewayStaticAIAddresses: %q is not an IP address", a)
-		}
+	deniedKey := g.deniedKey
+	if deniedKey == "" {
+		deniedKey = "sandboxPolicyGatewayProxyDeniedCIDRs"
 	}
-	for _, c := range g.ExemptCIDRs {
-		if _, err := netip.ParsePrefix(c); err != nil {
-			if _, err := netip.ParseAddr(c); err != nil {
-				return fmt.Errorf("sandboxPolicyGatewayExemptCIDRs: %q is not a CIDR or an IP address", c)
+	for _, l := range []struct {
+		key  string
+		list []string
+	}{{deniedKey, g.ProxyDeniedCIDRs}, {"sandboxPolicyGatewayExemptCIDRs", g.ExemptCIDRs}} {
+		for _, c := range l.list {
+			if err := checkCIDROrIP(c); err != nil {
+				return fmt.Errorf("%s: %w", l.key, err)
 			}
 		}
 	}
+	// An empty or negation-only selector could match node-agent itself.
+	if !positiveSelector(g.ProxyPodSelector) {
+		return fmt.Errorf("sandboxPolicyGatewayProxyPodSelector must be a label selector with a key=value or key in (...) term, got %q", g.ProxyPodSelector)
+	}
+	for _, d := range g.ProxyAllowedDestinations {
+		if _, err := httpgateway.ParseProxyAllow(d); err != nil {
+			return fmt.Errorf("sandboxPolicyGatewayProxyAllowedDestinations: %w", err)
+		}
+	}
 	return nil
+}
+
+// checkCIDROrIP accepts a CIDR or an IP address without a zone: the gateway
+// limit matches addresses, not interfaces.
+func checkCIDROrIP(s string) error {
+	if _, err := netip.ParsePrefix(s); err == nil {
+		return nil
+	}
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return fmt.Errorf("%q is not a CIDR or an IP address", s)
+	}
+	if a.Zone() != "" {
+		return fmt.Errorf("%q: a zoned address is not supported", s)
+	}
+	return nil
+}
+
+// positiveSelector reports whether s parses and has at least one equality or set-membership term.
+func positiveSelector(s string) bool {
+	sel, err := labels.Parse(s)
+	if err != nil {
+		return false
+	}
+	reqs, _ := sel.Requirements()
+	for _, r := range reqs {
+		switch r.Operator() {
+		case selection.Equals, selection.DoubleEquals, selection.In:
+			return true
+		}
+	}
+	return false
 }
 
 // LoadConfig reads configuration from file or environment variables.
@@ -334,12 +406,16 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayLookupSocket", "/run/kubescape-sandbox/lookup.sock")
 	viper.SetDefault("sandboxPolicyGatewayTrustNamespace", "")
 	// Registered so that AutomaticEnv reads them when the file omits them.
-	viper.SetDefault("sandboxPolicyGatewayStaticAIAddresses", []string{})
+	viper.SetDefault("sandboxPolicyGatewayProxyDeniedCIDRs", []string{})
 	viper.SetDefault("sandboxPolicyGatewayExemptCIDRs", []string{})
+	viper.SetDefault("sandboxPolicyGatewayIPv6", false)
 	viper.SetDefault("sandboxPolicyGatewayProbeInterval", 500*time.Millisecond)
 	viper.SetDefault("sandboxPolicyGatewayProbeTimeout", 400*time.Millisecond)
 	viper.SetDefault("sandboxPolicyGatewayHealthyFor", 10*time.Second)
 	viper.SetDefault("sandboxPolicyGatewayCertificateMargin", 5*time.Minute)
+	viper.SetDefault("sandboxPolicyGatewayProxyNamespace", "")
+	viper.SetDefault("sandboxPolicyGatewayProxyPodSelector", "app.kubernetes.io/component=sandbox-gateway")
+	viper.SetDefault("sandboxPolicyGatewayProxyAllowedDestinations", []string{})
 	viper.SetDefault("sandboxPolicyDebugExport", false)
 	viper.SetDefault("sandboxPolicyImage", "")
 	viper.SetDefault("sandboxPolicyPrivilegeImage", "")
@@ -479,6 +555,14 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 
 	if config.SandboxPolicyGateway.Enabled && !config.EnableSandboxPolicy {
 		return Config{}, fmt.Errorf("sandboxPolicyGatewayEnabled requires sandboxPolicyEnabled")
+	}
+	// The deprecated deny key is resolved first, so a list that is ignored is not validated.
+	deniedSet := viper.InConfig("sandboxPolicyGatewayProxyDeniedCIDRs")
+	if _, ok := os.LookupEnv("SANDBOXPOLICYGATEWAYPROXYDENIEDCIDRS"); ok {
+		deniedSet = true
+	}
+	if note := config.SandboxPolicyGateway.Normalize(deniedSet); note != "" {
+		logger.L().Warning(note)
 	}
 	if err := config.SandboxPolicyGateway.Validate(); err != nil {
 		return Config{}, err

@@ -38,6 +38,8 @@ type Health struct {
 	DecryptValidUntil time.Time
 	// RootFingerprint is the root CA the node's intermediate chains to.
 	RootFingerprint string
+	// ProxyUnlimited: a gateway pod on the node has no outbound limit attached yet.
+	ProxyUnlimited bool
 }
 
 // Prober asks the gateway for its health. The context carries the timeout.
@@ -120,7 +122,7 @@ type GateMaps interface {
 	SetBinding(cgroup uint64, b Binding) error
 }
 
-// Killer closes a pod's direct connections to AI addresses. It returns
+// Killer closes a pod's direct connections the redirect would now take. It returns
 // ErrKillUnsupported when the kernel cannot, and ErrKillSkipped when it must
 // not (a pod that shares the node's network namespace).
 type Killer interface {
@@ -131,7 +133,8 @@ type Killer interface {
 // 6.5): connections opened before the bind cannot be closed from here.
 var ErrKillUnsupported = errors.New("httpgateway: this kernel cannot destroy sockets from eBPF (needs Linux 6.5)")
 
-// KillResult counts one run of the socket kill.
+// KillResult counts one run of the socket kill: Seen is the binding's
+// connected sockets it looked at, Destroyed those it closed.
 type KillResult struct {
 	Seen, Destroyed uint64
 }
@@ -149,7 +152,7 @@ var ErrKillNotReady = errors.New("httpgateway: the pod has no network namespace 
 type GateStatus struct {
 	// State is the node-wide state. In GateFailingOpen and GateRecovering,
 	// pods with posture allow are not covered; pods with posture deny keep
-	// redirecting and their AI connections fail.
+	// redirecting and their connections fail.
 	State Gate
 	// Unhealthy: the last round found the gateway unable to serve.
 	Unhealthy bool
@@ -160,7 +163,7 @@ type GateStatus struct {
 	// DecryptValidUntil is the last known value (zero until then).
 	DecryptValidUntil time.Time
 	// PreAttachBypass counts, per pod UID, the kills that did not run: the
-	// pod may still hold direct connections to AI addresses.
+	// pod may still hold direct connections the redirect would now take.
 	PreAttachBypass map[string]int64
 }
 
@@ -333,7 +336,7 @@ func (g *HealthGate) observe(ctx context.Context, h Health, pods []PodState) err
 	// The certificate signal is the last answer, whether or not the node
 	// controller still answers. Before the first answer there is none.
 	certs := g.haveCerts && (!g.canDecrypt || g.validUntil.Sub(now) < g.cfg.CertMargin)
-	g.unhealthy = !h.Envoy || !h.Processor || certs
+	g.unhealthy = !h.Envoy || !h.Processor || certs || h.ProxyUnlimited
 
 	if g.unhealthy {
 		g.healthySince = time.Time{}

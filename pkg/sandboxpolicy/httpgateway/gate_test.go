@@ -95,6 +95,7 @@ func TestGateOpensOnFirstFailureAndPerPosture(t *testing.T) {
 		"envoy":         func(h *Health) { h.Envoy = false },
 		"processor":     func(h *Health) { h.Processor = false },
 		"cannotDecrypt": func(h *Health) { h.CanDecrypt = false },
+		"unlimited":     func(h *Health) { h.ProxyUnlimited = true },
 	} {
 		f := newGateFixture(t)
 		f.step(0, f.healthy())

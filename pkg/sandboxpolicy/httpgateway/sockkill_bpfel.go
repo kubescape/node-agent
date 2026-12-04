@@ -16,11 +16,16 @@ import (
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	sockkillMapAiDsts    = "ai_dsts"
-	sockkillMapExempt    = "exempt"
+	sockkillMapBindings  = "bindings"
+	sockkillMapBypass    = "bypass"
+	sockkillMapCfg       = "cfg"
+	sockkillMapListening = "listening"
+	sockkillMapPassive   = "passive"
+	sockkillMapSkip      = "skip"
 	sockkillProgGwKill   = "gw_kill"
 	sockkillVarBindingId = "binding_id"
 	sockkillVarDestroyed = "destroyed"
+	sockkillVarPhase     = "phase"
 	sockkillVarSeen      = "seen"
 )
 
@@ -73,8 +78,12 @@ type sockkillProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type sockkillMapSpecs struct {
-	AiDsts *ebpf.MapSpec `ebpf:"ai_dsts"`
-	Exempt *ebpf.MapSpec `ebpf:"exempt"`
+	Bindings  *ebpf.MapSpec `ebpf:"bindings"`
+	Bypass    *ebpf.MapSpec `ebpf:"bypass"`
+	Cfg       *ebpf.MapSpec `ebpf:"cfg"`
+	Listening *ebpf.MapSpec `ebpf:"listening"`
+	Passive   *ebpf.MapSpec `ebpf:"passive"`
+	Skip      *ebpf.MapSpec `ebpf:"skip"`
 }
 
 // sockkillVariableSpecs contains global variables before they are loaded into the kernel.
@@ -83,6 +92,7 @@ type sockkillMapSpecs struct {
 type sockkillVariableSpecs struct {
 	BindingId *ebpf.VariableSpec `ebpf:"binding_id"`
 	Destroyed *ebpf.VariableSpec `ebpf:"destroyed"`
+	Phase     *ebpf.VariableSpec `ebpf:"phase"`
 	Seen      *ebpf.VariableSpec `ebpf:"seen"`
 }
 
@@ -106,14 +116,22 @@ func (o *sockkillObjects) Close() error {
 //
 // It can be passed to loadSockkillObjects or ebpf.CollectionSpec.LoadAndAssign.
 type sockkillMaps struct {
-	AiDsts *ebpf.Map `ebpf:"ai_dsts"`
-	Exempt *ebpf.Map `ebpf:"exempt"`
+	Bindings  *ebpf.Map `ebpf:"bindings"`
+	Bypass    *ebpf.Map `ebpf:"bypass"`
+	Cfg       *ebpf.Map `ebpf:"cfg"`
+	Listening *ebpf.Map `ebpf:"listening"`
+	Passive   *ebpf.Map `ebpf:"passive"`
+	Skip      *ebpf.Map `ebpf:"skip"`
 }
 
 func (m *sockkillMaps) Close() error {
 	return _SockkillClose(
-		m.AiDsts,
-		m.Exempt,
+		m.Bindings,
+		m.Bypass,
+		m.Cfg,
+		m.Listening,
+		m.Passive,
+		m.Skip,
 	)
 }
 
@@ -123,6 +141,7 @@ func (m *sockkillMaps) Close() error {
 type sockkillVariables struct {
 	BindingId *ebpf.Variable `ebpf:"binding_id"`
 	Destroyed *ebpf.Variable `ebpf:"destroyed"`
+	Phase     *ebpf.Variable `ebpf:"phase"`
 	Seen      *ebpf.Variable `ebpf:"seen"`
 }
 

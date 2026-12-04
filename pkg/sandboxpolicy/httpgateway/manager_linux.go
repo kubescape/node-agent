@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
@@ -20,10 +21,12 @@ import (
 
 // ManagerOptions configure the node-agent side of the gateway.
 type ManagerOptions struct {
-	// PinDir and CgroupRoot are the loader's (Options).
-	PinDir, CgroupRoot string
-	// Gateway is the gateway's redirect listener on this node.
-	Gateway netip.AddrPort
+	// PinDir, CgroupRoot and AttachCgroup are the loader's (Options).
+	PinDir, CgroupRoot, AttachCgroup string
+	// Gateway is the gateway's redirect listener on this node, and Gateway6
+	// its IPv6 address (zero: real IPv6 is refused).
+	Gateway  netip.AddrPort
+	Gateway6 netip.Addr
 	// HealthURL is the base of the gateway's health listener, for example
 	// "http://192.168.1.10:18444". Prober replaces it when set.
 	HealthURL string
@@ -31,15 +34,13 @@ type ManagerOptions struct {
 	Gate      GateConfig
 	// LookupSocket is the path of the workload lookup socket ("" serves none).
 	LookupSocket string
-	// StaticAI is written to every binding's AI set.
-	StaticAI []netip.Addr
 
 	// Pods returns the pods of the node that a policy with an http section
 	// selects. An error keeps the bindings as they are.
 	Pods func(context.Context) ([]Pod, error)
-	// Exempt returns the destinations that keep their own route (nil: none).
-	// An error keeps the set as it is.
-	Exempt func(context.Context) ([]netip.Prefix, error)
+	// Skips returns the container cgroups whose own connections are never
+	// touched, read on every reconcile (nil: none).
+	Skips func() map[uint64]bool
 	// Rotation returns the root rotation state (nil: no rotation). An error
 	// keeps the last state read.
 	Rotation func(context.Context) (Rotation, error)
@@ -50,6 +51,8 @@ type ManagerOptions struct {
 	// DNSAnswers is where the gateway's DNS tracer delivers answers for the
 	// bypass names (nil: names never resolve).
 	DNSAnswers *dnscache.Hook
+	// Proxy returns the gateway pods' cgroups and limit (nil: none); the gate is unhealthy until they are attached.
+	Proxy func(context.Context) (ProxySpec, error)
 	// RefreshInterval is the longest time between two reconciles (0: 5 s).
 	// Kick asks for one sooner.
 	RefreshInterval time.Duration
@@ -85,6 +88,15 @@ type Manager struct {
 	kubeAPI  []netip.AddrPort
 	// annotations is each bound pod's last parsed annotation, by pod UID.
 	annotations map[string]parsedBypass
+	// proxyKick is when the probe last asked for a refresh for an unlimited gateway pod (unix ns).
+	proxyKick atomic.Int64
+	// proxyState is the outcome of the last refreshProxy (nil: none yet).
+	proxyState atomic.Pointer[proxyState]
+
+	// skipMu orders the container events' skip writes with the reconcile's;
+	// closed (under it) stops them once Close has begun.
+	skipMu sync.Mutex
+	closed bool
 }
 
 // parsedBypass is a pod's annotation value and its parse, kept so errors are reported once per change.
@@ -125,7 +137,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			return nil, err
 		}
 	}
-	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, Gateway: opts.Gateway})
+	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6})
 	if err != nil {
 		if lookup != nil {
 			lookup.Close()
@@ -134,7 +146,6 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	}
 	m := &Manager{opts: opts, redirect: redirect, kick: make(chan struct{}, 1), annotations: map[string]parsedBypass{}}
 	m.rec = NewReconciler(redirect)
-	m.rec.StaticAI = opts.StaticAI
 	m.gate = NewHealthGate(opts.Gate, redirect, NetNSKiller{Redirect: redirect}, m.rec.States, opts.Now)
 	m.gate.SetRowLock(m.rec.Rows)
 	m.rec.InitialGate = m.gate.InitialGate
@@ -152,6 +163,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		m.bypassMap = bm
 		m.names = NewBypassDNS(BypassDNSOptions{Report: m.report, OnChange: func(id uint32) { m.report(m.bypass.Refresh(id)) }})
 		m.bypass = NewBypassWriter(bm, m.names.Cache())
+		m.rec.UsedIDs = func() (uint32, error) { return highestBypassID(bm) }
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -178,7 +190,11 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	m.wg.Add(2)
 	go func() {
 		defer m.wg.Done()
-		m.gate.Run(runCtx, opts.Prober, m.report)
+		prober := opts.Prober
+		if opts.Proxy != nil {
+			prober = limitedProber{Prober: opts.Prober, m: m}
+		}
+		m.gate.Run(runCtx, prober, m.report)
 	}()
 	go func() {
 		defer m.wg.Done()
@@ -222,12 +238,11 @@ func (m *Manager) Kick() {
 // Refresh reads the inputs and reconciles once.
 func (m *Manager) Refresh(ctx context.Context) error {
 	var errs []error
-	if m.opts.Exempt != nil {
-		if set, err := m.opts.Exempt(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("httpgateway: exempt ranges (the last set stays): %w", err))
-		} else if err := m.redirect.ReplaceExempt(set); err != nil {
-			errs = append(errs, err)
-		}
+	if m.opts.Proxy != nil {
+		errs = append(errs, m.refreshProxy(ctx))
+	}
+	if m.opts.Skips != nil {
+		errs = append(errs, m.syncSkips())
 	}
 	m.mu.Lock()
 	if m.opts.Rotation != nil {
@@ -256,6 +271,58 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		// changing any decision.
 		if !sameStates(before, states) || !maps.Equal(bypass, m.gate.Status().PreAttachBypass) {
 			m.statusChanged()
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// highestBypassID returns the highest binding id in the bypass map.
+func highestBypassID(bm BypassMaps) (uint32, error) {
+	entries, err := bm.BypassEntries()
+	if err != nil {
+		return 0, err
+	}
+	highest := uint32(0)
+	for k := range entries {
+		highest = max(highest, k.Binding)
+	}
+	return highest, nil
+}
+
+// SkipContainer adds (on) or removes a container cgroup's skip entry, from a container event.
+func (m *Manager) SkipContainer(cgroup uint64, on bool) error {
+	if cgroup == 0 {
+		return nil
+	}
+	m.skipMu.Lock()
+	defer m.skipMu.Unlock()
+	if m.closed {
+		return nil
+	}
+	if on {
+		return m.redirect.SetSkip(cgroup)
+	}
+	return m.redirect.DeleteSkip(cgroup)
+}
+
+// syncSkips makes the skip map equal to the Skips hook.
+func (m *Manager) syncSkips() error {
+	m.skipMu.Lock()
+	defer m.skipMu.Unlock()
+	want := m.opts.Skips()
+	have, err := m.redirect.Skips()
+	if err != nil {
+		return fmt.Errorf("httpgateway: read skip: %w", err)
+	}
+	var errs []error
+	for cgroup := range want {
+		if !have[cgroup] && cgroup != 0 {
+			errs = append(errs, m.redirect.SetSkip(cgroup))
+		}
+	}
+	for cgroup := range have {
+		if !want[cgroup] {
+			errs = append(errs, m.redirect.DeleteSkip(cgroup))
 		}
 	}
 	return errors.Join(errs...)
@@ -373,6 +440,10 @@ func (m *Manager) BypassCounts() map[string]BypassCounts {
 // Close stops the loops and releases the handles. The redirect keeps running
 // from its pins, with the bindings, gate values and bypass entries as they are.
 func (m *Manager) Close() {
+	// Container events keep arriving: none may reach the redirect once it closes.
+	m.skipMu.Lock()
+	m.closed = true
+	m.skipMu.Unlock()
 	if m.names != nil && m.opts.DNSAnswers != nil {
 		m.opts.DNSAnswers.Set(nil)
 	}
