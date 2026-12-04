@@ -742,9 +742,22 @@ func (b *Bindings) bind(c Binding) error {
 		}
 	}
 	delete(b.unarmed, id.CgroupID)
-	if walked || !strict {
+	switch {
+	case strict && !checked && !walked && c.SkipArming && b.walksCreds():
+		// A Strict binding that does not arm is checked without arming
+		// (checkOnly): confirmed when no task holds a ring and every
+		// credential is recorded; otherwise it binds unconfirmed (a
+		// re-bind or a heal checks it again). Never refused: the walk
+		// below would refuse an arming binding, but status reports this
+		// one as unconfirmed.
+		if b.checkOnly(c) == nil {
+			checked = true
+		} else {
+			b.ringUnconfirmed[id.CgroupID] = true
+		}
+	case walked || !strict:
 		// The walk found no ring that refuses a Strict binding, or the
-		// binding is not Strict. A SkipArming bind walks nothing.
+		// binding is not Strict.
 		delete(b.ringUnconfirmed, id.CgroupID)
 	}
 	b.setRingChecked(id.CgroupID, checked)
@@ -795,7 +808,9 @@ func (b *Bindings) checkable(c Binding) bool {
 // tasks were not walked, so rings opened before it may run under credentials
 // the record lacks. The next bind walks it (see the early return in bind).
 func (b *Bindings) markUnchecked(cgroup uint64, c Binding, strictEntry, checked bool) {
-	if strictEntry && !checked && b.checkable(c) {
+	// A SkipArming binding too: its check-only walk (a re-bind, a heal)
+	// confirms it, and a heal does not reload for it (see Heal).
+	if strictEntry && !checked && b.walksCreds() {
 		b.ringUnconfirmed[cgroup] = true
 	}
 }

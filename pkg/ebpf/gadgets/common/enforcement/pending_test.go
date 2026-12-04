@@ -456,9 +456,12 @@ func TestRebindFromSkipArmingArms(t *testing.T) {
 			f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { walks++; return ring, nil }
 			mark := pendingMark(true)
 			mark.SkipArming = true
-			if err := f.b.Bind(mark); err != nil || len(armedPaths) != 0 || walks != 0 {
+			// A SkipArming mark arms nothing; its check-only walk records
+			// the credentials and scans the rings.
+			if err := f.b.Bind(mark); err != nil || len(armedPaths) != 0 || walks != 1 {
 				t.Fatalf("a SkipArming mark arms nothing: %v %v %d", err, armedPaths, walks)
 			}
+			walks = 0
 			next := pendingMark(true)
 			next.Container = containerInParent
 			if err := f.b.Rebind(parentIdentity, next); err != nil {
@@ -495,9 +498,10 @@ func TestBindFromSkipArmingRingHeldHeals(t *testing.T) {
 	f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { walks++; return ring, nil }
 	mark := pendingMark(true)
 	mark.SkipArming = true
-	if err := f.b.Bind(mark); err != nil {
-		t.Fatal(err)
+	if err := f.b.Bind(mark); err != nil || walks != 1 || f.b.RingUnconfirmed(PendingSlot) != 1 {
+		t.Fatalf("the check-only walk finds the ring: %v, walks %d", err, walks)
 	}
+	walks = 0
 	next := pendingMark(true)
 	if err := f.b.Bind(next); err != nil {
 		t.Fatal(err)
@@ -1300,11 +1304,12 @@ func TestSkipArmingCheckOnlyWalk(t *testing.T) {
 	id := parentIdentity.CgroupID
 	mark := pendingMark(true)
 	mark.SkipArming = true
-	if err := f.b.Bind(mark); err != nil || walks != 0 {
-		t.Fatalf("a SkipArming bind walks nothing: %v (walks %d)", err, walks)
-	}
-	f.b.ringUnconfirmed[id] = true // as after the purge at start
+	// A fresh SkipArming bind checks without arming: the ring keeps it
+	// unconfirmed (never refused).
 	if err := f.b.Bind(mark); err != nil || walks != 1 || !f.b.CgroupRingUnconfirmed(id) {
+		t.Fatalf("fresh bind, held ring: %v (walks %d)", err, walks)
+	}
+	if err := f.b.Bind(mark); err != nil || walks != 2 || !f.b.CgroupRingUnconfirmed(id) {
 		t.Fatalf("held ring: %v, walks %d, unconfirmed %v", err, walks, f.b.CgroupRingUnconfirmed(id))
 	}
 	recordErr = fmt.Errorf("%w: 1 tasks", ErrCredUnrecorded)
@@ -1504,4 +1509,103 @@ func TestPendingMarkOverRealSlotWithRingInstallsUnconfirmed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A class change of a slot keeps ringUnconfirmed in step with the adopted
+// entries it rewrites, in a section that walks credentials: made Strict
+// (written without bindingRingChecked), an entry is unconfirmed until a
+// walk passes; made Audit, it claims no protection and its marker goes.
+func TestRewriteClassKeepsRingUnconfirmed(t *testing.T) {
+	adoptedFixture := func(t *testing.T, flags uint32, strictSlot bool) *publishFixture {
+		return newPublishFixtureWith(t, func(f *publishFixture) {
+			f.state.data[uint32(1)] = slotState(0, 4)
+			f.strictAt[Storage(1, 0)] = strictSlot
+			f.members.data[uint64(70)] = bindingValue{Slot: 1, Flags: flags}
+			f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return false, nil }
+		})
+	}
+	t.Run("adopted Audit to Strict", func(t *testing.T) {
+		f := adoptedFixture(t, 0, false)
+		if f.b.RingUnconfirmed(1) != 0 {
+			t.Fatal("fixture: an Audit entry")
+		}
+		if err := f.b.Publish(f.publication(1, 10, true)); err != nil {
+			t.Fatal(err)
+		}
+		if v := f.members.data[uint64(70)].(bindingValue); v != (bindingValue{Slot: 1, Flags: bindingStrict}) {
+			t.Fatalf("entry %+v", v)
+		}
+		if !f.b.CgroupRingUnconfirmed(70) || f.b.RingUnconfirmed(1) != 1 {
+			t.Fatalf("made Strict without a check: unconfirmed %v, slot %d", f.b.CgroupRingUnconfirmed(70), f.b.RingUnconfirmed(1))
+		}
+	})
+	t.Run("adopted unchecked Strict to Audit", func(t *testing.T) {
+		f := adoptedFixture(t, bindingStrict, true)
+		if f.b.RingUnconfirmed(1) != 1 {
+			t.Fatal("fixture: an unconfirmed Strict entry")
+		}
+		if err := f.b.Publish(f.publication(1, 10, false)); err != nil {
+			t.Fatal(err)
+		}
+		if f.b.CgroupRingUnconfirmed(70) || f.b.RingUnconfirmed(1) != 0 {
+			t.Fatalf("made Audit: unconfirmed %v, slot %d", f.b.CgroupRingUnconfirmed(70), f.b.RingUnconfirmed(1))
+		}
+	})
+}
+
+// A Strict SkipArming binding (a parent cgroup binding) whose only problem is the ring
+// check does not make a heal return ErrNotHealable (no reload): the heal's
+// check-only walk keeps it unconfirmed while a task holds a ring (the slot
+// stays unhealthy) and confirms it once the ring is closed. With tracking
+// faults in the slot (lost marks a heal cannot re-arm under it) the heal
+// still returns ErrNotHealable; HealNode the same with new node faults.
+func TestHealSkipArmingRingOnlyIsNotUnhealable(t *testing.T) {
+	group := ContainerIdentity{Runtime: "parent", ID: "uid-5", CgroupID: 80, CgroupPath: "/workloads.slice/parent-uid-5"}
+	setup := func(t *testing.T, ring *bool) *publishFixture {
+		f := newPublishFixture(t)
+		if err := f.b.Publish(f.publication(1, 10, true)); err != nil {
+			t.Fatal(err)
+		}
+		f.b.armed = &fakeMap{typ: ebpf.TaskStorage}
+		f.b.witness = fakeWitness{0: 0}
+		arms := 0
+		f.b.armExisting = func(Map, string) error { arms++; return nil }
+		f.b.recordCreds = func(uint64, string, uint32, uint32) (bool, error) { return *ring, nil }
+		if err := f.b.Bind(Binding{Container: group, Slot: 1, Subtree: true, SkipArming: true}); err != nil {
+			t.Fatal(err)
+		}
+		if arms != 0 {
+			t.Fatal("a parent cgroup binding arms nothing")
+		}
+		return f
+	}
+	t.Run("ring only", func(t *testing.T) {
+		ring := true
+		f := setup(t, &ring)
+		if f.b.RingUnconfirmed(1) != 1 || !f.b.CgroupRingUnconfirmed(group.CgroupID) {
+			t.Fatal("a held ring: unconfirmed")
+		}
+		if err := f.b.Heal(1); err != nil || f.b.RingUnconfirmed(1) != 1 {
+			t.Fatalf("no reload, still unconfirmed: %v, %d", err, f.b.RingUnconfirmed(1))
+		}
+		if err := f.b.HealNode(); err != nil {
+			t.Fatalf("HealNode without node faults: %v", err)
+		}
+		ring = false
+		if err := f.b.Heal(1); err != nil || f.b.RingUnconfirmed(1) != 0 || f.b.CgroupRingUnconfirmed(group.CgroupID) {
+			t.Fatalf("the check-only walk confirms it: %v, %d", err, f.b.RingUnconfirmed(1))
+		}
+	})
+	t.Run("tracking faults", func(t *testing.T) {
+		ring := false
+		f := setup(t, &ring)
+		f.faults[1] = 3
+		if err := f.b.Heal(1); !errors.Is(err, ErrNotHealable) {
+			t.Fatalf("lost marks under a parent cgroup binding: %v", err)
+		}
+		f.b.witness = fakeWitness{0: 2}
+		if err := f.b.HealNode(); !errors.Is(err, ErrNotHealable) {
+			t.Fatalf("node faults with a Strict parent cgroup binding: %v", err)
+		}
+	})
 }
