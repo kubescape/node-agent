@@ -1062,3 +1062,38 @@ func TestPodPlansAtOverrideRecordIsPodIndependent(t *testing.T) {
 		}
 	}
 }
+
+// A ContainerProfile source does not hide a compile failure of the authored
+// rules (Copilot 4796581741): a missing path class is Unknown with or
+// without a source. Valid authored rules with a source, or a source alone,
+// stay Selected/ShapeSources.
+func TestClassifySourcesDoNotHideCompileErrors(t *testing.T) {
+	source := []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	pod, facts := testPod("ns", "pod")
+	missing := policy("missing", "ns")
+	missing.Spec.Mode = api.ModeAudit
+	missing.Spec.Exec.Rules[0].Target.PathClass = []string{"nowhere"}
+	missing.Spec.Sources = source
+	if got := classifyOne(t, syncedController(t, missing), pod, facts); got.Class != PodUnknown || !strings.Contains(got.Reason, "does not compile") || !strings.Contains(got.Reason, "nowhere") {
+		t.Fatalf("missing class with a source: %+v", got)
+	}
+	valid := policy("valid", "ns")
+	valid.Spec.Mode = api.ModeAudit
+	valid.Spec.Sources = source
+	if got := classifyOne(t, syncedController(t, valid), pod, facts); got.Class != PodSelected || got.Shape != ShapeSources {
+		t.Fatalf("valid authored rules with a source: %+v", got)
+	}
+	only := policy("only", "ns")
+	only.Spec.Mode = api.ModeAudit
+	only.Spec.Exec = nil
+	only.Spec.Sources = source
+	if got := classifyOne(t, syncedController(t, only), pod, facts); got.Class != PodSelected || got.Shape != ShapeSources {
+		t.Fatalf("source only: %+v", got)
+	}
+	onlyEmptyExec := only.DeepCopy()
+	onlyEmptyExec.Name, onlyEmptyExec.UID = "only-exec", "only-exec"
+	onlyEmptyExec.Spec.Exec = &api.ExecSection{Default: api.ActionAllow}
+	if got := classifyOne(t, syncedController(t, onlyEmptyExec), pod, facts); got.Class != PodSelected || got.Shape != ShapeSources {
+		t.Fatalf("source with an empty exec section: %+v", got)
+	}
+}
