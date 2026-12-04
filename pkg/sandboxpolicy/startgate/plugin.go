@@ -652,6 +652,11 @@ func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadlin
 				return out
 			}
 			p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold")
+			// Proven, as an Unselected pod (owner batch 12; Copilot #1176
+			// 4802130614): this run's classification at Synchronize needs
+			// no Strict pending mark, so an inherited one on its cgroup is
+			// retired (the backend drops it: keepPending, nriProven).
+			out.proven = out.cgroup != 0
 			return out
 		}
 		results, err := p.gate.JoinAndMark(ctx, sb, c, deadline)

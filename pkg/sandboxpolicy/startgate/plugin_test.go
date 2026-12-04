@@ -623,7 +623,11 @@ func TestS5SynchronizeD10a(t *testing.T) {
 	}{
 		{name: "complete", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": sel(true)}, marks: [][]sandboxpolicy.PodSectionResult{ok()}, synced: "5:[1]"},
 		{name: "audit marked", byID: map[string]sandboxpolicy.PodClassification{"sb1": exempt, "sb2": sel(false)}, marks: [][]sandboxpolicy.PodSectionResult{ok()}, synced: "5:[1]"},
-		{name: "audit not start-gated", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": withShape(sel(false), sandboxpolicy.ShapeSources)}, synced: "5:[1]"},
+		// Copilot #1176 4802130614 (owner batch 12): a sectionless Audit or
+		// http-only pod is proven at Synchronize, as an Unselected one, so
+		// an inherited Strict pending mark on its cgroup is retired.
+		{name: "audit not start-gated", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": withShape(sel(false), sandboxpolicy.ShapeSources)}, synced: "5:[1 2]"},
+		{name: "http only not start-gated", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": noSections(sel(false))}, synced: "5:[1 2]"},
 		{name: "one unknown", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": unknownCls}, wantErr: "D10a"},
 		{name: "one unmarkable strict", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": sel(true)}, marks: [][]sandboxpolicy.PodSectionResult{failed(errors.New("busy"))}, wantErr: "D10a"},
 		{name: "one unmarkable audit", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": sel(false)}, marks: [][]sandboxpolicy.PodSectionResult{failed(errors.New("busy"))}, wantErr: "D10a"},
