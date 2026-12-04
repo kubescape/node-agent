@@ -168,14 +168,21 @@ func (c *cgroupGoneChecker) notePath(id uint64, path string) {
 // vetoes; a missing path proves nothing (it may be another name of a live
 // cgroup).
 func (c *cgroupGoneChecker) liveByPath(id uint64) bool {
+	live, _, _ := c.checkPath(id)
+	return live
+}
+
+// checkPath is liveByPath, and also returns the noted entry it checked (ok:
+// one was noted), for gone to tell whether notePath changed it meanwhile.
+func (c *cgroupGoneChecker) checkPath(id uint64) (live bool, noted notedPath, ok bool) {
 	c.mu.Lock()
-	noted, ok := c.paths[id]
+	noted, ok = c.paths[id]
 	c.mu.Unlock()
 	if !ok {
-		return false
+		return false, noted, false
 	}
 	got, err := c.sys.pathID(c.root, noted.path)
-	return pathMayName(id, got, err)
+	return pathMayName(id, got, err), noted, true
 }
 
 // pathMayName reads a path check (got, err) of cgroup id: false only when
@@ -323,7 +330,8 @@ func (c *cgroupGoneChecker) gone(id uint64) bool {
 		}
 		// The live veto (S3 review v2 N2): a noted path that still names
 		// this ID wins over any number of ESTALE answers.
-		if c.liveByPath(id) {
+		live, checked, hadPath := c.checkPath(id)
+		if live {
 			c.mu.Lock()
 			delete(c.stale, id)
 			c.mu.Unlock()
@@ -343,8 +351,15 @@ func (c *cgroupGoneChecker) gone(id uint64) bool {
 			return false
 		}
 		c.mu.Lock()
+		defer c.mu.Unlock()
+		// notePath is not serialized by probe: a path noted after the veto
+		// read the old entry was never checked, and may name the live
+		// cgroup. No verdict then (Copilot #1165 4796605526): the next
+		// check runs the veto on it.
+		if cur, ok := c.paths[id]; ok != hadPath || cur != checked {
+			return false
+		}
 		delete(c.paths, id)
-		c.mu.Unlock()
 		return true
 	}
 	if c.failures.Add(1) == 1 {

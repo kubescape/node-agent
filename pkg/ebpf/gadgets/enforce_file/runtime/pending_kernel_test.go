@@ -338,3 +338,26 @@ func TestCredRecordFailureErrno(t *testing.T) {
 		})
 	}
 }
+
+// TestPendingCredRecordFailureBind: the program counts nothing for a failed
+// walk record of a PendingSlot binding (no slot counter), so a Strict pending
+// Bind whose walk cannot record a task's credentials fails; an Audit one binds.
+func TestPendingCredRecordFailureBind(t *testing.T) {
+	f := newKernelFixture(t)
+	compiled, err := filepolicy.CompileSlots([][]filepolicy.Document{{labDocument("pending-cred", "enforce")}}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.startExtra(t, compiled, map[string]string{"cred-record-fail": "1"})
+	err = f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: enforcement.PendingSlot, Strict: true})
+	if err == nil || !strings.Contains(err.Error(), "Strict pending binding") {
+		f.bindings.Unbind(f.container)
+		t.Fatalf("a Strict pending bind with unrecorded credentials must fail: %v", err)
+	}
+	if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: enforcement.PendingSlot}); err != nil {
+		t.Fatalf("an Audit pending bind never fails on a record: %v", err)
+	}
+	if err := f.bindings.Unbind(f.container); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -78,6 +78,58 @@ type nriGate struct {
 	// at an older sequence is refused, so the order of the jobs does not
 	// matter. A release, or prune, drops the pod. Under mu.
 	mayStrict map[types.UID]map[string][]sandboxpolicy.Seq
+	// meta orders the drops of a pod's payload and mayStrict against its
+	// marks (Copilot #1176 4796599256; round 3d review LOW 1 and 2): a
+	// mark is in flight from before it notes or joins until it returns,
+	// and every mark and payload store moves the pod's generation. An
+	// unmark drops the payload only when no mark started or stored since
+	// it began and none is in flight; a release or prune drops the pod's
+	// metadata only when no mark is in flight, deciding under mu and podMu
+	// together. Under mu.
+	meta map[types.UID]*nriPodMeta
+	// lastGen is the node-wide generation counter: every pod generation
+	// is a new value of it, so a pod's generation never comes back after
+	// its meta is dropped and recreated (no ABA; rev-a round 5 HIGH).
+	lastGen uint64
+	// unmarked, when set, runs after an Unmark's gate write succeeded and
+	// before its metadata update (tests).
+	unmarked func(uid types.UID)
+}
+
+// bumpLocked gives m a new generation. Runs under mu.
+func (n *nriGate) bumpLocked(m *nriPodMeta) {
+	n.lastGen++
+	m.gen = n.lastGen
+}
+
+// nriPodMeta is a pod's mark generation and its marks in flight.
+type nriPodMeta struct {
+	gen      uint64
+	inFlight int
+}
+
+// metaLocked returns uid's meta, created. Runs under mu.
+func (n *nriGate) metaLocked(uid types.UID) *nriPodMeta {
+	if n.meta == nil {
+		n.meta = map[types.UID]*nriPodMeta{}
+	}
+	m := n.meta[uid]
+	if m == nil {
+		m = &nriPodMeta{}
+		n.meta[uid] = m
+	}
+	return m
+}
+
+// dropPodLocked forgets uid's payload, Strict notes and meta, unless a
+// mark is in flight. Runs under mu.
+func (n *nriGate) dropPodLocked(uid types.UID) {
+	if m := n.meta[uid]; m != nil && m.inFlight > 0 {
+		return
+	}
+	delete(n.payloads, uid)
+	delete(n.mayStrict, uid)
+	delete(n.meta, uid)
 }
 
 // noteStrictLocked records that a Strict plan of section was sent for uid
@@ -129,15 +181,25 @@ func (n *nriGate) clearStrictLocked(uid types.UID, sections []string, seq sandbo
 // mark was accepted (no error, not an adopted entry) are cleared after.
 func (n *nriGate) mark(ctx context.Context, sb gateSandbox, c sandboxpolicy.PodClassification, deadline time.Time) ([]sandboxpolicy.PodSectionResult, error) {
 	gateStrict := classificationPlan(c).GateStrict
+	n.mu.Lock()
+	m := n.metaLocked(sb.UID)
+	n.bumpLocked(m)
+	m.inFlight++
 	if sb.CgroupID != 0 {
-		n.mu.Lock()
 		for name, sec := range c.Sections {
 			if sec.Strict || gateStrict[name] {
 				n.noteStrictLocked(sb.UID, name, c.Seq)
 			}
 		}
-		n.mu.Unlock()
 	}
+	n.mu.Unlock()
+	defer func() {
+		n.mu.Lock()
+		m := n.metaLocked(sb.UID)
+		n.bumpLocked(m)
+		m.inFlight--
+		n.mu.Unlock()
+	}()
 	res, err := n.gate.JoinAndMark(ctx, sb, c, deadline)
 	if err != nil {
 		return res, err
@@ -341,6 +403,7 @@ func (n *nriGate) JoinAndMark(ctx context.Context, sb startgate.Sandbox, c sandb
 	if sb.CgroupID != 0 {
 		n.mu.Lock()
 		n.payloads[sb.UID] = nriPayload{pod: sandboxpolicy.NRIPod{UID: sb.UID, Namespace: sb.Namespace, Name: sb.Name, Annotations: sb.Annotations}, sb: sb, seq: c.Seq}
+		n.bumpLocked(n.metaLocked(sb.UID))
 		n.mu.Unlock()
 	}
 	return res, err
@@ -414,13 +477,24 @@ func (n *nriGate) Unmark(ctx context.Context, sb startgate.Sandbox, seq sandboxp
 	if !n.HoldsMark(sb.UID) {
 		return nil
 	}
+	n.mu.Lock()
+	gen := n.metaLocked(sb.UID).gen
+	n.mu.Unlock()
 	if err := n.gate.Unmark(ctx, toGate(sb), seq, deadline); err != nil {
 		return err
 	}
-	// Unselected and unmarked: nothing left to reclassify (S5 review v1 F6).
-	// The accepted unmark replaced every Strict plan older than seq.
+	if n.unmarked != nil {
+		n.unmarked(sb.UID)
+	}
+	// Unselected and unmarked: nothing left to reclassify (S5 review v1 F6),
+	// unless a mark started or stored its payload meanwhile: that payload
+	// is the new mark's, and the refresh must keep tracking it (Copilot
+	// #1176 4796599256). The accepted unmark replaced every Strict plan
+	// older than seq, whatever the order (clearStrictLocked).
 	n.mu.Lock()
-	delete(n.payloads, sb.UID)
+	if m := n.metaLocked(sb.UID); m.gen == gen && m.inFlight == 0 {
+		delete(n.payloads, sb.UID)
+	}
 	n.clearStrictLocked(sb.UID, nil, seq)
 	n.mu.Unlock()
 	return nil
@@ -432,16 +506,18 @@ func (n *nriGate) HoldUntilConfirmed(ctx context.Context, sb startgate.Sandbox, 
 
 func (n *nriGate) ReleaseSandbox(ctx context.Context, sb startgate.Sandbox, deadline time.Time) error {
 	err := n.gate.ReleaseSandbox(ctx, toGate(sb), deadline)
+	// Decided under both locks, with no mark in flight: a new sandbox's
+	// mark either joined first (the entry is no longer released) or has
+	// not noted yet (Copilot #1176 4796599256; round 3d review LOW 1).
+	n.mu.Lock()
 	n.gate.podMu.Lock()
 	p := n.gate.pods[sb.UID]
 	released := p == nil || p.released
 	n.gate.podMu.Unlock()
 	if released {
-		n.mu.Lock()
-		delete(n.payloads, sb.UID)
-		delete(n.mayStrict, sb.UID)
-		n.mu.Unlock()
+		n.dropPodLocked(sb.UID)
 	}
+	n.mu.Unlock()
 	return err
 }
 
@@ -449,6 +525,28 @@ func (n *nriGate) SetNRISynced(epoch uint64, proven map[uint64]bool) {
 	n.sync.SetNRISynced(epoch, proven)
 }
 func (n *nriGate) SetNRIDisconnected(epoch uint64) { n.sync.SetNRIDisconnected(epoch) }
+
+// SetNRISyncSeq passes Synchronize's classification sequence to the
+// backend's pod gates (owner batch 12). A backend that does not take it
+// gets no proof: no Audit write retires an inherited Strict pending mark
+// (fail-closed).
+func (n *nriGate) SetNRISyncSeq(epoch uint64, seq sandboxpolicy.Seq) {
+	if q, ok := n.sync.(sandboxpolicy.NRISyncSequencer); ok {
+		q.SetNRISyncSeq(epoch, seq)
+	}
+}
+
+// ClassificationSeq is the sequence a classification starting now would
+// carry at the least: ClassifyPod of no pod (a lookup miss, Unknown) reads
+// the snapshot's configSeq and then the input epoch, as every
+// classification does, and returns them with no I/O (no Fetch). Both are
+// monotonic, so every later classification is at or after it.
+func (n *nriGate) ClassificationSeq(ctx context.Context) sandboxpolicy.Seq {
+	return n.s.Controller.ClassifyPod(ctx, sandboxpolicy.ClassifyRequest{}, sandboxpolicy.PodSource{
+		InputEpoch: n.source.InputEpoch,
+		Lookup:     func(string, string) (sandboxpolicy.PodFacts, bool) { return sandboxpolicy.PodFacts{}, false },
+	}).Seq
+}
 
 // Registration is the node-level registration gate (design §6, v5): the
 // pod gate is enabled (enableStartGate, with its cgroup-gone self-test),
@@ -527,23 +625,24 @@ func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]boo
 	// Both locks are held, so a concurrent join, which creates the entry
 	// before it stores its payload, is never dropped (Copilot round 1).
 	n.gate.podMu.Lock()
-	for uid := range n.payloads {
-		if n.gate.pods[uid] == nil {
-			delete(n.payloads, uid)
+	// A mark in flight keeps the pod (dropPodLocked): it may note before
+	// it joins (round 3d review LOW 2).
+	for _, uids := range [][]types.UID{slices.Collect(maps.Keys(n.payloads)), slices.Collect(maps.Keys(n.mayStrict)), slices.Collect(maps.Keys(n.meta))} {
+		for _, uid := range uids {
+			if n.gate.pods[uid] == nil {
+				n.dropPodLocked(uid)
+			}
 		}
 	}
-	for uid := range n.mayStrict {
-		if n.gate.pods[uid] == nil {
-			delete(n.mayStrict, uid)
-		}
-	}
-	n.gate.podMu.Unlock()
+	// A pod kept only for a mark in flight is not reclassified: that would
+	// join it again.
 	for uid, p := range n.payloads {
-		if bound[uid] || p.seq == seq {
+		if bound[uid] || p.seq == seq || n.gate.pods[uid] == nil {
 			continue
 		}
 		todo = append(todo, p)
 	}
+	n.gate.podMu.Unlock()
 	n.mu.Unlock()
 	if len(todo) == 0 {
 		return

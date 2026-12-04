@@ -569,3 +569,57 @@ func TestCgroupGoneVetoKeptOnUndecidedVerdictCheck(t *testing.T) {
 		}
 	}
 }
+
+// Copilot #1165 4796605526: a path noted while the veto check is paused
+// (notePath is not serialized by probe) is never erased by that check's
+// verdict, and the check does not call the cgroup gone.
+func TestCgroupGoneNotePathDuringVeto(t *testing.T) {
+	var mu sync.Mutex
+	clock := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	inPath, release := make(chan struct{}), make(chan struct{})
+	sys := handleSyscalls{
+		openRoot:     func(string) (int, error) { return 3, nil },
+		fstatfsType:  func(int) (int64, error) { return unix.CGROUP2_SUPER_MAGIC, nil },
+		openByHandle: func(int, unix.FileHandle, int) (int, error) { return -1, unix.ESTALE },
+		close:        func(int) error { return nil },
+		pathID: func(_, rel string) (uint64, error) {
+			if rel == "/old" {
+				inPath <- struct{}{}
+				<-release
+				return 0, unix.ENOENT
+			}
+			return 7, nil // the newly noted path names the live cgroup
+		},
+		now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return clock
+		},
+	}
+	c, err := newCgroupGoneChecker("/cg", sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.notePath(7, "/old")
+	c.gone(7)
+	mu.Lock()
+	clock = clock.Add(2 * goneConfirmAfter)
+	mu.Unlock()
+	verdict := make(chan bool)
+	go func() { verdict <- c.gone(7) }()
+	<-inPath // the veto check read "/old" and is paused
+	c.notePath(7, "/new")
+	close(release)
+	if <-verdict {
+		t.Fatal("a live cgroup whose path was noted during the veto check was called gone")
+	}
+	c.mu.Lock()
+	got, kept := c.paths[7]
+	c.mu.Unlock()
+	if !kept || got.path != "/new" {
+		t.Fatalf("the newly noted path was erased: %+v %v", got, kept)
+	}
+	if c.gone(7) {
+		t.Fatal("the next check ignored the new path's veto")
+	}
+}

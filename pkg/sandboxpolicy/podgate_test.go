@@ -284,3 +284,28 @@ func TestSectionBackendStaleWriteDoesNotFailTheSection(t *testing.T) {
 		})
 	}
 }
+
+// syncSeqGate is a pod gate that takes Synchronize's sequence
+// (NRISyncSequencer).
+type syncSeqGate struct {
+	gateBackend
+	syncEpoch uint64
+	syncSeq   Seq
+}
+
+func (g *syncSeqGate) SetNRISyncSeq(epoch uint64, seq Seq) { g.syncEpoch, g.syncSeq = epoch, seq }
+
+// Owner batch 12: SetNRISyncSeq reaches every section gate that takes it,
+// and skips one that does not.
+func TestSectionBackendSetNRISyncSeq(t *testing.T) {
+	privilege := &syncSeqGate{gateBackend: gateBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}}}
+	s, err := NewSectionBackend(&fakeBackend{plans: map[string]Plan{}}, privilege, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.WithNetwork(&gateBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}}, nil)
+	s.SetNRISyncSeq(4, Seq{7, 8})
+	if privilege.syncEpoch != 4 || privilege.syncSeq != (Seq{7, 8}) {
+		t.Fatalf("SetNRISyncSeq: %d %v", privilege.syncEpoch, privilege.syncSeq)
+	}
+}

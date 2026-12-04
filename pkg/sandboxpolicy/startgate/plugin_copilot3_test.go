@@ -2,9 +2,11 @@ package startgate
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/containerd/nri/pkg/api"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 )
 
@@ -73,5 +75,57 @@ func TestCopilot3SectionlessSelectedUnmarksFirst(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestBatch12SynchronizeGivesItsSequence (owner batch 12): Synchronize
+// captures the classification sequence before it classifies any sandbox,
+// and gives it (SetNRISyncSeq) for its epoch right after SetNRISynced, so
+// the backend accepts this run's Audit classifications at or after it as
+// the proof that retires an inherited Strict pending mark. A failed
+// Synchronize gives neither.
+func TestBatch12SynchronizeGivesItsSequence(t *testing.T) {
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{sel(false)}, marks: [][]sandboxpolicy.PodSectionResult{ok()}, syncSeq: sandboxpolicy.Seq{Config: 3, Input: 7}}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	p.epoch.Store(5)
+	if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{testPod("sb1")}, []*api.Container{{Id: "c1", PodSandboxId: "sb1"}}); err != nil {
+		t.Fatal(err)
+	}
+	first := func(prefix string) int {
+		return slices.IndexFunc(g.calls, func(c string) bool { return strings.HasPrefix(c, prefix) })
+	}
+	if seqAt, classifyAt := first("ClassificationSeq"), first("Classify "); seqAt < 0 || classifyAt < 0 || seqAt > classifyAt {
+		t.Fatalf("the sequence was not captured before the walk: calls %v", g.calls)
+	}
+	if !slices.Equal(g.syncSeqs, []string{"5:3/7:after1"}) || len(g.synced) != 1 {
+		t.Fatalf("SetNRISyncSeq calls %v (SetNRISynced %v), want one for epoch 5 at 3/7 right after SetNRISynced", g.syncSeqs, g.synced)
+	}
+
+	failed := &fakeGate{classes: []sandboxpolicy.PodClassification{unknownCls}, syncSeq: sandboxpolicy.Seq{Config: 3, Input: 7}}
+	p = configured(t, failed, &alerts)
+	if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{testPod("sb1")}, nil); err == nil {
+		t.Fatal("Synchronize with an Unknown pod succeeded")
+	}
+	if len(failed.syncSeqs) != 0 || len(failed.synced) != 0 {
+		t.Fatalf("a failed Synchronize gave its sequence: %v %v", failed.syncSeqs, failed.synced)
+	}
+}
+
+// TestBatch12NoSnapshotNoProof (owner batch 12, rev-b): before the first
+// classification snapshot, the captured sequence has no config sequence
+// (Config 0). Synchronize still completes (SetNRISynced) but gives no
+// sequence, so no Audit write retires an inherited Strict mark
+// (fail-closed).
+func TestBatch12NoSnapshotNoProof(t *testing.T) {
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{unselected}, syncSeq: sandboxpolicy.Seq{Input: 7}}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	p.epoch.Store(5)
+	if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{testPod("sb1")}, []*api.Container{{Id: "c1", PodSandboxId: "sb1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.synced) != 1 || len(g.syncSeqs) != 0 {
+		t.Fatalf("with no snapshot: SetNRISynced %v, SetNRISyncSeq %v; want the completion and no sequence", g.synced, g.syncSeqs)
 	}
 }
