@@ -553,7 +553,10 @@ func (b *Bindings) bind(c Binding) error {
 	// A Strict binding that is unconfirmed binds again, so the walk can
 	// confirm it (a refresh re-binds the same value). A SkipArming binding
 	// that becomes one that arms binds again too: its tasks were never armed.
+	// So does a binding whose unchecked entry is owed (uncheckPending): the
+	// write below publishes it, and the bind fails while it fails.
 	if bound && b.value(previous) == b.value(c) && !b.unarmed[id.CgroupID] &&
+		!b.uncheckPending[id.CgroupID] &&
 		(!previous.SkipArming || c.SkipArming) &&
 		!(b.ringUnconfirmed[id.CgroupID] && b.classOf(c) && b.checkable(c)) {
 		return nil
@@ -573,6 +576,15 @@ func (b *Bindings) bind(c Binding) error {
 		// The entry as the kernel holds it now: an instance next to this
 		// one may have rewritten it since the start.
 		adopted = b.currentEntry(id.CgroupID, adopted)
+		if adopted.Slot == PendingSlot {
+			// Never trusted: the instance that wrote it may have owed
+			// the write of its unchecked value (uncheckPending) when it
+			// was replaced or stopped, since only a Strict pending
+			// binding's walk leaves credentials unrecorded. The take-over
+			// walks it as a new Strict binding, and a restore below writes
+			// it without the check.
+			adopted.Flags &^= bindingRingChecked
+		}
 	}
 	// Already checked: an active Strict binding whose io_uring check passed,
 	// or an adopted Strict entry with bindingRingChecked when the record kept
@@ -1155,11 +1167,13 @@ func (b *Bindings) SlotFaults(slot uint32) (uint64, error) {
 
 // keepUnrecorded installs a startup binding whose walk armed its tasks but
 // could not record all their credentials (ErrCredUnrecorded, a Strict pending
-// binding): one binding must not stop the start of the whole section, and
+// binding), or found a ring while taking over an adopted Strict pending entry
+// (ErrIoUringHeld): one binding must not stop the start of the whole section, and
 // dropping it would leave its cgroup unprotected. Its kernel entry is
 // written without bindingRingChecked (a Strict pending entry denies what it
 // judges), it is active, and it is unconfirmed (RingUnconfirmed), so a heal
-// walks it again and confirms it once the record has room. A failed write
+// walks it again and confirms it once the record has room and no ring is
+// held. A failed write
 // fails the start. Called with mu held.
 func (b *Bindings) keepUnrecorded(c Binding) error {
 	id := c.Container.CgroupID
@@ -1235,8 +1249,14 @@ func (b *Bindings) start(policy Map, members BindingMap, armed Map, faults, witn
 		}
 	}
 	for _, c := range b.desired {
+		v, adopted := b.adopted[c.Container.CgroupID]
+		distrusted := adopted && v.Slot == PendingSlot && v.Flags&bindingStrict != 0
 		err := b.bind(c)
-		if errors.Is(err, ErrCredUnrecorded) {
+		if errors.Is(err, ErrCredUnrecorded) || (distrusted && errors.Is(err, ErrIoUringHeld)) {
+			// A take-over of a Strict pending entry whose check is not
+			// trusted (see bind) that finds a ring is kept too: a
+			// replacement must not be blocked (the instance it replaces
+			// may enforce nothing).
 			err = b.keepUnrecorded(c)
 		}
 		if err != nil && !errors.Is(err, ErrContainerGone) {

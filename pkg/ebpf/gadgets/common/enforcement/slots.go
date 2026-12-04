@@ -37,6 +37,14 @@ var ErrSlotBusy = errors.New("policy slot in quarantine")
 // map, or a binding that never arms). The faults stay counted.
 var ErrNotHealable = errors.New("faults cannot heal in place")
 
+// ErrUncheckedWriteOwed: a heal could not write a binding's unchecked entry,
+// so the pinned entry may still carry a check (bindingRingChecked) that no
+// longer holds. The heal fails (no rebase) and the next one retries. A new
+// instance never trusts that check (only a Strict pending entry can owe one,
+// and bind never trusts an adopted Strict pending entry's check), so a
+// replacement is safe.
+var ErrUncheckedWriteOwed = errors.New("an unchecked binding entry is still owed")
+
 // SlotState matches struct slot_state in ../slots.h: generation << 1 |
 // active buffer, one 8-byte value that a hook reads with one load.
 type SlotState struct {
@@ -389,6 +397,14 @@ func (b *Bindings) Heal(slot uint32) error {
 		}
 		if !armable(c) {
 			skipped = true
+			if b.uncheckPending[c.Container.CgroupID] {
+				// Not armed, but its owed unchecked entry is written. A
+				// safeguard: no bind leaves a binding that does not arm
+				// with a write owed (the fast path in bind writes it).
+				if err := b.putUnchecked(c.Container.CgroupID, c); err != nil {
+					errs = append(errs, err)
+				}
+			}
 			continue
 		}
 		// Every binding is armed again, even after one fails: a failure
@@ -443,6 +459,14 @@ func (b *Bindings) HealNode() error {
 		if !armable(c) {
 			// Node faults concern Strict slots only.
 			skipped = skipped || b.classOf(c)
+			if b.uncheckPending[c.Container.CgroupID] {
+				// Not armed, but its owed unchecked entry is written. A
+				// safeguard: no bind leaves a binding that does not arm
+				// with a write owed (the fast path in bind writes it).
+				if err := b.putUnchecked(c.Container.CgroupID, c); err != nil {
+					errs = append(errs, err)
+				}
+			}
 			continue
 		}
 		// As Heal: arm every binding, then report the failures.
@@ -513,7 +537,7 @@ func (b *Bindings) healArm(c Binding) error {
 // with mu held.
 func (b *Bindings) putUnchecked(id uint64, c Binding) error {
 	if err := b.members.Put(id, b.kernelValue(c, false)); err != nil {
-		return fmt.Errorf("clearing the io_uring check of a binding: %w", err)
+		return fmt.Errorf("%w: clearing the io_uring check of a binding: %w", ErrUncheckedWriteOwed, err)
 	}
 	delete(b.uncheckPending, id)
 	return nil

@@ -676,6 +676,9 @@ func (b *nodeOwner[C]) Replace(ctx context.Context, binding sandboxpolicy.Bindin
 			case errors.Is(err, enforcement.ErrNotHealable):
 				// Tasks a heal cannot arm (a pod binding never arms):
 				// a new instance heals, as without in-place publishing.
+				// Also while an unchecked entry is owed
+				// (ErrUncheckedWriteOwed): a new instance never trusts
+				// the check of an adopted Strict pending entry.
 				reload = true
 			case err != nil:
 				return result, errors.Join(health, err)
