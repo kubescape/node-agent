@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -373,8 +374,9 @@ func TestConvergedSettleWithAKeptMarkSettlesOtherStates(t *testing.T) {
 	}
 }
 
-// With the gate on, settleWithoutPlan keeps an old set whose bindings cannot
-// be read (it may hold a mark); with the gate off it goes as on main.
+// An old set whose bindings cannot be read may hold a live Strict pending
+// mark, whatever the gate's current setting (a previous run may have had it
+// on): settleWithoutPlan keeps it, gate on or off (Copilot #1162 round 16).
 func TestSettleWithoutPlanUnreadableSet(t *testing.T) {
 	for _, gate := range []bool{false, true} {
 		b, _, pins, _ := newPinned(t, map[string]error{"/bpf/privilege/old": nil}, nil, previousRun)
@@ -382,10 +384,62 @@ func TestSettleWithoutPlanUnreadableSet(t *testing.T) {
 		if err := b.Settle(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if pins.dirs["/bpf/privilege/old"] != gate {
-			t.Fatalf("gate %v: the unreadable set kept %v", gate, pins.dirs["/bpf/privilege/old"])
+		if !pins.dirs["/bpf/privilege/old"] || b.pins.settled {
+			t.Fatalf("gate %v: the unreadable set is kept and the section unsettled: kept %v settled %v", gate, pins.dirs["/bpf/privilege/old"], b.pins.settled)
 		}
 	}
+}
+
+// Copilot #1162 round 16: with the gate off, an unreadable set is kept
+// (reported Unreadable) until a later read decides it: a set that holds an
+// uncovered Strict mark keeps only the mark, one that holds none goes and
+// the section settles. Both no-instance settle paths and the converged one
+// with an instance keep it while unreadable.
+func TestUnreadableSetKeptWithTheGateOff(t *testing.T) {
+	ctx := context.Background()
+	t.Run("settleWithoutPlan, then readable", func(t *testing.T) {
+		b, _, pins, _ := newPinned(t, map[string]error{"/bpf/privilege/old": nil}, nil, previousRun)
+		if err := b.Settle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		unreadable := false
+		for _, a := range b.Adopted() {
+			unreadable = unreadable || a.Unreadable || a.LinkError != nil
+		}
+		if !pins.dirs["/bpf/privilege/old"] || !unreadable {
+			t.Fatalf("kept and reported: kept %v adopted %+v", pins.dirs["/bpf/privilege/old"], b.Adopted())
+		}
+		pins.bindings["/bpf/privilege/old"] = map[uint64]enforcement.PinnedBinding{markCgroup: {Slot: enforcement.PendingSlot, Strict: true}}
+		if err := b.Settle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !pins.dirs["/bpf/privilege/old"] || b.pins.settled {
+			t.Fatal("readable now, with an uncovered Strict mark: kept")
+		}
+		pins.bindings["/bpf/privilege/old"] = map[uint64]enforcement.PinnedBinding{}
+		if err := b.Settle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if pins.dirs["/bpf/privilege/old"] || !b.pins.settled {
+			t.Fatalf("readable and without a mark: removed and settled: kept %v settled %v", pins.dirs["/bpf/privilege/old"], b.pins.settled)
+		}
+	})
+	t.Run("converged Settle with an instance (another state)", func(t *testing.T) {
+		b, _, pins, _ := newPinnedBindings(t, map[string]error{"/bpf/privilege/a": nil, "/bpf/privilege/b": nil},
+			map[string]map[uint64]enforcement.PinnedBinding{"/bpf/privilege/b": {}}, nil, nil)
+		other := b.pins.sets["/bpf/privilege/a"]
+		other.StateMaps = []enforcement.PinnedMap{{Pin: "map_bindings", Name: "bindings", MapID: 77}}
+		b.pins.sets["/bpf/privilege/a"] = other
+		if err := b.Prepare(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Settle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !pins.dirs["/bpf/privilege/a"] || b.pins.settled {
+			t.Fatalf("another state's unreadable set is kept: kept %v settled %v", pins.dirs["/bpf/privilege/a"], b.pins.settled)
+		}
+	})
 }
 
 // S1 review finding 7: restart reporting names a previous run's pending marks
@@ -787,7 +841,10 @@ func TestReviewV4TakeBackAfterHeal(t *testing.T) {
 }
 
 // S2 review v4, LOW 3: a retry of an unmark that is still pending, at the
-// same sequence, returns nil (not ErrStaleSequence).
+// same sequence, is not ErrStaleSequence. Copilot #1176 4801294391: nor is
+// it nil while the instance is not ready, since a caller reads nil as
+// removed while the binding may still deny; it is the pending error again,
+// and the binding stays until a ready call unbinds it.
 func TestUnmarkPodRetryWhilePending(t *testing.T) {
 	ctx := context.Background()
 	b, e := newGate(t)
@@ -796,8 +853,12 @@ func TestUnmarkPodRetryWhilePending(t *testing.T) {
 	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
 		t.Fatal("pending expected")
 	}
-	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err != nil {
-		t.Fatalf("a retry at the same sequence: %v", err)
+	err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6))
+	if err == nil || errors.Is(err, sandboxpolicy.ErrStaleSequence) || !strings.Contains(err.Error(), "unmark pending") {
+		t.Fatalf("a retry at the same sequence while not ready: %v, want the pending error", err)
+	}
+	if _, ok := e.last().entries[podCgroup]; !ok || b.pods["u"] == nil || !b.pods["u"].pendingUnbind {
+		t.Fatalf("the pending removal keeps the record and its entry: %+v", b.pods["u"])
 	}
 	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(5, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
 		t.Fatalf("an older one stays stale: %v", err)
@@ -900,5 +961,41 @@ func TestCarriedBoundRecordRemovalUnbinds(t *testing.T) {
 				t.Fatalf("the removal unbinds the adopted entry: entry %v record %+v", ok, b.pods["u"])
 			}
 		})
+	}
+}
+
+// rev-b on Copilot #1176 4801294391 (HIGH-1, liveness): a pending unmark
+// that the refresh's BindPodsAt completes once the instance is ready is
+// done for a retry at its sequence (nil, not ErrStaleSequence, which would
+// refuse the pod until a newer sequence); an older retry stays stale, and a
+// newer mark is still ordered after the removal.
+func TestUnmarkPodRetryAfterTheRefreshCompletedIt(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	mustMark(t, b, strictPlan, seq(5, 5))
+	e.last().readyErr = errors.New("link detached")
+	for range 2 {
+		if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil || errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+			t.Fatalf("while not ready: %v, want the pending error", err)
+		}
+	}
+	e.last().readyErr = nil
+	if err := b.BindPodsAt(ctx, nil, seq(6, 6)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.last().entries[podCgroup]; ok || b.pods["u"] != nil {
+		t.Fatalf("setup: the refresh did not complete the removal: %+v", b.pods["u"])
+	}
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err != nil {
+		t.Fatalf("a retry at the completed removal's sequence: %v, want nil (done)", err)
+	}
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(5, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+		t.Fatalf("an older retry: %v, want stale", err)
+	}
+	if err := b.MarkPod(ctx, gatePod(strictPlan), seq(5, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+		t.Fatalf("a mark older than the removal: %v, want stale", err)
+	}
+	if err := b.MarkPod(ctx, gatePod(strictPlan), seq(7, 7)); err != nil {
+		t.Fatalf("a newer mark after the removal: %v", err)
 	}
 }
