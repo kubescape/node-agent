@@ -110,6 +110,10 @@ type gatePod struct {
 	// release is the last release job queued for the pod (a retried
 	// removal waits for it).
 	release *gateJob
+	// releaseOwners are the cgroups the release unbinds (ownersLocked at
+	// the release): a refresh may have moved the binding, in some sections
+	// only (Copilot #1165 4796305718). afterBind's repeat uses them too.
+	releaseOwners []uint64
 }
 
 type tombstone struct {
@@ -681,6 +685,31 @@ func unmarkError(tries []error) error {
 // igbackend/nodeowner.go).
 const recordHoldsOther = "its record holds cgroup"
 
+// retainedBindings are the pod cgroups whose binding the backend may still
+// hold although a refresh does not send them: the cgroups sent and not yet
+// retired (sent), and each live entry's own cgroup when it has a plan. An
+// entry's binding is complete (its sandbox's names and path); a sent cgroup
+// carries only its pod UID. Retired with sent and the entries: an accepted
+// unmark, a release, the gone proof.
+func (g *podGate) retainedBindings() map[uint64]sandboxpolicy.Binding {
+	g.podMu.Lock()
+	defer g.podMu.Unlock()
+	out := map[uint64]sandboxpolicy.Binding{}
+	for uid, ids := range g.sent {
+		for _, id := range ids {
+			out[id] = sandboxpolicy.Binding{CgroupID: id, PodUID: uid}
+		}
+	}
+	for uid, p := range g.pods {
+		if p.released || len(p.plan.Policies) == 0 || p.sandbox.CgroupID == 0 {
+			continue
+		}
+		sb := p.sandbox
+		out[sb.CgroupID] = sandboxpolicy.Binding{CgroupID: sb.CgroupID, CgroupPath: sb.CgroupPath, PodUID: uid, Namespace: sb.Namespace, PodName: sb.Name}
+	}
+	return out
+}
+
 // deselectCandidates are the pods that may hold a binding the gate wrote:
 // those a refresh sent with a plan and no accepted unmark has removed since
 // (sent), and the live entries with a plan of their own (a mark no refresh
@@ -770,12 +799,14 @@ func (g *podGate) ReleaseSandbox(ctx context.Context, sb gateSandbox, deadline t
 		g.podMu.Unlock()
 		return nil
 	}
+	// A sandbox whose cgroup was not resolved releases the pod's known one.
+	p.sandbox.CgroupID = cmp.Or(cgroupID, p.sandbox.CgroupID)
+	// Every cgroup that may hold the binding, before sent is forgotten.
+	p.releaseOwners = g.ownersLocked(sb.UID, 0)
 	g.releases++
 	p.released, p.releasedAt = true, g.releases
 	delete(g.sent, sb.UID) // the release removes its binding
-	// A sandbox whose cgroup was not resolved releases the pod's known one.
-	p.sandbox.CgroupID = cmp.Or(cgroupID, p.sandbox.CgroupID)
-	job := g.enqueueReleaseLocked(sb.UID, p.sandbox.CgroupID, false)
+	job := g.enqueueReleaseLocked(sb.UID, p.releaseOwners, false)
 	p.release = job
 	if p.sandbox.CgroupID == 0 {
 		g.retireReleasedLocked(releasedEntry{uid: sb.UID, e: p})
@@ -788,28 +819,40 @@ func (g *podGate) ReleaseSandbox(ctx context.Context, sb gateSandbox, deadline t
 	return replyError(res.err)
 }
 
-// enqueueReleaseLocked queues the pod's ReleasePod. A release is never
-// merged into the running job: it may have deleted the record already, and
-// a later write may have bound the pod again (S3 review v1 #2). again: a
-// release that must run after every queued job too (afterBind). Runs under
-// podMu.
-func (g *podGate) enqueueReleaseLocked(uid types.UID, cgroupID uint64, again bool) *gateJob {
+// enqueueReleaseLocked queues the pod's ReleasePod of each of owners (the
+// cgroups that may hold its binding; none: whatever the pod holds). The
+// node owner releases only a record on the cgroup it is given, so each
+// section's record is released by the call that names its cgroup, and the
+// result joins every call's error. A release is never merged into the
+// running job: it may have deleted the record already, and a later write
+// may have bound the pod again (S3 review v1 #2). again: a release that
+// must run after every queued job too (afterBind). Runs under podMu.
+func (g *podGate) enqueueReleaseLocked(uid types.UID, owners []uint64, again bool) *gateJob {
+	if len(owners) == 0 {
+		owners = []uint64{0}
+	}
+	owners = slices.Clone(owners)
+	key := fmt.Sprintf("release/%v", owners)
 	job := &gateJob{run: func(ctx context.Context) gateResult {
-		return gateResult{err: g.backend.ReleasePod(ctx, uid, cgroupID)}
+		var errs []error
+		for _, id := range owners {
+			errs = append(errs, g.backend.ReleasePod(ctx, uid, id))
+		}
+		return gateResult{err: errors.Join(errs...)}
 	}}
 	if !again {
 		// A queued release that has not started yet runs after this
 		// point: share it.
 		if w := g.workers[uid]; w != nil {
 			for _, queued := range w.queue {
-				if queued.key == fmt.Sprintf("release/%d", cgroupID) {
+				if queued.key == key {
 					return queued
 				}
 			}
 		}
 	}
 	job = g.enqueueLocked(uid, job)
-	job.key = fmt.Sprintf("release/%d", cgroupID)
+	job.key = key
 	return job
 }
 
@@ -916,7 +959,12 @@ func (g *podGate) afterBind(sent []sandboxpolicy.PodBinding, releasesBefore uint
 	defer g.podMu.Unlock()
 	for _, p := range sent {
 		if e := g.pods[p.PodUID]; e != nil && e.released && e.releasedAt > releasesBefore {
-			e.release = g.enqueueReleaseLocked(p.PodUID, e.sandbox.CgroupID, true)
+			// This call may have moved the binding to the cgroup it sent.
+			owners := slices.Clone(e.releaseOwners)
+			if p.CgroupID != 0 && !slices.Contains(owners, p.CgroupID) {
+				owners = append(owners, p.CgroupID)
+			}
+			e.release = g.enqueueReleaseLocked(p.PodUID, owners, true)
 		}
 	}
 }
