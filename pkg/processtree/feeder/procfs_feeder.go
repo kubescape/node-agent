@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/processtree"
 	"github.com/kubescape/node-agent/pkg/processtree/conversion"
 	"github.com/prometheus/procfs"
@@ -41,6 +43,32 @@ type ProcfsFeeder struct {
 	bootTime           time.Time
 	running            bool
 	wg                 sync.WaitGroup
+	// firstScan closes when the first full scan of a run has ended; see
+	// FirstScanDone. Guarded by mutex; replaced by Start only after it closed.
+	firstScan *firstScanSignal
+}
+
+// firstScanSignal is a channel that is closed at most once.
+type firstScanSignal struct {
+	ch   chan struct{}
+	once sync.Once
+}
+
+func newFirstScanSignal() *firstScanSignal {
+	return &firstScanSignal{ch: make(chan struct{})}
+}
+
+func (s *firstScanSignal) markDone() {
+	s.once.Do(func() { close(s.ch) })
+}
+
+func (s *firstScanSignal) isDone() bool {
+	select {
+	case <-s.ch:
+		return true
+	default:
+		return false
+	}
 }
 
 // procInfo is a helper struct to pass results from worker goroutines.
@@ -56,7 +84,29 @@ func NewProcfsFeeder(fullScanInterval time.Duration, pidScanInterval time.Durati
 		pidScanInterval:    pidScanInterval,
 		procfsPath:         "/proc",
 		processTreeManager: processTreeManager,
+		firstScan:          newFirstScanSignal(),
 	}
+}
+
+// FirstScanDone returns a channel that is closed when the first full /proc
+// scan of the current run has ended.
+//
+// What "done" guarantees: the scan sends with backpressure (a blocking send
+// per subscriber), so when the channel closes, every process event of that
+// scan has been accepted by every subscriber channel. It also closes when the
+// scan found no PID, and when the context was cancelled during the scan (then
+// some events may not have been sent), so a waiter never hangs.
+//
+// What it does not guarantee: that a subscriber has processed the events.
+// They may still sit in the subscriber's buffered channel. A consumer that
+// needs "processed" must drain its own channel (see ProcfsTracer.FirstScanDone).
+//
+// The channel exists before Start, so a waiter can take it early. A restart
+// after the signal closed arms a new channel; call FirstScanDone again then.
+func (pf *ProcfsFeeder) FirstScanDone() <-chan struct{} {
+	pf.mutex.RLock()
+	defer pf.mutex.RUnlock()
+	return pf.firstScan.ch
 }
 
 // Start begins the procfs feeder loop.
@@ -87,8 +137,14 @@ func (pf *ProcfsFeeder) Start(ctx context.Context) error {
 	pf.ctx, pf.cancel = context.WithCancel(ctx)
 	pf.running = true
 
+	// A restart arms a new signal; the first run keeps the constructor's
+	// channel so a waiter that took it before Start is not stranded.
+	if pf.firstScan.isDone() {
+		pf.firstScan = newFirstScanSignal()
+	}
+
 	pf.wg.Add(1)
-	go pf.feedLoop(pf.ctx)
+	go pf.feedLoop(pf.ctx, pf.firstScan)
 
 	return nil
 }
@@ -138,8 +194,10 @@ func (pf *ProcfsFeeder) Unsubscribe(ch chan<- conversion.ProcessEvent) {
 }
 
 // feedLoop is the main loop that reads procfs and feeds events.
-func (pf *ProcfsFeeder) feedLoop(ctx context.Context) {
+func (pf *ProcfsFeeder) feedLoop(ctx context.Context, firstScan *firstScanSignal) {
 	defer pf.wg.Done()
+	// Also covers an early return, so a waiter never hangs.
+	defer firstScan.markDone()
 
 	ticker := time.NewTicker(pf.interval)
 	exitTicker := time.NewTicker(pf.pidScanInterval)
@@ -147,7 +205,14 @@ func (pf *ProcfsFeeder) feedLoop(ctx context.Context) {
 	defer exitTicker.Stop()
 
 	// Initial scan with backpressure to guarantee lossless delivery to subscribers
-	pf.scanProcfsWithBackpressure(ctx)
+	begin := time.Now()
+	pids, procs := pf.scanProcfsWithBackpressure(ctx)
+	firstScan.markDone()
+	logger.L().Info("procfs first scan done",
+		helpers.Int("pids", pids),
+		helpers.Int("processes", procs),
+		helpers.String("duration", time.Since(begin).String()),
+		helpers.Interface("cancelled", ctx.Err() != nil))
 
 	for {
 		select {
@@ -170,14 +235,16 @@ func (pf *ProcfsFeeder) scanProcfs() {
 	pf.scanProcfsInternal(nil)
 }
 
-func (pf *ProcfsFeeder) scanProcfsWithBackpressure(ctx context.Context) {
-	pf.scanProcfsInternal(ctx)
+// scanProcfsWithBackpressure returns the number of PIDs listed and of
+// processes read (and sent) by the scan.
+func (pf *ProcfsFeeder) scanProcfsWithBackpressure(ctx context.Context) (int, int) {
+	return pf.scanProcfsInternal(ctx)
 }
 
-func (pf *ProcfsFeeder) scanProcfsInternal(blockingCtx context.Context) {
+func (pf *ProcfsFeeder) scanProcfsInternal(blockingCtx context.Context) (int, int) {
 	pids := pf.getPids()
 	if len(pids) == 0 {
-		return
+		return 0, 0
 	}
 
 	numWorkers := runtime.NumCPU()
@@ -220,6 +287,7 @@ func (pf *ProcfsFeeder) scanProcfsInternal(blockingCtx context.Context) {
 			pf.broadcastEventWithBackpressure(blockingCtx, event)
 		}
 	}
+	return len(pids), len(procMap)
 }
 
 func (pf *ProcfsFeeder) sendExitEvents(pids []uint32) {
