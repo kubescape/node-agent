@@ -24,16 +24,16 @@ import (
 // when its gadget changes. An architecture without a pin is refused.
 var sectionManifests = map[string]map[string]string{
 	sandboxpolicy.SectionPrivilege: {
-		"amd64": "sha256:a22d4922017cd95556b222cabc6de9838db957683a24019c3a7f3b9cefb6fc6c",
-		"arm64": "sha256:d6cabc5dd71398c21d71f6d6bd306785a15918ed37b38278e031f39d1308e111",
+		"amd64": "sha256:5d9e3bbbb70977b0ae23db32fa08231553180c2fb233cc0e496aa027968bbe4c",
+		"arm64": "sha256:1b4866be4a4b42c40b7f4cc7c5c037b83a140ab45f17e2e081859c8a0c36a56e",
 	},
 	sandboxpolicy.SectionNetwork: {
 		"amd64": "sha256:0104faebaa04f7ff8ecf5279c5119ccc8a731d5bd689596861bd937db91b15c2",
 		"arm64": "sha256:cb0e59a89ce473bbaab69368280efa10fbaa49cc85c861510fabf92e3f4873c6",
 	},
 	sandboxpolicy.SectionFile: {
-		"amd64": "sha256:710b9c35fd19a43e3752353e84c7d2928f100182d87ff7a59f0f5612e4835823",
-		"arm64": "sha256:ceeb06df226c83cb72f29a23121ef37e500a02f6ed552f95d256d056f78d95f0",
+		"amd64": "sha256:a0c53900f30d1f1381515e3ecf137aa4436f1faa41e4ce5af665d2348d9ebfa7",
+		"arm64": "sha256:49474e463283789b219ab1d2792b9152c643d8075f37abd247ab615c480b1520",
 	},
 }
 

@@ -29,7 +29,13 @@ type fakePrivilegeInstance struct {
 	publishErr error
 	freeErr    error
 	healErr    error
-	heals      int
+	// healKeeps: a heal succeeds but leaves slotHealthErr (a binding
+	// that stays unconfirmed while a task holds a ring).
+	healKeeps bool
+	// unconfirmed: the cgroups CgroupRingUnconfirmed reports (bound ones
+	// otherwise read as confirmed, unbound ones as unconfirmed).
+	unconfirmed map[uint64]bool
+	heals       int
 	// capacity > 0 limits the slots the instance has.
 	capacity int
 	// adopted counts the kernel bindings of a restored state per slot;
@@ -99,7 +105,9 @@ func (i *fakePrivilegeInstance) Heal(slot uint32) error {
 	}
 	i.heals++
 	delete(i.faults, slot)
-	i.slotHealthErr = nil
+	if !i.healKeeps {
+		i.slotHealthErr = nil
+	}
 	return nil
 }
 func (i *fakePrivilegeInstance) Collect() error { return nil }
@@ -144,6 +152,12 @@ func (i *fakePrivilegeInstance) AdoptedBindings() map[uint32]int {
 	return out
 }
 func (i *fakePrivilegeInstance) ResetFaults() error { i.resets++; return nil }
+func (i *fakePrivilegeInstance) CgroupRingUnconfirmed(cgroup uint64) bool {
+	if _, bound := i.bound[cgroup]; !bound {
+		return true
+	}
+	return i.unconfirmed[cgroup]
+}
 
 func (i *fakePrivilegeInstance) Ready() error { return i.readyErr }
 func (i *fakePrivilegeInstance) SlotHealth(slot uint32) error {
@@ -1113,6 +1127,28 @@ func TestPrivilegeHealFallsBackToReload(t *testing.T) {
 	}
 }
 
+// A heal that owes an unchecked entry write (ErrUncheckedWriteOwed) and
+// cannot arm every task still reloads: the new instance never trusts an
+// adopted Strict pending entry's check (enforcement bind), so a replacement
+// is never blocked by an owed write, even when the running instance enforces
+// nothing.
+func TestPrivilegeHealOwedWriteStillReloads(t *testing.T) {
+	e := &fakePrivilegeEngine{}
+	b, _ := NewPrivilege(e, nil, "n")
+	ctx := context.Background()
+	plan := privPlan("r1", privPolicy("p1", api.ActionAllow, denyMount))
+	if _, err := b.Replace(ctx, privBinding(1), plan); err != nil {
+		t.Fatal(err)
+	}
+	i := e.instances[0]
+	i.faults = map[uint32]uint64{i.bound[1]: 1}
+	i.healErr = errors.Join(fmt.Errorf("%w: map busy", enforcement.ErrUncheckedWriteOwed),
+		fmt.Errorf("%w: Strict bindings that do not arm", enforcement.ErrNotHealable))
+	if r, err := b.Replace(ctx, privBinding(1), plan); err != nil || !r.Committed || len(e.instances) != 2 || i.stops != 1 {
+		t.Fatalf("reload: %+v %v instances=%d", r, err, len(e.instances))
+	}
+}
+
 // A bind into a slot with faults does not heal it: the result stays
 // unconfirmed.
 func TestPrivilegeBindOnFaultedSlotStaysUnconfirmed(t *testing.T) {
@@ -1401,5 +1437,43 @@ func TestPrivilegeInPlaceStartRetriesCarriedPod(t *testing.T) {
 				t.Fatalf("a bound pod is not faulted: %d", len(faulted))
 			}
 		})
+	}
+}
+
+// An instance without a binding controller reports every cgroup as not
+// attested: unknown never reads as confirmed.
+func TestNativeCgroupRingUnconfirmedUnknown(t *testing.T) {
+	if !(&nativeNodeInstance{}).CgroupRingUnconfirmed(42) {
+		t.Fatal("no controller: not attested")
+	}
+}
+
+// A heal that succeeds but leaves the slot unhealthy (a Strict pod binding
+// that stays unconfirmed while a task holds a ring: no ErrNotHealable) does
+// not reload: the result reports the health error (protection unconfirmed),
+// and the next heal waits
+// healRetry (no spin). Once the ring is closed a heal confirms it.
+func TestPrivilegeHealUnconfirmedRingNoReloadNoSpin(t *testing.T) {
+	e := &fakePrivilegeEngine{}
+	b, _ := NewPrivilege(e, nil, "n")
+	ctx := context.Background()
+	plan := privPlan("r1", privPolicy("p1", api.ActionAllow, denyMount))
+	if _, err := b.Replace(ctx, privBinding(1), plan); err != nil {
+		t.Fatal(err)
+	}
+	i := e.instances[0]
+	i.slotHealthErr = errors.New("1 Strict bindings have not passed the io_uring check")
+	i.healKeeps = true
+	r, err := b.Replace(ctx, privBinding(1), plan)
+	if err == nil || len(e.instances) != 1 || i.stops != 0 || i.heals != 1 || !r.ProtectionUnconfirmed {
+		t.Fatalf("no reload: %+v %v instances=%d heals=%d", r, err, len(e.instances), i.heals)
+	}
+	if _, err := b.Replace(ctx, privBinding(1), plan); err == nil || i.heals != 1 || len(e.instances) != 1 {
+		t.Fatalf("rate limited: %v heals=%d", err, i.heals)
+	}
+	i.healKeeps = false // the ring is closed
+	b.lastHeal = time.Time{}
+	if r, err := b.Replace(ctx, privBinding(1), plan); err != nil || !r.Committed || i.heals != 2 || len(e.instances) != 1 {
+		t.Fatalf("confirmed: %+v %v heals=%d", r, err, i.heals)
 	}
 }
