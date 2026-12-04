@@ -120,6 +120,15 @@ type Gate interface {
 	HoldUntilConfirmed(ctx context.Context, sb Sandbox, c sandboxpolicy.PodClassification, deadline time.Time) ([]sandboxpolicy.PodSectionConfirmation, error)
 	ReleaseSandbox(ctx context.Context, sb Sandbox, deadline time.Time) error
 	SetNRISynced(epoch uint64, proven map[uint64]bool)
+	// ClassificationSeq is the classification sequence now (the
+	// snapshot's configSeq and the input epoch, the space every mark and
+	// bind carries); a classification that starts after it is at or after
+	// it. It takes no I/O.
+	ClassificationSeq(ctx context.Context) sandboxpolicy.Seq
+	// SetNRISyncSeq gives the classification sequence of the Synchronize on
+	// epoch (sandboxpolicy.NRISyncSequencer, owner batch 12), right after
+	// SetNRISynced for that epoch.
+	SetNRISyncSeq(epoch uint64, seq sandboxpolicy.Seq)
 	SetNRIDisconnected(epoch uint64)
 	// Registration checks the node-level preconditions (design §6): it runs
 	// before every dial and again at Configure.
@@ -689,6 +698,15 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	if err != nil {
 		return fmt.Errorf("start gate: Synchronize: %v", err)
 	}
+	// Owner batch 12: the sequence is captured before any sandbox is
+	// classified, a lower bound of every classification of this
+	// Synchronize. The backend takes this run's Audit classification at or
+	// after it as the proof that retires an inherited Strict pending mark.
+	// A write classified before the walk at an EQUAL sequence counts too:
+	// an equal sequence means the same config snapshot and the same inputs
+	// (configSeq and input epoch), so that classification saw exactly what
+	// the walk sees.
+	syncSeq := p.gate.ClassificationSeq(ctx)
 	// The runtime lists every container that has not exited (containerd
 	// ListContainers drops EXITED and UNKNOWN): any of them keeps its
 	// sandbox live.
@@ -736,6 +754,12 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 		delete(proven, id)
 	}
 	p.gate.SetNRISynced(epoch, proven)
+	// With no classification snapshot yet (Config 0: configSeq counts from
+	// the first snapshot) the bound proves nothing: no sequence, so no
+	// Audit write retires an inherited Strict mark (fail-closed).
+	if syncSeq.Config != 0 {
+		p.gate.SetNRISyncSeq(epoch, syncSeq)
+	}
 	// The status keeps only the pods the runtime still lists (F7).
 	listed := make(map[types.UID]bool, len(pods))
 	for _, pod := range pods {

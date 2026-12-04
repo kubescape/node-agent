@@ -484,6 +484,28 @@ func (n *nriGate) SetNRISynced(epoch uint64, proven map[uint64]bool) {
 }
 func (n *nriGate) SetNRIDisconnected(epoch uint64) { n.sync.SetNRIDisconnected(epoch) }
 
+// SetNRISyncSeq passes Synchronize's classification sequence to the
+// backend's pod gates (owner batch 12). A backend that does not take it
+// gets no proof: no Audit write retires an inherited Strict pending mark
+// (fail-closed).
+func (n *nriGate) SetNRISyncSeq(epoch uint64, seq sandboxpolicy.Seq) {
+	if q, ok := n.sync.(sandboxpolicy.NRISyncSequencer); ok {
+		q.SetNRISyncSeq(epoch, seq)
+	}
+}
+
+// ClassificationSeq is the sequence a classification starting now would
+// carry at the least: ClassifyPod of no pod (a lookup miss, Unknown) reads
+// the snapshot's configSeq and then the input epoch, as every
+// classification does, and returns them with no I/O (no Fetch). Both are
+// monotonic, so every later classification is at or after it.
+func (n *nriGate) ClassificationSeq(ctx context.Context) sandboxpolicy.Seq {
+	return n.s.Controller.ClassifyPod(ctx, sandboxpolicy.ClassifyRequest{}, sandboxpolicy.PodSource{
+		InputEpoch: n.source.InputEpoch,
+		Lookup:     func(string, string) (sandboxpolicy.PodFacts, bool) { return sandboxpolicy.PodFacts{}, false },
+	}).Seq
+}
+
 // Registration is the node-level registration gate (design §6, v5): the
 // pod gate is enabled (enableStartGate, with its cgroup-gone self-test),
 // node-agent shares the host PID namespace, restart survival is on (a mark

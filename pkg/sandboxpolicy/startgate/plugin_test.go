@@ -40,6 +40,8 @@ type fakeGate struct {
 	heldStrict  bool // HeldMarkStrict: the held mark is Strict
 	heldUnknown bool // HeldMarkStrict: the gate cannot tell
 	synced      []string
+	syncSeq     sandboxpolicy.Seq // ClassificationSeq's answer
+	syncSeqs    []string          // SetNRISyncSeq calls: epoch:seq:after<n SetNRISynced calls>
 	disconnects []uint64
 }
 
@@ -161,6 +163,21 @@ func (g *fakeGate) SetNRISynced(epoch uint64, proven map[uint64]bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.synced = append(g.synced, fmt.Sprintf("%d:%v", epoch, ids))
+}
+
+// ClassificationSeq answers syncSeq and records the call, in order.
+func (g *fakeGate) ClassificationSeq(context.Context) sandboxpolicy.Seq {
+	g.record("ClassificationSeq")
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.syncSeq
+}
+
+func (g *fakeGate) SetNRISyncSeq(epoch uint64, seq sandboxpolicy.Seq) {
+	g.record("SetNRISyncSeq %d %d/%d", epoch, seq.Config, seq.Input)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.syncSeqs = append(g.syncSeqs, fmt.Sprintf("%d:%d/%d:after%d", epoch, seq.Config, seq.Input, len(g.synced)))
 }
 
 func (g *fakeGate) SetNRIDisconnected(epoch uint64) {

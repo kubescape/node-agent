@@ -161,3 +161,24 @@ func TestCopilot5UnmarkGenerationSurvivesADrop(t *testing.T) {
 		t.Fatalf("the new sandbox's payload was dropped by the old unmark: payload %+v (present %v); calls %v", p, ok, backend.calls)
 	}
 }
+
+// TestBatch12ClassificationSeqIsALowerBound (owner batch 12, rev-b): the
+// sequence Synchronize captures is in the space of the classifications'
+// sequences (configSeq and input epoch), equal to a classification taken
+// at once and not after one taken once the input epoch moved.
+func TestBatch12ClassificationSeqIsALowerBound(t *testing.T) {
+	s, backend := nriTestService(t)
+	n := readyNRIGate(t, s, backend)
+	req := sandboxpolicy.ClassifyRequest{Pod: sandboxpolicy.NRIPod{UID: "pod-uid", Namespace: "ns", Name: "pod"}}
+	seq := n.ClassificationSeq(t.Context())
+	if c := n.Classify(t.Context(), req); c.Class != sandboxpolicy.PodSelected || c.Seq != seq {
+		t.Fatalf("captured %v, classification at once %+v", seq, c)
+	}
+	s.inputEpoch.Add(1)
+	if c := n.Classify(t.Context(), req); c.Seq.Compare(seq) != sandboxpolicy.SeqNewer {
+		t.Fatalf("captured %v, a later classification %v is not newer", seq, c.Seq)
+	}
+	if seq.Config == 0 {
+		t.Fatalf("captured %v has no config sequence", seq)
+	}
+}
