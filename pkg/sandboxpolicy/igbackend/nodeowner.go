@@ -237,11 +237,42 @@ func (b *nodeOwner[C]) failedTarget(uid types.UID, current *podBinding, p sandbo
 		current.pod, current.combination, current.policies, current.strict = p, combination, policies, b.gateStrict(p.Plan, policies)
 		current.pendingMark, current.bindPending = false, true
 		current.advance(seq)
+		b.keepTargetOrder(current, p.CgroupID, seq)
 		return current
 	}
 	next := &podBinding{pod: p, combination: combination, bindPending: true}
+	b.keepTargetOrder(next, p.CgroupID, seq)
+	if next.sequenced {
+		next.strict, next.policies = b.gateStrict(p.Plan, policies), policies
+	}
 	b.pods[uid] = next
 	return next
+}
+
+// keepTargetOrder merges the removal order of cgroup (removed), which record
+// p now holds, into p: p's lastSeq becomes the join of both bounds
+// (joinSeq), so a write applies only when it is admitted against each, an
+// incomparable pair included. A record main wrote becomes ordered from the
+// removal. The removed entry stays (a successful bind's record clears it).
+// Runs under mu.
+func (b *nodeOwner[C]) keepTargetOrder(p *podBinding, cgroup uint64, seq *sandboxpolicy.Seq) {
+	last, ok := b.removed[cgroup]
+	if !ok {
+		return
+	}
+	if p.sequenced {
+		p.lastSeq = joinSeq(p.lastSeq, last)
+	} else {
+		p.sequenced, p.lastSeq = true, last
+	}
+	p.advance(seq)
+}
+
+// joinSeq is the least sequence at least as new as a and b in each component
+// (their componentwise maximum). A sequence newer than or equal to it is
+// newer than or equal to both, so it admits no write that a or b refuses.
+func joinSeq(a, b sandboxpolicy.Seq) sandboxpolicy.Seq {
+	return sandboxpolicy.Seq{Config: max(a.Config, b.Config), Input: max(a.Input, b.Input)}
 }
 
 // admits reports whether a write at seq applies to the record (see
@@ -1566,20 +1597,16 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		case current == nil && seq != nil:
 			// A pod BindPodsAt binds first is ordered from its sequence.
 			next.sequenced, next.lastSeq = true, *seq
-		default:
-			// Main's sequence-less bind of a cgroup a sequenced write
-			// removed (a new record, or main's record moving there) is not
-			// refused (it binds the pod), but it keeps that removal's
-			// order: a classification older than the removal cannot loosen
-			// it (Copilot #1162 rounds 3 and 5).
-			if last, ok := b.removed[p.CgroupID]; ok {
-				next.sequenced, next.lastSeq = true, last
-				next.advance(seq) // BindPodsAt moving main's record: admitted above
-			}
 		}
+		// The target cgroup's removal order (a sequenced write removed it)
+		// is merged in, whatever the path: main's sequence-less bind (a new
+		// record, or a record moving there) is not refused, but a
+		// classification older than the removal cannot loosen the record
+		// (Copilot #1162 rounds 3, 5 and 6).
+		b.keepTargetOrder(next, p.CgroupID, seq)
 		if next.sequenced {
-			// The record orders its cgroup now (a sequenced move was
-			// admitted against the target's removal above).
+			// The record orders its cgroup now, with a bound at least as
+			// new as the removal's (keepTargetOrder): the entry goes.
 			delete(b.removed, p.CgroupID)
 			next.strict, next.policies = strict, policies
 		}

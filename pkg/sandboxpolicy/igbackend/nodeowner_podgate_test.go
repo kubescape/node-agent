@@ -1695,6 +1695,68 @@ func TestMoveKeepsTheTargetsRemovalOrder(t *testing.T) {
 	})
 }
 
+// Copilot #1162 round 6 (4796683363, rev-b LOW-1): main's sequence-less move
+// of an Audit record at (5,5) to a Strict plan on a cgroup removed at (9,9)
+// keeps both bounds (their join), for a moved record and for a failed target;
+// with incomparable bounds, only a write newer than both applies.
+func TestMoveMergesBothOrderBounds(t *testing.T) {
+	ctx := context.Background()
+	strictKey, _ := Combination(strictPlan)
+	setup := func(t *testing.T, source, removal sandboxpolicy.Seq, bindFails bool) (*PrivilegeBackend, *gateInstance) {
+		b, e := newGate(t)
+		i := e.last()
+		if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, privAuditPlan}); err != nil {
+			t.Fatal(err)
+		}
+		mustMark(t, b, privAuditPlan, source)
+		if err := b.EnsurePodBound(ctx, "u"); err != nil {
+			t.Fatal(err)
+		}
+		b.rememberRemoval(podCgroup+1, removal)
+		if bindFails {
+			i.bindErr = map[uint64]error{podCgroup + 1: errors.New("map full")}
+		}
+		err := b.BindPods(ctx, []sandboxpolicy.PodBinding{testPodBinding("u", podCgroup+1, strictPlan)})
+		if bindFails != (err != nil) {
+			t.Fatalf("the move: %v", err)
+		}
+		i.bindErr = nil
+		if p := b.pods["u"]; p.pod.CgroupID != podCgroup+1 || p.combination != strictKey || p.bindPending != bindFails {
+			t.Fatalf("moved: %+v", p)
+		}
+		return b, i
+	}
+	audit := testPodBinding("u", podCgroup+1, privAuditPlan)
+	for _, bindFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("(5,5) to a removal at (9,9), bind fails %v", bindFails), func(t *testing.T) {
+			b, _ := setup(t, seq(5, 5), seq(9, 9), bindFails)
+			if p := b.pods["u"]; p.lastSeq != seq(9, 9) {
+				t.Fatalf("the moved record keeps the removal's bound: %+v", p.lastSeq)
+			}
+			if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{audit}, seq(6, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) || b.pods["u"].combination != strictKey {
+				t.Fatalf("an Audit update at (6,6), older than the removal: %v", err)
+			}
+			if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{audit}, seq(10, 10)); err != nil || b.pods["u"].combination == strictKey {
+				t.Fatalf("a newer one applies: %v", err)
+			}
+		})
+	}
+	t.Run("incomparable bounds", func(t *testing.T) {
+		b, _ := setup(t, seq(5, 9), seq(9, 5), false)
+		if p := b.pods["u"]; p.lastSeq != seq(9, 9) {
+			t.Fatalf("the join of both bounds: %+v", p.lastSeq)
+		}
+		for _, s := range []sandboxpolicy.Seq{seq(6, 9), seq(9, 6), seq(9, 9)} {
+			if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{audit}, s); !errors.Is(err, sandboxpolicy.ErrStaleSequence) || b.pods["u"].combination != strictKey {
+				t.Fatalf("an Audit update at %v, not newer than both: %v", s, err)
+			}
+		}
+		if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{audit}, seq(10, 10)); err != nil || b.pods["u"].combination == strictKey {
+			t.Fatalf("newer than both: %v", err)
+		}
+	})
+}
+
 // A replacement carries a pending mark as a mark (PendingSlot, its class),
 // never as its target slot: in place (a new instance on the same state) and
 // with a new instance's initial bindings.
