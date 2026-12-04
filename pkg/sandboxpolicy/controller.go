@@ -442,7 +442,8 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 	if snap == nil || snap.configError != nil {
 		return nil, 0, false
 	}
-	policies, classes, classErrors, networkPlans, filePlans := snap.policies, snap.classes, snap.classErrors, snap.networkPlans, snap.filePlans
+	in := snap.pod
+	policies, classes, classErrors, networkPlans, filePlans := in.policies, in.classes, in.classErrors, in.networkPlans, in.filePlans
 	lastGood := c.podLastGood
 	containerPlans := map[types.UID][]Plan{}
 	failed := map[types.UID]bool{}
@@ -513,21 +514,28 @@ func validSpecs(policies []desiredPolicy) map[PolicyIdentity]api.PolicySpec {
 
 // policyOverrides returns the sections of p's policy version that it
 // overrides to enforce (enforceOverride): from its valid spec in the
-// snapshot, else as recorded in known while that version was valid. false
+// snapshot and as recorded in known while that version was valid. false
 // when neither has p's version.
 func policyOverrides(p CompiledPolicy, specs map[PolicyIdentity]api.PolicySpec, known map[PolicyIdentity]map[string]bool) (map[string]bool, bool) {
+	recorded, wasRecorded := known[p.Identity]
 	spec, ok := specs[p.Identity]
 	if !ok {
-		o, ok := known[p.Identity]
-		return o, ok
+		return recorded, wasRecorded
 	}
+	// The record and the current spec together: at one identity (no
+	// generation bump), a replacement spec that does not compile leaves the
+	// recorded version in the plan, and its overrides must not be dropped
+	// by the rejected spec (CodeRabbit 4803846302). Either content may be
+	// what the plan holds, so the union never makes a section less Strict
+	// than what it enforces.
+	//
 	// Every section of the spec, not only the parts p kept: podPlan strips
 	// a section per pod, and the record is per policy version, shared by
 	// every pod's copy. gateStrictSections reads it only for a part the
 	// pod's copy has.
 	var out map[string]bool
 	for _, sec := range sectionParts {
-		if enforceOverride(spec, sec.name) {
+		if recorded[sec.name] || enforceOverride(spec, sec.name) {
 			if out == nil {
 				out = map[string]bool{}
 			}

@@ -3,6 +3,7 @@ package sandboxpolicy
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -28,6 +29,39 @@ type classifySnap struct {
 	networkPlans map[types.UID]*NetworkPlan
 	filePlans    map[types.UID]*FilePlan
 	clusterCIDRs ClusterCIDRs
+	// pod is what PodPlansAt reads, which can lag the fields above.
+	pod podInputs
+}
+
+// podInputs are the inputs of PodPlansAt: the current policies, with the
+// classes and translations of the last reconcile that got past its
+// configError and bindingError early returns, as main's PodPlans read
+// c.classes, c.classErrors, c.networkPlans and c.filePlans. An early return
+// builds the configuration for ClassifyPod only (publishClassifySnap); its
+// translations must not change the PodPlans result (CodeRabbit 4803846295).
+type podInputs struct {
+	policies     []desiredPolicy
+	classes      api.PolicyClasses
+	classErrors  map[string]error
+	networkPlans map[types.UID]*NetworkPlan
+	filePlans    map[types.UID]*FilePlan
+}
+
+// translated returns policies with a network or file section that did not
+// translate (no plan in networkPlans or filePlans) marked as an error of its
+// policy: such a section fails the container binding too (see reconcile).
+func translated(policies []desiredPolicy, networkPlans map[types.UID]*NetworkPlan, filePlans map[types.UID]*FilePlan) []desiredPolicy {
+	out := make([]desiredPolicy, len(policies))
+	for i, p := range policies {
+		if p.err == nil && p.spec.Network != nil && p.spec.Mode != api.ModeOff && networkPlans[p.identity.UID] == nil {
+			p.err = fmt.Errorf("network section is not translated")
+		}
+		if p.err == nil && p.spec.File != nil && p.spec.Mode != api.ModeOff && filePlans[p.identity.UID] == nil {
+			p.err = fmt.Errorf("file section is not translated")
+		}
+		out[i] = p
+	}
+	return out
 }
 
 // publishClassifySnap builds and swaps in the classification snapshot from
@@ -36,31 +70,28 @@ type classifySnap struct {
 // derived, or nil when it returned early; then the snapshot is built here,
 // unless the published one is already at this configSeq.
 func (c *Controller) publishClassifySnap(built *configBuild) {
-	if built == nil {
-		if prev := c.classify.Load(); prev != nil && prev.configSeq == c.configSeq {
-			return
-		}
+	prev := c.classify.Load()
+	if built == nil && prev != nil && prev.configSeq == c.configSeq {
+		return
 	}
+	// reconciled: reconcile built the configuration past its early returns.
+	reconciled := built != nil
 	snap := &classifySnap{configSeq: c.configSeq, configError: c.configError, clusterCIDRs: c.clusterCIDRs}
+	if prev != nil {
+		snap.pod = prev.pod
+	}
 	if c.configError == nil {
 		if built == nil {
 			b := buildConfig(c.objects, c.clusterCIDRs, c.options.File)
 			built = &b
 		}
-		snap.policies = make([]desiredPolicy, len(built.policies))
-		for i, p := range built.policies {
-			// A network or file section that did not translate fails the
-			// container binding too (see reconcile).
-			if p.err == nil && p.spec.Network != nil && p.spec.Mode != api.ModeOff && built.networkPlans[p.identity.UID] == nil {
-				p.err = fmt.Errorf("network section is not translated")
-			}
-			if p.err == nil && p.spec.File != nil && p.spec.Mode != api.ModeOff && built.filePlans[p.identity.UID] == nil {
-				p.err = fmt.Errorf("file section is not translated")
-			}
-			snap.policies[i] = p
-		}
+		snap.policies = translated(built.policies, built.networkPlans, built.filePlans)
 		snap.classes, snap.classErrors = built.classes, built.classErrors
 		snap.networkPlans, snap.filePlans = built.networkPlans, built.filePlans
+		if reconciled {
+			snap.pod = podInputs{classes: built.classes, classErrors: built.classErrors, networkPlans: built.networkPlans, filePlans: built.filePlans}
+		}
+		snap.pod.policies = translated(built.policies, snap.pod.networkPlans, snap.pod.filePlans)
 	}
 	c.classify.Store(snap)
 }
@@ -487,6 +518,17 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 			continue
 		}
 		plan := Plan{Policies: sets[0]}
+		// The snapshot's network and file documents stay private: the
+		// returned plan holds copies (CodeRabbit 4803846279).
+		for i := range plan.Policies {
+			var err error
+			if plan.Policies[i].Network, err = cloneJSON(plan.Policies[i].Network); err == nil {
+				plan.Policies[i].File, err = cloneJSON(plan.Policies[i].File)
+			}
+			if err != nil {
+				return unknown("section %s: copying policy %s: %v", sec.name, plan.Policies[i].Identity.Name, err)
+			}
+		}
 		plan.Revision = digest(plan.Policies)
 		strict := slices.ContainsFunc(plan.Policies, func(p CompiledPolicy) bool {
 			return p.Mode == api.ModeEnforce || enforceOverride(selecting[p.Identity.UID], sec.name)
@@ -502,6 +544,24 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 		out.Sections[sec.name] = SectionPlan{Plan: plan, Digest: SectionDigest(plan, sec.name), Strict: strict}
 	}
 	return out
+}
+
+// cloneJSON returns a deep copy of *v through its JSON form, or nil for nil.
+// It suits the section documents (NetworkPlan, FilePlan), whose fields are
+// all exported and JSON-tagged, so the copy is complete.
+func cloneJSON[T any](v *T) (*T, error) {
+	if v == nil {
+		return nil, nil
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	out := new(T)
+	if err := json.Unmarshal(data, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // gateStrict reports whether p makes a pod it selects Strict for the start
