@@ -256,6 +256,10 @@ type Bindings struct {
 	// change to Strict.
 	// The slot's health fails until a bind walk finds no ring, or an unbind.
 	ringChecked, ringUnconfirmed map[uint64]bool
+	// uncheckPending: active bindings whose local check was cleared but
+	// whose kernel entry may still carry bindingRingChecked (the write of
+	// the unchecked value failed). Every heal writes it again (healArm).
+	uncheckPending map[uint64]bool
 	// Long-lived instance (WritePolicy nil): see slots.go.
 	slotState Map
 	publish   map[string]Map
@@ -300,7 +304,7 @@ func New(config Config) (*Bindings, error) {
 		return nil, fmt.Errorf("enforcement controller with a fault map requires the slot class")
 	}
 	b := &Bindings{config: config, desired: map[execpolicy.Container]Binding{}, active: map[uint64]Binding{}, unarmed: map[uint64]bool{}, armExisting: ArmExisting,
-		slots: map[uint32]*slotRecord{}, now: time.Now, classRetry: map[uint32]bool{}, adopted: map[uint64]bindingValue{}, listBindings: listPinnedBindings, ioUringAudit: map[uint64]bool{}, ringChecked: map[uint64]bool{}, ringUnconfirmed: map[uint64]bool{}}
+		slots: map[uint32]*slotRecord{}, now: time.Now, classRetry: map[uint32]bool{}, adopted: map[uint64]bindingValue{}, listBindings: listPinnedBindings, ioUringAudit: map[uint64]bool{}, ringChecked: map[uint64]bool{}, ringUnconfirmed: map[uint64]bool{}, uncheckPending: map[uint64]bool{}}
 	for _, c := range config.InitialBindings {
 		if err := b.validate(c); err != nil {
 			return nil, err
@@ -581,7 +585,8 @@ func (b *Bindings) bind(c Binding) error {
 	if err := b.members.Put(id.CgroupID, b.kernelValue(c, checked)); err != nil {
 		return fmt.Errorf("writing container binding: %w", err)
 	}
-	delete(b.adopted, id.CgroupID) // this run owns the entry now
+	delete(b.uncheckPending, id.CgroupID) // the entry is written as the state holds it
+	delete(b.adopted, id.CgroupID)        // this run owns the entry now
 	walked := false
 	// A slot move arms again too: a task that the old slot left unarmed (an
 	// audit slot allows a fork whose child mark failed) must not escape the
@@ -816,6 +821,7 @@ func (b *Bindings) unbind(c ContainerIdentity) error {
 // forgetCreds drops the io_uring state of a cgroup that is no longer bound and
 // deletes its credential counter (when the section keeps a record).
 func (b *Bindings) forgetCreds(cgroup uint64) error {
+	delete(b.uncheckPending, cgroup)
 	delete(b.ioUringAudit, cgroup)
 	delete(b.ringChecked, cgroup)
 	delete(b.ringUnconfirmed, cgroup)
@@ -1124,6 +1130,7 @@ func (b *Bindings) keepUnrecorded(c Binding) error {
 	if err := b.members.Put(id, b.kernelValue(c, false)); err != nil {
 		return fmt.Errorf("keeping an unrecorded Strict pending binding: %w", err)
 	}
+	delete(b.uncheckPending, id)
 	delete(b.adopted, id)
 	if b.creds != nil {
 		// A fresh bind's failure path forgot its counter: it counts again.

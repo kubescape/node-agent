@@ -230,6 +230,7 @@ func (b *Bindings) rewriteClass(slot uint32, strict bool) error {
 				errs = append(errs, fmt.Errorf("rewriting binding class: %w", err))
 				continue
 			}
+			delete(b.uncheckPending, id) // the entry is written as the state holds it
 			// Made Strict without a walk: unconfirmed until a bind walks
 			// it (an Audit binding may hold rings it opened after its own
 			// walk, under credentials the record lacks).
@@ -466,15 +467,26 @@ func (b *Bindings) HealNode() error {
 // slot health reports it; the heal goes on). Called with mu held.
 func (b *Bindings) healArm(c Binding) error {
 	id := c.Container.CgroupID
+	// An entry that still carries a stale bindingRingChecked (an earlier
+	// write of the unchecked value failed) is written again first; the heal
+	// fails until that write succeeds, whatever the walk finds.
+	var perr error
+	if b.uncheckPending[id] {
+		perr = b.putUnchecked(id, c)
+	}
 	check := b.ringUnconfirmed[id] && b.classOf(c) && b.checkable(c)
 	err := b.arm(c, check)
 	switch {
 	case check && err == nil:
 		delete(b.ringUnconfirmed, id)
 		b.setRingChecked(id, true)
-		_ = b.members.Put(id, b.kernelValue(c, true)) // not retried: an adopter checks again
+		// Not retried: an adopter checks again.
+		if b.members.Put(id, b.kernelValue(c, true)) == nil {
+			delete(b.uncheckPending, id)
+			perr = nil
+		}
 	case errors.Is(err, ErrIoUringHeld):
-		return nil
+		err = nil
 	case errors.Is(err, ErrCredUnrecorded):
 		// Tasks whose credentials the record lacks: unconfirmed, and the
 		// entry loses bindingRingChecked, until a heal walk records them
@@ -482,12 +494,29 @@ func (b *Bindings) healArm(c Binding) error {
 		b.ringUnconfirmed[id] = true
 		if b.ringChecked[id] {
 			b.setRingChecked(id, false)
-			if perr := b.members.Put(id, b.kernelValue(c, false)); perr != nil {
-				return errors.Join(err, perr)
-			}
+			b.uncheckPending[id] = true
+			perr = b.putUnchecked(id, c)
 		}
 	}
-	return err
+	if perr != nil && (err == nil || errors.Is(err, ErrContainerGone)) {
+		// Never hidden behind a success or a gone container: the entry
+		// may still claim a check.
+		return perr
+	}
+	return errors.Join(err, perr)
+}
+
+// putUnchecked writes the entry of an active binding without
+// bindingRingChecked. On a failure it stays pending (uncheckPending): every
+// heal of the binding writes it again and fails until it succeeds, so a
+// replacement instance never adopts a check that no longer holds. Called
+// with mu held.
+func (b *Bindings) putUnchecked(id uint64, c Binding) error {
+	if err := b.members.Put(id, b.kernelValue(c, false)); err != nil {
+		return fmt.Errorf("clearing the io_uring check of a binding: %w", err)
+	}
+	delete(b.uncheckPending, id)
+	return nil
 }
 
 // armable reports whether a heal can arm the tasks a binding covers: a
