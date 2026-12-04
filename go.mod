@@ -512,8 +512,8 @@ require (
 	zombiezen.com/go/sqlite v1.4.0 // indirect
 )
 
-// Pinned to the merge commit of kubescape/inspektor-gadget#64 (c5f01340b); main there includes #63 and #61.
-replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261203093504-c5f01340ba4c
+// Pinned to the merge commit of kubescape/inspektor-gadget#41 (c23a76d66): the fanotify gatekeeper and containerhook.Health.
+replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261204111431-c23a76d6604c
 
 // Carried over from the inspektor-gadget fork go.mod; keep in sync with it.
 replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3

@@ -11,7 +11,9 @@ RUN --mount=target=. \
     set -e; \
     GOOS=$TARGETOS GOARCH=$TARGETARCH GOEXPERIMENT=greenteagc go build -tags fence_retirement_helper -o /out/node-agent ./cmd; \
     GOOS=$TARGETOS GOARCH=$TARGETARCH GOEXPERIMENT=greenteagc go build -tags fence_retirement_helper,fence_retirement_provisioner \
-      -o /out/fence-provision github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence/cmd/fence-provision
+      -o /out/fence-provision github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence/cmd/fence-provision; \
+    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/ig-container-hook-gatekeeper \
+      github.com/inspektor-gadget/inspektor-gadget/cmd/container-hook-gatekeeper
 
 FROM gcr.io/distroless/static-debian13:debug
 
@@ -19,6 +21,9 @@ COPY --from=builder /go/bin/dlv /usr/bin/dlv
 COPY --from=builder /out/node-agent /usr/bin/node-agent
 # Same as build/Dockerfile: the active fence runs it as a child process.
 COPY --from=builder /out/fence-provision /usr/bin/fence-provision
+# The container hook's fanotify gatekeeper, from the same IG module version;
+# the hook looks for it here first (else it re-executes node-agent).
+COPY --from=builder /out/ig-container-hook-gatekeeper /usr/bin/ig-container-hook-gatekeeper
 COPY tracers.tar /root/tracers.tar
 COPY configuration/ig-config.yaml /root/.ig/config.yaml
 

@@ -21,6 +21,7 @@ import (
 
 	igconfig "github.com/inspektor-gadget/inspektor-gadget/pkg/config"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	containerhook "github.com/inspektor-gadget/inspektor-gadget/pkg/container-hook"
 	iglogger "github.com/inspektor-gadget/inspektor-gadget/pkg/logger"
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	beUtils "github.com/kubescape/backend/pkg/utils"
@@ -226,6 +227,10 @@ func main() {
 
 	// Start the health manager
 	healthManager := healthmanager.NewHealthManager()
+	// Restart when the container hook's fanotify gatekeeper was lost or a
+	// watcher is stuck: the node keeps working, but containers are no longer
+	// detected until node-agent restarts.
+	healthManager.AddLivenessCheck("container-hook", containerhook.Health)
 	healthManager.Start(ctx)
 
 	// Create clients
