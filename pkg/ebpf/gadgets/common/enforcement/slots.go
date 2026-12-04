@@ -674,6 +674,19 @@ func (b *Bindings) adopt() error {
 		}
 		adopted[cgroup] = v
 	}
+	if b.walksCreds() {
+		// A Strict entry that has not passed the io_uring check (no
+		// bindingRingChecked: an interrupted Audit to Strict rewrite, a
+		// failed check write), or a Strict pending one (its check is never
+		// trusted, see bind), is unconfirmed until a walk checks it: the
+		// take-over (bind), or recordAdopted after a purge. Not a start
+		// failure.
+		for cgroup, v := range adopted {
+			if v.Flags&bindingStrict != 0 && (v.Flags&bindingRingChecked == 0 || v.Slot == PendingSlot) {
+				b.ringUnconfirmed[cgroup] = true
+			}
+		}
+	}
 	b.adopted = adopted
 	return errors.Join(errs...)
 }
