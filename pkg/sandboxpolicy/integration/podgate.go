@@ -61,9 +61,6 @@ var (
 // holdRetry is the pause between two bind attempts of a held create.
 const holdRetry = 20 * time.Millisecond
 
-// maxSentCgroups bounds the cgroups sent kept per pod (podGate.sent).
-const maxSentCgroups = 4
-
 // maxTombstones bounds the sandbox tombstones kept without a cgroup-gone
 // proof; the oldest go first. A sandbox ID is never reused, so a dropped
 // tombstone only matters for a worker still in flight for that sandbox,
@@ -79,6 +76,11 @@ type gateSandbox struct {
 	SandboxID  string
 	CgroupID   uint64
 	CgroupPath string
+	// Static: the NRI payload's kubernetes.io/config.source names a source
+	// other than the API (a static pod). Only a static pod's entry may be
+	// correlated with a mirror pod (Copilot #1165 4797717616): an ordinary
+	// pod's name may be reused by a pod that claims its UID as a mirror.
+	Static bool
 }
 
 // gatePod is an NRI-joined pod in the gate's set.
@@ -100,7 +102,7 @@ type gatePod struct {
 	unmarked  bool
 	unmarkSeq sandboxpolicy.Seq
 	// marked are the cgroups the gate's marks of this entry were written
-	// to (distinct, the newest last, at most maxSentCgroups): a mark on 77
+	// to (distinct, the newest last, never truncated): a mark on 77
 	// may hold the pod after a newer join on 88 whose mark the backend
 	// refused, and after 77's sandbox is removed (Copilot #1165
 	// 4796605626). ownersLocked names them; an accepted unmark clears them.
@@ -196,7 +198,7 @@ type podGate struct {
 	// one. Taken before podMu, never under it.
 	writeMu sync.RWMutex
 	// sent are the pods a refresh sent with a plan (merge), by pod UID, with
-	// the cgroups sent (distinct, the newest last, at most maxSentCgroups):
+	// the cgroups sent (distinct, the newest last, never truncated):
 	// a refresh may move a pod's binding to another cgroup, in some
 	// sections only, so each may hold it (ownersLocked). With the gate's
 	// own marks, these are the pods whose binding an authoritative
@@ -668,12 +670,14 @@ func (g *podGate) retireOwnersLocked(uid types.UID, covered []uint64, gen uint64
 	g.trimOwnersLocked(uid)
 }
 
-// appendOwner moves (or adds) id to the end of owners, keeping at most
-// maxSentCgroups (the oldest go first).
+// appendOwner moves (or adds) id to the end of owners. It never drops an
+// owner (Copilot #1165 4797717492, 4799698476): any of them may still hold
+// the binding. An owner goes only with an accepted unmark that covered it
+// (retireOwnersLocked), a release, or its gone proof (prune), so the list
+// is bounded by the pod's cgroups that may still exist.
 func appendOwner(owners []uint64, id uint64) []uint64 {
 	owners = slices.DeleteFunc(owners, func(o uint64) bool { return o == id })
-	owners = append(owners, id)
-	return owners[max(0, len(owners)-maxSentCgroups):]
+	return append(owners, id)
 }
 
 // enqueueUnmarkLocked queues the pod's UnmarkPod at seq on its worker (the
@@ -787,10 +791,23 @@ func (g *podGate) retainedBindings() map[uint64]sandboxpolicy.Binding {
 		}
 	}
 	for uid, p := range g.pods {
+		sb := p.sandbox
 		if p.released {
+			// Its release has not removed the binding yet (queued, running
+			// or failed): the backend may still hold every release owner
+			// (Copilot #1165 4797717678). Kept until a release succeeds or
+			// prune proves the cgroups gone.
+			if p.releasePending() {
+				for _, id := range p.releaseOwners {
+					path := p.markedPaths[id]
+					if id == sb.CgroupID {
+						path = sb.CgroupPath
+					}
+					out[id] = sandboxpolicy.Binding{CgroupID: id, CgroupPath: path, PodUID: uid, Namespace: sb.Namespace, PodName: sb.Name}
+				}
+			}
 			continue
 		}
-		sb := p.sandbox
 		// Every cgroup a mark of the entry was written to may hold it (a
 		// newer join's mark may have been refused: Copilot #1165
 		// 4797461211), and its own sandbox's when it has a plan.
@@ -802,6 +819,27 @@ func (g *podGate) retainedBindings() map[uint64]sandboxpolicy.Binding {
 		}
 	}
 	return out
+}
+
+// bindingFor is the identity of a cgroup a live or not yet released entry
+// may hold (its sandbox's, or a marked one), for verdicts the service's
+// index misses.
+func (g *podGate) bindingFor(id uint64) (sandboxpolicy.Binding, bool) {
+	if id == 0 {
+		return sandboxpolicy.Binding{}, false
+	}
+	g.podMu.Lock()
+	defer g.podMu.Unlock()
+	for uid, p := range g.pods {
+		sb := p.sandbox
+		switch {
+		case sb.CgroupID == id && (!p.released || p.releasePending()):
+			return sandboxpolicy.Binding{CgroupID: id, CgroupPath: sb.CgroupPath, PodUID: uid, Namespace: sb.Namespace, PodName: sb.Name}, true
+		case slices.Contains(p.marked, id) && (!p.released || p.releasePending()):
+			return sandboxpolicy.Binding{CgroupID: id, CgroupPath: p.markedPaths[id], PodUID: uid, Namespace: sb.Namespace, PodName: sb.Name}, true
+		}
+	}
+	return sandboxpolicy.Binding{}, false
 }
 
 // deselectCandidates are the pods that may hold a binding the gate wrote:
@@ -825,7 +863,7 @@ func (g *podGate) deselectCandidates() map[types.UID]nriIdentity {
 				out[uid] = nriIdentity{}
 			}
 			if _, ok := out[uid]; ok {
-				out[uid] = nriIdentity{Namespace: p.sandbox.Namespace, Name: p.sandbox.Name}
+				out[uid] = nriIdentity{Namespace: p.sandbox.Namespace, Name: p.sandbox.Name, Static: p.sandbox.Static}
 			}
 		}
 	}
@@ -833,7 +871,11 @@ func (g *podGate) deselectCandidates() map[types.UID]nriIdentity {
 }
 
 // nriIdentity is a pod's namespace and name as the NRI payload gave them.
-type nriIdentity struct{ Namespace, Name string }
+type nriIdentity struct {
+	Namespace, Name string
+	// Static: the NRI payload marks the pod static (gateSandbox.Static).
+	Static bool
+}
 
 // unmarkDeselected queues, without waiting, the UnmarkPod of a pod that an
 // authoritative classification at seq found Unselected while it is still
@@ -1157,14 +1199,30 @@ func (g *podGate) prune() {
 func (e *gatePod) cgroups() []uint64 {
 	var out []uint64
 	// marked too: a cgroup only a mark holds keeps the entry, and its
-	// owner, until it is proven gone (Copilot #1165 4796605626).
+	// owner, until it is proven gone (Copilot #1165 4796605626). And a
+	// released entry's release owners: its index entries go with it.
 	ids := append([]uint64{e.sandbox.CgroupID}, slices.Collect(maps.Values(e.sandboxes))...)
+	ids = append(ids, e.releaseOwners...)
 	for _, id := range append(ids, e.marked...) {
 		if id != 0 && !slices.Contains(out, id) {
 			out = append(out, id)
 		}
 	}
 	return out
+}
+
+// releasePending reports whether the entry's release has not succeeded:
+// its job is queued, running, or failed. Runs under podMu.
+func (e *gatePod) releasePending() bool {
+	if e.release == nil {
+		return false
+	}
+	select {
+	case <-e.release.done:
+		return e.release.res.err != nil
+	default:
+		return true
+	}
 }
 
 // close stops the gate: no new job is queued, the workers' context is

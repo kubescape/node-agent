@@ -623,3 +623,72 @@ func TestCgroupGoneNotePathDuringVeto(t *testing.T) {
 		t.Fatal("the next check ignored the new path's veto")
 	}
 }
+
+// Copilot #1165 4799124503: an ID no path ever named is called gone only
+// when a search of the hierarchy finds no directory with it; a search that
+// cannot finish decides nothing, and a directory found vetoes (noted).
+func TestCgroupGonePathlessNeedsAbsence(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rel   string
+		found bool
+		err   error
+		gone  bool
+	}{
+		"absent":     {gone: true},
+		"found":      {rel: "/kubepods/adopted", found: true},
+		"search err": {err: unix.ENOMEM},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+			sys := handleSyscalls{
+				openRoot:     func(string) (int, error) { return 3, nil },
+				fstatfsType:  func(int) (int64, error) { return unix.CGROUP2_SUPER_MAGIC, nil },
+				openByHandle: func(int, unix.FileHandle, int) (int, error) { return -1, unix.ESTALE },
+				close:        func(int) error { return nil },
+				pathID:       func(string, string) (uint64, error) { return 0, unix.ENOENT },
+				findID: func(root string, id uint64) (string, bool, error) {
+					if root != "/cg" || id != 7 {
+						t.Fatalf("findID(%q, %d)", root, id)
+					}
+					return tc.rel, tc.found, tc.err
+				},
+				now: func() time.Time { return clock },
+			}
+			c, err := newCgroupGoneChecker("/cg", sys)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.gone(7)
+			clock = clock.Add(2 * goneConfirmAfter)
+			if got := c.gone(7); got != tc.gone {
+				t.Fatalf("gone = %v, want %v", got, tc.gone)
+			}
+			c.mu.Lock()
+			noted, ok := c.paths[7]
+			c.mu.Unlock()
+			if tc.found && (!ok || noted.path != tc.rel) {
+				t.Fatalf("the found directory was not noted: %+v %v", noted, ok)
+			}
+		})
+	}
+}
+
+// findCgroupID finds a directory by its inode under root.
+func TestFindCgroupID(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "kubepods", "pod-a")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	rel, found, err := findCgroupID(root, st.Ino)
+	if err != nil || !found || rel != "/kubepods/pod-a" {
+		t.Fatalf("findCgroupID: %q %v %v", rel, found, err)
+	}
+	if _, found, err := findCgroupID(root, st.Ino+1000000); err != nil || found {
+		t.Fatalf("an absent ID: %v %v", found, err)
+	}
+}

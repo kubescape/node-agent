@@ -4,8 +4,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -36,6 +39,10 @@ type handleSyscalls struct {
 	// pathID is cgroupID: the cgroup ID (inode) of the cgroup v2 directory
 	// rel under root, for the live veto.
 	pathID func(root, rel string) (uint64, error)
+	// findID is findCgroupID: the path (relative to root) of the cgroup v2
+	// directory whose ID is id, searched over the whole hierarchy; for an
+	// ID with no noted path, before it is called gone. nil: no search.
+	findID func(root string, id uint64) (rel string, found bool, err error)
 	// now is the clock of the two-check rule.
 	now func() time.Time
 }
@@ -68,6 +75,7 @@ var linuxHandleSyscalls = handleSyscalls{
 	},
 	close:  unix.Close,
 	pathID: cgroupID,
+	findID: findCgroupID,
 	now:    time.Now,
 }
 
@@ -225,6 +233,49 @@ func (c *cgroupGoneChecker) forgetPaths(old map[uint64]notedPath, now time.Time)
 	}
 }
 
+// findCgroupID searches the cgroup v2 hierarchy under root for the
+// directory whose inode (the cgroup ID) is id, and returns its path
+// relative to root ("/" prefixed). A directory removed during the walk is
+// skipped; any other error stops it (undecided).
+func findCgroupID(root string, id uint64) (string, bool, error) {
+	var rel string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return fs.SkipDir
+			}
+			return err
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fmt.Errorf("%s: no inode", path)
+		}
+		if st.Ino == id {
+			r, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			rel = "/" + r
+			return fs.SkipAll
+		}
+		return nil
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return rel, rel != "", nil
+}
+
 // selfTest proves the check can answer on this node before the gate uses it
 // (S3 review v1 #3): CAP_DAC_READ_SEARCH is effective, the kernel's handle of
 // the cgroup v2 root is a kernfs handle of 8 bytes, and the handle built from
@@ -358,6 +409,27 @@ func (c *cgroupGoneChecker) gone(id uint64) bool {
 		// check runs the veto on it.
 		if cur, ok := c.paths[id]; ok != hadPath || cur != checked {
 			return false
+		}
+		if !hadPath && c.sys.findID != nil {
+			// No path ever named this ID (an adopted mark no join or bind
+			// noted): the ESTALE answers are the only evidence, and
+			// allocation pressure can repeat them for a live cgroup
+			// (Copilot #1165 4799124503). Independent evidence: no
+			// directory of the hierarchy has this ID. A search that cannot
+			// finish decides nothing; a directory found is noted (its veto).
+			c.mu.Unlock()
+			rel, found, err := c.sys.findID(c.root, id)
+			c.mu.Lock()
+			if err != nil || found {
+				if found {
+					c.paths[id] = notedPath{path: rel, noted: c.sys.now()}
+					delete(c.stale, id)
+				}
+				return false
+			}
+			if _, ok := c.paths[id]; ok {
+				return false // noted meanwhile: its veto decides next time
+			}
 		}
 		delete(c.paths, id)
 		return true

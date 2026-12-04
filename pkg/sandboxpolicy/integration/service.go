@@ -164,6 +164,7 @@ type Service struct {
 		epoch uint64
 		pods  []*corev1.Pod
 		ok    bool
+		at    time.Time
 	}
 	// gateEnabling: enableStartGate ran (or runs) and did not fail.
 	gateEnabling atomic.Bool
@@ -1418,7 +1419,7 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 	}
 	var static map[types.UID]types.UID // API UID -> kubelet UID
 	for uid, id := range candidates {
-		if !listed[uid] && id.Name != "" {
+		if !listed[uid] && id.Name != "" && id.Static {
 			static = s.staticPodMirrors(ctx, candidates, epoch)
 			break
 		}
@@ -1474,17 +1475,19 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 const configSourceAnnotation = "kubernetes.io/config.source"
 
 // staticPodMirrors maps the mirror pod (API UID) of each NRI candidate that
-// is a static pod to the candidate's kubelet UID. A mirror pod counts only
+// the NRI payload marks static (gateSandbox.Static) to the candidate's
+// kubelet UID. A mirror pod counts only
 // when its kubernetes.io/config.mirror names the candidate, it is on this
 // node, its namespace and name are the candidate's NRI ones, and no other
 // API pod names that kubelet UID: a claim by any other pod, or more than one
 // claim, maps nothing (no unmark: fail-closed). The mirror annotations are
-// read once per input epoch (mirrorCache): without the informer that is an
+// read at most once per input epoch and mirrorCacheTTL (mirrorCache):
+// without the informer that is an
 // API List. A failed read maps nothing.
 func (s *Service) staticPodMirrors(ctx context.Context, candidates map[types.UID]nriIdentity, epoch uint64) map[types.UID]types.UID {
 	// As the NRI path: the pod is looked up by the runtime's own namespace
 	// and name, and only then is its annotation checked.
-	byName := map[nriIdentity]*corev1.Pod{}
+	byName := map[nriIdentity]*corev1.Pod{} // by namespace and name (Static unset)
 	claims := map[types.UID]int{}
 	for _, pod := range s.mirrorPods(ctx, epoch) {
 		byName[nriIdentity{Namespace: pod.Namespace, Name: pod.Name}] = pod
@@ -1492,10 +1495,11 @@ func (s *Service) staticPodMirrors(ctx context.Context, candidates map[types.UID
 	}
 	out := map[types.UID]types.UID{}
 	for uid, id := range candidates {
-		if id.Name == "" {
+		// Only a pod the NRI payload says is static has a mirror pod.
+		if id.Name == "" || !id.Static {
 			continue
 		}
-		pod := byName[id]
+		pod := byName[nriIdentity{Namespace: id.Namespace, Name: id.Name}]
 		if pod == nil || types.UID(pod.Annotations[corev1.MirrorPodAnnotationKey]) != uid || claims[uid] != 1 {
 			continue
 		}
@@ -1504,11 +1508,20 @@ func (s *Service) staticPodMirrors(ctx context.Context, candidates map[types.UID
 	return out
 }
 
+// mirrorCacheTTL bounds how long mirrorPods reuses a read at one input
+// epoch: an update that only adds or removes a mirror annotation does not
+// bump the epoch (Copilot #1165 4797976726), so a stale duplicate claim
+// would otherwise block a deselection until an unrelated bump.
+const mirrorCacheTTL = time.Minute
+
+// mirrorNow is mirrorPods' clock (replaced in tests).
+var mirrorNow = time.Now
+
 // mirrorPods are the pods of this node that carry a mirror annotation, read
-// at most once per input epoch (a mirror annotation never changes; a new
-// pod bumps the epoch).
+// at most once per input epoch and mirrorCacheTTL.
 func (s *Service) mirrorPods(ctx context.Context, epoch uint64) []*corev1.Pod {
-	if s.mirrorCache.ok && s.mirrorCache.epoch == epoch {
+	now := mirrorNow()
+	if s.mirrorCache.ok && s.mirrorCache.epoch == epoch && now.Sub(s.mirrorCache.at) < mirrorCacheTTL {
 		return s.mirrorCache.pods
 	}
 	var pods []*corev1.Pod
@@ -1536,7 +1549,7 @@ func (s *Service) mirrorPods(ctx context.Context, epoch uint64) []*corev1.Pod {
 			out = append(out, pod)
 		}
 	}
-	s.mirrorCache.epoch, s.mirrorCache.pods, s.mirrorCache.ok = epoch, out, true
+	s.mirrorCache.epoch, s.mirrorCache.pods, s.mirrorCache.ok, s.mirrorCache.at = epoch, out, true, now
 	return out
 }
 
@@ -1764,12 +1777,21 @@ func (s *Service) resolveBinding(v sandboxpolicy.Verdict) (sandboxpolicy.Binding
 // resolveCgroup finds the container or pod binding of a section verdict.
 func (s *Service) resolveCgroup(id uint64) (sandboxpolicy.Binding, bool) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if b, ok := s.cgroups[id]; ok {
+	b, ok := s.cgroups[id]
+	if !ok {
+		b, ok = s.podCgroups[id]
+	}
+	s.mu.RUnlock()
+	if ok {
 		return b, true
 	}
-	b, ok := s.podCgroups[id]
-	return b, ok
+	// A gate worker may bind a joined pod before a refresh indexes it
+	// (Copilot #1165 4799124622): the gate's own identities resolve it.
+	// s.mu is released first: the gate's lock is never taken under it.
+	if gate := s.gate.Load(); gate != nil {
+		return gate.bindingFor(id)
+	}
+	return sandboxpolicy.Binding{}, false
 }
 
 // sectionOwner is a node-wide section backend (igbackend's node owner).

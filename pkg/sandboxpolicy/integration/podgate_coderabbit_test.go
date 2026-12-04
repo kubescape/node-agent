@@ -16,15 +16,17 @@ import (
 func TestUnmarkKeepsOwnersOfLaterMarks(t *testing.T) {
 	b := newFakeGateBackend()
 	g := newPodGate(t.Context(), b, nil)
-	mark := func(id string, cgroup uint64, seq int) {
-		t.Helper()
+	// mark returns its error: it also runs in a goroutine, where t.Fatal
+	// must not be called (CodeRabbit #1165 4805380136).
+	mark := func(id string, cgroup uint64, seq int) error {
 		sb := testSandbox(id)
 		sb.CgroupID = cgroup
-		if _, err := g.JoinAndMark(t.Context(), sb, selected(sandboxpolicy.Seq{Config: uint64(seq), Input: uint64(seq)}, gatePolicy("p1", api.ModeEnforce)), soon()); err != nil {
-			t.Fatal(err)
-		}
+		_, err := g.JoinAndMark(t.Context(), sb, selected(sandboxpolicy.Seq{Config: uint64(seq), Input: uint64(seq)}, gatePolicy("p1", api.ModeEnforce)), soon())
+		return err
 	}
-	mark("sb1", 77, 1)
+	if err := mark("sb1", 77, 1); err != nil {
+		t.Fatal(err)
+	}
 	// Hold the pod's worker, so the unmark (owners [77]) and then a newer
 	// mark on 88 queue behind it.
 	hold, holding := make(chan struct{}), make(chan struct{})
@@ -37,14 +39,16 @@ func TestUnmarkKeepsOwnersOfLaterMarks(t *testing.T) {
 		unmarked <- g.Unmark(t.Context(), testSandbox("sb1"), sandboxpolicy.Seq{Config: 3, Input: 3}, soon())
 	}()
 	waitQueued(t, g, "pod-uid", 1)
-	marked := make(chan struct{})
-	go func() { mark("sb2", 88, 4); close(marked) }()
+	marked := make(chan error, 1)
+	go func() { marked <- mark("sb2", 88, 4) }()
 	waitQueued(t, g, "pod-uid", 2)
 	close(hold)
 	if err := <-unmarked; err != nil {
 		t.Fatal(err)
 	}
-	<-marked
+	if err := <-marked; err != nil {
+		t.Fatal(err)
+	}
 	if r := b.rec("pod-uid"); r == nil || r.cgroup != 88 {
 		t.Fatalf("setup: the newer mark must hold 88: %+v", r)
 	}

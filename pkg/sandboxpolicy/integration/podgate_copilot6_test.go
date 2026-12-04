@@ -41,6 +41,13 @@ func mirrorPod(namespace, name string, uid types.UID) *corev1.Pod {
 // was removed.
 func staticDeselect(t *testing.T, claimants ...*corev1.Pod) bool {
 	t.Helper()
+	return deselectJoined(t, true, claimants...)
+}
+
+// deselectJoined is staticDeselect for a pod the NRI payload marks static
+// or not (gateSandbox.Static).
+func deselectJoined(t *testing.T, static bool, claimants ...*corev1.Pod) bool {
+	t.Helper()
 	b := newFakeGateBackend()
 	s, client := gateTestServiceClient(t, b)
 	tracker := s.options.Kubernetes.(*kubefake.Clientset).Tracker()
@@ -57,7 +64,7 @@ func staticDeselect(t *testing.T, claimants ...*corev1.Pod) bool {
 		t.Fatal(err)
 	}
 	g := s.gate.Load()
-	sb := gateSandbox{UID: "static-uid", Namespace: "ns", Name: "static-node", SandboxID: "sbs", CgroupID: 95, CgroupPath: "/kubepods/podstatic_uid"}
+	sb := gateSandbox{UID: "static-uid", Namespace: "ns", Name: "static-node", SandboxID: "sbs", CgroupID: 95, CgroupPath: "/kubepods/podstatic_uid", Static: static}
 	if _, err := g.JoinAndMark(t.Context(), sb, selected(sandboxpolicy.Seq{Config: 1, Input: 1}, gatePolicy("p1", api.ModeEnforce)), soon()); err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +241,7 @@ func TestForeignMirrorClaimKeepsTheStaticMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := s.gate.Load()
-	sb := gateSandbox{UID: "static-uid", Namespace: "ns", Name: "static-node", SandboxID: "sbs", CgroupID: 95, CgroupPath: "/kubepods/podstatic_uid"}
+	sb := gateSandbox{UID: "static-uid", Namespace: "ns", Name: "static-node", SandboxID: "sbs", CgroupID: 95, CgroupPath: "/kubepods/podstatic_uid", Static: true}
 	if _, err := g.JoinAndMark(t.Context(), sb, selected(sandboxpolicy.Seq{Config: 1, Input: 1}, gatePolicy("p1", api.ModeEnforce)), soon()); err != nil {
 		t.Fatal(err)
 	}
