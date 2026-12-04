@@ -358,10 +358,21 @@ func (n *nriGate) Sandbox(pod *api.PodSandbox) (startgate.Sandbox, error) {
 
 func (n *nriGate) JoinAndMark(ctx context.Context, sb startgate.Sandbox, c sandboxpolicy.PodClassification, deadline time.Time) ([]sandboxpolicy.PodSectionResult, error) {
 	res, err := n.mark(ctx, toGate(sb), c, deadline)
-	if sb.CgroupID != 0 {
+	// A removed sandbox's mark stores no payload: its release may have
+	// moved the payload to a surviving sandbox (rev-a round 6 LOW 2). That
+	// is ErrSandboxRemoved (the gate wrote nothing), or a sandbox
+	// tombstoned meanwhile, decided under the lock with the store: a mark
+	// that timed out while RemovePodSandbox ran returns a timeout, not
+	// ErrSandboxRemoved (rev-a round 6b residual LOW).
+	if sb.CgroupID != 0 && !errors.Is(err, errSandboxRemoved) {
 		n.mu.Lock()
-		n.payloads[sb.UID] = nriPayload{pod: sandboxpolicy.NRIPod{UID: sb.UID, Namespace: sb.Namespace, Name: sb.Name, Annotations: sb.Annotations}, sb: sb, seq: c.Seq}
-		n.bumpLocked(n.metaLocked(sb.UID))
+		n.gate.podMu.Lock()
+		removed := n.gate.tombstonedLocked(sb.ID)
+		n.gate.podMu.Unlock()
+		if !removed {
+			n.payloads[sb.UID] = nriPayload{pod: sandboxpolicy.NRIPod{UID: sb.UID, Namespace: sb.Namespace, Name: sb.Name, Annotations: sb.Annotations}, sb: sb, seq: c.Seq}
+			n.bumpLocked(n.metaLocked(sb.UID))
+		}
 		n.mu.Unlock()
 	}
 	return res, err
@@ -471,12 +482,59 @@ func (n *nriGate) ReleaseSandbox(ctx context.Context, sb startgate.Sandbox, dead
 	n.gate.podMu.Lock()
 	p := n.gate.pods[sb.UID]
 	released := p == nil || p.released
+	if !released {
+		n.followSurvivorLocked(sb, p)
+	}
 	n.gate.podMu.Unlock()
 	if released {
 		n.dropPodLocked(sb.UID)
 	}
 	n.mu.Unlock()
 	return err
+}
+
+// followSurvivorLocked moves the pod's payload off removed, a sandbox
+// that was not the pod's last, to a surviving joined sandbox (Copilot #1176
+// 4797638483): with the removed one, every refresh write would fail with
+// ErrSandboxRemoved, and an NRI-only pod would keep its old mark. The
+// survivor must have a known cgroup and a known path for it (rev-a round 6
+// LOW 1: an empty path would be copied into the entry by the next mark and
+// the backend would refuse it): a survivor on the entry's own cgroup (its
+// path) first, then one whose cgroup a mark noted (markedPaths); the lowest
+// sandbox ID of each kind, so the choice is stable. With none, the payload
+// stays where it was (fail-closed: its writes fail until the pod's next
+// sandbox event replaces it). The payload's memo and backoff are kept, and
+// no generation moves: this is the same pod and the same mark. Runs under
+// mu and gate.podMu.
+func (n *nriGate) followSurvivorLocked(removed startgate.Sandbox, e *gatePod) {
+	q, ok := n.payloads[removed.UID]
+	if !ok || q.sb.ID != removed.ID {
+		return
+	}
+	pathOf := func(cgroup uint64, own bool) string {
+		if own {
+			if e.sandbox.CgroupID == cgroup {
+				return e.sandbox.CgroupPath
+			}
+			return ""
+		}
+		return e.markedPaths[cgroup]
+	}
+	for _, own := range []bool{true, false} {
+		for _, id := range slices.Sorted(maps.Keys(e.sandboxes)) {
+			cgroup := e.sandboxes[id]
+			if id == removed.ID || cgroup == 0 || n.gate.tombstonedLocked(id) {
+				continue
+			}
+			path := pathOf(cgroup, own)
+			if path == "" {
+				continue
+			}
+			q.sb.ID, q.sb.CgroupID, q.sb.CgroupPath = id, cgroup, path
+			n.payloads[removed.UID] = q
+			return
+		}
+	}
 }
 
 func (n *nriGate) SetNRISynced(epoch uint64, proven map[uint64]bool) {
