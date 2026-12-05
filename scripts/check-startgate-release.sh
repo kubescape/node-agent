@@ -120,7 +120,7 @@ for i in "${!without[@]}"; do checkbin "${without[$i]}" 0 "${withoutTags[$i]}"; 
 	case " $files " in *" buildable.go "*) ;; *) bad "buildable.go is not compiled" ;; esac
 	case " $files " in *" buildable_vmtest.go "*) bad "buildable_vmtest.go is compiled" ;; esac
 	grep -qx 'const startGateBuildable = false' pkg/sandboxpolicy/startgate/buildable.go || bad "buildable.go does not declare the constant false"
-	out=$(go test -count=1 -tags "$want" -v -run '^TestS5DefaultBuildNeverDials$' ./pkg/sandboxpolicy/startgate/ 2>&1)
+	out=$(go test -count=1 -tags "$want" -v -run '^TestS5DefaultBuildNeverDials$' ./pkg/sandboxpolicy/startgate/ 2>&1) || bad "go test failed under tags [$want]"
 	echo "$out" | grep -E -- '^(--- |ok|FAIL)' || true
 	echo "$out" | grep -q -- '^--- PASS: TestS5DefaultBuildNeverDials ' || bad "startgate.Buildable() is not proven false under tags [$want]"
 done < <(printf '%s\n' "${binTags[@]}" | sort -u)

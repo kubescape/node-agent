@@ -5,7 +5,6 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
@@ -40,7 +39,7 @@ func TestCopilot6PayloadFollowsASurvivingSandbox(t *testing.T) {
 	if _, err := n.JoinAndMark(t.Context(), sb1, c, soon()); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.ReleaseSandbox(t.Context(), sb1, soon()); err != nil || backend.count("ReleasePod") != 0 {
+	if _, err := n.ReleaseSandbox(t.Context(), sb1, soon()); err != nil || backend.count("ReleasePod") != 0 {
 		t.Fatalf("removing one of two sandboxes: %v, calls %v", err, backend.calls)
 	}
 	p, ok := c5Payload(n)
@@ -132,7 +131,7 @@ func c6Pod(t *testing.T, others []startgate.Sandbox, marked map[string]bool) (*n
 	if _, err := n.JoinAndMark(t.Context(), sb1, c, soon()); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.ReleaseSandbox(t.Context(), sb1, soon()); err != nil {
+	if _, err := n.ReleaseSandbox(t.Context(), sb1, soon()); err != nil {
 		t.Fatal(err)
 	}
 	return n, sb1
@@ -184,9 +183,10 @@ func TestCopilot6RemovedSandboxMarkKeepsTheMovedPayload(t *testing.T) {
 }
 
 // TestCopilot6TimedOutMarkOfARemovedSandboxStoresNoPayload (rev-a round 6b
-// residual LOW): a create whose mark is still running when its work
-// deadline passes returns a timeout, not ErrSandboxRemoved, even when the
-// sandbox was removed (tombstoned) meanwhile. It must not store a payload
+// residual LOW): a create whose mark is still running when its wait ends
+// (its work deadline, or here its handler's context) returns that, not
+// ErrSandboxRemoved, even when the sandbox was removed (tombstoned)
+// meanwhile. It must not store a payload
 // for that sandbox: the refresh would reclassify a removed sandbox.
 func TestCopilot6TimedOutMarkOfARemovedSandboxStoresNoPayload(t *testing.T) {
 	s, backend := nriTestService(t)
@@ -201,8 +201,13 @@ func TestCopilot6TimedOutMarkOfARemovedSandboxStoresNoPayload(t *testing.T) {
 	backend.markGate, backend.markEntered = hold, entered
 	backend.mu.Unlock()
 	done := make(chan error, 1)
+	// The wait ends only once the tombstone is in (CodeRabbit #1176
+	// 4810415582): the handler goes (its context ends), with the backend
+	// still blocked, as a timeout would end it.
+	ctx, giveUp := context.WithCancel(t.Context())
+	defer giveUp()
 	go func() {
-		_, err := n.JoinAndMark(t.Context(), sb1, c, time.Now().Add(300*time.Millisecond))
+		_, err := n.JoinAndMark(ctx, sb1, c, soon())
 		done <- err
 	}()
 	<-entered
@@ -210,6 +215,7 @@ func TestCopilot6TimedOutMarkOfARemovedSandboxStoresNoPayload(t *testing.T) {
 	n.gate.podMu.Lock()
 	n.gate.tombstoneLocked(sb1.ID, sb1.UID, sb1.CgroupID)
 	n.gate.podMu.Unlock()
+	giveUp()
 	err = <-done
 	close(hold)
 	n.gate.wait()

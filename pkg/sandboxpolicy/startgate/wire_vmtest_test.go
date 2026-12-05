@@ -9,6 +9,7 @@ package startgate
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"slices"
 	"sync/atomic"
@@ -21,10 +22,20 @@ import (
 )
 
 // slowHoldGate's hold sleeps past the runtime's request timeout while slow
-// is set: a handler overrun (what the work deadline exists to prevent).
+// is set: a handler overrun (what the work deadline exists to prevent). Its
+// first refuse registration attempts fail (Run's backoff grows).
 type slowHoldGate struct {
 	fakeGate
-	slow atomic.Bool
+	slow   atomic.Bool
+	refuse atomic.Int32
+}
+
+func (g *slowHoldGate) Registration() error {
+	if g.refuse.Add(-1) >= 0 {
+		g.record("Registration refused")
+		return errors.New("not yet")
+	}
+	return g.fakeGate.Registration()
 }
 
 func (g *slowHoldGate) HoldUntilConfirmed(ctx context.Context, sb Sandbox, c sandboxpolicy.PodClassification, d time.Time) ([]sandboxpolicy.PodSectionConfirmation, error) {
@@ -55,6 +66,15 @@ func waitFor(t *testing.T, what string, within time.Duration, cond func() bool) 
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// registered waits until the runtime added the plugin that synced n times:
+// it adds it after the sync callback returns, under the plugin sync lock,
+// which BlockPluginSync waits for (CodeRabbit #1176 4810415672).
+func registered(t *testing.T, r *nri.Adaptation, g *slowHoldGate, n int, within time.Duration) {
+	t.Helper()
+	waitFor(t, "registration", within, func() bool { return g.syncedN() == n })
+	r.BlockPluginSync().Unblock()
 }
 
 // wireRuntime starts an in-process NRI runtime on a temp socket, with the
@@ -96,10 +116,14 @@ func wireRuntime(t *testing.T, required bool) (*nri.Adaptation, string) {
 //     gone (TestS5WireRequiredPluginsAfterOverrun);
 //  4. the plugin reconnects within reconnectMin (the backoff reset after a
 //     registered connection) and syncs epoch 2; creates are refused again.
+//     The first two registration attempts fail, so the backoff has grown
+//     to 2*reconnectMin before the plugin registers: without the reset the
+//     reconnect would wait 4*reconnectMin (CodeRabbit #1176 4810415676).
 func TestS5WireRegistrationRefusalOverrunReconnect(t *testing.T) {
 	r, sock := wireRuntime(t, false)
 	g := &slowHoldGate{fakeGate: fakeGate{classes: []sandboxpolicy.PodClassification{sel(true)}, marks: [][]sandboxpolicy.PodSectionResult{ok()},
 		confs: conf(sandboxpolicy.PodSectionFaulted, true)}}
+	g.refuse.Store(2)
 	p, err := NewPlugin(g, Options{SocketPath: sock})
 	if err != nil {
 		t.Fatal(err)
@@ -107,7 +131,10 @@ func TestS5WireRegistrationRefusalOverrunReconnect(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	go func() { _ = p.Run(ctx) }()
-	waitFor(t, "registration", 5*time.Second, func() bool { return g.syncedN() == 1 })
+	registered(t, r, g, 1, 10*time.Second)
+	if n := g.count("Registration refused"); n != 2 {
+		t.Fatalf("setup: %d refused registrations, want 2 (a grown backoff)", n)
+	}
 	if got := time.Duration(p.requestTimeout.Load()); got != 1200*time.Millisecond {
 		t.Fatalf("request timeout %v, want the runtime's 1.2s", got)
 	}
@@ -169,10 +196,15 @@ func TestS5WireRequiredPluginsAfterOverrun(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	go func() { _ = p.Run(ctx) }()
-	waitFor(t, "registration", 5*time.Second, func() bool { return g.syncedN() == 1 })
+	registered(t, r, g, 1, 5*time.Second)
 	if _, err := r.CreateContainer(t.Context(), req); err != nil {
 		t.Fatalf("a Confirmed create was refused with the plugin registered: %v", err)
 	}
+	// No new registration may complete before the absent-plugin create
+	// below (CodeRabbit #1176 4810415681): the reconnect stays blocked at
+	// the runtime's plugin sync until the test ends.
+	block := r.BlockPluginSync()
+	t.Cleanup(block.Unblock)
 	g.slow.Store(true)
 	_, err = r.CreateContainer(t.Context(), req)
 	t.Logf("overrun with required_plugins: CreateContainer err = %v (nil: admitted)", err)
@@ -180,7 +212,7 @@ func TestS5WireRequiredPluginsAfterOverrun(t *testing.T) {
 		t.Fatalf("the overrun create's outcome changed (it was admitted when measured): %v", err)
 	}
 	waitFor(t, "the close of epoch 1", 3*time.Second, func() bool { return slices.Contains(g.disconnectsNow(), 1) })
-	// Before the reconnect (reconnectMin): the plugin is absent.
+	// The reconnect cannot register (blocked above): the plugin is absent.
 	if _, err := r.CreateContainer(t.Context(), req); err == nil {
 		t.Fatal("with required_plugins, a create while the plugin is closed was admitted")
 	} else {

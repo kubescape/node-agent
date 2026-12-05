@@ -110,12 +110,13 @@ func enableRestartSurvivalAt(root string, sections map[string]restartSection, re
 }
 
 // keptPins adds to an unavailable section's error that the previous run's
-// pinned sets were kept.
+// pinned sets were kept (sandboxpolicy.ErrPinnedSetsKept: the start gate
+// cannot tell whether they hold a Strict pending mark).
 func keptPins(unavailable error, kept bool) error {
 	if unavailable == nil || !kept {
 		return unavailable
 	}
-	return fmt.Errorf("%w; the pinned sets of the previous node-agent run are kept and may still enforce", unavailable)
+	return fmt.Errorf("%w; %w", unavailable, sandboxpolicy.ErrPinnedSetsKept)
 }
 
 // uninstallReadTimeout bounds the fresh DaemonSet read at shutdown.

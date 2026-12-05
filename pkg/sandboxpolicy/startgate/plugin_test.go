@@ -33,6 +33,8 @@ type fakeGate struct {
 	unmarkErrs  []error
 	joinErr     error
 	releaseErr  error
+	// survivor: ReleaseSandbox answers that the pod keeps another sandbox.
+	survivor    bool
 	registerErr error
 	// dead names the sandboxes whose pause process is gone.
 	dead        map[string]bool
@@ -117,8 +119,8 @@ func (g *fakeGate) JoinUnselected(sb Sandbox) error {
 }
 
 // AdoptedStrict answers adopted and adoptedErr.
-func (g *fakeGate) AdoptedStrict(sb Sandbox) (bool, error) {
-	g.record("AdoptedStrict %s", sb.ID)
+func (g *fakeGate) AdoptedStrict(sb Sandbox, _ time.Time) (bool, error) {
+	g.record("AdoptedStrict %s %d", sb.ID, sb.CgroupID)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.adopted, g.adoptedErr
@@ -159,9 +161,11 @@ func (g *fakeGate) HoldUntilConfirmed(_ context.Context, sb Sandbox, _ sandboxpo
 	return slices.Clone(g.confs), g.holdErr
 }
 
-func (g *fakeGate) ReleaseSandbox(_ context.Context, sb Sandbox, _ time.Time) error {
+func (g *fakeGate) ReleaseSandbox(_ context.Context, sb Sandbox, _ time.Time) (bool, error) {
 	g.record("Release %s %d", sb.ID, sb.CgroupID)
-	return g.releaseErr
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.survivor, g.releaseErr
 }
 
 func (g *fakeGate) SetNRISynced(epoch uint64, proven map[uint64]bool) {

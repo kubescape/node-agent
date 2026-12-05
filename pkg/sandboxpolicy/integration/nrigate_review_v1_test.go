@@ -93,10 +93,10 @@ func TestS5ReviewF1DeadSandboxThroughNRIGate(t *testing.T) {
 		if err := n.JoinUnselected(dead); err != nil {
 			t.Fatal(err)
 		}
-		if err := n.ReleaseSandbox(t.Context(), live, soon()); err != nil || backend.count("ReleasePod") != 0 {
+		if _, err := n.ReleaseSandbox(t.Context(), live, soon()); err != nil || backend.count("ReleasePod") != 0 {
 			t.Fatalf("audit=%v: the dead sandbox did not keep the pod: %v, calls %v", audit, err, backend.calls)
 		}
-		if err := n.ReleaseSandbox(t.Context(), dead, soon()); err != nil || backend.count("ReleasePod") != 1 {
+		if _, err := n.ReleaseSandbox(t.Context(), dead, soon()); err != nil || backend.count("ReleasePod") != 1 {
 			t.Fatalf("audit=%v: the last sandbox's removal did not release: %v, calls %v", audit, err, backend.calls)
 		}
 		// S5 review v1 F5: a tombstoned sandbox answers ErrSandboxRemoved.

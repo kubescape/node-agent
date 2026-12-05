@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	nriapi "github.com/containerd/nri/pkg/api"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
@@ -38,7 +39,7 @@ func (b *nriTestBackend) SetNRISynced(epoch uint64, proven map[uint64]bool) {
 // AdoptedPending is the backend's read-back of a previous run's pending
 // marks: adoptedStrict names the cgroups with a Strict one, adoptedErr
 // fails it (none by default).
-func (b *nriTestBackend) AdoptedPending(cgroupID uint64) (bool, error) {
+func (b *nriTestBackend) AdoptedPending(cgroupID uint64, _ time.Time) (bool, error) {
 	b.syncMu.Lock()
 	defer b.syncMu.Unlock()
 	return b.adoptedStrict[cgroupID], b.adoptedErr
@@ -151,7 +152,7 @@ func TestS5NRIGateThroughPodGate(t *testing.T) {
 	if err := n.Unmark(ctx, sb, newer, soon()); err != nil || backend.count("UnmarkPod") != 1 {
 		t.Fatalf("Unmark of a marked pod: %v, calls %v", err, backend.calls)
 	}
-	if err := n.ReleaseSandbox(ctx, sb, soon()); err != nil || backend.count("ReleasePod") != 1 {
+	if _, err := n.ReleaseSandbox(ctx, sb, soon()); err != nil || backend.count("ReleasePod") != 1 {
 		t.Fatalf("release: %v, calls %v", err, backend.calls)
 	}
 	n.mu.Lock()

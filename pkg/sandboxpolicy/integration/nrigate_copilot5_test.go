@@ -86,7 +86,7 @@ func TestCopilot5ReleaseKeepsAMarkInFlight(t *testing.T) {
 	n.mu.Lock()
 	n.metaLocked("pod-uid").inFlight++
 	n.mu.Unlock()
-	if err := n.ReleaseSandbox(t.Context(), m.sb, soon()); err != nil {
+	if _, err := n.ReleaseSandbox(t.Context(), m.sb, soon()); err != nil {
 		t.Fatal(err)
 	}
 	if !c5Notes(n) {
@@ -95,7 +95,7 @@ func TestCopilot5ReleaseKeepsAMarkInFlight(t *testing.T) {
 	n.mu.Lock()
 	n.metaLocked("pod-uid").inFlight--
 	n.mu.Unlock()
-	if err := n.ReleaseSandbox(t.Context(), m.sb, soon()); err != nil {
+	if _, err := n.ReleaseSandbox(t.Context(), m.sb, soon()); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := c5Payload(n); ok || c5Notes(n) {
@@ -143,7 +143,7 @@ func TestCopilot5UnmarkGenerationSurvivesADrop(t *testing.T) {
 	}
 	n.unmarked = func(types.UID) {
 		n.unmarked = nil
-		if err := n.ReleaseSandbox(t.Context(), m.sb, soon()); err != nil {
+		if _, err := n.ReleaseSandbox(t.Context(), m.sb, soon()); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := n.JoinAndMark(t.Context(), sb2, newer, soon()); err != nil {

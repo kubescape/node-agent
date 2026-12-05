@@ -2,6 +2,7 @@ package igbackend
 
 import (
 	"testing"
+	"time"
 
 	"github.com/kubescape/node-agent/pkg/ebpf/gadgets/common/enforcement"
 )
@@ -19,13 +20,13 @@ func TestAdoptedPending(t *testing.T) {
 	i := e.last()
 	b.pins.settled = false // a previous run's state remains
 	i.entries[podCgroup], i.adopted[podCgroup] = strictMark, true
-	if strict, err := b.AdoptedPending(podCgroup); !strict || err != nil {
+	if strict, err := b.AdoptedPending(podCgroup, time.Now().Add(time.Minute)); !strict || err != nil {
 		t.Fatalf("an adopted Strict pending mark: %v %v", strict, err)
 	}
-	if strict, err := b.AdoptedPending(podCgroup + 1); strict || err != nil {
+	if strict, err := b.AdoptedPending(podCgroup+1, time.Now().Add(time.Minute)); strict || err != nil {
 		t.Fatalf("another cgroup: %v %v", strict, err)
 	}
-	if _, err := b.AdoptedPending(0); err == nil {
+	if _, err := b.AdoptedPending(0, time.Now().Add(time.Minute)); err == nil {
 		t.Fatal("an unresolved cgroup while a Strict mark remains answered")
 	}
 	// Synchronize proves the pod: keepPending drops the mark.
@@ -34,31 +35,31 @@ func TestAdoptedPending(t *testing.T) {
 	if _, err := i.DropAdopted(b.keepPending(nil)); err != nil {
 		t.Fatal(err)
 	}
-	if strict, err := b.AdoptedPending(podCgroup); strict || err != nil {
+	if strict, err := b.AdoptedPending(podCgroup, time.Now().Add(time.Minute)); strict || err != nil {
 		t.Fatalf("after the proof retired it: %v %v", strict, err)
 	}
-	if strict, err := b.AdoptedPending(0); strict || err != nil {
+	if strict, err := b.AdoptedPending(0, time.Now().Add(time.Minute)); strict || err != nil {
 		t.Fatalf("an unresolved cgroup with none left: %v %v", strict, err)
 	}
 	// An Audit one is not Strict.
 	audit := strictMark
 	audit.Strict = false
 	i.entries[podCgroup], i.adopted[podCgroup] = audit, true
-	if strict, err := b.AdoptedPending(podCgroup); strict || err != nil {
+	if strict, err := b.AdoptedPending(podCgroup, time.Now().Add(time.Minute)); strict || err != nil {
 		t.Fatalf("an adopted Audit mark: %v %v", strict, err)
 	}
 	// An instance that cannot list its adopted entries cannot tell.
 	b.instance = struct{ PrivilegeInstance }{i}
-	if _, err := b.AdoptedPending(podCgroup); err == nil {
+	if _, err := b.AdoptedPending(podCgroup, time.Now().Add(time.Minute)); err == nil {
 		t.Fatal("an instance with no adopted listing answered")
 	}
 	// No restart state, or a settled one: none remains.
 	b.pins.settled = true
-	if strict, err := b.AdoptedPending(podCgroup); strict || err != nil {
+	if strict, err := b.AdoptedPending(podCgroup, time.Now().Add(time.Minute)); strict || err != nil {
 		t.Fatalf("settled: %v %v", strict, err)
 	}
 	b.pins = nil
-	if strict, err := b.AdoptedPending(podCgroup); strict || err != nil {
+	if strict, err := b.AdoptedPending(podCgroup, time.Now().Add(time.Minute)); strict || err != nil {
 		t.Fatalf("no restart survival: %v %v", strict, err)
 	}
 }

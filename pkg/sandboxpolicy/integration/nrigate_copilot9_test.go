@@ -111,17 +111,17 @@ func TestCopilot10bAdoptedStrictReadBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strict, err := n.AdoptedStrict(sb); strict || err != nil {
+	if strict, err := n.AdoptedStrict(sb, soon()); strict || err != nil {
 		t.Fatalf("no adopted mark: %v %v", strict, err)
 	}
 	backend.syncMu.Lock()
 	backend.adoptedStrict = map[uint64]bool{sb.CgroupID: true}
 	backend.syncMu.Unlock()
-	if strict, err := n.AdoptedStrict(sb); !strict || err != nil {
+	if strict, err := n.AdoptedStrict(sb, soon()); !strict || err != nil {
 		t.Fatalf("an adopted Strict mark: %v %v", strict, err)
 	}
 	n.sync = plainSyncer{}
-	if _, err := n.AdoptedStrict(sb); err == nil {
+	if _, err := n.AdoptedStrict(sb, soon()); err == nil {
 		t.Fatal("a backend with no read-back answered")
 	}
 	s.wake = make(chan struct{}, 1)
