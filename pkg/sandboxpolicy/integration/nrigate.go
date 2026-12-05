@@ -349,10 +349,10 @@ var _ startgate.Gate = (*nriGate)(nil)
 // EnableNRIStartGate turns the NRI start gate on. While the build constant
 // is false (startgate.Buildable), it returns startgate.ErrNotBuildable and
 // changes nothing: no gate, no goroutine, no socket. Otherwise it checks
-// that node-agent shares the host PID namespace (HostPIDNamespace, by PID
-// namespace inode), enables the pod gate (enableStartGate, which refuses
-// once Start ran) and creates the plugin; Start runs it after the informers
-// synced. Call it once, before Start, from the goroutine that calls Start
+// that host.HostRoot/proc (a hostPath mount of the node's /proc) is a procfs
+// of node-agent's own PID namespace (HostPIDNamespace: statfs, then NSpid),
+// enables the pod gate (enableStartGate, which refuses once Start ran) and
+// creates the plugin; Start runs it after the informers synced. Call it once, before Start, from the goroutine that calls Start
 // (S3 review v3 R2).
 func (s *Service) EnableNRIStartGate(ctx context.Context) error {
 	if !startgate.Buildable() {
@@ -750,8 +750,9 @@ func (n *nriGate) ClassificationSeq(ctx context.Context) sandboxpolicy.Seq {
 
 // Registration is the node-level registration gate (design §6, v5): the
 // pod gate is enabled (enableStartGate, with its cgroup-gone self-test),
-// node-agent shares the host PID namespace, restart survival is on (a mark
-// must outlive node-agent), and the informers synced once. The lifetime
+// procRoot is a procfs of node-agent's own PID namespace
+// (HostPIDNamespace), restart survival is on (a mark must outlive
+// node-agent), and the informers synced once. The lifetime
 // lock (L2) and the lift marker belong to S6, which adds them here; the
 // build constant keeps the gate off until S9, after S6.
 func (n *nriGate) Registration() error {
