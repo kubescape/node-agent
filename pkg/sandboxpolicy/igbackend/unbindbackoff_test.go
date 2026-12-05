@@ -457,3 +457,75 @@ func TestCR1178ReclaimOfASlotBoundRecord(t *testing.T) {
 		t.Fatalf("ConfirmPod after the Strict mark: %+v", c)
 	}
 }
+
+// failedReclaim is a removed mark of plan removed (an unmark at 6 that
+// failed in the kernel), reclaimed at 12 by a mark of plan target whose
+// kernel write fails: the owed unbind succeeded, the bind still fails.
+func failedReclaim(t *testing.T, removed, target sandboxpolicy.Plan) (*PrivilegeBackend, *gateInstance) {
+	t.Helper()
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	b.SetStartGate(true)
+	mustMark(t, b, removed, seq(5, 5))
+	i.unbindErr = errors.New("unbind")
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
+		t.Fatal("setup: the unbind fails")
+	}
+	i.unbindErr = nil
+	i.bindErr = map[uint64]error{podCgroup: errors.New("map full")}
+	if err := b.MarkPod(ctx, gatePod(target), seq(12, 12)); err == nil {
+		t.Fatal("setup: the reclaim's write fails")
+	}
+	combination, _ := Combination(target)
+	if p := b.pods["u"]; p == nil || !p.pendingMark || !p.bindPending || p.combination != combination || p.lastSeq != seq(12, 12) {
+		t.Fatalf("a failed reclaim did not keep its target as a mark to write: %+v", p)
+	}
+	return b, i
+}
+
+// TestCR1178FailedReclaimRetriesItsTargetAtItsSequence (CodeRabbit #1178
+// 4812097131): a Strict mark's removal is reclaimed at 12 by an Audit mark
+// of another plan whose write fails. The same mark at the same sequence 12
+// (the classification's retry) writes it once the kernel recovers; before,
+// the record kept the old Strict plan at 12 and the retry was a stale
+// loosening.
+func TestCR1178FailedReclaimRetriesItsTargetAtItsSequence(t *testing.T) {
+	b, i := failedReclaim(t, strictPlan, privAuditPlan)
+	i.bindErr = nil
+	if err := b.MarkPod(context.Background(), gatePod(privAuditPlan), seq(12, 12)); err != nil {
+		t.Fatalf("the reclaim's retry at its own sequence: %v, want it written", err)
+	}
+	if entry, ok := i.entries[podCgroup]; !ok || entry.Slot != enforcement.PendingSlot || entry.Strict {
+		t.Fatalf("no Audit pending mark after the retry: %+v (present %v)", entry, ok)
+	}
+}
+
+// TestCR1178FailedReclaimRefusesTheOldPlan (Copilot #1178 4812107785): an
+// informer-missed Audit-marked pod's removal is reclaimed at 12 by a
+// Strict mark whose write fails. An older Audit mark (11) is refused and
+// writes nothing; EnsurePodBound never commits the old Audit plan; once the
+// kernel recovers, the Strict mark lands (the next MarkPod at 12).
+func TestCR1178FailedReclaimRefusesTheOldPlan(t *testing.T) {
+	ctx := context.Background()
+	b, i := failedReclaim(t, privAuditPlan, strictPlan)
+	if err := b.MarkPod(ctx, gatePod(privAuditPlan), seq(11, 11)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+		t.Fatalf("an older Audit mark after the failed reclaim: %v, want stale", err)
+	}
+	if _, ok := i.entries[podCgroup]; ok {
+		t.Fatal("the older Audit mark wrote an entry")
+	}
+	_ = b.EnsurePodBound(ctx, "u")
+	audit, _ := Combination(privAuditPlan)
+	if p := b.pods["u"]; p == nil || p.combination == audit || !p.strict {
+		t.Fatalf("EnsurePodBound committed the old Audit plan: %+v", p)
+	}
+	_ = b.BindPodsAt(ctx, nil, seq(13, 13)) // an informer-missed refresh
+	i.bindErr = nil
+	if err := b.MarkPod(ctx, gatePod(strictPlan), seq(12, 12)); err != nil {
+		t.Fatalf("the Strict mark after the kernel recovered: %v, want it written", err)
+	}
+	if entry, ok := i.entries[podCgroup]; !ok || !entry.Strict {
+		t.Fatalf("no Strict entry after the kernel recovered: %+v (present %v)", entry, ok)
+	}
+}

@@ -1701,6 +1701,22 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 				current.advance(seq)
 			}
 		}
+		if current != nil && current.pendingMark && current.bindPending && !moved && current.combination == combination && b.class(current) == strict {
+			// A pending mark of this plan whose write failed (a failed
+			// reclaim's target, which MarkPod recorded before its write, or
+			// a mark whose write into a new instance failed) is written
+			// again: the same mark, no new order (Copilot #1178 4812107785,
+			// 4811806109). A pod whose containers started gets no other
+			// write here.
+			if !ready {
+				continue
+			}
+			if err := b.remark(current, p, combination, policies); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			current.advance(seq)
+		}
 		if current != nil && !moved && !current.bindPending && !current.pendingMark && current.combination == combination {
 			// The same enforcement: keep the binding, its cgroup identity
 			// and its confirmation; record the newer plan (its generation)
@@ -1946,15 +1962,6 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 	}
 	strict := b.gateStrict(pod.Plan, policies)
 	current := b.pods[pod.PodUID]
-	// reclaimed: this call took a pending removal back (below). takesBack
-	// decided the whole write, its plan change included, against the
-	// removal's lastSeq before the advance, under the full batch 16 rule
-	// (an equal sequence admits only the same set, or a raise; a different
-	// set needs a strictly newer one). The checks below skip it only so
-	// the mark is not checked again against its own sequence, which the
-	// take-back has just made lastSeq: that would compare the write with
-	// itself and refuse a loosening to another set the take-back admitted.
-	reclaimed := false
 	if current != nil && b.pureGateRemoval(current) && current.pod.CgroupID == pod.CgroupID && current.pod.CgroupPath == pod.CgroupPath {
 		// A mark of a pod whose unmark is pending on the owed-unbind
 		// schedule (unbindWaits) does not wait for it (Copilot #1178
@@ -1977,28 +1984,24 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 		if err != nil {
 			return err
 		}
-		// The take-back is ordered at the mark's sequence before the write,
-		// so an unmark older than the mark is stale even when the write
-		// below fails (rev-c #1178 round 4 review LOW). From here lastSeq is
-		// the mark's own sequence: the checks below skip it (reclaimed).
+		// The take-back records the admitted target before the write
+		// (Copilot #1178 4812107785, CodeRabbit 4812097131): the mark's
+		// plan and class, as a pending mark that is not bound
+		// (bindPending: the owed unbind removed the record's entry, also a
+		// slot entry EnsurePodBound had made, Copilot #1178 4812045908),
+		// ordered at the mark's sequence (rev-c #1178 round 4 review LOW).
+		// takesBack decided that whole write against the removal's lastSeq
+		// under the full batch 16 rule. The write below is then the same
+		// mark again, with no further sequence check, and a failed write
+		// leaves exactly that target: a MarkPod of it at the same sequence
+		// writes it again, an older or other-set mark is refused against
+		// it, an unmark older than it is stale, EnsurePodBound commits it,
+		// and status reports it faulted (a pending mark) until it is
+		// written.
 		current.pendingUnbind, current.unmarkFrom = false, nil
+		current.pod, current.combination, current.policies, current.strict = pod, combination, policies, strict
+		current.pendingMark, current.bindPending = true, true
 		current.advance(&seq)
-		reclaimed = true
-		if !current.pendingMark && current.bindPending {
-			// A record EnsurePodBound had moved to its slot: the owed unbind
-			// removed that entry, so nothing of it is bound. It becomes a
-			// pending mark of its own class, not bound (bindPending), which
-			// the path below writes as the mark's plan and a later MarkPod
-			// writes again if this write fails; status never confirms it
-			// meanwhile: a pending mark is always faulted (BoundPodPlans),
-			// and EnsurePodBound decides confirmed again when it moves the
-			// mark to its slot (Copilot #1178 4812045908).
-			current.strict = b.class(current)
-			if len(current.policies) == 0 {
-				current.policies = b.combinations[current.combination]
-			}
-			current.pendingMark = true
-		}
 	}
 	if current == nil {
 		if last, ok := b.removed[pod.CgroupID]; ok && !seq.Admits(last, false, true) {
@@ -2062,7 +2065,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 		if was := b.class(current); current.sequenced && was != strict {
 			// The same slot, another class (GateStrict gained or lost):
 			// ordered as any class change.
-			if !reclaimed && !seq.Admits(current.lastSeq, was && !strict, true) {
+			if !seq.Admits(current.lastSeq, was && !strict, true) {
 				return b.errStale(pod)
 			}
 			current.pod.Plan, current.strict = pod.Plan, strict
@@ -2081,7 +2084,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 		current.advance(&seq)
 		return nil
 	}
-	if !reclaimed && !seq.Admits(current.lastSeq, current.strict && !strict, sameSetOrRaise(current.combination == combination, current.strict, strict)) {
+	if !seq.Admits(current.lastSeq, current.strict && !strict, sameSetOrRaise(current.combination == combination, current.strict, strict)) {
 		return b.errStale(pod)
 	}
 	if err := b.remark(current, pod, combination, policies); err != nil {
