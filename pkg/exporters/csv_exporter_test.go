@@ -5,28 +5,25 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	mmtypes "github.com/kubescape/node-agent/pkg/malwaremanager/v1/types"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
 	"github.com/kubescape/node-agent/pkg/utils"
-
-	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCsvExporter(t *testing.T) {
-	tempDir := t.TempDir()
-	ruleCsvPath := filepath.Join(tempDir, "kubecop.csv")
-	malwareCsvPath := filepath.Join(tempDir, "kubecop-malware.csv")
-
-	csvExporter := InitCsvExporter(ruleCsvPath, malwareCsvPath)
-	if csvExporter == nil {
-		t.Fatalf("Expected csvExporter to not be nil")
-	}
-
-	csvExporter.SendRuleAlert(&types.GenericRuleFailure{
+	ruleAlert := &types.GenericRuleFailure{
 		BaseRuntimeAlert: armotypes.BaseRuntimeAlert{
-			AlertName: "testrule",
+			AlertName:      "testrule",
+			FixSuggestions: "Check the profile",
+			Timestamp:      time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
 		},
+		RuntimeProcessDetails: armotypes.ProcessTree{ProcessTree: armotypes.Process{PID: 10, PPID: 3, Comm: "test-process"}},
 		RuntimeAlertK8sDetails: armotypes.RuntimeAlertK8sDetails{
 			ContainerID:   "testcontainerid",
 			ContainerName: "testcontainer",
@@ -34,17 +31,18 @@ func TestCsvExporter(t *testing.T) {
 			PodName:       "testpodname",
 		},
 		RuleAlert: armotypes.RuleAlert{
-			RuleDescription: "Application profile is missing",
+			RuleDescription: "Application profile is missing, check the pod",
 		},
-	})
-	csvExporter.SendMalwareAlert(&mmtypes.GenericMalwareResult{
+	}
+	malwareAlert := &mmtypes.GenericMalwareResult{
 		BasicRuntimeAlert: armotypes.BaseRuntimeAlert{
 			AlertName:  "testmalware",
 			Size:       "2MiB",
-			MD5Hash:    "testmalwarehash",
-			SHA1Hash:   "testmalwarehash",
-			SHA256Hash: "testmalwarehash",
+			MD5Hash:    "testmd5",
+			SHA1Hash:   "testsha1",
+			SHA256Hash: "testsha256",
 		},
+		RuntimeProcessDetails: armotypes.ProcessTree{ProcessTree: armotypes.Process{Cmdline: "test --malware"}},
 		TriggerEvent: &utils.StructEvent{
 			ContainerID:          "testmalwarecontainerid",
 			Container:            "testmalwarecontainername",
@@ -56,55 +54,145 @@ func TestCsvExporter(t *testing.T) {
 		MalwareRuntimeAlert: armotypes.MalwareAlert{
 			MalwareDescription: "testmalwaredescription",
 		},
-	})
-
-	// Check if the csv file exists and contains the expected content (2 rows - header and the alert)
-	if _, err := os.Stat(ruleCsvPath); os.IsNotExist(err) {
-		t.Fatalf("Expected csv file to exist")
 	}
 
-	if _, err := os.Stat(malwareCsvPath); os.IsNotExist(err) {
-		t.Fatalf("Expected csv malware file to exist")
+	ruleRecords := [][]string{
+		{"Rule Name", "Alert Message", "Fix Suggestion", "Pod Name", "Container Name", "Namespace", "Container ID", "PID", "Comm", "UID", "GID", "PPID", "Timestamp"},
+		{"testrule", "Application profile is missing, check the pod", "Check the profile", "testpodname", "testcontainer", "testnamespace", "testcontainerid", "10", "test-process", "0", "0", "3", "2026-01-02 03:04:05 +0000 UTC"},
+	}
+	malwareRecords := [][]string{
+		{"Malware Name", "Description", "Cmdline", "MD5 Hash", "SHA256 Hash", "SHA1 Hash", "Size", "Namespace", "Pod Name", "Container Name", "Container ID", "Container Image", "Container Image Digest"},
+		{"testmalware", "testmalwaredescription", "test --malware", "testmd5", "testsha256", "testsha1", "2MiB", "testmalwarenamespace", "testmalwarepodname", "testmalwarecontainername", "testmalwarecontainerid", "testmalwarecontainerimage", "testmalwarecontainerimagedigest"},
 	}
 
-	csvRuleFile, err := os.Open(ruleCsvPath)
-	if err != nil {
-		t.Fatalf("Expected csv file to open")
-	}
+	for _, tt := range []struct {
+		name                  string
+		rule, malware         string
+		envRule, envMalware   string
+		wantRule, wantMalware string
+	}{
+		{name: "rule_explicit", rule: "rule.csv", wantRule: "rule.csv"},
+		{name: "malware_explicit", malware: "malware.csv", wantMalware: "malware.csv"},
+		{name: "rule_environment", envRule: "rule-env.csv", wantRule: "rule-env.csv"},
+		{name: "malware_environment", envMalware: "malware-env.csv", wantMalware: "malware-env.csv"},
+		{name: "both", rule: "rule.csv", malware: "malware.csv", wantRule: "rule.csv", wantMalware: "malware.csv"},
+		{name: "neither"},
+		{
+			name: "explicit_overrides_environment",
+			rule: "rule.csv", malware: "malware.csv",
+			envRule: "rule-env.csv", envMalware: "malware-env.csv",
+			wantRule: "rule.csv", wantMalware: "malware.csv",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := func(name string) string {
+				if name == "" {
+					return ""
+				}
+				return filepath.Join(dir, name)
+			}
+			t.Setenv("EXPORTER_CSV_RULE_PATH", path(tt.envRule))
+			t.Setenv("EXPORTER_CSV_MALWARE_PATH", path(tt.envMalware))
+			exporter := InitCsvExporter(path(tt.rule), path(tt.malware))
+			if tt.wantRule == "" && tt.wantMalware == "" {
+				require.Nil(t, exporter)
+				files, err := os.ReadDir(dir)
+				require.NoError(t, err)
+				require.Empty(t, files)
+				return
+			}
+			require.NotNil(t, exporter)
+			require.Equal(t, path(tt.wantRule), exporter.CsvRulePath)
+			require.Equal(t, path(tt.wantMalware), exporter.CsvMalwarePath)
+			require.NotNil(t, InitCsvExporter(path(tt.rule), path(tt.malware)))
 
-	csvMalwareFile, err := os.Open(malwareCsvPath)
-	if err != nil {
-		t.Fatalf("Expected csv malware file to open")
-	}
+			logs := captureCsvExporterLogs(t)
+			exporter.SendRuleAlert(ruleAlert)
+			exporter.SendMalwareAlert(malwareAlert)
+			require.Empty(t, logs.AllEntries(), "CSV sends should be silent")
 
-	csvReader := csv.NewReader(csvRuleFile)
-	csvMalwareReader := csv.NewReader(csvMalwareFile)
-	csvMalwareData, err := csvMalwareReader.ReadAll()
-	if err != nil {
-		t.Fatalf("Expected csv malware file to be readable")
+			var wantFiles []string
+			for _, destination := range []struct {
+				name    string
+				records [][]string
+			}{
+				{tt.wantRule, ruleRecords},
+				{tt.wantMalware, malwareRecords},
+			} {
+				if destination.name == "" {
+					continue
+				}
+				assertCsvRecords(t, path(destination.name), destination.records)
+				wantFiles = append(wantFiles, destination.name)
+			}
+			files, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			var names []string
+			for _, file := range files {
+				names = append(names, file.Name())
+			}
+			require.ElementsMatch(t, wantFiles, names)
+		})
 	}
+}
 
-	csvData, err := csvReader.ReadAll()
-	if err != nil {
-		t.Fatalf("Expected csv file to be readable")
+func TestCsvExporterSkipsUnsetDestinations(t *testing.T) {
+	logs := captureCsvExporterLogs(t)
+	exporter := &CsvExporter{}
+	exporter.SendRuleAlert(nil)
+	exporter.SendMalwareAlert(nil)
+	require.Empty(t, logs.AllEntries(), "CSV sends with no destination should be silent")
+}
+
+func TestCsvExporterLogsConfiguredPathErrors(t *testing.T) {
+	dir := t.TempDir()
+	// The missing parent makes both header creation and append fail.
+	rulePath := filepath.Join(dir, "missing", "rule.csv")
+	malwarePath := filepath.Join(dir, "missing", "malware.csv")
+
+	logs := captureCsvExporterLogs(t)
+	exporter := InitCsvExporter(rulePath, malwarePath)
+	require.NotNil(t, exporter)
+	assertPathErrors := func() {
+		t.Helper()
+		entries := logs.AllEntries()
+		require.Len(t, entries, 2)
+		for i, path := range []string{rulePath, malwarePath} {
+			require.Equal(t, logrus.ErrorLevel, entries[i].Level)
+			require.Contains(t, entries[i].Message, path)
+		}
 	}
+	assertPathErrors()
 
-	if len(csvMalwareData) != 2 {
-		t.Fatalf("Expected csv malware file to contain 2 rows")
-	}
+	logs.Reset()
+	exporter.SendRuleAlert(nil)
+	exporter.SendMalwareAlert(nil)
+	assertPathErrors()
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
 
-	if csvMalwareData[0][0] != "Malware Name" {
-		t.Fatalf("Expected csv malware file to contain the malware name header")
-	}
+func assertCsvRecords(t *testing.T, path string, want [][]string) {
+	t.Helper()
+	file, err := os.Open(path)
+	require.NoError(t, err)
+	defer file.Close()
 
-	if len(csvData) != 2 {
-		t.Fatalf("Expected csv file to contain 2 rows")
-	}
+	records, err := csv.NewReader(file).ReadAll()
+	require.NoError(t, err)
+	require.Equal(t, want, records)
+}
 
-	if csvData[0][0] != "Rule Name" {
-		t.Fatalf("Expected csv file to contain the rule name header")
-	}
-
-	csvRuleFile.Close()
-	csvMalwareFile.Close()
+// This capture uses the global logger, so its callers must run serially.
+func captureCsvExporterLogs(t *testing.T) *logrustest.Hook {
+	t.Helper()
+	logger := logrus.StandardLogger()
+	hook := &logrustest.Hook{}
+	hooks := make(logrus.LevelHooks)
+	hooks.Add(hook)
+	previous := logger.ReplaceHooks(hooks)
+	t.Cleanup(func() { logger.ReplaceHooks(previous) })
+	return hook
 }
