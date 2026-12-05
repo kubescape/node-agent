@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -449,19 +450,34 @@ func TestServiceReportsUnexpectedExporterExit(t *testing.T) {
 	if err := s.exporter.Run(stopped); !errors.Is(err, context.Canceled) {
 		t.Fatalf("prepare stopped exporter: %v", err)
 	}
+	// Start also reports what the host gives it (a /sys/fs/bpf pin this
+	// user cannot read or remove, ...): OnError never blocks, and only the
+	// exporter's exit is waited for.
 	reported := make(chan error, 1)
-	s.options.OnError = func(err error) { reported <- err }
+	var others []error
+	var othersMu sync.Mutex
+	s.options.OnError = func(err error) {
+		if err != nil && strings.Contains(err.Error(), "sandbox verdict exporter") {
+			select {
+			case reported <- err:
+			default:
+			}
+			return
+		}
+		othersMu.Lock()
+		others = append(others, err)
+		othersMu.Unlock()
+	}
 	s.snapshot = func(context.Context) ([]sandboxpolicy.Binding, error) { return nil, nil }
 	if err := s.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case err := <-reported:
-		if err == nil || !strings.Contains(err.Error(), "sandbox verdict exporter") {
-			t.Fatalf("missing exporter failure context: %v", err)
-		}
+	case <-reported:
 	case <-time.After(time.Second):
-		t.Fatal("unexpected exporter exit was not reported")
+		othersMu.Lock()
+		defer othersMu.Unlock()
+		t.Fatalf("unexpected exporter exit was not reported (other reports: %v)", others)
 	}
 	if err := s.Close(t.Context()); err != nil {
 		t.Fatal(err)

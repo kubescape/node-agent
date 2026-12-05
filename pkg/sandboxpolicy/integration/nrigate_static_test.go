@@ -3,6 +3,7 @@ package integration
 import (
 	"testing"
 
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
 )
 
@@ -16,10 +17,10 @@ func TestToGateStatic(t *testing.T) {
 		want        bool
 	}{
 		{"no annotations", nil, false},
-		{"empty source", map[string]string{configSourceAnnotation: ""}, false},
-		{"api", map[string]string{configSourceAnnotation: "api"}, false},
-		{"file", map[string]string{configSourceAnnotation: "file"}, true},
-		{"http", map[string]string{configSourceAnnotation: "http"}, true},
+		{"empty source", map[string]string{sandboxpolicy.ConfigSourceAnnotation: ""}, false},
+		{"api", map[string]string{sandboxpolicy.ConfigSourceAnnotation: "api"}, false},
+		{"file", map[string]string{sandboxpolicy.ConfigSourceAnnotation: "file"}, true},
+		{"http", map[string]string{sandboxpolicy.ConfigSourceAnnotation: "http"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sb := startgate.Sandbox{UID: "u", Namespace: "ns", Name: "n", ID: "sb", CgroupID: 7, CgroupPath: "/p", Annotations: tc.annotations}

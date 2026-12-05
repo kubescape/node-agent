@@ -1469,7 +1469,7 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 			if uid != b.PodUID {
 				// Classified as ClassifyPod classifies a static pod: from
 				// its mirror pod, which names the kubelet UID.
-				p.ref.Annotations = map[string]string{configSourceAnnotation: "file"}
+				p.ref.Annotations = map[string]string{sandboxpolicy.ConfigSourceAnnotation: "file"}
 				p.facts.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: string(uid)}
 			}
 			pods[uid] = p
@@ -1477,6 +1477,13 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 		}
 		p.facts.Containers = append(p.facts.Containers, sandboxpolicy.PodContainer{Name: b.ContainerName, Kind: b.Kind})
 	}
+	// recheck: the static pods to unmark through a mirror claim, by kubelet
+	// UID, with their mirror pod and sequence.
+	type recheck struct {
+		mirror types.UID
+		seq    sandboxpolicy.Seq
+	}
+	rechecks := map[types.UID]recheck{}
 	for _, uid := range order {
 		p := pods[uid]
 		c := s.Controller.ClassifyPod(ctx, sandboxpolicy.ClassifyRequest{Pod: p.ref}, sandboxpolicy.PodSource{
@@ -1498,20 +1505,31 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 			if n := s.nriGate; n != nil && n.backingOff(uid, c.Seq, outcomeKey(c)) {
 				continue
 			}
-			// A static pod's mirror claim may be up to mirrorCacheTTL old:
-			// before its unmark it is read again, uncached, and must still
-			// be the only claim (CodeRabbit #1165 4806793402).
-			if p.mirror != uid && s.staticPodMirrors(ctx, map[types.UID]nriIdentity{uid: candidates[uid]}, epoch, true)[p.mirror] != uid {
+			if p.mirror != uid {
+				rechecks[uid] = recheck{mirror: p.mirror, seq: c.Seq}
 				continue
 			}
 			gate.unmarkDeselected(uid, c.Seq)
 		}
 	}
+	if len(rechecks) == 0 {
+		return
+	}
+	// A static pod's mirror claim may be up to mirrorCacheTTL old: before
+	// its unmark it is read again, uncached, and must still be the only
+	// claim (CodeRabbit #1165 4806793402). One uncached read serves every
+	// static pod of this refresh.
+	ids := make(map[types.UID]nriIdentity, len(rechecks))
+	for uid := range rechecks {
+		ids[uid] = candidates[uid]
+	}
+	fresh := s.staticPodMirrors(ctx, ids, epoch, true)
+	for uid, r := range rechecks {
+		if fresh[r.mirror] == uid {
+			gate.unmarkDeselected(uid, r.seq)
+		}
+	}
 }
-
-// configSourceAnnotation is the kubelet's pod source annotation: a value
-// other than "api" marks a static pod (sandboxpolicy.ClassifyPod).
-const configSourceAnnotation = "kubernetes.io/config.source"
 
 // staticPodMirrors maps the mirror pod (API UID) of each NRI candidate that
 // the NRI payload marks static (gateSandbox.Static) to the candidate's
@@ -2099,20 +2117,22 @@ func (s *Service) Close(ctx context.Context) error {
 	// exits, so enforcement goes on until then.
 	s.removePinsOnUninstall()
 	reportStop(fenced)
+	if gate := s.gate.Load(); gate != nil && !s.backendClosed {
+		// The pod gate's workers write to the backend: stop them first.
+		// When they do not stop within ctx, Close returns without closing
+		// the backend (S3 review v2 N5); a later Close retries both, and
+		// gate.close is idempotent. Before the fence join, which may spend
+		// ctx (re-merge review v1 F3): the workers were canceled above and
+		// use nothing the fence retirement consumer holds.
+		if err := gate.close(ctx); err != nil {
+			return err
+		}
+	}
 	// Only now, after the fence is armed, the pins are handled and
 	// AgentStopping is written, join the fence retirement consumer (its ctx
 	// was cancelled above). It never blocks shutdown: a consumer stuck in an
 	// IG call is logged and left to the process exit.
 	s.joinFenceRetirement(ctx, retireDone)
-	if gate := s.gate.Load(); gate != nil && !s.backendClosed {
-		// The pod gate's workers write to the backend: stop them first.
-		// When they do not stop within ctx, Close returns without closing
-		// the backend (S3 review v2 N5); a later Close retries both, and
-		// gate.close is idempotent.
-		if err := gate.close(ctx); err != nil {
-			return err
-		}
-	}
 	if !s.backendClosed {
 		if err := s.backend.Close(ctx); err != nil {
 			return err
