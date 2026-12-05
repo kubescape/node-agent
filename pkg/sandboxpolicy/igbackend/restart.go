@@ -1073,7 +1073,10 @@ func (b *nodeOwner[C]) holds(cgroup uint64) bool {
 // for mu until deadline at most (a passed deadline: only when mu is free),
 // then an error: Prepare holds mu across compilation and kernel writes,
 // and a handler must not overrun the runtime's timeout (Copilot #1176
-// 4810380439). Memory, and the old sets' pinned binding maps.
+// 4810380439). It reads memory, and the old sets' pinned binding maps only
+// while the deadline has not passed: a set it would read after the deadline
+// is an error, without the read (Copilot #1176 4810874483). With no old set
+// left to read, it does no I/O.
 func (b *nodeOwner[C]) AdoptedPending(cgroupID uint64, deadline time.Time) (bool, error) {
 	if !b.lockBy(deadline) {
 		return false, fmt.Errorf("%s: busy until the work deadline: a previous run's pending marks were not read", b.section.name)
@@ -1113,6 +1116,9 @@ func (b *nodeOwner[C]) AdoptedPending(cgroupID uint64, deadline time.Time) (bool
 		if b.pins.restored && b.sameState(m) {
 			continue // on the instance's maps: its marks are the adopted entries above
 		}
+		if !time.Now().Before(deadline) {
+			return false, fmt.Errorf("%s: pinned set %s not read by the work deadline and may hold a Strict pending mark", b.section.name, filepath.Base(dir))
+		}
 		bindings, err := b.pins.bindingsOf(enforcement.PinnedSet{Dir: dir, Manifest: m})
 		if err != nil {
 			return false, fmt.Errorf("%s: pinned set %s cannot be read and may hold a Strict pending mark: %w", b.section.name, filepath.Base(dir), err)
@@ -1133,34 +1139,25 @@ func (b *nodeOwner[C]) AdoptedPending(cgroupID uint64, deadline time.Time) (bool
 	return false, nil
 }
 
-// lockBy takes mu, waiting until deadline at most; false when it did not.
-// A lock that comes after the caller gave up is released.
+// lockBy takes mu, trying until deadline at most (a passed deadline: one
+// try); false when it did not. It polls TryLock with a backoff of 1 ms up
+// to lockPollMax, so nothing waits on mu after it returns: no parked waiter
+// or goroutine outlives a timed-out call (Copilot #1176 4810874456).
 func (b *nodeOwner[C]) lockBy(deadline time.Time) bool {
-	if b.mu.TryLock() {
-		return true
-	}
-	wait := time.Until(deadline)
-	if wait <= 0 {
-		return false
-	}
-	locked := make(chan struct{})
-	go func() {
-		b.mu.Lock()
-		close(locked)
-	}()
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-locked:
-		return true
-	case <-timer.C:
-		go func() {
-			<-locked
-			b.mu.Unlock()
-		}()
-		return false
+	for pause := time.Millisecond; ; pause = min(2*pause, lockPollMax) {
+		if b.mu.TryLock() {
+			return true
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+		time.Sleep(min(pause, left))
 	}
 }
+
+// lockPollMax bounds lockBy's pause between two tries.
+const lockPollMax = 10 * time.Millisecond
 
 // adoptedLister lists the adopted kernel entries of the instance's state
 // (enforcement.Bindings.AdoptedEntries).
