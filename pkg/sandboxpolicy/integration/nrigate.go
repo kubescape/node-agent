@@ -1,0 +1,921 @@
+package integration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/containerd/nri/pkg/api"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/host"
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
+	sandboxapi "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"golang.org/x/sys/unix"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+// nriSyncer is the backend's NRI sync state (sandboxpolicy.PodGate).
+type nriSyncer interface {
+	SetNRISynced(epoch uint64, proven map[uint64]bool)
+	SetNRIDisconnected(epoch uint64)
+}
+
+// reclassifyBudget bounds one refresh's reclassification of the
+// unbound marked pods (nriGate.reclassifyUnbound).
+const reclassifyBudget = 5 * time.Second
+
+// nriGate is startgate.Gate on the service: the classification snapshot with
+// the node's informers, the pod cgroup resolver and the pod gate (S5).
+type nriGate struct {
+	s        *Service
+	gate     *podGate
+	sync     nriSyncer
+	procRoot string
+	source   sandboxpolicy.PodSource
+	resolve  func(podSandbox) (string, uint64, error)
+	// alive reports whether a host PID's process exists (pidfd_open;
+	// replaced in tests). restartSurvival reports whether restart survival
+	// is on (RestartPinRoot; replaced in tests).
+	alive           func(pid uint32) bool
+	restartSurvival func() bool
+
+	// payloads are the NRI payloads of the marked pods, for the
+	// reclassification of pods the API path never lists (S3 review v1
+	// LOW 7). Released pods are dropped, and so are pods whose gate entry
+	// prune removed (reclassifyUnbound). mu is taken before gate.podMu
+	// when both are held.
+	mu       sync.Mutex
+	payloads map[types.UID]nriPayload
+	// mayStrict are, per pod and section, the sequences of the Strict
+	// plans a mark was sent for (only the maximal ones) that no accepted
+	// write has been proven to replace: the backend may hold a Strict
+	// record even when the gate entry's plan is Audit, since JoinAndMark
+	// records its plan before its MarkPod job runs and keeps it when the
+	// job fails or is refused as stale (round 3d). HeldMarkStrict answers
+	// Strict while any is left. A section's sequences go when a write at a
+	// strictly newer sequence than each of them is accepted (an Audit mark
+	// of that section, or an unmark of the pod): a Strict job run after it
+	// at an older sequence is refused, so the order of the jobs does not
+	// matter. A release, or prune, drops the pod. Under mu.
+	mayStrict map[types.UID]map[string][]sandboxpolicy.Seq
+	// batchStrict are, per pod and section, the sequences of the Strict
+	// plans a refresh's BindPodsAt sent (only the maximal ones), noted
+	// before the write for every pod of the batch, tracked or not (rev-a
+	// round 7 LOW 1 and 2: a pod may join, or be released and join again,
+	// while the write runs). HeldMarkStrict counts them as mayStrict, and
+	// they clear by the same rule (clearStrictLocked); a release keeps them
+	// (the API path binds the pod again whatever its sandboxes), and a pod
+	// the gate does not track is forgotten once a batch no longer has it
+	// and gate.sent holds no binding of it.
+	// Under mu.
+	batchStrict map[types.UID]map[string][]sandboxpolicy.Seq
+	// meta orders the drops of a pod's payload and mayStrict against its
+	// marks (Copilot #1176 4796599256; round 3d review LOW 1 and 2): a
+	// mark is in flight from before it notes or joins until it returns,
+	// and every mark and payload store moves the pod's generation. An
+	// unmark drops the payload only when no mark started or stored since
+	// it began and none is in flight; a release or prune drops the pod's
+	// metadata only when no mark is in flight, deciding under mu and podMu
+	// together. Under mu.
+	meta map[types.UID]*nriPodMeta
+	// lastGen is the node-wide generation counter: every pod generation
+	// is a new value of it, so a pod's generation never comes back after
+	// its meta is dropped and recreated (no ABA; rev-a round 5 HIGH).
+	lastGen uint64
+	// unmarked, when set, runs after an Unmark's gate write succeeded and
+	// before its metadata update (tests).
+	unmarked func(uid types.UID)
+}
+
+// bumpLocked gives m a new generation. Runs under mu.
+func (n *nriGate) bumpLocked(m *nriPodMeta) {
+	n.lastGen++
+	m.gen = n.lastGen
+}
+
+// nriPodMeta is a pod's mark generation and its marks in flight.
+type nriPodMeta struct {
+	gen      uint64
+	inFlight int
+}
+
+// metaLocked returns uid's meta, created. Runs under mu.
+func (n *nriGate) metaLocked(uid types.UID) *nriPodMeta {
+	if n.meta == nil {
+		n.meta = map[types.UID]*nriPodMeta{}
+	}
+	m := n.meta[uid]
+	if m == nil {
+		m = &nriPodMeta{}
+		n.meta[uid] = m
+	}
+	return m
+}
+
+// dropPodLocked forgets uid's payload, Strict notes and meta, unless a
+// mark is in flight. Runs under mu.
+func (n *nriGate) dropPodLocked(uid types.UID) {
+	if m := n.meta[uid]; m != nil && m.inFlight > 0 {
+		return
+	}
+	delete(n.payloads, uid)
+	delete(n.mayStrict, uid)
+	delete(n.meta, uid)
+}
+
+// noteStrictLocked records that a Strict plan of section was sent for uid
+// at seq. Runs under mu.
+func (n *nriGate) noteStrictLocked(uid types.UID, section string, seq sandboxpolicy.Seq) {
+	if n.mayStrict == nil {
+		n.mayStrict = map[types.UID]map[string][]sandboxpolicy.Seq{}
+	}
+	noteSeq(n.mayStrict, uid, section, seq)
+}
+
+// noteSeq adds seq to m[uid][section], keeping only the maximal
+// sequences: a write newer than seq is newer than any it is newer than.
+func noteSeq(m map[types.UID]map[string][]sandboxpolicy.Seq, uid types.UID, section string, seq sandboxpolicy.Seq) {
+	if m[uid] == nil {
+		m[uid] = map[string][]sandboxpolicy.Seq{}
+	}
+	kept := []sandboxpolicy.Seq{seq}
+	for _, old := range m[uid][section] {
+		if o := seq.Compare(old); o != sandboxpolicy.SeqNewer && o != sandboxpolicy.SeqEqual {
+			kept = append(kept, old)
+		}
+	}
+	m[uid][section] = kept
+}
+
+// clearStrictLocked drops the Strict sequences of uid's sections (nil: all
+// of them) that seq, the sequence of an accepted write that replaced them,
+// is strictly newer than: the gate's notes and the refresh's (batchStrict).
+// Runs under mu.
+func (n *nriGate) clearStrictLocked(uid types.UID, sections []string, seq sandboxpolicy.Seq) {
+	clearSeqs(n.mayStrict, uid, sections, seq)
+	clearSeqs(n.batchStrict, uid, sections, seq)
+}
+
+func clearSeqs(all map[types.UID]map[string][]sandboxpolicy.Seq, uid types.UID, sections []string, seq sandboxpolicy.Seq) {
+	m := all[uid]
+	if m == nil {
+		return
+	}
+	for section, seqs := range m {
+		if sections != nil && !slices.Contains(sections, section) {
+			continue
+		}
+		seqs = slices.DeleteFunc(seqs, func(old sandboxpolicy.Seq) bool { return seq.Compare(old) == sandboxpolicy.SeqNewer })
+		if len(seqs) == 0 {
+			delete(m, section)
+		} else {
+			m[section] = seqs
+		}
+	}
+	if len(m) == 0 {
+		delete(all, uid)
+	}
+}
+
+// noteRefreshStrict records, before a refresh's BindPodsAt writes them,
+// the Strict sections of the plans it sends, for every pod of the batch,
+// tracked by the gate or not (Copilot #1176 4799235745; rev-a round 7 LOW
+// 1 and 2): such a bind can raise a pod's binding to Strict without going
+// through the gate entry's plan, and the pod may join, or be released and
+// join again, while the write runs. A section is Strict when a policy of
+// the plan that has it enforces, or the plan's GateStrict names it. The
+// notes (batchStrict) clear only by an accepted write at a strictly newer
+// sequence; a pod the gate does not track is forgotten once the batch no
+// longer has it and no binding the refresh sent is left for it
+// (gate.sent): then the backend holds nothing of it, and it has no gate
+// entry for HeldMarkStrict to answer for.
+func (n *nriGate) noteRefreshStrict(pods []sandboxpolicy.PodBinding, seq sandboxpolicy.Seq) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.batchStrict == nil {
+		n.batchStrict = map[types.UID]map[string][]sandboxpolicy.Seq{}
+	}
+	inBatch := make(map[types.UID]bool, len(pods))
+	for _, p := range pods {
+		inBatch[p.PodUID] = true
+		for _, section := range strictSections(p.Plan) {
+			noteSeq(n.batchStrict, p.PodUID, section, seq)
+		}
+	}
+	n.gate.podMu.Lock()
+	for uid := range n.batchStrict {
+		// Kept while the backend may still hold a binding the refresh sent
+		// (gate.sent: cleared by an accepted unmark, a release or the gone
+		// proof), so an informer miss does not forget it (rev-a round 7b
+		// residual LOW).
+		if e := n.gate.pods[uid]; !inBatch[uid] && (e == nil || e.released) && len(n.gate.sent[uid]) == 0 {
+			delete(n.batchStrict, uid)
+		}
+	}
+	n.gate.podMu.Unlock()
+}
+
+// strictSections are the pod-bindable sections of plan that are Strict:
+// one a policy of the plan that has it enforces, or that GateStrict names.
+func strictSections(plan sandboxpolicy.Plan) []string {
+	var out []string
+	for _, section := range []string{sandboxpolicy.SectionPrivilege, sandboxpolicy.SectionNetwork, sandboxpolicy.SectionFile} {
+		has, enforced := false, false
+		for _, p := range plan.Policies {
+			in := section == sandboxpolicy.SectionPrivilege && p.Privilege != nil ||
+				section == sandboxpolicy.SectionNetwork && p.Network != nil ||
+				section == sandboxpolicy.SectionFile && p.File != nil
+			has = has || in
+			enforced = enforced || in && p.Mode == sandboxapi.ModeEnforce
+		}
+		if has && (enforced || plan.GateStrict[section]) {
+			out = append(out, section)
+		}
+	}
+	return out
+}
+
+// mark is the pod gate's JoinAndMark with mayStrict kept: the Strict
+// sections are noted before the job is queued; the Audit sections whose
+// mark was accepted (no error, not an adopted entry) are cleared after.
+func (n *nriGate) mark(ctx context.Context, sb gateSandbox, c sandboxpolicy.PodClassification, deadline time.Time) ([]sandboxpolicy.PodSectionResult, error) {
+	gateStrict := classificationPlan(c).GateStrict
+	n.mu.Lock()
+	m := n.metaLocked(sb.UID)
+	n.bumpLocked(m)
+	m.inFlight++
+	if sb.CgroupID != 0 {
+		for name, sec := range c.Sections {
+			if sec.Strict || gateStrict[name] {
+				n.noteStrictLocked(sb.UID, name, c.Seq)
+			}
+		}
+	}
+	n.mu.Unlock()
+	defer func() {
+		n.mu.Lock()
+		m := n.metaLocked(sb.UID)
+		n.bumpLocked(m)
+		m.inFlight--
+		n.mu.Unlock()
+	}()
+	res, err := n.gate.JoinAndMark(ctx, sb, c, deadline)
+	if err != nil {
+		return res, err
+	}
+	var accepted []string
+	for _, r := range res {
+		if sec, ok := c.Sections[r.Section]; ok && r.Err == nil && !sec.Strict && !gateStrict[r.Section] {
+			accepted = append(accepted, r.Section)
+		}
+	}
+	if len(accepted) > 0 {
+		n.mu.Lock()
+		n.clearStrictLocked(sb.UID, accepted, c.Seq)
+		n.mu.Unlock()
+	}
+	return res, err
+}
+
+type nriPayload struct {
+	pod sandboxpolicy.NRIPod
+	sb  startgate.Sandbox
+	// seq is the sequence of the pod's last classification here (its mark,
+	// or its last reclassification).
+	seq sandboxpolicy.Seq
+}
+
+var _ startgate.Gate = (*nriGate)(nil)
+
+// EnableNRIStartGate turns the NRI start gate on. While the build constant
+// is false (startgate.Buildable), it returns startgate.ErrNotBuildable and
+// changes nothing: no gate, no goroutine, no socket. Otherwise it checks
+// that node-agent shares the host PID namespace (HostPIDNamespace, by PID
+// namespace inode), enables the pod gate (enableStartGate, which refuses
+// once Start ran) and creates the plugin; Start runs it after the informers
+// synced. Call it once, before Start, from the goroutine that calls Start
+// (S3 review v3 R2).
+func (s *Service) EnableNRIStartGate(ctx context.Context) error {
+	if !startgate.Buildable() {
+		return startgate.ErrNotBuildable
+	}
+	return s.enableNRIStartGate(ctx, linuxHandleSyscalls, filepath.Join(host.HostRoot, "proc"), filepath.Join(host.HostRoot, "var/run/nri/nri.sock"))
+}
+
+func (s *Service) enableNRIStartGate(ctx context.Context, sys handleSyscalls, procRoot, socket string) error {
+	if s.Controller == nil || s.pods == nil || s.namespaces == nil {
+		return errors.New("start gate: needs a privilege, network or file section (the pod informers)")
+	}
+	syncer, ok := s.backend.(nriSyncer)
+	if !ok {
+		return errors.New("start gate: the backend has no NRI sync state")
+	}
+	if err := HostPIDNamespace(procRoot); err != nil {
+		return fmt.Errorf("start gate: %w", err)
+	}
+	n := s.newNRIGate(syncer, procRoot)
+	plugin, err := startgate.NewPlugin(n, startgate.Options{
+		SocketPath: socket,
+		OnAlert: func(a startgate.Alert) {
+			logger.L().Error("sandbox start gate alert", helpers.String("kind", a.Kind), helpers.String("key", a.Key), helpers.String("message", a.Message))
+		},
+		OnError: s.report,
+	})
+	if err != nil {
+		return err
+	}
+	if err := s.enableStartGate(ctx, sys); err != nil {
+		return err
+	}
+	n.gate = s.gate.Load()
+	s.nriGate = n
+	s.nriPlugin.Store(plugin)
+	return nil
+}
+
+// newNRIGate builds the gate's sources from the service: the informers (the
+// classification's Lookup), a bounded API GET for an informer miss (Fetch),
+// and the pod cgroup resolver with the learned layout.
+func (s *Service) newNRIGate(syncer nriSyncer, procRoot string) *nriGate {
+	n := &nriGate{s: s, sync: syncer, procRoot: procRoot, payloads: map[types.UID]nriPayload{}, alive: pidAlive, restartSurvival: func() bool { return RestartPinRoot() != "" }}
+	pods := s.pods.Core().V1().Pods().Lister()
+	namespaces := s.namespaces.Core().V1().Namespaces().Lister()
+	n.source = sandboxpolicy.PodSource{
+		InputEpoch: s.inputEpoch.Load,
+		Lookup: func(namespace, name string) (sandboxpolicy.PodFacts, bool) {
+			pod, err := pods.Pods(namespace).Get(name)
+			if err != nil {
+				return sandboxpolicy.PodFacts{}, false
+			}
+			ns, err := namespaces.Get(namespace)
+			if err != nil {
+				return sandboxpolicy.PodFacts{}, false
+			}
+			return podFacts(pod, ns.Labels), true
+		},
+		Fetch: func(ctx context.Context, namespace, name string) (sandboxpolicy.PodFacts, bool) {
+			pod, err := s.options.Kubernetes.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return sandboxpolicy.PodFacts{}, false
+			}
+			ns, err := s.options.Kubernetes.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
+			if err != nil {
+				return sandboxpolicy.PodFacts{}, false
+			}
+			return podFacts(pod, ns.Labels), true
+		},
+	}
+	n.resolve = func(pod podSandbox) (string, uint64, error) {
+		layout, known, _, _, _ := s.podCgroupLayout()
+		return newPodCgroupResolver(layout, known, procRoot, s.podCgroupID).resolve(pod)
+	}
+	return n
+}
+
+// podFacts is the classification's view of a pod: init, regular and
+// ephemeral containers, by kind.
+func podFacts(pod *corev1.Pod, namespaceLabels map[string]string) sandboxpolicy.PodFacts {
+	f := sandboxpolicy.PodFacts{UID: pod.UID, Labels: pod.Labels, Annotations: pod.Annotations, NamespaceLabels: namespaceLabels}
+	for _, c := range pod.Spec.InitContainers {
+		f.Containers = append(f.Containers, sandboxpolicy.PodContainer{Name: c.Name, Kind: "init"})
+	}
+	for _, c := range pod.Spec.Containers {
+		f.Containers = append(f.Containers, sandboxpolicy.PodContainer{Name: c.Name, Kind: "regular"})
+	}
+	for _, c := range pod.Spec.EphemeralContainers {
+		f.Containers = append(f.Containers, sandboxpolicy.PodContainer{Name: c.Name, Kind: "ephemeral"})
+	}
+	return f
+}
+
+func (n *nriGate) Classify(ctx context.Context, req sandboxpolicy.ClassifyRequest) sandboxpolicy.PodClassification {
+	return n.s.Controller.ClassifyPod(ctx, req, n.source)
+}
+
+// toGate converts the plugin's sandbox. Static follows ClassifyPod's rule: the
+// payload's kubernetes.io/config.source is set and is not "api". Only a static
+// pod's entry may be correlated with a mirror pod (staticPodMirrors), so a
+// missing or "api" source never correlates.
+func toGate(sb startgate.Sandbox) gateSandbox {
+	src := sb.Annotations[configSourceAnnotation]
+	return gateSandbox{UID: sb.UID, Namespace: sb.Namespace, Name: sb.Name, SandboxID: sb.ID, CgroupID: sb.CgroupID, CgroupPath: sb.CgroupPath, Static: src != "" && src != "api"}
+}
+
+// Sandbox resolves the payload's pod cgroup. A joined sandbox keeps the
+// cgroup of its join (its pause process may be gone by RemovePodSandbox),
+// and its known path: the entry's own, or the one a mark noted for that
+// cgroup (markedPaths, as followSurvivorLocked; CodeRabbit #1176
+// 4810415593: an empty path would overwrite it at the next mark).
+func (n *nriGate) Sandbox(pod *api.PodSandbox) (startgate.Sandbox, error) {
+	sb := startgate.Sandbox{UID: types.UID(pod.GetUid()), Namespace: pod.GetNamespace(), Name: pod.GetName(), ID: pod.GetId(), Annotations: pod.GetAnnotations()}
+	n.gate.podMu.Lock()
+	if p := n.gate.pods[sb.UID]; p != nil && !p.released {
+		if id := p.sandboxes[sb.ID]; id != 0 {
+			sb.CgroupID = id
+			if p.sandbox.CgroupID == id {
+				sb.CgroupPath = p.sandbox.CgroupPath
+			} else {
+				sb.CgroupPath = p.markedPaths[id]
+			}
+		}
+	}
+	n.gate.podMu.Unlock()
+	if sb.CgroupID != 0 {
+		return sb, nil
+	}
+	var qos corev1.PodQOSClass
+	if p, err := n.s.pods.Core().V1().Pods().Lister().Pods(sb.Namespace).Get(sb.Name); err == nil && p.UID == sb.UID {
+		qos = p.Status.QOSClass
+	}
+	path, id, err := n.resolve(podSandbox{UID: sb.UID, QoS: qos, CgroupParent: pod.GetLinux().GetCgroupParent(), PausePID: pod.GetPid()})
+	if err != nil {
+		return sb, fmt.Errorf("pod cgroup of sandbox %s: %w", sb.ID, err)
+	}
+	sb.CgroupID, sb.CgroupPath = id, path
+	return sb, nil
+}
+
+func (n *nriGate) JoinAndMark(ctx context.Context, sb startgate.Sandbox, c sandboxpolicy.PodClassification, deadline time.Time) ([]sandboxpolicy.PodSectionResult, error) {
+	res, err := n.mark(ctx, toGate(sb), c, deadline)
+	// A removed sandbox's mark stores no payload: its release may have
+	// moved the payload to a surviving sandbox (rev-a round 6 LOW 2). That
+	// is ErrSandboxRemoved (the gate wrote nothing), or a sandbox
+	// tombstoned meanwhile, decided under the lock with the store: a mark
+	// that timed out while RemovePodSandbox ran returns a timeout, not
+	// ErrSandboxRemoved (rev-a round 6b residual LOW).
+	//
+	// The payload's memo is the mark's sequence only when the mark is a
+	// definitive outcome, by reclassifyUnbound's rule (every section nil or
+	// ErrPolicyEntry): a failed one stays eligible for the refresh's
+	// reclassification at that same sequence (CodeRabbit #1176 4810415611).
+	if sb.CgroupID != 0 && !errors.Is(err, errSandboxRemoved) {
+		memo := c.Seq
+		if err != nil || len(res) == 0 || slices.ContainsFunc(res, func(r sandboxpolicy.PodSectionResult) bool {
+			return r.Err != nil && !errors.Is(r.Err, sandboxpolicy.ErrPolicyEntry)
+		}) {
+			memo = sandboxpolicy.Seq{}
+		}
+		n.mu.Lock()
+		n.gate.podMu.Lock()
+		removed := n.gate.tombstonedLocked(sb.ID)
+		n.gate.podMu.Unlock()
+		if !removed {
+			n.payloads[sb.UID] = nriPayload{pod: sandboxpolicy.NRIPod{UID: sb.UID, Namespace: sb.Namespace, Name: sb.Name, Annotations: sb.Annotations}, sb: sb, seq: memo}
+			n.bumpLocked(n.metaLocked(sb.UID))
+		}
+		n.mu.Unlock()
+	}
+	return res, err
+}
+
+func (n *nriGate) JoinUnselected(sb startgate.Sandbox) error {
+	return n.gate.JoinUnselected(toGate(sb))
+}
+
+// PauseAlive reports whether the sandbox's pause process exists. A PID of
+// 0 is not alive. The process is looked up in node-agent's PID namespace,
+// which Registration checked is the host's.
+func (n *nriGate) PauseAlive(pod *api.PodSandbox) bool {
+	return pod.GetPid() != 0 && n.alive(pod.GetPid())
+}
+
+// pidAlive reports whether pid names a process: only ESRCH says it does
+// not; any other answer (a permission error, a lack of pidfd support) says
+// it may, which keeps the sandbox live (fail-closed).
+func pidAlive(pid uint32) bool { return pidAliveWith(unix.PidfdOpen, pid) }
+
+// pidAliveWith is pidAlive with the pidfd_open call injected (tests).
+func pidAliveWith(pidfdOpen func(pid, flags int) (int, error), pid uint32) bool {
+	fd, err := pidfdOpen(int(pid), 0)
+	if err != nil {
+		return !errors.Is(err, unix.ESRCH)
+	}
+	_ = unix.Close(fd)
+	return true
+}
+
+// HoldsMark reports whether the gate holds a mark or binding for the pod
+// that an unmark must remove: a plan (a mark) in its entry, or a binding a
+// refresh sent that the backend may still hold (gate.sent; Copilot #1176
+// 4800270715: a refresh can bind the pod before it has an NRI plan, and
+// Unmark must then remove that binding, not report success with nothing
+// done). The pod gate's Unmark unmarks every such owner cgroup.
+func (n *nriGate) HoldsMark(uid types.UID) bool {
+	n.gate.podMu.Lock()
+	defer n.gate.podMu.Unlock()
+	p := n.gate.pods[uid]
+	return p != nil && !p.released && len(p.plan.Policies) > 0 || len(n.gate.sent[uid]) > 0
+}
+
+// HeldMarkStrict reports whether the mark held for the pod may be Strict
+// for some section: the plan the gate holds is Strict, or a Strict plan
+// sent for it was not proven replaced (mayStrict, round 3d); known is false
+// when the gate holds no plan (no entry, a released pod, or no plan).
+func (n *nriGate) HeldMarkStrict(uid types.UID) (strict, known bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.gate.podMu.Lock()
+	defer n.gate.podMu.Unlock()
+	p := n.gate.pods[uid]
+	if p == nil || p.released || len(p.plan.Policies) == 0 {
+		return false, false
+	}
+	return planStrict(p.plan) || len(n.mayStrict[uid]) > 0 || len(n.batchStrict[uid]) > 0, true
+}
+
+// planStrict reports whether a held plan is Strict for some section: a
+// policy in enforce mode, or a section its GateStrict names (an Audit policy
+// with an enforce rule or default override), as the backend classes the
+// mark (igbackend nodeOwner strict). It errs Strict for an enforce policy
+// whose only section is http, which a mark plan does not carry.
+func planStrict(plan sandboxpolicy.Plan) bool {
+	if slices.Contains(slices.Collect(maps.Values(plan.GateStrict)), true) {
+		return true
+	}
+	return slices.ContainsFunc(plan.Policies, func(p sandboxpolicy.CompiledPolicy) bool { return p.Mode == sandboxapi.ModeEnforce })
+}
+
+// Unmark removes the mark the gate holds for the pod (an older
+// classification's plan); nil when it holds none.
+func (n *nriGate) Unmark(ctx context.Context, sb startgate.Sandbox, seq sandboxpolicy.Seq, deadline time.Time) error {
+	if !n.HoldsMark(sb.UID) {
+		return nil
+	}
+	n.mu.Lock()
+	gen := n.metaLocked(sb.UID).gen
+	n.mu.Unlock()
+	if err := n.gate.Unmark(ctx, toGate(sb), seq, deadline); err != nil {
+		return err
+	}
+	if n.unmarked != nil {
+		n.unmarked(sb.UID)
+	}
+	// Unselected and unmarked: nothing left to reclassify (S5 review v1 F6),
+	// unless a mark started or stored its payload meanwhile: that payload
+	// is the new mark's, and the refresh must keep tracking it (Copilot
+	// #1176 4796599256). The accepted unmark replaced every Strict plan
+	// older than seq, whatever the order (clearStrictLocked).
+	n.mu.Lock()
+	if m := n.metaLocked(sb.UID); m.gen == gen && m.inFlight == 0 {
+		delete(n.payloads, sb.UID)
+	}
+	n.clearStrictLocked(sb.UID, nil, seq)
+	n.mu.Unlock()
+	return nil
+}
+
+func (n *nriGate) HoldUntilConfirmed(ctx context.Context, sb startgate.Sandbox, c sandboxpolicy.PodClassification, deadline time.Time) ([]sandboxpolicy.PodSectionConfirmation, error) {
+	return n.gate.HoldUntilConfirmed(ctx, sb.UID, sb.ID, c, deadline)
+}
+
+// ReleaseSandbox releases the sandbox (podGate.ReleaseSandbox) and reports
+// whether the pod has no live joined sandbox left (last), whatever the
+// release's error: the plugin keeps a surviving sandbox's status
+// (CodeRabbit #1176 4810415652).
+func (n *nriGate) ReleaseSandbox(ctx context.Context, sb startgate.Sandbox, deadline time.Time) (last bool, err error) {
+	err = n.gate.ReleaseSandbox(ctx, toGate(sb), deadline)
+	// Decided under both locks, with no mark in flight: a new sandbox's
+	// mark either joined first (the entry is no longer released) or has
+	// not noted yet (Copilot #1176 4796599256; round 3d review LOW 1).
+	n.mu.Lock()
+	n.gate.podMu.Lock()
+	p := n.gate.pods[sb.UID]
+	released := p == nil || p.released
+	if !released {
+		n.followSurvivorLocked(sb, p)
+	}
+	n.gate.podMu.Unlock()
+	if released {
+		n.dropPodLocked(sb.UID)
+	}
+	n.mu.Unlock()
+	return released, err
+}
+
+// followSurvivorLocked moves the pod's payload off removed, a sandbox
+// that was not the pod's last, to a surviving joined sandbox (Copilot #1176
+// 4797638483): with the removed one, every refresh write would fail with
+// ErrSandboxRemoved, and an NRI-only pod would keep its old mark. The
+// survivor must have a known cgroup and a known path for it (rev-a round 6
+// LOW 1: an empty path would be copied into the entry by the next mark and
+// the backend would refuse it): a survivor on the entry's own cgroup (its
+// path) first, then one whose cgroup a mark noted (markedPaths); the lowest
+// sandbox ID of each kind, so the choice is stable. With none, the payload
+// stays where it was (fail-closed: its writes fail until the pod's next
+// sandbox event replaces it). The payload's memo and backoff are kept, and
+// no generation moves: this is the same pod and the same mark. Runs under
+// mu and gate.podMu.
+func (n *nriGate) followSurvivorLocked(removed startgate.Sandbox, e *gatePod) {
+	q, ok := n.payloads[removed.UID]
+	if !ok || q.sb.ID != removed.ID {
+		return
+	}
+	pathOf := func(cgroup uint64, own bool) string {
+		if own {
+			if e.sandbox.CgroupID == cgroup {
+				return e.sandbox.CgroupPath
+			}
+			return ""
+		}
+		return e.markedPaths[cgroup]
+	}
+	for _, own := range []bool{true, false} {
+		for _, id := range slices.Sorted(maps.Keys(e.sandboxes)) {
+			cgroup := e.sandboxes[id]
+			if id == removed.ID || cgroup == 0 || n.gate.tombstonedLocked(id) {
+				continue
+			}
+			path := pathOf(cgroup, own)
+			if path == "" {
+				continue
+			}
+			q.sb.ID, q.sb.CgroupID, q.sb.CgroupPath = id, cgroup, path
+			n.payloads[removed.UID] = q
+			return
+		}
+	}
+}
+
+func (n *nriGate) SetNRISynced(epoch uint64, proven map[uint64]bool) {
+	n.sync.SetNRISynced(epoch, proven)
+	// A converged refresh retires the previous run's pending marks the
+	// proof covers (Settle): run one now rather than at the next tick, so
+	// the containers AdoptedStrict refuses meanwhile wait less (Copilot
+	// #1176 4802130614). Non-blocking.
+	if n.s != nil {
+		n.s.queueRefresh()
+	}
+}
+
+// adoptedPendingReader is the backend's read-back of a previous run's
+// pending marks (sandboxpolicy.AdoptedPendingReader): whether the one on
+// cgroup is Strict and not yet retired.
+type adoptedPendingReader interface {
+	AdoptedPending(cgroupID uint64, deadline time.Time) (strict bool, err error)
+}
+
+// AdoptedStrict reports whether a previous run's Strict pending mark is on
+// the sandbox's pod cgroup (startgate.Gate). A backend that cannot tell, or
+// does not answer by deadline, is an error (fail-closed). It takes no lock
+// of the gate's.
+func (n *nriGate) AdoptedStrict(sb startgate.Sandbox, deadline time.Time) (bool, error) {
+	r, ok := n.sync.(adoptedPendingReader)
+	if !ok {
+		return false, errors.New("the backend cannot report a previous run's pending marks")
+	}
+	return r.AdoptedPending(sb.CgroupID, deadline)
+}
+func (n *nriGate) SetNRIDisconnected(epoch uint64) { n.sync.SetNRIDisconnected(epoch) }
+
+// SetNRISyncSeq passes Synchronize's classification sequence to the
+// backend's pod gates (owner batch 12). A backend that does not take it
+// gets no proof: no Audit write retires an inherited Strict pending mark
+// (fail-closed).
+func (n *nriGate) SetNRISyncSeq(epoch uint64, seq sandboxpolicy.Seq) {
+	if q, ok := n.sync.(sandboxpolicy.NRISyncSequencer); ok {
+		q.SetNRISyncSeq(epoch, seq)
+	}
+}
+
+// ClassificationSeq is the sequence a classification starting now would
+// carry at the least: ClassifyPod of no pod (a lookup miss, Unknown) reads
+// the snapshot's configSeq and then the input epoch, as every
+// classification does, and returns them with no I/O (no Fetch). Both are
+// monotonic, so every later classification is at or after it.
+func (n *nriGate) ClassificationSeq(ctx context.Context) sandboxpolicy.Seq {
+	return n.s.Controller.ClassifyPod(ctx, sandboxpolicy.ClassifyRequest{}, sandboxpolicy.PodSource{
+		InputEpoch: n.source.InputEpoch,
+		Lookup:     func(string, string) (sandboxpolicy.PodFacts, bool) { return sandboxpolicy.PodFacts{}, false },
+	}).Seq
+}
+
+// Registration is the node-level registration gate (design §6, v5): the
+// pod gate is enabled (enableStartGate, with its cgroup-gone self-test),
+// node-agent shares the host PID namespace, restart survival is on (a mark
+// must outlive node-agent), and the informers synced once. The lifetime
+// lock (L2) and the lift marker belong to S6, which adds them here; the
+// build constant keeps the gate off until S9, after S6.
+func (n *nriGate) Registration() error {
+	if n.gate == nil || n.s.gate.Load() != n.gate {
+		return errors.New("the pod gate is not enabled")
+	}
+	if err := HostPIDNamespace(n.procRoot); err != nil {
+		return err
+	}
+	if !n.restartSurvival() {
+		return errors.New("restart survival is off (no BPF filesystem)")
+	}
+	if !n.s.pods.Core().V1().Pods().Informer().HasSynced() || !n.s.namespaces.Core().V1().Namespaces().Informer().HasSynced() {
+		return errors.New("the pod and namespace informers have not synced")
+	}
+	return nil
+}
+
+// reclassifyUnbound reclassifies the marked pods (those with a payload)
+// that the refresh's bind does not send with a plan (bound):
+//   - a pod the API never lists (S3 review v1 LOW 7): the refresh never
+//     sends it at a newer sequence, so it would keep its last NRI plan;
+//   - a pod the API lists with no plan (S5 review v2 N1): its policy was
+//     deleted, set to off, or no longer matches its labels. BindPodsAt
+//     keeps a start gate record that is missing from its list, so only
+//     this unmarks it.
+//
+// A Selected pod is marked at the new classification, an Unselected one,
+// or a Selected one that is not Strict and has no section a mark holds,
+// unmarked (which drops its payload), and an Unknown one keeps its mark
+// (fail-closed). A pod whose gate entry prune removed is dropped. The refresh stays bounded (S5 review v1 F6): a pod is
+// reclassified only when the refresh's sequence (seq: configSeq and input
+// epoch) differs from its payload's memo, and the whole pass stops at
+// reclassifyBudget. The memo advances only on a definitive outcome (S5
+// review v3 V3-1, V3-2): an unmark succeeded, or a Selected pod's mark
+// succeeded in every section (or it is Strict with no section to mark). An Unknown classification (often a transient GET failure, or the
+// budget expiring mid-GET), a write error, a section's mark failure, or a
+// budget cut-off leaves the memo unchanged, so the next refresh tries the
+// pod again. (For a failed section of a Selected pod, merge would also
+// send the entry's new plan in the next BindPodsAt while the refresh
+// sequence is not newer than the entry's; the retry here does not rely on
+// it.)
+func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]bool, seq sandboxpolicy.Seq) {
+	n.mu.Lock()
+	var todo []nriPayload
+	// A pod with no gate entry is dead (prune proved its cgroups gone
+	// after a missed RemovePodSandbox): it has no mark to reclassify.
+	// Both locks are held, so a concurrent join, which creates the entry
+	// before it stores its payload, is never dropped (Copilot round 1).
+	n.gate.podMu.Lock()
+	// A mark in flight keeps the pod (dropPodLocked): it may note before
+	// it joins (round 3d review LOW 2).
+	for _, uids := range [][]types.UID{slices.Collect(maps.Keys(n.payloads)), slices.Collect(maps.Keys(n.mayStrict)), slices.Collect(maps.Keys(n.meta))} {
+		for _, uid := range uids {
+			if n.gate.pods[uid] == nil {
+				n.dropPodLocked(uid)
+			}
+		}
+	}
+	// A pod kept only for a mark in flight is not reclassified: that would
+	// join it again.
+	for uid, p := range n.payloads {
+		if !bound[uid] && p.seq != seq && n.gate.pods[uid] != nil {
+			todo = append(todo, p)
+		}
+	}
+	n.gate.podMu.Unlock()
+	n.mu.Unlock()
+	if len(todo) == 0 {
+		return
+	}
+	deadline := time.Now().Add(reclassifyBudget)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	for _, p := range todo {
+		if !time.Now().Before(deadline) {
+			n.s.report(fmt.Errorf("start gate: reclassification stopped at its %v budget; the rest waits for the next refresh", reclassifyBudget))
+			return
+		}
+		c := n.Classify(ctx, sandboxpolicy.ClassifyRequest{Pod: p.pod})
+		var err error
+		switch c.Class {
+		case sandboxpolicy.PodSelected:
+			if len(c.Sections) > 0 {
+				var results []sandboxpolicy.PodSectionResult
+				results, err = n.mark(ctx, toGate(p.sb), c, deadline)
+				for _, r := range results {
+					if err == nil && r.Err != nil && !errors.Is(r.Err, sandboxpolicy.ErrPolicyEntry) {
+						err = fmt.Errorf("section %s: %w", r.Section, r.Err)
+					}
+				}
+			} else if !c.Strict {
+				// Audit or http only (batch 7 F2): no section a pod mark
+				// holds, so an older mark goes, as for an Unselected pod
+				// (Copilot round 1). A Strict one keeps its mark
+				// (fail-closed): the plugin refuses it (D1).
+				err = n.Unmark(ctx, p.sb, c.Seq, deadline)
+			}
+		case sandboxpolicy.PodUnselected:
+			err = n.Unmark(ctx, p.sb, c.Seq, deadline)
+		default:
+			// Unknown: the mark stays (fail-closed) and so does the memo.
+			continue
+		}
+		if err != nil {
+			if !errors.Is(err, errSandboxRemoved) {
+				n.s.report(fmt.Errorf("start gate: reclassifying pod %s/%s: %w", p.pod.Namespace, p.pod.Name, err))
+			}
+			continue
+		}
+		n.mu.Lock()
+		if q, ok := n.payloads[p.pod.UID]; ok && q.sb.ID == p.sb.ID {
+			q.seq = seq
+			n.payloads[p.pod.UID] = q
+		}
+		n.mu.Unlock()
+	}
+}
+
+// startGateStatus is the plugin's per-pod start-gate state (nil with the
+// gate off).
+func (s *Service) startGateStatus() []startgate.PodStatus {
+	if p := s.nriPlugin.Load(); p != nil {
+		return p.Status()
+	}
+	return nil
+}
+
+// startGateEvicted is the plugin's evicted status entries (0 with the gate
+// off).
+func (s *Service) startGateEvicted() uint64 {
+	if p := s.nriPlugin.Load(); p != nil {
+		return p.Evicted()
+	}
+	return 0
+}
+
+// startGateStatusLimit bounds the pods one condition lists.
+const startGateStatusLimit = 20
+
+// startGateStatusWriter adds the start-gate state of the pods a policy
+// selects to its node status (S7): one condition, StartGatePods, False,
+// listing pending, faulted, not start-gated and Audit-degraded pods. It
+// comes from the plugin's own decisions, never from slot counters, and it
+// claims no protection: Confirmed pods are not listed and the condition is
+// never True. With the gate off (no states) the report passes unchanged.
+type startGateStatusWriter struct {
+	inner  sandboxpolicy.StatusWriter
+	states func() []startgate.PodStatus
+	// evicted counts the entries the plugin evicted when its status was
+	// full (nil: none).
+	evicted func() uint64
+}
+
+func (w startGateStatusWriter) WriteStatus(ctx context.Context, report *sandboxapi.SandboxPolicyNodeStatus) error {
+	var states []startgate.PodStatus
+	var evicted uint64
+	if report != nil && report.Status != nil {
+		if w.states != nil {
+			for _, st := range w.states() {
+				if slices.Contains(st.Policies, report.Spec.PolicyRef.UID) {
+					states = append(states, st)
+				}
+			}
+		}
+		if w.evicted != nil {
+			evicted = w.evicted()
+		}
+	}
+	// The overflow notice goes on every policy's report, even one whose
+	// entries were all evicted (S5 review v2 N5).
+	if len(states) == 0 && evicted == 0 {
+		return w.inner.WriteStatus(ctx, report)
+	}
+	out := report.DeepCopy()
+	// The status keeps the first api.MaxStatusDiagnosticLength runes of a
+	// message: the head and the overflow notice are reserved first, and a
+	// pod entry is added only while the "and N more" after it still fits
+	// (CodeRabbit #1176 4810415622).
+	head := fmt.Sprintf("%d pods selected by this policy were not confirmed by the start gate at its last decision: ", len(states))
+	var notice string
+	budget := sandboxapi.MaxStatusDiagnosticLength - utf8.RuneCountInString(head)
+	if evicted > 0 {
+		notice = fmt.Sprintf("the node's start-gate status overflowed: %d older entries evicted, so pods of this policy may be missing from this list", evicted)
+		budget -= utf8.RuneCountInString(notice) + len("; ")
+	}
+	more := func(n int) string { return fmt.Sprintf("and %d more", n) }
+	parts := make([]string, 0, min(len(states), startGateStatusLimit)+2)
+	used := 0 // runes of strings.Join(parts, "; ")
+	for i, st := range states {
+		entry := fmt.Sprintf("%s/%s: %s (%s)", st.Namespace, st.Name, st.State, st.Reason)
+		size := used + utf8.RuneCountInString(entry)
+		if len(parts) > 0 {
+			size += len("; ")
+		}
+		need := size
+		if rest := len(states) - i - 1; rest > 0 {
+			need += len("; ") + utf8.RuneCountInString(more(rest))
+		}
+		if i == startGateStatusLimit || need > budget {
+			parts = append(parts, more(len(states)-i))
+			break
+		}
+		parts, used = append(parts, entry), size
+	}
+	if notice != "" {
+		parts = append(parts, notice)
+	}
+	out.Status.Conditions = append(out.Status.Conditions, metav1.Condition{
+		Type: "StartGatePods", Status: metav1.ConditionFalse, Reason: "StartGateStates",
+		Message:            head + strings.Join(parts, "; "),
+		LastTransitionTime: out.Status.LastReported,
+	})
+	return w.inner.WriteStatus(ctx, out)
+}

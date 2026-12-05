@@ -935,12 +935,20 @@ func TestCapConditionsKeepsExecLoaderAllowedOverRootMismatch(t *testing.T) {
 	if !loader || mismatch {
 		t.Fatalf("ExecLoaderAllowed must survive and ExecRootMismatch go first: %+v", got)
 	}
-	// ExecMappingsNotEnforceable ranks below ExecLoaderAllowed: with every
-	// condition present it is the first one cut after ExecRootMismatch.
+	// ExecMappingsNotEnforceable ranks below ExecLoaderAllowed, so it never
+	// pushes it out. Both report an exec gap now, so both rank above the
+	// restart durability conditions (Copilot round 5 review LOW): with
+	// every condition present, those are cut first.
+	if slices.Index(conditionPriority, "ExecMappingsNotEnforceable") < slices.Index(conditionPriority, "ExecLoaderAllowed") {
+		t.Fatal("ExecMappingsNotEnforceable must rank below ExecLoaderAllowed")
+	}
+	var mappings, restart bool
 	for _, c := range got {
-		if c.Type == "ExecMappingsNotEnforceable" {
-			t.Fatalf("ExecMappingsNotEnforceable must not push ExecLoaderAllowed out: %+v", got)
-		}
+		mappings = mappings || c.Type == "ExecMappingsNotEnforceable"
+		restart = restart || c.Type == "RestartSurvival"
+	}
+	if !mappings || restart {
+		t.Fatalf("an exec gap was cut while RestartSurvival survived: %+v", got)
 	}
 }
 

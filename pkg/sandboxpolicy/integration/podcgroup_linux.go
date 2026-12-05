@@ -66,17 +66,45 @@ func readPauseCgroup(pid uint32, read func() ([]byte, error)) (data []byte, err 
 }
 
 // HostPIDNamespace checks that procRoot is a procfs of node-agent's own PID
-// namespace: procRoot/self resolves to os.Getpid(). readPauseCgroup takes
-// its pidfd in node-agent's PID namespace and reads through procRoot, so
-// both must name the same processes (hostPID). S5 calls it before it wires
-// the pod cgroup resolver.
+// namespace: procRoot/self resolves to os.Getpid(), and the NSpid line of
+// procRoot/self/status, which lists this process's PIDs from the procfs's
+// own PID namespace down to the process's, has exactly one level, that
+// PID. A procfs of an ancestor namespace lists more levels even when the
+// numbers coincide; procRoot/self/ns/pid cannot prove it, since it names
+// the caller's namespace whichever procfs it is read through (Copilot
+// #1176 4800270766). NSpid needs no access to another process (unlike
+// procRoot/1/ns/pid). A procfs that cannot prove it (no NSpid) is refused.
+// readPauseCgroup takes its pidfd in node-agent's PID namespace and reads
+// through procRoot, so both must name the same processes (hostPID). S5
+// calls it before it wires the pod cgroup resolver, and again at every NRI
+// registration.
 func HostPIDNamespace(procRoot string) error {
+	return samePIDNamespace(procRoot)
+}
+
+// samePIDNamespace is HostPIDNamespace.
+func samePIDNamespace(procRoot string) error {
+	pid := strconv.Itoa(os.Getpid())
 	self, err := os.Readlink(filepath.Join(procRoot, "self"))
 	if err != nil {
 		return fmt.Errorf("%s/self: %w", procRoot, err)
 	}
-	if self != strconv.Itoa(os.Getpid()) {
-		return fmt.Errorf("%s/self is %q, not this process (%d): not node-agent's PID namespace", procRoot, self, os.Getpid())
+	if self != pid {
+		return fmt.Errorf("%s/self is %q, not this process (%s): not node-agent's PID namespace", procRoot, self, pid)
 	}
-	return nil
+	status, err := os.ReadFile(filepath.Join(procRoot, "self/status"))
+	if err != nil {
+		return fmt.Errorf("%s/self/status: %w", procRoot, err)
+	}
+	for line := range strings.Lines(string(status)) {
+		levels, ok := strings.CutPrefix(line, "NSpid:")
+		if !ok {
+			continue
+		}
+		if f := strings.Fields(levels); len(f) != 1 || f[0] != pid {
+			return fmt.Errorf("%s/self/status NSpid is %v, not just this process's %s: not node-agent's PID namespace", procRoot, f, pid)
+		}
+		return nil
+	}
+	return fmt.Errorf("%s/self/status has no NSpid line: cannot prove it is node-agent's PID namespace", procRoot)
 }
