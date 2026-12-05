@@ -329,7 +329,7 @@ func TestHostPIDNamespace(t *testing.T) {
 	if err := os.Symlink("1", filepath.Join(other, "self")); err != nil {
 		t.Fatal(err)
 	}
-	if err := HostPIDNamespace(other); err == nil || !strings.Contains(err.Error(), "not node-agent's PID namespace") {
+	if err := samePIDNamespace(other); err == nil || !strings.Contains(err.Error(), "not node-agent's PID namespace") {
 		t.Fatalf("another PID namespace: %v", err)
 	}
 	if err := HostPIDNamespace(t.TempDir()); err == nil {
