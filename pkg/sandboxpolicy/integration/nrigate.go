@@ -304,17 +304,23 @@ type nriPayload struct {
 	// seq is the sequence of the pod's last classification here (its mark,
 	// or its last definitive reclassification).
 	seq sandboxpolicy.Seq
-	// fails counts the pod's failed marks or unmarks in a row at failSeq,
-	// and retryAt is the earliest time of the next try (S5 review v4 V4-2).
-	// A definitive outcome, an Unknown classification or a new mark clears
-	// them.
+	// fails counts the pod's failed marks or unmarks in a row of one
+	// outcome, failKey, and retryAt is the earliest time of the next try
+	// (S5 review v4 V4-2). A definitive outcome, an Unknown classification,
+	// a refusal as stale or a new mark clears them.
 	fails   int
-	failSeq sandboxpolicy.Seq
 	retryAt time.Time
 	// failKey is the outcome that failed (outcomeKey): the backoff holds
 	// only while a new classification gives the same one (Copilot #1178
-	// 4792363978).
-	failKey string
+	// 4792363978). It is the history's only identity: the refresh
+	// sequence moves at every refresh, changed or not (configSeq), so a
+	// sequence in it would restart the schedule each time (CodeRabbit
+	// #1178 4811231571). failCgroup is the target the write failed on (the
+	// payload's cgroup then): a payload moved to another cgroup
+	// (followSurvivorLocked) is a new write, tried at once (rev-a #1178
+	// review LOW 1).
+	failKey    string
+	failCgroup uint64
 }
 
 // outcomeKey identifies what a reclassification writes: the class, the
@@ -327,15 +333,15 @@ func outcomeKey(c sandboxpolicy.PodClassification) string {
 // unmark).
 var unselectedKey = outcomeKey(sandboxpolicy.PodClassification{Class: sandboxpolicy.PodUnselected})
 
-// backingOff reports whether a write of outcome key for the pod at seq
-// waits for the reclassification's backoff (reclassifyUnbound). The
-// refresh's unmarkDeselected asks it too, so a failing unmark of a pod the
-// API lists is throttled on both paths (Copilot #1178 4792364036).
-func (n *nriGate) backingOff(uid types.UID, seq sandboxpolicy.Seq, key string) bool {
+// backingOff reports whether a write of outcome key for the pod waits for
+// the reclassification's backoff (reclassifyUnbound). The refresh's
+// unmarkDeselected asks it too, so a failing unmark of a pod the API lists
+// is throttled on both paths (Copilot #1178 4792364036).
+func (n *nriGate) backingOff(uid types.UID, key string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	p, ok := n.payloads[uid]
-	return ok && p.fails > 0 && p.failSeq == seq && p.failKey == key && n.now().Before(p.retryAt)
+	return ok && p.fails > 0 && p.failKey == key && p.failCgroup == p.sb.CgroupID && n.now().Before(p.retryAt)
 }
 
 var _ startgate.Gate = (*nriGate)(nil)
@@ -791,15 +797,21 @@ func (n *nriGate) Registration() error {
 // it.)
 //
 // A pod whose Audit mark or unmark keeps failing (a write error or a
-// section's mark failure) at one sequence, with one outcome, backs off (S5
-// review v4 V4-2): the first retry runs on the next refresh, later ones
-// wait reclassifyBackoffMin, doubling up to reclassifyBackoffMax. This
-// thins its error reports and writes while nothing changed; any sequence
-// change (a policy change, or any container event on the node, which moves
-// the input epoch) retries at once and restarts the schedule. A pod in
-// backoff is still classified on every refresh, and a different outcome
-// (say, API labels that now select a Strict policy, which moves no
-// sequence) is written at once (Copilot #1178 4792363978). The refresh's
+// section's mark failure) with one outcome backs off (S5 review v4 V4-2):
+// the first retry runs on the next refresh, later ones wait
+// reclassifyBackoffMin, doubling up to reclassifyBackoffMax. This thins
+// its error reports and writes while nothing changed. The history is keyed
+// by the outcome (outcomeKey: class, strictness and the section plans'
+// digests) and its target cgroup (a payload moved to another cgroup
+// retries at once), not by the refresh sequence, which every refresh moves even
+// when nothing changed (CodeRabbit #1178 4811231571): a refresh, or a
+// container event elsewhere, keeps the schedule; a change of the pod's
+// policies or inputs that changes what is written (a new digest, class or
+// strictness) is a new outcome, written at once with no backoff. A pod in
+// backoff is still classified on every refresh, so such a change is seen
+// at the next one (Copilot #1178 4792363978). A write refused as stale
+// (ErrStaleSequence only: a newer classification wrote the pod) does not
+// back off: its retry at the next, newer sequence is what resolves it. The refresh's
 // unmarkDeselected shares the backoff of a failed unmark (backingOff;
 // Copilot #1178 4792364036). Neither failure it covers weakens a pod: a
 // failed Audit mark leaves an Audit or stricter mark, and a failed unmark
@@ -854,7 +866,7 @@ func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]boo
 		// that failed waits (Copilot #1178 4792363978).
 		c := n.Classify(ctx, sandboxpolicy.ClassifyRequest{Pod: p.pod})
 		key := outcomeKey(c)
-		if c.Class != sandboxpolicy.PodUnknown && n.backingOff(p.pod.UID, seq, key) {
+		if c.Class != sandboxpolicy.PodUnknown && n.backingOff(p.pod.UID, key) {
 			continue
 		}
 		var err error
@@ -863,9 +875,13 @@ func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]boo
 			if len(c.Sections) > 0 {
 				var results []sandboxpolicy.PodSectionResult
 				results, err = n.mark(ctx, toGate(p.sb), c, deadline)
+				// Every failed section counts (Copilot #1178 4811386257,
+				// CodeRabbit 4811426290): a stale refusal in one section
+				// must not hide another's write error from the backoff
+				// (OnlyStale holds only when all of them are stale).
 				for _, r := range results {
-					if err == nil && r.Err != nil && !errors.Is(r.Err, sandboxpolicy.ErrPolicyEntry) {
-						err = fmt.Errorf("section %s: %w", r.Section, r.Err)
+					if r.Err != nil && !errors.Is(r.Err, sandboxpolicy.ErrPolicyEntry) {
+						err = errors.Join(err, fmt.Errorf("section %s: %w", r.Section, r.Err))
 					}
 				}
 			} else if !c.Strict || c.Shape == 0 {
@@ -887,7 +903,7 @@ func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]boo
 			// the next refresh, with no backoff (S5b review v1 B1).
 			n.mu.Lock()
 			if q, ok := n.payloads[p.pod.UID]; ok && q.sb.ID == p.sb.ID {
-				q.fails, q.failSeq, q.retryAt, q.failKey = 0, sandboxpolicy.Seq{}, time.Time{}, ""
+				q.fails, q.retryAt, q.failKey = 0, time.Time{}, ""
 				n.payloads[p.pod.UID] = q
 			}
 			n.mu.Unlock()
@@ -899,19 +915,20 @@ func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]boo
 		n.mu.Lock()
 		if q, ok := n.payloads[p.pod.UID]; ok && q.sb.ID == p.sb.ID {
 			if err == nil {
-				q.seq, q.fails, q.failSeq, q.retryAt, q.failKey = seq, 0, sandboxpolicy.Seq{}, time.Time{}, ""
-			} else if c.Class == sandboxpolicy.PodSelected && c.Strict && len(c.Sections) > 0 {
+				q.seq, q.fails, q.retryAt, q.failKey = seq, 0, time.Time{}, ""
+			} else if c.Class == sandboxpolicy.PodSelected && c.Strict && len(c.Sections) > 0 || sandboxpolicy.OnlyStale(err) {
 				// A failed Strict mark never backs off (Copilot #1178
 				// 4792364075): a running pod with no record of the section
 				// gets none from BindPodsAt (its containers started), so
-				// only this retry can protect it.
-				q.fails, q.failSeq, q.retryAt, q.failKey = 0, sandboxpolicy.Seq{}, time.Time{}, ""
+				// only this retry can protect it. Nor does a refusal as
+				// stale: the next refresh's newer sequence resolves it.
+				q.fails, q.retryAt, q.failKey = 0, time.Time{}, ""
 			} else {
-				if q.failSeq != seq || q.failKey != key {
+				if q.failKey != key || q.failCgroup != q.sb.CgroupID {
 					q.fails = 0
 				}
 				q.fails++
-				q.failSeq, q.failKey = seq, key
+				q.failKey, q.failCgroup = key, q.sb.CgroupID
 				q.retryAt = n.now()
 				// The shift is clamped to [0, 4] on its own, so no edit of the
 				// guard can make it negative (S5b review v1 B7).

@@ -209,6 +209,80 @@ type podBinding struct {
 	// deletes it, and status never confirms it. A record that owes one
 	// has nothing of its own known bound (bindPending).
 	oldPod *sandboxpolicy.PodBinding
+	// unbindFails counts the failed retries in a row of a start gate
+	// removal's owed unbind in bindPods, and unbindRetryAt is the earliest
+	// time of the next one (unbindWaits; Copilot #1178 4811386247).
+	unbindFails   int
+	unbindRetryAt time.Time
+}
+
+// unbindBackoffMin and unbindBackoffMax are the retry schedule of a pure
+// start gate removal's owed unbind in bindPods: the same values as the NRI
+// gate's reclassification backoff (integration reclassifyBackoffMin and
+// reclassifyBackoffMax), so a failing unmark is retried on one schedule on
+// both sides.
+const (
+	unbindBackoffMin = 5 * time.Second
+	unbindBackoffMax = 60 * time.Second
+)
+
+// unbindWaits reports whether bindPods leaves the owed unbind of current
+// for later in this call (Copilot #1178 4811386247): only with the start
+// gate on, only for a pure removal of a start gate record that UnmarkPod
+// left pending (sequenced, pendingUnbind with unmarkFrom, not released),
+// only when this call asks no take-back of it (want: the call's input for
+// the pod, ok: it has one; a plan with this section's policies is a
+// take-back, which needs the unbind first), and only while its retry is not
+// due. Moves (an owed unbind without pendingUnbind), take-backs, releases,
+// MarkPod and EnsurePodBound never wait, and main's records are never
+// sequenced. A waiting record keeps oldPod, so status reports it faulted,
+// never confirmed. Cost: Settle waits for converged bindings, so a record
+// whose kernel unbind keeps failing can delay convergence by up to
+// unbindBackoffMax. Runs under mu.
+func (b *nodeOwner[C]) unbindWaits(current *podBinding, want sandboxpolicy.PodBinding, ok bool) bool {
+	if !b.pureGateRemoval(current) || current.unbindFails == 0 {
+		return false
+	}
+	if _, policies := b.section.combination(want.Plan); ok && len(policies) > 0 {
+		return false
+	}
+	return b.clock().Before(current.unbindRetryAt)
+}
+
+// pureGateRemoval reports whether current is a start gate removal that
+// UnmarkPod left pending with an owed unbind, with the start gate on: the
+// only records whose owed unbind follows the retry schedule (unbindWaits).
+// Runs under mu.
+func (b *nodeOwner[C]) pureGateRemoval(current *podBinding) bool {
+	// !released is defensive: a release clears sequenced today, but
+	// keepTargetOrder can set sequenced again without looking at released,
+	// and a release's unbind must never wait.
+	return b.gate && current.oldPod != nil && current.sequenced && current.pendingUnbind && current.unmarkFrom != nil && !current.released
+}
+
+// noteUnbindRetry records the result of a retried owed unbind of a pure
+// start gate removal (unbindWaits): a failure moves its next retry out
+// (the first at once, then unbindBackoffMin doubling to unbindBackoffMax),
+// a success clears it. Runs under mu.
+func (b *nodeOwner[C]) noteUnbindRetry(current *podBinding, err error) {
+	if err == nil {
+		current.unbindFails, current.unbindRetryAt = 0, time.Time{}
+		return
+	}
+	current.unbindFails++
+	current.unbindRetryAt = b.clock()
+	if current.unbindFails > 1 {
+		current.unbindRetryAt = current.unbindRetryAt.Add(min(unbindBackoffMin<<min(current.unbindFails-2, 4), unbindBackoffMax))
+	}
+}
+
+// clock is the owner's time for the unbind retry schedule (now; replaced
+// in tests).
+func (b *nodeOwner[C]) clock() time.Time {
+	if b.now != nil {
+		return b.now()
+	}
+	return time.Now()
 }
 
 // unbindOld retries the unbind the record owes (oldPod). Runs under mu with
@@ -495,7 +569,10 @@ func onlyHealthCause(err, cause error) bool {
 // overlap. Unused slots are freed by the sweep (inPlace) or dropped at the
 // next replacement.
 type nodeOwner[C any] struct {
-	mu           sync.Mutex
+	mu sync.Mutex
+	// now is the clock of the owed-unbind retry schedule (nil: time.Now;
+	// replaced in tests).
+	now          func() time.Time
 	section      nodeSection[C]
 	validator    Validator
 	prefix       string
@@ -1462,8 +1539,20 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 	if ready {
 		// A moved pod's previous cgroup goes first: until it does, the pod
 		// binds nothing (one binding identity per pod) and is not removed.
-		for _, current := range b.pods {
-			if err := b.unbindOld(current); err != nil {
+		// A pure start gate removal whose owed unbind keeps failing is
+		// retried on a schedule, and reports only the tries that run
+		// (unbindWaits; Copilot #1178 4811386247).
+		for uid, current := range b.pods {
+			want, ok := wanted[uid]
+			if b.unbindWaits(current, want, ok) {
+				continue
+			}
+			scheduled := b.pureGateRemoval(current)
+			err := b.unbindOld(current)
+			if scheduled {
+				b.noteUnbindRetry(current, err)
+			}
+			if err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -1573,6 +1662,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 				continue
 			}
 			current.pendingUnbind, current.unmarkFrom = false, nil
+			current.unbindFails, current.unbindRetryAt = 0, time.Time{}
 		}
 		if current != nil && current.oldPod != nil {
 			continue // its owed unbind failed again (above): nothing binds it

@@ -93,8 +93,9 @@ func TestReviewV4PolicyEntryAdvancesMemo(t *testing.T) {
 // that fails for good (a failed Strict mark never backs off, Copilot #1178
 // 4792364075) is retried, and reported, at most on the backoff schedule (the
 // next refresh, then 5 s doubling to 60 s), never on every refresh. The
-// mark and the memo stay. A new sequence retries at once, and a recovery
-// clears the backoff.
+// mark and the memo stay. A sequence move with the same outcome keeps the
+// schedule (CodeRabbit #1178 4811231571); a changed plan (a new outcome)
+// retries at once, and a recovery clears the backoff.
 func TestReviewV4SectionFailureBacksOff(t *testing.T) {
 	s, backend, n, seq := v4AuditMarkedThenAuditChanged(t)
 	clock := v4Clock(n)
@@ -142,17 +143,29 @@ func TestReviewV4SectionFailureBacksOff(t *testing.T) {
 		t.Fatalf("the backoff advanced the memo or dropped the mark: payload %+v, mark %v", p, n.HoldsMark("pod-uid"))
 	}
 
-	// A new sequence retries at once, mid-backoff.
+	// A new sequence with the same outcome (an input event elsewhere)
+	// keeps the schedule, mid-backoff.
+	req := sandboxpolicy.ClassifyRequest{Pod: sandboxpolicy.NRIPod{UID: "pod-uid", Namespace: "ns", Name: "pod"}}
 	s.inputEpoch.Add(1)
-	seq2 := n.Classify(t.Context(), sandboxpolicy.ClassifyRequest{Pod: sandboxpolicy.NRIPod{UID: "pod-uid", Namespace: "ns", Name: "pod"}}).Seq
-	if seq2 == seq {
+	seqSame := n.Classify(t.Context(), req).Seq
+	if seqSame == seq {
 		t.Fatal("the sequence did not move")
 	}
+	s.podSeq = &seqSame
+	before = backend.count("MarkPod")
+	s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
+	if backend.count("MarkPod") != before {
+		t.Fatalf("a sequence move with the same outcome retried mid-backoff: MarkPod %d -> %d", before, backend.count("MarkPod"))
+	}
+	// A changed plan (a new outcome) retries at once, mid-backoff.
+	c3UsePolicies(t, s, backend.fakeGateBackend, c3Policy("audit", "audit", "ptrace", nil))
+	s.inputEpoch.Add(1)
+	seq2 := n.Classify(t.Context(), req).Seq
 	s.podSeq = &seq2
 	before = backend.count("MarkPod")
 	s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 	if backend.count("MarkPod") != before+1 {
-		t.Fatalf("a new sequence did not retry at once: MarkPod %d -> %d", before, backend.count("MarkPod"))
+		t.Fatalf("a changed plan did not retry at once: MarkPod %d -> %d", before, backend.count("MarkPod"))
 	}
 
 	// Recovery: the immediate retry succeeds, the memo advances and the
@@ -211,7 +224,7 @@ func TestReviewV4NewMarkClearsBackoff(t *testing.T) {
 	}
 	c := n.Classify(t.Context(), sandboxpolicy.ClassifyRequest{Pod: sandboxpolicy.NRIPod{UID: "pod-uid", Namespace: "ns", Name: "pod"}})
 	_, _ = n.JoinAndMark(t.Context(), sb, c, soon())
-	if p := v4Payload(n); p.fails != 0 || !p.retryAt.IsZero() || p.failSeq != (sandboxpolicy.Seq{}) {
+	if p := v4Payload(n); p.fails != 0 || !p.retryAt.IsZero() {
 		t.Fatalf("a new mark inherited the backoff: payload %+v", p)
 	}
 }
@@ -382,7 +395,7 @@ func TestReviewV4PermanentUnknownNoBackoff(t *testing.T) {
 	if gets.Load() != 10 {
 		t.Fatalf("10 refreshes: %d pod GETs, want 10 (Unknown never backs off)", gets.Load())
 	}
-	if p.fails != 0 || !p.retryAt.IsZero() || p.failSeq != (sandboxpolicy.Seq{}) {
+	if p.fails != 0 || !p.retryAt.IsZero() {
 		t.Fatalf("an Unknown pod has backoff state: payload %+v", p)
 	}
 	if backend.count("UnmarkPod") != 0 || p.sb.ID != sb.ID || p.seq == seq || !n.HoldsMark("pod-uid") {
