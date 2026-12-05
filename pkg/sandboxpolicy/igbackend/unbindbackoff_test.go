@@ -333,3 +333,66 @@ func TestCR1178ReclaimByAnotherPlanIsDecidedOnce(t *testing.T) {
 		t.Fatalf("no Audit pending mark in the kernel: %+v (present %v)", entry, ok)
 	}
 }
+
+// TestCR1178ReclaimAtTheRemovalsSequenceNeedsTheSameSet (rev-c #1178 round
+// 4 review LOW): takesBack decides a reclaim against the removal's own
+// sequence under the full batch 16 rule. A Strict mark's removal is pending
+// from an unmark at 6. At the same sequence 6, a mark of another plan is
+// stale, and nothing is written or unbound:
+//   - an Audit mark of another plan (a loosening, never admitted at an
+//     equal sequence);
+//   - a Strict mark of another set (not a loosening, but an equal sequence
+//     admits only the same set, or a raise);
+//   - an Audit mark of the same set (a loosening only): the removed mark
+//     was Strict through GateStrict on an Audit policy, the new one has
+//     no GateStrict. The backend's set (the combination: UID, name, mode
+//     and section content) cannot hold one policy as both enforce and
+//     audit, so this is the loosening of the same set it can express.
+//
+// At 7 each is admitted and written.
+func TestCR1178ReclaimAtTheRemovalsSequenceNeedsTheSameSet(t *testing.T) {
+	gateStrictAudit := privAuditPlan
+	gateStrictAudit.GateStrict = map[string]bool{sandboxpolicy.SectionPrivilege: true}
+	for _, tc := range []struct {
+		name    string
+		removed sandboxpolicy.Plan
+		plan    sandboxpolicy.Plan
+		strict  bool
+		sameSet bool
+	}{
+		{name: "Audit of another plan", removed: strictPlan, plan: privAuditPlan},
+		{name: "Strict of another set", removed: strictPlan, plan: strictPlan2, strict: true},
+		{name: "Audit of the same set", removed: gateStrictAudit, plan: privAuditPlan, sameSet: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			b, e := newGate(t)
+			i := e.last()
+			b.SetStartGate(true)
+			mustMark(t, b, tc.removed, seq(5, 5))
+			i.unbindErr = errors.New("unbind")
+			if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
+				t.Fatal("setup: the unbind fails")
+			}
+			i.unbindErr = nil
+			before := *b.pods["u"]
+			next, _ := Combination(tc.plan)
+			if !before.strict || (next == before.combination) != tc.sameSet {
+				t.Fatalf("setup: removed mark strict %v, same set %v; want true, %v", before.strict, next == before.combination, tc.sameSet)
+			}
+			if err := b.MarkPod(ctx, gatePod(tc.plan), seq(6, 6)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+				t.Fatalf("%s at the removal's sequence: %v, want stale", tc.name, err)
+			}
+			p := b.pods["u"]
+			if _, ok := i.entries[podCgroup]; ok || p == nil || !p.pendingUnbind || p.oldPod == nil || p.lastSeq != before.lastSeq || p.unbindFails != before.unbindFails {
+				t.Fatalf("a refused reclaim wrote or unbound something: entry present %v, record %+v", ok, p)
+			}
+			if err := b.MarkPod(ctx, gatePod(tc.plan), seq(7, 7)); err != nil {
+				t.Fatalf("the same mark at a newer sequence: %v, want it admitted", err)
+			}
+			if entry, ok := i.entries[podCgroup]; !ok || entry.Slot != enforcement.PendingSlot || entry.Strict != tc.strict {
+				t.Fatalf("no pending mark of the new plan after the admitted reclaim: %+v (present %v)", entry, ok)
+			}
+		})
+	}
+}

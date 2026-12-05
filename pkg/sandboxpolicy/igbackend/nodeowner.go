@@ -1946,8 +1946,14 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 	}
 	strict := b.gateStrict(pod.Plan, policies)
 	current := b.pods[pod.PodUID]
-	// reclaimed: this call took a pending removal back (below); takesBack
-	// decided the whole write, its plan change included.
+	// reclaimed: this call took a pending removal back (below). takesBack
+	// decided the whole write, its plan change included, against the
+	// removal's lastSeq before the advance, under the full batch 16 rule
+	// (an equal sequence admits only the same set, or a raise; a different
+	// set needs a strictly newer one). The checks below skip it only so
+	// the mark is not checked again against its own sequence, which the
+	// take-back has just made lastSeq: that would compare the write with
+	// itself and refuse a loosening to another set the take-back admitted.
 	reclaimed := false
 	if current != nil && b.pureGateRemoval(current) && current.pod.CgroupID == pod.CgroupID && current.pod.CgroupPath == pod.CgroupPath {
 		// A mark of a pod whose unmark is pending on the owed-unbind
@@ -1973,7 +1979,8 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 		}
 		// The take-back is ordered at the mark's sequence before the write,
 		// so an unmark older than the mark is stale even when the write
-		// below fails (rev-c #1178 round 4 review LOW).
+		// below fails (rev-c #1178 round 4 review LOW). From here lastSeq is
+		// the mark's own sequence: the checks below skip it (reclaimed).
 		current.pendingUnbind, current.unmarkFrom = false, nil
 		current.advance(&seq)
 		reclaimed = true
