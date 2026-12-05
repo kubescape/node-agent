@@ -145,7 +145,7 @@ func sourceIncludes(root string, sources []string) ([]string, error) {
 	quoted := regexp.MustCompile(`^include\s*"([^"]+)"\s*(//.*)?$`)
 	angle := regexp.MustCompile(`^include\s*<([^>]+)>\s*(//.*)?$`)
 	word := regexp.MustCompile(`^[A-Za-z_]\w*`)
-	inner := regexp.MustCompile(`\S.*#\s*(include|import)`)
+	inner := regexp.MustCompile(`\S.*(#|%:)\s*(include|import)`)
 	seen := map[string]bool{}
 	var out []string
 	queue := slices.Clone(sources)
@@ -217,9 +217,16 @@ func spliceLines(src string) (string, error) {
 	return regexp.MustCompile(`\\[ \t\f\v]*\r?\n`).ReplaceAllString(src, ""), nil
 }
 
+// leadingDigraph is a %: that introduces a directive: the first token of a
+// logical line.
+var leadingDigraph = regexp.MustCompile(`(?m)^([ \t\f\v]*)%:`)
+
 // directiveText is src as the directive scan reads it: spliced
-// (spliceLines), comments blanked (stripComments), and the digraph %: read
-// as # (so %:%: reads as ##, which no directive accepts).
+// (spliceLines), comments blanked (stripComments), and a %: that starts a
+// line read as # (so %:%: reads as #%:, which no directive accepts). Only
+// that one is the digraph token: a %: anywhere else, in a header name or a
+// literal, is kept as written (Copilot 4811937127), and a %: or # directive
+// after other text on its line is an error (sourceIncludes).
 func directiveText(src string) (string, error) {
 	spliced, err := spliceLines(src)
 	if err != nil {
@@ -229,7 +236,7 @@ func directiveText(src string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.ReplaceAll(code, "%:", "#"), nil
+	return leadingDigraph.ReplaceAllString(code, "$1#"), nil
 }
 
 // stripComments replaces every C comment of src by spaces, keeping its line
@@ -482,7 +489,9 @@ func uncovered(t *testing.T, root string, sources, included []string) []string {
 	for _, f := range append(slices.Clone(sources), included...) {
 		covered[filepath.Clean(f)] = true
 	}
-	name := regexp.MustCompile(`[A-Za-z0-9_./-]+\.h\b`)
+	// Any run of characters a header name can hold between quotes or angle
+	// brackets (%:, # and the like included), ending in .h.
+	name := regexp.MustCompile(`[^\s"'<>()]+\.h\b`)
 	var out []string
 	for f := range covered {
 		data, err := os.ReadFile(f)
@@ -649,6 +658,45 @@ func TestSourceIncludesReadsSplicedAndDigraphDirectives(t *testing.T) {
 			write("pkg/ebpf/gadgets/common/pin.h", line+"\n")
 			if _, err := sectionSourceDigest(root, sandboxpolicy.SectionFile); err == nil {
 				t.Fatalf("%q was not refused", line)
+			}
+		})
+	}
+}
+
+// A %: inside a header name is part of the name, not a digraph: the scan
+// reads the file as written, never extra#dep.h, and the cross-check sees
+// it. A leading %: still introduces the directive (Copilot 4811937127).
+func TestSourceIncludesKeepsPercentColonInHeaderName(t *testing.T) {
+	for name, line := range map[string]string{
+		"#include":  `#include "nested/extra%:dep.h"`,
+		"%:include": `%:include "nested/extra%:dep.h"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, write := sourceTree(t)
+			write("pkg/ebpf/gadgets/common/slots.h", line+"\n#include \"pin.h\"\n")
+			write("pkg/ebpf/gadgets/common/nested/extra%:dep.h", "#define E\n")
+			write("pkg/ebpf/gadgets/common/nested/extra#dep.h", "#define H\n")
+			before := fileDigest(t, root)
+			write("pkg/ebpf/gadgets/common/nested/extra#dep.h", "#define H2\n")
+			if fileDigest(t, root) != before {
+				t.Fatal("the scan read extra#dep.h, which nothing includes")
+			}
+			write("pkg/ebpf/gadgets/common/nested/extra%:dep.h", "#define E2\n")
+			if fileDigest(t, root) == before {
+				t.Fatal("a change of extra%:dep.h left the digest")
+			}
+			gadget := filepath.Join(root, "pkg", "ebpf", "gadgets", "enforce_"+sandboxpolicy.SectionFile)
+			sources := []string{filepath.Join(gadget, "program.bpf.c"), filepath.Join(gadget, "file_policy.h")}
+			included, err := sourceIncludes(root, sources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if u := uncovered(t, root, sources, included); len(u) > 0 {
+				t.Fatalf("uncovered: %v", u)
+			}
+			without := slices.DeleteFunc(slices.Clone(included), func(p string) bool { return strings.HasSuffix(p, "extra%:dep.h") })
+			if u := uncovered(t, root, sources, without); len(u) == 0 {
+				t.Fatal("the cross-check misses extra%:dep.h")
 			}
 		})
 	}
