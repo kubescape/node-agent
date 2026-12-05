@@ -1,10 +1,12 @@
 package startgate
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/containerd/nri/pkg/api"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
@@ -127,5 +129,85 @@ func TestBatch12NoSnapshotNoProof(t *testing.T) {
 	}
 	if len(g.synced) != 1 || len(g.syncSeqs) != 0 {
 		t.Fatalf("with no snapshot: SetNRISynced %v, SetNRISyncSeq %v; want the completion and no sequence", g.synced, g.syncSeqs)
+	}
+}
+
+// TestCopilot10bAdoptedStrictRefusesUntilRetired (Copilot #1176
+// 4802130614, part B): a container that no mark of this run judges (an
+// Unselected pod, or a Selected one with no section) is refused while a
+// previous run's Strict pending mark remains on its pod cgroup, or when
+// the backend cannot tell; once the backend retired the mark, the next
+// create is admitted (no liveness trap). Synchronize's walk never asks: its
+// completion is the proof that retires the mark.
+func TestCopilot10bAdoptedStrictRefusesUntilRetired(t *testing.T) {
+	for name, class := range map[string]sandboxpolicy.PodClassification{"unselected": unselected, "http only": noSections(sel(false))} {
+		for _, hook := range []string{"create", "start"} {
+			g := &fakeGate{classes: []sandboxpolicy.PodClassification{class}, adopted: true}
+			var alerts []Alert
+			p := configured(t, g, &alerts)
+			admit := func() error {
+				if hook == "create" {
+					_, _, err := p.CreateContainer(t.Context(), testPod("sb7"), testContainer("app"))
+					return err
+				}
+				return p.StartContainer(t.Context(), testPod("sb7"), testContainer("app"))
+			}
+			if err := admit(); err == nil || !strings.Contains(err.Error(), "previous run's Strict pending mark remains") {
+				t.Fatalf("%s/%s: an adopted Strict mark: %v, want refused", name, hook, err)
+			}
+			g.mu.Lock()
+			g.adopted, g.adoptedErr = false, errors.New("read-back failed")
+			g.mu.Unlock()
+			if err := admit(); err == nil || !strings.Contains(err.Error(), "cannot be told") {
+				t.Fatalf("%s/%s: a failed read-back: %v, want refused", name, hook, err)
+			}
+			g.mu.Lock()
+			g.adoptedErr = nil // the backend retired the mark
+			g.mu.Unlock()
+			if err := admit(); err != nil {
+				t.Fatalf("%s/%s: after the mark was retired: %v, want admitted", name, hook, err)
+			}
+		}
+	}
+	// Synchronize's walk does not ask, and proves the pods.
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(sel(false))}, adopted: true}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{testPod("sb1")}, []*api.Container{{Id: "c1", PodSandboxId: "sb1"}}); err != nil {
+		t.Fatalf("Synchronize with an adopted Strict mark: %v", err)
+	}
+	if g.count("AdoptedStrict") != 0 || len(g.synced) != 1 || strings.HasSuffix(g.synced[0], "[]") {
+		t.Fatalf("Synchronize asked AdoptedStrict %d times, synced %v; want no ask and the pod proven", g.count("AdoptedStrict"), g.synced)
+	}
+}
+
+// TestCopilot10bEveryAdmissionExitAsksAdoptedStrict (rev-a round 10b
+// MEDIUM 1 and 2, and the same gap in noWorkBudget): every exit that
+// admits a container no mark of this run judges refuses while a previous
+// run's Strict pending mark remains: the Audit-held failed-unmark admit,
+// an exempt container (Unselected or Audit pod), and the no-work-budget
+// admit of a plain Unselected container.
+func TestCopilot10bEveryAdmissionExitAsksAdoptedStrict(t *testing.T) {
+	busy := errors.New("unmark: busy")
+	for name, g := range map[string]*fakeGate{
+		"Audit-held failed unmark": {classes: []sandboxpolicy.PodClassification{noSections(sel(false))}, unmarkErrs: []error{busy}},
+		"exempt, Unselected pod":   {classes: []sandboxpolicy.PodClassification{exempt, unselected}},
+		"exempt, Audit pod":        {classes: []sandboxpolicy.PodClassification{exempt, sel(false)}},
+	} {
+		g.adopted = true
+		var alerts []Alert
+		p := configured(t, g, &alerts)
+		if _, _, err := p.CreateContainer(t.Context(), testPod("sb7"), testContainer("app")); err == nil || !strings.Contains(err.Error(), "previous run's Strict pending mark remains") {
+			t.Errorf("%s: %v, want refused", name, err)
+		}
+	}
+	g := &ctxGate{fakeGate: fakeGate{classes: []sandboxpolicy.PodClassification{unselected}, adopted: true}}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(100*time.Millisecond)) // under the margin
+	_, _, err := p.CreateContainer(ctx, testPod("sb7"), testContainer("app"))
+	cancel()
+	if err == nil || !strings.Contains(err.Error(), "previous run's Strict pending mark remains") {
+		t.Fatalf("no work budget, Unselected: %v, want refused", err)
 	}
 }

@@ -24,12 +24,24 @@ type nriTestBackend struct {
 	syncMu       sync.Mutex
 	synced       []string
 	disconnected []uint64
+	// adoptedStrict, adoptedErr: AdoptedPending's answers.
+	adoptedStrict map[uint64]bool
+	adoptedErr    error
 }
 
 func (b *nriTestBackend) SetNRISynced(epoch uint64, proven map[uint64]bool) {
 	b.syncMu.Lock()
 	defer b.syncMu.Unlock()
 	b.synced = append(b.synced, fmt.Sprintf("%d:%d", epoch, len(proven)))
+}
+
+// AdoptedPending is the backend's read-back of a previous run's pending
+// marks: adoptedStrict names the cgroups with a Strict one, adoptedErr
+// fails it (none by default).
+func (b *nriTestBackend) AdoptedPending(cgroupID uint64) (bool, error) {
+	b.syncMu.Lock()
+	defer b.syncMu.Unlock()
+	return b.adoptedStrict[cgroupID], b.adoptedErr
 }
 
 func (b *nriTestBackend) SetNRIDisconnected(epoch uint64) {

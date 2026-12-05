@@ -114,6 +114,12 @@ type Gate interface {
 	// Strict for some section (known), or that it cannot tell (no plan
 	// held, or the pod was released). It takes no I/O and does not wait.
 	HeldMarkStrict(uid types.UID) (strict, known bool)
+	// AdoptedStrict reports whether a previous run's Strict pending mark
+	// (adopted after a restart, not yet retired) is on the sandbox's pod
+	// cgroup. The backend retires it at a converged refresh once
+	// Synchronize proved the pod (owner batch 12). An error means it
+	// cannot tell. It reads the backend's state only: no I/O, no wait.
+	AdoptedStrict(sb Sandbox) (bool, error)
 	// Unmark removes the mark the gate wrote for the pod at an older
 	// classification; nil when the gate holds no mark for it.
 	Unmark(ctx context.Context, sb Sandbox, seq sandboxpolicy.Seq, deadline time.Time) error
@@ -449,6 +455,23 @@ func (p *Plugin) unmarkFailed(pod *api.PodSandbox, sb Sandbox, c sandboxpolicy.P
 	}
 	p.report(fmt.Errorf("start gate: pod %s: removing its older Audit mark failed (the refresh retries): %w", podName(pod), unmarkErr))
 	p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold; removing its older Audit mark failed: "+unmarkErr.Error())
+	return nil
+}
+
+// adoptedRefusal refuses a container that no mark of this run judges
+// (Unselected, or not start-gated) while a previous run's Strict pending
+// mark may still deny on its pod cgroup (Copilot #1176 4802130614): until
+// the backend retires it (Synchronize's proof, then a converged refresh),
+// or when the backend cannot tell (fail-closed). It never runs in
+// Synchronize's walk, whose completion is the proof. nil admits.
+func (p *Plugin) adoptedRefusal(sb Sandbox) error {
+	strict, err := p.gate.AdoptedStrict(sb)
+	switch {
+	case err != nil:
+		return fmt.Errorf("whether a previous run's Strict pending mark remains on its cgroup cannot be told: %v", err)
+	case strict:
+		return errors.New("a previous run's Strict pending mark remains on its cgroup until the restart retires it")
+	}
 	return nil
 }
 
@@ -901,7 +924,7 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 				p.alert(AlertExemptButSelected, string(sb.UID), c.Reason)
 			}
 			if c.Exempt {
-				return p.exemptContainer(ctx, pod, ctr, deadline)
+				return p.exemptContainer(ctx, pod, ctr, sb, deadline)
 			}
 			if err := p.gate.Unmark(ctx, sb, c.Seq, deadline); err != nil {
 				if retry && sandboxpolicy.OnlyStale(err) {
@@ -909,6 +932,9 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 					continue
 				}
 				return fmt.Errorf("start gate: container %s of %s: the pod is Unselected; removing its mark failed: %v", ctr.GetName(), podName(pod), err)
+			}
+			if err := p.adoptedRefusal(sb); err != nil {
+				return fmt.Errorf("start gate: container %s of %s: the pod is Unselected, but %v", ctr.GetName(), podName(pod), err)
 			}
 			p.forget(sb.UID)
 			return nil
@@ -931,7 +957,17 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 				if err := p.unmarkFailed(pod, sb, c, err); err != nil {
 					return fmt.Errorf("start gate: container %s of %s: %v", ctr.GetName(), podName(pod), err)
 				}
+				// Admitted with an Audit-held mark: a previous run's Strict
+				// one must not remain either (rev-a round 10b MEDIUM 1).
+				if err := p.adoptedRefusal(sb); err != nil {
+					p.setStatus(pod, c, StateFaulted, err.Error())
+					return fmt.Errorf("start gate: container %s of %s: the pod is not start-gated, but %v", ctr.GetName(), podName(pod), err)
+				}
 				return nil
+			}
+			if err := p.adoptedRefusal(sb); err != nil {
+				p.setStatus(pod, c, StateFaulted, err.Error())
+				return fmt.Errorf("start gate: container %s of %s: the pod is not start-gated, but %v", ctr.GetName(), podName(pod), err)
 			}
 			p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold")
 			return nil
@@ -982,6 +1018,11 @@ func (p *Plugin) noWorkBudget(ctx context.Context, pod *api.PodSandbox, ctr *api
 	cancel()
 	c := p.gate.Classify(cached, req)
 	if c.Class == sandboxpolicy.PodUnselected && !c.Exempt && !p.gate.HoldsMark(types.UID(pod.GetUid())) {
+		// Nor a previous run's Strict pending mark (memory only, no wait).
+		sb, _ := p.gate.Sandbox(pod)
+		if err := p.adoptedRefusal(sb); err != nil {
+			return fmt.Errorf("start gate: container %s of %s: no work budget and %v", ctr.GetName(), podName(pod), err)
+		}
 		return nil
 	}
 	if c.Class == sandboxpolicy.PodSelected {
@@ -1000,12 +1041,16 @@ func (p *Plugin) noWorkBudget(ctx context.Context, pod *api.PodSandbox, ctr *api
 // exempt from), an Unknown pod refuses it, and an Unselected, exempt or
 // Audit-only pod admits it (Audit never blocks; its tasks are counted under
 // the pod's Audit mark).
-func (p *Plugin) exemptContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, deadline time.Time) error {
+func (p *Plugin) exemptContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, sb Sandbox, deadline time.Time) error {
 	c := p.classify(ctx, sandboxpolicy.ClassifyRequest{Pod: nriPod(pod)}, deadline)
 	switch {
-	case c.Class == sandboxpolicy.PodUnselected:
-		return nil
-	case c.Class == sandboxpolicy.PodSelected && !c.Strict:
+	case c.Class == sandboxpolicy.PodUnselected, c.Class == sandboxpolicy.PodSelected && !c.Strict:
+		// Admitted with no Strict mark of this run: a previous run's
+		// Strict one must not remain on the pod cgroup (rev-a round 10b
+		// MEDIUM 2).
+		if err := p.adoptedRefusal(sb); err != nil {
+			return fmt.Errorf("start gate: exempt container %s of %s: %v", ctr.GetName(), podName(pod), err)
+		}
 		return nil
 	case c.Class == sandboxpolicy.PodSelected:
 		return fmt.Errorf("start gate: container %s of %s is exempt, but its pod is Strict: the pod's mark would judge it; refused until container binding (S8)", ctr.GetName(), podName(pod))

@@ -97,3 +97,44 @@ func TestCopilot9PendingUnmarkRetryKeepsTheMark(t *testing.T) {
 	}
 	_ = s
 }
+
+// TestCopilot10bAdoptedStrictReadBack (Copilot #1176 4802130614, part B):
+// nriGate.AdoptedStrict passes the backend's read-back of a previous run's
+// pending marks through, for the sandbox's cgroup; a backend that cannot
+// tell is an error (refuses). SetNRISynced queues a refresh at once, so
+// the converged refresh that retires the proven pods' marks runs without
+// waiting for the next tick.
+func TestCopilot10bAdoptedStrictReadBack(t *testing.T) {
+	s, backend := nriTestService(t)
+	n := readyNRIGate(t, s, backend)
+	sb, err := n.Sandbox(nriTestPod("sb1", 42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strict, err := n.AdoptedStrict(sb); strict || err != nil {
+		t.Fatalf("no adopted mark: %v %v", strict, err)
+	}
+	backend.syncMu.Lock()
+	backend.adoptedStrict = map[uint64]bool{sb.CgroupID: true}
+	backend.syncMu.Unlock()
+	if strict, err := n.AdoptedStrict(sb); !strict || err != nil {
+		t.Fatalf("an adopted Strict mark: %v %v", strict, err)
+	}
+	n.sync = plainSyncer{}
+	if _, err := n.AdoptedStrict(sb); err == nil {
+		t.Fatal("a backend with no read-back answered")
+	}
+	s.wake = make(chan struct{}, 1)
+	n.SetNRISynced(3, nil)
+	select {
+	case <-s.wake:
+	default:
+		t.Fatal("SetNRISynced queued no refresh")
+	}
+}
+
+// plainSyncer is an NRI sync state with no read-back of adopted marks.
+type plainSyncer struct{}
+
+func (plainSyncer) SetNRISynced(uint64, map[uint64]bool) {}
+func (plainSyncer) SetNRIDisconnected(uint64)            {}

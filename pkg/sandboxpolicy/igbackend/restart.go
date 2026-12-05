@@ -1056,6 +1056,43 @@ func (b *nodeOwner[C]) holds(cgroup uint64) bool {
 	return false
 }
 
+// AdoptedPending reports whether a previous run's Strict pending mark that
+// this run does not hold is still on cgroupID (sandboxpolicy
+// AdoptedPendingReader; Copilot #1176 4802130614): the marks keepPending
+// would keep or has not dropped yet. With no restart state (restart
+// survival off) or a settled one, none remains. An instance that cannot
+// list its adopted entries, or none while restart state remains, cannot
+// tell: an error (fail-closed). cgroupID 0: false only when no such mark
+// remains on the node. Memory only, under mu.
+func (b *nodeOwner[C]) AdoptedPending(cgroupID uint64) (bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.pins == nil || b.pins.settled {
+		return false, nil
+	}
+	if b.instance == nil {
+		return false, fmt.Errorf("%s: no running instance: a previous run's pending marks cannot be read", b.section.name)
+	}
+	lister, ok := b.instance.(adoptedLister)
+	if !ok {
+		return false, fmt.Errorf("%s: the instance cannot list a previous run's pending marks", b.section.name)
+	}
+	remains := false
+	for cgroup, e := range lister.AdoptedEntries() {
+		if e.Slot != enforcement.PendingSlot || !e.Strict || b.holds(cgroup) {
+			continue
+		}
+		if cgroup == cgroupID {
+			return true, nil
+		}
+		remains = true
+	}
+	if cgroupID == 0 && remains {
+		return false, fmt.Errorf("%s: the pod cgroup is not known and a previous run's Strict pending mark remains on the node", b.section.name)
+	}
+	return false, nil
+}
+
 // adoptedLister lists the adopted kernel entries of the instance's state
 // (enforcement.Bindings.AdoptedEntries).
 type adoptedLister interface {

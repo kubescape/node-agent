@@ -37,8 +37,10 @@ type fakeGate struct {
 	// dead names the sandboxes whose pause process is gone.
 	dead        map[string]bool
 	holdsMark   bool
-	heldStrict  bool // HeldMarkStrict: the held mark is Strict
-	heldUnknown bool // HeldMarkStrict: the gate cannot tell
+	heldStrict  bool  // HeldMarkStrict: the held mark is Strict
+	adopted     bool  // AdoptedStrict: a previous run's Strict pending mark remains
+	adoptedErr  error // AdoptedStrict: cannot tell
+	heldUnknown bool  // HeldMarkStrict: the gate cannot tell
 	synced      []string
 	syncSeq     sandboxpolicy.Seq // ClassificationSeq's answer
 	syncSeqs    []string          // SetNRISyncSeq calls: epoch:seq:after<n SetNRISynced calls>
@@ -112,6 +114,14 @@ func (g *fakeGate) JoinAndMark(_ context.Context, sb Sandbox, _ sandboxpolicy.Po
 func (g *fakeGate) JoinUnselected(sb Sandbox) error {
 	g.record("JoinUnselected %s", sb.ID)
 	return g.joinErr
+}
+
+// AdoptedStrict answers adopted and adoptedErr.
+func (g *fakeGate) AdoptedStrict(sb Sandbox) (bool, error) {
+	g.record("AdoptedStrict %s", sb.ID)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.adopted, g.adoptedErr
 }
 
 // HeldMarkStrict answers heldStrict, known unless heldUnknown.
