@@ -444,8 +444,13 @@ func (n *nriGate) Classify(ctx context.Context, req sandboxpolicy.ClassifyReques
 	return n.s.Controller.ClassifyPod(ctx, req, n.source)
 }
 
+// toGate converts the plugin's sandbox. Static follows ClassifyPod's rule: the
+// payload's kubernetes.io/config.source is set and is not "api". Only a static
+// pod's entry may be correlated with a mirror pod (staticPodMirrors), so a
+// missing or "api" source never correlates.
 func toGate(sb startgate.Sandbox) gateSandbox {
-	return gateSandbox{UID: sb.UID, Namespace: sb.Namespace, Name: sb.Name, SandboxID: sb.ID, CgroupID: sb.CgroupID, CgroupPath: sb.CgroupPath}
+	src := sb.Annotations[configSourceAnnotation]
+	return gateSandbox{UID: sb.UID, Namespace: sb.Namespace, Name: sb.Name, SandboxID: sb.ID, CgroupID: sb.CgroupID, CgroupPath: sb.CgroupPath, Static: src != "" && src != "api"}
 }
 
 // Sandbox resolves the payload's pod cgroup. A joined sandbox keeps the
