@@ -141,7 +141,9 @@ func TestIndexKeepsRetainedBindings(t *testing.T) {
 		}
 	}
 	for id, want := range map[uint64]sandboxpolicy.Binding{90: {PodUID: "nri-pod", Namespace: "ns", PodName: "nri"}, 78: {PodUID: "pod2-uid", Namespace: "ns", PodName: "pod2"}} {
-		got, ok := s.resolveCgroup(id)
+		s.mu.RLock() // the published index, not the resolver's gate fallback
+		got, ok := s.podCgroups[id]
+		s.mu.RUnlock()
 		if !ok || got.PodUID != want.PodUID || got.Namespace != want.Namespace || got.PodName != want.PodName {
 			t.Fatalf("cgroup %d: %+v %v, want %+v", id, got, ok, want)
 		}

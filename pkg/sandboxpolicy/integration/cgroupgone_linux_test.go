@@ -227,7 +227,12 @@ func TestCgroupHandleMatchesTheKernel(t *testing.T) {
 	const root = "/sys/fs/cgroup"
 	var fs unix.Statfs_t
 	if err := unix.Statfs(root, &fs); err != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC {
-		t.Fatalf("%s is not a cgroup v2 mount (%v, %#x): this test needs one", root, err, fs.Type)
+		// A cgroup v1 host cannot run this probe (CodeRabbit #1165
+		// 4806793253): skipped outside CI only; CI must have cgroup v2.
+		if os.Getenv("CI") != "" {
+			t.Fatalf("%s is not a cgroup v2 mount (%v, %#x): this test needs one", root, err, fs.Type)
+		}
+		t.Skipf("%s is not a cgroup v2 mount (%v, %#x): skipping outside CI", root, err, fs.Type)
 	}
 	data, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
@@ -276,8 +281,13 @@ func TestCgroupHandleMatchesTheKernel(t *testing.T) {
 	// The self-test's handle of the root (name_to_handle_at with
 	// AT_EMPTY_PATH needs no privilege) is a kernfs handle.
 	rootHandle, err := linuxHandleSyscalls.handleOf(c.rootFD)
-	if err != nil || rootHandle.Type() != fileIDKernfs || len(rootHandle.Bytes()) != 8 {
-		t.Fatalf("handle of the cgroup v2 root: type %#x %x, %v", rootHandle.Type(), rootHandle.Bytes(), err)
+	if err != nil {
+		// A failed lookup returns a zero handle: report the error, never
+		// read the handle (CodeRabbit #1165 4806793277).
+		t.Fatalf("handle of the cgroup v2 root: %v", err)
+	}
+	if rootHandle.Type() != fileIDKernfs || len(rootHandle.Bytes()) != 8 {
+		t.Fatalf("handle of the cgroup v2 root: type %#x %x", rootHandle.Type(), rootHandle.Bytes())
 	}
 	// The live veto on the real file system (rootless): this test's own
 	// cgroup's path names its ID.
@@ -466,25 +476,39 @@ func TestCgroupGoneChecksAreSerialized(t *testing.T) {
 	mu.Lock()
 	clock = clock.Add(2 * goneConfirmAfter)
 	mu.Unlock()
-	first := make(chan bool)
+	var once sync.Once
+	unpause := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unpause) // a failed test never leaves the check paused
+	first := make(chan bool, 1)
 	go func() { first <- c.gone(7) }()
-	<-inPath // the first check has its two ESTALE answers, and checks the path
+	// The first check has its two ESTALE answers and checks the path; a
+	// regression that returns before the veto is reported, not waited for
+	// (CodeRabbit #1165 4806793285).
+	select {
+	case <-inPath:
+	case v := <-first:
+		t.Fatalf("the check returned %v before its veto", v)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the check never reached its veto")
+	}
 	mu.Lock()
 	stale = false // the cgroup answers now: the ESTALE answers were transient
 	mu.Unlock()
-	second := make(chan bool)
-	go func() { second <- c.gone(7) }()
-	select {
-	case <-secondOpened:
-		t.Error("another check answered between a check's evidence and its verdict")
-	case <-time.After(200 * time.Millisecond):
+	// While the check is paused between its evidence and its verdict, no
+	// other check can run: it holds probe (CodeRabbit #1165 4806793296).
+	if c.probe.TryLock() {
+		c.probe.Unlock()
+		t.Error("a check paused in its veto does not hold probe")
 	}
-	close(release)
+	unpause()
 	if <-first {
 		t.Fatal("the paused check called gone a cgroup that answers live before its verdict")
 	}
-	if <-second {
+	if c.gone(7) {
 		t.Fatal("a live answer was called gone")
+	}
+	if len(secondOpened) == 0 {
+		t.Fatal("the checks never saw the live answer")
 	}
 }
 
@@ -605,11 +629,20 @@ func TestCgroupGoneNotePathDuringVeto(t *testing.T) {
 	mu.Lock()
 	clock = clock.Add(2 * goneConfirmAfter)
 	mu.Unlock()
-	verdict := make(chan bool)
+	var once sync.Once
+	unpause := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unpause)
+	verdict := make(chan bool, 1)
 	go func() { verdict <- c.gone(7) }()
-	<-inPath // the veto check read "/old" and is paused
+	select { // the veto check read "/old" and is paused (CodeRabbit #1165 4806793285)
+	case <-inPath:
+	case v := <-verdict:
+		t.Fatalf("the check returned %v before its veto", v)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the check never reached its veto")
+	}
 	c.notePath(7, "/new")
-	close(release)
+	unpause()
 	if <-verdict {
 		t.Fatal("a live cgroup whose path was noted during the veto check was called gone")
 	}
@@ -621,5 +654,127 @@ func TestCgroupGoneNotePathDuringVeto(t *testing.T) {
 	}
 	if c.gone(7) {
 		t.Fatal("the next check ignored the new path's veto")
+	}
+}
+
+// Copilot #1165 4799124503: an ID no path ever named is called gone only
+// when a search of the hierarchy finds no directory with it; a search that
+// cannot finish decides nothing, and a directory found vetoes (noted).
+func TestCgroupGonePathlessNeedsAbsence(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rel   string
+		found bool
+		err   error
+		gone  bool
+	}{
+		"absent":     {gone: true},
+		"found":      {rel: "/kubepods/adopted", found: true},
+		"search err": {err: unix.ENOMEM},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+			sys := handleSyscalls{
+				openRoot:     func(string) (int, error) { return 3, nil },
+				fstatfsType:  func(int) (int64, error) { return unix.CGROUP2_SUPER_MAGIC, nil },
+				openByHandle: func(int, unix.FileHandle, int) (int, error) { return -1, unix.ESTALE },
+				close:        func(int) error { return nil },
+				pathID:       func(string, string) (uint64, error) { return 0, unix.ENOENT },
+				findID: func(root string, id uint64) (string, bool, error) {
+					if root != "/cg" || id != 7 {
+						t.Fatalf("findID(%q, %d)", root, id)
+					}
+					return tc.rel, tc.found, tc.err
+				},
+				now: func() time.Time { return clock },
+			}
+			c, err := newCgroupGoneChecker("/cg", sys)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.gone(7)
+			clock = clock.Add(2 * goneConfirmAfter)
+			if got := c.gone(7); got != tc.gone {
+				t.Fatalf("gone = %v, want %v", got, tc.gone)
+			}
+			c.mu.Lock()
+			noted, ok := c.paths[7]
+			c.mu.Unlock()
+			if tc.found && (!ok || noted.path != tc.rel) {
+				t.Fatalf("the found directory was not noted: %+v %v", noted, ok)
+			}
+		})
+	}
+}
+
+// findCgroupID finds a directory by its inode under root.
+func TestFindCgroupID(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "kubepods", "pod-a")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	rel, found, err := findCgroupID(root, st.Ino)
+	if err != nil || !found || rel != "/kubepods/pod-a" {
+		t.Fatalf("findCgroupID: %q %v %v", rel, found, err)
+	}
+	if _, found, err := findCgroupID(root, st.Ino+1000000); err != nil || found {
+		t.Fatalf("an absent ID: %v %v", found, err)
+	}
+}
+
+// CodeRabbit #1165 4806793317: a root that cannot be searched decides
+// nothing (an error, never "absent"); a descendant that vanishes is skipped.
+func TestFindCgroupIDRootUnsearchable(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	for name, root := range map[string]string{"missing": filepath.Join(dir, "missing"), "a file": file, "a symlink": link} {
+		if _, found, err := findCgroupID(root, 12345); err == nil || found {
+			t.Errorf("%s root: found %v, err %v; want an error", name, found, err)
+		}
+	}
+}
+
+// CodeRabbit #1165 4806793333: a path noted while the search runs is kept;
+// the search's own result does not overwrite it.
+func TestCgroupGoneSearchKeepsANotedPath(t *testing.T) {
+	clock := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	var c *cgroupGoneChecker
+	sys := handleSyscalls{
+		openRoot:     func(string) (int, error) { return 3, nil },
+		fstatfsType:  func(int) (int64, error) { return unix.CGROUP2_SUPER_MAGIC, nil },
+		openByHandle: func(int, unix.FileHandle, int) (int, error) { return -1, unix.ESTALE },
+		close:        func(int) error { return nil },
+		pathID:       func(string, string) (uint64, error) { return 0, unix.ENOENT },
+		findID: func(string, uint64) (string, bool, error) {
+			c.notePath(7, "/noted") // a join notes the cgroup during the search
+			return "/scanned", true, nil
+		},
+		now: func() time.Time { return clock },
+	}
+	var err error
+	if c, err = newCgroupGoneChecker("/cg", sys); err != nil {
+		t.Fatal(err)
+	}
+	c.gone(7)
+	clock = clock.Add(2 * goneConfirmAfter)
+	if c.gone(7) {
+		t.Fatal("a cgroup the search found was called gone")
+	}
+	c.mu.Lock()
+	got := c.paths[7].path
+	c.mu.Unlock()
+	if got != "/noted" {
+		t.Fatalf("the search overwrote the noted path: %q", got)
 	}
 }

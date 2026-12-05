@@ -11,8 +11,8 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-// The pinned bypass map: the destinations each binding reaches directly. It is
-// an LPM trie, separate from the node-wide exempt ranges. Integers are in host
+// The pinned bypass map: the destinations each binding reaches directly, the
+// only per-pod exception to the redirect. It is an LPM trie. Integers are in host
 // byte order; addresses are 16 bytes in network order, IPv4 in its
 // IPv6-mapped form:
 //

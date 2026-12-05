@@ -429,6 +429,38 @@ type NRISyncSequencer interface {
 	SetNRISyncSeq(epoch uint64, seq Seq)
 }
 
+// AdoptedPendingReader is implemented by a pod gate that can read back a
+// previous run's pending marks (Copilot #1176 4802130614): AdoptedPending
+// reports whether a Strict one that this run does not hold is still on
+// cgroupID (adopted after a restart, not yet retired: Synchronize's proof
+// and a converged refresh's Settle drop it). An error means it cannot
+// tell, and the caller refuses. cgroupID 0 (unresolved): false only when
+// no such mark remains on the node, otherwise an error. It reads memory
+// only: no I/O, no wait.
+type AdoptedPendingReader interface {
+	AdoptedPending(cgroupID uint64) (strict bool, err error)
+}
+
+// AdoptedPending asks every section whose backend reads them back
+// (AdoptedPendingReader): true when any has a Strict one on cgroupID; any
+// error is an error (fail-closed).
+func (s *SectionBackend) AdoptedPending(cgroupID uint64) (bool, error) {
+	var errs []error
+	strict := false
+	for _, sec := range s.sections {
+		r, ok := sec.backend.(AdoptedPendingReader)
+		if !ok {
+			continue
+		}
+		found, err := r.AdoptedPending(cgroupID)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", sec.name, err))
+		}
+		strict = strict || found
+	}
+	return strict, errors.Join(errs...)
+}
+
 // SetNRISyncSeq records in every section whose pod gate takes it the
 // classification sequence of the Synchronize on epoch (NRISyncSequencer).
 func (s *SectionBackend) SetNRISyncSeq(epoch uint64, seq Seq) {

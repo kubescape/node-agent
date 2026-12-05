@@ -17,7 +17,7 @@ type NetNSKiller struct {
 	Redirect *Redirect
 }
 
-// Kill closes the pod's direct connections to its AI addresses. A pod on the
+// Kill closes the pod's direct connections the redirect would now take. A pod on the
 // host network is skipped: the iterator walks a whole network namespace, and
 // that one holds the connections of every other host-network workload. A pod
 // whose namespace is not known yet (no running container) gets

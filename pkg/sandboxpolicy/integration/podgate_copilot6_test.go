@@ -41,6 +41,13 @@ func mirrorPod(namespace, name string, uid types.UID) *corev1.Pod {
 // was removed.
 func staticDeselect(t *testing.T, claimants ...*corev1.Pod) bool {
 	t.Helper()
+	return deselectJoined(t, true, claimants...)
+}
+
+// deselectJoined is staticDeselect for a pod the NRI payload marks static
+// or not (gateSandbox.Static).
+func deselectJoined(t *testing.T, static bool, claimants ...*corev1.Pod) bool {
+	t.Helper()
 	b := newFakeGateBackend()
 	s, client := gateTestServiceClient(t, b)
 	tracker := s.options.Kubernetes.(*kubefake.Clientset).Tracker()
@@ -57,7 +64,7 @@ func staticDeselect(t *testing.T, claimants ...*corev1.Pod) bool {
 		t.Fatal(err)
 	}
 	g := s.gate.Load()
-	sb := gateSandbox{UID: "static-uid", Namespace: "ns", Name: "static-node", SandboxID: "sbs", CgroupID: 95, CgroupPath: "/kubepods/podstatic_uid"}
+	sb := gateSandbox{UID: "static-uid", Namespace: "ns", Name: "static-node", SandboxID: "sbs", CgroupID: 95, CgroupPath: "/kubepods/podstatic_uid", Static: static}
 	if _, err := g.JoinAndMark(t.Context(), sb, selected(sandboxpolicy.Seq{Config: 1, Input: 1}, gatePolicy("p1", api.ModeEnforce)), soon()); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +115,11 @@ func TestIndexKeepsMarkedCgroups(t *testing.T) {
 	if r := b.rec("pod-uid"); r == nil || r.cgroup != 77 {
 		t.Fatalf("setup: the backend must hold 77: %+v", r)
 	}
-	got, ok := s.resolveCgroup(77)
+	// The published index itself, not resolveCgroup: its gate fallback
+	// (bindingFor) would mask a missing entry (CodeRabbit #1165 4806793366).
+	s.mu.RLock()
+	got, ok := s.podCgroups[77]
+	s.mu.RUnlock()
 	if !ok || got.PodUID != "pod-uid" || got.Namespace != "ns" || got.PodName != "pod" || got.CgroupPath != "/kubepods/podpod_uid" {
 		t.Fatalf("the still-held cgroup 77 lost its index entry: %+v %v", got, ok)
 	}
@@ -203,12 +214,12 @@ func TestMirrorPodsListedOncePerEpoch(t *testing.T) {
 		return n
 	}
 	before := lists()
-	s.mirrorPods(t.Context(), 3)
-	s.mirrorPods(t.Context(), 3)
+	s.mirrorPods(t.Context(), 3, false)
+	s.mirrorPods(t.Context(), 3, false)
 	if got := lists() - before; got != 1 {
 		t.Fatalf("pod lists at one epoch: %d", got)
 	}
-	s.mirrorPods(t.Context(), 4)
+	s.mirrorPods(t.Context(), 4, false)
 	if got := lists() - before; got != 2 {
 		t.Fatalf("pod lists after a new epoch: %d", got)
 	}
@@ -234,7 +245,7 @@ func TestForeignMirrorClaimKeepsTheStaticMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := s.gate.Load()
-	sb := gateSandbox{UID: "static-uid", Namespace: "ns", Name: "static-node", SandboxID: "sbs", CgroupID: 95, CgroupPath: "/kubepods/podstatic_uid"}
+	sb := gateSandbox{UID: "static-uid", Namespace: "ns", Name: "static-node", SandboxID: "sbs", CgroupID: 95, CgroupPath: "/kubepods/podstatic_uid", Static: true}
 	if _, err := g.JoinAndMark(t.Context(), sb, selected(sandboxpolicy.Seq{Config: 1, Input: 1}, gatePolicy("p1", api.ModeEnforce)), soon()); err != nil {
 		t.Fatal(err)
 	}

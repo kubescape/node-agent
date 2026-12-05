@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	filepolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_file/policy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1141,5 +1142,102 @@ func TestClassifyStopsCompilingPastPolicyCap(t *testing.T) {
 	got = classifyOne(t, syncedController(t, objects[0], broken), pod, facts)
 	if got.Class != PodUnknown || !strings.Contains(got.Reason, "does not compile") {
 		t.Fatalf("under the cap: %+v", got)
+	}
+}
+
+// A replacement spec that parses but does not compile, at the same
+// PolicyIdentity (no generation bump), leaves the retained version in the
+// plan; the gate class follows the retained version's override, never the
+// rejected spec's (CodeRabbit 4803846302).
+func TestPodPlansAtRejectedSpecKeepsRetainedOverride(t *testing.T) {
+	b := Binding{PodUID: "pod", Namespace: "ns", PodName: "pod", ContainerName: "app", Kind: "regular", PodLabels: map[string]string{"app": "test"}}
+	p := privPolicy("p", "ns")
+	p.Spec.Mode = api.ModeAudit
+	p.Spec.Exec = nil
+	p.Spec.Privilege.Rules[0].Mode = api.RuleEnforce
+	c := syncedController(t, p)
+	if plans, _, ok := c.PodPlansAt([]Binding{b}); !ok || !plans["pod"].GateStrict[SectionPrivilege] {
+		t.Fatalf("before: %v %+v", ok, plans["pod"])
+	}
+	// Same generation: no override any more, and an exec rule on a
+	// missing class, so Compile fails and the retained version stays.
+	rejected := p.DeepCopy()
+	rejected.Spec.Privilege.Rules[0].Mode = ""
+	rejected.Spec.Exec = execSpec().Exec
+	rejected.Spec.Exec.Rules[0].Target.PathClass = []string{"nowhere"}
+	c.ModifyHandler(context.Background(), rejected)
+	for i := 0; i < 2; i++ {
+		plans, _, ok := c.PodPlansAt([]Binding{b})
+		got := plans["pod"]
+		if !ok || len(got.Policies) != 1 || got.Policies[0].Privilege.Rules[0].Mode != api.RuleEnforce || !got.GateStrict[SectionPrivilege] {
+			t.Fatalf("refresh %d: the retained enforce override lost its class: %v %+v", i, ok, got)
+		}
+	}
+}
+
+// While binding discovery fails, ClassifyPod sees a newly added policy, but
+// PodPlansAt keeps main's PodPlans result: the reconcile that would
+// translate it did not run, so no pod plan comes from it (CodeRabbit
+// 4803846295). After discovery recovers, both see it.
+func TestPodPlansAtIgnoresClassifyOnlyTranslations(t *testing.T) {
+	ctx := context.Background()
+	c := syncedController(t)
+	if err := c.ReportBindingFailure(ctx, errors.New("discovery incomplete")); err == nil {
+		t.Fatal("binding failure hidden")
+	}
+	net := policy("net", "ns")
+	net.Spec.PolicySpec = netSpec(api.ActionDeny)
+	c.AddHandler(ctx, net)
+	pod, facts := testPod("ns", "pod")
+	if got := classifyOne(t, c, pod, facts); got.Class != PodSelected || len(got.Sections[SectionNetwork].Plan.Policies) != 1 {
+		t.Fatalf("ClassifyPod under bindingError: %+v", got)
+	}
+	b := Binding{PodUID: pod.UID, Namespace: "ns", PodName: "pod", ContainerName: "app", Kind: "regular", PodLabels: facts.Labels, NamespaceLabels: facts.NamespaceLabels}
+	plans, _, ok := c.PodPlansAt([]Binding{b})
+	if _, listed := plans[pod.UID]; !ok || listed {
+		t.Fatalf("PodPlansAt under bindingError: %v %+v", ok, plans)
+	}
+	if err := c.SetBindings(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	plans, _, ok = c.PodPlansAt([]Binding{b})
+	if !ok || len(plans[pod.UID].Policies) != 1 || plans[pod.UID].Policies[0].Network == nil {
+		t.Fatalf("PodPlansAt after recovery: %v %+v", ok, plans)
+	}
+}
+
+// ClassifyPod's section plans do not share the snapshot's network and file
+// documents: a caller that edits one does not change a later classification
+// at the same Seq (CodeRabbit 4803846279).
+func TestClassifySectionPlansDoNotAliasSnapshot(t *testing.T) {
+	net := policy("net", "ns")
+	net.Spec.PolicySpec = netSpec(api.ActionDeny)
+	file := policy("file", "ns")
+	file.Spec.PolicySpec = fileSpec(api.ActionAllow, api.FileRule{Rule: api.Rule{Name: "no-etc", Action: api.ActionDeny}, Target: api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/etc/**"}}, Access: []string{"write"}}})
+	c := syncedController(t, net, file)
+	pod, facts := testPod("ns", "pod")
+	first := classifyOne(t, c, pod, facts)
+	n, f := first.Sections[SectionNetwork], first.Sections[SectionFile]
+	if len(n.Plan.Policies) != 1 || len(f.Plan.Policies) != 1 {
+		t.Fatalf("sections: %+v", first.Sections)
+	}
+	snap := c.classify.Load()
+	// The copies have the snapshot's JSON form, which the digests and the
+	// backends' combination keys use; they are not the same objects.
+	if digest(n.Plan.Policies[0].Network) != digest(snap.networkPlans["net"]) || digest(f.Plan.Policies[0].File) != digest(snap.filePlans["file"]) ||
+		n.Plan.Policies[0].Network == snap.networkPlans["net"] || f.Plan.Policies[0].File == snap.filePlans["file"] {
+		t.Fatal("the returned documents are not copies of the snapshot's")
+	}
+	n.Plan.Policies[0].Network.Egress.Policy.Egress.Default = "allow"
+	n.Plan.Policies[0].Network.Report.Rules = 99
+	f.Plan.Policies[0].File.Doc.Policy.File.Rules[0].Action = "allow"
+	f.Plan.Policies[0].File.Doc.Policy.File.Defaults["read"] = filepolicy.Default{Action: "deny"}
+	second := classifyOne(t, c, pod, facts)
+	if second.Seq != first.Seq || second.Sections[SectionNetwork].Digest != n.Digest || second.Sections[SectionFile].Digest != f.Digest {
+		t.Fatalf("digests moved: %+v", second.Sections)
+	}
+	n2, f2 := second.Sections[SectionNetwork].Plan.Policies[0], second.Sections[SectionFile].Plan.Policies[0]
+	if n2.Network.Egress.Policy.Egress.Default != "deny" || n2.Network.Report.Rules == 99 || f2.File.Doc.Policy.File.Rules[0].Action != "deny" || f2.File.Doc.Policy.File.Defaults["read"].Action != "allow" {
+		t.Fatalf("an edit of a returned document reached the snapshot: %+v %+v", n2.Network, f2.File)
 	}
 }

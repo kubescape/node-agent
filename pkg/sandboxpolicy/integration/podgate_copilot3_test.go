@@ -134,14 +134,14 @@ func (b *twoSectionBackend) UnmarkPod(_ context.Context, uid types.UID, cgroupID
 		r := b.sections[name]
 		switch {
 		case r == nil:
-			if last, ok := b.removed[name][cgroupID]; ok && !seq.Admits(last, true) {
+			if last, ok := b.removed[name][cgroupID]; ok && !seq.Admits(last, true, true) {
 				errs = append(errs, fmt.Errorf("%s pod %s: %w", name, uid, sandboxpolicy.ErrStaleSequence))
 				continue
 			}
 			b.removed[name][cgroupID] = seq
 		case r.cgroup != cgroupID:
 			errs = append(errs, fmt.Errorf("%s pod ns/pod: its record holds cgroup %d, not %d", name, r.cgroup, cgroupID))
-		case !seq.Admits(r.seq, true):
+		case !seq.Admits(r.seq, true, true):
 			errs = append(errs, fmt.Errorf("%s pod ns/pod: %w", name, sandboxpolicy.ErrStaleSequence))
 		default:
 			delete(b.sections, name)

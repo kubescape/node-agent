@@ -665,6 +665,31 @@ func (n *nriGate) followSurvivorLocked(removed startgate.Sandbox, e *gatePod) {
 
 func (n *nriGate) SetNRISynced(epoch uint64, proven map[uint64]bool) {
 	n.sync.SetNRISynced(epoch, proven)
+	// A converged refresh retires the previous run's pending marks the
+	// proof covers (Settle): run one now rather than at the next tick, so
+	// the containers AdoptedStrict refuses meanwhile wait less (Copilot
+	// #1176 4802130614). Non-blocking.
+	if n.s != nil {
+		n.s.queueRefresh()
+	}
+}
+
+// adoptedPendingReader is the backend's read-back of a previous run's
+// pending marks (sandboxpolicy PodGate, S2): whether the one on cgroup is
+// Strict and not yet retired.
+type adoptedPendingReader interface {
+	AdoptedPending(cgroupID uint64) (strict bool, err error)
+}
+
+// AdoptedStrict reports whether a previous run's Strict pending mark is on
+// the sandbox's pod cgroup (startgate.Gate). A backend that cannot tell is
+// an error (fail-closed). It takes no lock of the gate's and does not wait.
+func (n *nriGate) AdoptedStrict(sb startgate.Sandbox) (bool, error) {
+	r, ok := n.sync.(adoptedPendingReader)
+	if !ok {
+		return false, errors.New("the backend cannot report a previous run's pending marks")
+	}
+	return r.AdoptedPending(sb.CgroupID)
 }
 func (n *nriGate) SetNRIDisconnected(epoch uint64) { n.sync.SetNRIDisconnected(epoch) }
 

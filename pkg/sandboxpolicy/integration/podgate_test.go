@@ -57,6 +57,7 @@ type fakeGateBackend struct {
 	markEntered  chan struct{}
 	markErr      error
 	bindErr      error
+	releaseErr   error
 	onBindAt     func()
 }
 
@@ -145,13 +146,13 @@ func (b *fakeGateBackend) MarkPod(ctx context.Context, pod sandboxpolicy.PodBind
 	loosen := r != nil && r.strict && !strictPlan(pod.Plan)
 	switch {
 	case r == nil:
-		if last, ok := b.removed[pod.PodUID]; ok && !seq.Admits(last, false) {
+		if last, ok := b.removed[pod.PodUID]; ok && !seq.Admits(last, false, true) {
 			res.Err = sandboxpolicy.ErrStaleSequence
 			break
 		}
 		b.records[pod.PodUID] = &gateRecord{plan: key, seq: seq, cgroup: pod.CgroupID, strict: strictPlan(pod.Plan)}
 	case r.plan == key && r.strict == strictPlan(pod.Plan):
-	case !seq.Admits(r.seq, loosen):
+	case !seq.Admits(r.seq, loosen, r.plan == key || (!r.strict && strictPlan(pod.Plan))): // as sameSetOrRaise
 		res.Err = sandboxpolicy.ErrStaleSequence
 	default:
 		r.plan, r.strict, r.bound = key, strictPlan(pod.Plan), false
@@ -193,6 +194,9 @@ func (b *fakeGateBackend) ReleasePod(_ context.Context, uid types.UID, cgroupID 
 	b.record("ReleasePod " + string(uid))
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.releaseErr != nil {
+		return b.releaseErr // the record stays (the unbind failed)
+	}
 	if r := b.records[uid]; r != nil && cgroupID != 0 && r.cgroup != cgroupID {
 		return nil // as the node owner: not this release's record, kept
 	}
@@ -210,7 +214,7 @@ func (b *fakeGateBackend) UnmarkPod(_ context.Context, uid types.UID, cgroupID u
 		// As the node owner: the record holds another cgroup.
 		return fmt.Errorf("privilege pod %s: its record holds cgroup %d, not %d", uid, r.cgroup, cgroupID)
 	}
-	if r == nil || !seq.Admits(r.seq, true) {
+	if r == nil || !seq.Admits(r.seq, true, true) {
 		return fmt.Errorf("privilege pod %s: %w", uid, sandboxpolicy.ErrStaleSequence)
 	}
 	delete(b.records, uid)
@@ -239,12 +243,12 @@ func (b *fakeGateBackend) BindPodsAt(_ context.Context, pods []sandboxpolicy.Pod
 		case r.plan == key:
 			// A cgroup move or a class change (GateStrict), as the node
 			// owner: a loosening only at a newer sequence.
-			if !seq.Admits(r.seq, r.strict && !strictPlan(p.Plan)) {
+			if !seq.Admits(r.seq, r.strict && !strictPlan(p.Plan), true) {
 				errs = append(errs, fmt.Errorf("privilege pod %s: %w", p.PodUID, sandboxpolicy.ErrStaleSequence))
 				break
 			}
 			r.cgroup, r.bound, r.seq, r.strict = p.CgroupID, true, seq, strictPlan(p.Plan)
-		case seq.Admits(r.seq, r.strict && !strictPlan(p.Plan)):
+		case seq.Admits(r.seq, r.strict && !strictPlan(p.Plan), !r.strict && strictPlan(p.Plan)): // another policy set: as sameSetOrRaise
 			r.plan, r.strict, r.bound, r.seq, r.cgroup = key, strictPlan(p.Plan), true, seq, p.CgroupID
 		default:
 			errs = append(errs, fmt.Errorf("privilege pod %s: %w", p.PodUID, sandboxpolicy.ErrStaleSequence))

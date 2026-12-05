@@ -37,8 +37,10 @@ type fakeGate struct {
 	// dead names the sandboxes whose pause process is gone.
 	dead        map[string]bool
 	holdsMark   bool
-	heldStrict  bool // HeldMarkStrict: the held mark is Strict
-	heldUnknown bool // HeldMarkStrict: the gate cannot tell
+	heldStrict  bool  // HeldMarkStrict: the held mark is Strict
+	adopted     bool  // AdoptedStrict: a previous run's Strict pending mark remains
+	adoptedErr  error // AdoptedStrict: cannot tell
+	heldUnknown bool  // HeldMarkStrict: the gate cannot tell
 	synced      []string
 	syncSeq     sandboxpolicy.Seq // ClassificationSeq's answer
 	syncSeqs    []string          // SetNRISyncSeq calls: epoch:seq:after<n SetNRISynced calls>
@@ -112,6 +114,14 @@ func (g *fakeGate) JoinAndMark(_ context.Context, sb Sandbox, _ sandboxpolicy.Po
 func (g *fakeGate) JoinUnselected(sb Sandbox) error {
 	g.record("JoinUnselected %s", sb.ID)
 	return g.joinErr
+}
+
+// AdoptedStrict answers adopted and adoptedErr.
+func (g *fakeGate) AdoptedStrict(sb Sandbox) (bool, error) {
+	g.record("AdoptedStrict %s", sb.ID)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.adopted, g.adoptedErr
 }
 
 // HeldMarkStrict answers heldStrict, known unless heldUnknown.
@@ -623,7 +633,11 @@ func TestS5SynchronizeD10a(t *testing.T) {
 	}{
 		{name: "complete", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": sel(true)}, marks: [][]sandboxpolicy.PodSectionResult{ok()}, synced: "5:[1]"},
 		{name: "audit marked", byID: map[string]sandboxpolicy.PodClassification{"sb1": exempt, "sb2": sel(false)}, marks: [][]sandboxpolicy.PodSectionResult{ok()}, synced: "5:[1]"},
-		{name: "audit not start-gated", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": withShape(sel(false), sandboxpolicy.ShapeSources)}, synced: "5:[1]"},
+		// Copilot #1176 4802130614 (owner batch 12): a sectionless Audit or
+		// http-only pod is proven at Synchronize, as an Unselected one, so
+		// an inherited Strict pending mark on its cgroup is retired.
+		{name: "audit not start-gated", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": withShape(sel(false), sandboxpolicy.ShapeSources)}, synced: "5:[1 2]"},
+		{name: "http only not start-gated", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": noSections(sel(false))}, synced: "5:[1 2]"},
 		{name: "one unknown", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": unknownCls}, wantErr: "D10a"},
 		{name: "one unmarkable strict", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": sel(true)}, marks: [][]sandboxpolicy.PodSectionResult{failed(errors.New("busy"))}, wantErr: "D10a"},
 		{name: "one unmarkable audit", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": sel(false)}, marks: [][]sandboxpolicy.PodSectionResult{failed(errors.New("busy"))}, wantErr: "D10a"},
