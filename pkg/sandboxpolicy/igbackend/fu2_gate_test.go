@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/kubescape/node-agent/pkg/ebpf/gadgets/common/enforcement"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"testing"
 	"time"
 
@@ -387,6 +388,102 @@ func TestFU2ProofEndsBeforeTheSameCallsSweep(t *testing.T) {
 			tc.call(b, i)
 			if e, ok := i.entries[podCgroup]; !ok || !e.Strict || e.Slot != enforcement.PendingSlot {
 				t.Fatalf("the same call's sweep dropped or replaced the adopted Strict pending mark: %+v %v (pod %+v)", e, ok, b.pods["u"])
+			}
+		})
+	}
+}
+
+// TestFU2SectionAbsentListingKeepsTheProof (PR #1231 CodeRabbit
+// 4813796539, rev-b HIGH-3): a refresh listing whose plan positively shows
+// this section absent (Plan.Absent: an Audit network-only pod, for the
+// privilege owner) keeps Synchronize's proof, so the sweep retires the
+// inherited Strict privilege mark. Nothing else keeps it: an empty plan (a
+// keep entry for incomplete input) or a plan whose privilege section was
+// dropped for differing sets ends it, and so does a failing Strict
+// privilege bind (round 2). A listing never creates a proof, so an
+// unproven cgroup keeps its mark (rev-b's repro: Plan{} at (2,2) after
+// Synchronize at (1,1) leaves no proof).
+func TestFU2SectionAbsentListingKeepsTheProof(t *testing.T) {
+	ctx := context.Background()
+	strictMark := enforcement.Binding{Container: enforcement.ContainerIdentity{Runtime: podRuntime, ID: "old", CgroupID: podCgroup}, Slot: enforcement.PendingSlot, Strict: true}
+	network := sandboxpolicy.CompiledPolicy{Identity: sandboxpolicy.PolicyIdentity{UID: "net", Kind: "SandboxPolicy", Namespace: "ns", Name: "net"}, Mode: api.ModeAudit, Network: &sandboxpolicy.NetworkPlan{}}
+	absent := privPlan("", network)
+	absent.Absent = map[string]bool{sandboxpolicy.SectionPrivilege: true, sandboxpolicy.SectionFile: true}
+	dropped := privPlan("", network) // privilege dropped for differing sets: not absent
+	dropped.Absent = map[string]bool{sandboxpolicy.SectionFile: true}
+	for _, tc := range []struct {
+		name    string
+		proven  bool // Synchronize proved the cgroup
+		setup   func(b *PrivilegeBackend)
+		listing func(b *PrivilegeBackend, i *gateInstance)
+		retired bool
+	}{
+		{name: "proven, privilege positively absent: kept proof", proven: true, retired: true,
+			listing: func(b *PrivilegeBackend, _ *gateInstance) {
+				_ = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(absent)}, seq(5, 5))
+			}},
+		{name: "proven, empty plan (keep entry): proof ended", proven: true,
+			listing: func(b *PrivilegeBackend, _ *gateInstance) {
+				_ = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(sandboxpolicy.Plan{})}, seq(5, 5))
+			}},
+		{name: "proven, privilege dropped for differing sets: proof ended", proven: true,
+			listing: func(b *PrivilegeBackend, _ *gateInstance) {
+				_ = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(dropped)}, seq(5, 5))
+			}},
+		{name: "proven, uncertain plan with no Absent (rev-b HIGH-4): proof ended", proven: true,
+			listing: func(b *PrivilegeBackend, _ *gateInstance) {
+				_ = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privPlan("", network))}, seq(5, 5))
+				if b.nriProven[podCgroup] {
+					t.Fatal("an uncertain listing kept the proof")
+				}
+			}},
+		{name: "unproven, privilege positively absent: no proof created",
+			listing: func(b *PrivilegeBackend, _ *gateInstance) {
+				_ = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(absent)}, seq(5, 5))
+			}},
+		{name: "unproven, empty plan: no proof created",
+			listing: func(b *PrivilegeBackend, _ *gateInstance) {
+				_ = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(sandboxpolicy.Plan{})}, seq(5, 5))
+				if b.nriProven[podCgroup] {
+					t.Fatal("an empty plan created a proof")
+				}
+			}},
+		{name: "proven, failing Strict privilege bind ends it", proven: true,
+			setup: func(b *PrivilegeBackend) {
+				if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			listing: func(b *PrivilegeBackend, i *gateInstance) {
+				i.bindErr = map[uint64]error{podCgroup: errors.New("bind refused")}
+				_ = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(5, 5))
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, e := newGate(t)
+			if tc.setup != nil {
+				tc.setup(b)
+			}
+			i := e.last()
+			b.pins.settled = false
+			i.entries[podCgroup], i.adopted[podCgroup] = strictMark, true
+			b.SetStartGate(true)
+			proven := map[uint64]bool{}
+			if tc.proven {
+				proven[podCgroup] = true
+			}
+			b.SetNRISynced(1, proven)
+			b.SetNRISyncSeq(1, seq(3, 3))
+			tc.listing(b, i)
+			b.mu.Lock()
+			b.dropPending = true
+			err := b.sweepAdopted()
+			b.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, kept := i.entries[podCgroup]; kept == tc.retired {
+				t.Fatalf("the inherited Strict privilege mark kept %v, want retired %v", kept, tc.retired)
 			}
 		})
 	}

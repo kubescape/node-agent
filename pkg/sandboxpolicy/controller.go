@@ -450,11 +450,18 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 	containerPlans := map[types.UID][]Plan{}
 	failed := map[types.UID]bool{}
 	keep := map[types.UID]bool{}
+	// uncertain: pods with a container whose plan left out an in-scope
+	// policy or held it at its last good version (podContainerPlan): their
+	// plan shows no section absent (rev-b HIGH-4).
+	uncertain := map[types.UID]bool{}
 	// stale: policy versions that a plan of this call holds from podLastGood
 	// rather than compiled from the snapshot (policyOverrides).
 	stale := map[PolicyIdentity]bool{}
 	for _, b := range containers {
-		plan, state := podContainerPlan(policies, classes, classErrors, networkPlans, filePlans, lastGood[b.PodUID].Policies, b, stale)
+		plan, state, certain := podContainerPlan(policies, classes, classErrors, networkPlans, filePlans, lastGood[b.PodUID].Policies, b, stale)
+		if !certain {
+			uncertain[b.PodUID] = true
+		}
 		if state == podPlanKeep {
 			keep[b.PodUID] = true
 		}
@@ -472,6 +479,9 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 	pods := map[types.UID]Plan{}
 	for uid, plans := range containerPlans {
 		if plan := podPlan(plans); len(plan.Policies) > 0 {
+			if uncertain[uid] {
+				plan.Absent = nil
+			}
 			gate, known := gateStrictSections(plan, specs, c.podOverrides, stale)
 			if !known {
 				// A kept version whose overrides are not recorded:
@@ -636,7 +646,9 @@ func servesEnforce(p CompiledPolicy, section string) bool {
 }
 
 // podPlan keeps, from the container plans of one pod, each section whose
-// policies are the same nonempty set in every container plan.
+// policies are the same nonempty set in every container plan, and marks
+// absent (Plan.Absent) each section that no container plan has a policy
+// of. A section whose sets differ per container is neither.
 func podPlan(plans []Plan) Plan {
 	only := func(plan Plan, part func(CompiledPolicy) any) Plan {
 		var out Plan
@@ -656,6 +668,14 @@ func podPlan(plans []Plan) Plan {
 		}
 	}
 	var out Plan
+	for _, sec := range sectionParts {
+		if !slices.ContainsFunc(plans, func(plan Plan) bool { return len(only(plan, sec.part).Policies) > 0 }) {
+			if out.Absent == nil {
+				out.Absent = map[string]bool{}
+			}
+			out.Absent[sec.name] = true
+		}
+	}
 	for _, p := range plans[0].Policies {
 		kept := false
 		for i, sec := range sectionParts {
@@ -687,8 +707,14 @@ const (
 // (podPlanKeep). A policy with sources depends on the ContainerProfile, which
 // only the container binding resolves: no pod binding (podPlanNone). It adds
 // to stale each version it keeps from lastGood.
-func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, classErrors map[string]error, networkPlans map[types.UID]*NetworkPlan, filePlans map[types.UID]*FilePlan, lastGood []CompiledPolicy, b Binding, stale map[PolicyIdentity]bool) (Plan, podPlanState) {
-	var plan Plan
+//
+// certain is false when an in-scope policy was not compiled from the
+// snapshot (it has an error, a class error or a compile error): it is left
+// out, or held at its last good version, so the plan does not show what the
+// policy asks now. Its pod's plan then shows no section absent (Plan.Absent;
+// PR #1231 rev-b HIGH-4).
+func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, classErrors map[string]error, networkPlans map[types.UID]*NetworkPlan, filePlans map[types.UID]*FilePlan, lastGood []CompiledPolicy, b Binding, stale map[PolicyIdentity]bool) (plan Plan, state podPlanState, certain bool) {
+	certain = true
 	selected := 0
 	keepLastGood := func(p desiredPolicy) {
 		for _, previous := range lastGood {
@@ -705,6 +731,7 @@ func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, class
 				continue
 			}
 			selected++
+			certain = false
 			keepLastGood(p)
 			continue
 		}
@@ -715,13 +742,15 @@ func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, class
 		if len(p.spec.Sources) > 0 {
 			// Needs the ContainerProfile, which only the container binding
 			// resolves.
-			return Plan{}, podPlanNone
+			return Plan{}, podPlanNone, false
 		}
 		if policyClassError(p, classErrors) != nil {
+			certain = false
 			keepLastGood(p)
 			continue
 		}
 		if _, err := Compile(context.Background(), p.identity, p.spec, classes, b, nil); err != nil {
+			certain = false
 			keepLastGood(p)
 			continue
 		}
@@ -731,12 +760,12 @@ func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, class
 		}
 	}
 	if selected > MaxPoliciesPerBinding {
-		return Plan{}, podPlanKeep
+		return Plan{}, podPlanKeep, false
 	}
 	if len(plan.Policies) == 0 {
-		return Plan{}, podPlanNone
+		return Plan{}, podPlanNone, certain
 	}
-	return plan, podPlanReady
+	return plan, podPlanReady, certain
 }
 
 // policyClassError returns the errors of the shared path classes that p's exec

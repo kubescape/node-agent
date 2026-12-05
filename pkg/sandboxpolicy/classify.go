@@ -623,6 +623,7 @@ func (p *FilePlan) deepCopy() *FilePlan {
 func (p Plan) deepCopy() Plan {
 	out := p
 	out.GateStrict = maps.Clone(p.GateStrict)
+	out.Absent = maps.Clone(p.Absent)
 	out.Policies = slices.Clone(p.Policies)
 	for i := range out.Policies {
 		c := &out.Policies[i]

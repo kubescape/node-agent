@@ -148,6 +148,16 @@ type Plan struct {
 	// binding uses it for its pending class only; policy slots and rates
 	// keep the policy mode. Not part of the revision or combination keys.
 	GateStrict map[string]bool `json:"-"`
+	// Absent names the sections that the plan positively has no policy of:
+	// PodPlansAt compiled every container of the pod (all spec containers,
+	// complete input) and none has a policy of that section. It is nil for
+	// any other plan: a keep entry (Plan{}, incomplete input), a section
+	// dropped because its sets differ per container, or a gate
+	// classification's plan. A start gate node owner keeps a Synchronize
+	// proof of the pod cgroup only for a section the listing positively
+	// shows absent (owner batch 12; PR #1231 CodeRabbit 4813796539, rev-b
+	// HIGH-3). Not part of the revision or combination keys.
+	Absent map[string]bool `json:"-"`
 }
 
 // ReplaceResult distinguishes a failed candidate from a committed candidate whose

@@ -109,10 +109,21 @@ func (b *nodeOwner[C]) forgetProof(cgroup uint64) {
 	delete(b.nriProven, cgroup)
 }
 
-// forgetProofs is forgetProof for every pod of a refresh's batch. Runs under
-// mu.
+// forgetProofs is forgetProof for every pod of a refresh's batch, except a
+// pod whose listed plan positively shows this section absent
+// (Plan.Absent: every container of the pod compiled from complete input,
+// none with a policy of this section; PR #1231 CodeRabbit 4813796539). Such
+// a listing wants no binding, and so no pending mark, here: it keeps the
+// cgroup's proof, so Settle can retire the inherited mark. It never creates
+// one (rev-b HIGH-3): only Synchronize and the re-proof do, with the Strict
+// and shape rules. An empty plan (a keep entry for incomplete input) or a
+// section dropped because its sets differ per container is not absence: it
+// ends the proof, as any write of the section does. Runs under mu.
 func (b *nodeOwner[C]) forgetProofs(pods []sandboxpolicy.PodBinding) {
 	for _, p := range pods {
+		if _, policies := b.section.combination(p.Plan); len(policies) == 0 && p.Plan.Absent[b.section.name] {
+			continue
+		}
 		b.forgetProof(p.CgroupID)
 	}
 }
