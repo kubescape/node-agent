@@ -15,6 +15,11 @@ RUN --mount=target=. \
     GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/ig-container-hook-gatekeeper \
       github.com/inspektor-gadget/inspektor-gadget/cmd/container-hook-gatekeeper
 
+# Release gate: refuse to build an image in which the NRI start gate is
+# runnable (scripts/check-startgate-release.sh; binary checks only).
+RUN --mount=target=. \
+    ./scripts/check-startgate-release.sh --binaries-only --tags fence_retirement_helper /out/node-agent
+
 FROM gcr.io/distroless/static-debian13:debug
 
 COPY --from=builder /go/bin/dlv /usr/bin/dlv

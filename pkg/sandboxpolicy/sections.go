@@ -429,6 +429,50 @@ type NRISyncSequencer interface {
 	SetNRISyncSeq(epoch uint64, seq Seq)
 }
 
+// AdoptedPendingReader is implemented by a pod gate that can read back a
+// previous run's pending marks (Copilot #1176 4802130614): AdoptedPending
+// reports whether a Strict one that this run does not hold is still on
+// cgroupID (adopted after a restart, not yet retired: Synchronize's proof
+// and a converged refresh's Settle drop it). An error means it cannot
+// tell, and the caller refuses. cgroupID 0 (unresolved): false only when
+// no such mark remains on the node, otherwise an error. It waits for the
+// backend until deadline at most (a passed deadline: only when the backend
+// is free), and reads memory and the previous runs' pinned binding maps.
+type AdoptedPendingReader interface {
+	AdoptedPending(cgroupID uint64, deadline time.Time) (strict bool, err error)
+}
+
+// ErrPinnedSetsKept marks an unavailable section whose previous runs'
+// pinned sets were kept: their links may still enforce, a Strict pending
+// mark included, and nothing of this run can read them.
+var ErrPinnedSetsKept = errors.New("the pinned sets of the previous node-agent run are kept and may still enforce")
+
+// AdoptedPending asks every section whose backend reads them back
+// (AdoptedPendingReader): true when any has a Strict one on cgroupID; any
+// error is an error (fail-closed). An unavailable section whose previous
+// runs' pinned sets were kept (ErrPinnedSetsKept) cannot tell: an error
+// (Copilot #1176 4810415632).
+func (s *SectionBackend) AdoptedPending(cgroupID uint64, deadline time.Time) (bool, error) {
+	var errs []error
+	strict := false
+	for _, sec := range s.sections {
+		if sec.backend == nil && errors.Is(sec.unavailable, ErrPinnedSetsKept) {
+			errs = append(errs, fmt.Errorf("%s: %w", sec.name, sec.unavailable))
+			continue
+		}
+		r, ok := sec.backend.(AdoptedPendingReader)
+		if !ok {
+			continue
+		}
+		found, err := r.AdoptedPending(cgroupID, deadline)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", sec.name, err))
+		}
+		strict = strict || found
+	}
+	return strict, errors.Join(errs...)
+}
+
 // SetNRISyncSeq records in every section whose pod gate takes it the
 // classification sequence of the Synchronize on epoch (NRISyncSequencer).
 func (s *SectionBackend) SetNRISyncSeq(epoch uint64, seq Seq) {

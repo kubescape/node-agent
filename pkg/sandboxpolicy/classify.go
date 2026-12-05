@@ -179,6 +179,10 @@ type PodClassification struct {
 	// Strict: a selecting policy enforces (gateStrict).
 	Strict bool
 	Shape  PodShape
+	// Policies are the identities of the policies that select a container
+	// of the pod, sorted by UID (Selected only). The start gate's status
+	// attributes a pod's state to them.
+	Policies []PolicyIdentity
 	// Seq is the sequence of the inputs the classification read: the
 	// snapshot's configSeq and the input epoch.
 	Seq Seq
@@ -417,8 +421,9 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 		return unknown("container %s is not in the pod spec", req.Container)
 	}
 	out := PodClassification{Class: PodSelected, Seq: seq}
-	// selecting holds the spec of each policy selecting a container.
-	selecting := map[types.UID]api.PolicySpec{}
+	selecting := map[types.UID]PolicyIdentity{}
+	// specs holds the spec of each policy selecting a container.
+	specs := map[types.UID]api.PolicySpec{}
 	// most is the largest number of policies selecting one container: the
 	// cap is per container, as for a container binding.
 	most := 0
@@ -444,7 +449,8 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 			if over {
 				continue
 			}
-			selecting[p.identity.UID] = p.spec
+			selecting[p.identity.UID] = p.identity
+			specs[p.identity.UID] = p.spec
 			out.Strict = out.Strict || p.gateStrict()
 			out.Exec = out.Exec || p.hasExec()
 			// Before sources: a source must not hide a known class error.
@@ -479,6 +485,10 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 	if len(selecting) == 0 {
 		return PodClassification{Class: PodUnselected, Reason: "unselected", Seq: seq}
 	}
+	for _, id := range selecting {
+		out.Policies = append(out.Policies, id)
+	}
+	slices.SortFunc(out.Policies, func(a, b PolicyIdentity) int { return cmp.Compare(a.UID, b.UID) })
 	if req.ContainerInPodCgroup {
 		out.Shape |= ShapeContainerInPodCgroup
 	}
@@ -531,7 +541,7 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 		}
 		plan.Revision = digest(plan.Policies)
 		strict := slices.ContainsFunc(plan.Policies, func(p CompiledPolicy) bool {
-			return p.Mode == api.ModeEnforce || enforceOverride(selecting[p.Identity.UID], sec.name)
+			return p.Mode == api.ModeEnforce || enforceOverride(specs[p.Identity.UID], sec.name)
 		})
 		// The plan holds this section only, so only it can be named. Every
 		// selecting policy is valid here (an errored one in scope made the

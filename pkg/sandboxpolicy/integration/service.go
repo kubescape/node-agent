@@ -29,6 +29,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/kubescape/node-agent/pkg/watcher"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -168,6 +169,10 @@ type Service struct {
 	}
 	// gateEnabling: enableStartGate ran (or runs) and did not fail.
 	gateEnabling atomic.Bool
+	// nriPlugin and nriGate are the NRI start gate (EnableNRIStartGate; nil
+	// while the build constant is false). Start runs the plugin.
+	nriPlugin atomic.Pointer[startgate.Plugin]
+	nriGate   *nriGate
 	// podCgroupID returns the cgroup ID of a pod cgroup path (replaced in tests).
 	podCgroupID func(string) (uint64, error)
 	// pods and namespaces are the informers of the node's pods and of all
@@ -462,7 +467,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, full))
 	}
 	s.backend = sections.WithNetwork(network, networkUnavailable).WithFile(file, fileUnavailable)
-	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: engineStatusWriter(engine, statusWriter), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active})
+	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: startGateStatusWriter{inner: engineStatusWriter(engine, statusWriter), states: s.startGateStatus, evicted: s.startGateEvicted}, observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active})
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
 	}
@@ -907,6 +912,15 @@ func (s *Service) Start(ctx context.Context) error {
 		s.namespaces.WaitForCacheSync(syncCtx.Done())
 		cancelSync()
 	}
+	// The NRI start gate registers once its preconditions hold (informers
+	// synced among them). Nil unless EnableNRIStartGate ran.
+	if plugin := s.nriPlugin.Load(); plugin != nil {
+		go func() {
+			if err := plugin.Run(runCtx); err != nil {
+				s.report(err)
+			}
+		}()
+	}
 	// Restart survival: follow the own DaemonSet, so shutdown can tell an
 	// uninstall from a restart without a read that an uninstall's removed
 	// RBAC would refuse.
@@ -1219,12 +1233,15 @@ func (s *Service) pollPods(ctx context.Context) {
 // bindPodPlans reports whether every pod binding is in place: no error and
 // no pod cgroup still awaited.
 func (s *Service) bindPodPlans(ctx context.Context, scheduled []sandboxpolicy.Binding, qos map[types.UID]corev1.PodQOSClass, apiStarted map[types.UID]bool, known map[types.UID]sandboxpolicy.Plan, poll bool) bool {
-	if gate := s.gate.Load(); gate != nil {
+	gate := s.gate.Load()
+	unlock := func() {}
+	if gate != nil {
 		// From the pod cgroup lookup to afterBind, no pod gate worker writes
 		// (podGate.writeMu): a release or a new sandbox's mark decided
 		// meanwhile is written after this snapshot, never under it.
 		gate.writeMu.Lock()
-		defer gate.writeMu.Unlock()
+		unlock = sync.OnceFunc(gate.writeMu.Unlock)
+		defer unlock()
 	}
 	binder := s.backend.(sandboxpolicy.PodBinder)
 	plans := make(map[types.UID]sandboxpolicy.Plan, len(known))
@@ -1273,10 +1290,16 @@ func (s *Service) bindPodPlans(ctx context.Context, scheduled []sandboxpolicy.Bi
 		}
 	}
 	s.podFirstSeen, s.podPolling = firstSeen, polling
-	if gate := s.gate.Load(); gate != nil {
+	if gate != nil {
 		// The gate writes the index (bindGatePodPlans): it keeps the
 		// bindings this batch leaves out but the backend still holds.
-		return s.bindGatePodPlans(ctx, gate, pods, apiStarted, poll) && !polling && !unresolved
+		bound := s.bindGatePodPlans(ctx, gate, pods, apiStarted, poll)
+		// The reclassification awaits pod gate workers, which write under
+		// writeMu shared: it runs after the exclusive section (Copilot #1176
+		// 4792357705, review b M3).
+		unlock()
+		s.reclassifyNRIPods(ctx, pods, poll)
+		return bound && !polling && !unresolved
 	}
 	podCgroups := make(map[uint64]sandboxpolicy.Binding, len(pods))
 	for _, p := range pods {
@@ -1602,6 +1625,11 @@ func (s *Service) bindGatePodPlans(ctx context.Context, gate *podGate, pods []sa
 	}
 	s.podCgroups = podCgroups
 	s.mu.Unlock()
+	if n := s.nriGate; n != nil {
+		// Before the write: the held answer counts a Strict plan from
+		// the moment it may be in force (Copilot #1176 4799235745).
+		n.noteRefreshStrict(pods, seq)
+	}
 	err := gate.backend.BindPodsAt(ctx, pods, seq)
 	// Whatever err says: an ErrStaleSequence never means nothing changed.
 	gate.afterBind(pods, releases)
@@ -1617,6 +1645,31 @@ func (s *Service) bindGatePodPlans(ctx context.Context, gate *podGate, pods []sa
 	// The section backend tracks the failure per section (a stale write
 	// alone does not hold its Settle back).
 	return true
+}
+
+// reclassifyNRIPods reclassifies the NRI-marked pods that a refresh's
+// bindPodPlans did not send with a plan (pods, before the merge): one the
+// API never lists (S3 review v1 LOW 7), and one it lists with no plan, such
+// as a pod its policy no longer selects, which only reclassification
+// unmarks (S5 review v2 N1). The poll never reclassifies.
+//
+// It runs after the bind, outside writeMu (Copilot #1176 4792357705): its
+// marks and unmarks are pod gate jobs, which take writeMu shared, and it
+// awaits them. The bind does not need it first: merge leaves out an NRI
+// entry whose plan is older than the refresh's sequence (missing never
+// removes a start gate record), and every write the reclassification makes
+// is at its own classification's sequence, read after the refresh's, so
+// never older than the bind's.
+func (s *Service) reclassifyNRIPods(ctx context.Context, pods []sandboxpolicy.PodBinding, poll bool) {
+	n := s.nriGate
+	if n == nil || poll || s.podSeq == nil {
+		return
+	}
+	bound := make(map[types.UID]bool, len(pods))
+	for _, p := range pods {
+		bound[p.PodUID] = true
+	}
+	n.reclassifyUnbound(ctx, bound, *s.podSeq)
 }
 
 // reportAdoptedWithoutPolicy reports the kernel bindings of the previous

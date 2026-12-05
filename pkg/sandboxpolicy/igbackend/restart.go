@@ -1056,6 +1056,109 @@ func (b *nodeOwner[C]) holds(cgroup uint64) bool {
 	return false
 }
 
+// AdoptedPending reports whether a previous run's Strict pending mark that
+// this run does not hold is still on cgroupID (sandboxpolicy
+// AdoptedPendingReader; Copilot #1176 4802130614): the marks keepPending
+// would keep or has not dropped yet. With no restart state (restart
+// survival off) or a settled one, none remains. An instance that cannot
+// list its adopted entries, or none while restart state remains, cannot
+// tell: an error (fail-closed), and so is restart survival that could not
+// read the previous runs' sets (survivalOff: they are kept and may hold
+// one; Copilot #1176 4810415561). The old sets that judge with their own
+// state (a fresh start: another image or layout, a failed restore, an
+// unvalidated set) are read too: one of their Strict pending marks denies
+// whatever this run holds, until Settle prunes it; an unvalidated or
+// unreadable set is an error (Copilot #1176 4810380460, 4810415570).
+// cgroupID 0: false only when no such mark remains on the node. It waits
+// for mu until deadline at most (a passed deadline: only when mu is free),
+// then an error: Prepare holds mu across compilation and kernel writes,
+// and a handler must not overrun the runtime's timeout (Copilot #1176
+// 4810380439). It reads memory, and the old sets' pinned binding maps only
+// while the deadline has not passed: a set it would read after the deadline
+// is an error, without the read (Copilot #1176 4810874483). With no old set
+// left to read, it does no I/O.
+func (b *nodeOwner[C]) AdoptedPending(cgroupID uint64, deadline time.Time) (bool, error) {
+	if !b.lockBy(deadline) {
+		return false, fmt.Errorf("%s: busy until the work deadline: a previous run's pending marks were not read", b.section.name)
+	}
+	defer b.mu.Unlock()
+	if b.pins == nil {
+		if b.survivalOff != nil {
+			return false, b.survivalOff
+		}
+		return false, nil
+	}
+	if b.pins.settled {
+		return false, nil
+	}
+	if b.instance == nil {
+		return false, fmt.Errorf("%s: no running instance: a previous run's pending marks cannot be read", b.section.name)
+	}
+	lister, ok := b.instance.(adoptedLister)
+	if !ok {
+		return false, fmt.Errorf("%s: the instance cannot list a previous run's pending marks", b.section.name)
+	}
+	remains := false
+	for cgroup, e := range lister.AdoptedEntries() {
+		if e.Slot != enforcement.PendingSlot || !e.Strict || b.holds(cgroup) {
+			continue
+		}
+		if cgroup == cgroupID {
+			return true, nil
+		}
+		remains = true
+	}
+	for _, dir := range b.pins.old {
+		if reason, bad := b.pins.unvalidated[dir]; bad {
+			return false, fmt.Errorf("%s: pinned set %s was not validated and may hold a Strict pending mark: %w", b.section.name, filepath.Base(dir), reason)
+		}
+		m := b.pins.sets[dir]
+		if b.pins.restored && b.sameState(m) {
+			continue // on the instance's maps: its marks are the adopted entries above
+		}
+		if !time.Now().Before(deadline) {
+			return false, fmt.Errorf("%s: pinned set %s not read by the work deadline and may hold a Strict pending mark", b.section.name, filepath.Base(dir))
+		}
+		bindings, err := b.pins.bindingsOf(enforcement.PinnedSet{Dir: dir, Manifest: m})
+		if err != nil {
+			return false, fmt.Errorf("%s: pinned set %s cannot be read and may hold a Strict pending mark: %w", b.section.name, filepath.Base(dir), err)
+		}
+		for cgroup, v := range bindings {
+			if v.Slot != enforcement.PendingSlot || !v.Strict {
+				continue
+			}
+			if cgroup == cgroupID {
+				return true, nil
+			}
+			remains = true
+		}
+	}
+	if cgroupID == 0 && remains {
+		return false, fmt.Errorf("%s: the pod cgroup is not known and a previous run's Strict pending mark remains on the node", b.section.name)
+	}
+	return false, nil
+}
+
+// lockBy takes mu, trying until deadline at most (a passed deadline: one
+// try); false when it did not. It polls TryLock with a backoff of 1 ms up
+// to lockPollMax, so nothing waits on mu after it returns: no parked waiter
+// or goroutine outlives a timed-out call (Copilot #1176 4810874456).
+func (b *nodeOwner[C]) lockBy(deadline time.Time) bool {
+	for pause := time.Millisecond; ; pause = min(2*pause, lockPollMax) {
+		if b.mu.TryLock() {
+			return true
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+		time.Sleep(min(pause, left))
+	}
+}
+
+// lockPollMax bounds lockBy's pause between two tries.
+const lockPollMax = 10 * time.Millisecond
+
 // adoptedLister lists the adopted kernel entries of the instance's state
 // (enforcement.Bindings.AdoptedEntries).
 type adoptedLister interface {
