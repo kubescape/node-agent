@@ -1,6 +1,10 @@
 package igbackend
 
-import "github.com/kubescape/node-agent/pkg/sandboxpolicy"
+import (
+	"time"
+
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+)
 
 // SetNRISyncSeq records the classification sequence at which the NRI
 // plugin's Synchronize on connection epoch completed (sandboxpolicy
@@ -45,9 +49,15 @@ func (b *nodeOwner[C]) auditRetires(seq *sandboxpolicy.Seq) bool {
 // cgroup back only for sandboxes that are gone since, and seq is this
 // run's classification of its pod that needs no Strict pending mark. It
 // counts only at or after Synchronize's sequence (auditRetires, owner
-// batch 12), for that same completion. false: not recorded.
-func (b *nodeOwner[C]) ProveNRICgroup(epoch, cgroup uint64, seq sandboxpolicy.Seq) bool {
-	b.mu.Lock()
+// batch 12), for that same completion. false: not recorded. It waits for
+// mu until deadline at most (lockBy; a passed deadline: one try): a hold
+// worker may hold mu while it compiles or publishes a slot, and the
+// refresh's re-proof pass must not stall behind it (PR #1231 Copilot
+// 4812087571). Busy is false too: the caller keeps the cgroup queued.
+func (b *nodeOwner[C]) ProveNRICgroup(epoch, cgroup uint64, seq sandboxpolicy.Seq, deadline time.Time) bool {
+	if !b.lockBy(deadline) {
+		return false
+	}
 	defer b.mu.Unlock()
 	if cgroup == 0 || b.nriProven == nil || epoch != b.nriEpoch || !b.auditRetires(&seq) {
 		return false

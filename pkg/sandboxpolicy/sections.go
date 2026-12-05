@@ -437,19 +437,22 @@ type NRISyncSequencer interface {
 // 4802130614): ProveNRICgroup records cgroup as proven for the Synchronize
 // on epoch when seq, this run's classification of its pod needing no
 // Strict pending mark, is at or after that Synchronize's sequence (owner
-// batch 12). false: not recorded (another completion, no sequence, or an
-// older classification).
+// batch 12). false: not recorded (another completion, no sequence, an
+// older classification, or the gate busy until deadline: it waits for it
+// until deadline at most, and a passed deadline gets one try; PR #1231
+// Copilot 4812087571). The caller keeps an unrecorded cgroup queued.
 type NRICgroupProver interface {
-	ProveNRICgroup(epoch, cgroup uint64, seq Seq) bool
+	ProveNRICgroup(epoch, cgroup uint64, seq Seq, deadline time.Time) bool
 }
 
 // ProveNRICgroup asks every section whose pod gate takes it
-// (NRICgroupProver); true only when each of them recorded it.
-func (s *SectionBackend) ProveNRICgroup(epoch, cgroup uint64, seq Seq) bool {
+// (NRICgroupProver), each bounded by deadline; true only when each of them
+// recorded it.
+func (s *SectionBackend) ProveNRICgroup(epoch, cgroup uint64, seq Seq, deadline time.Time) bool {
 	ok := true
 	for _, sec := range s.sections {
 		if p, is := sec.backend.(NRICgroupProver); is {
-			ok = p.ProveNRICgroup(epoch, cgroup, seq) && ok
+			ok = p.ProveNRICgroup(epoch, cgroup, seq, deadline) && ok
 		}
 	}
 	return ok

@@ -505,13 +505,18 @@ type fu2Prover struct {
 	mu     sync.Mutex
 	calls  []string
 	answer bool
+	// busy names the cgroups whose gate is busy until the deadline
+	// (false), and deadlines records the deadline of each call.
+	busy      map[uint64]bool
+	deadlines []time.Time
 }
 
-func (p *fu2Prover) ProveNRICgroup(epoch, cgroup uint64, seq sandboxpolicy.Seq) bool {
+func (p *fu2Prover) ProveNRICgroup(epoch, cgroup uint64, seq sandboxpolicy.Seq, deadline time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.calls = append(p.calls, fmt.Sprintf("%d:%d:%d/%d", epoch, cgroup, seq.Config, seq.Input))
-	return p.answer
+	p.deadlines = append(p.deadlines, deadline)
+	return p.answer && !p.busy[cgroup]
 }
 
 func (p *fu2Prover) count() int {
@@ -988,5 +993,48 @@ func TestFU2HoldRefusesWhileAGateWriteRuns(t *testing.T) {
 				t.Fatalf("a hold that expired while a %s of the pod ran: %+v %v", call, h.confs, h.err)
 			}
 		})
+	}
+}
+
+// TestFU2ReproveBusyGateStaysQueued (PR #1231 Copilot 4812087571): the
+// re-proof pass gives the prover the wall-clock end of its budget, and a
+// cgroup whose gate is busy until then stays queued while the pass goes on
+// with the later cgroups.
+func TestFU2ReproveBusyGateStaysQueued(t *testing.T) {
+	s, backend := nriTestService(t)
+	kube := s.options.Kubernetes.(*kubefake.Clientset)
+	for _, name := range []string{"pod-a", "pod-b", "pod-c"} {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", UID: types.UID(name + "-uid")}, Spec: corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "app"}}}}
+		if err := kube.Tracker().Add(pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	useNoPolicy(t, s, backend.fakeGateBackend)
+	n := readyNRIGate(t, s, backend)
+	prover := &fu2Prover{nriTestBackend: backend, answer: true, busy: map[uint64]bool{10: true}}
+	n.sync = prover
+	n.SetNRISynced(1, nil)
+	for i, name := range []string{"pod-a", "pod-b", "pod-c"} {
+		sb := startgate.Sandbox{UID: types.UID(name + "-uid"), Namespace: "ns", Name: name, ID: "sb-" + name, CgroupID: uint64(10 * (i + 1)), CgroupPath: "/kubepods/" + name}
+		if err := n.JoinUnselected(sb); err != nil {
+			t.Fatal(err)
+		}
+		n.ReproveCgroup(1, sb)
+	}
+	start := time.Now()
+	n.reclassifyUnbound(t.Context(), nil, sandboxpolicy.Seq{})
+	n.mu.Lock()
+	_, q10 := n.reprove[10]
+	left := len(n.reprove)
+	n.mu.Unlock()
+	if !q10 || left != 1 {
+		t.Fatalf("a busy gate: queued 10 %v, %d left (calls %v); want only 10", q10, left, prover.calls)
+	}
+	prover.mu.Lock()
+	defer prover.mu.Unlock()
+	for _, d := range prover.deadlines {
+		if d.IsZero() || d.Before(start) || d.After(time.Now().Add(reclassifyBudget)) {
+			t.Fatalf("prove deadline %v, want within the pass's %v budget from %v", d, reclassifyBudget, start)
+		}
 	}
 }

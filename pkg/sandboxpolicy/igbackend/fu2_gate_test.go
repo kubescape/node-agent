@@ -74,7 +74,7 @@ func TestFU2ProveNRICgroup(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			b, _ := newGate(t)
 			tt.setup(b)
-			if got := b.ProveNRICgroup(tt.epoch, podCgroup, tt.seq); got != tt.want {
+			if got := b.ProveNRICgroup(tt.epoch, podCgroup, tt.seq, time.Now().Add(time.Minute)); got != tt.want {
 				t.Fatalf("ProveNRICgroup = %v, want %v", got, tt.want)
 			}
 			b.mu.Lock()
@@ -89,7 +89,42 @@ func TestFU2ProveNRICgroup(t *testing.T) {
 	b.SetStartGate(true)
 	b.SetNRISynced(1, nil)
 	b.SetNRISyncSeq(1, seq(3, 3))
-	if b.ProveNRICgroup(1, 0, seq(3, 3)) {
+	if b.ProveNRICgroup(1, 0, seq(3, 3), time.Now().Add(time.Minute)) {
 		t.Fatal("cgroup 0 was proven")
+	}
+}
+
+// TestFU2ProveNRICgroupBusy (PR #1231 Copilot 4812087571): with the owner
+// mutex held (a hold worker compiling or publishing a slot), the prove
+// returns false by its deadline and records nothing; once the mutex is
+// free, the same prove is recorded.
+func TestFU2ProveNRICgroupBusy(t *testing.T) {
+	b, _ := newGate(t)
+	b.SetStartGate(true)
+	b.SetNRISynced(1, nil)
+	b.SetNRISyncSeq(1, seq(3, 3))
+	b.mu.Lock()
+	done := make(chan bool, 1)
+	start := time.Now()
+	go func() { done <- b.ProveNRICgroup(1, podCgroup, seq(3, 3), time.Now().Add(50*time.Millisecond)) }()
+	select {
+	case got := <-done:
+		if got {
+			t.Fatal("a prove with the owner busy was recorded")
+		}
+	case <-time.After(10 * time.Second):
+		b.mu.Unlock()
+		t.Fatal("the prove waited for the owner past its deadline")
+	}
+	if waited := time.Since(start); waited < 50*time.Millisecond {
+		t.Fatalf("the prove gave up after %v, before its deadline", waited)
+	}
+	proven := b.nriProven[podCgroup] // mu is held here
+	b.mu.Unlock()
+	if proven {
+		t.Fatal("a busy prove recorded the cgroup")
+	}
+	if !b.ProveNRICgroup(1, podCgroup, seq(3, 3), time.Now()) {
+		t.Fatal("with the owner free, a passed deadline still gets one try")
 	}
 }

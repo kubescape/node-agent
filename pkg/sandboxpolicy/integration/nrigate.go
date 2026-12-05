@@ -865,6 +865,9 @@ func (n *nriGate) reproveHeld(ctx context.Context) {
 	deadline := n.now().Add(reclassifyBudget)
 	ctx, cancel := context.WithTimeout(ctx, reclassifyBudget)
 	defer cancel()
+	// The prove waits for a busy backend until the wall-clock end of the
+	// pass at most (PR #1231 Copilot 4812087571).
+	wall, _ := ctx.Deadline()
 	order := slices.Sorted(maps.Keys(todo))
 	n.mu.Lock()
 	after := n.reproveAfter
@@ -884,7 +887,7 @@ func (n *nriGate) reproveHeld(ctx context.Context) {
 		if c.Class != sandboxpolicy.PodUnselected && (c.Class != sandboxpolicy.PodSelected || len(c.Sections) > 0 || c.Strict) {
 			continue
 		}
-		if n.HoldsMark(it.pod.UID) || !prover.ProveNRICgroup(it.epoch, cgroup, c.Seq) {
+		if n.HoldsMark(it.pod.UID) || !prover.ProveNRICgroup(it.epoch, cgroup, c.Seq, wall) {
 			continue
 		}
 		n.mu.Lock()
