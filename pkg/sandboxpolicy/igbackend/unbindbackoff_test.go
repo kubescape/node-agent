@@ -226,3 +226,110 @@ func TestCR1178ReclaimKeepsOrderAndFailsClosed(t *testing.T) {
 		t.Fatalf("the mark's unbind try did not count in the schedule: %+v", p)
 	}
 }
+
+// TestCR1178FailedReclaimWriteKeepsARetryableRecord (Copilot #1178
+// 4811806109): a Strict mark reclaims a waiting removal, the owed unbind
+// succeeds, and the mark's kernel write fails. The pod keeps its record
+// (faulted, never confirmed), so the API path's refreshes, which list it
+// with its containers started (they bind no pod with no record), write
+// the Strict mark once the kernel recovers.
+func TestCR1178FailedReclaimWriteKeepsARetryableRecord(t *testing.T) {
+	b, i := waitingNRIRemoval(t)
+	ctx := context.Background()
+	i.unbindErr = nil
+	i.bindErr = map[uint64]error{podCgroup: errors.New("map full")}
+	if err := b.MarkPod(ctx, gatePod(strictPlan), seq(12, 12)); err == nil {
+		t.Fatal("setup: the reclaimed mark's write fails")
+	}
+	if p := b.pods["u"]; p == nil || p.pendingUnbind || !p.bindPending {
+		t.Fatalf("a failed reclaim write left no retryable record: %+v", p)
+	}
+	if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State == sandboxpolicy.PodSectionConfirmed || c.State == sandboxpolicy.PodSectionPending {
+		t.Fatalf("a failed write reported protected: %+v", c)
+	}
+	running := gatePod(strictPlan)
+	running.ContainersStarted = true
+	_ = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{running}, seq(13, 13))
+	if entry, ok := i.entries[podCgroup]; ok && entry.Strict {
+		t.Fatal("setup: the kernel write still fails")
+	}
+	i.bindErr = nil
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{running}, seq(14, 14)); err != nil {
+		t.Fatalf("the API refresh after the kernel recovered: %v", err)
+	}
+	if entry, ok := i.entries[podCgroup]; !ok || !entry.Strict {
+		t.Fatalf("the Strict mark did not land on the API refresh after the kernel recovered: %+v (present %v)", entry, ok)
+	}
+}
+
+// TestCR1178ReclaimCountsOnlyTheOwedUnbind (CodeRabbit #1178 4811842853):
+// the reclaim records the owed unbind's own result in the schedule: when
+// it succeeds the history is cleared, whatever the mark's write answers
+// after it (a write failure is not an unbind failure).
+func TestCR1178ReclaimCountsOnlyTheOwedUnbind(t *testing.T) {
+	b, i := waitingNRIRemoval(t)
+	i.unbindErr = nil
+	i.bindErr = map[uint64]error{podCgroup: errors.New("map full")}
+	if err := b.MarkPod(context.Background(), gatePod(strictPlan), seq(12, 12)); err == nil {
+		t.Fatal("setup: the reclaimed mark's write fails")
+	}
+	if p := b.pods["u"]; p == nil || p.unbindFails != 0 || !p.unbindRetryAt.IsZero() {
+		t.Fatalf("a successful owed unbind did not clear the schedule: %+v", p)
+	}
+}
+
+// TestCR1178FailedReclaimOrdersTheTakeBack (rev-c #1178 round 4 review LOW):
+// a Strict mark at 12 reclaims a removal pending from an unmark at 6, and
+// its kernel write fails. The take-back is ordered at 12 all the same: an
+// unmark at 9 (newer than the old unmark, older than the mark) is stale and
+// the record stays; an unmark newer than the mark still removes it.
+func TestCR1178FailedReclaimOrdersTheTakeBack(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	b.SetStartGate(true)
+	mustMark(t, b, privAuditPlan, seq(5, 5))
+	i.unbindErr = errors.New("unbind")
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
+		t.Fatal("setup: the unbind fails")
+	}
+	i.unbindErr = nil
+	i.bindErr = map[uint64]error{podCgroup: errors.New("map full")}
+	if err := b.MarkPod(ctx, gatePod(strictPlan), seq(12, 12)); err == nil {
+		t.Fatal("setup: the reclaimed mark's write fails")
+	}
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(9, 9)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+		t.Fatalf("an unmark older than the failed reclaim's mark: %v, want stale", err)
+	}
+	if p := b.pods["u"]; p == nil || p.pendingUnbind || !p.bindPending || p.lastSeq != seq(12, 12) {
+		t.Fatalf("the reclaimed record after an older unmark: %+v, want it kept at 12", p)
+	}
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(13, 13)); err != nil || b.pods["u"] != nil {
+		t.Fatalf("an unmark newer than the mark: %v, record %+v; want it removed", err, b.pods["u"])
+	}
+}
+
+// TestCR1178ReclaimByAnotherPlanIsDecidedOnce (rev-c #1178 round 4 review
+// LOW): a Strict mark's removal pending from an unmark at 6 is reclaimed by
+// an Audit mark of another plan at 12. takesBack admits the whole write
+// (the take-back with its plan change), so advancing the record to 12
+// before the write does not make the same write stale: the Audit mark is
+// written.
+func TestCR1178ReclaimByAnotherPlanIsDecidedOnce(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	b.SetStartGate(true)
+	mustMark(t, b, strictPlan, seq(5, 5))
+	i.unbindErr = errors.New("unbind")
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
+		t.Fatal("setup: the unbind fails")
+	}
+	i.unbindErr = nil
+	if err := b.MarkPod(ctx, gatePod(privAuditPlan), seq(12, 12)); err != nil {
+		t.Fatalf("an Audit mark of another plan reclaiming the removal: %v, want it written", err)
+	}
+	if entry, ok := i.entries[podCgroup]; !ok || entry.Slot != enforcement.PendingSlot || entry.Strict {
+		t.Fatalf("no Audit pending mark in the kernel: %+v (present %v)", entry, ok)
+	}
+}
