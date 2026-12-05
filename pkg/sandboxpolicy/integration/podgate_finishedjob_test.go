@@ -8,8 +8,7 @@ import (
 
 // A request enqueued once a job with its key has finished (its waiters see
 // it done) runs a new job: it never joins the finished one and takes its
-// old result (n2-review/s3-flake-unmark-stale.md: a retried unmark was
-// dropped). Deterministic: the test holds podMu from before the job returns,
+// old result (a flake: a retried unmark was dropped). Deterministic: the test holds podMu from before the job returns,
 // so the worker cannot take its next turn; the old worker closed done
 // without podMu and left the job current.
 func TestPodGateFinishedJobIsNotJoined(t *testing.T) {

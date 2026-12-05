@@ -1430,9 +1430,20 @@ func (e *gatePod) releasePending() bool {
 // close stops the gate: no new job is queued, the workers' context is
 // canceled, and it waits for the workers (each finishes its current job:
 // the backend returns on the canceled context) until ctx ends. The
-// service calls it before it closes the backend.
+// service calls it before it closes the backend. Workers that have stopped
+// are never reported as running, whatever ctx says (re-merge review v1 F3):
+// a worker leaves workers, under podMu, after its last job, and none starts
+// once the gate is closed.
 func (g *podGate) close(ctx context.Context) error {
 	g.stop()
+	idle := func() bool {
+		g.podMu.Lock()
+		defer g.podMu.Unlock()
+		return len(g.workers) == 0
+	}
+	if idle() {
+		return nil
+	}
 	done := make(chan struct{})
 	go func() {
 		g.running.Wait()
@@ -1442,6 +1453,9 @@ func (g *podGate) close(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		if idle() {
+			return nil
+		}
 		return fmt.Errorf("start gate: workers still running at close: %w", ctx.Err())
 	}
 }

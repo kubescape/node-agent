@@ -168,6 +168,10 @@ type podBinding struct {
 	// Status reports it faulted, never confirmed (CodeRabbit #1165
 	// 4806793247), until a call applies the input.
 	refusedPlan bool
+	// refusedSeq is the sequence of the listing that set refusedPlan (nil:
+	// a BindPods without one). A MarkPod at a strictly newer sequence that
+	// leaves the record holding its plan clears both (clearRefusedPlan).
+	refusedSeq *sandboxpolicy.Seq
 	// confirmed: the binding judges every task of the pod's containers. With
 	// arming, only when it was bound in the current instance before any
 	// container of the pod started (a pod binding arms no running task).
@@ -308,6 +312,28 @@ func (p *podBinding) admits(seq *sandboxpolicy.Seq, loosen, raise, sameSet bool)
 
 // advance keeps the newest sequence that wrote the record: it never lowers
 // lastSeq (a sequence-neutral bind at an older sequence keeps it).
+// refusePlan records that a listing at seq (nil: BindPods) asked for a plan
+// the record does not hold (refusedPlan).
+func (p *podBinding) refusePlan(seq *sandboxpolicy.Seq) {
+	p.refusedPlan, p.refusedSeq = true, nil
+	if seq != nil {
+		at := *seq
+		p.refusedSeq = &at
+	}
+}
+
+// clearRefusedPlan clears refusedPlan after a MarkPod at seq left the record
+// holding the mark's plan: that classification is newer than the refused
+// listing, so the record holds the plan the input asks for now. Only a
+// strictly newer seq clears it: an equal or incomparable one may be the
+// refused listing's own input (another set at an equal sequence, owner batch
+// 16), and a listing without a sequence is only cleared by the next listing.
+func (p *podBinding) clearRefusedPlan(seq sandboxpolicy.Seq) {
+	if p.refusedPlan && p.refusedSeq != nil && seq.Compare(*p.refusedSeq) == sandboxpolicy.SeqNewer {
+		p.refusedPlan, p.refusedSeq = false, nil
+	}
+}
+
 func (p *podBinding) advance(seq *sandboxpolicy.Seq) {
 	if p.sequenced && seq != nil && seq.Compare(p.lastSeq) == sandboxpolicy.SeqNewer {
 		p.lastSeq = *seq
@@ -1433,7 +1459,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 	refused := 0
 	stale := func(p sandboxpolicy.PodBinding) {
 		if current := b.pods[p.PodUID]; current != nil {
-			current.refusedPlan = true
+			current.refusePlan(seq)
 		}
 		if seq == nil {
 			refused++
@@ -1445,7 +1471,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 	// Each listed pod's refusal is decided again by this call (stale).
 	for uid := range wanted {
 		if current := b.pods[uid]; current != nil {
-			current.refusedPlan = false
+			current.refusedPlan, current.refusedSeq = false, nil
 		}
 	}
 	// The gone proof is I/O under mu: checked for missing pods once every
@@ -1726,7 +1752,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			continue // a removal: decided by stale above
 		}
 		if current.combination != combination || b.class(current) != b.gateStrict(p.Plan, policies) || current.pod.CgroupID != p.CgroupID {
-			current.refusedPlan = true
+			current.refusePlan(seq)
 		}
 	}
 	return errors.Join(append(errs, b.sweep(), b.retire(ctx))...)
@@ -1924,6 +1950,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 			current.pod.Plan, current.strict = pod.Plan, strict
 		}
 		current.advance(&seq)
+		current.clearRefusedPlan(seq)
 		return nil
 	}
 	if current.combination == combination && current.strict == strict {
@@ -1935,6 +1962,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 			}
 		}
 		current.advance(&seq)
+		current.clearRefusedPlan(seq)
 		return nil
 	}
 	if !seq.Admits(current.lastSeq, current.strict && !strict, sameSetOrRaise(current.combination == combination, current.strict, strict)) {
@@ -1944,6 +1972,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 		return err
 	}
 	current.advance(&seq)
+	current.clearRefusedPlan(seq)
 	return nil
 }
 

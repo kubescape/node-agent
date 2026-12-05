@@ -679,11 +679,14 @@ func TestCgroupGonePathlessNeedsAbsence(t *testing.T) {
 				openByHandle: func(int, unix.FileHandle, int) (int, error) { return -1, unix.ESTALE },
 				close:        func(int) error { return nil },
 				pathID:       func(string, string) (uint64, error) { return 0, unix.ENOENT },
-				findID: func(root string, id uint64) (string, bool, error) {
-					if root != "/cg" || id != 7 {
-						t.Fatalf("findID(%q, %d)", root, id)
+				walkIDs: func(root string) (map[uint64]string, error) {
+					if root != "/cg" {
+						t.Fatalf("walkIDs(%q)", root)
 					}
-					return tc.rel, tc.found, tc.err
+					if tc.found {
+						return map[uint64]string{1: "/", 7: tc.rel}, tc.err
+					}
+					return map[uint64]string{1: "/"}, tc.err
 				},
 				now: func() time.Time { return clock },
 			}
@@ -706,8 +709,8 @@ func TestCgroupGonePathlessNeedsAbsence(t *testing.T) {
 	}
 }
 
-// findCgroupID finds a directory by its inode under root.
-func TestFindCgroupID(t *testing.T) {
+// walkCgroupIDs finds every directory by its inode under root.
+func TestWalkCgroupIDs(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "kubepods", "pod-a")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -717,18 +720,18 @@ func TestFindCgroupID(t *testing.T) {
 	if err := unix.Stat(dir, &st); err != nil {
 		t.Fatal(err)
 	}
-	rel, found, err := findCgroupID(root, st.Ino)
-	if err != nil || !found || rel != "/kubepods/pod-a" {
-		t.Fatalf("findCgroupID: %q %v %v", rel, found, err)
+	ids, err := walkCgroupIDs(root)
+	if err != nil || ids[st.Ino] != "/kubepods/pod-a" || len(ids) != 3 {
+		t.Fatalf("walkCgroupIDs: %v %v", ids, err)
 	}
-	if _, found, err := findCgroupID(root, st.Ino+1000000); err != nil || found {
-		t.Fatalf("an absent ID: %v %v", found, err)
+	if _, found := ids[st.Ino+1000000]; found {
+		t.Fatal("an absent ID was found")
 	}
 }
 
 // CodeRabbit #1165 4806793317: a root that cannot be searched decides
 // nothing (an error, never "absent"); a descendant that vanishes is skipped.
-func TestFindCgroupIDRootUnsearchable(t *testing.T) {
+func TestWalkCgroupIDsRootUnsearchable(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "file")
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
@@ -739,9 +742,80 @@ func TestFindCgroupIDRootUnsearchable(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, root := range map[string]string{"missing": filepath.Join(dir, "missing"), "a file": file, "a symlink": link} {
-		if _, found, err := findCgroupID(root, 12345); err == nil || found {
-			t.Errorf("%s root: found %v, err %v; want an error", name, found, err)
+		if ids, err := walkCgroupIDs(root); err == nil || ids != nil {
+			t.Errorf("%s root: ids %v, err %v; want an error", name, ids, err)
 		}
+	}
+}
+
+// S3 follow-up (copilot-1165-missed-review-s3.md LOW): the pathless
+// verdicts of one refresh share one successful search of the hierarchy; a
+// search older than walkReuse is not reused. A failed search decides
+// nothing and is never reused (rev-a LOW 2): the next check searches again.
+func TestCgroupGonePathlessSearchIsBatched(t *testing.T) {
+	clock := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	walks := 0
+	var walkErr error
+	present := map[uint64]string{1: "/"}
+	sys := handleSyscalls{
+		openRoot:     func(string) (int, error) { return 3, nil },
+		fstatfsType:  func(int) (int64, error) { return unix.CGROUP2_SUPER_MAGIC, nil },
+		openByHandle: func(int, unix.FileHandle, int) (int, error) { return -1, unix.ESTALE },
+		close:        func(int) error { return nil },
+		pathID:       func(string, string) (uint64, error) { return 0, unix.ENOENT },
+		walkIDs: func(string) (map[uint64]string, error) {
+			walks++
+			if walkErr != nil {
+				return nil, walkErr
+			}
+			return present, nil
+		},
+		now: func() time.Time { return clock },
+	}
+	c, err := newCgroupGoneChecker("/cg", sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []uint64{7, 8, 9, 10}
+	for _, id := range ids {
+		c.gone(id)
+	}
+	// One refresh whose searches fail: nothing is gone, and each check
+	// searches again (a failure is not reused).
+	walkErr = unix.ENOMEM
+	clock = clock.Add(2 * goneConfirmAfter)
+	for _, id := range ids[:2] {
+		if c.gone(id) {
+			t.Fatalf("gone(%d) from a search that failed", id)
+		}
+	}
+	if walks != 2 {
+		t.Fatalf("two checks after a failed search walked %d times, want 2 (a failure must not be reused)", walks)
+	}
+	// The search works again at the same instant: the next check searches
+	// (no failure kept), and its result serves the rest of the refresh.
+	walkErr = nil
+	present[9] = "/kubepods/nine"
+	for _, id := range ids {
+		if got, want := c.gone(id), id != 9; got != want {
+			t.Fatalf("gone(%d) = %v, want %v", id, got, want)
+		}
+	}
+	if walks != 3 {
+		t.Fatalf("one refresh's pathless verdicts walked %d times in all, want 3 (one successful search shared)", walks)
+	}
+	c.mu.Lock()
+	noted := c.paths[9].path
+	c.mu.Unlock()
+	if noted != "/kubepods/nine" {
+		t.Fatalf("the found directory was not noted: %q", noted)
+	}
+	// A successful search older than walkReuse is not reused.
+	clock = clock.Add(walkReuse)
+	c.gone(11)
+	clock = clock.Add(2 * goneConfirmAfter)
+	if !c.gone(11) || walks != 4 {
+		t.Fatalf("a search older than walkReuse: walks %d, want 4", walks)
 	}
 }
 
@@ -756,9 +830,9 @@ func TestCgroupGoneSearchKeepsANotedPath(t *testing.T) {
 		openByHandle: func(int, unix.FileHandle, int) (int, error) { return -1, unix.ESTALE },
 		close:        func(int) error { return nil },
 		pathID:       func(string, string) (uint64, error) { return 0, unix.ENOENT },
-		findID: func(string, uint64) (string, bool, error) {
+		walkIDs: func(string) (map[uint64]string, error) {
 			c.notePath(7, "/noted") // a join notes the cgroup during the search
-			return "/scanned", true, nil
+			return map[uint64]string{7: "/scanned"}, nil
 		},
 		now: func() time.Time { return clock },
 	}
