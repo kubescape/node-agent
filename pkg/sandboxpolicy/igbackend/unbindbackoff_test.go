@@ -159,3 +159,70 @@ func TestCR1178UnbindSuccessResetsTheSchedule(t *testing.T) {
 		t.Fatalf("a new failure after a success: %d tries with no time passing, want 2 (the schedule starts over)", tries)
 	}
 }
+
+// waitingNRIRemoval is an NRI-only (informer-missed) Audit-marked pod whose
+// unmark failed in the kernel, waiting on the owed-unbind schedule after
+// refreshes at advancing sequences (7 to 11) that do not list it; the
+// kernel unbind still fails.
+func waitingNRIRemoval(t *testing.T) (*PrivilegeBackend, *gateInstance) {
+	t.Helper()
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	b.SetStartGate(true)
+	clock := time.Unix(1_000_000, 0)
+	b.now = func() time.Time { return clock }
+	mustMark(t, b, privAuditPlan, seq(5, 5))
+	i.unbindErr = errors.New("unbind")
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
+		t.Fatal("setup: the unbind fails")
+	}
+	tries := 0
+	for s := uint64(7); s <= 11; s++ {
+		if err := b.BindPodsAt(ctx, nil, seq(s, s)); err != nil {
+			tries++
+		}
+	}
+	if p := b.pods["u"]; tries != 2 || p == nil || p.unbindFails != 2 || !clock.Before(p.unbindRetryAt) {
+		t.Fatalf("setup: %d tries over 5 advancing refreshes, record %+v; want 2 then waiting", tries, p)
+	}
+	return b, i
+}
+
+// TestCR1178StrictMarkReclaimsAWaitingRemoval (Copilot #1178 4811596100,
+// CodeRabbit 4811630447): NRI reclassifies a waiting removal's pod Strict,
+// mid-backoff, after the kernel recovered: the Strict mark lands at once
+// (MarkPod tries the owed unbind now, completes the removal and marks),
+// not after the schedule's wait.
+func TestCR1178StrictMarkReclaimsAWaitingRemoval(t *testing.T) {
+	b, i := waitingNRIRemoval(t)
+	i.unbindErr = nil
+	if err := b.MarkPod(context.Background(), gatePod(strictPlan), seq(12, 12)); err != nil {
+		t.Fatalf("a Strict mark mid-backoff with the kernel recovered: %v, want it written at once", err)
+	}
+	if entry, ok := i.entries[podCgroup]; !ok || entry.Slot != enforcement.PendingSlot || !entry.Strict {
+		t.Fatalf("no Strict pending mark in the kernel: %+v (present %v)", entry, ok)
+	}
+	if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State != sandboxpolicy.PodSectionPending || !c.Strict {
+		t.Fatalf("ConfirmPod after the Strict mark: %+v", c)
+	}
+}
+
+// TestCR1178ReclaimKeepsOrderAndFailsClosed (Copilot #1178 4811596100): the
+// reclaim keeps the sequence order and the unbind-first rule: a mark older
+// than the removal stays stale (no unbind tried); while the kernel still
+// fails, the mark tries the owed unbind, is refused, and the try counts in
+// the schedule.
+func TestCR1178ReclaimKeepsOrderAndFailsClosed(t *testing.T) {
+	b, _ := waitingNRIRemoval(t)
+	ctx := context.Background()
+	if err := b.MarkPod(ctx, gatePod(strictPlan), seq(5, 5)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) || b.pods["u"].unbindFails != 2 {
+		t.Fatalf("an older Strict mark than the removal: %v (fails %d), want stale with no unbind tried", err, b.pods["u"].unbindFails)
+	}
+	if err := b.MarkPod(ctx, gatePod(strictPlan), seq(12, 12)); err == nil {
+		t.Fatal("a Strict mark while the owed unbind still fails was accepted")
+	}
+	if p := b.pods["u"]; p == nil || p.unbindFails != 3 || p.oldPod == nil {
+		t.Fatalf("the mark's unbind try did not count in the schedule: %+v", p)
+	}
+}

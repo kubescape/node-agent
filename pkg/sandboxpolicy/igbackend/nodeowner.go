@@ -1972,6 +1972,27 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 	}
 	strict := b.gateStrict(pod.Plan, policies)
 	current := b.pods[pod.PodUID]
+	if current != nil && b.pureGateRemoval(current) && current.pod.CgroupID == pod.CgroupID && current.pod.CgroupPath == pod.CgroupPath {
+		// A mark of a pod whose unmark is pending on the owed-unbind
+		// schedule (unbindWaits) does not wait for it (Copilot #1178
+		// 4811596100, CodeRabbit 4811630447): once its sequence takes the
+		// removal back (takesBack: Seq.Admits, batch 16), the owed unbind
+		// is tried now, whatever the schedule, and counts in it. A failure
+		// refuses the mark (fail closed, the unbind goes first); a success
+		// completes the removal, as the next bindPods would, and the mark
+		// is written as for a new record.
+		if !b.takesBack(current, pod, &seq) {
+			return b.errStale(pod)
+		}
+		err := b.unbindPod(current)
+		b.noteUnbindRetry(current, err)
+		if err != nil {
+			return err
+		}
+		delete(b.pods, pod.PodUID)
+		b.completeRemoval(current)
+		current = nil
+	}
 	if current == nil {
 		if last, ok := b.removed[pod.CgroupID]; ok && !seq.Admits(last, false, true) {
 			return b.errStale(pod)
