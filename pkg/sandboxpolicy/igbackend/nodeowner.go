@@ -209,6 +209,80 @@ type podBinding struct {
 	// deletes it, and status never confirms it. A record that owes one
 	// has nothing of its own known bound (bindPending).
 	oldPod *sandboxpolicy.PodBinding
+	// unbindFails counts the failed retries in a row of a start gate
+	// removal's owed unbind in bindPods, and unbindRetryAt is the earliest
+	// time of the next one (unbindWaits; Copilot #1178 4811386247).
+	unbindFails   int
+	unbindRetryAt time.Time
+}
+
+// unbindBackoffMin and unbindBackoffMax are the retry schedule of a pure
+// start gate removal's owed unbind in bindPods: the same values as the NRI
+// gate's reclassification backoff (integration reclassifyBackoffMin and
+// reclassifyBackoffMax), so a failing unmark is retried on one schedule on
+// both sides.
+const (
+	unbindBackoffMin = 5 * time.Second
+	unbindBackoffMax = 60 * time.Second
+)
+
+// unbindWaits reports whether bindPods leaves the owed unbind of current
+// for later in this call (Copilot #1178 4811386247): only with the start
+// gate on, only for a pure removal of a start gate record that UnmarkPod
+// left pending (sequenced, pendingUnbind with unmarkFrom, not released),
+// only when this call asks no take-back of it (want: the call's input for
+// the pod, ok: it has one; a plan with this section's policies is a
+// take-back, which needs the unbind first), and only while its retry is not
+// due. Moves (an owed unbind without pendingUnbind), take-backs, releases,
+// MarkPod and EnsurePodBound never wait, and main's records are never
+// sequenced. A waiting record keeps oldPod, so status reports it faulted,
+// never confirmed. Cost: Settle waits for converged bindings, so a record
+// whose kernel unbind keeps failing can delay convergence by up to
+// unbindBackoffMax. Runs under mu.
+func (b *nodeOwner[C]) unbindWaits(current *podBinding, want sandboxpolicy.PodBinding, ok bool) bool {
+	if !b.pureGateRemoval(current) || current.unbindFails == 0 {
+		return false
+	}
+	if _, policies := b.section.combination(want.Plan); ok && len(policies) > 0 {
+		return false
+	}
+	return b.clock().Before(current.unbindRetryAt)
+}
+
+// pureGateRemoval reports whether current is a start gate removal that
+// UnmarkPod left pending with an owed unbind, with the start gate on: the
+// only records whose owed unbind follows the retry schedule (unbindWaits).
+// Runs under mu.
+func (b *nodeOwner[C]) pureGateRemoval(current *podBinding) bool {
+	// !released is defensive: a release clears sequenced today, but
+	// keepTargetOrder can set sequenced again without looking at released,
+	// and a release's unbind must never wait.
+	return b.gate && current.oldPod != nil && current.sequenced && current.pendingUnbind && current.unmarkFrom != nil && !current.released
+}
+
+// noteUnbindRetry records the result of a retried owed unbind of a pure
+// start gate removal (unbindWaits): a failure moves its next retry out
+// (the first at once, then unbindBackoffMin doubling to unbindBackoffMax),
+// a success clears it. Runs under mu.
+func (b *nodeOwner[C]) noteUnbindRetry(current *podBinding, err error) {
+	if err == nil {
+		current.unbindFails, current.unbindRetryAt = 0, time.Time{}
+		return
+	}
+	current.unbindFails++
+	current.unbindRetryAt = b.clock()
+	if current.unbindFails > 1 {
+		current.unbindRetryAt = current.unbindRetryAt.Add(min(unbindBackoffMin<<min(current.unbindFails-2, 4), unbindBackoffMax))
+	}
+}
+
+// clock is the owner's time for the unbind retry schedule (now; replaced
+// in tests).
+func (b *nodeOwner[C]) clock() time.Time {
+	if b.now != nil {
+		return b.now()
+	}
+	return time.Now()
 }
 
 // unbindOld retries the unbind the record owes (oldPod). Runs under mu with
@@ -495,7 +569,10 @@ func onlyHealthCause(err, cause error) bool {
 // overlap. Unused slots are freed by the sweep (inPlace) or dropped at the
 // next replacement.
 type nodeOwner[C any] struct {
-	mu           sync.Mutex
+	mu sync.Mutex
+	// now is the clock of the owed-unbind retry schedule (nil: time.Now;
+	// replaced in tests).
+	now          func() time.Time
 	section      nodeSection[C]
 	validator    Validator
 	prefix       string
@@ -1462,8 +1539,20 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 	if ready {
 		// A moved pod's previous cgroup goes first: until it does, the pod
 		// binds nothing (one binding identity per pod) and is not removed.
-		for _, current := range b.pods {
-			if err := b.unbindOld(current); err != nil {
+		// A pure start gate removal whose owed unbind keeps failing is
+		// retried on a schedule, and reports only the tries that run
+		// (unbindWaits; Copilot #1178 4811386247).
+		for uid, current := range b.pods {
+			want, ok := wanted[uid]
+			if b.unbindWaits(current, want, ok) {
+				continue
+			}
+			scheduled := b.pureGateRemoval(current)
+			err := b.unbindOld(current)
+			if scheduled {
+				b.noteUnbindRetry(current, err)
+			}
+			if err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -1573,6 +1662,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 				continue
 			}
 			current.pendingUnbind, current.unmarkFrom = false, nil
+			current.unbindFails, current.unbindRetryAt = 0, time.Time{}
 		}
 		if current != nil && current.oldPod != nil {
 			continue // its owed unbind failed again (above): nothing binds it
@@ -1581,6 +1671,21 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			continue
 		}
 		moved := current != nil && (p.CgroupID != current.pod.CgroupID || p.CgroupPath != current.pod.CgroupPath)
+		if current != nil && !moved {
+			// The same cgroup: its containers' known started state is kept
+			// whatever this input says (it may lag), for every record this
+			// call writes for it: a pending mark moving to its slot, a
+			// bindPending bind again, a combination change, a failed bind
+			// (failedTarget), a remark. A pod binding arms no running task,
+			// so a record that forgot it would be confirmed (rev-c #1178
+			// round 7 review MEDIUM). The record stores the observation at
+			// once, before any write this call may fail or skip (a refused
+			// or failed remark, a slot not ready, a stale write): a later
+			// EnsurePodBound reads it (CodeRabbit #1178 4812636924). It only
+			// ever adds started, which only withholds a confirmation.
+			p.ContainersStarted = p.ContainersStarted || current.pod.ContainersStarted
+			current.pod.ContainersStarted = p.ContainersStarted
+		}
 		if (current == nil || moved) && seq != nil {
 			// A cgroup a newer write removed is not bound again by an older
 			// classification, also as the target of a move: decided before
@@ -1610,6 +1715,22 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 				}
 				current.advance(seq)
 			}
+		}
+		if current != nil && current.pendingMark && current.bindPending && !moved && current.combination == combination && b.class(current) == strict {
+			// A pending mark of this plan whose write failed (a failed
+			// reclaim's target, which MarkPod recorded before its write, or
+			// a mark whose write into a new instance failed) is written
+			// again: the same mark, no new order (Copilot #1178 4812107785,
+			// 4811806109). A pod whose containers started gets no other
+			// write here.
+			if !ready {
+				continue
+			}
+			if err := b.remark(current, p, combination, policies); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			current.advance(seq)
 		}
 		if current != nil && !moved && !current.bindPending && !current.pendingMark && current.combination == combination {
 			// The same enforcement: keep the binding, its cgroup identity
@@ -1856,6 +1977,51 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 	}
 	strict := b.gateStrict(pod.Plan, policies)
 	current := b.pods[pod.PodUID]
+	if current != nil && b.pureGateRemoval(current) && current.pod.CgroupID == pod.CgroupID && current.pod.CgroupPath == pod.CgroupPath {
+		// A mark of a pod whose unmark is pending on the owed-unbind
+		// schedule (unbindWaits) does not wait for it (Copilot #1178
+		// 4811596100, CodeRabbit 4811630447): once its sequence takes the
+		// removal back (takesBack: Seq.Admits, batch 16), the owed unbind
+		// is tried now, whatever the schedule, and its result alone counts
+		// in it (CodeRabbit #1178 4811842853). A failure refuses the mark
+		// (fail closed, the unbind goes first). A success takes the
+		// removal back on the record, as bindPods' take-back does, and the
+		// mark is written on that record below (remark): the record is
+		// kept whatever the write answers, so a failed write leaves a
+		// bindPending record that status reports faulted and the next
+		// MarkPod or bindPods writes again, never a pod with no record
+		// (Copilot #1178 4811806109).
+		if !b.takesBack(current, pod, &seq) {
+			return b.errStale(pod)
+		}
+		err := b.unbindOld(current)
+		b.noteUnbindRetry(current, err)
+		if err != nil {
+			return err
+		}
+		// The take-back records the admitted target before the write
+		// (Copilot #1178 4812107785, CodeRabbit 4812097131): the mark's
+		// plan and class, as a pending mark that is not bound
+		// (bindPending: the owed unbind removed the record's entry, also a
+		// slot entry EnsurePodBound had made, Copilot #1178 4812045908),
+		// ordered at the mark's sequence (rev-c #1178 round 4 review LOW).
+		// takesBack decided that whole write against the removal's lastSeq
+		// under the full batch 16 rule. The write below is then the same
+		// mark again, with no further sequence check, and a failed write
+		// leaves exactly that target: a MarkPod of it at the same sequence
+		// writes it again, an older or other-set mark is refused against
+		// it, an unmark older than it is stale, EnsurePodBound commits it,
+		// and status reports it faulted (a pending mark) until it is
+		// written.
+		current.pendingUnbind, current.unmarkFrom = false, nil
+		// The same cgroup: its containers' known started state is kept (a
+		// mark's input has none; Copilot #1178 4812197527).
+		started := current.pod.ContainersStarted || pod.ContainersStarted
+		current.pod, current.combination, current.policies, current.strict = pod, combination, policies, strict
+		current.pod.ContainersStarted = started
+		current.pendingMark, current.bindPending = true, true
+		current.advance(&seq)
+	}
 	if current == nil {
 		if last, ok := b.removed[pod.CgroupID]; ok && !seq.Admits(last, false, true) {
 			return b.errStale(pod)
@@ -1948,7 +2114,10 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 }
 
 // remark makes a pending record the mark of pod's plan: it writes the kernel
-// mark again only when the class changes or the last write failed. Runs
+// mark again only when the class changes or the last write failed. The
+// record keeps its containers' known started state (a MarkPod input has
+// none): a pod binding arms no running task, so a record that forgot it
+// would be confirmed by EnsurePodBound (Copilot #1178 4812197527). Runs
 // under mu with a ready instance.
 func (b *nodeOwner[C]) remark(p *podBinding, pod sandboxpolicy.PodBinding, combination string, policies []sandboxpolicy.CompiledPolicy) error {
 	strict := b.gateStrict(pod.Plan, policies)
@@ -1960,7 +2129,9 @@ func (b *nodeOwner[C]) remark(p *podBinding, pod sandboxpolicy.PodBinding, combi
 		}
 		p.bindPending = false
 	}
+	started := p.pod.ContainersStarted || pod.ContainersStarted
 	p.pod, p.combination, p.policies, p.strict = pod, combination, policies, strict
+	p.pod.ContainersStarted = started
 	return nil
 }
 
