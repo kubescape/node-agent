@@ -1491,6 +1491,13 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 		// no pod binding is wanted any more (Copilot #1165 4796605589).
 		noPodSections := c.Class == sandboxpolicy.PodSelected && len(c.Sections) == 0 && c.Shape == 0
 		if (c.Class == sandboxpolicy.PodUnselected && !c.Exempt) || noPodSections {
+			// An NRI-marked pod whose unmark keeps failing at this
+			// sequence, for this outcome, waits for the reclassification's
+			// backoff on this path too (Copilot #1178 4792364036). An
+			// Unselected outcome's key is unselectedKey.
+			if n := s.nriGate; n != nil && n.backingOff(uid, c.Seq, outcomeKey(c)) {
+				continue
+			}
 			// A static pod's mirror claim may be up to mirrorCacheTTL old:
 			// before its unmark it is read again, uncached, and must still
 			// be the only claim (CodeRabbit #1165 4806793402).
