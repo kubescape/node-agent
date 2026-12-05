@@ -1678,8 +1678,13 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			// bindPending bind again, a combination change, a failed bind
 			// (failedTarget), a remark. A pod binding arms no running task,
 			// so a record that forgot it would be confirmed (rev-c #1178
-			// round 7 review MEDIUM).
+			// round 7 review MEDIUM). The record stores the observation at
+			// once, before any write this call may fail or skip (a refused
+			// or failed remark, a slot not ready, a stale write): a later
+			// EnsurePodBound reads it (CodeRabbit #1178 4812636924). It only
+			// ever adds started, which only withholds a confirmation.
 			p.ContainersStarted = p.ContainersStarted || current.pod.ContainersStarted
+			current.pod.ContainersStarted = p.ContainersStarted
 		}
 		if (current == nil || moved) && seq != nil {
 			// A cgroup a newer write removed is not bound again by an older

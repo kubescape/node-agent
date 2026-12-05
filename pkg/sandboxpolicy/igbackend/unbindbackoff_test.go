@@ -663,3 +663,57 @@ func TestCR1178SameCgroupBindKeepsTheStartedState(t *testing.T) {
 		})
 	}
 }
+
+// TestCR1178FailedRewriteStoresTheStartedState (CodeRabbit #1178
+// 4812636924): a refresh that reports the pod's containers started tries a
+// same-cgroup rewrite of its pending mark, and the kernel write fails (the
+// call goes on to the next pod). The record still stores the observation:
+// a later EnsurePodBound leaves the pod unconfirmed, and status confirms
+// nothing. Both rewrite shapes: a plan change of the pending mark, and the
+// rewrite of a pending mark whose last write failed (bindPending).
+func TestCR1178FailedRewriteStoresTheStartedState(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, b *PrivilegeBackend) (sandboxpolicy.Plan, sandboxpolicy.Seq)
+	}{
+		{name: "plan change", setup: func(t *testing.T, b *PrivilegeBackend) (sandboxpolicy.Plan, sandboxpolicy.Seq) {
+			mustMark(t, b, privAuditPlan, seq(5, 5))
+			return strictPlan, seq(6, 6)
+		}},
+		{name: "rewrite of a failed mark", setup: func(t *testing.T, b *PrivilegeBackend) (sandboxpolicy.Plan, sandboxpolicy.Seq) {
+			mustMark(t, b, strictPlan, seq(5, 5))
+			b.pods["u"].bindPending = true // its write into a new instance failed
+			return strictPlan, seq(5, 5)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, e := newGate(t)
+			i := e.last()
+			b.SetStartGate(true)
+			plan, s := tc.setup(t, b)
+			if p := b.pods["u"]; p == nil || !p.pendingMark || p.pod.ContainersStarted {
+				t.Fatalf("setup: %+v", p)
+			}
+			i.bindErr = map[uint64]error{podCgroup: errors.New("map full")}
+			running := gatePod(plan)
+			running.ContainersStarted = true
+			if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{running}, s); err == nil {
+				t.Fatal("setup: the rewrite's kernel write fails")
+			}
+			if p := b.pods["u"]; p == nil || !p.pod.ContainersStarted {
+				t.Fatalf("a failed rewrite dropped the observed started state: %+v", p)
+			}
+			i.bindErr = nil
+			if err := b.EnsurePodBound(ctx, "u"); err != nil {
+				t.Fatalf("EnsurePodBound once the kernel recovered: %v", err)
+			}
+			if p := b.pods["u"]; p == nil || p.pendingMark || p.confirmed {
+				t.Fatalf("EnsurePodBound did not bind the slot, or confirmed a running pod: %+v", p)
+			}
+			if confirmed, _ := b.BoundPodPlans(); len(confirmed) != 0 {
+				t.Fatal("status reports the running pod fully protected")
+			}
+		})
+	}
+}
