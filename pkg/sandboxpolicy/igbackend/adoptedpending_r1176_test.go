@@ -2,6 +2,8 @@ package igbackend
 
 import (
 	"errors"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,7 +71,7 @@ func TestR1176AdoptedPendingReadsOldSets(t *testing.T) {
 // TestR1176AdoptedPendingWaitsUntilTheDeadline (Copilot #1176 4810380439):
 // while another holder keeps the owner's lock (Prepare compiling), the
 // read-back gives up at its deadline (at once when it passed) instead of
-// blocking the handler, and the lock it took late is released.
+// blocking the handler, and the owner is usable again once it is released.
 func TestR1176AdoptedPendingWaitsUntilTheDeadline(t *testing.T) {
 	b, _ := newGate(t)
 	b.mu.Lock()
@@ -84,9 +86,7 @@ func TestR1176AdoptedPendingWaitsUntilTheDeadline(t *testing.T) {
 		t.Fatalf("the read-back waited %v past its deadline", took)
 	}
 	b.mu.Unlock()
-	// The late lock goes back (the goroutine that took it after the
-	// deadline releases it): once it has, a passed deadline gets an answer
-	// from the free lock.
+	// Once released, a passed deadline gets an answer from the free lock.
 	for give := time.Now().Add(5 * time.Second); ; {
 		strict, err := b.AdoptedPending(podCgroup, time.Now())
 		if err == nil && !strict {
@@ -96,5 +96,59 @@ func TestR1176AdoptedPendingWaitsUntilTheDeadline(t *testing.T) {
 			t.Fatalf("a lock taken after the deadline was never released: %v %v", strict, err)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestR1176R2TimedOutReadBackLeavesNothingBehind (Copilot #1176
+// 4810874456): read-backs that time out while Prepare holds the owner's
+// lock leave no goroutine (and no mutex waiter) behind them.
+func TestR1176R2TimedOutReadBackLeavesNothingBehind(t *testing.T) {
+	b, _ := newGate(t)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	before := runtime.NumGoroutine()
+	const calls = 20
+	for range calls {
+		if _, err := b.AdoptedPending(podCgroup, time.Now().Add(5*time.Millisecond)); err == nil {
+			t.Fatal("a held lock answered")
+		}
+	}
+	// Still held: whatever a timed-out call left behind is still parked.
+	if after := runtime.NumGoroutine(); after-before >= calls/2 {
+		t.Fatalf("%d goroutines before, %d after %d timed-out read-backs: they outlive the calls", before, after, calls)
+	}
+}
+
+// TestR1176R2OldSetsAreReadOnlyWithinTheDeadline (Copilot #1176
+// 4810874483): with no budget left the old sets are not read (an error,
+// fail-closed); a deadline that passes between two sets stops before the
+// second read; with no old set, a passed deadline answers with no I/O.
+func TestR1176R2OldSetsAreReadOnlyWithinTheDeadline(t *testing.T) {
+	b, _ := newGate(t)
+	b.pins.settled = false
+	var reads atomic.Int32
+	var slow time.Duration
+	b.pins.bindingsOf = func(enforcement.PinnedSet) (map[uint64]enforcement.PinnedBinding, error) {
+		reads.Add(1)
+		time.Sleep(slow)
+		return map[uint64]enforcement.PinnedBinding{}, nil
+	}
+	if strict, err := b.AdoptedPending(podCgroup, time.Now()); strict || err != nil || reads.Load() != 0 {
+		t.Fatalf("no old set, passed deadline: %v %v, %d reads", strict, err, reads.Load())
+	}
+	b.pins.old = []string{"/bpf/privilege/a", "/bpf/privilege/b"}
+	for _, dir := range b.pins.old {
+		b.pins.sets[dir] = enforcement.PinManifest{StateMaps: []enforcement.PinnedMap{{MapID: 7}}}
+	}
+	if _, err := b.AdoptedPending(podCgroup, time.Now()); err == nil || reads.Load() != 0 {
+		t.Fatalf("passed deadline with old sets: %v, %d reads; want an error and no read", err, reads.Load())
+	}
+	slow = 400 * time.Millisecond
+	if _, err := b.AdoptedPending(podCgroup, time.Now().Add(100*time.Millisecond)); err == nil || reads.Load() != 1 {
+		t.Fatalf("a deadline passing after the first set: %v, %d reads; want an error after one read", err, reads.Load())
+	}
+	slow = 0
+	if strict, err := b.AdoptedPending(podCgroup, time.Now().Add(time.Minute)); strict || err != nil || reads.Load() != 3 {
+		t.Fatalf("within the deadline: %v %v, %d reads; want both sets read, no mark", strict, err, reads.Load())
 	}
 }
