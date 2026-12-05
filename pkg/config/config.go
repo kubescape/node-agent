@@ -440,7 +440,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("nodeProfileInterval", 10*time.Minute)
 	viper.SetDefault("maxDelaySeconds", 30)
 	viper.SetDefault("maxJitterPercentage", 5)
-	viper.SetDefault("maxImageSize", int64(5*1024*1024*1024))
+	viper.SetDefault("maxImageSize", 5*1024*1024*1024)
 	viper.SetDefault("maxSBOMSize", 20*1024*1024)
 	viper.SetDefault("maxTsProfileSize", 2*1024*1024)
 	viper.SetDefault("maxSniffingTimePerContainer", 24*time.Hour)
