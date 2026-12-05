@@ -104,6 +104,12 @@ jobs:
       - name: Build gadgets
         run: make gadgets SKIP_PRODUCT_IMAGES=1
 
+      # The section images just built must match their pinned manifest
+      # digests (igbackend/section_images.go): a gadget source change
+      # without a pin rotation fails here.
+      - name: Check section images against their pins
+        run: make check-section-images
+
       # Compare the root barrier copy with the fork's gadgets/common at
       # 7f7bccc6 (the merge of kubescape/inspektor-gadget#43). go.mod's replace
       # now pins a later commit (c5f01340, the merge of
