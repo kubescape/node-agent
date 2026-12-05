@@ -1,0 +1,161 @@
+package igbackend
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/kubescape/node-agent/pkg/ebpf/gadgets/common/enforcement"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+)
+
+// unbindRetries runs n refreshes (BindPodsAt with pods at s) and counts the
+// ones that retried the owed unbind (they report its failure).
+func unbindRetries(t *testing.T, b *PrivilegeBackend, n int, pods []sandboxpolicy.PodBinding, s sandboxpolicy.Seq) int {
+	t.Helper()
+	tries := 0
+	for range n {
+		if err := b.BindPodsAt(context.Background(), pods, s); err != nil {
+			tries++
+		}
+	}
+	return tries
+}
+
+// failedGateUnmark is a start gate record whose UnmarkPod failed in the
+// kernel (an owed unbind, pendingUnbind), with the gate as given, a stepped
+// clock and the unbind still failing.
+func failedGateUnmark(t *testing.T, gate bool) (*PrivilegeBackend, *gateInstance, *time.Time) {
+	t.Helper()
+	b, e := newGate(t)
+	i := e.last()
+	b.SetStartGate(gate)
+	clock := time.Unix(1_000_000, 0)
+	b.now = func() time.Time { return clock }
+	mustMark(t, b, strictPlan, seq(5, 5))
+	if err := b.EnsurePodBound(context.Background(), "u"); err != nil {
+		t.Fatal(err)
+	}
+	i.unbindErr = errors.New("unbind")
+	if err := b.UnmarkPod(context.Background(), "u", podCgroup, seq(6, 6)); err == nil {
+		t.Fatal("setup: the unbind fails")
+	}
+	if p := b.pods["u"]; p == nil || !p.pendingUnbind || p.oldPod == nil || p.unmarkFrom == nil {
+		t.Fatalf("setup: record %+v", p)
+	}
+	return b, i, &clock
+}
+
+// TestCR1178UnbindRetryBacksOff (Copilot #1178 4811386247): with the start
+// gate on, the owed unbind of a removal UnmarkPod left pending is retried
+// by refreshes on the schedule (twice with no time passing, then at +5 s),
+// reports only the tries that run, and stays faulted, never confirmed,
+// while it waits; with the gate off (main's path) every refresh retries it.
+func TestCR1178UnbindRetryBacksOff(t *testing.T) {
+	b, i, clock := failedGateUnmark(t, true)
+	if tries := unbindRetries(t, b, 5, nil, seq(6, 6)); tries != 2 {
+		t.Fatalf("5 refreshes with no time passing: %d unbind tries reported, want 2", tries)
+	}
+	if p := b.pods["u"]; p == nil || p.oldPod == nil {
+		t.Fatalf("a waiting record lost its owed unbind: %+v", p)
+	}
+	if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State == sandboxpolicy.PodSectionConfirmed {
+		t.Fatalf("a waiting owed unbind confirmed: %+v", c)
+	}
+	*clock = clock.Add(5 * time.Second)
+	if tries := unbindRetries(t, b, 3, nil, seq(6, 6)); tries != 1 {
+		t.Fatalf("3 refreshes once the retry is due: %d tries, want 1 (then 10 s)", tries)
+	}
+	i.unbindErr = nil
+	*clock = clock.Add(10 * time.Second)
+	if tries := unbindRetries(t, b, 1, nil, seq(6, 6)); tries != 0 || b.pods["u"] != nil {
+		t.Fatalf("the unbind recovers: %d failures, record %+v", tries, b.pods["u"])
+	}
+
+	off, _, _ := failedGateUnmark(t, false)
+	if tries := unbindRetries(t, off, 5, nil, seq(6, 6)); tries != 5 {
+		t.Fatalf("gate off: %d of 5 refreshes retried, want every one (main's path)", tries)
+	}
+}
+
+// TestCR1178UnbindTakeBackRetriesAtOnce (Copilot #1178 4811386247): a
+// take-back (the pod wanted again with this section's plan) needs the owed
+// unbind first, so it retries it at once, mid-backoff.
+func TestCR1178UnbindTakeBackRetriesAtOnce(t *testing.T) {
+	b, _, _ := failedGateUnmark(t, true)
+	if tries := unbindRetries(t, b, 3, nil, seq(6, 6)); tries != 2 {
+		t.Fatalf("setup: %d tries, want 2 then waiting", tries)
+	}
+	if tries := unbindRetries(t, b, 3, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(7, 7)); tries != 3 {
+		t.Fatalf("3 take-back refreshes mid-backoff: %d unbind tries, want 3 (never delayed)", tries)
+	}
+}
+
+// TestCR1178UnbindMoveNeverWaits (Copilot #1178 4811386247): with the gate
+// on, the owed unbind of a moved pod's previous cgroup (its target, maybe
+// Strict, binds only after it) is retried by every refresh, with the pod in
+// the input or missing from it.
+func TestCR1178UnbindMoveNeverWaits(t *testing.T) {
+	b, e := newGate(t)
+	i := e.last()
+	b.SetStartGate(true)
+	clock := time.Unix(1_000_000, 0)
+	b.now = func() time.Time { return clock }
+	mustMark(t, b, strictPlan, seq(5, 5))
+	if err := b.EnsurePodBound(context.Background(), "u"); err != nil {
+		t.Fatal(err)
+	}
+	i.unbindErr = errors.New("unbind")
+	moved := []sandboxpolicy.PodBinding{testPodBinding("u", podCgroup+1, strictPlan)}
+	if tries := unbindRetries(t, b, 5, moved, seq(9, 9)); tries != 5 {
+		t.Fatalf("5 refreshes of a failed move: %d unbind tries, want 5 (never delayed)", tries)
+	}
+	if p := b.pods["u"]; p == nil || p.oldPod == nil || p.pendingUnbind {
+		t.Fatalf("setup: a failed move: %+v", p)
+	}
+	// Also while the input misses the pod (an informer miss): a move is
+	// not a removal, so it is never scheduled.
+	if tries := unbindRetries(t, b, 5, nil, seq(9, 9)); tries != 5 {
+		t.Fatalf("5 refreshes of a failed move missing from the input: %d unbind tries, want 5", tries)
+	}
+}
+
+// scriptedUnbind answers Unbind from script in order (nil: succeed without
+// touching the entries), then as the instance does.
+type scriptedUnbind struct {
+	*gateInstance
+	script []error
+}
+
+func (s *scriptedUnbind) Unbind(c enforcement.ContainerIdentity) error {
+	if len(s.script) > 0 {
+		err := s.script[0]
+		s.script = s.script[1:]
+		return err
+	}
+	return s.gateInstance.Unbind(c)
+}
+
+// TestCR1178UnbindSuccessResetsTheSchedule (rev-c #1178 r2 review LOW 1):
+// a due retry of the owed unbind succeeds, and the record's own unbind
+// right after fails again (a new owed unbind). The success reset the
+// schedule: the new failure's first retry is immediate (2 tries with no
+// time passing), not on the old, longer schedule.
+func TestCR1178UnbindSuccessResetsTheSchedule(t *testing.T) {
+	b, i, clock := failedGateUnmark(t, true)
+	if tries := unbindRetries(t, b, 3, nil, seq(6, 6)); tries != 2 {
+		t.Fatalf("setup: %d tries, want 2 then waiting", tries)
+	}
+	*clock = clock.Add(5 * time.Second)
+	b.instance = &scriptedUnbind{gateInstance: i, script: []error{nil, errors.New("unbind")}}
+	if err := b.BindPodsAt(context.Background(), nil, seq(6, 6)); err == nil {
+		t.Fatal("setup: the record's own unbind fails after the owed one succeeded")
+	}
+	if p := b.pods["u"]; p == nil || p.oldPod == nil || p.unbindFails != 0 || !p.unbindRetryAt.IsZero() {
+		t.Fatalf("a successful retry did not clear the schedule: %+v", p)
+	}
+	if tries := unbindRetries(t, b, 3, nil, seq(6, 6)); tries != 2 {
+		t.Fatalf("a new failure after a success: %d tries with no time passing, want 2 (the schedule starts over)", tries)
+	}
+}

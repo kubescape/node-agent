@@ -1498,11 +1498,12 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 		// 4796605589; owner batch 18, rev-b HIGH-1): no pod binding is
 		// wanted any more. The reclassification uses the same rule.
 		if (c.Class == sandboxpolicy.PodUnselected && !c.Exempt) || noPodSections(c) {
-			// An NRI-marked pod whose unmark keeps failing at this
-			// sequence, for this outcome, waits for the reclassification's
-			// backoff on this path too (Copilot #1178 4792364036). An
-			// Unselected outcome's key is unselectedKey.
-			if n := s.nriGate; n != nil && n.backingOff(uid, c.Seq, outcomeKey(c)) {
+			// An NRI-marked pod whose unmark keeps failing, for this
+			// outcome, waits for the reclassification's backoff on this
+			// path too (Copilot #1178 4792364036), across unchanged
+			// refreshes (CodeRabbit #1178 4811231571). An Unselected
+			// outcome's key is unselectedKey.
+			if n := s.nriGate; n != nil && n.backingOff(uid, outcomeKey(c)) {
 				continue
 			}
 			if p.mirror != uid {
