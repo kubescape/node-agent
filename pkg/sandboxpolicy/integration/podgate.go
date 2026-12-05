@@ -125,6 +125,10 @@ type gatePod struct {
 	// the release): a refresh may have moved the binding, in some sections
 	// only (Copilot #1165 4796305718). afterBind's repeat uses them too.
 	releaseOwners []uint64
+	// releaseRetryAt and releaseRetries pace the retries of a failed
+	// release kept in unreleased (retryUnreleasedLocked).
+	releaseRetryAt time.Time
+	releaseRetries int
 }
 
 type tombstone struct {
@@ -218,6 +222,8 @@ type podGate struct {
 	// them (CodeRabbit #1165 4806793392). One goes when its release
 	// succeeds or prune proves its cgroups gone.
 	unreleased map[types.UID][]*gatePod
+	// now is the clock of the unreleased retries (replaced in tests).
+	now func() time.Time
 }
 
 type releasedEntry struct {
@@ -227,7 +233,7 @@ type releasedEntry struct {
 
 func newPodGate(ctx context.Context, backend gateBackend, gone func(uint64) bool) *podGate {
 	ctx, cancel := context.WithCancel(ctx)
-	return &podGate{backend: backend, ctx: ctx, cancel: cancel, gone: gone, pods: map[types.UID]*gatePod{}, tombstones: map[string]tombstone{}, workers: map[types.UID]*podWorker{}, sent: map[types.UID][]uint64{}, ownerAt: map[types.UID]map[uint64]uint64{}}
+	return &podGate{backend: backend, ctx: ctx, cancel: cancel, gone: gone, pods: map[types.UID]*gatePod{}, tombstones: map[string]tombstone{}, workers: map[types.UID]*podWorker{}, sent: map[types.UID][]uint64{}, ownerAt: map[types.UID]map[uint64]uint64{}, now: time.Now}
 }
 
 // classificationPlan is the pod plan of a Selected classification: the
@@ -1172,6 +1178,9 @@ func (g *podGate) afterBind(sent []sandboxpolicy.PodBinding, releasesBefore uint
 // live pod's cgroup and stay). A performance note for S5/S9, not a
 // correctness one.
 func (g *podGate) prune() {
+	g.podMu.Lock()
+	g.retryUnreleasedLocked()
+	g.podMu.Unlock()
 	if g.gone == nil {
 		return
 	}
@@ -1245,6 +1254,52 @@ func (g *podGate) prune() {
 		g.trimOwnersLocked(uid)
 	}
 	g.trimUnreleasedLocked(cgroups)
+}
+
+// Retries of a failed release kept in unreleased: the first at the next
+// gate refresh (prune), then after unreleasedRetryMin, doubling up to
+// unreleasedRetryMax, so a release that keeps failing never loops hot.
+const (
+	unreleasedRetryMin = 5 * time.Second
+	unreleasedRetryMax = 5 * time.Minute
+)
+
+// retryUnreleasedLocked queues the release again of every unreleased entry
+// whose last release failed and whose backoff passed (CodeRabbit #1165
+// 4807244573): the retried removal finds the pod's new entry, so nothing
+// else would. It releases only the owners the pod's live entry does not
+// claim (its sandbox's, marked or sent cgroups): a new sandbox's binding on
+// a reused cgroup is never released. The entry stays until its release
+// succeeds or the gone proof (trimUnreleasedLocked). Runs under podMu (from
+// prune, every gate refresh).
+func (g *podGate) retryUnreleasedLocked() {
+	now := g.now()
+	for uid, olds := range g.unreleased {
+		live := map[uint64]bool{}
+		for _, id := range g.ownersLocked(uid, 0) {
+			live[id] = true
+		}
+		for _, e := range olds {
+			if e.release == nil || now.Before(e.releaseRetryAt) {
+				continue
+			}
+			select {
+			case <-e.release.done:
+			default:
+				continue // queued or running
+			}
+			if e.release.res.err == nil {
+				continue // succeeded: trimmed
+			}
+			owners := slices.DeleteFunc(slices.Clone(e.releaseOwners), func(id uint64) bool { return live[id] })
+			if len(owners) == 0 {
+				continue // every owner is the live entry's now: kept until gone
+			}
+			e.releaseRetries++
+			e.releaseRetryAt = now.Add(min(unreleasedRetryMin<<min(e.releaseRetries-1, 10), unreleasedRetryMax))
+			e.release = g.enqueueReleaseLocked(uid, owners, true)
+		}
+	}
 }
 
 // trimUnreleasedLocked drops the unreleased entries whose release

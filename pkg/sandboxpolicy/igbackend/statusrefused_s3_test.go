@@ -50,3 +50,34 @@ func TestRefusedPlanIsNotConfirmed(t *testing.T) {
 		t.Fatalf("the newer call applied the set: confirmed %+v faulted %d", confirmed, len(faulted))
 	}
 }
+
+// CodeRabbit #1165 4807244567: a newer listing asks for plan B, whose slot
+// is not published yet: the write is admitted but not bound, and the pod
+// keeps A's binding. Status reports it faulted until B is applied; asking
+// for A again clears it.
+func TestUnappliedPlanIsNotConfirmed(t *testing.T) {
+	ctx := context.Background()
+	b, _ := newGate(t)
+	if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan}); err != nil { // no slot for strictPlan2
+		t.Fatal(err)
+	}
+	mustMark(t, b, strictPlan, seq(5, 5))
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan2)}, seq(6, 6)); err != nil {
+		t.Fatalf("setup: the newer listing is admitted: %v", err)
+	}
+	if b.pods["u"].combination == "" || b.pods["u"].pod.Plan.Policies[0].Identity != strictPlan.Policies[0].Identity {
+		t.Fatalf("setup: the pod must keep A's binding: %+v", b.pods["u"])
+	}
+	if confirmed, faulted := b.BoundPodPlans(); len(confirmed) != 0 || len(faulted) != 1 {
+		t.Fatalf("an admitted but unapplied plan: confirmed %d faulted %d", len(confirmed), len(faulted))
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(7, 7)); err != nil {
+		t.Fatal(err)
+	}
+	if confirmed, faulted := b.BoundPodPlans(); len(confirmed) != 1 || len(faulted) != 0 {
+		t.Fatalf("A asked again: confirmed %d faulted %d", len(confirmed), len(faulted))
+	}
+}

@@ -1711,6 +1711,24 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		logger.L().Debug("sandbox "+b.section.name+" pod bind: start gate pods kept", helpers.Int("missingFromInput", b.absentKept),
 			helpers.Int("refusedWithoutSequence", refused))
 	}
+	// A listed plan the record does not hold yet is not applied, whether
+	// its write was refused (stale) or admitted but not bound (no slot
+	// yet, a move waiting for its slot): status must not confirm it from
+	// the retained binding (CodeRabbit #1165 4807244567). A record that
+	// holds the listed plan (asked again) stays cleared.
+	for uid, p := range wanted {
+		current := b.pods[uid]
+		if current == nil || !current.sequenced || len(p.Plan.Policies) == 0 {
+			continue
+		}
+		combination, policies := b.section.combination(p.Plan)
+		if len(policies) == 0 {
+			continue // a removal: decided by stale above
+		}
+		if current.combination != combination || b.class(current) != b.gateStrict(p.Plan, policies) || current.pod.CgroupID != p.CgroupID {
+			current.refusedPlan = true
+		}
+	}
 	return errors.Join(append(errs, b.sweep(), b.retire(ctx))...)
 }
 
