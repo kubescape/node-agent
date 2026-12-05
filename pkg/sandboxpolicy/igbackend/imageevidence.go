@@ -365,7 +365,7 @@ func validateSandboxShmPins(source, destination *os.File, sourceMounts, destinat
 }
 func validateSandboxShmFacts(fs unix.Statfs_t, mode uint32, mountinfo []byte, id uint64) error {
 	requiredFlags := int64(unix.ST_NOSUID | unix.ST_NODEV | unix.ST_NOEXEC)
-	if mode&unix.S_IFMT != unix.S_IFDIR || fs.Type != unix.TMPFS_MAGIC || fs.Flags&requiredFlags != requiredFlags {
+	if mode&unix.S_IFMT != unix.S_IFDIR || fs.Type != unix.TMPFS_MAGIC || int64(fs.Flags)&requiredFlags != requiredFlags {
 		return fmt.Errorf("sandbox shm must be a nosuid/nodev/noexec tmpfs directory")
 	}
 	return validateRestrictedMountInfo(mountinfo, id, "tmpfs", true, []string{"nosuid", "nodev", "noexec"})
@@ -495,7 +495,7 @@ func validCgroupMount(m specs.Mount) bool {
 }
 func validateCgroupMountFacts(fs unix.Statfs_t, mode uint32, mountinfo []byte, id uint64) error {
 	required := int64(unix.ST_RDONLY | unix.ST_NOSUID | unix.ST_NODEV | unix.ST_NOEXEC)
-	if mode&unix.S_IFMT != unix.S_IFDIR || fs.Type != unix.CGROUP2_SUPER_MAGIC || fs.Flags&required != required {
+	if mode&unix.S_IFMT != unix.S_IFDIR || fs.Type != unix.CGROUP2_SUPER_MAGIC || int64(fs.Flags)&required != required {
 		return fmt.Errorf("cgroup mount must be a read-only nosuid/nodev/noexec cgroup2 directory")
 	}
 	return validateRestrictedMountInfo(mountinfo, id, "cgroup2", false, []string{"ro", "nosuid", "nodev", "noexec"})

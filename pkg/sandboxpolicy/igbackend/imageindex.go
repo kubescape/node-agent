@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -83,11 +84,17 @@ func indexFS(file *os.File) error {
 	if err := unix.Fstatfs(int(file.Fd()), &fs); err != nil {
 		return err
 	}
-	switch fs.Type {
+	// The magic as the kernel's unsigned word: a 32-bit Statfs_t (386)
+	// holds one above MaxInt32 (btrfs) as a negative int32.
+	magic := uint64(fs.Type)
+	if unsafe.Sizeof(fs.Type) == 4 {
+		magic = uint64(uint32(fs.Type))
+	}
+	switch magic {
 	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.TMPFS_MAGIC:
 		return nil
 	}
-	return fmt.Errorf("unsupported lower filesystem %#x (overlay/nested roots are not accepted)", fs.Type)
+	return fmt.Errorf("unsupported lower filesystem %#x (overlay/nested roots are not accepted)", magic)
 }
 
 // buildLowerIndex does NOT establish that these paths are image layers. The

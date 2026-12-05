@@ -660,8 +660,14 @@ func (b *Bindings) bind(c Binding) error {
 		if err := check(); err != nil {
 			if errors.Is(err, ErrContainerGone) {
 				// Gone: nothing to protect; drop it as a failed fresh bind.
+				// A failed delete of its entry is not a benign
+				// disappearance: its error does not match
+				// ErrContainerGone, so start and retryMoves (which skip a
+				// gone container) report it, and the entry and any
+				// recorded move stay until a retry removes them
+				// (CodeRabbit #1160 4802841890).
 				if derr := b.members.Delete(id.CgroupID); derr != nil && !errors.Is(derr, ebpf.ErrKeyNotExist) {
-					return errors.Join(err, derr)
+					return fmt.Errorf("removing the binding of a gone container (%v): %w", err, derr)
 				}
 				delete(b.adopted, id.CgroupID)
 				delete(b.active, id.CgroupID)
@@ -814,9 +820,17 @@ func (b *Bindings) bind(c Binding) error {
 			// reason: remove the entry it wrote, so the cgroup is as before
 			// the call and the caller sees the error. A container that is
 			// gone needs no protection; a startup replay skips it, and keeps
-			// an unrecorded Strict pending binding (see start).
-			if derr := b.members.Delete(id.CgroupID); derr != nil {
+			// an unrecorded Strict pending binding (see start). A gone
+			// container whose entry could not be removed is not skipped:
+			// the error does not match ErrContainerGone (CodeRabbit #1160
+			// 4802841890). An entry already absent (ErrKeyNotExist: an
+			// in-place replacement raced the old instance's unbind of the
+			// same cgroup) is removed, as in the preflight.
+			if derr := b.members.Delete(id.CgroupID); derr != nil && !errors.Is(derr, ebpf.ErrKeyNotExist) {
 				b.keepFailed(c, checked)
+				if errors.Is(err, ErrContainerGone) {
+					return fmt.Errorf("removing the binding of a gone container (%v): %w", err, derr)
+				}
 				return errors.Join(err, derr)
 			}
 			delete(b.active, id.CgroupID)
@@ -1505,9 +1519,12 @@ func (b *Bindings) start(policy Map, members BindingMap, armed Map, faults, witn
 			// hold). Not a start failure: the pending entry is kept and c
 			// recorded (keepRefusedMove), never c installed.
 			err = b.keepRefusedMove(c, v)
-		case errors.Is(err, ErrCredUnrecorded):
+		case errors.Is(err, ErrCredUnrecorded) && c.Slot == PendingSlot:
 			// A Strict pending c whose walk could not record every task
-			// (only a walk with pending semantics reports it).
+			// (only a walk with pending semantics reports it). Never a
+			// real-slot c, whatever the case order: keepUnrecorded would
+			// install it without its credentials; such an error fails
+			// the start (copilot-19 review LOW 3).
 			err = b.keepUnrecorded(c)
 		case distrusted && errors.Is(err, ErrIoUringHeld) && c.Slot == PendingSlot && c.Strict:
 			// The take-over found a ring. Not a start failure: a

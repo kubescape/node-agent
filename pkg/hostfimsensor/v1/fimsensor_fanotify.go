@@ -182,7 +182,7 @@ func (h *HostFimSensorFanotify) getFileMetadata(filePath string) (size int64, in
 			uid = stat.Uid
 			gid = stat.Gid
 			mode = uint32(stat.Mode)
-			ctime = time.Unix(stat.Ctim.Sec, stat.Ctim.Nsec)
+			ctime = time.Unix(stat.Ctim.Unix())
 		}
 	}
 
