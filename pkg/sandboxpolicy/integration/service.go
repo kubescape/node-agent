@@ -1486,11 +1486,11 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 				return p.facts, namespace == p.ref.Namespace && name == p.ref.Name
 			},
 		})
-		// Selected with no pod-bindable section and no shape a pod binding
-		// cannot express: only exec or http policies select the pod, so
-		// no pod binding is wanted any more (Copilot #1165 4796605589).
-		noPodSections := c.Class == sandboxpolicy.PodSelected && len(c.Sections) == 0 && c.Shape == 0
-		if (c.Class == sandboxpolicy.PodUnselected && !c.Exempt) || noPodSections {
+		// Selected and wanting no pod mark (noPodSections: no pod-bindable
+		// section, and not Strict or with no shape; Copilot #1165
+		// 4796605589; owner batch 18, rev-b HIGH-1): no pod binding is
+		// wanted any more. The reclassification uses the same rule.
+		if (c.Class == sandboxpolicy.PodUnselected && !c.Exempt) || noPodSections(c) {
 			// An NRI-marked pod whose unmark keeps failing at this
 			// sequence, for this outcome, waits for the reclassification's
 			// backoff on this path too (Copilot #1178 4792364036). An

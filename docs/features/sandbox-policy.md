@@ -1382,6 +1382,16 @@ mount), with a manifest of the published slots (policies, revision digest,
 generation). Without a host bpffs, restart survival is off and a warning is
 logged.
 
+**One node-agent per node at a time.** Restart survival assumes that the
+previous node-agent on the node has exited before the new one starts: the
+DaemonSet must update with `maxSurge: 0` (the default). The start gate relies
+on this too. When it cannot read the previous run's pinned sets, it refuses
+the containers of pods that are Unselected, not start-gated or exempt. With
+the NRI start gate on, it narrows that refusal to pods older than node-agent's
+own container: a pod cgroup created after that container cannot carry a mark
+of the previous run. With overlapping node-agents, the old one could still
+mark newer pods, so do not set `maxSurge` above 0.
+
 - **Restore.** At start each owner validates the pinned sets (manifest, section,
   boot, links and maps of the set) and restores the state maps of a valid set
   before its first instance starts. A set is removed at start only for a proven

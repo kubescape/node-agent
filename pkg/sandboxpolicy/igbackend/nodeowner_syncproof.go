@@ -38,3 +38,26 @@ func (b *nodeOwner[C]) auditRetires(seq *sandboxpolicy.Seq) bool {
 	o := seq.Compare(*b.nriSyncSeq)
 	return o == sandboxpolicy.SeqNewer || o == sandboxpolicy.SeqEqual
 }
+
+// ProveNRICgroup adds cgroup to the proof of the Synchronize on epoch
+// (nriProven), as if that Synchronize had proved it (sandboxpolicy
+// NRICgroupProver; rev-a MEDIUM on #1176 4802130614): Synchronize held the
+// cgroup back only for sandboxes that are gone since, and seq is this
+// run's classification of its pod that needs no Strict pending mark. It
+// counts only at or after Synchronize's sequence (auditRetires, owner
+// batch 12), for that same completion. false: not recorded.
+func (b *nodeOwner[C]) ProveNRICgroup(epoch, cgroup uint64, seq sandboxpolicy.Seq) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cgroup == 0 || b.nriProven == nil || epoch != b.nriEpoch || !b.auditRetires(&seq) {
+		return false
+	}
+	b.nriProven[cgroup] = true
+	return true
+}
+
+var (
+	_ sandboxpolicy.NRICgroupProver = (*PrivilegeBackend)(nil)
+	_ sandboxpolicy.NRICgroupProver = (*NetworkBackend)(nil)
+	_ sandboxpolicy.NRICgroupProver = (*FileBackend)(nil)
+)

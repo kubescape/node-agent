@@ -402,6 +402,11 @@ func TestMarkPodNeverOverwritesARealSlotEntry(t *testing.T) {
 			if err == nil || errors.Is(err, sandboxpolicy.ErrPolicyEntry) != tt.wantPolicyEntry {
 				t.Fatalf("MarkPod: %v, want ErrPolicyEntry %v", err, tt.wantPolicyEntry)
 			}
+			// A policy-slot entry is definitive: never the inherited
+			// mark's sentinel (CodeRabbit #1176 4810415619).
+			if errors.Is(err, sandboxpolicy.ErrInheritedStrictMark) {
+				t.Fatalf("MarkPod: %v, an adopted policy-slot entry is not an inherited Strict mark", err)
+			}
 			if i.entries[podCgroup] != previous || !i.adopted[podCgroup] || b.pods["u"] != nil {
 				t.Fatalf("never written over: entry %+v", i.entries[podCgroup])
 			}
@@ -488,7 +493,7 @@ func TestMarkPodNeverOverwritesARealSlotEntry(t *testing.T) {
 			}
 			err := b.MarkPod(ctx, gatePod(tt.plan), seq(1, 1))
 			if !tt.takesOver {
-				if !errors.Is(err, sandboxpolicy.ErrPolicyEntry) || i.entries[podCgroup] != adopted || !i.adopted[podCgroup] || b.pods["u"] != nil {
+				if !errors.Is(err, sandboxpolicy.ErrInheritedStrictMark) || !errors.Is(err, sandboxpolicy.ErrPolicyEntry) || i.entries[podCgroup] != adopted || !i.adopted[podCgroup] || b.pods["u"] != nil {
 					t.Fatalf("the Strict mark stays: %v, entry %+v adopted %v", err, i.entries[podCgroup], i.adopted[podCgroup])
 				}
 				return
@@ -1901,7 +1906,7 @@ func TestAuditBindNeverLowersAnAdoptedStrictMark(t *testing.T) {
 				}
 				return b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq(1, 1))
 			}
-			if err := bind(); !errors.Is(err, sandboxpolicy.ErrPolicyEntry) || i.entries[podCgroup] != adopted || b.pods["u"] != nil {
+			if err := bind(); !errors.Is(err, sandboxpolicy.ErrInheritedStrictMark) || i.entries[podCgroup] != adopted || b.pods["u"] != nil {
 				t.Fatalf("the Strict mark stays: %v, entry %+v", err, i.entries[podCgroup])
 			}
 			b.SetCgroupGone(func(c uint64) bool { return c == podCgroup })

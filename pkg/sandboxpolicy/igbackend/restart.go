@@ -1064,7 +1064,8 @@ func (b *nodeOwner[C]) holds(cgroup uint64) bool {
 // list its adopted entries, or none while restart state remains, cannot
 // tell: an error (fail-closed), and so is restart survival that could not
 // read the previous runs' sets (survivalOff: they are kept and may hold
-// one; Copilot #1176 4810415561). The old sets that judge with their own
+// one; Copilot #1176 4810415561), which wraps
+// sandboxpolicy.ErrPinnedSetsKept. The old sets that judge with their own
 // state (a fresh start: another image or layout, a failed restore, an
 // unvalidated set) are read too: one of their Strict pending marks denies
 // whatever this run holds, until Settle prunes it; an unvalidated or
@@ -1084,7 +1085,10 @@ func (b *nodeOwner[C]) AdoptedPending(cgroupID uint64, deadline time.Time) (bool
 	defer b.mu.Unlock()
 	if b.pins == nil {
 		if b.survivalOff != nil {
-			return false, b.survivalOff
+			// The sets were kept unread: sandboxpolicy.ErrPinnedSetsKept,
+			// which SectionBackend clears only for a cgroup above its
+			// watermark.
+			return false, fmt.Errorf("%w: %w", b.survivalOff, sandboxpolicy.ErrPinnedSetsKept)
 		}
 		return false, nil
 	}

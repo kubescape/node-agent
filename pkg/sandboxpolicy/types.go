@@ -284,6 +284,14 @@ var ErrStaleSequence = errors.New("stale sequence: a newer classification wrote 
 // a failed bind, another plan, a looser class) is an ordinary error.
 var ErrPolicyEntry = errors.New("the pod cgroup holds an entry on a policy slot; a pending mark never replaces it")
 
+// ErrInheritedStrictMark is the ErrPolicyEntry case of a previous run's
+// Strict pending mark that an Audit write would lower while no proof retires
+// it (errors.Is matches both). Unlike an adopted policy-slot entry, it goes
+// once a proof comes (Synchronize, or this run's classification at or after
+// it), so a caller that memoizes a definitive outcome must retry it
+// (CodeRabbit #1176 4810415619).
+var ErrInheritedStrictMark = fmt.Errorf("an inherited Strict pending mark stays until a proof retires it: %w", ErrPolicyEntry)
+
 // PodSectionState is how far one section protects a pod (PodGate.ConfirmPod).
 type PodSectionState int
 

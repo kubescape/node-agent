@@ -55,6 +55,11 @@ var (
 	errSandboxRemoved = startgate.ErrSandboxRemoved
 	// errNotJoined: the pod has no live sandbox in the gate's set.
 	errNotJoined = errors.New("start gate: the pod sandbox never joined the gate")
+	// errCommittedAfterRead: a hold ended without every section Confirmed,
+	// and a write that may change the pod's plan landed after its last
+	// read-back, so that read-back may not be the plan in force
+	// (HoldUntilConfirmed; CodeRabbit #1176 4810415638).
+	errCommittedAfterRead = errors.New("start gate: a write of the pod's plan landed after the last read-back")
 	// errNotSelected: only a Selected pod with a section plan is marked.
 	errNotSelected = errors.New("start gate: only a Selected pod with a section plan is marked")
 	// errNoCgroup: the sandbox's pod cgroup was not resolved (cgroup ID 0).
@@ -134,6 +139,17 @@ type gatePod struct {
 	// release kept in unreleased (retryUnreleasedLocked).
 	releaseRetryAt time.Time
 	releaseRetries int
+	// commits counts the writes that may have changed the pod's plan in
+	// the backend, each counted once it returned: a mark, an unmark, and a
+	// refresh's bind that sent the pod (commitLocked). A hold's read-back
+	// is current while it is unchanged (HoldUntilConfirmed).
+	commits uint64
+}
+
+// commitStamp is a pod's commit count as a hold read it, with its entry.
+type commitStamp struct {
+	entry   *gatePod
+	commits uint64
 }
 
 type tombstone struct {
@@ -156,6 +172,8 @@ type gateResult struct {
 	sections      []sandboxpolicy.PodSectionResult
 	confirmations []sandboxpolicy.PodSectionConfirmation
 	err           error
+	// stamp is the pod's commit count just before a hold's read-back.
+	stamp commitStamp
 }
 
 // podWorker runs one pod's jobs in order, one at a time.
@@ -456,7 +474,11 @@ func (g *podGate) JoinAndMark(ctx context.Context, sb gateSandbox, c sandboxpoli
 			if removed {
 				return gateResult{err: errSandboxRemoved}
 			}
-			return gateResult{sections: g.backend.MarkPod(ctx, pod, seq)}
+			res := gateResult{sections: g.backend.MarkPod(ctx, pod, seq)}
+			g.podMu.Lock()
+			g.commitLocked(sb.UID)
+			g.podMu.Unlock()
+			return res
 		},
 	})
 	g.podMu.Unlock()
@@ -536,7 +558,10 @@ func planKey(c sandboxpolicy.PodClassification) string {
 // the caller's own classification (PodGate.ConfirmPod), again every
 // holdRetry, until every section is Confirmed or the deadline passes. It
 // returns the last confirmations it read, with errWorkDeadline (joined with
-// the last bind errors) when not every section was Confirmed by then. The
+// the last bind errors) when not every section was Confirmed by then; no
+// confirmations, with errCommittedAfterRead, when a write that may change
+// the pod's plan landed after that read (a refresh's bind, a mark or an
+// unmark: gatePod.commits) or the pod was released meanwhile. The
 // caller decides from the confirmations (a Strict create needs Confirmed,
 // or Pending with Strict).
 func (g *podGate) HoldUntilConfirmed(ctx context.Context, uid types.UID, sandboxID string, c sandboxpolicy.PodClassification, deadline time.Time) ([]sandboxpolicy.PodSectionConfirmation, error) {
@@ -549,7 +574,24 @@ func (g *podGate) HoldUntilConfirmed(ctx context.Context, uid types.UID, sandbox
 	plan := classificationPlan(c)
 	key := fmt.Sprintf("hold/%s/%s", sandboxID, planKey(c))
 	var last []sandboxpolicy.PodSectionConfirmation
+	var stamp commitStamp
 	var bindErrs []error
+	// unconfirmed ends the hold with the last read-back, or with none when
+	// a write of the pod's plan landed after it (CodeRabbit #1176
+	// 4810415638): the caller refuses then. The window is the pause
+	// between two reads (holdRetry) plus one job.
+	unconfirmed := func(err error) ([]sandboxpolicy.PodSectionConfirmation, error) {
+		errs := append([]error{err}, bindErrs...)
+		if last != nil {
+			g.podMu.Lock()
+			current := g.pods[uid] == stamp.entry && stamp.entry != nil && !stamp.entry.released && stamp.entry.commits == stamp.commits
+			g.podMu.Unlock()
+			if !current {
+				return nil, errors.Join(append([]error{errCommittedAfterRead}, errs...)...)
+			}
+		}
+		return last, errors.Join(errs...)
+	}
 	for {
 		g.podMu.Lock()
 		if g.tombstonedLocked(sandboxID) {
@@ -573,17 +615,25 @@ func (g *podGate) HoldUntilConfirmed(ctx context.Context, uid types.UID, sandbox
 				return gateResult{err: errSandboxRemoved}
 			}
 			bound := g.backend.EnsurePodBound(ctx, uid, plan)
-			return gateResult{sections: bound, confirmations: g.backend.ConfirmPod(uid, cgroupID, plan)}
+			// Taken before the read-back: a write counted after it may
+			// not be in it.
+			g.podMu.Lock()
+			stamp := commitStamp{entry: g.pods[uid]}
+			if stamp.entry != nil {
+				stamp.commits = stamp.entry.commits
+			}
+			g.podMu.Unlock()
+			return gateResult{sections: bound, confirmations: g.backend.ConfirmPod(uid, cgroupID, plan), stamp: stamp}
 		}})
 		g.podMu.Unlock()
 		res, err := await(ctx, job, deadline)
 		if err != nil {
-			return last, errors.Join(append([]error{err}, bindErrs...)...)
+			return unconfirmed(err)
 		}
 		if res.err != nil {
 			return nil, replyError(res.err)
 		}
-		last, bindErrs = res.confirmations, nil
+		last, stamp, bindErrs = res.confirmations, res.stamp, nil
 		for _, r := range res.sections {
 			if r.Err != nil {
 				bindErrs = append(bindErrs, replyError(r.Err))
@@ -597,10 +647,10 @@ func (g *podGate) HoldUntilConfirmed(ctx context.Context, uid types.UID, sandbox
 		case <-wait.C:
 		case <-ctx.Done():
 			wait.Stop()
-			return last, errors.Join(append([]error{errHandlerGone}, bindErrs...)...)
+			return unconfirmed(errHandlerGone)
 		}
 		if !time.Now().Before(deadline) {
-			return last, errors.Join(append([]error{errWorkDeadline}, bindErrs...)...)
+			return unconfirmed(errWorkDeadline)
 		}
 	}
 }
@@ -730,6 +780,7 @@ func (g *podGate) enqueueUnmarkLocked(uid types.UID, cgroups []uint64, seq sandb
 			err := g.unmarkOwners(ctx, uid, cgroups, seq)
 			g.podMu.Lock()
 			defer g.podMu.Unlock()
+			g.commitLocked(uid)
 			p := g.pods[uid]
 			if err == nil {
 				// Its binding is gone: the cgroups it covered have nothing
@@ -1164,6 +1215,9 @@ func (g *podGate) afterBind(sent []sandboxpolicy.PodBinding, releasesBefore uint
 	g.podMu.Lock()
 	defer g.podMu.Unlock()
 	for _, p := range sent {
+		// The bind returned: a hold's read-back taken before now may
+		// predate the plan it committed (HoldUntilConfirmed).
+		g.commitLocked(p.PodUID)
 		if e := g.pods[p.PodUID]; e != nil && e.released && e.releasedAt > releasesBefore {
 			// This call may have moved the binding to the cgroup it sent.
 			owners := slices.Clone(e.releaseOwners)
@@ -1172,6 +1226,14 @@ func (g *podGate) afterBind(sent []sandboxpolicy.PodBinding, releasesBefore uint
 			}
 			e.release = g.enqueueReleaseLocked(p.PodUID, owners, true)
 		}
+	}
+}
+
+// commitLocked counts a write that may have changed uid's plan in the
+// backend, once it returned (gatePod.commits). Runs under podMu.
+func (g *podGate) commitLocked(uid types.UID) {
+	if p := g.pods[uid]; p != nil {
+		p.commits++
 	}
 }
 

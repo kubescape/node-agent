@@ -1654,7 +1654,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			// #1162 round 8): refused, the mark stays. Decided just
 			// before the unbind and bind (rev-b LOW-1): a pod that gets
 			// no pod bind (its containers started) reports nothing.
-			errs = append(errs, fmt.Errorf("%s pod %s/%s: an inherited Strict pending mark stays until a proof retires it: %w", b.section.name, p.Namespace, p.PodName, sandboxpolicy.ErrPolicyEntry))
+			errs = append(errs, fmt.Errorf("%s pod %s/%s: %w", b.section.name, p.Namespace, p.PodName, sandboxpolicy.ErrInheritedStrictMark))
 			continue
 		}
 		unbound := current != nil && current.bindPending
@@ -1884,7 +1884,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 			// the cgroup is gone, Synchronize proved the pod Unselected or
 			// absent, or a committed entry covers it). It keeps denying, and
 			// its entry stays as it is (Copilot #1162 round 8).
-			return fmt.Errorf("%s pod %s/%s: an inherited Strict pending mark stays until a proof retires it: %w", b.section.name, pod.Namespace, pod.PodName, sandboxpolicy.ErrPolicyEntry)
+			return fmt.Errorf("%s pod %s/%s: %w", b.section.name, pod.Namespace, pod.PodName, sandboxpolicy.ErrInheritedStrictMark)
 		}
 		// No entry, or a previous run's mark (adopted) that the plan's
 		// class does not lower, or that a proof retires: this run's mark

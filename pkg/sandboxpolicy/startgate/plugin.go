@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"path"
 	"slices"
@@ -131,6 +132,15 @@ type Gate interface {
 	// no live joined sandbox left, whatever the error.
 	ReleaseSandbox(ctx context.Context, sb Sandbox, deadline time.Time) (last bool, err error)
 	SetNRISynced(epoch uint64, proven map[uint64]bool)
+	// ReproveCgroup asks for the cgroup of sb (its CgroupID) to be proven
+	// for the Synchronize on epoch, as that Synchronize would have proved
+	// it, once the sandboxes that held its proof back are all removed
+	// (rev-a MEDIUM on #1176 4802130614: otherwise a previous run's Strict
+	// pending mark on it is never retired). The proof comes only from a
+	// later classification of the pod that needs no Strict pending mark,
+	// at or after that Synchronize's sequence (owner batch 12); until
+	// then nothing changes. It takes no I/O and does not wait.
+	ReproveCgroup(epoch uint64, sb Sandbox)
 	// ClassificationSeq is the classification sequence now (the
 	// snapshot's configSeq and the input epoch, the space every mark and
 	// bind carries); a classification that starts after it is at or after
@@ -188,8 +198,10 @@ const (
 	// StateFaulted: the last decision refused the pod (a mark or a
 	// confirmation failed, or an unsupported Strict shape).
 	StateFaulted PodState = "Faulted"
-	// StateNotStartGated: a Selected Audit pod with no section a pod mark
-	// can hold (sources, exec only, or different sets per container).
+	// StateNotStartGated: a Selected pod that is not Strict for the gate
+	// (Audit policies, or an enforce policy whose only section is http:
+	// owner batch 7 F2) with no section a pod mark can hold (sources, exec
+	// or http only, or different sets per container).
 	StateNotStartGated PodState = "NotStartGated"
 	// StateAuditDegraded: an Audit section admitted on its pending mark
 	// (owner decision D9(a)): the accounting is degraded until it binds.
@@ -233,6 +245,15 @@ type Plugin struct {
 	// registered: a Synchronize completed on the current connection (the
 	// runtime registered the plugin); Run then resets its backoff.
 	registered atomic.Bool
+
+	// held are the sandboxes the last completed Synchronize (on heldEpoch)
+	// did not prove, by sandbox ID, with their pod cgroup: they held their
+	// cgroup's proof back. RemovePodSandbox drops one; when the last on a
+	// cgroup goes, the gate is asked to prove the cgroup again
+	// (Gate.ReproveCgroup). The next completed Synchronize replaces them.
+	heldMu    sync.Mutex
+	held      map[string]uint64
+	heldEpoch uint64
 }
 
 // NewPlugin returns the plugin, or ErrNotBuildable while the build constant
@@ -388,7 +409,9 @@ func podName(pod *api.PodSandbox) string {
 type sandboxOutcome struct {
 	err error
 	// cgroup is the sandbox's resolved pod cgroup (0: not resolved);
-	// proven: the pod is Unselected and the gate holds no mark for it.
+	// proven: the pod is Unselected, or Selected, not Strict and with no
+	// section a pod mark holds, and the gate holds no mark for it (its
+	// unmark succeeded).
 	cgroup uint64
 	proven bool
 }
@@ -422,6 +445,14 @@ func stale(results []sandboxpolicy.PodSectionResult, err error) bool {
 // does not make a pod Strict (sandboxpolicy classification, batch 7 F2), so
 // such a pod starts as NotStartGated; next to another section, only that
 // section is gated, and StartGatePods says nothing about http.
+//
+// The handlers that refuse on it (reportSandbox, admitContainer) leave the
+// pod's mark as it is: the handler decides only the sandbox or container it
+// was asked about, and it fails closed. The refresh decides the mark with
+// one rule on both of its paths (integration noPodSections; owner batch 18
+// read fail-closed): a Strict pod with no section and no shape (exec
+// policies only) is unmarked through the shared backoff; one with a shape
+// keeps its mark, which still judges its tasks.
 func strictRefusal(c sandboxpolicy.PodClassification) error {
 	if !c.Strict {
 		return nil
@@ -660,8 +691,9 @@ func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadlin
 			return out
 		}
 		if len(c.Sections) == 0 {
-			// Audit only (a Strict one was refused above): nothing a pod
-			// mark holds; Audit never blocks. An older mark (a Strict one)
+			// Not Strict for the gate (Audit, or an enforce policy whose
+			// only section is http: batch 7 F2; a Strict one was refused
+			// above): nothing a pod mark holds, and it never blocks. An older mark (a Strict one)
 			// goes first, as for an Unselected pod: the pod is never
 			// admitted as not start-gated while it still denies (D9(a);
 			// Copilot #1176 4792357641).
@@ -715,9 +747,10 @@ func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadlin
 // sandbox was classified and every Selected one marked (owner decision
 // D10(a): one Unknown or unmarkable pod fails it, so the plugin does not
 // register and the node refuses creates until it is fixed). Only then does
-// it record the epoch as synced, with proven: the cgroups of Unselected
-// pods the gate holds no mark for (never one a Selected or Unknown sandbox
-// also names).
+// it record the epoch as synced, with proven: the cgroups of the pods that
+// are Unselected, or Selected with no section a pod mark holds and not
+// Strict, that the gate holds no mark for (never one another sandbox that
+// is not proven also names: a Selected, Unknown or dead one).
 func (p *Plugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
 	err := p.synchronize(ctx, p.epoch.Load(), pods, containers)
 	if err == nil {
@@ -763,8 +796,9 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	wg.Wait()
 	proven := map[uint64]bool{}
 	held := map[uint64]bool{}
+	heldBy := map[string]uint64{}
 	var errs []error
-	for _, o := range outcomes {
+	for i, o := range outcomes {
 		if o.err != nil {
 			errs = append(errs, o.err)
 		}
@@ -775,6 +809,7 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 			proven[o.cgroup] = true
 		} else {
 			held[o.cgroup] = true
+			heldBy[pods[i].GetId()] = o.cgroup
 		}
 	}
 	if len(errs) > 0 {
@@ -786,6 +821,9 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	for id := range held {
 		delete(proven, id)
 	}
+	p.heldMu.Lock()
+	p.held, p.heldEpoch = heldBy, epoch
+	p.heldMu.Unlock()
 	p.gate.SetNRISynced(epoch, proven)
 	// With no classification snapshot yet (Config 0: configSeq counts from
 	// the first snapshot) the bound proves nothing: no sequence, so no
@@ -846,6 +884,7 @@ func (p *Plugin) RemovePodSandbox(ctx context.Context, pod *api.PodSandbox) erro
 	}
 	sb, _ := p.gate.Sandbox(pod)
 	last, err := p.gate.ReleaseSandbox(ctx, sb, deadline)
+	p.reproveAfter(sb)
 	// The pod's status goes with its last sandbox, whatever the release
 	// answers (F7): S2 retries a failed unbind on its own. A surviving
 	// sandbox keeps it (CodeRabbit #1176 4810415652).
@@ -859,6 +898,26 @@ func (p *Plugin) RemovePodSandbox(ctx context.Context, pod *api.PodSandbox) erro
 		return reply(fmt.Errorf("start gate: RemovePodSandbox %s: %v", podName(pod), err))
 	}
 	return nil
+}
+
+// reproveAfter drops a removed sandbox from the ones the last Synchronize
+// held (Plugin.held), and asks the gate to prove its cgroup again when it
+// was the last of them on that cgroup (Gate.ReproveCgroup). The sandbox is
+// tombstoned, whatever its release answered: it runs nothing. Any other
+// sandbox of the cgroup was proven, or joined after Synchronize (its own
+// mark is this run's).
+func (p *Plugin) reproveAfter(sb Sandbox) {
+	p.heldMu.Lock()
+	cgroup, ok := p.held[sb.ID]
+	delete(p.held, sb.ID)
+	last := ok && !slices.Contains(slices.Collect(maps.Values(p.held)), cgroup)
+	epoch := p.heldEpoch
+	p.heldMu.Unlock()
+	if !last {
+		return
+	}
+	sb.CgroupID, sb.CgroupPath = cgroup, ""
+	p.gate.ReproveCgroup(epoch, sb)
 }
 
 // ContainerInPodCgroup reports whether the container would not get a cgroup
