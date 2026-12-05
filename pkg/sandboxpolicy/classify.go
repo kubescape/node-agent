@@ -3,11 +3,12 @@ package sandboxpolicy
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 
+	filepolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_file/policy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -78,6 +79,9 @@ func (c *Controller) publishClassifySnap(built *configBuild) {
 	reconciled := built != nil
 	snap := &classifySnap{configSeq: c.configSeq, configError: c.configError, clusterCIDRs: c.clusterCIDRs}
 	if prev != nil {
+		// A copy by value: the new snapshot shares prev's maps and policy
+		// slice. That is safe only because no snapshot is modified after
+		// publication (translated builds a new slice); keep it so.
 		snap.pod = prev.pod
 	}
 	if c.configError == nil {
@@ -176,7 +180,9 @@ type PodClassification struct {
 	Sections map[string]SectionPlan
 	// Exec: a selecting policy has exec rules (an exec section or sources).
 	Exec bool
-	// Strict: a selecting policy enforces (gateStrict).
+	// Strict: a selecting policy is gate-Strict (gateStrict): an enforce
+	// policy other than an http-only one, or an Audit policy that overrides
+	// a rule or default of a section other than http to enforce.
 	Strict bool
 	Shape  PodShape
 	// Policies are the identities of the policies that select a container
@@ -542,13 +548,8 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 		// The snapshot's network and file documents stay private: the
 		// returned plan holds copies (CodeRabbit 4803846279).
 		for i := range plan.Policies {
-			var err error
-			if plan.Policies[i].Network, err = cloneJSON(plan.Policies[i].Network); err == nil {
-				plan.Policies[i].File, err = cloneJSON(plan.Policies[i].File)
-			}
-			if err != nil {
-				return unknown("section %s: copying policy %s: %v", sec.name, plan.Policies[i].Identity.Name, err)
-			}
+			plan.Policies[i].Network = plan.Policies[i].Network.deepCopy()
+			plan.Policies[i].File = plan.Policies[i].File.deepCopy()
 		}
 		plan.Revision = digest(plan.Policies)
 		strict := slices.ContainsFunc(plan.Policies, func(p CompiledPolicy) bool {
@@ -557,7 +558,7 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 		// The plan holds this section only, so only it can be named. Every
 		// selecting policy is valid here (an errored one in scope made the
 		// pod Unknown above), so its overrides are known.
-		gate, known := gateStrictSections(plan, validSpecs(snap.policies), nil)
+		gate, known := gateStrictSections(plan, validSpecs(snap.policies), nil, nil)
 		if !known {
 			return unknown("section %s: a policy's overrides are not known", sec.name)
 		}
@@ -567,22 +568,77 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 	return out
 }
 
-// cloneJSON returns a deep copy of *v through its JSON form, or nil for nil.
-// It suits the section documents (NetworkPlan, FilePlan), whose fields are
-// all exported and JSON-tagged, so the copy is complete.
-func cloneJSON[T any](v *T) (*T, error) {
+// deepCopy returns a copy of p that shares no memory with it, or nil for nil.
+// A typed copy, not a JSON round trip: ClassifyPod copies every network and
+// file document of a Selected pod on the NRI path, where the round trip cost
+// about 0.2 ms and 1000 allocations per 128-rule pair. TestPlanDeepCopy
+// fills every field by reflection, so a field added to the documents without
+// a copy here fails it.
+func (p *NetworkPlan) deepCopy() *NetworkPlan {
+	if p == nil {
+		return nil
+	}
+	out := *p
+	e := &out.Egress.Policy.Egress
+	e.DefaultOrigin = clonePtr(e.DefaultOrigin)
+	e.Rules = slices.Clone(e.Rules)
+	for i := range e.Rules {
+		r := &e.Rules[i]
+		r.Origin = clonePtr(r.Origin)
+		r.CIDRs, r.Except, r.Ports = slices.Clone(r.CIDRs), slices.Clone(r.Except), slices.Clone(r.Ports)
+	}
+	out.Report.Degraded = slices.Clone(out.Report.Degraded)
+	out.Report.NotEnforced = slices.Clone(out.Report.NotEnforced)
+	return &out
+}
+
+// deepCopy returns a copy of p that shares no memory with it, or nil for nil
+// (see NetworkPlan.deepCopy).
+func (p *FilePlan) deepCopy() *FilePlan {
+	if p == nil {
+		return nil
+	}
+	out := *p
+	f := &out.Doc.Policy.File
+	if f.Defaults != nil {
+		defaults := make(map[string]filepolicy.Default, len(f.Defaults))
+		for k, d := range f.Defaults {
+			d.Origin = clonePtr(d.Origin)
+			defaults[k] = d
+		}
+		f.Defaults = defaults
+	}
+	f.Rules = slices.Clone(f.Rules)
+	for i := range f.Rules {
+		r := &f.Rules[i]
+		r.Origin = clonePtr(r.Origin)
+		r.Access, r.Paths, r.Except = slices.Clone(r.Access), slices.Clone(r.Paths), slices.Clone(r.Except)
+	}
+	out.Report.Degraded = slices.Clone(out.Report.Degraded)
+	out.Report.NotEnforced = slices.Clone(out.Report.NotEnforced)
+	return &out
+}
+
+// deepCopy returns a copy of the plan that shares no memory with it.
+func (p Plan) deepCopy() Plan {
+	out := p
+	out.GateStrict = maps.Clone(p.GateStrict)
+	out.Policies = slices.Clone(p.Policies)
+	for i := range out.Policies {
+		c := &out.Policies[i]
+		c.Exec = *c.Exec.DeepCopy()
+		c.Privilege = c.Privilege.DeepCopy()
+		c.Network, c.File = c.Network.deepCopy(), c.File.deepCopy()
+	}
+	return out
+}
+
+func clonePtr[T any](v *T) *T {
 	if v == nil {
-		return nil, nil
+		return nil
 	}
-	data, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	out := new(T)
-	if err := json.Unmarshal(data, out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	out := *v
+	return &out
 }
 
 // gateStrict reports whether p makes a pod it selects Strict for the start
@@ -595,14 +651,16 @@ func cloneJSON[T any](v *T) (*T, error) {
 // rule Strict (fenceCandidate, igbackend.ExecFenceMode).
 //
 // p.spec is the spec after expandIdentity, which removes the identity
-// section: whether it had one and what it requested is in p.identityStatus.
-// An identity section counts even when it expands to nothing (a deny default
-// only).
+// section (s.Identity is always nil here): whether it had one, recorded
+// before the removal, and what it requested are in p.identityStatus. An
+// identity section counts even when it expands to nothing (a deny default
+// only), so an enforce policy with identity, alone or next to http, is
+// Strict; with no section a pod mark holds, the gate refuses its pod (D1).
 func (p desiredPolicy) gateStrict() bool {
 	s := p.spec
 	switch s.Mode {
 	case api.ModeEnforce:
-		httpOnly := s.HTTP != nil && s.Exec == nil && s.File == nil && s.Network == nil && s.Privilege == nil && s.Identity == nil && !p.identityStatus.Section && len(s.Sources) == 0
+		httpOnly := s.HTTP != nil && s.Exec == nil && s.File == nil && s.Network == nil && s.Privilege == nil && !p.identityStatus.Section && len(s.Sources) == 0
 		return !httpOnly
 	case api.ModeAudit:
 		return p.identityStatus.EnforceOverride || slices.ContainsFunc([]string{sectionExec, SectionPrivilege, SectionNetwork, SectionFile}, func(section string) bool {

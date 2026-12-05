@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	filepolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_file/policy"
+	netpolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_network/policy"
 	"github.com/kubescape/node-agent/pkg/watcher"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -448,8 +450,11 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 	containerPlans := map[types.UID][]Plan{}
 	failed := map[types.UID]bool{}
 	keep := map[types.UID]bool{}
+	// stale: policy versions that a plan of this call holds from podLastGood
+	// rather than compiled from the snapshot (policyOverrides).
+	stale := map[PolicyIdentity]bool{}
 	for _, b := range containers {
-		plan, state := podContainerPlan(policies, classes, classErrors, networkPlans, filePlans, lastGood[b.PodUID].Policies, b)
+		plan, state := podContainerPlan(policies, classes, classErrors, networkPlans, filePlans, lastGood[b.PodUID].Policies, b, stale)
 		if state == podPlanKeep {
 			keep[b.PodUID] = true
 		}
@@ -467,7 +472,7 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 	pods := map[types.UID]Plan{}
 	for uid, plans := range containerPlans {
 		if plan := podPlan(plans); len(plan.Policies) > 0 {
-			gate, known := gateStrictSections(plan, specs, c.podOverrides)
+			gate, known := gateStrictSections(plan, specs, c.podOverrides, stale)
 			if !known {
 				// A kept version whose overrides are not recorded:
 				// neither raise nor lower the pod's class on a guess.
@@ -486,17 +491,25 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 		pods[uid] = Plan{} // incomplete input: keep the current binding
 		if plan, ok := lastGood[uid]; ok {
 			next[uid] = plan
+			for _, p := range plan.Policies {
+				stale[p.Identity] = true
+			}
 		}
 	}
 	overrides := map[PolicyIdentity]map[string]bool{}
 	for _, plan := range next {
 		for _, p := range plan.Policies {
-			if o, ok := policyOverrides(p, specs, c.podOverrides); ok {
+			if o, ok := policyOverrides(p, specs, c.podOverrides, stale); ok {
 				overrides[p.Identity] = o
 			}
 		}
 	}
 	c.podLastGood, c.podOverrides = next, overrides
+	// The caller gets copies: a plan shares its policies with podLastGood
+	// and its documents with the snapshot (CodeRabbit 4805356433).
+	for uid, plan := range pods {
+		pods[uid] = plan.deepCopy()
+	}
 	return pods, snap.configSeq, true
 }
 
@@ -515,19 +528,26 @@ func validSpecs(policies []desiredPolicy) map[PolicyIdentity]api.PolicySpec {
 // policyOverrides returns the sections of p's policy version that it
 // overrides to enforce (enforceOverride): from its valid spec in the
 // snapshot and as recorded in known while that version was valid. false
-// when neither has p's version.
-func policyOverrides(p CompiledPolicy, specs map[PolicyIdentity]api.PolicySpec, known map[PolicyIdentity]map[string]bool) (map[string]bool, bool) {
+// when neither has p's version. stale names the versions that a plan holds
+// from podLastGood (nil: none).
+func policyOverrides(p CompiledPolicy, specs map[PolicyIdentity]api.PolicySpec, known map[PolicyIdentity]map[string]bool, stale map[PolicyIdentity]bool) (map[string]bool, bool) {
 	recorded, wasRecorded := known[p.Identity]
 	spec, ok := specs[p.Identity]
 	if !ok {
 		return recorded, wasRecorded
 	}
+	if !stale[p.Identity] {
+		// Every plan holds the version compiled from this spec: its
+		// overrides are the spec's, and the record shrinks to them once a
+		// rejected replacement is fixed.
+		recorded = nil
+	}
 	// The record and the current spec together: at one identity (no
 	// generation bump), a replacement spec that does not compile leaves the
 	// recorded version in the plan, and its overrides must not be dropped
-	// by the rejected spec (CodeRabbit 4803846302). Either content may be
-	// what the plan holds, so the union never makes a section less Strict
-	// than what it enforces.
+	// by the rejected spec (CodeRabbit 4803846302). While a plan holds that
+	// version (stale), either content may be what a plan holds, so the union
+	// never makes a section less Strict than what it enforces.
 	//
 	// Every section of the spec, not only the parts p kept: podPlan strips
 	// a section per pod, and the record is per policy version, shared by
@@ -553,10 +573,10 @@ func policyOverrides(p CompiledPolicy, specs map[PolicyIdentity]api.PolicySpec, 
 // valid (policyOverrides), never as a guess: when a plan policy's overrides
 // are not known, known is false and the caller decides nothing from the
 // result. http has no section here (F2). nil when no section is named.
-func gateStrictSections(plan Plan, specs map[PolicyIdentity]api.PolicySpec, recorded map[PolicyIdentity]map[string]bool) (gate map[string]bool, known bool) {
+func gateStrictSections(plan Plan, specs map[PolicyIdentity]api.PolicySpec, recorded map[PolicyIdentity]map[string]bool, stale map[PolicyIdentity]bool) (gate map[string]bool, known bool) {
 	overrides := make([]map[string]bool, len(plan.Policies))
 	for i, p := range plan.Policies {
-		o, ok := policyOverrides(p, specs, recorded)
+		o, ok := policyOverrides(p, specs, recorded, stale)
 		if !ok {
 			return nil, false
 		}
@@ -570,7 +590,7 @@ func gateStrictSections(plan Plan, specs map[PolicyIdentity]api.PolicySpec, reco
 				continue
 			}
 			enforced = enforced || p.Mode == api.ModeEnforce
-			override = override || overrides[i][sec.name]
+			override = override || overrides[i][sec.name] || servesEnforce(p, sec.name)
 		}
 		if override && !enforced {
 			if out == nil {
@@ -580,6 +600,39 @@ func gateStrictSections(plan Plan, specs map[PolicyIdentity]api.PolicySpec, reco
 		}
 	}
 	return out, true
+}
+
+// servesEnforce reports whether the network or file document that p serves
+// enforces anything: its mode, or a rule or default overridden to enforce.
+// It reads the document, not a spec: while binding discovery fails, the
+// snapshot keeps the translations of the last reconcile (podInputs) while
+// the policies move on, so a same-identity replacement that drops an
+// override is served with the old, still enforcing document. A section is
+// never left non-Strict while its served document enforces (Copilot
+// 4811715164). The privilege part is the spec's own section, which
+// policyOverrides reads.
+func servesEnforce(p CompiledPolicy, section string) bool {
+	const enforce = string(api.RuleEnforce)
+	switch section {
+	case SectionNetwork:
+		if n := p.Network; n != nil {
+			e := n.Egress.Policy.Egress
+			return n.Egress.Policy.Mode == enforce || e.DefaultMode == enforce || slices.ContainsFunc(e.Rules, func(r netpolicy.Rule) bool { return r.Mode == enforce })
+		}
+	case SectionFile:
+		if f := p.File; f != nil {
+			fs := f.Doc.Policy.File
+			if f.Doc.Policy.Mode == enforce || slices.ContainsFunc(fs.Rules, func(r filepolicy.Rule) bool { return r.Mode == enforce }) {
+				return true
+			}
+			for _, d := range fs.Defaults {
+				if d.Mode == enforce {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // podPlan keeps, from the container plans of one pod, each section whose
@@ -632,14 +685,16 @@ const (
 // class error, does not compile) keeps its version in lastGood (the pod's last
 // plan), or is left out. Too many policies keep the current binding
 // (podPlanKeep). A policy with sources depends on the ContainerProfile, which
-// only the container binding resolves: no pod binding (podPlanNone).
-func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, classErrors map[string]error, networkPlans map[types.UID]*NetworkPlan, filePlans map[types.UID]*FilePlan, lastGood []CompiledPolicy, b Binding) (Plan, podPlanState) {
+// only the container binding resolves: no pod binding (podPlanNone). It adds
+// to stale each version it keeps from lastGood.
+func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, classErrors map[string]error, networkPlans map[types.UID]*NetworkPlan, filePlans map[types.UID]*FilePlan, lastGood []CompiledPolicy, b Binding, stale map[PolicyIdentity]bool) (Plan, podPlanState) {
 	var plan Plan
 	selected := 0
 	keepLastGood := func(p desiredPolicy) {
 		for _, previous := range lastGood {
 			if previous.Identity.UID == p.identity.UID {
 				plan.Policies = append(plan.Policies, previous)
+				stale[previous.Identity] = true
 				return
 			}
 		}

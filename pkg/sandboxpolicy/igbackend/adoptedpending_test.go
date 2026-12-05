@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/ebpf/gadgets/common/enforcement"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 )
 
 // TestAdoptedPending (Copilot #1176 4802130614, part B): the read-back of a
@@ -29,6 +30,23 @@ func TestAdoptedPending(t *testing.T) {
 	if _, err := b.AdoptedPending(0, time.Now().Add(time.Minute)); err == nil {
 		t.Fatal("an unresolved cgroup while a Strict mark remains answered")
 	}
+	// A cgroup this run holds (a pod record) is not an adopted mark this
+	// run does not hold, even while the instance still lists an adopted
+	// Strict pending entry on it (the holds exclusion).
+	held := uint64(podCgroup + 2)
+	heldMark := strictMark
+	heldMark.Container.CgroupID = held
+	i.entries[held], i.adopted[held] = heldMark, true
+	b.pods["held"] = &podBinding{pod: sandboxpolicy.PodBinding{PodUID: "held", CgroupID: held}}
+	if strict, err := b.AdoptedPending(held, time.Now().Add(time.Minute)); strict || err != nil {
+		t.Fatalf("a held cgroup with an adopted Strict pending entry: %v %v", strict, err)
+	}
+	delete(b.pods, "held")
+	if strict, err := b.AdoptedPending(held, time.Now().Add(time.Minute)); !strict || err != nil {
+		t.Fatalf("fixture: the same entry, not held: %v %v", strict, err)
+	}
+	delete(i.entries, held)
+	delete(i.adopted, held)
 	// Synchronize proves the pod: keepPending drops the mark.
 	b.SetStartGate(true)
 	b.SetNRISynced(1, map[uint64]bool{podCgroup: true})

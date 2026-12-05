@@ -41,7 +41,8 @@ func cgroupID(root, rel string) (uint64, error) {
 // readPauseCgroup runs read (the pause process's /proc/<pid>/cgroup) under a
 // pidfd taken before it, and refuses the result when the process exited
 // meanwhile: its PID may then name another process. The pidfd is taken in
-// node-agent's PID namespace, which is the host's (hostPID).
+// node-agent's PID namespace, which HostPIDNamespace proves is the one of
+// the procfs at procRoot.
 func readPauseCgroup(pid uint32, read func() ([]byte, error)) (data []byte, err error) {
 	if pid == 0 {
 		return nil, fmt.Errorf("no PID")
@@ -66,7 +67,10 @@ func readPauseCgroup(pid uint32, read func() ([]byte, error)) (data []byte, err 
 }
 
 // HostPIDNamespace checks that procRoot is a procfs of node-agent's own PID
-// namespace: procRoot/self resolves to os.Getpid(), and the NSpid line of
+// namespace. procRoot itself must be a procfs (statfs PROC_SUPER_MAGIC): a
+// plain directory with a crafted self link and self/status would pass the
+// file checks below (rev-a, Copilot #1176 round 8 LOW 1). Then
+// procRoot/self resolves to os.Getpid(), and the NSpid line of
 // procRoot/self/status, which lists this process's PIDs from the procfs's
 // own PID namespace down to the process's, has exactly one level, that
 // PID. A procfs of an ancestor namespace lists more levels even when the
@@ -75,14 +79,25 @@ func readPauseCgroup(pid uint32, read func() ([]byte, error)) (data []byte, err 
 // #1176 4800270766). NSpid needs no access to another process (unlike
 // procRoot/1/ns/pid). A procfs that cannot prove it (no NSpid) is refused.
 // readPauseCgroup takes its pidfd in node-agent's PID namespace and reads
-// through procRoot, so both must name the same processes (hostPID). S5
-// calls it before it wires the pod cgroup resolver, and again at every NRI
+// through procRoot, so both must name the same processes. It proves "the
+// procfs at procRoot is of node-agent's own namespace"; that this is the
+// node's (containerd's, whose PIDs NRI reports) rests on procRoot being
+// host.HostRoot/proc, a hostPath mount of the node's /proc. S5 calls it
+// before it wires the pod cgroup resolver, and again at every NRI
 // registration.
 func HostPIDNamespace(procRoot string) error {
+	var fs unix.Statfs_t
+	if err := unix.Statfs(procRoot, &fs); err != nil {
+		return fmt.Errorf("statfs %s: %w", procRoot, err)
+	}
+	if fs.Type != unix.PROC_SUPER_MAGIC {
+		return fmt.Errorf("%s is not a procfs (filesystem type %#x): cannot prove it is node-agent's PID namespace", procRoot, fs.Type)
+	}
 	return samePIDNamespace(procRoot)
 }
 
-// samePIDNamespace is HostPIDNamespace.
+// samePIDNamespace is HostPIDNamespace's proof from procRoot's files, once
+// procRoot is known to be a procfs.
 func samePIDNamespace(procRoot string) error {
 	pid := strconv.Itoa(os.Getpid())
 	self, err := os.Readlink(filepath.Join(procRoot, "self"))

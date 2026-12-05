@@ -122,6 +122,15 @@ ig-product-commit:
 check-product-images:
 	GOWORK=off GOFLAGS= CGO_ENABLED=0 go run ./cmd/check-product-images tracers.tar
 
+# Check the privilege, network and file section images only. It needs no
+# product images, so it also runs on the tracers.tar of
+# `make gadgets SKIP_PRODUCT_IMAGES=1` (the unit-test job): a gadget source
+# change without a pin rotation fails it. The cheap guard without a build is
+# TestSectionSourcesMatchPins (pkg/sandboxpolicy/igbackend).
+.PHONY: check-section-images
+check-section-images:
+	GOWORK=off GOFLAGS= CGO_ENABLED=0 go run ./cmd/check-product-images -sections tracers.tar
+
 gadgets: $(if $(SKIP_PRODUCT_IMAGES),,product-images)
 	$(foreach img,$(KUBESCAPE_GADGETS),$(MAKE) -C ./pkg/ebpf/gadgets/$(img) build IMAGE=$(img) TAG=latest || exit 1;)
 	$(foreach img,$(BUILT_GADGETS),$(MAKE) -C ./pkg/ebpf/gadgets/$(img) build IMAGE=ghcr.io/inspektor-gadget/gadget/$(img) TAG=$(VERSION);)
