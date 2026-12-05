@@ -1984,6 +1984,21 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 		current.pendingUnbind, current.unmarkFrom = false, nil
 		current.advance(&seq)
 		reclaimed = true
+		if !current.pendingMark && current.bindPending {
+			// A record EnsurePodBound had moved to its slot: the owed unbind
+			// removed that entry, so nothing of it is bound. It becomes a
+			// pending mark of its own class, not bound (bindPending), which
+			// the path below writes as the mark's plan and a later MarkPod
+			// writes again if this write fails; status never confirms it
+			// meanwhile: a pending mark is always faulted (BoundPodPlans),
+			// and EnsurePodBound decides confirmed again when it moves the
+			// mark to its slot (Copilot #1178 4812045908).
+			current.strict = b.class(current)
+			if len(current.policies) == 0 {
+				current.policies = b.combinations[current.combination]
+			}
+			current.pendingMark = true
+		}
 	}
 	if current == nil {
 		if last, ok := b.removed[pod.CgroupID]; ok && !seq.Admits(last, false, true) {

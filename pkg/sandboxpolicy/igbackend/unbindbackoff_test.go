@@ -396,3 +396,64 @@ func TestCR1178ReclaimAtTheRemovalsSequenceNeedsTheSameSet(t *testing.T) {
 		})
 	}
 }
+
+// TestCR1178ReclaimOfASlotBoundRecord (Copilot #1178 4812045908): the
+// Audit-marked pod was moved to its slot (EnsurePodBound) before its
+// unmark failed in the kernel, and it is informer-missed: the refreshes at
+// advancing sequences never list it. NRI reclassifies it Strict mid-backoff:
+//   - with the kernel's bind still failing, each Strict MarkPod is refused
+//     and status never confirms the pod (no Pending Strict either), but the
+//     record stays a pending mark to write;
+//   - once the kernel recovers, the next Strict MarkPod writes the mark.
+func TestCR1178ReclaimOfASlotBoundRecord(t *testing.T) {
+	ctx := context.Background()
+	b, e := newGate(t)
+	i := e.last()
+	b.SetStartGate(true)
+	clock := time.Unix(1_000_000, 0)
+	b.now = func() time.Time { return clock }
+	mustMark(t, b, privAuditPlan, seq(5, 5))
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	if p := b.pods["u"]; p == nil || p.pendingMark {
+		t.Fatalf("setup: the record is not on its slot: %+v", p)
+	}
+	i.unbindErr = errors.New("unbind")
+	if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
+		t.Fatal("setup: the unbind fails")
+	}
+	for s := uint64(7); s <= 11; s++ {
+		_ = b.BindPodsAt(ctx, nil, seq(s, s))
+	}
+	if p := b.pods["u"]; p == nil || p.unbindFails != 2 || !clock.Before(p.unbindRetryAt) {
+		t.Fatalf("setup: the removal is not waiting on its schedule: %+v", p)
+	}
+	i.unbindErr = nil
+	i.bindErr = map[uint64]error{podCgroup: errors.New("map full")}
+	for s := uint64(12); s <= 14; s++ {
+		if err := b.MarkPod(ctx, gatePod(strictPlan), seq(s, s)); err == nil {
+			t.Fatalf("a Strict mark at %d while the kernel bind fails was accepted", s)
+		}
+		if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State == sandboxpolicy.PodSectionConfirmed || c.State == sandboxpolicy.PodSectionPending {
+			t.Fatalf("status at %d with nothing written: %+v", s, c)
+		}
+		if confirmed, _ := b.BoundPodPlans(); len(confirmed) != 0 {
+			t.Fatalf("the node status confirms a pod with nothing written at %d", s)
+		}
+		if p := b.pods["u"]; p == nil || !p.pendingMark || !p.bindPending || p.pendingUnbind {
+			t.Fatalf("the reclaimed record at %d is not a pending mark to write: %+v", s, p)
+		}
+		_ = b.BindPodsAt(ctx, nil, seq(s, s)) // an informer-missed refresh
+	}
+	i.bindErr = nil
+	if err := b.MarkPod(ctx, gatePod(strictPlan), seq(15, 15)); err != nil {
+		t.Fatalf("the Strict mark after the kernel recovered: %v, want it written", err)
+	}
+	if entry, ok := i.entries[podCgroup]; !ok || entry.Slot != enforcement.PendingSlot || !entry.Strict {
+		t.Fatalf("no Strict pending mark in the kernel: %+v (present %v)", entry, ok)
+	}
+	if c := b.ConfirmPod("u", podCgroup, strictPlan); c.State != sandboxpolicy.PodSectionPending || !c.Strict {
+		t.Fatalf("ConfirmPod after the Strict mark: %+v", c)
+	}
+}
