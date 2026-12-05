@@ -564,15 +564,16 @@ func planKey(c sandboxpolicy.PodClassification) string {
 // HoldUntilConfirmed is the create hold: it moves the pod to its record's
 // plan's slot (PodGate.EnsurePodBound) and reads back each section against
 // the caller's own classification (PodGate.ConfirmPod), again every
-// holdRetry, until every section is Confirmed or the deadline passes. It
-// returns the last confirmations it read, with errWorkDeadline (joined with
-// the last bind errors) when not every section was Confirmed by then; no
-// confirmations, with errCommittedAfterRead, when a write that may change
-// the pod's plan landed after that read (a refresh's bind, a mark or an
-// unmark: gatePod.commits), one is still outstanding (podGate.writing: it
-// may already have replaced the mark), or the pod was released meanwhile.
-// The
-// caller decides from the confirmations (a Strict create needs Confirmed,
+// holdRetry, until every section is Confirmed or the deadline passes. A
+// read-back is current while no write that may change the pod's plan (a
+// refresh's bind, a mark or an unmark: gatePod.commits) landed after it,
+// none is still outstanding (podGate.writing: it may already have replaced
+// the mark), and the pod was not released. It returns an all-Confirmed
+// read-back only while it is current, and reads again otherwise (PR #1231
+// Copilot 4812211330). At the deadline it returns the last read-back with
+// errWorkDeadline (joined with the last bind errors), or none, with
+// errCommittedAfterRead, when that read-back is not current. The caller
+// decides from the confirmations (a Strict create needs Confirmed,
 // or Pending with Strict).
 func (g *podGate) HoldUntilConfirmed(ctx context.Context, uid types.UID, sandboxID string, c sandboxpolicy.PodClassification, deadline time.Time) ([]sandboxpolicy.PodSectionConfirmation, error) {
 	if deadline.IsZero() {
@@ -590,15 +591,19 @@ func (g *podGate) HoldUntilConfirmed(ctx context.Context, uid types.UID, sandbox
 	// a write of the pod's plan landed after it (CodeRabbit #1176
 	// 4810415638): the caller refuses then. The window is the pause
 	// between two reads (holdRetry) plus one job.
+	// current reports whether the last read-back is still the plan in
+	// force: no write of the pod's plan landed after it or is running, and
+	// the entry is the same, not released. Every return of a read-back
+	// checks it (PR #1231 Copilot 4812211330).
+	current := func() bool {
+		g.podMu.Lock()
+		defer g.podMu.Unlock()
+		return g.pods[uid] == stamp.entry && stamp.entry != nil && !stamp.entry.released && stamp.entry.commits == stamp.commits && g.writing[uid] == 0
+	}
 	unconfirmed := func(err error) ([]sandboxpolicy.PodSectionConfirmation, error) {
 		errs := append([]error{err}, bindErrs...)
-		if last != nil {
-			g.podMu.Lock()
-			current := g.pods[uid] == stamp.entry && stamp.entry != nil && !stamp.entry.released && stamp.entry.commits == stamp.commits && g.writing[uid] == 0
-			g.podMu.Unlock()
-			if !current {
-				return nil, errors.Join(append([]error{errCommittedAfterRead}, errs...)...)
-			}
+		if last != nil && !current() {
+			return nil, errors.Join(append([]error{errCommittedAfterRead}, errs...)...)
 		}
 		return last, errors.Join(errs...)
 	}
@@ -649,7 +654,10 @@ func (g *podGate) HoldUntilConfirmed(ctx context.Context, uid types.UID, sandbox
 				bindErrs = append(bindErrs, replyError(r.Err))
 			}
 		}
-		if len(last) > 0 && !slices.ContainsFunc(last, func(c sandboxpolicy.PodSectionConfirmation) bool { return c.State != sandboxpolicy.PodSectionConfirmed }) {
+		// Confirmed is admitted only while it is still current; otherwise
+		// it is read again after the pause, and at the deadline the hold
+		// refuses (unconfirmed).
+		if len(last) > 0 && !slices.ContainsFunc(last, func(c sandboxpolicy.PodSectionConfirmation) bool { return c.State != sandboxpolicy.PodSectionConfirmed }) && current() {
 			return last, nil
 		}
 		wait := time.NewTimer(min(holdRetry, time.Until(deadline)))

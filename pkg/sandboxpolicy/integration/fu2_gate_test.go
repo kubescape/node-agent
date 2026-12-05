@@ -1038,3 +1038,80 @@ func TestFU2ReproveBusyGateStaysQueued(t *testing.T) {
 		}
 	}
 }
+
+// fu2StaleConfirmBackend commits the pod (as a refresh's bind returning),
+// or starts a write of it and leaves it running, after the first
+// read-backs (stale of them), once the read is done and before the hold
+// uses it.
+type fu2StaleConfirmBackend struct {
+	*fakeGateBackend
+	gate   *podGate
+	stale  int
+	start  bool // start a write that stays running, instead of a commit
+	reads  int
+	opened bool
+}
+
+func (b *fu2StaleConfirmBackend) ConfirmPod(uid types.UID, cgroupID uint64, plan sandboxpolicy.Plan) []sandboxpolicy.PodSectionConfirmation {
+	res := b.fakeGateBackend.ConfirmPod(uid, cgroupID, plan)
+	b.reads++
+	if b.reads <= b.stale {
+		pods := []sandboxpolicy.PodBinding{{PodUID: uid}}
+		if b.start {
+			if !b.opened {
+				b.gate.beginWrites(pods)
+				b.opened = true
+			}
+		} else {
+			b.gate.afterBind(pods, b.gate.releases)
+		}
+	}
+	return res
+}
+
+// TestFU2ConfirmedHoldIsCurrent (PR #1231 Copilot 4812211330): a Confirmed
+// read-back is admitted only while it is current. A commit that lands after
+// the read and before the hold uses it makes the hold read again (admitted
+// on the fresh read); one after every read, or a write still running,
+// refuses at the deadline with no confirmations.
+func TestFU2ConfirmedHoldIsCurrent(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stale     int
+		start     bool
+		wantReads int // at least
+		admitted  bool
+	}{
+		{name: "current", wantReads: 1, admitted: true},
+		{name: "a commit after the first read", stale: 1, wantReads: 2, admitted: true},
+		{name: "a commit after every read", stale: 1 << 30, wantReads: 2},
+		{name: "a write still running", stale: 1 << 30, start: true, wantReads: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &fu2StaleConfirmBackend{fakeGateBackend: newFakeGateBackend(), stale: tc.stale, start: tc.start}
+			g := newPodGate(t.Context(), b, nil)
+			b.gate = g
+			c := selected(sandboxpolicy.Seq{Config: 1, Input: 1}, gatePolicy("p1", api.ModeEnforce))
+			if _, err := g.JoinAndMark(t.Context(), testSandbox("sb1"), c, soon()); err != nil {
+				t.Fatal(err)
+			}
+			confs, err := g.HoldUntilConfirmed(t.Context(), "pod-uid", "sb1", c, time.Now().Add(150*time.Millisecond))
+			g.wait()
+			if b.opened {
+				b.gate.endWrites([]sandboxpolicy.PodBinding{{PodUID: "pod-uid"}})
+			}
+			if b.count("ConfirmPod") < tc.wantReads {
+				t.Fatalf("%d read-backs, want at least %d", b.count("ConfirmPod"), tc.wantReads)
+			}
+			if tc.admitted {
+				if err != nil || len(confs) != 1 || confs[0].State != sandboxpolicy.PodSectionConfirmed {
+					t.Fatalf("hold: %+v %v, want Confirmed", confs, err)
+				}
+				return
+			}
+			if len(confs) != 0 || !errors.Is(err, errCommittedAfterRead) {
+				t.Fatalf("hold: %+v %v, want no confirmations and errCommittedAfterRead", confs, err)
+			}
+		})
+	}
+}
