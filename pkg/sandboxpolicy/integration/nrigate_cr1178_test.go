@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,5 +196,58 @@ func TestCR1178GenerationBumpRetriesAtOnce(t *testing.T) {
 	changed.SetGeneration(3)
 	if c, tries := refresh(changed); planKey(c) == planKey(before) || tries != 1 {
 		t.Fatalf("generation 3, same shape, new section content: digest changed %v, %d MarkPod; want a new digest tried at once", planKey(c) != planKey(before), tries)
+	}
+}
+
+// cr1178MixedBackend answers every MarkPod, while mixed is set, with a stale
+// privilege section followed by a network section that failed to write.
+type cr1178MixedBackend struct {
+	*nriTestBackend
+	mixed atomic.Bool
+}
+
+func (b *cr1178MixedBackend) MarkPod(ctx context.Context, pod sandboxpolicy.PodBinding, seq sandboxpolicy.Seq) []sandboxpolicy.PodSectionResult {
+	res := b.nriTestBackend.MarkPod(ctx, pod, seq)
+	if !b.mixed.Load() {
+		return res
+	}
+	return []sandboxpolicy.PodSectionResult{
+		{Section: sandboxpolicy.SectionPrivilege, Err: fmt.Errorf("privilege pod %s: %w", pod.PodUID, sandboxpolicy.ErrStaleSequence)},
+		{Section: sandboxpolicy.SectionNetwork, Err: errors.New("network: instance not ready")},
+	}
+}
+
+// TestCR1178MixedSectionsStillBackOff (Copilot #1178 4811386257, CodeRabbit
+// 4811426290): a reclassification mark whose first section is refused as
+// stale and whose second fails to write is a real failure: it backs off
+// (two tries with no time passing, then none), instead of taking the
+// stale-only exemption on the first error alone.
+func TestCR1178MixedSectionsStillBackOff(t *testing.T) {
+	s, inner := nriTestService(t)
+	c3UsePolicies(t, s, inner.fakeGateBackend, c3Policy("audit", "audit", "chroot", nil))
+	backend := &cr1178MixedBackend{nriTestBackend: inner}
+	s.backend = backend
+	n := readyNRIGate(t, s, inner)
+	s.nriGate = n
+	v4Clock(n)
+	req := sandboxpolicy.ClassifyRequest{Pod: sandboxpolicy.NRIPod{UID: "pod-uid", Namespace: "ns", Name: "pod"}}
+	sb, err := n.Sandbox(nriTestPod("sb1", 42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.JoinAndMark(t.Context(), sb, n.Classify(t.Context(), req), soon()); err != nil {
+		t.Fatal(err)
+	}
+	c3UsePolicies(t, s, inner.fakeGateBackend, c3Policy("audit", "audit", "mount", nil))
+	s.inputEpoch.Add(1)
+	c := n.Classify(t.Context(), req)
+	s.podSeq = &c.Seq
+	backend.mixed.Store(true)
+	before := inner.count("MarkPod")
+	for range 5 {
+		s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
+	}
+	if got, p := inner.count("MarkPod")-before, v4Payload(n); got != 2 || p.fails != 2 {
+		t.Fatalf("5 refreshes with a stale and a failed section: %d MarkPod, payload fails %d; want 2, 2 (backed off)", got, p.fails)
 	}
 }

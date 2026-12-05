@@ -874,9 +874,13 @@ func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]boo
 			if len(c.Sections) > 0 {
 				var results []sandboxpolicy.PodSectionResult
 				results, err = n.mark(ctx, toGate(p.sb), c, deadline)
+				// Every failed section counts (Copilot #1178 4811386257,
+				// CodeRabbit 4811426290): a stale refusal in one section
+				// must not hide another's write error from the backoff
+				// (OnlyStale holds only when all of them are stale).
 				for _, r := range results {
-					if err == nil && r.Err != nil && !errors.Is(r.Err, sandboxpolicy.ErrPolicyEntry) {
-						err = fmt.Errorf("section %s: %w", r.Section, r.Err)
+					if r.Err != nil && !errors.Is(r.Err, sandboxpolicy.ErrPolicyEntry) {
+						err = errors.Join(err, fmt.Errorf("section %s: %w", r.Section, r.Err))
 					}
 				}
 			} else if !c.Strict || c.Shape == 0 {
