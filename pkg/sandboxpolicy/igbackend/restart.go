@@ -1125,7 +1125,10 @@ func (b *nodeOwner[C]) AdoptedPending(cgroupID uint64, deadline time.Time) (bool
 		}
 		bindings, err := b.pins.bindingsOf(enforcement.PinnedSet{Dir: dir, Manifest: m})
 		if err != nil {
-			return false, fmt.Errorf("%s: pinned set %s cannot be read and may hold a Strict pending mark: %w", b.section.name, filepath.Base(dir), err)
+			// A previous run's set (pins.old holds only those), kept:
+			// ErrPinnedSetsKept, which SectionBackend clears only for a
+			// cgroup above its watermark (PR #1231 CodeRabbit 4813351928).
+			return false, fmt.Errorf("%s: pinned set %s cannot be read and may hold a Strict pending mark: %w: %w", b.section.name, filepath.Base(dir), err, sandboxpolicy.ErrPinnedSetsKept)
 		}
 		for cgroup, v := range bindings {
 			if v.Slot != enforcement.PendingSlot || !v.Strict {

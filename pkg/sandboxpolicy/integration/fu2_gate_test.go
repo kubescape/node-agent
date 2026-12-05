@@ -199,8 +199,16 @@ func TestFU2UnmarkPathsAgree(t *testing.T) {
 			for range 3 {
 				s.bindPodPlans(t.Context(), nil, nil, nil, nil, false)
 			}
-			if got := backend.count("UnmarkPod") > 0 && !n.HoldsMark("pod-uid"); got != want {
-				t.Fatalf("unmarked %v, want %v: calls %v", got, want, backend.calls)
+			// Each outcome on its own (PR #1231 CodeRabbit 4813351899): the
+			// unmark call, the backend record and the gate's mark.
+			if called := backend.count("UnmarkPod") > 0; called != want {
+				t.Fatalf("UnmarkPod called %v, want %v: calls %v", called, want, backend.calls)
+			}
+			if gone := backend.rec("pod-uid") == nil; gone != want {
+				t.Fatalf("backend record removed %v, want %v: calls %v", gone, want, backend.calls)
+			}
+			if held := n.HoldsMark("pod-uid"); held == want {
+				t.Fatalf("gate holds the mark %v, want %v", held, !want)
 			}
 		})
 		t.Run(tc.name+"/refresh", func(t *testing.T) {
@@ -210,8 +218,11 @@ func TestFU2UnmarkPathsAgree(t *testing.T) {
 			}
 			deletePolicy(t, client, "priv")
 			resync(t, s)
-			if got := b.rec("pod-uid") == nil && b.rec("pod2-uid") == nil; got != want {
-				t.Fatalf("unmarked %v, want %v: calls %v", got, want, b.callNames())
+			// Each pod on its own (PR #1231 CodeRabbit 4813351899).
+			for _, uid := range []types.UID{"pod-uid", "pod2-uid"} {
+				if gone := b.rec(uid) == nil; gone != want {
+					t.Fatalf("%s: record removed %v, want %v: calls %v", uid, gone, want, b.callNames())
+				}
 			}
 		})
 	}
@@ -774,9 +785,30 @@ func TestFU2UnknownFlapKeepsBackoff(t *testing.T) {
 	backend.mu.Unlock()
 	gets.Store(0)
 	before := backend.count("MarkPod")
-	for range 30 {
+	// Each refresh is checked against the schedule it starts with (PR
+	// #1231 CodeRabbit 4813351904): no write while the backoff holds, and
+	// a write on every refresh whose GET answers once it is due.
+	waited := false
+	for i := range 30 {
+		p := v4Payload(n)
+		up := (clock.Sub(start)/(5*time.Second))%2 == 0
+		holding := p.fails > 0 && clock.Before(p.retryAt)
+		tries := backend.count("MarkPod")
 		s.bindPodPlans(context.Background(), nil, nil, nil, nil, false)
+		tried := backend.count("MarkPod") > tries
+		if tried && holding {
+			t.Fatalf("refresh %d at +%v: a write while the backoff holds until +%v", i, clock.Sub(start), p.retryAt.Sub(start))
+		}
+		if up && !holding && !tried {
+			t.Fatalf("refresh %d at +%v: the GET answered and the write was due (fails %d, retry +%v), but no write", i, clock.Sub(start), p.fails, p.retryAt.Sub(start))
+		}
+		if tried && p.fails > 1 {
+			waited = true // a retry that came after a wait
+		}
 		clock = clock.Add(5 * time.Second)
+	}
+	if !waited {
+		t.Fatal("no write resumed after a backoff expired")
 	}
 	marks := backend.count("MarkPod") - before
 	t.Logf("30 refreshes over 150 s, GET down on every other one: MarkPod %d, GETs %d", marks, gets.Load())
@@ -1113,5 +1145,29 @@ func TestFU2ConfirmedHoldIsCurrent(t *testing.T) {
 				t.Fatalf("hold: %+v %v, want no confirmations and errCommittedAfterRead", confs, err)
 			}
 		})
+	}
+}
+
+// TestFU2ReproveKeepsTheNewerEpoch (PR #1231 CodeRabbit 4813351911): a
+// removal still in flight from an older connection must not replace the
+// item a newer Synchronize queued for the same cgroup; one of an equal or
+// newer epoch replaces it.
+func TestFU2ReproveKeepsTheNewerEpoch(t *testing.T) {
+	s, backend := nriTestService(t)
+	n := readyNRIGate(t, s, backend)
+	sb := startgate.Sandbox{UID: "pod-uid", Namespace: "ns", Name: "pod", ID: "sb1", CgroupID: 77}
+	epoch := func() uint64 {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return n.reprove[77].epoch
+	}
+	n.ReproveCgroup(2, sb)
+	n.ReproveCgroup(1, sb)
+	if got := epoch(); got != 2 {
+		t.Fatalf("an older epoch replaced the newer item: epoch %d, want 2", got)
+	}
+	n.ReproveCgroup(3, sb)
+	if got := epoch(); got != 3 {
+		t.Fatalf("a newer epoch did not replace the item: epoch %d, want 3", got)
 	}
 }

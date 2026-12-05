@@ -1,7 +1,9 @@
 package igbackend
 
 import (
+	"context"
 	"errors"
+	"github.com/kubescape/node-agent/pkg/ebpf/gadgets/common/enforcement"
 	"testing"
 	"time"
 
@@ -126,5 +128,134 @@ func TestFU2ProveNRICgroupBusy(t *testing.T) {
 	}
 	if !b.ProveNRICgroup(1, podCgroup, seq(3, 3), time.Now()) {
 		t.Fatal("with the owner free, a passed deadline still gets one try")
+	}
+}
+
+// TestFU2StaleListingKeepsNewerRefusal (PR #1231 CodeRabbit 4813351890):
+// a listing at (10,10) asks for plan B and is refused (another set at an
+// equal sequence, owner batch 16). A stale listing at (4,4) asking for B
+// again must not lower that refusal, nor may its reset drop it, so a later
+// MarkPod of the record's own plan A at (6,6), newer than the stale
+// listing but not the refusing one, leaves the pod faulted: the record
+// does not hold the newest asked plan B. A mark newer than (10,10) clears it.
+func TestFU2StaleListingKeepsNewerRefusal(t *testing.T) {
+	ctx := context.Background()
+	b, _ := newGate(t)
+	if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan, strictPlan2}); err != nil {
+		t.Fatal(err)
+	}
+	mustMark(t, b, strictPlan, seq(10, 10))
+	if err := b.EnsurePodBound(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan2)}, seq(10, 10)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+		t.Fatalf("setup: another set at an equal sequence must be refused: %v", err)
+	}
+	if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan2)}, seq(4, 4)); !errors.Is(err, sandboxpolicy.ErrStaleSequence) {
+		t.Fatalf("setup: a stale listing must be refused: %v", err)
+	}
+	if p := b.pods["u"]; !p.refusedPlan || p.refusedSeq == nil || *p.refusedSeq != seq(10, 10) {
+		t.Fatalf("a stale refusal lowered the newer one: refused %v at %v", p.refusedPlan, p.refusedSeq)
+	}
+	// A stale listing asking for the record's own plan is no newer than
+	// the refusing one either: the refusal stays.
+	_ = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(4, 4))
+	if !b.pods["u"].refusedPlan {
+		t.Fatal("a stale listing's reset dropped a newer listing's refusal")
+	}
+	mustMark(t, b, strictPlan, seq(6, 6))
+	if confirmed, faulted := b.BoundPodPlans(); !b.pods["u"].refusedPlan || len(confirmed) != 0 || len(faulted) != 1 {
+		t.Fatalf("a mark older than the refusing listing: refused %v, confirmed %d faulted %d; want still faulted", b.pods["u"].refusedPlan, len(confirmed), len(faulted))
+	}
+	mustMark(t, b, strictPlan, seq(11, 11))
+	if b.pods["u"].refusedPlan {
+		t.Fatal("a mark newer than the refusing listing did not clear the refusal")
+	}
+}
+
+// TestFU2ProveNeedsTheNewestClassification (PR #1231 CodeRabbit
+// 4813351923): a re-proof records only a classification that is still
+// current when it is recorded: none older than, or incomparable with, the
+// newest sequence a write brought to this owner (a refresh's bind, a mark
+// or an unmark, refused or not). The pod may have turned Strict in
+// between; the cgroup stays queued and is classified again.
+func TestFU2ProveNeedsTheNewestClassification(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		write func(b *PrivilegeBackend)
+	}{
+		{name: "bind", write: func(b *PrivilegeBackend) { _ = b.BindPodsAt(ctx, nil, seq(5, 5)) }},
+		{name: "mark", write: func(b *PrivilegeBackend) { _ = b.MarkPod(ctx, gatePod(strictPlan), seq(5, 5)) }},
+		{name: "unmark", write: func(b *PrivilegeBackend) { _ = b.UnmarkPod(ctx, "u", podCgroup, seq(5, 5)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := newGate(t)
+			b.SetStartGate(true)
+			b.SetNRISynced(1, nil)
+			b.SetNRISyncSeq(1, seq(3, 3))
+			tc.write(b)
+			soon := time.Now().Add(time.Minute)
+			for _, stale := range []sandboxpolicy.Seq{seq(4, 4), seq(5, 4), seq(6, 4)} {
+				if b.ProveNRICgroup(1, podCgroup+1, stale, soon) {
+					t.Fatalf("a classification at %v, not newer than the written (5,5), was recorded", stale)
+				}
+			}
+			if !b.ProveNRICgroup(1, podCgroup+1, seq(5, 5), soon) || !b.ProveNRICgroup(1, podCgroup+2, seq(6, 6), soon) {
+				t.Fatal("a classification at or after the newest written one was not recorded")
+			}
+		})
+	}
+}
+
+// TestFU2UnreadableOldSetIsNarrowed (PR #1231 CodeRabbit 4813351928): a
+// previous run's pinned set whose bindings cannot be read answers with
+// ErrPinnedSetsKept, so the SectionBackend watermark clears it for a
+// cgroup above W (no previous run can have marked one), and keeps the
+// refusal for cgroup 0 and every cgroup at or below W. An unvalidated set
+// and a busy owner still refuse every cgroup.
+func TestFU2UnreadableOldSetIsNarrowed(t *testing.T) {
+	const dir = "/bpf/privilege/old"
+	setup := func(t *testing.T) (*PrivilegeBackend, *sandboxpolicy.SectionBackend) {
+		b, _ := newGate(t)
+		b.pins.settled = false
+		b.pins.old = []string{dir}
+		b.pins.sets[dir] = enforcement.PinManifest{StateMaps: []enforcement.PinnedMap{{MapID: 7}}}
+		b.pins.bindingsOf = func(enforcement.PinnedSet) (map[uint64]enforcement.PinnedBinding, error) {
+			return nil, errors.New("EIO")
+		}
+		s, err := sandboxpolicy.NewSectionBackend(b, b, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetCgroupWatermark(400)
+		return b, s
+	}
+	soon := time.Now().Add(time.Minute)
+	b, s := setup(t)
+	if _, err := b.AdoptedPending(500, soon); !errors.Is(err, sandboxpolicy.ErrPinnedSetsKept) {
+		t.Fatalf("an unreadable old set: %v, want ErrPinnedSetsKept", err)
+	}
+	if strict, err := s.AdoptedPending(500, soon); strict || err != nil {
+		t.Fatalf("cgroup 500 above the watermark 400: %v %v, want clear", strict, err)
+	}
+	for _, cgroup := range []uint64{0, 399, 400} {
+		if strict, err := s.AdoptedPending(cgroup, soon); strict || !errors.Is(err, sandboxpolicy.ErrPinnedSetsKept) {
+			t.Fatalf("cgroup %d at or below the watermark: %v %v, want refused", cgroup, strict, err)
+		}
+	}
+	// Still refused above the watermark: an unvalidated set, and a busy
+	// owner.
+	b, s = setup(t)
+	b.pins.unvalidated = map[string]error{dir: errors.New("EIO")}
+	if _, err := s.AdoptedPending(500, soon); err == nil || errors.Is(err, sandboxpolicy.ErrPinnedSetsKept) {
+		t.Fatalf("an unvalidated set: %v, want a refusal that is not ErrPinnedSetsKept", err)
+	}
+	b, s = setup(t)
+	b.mu.Lock()
+	_, err := s.AdoptedPending(500, time.Now().Add(10*time.Millisecond))
+	b.mu.Unlock()
+	if err == nil || errors.Is(err, sandboxpolicy.ErrPinnedSetsKept) {
+		t.Fatalf("a busy owner: %v, want a refusal that is not ErrPinnedSetsKept", err)
 	}
 }

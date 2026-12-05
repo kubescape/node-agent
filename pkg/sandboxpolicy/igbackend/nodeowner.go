@@ -168,8 +168,10 @@ type podBinding struct {
 	// Status reports it faulted, never confirmed (CodeRabbit #1165
 	// 4806793247), until a call applies the input.
 	refusedPlan bool
-	// refusedSeq is the sequence of the listing that set refusedPlan (nil:
-	// a BindPods without one). A MarkPod at a strictly newer sequence that
+	// refusedSeq is the sequence of the newest listing that set refusedPlan
+	// (nil: only BindPods without one). A stale refusal never lowers it, and
+	// a listing older than it does not reset the refusal (PR #1231
+	// CodeRabbit 4813351890). A MarkPod at a strictly newer sequence that
 	// leaves the record holding its plan clears both (clearRefusedPlan).
 	refusedSeq *sandboxpolicy.Seq
 	// confirmed: the binding judges every task of the pod's containers. With
@@ -387,13 +389,42 @@ func (p *podBinding) admits(seq *sandboxpolicy.Seq, loosen, raise, sameSet bool)
 // advance keeps the newest sequence that wrote the record: it never lowers
 // lastSeq (a sequence-neutral bind at an older sequence keeps it).
 // refusePlan records that a listing at seq (nil: BindPods) asked for a plan
-// the record does not hold (refusedPlan).
+// the record does not hold (refusedPlan). refusedSeq keeps the newest
+// refusing listing's sequence (the join with a kept one, so an incomparable
+// pair clears only after both): a stale listing's refusal never lowers it.
 func (p *podBinding) refusePlan(seq *sandboxpolicy.Seq) {
-	p.refusedPlan, p.refusedSeq = true, nil
-	if seq != nil {
+	switch {
+	case seq == nil && !p.refusedPlan:
+		p.refusedSeq = nil
+	case seq == nil:
+		// A refusal without a sequence keeps a sequenced one's.
+	case p.refusedPlan && p.refusedSeq != nil:
+		at := joinSeq(*p.refusedSeq, *seq)
+		p.refusedSeq = &at
+	default:
 		at := *seq
 		p.refusedSeq = &at
 	}
+	p.refusedPlan = true
+}
+
+// resetRefusal lets a listing at seq (nil: BindPods) decide the record's
+// refusal again: it clears a refusal no newer than seq. A refusal set by a
+// newer listing stays (PR #1231 CodeRabbit 4813351890); so does a
+// sequenced one for a listing without a sequence.
+func (p *podBinding) resetRefusal(seq *sandboxpolicy.Seq) {
+	if !p.refusedPlan {
+		return
+	}
+	if p.refusedSeq != nil {
+		if seq == nil {
+			return
+		}
+		if o := seq.Compare(*p.refusedSeq); o != sandboxpolicy.SeqNewer && o != sandboxpolicy.SeqEqual {
+			return
+		}
+	}
+	p.refusedPlan, p.refusedSeq = false, nil
 }
 
 // clearRefusedPlan clears refusedPlan after a MarkPod at seq left the record
@@ -712,6 +743,12 @@ type nodeOwner[C any] struct {
 	// it retires an inherited Strict pending mark (owner batch 12,
 	// auditRetires).
 	nriSyncSeq *sandboxpolicy.Seq
+	// newestSeq is the join of every sequence a sequenced write (MarkPod,
+	// UnmarkPod, BindPodsAt) brought, refused or not: the newest
+	// classification data this owner has seen. A re-proof records only a
+	// classification not older than it (ProveNRICgroup; PR #1231 CodeRabbit
+	// 4813351923). Under mu.
+	newestSeq *sandboxpolicy.Seq
 }
 
 // removedPruneEvery: the sweep checks the removed cgroups' gone proof once
@@ -1521,6 +1558,7 @@ func (b *nodeOwner[C]) BindPodsAt(ctx context.Context, pods []sandboxpolicy.PodB
 func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBinding, seq *sandboxpolicy.Seq) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.noteSeq(seq)
 	if b.closed {
 		return fmt.Errorf("%s backend is closed", b.section.name)
 	}
@@ -1545,10 +1583,11 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		errs = append(errs, b.errStale(p))
 	}
 	b.absentKept = 0
-	// Each listed pod's refusal is decided again by this call (stale).
+	// Each listed pod's refusal is decided again by this call (stale),
+	// unless a newer listing set it (resetRefusal).
 	for uid := range wanted {
 		if current := b.pods[uid]; current != nil {
-			current.refusedPlan, current.refusedSeq = false, nil
+			current.resetRefusal(seq)
 		}
 	}
 	// The gone proof is I/O under mu: checked for missing pods once every
@@ -1986,6 +2025,7 @@ func (b *nodeOwner[C]) readyInstance() error {
 func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, seq sandboxpolicy.Seq) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.noteSeq(&seq)
 	if err := b.readyInstance(); err != nil {
 		return err
 	}
@@ -2378,6 +2418,7 @@ func (b *nodeOwner[C]) unbindAdoptedMark(uid types.UID, cgroupID uint64) error {
 func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID uint64, seq sandboxpolicy.Seq) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.noteSeq(&seq)
 	p := b.pods[uid]
 	if p == nil {
 		last, known := b.removed[cgroupID]

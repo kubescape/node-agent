@@ -820,8 +820,13 @@ func (n *nriGate) ReproveCgroup(epoch uint64, sb startgate.Sandbox) {
 	if n.reprove == nil {
 		n.reprove = map[uint64]reproveItem{}
 	}
-	n.reproveGen++
-	n.reprove[sb.CgroupID] = reproveItem{epoch: epoch, pod: sandboxpolicy.NRIPod{UID: sb.UID, Namespace: sb.Namespace, Name: sb.Name, Annotations: sb.Annotations}, gen: n.reproveGen}
+	// A newer Synchronize's item stays: a removal still in flight from an
+	// older connection must not replace it (its epoch would be dropped
+	// unproven; PR #1231 CodeRabbit 4813351911).
+	if q, ok := n.reprove[sb.CgroupID]; !ok || q.epoch <= epoch {
+		n.reproveGen++
+		n.reprove[sb.CgroupID] = reproveItem{epoch: epoch, pod: sandboxpolicy.NRIPod{UID: sb.UID, Namespace: sb.Namespace, Name: sb.Name, Annotations: sb.Annotations}, gen: n.reproveGen}
+	}
 	n.mu.Unlock()
 	if n.s != nil {
 		n.s.queueRefresh()

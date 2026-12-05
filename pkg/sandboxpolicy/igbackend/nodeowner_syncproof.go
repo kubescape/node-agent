@@ -62,6 +62,16 @@ func (b *nodeOwner[C]) ProveNRICgroup(epoch, cgroup uint64, seq sandboxpolicy.Se
 	if cgroup == 0 || b.nriProven == nil || epoch != b.nriEpoch || !b.auditRetires(&seq) {
 		return false
 	}
+	if b.newestSeq != nil {
+		// A write brought newer classification data than seq (or data
+		// seq cannot be ordered with): the pod may have changed since, so
+		// this classification is not current. No proof; the caller keeps
+		// the cgroup queued and classifies it again (PR #1231 CodeRabbit
+		// 4813351923).
+		if o := seq.Compare(*b.newestSeq); o != sandboxpolicy.SeqNewer && o != sandboxpolicy.SeqEqual {
+			return false
+		}
+	}
 	b.nriProven[cgroup] = true
 	return true
 }
@@ -71,3 +81,15 @@ var (
 	_ sandboxpolicy.NRICgroupProver = (*NetworkBackend)(nil)
 	_ sandboxpolicy.NRICgroupProver = (*FileBackend)(nil)
 )
+
+// noteSeq joins seq (nil: none) into newestSeq. Runs under mu.
+func (b *nodeOwner[C]) noteSeq(seq *sandboxpolicy.Seq) {
+	if seq == nil {
+		return
+	}
+	s := *seq
+	if b.newestSeq != nil {
+		s = joinSeq(*b.newestSeq, s)
+	}
+	b.newestSeq = &s
+}

@@ -1392,6 +1392,20 @@ own container: a pod cgroup created after that container cannot carry a mark
 of the previous run. With overlapping node-agents, the old one could still
 mark newer pods, so do not set `maxSurge` above 0.
 
+The narrowing applies only when node-agent read its own cgroup ID (the
+watermark) at start and the pod's cgroup ID is strictly greater than it. In
+these cases the pod is still refused:
+
+- the watermark could not be read, or reads as the root cgroup (node-agent
+  then logs "node-agent's own cgroup ID not read");
+- the pod's cgroup ID is not resolved;
+- the pod's cgroup ID is equal to or lower than the watermark, that is the pod
+  is older than node-agent's container.
+
+So after a node-agent restart in which the previous run's pinned sets cannot be
+read, refusals of pods that predate the restart are expected; a refusal of a
+pod created after the restart points at an unread watermark.
+
 - **Restore.** At start each owner validates the pinned sets (manifest, section,
   boot, links and maps of the set) and restores the state maps of a valid set
   before its first instance starts. A set is removed at start only for a proven

@@ -116,6 +116,11 @@ func TestMarkPodClearsRefusedPlan(t *testing.T) {
 			if _, faulted := b.BoundPodPlans(); len(faulted) != 1 {
 				t.Fatal("a mark at the refused listing's own sequence cleared the fault")
 			}
+			// The refusal itself is kept, not only the fault: a pending mark
+			// is faulted anyway (PR #1231 CodeRabbit 4813351894).
+			if !b.pods["u"].refusedPlan {
+				t.Fatal("a mark at the refused listing's own sequence cleared refusedPlan")
+			}
 			mustMark(t, b, strictPlan, seq(6, 6))
 			if b.pods["u"].refusedPlan {
 				t.Fatal("a newer mark applied the record's plan; the fault stays until the next listing")
