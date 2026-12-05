@@ -794,3 +794,199 @@ func fu2GetReactor(s *Service, down func() bool) {
 		return false, nil, nil
 	})
 }
+
+// TestFU2HoldRefusesWhileABindRuns (PR #1231 Copilot 4811942032): a
+// refresh's BindPodsAt of the pod has started (it may already have
+// replaced the pod's mark) and blocks; a hold that expires meanwhile must
+// not return its cached read-back: no confirmations, errCommittedAfterRead,
+// so the create is refused.
+func TestFU2HoldRefusesWhileABindRuns(t *testing.T) {
+	s, backend := nriTestService(t)
+	n := readyNRIGate(t, s, backend)
+	s.nriGate = n
+	c := n.Classify(t.Context(), fu2Req)
+	sb, err := n.Sandbox(nriTestPod("sb1", 42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.JoinAndMark(t.Context(), sb, c, soon()); err != nil {
+		t.Fatal(err)
+	}
+	s.podSeq = &c.Seq
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	backend.onBindAt = func() { once.Do(func() { close(entered); <-release }) }
+	type held struct {
+		confs []sandboxpolicy.PodSectionConfirmation
+		err   error
+	}
+	done := make(chan held, 1)
+	// Another plan than the record's: never Confirmed, so the hold runs to
+	// its deadline.
+	other := selected(c.Seq, gatePolicy("p9", api.ModeEnforce))
+	go func() {
+		confs, err := n.gate.HoldUntilConfirmed(t.Context(), "pod-uid", "sb1", other, time.Now().Add(400*time.Millisecond))
+		done <- held{confs, err}
+	}()
+	for wait := time.Now().Add(5 * time.Second); backend.count("ConfirmPod") == 0; {
+		if time.Now().After(wait) {
+			t.Fatal("setup: the hold never read back")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	bound := make(chan struct{})
+	go func() {
+		defer close(bound)
+		s.bindPodPlans(context.Background(), nil, nil, nil, nil, false)
+	}()
+	<-entered
+	h := <-done
+	close(release)
+	<-bound
+	n.gate.wait()
+	if len(h.confs) != 0 || !errors.Is(h.err, errCommittedAfterRead) {
+		t.Fatalf("a hold that expired while a bind of the pod ran: %+v %v, want no confirmations and errCommittedAfterRead", h.confs, h.err)
+	}
+	n.gate.podMu.Lock()
+	left := len(n.gate.writing)
+	n.gate.podMu.Unlock()
+	if left != 0 {
+		t.Fatalf("writes left in flight after the bind returned: %d", left)
+	}
+}
+
+// TestFU2ReproveRotates (PR #1231 Copilot 4811942065): a queued cgroup
+// whose pod lookup takes the whole re-proof budget does not starve the
+// rest of the queue: the next pass resumes after it, so the later cgroups
+// are proven within two refreshes, and the slow one is still tried. The
+// budget runs on the gate's clock, which the slow lookup moves past it, so
+// no wall time decides the outcome (rev-b MEDIUM: a 50 ms budget flaked
+// under -race).
+func TestFU2ReproveRotates(t *testing.T) {
+	s, backend := nriTestService(t)
+	kube := s.options.Kubernetes.(*kubefake.Clientset)
+	for _, name := range []string{"pod-b", "pod-c"} {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", UID: types.UID(name + "-uid")}, Spec: corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "app"}}}}
+		if err := kube.Tracker().Add(pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var clock atomic.Int64 // the gate's clock, in nanoseconds
+	clock.Store(time.Unix(1_000_000, 0).UnixNano())
+	var slowGets atomic.Int32
+	kube.PrependReactor("get", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.(k8stesting.GetAction).GetName() != "pod-a" {
+			return false, nil, nil
+		}
+		// A lookup that takes twice the budget.
+		slowGets.Add(1)
+		clock.Add(int64(2 * reclassifyBudget))
+		return true, nil, errors.New("slow API")
+	})
+	useNoPolicy(t, s, backend.fakeGateBackend)
+	n := readyNRIGate(t, s, backend)
+	n.now = func() time.Time { return time.Unix(0, clock.Load()) }
+	prover := &fu2Prover{nriTestBackend: backend, answer: true}
+	n.sync = prover
+	n.SetNRISynced(1, nil)
+	for i, name := range []string{"pod-a", "pod-b", "pod-c"} {
+		sb := startgate.Sandbox{UID: types.UID(name + "-uid"), Namespace: "ns", Name: name, ID: "sb-" + name, CgroupID: uint64(10 * (i + 1)), CgroupPath: "/kubepods/" + name}
+		if err := n.JoinUnselected(sb); err != nil {
+			t.Fatal(err)
+		}
+		n.ReproveCgroup(1, sb)
+	}
+	queued := func(cgroup uint64) bool {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		_, ok := n.reprove[cgroup]
+		return ok
+	}
+	n.reclassifyUnbound(t.Context(), nil, sandboxpolicy.Seq{})
+	if slowGets.Load() != 1 || !queued(10) || !queued(20) || !queued(30) {
+		t.Fatalf("the first pass: %d slow lookups, queued 10 %v, 20 %v, 30 %v; want 1 and all queued (the budget went on the first)", slowGets.Load(), queued(10), queued(20), queued(30))
+	}
+	n.reclassifyUnbound(t.Context(), nil, sandboxpolicy.Seq{})
+	if queued(20) || queued(30) || !queued(10) {
+		t.Fatalf("after 2 refreshes: queued 10 %v, 20 %v, 30 %v (calls %v); want only the slow 10", queued(10), queued(20), queued(30), prover.calls)
+	}
+	if slowGets.Load() != 2 {
+		t.Fatalf("the slow cgroup was not tried again after the rest: %d lookups, want 2", slowGets.Load())
+	}
+}
+
+// fu2BlockBackend blocks MarkPod or UnmarkPod (block names which) after
+// the inner write, until release is closed: a write that changed the pod
+// and has not returned.
+type fu2BlockBackend struct {
+	*fakeGateBackend
+	block            string
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (b *fu2BlockBackend) hold(call string) {
+	if b.block == call {
+		b.once.Do(func() { close(b.entered); <-b.release })
+	}
+}
+
+func (b *fu2BlockBackend) MarkPod(ctx context.Context, pod sandboxpolicy.PodBinding, seq sandboxpolicy.Seq) []sandboxpolicy.PodSectionResult {
+	res := b.fakeGateBackend.MarkPod(ctx, pod, seq)
+	b.hold("MarkPod")
+	return res
+}
+
+func (b *fu2BlockBackend) UnmarkPod(ctx context.Context, uid types.UID, cgroup uint64, seq sandboxpolicy.Seq) error {
+	err := b.fakeGateBackend.UnmarkPod(ctx, uid, cgroup, seq)
+	b.hold("UnmarkPod")
+	return err
+}
+
+// TestFU2HoldRefusesWhileAGateWriteRuns (PR #1231 Copilot 4811942032): a
+// mark or unmark job of the pod that wrote and has not returned keeps a
+// hold that expires meanwhile from returning its cached read-back.
+func TestFU2HoldRefusesWhileAGateWriteRuns(t *testing.T) {
+	for _, call := range []string{"MarkPod", "UnmarkPod"} {
+		t.Run(call, func(t *testing.T) {
+			b := &fu2BlockBackend{fakeGateBackend: newFakeGateBackend(), entered: make(chan struct{}), release: make(chan struct{})}
+			g := newPodGate(t.Context(), b, nil)
+			c := selected(sandboxpolicy.Seq{Config: 1, Input: 1}, gatePolicy("p1", api.ModeEnforce))
+			if _, err := g.JoinAndMark(t.Context(), testSandbox("sb1"), c, soon()); err != nil {
+				t.Fatal(err)
+			}
+			b.block = call
+			type held struct {
+				confs []sandboxpolicy.PodSectionConfirmation
+				err   error
+			}
+			done := make(chan held, 1)
+			other := selected(sandboxpolicy.Seq{Config: 1, Input: 1}, gatePolicy("p9", api.ModeEnforce))
+			go func() {
+				confs, err := g.HoldUntilConfirmed(t.Context(), "pod-uid", "sb1", other, time.Now().Add(300*time.Millisecond))
+				done <- held{confs, err}
+			}()
+			for wait := time.Now().Add(5 * time.Second); b.count("ConfirmPod") == 0; {
+				if time.Now().After(wait) {
+					t.Fatal("setup: the hold never read back")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			next := sandboxpolicy.Seq{Config: 2, Input: 2}
+			go func() {
+				if call == "MarkPod" {
+					_, _ = g.JoinAndMark(context.Background(), testSandbox("sb1"), selected(next, gatePolicy("p1", api.ModeAudit)), time.Now().Add(5*time.Second))
+				} else {
+					_ = g.Unmark(context.Background(), testSandbox("sb1"), next, time.Now().Add(5*time.Second))
+				}
+			}()
+			<-b.entered
+			h := <-done
+			close(b.release)
+			g.wait()
+			if len(h.confs) != 0 || !errors.Is(h.err, errCommittedAfterRead) {
+				t.Fatalf("a hold that expired while a %s of the pod ran: %+v %v", call, h.confs, h.err)
+			}
+		})
+	}
+}

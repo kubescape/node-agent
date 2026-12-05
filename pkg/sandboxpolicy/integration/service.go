@@ -1656,9 +1656,19 @@ func (s *Service) bindGatePodPlans(ctx context.Context, gate *podGate, pods []sa
 		// the moment it may be in force (Copilot #1176 4799235745).
 		n.noteRefreshStrict(pods, seq)
 	}
-	err := gate.backend.BindPodsAt(ctx, pods, seq)
-	// Whatever err says: an ErrStaleSequence never means nothing changed.
-	gate.afterBind(pods, releases)
+	// A hold refuses its last read-back while this write runs: it may
+	// replace a pod's mark and then block on another (PR #1231 Copilot
+	// 4811942032).
+	err := func() error {
+		gate.beginWrites(pods)
+		// Deferred, so they run on a panic too, last in first out:
+		// afterBind counts the commit before endWrites ends the write, so
+		// a hold never sees neither. Whatever err says: an
+		// ErrStaleSequence never means nothing changed.
+		defer gate.endWrites(pods)
+		defer gate.afterBind(pods, releases)
+		return gate.backend.BindPodsAt(ctx, pods, seq)
+	}()
 	if err == nil {
 		return true
 	}

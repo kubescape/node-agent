@@ -117,6 +117,10 @@ type nriGate struct {
 	syncEpoch  uint64
 	reprove    map[uint64]reproveItem
 	reproveGen uint64
+	// reproveAfter is the cgroup reproveHeld tried last: the next pass
+	// starts after it, so one slow lookup cannot hold the rest of the
+	// queue back (PR #1231 Copilot 4811942065). Under mu.
+	reproveAfter uint64
 }
 
 // reproveItem is a pod cgroup to prove again: the Synchronize it is for,
@@ -838,7 +842,11 @@ func (n *nriGate) ReproveCgroup(epoch uint64, sb startgate.Sandbox) {
 // refresh then retires the previous run's pending marks it covers
 // (Settle). Any other answer, an Unknown classification included, leaves
 // the cgroup queued for the next refresh (fail-closed: the mark stays).
-// Bounded by reclassifyBudget.
+// Bounded by reclassifyBudget, on the gate's clock (now) between items
+// and on the wall clock for the lookups' context. The queue is walked in cgroup order from the
+// one after the last tried (reproveAfter), wrapping around: a lookup that
+// takes the whole budget costs one pass, and the next pass goes on with
+// the rest.
 func (n *nriGate) reproveHeld(ctx context.Context) {
 	prover, ok := n.sync.(sandboxpolicy.NRICgroupProver)
 	n.mu.Lock()
@@ -854,13 +862,23 @@ func (n *nriGate) reproveHeld(ctx context.Context) {
 	if !ok || len(todo) == 0 {
 		return
 	}
-	deadline := time.Now().Add(reclassifyBudget)
-	ctx, cancel := context.WithDeadline(ctx, deadline)
+	deadline := n.now().Add(reclassifyBudget)
+	ctx, cancel := context.WithTimeout(ctx, reclassifyBudget)
 	defer cancel()
-	for _, cgroup := range slices.Sorted(maps.Keys(todo)) {
-		if !time.Now().Before(deadline) {
+	order := slices.Sorted(maps.Keys(todo))
+	n.mu.Lock()
+	after := n.reproveAfter
+	n.mu.Unlock()
+	if i, _ := slices.BinarySearch(order, after+1); i > 0 && i < len(order) {
+		order = append(order[i:], order[:i]...)
+	}
+	for _, cgroup := range order {
+		if !n.now().Before(deadline) {
 			return
 		}
+		n.mu.Lock()
+		n.reproveAfter = cgroup
+		n.mu.Unlock()
 		it := todo[cgroup]
 		c := n.Classify(ctx, sandboxpolicy.ClassifyRequest{Pod: it.pod})
 		if c.Class != sandboxpolicy.PodUnselected && (c.Class != sandboxpolicy.PodSelected || len(c.Sections) > 0 || c.Strict) {
