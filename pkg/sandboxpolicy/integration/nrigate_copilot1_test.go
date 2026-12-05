@@ -245,7 +245,7 @@ func TestCopilot3bHeldMarkStrict(t *testing.T) {
 		if strict, known := n.HeldMarkStrict("pod-uid"); !known || strict == audit {
 			t.Fatalf("audit=%v: marked: strict %v known %v", audit, strict, known)
 		}
-		if err := n.ReleaseSandbox(t.Context(), sb, soon()); err != nil {
+		if _, err := n.ReleaseSandbox(t.Context(), sb, soon()); err != nil {
 			t.Fatal(err)
 		}
 		if strict, known := n.HeldMarkStrict("pod-uid"); known || strict {

@@ -128,7 +128,7 @@ func TestCopilot7ReleaseAndRejoinDuringTheBindIsHeldStrict(t *testing.T) {
 	s.podSeq = &seq
 	backend.onBindAt = func() {
 		backend.onBindAt = nil
-		if err := n.ReleaseSandbox(t.Context(), sb1, soon()); err != nil {
+		if _, err := n.ReleaseSandbox(t.Context(), sb1, soon()); err != nil {
 			t.Error(err)
 		}
 		if _, err := n.JoinAndMark(t.Context(), sb2, audit, soon()); err != nil {

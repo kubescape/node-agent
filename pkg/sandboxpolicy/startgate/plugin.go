@@ -118,13 +118,18 @@ type Gate interface {
 	// (adopted after a restart, not yet retired) is on the sandbox's pod
 	// cgroup. The backend retires it at a converged refresh once
 	// Synchronize proved the pod (owner batch 12). An error means it
-	// cannot tell. It reads the backend's state only: no I/O, no wait.
-	AdoptedStrict(sb Sandbox) (bool, error)
+	// cannot tell, or the backend did not answer by deadline (a passed
+	// deadline: only an answer it gives at once).
+	AdoptedStrict(sb Sandbox, deadline time.Time) (bool, error)
 	// Unmark removes the mark the gate wrote for the pod at an older
 	// classification; nil when the gate holds no mark for it.
 	Unmark(ctx context.Context, sb Sandbox, seq sandboxpolicy.Seq, deadline time.Time) error
 	HoldUntilConfirmed(ctx context.Context, sb Sandbox, c sandboxpolicy.PodClassification, deadline time.Time) ([]sandboxpolicy.PodSectionConfirmation, error)
-	ReleaseSandbox(ctx context.Context, sb Sandbox, deadline time.Time) error
+	// ReleaseSandbox tombstones the sandbox, queues the pod's release when
+	// it was its last joined sandbox, and waits for it until deadline (a
+	// passed deadline: no wait, the release still runs). last: the pod has
+	// no live joined sandbox left, whatever the error.
+	ReleaseSandbox(ctx context.Context, sb Sandbox, deadline time.Time) (last bool, err error)
 	SetNRISynced(epoch uint64, proven map[uint64]bool)
 	// ClassificationSeq is the classification sequence now (the
 	// snapshot's configSeq and the input epoch, the space every mark and
@@ -464,8 +469,8 @@ func (p *Plugin) unmarkFailed(pod *api.PodSandbox, sb Sandbox, c sandboxpolicy.P
 // the backend retires it (Synchronize's proof, then a converged refresh),
 // or when the backend cannot tell (fail-closed). It never runs in
 // Synchronize's walk, whose completion is the proof. nil admits.
-func (p *Plugin) adoptedRefusal(sb Sandbox) error {
-	strict, err := p.gate.AdoptedStrict(sb)
+func (p *Plugin) adoptedRefusal(sb Sandbox, deadline time.Time) error {
+	strict, err := p.gate.AdoptedStrict(sb, deadline)
 	switch {
 	case err != nil:
 		return fmt.Errorf("whether a previous run's Strict pending mark remains on its cgroup cannot be told: %v", err)
@@ -830,17 +835,27 @@ func (p *Plugin) StartContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 }
 
 // RemovePodSandbox tombstones the sandbox and releases the pod when it was
-// its last joined sandbox (podGate.ReleaseSandbox).
+// its last joined sandbox (podGate.ReleaseSandbox). With no work budget the
+// sandbox is still tombstoned and the release queued, without a wait
+// (CodeRabbit #1176 4810415644): the runtime goes on removing it, and
+// nothing would queue that release later.
 func (p *Plugin) RemovePodSandbox(ctx context.Context, pod *api.PodSandbox) error {
-	deadline, err := p.deadline(ctx, time.Now())
-	if err != nil {
-		return reply(fmt.Errorf("start gate: RemovePodSandbox %s: %v", podName(pod), err))
+	deadline, timing := p.deadline(ctx, time.Now())
+	if timing != nil {
+		deadline = time.Now()
 	}
 	sb, _ := p.gate.Sandbox(pod)
-	// The pod's status goes with its sandbox, whatever the release answers
-	// (F7): S2 retries a failed unbind on its own.
-	p.forget(sb.UID)
-	if err := p.gate.ReleaseSandbox(ctx, sb, deadline); err != nil {
+	last, err := p.gate.ReleaseSandbox(ctx, sb, deadline)
+	// The pod's status goes with its last sandbox, whatever the release
+	// answers (F7): S2 retries a failed unbind on its own. A surviving
+	// sandbox keeps it (CodeRabbit #1176 4810415652).
+	if last {
+		p.forget(sb.UID)
+	}
+	if timing != nil {
+		return reply(fmt.Errorf("start gate: RemovePodSandbox %s: %v (release queued, not awaited)", podName(pod), timing))
+	}
+	if err != nil {
 		return reply(fmt.Errorf("start gate: RemovePodSandbox %s: %v", podName(pod), err))
 	}
 	return nil
@@ -933,7 +948,7 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 				}
 				return fmt.Errorf("start gate: container %s of %s: the pod is Unselected; removing its mark failed: %v", ctr.GetName(), podName(pod), err)
 			}
-			if err := p.adoptedRefusal(sb); err != nil {
+			if err := p.adoptedRefusal(sb, deadline); err != nil {
 				return fmt.Errorf("start gate: container %s of %s: the pod is Unselected, but %v", ctr.GetName(), podName(pod), err)
 			}
 			p.forget(sb.UID)
@@ -959,13 +974,13 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 				}
 				// Admitted with an Audit-held mark: a previous run's Strict
 				// one must not remain either (rev-a round 10b MEDIUM 1).
-				if err := p.adoptedRefusal(sb); err != nil {
+				if err := p.adoptedRefusal(sb, deadline); err != nil {
 					p.setStatus(pod, c, StateFaulted, err.Error())
 					return fmt.Errorf("start gate: container %s of %s: the pod is not start-gated, but %v", ctr.GetName(), podName(pod), err)
 				}
 				return nil
 			}
-			if err := p.adoptedRefusal(sb); err != nil {
+			if err := p.adoptedRefusal(sb, deadline); err != nil {
 				p.setStatus(pod, c, StateFaulted, err.Error())
 				return fmt.Errorf("start gate: container %s of %s: the pod is not start-gated, but %v", ctr.GetName(), podName(pod), err)
 			}
@@ -1018,9 +1033,12 @@ func (p *Plugin) noWorkBudget(ctx context.Context, pod *api.PodSandbox, ctr *api
 	cancel()
 	c := p.gate.Classify(cached, req)
 	if c.Class == sandboxpolicy.PodUnselected && !c.Exempt && !p.gate.HoldsMark(types.UID(pod.GetUid())) {
-		// Nor a previous run's Strict pending mark (memory only, no wait).
-		sb, _ := p.gate.Sandbox(pod)
-		if err := p.adoptedRefusal(sb); err != nil {
+		// Nor a previous run's Strict pending mark: asked with no wait,
+		// and without resolving the pod cgroup (Gate.Sandbox may read
+		// procfs; CodeRabbit #1176 4810415658). The unresolved cgroup (0)
+		// is clear only when no such mark remains on the node.
+		sb := Sandbox{UID: types.UID(pod.GetUid()), Namespace: pod.GetNamespace(), Name: pod.GetName(), ID: pod.GetId()}
+		if err := p.adoptedRefusal(sb, time.Now()); err != nil {
 			return fmt.Errorf("start gate: container %s of %s: no work budget and %v", ctr.GetName(), podName(pod), err)
 		}
 		return nil
@@ -1045,10 +1063,17 @@ func (p *Plugin) exemptContainer(ctx context.Context, pod *api.PodSandbox, ctr *
 	c := p.classify(ctx, sandboxpolicy.ClassifyRequest{Pod: nriPod(pod)}, deadline)
 	switch {
 	case c.Class == sandboxpolicy.PodUnselected, c.Class == sandboxpolicy.PodSelected && !c.Strict:
-		// Admitted with no Strict mark of this run: a previous run's
-		// Strict one must not remain on the pod cgroup (rev-a round 10b
+		// Admitted only with no Strict mark: none that this run holds
+		// (an older classification's, which nothing here removes; the
+		// failed-unmark rule, unmarkFailed; CodeRabbit #1176 4810415665),
+		// and no previous run's left on the pod cgroup (rev-a round 10b
 		// MEDIUM 2).
-		if err := p.adoptedRefusal(sb); err != nil {
+		if p.gate.HoldsMark(sb.UID) {
+			if strict, known := p.gate.HeldMarkStrict(sb.UID); !known || strict {
+				return fmt.Errorf("start gate: exempt container %s of %s: the pod holds a mark of this run that may be Strict; refused until it is replaced or removed", ctr.GetName(), podName(pod))
+			}
+		}
+		if err := p.adoptedRefusal(sb, deadline); err != nil {
 			return fmt.Errorf("start gate: exempt container %s of %s: %v", ctr.GetName(), podName(pod), err)
 		}
 		return nil

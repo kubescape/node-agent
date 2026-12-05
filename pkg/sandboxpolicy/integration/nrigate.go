@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/containerd/nri/pkg/api"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/host"
@@ -454,7 +455,10 @@ func toGate(sb startgate.Sandbox) gateSandbox {
 }
 
 // Sandbox resolves the payload's pod cgroup. A joined sandbox keeps the
-// cgroup of its join (its pause process may be gone by RemovePodSandbox).
+// cgroup of its join (its pause process may be gone by RemovePodSandbox),
+// and its known path: the entry's own, or the one a mark noted for that
+// cgroup (markedPaths, as followSurvivorLocked; CodeRabbit #1176
+// 4810415593: an empty path would overwrite it at the next mark).
 func (n *nriGate) Sandbox(pod *api.PodSandbox) (startgate.Sandbox, error) {
 	sb := startgate.Sandbox{UID: types.UID(pod.GetUid()), Namespace: pod.GetNamespace(), Name: pod.GetName(), ID: pod.GetId(), Annotations: pod.GetAnnotations()}
 	n.gate.podMu.Lock()
@@ -463,6 +467,8 @@ func (n *nriGate) Sandbox(pod *api.PodSandbox) (startgate.Sandbox, error) {
 			sb.CgroupID = id
 			if p.sandbox.CgroupID == id {
 				sb.CgroupPath = p.sandbox.CgroupPath
+			} else {
+				sb.CgroupPath = p.markedPaths[id]
 			}
 		}
 	}
@@ -490,13 +496,24 @@ func (n *nriGate) JoinAndMark(ctx context.Context, sb startgate.Sandbox, c sandb
 	// tombstoned meanwhile, decided under the lock with the store: a mark
 	// that timed out while RemovePodSandbox ran returns a timeout, not
 	// ErrSandboxRemoved (rev-a round 6b residual LOW).
+	//
+	// The payload's memo is the mark's sequence only when the mark is a
+	// definitive outcome, by reclassifyUnbound's rule (every section nil or
+	// ErrPolicyEntry): a failed one stays eligible for the refresh's
+	// reclassification at that same sequence (CodeRabbit #1176 4810415611).
 	if sb.CgroupID != 0 && !errors.Is(err, errSandboxRemoved) {
+		memo := c.Seq
+		if err != nil || len(res) == 0 || slices.ContainsFunc(res, func(r sandboxpolicy.PodSectionResult) bool {
+			return r.Err != nil && !errors.Is(r.Err, sandboxpolicy.ErrPolicyEntry)
+		}) {
+			memo = sandboxpolicy.Seq{}
+		}
 		n.mu.Lock()
 		n.gate.podMu.Lock()
 		removed := n.gate.tombstonedLocked(sb.ID)
 		n.gate.podMu.Unlock()
 		if !removed {
-			n.payloads[sb.UID] = nriPayload{pod: sandboxpolicy.NRIPod{UID: sb.UID, Namespace: sb.Namespace, Name: sb.Name, Annotations: sb.Annotations}, sb: sb, seq: c.Seq}
+			n.payloads[sb.UID] = nriPayload{pod: sandboxpolicy.NRIPod{UID: sb.UID, Namespace: sb.Namespace, Name: sb.Name, Annotations: sb.Annotations}, sb: sb, seq: memo}
 			n.bumpLocked(n.metaLocked(sb.UID))
 		}
 		n.mu.Unlock()
@@ -604,8 +621,12 @@ func (n *nriGate) HoldUntilConfirmed(ctx context.Context, sb startgate.Sandbox, 
 	return n.gate.HoldUntilConfirmed(ctx, sb.UID, sb.ID, c, deadline)
 }
 
-func (n *nriGate) ReleaseSandbox(ctx context.Context, sb startgate.Sandbox, deadline time.Time) error {
-	err := n.gate.ReleaseSandbox(ctx, toGate(sb), deadline)
+// ReleaseSandbox releases the sandbox (podGate.ReleaseSandbox) and reports
+// whether the pod has no live joined sandbox left (last), whatever the
+// release's error: the plugin keeps a surviving sandbox's status
+// (CodeRabbit #1176 4810415652).
+func (n *nriGate) ReleaseSandbox(ctx context.Context, sb startgate.Sandbox, deadline time.Time) (last bool, err error) {
+	err = n.gate.ReleaseSandbox(ctx, toGate(sb), deadline)
 	// Decided under both locks, with no mark in flight: a new sandbox's
 	// mark either joined first (the entry is no longer released) or has
 	// not noted yet (Copilot #1176 4796599256; round 3d review LOW 1).
@@ -621,7 +642,7 @@ func (n *nriGate) ReleaseSandbox(ctx context.Context, sb startgate.Sandbox, dead
 		n.dropPodLocked(sb.UID)
 	}
 	n.mu.Unlock()
-	return err
+	return released, err
 }
 
 // followSurvivorLocked moves the pod's payload off removed, a sandbox
@@ -680,21 +701,22 @@ func (n *nriGate) SetNRISynced(epoch uint64, proven map[uint64]bool) {
 }
 
 // adoptedPendingReader is the backend's read-back of a previous run's
-// pending marks (sandboxpolicy PodGate, S2): whether the one on cgroup is
-// Strict and not yet retired.
+// pending marks (sandboxpolicy.AdoptedPendingReader): whether the one on
+// cgroup is Strict and not yet retired.
 type adoptedPendingReader interface {
-	AdoptedPending(cgroupID uint64) (strict bool, err error)
+	AdoptedPending(cgroupID uint64, deadline time.Time) (strict bool, err error)
 }
 
 // AdoptedStrict reports whether a previous run's Strict pending mark is on
-// the sandbox's pod cgroup (startgate.Gate). A backend that cannot tell is
-// an error (fail-closed). It takes no lock of the gate's and does not wait.
-func (n *nriGate) AdoptedStrict(sb startgate.Sandbox) (bool, error) {
+// the sandbox's pod cgroup (startgate.Gate). A backend that cannot tell, or
+// does not answer by deadline, is an error (fail-closed). It takes no lock
+// of the gate's.
+func (n *nriGate) AdoptedStrict(sb startgate.Sandbox, deadline time.Time) (bool, error) {
 	r, ok := n.sync.(adoptedPendingReader)
 	if !ok {
 		return false, errors.New("the backend cannot report a previous run's pending marks")
 	}
-	return r.AdoptedPending(sb.CgroupID)
+	return r.AdoptedPending(sb.CgroupID, deadline)
 }
 func (n *nriGate) SetNRIDisconnected(epoch uint64) { n.sync.SetNRIDisconnected(epoch) }
 
@@ -958,20 +980,42 @@ func (w startGateStatusWriter) WriteStatus(ctx context.Context, report *sandboxa
 		return w.inner.WriteStatus(ctx, report)
 	}
 	out := report.DeepCopy()
+	// The status keeps the first api.MaxStatusDiagnosticLength runes of a
+	// message: the head and the overflow notice are reserved first, and a
+	// pod entry is added only while the "and N more" after it still fits
+	// (CodeRabbit #1176 4810415622).
+	head := fmt.Sprintf("%d pods selected by this policy were not confirmed by the start gate at its last decision: ", len(states))
+	var notice string
+	budget := sandboxapi.MaxStatusDiagnosticLength - utf8.RuneCountInString(head)
+	if evicted > 0 {
+		notice = fmt.Sprintf("the node's start-gate status overflowed: %d older entries evicted, so pods of this policy may be missing from this list", evicted)
+		budget -= utf8.RuneCountInString(notice) + len("; ")
+	}
+	more := func(n int) string { return fmt.Sprintf("and %d more", n) }
 	parts := make([]string, 0, min(len(states), startGateStatusLimit)+2)
+	used := 0 // runes of strings.Join(parts, "; ")
 	for i, st := range states {
-		if i == startGateStatusLimit {
-			parts = append(parts, fmt.Sprintf("and %d more", len(states)-i))
+		entry := fmt.Sprintf("%s/%s: %s (%s)", st.Namespace, st.Name, st.State, st.Reason)
+		size := used + utf8.RuneCountInString(entry)
+		if len(parts) > 0 {
+			size += len("; ")
+		}
+		need := size
+		if rest := len(states) - i - 1; rest > 0 {
+			need += len("; ") + utf8.RuneCountInString(more(rest))
+		}
+		if i == startGateStatusLimit || need > budget {
+			parts = append(parts, more(len(states)-i))
 			break
 		}
-		parts = append(parts, fmt.Sprintf("%s/%s: %s (%s)", st.Namespace, st.Name, st.State, st.Reason))
+		parts, used = append(parts, entry), size
 	}
-	if evicted > 0 {
-		parts = append(parts, fmt.Sprintf("the node's start-gate status overflowed: %d older entries evicted, so pods of this policy may be missing from this list", evicted))
+	if notice != "" {
+		parts = append(parts, notice)
 	}
 	out.Status.Conditions = append(out.Status.Conditions, metav1.Condition{
 		Type: "StartGatePods", Status: metav1.ConditionFalse, Reason: "StartGateStates",
-		Message:            fmt.Sprintf("%d pods selected by this policy were not confirmed by the start gate at its last decision: %s", len(states), strings.Join(parts, "; ")),
+		Message:            head + strings.Join(parts, "; "),
 		LastTransitionTime: out.Status.LastReported,
 	})
 	return w.inner.WriteStatus(ctx, out)
