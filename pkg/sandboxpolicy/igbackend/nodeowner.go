@@ -1697,6 +1697,21 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			continue
 		}
 		moved := current != nil && (p.CgroupID != current.pod.CgroupID || p.CgroupPath != current.pod.CgroupPath)
+		if current != nil && !moved {
+			// The same cgroup: its containers' known started state is kept
+			// whatever this input says (it may lag), for every record this
+			// call writes for it: a pending mark moving to its slot, a
+			// bindPending bind again, a combination change, a failed bind
+			// (failedTarget), a remark. A pod binding arms no running task,
+			// so a record that forgot it would be confirmed (rev-c #1178
+			// round 7 review MEDIUM). The record stores the observation at
+			// once, before any write this call may fail or skip (a refused
+			// or failed remark, a slot not ready, a stale write): a later
+			// EnsurePodBound reads it (CodeRabbit #1178 4812636924). It only
+			// ever adds started, which only withholds a confirmation.
+			p.ContainersStarted = p.ContainersStarted || current.pod.ContainersStarted
+			current.pod.ContainersStarted = p.ContainersStarted
+		}
 		if (current == nil || moved) && seq != nil {
 			// A cgroup a newer write removed is not bound again by an older
 			// classification, also as the target of a move: decided before
@@ -1726,6 +1741,22 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 				}
 				current.advance(seq)
 			}
+		}
+		if current != nil && current.pendingMark && current.bindPending && !moved && current.combination == combination && b.class(current) == strict {
+			// A pending mark of this plan whose write failed (a failed
+			// reclaim's target, which MarkPod recorded before its write, or
+			// a mark whose write into a new instance failed) is written
+			// again: the same mark, no new order (Copilot #1178 4812107785,
+			// 4811806109). A pod whose containers started gets no other
+			// write here.
+			if !ready {
+				continue
+			}
+			if err := b.remark(current, p, combination, policies); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			current.advance(seq)
 		}
 		if current != nil && !moved && !current.bindPending && !current.pendingMark && current.combination == combination {
 			// The same enforcement: keep the binding, its cgroup identity
@@ -1977,21 +2008,45 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 		// schedule (unbindWaits) does not wait for it (Copilot #1178
 		// 4811596100, CodeRabbit 4811630447): once its sequence takes the
 		// removal back (takesBack: Seq.Admits, batch 16), the owed unbind
-		// is tried now, whatever the schedule, and counts in it. A failure
-		// refuses the mark (fail closed, the unbind goes first); a success
-		// completes the removal, as the next bindPods would, and the mark
-		// is written as for a new record.
+		// is tried now, whatever the schedule, and its result alone counts
+		// in it (CodeRabbit #1178 4811842853). A failure refuses the mark
+		// (fail closed, the unbind goes first). A success takes the
+		// removal back on the record, as bindPods' take-back does, and the
+		// mark is written on that record below (remark): the record is
+		// kept whatever the write answers, so a failed write leaves a
+		// bindPending record that status reports faulted and the next
+		// MarkPod or bindPods writes again, never a pod with no record
+		// (Copilot #1178 4811806109).
 		if !b.takesBack(current, pod, &seq) {
 			return b.errStale(pod)
 		}
-		err := b.unbindPod(current)
+		err := b.unbindOld(current)
 		b.noteUnbindRetry(current, err)
 		if err != nil {
 			return err
 		}
-		delete(b.pods, pod.PodUID)
-		b.completeRemoval(current)
-		current = nil
+		// The take-back records the admitted target before the write
+		// (Copilot #1178 4812107785, CodeRabbit 4812097131): the mark's
+		// plan and class, as a pending mark that is not bound
+		// (bindPending: the owed unbind removed the record's entry, also a
+		// slot entry EnsurePodBound had made, Copilot #1178 4812045908),
+		// ordered at the mark's sequence (rev-c #1178 round 4 review LOW).
+		// takesBack decided that whole write against the removal's lastSeq
+		// under the full batch 16 rule. The write below is then the same
+		// mark again, with no further sequence check, and a failed write
+		// leaves exactly that target: a MarkPod of it at the same sequence
+		// writes it again, an older or other-set mark is refused against
+		// it, an unmark older than it is stale, EnsurePodBound commits it,
+		// and status reports it faulted (a pending mark) until it is
+		// written.
+		current.pendingUnbind, current.unmarkFrom = false, nil
+		// The same cgroup: its containers' known started state is kept (a
+		// mark's input has none; Copilot #1178 4812197527).
+		started := current.pod.ContainersStarted || pod.ContainersStarted
+		current.pod, current.combination, current.policies, current.strict = pod, combination, policies, strict
+		current.pod.ContainersStarted = started
+		current.pendingMark, current.bindPending = true, true
+		current.advance(&seq)
 	}
 	if current == nil {
 		if last, ok := b.removed[pod.CgroupID]; ok && !seq.Admits(last, false, true) {
@@ -2088,7 +2143,10 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 }
 
 // remark makes a pending record the mark of pod's plan: it writes the kernel
-// mark again only when the class changes or the last write failed. Runs
+// mark again only when the class changes or the last write failed. The
+// record keeps its containers' known started state (a MarkPod input has
+// none): a pod binding arms no running task, so a record that forgot it
+// would be confirmed by EnsurePodBound (Copilot #1178 4812197527). Runs
 // under mu with a ready instance.
 func (b *nodeOwner[C]) remark(p *podBinding, pod sandboxpolicy.PodBinding, combination string, policies []sandboxpolicy.CompiledPolicy) error {
 	strict := b.gateStrict(pod.Plan, policies)
@@ -2100,7 +2158,9 @@ func (b *nodeOwner[C]) remark(p *podBinding, pod sandboxpolicy.PodBinding, combi
 		}
 		p.bindPending = false
 	}
+	started := p.pod.ContainersStarted || pod.ContainersStarted
 	p.pod, p.combination, p.policies, p.strict = pod, combination, policies, strict
+	p.pod.ContainersStarted = started
 	return nil
 }
 

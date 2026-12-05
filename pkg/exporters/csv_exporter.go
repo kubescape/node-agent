@@ -26,23 +26,27 @@ func InitCsvExporter(csvRulePath, csvMalwarePath string) *CsvExporter {
 		csvRulePath = os.Getenv("EXPORTER_CSV_RULE_PATH")
 		if csvRulePath == "" {
 			logrus.Debugf("csv rule path not provided, rule alerts will not be exported to csv")
-			return nil
 		}
 	}
-
 	if csvMalwarePath == "" {
 		csvMalwarePath = os.Getenv("EXPORTER_CSV_MALWARE_PATH")
-		if csvMalwarePath == "" {
-			logrus.Debugf("csv malware path not provided, malware alerts will not be exported to csv")
+	}
+	if csvRulePath == "" && csvMalwarePath == "" {
+		return nil
+	}
+	if csvMalwarePath == "" {
+		logrus.Debugf("csv malware path not provided, malware alerts will not be exported to csv")
+	}
+
+	if csvRulePath != "" {
+		if _, err := os.Stat(csvRulePath); os.IsNotExist(err) {
+			writeRuleHeaders(csvRulePath)
 		}
 	}
-
-	if _, err := os.Stat(csvRulePath); os.IsNotExist(err) {
-		writeRuleHeaders(csvRulePath)
-	}
-
-	if _, err := os.Stat(csvMalwarePath); os.IsNotExist(err) && csvMalwarePath != "" {
-		writeMalwareHeaders(csvMalwarePath)
+	if csvMalwarePath != "" {
+		if _, err := os.Stat(csvMalwarePath); os.IsNotExist(err) {
+			writeMalwareHeaders(csvMalwarePath)
+		}
 	}
 
 	return &CsvExporter{
@@ -53,6 +57,10 @@ func InitCsvExporter(csvRulePath, csvMalwarePath string) *CsvExporter {
 
 // SendRuleAlert sends an alert to csv
 func (ce *CsvExporter) SendRuleAlert(failedRule types.RuleFailure) {
+	if ce.CsvRulePath == "" {
+		return
+	}
+
 	csvFile, err := os.OpenFile(ce.CsvRulePath, os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
 		logrus.Errorf("failed to initialize csv exporter: %v", err)
@@ -108,6 +116,10 @@ func writeRuleHeaders(csvPath string) {
 }
 
 func (ce *CsvExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareResult) {
+	if ce.CsvMalwarePath == "" {
+		return
+	}
+
 	csvFile, err := os.OpenFile(ce.CsvMalwarePath, os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
 		logrus.Errorf("failed to initialize csv exporter: %v", err)
