@@ -37,6 +37,17 @@ var sectionManifests = map[string]map[string]string{
 	},
 }
 
+// sectionSources digests the sources each pinned section image was built from
+// (sectionSourceDigest in section_sources_test.go). It moves with the pins:
+// a gadget source change fails TestSectionSourcesMatchPins until it is
+// updated here, after a rebuild with make gadgets and make
+// check-section-images, which says which pins to rotate.
+var sectionSources = map[string]string{
+	sandboxpolicy.SectionPrivilege: "sha256:5c85c326d8774d2f5c9b477b222eaf1aff098f38761336d41a7de7ecb5da5ea5",
+	sandboxpolicy.SectionNetwork:   "sha256:f9c01eed890deb1b09bfb4e1a037e68b428ae80cfea2d519e739facec31e9ae4",
+	sandboxpolicy.SectionFile:      "sha256:3d26efe0ccb8abd9b442374866684c849259c84c5587ade66ae9b8e5786ab8be",
+}
+
 // VerifySectionImages checks the release archive with the same manifest
 // selection and blob verification as the exec product image, for every
 // architecture of every section.
