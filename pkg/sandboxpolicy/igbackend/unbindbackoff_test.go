@@ -8,6 +8,7 @@ import (
 
 	"github.com/kubescape/node-agent/pkg/ebpf/gadgets/common/enforcement"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // unbindRetries runs n refreshes (BindPodsAt with pods at s) and counts the
@@ -527,5 +528,138 @@ func TestCR1178FailedReclaimRefusesTheOldPlan(t *testing.T) {
 	}
 	if entry, ok := i.entries[podCgroup]; !ok || !entry.Strict {
 		t.Fatalf("no Strict entry after the kernel recovered: %+v (present %v)", entry, ok)
+	}
+}
+
+// TestCR1178ReclaimKeepsTheStartedState (Copilot #1178 4812197527): a
+// running pod (its record knows ContainersStarted from the API path) whose
+// unmark failed is reclaimed by a Strict MarkPod, whose input has no
+// started state; EnsurePodBound then moves it to its slot. A pod binding
+// arms no running task (SkipArming), so the record must keep
+// ContainersStarted and stay unconfirmed: status never reports it fully
+// protected. Both writes keep it: the reclaim's own, and a later MarkPod's
+// rewrite after the reclaim's write failed.
+func TestCR1178ReclaimKeepsTheStartedState(t *testing.T) {
+	for _, failFirst := range []bool{false, true} {
+		t.Run(map[bool]string{false: "written at once", true: "written on the retry"}[failFirst], func(t *testing.T) {
+			ctx := context.Background()
+			b, e := newGate(t)
+			i := e.last()
+			b.SetStartGate(true)
+			mustMark(t, b, privAuditPlan, seq(5, 5))
+			if err := b.EnsurePodBound(ctx, "u"); err != nil {
+				t.Fatal(err)
+			}
+			running := gatePod(privAuditPlan)
+			running.ContainersStarted = true
+			if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{running}, seq(5, 5)); err != nil {
+				t.Fatal(err)
+			}
+			if p := b.pods["u"]; p == nil || !p.pod.ContainersStarted {
+				t.Fatalf("setup: the record does not know the pod runs: %+v", p)
+			}
+			i.unbindErr = errors.New("unbind")
+			if err := b.UnmarkPod(ctx, "u", podCgroup, seq(6, 6)); err == nil {
+				t.Fatal("setup: the unbind fails")
+			}
+			i.unbindErr = nil
+			if failFirst {
+				i.bindErr = map[uint64]error{podCgroup: errors.New("map full")}
+				if err := b.MarkPod(ctx, gatePod(strictPlan), seq(12, 12)); err == nil {
+					t.Fatal("setup: the reclaim's write fails")
+				}
+				i.bindErr = nil
+			}
+			if err := b.MarkPod(ctx, gatePod(strictPlan), seq(12, 12)); err != nil {
+				t.Fatalf("the Strict reclaim: %v", err)
+			}
+			if err := b.EnsurePodBound(ctx, "u"); err != nil {
+				t.Fatalf("EnsurePodBound: %v", err)
+			}
+			p := b.pods["u"]
+			if p == nil || !p.pod.ContainersStarted || p.confirmed {
+				t.Fatalf("the reclaimed running pod lost its started state or was confirmed: %+v", p)
+			}
+			if confirmed, _ := b.BoundPodPlans(); len(confirmed) != 0 {
+				t.Fatal("status reports a running pod fully protected by a pod binding that arms none of its tasks")
+			}
+		})
+	}
+}
+
+// publishSlot makes plan's slot ready through another pod (uid, cgroup):
+// its mark moved to the slot by EnsurePodBound.
+func publishSlot(t *testing.T, b *PrivilegeBackend, uid string, cgroup uint64, plan sandboxpolicy.Plan) {
+	t.Helper()
+	if err := b.MarkPod(context.Background(), testPodBinding(uid, cgroup, plan), seq(5, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.EnsurePodBound(context.Background(), types.UID(uid)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestCR1178SameCgroupBindKeepsTheStartedState (rev-c #1178 round 7 review
+// MEDIUM): a running pod (its record knows ContainersStarted) is written
+// again on its own cgroup by a bindPods whose input lags (started false),
+// in each shape that builds a new record after the bind: its pending mark
+// moving to the ready slot, a bindPending record bound again, and a change
+// of combination to another ready slot. The record keeps the started
+// state, stays unconfirmed, and status confirms nothing for it.
+func TestCR1178SameCgroupBindKeepsTheStartedState(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, b *PrivilegeBackend) (sandboxpolicy.Plan, sandboxpolicy.Seq)
+	}{
+		{name: "pending mark to its slot", setup: func(t *testing.T, b *PrivilegeBackend) (sandboxpolicy.Plan, sandboxpolicy.Seq) {
+			publishSlot(t, b, "v", podCgroup+5, strictPlan)
+			mustMark(t, b, strictPlan, seq(5, 5))
+			return strictPlan, seq(5, 5)
+		}},
+		{name: "bindPending bound again", setup: func(t *testing.T, b *PrivilegeBackend) (sandboxpolicy.Plan, sandboxpolicy.Seq) {
+			mustMark(t, b, strictPlan, seq(5, 5))
+			if err := b.EnsurePodBound(ctx, "u"); err != nil {
+				t.Fatal(err)
+			}
+			b.pods["u"].bindPending = true // its bind into a new instance failed
+			return strictPlan, seq(5, 5)
+		}},
+		{name: "combination change", setup: func(t *testing.T, b *PrivilegeBackend) (sandboxpolicy.Plan, sandboxpolicy.Seq) {
+			publishSlot(t, b, "v", podCgroup+5, strictPlan2)
+			mustMark(t, b, strictPlan, seq(5, 5))
+			if err := b.EnsurePodBound(ctx, "u"); err != nil {
+				t.Fatal(err)
+			}
+			return strictPlan2, seq(6, 6)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := newGate(t)
+			b.SetStartGate(true)
+			plan, s := tc.setup(t, b)
+			b.pods["u"].pod.ContainersStarted = true // the API path saw it run
+			lagging := gatePod(plan)                 // ContainersStarted false
+			if err := b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{lagging}, s); err != nil {
+				t.Fatalf("the same-cgroup bind: %v", err)
+			}
+			combination, _ := Combination(plan)
+			p := b.pods["u"]
+			if p == nil || p.pendingMark || p.bindPending || p.combination != combination {
+				t.Fatalf("setup: the bind did not write the pod's slot: %+v", p)
+			}
+			if !p.pod.ContainersStarted || p.confirmed {
+				t.Fatalf("a lagging input made the running pod's record forget it runs, or confirmed it: %+v", p)
+			}
+			// The node status confirms only the other pod (v, not started),
+			// when it has one.
+			others := 0
+			if v := b.pods["v"]; v != nil && v.confirmed {
+				others = 1
+			}
+			if confirmed, _ := b.BoundPodPlans(); len(confirmed) != others {
+				t.Fatalf("status confirms %d pod plans, want %d: the running pod is reported fully protected", len(confirmed), others)
+			}
+		})
 	}
 }

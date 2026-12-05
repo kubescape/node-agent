@@ -1671,6 +1671,16 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			continue
 		}
 		moved := current != nil && (p.CgroupID != current.pod.CgroupID || p.CgroupPath != current.pod.CgroupPath)
+		if current != nil && !moved {
+			// The same cgroup: its containers' known started state is kept
+			// whatever this input says (it may lag), for every record this
+			// call writes for it: a pending mark moving to its slot, a
+			// bindPending bind again, a combination change, a failed bind
+			// (failedTarget), a remark. A pod binding arms no running task,
+			// so a record that forgot it would be confirmed (rev-c #1178
+			// round 7 review MEDIUM).
+			p.ContainersStarted = p.ContainersStarted || current.pod.ContainersStarted
+		}
 		if (current == nil || moved) && seq != nil {
 			// A cgroup a newer write removed is not bound again by an older
 			// classification, also as the target of a move: decided before
@@ -1999,7 +2009,11 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 		// and status reports it faulted (a pending mark) until it is
 		// written.
 		current.pendingUnbind, current.unmarkFrom = false, nil
+		// The same cgroup: its containers' known started state is kept (a
+		// mark's input has none; Copilot #1178 4812197527).
+		started := current.pod.ContainersStarted || pod.ContainersStarted
 		current.pod, current.combination, current.policies, current.strict = pod, combination, policies, strict
+		current.pod.ContainersStarted = started
 		current.pendingMark, current.bindPending = true, true
 		current.advance(&seq)
 	}
@@ -2095,7 +2109,10 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 }
 
 // remark makes a pending record the mark of pod's plan: it writes the kernel
-// mark again only when the class changes or the last write failed. Runs
+// mark again only when the class changes or the last write failed. The
+// record keeps its containers' known started state (a MarkPod input has
+// none): a pod binding arms no running task, so a record that forgot it
+// would be confirmed by EnsurePodBound (Copilot #1178 4812197527). Runs
 // under mu with a ready instance.
 func (b *nodeOwner[C]) remark(p *podBinding, pod sandboxpolicy.PodBinding, combination string, policies []sandboxpolicy.CompiledPolicy) error {
 	strict := b.gateStrict(pod.Plan, policies)
@@ -2107,7 +2124,9 @@ func (b *nodeOwner[C]) remark(p *podBinding, pod sandboxpolicy.PodBinding, combi
 		}
 		p.bindPending = false
 	}
+	started := p.pod.ContainersStarted || pod.ContainersStarted
 	p.pod, p.combination, p.policies, p.strict = pod, combination, policies, strict
+	p.pod.ContainersStarted = started
 	return nil
 }
 
