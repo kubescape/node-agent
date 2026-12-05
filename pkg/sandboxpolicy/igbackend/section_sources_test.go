@@ -129,16 +129,18 @@ func repoShadow(root, name string) (string, error) {
 
 // sourceIncludes returns the files that sources #include with quotes,
 // transitively, resolved against the including file's directory. It cannot
-// miss an include silently. Comments are blanked first (stripComments), as
-// the preprocessor treats them as white space, so `/* x */ #include "f"` and
-// `# /* x */ include "f"` are read. Then every line whose first non-blank
-// character is # must be a directive in otherDirectives, an empty directive,
-// or exactly `#include "file"` (an existing file under root) or
-// `#include <system>` (systemHeader); anything else (include_next, import, a
-// macro include, a line continuation inside the directive, an unknown
-// directive) is an error, never skipped. A line with an include or import
-// directive that does not start the line (what comment blanking could leave,
-// say after a stray quote) is an error too.
+// miss an include silently. Each file is first read as the preprocessor's
+// early translation phases do (directiveText): a trigraph is an error, line
+// continuations are spliced, comments are blanked, and the digraph %: reads
+// as #. So `%:include \<newline> "f"`, `#\<newline>include "f"`,
+// `/* x */ #include "f"` and `# /* x */ include "f"` are all read. Then every
+// line whose first non-blank character is # must be a directive in
+// otherDirectives, an empty directive, or exactly `#include "file"` (an
+// existing file under root) or `#include <system>` (systemHeader); anything
+// else (include_next, import, a macro include, %:%:, an unknown directive) is
+// an error, never skipped. A line with an include or import directive that
+// does not start the line (what comment blanking could leave, say after a
+// stray quote) is an error too.
 func sourceIncludes(root string, sources []string) ([]string, error) {
 	quoted := regexp.MustCompile(`^include\s*"([^"]+)"\s*(//.*)?$`)
 	angle := regexp.MustCompile(`^include\s*<([^>]+)>\s*(//.*)?$`)
@@ -154,7 +156,7 @@ func sourceIncludes(root string, sources []string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		code, err := stripComments(string(data))
+		code, err := directiveText(string(data))
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", file, err)
 		}
@@ -199,6 +201,35 @@ func sourceIncludes(root string, sources []string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// trigraph matches the nine C trigraphs (??= is #, ??/ is a backslash).
+var trigraph = regexp.MustCompile(`\?\?[=(/)'<!>-]`)
+
+// spliceLines refuses trigraphs and joins every line that ends in a
+// backslash with the next one, as translation phase 2 does. White space
+// between the backslash and the line break still splices, as GCC and clang
+// accept it. The result has logical lines.
+func spliceLines(src string) (string, error) {
+	if loc := trigraph.FindStringIndex(src); loc != nil {
+		return "", fmt.Errorf("line %d: trigraph %q: the include scan refuses trigraphs", strings.Count(src[:loc[0]], "\n")+1, src[loc[0]:loc[1]])
+	}
+	return regexp.MustCompile(`\\[ \t\f\v]*\r?\n`).ReplaceAllString(src, ""), nil
+}
+
+// directiveText is src as the directive scan reads it: spliced
+// (spliceLines), comments blanked (stripComments), and the digraph %: read
+// as # (so %:%: reads as ##, which no directive accepts).
+func directiveText(src string) (string, error) {
+	spliced, err := spliceLines(src)
+	if err != nil {
+		return "", err
+	}
+	code, err := stripComments(spliced)
+	if err != nil {
+		return "", err
+	}
+	return strings.ReplaceAll(code, "%:", "#"), nil
 }
 
 // stripComments replaces every C comment of src by spaces, keeping its line
@@ -397,7 +428,6 @@ func TestSourceIncludesRefusesUnreadDirectives(t *testing.T) {
 		"include after a stray quote and a comment": "#error don't /* x\n*/ #include \"pin.h\"",
 		"include after code":                        `int x; #include "pin.h"`,
 		"unterminated comment":                      `/* x`,
-		"line continuation":                         "#include \\\n\"pin.h\"",
 		"unknown directive":                         `#embed "pin.h"`,
 		"trailing text":                             `#include "pin.h" x`,
 	} {
@@ -459,7 +489,12 @@ func uncovered(t *testing.T, root string, sources, included []string) []string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, line := range strings.Split(string(data), "\n") {
+		// Spliced, so a name continued on the next line is whole.
+		text, err := spliceLines(string(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(text, "\n") {
 			if !strings.Contains(strings.ToLower(line), "include") {
 				continue
 			}
@@ -564,5 +599,57 @@ func TestSystemHeadersHaveNoRepoShadow(t *testing.T) {
 		if fileDigest(t, root) != before {
 			t.Error("an unrelated file moved the digest")
 		}
+	}
+}
+
+// The early translation phases cannot hide an include (Copilot
+// 4811837908): a digraph %: directive, a continued directive, a name split
+// across a continuation and a continued comment are read; a trigraph and
+// %:%: are refused. Nothing is skipped.
+func TestSourceIncludesReadsSplicedAndDigraphDirectives(t *testing.T) {
+	for name, line := range map[string]string{
+		"%:include with a continuation":         "%:include \\\n\"nested/extra.h\"",
+		"#, continuation, include":              "#\\\ninclude \"nested/extra.h\"",
+		"name split across a continuation":      "#include \"nested/ex\\\ntra.h\"",
+		"continuation with trailing blanks":     "#include \\  \n\"nested/extra.h\"",
+		"CRLF continuation":                     "#include \\\r\n\"nested/extra.h\"",
+		"%: with spaces":                        "  %:  include \"nested/extra.h\"",
+		"continued block comment, then include": "/* x \\\n y */ #include \"nested/extra.h\"",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, write := sourceTree(t)
+			write("pkg/ebpf/gadgets/common/slots.h", line+"\n#include \"pin.h\"\n")
+			write("pkg/ebpf/gadgets/common/nested/extra.h", "#define E\n")
+			before := fileDigest(t, root)
+			write("pkg/ebpf/gadgets/common/nested/extra.h", "#define E2\n")
+			if fileDigest(t, root) == before {
+				t.Fatal("a change of the included header left the digest: the include was skipped")
+			}
+			gadget := filepath.Join(root, "pkg", "ebpf", "gadgets", "enforce_"+sandboxpolicy.SectionFile)
+			sources := []string{filepath.Join(gadget, "program.bpf.c"), filepath.Join(gadget, "file_policy.h")}
+			included, err := sourceIncludes(root, sources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			without := slices.DeleteFunc(slices.Clone(included), func(p string) bool { return strings.HasSuffix(p, "extra.h") })
+			if u := uncovered(t, root, sources, without); len(u) == 0 {
+				t.Fatal("the cross-check misses the include")
+			}
+		})
+	}
+	for name, line := range map[string]string{
+		"trigraph ??=":           `??=include "pin.h"`,
+		"trigraph ??/ continued": "#include ??/\n\"pin.h\"",
+		"trigraph in a comment":  `// ??!`,
+		"%:%:":                   `%:%:include "pin.h"`,
+		"%: after code":          `int x; %:include "pin.h"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, write := sourceTree(t)
+			write("pkg/ebpf/gadgets/common/pin.h", line+"\n")
+			if _, err := sectionSourceDigest(root, sandboxpolicy.SectionFile); err == nil {
+				t.Fatalf("%q was not refused", line)
+			}
+		})
 	}
 }
