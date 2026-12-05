@@ -259,3 +259,135 @@ func TestFU2UnreadableOldSetIsNarrowed(t *testing.T) {
 		t.Fatalf("a busy owner: %v, want a refusal that is not ErrPinnedSetsKept", err)
 	}
 }
+
+// TestFU2ProofEndsAtANewerWrite (PR #1231 CodeRabbit 4813635959): a
+// Synchronize proof or a re-proof of a cgroup stops retiring the
+// previous run's Strict pending mark there once a sequenced write names
+// the cgroup, whether the write failed (instance not ready, a failed
+// bind) or not: a failed Strict MarkPod, BindPodsAt or UnmarkPod at a
+// newer sequence leaves the mark, and sweepAdopted keeps it. A proof that
+// no write followed still retires it, and a write of another cgroup does
+// not end it.
+func TestFU2ProofEndsAtANewerWrite(t *testing.T) {
+	ctx := context.Background()
+	strictMark := enforcement.Binding{Container: enforcement.ContainerIdentity{Runtime: podRuntime, ID: "old", CgroupID: podCgroup}, Slot: enforcement.PendingSlot, Strict: true}
+	proofs := map[string]func(b *PrivilegeBackend){
+		"synchronize": func(b *PrivilegeBackend) {
+			b.SetNRISynced(1, map[uint64]bool{podCgroup: true})
+			b.SetNRISyncSeq(1, seq(3, 3))
+		},
+		"re-proof": func(b *PrivilegeBackend) {
+			b.SetNRISynced(1, nil)
+			b.SetNRISyncSeq(1, seq(3, 3))
+			if !b.ProveNRICgroup(1, podCgroup, seq(3, 3), time.Now().Add(time.Minute)) {
+				t.Fatal("setup: the re-proof was not recorded")
+			}
+		},
+	}
+	other := gatePod(strictPlan)
+	other.PodUID, other.CgroupID = "v", podCgroup+1
+	writes := map[string]func(b *PrivilegeBackend, i *gateInstance){
+		"none": func(*PrivilegeBackend, *gateInstance) {},
+		"another cgroup's mark, not ready": func(b *PrivilegeBackend, i *gateInstance) {
+			i.readyErr = errors.New("not ready")
+			_ = b.MarkPod(ctx, other, seq(5, 5))
+		},
+		"Strict mark, not ready": func(b *PrivilegeBackend, i *gateInstance) {
+			i.readyErr = errors.New("not ready")
+			if err := b.MarkPod(ctx, gatePod(strictPlan), seq(5, 5)); err == nil {
+				t.Fatal("setup: the mark must fail")
+			}
+		},
+		"Strict mark, bind fails": func(b *PrivilegeBackend, i *gateInstance) {
+			i.bindErr = map[uint64]error{podCgroup: errors.New("bind refused")}
+			if err := b.MarkPod(ctx, gatePod(strictPlan), seq(5, 5)); err == nil {
+				t.Fatal("setup: the mark must fail")
+			}
+		},
+		"Strict bind, not ready": func(b *PrivilegeBackend, i *gateInstance) {
+			i.readyErr = errors.New("not ready")
+			_ = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(5, 5))
+		},
+		"unmark": func(b *PrivilegeBackend, i *gateInstance) {
+			i.readyErr = errors.New("not ready")
+			_ = b.UnmarkPod(ctx, "u", podCgroup, seq(5, 5))
+		},
+	}
+	for proofName, proof := range proofs {
+		for writeName, write := range writes {
+			t.Run(proofName+"/"+writeName, func(t *testing.T) {
+				b, e := newGate(t)
+				i := e.last()
+				b.pins.settled = false
+				i.entries[podCgroup], i.adopted[podCgroup] = strictMark, true
+				b.SetStartGate(true)
+				proof(b)
+				write(b, i)
+				if b.pods["u"] != nil {
+					t.Fatalf("setup: a write took the cgroup over: %+v", b.pods["u"])
+				}
+				b.mu.Lock()
+				b.dropPending = true
+				err := b.sweepAdopted()
+				b.mu.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, kept := i.entries[podCgroup]
+				wantKept := writeName != "none" && writeName != "another cgroup's mark, not ready"
+				if kept != wantKept {
+					t.Fatalf("the adopted Strict pending mark kept %v, want %v", kept, wantKept)
+				}
+			})
+		}
+	}
+}
+
+// TestFU2ProofEndsBeforeTheSameCallsSweep (rev-b HIGH-2): with an in-place
+// heal pending (dropPending), a BindPodsAt or UnmarkPod naming a proven
+// cgroup that holds a previous run's Strict pending mark ends the proof
+// before its own final sweep: a failing Strict bind (the bind refused, or
+// the slot not published), or a failing unmark, leaves the mark after that
+// same call, not only after a later sweep.
+func TestFU2ProofEndsBeforeTheSameCallsSweep(t *testing.T) {
+	ctx := context.Background()
+	strictMark := enforcement.Binding{Container: enforcement.ContainerIdentity{Runtime: podRuntime, ID: "old", CgroupID: podCgroup}, Slot: enforcement.PendingSlot, Strict: true}
+	for _, tc := range []struct {
+		name    string
+		publish bool // Prepare the Strict slot first (before the heal is pending)
+		call    func(b *PrivilegeBackend, i *gateInstance)
+	}{
+		{name: "Strict bind refused", publish: true, call: func(b *PrivilegeBackend, i *gateInstance) {
+			i.bindErr = map[uint64]error{podCgroup: errors.New("bind refused")}
+			_ = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(5, 5))
+		}},
+		{name: "Strict bind, slot not published", call: func(b *PrivilegeBackend, i *gateInstance) {
+			_ = b.BindPodsAt(ctx, []sandboxpolicy.PodBinding{gatePod(strictPlan)}, seq(5, 5))
+		}},
+		{name: "unmark of no record", call: func(b *PrivilegeBackend, i *gateInstance) {
+			_ = b.UnmarkPod(ctx, "u", podCgroup, seq(5, 5))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, e := newGate(t)
+			if tc.publish {
+				if err := b.Prepare(ctx, []sandboxpolicy.Plan{strictPlan}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			i := e.last()
+			b.pins.settled = false
+			i.entries[podCgroup], i.adopted[podCgroup] = strictMark, true
+			b.SetStartGate(true)
+			b.SetNRISynced(1, map[uint64]bool{podCgroup: true})
+			b.SetNRISyncSeq(1, seq(3, 3))
+			b.mu.Lock()
+			b.dropPending = true
+			b.mu.Unlock()
+			tc.call(b, i)
+			if e, ok := i.entries[podCgroup]; !ok || !e.Strict || e.Slot != enforcement.PendingSlot {
+				t.Fatalf("the same call's sweep dropped or replaced the adopted Strict pending mark: %+v %v (pod %+v)", e, ok, b.pods["u"])
+			}
+		})
+	}
+}

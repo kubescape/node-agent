@@ -1559,6 +1559,11 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.noteSeq(seq)
+	if seq != nil {
+		// After the call's own checks, whatever it wrote; an early return
+		// skips the sweep below, which forgets them first.
+		defer b.forgetProofs(pods)
+	}
 	if b.closed {
 		return fmt.Errorf("%s backend is closed", b.section.name)
 	}
@@ -1915,6 +1920,13 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			current.refusePlan(seq)
 		}
 	}
+	if seq != nil {
+		// Before this call's own sweep, which may drop adopted pending
+		// marks (keepPending): a listed cgroup's proof must not retire its
+		// mark after this write, failed or not (rev-b HIGH-2). The write's
+		// own checks above have run.
+		b.forgetProofs(pods)
+	}
 	return errors.Join(append(errs, b.sweep(), b.retire(ctx))...)
 }
 
@@ -2026,6 +2038,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.noteSeq(&seq)
+	defer b.forgetProof(pod.CgroupID)
 	if err := b.readyInstance(); err != nil {
 		return err
 	}
@@ -2419,6 +2432,13 @@ func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID ui
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.noteSeq(&seq)
+	// Deferred past this call's sweep, unlike bindPods (rev-b HIGH-2): the
+	// sweep runs only after this unmark unbound this run's own record of
+	// cgroupID, which held the cgroup's one entry (a mark or bind takes an
+	// adopted entry over), so no adopted pending mark of cgroupID is left
+	// for it to drop; and an old set's mark there is retired by both the
+	// proof and this unmark's own Unselected classification.
+	defer b.forgetProof(cgroupID)
 	p := b.pods[uid]
 	if p == nil {
 		last, known := b.removed[cgroupID]

@@ -93,3 +93,26 @@ func (b *nodeOwner[C]) noteSeq(seq *sandboxpolicy.Seq) {
 	}
 	b.newestSeq = &s
 }
+
+// forgetProof drops cgroup's Synchronize proof or re-proof (nriProven) once a
+// sequenced write named it (MarkPod, UnmarkPod, BindPodsAt), whatever the
+// write did (PR #1231 CodeRabbit 4813635959): the write carries a newer
+// classification than the proof, which is responsible for the cgroup from
+// then on. A write that took the inherited entry over holds the cgroup (the
+// proof is moot); one that failed leaves the inherited Strict pending mark,
+// which must then stay (pendingCovered no longer counts the proof) until a
+// write succeeds, the cgroup is gone, or a new proof comes. The write's own
+// checks run first (it is deferred), so a write the proof allows still
+// takes the mark over. A proof that no write followed still retires the
+// mark. Runs under mu.
+func (b *nodeOwner[C]) forgetProof(cgroup uint64) {
+	delete(b.nriProven, cgroup)
+}
+
+// forgetProofs is forgetProof for every pod of a refresh's batch. Runs under
+// mu.
+func (b *nodeOwner[C]) forgetProofs(pods []sandboxpolicy.PodBinding) {
+	for _, p := range pods {
+		b.forgetProof(p.CgroupID)
+	}
+}
