@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"gopkg.in/yaml.v3"
 )
 
 // repoRoot is the repository root, from this package's directory.
@@ -30,12 +33,20 @@ const repoRoot = "../../.."
 //     the gadget uses, and only those;
 //   - the IG version (VERSION in the root Makefile).
 //
+// It supports only the flat layout ig image build reads by default, and
+// refuses anything that could add an input it does not read
+// (checkFlatLayout): a build.yaml that names other inputs, a go/ folder,
+// a top-level entry that is neither a regular file nor a directory.
+//
 // CRLF is read as LF, so a checkout with core.autocrlf does not fail the
 // test; a change of line endings alone does not move the digest.
 func sectionSourceDigest(root, section string) (string, error) {
 	dir := filepath.Join(root, "pkg", "ebpf", "gadgets", "enforce_"+section)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		return "", err
+	}
+	if err := checkFlatLayout(dir, entries); err != nil {
 		return "", err
 	}
 	files := map[string]bool{}
@@ -81,6 +92,53 @@ func sectionSourceDigest(root, section string) (string, error) {
 	}
 	fmt.Fprintf(h, "VERSION=%s", version[1])
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// checkFlatLayout refuses a gadget directory whose image could have inputs
+// sectionSourceDigest does not read. ig image build v0.57.0
+// (cmd/common/image/build.go) reads build.yaml, whose ebpfsource, wasm and
+// metadata name the eBPF source, a wasm module and the metadata (defaults
+// program.bpf.c, none, gadget.yaml), and builds a wasm module from a go/
+// folder. Allowed: no build.yaml, or one that sets only those keys to their
+// defaults (it is then a top-level file, so in the digest); no go/ folder;
+// only regular files and directories at the top level (a symlink could point
+// anywhere). Any other key, value or entry is an error (Copilot 4813060563).
+func checkFlatLayout(dir string, entries []os.DirEntry) error {
+	for _, e := range entries {
+		if e.Name() == "go" && e.IsDir() {
+			return fmt.Errorf("%s: a go/ folder builds a wasm module into the image, which the digest does not read", dir)
+		}
+		if !e.IsDir() && !e.Type().IsRegular() {
+			return fmt.Errorf("%s/%s: not a regular file; the digest reads only regular files", dir, e.Name())
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "build.yaml"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var conf struct {
+		EBPFSource *string `yaml:"ebpfsource"`
+		Wasm       *string `yaml:"wasm"`
+		Metadata   *string `yaml:"metadata"`
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&conf); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%s/build.yaml: %w (only ebpfsource, wasm and metadata, at their defaults, are supported)", dir, err)
+	}
+	for _, f := range []struct {
+		key  string
+		v    *string
+		flat string
+	}{{"ebpfsource", conf.EBPFSource, "program.bpf.c"}, {"wasm", conf.Wasm, ""}, {"metadata", conf.Metadata, "gadget.yaml"}} {
+		if f.v != nil && *f.v != f.flat {
+			return fmt.Errorf("%s/build.yaml: %s %q is outside the flat layout (want %q); the digest does not read it", dir, f.key, *f.v, f.flat)
+		}
+	}
+	return nil
 }
 
 // otherDirectives are the preprocessor directives that read no file.
@@ -380,7 +438,7 @@ func TestSectionSourceDigestInputs(t *testing.T) {
 		{gadget + "program.bpf.c", "#include \"../common/slots.h\"\nint y;\n"},
 		{gadget + "file_policy.h", "#define C\n"},
 		{gadget + "new.h", ""},
-		{gadget + "build.yaml", "cflags: -DX\n"},
+		{gadget + "build.yaml", "ebpfsource: program.bpf.c\n"},
 		{"pkg/ebpf/gadgets/common/slots.h", "#include \"pin.h\"\n#define D\n"},
 		{"pkg/ebpf/gadgets/common/pin.h", "#define Q\n"},
 		{"Makefile", "VERSION=v0.58.0\n"},
@@ -699,5 +757,52 @@ func TestSourceIncludesKeepsPercentColonInHeaderName(t *testing.T) {
 				t.Fatal("the cross-check misses extra%:dep.h")
 			}
 		})
+	}
+}
+
+// ig image build reads more than the flat layout when build.yaml names other
+// inputs or a go/ folder exists; the digest refuses those layouts rather
+// than miss an input. A build.yaml at the defaults is read and is itself an
+// input (Copilot 4813060563).
+func TestSectionSourceDigestRefusesNonFlatLayouts(t *testing.T) {
+	gadget := "pkg/ebpf/gadgets/enforce_" + sandboxpolicy.SectionFile + "/"
+	for name, tc := range map[string]struct{ path, data string }{
+		"nested ebpfsource": {gadget + "build.yaml", "ebpfsource: nested/program.bpf.c\n"},
+		"nested metadata":   {gadget + "build.yaml", "metadata: nested/gadget.yaml\n"},
+		"wasm":              {gadget + "build.yaml", "wasm: go/program.go\n"},
+		"empty ebpfsource":  {gadget + "build.yaml", "ebpfsource: \"\"\n"},
+		"unknown key":       {gadget + "build.yaml", "cflags: -DX\n"},
+		"not a mapping":     {gadget + "build.yaml", "- ebpfsource\n"},
+		"duplicate key":     {gadget + "build.yaml", "metadata: gadget.yaml\nmetadata: nested/gadget.yaml\n"},
+		"go folder":         {gadget + "go/program.go", "package main\n"},
+		"top-level symlink": {"", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, write := sourceTree(t)
+			write(gadget+"nested/program.bpf.c", "int n;\n")
+			write(gadget+"nested/gadget.yaml", "name: n\n")
+			if tc.path == "" {
+				if err := os.Symlink("nested/program.bpf.c", filepath.Join(root, gadget, "link.bpf.c")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				write(tc.path, tc.data)
+			}
+			if _, err := sectionSourceDigest(root, sandboxpolicy.SectionFile); err == nil {
+				t.Fatal("accepted a layout whose inputs the digest does not read")
+			}
+		})
+	}
+	// Flat build.yaml files are read, and are an input themselves.
+	root, write := sourceTree(t)
+	noBuildFile := fileDigest(t, root)
+	seen := map[string]bool{noBuildFile: true}
+	for _, data := range []string{"", "ebpfsource: program.bpf.c\n", "ebpfsource: program.bpf.c\nmetadata: gadget.yaml\nwasm: \"\"\n"} {
+		write(gadget+"build.yaml", data)
+		d := fileDigest(t, root)
+		if seen[d] {
+			t.Errorf("build.yaml %q did not move the digest", data)
+		}
+		seen[d] = true
 	}
 }
