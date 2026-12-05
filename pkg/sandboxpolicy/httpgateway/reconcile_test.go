@@ -21,26 +21,18 @@ import (
 type fakeMaps struct {
 	mu       sync.Mutex
 	bindings map[uint64]Binding
-	ai       map[AIDst]uint64
 	conns    map[ConnKey]Conn
-	// order records the writes, to check that the AI set is written before
-	// the binding that uses it.
-	order []string
-	// failBinding and failAI make the next writes to a cgroup or a binding's
-	// set fail while they hold true.
+	// failBinding makes the next writes to a cgroup fail while it holds true.
 	failBinding map[uint64]bool
-	failAI      map[uint32]bool
 	// failWhen fails a binding write it returns true for.
 	failWhen func(cgroup uint64, b Binding) bool
-	// failAIAddr fails the AI set writes of one address.
-	failAIAddr netip.Addr
 	// onBindings, when set, runs at the start of every Bindings call,
 	// outside the fake's own lock (tests pause a caller there).
 	onBindings func()
 }
 
 func newFakeMaps() *fakeMaps {
-	return &fakeMaps{bindings: map[uint64]Binding{}, ai: map[AIDst]uint64{}, conns: map[ConnKey]Conn{}}
+	return &fakeMaps{bindings: map[uint64]Binding{}, conns: map[ConnKey]Conn{}}
 }
 
 var errInjected = errors.New("injected map write failure")
@@ -67,38 +59,12 @@ func (f *fakeMaps) SetBinding(cgroup uint64, b Binding) error {
 		return errInjected
 	}
 	f.bindings[cgroup] = b
-	f.order = append(f.order, "binding")
 	return nil
 }
 func (f *fakeMaps) DeleteBinding(cgroup uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.bindings, cgroup)
-	return nil
-}
-func (f *fakeMaps) AIDsts() (map[AIDst]uint64, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := map[AIDst]uint64{}
-	for k, v := range f.ai {
-		out[k] = v
-	}
-	return out, nil
-}
-func (f *fakeMaps) SetAIDst(binding uint32, addr netip.Addr, expiry uint64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.failAI[binding] || (f.failAIAddr.IsValid() && addr == f.failAIAddr) {
-		return errInjected
-	}
-	f.ai[AIDst{binding, addr}] = expiry
-	f.order = append(f.order, "ai")
-	return nil
-}
-func (f *fakeMaps) DeleteAIDst(binding uint32, addr netip.Addr) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	delete(f.ai, AIDst{binding, addr})
 	return nil
 }
 func (f *fakeMaps) Conns() (map[ConnKey]Conn, error) {
@@ -196,8 +162,6 @@ func TestParseRotation(t *testing.T) {
 func TestReconcilerBindsAndUnbinds(t *testing.T) {
 	maps := newFakeMaps()
 	r := NewReconciler(maps)
-	ai := netip.MustParseAddr("203.0.113.9")
-	r.StaticAI = []netip.Addr{ai}
 	deny := policy("p-deny", 1)
 	deny.Deny = true
 	off := policy("p-off", 1)
@@ -230,12 +194,6 @@ func TestReconcilerBindsAndUnbinds(t *testing.T) {
 	if !reflect.DeepEqual(maps.bindings, want) {
 		t.Errorf("bindings %+v, want %+v", maps.bindings, want)
 	}
-	if !reflect.DeepEqual(maps.ai, map[AIDst]uint64{{a.BindingID, ai}: 0, {b.BindingID, ai}: 0}) {
-		t.Errorf("ai_dsts %+v", maps.ai)
-	}
-	if maps.order[0] != "ai" || maps.order[1] != "ai" {
-		t.Errorf("writes %v: the AI sets must be written before the bindings", maps.order)
-	}
 	owner, ok := r.Owner(101)
 	if !ok || owner.Pod != "pod-a" || owner.Container != "main" || owner.BindingID != a.BindingID || owner.Controller.Kind != "Deployment" || !reflect.DeepEqual(owner.Policies, []PolicyRef{{"p", 2}}) {
 		t.Errorf("owner of the container cgroup: %+v %v", owner, ok)
@@ -252,7 +210,6 @@ func TestReconcilerBindsAndUnbinds(t *testing.T) {
 		binding.Gate = GateFailingOpen
 		maps.bindings[cgroup] = binding
 	}
-	maps.order = nil
 	states, err = r.Apply(pods, rootA, Rotation{}, now)
 	if err != nil {
 		t.Fatal(err)
@@ -281,9 +238,6 @@ func TestReconcilerBindsAndUnbinds(t *testing.T) {
 	if !reflect.DeepEqual(maps.bindings, map[uint64]Binding{600: {ID: c}, 601: {ID: c}, 602: {ID: c}}) {
 		t.Errorf("bindings %+v", maps.bindings)
 	}
-	if !reflect.DeepEqual(maps.ai, map[AIDst]uint64{{c, ai}: 0}) {
-		t.Errorf("ai_dsts %+v: the sets of the bindings that went must go too", maps.ai)
-	}
 }
 
 // TestReconcilerAdopts: a new process finds the bindings of the last one. A
@@ -294,9 +248,9 @@ func TestReconcilerAdopts(t *testing.T) {
 	maps.bindings[100] = Binding{ID: 7, Gate: GateFailingOpen}
 	maps.bindings[101] = Binding{ID: 7, Gate: GateFailingOpen}
 	maps.bindings[900] = Binding{ID: 8} // a pod that is gone
-	maps.ai[AIDst{12, netip.MustParseAddr("203.0.113.9")}] = 0
 	maps.conns[ConnKey{Addr: netip.MustParseAddr("10.0.0.1"), Port: 1}] = Conn{BindingID: 30}
 	r := NewReconciler(maps)
+	r.UsedIDs = func() (uint32, error) { return 12, nil } // a bypass entry an earlier process left
 	r.InitialGate = func(Posture) Gate { return GateFailingOpen }
 	deny := policy("p-deny", 1)
 	deny.Deny = true
@@ -319,8 +273,27 @@ func TestReconcilerAdopts(t *testing.T) {
 	if _, ok := maps.bindings[900]; ok {
 		t.Error("the binding of a pod that is gone was kept")
 	}
-	if len(maps.ai) != 0 {
-		t.Errorf("ai_dsts %+v: entries of a binding that is gone must go", maps.ai)
+}
+
+// The ids other maps carry (the bypass map) are never handed out again; a
+// failed read of them stops the first Apply.
+func TestReconcilerUsedIDs(t *testing.T) {
+	maps := newFakeMaps()
+	r := NewReconciler(maps)
+	r.UsedIDs = func() (uint32, error) { return 0, errInjected }
+	if _, err := r.Apply([]Pod{pod("a", rootA, 100, policy("p", 1))}, rootA, Rotation{}, now); !errors.Is(err, errInjected) {
+		t.Fatalf("error %v, want the failed read", err)
+	}
+	if len(maps.bindings) != 0 {
+		t.Errorf("bindings %v written without knowing the ids in use", maps.bindings)
+	}
+	r.UsedIDs = func() (uint32, error) { return 40, nil }
+	states, err := r.Apply([]Pod{pod("a", rootA, 100, policy("p", 1))}, rootA, Rotation{}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if states[0].BindingID != 41 {
+		t.Errorf("binding id %d, want 41", states[0].BindingID)
 	}
 }
 
@@ -337,30 +310,7 @@ func TestReconcilerPodWithoutCgroup(t *testing.T) {
 	}
 }
 
-func TestExemptSet(t *testing.T) {
-	set, bad := ExemptSet(
-		[]string{"10.244.0.0/16", "fd00:10:244::/56"},
-		[]string{"10.96.0.1/12"},
-		[]string{"192.168.1.10", "::ffff:192.168.1.10", "fe80::1"},
-		[]string{"169.254.169.254", "not-a-range", "10.96.0.0/12"},
-	)
-	want := []netip.Prefix{
-		netip.MustParsePrefix("10.96.0.0/12"),
-		netip.MustParsePrefix("10.244.0.0/16"),
-		netip.MustParsePrefix("169.254.169.254/32"),
-		netip.MustParsePrefix("192.168.1.10/32"),
-		netip.MustParsePrefix("fd00:10:244::/56"),
-		netip.MustParsePrefix("fe80::1/128"),
-	}
-	if !reflect.DeepEqual(set, want) {
-		t.Errorf("set %v\nwant %v", set, want)
-	}
-	if !reflect.DeepEqual(bad, []string{"not-a-range"}) {
-		t.Errorf("bad %v", bad)
-	}
-}
-
-func TestReadRotationAndNodeAddresses(t *testing.T) {
+func TestReadRotation(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewSimpleClientset()
 	if got, err := ReadRotation(ctx, client, "kubescape"); err != nil || got != (Rotation{}) {
@@ -373,14 +323,6 @@ func TestReadRotationAndNodeAddresses(t *testing.T) {
 	got, err := ReadRotation(ctx, client, "kubescape")
 	if err != nil || got != (Rotation{CurrentRoot: "aa11", NextRoot: "bb22", Emergency: true}) {
 		t.Errorf("got %+v %v", got, err)
-	}
-	node := &corev1.Node{Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
-		{Type: corev1.NodeInternalIP, Address: "192.168.1.10"},
-		{Type: corev1.NodeHostName, Address: "node-1"},
-		{Type: corev1.NodeExternalIP, Address: "198.51.100.7"},
-	}}}
-	if got := NodeAddresses(node); !reflect.DeepEqual(got, []string{"192.168.1.10", "198.51.100.7"}) {
-		t.Errorf("node addresses %v", got)
 	}
 }
 
@@ -435,38 +377,6 @@ func TestReconcilerRootUnknownKeepsRotationRule(t *testing.T) {
 	}
 }
 
-// A binding whose AI set cannot be written is not activated; the pod is
-// reported not bound, keeps its id, and is New once the writes succeed.
-func TestReconcilerAIWriteFailureHoldsTheBinding(t *testing.T) {
-	maps := newFakeMaps()
-	maps.failAI = map[uint32]bool{1: true}
-	r := NewReconciler(maps)
-	r.StaticAI = []netip.Addr{netip.MustParseAddr("203.0.113.9")}
-	pods := []Pod{pod("a", rootA, 100, policy("p", 1))}
-	states, err := r.Apply(pods, rootA, Rotation{}, now)
-	if !errors.Is(err, errInjected) {
-		t.Fatalf("error %v, want the write failure", err)
-	}
-	if states[0].Decision.Bound || states[0].BindingID != 1 || len(maps.bindings) != 0 {
-		t.Errorf("state %+v bindings %+v, want nothing bound", states[0], maps.bindings)
-	}
-	if _, ok := r.Owner(100); ok {
-		t.Error("the lookup answers for a cgroup that is not bound")
-	}
-	maps.failAI = nil
-	states, err = r.Apply(pods, rootA, Rotation{}, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !states[0].Decision.Bound || states[0].BindingID != 1 || !states[0].New || len(maps.bindings) != 3 {
-		t.Errorf("after the retry: %+v, bindings %+v; want bound with id 1, New", states[0], maps.bindings)
-	}
-	states, _ = r.Apply(pods, rootA, Rotation{}, now)
-	if states[0].New {
-		t.Error("still New after every write succeeded")
-	}
-}
-
 // A pod whose binding writes partly fail is New again on the next Apply, so
 // its bind-time kill runs once all the entries are in place.
 func TestReconcilerBindingWriteFailureKeepsThePodNew(t *testing.T) {
@@ -499,26 +409,6 @@ func TestReconcilerBindingWriteFailureKeepsThePodNew(t *testing.T) {
 	}
 }
 
-// Static addresses are the entries with expiry 0. One that is no longer
-// configured leaves every live binding; entries other writers made stay.
-func TestReconcilerRemovesStaleStaticAddresses(t *testing.T) {
-	maps := newFakeMaps()
-	old, kept, fed := netip.MustParseAddr("203.0.113.1"), netip.MustParseAddr("203.0.113.2"), netip.MustParseAddr("198.51.100.5")
-	maps.bindings[101] = Binding{ID: 7}
-	maps.ai[AIDst{7, old}] = 0
-	maps.ai[AIDst{7, kept}] = 0
-	maps.ai[AIDst{7, fed}] = 123456 // written by another writer, with an expiry
-	r := NewReconciler(maps)
-	r.StaticAI = []netip.Addr{kept}
-	if _, err := r.Apply([]Pod{pod("a", rootA, 100, policy("p", 1))}, rootA, Rotation{}, now); err != nil {
-		t.Fatal(err)
-	}
-	want := map[AIDst]uint64{{7, kept}: 0, {7, fed}: 123456}
-	if !reflect.DeepEqual(maps.ai, want) {
-		t.Errorf("ai_dsts %v, want %v", maps.ai, want)
-	}
-}
-
 // A container cgroup that gets its first entry makes the pod New, so the
 // bind-time kill runs, unless the pod's own cgroup was already bound and
 // covered it.
@@ -547,66 +437,6 @@ func TestReconcilerNewContainerCgroup(t *testing.T) {
 	}
 	if states[1].New {
 		t.Errorf("a container cgroup under a bound pod cgroup: %+v, want not New", states[1])
-	}
-}
-
-// An adopted binding whose AI set cannot be written is reported not bound,
-// though its entries stay in the kernel and the lookup answers for them.
-func TestReconcilerAdoptedBindingAIFailure(t *testing.T) {
-	maps := newFakeMaps()
-	maps.bindings[100], maps.bindings[101], maps.bindings[102] = Binding{ID: 7}, Binding{ID: 7}, Binding{ID: 7}
-	maps.failAI = map[uint32]bool{7: true}
-	r := NewReconciler(maps)
-	r.StaticAI = []netip.Addr{netip.MustParseAddr("203.0.113.9")}
-	states, err := r.Apply([]Pod{pod("a", rootA, 100, policy("p", 1))}, rootA, Rotation{}, now)
-	if !errors.Is(err, errInjected) {
-		t.Fatalf("error %v", err)
-	}
-	if states[0].Decision.Bound {
-		t.Errorf("reported bound with its AI set not written: %+v", states[0])
-	}
-	if len(maps.bindings) != 3 {
-		t.Errorf("bindings %v: the adopted entries must stay", maps.bindings)
-	}
-	if _, ok := r.Owner(101); !ok {
-		t.Error("the lookup does not answer for a cgroup the kernel redirects")
-	}
-}
-
-// After a restart with one more static address, the adopted binding keeps its
-// kernel entries and its existing addresses, is reported not bound while the
-// new address cannot be written, and is New once it is, so its kill runs.
-func TestReconcilerRestartWithNewStaticAddressFailing(t *testing.T) {
-	oldAddr, newAddr := netip.MustParseAddr("203.0.113.1"), netip.MustParseAddr("203.0.113.2")
-	maps := newFakeMaps()
-	maps.bindings[100], maps.bindings[101], maps.bindings[102] = Binding{ID: 7}, Binding{ID: 7}, Binding{ID: 7}
-	maps.ai[AIDst{7, oldAddr}] = 0
-	maps.failAIAddr = newAddr
-	r := NewReconciler(maps)
-	r.StaticAI = []netip.Addr{oldAddr, newAddr}
-	pods := []Pod{pod("a", rootA, 100, policy("p", 1))}
-
-	states, err := r.Apply(pods, rootA, Rotation{}, now)
-	if !errors.Is(err, errInjected) {
-		t.Fatalf("error %v, want the failed write of the new address", err)
-	}
-	if states[0].Decision.Bound || states[0].BindingID != 7 {
-		t.Errorf("state %+v: want binding 7 reported not bound", states[0])
-	}
-	if want := map[AIDst]uint64{{7, oldAddr}: 0}; len(maps.bindings) != 3 || !reflect.DeepEqual(maps.ai, want) {
-		t.Errorf("bindings %v ai %v: the kernel entries and exactly the old address must stay", maps.bindings, maps.ai)
-	}
-	if st, _ := PolicyStatus("p", states, GateStatus{}); st.BoundPods != 0 {
-		t.Errorf("status counts the pod as bound: %+v", st)
-	}
-
-	maps.failAIAddr = netip.Addr{}
-	states, err = r.Apply(pods, rootA, Rotation{}, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := map[AIDst]uint64{{7, oldAddr}: 0, {7, newAddr}: 0}; !states[0].Decision.Bound || !states[0].New || !reflect.DeepEqual(maps.ai, want) {
-		t.Errorf("after the retry: %+v ai %v; want bound, New, exactly both addresses with expiry 0", states[0], maps.ai)
 	}
 }
 

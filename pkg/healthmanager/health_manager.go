@@ -2,8 +2,10 @@ package healthmanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
@@ -15,6 +17,14 @@ import (
 type HealthManager struct {
 	containerWatcher containerwatcher.ContainerWatcher
 	port             int
+
+	checksMu       sync.RWMutex
+	livenessChecks []livenessCheck
+}
+
+type livenessCheck struct {
+	name  string
+	check func() error
 }
 
 func NewHealthManager() *HealthManager {
@@ -52,7 +62,30 @@ func (h *HealthManager) newServer() *http.Server {
 	}
 }
 
+// AddLivenessCheck makes /livez fail while check returns an error. Register
+// only conditions a restart fixes: a failing liveness probe restarts the
+// container. check must be fast and must not block.
+func (h *HealthManager) AddLivenessCheck(name string, check func() error) {
+	h.checksMu.Lock()
+	defer h.checksMu.Unlock()
+	h.livenessChecks = append(h.livenessChecks, livenessCheck{name: name, check: check})
+}
+
 func (h *HealthManager) livenessProbe(w http.ResponseWriter, _ *http.Request) {
+	h.checksMu.RLock()
+	checks := h.livenessChecks
+	h.checksMu.RUnlock()
+	var errs []error
+	for _, c := range checks {
+		if err := c.check(); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		logger.L().Warning("HealthManager - liveness check failed", helpers.Error(err))
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 

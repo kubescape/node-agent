@@ -41,11 +41,20 @@ func TestSeqAdmits(t *testing.T) {
 			if got := last.Compare(tt.seq); got != tt.reverse {
 				t.Fatalf("reverse Compare %v, want %v", got, tt.reverse)
 			}
-			if got := tt.seq.Admits(last, false); got != tt.tighten {
+			if got := tt.seq.Admits(last, false, true); got != tt.tighten {
 				t.Fatalf("a tightening applies %v, want %v", got, tt.tighten)
 			}
-			if got := tt.seq.Admits(last, true); got != tt.loosen {
+			if got := tt.seq.Admits(last, true, true); got != tt.loosen {
 				t.Fatalf("a loosening applies %v, want %v", got, tt.loosen)
+			}
+			// Another policy set (owner batch 16): only a newer sequence,
+			// whatever the direction.
+			newer := tt.order == SeqNewer
+			if got := tt.seq.Admits(last, false, false); got != newer {
+				t.Fatalf("a set change applies %v, want %v", got, newer)
+			}
+			if got := tt.seq.Admits(last, true, false); got != newer {
+				t.Fatalf("a loosening set change applies %v, want %v", got, newer)
 			}
 		})
 	}

@@ -11,9 +11,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
 )
 
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -go-package httpgateway -cc clang -cflags "-O2 -g -Wall -Werror" -target bpfel -no-global-types redirect bpf/redirect.bpf.c -- -I$BPF_ASM_INCLUDE
@@ -23,12 +28,21 @@ import (
 type Options struct {
 	// PinDir is the bpffs directory of the maps and links. It is created.
 	PinDir string
-	// CgroupRoot is the cgroup v2 mount the programs attach to.
+	// CgroupRoot is the cgroup v2 mount.
 	CgroupRoot string
-	// Gateway is the listener that AI connections are rewritten to. Only an
-	// IPv4 address is supported. The zero value redirects nothing.
+	// AttachCgroup is the cgroup the programs attach to, relative to
+	// CgroupRoot: the kubelet's pods cgroup ("": CgroupRoot itself).
+	AttachCgroup string
+	// Gateway is the IPv4 listener that connections are rewritten to. The
+	// zero value redirects nothing.
 	Gateway netip.AddrPort
+	// Gateway6 is the IPv6 listener's address, on Gateway's port. The zero
+	// value refuses real IPv6 so that clients fall back to IPv4.
+	Gateway6 netip.Addr
 }
+
+// staleMaps are pins an earlier version left that nothing reads any more.
+var staleMaps = []string{"ai_dsts", "exempt"}
 
 // attachments are the programs and where they attach, in attach order.
 var attachments = []struct {
@@ -46,6 +60,14 @@ var attachments = []struct {
 type Redirect struct {
 	coll  *ebpf.Collection
 	links []link.Link
+	// proxyLinks are the links on the gateway pod cgroups, by cgroup id, and
+	// proxyUnpinned those whose pin failed, by program, under proxyMu.
+	proxyMu            sync.Mutex
+	proxyLinks         map[uint64][]link.Link
+	proxyUnpinned      map[uint64]map[string]link.Link
+	pinDir, cgroupRoot string
+	// limitFailed: the last ReplaceProxyLimit did not write everything.
+	limitFailed atomic.Bool
 	// Adopted reports whether Load found the links of an earlier process and
 	// kept them attached.
 	Adopted bool
@@ -54,16 +76,27 @@ type Redirect struct {
 func linkPin(dir, program string) string { return filepath.Join(dir, "link_"+program) }
 
 // Load loads the programs, creates or reopens the pinned maps, and attaches the
-// programs at the cgroup root. Maps and links are pinned under PinDir, so they
+// programs at AttachCgroup. Maps and links are pinned under PinDir, so they
 // outlive the process: Close leaves the redirect running, and the next Load
 // reopens the same maps and swaps its own programs into the links that are
-// already attached, without a moment in which nothing is attached.
+// already attached, without a moment in which nothing is attached. A pinned
+// map whose definition changed is replaced by an empty one. A pinned link on
+// another cgroup (the cgroup root, before the attach moved) is replaced by one
+// at AttachCgroup, attached before the old one is detached.
 func Load(opts Options) (*Redirect, error) {
 	if opts.PinDir == "" || opts.CgroupRoot == "" {
 		return nil, errors.New("httpgateway: PinDir and CgroupRoot are required")
 	}
-	if err := checkGateway(opts.Gateway); err != nil {
+	if err := checkGateway(opts.Gateway, opts.Gateway6); err != nil {
 		return nil, err
+	}
+	target, err := resolveUnder(opts.CgroupRoot, opts.AttachCgroup)
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(target, &st); err != nil {
+		return nil, fmt.Errorf("httpgateway: attach cgroup %s: %w", target, err)
 	}
 	if err := os.MkdirAll(opts.PinDir, 0o700); err != nil {
 		return nil, fmt.Errorf("httpgateway: pin directory: %w", err)
@@ -75,12 +108,17 @@ func Load(opts Options) (*Redirect, error) {
 	for _, m := range spec.Maps {
 		m.Pinning = ebpf.PinByName
 	}
+	if err := dropIncompatiblePins(opts.PinDir, spec); err != nil {
+		return nil, err
+	}
 	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: opts.PinDir}})
 	if err != nil {
 		return nil, fmt.Errorf("httpgateway: load collection: %w", err)
 	}
-	r := &Redirect{coll: coll}
-	if err := r.SetGateway(opts.Gateway); err != nil {
+	r := &Redirect{coll: coll, proxyLinks: map[uint64][]link.Link{}, pinDir: opts.PinDir, cgroupRoot: opts.CgroupRoot}
+	// Not ready until this process has written the limit once: a pinned map may hold a partial write.
+	r.limitFailed.Store(true)
+	if err := r.SetGateway(opts.Gateway, opts.Gateway6); err != nil {
 		r.Close()
 		return nil, err
 	}
@@ -90,32 +128,17 @@ func Load(opts Options) (*Redirect, error) {
 			r.Close()
 			return nil, fmt.Errorf("httpgateway: program %s is missing from the object", a.program)
 		}
-		pin := linkPin(opts.PinDir, a.program)
-		l, err := link.LoadPinnedLink(pin, nil)
-		switch {
-		case err == nil:
-			if err := l.Update(prog); err != nil {
-				l.Close()
-				r.Close()
-				return nil, fmt.Errorf("httpgateway: replace program of %s: %w", a.program, err)
-			}
-			r.Adopted = true
-		case errors.Is(err, fs.ErrNotExist):
-			l, err = link.AttachCgroup(link.CgroupOptions{Path: opts.CgroupRoot, Attach: a.attach, Program: prog})
-			if err != nil {
-				r.Close()
-				return nil, fmt.Errorf("httpgateway: attach %s: %w", a.program, err)
-			}
-			if err := l.Pin(pin); err != nil {
-				l.Close()
-				r.Close()
-				return nil, fmt.Errorf("httpgateway: pin link of %s: %w", a.program, err)
-			}
-		default:
+		l, adopted, err := attachOne(opts.PinDir, target, st.Ino, a.program, a.attach, prog)
+		if err != nil {
 			r.Close()
-			return nil, fmt.Errorf("httpgateway: open pinned link of %s: %w", a.program, err)
+			return nil, err
 		}
+		r.Adopted = r.Adopted || adopted
 		r.links = append(r.links, l)
+	}
+	if err := r.adoptProxyLinks(); err != nil {
+		r.Close()
+		return nil, fmt.Errorf("httpgateway: adopt gateway pod links: %w", err)
 	}
 	return r, nil
 }
@@ -127,6 +150,14 @@ func (r *Redirect) Close() {
 		l.Close()
 	}
 	r.links = nil
+	r.proxyMu.Lock()
+	for _, links := range r.proxyLinks {
+		for _, l := range links {
+			_ = l.Close()
+		}
+	}
+	r.proxyLinks, r.proxyUnpinned = nil, nil
+	r.proxyMu.Unlock()
 	if r.coll != nil {
 		r.coll.Close()
 		r.coll = nil
@@ -166,32 +197,132 @@ func Remove(dir string) error {
 	return errors.Join(errs...)
 }
 
-// checkGateway refuses a gateway the programs cannot rewrite to: only IPv4
-// (or IPv4-mapped) is supported. The zero value is valid.
-func checkGateway(gw netip.AddrPort) error {
+// attachOne returns the program's link at the target cgroup (inode ino). A
+// pinned link there gets the new program; a pinned link elsewhere is replaced.
+func attachOne(pinDir, target string, ino uint64, program string, attach ebpf.AttachType, prog *ebpf.Program) (link.Link, bool, error) {
+	pin := linkPin(pinDir, program)
+	old, err := link.LoadPinnedLink(pin, nil)
+	switch {
+	case err == nil:
+		if linkCgroup(old) == 0 || linkCgroup(old) == ino {
+			if err := old.Update(prog); err != nil {
+				_ = old.Close()
+				return nil, false, fmt.Errorf("httpgateway: replace program of %s: %w", program, err)
+			}
+			return old, true, nil
+		}
+	case errors.Is(err, fs.ErrNotExist):
+		old = nil
+	default:
+		return nil, false, fmt.Errorf("httpgateway: open pinned link of %s: %w", program, err)
+	}
+	l, err := link.AttachCgroup(link.CgroupOptions{Path: target, Attach: attach, Program: prog})
+	if err != nil {
+		if old != nil {
+			_ = old.Close()
+		}
+		return nil, false, fmt.Errorf("httpgateway: attach %s: %w", program, err)
+	}
+	if old != nil {
+		// The new link runs first; the old one goes only once it does.
+		if err := old.Unpin(); err != nil {
+			_ = old.Close()
+			_ = l.Close()
+			return nil, false, fmt.Errorf("httpgateway: unpin the old link of %s: %w", program, err)
+		}
+		_ = old.Close()
+	}
+	if err := l.Pin(pin); err != nil {
+		_ = l.Close()
+		return nil, false, fmt.Errorf("httpgateway: pin link of %s: %w", program, err)
+	}
+	return l, old != nil, nil
+}
+
+// linkCgroup returns the cgroup id a cgroup link is attached to (0: unknown).
+func linkCgroup(l link.Link) uint64 {
+	info, err := l.Info()
+	if err != nil {
+		return 0
+	}
+	if cg := info.Cgroup(); cg != nil {
+		return cg.CgroupId
+	}
+	return 0
+}
+
+// resolveUnder joins rel below root and refuses a path that leaves it.
+func resolveUnder(root, rel string) (string, error) {
+	if slices.Contains(strings.Split(rel, "/"), "..") {
+		return "", fmt.Errorf("httpgateway: attach cgroup %q leaves the cgroup root", rel)
+	}
+	return filepath.Join(root, rel), nil
+}
+
+// dropIncompatiblePins removes pinned maps whose definition the object
+// changed, and pins nothing reads any more. Programs still attached keep
+// their own reference until their links get the new programs.
+func dropIncompatiblePins(dir string, spec *ebpf.CollectionSpec) error {
+	var errs []error
+	for name, ms := range spec.Maps {
+		path := filepath.Join(dir, name)
+		m, err := ebpf.LoadPinnedMap(path, nil)
+		if err != nil {
+			continue // absent, or not a map this process can open: the load reports it
+		}
+		if ms.Compatible(m) != nil {
+			if err := os.Remove(path); err != nil {
+				errs = append(errs, fmt.Errorf("httpgateway: remove the old %s map: %w", name, err))
+			}
+		}
+		_ = m.Close()
+	}
+	for _, name := range staleMaps {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("httpgateway: remove the old %s map: %w", name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// checkGateway refuses a gateway the programs cannot rewrite to. The zero values are valid.
+func checkGateway(gw netip.AddrPort, gw6 netip.Addr) error {
 	if gw.IsValid() && !gw.Addr().Unmap().Is4() {
 		return fmt.Errorf("httpgateway: gateway address %s is not IPv4", gw.Addr())
+	}
+	if gw6.IsValid() && (!gw6.Is6() || gw6.Is4In6() || gw6.IsUnspecified()) {
+		return fmt.Errorf("httpgateway: gateway address %s is not IPv6", gw6)
+	}
+	if gw6.IsValid() && !gw.IsValid() {
+		return errors.New("httpgateway: an IPv6 gateway needs the IPv4 one")
 	}
 	return nil
 }
 
-// SetGateway sets the listener AI connections are rewritten to. The zero value
-// stops the rewrite for every binding. Only an IPv4 address is accepted.
-func (r *Redirect) SetGateway(gw netip.AddrPort) error {
-	if err := checkGateway(gw); err != nil {
+// SetGateway sets the listeners connections are rewritten to. The zero gw
+// stops the rewrite for every binding; the zero gw6 refuses real IPv6.
+func (r *Redirect) SetGateway(gw netip.AddrPort, gw6 netip.Addr) error {
+	if err := checkGateway(gw, gw6); err != nil {
 		return err
 	}
-	var value [8]byte
+	var value [configSize]byte
 	if gw.IsValid() {
 		a := gw.Addr().Unmap().As4()
 		copy(value[0:4], a[:])
 		binary.BigEndian.PutUint16(value[4:], gw.Port())
+		if gw6.IsValid() {
+			a6 := gw6.As16()
+			copy(value[8:24], a6[:])
+		}
 	}
 	if err := r.coll.Maps["cfg"].Put(uint32(0), value); err != nil {
 		return fmt.Errorf("httpgateway: set gateway: %w", err)
 	}
 	return nil
 }
+
+// configSize is the cfg value: gateway_ip4, gateway_port, pad, gateway_ip6.
+const configSize = 24
 
 // SetBinding binds a cgroup, or changes its binding.
 func (r *Redirect) SetBinding(cgroup uint64, b Binding) error {
@@ -220,63 +351,30 @@ func (r *Redirect) DeleteBinding(cgroup uint64) error {
 	return err
 }
 
-// SetAIDst adds an address to a binding's AI set. expiry is on the clock of
-// bpf_ktime_get_ns (CLOCK_MONOTONIC); 0 never expires.
-func (r *Redirect) SetAIDst(binding uint32, addr netip.Addr, expiry uint64) error {
-	return r.coll.Maps[MapAIDsts].Put(encodeAIDstKey(binding, addr), expiry)
+// SetSkip marks a container cgroup whose own connections are never touched.
+func (r *Redirect) SetSkip(cgroup uint64) error {
+	return r.coll.Maps[MapSkip].Put(cgroup, uint8(1))
 }
 
-// DeleteAIDst removes an address from a binding's AI set.
-func (r *Redirect) DeleteAIDst(binding uint32, addr netip.Addr) error {
-	err := r.coll.Maps[MapAIDsts].Delete(encodeAIDstKey(binding, addr))
+// DeleteSkip removes a skip entry; a missing one is not an error.
+func (r *Redirect) DeleteSkip(cgroup uint64) error {
+	err := r.coll.Maps[MapSkip].Delete(cgroup)
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
 		return nil
 	}
 	return err
 }
 
-// AddExempt adds a destination range that always keeps its own route.
-func (r *Redirect) AddExempt(p netip.Prefix) error {
-	return r.coll.Maps[MapExempt].Put(encodeExemptKey(p), uint8(1))
-}
-
-// Exempt returns the exempt ranges.
-func (r *Redirect) Exempt() ([]netip.Prefix, error) {
-	var out []netip.Prefix
-	var key [ExemptKeySize]byte
+// Skips returns the skipped cgroups.
+func (r *Redirect) Skips() (map[uint64]bool, error) {
+	out := map[uint64]bool{}
+	var cgroup uint64
 	var value uint8
-	it := r.coll.Maps[MapExempt].Iterate()
-	for it.Next(&key, &value) {
-		p, err := decodeExemptKey(key[:])
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, p)
+	it := r.coll.Maps[MapSkip].Iterate()
+	for it.Next(&cgroup, &value) {
+		out[cgroup] = true
 	}
 	return out, it.Err()
-}
-
-// ReplaceExempt makes the exempt set equal to want. Ranges are added before
-// others are removed, so a range in both sets is exempt throughout.
-func (r *Redirect) ReplaceExempt(want []netip.Prefix) error {
-	have, err := r.Exempt()
-	if err != nil {
-		return fmt.Errorf("httpgateway: read exempt: %w", err)
-	}
-	keep := map[[ExemptKeySize]byte]bool{}
-	var errs []error
-	for _, p := range want {
-		keep[encodeExemptKey(p)] = true
-		errs = append(errs, r.AddExempt(p))
-	}
-	for _, p := range have {
-		if key := encodeExemptKey(p); !keep[key] {
-			if err := r.coll.Maps[MapExempt].Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-				errs = append(errs, err)
-			}
-		}
-	}
-	return errors.Join(errs...)
 }
 
 // Bindings returns every bound cgroup.
@@ -291,22 +389,6 @@ func (r *Redirect) Bindings() (map[uint64]Binding, error) {
 			return nil, err
 		}
 		out[cgroup] = b
-	}
-	return out, it.Err()
-}
-
-// AIDsts returns every AI set entry with its expiry.
-func (r *Redirect) AIDsts() (map[AIDst]uint64, error) {
-	out := map[AIDst]uint64{}
-	var key [AIDstKeySize]byte
-	var expiry uint64
-	it := r.coll.Maps[MapAIDsts].Iterate()
-	for it.Next(&key, &expiry) {
-		k, err := decodeAIDstKey(key[:])
-		if err != nil {
-			return nil, err
-		}
-		out[k] = expiry
 	}
 	return out, it.Err()
 }
@@ -334,13 +416,18 @@ func (r *Redirect) Conns() (map[ConnKey]Conn, error) {
 // Stats are the programs' counters since the maps were created.
 type Stats struct {
 	Redirected, RecordedDirect, Established, Closed uint64
-	QUICRefused, IPv6Refused, Exempted, GateOpen    uint64
+	// QUICRefused counts sendmsg refusals; UDPConnectRefused connect ones,
+	// which getaddrinfo also makes to sort addresses.
+	QUICRefused, IPv6Refused, GateOpen   uint64
+	Bypassed, Skipped, UDPConnectRefused uint64
+	Redirected6                          uint64
 }
 
 // Stats reads the counters.
 func (r *Redirect) Stats() (Stats, error) {
 	var out Stats
-	fields := []*uint64{&out.Redirected, &out.RecordedDirect, &out.Established, &out.Closed, &out.QUICRefused, &out.IPv6Refused, &out.Exempted, &out.GateOpen}
+	fields := []*uint64{&out.Redirected, &out.RecordedDirect, &out.Established, &out.Closed, &out.QUICRefused, &out.IPv6Refused, &out.GateOpen,
+		&out.Bypassed, &out.Skipped, &out.UDPConnectRefused, &out.Redirected6}
 	for i, f := range fields {
 		var perCPU []uint64
 		if err := r.coll.Maps["stats"].Lookup(uint32(i), &perCPU); err != nil {
