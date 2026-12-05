@@ -104,19 +104,46 @@ var systemHeaders = []string{
 
 func systemHeader(name string) bool { return slices.Contains(systemHeaders, name) }
 
+// repoShadow returns a file of the repository (relative to root) that an
+// angle include of name could resolve to if the builder searched the
+// source tree with -I: a path equal to name or ending in /name. "" when none.
+// A listed builder header with a shadow is refused, so it can never stand
+// for a repository file outside the digest (rev-b LOW-4).
+func repoShadow(root, name string) (string, error) {
+	var shadow string
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || shadow != "" {
+			return err
+		}
+		if d.IsDir() && d.Name() == ".git" {
+			return filepath.SkipDir
+		}
+		rel, err := filepath.Rel(root, path)
+		if err == nil && !d.IsDir() && (filepath.ToSlash(rel) == name || strings.HasSuffix(filepath.ToSlash(rel), "/"+name)) {
+			shadow = filepath.ToSlash(rel)
+		}
+		return err
+	})
+	return shadow, err
+}
+
 // sourceIncludes returns the files that sources #include with quotes,
 // transitively, resolved against the including file's directory. It cannot
-// miss an include silently: every line whose first non-blank character is #
-// must be a directive in otherDirectives, an empty directive, or exactly
-// `#include "file"` (an existing file under root) or `#include <system>`
-// (systemHeader); anything else (include_next, import, a macro include, a
-// comment or a line continuation inside the directive, an unknown
-// directive) is an error, never skipped. A directive in a block comment is
-// read as code: it can only add a file or fail.
+// miss an include silently. Comments are blanked first (stripComments), as
+// the preprocessor treats them as white space, so `/* x */ #include "f"` and
+// `# /* x */ include "f"` are read. Then every line whose first non-blank
+// character is # must be a directive in otherDirectives, an empty directive,
+// or exactly `#include "file"` (an existing file under root) or
+// `#include <system>` (systemHeader); anything else (include_next, import, a
+// macro include, a line continuation inside the directive, an unknown
+// directive) is an error, never skipped. A line with an include or import
+// directive that does not start the line (what comment blanking could leave,
+// say after a stray quote) is an error too.
 func sourceIncludes(root string, sources []string) ([]string, error) {
 	quoted := regexp.MustCompile(`^include\s*"([^"]+)"\s*(//.*)?$`)
 	angle := regexp.MustCompile(`^include\s*<([^>]+)>\s*(//.*)?$`)
 	word := regexp.MustCompile(`^[A-Za-z_]\w*`)
+	inner := regexp.MustCompile(`\S.*#\s*(include|import)`)
 	seen := map[string]bool{}
 	var out []string
 	queue := slices.Clone(sources)
@@ -127,8 +154,15 @@ func sourceIncludes(root string, sources []string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		for n, line := range strings.Split(string(data), "\n") {
+		code, err := stripComments(string(data))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+		for n, line := range strings.Split(code, "\n") {
 			line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+			if inner.MatchString(line) {
+				return nil, fmt.Errorf("%s:%d: %q: an include that does not start its line", file, n+1, line)
+			}
 			if !strings.HasPrefix(line, "#") {
 				continue
 			}
@@ -140,6 +174,9 @@ func sourceIncludes(root string, sources []string) ([]string, error) {
 			if m := angle.FindStringSubmatch(d); m != nil {
 				if !systemHeader(m[1]) {
 					return nil, fmt.Errorf("%s: not a known system header; quote it or extend systemHeader", where)
+				}
+				if shadow, err := repoShadow(root, m[1]); err != nil || shadow != "" {
+					return nil, fmt.Errorf("%s: the repository has %q, which a builder search path could pick instead of the builder header (%v)", where, shadow, err)
 				}
 				continue
 			}
@@ -162,6 +199,76 @@ func sourceIncludes(root string, sources []string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// stripComments replaces every C comment of src by spaces, keeping its line
+// breaks, so lines keep their numbers. String and character literals are
+// skipped (a "/*" in a string is not a comment); a literal ends at the end of
+// its line at the latest, so a stray quote cannot hide the rest of the file.
+// An unterminated block comment is an error.
+func stripComments(src string) (string, error) {
+	out := []byte(src)
+	const (
+		code = iota
+		line
+		block
+		str
+		char
+	)
+	state := code
+	for i := 0; i < len(out); i++ {
+		c := out[i]
+		next := byte(0)
+		if i+1 < len(out) {
+			next = out[i+1]
+		}
+		switch state {
+		case code:
+			switch {
+			case c == '/' && next == '/':
+				state = line
+				out[i], out[i+1] = ' ', ' '
+				i++
+			case c == '/' && next == '*':
+				state = block
+				out[i], out[i+1] = ' ', ' '
+				i++
+			case c == '"':
+				state = str
+			case c == '\'':
+				state = char
+			}
+		case line:
+			if c == '\n' {
+				state = code
+			} else {
+				out[i] = ' '
+			}
+		case block:
+			if c == '*' && next == '/' {
+				state = code
+				out[i], out[i+1] = ' ', ' '
+				i++
+			} else if c != '\n' {
+				out[i] = ' '
+			}
+		case str, char:
+			quote := byte('"')
+			if state == char {
+				quote = '\''
+			}
+			switch {
+			case c == '\\' && next != '\n':
+				i++
+			case c == quote || c == '\n':
+				state = code
+			}
+		}
+	}
+	if state == block {
+		return "", fmt.Errorf("unterminated block comment")
+	}
+	return string(out), nil
 }
 
 // A gadget source change fails here until sectionSources is updated, next
@@ -281,16 +388,18 @@ func TestSectionSourceDigestCRLF(t *testing.T) {
 // a file the build may read.
 func TestSourceIncludesRefusesUnreadDirectives(t *testing.T) {
 	for name, line := range map[string]string{
-		"missing file":         `#include "nowhere.h"`,
-		"outside the repo":     `#include "../../../../../../etc/hostname"`,
-		"unknown system":       `#include <common/slots.h>`,
-		"macro include":        `#include HEADER`,
-		"include_next":         `#include_next "pin.h"`,
-		"import":               `#import "pin.h"`,
-		"comment in directive": `# /* x */ include "pin.h"`,
-		"line continuation":    "#include \\\n\"pin.h\"",
-		"unknown directive":    `#embed "pin.h"`,
-		"trailing text":        `#include "pin.h" x`,
+		"missing file":     `#include "nowhere.h"`,
+		"outside the repo": `#include "../../../../../../etc/hostname"`,
+		"unknown system":   `#include <common/slots.h>`,
+		"macro include":    `#include HEADER`,
+		"include_next":     `#include_next "pin.h"`,
+		"import":           `#import "pin.h"`,
+		"include after a stray quote and a comment": "#error don't /* x\n*/ #include \"pin.h\"",
+		"include after code":                        `int x; #include "pin.h"`,
+		"unterminated comment":                      `/* x`,
+		"line continuation":                         "#include \\\n\"pin.h\"",
+		"unknown directive":                         `#embed "pin.h"`,
+		"trailing text":                             `#include "pin.h" x`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			root, write := sourceTree(t)
@@ -320,15 +429,61 @@ func TestSourceIncludesRefusesUnreadDirectives(t *testing.T) {
 	}
 }
 
-// On the real tree, a cross-check by plain text: a shared header whose file
-// name is on any line of a section's sources that says "include" (code,
-// comment or string, any spacing or form) must be in the scan's result.
-// Mentions in prose ("see arming.h") are not includes and are not counted.
-func TestSectionSourceIncludesAreComplete(t *testing.T) {
-	commons, err := filepath.Glob(filepath.Join(repoRoot, "pkg", "ebpf", "gadgets", "common", "*.h"))
-	if err != nil || len(commons) == 0 {
-		t.Fatalf("shared headers: %v %v", commons, err)
+// uncovered cross-checks an include scan by plain text, independently of
+// its parser: on every line of sources and included that says "include"
+// (code, comment or string, any spacing or form), each name ending in .h
+// that resolves to a file next to that line's file, or that is the base
+// name of a header anywhere under pkg/ebpf/gadgets/common (nested
+// directories included), must be in sources or included. It returns the
+// names that are not.
+func uncovered(t *testing.T, root string, sources, included []string) []string {
+	t.Helper()
+	var commons []string
+	err := filepath.WalkDir(filepath.Join(root, "pkg", "ebpf", "gadgets", "common"), func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(path, ".h") {
+			commons = append(commons, filepath.Clean(path))
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	covered := map[string]bool{}
+	for _, f := range append(slices.Clone(sources), included...) {
+		covered[filepath.Clean(f)] = true
+	}
+	name := regexp.MustCompile(`[A-Za-z0-9_./-]+\.h\b`)
+	var out []string
+	for f := range covered {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if !strings.Contains(strings.ToLower(line), "include") {
+				continue
+			}
+			for _, n := range name.FindAllString(line, -1) {
+				if p := filepath.Clean(filepath.Join(filepath.Dir(f), n)); !covered[p] {
+					if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+						out = append(out, f+": "+n)
+					}
+				}
+				for _, h := range commons {
+					if filepath.Base(h) == filepath.Base(n) && !covered[h] {
+						out = append(out, f+": "+n+" ("+h+")")
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// On the real tree, the scan covers every header an include line names
+// (uncovered). Mentions in prose ("see arming.h") are not on include lines
+// and are not counted.
+func TestSectionSourceIncludesAreComplete(t *testing.T) {
 	for _, section := range slices.Sorted(maps.Keys(sectionManifests)) {
 		dir := filepath.Join(repoRoot, "pkg", "ebpf", "gadgets", "enforce_"+section)
 		var sources []string
@@ -340,27 +495,74 @@ func TestSectionSourceIncludesAreComplete(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", section, err)
 		}
-		all := append(slices.Clone(sources), included...)
-		var lines []string
-		for _, f := range all {
-			data, err := os.ReadFile(f)
+		if len(included) == 0 {
+			t.Errorf("%s: no shared header found", section)
+		}
+		if u := uncovered(t, repoRoot, sources, included); len(u) > 0 {
+			t.Errorf("%s: include lines name headers the scan did not include: %v", section, u)
+		}
+	}
+}
+
+// A comment before a directive is white space to the preprocessor: the
+// header it includes, in a nested directory of common, is an input, and
+// the cross-check sees it too (Copilot 4811715182).
+func TestSourceIncludesReadsCommentPrefixedNestedInclude(t *testing.T) {
+	for name, line := range map[string]string{
+		"block comment before #":   `/* dependency */ #include "nested/extra.h"`,
+		"multi-line comment":       "/* a\n b */ #include \"nested/extra.h\"",
+		"comment inside directive": `# /* x */ include "nested/extra.h"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, write := sourceTree(t)
+			write("pkg/ebpf/gadgets/common/slots.h", line+"\n#include \"pin.h\"\n")
+			write("pkg/ebpf/gadgets/common/nested/extra.h", "#define E\n")
+			before := fileDigest(t, root)
+			write("pkg/ebpf/gadgets/common/nested/extra.h", "#define E2\n")
+			if fileDigest(t, root) == before {
+				t.Fatal("a change of the nested header left the digest")
+			}
+			gadget := filepath.Join(root, "pkg", "ebpf", "gadgets", "enforce_"+sandboxpolicy.SectionFile)
+			sources := []string{filepath.Join(gadget, "program.bpf.c"), filepath.Join(gadget, "file_policy.h")}
+			included, err := sourceIncludes(root, sources)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, line := range strings.Split(string(data), "\n") {
-				if strings.Contains(strings.ToLower(line), "include") {
-					lines = append(lines, line)
-				}
+			if u := uncovered(t, root, sources, included); len(u) > 0 {
+				t.Fatalf("uncovered: %v", u)
 			}
-		}
-		for _, h := range commons {
-			named := slices.ContainsFunc(lines, func(line string) bool { return strings.Contains(line, filepath.Base(h)) })
-			if named && !slices.Contains(included, filepath.Clean(h)) {
-				t.Errorf("%s: an include line names %s, which the scan did not include", section, filepath.Base(h))
+			// The cross-check itself sees the nested header: without it
+			// in the scan's result, it is reported.
+			without := slices.DeleteFunc(slices.Clone(included), func(p string) bool { return strings.HasSuffix(p, "extra.h") })
+			if u := uncovered(t, root, sources, without); len(u) == 0 {
+				t.Fatal("the cross-check misses a nested header")
 			}
+		})
+	}
+}
+
+// No listed builder header has a file of the same path in the repository,
+// at any depth (pkg/ebpf/gadgets/bpf included); a shadow makes the scan
+// refuse the include (rev-b LOW-4).
+func TestSystemHeadersHaveNoRepoShadow(t *testing.T) {
+	for _, name := range systemHeaders {
+		shadow, err := repoShadow(repoRoot, name)
+		if err != nil || shadow != "" {
+			t.Errorf("<%s>: shadowed by %q (%v)", name, shadow, err)
 		}
-		if len(included) == 0 {
-			t.Errorf("%s: no shared header found", section)
+	}
+	for _, shadow := range []string{"pkg/ebpf/gadgets/bpf/bpf_helpers.h", "bpf/bpf_helpers.h", "x/y/bpf/bpf_helpers.h"} {
+		root, write := sourceTree(t)
+		before := fileDigest(t, root)
+		write(shadow, "#define S\n")
+		if _, err := sectionSourceDigest(root, sandboxpolicy.SectionFile); err == nil {
+			t.Errorf("%s shadows <bpf/bpf_helpers.h> but was accepted", shadow)
+		}
+		// A file that only shares the base name is no shadow.
+		root, write = sourceTree(t)
+		write("pkg/ebpf/gadgets/other/bpf_helpers.h", "#define S\n")
+		if fileDigest(t, root) != before {
+			t.Error("an unrelated file moved the digest")
 		}
 	}
 }

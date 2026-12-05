@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	filepolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_file/policy"
+	netpolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_network/policy"
 	"github.com/kubescape/node-agent/pkg/watcher"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -588,7 +590,7 @@ func gateStrictSections(plan Plan, specs map[PolicyIdentity]api.PolicySpec, reco
 				continue
 			}
 			enforced = enforced || p.Mode == api.ModeEnforce
-			override = override || overrides[i][sec.name]
+			override = override || overrides[i][sec.name] || servesEnforce(p, sec.name)
 		}
 		if override && !enforced {
 			if out == nil {
@@ -598,6 +600,39 @@ func gateStrictSections(plan Plan, specs map[PolicyIdentity]api.PolicySpec, reco
 		}
 	}
 	return out, true
+}
+
+// servesEnforce reports whether the network or file document that p serves
+// enforces anything: its mode, or a rule or default overridden to enforce.
+// It reads the document, not a spec: while binding discovery fails, the
+// snapshot keeps the translations of the last reconcile (podInputs) while
+// the policies move on, so a same-identity replacement that drops an
+// override is served with the old, still enforcing document. A section is
+// never left non-Strict while its served document enforces (Copilot
+// 4811715164). The privilege part is the spec's own section, which
+// policyOverrides reads.
+func servesEnforce(p CompiledPolicy, section string) bool {
+	const enforce = string(api.RuleEnforce)
+	switch section {
+	case SectionNetwork:
+		if n := p.Network; n != nil {
+			e := n.Egress.Policy.Egress
+			return n.Egress.Policy.Mode == enforce || e.DefaultMode == enforce || slices.ContainsFunc(e.Rules, func(r netpolicy.Rule) bool { return r.Mode == enforce })
+		}
+	case SectionFile:
+		if f := p.File; f != nil {
+			fs := f.Doc.Policy.File
+			if f.Doc.Policy.Mode == enforce || slices.ContainsFunc(fs.Rules, func(r filepolicy.Rule) bool { return r.Mode == enforce }) {
+				return true
+			}
+			for _, d := range fs.Defaults {
+				if d.Mode == enforce {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // podPlan keeps, from the container plans of one pod, each section whose

@@ -2,11 +2,13 @@ package sandboxpolicy
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strconv"
 	"testing"
 
 	filepolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_file/policy"
+	netpolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_network/policy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -330,6 +332,110 @@ func TestClassifyEnforceIdentityIsGateStrict(t *testing.T) {
 		got := classifyOne(t, syncedController(t, p), pod, facts)
 		if got.Class != PodSelected || !got.Strict || len(got.Sections) != tc.sections {
 			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
+// While binding discovery fails, the snapshot keeps the last reconcile's
+// network and file documents (podInputs) while the policies move on. A
+// same-identity Audit replacement that drops the enforce override compiles,
+// but the plan still serves the old, enforcing document: its section stays
+// gate-Strict until the documents are rebuilt (Copilot 4811715164).
+func TestPodPlansAtBindingErrorKeepsServedOverride(t *testing.T) {
+	ctx := context.Background()
+	b := Binding{PodUID: "pod", Namespace: "ns", PodName: "pod", ContainerName: "app", Kind: "regular", PodLabels: map[string]string{"app": "test"}}
+	netPolicy := policy("p", "ns")
+	netPolicy.Spec.PolicySpec = netSpec(api.ActionAllow)
+	netPolicy.Spec.Network.DefaultMode = &api.NetworkDefaultModes{Egress: api.RuleEnforce}
+	filePolicy := policy("p", "ns")
+	filePolicy.Spec.PolicySpec = fileSpec(api.ActionAllow, api.FileRule{Rule: api.Rule{Name: "no-etc", Action: api.ActionDeny, Mode: api.RuleEnforce}, Target: api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/etc/**"}}, Access: []string{"write"}}})
+	for name, tc := range map[string]struct {
+		p       *api.SandboxPolicy
+		section string
+		drop    func(*api.SandboxPolicy)
+		served  func(Plan) bool
+	}{
+		"network": {netPolicy, SectionNetwork,
+			func(p *api.SandboxPolicy) { p.Spec.Network.DefaultMode = nil },
+			func(plan Plan) bool { return plan.Policies[0].Network.Egress.Policy.Egress.DefaultMode == "enforce" }},
+		"file": {filePolicy, SectionFile,
+			func(p *api.SandboxPolicy) { p.Spec.File.Rules[0].Mode = "" },
+			func(plan Plan) bool { return plan.Policies[0].File.Doc.Policy.File.Rules[0].Mode == "enforce" }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := tc.p.DeepCopy()
+			p.Spec.Mode = api.ModeAudit
+			c := syncedController(t, p)
+			if plans, _, ok := c.PodPlansAt([]Binding{b}); !ok || !plans["pod"].GateStrict[tc.section] {
+				t.Fatalf("before: %v %+v", ok, plans["pod"])
+			}
+			if err := c.ReportBindingFailure(ctx, errors.New("discovery incomplete")); err == nil {
+				t.Fatal("binding failure hidden")
+			}
+			dropped := p.DeepCopy()
+			tc.drop(dropped)
+			c.ModifyHandler(ctx, dropped)
+			for i := 0; i < 2; i++ {
+				plans, _, ok := c.PodPlansAt([]Binding{b})
+				got := plans["pod"]
+				if !ok || len(got.Policies) != 1 || !tc.served(got) {
+					t.Fatalf("refresh %d: the old enforcing document is not served (the scenario): %v %+v", i, ok, got)
+				}
+				if !got.GateStrict[tc.section] {
+					t.Fatalf("refresh %d: %s served enforcing but not gate-Strict: %+v", i, tc.section, got.GateStrict)
+				}
+			}
+			// Discovery recovers: the document is rebuilt from the current
+			// spec, which enforces nothing, and the class follows.
+			if err := c.SetBindings(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			plans, _, ok := c.PodPlansAt([]Binding{b})
+			if got := plans["pod"]; !ok || len(got.Policies) != 1 || tc.served(got) || got.GateStrict[tc.section] {
+				t.Fatalf("after recovery: %v %+v", ok, got)
+			}
+		})
+	}
+}
+
+// servesEnforce sees each way a served document enforces, alone: the
+// document mode, the network default mode, a network rule mode, a file rule
+// mode and a file per-access default (rev-b LOW-5).
+func TestServesEnforce(t *testing.T) {
+	network := func(edit func(*NetworkPlan)) CompiledPolicy {
+		n := &NetworkPlan{Egress: netpolicy.Document{Policy: netpolicy.Policy{Mode: "audit", Egress: netpolicy.Section{Default: "allow", DefaultMode: "audit",
+			Rules: []netpolicy.Rule{{Name: "r", Action: "deny", Mode: "audit"}, {Name: "s", Action: "deny"}}}}}}
+		edit(n)
+		return CompiledPolicy{Mode: api.ModeAudit, Network: n}
+	}
+	file := func(edit func(*FilePlan)) CompiledPolicy {
+		f := &FilePlan{Doc: filepolicy.Document{Policy: filepolicy.Policy{Mode: "audit", File: filepolicy.Section{
+			Defaults: map[string]filepolicy.Default{"read": {Action: "allow"}, "write": {Action: "deny", Mode: "audit"}},
+			Rules:    []filepolicy.Rule{{Name: "r", Action: "deny", Mode: "audit"}, {Name: "s", Action: "deny"}}}}}}
+		edit(f)
+		return CompiledPolicy{Mode: api.ModeAudit, File: f}
+	}
+	for name, tc := range map[string]struct {
+		p       CompiledPolicy
+		section string
+		want    bool
+	}{
+		"network audit":        {network(func(*NetworkPlan) {}), SectionNetwork, false},
+		"network policy mode":  {network(func(n *NetworkPlan) { n.Egress.Policy.Mode = "enforce" }), SectionNetwork, true},
+		"network default mode": {network(func(n *NetworkPlan) { n.Egress.Policy.Egress.DefaultMode = "enforce" }), SectionNetwork, true},
+		"network rule mode":    {network(func(n *NetworkPlan) { n.Egress.Policy.Egress.Rules[1].Mode = "enforce" }), SectionNetwork, true},
+		"file audit":           {file(func(*FilePlan) {}), SectionFile, false},
+		"file policy mode":     {file(func(f *FilePlan) { f.Doc.Policy.Mode = "enforce" }), SectionFile, true},
+		"file rule mode":       {file(func(f *FilePlan) { f.Doc.Policy.File.Rules[1].Mode = "enforce" }), SectionFile, true},
+		"file access default": {file(func(f *FilePlan) {
+			f.Doc.Policy.File.Defaults["write"] = filepolicy.Default{Action: "deny", Mode: "enforce"}
+		}), SectionFile, true},
+		"network for file": {network(func(n *NetworkPlan) { n.Egress.Policy.Mode = "enforce" }), SectionFile, false},
+		"file for network": {file(func(f *FilePlan) { f.Doc.Policy.Mode = "enforce" }), SectionNetwork, false},
+		"privilege":        {network(func(n *NetworkPlan) { n.Egress.Policy.Mode = "enforce" }), SectionPrivilege, false},
+	} {
+		if got := servesEnforce(tc.p, tc.section); got != tc.want {
+			t.Errorf("%s: servesEnforce = %v, want %v", name, got, tc.want)
 		}
 	}
 }
