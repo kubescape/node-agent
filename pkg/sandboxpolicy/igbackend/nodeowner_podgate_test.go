@@ -25,6 +25,8 @@ type gateInstance struct {
 	entries map[uint64]enforcement.Binding
 	adopted map[uint64]bool
 	readErr error
+	// unbindErrBy fails Unbind of a cgroup (S3: the ReleasePod retry).
+	unbindErrBy map[uint64]error
 	// unbindErr fails an unbind after its entry is deleted, as
 	// enforcement.Bindings.unbind does when forgetCreds fails.
 	unbindErr error
@@ -89,6 +91,9 @@ func (i *gateInstance) Bind(b enforcement.Binding) error {
 }
 
 func (i *gateInstance) Unbind(c enforcement.ContainerIdentity) error {
+	if err := i.unbindErrBy[c.CgroupID]; err != nil {
+		return err
+	}
 	if i.unbindBeforeErr != nil {
 		return i.unbindBeforeErr
 	}
@@ -303,7 +308,10 @@ func TestMarkPodTransitions(t *testing.T) {
 		{name: "Strict to Audit, equal", setup: markAt(strictPlan, seq(5, 5)), plan: privAuditPlan, seq: seq(5, 5), stale: true, wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
 		{name: "Strict to Audit, older", setup: markAt(strictPlan, seq(5, 5)), plan: privAuditPlan, seq: seq(4, 4), stale: true, wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
 		{name: "Strict to Audit, incomparable", setup: markAt(strictPlan, seq(5, 5)), plan: privAuditPlan, seq: seq(4, 6), stale: true, wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
-		{name: "plan change, same class, equal", setup: markAt(strictPlan, seq(5, 5)), plan: strictPlan2, seq: seq(5, 5), wantStrict: true, wantPlan: strictPlan2, wantSeq: seq(5, 5)},
+		// Owner batch 16 (Copilot #1165 4799124574): another policy set at
+		// an equal sequence may come from an older informer read.
+		{name: "plan change, same class, equal: refused", setup: markAt(strictPlan, seq(5, 5)), plan: strictPlan2, seq: seq(5, 5), stale: true, wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
+		{name: "plan change, same class, newer", setup: markAt(strictPlan, seq(5, 5)), plan: strictPlan2, seq: seq(5, 6), wantStrict: true, wantPlan: strictPlan2, wantSeq: seq(5, 6)},
 		{name: "plan change, same class, older", setup: markAt(strictPlan, seq(5, 5)), plan: strictPlan2, seq: seq(5, 4), stale: true, wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
 		{name: "same mark, older: nothing to write", setup: markAt(strictPlan, seq(5, 5)), plan: strictPlan, seq: seq(4, 4), wantStrict: true, wantPlan: strictPlan, wantSeq: seq(5, 5)},
 		{name: "same mark, newer: order moves on", setup: markAt(strictPlan, seq(5, 5)), plan: strictPlan, seq: seq(7, 7), wantStrict: true, wantPlan: strictPlan, wantSeq: seq(7, 7)},
@@ -868,6 +876,9 @@ func TestBindPodsOrdersStartGateRecords(t *testing.T) {
 		{name: "Audit to Strict, no sequence: bound to Strict (a raise)", mark: privAuditPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan)}, want: "bound", strict: true, lastSeq: seq(5, 5)},
 		{name: "bound Audit to Strict, no sequence: moved (a raise)", mark: privAuditPlan, bound: true, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan)}, want: "bound", strict: true, lastSeq: seq(5, 5)},
 		{name: "Strict to another Strict, no sequence: kept", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan2)}, want: "pending", strict: true, lastSeq: seq(5, 5)},
+		// Owner batch 16: another policy set needs a strictly newer sequence.
+		{name: "Strict to another Strict, equal: refused", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan2)}, seq: ptrSeq(5, 5), stale: true, want: "pending", strict: true, lastSeq: seq(5, 5)},
+		{name: "Strict to another Strict, newer: bound", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(strictPlan2)}, seq: ptrSeq(6, 6), want: "bound", strict: true, lastSeq: seq(6, 6)},
 		{name: "bound, Strict to Audit, equal: refused", mark: strictPlan, bound: true, pods: []sandboxpolicy.PodBinding{gatePod(privAuditPlan)}, seq: ptrSeq(5, 5), stale: true, want: "bound", strict: true, lastSeq: seq(5, 5)},
 		{name: "empty plan keeps the mark", mark: strictPlan, pods: []sandboxpolicy.PodBinding{gatePod(sandboxpolicy.Plan{})}, want: "pending", strict: true, lastSeq: seq(5, 5)},
 	}

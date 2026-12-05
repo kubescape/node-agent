@@ -162,6 +162,12 @@ func (p *nodeBinding) close() error {
 type podBinding struct {
 	pod         sandboxpolicy.PodBinding
 	combination string
+	// refusedPlan: the last bindPods that listed the pod refused its write
+	// (a stale sequence: another policy set at an equal sequence, owner
+	// batch 16): the binding enforces a plan the input no longer asks for.
+	// Status reports it faulted, never confirmed (CodeRabbit #1165
+	// 4806793247), until a call applies the input.
+	refusedPlan bool
 	// confirmed: the binding judges every task of the pod's containers. With
 	// arming, only when it was bound in the current instance before any
 	// container of the pod started (a pod binding arms no running task).
@@ -285,18 +291,19 @@ func joinSeq(a, b sandboxpolicy.Seq) sandboxpolicy.Seq {
 }
 
 // admits reports whether a write at seq applies to the record (see
-// sandboxpolicy.Seq.Admits). A record main wrote admits every write. A
-// sequenced one admits a write without a sequence (seq nil, main's BindPods)
-// only when it raises the record (Audit to Strict, a removal taken back),
-// which cannot fail open; never a loosening or another plan change.
-func (p *podBinding) admits(seq *sandboxpolicy.Seq, loosen, raise bool) bool {
+// sandboxpolicy.Seq.Admits; sameSet: the write keeps the record's policy
+// set). A record main wrote admits every write. A sequenced one admits a
+// write without a sequence (seq nil, main's BindPods) only when it raises
+// the record (Audit to Strict, a removal taken back), which cannot fail
+// open; never a loosening or another plan change.
+func (p *podBinding) admits(seq *sandboxpolicy.Seq, loosen, raise, sameSet bool) bool {
 	if !p.sequenced {
 		return true
 	}
 	if seq == nil {
 		return raise && !loosen
 	}
-	return seq.Admits(p.lastSeq, loosen)
+	return seq.Admits(p.lastSeq, loosen, sameSet)
 }
 
 // advance keeps the newest sequence that wrote the record: it never lowers
@@ -312,7 +319,7 @@ func (p *podBinding) advance(seq *sandboxpolicy.Seq) {
 // it (S2 review v5, L3): a removal is taken back only when the whole write
 // is admitted. Runs under mu.
 func (b *nodeOwner[C]) takesBack(current *podBinding, p sandboxpolicy.PodBinding, seq *sandboxpolicy.Seq) bool {
-	if !current.admits(seq, false, true) {
+	if !current.admits(seq, false, true, true) {
 		return false
 	}
 	combination, policies := b.section.combination(p.Plan)
@@ -323,7 +330,16 @@ func (b *nodeOwner[C]) takesBack(current *podBinding, p sandboxpolicy.PodBinding
 	if current.combination == combination && was == strict && p.CgroupID == current.pod.CgroupID && p.CgroupPath == current.pod.CgroupPath {
 		return true
 	}
-	return current.admits(seq, was && !strict, !was && strict)
+	return current.admits(seq, was && !strict, !was && strict, sameSetOrRaise(current.combination == combination, was, strict))
+}
+
+// sameSetOrRaise is Admits' sameSet for a write that changes a start gate
+// record's plan or class: an equal sequence admits it only when it keeps the
+// record's policy set (owner batch 16, Copilot #1165 4799124574), or when it
+// raises the record from Audit to Strict, which cannot fail open (the older
+// read's raise is undone by the next newer classification).
+func sameSetOrRaise(sameSet, was, strict bool) bool {
+	return sameSet || (!was && strict)
 }
 
 // gateStrict is the start gate class of a pod plan's policies of the
@@ -1348,7 +1364,7 @@ func (b *nodeOwner[C]) BoundPodPlans() (confirmed, faulted []sandboxpolicy.Plan)
 		}
 		slot, ok := b.slots[p.combination]
 		switch {
-		case !ready || !ok || p.bindPending || p.pendingUnbind || p.oldPod != nil || b.instance.SlotHealth(slot) != nil:
+		case !ready || !ok || p.bindPending || p.pendingUnbind || p.oldPod != nil || p.refusedPlan || b.instance.SlotHealth(slot) != nil:
 			faulted = append(faulted, p.pod.Plan)
 		case p.confirmed:
 			confirmed = append(confirmed, p.pod.Plan)
@@ -1416,6 +1432,9 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 	// the section's Settle back.
 	refused := 0
 	stale := func(p sandboxpolicy.PodBinding) {
+		if current := b.pods[p.PodUID]; current != nil {
+			current.refusedPlan = true
+		}
 		if seq == nil {
 			refused++
 			return
@@ -1423,6 +1442,12 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		errs = append(errs, b.errStale(p))
 	}
 	b.absentKept = 0
+	// Each listed pod's refusal is decided again by this call (stale).
+	for uid := range wanted {
+		if current := b.pods[uid]; current != nil {
+			current.refusedPlan = false
+		}
+	}
 	// The gone proof is I/O under mu: checked for missing pods once every
 	// removedPruneEvery calls.
 	b.binds++
@@ -1479,7 +1504,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		}
 		// An authoritative removal: a loosening of a start gate record (a
 		// pending removal was admitted already).
-		if !unordered && !current.pendingUnbind && !current.admits(seq, true, false) {
+		if !unordered && !current.pendingUnbind && !current.admits(seq, true, false, true) {
 			stale(current.pod)
 			continue
 		}
@@ -1560,7 +1585,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			// A cgroup a newer write removed is not bound again by an older
 			// classification, also as the target of a move: decided before
 			// anything of the source is touched (Copilot #1162 round 5).
-			if last, ok := b.removed[p.CgroupID]; ok && !seq.Admits(last, false) {
+			if last, ok := b.removed[p.CgroupID]; ok && !seq.Admits(last, false, true) {
 				stale(p)
 				continue
 			}
@@ -1571,7 +1596,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			// class drops, a raise when it goes from Audit to Strict (which
 			// needs no sequence: it cannot fail open).
 			was := b.class(current)
-			if !current.admits(seq, was && !strict, !was && strict) {
+			if !current.admits(seq, was && !strict, !was && strict, sameSetOrRaise(current.combination == combination, was, strict)) {
 				stale(p)
 				continue
 			}
@@ -1685,6 +1710,24 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 	if b.absentKept > 0 || refused > 0 {
 		logger.L().Debug("sandbox "+b.section.name+" pod bind: start gate pods kept", helpers.Int("missingFromInput", b.absentKept),
 			helpers.Int("refusedWithoutSequence", refused))
+	}
+	// A listed plan the record does not hold yet is not applied, whether
+	// its write was refused (stale) or admitted but not bound (no slot
+	// yet, a move waiting for its slot): status must not confirm it from
+	// the retained binding (CodeRabbit #1165 4807244567). A record that
+	// holds the listed plan (asked again) stays cleared.
+	for uid, p := range wanted {
+		current := b.pods[uid]
+		if current == nil || !current.sequenced || len(p.Plan.Policies) == 0 {
+			continue
+		}
+		combination, policies := b.section.combination(p.Plan)
+		if len(policies) == 0 {
+			continue // a removal: decided by stale above
+		}
+		if current.combination != combination || b.class(current) != b.gateStrict(p.Plan, policies) || current.pod.CgroupID != p.CgroupID {
+			current.refusedPlan = true
+		}
 	}
 	return errors.Join(append(errs, b.sweep(), b.retire(ctx))...)
 }
@@ -1814,7 +1857,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 	strict := b.gateStrict(pod.Plan, policies)
 	current := b.pods[pod.PodUID]
 	if current == nil {
-		if last, ok := b.removed[pod.CgroupID]; ok && !seq.Admits(last, false) {
+		if last, ok := b.removed[pod.CgroupID]; ok && !seq.Admits(last, false, true) {
 			return b.errStale(pod)
 		}
 		reader, ok := b.instance.(entryReader)
@@ -1875,7 +1918,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 		if was := b.class(current); current.sequenced && was != strict {
 			// The same slot, another class (GateStrict gained or lost):
 			// ordered as any class change.
-			if !seq.Admits(current.lastSeq, was && !strict) {
+			if !seq.Admits(current.lastSeq, was && !strict, true) {
 				return b.errStale(pod)
 			}
 			current.pod.Plan, current.strict = pod.Plan, strict
@@ -1894,7 +1937,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 		current.advance(&seq)
 		return nil
 	}
-	if !seq.Admits(current.lastSeq, current.strict && !strict) {
+	if !seq.Admits(current.lastSeq, current.strict && !strict, sameSetOrRaise(current.combination == combination, current.strict, strict)) {
 		return b.errStale(pod)
 	}
 	if err := b.remark(current, pod, combination, policies); err != nil {
@@ -2147,7 +2190,7 @@ func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID ui
 			// pending removal keeps its record and never reaches here.
 			return nil
 		}
-		if known && !seq.Admits(last, true) {
+		if known && !seq.Admits(last, true, true) {
 			return fmt.Errorf("%s pod %s: %w", b.section.name, uid, sandboxpolicy.ErrStaleSequence)
 		}
 		// Only the removal's order is recorded. A previous run's mark on the
@@ -2184,7 +2227,7 @@ func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID ui
 	// refresh may have advanced lastSeq since (Copilot #1162 4802103543).
 	// An unmark older than the initiating one stays stale.
 	retry := p.pendingUnbind && (seq == p.lastSeq || p.unmarkFrom != nil && seqWithin(seq, *p.unmarkFrom, p.lastSeq))
-	if !retry && !p.admits(&seq, true, false) {
+	if !retry && !p.admits(&seq, true, false, true) {
 		return b.errStale(p.pod)
 	}
 	pending := func() {

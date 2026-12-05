@@ -153,6 +153,21 @@ type Service struct {
 	podStarted map[types.UID]bool
 	podPlans   map[types.UID]sandboxpolicy.Plan
 	podPollErr string
+	// gate is the start gate's pod gate (nil: off, main's behaviour; see
+	// enableStartGate). podSeq is the sequence of the last bindPods with the
+	// gate on, reused by the poll (nil with the gate off).
+	gate   atomic.Pointer[podGate]
+	podSeq *sandboxpolicy.Seq
+	// mirrorCache holds the node's mirror pods read at an input epoch
+	// (mirrorPods; refresh goroutine only).
+	mirrorCache struct {
+		epoch uint64
+		pods  []*corev1.Pod
+		ok    bool
+		at    time.Time
+	}
+	// gateEnabling: enableStartGate ran (or runs) and did not fail.
+	gateEnabling atomic.Bool
 	// podCgroupID returns the cgroup ID of a pod cgroup path (replaced in tests).
 	podCgroupID func(string) (uint64, error)
 	// pods and namespaces are the informers of the node's pods and of all
@@ -1169,6 +1184,9 @@ func (s *Service) bindPods(ctx context.Context) bool {
 		return true
 	}
 	s.podPolling = false // set again below when a pod cgroup is missing
+	if gate := s.gate.Load(); gate != nil {
+		return s.bindGatePods(ctx, gate)
+	}
 	scheduled, qos, started := s.scheduled, s.qos, s.started
 	if s.pods != nil {
 		var err error
@@ -1201,6 +1219,13 @@ func (s *Service) pollPods(ctx context.Context) {
 // bindPodPlans reports whether every pod binding is in place: no error and
 // no pod cgroup still awaited.
 func (s *Service) bindPodPlans(ctx context.Context, scheduled []sandboxpolicy.Binding, qos map[types.UID]corev1.PodQOSClass, apiStarted map[types.UID]bool, known map[types.UID]sandboxpolicy.Plan, poll bool) bool {
+	if gate := s.gate.Load(); gate != nil {
+		// From the pod cgroup lookup to afterBind, no pod gate worker writes
+		// (podGate.writeMu): a release or a new sandbox's mark decided
+		// meanwhile is written after this snapshot, never under it.
+		gate.writeMu.Lock()
+		defer gate.writeMu.Unlock()
+	}
 	binder := s.backend.(sandboxpolicy.PodBinder)
 	plans := make(map[types.UID]sandboxpolicy.Plan, len(known))
 	for k, v := range known {
@@ -1248,6 +1273,11 @@ func (s *Service) bindPodPlans(ctx context.Context, scheduled []sandboxpolicy.Bi
 		}
 	}
 	s.podFirstSeen, s.podPolling = firstSeen, polling
+	if gate := s.gate.Load(); gate != nil {
+		// The gate writes the index (bindGatePodPlans): it keeps the
+		// bindings this batch leaves out but the backend still holds.
+		return s.bindGatePodPlans(ctx, gate, pods, apiStarted, poll) && !polling && !unresolved
+	}
 	podCgroups := make(map[uint64]sandboxpolicy.Binding, len(pods))
 	for _, p := range pods {
 		podCgroups[p.CgroupID] = sandboxpolicy.Binding{CgroupID: p.CgroupID, CgroupPath: p.CgroupPath, PodUID: p.PodUID, Namespace: p.Namespace, PodName: p.PodName}
@@ -1270,6 +1300,323 @@ func (s *Service) bindPodPlans(ctx context.Context, scheduled []sandboxpolicy.Bi
 		}
 	}
 	return !polling && !unresolved
+}
+
+// enableStartGate turns the start gate on (default off: main's behaviour).
+// It wires the backend's start gate rules, the cgroup-gone proof by cgroup
+// ID (open_by_handle_at on the host's cgroup v2 root, through sys), and the
+// pod gate that the refresh merges and that the NRI handlers (S5) call.
+// The proof must pass its self-test first (CAP_DAC_READ_SEARCH, and a live
+// cgroup's handle opens); on any failure nothing changes and the gate stays
+// off (S2 review v1 #8, S3 review v1 #3). It runs once: a second call is an
+// error. S5 must call it before Start launches the refresh loop, so no
+// refresh runs between the backend's rules and the pod gate. ctx bounds the
+// pod gate's workers; Close stops them. Nothing calls it before S5, and S5
+// only behind the build constant (design §9).
+func (s *Service) enableStartGate(ctx context.Context, sys handleSyscalls) error {
+	if !s.gateEnabling.CompareAndSwap(false, true) {
+		return fmt.Errorf("start gate: already enabled")
+	}
+	s.mu.Lock()
+	started := s.cancel != nil || s.closed
+	s.mu.Unlock()
+	if started {
+		// A refresh already running would bind with main's unsequenced
+		// BindPods while the backend's start gate rules are on (S3 review
+		// v2 N6).
+		s.gateEnabling.Store(false)
+		return fmt.Errorf("start gate: the refresh loop has started; enable the gate before Start")
+	}
+	backend, ok := s.backend.(gateBackend)
+	if !ok {
+		s.gateEnabling.Store(false)
+		return fmt.Errorf("start gate: the backend has no pod gate")
+	}
+	checker, err := newCgroupGoneChecker(filepath.Join(host.HostRoot, "sys/fs/cgroup"), sys)
+	if err == nil {
+		if err = checker.selfTest(); err != nil {
+			_ = sys.close(checker.rootFD)
+		}
+	}
+	if err != nil {
+		s.gateEnabling.Store(false)
+		return fmt.Errorf("start gate: %w", err)
+	}
+	backend.SetCgroupGone(checker.gone)
+	backend.SetStartGate(true)
+	gate := newPodGate(ctx, backend, checker.gone)
+	gate.notePath = checker.notePath
+	s.gate.Store(gate)
+	return nil
+}
+
+// bindGatePods is bindPods with the start gate on. The pod list is read
+// seqlock-style (CaptureInputs) and the plans come with their snapshot's
+// configSeq (PodPlansAt): together the sequence of this classification
+// (design §3). The poll reuses it, older by then: a same-plan bind is
+// sequence-neutral, any other write it carries is refused.
+func (s *Service) bindGatePods(ctx context.Context, gate *podGate) bool {
+	type podList struct {
+		scheduled []sandboxpolicy.Binding
+		qos       map[types.UID]corev1.PodQOSClass
+		started   map[types.UID]bool
+		err       error
+	}
+	got, epoch := sandboxpolicy.CaptureInputs(s.inputEpoch.Load, func() podList {
+		scheduled, qos, started, err := s.scheduledPods(ctx)
+		return podList{scheduled, qos, started, err}
+	})
+	if got.err != nil {
+		s.report(fmt.Errorf("pod binding: %w", got.err))
+		return false
+	}
+	// The cgroup-gone proof is I/O: before the plans, outside every lock.
+	gate.prune()
+	plans, configSeq, ok := s.Controller.PodPlansAt(got.scheduled)
+	if !ok {
+		s.podPlans, s.podSeq = nil, nil
+		return false // the policies are not known: keep the pod bindings
+	}
+	seq := sandboxpolicy.Seq{Config: configSeq, Input: epoch}
+	s.podPods, s.podQoS, s.podStarted, s.podPlans, s.podSeq = got.scheduled, got.qos, got.started, plans, &seq
+	s.podPollErr = ""
+	bound := s.bindPodPlans(ctx, got.scheduled, got.qos, got.started, plans, false)
+	s.unmarkDeselected(ctx, gate, got.scheduled, plans, epoch)
+	return bound
+}
+
+// unmarkDeselected unmarks the pods a refresh bound before that are still
+// scheduled and now authoritatively Unselected: their last policy was
+// deleted, disabled, or no longer selects them (owner batch 8, Copilot
+// #1165 4790513686; supersedes design §5's keep-until-gone for this case).
+// Each such pod is classified (ClassifyPod) from this refresh's own pod list
+// at its input epoch, so the unmark carries the sequence of the data that
+// decided it. Only PodUnselected, or PodSelected with no pod-bindable
+// section (exec or http policies only) and no unexpressible shape, unmarks:
+// a pod with a plan (or an empty one: incomplete input) is not looked at,
+// Unknown keeps the binding, and a pod missing from the pod list (an
+// informer miss) is never classified. The
+// unmarks are queued on the pods' workers (podGate.unmarkDeselected) and
+// not awaited.
+func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled []sandboxpolicy.Binding, plans map[types.UID]sandboxpolicy.Plan, epoch uint64) {
+	candidates := gate.deselectCandidates()
+	if len(candidates) == 0 {
+		return
+	}
+	type pod struct {
+		ref   sandboxpolicy.NRIPod
+		facts sandboxpolicy.PodFacts
+		// mirror is the API UID the facts came from (the mirror pod's for
+		// a static pod).
+		mirror types.UID
+	}
+	// A static pod joined under its NRI (kubelet) UID is listed as its
+	// mirror pod, under the API UID (Copilot #1165 4797461161). Only a
+	// mirror pod with the static pod's own namespace and name (from the NRI
+	// payload), the only one on this node to name its kubelet UID, stands
+	// for it: any API pod can carry the mirror annotation (rev-b review of
+	// round 6, HIGH).
+	listed := map[types.UID]bool{}
+	for _, b := range scheduled {
+		listed[b.PodUID] = true
+	}
+	var static map[types.UID]types.UID // API UID -> kubelet UID
+	for uid, id := range candidates {
+		if !listed[uid] && id.Name != "" && id.Static {
+			static = s.staticPodMirrors(ctx, candidates, epoch, false)
+			break
+		}
+	}
+	pods := map[types.UID]*pod{}
+	var order []types.UID
+	for _, b := range scheduled {
+		if _, planned := plans[b.PodUID]; planned {
+			continue
+		}
+		uid := b.PodUID
+		if _, candidate := candidates[uid]; !candidate {
+			if uid = static[b.PodUID]; uid == "" {
+				continue
+			}
+		}
+		p := pods[uid]
+		if p == nil {
+			p = &pod{ref: sandboxpolicy.NRIPod{UID: uid, Namespace: b.Namespace, Name: b.PodName},
+				facts: sandboxpolicy.PodFacts{UID: b.PodUID, Labels: b.PodLabels, NamespaceLabels: b.NamespaceLabels}, mirror: b.PodUID}
+			if uid != b.PodUID {
+				// Classified as ClassifyPod classifies a static pod: from
+				// its mirror pod, which names the kubelet UID.
+				p.ref.Annotations = map[string]string{configSourceAnnotation: "file"}
+				p.facts.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: string(uid)}
+			}
+			pods[uid] = p
+			order = append(order, uid)
+		}
+		p.facts.Containers = append(p.facts.Containers, sandboxpolicy.PodContainer{Name: b.ContainerName, Kind: b.Kind})
+	}
+	for _, uid := range order {
+		p := pods[uid]
+		c := s.Controller.ClassifyPod(ctx, sandboxpolicy.ClassifyRequest{Pod: p.ref}, sandboxpolicy.PodSource{
+			// The data is this refresh's capture, read at epoch.
+			InputEpoch: func() uint64 { return epoch },
+			Lookup: func(namespace, name string) (sandboxpolicy.PodFacts, bool) {
+				return p.facts, namespace == p.ref.Namespace && name == p.ref.Name
+			},
+		})
+		// Selected with no pod-bindable section and no shape a pod binding
+		// cannot express: only exec or http policies select the pod, so
+		// no pod binding is wanted any more (Copilot #1165 4796605589).
+		noPodSections := c.Class == sandboxpolicy.PodSelected && len(c.Sections) == 0 && c.Shape == 0
+		if (c.Class == sandboxpolicy.PodUnselected && !c.Exempt) || noPodSections {
+			// A static pod's mirror claim may be up to mirrorCacheTTL old:
+			// before its unmark it is read again, uncached, and must still
+			// be the only claim (CodeRabbit #1165 4806793402).
+			if p.mirror != uid && s.staticPodMirrors(ctx, map[types.UID]nriIdentity{uid: candidates[uid]}, epoch, true)[p.mirror] != uid {
+				continue
+			}
+			gate.unmarkDeselected(uid, c.Seq)
+		}
+	}
+}
+
+// configSourceAnnotation is the kubelet's pod source annotation: a value
+// other than "api" marks a static pod (sandboxpolicy.ClassifyPod).
+const configSourceAnnotation = "kubernetes.io/config.source"
+
+// staticPodMirrors maps the mirror pod (API UID) of each NRI candidate that
+// the NRI payload marks static (gateSandbox.Static) to the candidate's
+// kubelet UID. A mirror pod counts only
+// when its kubernetes.io/config.mirror names the candidate, it is on this
+// node, its namespace and name are the candidate's NRI ones, and no other
+// API pod names that kubelet UID: a claim by any other pod, or more than one
+// claim, maps nothing (no unmark: fail-closed). The mirror annotations are
+// read at most once per input epoch and mirrorCacheTTL (mirrorCache):
+// without the informer that is an
+// API List. A failed read maps nothing.
+// fresh bypasses the cache (an unmark's final check).
+func (s *Service) staticPodMirrors(ctx context.Context, candidates map[types.UID]nriIdentity, epoch uint64, fresh bool) map[types.UID]types.UID {
+	// As the NRI path: the pod is looked up by the runtime's own namespace
+	// and name, and only then is its annotation checked.
+	byName := map[nriIdentity]*corev1.Pod{} // by namespace and name (Static unset)
+	claims := map[types.UID]int{}
+	for _, pod := range s.mirrorPods(ctx, epoch, fresh) {
+		byName[nriIdentity{Namespace: pod.Namespace, Name: pod.Name}] = pod
+		claims[types.UID(pod.Annotations[corev1.MirrorPodAnnotationKey])]++
+	}
+	out := map[types.UID]types.UID{}
+	for uid, id := range candidates {
+		// Only a pod the NRI payload says is static has a mirror pod.
+		if id.Name == "" || !id.Static {
+			continue
+		}
+		pod := byName[nriIdentity{Namespace: id.Namespace, Name: id.Name}]
+		if pod == nil || types.UID(pod.Annotations[corev1.MirrorPodAnnotationKey]) != uid || claims[uid] != 1 {
+			continue
+		}
+		out[pod.UID] = uid
+	}
+	return out
+}
+
+// mirrorCacheTTL bounds how long mirrorPods reuses a read at one input
+// epoch: an update that only adds or removes a mirror annotation does not
+// bump the epoch (Copilot #1165 4797976726), so a stale duplicate claim
+// would otherwise block a deselection until an unrelated bump.
+const mirrorCacheTTL = time.Minute
+
+// mirrorNow is mirrorPods' clock (replaced in tests).
+var mirrorNow = time.Now
+
+// mirrorPods are the pods of this node that carry a mirror annotation, read
+// at most once per input epoch and mirrorCacheTTL.
+func (s *Service) mirrorPods(ctx context.Context, epoch uint64, fresh bool) []*corev1.Pod {
+	now := mirrorNow()
+	if !fresh && s.mirrorCache.ok && s.mirrorCache.epoch == epoch && now.Sub(s.mirrorCache.at) < mirrorCacheTTL {
+		return s.mirrorCache.pods
+	}
+	var pods []*corev1.Pod
+	switch {
+	case s.pods != nil:
+		listed, err := s.pods.Core().V1().Pods().Lister().List(labels.Everything())
+		if err != nil {
+			return nil
+		}
+		pods = listed
+	case s.options.Kubernetes != nil && s.options.NodeName != "":
+		list, err := s.options.Kubernetes.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("spec.nodeName", s.options.NodeName).String()})
+		if err != nil {
+			return nil
+		}
+		for i := range list.Items {
+			pods = append(pods, &list.Items[i])
+		}
+	default:
+		return nil
+	}
+	var out []*corev1.Pod
+	for _, pod := range pods {
+		if pod.Spec.NodeName == s.options.NodeName && pod.Annotations[corev1.MirrorPodAnnotationKey] != "" {
+			out = append(out, pod)
+		}
+	}
+	s.mirrorCache.epoch, s.mirrorCache.pods, s.mirrorCache.ok, s.mirrorCache.at = epoch, out, true, now
+	return out
+}
+
+// bindGatePodPlans is the start gate's end of bindPodPlans: it merges the
+// NRI-joined pods into pods (podGate.merge) and calls BindPodsAt with the
+// sequence of the last bindPods. It reports whether the call succeeded.
+func (s *Service) bindGatePodPlans(ctx context.Context, gate *podGate, pods []sandboxpolicy.PodBinding, apiStarted map[types.UID]bool, poll bool) bool {
+	if s.podSeq == nil {
+		return false // the gate was turned on after the last bindPods
+	}
+	seq := *s.podSeq
+	_, _, _, started, containerPaths := s.podCgroupLayout()
+	pods, releases := gate.merge(pods, seq, func(uid types.UID, path string) bool {
+		return started[uid] || apiStarted[uid] || underPod(containerPaths, path)
+	})
+	podCgroups := make(map[uint64]sandboxpolicy.Binding, len(pods))
+	for _, p := range pods {
+		podCgroups[p.CgroupID] = sandboxpolicy.Binding{CgroupID: p.CgroupID, CgroupPath: p.CgroupPath, PodUID: p.PodUID, Namespace: p.Namespace, PodName: p.PodName}
+		// Every record S2 holds was written with one of these paths, or
+		// a join's: the gone proof's live veto (S3 review v2 N2).
+		if gate.notePath != nil && p.CgroupID != 0 && p.CgroupPath != "" {
+			gate.notePath(p.CgroupID, p.CgroupPath)
+		}
+	}
+	// A binding this batch leaves out (a pod the refresh misses, an older
+	// NRI mark) stays in the backend until an accepted unmark, a release or
+	// the gone proof: its verdicts keep their pod (Copilot #1165
+	// 4796305772).
+	retained := gate.retainedBindings()
+	s.mu.Lock()
+	for id, r := range retained {
+		if _, ok := podCgroups[id]; ok {
+			continue
+		}
+		if b, ok := s.podCgroups[id]; ok && b.PodUID == r.PodUID {
+			podCgroups[id] = b
+		} else if r.Namespace != "" {
+			podCgroups[id] = r
+		}
+	}
+	s.podCgroups = podCgroups
+	s.mu.Unlock()
+	err := gate.backend.BindPodsAt(ctx, pods, seq)
+	// Whatever err says: an ErrStaleSequence never means nothing changed.
+	gate.afterBind(pods, releases)
+	if err == nil {
+		return true
+	}
+	if !poll || err.Error() != s.podPollErr {
+		s.report(fmt.Errorf("pod binding: %w", err))
+	}
+	if poll {
+		s.podPollErr = err.Error()
+	}
+	// The section backend tracks the failure per section (a stale write
+	// alone does not hold its Settle back).
+	return true
 }
 
 // reportAdoptedWithoutPolicy reports the kernel bindings of the previous
@@ -1440,12 +1787,21 @@ func (s *Service) resolveBinding(v sandboxpolicy.Verdict) (sandboxpolicy.Binding
 // resolveCgroup finds the container or pod binding of a section verdict.
 func (s *Service) resolveCgroup(id uint64) (sandboxpolicy.Binding, bool) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if b, ok := s.cgroups[id]; ok {
+	b, ok := s.cgroups[id]
+	if !ok {
+		b, ok = s.podCgroups[id]
+	}
+	s.mu.RUnlock()
+	if ok {
 		return b, true
 	}
-	b, ok := s.podCgroups[id]
-	return b, ok
+	// A gate worker may bind a joined pod before a refresh indexes it
+	// (Copilot #1165 4799124622): the gate's own identities resolve it.
+	// s.mu is released first: the gate's lock is never taken under it.
+	if gate := s.gate.Load(); gate != nil {
+		return gate.bindingFor(id)
+	}
+	return sandboxpolicy.Binding{}, false
 }
 
 // sectionOwner is a node-wide section backend (igbackend's node owner).
@@ -1604,6 +1960,13 @@ func (s *Service) Close(ctx context.Context) error {
 	s.mu.Unlock()
 	// First, while node-agent's RBAC still exists: an uninstall removes it.
 	s.decideUninstall(ctx)
+	if gate := s.gate.Load(); gate != nil {
+		// Before the loop is joined: a gate worker waiting on its context
+		// holds writeMu shared, and a refresh of the loop may wait for
+		// writeMu (Copilot #1165 4792385009). The workers are joined below,
+		// before the backend closes.
+		gate.stop()
+	}
 	if cancel != nil {
 		cancel()
 		select {
@@ -1681,6 +2044,15 @@ func (s *Service) Close(ctx context.Context) error {
 	// was cancelled above). It never blocks shutdown: a consumer stuck in an
 	// IG call is logged and left to the process exit.
 	s.joinFenceRetirement(ctx, retireDone)
+	if gate := s.gate.Load(); gate != nil && !s.backendClosed {
+		// The pod gate's workers write to the backend: stop them first.
+		// When they do not stop within ctx, Close returns without closing
+		// the backend (S3 review v2 N5); a later Close retries both, and
+		// gate.close is idempotent.
+		if err := gate.close(ctx); err != nil {
+			return err
+		}
+	}
 	if !s.backendClosed {
 		if err := s.backend.Close(ctx); err != nil {
 			return err

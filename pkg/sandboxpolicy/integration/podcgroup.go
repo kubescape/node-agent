@@ -195,31 +195,54 @@ func processCgroup(read func(pid uint32) ([]byte, error), pid uint32) (string, e
 }
 
 // cgroupParentPath returns the pod cgroup path that a CgroupParent names:
-// a cgroupfs path as is, a systemd slice expanded as systemd does
-// (a-b-c.slice is /a.slice/a-b.slice/a-b-c.slice). Its last element must
-// be the pod cgroup of uid.
+// a cgroupfs path as is; a systemd slice expanded as systemd does
+// (a-b-c.slice is /a.slice/a-b.slice/a-b-c.slice); or an absolute systemd
+// path, which must be that expansion of its last element (the kubelet's
+// systemd driver passes the expanded path, and containerd forwards it as
+// is). Its last element must be the pod cgroup of uid.
 func cgroupParentPath(parent string, uid types.UID) (string, error) {
 	if uid == "" || strings.ContainsAny(string(uid), "/ \t\r\n") {
 		return "", fmt.Errorf("invalid pod UID %q", uid)
 	}
 	if strings.HasPrefix(parent, "/") {
-		if path.Clean(parent) != parent || path.Base(parent) != "pod"+string(uid) {
+		if path.Clean(parent) != parent {
+			return "", fmt.Errorf("cgroup parent %q is not a clean path", parent)
+		}
+		base := path.Base(parent)
+		if base == "pod"+string(uid) {
+			return parent, nil
+		}
+		if !strings.HasSuffix(base, ".slice") {
 			return "", fmt.Errorf("cgroup parent %q is not the cgroup of pod %s", parent, uid)
+		}
+		dir, err := podSlicePath(base, uid)
+		if err != nil {
+			return "", err
+		}
+		if dir != parent {
+			return "", fmt.Errorf("cgroup parent %q is not the systemd path of slice %s (%s)", parent, base, dir)
 		}
 		return parent, nil
 	}
-	name, ok := strings.CutSuffix(parent, ".slice")
-	if !ok || strings.Contains(name, "/") {
-		return "", fmt.Errorf("cgroup parent %q is neither a path nor a slice", parent)
+	return podSlicePath(parent, uid)
+}
+
+// podSlicePath expands the systemd slice of pod uid to its cgroup path.
+func podSlicePath(slice string, uid types.UID) (string, error) {
+	name, ok := strings.CutSuffix(slice, ".slice")
+	// ":" is refused: "slice:prefix:name" is a systemd CgroupsPath, never a
+	// parent slice.
+	if !ok || strings.ContainsAny(name, "/:") {
+		return "", fmt.Errorf("cgroup parent %q is neither a path nor a slice", slice)
 	}
 	parts := strings.Split(name, "-")
 	if !strings.HasSuffix(name, "-pod"+strings.ReplaceAll(string(uid), "-", "_")) || len(parts) < 2 {
-		return "", fmt.Errorf("cgroup parent %q is not the slice of pod %s", parent, uid)
+		return "", fmt.Errorf("cgroup parent %q is not the slice of pod %s", slice, uid)
 	}
 	dir := ""
 	for i := range parts {
 		if parts[i] == "" {
-			return "", fmt.Errorf("cgroup parent %q has an empty slice level", parent)
+			return "", fmt.Errorf("cgroup parent %q has an empty slice level", slice)
 		}
 		dir += "/" + strings.Join(parts[:i+1], "-") + ".slice"
 	}
