@@ -1,6 +1,7 @@
 package sandboxpolicy
 
 import (
+	"context"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -87,5 +88,156 @@ func TestFU2PodPlansAtUncertainHasNoAbsent(t *testing.T) {
 				t.Fatalf("a pod with a left-out in-scope policy shows sections absent: %v", got.Absent)
 			}
 		})
+	}
+}
+
+// TestFU2UncertainListedPodStaysListed (PR #1231 CodeRabbit 4813948238): a
+// pod an earlier call listed (file only, privilege positively absent) whose
+// file policy is then disabled while a cluster policy in scope errors with
+// no last good version has no plan left, but it is uncertain: it is listed
+// as a keep entry (Plan{}: no policy, no section absent), so a node owner
+// forgets the proof that the earlier listing kept
+// (TestFU2SectionAbsentListingKeepsTheProof, "proven, empty plan"). A pod
+// no call listed stays unlisted.
+func TestFU2UncertainListedPodStaysListed(t *testing.T) {
+	ctx := context.Background()
+	b := Binding{PodUID: "pod", Namespace: "ns", PodName: "pod", ContainerName: "app", Kind: "regular", PodLabels: map[string]string{"app": "test"}}
+	file := policy("file", "ns")
+	file.Spec.PolicySpec = fileSpec(api.ActionAllow, api.FileRule{Rule: api.Rule{Name: "no-etc", Action: api.ActionDeny}, Target: api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/etc/**"}}, Access: []string{"write"}}})
+	file.Spec.Mode = api.ModeAudit
+	c := syncedController(t, file)
+	plans, _, ok := c.PodPlansAt([]Binding{b})
+	if got := plans["pod"]; !ok || !got.Absent[SectionPrivilege] {
+		t.Fatalf("setup: privilege positively absent: %v %+v", ok, got)
+	}
+	cluster := clusterPolicy("cluster")
+	cluster.Spec.Privilege = privilegeSection(api.ActionDeny)
+	cluster.Spec.Containers = nil // an error, never valid: no last good version
+	c.AddHandler(ctx, cluster)
+	off := file.DeepCopy()
+	off.Generation = 2
+	off.Spec.Mode = api.ModeOff
+	c.ModifyHandler(ctx, off)
+	other := b
+	other.PodUID, other.PodName = "never-listed", "never-listed"
+	plans, _, ok = c.PodPlansAt([]Binding{b, other})
+	got, listed := plans["pod"]
+	if !ok || !listed || len(got.Policies) != 0 || len(got.Absent) != 0 {
+		t.Fatalf("an uncertain pod an earlier call listed: listed %v %+v; want a keep entry", listed, got)
+	}
+	if _, listed := plans["never-listed"]; listed {
+		t.Fatal("an uncertain pod no call listed was listed")
+	}
+	// Main's path (PodPlans) is unchanged: the pod is left out (D4/D5).
+	if main, ok := c.PodPlans([]Binding{b}); !ok || len(main) != 0 {
+		t.Fatalf("main's path listed an uncertain pod: %v %+v", ok, main)
+	}
+}
+
+// TestFU2StrictSourcesKeepEntryOnlyWithTheGate (PR #1231, the lead's
+// ruling on CodeRabbit 4813948238): a pod an earlier call listed (file
+// only, privilege positively absent) that a Strict policy with
+// ContainerProfile sources now selects has no pod plan. The start gate's
+// refresh (PodPlansAt) lists it as a keep entry (no policy, no Absent), so
+// a node owner forgets the proof; main's path (PodPlans) leaves it out as
+// before. An Audit sources policy wants no mark (owner batch 18): no keep
+// entry.
+func TestFU2StrictSourcesKeepEntryOnlyWithTheGate(t *testing.T) {
+	ctx := context.Background()
+	b := Binding{PodUID: "pod", Namespace: "ns", PodName: "pod", ContainerName: "app", Kind: "regular", PodLabels: map[string]string{"app": "test"}}
+	for _, tc := range []struct {
+		mode api.PolicyMode
+		keep bool
+	}{{api.ModeEnforce, true}, {api.ModeAudit, false}} {
+		for _, gated := range []bool{true, false} {
+			file := policy("file", "ns")
+			file.Spec.PolicySpec = fileSpec(api.ActionAllow, api.FileRule{Rule: api.Rule{Name: "no-etc", Action: api.ActionDeny}, Target: api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/etc/**"}}, Access: []string{"write"}}})
+			file.Spec.Mode = api.ModeAudit
+			c := syncedController(t, file)
+			list := func() map[types.UID]Plan {
+				if gated {
+					plans, _, ok := c.PodPlansAt([]Binding{b})
+					if !ok {
+						t.Fatal("PodPlansAt not ok")
+					}
+					return plans
+				}
+				plans, ok := c.PodPlans([]Binding{b})
+				if !ok {
+					t.Fatal("PodPlans not ok")
+				}
+				return plans
+			}
+			if got := list()["pod"]; !got.Absent[SectionPrivilege] {
+				t.Fatalf("setup: privilege positively absent: %+v", got)
+			}
+			sourced := privPolicy("sourced", "ns")
+			sourced.Spec.Mode = tc.mode
+			sourced.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+			c.AddHandler(ctx, sourced)
+			got, listed := list()["pod"]
+			want := tc.keep && gated
+			if listed != want || listed && (len(got.Policies) != 0 || len(got.Absent) != 0) {
+				t.Fatalf("mode %s, gate %v: listed %v %+v; want a keep entry %v", tc.mode, gated, listed, got, want)
+			}
+		}
+	}
+}
+
+// TestFU2DifferingStrictKeepEntryOnlyWithTheGate (PR #1231 rev-b
+// MEDIUM-2): a pod an earlier call listed (file only, privilege positively
+// absent) whose two containers then get different Strict privilege
+// policies has every section dropped and no pod plan. With the gate on
+// (PodPlansAt) it is listed as a keep entry (no policy, no Absent), so a
+// node owner forgets the proof; main's path (PodPlans) leaves it out. With
+// Audit policies (no mark wanted, owner batch 18) there is no keep entry.
+func TestFU2DifferingStrictKeepEntryOnlyWithTheGate(t *testing.T) {
+	ctx := context.Background()
+	a := Binding{PodUID: "pod", Namespace: "ns", PodName: "pod", ContainerName: "a", Kind: "regular", PodLabels: map[string]string{"app": "test"}}
+	b := a
+	b.ContainerName = "b"
+	for _, tc := range []struct {
+		mode api.PolicyMode
+		keep bool
+	}{{api.ModeEnforce, true}, {api.ModeAudit, false}} {
+		for _, gated := range []bool{true, false} {
+			file := policy("file", "ns")
+			file.Spec.PolicySpec = fileSpec(api.ActionAllow, api.FileRule{Rule: api.Rule{Name: "no-etc", Action: api.ActionDeny}, Target: api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/etc/**"}}, Access: []string{"write"}}})
+			file.Spec.Mode = api.ModeAudit
+			c := syncedController(t, file)
+			list := func() map[types.UID]Plan {
+				if gated {
+					plans, _, ok := c.PodPlansAt([]Binding{a, b})
+					if !ok {
+						t.Fatal("PodPlansAt not ok")
+					}
+					return plans
+				}
+				plans, ok := c.PodPlans([]Binding{a, b})
+				if !ok {
+					t.Fatal("PodPlans not ok")
+				}
+				return plans
+			}
+			if got := list()["pod"]; !got.Absent[SectionPrivilege] {
+				t.Fatalf("setup: privilege positively absent: %+v", got)
+			}
+			off := file.DeepCopy()
+			off.Generation = 2
+			off.Spec.Mode = api.ModeOff
+			c.ModifyHandler(ctx, off)
+			for name, container := range map[string]string{"p": "a", "q": "b"} {
+				p := privPolicy(name, "ns")
+				p.Spec.Exec = nil
+				p.Spec.Mode = tc.mode
+				p.Spec.Containers = []string{container}
+				c.AddHandler(ctx, p)
+			}
+			got, listed := list()["pod"]
+			want := tc.keep && gated
+			if listed != want || listed && (len(got.Policies) != 0 || len(got.Absent) != 0) {
+				t.Fatalf("mode %s, gate %v: listed %v %+v; want a keep entry %v", tc.mode, gated, listed, got, want)
+			}
+		}
 	}
 }

@@ -147,8 +147,17 @@ func TestDeselectUnknownKeeps(t *testing.T) {
 	deletePolicy(t, client, "priv")
 	setPolicy(t, client, "broken", map[string]any{"matchExpressions": []any{map[string]any{"key": "app", "operator": "Bogus", "values": []any{"x"}}}})
 	resync(t, s)
-	if plans, _, ok := s.Controller.PodPlansAt(s.podPods); !ok || len(plans) != 0 {
-		t.Fatalf("the pods must be planless with a known configuration (Unknown, not a config error): %v %v", plans, ok)
+	// Planless: at most a keep entry (Plan{}, no policy), which a pod an
+	// earlier call listed gets while uncertain (PR #1231 CodeRabbit
+	// 4813948238).
+	plans, _, ok := s.Controller.PodPlansAt(s.podPods)
+	if !ok {
+		t.Fatalf("the configuration must be known (Unknown, not a config error): %v", plans)
+	}
+	for uid, plan := range plans {
+		if len(plan.Policies) != 0 || len(plan.Absent) != 0 {
+			t.Fatalf("pod %s must be planless (Unknown): %+v", uid, plan)
+		}
 	}
 	if b.rec("pod-uid") == nil || b.rec("pod2-uid") == nil || b.count("UnmarkPod") != 0 {
 		t.Fatalf("an Unknown classification unmarked a pod: %v", b.callNames())

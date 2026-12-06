@@ -429,7 +429,7 @@ func (c *Controller) PrepareScheduled(ctx context.Context, containers []Binding)
 // classification snapshot and never takes c.mu; calls are serialized by
 // podPlansMu.
 func (c *Controller) PodPlans(containers []Binding) (map[types.UID]Plan, bool) {
-	plans, _, ok := c.PodPlansAt(containers)
+	plans, _, ok := c.podPlansAt(containers, false)
 	return plans, ok
 }
 
@@ -437,7 +437,19 @@ func (c *Controller) PodPlans(containers []Binding) (map[types.UID]Plan, bool) {
 // classification snapshot the plans were computed from (0 when ok is
 // false), to pair with an input epoch (CaptureInputs) in a sequence. A
 // configSeq read separately could belong to a newer snapshot than the plans.
+//
+// PodPlansAt is the start gate's refresh (main's path calls PodPlans): a pod
+// an earlier call listed that this call would leave out while its mark may
+// still be needed (uncertain input, or a Strict pod with ContainerProfile
+// sources) is listed as a keep entry, so a node owner forgets a proof an
+// earlier positively absent listing kept (PR #1231 CodeRabbit 4813948238
+// and the lead's ruling on sources). PodPlans keeps main's behaviour: such
+// a pod is left out (D4/D5: main's paths change only with the gate).
 func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint64, bool) {
+	return c.podPlansAt(containers, true)
+}
+
+func (c *Controller) podPlansAt(containers []Binding, gated bool) (map[types.UID]Plan, uint64, bool) {
 	c.podPlansMu.Lock()
 	defer c.podPlansMu.Unlock()
 	snap := c.classify.Load()
@@ -454,13 +466,20 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 	// policy or held it at its last good version (podContainerPlan): their
 	// plan shows no section absent (rev-b HIGH-4).
 	uncertain := map[types.UID]bool{}
+	// strictShaped: pods with a container that a Strict policy with
+	// ContainerProfile sources selects (podContainerPlan): no pod plan, but
+	// their pending mark is still wanted (owner batch 18 read fail-closed).
+	strictShaped := map[types.UID]bool{}
 	// stale: policy versions that a plan of this call holds from podLastGood
 	// rather than compiled from the snapshot (policyOverrides).
 	stale := map[PolicyIdentity]bool{}
 	for _, b := range containers {
-		plan, state, certain := podContainerPlan(policies, classes, classErrors, networkPlans, filePlans, lastGood[b.PodUID].Policies, b, stale)
+		plan, state, certain, strictSources := podContainerPlan(policies, classes, classErrors, networkPlans, filePlans, lastGood[b.PodUID].Policies, b, stale)
 		if !certain {
 			uncertain[b.PodUID] = true
+		}
+		if strictSources {
+			strictShaped[b.PodUID] = true
 		}
 		if state == podPlanKeep {
 			keep[b.PodUID] = true
@@ -478,7 +497,14 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 	specs := validSpecs(policies)
 	pods := map[types.UID]Plan{}
 	for uid, plans := range containerPlans {
-		if plan := podPlan(plans); len(plan.Policies) > 0 {
+		plan := podPlan(plans)
+		if len(plan.Policies) == 0 && strictIn(plans, policies) {
+			// Every section dropped for differing sets, with a gate-Strict
+			// policy in some container: no pod plan, but the pod's mark is
+			// still wanted (rev-b MEDIUM-2), as for Strict sources.
+			strictShaped[uid] = true
+		}
+		if len(plan.Policies) > 0 {
 			if uncertain[uid] {
 				plan.Absent = nil
 			}
@@ -491,6 +517,23 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 			}
 			plan.GateStrict = gate
 			pods[uid] = plan
+		}
+	}
+	// An uncertain pod that an earlier call listed (it has a last good
+	// plan) is never left out of the listing (PR #1231 CodeRabbit
+	// 4813948238): with no plan left (its only valid policy disabled while
+	// another errors, a failed container, or every section dropped), it is
+	// listed as a keep entry, as the keep path does (Plan{}: no write, no
+	// unbind, no section absent), so a start gate node owner forgets a proof
+	// that the earlier listing kept as positively absent. A pod no call
+	// listed has no such proof, and stays unlisted as before.
+	for _, held := range []map[types.UID]bool{uncertain, strictShaped} {
+		for uid := range held {
+			if _, listed := pods[uid]; gated && !listed {
+				if _, before := lastGood[uid]; before {
+					keep[uid] = true
+				}
+			}
 		}
 	}
 	next := map[types.UID]Plan{}
@@ -645,6 +688,21 @@ func servesEnforce(p CompiledPolicy, section string) bool {
 	return false
 }
 
+// strictIn reports whether a policy of the container plans is gate-Strict
+// for the start gate (desiredPolicy.gateStrict). A version not in the
+// snapshot (a last good one) counts as Strict (fail-closed).
+func strictIn(plans []Plan, policies []desiredPolicy) bool {
+	for _, plan := range plans {
+		for _, cp := range plan.Policies {
+			i := slices.IndexFunc(policies, func(p desiredPolicy) bool { return p.identity.UID == cp.Identity.UID })
+			if i < 0 || policies[i].err != nil || policies[i].gateStrict() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // podPlan keeps, from the container plans of one pod, each section whose
 // policies are the same nonempty set in every container plan, and marks
 // absent (Plan.Absent) each section that no container plan has a policy
@@ -713,7 +771,7 @@ const (
 // out, or held at its last good version, so the plan does not show what the
 // policy asks now. Its pod's plan then shows no section absent (Plan.Absent;
 // PR #1231 rev-b HIGH-4).
-func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, classErrors map[string]error, networkPlans map[types.UID]*NetworkPlan, filePlans map[types.UID]*FilePlan, lastGood []CompiledPolicy, b Binding, stale map[PolicyIdentity]bool) (plan Plan, state podPlanState, certain bool) {
+func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, classErrors map[string]error, networkPlans map[types.UID]*NetworkPlan, filePlans map[types.UID]*FilePlan, lastGood []CompiledPolicy, b Binding, stale map[PolicyIdentity]bool) (plan Plan, state podPlanState, certain, strictSources bool) {
 	certain = true
 	selected := 0
 	keepLastGood := func(p desiredPolicy) {
@@ -741,8 +799,15 @@ func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, class
 		selected++
 		if len(p.spec.Sources) > 0 {
 			// Needs the ContainerProfile, which only the container binding
-			// resolves.
-			return Plan{}, podPlanNone, false
+			// resolves: authoritatively no pod binding (an error seen
+			// before stays uncertain). strictSources: a Strict policy
+			// selects the container, so its pod's mark is still wanted.
+			for _, q := range policies {
+				if q.err == nil && q.spec.Mode != api.ModeOff && q.matches(b) && q.gateStrict() {
+					strictSources = true
+				}
+			}
+			return Plan{}, podPlanNone, certain, strictSources
 		}
 		if policyClassError(p, classErrors) != nil {
 			certain = false
@@ -760,12 +825,12 @@ func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, class
 		}
 	}
 	if selected > MaxPoliciesPerBinding {
-		return Plan{}, podPlanKeep, false
+		return Plan{}, podPlanKeep, false, false
 	}
 	if len(plan.Policies) == 0 {
-		return Plan{}, podPlanNone, certain
+		return Plan{}, podPlanNone, certain, false
 	}
-	return plan, podPlanReady, certain
+	return plan, podPlanReady, certain, false
 }
 
 // policyClassError returns the errors of the shared path classes that p's exec

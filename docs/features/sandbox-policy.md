@@ -1406,12 +1406,16 @@ So after a node-agent restart in which the previous run's pinned sets cannot be
 read, refusals of pods that predate the restart are expected; a refusal of a
 pod created after the restart points at an unread watermark.
 
-An inherited Strict pending mark is retired only when this run proves the pod
-needs no Strict mark for that section. While any policy in a pod's scope fails
-to compile (an errored namespaced or cluster policy, a class error or a compile
-error), the pod's plan proves nothing, so its inherited marks stay. An errored
-cluster policy is in every pod's scope: until it is fixed, no inherited mark on
-the node is retired. This only over-enforces; fix the policy to let them go.
+An inherited Strict pending mark is retired when this run proves the pod needs
+no Strict mark for that section. It is also retired when the pod's cgroup is
+gone, or when this run has committed an entry of equal or stricter class for
+that cgroup in its running instance (with the start gate on, only after
+Synchronize completed); that entry then supplies the protection. While any policy in a pod's scope fails to
+compile (an errored namespaced or cluster policy, a class error or a compile
+error), the pod's plan proves nothing, so retirement by classification stays
+blocked. An errored cluster policy is in every pod's scope: until it is fixed,
+no inherited mark of a live pod on the node is retired by classification. This
+only over-enforces; fix the policy to let them go.
 
 - **Restore.** At start each owner validates the pinned sets (manifest, section,
   boot, links and maps of the set) and restores the state maps of a valid set
