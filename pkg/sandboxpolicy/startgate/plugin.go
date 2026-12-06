@@ -271,6 +271,13 @@ type Plugin struct {
 	status    map[types.UID]PodStatus
 	statusSeq uint64
 	evicted   uint64
+	// execFailed holds, per pod and container name, why an Audit
+	// container's exec bind before start failed (startExec). The pod stays
+	// listed NotStartGated while any is unresolved: another container's
+	// decision never clears it, only that container's own later outcome, its
+	// removal (RemoveContainer), the pod's last sandbox going, or the pod
+	// becoming Unselected. Guarded by statusMu.
+	execFailed map[types.UID]map[string]string
 
 	// registered: a Synchronize completed on the current connection (the
 	// runtime registered the plugin); Run then resets its backoff.
@@ -299,7 +306,7 @@ func NewPlugin(gate Gate, opts Options) (*Plugin, error) {
 }
 
 func newPlugin(gate Gate, opts Options) *Plugin {
-	return &Plugin{gate: gate, opts: opts, alerted: map[string]time.Time{}, status: map[types.UID]PodStatus{}}
+	return &Plugin{gate: gate, opts: opts, alerted: map[string]time.Time{}, status: map[types.UID]PodStatus{}, execFailed: map[types.UID]map[string]string{}}
 }
 
 // Run registers the plugin with the runtime whenever the registration gate
@@ -713,7 +720,7 @@ func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadlin
 				out.err = fmt.Errorf("pod %s is Unselected; removing its mark failed: %v", podName(pod), err)
 				return out
 			}
-			p.forget(sb.UID)
+			p.drop(sb.UID)
 			out.proven = out.cgroup != 0
 			return out
 		case sandboxpolicy.PodSelected:
@@ -913,9 +920,83 @@ func (p *Plugin) StartContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 
 // RemoveContainer forgets the container's exec binding made before start
 // (Gate.RemoveContainer); the refresh withdraws it. It never fails.
-func (p *Plugin) RemoveContainer(_ context.Context, _ *api.PodSandbox, ctr *api.Container) error {
+func (p *Plugin) RemoveContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) error {
 	p.gate.RemoveContainer(ctr)
+	p.setExecFailure(types.UID(pod.GetUid()), ctr.GetName(), "")
 	return nil
+}
+
+// execUnbound decides the final classification c of a start whose exec
+// bind was stale twice (the configuration or the pod's labels moved after
+// each classification). admitContainer has judged c with every ordinary
+// step (Unknown, Unselected, strictRefusal, the sections' read-back: D1,
+// D3(a); CodeRabbit #1236 4817874308); only the third bind is left out, so
+// the handler stays bounded. Strict is refused (a Strict pod is never
+// admitted unbound); anything else is admitted not start-gated for exec,
+// recorded and reported like a failed Audit bind (OD-4(b)), with the
+// sections' state (state; "" when all were confirmed) and the sections
+// still pending (confs) in the status.
+func (p *Plugin) execUnbound(pod *api.PodSandbox, ctr *api.Container, sb Sandbox, c sandboxpolicy.PodClassification, state PodState, confs []sandboxpolicy.PodSectionConfirmation) error {
+	if c.Strict {
+		p.setStatus(pod, c, StateFaulted, "the policy configuration or the pod's labels changed twice while the container's exec was bound, and it is now Strict")
+		return fmt.Errorf("start gate: container %s of Strict pod %s refused: the policy configuration or its labels changed twice while its exec was bound", ctr.GetName(), podName(pod))
+	}
+	why := "exec not bound before start (the policy configuration or the pod's labels changed twice during the start)"
+	p.report(fmt.Errorf("start gate: container %s of %s admitted: %s", ctr.GetName(), podName(pod), why))
+	p.setExecFailure(sb.UID, ctr.GetName(), why)
+	reason := ""
+	if state != "" && state != StateNotStartGated {
+		reason = "sections: " + string(state)
+		var pending []string
+		for _, cf := range confs {
+			if cf.State == sandboxpolicy.PodSectionPending {
+				pending = append(pending, cf.Section)
+			}
+		}
+		if len(pending) > 0 {
+			slices.Sort(pending)
+			reason += " (pending: " + strings.Join(pending, ", ") + ")"
+		}
+	}
+	p.setStatus(pod, c, StateNotStartGated, reason)
+	return nil
+}
+
+// errExecStale: the exec bind found the policy configuration newer than the
+// admission's classification (sandboxpolicy.ErrStaleSequence); the caller
+// admits again on a fresh classification.
+var errExecStale = errors.New("start gate: the classification changed before the exec bind")
+
+// setExecFailure records (why != "") or clears a container's failed Audit
+// exec bind.
+func (p *Plugin) setExecFailure(uid types.UID, container, why string) {
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
+	if why == "" {
+		delete(p.execFailed[uid], container)
+		if len(p.execFailed[uid]) == 0 {
+			delete(p.execFailed, uid)
+		}
+		return
+	}
+	if p.execFailed[uid] == nil {
+		p.execFailed[uid] = map[string]string{}
+	}
+	p.execFailed[uid][container] = why
+}
+
+// execFailureNote names the pod's unresolved exec bind failures (sorted by
+// container), "" for none. Runs under statusMu.
+func (p *Plugin) execFailureNoteLocked(uid types.UID) string {
+	fails := p.execFailed[uid]
+	if len(fails) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, name := range slices.Sorted(maps.Keys(fails)) {
+		parts = append(parts, "container "+name+": "+fails[name])
+	}
+	return strings.Join(parts, "; ")
 }
 
 // execFenceActive asks the gate only for a Strict pod with exec rules (the
@@ -945,6 +1026,16 @@ func (p *Plugin) runtimeName() string {
 //     with the reason (and the sections' own state, if any) in the status.
 func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, sb Sandbox, c sandboxpolicy.PodClassification, deadline time.Time, state PodState, keep bool) error {
 	res, err := p.gate.BindExec(ctx, sb, ctr, p.runtimeName(), c, deadline)
+	if err != nil && sandboxpolicy.OnlyStale(err) {
+		// Nothing was published: the caller admits again on a fresh
+		// classification, or, on a second stale, decides on a final one
+		// without binding (execUnbound). The registry entry BindExec made
+		// goes now (CodeRabbit #1236 4817874305): a later refresh must not
+		// publish a route that no admission granted; a new bind registers
+		// it again.
+		p.gate.RemoveContainer(ctr)
+		return errExecStale
+	}
 	if err == nil && !res.Confirmed && !res.NotSelected {
 		err = errors.New("the bind is not confirmed")
 	}
@@ -959,14 +1050,17 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 		}
 		p.report(fmt.Errorf("start gate: container %s of Audit pod %s admitted: %s: %w", ctr.GetName(), podName(pod), why, err))
 		// Not start-gated for exec (OD-4(b)), whatever the sections' state,
-		// which the reason keeps.
-		reason := why + ": " + err.Error()
+		// which the reason keeps; the failure stays recorded for this
+		// container (setStatus lists it) until its own outcome changes.
+		p.setExecFailure(sb.UID, ctr.GetName(), why+": "+err.Error())
+		reason := ""
 		if state != "" && state != StateNotStartGated {
-			reason += "; sections: " + string(state)
+			reason = "sections: " + string(state)
 		}
 		p.setStatus(pod, c, StateNotStartGated, reason)
 		return nil
 	}
+	p.setExecFailure(sb.UID, ctr.GetName(), "")
 	switch {
 	case keep:
 	case state == "":
@@ -994,7 +1088,7 @@ func (p *Plugin) RemovePodSandbox(ctx context.Context, pod *api.PodSandbox) erro
 	// answers (F7): S2 retries a failed unbind on its own. A surviving
 	// sandbox keeps it (CodeRabbit #1176 4810415652).
 	if last {
-		p.forget(sb.UID)
+		p.drop(sb.UID)
 	}
 	if timing != nil {
 		return reply(fmt.Errorf("start gate: RemovePodSandbox %s: %v (release queued, not awaited)", podName(pod), timing))
@@ -1096,6 +1190,10 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 	}
 	c := p.classify(ctx, req, deadline)
 	sb, sbErr := p.gate.Sandbox(pod)
+	// unbound: the exec bind was stale twice in this start; c is the final
+	// classification, judged by every step below, then decided without a
+	// third bind (execUnbound).
+	unbound := false
 	for attempt := 0; ; attempt++ {
 		retry := attempt == 0
 		switch c.Class {
@@ -1116,7 +1214,7 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 			if err := p.adoptedRefusal(sb, deadline); err != nil {
 				return fmt.Errorf("start gate: container %s of %s: the pod is Unselected, but %v", ctr.GetName(), podName(pod), err)
 			}
-			p.forget(sb.UID)
+			p.drop(sb.UID)
 			return nil
 		case sandboxpolicy.PodSelected:
 		default:
@@ -1146,7 +1244,15 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 					return fmt.Errorf("start gate: container %s of %s: the pod is not start-gated, but %v", ctr.GetName(), podName(pod), err)
 				}
 				if bindExec {
-					return p.startExec(ctx, pod, ctr, sb, c, deadline, StateNotStartGated, true)
+					if unbound {
+						return p.execUnbound(pod, ctr, sb, c, StateNotStartGated, nil)
+					}
+					if err := p.startExec(ctx, pod, ctr, sb, c, deadline, StateNotStartGated, true); err != errExecStale {
+						return err
+					}
+					unbound = !retry
+					c = p.classify(ctx, req, deadline)
+					continue
 				}
 				return nil
 			}
@@ -1156,7 +1262,15 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 			}
 			p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold")
 			if bindExec {
-				return p.startExec(ctx, pod, ctr, sb, c, deadline, "", false)
+				if unbound {
+					return p.execUnbound(pod, ctr, sb, c, "", nil)
+				}
+				if err := p.startExec(ctx, pod, ctr, sb, c, deadline, "", false); err != errExecStale {
+					return err
+				}
+				unbound = !retry
+				c = p.classify(ctx, req, deadline)
+				continue
 			}
 			return nil
 		}
@@ -1184,7 +1298,15 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 			return fmt.Errorf("start gate: container %s of %s pod %s refused: %v", ctr.GetName(), classLabel(c.Strict), podName(pod), err)
 		}
 		if bindExec {
-			return p.startExec(ctx, pod, ctr, sb, c, deadline, state, false)
+			if unbound {
+				return p.execUnbound(pod, ctr, sb, c, state, confs)
+			}
+			if err := p.startExec(ctx, pod, ctr, sb, c, deadline, state, false); err != errExecStale {
+				return err
+			}
+			unbound = !retry
+			c = p.classify(ctx, req, deadline)
+			continue
 		}
 		if state == "" {
 			p.forget(sb.UID)
@@ -1296,6 +1418,16 @@ func (p *Plugin) setStatus(pod *api.PodSandbox, c sandboxpolicy.PodClassificatio
 	}
 	p.statusMu.Lock()
 	defer p.statusMu.Unlock()
+	// A container's unresolved exec bind failure keeps the pod listed
+	// NotStartGated, whatever another container decides (a refusal stays
+	// Faulted), with the failures named.
+	if note := p.execFailureNoteLocked(uid); note != "" && state != StateFaulted {
+		state = StateNotStartGated
+		if reason != "" {
+			reason += "; "
+		}
+		reason += note
+	}
 	if _, ok := p.status[uid]; !ok && len(p.status) >= statusLimit {
 		// Full: the oldest entry goes, and is counted (S5 review v1 F7);
 		// a new pod is never dropped silently.
@@ -1320,9 +1452,22 @@ func (p *Plugin) Evicted() uint64 {
 	return p.evicted
 }
 
+// forget drops the pod's status entry, unless a container's exec bind
+// failure is unresolved: the entry (which setStatus made name it) stays.
 func (p *Plugin) forget(uid types.UID) {
 	p.statusMu.Lock()
+	if len(p.execFailed[uid]) == 0 {
+		delete(p.status, uid)
+	}
+	p.statusMu.Unlock()
+}
+
+// drop drops the pod's status entry and its exec bind failures: its last
+// sandbox is gone, or it is Unselected (nothing of it is to bind).
+func (p *Plugin) drop(uid types.UID) {
+	p.statusMu.Lock()
 	delete(p.status, uid)
+	delete(p.execFailed, uid)
 	p.statusMu.Unlock()
 }
 

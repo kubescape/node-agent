@@ -33,7 +33,7 @@ type execStarter struct {
 	// mountNamespace is the inode of the process's mount namespace.
 	mountNamespace func(pid uint32) (uint64, error)
 	// bind is sandboxpolicy.Controller.BindStarting.
-	bind func(ctx context.Context, b sandboxpolicy.Binding, deadline time.Time) (sandboxpolicy.StartingResult, error)
+	bind func(ctx context.Context, b sandboxpolicy.Binding, class sandboxpolicy.PodClassification, deadline time.Time) (sandboxpolicy.StartingResult, error)
 	// fenceActive: the exec restart fence is active and adopted.
 	fenceActive func() bool
 }
@@ -166,7 +166,7 @@ func (n *nriGate) startBinding(x *execStarter, sb startgate.Sandbox, ctr *api.Co
 // unconfirmed (it may still commit; the registry keeps the binding until
 // the container is removed or its cgroup is gone, and the refresh
 // reconciles it).
-func (n *nriGate) BindExec(ctx context.Context, sb startgate.Sandbox, ctr *api.Container, runtime string, _ sandboxpolicy.PodClassification, deadline time.Time) (startgate.ExecBindResult, error) {
+func (n *nriGate) BindExec(ctx context.Context, sb startgate.Sandbox, ctr *api.Container, runtime string, c sandboxpolicy.PodClassification, deadline time.Time) (startgate.ExecBindResult, error) {
 	x := n.s.execStart
 	if x == nil {
 		return startgate.ExecBindResult{}, errors.New("exec binding before start is not wired")
@@ -184,7 +184,10 @@ func (n *nriGate) BindExec(ctx context.Context, sb startgate.Sandbox, ctr *api.C
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		res, err := x.bind(ctx, b, deadline)
+		// The admission's classification: a newer configuration, other
+		// labels or a Strict selection it did not count are refused as
+		// stale (sandboxpolicy.ErrStaleSequence); the plugin admits again.
+		res, err := x.bind(ctx, b, c, deadline)
 		done <- outcome{res, err}
 	}()
 	timer := time.NewTimer(time.Until(deadline))

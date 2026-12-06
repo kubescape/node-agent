@@ -242,6 +242,7 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 	// exitedBy: the pods and containers whose status reports each exited
 	// runtime ID (a prestart entry settles on an exit only of its own).
 	exitedBy := make(map[string][]exitOwner)
+	runningBy := make(map[string][]sandboxpolicy.Binding)
 	for i := range pods.Items {
 		pod := pods.Items[i]
 		// Also filter locally: fake clients and unusual proxies may not honor fields.
@@ -282,6 +283,10 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 				}
 				metadata := sandboxpolicy.Binding{PodUID: pod.UID, KubeletPodUID: types.UID(kubeletUID), Namespace: pod.Namespace, PodName: pod.Name, ContainerName: status.Name, Kind: group.kind, PodLabels: copyLabels(pod.Labels), NamespaceLabels: copyLabels(labels)}
 				running[status.ContainerID] = true
+				// Every Running report, selected or not: a registered
+				// container settles only on a report of its own pod and
+				// container.
+				runningBy[status.ContainerID] = append(runningBy[status.ContainerID], metadata)
 				if census == nil && selector != nil && !selector(metadata) {
 					continue
 				}
@@ -328,6 +333,22 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 	if prestart != nil {
 		for key, b := range prestart.entries {
 			if running[key] {
+				if reports := runningBy[key]; len(reports) != 1 || !apiAgrees(reports[0], b) {
+					// Reported Running for another pod or container (or by
+					// several): a contradiction, kept with its registered
+					// labels (see Mismatched), whatever selection says.
+					if previous, duplicate := cgroups[b.CgroupID]; duplicate {
+						return nil, fmt.Errorf("cgroup ID shared by %s and %s", previous, key)
+					}
+					cgroups[b.CgroupID] = key
+					mismatched[key] = b
+					result = append(result, b)
+					// Its own Running path must not bind it again.
+					delete(expected, key)
+					continue
+				}
+				// Its own pod and container: settles below on a discovery
+				// match, or as an authorized nonmatch when not selected.
 				settling = append(settling, key)
 				continue
 			}
@@ -445,7 +466,10 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 			// the API or by discovery: keep the prestart binding (its key),
 			// unconfirmed and registered (see Mismatched), before any
 			// check that would reject the whole snapshot.
-			pb.PodLabels, pb.NamespaceLabels = binding.PodLabels, binding.NamespaceLabels
+			// Another pod's labels never select for it (only its own pod's).
+			if apiAgrees(binding, pb) {
+				pb.PodLabels, pb.NamespaceLabels = binding.PodLabels, binding.NamespaceLabels
+			}
 			if previous, duplicate := cgroups[pb.CgroupID]; duplicate {
 				return nil, fmt.Errorf("cgroup ID shared by %s and %s", previous, key)
 			}
@@ -513,7 +537,10 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 			// Reported Running, not discovered yet: still bound with its
 			// prestart identity, and registered until discovery agrees; a
 			// contradiction by the API is kept (see Mismatched).
-			pb.PodLabels, pb.NamespaceLabels = binding.PodLabels, binding.NamespaceLabels
+			// Another pod's labels never select for it (only its own pod's).
+			if apiAgrees(binding, pb) {
+				pb.PodLabels, pb.NamespaceLabels = binding.PodLabels, binding.NamespaceLabels
+			}
 			if previous, duplicate := cgroups[pb.CgroupID]; duplicate {
 				return nil, fmt.Errorf("cgroup ID shared by %s and %s", previous, key)
 			}

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -34,7 +36,7 @@ func TestS8aBindStartingConfirmsWithoutStatusWrite(t *testing.T) {
 	c, b, w := startedController(t)
 	writes := len(w.reports)
 	w.reports = map[string]*api.SandboxPolicyNodeStatus{}
-	res, err := c.BindStarting(context.Background(), prestartBinding(), time.Now().Add(time.Second))
+	res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second))
 	if err != nil || !res.Confirmed {
 		t.Fatalf("BindStarting = %+v, %v", res, err)
 	}
@@ -57,7 +59,7 @@ func TestS8aBindStartingLockDeadline(t *testing.T) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	start := time.Now()
-	res, err := c.BindStarting(context.Background(), prestartBinding(), start.Add(30*time.Millisecond))
+	res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), start.Add(30*time.Millisecond))
 	if err == nil || res.Confirmed || !strings.Contains(err.Error(), "work deadline") {
 		t.Fatalf("BindStarting = %+v, %v", res, err)
 	}
@@ -99,7 +101,7 @@ func TestS8aBindStartingRefusals(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c, b, _ := startedController(t)
 			x := prepare(c, b)
-			res, err := c.BindStarting(context.Background(), x, deadline())
+			res, err := c.BindStarting(context.Background(), x, classOf(c, x), deadline())
 			if err == nil || res.Confirmed {
 				t.Fatalf("BindStarting = %+v, %v", res, err)
 			}
@@ -115,7 +117,7 @@ func TestS8aBindStartingRefusals(t *testing.T) {
 func TestS8aBindStartingCapacityReason(t *testing.T) {
 	c, b, _ := startedController(t)
 	b.fail, b.failErr = true, &BindingRefusedError{Section: "exec", Reason: ExecBindingCapacityExhausted, Detail: "full"}
-	res, err := c.BindStarting(context.Background(), prestartBinding(), time.Now().Add(time.Second))
+	res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second))
 	if err == nil || res.Confirmed || res.Reason != ExecBindingCapacityExhausted {
 		t.Fatalf("BindStarting = %+v, %v", res, err)
 	}
@@ -157,7 +159,7 @@ func TestS8aBindStartingNotSelected(t *testing.T) {
 				t.Fatal(err)
 			}
 			w.reports = map[string]*api.SandboxPolicyNodeStatus{}
-			res, err := c.BindStarting(context.Background(), tc.b, time.Now().Add(time.Second))
+			res, err := c.BindStarting(context.Background(), tc.b, classOf(c, tc.b), time.Now().Add(time.Second))
 			if err != nil || !res.NotSelected || res.Confirmed {
 				t.Fatalf("BindStarting = %+v, %v", res, err)
 			}
@@ -171,7 +173,7 @@ func TestS8aBindStartingNotSelected(t *testing.T) {
 		broken.Spec.Containers = nil
 		c, b, _, _ := setup(t, only, broken)
 		_ = c.InitialSync(context.Background())
-		res, err := c.BindStarting(context.Background(), sidecar, time.Now().Add(time.Second))
+		res, err := c.BindStarting(context.Background(), sidecar, classOf(c, sidecar), time.Now().Add(time.Second))
 		if err == nil || res.NotSelected || res.Confirmed || b.replacements != 0 {
 			t.Fatalf("BindStarting = %+v, %v (replacements %d)", res, err, b.replacements)
 		}
@@ -200,7 +202,7 @@ func fencedController(t *testing.T) (*Controller, *fakeBackend, *reconcileFenceP
 func TestS8bBindStartingWithFence(t *testing.T) {
 	c, b, probe := fencedController(t)
 	attests := b.attestations
-	res, err := c.BindStarting(context.Background(), prestartBinding(), time.Now().Add(time.Second))
+	res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second))
 	if err != nil || !res.Confirmed {
 		t.Fatalf("BindStarting = %+v, %v", res, err)
 	}
@@ -221,7 +223,7 @@ func TestS8bBindStartingFenceFaults(t *testing.T) {
 	t.Run("census refused", func(t *testing.T) {
 		c, b, probe := fencedController(t)
 		probe.preparePodError = errors.New("stale pod row")
-		if res, err := c.BindStarting(context.Background(), prestartBinding(), time.Now().Add(time.Second)); err == nil || res.Confirmed || b.replacements != 0 || len(probe.beforeReplaced) != 0 {
+		if res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second)); err == nil || res.Confirmed || b.replacements != 0 || len(probe.beforeReplaced) != 0 {
 			t.Fatalf("BindStarting = %+v, %v; replacements %d", res, err, b.replacements)
 		}
 	})
@@ -229,14 +231,14 @@ func TestS8bBindStartingFenceFaults(t *testing.T) {
 		c, _, probe := fencedController(t)
 		probe.moveError = errors.New("generation not attested")
 		// The manager's VerifyAndMove refences on its own failure.
-		if res, err := c.BindStarting(context.Background(), prestartBinding(), time.Now().Add(time.Second)); err == nil || res.Confirmed || !c.active[bindingKey(prestartBinding())].protectionUnconfirmed {
+		if res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second)); err == nil || res.Confirmed || !c.active[bindingKey(prestartBinding())].protectionUnconfirmed {
 			t.Fatalf("BindStarting = %+v, %v", res, err)
 		}
 	})
 	t.Run("attestation after the bind fails", func(t *testing.T) {
 		c, b, probe := fencedController(t)
 		c.backend = failingAttest{b}
-		res, err := c.BindStarting(context.Background(), prestartBinding(), time.Now().Add(time.Second))
+		res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second))
 		if err == nil || res.Confirmed || !slices.Contains(probe.refenced, prestartBinding().ContainerID) {
 			t.Fatalf("BindStarting = %+v, %v; refenced %v", res, err, probe.refenced)
 		}
@@ -247,10 +249,50 @@ func TestS8bBindStartingFenceFaults(t *testing.T) {
 	t.Run("attestation fails without the fence", func(t *testing.T) {
 		c, b, _ := startedController(t)
 		c.backend = failingAttest{b}
-		if res, err := c.BindStarting(context.Background(), prestartBinding(), time.Now().Add(time.Second)); err == nil || res.Confirmed {
+		if res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second)); err == nil || res.Confirmed {
 			t.Fatalf("BindStarting = %+v, %v", res, err)
 		}
 	})
+}
+
+// TestS8bStaleBindPreparesNothing: under the fence a stale bind (another
+// configuration, a relist that failed after the classification, other
+// labels, or a Strict selection on a non-Strict classification) is refused with ErrStaleSequence before PreparePod, so
+// nothing enters the census and nothing is published.
+func TestS8bStaleBindPreparesNothing(t *testing.T) {
+	relabeled := prestartBinding()
+	relabeled.PodLabels = map[string]string{"app": "test", "tier": "new"}
+	cases := map[string]func(*Controller) (Binding, PodClassification){
+		"config digest": func(c *Controller) (Binding, PodClassification) {
+			return prestartBinding(), withDigest(classOf(c, prestartBinding()), [32]byte{1})
+		},
+		"relist failed after the classification": func(c *Controller) (Binding, PodClassification) {
+			class := classOf(c, prestartBinding())
+			c.configError = errors.New("list failed")
+			return prestartBinding(), class
+		},
+		"labels digest": func(c *Controller) (Binding, PodClassification) {
+			return relabeled, classOf(c, prestartBinding())
+		},
+		"Strict selection, Audit class": func(c *Controller) (Binding, PodClassification) {
+			class := classOf(c, prestartBinding())
+			class.Strict = false
+			return prestartBinding(), class
+		},
+	}
+	for name, stale := range cases {
+		t.Run(name, func(t *testing.T) {
+			c, b, probe := fencedController(t)
+			binding, class := stale(c)
+			res, err := c.BindStarting(context.Background(), binding, class, time.Now().Add(time.Second))
+			if !errors.Is(err, ErrStaleSequence) || !OnlyStale(err) || res.Confirmed || res.NotSelected {
+				t.Fatalf("BindStarting = %+v, %v", res, err)
+			}
+			if len(probe.podPrepared) != 0 || len(probe.beforeReplaced) != 0 || len(probe.moved) != 0 || b.replacements != 0 || len(c.bindings) != 0 {
+				t.Fatalf("stale bind reached the fence or published: prepared %+v, before %v, moved %v, replacements %d, bindings %v", probe.podPrepared, probe.beforeReplaced, probe.moved, b.replacements, c.bindings)
+			}
+		})
+	}
 }
 
 // TestS8bNotSelectedPreparedOff: under the fence a container no exec policy
@@ -272,7 +314,7 @@ func TestS8bNotSelectedPreparedOff(t *testing.T) {
 			probe.preparePodError = errors.New("census refused")
 		}
 		c.options.ExecFence = probe
-		res, err := c.BindStarting(context.Background(), sidecar, time.Now().Add(time.Second))
+		res, err := c.BindStarting(context.Background(), sidecar, classOf(c, sidecar), time.Now().Add(time.Second))
 		if len(probe.podPrepared) != 1 || !probe.podPrepared[0].Known || len(probe.podPrepared[0].Plan.Policies) != 0 || !probe.podPrepared[0].Scope {
 			t.Fatalf("refuse %v: PreparePod candidates %+v", refuse, probe.podPrepared)
 		}
@@ -318,7 +360,7 @@ func TestS8bMixedPodCensusIsPodLevel(t *testing.T) {
 		policies    int
 	}{{app, false, 1}, {sidecar, false, 1}, {initC, true, 0}}
 	for _, w := range want {
-		res, err := c.BindStarting(context.Background(), w.b, time.Now().Add(time.Second))
+		res, err := c.BindStarting(context.Background(), w.b, classOf(c, w.b), time.Now().Add(time.Second))
 		if err != nil || res.NotSelected != w.notSelected || res.Confirmed == w.notSelected {
 			t.Fatalf("%s: BindStarting = %+v, %v", w.b.ContainerName, res, err)
 		}
@@ -343,7 +385,7 @@ func TestS8bMixedPodCensusIsPodLevel(t *testing.T) {
 	}
 	probe = &reconcileFenceProbe{backend: b}
 	c.options.ExecFence = probe
-	if res, err := c.BindStarting(context.Background(), app, time.Now().Add(time.Second)); err != nil || !res.Confirmed {
+	if res, err := c.BindStarting(context.Background(), app, classOf(c, app), time.Now().Add(time.Second)); err != nil || !res.Confirmed {
 		t.Fatalf("all-Audit pod: %+v, %v", res, err)
 	}
 	if len(probe.podPrepared) != 1 || probe.podPrepared[0].MayStrict || !probe.podPrepared[0].Scope {
@@ -357,7 +399,7 @@ func TestS8bMixedPodCensusIsPodLevel(t *testing.T) {
 	_ = c.InitialSync(context.Background())
 	probe = &reconcileFenceProbe{backend: b}
 	c.options.ExecFence = probe
-	if res, err := c.BindStarting(context.Background(), app, time.Now().Add(time.Second)); err == nil || res.Confirmed || len(probe.podPrepared) != 0 {
+	if res, err := c.BindStarting(context.Background(), app, classOf(c, app), time.Now().Add(time.Second)); err == nil || res.Confirmed || len(probe.podPrepared) != 0 {
 		t.Fatalf("invalid policy in scope: %+v, %v, candidates %+v", res, err, probe.podPrepared)
 	}
 }
@@ -370,12 +412,230 @@ func TestS8aBindStartingUsesBuiltPlans(t *testing.T) {
 	c, b, _ := startedController(t)
 	c.networkPlans = map[types.UID]*NetworkPlan{"policy": {}}
 	c.filePlans = map[types.UID]*FilePlan{"policy": {}}
-	res, err := c.BindStarting(context.Background(), prestartBinding(), time.Now().Add(time.Second))
+	res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second))
 	if err != nil || !res.Confirmed {
 		t.Fatalf("BindStarting = %+v, %v", res, err)
 	}
 	plan := b.plans[bindingKey(prestartBinding())]
 	if len(plan.Policies) != 1 || plan.Policies[0].Network != nil || plan.Policies[0].File != nil {
 		t.Fatalf("stale cached plans inserted: %+v", plan.Policies)
+	}
+}
+
+// TestS8aBindStartingStaleClassification (CodeRabbit #1236 4817100376): a
+// bind for a classification older than the controller's configuration is
+// refused as stale (ErrStaleSequence) before anything is published.
+func TestS8aBindStartingStaleClassification(t *testing.T) {
+	c, b, _ := startedController(t)
+	res, err := c.BindStarting(context.Background(), prestartBinding(), withDigest(classOf(c, prestartBinding()), [32]byte{1}), time.Now().Add(time.Second))
+	if !errors.Is(err, ErrStaleSequence) || !OnlyStale(err) || res.Confirmed || b.replacements != 0 || len(c.bindings) != 0 {
+		t.Fatalf("BindStarting = %+v, %v (replacements %d)", res, err, b.replacements)
+	}
+}
+
+// TestS8aBindStartingConfigErrorAfterClassification (CodeRabbit #1236
+// 4817874299): a relist that fails after the classification makes the bind
+// stale (the caller reclassifies on the error snapshot: Unknown), not an
+// ordinary configuration error the plugin would admit Audit on; a caller
+// classified on the error keeps the configuration error. Neither publishes.
+func TestS8aBindStartingConfigErrorAfterClassification(t *testing.T) {
+	c, b, _ := startedController(t)
+	before := classOf(c, prestartBinding())
+	c.configError = errors.New("list failed")
+	res, err := c.BindStarting(context.Background(), prestartBinding(), before, time.Now().Add(time.Second))
+	if !errors.Is(err, ErrStaleSequence) || !OnlyStale(err) || res.Confirmed {
+		t.Fatalf("classified before the failed relist: BindStarting = %+v, %v", res, err)
+	}
+	res, err = c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second))
+	if err == nil || errors.Is(err, ErrStaleSequence) || !strings.Contains(err.Error(), "policy configuration unavailable") || res.Confirmed {
+		t.Fatalf("classified on the error: BindStarting = %+v, %v", res, err)
+	}
+	if b.replacements != 0 || len(c.bindings) != 0 {
+		t.Fatalf("published: replacements %d, bindings %d", b.replacements, len(c.bindings))
+	}
+}
+
+// TestS8aBindStartingDigestOnlyMovesOnChange (rev-c HIGH on CodeRabbit r2
+// #2): a refresh that relists an unchanged configuration (which bumps
+// configSeq) does not make a classification stale; a real policy change
+// does, and the classification made after it binds.
+func TestS8aBindStartingDigestOnlyMovesOnChange(t *testing.T) {
+	ctx := context.Background()
+	c, _, _, client := setup(t, policy("policy", "ns"))
+	if err := c.InitialSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	classify := func() PodClassification {
+		return c.ClassifyPod(ctx, ClassifyRequest{}, PodSource{Lookup: func(string, string) (PodFacts, bool) { return PodFacts{}, false }})
+	}
+	refresh := func() {
+		t.Helper()
+		if err := c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return nil, nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := classify()
+	seq := c.configSeq
+	refresh()
+	refresh()
+	if c.configSeq == seq {
+		t.Fatal("the refreshes did not bump configSeq (the test needs them to)")
+	}
+	if res, err := c.BindStarting(ctx, prestartBinding(), withDigest(classOf(c, prestartBinding()), before.ConfigDigest), time.Now().Add(time.Second)); err != nil || !res.Confirmed {
+		t.Fatalf("unchanged configuration: BindStarting = %+v, %v", res, err)
+	}
+	// A real change: the policy's spec moves (a new generation).
+	obj, err := client.Resource(PolicyGVR).Namespace("ns").Get(ctx, "policy", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.SetGeneration(2)
+	if err := unstructured.SetNestedField(obj.Object, "audit", "spec", "mode"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	refresh()
+	other := prestartBinding()
+	other.ContainerID, other.CgroupID, other.CgroupPath, other.PID = strings.Repeat("f", 64), 15, "/kubepods/pod/f", 45
+	if res, err := c.BindStarting(ctx, other, withDigest(classOf(c, other), before.ConfigDigest), time.Now().Add(time.Second)); !errors.Is(err, ErrStaleSequence) || res.Confirmed {
+		t.Fatalf("changed configuration: BindStarting = %+v, %v", res, err)
+	}
+	if res, err := c.BindStarting(ctx, other, withDigest(classOf(c, other), classify().ConfigDigest), time.Now().Add(time.Second)); err != nil || !res.Confirmed {
+		t.Fatalf("fresh classification: BindStarting = %+v, %v", res, err)
+	}
+}
+
+// classOf is a Strict classification of b's pod at the controller's current
+// configuration and b's labels (the test policies are enforce).
+func classOf(c *Controller, b Binding) PodClassification {
+	return PodClassification{Class: PodSelected, Strict: true, Exec: true, ConfigDigest: c.effectiveConfigDigest(), LabelsDigest: LabelsDigest(b.PodLabels, b.NamespaceLabels)}
+}
+
+func withDigest(class PodClassification, digest [32]byte) PodClassification {
+	class.ConfigDigest = digest
+	return class
+}
+
+// TestS8aDigestIgnoresStatus (rev-c M1): the agent's own status writes, or
+// any status-only change relisted by a refresh, do not make a bind stale.
+func TestS8aDigestIgnoresStatus(t *testing.T) {
+	ctx := context.Background()
+	c, _, _, client := setup(t, policy("policy", "ns"))
+	if err := c.InitialSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	class := classOf(c, prestartBinding())
+	obj, err := client.Resource(PolicyGVR).Namespace("ns").Get(ctx, "policy", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedField(obj.Object, int64(7), "status", "observedGeneration"); err != nil {
+		t.Fatal(err)
+	}
+	obj.SetAnnotations(map[string]string{"touched": "yes"})
+	if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := unstructured.NestedInt64(c.objects[objectKey(obj)].Object, "status", "observedGeneration"); got != 7 {
+		t.Fatalf("the refresh did not relist the status change (observedGeneration %d)", got)
+	}
+	if res, err := c.BindStarting(ctx, prestartBinding(), class, time.Now().Add(time.Second)); err != nil || !res.Confirmed {
+		t.Fatalf("status-only change: BindStarting = %+v, %v", res, err)
+	}
+}
+
+// TestS8aDigestCoversSpecAndCIDRs (rev-d LOW-1): a policy spec change at
+// the same generation, or a cluster CIDR change, makes a classification
+// taken before it stale, and nothing is published.
+func TestS8aDigestCoversSpecAndCIDRs(t *testing.T) {
+	ctx := context.Background()
+	deadline := func() time.Time { return time.Now().Add(time.Second) }
+	t.Run("spec at the same generation", func(t *testing.T) {
+		c, b, _, client := setup(t, policy("policy", "ns"))
+		if err := c.InitialSync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		class := classOf(c, prestartBinding())
+		obj, err := client.Resource(PolicyGVR).Namespace("ns").Get(ctx, "policy", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := unstructured.SetNestedField(obj.Object, "audit", "spec", "mode"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Resource(PolicyGVR).Namespace("ns").Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Refresh(ctx, func(context.Context, func(Binding) bool) ([]Binding, error) { return nil, nil }); err != nil {
+			t.Fatal(err)
+		}
+		listed := c.objects[objectKey(obj)]
+		if mode, _, _ := unstructured.NestedString(listed.Object, "spec", "mode"); mode != "audit" || listed.GetGeneration() != 1 {
+			t.Fatalf("the refresh did not relist the spec change at generation 1 (mode %q, generation %d)", mode, listed.GetGeneration())
+		}
+		replacements := b.replacements
+		if res, err := c.BindStarting(ctx, prestartBinding(), class, deadline()); !errors.Is(err, ErrStaleSequence) || res.Confirmed {
+			t.Fatalf("spec changed: BindStarting = %+v, %v", res, err)
+		}
+		if b.replacements != replacements || len(c.bindings) != 0 {
+			t.Fatalf("published on a stale classification: replacements %d, bindings %v", b.replacements, c.bindings)
+		}
+	})
+	t.Run("cluster CIDRs", func(t *testing.T) {
+		c, b, _ := startedController(t)
+		class := classOf(c, prestartBinding())
+		if !c.SetClusterCIDRs(ClusterCIDRs{Pods: []string{"10.0.0.0/16"}}) {
+			t.Fatal("CIDRs unchanged")
+		}
+		if res, err := c.BindStarting(ctx, prestartBinding(), class, deadline()); !errors.Is(err, ErrStaleSequence) || res.Confirmed {
+			t.Fatalf("CIDRs changed: BindStarting = %+v, %v", res, err)
+		}
+		if b.replacements != 0 || len(c.bindings) != 0 {
+			t.Fatalf("published on a stale classification: replacements %d, bindings %v", b.replacements, c.bindings)
+		}
+		if res, err := c.BindStarting(ctx, prestartBinding(), classOf(c, prestartBinding()), deadline()); err != nil || !res.Confirmed {
+			t.Fatalf("fresh classification: BindStarting = %+v, %v", res, err)
+		}
+	})
+}
+
+// TestS8aBindStartingLabelsAndStrictness (rev-c M2): the bind is stale when
+// the pod's or namespace's labels differ from the ones the classification
+// selected with, in either direction, and when the container's selection is
+// gate-Strict while the classification is not.
+func TestS8aBindStartingLabelsAndStrictness(t *testing.T) {
+	ctx := context.Background()
+	deadline := func() time.Time { return time.Now().Add(time.Second) }
+	c, b, _ := startedController(t)
+	relabeled := prestartBinding()
+	relabeled.PodLabels = map[string]string{"app": "test", "tier": "new"}
+	if res, err := c.BindStarting(ctx, relabeled, classOf(c, prestartBinding()), deadline()); !errors.Is(err, ErrStaleSequence) || res.Confirmed {
+		t.Fatalf("pod labels changed: %+v, %v", res, err)
+	}
+	renamespaced := prestartBinding()
+	renamespaced.NamespaceLabels = map[string]string{"team": "blue"}
+	if res, err := c.BindStarting(ctx, renamespaced, classOf(c, prestartBinding()), deadline()); !errors.Is(err, ErrStaleSequence) || res.Confirmed {
+		t.Fatalf("namespace labels changed: %+v, %v", res, err)
+	}
+	audit := classOf(c, prestartBinding())
+	audit.Strict = false
+	if res, err := c.BindStarting(ctx, prestartBinding(), audit, deadline()); !errors.Is(err, ErrStaleSequence) || res.Confirmed {
+		t.Fatalf("Strict selection on a non-Strict classification: %+v, %v", res, err)
+	}
+	if b.replacements != 0 || len(c.bindings) != 0 {
+		t.Fatalf("published on a stale classification: replacements %d, bindings %v", b.replacements, c.bindings)
+	}
+	// nil and empty labels are the same labels.
+	empty := prestartBinding()
+	empty.PodLabels = map[string]string{}
+	class := classOf(c, prestartBinding())
+	class.LabelsDigest = LabelsDigest(nil, empty.NamespaceLabels)
+	if res, err := c.BindStarting(ctx, empty, class, deadline()); errors.Is(err, ErrStaleSequence) {
+		t.Fatalf("empty and nil labels differ: %+v, %v", res, err)
 	}
 }
