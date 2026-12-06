@@ -43,6 +43,9 @@ type reconcileFenceProbe struct {
 	// ExecFenceManager's receipt): set by a handover, or by a committed
 	// census while the route exists; gone with the route.
 	fenced map[string]bool
+	// podPrepared lists PreparePod's candidates; preparePodError refuses.
+	podPrepared     []ExecFenceCandidate
+	preparePodError error
 }
 
 func (p *reconcileFenceProbe) NativeOnly(_ context.Context, b Binding) bool {
@@ -72,6 +75,16 @@ func (p *reconcileFenceProbe) Prepare(_ context.Context, all []ExecFenceCandidat
 		}
 	}
 	return p.held, nil
+}
+
+// PreparePod adds the candidate to the census (preparePodError refuses it).
+func (p *reconcileFenceProbe) PreparePod(_ context.Context, c ExecFenceCandidate) error {
+	p.podPrepared = append(p.podPrepared, c)
+	if p.preparePodError != nil {
+		return p.preparePodError
+	}
+	p.prepared = append(p.prepared, c)
+	return nil
 }
 
 // BeforeReplace admits only the exact revision of the census candidate.

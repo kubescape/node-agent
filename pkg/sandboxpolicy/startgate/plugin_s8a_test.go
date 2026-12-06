@@ -216,6 +216,26 @@ func TestS8aNotSelectedAdmits(t *testing.T) {
 	}
 }
 
+// TestS8bStrictExecOnlyStaysRefused (owner ruling): a Strict pod whose only
+// enforcement is exec stays refused (D1) even with the fence active; no
+// bind is tried.
+func TestS8bStrictExecOnlyStaysRefused(t *testing.T) {
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(withExec(sel(true)))}, fenceActive: true, bind: ExecBindResult{Confirmed: true}}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	errs := []error{p.RunPodSandbox(t.Context(), testPod("sb7"))}
+	_, _, err := p.CreateContainer(t.Context(), testPod("sb7"), testContainer("app"))
+	errs = append(errs, err, p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")))
+	for i, err := range errs {
+		if err == nil || !strings.Contains(err.Error(), "(D1)") {
+			t.Fatalf("handler %d: %v", i, err)
+		}
+	}
+	if g.count("BindExec") != 0 {
+		t.Fatalf("calls %v", g.calls)
+	}
+}
+
 // TestS8aAuditExecFailureIsNotStartGated (CodeRabbit #1236 4816844634): a
 // failed Audit exec bind is NotStartGated even when a section is pending;
 // the section's state stays in the reason.

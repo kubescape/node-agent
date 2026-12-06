@@ -155,10 +155,17 @@ func (e *execRefenceError) Unwrap() error { return e.err }
 // child of this pod (pod selector, not just current container matches).
 // Unknown candidates may retain last-good mode, never authorize Off.
 type ExecFenceCandidate struct {
-	Binding   Binding
-	Plan      Plan
-	Known     bool
-	Scope     bool
+	Binding Binding
+	Plan    Plan
+	Known   bool
+	Scope   bool
+	// MayStrict is pod-level, like Scope (fenceCandidate: every exec policy
+	// whose pod selector matches the pod, any container, an invalid one
+	// included): a Strict child of the pod may be selected. It is the pod's
+	// fallback proof: the census publishes an Audit fallback only when no
+	// candidate of the pod has it (and no child is Strict and the pinned row
+	// is not Strict), so a one-candidate PreparePod decides the same fallback
+	// as a full Prepare.
 	MayStrict bool
 	// NoExec is a valid selected empty exec policy. Preserve its usual
 	// native lifecycle without marking it for exec outage enforcement.
@@ -174,6 +181,16 @@ type ExecFence interface {
 	// and fence rows and is never reported protected or Off, while every
 	// other pod proceeds. An error refuses the census for every pod.
 	Prepare(context.Context, []ExecFenceCandidate) (map[types.UID]error, error)
+	// PreparePod commits one container's classification into its pod's
+	// census without the full reset Prepare does (S8b: a binding made at NRI
+	// StartContainer, before the task starts). The pod's other rows are
+	// retained (a census omission is never withdrawal). The pod's fallback
+	// comes from the candidate's pod-level MayStrict (Strict unless it proves
+	// no Strict child can be selected), never from this child alone. Only a Known
+	// candidate is prepared; an error prepares nothing of it, so its native
+	// publication is refused (BeforeReplace) and a Strict pod's new child
+	// stays unbound, which the fence denies.
+	PreparePod(context.Context, ExecFenceCandidate) error
 	BeforeReplace(context.Context, Binding, string) error
 	VerifyAndMove(context.Context, Binding, string) error
 	Refence(context.Context, Binding) error
