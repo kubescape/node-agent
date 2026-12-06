@@ -2,10 +2,14 @@ package sandboxpolicy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,6 +39,46 @@ type StartingResult struct {
 	NotSelected bool
 }
 
+// unhashableSeq makes each unhashable value in effectiveConfigDigest
+// distinct from every other, so no two digests of one can be equal.
+var unhashableSeq atomic.Uint64
+
+// effectiveConfigDigest identifies the configuration that a classification
+// and a bind read: of every policy and class object, what parsePolicy and
+// buildConfig read (kind, namespace, name, UID, generation and spec: the
+// same fields change() treats as a change; status, labels, annotations and
+// the rest of the metadata are never read: the identity report comes from
+// expandIdentity(spec)), the cluster CIDRs and the configuration error. A
+// refresh that relists the same objects, or the agent's own status writes,
+// do not move it. Called with c.mu held.
+func (c *Controller) effectiveConfigDigest() [32]byte {
+	h := sha256.New()
+	write := func(v any) {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			// Unhashable: a value no other configuration can equal, so
+			// every bind against it is stale (fail-closed).
+			raw = []byte(fmt.Sprintf("unhashable %d %v", unhashableSeq.Add(1), err))
+		}
+		_, _ = fmt.Fprintf(h, "%d:", len(raw))
+		_, _ = h.Write(raw)
+	}
+	for _, key := range slices.Sorted(maps.Keys(c.objects)) {
+		obj := c.objects[key]
+		write(key)
+		write([]any{obj.GetKind(), obj.GetNamespace(), obj.GetName(), string(obj.GetUID()), obj.GetGeneration(), obj.Object["spec"]})
+	}
+	write(c.clusterCIDRs)
+	configError := ""
+	if c.configError != nil {
+		configError = c.configError.Error()
+	}
+	write(configError)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
 // lockBy takes mu, polling until deadline: Refresh holds the controller lock
 // across API lists, so a start-gate caller must not queue behind it past its
 // NRI work deadline.
@@ -59,9 +103,21 @@ func lockBy(ctx context.Context, mu *sync.Mutex, deadline time.Time) error {
 // caller keeps the binding in the snapshot (its prestart registry), so a
 // reconcile never withdraws it as pending.
 //
+// class is the classification the caller admitted the container on. The
+// bind is refused with an error wrapping ErrStaleSequence, before anything
+// is published, when it no longer holds: the controller's effective
+// configuration differs from class.ConfigDigest, the binding's pod and
+// namespace labels differ from the ones it selected with
+// (class.LabelsDigest), or the container's selection is gate-Strict while
+// class is not. The caller admits again on a fresh classification, so a
+// route is never published for a newer plan (say Strict) than the one the
+// container was admitted on, and a Strict admission never binds a looser
+// selection than it was decided on (its labels or configuration moved). A
+// refresh that relists an unchanged configuration does not make it stale.
+//
 // Every step is bounded by deadline. Any fault returns an error and an
 // unconfirmed result; the caller refuses a Strict container on it.
-func (c *Controller) BindStarting(ctx context.Context, binding Binding, deadline time.Time) (StartingResult, error) {
+func (c *Controller) BindStarting(ctx context.Context, binding Binding, class PodClassification, deadline time.Time) (StartingResult, error) {
 	if err := lockBy(ctx, &c.mu, deadline); err != nil {
 		return StartingResult{}, err
 	}
@@ -73,8 +129,10 @@ func (c *Controller) BindStarting(ctx context.Context, binding Binding, deadline
 		return StartingResult{}, errors.New("the controller stopped (agent shutdown)")
 	case c.configError != nil:
 		return StartingResult{}, fmt.Errorf("policy configuration unavailable: %w", c.configError)
-	case c.options.ExecFence != nil:
-		return StartingResult{}, ErrBindStartingNeedsFenceCensus
+	case class.ConfigDigest != c.effectiveConfigDigest():
+		return StartingResult{}, fmt.Errorf("the policy configuration changed since the container was classified: %w", ErrStaleSequence)
+	case class.LabelsDigest != LabelsDigest(binding.PodLabels, binding.NamespaceLabels):
+		return StartingResult{}, fmt.Errorf("the pod's or its namespace's labels changed since the container was classified: %w", ErrStaleSequence)
 	}
 	next, err := validatedBindings([]Binding{binding})
 	if err != nil {
@@ -104,10 +162,19 @@ func (c *Controller) BindStarting(ctx context.Context, binding Binding, deadline
 		return StartingResult{}, fmt.Errorf("the container's policies do not compile: %w", prepared.err)
 	case len(prepared.selected) > MaxPoliciesPerBinding:
 		return StartingResult{}, fmt.Errorf("binding exceeds %d policies", MaxPoliciesPerBinding)
+	case !class.Strict && slices.ContainsFunc(prepared.selected, desiredPolicy.gateStrict):
+		// Defence in depth: with the same configuration and labels the
+		// container cannot select a Strict policy its pod's classification
+		// did not count.
+		return StartingResult{}, fmt.Errorf("the container's selection is Strict, its classification is not: %w", ErrStaleSequence)
 	case !slices.ContainsFunc(prepared.selected, desiredPolicy.hasExec):
+		// Decided on the valid selection, before the fence: a container
+		// no exec policy selects has nothing to bind either way.
 		return StartingResult{NotSelected: true}, nil
 	case len(prepared.plan.Policies) == 0 || len(c.execPlan(prepared.plan).Policies) == 0:
 		return StartingResult{}, errors.New("an exec policy selects the container, but its exec plan is empty")
+	case c.options.ExecFence != nil:
+		return StartingResult{}, ErrBindStartingNeedsFenceCensus
 	}
 	c.bindings[key] = binding
 	var exec ExecSectionResult

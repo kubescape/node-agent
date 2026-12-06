@@ -3,6 +3,7 @@ package sandboxpolicy
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"maps"
 	"slices"
@@ -20,8 +21,10 @@ import (
 // is modified after publication.
 type classifySnap struct {
 	// configSeq is the controller's configSeq when the snapshot was built.
-	configSeq   uint64
-	configError error
+	configSeq uint64
+	// configDigest is effectiveConfigDigest of the inputs it was built from.
+	configDigest [32]byte
+	configError  error
 	// policies are sorted by object key. A network or file section that did
 	// not translate is an error of its policy.
 	policies     []desiredPolicy
@@ -77,7 +80,7 @@ func (c *Controller) publishClassifySnap(built *configBuild) {
 	}
 	// reconciled: reconcile built the configuration past its early returns.
 	reconciled := built != nil
-	snap := &classifySnap{configSeq: c.configSeq, configError: c.configError, clusterCIDRs: c.clusterCIDRs}
+	snap := &classifySnap{configSeq: c.configSeq, configDigest: c.effectiveConfigDigest(), configError: c.configError, clusterCIDRs: c.clusterCIDRs}
 	if prev != nil {
 		// A copy by value: the new snapshot shares prev's maps and policy
 		// slice. That is safe only because no snapshot is modified after
@@ -192,6 +195,29 @@ type PodClassification struct {
 	// Seq is the sequence of the inputs the classification read: the
 	// snapshot's configSeq and the input epoch.
 	Seq Seq
+	// ConfigDigest identifies the effective configuration the
+	// classification read (effectiveConfigDigest of its snapshot): it moves
+	// only when the configuration does, unlike Seq.Config, which every
+	// refresh bumps. Zero without a snapshot.
+	ConfigDigest [32]byte
+	// LabelsDigest identifies the pod and namespace labels the
+	// classification selected with (LabelsDigest; Selected only).
+	LabelsDigest [32]byte
+}
+
+// LabelsDigest identifies a pod's and its namespace's labels (nil and empty
+// alike), as a classification or a binding selects with them.
+func LabelsDigest(pod, namespace map[string]string) [32]byte {
+	h := sha256.New()
+	for _, m := range []map[string]string{pod, namespace} {
+		_, _ = fmt.Fprintf(h, "%d;", len(m))
+		for _, k := range slices.Sorted(maps.Keys(m)) {
+			_, _ = fmt.Fprintf(h, "%d:%s=%d:%s;", len(k), k, len(m[k]), m[k])
+		}
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
 }
 
 // NRIPod is what the NRI payload says about a pod sandbox.
@@ -281,7 +307,16 @@ func StaticPod(annotations map[string]string) bool {
 //  5. otherwise Selected, with the shapes a pod binding cannot express, or
 //     Unselected when no active policy selects a container of the pod.
 func (c *Controller) ClassifyPod(ctx context.Context, req ClassifyRequest, src PodSource) PodClassification {
+	// One snapshot for the classification and the digest it carries.
 	snap := c.classify.Load()
+	out := c.classifyPodAt(ctx, req, src, snap)
+	if snap != nil {
+		out.ConfigDigest = snap.configDigest
+	}
+	return out
+}
+
+func (c *Controller) classifyPodAt(ctx context.Context, req ClassifyRequest, src PodSource, snap *classifySnap) PodClassification {
 	var configSeq uint64
 	if snap != nil {
 		configSeq = snap.configSeq
@@ -437,7 +472,7 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 	if req.Container != "" && !slices.ContainsFunc(facts.Containers, func(pc PodContainer) bool { return pc.Name == req.Container }) {
 		return unknown("container %s is not in the pod spec", req.Container)
 	}
-	out := PodClassification{Class: PodSelected, Seq: seq}
+	out := PodClassification{Class: PodSelected, Seq: seq, LabelsDigest: LabelsDigest(facts.Labels, facts.NamespaceLabels)}
 	selecting := map[types.UID]PolicyIdentity{}
 	// specs holds the spec of each policy selecting a container.
 	specs := map[types.UID]api.PolicySpec{}

@@ -1061,21 +1061,21 @@ func (s *Service) refresh(ctx context.Context) {
 		s.hintMu.Unlock()
 		var bindings []sandboxpolicy.Binding
 		var err error
+		var view *prestartView
 		if s.snapshot != nil {
 			bindings, err = s.snapshot(ctx)
 		} else {
 			// The start gate's bindings made before start (S8a) are
 			// correlated as Running ones; those the API now reports
-			// Running or exited leave the registry.
-			view := s.prestart.view(cgroupGoneFor(s.podCgroupID))
+			// Running or exited leave the registry, after the index below
+			// holds them (resolveBinding reads the registry, then the index
+			// again: one of them always has the binding).
+			view = s.prestart.view(cgroupGoneFor(s.podCgroupID))
 			if s.execFence != nil && s.execFence.Adopted() {
 				census, censusErr := snapshotSelectedFenceBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected, view)
 				bindings, err = census.Members, censusErr
 			} else {
 				bindings, err = snapshotSelectedBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected, view)
-			}
-			if view != nil {
-				s.prestart.remove(view.settled...)
 			}
 		}
 		var pending *sandboxpolicy.BindingPendingError
@@ -1111,6 +1111,9 @@ func (s *Service) refresh(ctx context.Context) {
 			s.cgroups[b.CgroupID] = b
 		}
 		s.mu.Unlock()
+		if view != nil {
+			s.prestart.remove(view.settled...)
+		}
 		snapshot, snapshotComplete = bindings, err == nil
 		return bindings, err
 	})
@@ -1921,7 +1924,12 @@ func (s *Service) resolveBinding(v sandboxpolicy.Verdict) (sandboxpolicy.Binding
 	if p, found := s.prestart.lookup(prestartKey(sandboxpolicy.Binding{Runtime: execStartRuntime, ContainerID: v.ContainerID})); found && matches(p) {
 		return p, true
 	}
-	return b, false
+	// A refresh may have indexed it and left the registry between the two
+	// reads (it indexes first, then removes): read the index again.
+	s.mu.RLock()
+	b, ok = s.bindings[v.ContainerID]
+	s.mu.RUnlock()
+	return b, ok && matches(b)
 }
 
 // resolveCgroup finds the container or pod binding of a section verdict.
@@ -1935,9 +1943,19 @@ func (s *Service) resolveCgroup(id uint64) (sandboxpolicy.Binding, bool) {
 	if ok {
 		return b, true
 	}
-	// A container bound at StartContainer (S8a), before a refresh indexes it.
+	// A container bound at StartContainer (S8a), before a refresh indexes it;
+	// then the index again (a refresh indexes before it removes it).
 	if p, found := s.prestart.byCgroup(id); found {
 		return p, true
+	}
+	s.mu.RLock()
+	b, ok = s.cgroups[id]
+	if !ok {
+		b, ok = s.podCgroups[id]
+	}
+	s.mu.RUnlock()
+	if ok {
+		return b, true
 	}
 	// A gate worker may bind a joined pod before a refresh indexes it
 	// (Copilot #1165 4799124622): the gate's own identities resolve it.

@@ -2,6 +2,7 @@ package startgate
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -238,5 +239,123 @@ func TestS8aAuditExecFailureIsNotStartGated(t *testing.T) {
 	}
 	if st, listed := statusOf(p, "pod-uid"); !listed || st.State != StateAuditDegraded {
 		t.Fatalf("status %+v", st)
+	}
+}
+
+// TestS8aStaleBindReadmits (CodeRabbit #1236 4817100376): a bind refused as
+// stale is admitted again on a fresh classification: an Audit pod that
+// became Strict with exec is then refused (no active fence) instead of being
+// admitted on its old Audit class. A second stale bind is decided by one
+// final classification, without a bind: Audit (or anything not Strict) is
+// admitted unbound (NotStartGated, recorded, reported); Strict and Unknown
+// are refused (rev-c M3: a change that made the pod Strict refuses it).
+func TestS8aStaleBindReadmits(t *testing.T) {
+	stale := fmt.Errorf("the policy configuration changed: %w", sandboxpolicy.ErrStaleSequence)
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{withExec(sel(false)), withExec(sel(true))}, confs: conf(sandboxpolicy.PodSectionConfirmed, false), bindErrs: []error{stale}, bind: ExecBindResult{Confirmed: true}}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app"))
+	if err == nil || !strings.Contains(err.Error(), "requires the exec restart fence") || g.count("BindExec") != 1 {
+		t.Fatalf("err = %v, calls %v", err, g.calls)
+	}
+	// Still Audit on the retry: bound and admitted.
+	g = &fakeGate{classes: []sandboxpolicy.PodClassification{withExec(sel(false))}, confs: conf(sandboxpolicy.PodSectionConfirmed, false), bindErrs: []error{stale}, bind: ExecBindResult{Confirmed: true}}
+	p = configured(t, g, &alerts)
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")); err != nil || g.count("BindExec") != 2 {
+		t.Fatalf("err = %v, calls %v", err, g.calls)
+	}
+	// Stale twice: one final classification, no third bind, decides.
+	cases := []struct {
+		name    string
+		classes []sandboxpolicy.PodClassification
+		fence   bool
+		admit   bool
+	}{
+		{"audit stays audit", []sandboxpolicy.PodClassification{withExec(sel(false))}, false, true},
+		{"audit becomes strict", []sandboxpolicy.PodClassification{withExec(sel(false)), withExec(sel(false)), withExec(sel(true))}, false, false},
+		{"audit becomes unknown", []sandboxpolicy.PodClassification{withExec(sel(false)), withExec(sel(false)), unknownCls}, false, false},
+		{"strict stays strict", []sandboxpolicy.PodClassification{withExec(sel(true))}, true, false},
+		{"strict becomes audit", []sandboxpolicy.PodClassification{withExec(sel(true)), withExec(sel(true)), withExec(sel(false))}, true, true},
+	}
+	// Each case that starts Audit also runs on the "no section" path (a
+	// Selected pod with no section a pod mark can hold, exec only; rev-d
+	// LOW-2). A Strict pod with no section is refused before any bind (D1).
+	for _, tc := range cases {
+		for _, sections := range []bool{true, false} {
+			name, classes := tc.name, tc.classes
+			if !sections {
+				if tc.classes[0].Strict {
+					continue
+				}
+				name, classes = tc.name+", no sections", nil
+				for _, c := range tc.classes {
+					classes = append(classes, noSections(c))
+				}
+			}
+			strict := classes[0].Strict
+			g = &fakeGate{classes: classes, confs: conf(sandboxpolicy.PodSectionConfirmed, strict), fenceActive: tc.fence, bindErrs: []error{stale, stale}, bind: ExecBindResult{Confirmed: true}}
+			p = configured(t, g, &alerts)
+			var reported []error
+			p.opts.OnError = func(err error) { reported = append(reported, err) }
+			err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app"))
+			if n := g.count("BindExec"); n != 2 {
+				t.Fatalf("%s: %d binds, want 2 (the final classification does not bind)", name, n)
+			}
+			st, _ := statusOf(p, "pod-uid")
+			if tc.admit {
+				if err != nil || st.State != StateNotStartGated || !strings.Contains(st.Reason, "container app: exec not bound before start (the policy configuration or the pod's labels changed twice") || len(reported) != 1 {
+					t.Fatalf("%s: err %v, status %+v, reported %v", name, err, st, reported)
+				}
+				continue
+			}
+			if err == nil {
+				t.Fatalf("%s: admitted (status %+v)", name, st)
+			}
+		}
+	}
+}
+
+// TestS8aExecFailurePerContainer (CodeRabbit #1236 4817100399): one
+// container's failed Audit exec bind keeps the pod listed NotStartGated
+// while another container is created and started confirmed or NotSelected;
+// it clears on that container's own success or removal, and with the pod.
+func TestS8aExecFailurePerContainer(t *testing.T) {
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{withExec(sel(false))}, marks: [][]sandboxpolicy.PodSectionResult{ok()}, confs: conf(sandboxpolicy.PodSectionConfirmed, false), bindErr: errors.New("capacity")}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")); err != nil {
+		t.Fatal(err)
+	}
+	g.bindErr, g.bind = nil, ExecBindResult{NotSelected: true}
+	if _, _, err := p.CreateContainer(t.Context(), testPod("sb7"), testContainer("sidecar")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("sidecar")); err != nil {
+		t.Fatal(err)
+	}
+	st, listed := statusOf(p, "pod-uid")
+	if !listed || st.State != StateNotStartGated || !strings.Contains(st.Reason, "container app: exec not bound before start") || strings.Contains(st.Reason, "sidecar") {
+		t.Fatalf("status %+v (listed %v)", st, listed)
+	}
+	// The app's own removal clears it; the next decision drops the entry.
+	if err := p.RemoveContainer(t.Context(), testPod("sb7"), testContainer("app")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("sidecar")); err != nil {
+		t.Fatal(err)
+	}
+	if st, listed := statusOf(p, "pod-uid"); listed {
+		t.Fatalf("status %+v still listed", st)
+	}
+	// A failure goes with the pod's last sandbox.
+	g.bind, g.bindErr = ExecBindResult{}, errors.New("capacity")
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RemovePodSandbox(t.Context(), testPod("sb7")); err != nil {
+		t.Fatal(err)
+	}
+	if st, listed := statusOf(p, "pod-uid"); listed {
+		t.Fatalf("status %+v after the pod's removal", st)
 	}
 }

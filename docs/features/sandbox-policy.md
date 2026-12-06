@@ -1673,6 +1673,22 @@ bind does not pay its BPF load (several seconds).
 | Strict | started | start refused (the container fails to start) |
 | Audit | started | started, reported; start-gate state `NotStartGated` with the reason (for example `ExecBindingCapacityExhausted`, owner OD-4(b), or an IG terminal refusal) |
 
+The bind is made for the classification the container was admitted on: the
+same policy configuration (a digest of each policy and class object's kind,
+namespace, name, UID, generation and spec, the cluster CIDRs and the
+configuration error; status writes and a refresh that relists an unchanged
+configuration do not change it), the same pod and namespace labels, and no
+Strict selection the classification did not count. If any of these moved,
+nothing is published and the container is admitted again on a fresh
+classification (for example, a pod that became Strict with exec rules is then
+refused without the active fence). If it moves again during the same start,
+one final classification decides, without a third bind: Strict or Unknown is
+refused; anything else is started without a start-time binding, recorded and
+reported like a failed Audit bind. A failed Audit exec bind is recorded
+for that container: the pod stays listed `NotStartGated`, naming it, until
+that container binds, is removed, or the pod goes away or becomes
+Unselected. Another container's start does not clear it.
+
 A Strict pod with exec rules is admitted only while the exec restart fence is
 active and adopted (owner OD-2(a)); otherwise every handler refuses it with
 "requires the exec restart fence". In this build the fence's per-pod census

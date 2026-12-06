@@ -53,6 +53,8 @@ type fakeGate struct {
 	bind        ExecBindResult
 	bindErr     error
 	bindDelay   time.Duration
+	// bindErrs, when set, answer BindExec's error in order (then bindErr).
+	bindErrs    []error
 	bindRuntime string
 }
 
@@ -228,6 +230,9 @@ func (g *fakeGate) BindExec(ctx context.Context, sb Sandbox, ctr *api.Container,
 	g.mu.Lock()
 	g.bindRuntime = runtime
 	res, err, delay := g.bind, g.bindErr, g.bindDelay
+	if len(g.bindErrs) > 0 {
+		err, g.bindErrs = g.bindErrs[0], g.bindErrs[1:]
+	}
 	g.mu.Unlock()
 	if delay > 0 {
 		select {

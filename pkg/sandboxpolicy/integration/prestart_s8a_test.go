@@ -33,6 +33,7 @@ type s8aStarter struct {
 	ticks   []string // startTicks answers in order; the last repeats
 	calls   int
 	bound   []sandboxpolicy.Binding
+	classes []sandboxpolicy.PodClassification
 	result  sandboxpolicy.StartingResult
 	bindErr error
 	delay   time.Duration
@@ -60,9 +61,10 @@ func (f *s8aStarter) starter() *execStarter {
 			return t, nil
 		},
 		mountNamespace: func(uint32) (uint64, error) { return s8aMountNS, nil },
-		bind: func(ctx context.Context, b sandboxpolicy.Binding, deadline time.Time) (sandboxpolicy.StartingResult, error) {
+		bind: func(ctx context.Context, b sandboxpolicy.Binding, class sandboxpolicy.PodClassification, deadline time.Time) (sandboxpolicy.StartingResult, error) {
 			f.mu.Lock()
 			f.bound = append(f.bound, b)
+			f.classes = append(f.classes, class)
 			res, err, delay := f.result, f.bindErr, f.delay
 			f.mu.Unlock()
 			if delay > 0 {
@@ -122,6 +124,28 @@ func TestS8aBindExecBuildsVerifiedBinding(t *testing.T) {
 	n.RemoveContainer(s8aContainer())
 	if s.prestart.len() != 0 {
 		t.Fatal("RemoveContainer kept the entry")
+	}
+}
+
+// TestS8aBindExecPassesClassification (rev-d LOW-2): the bind gets the
+// admission's classification unchanged, Strict or not: its ConfigDigest,
+// LabelsDigest and Strict decide whether the bind is stale.
+func TestS8aBindExecPassesClassification(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strict %t", strict), func(t *testing.T) {
+			s, n := s8aGate(t)
+			f := &s8aStarter{ticks: []string{"100"}, result: sandboxpolicy.StartingResult{Confirmed: true}}
+			s.execStart = f.starter()
+			class := sandboxpolicy.PodClassification{Class: sandboxpolicy.PodSelected, Exec: true, Strict: strict, ConfigDigest: [32]byte{1, 2, 3}, LabelsDigest: [32]byte{4, 5, 6}}
+			if res, err := n.BindExec(t.Context(), s8aSandbox(), s8aContainer(), "containerd", class, time.Now().Add(time.Second)); err != nil || !res.Confirmed {
+				t.Fatalf("BindExec = %+v, %v", res, err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.classes) != 1 || f.classes[0].ConfigDigest != class.ConfigDigest || f.classes[0].LabelsDigest != class.LabelsDigest || f.classes[0].Strict != class.Strict {
+				t.Fatalf("bind got classifications %+v, want %+v", f.classes, class)
+			}
+		})
 	}
 }
 
@@ -410,7 +434,7 @@ func TestS8aRefreshNeverWithdrawsPrestart(t *testing.T) {
 	if err := s.prestart.add(binding, "sb1"); err != nil {
 		t.Fatal(err)
 	}
-	res, err := s.Controller.BindStarting(t.Context(), binding, time.Now().Add(time.Second))
+	res, err := s.Controller.BindStarting(t.Context(), binding, startingClass(t, s.Controller, binding), time.Now().Add(time.Second))
 	if err != nil || !res.Confirmed || b.replaces != 1 {
 		t.Fatalf("BindStarting = %+v, %v (replaces %d)", res, err, b.replaces)
 	}
@@ -472,7 +496,7 @@ func TestS8aRefreshMismatchDoesNotStall(t *testing.T) {
 	if err := s.prestart.add(bad, "sb1"); err != nil {
 		t.Fatal(err)
 	}
-	if res, err := s.Controller.BindStarting(t.Context(), bad, time.Now().Add(time.Second)); err != nil || !res.Confirmed {
+	if res, err := s.Controller.BindStarting(t.Context(), bad, startingClass(t, s.Controller, bad), time.Now().Add(time.Second)); err != nil || !res.Confirmed {
 		t.Fatalf("BindStarting = %+v, %v", res, err)
 	}
 	app.Mntns++ // the collection now contradicts it
@@ -641,5 +665,37 @@ func TestS8aVerdictsResolveThroughRegistry(t *testing.T) {
 	}
 	if _, ok := s.resolveCgroup(b.CgroupID + 1000); ok {
 		t.Fatal("another cgroup resolved")
+	}
+}
+
+// startingClass is a Strict classification of b's pod made now: the
+// controller's configuration digest (its classification snapshot) and b's
+// labels (the test policy is enforce).
+func startingClass(t *testing.T, c *sandboxpolicy.Controller, b sandboxpolicy.Binding) sandboxpolicy.PodClassification {
+	t.Helper()
+	digest := c.ClassifyPod(t.Context(), sandboxpolicy.ClassifyRequest{}, sandboxpolicy.PodSource{Lookup: func(string, string) (sandboxpolicy.PodFacts, bool) { return sandboxpolicy.PodFacts{}, false }}).ConfigDigest
+	return sandboxpolicy.PodClassification{Class: sandboxpolicy.PodSelected, Strict: true, Exec: true, ConfigDigest: digest, LabelsDigest: sandboxpolicy.LabelsDigest(b.PodLabels, b.NamespaceLabels)}
+}
+
+// TestS8aRunningForAnotherPodKeepsRegistration (CodeRabbit #1236 4817100381,
+// 4817100389): when another pod reports a registered runtime ID Running,
+// selected or not, the registration is kept (Mismatched, unsettled) with its
+// own registered labels, never the other pod's.
+func TestS8aRunningForAnotherPodKeepsRegistration(t *testing.T) {
+	for _, otherSelected := range []bool{true, false} {
+		pod, namespace, b, c := s8aSnapshotFixture()
+		other := pod.DeepCopy()
+		other.Name, other.UID, other.Labels = "other", "other-uid", map[string]string{"app": "other"}
+		other.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "app", ContainerID: "containerd://" + b.ContainerID, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+		selector := func(x sandboxpolicy.Binding) bool { return x.PodName != "other" || otherSelected }
+		view := &prestartView{entries: map[string]sandboxpolicy.Binding{prestartKey(b): b}}
+		got, err := snapshotBindings(t.Context(), fake.NewSimpleClientset(pod, other, namespace), []*containercollection.Container{c}, "node", selector, nil, view)
+		var pending *sandboxpolicy.BindingPendingError
+		if !errors.As(err, &pending) || len(pending.Mismatched) != 1 || len(view.settled) != 0 {
+			t.Fatalf("other selected %v: %+v, %v, settled %v", otherSelected, got, err, view.settled)
+		}
+		if len(got) != 1 || !sameStartIdentity(got[0], b) || got[0].PodLabels["app"] != "bound" {
+			t.Fatalf("other selected %v: bindings %+v", otherSelected, got)
+		}
 	}
 }
