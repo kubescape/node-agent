@@ -56,7 +56,9 @@ type startGateReporter struct {
 	last startgate.ConnState
 	// labeled is the value this run set ("" until a patch succeeded).
 	labeled string
-	// failed is the value whose patch failed last, retried at retryAt.
+	// failed is the value whose patch failed last, retried at retryAt. It
+	// stays pending until a patch succeeds or another wanted value replaces
+	// it; Connecting (which wants no change) keeps retrying it.
 	failed  string
 	retryAt time.Time
 	// disconnects is the disconnect total already exported.
@@ -65,9 +67,11 @@ type startGateReporter struct {
 
 // tick reads the state once: it sets the state gauge, exports new
 // disconnects, logs a transition, and patches the label when the wanted
-// value (Connected: ready; Unavailable: unavailable; Connecting: none)
-// differs from the one this run set. A failed patch is reported, not fatal,
-// and retried after startGateLabelRetry.
+// value (Connected: ready; Unavailable: unavailable; Connecting: the pending
+// failed value, if any) differs from the one this run set. A failed patch is
+// reported, not fatal, and retried after startGateLabelRetry; it leaves the
+// label's value unknown (the write may have committed before the error), so
+// any later wanted value is patched again.
 func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
 	st := r.conn()
 	for _, state := range startgate.ConnStates {
@@ -87,12 +91,18 @@ func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
 		want = StartGateLabelReady
 	case startgate.ConnUnavailable:
 		want = StartGateLabelUnavailable
+	default:
+		// Connecting changes nothing, but a failed patch stays pending
+		// (CodeRabbit #1240 4819299171).
+		want = r.failed
 	}
 	if want == "" || want == r.labeled || (want == r.failed && now.Before(r.retryAt)) {
 		return
 	}
 	if err := r.patch(ctx, want); err != nil {
-		r.failed, r.retryAt = want, now.Add(startGateLabelRetry)
+		// The write may have committed despite the error: the label's value
+		// is unknown (CodeRabbit #1240 4819299177).
+		r.labeled, r.failed, r.retryAt = "", want, now.Add(startGateLabelRetry)
 		r.report(fmt.Errorf("start gate: node label %s=%s not set (retried in %v; Strict placement by this label sees its previous value): %w", StartGateNodeLabel, want, startGateLabelRetry, err))
 		return
 	}

@@ -509,3 +509,79 @@ func TestS7RRemoveLabelPatch(t *testing.T) {
 		t.Fatalf("patch %s", patch.GetPatch())
 	}
 }
+
+// CodeRabbit #1240 4819299171: a failed ready patch stays pending while the
+// gate is Connecting and is retried after startGateLabelRetry; a success, or
+// Unavailable replacing it, ends it.
+func TestS7RLabelPendingAcrossConnecting(t *testing.T) {
+	now := time.Unix(1000, 0)
+	h := newS7RReporter()
+	fail := true
+	h.patchFn = func(string) error {
+		if fail {
+			return errors.New("timeout")
+		}
+		return nil
+	}
+	h.at(t, now, startgate.ConnConnected, "ready")
+	h.at(t, now.Add(time.Second), startgate.ConnConnecting, "ready")
+	h.at(t, now.Add(startGateLabelRetry-time.Second), startgate.ConnConnecting, "ready")
+	fail = false
+	h.at(t, now.Add(startGateLabelRetry), startgate.ConnConnecting, "ready", "ready")
+	h.at(t, now.Add(3*startGateLabelRetry), startgate.ConnConnecting, "ready", "ready")
+
+	// Unavailable replaces the pending ready; Connecting then retries
+	// nothing.
+	h = newS7RReporter()
+	fail = true
+	h.at(t, now, startgate.ConnConnected, "ready")
+	fail = false
+	h.at(t, now.Add(time.Second), startgate.ConnUnavailable, "ready", "unavailable")
+	h.at(t, now.Add(3*startGateLabelRetry), startgate.ConnConnecting, "ready", "unavailable")
+}
+
+// CodeRabbit #1240 4819299177: a patch that commits but returns an error
+// leaves the label's value unknown, so when the state reverts inside the
+// retry window the previous value is patched again: the Node never keeps
+// unavailable while the gate is Connected (nor ready while Unavailable).
+func TestS7RLabelCommittedThenErrored(t *testing.T) {
+	now := time.Unix(1000, 0)
+	client := fake.NewClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}})
+	h := newS7RReporter()
+	var commitThenFail string
+	h.patchFn = func(v string) error {
+		if err := patchNodeLabel(t.Context(), client, "node", StartGateNodeLabel, &v); err != nil {
+			return err
+		}
+		if v == commitThenFail {
+			return errors.New("context deadline exceeded")
+		}
+		return nil
+	}
+	label := func() string {
+		n, err := client.CoreV1().Nodes().Get(t.Context(), "node", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n.Labels[StartGateNodeLabel]
+	}
+	h.at(t, now, startgate.ConnConnected, "ready")
+	commitThenFail = StartGateLabelUnavailable
+	h.at(t, now.Add(time.Second), startgate.ConnUnavailable, "ready", "unavailable")
+	if label() != StartGateLabelUnavailable {
+		t.Fatalf("label %q after the committed patch", label())
+	}
+	h.at(t, now.Add(2*time.Second), startgate.ConnConnected, "ready", "unavailable", "ready")
+	if label() != StartGateLabelReady {
+		t.Fatalf("label %q while Connected", label())
+	}
+	// The other direction: ready commits, then errors, then Unavailable.
+	commitThenFail = StartGateLabelReady
+	h.at(t, now.Add(3*time.Second), startgate.ConnUnavailable, "ready", "unavailable", "ready", "unavailable")
+	h.at(t, now.Add(4*time.Second), startgate.ConnConnected, "ready", "unavailable", "ready", "unavailable", "ready")
+	commitThenFail = ""
+	h.at(t, now.Add(5*time.Second), startgate.ConnUnavailable, "ready", "unavailable", "ready", "unavailable", "ready", "unavailable")
+	if label() != StartGateLabelUnavailable {
+		t.Fatalf("label %q while Unavailable", label())
+	}
+}
