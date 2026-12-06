@@ -47,7 +47,7 @@ func TestGVisorIntegrationVerifiesBeforeQueueAndExport(t *testing.T) {
 			fd := connectReceiver(t, cfg.SocketPath)
 			defer unix.Close(fd)
 			sendPacket(t, fd, []byte{8, 1})
-			if _, err := unix.Read(fd, make([]byte, 32)); err != nil {
+			if _, err := readRetry(fd, make([]byte, 32)); err != nil {
 				t.Fatal(err)
 			}
 			sendPacket(t, fd, startFrame("known", "known", "SECRET_ARG_AND_CWD"))
