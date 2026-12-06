@@ -218,7 +218,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 				parts = append(parts, fmt.Sprintf("%d live container(s) selected by policies on this node are not yet bound", n))
 			}
 			if m := len(pending.Mismatched); m > 0 {
-				parts = append(parts, fmt.Sprintf("%d container(s) bound before start contradict the runtime identity they were bound with (kept bound, unconfirmed)", m))
+				parts = append(parts, fmt.Sprintf("%d container(s) registered at start contradict the runtime identity they were registered with; not reported protected until they agree or are removed", m))
 			}
 			if pending.Kept > 0 {
 				parts = append(parts, fmt.Sprintf("%d live container(s) on this node claimed by no pod keep their existing binding (not newly bound)", pending.Kept))

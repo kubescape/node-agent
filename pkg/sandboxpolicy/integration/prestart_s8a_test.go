@@ -520,3 +520,126 @@ func TestS8aBindExecNotSelected(t *testing.T) {
 		t.Fatalf("BindExec = %+v, %v; registry %d", res, err, s.prestart.len())
 	}
 }
+
+// TestS8aRunningRegisteredIsolated (CodeRabbit #1236 4816844623): a
+// registered container the API reports Running is checked against its
+// registered identity before any check that would reject the whole
+// snapshot: another pod UID or no mount namespace in discovery keeps the
+// registered binding (unconfirmed, unsettled) while the healthy Running
+// sibling binds; not discovered yet, it stays bound and registered.
+func TestS8aRunningRegisteredIsolated(t *testing.T) {
+	mutations := map[string]func(*containercollection.Container){
+		"pod uid":         func(c *containercollection.Container) { c.K8s.PodUID = "other" },
+		"no mount ns":     func(c *containercollection.Container) { c.Mntns = 0 },
+		"container name":  func(c *containercollection.Container) { c.K8s.ContainerName = "other" },
+		"not discovered":  nil,
+		"agrees (settle)": func(*containercollection.Container) {},
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			pod, namespace, containers := bindingFixtures()
+			pod.Status.EphemeralContainerStatuses = nil
+			app, initC := containers[0], containers[1]
+			b := sandboxpolicy.Binding{Runtime: "containerd", ContainerID: app.Runtime.ContainerID, CgroupPath: app.CgroupV2, CgroupID: app.CgroupID, PID: app.Runtime.ContainerPID, MountNamespace: app.Mntns, PodUID: "pod-uid", Namespace: "ns", PodName: "pod", ContainerName: "app", Kind: "regular"}
+			listed := []*containercollection.Container{initC}
+			if mutate != nil {
+				mutate(app)
+				listed = append(listed, app)
+			}
+			view := &prestartView{entries: map[string]sandboxpolicy.Binding{prestartKey(b): b}}
+			got, err := snapshotBindings(t.Context(), fake.NewSimpleClientset(pod, namespace), listed, "node", selectAll, nil, view)
+			var pending *sandboxpolicy.BindingPendingError
+			switch name {
+			case "agrees (settle)":
+				if err != nil || len(view.settled) != 1 || len(got) != 2 {
+					t.Fatalf("%+v, %v, settled %v", got, err, view.settled)
+				}
+				return
+			case "not discovered":
+				if err != nil || len(view.settled) != 0 || len(got) != 2 {
+					t.Fatalf("%+v, %v, settled %v", got, err, view.settled)
+				}
+			default:
+				if !errors.As(err, &pending) || len(pending.Mismatched) != 1 || len(view.settled) != 0 || len(got) != 2 {
+					t.Fatalf("%+v, %v (%+v), settled %v", got, err, pending, view.settled)
+				}
+			}
+			for _, g := range got {
+				if g.ContainerName == "app" && !sameStartIdentity(g, b) {
+					t.Fatalf("app bound with %+v, want its registered identity", g)
+				}
+			}
+		})
+	}
+}
+
+// TestS8aExitedRegisteredSettlesOnlyItsOwn (CodeRabbit #1236 4816844626): an
+// exit settles a registered container only when the API reports it for that
+// pod and container and discovery does not contradict its identity; otherwise
+// the registered binding is kept (unconfirmed, unsettled).
+func TestS8aExitedRegisteredSettlesOnlyItsOwn(t *testing.T) {
+	cases := map[string]struct {
+		owner  string // container whose status reports the exit
+		mutate func(*containercollection.Container)
+		listed bool
+		settle bool
+	}{
+		"own exit, not discovered":    {owner: "app", settle: true},
+		"own exit, discovery agrees":  {owner: "app", listed: true, mutate: func(*containercollection.Container) {}, settle: true},
+		"own exit, discovery differs": {owner: "app", listed: true, mutate: func(c *containercollection.Container) { c.Mntns++ }},
+		"exit of another container":   {owner: "init"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			pod, namespace, b, c := s8aSnapshotFixture()
+			term := corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ContainerID: "containerd://" + b.ContainerID}}
+			if tc.owner == "app" {
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "app", State: term}}
+			} else {
+				pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "init", State: term}}
+			}
+			var listed []*containercollection.Container
+			if tc.listed {
+				tc.mutate(c)
+				listed = append(listed, c)
+			}
+			view := &prestartView{entries: map[string]sandboxpolicy.Binding{prestartKey(b): b}}
+			got, err := snapshotBindings(t.Context(), fake.NewSimpleClientset(pod, namespace), listed, "node", selectAll, nil, view)
+			if tc.settle {
+				if err != nil || len(view.settled) != 1 || len(got) != 0 {
+					t.Fatalf("%+v, %v, settled %v", got, err, view.settled)
+				}
+				return
+			}
+			var pending *sandboxpolicy.BindingPendingError
+			if !errors.As(err, &pending) || len(pending.Mismatched) != 1 || len(view.settled) != 0 || len(got) != 1 || !sameStartIdentity(got[0], b) {
+				t.Fatalf("%+v, %v, settled %v", got, err, view.settled)
+			}
+		})
+	}
+}
+
+// TestS8aVerdictsResolveThroughRegistry (CodeRabbit #1236 4816844629): before
+// a refresh indexes a container bound at start, its verdicts resolve through
+// the registry, with the identity check.
+func TestS8aVerdictsResolveThroughRegistry(t *testing.T) {
+	s, _ := testService(t)
+	_, _, b, _ := s8aSnapshotFixture()
+	if err := s.prestart.add(b, "sb1"); err != nil {
+		t.Fatal(err)
+	}
+	v := sandboxpolicy.Verdict{ContainerID: b.ContainerID, CgroupID: b.CgroupID, PodUID: b.PodUID, BindingPID: b.PID, MountNamespace: b.MountNamespace}
+	if got, ok := s.resolveBinding(v); !ok || !sameStartIdentity(got, b) {
+		t.Fatalf("resolveBinding = %+v, %v", got, ok)
+	}
+	v.BindingPID++
+	if _, ok := s.resolveBinding(v); ok {
+		t.Fatal("another PID resolved")
+	}
+	if got, ok := s.resolveCgroup(b.CgroupID); !ok || got.ContainerName != "app" {
+		t.Fatalf("resolveCgroup = %+v, %v", got, ok)
+	}
+	if _, ok := s.resolveCgroup(b.CgroupID + 1000); ok {
+		t.Fatal("another cgroup resolved")
+	}
+}

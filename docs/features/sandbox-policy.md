@@ -1628,12 +1628,19 @@ state.
 
 **The prestart registry.** Until the API reports the container Running, the
 refresh's snapshot takes the binding from the registry and treats it as
-correlated, so a reconcile never withdraws it as pending. Any difference
-between the registry's identity and the container collection's rejects the
-snapshot (the last good bindings are kept). An entry leaves the registry when
-the API reports its container Running or exited, on NRI `RemoveContainer` or
+correlated, so a reconcile never withdraws it as pending. If the container
+collection or the API contradicts the identity it was registered with (another
+PID, cgroup, mount namespace, pod or container, or an exit reported for
+another pod or container), only that container is affected: it stays in the
+snapshot at its registered identity and in the registry, it is never withdrawn
+and never reported protected, and no policy reports Ready while it lasts (the
+status names it). Every other binding of the snapshot is reconciled as usual.
+An entry leaves the registry when the API reports its container Running (and
+discovery agrees with its identity) or exited (by its own pod and container,
+and no discovery record contradicts it), on NRI `RemoveContainer` or
 `RemovePodSandbox`, or when its cgroup is gone (the path is missing or names
-another cgroup).
+another cgroup). Until a refresh indexes the container, its exec and section
+verdicts are attributed through the registry, with the same identity check.
 
 **Rollout facts.**
 

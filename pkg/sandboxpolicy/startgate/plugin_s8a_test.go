@@ -215,3 +215,28 @@ func TestS8aNotSelectedAdmits(t *testing.T) {
 		t.Fatal("an ambiguous selection admitted a Strict container")
 	}
 }
+
+// TestS8aAuditExecFailureIsNotStartGated (CodeRabbit #1236 4816844634): a
+// failed Audit exec bind is NotStartGated even when a section is pending;
+// the section's state stays in the reason.
+func TestS8aAuditExecFailureIsNotStartGated(t *testing.T) {
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{withExec(sel(false))}, confs: conf(sandboxpolicy.PodSectionPending, false), bindErr: errors.New("capacity")}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")); err != nil {
+		t.Fatal(err)
+	}
+	st, listed := statusOf(p, "pod-uid")
+	if !listed || st.State != StateNotStartGated || !strings.Contains(st.Reason, "sections: "+string(StateAuditDegraded)) {
+		t.Fatalf("status %+v", st)
+	}
+	// A confirmed bind keeps the sections' state.
+	g = &fakeGate{classes: []sandboxpolicy.PodClassification{withExec(sel(false))}, confs: conf(sandboxpolicy.PodSectionPending, false), bind: ExecBindResult{Confirmed: true}}
+	p = configured(t, g, &alerts)
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")); err != nil {
+		t.Fatal(err)
+	}
+	if st, listed := statusOf(p, "pod-uid"); !listed || st.State != StateAuditDegraded {
+		t.Fatalf("status %+v", st)
+	}
+}
