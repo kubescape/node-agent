@@ -384,7 +384,7 @@ func (b *nodeOwner[C]) restoredStartFailed(err error) {
 		return
 	}
 	var full *enforcement.AttachCapacityError
-	if errors.As(err, &full) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.As(err, &full) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrPinningStopped) {
 		return
 	}
 	b.pins.startFailures++
@@ -1419,15 +1419,19 @@ func (b *nodeOwner[C]) unpin(instance NodeInstance) error {
 }
 
 // ErrPinningStopped: StopPinning ran (the start gate's authorized section
-// lift): this section pins nothing any more, so its enforcement does not
-// survive the next restart.
-var ErrPinningStopped = errors.New("restart pinning stopped: the pinned sets were lifted by an authorized fence retirement")
+// lift has begun): this section pins nothing any more and starts no new
+// instance, so its enforcement does not survive the next restart. It says
+// nothing about whether the lift removed the pinned sets.
+var ErrPinningStopped = errors.New("restart pinning stopped for a section lift")
 
 // StopPinning sets the stop-pinning latch under the owner's lock: once it
 // returns, no pin site (RestartSurvival, the pin of a started instance, the
-// manifest rewrite) creates or rewrites a pinned set or state map, so a
-// removal after it is final. It never clears. The caller must hold no other
-// lock (it waits for mu).
+// manifest rewrite) creates or rewrites a pinned set or state map, and no
+// new instance starts (startSection: the loader would pin the section's
+// state maps by name again), so a removal after it is final. The running
+// instance keeps enforcing. Pod marks are refused (MarkPod: they would not
+// outlive node-agent). It never clears. The caller must hold no other lock
+// (it waits for mu).
 func (b *nodeOwner[C]) StopPinning() {
 	b.mu.Lock()
 	defer b.mu.Unlock()

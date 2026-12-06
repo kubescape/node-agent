@@ -33,23 +33,24 @@ func TestS6StopPinningRefusesEnable(t *testing.T) {
 	}
 }
 
-// S6: after StopPinning, a started instance is not pinned (pinStarted, pin)
-// and the status never claims survival.
-func TestS6StopPinningBlocksInstancePin(t *testing.T) {
+// S6: after StopPinning, no instance starts (the loader would pin the
+// section's state maps by name again: CodeRabbit #1234 4816485336), nothing
+// is pinned (pin), and the status never claims survival.
+func TestS6StopPinningBlocksInstanceStartAndPin(t *testing.T) {
 	b, e, pins, _ := newPinned(t, nil, nil, nil)
 	b.StopPinning()
 	ctx := context.Background()
-	if _, err := b.Replace(ctx, privBinding(1), privPlan("r1", privPolicy("p1", api.ActionDeny, denyMount))); err != nil {
-		t.Fatal(err)
+	if _, err := b.Replace(ctx, privBinding(1), privPlan("r1", privPolicy("p1", api.ActionDeny, denyMount))); !errors.Is(err, ErrPinningStopped) {
+		t.Fatalf("Replace after the latch = %v", err)
 	}
-	if len(e.instances) != 1 || e.instances[0].dir != "" || len(pins.dirs) != 0 {
-		t.Fatalf("pinned after the latch: %v", pins.dirs)
+	if len(e.instances) != 0 || len(pins.dirs) != 0 {
+		t.Fatalf("started %d instances, pinned %v after the latch", len(e.instances), pins.dirs)
 	}
-	if err := b.pin(ctx, b.instance); !errors.Is(err, ErrPinningStopped) {
+	if err := b.pin(ctx, nil); !errors.Is(err, ErrPinningStopped) {
 		t.Fatalf("pin = %v", err)
 	}
-	if len(pins.dirs) != 0 {
-		t.Fatalf("pin wrote %v", pins.dirs)
+	if b.pins.startFailures != 0 {
+		t.Fatalf("a refused start counts as a restored-state failure: %d", b.pins.startFailures)
 	}
 	st, ok := b.RestartStatus()
 	if !ok || st.Pinned || !errors.Is(st.Err, ErrPinningStopped) {
@@ -57,9 +58,10 @@ func TestS6StopPinningBlocksInstancePin(t *testing.T) {
 	}
 }
 
-// S6: after StopPinning, a publication no longer rewrites the manifest of
-// the pinned set, and a replacement instance is not pinned.
-func TestS6StopPinningBlocksManifestAndRepin(t *testing.T) {
+// S6: after StopPinning, a publication in the running instance still
+// applies but no longer rewrites the manifest, and a recovery starts no new
+// instance (the running one keeps enforcing).
+func TestS6StopPinningBlocksManifestAndRecoveryStart(t *testing.T) {
 	b, e, pins, _ := newPinned(t, nil, nil, nil)
 	ctx := context.Background()
 	if _, err := b.Replace(ctx, privBinding(1), privPlan("r1", privPolicy("p1", api.ActionDeny, denyMount))); err != nil {
@@ -71,8 +73,12 @@ func TestS6StopPinningBlocksManifestAndRepin(t *testing.T) {
 		t.Fatalf("not pinned before the latch: %+v", before)
 	}
 	b.StopPinning()
+	started := len(e.instances)
 	if _, err := b.Replace(ctx, privBinding(2), privPlan("r2", privPolicy("p2", api.ActionDeny, denyMount))); err != nil {
 		t.Fatal(err)
+	}
+	if len(e.instances) != started {
+		t.Fatal("the publication started an instance")
 	}
 	if !reflect.DeepEqual(pins.manifest, before) {
 		t.Fatalf("manifest rewritten after the latch: %+v", pins.manifest)
@@ -80,24 +86,29 @@ func TestS6StopPinningBlocksManifestAndRepin(t *testing.T) {
 	if err := b.writeManifest(); err != nil || !reflect.DeepEqual(pins.manifest, before) {
 		t.Fatalf("writeManifest = %v, manifest %+v", err, pins.manifest)
 	}
-	// A recovery starts a new instance: it is not pinned.
-	started := len(e.instances)
+	// A recovery would start a new instance: refused.
 	e.instances[started-1].readyErr = errors.New("not ready")
-	if _, err := b.Withdraw(ctx, privBinding(1)); err != nil {
-		t.Fatal(err)
+	if _, err := b.Withdraw(ctx, privBinding(1)); !errors.Is(err, ErrPinningStopped) {
+		t.Fatalf("recovery after the latch: %v", err)
 	}
-	if len(e.instances) <= started {
-		t.Fatalf("no recovery instance started (%d)", len(e.instances))
-	}
-	for _, i := range e.instances {
-		if i.dir != "" && i.dir != first {
-			t.Fatalf("instance pinned after the latch at %s", i.dir)
-		}
+	if len(e.instances) != started {
+		t.Fatalf("a recovery instance started after the latch (%d)", len(e.instances))
 	}
 	for dir := range pins.dirs {
 		if dir != first {
 			t.Fatalf("new pin %s after the latch", dir)
 		}
+	}
+}
+
+// S6 (CodeRabbit #1234 4816485353): after StopPinning, MarkPod refuses: the
+// pinned sets go, so a pending mark would not outlive node-agent.
+func TestS6StopPinningRefusesMarkPod(t *testing.T) {
+	b, _ := newGate(t)
+	mustMark(t, b, strictPlan, seq(5, 5)) // the fixture marks before the latch
+	b.StopPinning()
+	if err := b.MarkPod(context.Background(), gatePod(strictPlan), seq(6, 6)); !errors.Is(err, ErrPinningStopped) {
+		t.Fatalf("MarkPod after the latch = %v", err)
 	}
 }
 

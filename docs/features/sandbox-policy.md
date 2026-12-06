@@ -1564,8 +1564,14 @@ only over-enforces; fix the policy to let them go.
     consumer lifts the sections after it retires the fence (or finds no
     graph), before it writes this node's `Retired` or `NoGraph` entry:
     1. It sets each section's stop-pinning latch, so no set or manifest is
-       pinned or rewritten after it. `RestartSurvival` then reports the
-       section not pinned.
+       pinned or rewritten after it. No new section instance starts either
+       (its loader would pin the state maps again): the running instance
+       keeps enforcing, and a policy change or a recovery that needs a new
+       instance fails with `ErrPinningStopped` and is reported as failed,
+       never as applied. Start-gate pod marks are
+       refused (they would not outlive node-agent), so the gate refuses the
+       pods that need one. `RestartSurvival` reports the section not
+       pinned.
     2. It removes the sets under `/sys/fs/bpf/kubescape-sandbox/<section>/`
        and the sections' state map pins.
     3. It checks that none of them is left. The gateway redirect's pins go

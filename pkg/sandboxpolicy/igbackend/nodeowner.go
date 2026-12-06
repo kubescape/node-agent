@@ -2045,6 +2045,11 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 	if err := b.readyInstance(); err != nil {
 		return err
 	}
+	if b.pinStopped {
+		// The section lift began: the pinned sets go, so a mark would not
+		// outlive node-agent (CodeRabbit #1234 4816485353).
+		return fmt.Errorf("%s: a pod mark would not outlive node-agent: %w", b.section.name, ErrPinningStopped)
+	}
 	if b.pins == nil {
 		return errors.Join(fmt.Errorf("%s: restart survival is off, a pod mark would not outlive node-agent", b.section.name), b.survivalOff)
 	}
@@ -2990,6 +2995,12 @@ const (
 // ends, and the running instance (last-good, or an adopted state) is kept.
 // Runs under mu.
 func (b *nodeOwner[C]) startSection(ctx context.Context, id string, compiled C, initial []enforcement.Binding) (NodeInstance, error) {
+	if b.pinStopped {
+		// The loader pins the section's state maps by name: a start after
+		// the lift's latch would pin them again (CodeRabbit #1234
+		// 4816485336). The running instance keeps enforcing.
+		return nil, fmt.Errorf("%s: no new instance: %w", b.section.name, ErrPinningStopped)
+	}
 	now := time.Now()
 	if b.capacity != nil && now.Before(b.capacityUntil) {
 		return nil, b.capacity
