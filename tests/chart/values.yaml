@@ -94,6 +94,7 @@ nodeAgent:
     # them while such agents may run. Example:
     #   sandboxPolicy:
     #     enabled: true
+    #     startGateEnabled: false           # the NRI start gate (opt-in; needs enabled)
     #     containerdSocket: /run/containerd/containerd.sock
     #     image: REPLACE_ME                 # required by agents below the legacy-key floor
     #     controlRoot: /var/run/node-agent-sandbox  # required by agents below the legacy-key floor

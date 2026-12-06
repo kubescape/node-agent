@@ -20,8 +20,8 @@ import (
 )
 
 // Buildable reports whether this build may run the NRI start gate
-// (startGateBuildable). A release build before S9 must report false
-// (scripts/check-startgate-release.sh).
+// (startGateBuildable). It is true in every build since S9; node-agent runs
+// the gate only when sandboxPolicyStartGateEnabled is also set.
 func Buildable() bool { return startGateBuildable }
 
 // buildMarker is the binary-level record of the enablement constant, for
@@ -41,7 +41,7 @@ var buildMarkerSink atomic.Pointer[string]
 func init() { buildMarkerSink.Store(&buildMarker) }
 
 // ErrNotBuildable: the build constant is false; the plugin does not exist in
-// this build and nothing dials NRI.
+// this build and nothing dials NRI. Unreachable while the constant is true.
 var ErrNotBuildable = errors.New("start gate: not buildable in this build (the enablement constant is false)")
 
 // ErrSandboxRemoved: the gate already tombstoned the sandbox (its

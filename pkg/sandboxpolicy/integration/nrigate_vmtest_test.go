@@ -1,5 +1,3 @@
-//go:build startgate_vmtest
-
 package integration
 
 import (
@@ -11,7 +9,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
 )
 
-// TestS5EnableNRIStartGateWiring (startgate_vmtest build): the wiring
+// TestS5EnableNRIStartGateWiring: the wiring
 // enables the pod gate and creates the plugin once; it refuses a procfs of
 // another PID namespace before it changes anything, and a second call.
 // Nothing dials: Start is not called.
@@ -32,7 +30,7 @@ func TestS5EnableNRIStartGateWiring(t *testing.T) {
 	}
 }
 
-// TestS5ReviewF1SynchronizeThroughNRIGate (startgate_vmtest; S5 review v1
+// TestS5ReviewF1SynchronizeThroughNRIGate (S5 review v1
 // F1, owner ruling batch 6): the plugin over the real nriGate and podGate.
 // A dead Selected sandbox (no live pause process, no container), Strict and
 // Audit, joins as Unselected and Synchronize completes with it unproven; a

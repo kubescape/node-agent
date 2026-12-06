@@ -1,5 +1,3 @@
-//go:build startgate_vmtest
-
 package integration
 
 import (

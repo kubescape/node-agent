@@ -15,8 +15,12 @@ Disabled by default:
 
 ```json
 {"sandboxPolicyEnabled": false,
- "sandboxPolicyContainerdSocket": ""}
+ "sandboxPolicyContainerdSocket": "",
+ "sandboxPolicyStartGateEnabled": false}
 ```
+
+`sandboxPolicyStartGateEnabled` turns on the NRI start gate and needs
+`sandboxPolicyEnabled`; see [Enabling the start gate](#enabling-the-start-gate).
 
 The exec engine runs the product image compiled into the agent (in
 `tracers.tar`, built from the pinned IG revision); configuration never selects
@@ -1541,16 +1545,28 @@ only over-enforces; fix the policy to let them go.
   read checks the set directories again). A rolling update, an eviction
   or a crash keeps the DaemonSet, so the pins stay. When neither the read nor
   the watch knows, the pins stay (fail closed).
-- **Cleanup with the NRI start gate built.** The rules above are those of
-  every release build. In a build with the start gate (the build constant
-  `startgate.Buildable`; today only the test-only `startgate_vmtest` tag, and
-  release builds from S9 on), the privilege, network and file sections'
-  pinned sets may hold a Strict pending mark, so only an authorized
-  uninstall removes them. The HTTP gateway redirect's pins are not a section
+- **Cleanup with the NRI start gate enabled.** The rules above apply on a
+  node that has not run the start gate since it booted (the default). They
+  change while `sandboxPolicyStartGateEnabled` is set (see
+  [Enabling the start gate](#enabling-the-start-gate)), and also while the
+  node holds the **start gate record**: the directory
+  `/sys/fs/bpf/kubescape-sandbox/start-gate-ran` on the host's bpffs.
+  node-agent writes it before it enables the gate, so it is there whenever a
+  Strict pending mark may have been pinned. Like the pinned sets, it outlives
+  node-agent's restarts, crashes and uninstalls, and it goes on a reboot.
+  Only the authorized lift below removes it, after it verified that no
+  section set is left. So turning the key, or the whole feature, off after
+  the gate ran keeps the rules below until that lift or a reboot. A record
+  that cannot be read (any error other than "does not exist") counts as
+  present. Without a host bpffs nothing is pinned, and the rules above
+  apply. While the rules below apply, the privilege, network and file
+  sections' pinned sets may hold a Strict pending mark, so only an
+  authorized uninstall removes them. The HTTP gateway redirect's pins are not a section
   (the start gate never covers HTTP): they are removed as before, on the
   feature off and on every uninstall.
-  - With the feature off, node-agent keeps the section sets at start and
-    logs "restart pins kept".
+  - With the feature off (the key is then off too, so only the record
+    applies), node-agent keeps the section sets at start and logs "restart
+    pins kept".
   - A section whose image is unset keeps them too. Its status is still
     `<Section>NotConfigured`, and the start gate treats the section like an
     unavailable one whose sets were kept: it cannot clear a previous run's
@@ -1635,10 +1651,42 @@ Not covered:
 
 ## NRI start gate: exec bound before the container starts
 
-The NRI start gate is not in release builds (`startgate.Buildable()` is false);
-everything below applies only to builds where it is. A default build is
+The NRI start gate is in release builds and is off by default;
+everything below applies only when it is enabled. With it off, node-agent is
 unchanged: no plugin, no exec bind at start, no prestart registry, and the
 exec lease source refuses a task that is not Running, as before.
+
+### Enabling the start gate
+
+Set `sandboxPolicyStartGateEnabled: true` (default `false`). It requires
+`sandboxPolicyEnabled`: the configuration is refused at start without it.
+With the key unset, node-agent never creates the plugin or dials NRI, the
+status lists no start-gate state, and the sections' pinned sets follow the
+cleanup rules of a node without the gate. With the key set, node-agent
+enables the gate once, before the sandbox service starts. If that fails (for
+example, `/host/proc` is not a procfs of node-agent's PID namespace),
+node-agent logs "enabling the sandbox start gate" at Error level and runs
+without the gate: it never registers with NRI, and the status claims no
+start-gate protection. Before anything else, node-agent writes the node's
+start gate record; if it cannot (no host bpffs, or the write fails), it does
+not enable the gate. The key, and then the record, turn on the cleanup rules of
+"Cleanup with the NRI start gate enabled" in
+[Node-agent restart](#node-agent-restart-privilege-network-and-file-sections), from the
+start, whether or not the gate then starts. Turning the key off later does
+not turn those rules off: the record keeps them until an authorized fence
+retirement lifts the sections, or the node reboots.
+
+**Rollout note: running Strict pods.** When the gate is enabled, its first
+NRI `Synchronize` marks the pods already running on the node that a Strict
+policy selects. A container of such a pod without an exact binding (one the
+controller has not bound to its own entry) was unjudged before: its execs
+and the sections' checks ran without a Strict verdict. With the gate, the
+pod's Strict pending mark covers it, and what Strict denies fails with
+`EPERM`, until an entry of equal or stricter class is committed for it.
+Before enabling the gate on a node, check that its Strict policies bind
+every container they select, or move those policies to Audit first.
+
+### The exec bind at StartContainer
 
 containerd creates a container's task, calls the NRI `StartContainer` hook
 with the init's host PID, and only then starts the task. At `StartContainer`

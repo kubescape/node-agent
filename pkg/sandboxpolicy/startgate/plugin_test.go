@@ -623,7 +623,7 @@ func TestS5StaleRetryOnce(t *testing.T) {
 // (reply, defence in depth), and every path still refuses. This is not the
 // fatal-path proof: over the wire ttrpc sends any reply error as a status
 // that containerd never takes as fatal. The fatal path is an overrun
-// (TestS5WireRegistrationRefusalOverrunReconnect, startgate_vmtest).
+// (TestS5WireRegistrationRefusalOverrunReconnect).
 func TestS5NoContextErrorIsWrapped(t *testing.T) {
 	for _, cause := range []error{
 		context.DeadlineExceeded, context.Canceled, errTransportClosed,

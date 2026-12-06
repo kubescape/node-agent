@@ -1,5 +1,3 @@
-//go:build !startgate_vmtest
-
 package integration
 
 import (
@@ -14,22 +12,23 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
-// TestS8aGateOffGolden: in the default build nothing of S8a is wired:
+// TestS8aGateOffGolden: with sandboxPolicyStartGateEnabled unset (the
+// default) nothing of S8a is wired:
 // enabling the start gate leaves no exec starter, no prestart predicate on
 // the exec source and an empty registry, and the refresh's snapshot
 // functions (with no registry view) return exactly what main's public ones
 // return, for a complete and for a pending snapshot.
 func TestS8aGateOffGolden(t *testing.T) {
-	if startgate.Buildable() {
-		t.Fatal("default build reports the start gate buildable")
-	}
 	s, _ := nriTestService(t)
+	if !startgate.Buildable() || s.options.StartGate {
+		t.Fatalf("buildable %v, key %v: want the gate built and the key unset", startgate.Buildable(), s.options.StartGate)
+	}
 	s.fullSource = &igbackend.ContainerdFullSource{}
-	if err := s.EnableNRIStartGate(t.Context()); !errors.Is(err, startgate.ErrNotBuildable) {
+	if err := s.EnableNRIStartGate(t.Context()); !errors.Is(err, ErrStartGateNotEnabled) {
 		t.Fatalf("EnableNRIStartGate = %v", err)
 	}
 	if s.execStart != nil || s.prestart.len() != 0 || s.prestart.view(nil) != nil {
-		t.Fatal("the default build wired the exec bind before start")
+		t.Fatal("the key-off service wired the exec bind before start")
 	}
 	pod, namespace, containers := bindingFixtures()
 	collection := &containercollection.ContainerCollection{}

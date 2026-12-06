@@ -25,8 +25,8 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 )
 
-// liftGate sets sectionLiftGated for the test (the build constant decides
-// it in production).
+// liftGate sets sectionLiftGated for the test (the build constant and
+// sandboxPolicyStartGateEnabled decide it in production).
 func liftGate(t *testing.T, on bool) {
 	t.Helper()
 	saved := sectionLiftGated

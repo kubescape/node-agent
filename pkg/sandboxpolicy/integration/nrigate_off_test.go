@@ -1,5 +1,3 @@
-//go:build !startgate_vmtest
-
 package integration
 
 import (
@@ -30,20 +28,24 @@ func sockets(t *testing.T) int {
 	return n
 }
 
-// TestS5GateOffEnableChangesNothing: with the build constant false,
-// EnableNRIStartGate returns ErrNotBuildable and changes nothing: no pod
-// gate, no plugin, the gate not marked enabling (enableStartGate never ran),
-// no new goroutine and no new socket. cmd/main.go does not even call it
-// (startgate.Buildable() is false), and Start finds no plugin to run.
+// TestS5GateOffEnableChangesNothing: with sandboxPolicyStartGateEnabled
+// unset (ServiceOptions.StartGate false, the default), EnableNRIStartGate
+// returns ErrStartGateNotEnabled and changes nothing: no pod gate, no
+// plugin, the gate not marked enabling (enableStartGate never ran), no new
+// goroutine and no new socket. cmd/main.go does not even call it (the key is
+// false), and Start finds no plugin to run.
 func TestS5GateOffEnableChangesNothing(t *testing.T) {
 	s, backend := nriTestService(t)
 	runtime.GC()
 	goroutines, socks := runtime.NumGoroutine(), sockets(t)
-	if err := s.EnableNRIStartGate(t.Context()); !errors.Is(err, startgate.ErrNotBuildable) {
-		t.Fatalf("EnableNRIStartGate = %v, want ErrNotBuildable", err)
+	if !startgate.Buildable() || s.options.StartGate {
+		t.Fatalf("buildable %v, key %v: want the gate built and the key unset", startgate.Buildable(), s.options.StartGate)
+	}
+	if err := s.EnableNRIStartGate(t.Context()); !errors.Is(err, ErrStartGateNotEnabled) {
+		t.Fatalf("EnableNRIStartGate = %v, want ErrStartGateNotEnabled", err)
 	}
 	if s.gate.Load() != nil || s.nriPlugin.Load() != nil || s.nriGate != nil || s.gateEnabling.Load() {
-		t.Fatal("the gate-off build enabled something")
+		t.Fatal("the key-off service enabled something")
 	}
 	if backend.gate != nil || len(backend.calls) != 0 {
 		t.Fatalf("the backend was touched: start gate %v, calls %v", backend.gate, backend.calls)
@@ -53,6 +55,6 @@ func TestS5GateOffEnableChangesNothing(t *testing.T) {
 		t.Fatalf("goroutines %d -> %d, sockets %d -> %d", goroutines, g, socks, k)
 	}
 	if s.startGateStatus() != nil {
-		t.Fatal("the gate-off status lists pods")
+		t.Fatal("the key-off status lists pods")
 	}
 }

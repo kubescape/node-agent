@@ -374,9 +374,16 @@ func (n *nriGate) backingOff(uid types.UID, key string) bool {
 
 var _ startgate.Gate = (*nriGate)(nil)
 
+// ErrStartGateNotEnabled: sandboxPolicyStartGateEnabled is not set.
+var ErrStartGateNotEnabled = errors.New("start gate: not enabled (sandboxPolicyStartGateEnabled is false)")
+
 // EnableNRIStartGate turns the NRI start gate on. While the build constant
-// is false (startgate.Buildable), it returns startgate.ErrNotBuildable and
-// changes nothing: no gate, no goroutine, no socket. Otherwise it checks
+// is false (startgate.Buildable), it returns startgate.ErrNotBuildable, and
+// without ServiceOptions.StartGate (sandboxPolicyStartGateEnabled unset, the
+// default) ErrStartGateNotEnabled; either changes nothing: no gate, no
+// goroutine, no socket. Otherwise it first writes the node's start gate
+// record (writeStartGateRecord; on a failure it returns errStartGateRecord
+// and enables nothing), then checks
 // that host.HostRoot/proc (a hostPath mount of the node's /proc) is a procfs
 // of node-agent's own PID namespace (HostPIDNamespace: statfs, then NSpid),
 // enables the pod gate (enableStartGate, which refuses once Start ran) and
@@ -385,6 +392,14 @@ var _ startgate.Gate = (*nriGate)(nil)
 func (s *Service) EnableNRIStartGate(ctx context.Context) error {
 	if !startgate.Buildable() {
 		return startgate.ErrNotBuildable
+	}
+	if !s.options.StartGate {
+		return ErrStartGateNotEnabled
+	}
+	// The record first: from here on a Strict mark may be pinned, and a
+	// later run (the key or the feature off) must keep the sets.
+	if err := writeStartGateRecord(); err != nil {
+		return err
 	}
 	return s.enableNRIStartGate(ctx, linuxHandleSyscalls, filepath.Join(host.HostRoot, "proc"), filepath.Join(host.HostRoot, "var/run/nri/nri.sock"))
 }
@@ -968,7 +983,6 @@ func (n *nriGate) ClassificationSeq(ctx context.Context) sandboxpolicy.Seq {
 // lock (L2, taken here on the first attempt that can), and no authorized
 // fence retirement lifted the sections' pinned sets (sectionsLifted: the
 // release is being uninstalled, and a mark would not outlive node-agent).
-// The build constant keeps the gate off until S9.
 func (n *nriGate) Registration() error {
 	if n.gate == nil || n.s.gate.Load() != n.gate {
 		return errors.New("the pod gate is not enabled")

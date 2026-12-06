@@ -39,6 +39,9 @@ data:
         },
         {{- with .Values.nodeAgent.config.sandboxPolicy }}
         "sandboxPolicyEnabled": {{ .enabled | default false | toJson }},
+        {{- /* sandboxPolicyStartGateEnabled: the NRI start gate, opt-in; needs
+               enabled. Agents before S9 ignore it. */}}
+        "sandboxPolicyStartGateEnabled": {{ .startGateEnabled | default false | toJson }},
         {{- /* sandboxPolicyImage: the qualification build's candidate image; ignored by
                current default builds. sandboxPolicyControlRoot and
                sandboxPolicyMaxOwners: legacy keys current agents ignore (warning

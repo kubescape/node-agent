@@ -1,5 +1,3 @@
-//go:build startgate_vmtest
-
 package startgate
 
 // Wire tests (S5 review v1 F3): the plugin against containerd/nri's own

@@ -1,5 +1,3 @@
-//go:build startgate_vmtest
-
 package startgate
 
 import (
@@ -12,17 +10,17 @@ import (
 	"time"
 )
 
-// TestS5VMTestBuildRegistrationGate: under startgate_vmtest the plugin is
-// buildable. Run dials only while the registration gate holds; each
+// TestS5VMTestBuildRegistrationGate: the plugin is buildable in every
+// build since S9. Run dials only while the registration gate holds; each
 // connection attempt is a new epoch, and its end is recorded
 // (SetNRIDisconnected) whether or not the stub saw it close. The dialer is a
 // fake: no socket is opened.
 func TestS5VMTestBuildRegistrationGate(t *testing.T) {
 	if !Buildable() {
-		t.Fatal("the startgate_vmtest build reports the start gate not buildable")
+		t.Fatal("the build reports the start gate not buildable")
 	}
-	if buildMarker != "kubescape-startgate-buildable=true" {
-		t.Fatalf("marker %q in the startgate_vmtest build", buildMarker)
+	if buildMarker != "kubescape-startgate-buildable=true" || buildMarkerSink.Load() == nil || *buildMarkerSink.Load() != buildMarker {
+		t.Fatalf("marker %q", buildMarker)
 	}
 	g := &fakeGate{registerErr: errors.New("informers not synced")}
 	var dials atomic.Int32

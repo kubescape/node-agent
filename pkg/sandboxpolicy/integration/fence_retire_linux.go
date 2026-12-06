@@ -67,7 +67,7 @@ var newFenceRetirementConsumer = func(s *Service, name, release string) (*retire
 	})
 }
 
-// fenceAfterRetire is the consumer's AfterRetire: with the start gate built,
+// fenceAfterRetire is the consumer's AfterRetire: with the start gate enabled,
 // the retirement also lifts the sections' pinned sets, verified, before this
 // node's Retired or NoGraph entry (owner OD-1(a)); without it, nil (nothing
 // changes).

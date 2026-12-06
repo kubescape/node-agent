@@ -90,6 +90,10 @@ type ServiceOptions struct {
 	// FileWriteActivity bounds the file-write activity counts (zero: the
 	// defaults). A policy annotation switches counting on per workload.
 	FileWriteActivity sandboxpolicy.FileWriteActivityLimits
+	// StartGate is sandboxPolicyStartGateEnabled (default off): the NRI
+	// start gate may be enabled (EnableNRIStartGate), and its lift rules
+	// apply to the sections' pinned sets (sectionLiftGated).
+	StartGate bool
 }
 
 // slotSections reports whether a section with node-wide slots is enabled.
@@ -170,7 +174,8 @@ type Service struct {
 	// gateEnabling: enableStartGate ran (or runs) and did not fail.
 	gateEnabling atomic.Bool
 	// nriPlugin and nriGate are the NRI start gate (EnableNRIStartGate; nil
-	// while the build constant is false). Start runs the plugin.
+	// with the gate off: the build constant false, or
+	// sandboxPolicyStartGateEnabled unset). Start runs the plugin.
 	nriPlugin atomic.Pointer[startgate.Plugin]
 	nriGate   *nriGate
 	// podCgroupID returns the cgroup ID of a pod cgroup path (replaced in tests).
@@ -227,7 +232,7 @@ type Service struct {
 	uninstallDecided, uninstall, pinsRemoved bool
 	// sectionsLifted: an authorized fence retirement lifted the sections'
 	// pinned sets (liftSections verified none is left). Sticky. With the
-	// start gate built, only it lets an uninstall remove pinned sets, and
+	// start gate enabled, only it lets an uninstall remove pinned sets, and
 	// Registration refuses once it is set.
 	sectionsLifted atomic.Bool
 	// agentLock is the node-agent lifetime lock (L2, agentlock_linux.go).
@@ -288,6 +293,9 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	if options.OnWarning != nil && options.ControlRoot != "" {
 		options.OnWarning(fmt.Errorf("sandboxPolicyControlRoot %q is ignored: nothing reads it", options.ControlRoot))
 	}
+	// Before enableRestartSurvival: the key decides the lift rules even when
+	// the gate then fails to start (a previous run's marks stay).
+	startGateConfigured.Store(options.StartGate)
 	node, err := options.Kubernetes.CoreV1().Nodes().Get(ctx, options.NodeName, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("sandbox node identity: %w", err)
@@ -1373,7 +1381,8 @@ func (s *Service) bindPodPlans(ctx context.Context, scheduled []sandboxpolicy.Bi
 // error. S5 must call it before Start launches the refresh loop, so no
 // refresh runs between the backend's rules and the pod gate. ctx bounds the
 // pod gate's workers; Close stops them. Nothing calls it before S5, and S5
-// only behind the build constant (design §9).
+// only behind the build constant (design §9) and, since S9, the
+// sandboxPolicyStartGateEnabled key (EnableNRIStartGate).
 func (s *Service) enableStartGate(ctx context.Context, sys handleSyscalls) error {
 	if !s.gateEnabling.CompareAndSwap(false, true) {
 		return fmt.Errorf("start gate: already enabled")
