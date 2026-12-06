@@ -899,13 +899,14 @@ func degradedCondition(rep RateReport) *metav1.Condition {
 
 // conditionPriority orders the condition types kept when a report has more
 // than api.MaxStatusConditions (the CRD's limit): enforcement state first
-// (with the start gate's StartGatePods, which a status writer wrapper adds),
+// (with the start gate's StartGatePods and StartGateUnavailable, which a
+// status writer wrapper adds),
 // then every condition that reports protection not enforced now (the
 // section gaps, then the exec loader and mapping gaps, loader first), then
 // restart durability (AdoptedLastGood, RestartSurvival), then details.
 // A condition that reports a protection gap is never cut while one of the
 // later ones survives. Unlisted types go last.
-var conditionPriority = []string{"Ready", "Degraded", "StartGatePods",
+var conditionPriority = []string{"Ready", "Degraded", "StartGatePods", "StartGateUnavailable",
 	"NetworkNotEnforced", "FileNotEnforced", "IdentityNotEnforced", "ExecLoaderAllowed", "ExecMappingsNotEnforceable",
 	"AdoptedLastGood", "RestartSurvival", "ExecRootMismatch", "RuntimeHelperExemption", "ActiveRevision"}
 

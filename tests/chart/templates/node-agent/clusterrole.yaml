@@ -8,6 +8,11 @@ rules:
 - apiGroups: [""]
   resources: ["pods", "nodes", "nodes/proxy", "services", "endpoints", "namespaces", "configmaps"]
   verbs: ["get", "watch", "list"]
+# The NRI start gate sets the sandbox.kubescape.io/start-gate label on the
+# agent's own Node (a merge patch of that key only).
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["patch"]
 - apiGroups: [""]
   resources: ["events"]
   verbs: ["list", "watch", "create"]

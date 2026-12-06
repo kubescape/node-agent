@@ -88,6 +88,8 @@ type OTELMetricsManager struct {
 	sandboxDecodeErrorsTotal    metric.Int64Counter
 	sandboxKernelStatsComplete  metric.Float64Gauge
 	sandboxAdoptedNoPolicy      metric.Float64Gauge
+	sandboxStartGateState       metric.Float64Gauge
+	sandboxStartGateDisconnects metric.Int64Counter
 
 	// Live container count — incremented on start, decremented on stop.
 	// Exposed as node_agent.container.count observable gauge.
@@ -278,6 +280,10 @@ func NewOTELMetricsManager(ownContainerID, ownPodUID string, hostCgroupMounted b
 		"Whether every SandboxPolicy kernel verdict counter was readable (1) or the kernel totals are a lower bound (0)")
 	m.sandboxAdoptedNoPolicy = mustGauge("node_agent.sandbox_policy.adopted_without_policy",
 		"Kernel bindings a previous node-agent run left (restart survival) whose policy no longer exists, by section")
+	m.sandboxStartGateState = mustGauge("node_agent.sandbox_policy.start_gate.state",
+		"NRI start gate connection state: 1 for the current state (Connected/Connecting/Unavailable), 0 for the others")
+	m.sandboxStartGateDisconnects = mustCounter("node_agent.sandbox_policy.start_gate.disconnects.total",
+		"Registered NRI connections the start gate lost")
 
 	registerResourceMetrics(meter, &m.containerCount, ownContainerID, ownPodUID, hostCgroupMounted)
 
@@ -636,6 +642,18 @@ func (m *OTELMetricsManager) SetSandboxPolicyKernelStatsComplete(complete bool) 
 		v = 1.0
 	}
 	m.sandboxKernelStatsComplete.Record(context.Background(), v)
+}
+
+func (m *OTELMetricsManager) SetSandboxPolicyStartGateState(state string, current bool) {
+	v := 0.0
+	if current {
+		v = 1.0
+	}
+	m.sandboxStartGateState.Record(context.Background(), v, metric.WithAttributes(attribute.String("state", state)))
+}
+
+func (m *OTELMetricsManager) ReportSandboxPolicyStartGateDisconnects(delta uint64) {
+	m.sandboxStartGateDisconnects.Add(context.Background(), sandboxDelta(delta))
 }
 
 func (m *OTELMetricsManager) SetSandboxPolicyAdoptedWithoutPolicy(section string, bindings int) {

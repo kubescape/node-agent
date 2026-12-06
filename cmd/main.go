@@ -632,7 +632,8 @@ func main() {
 			// The NRI start gate: dead code until S9 flips the build
 			// constant (startgate.Buildable). Enabled once, before Start.
 			// On a failure node-agent runs without it and never registers
-			// (a runtime that requires the plugin refuses creates).
+			// (a runtime that requires the plugin refuses creates); the
+			// service reports the gate Unavailable with the error.
 			if startgate.Buildable() {
 				if err := service.EnableNRIStartGate(ctx); err != nil {
 					logger.L().Ctx(ctx).Error("enabling the sandbox start gate", helpers.Error(err))

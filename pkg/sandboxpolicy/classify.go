@@ -706,6 +706,20 @@ func (p desiredPolicy) gateStrict() bool {
 	return false
 }
 
+// gateClass is p's start-gate class for status writers (WithPolicyGate). A
+// policy that failed to decode or validate is Strict (fail-closed).
+func (p desiredPolicy) gateClass() PolicyGateClass {
+	switch {
+	case p.err != nil:
+		return PolicyGateStrict
+	case p.spec.Mode == api.ModeOff:
+		return PolicyGateOff
+	case p.gateStrict():
+		return PolicyGateStrict
+	}
+	return PolicyGateAudit
+}
+
 // sectionExec is the exec section for enforceOverride; it has no SectionPlan.
 const sectionExec = "exec"
 
