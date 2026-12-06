@@ -40,6 +40,10 @@ type ContainerWatcher interface {
 	GetContainerSelector() *containercollection.ContainerSelector
 	RegisterContainerReceiver(receiver ContainerReceiver)
 	UnregisterContainerReceiver(receiver ContainerReceiver)
+	// EbpfEventsDropped is the node-wide count of eBPF events lost since the
+	// process started (queue overflow, worker-channel overflow, kernel-reported
+	// drops). It counts all containers or none, is never reset, and is read-only.
+	EbpfEventsDropped() uint64
 }
 
 type CustomTracerInitializer interface {
