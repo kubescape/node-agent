@@ -261,21 +261,34 @@ func TestS8aStaleBindReadmits(t *testing.T) {
 	// Still Audit on the retry: bound and admitted.
 	g = &fakeGate{classes: []sandboxpolicy.PodClassification{withExec(sel(false))}, confs: conf(sandboxpolicy.PodSectionConfirmed, false), bindErrs: []error{stale}, bind: ExecBindResult{Confirmed: true}}
 	p = configured(t, g, &alerts)
-	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")); err != nil || g.count("BindExec") != 2 {
+	// The stale bind's registry entry is released (CodeRabbit #1236
+	// 4817874305); the new bind registers it again.
+	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")); err != nil || g.count("BindExec") != 2 || g.count("RemoveContainer") != 1 {
 		t.Fatalf("err = %v, calls %v", err, g.calls)
 	}
-	// Stale twice: one final classification, no third bind, decides.
+	// Stale twice: one final classification, judged by every ordinary step
+	// (its sections' read-back included: CodeRabbit #1236 4817874308), no
+	// third bind, decides. final is the final read-back (nil: as the
+	// classification's sections, Confirmed).
+	auditConfirmed := conf(sandboxpolicy.PodSectionConfirmed, false)
+	strictConfirmed := conf(sandboxpolicy.PodSectionConfirmed, true)
 	cases := []struct {
 		name    string
 		classes []sandboxpolicy.PodClassification
 		fence   bool
+		final   []sandboxpolicy.PodSectionConfirmation
 		admit   bool
+		reason  string
 	}{
-		{"audit stays audit", []sandboxpolicy.PodClassification{withExec(sel(false))}, false, true},
-		{"audit becomes strict", []sandboxpolicy.PodClassification{withExec(sel(false)), withExec(sel(false)), withExec(sel(true))}, false, false},
-		{"audit becomes unknown", []sandboxpolicy.PodClassification{withExec(sel(false)), withExec(sel(false)), unknownCls}, false, false},
-		{"strict stays strict", []sandboxpolicy.PodClassification{withExec(sel(true))}, true, false},
-		{"strict becomes audit", []sandboxpolicy.PodClassification{withExec(sel(true)), withExec(sel(true)), withExec(sel(false))}, true, true},
+		{"audit stays audit", []sandboxpolicy.PodClassification{withExec(sel(false))}, false, nil, true, ""},
+		{"audit becomes strict", []sandboxpolicy.PodClassification{withExec(sel(false)), withExec(sel(false)), withExec(sel(true))}, false, nil, false, ""},
+		{"audit becomes unknown", []sandboxpolicy.PodClassification{withExec(sel(false)), withExec(sel(false)), unknownCls}, false, nil, false, ""},
+		{"strict stays strict", []sandboxpolicy.PodClassification{withExec(sel(true))}, true, nil, false, ""},
+		{"strict becomes audit", []sandboxpolicy.PodClassification{withExec(sel(true)), withExec(sel(true)), withExec(sel(false))}, true, auditConfirmed, true, ""},
+		// The read-back still shows the Strict mark: the D9(a) residual.
+		{"strict becomes audit, strict read-back", []sandboxpolicy.PodClassification{withExec(sel(true)), withExec(sel(true)), withExec(sel(false))}, true, strictConfirmed, false, ""},
+		{"audit, final section unavailable", []sandboxpolicy.PodClassification{withExec(sel(false))}, false, conf(sandboxpolicy.PodSectionUnavailable, false), false, ""},
+		{"audit, final section pending", []sandboxpolicy.PodClassification{withExec(sel(false))}, false, conf(sandboxpolicy.PodSectionPending, false), true, "sections: AuditDegraded (pending: " + priv + ")"},
 	}
 	// Each case that starts Audit also runs on the "no section" path (a
 	// Selected pod with no section a pod mark can hold, exec only; rev-d
@@ -284,7 +297,8 @@ func TestS8aStaleBindReadmits(t *testing.T) {
 		for _, sections := range []bool{true, false} {
 			name, classes := tc.name, tc.classes
 			if !sections {
-				if tc.classes[0].Strict {
+				// A final read-back needs a section.
+				if tc.classes[0].Strict || tc.final != nil {
 					continue
 				}
 				name, classes = tc.name+", no sections", nil
@@ -293,7 +307,12 @@ func TestS8aStaleBindReadmits(t *testing.T) {
 				}
 			}
 			strict := classes[0].Strict
-			g = &fakeGate{classes: classes, confs: conf(sandboxpolicy.PodSectionConfirmed, strict), fenceActive: tc.fence, bindErrs: []error{stale, stale}, bind: ExecBindResult{Confirmed: true}}
+			confs := conf(sandboxpolicy.PodSectionConfirmed, strict)
+			final := confs
+			if tc.final != nil {
+				final = tc.final
+			}
+			g = &fakeGate{classes: classes, confs: final, confsSeq: [][]sandboxpolicy.PodSectionConfirmation{confs, confs}, fenceActive: tc.fence, bindErrs: []error{stale, stale}, bind: ExecBindResult{Confirmed: true}}
 			p = configured(t, g, &alerts)
 			var reported []error
 			p.opts.OnError = func(err error) { reported = append(reported, err) }
@@ -301,9 +320,12 @@ func TestS8aStaleBindReadmits(t *testing.T) {
 			if n := g.count("BindExec"); n != 2 {
 				t.Fatalf("%s: %d binds, want 2 (the final classification does not bind)", name, n)
 			}
+			if n := g.count("RemoveContainer"); n != 2 {
+				t.Fatalf("%s: %d registry releases, want 2 (one per stale bind)", name, n)
+			}
 			st, _ := statusOf(p, "pod-uid")
 			if tc.admit {
-				if err != nil || st.State != StateNotStartGated || !strings.Contains(st.Reason, "container app: exec not bound before start (the policy configuration or the pod's labels changed twice") || len(reported) != 1 {
+				if err != nil || st.State != StateNotStartGated || !strings.Contains(st.Reason, "container app: exec not bound before start (the policy configuration or the pod's labels changed twice") || !strings.Contains(st.Reason, tc.reason) || len(reported) != 1 {
 					t.Fatalf("%s: err %v, status %+v, reported %v", name, err, st, reported)
 				}
 				continue
@@ -357,5 +379,28 @@ func TestS8aExecFailurePerContainer(t *testing.T) {
 	}
 	if st, listed := statusOf(p, "pod-uid"); listed {
 		t.Fatalf("status %+v after the pod's removal", st)
+	}
+}
+
+// TestS8aStaleBindAfterFailedUnmark (rev-d LOW-R3-2): on the no-section path
+// whose older Audit mark cannot be removed (admitted by unmarkFailed), a
+// double stale bind is decided by the final classification without a third
+// bind (execUnbound), as on the other paths.
+func TestS8aStaleBindAfterFailedUnmark(t *testing.T) {
+	stale := fmt.Errorf("the policy configuration changed: %w", sandboxpolicy.ErrStaleSequence)
+	busy := errors.New("instance not ready")
+	g := &fakeGate{classes: []sandboxpolicy.PodClassification{noSections(withExec(sel(false)))}, unmarkErrs: []error{busy, busy, busy, busy}, bindErrs: []error{stale, stale}, bind: ExecBindResult{Confirmed: true}}
+	var alerts []Alert
+	p := configured(t, g, &alerts)
+	err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app"))
+	if n := g.count("BindExec"); n != 2 {
+		t.Fatalf("%d binds, want 2 (the final classification does not bind); calls %v", n, g.calls)
+	}
+	st, _ := statusOf(p, "pod-uid")
+	if err != nil || st.State != StateNotStartGated || !strings.Contains(st.Reason, "container app: exec not bound before start (the policy configuration or the pod's labels changed twice") {
+		t.Fatalf("err %v, status %+v", err, st)
+	}
+	if n := g.count("Unmark"); n != 3 {
+		t.Fatalf("%d unmarks, want 3 (one per classification)", n)
 	}
 }

@@ -208,6 +208,28 @@ func TestS8aBindStartingStaleClassification(t *testing.T) {
 	}
 }
 
+// TestS8aBindStartingConfigErrorAfterClassification (CodeRabbit #1236
+// 4817874299): a relist that fails after the classification makes the bind
+// stale (the caller reclassifies on the error snapshot: Unknown), not an
+// ordinary configuration error the plugin would admit Audit on; a caller
+// classified on the error keeps the configuration error. Neither publishes.
+func TestS8aBindStartingConfigErrorAfterClassification(t *testing.T) {
+	c, b, _ := startedController(t)
+	before := classOf(c, prestartBinding())
+	c.configError = errors.New("list failed")
+	res, err := c.BindStarting(context.Background(), prestartBinding(), before, time.Now().Add(time.Second))
+	if !errors.Is(err, ErrStaleSequence) || !OnlyStale(err) || res.Confirmed {
+		t.Fatalf("classified before the failed relist: BindStarting = %+v, %v", res, err)
+	}
+	res, err = c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second))
+	if err == nil || errors.Is(err, ErrStaleSequence) || !strings.Contains(err.Error(), "policy configuration unavailable") || res.Confirmed {
+		t.Fatalf("classified on the error: BindStarting = %+v, %v", res, err)
+	}
+	if b.replacements != 0 || len(c.bindings) != 0 {
+		t.Fatalf("published: replacements %d, bindings %d", b.replacements, len(c.bindings))
+	}
+}
+
 // TestS8aNotSelectedBeforeFenceRefusal (CodeRabbit #1236 4817100372): with
 // the exec fence configured (S8a refuses its binds), a container no exec
 // policy selects is still NotSelected, not refused; a selected one is

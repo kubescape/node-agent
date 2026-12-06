@@ -127,10 +127,14 @@ func (c *Controller) BindStarting(ctx context.Context, binding Binding, class Po
 	switch {
 	case c.stopped.Load():
 		return StartingResult{}, errors.New("the controller stopped (agent shutdown)")
+	case class.ConfigDigest != c.effectiveConfigDigest():
+		// Before the configuration error (CodeRabbit #1236 4817874299): a
+		// relist that failed after the classification moves the digest (it
+		// covers the error), so the caller classifies again, on the error
+		// snapshot, and refuses Unknown, Audit included.
+		return StartingResult{}, fmt.Errorf("the policy configuration changed since the container was classified: %w", ErrStaleSequence)
 	case c.configError != nil:
 		return StartingResult{}, fmt.Errorf("policy configuration unavailable: %w", c.configError)
-	case class.ConfigDigest != c.effectiveConfigDigest():
-		return StartingResult{}, fmt.Errorf("the policy configuration changed since the container was classified: %w", ErrStaleSequence)
 	case class.LabelsDigest != LabelsDigest(binding.PodLabels, binding.NamespaceLabels):
 		return StartingResult{}, fmt.Errorf("the pod's or its namespace's labels changed since the container was classified: %w", ErrStaleSequence)
 	}

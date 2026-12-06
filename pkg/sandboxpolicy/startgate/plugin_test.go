@@ -56,6 +56,8 @@ type fakeGate struct {
 	// bindErrs, when set, answer BindExec's error in order (then bindErr).
 	bindErrs    []error
 	bindRuntime string
+	// confsSeq, when set, answers HoldUntilConfirmed in order (then confs).
+	confsSeq [][]sandboxpolicy.PodSectionConfirmation
 }
 
 func (g *fakeGate) record(format string, args ...any) {
@@ -167,6 +169,13 @@ func (g *fakeGate) Unmark(_ context.Context, sb Sandbox, _ sandboxpolicy.Seq, _ 
 
 func (g *fakeGate) HoldUntilConfirmed(_ context.Context, sb Sandbox, _ sandboxpolicy.PodClassification, _ time.Time) ([]sandboxpolicy.PodSectionConfirmation, error) {
 	g.record("Hold %s", sb.ID)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.confsSeq) > 0 {
+		confs := g.confsSeq[0]
+		g.confsSeq = g.confsSeq[1:]
+		return slices.Clone(confs), g.holdErr
+	}
 	return slices.Clone(g.confs), g.holdErr
 }
 

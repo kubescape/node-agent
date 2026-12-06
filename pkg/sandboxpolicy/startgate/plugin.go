@@ -927,19 +927,18 @@ func (p *Plugin) RemoveContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 	return nil
 }
 
-// staleTwice decides a container whose exec bind was stale twice in one
-// start (the configuration or the pod's labels moved after each
-// classification): one final classification, without a bind, so the
-// handler stays bounded. Unknown and Strict are refused (a Strict pod is
-// never admitted unbound); anything else is admitted not start-gated for
-// exec, recorded and reported like a failed Audit bind (OD-4(b)). state is
-// the sections' state of the admission.
-func (p *Plugin) staleTwice(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, sb Sandbox, req sandboxpolicy.ClassifyRequest, state PodState, deadline time.Time) error {
-	c := p.classify(ctx, req, deadline)
-	switch {
-	case c.Class == sandboxpolicy.PodUnknown:
-		return fmt.Errorf("start gate: container %s: %v", ctr.GetName(), p.unknown(pod, c))
-	case c.Class == sandboxpolicy.PodSelected && c.Strict:
+// execUnbound decides the final classification c of a start whose exec
+// bind was stale twice (the configuration or the pod's labels moved after
+// each classification). admitContainer has judged c with every ordinary
+// step (Unknown, Unselected, strictRefusal, the sections' read-back: D1,
+// D3(a); CodeRabbit #1236 4817874308); only the third bind is left out, so
+// the handler stays bounded. Strict is refused (a Strict pod is never
+// admitted unbound); anything else is admitted not start-gated for exec,
+// recorded and reported like a failed Audit bind (OD-4(b)), with the
+// sections' state (state; "" when all were confirmed) and the sections
+// still pending (confs) in the status.
+func (p *Plugin) execUnbound(pod *api.PodSandbox, ctr *api.Container, sb Sandbox, c sandboxpolicy.PodClassification, state PodState, confs []sandboxpolicy.PodSectionConfirmation) error {
+	if c.Strict {
 		p.setStatus(pod, c, StateFaulted, "the policy configuration or the pod's labels changed twice while the container's exec was bound, and it is now Strict")
 		return fmt.Errorf("start gate: container %s of Strict pod %s refused: the policy configuration or its labels changed twice while its exec was bound", ctr.GetName(), podName(pod))
 	}
@@ -949,6 +948,16 @@ func (p *Plugin) staleTwice(ctx context.Context, pod *api.PodSandbox, ctr *api.C
 	reason := ""
 	if state != "" && state != StateNotStartGated {
 		reason = "sections: " + string(state)
+		var pending []string
+		for _, cf := range confs {
+			if cf.State == sandboxpolicy.PodSectionPending {
+				pending = append(pending, cf.Section)
+			}
+		}
+		if len(pending) > 0 {
+			slices.Sort(pending)
+			reason += " (pending: " + strings.Join(pending, ", ") + ")"
+		}
 	}
 	p.setStatus(pod, c, StateNotStartGated, reason)
 	return nil
@@ -1021,7 +1030,11 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 	if err != nil && sandboxpolicy.OnlyStale(err) {
 		// Nothing was published: the caller admits again on a fresh
 		// classification, or, on a second stale, decides on a final one
-		// without binding (staleTwice).
+		// without binding (execUnbound). The registry entry BindExec made
+		// goes now (CodeRabbit #1236 4817874305): a later refresh must not
+		// publish a route that no admission granted; a new bind registers
+		// it again.
+		p.gate.RemoveContainer(ctr)
 		return errExecStale
 	}
 	if err == nil && !res.Confirmed && !res.NotSelected {
@@ -1178,6 +1191,10 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 	}
 	c := p.classify(ctx, req, deadline)
 	sb, sbErr := p.gate.Sandbox(pod)
+	// unbound: the exec bind was stale twice in this start; c is the final
+	// classification, judged by every step below, then decided without a
+	// third bind (execUnbound).
+	unbound := false
 	for attempt := 0; ; attempt++ {
 		retry := attempt == 0
 		switch c.Class {
@@ -1228,12 +1245,13 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 					return fmt.Errorf("start gate: container %s of %s: the pod is not start-gated, but %v", ctr.GetName(), podName(pod), err)
 				}
 				if bindExec {
+					if unbound {
+						return p.execUnbound(pod, ctr, sb, c, StateNotStartGated, nil)
+					}
 					if err := p.startExec(ctx, pod, ctr, sb, c, deadline, StateNotStartGated, true); err != errExecStale {
 						return err
 					}
-					if !retry {
-						return p.staleTwice(ctx, pod, ctr, sb, req, StateNotStartGated, deadline)
-					}
+					unbound = !retry
 					c = p.classify(ctx, req, deadline)
 					continue
 				}
@@ -1245,12 +1263,13 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 			}
 			p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold")
 			if bindExec {
+				if unbound {
+					return p.execUnbound(pod, ctr, sb, c, "", nil)
+				}
 				if err := p.startExec(ctx, pod, ctr, sb, c, deadline, "", false); err != errExecStale {
 					return err
 				}
-				if !retry {
-					return p.staleTwice(ctx, pod, ctr, sb, req, "", deadline)
-				}
+				unbound = !retry
 				c = p.classify(ctx, req, deadline)
 				continue
 			}
@@ -1280,12 +1299,13 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 			return fmt.Errorf("start gate: container %s of %s pod %s refused: %v", ctr.GetName(), classLabel(c.Strict), podName(pod), err)
 		}
 		if bindExec {
+			if unbound {
+				return p.execUnbound(pod, ctr, sb, c, state, confs)
+			}
 			if err := p.startExec(ctx, pod, ctr, sb, c, deadline, state, false); err != errExecStale {
 				return err
 			}
-			if !retry {
-				return p.staleTwice(ctx, pod, ctr, sb, req, state, deadline)
-			}
+			unbound = !retry
 			c = p.classify(ctx, req, deadline)
 			continue
 		}
