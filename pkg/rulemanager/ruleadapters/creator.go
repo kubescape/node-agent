@@ -389,6 +389,27 @@ func (r *RuleFailureCreator) setContextSpecificFields(ruleFailure *types.Generic
 			k8sDetails.NodeName = hostname
 		}
 
+	case contextdetection.CI:
+		// A CI runner is a host that runs one job, and its steps can start
+		// containers. Its alerts keep the ci context, carry the host details,
+		// and carry the container details when the event came from a container.
+		ruleFailure.SetSourceContext(contextdetection.CI)
+		if k8sDetails.ContainerID == "" {
+			k8sDetails.ContainerID = enrichedEvent.ContainerID
+		}
+		hostname, err := os.Hostname()
+		if err == nil {
+			k8sDetails.NodeName = hostname
+		}
+		if triggerEvent := ruleFailure.GetTriggerEvent(); triggerEvent != nil {
+			if k8sDetails.Image == "" {
+				k8sDetails.Image = triggerEvent.GetContainerImage()
+			}
+			if k8sDetails.ContainerName == "" {
+				k8sDetails.ContainerName = triggerEvent.GetContainer()
+			}
+		}
+
 	case contextdetection.Standalone, contextdetection.Container, contextdetection.ECS:
 		ruleFailure.SetSourceContext(sourceContextType)
 		// For containerized contexts, populate container-specific fields in RuntimeAlertK8sDetails

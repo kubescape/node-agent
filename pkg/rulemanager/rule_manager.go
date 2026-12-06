@@ -541,7 +541,8 @@ func (rm *RuleManager) isMonitoringEnabledForContext(sourceContext contextdetect
 
 	contextType := sourceContext.Context()
 	switch contextType {
-	case contextdetection.Host:
+	case contextdetection.Host, contextdetection.CI:
+		// A CI runner is a host: the host switch turns its rules on or off.
 		return rm.cfg.HostMonitoringEnabled
 	case contextdetection.Standalone:
 		return rm.cfg.StandaloneMonitoringEnabled

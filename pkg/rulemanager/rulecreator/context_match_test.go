@@ -131,6 +131,105 @@ func TestRuleMatchesContext(t *testing.T) {
 			expected: false,
 		},
 
+		// The ci context: a one-job CI runner, such as a GitHub-hosted runner.
+		// It is additive: a ci event also runs the host and container rules.
+		{
+			name:     "ci tag matches ci context",
+			rule:     typesv1.Rule{Tags: []string{"context:ci"}},
+			context:  contextdetection.CI,
+			expected: true,
+		},
+		{
+			name:     "host tag matches ci context",
+			rule:     typesv1.Rule{Tags: []string{"context:host"}},
+			context:  contextdetection.CI,
+			expected: true,
+		},
+		{
+			name:     "container tag matches ci context",
+			rule:     typesv1.Rule{Tags: []string{"context:container"}},
+			context:  contextdetection.CI,
+			expected: true,
+		},
+		{
+			name:     "kubernetes tag does not match ci context",
+			rule:     typesv1.Rule{Tags: []string{"context:kubernetes"}},
+			context:  contextdetection.CI,
+			expected: false,
+		},
+		{
+			name:     "standalone tag does not match ci context",
+			rule:     typesv1.Rule{Tags: []string{"context:standalone"}},
+			context:  contextdetection.CI,
+			expected: false,
+		},
+		{
+			name:     "ecs tag does not match ci context",
+			rule:     typesv1.Rule{Tags: []string{"context:ecs"}},
+			context:  contextdetection.CI,
+			expected: false,
+		},
+		{
+			name:     "no context tags rejects ci",
+			rule:     typesv1.Rule{Tags: []string{"some-other-tag"}},
+			context:  contextdetection.CI,
+			expected: false,
+		},
+		{
+			name:     "nil tags rejects ci",
+			rule:     typesv1.Rule{},
+			context:  contextdetection.CI,
+			expected: false,
+		},
+		{
+			name:     "ci tag does not match host context",
+			rule:     typesv1.Rule{Tags: []string{"context:ci"}},
+			context:  contextdetection.Host,
+			expected: false,
+		},
+		{
+			name:     "ci tag does not match kubernetes context",
+			rule:     typesv1.Rule{Tags: []string{"context:ci"}},
+			context:  contextdetection.Kubernetes,
+			expected: false,
+		},
+		{
+			name:     "ci tag does not match standalone context",
+			rule:     typesv1.Rule{Tags: []string{"context:ci"}},
+			context:  contextdetection.Standalone,
+			expected: false,
+		},
+		{
+			name:     "ci tag does not match ecs context",
+			rule:     typesv1.Rule{Tags: []string{"context:ci"}},
+			context:  contextdetection.ECS,
+			expected: false,
+		},
+		{
+			name:     "ci+kubernetes tags match ci context",
+			rule:     typesv1.Rule{Tags: []string{"context:ci", "context:kubernetes"}},
+			context:  contextdetection.CI,
+			expected: true,
+		},
+		{
+			name:     "ci+kubernetes tags match kubernetes context",
+			rule:     typesv1.Rule{Tags: []string{"context:ci", "context:kubernetes"}},
+			context:  contextdetection.Kubernetes,
+			expected: true,
+		},
+		{
+			name:     "ci+kubernetes tags reject host context",
+			rule:     typesv1.Rule{Tags: []string{"context:ci", "context:kubernetes"}},
+			context:  contextdetection.Host,
+			expected: false,
+		},
+		{
+			name:     "ci tag does not match container context",
+			rule:     typesv1.Rule{Tags: []string{"context:ci"}},
+			context:  contextdetection.Container,
+			expected: false,
+		},
+
 		{
 			name:     "mixed tags with context:host matches host",
 			rule:     typesv1.Rule{Tags: []string{"severity:high", "context:host", "category:network"}},
