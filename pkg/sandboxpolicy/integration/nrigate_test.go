@@ -91,6 +91,8 @@ func TestS5NRIGateThroughPodGate(t *testing.T) {
 		}
 		return nriTestPodPath, 77, nil
 	}
+	// The lifetime lock (L2) is held (its refusals: section_lift_test.go).
+	n.lifetimeLock = func() error { return nil }
 	s.pods.Start(t.Context().Done())
 	s.pods.WaitForCacheSync(t.Context().Done())
 	// The registration gate: restart survival needs a BPF filesystem here,

@@ -52,6 +52,28 @@ func RemoveRestartPins() error {
 // removeRestartPins is RemoveRestartPins (replaced in tests).
 var removeRestartPins = RemoveRestartPins
 
+// ErrRestartPinsKept: the start gate is built (sectionLiftGated) and the
+// feature is off: the sections' pinned sets are kept until the node reboots,
+// since only an authorized fence retirement lifts them (owner D4/D5,
+// OD-1(a)).
+var ErrRestartPinsKept = errors.New("the start gate is built: the sections' pinned sets are kept until an authorized fence retirement or a reboot")
+
+// RemoveRestartPinsFeatureOff is node-agent's start with the sandbox policy
+// feature off. Without the start gate built it is RemoveRestartPins: a
+// previous run's sets do not stay. With it built, it keeps the sections'
+// sets (they may hold a Strict pending mark) and returns ErrRestartPinsKept,
+// joined with the error of removing the gateway redirect's pins, which go as
+// before.
+func RemoveRestartPinsFeatureOff() error {
+	if !sectionLiftGated() {
+		return removeRestartPins()
+	}
+	if root := sectionLiftRoot(); root != "" {
+		return errors.Join(ErrRestartPinsKept, removeGatewayPins(root))
+	}
+	return ErrRestartPinsKept
+}
+
 type restartSurvivor interface {
 	RestartSurvival(root string) error
 }
@@ -69,8 +91,10 @@ var removeSectionPins = igbackend.RemoveRestartPins
 // enableRestartSurvival turns on restart survival for the node backends that
 // run, and removes the pinned sets of the sections that are off (no image).
 // A section that is configured but unavailable (a failed host check) keeps
-// its pinned sets: their links may still enforce. It returns those sections
-// that kept pinned sets, so their status can say so.
+// its pinned sets: their links may still enforce. With the start gate built
+// (sectionLiftGated), a section that is off keeps them too: only an
+// authorized fence retirement lifts them. It returns those sections that
+// kept pinned sets, so their status can say so.
 func enableRestartSurvival(sections map[string]restartSection, report func(error)) map[string]bool {
 	root := RestartPinRoot()
 	if root == "" {
@@ -84,9 +108,13 @@ func enableRestartSurvivalAt(root string, sections map[string]restartSection, re
 	kept := map[string]bool{}
 	for section, sec := range sections {
 		if sec.backend == nil {
-			if sec.configured {
+			if gated := sectionLiftGated(); sec.configured || gated {
 				if entries, err := os.ReadDir(filepath.Join(root, section)); err != nil && !errors.Is(err, os.ErrNotExist) || len(entries) > 0 {
-					logger.L().Warning("sandbox section unavailable: its pinned sets are kept", helpers.String("section", section))
+					if sec.configured {
+						logger.L().Warning("sandbox section unavailable: its pinned sets are kept", helpers.String("section", section))
+					} else {
+						logger.L().Warning("sandbox section not configured: its pinned sets are kept (start gate built: only an authorized fence retirement lifts them)", helpers.String("section", section))
+					}
 					kept[section] = true
 				}
 				continue
@@ -111,12 +139,29 @@ func enableRestartSurvivalAt(root string, sections map[string]restartSection, re
 
 // keptPins adds to an unavailable section's error that the previous run's
 // pinned sets were kept (sandboxpolicy.ErrPinnedSetsKept: the start gate
-// cannot tell whether they hold a Strict pending mark).
-func keptPins(unavailable error, kept bool) error {
-	if unavailable == nil || !kept {
+// cannot tell whether they hold a Strict pending mark). A section that is
+// off (no image, unavailable nil) kept its sets only with the start gate
+// built: it gets its not-configured error, with ErrPinnedSetsKept.
+func keptPins(section string, unavailable error, kept bool) error {
+	if !kept {
 		return unavailable
 	}
+	if unavailable == nil {
+		if !sectionLiftGated() {
+			return nil
+		}
+		unavailable = &sandboxpolicy.EnforcementUnavailableError{Section: section, Reason: notConfiguredReason[section],
+			Detail: "no " + section + " gadget image is configured"}
+	}
 	return fmt.Errorf("%w; %w", unavailable, sandboxpolicy.ErrPinnedSetsKept)
+}
+
+// notConfiguredReason is each section's reason when its image is unset (as
+// sandboxpolicy.NewSectionBackend sets it).
+var notConfiguredReason = map[string]string{
+	sandboxpolicy.SectionPrivilege: "PrivilegeNotConfigured",
+	sandboxpolicy.SectionNetwork:   "NetworkNotConfigured",
+	sandboxpolicy.SectionFile:      "FileNotConfigured",
 }
 
 // uninstallReadTimeout bounds the fresh DaemonSet read at shutdown.
@@ -275,7 +320,11 @@ func (s *Service) decideUninstall(ctx context.Context) {
 
 // removePinsOnUninstall removes every pinned enforcement set, and the
 // sections' state map pins, when shutdown found an uninstall
-// (decideUninstall). It runs once, after the refresh loop joined.
+// (decideUninstall). It runs once, after the refresh loop joined. With the
+// start gate built (sectionLiftGated), it removes them only after an
+// authorized fence retirement lifted the sections (sectionsLifted); an
+// uninstall without one keeps the sections' sets until the node reboots and
+// removes only the gateway redirect's pins.
 func (s *Service) removePinsOnUninstall() {
 	s.mu.Lock()
 	w := s.dsWatch
@@ -285,8 +334,22 @@ func (s *Service) removePinsOnUninstall() {
 		return
 	}
 	s.pinsRemoved = true
+	if sectionLiftGated() && !s.sectionsLifted.Load() {
+		// The gateway redirect's pins are not a section: they go as before.
+		if root := sectionLiftRoot(); root != "" {
+			if err := removeGatewayPins(root); err != nil {
+				s.report(fmt.Errorf("removing the gateway redirect's pins after an uninstall: %w", err))
+			}
+		}
+		s.report(errUninstallPinsKept)
+		return
+	}
 	logger.L().Info("sandbox DaemonSet deleted: removing the pinned enforcement sets")
 	if err := removeRestartPins(); err != nil {
 		s.report(fmt.Errorf("removing the pinned sets after an uninstall: %w", err))
 	}
 }
+
+// errUninstallPinsKept: the start gate is built, and the DaemonSet went
+// without an authorized fence retirement (sectionsLifted unset).
+var errUninstallPinsKept = errors.New("sandbox uninstall without an authorized fence retirement: the sections' pinned sets are kept until the node reboots")

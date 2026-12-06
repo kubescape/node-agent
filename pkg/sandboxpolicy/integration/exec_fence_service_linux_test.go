@@ -30,6 +30,9 @@ func fencedStopService(t *testing.T, snapshot rf.Snapshot, armErr error) (*Servi
 	b.onClose = func() { calls = append(calls, "backend-close") }
 	s.closeRuntime = func() error { calls = append(calls, "runtime-close"); return nil }
 	s.uninstallDecided, s.uninstall = true, true
+	// An authorized uninstall: with the start gate built, only a lift lets
+	// the uninstall remove the pins (S6); without it, no effect.
+	s.sectionsLifted.Store(true)
 	s.refresh(t.Context())
 	return s, b, writer, &calls
 }

@@ -225,6 +225,13 @@ type Service struct {
 	// removePinsOnUninstall ran.
 	dsWatch                                  *daemonSetWatch
 	uninstallDecided, uninstall, pinsRemoved bool
+	// sectionsLifted: an authorized fence retirement lifted the sections'
+	// pinned sets (liftSections verified none is left). Sticky. With the
+	// start gate built, only it lets an uninstall remove pinned sets, and
+	// Registration refuses once it is set.
+	sectionsLifted atomic.Bool
+	// agentLock is the node-agent lifetime lock (L2, agentlock_linux.go).
+	agentLock agentLock
 	// adoptedWithoutPolicy is the last reported count of adopted bindings
 	// whose policy is gone, by section (service loop goroutine only).
 	adoptedWithoutPolicy map[string]int
@@ -470,9 +477,9 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		sandboxpolicy.SectionNetwork:   {network, options.NetworkImageName != ""},
 		sandboxpolicy.SectionFile:      {file, options.FileImageName != ""},
 	}, s.report)
-	privilegeUnavailable = keptPins(privilegeUnavailable, kept[sandboxpolicy.SectionPrivilege])
-	networkUnavailable = keptPins(networkUnavailable, kept[sandboxpolicy.SectionNetwork])
-	fileUnavailable = keptPins(fileUnavailable, kept[sandboxpolicy.SectionFile])
+	privilegeUnavailable = keptPins(sandboxpolicy.SectionPrivilege, privilegeUnavailable, kept[sandboxpolicy.SectionPrivilege])
+	networkUnavailable = keptPins(sandboxpolicy.SectionNetwork, networkUnavailable, kept[sandboxpolicy.SectionNetwork])
+	fileUnavailable = keptPins(sandboxpolicy.SectionFile, fileUnavailable, kept[sandboxpolicy.SectionFile])
 	sections, err := sandboxpolicy.NewSectionBackend(full, privilege, privilegeUnavailable)
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, full))
