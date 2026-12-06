@@ -59,6 +59,9 @@ type nriGate struct {
 	// is on (RestartPinRoot; replaced in tests).
 	alive           func(pid uint32) bool
 	restartSurvival func() bool
+	// lifetimeLock takes or confirms the lifetime lock (L2,
+	// Service.agentLock; replaced in tests).
+	lifetimeLock func() error
 	// now is the reclassification backoff's clock (replaced in tests).
 	now func() time.Time
 
@@ -473,7 +476,8 @@ func ownCgroupID(read func(pid uint32) ([]byte, error), id func(string) (uint64,
 // classification's Lookup), a bounded API GET for an informer miss (Fetch),
 // and the pod cgroup resolver with the learned layout.
 func (s *Service) newNRIGate(syncer nriSyncer, procRoot string) *nriGate {
-	n := &nriGate{s: s, sync: syncer, procRoot: procRoot, payloads: map[types.UID]nriPayload{}, alive: pidAlive, restartSurvival: func() bool { return RestartPinRoot() != "" }, now: time.Now}
+	n := &nriGate{s: s, sync: syncer, procRoot: procRoot, payloads: map[types.UID]nriPayload{}, alive: pidAlive, restartSurvival: func() bool { return RestartPinRoot() != "" }, now: time.Now,
+		lifetimeLock: func() error { return s.agentLock.hold(host.HostRoot, execFenceRunView) }}
 	pods := s.pods.Core().V1().Pods().Lister()
 	namespaces := s.namespaces.Core().V1().Namespaces().Lister()
 	n.source = sandboxpolicy.PodSource{
@@ -952,12 +956,20 @@ func (n *nriGate) ClassificationSeq(ctx context.Context) sandboxpolicy.Seq {
 // pod gate is enabled (enableStartGate, with its cgroup-gone self-test),
 // procRoot is a procfs of node-agent's own PID namespace
 // (HostPIDNamespace), restart survival is on (a mark must outlive
-// node-agent), and the informers synced once. The lifetime
-// lock (L2) and the lift marker belong to S6, which adds them here; the
-// build constant keeps the gate off until S9, after S6.
+// node-agent), the informers synced once, this process holds the lifetime
+// lock (L2, taken here on the first attempt that can), and no authorized
+// fence retirement lifted the sections' pinned sets (sectionsLifted: the
+// release is being uninstalled, and a mark would not outlive node-agent).
+// The build constant keeps the gate off until S9.
 func (n *nriGate) Registration() error {
 	if n.gate == nil || n.s.gate.Load() != n.gate {
 		return errors.New("the pod gate is not enabled")
+	}
+	if n.s.sectionsLifted.Load() {
+		return errors.New("the sections' pinned sets were lifted by an authorized fence retirement (uninstall)")
+	}
+	if err := n.lifetimeLock(); err != nil {
+		return fmt.Errorf("the node-agent lifetime lock (L2) is not held: %w", err)
 	}
 	if err := HostPIDNamespace(n.procRoot); err != nil {
 		return err

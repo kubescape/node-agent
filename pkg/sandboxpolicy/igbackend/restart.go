@@ -193,6 +193,9 @@ func (b *nodeOwner[C]) enablePins(root, bootID string, load func(root, section s
 	restore func(enforcement.PinnedSet) error, remove func(string) error, list func(string) ([]string, error)) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.pinStopped {
+		return fmt.Errorf("%s: %w", b.section.name, ErrPinningStopped)
+	}
 	if b.pins != nil {
 		return fmt.Errorf("%s restart survival already enabled", b.section.name)
 	}
@@ -381,7 +384,7 @@ func (b *nodeOwner[C]) restoredStartFailed(err error) {
 		return
 	}
 	var full *enforcement.AttachCapacityError
-	if errors.As(err, &full) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.As(err, &full) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrPinningStopped) {
 		return
 	}
 	b.pins.startFailures++
@@ -402,6 +405,9 @@ func (b *nodeOwner[C]) restoredStartFailed(err error) {
 func (b *nodeOwner[C]) pinStarted(ctx context.Context) error {
 	if b.pins == nil || b.instance == nil {
 		return nil
+	}
+	if b.pinStopped {
+		return ErrPinningStopped
 	}
 	if err := b.pin(ctx, b.instance); err != nil {
 		return err
@@ -444,6 +450,9 @@ func (b *nodeOwner[C]) sameState(m enforcement.PinManifest) bool {
 
 // pin pins instance once, with the slot manifest.
 func (b *nodeOwner[C]) pin(ctx context.Context, instance NodeInstance) error {
+	if b.pinStopped {
+		return ErrPinningStopped
+	}
 	if _, done := b.pins.dirs[instance]; done {
 		return b.writeManifest()
 	}
@@ -498,7 +507,9 @@ func (b *nodeOwner[C]) slotUsed(slot uint32) bool {
 // writeManifest keeps the manifest of the current instance's set current
 // (after a publication or a freed slot). Runs under mu.
 func (b *nodeOwner[C]) writeManifest() error {
-	if b.pins == nil || b.instance == nil {
+	// After StopPinning the sets are being lifted: nothing is rewritten
+	// (RestartStatus reports ErrPinningStopped instead).
+	if b.pins == nil || b.instance == nil || b.pinStopped {
 		return nil
 	}
 	dir, ok := b.pins.dirs[b.instance]
@@ -1407,6 +1418,26 @@ func (b *nodeOwner[C]) unpin(instance NodeInstance) error {
 	return nil
 }
 
+// ErrPinningStopped: StopPinning ran (the start gate's authorized section
+// lift has begun): this section pins nothing any more and starts no new
+// instance, so its enforcement does not survive the next restart. It says
+// nothing about whether the lift removed the pinned sets.
+var ErrPinningStopped = errors.New("restart pinning stopped for a section lift")
+
+// StopPinning sets the stop-pinning latch under the owner's lock: once it
+// returns, no pin site (RestartSurvival, the pin of a started instance, the
+// manifest rewrite) creates or rewrites a pinned set or state map, and no
+// new instance starts (startSection: the loader would pin the section's
+// state maps by name again), so a removal after it is final. The running
+// instance keeps enforcing. Pod marks are refused (MarkPod: they would not
+// outlive node-agent). It never clears. The caller must hold no other lock
+// (it waits for mu).
+func (b *nodeOwner[C]) StopPinning() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pinStopped = true
+}
+
 // keepPinned makes Close keep the pins of instance: node-agent exits, and the
 // kernel keeps enforcing until the next start.
 func (b *nodeOwner[C]) keepPinned(instance NodeInstance) {
@@ -1445,6 +1476,40 @@ func RemoveRestartPins(root string, sections ...string) error {
 	return errors.Join(errs...)
 }
 
+// RestartPinsLeft lists the pinned sets and state map pins of the
+// privilege, network and file sections that are still there: every entry in
+// root/<section>, and every state map pin of a section in mapRoot
+// (enforcement.PinRoot). Other entries under root (the gateway redirect's)
+// are not sections and are not listed. A missing directory holds nothing;
+// any other read error is returned (it proves nothing).
+func RestartPinsLeft(root, mapRoot string) ([]string, error) {
+	var left []string
+	for section := range statePrefixes {
+		dir := filepath.Join(root, section)
+		sets, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		for _, set := range sets {
+			left = append(left, filepath.Join(dir, set.Name()))
+		}
+	}
+	maps, err := os.ReadDir(mapRoot)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, m := range maps {
+		for _, prefix := range statePrefixes {
+			if strings.HasPrefix(m.Name(), prefix) {
+				left = append(left, filepath.Join(mapRoot, m.Name()))
+				break
+			}
+		}
+	}
+	sort.Strings(left)
+	return left, nil
+}
+
 // RestartStatus reports whether this section's enforcement survives a
 // node-agent restart: on (restart survival enabled), and the error of the
 // last pin of this run's instance (the next restart would not keep
@@ -1452,6 +1517,9 @@ func RemoveRestartPins(root string, sections ...string) error {
 func (b *nodeOwner[C]) RestartStatus() (sandboxpolicy.SectionRestart, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.pinStopped && (b.pins != nil || b.survivalOff != nil) {
+		return sandboxpolicy.SectionRestart{Section: b.section.name, Err: ErrPinningStopped}, true
+	}
 	if b.pins == nil {
 		if b.survivalOff != nil {
 			return sandboxpolicy.SectionRestart{Section: b.section.name, Err: b.survivalOff}, true

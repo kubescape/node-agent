@@ -379,7 +379,7 @@ func TestFU2WatermarkThroughRealNodeOwner(t *testing.T) {
 		t.Run(fmt.Sprintf("network section kept %v", kept), func(t *testing.T) {
 			back, _ := fu2RealBackend(t, true)
 			if kept {
-				back.WithNetwork(nil, keptPins(errors.New("network image not loaded"), true))
+				back.WithNetwork(nil, keptPins(sandboxpolicy.SectionNetwork, errors.New("network image not loaded"), true))
 			}
 			s, _ := nriTestService(t)
 			s.backend = back
