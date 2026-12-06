@@ -29,6 +29,7 @@ func (b *c3cUnmarkFailBackend) UnmarkPod(context.Context, types.UID, uint64, san
 // container is refused: the held mark may still deny. Under an Audit mark
 // with no override the same failure admits (D9(a)).
 func TestCopilot3cGateStrictHeldUnmarkFailureRefuses(t *testing.T) {
+	requireStartGateBuildable(t)
 	for _, gateStrict := range []bool{true, false} {
 		s, inner := nriTestService(t)
 		s.backend = &c3cUnmarkFailBackend{nriTestBackend: inner}
@@ -80,6 +81,7 @@ func TestCopilot3cGateStrictHeldUnmarkFailureRefuses(t *testing.T) {
 // refused. When the backend took the Audit plan, the same failure admits
 // (D9(a)).
 func TestCopilot3dStrictMarkInForceRefuses(t *testing.T) {
+	requireStartGateBuildable(t)
 	same := func(seq sandboxpolicy.Seq) sandboxpolicy.Seq { return seq }
 	newer := func(seq sandboxpolicy.Seq) sandboxpolicy.Seq {
 		return sandboxpolicy.Seq{Config: seq.Config, Input: seq.Input + 1}
@@ -126,6 +128,7 @@ func TestCopilot3dStrictMarkInForceRefuses(t *testing.T) {
 // then joins with an Audit mark, its policy becomes http-only and its
 // unmark fails: the container is refused (D9(a)).
 func TestCopilot7cMissedStrictBindingRefusesAfterJoin(t *testing.T) {
+	requireStartGateBuildable(t)
 	s, inner, n, strictPlan, audit := c7Setup(t)
 	s.backend = &c3cUnmarkFailBackend{nriTestBackend: inner}
 	n.gate.backend = s.backend.(gateBackend)

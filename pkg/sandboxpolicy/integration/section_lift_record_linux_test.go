@@ -178,6 +178,7 @@ func TestS9RecordUnreadableFailsClosed(t *testing.T) {
 // root) enables nothing; a successful enable leaves the record. procRoot
 // /proc is this process's own procfs (the wiring tests' fixture).
 func TestS9RecordWrittenBeforeTheGate(t *testing.T) {
+	requireStartGateBuildable(t)
 	setStartGateKey(t, true)
 	file := filepath.Join(t.TempDir(), "kubescape-sandbox")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {

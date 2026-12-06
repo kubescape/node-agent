@@ -14,6 +14,7 @@ import (
 // NewService): on with the key set (the S9 VM runs exercise them
 // unreplaced).
 func TestS6GatedBuildHasTheLiftRules(t *testing.T) {
+	requireStartGateBuildable(t)
 	startGateConfigured.Store(true)
 	t.Cleanup(func() { startGateConfigured.Store(false) })
 	if !sectionLiftGated() {

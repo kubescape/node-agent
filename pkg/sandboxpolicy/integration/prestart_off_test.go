@@ -8,7 +8,6 @@ import (
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
-	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -20,11 +19,11 @@ import (
 // return, for a complete and for a pending snapshot.
 func TestS8aGateOffGolden(t *testing.T) {
 	s, _ := nriTestService(t)
-	if !startgate.Buildable() || s.options.StartGate {
-		t.Fatalf("buildable %v, key %v: want the gate built and the key unset", startgate.Buildable(), s.options.StartGate)
+	if s.options.StartGate {
+		t.Fatal("the key is set")
 	}
 	s.fullSource = &igbackend.ContainerdFullSource{}
-	if err := s.EnableNRIStartGate(t.Context()); !errors.Is(err, ErrStartGateNotEnabled) {
+	if err := s.EnableNRIStartGate(t.Context()); !errors.Is(err, gateOffError()) {
 		t.Fatalf("EnableNRIStartGate = %v", err)
 	}
 	if s.execStart != nil || s.prestart.len() != 0 || s.prestart.view(nil) != nil {

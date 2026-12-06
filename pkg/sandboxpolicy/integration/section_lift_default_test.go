@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
-	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
 )
 
 // S6 golden (owner D4/D5: the lift changes are gated with the start gate):
@@ -29,7 +28,7 @@ func TestS6DefaultBuildBehavesAsMain(t *testing.T) {
 	pinRoot := filepath.Join(t.TempDir(), "kubescape-sandbox")
 	sectionLiftRoot = func() string { return pinRoot }
 	t.Cleanup(func() { sectionLiftRoot = savedRoot })
-	if !startgate.Buildable() || startGateConfigured.Load() || sectionLiftGated() {
+	if startGateConfigured.Load() || sectionLiftGated() {
 		t.Fatal("with the key unset, the lift rules are on")
 	}
 	removed := 0

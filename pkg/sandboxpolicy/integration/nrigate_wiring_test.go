@@ -9,11 +9,23 @@ import (
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
 )
 
+// requireStartGateBuildable skips a test that needs the start gate built
+// (startgate.Buildable) when the build constant is false (the kill
+// switch). In the normal build it is true and nothing skips; the default-off
+// tests never call it.
+func requireStartGateBuildable(t *testing.T) {
+	t.Helper()
+	if !startgate.Buildable() {
+		t.Skip("the start gate is not buildable: startGateBuildable is false")
+	}
+}
+
 // TestS5EnableNRIStartGateWiring: the wiring
 // enables the pod gate and creates the plugin once; it refuses a procfs of
 // another PID namespace before it changes anything, and a second call.
 // Nothing dials: Start is not called.
 func TestS5EnableNRIStartGateWiring(t *testing.T) {
+	requireStartGateBuildable(t)
 	s, _ := nriTestService(t)
 	socket := t.TempDir() + "/nri.sock"
 	if err := s.enableNRIStartGate(t.Context(), startGateSyscalls(), t.TempDir(), socket); err == nil || s.gate.Load() != nil || s.nriPlugin.Load() != nil || s.gateEnabling.Load() {
@@ -37,6 +49,7 @@ func TestS5EnableNRIStartGateWiring(t *testing.T) {
 // sandbox with a live pause process, or with a container in Synchronize's
 // list, that cannot be marked still fails Synchronize (D10a).
 func TestS5ReviewF1SynchronizeThroughNRIGate(t *testing.T) {
+	requireStartGateBuildable(t)
 	for _, audit := range []bool{false, true} {
 		s, backend := nriTestService(t)
 		if audit {

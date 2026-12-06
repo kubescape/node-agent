@@ -5,23 +5,42 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// TestS5VMTestBuildRegistrationGate: the plugin is buildable in every
-// build since S9. Run dials only while the registration gate holds; each
+// requireBuildable skips a test that needs the start gate built when the
+// build constant is false (the kill switch). In the normal build it is true
+// and nothing skips; TestS9ConstantFalseNeverDials and the marker test
+// never call it.
+func requireBuildable(t *testing.T) {
+	t.Helper()
+	if !Buildable() {
+		t.Skip("the start gate is not buildable: startGateBuildable is false")
+	}
+}
+
+// TestS5ReviewV2N3BuildMarker (S5 review v2 N3): the binary-level marker
+// follows the constant (the release gate greps release binaries for it),
+// and its init keeps it reachable.
+func TestS5ReviewV2N3BuildMarker(t *testing.T) {
+	want := "kubescape-startgate-buildable=" + strconv.FormatBool(startGateBuildable)
+	if buildMarker != want || buildMarkerSink.Load() == nil || *buildMarkerSink.Load() != buildMarker {
+		t.Fatalf("marker %q, want %q", buildMarker, want)
+	}
+	if Buildable() != startGateBuildable {
+		t.Fatalf("Buildable %v, constant %v", Buildable(), startGateBuildable)
+	}
+}
+
+// TestS5VMTestBuildRegistrationGate: with the gate buildable, Run dials only while the registration gate holds; each
 // connection attempt is a new epoch, and its end is recorded
 // (SetNRIDisconnected) whether or not the stub saw it close. The dialer is a
 // fake: no socket is opened.
 func TestS5VMTestBuildRegistrationGate(t *testing.T) {
-	if !Buildable() {
-		t.Fatal("the build reports the start gate not buildable")
-	}
-	if buildMarker != "kubescape-startgate-buildable=true" || buildMarkerSink.Load() == nil || *buildMarkerSink.Load() != buildMarker {
-		t.Fatalf("marker %q", buildMarker)
-	}
+	requireBuildable(t)
 	g := &fakeGate{registerErr: errors.New("informers not synced")}
 	var dials atomic.Int32
 	p, err := NewPlugin(g, Options{SocketPath: t.TempDir() + "/nri.sock"})

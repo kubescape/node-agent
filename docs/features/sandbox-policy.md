@@ -1661,8 +1661,11 @@ exec lease source refuses a task that is not Running, as before.
 Set `sandboxPolicyStartGateEnabled: true` (default `false`). It requires
 `sandboxPolicyEnabled`: the configuration is refused at start without it.
 With the key unset, node-agent never creates the plugin or dials NRI, the
-status lists no start-gate state, and the sections' pinned sets follow the
-cleanup rules of a node without the gate. With the key set, node-agent
+status lists no start-gate state. The sections' pinned sets follow the
+cleanup rules of a node without the gate only while no start gate record
+remains from an earlier run with the key set; with one, they follow
+"Cleanup with the NRI start gate enabled" until an authorized fence
+retirement removes it, or the node reboots. With the key set, node-agent
 enables the gate once, before the sandbox service starts. If that fails (for
 example, `/host/proc` is not a procfs of node-agent's PID namespace),
 node-agent logs "enabling the sandbox start gate" at Error level and runs
