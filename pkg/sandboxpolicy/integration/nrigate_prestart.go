@@ -37,6 +37,9 @@ type execStarter struct {
 	bind func(ctx context.Context, b sandboxpolicy.Binding, class sandboxpolicy.PodClassification, deadline time.Time) (sandboxpolicy.StartingResult, error)
 	// census is sandboxpolicy.Controller.PrepareStartingUnbound.
 	census func(ctx context.Context, b sandboxpolicy.Binding, deadline time.Time) error
+	// fenceConfigured is sandboxpolicy.Controller.ExecFenceConfigured (nil:
+	// assumed configured; the census decides).
+	fenceConfigured func() bool
 	// fenceActive: the exec restart fence is active and adopted.
 	fenceActive func() bool
 }
@@ -45,12 +48,13 @@ type execStarter struct {
 // HostPIDNamespace before) and the service's controller and fence.
 func (s *Service) newExecStarter(procRoot string) *execStarter {
 	return &execStarter{
-		readCgroup:     func(pid uint32) ([]byte, error) { return igbackend.ReadHostProcessCgroup(procRoot, pid) },
-		cgroupID:       s.podCgroupID,
-		startTicks:     func(pid uint32) (string, error) { return procStartTicks(procRoot, pid) },
-		mountNamespace: func(pid uint32) (uint64, error) { return procMountNamespace(procRoot, pid) },
-		bind:           s.Controller.BindStarting,
-		census:         s.Controller.PrepareStartingUnbound,
+		readCgroup:      func(pid uint32) ([]byte, error) { return igbackend.ReadHostProcessCgroup(procRoot, pid) },
+		cgroupID:        s.podCgroupID,
+		startTicks:      func(pid uint32) (string, error) { return procStartTicks(procRoot, pid) },
+		mountNamespace:  func(pid uint32) (uint64, error) { return procMountNamespace(procRoot, pid) },
+		bind:            s.Controller.BindStarting,
+		census:          s.Controller.PrepareStartingUnbound,
+		fenceConfigured: s.Controller.ExecFenceConfigured,
 		fenceActive: func() bool {
 			return execFenceGate().Active && s.execFence != nil && s.execFence.Adopted()
 		},
@@ -72,11 +76,18 @@ func (n *nriGate) RemoveContainer(ctr *api.Container) {
 // (startBinding) of a container admitted without its exec bind gets its
 // exact exec fence census row (Controller.PrepareStartingUnbound), so the
 // pod's fence fallback never applies to it. Nothing goes into the prestart
-// registry, and nothing is published. It returns by deadline.
+// registry, and nothing is published. Without a configured exec fence it
+// returns nil at once, before any identity check. It returns by deadline.
 func (n *nriGate) PrepareUnbound(ctx context.Context, sb startgate.Sandbox, ctr *api.Container, runtime string, deadline time.Time) error {
 	x := n.s.execStart
 	if x == nil || x.census == nil {
 		return errors.New("exec binding before start is not wired")
+	}
+	if x.fenceConfigured != nil && !x.fenceConfigured() {
+		// No fence, no census and no fallback: nothing to write, and no
+		// identity to check for it (CodeRabbit #1237 4818645952), so no
+		// "fallback may deny" note for an unsupported runtime either.
+		return nil
 	}
 	b, _, err := n.startBinding(x, sb, ctr, runtime)
 	if err != nil {

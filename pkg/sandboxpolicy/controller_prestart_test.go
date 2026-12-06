@@ -379,6 +379,29 @@ func TestS8bPrepareStartingUnbound(t *testing.T) {
 			t.Fatalf("prepared again: %v, %+v", err, probe.podPrepared)
 		}
 	})
+	t.Run("in the bindings, census held", func(t *testing.T) {
+		// CodeRabbit #1237 4818645947: Refresh puts the Created container
+		// into the controller's bindings (the prestart registry feeds it)
+		// before its census, which is held for the pod (a binding with no
+		// fence child is even published natively then); its bind's
+		// PreparePod then fails. Neither the bindings nor c.active is a
+		// census row: the unbound container is prepared.
+		c, _, probe := fenced(t)
+		probe.held = map[types.UID]error{app.PodUID: errors.New("container not acquired")}
+		_ = c.Refresh(ctx, readBindings(app))
+		if _, in := c.bindings[bindingKey(app)]; !in {
+			t.Fatal("the refresh did not put the container into the bindings (the test needs it)")
+		}
+		probe.preparePodError = errors.New("census refused")
+		if res, err := c.BindStarting(ctx, app, audit(c, app), deadline()); err == nil || res.Confirmed {
+			t.Fatalf("BindStarting = %+v, %v", res, err)
+		}
+		probe.preparePodError = nil
+		prepared := len(probe.podPrepared)
+		if err := c.PrepareStartingUnbound(ctx, app, deadline()); err != nil || len(probe.podPrepared) != prepared+1 || bindingKey(probe.podPrepared[prepared].Binding) != bindingKey(app) {
+			t.Fatalf("PrepareStartingUnbound = %v, candidates %+v", err, probe.podPrepared[prepared:])
+		}
+	})
 	t.Run("census refused", func(t *testing.T) {
 		c, b, probe := fenced(t)
 		probe.preparePodError = errors.New("census refused")

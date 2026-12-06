@@ -232,3 +232,64 @@ func TestS8bPreparePodCloseFailureRevokesPublication(t *testing.T) {
 		t.Fatal("a failed PreparePod left the candidate publishable")
 	}
 }
+
+// TestS8bClassifiedEvidence (CodeRabbit #1237 4818645947): Classified, the
+// evidence PrepareStartingUnbound skips its census write on, holds only for
+// a committed classification of the exact identity in the current census:
+// after a PreparePod or a full Prepare that committed the pod; not after a
+// held Prepare, a failed PreparePod, for another identity, or with a
+// refused fence.
+func TestS8bClassifiedEvidence(t *testing.T) {
+	m, f, b := testFenceManager()
+	c := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: fenceTestPlan(api.ModeAudit), Known: true, Scope: true, MayStrict: true}
+	if m.Classified(t.Context(), b) {
+		t.Fatal("classified before any census")
+	}
+	if err := m.PreparePod(t.Context(), c); err != nil || !m.Classified(t.Context(), b) {
+		t.Fatalf("after PreparePod: %v, classified %v", err, m.Classified(t.Context(), b))
+	}
+	other := b
+	other.PID++
+	if m.Classified(t.Context(), other) {
+		t.Fatal("another identity counts as classified")
+	}
+	// A full Prepare whose pod is held drops the classification.
+	m.validator = failingValidator{}
+	if held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{c}); err != nil || held[b.PodUID] == nil || m.Classified(t.Context(), b) {
+		t.Fatalf("held census: held %v, %v, classified %v", held, err, m.Classified(t.Context(), b))
+	}
+	// A failed PreparePod leaves none.
+	m.validator = fenceTestValidator{}
+	f.err = errors.New("publish failed")
+	if err := m.PreparePod(t.Context(), c); err == nil || m.Classified(t.Context(), b) {
+		t.Fatalf("failed PreparePod: %v, classified %v", err, m.Classified(t.Context(), b))
+	}
+	f.err = nil
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{c}); err != nil || !m.Classified(t.Context(), b) {
+		t.Fatalf("committed Prepare: %v, classified %v", err, m.Classified(t.Context(), b))
+	}
+	m.refusal = errors.New("not adopted")
+	if m.Classified(t.Context(), b) {
+		t.Fatal("classified under a refused fence")
+	}
+}
+
+type failingValidator struct{}
+
+func (failingValidator) Acquire(context.Context, sandboxpolicy.Binding) (igbackend.Lease, error) {
+	return nil, errors.New("container not acquired")
+}
+
+// TestS8bUnboundRowNeverWeakensStrict (CodeRabbit #1237 4818645947): the
+// unbound container's Audit row, written late over a child the fence
+// already holds Strict, keeps the child Strict.
+func TestS8bUnboundRowNeverWeakensStrict(t *testing.T) {
+	m, f, b := testFenceManager()
+	f.state = rf.PodState{PodRef: rf.PodRef{ID: 10, UIDHash: fenceHash("pod"), Revision: 2}, Fallback: rf.Strict, Children: []rf.ChildState{{ChildRef: rf.ChildRef{ID: b.CgroupID, Identity: fenceBindingID(b)}, Mode: rf.Strict}}}
+	if err := m.PreparePod(t.Context(), sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: fenceTestPlan(api.ModeAudit), Known: true, Scope: true, MayStrict: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.members) != 1 || f.members[0].Mode != rf.Strict || f.state.Fallback != rf.Strict {
+		t.Fatalf("members %+v, fallback %v: a late Audit row weakened a Strict child", f.members, f.state.Fallback)
+	}
+}

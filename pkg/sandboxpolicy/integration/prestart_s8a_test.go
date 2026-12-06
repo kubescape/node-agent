@@ -43,6 +43,8 @@ type s8aStarter struct {
 	// censused records PrepareUnbound's bindings; censusErr answers it.
 	censused  []sandboxpolicy.Binding
 	censusErr error
+	// noFence: no exec fence is configured.
+	noFence bool
 }
 
 func (f *s8aStarter) starter() *execStarter {
@@ -94,7 +96,8 @@ func (f *s8aStarter) starter() *execStarter {
 			}
 			return err
 		},
-		fenceActive: func() bool { return false },
+		fenceActive:     func() bool { return false },
+		fenceConfigured: func() bool { return !f.noFence },
 	}
 }
 
@@ -196,13 +199,27 @@ func TestS8bPrepareUnbound(t *testing.T) {
 	if err := n.PrepareUnbound(t.Context(), s8aSandbox(), s8aContainer(), "containerd", start.Add(200*time.Millisecond)); err == nil || !strings.Contains(err.Error(), "work deadline") || time.Since(start) > time.Second {
 		t.Fatalf("slow census: %v after %v", err, time.Since(start))
 	}
-	// An identity fault refuses before the census. The slow census may
-	// still run: read and write under its lock.
 	count := func() int {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		return len(f.censused)
 	}
+	// No fence configured: nil at once, even for an unsupported runtime or
+	// an unverifiable identity (CodeRabbit #1237 4818645952).
+	f.mu.Lock()
+	f.noFence = true
+	f.mu.Unlock()
+	noPID := s8aContainer()
+	noPID.Pid = 0
+	before := count()
+	if err := n.PrepareUnbound(t.Context(), s8aSandbox(), noPID, "cri-o", time.Now().Add(time.Second)); err != nil || count() != before {
+		t.Fatalf("no fence: %v, census %d", err, count()-before)
+	}
+	f.mu.Lock()
+	f.noFence = false
+	f.mu.Unlock()
+	// An identity fault refuses before the census. The slow census may
+	// still run: read and write under its lock.
 	ctr := s8aContainer()
 	ctr.Pid = 0
 	censused := count()

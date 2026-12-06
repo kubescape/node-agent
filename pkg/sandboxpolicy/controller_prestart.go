@@ -230,6 +230,13 @@ func (c *Controller) BindStarting(ctx context.Context, binding Binding, class Po
 	return res, nil
 }
 
+// ExecFenceConfigured reports whether the controller coordinates the exec
+// restart fence (options, fixed at construction): without it there is no
+// census, and PrepareStartingUnbound has nothing to do.
+func (c *Controller) ExecFenceConfigured() bool {
+	return c.options.ExecFence != nil
+}
+
 // PrepareStartingUnbound commits the exact census row of a container the
 // start gate admits without its exec bind (S8b LOW-P1: an Audit container
 // whose bind was stale twice or failed), and publishes nothing. The pod's
@@ -240,10 +247,17 @@ func (c *Controller) BindStarting(ctx context.Context, binding Binding, class Po
 // prepared the pod. With the row it is classified as itself (Audit, or Off
 // when no exec policy selects it). The row is the current configuration's
 // classification of the container: no staleness check, since nothing is
-// published. Nothing to do without the exec fence, or when the container's
-// bind already got past PreparePod (it is in the controller's bindings).
-// An error commits nothing of it (the caller still admits an Audit
-// container and reports it).
+// published. Nothing to do without the exec fence, or when the fence's
+// current census already holds a committed classification of this exact
+// identity (ExecFence.Classified: its bind's PreparePod, or a full Prepare
+// of a pod that was not held); preparing it again would reset its native
+// receipt. Membership in c.bindings or c.active is no evidence (CodeRabbit
+// #1237 4818645947): Refresh sets c.bindings before its census, which may
+// be held for the pod, and a held pod's binding with no fence child is
+// published natively without a census row. A write here never weakens a
+// Strict row: the fence keeps a child's last-good Strict class against a
+// weaker one. An error commits nothing of it (the caller still admits an
+// Audit container and reports it).
 func (c *Controller) PrepareStartingUnbound(ctx context.Context, binding Binding, deadline time.Time) error {
 	// Without the fence there is no fallback to keep the container out of:
 	// return before the lock, so a refresh holding it never turns this into
@@ -269,7 +283,7 @@ func (c *Controller) PrepareStartingUnbound(ctx context.Context, binding Binding
 	}
 	key := bindingKey(binding)
 	binding = next[key]
-	if _, bound := c.bindings[key]; bound {
+	if c.options.ExecFence.Classified(ctx, binding) {
 		return nil
 	}
 	for other, b := range c.bindings {

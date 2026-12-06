@@ -1140,6 +1140,22 @@ func (m *ExecFenceManager) NativeOnly(_ context.Context, b sandboxpolicy.Binding
 	return native == nil || native.pod == 0
 }
 
+// Classified is sandboxpolicy.ExecFence.Classified: the current census
+// holds a classification of the binding (m.bindings), or proves it Off in
+// an unscoped pod (m.unmarked). Both are reset by a full Prepare, kept
+// only for pods it committed, and dropped by a failed PreparePod.
+func (m *ExecFenceManager) Classified(_ context.Context, b sandboxpolicy.Binding) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refusal != nil {
+		return false
+	}
+	key := fenceBindingID(b)
+	_, classified := m.bindings[key]
+	_, unmarked := m.unmarked[key]
+	return classified || unmarked
+}
+
 func (m *ExecFenceManager) Deactivate(_ context.Context, b sandboxpolicy.Binding) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

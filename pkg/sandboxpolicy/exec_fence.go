@@ -205,6 +205,12 @@ type ExecFence interface {
 	// its pod's census was held and never given a child since. A route of
 	// such a binding was never handed over. False when unknown.
 	NativeOnly(context.Context, Binding) bool
+	// Classified reports whether the current census holds a committed
+	// classification of the binding's exact identity: its row was committed
+	// by the last full Prepare (a pod that was not held) or by a PreparePod
+	// since. A held census, a failed PreparePod or a refused fence gives
+	// false. PrepareStartingUnbound skips its census write only on it.
+	Classified(context.Context, Binding) bool
 }
 
 // execPlanner is a Backend that gives its exec backend a plan derived from

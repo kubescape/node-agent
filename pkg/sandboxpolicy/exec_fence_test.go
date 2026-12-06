@@ -151,6 +151,17 @@ func (p *reconcileFenceProbe) Refence(_ context.Context, b Binding) error {
 	return p.refenceError
 }
 
+// Classified: a candidate of this identity was prepared (PreparePod, or
+// Prepare for a pod that is not held).
+func (p *reconcileFenceProbe) Classified(_ context.Context, b Binding) bool {
+	for _, c := range p.prepared {
+		if bindingKey(c.Binding) == bindingKey(b) && p.held[c.Binding.PodUID] == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *reconcileFenceProbe) Deactivate(_ context.Context, b Binding) error {
 	p.deactivated = append(p.deactivated, b.ContainerID)
 	return nil
