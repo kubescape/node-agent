@@ -9,13 +9,6 @@ import (
 	"time"
 )
 
-// ErrBindStartingNeedsFenceCensus refuses a prestart exec bind while the
-// controller coordinates the exec restart fence: the fence's census of the
-// pod must be committed first (its per-pod prepare, S8b). Without it the
-// fence refuses the publication (no exact prepared exec classification) and
-// holds exec, so nothing could be confirmed.
-var ErrBindStartingNeedsFenceCensus = errors.New("exec bind before start with the exec restart fence needs the fence's per-pod census (not in this build)")
-
 // StartingResult is BindStarting's outcome.
 type StartingResult struct {
 	// Confirmed: the exec section committed the binding's exec plan
@@ -27,6 +20,11 @@ type StartingResult struct {
 	// Reason is the Ready reason of a refused binding when the backend gave
 	// one (for example ExecBindingCapacityExhausted or ExecBindingTerminal).
 	Reason string
+	// Prepare, Publish and Attest are how long the fence's per-pod census
+	// commit, the publication (with the fence's attested handover) and the
+	// post-bind attestation took (zero when not reached), for the start
+	// gate's timing evidence against the NRI request timeout.
+	Prepare, Publish, Attest time.Duration
 	// NotSelected: no exec policy selects this container (the pod has exec
 	// rules for another of its containers), decided from the controller's
 	// own policy selection with every in-scope policy valid. Nothing is
@@ -59,6 +57,16 @@ func lockBy(ctx context.Context, mu *sync.Mutex, deadline time.Time) error {
 // caller keeps the binding in the snapshot (its prestart registry), so a
 // reconcile never withdraws it as pending.
 //
+// With the exec restart fence (S8b) the order is: the fence's census of
+// this container (ExecFence.PreparePod), then the publication, whose
+// fence handover (VerifyAndMove) attests the committed native generation
+// and moves the fence child to it, then a read-only attestation of the
+// exec route, then the reply. A container no exec policy selects is still
+// prepared, as Off, before NotSelected: in a pod with exec scope a child
+// missing from the census stays under the pod's (Strict) fallback, which
+// the fence denies. Any missed step leaves a Strict child unbound, which
+// the fence denies too (fail-closed).
+//
 // Every step is bounded by deadline. Any fault returns an error and an
 // unconfirmed result; the caller refuses a Strict container on it.
 func (c *Controller) BindStarting(ctx context.Context, binding Binding, deadline time.Time) (StartingResult, error) {
@@ -73,8 +81,6 @@ func (c *Controller) BindStarting(ctx context.Context, binding Binding, deadline
 		return StartingResult{}, errors.New("the controller stopped (agent shutdown)")
 	case c.configError != nil:
 		return StartingResult{}, fmt.Errorf("policy configuration unavailable: %w", c.configError)
-	case c.options.ExecFence != nil:
-		return StartingResult{}, ErrBindStartingNeedsFenceCensus
 	}
 	next, err := validatedBindings([]Binding{binding})
 	if err != nil {
@@ -102,25 +108,81 @@ func (c *Controller) BindStarting(ctx context.Context, binding Binding, deadline
 		return StartingResult{}, fmt.Errorf("the container's policies do not compile: %w", prepared.err)
 	case len(prepared.selected) > MaxPoliciesPerBinding:
 		return StartingResult{}, fmt.Errorf("binding exceeds %d policies", MaxPoliciesPerBinding)
-	case !slices.ContainsFunc(prepared.selected, desiredPolicy.hasExec):
-		return StartingResult{NotSelected: true}, nil
-	case len(prepared.plan.Policies) == 0 || len(c.execPlan(prepared.plan).Policies) == 0:
+	}
+	selected := slices.ContainsFunc(prepared.selected, desiredPolicy.hasExec)
+	if selected && (len(prepared.plan.Policies) == 0 || len(c.execPlan(prepared.plan).Policies) == 0) {
 		return StartingResult{}, errors.New("an exec policy selects the container, but its exec plan is empty")
+	}
+	var res StartingResult
+	if c.options.ExecFence != nil {
+		candidate := fenceCandidate(binding, prepared, c.execPlan(prepared.plan), built.policies)
+		if !candidate.Known {
+			return res, errors.New("the container's exec classification is unknown")
+		}
+		start := time.Now()
+		err := c.options.ExecFence.PreparePod(ctx, candidate)
+		res.Prepare = time.Since(start)
+		if err != nil {
+			return res, fmt.Errorf("exec fence census of the container not committed: %w", err)
+		}
+	}
+	if !selected {
+		res.NotSelected = true
+		return res, nil
 	}
 	c.bindings[key] = binding
 	var exec ExecSectionResult
-	if err := c.replaceExec(ctx, binding, prepared.plan, nil, &exec); err != nil {
-		reason, _, _ := unavailableReason(err)
-		return StartingResult{Reason: reason}, err
+	start := time.Now()
+	err = c.replaceExec(ctx, binding, prepared.plan, nil, &exec)
+	res.Publish = time.Since(start)
+	if err != nil {
+		res.Reason, _, _ = unavailableReason(err)
+		return res, err
 	}
 	installed, owned := c.active[key]
 	switch {
 	case !exec.Committed || exec.Held || exec.Unconfirmed:
-		return StartingResult{}, fmt.Errorf("the exec route was not committed (committed %t, held %t, unconfirmed %t)", exec.Committed, exec.Held, exec.Unconfirmed)
+		return res, fmt.Errorf("the exec route was not committed (committed %t, held %t, unconfirmed %t)", exec.Committed, exec.Held, exec.Unconfirmed)
 	case !owned || installed.plan.Revision != prepared.plan.Revision || installed.protectionUnconfirmed:
-		return StartingResult{}, errors.New("the controller does not own the binding at the published revision")
-	case ctx.Err() != nil:
-		return StartingResult{}, fmt.Errorf("the work deadline passed: %w", ctx.Err())
+		return res, errors.New("the controller does not own the binding at the published revision")
 	}
-	return StartingResult{Confirmed: true}, nil
+	start = time.Now()
+	err = c.attestExec(ctx, installed)
+	res.Attest = time.Since(start)
+	if err != nil {
+		return res, fmt.Errorf("the exec route did not attest after the bind: %w", err)
+	}
+	if ctx.Err() != nil {
+		return res, fmt.Errorf("the work deadline passed: %w", ctx.Err())
+	}
+	res.Confirmed = true
+	return res, nil
+}
+
+// attestExec is the read-only attestation of the exec route of an owned
+// binding after its publication (the exec section's attester with a
+// section backend, else the backend's). A failure marks the binding
+// unconfirmed and, with the fence, refences its child (a Strict child then
+// denies every exec until a route attests again).
+func (c *Controller) attestExec(ctx context.Context, owned installed) error {
+	var err error
+	switch backend := c.backend.(type) {
+	case execSections:
+		err = backend.AttestExec(ctx, owned.binding)
+	case ProtectionAttester:
+		err = backend.Attest(ctx, owned.binding, owned.plan.Revision)
+	default:
+		err = errors.New("backend does not support read-only protection attestation")
+	}
+	if err == nil {
+		return nil
+	}
+	owned.protectionUnconfirmed = true
+	c.active[bindingKey(owned.binding)] = owned
+	if c.options.ExecFence != nil {
+		if refErr := c.options.ExecFence.Refence(ctx, owned.binding); refErr != nil {
+			err = errors.Join(err, &execRefenceError{refErr})
+		}
+	}
+	return err
 }

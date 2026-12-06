@@ -14,6 +14,7 @@ import (
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
 )
@@ -402,7 +403,7 @@ func TestS8aSnapshotSettlesPrestart(t *testing.T) {
 // bound across refreshes while the API has not reported its container
 // Running; once the runtime removes it, the next refresh withdraws it.
 func TestS8aRefreshNeverWithdrawsPrestart(t *testing.T) {
-	s, b := testService(t)
+	s, b := attestedTestService(t)
 	pod, namespace, binding, _ := s8aSnapshotFixture()
 	if err := s.Controller.InitialSync(t.Context()); err != nil {
 		t.Fatal(err)
@@ -461,7 +462,7 @@ func TestS8aSettleRequiresSameIdentity(t *testing.T) {
 // prestart binding the refresh still applies the rest: the contradicted
 // binding is neither withdrawn nor confirmed, and a new healthy one binds.
 func TestS8aRefreshMismatchDoesNotStall(t *testing.T) {
-	s, b := testService(t)
+	s, b := attestedTestService(t)
 	pod, namespace, containers := bindingFixtures()
 	pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses, pod.Status.EphemeralContainerStatuses = nil, nil, nil
 	app := containers[0]
@@ -519,4 +520,26 @@ func TestS8aBindExecNotSelected(t *testing.T) {
 	if err != nil || !res.NotSelected || res.Confirmed || s.prestart.len() != 0 {
 		t.Fatalf("BindExec = %+v, %v; registry %d", res, err, s.prestart.len())
 	}
+}
+
+// attestingServiceBackend is serviceTestBackend with a read-only
+// attestation that passes (S8b: a bind confirms only after the exec route
+// attests; a backend without attestation is refused).
+type attestingServiceBackend struct{ *serviceTestBackend }
+
+func (attestingServiceBackend) Attest(context.Context, sandboxpolicy.Binding, string) error {
+	return nil
+}
+
+// attestedTestService is testService whose controller's backend attests.
+func attestedTestService(t *testing.T) (*Service, *serviceTestBackend) {
+	t.Helper()
+	s, b := testService(t)
+	controller, err := sandboxpolicy.NewController(s.options.Dynamic, attestingServiceBackend{b}, nil, nil, sandboxpolicy.Options{Node: api.NodeReference{Name: "node", UID: "node-uid"}, AgentNamespace: "agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Controller = controller
+	s.backend = attestingServiceBackend{b}
+	return s, b
 }

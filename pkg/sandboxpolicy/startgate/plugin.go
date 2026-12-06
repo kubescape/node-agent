@@ -474,10 +474,9 @@ func stale(results []sandboxpolicy.PodSectionResult, err error) bool {
 // these. fenceActive is Gate.ExecFenceActive.
 //
 // A Strict pod with exec rules and no section a pod mark holds stays
-// refused (D1) even with the fence active: its exec binding alone holds it
-// from StartContainer on, and the rules that admit it (the refresh's unmark
-// and the Synchronize proof, which both treat it as not Strict today) are
-// S8b's.
+// refused (D1) even with the fence active (owner ruling for S8b): the
+// refresh's unmark and the Synchronize proof treat such a pod as not
+// Strict, and are not changed.
 //
 // The start gate never covers http: no pod mark holds it, and the gateway
 // binds a pod after it starts. An enforce policy whose only section is http

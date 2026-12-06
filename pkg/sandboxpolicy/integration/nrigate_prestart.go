@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/containerd/nri/pkg/api"
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
@@ -193,6 +195,8 @@ func (n *nriGate) BindExec(ctx context.Context, sb startgate.Sandbox, ctr *api.C
 	case <-timer.C:
 		return startgate.ExecBindResult{}, errors.New("the exec bind did not answer by the work deadline")
 	}
+	// Timing evidence (S9 measures the bind against the NRI timeout).
+	logger.L().Debug("sandbox start gate: exec bind before start", helpers.String("container", b.ContainerID), helpers.String("fencePrepare", o.res.Prepare.String()), helpers.String("publish", o.res.Publish.String()), helpers.String("attest", o.res.Attest.String()), helpers.Error(o.err))
 	if o.err != nil {
 		return startgate.ExecBindResult{Reason: o.res.Reason}, o.err
 	}
