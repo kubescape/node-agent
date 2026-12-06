@@ -52,6 +52,8 @@ func readyNRIGate(t *testing.T, s *Service, backend *nriTestBackend) *nriGate {
 	}
 	n.alive = func(pid uint32) bool { return pid == 42 || pid == 43 }
 	n.restartSurvival = func() bool { return true }
+	// The lifetime lock (L2) is held (its refusals: section_lift_linux_test.go).
+	n.lifetimeLock = func() error { return nil }
 	s.pods.Start(t.Context().Done())
 	s.pods.WaitForCacheSync(t.Context().Done())
 	return n

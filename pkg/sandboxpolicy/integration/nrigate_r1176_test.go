@@ -125,10 +125,10 @@ func TestR1176StatusKeepsTheEvictionNotice(t *testing.T) {
 // sandboxpolicy.ErrPinnedSetsKept, which the start gate's read-back refuses
 // on (CodeRabbit #1176 4810415632).
 func TestR1176KeptPinsSaySo(t *testing.T) {
-	if err := keptPins(errors.New("BPF LSM off"), true); !errors.Is(err, sandboxpolicy.ErrPinnedSetsKept) {
+	if err := keptPins(sandboxpolicy.SectionPrivilege, errors.New("BPF LSM off"), true); !errors.Is(err, sandboxpolicy.ErrPinnedSetsKept) {
 		t.Fatalf("kept: %v", err)
 	}
-	if err := keptPins(errors.New("BPF LSM off"), false); errors.Is(err, sandboxpolicy.ErrPinnedSetsKept) {
+	if err := keptPins(sandboxpolicy.SectionPrivilege, errors.New("BPF LSM off"), false); errors.Is(err, sandboxpolicy.ErrPinnedSetsKept) {
 		t.Fatalf("not kept: %v", err)
 	}
 }

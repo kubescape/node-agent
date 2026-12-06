@@ -643,7 +643,11 @@ func main() {
 			}
 			sandboxService = service
 		}, sandboxTracerDelayBound)
-	} else if err := sandboxintegration.RemoveRestartPins(); err != nil {
+	} else if err := sandboxintegration.RemoveRestartPinsFeatureOff(); errors.Is(err, sandboxintegration.ErrRestartPinsKept) {
+		// With the start gate built, only an authorized fence retirement
+		// lifts a previous run's pinned sets.
+		logger.L().Ctx(ctx).Warning("sandbox policy off: restart pins kept", helpers.Error(err))
+	} else if err != nil {
 		// A previous run with the feature on may have left enforcement pinned.
 		logger.L().Ctx(ctx).Error("removing sandbox restart pins", helpers.Error(err))
 	}

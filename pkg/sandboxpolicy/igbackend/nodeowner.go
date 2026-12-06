@@ -660,6 +660,9 @@ type nodeOwner[C any] struct {
 	// survivalOff: restart survival is off for this run because the boot
 	// id or the pinned sets could not be read; the sets are kept.
 	survivalOff error
+	// pinStopped is the stop-pinning latch (StopPinning): no pin site
+	// creates or rewrites a pinned set or state map after it is set.
+	pinStopped bool
 	// orphans are the published slots of the state that no combination of
 	// the owner holds (an earlier instance published them); the sweep frees
 	// them.

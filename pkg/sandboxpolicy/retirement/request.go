@@ -83,6 +83,10 @@ const (
 	ReasonRetireFailed        = "RetireFailed"
 	ReasonStatusWritePending  = "StatusWritePending"
 	ReasonAlreadyRetired      = "AlreadyRetired"
+	// ReasonSectionLiftFailed: Config.AfterRetire (the start gate's
+	// section lift) failed; retried, never Retired or NoGraph until it
+	// succeeds.
+	ReasonSectionLiftFailed = "SectionLiftFailed"
 )
 
 // Spec is the immutable request spec (written once by the hook).
