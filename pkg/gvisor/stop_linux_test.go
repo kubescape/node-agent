@@ -28,7 +28,7 @@ func handshaken(t *testing.T, path string) int {
 	t.Helper()
 	fd := connectReceiver(t, path)
 	sendPacket(t, fd, []byte{8, 1})
-	if _, err := unix.Read(fd, make([]byte, 32)); err != nil {
+	if _, err := readRetry(fd, make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
 	return fd

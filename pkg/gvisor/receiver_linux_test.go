@@ -44,7 +44,7 @@ func TestReceiverVerifiesIdentityAndDropsSensitiveFields(t *testing.T) {
 	handshake = protowire.AppendVarint(handshake, 1)
 	sendPacket(t, fd, handshake)
 	buffer := make([]byte, 32)
-	if _, err := unix.Read(fd, buffer); err != nil {
+	if _, err := readRetry(fd, buffer); err != nil {
 		t.Fatalf("handshake reply: %v", err)
 	}
 	sendPacket(t, fd, startFrame("unknown-container", "unknown-container", canary))
@@ -98,7 +98,7 @@ func TestReceiverKeepsConcurrentConnectionsSeparate(t *testing.T) {
 		handshake = protowire.AppendVarint(handshake, 1)
 		sendPacket(t, fd, handshake)
 		buffer := make([]byte, 32)
-		if _, err := unix.Read(fd, buffer); err != nil {
+		if _, err := readRetry(fd, buffer); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -177,7 +177,7 @@ func connectReceiver(t *testing.T, path string) int {
 
 func sendPacket(t *testing.T, fd int, packet []byte) {
 	t.Helper()
-	if _, err := unix.SendmsgN(fd, packet, nil, nil, 0); err != nil {
+	if _, err := sendRetry(fd, packet); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -194,7 +194,7 @@ func TestReceiverCountsInvalidFrameWithoutRetainingPayload(t *testing.T) {
 	go func() { done <- receiver.Run(ctx) }()
 	fd := connectReceiver(t, receiver.SocketPath)
 	sendPacket(t, fd, []byte{8, 1})
-	if _, err := unix.Read(fd, make([]byte, 32)); err != nil {
+	if _, err := readRetry(fd, make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
 	const canary = "DIAGNOSTICS_MUST_NOT_RETAIN_THIS"
@@ -242,7 +242,7 @@ func TestReceiverReportsQueueLoss(t *testing.T) {
 	fd := connectReceiver(t, receiver.SocketPath)
 	defer unix.Close(fd)
 	sendPacket(t, fd, []byte{8, 1})
-	if _, err := unix.Read(fd, make([]byte, 32)); err != nil {
+	if _, err := readRetry(fd, make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
 	sendPacket(t, fd, startFrame("known", "known", "private"))
@@ -265,5 +265,27 @@ func TestReceiverReportsQueueLoss(t *testing.T) {
 	stats := receiver.Stats()
 	if stats.QueueDrops != 2 || stats.VerifiedStarts != perConnectionQueue+3 || stats.CallbacksCompleted != 1 || stats.CanceledStarts != perConnectionQueue {
 		t.Fatalf("queue loss not accounted for: %+v", stats)
+	}
+}
+
+// readRetry reads from a test client socket, retrying EINTR. A read on a
+// socket with SO_RCVTIMEO is not restarted after a signal (socket(7)), and
+// the Go runtime's preemption signals can land during it on a loaded runner.
+func readRetry(fd int, p []byte) (int, error) {
+	for {
+		n, err := unix.Read(fd, p)
+		if err != unix.EINTR {
+			return n, err
+		}
+	}
+}
+
+// sendRetry sends one packet from a test client socket, retrying EINTR.
+func sendRetry(fd int, p []byte) (int, error) {
+	for {
+		n, err := unix.SendmsgN(fd, p, nil, nil, 0)
+		if err != unix.EINTR {
+			return n, err
+		}
 	}
 }
