@@ -86,6 +86,13 @@ type BindingPendingError struct {
 	// value differs from the number kept, it reports a copy with Kept set to
 	// that number, under the snapshot's message prefix.
 	Kept int
+	// Mismatched holds the start gate's bindings registered before start
+	// (S8a) whose identity the container collection or the API contradicts.
+	// Each stays in the snapshot at its registered identity (never withdrawn
+	// as pending; whether a route of it is installed is the backend's to
+	// attest), is counted in Containers, so no policy reports Ready, and
+	// stays in the prestart registry; the rest of the snapshot applies.
+	Mismatched []Binding
 }
 
 // Keeps reports whether b's exact runtime identity is a pending or an
@@ -111,6 +118,9 @@ func (e *BindingPendingError) Error() string {
 	}
 	if other := len(e.Unclaimed) - e.Kept; other > 0 {
 		message += fmt.Sprintf("; %d other live container(s) in their kubelet pod cgroup claimed by no pod, holding no binding", other)
+	}
+	for _, b := range e.Mismatched {
+		message += fmt.Sprintf("; container %s://%s (%s/%s %s) contradicts the identity the start gate registered for it (not reported protected)", b.Runtime, b.ContainerID, b.Namespace, b.PodName, b.ContainerName)
 	}
 	return message
 }

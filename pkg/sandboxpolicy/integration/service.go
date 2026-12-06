@@ -205,6 +205,15 @@ type Service struct {
 	// health is the shared engine's node health (nil for other engines).
 	health    sharedHealth
 	execFence *ExecFenceManager
+	// prestart holds the exec bindings the start gate made before their
+	// task started (S8a); execStart binds them (nil unless the start gate
+	// is enabled). fullSource is the exec lease source (its prestart
+	// predicate is set with the start gate), nodeStarter the shared engine
+	// the gate starts eagerly (nil for other engines).
+	prestart    prestartRegistry
+	execStart   *execStarter
+	fullSource  *igbackend.ContainerdFullSource
+	nodeStarter interface{ StartNode(context.Context) error }
 	// nodeUID is this node's UID (fence retirement entries).
 	nodeUID     types.UID
 	fenceClosed bool
@@ -358,6 +367,8 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
 	}
 	s.health, _ = engine.(sharedHealth)
+	s.nodeStarter, _ = engine.(interface{ StartNode(context.Context) error })
+	s.fullSource = source
 	full, err := igbackend.NewFull(engine, source, sandboxpolicy.MappingVerdictSplit{Exec: s.exporter, Mapping: s.mappingExporter}, s.report)
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx))
@@ -693,8 +704,8 @@ func guardNativeChanges(fence *ExecFenceManager, full nativeFenceGuarded) error 
 // is used only with an adopted fence; otherwise bindings are snapshotted as
 // with a dormant fence.
 var (
-	snapshotSelectedFenceBindings = SnapshotSelectedFenceBindings
-	snapshotSelectedBindings      = SnapshotSelectedBindings
+	snapshotSelectedFenceBindings = snapshotSelectedFenceBindingsPrestart
+	snapshotSelectedBindings      = snapshotSelectedBindingsPrestart
 )
 
 // productEngine builds the product engine when the fence attached or when
@@ -920,9 +931,17 @@ func (s *Service) Start(ctx context.Context) error {
 		cancelSync()
 	}
 	// The NRI start gate registers once its preconditions hold (informers
-	// synced among them). Nil unless EnableNRIStartGate ran.
+	// synced among them). Nil unless EnableNRIStartGate ran. The shared
+	// exec node starts first (S8a): a bind at StartContainer must not pay
+	// its BPF load inside the runtime's NRI request timeout. A failed start
+	// is reported; the binds then fail (Strict refused, Audit reported).
 	if plugin := s.nriPlugin.Load(); plugin != nil {
 		go func() {
+			if s.nodeStarter != nil {
+				if err := s.nodeStarter.StartNode(runCtx); err != nil {
+					s.report(fmt.Errorf("start gate: the shared exec node did not start eagerly: %w", err))
+				}
+			}
 			if err := plugin.Run(runCtx); err != nil {
 				s.report(err)
 			}
@@ -1042,13 +1061,22 @@ func (s *Service) refresh(ctx context.Context) {
 		s.hintMu.Unlock()
 		var bindings []sandboxpolicy.Binding
 		var err error
+		var view *prestartView
 		if s.snapshot != nil {
 			bindings, err = s.snapshot(ctx)
-		} else if s.execFence != nil && s.execFence.Adopted() {
-			census, censusErr := snapshotSelectedFenceBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected)
-			bindings, err = census.Members, censusErr
 		} else {
-			bindings, err = snapshotSelectedBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected)
+			// The start gate's bindings made before start (S8a) are
+			// correlated as Running ones; those the API now reports
+			// Running or exited leave the registry, after the index below
+			// holds them (resolveBinding reads the registry, then the index
+			// again: one of them always has the binding).
+			view = s.prestart.view(cgroupGoneFor(s.podCgroupID))
+			if s.execFence != nil && s.execFence.Adopted() {
+				census, censusErr := snapshotSelectedFenceBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected, view)
+				bindings, err = census.Members, censusErr
+			} else {
+				bindings, err = snapshotSelectedBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected, view)
+			}
 		}
 		var pending *sandboxpolicy.BindingPendingError
 		if errors.As(err, &pending) && bindings != nil {
@@ -1083,6 +1111,9 @@ func (s *Service) refresh(ctx context.Context) {
 			s.cgroups[b.CgroupID] = b
 		}
 		s.mu.Unlock()
+		if view != nil {
+			s.prestart.remove(view.settled...)
+		}
 		snapshot, snapshotComplete = bindings, err == nil
 		return bindings, err
 	})
@@ -1878,16 +1909,47 @@ func (s *Service) queueRefresh() {
 }
 
 func (s *Service) resolveBinding(v sandboxpolicy.Verdict) (sandboxpolicy.Binding, bool) {
+	matches := func(b sandboxpolicy.Binding) bool {
+		return b.CgroupID == v.CgroupID && b.PodUID == v.PodUID && b.PID == v.BindingPID && b.MountNamespace == v.MountNamespace
+	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	b, ok := s.bindings[v.ContainerID]
-	return b, ok && b.CgroupID == v.CgroupID && b.PodUID == v.PodUID && b.PID == v.BindingPID && b.MountNamespace == v.MountNamespace
+	s.mu.RUnlock()
+	if ok && matches(b) {
+		return b, true
+	}
+	// A container bound at StartContainer (S8a) runs, and its exec verdicts
+	// arrive, before a refresh indexes it: the start gate's registry
+	// resolves it, with the same identity check. s.mu is released first.
+	if p, found := s.prestart.lookup(prestartKey(sandboxpolicy.Binding{Runtime: execStartRuntime, ContainerID: v.ContainerID})); found && matches(p) {
+		return p, true
+	}
+	// A refresh may have indexed it and left the registry between the two
+	// reads (it indexes first, then removes): read the index again.
+	s.mu.RLock()
+	b, ok = s.bindings[v.ContainerID]
+	s.mu.RUnlock()
+	return b, ok && matches(b)
 }
 
 // resolveCgroup finds the container or pod binding of a section verdict.
 func (s *Service) resolveCgroup(id uint64) (sandboxpolicy.Binding, bool) {
 	s.mu.RLock()
 	b, ok := s.cgroups[id]
+	if !ok {
+		b, ok = s.podCgroups[id]
+	}
+	s.mu.RUnlock()
+	if ok {
+		return b, true
+	}
+	// A container bound at StartContainer (S8a), before a refresh indexes it;
+	// then the index again (a refresh indexes before it removes it).
+	if p, found := s.prestart.byCgroup(id); found {
+		return p, true
+	}
+	s.mu.RLock()
+	b, ok = s.cgroups[id]
 	if !ok {
 		b, ok = s.podCgroups[id]
 	}

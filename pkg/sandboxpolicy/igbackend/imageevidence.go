@@ -41,13 +41,17 @@ type containerdImageEvidence struct {
 	RuntimeName                                    string
 	SandboxID, PodUID, PodNamespace                string
 	PID                                            uint32
-	Running                                        bool
-	Spec                                           *specs.Spec
-	SandboxSpec                                    *specs.Spec // authenticated CRI sandbox OCI spec, not annotations
-	DiffIDs                                        []digest.Digest
-	Active                                         snapshots.Info
-	Parents                                        []snapshots.Info // nearest committed parent first
-	Mounts                                         []mount.Mount
+	// Running and Created are the task status. They are not hashed
+	// (evidenceHash): a prestart lease (S8a) is taken while the task is
+	// Created and must survive its start; every check validates them.
+	Running     bool `json:"-"`
+	Created     bool `json:"-"`
+	Spec        *specs.Spec
+	SandboxSpec *specs.Spec // authenticated CRI sandbox OCI spec, not annotations
+	DiffIDs     []digest.Digest
+	Active      snapshots.Info
+	Parents     []snapshots.Info // nearest committed parent first
+	Mounts      []mount.Mount
 }
 type containerdImageSource struct{ client *containerd.Client }
 
@@ -129,7 +133,7 @@ func (s *containerdImageSource) Evidence(ctx context.Context, id string) (contai
 	if err != nil {
 		return result, err
 	}
-	result = containerdImageEvidence{Namespace: "k8s.io", ID: info.ID, Image: info.Image, RuntimeName: info.Runtime.Name, Snapshotter: info.Snapshotter, SnapshotKey: info.SnapshotKey, PID: task.Pid(), Running: status.Status == containerd.Running, Spec: spec, DiffIDs: diffs, Active: active, Mounts: mounts}
+	result = containerdImageEvidence{Namespace: "k8s.io", ID: info.ID, Image: info.Image, RuntimeName: info.Runtime.Name, Snapshotter: info.Snapshotter, SnapshotKey: info.SnapshotKey, PID: task.Pid(), Running: status.Status == containerd.Running, Created: status.Status == containerd.Created, Spec: spec, DiffIDs: diffs, Active: active, Mounts: mounts}
 	if info.Labels["io.cri-containerd.kind"] == "container" {
 		extension := info.Extensions["io.cri-containerd.container.metadata"]
 		if extension == nil {
@@ -948,8 +952,17 @@ func containsEvidence(values []string, target string) bool {
 	return false
 }
 func validateContainerdEvidence(e containerdImageEvidence, id string, pid uint32) (overlayEvidence, error) {
+	return validateContainerdEvidenceAt(e, id, pid, false)
+}
+
+// validateContainerdEvidenceAt is validateContainerdEvidence; prestart (S8a:
+// a binding made at NRI StartContainer, before the task starts) also accepts
+// a Created task. Every other check is the same: the task PID must be pid
+// (the NRI init PID), and a stopped or paused task is refused either way.
+func validateContainerdEvidenceAt(e containerdImageEvidence, id string, pid uint32, prestart bool) (overlayEvidence, error) {
 	var empty overlayEvidence
-	if !fullContainerID(id) || e.ID != id || e.Namespace != "k8s.io" || e.PID != pid || pid == 0 || !e.Running || e.Image == "" {
+	live := e.Running || prestart && e.Created
+	if !fullContainerID(id) || e.ID != id || e.Namespace != "k8s.io" || e.PID != pid || pid == 0 || !live || e.Image == "" {
 		return empty, fmt.Errorf("runtime container/task identity mismatch")
 	}
 	if e.SandboxID != "" && (!fullContainerID(e.SandboxID) || e.PodUID == "" || e.PodNamespace == "" || e.Spec == nil || e.Spec.Annotations["io.kubernetes.cri.sandbox-id"] != e.SandboxID || e.Spec.Annotations["io.kubernetes.cri.container-type"] != "container") {
@@ -1480,8 +1493,11 @@ type trustedImageLease struct {
 	rootEvidence processRootEvidence
 	evidenceHash [32]byte
 	sameFS       bool // upper and lowers on one filesystem: the kernel disables xino
-	failure      error
-	closed       bool
+	// prestart: acquired for a Created task (acquireImageEvidenceAt); every
+	// check then accepts Created or Running.
+	prestart bool
+	failure  error
+	closed   bool
 }
 
 func evidenceHash(e containerdImageEvidence) ([32]byte, error) {
@@ -1494,6 +1510,13 @@ func evidenceHash(e containerdImageEvidence) ([32]byte, error) {
 // support for Docker, unvalidated bind aliases, redirected/data-only/nested overlay lowers,
 // pivoted roots, shared PID/mount namespaces or arbitrary runtime layouts.
 func acquireImageEvidence(ctx context.Context, source imageEvidenceSource, process *linuxLease, hostRoot string, limits ImageIndexLimits) (*trustedImageLease, error) {
+	return acquireImageEvidenceAt(ctx, source, process, hostRoot, limits, false)
+}
+
+// acquireImageEvidenceAt is acquireImageEvidence; prestart accepts a Created
+// task (validateContainerdEvidenceAt), at acquisition and at every later
+// check, so the lease survives the init's exec into the entrypoint.
+func acquireImageEvidenceAt(ctx context.Context, source imageEvidenceSource, process *linuxLease, hostRoot string, limits ImageIndexLimits, prestart bool) (*trustedImageLease, error) {
 	if source == nil || process == nil || process.identity.Runtime != "containerd" {
 		return nil, fmt.Errorf("trusted containerd process lease required")
 	}
@@ -1507,7 +1530,7 @@ func acquireImageEvidence(ctx context.Context, source imageEvidenceSource, proce
 	if err := validateEvidencePodIdentity(evidence, process); err != nil {
 		return nil, err
 	}
-	overlay, err := validateContainerdEvidence(evidence, process.identity.ContainerID, process.identity.PID)
+	overlay, err := validateContainerdEvidenceAt(evidence, process.identity.ContainerID, process.identity.PID, prestart)
 	if err != nil {
 		return nil, err
 	}
@@ -1515,7 +1538,7 @@ func acquireImageEvidence(ctx context.Context, source imageEvidenceSource, proce
 	if err != nil {
 		return nil, err
 	}
-	lease := &trustedImageLease{source: source, process: process, root: root, rootEvidence: observed}
+	lease := &trustedImageLease{source: source, process: process, root: root, rootEvidence: observed, prestart: prestart}
 	fail := func(err error) (*trustedImageLease, error) { return nil, errors.Join(err, lease.Close()) }
 	if !sameOverlay(overlay, observed.Overlay) {
 		return fail(fmt.Errorf("runtime snapshot does not match pinned process root"))
@@ -1588,7 +1611,7 @@ func (l *trustedImageLease) check(ctx context.Context) error {
 	if err = validateEvidencePodIdentity(evidence, l.process); err != nil {
 		return err
 	}
-	if _, err = validateContainerdEvidence(evidence, l.process.identity.ContainerID, l.process.identity.PID); err != nil {
+	if _, err = validateContainerdEvidenceAt(evidence, l.process.identity.ContainerID, l.process.identity.PID, l.prestart); err != nil {
 		return err
 	}
 	sum, err := evidenceHash(evidence)
