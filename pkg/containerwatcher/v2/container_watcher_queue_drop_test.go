@@ -149,3 +149,18 @@ func TestFinishQueueAccounting_WaitsForProcessingLoop(t *testing.T) {
 	}
 	assert.Equal(t, []string{"c1"}, spy.dropped)
 }
+
+func TestEbpfEventsDropped_CountsQueueOverflow(t *testing.T) {
+	cw, _, _ := newDropAccountingWatcher(t, 1)
+	require.Equal(t, uint64(0), cw.EbpfEventsDropped())
+
+	cw.orderedEventQueue.AddEventDirect(utils.ExecveEventType, &utils.StructEvent{Timestamp: 1}, "kept", 1)
+	for range 3 {
+		cw.orderedEventQueue.AddEventDirect(utils.ExecveEventType, &utils.StructEvent{Timestamp: 2}, "c1", 1)
+	}
+	cw.accountQueueDrops()
+	require.Equal(t, uint64(3), cw.EbpfEventsDropped())
+
+	cw.accountQueueDrops()
+	require.Equal(t, uint64(3), cw.EbpfEventsDropped(), "a drain with no new drops must not change the count")
+}
