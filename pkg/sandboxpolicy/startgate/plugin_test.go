@@ -47,6 +47,17 @@ type fakeGate struct {
 	syncSeq     sandboxpolicy.Seq // ClassificationSeq's answer
 	syncSeqs    []string          // SetNRISyncSeq calls: epoch:seq:after<n SetNRISynced calls>
 	disconnects []uint64
+	// fenceActive answers ExecFenceActive; bind and bindErr answer
+	// BindExec (bindDelay: it answers after that long).
+	fenceActive bool
+	bind        ExecBindResult
+	bindErr     error
+	bindDelay   time.Duration
+	// bindErrs, when set, answer BindExec's error in order (then bindErr).
+	bindErrs    []error
+	bindRuntime string
+	// confsSeq, when set, answers HoldUntilConfirmed in order (then confs).
+	confsSeq [][]sandboxpolicy.PodSectionConfirmation
 }
 
 func (g *fakeGate) record(format string, args ...any) {
@@ -158,6 +169,13 @@ func (g *fakeGate) Unmark(_ context.Context, sb Sandbox, _ sandboxpolicy.Seq, _ 
 
 func (g *fakeGate) HoldUntilConfirmed(_ context.Context, sb Sandbox, _ sandboxpolicy.PodClassification, _ time.Time) ([]sandboxpolicy.PodSectionConfirmation, error) {
 	g.record("Hold %s", sb.ID)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.confsSeq) > 0 {
+		confs := g.confsSeq[0]
+		g.confsSeq = g.confsSeq[1:]
+		return slices.Clone(confs), g.holdErr
+	}
 	return slices.Clone(g.confs), g.holdErr
 }
 
@@ -208,6 +226,37 @@ func (g *fakeGate) SetNRIDisconnected(epoch uint64) {
 func (g *fakeGate) Registration() error {
 	g.record("Registration")
 	return g.registerErr
+}
+
+func (g *fakeGate) ExecFenceActive() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.fenceActive
+}
+
+func (g *fakeGate) BindExec(ctx context.Context, sb Sandbox, ctr *api.Container, runtime string, _ sandboxpolicy.PodClassification, deadline time.Time) (ExecBindResult, error) {
+	g.record("BindExec %s %s", sb.ID, ctr.GetName())
+	g.mu.Lock()
+	g.bindRuntime = runtime
+	res, err, delay := g.bind, g.bindErr, g.bindDelay
+	if len(g.bindErrs) > 0 {
+		err, g.bindErrs = g.bindErrs[0], g.bindErrs[1:]
+	}
+	g.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-time.After(time.Until(deadline)):
+			return ExecBindResult{}, errors.New("deadline")
+		case <-ctx.Done():
+			return ExecBindResult{}, errors.New("canceled")
+		}
+	}
+	return res, err
+}
+
+func (g *fakeGate) RemoveContainer(ctr *api.Container) {
+	g.record("RemoveContainer %s", ctr.GetId())
 }
 
 var priv = sandboxpolicy.SectionPrivilege
@@ -751,7 +800,7 @@ func TestS5EpochAndDisconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	var want api.EventMask
-	want.Set(api.Event_RUN_POD_SANDBOX, api.Event_CREATE_CONTAINER, api.Event_START_CONTAINER, api.Event_REMOVE_POD_SANDBOX)
+	want.Set(api.Event_RUN_POD_SANDBOX, api.Event_CREATE_CONTAINER, api.Event_START_CONTAINER, api.Event_REMOVE_CONTAINER, api.Event_REMOVE_POD_SANDBOX)
 	if mask != want {
 		t.Fatalf("events %s, want %s", mask.PrettyString(), want.PrettyString())
 	}

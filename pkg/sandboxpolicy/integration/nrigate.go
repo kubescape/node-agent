@@ -415,6 +415,12 @@ func (s *Service) enableNRIStartGate(ctx context.Context, sys handleSyscalls, pr
 	if err := s.enableStartGate(ctx, sys); err != nil {
 		return err
 	}
+	// The exec bind at StartContainer (S8a): only a binding it registered
+	// may be prepared while its task is Created.
+	s.execStart = s.newExecStarter(procRoot)
+	if s.fullSource != nil {
+		s.fullSource.SetPrestart(s.prestart.matches)
+	}
 	n.gate = s.gate.Load()
 	s.nriGate = n
 	s.nriPlugin.Store(plugin)
@@ -736,6 +742,8 @@ func (n *nriGate) HoldUntilConfirmed(ctx context.Context, sb startgate.Sandbox, 
 // release's error: the plugin keeps a surviving sandbox's status
 // (CodeRabbit #1176 4810415652).
 func (n *nriGate) ReleaseSandbox(ctx context.Context, sb startgate.Sandbox, deadline time.Time) (last bool, err error) {
+	// The sandbox's containers bound before start leave with it (S8a).
+	n.s.prestart.removeSandbox(sb.ID)
 	err = n.gate.ReleaseSandbox(ctx, toGate(sb), deadline)
 	// Decided under both locks, with no mark in flight: a new sandbox's
 	// mark either joined first (the entry is no longer released) or has
