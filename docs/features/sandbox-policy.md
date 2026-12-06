@@ -1568,6 +1568,87 @@ Not covered:
   policy until the section is available again, or the node reboots.
 - The exec section (the Inspektor Gadget engine) is not pinned.
 
+## NRI start gate: exec bound before the container starts
+
+The NRI start gate is not in release builds (`startgate.Buildable()` is false);
+everything below applies only to builds where it is. A default build is
+unchanged: no plugin, no exec bind at start, no prestart registry, and the
+exec lease source refuses a task that is not Running, as before.
+
+containerd creates a container's task, calls the NRI `StartContainer` hook
+with the init's host PID, and only then starts the task. At `StartContainer`
+the cgroup holds one process, `runc init`, so IG's root-task adoption (one
+thread group, the init's) succeeds. A bind after the start loses that race as
+soon as the entrypoint forks (`AdoptionIdentity`). With the gate, for a
+Selected pod with exec rules, `StartContainer`:
+
+1. confirms the pod's sections as before (no new mark);
+2. builds the container's binding from the NRI payload (container ID, init
+   PID), the pod informer (labels, namespace labels, container kind) and
+   `/proc` (the init's cgroup, which must be a child of the pod cgroup, its
+   cgroup ID and its mount namespace), reading the init's start time before
+   and after, so a reused PID is refused;
+3. records it in the prestart registry and binds it through the controller
+   for this container only (no full reconcile, no status write); the
+   controller lock is taken with the work deadline, because a refresh holds
+   it across API lists;
+4. replies only after Activate committed the exec route (the exec section
+   committed the plan and IG adopted the init) and the backend's health check
+   passed. A nil error alone is never confirmation.
+
+Every step is bounded by the gate's work deadline (the runtime's NRI request
+timeout, 2 s by default, minus a 250 ms reply margin). The shared exec node is
+started when node-agent starts, before the plugin registers, so the first
+bind does not pay its BPF load (several seconds).
+
+**Outcomes.**
+
+| Pod | Bind confirmed | Bind refused, failed or past the deadline |
+|---|---|---|
+| Strict | started | start refused (the container fails to start) |
+| Audit | started | started, reported; start-gate state `NotStartGated` with the reason (for example `ExecBindingCapacityExhausted`, owner OD-4(b), or an IG terminal refusal) |
+
+A Strict pod with exec rules is admitted only while the exec restart fence is
+active and adopted (owner OD-2(a)); otherwise every handler refuses it with
+"requires the exec restart fence". In this build the fence's per-pod census
+commit is not implemented yet, so a bind with the active fence is refused too:
+every Strict pod with exec rules is still refused, and an Audit one is started
+without a start-time binding and bound by the next refresh, as before. A Strict
+pod whose only enforcement is exec (no privilege, network or file section)
+stays refused (D1). Pre-existing tasks are never adopted (owner OD-3(a)).
+
+**Exec evidence at Created.** The exec lease (`ContainerdFullSource`) accepts
+a Created task only for a binding in the prestart registry with exactly the
+same identity; the task's PID must be the NRI init PID, and every other
+container, snapshot, image and root check is unchanged. The image origins are
+built at Created (the rootfs is mounted then). The lease ignores the task's
+status in its evidence digest, so it survives the init's exec into the
+entrypoint; every later check accepts Created or Running and refuses any other
+state.
+
+**The prestart registry.** Until the API reports the container Running, the
+refresh's snapshot takes the binding from the registry and treats it as
+correlated, so a reconcile never withdraws it as pending. Any difference
+between the registry's identity and the container collection's rejects the
+snapshot (the last good bindings are kept). An entry leaves the registry when
+the API reports its container Running or exited, on NRI `RemoveContainer` or
+`RemovePodSandbox`, or when its cgroup is gone (the path is missing or names
+another cgroup).
+
+**Rollout facts.**
+
+- With the start-time bind, a Strict exec policy also judges the container's
+  **entrypoint** exec. Before, the entrypoint ran before the binding. A Strict
+  policy that does not allow the entrypoint makes the container fail to start
+  with EPERM. Check that every Strict exec policy allows its containers'
+  entrypoints (and their `command`/`args` interpreters) before enabling it.
+- runc builds that exec a memfd copy of runc before the entrypoint (runc 1.2+
+  "dmz") may have that exec judged as well. Under Strict that refuses the
+  start (fail-closed). This is inferred and not yet verified on a VM; the VM
+  qualification records the runc version.
+- Only containerd with the runc v2 shim and the overlayfs snapshotter is
+  supported; another runtime is refused under Strict and reported under Audit.
+
 ## Node-local fence provisioning (active fence)
 
 The active fence adopts only an existing fence graph that is enrolled

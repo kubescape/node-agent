@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -36,7 +38,7 @@ func SnapshotBindings(ctx context.Context, client kubernetes.Interface, collecti
 // the entire snapshot, so the caller can retain last-good rather than interpret
 // discovery lag as authorization to withdraw enforcement.
 func SnapshotBindingsFromContainers(ctx context.Context, client kubernetes.Interface, containers []*containercollection.Container, nodeName string) ([]sandboxpolicy.Binding, error) {
-	return snapshotBindings(ctx, client, containers, nodeName, nil, nil)
+	return snapshotBindings(ctx, client, containers, nodeName, nil, nil, nil)
 }
 
 // SnapshotSelectedBindings requires runtime identities only for authoritatively
@@ -62,7 +64,7 @@ func SnapshotSelectedBindingsFromContainers(ctx context.Context, client kubernet
 	if selector == nil {
 		return nil, fmt.Errorf("selected snapshot requires a policy selector")
 	}
-	return snapshotBindings(ctx, client, containers, nodeName, selector, nil)
+	return snapshotBindings(ctx, client, containers, nodeName, selector, nil, nil)
 }
 
 // ScheduledContainers returns API metadata (no runtime identity) for every
@@ -194,8 +196,12 @@ func SnapshotSelectedFenceBindingsFromContainers(ctx context.Context, client kub
 }
 
 func snapshotFenceBindings(ctx context.Context, client kubernetes.Interface, containers []*containercollection.Container, nodeName string, selector func(sandboxpolicy.Binding) bool) (FenceBindingCensus, error) {
+	return snapshotFenceBindingsWith(ctx, client, containers, nodeName, selector, nil)
+}
+
+func snapshotFenceBindingsWith(ctx context.Context, client kubernetes.Interface, containers []*containercollection.Container, nodeName string, selector func(sandboxpolicy.Binding) bool, prestart *prestartView) (FenceBindingCensus, error) {
 	var census FenceBindingCensus
-	members, err := snapshotBindings(ctx, client, containers, nodeName, selector, &census)
+	members, err := snapshotBindings(ctx, client, containers, nodeName, selector, &census, prestart)
 	var pending *sandboxpolicy.BindingPendingError
 	if err != nil && !errors.As(err, &pending) {
 		return FenceBindingCensus{}, err
@@ -204,7 +210,10 @@ func snapshotFenceBindings(ctx context.Context, client kubernetes.Interface, con
 	return census, err
 }
 
-func snapshotBindings(ctx context.Context, client kubernetes.Interface, containers []*containercollection.Container, nodeName string, selector func(sandboxpolicy.Binding) bool, census *FenceBindingCensus) ([]sandboxpolicy.Binding, error) {
+// snapshotBindings is the snapshot. prestart (nil: none) holds the bindings
+// the NRI start gate made before their task started (S8a): each is
+// correlated as a Running container is (see prestartView).
+func snapshotBindings(ctx context.Context, client kubernetes.Interface, containers []*containercollection.Container, nodeName string, selector func(sandboxpolicy.Binding) bool, census *FenceBindingCensus, prestart *prestartView) ([]sandboxpolicy.Binding, error) {
 
 	if client == nil || nodeName == "" {
 		return nil, fmt.Errorf("kubernetes client and node name are required")
@@ -289,6 +298,40 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 			}
 		}
 	}
+	// prestartKeys are the registry's entries the snapshot correlates: not
+	// yet reported Running or exited by the API (those are settled, and the
+	// caller drops them), and selected (every one in the fence census).
+	prestartKeys := make(map[string]bool)
+	// settling: entries the API reports Running or exited. They settle only
+	// when the snapshot succeeds (or is only pending), so a mismatch below
+	// keeps the entry, and the snapshot keeps failing closed.
+	var settling []string
+	// mismatched: prestart entries the collection or the API path
+	// contradicts, by key; each is kept bound at its prestart identity.
+	mismatched := make(map[string]sandboxpolicy.Binding)
+	if prestart != nil {
+		for key, b := range prestart.entries {
+			if running[key] || exited[key] {
+				settling = append(settling, key)
+				continue
+			}
+			// Selection reads the pod's current labels when the API lists
+			// it under the same name; otherwise the ones bound with.
+			if pod := nodePods[string(b.PodUID)]; pod != nil && pod.Namespace == b.Namespace && pod.Name == b.PodName {
+				if labels, ok := namespaceLabels[pod.Namespace]; ok {
+					b.PodLabels, b.NamespaceLabels = copyLabels(pod.Labels), copyLabels(labels)
+				}
+			}
+			if census == nil && selector != nil && !selector(b) {
+				continue
+			}
+			if _, duplicate := expected[key]; duplicate {
+				return nil, fmt.Errorf("duplicate runtime identity %s", key)
+			}
+			expected[key] = b
+			prestartKeys[key] = true
+		}
+	}
 	result := make([]sandboxpolicy.Binding, 0, len(expected))
 	seen := make(map[string]bool)
 	cgroups := make(map[uint64]string)
@@ -324,6 +367,28 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 			continue
 		}
 		hasK8s := container.K8s.Namespace != "" || container.K8s.PodName != "" || container.K8s.PodUID != "" || container.K8s.ContainerName != ""
+		if prestartKeys[key] {
+			// Bound before start with its /proc identity: the collection
+			// must agree with it exactly (fail-closed), and with its
+			// Kubernetes metadata when it has some.
+			if seen[key] {
+				return nil, fmt.Errorf("duplicate runtime collection identity %s", key)
+			}
+			seen[key] = true
+			runtimeUID := types.UID(container.K8s.PodUID)
+			metadataMismatch := hasK8s && (container.K8s.Namespace != binding.Namespace || container.K8s.PodName != binding.PodName || (runtimeUID != binding.PodUID && (binding.KubeletPodUID == "" || runtimeUID != binding.KubeletPodUID)) || container.K8s.ContainerName != binding.ContainerName)
+			if metadataMismatch || container.CgroupID != binding.CgroupID || container.Runtime.ContainerPID != binding.PID || container.Mntns != binding.MountNamespace || container.CgroupV2 != binding.CgroupPath {
+				// Isolated to this binding (fail-closed for it only): it
+				// stays bound as it was, unconfirmed (see Mismatched).
+				mismatched[key] = binding
+			}
+			if previous, duplicate := cgroups[binding.CgroupID]; duplicate {
+				return nil, fmt.Errorf("cgroup ID shared by %s and %s", previous, key)
+			}
+			cgroups[binding.CgroupID] = key
+			result = append(result, binding)
+			continue
+		}
 		if !matched && !hasK8s {
 			continue
 		} // host/ECS/non-Kubernetes discovery is out of scope
@@ -354,10 +419,42 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 		binding.CgroupPath = container.CgroupV2
 		binding.PID = container.Runtime.ContainerPID
 		binding.MountNamespace = container.Mntns
+		if prestart != nil {
+			// Bound before start, now reported Running: the API path must
+			// arrive at exactly the prestart identity (its binding key),
+			// else the bound route would be withdrawn and rebound after
+			// the start.
+			if pb, ok := prestart.entries[key]; ok && !sameStartIdentity(pb, binding) {
+				// Keep the prestart binding (its key) instead, unconfirmed;
+				// the entry does not settle (see Mismatched).
+				pb.PodLabels, pb.NamespaceLabels = binding.PodLabels, binding.NamespaceLabels
+				if pb.CgroupID != binding.CgroupID {
+					if previous, duplicate := cgroups[pb.CgroupID]; duplicate {
+						return nil, fmt.Errorf("cgroup ID shared by %s and %s", previous, key)
+					}
+					cgroups[pb.CgroupID] = key
+				}
+				mismatched[key] = pb
+				binding = pb
+			}
+		}
 		result = append(result, binding)
 	}
 	for key, binding := range expected {
-		if !seen[key] && (selector == nil || selector(binding)) {
+		if seen[key] {
+			continue
+		}
+		if prestartKeys[key] {
+			// Not discovered yet: bound with the identity the start gate
+			// verified from /proc.
+			if previous, duplicate := cgroups[binding.CgroupID]; duplicate {
+				return nil, fmt.Errorf("cgroup ID shared by %s and %s", previous, key)
+			}
+			cgroups[binding.CgroupID] = key
+			result = append(result, binding)
+			continue
+		}
+		if selector == nil || selector(binding) {
 			return nil, fmt.Errorf("running Kubernetes container %s missing from runtime discovery", key)
 		}
 	}
@@ -367,11 +464,23 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 		}
 		return result[i].ContainerID < result[j].ContainerID
 	})
-	if pending > 0 || len(unclaimed) > 0 {
+	if prestart != nil {
+		for _, key := range settling {
+			if _, kept := mismatched[key]; !kept {
+				prestart.settled = append(prestart.settled, key)
+			}
+		}
+	}
+	var contradicted []sandboxpolicy.Binding
+	for _, key := range slices.Sorted(maps.Keys(mismatched)) {
+		contradicted = append(contradicted, mismatched[key])
+	}
+	if pending > 0 || len(unclaimed) > 0 || len(contradicted) > 0 {
 		// Non-fatal: the correlated set is complete and still bound; only the
 		// pending containers wait (and keep every policy Ready False). An
-		// unclaimed container only keeps an existing binding of its own.
-		return result, &sandboxpolicy.BindingPendingError{Containers: pending, Live: live, Unclaimed: unclaimed}
+		// unclaimed container only keeps an existing binding of its own. A
+		// contradicted prestart binding stays bound and counts as pending.
+		return result, &sandboxpolicy.BindingPendingError{Containers: pending + len(contradicted), Live: live, Unclaimed: unclaimed, Mismatched: contradicted}
 	}
 	return result, nil
 }

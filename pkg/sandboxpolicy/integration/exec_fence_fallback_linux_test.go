@@ -594,11 +594,11 @@ func TestRefreshBindingSnapshotByAdoption(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var used []string
 			oldFence, oldPlain := snapshotSelectedFenceBindings, snapshotSelectedBindings
-			snapshotSelectedFenceBindings = func(context.Context, kubernetes.Interface, *containercollection.ContainerCollection, string, func(sandboxpolicy.Binding) bool) (FenceBindingCensus, error) {
+			snapshotSelectedFenceBindings = func(context.Context, kubernetes.Interface, *containercollection.ContainerCollection, string, func(sandboxpolicy.Binding) bool, *prestartView) (FenceBindingCensus, error) {
 				used = append(used, "census")
 				return FenceBindingCensus{}, nil
 			}
-			snapshotSelectedBindings = func(context.Context, kubernetes.Interface, *containercollection.ContainerCollection, string, func(sandboxpolicy.Binding) bool) ([]sandboxpolicy.Binding, error) {
+			snapshotSelectedBindings = func(context.Context, kubernetes.Interface, *containercollection.ContainerCollection, string, func(sandboxpolicy.Binding) bool, *prestartView) ([]sandboxpolicy.Binding, error) {
 				used = append(used, "plain")
 				return nil, nil
 			}

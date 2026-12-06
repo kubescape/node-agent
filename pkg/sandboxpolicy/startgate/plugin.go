@@ -154,6 +154,34 @@ type Gate interface {
 	// Registration checks the node-level preconditions (design §6): it runs
 	// before every dial and again at Configure.
 	Registration() error
+	// ExecFenceActive reports whether the exec restart fence is active and
+	// adopted (owner OD-2(a): only then is a Strict pod with exec rules
+	// admitted). It takes no I/O and does not wait.
+	ExecFenceActive() bool
+	// BindExec binds the container's exec route at StartContainer, before
+	// its init runs (S8a): from the NRI container (ID, init PID) and runtime
+	// (the runtime's name at Configure), and the informer. It returns by
+	// deadline. Only a Confirmed result says the route is committed; any
+	// error leaves it unconfirmed.
+	BindExec(ctx context.Context, sb Sandbox, ctr *api.Container, runtime string, c sandboxpolicy.PodClassification, deadline time.Time) (ExecBindResult, error)
+	// RemoveContainer forgets the container's binding made before start
+	// (the refresh withdraws it). It takes no I/O and does not wait.
+	RemoveContainer(ctr *api.Container)
+}
+
+// ExecBindResult is BindExec's outcome.
+type ExecBindResult struct {
+	// Confirmed: Activate committed the container's exec route and the
+	// backend's health check after it passed (sandboxpolicy.StartingResult).
+	Confirmed bool
+	// Reason is the Ready reason of a refused binding when the backend gave
+	// one (sandboxpolicy.ExecBindingCapacityExhausted, ExecBindingTerminal).
+	Reason string
+	// NotSelected: no exec policy selects this container (the pod's exec
+	// rules are for its other containers), decided from the controller's
+	// policy selection (sandboxpolicy.StartingResult.NotSelected), never
+	// from an error. Nothing is to bind; the container is admitted for exec.
+	NotSelected bool
 }
 
 // Alert kinds (owner decision D12: alerts for a broken policy and a section
@@ -233,6 +261,8 @@ type Plugin struct {
 	readTimeout atomic.Pointer[func() time.Duration]
 	// epoch is the connection epoch: one per connection attempt.
 	epoch atomic.Uint64
+	// runtime is the runtime's name from Configure (BindExec checks it).
+	runtime atomic.Pointer[string]
 
 	alertMu sync.Mutex
 	alerted map[string]time.Time
@@ -377,8 +407,9 @@ func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.E
 		return 0, reply(fmt.Errorf("start gate: runtime %s %s request timeout %v leaves no work budget (margin %v)", runtime, version, timeout, ReturnMargin))
 	}
 	p.requestTimeout.Store(int64(timeout))
+	p.runtime.Store(&runtime)
 	var mask api.EventMask
-	mask.Set(api.Event_RUN_POD_SANDBOX, api.Event_CREATE_CONTAINER, api.Event_START_CONTAINER, api.Event_REMOVE_POD_SANDBOX)
+	mask.Set(api.Event_RUN_POD_SANDBOX, api.Event_CREATE_CONTAINER, api.Event_START_CONTAINER, api.Event_REMOVE_CONTAINER, api.Event_REMOVE_POD_SANDBOX)
 	return mask, nil
 }
 
@@ -436,9 +467,17 @@ func stale(results []sandboxpolicy.PodSectionResult, err error) bool {
 }
 
 // strictRefusal is owner decisions D1 and D2 for a Selected pod with a
-// Strict policy: the shapes a pod binding cannot express, and exec, which is
-// not start-gated before S8. nil when the pod has no Strict policy or none
-// of these.
+// Strict policy: the shapes a pod binding cannot express, and exec while
+// the exec restart fence is not active (owner OD-2(a): exec is bound at
+// StartContainer, S8, but without the fence its enforcement ends at the
+// next agent restart). nil when the pod has no Strict policy or none of
+// these. fenceActive is Gate.ExecFenceActive.
+//
+// A Strict pod with exec rules and no section a pod mark holds stays
+// refused (D1) even with the fence active: its exec binding alone holds it
+// from StartContainer on, and the rules that admit it (the refresh's unmark
+// and the Synchronize proof, which both treat it as not Strict today) are
+// S8b's.
 //
 // The start gate never covers http: no pod mark holds it, and the gateway
 // binds a pod after it starts. An enforce policy whose only section is http
@@ -453,7 +492,7 @@ func stale(results []sandboxpolicy.PodSectionResult, err error) bool {
 // read fail-closed): a Strict pod with no section and no shape (exec
 // policies only) is unmarked through the shared backoff; one with a shape
 // keeps its mark, which still judges its tasks.
-func strictRefusal(c sandboxpolicy.PodClassification) error {
+func strictRefusal(c sandboxpolicy.PodClassification, fenceActive bool) error {
 	if !c.Strict {
 		return nil
 	}
@@ -464,8 +503,8 @@ func strictRefusal(c sandboxpolicy.PodClassification) error {
 		return errors.New("a Strict pod whose containers get different policy sets is refused (D1)")
 	case c.Shape&sandboxpolicy.ShapeContainerInPodCgroup != 0:
 		return errors.New("a Strict pod with a container in the pod cgroup (or one the gate cannot place) is refused (D1)")
-	case c.Exec:
-		return errors.New("a Strict pod with exec rules is refused: exec is not start-gated before S8 (D2)")
+	case c.Exec && !fenceActive:
+		return errors.New("a Strict pod with exec rules is refused: it requires the exec restart fence, which is not active (D2)")
 	case len(c.Sections) == 0:
 		return errors.New("a Strict pod with no section a pod mark can hold is refused (D1)")
 	}
@@ -684,7 +723,7 @@ func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadlin
 			out.err = p.unknown(pod, c)
 			return out
 		}
-		if err := strictRefusal(c); err != nil {
+		if err := strictRefusal(c, p.execFenceActive(c)); err != nil {
 			_ = p.gate.JoinUnselected(sb)
 			p.setStatus(pod, c, StateFaulted, err.Error())
 			out.err = fmt.Errorf("pod %s: %v", podName(pod), err)
@@ -849,7 +888,8 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 // RunPodSandbox reports the new sandbox and marks a Selected pod:
 //   - Unselected or exempt: OK (ExemptButSelected alerts);
 //   - Unknown: a non-fatal error (the runtime fails the sandbox);
-//   - Selected Strict with a D1 shape or exec (D2): refused;
+//   - Selected Strict with a D1 shape, or exec without the active exec
+//     restart fence (D2, OD-2(a)): refused;
 //   - Selected: the mark; a failure refuses, Strict or Audit (D3(a)).
 func (p *Plugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) error {
 	deadline, err := p.deadline(ctx, time.Now())
@@ -867,9 +907,72 @@ func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, ctr *
 }
 
 // StartContainer confirms again, with the same rules as CreateContainer
-// (no new mark).
+// (no new mark), then binds a Selected pod's exec route (startExec).
 func (p *Plugin) StartContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container) error {
 	return reply(p.admitContainer(ctx, pod, ctr, false))
+}
+
+// RemoveContainer forgets the container's exec binding made before start
+// (Gate.RemoveContainer); the refresh withdraws it. It never fails.
+func (p *Plugin) RemoveContainer(_ context.Context, _ *api.PodSandbox, ctr *api.Container) error {
+	p.gate.RemoveContainer(ctr)
+	return nil
+}
+
+// execFenceActive asks the gate only for a Strict pod with exec rules (the
+// one strictRefusal reads it for).
+func (p *Plugin) execFenceActive(c sandboxpolicy.PodClassification) bool {
+	return c.Strict && c.Exec && p.gate.ExecFenceActive()
+}
+
+// runtimeName is the runtime's name from Configure ("" before it).
+func (p *Plugin) runtimeName() string {
+	if r := p.runtime.Load(); r != nil {
+		return *r
+	}
+	return ""
+}
+
+// startExec binds a Selected pod's exec route at StartContainer, before the
+// container's init runs (S8a), once its sections are admitted (state is
+// their state, "" when all were confirmed; keep: leave the status as the
+// sections' decision set it).
+//   - Strict: only a confirmed bind admits; an error, an unconfirmed result
+//     or the deadline refuses (a fault before classification denies).
+//   - NotSelected (no exec policy selects this container): admitted as
+//     confirmed, with nothing bound and nothing reported.
+//   - Audit: never blocks (owner OD-4(b)): a refused bind (capacity, an IG
+//     terminal refusal, any error) is admitted as not start-gated for exec,
+//     reported, with the reason in the status.
+func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, sb Sandbox, c sandboxpolicy.PodClassification, deadline time.Time, state PodState, keep bool) error {
+	res, err := p.gate.BindExec(ctx, sb, ctr, p.runtimeName(), c, deadline)
+	if err == nil && !res.Confirmed && !res.NotSelected {
+		err = errors.New("the bind is not confirmed")
+	}
+	if err != nil {
+		why := "exec not bound before start"
+		if res.Reason != "" {
+			why += " (" + res.Reason + ")"
+		}
+		if c.Strict {
+			p.setStatus(pod, c, StateFaulted, why+": "+err.Error())
+			return fmt.Errorf("start gate: container %s of Strict pod %s refused: %s: %v", ctr.GetName(), podName(pod), why, err)
+		}
+		p.report(fmt.Errorf("start gate: container %s of Audit pod %s admitted: %s: %w", ctr.GetName(), podName(pod), why, err))
+		if state == "" {
+			state = StateNotStartGated
+		}
+		p.setStatus(pod, c, state, why+": "+err.Error())
+		return nil
+	}
+	switch {
+	case keep:
+	case state == "":
+		p.forget(sb.UID)
+	default:
+		p.setStatus(pod, c, state, "admitted on a pending mark")
+	}
+	return nil
 }
 
 // RemovePodSandbox tombstones the sandbox and releases the pod when it was
@@ -981,7 +1084,8 @@ func systemdSlicePath(slice string) (string, bool) {
 //   - Exempt: see exemptContainer.
 //   - Selected: D1/D2 refusals for Strict; an Audit pod with no section is
 //     not start-gated (OK); otherwise mark (create only), hold and
-//     confirmDecision.
+//     confirmDecision. At StartContainer a pod with exec rules then binds
+//     the container's exec route before its init runs (startExec, S8a).
 func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, mark bool) error {
 	req := sandboxpolicy.ClassifyRequest{Pod: nriPod(pod), Container: ctr.GetName(), ContainerInPodCgroup: ContainerInPodCgroup(pod, ctr)}
 	deadline, err := p.deadline(ctx, time.Now())
@@ -1016,10 +1120,12 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 		default:
 			return fmt.Errorf("start gate: container %s: %v", ctr.GetName(), p.unknown(pod, c))
 		}
-		if err := strictRefusal(c); err != nil {
+		if err := strictRefusal(c, p.execFenceActive(c)); err != nil {
 			p.setStatus(pod, c, StateFaulted, err.Error())
 			return fmt.Errorf("start gate: container %s of %s: %v", ctr.GetName(), podName(pod), err)
 		}
+		// StartContainer binds the exec route before the init runs (S8a).
+		bindExec := !mark && c.Exec
 		if len(c.Sections) == 0 {
 			// An older mark goes first, as in reportSandbox (D9(a);
 			// Copilot #1176 4792357641).
@@ -1037,6 +1143,9 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 					p.setStatus(pod, c, StateFaulted, err.Error())
 					return fmt.Errorf("start gate: container %s of %s: the pod is not start-gated, but %v", ctr.GetName(), podName(pod), err)
 				}
+				if bindExec {
+					return p.startExec(ctx, pod, ctr, sb, c, deadline, StateNotStartGated, true)
+				}
 				return nil
 			}
 			if err := p.adoptedRefusal(sb, deadline); err != nil {
@@ -1044,6 +1153,9 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 				return fmt.Errorf("start gate: container %s of %s: the pod is not start-gated, but %v", ctr.GetName(), podName(pod), err)
 			}
 			p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold")
+			if bindExec {
+				return p.startExec(ctx, pod, ctr, sb, c, deadline, "", false)
+			}
 			return nil
 		}
 		if mark {
@@ -1068,6 +1180,9 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 		if err != nil {
 			p.setStatus(pod, c, StateFaulted, err.Error())
 			return fmt.Errorf("start gate: container %s of %s pod %s refused: %v", ctr.GetName(), classLabel(c.Strict), podName(pod), err)
+		}
+		if bindExec {
+			return p.startExec(ctx, pod, ctr, sb, c, deadline, state, false)
 		}
 		if state == "" {
 			p.forget(sb.UID)

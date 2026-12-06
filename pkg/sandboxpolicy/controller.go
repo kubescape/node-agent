@@ -1796,10 +1796,19 @@ func (c *Controller) attest(ctx context.Context, old installed) error {
 // plan is empty publishes no exec route, so the fence has nothing to hand
 // over.
 func (c *Controller) replace(ctx context.Context, binding Binding, plan Plan, census error) error {
+	return c.replaceExec(ctx, binding, plan, census, nil)
+}
+
+// replaceExec is replace; out (when not nil) receives the exec section's own
+// outcome (zero: nothing was published, for example a fence refusal).
+func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan, census error, out *ExecSectionResult) error {
 	key := bindingKey(binding)
 	sections, hasSections := c.backend.(execSections)
 	var result ReplaceResult
 	var exec ExecSectionResult
+	if out != nil {
+		defer func() { *out = exec }()
+	}
 	var err error
 	var execRevision string
 	// A census that was not committed (node-wide or this pod's: a full

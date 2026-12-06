@@ -401,6 +401,15 @@ func (e *SharedEngine) ensureNode(ctx context.Context) (sharedNode, error) {
 	return node, nil
 }
 
+// StartNode starts the shared node now unless it runs (ensureNode, with its
+// retry backoff). The NRI start gate calls it once at service start (S8a),
+// so the first bind at StartContainer does not pay the node's BPF load
+// (seconds), which would overrun the runtime's NRI request timeout.
+func (e *SharedEngine) StartNode(ctx context.Context) error {
+	_, err := e.ensureNode(ctx)
+	return err
+}
+
 // startedNode is the started node (nil before a successful start).
 func (e *SharedEngine) startedNode() sharedNode {
 	e.nodeMu.Lock()

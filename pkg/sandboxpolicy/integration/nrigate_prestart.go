@@ -1,0 +1,212 @@
+package integration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path"
+	"time"
+
+	"github.com/containerd/nri/pkg/api"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+// execStartRuntime is the only runtime the exec bind before start supports
+// (the runtime name NRI reports at Configure, and the binding's Runtime).
+const execStartRuntime = "containerd"
+
+// execStarter is the start gate's exec bind at StartContainer (S8a): the
+// /proc reads that identify the created task's init, and the controller's
+// single-key bind. Every field is replaced in tests.
+type execStarter struct {
+	// readCgroup reads <procRoot>/<pid>/cgroup in the host cgroup namespace.
+	readCgroup func(pid uint32) ([]byte, error)
+	// cgroupID is the ID of a host cgroup v2 path.
+	cgroupID func(path string) (uint64, error)
+	// startTicks is the process start time (field 22 of its stat).
+	startTicks func(pid uint32) (string, error)
+	// mountNamespace is the inode of the process's mount namespace.
+	mountNamespace func(pid uint32) (uint64, error)
+	// bind is sandboxpolicy.Controller.BindStarting.
+	bind func(ctx context.Context, b sandboxpolicy.Binding, deadline time.Time) (sandboxpolicy.StartingResult, error)
+	// fenceActive: the exec restart fence is active and adopted.
+	fenceActive func() bool
+}
+
+// newExecStarter wires the exec bind for procRoot (checked by
+// HostPIDNamespace before) and the service's controller and fence.
+func (s *Service) newExecStarter(procRoot string) *execStarter {
+	return &execStarter{
+		readCgroup:     func(pid uint32) ([]byte, error) { return igbackend.ReadHostProcessCgroup(procRoot, pid) },
+		cgroupID:       s.podCgroupID,
+		startTicks:     func(pid uint32) (string, error) { return procStartTicks(procRoot, pid) },
+		mountNamespace: func(pid uint32) (uint64, error) { return procMountNamespace(procRoot, pid) },
+		bind:           s.Controller.BindStarting,
+		fenceActive: func() bool {
+			return execFenceGate().Active && s.execFence != nil && s.execFence.Adopted()
+		},
+	}
+}
+
+// ExecFenceActive is startgate.Gate.ExecFenceActive.
+func (n *nriGate) ExecFenceActive() bool {
+	x := n.s.execStart
+	return x != nil && x.fenceActive != nil && x.fenceActive()
+}
+
+// RemoveContainer is startgate.Gate.RemoveContainer.
+func (n *nriGate) RemoveContainer(ctr *api.Container) {
+	n.s.prestart.remove(prestartKey(sandboxpolicy.Binding{Runtime: execStartRuntime, ContainerID: ctr.GetId()}))
+}
+
+// fullContainerIDHex reports a 64-character lowercase hex container ID (the
+// form containerd's full exec source requires).
+func fullContainerIDHex(id string) bool {
+	if len(id) != 64 {
+		return false
+	}
+	for _, r := range id {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// startBinding builds the binding of a created, not started container from
+// the NRI payload and the informer, and verifies its runtime identity from
+// /proc: the init's cgroup (a child of the pod cgroup the gate resolved),
+// its cgroup ID and mount namespace, with the init's start time read before
+// and after, so a reused PID is refused.
+func (n *nriGate) startBinding(x *execStarter, sb startgate.Sandbox, ctr *api.Container, runtime string) (sandboxpolicy.Binding, string, error) {
+	var none sandboxpolicy.Binding
+	id, pid, name := ctr.GetId(), ctr.GetPid(), ctr.GetName()
+	switch {
+	case runtime != execStartRuntime:
+		return none, "", fmt.Errorf("exec binding before start supports containerd only (runtime %q)", runtime)
+	case !fullContainerIDHex(id):
+		return none, "", fmt.Errorf("container ID %q is not a full containerd ID", id)
+	case pid == 0:
+		return none, "", errors.New("the runtime reports no init PID")
+	case name == "":
+		return none, "", errors.New("the container has no name")
+	case sb.CgroupID == 0 || sb.CgroupPath == "":
+		return none, "", errors.New("the pod cgroup is not resolved")
+	case n.s.pods == nil || n.s.namespaces == nil:
+		return none, "", errors.New("no pod informers")
+	}
+	pod, err := n.s.pods.Core().V1().Pods().Lister().Pods(sb.Namespace).Get(sb.Name)
+	if err != nil {
+		return none, "", fmt.Errorf("pod %s/%s: %w", sb.Namespace, sb.Name, err)
+	}
+	var kubeletUID types.UID
+	switch {
+	case pod.UID == sb.UID:
+	case mirrorPodKubeletUID(pod) != "" && types.UID(mirrorPodKubeletUID(pod)) == sb.UID:
+		kubeletUID = sb.UID
+	default:
+		return none, "", fmt.Errorf("the runtime's pod UID %s is not pod %s/%s's (%s)", sb.UID, sb.Namespace, sb.Name, pod.UID)
+	}
+	ns, err := n.s.namespaces.Core().V1().Namespaces().Lister().Get(sb.Namespace)
+	if err != nil {
+		return none, "", fmt.Errorf("namespace %s: %w", sb.Namespace, err)
+	}
+	kind := ""
+	for _, k := range []string{"regular", "init", "ephemeral"} {
+		if containerDeclared(*pod, k, name) {
+			if kind != "" {
+				return none, "", fmt.Errorf("container %s is declared as %s and %s", name, kind, k)
+			}
+			kind = k
+		}
+	}
+	if kind == "" {
+		return none, "", fmt.Errorf("container %s is not in the pod spec", name)
+	}
+	before, err := x.startTicks(pid)
+	if err != nil {
+		return none, "", fmt.Errorf("init %d start time: %w", pid, err)
+	}
+	cgroupPath, err := processCgroup(x.readCgroup, pid)
+	if err != nil {
+		return none, "", fmt.Errorf("init %d cgroup: %w", pid, err)
+	}
+	if path.Dir(cgroupPath) != sb.CgroupPath || cgroupPath == sb.CgroupPath {
+		return none, "", fmt.Errorf("init %d cgroup %s is not a child of the pod cgroup %s", pid, cgroupPath, sb.CgroupPath)
+	}
+	cgroupID, err := x.cgroupID(cgroupPath)
+	if err != nil {
+		return none, "", fmt.Errorf("cgroup %s: %w", cgroupPath, err)
+	}
+	if cgroupID == 0 {
+		return none, "", fmt.Errorf("cgroup %s has no ID", cgroupPath)
+	}
+	mnt, err := x.mountNamespace(pid)
+	if err != nil {
+		return none, "", fmt.Errorf("init %d mount namespace: %w", pid, err)
+	}
+	after, err := x.startTicks(pid)
+	if err != nil || after != before {
+		return none, "", fmt.Errorf("init %d changed while it was read (PID reused): %v", pid, err)
+	}
+	return sandboxpolicy.Binding{Runtime: execStartRuntime, ContainerID: id, CgroupPath: cgroupPath, CgroupID: cgroupID, PID: pid, MountNamespace: mnt,
+		PodUID: pod.UID, KubeletPodUID: kubeletUID, Namespace: pod.Namespace, PodName: pod.Name, ContainerName: name, Kind: kind,
+		PodLabels: copyLabels(pod.Labels), NamespaceLabels: copyLabels(ns.Labels)}, before, nil
+}
+
+// BindExec is startgate.Gate.BindExec: the binding (startBinding) goes into
+// the prestart registry, then the controller binds it (BindStarting); the
+// init's start time is checked again after the bind. It returns by
+// deadline whatever the bind does: a bind that has not answered then is
+// unconfirmed (it may still commit; the registry keeps the binding until
+// the container is removed or its cgroup is gone, and the refresh
+// reconciles it).
+func (n *nriGate) BindExec(ctx context.Context, sb startgate.Sandbox, ctr *api.Container, runtime string, _ sandboxpolicy.PodClassification, deadline time.Time) (startgate.ExecBindResult, error) {
+	x := n.s.execStart
+	if x == nil {
+		return startgate.ExecBindResult{}, errors.New("exec binding before start is not wired")
+	}
+	b, ticks, err := n.startBinding(x, sb, ctr, runtime)
+	if err != nil {
+		return startgate.ExecBindResult{}, err
+	}
+	if err := n.s.prestart.add(b, sb.ID); err != nil {
+		return startgate.ExecBindResult{}, err
+	}
+	type outcome struct {
+		res sandboxpolicy.StartingResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := x.bind(ctx, b, deadline)
+		done <- outcome{res, err}
+	}()
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	var o outcome
+	select {
+	case o = <-done:
+	case <-timer.C:
+		return startgate.ExecBindResult{}, errors.New("the exec bind did not answer by the work deadline")
+	}
+	if o.err != nil {
+		return startgate.ExecBindResult{Reason: o.res.Reason}, o.err
+	}
+	if o.res.NotSelected {
+		// Nothing to bind: the container keeps main's path (no prestart
+		// binding of its own).
+		n.s.prestart.remove(prestartKey(b))
+		return startgate.ExecBindResult{NotSelected: true}, nil
+	}
+	if !o.res.Confirmed {
+		return startgate.ExecBindResult{}, errors.New("the exec bind returned without a confirmed commit")
+	}
+	if after, err := x.startTicks(b.PID); err != nil || after != ticks {
+		return startgate.ExecBindResult{}, fmt.Errorf("init %d changed during the bind (PID reused): %v", b.PID, err)
+	}
+	return startgate.ExecBindResult{Confirmed: true}, nil
+}

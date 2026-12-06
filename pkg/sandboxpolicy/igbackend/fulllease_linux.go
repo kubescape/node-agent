@@ -35,6 +35,20 @@ type ContainerdFullSource struct {
 	limits          ImageIndexLimits
 	outstanding     uint64
 	closing, closed bool
+	// prestart reports whether a binding was made at NRI StartContainer for
+	// a task that has not started yet (SetPrestart; nil: none, main's
+	// behaviour). Only such a binding may be Created when it is prepared.
+	prestart func(sandboxpolicy.Binding) bool
+}
+
+// SetPrestart sets the prestart predicate (S8a): Prepare accepts a Created
+// task only for a binding it accepts, with every other identity and image
+// check unchanged (validateContainerdEvidenceAt). The start gate sets it
+// before the plugin runs; nil restores main's behaviour (Running only).
+func (s *ContainerdFullSource) SetPrestart(prestart func(sandboxpolicy.Binding) bool) {
+	s.mu.Lock()
+	s.prestart = prestart
+	s.mu.Unlock()
 }
 
 // requireIGAdoptionRootRule ties the relaxed exec root contract (default
@@ -78,6 +92,7 @@ func (s *ContainerdFullSource) Prepare(ctx context.Context, binding sandboxpolic
 		return nil, fmt.Errorf("full binding source capacity exceeded")
 	}
 	s.outstanding++
+	prestart := s.prestart
 	s.mu.Unlock()
 	lease := &containerdFullLease{owner: s}
 	fail := func(err error) (FullBindingLease, error) {
@@ -103,7 +118,7 @@ func (s *ContainerdFullSource) Prepare(ctx context.Context, binding sandboxpolic
 	}
 	// This concrete validator is local and always returns *linuxLease.
 	lease.process = process.(*linuxLease)
-	lease.image, err = acquireImageEvidence(ctx, s.source, lease.process, s.hostRoot, s.limits)
+	lease.image, err = acquireImageEvidenceAt(ctx, s.source, lease.process, s.hostRoot, s.limits, prestart != nil && prestart(binding))
 	if err != nil {
 		return fail(err)
 	}
