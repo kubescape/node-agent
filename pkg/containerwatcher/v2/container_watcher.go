@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
@@ -91,6 +92,8 @@ type ContainerWatcher struct {
 	workerPool      *ants.PoolWithFunc
 	workerChan      chan *events.EnrichedEvent // Channel for worker pool invocation
 	ebpfDropCounter metric.Int64Counter
+	// ebpfDropped mirrors the lost-event drops written to ebpfDropCounter by this watcher.
+	ebpfDropped atomic.Uint64
 
 	// Third party components
 	thirdPartyTracersInitializers mapset.Set[containerwatcher.CustomTracerInitializer]
@@ -645,6 +648,19 @@ func (cw *ContainerWatcher) workerPoolLoop() {
 	}
 }
 
+// EbpfEventsDropped returns the node-wide number of eBPF events lost since the
+// agent process started: ordered-queue overflow, worker-channel overflow and
+// events the kernel reported as dropped (profile_drop). It counts every
+// container on the node or none, is never reset, and does not include events
+// dropped only for missing container attribution. Read-only.
+func (cw *ContainerWatcher) EbpfEventsDropped() uint64 {
+	n := cw.ebpfDropped.Load()
+	if cw.eventHandlerFactory != nil {
+		n += cw.eventHandlerFactory.EbpfEventsDropped()
+	}
+	return n
+}
+
 // accountQueueDrops applies the drops recorded by the ordered queue's
 // producer-side overflow path: it updates the dropped-events metric and marks
 // each affected container's profile as partial.
@@ -655,6 +671,7 @@ func (cw *ContainerWatcher) accountQueueDrops() {
 	}
 	reported := make(map[string]struct{}, len(cw.droppedBuf))
 	for _, d := range cw.droppedBuf {
+		cw.ebpfDropped.Add(uint64(d.Count))
 		cw.ebpfDropCounter.Add(context.Background(),
 			d.Count,
 			metric.WithAttributes(
@@ -705,6 +722,7 @@ func (cw *ContainerWatcher) enrichAndProcess(entry EventEntry) {
 			logger.L().Ctx(context.Background()).Warning("ContainerWatcher - Worker channel full, dropping event",
 				helpers.String("eventType", string(entry.EventType)),
 				helpers.String("containerID", entry.ContainerID))
+			cw.ebpfDropped.Add(1)
 			cw.ebpfDropCounter.Add(context.Background(),
 				1,
 				metric.WithAttributes(
