@@ -247,9 +247,20 @@ type ClassifyRequest struct {
 }
 
 const (
-	configSourceAnnotation = "kubernetes.io/config.source"
+	// ConfigSourceAnnotation is the kubelet's pod source annotation
+	// (StaticPod).
+	ConfigSourceAnnotation = "kubernetes.io/config.source"
 	configMirrorAnnotation = "kubernetes.io/config.mirror"
 )
+
+// StaticPod is the start gate's static-pod rule, on the runtime's pod
+// annotations: kubernetes.io/config.source is set and is not "api". A static
+// pod is looked up through its mirror pod, whose kubernetes.io/config.mirror
+// names its kubelet UID (ClassifyPod); a missing or "api" source never is.
+func StaticPod(annotations map[string]string) bool {
+	src := annotations[ConfigSourceAnnotation]
+	return src != "" && src != "api"
+}
 
 // ClassifyPod classifies a pod for the start gate. It reads only the
 // classification snapshot and the PodSource, never c.mu, so it does not wait
@@ -287,7 +298,7 @@ func (c *Controller) ClassifyPod(ctx context.Context, req ClassifyRequest, src P
 	if err != nil {
 		return unknown(Seq{Config: configSeq, Input: src.InputEpoch()}, "%v", err)
 	}
-	static := req.Pod.Annotations[configSourceAnnotation] != "" && req.Pod.Annotations[configSourceAnnotation] != "api"
+	static := StaticPod(req.Pod.Annotations)
 	matches := func(f PodFacts) bool {
 		if static {
 			return f.Annotations[configMirrorAnnotation] == string(req.Pod.UID) && req.Pod.UID != ""
@@ -612,6 +623,7 @@ func (p *FilePlan) deepCopy() *FilePlan {
 func (p Plan) deepCopy() Plan {
 	out := p
 	out.GateStrict = maps.Clone(p.GateStrict)
+	out.Absent = maps.Clone(p.Absent)
 	out.Policies = slices.Clone(p.Policies)
 	for i := range out.Policies {
 		c := &out.Policies[i]

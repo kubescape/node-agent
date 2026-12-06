@@ -429,7 +429,7 @@ func (c *Controller) PrepareScheduled(ctx context.Context, containers []Binding)
 // classification snapshot and never takes c.mu; calls are serialized by
 // podPlansMu.
 func (c *Controller) PodPlans(containers []Binding) (map[types.UID]Plan, bool) {
-	plans, _, ok := c.PodPlansAt(containers)
+	plans, _, ok := c.podPlansAt(containers, false)
 	return plans, ok
 }
 
@@ -437,7 +437,18 @@ func (c *Controller) PodPlans(containers []Binding) (map[types.UID]Plan, bool) {
 // classification snapshot the plans were computed from (0 when ok is
 // false), to pair with an input epoch (CaptureInputs) in a sequence. A
 // configSeq read separately could belong to a newer snapshot than the plans.
+//
+// PodPlansAt is the start gate's refresh (main's path calls PodPlans): a pod
+// an earlier call listed that this call would leave out while its mark may
+// still be needed (any case but the omissions mayOmit allows) is listed as
+// a keep entry, so a node owner forgets a proof an earlier positively
+// absent listing kept (PR #1231 CodeRabbit 4813948238, 4814491565). PodPlans keeps main's behaviour: such
+// a pod is left out (D4/D5: main's paths change only with the gate).
 func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint64, bool) {
+	return c.podPlansAt(containers, true)
+}
+
+func (c *Controller) podPlansAt(containers []Binding, gated bool) (map[types.UID]Plan, uint64, bool) {
 	c.podPlansMu.Lock()
 	defer c.podPlansMu.Unlock()
 	snap := c.classify.Load()
@@ -450,11 +461,16 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 	containerPlans := map[types.UID][]Plan{}
 	failed := map[types.UID]bool{}
 	keep := map[types.UID]bool{}
+	// scans: each pod's containerScan (podContainerPlan), for the start
+	// gate's omission rule (mayOmit) and Plan.Absent.
+	scans := map[types.UID]containerScan{}
 	// stale: policy versions that a plan of this call holds from podLastGood
 	// rather than compiled from the snapshot (policyOverrides).
 	stale := map[PolicyIdentity]bool{}
 	for _, b := range containers {
-		plan, state := podContainerPlan(policies, classes, classErrors, networkPlans, filePlans, lastGood[b.PodUID].Policies, b, stale)
+		plan, state, scan := podContainerPlan(policies, classes, classErrors, networkPlans, filePlans, lastGood[b.PodUID].Policies, b, stale)
+		prev, seen := scans[b.PodUID]
+		scans[b.PodUID] = prev.join(scan, !seen)
 		if state == podPlanKeep {
 			keep[b.PodUID] = true
 		}
@@ -471,7 +487,11 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 	specs := validSpecs(policies)
 	pods := map[types.UID]Plan{}
 	for uid, plans := range containerPlans {
-		if plan := podPlan(plans); len(plan.Policies) > 0 {
+		plan := podPlan(plans)
+		if len(plan.Policies) > 0 {
+			if !scans[uid].certain {
+				plan.Absent = nil
+			}
 			gate, known := gateStrictSections(plan, specs, c.podOverrides, stale)
 			if !known {
 				// A kept version whose overrides are not recorded:
@@ -481,6 +501,23 @@ func (c *Controller) PodPlansAt(containers []Binding) (map[types.UID]Plan, uint6
 			}
 			plan.GateStrict = gate
 			pods[uid] = plan
+		}
+	}
+	// With the gate on, a pod that this call has no pod plan for is listed
+	// as a keep entry
+	// (Plan{}: no write, no unbind, no section absent), so a node owner
+	// forgets a proof that an earlier positively absent listing kept,
+	// unless its scan shows it may be left out (mayOmit: Unselected, or no
+	// pod section and not Strict with a shape, certain). Fail-closed by
+	// default: every other way out of the listing keeps it (PR #1231
+	// CodeRabbit 4813948238, 4814491565). Also a pod no call listed: a
+	// Synchronize proof or a re-proof covers pods the refresh never listed
+	// (rev-b MEDIUM-2). For a pod with no record the entry only ends the
+	// proof (bindPods binds nothing for an empty plan). Main's path
+	// (PodPlans) leaves such pods out (D4/D5).
+	for uid, scan := range scans {
+		if _, listed := pods[uid]; gated && !listed && !scan.mayOmit() {
+			keep[uid] = true
 		}
 	}
 	next := map[types.UID]Plan{}
@@ -636,7 +673,9 @@ func servesEnforce(p CompiledPolicy, section string) bool {
 }
 
 // podPlan keeps, from the container plans of one pod, each section whose
-// policies are the same nonempty set in every container plan.
+// policies are the same nonempty set in every container plan, and marks
+// absent (Plan.Absent) each section that no container plan has a policy
+// of. A section whose sets differ per container is neither.
 func podPlan(plans []Plan) Plan {
 	only := func(plan Plan, part func(CompiledPolicy) any) Plan {
 		var out Plan
@@ -656,6 +695,14 @@ func podPlan(plans []Plan) Plan {
 		}
 	}
 	var out Plan
+	for _, sec := range sectionParts {
+		if !slices.ContainsFunc(plans, func(plan Plan) bool { return len(only(plan, sec.part).Policies) > 0 }) {
+			if out.Absent == nil {
+				out.Absent = map[string]bool{}
+			}
+			out.Absent[sec.name] = true
+		}
+	}
 	for _, p := range plans[0].Policies {
 		kept := false
 		for i, sec := range sectionParts {
@@ -687,10 +734,22 @@ const (
 // (podPlanKeep). A policy with sources depends on the ContainerProfile, which
 // only the container binding resolves: no pod binding (podPlanNone). It adds
 // to stale each version it keeps from lastGood.
-func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, classErrors map[string]error, networkPlans map[types.UID]*NetworkPlan, filePlans map[types.UID]*FilePlan, lastGood []CompiledPolicy, b Binding, stale map[PolicyIdentity]bool) (Plan, podPlanState) {
-	var plan Plan
+//
+// scan says what the container's selection is, for the start gate's
+// omission rule (podPlansAt). Its certain is false when an in-scope policy
+// was not compiled from the snapshot (an error, a class error or a compile
+// error): it is left out, or held at its last good version, so the plan
+// does not show what the policy asks now (rev-b HIGH-4). Every in-scope
+// policy is scanned, also after a ContainerProfile source (CodeRabbit
+// #1231 4814491567); past a source the scan only reads, so the plan, the
+// state and stale are as before.
+func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, classErrors map[string]error, networkPlans map[types.UID]*NetworkPlan, filePlans map[types.UID]*FilePlan, lastGood []CompiledPolicy, b Binding, stale map[PolicyIdentity]bool) (plan Plan, state podPlanState, scan containerScan) {
+	scan.certain = true
 	selected := 0
 	keepLastGood := func(p desiredPolicy) {
+		if scan.sources {
+			return // past a source: read only
+		}
 		for _, previous := range lastGood {
 			if previous.Identity.UID == p.identity.UID {
 				plan.Policies = append(plan.Policies, previous)
@@ -705,6 +764,7 @@ func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, class
 				continue
 			}
 			selected++
+			scan.selected, scan.certain = true, false
 			keepLastGood(p)
 			continue
 		}
@@ -712,31 +772,83 @@ func podContainerPlan(policies []desiredPolicy, classes api.PolicyClasses, class
 			continue
 		}
 		selected++
+		scan.selected = true
+		scan.strict = scan.strict || p.gateStrict()
 		if len(p.spec.Sources) > 0 {
 			// Needs the ContainerProfile, which only the container binding
-			// resolves.
-			return Plan{}, podPlanNone
+			// resolves: no pod binding (podPlanNone, decided below).
+			scan.sources = true
+			continue
 		}
 		if policyClassError(p, classErrors) != nil {
+			scan.certain = false
 			keepLastGood(p)
 			continue
 		}
 		if _, err := Compile(context.Background(), p.identity, p.spec, classes, b, nil); err != nil {
+			scan.certain = false
 			keepLastGood(p)
 			continue
 		}
+		if scan.sources {
+			continue
+		}
 		compiled := CompiledPolicy{Identity: p.identity, Mode: p.spec.Mode, Privilege: p.spec.Privilege.DeepCopy(), Network: networkPlans[p.identity.UID], File: filePlans[p.identity.UID]}
+		// A served network or file document that still enforces makes the
+		// container Strict for the gate, as gateStrictSections does (rev-b
+		// LOW-8).
+		scan.strict = scan.strict || servesEnforce(compiled, SectionNetwork) || servesEnforce(compiled, SectionFile)
 		if compiled.Privilege != nil || compiled.Network != nil || compiled.File != nil {
 			plan.Policies = append(plan.Policies, compiled)
 		}
 	}
+	if scan.sources {
+		return Plan{}, podPlanNone, scan
+	}
 	if selected > MaxPoliciesPerBinding {
-		return Plan{}, podPlanKeep
+		scan.certain = false
+		return Plan{}, podPlanKeep, scan
 	}
 	if len(plan.Policies) == 0 {
-		return Plan{}, podPlanNone
+		return Plan{}, podPlanNone, scan
 	}
-	return plan, podPlanReady
+	scan.sections = true
+	return plan, podPlanReady, scan
+}
+
+// containerScan is what podContainerPlan saw of a container's selection.
+type containerScan struct {
+	// certain: every in-scope policy compiled from the snapshot.
+	certain bool
+	// selected: a policy selects the container (or is in scope with an
+	// error); strict: a selecting policy is gate-Strict; sources: one has
+	// ContainerProfile sources; sections: the container has a plan.
+	selected, strict, sources, sections bool
+}
+
+// join adds a container's scan to its pod's.
+func (s containerScan) join(o containerScan, first bool) containerScan {
+	if first {
+		return o
+	}
+	return containerScan{certain: s.certain && o.certain, selected: s.selected || o.selected, strict: s.strict || o.strict, sources: s.sources || o.sources, sections: s.sections || o.sections}
+}
+
+// mayOmit reports whether the start gate may leave a pod an earlier call
+// listed out of the listing, from its scan, when it has no pod plan now:
+// only when the classification is certain and the pod is positively one of
+// the cases whose mark goes (owner batches 8 and 18): Unselected, or
+// Selected with no pod section and not Strict with a shape (exec only, or
+// any not-Strict pod). A shape here is a source, or a container with
+// sections in a pod with no pod plan (sets differ, or a container has
+// none). Anything else gets a keep entry (PR #1231 CodeRabbit 4814491565:
+// fail-closed by default).
+func (s containerScan) mayOmit() bool {
+	if !s.certain {
+		return false
+	}
+	shaped := s.sources || s.sections
+	return !s.selected || !s.strict || !shaped
 }
 
 // policyClassError returns the errors of the shared path classes that p's exec

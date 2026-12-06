@@ -1382,6 +1382,41 @@ mount), with a manifest of the published slots (policies, revision digest,
 generation). Without a host bpffs, restart survival is off and a warning is
 logged.
 
+**One node-agent per node at a time.** Restart survival assumes that the
+previous node-agent on the node has exited before the new one starts: the
+DaemonSet must update with `maxSurge: 0` (the default). The start gate relies
+on this too. When it cannot read the previous run's pinned sets, it refuses
+the containers of pods that are Unselected, not start-gated or exempt. With
+the NRI start gate on, it narrows that refusal to pods older than node-agent's
+own container: a pod cgroup created after that container cannot carry a mark
+of the previous run. With overlapping node-agents, the old one could still
+mark newer pods, so do not set `maxSurge` above 0.
+
+The narrowing applies only when node-agent read its own cgroup ID (the
+watermark) at start and the pod's cgroup ID is strictly greater than it. In
+these cases the pod is still refused:
+
+- the watermark could not be read, or reads as the root cgroup (node-agent
+  then logs "node-agent's own cgroup ID not read");
+- the pod's cgroup ID is not resolved;
+- the pod's cgroup ID is equal to or lower than the watermark, that is the pod
+  is older than node-agent's container.
+
+So after a node-agent restart in which the previous run's pinned sets cannot be
+read, refusals of pods that predate the restart are expected; a refusal of a
+pod created after the restart points at an unread watermark.
+
+An inherited Strict pending mark is retired when this run proves the pod needs
+no Strict mark for that section. It is also retired when the pod's cgroup is
+gone, or when this run has committed an entry of equal or stricter class for
+that cgroup in its running instance (with the start gate on, only after
+Synchronize completed); that entry then supplies the protection. While any policy in a pod's scope fails to
+compile (an errored namespaced or cluster policy, a class error or a compile
+error), the pod's plan proves nothing, so retirement by classification stays
+blocked. An errored cluster policy is in every pod's scope: until it is fixed,
+no inherited mark of a live pod on the node is retired by classification. This
+only over-enforces; fix the policy to let them go.
+
 - **Restore.** At start each owner validates the pinned sets (manifest, section,
   boot, links and maps of the set) and restores the state maps of a valid set
   before its first instance starts. A set is removed at start only for a proven

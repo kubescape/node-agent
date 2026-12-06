@@ -163,8 +163,7 @@ func gateOffScenario(t *testing.T) []string {
 }
 
 // gateOffGolden is gateOffScenario's log at HEAD 98c0a432 (before S3),
-// recorded by running this file in a scratch copy of that commit
-// (n2-evidence/s3/gateoff-golden-head.log).
+// recorded by running this file in a scratch copy of that commit.
 const gateOffGolden = `-- bindPods
 BindPods [pod-uid/ns/pod cgroup=77 path=/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podpod_uid.slice plan=[policy-uid:enforce:priv=true] started=false]
 -- bindPods

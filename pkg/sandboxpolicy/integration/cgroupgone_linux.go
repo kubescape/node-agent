@@ -39,10 +39,10 @@ type handleSyscalls struct {
 	// pathID is cgroupID: the cgroup ID (inode) of the cgroup v2 directory
 	// rel under root, for the live veto.
 	pathID func(root, rel string) (uint64, error)
-	// findID is findCgroupID: the path (relative to root) of the cgroup v2
-	// directory whose ID is id, searched over the whole hierarchy; for an
-	// ID with no noted path, before it is called gone. nil: no search.
-	findID func(root string, id uint64) (rel string, found bool, err error)
+	// walkIDs is walkCgroupIDs: the path (relative to root) of every cgroup
+	// v2 directory of the hierarchy, by ID; for the IDs with no noted path,
+	// before one is called gone. nil: no search.
+	walkIDs func(root string) (map[uint64]string, error)
 	// now is the clock of the two-check rule.
 	now func() time.Time
 }
@@ -73,10 +73,10 @@ var linuxHandleSyscalls = handleSyscalls{
 		c := uint(unix.CAP_DAC_READ_SEARCH)
 		return data[c/32].Effective&(1<<(c%32)) != 0, nil
 	},
-	close:  unix.Close,
-	pathID: cgroupID,
-	findID: findCgroupID,
-	now:    time.Now,
+	close:   unix.Close,
+	pathID:  cgroupID,
+	walkIDs: walkCgroupIDs,
+	now:     time.Now,
 }
 
 // goneConfirmAfter is the least time between the two ESTALE answers that
@@ -125,6 +125,45 @@ type cgroupGoneChecker struct {
 	// failures counts the checks that could not decide (logged on the
 	// first one only, so a missing capability does not flood the log).
 	failures atomic.Uint64
+	// walk is the last search of the hierarchy (walkIDs) for the pathless
+	// verdicts: the gate refresh checks every ID in one pass, so one walk
+	// serves all of its pathless IDs. Guarded by probe.
+	walk cgroupWalk
+}
+
+// cgroupWalk is one successful search of the cgroup v2 hierarchy: when it
+// started, and the directories it found by ID (nil: none kept).
+type cgroupWalk struct {
+	at  time.Time
+	ids map[uint64]string
+}
+
+// walkReuse is how long a search of the hierarchy serves other pathless
+// verdicts: less than goneConfirmAfter, so a reused search always started
+// after the first ESTALE answer of the ID it decides (that answer is at
+// least goneConfirmAfter before the verdict); the ID existed before then,
+// so a directory with it that was live at the search was found. It is much
+// shorter than the refresh period (5 s). Only a successful search is
+// reused.
+const walkReuse = goneConfirmAfter / 2
+
+// findPathless is the search of a pathless verdict (walkIDs): the
+// directory with id, from a successful search that started within
+// walkReuse, or a new one. A failed search is never kept: it decides
+// nothing, and the next pathless verdict searches again (rev-a LOW 2).
+// Runs under probe, outside mu.
+func (c *cgroupGoneChecker) findPathless(id uint64) (string, bool, error) {
+	now := c.sys.now()
+	if c.walk.ids == nil || now.Sub(c.walk.at) >= walkReuse || now.Before(c.walk.at) {
+		ids, err := c.sys.walkIDs(c.root)
+		if err != nil {
+			c.walk = cgroupWalk{}
+			return "", false, err
+		}
+		c.walk = cgroupWalk{at: now, ids: ids}
+	}
+	rel, found := c.walk.ids[id]
+	return rel, found, nil
 }
 
 // newCgroupGoneChecker opens the cgroup v2 root at root (the host's
@@ -233,13 +272,13 @@ func (c *cgroupGoneChecker) forgetPaths(old map[uint64]notedPath, now time.Time)
 	}
 }
 
-// findCgroupID searches the cgroup v2 hierarchy under root for the
-// directory whose inode (the cgroup ID) is id, and returns its path
-// relative to root ("/" prefixed). A descendant removed during the walk is
-// skipped; a root that cannot be searched (missing, not a directory) and
-// any other error stop it (undecided: CodeRabbit #1165 4806793317).
-func findCgroupID(root string, id uint64) (string, bool, error) {
-	var rel string
+// walkCgroupIDs searches the cgroup v2 hierarchy under root and returns the
+// path relative to root ("/" prefixed) of every directory, by inode (the
+// cgroup ID). A descendant removed during the walk is skipped; a root that
+// cannot be searched (missing, not a directory) and any other error stop it
+// (undecided: CodeRabbit #1165 4806793317).
+func walkCgroupIDs(root string) (map[uint64]string, error) {
+	ids := map[uint64]string{}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) && path != root {
@@ -264,20 +303,20 @@ func findCgroupID(root string, id uint64) (string, bool, error) {
 		if !ok {
 			return fmt.Errorf("%s: no inode", path)
 		}
-		if st.Ino == id {
-			r, err := filepath.Rel(root, path)
-			if err != nil {
-				return err
-			}
-			rel = "/" + r
-			return fs.SkipAll
+		r, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
 		}
+		if r == "." {
+			r = ""
+		}
+		ids[st.Ino] = "/" + r
 		return nil
 	})
 	if err != nil {
-		return "", false, err
+		return nil, err
 	}
-	return rel, rel != "", nil
+	return ids, nil
 }
 
 // selfTest proves the check can answer on this node before the gate uses it
@@ -414,15 +453,17 @@ func (c *cgroupGoneChecker) gone(id uint64) bool {
 		if cur, ok := c.paths[id]; ok != hadPath || cur != checked {
 			return false
 		}
-		if !hadPath && c.sys.findID != nil {
+		if !hadPath && c.sys.walkIDs != nil {
 			// No path ever named this ID (an adopted mark no join or bind
 			// noted): the ESTALE answers are the only evidence, and
 			// allocation pressure can repeat them for a live cgroup
 			// (Copilot #1165 4799124503). Independent evidence: no
 			// directory of the hierarchy has this ID. A search that cannot
 			// finish decides nothing; a directory found is noted (its veto).
+			// One search serves every pathless verdict of a refresh
+			// (findPathless).
 			c.mu.Unlock()
-			rel, found, err := c.sys.findID(c.root, id)
+			rel, found, err := c.findPathless(id)
 			c.mu.Lock()
 			if err != nil || found {
 				if found {

@@ -1469,7 +1469,7 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 			if uid != b.PodUID {
 				// Classified as ClassifyPod classifies a static pod: from
 				// its mirror pod, which names the kubelet UID.
-				p.ref.Annotations = map[string]string{configSourceAnnotation: "file"}
+				p.ref.Annotations = map[string]string{sandboxpolicy.ConfigSourceAnnotation: "file"}
 				p.facts.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: string(uid)}
 			}
 			pods[uid] = p
@@ -1477,6 +1477,13 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 		}
 		p.facts.Containers = append(p.facts.Containers, sandboxpolicy.PodContainer{Name: b.ContainerName, Kind: b.Kind})
 	}
+	// recheck: the static pods to unmark through a mirror claim, by kubelet
+	// UID, with their mirror pod and sequence.
+	type recheck struct {
+		mirror types.UID
+		seq    sandboxpolicy.Seq
+	}
+	rechecks := map[types.UID]recheck{}
 	for _, uid := range order {
 		p := pods[uid]
 		c := s.Controller.ClassifyPod(ctx, sandboxpolicy.ClassifyRequest{Pod: p.ref}, sandboxpolicy.PodSource{
@@ -1486,11 +1493,11 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 				return p.facts, namespace == p.ref.Namespace && name == p.ref.Name
 			},
 		})
-		// Selected with no pod-bindable section and no shape a pod binding
-		// cannot express: only exec or http policies select the pod, so
-		// no pod binding is wanted any more (Copilot #1165 4796605589).
-		noPodSections := c.Class == sandboxpolicy.PodSelected && len(c.Sections) == 0 && c.Shape == 0
-		if (c.Class == sandboxpolicy.PodUnselected && !c.Exempt) || noPodSections {
+		// Selected and wanting no pod mark (noPodSections: no pod-bindable
+		// section, and not Strict or with no shape; Copilot #1165
+		// 4796605589; owner batch 18, rev-b HIGH-1): no pod binding is
+		// wanted any more. The reclassification uses the same rule.
+		if (c.Class == sandboxpolicy.PodUnselected && !c.Exempt) || noPodSections(c) {
 			// An NRI-marked pod whose unmark keeps failing, for this
 			// outcome, waits for the reclassification's backoff on this
 			// path too (Copilot #1178 4792364036), across unchanged
@@ -1499,20 +1506,31 @@ func (s *Service) unmarkDeselected(ctx context.Context, gate *podGate, scheduled
 			if n := s.nriGate; n != nil && n.backingOff(uid, outcomeKey(c)) {
 				continue
 			}
-			// A static pod's mirror claim may be up to mirrorCacheTTL old:
-			// before its unmark it is read again, uncached, and must still
-			// be the only claim (CodeRabbit #1165 4806793402).
-			if p.mirror != uid && s.staticPodMirrors(ctx, map[types.UID]nriIdentity{uid: candidates[uid]}, epoch, true)[p.mirror] != uid {
+			if p.mirror != uid {
+				rechecks[uid] = recheck{mirror: p.mirror, seq: c.Seq}
 				continue
 			}
 			gate.unmarkDeselected(uid, c.Seq)
 		}
 	}
+	if len(rechecks) == 0 {
+		return
+	}
+	// A static pod's mirror claim may be up to mirrorCacheTTL old: before
+	// its unmark it is read again, uncached, and must still be the only
+	// claim (CodeRabbit #1165 4806793402). One uncached read serves every
+	// static pod of this refresh.
+	ids := make(map[types.UID]nriIdentity, len(rechecks))
+	for uid := range rechecks {
+		ids[uid] = candidates[uid]
+	}
+	fresh := s.staticPodMirrors(ctx, ids, epoch, true)
+	for uid, r := range rechecks {
+		if fresh[r.mirror] == uid {
+			gate.unmarkDeselected(uid, r.seq)
+		}
+	}
 }
-
-// configSourceAnnotation is the kubelet's pod source annotation: a value
-// other than "api" marks a static pod (sandboxpolicy.ClassifyPod).
-const configSourceAnnotation = "kubernetes.io/config.source"
 
 // staticPodMirrors maps the mirror pod (API UID) of each NRI candidate that
 // the NRI payload marks static (gateSandbox.Static) to the candidate's
@@ -1638,9 +1656,19 @@ func (s *Service) bindGatePodPlans(ctx context.Context, gate *podGate, pods []sa
 		// the moment it may be in force (Copilot #1176 4799235745).
 		n.noteRefreshStrict(pods, seq)
 	}
-	err := gate.backend.BindPodsAt(ctx, pods, seq)
-	// Whatever err says: an ErrStaleSequence never means nothing changed.
-	gate.afterBind(pods, releases)
+	// A hold refuses its last read-back while this write runs: it may
+	// replace a pod's mark and then block on another (PR #1231 Copilot
+	// 4811942032).
+	err := func() error {
+		gate.beginWrites(pods)
+		// Deferred, so they run on a panic too, last in first out:
+		// afterBind counts the commit before endWrites ends the write, so
+		// a hold never sees neither. Whatever err says: an
+		// ErrStaleSequence never means nothing changed.
+		defer gate.endWrites(pods)
+		defer gate.afterBind(pods, releases)
+		return gate.backend.BindPodsAt(ctx, pods, seq)
+	}()
 	if err == nil {
 		return true
 	}
@@ -1673,9 +1701,13 @@ func (s *Service) reclassifyNRIPods(ctx context.Context, pods []sandboxpolicy.Po
 	if n == nil || poll || s.podSeq == nil {
 		return
 	}
+	// Only a pod listed with a plan is bound (true). A keep entry (Plan{},
+	// no policy) is held (false): it is still reclassified, which may raise
+	// its mark to Strict, never unmark or lower it (rev-b MEDIUM-3: during a
+	// binding error the listing's inputs can lag a new Strict policy).
 	bound := make(map[types.UID]bool, len(pods))
 	for _, p := range pods {
-		bound[p.PodUID] = true
+		bound[p.PodUID] = bound[p.PodUID] || len(p.Plan.Policies) > 0
 	}
 	n.reclassifyUnbound(ctx, bound, *s.podSeq)
 }
@@ -2100,20 +2132,22 @@ func (s *Service) Close(ctx context.Context) error {
 	// exits, so enforcement goes on until then.
 	s.removePinsOnUninstall()
 	reportStop(fenced)
+	if gate := s.gate.Load(); gate != nil && !s.backendClosed {
+		// The pod gate's workers write to the backend: stop them first.
+		// When they do not stop within ctx, Close returns without closing
+		// the backend (S3 review v2 N5); a later Close retries both, and
+		// gate.close is idempotent. Before the fence join, which may spend
+		// ctx (re-merge review v1 F3): the workers were canceled above and
+		// use nothing the fence retirement consumer holds.
+		if err := gate.close(ctx); err != nil {
+			return err
+		}
+	}
 	// Only now, after the fence is armed, the pins are handled and
 	// AgentStopping is written, join the fence retirement consumer (its ctx
 	// was cancelled above). It never blocks shutdown: a consumer stuck in an
 	// IG call is logged and left to the process exit.
 	s.joinFenceRetirement(ctx, retireDone)
-	if gate := s.gate.Load(); gate != nil && !s.backendClosed {
-		// The pod gate's workers write to the backend: stop them first.
-		// When they do not stop within ctx, Close returns without closing
-		// the backend (S3 review v2 N5); a later Close retries both, and
-		// gate.close is idempotent.
-		if err := gate.close(ctx); err != nil {
-			return err
-		}
-	}
 	if !s.backendClosed {
 		if err := s.backend.Close(ctx); err != nil {
 			return err

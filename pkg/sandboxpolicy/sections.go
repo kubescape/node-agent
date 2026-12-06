@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -43,6 +44,8 @@ type SectionBackend struct {
 	active   map[string]sectionPlans
 	// prepareMu guards section.prepared.
 	prepareMu sync.Mutex
+	// watermark is the cgroup-ID watermark (SetCgroupWatermark; 0: none).
+	watermark atomic.Uint64
 }
 
 // section is one section backend next to exec.
@@ -429,6 +432,32 @@ type NRISyncSequencer interface {
 	SetNRISyncSeq(epoch uint64, seq Seq)
 }
 
+// NRICgroupProver is implemented by a pod gate that takes a cgroup into
+// the proof of a completed Synchronize after it (rev-a MEDIUM on #1176
+// 4802130614): ProveNRICgroup records cgroup as proven for the Synchronize
+// on epoch when seq, this run's classification of its pod needing no
+// Strict pending mark, is at or after that Synchronize's sequence (owner
+// batch 12). false: not recorded (another completion, no sequence, an
+// older classification, or the gate busy until deadline: it waits for it
+// until deadline at most, and a passed deadline gets one try; PR #1231
+// Copilot 4812087571). The caller keeps an unrecorded cgroup queued.
+type NRICgroupProver interface {
+	ProveNRICgroup(epoch, cgroup uint64, seq Seq, deadline time.Time) bool
+}
+
+// ProveNRICgroup asks every section whose pod gate takes it
+// (NRICgroupProver), each bounded by deadline; true only when each of them
+// recorded it.
+func (s *SectionBackend) ProveNRICgroup(epoch, cgroup uint64, seq Seq, deadline time.Time) bool {
+	ok := true
+	for _, sec := range s.sections {
+		if p, is := sec.backend.(NRICgroupProver); is {
+			ok = p.ProveNRICgroup(epoch, cgroup, seq, deadline) && ok
+		}
+	}
+	return ok
+}
+
 // AdoptedPendingReader is implemented by a pod gate that can read back a
 // previous run's pending marks (Copilot #1176 4802130614): AdoptedPending
 // reports whether a Strict one that this run does not hold is still on
@@ -447,17 +476,52 @@ type AdoptedPendingReader interface {
 // mark included, and nothing of this run can read them.
 var ErrPinnedSetsKept = errors.New("the pinned sets of the previous node-agent run are kept and may still enforce")
 
+// SetCgroupWatermark sets the cgroup-ID watermark: no previous node-agent
+// run can have marked a cgroup whose ID is above it (rev-a MEDIUM on #1176
+// round 1; owner batch 17 follow-up). Call it once, before the start gate
+// runs; 0 (the default) narrows nothing.
+//
+// Why that holds for the ID of node-agent's own container cgroup, which is
+// what the service passes (Service.EnableNRIStartGate): a previous run
+// writes a mark only on a cgroup that exists while it runs, and it stopped
+// before this container's cgroup was created (the kubelet starts a
+// restarted container only after the old one exited, and a DaemonSet
+// update with maxSurge 0 creates the new pod only after the old one is
+// gone). A cgroup v2 ID is the kernfs node ID, allocated in increasing
+// order and never reused (on 64-bit), so every cgroup such a run could
+// mark has a lower ID. A watermark that is too high only refuses more; one
+// that is too low (a process moved into an older cgroup, or two
+// node-agents on one node) would let a marked cgroup through, so the
+// service passes the ID of the cgroup it reads node-agent's own process
+// in, and nothing when it cannot read it or reads the root cgroup.
+//
+// Assumption (rev-b LOW-2): one node-agent per node, never two at once:
+// the DaemonSet updates with maxSurge 0 (the old pod is gone before the
+// new one is created). Restart survival assumes the same. With an overlap,
+// the old run could mark a cgroup created after this run's watermark.
+func (s *SectionBackend) SetCgroupWatermark(id uint64) {
+	s.watermark.Store(id)
+}
+
 // AdoptedPending asks every section whose backend reads them back
 // (AdoptedPendingReader): true when any has a Strict one on cgroupID; any
 // error is an error (fail-closed). An unavailable section whose previous
-// runs' pinned sets were kept (ErrPinnedSetsKept) cannot tell: an error
-// (Copilot #1176 4810415632).
+// runs' pinned sets were kept (ErrPinnedSetsKept), or whose restart
+// survival could not read them (an AdoptedPending error wrapping it),
+// cannot tell: an error (Copilot #1176 4810415561, 4810415632), except for
+// a cgroup above the watermark (SetCgroupWatermark), which no previous run
+// can have marked: clear. Cgroup 0 (unresolved) and every cgroup at or
+// below the watermark keep the error.
 func (s *SectionBackend) AdoptedPending(cgroupID uint64, deadline time.Time) (bool, error) {
+	w := s.watermark.Load()
+	newer := w != 0 && cgroupID > w
 	var errs []error
 	strict := false
 	for _, sec := range s.sections {
 		if sec.backend == nil && errors.Is(sec.unavailable, ErrPinnedSetsKept) {
-			errs = append(errs, fmt.Errorf("%s: %w", sec.name, sec.unavailable))
+			if !newer {
+				errs = append(errs, fmt.Errorf("%s: %w", sec.name, sec.unavailable))
+			}
 			continue
 		}
 		r, ok := sec.backend.(AdoptedPendingReader)
@@ -465,7 +529,7 @@ func (s *SectionBackend) AdoptedPending(cgroupID uint64, deadline time.Time) (bo
 			continue
 		}
 		found, err := r.AdoptedPending(cgroupID, deadline)
-		if err != nil {
+		if err != nil && !(newer && errors.Is(err, ErrPinnedSetsKept)) {
 			errs = append(errs, fmt.Errorf("%s: %w", sec.name, err))
 		}
 		strict = strict || found

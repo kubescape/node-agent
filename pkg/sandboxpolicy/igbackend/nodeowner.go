@@ -168,6 +168,12 @@ type podBinding struct {
 	// Status reports it faulted, never confirmed (CodeRabbit #1165
 	// 4806793247), until a call applies the input.
 	refusedPlan bool
+	// refusedSeq is the sequence of the newest listing that set refusedPlan
+	// (nil: only BindPods without one). A stale refusal never lowers it, and
+	// a listing older than it does not reset the refusal (PR #1231
+	// CodeRabbit 4813351890). A MarkPod at a strictly newer sequence that
+	// leaves the record holding its plan clears both (clearRefusedPlan).
+	refusedSeq *sandboxpolicy.Seq
 	// confirmed: the binding judges every task of the pod's containers. With
 	// arming, only when it was bound in the current instance before any
 	// container of the pod started (a pod binding arms no running task).
@@ -382,6 +388,57 @@ func (p *podBinding) admits(seq *sandboxpolicy.Seq, loosen, raise, sameSet bool)
 
 // advance keeps the newest sequence that wrote the record: it never lowers
 // lastSeq (a sequence-neutral bind at an older sequence keeps it).
+// refusePlan records that a listing at seq (nil: BindPods) asked for a plan
+// the record does not hold (refusedPlan). refusedSeq keeps the newest
+// refusing listing's sequence (the join with a kept one, so an incomparable
+// pair clears only after both): a stale listing's refusal never lowers it.
+func (p *podBinding) refusePlan(seq *sandboxpolicy.Seq) {
+	switch {
+	case seq == nil && !p.refusedPlan:
+		p.refusedSeq = nil
+	case seq == nil:
+		// A refusal without a sequence keeps a sequenced one's.
+	case p.refusedPlan && p.refusedSeq != nil:
+		at := joinSeq(*p.refusedSeq, *seq)
+		p.refusedSeq = &at
+	default:
+		at := *seq
+		p.refusedSeq = &at
+	}
+	p.refusedPlan = true
+}
+
+// resetRefusal lets a listing at seq (nil: BindPods) decide the record's
+// refusal again: it clears a refusal no newer than seq. A refusal set by a
+// newer listing stays (PR #1231 CodeRabbit 4813351890); so does a
+// sequenced one for a listing without a sequence.
+func (p *podBinding) resetRefusal(seq *sandboxpolicy.Seq) {
+	if !p.refusedPlan {
+		return
+	}
+	if p.refusedSeq != nil {
+		if seq == nil {
+			return
+		}
+		if o := seq.Compare(*p.refusedSeq); o != sandboxpolicy.SeqNewer && o != sandboxpolicy.SeqEqual {
+			return
+		}
+	}
+	p.refusedPlan, p.refusedSeq = false, nil
+}
+
+// clearRefusedPlan clears refusedPlan after a MarkPod at seq left the record
+// holding the mark's plan: that classification is newer than the refused
+// listing, so the record holds the plan the input asks for now. Only a
+// strictly newer seq clears it: an equal or incomparable one may be the
+// refused listing's own input (another set at an equal sequence, owner batch
+// 16), and a listing without a sequence is only cleared by the next listing.
+func (p *podBinding) clearRefusedPlan(seq sandboxpolicy.Seq) {
+	if p.refusedPlan && p.refusedSeq != nil && seq.Compare(*p.refusedSeq) == sandboxpolicy.SeqNewer {
+		p.refusedPlan, p.refusedSeq = false, nil
+	}
+}
+
 func (p *podBinding) advance(seq *sandboxpolicy.Seq) {
 	if p.sequenced && seq != nil && seq.Compare(p.lastSeq) == sandboxpolicy.SeqNewer {
 		p.lastSeq = *seq
@@ -686,6 +743,12 @@ type nodeOwner[C any] struct {
 	// it retires an inherited Strict pending mark (owner batch 12,
 	// auditRetires).
 	nriSyncSeq *sandboxpolicy.Seq
+	// newestSeq is the join of every sequence a sequenced write (MarkPod,
+	// UnmarkPod, BindPodsAt) brought, refused or not: the newest
+	// classification data this owner has seen. A re-proof records only a
+	// classification not older than it (ProveNRICgroup; PR #1231 CodeRabbit
+	// 4813351923). Under mu.
+	newestSeq *sandboxpolicy.Seq
 }
 
 // removedPruneEvery: the sweep checks the removed cgroups' gone proof once
@@ -1495,6 +1558,12 @@ func (b *nodeOwner[C]) BindPodsAt(ctx context.Context, pods []sandboxpolicy.PodB
 func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBinding, seq *sandboxpolicy.Seq) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.noteSeq(seq)
+	if seq != nil {
+		// After the call's own checks, whatever it wrote; an early return
+		// skips the sweep below, which forgets them first.
+		defer b.forgetProofs(pods)
+	}
 	if b.closed {
 		return fmt.Errorf("%s backend is closed", b.section.name)
 	}
@@ -1510,7 +1579,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 	refused := 0
 	stale := func(p sandboxpolicy.PodBinding) {
 		if current := b.pods[p.PodUID]; current != nil {
-			current.refusedPlan = true
+			current.refusePlan(seq)
 		}
 		if seq == nil {
 			refused++
@@ -1519,10 +1588,11 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 		errs = append(errs, b.errStale(p))
 	}
 	b.absentKept = 0
-	// Each listed pod's refusal is decided again by this call (stale).
+	// Each listed pod's refusal is decided again by this call (stale),
+	// unless a newer listing set it (resetRefusal).
 	for uid := range wanted {
 		if current := b.pods[uid]; current != nil {
-			current.refusedPlan = false
+			current.resetRefusal(seq)
 		}
 	}
 	// The gone proof is I/O under mu: checked for missing pods once every
@@ -1775,7 +1845,7 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			// #1162 round 8): refused, the mark stays. Decided just
 			// before the unbind and bind (rev-b LOW-1): a pod that gets
 			// no pod bind (its containers started) reports nothing.
-			errs = append(errs, fmt.Errorf("%s pod %s/%s: an inherited Strict pending mark stays until a proof retires it: %w", b.section.name, p.Namespace, p.PodName, sandboxpolicy.ErrPolicyEntry))
+			errs = append(errs, fmt.Errorf("%s pod %s/%s: %w", b.section.name, p.Namespace, p.PodName, sandboxpolicy.ErrInheritedStrictMark))
 			continue
 		}
 		unbound := current != nil && current.bindPending
@@ -1847,8 +1917,15 @@ func (b *nodeOwner[C]) bindPods(ctx context.Context, pods []sandboxpolicy.PodBin
 			continue // a removal: decided by stale above
 		}
 		if current.combination != combination || b.class(current) != b.gateStrict(p.Plan, policies) || current.pod.CgroupID != p.CgroupID {
-			current.refusedPlan = true
+			current.refusePlan(seq)
 		}
+	}
+	if seq != nil {
+		// Before this call's own sweep, which may drop adopted pending
+		// marks (keepPending): a listed cgroup's proof must not retire its
+		// mark after this write, failed or not (rev-b HIGH-2). The write's
+		// own checks above have run.
+		b.forgetProofs(pods)
 	}
 	return errors.Join(append(errs, b.sweep(), b.retire(ctx))...)
 }
@@ -1960,6 +2037,8 @@ func (b *nodeOwner[C]) readyInstance() error {
 func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, seq sandboxpolicy.Seq) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.noteSeq(&seq)
+	defer b.forgetProof(pod.CgroupID)
 	if err := b.readyInstance(); err != nil {
 		return err
 	}
@@ -2050,7 +2129,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 			// the cgroup is gone, Synchronize proved the pod Unselected or
 			// absent, or a committed entry covers it). It keeps denying, and
 			// its entry stays as it is (Copilot #1162 round 8).
-			return fmt.Errorf("%s pod %s/%s: an inherited Strict pending mark stays until a proof retires it: %w", b.section.name, pod.Namespace, pod.PodName, sandboxpolicy.ErrPolicyEntry)
+			return fmt.Errorf("%s pod %s/%s: %w", b.section.name, pod.Namespace, pod.PodName, sandboxpolicy.ErrInheritedStrictMark)
 		}
 		// No entry, or a previous run's mark (adopted) that the plan's
 		// class does not lower, or that a proof retires: this run's mark
@@ -2090,6 +2169,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 			current.pod.Plan, current.strict = pod.Plan, strict
 		}
 		current.advance(&seq)
+		current.clearRefusedPlan(seq)
 		return nil
 	}
 	if current.combination == combination && current.strict == strict {
@@ -2101,6 +2181,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 			}
 		}
 		current.advance(&seq)
+		current.clearRefusedPlan(seq)
 		return nil
 	}
 	if !seq.Admits(current.lastSeq, current.strict && !strict, sameSetOrRaise(current.combination == combination, current.strict, strict)) {
@@ -2110,6 +2191,7 @@ func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, 
 		return err
 	}
 	current.advance(&seq)
+	current.clearRefusedPlan(seq)
 	return nil
 }
 
@@ -2349,6 +2431,14 @@ func (b *nodeOwner[C]) unbindAdoptedMark(uid types.UID, cgroupID uint64) error {
 func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID uint64, seq sandboxpolicy.Seq) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.noteSeq(&seq)
+	// Deferred past this call's sweep, unlike bindPods (rev-b HIGH-2): the
+	// sweep runs only after this unmark unbound this run's own record of
+	// cgroupID, which held the cgroup's one entry (a mark or bind takes an
+	// adopted entry over), so no adopted pending mark of cgroupID is left
+	// for it to drop; and an old set's mark there is retired by both the
+	// proof and this unmark's own Unselected classification.
+	defer b.forgetProof(cgroupID)
 	p := b.pods[uid]
 	if p == nil {
 		last, known := b.removed[cgroupID]

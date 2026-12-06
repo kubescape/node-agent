@@ -179,6 +179,11 @@ func (g *fakeGate) SetNRISynced(epoch uint64, proven map[uint64]bool) {
 	g.synced = append(g.synced, fmt.Sprintf("%d:%v", epoch, ids))
 }
 
+// ReproveCgroup records the call.
+func (g *fakeGate) ReproveCgroup(epoch uint64, sb Sandbox) {
+	g.record("Reprove %d %s %d %s", epoch, sb.ID, sb.CgroupID, sb.UID)
+}
+
 // ClassificationSeq answers syncSeq and records the call, in order.
 func (g *fakeGate) ClassificationSeq(context.Context) sandboxpolicy.Seq {
 	g.record("ClassificationSeq")

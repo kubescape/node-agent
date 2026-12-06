@@ -54,7 +54,7 @@ func (f *fakePods) source() PodSource {
 // regular container "app" and the label app=test.
 func testPod(namespace, name string) (NRIPod, PodFacts) {
 	uid := types.UID(namespace + "-" + name + "-uid")
-	return NRIPod{UID: uid, Namespace: namespace, Name: name, Annotations: map[string]string{configSourceAnnotation: "api"}},
+	return NRIPod{UID: uid, Namespace: namespace, Name: name, Annotations: map[string]string{ConfigSourceAnnotation: "api"}},
 		PodFacts{UID: uid, Labels: map[string]string{"app": "test"}, Containers: []PodContainer{{Name: "app", Kind: "regular"}}, NamespaceLabels: map[string]string{"team": "red"}}
 }
 
@@ -248,7 +248,7 @@ func TestClassifyStaticPods(t *testing.T) {
 	c := syncedController(t, privPolicy("priv", "kube-system"))
 	pod, facts := testPod("kube-system", "etcd-node")
 	pod.UID = "static-hash"
-	pod.Annotations = map[string]string{configSourceAnnotation: "file"}
+	pod.Annotations = map[string]string{ConfigSourceAnnotation: "file"}
 	mirror := facts
 	mirror.UID = "mirror-uid"
 	for _, tc := range []struct {
@@ -274,7 +274,7 @@ func TestClassifyStaticPods(t *testing.T) {
 	}
 	// A pod whose UID equals the mirror's would match only as an API pod.
 	apiPod := pod
-	apiPod.Annotations = map[string]string{configSourceAnnotation: "api"}
+	apiPod.Annotations = map[string]string{ConfigSourceAnnotation: "api"}
 	m := mirror
 	m.Annotations = map[string]string{configMirrorAnnotation: "static-hash"}
 	if got := classifyOne(t, c, apiPod, m); got.Class != PodUnknown {
@@ -1193,8 +1193,11 @@ func TestPodPlansAtIgnoresClassifyOnlyTranslations(t *testing.T) {
 		t.Fatalf("ClassifyPod under bindingError: %+v", got)
 	}
 	b := Binding{PodUID: pod.UID, Namespace: "ns", PodName: "pod", ContainerName: "app", Kind: "regular", PodLabels: facts.Labels, NamespaceLabels: facts.NamespaceLabels}
+	// No plan from a classify-only translation: at most the start gate's
+	// keep entry (no policy, no section absent) for an uncertain pod (PR
+	// #1231 rev-b MEDIUM-2), which binds nothing.
 	plans, _, ok := c.PodPlansAt([]Binding{b})
-	if _, listed := plans[pod.UID]; !ok || listed {
+	if got, listed := plans[pod.UID]; !ok || listed && (len(got.Policies) != 0 || len(got.Absent) != 0) {
 		t.Fatalf("PodPlansAt under bindingError: %v %+v", ok, plans)
 	}
 	if err := c.SetBindings(ctx, nil); err != nil {
