@@ -1523,10 +1523,12 @@ int main(int argc, char **argv)
 // overlay's upper layer (the super block of the copy-up skip), and on
 // /dev/shm (another file system). The same request without a personality is
 // judged too. Docker's default seccomp profile refuses io_uring, so the test
-// starts its own container without it.
+// starts its own container without it. On AppArmor hosts (kernel 6.8+),
+// docker-default also denies io_uring override_creds (EACCES on the
+// personality request before any BPF hook runs), so AppArmor is off too.
 func TestIoUringAttrIsJudged(t *testing.T) {
 	f := newKernelFixture(t)
-	out, err := exec.CommandContext(f.ctx, "docker", "run", "-d", "--label", "qual=1", "--security-opt", "seccomp=unconfined",
+	out, err := exec.CommandContext(f.ctx, "docker", "run", "-d", "--label", "qual=1", "--security-opt", "seccomp=unconfined", "--security-opt", "apparmor=unconfined",
 		"debian:bookworm-slim", "sleep", "infinity").Output()
 	if err != nil {
 		t.Fatalf("start the io_uring container: %v", err)
