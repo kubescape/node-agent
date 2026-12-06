@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -12,8 +13,10 @@ import (
 
 	nriapi "github.com/containerd/nri/pkg/api"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
 )
@@ -37,6 +40,11 @@ type s8aStarter struct {
 	result  sandboxpolicy.StartingResult
 	bindErr error
 	delay   time.Duration
+	// censused records PrepareUnbound's bindings; censusErr answers it.
+	censused  []sandboxpolicy.Binding
+	censusErr error
+	// noFence: no exec fence is configured.
+	noFence bool
 }
 
 func (f *s8aStarter) starter() *execStarter {
@@ -75,7 +83,21 @@ func (f *s8aStarter) starter() *execStarter {
 			}
 			return res, err
 		},
-		fenceActive: func() bool { return false },
+		census: func(ctx context.Context, b sandboxpolicy.Binding, deadline time.Time) error {
+			f.mu.Lock()
+			f.censused = append(f.censused, b)
+			err, delay := f.censusErr, f.delay
+			f.mu.Unlock()
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-ctx.Done():
+				}
+			}
+			return err
+		},
+		fenceActive:     func() bool { return false },
+		fenceConfigured: func() bool { return !f.noFence },
 	}
 }
 
@@ -146,6 +168,114 @@ func TestS8aBindExecPassesClassification(t *testing.T) {
 				t.Fatalf("bind got classifications %+v, want %+v", f.classes, class)
 			}
 		})
+	}
+}
+
+// TestS8bPrepareUnbound (LOW-P1): the census of a container admitted
+// without its bind gets the verified binding (NRI payload, informer, /proc),
+// adds nothing to the prestart registry, passes the census error on, and
+// returns by the deadline.
+func TestS8bPrepareUnbound(t *testing.T) {
+	s, n := s8aGate(t)
+	f := &s8aStarter{ticks: []string{"100"}}
+	s.execStart = f.starter()
+	if err := n.PrepareUnbound(t.Context(), s8aSandbox(), s8aContainer(), "containerd", time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	want := sandboxpolicy.Binding{Runtime: "containerd", ContainerID: s8aID, CgroupPath: s8aCgroup, CgroupID: s8aCgroupID, PID: s8aPID, MountNamespace: s8aMountNS, PodUID: "pod-uid", Namespace: "ns", PodName: "pod", ContainerName: "app", Kind: "regular"}
+	if len(f.censused) != 1 || !sameStartIdentity(f.censused[0], want) || len(f.bound) != 0 || s.prestart.len() != 0 {
+		t.Fatalf("census %+v, bound %v, registry %d", f.censused, f.bound, s.prestart.len())
+	}
+	f.mu.Lock()
+	f.censusErr = errors.New("fence refused")
+	f.mu.Unlock()
+	if err := n.PrepareUnbound(t.Context(), s8aSandbox(), s8aContainer(), "containerd", time.Now().Add(time.Second)); err == nil || !strings.Contains(err.Error(), "fence refused") {
+		t.Fatalf("census error: %v", err)
+	}
+	f.mu.Lock()
+	f.censusErr, f.delay = nil, time.Minute
+	f.mu.Unlock()
+	start := time.Now()
+	if err := n.PrepareUnbound(t.Context(), s8aSandbox(), s8aContainer(), "containerd", start.Add(200*time.Millisecond)); err == nil || !strings.Contains(err.Error(), "work deadline") || time.Since(start) > time.Second {
+		t.Fatalf("slow census: %v after %v", err, time.Since(start))
+	}
+	count := func() int {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.censused)
+	}
+	// No fence configured: nil at once, even for an unsupported runtime or
+	// an unverifiable identity (CodeRabbit #1237 4818645952).
+	f.mu.Lock()
+	f.noFence = true
+	f.mu.Unlock()
+	noPID := s8aContainer()
+	noPID.Pid = 0
+	before := count()
+	if err := n.PrepareUnbound(t.Context(), s8aSandbox(), noPID, "cri-o", time.Now().Add(time.Second)); err != nil || count() != before {
+		t.Fatalf("no fence: %v, census %d", err, count()-before)
+	}
+	f.mu.Lock()
+	f.noFence = false
+	f.mu.Unlock()
+	// An identity fault refuses before the census. The slow census may
+	// still run: read and write under its lock.
+	ctr := s8aContainer()
+	ctr.Pid = 0
+	censused := count()
+	if err := n.PrepareUnbound(t.Context(), s8aSandbox(), ctr, "containerd", time.Now().Add(time.Second)); err == nil || count() != censused {
+		t.Fatalf("no PID: %v, census %d", err, count()-censused)
+	}
+}
+
+// TestS8bBindExecTimingLogged (LOW-P3): the timing evidence is logged for
+// every bind outcome: an error, and a bind that does not answer by the
+// deadline, once at the deadline and again with its timings when it
+// answers late.
+func TestS8bBindExecTimingLogged(t *testing.T) {
+	var mu sync.Mutex
+	var records []map[string]any
+	previous := logExecBindTiming
+	logExecBindTiming = func(details ...helpers.IDetails) {
+		fields := map[string]any{}
+		for _, d := range details {
+			fields[d.Key()] = d.Value()
+		}
+		mu.Lock()
+		records = append(records, fields)
+		mu.Unlock()
+	}
+	t.Cleanup(func() { logExecBindTiming = previous })
+	logged := func() []map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(records)
+	}
+
+	s, n := s8aGate(t)
+	f := &s8aStarter{ticks: []string{"100"}, result: sandboxpolicy.StartingResult{Publish: time.Millisecond}, bindErr: errors.New("exec binding refused")}
+	s.execStart = f.starter()
+	if _, err := n.BindExec(t.Context(), s8aSandbox(), s8aContainer(), "containerd", sandboxpolicy.PodClassification{}, time.Now().Add(time.Second)); err == nil {
+		t.Fatal("the bind error was lost")
+	}
+	if r := logged(); len(r) != 1 || r[0]["timedOut"] != "false" || r[0]["publish"] != "1ms" || r[0]["error"] == nil {
+		t.Fatalf("bind error: logged %v", r)
+	}
+
+	s, n = s8aGate(t)
+	f = &s8aStarter{ticks: []string{"100"}, result: sandboxpolicy.StartingResult{Confirmed: true, Publish: 2 * time.Millisecond}, delay: 400 * time.Millisecond}
+	s.execStart = f.starter()
+	if _, err := n.BindExec(t.Context(), s8aSandbox(), s8aContainer(), "containerd", sandboxpolicy.PodClassification{}, time.Now().Add(100*time.Millisecond)); err == nil || !strings.Contains(err.Error(), "work deadline") {
+		t.Fatalf("slow bind: %v", err)
+	}
+	if r := logged(); len(r) != 2 || r[1]["timedOut"] != "true" || r[1]["late"] != "false" {
+		t.Fatalf("timeout: logged %v", r)
+	}
+	for end := time.Now().Add(5 * time.Second); len(logged()) < 3 && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if r := logged(); len(r) != 3 || r[2]["timedOut"] != "true" || r[2]["late"] != "true" || r[2]["publish"] != "2ms" {
+		t.Fatalf("late answer: logged %v", r)
 	}
 }
 
@@ -426,7 +556,7 @@ func TestS8aSnapshotSettlesPrestart(t *testing.T) {
 // bound across refreshes while the API has not reported its container
 // Running; once the runtime removes it, the next refresh withdraws it.
 func TestS8aRefreshNeverWithdrawsPrestart(t *testing.T) {
-	s, b := testService(t)
+	s, b := attestedTestService(t)
 	pod, namespace, binding, _ := s8aSnapshotFixture()
 	if err := s.Controller.InitialSync(t.Context()); err != nil {
 		t.Fatal(err)
@@ -485,7 +615,7 @@ func TestS8aSettleRequiresSameIdentity(t *testing.T) {
 // prestart binding the refresh still applies the rest: the contradicted
 // binding is neither withdrawn nor confirmed, and a new healthy one binds.
 func TestS8aRefreshMismatchDoesNotStall(t *testing.T) {
-	s, b := testService(t)
+	s, b := attestedTestService(t)
 	pod, namespace, containers := bindingFixtures()
 	pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses, pod.Status.EphemeralContainerStatuses = nil, nil, nil
 	app := containers[0]
@@ -543,6 +673,28 @@ func TestS8aBindExecNotSelected(t *testing.T) {
 	if err != nil || !res.NotSelected || res.Confirmed || s.prestart.len() != 0 {
 		t.Fatalf("BindExec = %+v, %v; registry %d", res, err, s.prestart.len())
 	}
+}
+
+// attestingServiceBackend is serviceTestBackend with a read-only
+// attestation that passes (S8b: a bind confirms only after the exec route
+// attests; a backend without attestation is refused).
+type attestingServiceBackend struct{ *serviceTestBackend }
+
+func (attestingServiceBackend) Attest(context.Context, sandboxpolicy.Binding, string) error {
+	return nil
+}
+
+// attestedTestService is testService whose controller's backend attests.
+func attestedTestService(t *testing.T) (*Service, *serviceTestBackend) {
+	t.Helper()
+	s, b := testService(t)
+	controller, err := sandboxpolicy.NewController(s.options.Dynamic, attestingServiceBackend{b}, nil, nil, sandboxpolicy.Options{Node: api.NodeReference{Name: "node", UID: "node-uid"}, AgentNamespace: "agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Controller = controller
+	s.backend = attestingServiceBackend{b}
+	return s, b
 }
 
 // TestS8aRunningRegisteredIsolated (CodeRabbit #1236 4816844623): a

@@ -58,6 +58,10 @@ type fakeGate struct {
 	bindRuntime string
 	// confsSeq, when set, answers HoldUntilConfirmed in order (then confs).
 	confsSeq [][]sandboxpolicy.PodSectionConfirmation
+	// unbound records PrepareUnbound's containers (not in calls);
+	// unboundErr answers it.
+	unbound    []string
+	unboundErr error
 }
 
 func (g *fakeGate) record(format string, args ...any) {
@@ -257,6 +261,13 @@ func (g *fakeGate) BindExec(ctx context.Context, sb Sandbox, ctr *api.Container,
 
 func (g *fakeGate) RemoveContainer(ctr *api.Container) {
 	g.record("RemoveContainer %s", ctr.GetId())
+}
+
+func (g *fakeGate) PrepareUnbound(_ context.Context, sb Sandbox, ctr *api.Container, _ string, _ time.Time) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.unbound = append(g.unbound, sb.ID+" "+ctr.GetName())
+	return g.unboundErr
 }
 
 var priv = sandboxpolicy.SectionPrivilege

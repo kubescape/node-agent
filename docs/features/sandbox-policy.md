@@ -1657,9 +1657,40 @@ Selected pod with exec rules, `StartContainer`:
    for this container only (no full reconcile, no status write); the
    controller lock is taken with the work deadline, because a refresh holds
    it across API lists;
-4. replies only after Activate committed the exec route (the exec section
-   committed the plan and IG adopted the init) and the backend's health check
-   passed. A nil error alone is never confirmation.
+4. with the exec restart fence active and adopted, commits this container's
+   classification into its pod's fence census first (`PreparePod`: no reset
+   of the other pods, and the pod's other rows are kept);
+5. publishes the exec route; with the fence, the handover
+   (`VerifyAndMove`) attests the committed native generation and moves the
+   fence child to it;
+6. attests the exec route again, read-only (IG's protected-generation
+   check, no image re-scan);
+7. replies only after all of that: Activate committed the exec route (the
+   exec section committed the plan and IG adopted the init), the handover
+   and the attestation passed. A nil error alone is never confirmation.
+
+A container of the pod that no exec policy selects (for example an init
+container under `containers: ["*"]`, or a sidecar outside the policy's
+container list) has nothing to bind and is admitted. The decision comes from
+the controller's own policy selection, with every policy in scope valid; an
+invalid policy in scope is an unknown selection and refuses a Strict pod.
+With the fence, such a container is still put into the pod's census, as Off,
+before it starts: a container missing from the census of a pod with exec
+scope falls under the pod's Strict fallback, which the fence denies.
+
+Any missed step fails closed: a census that does not commit publishes
+nothing; a publication, handover or attestation that fails leaves the
+container without a confirmed exec route. Its fence child stays, or is put
+back, under the fence (an attestation that fails after the publication
+refences it), which denies the exec of a Strict child. The outcome then
+depends on the pod (see Outcomes below): a Strict container's start is
+refused, and an Audit container is started, recorded and reported
+(`NotStartGated`). If the attestation fails and the refence fails too,
+neither the route nor the fence is established: the binding is marked
+protection-unconfirmed, the bind returns an error naming both failures, and
+nothing reports the container protected. A Strict container is then refused
+like any failed bind, so it never runs in that state; an Audit container is
+started as `NotStartGated`, and the next refresh attests the binding again.
 
 Every step is bounded by the gate's work deadline (the runtime's NRI request
 timeout, 2 s by default, minus a 250 ms reply margin). The shared exec node is
@@ -1693,19 +1724,36 @@ pending section named; a pod that no longer has exec rules, or is no longer
 selected, is admitted as any other start. Such an Audit container has no
 start-time registration left, so its exec route comes only once the API
 reports the container Running, and its status claims no protection until
-then. A failed Audit exec bind is recorded
+then. With the exec restart fence, an Audit container started without its
+start-time binding (a failed bind, or a bind stale twice) first gets its own
+census row, its exact classification (Audit, or Off when no exec policy
+selects it), and nothing is published. The pod's fence fallback can be Strict
+while the gate admits the pod as Audit (an Audit policy with ContainerProfile
+sources is possibly Strict for the fence), and a container the census does not
+list falls under that fallback, so without the row its exec would be denied
+once a sibling prepared the pod. If the row cannot be written, the container
+still starts (Audit never blocks its start; refusing it would block more, and
+weakening the pod's fallback would fail open for its Strict siblings), and the
+report and the status say that its exec may be denied by the fallback until it
+is bound after start. A failed Audit exec bind is recorded
 for that container: the pod stays listed `NotStartGated`, naming it, until
 that container binds, is removed, or the pod goes away or becomes
 Unselected. Another container's start does not clear it.
 
 A Strict pod with exec rules is admitted only while the exec restart fence is
 active and adopted (owner OD-2(a)); otherwise every handler refuses it with
-"requires the exec restart fence". In this build the fence's per-pod census
-commit is not implemented yet, so a bind with the active fence is refused too:
-every Strict pod with exec rules is still refused, and an Audit one is started
-without a start-time binding and bound by the next refresh, as before. A Strict
-pod whose only enforcement is exec (no privilege, network or file section)
-stays refused (D1). Pre-existing tasks are never adopted (owner OD-3(a)).
+"requires the exec restart fence". A Strict pod whose only enforcement is exec
+(no privilege, network or file section) stays refused (D1), with or without
+the fence. Pre-existing tasks are never adopted (owner OD-3(a)).
+
+The next full refresh classifies the container again with every other one:
+the prestart registry feeds its census until the API reports the container
+Running. Each bind logs, at debug level, how long the census, the
+publication and the attestation took, and the elapsed time, whether it
+succeeds or fails. A bind that does not answer by the deadline has no step
+timings at that point: it is logged at the deadline as timed out, with the
+elapsed time only, and again with its step timings (marked late) if and when
+it answers.
 
 **Exec evidence at Created.** The exec lease (`ContainerdFullSource`) accepts
 a Created task only for a binding in the prestart registry with exactly the

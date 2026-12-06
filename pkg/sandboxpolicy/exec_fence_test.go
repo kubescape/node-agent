@@ -43,6 +43,9 @@ type reconcileFenceProbe struct {
 	// ExecFenceManager's receipt): set by a handover, or by a committed
 	// census while the route exists; gone with the route.
 	fenced map[string]bool
+	// podPrepared lists PreparePod's candidates; preparePodError refuses.
+	podPrepared     []ExecFenceCandidate
+	preparePodError error
 }
 
 func (p *reconcileFenceProbe) NativeOnly(_ context.Context, b Binding) bool {
@@ -72,6 +75,16 @@ func (p *reconcileFenceProbe) Prepare(_ context.Context, all []ExecFenceCandidat
 		}
 	}
 	return p.held, nil
+}
+
+// PreparePod adds the candidate to the census (preparePodError refuses it).
+func (p *reconcileFenceProbe) PreparePod(_ context.Context, c ExecFenceCandidate) error {
+	p.podPrepared = append(p.podPrepared, c)
+	if p.preparePodError != nil {
+		return p.preparePodError
+	}
+	p.prepared = append(p.prepared, c)
+	return nil
 }
 
 // BeforeReplace admits only the exact revision of the census candidate.
@@ -136,6 +149,17 @@ func (p *reconcileFenceProbe) Withdrawn(_ context.Context, b Binding) error {
 func (p *reconcileFenceProbe) Refence(_ context.Context, b Binding) error {
 	p.refenced = append(p.refenced, b.ContainerID)
 	return p.refenceError
+}
+
+// Classified: a candidate of this identity was prepared (PreparePod, or
+// Prepare for a pod that is not held).
+func (p *reconcileFenceProbe) Classified(_ context.Context, b Binding) bool {
+	for _, c := range p.prepared {
+		if bindingKey(c.Binding) == bindingKey(b) && p.held[c.Binding.PodUID] == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *reconcileFenceProbe) Deactivate(_ context.Context, b Binding) error {

@@ -3,6 +3,7 @@ package sandboxpolicy
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -71,16 +72,16 @@ func TestS8aBindStartingLockDeadline(t *testing.T) {
 }
 
 // TestS8aBindStartingRefusals: every fault is an error with an unconfirmed
-// result: a backend failure, unconfirmed protection, the exec fence (S8b),
-// a stopped controller, a broken configuration, an incomplete binding and a
+// result: a backend failure, unconfirmed protection, a refused fence census
+// (S8b), a stopped controller, a broken configuration, an incomplete binding and a
 // container bound with another identity.
 func TestS8aBindStartingRefusals(t *testing.T) {
 	deadline := func() time.Time { return time.Now().Add(time.Second) }
 	cases := map[string]func(*Controller, *fakeBackend) Binding{
 		"backend fails": func(_ *Controller, b *fakeBackend) Binding { b.fail = true; return prestartBinding() },
 		"unconfirmed":   func(_ *Controller, b *fakeBackend) Binding { b.protectionUnconfirmed = true; return prestartBinding() },
-		"fence": func(c *Controller, _ *fakeBackend) Binding {
-			c.options.ExecFence = struct{ ExecFence }{}
+		"fence census refused": func(c *Controller, b *fakeBackend) Binding {
+			c.options.ExecFence = &reconcileFenceProbe{backend: b, preparePodError: errors.New("pod row stale")}
 			return prestartBinding()
 		},
 		"stopped": func(c *Controller, _ *fakeBackend) Binding { c.stopped.Store(true); return prestartBinding() },
@@ -104,8 +105,8 @@ func TestS8aBindStartingRefusals(t *testing.T) {
 			if err == nil || res.Confirmed {
 				t.Fatalf("BindStarting = %+v, %v", res, err)
 			}
-			if name == "fence" && !errors.Is(err, ErrBindStartingNeedsFenceCensus) {
-				t.Fatalf("fence refusal = %v", err)
+			if name == "fence census refused" && b.replacements != 0 {
+				t.Fatalf("published without a committed census: %d", b.replacements)
 			}
 		})
 	}
@@ -179,6 +180,373 @@ func TestS8aBindStartingNotSelected(t *testing.T) {
 	})
 }
 
+// failingAttest is fakeBackend whose read-only attestation fails.
+type failingAttest struct{ *fakeBackend }
+
+func (failingAttest) Attest(context.Context, Binding, string) error {
+	return errors.New("route not protected")
+}
+
+func fencedController(t *testing.T) (*Controller, *fakeBackend, *reconcileFenceProbe) {
+	t.Helper()
+	c, b, _ := startedController(t)
+	probe := &reconcileFenceProbe{backend: b}
+	c.options.ExecFence = probe
+	return c, b, probe
+}
+
+// TestS8bBindStartingWithFence: with the exec restart fence the bind runs
+// PreparePod for this container (a Known candidate), then BeforeReplace,
+// the publication and VerifyAndMove (the fence's attested handover), then a
+// read-only attestation, and only then confirms.
+func TestS8bBindStartingWithFence(t *testing.T) {
+	c, b, probe := fencedController(t)
+	attests := b.attestations
+	res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second))
+	if err != nil || !res.Confirmed {
+		t.Fatalf("BindStarting = %+v, %v", res, err)
+	}
+	id := prestartBinding().ContainerID
+	if len(probe.podPrepared) != 1 || !probe.podPrepared[0].Known || bindingKey(probe.podPrepared[0].Binding) != bindingKey(prestartBinding()) || probe.podPrepared[0].Plan.Revision == "" {
+		t.Fatalf("PreparePod candidates %+v", probe.podPrepared)
+	}
+	if !slices.Equal(probe.beforeReplaced, []string{id}) || !slices.Equal(probe.moved, []string{id}) || b.replacements != 1 || b.attestations != attests+1 {
+		t.Fatalf("before %v, moved %v, replacements %d, attestations %d", probe.beforeReplaced, probe.moved, b.replacements, b.attestations-attests)
+	}
+}
+
+// TestS8bBindStartingFenceFaults: every missed step refuses: nothing is
+// published past a refused census, a refused handover leaves the binding
+// unconfirmed, and a route that does not attest after the bind is marked
+// unconfirmed and refenced.
+func TestS8bBindStartingFenceFaults(t *testing.T) {
+	t.Run("census refused", func(t *testing.T) {
+		c, b, probe := fencedController(t)
+		probe.preparePodError = errors.New("stale pod row")
+		if res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second)); err == nil || res.Confirmed || b.replacements != 0 || len(probe.beforeReplaced) != 0 {
+			t.Fatalf("BindStarting = %+v, %v; replacements %d", res, err, b.replacements)
+		}
+	})
+	t.Run("handover refused", func(t *testing.T) {
+		c, _, probe := fencedController(t)
+		probe.moveError = errors.New("generation not attested")
+		// The manager's VerifyAndMove refences on its own failure.
+		if res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second)); err == nil || res.Confirmed || !c.active[bindingKey(prestartBinding())].protectionUnconfirmed {
+			t.Fatalf("BindStarting = %+v, %v", res, err)
+		}
+	})
+	t.Run("attestation after the bind fails", func(t *testing.T) {
+		c, b, probe := fencedController(t)
+		c.backend = failingAttest{b}
+		res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second))
+		if err == nil || res.Confirmed || !slices.Contains(probe.refenced, prestartBinding().ContainerID) {
+			t.Fatalf("BindStarting = %+v, %v; refenced %v", res, err, probe.refenced)
+		}
+		if !c.active[bindingKey(prestartBinding())].protectionUnconfirmed {
+			t.Fatal("the binding is not marked unconfirmed")
+		}
+	})
+	t.Run("attestation and refence fail", func(t *testing.T) {
+		// CodeRabbit #1237 4818455203: neither the route nor the fence is
+		// established; the bind is an error (a Strict start is refused) and
+		// the binding stays marked unconfirmed, never protected.
+		c, b, probe := fencedController(t)
+		c.backend = failingAttest{b}
+		probe.refenceError = errors.New("fence child not sealed")
+		res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second))
+		var refence *execRefenceError
+		if err == nil || res.Confirmed || !errors.As(err, &refence) || !slices.Contains(probe.refenced, prestartBinding().ContainerID) {
+			t.Fatalf("BindStarting = %+v, %v; refenced %v", res, err, probe.refenced)
+		}
+		if !c.active[bindingKey(prestartBinding())].protectionUnconfirmed {
+			t.Fatal("the binding is not marked unconfirmed")
+		}
+	})
+	t.Run("attestation fails without the fence", func(t *testing.T) {
+		c, b, _ := startedController(t)
+		c.backend = failingAttest{b}
+		if res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second)); err == nil || res.Confirmed {
+			t.Fatalf("BindStarting = %+v, %v", res, err)
+		}
+	})
+}
+
+// TestS8bStaleBindPreparesNothing: under the fence a stale bind (another
+// configuration, a relist that failed after the classification, other
+// labels, or a Strict selection on a non-Strict classification) is refused with ErrStaleSequence before PreparePod, so
+// nothing enters the census and nothing is published.
+func TestS8bStaleBindPreparesNothing(t *testing.T) {
+	relabeled := prestartBinding()
+	relabeled.PodLabels = map[string]string{"app": "test", "tier": "new"}
+	cases := map[string]func(*Controller) (Binding, PodClassification){
+		"config digest": func(c *Controller) (Binding, PodClassification) {
+			return prestartBinding(), withDigest(classOf(c, prestartBinding()), [32]byte{1})
+		},
+		"relist failed after the classification": func(c *Controller) (Binding, PodClassification) {
+			class := classOf(c, prestartBinding())
+			c.configError = errors.New("list failed")
+			return prestartBinding(), class
+		},
+		"labels digest": func(c *Controller) (Binding, PodClassification) {
+			return relabeled, classOf(c, prestartBinding())
+		},
+		"Strict selection, Audit class": func(c *Controller) (Binding, PodClassification) {
+			class := classOf(c, prestartBinding())
+			class.Strict = false
+			return prestartBinding(), class
+		},
+	}
+	for name, stale := range cases {
+		t.Run(name, func(t *testing.T) {
+			c, b, probe := fencedController(t)
+			binding, class := stale(c)
+			res, err := c.BindStarting(context.Background(), binding, class, time.Now().Add(time.Second))
+			if !errors.Is(err, ErrStaleSequence) || !OnlyStale(err) || res.Confirmed || res.NotSelected {
+				t.Fatalf("BindStarting = %+v, %v", res, err)
+			}
+			if len(probe.podPrepared) != 0 || len(probe.beforeReplaced) != 0 || len(probe.moved) != 0 || b.replacements != 0 || len(c.bindings) != 0 {
+				t.Fatalf("stale bind reached the fence or published: prepared %+v, before %v, moved %v, replacements %d, bindings %v", probe.podPrepared, probe.beforeReplaced, probe.moved, b.replacements, c.bindings)
+			}
+		})
+	}
+}
+
+// TestS8bPrepareStartingUnbound (LOW-P1): an Audit container admitted
+// without its exec bind gets its own exact census row (an Audit plan) after
+// a sibling prepared the pod with a Strict fallback (an Audit policy with
+// ContainerProfile sources is possibly-Strict for the fence), so the
+// fallback never applies to it; nothing is published. A container whose
+// bind got past PreparePod is not prepared again; a refused census is an
+// error; without the fence nothing happens.
+func TestS8bPrepareStartingUnbound(t *testing.T) {
+	ctx := context.Background()
+	deadline := func() time.Time { return time.Now().Add(time.Second) }
+	sourced := execPolicy("sourced", api.ModeAudit)
+	sourced.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	fenced := func(t *testing.T) (*Controller, *fakeBackend, *reconcileFenceProbe) {
+		t.Helper()
+		c, b, _, _ := setup(t, sourced)
+		c.resolver = containerResolver{}
+		if err := c.InitialSync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		probe := &reconcileFenceProbe{backend: b}
+		c.options.ExecFence = probe
+		return c, b, probe
+	}
+	app := prestartBinding()
+	sidecar := prestartBinding()
+	sidecar.ContainerName, sidecar.ContainerID, sidecar.CgroupID, sidecar.CgroupPath, sidecar.PID = "sidecar", strings.Repeat("d", 64), 13, "/kubepods/pod/d", 43
+	audit := func(c *Controller, b Binding) PodClassification {
+		class := classOf(c, b)
+		class.Strict = false
+		return class
+	}
+	t.Run("audit row after a sibling, nothing published", func(t *testing.T) {
+		c, b, probe := fenced(t)
+		if res, err := c.BindStarting(ctx, sidecar, audit(c, sidecar), deadline()); err != nil || !res.Confirmed {
+			t.Fatalf("sibling: BindStarting = %+v, %v", res, err)
+		}
+		if len(probe.podPrepared) != 1 || !probe.podPrepared[0].MayStrict {
+			t.Fatalf("the sibling's census does not carry the Strict fallback: %+v", probe.podPrepared)
+		}
+		replacements := b.replacements
+		if err := c.PrepareStartingUnbound(ctx, app, deadline()); err != nil {
+			t.Fatal(err)
+		}
+		if len(probe.podPrepared) != 2 {
+			t.Fatalf("no census row for the unbound container: %+v", probe.podPrepared)
+		}
+		row := probe.podPrepared[1]
+		// The pod-level MayStrict reaches the fence (rev-d LOW-Q2): the row
+		// never weakens the pod's Strict fallback.
+		if bindingKey(row.Binding) != bindingKey(app) || !row.Known || !row.Scope || !row.MayStrict || len(row.Plan.Policies) != 1 || row.Plan.Policies[0].Mode != api.ModeAudit {
+			t.Fatalf("row %+v: want the container's exact Audit classification", row)
+		}
+		if b.replacements != replacements || slices.Contains(probe.beforeReplaced, app.ContainerID) {
+			t.Fatalf("published: replacements %d, before %v", b.replacements-replacements, probe.beforeReplaced)
+		}
+		if _, bound := c.bindings[bindingKey(app)]; bound {
+			t.Fatal("the unbound container is in the controller's bindings")
+		}
+	})
+	t.Run("bind got past PreparePod", func(t *testing.T) {
+		c, _, probe := fenced(t)
+		if res, err := c.BindStarting(ctx, app, audit(c, app), deadline()); err != nil || !res.Confirmed {
+			t.Fatalf("BindStarting = %+v, %v", res, err)
+		}
+		if err := c.PrepareStartingUnbound(ctx, app, deadline()); err != nil || len(probe.podPrepared) != 1 {
+			t.Fatalf("prepared again: %v, %+v", err, probe.podPrepared)
+		}
+	})
+	t.Run("in the bindings, census held", func(t *testing.T) {
+		// CodeRabbit #1237 4818645947: Refresh puts the Created container
+		// into the controller's bindings (the prestart registry feeds it)
+		// before its census, which is held for the pod (a binding with no
+		// fence child is even published natively then); its bind's
+		// PreparePod then fails. Neither the bindings nor c.active is a
+		// census row: the unbound container is prepared.
+		c, _, probe := fenced(t)
+		probe.held = map[types.UID]error{app.PodUID: errors.New("container not acquired")}
+		_ = c.Refresh(ctx, readBindings(app))
+		if _, in := c.bindings[bindingKey(app)]; !in {
+			t.Fatal("the refresh did not put the container into the bindings (the test needs it)")
+		}
+		probe.preparePodError = errors.New("census refused")
+		if res, err := c.BindStarting(ctx, app, audit(c, app), deadline()); err == nil || res.Confirmed {
+			t.Fatalf("BindStarting = %+v, %v", res, err)
+		}
+		probe.preparePodError = nil
+		prepared := len(probe.podPrepared)
+		if err := c.PrepareStartingUnbound(ctx, app, deadline()); err != nil || len(probe.podPrepared) != prepared+1 || bindingKey(probe.podPrepared[prepared].Binding) != bindingKey(app) {
+			t.Fatalf("PrepareStartingUnbound = %v, candidates %+v", err, probe.podPrepared[prepared:])
+		}
+	})
+	t.Run("census refused", func(t *testing.T) {
+		c, b, probe := fenced(t)
+		probe.preparePodError = errors.New("census refused")
+		if err := c.PrepareStartingUnbound(ctx, app, deadline()); err == nil || len(probe.podPrepared) != 1 || b.replacements != 0 {
+			t.Fatalf("PrepareStartingUnbound = %v, candidates %+v, replacements %d", err, probe.podPrepared, b.replacements)
+		}
+	})
+	t.Run("without the fence", func(t *testing.T) {
+		// Nothing to do, and the controller lock is not taken (rev-d
+		// LOW-Q1): with a refresh holding it, the call still returns nil at
+		// once, so the start gate adds no "fallback may deny" note.
+		c, b, _ := startedController(t)
+		c.mu.Lock()
+		start := time.Now()
+		err := c.PrepareStartingUnbound(ctx, app, time.Now().Add(100*time.Millisecond))
+		elapsed := time.Since(start)
+		c.mu.Unlock()
+		if err != nil || elapsed > 50*time.Millisecond || b.replacements != 0 || len(c.bindings) != 0 {
+			t.Fatalf("PrepareStartingUnbound = %v after %v, replacements %d", err, elapsed, b.replacements)
+		}
+	})
+}
+
+// TestS8bNotSelectedPreparedOff: under the fence a container no exec policy
+// selects is still put into its pod's census (an empty exec plan: Off),
+// before NotSelected, so the pod's Strict fallback does not deny it; if
+// that census is refused, it is an error (a Strict pod refuses it). Both
+// exclusions count: a sidecar outside the policy's containers list, and an
+// init container excluded by its kind (rev-d LOW-P2).
+func TestS8bNotSelectedPreparedOff(t *testing.T) {
+	sidecar := prestartBinding()
+	sidecar.ContainerName = "sidecar"
+	only := policy("only-app", "ns")
+	only.Spec.Containers = []string{"app"}
+	initC := prestartBinding()
+	initC.ContainerName, initC.Kind = "init", "init"
+	for _, tc := range []struct {
+		name    string
+		policy  *api.SandboxPolicy
+		binding Binding
+	}{
+		{"sidecar outside the containers list", only, sidecar},
+		{"init container by kind", policy("policy", "ns"), initC},
+	} {
+		for _, refuse := range []bool{false, true} {
+			c, b, _, _ := setup(t, tc.policy)
+			if err := c.InitialSync(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			probe := &reconcileFenceProbe{backend: b}
+			if refuse {
+				probe.preparePodError = errors.New("census refused")
+			}
+			c.options.ExecFence = probe
+			res, err := c.BindStarting(context.Background(), tc.binding, classOf(c, tc.binding), time.Now().Add(time.Second))
+			if len(probe.podPrepared) != 1 || !probe.podPrepared[0].Known || len(probe.podPrepared[0].Plan.Policies) != 0 || !probe.podPrepared[0].Scope {
+				t.Fatalf("%s, refuse %v: PreparePod candidates %+v", tc.name, refuse, probe.podPrepared)
+			}
+			if refuse && (err == nil || res.NotSelected) || !refuse && (err != nil || !res.NotSelected) {
+				t.Fatalf("%s, refuse %v: BindStarting = %+v, %v", tc.name, refuse, res, err)
+			}
+			if b.replacements != 0 || len(c.bindings) != 0 {
+				t.Fatalf("%s, refuse %v: replacements %d, bindings %v", tc.name, refuse, b.replacements, c.bindings)
+			}
+		}
+	}
+}
+
+// TestS8bMixedPodCensusIsPodLevel (rev-a MEDIUM): the census candidate's
+// MayStrict, which decides the pod's fence fallback, is the pod-level
+// proof: every exec policy that selects the pod, not only the container
+// being bound. In a pod with an Audit policy for "app", an enforce policy
+// for "sidecar" and an unselected init container, every candidate carries
+// MayStrict and Scope, whatever its own class, so no PreparePod can publish
+// an Audit fallback for the pod. Only a pod whose every exec policy is Audit
+// proves Audit.
+func TestS8bMixedPodCensusIsPodLevel(t *testing.T) {
+	audit := policy("audit-app", "ns")
+	audit.Spec.Mode, audit.Spec.Containers = api.ModeAudit, []string{"app"}
+	enforce := policy("enforce-sidecar", "ns")
+	enforce.Spec.Containers = []string{"sidecar"}
+	app := prestartBinding()
+	sidecar := prestartBinding()
+	sidecar.ContainerName, sidecar.ContainerID, sidecar.CgroupID, sidecar.CgroupPath, sidecar.PID = "sidecar", strings.Repeat("d", 64), 13, "/kubepods/pod/d", 43
+	initC := prestartBinding()
+	initC.ContainerName, initC.Kind, initC.ContainerID, initC.CgroupID, initC.CgroupPath, initC.PID = "init", "init", strings.Repeat("e", 64), 14, "/kubepods/pod/e", 44
+
+	c, b, _, _ := setup(t, audit, enforce)
+	if err := c.InitialSync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	probe := &reconcileFenceProbe{backend: b}
+	c.options.ExecFence = probe
+	// The Audit child first, then the Strict sibling, then the unselected
+	// init container.
+	want := []struct {
+		b           Binding
+		notSelected bool
+		policies    int
+	}{{app, false, 1}, {sidecar, false, 1}, {initC, true, 0}}
+	for _, w := range want {
+		res, err := c.BindStarting(context.Background(), w.b, classOf(c, w.b), time.Now().Add(time.Second))
+		if err != nil || res.NotSelected != w.notSelected || res.Confirmed == w.notSelected {
+			t.Fatalf("%s: BindStarting = %+v, %v", w.b.ContainerName, res, err)
+		}
+	}
+	if len(probe.podPrepared) != 3 {
+		t.Fatalf("PreparePod candidates %+v", probe.podPrepared)
+	}
+	for i, cand := range probe.podPrepared {
+		if !cand.Known || !cand.Scope || !cand.MayStrict || len(cand.Plan.Policies) != want[i].policies {
+			t.Fatalf("%s: candidate Known %v Scope %v MayStrict %v policies %d", want[i].b.ContainerName, cand.Known, cand.Scope, cand.MayStrict, len(cand.Plan.Policies))
+		}
+	}
+	if mode := probe.podPrepared[0].Plan.Policies[0].Mode; mode != api.ModeAudit {
+		t.Fatalf("the app child's own plan is %s, want audit", mode)
+	}
+
+	// Every exec policy of the pod Audit: the pod-level proof holds, and only
+	// then is MayStrict false.
+	c, b, _, _ = setup(t, audit)
+	if err := c.InitialSync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	probe = &reconcileFenceProbe{backend: b}
+	c.options.ExecFence = probe
+	if res, err := c.BindStarting(context.Background(), app, classOf(c, app), time.Now().Add(time.Second)); err != nil || !res.Confirmed {
+		t.Fatalf("all-Audit pod: %+v, %v", res, err)
+	}
+	if len(probe.podPrepared) != 1 || probe.podPrepared[0].MayStrict || !probe.podPrepared[0].Scope {
+		t.Fatalf("all-Audit pod candidate %+v", probe.podPrepared)
+	}
+
+	// An invalid policy in the pod's scope: the proof cannot be established.
+	broken := policy("broken", "ns")
+	broken.Spec.Containers = nil
+	c, b, _, _ = setup(t, audit, broken)
+	_ = c.InitialSync(context.Background())
+	probe = &reconcileFenceProbe{backend: b}
+	c.options.ExecFence = probe
+	if res, err := c.BindStarting(context.Background(), app, classOf(c, app), time.Now().Add(time.Second)); err == nil || res.Confirmed || len(probe.podPrepared) != 0 {
+		t.Fatalf("invalid policy in scope: %+v, %v, candidates %+v", res, err, probe.podPrepared)
+	}
+}
+
 // TestS8aBindStartingUsesBuiltPlans (CodeRabbit #1236 4816844621): the bind
 // compiles with the network and file plans of its own configuration build,
 // never the controller's cached ones, which lag when a reconcile stopped
@@ -227,23 +595,6 @@ func TestS8aBindStartingConfigErrorAfterClassification(t *testing.T) {
 	}
 	if b.replacements != 0 || len(c.bindings) != 0 {
 		t.Fatalf("published: replacements %d, bindings %d", b.replacements, len(c.bindings))
-	}
-}
-
-// TestS8aNotSelectedBeforeFenceRefusal (CodeRabbit #1236 4817100372): with
-// the exec fence configured (S8a refuses its binds), a container no exec
-// policy selects is still NotSelected, not refused; a selected one is
-// refused.
-func TestS8aNotSelectedBeforeFenceRefusal(t *testing.T) {
-	c, _, _ := startedController(t)
-	c.options.ExecFence = struct{ ExecFence }{}
-	initC := prestartBinding()
-	initC.ContainerName, initC.Kind = "init", "init"
-	if res, err := c.BindStarting(context.Background(), initC, classOf(c, initC), time.Now().Add(time.Second)); err != nil || !res.NotSelected {
-		t.Fatalf("excluded container: %+v, %v", res, err)
-	}
-	if res, err := c.BindStarting(context.Background(), prestartBinding(), classOf(c, prestartBinding()), time.Now().Add(time.Second)); !errors.Is(err, ErrBindStartingNeedsFenceCensus) || res.Confirmed {
-		t.Fatalf("selected container: %+v, %v", res, err)
 	}
 }
 

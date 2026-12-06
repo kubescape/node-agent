@@ -697,6 +697,62 @@ func (m *ExecFenceManager) Prepare(ctx context.Context, candidates []sandboxpoli
 	return held, nil
 }
 
+// PreparePod is sandboxpolicy.ExecFence.PreparePod: Prepare's per-pod step
+// for one candidate, without resetting the census of the other pods (or of
+// this pod's other children: PublishCensus retains omitted rows). The
+// candidate's own earlier classification, unmarked note and held-native
+// revision are dropped first, so a failure leaves it unclassified (its
+// publication is then refused). The pod's fallback is the pod-level one: the
+// candidate's MayStrict covers every exec policy that selects the pod
+// (fenceCandidate), so an Audit child of a pod with a Strict-selected
+// sibling still publishes the Strict fallback; a Strict pinned row never
+// weakens. The next full Prepare classifies it again
+// from the controller's bindings, which include it (the prestart registry
+// feeds the snapshot).
+func (m *ExecFenceManager) PreparePod(ctx context.Context, c sandboxpolicy.ExecFenceCandidate) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refusal != nil {
+		return m.refusal
+	}
+	key := fenceBindingID(c.Binding)
+	delete(m.bindings, key)
+	delete(m.unmarked, key)
+	delete(m.heldNative, key)
+	if !c.Known {
+		return errors.New("an unknown exec classification is never prepared before start")
+	}
+	lease, err := m.validator.Acquire(ctx, c.Binding)
+	if err != nil {
+		return err
+	}
+	cg, err := m.open(c.Binding)
+	if err != nil {
+		return errors.Join(err, lease.Close())
+	}
+	mode := rf.Off
+	if !c.NoExec {
+		mode, err = igbackend.ExecFenceMode(c.Binding, c.Plan)
+	}
+	prepared := false
+	if err == nil {
+		err = m.preparePod(cg.PodID, []preparedFenceChild{{c, cg, lease, mode, key}})
+		prepared = err == nil
+	}
+	closeErr := errors.Join(lease.Close(), cg.Close())
+	if prepared && closeErr != nil {
+		// An error must not leave publication authority behind (CodeRabbit
+		// #1237 4818455216): the candidate's classification and unmarked
+		// note go, so BeforeReplace refuses it, as after any failed
+		// PreparePod. The committed census row stays: it lists the child as
+		// itself, and removing it would put the child under the pod's
+		// fallback instead; the next full Prepare classifies it again.
+		delete(m.bindings, key)
+		delete(m.unmarked, key)
+	}
+	return errors.Join(err, closeErr)
+}
+
 // preparePod publishes one pod's census under m.mu. On error nothing of the
 // pod is prepared: no classification, no unmarked container, no receipt.
 func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) error {
@@ -1082,6 +1138,22 @@ func (m *ExecFenceManager) NativeOnly(_ context.Context, b sandboxpolicy.Binding
 	}
 	native := m.native[key]
 	return native == nil || native.pod == 0
+}
+
+// Classified is sandboxpolicy.ExecFence.Classified: the current census
+// holds a classification of the binding (m.bindings), or proves it Off in
+// an unscoped pod (m.unmarked). Both are reset by a full Prepare, kept
+// only for pods it committed, and dropped by a failed PreparePod.
+func (m *ExecFenceManager) Classified(_ context.Context, b sandboxpolicy.Binding) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refusal != nil {
+		return false
+	}
+	key := fenceBindingID(b)
+	_, classified := m.bindings[key]
+	_, unmarked := m.unmarked[key]
+	return classified || unmarked
 }
 
 func (m *ExecFenceManager) Deactivate(_ context.Context, b sandboxpolicy.Binding) error {
