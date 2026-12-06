@@ -1815,8 +1815,8 @@ the gate is enabled ("sandbox start gate enabled", `exemptionAnnotation`, or
 
 Until then, any pod that carries the annotation is exempt. A pod that a
 Strict policy selects, if it carries the annotation, starts with no pre-start
-mark. It is only alerted (`ExemptButSelected`), and its containers run
-unjudged until the post-start refresh binds the pod.
+mark. At most it is alerted (`ExemptButSelected`, see below), and its
+containers run unjudged until the post-start refresh binds the pod.
 
 The gate reads the annotation from the NRI pod payload as the validator does:
 `<key>/container.<name>`, then `<key>/pod`, then `<key>`, and the first one
@@ -1827,8 +1827,10 @@ present decides.
   through to a later form.
 - A value that is not a boolean is refused, as the validator refuses it.
 - An exempt pod is classified Unselected even when a policy selects it. It
-  gets no mark and no start-gate state, and the gate alerts
-  `ExemptButSelected`.
+  gets no mark and no start-gate state. The gate alerts
+  `ExemptButSelected` only when a configuration snapshot is available and
+  the pod is in the informer cache with a matching UID, so a missing alert
+  does not prove that no policy selects the pod.
 - A container-form exemption in a pod that is Strict for the gate is refused:
   the pod mark would judge that container.
 - An exempt container is still refused while the pod holds a Strict mark,
