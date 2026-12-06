@@ -531,10 +531,20 @@ func TestS7RLabelPendingAcrossConnecting(t *testing.T) {
 	h.at(t, now.Add(3*startGateLabelRetry), startgate.ConnConnecting, "ready", "ready")
 
 	// Unavailable replaces the pending ready; Connecting then retries
-	// nothing.
+	// nothing (CodeRabbit #1240 4819360785: the new reporter needs the
+	// failing patch again, or no ready is ever pending).
 	h = newS7RReporter()
+	h.patchFn = func(string) error {
+		if fail {
+			return errors.New("timeout")
+		}
+		return nil
+	}
 	fail = true
 	h.at(t, now, startgate.ConnConnected, "ready")
+	if len(h.errs) != 1 || h.r.failed != StartGateLabelReady {
+		t.Fatalf("first ready patch did not fail: errors %v, pending %q", h.errs, h.r.failed)
+	}
 	fail = false
 	h.at(t, now.Add(time.Second), startgate.ConnUnavailable, "ready", "unavailable")
 	h.at(t, now.Add(3*startGateLabelRetry), startgate.ConnConnecting, "ready", "unavailable")
