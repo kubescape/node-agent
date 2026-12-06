@@ -424,3 +424,67 @@ func TestS8aStaleBindAfterFailedUnmark(t *testing.T) {
 		t.Fatalf("%d unmarks, want 3 (one per classification)", n)
 	}
 }
+
+// TestS8bAuditUnboundCensus (LOW-P1): every Audit container admitted
+// without its exec bind (a failed bind, or a bind stale twice) gets its own
+// exec fence census row (PrepareUnbound) before it is admitted, so the
+// pod's Strict fence fallback never denies its exec; a bound, NotSelected
+// or Strict container does not. A census row that cannot be written still
+// admits the Audit container (Audit never blocks), reported and named in
+// the status.
+func TestS8bAuditUnboundCensus(t *testing.T) {
+	stale := fmt.Errorf("the policy configuration changed: %w", sandboxpolicy.ErrStaleSequence)
+	cases := []struct {
+		name     string
+		classes  []sandboxpolicy.PodClassification
+		fence    bool
+		bindErrs []error
+		bindErr  error
+		bind     ExecBindResult
+		admit    bool
+		census   int
+	}{
+		{name: "audit, bind failed", classes: []sandboxpolicy.PodClassification{withExec(sel(false))}, bindErr: errors.New("capacity"), admit: true, census: 1},
+		{name: "audit, bind unconfirmed", classes: []sandboxpolicy.PodClassification{withExec(sel(false))}, admit: true, census: 1},
+		{name: "audit, stale twice", classes: []sandboxpolicy.PodClassification{withExec(sel(false))}, bindErrs: []error{stale, stale}, bind: ExecBindResult{Confirmed: true}, admit: true, census: 1},
+		{name: "audit, no sections, stale twice", classes: []sandboxpolicy.PodClassification{noSections(withExec(sel(false)))}, bindErrs: []error{stale, stale}, bind: ExecBindResult{Confirmed: true}, admit: true, census: 1},
+		{name: "audit, bound", classes: []sandboxpolicy.PodClassification{withExec(sel(false))}, bind: ExecBindResult{Confirmed: true}, admit: true},
+		{name: "audit, stale once then bound", classes: []sandboxpolicy.PodClassification{withExec(sel(false))}, bindErrs: []error{stale}, bind: ExecBindResult{Confirmed: true}, admit: true},
+		{name: "audit, not selected", classes: []sandboxpolicy.PodClassification{withExec(sel(false))}, bind: ExecBindResult{NotSelected: true}, admit: true},
+		{name: "strict, bind failed", classes: []sandboxpolicy.PodClassification{withExec(sel(true))}, fence: true, bindErr: errors.New("capacity")},
+		{name: "strict, stale twice", classes: []sandboxpolicy.PodClassification{withExec(sel(true))}, fence: true, bindErrs: []error{stale, stale}, bind: ExecBindResult{Confirmed: true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &fakeGate{classes: tc.classes, confs: conf(sandboxpolicy.PodSectionConfirmed, tc.classes[0].Strict), fenceActive: tc.fence, bindErrs: tc.bindErrs, bindErr: tc.bindErr, bind: tc.bind}
+			var alerts []Alert
+			p := configured(t, g, &alerts)
+			err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app"))
+			if (err == nil) != tc.admit {
+				t.Fatalf("admitted %v, want %v: %v", err == nil, tc.admit, err)
+			}
+			if len(g.unbound) != tc.census || tc.census > 0 && g.unbound[0] != "sb7 app" {
+				t.Fatalf("census rows %v, want %d", g.unbound, tc.census)
+			}
+		})
+	}
+	// The row cannot be written: still admitted, reported, and the status
+	// says why its exec may be denied until it is bound.
+	for name, bindErrs := range map[string][]error{"bind failed": {errors.New("capacity")}, "stale twice": {stale, stale}} {
+		t.Run("census refused, "+name, func(t *testing.T) {
+			g := &fakeGate{classes: []sandboxpolicy.PodClassification{withExec(sel(false))}, confs: conf(sandboxpolicy.PodSectionConfirmed, false), bindErrs: bindErrs, bindErr: bindErrs[len(bindErrs)-1], unboundErr: errors.New("fence refused")}
+			var alerts []Alert
+			p := configured(t, g, &alerts)
+			var reported []error
+			p.opts.OnError = func(err error) { reported = append(reported, err) }
+			if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")); err != nil {
+				t.Fatalf("an Audit container was refused: %v", err)
+			}
+			st, _ := statusOf(p, "pod-uid")
+			note := "census row was not written, so the pod's fence fallback may deny its exec until it is bound after start: fence refused"
+			if len(g.unbound) != 1 || st.State != StateNotStartGated || !strings.Contains(st.Reason, note) || len(reported) != 1 || !strings.Contains(reported[0].Error(), note) {
+				t.Fatalf("census %v, status %+v, reported %v", g.unbound, st, reported)
+			}
+		})
+	}
+}

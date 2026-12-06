@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strconv"
 	"time"
 
 	"github.com/containerd/nri/pkg/api"
@@ -34,6 +35,8 @@ type execStarter struct {
 	mountNamespace func(pid uint32) (uint64, error)
 	// bind is sandboxpolicy.Controller.BindStarting.
 	bind func(ctx context.Context, b sandboxpolicy.Binding, class sandboxpolicy.PodClassification, deadline time.Time) (sandboxpolicy.StartingResult, error)
+	// census is sandboxpolicy.Controller.PrepareStartingUnbound.
+	census func(ctx context.Context, b sandboxpolicy.Binding, deadline time.Time) error
 	// fenceActive: the exec restart fence is active and adopted.
 	fenceActive func() bool
 }
@@ -47,6 +50,7 @@ func (s *Service) newExecStarter(procRoot string) *execStarter {
 		startTicks:     func(pid uint32) (string, error) { return procStartTicks(procRoot, pid) },
 		mountNamespace: func(pid uint32) (uint64, error) { return procMountNamespace(procRoot, pid) },
 		bind:           s.Controller.BindStarting,
+		census:         s.Controller.PrepareStartingUnbound,
 		fenceActive: func() bool {
 			return execFenceGate().Active && s.execFence != nil && s.execFence.Adopted()
 		},
@@ -62,6 +66,32 @@ func (n *nriGate) ExecFenceActive() bool {
 // RemoveContainer is startgate.Gate.RemoveContainer.
 func (n *nriGate) RemoveContainer(ctr *api.Container) {
 	n.s.prestart.remove(prestartKey(sandboxpolicy.Binding{Runtime: execStartRuntime, ContainerID: ctr.GetId()}))
+}
+
+// PrepareUnbound is startgate.Gate.PrepareUnbound: the binding
+// (startBinding) of a container admitted without its exec bind gets its
+// exact exec fence census row (Controller.PrepareStartingUnbound), so the
+// pod's fence fallback never applies to it. Nothing goes into the prestart
+// registry, and nothing is published. It returns by deadline.
+func (n *nriGate) PrepareUnbound(ctx context.Context, sb startgate.Sandbox, ctr *api.Container, runtime string, deadline time.Time) error {
+	x := n.s.execStart
+	if x == nil || x.census == nil {
+		return errors.New("exec binding before start is not wired")
+	}
+	b, _, err := n.startBinding(x, sb, ctr, runtime)
+	if err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- x.census(ctx, b, deadline) }()
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case err = <-done:
+		return err
+	case <-timer.C:
+		return errors.New("the exec fence census did not answer by the work deadline")
+	}
 }
 
 // fullContainerIDHex reports a 64-character lowercase hex container ID (the
@@ -159,6 +189,11 @@ func (n *nriGate) startBinding(x *execStarter, sb startgate.Sandbox, ctr *api.Co
 		PodLabels: copyLabels(pod.Labels), NamespaceLabels: copyLabels(ns.Labels)}, before, nil
 }
 
+// logExecBindTiming logs BindExec's timing evidence (replaced in tests).
+var logExecBindTiming = func(details ...helpers.IDetails) {
+	logger.L().Debug("sandbox start gate: exec bind before start", details...)
+}
+
 // BindExec is startgate.Gate.BindExec: the binding (startBinding) goes into
 // the prestart registry, then the controller binds it (BindStarting); the
 // init's start time is checked again after the bind. It returns by
@@ -183,6 +218,7 @@ func (n *nriGate) BindExec(ctx context.Context, sb startgate.Sandbox, ctr *api.C
 		err error
 	}
 	done := make(chan outcome, 1)
+	start := time.Now()
 	go func() {
 		// The admission's classification: a newer configuration, other
 		// labels or a Strict selection it did not count are refused as
@@ -190,16 +226,27 @@ func (n *nriGate) BindExec(ctx context.Context, sb startgate.Sandbox, ctr *api.C
 		res, err := x.bind(ctx, b, c, deadline)
 		done <- outcome{res, err}
 	}()
+	// Timing evidence (S9 measures the bind against the NRI timeout), for
+	// every outcome: an error, and a bind that did not answer by the
+	// deadline (S8b LOW-P3), logged when it times out and again when it
+	// answers late.
+	logf := logExecBindTiming // read once: the late log runs after BindExec returns
+	logTiming := func(o outcome, timedOut, late bool) {
+		logf(helpers.String("container", b.ContainerID), helpers.String("elapsed", time.Since(start).String()), helpers.String("timedOut", strconv.FormatBool(timedOut)), helpers.String("late", strconv.FormatBool(late)), helpers.String("fencePrepare", o.res.Prepare.String()), helpers.String("publish", o.res.Publish.String()), helpers.String("attest", o.res.Attest.String()), helpers.Error(o.err))
+	}
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	var o outcome
 	select {
 	case o = <-done:
 	case <-timer.C:
-		return startgate.ExecBindResult{}, errors.New("the exec bind did not answer by the work deadline")
+		err := errors.New("the exec bind did not answer by the work deadline")
+		logTiming(outcome{err: err}, true, false)
+		// Ends when the bind answers: it adds no wait of its own.
+		go func() { logTiming(<-done, true, true) }()
+		return startgate.ExecBindResult{}, err
 	}
-	// Timing evidence (S9 measures the bind against the NRI timeout).
-	logger.L().Debug("sandbox start gate: exec bind before start", helpers.String("container", b.ContainerID), helpers.String("fencePrepare", o.res.Prepare.String()), helpers.String("publish", o.res.Publish.String()), helpers.String("attest", o.res.Attest.String()), helpers.Error(o.err))
+	logTiming(o, false, false)
 	if o.err != nil {
 		return startgate.ExecBindResult{Reason: o.res.Reason}, o.err
 	}

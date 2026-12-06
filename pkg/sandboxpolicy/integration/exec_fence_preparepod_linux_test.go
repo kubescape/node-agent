@@ -1,11 +1,14 @@
 package integration
 
 import (
+	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
@@ -170,5 +173,62 @@ func TestS8bPreparePodMixedPodFallback(t *testing.T) {
 	}
 	if f.state.Fallback != rf.Strict {
 		t.Fatalf("a Strict pod row was weakened to %v", f.state.Fallback)
+	}
+}
+
+// TestS8bUnboundAuditChildListedUnderStrictFallback (LOW-P1): an Audit
+// child of a pod whose fallback is Strict (an Audit policy with
+// ContainerProfile sources makes the pod possibly-Strict, MayStrict) is
+// listed in the census as itself, Audit, by the row the start gate writes
+// for it when it is admitted without its bind; it is not left to the Strict
+// fallback. The row hands nothing over and publishes no route.
+func TestS8bUnboundAuditChildListedUnderStrictFallback(t *testing.T) {
+	m, f, sibling := testFenceManager()
+	app := sibling
+	app.ContainerID, app.CgroupID, app.ContainerName = "app", 12, "app"
+	if err := m.PreparePod(t.Context(), sandboxpolicy.ExecFenceCandidate{Binding: sibling, Plan: fenceTestPlan(api.ModeAudit), Known: true, Scope: true, MayStrict: true}); err != nil {
+		t.Fatal(err)
+	}
+	if f.state.Fallback != rf.Strict {
+		t.Fatalf("the sibling's census fallback %v, want Strict", f.state.Fallback)
+	}
+	if err := m.PreparePod(t.Context(), sandboxpolicy.ExecFenceCandidate{Binding: app, Plan: fenceTestPlan(api.ModeAudit), Known: true, Scope: true, MayStrict: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.members) != 1 || f.members[0].Identity != fenceBindingID(app) || f.members[0].Mode != rf.Audit || f.state.Fallback != rf.Strict {
+		t.Fatalf("members %+v, fallback %v: want the unbound child listed Audit under the Strict fallback", f.members, f.state.Fallback)
+	}
+	if len(f.moved) != 0 {
+		t.Fatalf("handed over %v", f.moved)
+	}
+}
+
+// closeFailLease is a lease whose Close fails.
+type closeFailLease struct{ fenceTestLease }
+
+func (closeFailLease) Close() error { return errors.New("lease close failed") }
+
+type closeFailValidator struct{}
+
+func (closeFailValidator) Acquire(context.Context, sandboxpolicy.Binding) (igbackend.Lease, error) {
+	return closeFailLease{}, nil
+}
+
+// TestS8bPreparePodCloseFailureRevokesPublication (CodeRabbit #1237
+// 4818455216): when the census committed but releasing the lease fails,
+// PreparePod's error leaves no publication authority: BeforeReplace refuses
+// the candidate. The committed row stays (the child is listed as itself).
+func TestS8bPreparePodCloseFailureRevokesPublication(t *testing.T) {
+	m, f, b := testFenceManager()
+	m.validator = closeFailValidator{}
+	c := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: fenceTestPlan(api.ModeEnforce), Known: true, Scope: true, MayStrict: true}
+	if err := m.PreparePod(t.Context(), c); err == nil || !strings.Contains(err.Error(), "lease close failed") {
+		t.Fatalf("PreparePod = %v", err)
+	}
+	if f.publishes != 1 || len(f.members) != 1 || f.members[0].Identity != fenceBindingID(b) || f.members[0].Mode != rf.Strict {
+		t.Fatalf("the committed row: publishes %d, members %+v", f.publishes, f.members)
+	}
+	if err := m.BeforeReplace(t.Context(), b, "r"); err == nil {
+		t.Fatal("a failed PreparePod left the candidate publishable")
 	}
 }

@@ -230,6 +230,71 @@ func (c *Controller) BindStarting(ctx context.Context, binding Binding, class Po
 	return res, nil
 }
 
+// PrepareStartingUnbound commits the exact census row of a container the
+// start gate admits without its exec bind (S8b LOW-P1: an Audit container
+// whose bind was stale twice or failed), and publishes nothing. The pod's
+// fallback can be Strict while the gate admits the pod as Audit (an Audit
+// policy with ContainerProfile sources is possibly-Strict for the fence,
+// fenceCandidate), and a child missing from the census falls under it, so
+// an Audit container left out would have its exec denied once a sibling
+// prepared the pod. With the row it is classified as itself (Audit, or Off
+// when no exec policy selects it). The row is the current configuration's
+// classification of the container: no staleness check, since nothing is
+// published. Nothing to do without the exec fence, or when the container's
+// bind already got past PreparePod (it is in the controller's bindings).
+// An error commits nothing of it (the caller still admits an Audit
+// container and reports it).
+func (c *Controller) PrepareStartingUnbound(ctx context.Context, binding Binding, deadline time.Time) error {
+	// Without the fence there is no fallback to keep the container out of:
+	// return before the lock, so a refresh holding it never turns this into
+	// an error (rev-d LOW-Q1). options is fixed at construction.
+	if c.options.ExecFence == nil {
+		return nil
+	}
+	if err := lockBy(ctx, &c.mu, deadline); err != nil {
+		return err
+	}
+	defer c.mu.Unlock()
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	switch {
+	case c.stopped.Load():
+		return errors.New("the controller stopped (agent shutdown)")
+	case c.configError != nil:
+		return fmt.Errorf("policy configuration unavailable: %w", c.configError)
+	}
+	next, err := validatedBindings([]Binding{binding})
+	if err != nil {
+		return err
+	}
+	key := bindingKey(binding)
+	binding = next[key]
+	if _, bound := c.bindings[key]; bound {
+		return nil
+	}
+	for other, b := range c.bindings {
+		if other != key && b.Runtime == binding.Runtime && b.ContainerID == binding.ContainerID {
+			return fmt.Errorf("container %s is already bound with another identity", binding.ContainerID)
+		}
+	}
+	built := buildConfig(c.objects, c.clusterCIDRs, c.options.File)
+	prepared := c.prepareBinding(ctx, key, binding, built.policies, built.classes, built.classErrors, map[string]error{}, built.networkPlans, built.filePlans)
+	switch {
+	case prepared.err != nil:
+		return fmt.Errorf("the container's policies do not compile: %w", prepared.err)
+	case len(prepared.selected) > MaxPoliciesPerBinding:
+		return fmt.Errorf("binding exceeds %d policies", MaxPoliciesPerBinding)
+	}
+	candidate := fenceCandidate(binding, prepared, c.execPlan(prepared.plan), built.policies)
+	if !candidate.Known {
+		return errors.New("the container's exec classification is unknown")
+	}
+	if err := c.options.ExecFence.PreparePod(ctx, candidate); err != nil {
+		return fmt.Errorf("exec fence census of the container not committed: %w", err)
+	}
+	return nil
+}
+
 // attestExec is the read-only attestation of the exec route of an owned
 // binding after its publication (the exec section's attester with a
 // section backend, else the backend's). A failure marks the binding

@@ -167,6 +167,12 @@ type Gate interface {
 	// RemoveContainer forgets the container's binding made before start
 	// (the refresh withdraws it). It takes no I/O and does not wait.
 	RemoveContainer(ctr *api.Container)
+	// PrepareUnbound gives a container admitted without its exec bind (an
+	// Audit container whose bind failed or was stale twice) its exact exec
+	// fence census row, so the pod's fence fallback, which can be Strict
+	// for a pod the gate admits as Audit, never denies its exec (S8b
+	// LOW-P1). Nothing is published. It returns by deadline.
+	PrepareUnbound(ctx context.Context, sb Sandbox, ctr *api.Container, runtime string, deadline time.Time) error
 }
 
 // ExecBindResult is BindExec's outcome.
@@ -935,13 +941,14 @@ func (p *Plugin) RemoveContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 // admitted unbound); anything else is admitted not start-gated for exec,
 // recorded and reported like a failed Audit bind (OD-4(b)), with the
 // sections' state (state; "" when all were confirmed) and the sections
-// still pending (confs) in the status.
-func (p *Plugin) execUnbound(pod *api.PodSandbox, ctr *api.Container, sb Sandbox, c sandboxpolicy.PodClassification, state PodState, confs []sandboxpolicy.PodSectionConfirmation) error {
+// still pending (confs) in the status. The admitted container gets its own
+// exec fence census row first (unboundCensus).
+func (p *Plugin) execUnbound(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, sb Sandbox, c sandboxpolicy.PodClassification, state PodState, confs []sandboxpolicy.PodSectionConfirmation, deadline time.Time) error {
 	if c.Strict {
 		p.setStatus(pod, c, StateFaulted, "the policy configuration or the pod's labels changed twice while the container's exec was bound, and it is now Strict")
 		return fmt.Errorf("start gate: container %s of Strict pod %s refused: the policy configuration or its labels changed twice while its exec was bound", ctr.GetName(), podName(pod))
 	}
-	why := "exec not bound before start (the policy configuration or the pod's labels changed twice during the start)"
+	why := "exec not bound before start (the policy configuration or the pod's labels changed twice during the start)" + p.unboundCensus(ctx, ctr, sb, deadline)
 	p.report(fmt.Errorf("start gate: container %s of %s admitted: %s", ctr.GetName(), podName(pod), why))
 	p.setExecFailure(sb.UID, ctr.GetName(), why)
 	reason := ""
@@ -960,6 +967,24 @@ func (p *Plugin) execUnbound(pod *api.PodSandbox, ctr *api.Container, sb Sandbox
 	}
 	p.setStatus(pod, c, StateNotStartGated, reason)
 	return nil
+}
+
+// unboundCensus gives an Audit container admitted without its exec bind
+// its exact exec fence census row (Gate.PrepareUnbound, S8b LOW-P1): the
+// pod's fence fallback may be Strict (an Audit policy with ContainerProfile
+// sources is possibly-Strict for the fence), and a child the census does
+// not list falls under it, so without the row its exec would be denied once
+// a sibling prepared the pod. If the row cannot be written the container is
+// still admitted (Audit never blocks its start; refusing it would block
+// more, and weakening the pod's fallback would fail open for its Strict
+// siblings). The returned note ("" on success) says its exec may then be
+// denied by the fallback until it is bound after start, and is reported
+// with the failure.
+func (p *Plugin) unboundCensus(ctx context.Context, ctr *api.Container, sb Sandbox, deadline time.Time) string {
+	if err := p.gate.PrepareUnbound(ctx, sb, ctr, p.runtimeName(), deadline); err != nil {
+		return "; its exec fence census row was not written, so the pod's fence fallback may deny its exec until it is bound after start: " + err.Error()
+	}
+	return ""
 }
 
 // errExecStale: the exec bind found the policy configuration newer than the
@@ -1048,11 +1073,12 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 			p.setStatus(pod, c, StateFaulted, why+": "+err.Error())
 			return fmt.Errorf("start gate: container %s of Strict pod %s refused: %s: %v", ctr.GetName(), podName(pod), why, err)
 		}
-		p.report(fmt.Errorf("start gate: container %s of Audit pod %s admitted: %s: %w", ctr.GetName(), podName(pod), why, err))
+		census := p.unboundCensus(ctx, ctr, sb, deadline)
+		p.report(fmt.Errorf("start gate: container %s of Audit pod %s admitted: %s: %w%s", ctr.GetName(), podName(pod), why, err, census))
 		// Not start-gated for exec (OD-4(b)), whatever the sections' state,
 		// which the reason keeps; the failure stays recorded for this
 		// container (setStatus lists it) until its own outcome changes.
-		p.setExecFailure(sb.UID, ctr.GetName(), why+": "+err.Error())
+		p.setExecFailure(sb.UID, ctr.GetName(), why+": "+err.Error()+census)
 		reason := ""
 		if state != "" && state != StateNotStartGated {
 			reason = "sections: " + string(state)
@@ -1245,7 +1271,7 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 				}
 				if bindExec {
 					if unbound {
-						return p.execUnbound(pod, ctr, sb, c, StateNotStartGated, nil)
+						return p.execUnbound(ctx, pod, ctr, sb, c, StateNotStartGated, nil, deadline)
 					}
 					if err := p.startExec(ctx, pod, ctr, sb, c, deadline, StateNotStartGated, true); err != errExecStale {
 						return err
@@ -1263,7 +1289,7 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 			p.setStatus(pod, c, StateNotStartGated, "no section a pod mark can hold")
 			if bindExec {
 				if unbound {
-					return p.execUnbound(pod, ctr, sb, c, "", nil)
+					return p.execUnbound(ctx, pod, ctr, sb, c, "", nil, deadline)
 				}
 				if err := p.startExec(ctx, pod, ctr, sb, c, deadline, "", false); err != errExecStale {
 					return err
@@ -1299,7 +1325,7 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 		}
 		if bindExec {
 			if unbound {
-				return p.execUnbound(pod, ctr, sb, c, state, confs)
+				return p.execUnbound(ctx, pod, ctr, sb, c, state, confs, deadline)
 			}
 			if err := p.startExec(ctx, pod, ctr, sb, c, deadline, state, false); err != errExecStale {
 				return err

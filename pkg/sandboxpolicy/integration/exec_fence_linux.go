@@ -734,10 +734,23 @@ func (m *ExecFenceManager) PreparePod(ctx context.Context, c sandboxpolicy.ExecF
 	if !c.NoExec {
 		mode, err = igbackend.ExecFenceMode(c.Binding, c.Plan)
 	}
+	prepared := false
 	if err == nil {
 		err = m.preparePod(cg.PodID, []preparedFenceChild{{c, cg, lease, mode, key}})
+		prepared = err == nil
 	}
-	return errors.Join(err, lease.Close(), cg.Close())
+	closeErr := errors.Join(lease.Close(), cg.Close())
+	if prepared && closeErr != nil {
+		// An error must not leave publication authority behind (CodeRabbit
+		// #1237 4818455216): the candidate's classification and unmarked
+		// note go, so BeforeReplace refuses it, as after any failed
+		// PreparePod. The committed census row stays: it lists the child as
+		// itself, and removing it would put the child under the pod's
+		// fallback instead; the next full Prepare classifies it again.
+		delete(m.bindings, key)
+		delete(m.unmarked, key)
+	}
+	return errors.Join(err, closeErr)
 }
 
 // preparePod publishes one pod's census under m.mu. On error nothing of the
