@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // nriSyncer is the backend's NRI sync state (sandboxpolicy.PodGate).
@@ -390,6 +391,17 @@ func (s *Service) EnableNRIStartGate(ctx context.Context) error {
 }
 
 func (s *Service) enableNRIStartGate(ctx context.Context, sys handleSyscalls, procRoot, socket string) error {
+	if key := s.options.StartGateExemptionAnnotation; key != "" {
+		// An annotation key the API server rejects is a misconfiguration:
+		// no gate, so the runtime refuses what it requires the plugin for.
+		// The /pod form needs a DNS subdomain key: otherwise the /pod and
+		// /container.<name> forms could never be set (exk review LOW-3).
+		for _, k := range []string{key, key + "/pod"} {
+			if errs := validation.IsQualifiedName(k); len(errs) != 0 {
+				return fmt.Errorf("start gate: exemption annotation %q: %q is not a qualified name: %s", key, k, strings.Join(errs, "; "))
+			}
+		}
+	}
 	if s.Controller == nil || s.pods == nil || s.namespaces == nil {
 		return errors.New("start gate: needs a privilege, network or file section (the pod informers)")
 	}
@@ -424,6 +436,12 @@ func (s *Service) enableNRIStartGate(ctx context.Context, sys handleSyscalls, pr
 	n.gate = s.gate.Load()
 	s.nriGate = n
 	s.nriPlugin.Store(plugin)
+	// To compare with the runtime's tolerate_missing_plugins_annotation.
+	exemption := s.options.StartGateExemptionAnnotation
+	if exemption == "" {
+		exemption = "none"
+	}
+	logger.L().Info("sandbox start gate enabled", helpers.String("exemptionAnnotation", exemption))
 	return nil
 }
 
@@ -487,7 +505,8 @@ func (s *Service) newNRIGate(syncer nriSyncer, procRoot string) *nriGate {
 	pods := s.pods.Core().V1().Pods().Lister()
 	namespaces := s.namespaces.Core().V1().Namespaces().Lister()
 	n.source = sandboxpolicy.PodSource{
-		InputEpoch: s.inputEpoch.Load,
+		ExemptionKey: s.options.StartGateExemptionAnnotation,
+		InputEpoch:   s.inputEpoch.Load,
 		Lookup: func(namespace, name string) (sandboxpolicy.PodFacts, bool) {
 			pod, err := pods.Pods(namespace).Get(name)
 			if err != nil {
