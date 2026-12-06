@@ -941,8 +941,8 @@ func (p *Plugin) runtimeName() string {
 //   - NotSelected (no exec policy selects this container): admitted as
 //     confirmed, with nothing bound and nothing reported.
 //   - Audit: never blocks (owner OD-4(b)): a refused bind (capacity, an IG
-//     terminal refusal, any error) is admitted as not start-gated for exec,
-//     reported, with the reason in the status.
+//     terminal refusal, any error) is admitted as NotStartGated, reported,
+//     with the reason (and the sections' own state, if any) in the status.
 func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, sb Sandbox, c sandboxpolicy.PodClassification, deadline time.Time, state PodState, keep bool) error {
 	res, err := p.gate.BindExec(ctx, sb, ctr, p.runtimeName(), c, deadline)
 	if err == nil && !res.Confirmed && !res.NotSelected {
@@ -958,10 +958,13 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 			return fmt.Errorf("start gate: container %s of Strict pod %s refused: %s: %v", ctr.GetName(), podName(pod), why, err)
 		}
 		p.report(fmt.Errorf("start gate: container %s of Audit pod %s admitted: %s: %w", ctr.GetName(), podName(pod), why, err))
-		if state == "" {
-			state = StateNotStartGated
+		// Not start-gated for exec (OD-4(b)), whatever the sections' state,
+		// which the reason keeps.
+		reason := why + ": " + err.Error()
+		if state != "" && state != StateNotStartGated {
+			reason += "; sections: " + string(state)
 		}
-		p.setStatus(pod, c, state, why+": "+err.Error())
+		p.setStatus(pod, c, StateNotStartGated, reason)
 		return nil
 	}
 	switch {

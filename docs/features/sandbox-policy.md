@@ -1541,6 +1541,70 @@ only over-enforces; fix the policy to let them go.
   read checks the set directories again). A rolling update, an eviction
   or a crash keeps the DaemonSet, so the pins stay. When neither the read nor
   the watch knows, the pins stay (fail closed).
+- **Cleanup with the NRI start gate built.** The rules above are those of
+  every release build. In a build with the start gate (the build constant
+  `startgate.Buildable`; today only the test-only `startgate_vmtest` tag, and
+  release builds from S9 on), the privilege, network and file sections'
+  pinned sets may hold a Strict pending mark, so only an authorized
+  uninstall removes them. The HTTP gateway redirect's pins are not a section
+  (the start gate never covers HTTP): they are removed as before, on the
+  feature off and on every uninstall.
+  - With the feature off, node-agent keeps the section sets at start and
+    logs "restart pins kept".
+  - A section whose image is unset keeps them too. Its status is still
+    `<Section>NotConfigured`, and the start gate treats the section like an
+    unavailable one whose sets were kept: it cannot clear a previous run's
+    Strict mark for a cgroup at or below the watermark.
+  - A deleted DaemonSet removes them at shutdown only after the lift below.
+    Without it node-agent reports "sandbox uninstall without an authorized
+    fence retirement: the sections' pinned sets are kept until the node
+    reboots".
+  - **The lift.** With the exec restart fence active and
+    `nodeAgent.sandboxPolicy.fenceRetirement` on, the `FenceRetirement`
+    consumer lifts the sections after it retires the fence (or finds no
+    graph), before it writes this node's `Retired` or `NoGraph` entry:
+    1. It sets each section's stop-pinning latch, so no set or manifest is
+       pinned or rewritten after it. No new section instance starts either
+       (its loader would pin the state maps again): the running instance
+       keeps enforcing, and a policy change or a recovery that needs a new
+       instance fails with `ErrPinningStopped` and is reported as failed,
+       never as applied. Start-gate pod marks are
+       refused (they would not outlive node-agent), so the gate refuses the
+       pods that need one. `RestartSurvival` reports the section not
+       pinned.
+    2. It removes the sets under `/sys/fs/bpf/kubescape-sandbox/<section>/`
+       and the sections' state map pins.
+    3. It checks that none of them is left. The gateway redirect's pins go
+       at shutdown, with the rest.
+
+    A failure at any step, or no host bpffs, writes `Failed`
+    (`SectionLiftFailed`) and is retried every 10 s. The entry is never
+    `Retired` or `NoGraph` while the lift fails, so the pre-delete hook
+    waits and then times out. The fence stays retired, and the section sets
+    stay.
+  - A request that fails its checks (`Refused`) lifts nothing. With the
+    fence dormant no consumer runs, so nothing lifts: the sets stay until
+    the node reboots.
+  - **When an uninstall kept the section sets** (the report above, or a
+    `Failed` `SectionLiftFailed` entry that never cleared), their links keep
+    enforcing the last policies with no owner. To remove them, either
+    reboot the node (bpffs does not survive a reboot), or, once no
+    node-agent runs on the node, remove them as root on the node:
+    `rm -r /sys/fs/bpf/kubescape-sandbox/privilege
+    /sys/fs/bpf/kubescape-sandbox/network /sys/fs/bpf/kubescape-sandbox/file`,
+    and any `sbx1_priv_*`, `sbx1_net_*` or `sbx1_file_*` pins in
+    `/sys/fs/bpf` (break-glass step 5). Remove whole directories: removing
+    only some pins leaves links attached.
+  - **Registration.** The start gate registers with NRI only while
+    node-agent holds its lifetime lock: an exclusive `flock` on
+    `/run/kubescape/sandbox-agent.lock`. The container's `/run` must be the
+    host `/run` itself, the same directory (device and inode) as the host
+    root mount's `/run`; a `/run` bound from a subdirectory is refused. It is
+    taken on the first registration attempt that can take it and held until
+    the process exits, so a second node-agent on the node does not register
+    while the first runs.
+  - After a lift, registration is refused: the release is being
+    uninstalled, and a mark would not outlive node-agent.
 
 Not covered:
 
@@ -1552,7 +1616,8 @@ Not covered:
   DaemonSet runs it.
 - A node-agent killed (SIGKILL) during an uninstall before it decided cannot
   remove its pins: they stay until the node reboots or a node-agent with the
-  feature off starts.
+  feature off starts (with the start gate built, until the node reboots or
+  an authorized lift).
 - Verdicts produced while node-agent is down are lost. After a restart, the
   old sets' programs still write their verdicts to ring buffers that no
   process reads: node-agent counts those denies (from each old set's counter
@@ -1652,12 +1717,19 @@ state.
 
 **The prestart registry.** Until the API reports the container Running, the
 refresh's snapshot takes the binding from the registry and treats it as
-correlated, so a reconcile never withdraws it as pending. Any difference
-between the registry's identity and the container collection's rejects the
-snapshot (the last good bindings are kept). An entry leaves the registry when
-the API reports its container Running or exited, on NRI `RemoveContainer` or
+correlated, so a reconcile never withdraws it as pending. If the container
+collection or the API contradicts the identity it was registered with (another
+PID, cgroup, mount namespace, pod or container, or an exit reported for
+another pod or container), only that container is affected: it stays in the
+snapshot at its registered identity and in the registry, it is never withdrawn
+and never reported protected, and no policy reports Ready while it lasts (the
+status names it). Every other binding of the snapshot is reconciled as usual.
+An entry leaves the registry when the API reports its container Running (and
+discovery agrees with its identity) or exited (by its own pod and container,
+and no discovery record contradicts it), on NRI `RemoveContainer` or
 `RemovePodSandbox`, or when its cgroup is gone (the path is missing or names
-another cgroup).
+another cgroup). Until a refresh indexes the container, its exec and section
+verdicts are attributed through the registry, with the same identity check.
 
 **Rollout facts.**
 
@@ -1917,7 +1989,9 @@ None of the following turns enforcement off:
   arms the exec fence before it withdraws routes. A crash leaves the fence
   armed by its exit hook. Either way, every exec in a Strict pod of the
   committed census stays denied, with no time limit. On an uninstall,
-  node-agent removes only the section sets (below), never the fence.
+  node-agent removes only the section sets (below; with the start gate
+  built, only after the authorized lift in "Node-agent restart"), never the
+  fence.
   A container of a committed-census pod that starts or restarts while
   node-agent is down is not a listed fence child, so it gets its pod's
   fallback class, which is Strict when any child of the pod is Strict. It
@@ -1935,8 +2009,9 @@ None of the following turns enforcement off:
   pinned until a reboot; a dormant agent proves it retired and reports
   `ExecFenceRetired` with `Ready` kept, not `ExecFenceOrphaned`.
 - **Starting node-agent with `sandboxPolicy` disabled.** It removes
-  `kubescape-sandbox` and its `sbx1_*` state map pins, but never the fence
-  under `/sys/fs/bpf/kubescape/`.
+  `kubescape-sandbox` and its `sbx1_*` state map pins (with the start gate
+  built, only the gateway redirect's pins; the section sets stay), but never
+  the fence under `/sys/fs/bpf/kubescape/`.
 - **Removing only some pins, or renaming a pin directory.** The links stay
   attached and keep denying (see the IG README).
 - **Retiring the fence while node-agent runs.** The running agent does not

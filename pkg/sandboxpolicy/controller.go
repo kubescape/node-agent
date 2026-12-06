@@ -1261,8 +1261,10 @@ type preparedExecBinding struct {
 	failed map[string]bool
 }
 
+// prepareBinding compiles the binding's plan from policies, with the network
+// and file plans of the same configuration build (networkPlans, filePlans).
 func (c *Controller) prepareBinding(ctx context.Context, key string, binding Binding, policies []desiredPolicy,
-	classes api.PolicyClasses, classErrors, policyErrors map[string]error,
+	classes api.PolicyClasses, classErrors, policyErrors map[string]error, networkPlans map[types.UID]*NetworkPlan, filePlans map[types.UID]*FilePlan,
 ) preparedExecBinding {
 	selected := make([]desiredPolicy, 0)
 	for _, p := range policies {
@@ -1312,7 +1314,7 @@ func (c *Controller) prepareBinding(ctx context.Context, key string, binding Bin
 		if err == nil {
 			compiled, compileErr := Compile(ctx, p.identity, p.spec, classes, binding, c.resolver)
 			err = compileErr
-			np, fp := c.networkPlans[p.identity.UID], c.filePlans[p.identity.UID]
+			np, fp := networkPlans[p.identity.UID], filePlans[p.identity.UID]
 			if err == nil && (np != nil || fp != nil) {
 				compiled.Network, compiled.File, compiled.Revision = np, fp, ""
 				compiled.Revision = digest(compiled)
@@ -1428,7 +1430,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		prepared = make(map[string]preparedExecBinding, len(c.bindings))
 		fenceCandidates = make([]ExecFenceCandidate, 0, len(c.bindings))
 		for key, binding := range c.bindings {
-			b := c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors)
+			b := c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans)
 			prepared[key] = b
 			fenceCandidates = append(fenceCandidates, fenceCandidate(binding, b, c.execPlan(b.plan), policies))
 		}
@@ -1518,7 +1520,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		current, found := prepared[key]
 		if !found {
-			current = c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors)
+			current = c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans)
 		}
 		selected, old, hasOld, plan, candidateErr, failedHere := current.selected, current.old, current.hasOld, current.plan, current.err, current.failed
 		census := census

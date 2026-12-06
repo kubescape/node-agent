@@ -112,6 +112,33 @@ func (r *prestartRegistry) view(gone func(sandboxpolicy.Binding) bool) *prestart
 	return v
 }
 
+// lookup returns a copy of the entry of key.
+func (r *prestartRegistry) lookup(key string) (sandboxpolicy.Binding, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.entries[key]
+	b := e.binding
+	b.PodLabels, b.NamespaceLabels = copyLabels(b.PodLabels), copyLabels(b.NamespaceLabels)
+	return b, ok
+}
+
+// byCgroup returns a copy of the entry bound to cgroup id (0: none).
+func (r *prestartRegistry) byCgroup(id uint64) (sandboxpolicy.Binding, bool) {
+	if id == 0 {
+		return sandboxpolicy.Binding{}, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, e := range r.entries {
+		if e.binding.CgroupID == id {
+			b := e.binding
+			b.PodLabels, b.NamespaceLabels = copyLabels(b.PodLabels), copyLabels(b.NamespaceLabels)
+			return b, true
+		}
+	}
+	return sandboxpolicy.Binding{}, false
+}
+
 func (r *prestartRegistry) len() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

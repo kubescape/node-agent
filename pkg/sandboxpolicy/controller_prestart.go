@@ -100,7 +100,9 @@ func (c *Controller) BindStarting(ctx context.Context, binding Binding, deadline
 		return StartingResult{}, errors.New("a previous binding of the cgroup must retire first")
 	}
 	built := buildConfig(c.objects, c.clusterCIDRs, c.options.File)
-	prepared := c.prepareBinding(ctx, key, binding, built.policies, built.classes, built.classErrors, map[string]error{})
+	// The plans of this build: the controller's cached ones lag when a
+	// reconcile stopped early (a binding snapshot failure).
+	prepared := c.prepareBinding(ctx, key, binding, built.policies, built.classes, built.classErrors, map[string]error{}, built.networkPlans, built.filePlans)
 	switch {
 	case prepared.err != nil:
 		// An invalid policy in scope is in prepared.selected with its error:

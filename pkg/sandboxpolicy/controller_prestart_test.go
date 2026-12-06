@@ -9,6 +9,7 @@ import (
 	"time"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 func prestartBinding() Binding {
@@ -358,5 +359,23 @@ func TestS8bMixedPodCensusIsPodLevel(t *testing.T) {
 	c.options.ExecFence = probe
 	if res, err := c.BindStarting(context.Background(), app, time.Now().Add(time.Second)); err == nil || res.Confirmed || len(probe.podPrepared) != 0 {
 		t.Fatalf("invalid policy in scope: %+v, %v, candidates %+v", res, err, probe.podPrepared)
+	}
+}
+
+// TestS8aBindStartingUsesBuiltPlans (CodeRabbit #1236 4816844621): the bind
+// compiles with the network and file plans of its own configuration build,
+// never the controller's cached ones, which lag when a reconcile stopped
+// early: a stale cached plan is not inserted.
+func TestS8aBindStartingUsesBuiltPlans(t *testing.T) {
+	c, b, _ := startedController(t)
+	c.networkPlans = map[types.UID]*NetworkPlan{"policy": {}}
+	c.filePlans = map[types.UID]*FilePlan{"policy": {}}
+	res, err := c.BindStarting(context.Background(), prestartBinding(), time.Now().Add(time.Second))
+	if err != nil || !res.Confirmed {
+		t.Fatalf("BindStarting = %+v, %v", res, err)
+	}
+	plan := b.plans[bindingKey(prestartBinding())]
+	if len(plan.Policies) != 1 || plan.Policies[0].Network != nil || plan.Policies[0].File != nil {
+		t.Fatalf("stale cached plans inserted: %+v", plan.Policies)
 	}
 }

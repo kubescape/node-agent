@@ -133,6 +133,8 @@ func TestUninstallRemovesThePinsBeforeTheBackendCloses(t *testing.T) {
 	removeRestartPins = func() error { removed++; return nil }
 	t.Cleanup(func() { removeRestartPins = old })
 	s.uninstallDecided, s.uninstall = true, true
+	// Authorized (S6: the start gate build removes only after a lift).
+	s.sectionsLifted.Store(true)
 	b.onClose = func() {
 		if removed != 1 {
 			t.Errorf("the backend closed before the pins were removed (%d)", removed)
@@ -153,6 +155,7 @@ func TestUninstallRemovesThePinsBeforeTheBackendCloses(t *testing.T) {
 // at start. A configured section that is unavailable (a failed host check)
 // keeps them, and its status says so.
 func TestUnavailableSectionKeepsItsPins(t *testing.T) {
+	liftGate(t, false) // the gated rule: TestS6UnconfiguredSectionKeepsPinsUnderTheGate
 	root := t.TempDir()
 	for _, d := range []string{"privilege/set1", "network/set1"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
@@ -174,7 +177,7 @@ func TestUnavailableSectionKeepsItsPins(t *testing.T) {
 	if len(removed) != 1 || removed[0] != sandboxpolicy.SectionNetwork {
 		t.Fatalf("removed %v, want only the section that is off", removed)
 	}
-	if err := keptPins(errors.New("BPF LSM off"), true); err == nil || !strings.Contains(err.Error(), "kept and may still enforce") {
+	if err := keptPins(sandboxpolicy.SectionPrivilege, errors.New("BPF LSM off"), true); err == nil || !strings.Contains(err.Error(), "kept and may still enforce") {
 		t.Fatalf("status note: %v", err)
 	}
 }
@@ -188,6 +191,8 @@ func TestUninstallRemovesThePinsWhenTheLoopDoesNotStop(t *testing.T) {
 	removeRestartPins = func() error { removed++; return nil }
 	t.Cleanup(func() { removeRestartPins = old })
 	s.uninstallDecided, s.uninstall = true, true
+	// Authorized (S6: the start gate build removes only after a lift).
+	s.sectionsLifted.Store(true)
 	s.cancel = func() {} // the loop never joins: s.done stays open
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()

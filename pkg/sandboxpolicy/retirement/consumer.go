@@ -79,6 +79,12 @@ type Config struct {
 	// BootID returns this boot's id ("" if unknown).
 	BootID func() string
 	Report func(error)
+	// AfterRetire (optional) runs once the kernel is retired, or no graph
+	// exists (NoGraph), before this node's final entry is written. An error
+	// writes Failed (SectionLiftFailed) and is retried after Retry; the
+	// entry is never Retired or NoGraph while it fails. It must be
+	// idempotent. The start-gate build sets it to the section lift.
+	AfterRetire func(context.Context) error
 	// Retry is the outer retry period while R exists (default 10 s).
 	Retry time.Duration
 	// LockAttempts and LockDelay bound one attempt's GraphLocked retries
@@ -278,6 +284,9 @@ func (c *Consumer) Step(ctx context.Context) {
 			}
 			receipt, phase, reason := c.lift(ctx, obj)
 			if phase != "" {
+				if phase == PhaseNoGraph && !c.afterRetire(ctx, st, nil) {
+					return // retried; never NoGraph before AfterRetire succeeds
+				}
 				if c.write(ctx, st, phase, reason, nil) == nil && phase == PhaseNoGraph {
 					st.done = true
 				}
@@ -286,8 +295,12 @@ func (c *Consumer) Step(ctx context.Context) {
 			st.receipt = &receipt
 		}
 	}
-	// The kernel is retired (sticky). Every exec-policy status says so
-	// first; only then the entry says Retired.
+	// The kernel is retired (sticky). AfterRetire runs first (retried while
+	// it fails), then every exec-policy status says so; only then the entry
+	// says Retired.
+	if !c.afterRetire(ctx, st, st.receipt) {
+		return
+	}
 	if err := c.cfg.Statuses.RewriteExecStatuses(ctx); err != nil {
 		c.cfg.Report(fmt.Errorf("fence retirement: exec-policy statuses not all rewritten: %w", err))
 		_ = c.write(ctx, st, PhaseObserved, ReasonStatusWritePending, st.receipt)
@@ -300,6 +313,21 @@ func (c *Consumer) Step(ctx context.Context) {
 	if c.write(ctx, st, PhaseRetired, reason, st.receipt) == nil {
 		st.done = true
 	}
+}
+
+// afterRetire runs AfterRetire (when set). On an error it reports it,
+// writes Failed (SectionLiftFailed) and returns false: the caller writes no
+// final entry, and the next Step retries it.
+func (c *Consumer) afterRetire(ctx context.Context, st *requestState, receipt *Receipt) bool {
+	if c.cfg.AfterRetire == nil {
+		return true
+	}
+	if err := c.cfg.AfterRetire(ctx); err != nil {
+		c.cfg.Report(fmt.Errorf("fence retirement: after retire: %w", err))
+		_ = c.write(ctx, st, PhaseFailed, ReasonSectionLiftFailed, receipt)
+		return false
+	}
+	return true
 }
 
 // check runs §1.4 checks 1-5. A non-empty reason refuses; an error is
