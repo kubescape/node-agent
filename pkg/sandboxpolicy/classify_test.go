@@ -1193,8 +1193,11 @@ func TestPodPlansAtIgnoresClassifyOnlyTranslations(t *testing.T) {
 		t.Fatalf("ClassifyPod under bindingError: %+v", got)
 	}
 	b := Binding{PodUID: pod.UID, Namespace: "ns", PodName: "pod", ContainerName: "app", Kind: "regular", PodLabels: facts.Labels, NamespaceLabels: facts.NamespaceLabels}
+	// No plan from a classify-only translation: at most the start gate's
+	// keep entry (no policy, no section absent) for an uncertain pod (PR
+	// #1231 rev-b MEDIUM-2), which binds nothing.
 	plans, _, ok := c.PodPlansAt([]Binding{b})
-	if _, listed := plans[pod.UID]; !ok || listed {
+	if got, listed := plans[pod.UID]; !ok || listed && (len(got.Policies) != 0 || len(got.Absent) != 0) {
 		t.Fatalf("PodPlansAt under bindingError: %v %+v", ok, plans)
 	}
 	if err := c.SetBindings(ctx, nil); err != nil {

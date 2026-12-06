@@ -1171,3 +1171,74 @@ func TestFU2ReproveKeepsTheNewerEpoch(t *testing.T) {
 		t.Fatalf("a newer epoch did not replace the item: epoch %d, want 3", got)
 	}
 }
+
+// TestFU2KeepEntryIsReclassifiedRaiseOnly (PR #1231 rev-b MEDIUM-3): a pod
+// the refresh lists only as a keep entry (Plan{}, for example while a
+// binding error makes its listing's inputs lag a new Strict policy) is
+// still reclassified (reclassifyNRIPods: bound only for a pod listed with
+// a plan), and its Audit mark is raised to Strict at once. A keep-entry
+// pod is never unmarked or lowered by it: an Unselected or an Audit
+// classification leaves its mark. A pod listed with a plan is not
+// reclassified.
+func TestFU2KeepEntryIsReclassifiedRaiseOnly(t *testing.T) {
+	keepEntry := []sandboxpolicy.PodBinding{{PodUID: "pod-uid", Namespace: "ns", PodName: "pod"}}
+	setup := func(t *testing.T) (*Service, *nriTestBackend, *nriGate) {
+		s, backend := nriTestService(t)
+		useAuditPolicy(t, s, backend.fakeGateBackend)
+		n := readyNRIGate(t, s, backend)
+		s.nriGate = n
+		sb, err := n.Sandbox(nriTestPod("sb1", 42))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := n.JoinAndMark(t.Context(), sb, n.Classify(t.Context(), fu2Req), soon()); err != nil {
+			t.Fatal(err)
+		}
+		if strictRecordV4(backend) {
+			t.Fatal("setup: the pod is Strict-marked under the Audit policy")
+		}
+		return s, backend, n
+	}
+	next := func(t *testing.T, s *Service, n *nriGate) {
+		s.inputEpoch.Add(1)
+		seq := n.Classify(t.Context(), fu2Req).Seq
+		s.podSeq = &seq
+	}
+	t.Run("a new Strict policy raises the keep entry", func(t *testing.T) {
+		s, backend, n := setup(t)
+		fresh, _ := nriTestService(t)
+		s.Controller = fresh.Controller // enforce
+		next(t, s, n)
+		s.reclassifyNRIPods(t.Context(), keepEntry, false)
+		if !strictRecordV4(backend) {
+			t.Fatalf("the keep-entry pod was not raised to Strict: %v", backend.calls)
+		}
+	})
+	t.Run("a pod listed with a plan is not reclassified", func(t *testing.T) {
+		s, backend, n := setup(t)
+		fresh, _ := nriTestService(t)
+		s.Controller = fresh.Controller
+		next(t, s, n)
+		before := backend.count("MarkPod")
+		listed := []sandboxpolicy.PodBinding{{PodUID: "pod-uid", Plan: sandboxpolicy.Plan{Policies: []sandboxpolicy.CompiledPolicy{gatePolicy("p1", api.ModeEnforce)}}}}
+		s.reclassifyNRIPods(t.Context(), listed, false)
+		if backend.count("MarkPod") != before {
+			t.Fatalf("a pod listed with a plan was reclassified: %v", backend.calls)
+		}
+	})
+	t.Run("never unmarked or lowered", func(t *testing.T) {
+		for name, policy := range map[string]func(*Service, *nriTestBackend){
+			"unselected": func(s *Service, b *nriTestBackend) { useNoPolicy(t, s, b.fakeGateBackend) },
+			"audit":      func(s *Service, b *nriTestBackend) { useAuditPolicy(t, s, b.fakeGateBackend) },
+		} {
+			s, backend, n := setup(t)
+			policy(s, backend)
+			next(t, s, n)
+			marks, unmarks := backend.count("MarkPod"), backend.count("UnmarkPod")
+			s.reclassifyNRIPods(t.Context(), keepEntry, false)
+			if backend.count("UnmarkPod") != unmarks || backend.count("MarkPod") != marks || !n.HoldsMark("pod-uid") {
+				t.Fatalf("%s: a keep-entry pod was unmarked or rewritten: %v", name, backend.calls)
+			}
+		}
+	})
+}

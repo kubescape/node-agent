@@ -1701,9 +1701,13 @@ func (s *Service) reclassifyNRIPods(ctx context.Context, pods []sandboxpolicy.Po
 	if n == nil || poll || s.podSeq == nil {
 		return
 	}
+	// Only a pod listed with a plan is bound (true). A keep entry (Plan{},
+	// no policy) is held (false): it is still reclassified, which may raise
+	// its mark to Strict, never unmark or lower it (rev-b MEDIUM-3: during a
+	// binding error the listing's inputs can lag a new Strict policy).
 	bound := make(map[types.UID]bool, len(pods))
 	for _, p := range pods {
-		bound[p.PodUID] = true
+		bound[p.PodUID] = bound[p.PodUID] || len(p.Plan.Policies) > 0
 	}
 	n.reclassifyUnbound(ctx, bound, *s.podSeq)
 }

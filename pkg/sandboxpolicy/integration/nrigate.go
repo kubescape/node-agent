@@ -1071,6 +1071,14 @@ func (n *nriGate) reclassifyUnbound(ctx context.Context, bound map[types.UID]boo
 		if c.Class != sandboxpolicy.PodUnknown && n.backingOff(p.pod.UID, key) {
 			continue
 		}
+		// held: the refresh listed the pod as a keep entry (bound holds it,
+		// false): its mark may still be needed, so the reclassification only
+		// raises it (a Strict mark) or leaves it; it never unmarks or lowers
+		// it (rev-b MEDIUM-3; the omission allowlist, podPlansAt).
+		_, held := bound[p.pod.UID]
+		if held && (c.Class != sandboxpolicy.PodSelected || !c.Strict || len(c.Sections) == 0) {
+			continue
+		}
 		var err error
 		switch c.Class {
 		case sandboxpolicy.PodSelected:
