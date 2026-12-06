@@ -382,10 +382,13 @@ var ErrStartGateNotEnabled = errors.New("start gate: not enabled (sandboxPolicyS
 // without ServiceOptions.StartGate (sandboxPolicyStartGateEnabled unset, the
 // default) ErrStartGateNotEnabled; either changes nothing: no gate, no
 // goroutine, no socket. Otherwise it first writes the node's start gate
-// record (writeStartGateRecord; on a failure it returns errStartGateRecord
-// and enables nothing), then checks
-// that host.HostRoot/proc (a hostPath mount of the node's /proc) is a procfs
-// of node-agent's own PID namespace (HostPIDNamespace: statfs, then NSpid),
+// runs the prerequisite checks (startGatePrerequisites: the pod informers,
+// the NRI sync backend, and that host.HostRoot/proc, a hostPath mount of the
+// node's /proc, is a procfs of node-agent's own PID namespace:
+// HostPIDNamespace, statfs then NSpid), so a node whose gate can never
+// start gets no record. Then it writes the node's start gate record
+// (writeStartGateRecord; on a failure it returns errStartGateRecord and
+// enables nothing), before anything that can mark or admit. Then it
 // enables the pod gate (enableStartGate, which refuses once Start ran) and
 // creates the plugin; Start runs it after the informers synced. Call it once, before Start, from the goroutine that calls Start
 // (S3 review v3 R2).
@@ -396,24 +399,45 @@ func (s *Service) EnableNRIStartGate(ctx context.Context) error {
 	if !s.options.StartGate {
 		return ErrStartGateNotEnabled
 	}
-	// The record first: from here on a Strict mark may be pinned, and a
-	// later run (the key or the feature off) must keep the sets.
+	return s.enableRecordedNRIStartGate(ctx, linuxHandleSyscalls, filepath.Join(host.HostRoot, "proc"), filepath.Join(host.HostRoot, "var/run/nri/nri.sock"))
+}
+
+// enableRecordedNRIStartGate is EnableNRIStartGate after the build and key
+// checks: the prerequisites, then the record, then the gate.
+func (s *Service) enableRecordedNRIStartGate(ctx context.Context, sys handleSyscalls, procRoot, socket string) error {
+	if _, err := s.startGatePrerequisites(procRoot); err != nil {
+		return err
+	}
+	// From here on a Strict mark may be pinned, and a later run (the key
+	// or the feature off) must keep the sets.
 	if err := writeStartGateRecord(); err != nil {
 		return err
 	}
-	return s.enableNRIStartGate(ctx, linuxHandleSyscalls, filepath.Join(host.HostRoot, "proc"), filepath.Join(host.HostRoot, "var/run/nri/nri.sock"))
+	return s.enableNRIStartGate(ctx, sys, procRoot, socket)
 }
 
-func (s *Service) enableNRIStartGate(ctx context.Context, sys handleSyscalls, procRoot, socket string) error {
+// startGatePrerequisites are the start gate's checks that have no side
+// effect and fail the same way on every attempt: a section with the pod
+// informers, a backend with NRI sync state, and a procfs of node-agent's
+// own PID namespace at procRoot. It returns the backend's NRI sync state.
+func (s *Service) startGatePrerequisites(procRoot string) (nriSyncer, error) {
 	if s.Controller == nil || s.pods == nil || s.namespaces == nil {
-		return errors.New("start gate: needs a privilege, network or file section (the pod informers)")
+		return nil, errors.New("start gate: needs a privilege, network or file section (the pod informers)")
 	}
 	syncer, ok := s.backend.(nriSyncer)
 	if !ok {
-		return errors.New("start gate: the backend has no NRI sync state")
+		return nil, errors.New("start gate: the backend has no NRI sync state")
 	}
 	if err := HostPIDNamespace(procRoot); err != nil {
-		return fmt.Errorf("start gate: %w", err)
+		return nil, fmt.Errorf("start gate: %w", err)
+	}
+	return syncer, nil
+}
+
+func (s *Service) enableNRIStartGate(ctx context.Context, sys handleSyscalls, procRoot, socket string) error {
+	syncer, err := s.startGatePrerequisites(procRoot)
+	if err != nil {
+		return err
 	}
 	s.setCgroupWatermark(func(pid uint32) ([]byte, error) { return igbackend.ReadHostProcessCgroup(procRoot, pid) })
 	n := s.newNRIGate(syncer, procRoot)

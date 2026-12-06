@@ -1551,7 +1551,7 @@ only over-enforces; fix the policy to let them go.
   [Enabling the start gate](#enabling-the-start-gate)), and also while the
   node holds the **start gate record**: the directory
   `/sys/fs/bpf/kubescape-sandbox/start-gate-ran` on the host's bpffs.
-  node-agent writes it before it enables the gate, so it is there whenever a
+  node-agent writes it before the gate can mark anything, so it is there whenever a
   Strict pending mark may have been pinned. Like the pinned sets, it outlives
   node-agent's restarts, crashes and uninstalls, and it goes on a reboot.
   Only the authorized lift below removes it, after it verified that no
@@ -1667,14 +1667,17 @@ enables the gate once, before the sandbox service starts. If that fails (for
 example, `/host/proc` is not a procfs of node-agent's PID namespace),
 node-agent logs "enabling the sandbox start gate" at Error level and runs
 without the gate: it never registers with NRI, and the status claims no
-start-gate protection. Before anything else, node-agent writes the node's
-start gate record; if it cannot (no host bpffs, or the write fails), it does
-not enable the gate. The key, and then the record, turn on the cleanup rules of
+start-gate protection. node-agent first runs the checks that cannot pass
+later on the same node (a privilege, network or file section, and the
+`/host/proc` check above); a node that fails them gets no record. Then,
+before anything that can mark a pod, it writes the node's start gate record;
+if it cannot (no host bpffs, or the write fails), it does not enable the
+gate. The key turns on the cleanup rules of
 "Cleanup with the NRI start gate enabled" in
-[Node-agent restart](#node-agent-restart-privilege-network-and-file-sections), from the
-start, whether or not the gate then starts. Turning the key off later does
-not turn those rules off: the record keeps them until an authorized fence
-retirement lifts the sections, or the node reboots.
+[Node-agent restart](#node-agent-restart-privilege-network-and-file-sections)
+from the start, whether or not the gate then starts; the record keeps them
+on: turning the key off later does not turn them off until an authorized
+fence retirement lifts the sections, or the node reboots.
 
 **Rollout note: running Strict pods.** When the gate is enabled, its first
 NRI `Synchronize` marks the pods already running on the node that a Strict

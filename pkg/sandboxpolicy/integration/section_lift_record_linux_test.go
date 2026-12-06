@@ -173,23 +173,68 @@ func TestS9RecordUnreadableFailsClosed(t *testing.T) {
 	}
 }
 
-// EnableNRIStartGate writes the record before anything of the gate exists:
-// a write failure enables nothing; no pin root refuses too.
+// EnableNRIStartGate's sequence (enableRecordedNRIStartGate): the
+// prerequisites, then the record, then the gate. A write failure (or no pin
+// root) enables nothing; a successful enable leaves the record. procRoot
+// /proc is this process's own procfs (the wiring tests' fixture).
 func TestS9RecordWrittenBeforeTheGate(t *testing.T) {
-	s, backend := nriTestService(t)
-	s.options.StartGate = true
 	setStartGateKey(t, true)
 	file := filepath.Join(t.TempDir(), "kubescape-sandbox")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	socket := t.TempDir() + "/nri.sock"
 	for _, root := range []string{file, ""} {
+		s, backend := nriTestService(t)
 		stubGatewayPins(t, root, nil)
-		if err := s.EnableNRIStartGate(t.Context()); !errors.Is(err, errStartGateRecord) {
-			t.Fatalf("root %q: EnableNRIStartGate = %v, want errStartGateRecord", root, err)
+		if err := s.enableRecordedNRIStartGate(t.Context(), startGateSyscalls(), "/proc", socket); !errors.Is(err, errStartGateRecord) {
+			t.Fatalf("root %q: enable = %v, want errStartGateRecord", root, err)
 		}
 		if s.gate.Load() != nil || s.nriPlugin.Load() != nil || s.nriGate != nil || s.gateEnabling.Load() || s.execStart != nil || backend.gate != nil {
 			t.Fatalf("root %q: the gate was enabled without its record", root)
 		}
+	}
+	s, _ := nriTestService(t)
+	root := filepath.Join(t.TempDir(), "kubescape-sandbox")
+	stubGatewayPins(t, root, nil)
+	if err := s.enableRecordedNRIStartGate(t.Context(), startGateSyscalls(), "/proc", socket); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, startGateRecordName)); err != nil || s.nriPlugin.Load() == nil {
+		t.Fatalf("enabled: record %v, plugin %v", err, s.nriPlugin.Load())
+	}
+}
+
+// LOW-1: a node whose gate can never start (a prerequisite fails: no
+// procfs of node-agent's PID namespace, no section with the pod informers)
+// gets no record, so turning the key off later is main's again.
+func TestS9RecordNotWrittenWhenTheGateCannotStart(t *testing.T) {
+	setStartGateKey(t, true)
+	root := filepath.Join(t.TempDir(), "kubescape-sandbox")
+	stubGatewayPins(t, root, nil)
+	socket := t.TempDir() + "/nri.sock"
+	s, _ := nriTestService(t)
+	noInformers := &Service{options: ServiceOptions{StartGate: true}}
+	for name, run := range map[string]func() error{
+		"another PID namespace": func() error {
+			return s.enableRecordedNRIStartGate(t.Context(), startGateSyscalls(), t.TempDir(), socket)
+		},
+		"no section": func() error {
+			return noInformers.enableRecordedNRIStartGate(t.Context(), startGateSyscalls(), "/proc", socket)
+		},
+	} {
+		if err := run(); err == nil || errors.Is(err, errStartGateRecord) {
+			t.Fatalf("%s: enable = %v, want a prerequisite error", name, err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, startGateRecordName)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: the record was written: %v", name, err)
+		}
+	}
+	if s.gate.Load() != nil || s.nriPlugin.Load() != nil || s.gateEnabling.Load() {
+		t.Fatal("a failed prerequisite enabled something")
+	}
+	startGateConfigured.Store(false)
+	if sectionLiftGated() {
+		t.Fatal("the lift rules apply after a gate that never started, with the key off")
 	}
 }

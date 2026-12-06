@@ -58,3 +58,32 @@ func TestS5VMTestBuildRegistrationGate(t *testing.T) {
 		t.Fatalf("disconnects %v, want one per epoch %v", g.disconnects, want)
 	}
 }
+
+// TestS9ConstantFalseNeverDials (S9 review LOW-4): the kill switch. With
+// the constant false (buildable, the test hook), Buildable reports it,
+// NewPlugin returns ErrNotBuildable before it touches the gate, and Run
+// refuses without a registration check or a dial.
+func TestS9ConstantFalseNeverDials(t *testing.T) {
+	buildable = false
+	t.Cleanup(func() { buildable = startGateBuildable })
+	if Buildable() {
+		t.Fatal("Buildable ignores the constant")
+	}
+	g := &fakeGate{}
+	var dials atomic.Int32
+	p, err := NewPlugin(g, Options{SocketPath: t.TempDir() + "/nri.sock"})
+	if !errors.Is(err, ErrNotBuildable) || p != nil {
+		t.Fatalf("NewPlugin = %v, %v; want ErrNotBuildable", p, err)
+	}
+	// Even a plugin built behind NewPlugin's back never runs.
+	q := newPlugin(g, Options{dial: func(string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("no socket in a unit test")
+	}})
+	if err := q.Run(t.Context()); !errors.Is(err, ErrNotBuildable) {
+		t.Fatalf("Run = %v, want ErrNotBuildable", err)
+	}
+	if dials.Load() != 0 || len(g.calls) != 0 || len(g.disconnects) != 0 {
+		t.Fatalf("dials %d, gate calls %v, disconnects %v", dials.Load(), g.calls, g.disconnects)
+	}
+}

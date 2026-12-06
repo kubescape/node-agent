@@ -22,7 +22,11 @@ import (
 // Buildable reports whether this build may run the NRI start gate
 // (startGateBuildable). It is true in every build since S9; node-agent runs
 // the gate only when sandboxPolicyStartGateEnabled is also set.
-func Buildable() bool { return startGateBuildable }
+func Buildable() bool { return buildable }
+
+// buildable is startGateBuildable, a variable only so that a test can take
+// the constant-false branch (ErrNotBuildable); nothing else writes it.
+var buildable = startGateBuildable
 
 // buildMarker is the binary-level record of the enablement constant, for
 // the release gate (scripts/check-startgate-release.sh, S5 review v2 N3):
@@ -302,7 +306,7 @@ type Plugin struct {
 // NewPlugin returns the plugin, or ErrNotBuildable while the build constant
 // is false. It dials nothing; Run does.
 func NewPlugin(gate Gate, opts Options) (*Plugin, error) {
-	if !startGateBuildable {
+	if !buildable {
 		return nil, ErrNotBuildable
 	}
 	if gate == nil {
@@ -321,7 +325,7 @@ func newPlugin(gate Gate, opts Options) *Plugin {
 // (Gate.SetNRIDisconnected), so the backend is not synced until the next
 // connection's Synchronize completes.
 func (p *Plugin) Run(ctx context.Context) error {
-	if !startGateBuildable {
+	if !buildable {
 		return ErrNotBuildable
 	}
 	wait := time.Duration(0)
