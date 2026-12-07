@@ -115,4 +115,11 @@ type MetricsManager interface {
 	// longer exists, per section: a node-level signal (no policy status
 	// carries them).
 	SetSandboxPolicyAdoptedWithoutPolicy(section string, bindings int)
+	// SetSandboxPolicyStartGateState is 1 for the NRI start gate's current
+	// connection state (Connected, Connecting, Unavailable) and 0 for the
+	// others. Only reported while the gate is enabled.
+	SetSandboxPolicyStartGateState(state string, current bool)
+	// ReportSandboxPolicyStartGateDisconnects counts the registered NRI
+	// connections the start gate lost.
+	ReportSandboxPolicyStartGateDisconnects(delta uint64)
 }

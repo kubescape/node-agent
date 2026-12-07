@@ -541,6 +541,39 @@ func PolicyExecFrom(ctx context.Context) (hasExec, known bool) {
 	return hasExec, known
 }
 
+// PolicyGateClass is how the start gate treats the pods a policy selects
+// (gateStrict), for status writers.
+type PolicyGateClass int
+
+const (
+	// PolicyGateStrict: the policy makes the pods it selects Strict for the
+	// start gate. It is also the class of a policy the caller did not
+	// describe, and of one that failed to decode or validate (fail-closed).
+	PolicyGateStrict PolicyGateClass = iota
+	// PolicyGateAudit: an active policy that is not Strict for the gate
+	// (Audit, or enforce with http as its only section).
+	PolicyGateAudit
+	// PolicyGateOff: the policy is off; the gate holds nothing for it.
+	PolicyGateOff
+)
+
+type policyGateKey struct{}
+
+// WithPolicyGate tells a StatusWriter the start-gate class of the policy
+// whose report it writes. The controller sets it on every WriteStatus.
+func WithPolicyGate(ctx context.Context, class PolicyGateClass) context.Context {
+	return context.WithValue(ctx, policyGateKey{}, class)
+}
+
+// PolicyGateFrom returns what WithPolicyGate recorded, or PolicyGateStrict
+// when the caller did not say (fail-closed).
+func PolicyGateFrom(ctx context.Context) PolicyGateClass {
+	if class, ok := ctx.Value(policyGateKey{}).(PolicyGateClass); ok {
+		return class
+	}
+	return PolicyGateStrict
+}
+
 // PolicyRevision identifies one immutable policy applied to a decision.
 type PolicyRevision struct {
 	Policy   PolicyIdentity

@@ -84,3 +84,18 @@ func TestS5ReviewF1SynchronizeThroughNRIGate(t *testing.T) {
 		}
 	}
 }
+
+// rev-e HIGH-2 (startgate_vmtest build): EnableNRIStartGate in a build that
+// has the gate records its failure, so the gate is reported Unavailable with
+// the error instead of looking off.
+func TestS7REnableNRIStartGateRecordsFailure(t *testing.T) {
+	s := &Service{}
+	err := s.EnableNRIStartGate(t.Context())
+	if err == nil {
+		t.Fatal("enable succeeded without informers")
+	}
+	st, ok := s.startGateConn()
+	if !ok || st.State != startgate.ConnUnavailable || !strings.Contains(st.LastError, err.Error()) {
+		t.Fatalf("connection %+v ok %v", st, ok)
+	}
+}
