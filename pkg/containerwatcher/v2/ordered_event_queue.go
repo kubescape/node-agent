@@ -43,6 +43,10 @@ type OrderedEventQueue struct {
 	// droppedTotal counts every overflow drop at the moment it happens. Unlike
 	// dropped, it is never drained, so a read right after an overflow sees it.
 	droppedTotal atomic.Uint64
+	// carriedLostTotal counts the samples lost before the events handed to
+	// AddEventDirect (profile_drop, see lostSamples), at the moment the event
+	// arrives, before it can be queued, dropped or filtered.
+	carriedLostTotal atomic.Uint64
 }
 
 func NewOrderedEventQueue(collectionInterval time.Duration, maxBufferSize int) *OrderedEventQueue {
@@ -58,6 +62,12 @@ func (oeq *OrderedEventQueue) GetFullQueueAlertChannel() <-chan struct{} {
 }
 
 func (oeq *OrderedEventQueue) AddEventDirect(eventType utils.EventType, event utils.K8sEvent, containerID string, processID uint32) {
+	// Count the samples lost before this event now, not when ProcessEvent
+	// handles it: the event can wait in the queue and the worker channel
+	// first, or be dropped or filtered out on the way.
+	if event != nil && event.HasDroppedEvents() {
+		oeq.carriedLostTotal.Add(lostSamples(event))
+	}
 	oeq.mutex.Lock()
 	if len(oeq.eventQueue) >= oeq.maxBufferSize {
 		queueSize := len(oeq.eventQueue)
@@ -102,9 +112,19 @@ func (oeq *OrderedEventQueue) AddEventDirect(eventType utils.EventType, event ut
 
 // DroppedTotal returns the number of events dropped on overflow since the queue
 // was created. It is updated by AddEventDirect itself, so it does not wait for
-// DrainDropped, and DrainDropped does not reset it.
+// DrainDropped, and DrainDropped does not reset it. Each dropped event counts
+// once; the samples it reports lost before it are in CarriedLostTotal.
 func (oeq *OrderedEventQueue) DroppedTotal() uint64 {
 	return oeq.droppedTotal.Load()
+}
+
+// CarriedLostTotal returns the number of samples the events handed to
+// AddEventDirect reported lost before them (see lostSamples), since the queue
+// was created. They are counted when AddEventDirect receives the event,
+// whether the event is then queued, dropped on overflow, dropped by the
+// worker channel or filtered out by ProcessEvent.
+func (oeq *OrderedEventQueue) CarriedLostTotal() uint64 {
+	return oeq.carriedLostTotal.Load()
 }
 
 // DrainDropped appends the drops recorded since the previous call to dst[:0]

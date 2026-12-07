@@ -2,11 +2,14 @@ package containerwatcher
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
+	"github.com/kubescape/node-agent/pkg/ebpf/events"
+	"github.com/kubescape/node-agent/pkg/processtree"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -199,7 +202,9 @@ func TestEbpfEventsDroppedAsOf_AsOfIsNotAfterTheCheckedTime(t *testing.T) {
 	require.False(t, asOf.After(time.Now()))
 
 	// A ring buffer tracer registers a checker when it starts; until its
-	// first poll the checked time is zero, so nothing is complete yet.
+	// first poll the checked time is zero, so nothing is complete yet. A perf
+	// buffer tracer's checker is never set, so it holds asOf at zero the same
+	// way for as long as the process runs.
 	checker := datasource.RegisterLostDataChecker()
 	defer checker.Unregister()
 	_, asOf = cw.EbpfEventsDroppedAsOf()
@@ -224,8 +229,8 @@ func TestEbpfEventsDroppedAsOf_KernelLossThroughThePollPath(t *testing.T) {
 	require.True(t, asOfBefore.Before(lossAt) || asOfBefore.Equal(lossAt), "the loss is after asOf, so the count may not hold it yet")
 
 	// What the fork's ring buffer poller does on a poll that finds loss: it
-	// takes the time, reads and resets the lost sample map, reports the sum
-	// through ReportLostData, then sets the checked time.
+	// takes the time, reads the lost sample map, reports the increase since
+	// its previous read through ReportLostData, then sets the checked time.
 	pollAt := time.Now()
 	ds.ReportLostData(6)
 	checker.SetCheckedAt(pollAt)
@@ -233,4 +238,76 @@ func TestEbpfEventsDroppedAsOf_KernelLossThroughThePollPath(t *testing.T) {
 	n, asOf := cw.EbpfEventsDroppedAsOf()
 	require.False(t, asOf.Before(lossAt), "once polled, asOf has passed the loss")
 	require.Equal(t, base+6, n, "and the count includes it, with no ring buffer read")
+}
+
+// profile_drop samples are counted when the tracer hands the event to the
+// ordered queue, so a read while the event still waits in the queue (or the
+// worker channel) includes them.
+func TestEbpfEventsDroppedAsOf_ProfileDropCountedAtEnqueue(t *testing.T) {
+	cw, _, _ := newDropAccountingWatcher(t, 10)
+	base := droppedCount(cw)
+
+	cw.orderedEventQueue.AddEventDirect(utils.OpenEventType, &eventWithLostSamples{StructEvent: &utils.StructEvent{Timestamp: 1}, n: 7}, "c1", 1)
+	require.Equal(t, 1, cw.orderedEventQueue.Size(), "the event is still waiting in the queue")
+	require.Equal(t, base+7, droppedCount(cw), "its lost samples are already counted")
+
+	cw.orderedEventQueue.AddEventDirect(utils.OpenEventType, &eventWithDrops{StructEvent: &utils.StructEvent{Timestamp: 2}}, "c1", 1)
+	require.Equal(t, base+8, droppedCount(cw), "an event with the flag only counts one sample")
+
+	cw.orderedEventQueue.AddEventDirect(utils.OpenEventType, &utils.StructEvent{Timestamp: 3}, "c1", 1)
+	require.Equal(t, base+8, droppedCount(cw), "an event without lost samples counts nothing")
+}
+
+// A profile_drop event dropped on queue overflow counts the samples it carried
+// and itself.
+func TestEbpfEventsDroppedAsOf_ProfileDropDroppedOnOverflow(t *testing.T) {
+	cw, _, _ := newDropAccountingWatcher(t, 1)
+	base := droppedCount(cw)
+
+	cw.orderedEventQueue.AddEventDirect(utils.OpenEventType, &utils.StructEvent{Timestamp: 1}, "kept", 1)
+	cw.orderedEventQueue.AddEventDirect(utils.OpenEventType, &eventWithLostSamples{StructEvent: &utils.StructEvent{Timestamp: 2}, n: 7}, "c1", 1)
+	require.Equal(t, base+8, droppedCount(cw), "7 samples lost before the event, plus the event itself")
+
+	cw.accountQueueDrops()
+	require.Equal(t, base+8, droppedCount(cw), "draining the drop must not count it again")
+}
+
+// A profile_drop event dropped by a full worker channel counts the samples it
+// carried (at enqueue) and itself (at the drop), once each.
+func TestEbpfEventsDroppedAsOf_ProfileDropDroppedByWorkerChannel(t *testing.T) {
+	cw, spy, reader := newDropAccountingWatcher(t, 10)
+	cw.eventEnricher = NewEventEnricher(processtree.NewProcessTreeManagerMock())
+	cw.workerChan = make(chan *events.EnrichedEvent) // no reader: always full
+	cw.cfg.BlockEvents = false
+	base := droppedCount(cw)
+
+	cw.orderedEventQueue.AddEventDirect(utils.OpenEventType, &eventWithLostSamples{StructEvent: &utils.StructEvent{Timestamp: 1}, n: 7}, "c1", 1)
+	require.Equal(t, base+7, droppedCount(cw))
+
+	entry, ok := cw.orderedEventQueue.PopEvent()
+	require.True(t, ok)
+	cw.enrichAndProcess(entry)
+
+	require.Equal(t, base+8, droppedCount(cw), "7 samples lost before the event, plus the event itself")
+	require.Equal(t, []string{"c1"}, spy.dropped)
+	require.Equal(t, int64(1), droppedByReason(t, reader)[string(utils.OpenEventType)+"/worker_channel_full"])
+}
+
+// The carried-sample count is updated from the tracer callbacks of many
+// tracers at once.
+func TestOrderedEventQueue_CarriedLostTotalConcurrent(t *testing.T) {
+	q := NewOrderedEventQueue(10*time.Millisecond, 5)
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 100 {
+				q.AddEventDirect(utils.OpenEventType, &eventWithLostSamples{StructEvent: &utils.StructEvent{Timestamp: int64(w*1000 + i)}, n: 3}, "c", 1)
+			}
+		}()
+	}
+	wg.Wait()
+	require.Equal(t, uint64(8*100*3), q.CarriedLostTotal())
+	require.Equal(t, uint64(8*100-5), q.DroppedTotal())
 }

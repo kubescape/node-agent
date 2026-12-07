@@ -1,38 +1,44 @@
 # eBPF drop count
 
-`ContainerWatcher.EbpfEventsDroppedAsOf() (dropped uint64, asOf time.Time)` returns the node-wide number of eBPF events the agent lost since the process started, and the time up to which that number is complete: every loss that happened before `asOf` is in `dropped`. The unit is events (lost samples). It is a read-only getter: all containers or none, never reset, and the OTel metric `node_agent.ebpf.events_dropped.total` is unchanged.
+`ContainerWatcher.EbpfEventsDroppedAsOf() (dropped uint64, asOf time.Time)` returns the node-wide number of eBPF events the agent lost since the process started, and the time up to which that number is complete: every loss that happened before `asOf` is in `dropped`. When no moment can be claimed complete, `asOf` is the zero time (see below). The unit is events (lost samples). It is a read-only getter: all containers or none, never reset, and the OTel metric `node_agent.ebpf.events_dropped.total` is unchanged.
 
 Counted:
 
 - Kernel loss: samples the kernel ring buffer or perf buffer lost. The inspektor-gadget eBPF operator reports them with `ReportLostData`; the kubescape fork adds them to `datasource.LostDataTotal()`. These events never reach node-agent and are not in the OTel metric.
-  - Ring buffer loss is counted when the operator polls the ring buffer's lost sample map: once when the tracer starts, then about once a second. It does not wait for the next ring buffer record.
+  - Ring buffer loss is counted when the operator polls the ring buffer's lost sample map: once when the tracer starts, then about once a second, and a last time when the tracer stops. It does not wait for the next ring buffer record. The operator never resets the map; it reports the increase since its previous read, so a loss that lands during a read is counted by the next one.
   - Perf buffer loss comes with the records and is counted when the reader reaches it.
-- `ordered_queue_full`: events dropped by the ordered event queue on overflow, counted by `OrderedEventQueue.AddEventDirect` itself (`DroppedTotal`), not when the processing loop drains them (`accountQueueDrops`).
-- `worker_channel_full`: events dropped when the worker channel is full and `BlockEvents` is off.
-- `profile_drop`: lost samples carried on an event (`EventHandlerFactory.ProcessEvent`): the event's `LostSampleCount()` when it has one, else 1, since `HasDroppedEvents` only says at least one was lost.
+- `ordered_queue_full`: events dropped by the ordered event queue on overflow, one per event, counted by `OrderedEventQueue.AddEventDirect` itself (`DroppedTotal`), not when the processing loop drains them (`accountQueueDrops`).
+- `worker_channel_full`: events dropped when the worker channel is full and `BlockEvents` is off, one per event.
+- `profile_drop`: samples an event reports lost before it: the event's `LostSampleCount()` when it has one, else 1, since `HasDroppedEvents` only says at least one was lost. They are counted when the tracer hands the event to `OrderedEventQueue.AddEventDirect` (`CarriedLostTotal`), before the event waits in the queue or the worker channel. So they are counted even when the event itself is then dropped (overflow or worker channel, which add 1 for the event), or filtered out by `ProcessEvent` (attribution drops, `IgnoreContainer`). The OTel `profile_drop` metric is still recorded by `ProcessEvent`.
 
-The last three are counted when the loss happens.
+The last three are counted when the loss reaches node-agent.
 
-Not counted: the `missing_container_id` and `container_not_found` attribution drops. Those events reached user space; only their container could not be identified.
+Not counted: the `missing_container_id` and `container_not_found` attribution drops themselves. Those events reached user space; only their container could not be identified. Samples they report lost before them are counted, as above.
 
 ## asOf
 
-`asOf` is the earlier of the time taken at the start of the call and `datasource.LostDataCheckedAt()`, both read before the counters. `LostDataCheckedAt()` is the earliest last poll time over the running ring buffer tracers with a lost sample map: the zero time while one of them has not polled yet, and the current time when none is running. So `asOf` trails real time by about one poll period (1 s) for ring buffer loss. Perf buffer loss is not covered by `asOf`: it is counted when the reader reaches it.
+`asOf` is the earlier of the time taken at the start of the call and `datasource.LostDataCheckedAt()`, both read before the counters. `LostDataCheckedAt()` is the earliest last poll time over the ring buffer tracers with a lost sample map, and the current time when no tracer has registered. So `asOf` trails real time by about one poll period (1 s) for ring buffer loss.
+
+`asOf` is the zero time, which covers no moment, when:
+
+- a ring buffer tracer has started but not polled yet;
+- a perf buffer tracer is running or has run in this process. Perf buffer loss is only known when the reader reaches the record that carries it, and records left unread when a perf tracer stops are never counted, so the fork never claims a time as complete for it;
+- a ring buffer tracer stopped and its last poll failed, and it had never polled successfully. If it had, `asOf` stays at or before its last successful poll for the rest of the process.
 
 ## Using it
 
-A consumer that needs "did any drop happen after time T" reads `dropped` at T and compares it with a later read. A rise means events may have been lost anywhere on the node.
+A consumer that needs "did any drop happen after time T" reads `dropped` at T and compares it with a later read. A rise means events may have been lost anywhere on the node between the two reads.
 
-To judge a moment M (for example "no loss since M"), the later read must have `asOf` after M; a read with `asOf` before M may not include a loss that already happened. The consumer then either reads again until `asOf` passes M, within a bound it chooses, or treats the moment as uncertain:
+To judge an interval from M to an end point E (for example "no loss between the job start M and the alert E"), take the baseline at M, then wait until a read has `asOf` at or after E, and compare that read with the baseline. A read whose `asOf` is after M but before E does not show that nothing was lost before E. Losses after E stay unknown. The consumer reads again until `asOf` passes E, within a bound it chooses, or treats the interval as uncertain. A zero `asOf` never advances on its own, so the consumer can answer "uncertain" at once:
 
 ```go
 dropped, asOf := cw.EbpfEventsDroppedAsOf()
-for asOf.Before(m) && time.Now().Before(deadline) {
+for !asOf.IsZero() && asOf.Before(e) && time.Now().Before(deadline) {
 	time.Sleep(100 * time.Millisecond)
 	dropped, asOf = cw.EbpfEventsDroppedAsOf()
 }
-if asOf.Before(m) {
-	// uncertain: the count may not include a loss before m yet
+if asOf.IsZero() || asOf.Before(e) {
+	// uncertain: the count may not include a loss before e
 }
 ```
 

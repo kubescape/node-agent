@@ -57,5 +57,4 @@ func TestProcessEvent_AttributionDropMetrics(t *testing.T) {
 	}
 	require.Equal(t, map[string]int64{"missing_container_id": 1, "container_not_found": 2}, counts,
 		"live and namespace-excluded events must not count as attribution errors")
-	require.Equal(t, uint64(0), factory.EbpfEventsDropped(), "attribution drops are not lost kernel events")
 }

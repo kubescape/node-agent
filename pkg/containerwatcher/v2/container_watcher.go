@@ -656,12 +656,18 @@ func (cw *ContainerWatcher) workerPoolLoop() {
 // The number adds up: samples the kernel ring or perf buffer lost (reported by
 // inspektor-gadget through ReportLostData into datasource.LostDataTotal),
 // ordered-queue overflow, worker-channel overflow and lost samples carried on
-// events (profile_drop). The last three are counted when the loss happens.
+// events (profile_drop). The last three are counted when the loss reaches
+// node-agent: profile_drop samples when the tracer hands the event to the
+// ordered queue, before it waits there or is dropped or filtered.
+//
 // Ring buffer loss is counted when inspektor-gadget polls its lost sample map,
-// about once a second; asOf is the earlier of the time taken at the start of
+// about once a second. asOf is the earlier of the time taken at the start of
 // the call and datasource.LostDataCheckedAt(), both read before the counters,
-// so every loss before asOf is in the number. Perf buffer loss is counted when
-// its reader reaches it and is not covered by asOf.
+// so every loss before asOf is in the number. Perf buffer loss is only known
+// when its reader reaches it, so while a perf buffer tracer runs, or after one
+// ran, asOf is the zero time: no moment is covered. asOf also stays at or
+// before the last successful poll of a ring buffer tracer whose last poll
+// failed when it stopped.
 //
 // It counts every container on the node or none, is never reset, and does not
 // include events dropped only for missing container attribution. Read-only.
@@ -672,10 +678,7 @@ func (cw *ContainerWatcher) EbpfEventsDroppedAsOf() (uint64, time.Time) {
 	}
 	n := datasource.LostDataTotal() + cw.ebpfDropped.Load()
 	if cw.orderedEventQueue != nil {
-		n += cw.orderedEventQueue.DroppedTotal()
-	}
-	if cw.eventHandlerFactory != nil {
-		n += cw.eventHandlerFactory.EbpfEventsDropped()
+		n += cw.orderedEventQueue.DroppedTotal() + cw.orderedEventQueue.CarriedLostTotal()
 	}
 	return n, asOf
 }

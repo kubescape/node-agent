@@ -2,7 +2,6 @@ package containerwatcher
 
 import (
 	"context"
-	"sync/atomic"
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v2"
@@ -82,9 +81,7 @@ type EventHandlerFactory struct {
 	metrics                  metricsmanager.MetricsManager
 	dedupSkipSet             map[Manager]struct{} // Managers to skip when event is duplicate
 	ebpfDropCounter          metric.Int64Counter
-	// ebpfDropped counts the samples lost before profile_drop events (see lostSamples).
-	ebpfDropped atomic.Uint64
-	listeners   *listenerCache
+	listeners                *listenerCache
 	// removalGracePeriod overrides removedContainerGracePeriod when > 0.
 	// Settable in tests; production uses the default.
 	removalGracePeriod time.Duration
@@ -339,12 +336,6 @@ func computeEventDedupKey(enrichedEvent *events.EnrichedEvent) (key uint64, ttl 
 	return 0, 0, false
 }
 
-// EbpfEventsDropped returns the lost samples carried on profile_drop events
-// since the factory was created (see lostSamples).
-func (ehf *EventHandlerFactory) EbpfEventsDropped() uint64 {
-	return ehf.ebpfDropped.Load()
-}
-
 // lostSampleCounter is implemented by events that carry the number of samples
 // lost before them, such as utils.DatasourceEvent.
 type lostSampleCounter interface {
@@ -393,7 +384,6 @@ func (ehf *EventHandlerFactory) ProcessEvent(enrichedEvent *events.EnrichedEvent
 	// Always report dropped events regardless of dedup status or unsolicited ingress filtering
 	if enrichedEvent.Event.HasDroppedEvents() {
 		ehf.containerProfileManager.ReportDroppedEvent(enrichedEvent.Event.GetContainerID())
-		ehf.ebpfDropped.Add(lostSamples(enrichedEvent.Event))
 		ehf.ebpfDropCounter.Add(context.Background(),
 			1,
 			metric.WithAttributes(

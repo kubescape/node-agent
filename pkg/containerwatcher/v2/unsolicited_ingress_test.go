@@ -166,7 +166,6 @@ func TestProcessEvent_UnsolicitedIngressAccountsDroppedEvents(t *testing.T) {
 
 	// Dropped event was accounted for even though the event was dropped as unsolicited ingress
 	require.Equal(t, []string{"c-dropped"}, pmSpy.dropped)
-	require.Equal(t, uint64(1), factory.EbpfEventsDropped())
 }
 
 func TestContainerCallback_EvictionForgetsListeners(t *testing.T) {
