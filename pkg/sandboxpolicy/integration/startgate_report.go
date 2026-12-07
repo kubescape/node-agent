@@ -71,6 +71,9 @@ type startGateReporter struct {
 	retry time.Duration
 	// disconnects is the disconnect total already exported.
 	disconnects uint64
+	// taint removes the startup taint on the first Connected (nil: none
+	// configured). Unavailable keeps it (fail closed) and reports why.
+	taint *startupTaint
 }
 
 // tick reads the state once: it sets the state gauge, exports new
@@ -98,7 +101,13 @@ func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
 	}
 	if st.State != r.last {
 		r.last = st.State
+		if st.State == startgate.ConnUnavailable && r.taint != nil && !r.taint.done {
+			r.report(fmt.Errorf("start gate unavailable: startup taint %s:NoSchedule kept on the node until the gate connects (runtime %s, last error: %s)", r.taint.key, startGateRuntime(st, r.nodeRuntime), st.LastError))
+		}
 		logger.L().Info("sandbox start gate connection", helpers.String("state", string(st.State)), helpers.String("runtime", startGateRuntime(st, r.nodeRuntime)), helpers.String("lastError", st.LastError))
+	}
+	if st.State == startgate.ConnConnected && r.taint != nil {
+		r.taint.try(ctx, now)
 	}
 	var want string
 	switch st.State {
@@ -149,6 +158,10 @@ func (s *Service) startStartGateReporting(ctx context.Context) {
 	if s.nodeStartGateLabel != "" {
 		go s.removeStaleStartGateLabel(ctx)
 	}
+	if t := s.newStartupTaint(); t != nil {
+		logStartupTaintGateOff(t.key)
+		go s.removeStaleStartupTaint(ctx, t)
+	}
 }
 
 // removeStaleStartGateLabel removes StartGateNodeLabel with the gate off. A
@@ -172,7 +185,7 @@ func (s *Service) watchStartGate(ctx context.Context, conn func() startgate.Conn
 	if m == nil {
 		m = metricsmanager.NewMetricsNoop()
 	}
-	r := &startGateReporter{conn: conn, patch: s.patchStartGateLabel, metrics: m, report: s.report, nodeRuntime: s.nodeRuntime}
+	r := &startGateReporter{conn: conn, patch: s.patchStartGateLabel, metrics: m, report: s.report, nodeRuntime: s.nodeRuntime, taint: s.newStartupTaint()}
 	ticker := time.NewTicker(startGateWatchInterval)
 	defer ticker.Stop()
 	for {

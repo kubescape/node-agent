@@ -620,12 +620,13 @@ func main() {
 					MaxFilesPerDirectory: cfg.SandboxPolicyFileWriteActivity.MaxFilesPerDirectory,
 					MaxContainers:        cfg.SandboxPolicyFileWriteActivity.MaxContainersPerHour,
 				},
-				Sources:   sandboxintegration.NewProfileResolver(storageClient.GetStorageClient()),
-				Receivers: thirdPartyTracers.ThirdPartyEventReceivers,
-				OnError:   func(err error) { logger.L().Ctx(ctx).Error("sandbox policy service diagnostic", helpers.Error(err)) },
-				OnWarning: func(err error) { logger.L().Ctx(ctx).Warning("sandbox policy configuration", helpers.Error(err)) },
-				Metrics:   metricsProvider,
-				StartGate: cfg.SandboxPolicyStartGateEnabled,
+				Sources:      sandboxintegration.NewProfileResolver(storageClient.GetStorageClient()),
+				Receivers:    thirdPartyTracers.ThirdPartyEventReceivers,
+				OnError:      func(err error) { logger.L().Ctx(ctx).Error("sandbox policy service diagnostic", helpers.Error(err)) },
+				OnWarning:    func(err error) { logger.L().Ctx(ctx).Warning("sandbox policy configuration", helpers.Error(err)) },
+				Metrics:      metricsProvider,
+				StartGate:    cfg.SandboxPolicyStartGateEnabled,
+				StartupTaint: cfg.SandboxPolicyStartupTaint,
 			})
 			if sandboxErr != nil {
 				logger.L().Ctx(ctx).Fatal("creating sandbox policy service", helpers.Error(sandboxErr))

@@ -35,3 +35,26 @@ func TestSandboxStartGateRequiresSandboxPolicy(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, cfg.SandboxPolicyStartGateEnabled)
 }
+
+// N3 NA-1: the startup taint key is empty by default, needs the sandbox
+// policy, and must be a qualified name (a taint key).
+func TestSandboxStartGateStartupTaint(t *testing.T) {
+	base := `"kubernetesMode": true, "sandboxPolicyEnabled": true, "sandboxPolicyContainerdSocket": "/run/containerd/containerd.sock"`
+	cfg, err := loadGatewayConfig(t, `{`+base+`}`)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.SandboxPolicyStartupTaint)
+
+	cfg, err = loadGatewayConfig(t, `{`+base+`, "sandboxPolicyStartGateStartupTaint": "sandbox.kubescape.io/start-gate-not-ready"}`)
+	require.NoError(t, err)
+	assert.Equal(t, "sandbox.kubescape.io/start-gate-not-ready", cfg.SandboxPolicyStartupTaint)
+
+	_, err = loadGatewayConfig(t, `{"sandboxPolicyStartGateStartupTaint": "sandbox.kubescape.io/start-gate-not-ready"}`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "sandboxPolicyStartGateStartupTaint requires sandboxPolicyEnabled")
+
+	for _, bad := range []string{"bad key", "a/b/c", "-start"} {
+		_, err = loadGatewayConfig(t, `{`+base+`, "sandboxPolicyStartGateStartupTaint": "`+bad+`"}`)
+		require.Error(t, err, bad)
+		assert.Contains(t, err.Error(), "is not a valid taint key", bad)
+	}
+}

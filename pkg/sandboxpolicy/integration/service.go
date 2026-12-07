@@ -101,6 +101,10 @@ type ServiceOptions struct {
 	// start gate may be enabled (EnableNRIStartGate), and its lift rules
 	// apply to the sections' pinned sets (sectionLiftGated).
 	StartGate bool
+	// StartupTaint is sandboxPolicyStartGateStartupTaint: the key of the
+	// NoSchedule taint removed from this node on the gate's first
+	// Connected, or at start with the gate off ("": none).
+	StartupTaint string
 }
 
 // slotSections reports whether a section with node-wide slots is enabled.
