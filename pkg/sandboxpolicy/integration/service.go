@@ -877,31 +877,38 @@ func (s *Service) Start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	if s.cancel != nil || s.closed {
-		s.mu.Unlock()
-		return fmt.Errorf("sandbox service already started")
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
-	// The exporter outlives runCtx: verdicts reported while Close withdraws
-	// enforcement must still reach the receivers.
-	exporterCtx, stopExporter := context.WithCancel(context.WithoutCancel(ctx))
-	s.stopExporter = stopExporter
-	if s.options.Containers != nil {
-		s.options.Containers.Subscribe(s, containercollection.ContainerSelector{}, s.ContainerCallback)
-		s.subscribed = true
-	}
-	s.mu.Unlock()
-	// Close waits on s.done once s.cancel is set. If Start unwinds (a panic)
-	// before the loop that closes it is launched, close it here so Close
-	// still reports AgentStopping and withdraws instead of timing out.
-	loopStarted := false
+	// Close waits on s.done once s.cancel is set. If Start unwinds (a panic,
+	// also in Subscribe below) after setting it but before the loop that
+	// closes it is launched, close it here so Close still reports
+	// AgentStopping and withdraws instead of timing out. The lock is released
+	// by a defer for the same reason: a panic leaves s.mu free.
+	cancelSet, loopStarted := false, false
 	defer func() {
-		if !loopStarted {
+		if cancelSet && !loopStarted {
 			close(s.done)
 		}
 	}()
+	runCtx, exporterCtx, err := func() (context.Context, context.Context, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.cancel != nil || s.closed {
+			return nil, nil, fmt.Errorf("sandbox service already started")
+		}
+		runCtx, cancel := context.WithCancel(ctx)
+		s.cancel, cancelSet = cancel, true
+		// The exporter outlives runCtx: verdicts reported while Close
+		// withdraws enforcement must still reach the receivers.
+		exporterCtx, stopExporter := context.WithCancel(context.WithoutCancel(ctx))
+		s.stopExporter = stopExporter
+		if s.options.Containers != nil {
+			s.options.Containers.Subscribe(s, containercollection.ContainerSelector{}, s.ContainerCallback)
+			s.subscribed = true
+		}
+		return runCtx, exporterCtx, nil
+	}()
+	if err != nil {
+		return err
+	}
 	go func() {
 		if err := s.exporter.Run(exporterCtx); err != nil && !errors.Is(err, context.Canceled) {
 			s.report(fmt.Errorf("sandbox verdict exporter: %w", err))

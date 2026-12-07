@@ -376,6 +376,10 @@ type ConnTracker struct {
 	lost        time.Time
 	lastErr     string
 	disconnects uint64
+	// refusedEpoch is the connection on which a handler (Configure or
+	// Synchronize) last refused (0: none); that connection's close keeps
+	// the refusal as the last error (Closed).
+	refusedEpoch uint64
 }
 
 // RunStartBound is how long after the plugin's creation Run is expected to
@@ -420,6 +424,9 @@ func (c *ConnTracker) Start() {
 func (c *ConnTracker) Registered(epoch uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.refusedEpoch == epoch {
+		c.refusedEpoch = 0
+	}
 	if epoch <= c.ended {
 		return
 	}
@@ -443,14 +450,37 @@ func (c *ConnTracker) Lost(epoch uint64) {
 	}
 }
 
-// Failed records err as the last error (nil changes nothing).
-func (c *ConnTracker) Failed(err error) {
+// Refused records a handler's refusal (Configure or Synchronize) on
+// connection epoch as the last error; that connection's close (Closed)
+// then keeps it. A refusal from an epoch older than the last refused one
+// (a late handler) changes nothing: the newest refusal is kept.
+func (c *ConnTracker) Refused(epoch uint64, err error) {
 	if err == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.lastErr = err.Error()
+	if epoch < c.refusedEpoch {
+		return
+	}
+	c.lastErr, c.refusedEpoch = err.Error(), epoch
+}
+
+// Closed records the end of an attempt (err: its error) as the last error.
+// epoch is the attempt's connection (0: it made none, e.g. a refused dial
+// or registration gate). A handler's refusal on that same connection is
+// kept instead: the runtime closes the plugin after a refusal, and the
+// refusal is the reason (the D10a Synchronize error, not the ttrpc close).
+// A refusal from an earlier connection masks nothing.
+func (c *ConnTracker) Closed(epoch uint64, err error) {
+	if err == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if epoch == 0 || c.refusedEpoch != epoch {
+		c.lastErr = err.Error()
+	}
 }
 
 // Status is the state now, without the runtime (Plugin.Connection adds it).
@@ -524,11 +554,19 @@ func (p *Plugin) Run(ctx context.Context) error {
 	wait := time.Duration(0)
 	for {
 		p.registered.Store(false)
-		if err := p.connect(ctx); err != nil && ctx.Err() == nil {
-			p.conn.Failed(err)
+		// Only connect increments the epoch: unchanged, the attempt made
+		// no connection (0 for Closed).
+		before := p.epoch.Load()
+		err := p.connect(ctx)
+		epoch := p.epoch.Load()
+		if epoch == before {
+			epoch = 0
+		}
+		if err != nil && ctx.Err() == nil {
+			p.conn.Closed(epoch, err)
 			p.report(err)
 		} else if err == nil && ctx.Err() == nil {
-			p.conn.Failed(errors.New("start gate: the NRI connection closed"))
+			p.conn.Closed(epoch, errors.New("start gate: the NRI connection closed"))
 		}
 		wait = nextWait(wait, p.registered.Load())
 		select {
@@ -613,9 +651,12 @@ func reply(err error) error {
 // request timeout. It refuses (no registration) when the registration gate
 // does not hold or the timeout leaves no work budget.
 func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.EventMask, error) {
+	// The connection's epoch, read at entry (as Synchronize does), so a
+	// refusal is not stamped with a later connection's epoch.
+	epoch := p.epoch.Load()
 	if err := p.gate.Registration(); err != nil {
 		err = fmt.Errorf("start gate: not registering: %w", err)
-		p.conn.Failed(err)
+		p.conn.Refused(epoch, err)
 		return 0, reply(err)
 	}
 	// The stub's default before a connection set it.
@@ -625,7 +666,7 @@ func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.E
 	}
 	if timeout <= 2*ReturnMargin {
 		err := fmt.Errorf("start gate: runtime %s %s request timeout %v leaves no work budget (margin %v)", runtime, version, timeout, ReturnMargin)
-		p.conn.Failed(err)
+		p.conn.Refused(epoch, err)
 		return 0, reply(err)
 	}
 	p.requestTimeout.Store(int64(timeout))
@@ -1019,7 +1060,7 @@ func (p *Plugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, contai
 		p.registered.Store(true)
 		p.conn.Registered(epoch)
 	} else {
-		p.conn.Failed(err)
+		p.conn.Refused(epoch, err)
 	}
 	return nil, reply(err)
 }

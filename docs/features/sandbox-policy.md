@@ -206,7 +206,10 @@ and counts it. A refused credential preparation is the one exception user
 space sees: the kernel's `prepare_creds()` and `cred_alloc_blank()` turn the
 hook's refusal into a NULL credential, so the syscall (including a fork)
 fails with `ENOMEM`; an io_uring request under a personality still fails with
-`EPERM`.
+`EPERM`. The file section keeps the same credential record
+(`enforce_file` `ig_file_cred_prepare` and `ig_file_cred_alloc_blank`, through
+`common/creds.h`), so a Strict file binding that cannot record new
+credentials refuses them the same way, and user space sees `ENOMEM` there too.
 A new Strict binding (privilege or file section) whose container holds io_uring
 rings opened before it is refused: the policy reports `NotReady` with reason
 `IoUringHeld`, and the refresh binds it once the rings are closed (an io_uring
@@ -1966,9 +1969,10 @@ section is available again. Meanwhile, with the plugin in containerd's
 (`required plugin "10-kubescape-start-gate" not present`). This fails
 closed, and it is node-wide: one such pod stops container creation on the
 whole node. The gate goes `Connecting`, then `Unavailable`. The specific
-reason is in containerd's journal ("failed to synchronize plugin: ..."); the
-gate's `lastError` may show only the connection close that follows (for
-example "ttrpc: server closed"), a known follow-up.
+reason is in containerd's journal ("failed to synchronize plugin: ...") and
+in the gate's last error: after a refused `Configure` or `Synchronize`, the
+connection close that follows (for example "ttrpc: server closed") does not
+replace the refusal as the last error (`startgate.ConnTracker.Closed`).
 
 **Status.** The start-gate status writer adds, to every policy's node report
 that is not `Off`:
@@ -2005,11 +2009,17 @@ Node with a merge patch of that key only (never an update of the Node):
 is `Unavailable`. `Connecting` never changes it, so a node-agent restart or a
 brief disconnect inside the grace leaves the label as the previous run set it
 (owner NRI-Q2: the label means "the runtime supports the gate"). A failed patch
-is reported through `OnError`, never fatal, and retried after a minute. The
-patch needs `patch` on `nodes` in node-agent's ClusterRole: the test chart
-(`tests/chart`) has it, the kubescape-operator chart needs the separate
-kubescape/helm-charts change; without it every gate-enabled node reports a
-Forbidden error each minute and the label is not set. Strict workloads can
+is reported through `OnError`, never fatal. A changed wanted value is
+patched at once. Retrying the same value waits 1 min; for `ready` the pause
+doubles while the retries keep failing, up to 10 min, while an `unavailable`
+retry always waits 1 min (Strict placement reads the label). A successful
+patch, or a change of the wanted value, starts the pause over. At shutdown
+(the run context ended) nothing is patched or reported. The patch needs
+`patch` on `nodes` in node-agent's ClusterRole: the test chart (`tests/chart`)
+has it, the kubescape-operator chart needs the separate kubescape/helm-charts
+change; without it every gate-enabled node reports a Forbidden error at each
+retry (every 1 min for `unavailable`, backing off to 10 min for `ready`) and
+the label is not set. Strict workloads can
 require the label with a node affinity; node-agent adds no admission check.
 
 Stale label: the label is not removed when the gate stops. When the sandbox

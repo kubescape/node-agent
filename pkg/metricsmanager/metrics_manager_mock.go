@@ -160,6 +160,15 @@ func (m *MetricsMock) SetSandboxPolicyStartGateState(state string, current bool)
 	m.StartGateState[state] = current
 }
 
+// StartGateStateValue returns the last value of state, and whether one was
+// set, under the mock's lock.
+func (m *MetricsMock) StartGateStateValue(state string) (current, ok bool) {
+	m.adoptedMu.Lock()
+	defer m.adoptedMu.Unlock()
+	current, ok = m.StartGateState[state]
+	return current, ok
+}
+
 func (m *MetricsMock) ReportSandboxPolicyStartGateDisconnects(delta uint64) {
 	m.SandboxPolicyCounter.Set("start_gate_disconnects", m.SandboxPolicyCounter.Get("start_gate_disconnects")+delta)
 }

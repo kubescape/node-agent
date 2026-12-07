@@ -261,7 +261,8 @@ func TestS7RLabelTransitions(t *testing.T) {
 }
 
 // A patch RBAC denies is reported, not fatal, and retried after
-// startGateLabelRetry; a different wanted value is tried at once.
+// startGateLabelRetry (doubling for ready while it keeps failing); a
+// different wanted value is tried at once.
 func TestS7RLabelPatchDenied(t *testing.T) {
 	now := time.Unix(1000, 0)
 	h := newS7RReporter()
@@ -279,8 +280,111 @@ func TestS7RLabelPatchDenied(t *testing.T) {
 		t.Fatalf("reports %v", h.errs)
 	}
 	h.patchFn = nil
-	h.at(t, now.Add(3*startGateLabelRetry), startgate.ConnUnavailable, "ready", "ready", "unavailable", "unavailable")
+	// The failed unavailable (a new value, at startGateLabelRetry+1s) waits
+	// startGateLabelRetry, not the ready value's grown pause.
+	h.at(t, now.Add(2*startGateLabelRetry), startgate.ConnUnavailable, "ready", "ready", "unavailable")
+	h.at(t, now.Add(2*startGateLabelRetry+time.Second), startgate.ConnUnavailable, "ready", "ready", "unavailable", "unavailable")
 	h.at(t, now.Add(4*startGateLabelRetry), startgate.ConnUnavailable, "ready", "ready", "unavailable", "unavailable")
+}
+
+// F1 (rev-e): the retry pause of ready doubles from startGateLabelRetry up
+// to startGateLabelRetryMax while patches fail, the report names the pause;
+// unavailable always waits startGateLabelRetry, and a new wanted value or a
+// success starts the pause over.
+func TestS9FollowupLabelRetryBackoff(t *testing.T) {
+	now := time.Unix(1000, 0)
+	h := newS7RReporter()
+	fail := true
+	h.patchFn = func(string) error {
+		if fail {
+			return errors.New("timeout")
+		}
+		return nil
+	}
+	var pauses []time.Duration
+	for range 6 {
+		before := len(h.patches)
+		h.r.tick(t.Context(), now)
+		h.state.State = startgate.ConnConnected
+		h.r.tick(t.Context(), now)
+		if len(h.patches) != before+1 {
+			t.Fatalf("at %v: patches %v, want one more", now, h.patches)
+		}
+		pause := h.r.retryAt.Sub(now)
+		if !strings.Contains(h.errs[len(h.errs)-1].Error(), "retried in "+pause.String()) {
+			t.Fatalf("report %q does not name the pause %v", h.errs[len(h.errs)-1], pause)
+		}
+		pauses = append(pauses, pause)
+		// Not retried a second before the pause ends.
+		h.r.tick(t.Context(), now.Add(pause-time.Second))
+		if len(h.patches) != before+1 {
+			t.Fatalf("retried before the pause %v ended", pause)
+		}
+		now = now.Add(pause)
+	}
+	m := time.Minute
+	if want := []time.Duration{m, 2 * m, 4 * m, 8 * m, 10 * m, 10 * m}; !slices.Equal(pauses, want) {
+		t.Fatalf("pauses %v, want %v", pauses, want)
+	}
+	// rev-d MEDIUM-1: Unavailable after the backed-off ready failures is
+	// patched at once, and a failed unavailable patch is retried after
+	// startGateLabelRetry, every time.
+	pause := func() time.Duration { return h.r.retryAt.Sub(now) }
+	now = now.Add(time.Second)
+	n := len(h.patches)
+	h.state.State = startgate.ConnUnavailable
+	for i := range 3 {
+		h.r.tick(t.Context(), now)
+		if len(h.patches) != n+i+1 || h.patches[len(h.patches)-1] != StartGateLabelUnavailable {
+			t.Fatalf("unavailable try %d: patches %v", i, h.patches)
+		}
+		if pause() != startGateLabelRetry {
+			t.Fatalf("unavailable try %d: pause %v, want %v", i, pause(), startGateLabelRetry)
+		}
+		now = now.Add(startGateLabelRetry)
+	}
+	// Back to ready: patched at once, and the pause starts over (it does
+	// not inherit the earlier 10 min).
+	h.state.State = startgate.ConnConnected
+	h.r.tick(t.Context(), now)
+	if h.patches[len(h.patches)-1] != StartGateLabelReady || pause() != startGateLabelRetry {
+		t.Fatalf("ready after unavailable: patches %v, pause %v", h.patches, pause())
+	}
+	now = now.Add(startGateLabelRetry)
+	h.r.tick(t.Context(), now)
+	if pause() != 2*startGateLabelRetry {
+		t.Fatalf("second ready failure: pause %v, want %v", pause(), 2*startGateLabelRetry)
+	}
+	// A success resets the pause: the next ready failure waits startGateLabelRetry.
+	fail = false
+	now = now.Add(2 * startGateLabelRetry)
+	h.r.tick(t.Context(), now)
+	if h.r.labeled != StartGateLabelReady || h.r.retry != 0 {
+		t.Fatalf("after a success: labeled %q, retry %v", h.r.labeled, h.r.retry)
+	}
+	fail = true
+	h.state.State = startgate.ConnUnavailable
+	now = now.Add(time.Second)
+	h.r.tick(t.Context(), now)
+	h.state.State = startgate.ConnConnected
+	now = now.Add(time.Second)
+	h.r.tick(t.Context(), now)
+	if h.patches[len(h.patches)-1] != StartGateLabelReady || pause() != startGateLabelRetry {
+		t.Fatalf("ready after a success: patches %v, pause %v", h.patches, pause())
+	}
+}
+
+// F2 (rev-e): with ctx ended (shutdown), tick neither patches nor reports.
+func TestS9FollowupTickAfterShutdown(t *testing.T) {
+	h := newS7RReporter()
+	h.state.State = startgate.ConnUnavailable
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	h.r.tick(ctx, time.Unix(1000, 0))
+	if len(h.patches) != 0 || len(h.errs) != 0 {
+		t.Fatalf("after shutdown: patches %v, reports %v", h.patches, h.errs)
+	}
+	h.at(t, time.Unix(1000, 0), startgate.ConnUnavailable, "unavailable")
 }
 
 // The state gauge is 1 for the current state only; disconnects are
@@ -291,8 +395,8 @@ func TestS7RMetrics(t *testing.T) {
 	h.at(t, time.Unix(0, 0), startgate.ConnUnavailable, "unavailable")
 	want := map[string]bool{"Connected": false, "Connecting": false, "Unavailable": true}
 	for k, v := range want {
-		if got, ok := h.metrics.StartGateState[k]; !ok || got != v {
-			t.Fatalf("gauge %v", h.metrics.StartGateState)
+		if got, ok := h.metrics.StartGateStateValue(k); !ok || got != v {
+			t.Fatalf("gauge %s = %v (set %v), want %v", k, got, ok, v)
 		}
 	}
 	h.state.Disconnects = 3
@@ -300,8 +404,11 @@ func TestS7RMetrics(t *testing.T) {
 	if got := h.metrics.SandboxPolicyCounter.Get("start_gate_disconnects"); got != 3 {
 		t.Fatalf("disconnects %d", got)
 	}
-	if !h.metrics.StartGateState["Connected"] || h.metrics.StartGateState["Unavailable"] {
-		t.Fatalf("gauge %v", h.metrics.StartGateState)
+	if connected, _ := h.metrics.StartGateStateValue("Connected"); !connected {
+		t.Fatal("gauge Connected is not 1 after the connection")
+	}
+	if unavailable, _ := h.metrics.StartGateStateValue("Unavailable"); unavailable {
+		t.Fatal("gauge Unavailable is still 1 after the connection")
 	}
 }
 
@@ -593,5 +700,27 @@ func TestS7RLabelCommittedThenErrored(t *testing.T) {
 	h.at(t, now.Add(5*time.Second), startgate.ConnUnavailable, "ready", "unavailable", "ready", "unavailable", "ready", "unavailable")
 	if label() != StartGateLabelUnavailable {
 		t.Fatalf("label %q while Unavailable", label())
+	}
+}
+
+// CodeRabbit #1242: a patch that fails because the run ended during it
+// (shutdown) is not reported; while ctx is live a failure still is.
+func TestS9FollowupPatchFailedAtShutdownNotReported(t *testing.T) {
+	h := newS7RReporter()
+	ctx, cancel := context.WithCancel(t.Context())
+	h.patchFn = func(string) error {
+		cancel()
+		return context.Canceled
+	}
+	h.state.State = startgate.ConnUnavailable
+	h.r.tick(ctx, time.Unix(1000, 0))
+	if len(h.patches) != 1 || len(h.errs) != 0 {
+		t.Fatalf("patch failed at shutdown: patches %v, reports %v", h.patches, h.errs)
+	}
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "node-1", errors.New("cannot patch resource nodes"))
+	h.patchFn = func(string) error { return forbidden }
+	h.at(t, time.Unix(1000, 0).Add(startGateLabelRetry), startgate.ConnUnavailable, "unavailable", "unavailable")
+	if len(h.errs) != 1 || !apierrors.IsForbidden(h.errs[0]) {
+		t.Fatalf("a live failure was not reported: %v", h.errs)
 	}
 }
