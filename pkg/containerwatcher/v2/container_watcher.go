@@ -658,7 +658,13 @@ func (cw *ContainerWatcher) workerPoolLoop() {
 // ordered-queue overflow, worker-channel overflow and lost samples carried on
 // events (profile_drop). The last three are counted when the loss reaches
 // node-agent: profile_drop samples when the tracer hands the event to the
-// ordered queue, before it waits there or is dropped or filtered.
+// ordered queue, before it waits there or is dropped or filtered. asOf does not
+// cover profile_drop: an event that carries a loss from before asOf can still
+// be unread or on its way to the queue. Today no event carries one (the pinned
+// inspektor-gadget fork returns 0 from every Data.LostSampleCount, see
+// TestDatasourceEventCarriesNoLostSamples), so profile_drop is always 0; a
+// source that sets it must hold datasource.LostDataCheckedAt, as perf buffer
+// tracers do.
 //
 // Ring buffer loss is counted when inspektor-gadget polls its lost sample map,
 // about once a second. asOf is the earlier of the time taken at the start of

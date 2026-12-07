@@ -9,7 +9,7 @@ Counted:
   - Perf buffer loss comes with the records and is counted when the reader reaches it.
 - `ordered_queue_full`: events dropped by the ordered event queue on overflow, one per event, counted by `OrderedEventQueue.AddEventDirect` itself (`DroppedTotal`), not when the processing loop drains them (`accountQueueDrops`).
 - `worker_channel_full`: events dropped when the worker channel is full and `BlockEvents` is off, one per event.
-- `profile_drop`: samples an event reports lost before it: the event's `LostSampleCount()` when it has one, else 1, since `HasDroppedEvents` only says at least one was lost. They are counted when the tracer hands the event to `OrderedEventQueue.AddEventDirect` (`CarriedLostTotal`), before the event waits in the queue or the worker channel. So they are counted even when the event itself is then dropped (overflow or worker channel, which add 1 for the event), or filtered out by `ProcessEvent` (attribution drops, `IgnoreContainer`). The OTel `profile_drop` metric is still recorded by `ProcessEvent`.
+- `profile_drop`: samples an event reports lost before it: the event's `LostSampleCount()` when it has one, else 1, since `HasDroppedEvents` only says at least one was lost. They are counted when the tracer hands the event to `OrderedEventQueue.AddEventDirect` (`CarriedLostTotal`), before the event waits in the queue or the worker channel. So they are counted even when the event itself is then dropped (overflow or worker channel, which add 1 for the event), or filtered out by `ProcessEvent` (attribution drops, `IgnoreContainer`). The OTel `profile_drop` metric is still recorded by `ProcessEvent`. `asOf` does not cover this path: such a sample is counted only when its event reaches `AddEventDirect`, and nothing waits for an event still unread in the buffer or on its way there. Today no event carries a loss, so this path always adds 0: in the pinned fork every `datasource.Data` returns 0 from `LostSampleCount()` (ring buffer loss is read from the lost sample map and perf buffer loss is reported apart from the records, both through `ReportLostData`), and every other event type returns false from `HasDroppedEvents`. `TestDatasourceEventCarriesNoLostSamples` fails if the pinned fork starts setting a count; a source that does must then hold `datasource.LostDataCheckedAt()` at a time its carried losses are complete, as perf buffer tracers do, before the interval rule below can rely on it.
 
 The last three are counted when the loss reaches node-agent.
 
@@ -21,7 +21,7 @@ Not counted: the `missing_container_id` and `container_not_found` attribution dr
 
 `asOf` is the zero time, which covers no moment, when:
 
-- a ring buffer tracer has started but not polled yet;
+- a ring buffer tracer has started but not polled yet. The tracer registers its checker just before its reader starts, and the poller's first action is a poll, so this lasts only an instant; if the tracer cannot open its lost sample map, it never polls and the zero stays;
 - a perf buffer tracer is running or has run in this process. Perf buffer loss is only known when the reader reaches the record that carries it, and records left unread when a perf tracer stops are never counted, so the fork never claims a time as complete for it;
 - a ring buffer tracer stopped and its last poll (after the detach) failed, and it had never polled successfully. If it had, `asOf` stays at or before its last successful poll for the rest of the process.
 
