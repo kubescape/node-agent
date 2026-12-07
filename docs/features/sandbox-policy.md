@@ -1794,6 +1794,63 @@ verdicts are attributed through the registry, with the same identity check.
 - Only containerd with the runc v2 shim and the overlayfs snapshotter is
   supported; another runtime is refused under Strict and reported under Audit.
 
+**Exempt pods.** The gate exempts exactly the pods the runtime lets run
+without it. Set `sandboxPolicyStartGateExemptionAnnotation` to the runtime's
+NRI default validator `tolerate_missing_plugins_annotation` (containerd:
+`[plugins.'io.containerd.nri.v1.nri'.default_validator]`). The two must be
+equal: neither has a default, and the plugin cannot read the runtime's
+setting. Empty (the default): no pod is exempt. The gate refuses, and does
+not register, a value whose `<key>/pod` form is not a valid annotation key (a
+Kubernetes qualified name). The key must therefore be a DNS subdomain. The
+container form `<key>/container.<name>` can be set only for a container name
+of 53 characters or fewer, because the part after the slash (`container.` and
+the name) is capped at 63. A longer-named container can be exempted only by a
+pod form. The API server rejects its container form. With no such annotation,
+the gate, like the validator, falls through to `<key>/pod` and `<key>`. Node-agent logs the effective key at Info when
+the gate is enabled ("sandbox start gate enabled", `exemptionAnnotation`, or
+`none`). Compare it with the runtime's setting.
+
+**Do not set the key until both of these are in place:**
+
+- an admission restriction on who may set the annotation (N1 §3, bypass
+  controls), covering workload templates as well as pods;
+- a chart that renders this key and the runtime's validator setting from one
+  value.
+
+Until then, any pod that carries the annotation is exempt. A pod that a
+Strict policy selects, if it carries the annotation, starts with no pre-start
+mark. At most it is alerted (`ExemptButSelected`, see below), and its
+containers run unjudged until the post-start refresh binds the pod.
+
+The gate reads the annotation from the NRI pod payload as the validator does:
+`<key>/container.<name>`, then `<key>/pod`, then `<key>`, and the first one
+present decides.
+
+- A true value exempts the pod (the pod forms) or that container only (the
+  container form). A false value exempts nothing; the gate does not fall
+  through to a later form.
+- A value that is not a boolean is refused, as the validator refuses it.
+- An exempt pod is classified Unselected even when a policy selects it. It
+  gets no mark and no start-gate state. The gate alerts
+  `ExemptButSelected` only when a configuration snapshot is available and
+  the pod is in the informer cache with a matching UID, so a missing alert
+  does not prove that no policy selects the pod.
+- A container-form exemption in a pod that is Strict for the gate is refused:
+  the pod mark would judge that container.
+- An exempt container is still refused while the pod holds a Strict mark,
+  from this run or the previous one.
+- A pod-level decision (the sandbox, and the reclassification of a pod the
+  refresh has not bound) counts the pod as exempt only when no container form
+  overrides the pod form with anything but true. A pod with `<key>/pod: true`
+  and `<key>/container.app: false` is classified as if it carried no
+  exemption: it is marked, and its mark stays while a policy selects it. Its
+  other containers are then refused under a Strict mark, as container-form
+  exemptions are. The mark goes when no policy selects the pod.
+
+Anyone who can set the annotation also bypasses the runtime's own
+required-plugin check. Restrict it to the bootstrap inventory (node-agent,
+the CNI, kube-proxy, CoreDNS, CSI node plugins and static pods) by admission.
+
 ### Start gate connection: status, node label and metrics
 
 All of this applies only while the start gate is enabled (owner NRI-Q1): today

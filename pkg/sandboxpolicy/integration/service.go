@@ -79,6 +79,13 @@ type ServiceOptions struct {
 	// helper exemption on pod cgroup bindings (default off). See
 	// igbackend.PrivilegeBackend.SetRuntimeHelperExemption.
 	RuntimeHelperExemption bool
+	// StartGateExemptionAnnotation is the NRI start gate's exemption key
+	// (sandboxpolicy.PodSource.ExemptionKey): the runtime's NRI default
+	// validator tolerate_missing_plugins_annotation, so that the gate exempts
+	// exactly the pods the runtime lets run without the plugin. Empty: no
+	// pod is exempt. A key that is not a Kubernetes qualified name refuses
+	// the gate (EnableNRIStartGate).
+	StartGateExemptionAnnotation string
 	// OnWarning receives start-time configuration notices that change no
 	// enforcement (deprecated or ignored keys); nil drops them.
 	OnWarning func(error)

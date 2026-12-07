@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 
 	filepolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_file/policy"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -394,6 +395,12 @@ func (c *Controller) classifyPodAt(ctx context.Context, req ClassifyRequest, src
 // whether that annotation is the container form. As the NRI default
 // validator, the container form is read first, then the pod forms; a value
 // that is not a boolean is an error.
+//
+// With no container (a pod-level classification: the sandbox, a
+// reclassification), a true pod form exempts the pod only when no container
+// form overrides it with anything but true: such a container is not exempt,
+// and its pod's mark must stay (CodeRabbit #1241 PRRT_kwDOI35E5M7AfV3O). The
+// pod is then classified as any other (fail-closed).
 func exempted(annotations map[string]string, key, container string) (exempt, containerScoped bool, err error) {
 	if key == "" {
 		return false, false, nil
@@ -407,6 +414,16 @@ func exempted(annotations map[string]string, key, container string) (exempt, con
 			exempt, err := strconv.ParseBool(v)
 			if err != nil {
 				return false, false, fmt.Errorf("invalid exemption annotation %s=%q: %w", k, v, err)
+			}
+			if exempt && container == "" {
+				prefix := key + "/container."
+				for ck, cv := range annotations {
+					if strings.HasPrefix(ck, prefix) {
+						if b, err := strconv.ParseBool(cv); err != nil || !b {
+							return false, false, nil
+						}
+					}
+				}
 			}
 			return exempt, container != "" && i == 0, nil
 		}

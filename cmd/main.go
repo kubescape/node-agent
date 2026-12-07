@@ -611,7 +611,8 @@ func main() {
 				NetworkImageName:       cfg.SandboxPolicyNetworkImage,
 				FileImageName:          cfg.SandboxPolicyFileImage,
 				RuntimeHelperExemption: cfg.SandboxPolicyHelperExemption, PodName: cfg.PodName,
-				ContainerdSocket: cfg.SandboxPolicyContainerdSocket, ControlRoot: cfg.SandboxPolicyControlRoot, MaxOwners: cfg.SandboxPolicyMaxOwners,
+				StartGateExemptionAnnotation: cfg.SandboxPolicyGateExemptionKey,
+				ContainerdSocket:             cfg.SandboxPolicyContainerdSocket, ControlRoot: cfg.SandboxPolicyControlRoot, MaxOwners: cfg.SandboxPolicyMaxOwners,
 				Engine:  cfg.SandboxPolicyEngine,
 				Gateway: sandboxGatewayOptions(cfg.SandboxPolicyGateway, dnsAnswers),
 				FileWriteActivity: sandboxpolicy.FileWriteActivityLimits{
