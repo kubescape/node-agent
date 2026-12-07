@@ -23,14 +23,16 @@ type MetricsMock struct {
 	ProfileConditionalFetchResponseCounter maps.SafeMap[string, int]
 	// SandboxPolicyCounter is keyed "exporter/<result>", "kernel/<result>",
 	// "section_exporter/<result>", "section_kernel/<section>/<result>" and
-	// "decode_error".
+	// "decode_error" and "start_gate_disconnects".
 	SandboxPolicyCounter maps.SafeMap[string, uint64]
 	// SandboxPolicyKernelStatsComplete holds the last reported bool (nil
 	// before any report).
 	SandboxPolicyKernelStatsComplete atomic.Value
 	// AdoptedWithoutPolicy holds the last count per section.
 	AdoptedWithoutPolicy map[string]int
-	adoptedMu            sync.Mutex
+	// StartGateState holds the last value per start-gate state.
+	StartGateState map[string]bool
+	adoptedMu      sync.Mutex
 }
 
 func NewMetricsMock() *MetricsMock {
@@ -146,6 +148,20 @@ func (m *MetricsMock) SetSandboxPolicyAdoptedWithoutPolicy(section string, bindi
 		m.AdoptedWithoutPolicy = map[string]int{}
 	}
 	m.AdoptedWithoutPolicy[section] = bindings
+}
+
+// SetSandboxPolicyStartGateState records the last value per state.
+func (m *MetricsMock) SetSandboxPolicyStartGateState(state string, current bool) {
+	m.adoptedMu.Lock()
+	defer m.adoptedMu.Unlock()
+	if m.StartGateState == nil {
+		m.StartGateState = map[string]bool{}
+	}
+	m.StartGateState[state] = current
+}
+
+func (m *MetricsMock) ReportSandboxPolicyStartGateDisconnects(delta uint64) {
+	m.SandboxPolicyCounter.Set("start_gate_disconnects", m.SandboxPolicyCounter.Get("start_gate_disconnects")+delta)
 }
 
 func (m *MetricsMock) SetSandboxPolicyKernelStatsComplete(complete bool) {

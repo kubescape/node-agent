@@ -115,6 +115,8 @@ type fakeWriter struct {
 	reports map[string]*api.SandboxPolicyNodeStatus
 	// exec records PolicyExecFrom of each report's write ("unknown" if unset).
 	exec map[string]string
+	// gate records PolicyGateFrom of each report's write.
+	gate map[string]PolicyGateClass
 	fail bool
 }
 
@@ -131,6 +133,10 @@ func (w *fakeWriter) WriteStatus(ctx context.Context, r *api.SandboxPolicyNodeSt
 		exec = fmt.Sprint(hasExec)
 	}
 	w.exec[string(r.Spec.PolicyRef.UID)] = exec
+	if w.gate == nil {
+		w.gate = map[string]PolicyGateClass{}
+	}
+	w.gate[string(r.Spec.PolicyRef.UID)] = PolicyGateFrom(ctx)
 	return nil
 }
 func policy(name, namespace string) *api.SandboxPolicy {

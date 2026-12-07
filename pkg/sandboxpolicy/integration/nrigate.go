@@ -387,7 +387,18 @@ func (s *Service) EnableNRIStartGate(ctx context.Context) error {
 	if !startgate.Buildable() {
 		return startgate.ErrNotBuildable
 	}
-	return s.enableNRIStartGate(ctx, linuxHandleSyscalls, filepath.Join(host.HostRoot, "proc"), filepath.Join(host.HostRoot, "var/run/nri/nri.sock"))
+	return s.recordStartGateEnable(s.enableNRIStartGate(ctx, linuxHandleSyscalls, filepath.Join(host.HostRoot, "proc"), filepath.Join(host.HostRoot, "var/run/nri/nri.sock")))
+}
+
+// recordStartGateEnable keeps an enable failure: the gate was meant to be
+// on (EnableNRIStartGate was called in a build that has it), so it is
+// reported Unavailable with this error (startGateConn), never as gate off.
+func (s *Service) recordStartGateEnable(err error) error {
+	if err != nil {
+		msg := "start gate not enabled: " + err.Error()
+		s.startGateEnableErr.Store(&msg)
+	}
+	return err
 }
 
 func (s *Service) enableNRIStartGate(ctx context.Context, sys handleSyscalls, procRoot, socket string) error {
@@ -1206,6 +1217,25 @@ func (s *Service) startGateEvicted() uint64 {
 	return 0
 }
 
+// startGateConn is the gate's connection state: the plugin's, or a static
+// Unavailable carrying the enable error when EnableNRIStartGate failed (ok
+// false with the gate off: not attempted).
+func (s *Service) startGateConn() (startgate.ConnStatus, bool) {
+	if p := s.nriPlugin.Load(); p != nil {
+		return p.Connection(), true
+	}
+	if msg := s.startGateEnableErr.Load(); msg != nil {
+		return startgate.ConnStatus{State: startgate.ConnUnavailable, LastError: *msg}, true
+	}
+	return startgate.ConnStatus{}, false
+}
+
+// startGateWriter wraps inner with the start-gate status writer (the pods'
+// start-gate states and the gate's connection).
+func (s *Service) startGateWriter(inner sandboxpolicy.StatusWriter) startGateStatusWriter {
+	return startGateStatusWriter{inner: inner, states: s.startGateStatus, evicted: s.startGateEvicted, conn: s.startGateConn, nodeRuntime: s.nodeRuntime}
+}
+
 // startGateStatusLimit bounds the pods one condition lists.
 const startGateStatusLimit = 20
 
@@ -1215,18 +1245,33 @@ const startGateStatusLimit = 20
 // comes from the plugin's own decisions, never from slot counters, and it
 // claims no protection: Confirmed pods are not listed and the condition is
 // never True. With the gate off (no states) the report passes unchanged.
+//
+// It also reports the gate's connection (design §12.2, applyStartGateConn):
+// StartGateUnavailable, and Strict policies Degraded, while the gate is not
+// connected. With the gate off (conn reports no plugin) nothing changes.
 type startGateStatusWriter struct {
 	inner  sandboxpolicy.StatusWriter
 	states func() []startgate.PodStatus
 	// evicted counts the entries the plugin evicted when its status was
 	// full (nil: none).
 	evicted func() uint64
+	// conn is the gate's connection state (nil, or ok false: gate off).
+	conn func() (startgate.ConnStatus, bool)
+	// nodeRuntime is the Node's status.nodeInfo.containerRuntimeVersion
+	// (the runtime named while the gate is not connected).
+	nodeRuntime string
 }
 
 func (w startGateStatusWriter) WriteStatus(ctx context.Context, report *sandboxapi.SandboxPolicyNodeStatus) error {
 	var states []startgate.PodStatus
 	var evicted uint64
+	var conn startgate.ConnStatus
+	gated := false
 	if report != nil && report.Status != nil {
+		if w.conn != nil {
+			conn, gated = w.conn()
+			gated = gated && conn.State != startgate.ConnConnected
+		}
 		if w.states != nil {
 			for _, st := range w.states() {
 				if slices.Contains(st.Policies, report.Spec.PolicyRef.UID) {
@@ -1240,10 +1285,16 @@ func (w startGateStatusWriter) WriteStatus(ctx context.Context, report *sandboxa
 	}
 	// The overflow notice goes on every policy's report, even one whose
 	// entries were all evicted (S5 review v2 N5).
-	if len(states) == 0 && evicted == 0 {
+	if len(states) == 0 && evicted == 0 && !gated {
 		return w.inner.WriteStatus(ctx, report)
 	}
 	out := report.DeepCopy()
+	if gated {
+		applyStartGateConn(out.Status, conn, w.nodeRuntime, sandboxpolicy.PolicyGateFrom(ctx))
+	}
+	if len(states) == 0 && evicted == 0 {
+		return w.inner.WriteStatus(ctx, out)
+	}
 	// The status keeps the first api.MaxStatusDiagnosticLength runes of a
 	// message: the head and the overflow notice are reserved first, and a
 	// pod entry is added only while the "and N more" after it still fits
@@ -1283,4 +1334,81 @@ func (w startGateStatusWriter) WriteStatus(ctx context.Context, report *sandboxa
 		LastTransitionTime: out.Status.LastReported,
 	})
 	return w.inner.WriteStatus(ctx, out)
+}
+
+// StartGateUnavailableReason is the condition type, and the Ready and
+// Degraded reason of a Strict policy, while the start gate is not
+// connected (design §12.2). StartGateConnectingReason is the condition's
+// reason (Unknown) inside the grace.
+const (
+	StartGateUnavailableReason = "StartGateUnavailable"
+	StartGateConnectingReason  = "StartGateConnecting"
+)
+
+// startGateErrorLimit bounds the last error in the condition message, so
+// the gaps after it survive the status bound.
+const startGateErrorLimit = 120
+
+// startGateGaps are the gaps of a node without the gate (design §12.4).
+// Slot loss on a refused adoption (IG #44) is not named: the pinned IG
+// carries its fix (kubescape/inspektor-gadget#49).
+const startGateGaps = "not covered: early fork or in-place restart (adoption refused: Strict denies the container's execs, Audit misses them); " +
+	"pods created while node-agent is down (unenforced until bound); required_plugins cannot require the gate"
+
+// startGateStrictMessage is the Ready and Degraded message of a Strict
+// policy while the gate is unavailable.
+const startGateStrictMessage = "the NRI start gate is unavailable, so Strict pods created on this node are not held before they start (see StartGateUnavailable)"
+
+// startGateRuntime names the runtime: its name and version from NRI
+// Configure while connected, otherwise the Node's containerRuntimeVersion.
+func startGateRuntime(conn startgate.ConnStatus, nodeRuntime string) string {
+	if conn.State == startgate.ConnConnected && conn.Runtime != "" {
+		return strings.TrimSpace(conn.Runtime + " " + conn.Version)
+	}
+	if nodeRuntime != "" {
+		return nodeRuntime
+	}
+	return "unknown runtime"
+}
+
+// applyStartGateConn adds the gate's connection state to a report (design
+// §12.2): Connecting adds StartGateUnavailable Unknown; Unavailable adds it
+// True with the runtime, the last error and the gaps, and makes a Strict
+// policy Degraded and never Ready (a stop report keeps its Ready). An Off
+// policy gets nothing: the gate holds nothing for it.
+func applyStartGateConn(status *sandboxapi.NodeStatus, conn startgate.ConnStatus, nodeRuntime string, class sandboxpolicy.PolicyGateClass) {
+	if class == sandboxpolicy.PolicyGateOff {
+		return
+	}
+	lastErr := ""
+	if conn.LastError != "" {
+		e := conn.LastError
+		if utf8.RuneCountInString(e) > startGateErrorLimit {
+			e = string([]rune(e)[:startGateErrorLimit]) + "..."
+		}
+		lastErr = "; last error: " + e
+	}
+	runtime := startGateRuntime(conn, nodeRuntime)
+	condition := metav1.Condition{Type: StartGateUnavailableReason, ObservedGeneration: status.ObservedGeneration, LastTransitionTime: status.LastReported}
+	switch conn.State {
+	case startgate.ConnConnecting:
+		condition.Status, condition.Reason = metav1.ConditionUnknown, StartGateConnectingReason
+		condition.Message = fmt.Sprintf("the NRI start gate is connecting to the container runtime (%s)%s", runtime, lastErr)
+	default:
+		condition.Status, condition.Reason = metav1.ConditionTrue, StartGateUnavailableReason
+		condition.Message = fmt.Sprintf("the NRI start gate has not been connected to the container runtime (%s) for %v%s; %s", runtime, startgate.ConnectGrace, lastErr, startGateGaps)
+	}
+	status.Truncated = sandboxpolicy.BoundCondition(&condition) || status.Truncated
+	status.Conditions = append(status.Conditions, condition)
+	if condition.Status != metav1.ConditionTrue || class != sandboxpolicy.PolicyGateStrict {
+		return
+	}
+	for i, c := range status.Conditions {
+		if c.Type != "Ready" || c.Status == metav1.ConditionFalse || c.Reason == sandboxpolicy.AgentStoppingReason || c.Reason == sandboxpolicy.AgentStoppingUnconfirmedReason {
+			continue
+		}
+		c.Status, c.Reason, c.Message = metav1.ConditionFalse, StartGateUnavailableReason, startGateStrictMessage
+		status.Conditions[i] = c
+	}
+	setExecFenceDegraded(status, StartGateUnavailableReason, startGateStrictMessage)
 }

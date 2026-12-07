@@ -1,0 +1,179 @@
+// Copyright 2026 The Kubescape authors
+// SPDX-License-Identifier: Apache-2.0
+
+package integration
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/node-agent/pkg/metricsmanager"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+)
+
+// StartGateNodeLabel is the label node-agent sets on its own Node while the
+// start gate is enabled (design §12.3): StartGateLabelReady after the gate
+// connected in this agent run, StartGateLabelUnavailable once it has been
+// unconnected past startgate.ConnectGrace. It tracks whether the runtime
+// supports the gate (owner NRI-Q2): Connecting (a restart, a brief
+// disconnect) never changes it.
+const (
+	StartGateNodeLabel        = "sandbox.kubescape.io/start-gate"
+	StartGateLabelReady       = "ready"
+	StartGateLabelUnavailable = "unavailable"
+)
+
+const (
+	// startGateWatchInterval is how often the connection state is read for
+	// the metrics and the label.
+	startGateWatchInterval = time.Second
+	// startGateLabelRetry is the pause after a failed label patch (an RBAC
+	// denial repeats until the chart grants nodes patch).
+	startGateLabelRetry = time.Minute
+	// startGateLabelTimeout bounds one label patch.
+	startGateLabelTimeout = 10 * time.Second
+)
+
+// startGateReporter turns the gate's connection state into the state
+// metrics and the node label. Reporting only: enforcement never reads it.
+// Used by its watch goroutine only.
+type startGateReporter struct {
+	conn    func() startgate.ConnStatus
+	patch   func(ctx context.Context, value string) error
+	metrics metricsmanager.MetricsManager
+	report  func(error)
+	// nodeRuntime names the runtime while not connected (logs).
+	nodeRuntime string
+	// last is the last state seen ("" before the first tick).
+	last startgate.ConnState
+	// labeled is the value this run set ("" until a patch succeeded).
+	labeled string
+	// failed is the value whose patch failed last, retried at retryAt. It
+	// stays pending until a patch succeeds or another wanted value replaces
+	// it; Connecting (which wants no change) keeps retrying it.
+	failed  string
+	retryAt time.Time
+	// disconnects is the disconnect total already exported.
+	disconnects uint64
+}
+
+// tick reads the state once: it sets the state gauge, exports new
+// disconnects, logs a transition, and patches the label when the wanted
+// value (Connected: ready; Unavailable: unavailable; Connecting: the pending
+// failed value, if any) differs from the one this run set. A failed patch is
+// reported, not fatal, and retried after startGateLabelRetry; it leaves the
+// label's value unknown (the write may have committed before the error), so
+// any later wanted value is patched again.
+func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
+	st := r.conn()
+	for _, state := range startgate.ConnStates {
+		r.metrics.SetSandboxPolicyStartGateState(string(state), state == st.State)
+	}
+	if st.Disconnects > r.disconnects {
+		r.metrics.ReportSandboxPolicyStartGateDisconnects(st.Disconnects - r.disconnects)
+		r.disconnects = st.Disconnects
+	}
+	if st.State != r.last {
+		r.last = st.State
+		logger.L().Info("sandbox start gate connection", helpers.String("state", string(st.State)), helpers.String("runtime", startGateRuntime(st, r.nodeRuntime)), helpers.String("lastError", st.LastError))
+	}
+	var want string
+	switch st.State {
+	case startgate.ConnConnected:
+		want = StartGateLabelReady
+	case startgate.ConnUnavailable:
+		want = StartGateLabelUnavailable
+	default:
+		// Connecting changes nothing, but a failed patch stays pending
+		// (CodeRabbit #1240 4819299171).
+		want = r.failed
+	}
+	if want == "" || want == r.labeled || (want == r.failed && now.Before(r.retryAt)) {
+		return
+	}
+	if err := r.patch(ctx, want); err != nil {
+		// The write may have committed despite the error: the label's value
+		// is unknown (CodeRabbit #1240 4819299177).
+		r.labeled, r.failed, r.retryAt = "", want, now.Add(startGateLabelRetry)
+		r.report(fmt.Errorf("start gate: node label %s=%s not set (retried in %v; Strict placement by this label sees its previous value): %w", StartGateNodeLabel, want, startGateLabelRetry, err))
+		return
+	}
+	r.labeled, r.failed = want, ""
+}
+
+// startStartGateReporting starts the gate's reporter (metrics, label) when
+// the gate is on or meant to be (startGateConn), and otherwise removes a
+// stale StartGateNodeLabel an earlier run left, best effort.
+func (s *Service) startStartGateReporting(ctx context.Context) {
+	if _, ok := s.startGateConn(); ok {
+		go s.watchStartGate(ctx, func() startgate.ConnStatus {
+			st, _ := s.startGateConn()
+			return st
+		})
+		return
+	}
+	if s.nodeStartGateLabel != "" {
+		go s.removeStaleStartGateLabel(ctx)
+	}
+}
+
+// removeStaleStartGateLabel removes StartGateNodeLabel with the gate off. A
+// denied patch is logged at debug level only: a gate-off install may lack
+// the nodes patch rule.
+func (s *Service) removeStaleStartGateLabel(ctx context.Context) {
+	err := patchNodeLabel(ctx, s.options.Kubernetes, s.options.NodeName, StartGateNodeLabel, nil)
+	switch {
+	case err == nil:
+		logger.L().Info("sandbox start gate off: removed the stale node label", helpers.String("label", StartGateNodeLabel), helpers.String("value", s.nodeStartGateLabel))
+	case apierrors.IsForbidden(err):
+		logger.L().Debug("sandbox start gate off: stale node label not removed (no nodes patch permission)", helpers.String("label", StartGateNodeLabel), helpers.Error(err))
+	default:
+		logger.L().Warning("sandbox start gate off: stale node label not removed", helpers.String("label", StartGateNodeLabel), helpers.Error(err))
+	}
+}
+
+// watchStartGate runs the start gate's reporter until ctx ends.
+func (s *Service) watchStartGate(ctx context.Context, conn func() startgate.ConnStatus) {
+	m := s.options.Metrics
+	if m == nil {
+		m = metricsmanager.NewMetricsNoop()
+	}
+	r := &startGateReporter{conn: conn, patch: s.patchStartGateLabel, metrics: m, report: s.report, nodeRuntime: s.nodeRuntime}
+	ticker := time.NewTicker(startGateWatchInterval)
+	defer ticker.Stop()
+	for {
+		r.tick(ctx, time.Now())
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// patchStartGateLabel sets StartGateNodeLabel on this node with a merge
+// patch of that key only (never an update of the Node).
+func (s *Service) patchStartGateLabel(ctx context.Context, value string) error {
+	return patchNodeLabel(ctx, s.options.Kubernetes, s.options.NodeName, StartGateNodeLabel, &value)
+}
+
+// patchNodeLabel merge-patches one label of node (nil value: removes it),
+// bounded by startGateLabelTimeout.
+func patchNodeLabel(ctx context.Context, client kubernetes.Interface, node, key string, value *string) error {
+	body, err := json.Marshal(map[string]any{"metadata": map[string]any{"labels": map[string]*string{key: value}}})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, startGateLabelTimeout)
+	defer cancel()
+	_, err = client.CoreV1().Nodes().Patch(ctx, node, types.MergePatchType, body, metav1.PatchOptions{})
+	return err
+}
