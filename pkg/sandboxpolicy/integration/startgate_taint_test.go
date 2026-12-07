@@ -5,6 +5,8 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -235,5 +237,99 @@ func TestN3ServiceGateOffRemovesStaleTaint(t *testing.T) {
 			t.Fatalf("taints %v, want %v", nodeTaints(t, client), keptTaints)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// rev-d MEDIUM-1: with the gate on, failed (enable error: Unavailable) or
+// not connected yet (a plugin, Connecting), the reporter keeps the taint:
+// the gate-off removal never runs. The failed gate reports the kept taint.
+func TestN3GateOnOrFailedKeepsTaint(t *testing.T) {
+	for _, name := range []string{"enable failed", "plugin connecting"} {
+		t.Run(name, func(t *testing.T) {
+			var s *Service
+			if name == "enable failed" {
+				s, _ = s7rService(t, "")
+				_ = s.recordStartGateEnable(errors.New("host /proc is not node-agent's PID namespace"))
+			} else {
+				requireStartGateBuildable(t)
+				var inner *nriTestBackend
+				s, inner = nriTestService(t)
+				p, err := startgate.NewPlugin(readyNRIGate(t, s, inner), startgate.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.nriPlugin.Store(p)
+			}
+			client := fake.NewClientset(taintNode())
+			var mu sync.Mutex
+			var reports []string
+			s.options.Kubernetes, s.options.NodeName, s.options.StartupTaint = client, "node", testStartupTaint
+			s.options.OnError = func(err error) {
+				mu.Lock()
+				defer mu.Unlock()
+				reports = append(reports, err.Error())
+			}
+			gateOff := false
+			saved := logStartupTaintGateOff
+			logStartupTaintGateOff = func(string) { gateOff = true }
+			t.Cleanup(func() { logStartupTaintGateOff = saved })
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s.startStartGateReporting(ctx)
+			time.Sleep(2500 * time.Millisecond) // three reporter ticks
+			want := append([]string{testStartupTaint + ":NoSchedule"}, keptTaints...)
+			slices.Sort(want)
+			got := nodeTaints(t, client)
+			slices.Sort(got)
+			if !slices.Equal(got, want) || gateOff {
+				t.Fatalf("taints %v (want %v), gate-off path %v", got, want, gateOff)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			kept := slices.ContainsFunc(reports, func(r string) bool { return strings.Contains(r, "startup taint "+testStartupTaint+":NoSchedule kept") })
+			if name == "enable failed" && !kept {
+				t.Fatalf("the Unavailable reason was not reported: %q", reports)
+			}
+			if name == "plugin connecting" && kept {
+				t.Fatalf("Connecting reported a kept taint: %q", reports)
+			}
+		})
+	}
+}
+
+// rev-d LOW-1: the gate-off loop keeps trying after a failure until the
+// taint is removed; LOW-3: it warns that the taint is configured with the
+// gate off.
+func TestN3GateOffRetriesUntilRemoved(t *testing.T) {
+	s, _ := s7rService(t, "")
+	client := fake.NewClientset(taintNode())
+	var failures atomic.Int32
+	client.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if failures.Load() < 2 {
+			failures.Add(1)
+			return true, nil, errors.New("connection refused")
+		}
+		return false, nil, nil
+	})
+	s.options.Kubernetes, s.options.StartupTaint = client, testStartupTaint
+	var warned []string
+	saved := logStartupTaintGateOff
+	logStartupTaintGateOff = func(key string) { warned = append(warned, key) }
+	t.Cleanup(func() { logStartupTaintGateOff = saved })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.startStartGateReporting(ctx)
+	if !slices.Equal(warned, []string{testStartupTaint}) {
+		t.Fatalf("gate-off warnings %v", warned)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for !slices.Equal(nodeTaints(t, client), keptTaints) {
+		if time.Now().After(deadline) {
+			t.Fatalf("after %d failures: taints %v", failures.Load(), nodeTaints(t, client))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if failures.Load() != 2 {
+		t.Fatalf("%d failed patches, want 2 before the removal", failures.Load())
 	}
 }

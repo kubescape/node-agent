@@ -2033,7 +2033,8 @@ without this code runs; remove it by hand with
 
 **Startup taint** (opt-in, `sandboxPolicyStartGateStartupTaint`, empty by
 default; it needs `sandboxPolicyEnabled`, and the value must be a valid taint
-key). Provisioning puts a `NoSchedule` taint with that key on a new node, so
+key; the recommended key is `sandbox.kubescape.io/start-gate-not-ready`,
+with effect `NoSchedule`). Provisioning puts a `NoSchedule` taint with that key on a new node, so
 no pod without a toleration is scheduled there before the gate is ready.
 node-agent (which must tolerate the taint) removes it from its own Node:
 
@@ -2043,7 +2044,9 @@ node-agent (which must tolerate the taint) removes it from its own Node:
   with the taint key, the runtime and the last error. Once removed, the taint
   is not put back by this process (no re-taint, also not on a reboot);
 - with the gate off (or a build without it) and the key set: at the sandbox
-  policy service's start, so a disabled gate never strands a node.
+  policy service's start, so a disabled gate never strands a node. node-agent
+  logs a warning ("startup taint configured with the start gate off:
+  removing it") and retries until the taint is removed or it stops.
 
 The removal reads the Node and sends a JSON patch that `test`s the taints it
 read and replaces them without the taints of that key with effect

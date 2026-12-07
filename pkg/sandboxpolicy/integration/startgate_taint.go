@@ -72,6 +72,12 @@ func (s *Service) newStartupTaint() *startupTaint {
 	}
 }
 
+// logStartupTaintGateOff warns, once per start, that a startup taint is
+// configured with the start gate off (replaced in tests).
+var logStartupTaintGateOff = func(key string) {
+	logger.L().Warning("startup taint configured with the start gate off: removing it", helpers.String("taint", key))
+}
+
 // removeStaleStartupTaint removes the startup taint with the gate off, so
 // a disabled gate never strands a node. It retries until it succeeds or ctx
 // ends.

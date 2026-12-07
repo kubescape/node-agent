@@ -159,6 +159,7 @@ func (s *Service) startStartGateReporting(ctx context.Context) {
 		go s.removeStaleStartGateLabel(ctx)
 	}
 	if t := s.newStartupTaint(); t != nil {
+		logStartupTaintGateOff(t.key)
 		go s.removeStaleStartupTaint(ctx, t)
 	}
 }
