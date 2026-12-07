@@ -532,6 +532,7 @@ The NRI start gate binds a Selected pod's exec section before its containers sta
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `sandboxPolicyStartGateEnabled` | bool | `false` | Run the NRI start gate. When it is enabled, running Strict pods without exact bindings go from unjudged to `EPERM`, and only an authorized fence retirement removes the sections' pinned sets. Once the gate ran, a node record keeps that cleanup rule after the key or the feature is turned off, until that retirement or a reboot |
+| `sandboxPolicyStartGateStartupTaint` | string | `""` | Key of a `NoSchedule` startup taint that provisioning puts on new nodes. node-agent removes it from its own Node on the start gate's first `Connected` (kept while the gate is `Unavailable`), or at start with the gate off. Needs `sandboxPolicyEnabled`; must be a valid taint key |
 
 See [features/sandbox-policy.md](features/sandbox-policy.md#enabling-the-start-gate) for the rollout notes.
 

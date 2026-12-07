@@ -25,6 +25,7 @@ import (
 	"github.com/spf13/viper"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // Valid values for SeccompProfileBackend configuration
@@ -136,6 +137,7 @@ type Config struct {
 	SandboxPolicyFileImage         string                               `mapstructure:"sandboxPolicyFileImage"`
 	SandboxPolicyHelperExemption   bool                                 `mapstructure:"sandboxPolicyRuntimeHelperExemption"`
 	SandboxPolicyGateExemptionKey  string                               `mapstructure:"sandboxPolicyStartGateExemptionAnnotation"`
+	SandboxPolicyStartupTaint      string                               `mapstructure:"sandboxPolicyStartGateStartupTaint"`
 	SandboxPolicyContainerdSocket  string                               `mapstructure:"sandboxPolicyContainerdSocket"`
 	SandboxPolicyControlRoot       string                               `mapstructure:"sandboxPolicyControlRoot"`
 	SandboxPolicyMaxOwners         uint64                               `mapstructure:"sandboxPolicyMaxOwners"`
@@ -430,6 +432,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	// The NRI start gate's exemption key: the runtime's NRI default validator
 	// tolerate_missing_plugins_annotation. Empty: no pod is exempt.
 	viper.SetDefault("sandboxPolicyStartGateExemptionAnnotation", "")
+	viper.SetDefault("sandboxPolicyStartGateStartupTaint", "")
 	viper.SetDefault("sandboxPolicyContainerdSocket", "")
 	viper.SetDefault("sandboxPolicyEngine", "")
 	viper.SetDefault("sandboxPolicySharedProfileFile", "")
@@ -564,6 +567,14 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	}
 	if config.SandboxPolicyStartGateEnabled && !config.EnableSandboxPolicy {
 		return Config{}, fmt.Errorf("sandboxPolicyStartGateEnabled requires sandboxPolicyEnabled")
+	}
+	if key := config.SandboxPolicyStartupTaint; key != "" {
+		if !config.EnableSandboxPolicy {
+			return Config{}, fmt.Errorf("sandboxPolicyStartGateStartupTaint requires sandboxPolicyEnabled")
+		}
+		if errs := validation.IsQualifiedName(key); len(errs) != 0 {
+			return Config{}, fmt.Errorf("sandboxPolicyStartGateStartupTaint %q is not a valid taint key: %s", key, strings.Join(errs, "; "))
+		}
 	}
 	// The deprecated deny key is resolved first, so a list that is ignored is not validated.
 	deniedSet := viper.InConfig("sandboxPolicyGatewayProxyDeniedCIDRs")

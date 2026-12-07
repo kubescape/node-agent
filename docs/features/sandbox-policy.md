@@ -2031,6 +2031,56 @@ sandbox policy feature is off, after an uninstall, and while a node-agent
 without this code runs; remove it by hand with
 `kubectl label node <node> sandbox.kubescape.io/start-gate-`.
 
+**Startup taint** (opt-in, `sandboxPolicyStartGateStartupTaint`, empty by
+default; it needs `sandboxPolicyEnabled`, and the value must be a valid taint
+key). Provisioning puts a `NoSchedule` taint with that key on a new node, so
+no pod without a toleration is scheduled there before the gate is ready.
+node-agent (which must tolerate the taint) removes it from its own Node:
+
+- with the gate on: on the gate's first `Connected` in this process, never
+  on `Connecting`. While the gate is `Unavailable` the taint stays (fail
+  closed), and each entry into `Unavailable` is reported through `OnError`
+  with the taint key, the runtime and the last error. Once removed, the taint
+  is not put back by this process (no re-taint, also not on a reboot);
+- with the gate off (or a build without it) and the key set: at the sandbox
+  policy service's start, so a disabled gate never strands a node.
+
+The removal reads the Node and sends a JSON patch that `test`s the taints it
+read and replaces them without the taints of that key with effect
+`NoSchedule` (`removeNodeTaint`); every other taint, also one with the same
+key and another effect, is kept, and a concurrent change of the taints fails
+the patch instead of being overwritten. It needs `get` and `patch` on
+`nodes`, as the start gate label does (no `update`). A failure (a conflict, Forbidden,
+the network) is reported, never fatal, and retried after 1 s, doubling up to
+1 min; nothing is retried or reported after shutdown. A taint already absent
+counts as removed.
+
+The taint covers new scheduling only. A rebooted node keeps its bound pods,
+and the kubelet may restart them before node-agent runs; only the runtime's
+`required_plugins` (containerd 2.2 or later, naming the gate) refuses those
+creates until the gate registers. The taint is not re-added on reboot.
+
+Provisioning options (check your provider's and autoscaler's documentation
+for your version):
+
+- kubelet: `--register-with-taints=<key>=:NoSchedule`;
+- EKS managed node groups: a node group taint with effect `NO_SCHEDULE`;
+- Karpenter: list the taint under the NodePool's `startupTaints`, so
+  Karpenter expects it to go away and does not provision more nodes for pods
+  that do not tolerate it;
+- cluster-autoscaler: use a key with the prefix
+  `startup-taint.cluster-autoscaler.kubernetes.io/`, which it treats as a
+  startup taint when it simulates scheduling.
+
+If the agent never connects, the taint stays and the node takes no new
+workloads that do not tolerate it. **Uninstall order:** first stop
+provisioning from adding the taint (node templates, node groups, NodePools),
+then remove it from the existing nodes (with the gate off and the key still
+set, node-agent removes it at start; or by hand with
+`kubectl taint node <node> <key>:NoSchedule-`), and only then uninstall
+node-agent. Uninstalled first, the node templates keep tainting new nodes
+that nothing untaints.
+
 **Metrics** (read every second):
 
 | Metric | Labels | Meaning |
