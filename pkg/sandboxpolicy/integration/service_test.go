@@ -753,3 +753,27 @@ func TestServiceWatchRetriesFailedRefresh(t *testing.T) {
 		})
 	}
 }
+
+// Start releases s.mu with a defer: a panic in Subscribe (here an
+// uninitialized container collection) leaves the lock free and s.done
+// closed, so Close returns instead of deadlocking (s9-harness follow-up).
+func TestServiceStartPanicLeavesCloseWorking(t *testing.T) {
+	s, _ := testService(t)
+	s.options.Containers = &containercollection.ContainerCollection{}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("setup: Subscribe on an uninitialized collection did not panic")
+			}
+		}()
+		_ = s.Start(t.Context())
+	}()
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close(context.Background()) }()
+	select {
+	case err := <-closed:
+		t.Logf("Close after a panicked Start: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close deadlocked after a panic in Start")
+	}
+}

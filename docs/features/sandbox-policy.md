@@ -1966,9 +1966,10 @@ section is available again. Meanwhile, with the plugin in containerd's
 (`required plugin "10-kubescape-start-gate" not present`). This fails
 closed, and it is node-wide: one such pod stops container creation on the
 whole node. The gate goes `Connecting`, then `Unavailable`. The specific
-reason is in containerd's journal ("failed to synchronize plugin: ..."); the
-gate's `lastError` may show only the connection close that follows (for
-example "ttrpc: server closed"), a known follow-up.
+reason is in containerd's journal ("failed to synchronize plugin: ...") and
+in the gate's last error: after a refused `Configure` or `Synchronize`, the
+connection close that follows (for example "ttrpc: server closed") does not
+replace the refusal as the last error (`startgate.ConnTracker.Closed`).
 
 **Status.** The start-gate status writer adds, to every policy's node report
 that is not `Off`:
@@ -2005,11 +2006,15 @@ Node with a merge patch of that key only (never an update of the Node):
 is `Unavailable`. `Connecting` never changes it, so a node-agent restart or a
 brief disconnect inside the grace leaves the label as the previous run set it
 (owner NRI-Q2: the label means "the runtime supports the gate"). A failed patch
-is reported through `OnError`, never fatal, and retried after a minute. The
+is reported through `OnError`, never fatal, and retried after 1 min; while
+patches keep failing the pause doubles up to 10 min, and a successful patch
+starts it over. At shutdown (the run context ended) nothing is patched or
+reported. The
 patch needs `patch` on `nodes` in node-agent's ClusterRole: the test chart
 (`tests/chart`) has it, the kubescape-operator chart needs the separate
 kubescape/helm-charts change; without it every gate-enabled node reports a
-Forbidden error each minute and the label is not set. Strict workloads can
+Forbidden error at each retry (at most every 10 min once backed off) and the
+label is not set. Strict workloads can
 require the label with a node affinity; node-agent adds no admission check.
 
 Stale label: the label is not removed when the gate stops. When the sandbox

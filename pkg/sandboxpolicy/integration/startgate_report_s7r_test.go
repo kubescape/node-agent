@@ -261,7 +261,8 @@ func TestS7RLabelTransitions(t *testing.T) {
 }
 
 // A patch RBAC denies is reported, not fatal, and retried after
-// startGateLabelRetry; a different wanted value is tried at once.
+// startGateLabelRetry, doubling while it keeps failing; a different wanted
+// value is tried at once.
 func TestS7RLabelPatchDenied(t *testing.T) {
 	now := time.Unix(1000, 0)
 	h := newS7RReporter()
@@ -279,8 +280,74 @@ func TestS7RLabelPatchDenied(t *testing.T) {
 		t.Fatalf("reports %v", h.errs)
 	}
 	h.patchFn = nil
-	h.at(t, now.Add(3*startGateLabelRetry), startgate.ConnUnavailable, "ready", "ready", "unavailable", "unavailable")
-	h.at(t, now.Add(4*startGateLabelRetry), startgate.ConnUnavailable, "ready", "ready", "unavailable", "unavailable")
+	// The third failure (at startGateLabelRetry+1s) waits 4*startGateLabelRetry.
+	h.at(t, now.Add(5*startGateLabelRetry), startgate.ConnUnavailable, "ready", "ready", "unavailable")
+	h.at(t, now.Add(5*startGateLabelRetry+time.Second), startgate.ConnUnavailable, "ready", "ready", "unavailable", "unavailable")
+	h.at(t, now.Add(6*startGateLabelRetry), startgate.ConnUnavailable, "ready", "ready", "unavailable", "unavailable")
+}
+
+// F1 (rev-e): the retry pause doubles from startGateLabelRetry up to
+// startGateLabelRetryMax while patches fail, the report names the pause,
+// and a success starts it over.
+func TestS9FollowupLabelRetryBackoff(t *testing.T) {
+	now := time.Unix(1000, 0)
+	h := newS7RReporter()
+	fail := true
+	h.patchFn = func(string) error {
+		if fail {
+			return errors.New("timeout")
+		}
+		return nil
+	}
+	var pauses []time.Duration
+	for range 6 {
+		before := len(h.patches)
+		h.r.tick(t.Context(), now)
+		h.state.State = startgate.ConnConnected
+		h.r.tick(t.Context(), now)
+		if len(h.patches) != before+1 {
+			t.Fatalf("at %v: patches %v, want one more", now, h.patches)
+		}
+		pause := h.r.retryAt.Sub(now)
+		if !strings.Contains(h.errs[len(h.errs)-1].Error(), "retried in "+pause.String()) {
+			t.Fatalf("report %q does not name the pause %v", h.errs[len(h.errs)-1], pause)
+		}
+		pauses = append(pauses, pause)
+		// Not retried a second before the pause ends.
+		h.r.tick(t.Context(), now.Add(pause-time.Second))
+		if len(h.patches) != before+1 {
+			t.Fatalf("retried before the pause %v ended", pause)
+		}
+		now = now.Add(pause)
+	}
+	m := time.Minute
+	if want := []time.Duration{m, 2 * m, 4 * m, 8 * m, 10 * m, 10 * m}; !slices.Equal(pauses, want) {
+		t.Fatalf("pauses %v, want %v", pauses, want)
+	}
+	// A success resets the pause: the next failure waits startGateLabelRetry.
+	fail = false
+	h.r.tick(t.Context(), now)
+	if h.r.labeled != StartGateLabelReady || h.r.retry != 0 {
+		t.Fatalf("after a success: labeled %q, retry %v", h.r.labeled, h.r.retry)
+	}
+	fail = true
+	h.at(t, now.Add(time.Second), startgate.ConnUnavailable, append(slices.Clone(h.patches), "unavailable")...)
+	if got := h.r.retryAt.Sub(now.Add(time.Second)); got != startGateLabelRetry {
+		t.Fatalf("pause after a success then a failure: %v, want %v", got, startGateLabelRetry)
+	}
+}
+
+// F2 (rev-e): with ctx ended (shutdown), tick neither patches nor reports.
+func TestS9FollowupTickAfterShutdown(t *testing.T) {
+	h := newS7RReporter()
+	h.state.State = startgate.ConnUnavailable
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	h.r.tick(ctx, time.Unix(1000, 0))
+	if len(h.patches) != 0 || len(h.errs) != 0 {
+		t.Fatalf("after shutdown: patches %v, reports %v", h.patches, h.errs)
+	}
+	h.at(t, time.Unix(1000, 0), startgate.ConnUnavailable, "unavailable")
 }
 
 // The state gauge is 1 for the current state only; disconnects are
@@ -291,8 +358,8 @@ func TestS7RMetrics(t *testing.T) {
 	h.at(t, time.Unix(0, 0), startgate.ConnUnavailable, "unavailable")
 	want := map[string]bool{"Connected": false, "Connecting": false, "Unavailable": true}
 	for k, v := range want {
-		if got, ok := h.metrics.StartGateState[k]; !ok || got != v {
-			t.Fatalf("gauge %v", h.metrics.StartGateState)
+		if got, ok := h.metrics.StartGateStateValue(k); !ok || got != v {
+			t.Fatalf("gauge %s = %v (set %v), want %v", k, got, ok, v)
 		}
 	}
 	h.state.Disconnects = 3
@@ -300,8 +367,11 @@ func TestS7RMetrics(t *testing.T) {
 	if got := h.metrics.SandboxPolicyCounter.Get("start_gate_disconnects"); got != 3 {
 		t.Fatalf("disconnects %d", got)
 	}
-	if !h.metrics.StartGateState["Connected"] || h.metrics.StartGateState["Unavailable"] {
-		t.Fatalf("gauge %v", h.metrics.StartGateState)
+	if connected, _ := h.metrics.StartGateStateValue("Connected"); !connected {
+		t.Fatal("gauge Connected is not 1 after the connection")
+	}
+	if unavailable, _ := h.metrics.StartGateStateValue("Unavailable"); unavailable {
+		t.Fatal("gauge Unavailable is still 1 after the connection")
 	}
 }
 

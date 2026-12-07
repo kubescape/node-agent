@@ -66,7 +66,8 @@ var errStartGateRecord = errors.New("start gate: cannot write the node's start g
 // read fault other than "does not exist" counts as held (fail closed: the
 // lift rules apply). With no host bpffs (no pin root) nothing can be pinned
 // or removed, so there is no record to see: false, as on a node that never
-// ran the gate.
+// ran the gate. The read fault is logged as a warning once per process,
+// then at debug level (it is checked several times per start).
 func startGateRecorded() bool {
 	root := sectionLiftRoot()
 	if root == "" {
@@ -74,9 +75,23 @@ func startGateRecorded() bool {
 	}
 	_, err := os.Lstat(filepath.Join(root, startGateRecordName))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		logger.L().Warning("sandbox start gate record unreadable: the lift rules apply", helpers.Error(err))
+		logStartGateRecordFault(startGateRecordWarned.CompareAndSwap(false, true), err)
 	}
 	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// startGateRecordWarned: startGateRecorded logged its read-fault warning.
+var startGateRecordWarned atomic.Bool
+
+// logStartGateRecordFault logs a start gate record read fault, as a warning
+// or at debug level (replaced in tests).
+var logStartGateRecordFault = func(warning bool, err error) {
+	const msg = "sandbox start gate record unreadable: the lift rules apply"
+	if warning {
+		logger.L().Warning(msg, helpers.Error(err))
+		return
+	}
+	logger.L().Debug(msg, helpers.Error(err))
 }
 
 // writeStartGateRecord writes the start gate record (EnableNRIStartGate,

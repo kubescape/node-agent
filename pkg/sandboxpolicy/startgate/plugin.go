@@ -376,6 +376,9 @@ type ConnTracker struct {
 	lost        time.Time
 	lastErr     string
 	disconnects uint64
+	// refused: a handler (Configure or Synchronize) refused on the current
+	// attempt; the close that follows keeps its reason (Closed).
+	refused bool
 }
 
 // RunStartBound is how long after the plugin's creation Run is expected to
@@ -416,10 +419,19 @@ func (c *ConnTracker) Start() {
 	c.started = c.now()
 }
 
+// Attempt records the start of a connection attempt: no handler has
+// refused on it yet.
+func (c *ConnTracker) Attempt() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.refused = false
+}
+
 // Registered records a completed Synchronize on epoch.
 func (c *ConnTracker) Registered(epoch uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.refused = false
 	if epoch <= c.ended {
 		return
 	}
@@ -443,14 +455,30 @@ func (c *ConnTracker) Lost(epoch uint64) {
 	}
 }
 
-// Failed records err as the last error (nil changes nothing).
-func (c *ConnTracker) Failed(err error) {
+// Refused records a handler's refusal (Configure or Synchronize) as the
+// last error; the attempt's close (Closed) then keeps it.
+func (c *ConnTracker) Refused(err error) {
 	if err == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.lastErr = err.Error()
+	c.lastErr, c.refused = err.Error(), true
+}
+
+// Closed records the end of the attempt's connection (err: its error) as
+// the last error, unless a handler refused on this attempt: the runtime
+// closes the plugin after a refusal, and the refusal is the reason (the
+// D10a Synchronize error, not the ttrpc close).
+func (c *ConnTracker) Closed(err error) {
+	if err == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.refused {
+		c.lastErr = err.Error()
+	}
 }
 
 // Status is the state now, without the runtime (Plugin.Connection adds it).
@@ -524,11 +552,12 @@ func (p *Plugin) Run(ctx context.Context) error {
 	wait := time.Duration(0)
 	for {
 		p.registered.Store(false)
+		p.conn.Attempt()
 		if err := p.connect(ctx); err != nil && ctx.Err() == nil {
-			p.conn.Failed(err)
+			p.conn.Closed(err)
 			p.report(err)
 		} else if err == nil && ctx.Err() == nil {
-			p.conn.Failed(errors.New("start gate: the NRI connection closed"))
+			p.conn.Closed(errors.New("start gate: the NRI connection closed"))
 		}
 		wait = nextWait(wait, p.registered.Load())
 		select {
@@ -615,7 +644,7 @@ func reply(err error) error {
 func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.EventMask, error) {
 	if err := p.gate.Registration(); err != nil {
 		err = fmt.Errorf("start gate: not registering: %w", err)
-		p.conn.Failed(err)
+		p.conn.Refused(err)
 		return 0, reply(err)
 	}
 	// The stub's default before a connection set it.
@@ -625,7 +654,7 @@ func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.E
 	}
 	if timeout <= 2*ReturnMargin {
 		err := fmt.Errorf("start gate: runtime %s %s request timeout %v leaves no work budget (margin %v)", runtime, version, timeout, ReturnMargin)
-		p.conn.Failed(err)
+		p.conn.Refused(err)
 		return 0, reply(err)
 	}
 	p.requestTimeout.Store(int64(timeout))
@@ -1019,7 +1048,7 @@ func (p *Plugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, contai
 		p.registered.Store(true)
 		p.conn.Registered(epoch)
 	} else {
-		p.conn.Failed(err)
+		p.conn.Refused(err)
 	}
 	return nil, reply(err)
 }

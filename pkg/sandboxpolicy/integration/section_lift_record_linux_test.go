@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -266,5 +267,38 @@ func TestS9BadExemptionKeyNoRecordReportedUnavailable(t *testing.T) {
 	}
 	if s.gate.Load() != nil || s.nriPlugin.Load() != nil || s.gateEnabling.Load() {
 		t.Fatal("a bad exemption key enabled something")
+	}
+}
+
+// LOW-2 (s9 review): an unreadable record is logged as a warning once per
+// process, then at debug level; every check still fails closed.
+func TestS9RecordUnreadableWarnsOnce(t *testing.T) {
+	newRecordRig(t, false)
+	file := filepath.Join(t.TempDir(), "kubescape-sandbox")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stubGatewayPins(t, file, nil)
+	warned := startGateRecordWarned.Load()
+	startGateRecordWarned.Store(false)
+	var levels []bool
+	previous := logStartGateRecordFault
+	logStartGateRecordFault = func(warning bool, err error) {
+		if err == nil {
+			t.Error("a fault logged without its error")
+		}
+		levels = append(levels, warning)
+	}
+	t.Cleanup(func() {
+		logStartGateRecordFault = previous
+		startGateRecordWarned.Store(warned)
+	})
+	for range 3 {
+		if !startGateRecorded() {
+			t.Fatal("an unreadable record reads as absent")
+		}
+	}
+	if want := []bool{true, false, false}; !slices.Equal(levels, want) {
+		t.Fatalf("log levels (warning?) %v, want %v", levels, want)
 	}
 }

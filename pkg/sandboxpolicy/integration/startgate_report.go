@@ -35,9 +35,12 @@ const (
 	// startGateWatchInterval is how often the connection state is read for
 	// the metrics and the label.
 	startGateWatchInterval = time.Second
-	// startGateLabelRetry is the pause after a failed label patch (an RBAC
-	// denial repeats until the chart grants nodes patch).
-	startGateLabelRetry = time.Minute
+	// startGateLabelRetry is the pause after a failed label patch; it
+	// doubles after each further failure up to startGateLabelRetryMax and
+	// starts over after a success (an RBAC denial repeats until the chart
+	// grants nodes patch).
+	startGateLabelRetry    = time.Minute
+	startGateLabelRetryMax = 10 * time.Minute
 	// startGateLabelTimeout bounds one label patch.
 	startGateLabelTimeout = 10 * time.Second
 )
@@ -61,6 +64,9 @@ type startGateReporter struct {
 	// it; Connecting (which wants no change) keeps retrying it.
 	failed  string
 	retryAt time.Time
+	// retry is the pause after the last failed patch (0: none failed since
+	// the last success).
+	retry time.Duration
 	// disconnects is the disconnect total already exported.
 	disconnects uint64
 }
@@ -69,10 +75,15 @@ type startGateReporter struct {
 // disconnects, logs a transition, and patches the label when the wanted
 // value (Connected: ready; Unavailable: unavailable; Connecting: the pending
 // failed value, if any) differs from the one this run set. A failed patch is
-// reported, not fatal, and retried after startGateLabelRetry; it leaves the
-// label's value unknown (the write may have committed before the error), so
-// any later wanted value is patched again.
+// reported, not fatal, and retried after startGateLabelRetry, doubling up to
+// startGateLabelRetryMax while patches keep failing; it leaves the label's
+// value unknown (the write may have committed before the error), so any
+// later wanted value is patched again. With ctx ended (shutdown) it reports
+// nothing.
 func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
+	if ctx.Err() != nil {
+		return
+	}
 	st := r.conn()
 	for _, state := range startgate.ConnStates {
 		r.metrics.SetSandboxPolicyStartGateState(string(state), state == st.State)
@@ -102,11 +113,12 @@ func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
 	if err := r.patch(ctx, want); err != nil {
 		// The write may have committed despite the error: the label's value
 		// is unknown (CodeRabbit #1240 4819299177).
-		r.labeled, r.failed, r.retryAt = "", want, now.Add(startGateLabelRetry)
-		r.report(fmt.Errorf("start gate: node label %s=%s not set (retried in %v; Strict placement by this label sees its previous value): %w", StartGateNodeLabel, want, startGateLabelRetry, err))
+		r.retry = min(max(2*r.retry, startGateLabelRetry), startGateLabelRetryMax)
+		r.labeled, r.failed, r.retryAt = "", want, now.Add(r.retry)
+		r.report(fmt.Errorf("start gate: node label %s=%s not set (retried in %v; Strict placement by this label sees its previous value): %w", StartGateNodeLabel, want, r.retry, err))
 		return
 	}
-	r.labeled, r.failed = want, ""
+	r.labeled, r.failed, r.retry = want, "", 0
 }
 
 // startStartGateReporting starts the gate's reporter (metrics, label) when
