@@ -5,7 +5,7 @@
 Counted:
 
 - Kernel loss: samples the kernel ring buffer or perf buffer lost. The inspektor-gadget eBPF operator reports them with `ReportLostData`; the kubescape fork adds them to `datasource.LostDataTotal()`. These events never reach node-agent and are not in the OTel metric.
-  - Ring buffer loss is counted when the operator polls the ring buffer's lost sample map: once when the tracer starts, then about once a second, and a last time when the tracer stops. It does not wait for the next ring buffer record. The operator never resets the map; it reports the increase since its previous read, so a loss that lands during a read is counted by the next one.
+  - Ring buffer loss is counted when the operator polls the ring buffer's lost sample map: once when the tracer starts, then about once a second, once more when the tracer stops, and a last time when its gadget instance is closed, after all its programs are detached. Between the stop and that last poll, `asOf` stays at or before the stop, since a producer that is still attached can still lose samples. It does not wait for the next ring buffer record. The operator never resets the map; it reports the increase since its previous read, so a loss that lands during a read is counted by the next one.
   - Perf buffer loss comes with the records and is counted when the reader reaches it.
 - `ordered_queue_full`: events dropped by the ordered event queue on overflow, one per event, counted by `OrderedEventQueue.AddEventDirect` itself (`DroppedTotal`), not when the processing loop drains them (`accountQueueDrops`).
 - `worker_channel_full`: events dropped when the worker channel is full and `BlockEvents` is off, one per event.
@@ -23,7 +23,7 @@ Not counted: the `missing_container_id` and `container_not_found` attribution dr
 
 - a ring buffer tracer has started but not polled yet;
 - a perf buffer tracer is running or has run in this process. Perf buffer loss is only known when the reader reaches the record that carries it, and records left unread when a perf tracer stops are never counted, so the fork never claims a time as complete for it;
-- a ring buffer tracer stopped and its last poll failed, and it had never polled successfully. If it had, `asOf` stays at or before its last successful poll for the rest of the process.
+- a ring buffer tracer stopped and its last poll (after the detach) failed, and it had never polled successfully. If it had, `asOf` stays at or before its last successful poll for the rest of the process.
 
 ## Using it
 

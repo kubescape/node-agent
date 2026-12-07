@@ -665,9 +665,10 @@ func (cw *ContainerWatcher) workerPoolLoop() {
 // the call and datasource.LostDataCheckedAt(), both read before the counters,
 // so every loss before asOf is in the number. Perf buffer loss is only known
 // when its reader reaches it, so while a perf buffer tracer runs, or after one
-// ran, asOf is the zero time: no moment is covered. asOf also stays at or
-// before the last successful poll of a ring buffer tracer whose last poll
-// failed when it stopped.
+// ran, asOf is the zero time: no moment is covered. A stopped ring buffer
+// tracer holds asOf at or before its last poll until its gadget instance is
+// closed and a last poll after the detach of its programs succeeds; if that
+// poll fails, for the rest of the process.
 //
 // It counts every container on the node or none, is never reset, and does not
 // include events dropped only for missing container attribution. Read-only.

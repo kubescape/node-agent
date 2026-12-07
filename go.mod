@@ -514,8 +514,8 @@ require (
 	zombiezen.com/go/sqlite v1.4.0 // indirect
 )
 
-// Pinned to the merge commit of kubescape/inspektor-gadget#67 (fd0ea890, squash of a1aa2d08: ring buffer loss counted when polled without resetting the map, final poll on stop, perf tracers hold datasource.LostDataCheckedAt at zero), on top of the merge commit of #66 (839e0e0c: ReportLostData counts lost samples); main there includes #65 and #41 (the fanotify gatekeeper and containerhook.Health).
-replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261207104909-fd0ea890c934
+// Pinned to the head of kubescape/inspektor-gadget#68 (5af43ca1: ring buffer loss coverage ends only after the programs are detached; re-pin to its merge commit when it merges), on top of the merge commit of #67 (fd0ea890: ring buffer loss counted when polled without resetting the map, perf tracers hold datasource.LostDataCheckedAt at zero), on top of the merge commit of #66 (839e0e0c: ReportLostData counts lost samples); main there includes #65 and #41 (the fanotify gatekeeper and containerhook.Health).
+replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261207111146-5af43ca1d743
 
 // Carried over from the inspektor-gadget fork go.mod; keep in sync with it.
 replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3
