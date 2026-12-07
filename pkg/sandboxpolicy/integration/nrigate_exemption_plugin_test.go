@@ -1,5 +1,3 @@
-//go:build startgate_vmtest
-
 package integration
 
 import (
@@ -20,6 +18,7 @@ import (
 //   - a container-form exemption under the Strict pod's mark is refused
 //     (the pod mark would judge that container).
 func TestNRIGateExemptionThroughPlugin(t *testing.T) {
+	requireStartGateBuildable(t)
 	ctr := &nriapi.Container{Id: "c-app", Name: "app", PodSandboxId: "sb1", Linux: &nriapi.LinuxContainer{CgroupsPath: "kubepods-besteffort-podpod_uid.slice:cri-containerd:c-app"}}
 	pod := func(annotations map[string]string) *nriapi.PodSandbox {
 		p := nriTestPod("sb1", 42)

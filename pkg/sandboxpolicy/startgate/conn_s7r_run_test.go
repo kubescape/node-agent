@@ -1,5 +1,3 @@
-//go:build startgate_vmtest
-
 package startgate
 
 import (
@@ -14,6 +12,7 @@ import (
 // connection the gate is Unavailable past the grace. The grace runs from
 // Run's start: a Run that starts late is Connecting at first (rev-e MEDIUM).
 func TestS7RConnRunNoSocket(t *testing.T) {
+	requireBuildable(t)
 	now := time.Unix(1000, 0)
 	p := newPlugin(&fakeGate{classes: []sandboxpolicy.PodClassification{{}}}, Options{SocketPath: "/nonexistent/nri.sock"})
 	p.conn.init(func() time.Time { return now })
