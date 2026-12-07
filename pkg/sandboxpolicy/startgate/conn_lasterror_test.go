@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,4 +111,54 @@ func TestS9FollowupWireD10aLastError(t *testing.T) {
 		t.Fatalf("last error %q, want the D10a Synchronize reason (reports: %q)", st.LastError, reports)
 	}
 	t.Logf("last error: %s; reports: %q", st.LastError, reports)
+}
+
+// CodeRabbit #1242: a late refusal from an older epoch does not replace a
+// newer epoch's refusal.
+func TestS9FollowupOlderRefusalKeepsNewest(t *testing.T) {
+	c := NewConnTracker(nil)
+	c.Refused(3, errors.New("refused on 3"))
+	c.Refused(2, errors.New("late refusal on 2"))
+	c.Closed(3, errors.New("closed 3"))
+	if got := c.Status().LastError; got != "refused on 3" {
+		t.Fatalf("last error %q, want the newest refusal", got)
+	}
+}
+
+// scriptedRegGate answers Registration from script in order (the last
+// answer repeats).
+type scriptedRegGate struct {
+	fakeGate
+	calls  atomic.Int32
+	script []error
+}
+
+func (g *scriptedRegGate) Registration() error {
+	i := int(g.calls.Add(1)) - 1
+	return g.script[min(i, len(g.script)-1)]
+}
+
+// rev-d LOW-B over the wire: a Configure refusal on connection 1, then a
+// registration gate refusal in connect on the next attempt (no connection,
+// no new epoch): the gate refusal is the last error, not masked by
+// connection 1's kept refusal.
+func TestS9FollowupGateRefusalAfterConfigureRefusal(t *testing.T) {
+	requireBuildable(t)
+	_, sock := wireRuntime(t, false)
+	g := &scriptedRegGate{script: []error{nil, errors.New("configure-time refusal"), errors.New("connect-time refusal")}}
+	p, err := NewPlugin(g, Options{SocketPath: sock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = p.Run(ctx) }()
+	waitFor(t, "the gate refusal as the last error", 10*time.Second, func() bool {
+		return strings.Contains(p.Connection().LastError, "connect-time refusal")
+	})
+	cancel()
+	<-done
+	if p.epoch.Load() != 1 {
+		t.Fatalf("epoch %d: the gate refusal must make no connection", p.epoch.Load())
+	}
 }

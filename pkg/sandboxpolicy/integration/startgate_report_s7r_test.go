@@ -702,3 +702,25 @@ func TestS7RLabelCommittedThenErrored(t *testing.T) {
 		t.Fatalf("label %q while Unavailable", label())
 	}
 }
+
+// CodeRabbit #1242: a patch that fails because the run ended during it
+// (shutdown) is not reported; while ctx is live a failure still is.
+func TestS9FollowupPatchFailedAtShutdownNotReported(t *testing.T) {
+	h := newS7RReporter()
+	ctx, cancel := context.WithCancel(t.Context())
+	h.patchFn = func(string) error {
+		cancel()
+		return context.Canceled
+	}
+	h.state.State = startgate.ConnUnavailable
+	h.r.tick(ctx, time.Unix(1000, 0))
+	if len(h.patches) != 1 || len(h.errs) != 0 {
+		t.Fatalf("patch failed at shutdown: patches %v, reports %v", h.patches, h.errs)
+	}
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "node-1", errors.New("cannot patch resource nodes"))
+	h.patchFn = func(string) error { return forbidden }
+	h.at(t, time.Unix(1000, 0).Add(startGateLabelRetry), startgate.ConnUnavailable, "unavailable", "unavailable")
+	if len(h.errs) != 1 || !apierrors.IsForbidden(h.errs[0]) {
+		t.Fatalf("a live failure was not reported: %v", h.errs)
+	}
+}

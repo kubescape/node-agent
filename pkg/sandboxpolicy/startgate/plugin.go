@@ -452,13 +452,17 @@ func (c *ConnTracker) Lost(epoch uint64) {
 
 // Refused records a handler's refusal (Configure or Synchronize) on
 // connection epoch as the last error; that connection's close (Closed)
-// then keeps it.
+// then keeps it. A refusal from an epoch older than the last refused one
+// (a late handler) changes nothing: the newest refusal is kept.
 func (c *ConnTracker) Refused(epoch uint64, err error) {
 	if err == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if epoch < c.refusedEpoch {
+		return
+	}
 	c.lastErr, c.refusedEpoch = err.Error(), epoch
 }
 
@@ -647,9 +651,12 @@ func reply(err error) error {
 // request timeout. It refuses (no registration) when the registration gate
 // does not hold or the timeout leaves no work budget.
 func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.EventMask, error) {
+	// The connection's epoch, read at entry (as Synchronize does), so a
+	// refusal is not stamped with a later connection's epoch.
+	epoch := p.epoch.Load()
 	if err := p.gate.Registration(); err != nil {
 		err = fmt.Errorf("start gate: not registering: %w", err)
-		p.conn.Refused(p.epoch.Load(), err)
+		p.conn.Refused(epoch, err)
 		return 0, reply(err)
 	}
 	// The stub's default before a connection set it.
@@ -659,7 +666,7 @@ func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.E
 	}
 	if timeout <= 2*ReturnMargin {
 		err := fmt.Errorf("start gate: runtime %s %s request timeout %v leaves no work budget (margin %v)", runtime, version, timeout, ReturnMargin)
-		p.conn.Refused(p.epoch.Load(), err)
+		p.conn.Refused(epoch, err)
 		return 0, reply(err)
 	}
 	p.requestTimeout.Store(int64(timeout))

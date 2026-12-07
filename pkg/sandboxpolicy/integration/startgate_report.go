@@ -82,8 +82,8 @@ type startGateReporter struct {
 // failing, unavailable stays at startGateLabelRetry, and a new wanted value
 // is patched at once with the pause started over. A failure leaves the label's
 // value unknown (the write may have committed before the error), so any
-// later wanted value is patched again. With ctx ended (shutdown) it reports
-// nothing.
+// later wanted value is patched again. With ctx ended (shutdown), before
+// or during the patch, it reports nothing.
 func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
 	if ctx.Err() != nil {
 		return
@@ -125,6 +125,10 @@ func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
 			r.retry = startGateLabelRetry
 		}
 		r.labeled, r.failed, r.retryAt = "", want, now.Add(r.retry)
+		if ctx.Err() != nil {
+			// The run ended during the patch (shutdown): not reported.
+			return
+		}
 		r.report(fmt.Errorf("start gate: node label %s=%s not set (retried in %v; Strict placement by this label sees its previous value): %w", StartGateNodeLabel, want, r.retry, err))
 		return
 	}
