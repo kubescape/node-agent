@@ -672,6 +672,17 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   `ExecBindingCapacityExhausted` (the safe direction). Coverage returns when
   the container restarts (a new cgroup binds afresh); the binding is removed
   when the container ends.
+- **Strict containers that ran before node-agent stopped.** Once node-agent
+  has stopped (killed, or its DaemonSet deleted without an authorized fence
+  retirement), the next node-agent run does not rebind a Strict container
+  that was already running: a running container with children cannot be
+  adopted (a refused root-task adoption, above). The exec restart fence's
+  Strict fallback then refuses every exec in it with `EPERM`, allowed paths
+  included; recreating the pod ends this. Its policy reports
+  `ProtectionUnconfirmed`. Pods created after the restart are enforced per
+  policy. This fails closed: nothing in such a container runs unjudged. An
+  authorized fence retirement (an uninstall) is different: it lifts the
+  fence, and the container's execs then run without exec enforcement.
 - Node Ready (`NodeEnforcer.Ready`) fails on startup or attach receipts, the
   reaper, the witnesses (credit at exit, exec capsule, birth park, facts), a
   fail-closed NotReady or Unknown window, a refused Strict namespace, and
@@ -1857,8 +1868,9 @@ setting. Empty (the default): no pod is exempt. It is read only with
 `sandboxPolicyStartGateEnabled` set. The gate refuses, and does not register,
 a value whose `<key>/pod` form is not a valid annotation key (a Kubernetes
 qualified name): that check comes before the start gate record is written, so
-a bad key leaves no record, and the gate is reported `Unavailable` with the
-error. The key must therefore be a DNS subdomain. The
+a bad key writes no record (a record from an earlier run stays, and the lift
+rules stay gated), and the gate is reported `Unavailable` with the error. The
+key must therefore be a DNS subdomain. The
 container form `<key>/container.<name>` can be set only for a container name
 of 53 characters or fewer, because the part after the slash (`container.` and
 the name) is capped at 63. A longer-named container can be exempted only by a
