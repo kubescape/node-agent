@@ -47,6 +47,12 @@ spec:
   matchLabels:
     app: curl-28
   # Allowed egress (R0005 domains, R0011 addresses). Anything not listed alerts.
+  # fusioncore.ai is a third-party domain resolved live by Test_28: its
+  # addresses change. It moved from 162.0.217.171 to Cloudflare on
+  # 2026-12-07 (A 104.21.94.249, 172.67.142.39; AAAA 2606:4700:3033::ac43:8e27,
+  # 2606:4700:3030::6815:5ef9). All are listed so either answer stays allowed;
+  # update this list if Test_28's allowed_fusioncore_no_alert logs other
+  # addresses in its nslookup output.
   egress:
   - identifier: fusioncore-egress
     type: external
@@ -54,6 +60,46 @@ spec:
     dnsNames:
     - fusioncore.ai.
     ipAddress: 162.0.217.171
+    ports:
+    - name: TCP-80
+      protocol: TCP
+      port: 80
+  - identifier: fusioncore-egress-cf-v4-1
+    type: external
+    dns: fusioncore.ai.
+    dnsNames:
+    - fusioncore.ai.
+    ipAddress: 104.21.94.249
+    ports:
+    - name: TCP-80
+      protocol: TCP
+      port: 80
+  - identifier: fusioncore-egress-cf-v4-2
+    type: external
+    dns: fusioncore.ai.
+    dnsNames:
+    - fusioncore.ai.
+    ipAddress: 172.67.142.39
+    ports:
+    - name: TCP-80
+      protocol: TCP
+      port: 80
+  - identifier: fusioncore-egress-cf-v6-1
+    type: external
+    dns: fusioncore.ai.
+    dnsNames:
+    - fusioncore.ai.
+    ipAddress: "2606:4700:3033::ac43:8e27"
+    ports:
+    - name: TCP-80
+      protocol: TCP
+      port: 80
+  - identifier: fusioncore-egress-cf-v6-2
+    type: external
+    dns: fusioncore.ai.
+    dnsNames:
+    - fusioncore.ai.
+    ipAddress: "2606:4700:3030::6815:5ef9"
     ports:
     - name: TCP-80
       protocol: TCP
