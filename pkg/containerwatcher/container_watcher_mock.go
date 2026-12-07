@@ -55,8 +55,8 @@ func (c ContainerWatcherMock) GetContainerSelector() *containercollection.Contai
 	return nil
 }
 
-func (c ContainerWatcherMock) EbpfEventsDropped() uint64 {
-	return 0
+func (c ContainerWatcherMock) EbpfEventsDroppedAsOf() (uint64, time.Time) {
+	return 0, time.Now()
 }
 
 var _ ContainerWatcher = (*ContainerWatcherMock)(nil)

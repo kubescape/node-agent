@@ -650,15 +650,26 @@ func (cw *ContainerWatcher) workerPoolLoop() {
 	}
 }
 
-// EbpfEventsDropped returns the node-wide number of eBPF events lost since the
-// agent process started: samples the kernel ring or perf buffer lost (reported
-// by inspektor-gadget through ReportLostData), ordered-queue overflow,
-// worker-channel overflow and lost samples carried on events (profile_drop).
-// Every part is counted when the loss happens, so a read right after a loss
-// includes it. It counts every container on the node or none, is never reset,
-// and does not include events dropped only for missing container attribution.
-// Read-only.
-func (cw *ContainerWatcher) EbpfEventsDropped() uint64 {
+// EbpfEventsDroppedAsOf returns the node-wide number of eBPF events lost since
+// the agent process started, and the time up to which that number is complete.
+//
+// The number adds up: samples the kernel ring or perf buffer lost (reported by
+// inspektor-gadget through ReportLostData into datasource.LostDataTotal),
+// ordered-queue overflow, worker-channel overflow and lost samples carried on
+// events (profile_drop). The last three are counted when the loss happens.
+// Ring buffer loss is counted when inspektor-gadget polls its lost sample map,
+// about once a second; asOf is the earlier of the time taken at the start of
+// the call and datasource.LostDataCheckedAt(), both read before the counters,
+// so every loss before asOf is in the number. Perf buffer loss is counted when
+// its reader reaches it and is not covered by asOf.
+//
+// It counts every container on the node or none, is never reset, and does not
+// include events dropped only for missing container attribution. Read-only.
+func (cw *ContainerWatcher) EbpfEventsDroppedAsOf() (uint64, time.Time) {
+	asOf := time.Now()
+	if checked := datasource.LostDataCheckedAt(); checked.Before(asOf) {
+		asOf = checked
+	}
 	n := datasource.LostDataTotal() + cw.ebpfDropped.Load()
 	if cw.orderedEventQueue != nil {
 		n += cw.orderedEventQueue.DroppedTotal()
@@ -666,7 +677,7 @@ func (cw *ContainerWatcher) EbpfEventsDropped() uint64 {
 	if cw.eventHandlerFactory != nil {
 		n += cw.eventHandlerFactory.EbpfEventsDropped()
 	}
-	return n
+	return n, asOf
 }
 
 // accountQueueDrops applies the drops recorded by the ordered queue's

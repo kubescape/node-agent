@@ -40,12 +40,16 @@ type ContainerWatcher interface {
 	GetContainerSelector() *containercollection.ContainerSelector
 	RegisterContainerReceiver(receiver ContainerReceiver)
 	UnregisterContainerReceiver(receiver ContainerReceiver)
-	// EbpfEventsDropped is the node-wide count of eBPF events (lost samples)
-	// lost since the process started: kernel ring or perf buffer loss, queue
-	// overflow, worker-channel overflow and lost samples carried on events. Each
-	// loss is counted when it happens. It counts all containers or none, is
-	// never reset, and is read-only.
-	EbpfEventsDropped() uint64
+	// EbpfEventsDroppedAsOf returns the node-wide count of eBPF events (lost
+	// samples) lost since the process started: kernel ring or perf buffer
+	// loss, queue overflow, worker-channel overflow and lost samples carried
+	// on events. The count includes every loss that happened before asOf.
+	// asOf trails the time of the call by up to about one second, because
+	// ring buffer loss is counted when inspektor-gadget polls for it; perf
+	// buffer loss is counted when its reader reaches it and is not covered by
+	// asOf. The count counts all containers or none, is never reset, and is
+	// read-only.
+	EbpfEventsDroppedAsOf() (dropped uint64, asOf time.Time)
 }
 
 type CustomTracerInitializer interface {

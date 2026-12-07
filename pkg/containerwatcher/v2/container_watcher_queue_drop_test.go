@@ -151,35 +151,86 @@ func TestFinishQueueAccounting_WaitsForProcessingLoop(t *testing.T) {
 	assert.Equal(t, []string{"c1"}, spy.dropped)
 }
 
-// The EbpfEventsDropped tests are not parallel: the kernel-loss part of the
-// count (datasource.LostDataTotal) is process-wide, so each test checks the
+// The EbpfEventsDroppedAsOf tests are not parallel: the kernel-loss part of
+// the count (datasource.LostDataTotal) and its checked time
+// (datasource.LostDataCheckedAt) are process-wide, so each test checks the
 // increase it caused.
 
-func TestEbpfEventsDropped_CountsQueueOverflowBeforeDrain(t *testing.T) {
+func droppedCount(cw *ContainerWatcher) uint64 {
+	n, _ := cw.EbpfEventsDroppedAsOf()
+	return n
+}
+
+func TestEbpfEventsDroppedAsOf_CountsQueueOverflowBeforeDrain(t *testing.T) {
 	cw, _, _ := newDropAccountingWatcher(t, 1)
-	base := cw.EbpfEventsDropped()
+	base := droppedCount(cw)
 
 	cw.orderedEventQueue.AddEventDirect(utils.ExecveEventType, &utils.StructEvent{Timestamp: 1}, "kept", 1)
 	for range 3 {
 		cw.orderedEventQueue.AddEventDirect(utils.ExecveEventType, &utils.StructEvent{Timestamp: 2}, "c1", 1)
 	}
-	require.Equal(t, base+3, cw.EbpfEventsDropped(), "a read right after the overflow, before the processing loop drains it, must include it")
+	require.Equal(t, base+3, droppedCount(cw), "a read right after the overflow, before the processing loop drains it, must include it")
 
 	cw.accountQueueDrops()
-	require.Equal(t, base+3, cw.EbpfEventsDropped(), "draining the drops must not count them again")
+	require.Equal(t, base+3, droppedCount(cw), "draining the drops must not count them again")
 
 	cw.accountQueueDrops()
-	require.Equal(t, base+3, cw.EbpfEventsDropped(), "a drain with no new drops must not change the count")
+	require.Equal(t, base+3, droppedCount(cw), "a drain with no new drops must not change the count")
 }
 
-func TestEbpfEventsDropped_CountsKernelLostSamples(t *testing.T) {
+func TestEbpfEventsDroppedAsOf_CountsKernelLostSamples(t *testing.T) {
 	cw, _, _ := newDropAccountingWatcher(t, 1)
 	ds, err := datasource.New(datasource.TypeSingle, "lost")
 	require.NoError(t, err)
-	base := cw.EbpfEventsDropped()
+	base := droppedCount(cw)
 
 	// The inspektor-gadget eBPF operator calls ReportLostData with the
 	// ring-buffer or perf-buffer lost sample count; no event reaches node-agent.
 	ds.ReportLostData(4)
-	require.Equal(t, base+4, cw.EbpfEventsDropped(), "kernel lost samples must be counted at once, by sample count")
+	require.Equal(t, base+4, droppedCount(cw), "kernel lost samples must be counted at once, by sample count")
+}
+
+func TestEbpfEventsDroppedAsOf_AsOfIsNotAfterTheCheckedTime(t *testing.T) {
+	cw, _, _ := newDropAccountingWatcher(t, 1)
+
+	before := time.Now()
+	_, asOf := cw.EbpfEventsDroppedAsOf()
+	require.False(t, asOf.Before(before), "with no ring buffer poller registered, asOf is the time of the call")
+	require.False(t, asOf.After(time.Now()))
+
+	// A ring buffer tracer registers a checker when it starts; until its
+	// first poll the checked time is zero, so nothing is complete yet.
+	checker := datasource.RegisterLostDataChecker()
+	defer checker.Unregister()
+	_, asOf = cw.EbpfEventsDroppedAsOf()
+	require.True(t, asOf.IsZero())
+
+	checkedAt := time.Now().Add(-800 * time.Millisecond)
+	checker.SetCheckedAt(checkedAt)
+	_, asOf = cw.EbpfEventsDroppedAsOf()
+	require.Equal(t, checkedAt, asOf, "asOf must not be after the time up to which the poller has counted ring buffer loss")
+}
+
+func TestEbpfEventsDroppedAsOf_KernelLossThroughThePollPath(t *testing.T) {
+	cw, _, _ := newDropAccountingWatcher(t, 1)
+	ds, err := datasource.New(datasource.TypeSingle, "lost_poll")
+	require.NoError(t, err)
+	checker := datasource.RegisterLostDataChecker()
+	defer checker.Unregister()
+	checker.SetCheckedAt(time.Now())
+
+	base, asOfBefore := cw.EbpfEventsDroppedAsOf()
+	lossAt := time.Now()
+	require.True(t, asOfBefore.Before(lossAt) || asOfBefore.Equal(lossAt), "the loss is after asOf, so the count may not hold it yet")
+
+	// What the fork's ring buffer poller does on a poll that finds loss: it
+	// takes the time, reads and resets the lost sample map, reports the sum
+	// through ReportLostData, then sets the checked time.
+	pollAt := time.Now()
+	ds.ReportLostData(6)
+	checker.SetCheckedAt(pollAt)
+
+	n, asOf := cw.EbpfEventsDroppedAsOf()
+	require.False(t, asOf.Before(lossAt), "once polled, asOf has passed the loss")
+	require.Equal(t, base+6, n, "and the count includes it, with no ring buffer read")
 }
