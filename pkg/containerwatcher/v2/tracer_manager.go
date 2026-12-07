@@ -162,7 +162,11 @@ func (tm *TracerManager) StopAllTracers() error {
 // time to initialize before other tracers (which may depend on this data).
 // This prevents potential race conditions where eBPF tracers attempt to
 // enrich process info before procfs has completed its initial scan.
+//
+// The wait ends when the tracer signals the end of its first scan (when it
+// has one), with the scan interval kept as the safety limit.
 func (tm *TracerManager) startProcfsTracer(ctx context.Context) error {
+	var firstScanDone <-chan struct{} // nil: no signal, wait the full limit
 	if tracer, exists := tm.GetTracer(utils.ProcfsEventType); exists {
 		delete(tm.tracers, utils.ProcfsEventType)
 		if tracer.IsEnabled(tm.cfg) {
@@ -170,13 +174,26 @@ func (tm *TracerManager) startProcfsTracer(ctx context.Context) error {
 			if err := tracer.Start(ctx); err != nil {
 				return fmt.Errorf("starting procfs tracer: %w", err)
 			}
+			if s, ok := tracer.(interface{ FirstScanDone() <-chan struct{} }); ok {
+				firstScanDone = s.FirstScanDone()
+			}
 		}
 	}
 
 	// Wait for procfs scan to complete before starting eBPF tracers.
 	// This delay ensures container/process data is ready for enrichment.
+	begin := time.Now()
+	limit := time.NewTimer(tm.cfg.ProcfsScanInterval)
+	defer limit.Stop()
 	select {
-	case <-time.After(tm.cfg.ProcfsScanInterval):
+	case <-firstScanDone:
+		logger.L().Info("procfs first scan done; starting eBPF tracers",
+			helpers.String("waited", time.Since(begin).String()))
+	case <-limit.C:
+		if firstScanDone != nil {
+			logger.L().Warning("procfs first scan still running at the safety limit; starting eBPF tracers anyway",
+				helpers.String("limit", tm.cfg.ProcfsScanInterval.String()))
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	}

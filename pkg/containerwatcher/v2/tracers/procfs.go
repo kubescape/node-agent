@@ -39,6 +39,50 @@ type ProcfsTracer struct {
 	cancel              context.CancelFunc
 	consumerWg          sync.WaitGroup
 	started             bool
+	// firstScanMu guards firstScan, which FirstScanDone reads from other goroutines.
+	firstScanMu sync.Mutex
+	firstScan   *firstScanSignal
+}
+
+// firstScanSignal is a channel that is closed at most once.
+type firstScanSignal struct {
+	ch   chan struct{}
+	once sync.Once
+}
+
+func newFirstScanSignal() *firstScanSignal {
+	return &firstScanSignal{ch: make(chan struct{})}
+}
+
+func (s *firstScanSignal) markDone() {
+	s.once.Do(func() { close(s.ch) })
+}
+
+var closedFirstScan = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+// FirstScanDone returns a channel that is closed when the callbacks have run
+// for every process event of the feeder's first full /proc scan (see
+// feeder.ProcfsFeeder.FirstScanDone for the feeder half). The callbacks may
+// hand the events on to a queue that has not processed them yet.
+//
+// It also closes when the consumer stops (Stop, a cancelled context, or a
+// failed Start) before that point, so a waiter never hangs; a waiter that needs
+// to tell the two apart checks its own context. For a nil tracer or one that
+// never started, the channel is already closed.
+func (pt *ProcfsTracer) FirstScanDone() <-chan struct{} {
+	if pt == nil {
+		return closedFirstScan
+	}
+	pt.firstScanMu.Lock()
+	defer pt.firstScanMu.Unlock()
+	if pt.firstScan == nil {
+		return closedFirstScan
+	}
+	return pt.firstScan.ch
 }
 
 // NewProcfsTracer creates a new procfs tracer
@@ -74,23 +118,30 @@ func (pt *ProcfsTracer) Start(ctx context.Context) error {
 	pt.eventChan = make(chan conversion.ProcessEvent, 1000)
 	pt.procfsFeeder.Subscribe(pt.eventChan)
 
-	// Start event processing goroutine before starting the feeder so consumer is actively draining
-	pt.consumerWg.Add(1)
-	go func() {
-		defer pt.consumerWg.Done()
-		pt.processEvents(consumerCtx, pt.eventChan)
-	}()
+	firstScan := newFirstScanSignal()
+	pt.firstScanMu.Lock()
+	pt.firstScan = firstScan
+	pt.firstScanMu.Unlock()
 
-	// Start the procfs feeder
+	// Start the procfs feeder first, so that the consumer waits on the signal
+	// of this run (a restart arms a new one). Its first scan blocks on the
+	// buffered eventChan until the consumer below drains it.
 	if err := pt.procfsFeeder.Start(ctx); err != nil {
-		// Clean up consumer and subscription on startup failure
-		pt.cancel()
-		pt.consumerWg.Wait()
+		cancel()
 		pt.cancel = nil
+		firstScan.markDone()
 		pt.procfsFeeder.Unsubscribe(pt.eventChan)
 		pt.eventChan = nil
 		return fmt.Errorf("starting procfs feeder: %w", err)
 	}
+	feederFirstScan := pt.procfsFeeder.FirstScanDone()
+
+	pt.consumerWg.Add(1)
+	eventChan := pt.eventChan
+	go func() {
+		defer pt.consumerWg.Done()
+		pt.processEvents(consumerCtx, eventChan, feederFirstScan, firstScan)
+	}()
 
 	pt.started = true
 	logger.L().Info("ProcfsTracer started successfully")
@@ -139,12 +190,28 @@ func (pt *ProcfsTracer) IsEnabled(cfg config.Config) bool {
 	return cfg.EnableRuntimeDetection || cfg.EnableApplicationProfile
 }
 
-// processEvents processes events from the procfs feeder
-func (pt *ProcfsTracer) processEvents(ctx context.Context, eventChan <-chan conversion.ProcessEvent) {
+// processEvents processes events from the procfs feeder and closes firstScan
+// once every event of the feeder's first scan has been handled.
+//
+// Why counting is enough: the feeder closes feederFirstScan only after every
+// blocking send of its first scan has returned, so at the moment this loop sees
+// the close, each first-scan event not yet received is in eventChan. The
+// channel is FIFO and this loop is its only reader, so those events are among
+// the next len(eventChan) receives. Later events (periodic scans, exits) only
+// queue behind them, so the count can over-wait slightly but never under-wait.
+func (pt *ProcfsTracer) processEvents(ctx context.Context, eventChan <-chan conversion.ProcessEvent, feederFirstScan <-chan struct{}, firstScan *firstScanSignal) {
+	defer firstScan.markDone() // the consumer stopped: never strand a waiter
+	pending := 0               // first-scan events still queued after the feeder's signal
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-feederFirstScan:
+			feederFirstScan = nil // a nil channel never fires again
+			pending = len(eventChan)
+			if pending == 0 {
+				firstScan.markDone()
+			}
 		case event := <-eventChan:
 			if ctx.Err() != nil {
 				return
@@ -156,6 +223,12 @@ func (pt *ProcfsTracer) processEvents(ctx context.Context, eventChan <-chan conv
 				pt.handleProcfsEvent(event)
 			default:
 				logger.L().Error("unknown event type", helpers.Int("eventType", int(event.Type)))
+			}
+			if pending > 0 {
+				pending--
+				if pending == 0 {
+					firstScan.markDone()
+				}
 			}
 		}
 	}
