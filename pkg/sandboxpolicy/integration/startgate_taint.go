@@ -36,14 +36,26 @@ type startupTaint struct {
 	done    bool
 	retry   time.Duration
 	retryAt time.Time
+	// clock measures how long a removal took (nil: time.Now; tests
+	// replace it).
+	clock func() time.Time
 }
 
-// try removes the taint unless done, ctx ended, or a retry is pending.
+// try removes the taint unless done, ctx ended, or a retry is pending
+// (now is the caller's tick). The retry pause runs from the removal's end:
+// now plus the time the removal took, so a slow removal (up to
+// startupTaintTimeout) still waits the reported pause.
 func (t *startupTaint) try(ctx context.Context, now time.Time) {
 	if t.done || ctx.Err() != nil || now.Before(t.retryAt) {
 		return
 	}
+	clock := t.clock
+	if clock == nil {
+		clock = time.Now
+	}
+	start := clock()
 	err := t.remove(ctx)
+	end := now.Add(clock().Sub(start))
 	if err == nil {
 		t.done = true
 		return
@@ -52,7 +64,7 @@ func (t *startupTaint) try(ctx context.Context, now time.Time) {
 		return
 	}
 	t.retry = min(max(2*t.retry, startupTaintRetry), startupTaintRetryMax)
-	t.retryAt = now.Add(t.retry)
+	t.retryAt = end.Add(t.retry)
 	t.report(fmt.Errorf("start gate: startup taint %s:NoSchedule not removed (retried in %v): %w", t.key, t.retry, err))
 }
 

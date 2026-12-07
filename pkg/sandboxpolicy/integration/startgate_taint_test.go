@@ -80,7 +80,11 @@ func TestN3RemoveNodeTaintConflictRetried(t *testing.T) {
 		return false, nil, nil
 	})
 	var reports []error
+	// A frozen clock: the removal takes no time, so the pause boundaries
+	// below are exact.
+	frozen := time.Unix(0, 0)
 	tr := &startupTaint{key: testStartupTaint, report: func(err error) { reports = append(reports, err) },
+		clock:  func() time.Time { return frozen },
 		remove: func(ctx context.Context) error { return removeNodeTaint(ctx, client, "node", testStartupTaint) }}
 	now := time.Unix(1000, 0)
 	tr.try(t.Context(), now)
@@ -331,5 +335,35 @@ func TestN3GateOffRetriesUntilRemoved(t *testing.T) {
 	}
 	if failures.Load() != 2 {
 		t.Fatalf("%d failed patches, want 2 before the removal", failures.Load())
+	}
+}
+
+// CodeRabbit #1245: the retry pause runs from the removal's end, so a
+// removal that takes longer than the pause (a 10 s timeout against a 1 s
+// pause) is not retried at once on the next tick.
+func TestN3RetryPauseFromRemovalEnd(t *testing.T) {
+	wall := time.Unix(5000, 0)
+	calls := 0
+	tr := &startupTaint{key: testStartupTaint, report: func(error) {},
+		clock: func() time.Time { return wall },
+		remove: func(context.Context) error {
+			calls++
+			wall = wall.Add(startupTaintTimeout)
+			return errors.New("context deadline exceeded")
+		}}
+	now := time.Unix(1000, 0)
+	tr.try(t.Context(), now)
+	end := now.Add(startupTaintTimeout)
+	if want := end.Add(startupTaintRetry); !tr.retryAt.Equal(want) {
+		t.Fatalf("retryAt %v, want the removal's end plus the pause %v", tr.retryAt, want)
+	}
+	// The next tick after the slow removal: still inside the pause.
+	tr.try(t.Context(), end.Add(startupTaintRetry-time.Millisecond))
+	if calls != 1 {
+		t.Fatalf("retried %d times inside the pause", calls-1)
+	}
+	tr.try(t.Context(), end.Add(startupTaintRetry))
+	if calls != 2 {
+		t.Fatalf("not retried after the pause: %d calls", calls)
 	}
 }
