@@ -514,8 +514,8 @@ require (
 	zombiezen.com/go/sqlite v1.4.0 // indirect
 )
 
-// Pinned to the merge commit of kubescape/inspektor-gadget#65 (0920c07e0); main there includes #41 (the fanotify gatekeeper and containerhook.Health).
-replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261204123639-0920c07e049e
+// Pinned to the head of kubescape/inspektor-gadget#66 (4c3d4a39: ReportLostData counts lost samples), on top of the merge commit of #65 (0920c07e0); main there includes #41 (the fanotify gatekeeper and containerhook.Health).
+replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261207084851-4c3d4a3955a6
 
 // Carried over from the inspektor-gadget fork go.mod; keep in sync with it.
 replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3

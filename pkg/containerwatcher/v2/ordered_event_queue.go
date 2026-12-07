@@ -2,6 +2,7 @@ package containerwatcher
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -39,6 +40,9 @@ type OrderedEventQueue struct {
 	// dropped is guarded by mutex. It is bounded by the number of distinct
 	// (event type, container) pairs seen between two DrainDropped calls.
 	dropped map[droppedKey]int64
+	// droppedTotal counts every overflow drop at the moment it happens. Unlike
+	// dropped, it is never drained, so a read right after an overflow sees it.
+	droppedTotal atomic.Uint64
 }
 
 func NewOrderedEventQueue(collectionInterval time.Duration, maxBufferSize int) *OrderedEventQueue {
@@ -64,6 +68,7 @@ func (oeq *OrderedEventQueue) AddEventDirect(eventType utils.EventType, event ut
 			oeq.dropped = make(map[droppedKey]int64)
 		}
 		oeq.dropped[droppedKey{eventType: eventType, containerID: containerID}]++
+		oeq.droppedTotal.Add(1)
 		oeq.mutex.Unlock()
 
 		logger.L().Warning("Ordered event queue - Event queue full, dropping event to prevent OOM",
@@ -93,6 +98,13 @@ func (oeq *OrderedEventQueue) AddEventDirect(eventType utils.EventType, event ut
 
 	oeq.pushHeap(eventEntry)
 	oeq.mutex.Unlock()
+}
+
+// DroppedTotal returns the number of events dropped on overflow since the queue
+// was created. It is updated by AddEventDirect itself, so it does not wait for
+// DrainDropped, and DrainDropped does not reset it.
+func (oeq *OrderedEventQueue) DroppedTotal() uint64 {
+	return oeq.droppedTotal.Load()
 }
 
 // DrainDropped appends the drops recorded since the previous call to dst[:0]

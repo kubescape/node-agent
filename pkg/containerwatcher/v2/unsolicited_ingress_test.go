@@ -85,6 +85,34 @@ func (e *eventWithDrops) HasDroppedEvents() bool {
 	return true
 }
 
+// eventWithLostSamples reports n samples lost before it.
+type eventWithLostSamples struct {
+	*utils.StructEvent
+	n uint64
+}
+
+func (e *eventWithLostSamples) HasDroppedEvents() bool  { return e.n > 0 }
+func (e *eventWithLostSamples) LostSampleCount() uint64 { return e.n }
+
+func TestLostSamples(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		ev   utils.K8sEvent
+		want uint64
+	}{
+		{name: "sample count carried on the event", ev: &eventWithLostSamples{StructEvent: &utils.StructEvent{}, n: 7}, want: 7},
+		{name: "flag only counts as one", ev: &eventWithDrops{StructEvent: &utils.StructEvent{}}, want: 1},
+		{name: "zero count with the flag set counts as one", ev: &eventWithLostSamples{StructEvent: &utils.StructEvent{}, n: 0}, want: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, lostSamples(tt.ev))
+		})
+	}
+}
+
 func TestProcessEvent_UnsolicitedIngressAccountsDroppedEvents(t *testing.T) {
 	pmSpy := &spyProfileManager{}
 	ruleMock := &rulemanager.RuleManagerMock{}

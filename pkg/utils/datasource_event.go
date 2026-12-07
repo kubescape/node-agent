@@ -1000,10 +1000,13 @@ func (e *DatasourceEvent) GetUpperLayer() bool {
 }
 
 func (e *DatasourceEvent) HasDroppedEvents() bool {
-	if e.Data.LostSampleCount() > 0 {
-		return true
-	}
-	return false
+	return e.LostSampleCount() > 0
+}
+
+// LostSampleCount returns the number of samples lost between this event and
+// the previous one, as reported by inspektor-gadget.
+func (e *DatasourceEvent) LostSampleCount() uint64 {
+	return e.Data.LostSampleCount()
 }
 
 func (e *DatasourceEvent) IsDir() bool {

@@ -82,7 +82,7 @@ type EventHandlerFactory struct {
 	metrics                  metricsmanager.MetricsManager
 	dedupSkipSet             map[Manager]struct{} // Managers to skip when event is duplicate
 	ebpfDropCounter          metric.Int64Counter
-	// ebpfDropped mirrors the lost-event part of ebpfDropCounter (profile_drop) so it can be read back.
+	// ebpfDropped counts the samples lost before profile_drop events (see lostSamples).
 	ebpfDropped atomic.Uint64
 	listeners   *listenerCache
 	// removalGracePeriod overrides removedContainerGracePeriod when > 0.
@@ -339,9 +339,28 @@ func computeEventDedupKey(enrichedEvent *events.EnrichedEvent) (key uint64, ttl 
 	return 0, 0, false
 }
 
-// EbpfEventsDropped returns the profile_drop events counted by this factory since it was created.
+// EbpfEventsDropped returns the lost samples carried on profile_drop events
+// since the factory was created (see lostSamples).
 func (ehf *EventHandlerFactory) EbpfEventsDropped() uint64 {
 	return ehf.ebpfDropped.Load()
+}
+
+// lostSampleCounter is implemented by events that carry the number of samples
+// lost before them, such as utils.DatasourceEvent.
+type lostSampleCounter interface {
+	LostSampleCount() uint64
+}
+
+// lostSamples returns the number of samples ev reports as lost: its
+// LostSampleCount when it has one, else 1, because HasDroppedEvents only says
+// that at least one sample was lost.
+func lostSamples(ev utils.K8sEvent) uint64 {
+	if c, ok := ev.(lostSampleCounter); ok {
+		if n := c.LostSampleCount(); n > 0 {
+			return n
+		}
+	}
+	return 1
 }
 
 // ProcessEvent processes an event through all registered handlers
@@ -374,7 +393,7 @@ func (ehf *EventHandlerFactory) ProcessEvent(enrichedEvent *events.EnrichedEvent
 	// Always report dropped events regardless of dedup status or unsolicited ingress filtering
 	if enrichedEvent.Event.HasDroppedEvents() {
 		ehf.containerProfileManager.ReportDroppedEvent(enrichedEvent.Event.GetContainerID())
-		ehf.ebpfDropped.Add(1)
+		ehf.ebpfDropped.Add(lostSamples(enrichedEvent.Event))
 		ehf.ebpfDropCounter.Add(context.Background(),
 			1,
 			metric.WithAttributes(

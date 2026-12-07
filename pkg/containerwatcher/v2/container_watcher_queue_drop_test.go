@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/stretchr/testify/assert"
@@ -150,17 +151,35 @@ func TestFinishQueueAccounting_WaitsForProcessingLoop(t *testing.T) {
 	assert.Equal(t, []string{"c1"}, spy.dropped)
 }
 
-func TestEbpfEventsDropped_CountsQueueOverflow(t *testing.T) {
+// The EbpfEventsDropped tests are not parallel: the kernel-loss part of the
+// count (datasource.LostDataTotal) is process-wide, so each test checks the
+// increase it caused.
+
+func TestEbpfEventsDropped_CountsQueueOverflowBeforeDrain(t *testing.T) {
 	cw, _, _ := newDropAccountingWatcher(t, 1)
-	require.Equal(t, uint64(0), cw.EbpfEventsDropped())
+	base := cw.EbpfEventsDropped()
 
 	cw.orderedEventQueue.AddEventDirect(utils.ExecveEventType, &utils.StructEvent{Timestamp: 1}, "kept", 1)
 	for range 3 {
 		cw.orderedEventQueue.AddEventDirect(utils.ExecveEventType, &utils.StructEvent{Timestamp: 2}, "c1", 1)
 	}
-	cw.accountQueueDrops()
-	require.Equal(t, uint64(3), cw.EbpfEventsDropped())
+	require.Equal(t, base+3, cw.EbpfEventsDropped(), "a read right after the overflow, before the processing loop drains it, must include it")
 
 	cw.accountQueueDrops()
-	require.Equal(t, uint64(3), cw.EbpfEventsDropped(), "a drain with no new drops must not change the count")
+	require.Equal(t, base+3, cw.EbpfEventsDropped(), "draining the drops must not count them again")
+
+	cw.accountQueueDrops()
+	require.Equal(t, base+3, cw.EbpfEventsDropped(), "a drain with no new drops must not change the count")
+}
+
+func TestEbpfEventsDropped_CountsKernelLostSamples(t *testing.T) {
+	cw, _, _ := newDropAccountingWatcher(t, 1)
+	ds, err := datasource.New(datasource.TypeSingle, "lost")
+	require.NoError(t, err)
+	base := cw.EbpfEventsDropped()
+
+	// The inspektor-gadget eBPF operator calls ReportLostData with the
+	// ring-buffer or perf-buffer lost sample count; no event reaches node-agent.
+	ds.ReportLostData(4)
+	require.Equal(t, base+4, cw.EbpfEventsDropped(), "kernel lost samples must be counted at once, by sample count")
 }

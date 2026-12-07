@@ -12,6 +12,7 @@ import (
 	mapset "github.com/deckarep/golang-set/v2"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	containerutilsTypes "github.com/inspektor-gadget/inspektor-gadget/pkg/container-utils/types"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/socketenricher"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime/local"
@@ -92,7 +93,8 @@ type ContainerWatcher struct {
 	workerPool      *ants.PoolWithFunc
 	workerChan      chan *events.EnrichedEvent // Channel for worker pool invocation
 	ebpfDropCounter metric.Int64Counter
-	// ebpfDropped mirrors the lost-event drops written to ebpfDropCounter by this watcher.
+	// ebpfDropped counts the worker_channel_full drops written to ebpfDropCounter.
+	// Queue overflow is counted by orderedEventQueue.DroppedTotal instead.
 	ebpfDropped atomic.Uint64
 
 	// Third party components
@@ -649,12 +651,18 @@ func (cw *ContainerWatcher) workerPoolLoop() {
 }
 
 // EbpfEventsDropped returns the node-wide number of eBPF events lost since the
-// agent process started: ordered-queue overflow, worker-channel overflow and
-// events the kernel reported as dropped (profile_drop). It counts every
-// container on the node or none, is never reset, and does not include events
-// dropped only for missing container attribution. Read-only.
+// agent process started: samples the kernel ring or perf buffer lost (reported
+// by inspektor-gadget through ReportLostData), ordered-queue overflow,
+// worker-channel overflow and lost samples carried on events (profile_drop).
+// Every part is counted when the loss happens, so a read right after a loss
+// includes it. It counts every container on the node or none, is never reset,
+// and does not include events dropped only for missing container attribution.
+// Read-only.
 func (cw *ContainerWatcher) EbpfEventsDropped() uint64 {
-	n := cw.ebpfDropped.Load()
+	n := datasource.LostDataTotal() + cw.ebpfDropped.Load()
+	if cw.orderedEventQueue != nil {
+		n += cw.orderedEventQueue.DroppedTotal()
+	}
 	if cw.eventHandlerFactory != nil {
 		n += cw.eventHandlerFactory.EbpfEventsDropped()
 	}
@@ -671,7 +679,6 @@ func (cw *ContainerWatcher) accountQueueDrops() {
 	}
 	reported := make(map[string]struct{}, len(cw.droppedBuf))
 	for _, d := range cw.droppedBuf {
-		cw.ebpfDropped.Add(uint64(d.Count))
 		cw.ebpfDropCounter.Add(context.Background(),
 			d.Count,
 			metric.WithAttributes(
