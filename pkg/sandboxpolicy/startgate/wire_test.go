@@ -1,5 +1,3 @@
-//go:build startgate_vmtest
-
 package startgate
 
 // Wire tests (S5 review v1 F3): the plugin against containerd/nri's own
@@ -120,6 +118,7 @@ func wireRuntime(t *testing.T, required bool) (*nri.Adaptation, string) {
 //     to 2*reconnectMin before the plugin registers: without the reset the
 //     reconnect would wait 4*reconnectMin (CodeRabbit #1176 4810415676).
 func TestS5WireRegistrationRefusalOverrunReconnect(t *testing.T) {
+	requireBuildable(t)
 	r, sock := wireRuntime(t, false)
 	g := &slowHoldGate{fakeGate: fakeGate{classes: []sandboxpolicy.PodClassification{sel(true)}, marks: [][]sandboxpolicy.PodSectionResult{ok()},
 		confs: conf(sandboxpolicy.PodSectionFaulted, true)}}
@@ -180,6 +179,7 @@ func TestS5WireRegistrationRefusalOverrunReconnect(t *testing.T) {
 //     residual required_plugins does not cover);
 //   - the creates that follow while the plugin is closed are refused.
 func TestS5WireRequiredPluginsAfterOverrun(t *testing.T) {
+	requireBuildable(t)
 	r, sock := wireRuntime(t, true)
 	g := &slowHoldGate{fakeGate: fakeGate{classes: []sandboxpolicy.PodClassification{sel(true)}, marks: [][]sandboxpolicy.PodSectionResult{ok()},
 		confs: conf(sandboxpolicy.PodSectionConfirmed, true)}}

@@ -1,5 +1,3 @@
-//go:build startgate_vmtest
-
 package integration
 
 import (
@@ -97,6 +95,7 @@ func (b *batch12Backend) state() (adopted bool, syncSeq *sandboxpolicy.Seq) {
 // classification sequence; the next Audit classification retires the
 // adopted mark and the container is admitted (Audit, D9(a)).
 func TestBatch12AuditRetiresAdoptedStrictAfterSynchronize(t *testing.T) {
+	requireStartGateBuildable(t)
 	s, inner := nriTestService(t)
 	useAuditPolicy(t, s, inner.fakeGateBackend)
 	backend := &batch12Backend{nriTestBackend: inner, adopted: true}

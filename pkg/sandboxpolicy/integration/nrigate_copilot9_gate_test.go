@@ -1,5 +1,3 @@
-//go:build startgate_vmtest
-
 package integration
 
 import (
@@ -16,6 +14,7 @@ import (
 // refused, and the gate keeps holding the mark; with the old S2 answer
 // (nil on the pending retry) the second create would be admitted.
 func TestCopilot9SecondCreateRefusedWhileRemovalPending(t *testing.T) {
+	requireStartGateBuildable(t)
 	for _, retryNil := range []bool{false, true} {
 		_, backend, n := c9MarkedThenUnselected(t, retryNil)
 		p, err := startgate.NewPlugin(n, startgate.Options{})
@@ -46,6 +45,7 @@ func TestCopilot9SecondCreateRefusedWhileRemovalPending(t *testing.T) {
 // sequence as done), the next create at the same sequence is admitted, not
 // refused until a newer sequence.
 func TestCopilot9bCreateAdmittedOnceTheRefreshCompletedTheRemoval(t *testing.T) {
+	requireStartGateBuildable(t)
 	_, backend, n := c9MarkedThenUnselected(t, false)
 	p, err := startgate.NewPlugin(n, startgate.Options{})
 	if err != nil {

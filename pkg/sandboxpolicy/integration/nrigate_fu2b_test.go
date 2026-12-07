@@ -1,5 +1,3 @@
-//go:build startgate_vmtest
-
 package integration
 
 import (
@@ -36,6 +34,7 @@ func readyPlugin(t *testing.T, n *nriGate) *startgate.Plugin {
 // service's own NRI reclassification is left out (s.nriGate unset), so only
 // the mirror correlation can unmark it.
 func TestStaticPodNRIJoinUnmarkedThroughMirror(t *testing.T) {
+	requireStartGateBuildable(t)
 	b := newFakeGateBackend()
 	s, client := gateTestServiceClient(t, b)
 	backend := &nriTestBackend{fakeGateBackend: b}
@@ -97,6 +96,7 @@ func TestStaticPodNRIJoinUnmarkedThroughMirror(t *testing.T) {
 // holds (owner batch 7 F2), and admitted by the plugin as NotStartGated,
 // sandbox and container, with no mark written.
 func TestHTTPOnlyPolicyThroughPlugin(t *testing.T) {
+	requireStartGateBuildable(t)
 	s, backend := nriTestService(t)
 	useHTTPOnlyPolicy(t, s, backend.fakeGateBackend)
 	n := readyNRIGate(t, s, backend)

@@ -74,8 +74,9 @@ check-legacy-packages:
 check-ig-pin:
 	./scripts/check-inspektor-gadget-pin.sh go.mod
 
-# The NRI start gate must not be runnable in a release binary before S9
-# (scripts/check-startgate-release.sh). Run it on the binary the image ships.
+# The NRI start gate is opt-in (sandboxPolicyStartGateEnabled, default off),
+# and a release binary must match its build constant and carry no test-only
+# tag (scripts/check-startgate-release.sh). Run it on the binary the image ships.
 .PHONY: check-startgate-release
 check-startgate-release: binary
 	./scripts/check-startgate-release.sh --tags fence_retirement_helper $(BINARY_NAME)

@@ -52,16 +52,17 @@ func RemoveRestartPins() error {
 // removeRestartPins is RemoveRestartPins (replaced in tests).
 var removeRestartPins = RemoveRestartPins
 
-// ErrRestartPinsKept: the start gate is built (sectionLiftGated) and the
-// feature is off: the sections' pinned sets are kept until the node reboots,
+// ErrRestartPinsKept: the start gate's lift rules apply (sectionLiftGated:
+// the node holds the start gate record) and the feature is off: the sections' pinned sets are kept until the node reboots,
 // since only an authorized fence retirement lifts them (owner D4/D5,
 // OD-1(a)).
-var ErrRestartPinsKept = errors.New("the start gate is built: the sections' pinned sets are kept until an authorized fence retirement or a reboot")
+var ErrRestartPinsKept = errors.New("the start gate ran on this node: the sections' pinned sets are kept until an authorized fence retirement or a reboot")
 
 // RemoveRestartPinsFeatureOff is node-agent's start with the sandbox policy
-// feature off. Without the start gate built it is RemoveRestartPins: a
-// previous run's sets do not stay. With it built, it keeps the sections'
-// sets (they may hold a Strict pending mark) and returns ErrRestartPinsKept,
+// feature off. The key is off here (it requires the feature), so only the
+// start gate record (startGateRecorded) can turn the lift rules on. Without
+// it, it is RemoveRestartPins: a previous run's sets do not stay. With it,
+// it keeps the sections' sets (they may hold a Strict pending mark) and returns ErrRestartPinsKept,
 // joined with the error of removing the gateway redirect's pins, which go as
 // before.
 func RemoveRestartPinsFeatureOff() error {
@@ -91,7 +92,7 @@ var removeSectionPins = igbackend.RemoveRestartPins
 // enableRestartSurvival turns on restart survival for the node backends that
 // run, and removes the pinned sets of the sections that are off (no image).
 // A section that is configured but unavailable (a failed host check) keeps
-// its pinned sets: their links may still enforce. With the start gate built
+// its pinned sets: their links may still enforce. With the start gate enabled
 // (sectionLiftGated), a section that is off keeps them too: only an
 // authorized fence retirement lifts them. It returns those sections that
 // kept pinned sets, so their status can say so.
@@ -113,7 +114,7 @@ func enableRestartSurvivalAt(root string, sections map[string]restartSection, re
 					if sec.configured {
 						logger.L().Warning("sandbox section unavailable: its pinned sets are kept", helpers.String("section", section))
 					} else {
-						logger.L().Warning("sandbox section not configured: its pinned sets are kept (start gate built: only an authorized fence retirement lifts them)", helpers.String("section", section))
+						logger.L().Warning("sandbox section not configured: its pinned sets are kept (start gate enabled: only an authorized fence retirement lifts them)", helpers.String("section", section))
 					}
 					kept[section] = true
 				}
@@ -321,7 +322,7 @@ func (s *Service) decideUninstall(ctx context.Context) {
 // removePinsOnUninstall removes every pinned enforcement set, and the
 // sections' state map pins, when shutdown found an uninstall
 // (decideUninstall). It runs once, after the refresh loop joined. With the
-// start gate built (sectionLiftGated), it removes them only after an
+// start gate enabled (sectionLiftGated), it removes them only after an
 // authorized fence retirement lifted the sections (sectionsLifted); an
 // uninstall without one keeps the sections' sets until the node reboots and
 // removes only the gateway redirect's pins.
@@ -350,6 +351,6 @@ func (s *Service) removePinsOnUninstall() {
 	}
 }
 
-// errUninstallPinsKept: the start gate is built, and the DaemonSet went
+// errUninstallPinsKept: the start gate is enabled, and the DaemonSet went
 // without an authorized fence retirement (sectionsLifted unset).
 var errUninstallPinsKept = errors.New("sandbox uninstall without an authorized fence retirement: the sections' pinned sets are kept until the node reboots")

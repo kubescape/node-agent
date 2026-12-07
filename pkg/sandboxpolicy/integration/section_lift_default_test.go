@@ -1,4 +1,4 @@
-//go:build linux && !startgate_vmtest
+//go:build linux
 
 // Copyright 2026 The Kubescape authors
 // SPDX-License-Identifier: Apache-2.0
@@ -14,16 +14,22 @@ import (
 )
 
 // S6 golden (owner D4/D5: the lift changes are gated with the start gate):
-// in the default build, with the real sectionLiftGated (never replaced
-// here), the three removal paths behave as before S6 and nothing lifts:
+// with sandboxPolicyStartGateEnabled unset (the default) and no start gate
+// record (a node that never ran the gate: the pin root is a temp dir), with
+// the real sectionLiftGated (never replaced here), the three removal paths
+// behave as before S6 and nothing lifts:
 //   - the feature off removes every pinned set at start;
 //   - a section that is not configured loses its sets at start, and its
 //     status error is unchanged (no ErrPinnedSetsKept);
 //   - an uninstall removes the sets at shutdown without any lift;
 //   - the FenceRetirement consumer gets no AfterRetire.
 func TestS6DefaultBuildBehavesAsMain(t *testing.T) {
-	if sectionLiftGated() {
-		t.Fatal("the default build has the lift rules on")
+	savedRoot := sectionLiftRoot
+	pinRoot := filepath.Join(t.TempDir(), "kubescape-sandbox")
+	sectionLiftRoot = func() string { return pinRoot }
+	t.Cleanup(func() { sectionLiftRoot = savedRoot })
+	if startGateConfigured.Load() || sectionLiftGated() {
+		t.Fatal("with the key unset, the lift rules are on")
 	}
 	removed := 0
 	savedPins := removeRestartPins

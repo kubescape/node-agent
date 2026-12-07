@@ -1,8 +1,7 @@
-//go:build startgate_vmtest
-
 package integration
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -11,11 +10,23 @@ import (
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
 )
 
-// TestS5EnableNRIStartGateWiring (startgate_vmtest build): the wiring
+// requireStartGateBuildable skips a test that needs the start gate built
+// (startgate.Buildable) when the build constant is false (the kill
+// switch). In the normal build it is true and nothing skips; the default-off
+// tests never call it.
+func requireStartGateBuildable(t *testing.T) {
+	t.Helper()
+	if !startgate.Buildable() {
+		t.Skip("the start gate is not buildable: startGateBuildable is false")
+	}
+}
+
+// TestS5EnableNRIStartGateWiring: the wiring
 // enables the pod gate and creates the plugin once; it refuses a procfs of
 // another PID namespace before it changes anything, and a second call.
 // Nothing dials: Start is not called.
 func TestS5EnableNRIStartGateWiring(t *testing.T) {
+	requireStartGateBuildable(t)
 	s, _ := nriTestService(t)
 	socket := t.TempDir() + "/nri.sock"
 	if err := s.enableNRIStartGate(t.Context(), startGateSyscalls(), t.TempDir(), socket); err == nil || s.gate.Load() != nil || s.nriPlugin.Load() != nil || s.gateEnabling.Load() {
@@ -32,13 +43,14 @@ func TestS5EnableNRIStartGateWiring(t *testing.T) {
 	}
 }
 
-// TestS5ReviewF1SynchronizeThroughNRIGate (startgate_vmtest; S5 review v1
+// TestS5ReviewF1SynchronizeThroughNRIGate (S5 review v1
 // F1, owner ruling batch 6): the plugin over the real nriGate and podGate.
 // A dead Selected sandbox (no live pause process, no container), Strict and
 // Audit, joins as Unselected and Synchronize completes with it unproven; a
 // sandbox with a live pause process, or with a container in Synchronize's
 // list, that cannot be marked still fails Synchronize (D10a).
 func TestS5ReviewF1SynchronizeThroughNRIGate(t *testing.T) {
+	requireStartGateBuildable(t)
 	for _, audit := range []bool{false, true} {
 		s, backend := nriTestService(t)
 		if audit {
@@ -85,11 +97,21 @@ func TestS5ReviewF1SynchronizeThroughNRIGate(t *testing.T) {
 	}
 }
 
-// rev-e HIGH-2 (startgate_vmtest build): EnableNRIStartGate in a build that
-// has the gate records its failure, so the gate is reported Unavailable with
-// the error instead of looking off.
+// rev-e HIGH-2: EnableNRIStartGate with sandboxPolicyStartGateEnabled set,
+// in a build that has the gate, records its failure, so the gate is
+// reported Unavailable with the error instead of looking off. With the key
+// unset the gate is off: ErrStartGateNotEnabled is not recorded, and the
+// status has no connection to report.
 func TestS7REnableNRIStartGateRecordsFailure(t *testing.T) {
-	s := &Service{}
+	requireStartGateBuildable(t)
+	off := &Service{}
+	if err := off.EnableNRIStartGate(t.Context()); !errors.Is(err, ErrStartGateNotEnabled) {
+		t.Fatalf("key unset: %v", err)
+	}
+	if st, ok := off.startGateConn(); ok {
+		t.Fatalf("key unset: the gate is reported %+v", st)
+	}
+	s := &Service{options: ServiceOptions{StartGate: true}}
 	err := s.EnableNRIStartGate(t.Context())
 	if err == nil {
 		t.Fatal("enable succeeded without informers")

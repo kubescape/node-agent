@@ -9,8 +9,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -22,8 +25,11 @@ import (
 )
 
 // sectionLiftGated reports whether the start gate's lift rules apply (owner
-// D4/D5: they are gated with the start gate). While it is false (every
-// release build until S9), the three removal paths behave as before: the
+// D4/D5: they are gated with the start gate): the gate is built and
+// sandboxPolicyStartGateEnabled is set (startGateConfigured), or this node
+// holds the start gate record (startGateRecorded: a run with the gate on
+// since the last boot, not lifted since). While it is false (a node that
+// never ran the gate, the default), the three removal paths behave as before: the
 // feature off and an unconfigured section remove the pinned sets at start,
 // and an uninstall removes them at shutdown. While it is true, only an
 // authorized fence retirement (liftSections, run by the FenceRetirement
@@ -31,7 +37,62 @@ import (
 // the node reboots. The gateway redirect's pins are not a section (the
 // start gate never covers http) and keep their removal rules. A variable
 // only for tests.
-var sectionLiftGated = startgate.Buildable
+var sectionLiftGated = func() bool {
+	return startgate.Buildable() && startGateConfigured.Load() || startGateRecorded()
+}
+
+// startGateConfigured is sandboxPolicyStartGateEnabled
+// (ServiceOptions.StartGate), stored by NewService before the start-time
+// pin removal. With the feature off it stays false: the key requires
+// sandboxPolicyEnabled.
+var startGateConfigured atomic.Bool
+
+// startGateRecordName is the start gate record: a directory under the
+// restart pin root (<host bpffs>/kubescape-sandbox/start-gate-ran). It is on
+// the host's bpffs, like the pinned sets, so it outlives node-agent (a
+// restart, a crash, an uninstall) and goes with them on a reboot. A bpffs
+// holds only directories and pinned objects, hence a directory. It is not a
+// section: RestartPinsLeft does not list it, and only liftSections (an
+// authorized fence retirement) removes it; the whole-root removal
+// (RemoveRestartPins with no section) runs only while sectionLiftGated is
+// false, that is when no record is seen.
+const startGateRecordName = "start-gate-ran"
+
+// errStartGateRecord: the start gate record could not be written; the gate
+// is not enabled.
+var errStartGateRecord = errors.New("start gate: cannot write the node's start gate record")
+
+// startGateRecorded reports whether the node holds the start gate record. A
+// read fault other than "does not exist" counts as held (fail closed: the
+// lift rules apply). With no host bpffs (no pin root) nothing can be pinned
+// or removed, so there is no record to see: false, as on a node that never
+// ran the gate.
+func startGateRecorded() bool {
+	root := sectionLiftRoot()
+	if root == "" {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(root, startGateRecordName))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		logger.L().Warning("sandbox start gate record unreadable: the lift rules apply", helpers.Error(err))
+	}
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// writeStartGateRecord writes the start gate record (EnableNRIStartGate,
+// before anything of the gate exists). Without a pin root it fails: the
+// gate needs restart survival anyway, and a gate whose marks could outlive
+// node-agent without the record would let a later run drop them.
+func writeStartGateRecord() error {
+	root := sectionLiftRoot()
+	if root == "" {
+		return fmt.Errorf("%w: no host bpffs", errStartGateRecord)
+	}
+	if err := os.MkdirAll(filepath.Join(root, startGateRecordName), 0o700); err != nil {
+		return fmt.Errorf("%w: %w", errStartGateRecord, err)
+	}
+	return nil
+}
 
 // liftedSections are the sections whose pinned sets the lift removes (and
 // the gated paths keep).
@@ -77,9 +138,9 @@ var (
 //  2. It removes the sections' pinned sets and state map pins
 //     (RemoveRestartPins of liftedSections). The gateway redirect's pins
 //     stay until shutdown (removePinsOnUninstall).
-//  3. It verifies that none is left. Only then it sets sectionsLifted, which
-//     lets the uninstall path remove at shutdown and makes Registration
-//     refuse.
+//  3. It verifies that none is left. Only then it removes the start gate
+//     record (startGateRecordName) and sets sectionsLifted, which lets the
+//     uninstall path remove at shutdown and makes Registration refuse.
 //
 // It is idempotent: a retry repeats every step. A partial lift returns an
 // error naming what is left (the consumer writes Failed and retries; the
@@ -107,6 +168,12 @@ func (s *Service) liftSections(context.Context) error {
 	}
 	if len(left) > 0 {
 		return errors.Join(removeErr, fmt.Errorf("section lift partial: %d pinned entries left: %s", len(left), strings.Join(left, ", ")))
+	}
+	// Nothing is left that a Strict mark could be in: the start gate record
+	// goes, so a later run with the key off is main's again. A failure fails
+	// the lift (retried); the record stays, which keeps the rules on.
+	if err := os.RemoveAll(filepath.Join(root, startGateRecordName)); err != nil {
+		return errors.Join(removeErr, fmt.Errorf("section lift: removing the start gate record: %w", err))
 	}
 	if !s.sectionsLifted.Swap(true) {
 		logger.L().Info("sandbox sections lifted by an authorized fence retirement: no pinned set is left", helpers.String("root", root))

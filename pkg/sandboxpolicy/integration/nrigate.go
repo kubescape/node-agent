@@ -375,11 +375,23 @@ func (n *nriGate) backingOff(uid types.UID, key string) bool {
 
 var _ startgate.Gate = (*nriGate)(nil)
 
+// ErrStartGateNotEnabled: sandboxPolicyStartGateEnabled is not set.
+var ErrStartGateNotEnabled = errors.New("start gate: not enabled (sandboxPolicyStartGateEnabled is false)")
+
 // EnableNRIStartGate turns the NRI start gate on. While the build constant
-// is false (startgate.Buildable), it returns startgate.ErrNotBuildable and
-// changes nothing: no gate, no goroutine, no socket. Otherwise it checks
-// that host.HostRoot/proc (a hostPath mount of the node's /proc) is a procfs
-// of node-agent's own PID namespace (HostPIDNamespace: statfs, then NSpid),
+// is false (startgate.Buildable), it returns startgate.ErrNotBuildable, and
+// without ServiceOptions.StartGate (sandboxPolicyStartGateEnabled unset, the
+// default) ErrStartGateNotEnabled; either changes nothing: no gate, no
+// goroutine, no socket, and neither is reported Unavailable (the gate is
+// off). Otherwise any failure is kept for the status (recordStartGateEnable).
+// It runs the prerequisite checks (startGatePrerequisites: the exemption
+// annotation key, the pod informers, the NRI sync backend, and that
+// host.HostRoot/proc, a hostPath mount of the node's /proc, is a procfs of
+// node-agent's own PID namespace:
+// HostPIDNamespace, statfs then NSpid), so a node whose gate can never
+// start gets no record. Then it writes the node's start gate record
+// (writeStartGateRecord; on a failure it returns errStartGateRecord and
+// enables nothing), before anything that can mark or admit. Then it
 // enables the pod gate (enableStartGate, which refuses once Start ran) and
 // creates the plugin; Start runs it after the informers synced. Call it once, before Start, from the goroutine that calls Start
 // (S3 review v3 R2).
@@ -387,12 +399,18 @@ func (s *Service) EnableNRIStartGate(ctx context.Context) error {
 	if !startgate.Buildable() {
 		return startgate.ErrNotBuildable
 	}
-	return s.recordStartGateEnable(s.enableNRIStartGate(ctx, linuxHandleSyscalls, filepath.Join(host.HostRoot, "proc"), filepath.Join(host.HostRoot, "var/run/nri/nri.sock")))
+	if !s.options.StartGate {
+		return ErrStartGateNotEnabled
+	}
+	return s.recordStartGateEnable(s.enableRecordedNRIStartGate(ctx, linuxHandleSyscalls, filepath.Join(host.HostRoot, "proc"), filepath.Join(host.HostRoot, "var/run/nri/nri.sock")))
 }
 
 // recordStartGateEnable keeps an enable failure: the gate was meant to be
-// on (EnableNRIStartGate was called in a build that has it), so it is
-// reported Unavailable with this error (startGateConn), never as gate off.
+// on (EnableNRIStartGate was called with sandboxPolicyStartGateEnabled set,
+// in a build that has the gate), so a failure of any step after the key
+// check (a prerequisite, the record write, the enable) is reported
+// Unavailable with this error (startGateConn), never as gate off. The
+// build and key refusals before it are the gate off: they are not kept.
 func (s *Service) recordStartGateEnable(err error) error {
 	if err != nil {
 		msg := "start gate not enabled: " + err.Error()
@@ -401,7 +419,27 @@ func (s *Service) recordStartGateEnable(err error) error {
 	return err
 }
 
-func (s *Service) enableNRIStartGate(ctx context.Context, sys handleSyscalls, procRoot, socket string) error {
+// enableRecordedNRIStartGate is EnableNRIStartGate after the build and key
+// checks: the prerequisites, then the record, then the gate.
+func (s *Service) enableRecordedNRIStartGate(ctx context.Context, sys handleSyscalls, procRoot, socket string) error {
+	if _, err := s.startGatePrerequisites(procRoot); err != nil {
+		return err
+	}
+	// From here on a Strict mark may be pinned, and a later run (the key
+	// or the feature off) must keep the sets.
+	if err := writeStartGateRecord(); err != nil {
+		return err
+	}
+	return s.enableNRIStartGate(ctx, sys, procRoot, socket)
+}
+
+// startGatePrerequisites are the start gate's checks that have no side
+// effect and fail the same way on every attempt: the exemption annotation
+// key is a qualified name, a section with the pod informers, a backend
+// with NRI sync state, and a procfs of node-agent's own PID namespace at
+// procRoot. A node that fails one gets no start gate record. It returns
+// the backend's NRI sync state.
+func (s *Service) startGatePrerequisites(procRoot string) (nriSyncer, error) {
 	if key := s.options.StartGateExemptionAnnotation; key != "" {
 		// An annotation key the API server rejects is a misconfiguration:
 		// no gate, so the runtime refuses what it requires the plugin for.
@@ -409,19 +447,27 @@ func (s *Service) enableNRIStartGate(ctx context.Context, sys handleSyscalls, pr
 		// /container.<name> forms could never be set (exk review LOW-3).
 		for _, k := range []string{key, key + "/pod"} {
 			if errs := validation.IsQualifiedName(k); len(errs) != 0 {
-				return fmt.Errorf("start gate: exemption annotation %q: %q is not a qualified name: %s", key, k, strings.Join(errs, "; "))
+				return nil, fmt.Errorf("start gate: exemption annotation %q: %q is not a qualified name: %s", key, k, strings.Join(errs, "; "))
 			}
 		}
 	}
 	if s.Controller == nil || s.pods == nil || s.namespaces == nil {
-		return errors.New("start gate: needs a privilege, network or file section (the pod informers)")
+		return nil, errors.New("start gate: needs a privilege, network or file section (the pod informers)")
 	}
 	syncer, ok := s.backend.(nriSyncer)
 	if !ok {
-		return errors.New("start gate: the backend has no NRI sync state")
+		return nil, errors.New("start gate: the backend has no NRI sync state")
 	}
 	if err := HostPIDNamespace(procRoot); err != nil {
-		return fmt.Errorf("start gate: %w", err)
+		return nil, fmt.Errorf("start gate: %w", err)
+	}
+	return syncer, nil
+}
+
+func (s *Service) enableNRIStartGate(ctx context.Context, sys handleSyscalls, procRoot, socket string) error {
+	syncer, err := s.startGatePrerequisites(procRoot)
+	if err != nil {
+		return err
 	}
 	s.setCgroupWatermark(func(pid uint32) ([]byte, error) { return igbackend.ReadHostProcessCgroup(procRoot, pid) })
 	n := s.newNRIGate(syncer, procRoot)
@@ -998,7 +1044,6 @@ func (n *nriGate) ClassificationSeq(ctx context.Context) sandboxpolicy.Seq {
 // lock (L2, taken here on the first attempt that can), and no authorized
 // fence retirement lifted the sections' pinned sets (sectionsLifted: the
 // release is being uninstalled, and a mark would not outlive node-agent).
-// The build constant keeps the gate off until S9.
 func (n *nriGate) Registration() error {
 	if n.gate == nil || n.s.gate.Load() != n.gate {
 		return errors.New("the pod gate is not enabled")

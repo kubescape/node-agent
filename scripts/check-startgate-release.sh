@@ -2,13 +2,15 @@
 #
 # check-startgate-release.sh
 #
-# Release gate for the NRI start gate (pkg/sandboxpolicy/startgate). The
-# start gate must not be runnable in a published image before its
-# qualification slice (S9) merges: the Go constant startGateBuildable is
-# false, and the test-only build tag startgate_vmtest (which sets it true)
-# must never reach a release build. This script is the pipeline half of
-# that rule. build/Dockerfile runs it on the binaries the image ships, in
-# the builder stage, before they are copied into the image.
+# Release gate for the NRI start gate (pkg/sandboxpolicy/startgate). Since
+# S9 the start gate is in release builds (the Go constant startGateBuildable
+# is true) and is opt-in: node-agent runs it only with the configuration key
+# sandboxPolicyStartGateEnabled, which defaults to false. This script is the
+# pipeline half of that rule. build/Dockerfile runs it on the binaries the
+# image ships, in the builder stage, before they are copied into the image.
+# A release build must still never carry the test-only build tag
+# startgate_vmtest: the tag selected the S5/S6 VM test builds, and a build
+# that names it is a test recipe, not a release.
 #
 # Usage:
 #   scripts/check-startgate-release.sh [--binaries-only]
@@ -30,23 +32,27 @@
 # It fails (exit 1) when:
 #   1. --tags, or every start-gate binary, is missing;
 #   2. the declared tags, or GOFLAGS, carry startgate_vmtest;
-#   3. a binary's own content says the gate is buildable:
-#      - it contains the marker kubescape-startgate-buildable=true
+#   3. a binary's own content does not match the source tree:
+#      - pkg/sandboxpolicy/startgate/buildable.go does not declare exactly
+#        one `const startGateBuildable = true|false` (the expected marker), or
+#      - a start-gate binary lacks the marker
+#        kubescape-startgate-buildable=<that value>, or carries the other one
 #        (pkg/sandboxpolicy/startgate buildMarker, derived at compile time
 #        from startGateBuildable; it survives -ldflags='-s -w' and cross
 #        builds), or
-#      - a start-gate binary lacks the marker kubescape-startgate-buildable=false,
-#        or a --without-startgate binary carries either marker, or
+#      - a --without-startgate binary carries either marker, or
 #      - its recorded -tags (go version -m) differ from the ones declared
 #        for it or carry startgate_vmtest, or its build info cannot be read;
 #   4. (tree) under each start-gate binary's declared tags,
-#      pkg/sandboxpolicy/startgate does not compile buildable.go, or
-#      compiles buildable_vmtest.go, or buildable.go does not declare
-#      `const startGateBuildable = false`;
-#   5. (tree) under each start-gate binary's declared tags,
-#      startgate.Buildable() is not proven false at run time
-#      (TestS5DefaultBuildNeverDials must run and pass).
-# S9 is the only change allowed to relax this script.
+#      pkg/sandboxpolicy/startgate does not compile buildable.go, buildable.go
+#      has a build constraint, or another file declares startGateBuildable
+#      (no tag may swap the constant);
+#   5. (tree) under each start-gate binary's declared tags, the start gate is
+#      not proven off by default: the config tests
+#      (TestSandboxStartGateDefaultOff, TestSandboxStartGateRequiresSandboxPolicy)
+#      and the key-off tests (TestS5GateOffEnableChangesNothing,
+#      TestS6DefaultBuildBehavesAsMain, TestS9RecordNeverRan) must run and
+#      pass.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 fail=0
@@ -92,16 +98,24 @@ for t in "${declared[@]}"; do
 	*startgate_vmtest*) bad "the release build carries the test-only tag startgate_vmtest (tags [$t], GOFLAGS [$(go env GOFLAGS)])" ;;
 	esac
 done
-TRUE=kubescape-startgate-buildable=true
-FALSE=kubescape-startgate-buildable=false
+SRC=pkg/sandboxpolicy/startgate/buildable.go
+expect=$(sed -nE 's/^const startGateBuildable = (true|false)$/\1/p' "$SRC" 2>/dev/null)
+case "$expect" in
+true) other=false ;;
+false) other=true ;;
+*) bad "$SRC does not declare exactly one const startGateBuildable = true|false [$expect]"; expect=unknown other=unknown ;;
+esac
+MARK=kubescape-startgate-buildable=$expect
+OTHER=kubescape-startgate-buildable=$other
+echo "expected start-gate marker: $MARK"
 checkbin() { # binary, links the start gate (1) or not (0), declared tags
 	local bin=$1 links=$2 want=$3 info got
 	[ -f "$bin" ] || { bad "$bin: no such binary"; return; }
-	if grep -q -a -F "$TRUE" "$bin"; then bad "$bin carries $TRUE: the start gate is buildable in it"; fi
 	if [ "$links" = 1 ]; then
-		grep -q -a -F "$FALSE" "$bin" || bad "$bin lacks $FALSE: it does not prove the start gate is off"
+		grep -q -a -F "$MARK" "$bin" || bad "$bin lacks $MARK: it was not built from this tree's start gate constant"
+		if grep -q -a -F "$OTHER" "$bin"; then bad "$bin carries $OTHER: it does not match this tree's start gate constant"; fi
 	else
-		if grep -q -a -F "$FALSE" "$bin"; then bad "$bin was declared without the start gate but links it"; fi
+		if grep -q -a -F "kubescape-startgate-buildable=" "$bin"; then bad "$bin was declared without the start gate but links it"; fi
 	fi
 	if ! info=$(go version -m "$bin" 2>&1); then
 		bad "$bin: cannot read its build info: $info"
@@ -118,11 +132,19 @@ for i in "${!without[@]}"; do checkbin "${without[$i]}" 0 "${withoutTags[$i]}"; 
 	files=$(go list -tags "$want" -f '{{join .GoFiles " "}}' ./pkg/sandboxpolicy/startgate) || bad "go list failed"
 	echo "startgate files under tags [$want]: $files"
 	case " $files " in *" buildable.go "*) ;; *) bad "buildable.go is not compiled" ;; esac
-	case " $files " in *" buildable_vmtest.go "*) bad "buildable_vmtest.go is compiled" ;; esac
-	grep -qx 'const startGateBuildable = false' pkg/sandboxpolicy/startgate/buildable.go || bad "buildable.go does not declare the constant false"
-	out=$(go test -count=1 -tags "$want" -v -run '^TestS5DefaultBuildNeverDials$' ./pkg/sandboxpolicy/startgate/ 2>&1) || bad "go test failed under tags [$want]"
-	echo "$out" | grep -E -- '^(--- |ok|FAIL)' || true
-	echo "$out" | grep -q -- '^--- PASS: TestS5DefaultBuildNeverDials ' || bad "startgate.Buildable() is not proven false under tags [$want]"
+	if grep -q '^//go:build' "$SRC"; then bad "$SRC has a build constraint"; fi
+	decl=$(grep -l -E '^const startGateBuildable[[:space:]]*=' pkg/sandboxpolicy/startgate/*.go)
+	[ "$decl" = "$SRC" ] || bad "startGateBuildable is declared in [${decl//$'\n'/ }], not only in $SRC"
+	for run in './pkg/config/ ^(TestSandboxStartGateDefaultOff|TestSandboxStartGateRequiresSandboxPolicy)$' \
+		'./pkg/sandboxpolicy/integration/ ^(TestS5GateOffEnableChangesNothing|TestS6DefaultBuildBehavesAsMain|TestS9RecordNeverRan)$'; do
+		pkg=${run%% *} re=${run#* }
+		out=$(go test -count=1 -tags "$want" -v -run "$re" "$pkg" 2>&1) || bad "go test $pkg failed under tags [$want]"
+		echo "$out" | grep -E -- '^(--- |ok|FAIL)' || true
+		# shellcheck disable=SC2016 # the characters to delete, not an expansion
+		for name in $(echo "$re" | tr -d '^$()' | tr '|' ' '); do
+			echo "$out" | grep -q -- "^--- PASS: $name " || bad "the start gate is not proven off by default under tags [$want]: $name did not pass"
+		done
+	done
 done < <(printf '%s\n' "${binTags[@]}" | sort -u)
-[ $fail -eq 0 ] && echo "PASS: no release binary can run the start gate"
+[ $fail -eq 0 ] && echo "PASS: the release binaries match the start gate constant, and the gate is off by default"
 exit $fail

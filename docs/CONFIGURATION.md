@@ -525,6 +525,16 @@ Batches alerts for efficient transmission:
 
 See [ALERT_BULKING.md](ALERT_BULKING.md) for detailed documentation.
 
+### Sandbox policy NRI start gate
+
+The NRI start gate binds a Selected pod's exec section before its containers start (containerd NRI). It is opt-in and needs `sandboxPolicyEnabled`; a configuration that sets it without `sandboxPolicyEnabled` is refused at start:
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `sandboxPolicyStartGateEnabled` | bool | `false` | Run the NRI start gate. When it is enabled, running Strict pods without exact bindings go from unjudged to `EPERM`, and only an authorized fence retirement removes the sections' pinned sets. Once the gate ran, a node record keeps that cleanup rule after the key or the feature is turned off, until that retirement or a reboot |
+
+See [features/sandbox-policy.md](features/sandbox-policy.md#enabling-the-start-gate) for the rollout notes.
+
 ### Sandbox policy gateway redirect
 
 Redirects every TCP connection of a bound pod, in-cluster destinations included, into the node's sandbox gateway. Only loopback, unspecified and link-local destinations, the gateway listener, the pod's bypass annotation (`docs/features/sandbox-gateway-bypass.md`) and mesh proxy containers go direct. It needs `sandboxPolicyEnabled` and a host bpffs:

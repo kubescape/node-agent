@@ -128,6 +128,7 @@ type Config struct {
 	EnablePartialProfileGeneration bool                                 `mapstructure:"partialProfileGenerationEnabled"`
 	EnableMetricsExporter          bool                                 `mapstructure:"prometheusExporterEnabled"`
 	EnableSandboxPolicy            bool                                 `mapstructure:"sandboxPolicyEnabled"`
+	SandboxPolicyStartGateEnabled  bool                                 `mapstructure:"sandboxPolicyStartGateEnabled"`
 	SandboxPolicyDebugExport       bool                                 `mapstructure:"sandboxPolicyDebugExport"`
 	SandboxPolicyImage             string                               `mapstructure:"sandboxPolicyImage"`
 	SandboxPolicyPrivilegeImage    string                               `mapstructure:"sandboxPolicyPrivilegeImage"`
@@ -401,6 +402,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetOptions(viper.KeyDelimiter("::"))
 
 	viper.SetDefault("sandboxPolicyEnabled", false)
+	viper.SetDefault("sandboxPolicyStartGateEnabled", false)
 	viper.SetDefault("sandboxPolicyGatewayEnabled", false)
 	viper.SetDefault("sandboxPolicyGatewayListenPort", 18443)
 	viper.SetDefault("sandboxPolicyGatewayHealthPort", 18444)
@@ -559,6 +561,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 
 	if config.SandboxPolicyGateway.Enabled && !config.EnableSandboxPolicy {
 		return Config{}, fmt.Errorf("sandboxPolicyGatewayEnabled requires sandboxPolicyEnabled")
+	}
+	if config.SandboxPolicyStartGateEnabled && !config.EnableSandboxPolicy {
+		return Config{}, fmt.Errorf("sandboxPolicyStartGateEnabled requires sandboxPolicyEnabled")
 	}
 	// The deprecated deny key is resolved first, so a list that is ignored is not validated.
 	deniedSet := viper.InConfig("sandboxPolicyGatewayProxyDeniedCIDRs")

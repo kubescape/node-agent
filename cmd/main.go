@@ -625,17 +625,19 @@ func main() {
 				OnError:   func(err error) { logger.L().Ctx(ctx).Error("sandbox policy service diagnostic", helpers.Error(err)) },
 				OnWarning: func(err error) { logger.L().Ctx(ctx).Warning("sandbox policy configuration", helpers.Error(err)) },
 				Metrics:   metricsProvider,
+				StartGate: cfg.SandboxPolicyStartGateEnabled,
 			})
 			if sandboxErr != nil {
 				logger.L().Ctx(ctx).Fatal("creating sandbox policy service", helpers.Error(sandboxErr))
 			}
 			dWatcher.AddAdaptor(service)
-			// The NRI start gate: dead code until S9 flips the build
-			// constant (startgate.Buildable). Enabled once, before Start.
-			// On a failure node-agent runs without it and never registers
-			// (a runtime that requires the plugin refuses creates); the
-			// service reports the gate Unavailable with the error.
-			if startgate.Buildable() {
+			// The NRI start gate: opt-in (sandboxPolicyStartGateEnabled,
+			// default false). Enabled once, before Start. On a failure
+			// node-agent runs without it and never registers (a runtime
+			// that requires the plugin refuses creates); the service
+			// reports the gate Unavailable with the error, and claims no
+			// start-gate protection.
+			if startgate.Buildable() && cfg.SandboxPolicyStartGateEnabled {
 				if err := service.EnableNRIStartGate(ctx); err != nil {
 					logger.L().Ctx(ctx).Error("enabling the sandbox start gate", helpers.Error(err))
 				}
@@ -646,8 +648,9 @@ func main() {
 			sandboxService = service
 		}, sandboxTracerDelayBound)
 	} else if err := sandboxintegration.RemoveRestartPinsFeatureOff(); errors.Is(err, sandboxintegration.ErrRestartPinsKept) {
-		// With the start gate built, only an authorized fence retirement
-		// lifts a previous run's pinned sets.
+		// The start gate ran on this node since boot (its record on the
+		// bpffs): only an authorized fence retirement lifts a previous
+		// run's pinned sets.
 		logger.L().Ctx(ctx).Warning("sandbox policy off: restart pins kept", helpers.Error(err))
 	} else if err != nil {
 		// A previous run with the feature on may have left enforcement pinned.

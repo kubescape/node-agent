@@ -15,8 +15,12 @@ Disabled by default:
 
 ```json
 {"sandboxPolicyEnabled": false,
- "sandboxPolicyContainerdSocket": ""}
+ "sandboxPolicyContainerdSocket": "",
+ "sandboxPolicyStartGateEnabled": false}
 ```
+
+`sandboxPolicyStartGateEnabled` turns on the NRI start gate and needs
+`sandboxPolicyEnabled`; see [Enabling the start gate](#enabling-the-start-gate).
 
 The exec engine runs the product image compiled into the agent (in
 `tracers.tar`, built from the pinned IG revision); configuration never selects
@@ -668,6 +672,17 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   `ExecBindingCapacityExhausted` (the safe direction). Coverage returns when
   the container restarts (a new cgroup binds afresh); the binding is removed
   when the container ends.
+- **Strict containers that ran before node-agent stopped.** Once node-agent
+  has stopped (killed, or its DaemonSet deleted without an authorized fence
+  retirement), the next node-agent run does not rebind a Strict container
+  that was already running: a running container with children cannot be
+  adopted (a refused root-task adoption, above). The exec restart fence's
+  Strict fallback then refuses every exec in it with `EPERM`, allowed paths
+  included; recreating the pod ends this. Its policy reports
+  `ProtectionUnconfirmed`. Pods created after the restart are enforced per
+  policy. This fails closed: nothing in such a container runs unjudged. An
+  authorized fence retirement (an uninstall) is different: it lifts the
+  fence, and the container's execs then run without exec enforcement.
 - Node Ready (`NodeEnforcer.Ready`) fails on startup or attach receipts, the
   reaper, the witnesses (credit at exit, exec capsule, birth park, facts), a
   fail-closed NotReady or Unknown window, a refused Strict namespace, and
@@ -1541,16 +1556,28 @@ only over-enforces; fix the policy to let them go.
   read checks the set directories again). A rolling update, an eviction
   or a crash keeps the DaemonSet, so the pins stay. When neither the read nor
   the watch knows, the pins stay (fail closed).
-- **Cleanup with the NRI start gate built.** The rules above are those of
-  every release build. In a build with the start gate (the build constant
-  `startgate.Buildable`; today only the test-only `startgate_vmtest` tag, and
-  release builds from S9 on), the privilege, network and file sections'
-  pinned sets may hold a Strict pending mark, so only an authorized
-  uninstall removes them. The HTTP gateway redirect's pins are not a section
+- **Cleanup with the NRI start gate enabled.** The rules above apply on a
+  node that has not run the start gate since it booted (the default). They
+  change while `sandboxPolicyStartGateEnabled` is set (see
+  [Enabling the start gate](#enabling-the-start-gate)), and also while the
+  node holds the **start gate record**: the directory
+  `/sys/fs/bpf/kubescape-sandbox/start-gate-ran` on the host's bpffs.
+  node-agent writes it before the gate can mark anything, so it is there whenever a
+  Strict pending mark may have been pinned. Like the pinned sets, it outlives
+  node-agent's restarts, crashes and uninstalls, and it goes on a reboot.
+  Only the authorized lift below removes it, after it verified that no
+  section set is left. So turning the key, or the whole feature, off after
+  the gate ran keeps the rules below until that lift or a reboot. A record
+  that cannot be read (any error other than "does not exist") counts as
+  present. Without a host bpffs nothing is pinned, and the rules above
+  apply. While the rules below apply, the privilege, network and file
+  sections' pinned sets may hold a Strict pending mark, so only an
+  authorized uninstall removes them. The HTTP gateway redirect's pins are not a section
   (the start gate never covers HTTP): they are removed as before, on the
   feature off and on every uninstall.
-  - With the feature off, node-agent keeps the section sets at start and
-    logs "restart pins kept".
+  - With the feature off (the key is then off too, so only the record
+    applies), node-agent keeps the section sets at start and logs "restart
+    pins kept".
   - A section whose image is unset keeps them too. Its status is still
     `<Section>NotConfigured`, and the start gate treats the section like an
     unavailable one whose sets were kept: it cannot clear a previous run's
@@ -1635,10 +1662,48 @@ Not covered:
 
 ## NRI start gate: exec bound before the container starts
 
-The NRI start gate is not in release builds (`startgate.Buildable()` is false);
-everything below applies only to builds where it is. A default build is
+The NRI start gate is in release builds and is off by default;
+everything below applies only when it is enabled. With it off, node-agent is
 unchanged: no plugin, no exec bind at start, no prestart registry, and the
 exec lease source refuses a task that is not Running, as before.
+
+### Enabling the start gate
+
+Set `sandboxPolicyStartGateEnabled: true` (default `false`). It requires
+`sandboxPolicyEnabled`: the configuration is refused at start without it.
+With the key unset, node-agent never creates the plugin or dials NRI, the
+status lists no start-gate state. The sections' pinned sets follow the
+cleanup rules of a node without the gate only while no start gate record
+remains from an earlier run with the key set; with one, they follow
+"Cleanup with the NRI start gate enabled" until an authorized fence
+retirement removes it, or the node reboots. With the key set, node-agent
+enables the gate once, before the sandbox service starts. If that fails (for
+example, `/host/proc` is not a procfs of node-agent's PID namespace),
+node-agent logs "enabling the sandbox start gate" at Error level and runs
+without the gate: it never registers with NRI, and the status claims no
+start-gate protection. node-agent first runs the checks that cannot pass
+later on the same node (a privilege, network or file section, and the
+`/host/proc` check above); a node that fails them gets no record. Then,
+before anything that can mark a pod, it writes the node's start gate record;
+if it cannot (no host bpffs, or the write fails), it does not enable the
+gate. The key turns on the cleanup rules of
+"Cleanup with the NRI start gate enabled" in
+[Node-agent restart](#node-agent-restart-privilege-network-and-file-sections)
+from the start, whether or not the gate then starts; the record keeps them
+on: turning the key off later does not turn them off until an authorized
+fence retirement lifts the sections, or the node reboots.
+
+**Rollout note: running Strict pods.** When the gate is enabled, its first
+NRI `Synchronize` marks the pods already running on the node that a Strict
+policy selects. A container of such a pod without an exact binding (one the
+controller has not bound to its own entry) was unjudged before: its execs
+and the sections' checks ran without a Strict verdict. With the gate, the
+pod's Strict pending mark covers it, and what Strict denies fails with
+`EPERM`, until an entry of equal or stricter class is committed for it.
+Before enabling the gate on a node, check that its Strict policies bind
+every container they select, or move those policies to Audit first.
+
+### The exec bind at StartContainer
 
 containerd creates a container's task, calls the NRI `StartContainer` hook
 with the init's host PID, and only then starts the task. At `StartContainer`
@@ -1799,9 +1864,13 @@ without it. Set `sandboxPolicyStartGateExemptionAnnotation` to the runtime's
 NRI default validator `tolerate_missing_plugins_annotation` (containerd:
 `[plugins.'io.containerd.nri.v1.nri'.default_validator]`). The two must be
 equal: neither has a default, and the plugin cannot read the runtime's
-setting. Empty (the default): no pod is exempt. The gate refuses, and does
-not register, a value whose `<key>/pod` form is not a valid annotation key (a
-Kubernetes qualified name). The key must therefore be a DNS subdomain. The
+setting. Empty (the default): no pod is exempt. It is read only with
+`sandboxPolicyStartGateEnabled` set. The gate refuses, and does not register,
+a value whose `<key>/pod` form is not a valid annotation key (a Kubernetes
+qualified name): that check comes before the start gate record is written, so
+a bad key writes no record (a record from an earlier run stays, and the lift
+rules stay gated), and the gate is reported `Unavailable` with the error. The
+key must therefore be a DNS subdomain. The
 container form `<key>/container.<name>` can be set only for a container name
 of 53 characters or fewer, because the part after the slash (`container.` and
 the name) is capped at 63. A longer-named container can be exempted only by a
@@ -1853,10 +1922,12 @@ the CNI, kube-proxy, CoreDNS, CSI node plugins and static pods) by admission.
 
 ### Start gate connection: status, node label and metrics
 
-All of this applies only while the start gate is enabled (owner NRI-Q1): today
-when `startgate.Buildable()` is true and the service's `EnableNRIStartGate` is
-called. With it off, status and metrics are as before (see the stale label
-below). The plugin keeps a connection state (`startgate.Plugin.Connection`,
+All of this applies only while the start gate is enabled (owner NRI-Q1): the
+build always has the gate, and `sandboxPolicyStartGateEnabled` turns it on
+(see [Enabling the start gate](#enabling-the-start-gate)). With the key unset
+the gate is off, and status and metrics are as before (see the stale label
+below). With the key set, a failed enable is not "off": it is reported
+`Unavailable` (below). The plugin keeps a connection state (`startgate.Plugin.Connection`,
 `startgate.ConnTracker`):
 
 | State | When |
@@ -1872,11 +1943,32 @@ for `startgate.RunStartBound` (2 min) plus the grace, then `Unavailable`.
 Every state keeps the last connection, registration or `Synchronize` error. A
 `Synchronize` that completes after its connection closed does not count.
 
-If `EnableNRIStartGate` fails (for example the host `/proc` mount is not
-node-agent's PID namespace), node-agent runs without the gate, and the gate is
+If `EnableNRIStartGate` fails with the key set (any step after the key check:
+an exemption annotation key that is not a qualified name, no section with the
+pod informers, the host `/proc` mount not being node-agent's PID namespace, a
+start gate record that cannot be written, or the enable itself), node-agent
+runs without the gate, and the gate is
 reported `Unavailable` with the enable error: the condition, the Strict
 demotion, the state metric and the `unavailable` label below. It never looks
 like a node with the gate off.
+
+**One unmarkable Strict pod blocks registration node-wide (owner D10(a)).**
+`Synchronize` registers the gate only when it classified every running
+sandbox and marked every Selected one (`startgate.Plugin.Synchronize`). If it
+cannot mark one running Strict pod, for example because the pod's section is
+unavailable while that section's pinned sets are kept, the whole
+`Synchronize` fails ("Synchronize failed for N of M pod sandboxes (D10a, not
+registering)") and the gate does not register. The plugin reconnects with a
+backoff (1 s, doubling up to 30 s), and containerd runs `Synchronize` again on
+each connection. Each attempt fails the same way until that pod is gone or its
+section is available again. Meanwhile, with the plugin in containerd's
+`required_plugins`, containerd refuses every container create on the node
+(`required plugin "10-kubescape-start-gate" not present`). This fails
+closed, and it is node-wide: one such pod stops container creation on the
+whole node. The gate goes `Connecting`, then `Unavailable`. The specific
+reason is in containerd's journal ("failed to synchronize plugin: ..."); the
+gate's `lastError` may show only the connection close that follows (for
+example "ttrpc: server closed"), a known follow-up.
 
 **Status.** The start-gate status writer adds, to every policy's node report
 that is not `Off`:
@@ -1921,8 +2013,9 @@ Forbidden error each minute and the label is not set. Strict workloads can
 require the label with a node affinity; node-agent adds no admission check.
 
 Stale label: the label is not removed when the gate stops. When the sandbox
-policy service starts with the gate not enabled and the Node carries the
-label, node-agent removes it, best effort (a Forbidden patch is logged at
+policy service starts with the gate off (`sandboxPolicyStartGateEnabled`
+unset; a failed enable with the key set is `Unavailable`, not off) and the
+Node carries the label, node-agent removes it, best effort (a Forbidden patch is logged at
 debug level, as a gate-off install may lack the rule). It stays when the
 sandbox policy feature is off, after an uninstall, and while a node-agent
 without this code runs; remove it by hand with
