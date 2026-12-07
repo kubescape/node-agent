@@ -1952,6 +1952,24 @@ reported `Unavailable` with the enable error: the condition, the Strict
 demotion, the state metric and the `unavailable` label below. It never looks
 like a node with the gate off.
 
+**One unmarkable Strict pod blocks registration node-wide (owner D10(a)).**
+`Synchronize` registers the gate only when it classified every running
+sandbox and marked every Selected one (`startgate.Plugin.Synchronize`). If it
+cannot mark one running Strict pod, for example because the pod's section is
+unavailable while that section's pinned sets are kept, the whole
+`Synchronize` fails ("Synchronize failed for N of M pod sandboxes (D10a, not
+registering)") and the gate does not register. The plugin reconnects with a
+backoff (1 s, doubling up to 30 s), and containerd runs `Synchronize` again on
+each connection. Each attempt fails the same way until that pod is gone or its
+section is available again. Meanwhile, with the plugin in containerd's
+`required_plugins`, containerd refuses every container create on the node
+(`required plugin "10-kubescape-start-gate" not present`). This fails
+closed, and it is node-wide: one such pod stops container creation on the
+whole node. The gate goes `Connecting`, then `Unavailable`. The specific
+reason is in containerd's journal ("failed to synchronize plugin: ..."); the
+gate's `lastError` may show only the connection close that follows (for
+example "ttrpc: server closed"), a known follow-up.
+
 **Status.** The start-gate status writer adds, to every policy's node report
 that is not `Off`:
 
