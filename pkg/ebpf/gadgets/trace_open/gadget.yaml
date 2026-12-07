@@ -13,6 +13,11 @@ datasources:
       error_raw:
         annotations:
           columns.hidden: "true"
+      exepath:
+        annotations:
+          columns.hidden: "true"
+          description: Path of the executable of the process that opened the file
+            (its thread group). Empty if unknown
       fd:
         annotations:
           columns.alignment: right

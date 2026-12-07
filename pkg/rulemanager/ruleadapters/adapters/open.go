@@ -55,6 +55,7 @@ func (c *OpenAdapter) SetFailureMetadata(failure types.RuleFailure, enrichedEven
 			Gid:  openEvent.GetGid(),
 			PID:  pid,
 			Uid:  openEvent.GetUid(),
+			Path: openEvent.GetExePath(),
 		},
 		ContainerID: openEvent.GetContainerID(),
 	}

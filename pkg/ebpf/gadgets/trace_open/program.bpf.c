@@ -31,6 +31,10 @@ struct event {
 	 * namespace, i.e. the number the process sees for itself in /proc.
 	 * 0 when unknown. */
 	__u32 nspid;
+	/* Path of the executable of the thread group (current->mm->exe_file),
+	 * read when the open happens. Empty when unknown (kernel thread, read
+	 * failure). */
+	char exepath[GADGET_PATH_MAX];
 
 	gadget_errno error_raw;
 	__u32 fd;
@@ -113,6 +117,27 @@ static __always_inline __u32 current_ns_tgid(void)
 	return upid.nr;
 }
 
+/* read_current_exepath writes the path of current->mm->exe_file into buf.
+ * mm and exe_file are shared by every thread of the process, so a worker
+ * thread reports the program's binary, not a per-thread name. On failure,
+ * buf is left empty so userspace sees "unknown".
+ */
+static __always_inline void read_current_exepath(char *buf)
+{
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	struct file *exe_file = BPF_CORE_READ(task, mm, exe_file);
+	char *c_path;
+
+	buf[0] = '\0';
+	if (!exe_file)
+		return;
+	c_path = get_path_str(&exe_file->f_path);
+	if (!c_path)
+		return;
+	if (bpf_probe_read_kernel_str(buf, GADGET_PATH_MAX, c_path) <= 0)
+		buf[0] = '\0';
+}
+
 static __always_inline int trace_exit(struct syscall_trace_exit *ctx)
 {
 	struct event *event;
@@ -166,6 +191,7 @@ static __always_inline int trace_exit(struct syscall_trace_exit *ctx)
 	/* event data */
 	gadget_process_populate(&event->proc);
 	event->nspid = current_ns_tgid();
+	read_current_exepath(event->exepath);
 	/* trace_open is a tracepoint gadget: OTel symbolization is not available
 	 * for tracepoint programs, but the plain user stack is still collected
 	 * and symbolized by the symbol-table symbolizer.

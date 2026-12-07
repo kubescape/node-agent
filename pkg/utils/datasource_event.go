@@ -480,6 +480,16 @@ func (e *DatasourceEvent) GetEventType() EventType {
 }
 
 func (e *DatasourceEvent) GetExePath() string {
+	if e.EventType == OpenEventType {
+		// trace_open images built before the field existed lack it: report
+		// "" (unknown) without logging, like GetNsPID.
+		acc := e.localFieldAccessor("exepath")
+		if acc == nil {
+			return ""
+		}
+		exepath, _ := acc.String(e.Data)
+		return NormalizePath(exepath)
+	}
 	exepath, _ := e.getFieldAccessor("exepath").String(e.Data)
 	return NormalizePath(exepath)
 }

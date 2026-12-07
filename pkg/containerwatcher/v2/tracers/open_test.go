@@ -18,6 +18,7 @@ func TestOpenFields(t *testing.T) {
 		"open": {
 			"dfd",
 			"error_raw",
+			"exepath",
 			"fd",
 			"flags_raw",
 			"fname",
