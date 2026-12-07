@@ -73,6 +73,14 @@ func TestGenericRuleFailure_GettersAndSetters(t *testing.T) {
 	failure.SetSourceContext(contextdetection.Kubernetes)
 	assert.Equal(t, contextdetection.Kubernetes, failure.GetSourceContext())
 
+	assert.Nil(t, failure.GetCI())
+	ci := &armotypes.CIIdentity{
+		Provider: armotypes.CIProviderGitHub,
+		GitHub:   &armotypes.GitHubCIIdentity{RunnerName: "runner-1", RunID: 42, Attempt: 1, Job: "build"},
+	}
+	failure.SetCI(ci)
+	assert.Equal(t, ci, failure.GetCI())
+
 	httpAlert := armotypes.HttpRuleAlert{
 		SourcePodInfo: armotypes.RuntimeAlertK8sDetails{
 			ClusterName: "prod-cluster",

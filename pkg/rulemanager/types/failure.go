@@ -27,6 +27,10 @@ type GenericRuleFailure struct {
 	Extra                  any
 	IsTriggerAlert         bool
 	SourceContext          contextdetection.EventSourceContext
+	// CI is the CI job context of the alerting workload, set by an enricher when it
+	// knows it (for example a CI runner pod), nil otherwise. It is copied to
+	// RuntimeAlert.CI as sent; the receiver must treat it as unverified.
+	CI *armotypes.CIIdentity
 }
 
 type RuleFailure interface {
@@ -85,6 +89,10 @@ type RuleFailure interface {
 	SetIsTriggerAlert(isTriggerAlert bool)
 	// Set Source Context
 	SetSourceContext(sourceContext contextdetection.EventSourceContext)
+	// Get CI job context, nil when not known
+	GetCI() *armotypes.CIIdentity
+	// Set CI job context
+	SetCI(ci *armotypes.CIIdentity)
 }
 
 func (rule *GenericRuleFailure) GetBaseRuntimeAlert() armotypes.BaseRuntimeAlert {
@@ -201,4 +209,12 @@ func (rule *GenericRuleFailure) GetSourceContext() contextdetection.EventSourceC
 
 func (rule *GenericRuleFailure) SetSourceContext(sourceContext contextdetection.EventSourceContext) {
 	rule.SourceContext = sourceContext
+}
+
+func (rule *GenericRuleFailure) GetCI() *armotypes.CIIdentity {
+	return rule.CI
+}
+
+func (rule *GenericRuleFailure) SetCI(ci *armotypes.CIIdentity) {
+	rule.CI = ci
 }
