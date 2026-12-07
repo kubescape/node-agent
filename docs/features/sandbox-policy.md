@@ -1801,8 +1801,12 @@ NRI default validator `tolerate_missing_plugins_annotation` (containerd:
 equal: neither has a default, and the plugin cannot read the runtime's
 setting. Empty (the default): no pod is exempt. The gate refuses, and does
 not register, a value whose `<key>/pod` form is not a valid annotation key (a
-Kubernetes qualified name). The key must therefore be a DNS subdomain, so all
-three forms below can be set. Node-agent logs the effective key at Info when
+Kubernetes qualified name). The key must therefore be a DNS subdomain. The
+container form `<key>/container.<name>` can be set only for a container name
+of 53 characters or fewer, because the part after the slash (`container.` and
+the name) is capped at 63. A longer-named container can be exempted only by a
+pod form. The API server rejects its container form. With no such annotation,
+the gate, like the validator, falls through to `<key>/pod` and `<key>`. Node-agent logs the effective key at Info when
 the gate is enabled ("sandbox start gate enabled", `exemptionAnnotation`, or
 `none`). Compare it with the runtime's setting.
 
@@ -1835,6 +1839,13 @@ present decides.
   the pod mark would judge that container.
 - An exempt container is still refused while the pod holds a Strict mark,
   from this run or the previous one.
+- A pod-level decision (the sandbox, and the reclassification of a pod the
+  refresh has not bound) counts the pod as exempt only when no container form
+  overrides the pod form with anything but true. A pod with `<key>/pod: true`
+  and `<key>/container.app: false` is classified as if it carried no
+  exemption: it is marked, and its mark stays while a policy selects it. Its
+  other containers are then refused under a Strict mark, as container-form
+  exemptions are. The mark goes when no policy selects the pod.
 
 Anyone who can set the annotation also bypasses the runtime's own
 required-plugin check. Restrict it to the bootstrap inventory (node-agent,
