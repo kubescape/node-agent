@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
@@ -11,6 +12,7 @@ import (
 	mapset "github.com/deckarep/golang-set/v2"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	containerutilsTypes "github.com/inspektor-gadget/inspektor-gadget/pkg/container-utils/types"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/socketenricher"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime/local"
@@ -91,6 +93,9 @@ type ContainerWatcher struct {
 	workerPool      *ants.PoolWithFunc
 	workerChan      chan *events.EnrichedEvent // Channel for worker pool invocation
 	ebpfDropCounter metric.Int64Counter
+	// ebpfDropped counts the worker_channel_full drops written to ebpfDropCounter.
+	// Queue overflow is counted by orderedEventQueue.DroppedTotal instead.
+	ebpfDropped atomic.Uint64
 
 	// Third party components
 	thirdPartyTracersInitializers mapset.Set[containerwatcher.CustomTracerInitializer]
@@ -645,6 +650,46 @@ func (cw *ContainerWatcher) workerPoolLoop() {
 	}
 }
 
+// EbpfEventsDroppedAsOf returns the node-wide number of eBPF events lost since
+// the agent process started, and the time up to which that number is complete.
+//
+// The number adds up: samples the kernel ring or perf buffer lost (reported by
+// inspektor-gadget through ReportLostData into datasource.LostDataTotal),
+// ordered-queue overflow, worker-channel overflow and lost samples carried on
+// events (profile_drop). The last three are counted when the loss reaches
+// node-agent: profile_drop samples when the tracer hands the event to the
+// ordered queue, before it waits there or is dropped or filtered. asOf does not
+// cover profile_drop: an event that carries a loss from before asOf can still
+// be unread or on its way to the queue. Today no event carries one (the pinned
+// inspektor-gadget fork returns 0 from every Data.LostSampleCount, see
+// TestDatasourceEventCarriesNoLostSamples), so profile_drop is always 0; a
+// source that sets it must hold datasource.LostDataCheckedAt, as perf buffer
+// tracers do.
+//
+// Ring buffer loss is counted when inspektor-gadget polls its lost sample map,
+// about once a second. asOf is the earlier of the time taken at the start of
+// the call and datasource.LostDataCheckedAt(), both read before the counters,
+// so every loss before asOf is in the number. Perf buffer loss is only known
+// when its reader reaches it, so while a perf buffer tracer runs, or after one
+// ran, asOf is the zero time: no moment is covered. A stopped ring buffer
+// tracer holds asOf at or before its last poll until its gadget instance is
+// closed and a last poll after the detach of its programs succeeds; if that
+// poll fails, for the rest of the process.
+//
+// It counts every container on the node or none, is never reset, and does not
+// include events dropped only for missing container attribution. Read-only.
+func (cw *ContainerWatcher) EbpfEventsDroppedAsOf() (uint64, time.Time) {
+	asOf := time.Now()
+	if checked := datasource.LostDataCheckedAt(); checked.Before(asOf) {
+		asOf = checked
+	}
+	n := datasource.LostDataTotal() + cw.ebpfDropped.Load()
+	if cw.orderedEventQueue != nil {
+		n += cw.orderedEventQueue.DroppedTotal() + cw.orderedEventQueue.CarriedLostTotal()
+	}
+	return n, asOf
+}
+
 // accountQueueDrops applies the drops recorded by the ordered queue's
 // producer-side overflow path: it updates the dropped-events metric and marks
 // each affected container's profile as partial.
@@ -705,6 +750,7 @@ func (cw *ContainerWatcher) enrichAndProcess(entry EventEntry) {
 			logger.L().Ctx(context.Background()).Warning("ContainerWatcher - Worker channel full, dropping event",
 				helpers.String("eventType", string(entry.EventType)),
 				helpers.String("containerID", entry.ContainerID))
+			cw.ebpfDropped.Add(1)
 			cw.ebpfDropCounter.Add(context.Background(),
 				1,
 				metric.WithAttributes(

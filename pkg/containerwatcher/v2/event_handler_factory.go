@@ -336,6 +336,24 @@ func computeEventDedupKey(enrichedEvent *events.EnrichedEvent) (key uint64, ttl 
 	return 0, 0, false
 }
 
+// lostSampleCounter is implemented by events that carry the number of samples
+// lost before them, such as utils.DatasourceEvent.
+type lostSampleCounter interface {
+	LostSampleCount() uint64
+}
+
+// lostSamples returns the number of samples ev reports as lost: its
+// LostSampleCount when it has one, else 1, because HasDroppedEvents only says
+// that at least one sample was lost.
+func lostSamples(ev utils.K8sEvent) uint64 {
+	if c, ok := ev.(lostSampleCounter); ok {
+		if n := c.LostSampleCount(); n > 0 {
+			return n
+		}
+	}
+	return 1
+}
+
 // ProcessEvent processes an event through all registered handlers
 func (ehf *EventHandlerFactory) ProcessEvent(enrichedEvent *events.EnrichedEvent) {
 	if enrichedEvent.ContainerID == "" {

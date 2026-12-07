@@ -290,3 +290,14 @@ func TestOrderedEventQueue_ConcurrentOverflowAccounting(t *testing.T) {
 	assert.Equal(t, maxSize, queue.Size())
 	assert.Equal(t, int64(workers*perWorker-maxSize), dropped)
 }
+
+func TestOrderedEventQueue_DroppedTotalIsNotDrained(t *testing.T) {
+	q := NewOrderedEventQueue(10*time.Millisecond, 1)
+	q.AddEventDirect(utils.ExecveEventType, &utils.StructEvent{Timestamp: 1}, "kept", 1)
+	q.AddEventDirect(utils.ExecveEventType, &utils.StructEvent{Timestamp: 2}, "c1", 1)
+	q.AddEventDirect(utils.OpenEventType, &utils.StructEvent{Timestamp: 3}, "c2", 1)
+	require.Equal(t, uint64(2), q.DroppedTotal(), "counted by AddEventDirect itself")
+
+	q.DrainDropped(nil)
+	require.Equal(t, uint64(2), q.DroppedTotal(), "DrainDropped must not reset the total")
+}
