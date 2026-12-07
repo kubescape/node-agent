@@ -150,6 +150,10 @@ var (
 //
 //  1. It sets the stop-pinning latch of every section backend, each under
 //     its own lock and with no other lock held, so nothing is pinned after.
+//     Only the owners in s.sectionOwners when it runs are latched; all are
+//     created in NewService today. A backend created lazily later must
+//     check sectionsLifted at its pin sites, or be latched at creation
+//     (FU-S6-1).
 //  2. It removes the sections' pinned sets and state map pins
 //     (RemoveRestartPins of liftedSections). The gateway redirect's pins
 //     stay until shutdown (removePinsOnUninstall).

@@ -206,7 +206,10 @@ and counts it. A refused credential preparation is the one exception user
 space sees: the kernel's `prepare_creds()` and `cred_alloc_blank()` turn the
 hook's refusal into a NULL credential, so the syscall (including a fork)
 fails with `ENOMEM`; an io_uring request under a personality still fails with
-`EPERM`.
+`EPERM`. The file section keeps the same credential record
+(`enforce_file` `ig_file_cred_prepare` and `ig_file_cred_alloc_blank`, through
+`common/creds.h`), so a Strict file binding that cannot record new
+credentials refuses them the same way, and user space sees `ENOMEM` there too.
 A new Strict binding (privilege or file section) whose container holds io_uring
 rings opened before it is refused: the policy reports `NotReady` with reason
 `IoUringHeld`, and the refresh binds it once the rings are closed (an io_uring
