@@ -47,12 +47,18 @@ func TestOpenAdapter_SetFailureMetadata(t *testing.T) {
 	assert.Equal(t, "extra-open", failure.GetExtra())
 	_, hasNsPid := alert.Arguments["nsPid"]
 	assert.False(t, hasNsPid, "an unknown nsPid (0) must not be reported")
+	assert.Empty(t, failure.GetRuntimeProcessDetails().ProcessTree.Path, "an unknown exepath must stay empty")
 
 	failure = &types.GenericRuleFailure{}
 	ev.FullPath = "/proc/29/environ"
 	ev.NsPid = 29
 	adapter.SetFailureMetadata(failure, &events.EnrichedEvent{Event: ev}, nil)
 	assert.Equal(t, uint32(29), failure.GetBaseRuntimeAlert().Arguments["nsPid"])
+
+	failure = &types.GenericRuleFailure{}
+	ev.ExePath = "/usr/bin/cat"
+	adapter.SetFailureMetadata(failure, &events.EnrichedEvent{Event: ev}, nil)
+	assert.Equal(t, "/usr/bin/cat", failure.GetRuntimeProcessDetails().ProcessTree.Path)
 }
 
 func TestCapabilitiesAdapter_SetFailureMetadata(t *testing.T) {

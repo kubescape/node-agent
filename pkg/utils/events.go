@@ -218,6 +218,9 @@ type NetworkEvent interface {
 
 type OpenEvent interface {
 	EnrichEvent
+	// GetExePath returns the path of the executable of the process (thread
+	// group) that made the open, read when it happened. "" means unknown.
+	GetExePath() string
 	GetFlags() []string
 	GetFlagsRaw() uint32
 	GetFullPath() string
