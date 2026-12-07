@@ -135,6 +135,7 @@ type Config struct {
 	SandboxPolicyNetworkImage      string                               `mapstructure:"sandboxPolicyNetworkImage"`
 	SandboxPolicyFileImage         string                               `mapstructure:"sandboxPolicyFileImage"`
 	SandboxPolicyHelperExemption   bool                                 `mapstructure:"sandboxPolicyRuntimeHelperExemption"`
+	SandboxPolicyGateExemptionKey  string                               `mapstructure:"sandboxPolicyStartGateExemptionAnnotation"`
 	SandboxPolicyContainerdSocket  string                               `mapstructure:"sandboxPolicyContainerdSocket"`
 	SandboxPolicyControlRoot       string                               `mapstructure:"sandboxPolicyControlRoot"`
 	SandboxPolicyMaxOwners         uint64                               `mapstructure:"sandboxPolicyMaxOwners"`
@@ -426,6 +427,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	// The host operator's consent to the runtime helper exemption (OCI hooks
 	// in a pod cgroup binding are not judged). Off by default.
 	viper.SetDefault("sandboxPolicyRuntimeHelperExemption", false)
+	// The NRI start gate's exemption key: the runtime's NRI default validator
+	// tolerate_missing_plugins_annotation. Empty: no pod is exempt.
+	viper.SetDefault("sandboxPolicyStartGateExemptionAnnotation", "")
 	viper.SetDefault("sandboxPolicyContainerdSocket", "")
 	viper.SetDefault("sandboxPolicyEngine", "")
 	viper.SetDefault("sandboxPolicySharedProfileFile", "")

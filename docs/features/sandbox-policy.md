@@ -1848,6 +1848,156 @@ verdicts are attributed through the registry, with the same identity check.
 - Only containerd with the runc v2 shim and the overlayfs snapshotter is
   supported; another runtime is refused under Strict and reported under Audit.
 
+**Exempt pods.** The gate exempts exactly the pods the runtime lets run
+without it. Set `sandboxPolicyStartGateExemptionAnnotation` to the runtime's
+NRI default validator `tolerate_missing_plugins_annotation` (containerd:
+`[plugins.'io.containerd.nri.v1.nri'.default_validator]`). The two must be
+equal: neither has a default, and the plugin cannot read the runtime's
+setting. Empty (the default): no pod is exempt. It is read only with
+`sandboxPolicyStartGateEnabled` set. The gate refuses, and does not register,
+a value whose `<key>/pod` form is not a valid annotation key (a Kubernetes
+qualified name): that check comes before the start gate record is written, so
+a bad key leaves no record, and the gate is reported `Unavailable` with the
+error. The key must therefore be a DNS subdomain. The
+container form `<key>/container.<name>` can be set only for a container name
+of 53 characters or fewer, because the part after the slash (`container.` and
+the name) is capped at 63. A longer-named container can be exempted only by a
+pod form. The API server rejects its container form. With no such annotation,
+the gate, like the validator, falls through to `<key>/pod` and `<key>`. Node-agent logs the effective key at Info when
+the gate is enabled ("sandbox start gate enabled", `exemptionAnnotation`, or
+`none`). Compare it with the runtime's setting.
+
+**Do not set the key until both of these are in place:**
+
+- an admission restriction on who may set the annotation (N1 §3, bypass
+  controls), covering workload templates as well as pods;
+- a chart that renders this key and the runtime's validator setting from one
+  value.
+
+Until then, any pod that carries the annotation is exempt. A pod that a
+Strict policy selects, if it carries the annotation, starts with no pre-start
+mark. At most it is alerted (`ExemptButSelected`, see below), and its
+containers run unjudged until the post-start refresh binds the pod.
+
+The gate reads the annotation from the NRI pod payload as the validator does:
+`<key>/container.<name>`, then `<key>/pod`, then `<key>`, and the first one
+present decides.
+
+- A true value exempts the pod (the pod forms) or that container only (the
+  container form). A false value exempts nothing; the gate does not fall
+  through to a later form.
+- A value that is not a boolean is refused, as the validator refuses it.
+- An exempt pod is classified Unselected even when a policy selects it. It
+  gets no mark and no start-gate state. The gate alerts
+  `ExemptButSelected` only when a configuration snapshot is available and
+  the pod is in the informer cache with a matching UID, so a missing alert
+  does not prove that no policy selects the pod.
+- A container-form exemption in a pod that is Strict for the gate is refused:
+  the pod mark would judge that container.
+- An exempt container is still refused while the pod holds a Strict mark,
+  from this run or the previous one.
+- A pod-level decision (the sandbox, and the reclassification of a pod the
+  refresh has not bound) counts the pod as exempt only when no container form
+  overrides the pod form with anything but true. A pod with `<key>/pod: true`
+  and `<key>/container.app: false` is classified as if it carried no
+  exemption: it is marked, and its mark stays while a policy selects it. Its
+  other containers are then refused under a Strict mark, as container-form
+  exemptions are. The mark goes when no policy selects the pod.
+
+Anyone who can set the annotation also bypasses the runtime's own
+required-plugin check. Restrict it to the bootstrap inventory (node-agent,
+the CNI, kube-proxy, CoreDNS, CSI node plugins and static pods) by admission.
+
+### Start gate connection: status, node label and metrics
+
+All of this applies only while the start gate is enabled (owner NRI-Q1): the
+build always has the gate, and `sandboxPolicyStartGateEnabled` turns it on
+(see [Enabling the start gate](#enabling-the-start-gate)). With the key unset
+the gate is off, and status and metrics are as before (see the stale label
+below). With the key set, a failed enable is not "off": it is reported
+`Unavailable` (below). The plugin keeps a connection state (`startgate.Plugin.Connection`,
+`startgate.ConnTracker`):
+
+| State | When |
+|---|---|
+| `Connected` | the runtime registered the plugin (a `Synchronize` completed on the current connection) and the connection is open. A registration made after the grace expired counts only once it has stayed open for `startgate.StableConnection` (30 s) |
+| `Connecting` | not connected, within `startgate.ConnectGrace` (30 s) of `Run`'s start or of the loss of the last stable registration |
+| `Unavailable` | no stable connection for 30 s or more: no NRI socket (a runtime without NRI, or NRI turned off), a refused dial or registration, a connection lost past the grace, a connection that keeps registering and dropping (each registration shorter than 30 s keeps the grace running, so a flapping gate reaches `Unavailable` and stays there until a registration holds for 30 s), or an `EnableNRIStartGate` that failed |
+
+The grace runs from `Run`'s start, not from the plugin's creation, so a slow
+start (informer sync, the shared exec node's eager start) does not make the
+gate `Unavailable` before it dialled. Before `Run`, the gate is `Connecting`
+for `startgate.RunStartBound` (2 min) plus the grace, then `Unavailable`.
+Every state keeps the last connection, registration or `Synchronize` error. A
+`Synchronize` that completes after its connection closed does not count.
+
+If `EnableNRIStartGate` fails with the key set (any step after the key check:
+an exemption annotation key that is not a qualified name, no section with the
+pod informers, the host `/proc` mount not being node-agent's PID namespace, a
+start gate record that cannot be written, or the enable itself), node-agent
+runs without the gate, and the gate is
+reported `Unavailable` with the enable error: the condition, the Strict
+demotion, the state metric and the `unavailable` label below. It never looks
+like a node with the gate off.
+
+**Status.** The start-gate status writer adds, to every policy's node report
+that is not `Off`:
+
+- while `Connecting`: condition `StartGateUnavailable` `Unknown`, reason
+  `StartGateConnecting`, naming the runtime and the last error; Ready and
+  Degraded are unchanged, Strict included. NRI itself admits containers while
+  no plugin is connected, unless the runtime's `required_plugins` names the
+  gate, so pods created during these at most 30 s start ungated while a Strict
+  policy may still report Ready;
+- while `Unavailable`: condition `StartGateUnavailable` `True`, naming the
+  runtime, the last error (cut at 120 characters) and the gaps of a node
+  without the gate: an early fork or in-place restart is refused adoption (Strict then
+  denies the container's execs, Audit misses them), pods created while
+  node-agent is down run unenforced until bound, and the runtime's
+  `required_plugins` cannot require the gate. Slot loss on a refused adoption
+  is not named: the pinned IG carries its fix (kubescape/inspektor-gadget#49).
+  A policy that is Strict for the gate (as the gate classifies pods: enforce,
+  except an http-only one, or Audit with an enforce override; a policy that
+  failed to decode counts as Strict) is also `Degraded` (reason
+  `StartGateUnavailable`) and never Ready: a Ready `True` or `Unknown` becomes
+  `False` with that reason, a Ready already `False` keeps its own reason, and
+  a stop report keeps its `AgentStopping` Ready. An Audit policy gets only the
+  condition. The Strict demotion is node-wide: it does not wait for a pod to be
+  selected, since the next pod created would start without the gate.
+
+The runtime is NRI `Configure`'s name and version while connected, otherwise
+the Node's `status.nodeInfo.containerRuntimeVersion` (read when node-agent
+starts), for example `containerd://1.7.27`.
+
+**Node label.** node-agent sets `sandbox.kubescape.io/start-gate` on its own
+Node with a merge patch of that key only (never an update of the Node):
+`ready` once the gate is `Connected` in this agent run, `unavailable` once it
+is `Unavailable`. `Connecting` never changes it, so a node-agent restart or a
+brief disconnect inside the grace leaves the label as the previous run set it
+(owner NRI-Q2: the label means "the runtime supports the gate"). A failed patch
+is reported through `OnError`, never fatal, and retried after a minute. The
+patch needs `patch` on `nodes` in node-agent's ClusterRole: the test chart
+(`tests/chart`) has it, the kubescape-operator chart needs the separate
+kubescape/helm-charts change; without it every gate-enabled node reports a
+Forbidden error each minute and the label is not set. Strict workloads can
+require the label with a node affinity; node-agent adds no admission check.
+
+Stale label: the label is not removed when the gate stops. When the sandbox
+policy service starts with the gate off (`sandboxPolicyStartGateEnabled`
+unset; a failed enable with the key set is `Unavailable`, not off) and the
+Node carries the label, node-agent removes it, best effort (a Forbidden patch is logged at
+debug level, as a gate-off install may lack the rule). It stays when the
+sandbox policy feature is off, after an uninstall, and while a node-agent
+without this code runs; remove it by hand with
+`kubectl label node <node> sandbox.kubescape.io/start-gate-`.
+
+**Metrics** (read every second):
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `node_agent.sandbox_policy.start_gate.state` | `state`: `Connected`, `Connecting`, `Unavailable` | 1 for the current state, 0 for the others |
+| `node_agent.sandbox_policy.start_gate.disconnects.total` | none | Registered NRI connections the gate lost |
+
 ## Node-local fence provisioning (active fence)
 
 The active fence adopts only an existing fence graph that is enrolled

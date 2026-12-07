@@ -290,7 +290,8 @@ type Plugin struct {
 	execFailed map[types.UID]map[string]string
 
 	// registered: a Synchronize completed on the current connection (the
-	// runtime registered the plugin); Run then resets its backoff.
+	// runtime registered the plugin); Run then resets its backoff. Backoff
+	// only: it is not a status claim (Connection reads conn, epoch-guarded).
 	registered atomic.Bool
 
 	// held are the sandboxes the last completed Synchronize (on heldEpoch)
@@ -301,6 +302,195 @@ type Plugin struct {
 	heldMu    sync.Mutex
 	held      map[string]uint64
 	heldEpoch uint64
+
+	// runtimeVersion is the runtime's version from Configure ("" before it).
+	runtimeVersion atomic.Pointer[string]
+	// conn is the connection state machine (Connection, design §12.2).
+	conn ConnTracker
+}
+
+// Connection states of the gate (design §12.2). None of them claims that a
+// pod is protected; only the per-pod states (Status) speak of pods.
+type ConnState string
+
+const (
+	// ConnConnected: the runtime registered the plugin (a Synchronize
+	// completed on the current connection) and the connection is open;
+	// after an expired grace, only once it stayed open StableConnection.
+	ConnConnected ConnState = "Connected"
+	// ConnConnecting: not connected, within ConnectGrace of Run's start (no
+	// registration yet) or of the loss of the last stable registration.
+	ConnConnecting ConnState = "Connecting"
+	// ConnUnavailable: no stable connection for ConnectGrace or longer (no
+	// socket, a refused dial or registration, a connection lost past the
+	// grace, or one that keeps registering and dropping).
+	ConnUnavailable ConnState = "Unavailable"
+)
+
+// ConnStates are the connection states, in a fixed order (metrics).
+var ConnStates = []ConnState{ConnConnected, ConnConnecting, ConnUnavailable}
+
+// ConnectGrace is how long the gate may stay unconnected, from Run's start
+// or from the loss of a stable registration, before it is Unavailable. A
+// node-agent restart or a brief disconnect stays inside it.
+const ConnectGrace = 30 * time.Second
+
+// ConnStatus is the gate's connection state.
+type ConnStatus struct {
+	State ConnState
+	// Runtime and Version are the runtime's name and version from
+	// Configure, only while Connected ("" otherwise).
+	Runtime, Version string
+	// LastError is the last connection, registration or Synchronize error
+	// ("" if none); every state keeps it.
+	LastError string
+	// Disconnects counts the registered connections that were lost.
+	Disconnects uint64
+}
+
+// ConnTracker is the gate's connection state machine (design §12.2): it
+// records the plugin's connection events and derives the state from them.
+// The plugin owns one (Plugin.Connection); it is exported so the service's
+// reporting can be tested against the real machine.
+type ConnTracker struct {
+	mu sync.Mutex
+	// now is the clock (tests replace it).
+	now func() time.Time
+	// started is when the grace of the first attempt runs from: Run's start
+	// (Start), or, before Run, the tracker's creation plus RunStartBound.
+	started time.Time
+	// connected: a Synchronize completed on epoch and its connection is
+	// not lost yet; connectedAt is when.
+	connected   bool
+	epoch       uint64
+	connectedAt time.Time
+	// ended is the newest epoch whose connection ended: a Synchronize that
+	// completes on it afterwards (its reply raced the close) registers
+	// nothing.
+	ended uint64
+	// lost is when the current unconnected streak began: the loss of the
+	// last stable registration (connected for StableConnection or longer).
+	// A shorter registration's loss keeps it, so a flapping connection's
+	// grace is not restarted by every brief registration (zero: no stable
+	// registration was lost; the grace runs from started).
+	lost        time.Time
+	lastErr     string
+	disconnects uint64
+}
+
+// RunStartBound is how long after the plugin's creation Run is expected to
+// start (Start syncs the informers, at most 10 s, and starts the shared exec
+// node first). Before Run, the gate is Connecting until RunStartBound plus
+// ConnectGrace has passed, so a slow start never makes it Unavailable
+// before it dialled, while a Run that never starts still ends Unavailable.
+const RunStartBound = 2 * time.Minute
+
+// StableConnection is how long a registration must stay connected before
+// its loss restarts the grace. A connection that registers and drops sooner
+// (a runtime restart loop, a handler overrun closing the plugin) keeps the
+// streak's grace running, so it reaches Unavailable; and after the grace
+// expired, a new registration is reported Connected only once it has been
+// connected this long.
+const StableConnection = 30 * time.Second
+
+// NewConnTracker returns a tracker on clock now (nil: time.Now), started
+// as Plugin creation does (Start not called yet).
+func NewConnTracker(now func() time.Time) *ConnTracker {
+	c := &ConnTracker{}
+	c.init(now)
+	return c
+}
+
+func (c *ConnTracker) init(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	c.now = now
+	c.started = now().Add(RunStartBound)
+}
+
+// Start records Run's start: the first attempt's grace runs from now.
+func (c *ConnTracker) Start() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.started = c.now()
+}
+
+// Registered records a completed Synchronize on epoch.
+func (c *ConnTracker) Registered(epoch uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if epoch <= c.ended {
+		return
+	}
+	c.connected, c.epoch, c.connectedAt = true, epoch, c.now()
+}
+
+// Lost records the end of epoch's connection. Only the registered epoch's
+// loss counts (a repeated call, or an older epoch, changes nothing). Only
+// the loss of a stable registration (StableConnection) restarts the grace.
+func (c *ConnTracker) Lost(epoch uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ended = max(c.ended, epoch)
+	if c.connected && c.epoch == epoch {
+		c.connected = false
+		now := c.now()
+		if now.Sub(c.connectedAt) >= StableConnection {
+			c.lost = now
+		}
+		c.disconnects++
+	}
+}
+
+// Failed records err as the last error (nil changes nothing).
+func (c *ConnTracker) Failed(err error) {
+	if err == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastErr = err.Error()
+}
+
+// Status is the state now, without the runtime (Plugin.Connection adds it).
+//   - Connected: registered, and either the registration came inside the
+//     streak's grace or it has been connected for StableConnection.
+//   - Unavailable: the grace expired, and the gate is unconnected or its
+//     registration is not stable yet (a flapping connection).
+//   - Connecting: otherwise (unconnected inside the grace).
+func (c *ConnTracker) Status() ConnStatus {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := ConnStatus{LastError: c.lastErr, Disconnects: c.disconnects}
+	now := c.now()
+	since := c.started
+	if !c.lost.IsZero() {
+		since = c.lost
+	}
+	expired := now.Sub(since) >= ConnectGrace
+	switch {
+	case c.connected && (c.connectedAt.Sub(since) < ConnectGrace || now.Sub(c.connectedAt) >= StableConnection):
+		st.State = ConnConnected
+	case expired:
+		st.State = ConnUnavailable
+	default:
+		st.State = ConnConnecting
+	}
+	return st
+}
+
+// Connection is the gate's connection state now (design §12.2), with the
+// runtime's name and version from Configure while Connected.
+func (p *Plugin) Connection() ConnStatus {
+	st := p.conn.Status()
+	if st.State == ConnConnected {
+		st.Runtime = p.runtimeName()
+		if v := p.runtimeVersion.Load(); v != nil {
+			st.Version = *v
+		}
+	}
+	return st
 }
 
 // NewPlugin returns the plugin, or ErrNotBuildable while the build constant
@@ -316,7 +506,9 @@ func NewPlugin(gate Gate, opts Options) (*Plugin, error) {
 }
 
 func newPlugin(gate Gate, opts Options) *Plugin {
-	return &Plugin{gate: gate, opts: opts, alerted: map[string]time.Time{}, status: map[types.UID]PodStatus{}, execFailed: map[types.UID]map[string]string{}}
+	p := &Plugin{gate: gate, opts: opts, alerted: map[string]time.Time{}, status: map[types.UID]PodStatus{}, execFailed: map[types.UID]map[string]string{}}
+	p.conn.init(nil)
+	return p
 }
 
 // Run registers the plugin with the runtime whenever the registration gate
@@ -328,11 +520,15 @@ func (p *Plugin) Run(ctx context.Context) error {
 	if !buildable {
 		return ErrNotBuildable
 	}
+	p.conn.Start()
 	wait := time.Duration(0)
 	for {
 		p.registered.Store(false)
 		if err := p.connect(ctx); err != nil && ctx.Err() == nil {
+			p.conn.Failed(err)
 			p.report(err)
+		} else if err == nil && ctx.Err() == nil {
+			p.conn.Failed(errors.New("start gate: the NRI connection closed"))
 		}
 		wait = nextWait(wait, p.registered.Load())
 		select {
@@ -364,7 +560,10 @@ func (p *Plugin) connect(ctx context.Context) error {
 	opts := []stub.Option{
 		stub.WithPluginName(PluginName),
 		stub.WithPluginIdx(PluginIndex),
-		stub.WithOnClose(func() { p.gate.SetNRIDisconnected(epoch) }),
+		stub.WithOnClose(func() {
+			p.conn.Lost(epoch)
+			p.gate.SetNRIDisconnected(epoch)
+		}),
 	}
 	if p.opts.SocketPath != "" {
 		opts = append(opts, stub.WithSocketPath(p.opts.SocketPath))
@@ -374,6 +573,7 @@ func (p *Plugin) connect(ctx context.Context) error {
 	}
 	st, err := stub.New(p, opts...)
 	if err != nil {
+		p.conn.Lost(epoch)
 		p.gate.SetNRIDisconnected(epoch)
 		return fmt.Errorf("start gate: %w", err)
 	}
@@ -382,6 +582,7 @@ func (p *Plugin) connect(ctx context.Context) error {
 	err = st.Run(ctx)
 	// A connection that failed before the stub saw it close: its epoch
 	// ends here too (a repeated call is harmless).
+	p.conn.Lost(epoch)
 	p.gate.SetNRIDisconnected(epoch)
 	if err != nil {
 		return fmt.Errorf("start gate: NRI connection: %w", err)
@@ -413,7 +614,9 @@ func reply(err error) error {
 // does not hold or the timeout leaves no work budget.
 func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.EventMask, error) {
 	if err := p.gate.Registration(); err != nil {
-		return 0, reply(fmt.Errorf("start gate: not registering: %w", err))
+		err = fmt.Errorf("start gate: not registering: %w", err)
+		p.conn.Failed(err)
+		return 0, reply(err)
 	}
 	// The stub's default before a connection set it.
 	timeout := stub.DefaultRequestTimeout
@@ -421,10 +624,13 @@ func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.E
 		timeout = (*read)()
 	}
 	if timeout <= 2*ReturnMargin {
-		return 0, reply(fmt.Errorf("start gate: runtime %s %s request timeout %v leaves no work budget (margin %v)", runtime, version, timeout, ReturnMargin))
+		err := fmt.Errorf("start gate: runtime %s %s request timeout %v leaves no work budget (margin %v)", runtime, version, timeout, ReturnMargin)
+		p.conn.Failed(err)
+		return 0, reply(err)
 	}
 	p.requestTimeout.Store(int64(timeout))
 	p.runtime.Store(&runtime)
+	p.runtimeVersion.Store(&version)
 	var mask api.EventMask
 	mask.Set(api.Event_RUN_POD_SANDBOX, api.Event_CREATE_CONTAINER, api.Event_START_CONTAINER, api.Event_REMOVE_CONTAINER, api.Event_REMOVE_POD_SANDBOX)
 	return mask, nil
@@ -807,9 +1013,13 @@ func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadlin
 // Strict, that the gate holds no mark for (never one another sandbox that
 // is not proven also names: a Selected, Unknown or dead one).
 func (p *Plugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
-	err := p.synchronize(ctx, p.epoch.Load(), pods, containers)
+	epoch := p.epoch.Load()
+	err := p.synchronize(ctx, epoch, pods, containers)
 	if err == nil {
 		p.registered.Store(true)
+		p.conn.Registered(epoch)
+	} else {
+		p.conn.Failed(err)
 	}
 	return nil, reply(err)
 }

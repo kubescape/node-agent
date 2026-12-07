@@ -79,6 +79,13 @@ type ServiceOptions struct {
 	// helper exemption on pod cgroup bindings (default off). See
 	// igbackend.PrivilegeBackend.SetRuntimeHelperExemption.
 	RuntimeHelperExemption bool
+	// StartGateExemptionAnnotation is the NRI start gate's exemption key
+	// (sandboxpolicy.PodSource.ExemptionKey): the runtime's NRI default
+	// validator tolerate_missing_plugins_annotation, so that the gate exempts
+	// exactly the pods the runtime lets run without the plugin. Empty: no
+	// pod is exempt. A key that is not a Kubernetes qualified name refuses
+	// the gate (EnableNRIStartGate).
+	StartGateExemptionAnnotation string
 	// OnWarning receives start-time configuration notices that change no
 	// enforcement (deprecated or ignored keys); nil drops them.
 	OnWarning func(error)
@@ -222,6 +229,16 @@ type Service struct {
 	// nodeUID is this node's UID (fence retirement entries).
 	nodeUID     types.UID
 	fenceClosed bool
+	// nodeRuntime is the Node's status.nodeInfo.containerRuntimeVersion at
+	// NewService (the runtime the start gate names while not connected).
+	nodeRuntime string
+	// nodeStartGateLabel is the Node's StartGateNodeLabel value at
+	// NewService ("" if absent): a gate-off run removes a stale one.
+	nodeStartGateLabel string
+	// startGateEnableErr is why EnableNRIStartGate failed in a build where
+	// the gate exists (nil: not attempted, or enabled). The gate was meant
+	// to be on, so it is reported Unavailable with this error.
+	startGateEnableErr atomic.Pointer[string]
 	// decodeErrors counts verdict events dropped by igbackend.ErrVerdictDecode.
 	decodeErrors atomic.Uint64
 	telemetry    verdictTelemetry // service loop goroutine only
@@ -309,7 +326,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, fmt.Errorf("sandbox native runtime: %w", err)
 	}
 	options.Receivers = withVerdictLog(options.Receivers)
-	s := &Service{options: options, bindings: map[string]sandboxpolicy.Binding{}, closeRuntime: r.Close, done: make(chan struct{}), wake: make(chan struct{}, 1), nodeUID: node.UID}
+	s := &Service{options: options, bindings: map[string]sandboxpolicy.Binding{}, closeRuntime: r.Close, done: make(chan struct{}), wake: make(chan struct{}, 1), nodeUID: node.UID, nodeRuntime: node.Status.NodeInfo.ContainerRuntimeVersion, nodeStartGateLabel: node.Labels[StartGateNodeLabel]}
 	cgroupRoot := filepath.Join(host.HostRoot, "sys/fs/cgroup")
 	s.podCgroupID = func(path string) (uint64, error) { return cgroupID(cgroupRoot, path) }
 	if options.slotSections() {
@@ -493,7 +510,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, full))
 	}
 	s.backend = sections.WithNetwork(network, networkUnavailable).WithFile(file, fileUnavailable)
-	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: startGateStatusWriter{inner: engineStatusWriter(engine, statusWriter), states: s.startGateStatus, evicted: s.startGateEvicted}, observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active})
+	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: s.startGateWriter(engineStatusWriter(engine, statusWriter)), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active})
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
 	}
@@ -955,6 +972,9 @@ func (s *Service) Start(ctx context.Context) error {
 			}
 		}()
 	}
+	// The gate's connection reporting (label, metrics), or the removal of a
+	// stale label with the gate off.
+	s.startStartGateReporting(runCtx)
 	// Restart survival: follow the own DaemonSet, so shutdown can tell an
 	// uninstall from a restart without a read that an uninstall's removed
 	// RBAC would refuse.

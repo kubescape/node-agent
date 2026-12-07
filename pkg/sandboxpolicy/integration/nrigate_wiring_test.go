@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -93,5 +94,30 @@ func TestS5ReviewF1SynchronizeThroughNRIGate(t *testing.T) {
 		if len(backend.synced) != 1 {
 			t.Fatalf("audit=%v: a failed Synchronize synced: %v", audit, backend.synced)
 		}
+	}
+}
+
+// rev-e HIGH-2: EnableNRIStartGate with sandboxPolicyStartGateEnabled set,
+// in a build that has the gate, records its failure, so the gate is
+// reported Unavailable with the error instead of looking off. With the key
+// unset the gate is off: ErrStartGateNotEnabled is not recorded, and the
+// status has no connection to report.
+func TestS7REnableNRIStartGateRecordsFailure(t *testing.T) {
+	requireStartGateBuildable(t)
+	off := &Service{}
+	if err := off.EnableNRIStartGate(t.Context()); !errors.Is(err, ErrStartGateNotEnabled) {
+		t.Fatalf("key unset: %v", err)
+	}
+	if st, ok := off.startGateConn(); ok {
+		t.Fatalf("key unset: the gate is reported %+v", st)
+	}
+	s := &Service{options: ServiceOptions{StartGate: true}}
+	err := s.EnableNRIStartGate(t.Context())
+	if err == nil {
+		t.Fatal("enable succeeded without informers")
+	}
+	st, ok := s.startGateConn()
+	if !ok || st.State != startgate.ConnUnavailable || !strings.Contains(st.LastError, err.Error()) {
+		t.Fatalf("connection %+v ok %v", st, ok)
 	}
 }

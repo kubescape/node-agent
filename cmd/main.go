@@ -611,7 +611,8 @@ func main() {
 				NetworkImageName:       cfg.SandboxPolicyNetworkImage,
 				FileImageName:          cfg.SandboxPolicyFileImage,
 				RuntimeHelperExemption: cfg.SandboxPolicyHelperExemption, PodName: cfg.PodName,
-				ContainerdSocket: cfg.SandboxPolicyContainerdSocket, ControlRoot: cfg.SandboxPolicyControlRoot, MaxOwners: cfg.SandboxPolicyMaxOwners,
+				StartGateExemptionAnnotation: cfg.SandboxPolicyGateExemptionKey,
+				ContainerdSocket:             cfg.SandboxPolicyContainerdSocket, ControlRoot: cfg.SandboxPolicyControlRoot, MaxOwners: cfg.SandboxPolicyMaxOwners,
 				Engine:  cfg.SandboxPolicyEngine,
 				Gateway: sandboxGatewayOptions(cfg.SandboxPolicyGateway, dnsAnswers),
 				FileWriteActivity: sandboxpolicy.FileWriteActivityLimits{
@@ -633,8 +634,9 @@ func main() {
 			// The NRI start gate: opt-in (sandboxPolicyStartGateEnabled,
 			// default false). Enabled once, before Start. On a failure
 			// node-agent runs without it and never registers (a runtime
-			// that requires the plugin refuses creates); the status then
-			// lists no start-gate state, so it claims no protection.
+			// that requires the plugin refuses creates); the service
+			// reports the gate Unavailable with the error, and claims no
+			// start-gate protection.
 			if startgate.Buildable() && cfg.SandboxPolicyStartGateEnabled {
 				if err := service.EnableNRIStartGate(ctx); err != nil {
 					logger.L().Ctx(ctx).Error("enabling the sandbox start gate", helpers.Error(err))

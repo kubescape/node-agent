@@ -9,9 +9,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
 )
 
 // S9 option C: the start gate record. Each test runs with the real
@@ -237,5 +239,32 @@ func TestS9RecordNotWrittenWhenTheGateCannotStart(t *testing.T) {
 	startGateConfigured.Store(false)
 	if sectionLiftGated() {
 		t.Fatal("the lift rules apply after a gate that never started, with the key off")
+	}
+}
+
+// Merge of #1240/#1241: the exemption key is a prerequisite. A key that is
+// not a qualified name fails before the record write (no record), and as a
+// failure after the key check it is reported Unavailable (#1240), not as
+// the gate off.
+func TestS9BadExemptionKeyNoRecordReportedUnavailable(t *testing.T) {
+	requireStartGateBuildable(t)
+	setStartGateKey(t, true)
+	root := filepath.Join(t.TempDir(), "kubescape-sandbox")
+	stubGatewayPins(t, root, nil)
+	s, _ := nriTestService(t)
+	s.options.StartGate = true
+	s.options.StartGateExemptionAnnotation = "not a key"
+	err := s.EnableNRIStartGate(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "not a qualified name") {
+		t.Fatalf("EnableNRIStartGate = %v", err)
+	}
+	if _, lerr := os.Lstat(filepath.Join(root, startGateRecordName)); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("a bad exemption key left a record: %v", lerr)
+	}
+	if st, ok := s.startGateConn(); !ok || st.State != startgate.ConnUnavailable || !strings.Contains(st.LastError, err.Error()) {
+		t.Fatalf("connection %+v ok %v", st, ok)
+	}
+	if s.gate.Load() != nil || s.nriPlugin.Load() != nil || s.gateEnabling.Load() {
+		t.Fatal("a bad exemption key enabled something")
 	}
 }

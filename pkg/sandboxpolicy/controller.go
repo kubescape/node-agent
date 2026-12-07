@@ -954,7 +954,7 @@ func (c *Controller) writeStatus(ctx context.Context, p desiredPolicy, report *a
 		}
 		c.lastExecReports[p.identity.UID] = report.DeepCopy()
 	}
-	return c.writer.WriteStatus(WithPolicyExec(ctx, p.hasExec()), report)
+	return c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, p.hasExec()), p.gateClass()), report)
 }
 
 // errExecStatusNotReported: an exec policy whose report this controller has
@@ -1006,7 +1006,7 @@ func (c *Controller) RewriteExecStatuses(ctx context.Context) error {
 		} else {
 			report = report.DeepCopy()
 		}
-		if err := c.writer.WriteStatus(WithPolicyExec(ctx, true), report); err != nil {
+		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, true), p.gateClass()), report); err != nil {
 			errs = append(errs, fmt.Errorf("write node status %s: %w", report.Name, err))
 		}
 	}
@@ -1116,7 +1116,7 @@ func (c *Controller) reportStopping(ctx context.Context, reason, message string)
 		report.Status.Conditions[0].Message = message
 		// The fence does not attest the product policy generation.
 		report.Status.AppliedGeneration = 0
-		if err := c.writer.WriteStatus(WithPolicyExec(ctx, true), report); err != nil {
+		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, true), p.gateClass()), report); err != nil {
 			errs = append(errs, fmt.Errorf("write node status %s: %w", report.Name, err))
 		}
 	}

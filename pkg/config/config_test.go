@@ -1129,3 +1129,22 @@ func TestSandboxPolicyEngineSurvivesClusterDataLoad(t *testing.T) {
 	assert.Empty(t, viper.GetString("sandboxPolicyEngine"), "global viper now holds clusterData.json")
 	assert.Equal(t, SandboxPolicyEngineConfig{Engine: "shared", SharedProfileFile: "/etc/config/sandbox-shared-profile.json", SharedImageProcRoot: "/host/proc", SharedImageHostRoot: "/host"}, cfg.SandboxPolicyEngine)
 }
+
+// The NRI start gate's exemption key (exk review LOW-4): the key name and
+// its empty default (no pod exempt).
+func TestSandboxPolicyStartGateExemptionAnnotation(t *testing.T) {
+	for _, tt := range []struct{ name, json, want string }{
+		{"default", `{}`, ""},
+		{"set", `{"sandboxPolicyStartGateExemptionAnnotation":"tolerate-missing-plugins.example.com"}`, "tolerate-missing-plugins.example.com"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(dir+"/config.json", []byte(tt.json), 0600))
+			cfg, err := LoadConfigOptional(dir, false)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.SandboxPolicyGateExemptionKey)
+		})
+	}
+}
