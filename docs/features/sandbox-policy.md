@@ -2009,15 +2009,17 @@ Node with a merge patch of that key only (never an update of the Node):
 is `Unavailable`. `Connecting` never changes it, so a node-agent restart or a
 brief disconnect inside the grace leaves the label as the previous run set it
 (owner NRI-Q2: the label means "the runtime supports the gate"). A failed patch
-is reported through `OnError`, never fatal, and retried after 1 min; while
-patches keep failing the pause doubles up to 10 min, and a successful patch
-starts it over. At shutdown (the run context ended) nothing is patched or
-reported. The
-patch needs `patch` on `nodes` in node-agent's ClusterRole: the test chart
-(`tests/chart`) has it, the kubescape-operator chart needs the separate
-kubescape/helm-charts change; without it every gate-enabled node reports a
-Forbidden error at each retry (at most every 10 min once backed off) and the
-label is not set. Strict workloads can
+is reported through `OnError`, never fatal. A changed wanted value is
+patched at once. Retrying the same value waits 1 min; for `ready` the pause
+doubles while the retries keep failing, up to 10 min, while an `unavailable`
+retry always waits 1 min (Strict placement reads the label). A successful
+patch, or a change of the wanted value, starts the pause over. At shutdown
+(the run context ended) nothing is patched or reported. The patch needs
+`patch` on `nodes` in node-agent's ClusterRole: the test chart (`tests/chart`)
+has it, the kubescape-operator chart needs the separate kubescape/helm-charts
+change; without it every gate-enabled node reports a Forbidden error at each
+retry (every 1 min for `unavailable`, backing off to 10 min for `ready`) and
+the label is not set. Strict workloads can
 require the label with a node affinity; node-agent adds no admission check.
 
 Stale label: the label is not removed when the gate stops. When the sandbox

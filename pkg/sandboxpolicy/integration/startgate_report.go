@@ -35,10 +35,12 @@ const (
 	// startGateWatchInterval is how often the connection state is read for
 	// the metrics and the label.
 	startGateWatchInterval = time.Second
-	// startGateLabelRetry is the pause after a failed label patch; it
-	// doubles after each further failure up to startGateLabelRetryMax and
-	// starts over after a success (an RBAC denial repeats until the chart
-	// grants nodes patch).
+	// startGateLabelRetry is the pause after a failed label patch. Retrying
+	// the same ready value it doubles after each further failure up to
+	// startGateLabelRetryMax (an RBAC denial repeats until the chart grants
+	// nodes patch); unavailable is always retried after startGateLabelRetry
+	// (Strict placement reads the label), and a success or a new wanted
+	// value starts it over.
 	startGateLabelRetry    = time.Minute
 	startGateLabelRetryMax = 10 * time.Minute
 	// startGateLabelTimeout bounds one label patch.
@@ -64,8 +66,8 @@ type startGateReporter struct {
 	// it; Connecting (which wants no change) keeps retrying it.
 	failed  string
 	retryAt time.Time
-	// retry is the pause after the last failed patch (0: none failed since
-	// the last success).
+	// retry is the pause after the last failed patch of failed (0: none
+	// failed since the last success or change of the wanted value).
 	retry time.Duration
 	// disconnects is the disconnect total already exported.
 	disconnects uint64
@@ -75,8 +77,10 @@ type startGateReporter struct {
 // disconnects, logs a transition, and patches the label when the wanted
 // value (Connected: ready; Unavailable: unavailable; Connecting: the pending
 // failed value, if any) differs from the one this run set. A failed patch is
-// reported, not fatal, and retried after startGateLabelRetry, doubling up to
-// startGateLabelRetryMax while patches keep failing; it leaves the label's
+// reported, not fatal, and retried after startGateLabelRetry; retries of
+// ready double the pause up to startGateLabelRetryMax while they keep
+// failing, unavailable stays at startGateLabelRetry, and a new wanted value
+// is patched at once with the pause started over. A failure leaves the label's
 // value unknown (the write may have committed before the error), so any
 // later wanted value is patched again. With ctx ended (shutdown) it reports
 // nothing.
@@ -113,7 +117,13 @@ func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
 	if err := r.patch(ctx, want); err != nil {
 		// The write may have committed despite the error: the label's value
 		// is unknown (CodeRabbit #1240 4819299177).
+		if want != r.failed {
+			r.retry = 0
+		}
 		r.retry = min(max(2*r.retry, startGateLabelRetry), startGateLabelRetryMax)
+		if want == StartGateLabelUnavailable {
+			r.retry = startGateLabelRetry
+		}
 		r.labeled, r.failed, r.retryAt = "", want, now.Add(r.retry)
 		r.report(fmt.Errorf("start gate: node label %s=%s not set (retried in %v; Strict placement by this label sees its previous value): %w", StartGateNodeLabel, want, r.retry, err))
 		return

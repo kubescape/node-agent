@@ -10,52 +10,70 @@ import (
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 )
 
-// FU-S9-2: the close that follows a handler's refusal keeps the refusal as
-// the last error; a close on an attempt with no refusal (or after a
-// registration) replaces it, as before.
+// FU-S9-2: the close of a connection on which a handler refused keeps the
+// refusal as the last error; any other close (no refusal, a registration,
+// no connection, or a refusal from an earlier connection) replaces it, as
+// before.
 func TestS9FollowupLastErrorKeepsRefusal(t *testing.T) {
 	c := NewConnTracker(nil)
 	closed := errors.New("start gate: NRI connection: ttrpc: server closed")
 	last := func() string { return c.Status().LastError }
 
-	c.Attempt()
-	c.Refused(errors.New("start gate: Synchronize failed for 1 of 1 pod sandboxes (D10a, not registering)"))
-	c.Closed(closed)
+	c.Refused(1, errors.New("start gate: Synchronize failed for 1 of 1 pod sandboxes (D10a, not registering)"))
+	c.Closed(1, closed)
 	if !strings.Contains(last(), "D10a") {
 		t.Fatalf("after a refusal and its close: last error %q, want the D10a reason", last())
 	}
 
-	// A new attempt with no refusal: its close is the reason.
-	c.Attempt()
-	c.Closed(closed)
+	// The next connection, with no refusal: its close is the reason.
+	c.Closed(2, closed)
 	if last() != closed.Error() {
 		t.Fatalf("a close with no refusal: last error %q, want %q", last(), closed)
 	}
 
 	// A refused Configure keeps its reason too.
-	c.Attempt()
-	c.Refused(errors.New("start gate: not registering: lifted"))
-	c.Closed(closed)
+	c.Refused(3, errors.New("start gate: not registering: lifted"))
+	c.Closed(3, closed)
 	if !strings.Contains(last(), "not registering") {
 		t.Fatalf("after a refused Configure: last error %q", last())
 	}
 
-	// A registration on the attempt: the later close replaces the last error.
-	c.Attempt()
-	c.Registered(1)
-	c.Lost(1)
-	c.Closed(errors.New("start gate: the NRI connection closed"))
+	// A registration on the connection: its later close replaces the last error.
+	c.Refused(4, errors.New("start gate: not registering: lifted"))
+	c.Registered(4)
+	c.Lost(4)
+	c.Closed(4, errors.New("start gate: the NRI connection closed"))
 	if last() != "start gate: the NRI connection closed" {
 		t.Fatalf("a close after a registration: last error %q", last())
 	}
 
-	// A dial failure (no handler ran) is recorded; nil changes nothing.
-	c.Attempt()
-	c.Closed(errors.New("start gate: dial failed"))
-	c.Closed(nil)
-	c.Refused(nil)
+	// An attempt with no connection (a refused dial) is recorded; nil
+	// changes nothing.
+	c.Refused(5, errors.New("start gate: Synchronize failed (D10a)"))
+	c.Closed(0, errors.New("start gate: dial failed"))
+	c.Closed(0, nil)
+	c.Refused(6, nil)
 	if last() != "start gate: dial failed" {
 		t.Fatalf("a dial failure: last error %q", last())
+	}
+}
+
+// rev-d LOW-1: a late refusal from connection N (landing after N+1 began)
+// masks neither N+1's close error, and N+1's registration does not clear it
+// for N.
+func TestS9FollowupLateRefusalIsEpochScoped(t *testing.T) {
+	c := NewConnTracker(nil)
+	last := func() string { return c.Status().LastError }
+	c.Refused(1, errors.New("start gate: Synchronize failed (D10a) on 1"))
+	c.Closed(2, errors.New("start gate: NRI connection: ttrpc: server closed on 2"))
+	if !strings.HasSuffix(last(), "on 2") {
+		t.Fatalf("a late refusal of connection 1 masked connection 2's close: %q", last())
+	}
+	c.Refused(3, errors.New("start gate: Synchronize failed (D10a) on 3"))
+	c.Registered(4)
+	c.Closed(3, errors.New("closed 3"))
+	if !strings.HasSuffix(last(), "on 3") {
+		t.Fatalf("connection 4's registration cleared connection 3's refusal: %q", last())
 	}
 }
 
