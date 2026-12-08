@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -83,6 +84,68 @@ func cgroupTasksOn(root, rel string, id uint64, fsType int64) ([]uint32, error) 
 		return nil, err
 	}
 	return pids, nil
+}
+
+// podCgroupNoTasks proves that the pod cgroup rel under root is gone, or
+// that it and every cgroup below it hold no task (FU-N4-1: a sandbox whose
+// pause process is gone). id, when not 0, is the cgroup ID rel must still
+// have. Gone means: rel's parent opens, on cgroup v2, and has no entry
+// rel; a missing parent (a wrong root or prefix) proves nothing. Any other
+// open, read or parse error, another cgroup at rel, a directory not on
+// cgroup v2, or a tree deeper than cgroupDepthLimit is no proof, and so is
+// any PID in the census.
+func podCgroupNoTasks(root, rel string, id uint64) error {
+	return podCgroupNoTasksOn(root, rel, id, unix.CGROUP2_SUPER_MAGIC)
+}
+
+// podCgroupNoTasksOn is podCgroupNoTasks with the filesystem type every
+// directory must have (tests: a temporary directory's).
+func podCgroupNoTasksOn(root, rel string, id uint64, fsType int64) error {
+	name := strings.TrimPrefix(rel, "/")
+	if name == "" || !strings.HasPrefix(rel, "/") || path.Clean(rel) != rel {
+		return fmt.Errorf("%q is not a clean absolute cgroup path", rel)
+	}
+	dir, err := os.Open(root)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	parent := path.Dir(name)
+	pfd, err := beneath(int(dir.Fd()), parent, unix.O_DIRECTORY)
+	if err != nil {
+		return fmt.Errorf("parent of %s: %w", rel, err)
+	}
+	defer unix.Close(pfd)
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(pfd, &fs); err != nil {
+		return fmt.Errorf("parent of %s: %w", rel, err)
+	}
+	if fs.Type != fsType {
+		return fmt.Errorf("parent of %s is not on cgroup v2", rel)
+	}
+	fd, err := beneath(pfd, path.Base(name), unix.O_DIRECTORY)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", rel, err)
+	}
+	defer unix.Close(fd)
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return fmt.Errorf("%s: %w", rel, err)
+	}
+	if id != 0 && stat.Ino != id {
+		return fmt.Errorf("%s is cgroup %d now, not %d", rel, stat.Ino, id)
+	}
+	var pids []uint32
+	if err := walkCgroupTasks(fd, rel, fsType, 0, &pids); err != nil {
+		return err
+	}
+	if len(pids) > 0 {
+		return fmt.Errorf("%s holds %d tasks: %v", rel, len(pids), pids[:min(len(pids), 8)])
+	}
+	return nil
 }
 
 // walkCgroupTasks adds to pids the PIDs of cgroup.procs in the directory

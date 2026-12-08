@@ -119,6 +119,14 @@ type Gate interface {
 	// containerd omits EXITED and UNKNOWN containers, and an UNKNOWN
 	// container's task may still run.
 	OnlyPauseTasks(sb Sandbox, pod *api.PodSandbox) error
+	// NoLiveTasks proves that a sandbox whose pause process is gone runs no
+	// task: its pod cgroup is gone, or it and every cgroup below it hold no
+	// task. The pod cgroup is the one the gate knows for the sandbox, else
+	// the payload's CgroupParent (the pause process cannot place it). nil
+	// is the proof; any error says it is not proven (FU-N4-1: the runtime
+	// lists neither EXITED nor UNKNOWN containers, and an UNKNOWN
+	// container's task may still run).
+	NoLiveTasks(pod *api.PodSandbox) error
 	// HoldsMark reports whether the gate holds a mark (a plan) for the pod.
 	// It takes no I/O and does not wait.
 	HoldsMark(uid types.UID) bool
@@ -209,7 +217,8 @@ const (
 	AlertExemptButSelected = "ExemptButSelected"
 	AlertUnknownPod        = "UnknownPod"
 	// AlertDeadSandbox: Synchronize listed a sandbox with no live pause
-	// process and no container, reported as Unselected (owner ruling F1).
+	// process and no container, proven to run no task (Gate.NoLiveTasks),
+	// reported as Unselected (owner ruling F1).
 	AlertDeadSandbox = "DeadSandbox"
 )
 
@@ -732,6 +741,9 @@ func podName(pod *api.PodSandbox) string {
 type syncRefusal struct {
 	reason string
 	class  sandboxpolicy.PodClassification
+	// cgroup is the sandbox's pod cgroup ID: never proven while the record
+	// exists (commitSynchronize).
+	cgroup uint64
 }
 
 // sandboxOutcome is what reporting one sandbox found.
@@ -971,19 +983,28 @@ func (p *Plugin) unknown(pod *api.PodSandbox, c sandboxpolicy.PodClassification)
 // mark refused as stale is retried once with a fresh classification.
 //
 // dead (Synchronize only): the sandbox has no live pause process and no
-// container in Synchronize's list, so it runs nothing and nothing can be
-// created in it (the kubelet makes a new sandbox). Owner ruling (batch 6,
-// F1): it joins as Unselected, with an alert, whatever its class. It is
-// never proven: its cgroup, when the gate knows it, stays held.
+// container in Synchronize's list. The list omits EXITED and UNKNOWN
+// containers, and an UNKNOWN container's task may still run, so it is dead
+// only once the gate proves that it runs no task (Gate.NoLiveTasks: its pod
+// cgroup is gone or holds no task; FU-N4-1). Then nothing can be created
+// in it (the kubelet makes a new sandbox) and, by the owner ruling (batch
+// 6, F1), it joins as Unselected, with an alert, whatever its class. It is
+// never proven: its cgroup, when the gate knows it, stays held. Unproven,
+// it can be judged neither dead nor live: Synchronize fails (D10a).
 func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadline time.Time, dead bool) sandboxOutcome {
 	sb, sbErr := p.gate.Sandbox(pod)
 	out := sandboxOutcome{cgroup: sb.CgroupID}
 	if dead {
+		if err := p.gate.NoLiveTasks(pod); err != nil {
+			_ = p.gate.JoinUnselected(sb)
+			out.err = fmt.Errorf("pod %s: sandbox %s has no live pause process and no listed container, but it is not proven to run no task (FU-N4-1: the runtime does not list UNKNOWN containers), so it cannot be judged: %v", podName(pod), pod.GetId(), err)
+			return out
+		}
 		if err := p.gate.JoinUnselected(sb); err != nil && !errors.Is(err, ErrSandboxRemoved) {
 			out.err = fmt.Errorf("pod %s: dead sandbox: %v", podName(pod), err)
 			return out
 		}
-		p.alert(AlertDeadSandbox, pod.GetId(), fmt.Sprintf("sandbox %s of pod %s has no live pause process and no container: reported as Unselected", pod.GetId(), podName(pod)))
+		p.alert(AlertDeadSandbox, pod.GetId(), fmt.Sprintf("sandbox %s of pod %s has no live pause process and runs no task: reported as Unselected", pod.GetId(), podName(pod)))
 		return out
 	}
 	if sbErr != nil {
@@ -1157,7 +1178,7 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 				errs = append(errs, fmt.Errorf("%v; not recorded as a refused sandbox with no container (FU-N4-1): its pod cgroup is not proven to hold only the pause process: %v", o.err, err))
 				continue
 			}
-			refused[pods[i].GetId()] = syncRefusal{reason: o.err.Error(), class: o.class}
+			refused[pods[i].GetId()] = syncRefusal{reason: o.err.Error(), class: o.class, cgroup: o.cgroup}
 			continue
 		}
 		if o.err != nil {
@@ -1205,7 +1226,7 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	}
 	// Only a Synchronize that registers records (and reports) them: a
 	// failed one admits nothing anyway.
-	p.commitSynchronize(epoch, listed, refused, heldBy)
+	p.commitSynchronize(epoch, listed, refused, heldBy, proven)
 	p.gate.SetNRISynced(epoch, proven)
 	// With no classification snapshot yet (Config 0: configSeq counts from
 	// the first snapshot) the bound proves nothing: no sequence, so no
@@ -1267,10 +1288,18 @@ func (p *Plugin) listedSyncRefused(listed map[string]bool) map[string]syncRefusa
 // nothing: it would drop the newer connection's records. A sandbox stays
 // recorded once recorded, even if it classifies otherwise now: it was
 // never marked. Each is reported once, when first recorded.
-func (p *Plugin) commitSynchronize(epoch uint64, listed map[string]bool, refused map[string]syncRefusal, heldBy map[string]uint64) {
+//
+// The records are reconciled with proven (the cgroups the caller then
+// passes to SetNRISynced) in the same section: the cgroup of every record
+// that exists after the commit is removed from proven, and on the current
+// epoch its sandbox is held. The caller's snapshot of the records
+// (listedSyncRefused) is older: a handler of an older epoch may have
+// recorded a sandbox since (CodeRabbit #1258 4847735586).
+func (p *Plugin) commitSynchronize(epoch uint64, listed map[string]bool, refused map[string]syncRefusal, heldBy map[string]uint64, proven map[uint64]bool) {
 	var added []string
 	p.heldMu.Lock()
-	if epoch >= p.heldEpoch {
+	current := epoch >= p.heldEpoch
+	if current {
 		for id := range p.syncRefused {
 			if !listed[id] {
 				delete(p.syncRefused, id)
@@ -1287,6 +1316,18 @@ func (p *Plugin) commitSynchronize(epoch uint64, listed map[string]bool, refused
 		}
 		p.syncRefused[id] = r
 		added = append(added, fmt.Sprintf("sandbox %s: %s", id, r.reason))
+	}
+	for id, r := range p.syncRefused {
+		if r.cgroup == 0 {
+			continue
+		}
+		delete(proven, r.cgroup)
+		if current {
+			if p.held == nil {
+				p.held = map[string]uint64{}
+			}
+			p.held[id] = r.cgroup
+		}
 	}
 	p.heldMu.Unlock()
 	slices.Sort(added)

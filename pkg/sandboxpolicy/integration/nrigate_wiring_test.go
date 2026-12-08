@@ -2,6 +2,7 @@ package integration
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -46,9 +47,11 @@ func TestS5EnableNRIStartGateWiring(t *testing.T) {
 // TestS5ReviewF1SynchronizeThroughNRIGate (S5 review v1
 // F1, owner ruling batch 6): the plugin over the real nriGate and podGate.
 // A dead Selected sandbox (no live pause process, no container), Strict and
-// Audit, joins as Unselected and Synchronize completes with it unproven; a
-// sandbox with a live pause process, or with a container in Synchronize's
-// list, that cannot be marked still fails Synchronize (D10a).
+// Audit, joins as Unselected and Synchronize completes with it unproven,
+// once its pod cgroup (from the payload's CgroupParent: the pause process is
+// gone) is proven to hold no task (FU-N4-1); a sandbox with a live pause
+// process, or with a container in Synchronize's list, that cannot be marked,
+// and a dead one whose census is not proven, still fail Synchronize (D10a).
 func TestS5ReviewF1SynchronizeThroughNRIGate(t *testing.T) {
 	requireStartGateBuildable(t)
 	for _, audit := range []bool{false, true} {
@@ -57,6 +60,12 @@ func TestS5ReviewF1SynchronizeThroughNRIGate(t *testing.T) {
 			useAuditPolicy(t, s, backend.fakeGateBackend)
 		}
 		n := readyNRIGate(t, s, backend)
+		var censused []string
+		var censusErr error
+		n.cgroupNoTasks = func(path string, id uint64) error {
+			censused = append(censused, fmt.Sprintf("%s:%d", path, id))
+			return censusErr
+		}
 		p, err := startgate.NewPlugin(n, startgate.Options{})
 		if err != nil {
 			t.Fatal(err)
@@ -70,6 +79,9 @@ func TestS5ReviewF1SynchronizeThroughNRIGate(t *testing.T) {
 		}
 		if !slices.Equal(backend.synced, []string{"0:0"}) || backend.count("MarkPod") != 1 {
 			t.Fatalf("audit=%v: synced %v, calls %v", audit, backend.synced, backend.calls)
+		}
+		if want := []string{"/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podpod_uid.slice:0"}; !slices.Equal(censused, want) {
+			t.Fatalf("audit=%v: census of %v, want %v", audit, censused, want)
 		}
 		n.gate.podMu.Lock()
 		joined := len(n.gate.pods["pod-uid"].sandboxes)
@@ -90,6 +102,10 @@ func TestS5ReviewF1SynchronizeThroughNRIGate(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "D10a") {
 				t.Fatalf("audit=%v %s: Synchronize = %v", audit, name, err)
 			}
+		}
+		censusErr = errors.New("cgroup.procs: permission denied")
+		if _, err := p.Synchronize(t.Context(), []*nriapi.PodSandbox{nriTestPod("sb1", 42), nriTestPod("sb-gone", 0)}, nil); err == nil || !strings.Contains(err.Error(), "D10a") || !strings.Contains(err.Error(), "sb-gone") || !strings.Contains(err.Error(), "permission denied") {
+			t.Fatalf("audit=%v: a dead sandbox with an unproven census: Synchronize = %v", audit, err)
 		}
 		if len(backend.synced) != 1 {
 			t.Fatalf("audit=%v: a failed Synchronize synced: %v", audit, backend.synced)

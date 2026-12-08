@@ -64,6 +64,12 @@ type fakeGate struct {
 	// unboundErr answers it.
 	unbound    []string
 	unboundErr error
+
+	// notNoLive answers NoLiveTasks by sandbox ID (default: proven).
+	notNoLive map[string]error
+	// realPauseAlive: PauseAlive answers as nriGate's does (PID 0 is not
+	// alive), not by dead alone.
+	realPauseAlive bool
 }
 
 func (g *fakeGate) record(format string, args ...any) {
@@ -158,7 +164,17 @@ func (g *fakeGate) HoldsMark(types.UID) bool {
 
 func (g *fakeGate) PauseAlive(pod *api.PodSandbox) bool {
 	g.record("PauseAlive %s", pod.GetId())
+	if g.realPauseAlive && pod.GetPid() == 0 {
+		return false
+	}
 	return !g.dead[pod.GetId()]
+}
+
+func (g *fakeGate) NoLiveTasks(pod *api.PodSandbox) error {
+	g.record("NoLiveTasks %s", pod.GetId())
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.notNoLive[pod.GetId()]
 }
 
 func (g *fakeGate) OnlyPauseTasks(sb Sandbox, _ *api.PodSandbox) error {

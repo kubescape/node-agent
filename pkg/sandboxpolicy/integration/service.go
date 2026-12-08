@@ -195,6 +195,10 @@ type Service struct {
 	// cgroup ID) and every cgroup below it (cgroupTasks; replaced in
 	// tests).
 	podCgroupTasks func(path string, id uint64) ([]uint32, error)
+	// podCgroupNoTasks proves that a pod cgroup (path; still cgroup ID id
+	// when id is not 0) is gone, or that it and every cgroup below it hold
+	// no task (podCgroupNoTasks; replaced in tests).
+	podCgroupNoTasks func(path string, id uint64) error
 	// pods and namespaces are the informers of the node's pods and of all
 	// namespaces (nil without a privilege or network image).
 	pods, namespaces informers.SharedInformerFactory
@@ -338,6 +342,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	cgroupRoot := filepath.Join(host.HostRoot, "sys/fs/cgroup")
 	s.podCgroupID = func(path string) (uint64, error) { return cgroupID(cgroupRoot, path) }
 	s.podCgroupTasks = func(path string, id uint64) ([]uint32, error) { return cgroupTasks(cgroupRoot, path, id) }
+	s.podCgroupNoTasks = func(path string, id uint64) error { return podCgroupNoTasks(cgroupRoot, path, id) }
 	if options.slotSections() {
 		s.pods = informers.NewSharedInformerFactoryWithOptions(options.Kubernetes, 0, informers.WithTweakListOptions(func(o *metav1.ListOptions) {
 			o.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", options.NodeName).String()

@@ -57,6 +57,8 @@ type nriGate struct {
 	resolve  func(podSandbox) (string, uint64, error)
 	// cgroupTasks is Service.podCgroupTasks (OnlyPauseTasks).
 	cgroupTasks func(path string, id uint64) ([]uint32, error)
+	// cgroupNoTasks is Service.podCgroupNoTasks (NoLiveTasks).
+	cgroupNoTasks func(path string, id uint64) error
 	// alive reports whether a host PID's process exists (pidfd_open;
 	// replaced in tests). restartSurvival reports whether restart survival
 	// is on (RestartPinRoot; replaced in tests).
@@ -559,7 +561,7 @@ func ownCgroupID(read func(pid uint32) ([]byte, error), id func(string) (uint64,
 // classification's Lookup), a bounded API GET for an informer miss (Fetch),
 // and the pod cgroup resolver with the learned layout.
 func (s *Service) newNRIGate(syncer nriSyncer, procRoot string) *nriGate {
-	n := &nriGate{s: s, sync: syncer, procRoot: procRoot, payloads: map[types.UID]nriPayload{}, alive: pidAlive, cgroupTasks: s.podCgroupTasks, restartSurvival: func() bool { return RestartPinRoot() != "" }, now: time.Now,
+	n := &nriGate{s: s, sync: syncer, procRoot: procRoot, payloads: map[types.UID]nriPayload{}, alive: pidAlive, cgroupTasks: s.podCgroupTasks, cgroupNoTasks: s.podCgroupNoTasks, restartSurvival: func() bool { return RestartPinRoot() != "" }, now: time.Now,
 		lifetimeLock: func() error { return s.agentLock.hold(host.HostRoot, execFenceRunView) }}
 	pods := s.pods.Core().V1().Pods().Lister()
 	namespaces := s.namespaces.Core().V1().Namespaces().Lister()
@@ -631,18 +633,7 @@ func toGate(sb startgate.Sandbox) gateSandbox {
 // 4810415593: an empty path would overwrite it at the next mark).
 func (n *nriGate) Sandbox(pod *api.PodSandbox) (startgate.Sandbox, error) {
 	sb := startgate.Sandbox{UID: types.UID(pod.GetUid()), Namespace: pod.GetNamespace(), Name: pod.GetName(), ID: pod.GetId(), Annotations: pod.GetAnnotations()}
-	n.gate.podMu.Lock()
-	if p := n.gate.pods[sb.UID]; p != nil && !p.released {
-		if id := p.sandboxes[sb.ID]; id != 0 {
-			sb.CgroupID = id
-			if p.sandbox.CgroupID == id {
-				sb.CgroupPath = p.sandbox.CgroupPath
-			} else {
-				sb.CgroupPath = p.markedPaths[id]
-			}
-		}
-	}
-	n.gate.podMu.Unlock()
+	sb.CgroupID, sb.CgroupPath = n.knownCgroup(sb.UID, sb.ID)
 	if sb.CgroupID != 0 {
 		return sb, nil
 	}
@@ -717,6 +708,60 @@ func sectionSettled(err error) bool {
 
 func (n *nriGate) JoinUnselected(sb startgate.Sandbox) error {
 	return n.gate.JoinUnselected(toGate(sb))
+}
+
+// knownCgroup returns the pod cgroup (ID and path) the gate knows for the
+// sandbox id of pod uid: the cgroup of its join; 0 when none.
+func (n *nriGate) knownCgroup(uid types.UID, id string) (uint64, string) {
+	if n.gate == nil {
+		return 0, ""
+	}
+	n.gate.podMu.Lock()
+	defer n.gate.podMu.Unlock()
+	p := n.gate.pods[uid]
+	if p == nil || p.released {
+		return 0, ""
+	}
+	cg := p.sandboxes[id]
+	switch {
+	case cg == 0:
+		return 0, ""
+	case p.sandbox.CgroupID == cg:
+		return cg, p.sandbox.CgroupPath
+	default:
+		return cg, p.markedPaths[cg]
+	}
+}
+
+// NoLiveTasks proves that a sandbox whose pause process is gone runs no
+// task (FU-N4-1): its pod cgroup is gone, or it and every cgroup below it
+// hold no task (Service.podCgroupNoTasks: cgroup.procs read in the host
+// cgroup namespace). The pod cgroup is the one the gate knows for the
+// sandbox (its join; still that cgroup ID), else the one the payload's
+// CgroupParent names (cgroupParentPath; the resolver cannot be used: it
+// places the pod cgroup by the pause process, which is gone, and the
+// learned layout needs the pod's QoS class). A path that cannot be
+// derived, no reader, or any read error is no proof.
+func (n *nriGate) NoLiveTasks(pod *api.PodSandbox) error {
+	uid := types.UID(pod.GetUid())
+	id, cgPath := n.knownCgroup(uid, pod.GetId())
+	if id != 0 && cgPath == "" {
+		return fmt.Errorf("pod cgroup %d has no known path", id)
+	}
+	if id == 0 {
+		p, err := cgroupParentPath(pod.GetLinux().GetCgroupParent(), uid)
+		if err != nil {
+			return fmt.Errorf("pod cgroup not derived: %w", err)
+		}
+		cgPath = p
+	}
+	if n.cgroupNoTasks == nil {
+		return errors.New("no cgroup reader")
+	}
+	if err := n.cgroupNoTasks(cgPath, id); err != nil {
+		return fmt.Errorf("pod cgroup %s: %w", cgPath, err)
+	}
+	return nil
 }
 
 // PauseAlive reports whether the sandbox's pause process exists. A PID of

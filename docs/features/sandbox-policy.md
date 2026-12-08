@@ -2018,13 +2018,42 @@ closed. While the record exists, the pod stays `Faulted`, whatever a later
 `Synchronize` classifies, and the cgroup of the sandbox is not proven at
 any `Synchronize`. Deleting the pod clears the record; the new sandbox is
 judged at `RunPodSandbox` as usual. A late `Synchronize` of an older
-connection does not drop the records of a newer one. These cases still
-fail `Synchronize` (D10(a)):
+connection does not drop the records of a newer one. The records are
+reconciled with the proof when `Synchronize` commits, under the same lock:
+the cgroup of every record that exists then is removed from the cgroups
+that `Synchronize` proves, so a record that an older connection's handler
+added after this `Synchronize` read the records is never proven by it. A
+record that an older handler adds after this commit, or between the commit
+and the proof's publication, can leave that pod cgroup proven; the record
+still refuses every create in the sandbox. These cases still fail
+`Synchronize` (D10(a)):
 - a refused pod that has a running container;
 - a refused pod whose sandbox is not proven to run only its pause process
   (a container in the Unknown state, for example);
+- a sandbox with no live pause process and no listed container that is not
+  proven to run no task (below);
 - an Unknown pod;
 - a pod whose mark failed.
+
+**A dead sandbox is skipped only once proven empty or gone (owner F1,
+FU-N4-1).** A sandbox the runtime lists with no live pause process (or no
+pause PID) and no listed container is treated as dead: it joins the gate as
+Unselected, whatever its class, with a `DeadSandbox` alert, its cgroup is not
+proven, and it does not fail `Synchronize`. It is treated so only when the
+gate proves that it runs no task, because the runtime's list omits Unknown
+containers, whose task may still run. The proof does not use the pause
+process (it is gone). The pod cgroup is the one the gate knows for the
+sandbox from its join, otherwise the one the payload's `CgroupParent` names.
+That pod cgroup must be gone (its parent, on cgroup v2, has no such entry),
+or it and every cgroup below it must list no process in `cgroup.procs`
+(read with `openat2` beneath the host cgroup root, no symlinks). A pod
+cgroup that cannot be derived, a missing parent, a file system that is not
+cgroup v2, any read error, or any process in the census leaves the sandbox
+unproven. An unproven sandbox is neither skipped nor classified:
+`Synchronize` fails (D10(a)) with a reason that names the sandbox and the
+census error. The sandboxes of a pod share its pod cgroup, so a dead
+sandbox whose pod already runs a newer sandbox fails `Synchronize` until
+the kubelet removes the dead one.
 
 **Status.** The start-gate status writer adds, to every policy's node report
 that is not `Off`:
