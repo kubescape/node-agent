@@ -104,6 +104,8 @@ previously missing event types (`exit`, `fork`).
 | New OTEL name | Description |
 |---|---|
 | `node_agent_ebpf_events_dropped_total{reason}` | eBPF events dropped due to backpressure (`reason=worker_channel_full`) or profile drops |
+| `node_agent_ebpf_drop_count_total` | The node-wide drop count `EbpfEventsDroppedAsOf` returns: kernel ring and perf buffer loss plus `ordered_queue_full`, `worker_channel_full` and samples carried on events. Cumulative since the agent started. See `docs/features/ebpf-drop-count.md`. |
+| `node_agent_ebpf_lost_samples_total` | The kernel ring and perf buffer loss alone (`datasource.LostDataTotal`), which `node_agent_ebpf_events_dropped_total` does not include. Cumulative since the agent started. |
 | `node_agent_pod_memory_cgroup_bytes` | Pod-level memory usage, read from the parent `kubepods-*-pod<UID>.slice` cgroup (one level above the container `.scope`). Covers every container in the pod, including any sidecar with no OTEL instrumentation of its own. Additive alongside `node_agent_process_memory_cgroup_bytes`, which stays container-scoped and unchanged. |
 | `node_agent_pod_memory_cgroup_limit_bytes` | Pod-level memory limit, paired with `node_agent_pod_memory_cgroup_bytes` (0 = unlimited/unresolved). |
 

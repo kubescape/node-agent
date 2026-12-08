@@ -96,6 +96,9 @@ type ContainerWatcher struct {
 	// ebpfDropped counts the worker_channel_full drops written to ebpfDropCounter.
 	// Queue overflow is counted by orderedEventQueue.DroppedTotal instead.
 	ebpfDropped atomic.Uint64
+	// dropCountMetrics is the callback that exports EbpfEventsDroppedAsOf and
+	// the kernel buffer loss as observable counters (nil if not registered).
+	dropCountMetrics metric.Registration
 
 	// Third party components
 	thirdPartyTracersInitializers mapset.Set[containerwatcher.CustomTracerInitializer]
@@ -223,7 +226,7 @@ func CreateContainerWatcher(
 		metric.WithDescription("Total eBPF events dropped due to backpressure, profile drops, or missing container attribution"),
 	)
 
-	return &ContainerWatcher{
+	cw := &ContainerWatcher{
 		// Configuration
 		cfg:               cfg,
 		containerSelector: containercollection.ContainerSelector{},
@@ -271,7 +274,16 @@ func CreateContainerWatcher(
 
 		// Lifecycle
 		containerEolNotificationChannel: make(chan *containercollection.Container, cfg.ContainerEolNotificationBuffer),
-	}, nil
+	}
+
+	// The drop-count gauges are telemetry only: a registration failure is
+	// logged and the watcher runs without them.
+	if reg, err := cw.registerDropCountMetrics(otelsetup.Meter()); err != nil {
+		logger.L().Warning("registering the eBPF drop count metrics", helpers.Error(err))
+	} else {
+		cw.dropCountMetrics = reg
+	}
+	return cw, nil
 }
 
 // CreateIGContainerWatcher creates a new container watcher with the ordered event processing design
@@ -501,6 +513,13 @@ func (cw *ContainerWatcher) Stop() {
 	// Close socket enricher
 	if cw.socketEnricher != nil {
 		cw.socketEnricher.Close()
+	}
+
+	if cw.dropCountMetrics != nil {
+		if err := cw.dropCountMetrics.Unregister(); err != nil {
+			logger.L().Warning("unregistering the eBPF drop count metrics", helpers.Error(err))
+		}
+		cw.dropCountMetrics = nil
 	}
 
 	cw.running = false
