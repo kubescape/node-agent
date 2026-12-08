@@ -18,12 +18,22 @@ import (
 
 type ProfileResolver struct {
 	client spdxv1beta1.ContainerProfilesGetter
+	// ready is closed once storage was first ready (nil: ready).
+	ready <-chan struct{}
 }
 
 var _ sandboxpolicy.SourceResolver = (*ProfileResolver)(nil)
 
 func NewProfileResolver(client spdxv1beta1.ContainerProfilesGetter) *ProfileResolver {
 	return &ProfileResolver{client: client}
+}
+
+// AwaitingStorage makes the resolver refuse with
+// sandboxpolicy.ErrSourcesNotReady until ready is closed (storage first
+// ready), so the controller keeps a previous run's pins meanwhile.
+func (r *ProfileResolver) AwaitingStorage(ready <-chan struct{}) *ProfileResolver {
+	r.ready = ready
+	return r
 }
 
 // ResolveExecs imports only complete, unambiguous literal-path exec allowlists.
@@ -37,6 +47,13 @@ func (r *ProfileResolver) ResolveExecs(ctx context.Context, namespace, name, con
 	}
 	if namespace == "" || name == "" || container == "" {
 		return nil, fmt.Errorf("ContainerProfile namespace/name/container are required")
+	}
+	if r.ready != nil {
+		select {
+		case <-r.ready:
+		default:
+			return nil, sandboxpolicy.ErrSourcesNotReady
+		}
 	}
 	profile, err := r.client.ContainerProfiles(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {

@@ -242,8 +242,31 @@ func main() {
 	// Fetch cluster UID from kube-system namespace
 	clusterUID := utils.GetClusterUID(k8sClient.GetKubernetesClient())
 
-	storageClient, err := storage.CreateStorage(clusterData.Namespace)
+	storageClient, err := storage.NewStorage(clusterData.Namespace)
 	if err != nil {
+		logger.L().Ctx(ctx).Fatal("error creating the storage client", helpers.Error(err))
+	}
+	// With sandbox policy on, the start gate and the startup taint removal
+	// must not wait for storage: storage may itself wait on them (Pending on
+	// the startup taint, or refused by a runtime that requires the gate).
+	// Their decisions read no storage (a ContainerProfile source resolves at
+	// the container's binding, which fails while storage is unavailable).
+	// The wait then runs alongside, and main waits for it before the dynamic
+	// watcher starts. Otherwise storage is ready before anything starts.
+	var storageReady <-chan error
+	// Closed once storage is first ready; until then the sandbox policy
+	// service's ContainerProfile resolver refuses with ErrSourcesNotReady.
+	var storageUp chan struct{}
+	if cfg.EnableSandboxPolicy {
+		storageUp = make(chan struct{})
+		storageReady = waitInBackground(func() error {
+			err := storageClient.WaitReady()
+			if err == nil {
+				close(storageUp)
+			}
+			return err
+		})
+	} else if err := storageClient.WaitReady(); err != nil {
 		logger.L().Ctx(ctx).Fatal("error creating the storage client", helpers.Error(err))
 	}
 
@@ -300,7 +323,11 @@ func main() {
 		// Create SeccompProfile client based on configured backend
 		seccompClient := storage.CreateSeccompProfileClient(cfg.SeccompProfileBackend, storageClient.GetStorageClient(), k8sClient.GetDynamicClient())
 		seccompWatcher = seccompprofilewatcher.NewSeccompProfileWatcher(seccompClient, seccompManager)
-		seccompWatcher.Start(ctx)
+		// Its first list of the existing profiles is not retried: with the
+		// storage wait in the background it starts once storage is ready.
+		if storageReady == nil {
+			seccompWatcher.Start(ctx)
+		}
 	} else {
 		seccompManager = seccompmanager.NewSeccompManagerMock()
 	}
@@ -620,7 +647,7 @@ func main() {
 					MaxFilesPerDirectory: cfg.SandboxPolicyFileWriteActivity.MaxFilesPerDirectory,
 					MaxContainers:        cfg.SandboxPolicyFileWriteActivity.MaxContainersPerHour,
 				},
-				Sources:      sandboxintegration.NewProfileResolver(storageClient.GetStorageClient()),
+				Sources:      sandboxintegration.NewProfileResolver(storageClient.GetStorageClient()).AwaitingStorage(storageUp),
 				Receivers:    thirdPartyTracers.ThirdPartyEventReceivers,
 				OnError:      func(err error) { logger.L().Ctx(ctx).Error("sandbox policy service diagnostic", helpers.Error(err)) },
 				OnWarning:    func(err error) { logger.L().Ctx(ctx).Warning("sandbox policy configuration", helpers.Error(err)) },
@@ -730,11 +757,26 @@ func main() {
 		defer stopGVisor()
 	}
 
-	dWatcher.Start(ctx)
-	defer dWatcher.Stop(ctx)
+	// The storage wait started before the sandbox policy service (with the
+	// feature on). A failure withdraws the sandbox service before exiting, as
+	// a container watcher failure does; a shutdown signal while waiting goes
+	// straight to the shutdown below.
+	sig, storageErr := awaitStorage(storageReady, shutdown)
+	if storageErr != nil {
+		logger.L().Ctx(ctx).Error("error creating the storage client", helpers.Error(storageErr))
+		closeSandbox()
+		os.Exit(utils.ExitCodeError)
+	}
+	if sig == nil {
+		if seccompWatcher != nil && storageReady != nil {
+			seccompWatcher.Start(ctx)
+		}
+		dWatcher.Start(ctx)
+		defer dWatcher.Stop(ctx)
 
-	// Wait for shutdown signal
-	sig := <-shutdown
+		// Wait for shutdown signal
+		sig = <-shutdown
+	}
 
 	switch sig {
 	case os.Interrupt:
@@ -755,6 +797,29 @@ func main() {
 // watcher's Start wait for the sandbox policy service's start: its node start
 // (FullStartupTimeout) plus a margin.
 const sandboxTracerDelayBound = igbackend.FullStartupTimeout + 30*time.Second
+
+// waitInBackground runs wait in a goroutine and delivers its result.
+func waitInBackground(wait func() error) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- wait() }()
+	return done
+}
+
+// awaitStorage waits for the storage wait's result, or for a shutdown signal
+// that comes first. A nil ready (storage was ready before anything started)
+// returns at once.
+func awaitStorage(ready <-chan error, shutdown <-chan os.Signal) (os.Signal, error) {
+	if ready == nil {
+		return nil, nil
+	}
+	select {
+	case err := <-ready:
+		return nil, err
+	case sig := <-shutdown:
+		logger.L().Warning("shutdown requested before storage was ready")
+		return sig, nil
+	}
+}
 
 // awaitClosed waits until done is closed or deadline passes, and reports
 // whether done was closed.

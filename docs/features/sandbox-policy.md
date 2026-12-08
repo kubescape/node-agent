@@ -2075,6 +2075,39 @@ and the kubelet may restart them before node-agent runs; only the runtime's
 `required_plugins` (containerd 2.2 or later, naming the gate) refuses those
 creates until the gate registers. The taint is not re-added on reboot.
 
+**Start order and storage.** With `sandboxPolicyEnabled`, node-agent does not
+wait for kubescape storage before it starts the sandbox policy service, so
+the gate registers and the startup taint is removed (on `Connected`, or at
+start with the gate off) while storage is still unavailable. Storage itself
+may wait on them: Pending on the startup taint, or refused by a runtime whose
+`required_plugins` names the gate. The gate's decision reads no storage. A
+`Strict` pod whose policy has a ContainerProfile source is still refused at
+the gate (D1), whatever storage's state. Other sources resolve only at the
+container's binding.
+
+Known window: after a node-agent start (a restart included), until storage
+is first ready (at most the storage wait, about 5 min), a container that a
+policy with a ContainerProfile source selects gets no plan from this
+process, including the policies that select it without sources. A container
+keeps whatever a previous run left pinned for it; a new container gets
+no enforcement from those policies in the window. Status reports every
+policy that selects the container as failed on it. A refresh once storage
+is ready installs the full plan. A later storage outage is handled as
+before: a container this process already bound keeps the policy's last
+compiled rules, a new container gets its plan without the sourced policy,
+and the failure is reported.
+
+The storage wait (60 tries 5 s apart) runs alongside; node-agent waits for it before the dynamic watcher starts. If it
+gives up, node-agent closes the sandbox policy service (as on a container
+watcher failure) and exits with code 1. A shutdown signal during the wait
+goes straight to the normal shutdown. The seccomp profile watcher and the
+dynamic watcher start once storage is ready; until then the other components
+that use storage (profiles, SBOMs) run with their storage calls failing, as
+during a storage restart. Exiting when the wait gives up deregisters the gate
+until node-agent restarts: with `required_plugins`, the node refuses creates
+in that gap (fail closed). With the feature off, node-agent waits for storage
+before anything starts, as before.
+
 Provisioning options (check your provider's and autoscaler's documentation
 for your version):
 

@@ -515,6 +515,12 @@ type RuntimeHelperReporter interface {
 // It must return an error for missing/incomplete profiles; empty successful results
 // mean a known complete profile with no execs. Rules retain their predicates.
 // The caller invokes Controller.Reconcile when referenced profile content changes.
+// ErrSourcesNotReady: the resolver's store (kubescape storage) has not been
+// ready yet in this process. A binding that fails with it and has no plan
+// installed by this process keeps what the backend holds (a previous run's
+// pins) instead of a plan without the sourced policy.
+var ErrSourcesNotReady = errors.New("ContainerProfile sources are not readable yet: storage is not ready")
+
 type SourceResolver interface {
 	ResolveExecs(context.Context, string, string, string) ([]api.ExecRule, error)
 }
