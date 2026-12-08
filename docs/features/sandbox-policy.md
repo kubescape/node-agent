@@ -1986,6 +1986,33 @@ in the gate's last error: after a refused `Configure` or `Synchronize`, the
 connection close that follows (for example "ttrpc: server closed") does not
 replace the refusal as the last error (`startgate.ConnTracker.Closed`).
 
+**A refused pod with no container does not block registration (FU-N4-1).**
+containerd's `required_plugins` check guards container creates only, not pod
+sandboxes. While the plugin is away (a node-agent restart, for example),
+kubelet can therefore create the sandbox of a pod the gate refuses at create
+time: a Strict pod with exec rules while the exec restart fence is not active
+(D2), or a refused Strict shape (D1). Such a sandbox runs only its pause
+process, because its container creates were refused. If `Synchronize`
+failed on it, the gate would never register again, and the node would refuse
+every create until the pod is deleted. So `Synchronize` does not fail on a
+sandbox it refuses for D1 or D2 when the runtime lists no container in it.
+containerd lists only containers that have not exited, so a pod admitted
+earlier whose containers have all exited, a crash-looping one for example, is
+treated the same way. `Synchronize` records the sandbox as refused instead
+(only when it registers), lists the pod `Faulted` with the reason, and
+reports it once ("refused sandbox with no container recorded, its containers
+stay refused"). Every later `CreateContainer` and `StartContainer` in that
+sandbox is refused with the recorded reason ("its sandbox was refused at
+Synchronize (delete the pod to retry)"). That holds even if the pod would be
+admitted now, for example after the fence became active or the pod became
+exempt: the gate does not judge what such a sandbox holds, so it fails
+closed. Deleting the pod clears the record, and the new sandbox is
+judged at `RunPodSandbox` as usual. The cgroup of a recorded sandbox is not
+proven at `Synchronize`. These cases still fail `Synchronize` (D10(a)):
+- a refused pod that has a running container;
+- an Unknown pod;
+- a pod whose mark failed.
+
 **Status.** The start-gate status writer adds, to every policy's node report
 that is not `Off`:
 

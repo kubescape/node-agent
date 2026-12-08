@@ -697,6 +697,7 @@ func TestS5SynchronizeD10a(t *testing.T) {
 		name    string
 		byID    map[string]sandboxpolicy.PodClassification
 		marks   [][]sandboxpolicy.PodSectionResult
+		ctrs    []*api.Container
 		wantErr string
 		synced  string
 	}{
@@ -710,7 +711,10 @@ func TestS5SynchronizeD10a(t *testing.T) {
 		{name: "one unknown", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": unknownCls}, wantErr: "D10a"},
 		{name: "one unmarkable strict", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": sel(true)}, marks: [][]sandboxpolicy.PodSectionResult{failed(errors.New("busy"))}, wantErr: "D10a"},
 		{name: "one unmarkable audit", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": sel(false)}, marks: [][]sandboxpolicy.PodSectionResult{failed(errors.New("busy"))}, wantErr: "D10a"},
-		{name: "one strict sources", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": withShape(sel(true), sandboxpolicy.ShapeSources)}, wantErr: "D10a"},
+		// FU-N4-1: a refused (D1) sandbox fails it only with a container;
+		// without one it is recorded refused (fu_n4_1_test.go).
+		{name: "one strict sources", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": withShape(sel(true), sandboxpolicy.ShapeSources)}, ctrs: []*api.Container{{Id: "c2", PodSandboxId: "sb2"}}, wantErr: "D10a"},
+		{name: "one strict sources, no container", byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": withShape(sel(true), sandboxpolicy.ShapeSources)}, synced: "5:[1]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := &classifyByID{fakeGate: fakeGate{marks: tc.marks}, byID: tc.byID}
@@ -722,7 +726,7 @@ func TestS5SynchronizeD10a(t *testing.T) {
 				t.Fatal(err)
 			}
 			p.epoch.Store(5)
-			_, err := p.Synchronize(t.Context(), pods, nil)
+			_, err := p.Synchronize(t.Context(), pods, tc.ctrs)
 			noFatal(t, err)
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("err = %v, want %q", err, tc.wantErr)
