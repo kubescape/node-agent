@@ -2080,23 +2080,26 @@ wait for kubescape storage before it starts the sandbox policy service, so
 the gate registers and the startup taint is removed (on `Connected`, or at
 start with the gate off) while storage is still unavailable. Storage itself
 may wait on them: Pending on the startup taint, or refused by a runtime whose
-`required_plugins` names the gate. The gate's decision reads no storage. A
-`Strict` pod whose policy has a ContainerProfile source is still refused at
-the gate (D1), whatever storage's state. Other sources resolve only at the
+`required_plugins` names the gate. The gate's decision reads no storage.
+With the gate on, a `Strict` pod whose policy has a ContainerProfile source
+is refused at the gate (D1), whatever storage's state. With the gate off
+(the default) nothing refuses it. Other sources resolve only at the
 container's binding.
 
 Known window: after a node-agent start (a restart included), until storage
 is first ready (the storage wait: about 5 min of retry delays plus the
-probes' own time), a container that a
-policy with a ContainerProfile source selects gets no plan from this
-process, including the policies that select it without sources. A container
-keeps whatever a previous run left pinned for it; a new container gets
-no enforcement from those policies in the window. Status reports every
-policy that selects the container as failed on it. A refresh once storage
-is ready installs the full plan. A later storage outage is handled as
-before: a container this process already bound keeps the policy's last
-compiled rules, a new container gets its plan without the sourced policy,
-and the failure is reported.
+probes' own time), a container that a policy with a ContainerProfile source
+selects gets no plan from this process. That includes the policies that
+select it without sources, `Strict` (Enforce) policies too. A container
+keeps whatever a previous run left pinned for it; a new container gets no
+enforcement from those policies in the window. With the gate off, nothing
+refuses such a container. That is the same as before this change, when
+node-agent ran no sandbox policy controller at all until storage was ready.
+Status reports every policy that selects the container as failed on it. A
+refresh once storage is ready installs the full plan. A later storage
+outage is handled as before: a container this process already bound keeps
+the policy's last compiled rules, a new container gets its plan without the
+sourced policy, and the failure is reported.
 
 The storage wait (61 probes 5 s apart, so 5 min of retry delays plus each
 probe's own time; there is no overall deadline) runs alongside; node-agent
