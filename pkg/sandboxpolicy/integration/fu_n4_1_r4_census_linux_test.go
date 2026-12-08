@@ -83,19 +83,17 @@ func TestFUN41R4PodCgroupNoTasks(t *testing.T) {
 			}
 		})
 	}
-	t.Run("unreadable directory", func(t *testing.T) {
-		if os.Geteuid() == 0 {
-			t.Skip("root reads a mode-0 directory")
-		}
+	// An unreadable cgroup.procs proves nothing. A directory in its place
+	// opens but fails the read (EISDIR) for every uid, root included, so
+	// the error path runs everywhere (no permission-based fixture).
+	t.Run("unreadable cgroup.procs", func(t *testing.T) {
 		root := t.TempDir()
-		fsType := noTasksTree(t, root, map[string]string{"pod1": "", "pod1/ctr": ""})
-		ctr := filepath.Join(root, "kubepods/pod1/ctr")
-		if err := os.Chmod(ctr, 0); err != nil {
+		fsType := noTasksTree(t, root, map[string]string{"pod1": "", "pod1/ctr": "-"})
+		if err := os.Mkdir(filepath.Join(root, "kubepods/pod1/ctr/cgroup.procs"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = os.Chmod(ctr, 0o755) })
-		if err := podCgroupNoTasksOn(root, "/kubepods/pod1", 0, fsType); err == nil || !strings.Contains(err.Error(), "permission denied") {
-			t.Fatalf("err = %v, want the permission error", err)
+		if err := podCgroupNoTasksOn(root, "/kubepods/pod1", 0, fsType); err == nil || !strings.Contains(err.Error(), "ctr/cgroup.procs") || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("err = %v, want the cgroup.procs read error", err)
 		}
 	})
 	// Not cgroup v2: a missing pod cgroup proves nothing either (a wrong
