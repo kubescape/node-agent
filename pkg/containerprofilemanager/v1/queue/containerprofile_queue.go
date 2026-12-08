@@ -147,6 +147,7 @@ type QueueData struct {
 	errorCallback ErrorCallback
 	maxQueueSize  int
 	maxAttempts   int
+	ready         <-chan struct{}
 	maxSplitDepth int
 	retryInterval time.Duration
 	metrics       metricsmanager.MetricsManager
@@ -191,6 +192,10 @@ type QueueConfig struct {
 	ItemsPerSegment int
 	ErrorCallback   ErrorCallback
 	MetricsManager  metricsmanager.MetricsManager
+	// Ready, when set, holds processing until it is closed (storage first
+	// ready): a retry against storage that is not up yet would spend the
+	// items' retry budget. The items stay queued meanwhile.
+	Ready <-chan struct{}
 }
 
 // NewQueueData creates a new QueueData instance with simple LRU behavior
@@ -253,6 +258,7 @@ func NewQueueData(ctx context.Context, creator storage.ProfileCreator, config Qu
 		errorCallback:    config.ErrorCallback,
 		maxQueueSize:     config.MaxQueueSize,
 		maxAttempts:      config.MaxAttempts,
+		ready:            config.Ready,
 		maxSplitDepth:    config.MaxSplitDepth,
 		maxStitchBacklog: maxStitchBacklogFor(config.MaxQueueSize),
 		retryInterval:    config.RetryInterval,
@@ -516,8 +522,24 @@ func (qd *QueueData) processQueue() {
 			logger.L().Info("queue processor stopping due to context cancellation...")
 			return
 		case <-ticker.C:
+			if !qd.storageReady() {
+				continue
+			}
 			qd.processAllItems()
 		}
+	}
+}
+
+// storageReady reports whether config.Ready is closed (nil: ready).
+func (qd *QueueData) storageReady() bool {
+	if qd.ready == nil {
+		return true
+	}
+	select {
+	case <-qd.ready:
+		return true
+	default:
+		return false
 	}
 }
 

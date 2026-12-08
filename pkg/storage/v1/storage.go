@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -34,6 +35,9 @@ type Storage struct {
 	storageClient spdxv1beta1.SpdxV1beta1Interface
 	namespace     string
 	multiplier    *int // used for testing to multiply the resources by this
+	// ready is closed once WaitReady succeeded (nil: no wait, ready).
+	ready     chan struct{}
+	readyOnce sync.Once
 }
 
 var _ storage.ProfileClient = (*Storage)(nil)
@@ -85,17 +89,27 @@ func NewStorage(namespace string) (*Storage, error) {
 		storageClient: clientset.SpdxV1beta1(),
 		namespace:     namespace,
 		multiplier:    getMultiplier(),
+		ready:         make(chan struct{}),
 	}, nil
+}
+
+// Ready is closed once WaitReady succeeded (storage.ReadyNotifier).
+func (sc *Storage) Ready() <-chan struct{} {
+	return sc.ready
 }
 
 // WaitReady waits for storage to be ready: 60 tries 5 s apart, then an error.
 // It probes ContainerProfiles — the unified profile resource — not
 // ApplicationProfiles, which no longer exists in storage.
 func (sc *Storage) WaitReady() error {
-	return waitForStorage(func() error {
+	err := waitForStorage(func() error {
 		_, err := sc.storageClient.ContainerProfiles("default").List(context.Background(), metav1.ListOptions{})
 		return err
 	}, backoff.WithMaxRetries(backoff.NewConstantBackOff(5*time.Second), 60))
+	if err == nil && sc.ready != nil {
+		sc.readyOnce.Do(func() { close(sc.ready) })
+	}
+	return err
 }
 
 func waitForStorage(probe func() error, b backoff.BackOff) error {

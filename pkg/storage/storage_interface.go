@@ -18,6 +18,12 @@ type ProfileClient interface {
 }
 
 // ProfileCreator defines the interface for creating container profiles
+// ReadyNotifier is a storage client that tells when storage was first ready
+// (Storage: WaitReady succeeded). A nil channel means ready.
+type ReadyNotifier interface {
+	Ready() <-chan struct{}
+}
+
 type ProfileCreator interface {
 	CreateContainerProfileDirect(profile *v1beta1.ContainerProfile) error
 }

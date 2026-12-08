@@ -230,6 +230,13 @@ func NewContainerProfileManager(
 		}
 	}
 
+	// The queue holds its items until storage is first ready, when the
+	// storage client tells (node-agent then starts before storage).
+	var storageReady <-chan struct{}
+	if r, ok := storageClient.(storage.ReadyNotifier); ok {
+		storageReady = r.Ready()
+	}
+
 	// Initialize queue with storage as the ProfileCreator
 	queueData, err := queue.NewQueueData(ctx, storageClient, queue.QueueConfig{
 		QueueName:       queue.DefaultQueueName,
@@ -238,6 +245,7 @@ func NewContainerProfileManager(
 		RetryInterval:   queue.DefaultRetryInterval,
 		ItemsPerSegment: queue.ItemsPerSegment,
 		ErrorCallback:   containerProfileManager,
+		Ready:           storageReady,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize queue: %w", err)

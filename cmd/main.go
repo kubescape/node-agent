@@ -253,19 +253,12 @@ func main() {
 	// the container's binding, which fails while storage is unavailable).
 	// The wait then runs alongside, and main waits for it before the dynamic
 	// watcher starts. Otherwise storage is ready before anything starts.
+	// Until storage is first ready (storageClient.Ready), the sandbox policy
+	// service's ContainerProfile resolver refuses with ErrSourcesNotReady and
+	// the container profile queue holds its items.
 	var storageReady <-chan error
-	// Closed once storage is first ready; until then the sandbox policy
-	// service's ContainerProfile resolver refuses with ErrSourcesNotReady.
-	var storageUp chan struct{}
 	if cfg.EnableSandboxPolicy {
-		storageUp = make(chan struct{})
-		storageReady = waitInBackground(func() error {
-			err := storageClient.WaitReady()
-			if err == nil {
-				close(storageUp)
-			}
-			return err
-		})
+		storageReady = waitInBackground(storageClient.WaitReady)
 	} else if err := storageClient.WaitReady(); err != nil {
 		logger.L().Ctx(ctx).Fatal("error creating the storage client", helpers.Error(err))
 	}
@@ -647,7 +640,7 @@ func main() {
 					MaxFilesPerDirectory: cfg.SandboxPolicyFileWriteActivity.MaxFilesPerDirectory,
 					MaxContainers:        cfg.SandboxPolicyFileWriteActivity.MaxContainersPerHour,
 				},
-				Sources:      sandboxintegration.NewProfileResolver(storageClient.GetStorageClient()).AwaitingStorage(storageUp),
+				Sources:      sandboxintegration.NewProfileResolver(storageClient.GetStorageClient()).AwaitingStorage(storageClient.Ready()),
 				Receivers:    thirdPartyTracers.ThirdPartyEventReceivers,
 				OnError:      func(err error) { logger.L().Ctx(ctx).Error("sandbox policy service diagnostic", helpers.Error(err)) },
 				OnWarning:    func(err error) { logger.L().Ctx(ctx).Warning("sandbox policy configuration", helpers.Error(err)) },

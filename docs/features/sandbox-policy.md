@@ -2086,7 +2086,8 @@ the gate (D1), whatever storage's state. Other sources resolve only at the
 container's binding.
 
 Known window: after a node-agent start (a restart included), until storage
-is first ready (at most the storage wait, about 5 min), a container that a
+is first ready (the storage wait: about 5 min of retry delays plus the
+probes' own time), a container that a
 policy with a ContainerProfile source selects gets no plan from this
 process, including the policies that select it without sources. A container
 keeps whatever a previous run left pinned for it; a new container gets
@@ -2097,13 +2098,15 @@ before: a container this process already bound keeps the policy's last
 compiled rules, a new container gets its plan without the sourced policy,
 and the failure is reported.
 
-The storage wait (60 tries 5 s apart) runs alongside; node-agent waits for it before the dynamic watcher starts. If it
-gives up, node-agent closes the sandbox policy service (as on a container
+The storage wait (61 probes 5 s apart, so 5 min of retry delays plus each
+probe's own time; there is no overall deadline) runs alongside; node-agent
+waits for it before the dynamic watcher starts. If it gives up, node-agent closes the sandbox policy service (as on a container
 watcher failure) and exits with code 1. A shutdown signal during the wait
 goes straight to the normal shutdown. The seccomp profile watcher and the
-dynamic watcher start once storage is ready; until then the other components
-that use storage (profiles, SBOMs) run with their storage calls failing, as
-during a storage restart. Exiting when the wait gives up deregisters the gate
+dynamic watcher start once storage is ready, and the container profile
+queue holds its items until then (a retry would spend their retry budget);
+the other components that use storage (SBOMs, the profile cache) run with
+their storage calls failing, as during a storage restart. Exiting when the wait gives up deregisters the gate
 until node-agent restarts: with `required_plugins`, the node refuses creates
 in that gap (fail closed). With the feature off, node-agent waits for storage
 before anything starts, as before.
