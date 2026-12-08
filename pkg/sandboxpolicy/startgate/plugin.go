@@ -1144,6 +1144,11 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	// (configSeq and input epoch), so that classification saw exactly what
 	// the walk sees.
 	syncSeq := p.gate.ClassificationSeq(ctx)
+	// The status sequence before the walk: the prune below removes only
+	// entries written up to it.
+	p.statusMu.Lock()
+	statusFrom := p.statusSeq
+	p.statusMu.Unlock()
 	// The runtime lists every container that has not exited (containerd
 	// ListContainers drops EXITED and UNKNOWN): any of them keeps its
 	// sandbox live.
@@ -1179,11 +1184,18 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 			// but the pause process: the runtime's list omits UNKNOWN
 			// containers, whose task may still run. Its containers stay
 			// refused (syncRefused), its cgroup unproven (held, below).
-			if err := p.onlyPauseTasks(pods[i]); err != nil {
+			cgroup, err := p.onlyPauseTasks(pods[i])
+			if err == nil && o.cgroup != 0 && o.cgroup != cgroup {
+				err = fmt.Errorf("its pod cgroup resolved as %d, then as %d", o.cgroup, cgroup)
+			}
+			if err != nil {
 				errs = append(errs, fmt.Errorf("%v; not recorded as a refused sandbox with no container (FU-N4-1): its pod cgroup is not proven to hold only the pause process: %v", o.err, err))
 				continue
 			}
-			refused[pods[i].GetId()] = syncRefusal{reason: o.err.Error(), class: o.class, cgroup: o.cgroup}
+			// The cgroup the census proved: the walk's own lookup may have
+			// failed (cgroup 0), and a record without its cgroup would be
+			// neither held nor reproved (CodeRabbit #1258).
+			refused[pods[i].GetId()] = syncRefusal{reason: o.err.Error(), class: o.class, cgroup: cgroup}
 			continue
 		}
 		if o.err != nil {
@@ -1205,19 +1217,29 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	held := map[uint64]bool{}
 	heldBy := map[string]uint64{}
 	for i, o := range outcomes {
-		if o.cgroup == 0 {
+		id := pods[i].GetId()
+		cgroup := o.cgroup
+		r, recorded := refused[id]
+		if !recorded {
+			r, recorded = kept[id]
+		}
+		if recorded {
+			// A record is held by its own cgroup (never 0: the census
+			// proved it), whatever this walk resolved.
+			cgroup = r.cgroup
+			if cgroup == 0 {
+				errs = append(errs, fmt.Errorf("pod sandbox %s: recorded refused with no pod cgroup (FU-N4-1)", id))
+				continue
+			}
+		}
+		if cgroup == 0 {
 			continue
 		}
-		id := pods[i].GetId()
-		_, recorded := kept[id]
-		if _, ok := refused[id]; ok {
-			recorded = true
-		}
 		if o.proven && !recorded {
-			proven[o.cgroup] = true
+			proven[cgroup] = true
 		} else {
-			held[o.cgroup] = true
-			heldBy[id] = o.cgroup
+			held[cgroup] = true
+			heldBy[id] = cgroup
 		}
 	}
 	if len(errs) > 0 {
@@ -1241,14 +1263,17 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	if syncSeq.Config != 0 {
 		p.gate.SetNRISyncSeq(epoch, syncSeq)
 	}
-	// The status keeps only the pods the runtime still lists (F7).
+	// The status keeps only the pods the runtime still lists (F7), of the
+	// entries written before this walk began (statusFrom): a later write
+	// (a newer Synchronize's, or a handler's for a pod this listing
+	// predates) is not this listing's to judge (CodeRabbit #1258).
 	listedUID := make(map[types.UID]bool, len(pods))
 	for _, pod := range pods {
 		listedUID[types.UID(pod.GetUid())] = true
 	}
 	p.statusMu.Lock()
-	for uid := range p.status {
-		if !listedUID[uid] {
+	for uid, st := range p.status {
+		if !listedUID[uid] && st.seq <= statusFrom {
 			delete(p.status, uid)
 		}
 	}
@@ -1259,17 +1284,20 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 // onlyPauseTasks proves that the pod's sandbox runs no task but its pause
 // process (Gate.OnlyPauseTasks); an unresolved pod cgroup or no pause PID
 // proves nothing (FU-N4-1).
-func (p *Plugin) onlyPauseTasks(pod *api.PodSandbox) error {
+func (p *Plugin) onlyPauseTasks(pod *api.PodSandbox) (uint64, error) {
 	sb, err := p.gate.Sandbox(pod)
 	switch {
 	case err != nil:
-		return err
+		return 0, err
 	case sb.CgroupID == 0:
-		return errors.New("its pod cgroup is not resolved")
+		return 0, errors.New("its pod cgroup is not resolved")
 	case pod.GetPid() == 0:
-		return errors.New("it has no pause PID")
+		return 0, errors.New("it has no pause PID")
 	}
-	return p.gate.OnlyPauseTasks(sb, pod)
+	if err := p.gate.OnlyPauseTasks(sb, pod); err != nil {
+		return 0, err
+	}
+	return sb.CgroupID, nil
 }
 
 // listedSyncRefused returns the recorded refused sandboxes that listed
