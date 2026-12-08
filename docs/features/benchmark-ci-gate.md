@@ -7,6 +7,7 @@ related_code:
   - benchmark/compare-metrics.py
   - benchmark/dedup-bench.sh
   - .github/workflows/benchmark.yaml
+  - benchmark/kernel-check/tp_cpu_repro.c
 ---
 
 # Performance Benchmark CI Gate
@@ -55,6 +56,24 @@ A synthetic +20% sustained CPU regression (scaling every node-agent CPU
 sample in a real run's AFTER data) still fails both Avg CPU and Peak CPU
 (p95) at their new thresholds, confirming the gate still catches genuine
 regressions.
+
+## Kernel check (#1249)
+
+The benchmark is bimodal ([#1249](https://github.com/kubescape/node-agent/issues/1249)):
+in some runs node-agent never tracks the load-simulator container, and every
+tracer's numbers collapse. One known cause is a kernel bug. On some kernels a
+BPF program on `syscalls/sys_enter_execve` runs only on the CPU that holds
+the perf event. The IG container hook (`ig_execve_e`) then misses the runc
+argv for new containers on other CPUs. This happens on the EOL 7.1.y
+stable branch from v7.1.6 and on vendor kernels built from it.
+
+The `Kernel check` step in `.github/workflows/benchmark.yaml` runs before the
+benchmark. It records `uname -a` and runs `benchmark/kernel-check/tp_cpu_repro.c`
+(raw `bpf()` and `perf_event_open`, no libbpf), which counts execs per CPU on
+`sys_enter_execve` and `sys_exit_execve`. The last line is `OK: ...` or
+`BUG: enter program missed execs on N of M CPUs`. The result goes to the job
+summary and to the `kernel-check` artifact. The step has
+`continue-on-error: true` and never fails the job.
 
 ## Before-image baseline (not changed in this fix)
 

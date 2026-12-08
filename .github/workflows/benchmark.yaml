@@ -44,6 +44,30 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Record the runner kernel and check whether BPF on sys_enter_execve runs
+      # on every CPU (#1249). Some kernels run it only on the CPU that holds
+      # the perf event, so the IG container hook misses new containers and
+      # the load simulator goes untracked. Informational: never fails the job.
+      - name: Kernel check
+        continue-on-error: true
+        run: |
+          out="${{ runner.temp }}/kernel-check"
+          mkdir -p "$out"
+          { uname -a; cat /proc/version; echo "nproc: $(nproc)"; } | tee "$out/kernel.txt"
+          cc -O2 -Wall -o "$out/tp_cpu_repro" benchmark/kernel-check/tp_cpu_repro.c
+          set +e
+          sudo "$out/tp_cpu_repro" 0 20 execve | tee "$out/tp_cpu_repro.txt"
+          rc=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "### Kernel check"
+            echo '```'
+            cat "$out/kernel.txt"
+            tail -n 1 "$out/tp_cpu_repro.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "tp_cpu_repro exit code: $rc (0 = BPF runs on every CPU, 1 = bug present)"
+
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
@@ -164,4 +188,13 @@ jobs:
         with:
           name: benchmark-results
           path: ${{ github.workspace }}/benchmark-output/
+          retention-days: 30
+
+      - name: Upload kernel check
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: kernel-check
+          path: ${{ runner.temp }}/kernel-check/*.txt
           retention-days: 30
