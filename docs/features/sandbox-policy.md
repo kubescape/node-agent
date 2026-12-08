@@ -2095,9 +2095,11 @@ policy that selects it as failed on it, `Strict` (Enforce) policies
 included. A container may hold such pins if it was running when the
 sandbox policy service started, or if it was seen later but its process
 started before the service did (a namespace filter re-admitting a running
-container). node-agent reads that start from the host's
-`/proc/<pid>/stat` (field 22, starttime) and the boot time in `/proc/stat`;
-if the read fails, the container is treated as possibly holding pins. Any
+container). node-agent compares the process start from the host's
+`/proc/<pid>/stat` (field 22, starttime, time since boot) with the boot
+clock (`CLOCK_BOOTTIME`) read when the service started, so a wall-clock step
+does not change the result; if the read fails, the container is treated as
+possibly holding pins. Any
 other container gets its plan at once without the sourced policies, so its source-free policies, `Strict`
 included, apply immediately, and the sourced ones are reported failed. A
 refresh once storage is ready installs the full plan. A later storage
