@@ -1696,6 +1696,18 @@ from the start, whether or not the gate then starts; the record keeps them
 on: turning the key off later does not turn them off until an authorized
 fence retirement lifts the sections, or the node reboots.
 
+**Runtime support: containerd 2.0 or later.** The gate's NRI `Configure`
+needs the runtime's plugin request timeout, which the runtime sends only when
+it is built with containerd/nri v0.7.0 or later. containerd 1.7 is not
+supported: upstream 1.7.25 and earlier, and distribution builds that link an
+older NRI (for example Debian's `1.7.24~ds1`), send none. The gate then refuses
+every connection ("start gate: runtime containerd <version> request timeout 0s
+leaves no work budget") and stays `Unavailable` (fail closed). With a startup taint set
+(`sandboxPolicyStartGateStartupTaint`), it is then never removed, so the node
+takes no new pods that lack a matching toleration. Upstream containerd 1.7.26 and later are built with a newer NRI,
+but are not tested and remain unsupported. The runtime's `required_plugins`
+needs containerd 2.2 or later (below).
+
 **Rollout note: running Strict pods.** When the gate is enabled, its first
 NRI `Synchronize` marks the pods already running on the node that a Strict
 policy selects. A container of such a pod without an exact binding (one the
@@ -2001,7 +2013,7 @@ that is not `Off`:
 
 The runtime is NRI `Configure`'s name and version while connected, otherwise
 the Node's `status.nodeInfo.containerRuntimeVersion` (read when node-agent
-starts), for example `containerd://1.7.27`.
+starts), for example `containerd://2.2.0`.
 
 **Node label.** node-agent sets `sandbox.kubescape.io/start-gate` on its own
 Node with a merge patch of that key only (never an update of the Node):
