@@ -84,9 +84,9 @@ func (rm *RuleManager) enrichEventWithContext(enrichedEvent *events.EnrichedEven
 #### Context-Aware Filtering
 Rules can specify where they should execute using the `context:` tag prefix. The `RuleAppliesToContext` function determines if a rule is applicable:
 
-- If a rule has tags like `context:host`, it runs for events detected as `Host` (and `CI`, see below).
+- If a rule has tags like `context:host`, it runs for events detected as `Host` (for `CI` only when it also carries `context:ci`, see below).
 - `context:container` also matches the containerized contexts (`Kubernetes`, `Standalone`, `Container`, `ECS`).
-- The `CI` context (`ci`) is for a machine that runs one CI job and is then discarded, such as a GitHub-hosted runner. It is additive: a `CI` event runs the rules tagged `context:ci`, `context:host` or `context:container`. No other context matches `context:ci`. Alerts from a `CI` event keep the `ci` source context, get the host details, and get the container image and name when the event came from a container (`RuleFailureCreator.setContextSpecificFields`). The host switch `hostMonitoringEnabled` also turns `CI` rule evaluation on or off. No detector in this repository returns `CI`: an agent that runs on a CI machine sets it. `RuleMatchesContext` in `pkg/rulemanager/rulecreator/context_match.go` holds the matching.
+- The `CI` context (`ci`) is for a machine that runs one CI job and is then discarded, such as a GitHub-hosted runner. A `CI` event runs only the rules tagged `context:ci`. A host or container rule that must also run on a CI machine carries `context:ci` next to its other context tags. No other context matches `context:ci`. Alerts from a `CI` event keep the `ci` source context, get the host details, and get the container image and name when the event came from a container (`RuleFailureCreator.setContextSpecificFields`). The host switch `hostMonitoringEnabled` also turns `CI` rule evaluation on or off. No detector in this repository returns `CI`: an agent that runs on a CI machine sets it. `RuleMatchesContext` in `pkg/rulemanager/rulecreator/context_match.go` holds the matching.
 - If a rule has no `context:` tags, it defaults to `Kubernetes` only, ensuring backward compatibility for existing rule sets.
 
 ```go
