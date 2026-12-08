@@ -19,6 +19,7 @@ type ExportersConfig struct {
 	SyslogExporter           string              `mapstructure:"syslogExporterURL"`
 	CsvRuleExporterPath      string              `mapstructure:"CsvRuleExporterPath"`
 	CsvMalwareExporterPath   string              `mapstructure:"CsvMalwareExporterPath"`
+	CsvFimExporterPath       string              `mapstructure:"CsvFimExporterPath"`
 	AlertManagerExporterUrls []string            `mapstructure:"alertManagerExporterUrls"`
 }
 
@@ -46,7 +47,7 @@ func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName
 	if syslogExp != nil {
 		exporters = append(exporters, syslogExp)
 	}
-	csvExp := InitCsvExporter(exportersConfig.CsvRuleExporterPath, exportersConfig.CsvMalwareExporterPath)
+	csvExp := InitCsvExporter(exportersConfig.CsvRuleExporterPath, exportersConfig.CsvMalwareExporterPath, exportersConfig.CsvFimExporterPath)
 	if csvExp != nil {
 		exporters = append(exporters, csvExp)
 	}

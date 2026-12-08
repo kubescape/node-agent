@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	mmtypes "github.com/kubescape/node-agent/pkg/malwaremanager/v1/types"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
 	"github.com/kubescape/node-agent/pkg/utils"
@@ -56,6 +57,24 @@ func TestCsvExporter(t *testing.T) {
 		},
 	}
 
+	fimEvent := &hostfimsensor.FimEventImpl{
+		Path:        "/etc/passwd",
+		EventType:   hostfimsensor.FimEventTypeChange,
+		FileHash:    "abc123",
+		Timestamp:   time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+		Uid:         0,
+		Gid:         0,
+		Mode:        0644,
+		FileSize:    2048,
+		FileInode:   12345,
+		FileDevice:  678,
+		ProcessPid:  42,
+		ProcessName: "vi",
+		ProcessArgs: []string{"vi", "/etc/passwd"},
+		HostName:    "worker-1",
+		AgentId:     "agent-1",
+	}
+
 	ruleRecords := [][]string{
 		{"Rule Name", "Alert Message", "Fix Suggestion", "Pod Name", "Container Name", "Namespace", "Container ID", "PID", "Comm", "UID", "GID", "PPID", "Timestamp"},
 		{"testrule", "Application profile is missing, check the pod", "Check the profile", "testpodname", "testcontainer", "testnamespace", "testcontainerid", "10", "test-process", "0", "0", "3", "2026-01-02 03:04:05 +0000 UTC"},
@@ -64,24 +83,30 @@ func TestCsvExporter(t *testing.T) {
 		{"Malware Name", "Description", "Cmdline", "MD5 Hash", "SHA256 Hash", "SHA1 Hash", "Size", "Namespace", "Pod Name", "Container Name", "Container ID", "Container Image", "Container Image Digest"},
 		{"testmalware", "testmalwaredescription", "test --malware", "testmd5", "testsha256", "testsha1", "2MiB", "testmalwarenamespace", "testmalwarepodname", "testmalwarecontainername", "testmalwarecontainerid", "testmalwarecontainerimage", "testmalwarecontainerimagedigest"},
 	}
+	fimRecords := [][]string{
+		{"Event Type", "Path", "File Hash", "File Size", "File Inode", "File Device", "UID", "GID", "Mode", "Process PID", "Process Name", "Process Args", "Host Name", "Agent ID", "Timestamp"},
+		{"change", "/etc/passwd", "abc123", "2048", "12345", "678", "0", "0", "420", "42", "vi", "vi /etc/passwd", "worker-1", "agent-1", "2026-01-02 03:04:05 +0000 UTC"},
+	}
 
 	for _, tt := range []struct {
-		name                  string
-		rule, malware         string
-		envRule, envMalware   string
-		wantRule, wantMalware string
+		name                             string
+		rule, malware, fim               string
+		envRule, envMalware, envFim      string
+		wantRule, wantMalware, wantFim   string
 	}{
 		{name: "rule_explicit", rule: "rule.csv", wantRule: "rule.csv"},
 		{name: "malware_explicit", malware: "malware.csv", wantMalware: "malware.csv"},
+		{name: "fim_explicit", fim: "fim.csv", wantFim: "fim.csv"},
 		{name: "rule_environment", envRule: "rule-env.csv", wantRule: "rule-env.csv"},
 		{name: "malware_environment", envMalware: "malware-env.csv", wantMalware: "malware-env.csv"},
-		{name: "both", rule: "rule.csv", malware: "malware.csv", wantRule: "rule.csv", wantMalware: "malware.csv"},
+		{name: "fim_environment", envFim: "fim-env.csv", wantFim: "fim-env.csv"},
+		{name: "all", rule: "rule.csv", malware: "malware.csv", fim: "fim.csv", wantRule: "rule.csv", wantMalware: "malware.csv", wantFim: "fim.csv"},
 		{name: "neither"},
 		{
 			name: "explicit_overrides_environment",
-			rule: "rule.csv", malware: "malware.csv",
-			envRule: "rule-env.csv", envMalware: "malware-env.csv",
-			wantRule: "rule.csv", wantMalware: "malware.csv",
+			rule: "rule.csv", malware: "malware.csv", fim: "fim.csv",
+			envRule: "rule-env.csv", envMalware: "malware-env.csv", envFim: "fim-env.csv",
+			wantRule: "rule.csv", wantMalware: "malware.csv", wantFim: "fim.csv",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -94,8 +119,9 @@ func TestCsvExporter(t *testing.T) {
 			}
 			t.Setenv("EXPORTER_CSV_RULE_PATH", path(tt.envRule))
 			t.Setenv("EXPORTER_CSV_MALWARE_PATH", path(tt.envMalware))
-			exporter := InitCsvExporter(path(tt.rule), path(tt.malware))
-			if tt.wantRule == "" && tt.wantMalware == "" {
+			t.Setenv("EXPORTER_CSV_FIM_PATH", path(tt.envFim))
+			exporter := InitCsvExporter(path(tt.rule), path(tt.malware), path(tt.fim))
+			if tt.wantRule == "" && tt.wantMalware == "" && tt.wantFim == "" {
 				require.Nil(t, exporter)
 				files, err := os.ReadDir(dir)
 				require.NoError(t, err)
@@ -105,11 +131,13 @@ func TestCsvExporter(t *testing.T) {
 			require.NotNil(t, exporter)
 			require.Equal(t, path(tt.wantRule), exporter.CsvRulePath)
 			require.Equal(t, path(tt.wantMalware), exporter.CsvMalwarePath)
-			require.NotNil(t, InitCsvExporter(path(tt.rule), path(tt.malware)))
+			require.Equal(t, path(tt.wantFim), exporter.CsvFimPath)
+			require.NotNil(t, InitCsvExporter(path(tt.rule), path(tt.malware), path(tt.fim)))
 
 			logs := captureCsvExporterLogs(t)
 			exporter.SendRuleAlert(ruleAlert)
 			exporter.SendMalwareAlert(malwareAlert)
+			exporter.SendFimAlerts([]hostfimsensor.FimEvent{nil, fimEvent})
 			require.Empty(t, logs.AllEntries(), "CSV sends should be silent")
 
 			var wantFiles []string
@@ -119,6 +147,7 @@ func TestCsvExporter(t *testing.T) {
 			}{
 				{tt.wantRule, ruleRecords},
 				{tt.wantMalware, malwareRecords},
+				{tt.wantFim, fimRecords},
 			} {
 				if destination.name == "" {
 					continue
@@ -142,6 +171,7 @@ func TestCsvExporterSkipsUnsetDestinations(t *testing.T) {
 	exporter := &CsvExporter{}
 	exporter.SendRuleAlert(nil)
 	exporter.SendMalwareAlert(nil)
+	exporter.SendFimAlerts(nil)
 	require.Empty(t, logs.AllEntries(), "CSV sends with no destination should be silent")
 }
 
@@ -150,15 +180,16 @@ func TestCsvExporterLogsConfiguredPathErrors(t *testing.T) {
 	// The missing parent makes both header creation and append fail.
 	rulePath := filepath.Join(dir, "missing", "rule.csv")
 	malwarePath := filepath.Join(dir, "missing", "malware.csv")
+	fimPath := filepath.Join(dir, "missing", "fim.csv")
 
 	logs := captureCsvExporterLogs(t)
-	exporter := InitCsvExporter(rulePath, malwarePath)
+	exporter := InitCsvExporter(rulePath, malwarePath, fimPath)
 	require.NotNil(t, exporter)
 	assertPathErrors := func() {
 		t.Helper()
 		entries := logs.AllEntries()
-		require.Len(t, entries, 2)
-		for i, path := range []string{rulePath, malwarePath} {
+		require.Len(t, entries, 3)
+		for i, path := range []string{rulePath, malwarePath, fimPath} {
 			require.Equal(t, logrus.ErrorLevel, entries[i].Level)
 			require.Contains(t, entries[i].Message, path)
 		}
@@ -168,6 +199,7 @@ func TestCsvExporterLogsConfiguredPathErrors(t *testing.T) {
 	logs.Reset()
 	exporter.SendRuleAlert(nil)
 	exporter.SendMalwareAlert(nil)
+	exporter.SendFimAlerts(nil)
 	assertPathErrors()
 	files, err := os.ReadDir(dir)
 	require.NoError(t, err)

@@ -32,6 +32,7 @@ The CSV exporter is used to write the alerts to a CSV file. This exporter is dis
 To enable the CSV exporter, set the following environment variables:
 - `EXPORTER_CSV_RULE_PATH`: The path to the CSV file of the failed rules. Example: `/tmp/alerts.csv`
 - `EXPORTER_CSV_MALWARE_PATH`: The path to the CSV file of the malwares found. Example: `/tmp/malware.csv`
+- `EXPORTER_CSV_FIM_PATH`: The path to the CSV file of the FIM events. Example: `/tmp/fim.csv`
 
 ### HTTP endpoint
 The HTTP endpoint exporter is used to send the alerts to an HTTP endpoint. This exporter is disabled by default.

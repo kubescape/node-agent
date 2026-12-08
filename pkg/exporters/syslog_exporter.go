@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/syslog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
@@ -186,7 +187,107 @@ func (se *SyslogExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareR
 	}
 }
 
+// SendFimAlerts sends FIM alerts to syslog (RFC 5424) - https://tools.ietf.org/html/rfc5424
 func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
-	// TODO: Implement FIM alerts sending logic
-	logger.L().Debug("SyslogExporter.SendFimAlerts - stub implementation", helpers.Int("events", len(fimEvents)))
+	if se.writer == nil || len(fimEvents) == 0 {
+		return
+	}
+
+	for _, event := range fimEvents {
+		if event == nil {
+			continue
+		}
+
+		ts := event.GetTimestamp()
+		if ts.IsZero() {
+			ts = time.Now()
+		}
+
+		hostName := event.GetHostName()
+		if hostName == "" {
+			hostName = "-"
+		}
+
+		appName := event.GetProcessName()
+		if appName == "" {
+			appName = "kubecop"
+		}
+
+		message := rfc5424.Message{
+			Priority:  rfc5424.Warning,
+			Timestamp: ts,
+			Hostname:  hostName,
+			AppName:   appName,
+			ProcessID: fmt.Sprintf("%d", event.GetProcessPid()),
+			StructuredData: []rfc5424.StructuredData{
+				{
+					ID: fmt.Sprintf("kubecop@%d", event.GetProcessPid()),
+					Parameters: []rfc5424.SDParam{
+						{
+							Name:  "event_type",
+							Value: string(event.GetEventType()),
+						},
+						{
+							Name:  "path",
+							Value: event.GetPath(),
+						},
+						{
+							Name:  "file_hash",
+							Value: event.GetFileHash(),
+						},
+						{
+							Name:  "file_size",
+							Value: fmt.Sprintf("%d", event.GetFileSize()),
+						},
+						{
+							Name:  "file_inode",
+							Value: fmt.Sprintf("%d", event.GetFileInode()),
+						},
+						{
+							Name:  "file_device",
+							Value: fmt.Sprintf("%d", event.GetFileDevice()),
+						},
+						{
+							Name:  "uid",
+							Value: fmt.Sprintf("%d", event.GetUid()),
+						},
+						{
+							Name:  "gid",
+							Value: fmt.Sprintf("%d", event.GetGid()),
+						},
+						{
+							Name:  "mode",
+							Value: fmt.Sprintf("%d", event.GetMode()),
+						},
+						{
+							Name:  "process_pid",
+							Value: fmt.Sprintf("%d", event.GetProcessPid()),
+						},
+						{
+							Name:  "process_name",
+							Value: event.GetProcessName(),
+						},
+						{
+							Name:  "process_args",
+							Value: strings.Join(event.GetProcessArgs(), " "),
+						},
+						{
+							Name:  "host_name",
+							Value: event.GetHostName(),
+						},
+						{
+							Name:  "agent_id",
+							Value: event.GetAgentId(),
+						},
+					},
+				},
+			},
+			Message: []byte(fmt.Sprintf("FIM '%s' event on path '%s' by process '%s' (pid %d)", event.GetEventType(), event.GetPath(), event.GetProcessName(), event.GetProcessPid())),
+		}
+
+		_, err := message.WriteTo(se.writer)
+		if err != nil {
+			logger.L().Warning("SyslogExporter - failed to send FIM alert to syslog", helpers.Error(err))
+		}
+	}
 }

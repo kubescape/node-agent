@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -195,7 +196,76 @@ func (ame *AlertManagerExporter) SendMalwareAlert(malwareResult malwaremanager.M
 }
 
 func (ame *AlertManagerExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
-	// TODO: Implement FIM alerts sending logic
+	if len(fimEvents) == 0 {
+		return
+	}
+
+	alerts := make(models.PostableAlerts, 0, len(fimEvents))
+	for _, event := range fimEvents {
+		if event == nil {
+			continue
+		}
+
+		hostName := event.GetHostName()
+		if hostName == "" {
+			hostName = ame.Host
+		}
+
+		ts := event.GetTimestamp()
+		if ts.IsZero() {
+			ts = time.Now()
+		}
+
+		summary := fmt.Sprintf("FIM '%s' event detected on path '%s' on host '%s'", event.GetEventType(), event.GetPath(), hostName)
+		description := fmt.Sprintf("File integrity monitoring detected %s on %s by process %s (pid %d)", event.GetEventType(), event.GetPath(), event.GetProcessName(), event.GetProcessPid())
+
+		myAlert := models.PostableAlert{
+			StartsAt: strfmt.DateTime(ts),
+			EndsAt:   strfmt.DateTime(ts.Add(time.Hour)),
+			Annotations: map[string]string{
+				"title":       summary,
+				"summary":     summary,
+				"message":     description,
+				"description": description,
+			},
+			GeneratorURL: strfmt.URI("https://armosec.github.io/kubecop/alertviewer/"),
+			Labels: map[string]string{
+				"alertname":    "KubescapeFimEventDetected",
+				"event_type":   string(event.GetEventType()),
+				"path":         event.GetPath(),
+				"file_hash":    event.GetFileHash(),
+				"file_size":    strconv.FormatInt(event.GetFileSize(), 10),
+				"file_inode":   strconv.FormatUint(event.GetFileInode(), 10),
+				"file_device":  strconv.FormatUint(event.GetFileDevice(), 10),
+				"uid":          strconv.FormatUint(uint64(event.GetUid()), 10),
+				"gid":          strconv.FormatUint(uint64(event.GetGid()), 10),
+				"mode":         strconv.FormatUint(uint64(event.GetMode()), 10),
+				"process_pid":  strconv.FormatUint(uint64(event.GetProcessPid()), 10),
+				"process_name": event.GetProcessName(),
+				"process_args": strings.Join(event.GetProcessArgs(), " "),
+				"host":         hostName,
+				"node_name":    ame.NodeName,
+				"agent_id":     event.GetAgentId(),
+				"severity":     "warning",
+			},
+		}
+		alerts = append(alerts, &myAlert)
+	}
+
+	if len(alerts) == 0 {
+		return
+	}
+
+	params := alert.NewPostAlertsParams().WithContext(context.Background()).WithAlerts(alerts)
+	isOK, err := ame.client.Alert.PostAlerts(params)
+	if err != nil {
+		logger.L().Ctx(context.Background()).Warning("AlertManagerExporter.SendFimAlerts - error sending alert", helpers.Error(err))
+		return
+	}
+	if isOK == nil {
+		logger.L().Ctx(context.Background()).Warning("AlertManagerExporter.SendFimAlerts - alert was not sent successfully")
+		return
+	}
 }
 
 func traceToString(t armotypes.Trace) (string, error) {
