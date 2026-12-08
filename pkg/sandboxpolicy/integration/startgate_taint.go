@@ -44,7 +44,9 @@ type startupTaint struct {
 // try removes the taint unless done, ctx ended, or a retry is pending
 // (now is the caller's tick). The retry pause runs from the removal's end:
 // now plus the time the removal took, so a slow removal (up to
-// startupTaintTimeout) still waits the reported pause.
+// startupTaintTimeout) still waits the reported pause. A clock that went
+// backwards counts as no time taken, so the pause never shortens below the
+// reported one.
 func (t *startupTaint) try(ctx context.Context, now time.Time) {
 	if t.done || ctx.Err() != nil || now.Before(t.retryAt) {
 		return
@@ -55,7 +57,7 @@ func (t *startupTaint) try(ctx context.Context, now time.Time) {
 	}
 	start := clock()
 	err := t.remove(ctx)
-	end := now.Add(clock().Sub(start))
+	end := now.Add(max(0, clock().Sub(start)))
 	if err == nil {
 		t.done = true
 		return

@@ -280,7 +280,23 @@ func TestN3GateOnOrFailedKeepsTaint(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			s.startStartGateReporting(ctx)
-			time.Sleep(2500 * time.Millisecond) // three reporter ticks
+			// The gate-off path logs synchronously, before its remover starts.
+			if gateOff {
+				t.Fatal("the gate-off taint remover started with the gate on")
+			}
+			hasKept := func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return slices.ContainsFunc(reports, func(r string) bool { return strings.Contains(r, "startup taint "+testStartupTaint+":NoSchedule kept") })
+			}
+			if name == "enable failed" {
+				// The first tick (at once) reports the kept taint.
+				waitFor(t, hasKept, "the Unavailable reason was not reported")
+			}
+			// Two reporter ticks (at once and after startGateWatchInterval):
+			// a removal on a tick would have happened by now (rev-d LOW-5:
+			// was a fixed 2.5 s sleep per case).
+			time.Sleep(startGateWatchInterval + 200*time.Millisecond)
 			want := append([]string{testStartupTaint + ":NoSchedule"}, keptTaints...)
 			slices.Sort(want)
 			got := nodeTaints(t, client)
@@ -288,9 +304,7 @@ func TestN3GateOnOrFailedKeepsTaint(t *testing.T) {
 			if !slices.Equal(got, want) || gateOff {
 				t.Fatalf("taints %v (want %v), gate-off path %v", got, want, gateOff)
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			kept := slices.ContainsFunc(reports, func(r string) bool { return strings.Contains(r, "startup taint "+testStartupTaint+":NoSchedule kept") })
+			kept := hasKept()
 			if name == "enable failed" && !kept {
 				t.Fatalf("the Unavailable reason was not reported: %q", reports)
 			}
@@ -365,5 +379,23 @@ func TestN3RetryPauseFromRemovalEnd(t *testing.T) {
 	tr.try(t.Context(), end.Add(startupTaintRetry))
 	if calls != 2 {
 		t.Fatalf("not retried after the pause: %d calls", calls)
+	}
+}
+
+// rev-d LOW-6 on #1245: a clock that goes backwards during the removal
+// counts as no time taken: the pause runs from the tick, never shorter
+// than the reported one.
+func TestN3RetryPauseClampsBackwardClock(t *testing.T) {
+	wall := time.Unix(5000, 0)
+	tr := &startupTaint{key: testStartupTaint, report: func(error) {},
+		clock: func() time.Time { return wall },
+		remove: func(context.Context) error {
+			wall = wall.Add(-time.Hour)
+			return errors.New("patch failed")
+		}}
+	now := time.Unix(1000, 0)
+	tr.try(t.Context(), now)
+	if want := now.Add(startupTaintRetry); !tr.retryAt.Equal(want) {
+		t.Fatalf("retryAt %v, want the tick plus the pause %v", tr.retryAt, want)
 	}
 }
