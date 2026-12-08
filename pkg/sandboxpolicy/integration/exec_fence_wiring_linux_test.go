@@ -159,35 +159,50 @@ func stubFenceStatDev(t *testing.T, fn func(string) (uint64, error)) {
 // The fence view (the container's /sys/fs/bpf) must be the host bpffs: the
 // host path is bpffs and both are the same filesystem (st_dev). The
 // container's /run, which holds the per-boot record, must be the host /run
-// (same st_dev; a tmpfs has no type to check). Any doubt is an error.
+// (the same directory, device and inode; a tmpfs has no type to check, and a
+// subdirectory of it has the same device: FU-S6-2). Any doubt is an error.
 func TestExecFenceHostView(t *testing.T) {
 	const host, view, run = "/host", "/sys/fs/bpf", "/run"
 	statErr := errors.New("stat failed")
-	hostViews := func(bpf, run uint64) map[string]uint64 {
-		return map[string]uint64{"/host/sys/fs/bpf": 7, view: bpf, "/host/run": 5, "/run": run}
+	hostViews := func(bpf uint64, run [2]uint64) map[string][2]uint64 {
+		return map[string][2]uint64{"/host/sys/fs/bpf": {7}, view: {bpf}, "/host/run": {5, 11}, "/run": run}
+	}
+	bpfOnly := func(host, container uint64) map[string][2]uint64 {
+		m := map[string][2]uint64{"/host/sys/fs/bpf": {host}, view: {container}}
+		if host == 0 {
+			delete(m, "/host/sys/fs/bpf")
+		}
+		if container == 0 {
+			delete(m, view)
+		}
+		return m
 	}
 	for _, tc := range []struct {
 		name    string
 		fsType  int64
 		fsErr   error
-		devs    map[string]uint64
-		devErr  string // path whose stat fails
-		errPart string // "" : the host view
+		devs    map[string][2]uint64 // bpffs paths: {device}; /run paths: {device, inode}
+		devErr  string               // path whose stat fails
+		errPart string               // "" : the host view
 	}{
-		{name: "host bpffs and /run", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, 5)},
-		{name: "host bpffs not mounted", fsType: unix.SYSFS_MAGIC, devs: map[string]uint64{"/host/sys/fs/bpf": 7, view: 7}, errPart: "host bpffs not mounted"},
+		{name: "host bpffs and /run", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, [2]uint64{5, 11})},
+		{name: "host bpffs not mounted", fsType: unix.SYSFS_MAGIC, devs: bpfOnly(7, 7), errPart: "host bpffs not mounted"},
 		{name: "host statfs fails", fsErr: statErr, errPart: "cannot verify the host bpffs"},
-		{name: "private bpffs in the container", fsType: unix.BPF_FS_MAGIC, devs: map[string]uint64{"/host/sys/fs/bpf": 7, view: 9}, errPart: "is not the host bpffs"},
-		{name: "host stat fails", fsType: unix.BPF_FS_MAGIC, devs: map[string]uint64{view: 7}, devErr: "/host/sys/fs/bpf", errPart: "cannot verify the host bpffs"},
-		{name: "container stat fails", fsType: unix.BPF_FS_MAGIC, devs: map[string]uint64{"/host/sys/fs/bpf": 7}, devErr: view, errPart: "cannot verify the container bpffs"},
+		{name: "private bpffs in the container", fsType: unix.BPF_FS_MAGIC, devs: bpfOnly(7, 9), errPart: "is not the host bpffs"},
+		{name: "host stat fails", fsType: unix.BPF_FS_MAGIC, devs: bpfOnly(0, 7), devErr: "/host/sys/fs/bpf", errPart: "cannot verify the host bpffs"},
+		{name: "container stat fails", fsType: unix.BPF_FS_MAGIC, devs: bpfOnly(7, 0), devErr: view, errPart: "cannot verify the container bpffs"},
 		// /run: a custom mount set that drops the host /run loses the record
 		// at every restart.
-		{name: "private /run in the container", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, 6), errPart: "container /run is not the host /run (/host/run)"},
-		{name: "host /run stat fails", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, 5), devErr: "/host/run", errPart: "cannot verify the host /run at /host/run"},
-		{name: "container /run stat fails", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, 5), devErr: "/run", errPart: "cannot verify the container /run at /run"},
+		{name: "private /run in the container", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, [2]uint64{6, 11}), errPart: "container /run is not the host /run (/host/run)"},
+		// FU-S6-2: a /run bound from a subdirectory of the host /run (or
+		// any directory on that tmpfs) has the host /run's device but
+		// another inode.
+		{name: "/run from a directory on the host /run tmpfs", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, [2]uint64{5, 12}), errPart: "container /run is not the host /run (/host/run)"},
+		{name: "host /run stat fails", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, [2]uint64{5, 11}), devErr: "/host/run", errPart: "cannot verify the host /run at /host/run"},
+		{name: "container /run stat fails", fsType: unix.BPF_FS_MAGIC, devs: hostViews(7, [2]uint64{5, 11}), devErr: "/run", errPart: "cannot verify the container /run at /run"},
 		// The bpffs is checked first: a private bpffs is named even when /run
 		// is private too.
-		{name: "private bpffs and /run", fsType: unix.BPF_FS_MAGIC, devs: hostViews(9, 6), errPart: "is not the host bpffs"},
+		{name: "private bpffs and /run", fsType: unix.BPF_FS_MAGIC, devs: hostViews(9, [2]uint64{6, 11}), errPart: "is not the host bpffs"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prev := fenceFsType
@@ -198,15 +213,30 @@ func TestExecFenceHostView(t *testing.T) {
 				return tc.fsType, tc.fsErr
 			}
 			t.Cleanup(func() { fenceFsType = prev })
-			stubFenceStatDev(t, func(p string) (uint64, error) {
+			stat := func(p string) ([2]uint64, error) {
 				if p == tc.devErr {
-					return 0, statErr
+					return [2]uint64{}, statErr
 				}
-				dev, ok := tc.devs[p]
+				id, ok := tc.devs[p]
 				if !ok {
 					t.Fatalf("stat of %s", p)
 				}
-				return dev, nil
+				return id, nil
+			}
+			// The bpffs half compares devices; the /run half the device
+			// and inode.
+			stubFenceStatDev(t, func(p string) (uint64, error) {
+				if p == "/host/run" || p == run {
+					t.Fatalf("device-only stat of %s", p)
+				}
+				id, err := stat(p)
+				return id[0], err
+			})
+			stubFenceStatID(t, func(p string) ([2]uint64, error) {
+				if p != "/host/run" && p != run {
+					t.Fatalf("identity stat of %s", p)
+				}
+				return stat(p)
 			})
 			err := execFenceHostView(host, view, run)
 			if (tc.errPart == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.errPart)) {
@@ -244,6 +274,12 @@ func TestServiceExecFencePrivateBPFFS(t *testing.T) {
 					return 2, nil
 				}
 				return 1, nil
+			})
+			stubFenceStatID(t, func(p string) ([2]uint64, error) {
+				if p == private {
+					return [2]uint64{2, 1}, nil
+				}
+				return [2]uint64{1, 1}, nil
 			})
 			inner := &sandboxpolicy.DynamicStatusWriter{}
 			fence, writer, controllerFence, err := serviceExecFence(t.Context(), host, parent, "/", inner, func(context.Context) *execFenceProvision {
