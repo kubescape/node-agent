@@ -78,7 +78,10 @@ with the same `replace` to the kubescape fork; keep the two in sync.
 - `TestNoFaultableSyscallEnterTracepoint`
   (`pkg/ebpf/gadgets/syscall_enter_guard_test.go`) fails when a gadget
   attaches to the `sys_enter_*` tracepoint of an affected syscall. Its list
-  is the one of `check_faultable_syscall`.
+  is the one of `check_faultable_syscall`. It reads only the
+  `pkg/ebpf/gadgets/*/program.bpf.c` files and matches the literal
+  `SEC("tracepoint/syscalls/sys_enter_<name>")` text: a program in another
+  file, or a section name built by a macro, is not checked.
 - `TestTraceExecWasmPinMatchesRoot` fails when the wasm module's
   inspektor-gadget `replace` differs from the one in `go.mod`.
 - Checked by hand on a 7.1.13 host with 24 CPUs: each gadget ran with
@@ -100,12 +103,16 @@ A kprobe costs slightly more than a tracepoint on 7.1 and slightly less on
 
 ## Limits
 
-- Kprobes need `CONFIG_KPROBES`, which every kernel that node-agent supports
-  (5.10+ with BTF) enables in the major distributions.
+- Kprobes need `CONFIG_KPROBES`, which the major distribution kernels enable.
+  `BPF_KSYSCALL` handles kernels with and without syscall wrappers (x86_64
+  has them since 4.17, arm64 since 4.19).
 - cilium/ebpf finds `LINUX_HAS_SYSCALL_WRAPPER` by creating a kprobe through
   tracefs `kprobe_events` (`CONFIG_KPROBE_EVENTS`; node-agent mounts tracefs
-  when it is missing). If that write fails, the gadgets with these programs
-  fail to load. If `kprobe_events` does not exist, the value is false, and on
-  a kernel with syscall wrappers the programs read the wrong arguments.
+  when it is missing), on the platform's `sys_bpf` wrapper. If
+  `kprobe_events` does not exist, or the write fails with ENOENT, EILSEQ or
+  ERANGE (cilium/ebpf reads these as "symbol not found"), the value is false:
+  on a kernel with syscall wrappers the programs then load but read the wrong
+  arguments. Any other write error stops the gadgets with these programs from
+  loading.
 - The fix should move upstream: until it does, `trace_exec` and `trace_open`
   differ from upstream v0.57.0, and an upstream bump must carry the change.
