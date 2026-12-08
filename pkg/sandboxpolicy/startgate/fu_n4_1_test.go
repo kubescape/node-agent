@@ -1,6 +1,7 @@
 package startgate
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -222,5 +223,196 @@ func TestFUN41FailedSynchronizeRecordsNothing(t *testing.T) {
 	}
 	if _, ok := p.syncRefusedReason("sb2"); !ok || n != 1 {
 		t.Fatalf("after the registering Synchronize: recorded %v, %d reports (want 1)", ok, n)
+	}
+}
+
+// faultedWith reports whether the pod uid is listed Faulted with a reason
+// that holds want.
+func faultedWith(p *Plugin, uid, want string) bool {
+	for _, st := range p.Status() {
+		if string(st.UID) == uid && st.State == StateFaulted && strings.Contains(st.Reason, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// FU-N4-1 r3 (CodeRabbit #1258 4847294101): the runtime's container list
+// omits EXITED and UNKNOWN containers, and an UNKNOWN one's task may still
+// run. A refused sandbox with no listed container is recorded only when its
+// pod cgroup is proven to hold no task but the pause process; otherwise it
+// still fails the Synchronize (D10a), with the census reason.
+func TestFUN41UnprovenCensusFailsSynchronize(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		census  error
+		pid     uint32
+		noCg    bool
+		wantErr string
+	}{
+		{name: "an UNKNOWN container's task", census: errors.New("pod cgroup /kubepods/pod holds tasks other than the pause process 100: [200]"), pid: 100, wantErr: "other than the pause process"},
+		{name: "census unreadable", census: errors.New("cgroup.procs: permission denied"), pid: 100, wantErr: "permission denied"},
+		{name: "no pause PID", pid: 0, wantErr: "no pause PID"},
+		{name: "cgroup unresolved", pid: 100, noCg: true, wantErr: "not resolved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &classifyByID{byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": withExec(sel(true))}, fakeGate: fakeGate{notOnlyPause: map[string]error{"sb2": tc.census}}}
+			var reports []string
+			p := fuN41Plugin(t, g, &reports)
+			sb2 := fuN41Pod("sb2")
+			sb2.Pid = tc.pid
+			if tc.noCg {
+				sb2.Id = "sbx"
+				g.byID["sbx"] = withExec(sel(true))
+				sb2.Annotations["sandbox"] = "sbx"
+			}
+			_, err := p.Synchronize(t.Context(), []*api.PodSandbox{fuN41Pod("sb1"), sb2}, []*api.Container{containerIn("sb1", "app")})
+			if err == nil || !strings.Contains(err.Error(), "D10a") || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "(D2)") {
+				t.Fatalf("Synchronize err = %v, want the D10a failure with the census reason %q", err, tc.wantErr)
+			}
+			if p.registered.Load() || len(g.synced) != 0 {
+				t.Fatalf("registered %v, SetNRISynced %v without the census proof", p.registered.Load(), g.synced)
+			}
+			if _, ok := p.syncRefusedReason(sb2.Id); ok {
+				t.Fatal("recorded without the census proof")
+			}
+		})
+	}
+}
+
+// FU-N4-1 r3 (CodeRabbit #1258 4847294113): a recorded sandbox's cgroup is
+// never proven while the record exists, even when its sandbox now
+// classifies Unselected or not start-gated: it is held. Its removal (the
+// last held sandbox on the cgroup) then asks for the cgroup's reproof.
+func TestFUN41RecordedCgroupNeverProven(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		now  sandboxpolicy.PodClassification
+	}{
+		{name: "now Unselected", now: unselected},
+		{name: "now not start-gated", now: noSections(sel(false))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &classifyByID{byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": withExec(sel(true))}}
+			var reports []string
+			p := fuN41Plugin(t, g, &reports)
+			pods := []*api.PodSandbox{fuN41Pod("sb1"), fuN41Pod("sb2")}
+			ctrs := []*api.Container{containerIn("sb1", "app")}
+			if _, err := p.Synchronize(t.Context(), pods, ctrs); err != nil {
+				t.Fatal(err)
+			}
+			g.byID["sb2"] = tc.now
+			if _, err := p.Synchronize(t.Context(), pods, ctrs); err != nil {
+				t.Fatal(err)
+			}
+			if len(g.synced) != 2 || g.synced[1] != "5:[1]" {
+				t.Fatalf("SetNRISynced = %v, want 5:[1] again (the recorded sandbox's cgroup 2 unproven)", g.synced)
+			}
+			p.heldMu.Lock()
+			heldCgroup := p.held["sb2"]
+			p.heldMu.Unlock()
+			if heldCgroup != 2 {
+				t.Fatalf("held[sb2] = %d, want its cgroup 2", heldCgroup)
+			}
+			if err := p.RemovePodSandbox(t.Context(), fuN41Pod("sb2")); err != nil {
+				t.Fatal(err)
+			}
+			if n := g.count("Reprove 5 sb2 2"); n != 1 {
+				t.Fatalf("%d reproofs of cgroup 2 after the recorded sandbox's removal, want 1: %v", n, g.calls)
+			}
+		})
+	}
+}
+
+// FU-N4-1 r3 (CodeRabbit #1258 4847294122): a stale Synchronize (an older
+// connection's handler that resumed late) does not prune the newer
+// connection's records or replace its held sandboxes; one of the current
+// epoch still prunes.
+func TestFUN41StaleSynchronizeKeepsRecords(t *testing.T) {
+	g := &classifyByID{byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": withExec(sel(true))}}
+	var reports []string
+	p := fuN41Plugin(t, g, &reports)
+	if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{fuN41Pod("sb1"), fuN41Pod("sb2")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.synchronize(t.Context(), 4, []*api.PodSandbox{fuN41Pod("sb1")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.syncRefusedReason("sb2"); !ok {
+		t.Fatal("a stale Synchronize (epoch 4 after 5) pruned the newer connection's record")
+	}
+	p.heldMu.Lock()
+	heldCgroup, heldEpoch := p.held["sb2"], p.heldEpoch
+	p.heldMu.Unlock()
+	if heldCgroup != 2 || heldEpoch != 5 {
+		t.Fatalf("held[sb2] = %d on epoch %d after a stale Synchronize, want 2 on 5", heldCgroup, heldEpoch)
+	}
+	if _, _, err := p.CreateContainer(t.Context(), fuN41Pod("sb2"), testContainer("app")); err == nil || !strings.Contains(err.Error(), "refused at Synchronize") {
+		t.Fatalf("CreateContainer err = %v, want the recorded refusal", err)
+	}
+	p.epoch.Store(6)
+	if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{fuN41Pod("sb1")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.syncRefusedReason("sb2"); ok {
+		t.Fatal("a current Synchronize that does not list the sandbox kept its record")
+	}
+}
+
+// FU-N4-1 r3 (CodeRabbit #1258 4847294131): the pod stays Faulted while its
+// record exists: a later Synchronize that marks it (the fence became
+// active) or finds it Unselected does not clear the status, and a refused
+// create lists it Faulted again.
+func TestFUN41RecordedPodStaysFaulted(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		now   sandboxpolicy.PodClassification
+		fence bool
+	}{
+		{name: "fence active (marked)", now: withExec(sel(true)), fence: true},
+		{name: "now Unselected", now: unselected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &classifyByID{byID: map[string]sandboxpolicy.PodClassification{"sb2": withExec(sel(true))}, fakeGate: fakeGate{marks: [][]sandboxpolicy.PodSectionResult{ok()}}}
+			var reports []string
+			p := fuN41Plugin(t, g, &reports)
+			pods := []*api.PodSandbox{fuN41Pod("sb2")}
+			if _, err := p.Synchronize(t.Context(), pods, nil); err != nil {
+				t.Fatal(err)
+			}
+			g.mu.Lock()
+			g.fenceActive = tc.fence
+			g.mu.Unlock()
+			g.byID["sb2"] = tc.now
+			if _, err := p.Synchronize(t.Context(), pods, nil); err != nil {
+				t.Fatal(err)
+			}
+			if !faultedWith(p, "sb2-uid", "(D2)") {
+				t.Fatalf("status %+v after a later Synchronize, want the recorded pod Faulted", p.Status())
+			}
+			// A failed Synchronize keeps it Faulted too.
+			g.byID["sb1"] = unknownCls
+			if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{fuN41Pod("sb1"), fuN41Pod("sb2")}, nil); err == nil {
+				t.Fatal("Synchronize with an Unknown pod succeeded")
+			}
+			if !faultedWith(p, "sb2-uid", "(D2)") {
+				t.Fatalf("status %+v after a failed Synchronize, want the recorded pod Faulted", p.Status())
+			}
+			p.forget("sb2-uid")
+			if _, _, err := p.CreateContainer(t.Context(), fuN41Pod("sb2"), testContainer("app")); err == nil {
+				t.Fatal("CreateContainer in a recorded sandbox admitted")
+			}
+			if !faultedWith(p, "sb2-uid", "refused at Synchronize") {
+				t.Fatalf("status %+v after a refused create, want the recorded pod Faulted", p.Status())
+			}
+			// Removed: the status goes with the record (the pod's last
+			// sandbox).
+			if err := p.RemovePodSandbox(t.Context(), fuN41Pod("sb2")); err != nil {
+				t.Fatal(err)
+			}
+			if faultedWith(p, "sb2-uid", "") {
+				t.Fatal("the removed pod is still listed")
+			}
+		})
 	}
 }

@@ -1995,21 +1995,34 @@ time: a Strict pod with exec rules while the exec restart fence is not active
 process, because its container creates were refused. If `Synchronize`
 failed on it, the gate would never register again, and the node would refuse
 every create until the pod is deleted. So `Synchronize` does not fail on a
-sandbox it refuses for D1 or D2 when the runtime lists no container in it.
-containerd lists only containers that have not exited, so a pod admitted
-earlier whose containers have all exited, a crash-looping one for example, is
-treated the same way. `Synchronize` records the sandbox as refused instead
-(only when it registers), lists the pod `Faulted` with the reason, and
-reports it once ("refused sandbox with no container recorded, its containers
-stay refused"). Every later `CreateContainer` and `StartContainer` in that
+sandbox it refuses for D1 or D2 when the runtime lists no container in it
+and the gate proves that the sandbox runs nothing but its pause process.
+The runtime's list alone does not prove that: containerd lists neither
+exited containers nor containers in the Unknown state, and an Unknown
+container's task may still run. The proof is a census of the host's cgroup
+v2 tree: `cgroup.procs` of the sandbox's pod cgroup and of every cgroup
+below it must list the pause process and no other process. Any read error,
+an unresolved pod cgroup, a sandbox with no pause PID, or any other process
+leaves the sandbox unproven, and `Synchronize` fails on it as before
+(D10(a)), with the census's reason. A pod admitted earlier whose containers
+have all exited passes the census and is treated as a refused sandbox.
+`Synchronize` records the proven sandbox as refused instead (only when it
+registers), lists the pod `Faulted` with the reason, and reports it once
+("refused sandbox with no container recorded, its containers stay
+refused"). Every later `CreateContainer` and `StartContainer` in that
 sandbox is refused with the recorded reason ("its sandbox was refused at
 Synchronize (delete the pod to retry)"). That holds even if the pod would be
 admitted now, for example after the fence became active or the pod became
 exempt: the gate does not judge what such a sandbox holds, so it fails
-closed. Deleting the pod clears the record, and the new sandbox is
-judged at `RunPodSandbox` as usual. The cgroup of a recorded sandbox is not
-proven at `Synchronize`. These cases still fail `Synchronize` (D10(a)):
+closed. While the record exists, the pod stays `Faulted`, whatever a later
+`Synchronize` classifies, and the cgroup of the sandbox is not proven at
+any `Synchronize`. Deleting the pod clears the record; the new sandbox is
+judged at `RunPodSandbox` as usual. A late `Synchronize` of an older
+connection does not drop the records of a newer one. These cases still
+fail `Synchronize` (D10(a)):
 - a refused pod that has a running container;
+- a refused pod whose sandbox is not proven to run only its pause process
+  (a container in the Unknown state, for example);
 - an Unknown pod;
 - a pod whose mark failed.
 

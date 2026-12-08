@@ -3,6 +3,7 @@ package integration
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -36,6 +37,114 @@ func cgroupID(root, rel string) (uint64, error) {
 		return 0, err
 	}
 	return stat.Ino, nil
+}
+
+// cgroupDepthLimit bounds the cgroup tree cgroupTasks walks: a deeper one
+// is not proven.
+const cgroupDepthLimit = 32
+
+// beneath opens name under the directory fd, refusing symlinks and paths
+// outside it.
+func beneath(fd int, name string, flags uint64) (int, error) {
+	return unix.Openat2(fd, name, &unix.OpenHow{Flags: flags | unix.O_RDONLY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS})
+}
+
+// cgroupTasks returns the PIDs listed in cgroup.procs of the cgroup v2
+// directory rel under root and of every cgroup below it (FU-N4-1). rel must
+// still be cgroup id (its inode). Symlinks and paths outside root are
+// refused; any open, read or parse error, a directory not on cgroup v2, or
+// a tree deeper than cgroupDepthLimit fails it.
+func cgroupTasks(root, rel string, id uint64) ([]uint32, error) {
+	return cgroupTasksOn(root, rel, id, unix.CGROUP2_SUPER_MAGIC)
+}
+
+// cgroupTasksOn is cgroupTasks with the filesystem type every directory
+// must have (tests: a temporary directory's).
+func cgroupTasksOn(root, rel string, id uint64, fsType int64) ([]uint32, error) {
+	dir, err := os.Open(root)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	fd, err := beneath(int(dir.Fd()), strings.TrimPrefix(rel, "/"), unix.O_DIRECTORY)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", rel, err)
+	}
+	defer unix.Close(fd)
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return nil, fmt.Errorf("%s: %w", rel, err)
+	}
+	if stat.Ino != id {
+		return nil, fmt.Errorf("%s is cgroup %d now, not %d", rel, stat.Ino, id)
+	}
+	var pids []uint32
+	if err := walkCgroupTasks(fd, rel, fsType, 0, &pids); err != nil {
+		return nil, err
+	}
+	return pids, nil
+}
+
+// walkCgroupTasks adds to pids the PIDs of cgroup.procs in the directory
+// fd (path, for errors) and in every directory below it.
+func walkCgroupTasks(fd int, path string, fsType int64, depth int, pids *[]uint32) error {
+	if depth > cgroupDepthLimit {
+		return fmt.Errorf("%s: deeper than %d cgroups", path, cgroupDepthLimit)
+	}
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(fd, &fs); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if fs.Type != fsType {
+		return fmt.Errorf("%s is not on cgroup v2", path)
+	}
+	procs, err := beneath(fd, "cgroup.procs", 0)
+	if err != nil {
+		return fmt.Errorf("%s/cgroup.procs: %w", path, err)
+	}
+	pf := os.NewFile(uintptr(procs), path+"/cgroup.procs")
+	data, err := io.ReadAll(pf)
+	_ = pf.Close()
+	if err != nil {
+		return fmt.Errorf("%s/cgroup.procs: %w", path, err)
+	}
+	for line := range strings.Lines(string(data)) {
+		pid, err := strconv.ParseUint(strings.TrimSpace(line), 10, 32)
+		if err != nil {
+			return fmt.Errorf("%s/cgroup.procs: %w", path, err)
+		}
+		*pids = append(*pids, uint32(pid))
+	}
+	dup, err := unix.Dup(fd)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	df := os.NewFile(uintptr(dup), path)
+	entries, err := df.ReadDir(-1)
+	_ = df.Close()
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			if !e.Type().IsRegular() {
+				// A cgroup directory holds files and cgroups only.
+				return fmt.Errorf("%s/%s is neither a file nor a cgroup", path, e.Name())
+			}
+			continue
+		}
+		child := path + "/" + e.Name()
+		cfd, err := beneath(fd, e.Name(), unix.O_DIRECTORY)
+		if err != nil {
+			return fmt.Errorf("%s: %w", child, err)
+		}
+		err = walkCgroupTasks(cfd, child, fsType, depth+1, pids)
+		_ = unix.Close(cfd)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // readPauseCgroup runs read (the pause process's /proc/<pid>/cgroup) under a

@@ -37,16 +37,18 @@ type fakeGate struct {
 	survivor    bool
 	registerErr error
 	// dead names the sandboxes whose pause process is gone.
-	dead        map[string]bool
-	holdsMark   bool
-	heldStrict  bool  // HeldMarkStrict: the held mark is Strict
-	adopted     bool  // AdoptedStrict: a previous run's Strict pending mark remains
-	adoptedErr  error // AdoptedStrict: cannot tell
-	heldUnknown bool  // HeldMarkStrict: the gate cannot tell
-	synced      []string
-	syncSeq     sandboxpolicy.Seq // ClassificationSeq's answer
-	syncSeqs    []string          // SetNRISyncSeq calls: epoch:seq:after<n SetNRISynced calls>
-	disconnects []uint64
+	dead map[string]bool
+	// notOnlyPause answers OnlyPauseTasks by sandbox ID (default: proven).
+	notOnlyPause map[string]error
+	holdsMark    bool
+	heldStrict   bool  // HeldMarkStrict: the held mark is Strict
+	adopted      bool  // AdoptedStrict: a previous run's Strict pending mark remains
+	adoptedErr   error // AdoptedStrict: cannot tell
+	heldUnknown  bool  // HeldMarkStrict: the gate cannot tell
+	synced       []string
+	syncSeq      sandboxpolicy.Seq // ClassificationSeq's answer
+	syncSeqs     []string          // SetNRISyncSeq calls: epoch:seq:after<n SetNRISynced calls>
+	disconnects  []uint64
 	// fenceActive answers ExecFenceActive; bind and bindErr answer
 	// BindExec (bindDelay: it answers after that long).
 	fenceActive bool
@@ -157,6 +159,13 @@ func (g *fakeGate) HoldsMark(types.UID) bool {
 func (g *fakeGate) PauseAlive(pod *api.PodSandbox) bool {
 	g.record("PauseAlive %s", pod.GetId())
 	return !g.dead[pod.GetId()]
+}
+
+func (g *fakeGate) OnlyPauseTasks(sb Sandbox, _ *api.PodSandbox) error {
+	g.record("OnlyPauseTasks %s", sb.ID)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.notOnlyPause[sb.ID]
 }
 
 func (g *fakeGate) Unmark(_ context.Context, sb Sandbox, _ sandboxpolicy.Seq, _ time.Time) error {
@@ -323,7 +332,7 @@ func conf(state sandboxpolicy.PodSectionState, strict bool) []sandboxpolicy.PodS
 }
 
 func testPod(id string) *api.PodSandbox {
-	return &api.PodSandbox{Id: id, Uid: "pod-uid", Namespace: "ns", Name: "pod", Annotations: map[string]string{"sandbox": id}, Linux: &api.LinuxPodSandbox{CgroupParent: "kubepods-besteffort-podpod_uid.slice"}}
+	return &api.PodSandbox{Id: id, Uid: "pod-uid", Namespace: "ns", Name: "pod", Pid: 100, Annotations: map[string]string{"sandbox": id}, Linux: &api.LinuxPodSandbox{CgroupParent: "kubepods-besteffort-podpod_uid.slice"}}
 }
 
 func testContainer(name string) *api.Container {

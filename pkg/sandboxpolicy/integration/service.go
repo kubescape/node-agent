@@ -191,6 +191,10 @@ type Service struct {
 	nriGate   *nriGate
 	// podCgroupID returns the cgroup ID of a pod cgroup path (replaced in tests).
 	podCgroupID func(string) (uint64, error)
+	// podCgroupTasks returns the PIDs in a pod cgroup (path, still of that
+	// cgroup ID) and every cgroup below it (cgroupTasks; replaced in
+	// tests).
+	podCgroupTasks func(path string, id uint64) ([]uint32, error)
 	// pods and namespaces are the informers of the node's pods and of all
 	// namespaces (nil without a privilege or network image).
 	pods, namespaces informers.SharedInformerFactory
@@ -333,6 +337,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	s := &Service{options: options, bindings: map[string]sandboxpolicy.Binding{}, closeRuntime: r.Close, done: make(chan struct{}), wake: make(chan struct{}, 1), nodeUID: node.UID, nodeRuntime: node.Status.NodeInfo.ContainerRuntimeVersion, nodeStartGateLabel: node.Labels[StartGateNodeLabel]}
 	cgroupRoot := filepath.Join(host.HostRoot, "sys/fs/cgroup")
 	s.podCgroupID = func(path string) (uint64, error) { return cgroupID(cgroupRoot, path) }
+	s.podCgroupTasks = func(path string, id uint64) ([]uint32, error) { return cgroupTasks(cgroupRoot, path, id) }
 	if options.slotSections() {
 		s.pods = informers.NewSharedInformerFactoryWithOptions(options.Kubernetes, 0, informers.WithTweakListOptions(func(o *metav1.ListOptions) {
 			o.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", options.NodeName).String()

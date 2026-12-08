@@ -55,6 +55,8 @@ type nriGate struct {
 	procRoot string
 	source   sandboxpolicy.PodSource
 	resolve  func(podSandbox) (string, uint64, error)
+	// cgroupTasks is Service.podCgroupTasks (OnlyPauseTasks).
+	cgroupTasks func(path string, id uint64) ([]uint32, error)
 	// alive reports whether a host PID's process exists (pidfd_open;
 	// replaced in tests). restartSurvival reports whether restart survival
 	// is on (RestartPinRoot; replaced in tests).
@@ -557,7 +559,7 @@ func ownCgroupID(read func(pid uint32) ([]byte, error), id func(string) (uint64,
 // classification's Lookup), a bounded API GET for an informer miss (Fetch),
 // and the pod cgroup resolver with the learned layout.
 func (s *Service) newNRIGate(syncer nriSyncer, procRoot string) *nriGate {
-	n := &nriGate{s: s, sync: syncer, procRoot: procRoot, payloads: map[types.UID]nriPayload{}, alive: pidAlive, restartSurvival: func() bool { return RestartPinRoot() != "" }, now: time.Now,
+	n := &nriGate{s: s, sync: syncer, procRoot: procRoot, payloads: map[types.UID]nriPayload{}, alive: pidAlive, cgroupTasks: s.podCgroupTasks, restartSurvival: func() bool { return RestartPinRoot() != "" }, now: time.Now,
 		lifetimeLock: func() error { return s.agentLock.hold(host.HostRoot, execFenceRunView) }}
 	pods := s.pods.Core().V1().Pods().Lister()
 	namespaces := s.namespaces.Core().V1().Namespaces().Lister()
@@ -722,6 +724,45 @@ func (n *nriGate) JoinUnselected(sb startgate.Sandbox) error {
 // which Registration checked is the host's.
 func (n *nriGate) PauseAlive(pod *api.PodSandbox) bool {
 	return pod.GetPid() != 0 && n.alive(pod.GetPid())
+}
+
+// OnlyPauseTasks proves that the sandbox's pod cgroup and every cgroup
+// below it hold no task but the pause process (FU-N4-1): the census
+// (cgroup.procs, read in the host cgroup namespace, and so in the host PID
+// namespace Registration checked) lists the pause PID and no other. No
+// pause PID, an unresolved cgroup, any read error, or any other PID
+// (a task of a container the runtime does not list, an UNKNOWN one, or a
+// PID not visible here, read as 0) is no proof.
+func (n *nriGate) OnlyPauseTasks(sb startgate.Sandbox, pod *api.PodSandbox) error {
+	pause := pod.GetPid()
+	switch {
+	case pause == 0:
+		return errors.New("no pause PID")
+	case sb.CgroupID == 0 || sb.CgroupPath == "":
+		return errors.New("pod cgroup not resolved")
+	case n.cgroupTasks == nil:
+		return errors.New("no cgroup reader")
+	}
+	pids, err := n.cgroupTasks(sb.CgroupPath, sb.CgroupID)
+	if err != nil {
+		return fmt.Errorf("pod cgroup %s: %w", sb.CgroupPath, err)
+	}
+	var others []uint32
+	seen := false
+	for _, pid := range pids {
+		if pid == pause {
+			seen = true
+		} else if len(others) < 8 {
+			others = append(others, pid)
+		}
+	}
+	if len(others) > 0 {
+		return fmt.Errorf("pod cgroup %s holds tasks other than the pause process %d: %v", sb.CgroupPath, pause, others)
+	}
+	if !seen {
+		return fmt.Errorf("pod cgroup %s does not hold the pause process %d", sb.CgroupPath, pause)
+	}
+	return nil
 }
 
 // pidAlive reports whether pid names a process: only ESRCH says it does
