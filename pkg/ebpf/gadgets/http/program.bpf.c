@@ -427,17 +427,22 @@ static __noinline int emit_payload(struct syscall_trace_exit *ctx, struct payloa
 }
 
 // Store the arguments of the receive syscalls in a map
-static void inline pre_receive_syscalls(struct syscall_trace_enter *ctx)
+static void inline save_buffer_args(__u32 sockfd, __u64 buf, __u64 len)
 {
     __u64 id = bpf_get_current_pid_tgid();
-    __u32 sockfd = (__u32)ctx->args[0]; // For read, recv, recvfrom, write, send, sendto, sockfd is the first argument
 
     // No need to check if socket is being tracked - track all sockets
     struct packet_buffer packet = {};
     packet.sockfd = sockfd;
-    packet.buf = (__u64)ctx->args[1];
-    packet.len = ctx->args[2];
+    packet.buf = buf;
+    packet.len = len;
     bpf_map_update_elem(&buffer_packets, &id, &packet, BPF_ANY);
+}
+
+static void inline pre_receive_syscalls(struct syscall_trace_enter *ctx)
+{
+    // For read, recv, recvfrom, write, send, sendto, sockfd is the first argument
+    save_buffer_args((__u32)ctx->args[0], (__u64)ctx->args[1], ctx->args[2]);
 }
 
 static __always_inline int process_packet(struct syscall_trace_exit *ctx, char *syscall, bool is_rx)
@@ -797,14 +802,21 @@ int syscall__probe_ret_readv(struct syscall_trace_exit *ctx)
 // WRITE / SEND (Outbound: is_rx = false)
 // -----------------------------------------------------------------------------
 
-SEC("tracepoint/syscalls/sys_enter_write")
-int syscall__probe_entry_write(struct syscall_trace_enter *ctx)
+// write is the only syscall here whose syscalls:sys_enter_* tracepoint is
+// affected by the kernel bug where BPF on the enter tracepoint of a syscall
+// that reads user memory runs only on one CPU (the others here are not in the
+// kernel's list). A write whose enter side is missed has no buffer_packets
+// entry, so its exit is dropped. The enter side is therefore a kprobe on the
+// syscall function. See docs/features/syscall-enter-ksyscall.md.
+SEC("kprobe/sys_write")
+int BPF_KSYSCALL(syscall__probe_entry_write, unsigned int fd, const char *buf,
+                 size_t count)
 {
     if (gadget_should_discard_data_current()) {
         return 0;
     }
 
-    pre_receive_syscalls(ctx);
+    save_buffer_args(fd, (__u64)buf, count);
     return 0;
 }
 
