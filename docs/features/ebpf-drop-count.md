@@ -1,6 +1,6 @@
 # eBPF drop count
 
-`ContainerWatcher.EbpfEventsDroppedAsOf() (dropped uint64, asOf time.Time)` returns the node-wide number of eBPF events the agent lost since the process started, and the time up to which that number is complete: every loss that happened before `asOf` is in `dropped`. When no moment can be claimed complete, `asOf` is the zero time (see below). The unit is events (lost samples). It is a read-only getter: all containers or none, never reset, and the OTel metric `node_agent.ebpf.events_dropped.total` is unchanged.
+`ContainerWatcher.EbpfEventsDroppedAsOf() (dropped uint64, asOf time.Time)` returns the node-wide number of eBPF events the agent lost since the process started, and the time up to which that number is complete: every loss that happened before `asOf` is in `dropped`. When no moment can be claimed complete, `asOf` is the zero time (see below). The unit is events (lost samples). It is a read-only getter: all containers or none, never reset, and the OTel metric `node_agent.ebpf.events_dropped.total` is unchanged. The count is also exported as a metric (see Metrics below).
 
 Counted:
 
@@ -43,3 +43,12 @@ if asOf.IsZero() || asOf.Before(e) {
 ```
 
 `ContainerWatcherMock` returns `(0, time.Now())`.
+
+## Metrics
+
+`ContainerWatcher` exports the count as two OTel observable counters, read at each collection (`registerDropCountMetrics`, unregistered by `Stop`):
+
+- `node_agent.ebpf.drop_count.total` (Prometheus `node_agent_ebpf_drop_count_total`): the `dropped` value of `EbpfEventsDroppedAsOf`, every source above. `asOf` is not exported.
+- `node_agent.ebpf.lost_samples.total` (Prometheus `node_agent_ebpf_lost_samples_total`): the kernel ring and perf buffer loss alone, `datasource.LostDataTotal()`. `node_agent.ebpf.events_dropped.total` does not include this loss, so before these counters it was visible only in the agent log (`reading event: lost N samples`).
+
+Both are cumulative since the process started and never reset, so the drop rate over a window is their increase (for example `increase(node_agent_ebpf_drop_count_total[24h])`). In one scrape `drop_count` is at least `lost_samples`. Both have no labels: they count the whole node.
