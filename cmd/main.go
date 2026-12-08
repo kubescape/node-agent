@@ -759,8 +759,6 @@ func main() {
 // (FullStartupTimeout) plus a margin.
 const sandboxTracerDelayBound = igbackend.FullStartupTimeout + 30*time.Second
 
-// awaitClosed waits until done is closed or deadline passes, and reports
-// whether done was closed.
 // checkSyscallEnterTracepoint runs the startup self-test for kernels that run
 // BPF on syscall enter tracepoints only on the CPU holding the perf event, and
 // reports it. It never stops the agent: a restart does not fix the kernel.
@@ -768,7 +766,7 @@ func checkSyscallEnterTracepoint(ctx context.Context, metrics metricsmanager.Met
 	verdict, err := validatorebpf.CheckSyscallEnterTracepoint()
 	switch {
 	case errors.Is(err, validatorebpf.ErrNoProbeCPU):
-		logger.L().Debug("syscall enter tracepoint self-test skipped: one usable CPU")
+		logger.L().Debug("syscall enter tracepoint self-test skipped: the node has one online CPU")
 	case err != nil:
 		logger.L().Ctx(ctx).Warning("syscall enter tracepoint self-test could not run", helpers.Error(err))
 	case verdict == validatorebpf.SyscallEnterBroken:
@@ -786,6 +784,8 @@ func checkSyscallEnterTracepoint(ctx context.Context, metrics metricsmanager.Met
 	}
 }
 
+// awaitClosed waits until done is closed or deadline passes, and reports
+// whether done was closed.
 func awaitClosed(done <-chan struct{}, deadline time.Time) bool {
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()

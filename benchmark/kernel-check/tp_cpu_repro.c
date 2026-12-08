@@ -9,6 +9,7 @@
 // Build: cc -O2 -Wall -o tp_cpu_repro tp_cpu_repro.c
 // Run:   sudo ./tp_cpu_repro [perf_cpu=0] [execs_per_cpu=50] [syscall=execve]
 // Expected (all CPUs): enter == exit == execs_per_cpu on every CPU.
+// Exit code: 0 OK, 1 bug present, 2 setup error (no verdict).
 //
 // Kernels with the 7.1.y stable backport be94a3a77e7e (of mainline
 // 2c2b322acdcc) but without mainline 57918341dd19 skip the BPF
@@ -143,8 +144,8 @@ int main(int argc, char **argv) {
 
 	int me = map_create(ncpu), mx = map_create(ncpu);
 	int pe = prog_load(me), px = prog_load(mx);
-	if (me < 0 || mx < 0 || pe < 0 || px < 0) { perror("bpf setup"); return 1; }
-	if (attach(enter_tp, pe, perf_cpu) < 0 || attach(exit_tp, px, perf_cpu) < 0) return 1;
+	if (me < 0 || mx < 0 || pe < 0 || px < 0) { perror("bpf setup"); return 2; }
+	if (attach(enter_tp, pe, perf_cpu) < 0 || attach(exit_tp, px, perf_cpu) < 0) return 2;
 	// EXTRA_CPU=<c>: also open a perf event on sys_enter_<sc> on CPU c with no
 	// BPF program, to test whether any perf event on a CPU makes the enter
 	// program run there.
@@ -157,7 +158,7 @@ int main(int argc, char **argv) {
 		a.sample_type = PERF_SAMPLE_RAW;
 		a.sample_period = 1;
 		int fd = syscall(__NR_perf_event_open, &a, -1, atoi(extra), -1, PERF_FLAG_FD_CLOEXEC);
-		if (fd < 0 || ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) < 0) { perror("extra perf event"); return 1; }
+		if (fd < 0 || ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) < 0) { perror("extra perf event"); return 2; }
 		printf("extra BPF-less perf event on sys_enter_%s, cpu %s\n", sc, extra);
 	}
 
@@ -165,9 +166,16 @@ int main(int argc, char **argv) {
 	// than the configured count: size the buffers for the kernel maximum.
 	const int nbuf = 8192;
 	unsigned long long *e0 = calloc(nbuf, 8), *x0 = calloc(nbuf, 8), *e1 = calloc(nbuf, 8), *x1 = calloc(nbuf, 8);
-	int bad = 0;
+	int bad = 0, setup = 0, tested = 0;
+	// Only CPUs this process may run on (online and in its cpuset).
+	cpu_set_t allowed;
+	if (sched_getaffinity(0, sizeof(allowed), &allowed)) { perror("sched_getaffinity"); return 2; }
 	printf("%-5s %8s %8s\n", "cpu", "enter", "exit");
 	for (int c = 0; c < ncpu; c++) {
+		if (!CPU_ISSET(c, &allowed)) {
+			printf("%-5d  skipped (not online or not in this process's affinity)\n", c);
+			continue;
+		}
 		cpu_set_t set;
 		CPU_ZERO(&set);
 		CPU_SET(c, &set);
@@ -178,9 +186,20 @@ int main(int argc, char **argv) {
 		read_counts(me, ncpu, e1);
 		read_counts(mx, ncpu, x1);
 		unsigned long long de = e1[c] - e0[c], dx = x1[c] - x0[c];
+		tested++;
+		if (dx + 2 < (unsigned long long)n) {
+			// The exit program missed our own execs: the setup did not work.
+			printf("%-5d %8llu %8llu   <-- exit missed: setup error\n", c, de, dx);
+			setup++;
+			continue;
+		}
 		printf("%-5d %8llu %8llu%s\n", c, de, dx, (de + 2 < (unsigned long long)n) ? "   <-- enter missed" : "");
 		if (de + 2 < (unsigned long long)n) bad++;
 	}
-	printf("%s: enter program missed execs on %d of %d CPUs\n", bad ? "BUG" : "OK", bad, ncpu);
+	if (setup) {
+		printf("SETUP ERROR: exit program missed execs on %d CPUs, no verdict\n", setup);
+		return 2;
+	}
+	printf("%s: enter program missed execs on %d of %d CPUs\n", bad ? "BUG" : "OK", bad, tested);
 	return bad ? 1 : 0;
 }

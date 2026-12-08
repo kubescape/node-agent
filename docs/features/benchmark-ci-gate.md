@@ -70,8 +70,10 @@ stable branch from v7.1.6 and on vendor kernels built from it.
 The `Kernel check` step in `.github/workflows/benchmark.yaml` runs before the
 benchmark. It records `uname -a` and runs `benchmark/kernel-check/tp_cpu_repro.c`
 (raw `bpf()` and `perf_event_open`, no libbpf), which counts execs per CPU on
-`sys_enter_execve` and `sys_exit_execve`. The last line is `OK: ...` or
-`BUG: enter program missed execs on N of M CPUs`. The result goes to the job
+`sys_enter_execve` and `sys_exit_execve`. The last line is `OK: ...`,
+`BUG: enter program missed execs on N of M CPUs` (exit code 1), or
+`SETUP ERROR: ...` (exit code 2, no verdict). CPUs outside the process's
+affinity are skipped. The result goes to the job
 summary and to the `kernel-check` artifact. The step has
 `continue-on-error: true` and never fails the job.
 

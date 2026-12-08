@@ -3,7 +3,10 @@ package ebpf
 import (
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
+	"strings"
+	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -15,8 +18,8 @@ import (
 type SyscallEnterVerdict int
 
 const (
-	// SyscallEnterUnknown: the check could not decide (one usable CPU, a load
-	// or attach error, or counts that fit neither case).
+	// SyscallEnterUnknown: the check could not decide (a load or attach
+	// error, or counts that fit neither case).
 	SyscallEnterUnknown SyscallEnterVerdict = iota
 	// SyscallEnterOK: a sys_enter_execve program ran on a CPU without the perf event.
 	SyscallEnterOK
@@ -35,9 +38,14 @@ func (v SyscallEnterVerdict) String() string {
 	}
 }
 
-// ErrNoProbeCPU: the process may run only on CPU 0. The check needs a
-// second CPU; with one CPU the kernel bug cannot drop events.
-var ErrNoProbeCPU = errors.New("no CPU other than 0 is available")
+// ErrNoProbeCPU: the node has one online CPU. The check needs a second CPU,
+// and with one CPU the kernel bug cannot drop events.
+var ErrNoProbeCPU = errors.New("the node has one online CPU")
+
+// errAffinityCPU0: the node has more than one online CPU, but this process
+// may run only on CPU 0 (for example a cpuset), so the check cannot run.
+// Events of other CPUs can still be lost: the verdict is unknown.
+var errAffinityCPU0 = errors.New("CPU affinity allows only CPU 0 on a node with more than one online CPU")
 
 // syscallEnterCheckCalls is the number of execve calls made on the probe CPU.
 const syscallEnterCheckCalls = 20
@@ -138,7 +146,13 @@ func probeCPU() (int, error) {
 			return cpu, nil
 		}
 	}
-	return 0, ErrNoProbeCPU
+	// The affinity is limited by the container cpuset, not by the node:
+	// only a node with one online CPU is safe from the bug.
+	online, err := os.ReadFile("/sys/devices/system/cpu/online")
+	if err == nil && strings.TrimSpace(string(online)) == "0" {
+		return 0, ErrNoProbeCPU
+	}
+	return 0, errAffinityCPU0
 }
 
 // newCounterProgram returns a one-entry per-CPU array and a tracepoint
@@ -192,10 +206,22 @@ func perCPUCount(counts *ebpf.Map, cpu int) (uint64, error) {
 	return values[cpu], nil
 }
 
-// execveOnCPU calls execve("/") n times on a thread pinned to cpu. The thread
-// is never unlocked: Go terminates it when the goroutine exits, so the
-// narrowed affinity does not reach other goroutines.
+// execveOnCPU calls execve("/") n times on a thread pinned to cpu, and checks
+// with getcpu that each call ran there. The thread is never unlocked: Go
+// terminates it when the goroutine exits, so the narrowed affinity does not
+// reach other goroutines.
+//
+// It calls the execve syscall directly, not syscall.Exec: syscall.Exec sets
+// RLIMIT_NOFILE back to the soft limit the process started with (Go raises it
+// at startup) and does not raise it again when execve fails, which would leave
+// node-agent with a low open-files limit.
 func execveOnCPU(cpu, n int) error {
+	path, err := unix.BytePtrFromString("/")
+	if err != nil {
+		return err
+	}
+	argv := []*byte{path, nil}
+	envv := []*byte{nil}
 	errc := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -205,15 +231,29 @@ func execveOnCPU(cpu, n int) error {
 			errc <- fmt.Errorf("pinning to CPU %d: %w", cpu, err)
 			return
 		}
-		argv := []string{"/"}
 		for range n {
 			// A directory is never executable: execve fails with EACCES.
-			if err := unix.Exec("/", argv, nil); !errors.Is(err, unix.EACCES) {
-				errc <- fmt.Errorf("execve(\"/\") returned %v, want EACCES", err)
+			_, _, errno := unix.Syscall(unix.SYS_EXECVE, uintptr(unsafe.Pointer(path)),
+				uintptr(unsafe.Pointer(&argv[0])), uintptr(unsafe.Pointer(&envv[0])))
+			if errno != unix.EACCES {
+				errc <- fmt.Errorf("execve(\"/\") returned %v, want EACCES", errno)
+				return
+			}
+			if got, err := currentCPU(); err != nil || got != cpu {
+				errc <- fmt.Errorf("execve ran on CPU %d (err %v), want CPU %d", got, err, cpu)
 				return
 			}
 		}
 		errc <- nil
 	}()
 	return <-errc
+}
+
+// currentCPU returns the CPU the calling thread runs on (getcpu(2)).
+func currentCPU() (int, error) {
+	var c uint32
+	if _, _, errno := unix.RawSyscall(unix.SYS_GETCPU, uintptr(unsafe.Pointer(&c)), 0, 0); errno != 0 {
+		return -1, errno
+	}
+	return int(c), nil
 }

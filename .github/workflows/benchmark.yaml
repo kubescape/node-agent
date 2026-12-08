@@ -56,7 +56,7 @@ jobs:
           { uname -a; cat /proc/version; echo "nproc: $(nproc)"; } | tee "$out/kernel.txt"
           cc -O2 -Wall -o "$out/tp_cpu_repro" benchmark/kernel-check/tp_cpu_repro.c
           set +e
-          sudo "$out/tp_cpu_repro" 0 20 execve | tee "$out/tp_cpu_repro.txt"
+          sudo "$out/tp_cpu_repro" 0 20 execve 2>&1 | tee "$out/tp_cpu_repro.txt"
           rc=${PIPESTATUS[0]}
           set -e
           {
@@ -66,7 +66,7 @@ jobs:
             tail -n 1 "$out/tp_cpu_repro.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "tp_cpu_repro exit code: $rc (0 = BPF runs on every CPU, 1 = bug present)"
+          echo "tp_cpu_repro exit code: $rc (0 = BPF runs on every CPU, 1 = bug present, 2 = setup error, no verdict)"
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5

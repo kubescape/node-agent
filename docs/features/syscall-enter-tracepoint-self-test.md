@@ -45,8 +45,12 @@ created:
    `link.Tracepoint` to `sys_enter_execve` and `sys_exit_execve`, the way the
    gadgets attach.
 2. On a goroutine locked to a thread pinned to the highest allowed CPU other
-   than 0, it calls `execve("/")` 20 times. Executing a directory always fails
-   with `EACCES`, so the process is never replaced and no binary is needed.
+   than 0, it calls `execve("/")` 20 times, and checks with `getcpu` that each
+   call ran on that CPU. Executing a directory always fails with `EACCES`, so
+   the process is never replaced and no binary is needed. It calls the execve
+   syscall directly (`execveOnCPU`), not `syscall.Exec`: `syscall.Exec` sets
+   `RLIMIT_NOFILE` back to the soft limit the process started with and does
+   not raise it again when execve fails.
 3. It compares the two counters of that CPU (`classifySyscallEnter`):
    - exit below 20: `unknown` (the setup did not see its own calls);
    - enter at least 20: `ok`;
@@ -66,15 +70,31 @@ restart does not fix the kernel.
 | `broken` | Error naming the lost event types and the known kernels | 1 |
 | `ok` | Debug | 0 |
 | `unknown`, or the check failed | Warning | not recorded |
-| one usable CPU (`ErrNoProbeCPU`) | Debug | not recorded |
+| the process may run only on CPU 0 on a node with more online CPUs (a cpuset) | Warning ("could not run") | not recorded |
+| the node has one online CPU (`ErrNoProbeCPU`) | Debug | not recorded |
 
 An unrecorded gauge means "not known", never "not broken".
+
+Limits:
+
+- The verdict holds for the moment of the check. If another tool holds a
+  perf event on `sys_enter_execve` on the probe CPU at that moment, the enter
+  program runs there and the verdict is `ok`, even though the gadgets lose
+  events again once that tool exits.
+- The gauge is recorded once, at startup. With cumulative temporality (the
+  default, and Prometheus) it keeps its value. With OTLP delta temporality it
+  is exported in one interval only.
 
 ## Tests
 
 - `TestClassifySyscallEnter` covers the verdict table.
 - `TestCheckSyscallEnterTracepoint` (root, two CPUs or more; it fails instead
-  of skipping when `CI` is set) requires a known verdict. It then opens an
-  extra perf event with no BPF program on `sys_enter_execve` on the probe CPU.
-  That makes the enter program run there on any kernel, so the check must then
-  return `ok`. On an affected kernel the first verdict is `broken`.
+  of skipping when `CI` is set) requires a probe CPU other than 0 and a known
+  verdict. It then opens an extra perf event with no BPF program on
+  `sys_enter_execve` on the probe CPU. That makes the enter program run there
+  on any kernel, so the check must then return `ok`. On an affected kernel the
+  first verdict is `broken`; the test does not assert it, because it cannot
+  know whether the kernel it runs on is affected.
+- `TestExecveOnCPUKeepsNofileLimit` (no root) runs `execveOnCPU` in a child
+  process started with a soft `RLIMIT_NOFILE` below the hard limit, and checks
+  that the limit is unchanged afterwards. It fails with `syscall.Exec`.

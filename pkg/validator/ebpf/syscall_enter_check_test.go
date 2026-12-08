@@ -3,6 +3,7 @@ package ebpf
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,6 +48,10 @@ func TestCheckSyscallEnterTracepoint(t *testing.T) {
 	if err != nil {
 		skipOrFail(t, "needs two CPUs: %v", err)
 	}
+	// The probe CPU must not be CPU 0, where cilium/ebpf opens the perf event:
+	// there the enter program runs on every kernel and the check would always
+	// report ok. execveOnCPU also fails if a call runs on another CPU.
+	require.NotZero(t, cpu)
 
 	verdict, err := CheckSyscallEnterTracepoint()
 	require.NoError(t, err)
@@ -94,4 +99,39 @@ func skipOrFail(t *testing.T, format string, args ...any) {
 		t.Fatalf(format, args...)
 	}
 	t.Skipf(format, args...)
+}
+
+const nofileHelperEnv = "NODE_AGENT_TEST_NOFILE_HELPER"
+
+// TestExecveOnCPUKeepsNofileLimit checks that the failing execve calls do not
+// change RLIMIT_NOFILE. syscall.Exec sets the soft limit back to the one the
+// process started with, and does not raise it again when execve fails. Go
+// remembers that limit only at startup, when the soft limit is below the hard
+// one, so the check runs in a child process started with a lowered soft limit.
+func TestExecveOnCPUKeepsNofileLimit(t *testing.T) {
+	if os.Getenv(nofileHelperEnv) != "" {
+		var before, after unix.Rlimit
+		require.NoError(t, unix.Getrlimit(unix.RLIMIT_NOFILE, &before))
+		require.NoError(t, execveOnCPU(0, 3))
+		require.NoError(t, unix.Getrlimit(unix.RLIMIT_NOFILE, &after))
+		assert.Equal(t, before, after)
+		return
+	}
+
+	var orig unix.Rlimit
+	require.NoError(t, unix.Getrlimit(unix.RLIMIT_NOFILE, &orig))
+	if orig.Max < 2048 {
+		t.Skipf("hard RLIMIT_NOFILE %d is too low to lower the soft limit", orig.Max)
+	}
+	lowered := unix.Rlimit{Cur: 1024, Max: orig.Max}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestExecveOnCPUKeepsNofileLimit$", "-test.count=1")
+	cmd.Env = append(os.Environ(), nofileHelperEnv+"=1")
+	out := new(strings.Builder)
+	cmd.Stdout, cmd.Stderr = out, out
+	// The child inherits the soft limit at fork: lower it only around Start.
+	require.NoError(t, unix.Setrlimit(unix.RLIMIT_NOFILE, &lowered))
+	startErr := cmd.Start()
+	require.NoError(t, unix.Setrlimit(unix.RLIMIT_NOFILE, &orig))
+	require.NoError(t, startErr)
+	require.NoError(t, cmd.Wait(), out.String())
 }
