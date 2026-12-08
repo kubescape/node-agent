@@ -102,18 +102,26 @@ func (sc *Storage) Ready() <-chan struct{} {
 // It probes ContainerProfiles — the unified profile resource — not
 // ApplicationProfiles, which no longer exists in storage.
 func (sc *Storage) WaitReady() error {
-	err := waitForStorage(func() error {
-		_, err := sc.storageClient.ContainerProfiles("default").List(context.Background(), metav1.ListOptions{})
+	err := waitForStorage(func(ctx context.Context) error {
+		_, err := sc.storageClient.ContainerProfiles("default").List(ctx, metav1.ListOptions{Limit: 1})
 		return err
-	}, backoff.WithMaxRetries(backoff.NewConstantBackOff(5*time.Second), 60))
+	}, storageProbeTimeout, backoff.WithMaxRetries(backoff.NewConstantBackOff(5*time.Second), 60))
 	if err == nil && sc.ready != nil {
 		sc.readyOnce.Do(func() { close(sc.ready) })
 	}
 	return err
 }
 
-func waitForStorage(probe func() error, b backoff.BackOff) error {
-	if err := backoff.RetryNotify(probe, b, func(err error, d time.Duration) {
+// storageProbeTimeout bounds each readiness probe, under the 5 s retry
+// interval: a hung call cannot stretch the wait.
+const storageProbeTimeout = 4 * time.Second
+
+func waitForStorage(probe func(context.Context) error, timeout time.Duration, b backoff.BackOff) error {
+	if err := backoff.RetryNotify(func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		return probe(ctx)
+	}, b, func(err error, d time.Duration) {
 		logger.L().Info("waiting for storage to be ready", helpers.Error(err), helpers.String("retry in", d.String()))
 	}); err != nil {
 		return fmt.Errorf("too many retries waiting for storage: %w", err)

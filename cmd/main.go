@@ -161,13 +161,14 @@ func main() {
 		logger.L().Warning("OTEL init failed, running without telemetry", helpers.Error(err))
 	}
 	otelLogsReady := err == nil && (os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") != "")
-	defer func() {
+	flushOTEL := func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if otelShutdown != nil {
 			_ = otelShutdown(shutdownCtx)
 		}
-	}()
+	}
+	defer flushOTEL()
 
 	// Emit Go runtime metrics only when metrics collection is configured;
 	// avoids ~2–3 KB/hr of metric volume for deployments without telemetry.
@@ -758,6 +759,8 @@ func main() {
 	if storageErr != nil {
 		logger.L().Ctx(ctx).Error("error creating the storage client", helpers.Error(storageErr))
 		closeSandbox()
+		// os.Exit skips the deferred OTEL shutdown: flush the error first.
+		flushOTEL()
 		os.Exit(utils.ExitCodeError)
 	}
 	if sig == nil {

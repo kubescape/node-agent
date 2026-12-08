@@ -1537,13 +1537,15 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			if hasOld {
 				backendErr = errors.Join(backendErr, c.attest(ctx, old))
 			}
-		} else if !hasOld && errors.Is(candidateErr, ErrSourcesNotReady) {
+		} else if !hasOld && binding.PreExisting && errors.Is(candidateErr, ErrSourcesNotReady) {
 			// Storage not ready yet in this process: no plan of this process
 			// to replace, so keep what the backend holds (a previous run's
 			// pins with the sourced policy) rather than install a plan
-			// without it. Every selected policy is failed on this binding
-			// (none is enforced by this process here); a refresh once
-			// storage is ready installs the full plan.
+			// without it. Only a PreExisting container can hold such pins;
+			// a later one gets its partial plan below. Every selected
+			// policy is failed on this binding (none is enforced by this
+			// process here); a refresh once storage is ready installs the
+			// full plan.
 			backendErr = candidateErr
 		} else if len(plan.Policies) > 0 {
 			// Same-plan Replace is an attestation/cleanup retry, not a gadget restart.

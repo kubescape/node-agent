@@ -2087,24 +2087,28 @@ is refused at the gate (D1), whatever storage's state. With the gate off
 container's binding.
 
 Known window: after a node-agent start (a restart included), until storage
-is first ready (the storage wait: about 5 min of retry delays plus the
-probes' own time), a container that a policy with a ContainerProfile source
-selects gets no plan from this process. That includes the policies that
-select it without sources, `Strict` (Enforce) policies too. A container
-keeps whatever a previous run left pinned for it; a new container gets no
-enforcement from those policies in the window. With the gate off, nothing
-refuses such a container. That is the same as before this change, when
-node-agent ran no sandbox policy controller at all until storage was ready.
-Status reports every policy that selects the container as failed on it. A
+is first ready (the storage wait, at most about 9 min), a container that a
+policy with a ContainerProfile source selects, and that may hold a plan a
+previous run pinned, gets no new plan from this process: it keeps those
+pins rather than a plan without the sourced policy. Status reports every
+policy that selects it as failed on it, `Strict` (Enforce) policies
+included. A container may hold such pins if it was running when the
+sandbox policy service started, or if it was seen later but its process
+started before the service did (a namespace filter re-admitting a running
+container). node-agent reads that start from the host's
+`/proc/<pid>/stat` (field 22, starttime) and the boot time in `/proc/stat`;
+if the read fails, the container is treated as possibly holding pins. Any
+other container gets its plan at once without the sourced policies, so its source-free policies, `Strict`
+included, apply immediately, and the sourced ones are reported failed. A
 refresh once storage is ready installs the full plan. A later storage
-outage is handled as before: a container this process already bound keeps
-the policy's last compiled rules, a new container gets its plan without the
-sourced policy, and the failure is reported.
+outage: a container this process already bound keeps the policy's last
+compiled rules, a new one gets its plan without the sourced policy, and the
+failure is reported.
 
-The storage wait (61 probes 5 s apart, so 5 min of retry delays plus each
-probe's own time; there is no overall deadline) runs alongside; node-agent
+The storage wait (61 probes, each bounded to 4 s, with 5 s between them: at
+most about 9 min) runs alongside; node-agent
 waits for it before the dynamic watcher starts. If it gives up, node-agent closes the sandbox policy service (as on a container
-watcher failure) and exits with code 1. A shutdown signal during the wait
+watcher failure), flushes its telemetry, and exits with code 1. A shutdown signal during the wait
 goes straight to the normal shutdown. The seccomp profile watcher and the
 dynamic watcher start once storage is ready, and the container profile
 queue holds its items until then (a retry would spend their retry budget;
