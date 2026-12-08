@@ -17,7 +17,8 @@ default threshold of 3). A check must be fast and must not block.
 
 `cmd/main.go` registers the inspektor-gadget container hook's
 `containerhook.Health()`. It fails when the hook's fanotify gatekeeper was
-lost or a watcher has spent more than 30s on one event while another waits.
+lost (it exited, or stopped answering the hook's pings for about 10s and was
+killed) or a watcher has spent more than 30s on one event while another waits.
 Both leave the node working but container detection off until node-agent
 restarts. Running without a gatekeeper does not fail it, since a restart does
 not change that. The image ships the gatekeeper as
