@@ -13,6 +13,8 @@ typedef uint32_t __u32, u32;
 typedef uint64_t __u64;
 typedef uint64_t gadget_timestamp;
 #define SEC(s)
+struct pt_regs { int unused; };
+#define BPF_KSYSCALL(name, args...) name(struct pt_regs *ctx, ##args)
 #define __noinline __attribute__((noinline))
 #define __uint(name, value) int (*name)[value]
 #define __type(name, value) value *name
