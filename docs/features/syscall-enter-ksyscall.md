@@ -47,6 +47,10 @@ Reports: kubescape/node-agent#1249 and inspektor-gadget/inspektor-gadget#6037.
 | `kmod` | `trace_enter_init_module`, `trace_enter_finit_module` | The event is emitted at enter: lost. |
 | `http` | `syscall__probe_entry_write` | No `buffer_packets` entry: the exit dropped the write. |
 
+The inspektor-gadget container hook had the same problem with
+`sys_enter_execve`. The pinned fork (kubescape/inspektor-gadget#70, upstream
+inspektor-gadget/inspektor-gadget#6038) attaches it to a kprobe too.
+
 The exit programs stay on the `sys_exit_*` tracepoints. The other `http`
 enter programs stay on tracepoints, since their syscalls are not affected.
 
