@@ -83,11 +83,10 @@ func TestFUN41R4CommitReconcilesInsertedRecord(t *testing.T) {
 	}
 }
 
-// FU-N4-1 r4: SetNRISynced gets the reconciled proof. A stale Synchronize
-// (epoch 4 after 5) does not prune the newer connection's record of sb2,
-// which its snapshot does not list; another sandbox of the same pod cgroup
-// (2) that classifies Unselected does not prove that cgroup while the
-// record exists.
+// FU-N4-1 r4/r5: a stale Synchronize (epoch 4 after 5) fails: it does not
+// prune the newer connection's record of sb2, and another sandbox of the
+// same pod cgroup (2) that classifies Unselected does not prove that cgroup
+// (no SetNRISynced at all).
 func TestFUN41R4StaleSynchronizeDoesNotProveRecordedCgroup(t *testing.T) {
 	g := &classifyByID{byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": withExec(sel(true)), "sb2x": unselected}}
 	var reports []string
@@ -95,10 +94,112 @@ func TestFUN41R4StaleSynchronizeDoesNotProveRecordedCgroup(t *testing.T) {
 	if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{fuN41Pod("sb1"), fuN41Pod("sb2")}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.synchronize(t.Context(), 4, []*api.PodSandbox{fuN41Pod("sb1"), fuN41Pod("sb2x")}, nil); err != nil {
+	if err := p.synchronize(t.Context(), 4, []*api.PodSandbox{fuN41Pod("sb1"), fuN41Pod("sb2x")}, nil); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("stale Synchronize err = %v, want the stale refusal", err)
+	}
+	if len(g.synced) != 1 {
+		t.Fatalf("SetNRISynced = %v, want only the current epoch's (a stale Synchronize proves nothing)", g.synced)
+	}
+}
+
+// syncHookGate runs hook inside SetNRISynced, before recording the call: the
+// window between a Synchronize's commit and its proof's publication.
+type syncHookGate struct {
+	classifyByID
+	hook func()
+}
+
+func (g *syncHookGate) SetNRISynced(epoch uint64, proven map[uint64]bool) {
+	if g.hook != nil {
+		h := g.hook
+		g.hook = nil
+		h()
+	}
+	g.classifyByID.SetNRISynced(epoch, proven)
+}
+
+// FU-N4-1 r5 (CodeRabbit #1258 4847735586), late insertion after a newer
+// commit: the newer epoch (5) proved sb2's cgroup 2 (Unselected then); an
+// older connection's handler that resumes afterwards with sb2 refused and
+// container-less must not record it (its record would sit next to a proof
+// that may retire an inherited Strict pending mark). It fails, records and
+// proves nothing.
+func TestFUN41R5StaleInsertAfterNewerCommit(t *testing.T) {
+	g := &classifyByID{byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": unselected}}
+	var reports []string
+	p := fuN41Plugin(t, g, &reports)
+	pods := []*api.PodSandbox{fuN41Pod("sb1"), fuN41Pod("sb2")}
+	if _, err := p.Synchronize(t.Context(), pods, nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(g.synced) != 2 || g.synced[1] != "4:[1]" {
-		t.Fatalf("SetNRISynced = %v, want 4:[1] last (cgroup 2 of the recorded sb2 unproven)", g.synced)
+	g.byID["sb2"] = withExec(sel(true))
+	err := p.synchronize(t.Context(), 4, pods, nil)
+	if err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("stale Synchronize err = %v, want the stale refusal", err)
+	}
+	if _, ok := p.syncRefusedReason("sb2"); ok {
+		t.Fatal("a stale Synchronize recorded a refusal after a newer epoch proved its cgroup")
+	}
+	if len(g.synced) != 1 || g.synced[0] != "5:[1 2]" {
+		t.Fatalf("SetNRISynced = %v, want only 5:[1 2]", g.synced)
+	}
+}
+
+// FU-N4-1 r5, the window between a commit and SetNRISynced: a stale
+// handler that runs after the newer Synchronize committed but before it
+// published its proof inserts nothing, so the published proof never sits
+// next to a record of the same cgroup.
+func TestFUN41R5StaleInsertBeforeSetNRISynced(t *testing.T) {
+	g := &syncHookGate{classifyByID: classifyByID{byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": unselected}}}
+	var reports []string
+	p := fuN41Plugin(t, g, &reports)
+	pods := []*api.PodSandbox{fuN41Pod("sb1"), fuN41Pod("sb2")}
+	var staleErr error
+	g.hook = func() {
+		g.byID["sb2"] = withExec(sel(true))
+		staleErr = p.synchronize(t.Context(), 4, pods, nil)
+	}
+	if _, err := p.Synchronize(t.Context(), pods, nil); err != nil {
+		t.Fatal(err)
+	}
+	if staleErr == nil || !strings.Contains(staleErr.Error(), "stale") {
+		t.Fatalf("stale Synchronize in the window: err = %v, want the stale refusal", staleErr)
+	}
+	if _, ok := p.syncRefusedReason("sb2"); ok {
+		t.Fatal("a stale handler recorded a refusal between the commit and the proof's publication")
+	}
+	if len(g.synced) != 1 || g.synced[0] != "5:[1 2]" {
+		t.Fatalf("SetNRISynced = %v, want only 5:[1 2]", g.synced)
+	}
+}
+
+// FU-N4-1 r5 review LOW: a stale Synchronize's error does not become the
+// healthy current connection's last error.
+func TestFUN41R5StaleErrorKeepsLastError(t *testing.T) {
+	g := &classifyByID{byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected}}
+	var reports []string
+	p := fuN41Plugin(t, g, &reports)
+	pods := []*api.PodSandbox{fuN41Pod("sb1")}
+	if _, err := p.Synchronize(t.Context(), pods, nil); err != nil {
+		t.Fatal(err)
+	}
+	before := p.Connection().LastError
+	p.epoch.Store(4)
+	_, err := p.Synchronize(t.Context(), pods, nil)
+	noFatal(t, err)
+	if err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("stale Synchronize err = %v, want the stale refusal", err)
+	}
+	if got := p.Connection().LastError; got != before {
+		t.Fatalf("last error %q after a stale Synchronize, want it unchanged (%q)", got, before)
+	}
+	n := 0
+	for _, r := range reports {
+		if strings.Contains(r, "is stale") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d reports of the stale Synchronize, want 1 (it is logged): %q", n, reports)
 	}
 }

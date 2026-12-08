@@ -325,9 +325,9 @@ func TestFUN41RecordedCgroupNeverProven(t *testing.T) {
 }
 
 // FU-N4-1 r3 (CodeRabbit #1258 4847294122): a stale Synchronize (an older
-// connection's handler that resumed late) does not prune the newer
-// connection's records or replace its held sandboxes; one of the current
-// epoch still prunes.
+// connection's handler that resumed late) fails and does not prune the
+// newer connection's records or replace its held sandboxes; one of the
+// current epoch still prunes.
 func TestFUN41StaleSynchronizeKeepsRecords(t *testing.T) {
 	g := &classifyByID{byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": withExec(sel(true))}}
 	var reports []string
@@ -335,8 +335,8 @@ func TestFUN41StaleSynchronizeKeepsRecords(t *testing.T) {
 	if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{fuN41Pod("sb1"), fuN41Pod("sb2")}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.synchronize(t.Context(), 4, []*api.PodSandbox{fuN41Pod("sb1")}, nil); err != nil {
-		t.Fatal(err)
+	if err := p.synchronize(t.Context(), 4, []*api.PodSandbox{fuN41Pod("sb1")}, nil); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("stale Synchronize err = %v, want the stale refusal", err)
 	}
 	if _, ok := p.syncRefusedReason("sb2"); !ok {
 		t.Fatal("a stale Synchronize (epoch 4 after 5) pruned the newer connection's record")

@@ -2018,15 +2018,13 @@ closed. While the record exists, the pod stays `Faulted`, whatever a later
 `Synchronize` classifies, and the cgroup of the sandbox is not proven at
 any `Synchronize`. Deleting the pod clears the record; the new sandbox is
 judged at `RunPodSandbox` as usual. A late `Synchronize` of an older
-connection does not drop the records of a newer one. The records are
-reconciled with the proof when `Synchronize` commits, under the same lock:
-the cgroup of every record that exists then is removed from the cgroups
-that `Synchronize` proves, so a record that an older connection's handler
-added after this `Synchronize` read the records is never proven by it. A
-record that an older handler adds after this commit, or between the commit
-and the proof's publication, can leave that pod cgroup proven; the record
-still refuses every create in the sandbox. These cases still fail
-`Synchronize` (D10(a)):
+connection, after a newer one committed, fails: it records, prunes and
+proves nothing, because the newer `Synchronize` judged every sandbox it listed itself, and the
+newer one's commit is authoritative. The records are reconciled with the
+proof when `Synchronize` commits, under the same lock that rejects a stale
+`Synchronize`: the cgroup of every record that exists then is removed from
+the cgroups that `Synchronize` proves. So no proof is published next to a
+record of the same cgroup. These cases still fail `Synchronize` (D10(a)):
 - a refused pod that has a running container;
 - a refused pod whose sandbox is not proven to run only its pause process
   (a container in the Unknown state, for example);

@@ -1116,10 +1116,15 @@ func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadlin
 func (p *Plugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
 	epoch := p.epoch.Load()
 	err := p.synchronize(ctx, epoch, pods, containers)
-	if err == nil {
+	switch {
+	case err == nil:
 		p.registered.Store(true)
 		p.conn.Registered(epoch)
-	} else {
+	case errors.Is(err, errStaleSynchronize):
+		// An older connection's handler: its error is not the current
+		// connection's last error, only reported (logged).
+		p.report(err)
+	default:
 		p.conn.Refused(epoch, err)
 	}
 	return nil, reply(err)
@@ -1226,7 +1231,9 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	}
 	// Only a Synchronize that registers records (and reports) them: a
 	// failed one admits nothing anyway.
-	p.commitSynchronize(epoch, listed, refused, heldBy, proven)
+	if err := p.commitSynchronize(epoch, listed, refused, heldBy, proven); err != nil {
+		return err
+	}
 	p.gate.SetNRISynced(epoch, proven)
 	// With no classification snapshot yet (Config 0: configSeq counts from
 	// the first snapshot) the bound proves nothing: no sequence, so no
@@ -1279,34 +1286,42 @@ func (p *Plugin) listedSyncRefused(listed map[string]bool) map[string]syncRefusa
 	return kept
 }
 
-// commitSynchronize commits a registering Synchronize on epoch, in one
-// heldMu section: it records refused (the refused sandboxes with no
-// container it found, FU-N4-1; adding is always allowed, fail-closed) and,
-// unless a newer epoch's Synchronize already committed, keeps of the
-// recorded sandboxes only those listed and replaces held. A stale
-// Synchronize (an older connection's handler that resumed late) prunes
-// nothing: it would drop the newer connection's records. A sandbox stays
+// errStaleSynchronize is a Synchronize of an older connection than the last
+// committed one (commitSynchronize).
+var errStaleSynchronize = errors.New("nothing recorded or proven")
+
+// commitSynchronize commits a completed Synchronize on epoch, in one heldMu
+// section. A newer epoch's commit is authoritative: a Synchronize of an
+// older epoch than the last committed one (an older connection's handler
+// that resumed late; its connection is gone) changes nothing and fails,
+// so it neither records nor proves anything (CodeRabbit #1258 4847735586).
+// The newer Synchronize classified every sandbox it listed itself, and
+// recorded or failed on each refused one, so nothing it needs is dropped.
+// Otherwise it keeps of the recorded sandboxes only those listed, records
+// refused (the refused sandboxes with no container it found, FU-N4-1),
+// replaces held and sets heldEpoch, so a later stale commit, also one in
+// the window before SetNRISynced runs, is refused. A sandbox stays
 // recorded once recorded, even if it classifies otherwise now: it was
 // never marked. Each is reported once, when first recorded.
 //
 // The records are reconciled with proven (the cgroups the caller then
 // passes to SetNRISynced) in the same section: the cgroup of every record
-// that exists after the commit is removed from proven, and on the current
-// epoch its sandbox is held. The caller's snapshot of the records
-// (listedSyncRefused) is older: a handler of an older epoch may have
-// recorded a sandbox since (CodeRabbit #1258 4847735586).
-func (p *Plugin) commitSynchronize(epoch uint64, listed map[string]bool, refused map[string]syncRefusal, heldBy map[string]uint64, proven map[uint64]bool) {
+// that exists after the commit is removed from proven, and its sandbox is
+// held.
+func (p *Plugin) commitSynchronize(epoch uint64, listed map[string]bool, refused map[string]syncRefusal, heldBy map[string]uint64, proven map[uint64]bool) error {
 	var added []string
 	p.heldMu.Lock()
-	current := epoch >= p.heldEpoch
-	if current {
-		for id := range p.syncRefused {
-			if !listed[id] {
-				delete(p.syncRefused, id)
-			}
-		}
-		p.held, p.heldEpoch = heldBy, epoch
+	if epoch < p.heldEpoch {
+		committed := p.heldEpoch
+		p.heldMu.Unlock()
+		return fmt.Errorf("start gate: Synchronize on connection %d is stale (connection %d already synchronized): %w", epoch, committed, errStaleSynchronize)
 	}
+	for id := range p.syncRefused {
+		if !listed[id] {
+			delete(p.syncRefused, id)
+		}
+	}
+	p.held, p.heldEpoch = heldBy, epoch
 	for id, r := range refused {
 		if _, ok := p.syncRefused[id]; ok {
 			continue
@@ -1322,18 +1337,17 @@ func (p *Plugin) commitSynchronize(epoch uint64, listed map[string]bool, refused
 			continue
 		}
 		delete(proven, r.cgroup)
-		if current {
-			if p.held == nil {
-				p.held = map[string]uint64{}
-			}
-			p.held[id] = r.cgroup
+		if p.held == nil {
+			p.held = map[string]uint64{}
 		}
+		p.held[id] = r.cgroup
 	}
 	p.heldMu.Unlock()
 	slices.Sort(added)
 	for _, a := range added {
 		p.report(fmt.Errorf("start gate: Synchronize: refused sandbox with no container recorded, its containers stay refused (FU-N4-1): %s", a))
 	}
+	return nil
 }
 
 // syncRefusedFor is the refusal Synchronize recorded for sandbox id.
