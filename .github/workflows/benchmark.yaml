@@ -126,6 +126,11 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r benchmark/requirements.txt || pip install -r benchmark/requirements.txt
 
+      - name: Test benchmark checks
+        run: |
+          python3 benchmark/compare_metrics_test.py
+          bash benchmark/test-simulator-tracking.sh
+
       - name: Run benchmark
         env:
           BEFORE_IMAGE: ${{ steps.before-image.outputs.BEFORE_IMAGE }}

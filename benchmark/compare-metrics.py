@@ -4,12 +4,13 @@ Compare before/after eBPF dedup benchmark metrics.
 
 Usage: python3 compare-metrics.py [--format text|markdown] <before-dir> <after-dir>
 
-Reads cpu_metrics.csv, memory_metrics.csv, dedup_total.json, and events_total.json
-produced by dedup-bench.sh and prints a side-by-side comparison table.
+Reports resource usage, event counts, and deduplication from dedup-bench.sh.
+The quality gate requires comparable HTTP workloads in both measurement windows.
 """
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -22,6 +23,10 @@ SIGNIFICANT_THRESHOLD = 10.0  # percent change that triggers quality gate failur
 # an observed peak up, never down -- see #519). p95 drops the single noisiest
 # sample per run, which is where that jitter spike lands in practice.
 PEAK_CPU_P95_THRESHOLD = 10.0
+
+# Allow for scheduling and scrape jitter, while rejecting background-only runs.
+MIN_HTTP_CAPTURE_FRACTION = 0.25
+HTTP_VOLUME_TOLERANCE = 0.10
 
 
 def load_csv(directory: Path, name: str) -> pd.DataFrame:
@@ -36,24 +41,24 @@ def load_json(directory: Path, name: str) -> dict | None:
     path = directory / name
     if not path.exists():
         return None
-    with open(path) as f:
-        return json.load(f)
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except json.JSONDecodeError as error:
+        print(f"Warning: {path}: {error}", file=sys.stderr)
+        return None
 
 
 def compute_resource_stats(df: pd.DataFrame) -> dict:
     """Filter to node-agent pods and compute avg/peak/p95."""
-    na = df[df["Pod"].str.contains("node-agent", na=False)]
-    if na.empty:
-        return {"avg": 0.0, "peak": 0.0, "p95": 0.0}
-    return {
-        "avg": na["Value"].mean(),
-        "peak": na["Value"].max(),
-        "p95": na["Value"].quantile(0.95),
-    }
+    samples = pd.to_numeric(df.loc[df["Pod"].str.contains("node-agent", na=False), "Value"], errors="coerce")
+    if samples.empty or not samples.map(math.isfinite).all():
+        return {"avg": math.nan, "peak": math.nan, "p95": math.nan}
+    return {"avg": samples.mean(), "peak": samples.max(), "p95": samples.quantile(0.95)}
 
 
 def format_delta(before: float, after: float) -> str:
-    if before == 0:
+    if before == 0 or not (math.isfinite(before) and math.isfinite(after)):
         return "N/A"
     pct = (after - before) / before * 100
     sign = "+" if pct >= 0 else ""
@@ -62,7 +67,7 @@ def format_delta(before: float, after: float) -> str:
 
 def format_delta_md(before: float, after: float) -> str:
     """Format delta for markdown, bolding significant changes."""
-    if before == 0:
+    if before == 0 or not (math.isfinite(before) and math.isfinite(after)):
         return "N/A"
     pct = (after - before) / before * 100
     sign = "+" if pct >= 0 else ""
@@ -138,10 +143,10 @@ def print_event_comparison_text(before_dir: Path, after_dir: Path) -> None:
     print(f"  {'Metric':<35}{'BEFORE':>10}{'AFTER':>10}")
     print("  " + "-" * 55)
     for name in all_names:
-        bv = before_counters.get(name, 0.0)
-        av = after_counters.get(name, 0.0)
+        bv = _format_counter(before_counters.get(name))
+        av = _format_counter(after_counters.get(name))
         short = name.replace("node_agent_", "")
-        print(f"  {short:<35}{bv:>10.0f}{av:>10.0f}")
+        print(f"  {short:<35}{bv:>10}{av:>10}")
     print()
 
 
@@ -230,10 +235,10 @@ def print_event_comparison_md(before_dir: Path, after_dir: Path) -> None:
     print("| Metric | BEFORE | AFTER |")
     print("|--------|-------:|------:|")
     for name in all_names:
-        bv = before_counters.get(name, 0.0)
-        av = after_counters.get(name, 0.0)
+        bv = _format_counter(before_counters.get(name))
+        av = _format_counter(after_counters.get(name))
         short = name.replace("node_agent_", "")
-        print(f"| {short} | {bv:.0f} | {av:.0f} |")
+        print(f"| {short} | {bv} | {av} |")
     print()
     print("</details>")
     print()
@@ -254,13 +259,20 @@ def _aggregate_dedup(results: list) -> dict:
     return by_type
 
 
+def _format_counter(value: float | None) -> str:
+    return f"{value:.0f}" if value is not None and math.isfinite(value) else "N/A"
+
+
 def _extract_counters(data: dict | None) -> dict[str, float]:
     if not data or data.get("status") != "success":
         return {}
     counters: dict[str, float] = {}
     for item in data.get("data", {}).get("result", []):
-        name = item["metric"].get("__name__", "")
-        value = float(item["value"][1]) if len(item.get("value", [])) > 1 else 0.0
+        name = item["metric"].get("event_type") or item["metric"].get("__name__", "")
+        try:
+            value = float(item["value"][1])
+        except (KeyError, IndexError, TypeError, ValueError):
+            value = math.nan
         counters[name] = counters.get(name, 0.0) + value
     return counters
 
@@ -268,6 +280,38 @@ def _extract_counters(data: dict | None) -> dict[str, float]:
 # ---------------------------------------------------------------
 #  Quality gate
 # ---------------------------------------------------------------
+
+def workload_error(before_dir: Path, after_dir: Path) -> str | None:
+    counts = []
+    fixtures = []
+    for phase, directory in (("BEFORE", before_dir), ("AFTER", after_dir)):
+        failure = directory / "workload-error.txt"
+        if failure.exists():
+            return f"{phase}: {failure.read_text().strip()}"
+        events = _extract_counters(load_json(directory, "events_total.json"))
+        count = events.get("http")
+        if count is None or not math.isfinite(count) or count <= 0:
+            return f"{phase} has no positive, finite HTTP event count for the measurement window."
+        try:
+            expected = int((directory / "expected_http_requests").read_text())
+        except (FileNotFoundError, ValueError):
+            return f"{phase} is missing the simulator's configured HTTP volume."
+        if expected <= 0 or count < expected * MIN_HTTP_CAPTURE_FRACTION:
+            return (f"{phase} recorded {count:.0f} HTTP events for {expected} configured requests "
+                    f"(minimum {expected * MIN_HTTP_CAPTURE_FRACTION:.0f} events).")
+        tracked = directory / "tracked-simulators.txt"
+        if not tracked.exists() or not (containers := tracked.read_text().strip()):
+            return f"{phase} has no confirmed load-simulator containers."
+        fixtures.append((containers, expected))
+        counts.append(count)
+    if fixtures[0] != fixtures[1]:
+        return "The tracked simulator containers or their configured HTTP volumes changed between phases."
+    before, after = counts
+    if abs(after - before) > min(before, after) * HTTP_VOLUME_TOLERANCE:
+        return (f"HTTP event counts differ by more than {HTTP_VOLUME_TOLERANCE:.0%} "
+                f"(BEFORE {before:.0f}, AFTER {after:.0f}).")
+    return None
+
 
 def check_degradation(
     before_dir: Path,
@@ -291,6 +335,9 @@ def check_degradation(
 
     failures = []
     for label, before, after, metric_threshold in checks:
+        if not (math.isfinite(before) and math.isfinite(after)):
+            failures.append(f"{label}: missing or invalid node-agent samples")
+            continue
         if before == 0:
             continue
         pct = (after - before) / before * 100
@@ -341,9 +388,12 @@ def main() -> None:
             print(f"Error: {d} is not a directory", file=sys.stderr)
             sys.exit(1)
 
+    error = workload_error(args.before_dir, args.after_dir)
     if args.format == "markdown":
         print("## Performance Benchmark Results")
         print()
+        if error:
+            print(f"**Incomparable workloads.** {error}\n")
         print_resource_table_md(args.before_dir, args.after_dir)
         print_dedup_table_md(args.after_dir)
         print_event_comparison_md(args.before_dir, args.after_dir)
@@ -353,6 +403,8 @@ def main() -> None:
         print("  eBPF Dedup Benchmark Results")
         print("=" * 61)
         print()
+        if error:
+            print(f"  Incomparable workloads. {error}\n")
         print_resource_table_text(args.before_dir, args.after_dir)
         print_dedup_table_text(args.after_dir)
         print_event_comparison_text(args.before_dir, args.after_dir)
@@ -360,9 +412,12 @@ def main() -> None:
         print()
 
     if args.check:
+        if error:
+            print(f"QUALITY GATE FAILED: Incomparable workloads. {error}", file=sys.stderr)
+            sys.exit(1)
         failures = check_degradation(args.before_dir, args.after_dir, args.threshold, args.peak_cpu_threshold)
         if failures:
-            print("QUALITY GATE FAILED: Performance degradation detected", file=sys.stderr)
+            print("QUALITY GATE FAILED: Node-agent resource comparison", file=sys.stderr)
             for f in failures:
                 print(f"  - {f}", file=sys.stderr)
             sys.exit(1)
