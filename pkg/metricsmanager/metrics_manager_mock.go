@@ -102,6 +102,7 @@ func (m *MetricsMock) ReportContainerProfileChunkDropped(_ string)          {}
 func (m *MetricsMock) IncMissingProfileDataRequired(_ string)               {}
 func (m *MetricsMock) IncProjectionUndeclaredLiteral(_ string)              {}
 func (m *MetricsMock) SetProjectionStaleEntries(_ float64)                  {}
+func (m *MetricsMock) SetSyscallEnterTracepointBroken(_ bool)               {}
 func (m *MetricsMock) SetProjectionUndeclaredRules(_ float64)               {}
 func (m *MetricsMock) IncProjectionSpecCompile()                            {}
 func (m *MetricsMock) IncProjectionSpecHashChange()                         {}

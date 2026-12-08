@@ -80,6 +80,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/storage/v1"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/kubescape/node-agent/pkg/validator"
+	validatorebpf "github.com/kubescape/node-agent/pkg/validator/ebpf"
 	"github.com/kubescape/node-agent/pkg/watcher/dynamicwatcher"
 	"github.com/kubescape/node-agent/pkg/watcher/seccompprofilewatcher"
 	goruntime "go.opentelemetry.io/contrib/instrumentation/runtime"
@@ -259,6 +260,8 @@ func main() {
 	} else {
 		logger.L().Info("metrics disabled (prometheusExporterEnabled=false and no OTEL endpoint), using no-op metrics")
 	}
+
+	checkSyscallEnterTracepoint(ctx, metricsProvider)
 
 	// Create watchers
 	dWatcher := dynamicwatcher.NewWatchHandler(k8sClient, storageClient.GetStorageClient(), cfg.SkipNamespace)
@@ -758,6 +761,31 @@ const sandboxTracerDelayBound = igbackend.FullStartupTimeout + 30*time.Second
 
 // awaitClosed waits until done is closed or deadline passes, and reports
 // whether done was closed.
+// checkSyscallEnterTracepoint runs the startup self-test for kernels that run
+// BPF on syscall enter tracepoints only on the CPU holding the perf event, and
+// reports it. It never stops the agent: a restart does not fix the kernel.
+func checkSyscallEnterTracepoint(ctx context.Context, metrics metricsmanager.MetricsManager) {
+	verdict, err := validatorebpf.CheckSyscallEnterTracepoint()
+	switch {
+	case errors.Is(err, validatorebpf.ErrNoProbeCPU):
+		logger.L().Debug("syscall enter tracepoint self-test skipped: one usable CPU")
+	case err != nil:
+		logger.L().Ctx(ctx).Warning("syscall enter tracepoint self-test could not run", helpers.Error(err))
+	case verdict == validatorebpf.SyscallEnterBroken:
+		metrics.SetSyscallEnterTracepointBroken(true)
+		logger.L().Ctx(ctx).Error("this kernel runs BPF programs on syscall enter tracepoints only on the CPU that holds the perf event: "+
+			"most exec, open, hardlink, symlink, kmod and HTTP write events are lost, and most new containers are not detected. "+
+			"Known affected kernels: linux-7.1.y from v7.1.6 and Ubuntu 7.0 kernels from 7.0.0-38; "+
+			"see https://github.com/kubescape/node-agent/issues/1249",
+			helpers.String("verdict", verdict.String()))
+	case verdict == validatorebpf.SyscallEnterOK:
+		metrics.SetSyscallEnterTracepointBroken(false)
+		logger.L().Debug("syscall enter tracepoint self-test passed")
+	default:
+		logger.L().Ctx(ctx).Warning("syscall enter tracepoint self-test was inconclusive", helpers.String("verdict", verdict.String()))
+	}
+}
+
 func awaitClosed(done <-chan struct{}, deadline time.Time) bool {
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()

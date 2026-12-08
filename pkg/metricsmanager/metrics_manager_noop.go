@@ -36,6 +36,7 @@ func (m *MetricsNoop) ReportContainerProfileChunkDropped(_ string)              
 func (m *MetricsNoop) IncMissingProfileDataRequired(_ string)                             {}
 func (m *MetricsNoop) IncProjectionUndeclaredLiteral(_ string)                            {}
 func (m *MetricsNoop) SetProjectionStaleEntries(_ float64)                                {}
+func (m *MetricsNoop) SetSyscallEnterTracepointBroken(_ bool)                             {}
 func (m *MetricsNoop) SetProjectionUndeclaredRules(_ float64)                             {}
 func (m *MetricsNoop) IncProjectionSpecCompile()                                          {}
 func (m *MetricsNoop) IncProjectionSpecHashChange()                                       {}

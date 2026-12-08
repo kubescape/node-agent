@@ -38,6 +38,7 @@ func TestMetricsNoop(t *testing.T) {
 		m.IncMissingProfileDataRequired("R0001")
 		m.IncProjectionUndeclaredLiteral("R0001")
 		m.SetProjectionStaleEntries(0)
+		m.SetSyscallEnterTracepointBroken(true)
 		m.SetProjectionUndeclaredRules(0)
 		m.IncProjectionSpecCompile()
 		m.IncProjectionSpecHashChange()

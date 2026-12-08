@@ -48,6 +48,12 @@ type MetricsManager interface {
 	// split further, labeled by the queue's closed set of drop reasons.
 	ReportContainerProfileChunkDropped(reason string)
 
+	// SetSyscallEnterTracepointBroken records the startup self-test verdict:
+	// true when BPF on syscalls/sys_enter_execve runs only on the CPU with the
+	// perf event (see ebpf.CheckSyscallEnterTracepoint). Not called when the
+	// verdict is unknown.
+	SetSyscallEnterTracepointBroken(broken bool)
+
 	// Profile-projection metrics — always-on.
 	IncMissingProfileDataRequired(ruleID string)  // rule has profileDependency>0 but no profileDataRequired
 	IncProjectionUndeclaredLiteral(helper string) // literal evaluated against a projected field not in spec

@@ -46,6 +46,9 @@ type OTELMetricsManager struct {
 	profileSplitTotal                     metric.Int64Counter
 	profileChunkDroppedTotal              metric.Int64Counter
 
+	// Kernel self-test
+	syscallEnterTracepointBroken metric.Float64Gauge
+
 	// Rule projection — always-on
 	projMissingDeclTotal   metric.Int64Counter
 	projUndeclaredLitTotal metric.Int64Counter
@@ -209,6 +212,9 @@ func NewOTELMetricsManager(ownContainerID, ownPodUID string, hostCgroupMounted b
 		"ContainerProfile chunks halved after a transport-level size rejection")
 	m.profileChunkDroppedTotal = mustCounter("node_agent.profile.chunk.dropped.total",
 		"ContainerProfile chunks dropped because they could not be split further, by reason")
+
+	m.syscallEnterTracepointBroken = mustGauge("node_agent.kernel.syscall_enter_tracepoint.broken",
+		"1 when BPF on syscall enter tracepoints runs only on the CPU that holds the perf event (exec, open and other events are lost), 0 when it runs on every CPU")
 
 	m.projMissingDeclTotal = mustCounter("node_agent.rule.projection.missing_decl.total",
 		"Rules with profileDependency>0 but no profileDataRequired declaration")
@@ -455,6 +461,14 @@ func (m *OTELMetricsManager) IncProjectionUndeclaredLiteral(helper string) {
 	m.projUndeclaredLitTotal.Add(context.Background(), 1, metric.WithAttributes(
 		attribute.String("helper", helper),
 	))
+}
+
+func (m *OTELMetricsManager) SetSyscallEnterTracepointBroken(broken bool) {
+	v := 0.0
+	if broken {
+		v = 1
+	}
+	m.syscallEnterTracepointBroken.Record(context.Background(), v)
 }
 
 func (m *OTELMetricsManager) SetProjectionStaleEntries(count float64) {
