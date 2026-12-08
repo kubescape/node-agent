@@ -162,3 +162,62 @@ func TestS9FollowupGateRefusalAfterConfigureRefusal(t *testing.T) {
 		t.Fatalf("epoch %d: the gate refusal must make no connection", p.epoch.Load())
 	}
 }
+
+// epochBumpGate refuses registration after moving the plugin to the next
+// connection, as if a new connection began while Configure ran.
+type epochBumpGate struct {
+	fakeGate
+	p *Plugin
+}
+
+func (g *epochBumpGate) Registration() error {
+	g.p.epoch.Add(1)
+	return errors.New("configure-time refusal")
+}
+
+// rev-d LOW-C: Configure stamps its refusal with the epoch read at entry,
+// not a later connection's: the entry connection's close keeps the
+// refusal, the later connection's close replaces it.
+func TestS9FollowupConfigureRefusalEntryEpoch(t *testing.T) {
+	requireBuildable(t)
+	g := &epochBumpGate{}
+	p, err := NewPlugin(g, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.p = p
+	entry := p.epoch.Add(1)
+	if _, err := p.Configure(t.Context(), "", "containerd", "2.2.0"); err == nil {
+		t.Fatal("Configure accepted a refused registration")
+	}
+	if p.epoch.Load() != entry+1 {
+		t.Fatalf("epoch %d, want %d (the gate did not move it)", p.epoch.Load(), entry+1)
+	}
+	p.conn.Closed(entry, errors.New("closed entry"))
+	if got := p.Connection().LastError; !strings.Contains(got, "configure-time refusal") {
+		t.Fatalf("entry connection's close: last error %q, want the Configure refusal", got)
+	}
+	p.conn.Closed(entry+1, errors.New("closed later"))
+	if got := p.Connection().LastError; got != "closed later" {
+		t.Fatalf("later connection's close: last error %q, want its own error", got)
+	}
+}
+
+// rev-d LOW-D: once a registration cleared refusedEpoch (0), a late
+// refusal from a connection older than the registered one is stale and
+// does not replace the last error; a refusal on the registered connection
+// or a newer one still does.
+func TestS9FollowupStaleRefusalAfterRegistration(t *testing.T) {
+	c := NewConnTracker(nil)
+	c.Refused(3, errors.New("refused on 3"))
+	c.Registered(3)
+	c.Closed(2, errors.New("closed 2"))
+	c.Refused(2, errors.New("late refusal on 2"))
+	if got := c.Status().LastError; got != "closed 2" {
+		t.Fatalf("last error %q, want the late refusal on 2 ignored", got)
+	}
+	c.Refused(4, errors.New("refused on 4"))
+	if got := c.Status().LastError; got != "refused on 4" {
+		t.Fatalf("last error %q, want the newer connection's refusal", got)
+	}
+}
