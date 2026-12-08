@@ -23,13 +23,6 @@ func RuleMatchesContext(rule *typesv1.Rule, currentContext contextdetection.Even
 			if ctx == string(contextdetection.Container) && isContainerContext {
 				return true
 			}
-			// A CI runner is a host whose steps also start containers, so the
-			// host and container rules run there too. The match is additive:
-			// the other contexts never match context:ci.
-			if currentContext == contextdetection.CI &&
-				(ctx == string(contextdetection.Host) || ctx == string(contextdetection.Container)) {
-				return true
-			}
 			hasContextTags = true
 		}
 	}
