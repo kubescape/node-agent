@@ -3,6 +3,7 @@ package exporters
 import (
 	"fmt"
 	"log/syslog"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -19,7 +20,9 @@ import (
 
 // SyslogExporter is an exporter that sends alerts to syslog
 type SyslogExporter struct {
-	writer *syslog.Writer
+	writer   *syslog.Writer
+	conn     net.Conn
+	protocol string
 }
 
 // InitSyslogExporter initializes a new SyslogExporter
@@ -32,18 +35,27 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 	}
 
 	// Set default protocol to UDP
-	if os.Getenv("SYSLOG_PROTOCOL") == "" {
-		os.Setenv("SYSLOG_PROTOCOL", "udp")
+	protocol := os.Getenv("SYSLOG_PROTOCOL")
+	if protocol == "" {
+		protocol = "udp"
+		os.Setenv("SYSLOG_PROTOCOL", protocol)
 	}
 
-	writer, err := syslog.Dial(os.Getenv("SYSLOG_PROTOCOL"), syslogHost, syslog.LOG_ERR, "kubecop")
+	writer, err := syslog.Dial(protocol, syslogHost, syslog.LOG_ERR, "kubecop")
 	if err != nil {
 		logger.L().Fatal("InitSyslogExporter - failed to initialize syslog exporter", helpers.Error(err))
 		return nil
 	}
 
+	conn, err := net.Dial(protocol, syslogHost)
+	if err != nil {
+		logger.L().Warning("InitSyslogExporter - failed to initialize raw syslog connection", helpers.Error(err))
+	}
+
 	return &SyslogExporter{
-		writer: writer,
+		writer:   writer,
+		conn:     conn,
+		protocol: protocol,
 	}
 }
 
@@ -189,7 +201,7 @@ func (se *SyslogExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareR
 
 // SendFimAlerts sends FIM alerts to syslog (RFC 5424) - https://tools.ietf.org/html/rfc5424
 func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
-	if se.writer == nil || len(fimEvents) == 0 {
+	if (se.conn == nil && se.writer == nil) || len(fimEvents) == 0 {
 		return
 	}
 
@@ -282,10 +294,23 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 					},
 				},
 			},
-			Message: []byte(fmt.Sprintf("FIM '%s' event on path '%s' by process '%s' (pid %d)", event.GetEventType(), event.GetPath(), event.GetProcessName(), event.GetProcessPid())),
+			Message: []byte(fmt.Sprintf("FIM '%s' event detected on path '%s'", event.GetEventType(), event.GetPath())),
 		}
 
-		_, err := message.WriteTo(se.writer)
+		var err error
+		if se.conn != nil {
+			if strings.HasPrefix(se.protocol, "tcp") {
+				_, err = message.WriteTo(se.conn)
+			} else {
+				var payload []byte
+				payload, err = message.MarshalBinary()
+				if err == nil {
+					_, err = se.conn.Write(payload)
+				}
+			}
+		} else {
+			_, err = message.WriteTo(se.writer)
+		}
 		if err != nil {
 			logger.L().Warning("SyslogExporter - failed to send FIM alert to syslog", helpers.Error(err))
 		}

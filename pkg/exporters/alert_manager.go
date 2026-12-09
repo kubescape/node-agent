@@ -217,7 +217,7 @@ func (ame *AlertManagerExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEven
 		}
 
 		summary := fmt.Sprintf("FIM '%s' event detected on path '%s' on host '%s'", event.GetEventType(), event.GetPath(), hostName)
-		description := fmt.Sprintf("File integrity monitoring detected %s on %s by process %s (pid %d)", event.GetEventType(), event.GetPath(), event.GetProcessName(), event.GetProcessPid())
+		description := fmt.Sprintf("File integrity monitoring detected %s event on path %s on host %s", event.GetEventType(), event.GetPath(), hostName)
 
 		myAlert := models.PostableAlert{
 			StartsAt: strfmt.DateTime(ts),

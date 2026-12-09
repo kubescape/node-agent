@@ -233,6 +233,7 @@ type FIMExportersConfig struct {
 	StdoutExporter           *bool                         `mapstructure:"stdoutExporter"`
 	HTTPExporterConfig       *exporters.HTTPExporterConfig `mapstructure:"httpExporterConfig"`
 	SyslogExporter           string                        `mapstructure:"syslogExporterURL"`
+	CsvFimExporterPath       string                        `mapstructure:"CsvFimExporterPath"`
 	AlertManagerExporterUrls []string                      `mapstructure:"alertManagerExporterUrls"`
 }
 
@@ -794,6 +795,7 @@ func (c *FIMConfig) GetFIMExportersConfig() exporters.ExportersConfig {
 		StdoutExporter:           c.Exporters.StdoutExporter,
 		HTTPExporterConfig:       c.Exporters.HTTPExporterConfig,
 		SyslogExporter:           c.Exporters.SyslogExporter,
+		CsvFimExporterPath:       c.Exporters.CsvFimExporterPath,
 		AlertManagerExporterUrls: c.Exporters.AlertManagerExporterUrls,
 	}
 }

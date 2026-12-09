@@ -21,7 +21,7 @@ func setupServer() *syslog.Server {
 	handler := syslog.NewChannelHandler(channel)
 
 	server := syslog.NewServer()
-	server.SetFormat(syslog.Automatic)
+	server.SetFormat(syslog.RFC5424)
 	server.SetHandler(handler)
 	if err := server.ListenUDP("0.0.0.0:40000"); err != nil { // Due to permission issues, we can't listen on port 514 on the CI.
 		log.Fatalf("failed to listen on UDP: %v", err)
@@ -118,7 +118,7 @@ func TestSyslogExporter_SendFimAlerts(t *testing.T) {
 	handler := syslog.NewChannelHandler(channel)
 
 	server := syslog.NewServer()
-	server.SetFormat(syslog.Automatic)
+	server.SetFormat(syslog.RFC5424)
 	server.SetHandler(handler)
 	require.NoError(t, server.ListenUDP("127.0.0.1:40001"))
 	require.NoError(t, server.Boot())
@@ -159,14 +159,12 @@ func TestSyslogExporter_SendFimAlerts(t *testing.T) {
 	select {
 	case logParts := <-channel:
 		require.NotNil(t, logParts)
-		content, ok := logParts["content"].(string)
-		require.True(t, ok, "expected string content in syslog logParts")
-		assert.Contains(t, content, "worker-1")
-		assert.Contains(t, content, "vi")
-		assert.Contains(t, content, "42")
-		assert.Contains(t, content, `event_type="change"`)
-		assert.Contains(t, content, `path="/etc/passwd"`)
-		assert.Contains(t, content, "FIM 'change' event on path '/etc/passwd' by process 'vi' (pid 42)")
+		assert.Equal(t, "worker-1", logParts["hostname"])
+		assert.Equal(t, "vi", logParts["app_name"])
+		assert.Equal(t, "42", logParts["proc_id"])
+		assert.Equal(t, "FIM 'change' event detected on path '/etc/passwd'", logParts["message"])
+		assert.Contains(t, logParts["structured_data"], `event_type="change"`)
+		assert.Contains(t, logParts["structured_data"], `path="/etc/passwd"`)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for FIM syslog message")
 	}

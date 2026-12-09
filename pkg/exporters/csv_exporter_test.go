@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -204,6 +205,45 @@ func TestCsvExporterLogsConfiguredPathErrors(t *testing.T) {
 	files, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Empty(t, files)
+}
+
+func TestCsvExporterConcurrentFimWrites(t *testing.T) {
+	fimPath := filepath.Join(t.TempDir(), "fim.csv")
+	exporter := InitCsvExporter("", "", fimPath)
+	require.NotNil(t, exporter)
+
+	const workers = 12
+	const eventsPerWorker = 10
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			var batch []hostfimsensor.FimEvent
+			for j := 0; j < eventsPerWorker; j++ {
+				batch = append(batch, &hostfimsensor.FimEventImpl{
+					Path:        "/etc/passwd",
+					EventType:   hostfimsensor.FimEventTypeChange,
+					FileHash:    "abc123",
+					Timestamp:   time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+					ProcessPid:  uint32(workerID*100 + j),
+					ProcessName: "vi",
+					HostName:    "worker-1",
+					AgentId:     "agent-1",
+				})
+			}
+			exporter.SendFimAlerts(batch)
+		}(i)
+	}
+	wg.Wait()
+
+	file, err := os.Open(fimPath)
+	require.NoError(t, err)
+	defer file.Close()
+
+	records, err := csv.NewReader(file).ReadAll()
+	require.NoError(t, err)
+	require.Len(t, records, 1+workers*eventsPerWorker)
 }
 
 func assertCsvRecords(t *testing.T, path string, want [][]string) {

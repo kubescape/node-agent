@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	"github.com/kubescape/node-agent/pkg/malwaremanager"
@@ -20,6 +21,7 @@ type CsvExporter struct {
 	CsvRulePath    string
 	CsvMalwarePath string
 	CsvFimPath     string
+	fimMu          sync.Mutex
 }
 
 // InitCsvExporter initializes a new CsvExporter
@@ -194,6 +196,9 @@ func (ce *CsvExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 		return
 	}
 
+	ce.fimMu.Lock()
+	defer ce.fimMu.Unlock()
+
 	csvFile, err := os.OpenFile(ce.CsvFimPath, os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
 		logrus.Errorf("failed to initialize csv exporter: %v", err)
@@ -202,13 +207,12 @@ func (ce *CsvExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 	defer csvFile.Close()
 
 	csvWriter := csv.NewWriter(csvFile)
-	defer csvWriter.Flush()
 
 	for _, event := range fimEvents {
 		if event == nil {
 			continue
 		}
-		csvWriter.Write([]string{
+		if err := csvWriter.Write([]string{
 			string(event.GetEventType()),
 			event.GetPath(),
 			event.GetFileHash(),
@@ -224,7 +228,15 @@ func (ce *CsvExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 			event.GetHostName(),
 			event.GetAgentId(),
 			event.GetTimestamp().String(),
-		})
+		}); err != nil {
+			logrus.Errorf("failed to write FIM event to csv: %v", err)
+			return
+		}
+	}
+
+	csvWriter.Flush()
+	if err := csvWriter.Error(); err != nil {
+		logrus.Errorf("failed to flush FIM events to csv: %v", err)
 	}
 }
 

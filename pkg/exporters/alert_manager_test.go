@@ -262,4 +262,5 @@ func TestSendFimAlerts(t *testing.T) {
 
 	annotations := alerts[0]["annotations"].(map[string]any)
 	assert.Equal(t, "FIM 'change' event detected on path '/etc/shadow' on host 'node-1'", annotations["summary"])
+	assert.Equal(t, "File integrity monitoring detected change event on path /etc/shadow on host node-1", annotations["description"])
 }
