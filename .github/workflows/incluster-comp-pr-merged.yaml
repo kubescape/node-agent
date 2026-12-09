@@ -323,8 +323,13 @@ jobs:
           echo "Monitoring: ${URL}"
           
           for i in {1..60}; do  # 60 iterations × 60s = 1 hour max
-            read status conclusion < <(gh api "repos/armosec/shared-workflows/actions/runs/${RUN_ID}" \
-              --jq '[.status, .conclusion // "null"] | @tsv')
+            if ! run_status=$(gh api "repos/armosec/shared-workflows/actions/runs/${RUN_ID}" \
+              --jq '[.status, .conclusion // "null"] | @tsv'); then
+              echo "Attempt $i: could not fetch E2E run ${RUN_ID}"
+              sleep 60
+              continue
+            fi
+            read -r status conclusion <<< "$run_status"
             
             echo "Status: ${status} | Conclusion: ${conclusion}"
             
