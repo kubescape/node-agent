@@ -557,6 +557,8 @@ Redirects every TCP connection of a bound pod, in-cluster destinations included,
 | `sandboxPolicyGatewayProxyNamespace` | string | node-agent's namespace | Namespace of the gateway's own pods |
 | `sandboxPolicyGatewayProxyPodSelector` | string | `app.kubernetes.io/component=sandbox-gateway` | Label selector of the gateway's own pods (host-network DaemonSet pods), whose cgroups get the original destination answer and the outbound limit. Needs a `key=value` or `key in (...)` term |
 | `sandboxPolicyGatewayProxyAllowedDestinations` | []string | `[]` | What the gateway pods may reach although the limit covers it: `ip:port`, `[ipv6]:port`, or a CIDR or IP for every port. List the gateway's resolver when it is on a fixed range (NodeLocal DNSCache, `169.254.20.10:53`); the API server address node-agent uses is added. A range over loopback or link-local, the metadata addresses (including GCP's `fd20:ce::254`) and zoned addresses are refused |
+| `sandboxPolicyGatewayNetnsUpstream` | bool | `false` | Keep a link per bound pod IP in `sandboxPolicyGatewayNetnsLinkDir` naming the pod's network namespace, so the gateway opens each upstream connection from inside the source pod's namespace. Turn it on together with the gateway's matching setting. Off, links an earlier run left are removed at start |
+| `sandboxPolicyGatewayNetnsLinkDir` | string | `/run/kubescape-sandbox/netns` | The link directory: a hostPath only node-agent writes, read-only in the gateway pod. A clean absolute path |
 
 See [features/sandbox-http-gateway-redirect.md](features/sandbox-http-gateway-redirect.md) for what the redirect does.
 

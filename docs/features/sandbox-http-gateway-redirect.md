@@ -354,6 +354,104 @@ sections, so an uninstall, or turning `sandboxPolicyEnabled` off, removes them
 with the rest. Turning only `sandboxPolicyGatewayEnabled` off removes the
 redirect's own pins at the next start.
 
+## Upstream network namespace links
+
+With `sandboxPolicyGatewayNetnsUpstream` (off by default), node-agent keeps a
+directory, `sandboxPolicyGatewayNetnsLinkDir` (`/run/kubescape-sandbox/netns`),
+that tells the gateway in which network namespace to open each upstream
+connection: `<dir>/<pod IP>` names the network namespace of the bound pod with
+that IP. The gateway's Envoy builds the path from
+`%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%`, so the upstream connection leaves
+from the source pod itself and the pod's own network policies and identity
+apply to it.
+
+**Security rule.** A wrong entry gives one pod another's network identity.
+So:
+
+- An entry is written only after the IP is seen configured on an interface
+  inside that namespace, read through a file descriptor whose inode was
+  checked to be the pod's namespace. An IP claimed by a pod whose namespace
+  does not hold it (a stale status) is not linked to that pod. An IP gets no
+  entry, and an existing entry for it is removed, when it is held by more than
+  one bound pod's namespace, or when any pod claiming it cannot be checked:
+  its namespace is not known (no running container yet, or containers that
+  disagree or whose namespace is unknown), or its addresses cannot be read.
+  When the named namespaces cannot be read at all, the claimed entries are
+  removed (every entry, after the bindings).
+- An entry is a symlink to the pod's named namespace, `/var/run/netns/<name>`
+  (the runtimes' `cni-<uuid>` files), found by matching the inode of the pod
+  sandbox's namespace (from the container collection; every running container
+  of the pod must report the same, known namespace) against the nsfs files
+  there. A pod whose containers do not is treated as having no known
+  namespace, which also turns off its bypass names until they agree. Only regular files
+  there count (a symlink is ignored), and the target must be a direct child of
+  `/var/run/netns`. It never points into
+  `/proc/<pid>/ns/net`: a pid can be reused by another pod's process. The
+  node's own namespace and host-network pods are never linked.
+- With no named namespace (a runtime that does not name them), the entry is a
+  bind mount of `/proc/<pid>/ns/net` instead: the file is opened, its inode
+  checked, and the open descriptor (not the path) is mounted, then the mount
+  is checked again. It is unmounted when the entry is removed.
+- Only node-agent writes the directory. It is created mode 0755, and refused
+  when it is not a directory owned by node-agent's user. The gateway mounts it
+  read-only.
+- A failed write (`ENOSPC`, a failed rename) removes the old entry too (it may
+  name the namespace of the IP's previous pod), so the IP has no entry until
+  the next reconcile. Two residual cases are reported but cannot be fixed by
+  node-agent: a bind mount that cannot be unmounted stays (a mount point cannot
+  be removed or renamed over), and when removing the old entry fails as well
+  (a read-only link directory) it stays. The binding is not held back in
+  either case: an unbound pod's connections would go direct, past the policy.
+
+**Threat model.** Envoy picks the namespace by the connection's source IP. On
+CNIs without source-IP anti-spoofing (bridge or flannel-style L2), a bound pod
+with `CAP_NET_RAW` could send packets with a neighbour's IP to the gateway
+listener and have its upstream connection opened in that neighbour's
+namespace. Cilium and CNIs with a route per veth (ptp) drop such packets.
+Sandboxed pods should drop `NET_RAW`; the bypass names already depend on that.
+
+**Ordering.** On each reconcile the entries a pod needs are written after the
+binding decisions and before its cgroup bindings are written, so its first
+redirected connection finds its entry. An entry is removed only after the
+reconcile has removed the pod's bindings. A pod that is no longer to be bound
+keeps its claim on its IPs, and its entries, until its binding is removed:
+when a new pod reuses such an IP, the IP has no entry while both are bound, and the new pod's entry
+is written by the pass after the old binding is deleted (the same reconcile,
+unless the delete fails). The link work runs outside the lock the lookup
+socket's answers take. A failure to write
+an entry does not hold the binding back: the pod's connections then fail
+closed at the gateway instead of going direct.
+
+**Atomic writes.** A symlink is written as `.<ip>.tmp` and renamed over the
+entry, so the entry never disappears while it is replaced. A bind mount
+cannot be renamed over: the entry is removed, then mounted again; meanwhile it
+is missing or an empty file, both of which the gateway fails closed on.
+
+**Reconcile.** Before the bindings, entries that already name the right
+namespace are kept without reading its addresses again. After the bindings,
+every entry is checked again (target, inode and address), wrong ones are
+replaced and entries of unbound pods, stale entries from an earlier run and
+temp links are removed. The first reconcile after a start therefore cleans
+the directory, and every later one (every five seconds) repeats it. Files
+whose names are not pod IPs are left alone.
+
+**Names.** An IPv4 address is written dotted (Envoy turns an IPv4-mapped peer
+on its dual-stack listener into IPv4, so `::ffff:a.b.c.d` is never a name). An
+IPv6 address is written as `inet_ntop` prints it: lowercase, the longest run
+of zero groups compressed, no brackets, no zone. Link-local, loopback and the
+deprecated IPv4-compatible `::a.b.c.d` addresses are not linked.
+
+**Turning it off.** With the key off, or the redirect off, the entries an
+earlier run left (symlinks and mounts) are removed at start. The links stay
+while node-agent is down, like the bindings.
+
+**Mounts the chart must give.** node-agent reads `/var/run/netns` through the
+host root. The chart must mount the link directory in node-agent with
+`mountPropagation: Bidirectional`, and in the gateway with `HostToContainer`:
+otherwise a bind-mount entry does not reach the gateway, which then sees an
+empty file and fails closed. The gateway mounts `/var/run/netns` read-only at
+the same path, with `HostToContainer`.
+
 ## Configuration and permissions
 
 The keys are in `docs/CONFIGURATION.md`. One of them adds ranges:
@@ -605,8 +703,12 @@ make httpgateway-bpf
 
 ## Tests
 
-`go test ./pkg/sandboxpolicy/httpgateway/` runs the layout, reconciler and
-gate tests anywhere. The kernel tests need root, cgroup v2 at
+`go test ./pkg/sandboxpolicy/httpgateway/` runs the layout, reconciler,
+gate and netns link tests anywhere. `TestNetNSLinksReal*` need root, the
+`ip` command and the capabilities to create network and mount namespaces (the
+privileged container below); without root or `ip` they skip, or fail when `CI`
+is set: they create real named namespaces and check the inode matching,
+the address check and the bind-mount fallback end to end. The kernel tests need root, cgroup v2 at
 `/sys/fs/cgroup`, a bpffs at `/sys/fs/bpf`, the initial pid namespace and the
 `ip` command, and are skipped otherwise. They create their own cgroups (the
 programs attach at their parent), a dummy interface with their addresses, and

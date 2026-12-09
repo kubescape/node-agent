@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	securejoin "github.com/cyphar/filepath-securejoin"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/host"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
@@ -45,7 +47,13 @@ type GatewayOptions struct {
 	ProxyNamespace string
 	ProxySelector  labels.Selector
 	ProxyAllow     []httpgateway.ProxyAllow
+	// NetNSUpstream keeps a link per bound pod IP in NetNSLinkDir naming the pod's network namespace, for the gateway's upstream connections.
+	NetNSUpstream bool
+	NetNSLinkDir  string
 }
+
+// namedNetNSDir is where the runtimes keep named network namespaces, as the host and the gateway see it.
+const namedNetNSDir = "/var/run/netns"
 
 // gatewayPinDir is the directory of the redirect's pins under the pin root.
 const gatewayPinDir = "http"
@@ -105,13 +113,15 @@ func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]strin
 			UID: string(pod.UID), Namespace: pod.Namespace, Name: pod.Name, ControllerKind: kind, ControllerName: name,
 			Prepared: pod.Annotations[httpgateway.PreparedAnnotation], Policies: selected, HostNetwork: pod.Spec.HostNetwork,
 			Containers: map[string]uint64{}, Bypass: pod.Annotations[httpgateway.BypassAnnotation],
-			DNSServers: podDNSServers(pod, dns), ForgeDNS: podForgeDNS(pod),
+			DNSServers: podDNSServers(pod, dns), ForgeDNS: podForgeDNS(pod), IPs: podIPs(pod),
 		}
 		if podCgroup != nil {
 			g.PodCgroup = podCgroup(pod)
 		}
 		running := byPod[pod.UID]
 		sort.Slice(running, func(i, j int) bool { return running[i].Name < running[j].Name })
+		// unsure: a running container's namespace is unknown or differs from another's.
+		unsure := false
 		for _, c := range running {
 			if c.CgroupID != 0 {
 				g.Containers[c.Name] = c.CgroupID
@@ -122,10 +132,31 @@ func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]strin
 			if g.NetNSID == 0 && !pod.Spec.HostNetwork {
 				g.NetNSID = c.NetNS
 			}
+			if !pod.Spec.HostNetwork && (c.NetNS == 0 || c.NetNS != g.NetNSID) {
+				unsure = true
+			}
+		}
+		if unsure {
+			// The pod's namespace is not known for sure: no netns link, and its IPs stay so a stale one is removed.
+			g.NetNSID = 0
 		}
 		out = append(out, g)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UID < out[j].UID })
+	return out
+}
+
+// podIPs returns the pod's IPs from its status.
+func podIPs(pod *corev1.Pod) []netip.Addr {
+	var out []netip.Addr
+	for _, ip := range pod.Status.PodIPs {
+		if a, err := netip.ParseAddr(ip.IP); err == nil {
+			out = append(out, a)
+		}
+	}
+	if a, err := netip.ParseAddr(pod.Status.PodIP); err == nil && !slices.Contains(out, a) {
+		out = append(out, a)
+	}
 	return out
 }
 
@@ -193,6 +224,12 @@ var (
 // it succeeds or ctx ends; Close waits for the retries to stop.
 func (s *Service) startGateway(ctx context.Context) {
 	root := RestartPinRoot()
+	if o := s.options.Gateway; (!o.Enabled || !o.NetNSUpstream) && filepath.IsAbs(o.NetNSLinkDir) && filepath.Clean(o.NetNSLinkDir) == o.NetNSLinkDir && o.NetNSLinkDir != "/" {
+		// Mounts an earlier run left would pin namespaces of pods long gone.
+		if err := httpgateway.RemoveNetNSLinks(httpgateway.SystemNetNS{}, o.NetNSLinkDir); err != nil {
+			s.report(fmt.Errorf("sandbox gateway netns links are off; removing them: %w", err))
+		}
+	}
 	if !s.options.Gateway.Enabled {
 		if root != "" {
 			if err := httpgateway.Remove(filepath.Join(root, gatewayPinDir)); err != nil {
@@ -271,6 +308,13 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		return err
 	}
 	s.gatewayMeshPods.Store(mesh)
+	var links *httpgateway.NetNSLinks
+	if o.NetNSUpstream {
+		if links, err = newNetNSLinks(o.NetNSLinkDir); err != nil {
+			stopWatch()
+			return err
+		}
+	}
 	manager, err := httpgateway.StartManager(ctx, httpgateway.ManagerOptions{
 		PinDir:       filepath.Join(root, gatewayPinDir),
 		CgroupRoot:   filepath.Join(host.HostRoot, "sys/fs/cgroup"),
@@ -290,6 +334,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		DNSAnswers:    o.DNSAnswers,
 		Report:        func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
 		OnStatus:      s.queueRefresh,
+		NetNSLinks:    links,
 	})
 	if err != nil {
 		stopWatch()
@@ -298,6 +343,23 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	s.gateway.Store(manager)
 	context.AfterFunc(ctx, stopWatch) // the caches live as long as the service
 	return nil
+}
+
+// newNetNSLinks reads the named namespaces through the host root and never links the node's own namespace.
+func newNetNSLinks(dir string) (*httpgateway.NetNSLinks, error) {
+	named, err := securejoin.SecureJoin(host.HostRoot, namedNetNSDir)
+	if err != nil {
+		return nil, fmt.Errorf("named network namespaces: %w", err)
+	}
+	ops := httpgateway.SystemNetNS{}
+	hostNS, isNetNS, err := ops.Inode(filepath.Join(host.HostProcFs, "1", "ns", "net"))
+	if err != nil {
+		return nil, fmt.Errorf("the node's network namespace: %w", err)
+	}
+	if !isNetNS {
+		return nil, errors.New("the node's network namespace: /proc/1/ns/net is not a namespace file")
+	}
+	return &httpgateway.NetNSLinks{Dir: dir, NamedDir: named, TargetDir: namedNetNSDir, HostNetNS: hostNS, Ops: ops}, nil
 }
 
 // gatewayPods reads the node's pods, the namespaces' labels, the policies

@@ -292,6 +292,9 @@ type SandboxPolicyGatewayConfig struct {
 	ProxyPodSelector string `mapstructure:"sandboxPolicyGatewayProxyPodSelector"`
 	// ProxyAllowedDestinations: "ip:port", a CIDR or an IP the gateway pods may reach past their limit.
 	ProxyAllowedDestinations []string `mapstructure:"sandboxPolicyGatewayProxyAllowedDestinations"`
+	// NetnsUpstream keeps a link per bound pod IP in NetnsLinkDir naming the pod's network namespace, for the gateway's upstream connections.
+	NetnsUpstream bool   `mapstructure:"sandboxPolicyGatewayNetnsUpstream"`
+	NetnsLinkDir  string `mapstructure:"sandboxPolicyGatewayNetnsLinkDir"`
 	// deniedKey is the key ProxyDeniedCIDRs was read from ("": its own).
 	deniedKey string
 }
@@ -322,6 +325,9 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 		if port < 1 || port > 65535 {
 			return fmt.Errorf("%s must be a port number, got %d", name, port)
 		}
+	}
+	if g.NetnsUpstream && (!filepath.IsAbs(g.NetnsLinkDir) || filepath.Clean(g.NetnsLinkDir) != g.NetnsLinkDir || g.NetnsLinkDir == "/") {
+		return fmt.Errorf("sandboxPolicyGatewayNetnsLinkDir must be a clean absolute path other than /, got %q", g.NetnsLinkDir)
 	}
 	if g.LookupSocket != "" && (!filepath.IsAbs(g.LookupSocket) || filepath.Clean(g.LookupSocket) != g.LookupSocket) {
 		return fmt.Errorf("sandboxPolicyGatewayLookupSocket must be a clean absolute path, got %q", g.LookupSocket)
@@ -421,6 +427,8 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayProxyNamespace", "")
 	viper.SetDefault("sandboxPolicyGatewayProxyPodSelector", "app.kubernetes.io/component=sandbox-gateway")
 	viper.SetDefault("sandboxPolicyGatewayProxyAllowedDestinations", []string{})
+	viper.SetDefault("sandboxPolicyGatewayNetnsUpstream", false)
+	viper.SetDefault("sandboxPolicyGatewayNetnsLinkDir", "/run/kubescape-sandbox/netns")
 	viper.SetDefault("sandboxPolicyDebugExport", false)
 	viper.SetDefault("sandboxPolicyImage", "")
 	viper.SetDefault("sandboxPolicyPrivilegeImage", "")

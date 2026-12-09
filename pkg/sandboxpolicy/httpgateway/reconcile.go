@@ -58,7 +58,12 @@ type Reconciler struct {
 	// Rows is the row lock shared with the health gate (HealthGate.SetRowLock):
 	// every read-modify-write of the bindings map runs under it.
 	Rows *sync.Mutex
+	// BeforeBind receives, before the binding writes, the pods to be bound and the pods
+	// still bound that are about to be unbound (nil: none). It runs without the lock Owner takes.
+	BeforeBind func(bound, departing []Pod)
 
+	// apply serializes Apply; mu guards what Owner, States and Lingering read.
+	apply   sync.Mutex
 	mu      sync.RWMutex
 	nextID  uint32
 	started bool
@@ -71,6 +76,8 @@ type Reconciler struct {
 	// owners is who owns each bound cgroup.
 	owners map[uint64]Workload
 	states []PodState
+	// lingering are pods no longer bound by decision whose unbind failed: their bindings remain.
+	lingering []Pod
 }
 
 // NewReconciler returns a reconciler over maps.
@@ -130,8 +137,8 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 	if err != nil {
 		return nil, fmt.Errorf("httpgateway: read bindings: %w", err)
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.apply.Lock()
+	defer r.apply.Unlock()
 	if err := r.start(existing); err != nil {
 		return nil, err
 	}
@@ -187,7 +194,25 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 		states = append(states, state)
 	}
 
+	// Pods bound before and not now keep their bindings until the deletes below.
+	var departing []Pod
+	for _, pod := range append(linkedPods(r.states), r.lingering...) {
+		if _, still := byPod[pod.UID]; !still && !slices.ContainsFunc(departing, func(p Pod) bool { return p.UID == pod.UID }) {
+			departing = append(departing, pod)
+		}
+	}
+	if r.BeforeBind != nil {
+		var bound []Pod
+		for _, st := range states {
+			if st.Decision.Bound {
+				bound = append(bound, st.Pod)
+			}
+		}
+		r.BeforeBind(bound, departing)
+	}
+
 	failed := map[uint32]bool{}
+	deleteFailed := map[uint64]bool{}
 	// The binding writes, under the row lock, against the rows as they are
 	// under it: the gate may have changed a gate value since existing was
 	// read, and it must not change one between this read and the write.
@@ -246,6 +271,7 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 			continue
 		}
 		if err := r.maps.DeleteBinding(cgroup); err != nil {
+			deleteFailed[cgroup] = true
 			errs = append(errs, fmt.Errorf("httpgateway: unbind cgroup %d: %w", cgroup, err))
 		}
 	}
@@ -283,9 +309,24 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 			st.Decision.Reason = "the binding could not be written; retrying"
 		}
 	}
+	var lingering []Pod
+	for _, pod := range departing {
+		if slices.ContainsFunc(podCgroups(pod), func(c podCgroup) bool { return deleteFailed[c.id] }) {
+			lingering = append(lingering, pod)
+		}
+	}
+	r.mu.Lock()
 	r.unsettled = unsettled
-	r.byPod, r.owners, r.states = byPod, owners, states
+	r.byPod, r.owners, r.states, r.lingering = byPod, owners, states, lingering
+	r.mu.Unlock()
 	return slices.Clone(states), errors.Join(errs...)
+}
+
+// Lingering returns the pods no longer bound by decision whose bindings could not be removed.
+func (r *Reconciler) Lingering() []Pod {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Clone(r.lingering)
 }
 
 // States returns the pod states of the last Apply.

@@ -35,21 +35,25 @@ func (k NetNSKiller) Kill(_ context.Context, pod PodState) (KillResult, error) {
 // inNetNS runs fn on a thread that has entered the network namespace at path.
 // The thread goes back to its own namespace afterwards; if that fails it is
 // never handed back to the runtime.
-func inNetNS(path string, fn func() (KillResult, error)) (KillResult, error) {
+func inNetNS[T any](path string, fn func() (T, error)) (T, error) {
+	target, err := os.Open(path)
+	if err != nil {
+		var zero T
+		return zero, fmt.Errorf("httpgateway: open network namespace %s: %w", path, err)
+	}
+	defer func() { _ = target.Close() }()
+	return inNetNSFile(target, fn)
+}
+
+// inNetNSFile is inNetNS for a namespace already open.
+func inNetNSFile[T any](target *os.File, fn func() (T, error)) (T, error) {
 	type result struct {
-		res KillResult
+		res T
 		err error
 	}
 	done := make(chan result, 1)
 	go func() {
 		runtime.LockOSThread()
-		target, err := os.Open(path)
-		if err != nil {
-			runtime.UnlockOSThread()
-			done <- result{err: fmt.Errorf("httpgateway: open network namespace %s: %w", path, err)}
-			return
-		}
-		defer target.Close()
 		own, err := os.Open("/proc/thread-self/ns/net")
 		if err != nil {
 			runtime.UnlockOSThread()
@@ -59,7 +63,7 @@ func inNetNS(path string, fn func() (KillResult, error)) (KillResult, error) {
 		defer own.Close()
 		if err := unix.Setns(int(target.Fd()), unix.CLONE_NEWNET); err != nil {
 			runtime.UnlockOSThread()
-			done <- result{err: fmt.Errorf("httpgateway: enter network namespace %s: %w", path, err)}
+			done <- result{err: fmt.Errorf("httpgateway: enter network namespace %s: %w", target.Name(), err)}
 			return
 		}
 		res, err := fn()

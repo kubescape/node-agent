@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -126,6 +127,41 @@ func TestGatewayPods(t *testing.T) {
 	}
 	if d := httpgateway.Decide(got[1], "aa11", httpgateway.Rotation{}, metav1.Now().Time); d.Bound || !d.NeedRestart {
 		t.Errorf("batch pod: %+v", d)
+	}
+}
+
+func TestGatewayPodsIPs(t *testing.T) {
+	policies := stubPolicies(t, sandboxpolicy.HTTPPolicyForTest{UID: "p", Namespace: "ns", Generation: 1, PodLabels: map[string]string{"app": "agent"}, Containers: []string{"*"}})
+	withIPs := func(p *corev1.Pod) {
+		p.Status.PodIP = "10.0.0.5"
+		p.Status.PodIPs = []corev1.PodIP{{IP: "10.0.0.5"}, {IP: "fd00::5"}, {IP: "bogus"}}
+	}
+	pods := []*corev1.Pod{
+		gatewayTestPod("one", map[string]string{"app": "agent"}, withIPs),
+		gatewayTestPod("split", map[string]string{"app": "agent"}, withIPs),
+		gatewayTestPod("unknown", map[string]string{"app": "agent"}, withIPs),
+		gatewayTestPod("old", map[string]string{"app": "agent"}, func(p *corev1.Pod) { p.Status.PodIP = "10.0.0.7" }),
+		gatewayTestPod("hostnet", map[string]string{"app": "agent"}, func(p *corev1.Pod) { p.Spec.HostNetwork = true; p.Status.PodIP = "192.168.1.2" }),
+	}
+	containers := []gatewayContainer{
+		{PodUID: "uid-one", Name: "main", CgroupID: 11, PID: 1, NetNS: 401},
+		{PodUID: "uid-one", Name: "side", CgroupID: 12, PID: 2, NetNS: 401},
+		{PodUID: "uid-split", Name: "main", CgroupID: 21, PID: 3, NetNS: 501},
+		{PodUID: "uid-split", Name: "side", CgroupID: 22, PID: 4, NetNS: 502},
+		{PodUID: "uid-unknown", Name: "main", CgroupID: 31, PID: 5, NetNS: 601},
+		{PodUID: "uid-unknown", Name: "side", CgroupID: 32, PID: 6},
+		{PodUID: "uid-hostnet", Name: "main", CgroupID: 41, PID: 7, NetNS: 4026531840},
+	}
+	got := gatewayPods(pods, nil, policies, containers, nil, "/host/proc", gatewayDNS{})
+	have := map[string]string{}
+	for _, p := range got {
+		have[p.Name] = fmt.Sprintf("%v %d", p.IPs, p.NetNSID)
+	}
+	// Containers that disagree or are not known yet leave no namespace to link, but the IPs stay.
+	want := map[string]string{"one": "[10.0.0.5 fd00::5] 401", "split": "[10.0.0.5 fd00::5] 0", "unknown": "[10.0.0.5 fd00::5] 0",
+		"old": "[10.0.0.7] 0", "hostnet": "[192.168.1.2] 0"}
+	if !reflect.DeepEqual(have, want) {
+		t.Fatalf("got %v, want %v", have, want)
 	}
 }
 

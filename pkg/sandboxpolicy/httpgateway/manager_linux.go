@@ -53,6 +53,8 @@ type ManagerOptions struct {
 	DNSAnswers *dnscache.Hook
 	// Proxy returns the gateway pods' cgroups and limit (nil: none); the gate is unhealthy until they are attached.
 	Proxy func(context.Context) (ProxySpec, error)
+	// NetNSLinks keeps the gateway's per-pod-IP netns links (nil: off): written before a pod is bound, removed after it is unbound.
+	NetNSLinks *NetNSLinks
 	// RefreshInterval is the longest time between two reconciles (0: 5 s).
 	// Kick asks for one sooner.
 	RefreshInterval time.Duration
@@ -149,6 +151,9 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	m.gate = NewHealthGate(opts.Gate, redirect, NetNSKiller{Redirect: redirect}, m.rec.States, opts.Now)
 	m.gate.SetRowLock(m.rec.Rows)
 	m.rec.InitialGate = m.gate.InitialGate
+	if links := opts.NetNSLinks; links != nil {
+		m.rec.BeforeBind = func(bound, departing []Pod) { m.report(links.Add(bound, departing)) }
+	}
 	// A change of the gate can change who is bindable (the root the gateway
 	// reports) and every policy's status.
 	m.gate.OnChange = func() {
@@ -261,6 +266,9 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	before := m.rec.States()
 	states, err := m.rec.Apply(pods, m.gate.Status().RootFingerprint, rotation, m.opts.Now())
 	errs = append(errs, err)
+	if states != nil && m.opts.NetNSLinks != nil {
+		errs = append(errs, m.opts.NetNSLinks.Sync(linkedPods(states), m.rec.Lingering()))
+	}
 	if states != nil && m.bypass != nil {
 		errs = append(errs, m.applyBypass(ctx, states))
 	}
