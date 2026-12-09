@@ -68,8 +68,32 @@ func TestNewSBOMScannerClient_ReadinessWaitIsBounded(t *testing.T) {
 	socketPath := filepath.Join(t.TempDir(), "nobody-listening.sock")
 
 	client, err := newClientWithin(t, 10*time.Second, context.Background(), socketPath, 2*time.Second)
-	require.Error(t, err)
-	require.Nil(t, client)
+	require.NoError(t, err)
+	require.NotNil(t, client)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	require.False(t, client.Ready())
+}
+
+// A sidecar that becomes ready after the initial readiness deadline must still
+// be usable through the returned client, not lost until the agent restarts.
+func TestNewSBOMScannerClient_SidecarReadyAfterDeadlineIsUsed(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "late.sock")
+
+	client, err := newClientWithin(t, 10*time.Second, context.Background(), socketPath, 500*time.Millisecond)
+	require.NoError(t, err)
+	require.NotNil(t, client)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	require.False(t, client.Ready())
+
+	// The sidecar only starts after the deadline has passed.
+	listener, err := net.Listen("unix", socketPath)
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	pb.RegisterSBOMScannerServer(server, &legacyScannerServer{})
+	t.Cleanup(server.Stop)
+	go server.Serve(listener)
+
+	require.Eventually(t, client.Ready, 20*time.Second, 100*time.Millisecond)
 }
 
 func TestNewSBOMScannerClient_ReadinessWaitEndsWithCtx(t *testing.T) {

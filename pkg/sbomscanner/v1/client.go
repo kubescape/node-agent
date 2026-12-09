@@ -40,7 +40,14 @@ type sbomScannerClient struct {
 // NewSBOMScannerClient connects to the scanner sidecar over its Unix socket and
 // waits for its health check to pass. The wait ends after readinessTimeout or
 // when ctx is done, whichever comes first, so a sidecar that never answers
-// cannot hold up startup. A non-positive readinessTimeout gives up at once.
+// cannot hold up startup.
+//
+// If only readinessTimeout runs out, the client is still returned (with a nil
+// error) and Ready() reports false until the sidecar answers. The gRPC
+// connection keeps reconnecting, so a sidecar that starts late is picked up by
+// the SBOM manager's readiness watcher instead of being lost until restart.
+// Only a done ctx (shutdown) is returned as an error. A non-positive
+// readinessTimeout skips the wait.
 func NewSBOMScannerClient(ctx context.Context, socketPath string, readinessTimeout time.Duration) (SBOMScannerClient, error) {
 	target := fmt.Sprintf("unix://%s", socketPath)
 	conn, err := grpc.NewClient(target,
@@ -81,9 +88,12 @@ func NewSBOMScannerClient(ctx context.Context, socketPath string, readinessTimeo
 		return struct{}{}, nil
 	}, backoff.WithBackOff(bo), backoff.WithMaxElapsedTime(readinessTimeout))
 	if err != nil {
-		logger.L().Error("SBOM scanner sidecar health check failed after retries", helpers.Error(err))
-		conn.Close()
-		return nil, err
+		if ctx.Err() != nil {
+			conn.Close()
+			return nil, err
+		}
+		logger.L().Warning("SBOM scanner sidecar not ready yet, scans stay in-process until it is", helpers.Error(err))
+		return c, nil
 	}
 
 	logger.L().Info("SBOM scanner sidecar connected")
