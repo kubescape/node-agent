@@ -2709,11 +2709,15 @@ func applyUserDefinedContainerProfile(t *testing.T, ns, resourcePath string) *v1
 // overrideCoreDNS adds block to the cluster's Corefile (corefileOverride),
 // restarts CoreDNS and waits until it is ready; cleanup restores the
 // original Corefile and waits again, so later subtests see the real DNS.
+// Setup and cleanup each run under their own bounded ctx; the cleanup's does
+// not derive from the test's, which is already cancelled when it runs.
 func overrideCoreDNS(t *testing.T, block string) {
 	t.Helper()
-	ctx := context.Background()
+	const bound = 3 * time.Minute
+	ctx, cancel := context.WithTimeout(t.Context(), bound)
+	defer cancel()
 	client := k8sinterface.NewKubernetesApi().KubernetesClient
-	restart := func() error {
+	restart := func(ctx context.Context) error {
 		deploy, err := client.AppsV1().Deployments("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
 		if err != nil {
 			return err
@@ -2740,13 +2744,15 @@ func overrideCoreDNS(t *testing.T, block string) {
 	overridden, err := corefileOverride(original, block)
 	require.NoError(t, err, "override the Corefile")
 	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), bound)
+		defer cancel()
 		cm, err := client.CoreV1().ConfigMaps("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
 		if err == nil {
 			cm.Data["Corefile"] = original
 			_, err = client.CoreV1().ConfigMaps("kube-system").Update(ctx, cm, metav1.UpdateOptions{})
 		}
 		if err == nil {
-			err = restart()
+			err = restart(ctx)
 		}
 		if err != nil {
 			t.Errorf("restore CoreDNS: %v", err)
@@ -2755,7 +2761,7 @@ func overrideCoreDNS(t *testing.T, block string) {
 	cm.Data["Corefile"] = overridden
 	_, err = client.CoreV1().ConfigMaps("kube-system").Update(ctx, cm, metav1.UpdateOptions{})
 	require.NoError(t, err, "apply the overridden Corefile")
-	require.NoError(t, restart(), "restart CoreDNS with the override")
+	require.NoError(t, restart(ctx), "restart CoreDNS with the override")
 }
 
 func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {

@@ -25,7 +25,11 @@ type slowNodeGet struct {
 	started, release chan struct{}
 	returned         atomic.Bool
 	once             sync.Once
+	releaseOnce      sync.Once
 }
+
+// unblock releases the blocked read; it is safe to call more than once.
+func (g *slowNodeGet) unblock() { g.releaseOnce.Do(func() { close(g.release) }) }
 
 type slowNodeClient struct {
 	kubernetes.Interface
@@ -61,8 +65,11 @@ func (n slowNodes) Get(ctx context.Context, name string, opts metav1.GetOptions)
 	return n.NodeInterface.Get(ctx, name, opts)
 }
 
-func newSlowNodeGet(s *Service) *slowNodeGet {
+// newSlowNodeGet installs the wrapper on s. The read is also released at
+// cleanup, so a failed assertion does not leak the blocked goroutine.
+func newSlowNodeGet(t *testing.T, s *Service) *slowNodeGet {
 	g := &slowNodeGet{started: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(g.unblock)
 	s.options.Kubernetes = slowNodeClient{s.options.Kubernetes, g}
 	return g
 }
@@ -92,7 +99,7 @@ func waitDone(t *testing.T, done <-chan struct{}, what string) {
 func TestFULastWatchStartGateWaitsForRemoval(t *testing.T) {
 	s, client := s7rService(t, "")
 	s.options.StartupTaint = testStartupTaint
-	slow := newSlowNodeGet(s)
+	slow := newSlowNodeGet(t, s)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan struct{})
@@ -105,7 +112,7 @@ func TestFULastWatchStartGateWaitsForRemoval(t *testing.T) {
 	s7rWaitLabel(t, client, StartGateLabelReady, true)
 	cancel()
 	stillBlocked(t, done, "watchStartGate")
-	close(slow.release)
+	slow.unblock()
 	waitDone(t, done, "watchStartGate")
 	if !slow.returned.Load() {
 		t.Fatal("watchStartGate returned before the taint removal's read ended")
@@ -117,7 +124,7 @@ func TestFULastWatchStartGateWaitsForRemoval(t *testing.T) {
 func TestFULastCloseJoinsReporting(t *testing.T) {
 	s, _ := s7rService(t, "")
 	s.options.StartupTaint = testStartupTaint
-	slow := newSlowNodeGet(s)
+	slow := newSlowNodeGet(t, s)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	if err := s.Start(ctx); err != nil {
@@ -132,7 +139,7 @@ func TestFULastCloseJoinsReporting(t *testing.T) {
 		_ = s.Close(closeCtx)
 	}()
 	stillBlocked(t, done, "Close")
-	close(slow.release)
+	slow.unblock()
 	waitDone(t, done, "Close")
 	if !slow.returned.Load() {
 		t.Fatal("Close returned before the reporting goroutine's read ended")
@@ -147,8 +154,7 @@ func TestFULastCloseJoinBoundedByCtx(t *testing.T) {
 	var mu sync.Mutex
 	var reports []error
 	s.options.OnError = func(err error) { mu.Lock(); reports = append(reports, err); mu.Unlock() }
-	slow := newSlowNodeGet(s)
-	t.Cleanup(func() { close(slow.release) })
+	slow := newSlowNodeGet(t, s)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	if err := s.Start(ctx); err != nil {
