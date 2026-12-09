@@ -71,7 +71,7 @@ func TestFUN41R4CommitReconcilesInsertedRecord(t *testing.T) {
 	p.syncRefused = map[string]syncRefusal{"sb2": {reason: "refused (D2)", cgroup: 2}}
 	p.heldMu.Unlock()
 	proven := map[uint64]bool{1: true, 2: true}
-	p.commitSynchronize(5, nil, map[string]bool{"sb1": true, "sb2": true}, nil, map[string]uint64{}, proven)
+	p.commitSynchronize(5, map[string]bool{"sb1": true, "sb2": true}, nil, map[string]uint64{}, proven)
 	if !maps.Equal(proven, map[uint64]bool{1: true}) {
 		t.Fatalf("proven = %v after the commit, want only 1 (the recorded sandbox's cgroup 2 unproven)", proven)
 	}

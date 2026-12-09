@@ -747,6 +747,9 @@ type syncRefusal struct {
 	// cgroup is the sandbox's pod cgroup ID: never proven while the record
 	// exists (commitSynchronize).
 	cgroup uint64
+	// pod names the sandbox's pod (ID, UID, namespace, name) for its
+	// Faulted status (restoreSyncRefusedLocked).
+	pod *api.PodSandbox
 }
 
 // TaskAllowance is what a pod cgroup census (Gate.OnlyPauseTasks,
@@ -1298,7 +1301,9 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 			// The cgroup the census proved: the walk's own lookup may have
 			// failed (cgroup 0), and a record without its cgroup would be
 			// neither held nor reproved (CodeRabbit #1258).
-			refused[pods[i].GetId()] = syncRefusal{reason: o.err.Error(), class: o.class, cgroup: cgroup}
+			pod := pods[i]
+			refused[pod.GetId()] = syncRefusal{reason: o.err.Error(), class: o.class, cgroup: cgroup,
+				pod: &api.PodSandbox{Id: pod.GetId(), Uid: pod.GetUid(), Namespace: pod.GetNamespace(), Name: pod.GetName()}}
 			continue
 		}
 		if o.err != nil {
@@ -1308,8 +1313,8 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	// The recorded sandboxes this Synchronize keeps (still listed) and the
 	// ones it records: their cgroups are never proven, whatever their
 	// sandbox classifies now (Unselected or not start-gated included), and
-	// their pods stay Faulted (restoreSyncRefusedLocked, at commit or, for
-	// a failed Synchronize, which keeps the records too, below).
+	// their pods stay Faulted (restoreSyncRefusedLocked, at every exit
+	// after the walk: commit, stale or failed).
 	kept := p.listedSyncRefused(listed)
 	proven := map[uint64]bool{}
 	held := map[uint64]bool{}
@@ -1341,11 +1346,11 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 		}
 	}
 	if len(errs) > 0 {
-		p.restoreSyncRefused(epoch, pods)
+		p.restoreSyncRefused()
 		return fmt.Errorf("start gate: Synchronize failed for %d of %d pod sandboxes (D10a, not registering): %v", len(errs), len(pods), errors.Join(errs...))
 	}
 	if !time.Now().Before(deadline) {
-		p.restoreSyncRefused(epoch, pods)
+		p.restoreSyncRefused()
 		return errors.New("start gate: Synchronize did not complete before its work deadline")
 	}
 	for id := range held {
@@ -1353,7 +1358,7 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	}
 	// Only a Synchronize that registers records (and reports) them: a
 	// failed one admits nothing anyway.
-	if err := p.commitSynchronize(epoch, pods, listed, refused, heldBy, proven); err != nil {
+	if err := p.commitSynchronize(epoch, listed, refused, heldBy, proven); err != nil {
 		return err
 	}
 	p.gate.SetNRISynced(epoch, proven)
@@ -1442,11 +1447,12 @@ var errStaleSynchronize = errors.New("nothing recorded or proven")
 // passes to SetNRISynced) in the same section: the cgroup of every record
 // that exists after the commit is removed from proven, and its sandbox is
 // held.
-func (p *Plugin) commitSynchronize(epoch uint64, pods []*api.PodSandbox, listed map[string]bool, refused map[string]syncRefusal, heldBy map[string]uint64, proven map[uint64]bool) error {
+func (p *Plugin) commitSynchronize(epoch uint64, listed map[string]bool, refused map[string]syncRefusal, heldBy map[string]uint64, proven map[uint64]bool) error {
 	var added []string
 	p.heldMu.Lock()
 	if epoch < p.heldEpoch {
 		committed := p.heldEpoch
+		p.restoreSyncRefusedLocked()
 		p.heldMu.Unlock()
 		return fmt.Errorf("start gate: Synchronize on connection %d is stale (connection %d already synchronized): %w", epoch, committed, errStaleSynchronize)
 	}
@@ -1476,7 +1482,7 @@ func (p *Plugin) commitSynchronize(epoch uint64, pods []*api.PodSandbox, listed 
 		}
 		p.held[id] = r.cgroup
 	}
-	p.restoreSyncRefusedLocked(pods)
+	p.restoreSyncRefusedLocked()
 	p.heldMu.Unlock()
 	slices.Sort(added)
 	for _, a := range added {
@@ -1486,29 +1492,27 @@ func (p *Plugin) commitSynchronize(epoch uint64, pods []*api.PodSandbox, listed 
 }
 
 // restoreSyncRefused is restoreSyncRefusedLocked for a Synchronize that
-// does not commit (it failed): unless a newer connection already
-// synchronized (epoch stale), whose listing judges the status instead.
-func (p *Plugin) restoreSyncRefused(epoch uint64, pods []*api.PodSandbox) {
+// does not commit (it failed).
+func (p *Plugin) restoreSyncRefused() {
 	p.heldMu.Lock()
 	defer p.heldMu.Unlock()
-	if epoch < p.heldEpoch {
-		return
-	}
-	p.restoreSyncRefusedLocked(pods)
+	p.restoreSyncRefusedLocked()
 }
 
-// restoreSyncRefusedLocked keeps Faulted the pod of every sandbox of pods
-// that Synchronize recorded refused: the walk may have forgotten or
-// dropped its status (an Unselected sibling sandbox of the same pod,
-// classified from a newer snapshot, drops it after the refused one wrote
-// it; CodeRabbit #1258). Called with heldMu held, so a stale Synchronize
-// (checked under the same lock) writes no status: the lock order is heldMu,
-// then statusMu (setStatus), and no path takes heldMu under statusMu. A
-// refused sandbox that is not recorded keeps the walk's own reason.
-func (p *Plugin) restoreSyncRefusedLocked(pods []*api.PodSandbox) {
-	for _, pod := range pods {
-		if r, ok := p.syncRefused[pod.GetId()]; ok {
-			p.setStatus(pod, r.class, StateFaulted, syncRefusedStatus(r.reason))
+// restoreSyncRefusedLocked keeps Faulted the pod of every sandbox that a
+// Synchronize recorded refused (committed records only), at every exit of
+// a Synchronize that walked (committed, stale or failed): a walk, its own
+// or an older one's that resumed late, may have forgotten or dropped the
+// pod's status (an Unselected sibling sandbox of the same pod, classified
+// from another snapshot, drops it; CodeRabbit #1258). So a record always
+// leaves its pod Faulted when a Synchronize returns. A refused sandbox
+// that is not recorded keeps the walk's own reason. Called with heldMu
+// held: the lock order is heldMu, then statusMu (setStatus), and no path
+// takes heldMu under statusMu.
+func (p *Plugin) restoreSyncRefusedLocked() {
+	for _, r := range p.syncRefused {
+		if r.pod != nil {
+			p.setStatus(r.pod, r.class, StateFaulted, syncRefusedStatus(r.reason))
 		}
 	}
 }
