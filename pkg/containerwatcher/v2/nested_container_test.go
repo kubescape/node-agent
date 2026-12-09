@@ -187,26 +187,61 @@ func TestContainerCallbackAsync_NestedContainer_NoAPILookup(t *testing.T) {
 // new instance's shared data alone.
 func TestRegisterNestedContainer_Restart(t *testing.T) {
 	cw, k8sCache, _ := newNestedTestWatcher(t)
-	require.NoError(t, cw.RegisterNestedContainer(nestedTestSpec()))
-	old := cw.containerCollection.GetContainer(nestedTestID)
+	id := "6666666666666666666666666666666666666666666666666666666666666666"
+	first := nestedTestSpec()
+	first.ContainerID = id
+	require.NoError(t, cw.RegisterNestedContainer(first))
+	old := cw.containerCollection.GetContainer(id)
 
 	// The new instance's init is another live process.
 	sleeper := exec.Command("sleep", "60")
 	require.NoError(t, sleeper.Start())
 	t.Cleanup(func() { _ = sleeper.Process.Kill(); _ = sleeper.Wait() })
-	restarted := nestedTestSpec()
+	restarted := first
 	restarted.PID = uint32(sleeper.Process.Pid)
 	assert.ErrorIs(t, cw.RegisterNestedContainer(restarted), containerwatcher.ErrNestedPreviousInstance)
 
 	// The termination watch removes the old instance; its callbacks run later.
-	cw.containerCollection.RemoveContainer(nestedTestID)
+	cw.containerCollection.RemoveContainer(id)
 	require.NoError(t, cw.RegisterNestedContainer(restarted))
-	current := cw.containerCollection.GetContainer(nestedTestID)
+	current := cw.containerCollection.GetContainer(id)
 	require.NotSame(t, old, current)
 	assert.Equal(t, restarted.PID, current.Runtime.ContainerPID)
 
 	cw.containerCallbackAsync(containercollection.PubSubEvent{Type: containercollection.EventTypeRemoveContainer, Container: old})
-	assert.NotNil(t, k8sCache.GetSharedContainerData(nestedTestID), "the new instance keeps its shared data")
+	assert.NotNil(t, k8sCache.GetSharedContainerData(id), "the new instance keeps its shared data")
 	assert.True(t, utils.IsNestedContainer(current))
 	t.Cleanup(func() { utils.UnmarkNestedContainer(current) })
+}
+
+// A remove callback of a previous instance may delete the shared data before
+// the same registration comes again: the registration restores it.
+func TestRegisterNestedContainer_IdempotentRestoresSharedData(t *testing.T) {
+	cw, k8sCache, _ := newNestedTestWatcher(t)
+	require.NoError(t, cw.RegisterNestedContainer(nestedTestSpec()))
+	k8sCache.DeleteSharedContainerData(nestedTestID)
+	require.NoError(t, cw.RegisterNestedContainer(nestedTestSpec()))
+	assert.NotNil(t, k8sCache.GetSharedContainerData(nestedTestID))
+}
+
+// An instance removed while its process ran (a namespace filter change) may
+// still be held by the collection's termination watch: a new instance of the
+// ID is refused as a previous instance until that process is gone.
+func TestRegisterNestedContainer_PreviousInstanceRemovedWhileRunning(t *testing.T) {
+	cw, _, _ := newNestedTestWatcher(t)
+	id := "7777777777777777777777777777777777777777777777777777777777777777"
+	first := nestedTestSpec()
+	first.ContainerID = id
+	require.NoError(t, cw.RegisterNestedContainer(first))
+	old := cw.containerCollection.GetContainer(id)
+	cw.containerCollection.RemoveContainer(id)
+	cw.containerCallbackAsync(containercollection.PubSubEvent{Type: containercollection.EventTypeRemoveContainer, Container: old})
+
+	sleeper := exec.Command("sleep", "60")
+	require.NoError(t, sleeper.Start())
+	t.Cleanup(func() { _ = sleeper.Process.Kill(); _ = sleeper.Wait() })
+	restarted := first
+	restarted.PID = uint32(sleeper.Process.Pid)
+	assert.ErrorIs(t, cw.RegisterNestedContainer(restarted), containerwatcher.ErrNestedPreviousInstance)
+	assert.Nil(t, cw.containerCollection.GetContainer(id))
 }

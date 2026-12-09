@@ -56,6 +56,11 @@ type NetworkStream struct {
 	// them — the callback that would deliver the removal is the one that is
 	// missing — so snapshotAndClear prunes them once they go quiet.
 	unannouncedEntities map[string]struct{}
+
+	// nestedContainers holds the monitored nested containers by ID. They have
+	// no entity: their events are dropped without the missing-entity error.
+	// Guarded by eventsStorageMutex.
+	nestedContainers map[string]*containercollection.Container
 }
 
 func NewNetworkStream(ctx context.Context, cfg config.Config, k8sObjectCache objectcache.K8sObjectCache, dnsResolver dnsmanager.DNSResolver, nodeName string, eventsNotificationChannel chan armotypes.NetworkStream, dnsSupport bool, processTreeManager processtree.ProcessTreeManager) (*NetworkStream, error) {
@@ -108,9 +113,29 @@ func newHostEntity() armotypes.NetworkStreamEntity {
 	}
 }
 
+// trackNestedContainer records a nested container's add and removes it on the
+// remove of the same instance (a restart keeps the ID).
+func (ns *NetworkStream) trackNestedContainer(notif containercollection.PubSubEvent) {
+	ns.eventsStorageMutex.Lock()
+	defer ns.eventsStorageMutex.Unlock()
+	id := notif.Container.Runtime.ContainerID
+	switch notif.Type {
+	case containercollection.EventTypeAddContainer:
+		if ns.nestedContainers == nil {
+			ns.nestedContainers = map[string]*containercollection.Container{}
+		}
+		ns.nestedContainers[id] = notif.Container
+	case containercollection.EventTypeRemoveContainer:
+		if ns.nestedContainers[id] == notif.Container {
+			delete(ns.nestedContainers, id)
+		}
+	}
+}
+
 func (ns *NetworkStream) ContainerCallback(notif containercollection.PubSubEvent) {
 	if utils.IsNestedContainer(notif.Container) {
 		// Nested containers are not learned or scanned (RegisterNestedContainer).
+		ns.trackNestedContainer(notif)
 		return
 	}
 	switch notif.Type {
@@ -464,6 +489,10 @@ func (ns *NetworkStream) entityForEventLocked(containerID string) (armotypes.Net
 		entity := newHostEntity()
 		ns.networkEventsStorage.Entities[entityID] = entity
 		return entity, entityID, true
+	}
+
+	if _, nested := ns.nestedContainers[entityID]; nested {
+		return armotypes.NetworkStreamEntity{}, entityID, false
 	}
 
 	if ns.cfg.KubernetesMode {

@@ -1,6 +1,9 @@
 package utils
 
 import (
+	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -23,15 +26,29 @@ import (
 
 const nestedContainerRemovalGrace = 10 * time.Minute
 
+// nestedTerminationWatchDrain is how long the container collection's
+// termination watch may take to see a PID exit and drop the watch of its ID
+// (it polls once a second).
+const nestedTerminationWatchDrain = 2 * time.Second
+
 type nestedContainerEntry struct {
 	parentID  string
 	removedAt time.Time
+	// aliveAtRemoval: the instance left the collection while its process
+	// ran, so the termination watch of its ID may still hold its PID.
+	aliveAtRemoval bool
+	// deadSince is when its process was first seen gone after that.
+	deadSince time.Time
 }
 
 var (
 	nestedContainersMu  sync.RWMutex
 	nestedContainers    = map[*containercollection.Container]*nestedContainerEntry{}
 	nestedContainersNow = time.Now
+	nestedPIDAlive      = func(pid uint32) bool {
+		_, err := os.Stat(filepath.Join("/proc", strconv.FormatUint(uint64(pid), 10)))
+		return err == nil
+	}
 )
 
 // MarkNestedContainer records container as a nested container running in the
@@ -54,7 +71,37 @@ func UnmarkNestedContainer(container *containercollection.Container) {
 	defer nestedContainersMu.Unlock()
 	if e := nestedContainers[container]; e != nil && e.removedAt.IsZero() {
 		e.removedAt = nestedContainersNow()
+		e.aliveAtRemoval = container.Runtime.ContainerPID > 1 && nestedPIDAlive(container.Runtime.ContainerPID)
 	}
+}
+
+// NestedPreviousInstanceWatched reports whether a removed instance of the
+// nested container containerID, with a PID other than pid, may still be held
+// by the collection's termination watch: it left the collection while its
+// process ran, and its process runs or exited less than the watch's drain
+// time ago. A new instance added before then would be removed with it.
+func NestedPreviousInstanceWatched(containerID string, pid uint32) bool {
+	nestedContainersMu.Lock()
+	defer nestedContainersMu.Unlock()
+	now := nestedContainersNow()
+	watched := false
+	for c, e := range nestedContainers {
+		old := c.Runtime.ContainerPID
+		if e.removedAt.IsZero() || !e.aliveAtRemoval || c.Runtime.ContainerID != containerID || old == pid {
+			continue
+		}
+		switch {
+		case nestedPIDAlive(old):
+			e.deadSince = time.Time{}
+			watched = true
+		case e.deadSince.IsZero():
+			e.deadSince = now
+			watched = true
+		case now.Sub(e.deadSince) < nestedTerminationWatchDrain:
+			watched = true
+		}
+	}
+	return watched
 }
 
 // PruneNestedContainers forgets nested containers removed longer than the

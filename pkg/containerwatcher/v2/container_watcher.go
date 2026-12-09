@@ -116,7 +116,12 @@ type ContainerWatcher struct {
 	hostIdentityMu sync.Mutex
 	// nestedMu serializes RegisterNestedContainer: the check of an existing
 	// instance, the marker and the add must not interleave for one ID.
-	nestedMu     sync.Mutex
+	nestedMu sync.Mutex
+	// nestedDataMu orders the shared-data write of a nested registration and
+	// the ownership check and delete of a nested remove callback, so the
+	// remove of one instance never deletes another instance's data. It is
+	// never held while another lock is taken.
+	nestedDataMu sync.Mutex
 	cachedHostID string
 
 	// Cache and state

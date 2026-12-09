@@ -19,12 +19,16 @@ Registrations are serialized (one mutex).
 
 1. Checks the ID (`ValidateContainerID`), the PID (> 1), and the parent: monitored, a pod
    container, not the host pseudo-container and not nested itself. The same container (same ID,
-   parent and PID) again is a no-op.
+   parent and PID) again is a no-op, except that it restores the shared data if a previous
+   instance's remove callback deleted it.
 2. A restart (`docker restart`, a restart policy) keeps the ID. While the previous instance is in
    the collection, the call returns `ErrNestedPreviousInstance` and the caller retries: the
    collection's termination watch is keyed by ID and holds the old PID until it sees it exit
    (it polls `/proc` once a second), so a new instance added before that would be removed with
-   the old one.
+   the old one. The same holds for a previous instance that left the collection while its process
+   ran (a namespace-filter or rule-binding change): the call returns `ErrNestedPreviousInstance`
+   while that process runs and for 2 seconds after it is seen gone
+   (`utils.NestedPreviousInstanceWatched`).
 3. While the parent's shared data is not ready it returns `ErrNestedParentNotReady`, and the
    caller retries.
 4. Marks the container nested (`utils.MarkNestedContainer`) and adds it to the IG container
@@ -37,20 +41,22 @@ Registrations are serialized (one mutex).
 5. Sets the nested container's shared data, copied from the parent's (`WatchedContainerData`:
    workload ID, workload and pod UID, workload labels, instance ID, container type and index,
    label overrides), without the parent's image tag and image ID. There is no API server lookup:
-   no Pod lists the nested container. It is set after the add, so the remove callbacks of a
-   previous instance, which may still run, cannot delete it: on remove, the container watcher
-   keeps the shared data when a newer instance of the ID is in the collection.
+   no Pod lists the nested container. It is set after the add, and only while the container is
+   the collection's instance of the ID. The write and the remove callback's check and delete are
+   serialized (`nestedDataMu`): on remove, the container watcher keeps the shared data when a newer
+   instance of the ID is in the collection, so the remove callbacks of a previous instance, which
+   may still run, cannot delete the new instance's data.
 
 ## Receivers
 
 | Receiver | Nested container |
 |---|---|
 | Container watcher (`containerCallbackAsync`) | No shared-data lookup on add; shared data and marker removed on remove |
-| Rule manager | Monitored. Keyed by `nested:<container ID>:<PID>`, so it never merges with a pod container of the same name or with another instance of the same ID, and its removal never stops another monitor. On remove, the PIDs it keeps per container ID are dropped only when they are the removed instance's. Rules come from the pod's rule bindings |
+| Rule manager | Monitored. Keyed by `nested:<container ID>:<PID>`, so it never merges with a pod container of the same name or with another instance of the same ID, and its removal never stops another monitor. On remove, the PIDs it keeps per container ID are dropped only when they are the removed instance's (the add and the remove update them under one lock). Rules come from the pod's rule bindings |
 | Event handler, process tree, DNS manager | Unchanged |
 | Container profile manager, container profile cache | Skipped: no profile learning, no profile |
 | SBOM manager, malware manager | Skipped |
-| Network stream | Skipped |
+| Network stream | Skipped: no entity; its network events are dropped without the missing-entity error |
 
 `utils.IsNestedContainer` tells a receiver, also one outside node-agent registered with
 `RegisterContainerReceiver`, that a container is nested; `utils.NestedContainerParent` gives its
@@ -72,6 +78,5 @@ that need an application profile do not fire in a nested container (it has none)
 - A nested container that shares the pod's network namespace (host network of the nested runtime)
   is one more container of that network namespace.
 - A namespace-filter change, or a rule-binding change, that stops monitoring the pod removes the
-  nested container; it is not added back when the pod is monitored again. If such a container
-  then restarts within a second of its exit, the termination watch can still hold the old PID and
-  remove the new instance.
+  nested container; it is not added back when the pod is monitored again (a later start of the
+  same container is registered again, see step 2).

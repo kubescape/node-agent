@@ -61,17 +61,20 @@ type RuleManager struct {
 	podToWorkload        maps.SafeMap[string, *podWorkloadBinding]
 	containerIdToShimPid maps.SafeMap[string, uint32]
 	containerIdToPid     maps.SafeMap[string, uint32]
-	enricher             types.Enricher
-	processManager       processtree.ProcessTreeManager
-	celEvaluator         cel.RuleEvaluator
-	ruleCooldown         *rulecooldown.RuleCooldown
-	adapterFactory       *ruleadapters.EventRuleAdapterFactory
-	ruleFailureCreator   ruleadapters.RuleFailureCreatorInterface
-	rulePolicyValidator  *RulePolicyValidator
-	mntnsRegistry        contextdetection.Registry
-	detectorManager      *detectors.DetectorManager
-	alertLogDedup        *expirable.LRU[string, struct{}]
-	alertLogDedupMu      sync.Mutex
+	// pidMapsMu orders the add and remove updates of the two PID maps above,
+	// so a removal of one instance of an ID never deletes another's PIDs.
+	pidMapsMu           sync.Mutex
+	enricher            types.Enricher
+	processManager      processtree.ProcessTreeManager
+	celEvaluator        cel.RuleEvaluator
+	ruleCooldown        *rulecooldown.RuleCooldown
+	adapterFactory      *ruleadapters.EventRuleAdapterFactory
+	ruleFailureCreator  ruleadapters.RuleFailureCreatorInterface
+	rulePolicyValidator *RulePolicyValidator
+	mntnsRegistry       contextdetection.Registry
+	detectorManager     *detectors.DetectorManager
+	alertLogDedup       *expirable.LRU[string, struct{}]
+	alertLogDedupMu     sync.Mutex
 }
 
 var _ RuleManagerClient = (*RuleManager)(nil)

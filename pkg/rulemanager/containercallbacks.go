@@ -113,10 +113,13 @@ func (rm *RuleManager) ContainerCallback(notif containercollection.PubSubEvent) 
 		shim, err := utils.GetProcessStat(int(notif.Container.ContainerPid()))
 		if err != nil {
 			logger.L().Warning("RuleManager - failed to get shim process", helpers.Error(err))
-		} else {
+		}
+		rm.pidMapsMu.Lock()
+		if err == nil {
 			rm.containerIdToShimPid.Set(notif.Container.Runtime.ContainerID, uint32(shim.PPID))
 		}
 		rm.containerIdToPid.Set(notif.Container.Runtime.ContainerID, notif.Container.ContainerPid())
+		rm.pidMapsMu.Unlock()
 		go rm.startRuleManager(notif.Container, k8sContainerID, done)
 	case containercollection.EventTypeRemoveContainer:
 		logger.L().Debug("RuleManager - remove container",
@@ -161,6 +164,8 @@ func (rm *RuleManager) ContainerCallback(notif containercollection.PubSubEvent) 
 
 		// A new instance of a restarted nested container (same ID) may be
 		// tracked already: keep its PIDs.
+		rm.pidMapsMu.Lock()
+		defer rm.pidMapsMu.Unlock()
 		if pid, ok := rm.containerIdToPid.Load(notif.Container.Runtime.ContainerID); !utils.IsNestedContainer(notif.Container) || !ok || pid == notif.Container.ContainerPid() {
 			rm.containerIdToShimPid.Delete(notif.Container.Runtime.ContainerID)
 			rm.containerIdToPid.Delete(notif.Container.Runtime.ContainerID)

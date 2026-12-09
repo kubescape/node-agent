@@ -41,11 +41,26 @@ func (cw *ContainerWatcher) RegisterNestedContainer(nested containerwatcher.Nest
 			return fmt.Errorf("nested container %s: already monitored", nested.ContainerID)
 		}
 		if existing.Runtime.ContainerPID == nested.PID {
+			// The same registration again. Restore the shared data if a
+			// remove callback of a previous instance deleted it.
+			if cw.objectCache.K8sObjectCache().GetSharedContainerData(nested.ContainerID) == nil {
+				parentData := cw.objectCache.K8sObjectCache().GetSharedContainerData(nested.ParentContainerID)
+				if parentData == nil {
+					return fmt.Errorf("nested container %s: %w", nested.ContainerID, containerwatcher.ErrNestedParentNotReady)
+				}
+				cw.setNestedSharedData(existing, parentData)
+			}
 			return nil
 		}
 		// A restart keeps the ID. The termination watch of the collection is
 		// keyed by ID and holds the old PID until it sees it exit; a new
 		// instance added before that would be removed with the old one.
+		return fmt.Errorf("nested container %s: %w", nested.ContainerID, containerwatcher.ErrNestedPreviousInstance)
+	}
+	if utils.NestedPreviousInstanceWatched(nested.ContainerID, nested.PID) {
+		// A previous instance left the collection another way (a namespace
+		// filter change) while its process ran: the termination watch may
+		// still hold its PID and would remove the new instance with it.
 		return fmt.Errorf("nested container %s: %w", nested.ContainerID, containerwatcher.ErrNestedPreviousInstance)
 	}
 	parentData := cw.objectCache.K8sObjectCache().GetSharedContainerData(nested.ParentContainerID)
@@ -81,7 +96,7 @@ func (cw *ContainerWatcher) RegisterNestedContainer(nested containerwatcher.Nest
 	// Shared data comes after the add: the remove callbacks of a previous
 	// instance of the ID may still run, and they keep the data only once the
 	// new instance is in the collection. Receivers of the add event wait for it.
-	cw.objectCache.K8sObjectCache().SetSharedContainerData(nested.ContainerID, nestedWatchedContainerData(nested.ContainerID, parentData))
+	cw.setNestedSharedData(container, parentData)
 	logger.L().Debug("ContainerWatcher - nested container registered",
 		helpers.String("container ID", nested.ContainerID),
 		helpers.String("parent container ID", nested.ParentContainerID),
@@ -89,6 +104,17 @@ func (cw *ContainerWatcher) RegisterNestedContainer(nested containerwatcher.Nest
 		helpers.String("podName", container.K8s.PodName),
 		helpers.String("containerName", name))
 	return nil
+}
+
+// setNestedSharedData sets the shared data of a nested container while it is
+// the collection's instance of its ID.
+func (cw *ContainerWatcher) setNestedSharedData(container *containercollection.Container, parentData *objectcache.WatchedContainerData) {
+	cw.nestedDataMu.Lock()
+	defer cw.nestedDataMu.Unlock()
+	if cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container {
+		return
+	}
+	cw.objectCache.K8sObjectCache().SetSharedContainerData(container.Runtime.ContainerID, nestedWatchedContainerData(container.Runtime.ContainerID, parentData))
 }
 
 // nestedWatchedContainerData is the shared data of a nested container: the

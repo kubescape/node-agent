@@ -144,6 +144,8 @@ func (cw *ContainerWatcher) containerCallbackAsync(notif containercollection.Pub
 		cw.metrics.ReportContainerStop()
 		if utils.IsNestedContainer(notif.Container) {
 			utils.UnmarkNestedContainer(notif.Container)
+			cw.nestedDataMu.Lock()
+			defer cw.nestedDataMu.Unlock()
 			if cur := cw.containerCollection.GetContainer(notif.Container.Runtime.ContainerID); cur != nil && cur != notif.Container {
 				// A new instance of the same nested container (a restart)
 				// is monitored already: the data is its.
