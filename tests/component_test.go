@@ -2686,13 +2686,17 @@ func Test_32_UnexpectedProcessArguments(t *testing.T) {
 // applyUserDefinedContainerProfile reads a ContainerProfile example yaml (the
 // copy-pasteable authoring example), stamps it into ns, and creates it. A
 // user-managed CP carries only name + spec — the pod's user-defined-profile
-// label is what binds it; no lifecycle annotations are needed.
-func applyUserDefinedContainerProfile(t *testing.T, ns, resourcePath string) *v1beta1.ContainerProfile {
+// label is what binds it; no lifecycle annotations are needed. edits change
+// it before it is created (e.g. withEgressAddrs).
+func applyUserDefinedContainerProfile(t *testing.T, ns, resourcePath string, edits ...func(*v1beta1.ContainerProfile) error) *v1beta1.ContainerProfile {
 	t.Helper()
 	b, err := os.ReadFile(path.Join(utils.CurrentDir(), resourcePath))
 	require.NoError(t, err, "read %s", resourcePath)
 	var cp v1beta1.ContainerProfile
 	require.NoError(t, yaml.Unmarshal(b, &cp), "unmarshal %s", resourcePath)
+	for _, edit := range edits {
+		require.NoError(t, edit(&cp), "edit %s", resourcePath)
+	}
 	cp.Namespace = ns
 	cp.ResourceVersion = ""
 	k8sClient := k8sinterface.NewKubernetesApi()
@@ -2710,8 +2714,12 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 	start := time.Now()
 	defer tearDownTest(t, start)
 
+	// fusioncore.ai is a live third-party domain: its addresses are resolved
+	// now, not pinned in the fixture (they moved on 2026-12-07).
+	fusioncoreAddrs := resolveEgressAddrs(t, "fusioncore.ai")
+
 	// setup deploys a pod bound to an authored ContainerProfile whose egress
-	// allows only fusioncore.ai (162.0.217.171) on TCP/80.
+	// allows only fusioncore.ai (fusioncoreAddrs) on TCP/80.
 	setup := func(t *testing.T) *testutils.TestWorkload {
 		t.Helper()
 		ns := testutils.NewRandomNamespace()
@@ -2720,7 +2728,8 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 
 		// The user authors ONE ContainerProfile (merging the former AP + NN
 		// surfaces); the pod's kubescape.io/user-defined-profile label names it.
-		_ = applyUserDefinedContainerProfile(t, ns.Name, "resources/containerprofile-user-defined-network.yaml")
+		_ = applyUserDefinedContainerProfile(t, ns.Name, "resources/containerprofile-user-defined-network.yaml",
+			withEgressAddrs("fusioncore.ai", fusioncoreAddrs))
 
 		wl, err := testutils.NewTestWorkload(ns.Name,
 			path.Join(utils.CurrentDir(), "resources/nginx-user-defined-deployment.yaml"))
@@ -2775,6 +2784,10 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 		// DNS lookup via nslookup (domain in NN).
 		stdout, stderr, err := wl.ExecIntoPod([]string{"nslookup", "fusioncore.ai"}, "curl")
 		t.Logf("nslookup fusioncore.ai → err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		// The cluster's answer must be among the addresses the profile
+		// allows (resolved on the runner); otherwise an R0011 below would be
+		// a DNS difference, not a detection bug.
+		require.NoError(t, clusterAnswerErr(stdout, err, fusioncoreAddrs), "nslookup fusioncore.ai in the pod")
 
 		// HTTP via curl (domain + IP in NN).
 		stdout, stderr, err = wl.ExecIntoPod([]string{"curl", "-sm5", "http://fusioncore.ai"}, "curl")
@@ -2836,7 +2849,7 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 	//      Step 2: curl --resolve fusioncore.ai:80:8.8.4.4
 	//              Simulates a DNS MITM returning a different IP.
 	//              The domain is allowed but the connection goes to
-	//              8.8.4.4 (not 162.0.217.171) → R0011.
+	//              8.8.4.4 (not one of fusioncoreAddrs) → R0011.
 	// ---------------------------------------------------------------
 	t.Run("mitm_spoofed_ip_R0011", func(t *testing.T) {
 		wl := setup(t)
@@ -2862,7 +2875,7 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 	// ---------------------------------------------------------------
 	// 28e. MITM — real CoreDNS poisoning via template plugin.
 	//      Poisons CoreDNS so fusioncore.ai resolves to 8.8.4.4
-	//      instead of the legitimate 162.0.217.171.
+	//      instead of its legitimate addresses (fusioncoreAddrs).
 	//
 	//      nslookup triggers the poisoned DNS response.
 	//      R0005 does NOT fire: fusioncore.ai is in the NN egress
@@ -2994,7 +3007,7 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 	//      Expected:
 	//        R0005 = 0 — domain is in NN, no PTR reverse-lookup.
 	//        R0011 fires — TCP egress to 128.130.194.56 which is
-	//                       NOT in the NN (NN only has 162.0.217.171).
+	//                       NOT in the NN (only fusioncoreAddrs are).
 	//
 	//      NOTE: runs after 28e; modifies cluster-wide CoreDNS.
 	// ---------------------------------------------------------------
@@ -3100,7 +3113,7 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 			"DNS MITM: domain is in NN and no PTR lookup — R0005 should not fire")
 
 		// R0011 fires: TCP egress to 128.130.194.56 which is NOT
-		// in the NN (NN only allows 162.0.217.171).
+		// in the NN (it allows only fusioncoreAddrs).
 		require.Greater(t, countByRule(alerts, "R0011"), 0,
 			"DNS MITM: TCP to spoofed IP 128.130.194.56 must fire R0011")
 	})
