@@ -5,6 +5,7 @@
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
+#include <bpf/bpf_tracing.h>
 
 #include <gadget/buffer.h>
 #include <gadget/common.h>
@@ -81,20 +82,24 @@ static __always_inline int trace_enter(int dfd, const char *filename, int flags,
 	return 0;
 }
 
+/* The enter side is a kprobe on the syscall function, not the
+ * syscalls:sys_enter_open* tracepoint: on some kernels BPF on the enter
+ * tracepoint of a syscall that reads user memory runs only on one CPU, and an
+ * open whose enter side is missed has no start entry, so its exit is dropped.
+ * See docs/features/syscall-enter-ksyscall.md. */
 #ifndef __TARGET_ARCH_arm64
-SEC("tracepoint/syscalls/sys_enter_open")
-int ig_open_e(struct syscall_trace_enter *ctx)
+SEC("kprobe/sys_open")
+int BPF_KSYSCALL(ig_open_e, const char *filename, int flags, __u16 mode)
 {
-	return trace_enter(AT_FDCWD, (const char *)ctx->args[0],
-			   (int)ctx->args[1], (__u16)ctx->args[2]);
+	return trace_enter(AT_FDCWD, filename, flags, mode);
 }
 #endif /* !__TARGET_ARCH_arm64 */
 
-SEC("tracepoint/syscalls/sys_enter_openat")
-int ig_openat_e(struct syscall_trace_enter *ctx)
+SEC("kprobe/sys_openat")
+int BPF_KSYSCALL(ig_openat_e, int dfd, const char *filename, int flags,
+		 __u16 mode)
 {
-	return trace_enter((int)ctx->args[0], (const char *)ctx->args[1],
-			   (int)ctx->args[2], (__u16)ctx->args[3]);
+	return trace_enter(dfd, filename, flags, mode);
 }
 
 /* current_ns_tgid returns the thread group ID of the current task in the

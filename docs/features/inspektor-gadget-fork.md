@@ -44,12 +44,15 @@ fork also requires the k8s.io v0.37 modules (`k8s.io/kubectl` v0.37.1).
 
 ### Gadget images
 
-The upstream gadgets (`trace_exec`, `trace_capabilities`, `trace_dns`,
-`advise_seccomp`) are pulled unmodified at `v0.57.0` (`Makefile` `VERSION`).
+The upstream gadgets (`trace_capabilities`, `trace_dns`, `advise_seccomp`) are
+pulled unmodified at `v0.57.0` (`Makefile` `VERSION`).
 The `trace_capabilities` 10240 change that used to need the fork is upstream in
 v0.57.0. `trace_open` is vendored under `pkg/ebpf/gadgets/trace_open` (upstream
-v0.57.0 plus the local dirfd path-resolution patch) and built with the v0.57.0
-gadget builder.
+v0.57.0 plus the local dirfd path-resolution patch) and `trace_exec` under
+`pkg/ebpf/gadgets/trace_exec` (upstream v0.57.0). Both are built with the v0.57.0
+gadget builder under their upstream image names (`BUILT_GADGETS`), and both
+attach their syscall enter side to a kprobe instead of a `sys_enter_*`
+tracepoint ([syscall-enter-ksyscall.md](syscall-enter-ksyscall.md)).
 
 ## Exec event semantics (IG v0.57)
 

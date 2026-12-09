@@ -8,4 +8,5 @@ build:
 run:
 	sudo ig run $(IMAGE):$(TAG) --verify-image=false -o jsonpretty
 
-build-and-run: build run
+build-and-run: build
+	$(MAKE) run

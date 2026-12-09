@@ -5,6 +5,7 @@
 // Check https://man7.org/linux/man-pages/man7/bpf-helpers.7.html to learn
 // more about different available helpers
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
 
 // Inspektor Gadget buffer
 #include <gadget/buffer.h>
@@ -37,8 +38,12 @@ GADGET_TRACER_MAP(events, 1024 * 256);
 // Define a tracer
 GADGET_TRACER(kmod, events, event);
 
-SEC("tracepoint/syscalls/sys_enter_init_module")
-int trace_enter_init_module(struct trace_event_raw_sys_enter *ctx)
+// A kprobe on the syscall function, not the syscalls:sys_enter_* tracepoint:
+// on some kernels BPF on the enter tracepoint of a syscall that reads user
+// memory runs only on one CPU. See docs/features/syscall-enter-ksyscall.md.
+SEC("kprobe/sys_init_module")
+int BPF_KSYSCALL(trace_enter_init_module, void *umod, unsigned long len,
+                 const char *uargs)
 {
     if (gadget_should_discard_data_current()) {
         return 0;
@@ -56,10 +61,10 @@ int trace_enter_init_module(struct trace_event_raw_sys_enter *ctx)
     // Set syscall name
     bpf_probe_read_str(&event->syscall, sizeof(event->syscall), "init_module");
 
-    // For init_module, the module name is passed as the first argument
-    // It's a pointer to a string containing the module name
-    if ((void *)ctx->args[0] != NULL) {
-        bpf_probe_read_user_str(&event->module, sizeof(event->module), (void *)ctx->args[0]);
+    // The first argument of init_module is the module image, not its name:
+    // this reads its first bytes (the ELF header).
+    if (umod != NULL) {
+        bpf_probe_read_user_str(&event->module, sizeof(event->module), umod);
     }
 
     // Read executable path
@@ -73,8 +78,12 @@ int trace_enter_init_module(struct trace_event_raw_sys_enter *ctx)
     return 0;
 }
 
-SEC("tracepoint/syscalls/sys_enter_finit_module")
-int trace_enter_finit_module(struct trace_event_raw_sys_enter *ctx)
+// A kprobe on the syscall function, not the syscalls:sys_enter_* tracepoint:
+// on some kernels BPF on the enter tracepoint of a syscall that reads user
+// memory runs only on one CPU. See docs/features/syscall-enter-ksyscall.md.
+SEC("kprobe/sys_finit_module")
+int BPF_KSYSCALL(trace_enter_finit_module, int fd, const char *uargs,
+                 int flags)
 {
     if (gadget_should_discard_data_current()) {
         return 0;
@@ -94,7 +103,7 @@ int trace_enter_finit_module(struct trace_event_raw_sys_enter *ctx)
 
     // For finit_module, the file descriptor is the first argument
     // Use the new function to resolve the file path from the file descriptor
-    int fd_num = (int)ctx->args[0];
+    int fd_num = fd;
     long path_result = read_full_path_of_open_file_fd(fd_num, event->module, sizeof(event->module));
     if (path_result < 0) {
         // If we can't resolve the path, mark it as unknown
