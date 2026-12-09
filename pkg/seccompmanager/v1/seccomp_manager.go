@@ -172,21 +172,23 @@ func insideDir(dir, path string) bool {
 	return err == nil && filepath.IsLocal(rel) && rel != "."
 }
 
+// getProfilesDir returns the kubelet's seccomp profiles directory as seen from
+// this container: <HOST_ROOT>/<KUBELET_ROOT>/seccomp, with HOST_ROOT defaulting
+// to /host and KUBELET_ROOT to /var/lib/kubelet.
 func getProfilesDir() (string, error) {
-	// read HOST_ROOT from env
 	hostRoot, exists := os.LookupEnv("HOST_ROOT")
 	if !exists {
 		hostRoot = "/host"
 	}
-	// read KUBELET_ROOT from env
 	kubeletRoot, exists := os.LookupEnv("KUBELET_ROOT")
 	if !exists {
 		kubeletRoot = "/var/lib/kubelet"
 	} else {
-		// if KUBELET_ROOT is set, we don't need to use HOST_ROOT, this enables using two different mounts in the container (one is RO, one is RW)
+		// When KUBELET_ROOT is set it is already a path inside this container, so
+		// HOST_ROOT is not prepended. This allows two separate mounts: the host root
+		// read-only and the kubelet directory read-write.
 		hostRoot = ""
 	}
-	// use securejoin to join the two, add seccomp and store in seccompProfilesDir
 	seccompProfilesDir, err := securejoin.SecureJoin(hostRoot, filepath.Join(kubeletRoot, "seccomp"))
 	if err != nil {
 		return "", fmt.Errorf("failed to join seccomp profiles dir: %w", err)
