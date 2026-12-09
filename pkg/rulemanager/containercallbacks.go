@@ -159,9 +159,9 @@ func (rm *RuleManager) ContainerCallback(notif containercollection.PubSubEvent) 
 			}
 		})
 
-		// A new instance of the same ID (a restarted nested container) may be
+		// A new instance of a restarted nested container (same ID) may be
 		// tracked already: keep its PIDs.
-		if pid, ok := rm.containerIdToPid.Load(notif.Container.Runtime.ContainerID); !ok || pid == notif.Container.ContainerPid() {
+		if pid, ok := rm.containerIdToPid.Load(notif.Container.Runtime.ContainerID); !utils.IsNestedContainer(notif.Container) || !ok || pid == notif.Container.ContainerPid() {
 			rm.containerIdToShimPid.Delete(notif.Container.Runtime.ContainerID)
 			rm.containerIdToPid.Delete(notif.Container.Runtime.ContainerID)
 		}
