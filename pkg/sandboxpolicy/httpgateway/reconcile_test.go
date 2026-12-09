@@ -29,8 +29,9 @@ type fakeMaps struct {
 	// onBindings, when set, runs at the start of every Bindings call,
 	// outside the fake's own lock (tests pause a caller there).
 	onBindings func()
-	// onDelete, when set, runs before every DeleteBinding.
-	onDelete func(cgroup uint64)
+	// onDelete, when set, runs before every DeleteBinding; failDelete fails it for a cgroup.
+	onDelete   func(cgroup uint64)
+	failDelete map[uint64]bool
 }
 
 func newFakeMaps() *fakeMaps {
@@ -68,6 +69,10 @@ func (f *fakeMaps) DeleteBinding(cgroup uint64) error {
 		f.onDelete(cgroup)
 	}
 	f.mu.Lock()
+	if f.failDelete[cgroup] {
+		f.mu.Unlock()
+		return errInjected
+	}
 	defer f.mu.Unlock()
 	delete(f.bindings, cgroup)
 	return nil

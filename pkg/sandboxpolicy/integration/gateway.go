@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"path/filepath"
@@ -119,6 +120,8 @@ func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]strin
 		}
 		running := byPod[pod.UID]
 		sort.Slice(running, func(i, j int) bool { return running[i].Name < running[j].Name })
+		// unsure: a running container's namespace is unknown or differs from another's.
+		unsure := false
 		for _, c := range running {
 			if c.CgroupID != 0 {
 				g.Containers[c.Name] = c.CgroupID
@@ -129,10 +132,13 @@ func gatewayPods(pods []*corev1.Pod, namespaceLabels map[string]map[string]strin
 			if g.NetNSID == 0 && !pod.Spec.HostNetwork {
 				g.NetNSID = c.NetNS
 			}
-			if c.NetNS != 0 && c.NetNS != g.NetNSID {
-				// Containers that disagree on the pod's namespace: no netns link names either.
-				g.IPs = nil
+			if !pod.Spec.HostNetwork && (c.NetNS == 0 || c.NetNS != g.NetNSID) {
+				unsure = true
 			}
+		}
+		if unsure {
+			// The pod's namespace is not known for sure: no netns link, and its IPs stay so a stale one is removed.
+			g.NetNSID = 0
 		}
 		out = append(out, g)
 	}
@@ -218,7 +224,7 @@ var (
 // it succeeds or ctx ends; Close waits for the retries to stop.
 func (s *Service) startGateway(ctx context.Context) {
 	root := RestartPinRoot()
-	if o := s.options.Gateway; (!o.Enabled || !o.NetNSUpstream) && filepath.IsAbs(o.NetNSLinkDir) {
+	if o := s.options.Gateway; (!o.Enabled || !o.NetNSUpstream) && filepath.IsAbs(o.NetNSLinkDir) && filepath.Clean(o.NetNSLinkDir) == o.NetNSLinkDir && o.NetNSLinkDir != "/" {
 		// Mounts an earlier run left would pin namespaces of pods long gone.
 		if err := httpgateway.RemoveNetNSLinks(httpgateway.SystemNetNS{}, o.NetNSLinkDir); err != nil {
 			s.report(fmt.Errorf("sandbox gateway netns links are off; removing them: %w", err))
@@ -347,8 +353,11 @@ func newNetNSLinks(dir string) (*httpgateway.NetNSLinks, error) {
 	}
 	ops := httpgateway.SystemNetNS{}
 	hostNS, isNetNS, err := ops.Inode(filepath.Join(host.HostProcFs, "1", "ns", "net"))
-	if err != nil || !isNetNS {
-		return nil, fmt.Errorf("the node's network namespace: %v", err)
+	if err != nil {
+		return nil, fmt.Errorf("the node's network namespace: %w", err)
+	}
+	if !isNetNS {
+		return nil, errors.New("the node's network namespace: /proc/1/ns/net is not a namespace file")
 	}
 	return &httpgateway.NetNSLinks{Dir: dir, NamedDir: named, TargetDir: namedNetNSDir, HostNetNS: hostNS, Ops: ops}, nil
 }

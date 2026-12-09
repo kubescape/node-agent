@@ -56,76 +56,116 @@ type netnsSource struct {
 }
 
 // Add writes the entries the pods need before they are bound. Entries already right are kept
-// without a check of the namespace's addresses; nothing is removed but entries it replaces.
-func (l *NetNSLinks) Add(pods []Pod) error {
-	return l.apply(pods, false)
+// without a check of the namespace's addresses; nothing is removed but entries it replaces or
+// cannot vouch for. The IPs of departing pods, still bound, get no entry.
+func (l *NetNSLinks) Add(pods, departing []Pod) error {
+	return l.apply(pods, departing, false)
 }
 
 // Sync makes the directory hold exactly the entries the bound pods need, checking every one.
 // It runs after the bindings are written, so an entry is removed only once its pod is unbound.
-func (l *NetNSLinks) Sync(pods []Pod) error {
-	return l.apply(pods, true)
+// lingering are pods whose unbind failed: their IPs get no entry.
+func (l *NetNSLinks) Sync(pods, lingering []Pod) error {
+	return l.apply(pods, lingering, true)
 }
 
-func (l *NetNSLinks) apply(pods []Pod, full bool) error {
+// netnsClaim is a pod claiming an IP; ok is false when its namespace cannot be found, or when the pod
+// is still bound but leaving (blocks): no other pod gets the IP, and its own entry is left as it is.
+type netnsClaim struct {
+	src    netnsSource
+	ok     bool
+	blocks bool
+}
+
+func (l *NetNSLinks) apply(pods, blockers []Pod, full bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := ensureLinkDir(l.Dir); err != nil {
 		return err
 	}
-	named, err := l.named()
-	if err != nil {
-		return err
-	}
-	var errs []error
-	byIP := map[string][]netnsSource{}
-	for _, pod := range pods {
-		src, ok := l.source(pod, named)
-		if !ok {
-			continue
-		}
+	// Every IP a pod claims is recorded, even when its namespace cannot be found, so a stale entry is removed.
+	byIP := map[string][]netnsClaim{}
+	claim := func(pod Pod, blocks bool) {
 		for _, ip := range pod.IPs {
-			if name := netnsLinkName(ip); name != "" && !slices.ContainsFunc(byIP[name], func(s netnsSource) bool { return s.pod.UID == pod.UID }) {
-				byIP[name] = append(byIP[name], src)
+			if name := netnsLinkName(ip); name != "" && !slices.ContainsFunc(byIP[name], func(c netnsClaim) bool { return c.src.pod.UID == pod.UID }) {
+				byIP[name] = append(byIP[name], netnsClaim{src: netnsSource{pod: pod}, blocks: blocks})
 			}
 		}
 	}
+	for _, pod := range blockers {
+		claim(pod, true)
+	}
+	for _, pod := range pods {
+		claim(pod, false)
+	}
+	named, err := l.named()
+	if err != nil {
+		// Nothing can be checked: the claimed entries, or every entry on a full pass, go.
+		return errors.Join(append([]error{err}, l.invalidate(byIP, full)...)...)
+	}
+	for name, claims := range byIP {
+		for i := range claims {
+			if !claims[i].blocks {
+				claims[i].src, claims[i].ok = l.source(claims[i].src.pod, named)
+			}
+		}
+		byIP[name] = claims
+	}
+	var errs []error
 	type nsKey struct {
 		open string
 		ino  uint64
 	}
-	addrs := map[nsKey]map[netip.Addr]bool{}
-	holds := func(src netnsSource, name string) bool {
+	type nsAddrs struct {
+		set map[netip.Addr]bool
+		ok  bool
+	}
+	addrs := map[nsKey]nsAddrs{}
+	// holds reports whether src's namespace holds the IP, and whether that could be checked at all.
+	holds := func(src netnsSource, name string) (held, checked bool) {
 		key := nsKey{src.open, src.pod.NetNSID}
-		if _, ok := addrs[key]; !ok {
-			got, err := l.Ops.Addrs(src.open, src.pod.NetNSID)
+		got, ok := addrs[key]
+		if !ok {
+			list, err := l.Ops.Addrs(src.open, src.pod.NetNSID)
+			got = nsAddrs{set: map[netip.Addr]bool{}, ok: err == nil}
 			if err != nil {
 				errs = append(errs, fmt.Errorf("httpgateway: addresses of pod %s/%s's network namespace: %w", src.pod.Namespace, src.pod.Name, err))
 			}
-			set := map[netip.Addr]bool{}
-			for _, a := range got {
-				set[a.Unmap().WithZone("")] = true
+			for _, a := range list {
+				got.set[a.Unmap().WithZone("")] = true
 			}
-			addrs[key] = set
+			addrs[key] = got
 		}
-		return addrs[key][netip.MustParseAddr(name)]
+		return got.set[netip.MustParseAddr(name)], got.ok
 	}
 	keep := map[string]bool{}
-	for name, srcs := range byIP {
+	for name, claims := range byIP {
 		path := filepath.Join(l.Dir, name)
-		if !full && len(srcs) == 1 && l.entryIs(path, srcs[0]) {
+		if !slices.ContainsFunc(claims, func(c netnsClaim) bool { return !c.blocks }) {
+			// Only pods still bound but leaving claim it: their entry stays until they are unbound.
+			keep[name] = true
+			continue
+		}
+		if !full && len(claims) == 1 && claims[0].ok && l.entryIs(path, claims[0].src) {
 			keep[name] = true
 			continue
 		}
 		var owners []netnsSource
-		for _, src := range srcs {
-			if holds(src, name) {
-				owners = append(owners, src)
+		unknown := false
+		for _, c := range claims {
+			if !c.ok {
+				unknown = true
+				continue
+			}
+			held, checked := holds(c.src, name)
+			unknown = unknown || !checked
+			if held {
+				owners = append(owners, c.src)
 			}
 		}
-		if len(owners) != 1 {
-			// Nobody, or more than one namespace, holds the IP: no entry, so the gateway fails closed.
-			if len(owners) > 1 {
+		if unknown || len(owners) != 1 {
+			// A claimant that cannot be checked, nobody, or more than one namespace: no entry, so the gateway fails closed.
+			if !unknown && len(owners) > 1 {
 				errs = append(errs, fmt.Errorf("httpgateway: %s is configured in more than one bound pod's network namespace; no netns link", name))
 			}
 			errs = append(errs, l.remove(path))
@@ -140,17 +180,36 @@ func (l *NetNSLinks) apply(pods []Pod, full bool) error {
 		keep[name] = true
 	}
 	if full {
-		entries, err := os.ReadDir(l.Dir)
-		if err != nil {
-			return errors.Join(append(errs, fmt.Errorf("httpgateway: read %s: %w", l.Dir, err))...)
-		}
-		for _, e := range entries {
-			if !keep[e.Name()] && isNetNSEntryName(e.Name()) {
-				errs = append(errs, l.remove(filepath.Join(l.Dir, e.Name())))
-			}
-		}
+		errs = append(errs, l.prune(keep)...)
 	}
 	return errors.Join(errs...)
+}
+
+// invalidate removes the entries of the claimed IPs, or every entry when all is set.
+func (l *NetNSLinks) invalidate(byIP map[string][]netnsClaim, all bool) []error {
+	if all {
+		return l.prune(nil)
+	}
+	var errs []error
+	for name := range byIP {
+		errs = append(errs, l.remove(filepath.Join(l.Dir, name)))
+	}
+	return errs
+}
+
+// prune removes every entry NetNSLinks wrote whose name is not kept.
+func (l *NetNSLinks) prune(keep map[string]bool) []error {
+	entries, err := os.ReadDir(l.Dir)
+	if err != nil {
+		return []error{fmt.Errorf("httpgateway: read %s: %w", l.Dir, err)}
+	}
+	var errs []error
+	for _, e := range entries {
+		if !keep[e.Name()] && isNetNSEntryName(e.Name()) {
+			errs = append(errs, l.remove(filepath.Join(l.Dir, e.Name())))
+		}
+	}
+	return errs
 }
 
 // Replaced by tests to force failures.
@@ -252,8 +311,7 @@ func (l *NetNSLinks) write(name string, src netnsSource) error {
 	}
 	// The name may have gone away or been reused in between.
 	if !l.entryIs(path, src) {
-		_ = os.Remove(path)
-		return fmt.Errorf("httpgateway: netns link %s: %s changed while linking", name, src.target)
+		return errors.Join(fmt.Errorf("httpgateway: netns link %s: %s changed while linking", name, src.target), l.remove(path))
 	}
 	return nil
 }
@@ -339,8 +397,8 @@ func RemoveNetNSLinks(ops NetNSOps, dir string) error {
 
 // ensureLinkDir creates the link directory 0755, and refuses one that is not a directory node-agent owns.
 func ensureLinkDir(dir string) error {
-	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
-		return fmt.Errorf("httpgateway: netns link directory must be a clean absolute path, got %q", dir)
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" {
+		return fmt.Errorf("httpgateway: netns link directory must be a clean absolute path other than /, got %q", dir)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("httpgateway: netns link directory: %w", err)

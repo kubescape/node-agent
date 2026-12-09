@@ -152,7 +152,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	m.gate.SetRowLock(m.rec.Rows)
 	m.rec.InitialGate = m.gate.InitialGate
 	if links := opts.NetNSLinks; links != nil {
-		m.rec.BeforeBind = func(pods []Pod) { m.report(links.Add(pods)) }
+		m.rec.BeforeBind = func(bound, departing []Pod) { m.report(links.Add(bound, departing)) }
 	}
 	// A change of the gate can change who is bindable (the root the gateway
 	// reports) and every policy's status.
@@ -267,7 +267,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	states, err := m.rec.Apply(pods, m.gate.Status().RootFingerprint, rotation, m.opts.Now())
 	errs = append(errs, err)
 	if states != nil && m.opts.NetNSLinks != nil {
-		errs = append(errs, m.opts.NetNSLinks.Sync(linkedPods(states)))
+		errs = append(errs, m.opts.NetNSLinks.Sync(linkedPods(states), m.rec.Lingering()))
 	}
 	if states != nil && m.bypass != nil {
 		errs = append(errs, m.applyBypass(ctx, states))

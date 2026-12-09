@@ -33,13 +33,21 @@ func realNetNS(t *testing.T, name string, addrs ...string) uint64 {
 	return ino
 }
 
+// requireNetNSRoot skips without root or the ip command, and fails instead when CI is set.
 func requireNetNSRoot(t *testing.T) {
+	missing := ""
 	if os.Geteuid() != 0 {
-		t.Skip("needs root")
+		missing = "root"
+	} else if _, err := exec.LookPath("ip"); err != nil {
+		missing = "the ip command"
 	}
-	if _, err := exec.LookPath("ip"); err != nil {
-		t.Skip("needs the ip command")
+	if missing == "" {
+		return
 	}
+	if os.Getenv("CI") != "" {
+		t.Fatalf("needs %s (CI is set)", missing)
+	}
+	t.Skipf("needs %s", missing)
 }
 
 func TestNetNSLinksRealNamespaces(t *testing.T) {
@@ -58,7 +66,7 @@ func TestNetNSLinksRealNamespaces(t *testing.T) {
 	b := netnsPod("b", 2, inoB, "10.250.0.2")
 	// Labelled with b's namespace: it may only ever get b's addresses, and has none of its own.
 	liar := netnsPod("liar", 3, inoB, "10.250.0.9")
-	if err := links.Sync([]Pod{a, b, liar}); err != nil {
+	if err := links.Sync([]Pod{a, b, liar}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for ip, want := range map[string]uint64{"10.250.0.1": inoA, "fd99::1": inoA, "10.250.0.2": inoB} {
@@ -110,12 +118,14 @@ func TestNetNSLinksRealBindMount(t *testing.T) {
 	}
 	own, _, _ := ops.Inode("/proc/self/ns/net")
 	links := &NetNSLinks{Dir: filepath.Join(t.TempDir(), "links"), NamedDir: "/var/run/netns", TargetDir: "/var/run/netns", HostNetNS: own, Ops: ops}
+	// Registered before anything is mounted, so a failure never leaves a mount behind.
+	t.Cleanup(func() { _ = RemoveNetNSLinks(ops, links.Dir) })
 	c := netnsPod("c", 1, inoC, "10.250.0.3")
 	c.NetNS = proc
 	// Negative control: the node's namespace offered as the pod's is refused.
 	wrong := netnsPod("w", 2, inoC, "10.250.0.4")
 	wrong.NetNS = "/proc/self/ns/net"
-	if err := links.Sync([]Pod{c, wrong}); err == nil {
+	if err := links.Sync([]Pod{c, wrong}, nil); err == nil {
 		t.Fatal("want the wrong namespace reported")
 	}
 	path := filepath.Join(links.Dir, "10.250.0.3")
@@ -132,7 +142,7 @@ func TestNetNSLinksRealBindMount(t *testing.T) {
 	if got, err := ops.Addrs(path, inoC); err != nil || !containsAddr(got, "10.250.0.3") {
 		t.Fatalf("after the process ended: %v %v", got, err)
 	}
-	if err := links.Sync(nil); err != nil {
+	if err := links.Sync(nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(path); err == nil {

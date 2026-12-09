@@ -371,12 +371,19 @@ So:
 - An entry is written only after the IP is seen configured on an interface
   inside that namespace, read through a file descriptor whose inode was
   checked to be the pod's namespace. An IP claimed by a pod whose namespace
-  does not hold it (a stale status), or held by more than one bound pod's
-  namespace, gets no entry.
+  does not hold it (a stale status) is not linked to that pod. An IP gets no
+  entry, and an existing entry for it is removed, when it is held by more than
+  one bound pod's namespace, or when any pod claiming it cannot be checked:
+  its namespace is not known (no running container yet, or containers that
+  disagree or whose namespace is unknown), or its addresses cannot be read.
+  When the named namespaces cannot be read at all, the claimed entries are
+  removed (every entry, after the bindings).
 - An entry is a symlink to the pod's named namespace, `/var/run/netns/<name>`
   (the runtimes' `cni-<uuid>` files), found by matching the inode of the pod
   sandbox's namespace (from the container collection; every running container
-  of the pod must agree) against the nsfs files there. Only regular files
+  of the pod must report the same, known namespace) against the nsfs files
+  there. A pod whose containers do not is treated as having no known
+  namespace, which also turns off its bypass names until they agree. Only regular files
   there count (a symlink is ignored), and the target must be a direct child of
   `/var/run/netns`. It never points into
   `/proc/<pid>/ns/net`: a pid can be reused by another pod's process. The
@@ -388,10 +395,13 @@ So:
 - Only node-agent writes the directory. It is created mode 0755, and refused
   when it is not a directory owned by node-agent's user. The gateway mounts it
   read-only.
-- A failed write removes the old entry too (it may name the namespace of the
-  IP's previous pod), so the IP has no entry until the next reconcile. A bind
-  mount that cannot be unmounted is reported and stays: a mount point cannot be
-  removed or renamed over.
+- A failed write (`ENOSPC`, a failed rename) removes the old entry too (it may
+  name the namespace of the IP's previous pod), so the IP has no entry until
+  the next reconcile. Two residual cases are reported but cannot be fixed by
+  node-agent: a bind mount that cannot be unmounted stays (a mount point cannot
+  be removed or renamed over), and when removing the old entry fails as well
+  (a read-only link directory) it stays. The binding is not held back in
+  either case: an unbound pod's connections would go direct, past the policy.
 
 **Threat model.** Envoy picks the namespace by the connection's source IP. On
 CNIs without source-IP anti-spoofing (bridge or flannel-style L2), a bound pod
@@ -403,8 +413,12 @@ Sandboxed pods should drop `NET_RAW`; the bypass names already depend on that.
 **Ordering.** On each reconcile the entries a pod needs are written after the
 binding decisions and before its cgroup bindings are written, so its first
 redirected connection finds its entry. An entry is removed only after the
-reconcile has removed the pod's bindings. When a new pod reuses an IP, its
-entry replaces the old one before its binding is written. A failure to write
+reconcile has removed the pod's bindings. A pod that is no longer to be bound
+keeps its claim on its IPs, and its entries, until its binding is removed:
+when a new pod reuses such an IP, the IP has no entry while both are bound, and the new pod's entry
+is written by the pass after the old binding is deleted (the same reconcile,
+unless the delete fails). The link work runs outside the lock the lookup
+socket's answers take. A failure to write
 an entry does not hold the binding back: the pod's connections then fail
 closed at the gateway instead of going direct.
 
@@ -690,8 +704,10 @@ make httpgateway-bpf
 ## Tests
 
 `go test ./pkg/sandboxpolicy/httpgateway/` runs the layout, reconciler,
-gate and netns link tests anywhere. `TestNetNSLinksReal*` need root and the
-`ip` command: they create real named namespaces and check the inode matching,
+gate and netns link tests anywhere. `TestNetNSLinksReal*` need root, the
+`ip` command and the capabilities to create network and mount namespaces (the
+privileged container below); without root or `ip` they skip, or fail when `CI`
+is set: they create real named namespaces and check the inode matching,
 the address check and the bind-mount fallback end to end. The kernel tests need root, cgroup v2 at
 `/sys/fs/cgroup`, a bpffs at `/sys/fs/bpf`, the initial pid namespace and the
 `ip` command, and are skipped otherwise. They create their own cgroups (the

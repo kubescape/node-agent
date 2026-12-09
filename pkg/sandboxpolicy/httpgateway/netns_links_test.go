@@ -104,14 +104,14 @@ func newNetNSEnv(t *testing.T) *netnsEnv {
 	e.links = &NetNSLinks{Dir: filepath.Join(root, "links"), NamedDir: e.named, TargetDir: "/var/run/netns", HostNetNS: 4026531840, Ops: e.ops}
 	e.maps = newFakeMaps()
 	e.rec = NewReconciler(e.maps)
-	e.rec.BeforeBind = func(pods []Pod) { e.addErr = e.links.Add(pods) }
+	e.rec.BeforeBind = func(bound, departing []Pod) { e.addErr = e.links.Add(bound, departing) }
 	return e
 }
 
 // netns makes a named namespace with the inode and addresses.
 func (e *netnsEnv) netns(name string, ino uint64, addrs ...string) {
 	path := filepath.Join(e.named, name)
-	if err := os.WriteFile(path, nil, 0o444); err != nil {
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
 		e.t.Fatal(err)
 	}
 	e.ops.mu.Lock()
@@ -135,10 +135,10 @@ func (e *netnsEnv) dropNetNS(name string) {
 func (e *netnsEnv) refresh(pods ...Pod) error {
 	e.addErr = nil
 	states, err := e.rec.Apply(pods, "aa11", Rotation{}, time.Now())
-	if err != nil {
+	if states == nil {
 		e.t.Fatalf("apply: %v", err)
 	}
-	return errors.Join(e.addErr, e.links.Sync(linkedPods(states)))
+	return errors.Join(err, e.addErr, e.links.Sync(linkedPods(states), e.rec.Lingering()))
 }
 
 // link returns the target of the entry for ip ("" when there is none).
@@ -219,8 +219,12 @@ func TestNetNSLinkReplacedOnIPReuse(t *testing.T) {
 	if err := e.refresh(netnsPod("b", 60, 102, "10.0.0.5")); err != nil {
 		t.Fatal(err)
 	}
-	if atWrite != "/var/run/netns/cni-b" {
+	// Pod a is still bound while pod b's binding is written: no entry, until a is unbound.
+	if atWrite != "" {
 		t.Fatalf("link when pod b was bound: %q", atWrite)
+	}
+	if got := e.link("10.0.0.5"); got != "/var/run/netns/cni-b" {
+		t.Fatalf("link after pod a was unbound: %q", got)
 	}
 }
 
@@ -298,7 +302,7 @@ func TestNetNSLinkNeverIntoProc(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(proc), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(proc, nil, 0o444); err != nil {
+	if err := os.WriteFile(proc, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	e.ops.inodes[proc] = 103
@@ -362,7 +366,7 @@ func TestNetNSLinkNeverTheNodesNamespace(t *testing.T) {
 func TestNetNSLinkMountShowingAnotherNamespaceIsRemoved(t *testing.T) {
 	e := newNetNSEnv(t)
 	proc := filepath.Join(t.TempDir(), "net")
-	if err := os.WriteFile(proc, nil, 0o444); err != nil {
+	if err := os.WriteFile(proc, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	e.ops.inodes[proc] = 103
@@ -382,13 +386,17 @@ func TestNetNSLinkAtomicReplace(t *testing.T) {
 	e := newNetNSEnv(t)
 	e.netns("cni-a", 101, "10.0.0.5")
 	e.netns("cni-b", 102, "10.0.0.5")
-	if err := e.links.Sync([]Pod{netnsPod("a", 50, 101, "10.0.0.5")}); err != nil {
+	if err := e.links.Sync([]Pod{netnsPod("a", 50, 101, "10.0.0.5")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(e.links.Dir, "10.0.0.5")
 	var stop atomic.Bool
 	var missing, bad atomic.Int64
 	done := make(chan struct{})
+	defer func() {
+		stop.Store(true)
+		<-done
+	}()
 	go func() {
 		defer close(done)
 		for !stop.Load() {
@@ -403,7 +411,7 @@ func TestNetNSLinkAtomicReplace(t *testing.T) {
 	}()
 	for i := range 300 {
 		ino := uint64(101 + i%2)
-		if err := e.links.Sync([]Pod{netnsPod("x", 50, ino, "10.0.0.5")}); err != nil {
+		if err := e.links.Sync([]Pod{netnsPod("x", 50, ino, "10.0.0.5")}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -424,11 +432,11 @@ func TestNetNSLinkAddKeepsRightEntriesUnchecked(t *testing.T) {
 	e := newNetNSEnv(t)
 	e.netns("cni-a", 101, "10.0.0.5")
 	p := netnsPod("a", 50, 101, "10.0.0.5")
-	if err := e.links.Sync([]Pod{p}); err != nil {
+	if err := e.links.Sync([]Pod{p}, nil); err != nil {
 		t.Fatal(err)
 	}
 	calls := e.ops.addrCalls
-	if err := e.links.Add([]Pod{p}); err != nil {
+	if err := e.links.Add([]Pod{p}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if e.ops.addrCalls != calls {
@@ -436,7 +444,7 @@ func TestNetNSLinkAddKeepsRightEntriesUnchecked(t *testing.T) {
 	}
 	// Sync re-checks: the address left the namespace, so the entry goes.
 	e.ops.addrs[101] = nil
-	if err := e.links.Sync([]Pod{p}); err != nil {
+	if err := e.links.Sync([]Pod{p}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := e.link("10.0.0.5"); got != "" {
@@ -453,9 +461,9 @@ func TestNetNSLinkDirRefused(t *testing.T) {
 	if err := os.Symlink(real, filepath.Join(root, "link")); err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{filepath.Join(root, "link"), "relative", root + "/x/../real"} {
+	for _, dir := range []string{filepath.Join(root, "link"), "relative", root + "/x/../real", "/"} {
 		l := &NetNSLinks{Dir: dir, NamedDir: root, TargetDir: "/var/run/netns", Ops: &fakeNetNS{}}
-		if err := l.Sync(nil); err == nil {
+		if err := l.Sync(nil, nil); err == nil {
 			t.Errorf("%s accepted", dir)
 		}
 	}
@@ -464,7 +472,7 @@ func TestNetNSLinkDirRefused(t *testing.T) {
 func TestRemoveNetNSLinks(t *testing.T) {
 	e := newNetNSEnv(t)
 	e.netns("cni-a", 101, "10.0.0.5")
-	if err := e.links.Sync([]Pod{netnsPod("a", 50, 101, "10.0.0.5")}); err != nil {
+	if err := e.links.Sync([]Pod{netnsPod("a", 50, 101, "10.0.0.5")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	keep := filepath.Join(e.links.Dir, "notes")
@@ -598,7 +606,7 @@ func TestNetNSLinkIgnoresSymlinksInNamedDir(t *testing.T) {
 func TestNetNSLinkTargetMustBeDirectChild(t *testing.T) {
 	e := newNetNSEnv(t)
 	e.netns("cni-a", 101)
-	if err := e.links.Sync(nil); err != nil {
+	if err := e.links.Sync(nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, target := range []string{"/var/run/netns/../../proc/1/ns/net", "/var/run/netns/sub/x", "/var/run/netnsx/a"} {
@@ -612,7 +620,7 @@ func TestNetNSLinkTargetMustBeDirectChild(t *testing.T) {
 func TestNetNSLinkUnmountFailure(t *testing.T) {
 	e := newNetNSEnv(t)
 	proc := filepath.Join(t.TempDir(), "net")
-	if err := os.WriteFile(proc, nil, 0o444); err != nil {
+	if err := os.WriteFile(proc, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	e.ops.inodes[proc] = 103
@@ -639,5 +647,134 @@ func TestNetNSLinkUnmountFailure(t *testing.T) {
 	e.ops.unmountErr, e.ops.unmountSticks = errors.New("EBUSY"), true
 	if err := e.refresh(); err == nil {
 		t.Fatal("want the stuck mount reported")
+	}
+}
+
+func TestNetNSLinkDepartingPodKeepsItsIPUntilUnbound(t *testing.T) {
+	e := newNetNSEnv(t)
+	e.netns("cni-a", 101, "10.0.0.5")
+	if err := e.refresh(netnsPod("a", 50, 101, "10.0.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	// The IP moved to pod b's namespace, while pod a's namespace and binding still exist.
+	e.netns("cni-a", 101)
+	e.netns("cni-b", 102, "10.0.0.5")
+	e.maps.failDelete = map[uint64]bool{50: true}
+	var atWrite string
+	e.maps.failWhen = func(cgroup uint64, _ Binding) bool {
+		if cgroup == 60 {
+			atWrite = e.link("10.0.0.5")
+		}
+		return false
+	}
+	if err := e.refresh(netnsPod("b", 60, 102, "10.0.0.5")); !errors.Is(err, errInjected) {
+		t.Fatalf("want the failed unbind reported, got %v", err)
+	}
+	if atWrite != "" {
+		t.Fatalf("10.0.0.5 -> %q while pod a was still bound", atWrite)
+	}
+	// The unbind failed: pod a lingers and the IP still has no entry.
+	if got := e.link("10.0.0.5"); got != "" {
+		t.Fatalf("10.0.0.5 -> %q although pod a's binding remains", got)
+	}
+	e.maps.failDelete = nil
+	if err := e.refresh(netnsPod("b", 60, 102, "10.0.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.link("10.0.0.5"); got != "/var/run/netns/cni-b" {
+		t.Fatalf("10.0.0.5 -> %q after pod a was unbound", got)
+	}
+}
+
+func TestNetNSLinkUnknownNamespaceRemovesStaleEntry(t *testing.T) {
+	e := newNetNSEnv(t)
+	e.netns("cni-a", 101, "10.0.0.5")
+	if err := e.links.Sync([]Pod{netnsPod("a", 50, 101, "10.0.0.5")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Pod b claims the IP but its namespace is not known yet.
+	var atWrite string
+	e.maps.failWhen = func(cgroup uint64, _ Binding) bool {
+		if cgroup == 60 {
+			atWrite = e.link("10.0.0.5")
+		}
+		return false
+	}
+	if err := e.refresh(netnsPod("b", 60, 0, "10.0.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	if atWrite != "" || e.link("10.0.0.5") != "" {
+		t.Fatalf("10.0.0.5 -> %q when pod b was bound", atWrite)
+	}
+}
+
+func TestNetNSLinkUncheckableClaimantMeansNoEntry(t *testing.T) {
+	e := newNetNSEnv(t)
+	e.netns("cni-a", 101, "10.0.0.5")
+	e.netns("cni-b", 102, "10.0.0.5")
+	e.ops.addrErr = map[uint64]error{101: errors.New("injected")}
+	if err := e.links.Sync([]Pod{netnsPod("a", 50, 101, "10.0.0.5"), netnsPod("b", 60, 102, "10.0.0.5")}, nil); err == nil {
+		t.Fatal("want the Addrs error reported")
+	}
+	if got := e.link("10.0.0.5"); got != "" {
+		t.Fatalf("10.0.0.5 -> %q although pod a could not be checked", got)
+	}
+}
+
+func TestNetNSLinkNamedDirFailureInvalidates(t *testing.T) {
+	e := newNetNSEnv(t)
+	e.netns("cni-a", 101, "10.0.0.5")
+	e.netns("cni-c", 103, "10.0.0.7")
+	if err := e.links.Sync([]Pod{netnsPod("a", 50, 101, "10.0.0.5"), netnsPod("c", 70, 103, "10.0.0.7")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	notes := filepath.Join(e.links.Dir, "notes")
+	if err := os.WriteFile(notes, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Reading the named namespaces fails (not a directory).
+	e.links.NamedDir = filepath.Join(e.named, "cni-a")
+	if err := e.links.Add([]Pod{netnsPod("b", 60, 102, "10.0.0.5")}, nil); err == nil {
+		t.Fatal("want the read error reported")
+	}
+	if e.link("10.0.0.5") != "" || e.link("10.0.0.7") == "" {
+		t.Fatalf("Add: 10.0.0.5 -> %q, 10.0.0.7 -> %q; want only the claimed IP removed", e.link("10.0.0.5"), e.link("10.0.0.7"))
+	}
+	if err := e.links.Sync(nil, nil); err == nil {
+		t.Fatal("want the read error reported")
+	}
+	if e.link("10.0.0.7") != "" {
+		t.Fatal("Sync kept an entry it could not check")
+	}
+	if _, err := os.Stat(notes); err != nil {
+		t.Fatal("removed a file that is not a link")
+	}
+}
+
+func TestNetNSLinkBeforeBindDoesNotBlockOwner(t *testing.T) {
+	e := newNetNSEnv(t)
+	e.netns("cni-a", 101, "10.0.0.5")
+	if err := e.refresh(netnsPod("a", 50, 101, "10.0.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	blocked := false
+	e.rec.BeforeBind = func(bound, departing []Pod) {
+		done := make(chan struct{})
+		go func() {
+			e.rec.Owner(50)
+			e.rec.States()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			blocked = true
+		}
+	}
+	if err := e.refresh(netnsPod("a", 50, 101, "10.0.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	if blocked {
+		t.Fatal("Owner waited for BeforeBind")
 	}
 }
