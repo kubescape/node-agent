@@ -232,6 +232,7 @@ func TestSyslogExporter_ReconnectsTCP(t *testing.T) {
 
 	syslogExp := InitSyslogExporter("")
 	require.NotNil(t, syslogExp)
+	syslogExp.reconnectCooldown = 10 * time.Millisecond
 
 	ev := &hostfimsensor.FimEventImpl{
 		Path:      "/etc/hosts",
@@ -316,6 +317,7 @@ func TestSyslogExporter_StalledTCPReceiver(t *testing.T) {
 	syslogExp := InitSyslogExporter("")
 	require.NotNil(t, syslogExp)
 	syslogExp.writeTimeout = 40 * time.Millisecond
+	syslogExp.reconnectCooldown = 10 * time.Millisecond
 
 	largeEv := &hostfimsensor.FimEventImpl{
 		Path:      "/" + strings.Repeat("a", 512*1024),
@@ -436,6 +438,7 @@ func TestSyslogExporter_ConcurrentReconnectsTCP(t *testing.T) {
 	syslogExp := InitSyslogExporter("")
 	require.NotNil(t, syslogExp)
 	syslogExp.writeTimeout = 100 * time.Millisecond
+	syslogExp.reconnectCooldown = 10 * time.Millisecond
 
 	ev := &hostfimsensor.FimEventImpl{
 		Path:      "/etc/shadow",
@@ -476,4 +479,103 @@ func TestSyslogExporter_ConcurrentReconnectsTCP(t *testing.T) {
 			return false
 		}
 	}, 3*time.Second, 50*time.Millisecond)
+}
+
+func TestSyslogExporter_UnreachableTCPBatchDoesNotBlock(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+
+	t.Setenv("SYSLOG_HOST", addr)
+	t.Setenv("SYSLOG_PROTOCOL", "tcp")
+	syslogExp := InitSyslogExporter("")
+	require.NotNil(t, syslogExp)
+
+	// Accept and immediately close to ensure the port becomes unreachable once ln closes.
+	if c, acceptErr := ln.Accept(); acceptErr == nil {
+		_ = c.Close()
+	}
+	_ = ln.Close()
+
+	batch := make([]hostfimsensor.FimEvent, 1000)
+	for i := range batch {
+		batch[i] = &hostfimsensor.FimEventImpl{
+			Path:      "/etc/passwd",
+			EventType: hostfimsensor.FimEventTypeChange,
+			Timestamp: time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+			HostName:  "worker-1",
+		}
+	}
+
+	start := time.Now()
+	syslogExp.SendFimAlerts(batch)
+	assert.Less(t, time.Since(start), 500*time.Millisecond, "1000-event batch during outage must bail out after first failure")
+}
+
+func TestSyslogExporter_NonUTF8Path(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	addr := ln.Addr().String()
+
+	frames := make(chan string, 4)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				for {
+					lenPrefix, err := r.ReadString(' ')
+					if err != nil {
+						return
+					}
+					n, err := strconv.Atoi(strings.TrimSpace(lenPrefix))
+					if err != nil {
+						return
+					}
+					buf := make([]byte, n)
+					if _, err := io.ReadFull(r, buf); err != nil {
+						return
+					}
+					frames <- string(buf)
+				}
+			}(conn)
+		}
+	}()
+
+	t.Setenv("SYSLOG_HOST", addr)
+	t.Setenv("SYSLOG_PROTOCOL", "tcp")
+	syslogExp := InitSyslogExporter("")
+	require.NotNil(t, syslogExp)
+
+	syslogExp.SendFimAlerts([]hostfimsensor.FimEvent{
+		&hostfimsensor.FimEventImpl{
+			Path:      "/tmp/bad-\xff\xfe-path",
+			EventType: hostfimsensor.FimEventTypeCreate,
+			Timestamp: time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+			HostName:  "worker-1",
+		},
+		&hostfimsensor.FimEventImpl{
+			Path:      "/etc/passwd",
+			EventType: hostfimsensor.FimEventTypeChange,
+			Timestamp: time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+			HostName:  "worker-1",
+		},
+	})
+
+	var received []string
+	for i := 0; i < 2; i++ {
+		select {
+		case frame := <-frames:
+			received = append(received, frame)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for frame %d", i+1)
+		}
+	}
+	assert.Contains(t, received[0], `/tmp/bad-\xff\xfe-path`)
+	assert.Contains(t, received[1], `/etc/passwd`)
 }
