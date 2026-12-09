@@ -2103,18 +2103,20 @@ sourced policy, and the failure is reported.
 
 The storage wait (61 probes 5 s apart, so 5 min of retry delays plus each
 probe's own time; there is no overall deadline) runs alongside; node-agent
-waits for it before the dynamic watcher starts. If it gives up, node-agent closes the sandbox policy service (as on a container
-watcher failure) and exits with code 1. A shutdown signal during the wait
-goes straight to the normal shutdown. The seccomp profile watcher and the
-dynamic watcher start once storage is ready, and the container profile
+waits for it before the dynamic watcher starts. If it gives up, node-agent
+closes the sandbox policy service (as on a container watcher failure) and
+exits with code 1. A shutdown signal during the wait goes straight to the
+normal shutdown. The seccomp profile watcher and the dynamic watcher start
+once storage is ready, and the container profile
 queue holds its items until then (a retry would spend their retry budget;
 while it holds, items past its size bound are evicted oldest first, as when
 storage fails);
 the other components that use storage (SBOMs, the profile cache) run with
-their storage calls failing, as during a storage restart. Exiting when the wait gives up deregisters the gate
-until node-agent restarts: with `required_plugins`, the node refuses creates
-in that gap (fail closed). With the feature off, node-agent waits for storage
-before anything starts, as before.
+their storage calls failing, as during a storage restart. Exiting when the
+wait gives up deregisters the gate until node-agent restarts: with
+`required_plugins`, the node refuses creates in that gap (fail closed). With
+the feature off, node-agent waits for storage before anything starts, as
+before.
 
 Provisioning options (check your provider's and autoscaler's documentation
 for your version):
