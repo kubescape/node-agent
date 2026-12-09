@@ -1309,10 +1309,17 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	// ones it records: their cgroups are never proven, whatever their
 	// sandbox classifies now (Unselected or not start-gated included), and
 	// their pods stay Faulted, which reportSandbox may have forgotten or
-	// dropped (a failed Synchronize keeps the records too).
+	// dropped (a failed Synchronize keeps the records too): an Unselected
+	// sibling sandbox of the same pod, classified from a newer snapshot,
+	// drops the pod's status after a refused one wrote it (CodeRabbit
+	// #1258). A kept record wins over a new one, as at commit.
 	kept := p.listedSyncRefused(listed)
 	for _, pod := range pods {
-		if r, ok := kept[pod.GetId()]; ok {
+		r, ok := kept[pod.GetId()]
+		if !ok {
+			r, ok = refused[pod.GetId()]
+		}
+		if ok {
 			p.setStatus(pod, r.class, StateFaulted, syncRefusedStatus(r.reason))
 		}
 	}
