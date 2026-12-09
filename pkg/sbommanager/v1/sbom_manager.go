@@ -1244,13 +1244,15 @@ func packageVersion(name string) string {
 	return "unknown"
 }
 
-var offendingChars = regexp.MustCompile("[@:/ ._]")
+// offendingChars matches everything a DNS-1123 label may not contain. It is
+// applied after lowercasing, so no uppercase reaches it.
+var offendingChars = regexp.MustCompile("[^a-z0-9-]")
 
+// sanitize turns s into a DNS-1123 label. labelsFromImageID drops any label
+// that still fails validation, so this has to lowercase (an image tag such as
+// v1.0-RC1 may contain uppercase) and trim every leading and trailing dash
+// (v1_. becomes v1--, and truncation at 63 can land on a run of dashes).
 func sanitize(s string) string {
-	s2 := truncate.Truncate(offendingChars.ReplaceAllString(s, "-"), 63, "", truncate.PositionEnd)
-	// remove trailing dash
-	if len(s2) > 0 && s2[len(s2)-1] == '-' {
-		return s2[:len(s2)-1]
-	}
-	return s2
+	s2 := truncate.Truncate(offendingChars.ReplaceAllString(strings.ToLower(s), "-"), 63, "", truncate.PositionEnd)
+	return strings.Trim(s2, "-")
 }
