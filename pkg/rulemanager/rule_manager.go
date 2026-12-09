@@ -234,8 +234,25 @@ func (rm *RuleManager) startRuleManager(container *containercollection.Container
 		return
 	}
 
-	sharedData, err := rm.waitForSharedContainerData(container.Runtime.ContainerID)
+	// Stop waiting once the container is removed (done is closed), like the
+	// SbomManager and MalwareManager waits: a short-lived container can be gone
+	// before its shared data lands, and then there is nothing left to monitor.
+	ctx, cancel := context.WithCancel(rm.ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	sharedData, err := rm.waitForSharedContainerData(ctx, container.Runtime.ContainerID)
 	if err != nil {
+		if ctx.Err() != nil {
+			logger.L().Debug("RuleManager - container removed before its shared data arrived",
+				helpers.String("container ID", container.Runtime.ContainerID))
+			return
+		}
 		logger.L().Error("RuleManager - failed to get shared container data", helpers.Error(err))
 		return
 	}

@@ -28,7 +28,11 @@ struct user_msghdr {
   struct iovec *msg_iov;
   size_t msg_iovlen;
 };
+struct pt_regs {
+  int unused;
+};
 #define SEC(x)
+#define BPF_KSYSCALL(name, args...) name(struct pt_regs *ctx, ##args)
 #define BPF_ANY 0
 #define BPF_MAP_TYPE_PERCPU_ARRAY 1
 #define __noinline __attribute__((noinline))

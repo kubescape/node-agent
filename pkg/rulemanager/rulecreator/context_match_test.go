@@ -132,7 +132,8 @@ func TestRuleMatchesContext(t *testing.T) {
 		},
 
 		// The ci context: a one-job CI runner, such as a GitHub-hosted runner.
-		// It is additive: a ci event also runs the host and container rules.
+		// Only context:ci matches it: a host or container rule runs there
+		// only when it also carries context:ci.
 		{
 			name:     "ci tag matches ci context",
 			rule:     typesv1.Rule{Tags: []string{"context:ci"}},
@@ -140,14 +141,32 @@ func TestRuleMatchesContext(t *testing.T) {
 			expected: true,
 		},
 		{
-			name:     "host tag matches ci context",
+			name:     "host tag does not match ci context",
 			rule:     typesv1.Rule{Tags: []string{"context:host"}},
+			context:  contextdetection.CI,
+			expected: false,
+		},
+		{
+			name:     "container tag does not match ci context",
+			rule:     typesv1.Rule{Tags: []string{"context:container"}},
+			context:  contextdetection.CI,
+			expected: false,
+		},
+		{
+			name:     "ci+host tags match ci context",
+			rule:     typesv1.Rule{Tags: []string{"context:ci", "context:host"}},
 			context:  contextdetection.CI,
 			expected: true,
 		},
 		{
-			name:     "container tag matches ci context",
-			rule:     typesv1.Rule{Tags: []string{"context:container"}},
+			name:     "ci+host tags match host context",
+			rule:     typesv1.Rule{Tags: []string{"context:ci", "context:host"}},
+			context:  contextdetection.Host,
+			expected: true,
+		},
+		{
+			name:     "ci+container tags match ci context",
+			rule:     typesv1.Rule{Tags: []string{"context:ci", "context:container"}},
 			context:  contextdetection.CI,
 			expected: true,
 		},

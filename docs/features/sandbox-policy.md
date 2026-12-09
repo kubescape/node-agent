@@ -2099,28 +2099,30 @@ container). node-agent compares the process start from the host's
 `/proc/<pid>/stat` (field 22, starttime, time since boot) with the boot
 clock (`CLOCK_BOOTTIME`) read when the service started, so a wall-clock step
 does not change the result; if the read fails, the container is treated as
-possibly holding pins. Any
-other container gets its plan at once without the sourced policies, so its source-free policies, `Strict`
-included, apply immediately, and the sourced ones are reported failed. A
+possibly holding pins. Any other container gets its plan at once without the
+sourced policies, so its source-free policies, `Strict` included, apply
+immediately, and the sourced ones are reported failed. A
 refresh once storage is ready installs the full plan. A later storage
 outage: a container this process already bound keeps the policy's last
 compiled rules, a new one gets its plan without the sourced policy, and the
 failure is reported.
 
 The storage wait (61 probes, each bounded to 4 s, with 5 s between them: at
-most about 9 min) runs alongside; node-agent
-waits for it before the dynamic watcher starts. If it gives up, node-agent closes the sandbox policy service (as on a container
-watcher failure), flushes its telemetry, and exits with code 1. A shutdown signal during the wait
-goes straight to the normal shutdown. The seccomp profile watcher and the
-dynamic watcher start once storage is ready, and the container profile
+most about 9 min) runs alongside; node-agent waits for it before the dynamic
+watcher starts. If it gives up, node-agent closes the sandbox policy service
+(as on a container watcher failure), flushes its telemetry, and exits with
+code 1. A shutdown signal during the wait goes straight to the normal
+shutdown. The seccomp profile watcher and the dynamic watcher start once
+storage is ready, and the container profile
 queue holds its items until then (a retry would spend their retry budget;
 while it holds, items past its size bound are evicted oldest first, as when
 storage fails);
 the other components that use storage (SBOMs, the profile cache) run with
-their storage calls failing, as during a storage restart. Exiting when the wait gives up deregisters the gate
-until node-agent restarts: with `required_plugins`, the node refuses creates
-in that gap (fail closed). With the feature off, node-agent waits for storage
-before anything starts, as before.
+their storage calls failing, as during a storage restart. Exiting when the
+wait gives up deregisters the gate until node-agent restarts: with
+`required_plugins`, the node refuses creates in that gap (fail closed). With
+the feature off, node-agent waits for storage before anything starts, as
+before.
 
 Provisioning options (check your provider's and autoscaler's documentation
 for your version):
@@ -2168,8 +2170,10 @@ Each start with the fence active:
      graph, is the host bpffs: `/host/sys/fs/bpf` is bpffs and both have the
      same `st_dev`;
    - its `/run`, where IG keeps the per-boot record (below), is the host
-     `/run`: `/run` and `/host/run` have the same `st_dev` (a tmpfs has no
-     type to check, so the same filesystem is the whole test).
+     `/run`: `/run` and `/host/run` have the same `st_dev` and `st_ino` (a
+     tmpfs has no type to check, so the test is the same directory: the
+     same filesystem alone would also pass a directory of the host `/run`
+     mounted as the container's `/run`).
 
    If either fails (the host had no bpffs at `/sys/fs/bpf` when the
    container started, so node-agent's validator mounted a private one

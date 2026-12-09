@@ -91,7 +91,7 @@ func TestWaitForSharedContainerData_HostResolves(t *testing.T) {
 	rm.objectCache = objCache
 
 	start := time.Now()
-	data, err := rm.waitForSharedContainerData(armotypes.HostContainerID)
+	data, err := rm.waitForSharedContainerData(t.Context(), armotypes.HostContainerID)
 
 	require.NoError(t, err)
 	require.NotNil(t, data)

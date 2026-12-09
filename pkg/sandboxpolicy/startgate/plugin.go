@@ -452,15 +452,17 @@ func (c *ConnTracker) Lost(epoch uint64) {
 
 // Refused records a handler's refusal (Configure or Synchronize) on
 // connection epoch as the last error; that connection's close (Closed)
-// then keeps it. A refusal from an epoch older than the last refused one
-// (a late handler) changes nothing: the newest refusal is kept.
+// then keeps it. A refusal from an epoch older than the last refused one,
+// or than the last registered one (a late handler), changes nothing: the
+// newest refusal is kept, and a registration's clearing of refusedEpoch
+// does not let an older connection's refusal back in as the last error.
 func (c *ConnTracker) Refused(epoch uint64, err error) {
 	if err == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if epoch < c.refusedEpoch {
+	if epoch < c.refusedEpoch || epoch < c.epoch {
 		return
 	}
 	c.lastErr, c.refusedEpoch = err.Error(), epoch

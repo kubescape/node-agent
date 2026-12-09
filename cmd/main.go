@@ -757,7 +757,7 @@ func main() {
 	// straight to the shutdown below.
 	sig, storageErr := awaitStorage(storageReady, shutdown)
 	if storageErr != nil {
-		logger.L().Ctx(ctx).Error("error creating the storage client", helpers.Error(storageErr))
+		logger.L().Ctx(ctx).Error("storage was not ready in time", helpers.Error(storageErr))
 		closeSandbox()
 		// os.Exit skips the deferred OTEL shutdown: flush the error first.
 		flushOTEL()

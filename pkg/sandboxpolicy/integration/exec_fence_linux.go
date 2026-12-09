@@ -219,22 +219,24 @@ var fenceStatID = func(path string) ([2]uint64, error) {
 // marker) under /run/kubescape/fence-enrollment-v1/ in the child's view, and
 // a /run private to the container loses them at every restart, so each
 // restart would find an unrecorded graph and end orphaned. /run is a tmpfs,
-// which has no type to check, so the test is the same filesystem (st_dev)
-// only. With hostRoot "/" the paths are the same.
+// which has no type to check, so the test is the same directory (device and
+// inode): a /run bound from a subdirectory of the host /run, or from any
+// directory on that tmpfs, has the same device but is not the host /run
+// (FU-S6-2, as agentLockHostRun). With hostRoot "/" the paths are the same.
 func execFenceHostView(hostRoot, viewRoot, runView string) error {
 	if err := execFenceHostBPF(hostRoot, viewRoot); err != nil {
 		return err
 	}
 	hostRun := filepath.Join(hostRoot, "run")
-	hostDev, err := fenceStatDev(hostRun)
+	hostID, err := fenceStatID(hostRun)
 	if err != nil {
 		return fmt.Errorf("cannot verify the host /run at %s: %w", hostRun, err)
 	}
-	viewDev, err := fenceStatDev(runView)
+	viewID, err := fenceStatID(runView)
 	if err != nil {
 		return fmt.Errorf("cannot verify the container /run at %s: %w", runView, err)
 	}
-	if hostDev != viewDev {
+	if hostID != viewID {
 		return fmt.Errorf("container %s is not the host /run (%s): the per-boot fence record would be lost at every restart", runView, hostRun)
 	}
 	return nil

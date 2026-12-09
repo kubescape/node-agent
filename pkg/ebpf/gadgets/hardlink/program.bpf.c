@@ -5,6 +5,7 @@
 // Check https://man7.org/linux/man-pages/man7/bpf-helpers.7.html to learn
 // more about different available helpers
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
 
 // Inspektor Gadget buffer
 #include <gadget/buffer.h>
@@ -35,8 +36,11 @@ GADGET_TRACER_MAP(events, 1024 * 256);
 GADGET_TRACER(hardlink, events, event);
 
 #ifndef __TARGET_ARCH_arm64
-SEC("tracepoint/syscalls/sys_enter_link")
-int enter_link(struct syscall_trace_enter *ctx)
+// A kprobe on the syscall function, not the syscalls:sys_enter_* tracepoint:
+// on some kernels BPF on the enter tracepoint of a syscall that reads user
+// memory runs only on one CPU. See docs/features/syscall-enter-ksyscall.md.
+SEC("kprobe/sys_link")
+int BPF_KSYSCALL(enter_link, const char *oldpath, const char *newpath)
 {
     // if (gadget_should_discard_data_current()) {
     //     return 0;
@@ -52,7 +56,7 @@ int enter_link(struct syscall_trace_enter *ctx)
     gadget_process_populate(&event->proc);
 
     // Validate the oldpath and newpath.
-    if ((void *)ctx->args[0] == NULL || (void *)ctx->args[1] == NULL) {
+    if (oldpath == NULL || newpath == NULL) {
         gadget_discard_buf(event);
         return 0;
     }
@@ -60,13 +64,13 @@ int enter_link(struct syscall_trace_enter *ctx)
     size_t oldpath_len = 0;
     size_t newpath_len = 0;
 
-    oldpath_len = bpf_probe_read_user_str(&event->oldpath, sizeof(event->oldpath), (void *)ctx->args[0]);
+    oldpath_len = bpf_probe_read_user_str(&event->oldpath, sizeof(event->oldpath), oldpath);
     if(oldpath_len <= 0) {
         gadget_discard_buf(event);
         return 0;
     }
 
-    newpath_len = bpf_probe_read_user_str(&event->newpath, sizeof(event->newpath), (void *)ctx->args[1]);
+    newpath_len = bpf_probe_read_user_str(&event->newpath, sizeof(event->newpath), newpath);
     if(newpath_len <= 0) {
         gadget_discard_buf(event);
         return 0;
@@ -83,8 +87,12 @@ int enter_link(struct syscall_trace_enter *ctx)
 }
 #endif
 
-SEC("tracepoint/syscalls/sys_enter_linkat")
-int enter_linkat(struct syscall_trace_enter *ctx)
+// A kprobe on the syscall function, not the syscalls:sys_enter_* tracepoint:
+// on some kernels BPF on the enter tracepoint of a syscall that reads user
+// memory runs only on one CPU. See docs/features/syscall-enter-ksyscall.md.
+SEC("kprobe/sys_linkat")
+int BPF_KSYSCALL(enter_linkat, int olddfd, const char *oldpath, int newdfd,
+                 const char *newpath)
 {
     // if (gadget_should_discard_data_current()) {
     //     return 0;
@@ -99,8 +107,8 @@ int enter_linkat(struct syscall_trace_enter *ctx)
     // Populate the process data into the event.
     gadget_process_populate(&event->proc);
 
-    // Validate the oldpath and newpath (args[1] and args[3]).
-    if ((void *)ctx->args[1] == NULL || (void *)ctx->args[3] == NULL) {
+    // Validate the oldpath and newpath.
+    if (oldpath == NULL || newpath == NULL) {
         gadget_discard_buf(event);
         return 0;
     }
@@ -108,13 +116,13 @@ int enter_linkat(struct syscall_trace_enter *ctx)
     size_t oldpath_len = 0;
     size_t newpath_len = 0;
 
-    oldpath_len = bpf_probe_read_user_str(&event->oldpath, sizeof(event->oldpath), (void *)ctx->args[1]);
+    oldpath_len = bpf_probe_read_user_str(&event->oldpath, sizeof(event->oldpath), oldpath);
     if(oldpath_len <= 0) {
         gadget_discard_buf(event);
         return 0;
     }
 
-    newpath_len = bpf_probe_read_user_str(&event->newpath, sizeof(event->newpath), (void *)ctx->args[3]);
+    newpath_len = bpf_probe_read_user_str(&event->newpath, sizeof(event->newpath), newpath);
     if(newpath_len <= 0) {
         gadget_discard_buf(event);
         return 0;

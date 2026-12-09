@@ -4,15 +4,20 @@ BINARY_NAME=node-agent
 # Release images are built for linux/amd64 and linux/arm64 by
 # .github/workflows/pr-merged.yaml when a PR labeled "release" merges.
 IMAGE?=quay.io/kubescape/$(BINARY_NAME)
-# GADGETS are pulled unmodified from upstream IG. trace_open is intentionally NOT
-# here: it is vendored and built from source (see BUILT_GADGETS) so the fpath
-# resolver can resolve relative opens against their dirfd/cwd.
-GADGETS=advise_seccomp trace_capabilities trace_dns trace_exec
+# GADGETS are pulled unmodified from upstream IG. trace_open and trace_exec are
+# intentionally NOT here: they are vendored and built from source (see
+# BUILT_GADGETS). trace_open so the fpath resolver can resolve relative opens
+# against their dirfd/cwd; both so their syscall enter side is a kprobe, not a
+# syscalls:sys_enter_* tracepoint (docs/features/syscall-enter-ksyscall.md).
+GADGETS=advise_seccomp trace_capabilities trace_dns
 VERSION=v0.57.0
 KUBESCAPE_GADGETS=bpf enforce_file enforce_network enforce_privilege exit fork hardlink http iouring_new iouring_old kmod network ptrace randomx ssh symlink unshare
 # BUILT_GADGETS are vendored under pkg/ebpf/gadgets and built under their full
 # upstream image name+tag so node-agent's pinned openImageName keeps resolving.
-BUILT_GADGETS=trace_open
+# They have no wasm module and no nested go.mod (TestNoNestedModuleInGadgets):
+# consumers build them from node-agent's module copy, which leaves nested
+# modules out.
+BUILT_GADGETS=trace_exec trace_open
 TAG?=test
 # TAG?=v0.0.1
 # PRODUCT_IMAGES is the enforce_exec shared product image compiled into the
@@ -134,6 +139,6 @@ check-section-images:
 
 gadgets: $(if $(SKIP_PRODUCT_IMAGES),,product-images)
 	$(foreach img,$(KUBESCAPE_GADGETS),$(MAKE) -C ./pkg/ebpf/gadgets/$(img) build IMAGE=$(img) TAG=latest || exit 1;)
-	$(foreach img,$(BUILT_GADGETS),$(MAKE) -C ./pkg/ebpf/gadgets/$(img) build IMAGE=ghcr.io/inspektor-gadget/gadget/$(img) TAG=$(VERSION);)
+	$(foreach img,$(BUILT_GADGETS),$(MAKE) -C ./pkg/ebpf/gadgets/$(img) build IMAGE=ghcr.io/inspektor-gadget/gadget/$(img) TAG=$(VERSION) || exit 1;)
 	$(foreach img,$(GADGETS),sudo ig image pull ghcr.io/inspektor-gadget/gadget/$(img):$(VERSION);)
 	sudo ig image export $(foreach img,$(GADGETS) $(BUILT_GADGETS),ghcr.io/inspektor-gadget/gadget/$(img):$(VERSION)) $(foreach img,$(KUBESCAPE_GADGETS),$(img):latest) $(if $(SKIP_PRODUCT_IMAGES),,$(PRODUCT_IMAGES)) tracers.tar
