@@ -142,8 +142,15 @@ func (cw *ContainerWatcher) containerCallbackAsync(notif containercollection.Pub
 			helpers.String("ContainerImageDigest", notif.Container.Runtime.ContainerImageDigest),
 			helpers.String("ContainerImageName", notif.Container.Runtime.ContainerImageName))
 		cw.metrics.ReportContainerStop()
+		if utils.IsNestedContainer(notif.Container) {
+			utils.UnmarkNestedContainer(notif.Container)
+			if cur := cw.containerCollection.GetContainer(notif.Container.Runtime.ContainerID); cur != nil && cur != notif.Container {
+				// A new instance of the same nested container (a restart)
+				// is monitored already: the data is its.
+				return
+			}
+		}
 		cw.objectCache.K8sObjectCache().DeleteSharedContainerData(notif.Container.Runtime.ContainerID)
-		utils.UnmarkNestedContainer(notif.Container)
 	}
 }
 

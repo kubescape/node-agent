@@ -15,22 +15,22 @@ import (
 // receivers that learn or scan per container (profiles, SBOM, malware, network
 // streams) skip it.
 //
-// The marker is kept per container object, so a container that is registered
-// again with the same ID is a new entry. It stays for a grace period after the
-// container is removed, so receivers that handle the remove event after the
-// container watcher still see the container as nested.
+// The marker is kept per container object, so an instance of a container that
+// is registered again with the same ID (a restart) is a new entry, and both
+// instances are known until the old one's grace period ends. It stays for a
+// grace period after the container is removed, so receivers that handle the
+// remove event after the container watcher still see the container as nested.
 
 const nestedContainerRemovalGrace = 10 * time.Minute
 
 type nestedContainerEntry struct {
-	container *containercollection.Container
 	parentID  string
 	removedAt time.Time
 }
 
 var (
 	nestedContainersMu  sync.RWMutex
-	nestedContainers    = map[string]*nestedContainerEntry{}
+	nestedContainers    = map[*containercollection.Container]*nestedContainerEntry{}
 	nestedContainersNow = time.Now
 )
 
@@ -42,7 +42,7 @@ func MarkNestedContainer(container *containercollection.Container, parentID stri
 	}
 	nestedContainersMu.Lock()
 	defer nestedContainersMu.Unlock()
-	nestedContainers[container.Runtime.ContainerID] = &nestedContainerEntry{container: container, parentID: parentID}
+	nestedContainers[container] = &nestedContainerEntry{parentID: parentID}
 }
 
 // UnmarkNestedContainer starts the removal grace period of a nested container.
@@ -52,7 +52,7 @@ func UnmarkNestedContainer(container *containercollection.Container) {
 	}
 	nestedContainersMu.Lock()
 	defer nestedContainersMu.Unlock()
-	if e := nestedContainers[container.Runtime.ContainerID]; e != nil && e.container == container && e.removedAt.IsZero() {
+	if e := nestedContainers[container]; e != nil && e.removedAt.IsZero() {
 		e.removedAt = nestedContainersNow()
 	}
 }
@@ -63,9 +63,9 @@ func PruneNestedContainers() {
 	nestedContainersMu.Lock()
 	defer nestedContainersMu.Unlock()
 	now := nestedContainersNow()
-	for id, e := range nestedContainers {
+	for c, e := range nestedContainers {
 		if !e.removedAt.IsZero() && now.Sub(e.removedAt) > nestedContainerRemovalGrace {
-			delete(nestedContainers, id)
+			delete(nestedContainers, c)
 		}
 	}
 }
@@ -85,8 +85,8 @@ func NestedContainerParent(container *containercollection.Container) (string, bo
 	}
 	nestedContainersMu.RLock()
 	defer nestedContainersMu.RUnlock()
-	e := nestedContainers[container.Runtime.ContainerID]
-	if e == nil || e.container != container {
+	e := nestedContainers[container]
+	if e == nil {
 		return "", false
 	}
 	return e.parentID, true

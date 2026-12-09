@@ -2,6 +2,7 @@ package containerwatcher
 
 import (
 	"os"
+	"os/exec"
 	"testing"
 
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
@@ -179,4 +180,33 @@ func TestContainerCallbackAsync_NestedContainer_NoAPILookup(t *testing.T) {
 	assert.Nil(t, k8sCache.GetSharedContainerData(nestedTestID))
 	// Other receivers may still handle the remove event.
 	assert.True(t, utils.IsNestedContainer(c))
+}
+
+// docker restart keeps the ID: a new instance is refused while the previous one
+// is in the collection, and the previous instance's remove callback leaves the
+// new instance's shared data alone.
+func TestRegisterNestedContainer_Restart(t *testing.T) {
+	cw, k8sCache, _ := newNestedTestWatcher(t)
+	require.NoError(t, cw.RegisterNestedContainer(nestedTestSpec()))
+	old := cw.containerCollection.GetContainer(nestedTestID)
+
+	// The new instance's init is another live process.
+	sleeper := exec.Command("sleep", "60")
+	require.NoError(t, sleeper.Start())
+	t.Cleanup(func() { _ = sleeper.Process.Kill(); _ = sleeper.Wait() })
+	restarted := nestedTestSpec()
+	restarted.PID = uint32(sleeper.Process.Pid)
+	assert.ErrorIs(t, cw.RegisterNestedContainer(restarted), containerwatcher.ErrNestedPreviousInstance)
+
+	// The termination watch removes the old instance; its callbacks run later.
+	cw.containerCollection.RemoveContainer(nestedTestID)
+	require.NoError(t, cw.RegisterNestedContainer(restarted))
+	current := cw.containerCollection.GetContainer(nestedTestID)
+	require.NotSame(t, old, current)
+	assert.Equal(t, restarted.PID, current.Runtime.ContainerPID)
+
+	cw.containerCallbackAsync(containercollection.PubSubEvent{Type: containercollection.EventTypeRemoveContainer, Container: old})
+	assert.NotNil(t, k8sCache.GetSharedContainerData(nestedTestID), "the new instance keeps its shared data")
+	assert.True(t, utils.IsNestedContainer(current))
+	t.Cleanup(func() { utils.UnmarkNestedContainer(current) })
 }

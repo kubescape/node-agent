@@ -26,6 +26,8 @@ func (cw *ContainerWatcher) RegisterNestedContainer(nested containerwatcher.Nest
 	if nested.PID <= 1 {
 		return fmt.Errorf("nested container %s: invalid PID %d", nested.ContainerID, nested.PID)
 	}
+	cw.nestedMu.Lock()
+	defer cw.nestedMu.Unlock()
 	parent := cw.containerCollection.GetContainer(nested.ParentContainerID)
 	if parent == nil {
 		return fmt.Errorf("nested container %s: parent container %s is not monitored", nested.ContainerID, nested.ParentContainerID)
@@ -34,10 +36,17 @@ func (cw *ContainerWatcher) RegisterNestedContainer(nested containerwatcher.Nest
 		return fmt.Errorf("nested container %s: parent container %s is not a pod container", nested.ContainerID, nested.ParentContainerID)
 	}
 	if existing := cw.containerCollection.GetContainer(nested.ContainerID); existing != nil {
-		if parentID, ok := utils.NestedContainerParent(existing); ok && parentID == nested.ParentContainerID {
+		parentID, ok := utils.NestedContainerParent(existing)
+		if !ok || parentID != nested.ParentContainerID {
+			return fmt.Errorf("nested container %s: already monitored", nested.ContainerID)
+		}
+		if existing.Runtime.ContainerPID == nested.PID {
 			return nil
 		}
-		return fmt.Errorf("nested container %s: already monitored", nested.ContainerID)
+		// A restart keeps the ID. The termination watch of the collection is
+		// keyed by ID and holds the old PID until it sees it exit; a new
+		// instance added before that would be removed with the old one.
+		return fmt.Errorf("nested container %s: %w", nested.ContainerID, containerwatcher.ErrNestedPreviousInstance)
 	}
 	parentData := cw.objectCache.K8sObjectCache().GetSharedContainerData(nested.ParentContainerID)
 	if parentData == nil {
@@ -61,21 +70,18 @@ func (cw *ContainerWatcher) RegisterNestedContainer(nested containerwatcher.Nest
 	container.K8s.ContainerName = name
 
 	utils.PruneNestedContainers()
-	// Shared data and the marker come first: receivers of the add event wait
-	// for the shared data and check the marker.
-	cw.objectCache.K8sObjectCache().SetSharedContainerData(nested.ContainerID, nestedWatchedContainerData(nested.ContainerID, parentData))
+	// The marker comes first: receivers of the add event check it.
 	utils.MarkNestedContainer(container, nested.ParentContainerID)
-
 	cw.containerCollection.AddContainer(container)
 	if cw.containerCollection.GetContainer(nested.ContainerID) != container {
-		// An enricher dropped it (its process is gone), or another
-		// registration won.
+		// An enricher dropped it (its process is gone).
 		utils.UnmarkNestedContainer(container)
-		if cw.containerCollection.GetContainer(nested.ContainerID) == nil {
-			cw.objectCache.K8sObjectCache().DeleteSharedContainerData(nested.ContainerID)
-		}
 		return fmt.Errorf("nested container %s: not added to the container collection", nested.ContainerID)
 	}
+	// Shared data comes after the add: the remove callbacks of a previous
+	// instance of the ID may still run, and they keep the data only once the
+	// new instance is in the collection. Receivers of the add event wait for it.
+	cw.objectCache.K8sObjectCache().SetSharedContainerData(nested.ContainerID, nestedWatchedContainerData(nested.ContainerID, parentData))
 	logger.L().Debug("ContainerWatcher - nested container registered",
 		helpers.String("container ID", nested.ContainerID),
 		helpers.String("parent container ID", nested.ParentContainerID),

@@ -60,8 +60,10 @@ type ContainerWatcher interface {
 	// in, with no API server lookup. Its events reach the tracers and the rule
 	// manager; profile learning, SBOM, malware scans and network streams skip
 	// it (utils.IsNestedContainer). It is removed when its process exits.
-	// Registering the same container again is a no-op. The parent's shared
-	// data must be ready: ErrNestedParentNotReady otherwise, retry later.
+	// Registering the same container (same ID and PID) again is a no-op. The
+	// parent's shared data must be ready, and a previous instance of the same
+	// ID (a restart) must be gone: ErrNestedParentNotReady or
+	// ErrNestedPreviousInstance otherwise, retry later.
 	RegisterNestedContainer(nested NestedContainer) error
 }
 
@@ -86,6 +88,11 @@ type NestedContainer struct {
 // ErrNestedParentNotReady is returned by RegisterNestedContainer while the
 // parent container's shared data is not known yet.
 var ErrNestedParentNotReady = errors.New("parent container data not ready")
+
+// ErrNestedPreviousInstance is returned by RegisterNestedContainer while a
+// previous instance of the container (same ID, another PID) is still
+// monitored: it is removed within about a second of its init process's exit.
+var ErrNestedPreviousInstance = errors.New("previous instance of the container still monitored")
 
 type CustomTracerInitializer interface {
 	NewTracer(

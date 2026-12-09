@@ -66,6 +66,18 @@ func TestNestedContainerUnmarkIgnoresOtherObject(t *testing.T) {
 func resetNestedContainers() {
 	nestedContainersMu.Lock()
 	defer nestedContainersMu.Unlock()
-	nestedContainers = map[string]*nestedContainerEntry{}
+	nestedContainers = map[*containercollection.Container]*nestedContainerEntry{}
 	nestedContainersNow = time.Now
+}
+
+func TestNestedContainerRestartKeepsBothInstances(t *testing.T) {
+	t.Cleanup(resetNestedContainers)
+	old := nestedTestContainer("nested-1")
+	MarkNestedContainer(old, "parent-1")
+	UnmarkNestedContainer(old)
+	restarted := nestedTestContainer("nested-1")
+	MarkNestedContainer(restarted, "parent-1")
+	// The old instance's remove event may still be in flight.
+	assert.True(t, IsNestedContainer(old))
+	assert.True(t, IsNestedContainer(restarted))
 }

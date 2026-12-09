@@ -114,7 +114,10 @@ type ContainerWatcher struct {
 	// (e.g. the HOST_ROOT mount not yet ready) must be retried on the next
 	// notification, not locked in forever the way sync.Once would.
 	hostIdentityMu sync.Mutex
-	cachedHostID   string
+	// nestedMu serializes RegisterNestedContainer: the check of an existing
+	// instance, the marker and the add must not interleave for one ID.
+	nestedMu     sync.Mutex
+	cachedHostID string
 
 	// Cache and state
 	objectCache             objectcache.ObjectCache

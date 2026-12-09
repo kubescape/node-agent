@@ -62,8 +62,10 @@ func (rm *RuleManager) ContainerCallback(notif containercollection.PubSubEvent) 
 	}
 	if utils.IsNestedContainer(notif.Container) {
 		// A nested container carries its parent pod's identity, and its name
-		// may be one of the pod's container names.
-		k8sContainerID = "nested:" + notif.Container.Runtime.ContainerID
+		// may be one of the pod's container names. A restart keeps the ID: the
+		// PID tells the instances apart, so the old one's removal never stops
+		// the new one's monitor.
+		k8sContainerID = fmt.Sprintf("nested:%s:%d", notif.Container.Runtime.ContainerID, notif.Container.ContainerPid())
 	}
 	if original, ok := rm.standaloneRuntimeKeys.Load(notif.Container.Runtime.ContainerID); ok {
 		k8sContainerID = original
@@ -103,7 +105,7 @@ func (rm *RuleManager) ContainerCallback(notif containercollection.PubSubEvent) 
 		}
 
 		rm.trackedContainers.Add(k8sContainerID)
-		if utils.IsNestedContainer(notif.Container) || (!utils.IsHostContainer(notif.Container) && !utils.HasKubernetesPodIdentity(notif.Container)) {
+		if !utils.IsNestedContainer(notif.Container) && !utils.IsHostContainer(notif.Container) && !utils.HasKubernetesPodIdentity(notif.Container) {
 			rm.standaloneRuntimeKeys.Set(notif.Container.Runtime.ContainerID, k8sContainerID)
 		}
 		done := make(chan struct{})
@@ -157,8 +159,12 @@ func (rm *RuleManager) ContainerCallback(notif containercollection.PubSubEvent) 
 			}
 		})
 
-		rm.containerIdToShimPid.Delete(notif.Container.Runtime.ContainerID)
-		rm.containerIdToPid.Delete(notif.Container.Runtime.ContainerID)
+		// A new instance of the same ID (a restarted nested container) may be
+		// tracked already: keep its PIDs.
+		if pid, ok := rm.containerIdToPid.Load(notif.Container.Runtime.ContainerID); !ok || pid == notif.Container.ContainerPid() {
+			rm.containerIdToShimPid.Delete(notif.Container.Runtime.ContainerID)
+			rm.containerIdToPid.Delete(notif.Container.Runtime.ContainerID)
+		}
 	}
 }
 
