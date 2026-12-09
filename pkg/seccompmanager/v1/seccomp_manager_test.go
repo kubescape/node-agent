@@ -1,82 +1,247 @@
 package seccompmanager
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"testing"
 
+	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
 )
 
-//func TestName(t *testing.T) {
-//	sp := v1beta1.SeccompProfile{
-//		TypeMeta: metav1.TypeMeta{
-//			Kind:       "SeccompProfile",
-//			APIVersion: v1beta1.SchemeGroupVersion.String(),
-//		},
-//		ObjectMeta: metav1.ObjectMeta{
-//			Name:      "replicaset-nginx-77b4fdf86c",
-//			Namespace: "default",
-//		},
-//		Spec: v1beta1.SeccompProfileSpec{
-//			Containers: []v1beta1.SingleSeccompProfile{{
-//				Name: "nginx",
-//				Path: "default/replicaset-nginx-77b4fdf86c-nginx.json",
-//			}},
-//		},
-//	}
-//	file, err := os.ReadFile("../../../mocks/testdata/nginx_seccomp_config.json")
-//	assert.NoError(t, err)
-//	err = json.Unmarshal(file, &sp.Spec.Containers[0].Spec)
-//	assert.NoError(t, err)
-//	bytes, err := json.Marshal(sp)
-//	assert.NoError(t, err)
-//	err = os.WriteFile("../../../mocks/testdata/nginx_seccompprofiles.json", bytes, 0644)
-//	assert.NoError(t, err)
-//}
+const testProfilesDir = "/seccomp"
+
+func newTestManager(t *testing.T) *SeccompManager {
+	t.Helper()
+	return &SeccompManager{
+		appFs:              afero.NewMemMapFs(),
+		seccompProfilesDir: testProfilesDir,
+	}
+}
+
+func seccompProfile(namespace, path string) *v1beta1.SeccompProfile {
+	return &v1beta1.SeccompProfile{
+		Name:      "replicaset-nginx-77b4fdf86c",
+		Namespace: namespace,
+		UID:       types.UID("uid-" + namespace),
+		Spec: v1beta1.SeccompProfileSpec{
+			Containers: []v1beta1.SingleSeccompProfile{{
+				Name: "nginx",
+				Path: path,
+				Spec: v1beta1.SingleSeccompProfileSpec{DefaultAction: "SCMP_ACT_ALLOW"},
+			}},
+		},
+	}
+}
+
+// writeFixture creates a file that the object under test must not touch.
+func writeFixture(t *testing.T, fs afero.Fs, path, content string) {
+	t.Helper()
+	require.NoError(t, fs.MkdirAll(filepath.Dir(path), 0755))
+	require.NoError(t, afero.WriteFile(fs, path, []byte(content), 0644))
+}
+
+func assertContent(t *testing.T, fs afero.Fs, path, want string) {
+	t.Helper()
+	got, err := afero.ReadFile(fs, path)
+	require.NoError(t, err, path)
+	assert.Equal(t, want, string(got), path)
+}
+
+func assertNotExist(t *testing.T, fs afero.Fs, path string) {
+	t.Helper()
+	_, err := fs.Stat(path)
+	assert.Truef(t, err != nil, "%s must not exist", path)
+}
 
 func TestSeccompManager(t *testing.T) {
+	const platformProfile = testProfilesDir + "/platform/strict.json"
+	const platformContent = `{"defaultAction":"SCMP_ACT_ERRNO"}`
+
 	tests := []struct {
-		name    string
-		obj     *v1beta1.SeccompProfile
-		path    string
-		wantErr assert.ErrorAssertionFunc
+		name      string
+		namespace string
+		path      string
+		// wantFile is the path on disk, relative to the profiles directory, that Add
+		// writes and Delete removes. Empty means Add must write nothing.
+		wantFile string
+		// mustNotExist lists paths that must not exist after Add.
+		mustNotExist []string
 	}{
 		{
-			name: "create seccomp profile",
-			obj: &v1beta1.SeccompProfile{
-				Name:      "replicaset-nginx-77b4fdf86c",
-				Namespace: "default",
-				Spec: v1beta1.SeccompProfileSpec{
-					Containers: []v1beta1.SingleSeccompProfile{{
-						Name: "nginx",
-						Path: "default/replicaset-nginx-77b4fdf86c-nginx.json",
-					}},
-				},
-			},
-			path:    "default/replicaset-nginx-77b4fdf86c-nginx.json",
-			wantErr: assert.NoError,
+			name:      "path that starts with the namespace is kept where it is",
+			namespace: "default",
+			path:      "default/replicaset-nginx-77b4fdf86c-nginx.json",
+			wantFile:  "default/replicaset-nginx-77b4fdf86c-nginx.json",
+		},
+		{
+			name:      "nested path under the namespace is kept",
+			namespace: "default",
+			path:      "default/sub/dir/profile.json",
+			wantFile:  "default/sub/dir/profile.json",
+		},
+		{
+			name:      "path without the namespace is placed under the namespace",
+			namespace: "tenant-a",
+			path:      "profile.json",
+			wantFile:  "tenant-a/profile.json",
+		},
+		{
+			name:         "path naming another namespace is placed under the object's namespace",
+			namespace:    "tenant-a",
+			path:         "platform/strict.json",
+			wantFile:     "tenant-a/platform/strict.json",
+			mustNotExist: nil, // platformProfile keeps its content, checked below
+		},
+		{
+			name:         "parent traversal hidden behind the namespace is rejected",
+			namespace:    "tenant-a",
+			path:         "tenant-a/../platform/strict.json",
+			mustNotExist: []string{testProfilesDir + "/tenant-a/platform/strict.json"},
+		},
+		{
+			name:         "parent traversal is rejected",
+			namespace:    "tenant-a",
+			path:         "../ks-poc/stand-in",
+			mustNotExist: []string{"/ks-poc/stand-in", "/ks-poc"},
+		},
+		{
+			name:         "deep parent traversal is rejected",
+			namespace:    "tenant-a",
+			path:         "../../../../run/x.json",
+			mustNotExist: []string{"/run/x.json", "/run"},
+		},
+		{
+			name:         "absolute path is rejected",
+			namespace:    "tenant-a",
+			path:         "/etc/passwd",
+			mustNotExist: []string{"/etc/passwd", testProfilesDir + "/etc/passwd", testProfilesDir + "/tenant-a/etc/passwd"},
+		},
+		{
+			name:      "path that cleans to the profiles directory is rejected",
+			namespace: "tenant-a",
+			path:      "sub/..",
+		},
+		{
+			name:      "dot path is rejected",
+			namespace: "tenant-a",
+			path:      ".",
+		},
+		{
+			name:         "path that is only the namespace is rejected",
+			namespace:    "tenant-a",
+			path:         "tenant-a",
+			mustNotExist: []string{testProfilesDir + "/tenant-a"},
+		},
+		{
+			name:         "namespace with parent traversal is rejected",
+			namespace:    "../other",
+			path:         "profile.json",
+			mustNotExist: []string{"/other/profile.json", "/other"},
+		},
+		{
+			name:         "namespace with a slash is rejected",
+			namespace:    "a/b",
+			path:         "profile.json",
+			mustNotExist: []string{testProfilesDir + "/a/b/profile.json", testProfilesDir + "/a"},
+		},
+		{
+			name:         "object without namespace is rejected",
+			namespace:    "",
+			path:         "profile.json",
+			mustNotExist: []string{testProfilesDir + "/profile.json"},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := &SeccompManager{
-				appFs:              afero.NewMemMapFs(),
-				seccompProfilesDir: "/seccomp",
+			s := newTestManager(t)
+			writeFixture(t, s.appFs, platformProfile, platformContent)
+			obj := seccompProfile(tt.namespace, tt.path)
+			wantContent, err := json.Marshal(obj.Spec.Containers[0].Spec)
+			require.NoError(t, err)
+
+			err = s.AddSeccompProfile(obj)
+			if tt.wantFile == "" {
+				assert.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				onDisk := filepath.Join(testProfilesDir, tt.wantFile)
+				assertContent(t, s.appFs, onDisk, string(wantContent))
+				got, err := s.GetSeccompProfile(obj.Name, &tt.wantFile)
+				require.NoError(t, err)
+				assert.Equal(t, obj.Spec.Containers[0].Spec, got.Spec)
 			}
-			err := s.AddSeccompProfile(tt.obj)
-			tt.wantErr(t, err)
-			_, err = s.appFs.Stat(filepath.Join(s.seccompProfilesDir, tt.path))
+			for _, p := range tt.mustNotExist {
+				assertNotExist(t, s.appFs, p)
+			}
+			// the profile of another namespace is never touched
+			assertContent(t, s.appFs, platformProfile, platformContent)
+			// the profiles directory is still a directory and nothing else was written at its root
+			entries, err := afero.ReadDir(s.appFs, testProfilesDir)
+			require.NoError(t, err)
+			for _, e := range entries {
+				assert.Truef(t, e.IsDir(), "%s at the root of the profiles directory must be a namespace directory", e.Name())
+			}
+
+			err = s.DeleteSeccompProfile(obj)
 			assert.NoError(t, err)
-			_, err = s.GetSeccompProfile("replicaset-nginx-77b4fdf86c", &tt.path)
-			assert.NoError(t, err)
-			err = s.DeleteSeccompProfile(tt.obj)
-			tt.wantErr(t, err)
-			_, err = s.appFs.Stat(filepath.Join(s.seccompProfilesDir, tt.path))
+			if tt.wantFile != "" {
+				assertNotExist(t, s.appFs, filepath.Join(testProfilesDir, tt.wantFile))
+			}
+			assertContent(t, s.appFs, platformProfile, platformContent)
+		})
+	}
+}
+
+func TestSeccompManager_GetSeccompProfile_rejectsPathsOutsideProfilesDir(t *testing.T) {
+	const content = `{"defaultAction":"SCMP_ACT_ALLOW"}`
+	for _, path := range []string{"../etc/x.json", "/etc/x.json", "sub/../../etc/x.json", "a/../b.json", ".", "sub/.."} {
+		t.Run(path, func(t *testing.T) {
+			s := newTestManager(t)
+			// files exist outside the directory, where an unchecked join would land,
+			// and where a cleaned ".." element would land
+			writeFixture(t, s.appFs, "/etc/x.json", content)
+			writeFixture(t, s.appFs, testProfilesDir+"/etc/x.json", content)
+			writeFixture(t, s.appFs, testProfilesDir+"/b.json", content)
+			p := path
+			_, err := s.GetSeccompProfile("x", &p)
 			assert.Error(t, err)
 		})
 	}
+}
+
+func TestSeccompManager_GetSeccompProfile_readsNestedPath(t *testing.T) {
+	s := newTestManager(t)
+	writeFixture(t, s.appFs, testProfilesDir+"/default/sub/x.json", `{"defaultAction":"SCMP_ACT_ALLOW"}`)
+	p := "default/sub/x.json"
+	got, err := s.GetSeccompProfile("x", &p)
+	require.NoError(t, err)
+	assert.Equal(t, "SCMP_ACT_ALLOW", string(got.Spec.DefaultAction))
+}
+
+func TestSeccompManager_DeleteSeccompProfile_onlyRemovesFilesInsideNamespaceDir(t *testing.T) {
+	s := newTestManager(t)
+	writeFixture(t, s.appFs, "/etc/x.json", "keep")
+	writeFixture(t, s.appFs, testProfilesDir+"/platform/strict.json", "keep")
+	writeFixture(t, s.appFs, testProfilesDir+"/default/x.json", "remove")
+	obj := seccompProfile("default", "default/x.json")
+	s.profilesPaths.Set(obj.GetUID(), mapset.NewSet(
+		"/etc/x.json", testProfilesDir+"/platform/strict.json", testProfilesDir+"/default/x.json"))
+
+	err := s.DeleteSeccompProfile(obj)
+	assert.Error(t, err)
+	assertContent(t, s.appFs, "/etc/x.json", "keep")
+	assertContent(t, s.appFs, testProfilesDir+"/platform/strict.json", "keep")
+	assertNotExist(t, s.appFs, testProfilesDir+"/default/x.json")
+}
+
+func TestSeccompManager_DeleteSeccompProfile_untrackedObjectIsNoop(t *testing.T) {
+	s := newTestManager(t)
+	assert.NoError(t, s.DeleteSeccompProfile(seccompProfile("default", "default/x.json")))
 }
 
 func Test_getProfilesDir(t *testing.T) {

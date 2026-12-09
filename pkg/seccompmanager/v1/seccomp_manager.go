@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	securejoin "github.com/cyphar/filepath-securejoin"
 	mapset "github.com/deckarep/golang-set/v2"
@@ -48,8 +49,12 @@ func (s *SeccompManager) AddSeccompProfile(sp *v1beta1api.SeccompProfile) error 
 			errs = multierr.Append(errs, fmt.Errorf("seccomp profile path is empty for %s", containerProfile.Name))
 			continue
 		}
-		profilePath := filepath.Join(s.seccompProfilesDir, containerProfile.Path)
-		logger.L().Debug("SeccompManager - adding seccomp profile", helpers.String("name", sp.Name),
+		profilePath, err := s.profilePath(sp.Namespace, containerProfile.Path)
+		if err != nil {
+			errs = multierr.Append(errs, fmt.Errorf("invalid seccomp profile path for %s: %w", containerProfile.Name, err))
+			continue
+		}
+		logger.L().Debug("SeccompManager - adding seccomp profile", helpers.String("namespace", sp.Namespace), helpers.String("name", sp.Name),
 			helpers.String("container", containerProfile.Name), helpers.String("path", profilePath))
 		profileBytes, err := json.Marshal(containerProfile.Spec)
 		if err != nil {
@@ -72,8 +77,19 @@ func (s *SeccompManager) AddSeccompProfile(sp *v1beta1api.SeccompProfile) error 
 
 func (s *SeccompManager) DeleteSeccompProfile(obj *v1beta1api.SeccompProfile) error {
 	uid := obj.GetUID()
+	paths, ok := s.profilesPaths.Load(uid)
+	if !ok {
+		logger.L().Debug("SeccompManager - no profiles tracked for seccomp profile, nothing to delete",
+			helpers.String("namespace", obj.Namespace), helpers.String("name", obj.Name))
+		return nil
+	}
+	namespaceDir := filepath.Join(s.seccompProfilesDir, obj.Namespace)
 	var errs error
-	for _, path := range s.profilesPaths.Get(uid).ToSlice() {
+	for _, path := range paths.ToSlice() {
+		if obj.Namespace == "" || !insideDir(namespaceDir, path) {
+			errs = multierr.Append(errs, fmt.Errorf("refusing to delete %s: outside the profiles directory of namespace %q", path, obj.Namespace))
+			continue
+		}
 		logger.L().Debug("SeccompManager - deleting seccomp profile", helpers.String("path", path))
 		if err := s.appFs.Remove(path); err != nil {
 			errs = multierr.Append(errs, fmt.Errorf("failed to delete seccomp profile: %w", err))
@@ -87,7 +103,11 @@ func (s *SeccompManager) GetSeccompProfile(name string, path *string) (v1beta1.S
 	if path == nil {
 		return v1beta1.SingleSeccompProfile{}, nil
 	}
-	profilePath := filepath.Join(s.seccompProfilesDir, *path)
+	relPath, err := cleanRelativePath(*path)
+	if err != nil {
+		return v1beta1.SingleSeccompProfile{}, fmt.Errorf("invalid seccomp profile path: %w", err)
+	}
+	profilePath := filepath.Join(s.seccompProfilesDir, relPath)
 	logger.L().Debug("SeccompManager - getting seccomp profile", helpers.String("path", profilePath))
 	profileBytes, err := afero.ReadFile(s.appFs, profilePath)
 	if err != nil {
@@ -102,6 +122,54 @@ func (s *SeccompManager) GetSeccompProfile(name string, path *string) (v1beta1.S
 		return v1beta1.SingleSeccompProfile{}, fmt.Errorf("failed to unmarshal seccomp profile: %w", err)
 	}
 	return sp, nil
+}
+
+// cleanRelativePath checks, lexically, that path stays inside the directory it
+// is joined to: it must be relative, non-empty, must not name the directory
+// itself and must not contain a ".." element, not even one that a later Clean
+// would collapse. This matches the rule the API server applies to a pod's
+// seccompProfile.localhostProfile, which the kubelet joins to the same directory.
+func cleanRelativePath(path string) (string, error) {
+	if slices.Contains(strings.Split(path, "/"), "..") {
+		return "", fmt.Errorf("%q contains a parent directory element", path)
+	}
+	cleaned := filepath.Clean(path)
+	if !filepath.IsLocal(cleaned) || cleaned == "." {
+		return "", fmt.Errorf("%q is not a relative path inside the seccomp profiles directory", path)
+	}
+	return cleaned, nil
+}
+
+// profilePath returns where the profile of a container of a SeccompProfile in
+// namespace is stored on disk. Profiles are stored under a directory named after
+// the namespace, so objects of different namespaces cannot write or delete the
+// same file. A path that already starts with the namespace is kept as is, which
+// is the layout producers have used so far (<namespace>/<name>-<container>.json);
+// any other path is placed under the namespace directory.
+func (s *SeccompManager) profilePath(namespace, path string) (string, error) {
+	if namespace == "" {
+		return "", fmt.Errorf("seccomp profile has no namespace")
+	}
+	if strings.Contains(namespace, "/") || !filepath.IsLocal(namespace) || namespace == "." {
+		return "", fmt.Errorf("%q is not a valid namespace", namespace)
+	}
+	rel, err := cleanRelativePath(path)
+	if err != nil {
+		return "", err
+	}
+	if first, rest, _ := strings.Cut(rel, "/"); first == namespace {
+		rel = rest
+	}
+	if rel == "" {
+		return "", fmt.Errorf("%q names the namespace directory, not a profile", path)
+	}
+	return filepath.Join(s.seccompProfilesDir, namespace, rel), nil
+}
+
+// insideDir reports whether path is a file below dir.
+func insideDir(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(rel) && rel != "."
 }
 
 func getProfilesDir() (string, error) {
