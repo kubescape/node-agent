@@ -335,6 +335,11 @@ carries an `http` block on a node that runs the redirect:
 | `preAttachBypass` | Bound pods that may still hold direct connections the redirect would now send to the gateway, because the socket kill could not run for them |
 | `gate` | `not_bound` with no bound pod. `failing_open` while a fail-open window is open, until its direct connections are closed, when a bound pod has posture `allow`. `failing_closed` while the gateway cannot serve and the bound pods have posture `deny`. Otherwise `redirecting` |
 | `nodeControllerDegraded` | The gateway's certificate probe is not answering |
+| `bypass` | Covered bound pods with a `sandbox.kubescape.io/gateway-bypass` annotation and their counts (`entries`, `invalid`, `names`, `namesResolved`, `destinations`, `destinationsDropped`, `forgedAnswers`, `namesOff`), sorted by namespace and pod, at most 64. Omitted when no pod has the annotation |
+| `bypassDropped` | Annotated pods left out of `bypass` past the cap. Omitted when zero |
+
+A change in `bypass` or `bypassDropped` alone does not write the status: the
+list goes out with the next write, at most `StatusHeartbeat` (5 minutes) later.
 
 On a node that does not run the redirect no `http` block is written.
 

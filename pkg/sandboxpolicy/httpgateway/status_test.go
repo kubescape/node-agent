@@ -5,7 +5,9 @@ package httpgateway
 
 import (
 	"fmt"
+	"math"
 	"reflect"
+	"strings"
 	"testing"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -71,5 +73,62 @@ func TestPolicyStatusTruncatesNeedRestart(t *testing.T) {
 	got, truncated := PolicyStatus("p", states, GateStatus{})
 	if len(got.NeedRestart) != api.MaxStatusPodNames || !truncated || got.NeedRestart[0] != "ns/pod-000" || got.Gate != api.HTTPGateNotBound {
 		t.Errorf("%d names, truncated %v, first %q, gate %q", len(got.NeedRestart), truncated, got.NeedRestart[0], got.Gate)
+	}
+}
+
+func TestPolicyBypass(t *testing.T) {
+	other := statePod("b-other-ns", true, PostureAllow, false, "p")
+	other.Pod.Namespace = "aa"
+	states := []PodState{
+		statePod("zz-agent", true, PostureAllow, false, "p"),
+		statePod("agent", true, PostureDeny, false, "p", "q"),
+		other,
+		statePod("no-annotation", true, PostureAllow, false, "p"),
+		statePod("invalid-only", true, PostureAllow, false, "p"),
+		statePod("unbound", false, PostureAllow, true, "p"),
+		statePod("other-policy", true, PostureAllow, false, "q"),
+		statePod("no-counts", true, PostureAllow, false, "p"),
+	}
+	long := strings.Repeat("é", api.MaxBypassNamesOffLength+10)
+	counts := map[string]BypassCounts{
+		"uid-zz-agent":      {Entries: 1, Destinations: 1},
+		"uid-agent":         {Entries: 3, Invalid: 1, Names: 2, NamesResolved: 1, Destinations: 5, Dropped: 2, Forged: math.MaxUint64, NamesOff: long},
+		"uid-b-other-ns":    {Entries: 1},
+		"uid-no-annotation": {},
+		"uid-invalid-only":  {Invalid: 2},
+		"uid-unbound":       {Entries: 1},
+		"uid-other-policy":  {Entries: 1},
+		"uid-gone":          {Entries: 1},
+	}
+	got, dropped := PolicyBypass("p", states, counts)
+	want := []api.HTTPPodBypass{
+		{Namespace: "aa", Pod: "b-other-ns", Entries: 1},
+		{Namespace: "ns", Pod: "agent", Entries: 3, Invalid: 1, Names: 2, NamesResolved: 1, Destinations: 5, DestinationsDropped: 2,
+			ForgedAnswers: math.MaxInt64, NamesOff: strings.Repeat("é", api.MaxBypassNamesOffLength)},
+		{Namespace: "ns", Pod: "invalid-only", Invalid: 2},
+		{Namespace: "ns", Pod: "zz-agent", Entries: 1, Destinations: 1},
+	}
+	if !reflect.DeepEqual(got, want) || dropped != 0 {
+		t.Errorf("got %+v (dropped %d)\nwant %+v", got, dropped, want)
+	}
+	if got, dropped := PolicyBypass("nobody", states, counts); got != nil || dropped != 0 {
+		t.Errorf("a policy with no pod: %+v, %d", got, dropped)
+	}
+	if got, _ := PolicyBypass("p", states, nil); got != nil {
+		t.Errorf("no counts: %+v", got)
+	}
+}
+
+func TestPolicyBypassCap(t *testing.T) {
+	var states []PodState
+	counts := map[string]BypassCounts{}
+	for i := api.MaxStatusBypassPods + 4; i >= 0; i-- {
+		st := statePod(fmt.Sprintf("pod-%03d", i), true, PostureAllow, false, "p")
+		states = append(states, st)
+		counts[st.Pod.UID] = BypassCounts{Entries: 1}
+	}
+	got, dropped := PolicyBypass("p", states, counts)
+	if len(got) != api.MaxStatusBypassPods || dropped != 5 || got[0].Pod != "pod-000" || got[len(got)-1].Pod != fmt.Sprintf("pod-%03d", api.MaxStatusBypassPods-1) {
+		t.Errorf("%d pods, dropped %d, first %q, last %q", len(got), dropped, got[0].Pod, got[len(got)-1].Pod)
 	}
 }

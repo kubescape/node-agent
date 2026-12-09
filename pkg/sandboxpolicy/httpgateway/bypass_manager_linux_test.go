@@ -80,7 +80,17 @@ func TestManagerApplyBypass(t *testing.T) {
 	if err := m.applyBypass(ctx, []PodState{agent}); err == nil || !maps.bypassed(1, "10.96.0.1:443", 0) {
 		t.Errorf("a failed read: %v; the last addresses must stay", err)
 	}
-	// The pod goes: its entries and parsed annotation go.
+	plain := boundState(2, "b", nil)
+	agent.Decision.Policies, plain.Decision.Policies = []PolicyRef{{UID: "p"}}, []PolicyRef{{UID: "p"}}
+	_ = m.applyBypass(ctx, []PodState{agent, plain})
+	if list, dropped := PolicyBypass("p", []PodState{agent, plain}, m.BypassCounts()); len(list) != 1 || list[0].Pod != "pod-a" || list[0].Entries != 1 || list[0].Destinations != int64(len(testKubeAPI)) || dropped != 0 {
+		t.Errorf("status list %+v dropped %d, want only the annotated pod", list, dropped)
+	}
+	// The pod goes: its entries, parsed annotation and status entry go.
+	_ = m.applyBypass(ctx, []PodState{plain})
+	if list, _ := PolicyBypass("p", []PodState{agent, plain}, m.BypassCounts()); list != nil {
+		t.Errorf("status list %+v after the pod went", list)
+	}
 	_ = m.applyBypass(ctx, nil)
 	if len(maps.entries) != 0 || len(m.annotations) != 0 {
 		t.Errorf("entries %v annotations %v after the pod went", maps.entries, m.annotations)
