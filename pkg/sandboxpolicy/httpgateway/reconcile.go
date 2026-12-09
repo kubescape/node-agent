@@ -58,6 +58,8 @@ type Reconciler struct {
 	// Rows is the row lock shared with the health gate (HealthGate.SetRowLock):
 	// every read-modify-write of the bindings map runs under it.
 	Rows *sync.Mutex
+	// BeforeBind receives the pods to be bound before their bindings are written (nil: none).
+	BeforeBind func([]Pod)
 
 	mu      sync.RWMutex
 	nextID  uint32
@@ -185,6 +187,16 @@ func (r *Reconciler) Apply(pods []Pod, nodeRoot string, rotation Rotation, now t
 			owners[c.id] = workloadOf(pod, c.container, id, state.Decision.Policies)
 		}
 		states = append(states, state)
+	}
+
+	if r.BeforeBind != nil {
+		bound := make([]Pod, 0, len(states))
+		for _, st := range states {
+			if st.Decision.Bound {
+				bound = append(bound, st.Pod)
+			}
+		}
+		r.BeforeBind(bound)
 	}
 
 	failed := map[uint32]bool{}

@@ -836,6 +836,7 @@ func sandboxGatewayOptions(g config.SandboxPolicyGatewayConfig, answers *sandbox
 		Gate: httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
 	}
 	out.ProxyNamespace = g.ProxyNamespace
+	out.NetNSUpstream, out.NetNSLinkDir = g.NetnsUpstream, g.NetnsLinkDir
 	// Validated at load; a selector that does not parse matches nothing.
 	if sel, err := labels.Parse(g.ProxyPodSelector); err == nil && !sel.Empty() {
 		out.ProxySelector = sel

@@ -26,7 +26,16 @@ func TestSandboxGatewayDefaults(t *testing.T) {
 		ProxyDeniedCIDRs: []string{}, ExemptCIDRs: []string{},
 		ProbeInterval: 500 * time.Millisecond, ProbeTimeout: 400 * time.Millisecond, HealthyFor: 10 * time.Second, CertificateMargin: 5 * time.Minute,
 		ProxyPodSelector: "app.kubernetes.io/component=sandbox-gateway", ProxyAllowedDestinations: []string{},
+		NetnsLinkDir: "/run/kubescape-sandbox/netns",
 	}, cfg.SandboxPolicyGateway)
+}
+
+func TestSandboxGatewayNetnsKeys(t *testing.T) {
+	cfg, err := loadGatewayConfig(t, `{"kubernetesMode": true, "sandboxPolicyEnabled": true, "sandboxPolicyContainerdSocket": "/run/containerd/containerd.sock",
+		"sandboxPolicyGatewayEnabled": true, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "/run/other/netns"}`)
+	require.NoError(t, err)
+	assert.True(t, cfg.SandboxPolicyGateway.NetnsUpstream)
+	assert.Equal(t, "/run/other/netns", cfg.SandboxPolicyGateway.NetnsLinkDir)
 }
 
 // The list keys are read from the environment when the file omits them.
@@ -92,6 +101,7 @@ func TestSandboxGatewayKeys(t *testing.T) {
 		ProxyDeniedCIDRs: []string{"169.254.169.254", "100.64.0.0/10"}, ExemptCIDRs: []string{}, IPv6: true,
 		ProbeInterval: time.Second, ProbeTimeout: 800 * time.Millisecond, HealthyFor: 30 * time.Second, CertificateMargin: 10 * time.Minute,
 		ProxyPodSelector: "app.kubernetes.io/component=sandbox-gateway", ProxyAllowedDestinations: []string{},
+		NetnsLinkDir: "/run/kubescape-sandbox/netns",
 	}, cfg.SandboxPolicyGateway)
 }
 
@@ -125,6 +135,9 @@ func TestSandboxGatewayRefusals(t *testing.T) {
 		"proxy allows everything":          {`{` + base + `, "sandboxPolicyGatewayProxyAllowedDestinations": ["0.0.0.0/0"]}`, "sandboxPolicyGatewayProxyAllowedDestinations"},
 		"proxy allows metadata":            {`{` + base + `, "sandboxPolicyGatewayProxyAllowedDestinations": ["169.254.169.254:80"]}`, "sandboxPolicyGatewayProxyAllowedDestinations"},
 		"proxy destination by name":        {`{` + base + `, "sandboxPolicyGatewayProxyAllowedDestinations": ["kube-dns:53"]}`, "sandboxPolicyGatewayProxyAllowedDestinations"},
+		"relative netns link dir":          {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "run/netns"}`, "sandboxPolicyGatewayNetnsLinkDir"},
+		"root netns link dir":              {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "/"}`, "sandboxPolicyGatewayNetnsLinkDir"},
+		"unclean netns link dir":           {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "/run/../netns"}`, "sandboxPolicyGatewayNetnsLinkDir"},
 	} {
 		_, err := loadGatewayConfig(t, tc.json)
 		if assert.Error(t, err, name) {

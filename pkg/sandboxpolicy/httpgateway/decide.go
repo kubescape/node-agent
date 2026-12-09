@@ -52,6 +52,8 @@ type Pod struct {
 	NetNS string
 	// NetNSID is the inode of the pod's network namespace (0: not known); DNS answers are attributed by it.
 	NetNSID uint64
+	// IPs are the pod's IPs from its status, linked to its network namespace for the gateway.
+	IPs []netip.Addr
 	// Bypass is the value of BypassAnnotation ("" when absent).
 	Bypass string
 	// DNSServers are the nameservers the pod is configured with; only their answers resolve its bypass names.

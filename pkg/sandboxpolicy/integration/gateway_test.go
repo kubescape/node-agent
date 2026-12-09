@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -126,6 +127,34 @@ func TestGatewayPods(t *testing.T) {
 	}
 	if d := httpgateway.Decide(got[1], "aa11", httpgateway.Rotation{}, metav1.Now().Time); d.Bound || !d.NeedRestart {
 		t.Errorf("batch pod: %+v", d)
+	}
+}
+
+func TestGatewayPodsIPs(t *testing.T) {
+	policies := stubPolicies(t, sandboxpolicy.HTTPPolicyForTest{UID: "p", Namespace: "ns", Generation: 1, PodLabels: map[string]string{"app": "agent"}, Containers: []string{"*"}})
+	withIPs := func(p *corev1.Pod) {
+		p.Status.PodIP = "10.0.0.5"
+		p.Status.PodIPs = []corev1.PodIP{{IP: "10.0.0.5"}, {IP: "fd00::5"}, {IP: "bogus"}}
+	}
+	pods := []*corev1.Pod{
+		gatewayTestPod("one", map[string]string{"app": "agent"}, withIPs),
+		gatewayTestPod("split", map[string]string{"app": "agent"}, withIPs),
+		gatewayTestPod("old", map[string]string{"app": "agent"}, func(p *corev1.Pod) { p.Status.PodIP = "10.0.0.7" }),
+	}
+	containers := []gatewayContainer{
+		{PodUID: "uid-one", Name: "main", CgroupID: 11, PID: 1, NetNS: 401},
+		{PodUID: "uid-one", Name: "side", CgroupID: 12, PID: 2, NetNS: 401},
+		{PodUID: "uid-split", Name: "main", CgroupID: 21, PID: 3, NetNS: 501},
+		{PodUID: "uid-split", Name: "side", CgroupID: 22, PID: 4, NetNS: 502},
+	}
+	got := gatewayPods(pods, nil, policies, containers, nil, "/host/proc", gatewayDNS{})
+	ips := map[string]string{}
+	for _, p := range got {
+		ips[p.Name] = fmt.Sprint(p.IPs)
+	}
+	want := map[string]string{"one": "[10.0.0.5 fd00::5]", "split": "[]", "old": "[10.0.0.7]"}
+	if !reflect.DeepEqual(ips, want) {
+		t.Fatalf("got %v, want %v", ips, want)
 	}
 }
 
