@@ -136,6 +136,15 @@ type Service struct {
 	runtimeClosed bool
 	stopReported  bool
 	subscribed    bool
+	// serviceStart is when Start ran, as time since boot (bootClock; 0:
+	// not started or unreadable), and atStart the container IDs in the
+	// collection when it subscribed (sandboxpolicy.Binding.PreExisting).
+	// Written once in Start, before any refresh.
+	serviceStart time.Duration
+	atStart      map[string]bool
+	// processStart reads when a host process started, as time since boot
+	// (nil: hostProcessStart; tests inject it).
+	processStart  func(pid uint32) (time.Duration, error)
 	closed        bool
 	wake          chan struct{}
 	inputEpoch    atomic.Uint64
@@ -900,13 +909,25 @@ func (s *Service) Start(ctx context.Context) error {
 		}
 		runCtx, cancel := context.WithCancel(ctx)
 		s.cancel, cancelSet = cancel, true
+		if now, err := bootClock(); err == nil {
+			s.serviceStart = now
+		} else {
+			// Every container added later then keeps its pins.
+			logger.L().Warning("sandbox policy: cannot read the boot clock; containers added later are treated as pre-existing", helpers.Error(err))
+		}
 		// The exporter outlives runCtx: verdicts reported while Close
 		// withdraws enforcement must still reach the receivers.
 		exporterCtx, stopExporter := context.WithCancel(context.WithoutCancel(ctx))
 		s.stopExporter = stopExporter
 		if s.options.Containers != nil {
-			s.options.Containers.Subscribe(s, containercollection.ContainerSelector{}, s.ContainerCallback)
+			existing := s.options.Containers.Subscribe(s, containercollection.ContainerSelector{}, s.ContainerCallback)
 			s.subscribed = true
+			s.atStart = make(map[string]bool, len(existing))
+			for _, c := range existing {
+				if c != nil {
+					s.atStart[c.Runtime.ContainerID] = true
+				}
+			}
 		}
 		return runCtx, exporterCtx, nil
 	}()
@@ -1047,6 +1068,43 @@ drain:
 	}()
 	return nil
 }
+
+// markPreExisting sets PreExisting on the bindings of the containers that
+// may hold a previous run's pins. The signal is the collection snapshot at
+// Start (atStart): a container in it is pre-existing. A container added
+// later is new, unless its process started before the service did (a
+// namespace filter re-admitting a running container): both are compared as
+// time since boot (/proc/<pid>/stat starttime against CLOCK_BOOTTIME at
+// Start), so a wall-clock step does not matter. A failed read, a container
+// not found in the collection, or no service start time (before Start, or
+// the boot clock unreadable) counts as pre-existing (keeps the pins).
+func (s *Service) markPreExisting(bindings []sandboxpolicy.Binding) {
+	if len(bindings) == 0 {
+		return
+	}
+	started := s.processStart
+	if started == nil {
+		started = hostProcessStart
+	}
+	fresh := map[string]bool{}
+	// Without a service start time nothing is known to be newer.
+	if s.options.Containers != nil && s.serviceStart > 0 {
+		s.options.Containers.ContainerRange(func(c *containercollection.Container) {
+			if c == nil || s.atStart[c.Runtime.ContainerID] {
+				return
+			}
+			at, err := started(c.Runtime.ContainerPID)
+			if err != nil || at < s.serviceStart {
+				return
+			}
+			fresh[c.Runtime.ContainerID] = true
+		})
+	}
+	for i := range bindings {
+		bindings[i].PreExisting = !fresh[bindings[i].ContainerID]
+	}
+}
+
 func (s *Service) refresh(ctx context.Context) {
 	s.hintMu.Lock()
 	s.listingHints = make(map[policyRevision]struct{})
@@ -1117,6 +1175,7 @@ func (s *Service) refresh(ctx context.Context) {
 				bindings, err = snapshotSelectedBindings(ctx, s.options.Kubernetes, s.options.Containers, s.options.NodeName, selected, view)
 			}
 		}
+		s.markPreExisting(bindings)
 		var pending *sandboxpolicy.BindingPendingError
 		if errors.As(err, &pending) && bindings != nil {
 			err = fmt.Errorf("sandbox binding snapshot partial: %w", err)

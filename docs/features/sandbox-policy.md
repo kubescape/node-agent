@@ -1990,13 +1990,15 @@ replace the refusal as the last error (`startgate.ConnTracker.Closed`).
 that is not `Off`:
 
 - while `Connecting`: condition `StartGateUnavailable` `Unknown`, reason
-  `StartGateConnecting`, naming the runtime and the last error; Ready and
+  `StartGateConnecting`, naming the runtime and the last error with the
+  time it was recorded (`last error (at <UTC time>): ...`); Ready and
   Degraded are unchanged, Strict included. NRI itself admits containers while
   no plugin is connected, unless the runtime's `required_plugins` names the
   gate, so pods created during these at most 30 s start ungated while a Strict
   policy may still report Ready;
 - while `Unavailable`: condition `StartGateUnavailable` `True`, naming the
-  runtime, the last error (cut at 120 characters) and the gaps of a node
+  runtime, the last error (cut at 120 characters, with its time) and the
+  gaps of a node
   without the gate: an early fork or in-place restart is refused adoption (Strict then
   denies the container's execs, Audit misses them), pods created while
   node-agent is down run unenforced until bound, and the runtime's
@@ -2025,7 +2027,11 @@ is reported through `OnError`, never fatal. A changed wanted value is
 patched at once. Retrying the same value waits 1 min; for `ready` the pause
 doubles while the retries keep failing, up to 10 min, while an `unavailable`
 retry always waits 1 min (Strict placement reads the label). A successful
-patch, or a change of the wanted value, starts the pause over. At shutdown
+patch, or a change of the wanted value, starts the pause over. A value this
+run set is patched again every 10 min while it is wanted (not while
+`Connecting`, except a pending retry of a failed patch, as above), so a
+label that another writer changed or removed is put
+back; the merge patch of an unchanged value changes nothing. At shutdown
 (the run context ended) nothing is patched or reported. The patch needs
 `patch` on `nodes` in node-agent's ClusterRole: the test chart (`tests/chart`)
 has it, the kubescape-operator chart needs the separate kubescape/helm-charts
@@ -2053,7 +2059,10 @@ node-agent (which must tolerate the taint) removes it from its own Node:
 - with the gate on: on the gate's first `Connected` in this process, never
   on `Connecting`. While the gate is `Unavailable` the taint stays (fail
   closed), and each entry into `Unavailable` is reported through `OnError`
-  with the taint key, the runtime and the last error. Once removed, the taint
+  with the taint key, the runtime and the last error. If a removal is still
+  in flight then, the label is patched at once and the report waits for the
+  removal to end (none if it removed the taint or the gate left
+  `Unavailable`). Once removed, the taint
   is not put back by this process (no re-taint, also not on a reboot);
 - with the gate off (or a build without it) and the key set: at the sandbox
   policy service's start, so a disabled gate never strands a node. node-agent
@@ -2065,10 +2074,12 @@ read and replaces them without the taints of that key with effect
 `NoSchedule` (`removeNodeTaint`); every other taint, also one with the same
 key and another effect, is kept, and a concurrent change of the taints fails
 the patch instead of being overwritten. It needs `get` and `patch` on
-`nodes`, as the start gate label does (no `update`). A failure (a conflict, Forbidden,
-the network) is reported, never fatal, and retried after 1 s, doubling up to
-1 min; nothing is retried or reported after shutdown. A taint already absent
-counts as removed.
+`nodes`, as the start gate label does (no `update`). A failure (a conflict,
+Forbidden, the network) is reported, never fatal, and retried after 1 s,
+doubling up to 1 min; nothing is retried or reported after shutdown. A taint
+already absent counts as removed. With the gate on, the removal runs on its
+own goroutine, one at a time, so a slow one (up to its 10 s bound) does not
+delay the gate's state metrics and label.
 
 The taint covers new scheduling only. A rebooted node keeps its bound pods,
 and the kubelet may restart them before node-agent runs; only the runtime's
@@ -2087,27 +2098,33 @@ is refused at the gate (D1), whatever storage's state. With the gate off
 container's binding.
 
 Known window: after a node-agent start (a restart included), until storage
-is first ready (the storage wait: about 5 min of retry delays plus the
-probes' own time), a container that a policy with a ContainerProfile source
-selects gets no plan from this process. That includes the policies that
-select it without sources, `Strict` (Enforce) policies too. A container
-keeps whatever a previous run left pinned for it; a new container gets no
-enforcement from those policies in the window. With the gate off, nothing
-refuses such a container. That is the same as before this change, when
-node-agent ran no sandbox policy controller at all until storage was ready.
-Status reports every policy that selects the container as failed on it. A
+is first ready (the storage wait, at most about 9 min), a container that a
+policy with a ContainerProfile source selects, and that may hold a plan a
+previous run pinned, gets no new plan from this process: it keeps those
+pins rather than a plan without the sourced policy. Status reports every
+policy that selects it as failed on it, `Strict` (Enforce) policies
+included. A container may hold such pins if it was running when the
+sandbox policy service started, or if it was seen later but its process
+started before the service did (a namespace filter re-admitting a running
+container). node-agent compares the process start from the host's
+`/proc/<pid>/stat` (field 22, starttime, time since boot) with the boot
+clock (`CLOCK_BOOTTIME`) read when the service started, so a wall-clock step
+does not change the result; if the read fails, the container is treated as
+possibly holding pins. Any other container gets its plan at once without the
+sourced policies, so its source-free policies, `Strict` included, apply
+immediately, and the sourced ones are reported failed. A
 refresh once storage is ready installs the full plan. A later storage
-outage is handled as before: a container this process already bound keeps
-the policy's last compiled rules, a new container gets its plan without the
-sourced policy, and the failure is reported.
+outage: a container this process already bound keeps the policy's last
+compiled rules, a new one gets its plan without the sourced policy, and the
+failure is reported.
 
-The storage wait (61 probes 5 s apart, so 5 min of retry delays plus each
-probe's own time; there is no overall deadline) runs alongside; node-agent
-waits for it before the dynamic watcher starts. If it gives up, node-agent
-closes the sandbox policy service (as on a container watcher failure) and
-exits with code 1. A shutdown signal during the wait goes straight to the
-normal shutdown. The seccomp profile watcher and the dynamic watcher start
-once storage is ready, and the container profile
+The storage wait (61 probes, each bounded to 4 s, with 5 s between them: at
+most about 9 min) runs alongside; node-agent waits for it before the dynamic
+watcher starts. If it gives up, node-agent closes the sandbox policy service
+(as on a container watcher failure), flushes its telemetry, and exits with
+code 1. A shutdown signal during the wait goes straight to the normal
+shutdown. The seccomp profile watcher and the dynamic watcher start once
+storage is ready, and the container profile
 queue holds its items until then (a retry would spend their retry budget;
 while it holds, items past its size bound are evicted oldest first, as when
 storage fails);

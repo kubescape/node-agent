@@ -36,6 +36,11 @@ type Binding struct {
 	Kind            string
 	PodLabels       map[string]string
 	NamespaceLabels map[string]string
+	// PreExisting: the container may hold a previous run's pinned plan. It
+	// is false only for a container added to the container collection after
+	// the sandbox policy service started, unless its start time shows it
+	// started earlier.
+	PreExisting bool
 }
 
 // RuntimePodUID is the pod UID that the container runtime and the kubelet's

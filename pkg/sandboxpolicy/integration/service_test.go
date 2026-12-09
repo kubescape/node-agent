@@ -27,13 +27,15 @@ import (
 )
 
 type serviceTestBackend struct {
+	replaced                             []sandboxpolicy.Binding
 	replaces, withdraws, closes, settles int
 	closeErr                             error
 	onReplace, onClose                   func()
 }
 
-func (b *serviceTestBackend) Replace(_ context.Context, _ sandboxpolicy.Binding, p sandboxpolicy.Plan) (sandboxpolicy.ReplaceResult, error) {
+func (b *serviceTestBackend) Replace(_ context.Context, binding sandboxpolicy.Binding, p sandboxpolicy.Plan) (sandboxpolicy.ReplaceResult, error) {
 	b.replaces++
+	b.replaced = append(b.replaced, binding)
 	if b.onReplace != nil {
 		b.onReplace()
 	}

@@ -1390,6 +1390,17 @@ const (
 	StartGateConnectingReason  = "StartGateConnecting"
 )
 
+// startGateLastErrorAt is " (at <UTC time>)" for the time of conn's last
+// error, or "" when it is unknown (s7r F5: an old error is told apart). It
+// is when the error was last recorded: a repeat of the same error (each
+// failed reconnect) moves it, and status writes coalesce such changes.
+func startGateLastErrorAt(conn startgate.ConnStatus) string {
+	if conn.LastErrorAt.IsZero() {
+		return ""
+	}
+	return " (at " + conn.LastErrorAt.UTC().Format(time.RFC3339) + ")"
+}
+
 // startGateErrorLimit bounds the last error in the condition message, so
 // the gaps after it survive the status bound.
 const startGateErrorLimit = 120
@@ -1431,7 +1442,7 @@ func applyStartGateConn(status *sandboxapi.NodeStatus, conn startgate.ConnStatus
 		if utf8.RuneCountInString(e) > startGateErrorLimit {
 			e = string([]rune(e)[:startGateErrorLimit]) + "..."
 		}
-		lastErr = "; last error: " + e
+		lastErr = "; last error" + startGateLastErrorAt(conn) + ": " + e
 	}
 	runtime := startGateRuntime(conn, nodeRuntime)
 	condition := metav1.Condition{Type: StartGateUnavailableReason, ObservedGeneration: status.ObservedGeneration, LastTransitionTime: status.LastReported}
