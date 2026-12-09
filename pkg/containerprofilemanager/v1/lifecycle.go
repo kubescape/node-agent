@@ -15,6 +15,10 @@ import (
 
 // ContainerCallback handles container lifecycle events
 func (cpm *ContainerProfileManager) ContainerCallback(notif containercollection.PubSubEvent) {
+	if utils.IsNestedContainer(notif.Container) {
+		// Nested containers are not learned or scanned (RegisterNestedContainer).
+		return
+	}
 	// The host pseudo-container has no real Kubernetes namespace/pod, so
 	// generic ignore-list rules (an empty namespace colliding with
 	// cfg.NamespaceName, an IncludeNamespaces allow-list that doesn't list

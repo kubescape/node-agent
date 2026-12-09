@@ -240,6 +240,10 @@ func (c *ContainerProfileCacheImpl) Start(ctx context.Context) {
 // ContainerCallback handles container lifecycle events (add/remove). Mirrors
 // the shape used by the legacy caches.
 func (c *ContainerProfileCacheImpl) ContainerCallback(notif containercollection.PubSubEvent) {
+	if utils.IsNestedContainer(notif.Container) {
+		// Nested containers are not learned or scanned (RegisterNestedContainer).
+		return
+	}
 	isHost := utils.IsHostContainer(notif.Container)
 	namespace := notif.Container.K8s.Namespace
 	if isHost {

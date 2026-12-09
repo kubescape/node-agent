@@ -114,6 +114,12 @@ func (cw *ContainerWatcher) containerCallbackAsync(notif containercollection.Pub
 			return
 		}
 
+		if utils.IsNestedContainer(notif.Container) {
+			// RegisterNestedContainer set its shared data from its parent's.
+			// No Pod lists it, so an API server lookup would never succeed.
+			return
+		}
+
 		if !utils.HasKubernetesPodIdentity(notif.Container) {
 			// Standalone runtime containers have no Pod to query. Other callback
 			// receivers still receive their lifecycle events and monitor them.
@@ -137,6 +143,7 @@ func (cw *ContainerWatcher) containerCallbackAsync(notif containercollection.Pub
 			helpers.String("ContainerImageName", notif.Container.Runtime.ContainerImageName))
 		cw.metrics.ReportContainerStop()
 		cw.objectCache.K8sObjectCache().DeleteSharedContainerData(notif.Container.Runtime.ContainerID)
+		utils.UnmarkNestedContainer(notif.Container)
 	}
 }
 

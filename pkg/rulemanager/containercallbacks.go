@@ -60,6 +60,11 @@ func (rm *RuleManager) ContainerCallback(notif containercollection.PubSubEvent) 
 		// registrations or let one removal stop another container's monitor.
 		k8sContainerID = "standalone:" + notif.Container.Runtime.ContainerID
 	}
+	if utils.IsNestedContainer(notif.Container) {
+		// A nested container carries its parent pod's identity, and its name
+		// may be one of the pod's container names.
+		k8sContainerID = "nested:" + notif.Container.Runtime.ContainerID
+	}
 	if original, ok := rm.standaloneRuntimeKeys.Load(notif.Container.Runtime.ContainerID); ok {
 		k8sContainerID = original
 	}
@@ -98,7 +103,7 @@ func (rm *RuleManager) ContainerCallback(notif containercollection.PubSubEvent) 
 		}
 
 		rm.trackedContainers.Add(k8sContainerID)
-		if !utils.IsHostContainer(notif.Container) && !utils.HasKubernetesPodIdentity(notif.Container) {
+		if utils.IsNestedContainer(notif.Container) || (!utils.IsHostContainer(notif.Container) && !utils.HasKubernetesPodIdentity(notif.Container)) {
 			rm.standaloneRuntimeKeys.Set(notif.Container.Runtime.ContainerID, k8sContainerID)
 		}
 		done := make(chan struct{})

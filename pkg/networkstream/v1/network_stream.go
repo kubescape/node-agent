@@ -109,6 +109,10 @@ func newHostEntity() armotypes.NetworkStreamEntity {
 }
 
 func (ns *NetworkStream) ContainerCallback(notif containercollection.PubSubEvent) {
+	if utils.IsNestedContainer(notif.Container) {
+		// Nested containers are not learned or scanned (RegisterNestedContainer).
+		return
+	}
 	switch notif.Type {
 	case containercollection.EventTypeAddContainer:
 		ns.eventsStorageMutex.Lock()

@@ -397,6 +397,10 @@ func unmapIDMappedLowerdir(volume string) string {
 // (startHostSbomLifecycle); everything else follows the image/mount-driven
 // container SBOM path.
 func (s *SbomManager) ContainerCallback(notif containercollection.PubSubEvent) {
+	if utils.IsNestedContainer(notif.Container) {
+		// Nested containers are not learned or scanned (RegisterNestedContainer).
+		return
+	}
 	switch notif.Type {
 	case containercollection.EventTypeAddContainer:
 		// handled below

@@ -52,7 +52,40 @@ type ContainerWatcher interface {
 	// a ring buffer tracer's first poll. The count counts all containers or
 	// none, is never reset, and is read-only.
 	EbpfEventsDroppedAsOf() (dropped uint64, asOf time.Time)
+	// RegisterNestedContainer adds a nested container to the container
+	// collection: a container that a container runtime running inside a
+	// monitored pod container started (for example a Docker daemon in a pod).
+	// The node's runtime and the Kubernetes API do not know it, so it takes
+	// the Kubernetes identity and the shared data of the pod container it runs
+	// in, with no API server lookup. Its events reach the tracers and the rule
+	// manager; profile learning, SBOM, malware scans and network streams skip
+	// it (utils.IsNestedContainer). It is removed when its process exits.
+	// Registering the same container again is a no-op. The parent's shared
+	// data must be ready: ErrNestedParentNotReady otherwise, retry later.
+	RegisterNestedContainer(nested NestedContainer) error
 }
+
+// NestedContainer describes a container started by a container runtime that
+// runs inside a monitored container (see RegisterNestedContainer).
+type NestedContainer struct {
+	// ContainerID is the nested runtime's ID of the container.
+	ContainerID string
+	// ParentContainerID is the ID of the monitored pod container the nested
+	// runtime runs in.
+	ParentContainerID string
+	// Name is the nested runtime's name of the container. The first 12
+	// characters of ContainerID when empty.
+	Name string
+	// ImageName is the image reference the nested runtime started it from.
+	ImageName string
+	// PID is the host PID of the container's init process. Its namespaces
+	// are the container's, and the container is removed when it exits.
+	PID uint32
+}
+
+// ErrNestedParentNotReady is returned by RegisterNestedContainer while the
+// parent container's shared data is not known yet.
+var ErrNestedParentNotReady = errors.New("parent container data not ready")
 
 type CustomTracerInitializer interface {
 	NewTracer(
