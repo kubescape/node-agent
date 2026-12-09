@@ -342,8 +342,10 @@ type ConnStatus struct {
 	// Configure, only while Connected ("" otherwise).
 	Runtime, Version string
 	// LastError is the last connection, registration or Synchronize error
-	// ("" if none); every state keeps it.
-	LastError string
+	// ("" if none); every state keeps it. LastErrorAt is when it was
+	// recorded (zero: unknown), so a reader can tell an old error (s7r F5).
+	LastError   string
+	LastErrorAt time.Time
 	// Disconnects counts the registered connections that were lost.
 	Disconnects uint64
 }
@@ -375,6 +377,7 @@ type ConnTracker struct {
 	// registration was lost; the grace runs from started).
 	lost        time.Time
 	lastErr     string
+	lastErrAt   time.Time
 	disconnects uint64
 	// refusedEpoch is the connection on which a handler (Configure or
 	// Synchronize) last refused (0: none); that connection's close keeps
@@ -465,7 +468,7 @@ func (c *ConnTracker) Refused(epoch uint64, err error) {
 	if epoch < c.refusedEpoch || epoch < c.epoch {
 		return
 	}
-	c.lastErr, c.refusedEpoch = err.Error(), epoch
+	c.lastErr, c.lastErrAt, c.refusedEpoch = err.Error(), c.now(), epoch
 }
 
 // Closed records the end of an attempt (err: its error) as the last error.
@@ -481,7 +484,7 @@ func (c *ConnTracker) Closed(epoch uint64, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if epoch == 0 || c.refusedEpoch != epoch {
-		c.lastErr = err.Error()
+		c.lastErr, c.lastErrAt = err.Error(), c.now()
 	}
 }
 
@@ -494,7 +497,7 @@ func (c *ConnTracker) Closed(epoch uint64, err error) {
 func (c *ConnTracker) Status() ConnStatus {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	st := ConnStatus{LastError: c.lastErr, Disconnects: c.disconnects}
+	st := ConnStatus{LastError: c.lastErr, LastErrorAt: c.lastErrAt, Disconnects: c.disconnects}
 	now := c.now()
 	since := c.started
 	if !c.lost.IsZero() {

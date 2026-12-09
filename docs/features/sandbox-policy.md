@@ -1990,13 +1990,15 @@ replace the refusal as the last error (`startgate.ConnTracker.Closed`).
 that is not `Off`:
 
 - while `Connecting`: condition `StartGateUnavailable` `Unknown`, reason
-  `StartGateConnecting`, naming the runtime and the last error; Ready and
+  `StartGateConnecting`, naming the runtime and the last error with the
+  time it was recorded (`last error (at <UTC time>): ...`); Ready and
   Degraded are unchanged, Strict included. NRI itself admits containers while
   no plugin is connected, unless the runtime's `required_plugins` names the
   gate, so pods created during these at most 30 s start ungated while a Strict
   policy may still report Ready;
 - while `Unavailable`: condition `StartGateUnavailable` `True`, naming the
-  runtime, the last error (cut at 120 characters) and the gaps of a node
+  runtime, the last error (cut at 120 characters, with its time) and the
+  gaps of a node
   without the gate: an early fork or in-place restart is refused adoption (Strict then
   denies the container's execs, Audit misses them), pods created while
   node-agent is down run unenforced until bound, and the runtime's
@@ -2025,7 +2027,11 @@ is reported through `OnError`, never fatal. A changed wanted value is
 patched at once. Retrying the same value waits 1 min; for `ready` the pause
 doubles while the retries keep failing, up to 10 min, while an `unavailable`
 retry always waits 1 min (Strict placement reads the label). A successful
-patch, or a change of the wanted value, starts the pause over. At shutdown
+patch, or a change of the wanted value, starts the pause over. A value this
+run set is patched again every 10 min while it is wanted (not while
+`Connecting`, except a pending retry of a failed patch, as above), so a
+label that another writer changed or removed is put
+back; the merge patch of an unchanged value changes nothing. At shutdown
 (the run context ended) nothing is patched or reported. The patch needs
 `patch` on `nodes` in node-agent's ClusterRole: the test chart (`tests/chart`)
 has it, the kubescape-operator chart needs the separate kubescape/helm-charts
@@ -2065,10 +2071,12 @@ read and replaces them without the taints of that key with effect
 `NoSchedule` (`removeNodeTaint`); every other taint, also one with the same
 key and another effect, is kept, and a concurrent change of the taints fails
 the patch instead of being overwritten. It needs `get` and `patch` on
-`nodes`, as the start gate label does (no `update`). A failure (a conflict, Forbidden,
-the network) is reported, never fatal, and retried after 1 s, doubling up to
-1 min; nothing is retried or reported after shutdown. A taint already absent
-counts as removed.
+`nodes`, as the start gate label does (no `update`). A failure (a conflict,
+Forbidden, the network) is reported, never fatal, and retried after 1 s,
+doubling up to 1 min; nothing is retried or reported after shutdown. A taint
+already absent counts as removed. With the gate on, the removal runs on its
+own goroutine, one at a time, so a slow one (up to its 10 s bound) does not
+delay the gate's state metrics and label.
 
 The taint covers new scheduling only. A rebooted node keeps its bound pods,
 and the kubelet may restart them before node-agent runs; only the runtime's

@@ -45,6 +45,11 @@ const (
 	startGateLabelRetryMax = 10 * time.Minute
 	// startGateLabelTimeout bounds one label patch.
 	startGateLabelTimeout = 10 * time.Second
+	// startGateLabelReassert is how long a value this run set is trusted:
+	// after it the same value is patched again, so a label another writer
+	// changed or removed is put back (s7r F4). The merge patch of an
+	// unchanged value changes nothing on the Node.
+	startGateLabelReassert = 10 * time.Minute
 )
 
 // startGateReporter turns the gate's connection state into the state
@@ -59,8 +64,10 @@ type startGateReporter struct {
 	nodeRuntime string
 	// last is the last state seen ("" before the first tick).
 	last startgate.ConnState
-	// labeled is the value this run set ("" until a patch succeeded).
-	labeled string
+	// labeled is the value this run set ("" until a patch succeeded), at
+	// labeledAt.
+	labeled   string
+	labeledAt time.Time
 	// failed is the value whose patch failed last, retried at retryAt. It
 	// stays pending until a patch succeeds or another wanted value replaces
 	// it; Connecting (which wants no change) keeps retrying it.
@@ -74,12 +81,43 @@ type startGateReporter struct {
 	// taint removes the startup taint on the first Connected (nil: none
 	// configured). Unavailable keeps it (fail closed) and reports why.
 	taint *startupTaint
+	// taintBusy is closed when the taint removal in flight ends (nil: none
+	// in flight). A removal runs in its own goroutine, at most one at a
+	// time, so a slow one (up to startupTaintTimeout) never delays the
+	// tick's metrics and label (rev-d NA-1 LOW-4). While it runs only that
+	// goroutine touches taint.
+	taintBusy chan struct{}
+}
+
+// taintIdle reports whether no taint removal is in flight, and forgets one
+// that ended. With wait it waits for one in flight to end (bounded by
+// startupTaintTimeout) unless ctx ends first.
+func (r *startGateReporter) taintIdle(ctx context.Context, wait bool) bool {
+	if r.taintBusy == nil {
+		return true
+	}
+	if wait {
+		select {
+		case <-r.taintBusy:
+		case <-ctx.Done():
+			return false
+		}
+	} else {
+		select {
+		case <-r.taintBusy:
+		default:
+			return false
+		}
+	}
+	r.taintBusy = nil
+	return true
 }
 
 // tick reads the state once: it sets the state gauge, exports new
 // disconnects, logs a transition, and patches the label when the wanted
 // value (Connected: ready; Unavailable: unavailable; Connecting: the pending
-// failed value, if any) differs from the one this run set. A failed patch is
+// failed value, if any) differs from the one this run set, or equals it but
+// was set startGateLabelReassert ago or longer. A failed patch is
 // reported, not fatal, and retried after startGateLabelRetry; retries of
 // ready double the pause up to startGateLabelRetryMax while they keep
 // failing, unavailable stays at startGateLabelRetry, and a new wanted value
@@ -101,13 +139,22 @@ func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
 	}
 	if st.State != r.last {
 		r.last = st.State
-		if st.State == startgate.ConnUnavailable && r.taint != nil && !r.taint.done {
-			r.report(fmt.Errorf("start gate unavailable: startup taint %s:NoSchedule kept on the node until the gate connects (runtime %s, last error: %s)", r.taint.key, startGateRuntime(st, r.nodeRuntime), st.LastError))
+		// A removal still in flight is waited for: it may be the one that
+		// removes the taint. One starts only while Connected and ends within
+		// startupTaintTimeout, well inside ConnectGrace, so this does not wait
+		// in practice.
+		if st.State == startgate.ConnUnavailable && r.taint != nil && r.taintIdle(ctx, true) && !r.taint.done {
+			r.report(fmt.Errorf("start gate unavailable: startup taint %s:NoSchedule kept on the node until the gate connects (runtime %s, last error%s: %s)", r.taint.key, startGateRuntime(st, r.nodeRuntime), startGateLastErrorAt(st), st.LastError))
 		}
-		logger.L().Info("sandbox start gate connection", helpers.String("state", string(st.State)), helpers.String("runtime", startGateRuntime(st, r.nodeRuntime)), helpers.String("lastError", st.LastError))
+		logger.L().Info("sandbox start gate connection", helpers.String("state", string(st.State)), helpers.String("runtime", startGateRuntime(st, r.nodeRuntime)), helpers.String("lastError", st.LastError+startGateLastErrorAt(st)))
 	}
-	if st.State == startgate.ConnConnected && r.taint != nil {
-		r.taint.try(ctx, now)
+	if st.State == startgate.ConnConnected && r.taint != nil && r.taintIdle(ctx, false) && !r.taint.done && !now.Before(r.taint.retryAt) {
+		t, busy := r.taint, make(chan struct{})
+		r.taintBusy = busy
+		go func() {
+			defer close(busy)
+			t.try(ctx, now)
+		}()
 	}
 	var want string
 	switch st.State {
@@ -120,7 +167,7 @@ func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
 		// (CodeRabbit #1240 4819299171).
 		want = r.failed
 	}
-	if want == "" || want == r.labeled || (want == r.failed && now.Before(r.retryAt)) {
+	if want == "" || (want == r.labeled && now.Sub(r.labeledAt) < startGateLabelReassert) || (want == r.failed && now.Before(r.retryAt)) {
 		return
 	}
 	if err := r.patch(ctx, want); err != nil {
@@ -141,7 +188,7 @@ func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
 		r.report(fmt.Errorf("start gate: node label %s=%s not set (retried in %v; Strict placement by this label sees its previous value): %w", StartGateNodeLabel, want, r.retry, err))
 		return
 	}
-	r.labeled, r.failed, r.retry = want, "", 0
+	r.labeled, r.labeledAt, r.failed, r.retry = want, now, "", 0
 }
 
 // startStartGateReporting starts the gate's reporter (metrics, label) when
@@ -192,6 +239,11 @@ func (s *Service) watchStartGate(ctx context.Context, conn func() startgate.Conn
 		r.tick(ctx, time.Now())
 		select {
 		case <-ctx.Done():
+			// A removal in flight ends with ctx (its calls take ctx): wait
+			// for it, so none outlives the reporter.
+			if r.taintBusy != nil {
+				<-r.taintBusy
+			}
 			return
 		case <-ticker.C:
 		}
