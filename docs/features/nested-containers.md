@@ -56,7 +56,7 @@ Registrations are serialized (one mutex).
 | Event handler, process tree, DNS manager | Unchanged |
 | Container profile manager, container profile cache | Skipped: no profile learning, no profile |
 | SBOM manager, malware manager | Skipped |
-| Network stream | Skipped: no entity; its network events are dropped without the missing-entity error |
+| Network stream | Skipped: no entity; its network events are dropped without the missing-entity error. Its record of the nested container goes on its remove, or at the next flush once the container watcher handled the remove (callbacks may run out of order) |
 
 `utils.IsNestedContainer` tells a receiver, also one outside node-agent registered with
 `RegisterContainerReceiver`, that a container is nested; `utils.NestedContainerParent` gives its

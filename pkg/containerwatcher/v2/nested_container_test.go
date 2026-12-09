@@ -1,6 +1,8 @@
 package containerwatcher
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"testing"
@@ -187,7 +189,7 @@ func TestContainerCallbackAsync_NestedContainer_NoAPILookup(t *testing.T) {
 // new instance's shared data alone.
 func TestRegisterNestedContainer_Restart(t *testing.T) {
 	cw, k8sCache, _ := newNestedTestWatcher(t)
-	id := "6666666666666666666666666666666666666666666666666666666666666666"
+	id := uniqueNestedTestID(t)
 	first := nestedTestSpec()
 	first.ContainerID = id
 	require.NoError(t, cw.RegisterNestedContainer(first))
@@ -229,7 +231,7 @@ func TestRegisterNestedContainer_IdempotentRestoresSharedData(t *testing.T) {
 // ID is refused as a previous instance until that process is gone.
 func TestRegisterNestedContainer_PreviousInstanceRemovedWhileRunning(t *testing.T) {
 	cw, _, _ := newNestedTestWatcher(t)
-	id := "7777777777777777777777777777777777777777777777777777777777777777"
+	id := uniqueNestedTestID(t)
 	first := nestedTestSpec()
 	first.ContainerID = id
 	require.NoError(t, cw.RegisterNestedContainer(first))
@@ -244,4 +246,14 @@ func TestRegisterNestedContainer_PreviousInstanceRemovedWhileRunning(t *testing.
 	restarted.PID = uint32(sleeper.Process.Pid)
 	assert.ErrorIs(t, cw.RegisterNestedContainer(restarted), containerwatcher.ErrNestedPreviousInstance)
 	assert.Nil(t, cw.containerCollection.GetContainer(id))
+}
+
+// uniqueNestedTestID returns a container ID used once per test run: the nested
+// marker registry is global and keeps removed instances for a grace period.
+func uniqueNestedTestID(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 32)
+	_, err := rand.Read(b)
+	require.NoError(t, err)
+	return hex.EncodeToString(b)
 }

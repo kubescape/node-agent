@@ -75,6 +75,19 @@ func UnmarkNestedContainer(container *containercollection.Container) {
 	}
 }
 
+// NestedContainerRemoved reports whether a nested container's remove event was
+// handled by the container watcher (or the container is not known as nested):
+// a receiver can drop state it kept for it.
+func NestedContainerRemoved(container *containercollection.Container) bool {
+	if container == nil {
+		return true
+	}
+	nestedContainersMu.RLock()
+	defer nestedContainersMu.RUnlock()
+	e := nestedContainers[container]
+	return e == nil || !e.removedAt.IsZero()
+}
+
 // NestedPreviousInstanceWatched reports whether a removed instance of the
 // nested container containerID, with a PID other than pid, may still be held
 // by the collection's termination watch: it left the collection while its

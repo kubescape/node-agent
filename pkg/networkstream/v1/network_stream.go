@@ -59,7 +59,9 @@ type NetworkStream struct {
 
 	// nestedContainers holds the monitored nested containers by ID. They have
 	// no entity: their events are dropped without the missing-entity error.
-	// Guarded by eventsStorageMutex.
+	// Removed by the container's remove callback, or by snapshotAndClear once
+	// the container watcher handled the remove (an add handled after its
+	// remove). Guarded by eventsStorageMutex.
 	nestedContainers map[string]*containercollection.Container
 }
 
@@ -279,6 +281,15 @@ func (ns *NetworkStream) snapshotAndClear() *armotypes.NetworkStream {
 		if !ok || (len(entity.Inbound) == 0 && len(entity.Outbound) == 0) {
 			delete(ns.networkEventsStorage.Entities, entityID)
 			delete(ns.unannouncedEntities, entityID)
+		}
+	}
+
+	// Callbacks may run out of order: a nested container whose add was
+	// handled after its remove is dropped once the container watcher has
+	// handled the remove.
+	for id, c := range ns.nestedContainers {
+		if utils.NestedContainerRemoved(c) {
+			delete(ns.nestedContainers, id)
 		}
 	}
 
