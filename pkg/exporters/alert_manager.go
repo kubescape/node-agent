@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -230,23 +229,21 @@ func (ame *AlertManagerExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEven
 			},
 			GeneratorURL: strfmt.URI("https://armosec.github.io/kubecop/alertviewer/"),
 			Labels: map[string]string{
-				"alertname":    "KubescapeFimEventDetected",
-				"event_type":   string(event.GetEventType()),
-				"path":         event.GetPath(),
-				"file_hash":    event.GetFileHash(),
-				"file_size":    strconv.FormatInt(event.GetFileSize(), 10),
-				"file_inode":   strconv.FormatUint(event.GetFileInode(), 10),
-				"file_device":  strconv.FormatUint(event.GetFileDevice(), 10),
-				"uid":          strconv.FormatUint(uint64(event.GetUid()), 10),
-				"gid":          strconv.FormatUint(uint64(event.GetGid()), 10),
-				"mode":         strconv.FormatUint(uint64(event.GetMode()), 10),
-				"process_pid":  strconv.FormatUint(uint64(event.GetProcessPid()), 10),
-				"process_name": event.GetProcessName(),
-				"process_args": strings.Join(event.GetProcessArgs(), " "),
-				"host":         hostName,
-				"node_name":    ame.NodeName,
-				"agent_id":     event.GetAgentId(),
-				"severity":     "warning",
+				"alertname":       "KubescapeFimEventDetected",
+				"event_type":      string(event.GetEventType()),
+				"event_timestamp": ts.UTC().Format(time.RFC3339Nano),
+				"path":            event.GetPath(),
+				"file_hash":       event.GetFileHash(),
+				"file_size":       strconv.FormatInt(event.GetFileSize(), 10),
+				"file_inode":      strconv.FormatUint(event.GetFileInode(), 10),
+				"file_device":     strconv.FormatUint(event.GetFileDevice(), 10),
+				"uid":             strconv.FormatUint(uint64(event.GetUid()), 10),
+				"gid":             strconv.FormatUint(uint64(event.GetGid()), 10),
+				"mode":            strconv.FormatUint(uint64(event.GetMode()), 10),
+				"host":            hostName,
+				"node_name":       ame.NodeName,
+				"agent_id":        event.GetAgentId(),
+				"severity":        "warning",
 			},
 		}
 		alerts = append(alerts, &myAlert)

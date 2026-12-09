@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
@@ -21,7 +22,9 @@ import (
 // SyslogExporter is an exporter that sends alerts to syslog
 type SyslogExporter struct {
 	writer   *syslog.Writer
+	connMu   sync.Mutex
 	conn     net.Conn
+	host     string
 	protocol string
 }
 
@@ -55,6 +58,7 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 	return &SyslogExporter{
 		writer:   writer,
 		conn:     conn,
+		host:     syslogHost,
 		protocol: protocol,
 	}
 }
@@ -201,7 +205,7 @@ func (se *SyslogExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareR
 
 // SendFimAlerts sends FIM alerts to syslog (RFC 5424) - https://tools.ietf.org/html/rfc5424
 func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
-	if (se.conn == nil && se.writer == nil) || len(fimEvents) == 0 {
+	if (se.conn == nil && se.host == "" && se.writer == nil) || len(fimEvents) == 0 {
 		return
 	}
 
@@ -298,16 +302,8 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 		}
 
 		var err error
-		if se.conn != nil {
-			if strings.HasPrefix(se.protocol, "tcp") {
-				_, err = message.WriteTo(se.conn)
-			} else {
-				var payload []byte
-				payload, err = message.MarshalBinary()
-				if err == nil {
-					_, err = se.conn.Write(payload)
-				}
-			}
+		if se.conn != nil || se.host != "" {
+			err = se.writeRawRFC5424(&message)
 		} else {
 			_, err = message.WriteTo(se.writer)
 		}
@@ -315,4 +311,58 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 			logger.L().Warning("SyslogExporter - failed to send FIM alert to syslog", helpers.Error(err))
 		}
 	}
+}
+
+func (se *SyslogExporter) writeRawRFC5424(message *rfc5424.Message) error {
+	se.connMu.Lock()
+	defer se.connMu.Unlock()
+
+	if se.conn == nil {
+		if err := se.reconnectLocked(); err != nil {
+			return err
+		}
+	}
+
+	if err := se.writeMessageToConnLocked(message); err == nil {
+		return nil
+	}
+
+	// Close failed connection and retry once on a fresh connection, matching log/syslog.Writer recovery.
+	_ = se.conn.Close()
+	se.conn = nil
+	if err := se.reconnectLocked(); err != nil {
+		return err
+	}
+	if err := se.writeMessageToConnLocked(message); err != nil {
+		_ = se.conn.Close()
+		se.conn = nil
+		return err
+	}
+	return nil
+}
+
+func (se *SyslogExporter) reconnectLocked() error {
+	protocol := se.protocol
+	if protocol == "" {
+		protocol = "udp"
+	}
+	conn, err := net.Dial(protocol, se.host)
+	if err != nil {
+		return err
+	}
+	se.conn = conn
+	return nil
+}
+
+func (se *SyslogExporter) writeMessageToConnLocked(message *rfc5424.Message) error {
+	if strings.HasPrefix(se.protocol, "tcp") {
+		_, err := message.WriteTo(se.conn)
+		return err
+	}
+	payload, err := message.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	_, err = se.conn.Write(payload)
+	return err
 }
