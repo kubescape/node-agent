@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -34,6 +35,9 @@ type Storage struct {
 	storageClient spdxv1beta1.SpdxV1beta1Interface
 	namespace     string
 	multiplier    *int // used for testing to multiply the resources by this
+	// ready is closed once WaitReady succeeded (nil: no wait, ready).
+	ready     chan struct{}
+	readyOnce sync.Once
 }
 
 var _ storage.ProfileClient = (*Storage)(nil)
@@ -41,7 +45,22 @@ var _ storage.ProfileCreator = (*Storage)(nil)
 var _ storage.SbomClient = (*Storage)(nil)
 var _ storage.StorageClient = (*Storage)(nil)
 
+// CreateStorage builds the storage client and waits for storage to serve
+// (WaitReady).
 func CreateStorage(namespace string) (*Storage, error) {
+	s, err := NewStorage(namespace)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.WaitReady(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// NewStorage builds the storage client without waiting for storage: a call
+// fails until storage serves. WaitReady waits for that.
+func NewStorage(namespace string) (*Storage, error) {
 	var cfg *rest.Config
 	kubeconfig := os.Getenv(KubeConfig)
 	// use the current context in kubeconfig
@@ -66,24 +85,40 @@ func CreateStorage(namespace string) (*Storage, error) {
 		return nil, fmt.Errorf("failed to create K8S Aggregated API Client with err: %v", err)
 	}
 
-	// wait for storage to be ready. Probe ContainerProfiles — the unified profile
-	// resource — not ApplicationProfiles, which no longer exists in storage.
-	if err := backoff.RetryNotify(func() error {
-		_, err := clientset.SpdxV1beta1().ContainerProfiles("default").List(context.Background(), metav1.ListOptions{})
-		return err
-	}, backoff.WithMaxRetries(backoff.NewConstantBackOff(5*time.Second), 60), func(err error, d time.Duration) {
-		logger.L().Info("waiting for storage to be ready", helpers.Error(err), helpers.String("retry in", d.String()))
-	}); err != nil {
-		return nil, fmt.Errorf("too many retries waiting for storage: %w", err)
-	}
-
-	s := &Storage{
+	return &Storage{
 		storageClient: clientset.SpdxV1beta1(),
 		namespace:     namespace,
 		multiplier:    getMultiplier(),
-	}
+		ready:         make(chan struct{}),
+	}, nil
+}
 
-	return s, nil
+// Ready is closed once WaitReady succeeded (storage.ReadyNotifier).
+func (sc *Storage) Ready() <-chan struct{} {
+	return sc.ready
+}
+
+// WaitReady waits for storage to be ready: 60 tries 5 s apart, then an error.
+// It probes ContainerProfiles — the unified profile resource — not
+// ApplicationProfiles, which no longer exists in storage.
+func (sc *Storage) WaitReady() error {
+	err := waitForStorage(func() error {
+		_, err := sc.storageClient.ContainerProfiles("default").List(context.Background(), metav1.ListOptions{})
+		return err
+	}, backoff.WithMaxRetries(backoff.NewConstantBackOff(5*time.Second), 60))
+	if err == nil && sc.ready != nil {
+		sc.readyOnce.Do(func() { close(sc.ready) })
+	}
+	return err
+}
+
+func waitForStorage(probe func() error, b backoff.BackOff) error {
+	if err := backoff.RetryNotify(probe, b, func(err error, d time.Duration) {
+		logger.L().Info("waiting for storage to be ready", helpers.Error(err), helpers.String("retry in", d.String()))
+	}); err != nil {
+		return fmt.Errorf("too many retries waiting for storage: %w", err)
+	}
+	return nil
 }
 
 func CreateFakeStorage(namespace string) (*Storage, error) {

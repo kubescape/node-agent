@@ -17,6 +17,12 @@ type ProfileClient interface {
 	ListContainerProfiles(ctx context.Context, namespace string, opts metav1.ListOptions) (*v1beta1.ContainerProfileList, error)
 }
 
+// ReadyNotifier is a storage client that tells when storage was first ready
+// (Storage: WaitReady succeeded). A nil channel means ready.
+type ReadyNotifier interface {
+	Ready() <-chan struct{}
+}
+
 // ProfileCreator defines the interface for creating container profiles
 type ProfileCreator interface {
 	CreateContainerProfileDirect(profile *v1beta1.ContainerProfile) error
