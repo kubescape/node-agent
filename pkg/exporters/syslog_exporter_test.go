@@ -267,3 +267,213 @@ func TestSyslogExporter_ReconnectsTCP(t *testing.T) {
 		}
 	}, 3*time.Second, 50*time.Millisecond)
 }
+
+func TestSyslogExporter_StalledTCPReceiver(t *testing.T) {
+	// 1. Synchronous unbuffered pipe verifies SetWriteDeadline bounds a stalled write immediately.
+	clientConn, serverConn := net.Pipe()
+	defer serverConn.Close()
+
+	pipeExp := &SyslogExporter{
+		conn:         clientConn,
+		protocol:     "tcp",
+		writeTimeout: 40 * time.Millisecond,
+	}
+	ev := &hostfimsensor.FimEventImpl{
+		Path:      "/etc/passwd",
+		EventType: hostfimsensor.FimEventTypeChange,
+		Timestamp: time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+		HostName:  "worker-1",
+	}
+
+	start := time.Now()
+	pipeExp.SendFimAlerts([]hostfimsensor.FimEvent{ev})
+	elapsed := time.Since(start)
+	assert.Less(t, elapsed, 500*time.Millisecond, "stalled write should abort at write deadline")
+	assert.False(t, pipeExp.hasRawConn(), "failed connection should be closed and cleared")
+
+	// 2. Real TCP listener that stops reading: bounded write + recovery once receiver returns.
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln1.Addr().String()
+
+	var stalledMu sync.Mutex
+	var stalledConns []net.Conn
+	go func() {
+		for {
+			c, err := ln1.Accept()
+			if err != nil {
+				return
+			}
+			stalledMu.Lock()
+			stalledConns = append(stalledConns, c)
+			stalledMu.Unlock()
+			// Intentionally never read from c so the TCP send buffer fills.
+		}
+	}()
+
+	t.Setenv("SYSLOG_HOST", addr)
+	t.Setenv("SYSLOG_PROTOCOL", "tcp")
+	syslogExp := InitSyslogExporter("")
+	require.NotNil(t, syslogExp)
+	syslogExp.writeTimeout = 40 * time.Millisecond
+
+	largeEv := &hostfimsensor.FimEventImpl{
+		Path:      "/" + strings.Repeat("a", 512*1024),
+		EventType: hostfimsensor.FimEventTypeChange,
+		Timestamp: time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+		HostName:  "worker-1",
+	}
+	for i := 0; i < 16; i++ {
+		callStart := time.Now()
+		syslogExp.SendFimAlerts([]hostfimsensor.FimEvent{largeEv})
+		assert.Less(t, time.Since(callStart), 500*time.Millisecond, "TCP write + retry must be bounded by writeTimeout")
+	}
+
+	_ = ln1.Close()
+	stalledMu.Lock()
+	for _, c := range stalledConns {
+		_ = c.Close()
+	}
+	stalledMu.Unlock()
+
+	ln2, err := net.Listen("tcp", addr)
+	require.NoError(t, err)
+	defer ln2.Close()
+
+	frames := make(chan string, 4)
+	go func() {
+		for {
+			c, err := ln2.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				r := bufio.NewReader(conn)
+				for {
+					lenPrefix, err := r.ReadString(' ')
+					if err != nil {
+						return
+					}
+					n, err := strconv.Atoi(strings.TrimSpace(lenPrefix))
+					if err != nil {
+						return
+					}
+					buf := make([]byte, n)
+					if _, err := io.ReadFull(r, buf); err != nil {
+						return
+					}
+					frames <- string(buf)
+				}
+			}(c)
+		}
+	}()
+
+	require.Eventually(t, func() bool {
+		syslogExp.SendFimAlerts([]hostfimsensor.FimEvent{ev})
+		select {
+		case frame := <-frames:
+			return strings.Contains(frame, "FIM 'change' event detected on path '/etc/passwd'")
+		case <-time.After(100 * time.Millisecond):
+			return false
+		}
+	}, 3*time.Second, 50*time.Millisecond)
+}
+
+func TestSyslogExporter_ConcurrentReconnectsTCP(t *testing.T) {
+	serveFrames := func(ln net.Listener, out chan<- string) func() {
+		var mu sync.Mutex
+		var conns []net.Conn
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				conns = append(conns, conn)
+				mu.Unlock()
+				go func(c net.Conn) {
+					defer c.Close()
+					r := bufio.NewReader(c)
+					for {
+						lenPrefix, err := r.ReadString(' ')
+						if err != nil {
+							return
+						}
+						n, err := strconv.Atoi(strings.TrimSpace(lenPrefix))
+						if err != nil {
+							return
+						}
+						buf := make([]byte, n)
+						if _, err := io.ReadFull(r, buf); err != nil {
+							return
+						}
+						out <- string(buf)
+					}
+				}(conn)
+			}
+		}()
+		return func() {
+			_ = ln.Close()
+			mu.Lock()
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			mu.Unlock()
+		}
+	}
+
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln1.Addr().String()
+
+	frames1 := make(chan string, 64)
+	stop1 := serveFrames(ln1, frames1)
+
+	t.Setenv("SYSLOG_HOST", addr)
+	t.Setenv("SYSLOG_PROTOCOL", "tcp")
+	syslogExp := InitSyslogExporter("")
+	require.NotNil(t, syslogExp)
+	syslogExp.writeTimeout = 100 * time.Millisecond
+
+	ev := &hostfimsensor.FimEventImpl{
+		Path:      "/etc/shadow",
+		EventType: hostfimsensor.FimEventTypeChange,
+		Timestamp: time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+		HostName:  "worker-1",
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				syslogExp.SendFimAlerts([]hostfimsensor.FimEvent{ev})
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	stop1()
+	ln2, err := net.Listen("tcp", addr)
+	require.NoError(t, err)
+	frames2 := make(chan string, 64)
+	stop2 := serveFrames(ln2, frames2)
+	defer stop2()
+
+	wg.Wait()
+
+	// Ensure subsequent sends after concurrent reconnects still deliver cleanly.
+	require.Eventually(t, func() bool {
+		syslogExp.SendFimAlerts([]hostfimsensor.FimEvent{ev})
+		select {
+		case frame := <-frames2:
+			return strings.Contains(frame, "FIM 'change' event detected on path '/etc/shadow'")
+		case <-time.After(100 * time.Millisecond):
+			return false
+		}
+	}, 3*time.Second, 50*time.Millisecond)
+}

@@ -1,6 +1,7 @@
 package exporters
 
 import (
+	"errors"
 	"fmt"
 	"log/syslog"
 	"net"
@@ -19,13 +20,16 @@ import (
 	"github.com/crewjam/rfc5424"
 )
 
+const defaultSyslogWriteTimeout = 5 * time.Second
+
 // SyslogExporter is an exporter that sends alerts to syslog
 type SyslogExporter struct {
-	writer   *syslog.Writer
-	connMu   sync.Mutex
-	conn     net.Conn
-	host     string
-	protocol string
+	writer       *syslog.Writer
+	connMu       sync.Mutex
+	conn         net.Conn
+	host         string
+	protocol     string
+	writeTimeout time.Duration
 }
 
 // InitSyslogExporter initializes a new SyslogExporter
@@ -50,16 +54,17 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 		return nil
 	}
 
-	conn, err := net.Dial(protocol, syslogHost)
+	conn, err := net.DialTimeout(protocol, syslogHost, defaultSyslogWriteTimeout)
 	if err != nil {
 		logger.L().Warning("InitSyslogExporter - failed to initialize raw syslog connection", helpers.Error(err))
 	}
 
 	return &SyslogExporter{
-		writer:   writer,
-		conn:     conn,
-		host:     syslogHost,
-		protocol: protocol,
+		writer:       writer,
+		conn:         conn,
+		host:         syslogHost,
+		protocol:     protocol,
+		writeTimeout: defaultSyslogWriteTimeout,
 	}
 }
 
@@ -205,7 +210,7 @@ func (se *SyslogExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareR
 
 // SendFimAlerts sends FIM alerts to syslog (RFC 5424) - https://tools.ietf.org/html/rfc5424
 func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
-	if (se.conn == nil && se.host == "" && se.writer == nil) || len(fimEvents) == 0 {
+	if len(fimEvents) == 0 || (se.host == "" && se.writer == nil && !se.hasRawConn()) {
 		return
 	}
 
@@ -302,7 +307,7 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 		}
 
 		var err error
-		if se.conn != nil || se.host != "" {
+		if se.host != "" || se.hasRawConn() {
 			err = se.writeRawRFC5424(&message)
 		} else {
 			_, err = message.WriteTo(se.writer)
@@ -311,6 +316,19 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 			logger.L().Warning("SyslogExporter - failed to send FIM alert to syslog", helpers.Error(err))
 		}
 	}
+}
+
+func (se *SyslogExporter) hasRawConn() bool {
+	se.connMu.Lock()
+	defer se.connMu.Unlock()
+	return se.conn != nil
+}
+
+func (se *SyslogExporter) effectiveWriteTimeout() time.Duration {
+	if se.writeTimeout > 0 {
+		return se.writeTimeout
+	}
+	return defaultSyslogWriteTimeout
 }
 
 func (se *SyslogExporter) writeRawRFC5424(message *rfc5424.Message) error {
@@ -330,6 +348,9 @@ func (se *SyslogExporter) writeRawRFC5424(message *rfc5424.Message) error {
 	// Close failed connection and retry once on a fresh connection, matching log/syslog.Writer recovery.
 	_ = se.conn.Close()
 	se.conn = nil
+	if se.host == "" {
+		return errors.New("syslog host is empty, cannot reconnect")
+	}
 	if err := se.reconnectLocked(); err != nil {
 		return err
 	}
@@ -346,7 +367,7 @@ func (se *SyslogExporter) reconnectLocked() error {
 	if protocol == "" {
 		protocol = "udp"
 	}
-	conn, err := net.Dial(protocol, se.host)
+	conn, err := net.DialTimeout(protocol, se.host, se.effectiveWriteTimeout())
 	if err != nil {
 		return err
 	}
@@ -355,6 +376,9 @@ func (se *SyslogExporter) reconnectLocked() error {
 }
 
 func (se *SyslogExporter) writeMessageToConnLocked(message *rfc5424.Message) error {
+	if err := se.conn.SetWriteDeadline(time.Now().Add(se.effectiveWriteTimeout())); err != nil {
+		return err
+	}
 	if strings.HasPrefix(se.protocol, "tcp") {
 		_, err := message.WriteTo(se.conn)
 		return err
