@@ -2392,8 +2392,8 @@ github.com/kubescape/inspektor-gadget v0.0.0-20261208164037-303bbcaf5084 h1:Ks9t
 github.com/kubescape/inspektor-gadget v0.0.0-20261208164037-303bbcaf5084/go.mod h1:a0+Y4SarfeThsdk2ymO9rpgumP7aV4mAVaFmQkZnuNc=
 github.com/kubescape/k8s-interface v0.0.214 h1:j7KP0/5VvYOoQdBGV2+gRM3qnR8PWLAGF8RM/k/DmJ0=
 github.com/kubescape/k8s-interface v0.0.214/go.mod h1:WNYUG93aZ5kDmuaRKFLtVhp18Yc6EfaHdD1gLYtVTN4=
-github.com/kubescape/storage v0.0.426-0.20261209134106-91f887032768 h1:bz8Q5pe0DBKHZyJjXEJ2B6QuXm39DrMHzo68eX6IW9I=
-github.com/kubescape/storage v0.0.426-0.20261209134106-91f887032768/go.mod h1:gI31t1hPv5bK3dXduR1yihxwcZ3ZueXK+8Q96ojCa9k=
+github.com/kubescape/storage v0.0.426-0.20261209145311-d16b448c9117 h1:P9hxh+6X0bfaF5N93JFIQL4iZYeBStBxiv63J28v/Jw=
+github.com/kubescape/storage v0.0.426-0.20261209145311-d16b448c9117/go.mod h1:gI31t1hPv5bK3dXduR1yihxwcZ3ZueXK+8Q96ojCa9k=
 github.com/kubescape/storage/pkg/apiauth v0.1.0 h1:lkmcuT18mb1hi0R0Bz1MwWpJIpyVo1Ppuwo26fVh9WY=
 github.com/kubescape/storage/pkg/apiauth v0.1.0/go.mod h1:WiGMS7DCUl6a3SPwuFjxXHosdkNCw8F+JqRtGhBwQF8=
 github.com/kubescape/syft v1.55.0-ks.3 h1:GL7gfj3zohpTB23YU6idVP+NuKKG5GfV1r2Fu5FhN8Q=
