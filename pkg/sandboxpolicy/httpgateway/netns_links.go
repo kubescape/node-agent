@@ -131,10 +131,13 @@ func (l *NetNSLinks) apply(pods []Pod, full bool) error {
 			errs = append(errs, l.remove(path))
 			continue
 		}
-		keep[name] = true
 		if !l.entryIs(path, owners[0]) {
-			errs = append(errs, l.write(name, owners[0]))
+			if err := l.write(name, owners[0]); err != nil {
+				errs = append(errs, err)
+				continue
+			}
 		}
+		keep[name] = true
 	}
 	if full {
 		entries, err := os.ReadDir(l.Dir)
@@ -149,6 +152,12 @@ func (l *NetNSLinks) apply(pods []Pod, full bool) error {
 	}
 	return errors.Join(errs...)
 }
+
+// Replaced by tests to force failures.
+var (
+	netnsSymlink = os.Symlink
+	netnsRename  = os.Rename
+)
 
 // linkedPods are the pods whose cgroups carry a binding id, including those whose writes are being retried.
 func linkedPods(states []PodState) []Pod {
@@ -172,6 +181,10 @@ func (l *NetNSLinks) named() (map[uint64][]string, error) {
 	}
 	out := map[uint64][]string{}
 	for _, e := range entries {
+		// A named namespace is a mount on a regular file; a symlink could point anywhere.
+		if !e.Type().IsRegular() {
+			continue
+		}
 		ino, isNetNS, err := l.Ops.Inode(filepath.Join(l.NamedDir, e.Name()))
 		if err == nil && isNetNS && ino != 0 {
 			out[ino] = append(out[ino], e.Name()) // ReadDir sorts by name
@@ -218,8 +231,8 @@ func (l *NetNSLinks) write(name string, src netnsSource) error {
 	if src.target == "" {
 		return l.mount(path, src)
 	}
-	if !strings.HasPrefix(src.target, filepath.Clean(l.TargetDir)+"/") || strings.HasPrefix(src.target, "/proc/") {
-		return fmt.Errorf("httpgateway: refusing netns link %s -> %s", name, src.target)
+	if base := filepath.Base(src.target); filepath.Join(l.TargetDir, base) != src.target || base == "." || base == ".." || strings.HasPrefix(src.target, "/proc/") {
+		return errors.Join(fmt.Errorf("httpgateway: refusing netns link %s -> %s", name, src.target), l.remove(path))
 	}
 	if fi, err := os.Lstat(path); err == nil && fi.Mode()&fs.ModeSymlink == 0 {
 		// A mount point or a directory cannot be renamed over.
@@ -229,12 +242,13 @@ func (l *NetNSLinks) write(name string, src netnsSource) error {
 	}
 	tmp := filepath.Join(l.Dir, "."+name+".tmp")
 	_ = os.Remove(tmp)
-	if err := os.Symlink(src.target, tmp); err != nil {
-		return fmt.Errorf("httpgateway: netns link %s: %w", name, err)
+	// On a failure the old entry goes too: it may name the namespace of the IP's previous pod.
+	if err := netnsSymlink(src.target, tmp); err != nil {
+		return errors.Join(fmt.Errorf("httpgateway: netns link %s: %w", name, err), l.remove(path))
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := netnsRename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		return fmt.Errorf("httpgateway: netns link %s: %w", name, err)
+		return errors.Join(fmt.Errorf("httpgateway: netns link %s: %w", name, err), l.remove(path))
 	}
 	// The name may have gone away or been reused in between.
 	if !l.entryIs(path, src) {
@@ -279,8 +293,11 @@ func removeNetNSEntry(ops NetNSOps, path string) error {
 	}
 	if fi.Mode().IsRegular() {
 		if _, isNetNS, err := ops.Inode(path); err == nil && isNetNS {
+			// A failed unmount is an error only if the namespace is still mounted there.
 			if err := ops.Unmount(path); err != nil {
-				return fmt.Errorf("httpgateway: unmount netns entry %s: %w", path, err)
+				if _, still, serr := ops.Inode(path); serr != nil || still {
+					return fmt.Errorf("httpgateway: unmount netns entry %s: %w", path, err)
+				}
 			}
 		}
 	}

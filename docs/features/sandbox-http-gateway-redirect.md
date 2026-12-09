@@ -376,7 +376,9 @@ So:
 - An entry is a symlink to the pod's named namespace, `/var/run/netns/<name>`
   (the runtimes' `cni-<uuid>` files), found by matching the inode of the pod
   sandbox's namespace (from the container collection; every running container
-  of the pod must agree) against the nsfs files there. It never points into
+  of the pod must agree) against the nsfs files there. Only regular files
+  there count (a symlink is ignored), and the target must be a direct child of
+  `/var/run/netns`. It never points into
   `/proc/<pid>/ns/net`: a pid can be reused by another pod's process. The
   node's own namespace and host-network pods are never linked.
 - With no named namespace (a runtime that does not name them), the entry is a
@@ -386,6 +388,17 @@ So:
 - Only node-agent writes the directory. It is created mode 0755, and refused
   when it is not a directory owned by node-agent's user. The gateway mounts it
   read-only.
+- A failed write removes the old entry too (it may name the namespace of the
+  IP's previous pod), so the IP has no entry until the next reconcile. A bind
+  mount that cannot be unmounted is reported and stays: a mount point cannot be
+  removed or renamed over.
+
+**Threat model.** Envoy picks the namespace by the connection's source IP. On
+CNIs without source-IP anti-spoofing (bridge or flannel-style L2), a bound pod
+with `CAP_NET_RAW` could send packets with a neighbour's IP to the gateway
+listener and have its upstream connection opened in that neighbour's
+namespace. Cilium and CNIs with a route per veth (ptp) drop such packets.
+Sandboxed pods should drop `NET_RAW`; the bypass names already depend on that.
 
 **Ordering.** On each reconcile the entries a pod needs are written after the
 binding decisions and before its cgroup bindings are written, so its first
@@ -419,9 +432,10 @@ earlier run left (symlinks and mounts) are removed at start. The links stay
 while node-agent is down, like the bindings.
 
 **Mounts the chart must give.** node-agent reads `/var/run/netns` through the
-host root. For the bind-mount fallback to reach the gateway, node-agent's
-mount of the link directory needs `mountPropagation: Bidirectional`, and the
-gateway's `HostToContainer`. The gateway mounts `/var/run/netns` read-only at
+host root. The chart must mount the link directory in node-agent with
+`mountPropagation: Bidirectional`, and in the gateway with `HostToContainer`:
+otherwise a bind-mount entry does not reach the gateway, which then sees an
+empty file and fails closed. The gateway mounts `/var/run/netns` read-only at
 the same path, with `HostToContainer`.
 
 ## Configuration and permissions
