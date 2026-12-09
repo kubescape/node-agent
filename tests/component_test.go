@@ -2686,17 +2686,13 @@ func Test_32_UnexpectedProcessArguments(t *testing.T) {
 // applyUserDefinedContainerProfile reads a ContainerProfile example yaml (the
 // copy-pasteable authoring example), stamps it into ns, and creates it. A
 // user-managed CP carries only name + spec — the pod's user-defined-profile
-// label is what binds it; no lifecycle annotations are needed. edits change
-// it before it is created (e.g. withEgressAddrs).
-func applyUserDefinedContainerProfile(t *testing.T, ns, resourcePath string, edits ...func(*v1beta1.ContainerProfile) error) *v1beta1.ContainerProfile {
+// label is what binds it; no lifecycle annotations are needed.
+func applyUserDefinedContainerProfile(t *testing.T, ns, resourcePath string) *v1beta1.ContainerProfile {
 	t.Helper()
 	b, err := os.ReadFile(path.Join(utils.CurrentDir(), resourcePath))
 	require.NoError(t, err, "read %s", resourcePath)
 	var cp v1beta1.ContainerProfile
 	require.NoError(t, yaml.Unmarshal(b, &cp), "unmarshal %s", resourcePath)
-	for _, edit := range edits {
-		require.NoError(t, edit(&cp), "edit %s", resourcePath)
-	}
 	cp.Namespace = ns
 	cp.ResourceVersion = ""
 	k8sClient := k8sinterface.NewKubernetesApi()
@@ -2710,16 +2706,66 @@ func applyUserDefinedContainerProfile(t *testing.T, ns, resourcePath string, edi
 	return &cp
 }
 
+// overrideCoreDNS adds block to the cluster's Corefile (corefileOverride),
+// restarts CoreDNS and waits until it is ready; cleanup restores the
+// original Corefile and waits again, so later subtests see the real DNS.
+func overrideCoreDNS(t *testing.T, block string) {
+	t.Helper()
+	ctx := context.Background()
+	client := k8sinterface.NewKubernetesApi().KubernetesClient
+	restart := func() error {
+		deploy, err := client.AppsV1().Deployments("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if deploy.Spec.Template.ObjectMeta.Annotations == nil {
+			deploy.Spec.Template.ObjectMeta.Annotations = map[string]string{}
+		}
+		deploy.Spec.Template.ObjectMeta.Annotations["kubectl.kubernetes.io/restartedAt"] = time.Now().Format(time.RFC3339Nano)
+		if _, err := client.AppsV1().Deployments("kube-system").Update(ctx, deploy, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+		return wait.PollUntilContextTimeout(ctx, 2*time.Second, 90*time.Second, true, func(ctx context.Context) (bool, error) {
+			d, err := client.AppsV1().Deployments("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
+			if err != nil || d.Spec.Replicas == nil {
+				return false, nil
+			}
+			return d.Status.ObservedGeneration >= d.Generation && d.Status.UpdatedReplicas == *d.Spec.Replicas &&
+				d.Status.ReadyReplicas == *d.Spec.Replicas && d.Status.Replicas == *d.Spec.Replicas, nil
+		})
+	}
+	cm, err := client.CoreV1().ConfigMaps("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
+	require.NoError(t, err, "get coredns configmap")
+	original := cm.Data["Corefile"]
+	overridden, err := corefileOverride(original, block)
+	require.NoError(t, err, "override the Corefile")
+	t.Cleanup(func() {
+		cm, err := client.CoreV1().ConfigMaps("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
+		if err == nil {
+			cm.Data["Corefile"] = original
+			_, err = client.CoreV1().ConfigMaps("kube-system").Update(ctx, cm, metav1.UpdateOptions{})
+		}
+		if err == nil {
+			err = restart()
+		}
+		if err != nil {
+			t.Errorf("restore CoreDNS: %v", err)
+		}
+	})
+	cm.Data["Corefile"] = overridden
+	_, err = client.CoreV1().ConfigMaps("kube-system").Update(ctx, cm, metav1.UpdateOptions{})
+	require.NoError(t, err, "apply the overridden Corefile")
+	require.NoError(t, restart(), "restart CoreDNS with the override")
+}
+
 func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 	start := time.Now()
 	defer tearDownTest(t, start)
 
-	// fusioncore.ai is a live third-party domain: its addresses are resolved
-	// now, not pinned in the fixture (they moved on 2026-12-07).
-	fusioncoreAddrs := resolveEgressAddrs(t, "fusioncore.ai")
-
 	// setup deploys a pod bound to an authored ContainerProfile whose egress
-	// allows only fusioncore.ai (fusioncoreAddrs) on TCP/80.
+	// allows only fusioncore.ai at fusioncoreFixedIP on TCP/80. The allowed
+	// case makes cluster DNS answer that address (fusioncore.ai is a live
+	// third-party domain whose addresses change).
 	setup := func(t *testing.T) *testutils.TestWorkload {
 		t.Helper()
 		ns := testutils.NewRandomNamespace()
@@ -2728,8 +2774,7 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 
 		// The user authors ONE ContainerProfile (merging the former AP + NN
 		// surfaces); the pod's kubescape.io/user-defined-profile label names it.
-		_ = applyUserDefinedContainerProfile(t, ns.Name, "resources/containerprofile-user-defined-network.yaml",
-			withEgressAddrs("fusioncore.ai", fusioncoreAddrs))
+		_ = applyUserDefinedContainerProfile(t, ns.Name, "resources/containerprofile-user-defined-network.yaml")
 
 		wl, err := testutils.NewTestWorkload(ns.Name,
 			path.Join(utils.CurrentDir(), "resources/nginx-user-defined-deployment.yaml"))
@@ -2779,15 +2824,20 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 	//      No R0005 (DNS) and no R0011 (egress) expected.
 	// ---------------------------------------------------------------
 	t.Run("allowed_fusioncore_no_alert", func(t *testing.T) {
+		// Cluster DNS answers fusioncore.ai with fusioncoreFixedIP only (no
+		// AAAA), so the destination is the one the profile lists, whatever
+		// the domain's public records are.
+		overrideCoreDNS(t, fusioncoreCorefileBlock)
 		wl := setup(t)
 
-		// DNS lookup via nslookup (domain in NN).
-		stdout, stderr, err := wl.ExecIntoPod([]string{"nslookup", "fusioncore.ai"}, "curl")
+		// DNS lookup via nslookup (domain in NN), until the override answers.
+		var stdout, stderr string
+		var err error
+		require.Eventually(t, func() bool {
+			stdout, stderr, err = wl.ExecIntoPod([]string{"nslookup", "fusioncore.ai"}, "curl")
+			return slices.Equal(nslookupAnswers(stdout), []string{fusioncoreFixedIP})
+		}, 60*time.Second, 2*time.Second, "cluster DNS must answer fusioncore.ai with %s only", fusioncoreFixedIP)
 		t.Logf("nslookup fusioncore.ai → err=%v stdout=%q stderr=%q", err, stdout, stderr)
-		// The cluster's answer must be among the addresses the profile
-		// allows (resolved on the runner); otherwise an R0011 below would be
-		// a DNS difference, not a detection bug.
-		require.NoError(t, clusterAnswerErr(stdout, err, fusioncoreAddrs), "nslookup fusioncore.ai in the pod")
 
 		// HTTP via curl (domain + IP in NN).
 		stdout, stderr, err = wl.ExecIntoPod([]string{"curl", "-sm5", "http://fusioncore.ai"}, "curl")
@@ -2849,7 +2899,7 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 	//      Step 2: curl --resolve fusioncore.ai:80:8.8.4.4
 	//              Simulates a DNS MITM returning a different IP.
 	//              The domain is allowed but the connection goes to
-	//              8.8.4.4 (not one of fusioncoreAddrs) → R0011.
+	//              8.8.4.4 (not fusioncoreFixedIP) → R0011.
 	// ---------------------------------------------------------------
 	t.Run("mitm_spoofed_ip_R0011", func(t *testing.T) {
 		wl := setup(t)
@@ -2875,7 +2925,7 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 	// ---------------------------------------------------------------
 	// 28e. MITM — real CoreDNS poisoning via template plugin.
 	//      Poisons CoreDNS so fusioncore.ai resolves to 8.8.4.4
-	//      instead of its legitimate addresses (fusioncoreAddrs).
+	//      instead of the profile's fusioncoreFixedIP.
 	//
 	//      nslookup triggers the poisoned DNS response.
 	//      R0005 does NOT fire: fusioncore.ai is in the NN egress
@@ -3007,7 +3057,7 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 	//      Expected:
 	//        R0005 = 0 — domain is in NN, no PTR reverse-lookup.
 	//        R0011 fires — TCP egress to 128.130.194.56 which is
-	//                       NOT in the NN (only fusioncoreAddrs are).
+	//                       NOT in the NN (only fusioncoreFixedIP is).
 	//
 	//      NOTE: runs after 28e; modifies cluster-wide CoreDNS.
 	// ---------------------------------------------------------------
@@ -3113,7 +3163,7 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 			"DNS MITM: domain is in NN and no PTR lookup — R0005 should not fire")
 
 		// R0011 fires: TCP egress to 128.130.194.56 which is NOT
-		// in the NN (it allows only fusioncoreAddrs).
+		// in the NN (it allows only fusioncoreFixedIP).
 		require.Greater(t, countByRule(alerts, "R0011"), 0,
 			"DNS MITM: TCP to spoofed IP 128.130.194.56 must fire R0011")
 	})

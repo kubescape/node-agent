@@ -48,16 +48,17 @@ spec:
     app: curl-28
   # Allowed egress (R0005 domains, R0011 addresses). Anything not listed alerts.
   # fusioncore.ai is a live third-party domain whose addresses change (it
-  # moved from 162.0.217.171 to Cloudflare on 2026-12-07), so this entry has
-  # no ipAddress: Test_28 resolves the domain when it runs and replaces the
-  # entry with one copy per address (withEgressAddrs in
-  # tests/fixture_egress_test.go).
+  # moved from 162.0.217.171 to Cloudflare on 2026-12-07). Test_28 does not
+  # depend on them: its allowed case makes cluster DNS answer fusioncore.ai
+  # with this fixed address only (fusioncoreFixedIP and
+  # fusioncoreCorefileBlock in tests/fixture_egress_test.go).
   egress:
   - identifier: fusioncore-egress
     type: external
     dns: fusioncore.ai.
     dnsNames:
     - fusioncore.ai.
+    ipAddress: 1.0.0.1
     ports:
     - name: TCP-80
       protocol: TCP

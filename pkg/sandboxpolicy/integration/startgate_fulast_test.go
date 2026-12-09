@@ -9,35 +9,82 @@ import (
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/kubernetes/fake"
-	k8stesting "k8s.io/client-go/testing"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
-// slowNodeGet makes the first Node read of client wait for release (the
-// fake client ignores ctx, as a slow apiserver call would until its own
-// timeout). started is closed when it begins; returned is set just before
-// it returns.
+// slowNodeGet makes the first Node read through a Service's client wait for
+// release, as a slow apiserver call would until its own timeout. It blocks
+// outside the fake clientset (whose reactors run under one lock), so other
+// calls, such as the label patch, go on meanwhile (CodeRabbit #1269
+// r4861236608). started is closed when it begins; returned is set just
+// before it returns.
 type slowNodeGet struct {
 	started, release chan struct{}
 	returned         atomic.Bool
+	once             sync.Once
 }
 
-func newSlowNodeGet(client *fake.Clientset) *slowNodeGet {
+type slowNodeClient struct {
+	kubernetes.Interface
+	g *slowNodeGet
+}
+
+type slowCoreV1 struct {
+	corev1client.CoreV1Interface
+	g *slowNodeGet
+}
+
+type slowNodes struct {
+	corev1client.NodeInterface
+	g *slowNodeGet
+}
+
+func (c slowNodeClient) CoreV1() corev1client.CoreV1Interface {
+	return slowCoreV1{c.Interface.CoreV1(), c.g}
+}
+
+func (c slowCoreV1) Nodes() corev1client.NodeInterface {
+	return slowNodes{c.CoreV1Interface.Nodes(), c.g}
+}
+
+func (n slowNodes) Get(ctx context.Context, name string, opts metav1.GetOptions) (*corev1.Node, error) {
+	first := false
+	n.g.once.Do(func() { first = true })
+	if first {
+		close(n.g.started)
+		<-n.g.release
+		defer n.g.returned.Store(true)
+	}
+	return n.NodeInterface.Get(ctx, name, opts)
+}
+
+func newSlowNodeGet(s *Service) *slowNodeGet {
 	g := &slowNodeGet{started: make(chan struct{}), release: make(chan struct{})}
-	var once sync.Once
-	client.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
-		first := false
-		once.Do(func() { first = true })
-		if !first {
-			return false, nil, nil
-		}
-		close(g.started)
-		<-g.release
-		g.returned.Store(true)
-		return false, nil, nil
-	})
+	s.options.Kubernetes = slowNodeClient{s.options.Kubernetes, g}
 	return g
+}
+
+// stillBlocked fails if done is closed within a short wait.
+func stillBlocked(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+		t.Fatalf("%s returned while the Node read was still in flight", what)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// waitDone fails if done is not closed in time.
+func waitDone(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not return", what)
+	}
 }
 
 // #1263 follow-up 4 (fu31c review LOW-3): watchStartGate returns only after
@@ -45,7 +92,7 @@ func newSlowNodeGet(client *fake.Clientset) *slowNodeGet {
 func TestFULastWatchStartGateWaitsForRemoval(t *testing.T) {
 	s, client := s7rService(t, "")
 	s.options.StartupTaint = testStartupTaint
-	slow := newSlowNodeGet(client)
+	slow := newSlowNodeGet(s)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan struct{})
@@ -54,48 +101,53 @@ func TestFULastWatchStartGateWaitsForRemoval(t *testing.T) {
 		s.watchStartGate(ctx, func() startgate.ConnStatus { return startgate.ConnStatus{State: startgate.ConnConnected} })
 	}()
 	waitStarted(t, slow.started)
+	// The label patch is not held by the blocked read.
+	s7rWaitLabel(t, client, StartGateLabelReady, true)
 	cancel()
-	time.AfterFunc(100*time.Millisecond, func() { close(slow.release) })
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("watchStartGate did not return")
-	}
+	stillBlocked(t, done, "watchStartGate")
+	close(slow.release)
+	waitDone(t, done, "watchStartGate")
 	if !slow.returned.Load() {
-		t.Fatal("watchStartGate returned while the taint removal was still in flight")
+		t.Fatal("watchStartGate returned before the taint removal's read ended")
 	}
 }
 
 // #1263 follow-up 5 (fu31c review LOW-4): Service.Close joins the start
 // gate's reporting goroutines (here the gate-off stale taint removal).
 func TestFULastCloseJoinsReporting(t *testing.T) {
-	s, client := s7rService(t, "")
+	s, _ := s7rService(t, "")
 	s.options.StartupTaint = testStartupTaint
-	slow := newSlowNodeGet(client)
+	slow := newSlowNodeGet(s)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	if err := s.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	waitStarted(t, slow.started)
-	time.AfterFunc(100*time.Millisecond, func() { close(slow.release) })
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer closeCancel()
-	_ = s.Close(closeCtx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = s.Close(closeCtx)
+	}()
+	stillBlocked(t, done, "Close")
+	close(slow.release)
+	waitDone(t, done, "Close")
 	if !slow.returned.Load() {
-		t.Fatal("Close returned while a start gate reporting goroutine was still running")
+		t.Fatal("Close returned before the reporting goroutine's read ended")
 	}
 }
 
 // Follow-up 5: the join is bounded by Close's ctx: a reporting call that
 // does not end does not hold shutdown, and the overrun is reported.
 func TestFULastCloseJoinBoundedByCtx(t *testing.T) {
-	s, client := s7rService(t, "")
+	s, _ := s7rService(t, "")
 	s.options.StartupTaint = testStartupTaint
 	var mu sync.Mutex
 	var reports []error
 	s.options.OnError = func(err error) { mu.Lock(); reports = append(reports, err); mu.Unlock() }
-	slow := newSlowNodeGet(client)
+	slow := newSlowNodeGet(s)
 	t.Cleanup(func() { close(slow.release) })
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
