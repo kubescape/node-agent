@@ -14,6 +14,9 @@ VERSION=v0.57.0
 KUBESCAPE_GADGETS=bpf enforce_file enforce_network enforce_privilege exit fork hardlink http iouring_new iouring_old kmod network ptrace randomx ssh symlink unshare
 # BUILT_GADGETS are vendored under pkg/ebpf/gadgets and built under their full
 # upstream image name+tag so node-agent's pinned openImageName keeps resolving.
+# They have no wasm module and no nested go.mod (TestNoNestedModuleInGadgets):
+# consumers build them from node-agent's module copy, which leaves nested
+# modules out.
 BUILT_GADGETS=trace_exec trace_open
 TAG?=test
 # TAG?=v0.0.1
