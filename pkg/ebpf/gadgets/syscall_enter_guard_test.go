@@ -1,6 +1,7 @@
 package gadgets_test
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -65,24 +66,23 @@ func TestNoFaultableSyscallEnterTracepoint(t *testing.T) {
 	}
 }
 
-var igReplace = regexp.MustCompile(`(?m)^replace github\.com/inspektor-gadget/inspektor-gadget => (\S+ \S+)$`)
-
-// TestTraceExecWasmPinMatchesRoot fails when the vendored trace_exec wasm
-// module pins another inspektor-gadget version than node-agent's go.mod.
-func TestTraceExecWasmPinMatchesRoot(t *testing.T) {
-	read := func(path string) string {
-		b, err := os.ReadFile(path)
+// TestNoNestedModuleInGadgets fails when a gadget directory holds a go.mod.
+// A nested module is left out of node-agent's module zip, and consumers such
+// as armosec/private-node-agent build the gadgets from that module copy: the
+// gadget's wasm source would be missing there. node-agent does not run wasm
+// modules anyway (it does not register IG's wasm operator); decode in a Go
+// operator instead, as NewExecOperator does for trace_exec's args.
+func TestNoNestedModuleInGadgets(t *testing.T) {
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
-		m := igReplace.FindSubmatch(b)
-		if m == nil {
-			t.Fatalf("%s: no inspektor-gadget replace line", path)
+		if !d.IsDir() && d.Name() == "go.mod" {
+			t.Errorf("%s: a nested module is missing from node-agent's module zip, so consumers cannot build this gadget", path)
 		}
-		return string(m[1])
-	}
-	root, wasm := read("../../../go.mod"), read("trace_exec/go/go.mod")
-	if root != wasm {
-		t.Errorf("trace_exec/go/go.mod replaces inspektor-gadget with %q, go.mod with %q; keep them in sync", wasm, root)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

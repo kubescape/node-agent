@@ -49,7 +49,7 @@ pulled unmodified at `v0.57.0` (`Makefile` `VERSION`).
 The `trace_capabilities` 10240 change that used to need the fork is upstream in
 v0.57.0. `trace_open` is vendored under `pkg/ebpf/gadgets/trace_open` (upstream
 v0.57.0 plus the local dirfd path-resolution patch) and `trace_exec` under
-`pkg/ebpf/gadgets/trace_exec` (upstream v0.57.0). Both are built with the v0.57.0
+`pkg/ebpf/gadgets/trace_exec` (upstream v0.57.0 without its wasm module). Both are built with the v0.57.0
 gadget builder under their upstream image names (`BUILT_GADGETS`), and both
 attach their syscall enter side to a kprobe instead of a `sys_enter_*`
 tracepoint ([syscall-enter-ksyscall.md](syscall-enter-ksyscall.md)).

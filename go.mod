@@ -515,7 +515,6 @@ require (
 )
 
 // Pinned to the merge commit of kubescape/inspektor-gadget#70 (303bbcaf: the container hook records execve args with a kprobe, not sys_enter_execve, which runs on one CPU only on some kernels), on top of the merge commit of #69 (2df9f0eb: a gatekeeper that stops answering pings is killed and counts as lost), on top of the merge commit of #68 (b7a70e40: ring buffer loss coverage ends only after the programs are detached), on top of the merge commit of #67 (fd0ea890: ring buffer loss counted when polled without resetting the map, perf tracers hold datasource.LostDataCheckedAt at zero), on top of the merge commit of #66 (839e0e0c: ReportLostData counts lost samples); main there includes #65 and #41 (the fanotify gatekeeper and containerhook.Health).
-// pkg/ebpf/gadgets/trace_exec/go/go.mod pins the same version (TestTraceExecWasmPinMatchesRoot).
 replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261208164037-303bbcaf5084
 
 // Carried over from the inspektor-gadget fork go.mod; keep in sync with it.
