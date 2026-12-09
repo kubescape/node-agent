@@ -2059,7 +2059,10 @@ node-agent (which must tolerate the taint) removes it from its own Node:
 - with the gate on: on the gate's first `Connected` in this process, never
   on `Connecting`. While the gate is `Unavailable` the taint stays (fail
   closed), and each entry into `Unavailable` is reported through `OnError`
-  with the taint key, the runtime and the last error. Once removed, the taint
+  with the taint key, the runtime and the last error. If a removal is still
+  in flight then, the label is patched at once and the report waits for the
+  removal to end (none if it removed the taint or the gate left
+  `Unavailable`). Once removed, the taint
   is not put back by this process (no re-taint, also not on a reboot);
 - with the gate off (or a build without it) and the key set: at the sandbox
   policy service's start, so a disabled gate never strands a node. node-agent

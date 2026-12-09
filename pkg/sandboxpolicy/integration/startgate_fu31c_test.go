@@ -45,10 +45,12 @@ func TestFU31TaintRemovalDoesNotStallTick(t *testing.T) {
 	h := newS7RReporter()
 	var calls atomic.Int32
 	release := make(chan error)
+	started := make(chan struct{}, 2)
 	var taintReports []error
 	h.r.taint = &startupTaint{key: testStartupTaint, report: func(err error) { taintReports = append(taintReports, err) },
 		remove: func(ctx context.Context) error {
 			calls.Add(1)
+			started <- struct{}{}
 			select {
 			case err := <-release:
 				return err
@@ -59,30 +61,34 @@ func TestFU31TaintRemovalDoesNotStallTick(t *testing.T) {
 	now := time.Unix(1000, 0)
 	// The removal blocks; the tick still returns and patches the label.
 	h.atWithin(t, 2*time.Second, now, startgate.ConnConnected, "ready")
+	// The worker has run (CodeRabbit #1263 r4857504614: no race with it).
+	waitStarted(t, started)
+	inFlight := h.r.taintBusy
 	// While it is in flight: no second removal, and the metrics move on.
 	h.atWithin(t, 2*time.Second, now.Add(5*time.Second), startgate.ConnConnecting, "ready")
 	if cur, ok := h.metrics.StartGateStateValue(string(startgate.ConnConnecting)); !ok || !cur {
 		t.Fatal("state metric not updated while a removal was in flight")
 	}
 	h.atWithin(t, 2*time.Second, now.Add(6*time.Second), startgate.ConnConnected, "ready")
-	if n := calls.Load(); n != 1 {
-		t.Fatalf("%d removals in flight, want 1", n)
+	if n := calls.Load(); n != 1 || h.r.taintBusy != inFlight {
+		t.Fatalf("%d removals, a new one started %v; want the first one only", n, h.r.taintBusy != inFlight)
 	}
 	// It fails: reported once, retried only after the pause.
 	release <- errors.New("apiserver timeout")
-	h.r.taintIdle(t.Context(), true)
+	waitTaint(h)
 	if len(taintReports) != 1 || !strings.Contains(taintReports[0].Error(), "retried in "+startupTaintRetry.String()) {
 		t.Fatalf("taint reports %v", taintReports)
 	}
 	retryAt := h.r.taint.retryAt
 	h.atWithin(t, 2*time.Second, retryAt.Add(-time.Millisecond), startgate.ConnConnected, "ready")
-	h.r.taintIdle(t.Context(), true)
+	waitTaint(h)
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("retried before the pause: %d removals", n)
 	}
 	h.atWithin(t, 2*time.Second, retryAt, startgate.ConnConnected, "ready")
+	waitStarted(t, started)
 	release <- nil
-	h.r.taintIdle(t.Context(), true)
+	waitTaint(h)
 	if n := calls.Load(); n != 2 || !h.r.taint.done {
 		t.Fatalf("after the retry: %d removals, done %v", n, h.r.taint.done)
 	}
@@ -199,5 +205,102 @@ func TestFU31LastErrorAt(t *testing.T) {
 	h.at(t, now, startgate.ConnUnavailable, "unavailable")
 	if len(h.errs) != 1 || !strings.Contains(h.errs[0].Error(), "last error (at 2026-12-09T13:20:00Z): no such file") {
 		t.Fatalf("kept-taint report %v", h.errs)
+	}
+}
+
+// CodeRabbit #1263 r4857504637: a Connected registered inside the grace and
+// lost before StableConnection goes straight to Unavailable (the grace is
+// not restarted). A taint removal still in flight then must not hold back
+// the unavailable label: the label is patched on that tick, and the kept-
+// taint report follows once the removal ended, only if it did not remove
+// the taint, and only while the gate is still Unavailable.
+func TestFU31UnavailableLabelNotHeldByRemoval(t *testing.T) {
+	// The tracker does go straight from Connected to Unavailable.
+	at := time.Unix(1000, 0)
+	c := startgate.NewConnTracker(func() time.Time { return at })
+	c.Start()
+	at = at.Add(startgate.ConnectGrace - time.Second)
+	c.Registered(1)
+	if st := c.Status(); st.State != startgate.ConnConnected {
+		t.Fatalf("registered inside the grace: %s", st.State)
+	}
+	at = at.Add(time.Second)
+	c.Lost(1)
+	if st := c.Status(); st.State != startgate.ConnUnavailable {
+		t.Fatalf("lost before StableConnection, past the grace: %s, want Unavailable", st.State)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		removalErr error
+		reconnect  bool
+		wantReport bool
+	}{
+		{"removal failed", errors.New("apiserver timeout"), false, true},
+		{"removal succeeded", nil, false, false},
+		{"reconnected before it ended", errors.New("apiserver timeout"), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newS7RReporter()
+			release := make(chan error)
+			started := make(chan struct{}, 1)
+			h.r.taint = &startupTaint{key: testStartupTaint, report: func(error) {},
+				remove: func(ctx context.Context) error {
+					started <- struct{}{}
+					select {
+					case err := <-release:
+						return err
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}}
+			now := time.Unix(1000, 0)
+			h.state.LastError = "connection lost"
+			h.atWithin(t, 2*time.Second, now, startgate.ConnConnected, "ready")
+			waitStarted(t, started)
+			h.atWithin(t, 2*time.Second, now.Add(time.Second), startgate.ConnUnavailable, "ready", "unavailable")
+			if len(h.errs) != 0 {
+				t.Fatalf("kept-taint report before the removal ended: %v", h.errs)
+			}
+			patches := []string{"ready", "unavailable"}
+			if tc.reconnect {
+				h.atWithin(t, 2*time.Second, now.Add(2*time.Second), startgate.ConnConnected, "ready", "unavailable", "ready")
+				patches = append(patches, "ready")
+			}
+			release <- tc.removalErr
+			waitTaint(h)
+			// A later removal (the reconnect case retries) ends at once, so
+			// none is left running when the subtest ends.
+			h.r.taint.remove = func(context.Context) error { return errors.New("apiserver timeout") }
+			state := startgate.ConnUnavailable
+			if tc.reconnect {
+				state = startgate.ConnConnected
+			}
+			h.atWithin(t, 2*time.Second, now.Add(3*time.Second), state, patches...)
+			h.atWithin(t, 2*time.Second, now.Add(4*time.Second), state, patches...)
+			if got := len(h.errs); (got == 1) != tc.wantReport || got > 1 {
+				t.Fatalf("kept-taint reports %v, want one: %v", h.errs, tc.wantReport)
+			}
+			if tc.wantReport && !strings.Contains(h.errs[0].Error(), "startup taint "+testStartupTaint) {
+				t.Fatalf("report %v", h.errs[0])
+			}
+		})
+	}
+}
+
+// waitStarted waits for a removal to have started.
+func waitStarted(t *testing.T, started <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the removal did not start")
+	}
+}
+
+// waitTaint waits for the removal in flight, if any, to end.
+func waitTaint(h *s7rReporter) {
+	if h.r.taintBusy != nil {
+		<-h.r.taintBusy
 	}
 }

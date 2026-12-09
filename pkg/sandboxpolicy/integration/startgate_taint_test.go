@@ -178,7 +178,7 @@ func TestN3ReporterRemovesTaintOnConnectedOnly(t *testing.T) {
 		t.Fatal("removed on Connecting")
 	}
 	h.at(t, now, startgate.ConnConnected, "unavailable", "ready")
-	h.r.taintIdle(t.Context(), true) // the removal runs on its own goroutine
+	waitTaint(h) // the removal runs on its own goroutine
 	if calls != 1 || !h.r.taint.done {
 		t.Fatalf("on Connected: %d removals, done %v", calls, h.r.taint.done)
 	}

@@ -87,27 +87,24 @@ type startGateReporter struct {
 	// tick's metrics and label (rev-d NA-1 LOW-4). While it runs only that
 	// goroutine touches taint.
 	taintBusy chan struct{}
+	// keptPending is set on each entry into Unavailable (with a taint
+	// configured): the kept-taint report waits for any removal in flight to
+	// end (it may remove the taint) and is dropped if the state leaves
+	// Unavailable first. Nothing in the tick waits for a removal
+	// (CodeRabbit #1263).
+	keptPending bool
 }
 
 // taintIdle reports whether no taint removal is in flight, and forgets one
-// that ended. With wait it waits for one in flight to end (bounded by
-// startupTaintTimeout) unless ctx ends first.
-func (r *startGateReporter) taintIdle(ctx context.Context, wait bool) bool {
+// that ended. It never waits.
+func (r *startGateReporter) taintIdle() bool {
 	if r.taintBusy == nil {
 		return true
 	}
-	if wait {
-		select {
-		case <-r.taintBusy:
-		case <-ctx.Done():
-			return false
-		}
-	} else {
-		select {
-		case <-r.taintBusy:
-		default:
-			return false
-		}
+	select {
+	case <-r.taintBusy:
+	default:
+		return false
 	}
 	r.taintBusy = nil
 	return true
@@ -139,16 +136,20 @@ func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
 	}
 	if st.State != r.last {
 		r.last = st.State
-		// A removal still in flight is waited for: it may be the one that
-		// removes the taint. One starts only while Connected and ends within
-		// startupTaintTimeout, well inside ConnectGrace, so this does not wait
-		// in practice.
-		if st.State == startgate.ConnUnavailable && r.taint != nil && r.taintIdle(ctx, true) && !r.taint.done {
-			r.report(fmt.Errorf("start gate unavailable: startup taint %s:NoSchedule kept on the node until the gate connects (runtime %s, last error%s: %s)", r.taint.key, startGateRuntime(st, r.nodeRuntime), startGateLastErrorAt(st), st.LastError))
-		}
+		// Each entry into Unavailable reports the kept taint, once no
+		// removal is in flight (a Connected registered inside the grace and
+		// lost before StableConnection goes straight to Unavailable, so one
+		// may still run).
+		r.keptPending = st.State == startgate.ConnUnavailable && r.taint != nil
 		logger.L().Info("sandbox start gate connection", helpers.String("state", string(st.State)), helpers.String("runtime", startGateRuntime(st, r.nodeRuntime)), helpers.String("lastError", st.LastError+startGateLastErrorAt(st)))
 	}
-	if st.State == startgate.ConnConnected && r.taint != nil && r.taintIdle(ctx, false) && !r.taint.done && !now.Before(r.taint.retryAt) {
+	if r.keptPending && r.taintIdle() {
+		r.keptPending = false
+		if !r.taint.done {
+			r.report(fmt.Errorf("start gate unavailable: startup taint %s:NoSchedule kept on the node until the gate connects (runtime %s, last error%s: %s)", r.taint.key, startGateRuntime(st, r.nodeRuntime), startGateLastErrorAt(st), st.LastError))
+		}
+	}
+	if st.State == startgate.ConnConnected && r.taint != nil && r.taintIdle() && !r.taint.done && !now.Before(r.taint.retryAt) {
 		t, busy := r.taint, make(chan struct{})
 		r.taintBusy = busy
 		go func() {
