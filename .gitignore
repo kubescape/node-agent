@@ -7,3 +7,4 @@ resources/ebpf/falco/*
 __pycache__
 tracers.tar
 .omc
+core

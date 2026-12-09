@@ -6,11 +6,13 @@ package httpgateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
 // newBypassManager is a Manager with only its bypass parts, over a fake map.
@@ -126,5 +128,42 @@ func TestBypassNamesOff(t *testing.T) {
 	}
 	if c := m.BypassCounts()["a"]; c.NamesOff != "raw" {
 		t.Errorf("counts %+v", c)
+	}
+}
+
+// Manager.PolicyStatus carries the policy's bypass list, and dropped pods set truncated.
+func TestManagerPolicyStatusBypass(t *testing.T) {
+	m, _, _ := newBypassManager(nil)
+	m.rec, m.gate = NewReconciler(nil), NewHealthGate(GateConfig{}, nil, nil, nil, nil)
+	var states []PodState
+	for i := range api.MaxStatusBypassPods + 2 {
+		st := boundState(uint32(i+1), fmt.Sprintf("u%03d", i), func(p *Pod) { p.Bypass = "10.0.0.1" })
+		st.Decision.Policies = []PolicyRef{{UID: "p"}}
+		states = append(states, st)
+	}
+	plain := boundState(1000, "plain", nil)
+	plain.Decision.Policies = []PolicyRef{{UID: "p"}}
+	apply := func(states []PodState) {
+		t.Helper()
+		if err := m.applyBypass(context.Background(), states); err != nil {
+			t.Fatal(err)
+		}
+		m.rec.states = states
+	}
+	apply([]PodState{states[0], plain})
+	st, truncated := m.PolicyStatus("p")
+	if len(st.Bypass) != 1 || st.Bypass[0].Pod != "pod-u000" || st.Bypass[0].Destinations != 1 || st.BypassDropped != 0 || truncated || st.BoundPods != 2 {
+		t.Errorf("status %+v truncated %v", st, truncated)
+	}
+	if st, _ := m.PolicyStatus("other"); st.Bypass != nil {
+		t.Errorf("another policy got %+v", st.Bypass)
+	}
+	apply(states)
+	if st, truncated := m.PolicyStatus("p"); len(st.Bypass) != api.MaxStatusBypassPods || st.BypassDropped != 2 || !truncated {
+		t.Errorf("%d pods, dropped %d, truncated %v", len(st.Bypass), st.BypassDropped, truncated)
+	}
+	apply([]PodState{plain})
+	if st, truncated := m.PolicyStatus("p"); st.Bypass != nil || st.BypassDropped != 0 || truncated {
+		t.Errorf("after the pods went: %+v truncated %v", st, truncated)
 	}
 }
