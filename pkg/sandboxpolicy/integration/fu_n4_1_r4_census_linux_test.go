@@ -1,12 +1,14 @@
 package integration
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/containerd/nri/pkg/api"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
 	"golang.org/x/sys/unix"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -46,6 +48,19 @@ func inode(t *testing.T, p string) uint64 {
 	return st.Ino
 }
 
+// noTasksOn is podCgroupCensusOn as a proof of no task: an error, or the
+// tasks of the census.
+func noTasksOn(root, rel string, id uint64, fsType int64) error {
+	census, err := podCgroupCensusOn(root, rel, id, fsType)
+	if err != nil {
+		return err
+	}
+	if pids := censusPIDs(census); len(pids) > 0 {
+		return fmt.Errorf("%s holds %d tasks: %v", rel, len(pids), pids)
+	}
+	return nil
+}
+
 // FU-N4-1 r4: a dead sandbox's pod cgroup is proven to run no task only
 // when it is gone (its parent, on cgroup v2, has no such entry) or when it
 // and every cgroup below it list no PID. Anything else is no proof.
@@ -77,7 +92,7 @@ func TestFUN41R4PodCgroupNoTasks(t *testing.T) {
 			if tc.id != nil {
 				id = tc.id(root)
 			}
-			err := podCgroupNoTasksOn(root, tc.rel, id, fsType)
+			err := noTasksOn(root, tc.rel, id, fsType)
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("err = %v, want %q", err, tc.wantErr)
 			}
@@ -92,7 +107,7 @@ func TestFUN41R4PodCgroupNoTasks(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(root, "kubepods/pod1/ctr/cgroup.procs"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := podCgroupNoTasksOn(root, "/kubepods/pod1", 0, fsType); err == nil || !strings.Contains(err.Error(), "ctr/cgroup.procs") || !strings.Contains(err.Error(), "is a directory") {
+		if err := noTasksOn(root, "/kubepods/pod1", 0, fsType); err == nil || !strings.Contains(err.Error(), "ctr/cgroup.procs") || !strings.Contains(err.Error(), "is a directory") {
 			t.Fatalf("err = %v, want the cgroup.procs read error", err)
 		}
 	})
@@ -102,7 +117,7 @@ func TestFUN41R4PodCgroupNoTasks(t *testing.T) {
 		root := t.TempDir()
 		noTasksTree(t, root, map[string]string{"pod1": ""})
 		for _, rel := range []string{"/kubepods/pod1", "/kubepods/pod2"} {
-			if err := podCgroupNoTasks(root, rel, 0); err == nil || !strings.Contains(err.Error(), "cgroup v2") {
+			if _, err := podCgroupCensus(root, rel, 0); err == nil || !strings.Contains(err.Error(), "cgroup v2") {
 				t.Fatalf("%s: err = %v, want the cgroup v2 refusal", rel, err)
 			}
 		}
@@ -113,7 +128,7 @@ func TestFUN41R4PodCgroupNoTasks(t *testing.T) {
 		if err := os.Symlink(t.TempDir(), filepath.Join(root, "kubepods/pod1")); err != nil {
 			t.Fatal(err)
 		}
-		if err := podCgroupNoTasksOn(root, "/kubepods/pod1", 0, fsType); err == nil {
+		if err := noTasksOn(root, "/kubepods/pod1", 0, fsType); err == nil {
 			t.Fatal("a symlinked pod cgroup was proven")
 		}
 	})
@@ -137,7 +152,7 @@ func TestFUN41R4NoLiveTasks(t *testing.T) {
 	}{
 		{name: "gone", procs: map[string]string{"besteffort": ""}, parent: cgroupfs},
 		{name: "empty", procs: map[string]string{"besteffort/pod" + uid: "", "besteffort/pod" + uid + "/ctr": ""}, parent: cgroupfs},
-		{name: "a task", procs: map[string]string{"besteffort/pod" + uid: "", "besteffort/pod" + uid + "/ctr": "200\n"}, parent: cgroupfs, wantErr: "holds 1 tasks"},
+		{name: "a task", procs: map[string]string{"besteffort/pod" + uid: "", "besteffort/pod" + uid + "/ctr": "200\n"}, parent: cgroupfs, wantErr: "holds tasks of no listed sandbox or container: [200 in /kubepods/besteffort/pod" + uid + "/ctr]"},
 		{name: "unreadable", procs: map[string]string{"besteffort/pod" + uid: "", "besteffort/pod" + uid + "/ctr": "-"}, parent: cgroupfs, wantErr: "cgroup.procs"},
 		{name: "no CgroupParent", parent: "", wantErr: "not derived"},
 		{name: "another pod's CgroupParent", parent: "/kubepods/besteffort/podother", wantErr: "not derived"},
@@ -145,8 +160,8 @@ func TestFUN41R4NoLiveTasks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			fsType := noTasksTree(t, root, tc.procs)
-			n := &nriGate{cgroupNoTasks: func(path string, id uint64) error { return podCgroupNoTasksOn(root, path, id, fsType) }}
-			err := n.NoLiveTasks(pod(tc.parent))
+			n := &nriGate{cgroupCensus: func(path string, id uint64) ([]cgroupProcs, error) { return podCgroupCensusOn(root, path, id, fsType) }}
+			err := n.NoLiveTasks(pod(tc.parent), startgate.TaskAllowance{})
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("err = %v, want %q", err, tc.wantErr)
 			}
@@ -154,8 +169,8 @@ func TestFUN41R4NoLiveTasks(t *testing.T) {
 	}
 	t.Run("systemd slice", func(t *testing.T) {
 		var got string
-		n := &nriGate{cgroupNoTasks: func(path string, id uint64) error { got = path; return nil }}
-		if err := n.NoLiveTasks(pod("kubepods-besteffort-pod" + strings.ReplaceAll(uid, "-", "_") + ".slice")); err != nil {
+		n := &nriGate{cgroupCensus: func(path string, id uint64) ([]cgroupProcs, error) { got = path; return nil, nil }}
+		if err := n.NoLiveTasks(pod("kubepods-besteffort-pod"+strings.ReplaceAll(uid, "-", "_")+".slice"), startgate.TaskAllowance{}); err != nil {
 			t.Fatal(err)
 		}
 		if want := "/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod" + strings.ReplaceAll(uid, "-", "_") + ".slice"; got != want {
@@ -163,7 +178,7 @@ func TestFUN41R4NoLiveTasks(t *testing.T) {
 		}
 	})
 	t.Run("no reader", func(t *testing.T) {
-		if err := (&nriGate{}).NoLiveTasks(pod(cgroupfs)); err == nil {
+		if err := (&nriGate{}).NoLiveTasks(pod(cgroupfs), startgate.TaskAllowance{}); err == nil {
 			t.Fatal("no cgroup reader proved the census")
 		}
 	})
@@ -171,13 +186,13 @@ func TestFUN41R4NoLiveTasks(t *testing.T) {
 		g := &podGate{pods: map[types.UID]*gatePod{uid: {sandbox: gateSandbox{CgroupID: 77, CgroupPath: "/known/pod"}, sandboxes: map[string]uint64{"sb1": 77}}}}
 		var got string
 		var gotID uint64
-		n := &nriGate{gate: g, cgroupNoTasks: func(path string, id uint64) error { got, gotID = path, id; return nil }}
-		if err := n.NoLiveTasks(pod(cgroupfs)); err != nil || got != "/known/pod" || gotID != 77 {
+		n := &nriGate{gate: g, cgroupCensus: func(path string, id uint64) ([]cgroupProcs, error) { got, gotID = path, id; return nil, nil }}
+		if err := n.NoLiveTasks(pod(cgroupfs), startgate.TaskAllowance{}); err != nil || got != "/known/pod" || gotID != 77 {
 			t.Fatalf("NoLiveTasks = %v on %s:%d, want the known /known/pod:77", err, got, gotID)
 		}
 		// Known by ID, path unknown: no proof (never another path).
 		g.pods[uid].sandbox = gateSandbox{CgroupID: 78}
-		if err := n.NoLiveTasks(pod(cgroupfs)); err == nil {
+		if err := n.NoLiveTasks(pod(cgroupfs), startgate.TaskAllowance{}); err == nil {
 			t.Fatal("a known cgroup with no path was proven")
 		}
 	})

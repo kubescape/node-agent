@@ -50,18 +50,25 @@ func beneath(fd int, name string, flags uint64) (int, error) {
 	return unix.Openat2(fd, name, &unix.OpenHow{Flags: flags | unix.O_RDONLY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS})
 }
 
-// cgroupTasks returns the PIDs listed in cgroup.procs of the cgroup v2
-// directory rel under root and of every cgroup below it (FU-N4-1). rel must
-// still be cgroup id (its inode). Symlinks and paths outside root are
-// refused; any open, read or parse error, a directory not on cgroup v2, or
-// a tree deeper than cgroupDepthLimit fails it.
-func cgroupTasks(root, rel string, id uint64) ([]uint32, error) {
+// cgroupProcs is one cgroup of a census: its path (rel, then the names
+// below it) and the PIDs its cgroup.procs lists.
+type cgroupProcs struct {
+	path string
+	pids []uint32
+}
+
+// cgroupTasks returns, by cgroup, the PIDs listed in cgroup.procs of the
+// cgroup v2 directory rel under root and of every cgroup below it
+// (FU-N4-1). rel must still be cgroup id (its inode). Symlinks and paths
+// outside root are refused; any open, read or parse error, a directory not
+// on cgroup v2, or a tree deeper than cgroupDepthLimit fails it.
+func cgroupTasks(root, rel string, id uint64) ([]cgroupProcs, error) {
 	return cgroupTasksOn(root, rel, id, unix.CGROUP2_SUPER_MAGIC)
 }
 
 // cgroupTasksOn is cgroupTasks with the filesystem type every directory
 // must have (tests: a temporary directory's).
-func cgroupTasksOn(root, rel string, id uint64, fsType int64) ([]uint32, error) {
+func cgroupTasksOn(root, rel string, id uint64, fsType int64) ([]cgroupProcs, error) {
 	dir, err := os.Open(root)
 	if err != nil {
 		return nil, err
@@ -79,78 +86,77 @@ func cgroupTasksOn(root, rel string, id uint64, fsType int64) ([]uint32, error) 
 	if stat.Ino != id {
 		return nil, fmt.Errorf("%s is cgroup %d now, not %d", rel, stat.Ino, id)
 	}
-	var pids []uint32
-	if err := walkCgroupTasks(fd, rel, fsType, 0, &pids); err != nil {
+	var census []cgroupProcs
+	if err := walkCgroupTasks(fd, rel, fsType, 0, &census); err != nil {
 		return nil, err
 	}
-	return pids, nil
+	return census, nil
 }
 
-// podCgroupNoTasks proves that the pod cgroup rel under root is gone, or
-// that it and every cgroup below it hold no task (FU-N4-1: a sandbox whose
-// pause process is gone). id, when not 0, is the cgroup ID rel must still
-// have. Gone means: rel's parent opens, on cgroup v2, and has no entry
-// rel; a missing parent (a wrong root or prefix) proves nothing. Any other
-// open, read or parse error, another cgroup at rel, a directory not on
-// cgroup v2, or a tree deeper than cgroupDepthLimit is no proof, and so is
-// any PID in the census.
-func podCgroupNoTasks(root, rel string, id uint64) error {
-	return podCgroupNoTasksOn(root, rel, id, unix.CGROUP2_SUPER_MAGIC)
+// podCgroupCensus is the census of a pod cgroup that may be gone (FU-N4-1:
+// a sandbox whose pause process is gone): nil when the pod cgroup rel
+// under root is gone, else, by cgroup, the PIDs that cgroup.procs lists in
+// it and in every cgroup below it (cgroupTasks). id, when not 0, is the
+// cgroup ID rel must still have. Gone means: rel's parent opens, on cgroup
+// v2, and has no entry rel; a missing parent (a wrong root or prefix)
+// proves nothing. Any other open, read or parse error, another cgroup at
+// rel, a directory not on cgroup v2, or a tree deeper than
+// cgroupDepthLimit fails it.
+func podCgroupCensus(root, rel string, id uint64) ([]cgroupProcs, error) {
+	return podCgroupCensusOn(root, rel, id, unix.CGROUP2_SUPER_MAGIC)
 }
 
-// podCgroupNoTasksOn is podCgroupNoTasks with the filesystem type every
+// podCgroupCensusOn is podCgroupCensus with the filesystem type every
 // directory must have (tests: a temporary directory's).
-func podCgroupNoTasksOn(root, rel string, id uint64, fsType int64) error {
+func podCgroupCensusOn(root, rel string, id uint64, fsType int64) ([]cgroupProcs, error) {
 	name := strings.TrimPrefix(rel, "/")
 	if name == "" || !strings.HasPrefix(rel, "/") || path.Clean(rel) != rel {
-		return fmt.Errorf("%q is not a clean absolute cgroup path", rel)
+		return nil, fmt.Errorf("%q is not a clean absolute cgroup path", rel)
 	}
 	dir, err := os.Open(root)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer dir.Close()
 	parent := path.Dir(name)
 	pfd, err := beneath(int(dir.Fd()), parent, unix.O_DIRECTORY)
 	if err != nil {
-		return fmt.Errorf("parent of %s: %w", rel, err)
+		return nil, fmt.Errorf("parent of %s: %w", rel, err)
 	}
 	defer unix.Close(pfd)
 	var fs unix.Statfs_t
 	if err := unix.Fstatfs(pfd, &fs); err != nil {
-		return fmt.Errorf("parent of %s: %w", rel, err)
+		return nil, fmt.Errorf("parent of %s: %w", rel, err)
 	}
 	if fs.Type != fsType {
-		return fmt.Errorf("parent of %s is not on cgroup v2", rel)
+		return nil, fmt.Errorf("parent of %s is not on cgroup v2", rel)
 	}
 	fd, err := beneath(pfd, path.Base(name), unix.O_DIRECTORY)
 	if errors.Is(err, unix.ENOENT) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf("%s: %w", rel, err)
+		return nil, fmt.Errorf("%s: %w", rel, err)
 	}
 	defer unix.Close(fd)
 	var stat unix.Stat_t
 	if err := unix.Fstat(fd, &stat); err != nil {
-		return fmt.Errorf("%s: %w", rel, err)
+		return nil, fmt.Errorf("%s: %w", rel, err)
 	}
 	if id != 0 && stat.Ino != id {
-		return fmt.Errorf("%s is cgroup %d now, not %d", rel, stat.Ino, id)
+		return nil, fmt.Errorf("%s is cgroup %d now, not %d", rel, stat.Ino, id)
 	}
-	var pids []uint32
-	if err := walkCgroupTasks(fd, rel, fsType, 0, &pids); err != nil {
-		return err
+	var census []cgroupProcs
+	if err := walkCgroupTasks(fd, rel, fsType, 0, &census); err != nil {
+		return nil, err
 	}
-	if len(pids) > 0 {
-		return fmt.Errorf("%s holds %d tasks: %v", rel, len(pids), pids[:min(len(pids), 8)])
-	}
-	return nil
+	return census, nil
 }
 
-// walkCgroupTasks adds to pids the PIDs of cgroup.procs in the directory
-// fd (path, for errors) and in every directory below it.
-func walkCgroupTasks(fd int, path string, fsType int64, depth int, pids *[]uint32) error {
+// walkCgroupTasks adds to census the cgroup.procs of the directory fd
+// (path: its path from the census's rel, by which a task is attributed)
+// and of every directory below it.
+func walkCgroupTasks(fd int, path string, fsType int64, depth int, census *[]cgroupProcs) error {
 	if depth > cgroupDepthLimit {
 		return fmt.Errorf("%s: deeper than %d cgroups", path, cgroupDepthLimit)
 	}
@@ -171,13 +177,15 @@ func walkCgroupTasks(fd int, path string, fsType int64, depth int, pids *[]uint3
 	if err != nil {
 		return fmt.Errorf("%s/cgroup.procs: %w", path, err)
 	}
+	procsOf := cgroupProcs{path: path}
 	for line := range strings.Lines(string(data)) {
 		pid, err := strconv.ParseUint(strings.TrimSpace(line), 10, 32)
 		if err != nil {
 			return fmt.Errorf("%s/cgroup.procs: %w", path, err)
 		}
-		*pids = append(*pids, uint32(pid))
+		procsOf.pids = append(procsOf.pids, uint32(pid))
 	}
+	*census = append(*census, procsOf)
 	dup, err := unix.Dup(fd)
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
@@ -201,7 +209,7 @@ func walkCgroupTasks(fd int, path string, fsType int64, depth int, pids *[]uint3
 		if err != nil {
 			return fmt.Errorf("%s: %w", child, err)
 		}
-		err = walkCgroupTasks(cfd, child, fsType, depth+1, pids)
+		err = walkCgroupTasks(cfd, child, fsType, depth+1, census)
 		_ = unix.Close(cfd)
 		if err != nil {
 			return err

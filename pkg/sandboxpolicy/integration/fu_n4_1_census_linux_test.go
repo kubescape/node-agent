@@ -39,6 +39,15 @@ func censusTree(t *testing.T, root string, procs map[string]string) (uint64, int
 	return st.Ino, fs.Type
 }
 
+// censusPIDs is every PID of census.
+func censusPIDs(census []cgroupProcs) []uint32 {
+	var pids []uint32
+	for _, c := range census {
+		pids = append(pids, c.pids...)
+	}
+	return pids
+}
+
 // FU-N4-1 (CodeRabbit #1258 4847294101): the census walks the pod cgroup
 // and every cgroup below it; anything it cannot read fails it.
 func TestFUN41CgroupTasksWalk(t *testing.T) {
@@ -56,7 +65,8 @@ func TestFUN41CgroupTasksWalk(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			id, fsType := censusTree(t, root, tc.procs)
-			pids, err := cgroupTasksOn(root, "/pod", id, fsType)
+			census, err := cgroupTasksOn(root, "/pod", id, fsType)
+			pids := censusPIDs(census)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want %q", err, tc.wantErr)
@@ -133,18 +143,18 @@ func TestFUN41OnlyPauseTasks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			id, fsType := censusTree(t, root, tc.procs)
-			n := &nriGate{cgroupTasks: func(path string, id uint64) ([]uint32, error) { return cgroupTasksOn(root, path, id, fsType) }}
+			n := &nriGate{cgroupTasks: func(path string, id uint64) ([]cgroupProcs, error) { return cgroupTasksOn(root, path, id, fsType) }}
 			sb := startgate.Sandbox{ID: "sb1", CgroupID: id, CgroupPath: "/pod"}
 			if tc.noCg {
 				sb.CgroupID = 0
 			}
-			err := n.OnlyPauseTasks(sb, &api.PodSandbox{Id: "sb1", Pid: tc.pid})
+			err := n.OnlyPauseTasks(sb, &api.PodSandbox{Id: "sb1", Pid: tc.pid}, startgate.TaskAllowance{})
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("err = %v, want %q", err, tc.wantErr)
 			}
 		})
 	}
-	if err := (&nriGate{}).OnlyPauseTasks(startgate.Sandbox{CgroupID: 1, CgroupPath: "/pod"}, &api.PodSandbox{Pid: 1}); err == nil {
+	if err := (&nriGate{}).OnlyPauseTasks(startgate.Sandbox{CgroupID: 1, CgroupPath: "/pod"}, &api.PodSandbox{Pid: 1}, startgate.TaskAllowance{}); err == nil {
 		t.Fatal("no cgroup reader proved the census")
 	}
 }

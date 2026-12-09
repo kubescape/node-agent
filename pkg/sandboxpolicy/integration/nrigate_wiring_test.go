@@ -62,9 +62,9 @@ func TestS5ReviewF1SynchronizeThroughNRIGate(t *testing.T) {
 		n := readyNRIGate(t, s, backend)
 		var censused []string
 		var censusErr error
-		n.cgroupNoTasks = func(path string, id uint64) error {
+		n.cgroupCensus = func(path string, id uint64) ([]cgroupProcs, error) {
 			censused = append(censused, fmt.Sprintf("%s:%d", path, id))
-			return censusErr
+			return nil, censusErr
 		}
 		p, err := startgate.NewPlugin(n, startgate.Options{})
 		if err != nil {

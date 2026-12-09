@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -56,9 +57,9 @@ type nriGate struct {
 	source   sandboxpolicy.PodSource
 	resolve  func(podSandbox) (string, uint64, error)
 	// cgroupTasks is Service.podCgroupTasks (OnlyPauseTasks).
-	cgroupTasks func(path string, id uint64) ([]uint32, error)
-	// cgroupNoTasks is Service.podCgroupNoTasks (NoLiveTasks).
-	cgroupNoTasks func(path string, id uint64) error
+	cgroupTasks func(path string, id uint64) ([]cgroupProcs, error)
+	// cgroupCensus is Service.podCgroupCensus (NoLiveTasks).
+	cgroupCensus func(path string, id uint64) ([]cgroupProcs, error)
 	// alive reports whether a host PID's process exists (pidfd_open;
 	// replaced in tests). restartSurvival reports whether restart survival
 	// is on (RestartPinRoot; replaced in tests).
@@ -561,7 +562,7 @@ func ownCgroupID(read func(pid uint32) ([]byte, error), id func(string) (uint64,
 // classification's Lookup), a bounded API GET for an informer miss (Fetch),
 // and the pod cgroup resolver with the learned layout.
 func (s *Service) newNRIGate(syncer nriSyncer, procRoot string) *nriGate {
-	n := &nriGate{s: s, sync: syncer, procRoot: procRoot, payloads: map[types.UID]nriPayload{}, alive: pidAlive, cgroupTasks: s.podCgroupTasks, cgroupNoTasks: s.podCgroupNoTasks, restartSurvival: func() bool { return RestartPinRoot() != "" }, now: time.Now,
+	n := &nriGate{s: s, sync: syncer, procRoot: procRoot, payloads: map[types.UID]nriPayload{}, alive: pidAlive, cgroupTasks: s.podCgroupTasks, cgroupCensus: s.podCgroupCensus, restartSurvival: func() bool { return RestartPinRoot() != "" }, now: time.Now,
 		lifetimeLock: func() error { return s.agentLock.hold(host.HostRoot, execFenceRunView) }}
 	pods := s.pods.Core().V1().Pods().Lister()
 	namespaces := s.namespaces.Core().V1().Namespaces().Lister()
@@ -735,14 +736,16 @@ func (n *nriGate) knownCgroup(uid types.UID, id string) (uint64, string) {
 
 // NoLiveTasks proves that a sandbox whose pause process is gone runs no
 // task (FU-N4-1): its pod cgroup is gone, or it and every cgroup below it
-// hold no task (Service.podCgroupNoTasks: cgroup.procs read in the host
-// cgroup namespace). The pod cgroup is the one the gate knows for the
-// sandbox (its join; still that cgroup ID), else the one the payload's
+// hold no task but the ones allow accounts for, the pod's other listed
+// sandboxes (Service.podCgroupCensus: cgroup.procs read in the host cgroup
+// namespace; unaccounted). The pod cgroup is the one the gate knows for
+// the sandbox (its join; still that cgroup ID), else the one the payload's
 // CgroupParent names (cgroupParentPath; the resolver cannot be used: it
 // places the pod cgroup by the pause process, which is gone, and the
 // learned layout needs the pod's QoS class). A path that cannot be
-// derived, no reader, or any read error is no proof.
-func (n *nriGate) NoLiveTasks(pod *api.PodSandbox) error {
+// derived, an allowed cgroup not below it, no reader, any read error, or
+// any task allow does not account for is no proof.
+func (n *nriGate) NoLiveTasks(pod *api.PodSandbox, allow startgate.TaskAllowance) error {
 	uid := types.UID(pod.GetUid())
 	id, cgPath := n.knownCgroup(uid, pod.GetId())
 	if id != 0 && cgPath == "" {
@@ -755,13 +758,56 @@ func (n *nriGate) NoLiveTasks(pod *api.PodSandbox) error {
 		}
 		cgPath = p
 	}
-	if n.cgroupNoTasks == nil {
+	if n.cgroupCensus == nil {
 		return errors.New("no cgroup reader")
 	}
-	if err := n.cgroupNoTasks(cgPath, id); err != nil {
+	if err := allowedBelow(cgPath, allow); err != nil {
+		return err
+	}
+	census, err := n.cgroupCensus(cgPath, id)
+	if err != nil {
 		return fmt.Errorf("pod cgroup %s: %w", cgPath, err)
 	}
+	if others, _ := unaccounted(census, allow, 0); len(others) > 0 {
+		return fmt.Errorf("pod cgroup %s holds tasks of no listed sandbox or container: %s", cgPath, others)
+	}
 	return nil
+}
+
+// allowedBelow checks that every cgroup allow names is a clean path below
+// the pod cgroup podPath (a resolved path elsewhere, or the pod cgroup
+// itself, would account for tasks that are not the pod's other sandboxes':
+// FU-N4-1).
+func allowedBelow(podPath string, allow startgate.TaskAllowance) error {
+	for _, dir := range allow.Dirs {
+		if path.Clean(dir) != dir || !strings.HasPrefix(dir, podPath+"/") {
+			return fmt.Errorf("cgroup %q of a listed container or sandbox is not below the pod cgroup %s", dir, podPath)
+		}
+	}
+	return nil
+}
+
+// unaccounted returns the tasks of census that allow does not account for
+// (FU-N4-1): a task is accounted for when its cgroup is one of allow.Dirs
+// or below one, or its PID is own (the pause process of OnlyPauseTasks; 0:
+// none). Attribution is by the cgroup path the walk
+// read it at. ownSeen reports whether own was listed. At most 8 tasks are
+// returned, as "PID in cgroup".
+func unaccounted(census []cgroupProcs, allow startgate.TaskAllowance, own uint32) (others []string, ownSeen bool) {
+	for _, c := range census {
+		if slices.ContainsFunc(allow.Dirs, func(dir string) bool { return c.path == dir || strings.HasPrefix(c.path, dir+"/") }) {
+			continue
+		}
+		for _, pid := range c.pids {
+			switch {
+			case own != 0 && pid == own:
+				ownSeen = true
+			case len(others) < 8:
+				others = append(others, fmt.Sprintf("%d in %s", pid, c.path))
+			}
+		}
+	}
+	return others, ownSeen
 }
 
 // PauseAlive reports whether the sandbox's pause process exists. A PID of
@@ -772,13 +818,15 @@ func (n *nriGate) PauseAlive(pod *api.PodSandbox) bool {
 }
 
 // OnlyPauseTasks proves that the sandbox's pod cgroup and every cgroup
-// below it hold no task but the pause process (FU-N4-1): the census
+// below it hold no task but the pause process and the tasks allow accounts
+// for, the pod's other listed sandboxes (FU-N4-1): the census
 // (cgroup.procs, read in the host cgroup namespace, and so in the host PID
-// namespace Registration checked) lists the pause PID and no other. No
-// pause PID, an unresolved cgroup, any read error, or any other PID
-// (a task of a container the runtime does not list, an UNKNOWN one, or a
-// PID not visible here, read as 0) is no proof.
-func (n *nriGate) OnlyPauseTasks(sb startgate.Sandbox, pod *api.PodSandbox) error {
+// namespace Registration checked) lists the pause PID and no other
+// unaccounted PID (unaccounted). No pause PID, an unresolved cgroup, an
+// allowed cgroup not below it, any read error, or any other PID (a task of
+// a container the runtime does not list, an UNKNOWN one, or a PID not
+// visible here, read as 0) is no proof.
+func (n *nriGate) OnlyPauseTasks(sb startgate.Sandbox, pod *api.PodSandbox, allow startgate.TaskAllowance) error {
 	pause := pod.GetPid()
 	switch {
 	case pause == 0:
@@ -788,19 +836,14 @@ func (n *nriGate) OnlyPauseTasks(sb startgate.Sandbox, pod *api.PodSandbox) erro
 	case n.cgroupTasks == nil:
 		return errors.New("no cgroup reader")
 	}
-	pids, err := n.cgroupTasks(sb.CgroupPath, sb.CgroupID)
+	if err := allowedBelow(sb.CgroupPath, allow); err != nil {
+		return err
+	}
+	census, err := n.cgroupTasks(sb.CgroupPath, sb.CgroupID)
 	if err != nil {
 		return fmt.Errorf("pod cgroup %s: %w", sb.CgroupPath, err)
 	}
-	var others []uint32
-	seen := false
-	for _, pid := range pids {
-		if pid == pause {
-			seen = true
-		} else if len(others) < 8 {
-			others = append(others, pid)
-		}
-	}
+	others, seen := unaccounted(census, allow, pause)
 	if len(others) > 0 {
 		return fmt.Errorf("pod cgroup %s holds tasks other than the pause process %d: %v", sb.CgroupPath, pause, others)
 	}

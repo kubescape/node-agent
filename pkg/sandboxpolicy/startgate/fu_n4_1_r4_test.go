@@ -19,7 +19,7 @@ import (
 // naming the sandbox and the census error.
 func TestFUN41R4DeadSandboxNeedsNoLiveTasksProof(t *testing.T) {
 	for _, class := range []sandboxpolicy.PodClassification{sel(true), withExec(sel(true)), unselected} {
-		g := &classifyByID{fakeGate: fakeGate{realPauseAlive: true, marks: [][]sandboxpolicy.PodSectionResult{ok()},
+		g := &classifyByID{fakeGate: fakeGate{marks: [][]sandboxpolicy.PodSectionResult{ok()},
 			notNoLive: map[string]error{"sb2": errors.New("cgroup.procs: permission denied")}},
 			byID: map[string]sandboxpolicy.PodClassification{"sb1": unselected, "sb2": class}}
 		var reports []string

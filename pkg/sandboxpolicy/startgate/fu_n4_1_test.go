@@ -252,7 +252,8 @@ func TestFUN41UnprovenCensusFailsSynchronize(t *testing.T) {
 	}{
 		{name: "an UNKNOWN container's task", census: errors.New("pod cgroup /kubepods/pod holds tasks other than the pause process 100: [200]"), pid: 100, wantErr: "other than the pause process"},
 		{name: "census unreadable", census: errors.New("cgroup.procs: permission denied"), pid: 100, wantErr: "permission denied"},
-		{name: "no pause PID", pid: 0, wantErr: "no pause PID"},
+		// No pause PID: PauseAlive is false, so the sandbox takes the
+		// dead-sandbox path (TestFUN41R4DeadSandboxNeedsNoLiveTasksProof).
 		{name: "cgroup unresolved", pid: 100, noCg: true, wantErr: "not resolved"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

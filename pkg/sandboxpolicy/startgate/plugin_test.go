@@ -67,9 +67,32 @@ type fakeGate struct {
 
 	// notNoLive answers NoLiveTasks by sandbox ID (default: proven).
 	notNoLive map[string]error
-	// realPauseAlive: PauseAlive answers as nriGate's does (PID 0 is not
-	// alive), not by dead alone.
-	realPauseAlive bool
+	// census, when set for a pod UID, is its pod cgroup's census (cgroup
+	// path: PIDs): NoLiveTasks and OnlyPauseTasks then fail on a task the
+	// allowance does not account for, as nriGate's do. allowances records
+	// the allowance each census got, by sandbox ID.
+	census     map[types.UID]map[string][]uint32
+	allowances map[string]TaskAllowance
+}
+
+// censusCheck answers a census of pod with allow (own: the pause PID of
+// OnlyPauseTasks, else 0) from census, as nriGate's unaccounted does.
+func (g *fakeGate) censusCheck(pod *api.PodSandbox, allow TaskAllowance, own uint32) error {
+	if g.allowances == nil {
+		g.allowances = map[string]TaskAllowance{}
+	}
+	g.allowances[pod.GetId()] = allow
+	for dir, pids := range g.census[types.UID(pod.GetUid())] {
+		if slices.ContainsFunc(allow.Dirs, func(d string) bool { return dir == d || strings.HasPrefix(dir, d+"/") }) {
+			continue
+		}
+		for _, pid := range pids {
+			if pid != own {
+				return fmt.Errorf("task %d in %s is unaccounted for", pid, dir)
+			}
+		}
+	}
+	return nil
 }
 
 func (g *fakeGate) record(format string, args ...any) {
@@ -164,24 +187,28 @@ func (g *fakeGate) HoldsMark(types.UID) bool {
 
 func (g *fakeGate) PauseAlive(pod *api.PodSandbox) bool {
 	g.record("PauseAlive %s", pod.GetId())
-	if g.realPauseAlive && pod.GetPid() == 0 {
-		return false
-	}
-	return !g.dead[pod.GetId()]
+	// As nriGate's: PID 0 is not alive.
+	return pod.GetPid() != 0 && !g.dead[pod.GetId()]
 }
 
-func (g *fakeGate) NoLiveTasks(pod *api.PodSandbox) error {
+func (g *fakeGate) NoLiveTasks(pod *api.PodSandbox, allow TaskAllowance) error {
 	g.record("NoLiveTasks %s", pod.GetId())
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.notNoLive[pod.GetId()]
+	if err := g.notNoLive[pod.GetId()]; err != nil {
+		return err
+	}
+	return g.censusCheck(pod, allow, 0)
 }
 
-func (g *fakeGate) OnlyPauseTasks(sb Sandbox, _ *api.PodSandbox) error {
+func (g *fakeGate) OnlyPauseTasks(sb Sandbox, pod *api.PodSandbox, allow TaskAllowance) error {
 	g.record("OnlyPauseTasks %s", sb.ID)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.notOnlyPause[sb.ID]
+	if err := g.notOnlyPause[sb.ID]; err != nil {
+		return err
+	}
+	return g.censusCheck(pod, allow, pod.GetPid())
 }
 
 func (g *fakeGate) Unmark(_ context.Context, sb Sandbox, _ sandboxpolicy.Seq, _ time.Time) error {
@@ -348,7 +375,7 @@ func conf(state sandboxpolicy.PodSectionState, strict bool) []sandboxpolicy.PodS
 }
 
 func testPod(id string) *api.PodSandbox {
-	return &api.PodSandbox{Id: id, Uid: "pod-uid", Namespace: "ns", Name: "pod", Pid: 100, Annotations: map[string]string{"sandbox": id}, Linux: &api.LinuxPodSandbox{CgroupParent: "kubepods-besteffort-podpod_uid.slice"}}
+	return &api.PodSandbox{Id: id, Uid: "pod-uid", Namespace: "ns", Name: "pod", Pid: 100, Annotations: map[string]string{"sandbox": id}, Linux: &api.LinuxPodSandbox{CgroupParent: "kubepods-besteffort-podpod_uid.slice", CgroupsPath: "kubepods-besteffort-podpod_uid.slice:cri-containerd:" + id}}
 }
 
 func testContainer(name string) *api.Container {

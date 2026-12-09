@@ -114,19 +114,22 @@ type Gate interface {
 	PauseAlive(pod *api.PodSandbox) bool
 	// OnlyPauseTasks proves that the sandbox's pod cgroup (sb: CgroupID and
 	// CgroupPath) and every cgroup below it hold no task but the pause
-	// process (pod's PID): nil is the proof; any error says it is not
-	// proven (FU-N4-1). The runtime's container list cannot prove it:
-	// containerd omits EXITED and UNKNOWN containers, and an UNKNOWN
-	// container's task may still run.
-	OnlyPauseTasks(sb Sandbox, pod *api.PodSandbox) error
+	// process (pod's PID) and the tasks allow accounts for (the pod's other
+	// listed sandboxes): nil is the proof; any error, an allowed cgroup not
+	// below the pod cgroup included, says it is not proven (FU-N4-1). The
+	// runtime's container list cannot prove it: containerd omits EXITED and
+	// UNKNOWN containers, and an UNKNOWN container's task may still run.
+	OnlyPauseTasks(sb Sandbox, pod *api.PodSandbox, allow TaskAllowance) error
 	// NoLiveTasks proves that a sandbox whose pause process is gone runs no
 	// task: its pod cgroup is gone, or it and every cgroup below it hold no
-	// task. The pod cgroup is the one the gate knows for the sandbox, else
-	// the payload's CgroupParent (the pause process cannot place it). nil
-	// is the proof; any error says it is not proven (FU-N4-1: the runtime
-	// lists neither EXITED nor UNKNOWN containers, and an UNKNOWN
-	// container's task may still run).
-	NoLiveTasks(pod *api.PodSandbox) error
+	// task but the ones allow accounts for (the pod's other listed
+	// sandboxes, which share the pod cgroup). The pod cgroup is the one the
+	// gate knows for the sandbox, else the payload's CgroupParent (the
+	// pause process cannot place it). nil is the proof; any error, an
+	// allowed cgroup not below the pod cgroup included, says it is not
+	// proven (FU-N4-1: the runtime lists neither EXITED nor UNKNOWN
+	// containers, and an UNKNOWN container's task may still run).
+	NoLiveTasks(pod *api.PodSandbox, allow TaskAllowance) error
 	// HoldsMark reports whether the gate holds a mark (a plan) for the pod.
 	// It takes no I/O and does not wait.
 	HoldsMark(uid types.UID) bool
@@ -746,6 +749,87 @@ type syncRefusal struct {
 	cgroup uint64
 }
 
+// TaskAllowance is what a pod cgroup census (Gate.OnlyPauseTasks,
+// Gate.NoLiveTasks) attributes to the pod's other listed sandboxes
+// (FU-N4-1): a pod's sandboxes share its pod cgroup, so after a node
+// reboot or a pause death the census of an old sandbox sees the tasks of
+// the new one. Every task the census finds must be in one of Dirs (or a
+// cgroup below one); any other task is not accounted for (a live pause
+// sits in its own cgroup, so no PID is allowed by number: a reused PID
+// found anywhere else would pass). Synchronize builds it from its own
+// listing (taskAllowance).
+type TaskAllowance struct {
+	// Dirs are cgroup directories (paths of the runtime's cgroup
+	// hierarchy, as the OCI linux.cgroupsPath resolves): the cgroups of the
+	// pod's listed containers, and the pause cgroups of the pod's other
+	// listed sandboxes with a live pause process.
+	Dirs []string
+}
+
+// taskAllowance builds the census allowance of pod from Synchronize's
+// listing (pods; ctrs by sandbox ID; alive: the sandboxes whose pause
+// process is alive): the cgroup of every listed container of a listed
+// sandbox of the same pod UID, and the pause cgroup of every other listed
+// sandbox of that pod UID whose pause process is alive (PID not 0). A
+// dead sibling adds nothing, and neither do the unlisted (EXITED or
+// UNKNOWN) containers of any sandbox: their tasks stay unaccounted for.
+// A cgroups path that does not resolve (ociCgroupDir) fails it: the census
+// is then not proven.
+func taskAllowance(pod *api.PodSandbox, pods []*api.PodSandbox, ctrs map[string][]*api.Container, alive map[string]bool) (TaskAllowance, error) {
+	var a TaskAllowance
+	for _, other := range pods {
+		if other.GetUid() != pod.GetUid() {
+			continue
+		}
+		for _, ctr := range ctrs[other.GetId()] {
+			dir, err := ociCgroupDir(ctr.GetLinux().GetCgroupsPath(), ctr.GetId())
+			if err != nil {
+				return TaskAllowance{}, fmt.Errorf("container %s of sandbox %s: %w", ctr.GetId(), other.GetId(), err)
+			}
+			a.Dirs = append(a.Dirs, dir)
+		}
+		if other.GetId() == pod.GetId() || other.GetPid() == 0 || !alive[other.GetId()] {
+			continue
+		}
+		dir, err := ociCgroupDir(other.GetLinux().GetCgroupsPath(), other.GetId())
+		if err != nil {
+			return TaskAllowance{}, fmt.Errorf("sandbox %s: %w", other.GetId(), err)
+		}
+		a.Dirs = append(a.Dirs, dir)
+	}
+	return a, nil
+}
+
+// ociCgroupDir resolves the OCI linux.cgroupsPath that containerd's CRI
+// built for the container or sandbox id (getCgroupsPath, which NRI passes
+// on as CgroupsPath) to its cgroup directory, as runc does:
+//   - systemd driver: "<slice>:cri-containerd:<id>" is the slice's systemd
+//     expansion followed by "cri-containerd-<id>.scope";
+//   - cgroupfs driver: "<parent>/<id>", a clean absolute path, is itself.
+//
+// Anything else (empty, another form, prefix or name, a slice that does
+// not expand) is refused: it is not guessed (FU-N4-1).
+func ociCgroupDir(cgroupsPath, id string) (string, error) {
+	if id == "" || strings.ContainsAny(id, "/:") {
+		return "", fmt.Errorf("invalid ID %q", id)
+	}
+	if strings.HasPrefix(cgroupsPath, "/") {
+		if path.Clean(cgroupsPath) != cgroupsPath || path.Base(cgroupsPath) != id {
+			return "", fmt.Errorf("cgroups path %q is not <parent>/%s", cgroupsPath, id)
+		}
+		return cgroupsPath, nil
+	}
+	parts := strings.Split(cgroupsPath, ":")
+	if len(parts) != 3 || parts[1] != "cri-containerd" || parts[2] != id {
+		return "", fmt.Errorf("cgroups path %q is not <slice>:cri-containerd:%s", cgroupsPath, id)
+	}
+	slice, ok := systemdSlicePath(parts[0])
+	if !ok {
+		return "", fmt.Errorf("cgroups path %q: %q is not a systemd slice", cgroupsPath, parts[0])
+	}
+	return slice + "/cri-containerd-" + id + ".scope", nil
+}
+
 // sandboxOutcome is what reporting one sandbox found.
 type sandboxOutcome struct {
 	err error
@@ -990,12 +1074,22 @@ func (p *Plugin) unknown(pod *api.PodSandbox, c sandboxpolicy.PodClassification)
 // in it (the kubelet makes a new sandbox) and, by the owner ruling (batch
 // 6, F1), it joins as Unselected, with an alert, whatever its class. It is
 // never proven: its cgroup, when the gate knows it, stays held. Unproven,
-// it can be judged neither dead nor live: Synchronize fails (D10a).
-func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadline time.Time, dead bool) sandboxOutcome {
+// it can be judged neither dead nor live: Synchronize fails (D10a). The
+// census accounts for the tasks of the pod's other listed sandboxes
+// (allow: taskAllowance), which share the pod cgroup; an allowance that
+// does not resolve is no proof.
+func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadline time.Time, dead bool, allow func(*api.PodSandbox) (TaskAllowance, error)) sandboxOutcome {
 	sb, sbErr := p.gate.Sandbox(pod)
 	out := sandboxOutcome{cgroup: sb.CgroupID}
 	if dead {
-		if err := p.gate.NoLiveTasks(pod); err != nil {
+		err := errors.New("no listing")
+		if allow != nil {
+			var a TaskAllowance
+			if a, err = allow(pod); err == nil {
+				err = p.gate.NoLiveTasks(pod, a)
+			}
+		}
+		if err != nil {
 			_ = p.gate.JoinUnselected(sb)
 			out.err = fmt.Errorf("pod %s: sandbox %s has no live pause process and no listed container, but it is not proven to run no task (FU-N4-1: the runtime does not list UNKNOWN containers), so it cannot be judged: %v", podName(pod), pod.GetId(), err)
 			return out
@@ -1153,9 +1247,18 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	// ListContainers drops EXITED and UNKNOWN): any of them keeps its
 	// sandbox live.
 	withContainer := map[string]bool{}
+	ctrs := map[string][]*api.Container{}
 	for _, ctr := range containers {
 		withContainer[ctr.GetPodSandboxId()] = true
+		ctrs[ctr.GetPodSandboxId()] = append(ctrs[ctr.GetPodSandboxId()], ctr)
 	}
+	// Whose pause process is alive, before the walk: a census accounts for
+	// the live pause processes of the pod's other sandboxes (taskAllowance).
+	alive := make(map[string]bool, len(pods))
+	for _, pod := range pods {
+		alive[pod.GetId()] = p.gate.PauseAlive(pod)
+	}
+	allow := func(pod *api.PodSandbox) (TaskAllowance, error) { return taskAllowance(pod, pods, ctrs, alive) }
 	outcomes := make([]sandboxOutcome, len(pods))
 	sem := make(chan struct{}, syncParallel)
 	var wg sync.WaitGroup
@@ -1165,8 +1268,8 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			dead := !withContainer[pod.GetId()] && !p.gate.PauseAlive(pod)
-			outcomes[i] = p.reportSandbox(ctx, pod, deadline, dead)
+			dead := !withContainer[pod.GetId()] && !alive[pod.GetId()]
+			outcomes[i] = p.reportSandbox(ctx, pod, deadline, dead, allow)
 		}()
 	}
 	wg.Wait()
@@ -1184,7 +1287,7 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 			// but the pause process: the runtime's list omits UNKNOWN
 			// containers, whose task may still run. Its containers stay
 			// refused (syncRefused), its cgroup unproven (held, below).
-			cgroup, err := p.onlyPauseTasks(pods[i])
+			cgroup, err := p.onlyPauseTasks(pods[i], allow)
 			if err == nil && o.cgroup != 0 && o.cgroup != cgroup {
 				err = fmt.Errorf("its pod cgroup resolved as %d, then as %d", o.cgroup, cgroup)
 			}
@@ -1282,9 +1385,11 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 }
 
 // onlyPauseTasks proves that the pod's sandbox runs no task but its pause
-// process (Gate.OnlyPauseTasks); an unresolved pod cgroup or no pause PID
-// proves nothing (FU-N4-1).
-func (p *Plugin) onlyPauseTasks(pod *api.PodSandbox) (uint64, error) {
+// process and the tasks of the pod's other listed sandboxes
+// (Gate.OnlyPauseTasks, allow: taskAllowance); an unresolved pod cgroup, no
+// pause PID, or an allowance that does not resolve proves nothing
+// (FU-N4-1).
+func (p *Plugin) onlyPauseTasks(pod *api.PodSandbox, allow func(*api.PodSandbox) (TaskAllowance, error)) (uint64, error) {
 	sb, err := p.gate.Sandbox(pod)
 	switch {
 	case err != nil:
@@ -1294,7 +1399,11 @@ func (p *Plugin) onlyPauseTasks(pod *api.PodSandbox) (uint64, error) {
 	case pod.GetPid() == 0:
 		return 0, errors.New("it has no pause PID")
 	}
-	if err := p.gate.OnlyPauseTasks(sb, pod); err != nil {
+	a, err := allow(pod)
+	if err != nil {
+		return 0, err
+	}
+	if err := p.gate.OnlyPauseTasks(sb, pod, a); err != nil {
 		return 0, err
 	}
 	return sb.CgroupID, nil
@@ -1410,7 +1519,7 @@ func (p *Plugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) error {
 	if err != nil {
 		return reply(fmt.Errorf("start gate: RunPodSandbox %s: %v", podName(pod), err))
 	}
-	return reply(p.reportSandbox(ctx, pod, deadline, false).err)
+	return reply(p.reportSandbox(ctx, pod, deadline, false, nil).err)
 }
 
 // CreateContainer is the create hold: it reclassifies for the container,
