@@ -4,7 +4,10 @@
 package httpgateway
 
 import (
+	"cmp"
+	"math"
 	"slices"
+	"unicode/utf8"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
@@ -60,4 +63,38 @@ func PolicyStatus(policyUID string, states []PodState, gate GateStatus) (status 
 		status.Gate = api.HTTPGateRedirecting
 	}
 	return status, truncated
+}
+
+// PolicyBypass lists the bypass counts of the bound pods this policy covers that carry the annotation,
+// sorted by namespace and pod and capped at MaxStatusBypassPods; dropped counts the pods left out.
+func PolicyBypass(policyUID string, states []PodState, counts map[string]BypassCounts) (list []api.HTTPPodBypass, dropped int64) {
+	for _, pod := range states {
+		c, ok := counts[pod.Pod.UID]
+		if !ok || !pod.Decision.Bound || c.Entries+c.Invalid == 0 ||
+			!slices.ContainsFunc(pod.Decision.Policies, func(ref PolicyRef) bool { return ref.UID == policyUID }) {
+			continue
+		}
+		list = append(list, api.HTTPPodBypass{
+			Namespace: pod.Pod.Namespace, Pod: pod.Pod.Name,
+			Entries: int64(c.Entries), Invalid: int64(c.Invalid), Names: int64(c.Names), NamesResolved: int64(c.NamesResolved),
+			Destinations: int64(c.Destinations), DestinationsDropped: int64(c.Dropped),
+			NamesOff: truncateRunes(c.NamesOff, api.MaxBypassNamesOffLength), ForgedAnswers: int64(min(c.Forged, math.MaxInt64)),
+		})
+	}
+	slices.SortFunc(list, func(a, b api.HTTPPodBypass) int {
+		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Pod, b.Pod))
+	})
+	if len(list) > api.MaxStatusBypassPods {
+		dropped = int64(len(list) - api.MaxStatusBypassPods)
+		list = list[:api.MaxStatusBypassPods]
+	}
+	return list, dropped
+}
+
+// truncateRunes cuts s to at most n characters.
+func truncateRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n])
 }

@@ -13,7 +13,6 @@ func httpSection(onUnavailable api.HTTPUnavailable) *api.HTTPSection {
 	return &api.HTTPSection{
 		Default:       api.HTTPDefault{LLM: api.HTTPDefaultAudit, MCP: api.HTTPDefaultAudit, Other: api.HTTPDefaultAllow},
 		OnUnavailable: onUnavailable,
-		Decrypt:       &api.HTTPDecrypt{ExactHosts: []string{"api.example.com"}},
 	}
 }
 

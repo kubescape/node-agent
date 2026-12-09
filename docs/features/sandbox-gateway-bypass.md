@@ -218,8 +218,9 @@ does not exist yet.
 `Manager.BypassCounts` returns, per bound pod: valid and rejected entries,
 name entries and those with at least one live address, the pod's entries in
 the map, entries dropped (cap or failed write), why names are off, and how
-many forged answers were seen. The policy node status has no field for them
-yet.
+many forged answers were seen. Each policy's node status lists them in
+`http.bypass` for the bound pods it covers that carry the annotation (see
+"Node status" in `docs/features/sandbox-http-gateway-redirect.md`).
 
 ## Permissions
 

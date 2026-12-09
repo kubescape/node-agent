@@ -153,6 +153,40 @@ func TestDynamicStatusWriterCoalescesCountOnlyMessages(t *testing.T) {
 	}
 }
 
+// Bypass counts alone never cause a write; they go out with the next due one.
+func TestDynamicStatusWriterCarriesBypassOnNextWrite(t *testing.T) {
+	h := newStatusWriteHarness(t)
+	h.report.Status.HTTP = &api.HTTPNodeStatus{BoundPods: 1, Gate: api.HTTPGateRedirecting}
+	if !h.writeAt(0) {
+		t.Fatal("first report not written")
+	}
+	pod := api.HTTPPodBypass{Namespace: "ns", Pod: "agent", Entries: 2, Destinations: 3}
+	for i := 1; i < int(StatusHeartbeat/(5*time.Second)); i++ {
+		pod.Destinations, pod.ForgedAnswers = int64(i), int64(i)
+		h.report.Status.HTTP.Bypass, h.report.Status.HTTP.BypassDropped = []api.HTTPPodBypass{pod}, int64(i%2)
+		if h.writeAt(time.Duration(i) * 5 * time.Second) {
+			t.Fatalf("bypass-only change written at pass %d", i)
+		}
+	}
+	if h.read().Status.HTTP.Bypass != nil {
+		t.Fatal("bypass stored without a write")
+	}
+	if !h.writeAt(StatusHeartbeat) {
+		t.Fatal("heartbeat not written")
+	}
+	if got := h.read().Status.HTTP.Bypass; len(got) != 1 || got[0] != pod {
+		t.Fatalf("heartbeat bypass = %+v, want %+v", got, pod)
+	}
+	h.report.Status.HTTP.Bypass = nil
+	h.report.Status.HTTP.BoundPods = 2
+	if !h.writeAt(StatusHeartbeat + 5*time.Second) {
+		t.Fatal("http change not written at once")
+	}
+	if got := h.read().Status.HTTP; got.Bypass != nil || got.BoundPods != 2 {
+		t.Fatalf("stored http %+v", got)
+	}
+}
+
 // A stored lastReported in the future (clock step) does not stop the writes.
 func TestDynamicStatusWriterWritesWhenStoredReportIsAhead(t *testing.T) {
 	h := newStatusWriteHarness(t)
