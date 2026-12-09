@@ -2121,8 +2121,10 @@ Each start with the fence active:
      graph, is the host bpffs: `/host/sys/fs/bpf` is bpffs and both have the
      same `st_dev`;
    - its `/run`, where IG keeps the per-boot record (below), is the host
-     `/run`: `/run` and `/host/run` have the same `st_dev` (a tmpfs has no
-     type to check, so the same filesystem is the whole test).
+     `/run`: `/run` and `/host/run` have the same `st_dev` and `st_ino` (a
+     tmpfs has no type to check, so the test is the same directory: the
+     same filesystem alone would also pass a directory of the host `/run`
+     mounted as the container's `/run`).
 
    If either fails (the host had no bpffs at `/sys/fs/bpf` when the
    container started, so node-agent's validator mounted a private one

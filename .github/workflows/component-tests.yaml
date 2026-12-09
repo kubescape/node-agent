@@ -244,6 +244,9 @@ jobs:
             namespace=$1
             pod=$2
             prefix="diagnostics/${namespace}-${pod}-goroutines"
+            # Create the log before the background redirect does: the poll
+            # below may run first, and a failed sed under bash -e ends the step.
+            : > "${prefix}-port-forward.log"
             timeout --kill-after=1s 8s kubectl --request-timeout=5s \
               -n "$namespace" port-forward --address=127.0.0.1 "pod/$pod" :6060 \
               > "${prefix}-port-forward.log" 2>&1 &
@@ -252,7 +255,7 @@ jobs:
             trap 'exit 0' INT TERM
             port=""
             for attempt in 1 2 3 4 5 6; do
-              port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) -> 6060$/\1/p' "${prefix}-port-forward.log")
+              port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) -> 6060$/\1/p' "${prefix}-port-forward.log" || true)
               [ -z "$port" ] || break
               kill -0 "$forward_pid" 2>/dev/null || break
               sleep 0.5
