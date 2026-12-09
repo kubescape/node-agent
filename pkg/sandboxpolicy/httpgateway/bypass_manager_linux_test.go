@@ -131,7 +131,7 @@ func TestBypassNamesOff(t *testing.T) {
 	}
 }
 
-// Manager.PolicyStatus carries the policy's bypass list, and dropped pods set truncated.
+// Manager.PolicyStatus carries the policy's bypass list; dropped pods leave truncated alone.
 func TestManagerPolicyStatusBypass(t *testing.T) {
 	m, _, _ := newBypassManager(nil)
 	m.rec, m.gate = NewReconciler(nil), NewHealthGate(GateConfig{}, nil, nil, nil, nil)
@@ -159,7 +159,7 @@ func TestManagerPolicyStatusBypass(t *testing.T) {
 		t.Errorf("another policy got %+v", st.Bypass)
 	}
 	apply(states)
-	if st, truncated := m.PolicyStatus("p"); len(st.Bypass) != api.MaxStatusBypassPods || st.BypassDropped != 2 || !truncated {
+	if st, truncated := m.PolicyStatus("p"); len(st.Bypass) != api.MaxStatusBypassPods || st.BypassDropped != 2 || truncated {
 		t.Errorf("%d pods, dropped %d, truncated %v", len(st.Bypass), st.BypassDropped, truncated)
 	}
 	apply([]PodState{plain})

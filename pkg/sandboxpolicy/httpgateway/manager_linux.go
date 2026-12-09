@@ -348,12 +348,12 @@ func sameStates(a, b []PodState) bool {
 	return true
 }
 
-// PolicyStatus returns the http block of one policy's node status, with its pods' bypass counts; truncated also covers dropped bypass pods.
+// PolicyStatus returns the http block of one policy's node status, with its pods' bypass counts; dropped bypass pods do not set truncated.
 func (m *Manager) PolicyStatus(policyUID string) (api.HTTPNodeStatus, bool) {
 	states := m.rec.States()
 	status, truncated := PolicyStatus(policyUID, states, m.gate.Status())
 	status.Bypass, status.BypassDropped = PolicyBypass(policyUID, states, m.BypassCounts())
-	return status, truncated || status.BypassDropped > 0
+	return status, truncated
 }
 
 // States returns the pod states of the last reconcile.
