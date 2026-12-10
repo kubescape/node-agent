@@ -1415,10 +1415,12 @@ const startGateStatusLimit = 20
 
 // startGateStatusWriter adds the start-gate state of the pods a policy
 // selects to its node status (S7): one condition, StartGatePods, False,
-// listing pending, faulted, not start-gated and Audit-degraded pods. It
-// comes from the plugin's own decisions, never from slot counters, and it
-// claims no protection: Confirmed pods are not listed and the condition is
-// never True. With the gate off (no states) the report passes unchanged.
+// listing pending, faulted, not start-gated, Audit-degraded and ungated-start
+// pods (UngatedStart: created or started while the gate was not
+// connected). It comes from the plugin's own decisions, never from slot
+// counters, and it claims no protection: Confirmed pods are not listed and
+// the condition is never True. With the gate off (no states) the report
+// passes unchanged.
 //
 // It also reports the gate's connection (design §12.2, applyStartGateConn):
 // StartGateUnavailable, and Strict policies Degraded, while the gate is not

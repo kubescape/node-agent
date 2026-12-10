@@ -2156,6 +2156,55 @@ that is not `Off`:
   condition. The Strict demotion is node-wide: it does not wait for a pod to be
   selected, since the next pod created would start without the gate.
 
+**Pods created or started ungated (`UngatedStart`).** A pod whose container the
+runtime created while the gate was not connected stays visible after the
+gate reconnects. The `Connecting` window above is one case. Another is any
+handler (`RunPodSandbox`, `CreateContainer` or `StartContainer`) that
+overran the runtime's request timeout: containerd then closes the plugin
+and creates and starts the container without it (NRI treats the timeout
+as fatal for the plugin, not for the request). The pod whose request
+overran is exactly such a pod, and `Synchronize` enforces it again only
+after the reconnect. At a registering
+`Synchronize`, every listed container of a Selected pod that the gate marks
+counts as created or started ungated when two things hold (a container
+the runtime lists as created but not started counts too, until the kubelet
+removes it):
+- no `CreateContainer` or `StartContainer` of this plugin instance decided
+  it. A decision counts only when the runtime must have had the answer: the
+  container was admitted, on a connection that was not lost while the
+  handler ran, at least 250 ms (`ReturnMargin`) before the runtime's request
+  timeout (the runtime's timer starts first). A handler that stopped
+  waiting, answered late, lost its connection, or refused a container that
+  runs anyway decided nothing, and a `StartContainer` that did not count
+  voids its `CreateContainer`'s decision (the runtime then started the
+  container without the start's checks);
+- the runtime created it after the plugin instance started (NRI's
+  `CreatedAt`; a creation time of 0, unknown, counts as after).
+
+Such a pod is listed in `StartGatePods` with state `UngatedStart`, naming
+the containers. That state outranks every other state, `Faulted` included,
+because the container runs whatever a decision (a late handler's included)
+answered, and the pod is never reported as confirmed while it lasts. The
+pod's last decision (for example a late handler's `Faulted`, "the handler
+stopped waiting before the pod write completed") is kept in the reason as
+"last decision". Only a `Synchronize` refusal record (FU-N4-1) outranks it.
+
+On VMs with containerd closing the plugin on injected per-request closes,
+before this state existed the reconnect listed such a pod in only 3 of 18
+cases (as that late `Faulted`); in the others the handler had run before
+the pod informer knew the pod (`UnknownPod`) and nothing was listed.
+
+The state clears for a container when any of these happens:
+- a container of the same name is created or started through the gate (the
+  kubelet re-creates it, or starts a container created while away);
+- the container is removed;
+- a registering `Synchronize` no longer lists it (it exited).
+
+It clears for the whole pod when its last sandbox goes, or when it becomes
+Unselected. A stale `Synchronize` changes none of it. A container created
+before this node-agent process started is not judged: that is the
+documented gap of pods created while node-agent is down.
+
 The runtime is NRI `Configure`'s name and version while connected, otherwise
 the Node's `status.nodeInfo.containerRuntimeVersion` (read when node-agent
 starts), for example `containerd://2.2.0`.
