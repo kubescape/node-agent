@@ -525,6 +525,12 @@ Batches alerts for efficient transmission:
 
 See [ALERT_BULKING.md](ALERT_BULKING.md) for detailed documentation.
 
+### Sandbox policy exec binding hold
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `sandboxPolicyExecHoldGrace` | duration | `5m` | How long a running container's exec route is held as an allow-all revision in its class (Audit or Strict) after its exec policy or exec section is removed, instead of being withdrawn. An exec policy of the same class added back within it is applied without a restart. A Strict hold still denies an exec it cannot evaluate. `0` withdraws the route at once (exec then returns only when the container restarts). See [sandbox-policy.md](features/sandbox-policy.md#exec-binding-hold). |
+
 ### Sandbox policy NRI start gate
 
 The NRI start gate binds a Selected pod's exec section before its containers start (containerd NRI). It is opt-in and needs `sandboxPolicyEnabled`; a configuration that sets it without `sandboxPolicyEnabled` is refused at start:

@@ -141,6 +141,7 @@ type Config struct {
 	SandboxPolicyContainerdSocket  string                               `mapstructure:"sandboxPolicyContainerdSocket"`
 	SandboxPolicyControlRoot       string                               `mapstructure:"sandboxPolicyControlRoot"`
 	SandboxPolicyMaxOwners         uint64                               `mapstructure:"sandboxPolicyMaxOwners"`
+	SandboxPolicyExecHoldGrace     time.Duration                        `mapstructure:"sandboxPolicyExecHoldGrace"`
 	EnableRuntimeDetection         bool                                 `mapstructure:"runtimeDetectionEnabled"`
 	EnableSbomFailureReporting     bool                                 `mapstructure:"sbomFailureReportingEnabled"`
 	EnableSbomGeneration           bool                                 `mapstructure:"sbomGenerationEnabled"`
@@ -412,6 +413,10 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 
 	viper.SetDefault("sandboxPolicyEnabled", false)
 	viper.SetDefault("sandboxPolicyStartGateEnabled", false)
+	// How long a running container's exec binding is held allow-all after
+	// its exec section or policy is removed (0: withdrawn at once). See
+	// docs/features/sandbox-policy.md, "Exec binding hold".
+	viper.SetDefault("sandboxPolicyExecHoldGrace", 5*time.Minute)
 	viper.SetDefault("sandboxPolicyGatewayEnabled", false)
 	viper.SetDefault("sandboxPolicyGatewayListenPort", 18443)
 	viper.SetDefault("sandboxPolicyGatewayHealthPort", 18444)

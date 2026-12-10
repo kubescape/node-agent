@@ -61,6 +61,15 @@ type Options struct {
 	// ExecRestartFence: the exec restart fence is active on this node
 	// (ExecRestartFence().Active); it selects StopReporting's final report.
 	ExecRestartFence bool
+	// ExecHoldGrace is how long a running container's exec binding is held
+	// as an allow-all revision in its class after its exec section or
+	// policy is removed, instead of being withdrawn (withdrawal is terminal
+	// per cgroup). Re-adding an exec policy of the same class within it is an
+	// in-place edit. Zero or less: no hold (the binding is withdrawn at
+	// once). See holdExec.
+	ExecHoldGrace time.Duration
+	// Now returns the current time (nil: time.Now). Tests set it.
+	Now func() time.Time
 }
 
 // HooksUnproven lists the hooks of a section not proven to run (hook ->
@@ -171,6 +180,11 @@ type Controller struct {
 	// valid, not-off policy with FileWriteActivityAnnotation "true" to that
 	// binding; set after each reconcile (see FileWriteActivityBinding).
 	fileWriteActivity atomic.Pointer[map[string]Binding]
+	// execHolds holds, by binding key, the exec binding holds (holdExec).
+	// An entry is removed when its binding leaves bindings
+	// (pruneExecHolds, at each reconcile) or when an exec policy of the
+	// same class comes back. Guarded by mu.
+	execHolds map[string]execHold
 }
 
 var _ watcher.Adaptor = (*Controller)(nil)
@@ -1259,6 +1273,13 @@ type preparedExecBinding struct {
 	err      error
 	// failed holds the policy UIDs that failed to compile for this binding.
 	failed map[string]bool
+	// held: plan carries the allow-all revision of an exec binding hold
+	// (holdExec).
+	held *execHold
+	// holdModeChange: an exec policy came back in the other class over a
+	// held binding; plan is the held plan, and the held route is withdrawn
+	// instead of replaced (withdrawHeldExec).
+	holdModeChange bool
 }
 
 // prepareBinding compiles the binding's plan from policies, with the network
@@ -1337,6 +1358,9 @@ func (c *Controller) prepareBinding(ctx context.Context, key string, binding Bin
 }
 
 func (b preparedExecBinding) noExec() bool {
+	if b.held != nil {
+		return false
+	}
 	if b.err != nil || len(b.selected) == 0 {
 		return false
 	}
@@ -1410,6 +1434,8 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	}
 	b := buildConfig(c.objects, c.clusterCIDRs, c.options.File)
 	built = &b
+	now := c.now()
+	c.pruneExecHolds()
 	failures, policies, classes, classErrors, policyErrors := b.failures, b.policies, b.classes, b.classErrors, b.policyErrors
 	networkPlans, filePlans := b.networkPlans, b.filePlans
 	failedBindings := make(map[string]int)
@@ -1430,9 +1456,16 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		prepared = make(map[string]preparedExecBinding, len(c.bindings))
 		fenceCandidates = make([]ExecFenceCandidate, 0, len(c.bindings))
 		for key, binding := range c.bindings {
-			b := c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans)
+			b := c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)
 			prepared[key] = b
-			fenceCandidates = append(fenceCandidates, fenceCandidate(binding, b, c.execPlan(b.plan), policies))
+			candidate := fenceCandidate(binding, b, c.execPlan(b.plan), policies)
+			if b.held != nil {
+				// A held binding keeps its class: the census classifies the
+				// held plan, never a new exec policy's class.
+				candidate.Scope, candidate.NoExec = true, false
+				candidate.MayStrict = candidate.MayStrict || b.held.strict
+			}
+			fenceCandidates = append(fenceCandidates, candidate)
 		}
 		podHolds, err := c.options.ExecFence.Prepare(ctx, fenceCandidates)
 		if err != nil {
@@ -1520,7 +1553,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		current, found := prepared[key]
 		if !found {
-			current = c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans)
+			current = c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)
 		}
 		selected, old, hasOld, plan, candidateErr, failedHere := current.selected, current.old, current.hasOld, current.plan, current.err, current.failed
 		census := census
@@ -1532,7 +1565,16 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			complete = false
 		}
 		var backendErr error
-		if len(selected) > MaxPoliciesPerBinding {
+		if current.holdModeChange {
+			// Never publish the new class over the held route: withdraw it
+			// first (a held pod census is retried at the next reconcile).
+			backendErr = errExecHoldModeChange(current.held)
+			if census != nil {
+				backendErr = errors.Join(backendErr, census)
+			} else {
+				backendErr = errors.Join(backendErr, c.withdrawHeldExec(ctx, key, old))
+			}
+		} else if len(selected) > MaxPoliciesPerBinding {
 			backendErr = candidateErr
 			if hasOld {
 				backendErr = errors.Join(backendErr, c.attest(ctx, old))
