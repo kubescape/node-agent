@@ -23,13 +23,16 @@ var (
 	errRouteWithdrawn   = errors.New("route withdrawn for the cgroup's lifetime")
 	errRouteClassChange = errors.New("class change on a live route refused")
 	errRouteIdentity    = errors.New("revision changes the policy UID or root role (terminal)")
+	errRouteNoRule      = errors.New("compiled shared policy has no rule")
 )
 
 // igRoutes is a fakeBackend with IG's route rules: a withdrawal is terminal
 // for the binding (a later Replace is refused); a live route keeps the exec
 // class of its first publication (a Replace in the other class is refused);
 // and a revision that changes the published policy ID (fullPolicies:
-// NativeID, else the UID) or root role is terminal (G019).
+// NativeID, else the UID) or root role is terminal (G019); and an exec
+// policy with no rule is refused (IG's sharedCompiledPolicyOfCells, review
+// L4).
 type igRoutes struct {
 	*fakeBackend
 	withdrawn map[string]bool
@@ -55,6 +58,11 @@ func (r *igRoutes) Replace(ctx context.Context, b Binding, plan Plan) (ReplaceRe
 	key := bindingKey(b)
 	if r.withdrawn[key] {
 		return ReplaceResult{}, errRouteWithdrawn
+	}
+	for _, p := range execPolicies(plan) {
+		if len(p.Exec.Rules) == 0 {
+			return ReplaceResult{}, errRouteNoRule
+		}
 	}
 	class, identity := probeExecClass(Plan{Policies: execPolicies(plan)}), routeIdentity(plan)
 	if live, ok := r.identity[key]; ok && live != identity {
@@ -132,7 +140,7 @@ func deletePolicy(t *testing.T, client *fake.FakeDynamicClient, name string) {
 func heldPlanOf(t *testing.T, plan Plan) CompiledPolicy {
 	t.Helper()
 	exec := execPolicies(plan)
-	if len(exec) != 1 || exec[0].Identity.Kind != execHoldKind || exec[0].Exec.Default != api.ActionAllow || len(exec[0].Exec.Rules) != 0 {
+	if len(exec) != 1 || exec[0].Identity.Kind != execHoldKind || exec[0].Exec.Default != api.ActionAllow || len(exec[0].Exec.Rules) != 1 || exec[0].Exec.Rules[0].Action != api.ActionAllow {
 		t.Fatalf("exec part is not one allow-all held policy: %+v", exec)
 	}
 	return exec[0]

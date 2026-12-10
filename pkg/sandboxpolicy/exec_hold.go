@@ -128,6 +128,15 @@ func withoutExec(plan Plan) Plan {
 // Its identity is synthetic and stable per binding, so each reconcile of
 // the hold publishes the same revision; applyNativeID gives it the route's
 // native ID.
+// execHoldRule is the held policy's one rule. IG refuses a shared policy
+// with no rule cell ("compiled shared policy has no rule"), so an allow-all
+// revision needs one. It allows a path, under a default that already
+// allows everything, so it changes no decision.
+var execHoldRule = api.ExecRule{
+	Rule:   api.Rule{Name: "exec-hold", Action: api.ActionAllow},
+	Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/.kubescape-exec-hold"}}},
+}
+
 func heldPolicy(key string, h execHold) CompiledPolicy {
 	mode := api.ModeAudit
 	if h.strict {
@@ -137,7 +146,7 @@ func heldPolicy(key string, h execHold) CompiledPolicy {
 		Identity: PolicyIdentity{Kind: execHoldKind, Name: "exec-hold", UID: types.UID("exec-hold-" + digest(key))},
 		Mode:     mode,
 		RootRole: h.rootRole,
-		Exec:     api.ExecSection{Default: api.ActionAllow},
+		Exec:     api.ExecSection{Default: api.ActionAllow, Rules: []api.ExecRule{execHoldRule}},
 	}
 	p.Revision = digest(p)
 	return p

@@ -1420,8 +1420,11 @@ node-agent holds the route for a grace period instead of withdrawing it.
   (`FullVerdictDecoder` maps by plan, not by the published ID). Routes that
   never change policy publish their UID, as before. A re-created policy with
   another root role is refused by IG (terminal) as before.
-- **What runs during the hold.** One allow-all exec policy (`default: allow`,
-  no rules) with a synthetic identity (kind `ExecBindingHold`), the root role
+- **What runs during the hold.** One allow-all exec policy (`default: allow`
+  and one `allow` rule for the path `/.kubescape-exec-hold`: IG refuses a
+  shared policy with no rule, and an allow rule under an allow default
+  changes no decision) with a synthetic identity (kind `ExecBindingHold`),
+  published under the route's native ID, the root role
   of the policy it replaces, in the class of that plan: Strict unless it was
   Audit-only (`ExecPlanAuditOnly`). The exec fence census classifies this
   held plan, so the fence child keeps its class and is not deactivated. The

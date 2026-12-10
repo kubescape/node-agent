@@ -2,7 +2,7 @@
 
 The exec root contract ([Workload root contract](sandbox-policy.md#workload-root-contract))
 and IG's adoption refusals are proven on real containerd CRI pods by three
-opt-in tests in `pkg/sandboxpolicy/igbackend`. They run as root, load BPF LSM
+opt-in tests in `pkg/sandboxpolicy/igbackend`, and the exec binding hold by a fourth. They run as root, load BPF LSM
 programs and create pods: use a throwaway VM, never a shared host.
 
 | Test | Proves |
@@ -10,6 +10,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecRootContractE2EKernel` | one container through `FullBackend` + the shared product engine: commit and enforcement, or the expected refusal |
 | `TestExecRefusalControllerE2EKernel` | a refused container through the controller: Ready reason across refreshes, `status.error`, its slot |
 | `TestExecSlotRecycleE2EKernel` | refused adoptions (`fork`: `AdoptionIdentity`, `userns`: `AdoptionUserNamespaceNotHost`) free their slot once removed |
+| `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a class change or an expired hold withdraws with no EPERM window |
 
 Measured on Debian 13 (6.12, containerd 1.7, runc 1.1) and Ubuntu 26.04
 (7.0, containerd 2.2, runc 1.4).
@@ -130,9 +131,29 @@ Each round refuses a `fork` and a `userns` pod (each must name its IG adoption
 reason), removes it, waits for its slot to leave IG's status, then binds two
 fresh pods.
 
+### Exec binding hold (`TestExecHoldControllerE2EKernel`)
+
+```sh
+CID=$(./pods.sh create h1 serve)
+IG_IMAGE_EVIDENCE_CONTAINER_ID=$CID IG_EXEC_E2E_POD_NAME=slot-h1 IG_EXEC_E2E_POD_UID=uid-slot-h1 \
+  IG_EXEC_E2E_MODE=enforce IG_EXEC_E2E_HOLD_CASE=same \
+  ./igbackend.test -test.run '^TestExecHoldControllerE2EKernel$' -test.v -test.count=1
+```
+
+Each run binds policy `uid-hold-1` (deny `/tmp/x/true`) on one `serve`
+pod, deletes it (held: the denied path runs, no refresh error), then:
+
+| `IG_EXEC_E2E_HOLD_CASE` | Then | Expected |
+| --- | --- | --- |
+| `same` | re-create as `uid-hold-2`, same mode | IG accepts it, Ready True, enforced (Strict: EPERM; Audit: would-deny) with verdicts attributed to `uid-hold-2` |
+| `modechange` | re-create in the other mode | each refresh `ExecHoldModeChange`; no exec refused at any point |
+| `expiry` | wait past the 20 s grace, then re-create same mode | withdrawn at expiry; each refresh `ExecHoldExpired`; no exec refused |
+
+Measured on Debian 13 (6.12, containerd 1.7), both modes.
+
 ## Reading the logs
 
-Lines prefixed `RESULT`, `RACE`, `READY`, `SLOT`, `FRESH` and `BLIND` carry the
+Lines prefixed `RESULT`, `RACE`, `READY`, `SLOT`, `FRESH`, `BLIND`, `REFRESH` and `EXEC` carry the
 outcome; `engine report` lines are IG's own reports. Clean up with
 `crictl pods -q | xargs -r -n1 crictl stopp` and `... crictl rmp`, or discard
 the VM.
