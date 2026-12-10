@@ -9,8 +9,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/startgate"
 	"k8s.io/apimachinery/pkg/types"
@@ -66,7 +69,38 @@ var (
 	errNoCgroup = errors.New("start gate: the pod sandbox has no resolved pod cgroup")
 	// errGateClosed: the service is closing; no new work is queued.
 	errGateClosed = errors.New("start gate: closed")
+	// errRefreshBinding: a refresh's pod bind (Service.bindPodPlans) wants
+	// or holds podGate.writeMu while a section instance starts (it may be
+	// waiting for that start), so a mark, hold or unmark job did not run
+	// and wrote nothing (readLock). It wraps
+	// sandboxpolicy.ErrSectionStarting: retriable, the kubelet retries.
+	errRefreshBinding = fmt.Errorf("start gate: a refresh's pod bind holds the gate's write lock: %w", sandboxpolicy.ErrSectionStarting)
+	// errReleaseNotAwaited: a release was not done refreshGrace after it
+	// was asked while a section instance starts (awaitRelease). It is
+	// queued and runs: the sandbox
+	// is tombstoned and released already (no mark of it again), and the
+	// pod's worker runs its jobs in order, so a later mark of the pod runs
+	// after it.
+	errReleaseNotAwaited = errors.New("start gate: release queued, not awaited")
+	// errSectionStarting: a section's node instance is starting
+	// (sandboxpolicy.ErrSectionStarting), so the create's bind was not
+	// tried: the hold refuses at once with no read-back instead of
+	// retrying until its work deadline (a start can outlast the whole
+	// budget). It wraps the sentinel; the kubelet retries the create.
+	errSectionStarting = fmt.Errorf("start gate: the bind was not tried: %w", sandboxpolicy.ErrSectionStarting)
 )
+
+// slowWait: a handler's wait for its job at least this long is logged at
+// Info (Debug otherwise), so an overrun can be explained from the log.
+const slowWait = 500 * time.Millisecond
+
+// refreshGrace: a refresh that held writeMu this long or longer is logged
+// at Info, and a release is awaited at least this long (awaitRelease).
+const refreshGrace = 100 * time.Millisecond
+
+// refreshPollMax bounds readLock's pause between two tries (1 ms,
+// doubling).
+const refreshPollMax = 10 * time.Millisecond
 
 // holdRetry is the pause between two bind attempts of a held create.
 const holdRetry = 20 * time.Millisecond
@@ -162,10 +196,19 @@ type gateJob struct {
 	// key merges a retried request into the queued or running job with
 	// the same key. An empty key is never merged (a release that must run
 	// again after the running one).
-	key  string
-	run  func(ctx context.Context) gateResult
-	done chan struct{}
-	res  gateResult
+	key string
+	run func(ctx context.Context) gateResult
+	// refuseBusy: the job (a mark, a hold or an unmark, which a handler
+	// waits for) does not wait for writeMu while a section instance starts
+	// (readLock): it fails with errRefreshBinding instead. A release waits
+	// for writeMu as before.
+	refuseBusy bool
+	done       chan struct{}
+	res        gateResult
+	// queued is when the job was queued (set once, under podMu); started
+	// is when its run began (UnixNano, 0: not yet), for the wait log.
+	queued  time.Time
+	started atomic.Int64
 }
 
 type gateResult struct {
@@ -222,8 +265,16 @@ type podGate struct {
 	// its afterBind (Service.bindPodPlans), a worker job holds it shared.
 	// So a refresh's snapshot of a pod is written before any lifecycle
 	// write decided after it (a release, a new sandbox's mark), never over
-	// one. Taken before podMu, never under it.
+	// one. Taken before podMu, never under it. A refresh takes it with
+	// lockRefresh; a mark or hold job with readLock.
 	writeMu sync.RWMutex
+	// refreshSince is when the refresh asked for writeMu (UnixNano; 0:
+	// none wants or holds it). Set before writeMu.Lock, cleared after
+	// writeMu.Unlock (lockRefresh, unlockRefresh), for the hold log.
+	refreshSince atomic.Int64
+	// refreshRefused counts the jobs readLock refused since the last
+	// unlockRefresh; refusedTotal all of them (logged by unlockRefresh).
+	refreshRefused, refusedTotal atomic.Uint64
 	// sent are the pods a refresh sent with a plan (merge), by pod UID, with
 	// the cgroups sent (distinct, the newest last, never truncated):
 	// a refresh may move a pod's binding to another cgroup, in some
@@ -376,6 +427,7 @@ func (g *podGate) enqueueLocked(uid types.UID, job *gateJob) *gateJob {
 		}
 	}
 	job.done = make(chan struct{})
+	job.queued = time.Now()
 	w.queue = append(w.queue, job)
 	return job
 }
@@ -395,9 +447,13 @@ func (g *podGate) drain(uid types.UID, w *podWorker) {
 		w.queue = w.queue[1:]
 		w.current = job
 		g.podMu.Unlock()
-		g.writeMu.RLock()
-		job.res = job.run(g.ctx)
-		g.writeMu.RUnlock()
+		if err := g.readLock(job); err != nil {
+			job.res = gateResult{err: err} // not run: nothing written
+		} else {
+			job.started.Store(time.Now().UnixNano())
+			job.res = job.run(g.ctx)
+			g.writeMu.RUnlock()
+		}
 		// A finished job is no longer current before its waiters see it
 		// done: enqueueLocked joins a request only to a job that has not
 		// finished, so a retry after a finished job runs again instead of
@@ -409,18 +465,115 @@ func (g *podGate) drain(uid types.UID, w *podWorker) {
 	}
 }
 
-// await waits for job until deadline or the handler's ctx ends.
+// readLock takes writeMu shared for job. A refuseBusy job never blocks in
+// RLock: it tries again (1 ms, doubling up to refreshPollMax), and returns
+// errRefreshBinding without the lock while a writer wants or holds writeMu
+// (a writer that waits blocks new readers too) and a section instance
+// starts (sectionStarting): the refresh may be waiting for that start, which
+// can outlast the handler's budget. A refresh that is only slow is waited
+// for, as before (the handler's await bounds the handler). Lock order is
+// unchanged: writeMu, then the backend's locks; podMu is not held here.
+func (g *podGate) readLock(job *gateJob) error {
+	if !job.refuseBusy {
+		g.writeMu.RLock()
+		return nil
+	}
+	for pause := time.Millisecond; ; pause = min(2*pause, refreshPollMax) {
+		if g.writeMu.TryRLock() {
+			return nil
+		}
+		if g.sectionStarting() {
+			g.refreshRefused.Add(1)
+			g.refusedTotal.Add(1)
+			return errRefreshBinding
+		}
+		time.Sleep(pause)
+	}
+}
+
+// sectionStarting reports whether a section's instance start holds that
+// section's lock (sandboxpolicy.SectionStarter; a backend without it: no).
+func (g *podGate) sectionStarting() bool {
+	st, ok := g.backend.(sandboxpolicy.SectionStarter)
+	return ok && st.Starting()
+}
+
+// lockRefresh takes writeMu for a refresh (Service.bindPodPlans) and
+// records when it asked; unlockRefresh gives it up and logs how long the
+// refresh wanted and held it, and how many jobs readLock refused meanwhile
+// (Debug; Info from refreshGrace or with a refusal). One refresh at a time
+// (the service's loop).
+func (g *podGate) lockRefresh() {
+	g.refreshSince.Store(time.Now().UnixNano())
+	g.writeMu.Lock()
+}
+
+func (g *podGate) unlockRefresh() {
+	g.writeMu.Unlock()
+	since := g.refreshSince.Swap(0)
+	refused := g.refreshRefused.Swap(0)
+	held := time.Duration(0)
+	if since != 0 {
+		held = time.Since(time.Unix(0, since))
+	}
+	log := logger.L().Debug
+	if held >= refreshGrace || refused > 0 {
+		log = logger.L().Info
+	}
+	log("sandbox start gate refresh held the write lock", helpers.String("held", held.String()),
+		helpers.Int("refusedJobs", int(refused)), helpers.Int("refusedTotal", int(g.refusedTotal.Load())))
+}
+
+// await waits for job until deadline or the handler's ctx ends, and logs
+// how long it waited and why it stopped (logWait).
 func await(ctx context.Context, job *gateJob, deadline time.Time) (gateResult, error) {
+	began := time.Now()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	select {
 	case <-job.done:
+		logWait(job, began, "job done", resultReason(job.res))
 		return job.res, nil
 	case <-timer.C:
+		logWait(job, began, "work deadline", errWorkDeadline.Error())
 		return gateResult{}, errWorkDeadline
 	case <-ctx.Done():
+		logWait(job, began, "handler gone", errHandlerGone.Error())
 		return gateResult{}, errHandlerGone
 	}
+}
+
+// logWait logs a handler's wait for job: how long, why it ended, and where
+// the job was (queued behind another job or podGate.writeMu, or running a
+// backend call). Debug, or Info from slowWait.
+func logWait(job *gateJob, began time.Time, outcome, reason string) {
+	waited := time.Since(began)
+	stage := "queued, not started"
+	if at := job.started.Load(); at != 0 {
+		stage = "running for " + time.Since(time.Unix(0, at)).String()
+		if !job.queued.IsZero() {
+			stage += " after " + time.Unix(0, at).Sub(job.queued).String() + " queued"
+		}
+	}
+	log := logger.L().Debug
+	if waited >= slowWait {
+		log = logger.L().Info
+	}
+	log("sandbox start gate wait", helpers.String("job", job.key), helpers.String("waited", waited.String()),
+		helpers.String("outcome", outcome), helpers.String("reason", reason), helpers.String("stage", stage))
+}
+
+// resultReason is a job result's first error, or "ok".
+func resultReason(res gateResult) string {
+	if res.err != nil {
+		return res.err.Error()
+	}
+	for _, r := range res.sections {
+		if r.Err != nil {
+			return r.Section + ": " + r.Err.Error()
+		}
+	}
+	return "ok"
 }
 
 // JoinAndMark joins a Selected pod's sandbox to the set and writes its
@@ -465,7 +618,8 @@ func (g *podGate) JoinAndMark(ctx context.Context, sb gateSandbox, c sandboxpoli
 	pod := sandboxpolicy.PodBinding{PodUID: sb.UID, Namespace: sb.Namespace, PodName: sb.Name, CgroupID: sb.CgroupID, CgroupPath: sb.CgroupPath, Plan: plan}
 	seq := c.Seq
 	job := g.enqueueLocked(sb.UID, &gateJob{
-		key: fmt.Sprintf("mark/%s/%d/%d/%d/%s", sb.SandboxID, sb.CgroupID, seq.Config, seq.Input, planKey(c)),
+		key:        fmt.Sprintf("mark/%s/%d/%d/%d/%s", sb.SandboxID, sb.CgroupID, seq.Config, seq.Input, planKey(c)),
+		refuseBusy: true,
 		run: func(ctx context.Context) gateResult {
 			// A worker for a sandbox removed meanwhile never marks it again:
 			// tombstoned, or no longer a live joined sandbox of the pod's
@@ -622,7 +776,7 @@ func (g *podGate) HoldUntilConfirmed(ctx context.Context, uid types.UID, sandbox
 			g.podMu.Unlock()
 			return nil, errNotJoined
 		}
-		job := g.enqueueLocked(uid, &gateJob{key: key, run: func(ctx context.Context) gateResult {
+		job := g.enqueueLocked(uid, &gateJob{key: key, refuseBusy: true, run: func(ctx context.Context) gateResult {
 			g.podMu.Lock()
 			removed := g.tombstonedLocked(sandboxID)
 			g.podMu.Unlock()
@@ -645,13 +799,24 @@ func (g *podGate) HoldUntilConfirmed(ctx context.Context, uid types.UID, sandbox
 		if err != nil {
 			return unconfirmed(err)
 		}
+		if errors.Is(res.err, errRefreshBinding) {
+			// The job did not run: refused with no read-back (never
+			// admitted on an earlier one), naming a write that landed
+			// after that read-back too.
+			if last != nil && !current() {
+				return nil, errors.Join(errRefreshBinding, errCommittedAfterRead)
+			}
+			return nil, res.err
+		}
 		if res.err != nil {
 			return nil, replyError(res.err)
 		}
 		last, stamp, bindErrs = res.confirmations, res.stamp, nil
+		starting := false
 		for _, r := range res.sections {
 			if r.Err != nil {
 				bindErrs = append(bindErrs, replyError(r.Err))
+				starting = starting || errors.Is(r.Err, sandboxpolicy.ErrSectionStarting)
 			}
 		}
 		// Confirmed is admitted only while it is still current; otherwise
@@ -659,6 +824,12 @@ func (g *podGate) HoldUntilConfirmed(ctx context.Context, uid types.UID, sandbox
 		// refuses (unconfirmed).
 		if len(last) > 0 && !slices.ContainsFunc(last, func(c sandboxpolicy.PodSectionConfirmation) bool { return c.State != sandboxpolicy.PodSectionConfirmed }) && current() {
 			return last, nil
+		}
+		if starting {
+			// A section's instance is starting: its bind was not tried, and
+			// the start can outlast the budget. Refused now, with no
+			// read-back (never admitted on one), instead of at the deadline.
+			return nil, errors.Join(append([]error{errSectionStarting}, bindErrs...)...)
 		}
 		wait := time.NewTimer(min(holdRetry, time.Until(deadline)))
 		select {
@@ -793,7 +964,8 @@ func appendOwner(owners []uint64, id uint64) []uint64 {
 func (g *podGate) enqueueUnmarkLocked(uid types.UID, cgroups []uint64, seq sandboxpolicy.Seq) *gateJob {
 	gen := g.ownerGen
 	return g.enqueueLocked(uid, &gateJob{
-		key: fmt.Sprintf("unmark/%v/%d/%d", cgroups, seq.Config, seq.Input),
+		key:        fmt.Sprintf("unmark/%v/%d/%d", cgroups, seq.Config, seq.Input),
+		refuseBusy: true,
 		run: func(ctx context.Context) gateResult {
 			g.podMu.Lock()
 			g.beginWriteLocked(uid)
@@ -1068,11 +1240,7 @@ func (g *podGate) ReleaseSandbox(ctx context.Context, sb gateSandbox, deadline t
 		if job == nil {
 			return nil
 		}
-		res, err := await(ctx, job, deadline)
-		if err != nil {
-			return err
-		}
-		return replyError(res.err)
+		return g.awaitRelease(ctx, job, deadline)
 	}
 	delete(p.sandboxes, sb.SandboxID)
 	if len(p.sandboxes) > 0 {
@@ -1093,11 +1261,40 @@ func (g *podGate) ReleaseSandbox(ctx context.Context, sb gateSandbox, deadline t
 		g.retireReleasedLocked(releasedEntry{uid: sb.UID, e: p})
 	}
 	g.podMu.Unlock()
-	res, err := await(ctx, job, deadline)
-	if err != nil {
-		return err
+	return g.awaitRelease(ctx, job, deadline)
+}
+
+// awaitRelease waits for a release job until deadline, as await does, but
+// once refreshGrace has passed it stops waiting while a section instance
+// starts (sectionStarting, checked every refreshPollMax): a release is never
+// refused (it only removes), and the handler is not held for a start that
+// can outlast its budget. It then answers errReleaseNotAwaited; the job runs
+// on (see that error). A release behind an ordinary slow refresh is awaited
+// as before.
+func (g *podGate) awaitRelease(ctx context.Context, job *gateJob, deadline time.Time) error {
+	began := time.Now()
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	tick := time.NewTicker(refreshPollMax)
+	defer tick.Stop()
+	for {
+		select {
+		case <-job.done:
+			logWait(job, began, "job done", resultReason(job.res))
+			return replyError(job.res.err)
+		case <-timer.C:
+			logWait(job, began, "work deadline", errWorkDeadline.Error())
+			return errWorkDeadline
+		case <-ctx.Done():
+			logWait(job, began, "handler gone", errHandlerGone.Error())
+			return errHandlerGone
+		case <-tick.C:
+			if time.Since(began) >= refreshGrace && g.sectionStarting() {
+				logWait(job, began, "release not awaited", errReleaseNotAwaited.Error())
+				return errReleaseNotAwaited
+			}
+		}
 	}
-	return replyError(res.err)
 }
 
 // enqueueReleaseLocked queues the pod's ReleasePod of each of owners (the

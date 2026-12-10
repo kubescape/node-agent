@@ -1777,6 +1777,78 @@ timeout, 2 s by default, minus a 250 ms reply margin). The shared exec node is
 started when node-agent starts, before the plugin registers, so the first
 bind does not pay its BPF load (several seconds).
 
+**A section instance start never holds a handler.** A privilege, network or
+file section starts its node instance (gadget init, LSM attaches, publish)
+under the section's lock: the first one when the first policy of that section
+arrives, and again to replace an instance that is not ready. That took 1.6 to
+2.6 s on the VMs measured, longer than the work budget. While a start holds
+the lock, these handler steps do not wait for it:
+- the pod mark (`RunPodSandbox`, and the marks of `Synchronize`), the create
+  bind and the unmark answer at once with `section instance starting; retry`
+  (`sandboxpolicy.ErrSectionStarting`) and write nothing: a refused unmark
+  keeps the mark, which keeps denying. The read-back is `Faulted` with that
+  reason;
+- the handler refuses the pod with that reason, in milliseconds, so it does
+  not wait for its work deadline and does not overrun the runtime's timeout.
+  A refused mark reads "not marked: strict section file: mark failed: file:
+  section instance starting; retry"; a refused create bind begins with
+  "refused: not confirmed: start gate: the bind was not tried: section
+  instance starting; retry" and goes on with one line per section that
+  answered so. An Audit pod is refused too (D3(a));
+- the kubelet retries the create, and the retry after the start is marked
+  and bound as usual;
+- a `Synchronize` whose marks meet a start fails at once (D10(a): the plugin
+  does not register) where it could wait for the start before. The plugin
+  reconnects after 1 s (doubling up to 30 s), and with `required_plugins` the
+  runtime refuses creates until it has registered (fail closed).
+
+The handler's read of a previous run's pending marks (`AdoptedPending`, asked
+for Unselected, exempt and no-section containers too) answers without the
+section's lock once restart survival has settled (no previous run's mark can
+remain), so a start does not refuse those containers. Before it settles, right
+after a node-agent restart, the read errs at once with that reason during a
+start, and every such container on the node is refused until the start ends.
+
+Known limit: on a node without restart survival (no host bpffs pin root),
+restart survival never settles, so that lock-free answer is never enabled.
+There, pods that no policy selects and exempt pods are refused with
+`ErrSectionStarting` for the length of each section's instance cold start,
+though the answer under the lock would admit them. This fails closed and is
+retriable: the kubelet retries the sandbox or container, and the retry after
+the start is admitted.
+
+The exec bind at `StartContainer` (`Controller.BindStarting`) takes the
+controller lock with its work deadline; while any section's instance start
+holds that section's lock, it gives up at once with the same reason instead
+(a Reconcile, or a section `Replace`, that holds the controller lock may be
+waiting for the start), and the container is refused as for any failed bind.
+
+A refresh's pod bind holds the gate's write lock from its pod cgroup lookup to
+the end of the bind, and that bind may wait for a start. A mark, create-bind
+or unmark job that finds the write lock wanted or held refuses at once with
+"start gate: a refresh's pod bind holds the gate's write lock: section
+instance starting; retry" while a section's instance start is running, and
+otherwise waits for the refresh as before (bounded by the handler's work
+deadline). A release is never refused: the handler waits for it as before,
+but once 100 ms have passed it stops waiting while a section's instance
+start is running and answers "release queued, not awaited". The release
+still runs: the sandbox is already tombstoned and released, and the
+pod's jobs run in order, so a later mark of the pod runs after it.
+
+Nothing is admitted on any of these refusals: a pod that was not marked or
+bound is refused, as for any failed mark, and a refused job calls no backend.
+A call that finds the section's lock held by anything other than a start
+waits for it as before. Logs:
+- each handler wait ("sandbox start gate wait": the job, how long it waited,
+  why it stopped, and its `stage`, still queued or running its backend call)
+  at debug level, or at info from 500 ms;
+- each start ("instance start held the section lock": how long, and how many
+  pod gate calls it refused) at info from 500 ms or with a refusal;
+- each refresh's hold of the write lock ("refresh held the write lock": how
+  long, how many jobs it refused, and the total) at info from 100 ms or with
+  a refusal. How long an ordinary refresh holds it is not measured yet; this
+  log measures it.
+
 **Outcomes.**
 
 | Pod | Bind confirmed | Bind refused, failed or past the deadline |

@@ -579,6 +579,27 @@ func (s *SectionBackend) UnmarkPod(ctx context.Context, uid types.UID, cgroupID 
 	return errors.Join(errs...)
 }
 
+// SectionStarter is a section backend that reports whether one of its
+// instance starts holds its lock (the node owners' Starting).
+type SectionStarter interface {
+	Starting() bool
+}
+
+var _ SectionStarter = (*SectionBackend)(nil)
+
+// Starting reports whether any section's instance start holds that
+// section's lock (SectionStarter): a caller with a work deadline refuses with
+// ErrSectionStarting instead of waiting for it (the pod gate's write lock,
+// Controller.BindStarting). It takes no lock.
+func (s *SectionBackend) Starting() bool {
+	for _, sec := range s.sections {
+		if st, ok := sec.backend.(SectionStarter); ok && st.Starting() {
+			return true
+		}
+	}
+	return false
+}
+
 // BindsPods reports whether an available section backend can bind pod cgroups.
 func (s *SectionBackend) BindsPods() bool {
 	for _, sec := range s.sections {

@@ -79,11 +79,18 @@ func (c *Controller) effectiveConfigDigest() [32]byte {
 
 // lockBy takes mu, polling until deadline: Refresh holds the controller lock
 // across API lists, so a start-gate caller must not queue behind it past its
-// NRI work deadline.
-func lockBy(ctx context.Context, mu *sync.Mutex, deadline time.Time) error {
+// NRI work deadline. With starting (nil: none), it gives up at once while
+// starting reports a section instance start: a Reconcile or a section
+// Replace that holds mu may be waiting for it, and a start can outlast the
+// whole budget. The error wraps ErrSectionStarting (retriable; the caller
+// refuses, fail closed).
+func lockBy(ctx context.Context, mu *sync.Mutex, deadline time.Time, starting func() bool) error {
 	for !mu.TryLock() {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("controller lock not taken: %w", err)
+		}
+		if starting != nil && starting() {
+			return fmt.Errorf("controller lock not taken: %w", ErrSectionStarting)
 		}
 		if !time.Now().Before(deadline) {
 			return errors.New("controller lock not taken by the work deadline (a refresh holds it)")
@@ -126,7 +133,11 @@ func lockBy(ctx context.Context, mu *sync.Mutex, deadline time.Time) error {
 // Every step is bounded by deadline. Any fault returns an error and an
 // unconfirmed result; the caller refuses a Strict container on it.
 func (c *Controller) BindStarting(ctx context.Context, binding Binding, class PodClassification, deadline time.Time) (StartingResult, error) {
-	if err := lockBy(ctx, &c.mu, deadline); err != nil {
+	var starting func() bool
+	if st, ok := c.backend.(SectionStarter); ok {
+		starting = st.Starting
+	}
+	if err := lockBy(ctx, &c.mu, deadline, starting); err != nil {
 		return StartingResult{}, err
 	}
 	defer c.mu.Unlock()
@@ -265,7 +276,7 @@ func (c *Controller) PrepareStartingUnbound(ctx context.Context, binding Binding
 	if c.options.ExecFence == nil {
 		return nil
 	}
-	if err := lockBy(ctx, &c.mu, deadline); err != nil {
+	if err := lockBy(ctx, &c.mu, deadline, nil); err != nil {
 		return err
 	}
 	defer c.mu.Unlock()

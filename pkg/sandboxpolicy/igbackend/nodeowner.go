@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -627,6 +628,19 @@ func onlyHealthCause(err, cause error) bool {
 // next replacement.
 type nodeOwner[C any] struct {
 	mu sync.Mutex
+	// starting: an instance start (replaceInstance) holds mu. Set and
+	// cleared under mu, read without it (lockUnlessStarting): true only
+	// while the start's holder has mu.
+	starting atomic.Bool
+	// startRefused counts the pod gate calls a start refused
+	// (ErrSectionStarting), logged and reset when it ends.
+	startRefused atomic.Uint64
+	// adoptedClear: restart survival settled (pins.settled), so no previous
+	// run's pending mark can remain and AdoptedPending answers false, nil
+	// without mu. Set under mu where settled is set; never cleared
+	// (settled never is). Unset in the zero state: before RestartSurvival
+	// nothing is concluded.
+	adoptedClear atomic.Bool
 	// now is the clock of the owed-unbind retry schedule (nil: time.Now;
 	// replaced in tests).
 	now          func() time.Time
@@ -2029,6 +2043,49 @@ func (b *nodeOwner[C]) readyInstance() error {
 	return nil
 }
 
+// startSlow: an instance start that held mu at least this long is logged at
+// Info (Debug otherwise).
+const startSlow = 500 * time.Millisecond
+
+// lockUnlessStarting takes mu for a pod gate call (MarkPod, EnsurePodBound,
+// ConfirmPod), or returns sandboxpolicy.ErrSectionStarting without it while
+// an instance start holds mu: a start (gadget init, attach, publish) can
+// outlast any handler's work budget, so a pod gate call never waits for one.
+// While another holder has mu it tries again with lockBy's backoff (1 ms,
+// doubling up to lockPollMax), and it never blocks in mu.Lock: a holder that begins a start after the first try (a
+// Prepare's checks before its replaceInstance) is seen at the next one.
+// Nothing is written without mu, so an ErrSectionStarting call changed
+// nothing and the caller refuses (fail closed).
+//
+// Lock order: mu is the only lock taken; starting is an atomic flag, not a
+// lock. The pod gate's own locks (podGate.writeMu, podMu) are taken before
+// a backend call or not at all, as before.
+func (b *nodeOwner[C]) lockUnlessStarting() error {
+	for pause := time.Millisecond; ; pause = min(2*pause, lockPollMax) {
+		if b.mu.TryLock() {
+			return nil
+		}
+		if b.starting.Load() {
+			b.startRefused.Add(1)
+			return fmt.Errorf("%s: %w", b.section.name, sandboxpolicy.ErrSectionStarting)
+		}
+		time.Sleep(pause)
+	}
+}
+
+// Starting reports whether an instance start holds the section's lock
+// (sandboxpolicy.SectionBackend.Starting).
+func (b *nodeOwner[C]) Starting() bool { return b.starting.Load() }
+
+// The section backends report their starts, so SectionBackend.Starting (and
+// with it the pod gate's and BindStarting's fast refusal) cannot silently
+// lose one.
+var (
+	_ sandboxpolicy.SectionStarter = (*FileBackend)(nil)
+	_ sandboxpolicy.SectionStarter = (*NetworkBackend)(nil)
+	_ sandboxpolicy.SectionStarter = (*PrivilegeBackend)(nil)
+)
+
 // MarkPod writes the pending mark of the pod's plan (sandboxpolicy.PodGate):
 // the pod cgroup's binding to enforcement.PendingSlot with the plan's class,
 // with one map write. A new mark, Audit to Strict and a plan change apply at
@@ -2037,8 +2094,14 @@ func (b *nodeOwner[C]) readyInstance() error {
 // must outlive node-agent). It never writes over an entry on a policy slot,
 // whether this run bound it or a previous run left it (adopted), and never
 // removes a mark.
+//
+// While an instance start holds the owner's lock, MarkPod returns
+// sandboxpolicy.ErrSectionStarting at once and marks nothing
+// (lockUnlessStarting).
 func (b *nodeOwner[C]) MarkPod(_ context.Context, pod sandboxpolicy.PodBinding, seq sandboxpolicy.Seq) error {
-	b.mu.Lock()
+	if err := b.lockUnlessStarting(); err != nil {
+		return err
+	}
 	defer b.mu.Unlock()
 	b.noteSeq(&seq)
 	defer b.forgetProof(pod.CgroupID)
@@ -2229,9 +2292,13 @@ func (b *nodeOwner[C]) remark(p *podBinding, pod sandboxpolicy.PodBinding, combi
 // with one map write (sandboxpolicy.PodGate), publishing the slot in place
 // when it is missing. The move is sequence-neutral: that plan was admitted
 // when it was recorded. Unlike BindPods, it binds a pod whose containers
-// started too (each new task is armed at its own exec).
+// started too (each new task is armed at its own exec). While an instance
+// start holds the owner's lock, it returns sandboxpolicy.ErrSectionStarting
+// at once and binds nothing (lockUnlessStarting).
 func (b *nodeOwner[C]) EnsurePodBound(ctx context.Context, uid types.UID) error {
-	b.mu.Lock()
+	if err := b.lockUnlessStarting(); err != nil {
+		return err
+	}
 	defer b.mu.Unlock()
 	if b.closed {
 		return fmt.Errorf("%s backend is closed", b.section.name)
@@ -2291,9 +2358,14 @@ func (b *nodeOwner[C]) EnsurePodBound(ctx context.Context, uid types.UID) error 
 // is published, not PendingSlot, and healthy; and the kernel's entry for the
 // cgroup reads back as that binding (bindingRingChecked aside). A pending
 // record whose mark reads back is Pending; anything else is Faulted, with the
-// reason.
+// reason. While an instance start holds the owner's lock, it answers
+// Faulted with sandboxpolicy.ErrSectionStarting at once (lockUnlessStarting).
 func (b *nodeOwner[C]) ConfirmPod(uid types.UID, cgroupID uint64, plan sandboxpolicy.Plan) sandboxpolicy.PodSectionConfirmation {
-	b.mu.Lock()
+	if err := b.lockUnlessStarting(); err != nil {
+		// gateStrict reads only its arguments and the section's name.
+		_, policies := b.section.combination(plan)
+		return sandboxpolicy.PodSectionConfirmation{Section: b.section.name, Strict: b.gateStrict(plan, policies), Reason: err.Error()}
+	}
 	defer b.mu.Unlock()
 	combination, policies := b.section.combination(plan)
 	c := sandboxpolicy.PodSectionConfirmation{Section: b.section.name, Strict: b.gateStrict(plan, policies)}
@@ -2436,8 +2508,14 @@ func (b *nodeOwner[C]) unbindAdoptedMark(uid types.UID, cgroupID uint64) error {
 // entry), whatever the call. A released record's removal is under way: its
 // pending unbind runs (nil once it ran; the pending error while not ready).
 // A record main bound is not the start gate's: refused.
+//
+// While an instance start holds the owner's lock, it returns
+// sandboxpolicy.ErrSectionStarting at once and removes nothing
+// (lockUnlessStarting): the mark stays and keeps denying (fail closed).
 func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID uint64, seq sandboxpolicy.Seq) error {
-	b.mu.Lock()
+	if err := b.lockUnlessStarting(); err != nil {
+		return err
+	}
 	defer b.mu.Unlock()
 	b.noteSeq(&seq)
 	// Deferred past this call's sweep, unlike bindPods (rev-b HIGH-2): the
@@ -2533,7 +2611,26 @@ func (b *nodeOwner[C]) UnmarkPod(ctx context.Context, uid types.UID, cgroupID ui
 // withPods, every pod cgroup, and only then stops the old instance. Without
 // withPods, the pod bindings are dropped. On failure the old instance and
 // state stay.
+//
+// Every instance start runs here, under mu: starting is set for its whole
+// length, so a pod gate call does not wait for it (lockUnlessStarting).
 func (b *nodeOwner[C]) replaceInstance(ctx context.Context, prepared, extra map[string][]sandboxpolicy.CompiledPolicy, nextKey identity, next *nodeBinding, withPods bool) error {
+	b.starting.Store(true)
+	began := time.Now()
+	defer func() {
+		// Cleared before the caller unlocks mu, on every return (and a
+		// panic): starting never outlives the start's hold of mu.
+		b.starting.Store(false)
+		held := time.Since(began)
+		refused := b.startRefused.Swap(0)
+		log := logger.L().Debug
+		if held >= startSlow || refused > 0 {
+			log = logger.L().Info
+		}
+		log("sandbox "+b.section.name+" instance start held the section lock",
+			helpers.String("held", held.String()), helpers.Int("generation", int(b.generation)),
+			helpers.Int("refusedCalls", int(refused)))
+	}()
 	// With arming, a new instance arms no task under a pod binding, so a
 	// carried pod binding is confirmed only while no container of the pod has
 	// started.
