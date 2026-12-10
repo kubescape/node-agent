@@ -1445,9 +1445,12 @@ node-agent holds the route for a grace period instead of withdrawing it.
 - **Hold ended with an exec policy present.** A policy back in the other
   class (IG refuses a class change on a live route), or one back after the
   deadline, is never classified or published on the route. The census
-  classifies the binding Off, the candidate a removed policy gets; the fence
-  keeps the child's last-good class until the withdrawal commits, so nothing
-  is strengthened. The held route is then withdrawn (the fence child sealed
+  classifies the binding Off (no plan); the fence keeps the child's
+  last-good class until the withdrawal commits, so nothing is strengthened.
+  The Off candidate keeps the pod's scope and Strict fallback from the
+  policies that select the pod (the one that came back included), so the
+  pod is not deactivated and a new child not yet classified still falls
+  back to Strict when one of them may be Strict. The held route is then withdrawn (the fence child sealed
   first, set Off once the native withdrawal is confirmed). A withdrawal that
   does not commit is retried at the next refresh. When the native
   withdrawal committed but setting the child Off failed, only that fence

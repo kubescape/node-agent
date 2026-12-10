@@ -447,8 +447,14 @@ func TestExecHoldModeChangeWithdraws(t *testing.T) {
 				if !errors.As(err, &refused) || refused.Reason != ExecHoldModeChange {
 					t.Fatalf("refresh %d: mode change not refused: %v", i, err)
 				}
-				if got := lastCandidate(probe, key); got == nil || !got.Known || !got.NoExec {
+				got := lastCandidate(probe, key)
+				if got == nil || !got.Known || !got.NoExec || len(got.Plan.Policies) != 0 {
 					t.Fatalf("refresh %d: census candidate %+v, want Off", i, got)
+				}
+				// The policy that came back still selects the pod: the
+				// Off child keeps the pod's scope and Strict fallback.
+				if !got.Scope || got.MayStrict != (tc.to == api.ModeEnforce) {
+					t.Fatalf("refresh %d: census candidate scope %v MayStrict %v, want the pod's (%v, %v)", i, got.Scope, got.MayStrict, true, tc.to == api.ModeEnforce)
 				}
 				if len(probe.beforeReplaced) != 0 {
 					t.Fatalf("refresh %d: published over the route: %v", i, probe.beforeReplaced)

@@ -278,15 +278,18 @@ func (c *Controller) applyNativeID(key string, b preparedExecBinding) preparedEx
 }
 
 // holdCandidate is the exec fence census candidate of a held binding: the
-// held class while the hold lasts; Off (the candidate of a removed policy)
-// for a route being withdrawn or withdrawn for good, so the census never
-// classifies, and never strengthens the child to, the class of a policy that
-// came back. The child keeps its last-good class until the committed
-// withdrawal sets it Off (ExecFenceManager.preparePod).
+// held class while the hold lasts; Off (no plan, NoExec) for a route being
+// withdrawn or withdrawn for good, so the census never classifies, and never
+// strengthens the child to, the class of a policy that came back. The child
+// keeps its last-good class until the committed withdrawal sets it Off
+// (ExecFenceManager.preparePod). An Off child keeps the pod-level Scope and
+// MayStrict of fenceCandidate: a policy that came back still selects the pod,
+// so the pod keeps its scope (no Deactivate) and its Strict fallback for
+// children not yet classified.
 func holdCandidate(candidate ExecFenceCandidate, b preparedExecBinding) ExecFenceCandidate {
 	switch {
 	case b.holdWithdraw || b.execTerminal:
-		return ExecFenceCandidate{Binding: candidate.Binding, Known: true, NoExec: true}
+		return ExecFenceCandidate{Binding: candidate.Binding, Known: true, Scope: candidate.Scope, MayStrict: candidate.MayStrict, NoExec: true}
 	case b.held != nil && !b.holdRestore:
 		candidate.Scope, candidate.NoExec = true, false
 		candidate.MayStrict = candidate.MayStrict || b.held.strict
