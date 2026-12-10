@@ -57,7 +57,8 @@ func TestFUUGSynchronizeRecordsUngatedStart(t *testing.T) {
 	}{
 		{name: "strict, created while away", class: sel(true), at: time.Now().Add(time.Minute), want: true},
 		{name: "audit, created while away", class: sel(false), at: time.Now().Add(time.Minute), want: true},
-		{name: "strict, creation time unknown", class: sel(true), want: true},
+		// containerd before v2.3 sends none: not judged (Alon #1270).
+		{name: "strict, creation time unknown", class: sel(true)},
 		{name: "strict, decided by this instance", class: sel(true), decide: true, at: time.Now().Add(time.Minute)},
 		{name: "strict, created before this instance", class: sel(true), at: time.Now().Add(-time.Hour)},
 		{name: "unselected", class: unselected, at: time.Now().Add(time.Minute)},
@@ -85,7 +86,7 @@ func TestFUUGSynchronizeRecordsUngatedStart(t *testing.T) {
 				}
 				return
 			}
-			if !listed || st.State != StateUngatedStart || !strings.Contains(st.Reason, "container app (sb1-app)") || !strings.Contains(st.Reason, "not connected") || len(st.Policies) == 0 {
+			if !listed || st.State != StateUngatedStart || !strings.HasSuffix(st.Reason, ": app") || !strings.Contains(st.Reason, "disconnected") || len(st.Policies) == 0 {
 				t.Fatalf("status = %+v (listed %v), want UngatedStart naming container app with the pod's policies", st, listed)
 			}
 		})
@@ -185,7 +186,7 @@ func TestFUUGUngatedOutranksAFaultedDecision(t *testing.T) {
 		t.Fatal("CreateContainer of a D2 pod admitted")
 	}
 	st, ok := ugStatus(t, p)
-	if !ok || st.State != StateUngatedStart || !strings.Contains(st.Reason, "last decision: Faulted") || !strings.Contains(st.Reason, "(D2)") {
+	if !ok || st.State != StateUngatedStart || !strings.HasSuffix(st.Reason, "; last decision: Faulted") {
 		t.Fatalf("status = %+v, want UngatedStart naming the later Faulted decision", st)
 	}
 }
@@ -298,7 +299,7 @@ func TestFUUGOverrunReCreateDoesNotClear(t *testing.T) {
 	if _, _, err := p.CreateContainer(t.Context(), testPod("sb1"), re); err != nil {
 		t.Fatal(err)
 	}
-	if st, ok := ugStatus(t, p); !ok || st.State != StateUngatedStart || !strings.Contains(st.Reason, "container app (sb1-app)") {
+	if st, ok := ugStatus(t, p); !ok || st.State != StateUngatedStart || !strings.HasSuffix(st.Reason, ": app") {
 		t.Fatalf("status = %+v, want the ungated start kept", st)
 	}
 }

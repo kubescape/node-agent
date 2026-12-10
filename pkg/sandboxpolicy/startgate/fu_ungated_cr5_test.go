@@ -116,7 +116,7 @@ func TestFUUGCR5UnmarkedPodKeepsUngatedStart(t *testing.T) {
 			if got := cr5Ungated(t, p); got != tc.want {
 				t.Fatalf("ungated = %v (status %+v), want %v", got, st, tc.want)
 			}
-			if strings.Contains(st.Reason, "sb1-old") {
+			if strings.Contains(st.Reason, ": old") || strings.Contains(st.Reason, ", old") {
 				t.Fatalf("reason %q names a container that was never ungated", st.Reason)
 			}
 		})

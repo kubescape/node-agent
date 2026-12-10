@@ -1745,7 +1745,12 @@ func (p *Plugin) ungatedAt(epoch, statusFrom uint64, pods []*api.PodSandbox, ctr
 			if s, ok := p.seen[ctr.GetId()]; ok && (s.start || s.create && ctr.GetState() == api.ContainerState_CONTAINER_CREATED) {
 				continue
 			}
-			if at := ctr.GetCreatedAt(); at != 0 && time.Unix(0, at).Before(p.started) {
+			// No creation time (containerd before v2.3 never fills
+			// NRI's CreatedAt; Alon #1270 4873474484): not judged, so
+			// not listed. Listing it would name every running container
+			// of every marked pod after each node-agent start. Status
+			// only: nothing claims such a container gated either.
+			if at := ctr.GetCreatedAt(); at == 0 || time.Unix(0, at).Before(p.started) {
 				continue
 			}
 			u, ok := ungated[uid]
@@ -1796,13 +1801,19 @@ func (p *Plugin) sawContainer(pod *api.PodSandbox, ctr *api.Container, start boo
 	}
 }
 
-// ungatedNote names the pod's ungated containers, sorted.
+// ungatedNoteNames is how many container names ungatedNote spells out.
+const ungatedNoteNames = 2
+
+// ungatedNote names the pod's ungated containers: the first
+// ungatedNoteNames names, sorted, then "+N more". It stays short for the
+// StartGatePods message (Alon #1270 4873474493): no IDs.
 func ungatedNote(u ungatedPod) string {
-	var names []string
-	for _, id := range slices.Sorted(maps.Keys(u.ctrs)) {
-		names = append(names, fmt.Sprintf("%s (%s)", u.ctrs[id], id))
+	names := slices.Sorted(maps.Values(u.ctrs))
+	note := "created or started while the gate was disconnected, no start-gate decision: " + strings.Join(names[:min(len(names), ungatedNoteNames)], ", ")
+	if n := len(names) - ungatedNoteNames; n > 0 {
+		note += fmt.Sprintf(" +%d more", n)
 	}
-	return "created or started while the start gate was not connected, with no start-gate decision (it runs unconfirmed until re-created through the gate or the pod is deleted): container " + strings.Join(names, ", container ")
+	return note
 }
 
 // syncRefusedStatus is the Faulted status reason of a pod whose sandbox
@@ -2514,9 +2525,10 @@ func (p *Plugin) Status() []PodStatus {
 		if u, ok := p.ungated[uid]; ok {
 			// FU-UG: an ungated start outranks every state, Faulted
 			// included: the container runs whatever a decision (a late
-			// handler's included) answered; the decision stays in the
-			// reason.
-			s.State, s.Reason = StateUngatedStart, ungatedNote(u)+"; last decision: "+string(s.State)+" ("+s.Reason+")"
+			// handler's included) answered; the decision's state stays
+			// in the reason, its own reason does not (the StartGatePods
+			// message bound; Alon #1270 4873474493).
+			s.State, s.Reason = StateUngatedStart, ungatedNote(u)+"; last decision: "+string(s.State)
 		}
 		out = append(out, s)
 	}

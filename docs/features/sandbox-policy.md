@@ -2274,15 +2274,31 @@ removes it):
   close that the plugin notices more than `ReturnMargin` after recording
   it;
 - the runtime created it after the plugin instance started (NRI's
-  `CreatedAt`; a creation time of 0, unknown, counts as after).
+  `CreatedAt`). A container with no creation time (0) is not judged: it is
+  never listed `UngatedStart`, and nothing claims it gated either; its
+  pod keeps whatever state its decisions gave it.
+
+This state needs a runtime that fills NRI's `CreatedAt`: containerd v2.3 or
+later (checked in the v2.3.4, v2.3.6, v2.3.7 and v2.4.1–v2.4.3 sources;
+v2.2.10 and earlier, and 1.7, never set it). On an older containerd no
+container has a creation time, so `UngatedStart` is never reported:
+listing them all would name every running container of every marked pod
+after each node-agent start.
 
 Such a pod is listed in `StartGatePods` with state `UngatedStart`, naming
-the containers. That state outranks every other state, `Faulted` included,
+the first two containers by name (no IDs), then "+N more". That state outranks every other state, `Faulted` included,
 because the container runs whatever a decision (a late handler's included)
 answered, and the pod is never reported as confirmed while it lasts. The
-pod's last decision (for example a late handler's `Faulted`, "the handler
-stopped waiting before the pod write completed") is kept in the reason as
-"last decision". Only a `Synchronize` refusal record (FU-N4-1) outranks it.
+pod's last decision's state (for example a late handler's `Faulted`) is
+kept in the reason as "last decision", without that decision's own reason,
+which comes back once the state clears. Only a `Synchronize` refusal
+record (FU-N4-1) outranks it.
+
+The `StartGatePods` message is bounded (512 runes in all). Its writer
+(`startGateEntries`) names as many pods as fit, up to 20, with every entry
+cut to one common length of at least 48 runes ("…"; a cut entry keeps its
+`namespace/name: State`), then counts the rest as "and N more". No single
+long entry, an `UngatedStart` one included, hides the pods after it.
 
 On VMs with containerd closing the plugin on injected per-request closes,
 before this state existed the reconnect listed such a pod in only 3 of 18

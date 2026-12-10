@@ -1482,25 +1482,7 @@ func (w startGateStatusWriter) WriteStatus(ctx context.Context, report *sandboxa
 		notice = fmt.Sprintf("the node's start-gate status overflowed: %d older entries evicted, so pods of this policy may be missing from this list", evicted)
 		budget -= utf8.RuneCountInString(notice) + len("; ")
 	}
-	more := func(n int) string { return fmt.Sprintf("and %d more", n) }
-	parts := make([]string, 0, min(len(states), startGateStatusLimit)+2)
-	used := 0 // runes of strings.Join(parts, "; ")
-	for i, st := range states {
-		entry := fmt.Sprintf("%s/%s: %s (%s)", st.Namespace, st.Name, st.State, st.Reason)
-		size := used + utf8.RuneCountInString(entry)
-		if len(parts) > 0 {
-			size += len("; ")
-		}
-		need := size
-		if rest := len(states) - i - 1; rest > 0 {
-			need += len("; ") + utf8.RuneCountInString(more(rest))
-		}
-		if i == startGateStatusLimit || need > budget {
-			parts = append(parts, more(len(states)-i))
-			break
-		}
-		parts, used = append(parts, entry), size
-	}
+	parts := startGateEntries(states, budget)
 	if notice != "" {
 		parts = append(parts, notice)
 	}
@@ -1510,6 +1492,74 @@ func (w startGateStatusWriter) WriteStatus(ctx context.Context, report *sandboxa
 		LastTransitionTime: out.Status.LastReported,
 	})
 	return w.inner.WriteStatus(ctx, out)
+}
+
+// startGateEntryFloor is the fewest runes an entry is cut to while
+// startGateEntries still adds pods; below it, the rest go to "and N more".
+const startGateEntryFloor = 48
+
+// startGateEntries are the StartGatePods entries ("ns/name: State
+// (reason)"), joined by "; " within budget runes: as many pods as fit with
+// each entry cut to a common length of at least startGateEntryFloor (an
+// entry shorter than that is whole), then "and N more" for the rest. An
+// over-long entry is cut ("…"), never dropped, so no single entry hides the
+// others (Alon #1270 4873474493); a cut entry keeps its "ns/name: State".
+func startGateEntries(states []startgate.PodStatus, budget int) []string {
+	if len(states) == 0 {
+		return nil // the eviction notice alone (abfa2c8, CR6)
+	}
+	more := func(n int) string { return fmt.Sprintf("and %d more", n) }
+	entries := make([][]rune, len(states))
+	keep := make([]int, len(states)) // "ns/name: State" plus the "…"
+	for i, st := range states {
+		keep[i] = utf8.RuneCountInString(fmt.Sprintf("%s/%s: %s", st.Namespace, st.Name, st.State)) + 1
+		entries[i] = []rune(fmt.Sprintf("%s/%s: %s (%s)", st.Namespace, st.Name, st.State, st.Reason))
+	}
+	// cost is entry i's length cut to c.
+	cost := func(i, c int) int { return min(len(entries[i]), max(c, keep[i])) }
+	for k := min(len(states), startGateStatusLimit); k > 0; k-- {
+		avail := budget - 2*(k-1)
+		if rest := len(states) - k; rest > 0 {
+			avail -= len("; ") + utf8.RuneCountInString(more(rest))
+		}
+		// The longest common cut c that fits (binary search: the total
+		// grows with c).
+		lo, hi, fits := 0, 0, false
+		for i := range k {
+			hi = max(hi, len(entries[i]))
+		}
+		for lo <= hi {
+			c, total := (lo+hi)/2, 0
+			for i := range k {
+				total += cost(i, c)
+			}
+			if total <= avail {
+				lo, fits = c+1, true
+			} else {
+				hi = c - 1
+			}
+		}
+		c, whole := hi, true
+		for i := range k {
+			whole = whole && len(entries[i]) <= c
+		}
+		if !fits || (c < startGateEntryFloor && !whole) {
+			continue
+		}
+		parts := make([]string, 0, k+1)
+		for i := range k {
+			if n := cost(i, c); n < len(entries[i]) {
+				parts = append(parts, string(entries[i][:n-1])+"…")
+			} else {
+				parts = append(parts, string(entries[i]))
+			}
+		}
+		if rest := len(states) - k; rest > 0 {
+			parts = append(parts, more(rest))
+		}
+		return parts
+	}
+	return []string{more(len(states))}
 }
 
 // StartGateUnavailableReason is the condition type, and the Ready and
