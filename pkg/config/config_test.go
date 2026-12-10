@@ -685,6 +685,7 @@ func TestGetFIMExportersConfig(t *testing.T) {
 			"exporters": {
 				"stdoutExporter": true,
 				"syslogExporterURL": "udp://syslog:514",
+				"CsvFimExporterPath": "/fim.csv",
 				"alertManagerExporterUrls": ["http://alertmanager:9093"]
 			}
 		}
@@ -720,6 +721,7 @@ func TestGetFIMExportersConfig(t *testing.T) {
 	exportersConfig := cfg.FIM.GetFIMExportersConfig()
 	assert.True(t, *exportersConfig.StdoutExporter)
 	assert.Equal(t, "udp://syslog:514", exportersConfig.SyslogExporter)
+	assert.Equal(t, "/fim.csv", exportersConfig.CsvFimExporterPath)
 	assert.Len(t, exportersConfig.AlertManagerExporterUrls, 1)
 	assert.Equal(t, "http://alertmanager:9093", exportersConfig.AlertManagerExporterUrls[0])
 }

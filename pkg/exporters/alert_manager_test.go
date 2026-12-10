@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	mmtypes "github.com/kubescape/node-agent/pkg/malwaremanager/v1/types"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
 	"github.com/kubescape/node-agent/pkg/utils"
@@ -181,4 +183,85 @@ func TestSendMalwareAlert(t *testing.T) {
 	assert.Equal(t, "", alertLabels["node_name"])
 	assert.Equal(t, "critical", alertLabels["severity"])
 	assert.Equal(t, strings.HasPrefix(fmt.Sprint(alert["generatorURL"]), "https://armosec.github.io/kubecop/alertviewer/"), true)
+}
+
+func TestSendFimAlerts(t *testing.T) {
+	receivedData := make(chan []byte, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyData, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		receivedData <- bodyData
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	exporter := InitAlertManagerExporter(strings.TrimPrefix(server.URL, "http://"))
+	require.NotNil(t, exporter)
+
+	// Empty or nil-only slices should not send a request.
+	exporter.SendFimAlerts(nil)
+	exporter.SendFimAlerts([]hostfimsensor.FimEvent{nil})
+	select {
+	case <-receivedData:
+		t.Fatal("unexpected request for empty FIM events")
+	default:
+	}
+
+	exporter.SendFimAlerts([]hostfimsensor.FimEvent{
+		nil,
+		&hostfimsensor.FimEventImpl{
+			Path:        "/etc/shadow",
+			EventType:   hostfimsensor.FimEventTypeChange,
+			FileHash:    "deadbeef",
+			Timestamp:   time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+			Uid:         0,
+			Gid:         42,
+			Mode:        0640,
+			FileSize:    1024,
+			FileInode:   999,
+			FileDevice:  11,
+			ProcessPid:  321,
+			ProcessName: "passwd",
+			ProcessArgs: []string{"passwd", "root"},
+			HostName:    "node-1",
+			AgentId:     "agent-1",
+		},
+	})
+
+	var bytesData []byte
+	select {
+	case bytesData = <-receivedData:
+	default:
+		t.Fatal("FIM alert was not sent")
+	}
+
+	var alerts []map[string]any
+	require.NoError(t, json.Unmarshal(bytesData, &alerts))
+	require.Len(t, alerts, 1)
+
+	labels := alerts[0]["labels"].(map[string]any)
+	assert.Equal(t, "KubescapeFimEventDetected", labels["alertname"])
+	assert.Equal(t, "change", labels["event_type"])
+	assert.Equal(t, "2026-01-02T03:04:05Z", labels["event_timestamp"])
+	assert.Equal(t, "/etc/shadow", labels["path"])
+	assert.Equal(t, "deadbeef", labels["file_hash"])
+	assert.Equal(t, "1024", labels["file_size"])
+	assert.Equal(t, "999", labels["file_inode"])
+	assert.Equal(t, "11", labels["file_device"])
+	assert.Equal(t, "0", labels["uid"])
+	assert.Equal(t, "42", labels["gid"])
+	assert.Equal(t, "416", labels["mode"])
+	assert.NotContains(t, labels, "process_pid")
+	assert.NotContains(t, labels, "process_name")
+	assert.NotContains(t, labels, "process_args")
+	assert.Equal(t, "node-1", labels["host"])
+	assert.Equal(t, "agent-1", labels["agent_id"])
+	assert.Equal(t, "warning", labels["severity"])
+
+	annotations := alerts[0]["annotations"].(map[string]any)
+	assert.Equal(t, "FIM 'change' event detected on path '/etc/shadow' on host 'node-1'", annotations["summary"])
+	assert.Equal(t, "File integrity monitoring detected change event on path /etc/shadow on host node-1", annotations["description"])
 }

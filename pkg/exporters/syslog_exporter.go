@@ -1,10 +1,16 @@
 package exporters
 
 import (
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/syslog"
+	"net"
 	"os"
+	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	"github.com/kubescape/node-agent/pkg/malwaremanager"
@@ -16,9 +22,21 @@ import (
 	"github.com/crewjam/rfc5424"
 )
 
+const (
+	defaultSyslogWriteTimeout     = 5 * time.Second
+	defaultSyslogReconnectCooldown = 5 * time.Second
+)
+
 // SyslogExporter is an exporter that sends alerts to syslog
 type SyslogExporter struct {
-	writer *syslog.Writer
+	writer            *syslog.Writer
+	connMu            sync.Mutex
+	conn              net.Conn
+	host              string
+	protocol          string
+	writeTimeout      time.Duration
+	reconnectCooldown time.Duration
+	lastDialFailure   time.Time
 }
 
 // InitSyslogExporter initializes a new SyslogExporter
@@ -31,18 +49,30 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 	}
 
 	// Set default protocol to UDP
-	if os.Getenv("SYSLOG_PROTOCOL") == "" {
-		os.Setenv("SYSLOG_PROTOCOL", "udp")
+	protocol := os.Getenv("SYSLOG_PROTOCOL")
+	if protocol == "" {
+		protocol = "udp"
+		os.Setenv("SYSLOG_PROTOCOL", protocol)
 	}
 
-	writer, err := syslog.Dial(os.Getenv("SYSLOG_PROTOCOL"), syslogHost, syslog.LOG_ERR, "kubecop")
+	writer, err := syslog.Dial(protocol, syslogHost, syslog.LOG_ERR, "kubecop")
 	if err != nil {
 		logger.L().Fatal("InitSyslogExporter - failed to initialize syslog exporter", helpers.Error(err))
 		return nil
 	}
 
+	conn, err := net.DialTimeout(protocol, syslogHost, defaultSyslogWriteTimeout)
+	if err != nil {
+		logger.L().Warning("InitSyslogExporter - failed to initialize raw syslog connection", helpers.Error(err))
+	}
+
 	return &SyslogExporter{
-		writer: writer,
+		writer:            writer,
+		conn:              conn,
+		host:              syslogHost,
+		protocol:          protocol,
+		writeTimeout:      defaultSyslogWriteTimeout,
+		reconnectCooldown: defaultSyslogReconnectCooldown,
 	}
 }
 
@@ -186,7 +216,235 @@ func (se *SyslogExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareR
 	}
 }
 
+// SendFimAlerts sends FIM alerts to syslog (RFC 5424) - https://tools.ietf.org/html/rfc5424
 func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
-	// TODO: Implement FIM alerts sending logic
-	logger.L().Debug("SyslogExporter.SendFimAlerts - stub implementation", helpers.Int("events", len(fimEvents)))
+	if len(fimEvents) == 0 || (se.host == "" && se.writer == nil && !se.hasRawConn()) {
+		return
+	}
+
+	for _, event := range fimEvents {
+		if event == nil {
+			continue
+		}
+
+		ts := event.GetTimestamp()
+		if ts.IsZero() {
+			ts = time.Now()
+		}
+
+		hostName, _ := encodeSyslogValue(event.GetHostName())
+		if hostName == "" {
+			hostName = "-"
+		}
+
+		appName, _ := encodeSyslogValue(event.GetProcessName())
+		if appName == "" {
+			appName = "kubecop"
+		}
+
+		safePath, pathEncoding := encodeSyslogValue(event.GetPath())
+		safeHash, _ := encodeSyslogValue(event.GetFileHash())
+		safeProcessName, _ := encodeSyslogValue(event.GetProcessName())
+		safeProcessArgs, _ := encodeSyslogValue(strings.Join(event.GetProcessArgs(), " "))
+		safeAgentID, _ := encodeSyslogValue(event.GetAgentId())
+
+		msgText := fmt.Sprintf("FIM '%s' event detected on path '%s'", event.GetEventType(), safePath)
+		if pathEncoding != "utf-8" {
+			msgText = fmt.Sprintf("FIM '%s' event detected on path '%s' (%s)", event.GetEventType(), safePath, pathEncoding)
+		}
+
+		message := rfc5424.Message{
+			Priority:  rfc5424.Warning,
+			Timestamp: ts,
+			Hostname:  hostName,
+			AppName:   appName,
+			ProcessID: fmt.Sprintf("%d", event.GetProcessPid()),
+			StructuredData: []rfc5424.StructuredData{
+				{
+					ID: fmt.Sprintf("kubecop@%d", event.GetProcessPid()),
+					Parameters: []rfc5424.SDParam{
+						{
+							Name:  "event_type",
+							Value: string(event.GetEventType()),
+						},
+						{
+							Name:  "path",
+							Value: safePath,
+						},
+						{
+							Name:  "path_encoding",
+							Value: pathEncoding,
+						},
+						{
+							Name:  "file_hash",
+							Value: safeHash,
+						},
+						{
+							Name:  "file_size",
+							Value: fmt.Sprintf("%d", event.GetFileSize()),
+						},
+						{
+							Name:  "file_inode",
+							Value: fmt.Sprintf("%d", event.GetFileInode()),
+						},
+						{
+							Name:  "file_device",
+							Value: fmt.Sprintf("%d", event.GetFileDevice()),
+						},
+						{
+							Name:  "uid",
+							Value: fmt.Sprintf("%d", event.GetUid()),
+						},
+						{
+							Name:  "gid",
+							Value: fmt.Sprintf("%d", event.GetGid()),
+						},
+						{
+							Name:  "mode",
+							Value: fmt.Sprintf("%d", event.GetMode()),
+						},
+						{
+							Name:  "process_pid",
+							Value: fmt.Sprintf("%d", event.GetProcessPid()),
+						},
+						{
+							Name:  "process_name",
+							Value: safeProcessName,
+						},
+						{
+							Name:  "process_args",
+							Value: safeProcessArgs,
+						},
+						{
+							Name:  "host_name",
+							Value: hostName,
+						},
+						{
+							Name:  "agent_id",
+							Value: safeAgentID,
+						},
+					},
+				},
+			},
+			Message: []byte(msgText),
+		}
+
+		var err error
+		if se.host != "" || se.hasRawConn() {
+			var payload []byte
+			payload, err = se.marshalRFC5424(&message)
+			if err != nil {
+				logger.L().Warning("SyslogExporter - failed to serialize FIM alert", helpers.Error(err))
+				continue
+			}
+			err = se.writeRawBytes(payload)
+			if err != nil {
+				logger.L().Warning("SyslogExporter - failed to send FIM alert to syslog", helpers.Error(err))
+				// Avoid repeating dial/write timeouts for every remaining event in an outage batch.
+				return
+			}
+		} else {
+			_, err = message.WriteTo(se.writer)
+			if err != nil {
+				logger.L().Warning("SyslogExporter - failed to send FIM alert to syslog", helpers.Error(err))
+			}
+		}
+	}
+}
+
+// encodeSyslogValue returns s unchanged with "utf-8" when valid UTF-8, or its
+// lossless base64 representation with "base64" when s contains invalid UTF-8 bytes.
+func encodeSyslogValue(s string) (string, string) {
+	if utf8.ValidString(s) {
+		return s, "utf-8"
+	}
+	return base64.StdEncoding.EncodeToString([]byte(s)), "base64"
+}
+
+func (se *SyslogExporter) hasRawConn() bool {
+	se.connMu.Lock()
+	defer se.connMu.Unlock()
+	return se.conn != nil
+}
+
+func (se *SyslogExporter) effectiveWriteTimeout() time.Duration {
+	if se.writeTimeout > 0 {
+		return se.writeTimeout
+	}
+	return defaultSyslogWriteTimeout
+}
+
+func (se *SyslogExporter) effectiveReconnectCooldown() time.Duration {
+	if se.reconnectCooldown > 0 {
+		return se.reconnectCooldown
+	}
+	return defaultSyslogReconnectCooldown
+}
+
+func (se *SyslogExporter) marshalRFC5424(message *rfc5424.Message) ([]byte, error) {
+	payload, err := message.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(se.protocol, "tcp") {
+		return []byte(fmt.Sprintf("%d %s", len(payload), payload)), nil
+	}
+	return payload, nil
+}
+
+func (se *SyslogExporter) writeRawBytes(payload []byte) error {
+	se.connMu.Lock()
+	defer se.connMu.Unlock()
+
+	if se.conn == nil {
+		if err := se.reconnectLocked(); err != nil {
+			return err
+		}
+	}
+
+	if err := se.writeBytesToConnLocked(payload); err == nil {
+		return nil
+	}
+
+	// Close failed connection and retry once on a fresh connection, matching log/syslog.Writer recovery.
+	_ = se.conn.Close()
+	se.conn = nil
+	if se.host == "" {
+		return errors.New("syslog host is empty, cannot reconnect")
+	}
+	if err := se.reconnectLocked(); err != nil {
+		return err
+	}
+	if err := se.writeBytesToConnLocked(payload); err != nil {
+		_ = se.conn.Close()
+		se.conn = nil
+		return err
+	}
+	return nil
+}
+
+func (se *SyslogExporter) reconnectLocked() error {
+	if !se.lastDialFailure.IsZero() && time.Since(se.lastDialFailure) < se.effectiveReconnectCooldown() {
+		return errors.New("syslog reconnect cooldown active")
+	}
+	protocol := se.protocol
+	if protocol == "" {
+		protocol = "udp"
+	}
+	conn, err := net.DialTimeout(protocol, se.host, se.effectiveWriteTimeout())
+	if err != nil {
+		se.lastDialFailure = time.Now()
+		return err
+	}
+	se.lastDialFailure = time.Time{}
+	se.conn = conn
+	return nil
+}
+
+func (se *SyslogExporter) writeBytesToConnLocked(payload []byte) error {
+	if err := se.conn.SetWriteDeadline(time.Now().Add(se.effectiveWriteTimeout())); err != nil {
+		return err
+	}
+	_, err := se.conn.Write(payload)
+	return err
 }
