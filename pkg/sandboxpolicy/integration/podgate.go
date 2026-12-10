@@ -88,6 +88,14 @@ var (
 	// retrying until its work deadline (a start can outlast the whole
 	// budget). It wraps the sentinel; the kubelet retries the create.
 	errSectionStarting = fmt.Errorf("start gate: the bind was not tried: %w", sandboxpolicy.ErrSectionStarting)
+	// errQueuedDuringStart: a mark, hold or unmark job was still queued
+	// behind another job of its pod (a release, which is never refused and
+	// may wait for the start) refreshGrace after its handler began waiting,
+	// while a section instance starts, so it was taken off the queue
+	// without running and wrote nothing (podGate.await), as readLock's
+	// refusal. It wraps sandboxpolicy.ErrSectionStarting: the kubelet
+	// retries.
+	errQueuedDuringStart = fmt.Errorf("start gate: queued behind another job of the pod during a start, not run: %w", sandboxpolicy.ErrSectionStarting)
 )
 
 // slowWait: a handler's wait for its job at least this long is logged at
@@ -525,22 +533,63 @@ func (g *podGate) unlockRefresh() {
 }
 
 // await waits for job until deadline or the handler's ctx ends, and logs
-// how long it waited and why it stopped (logWait).
-func await(ctx context.Context, job *gateJob, deadline time.Time) (gateResult, error) {
+// how long it waited and why it stopped (logWait). A refuseBusy job (a
+// mark, a hold or an unmark) still queued behind another job of its pod
+// refreshGrace after the wait began, while a section instance starts
+// (sectionStarting, checked every refreshPollMax), is taken off the queue
+// unrun and answers errQueuedDuringStart: the job ahead may be a release,
+// which readLock never refuses and which can wait for the start
+// (awaitRelease stops waiting for it then). A job taken off is done for
+// every waiter that joined it, as with readLock's refusal.
+func (g *podGate) await(ctx context.Context, uid types.UID, job *gateJob, deadline time.Time) (gateResult, error) {
 	began := time.Now()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	select {
-	case <-job.done:
-		logWait(job, began, "job done", resultReason(job.res))
-		return job.res, nil
-	case <-timer.C:
-		logWait(job, began, "work deadline", errWorkDeadline.Error())
-		return gateResult{}, errWorkDeadline
-	case <-ctx.Done():
-		logWait(job, began, "handler gone", errHandlerGone.Error())
-		return gateResult{}, errHandlerGone
+	var poll <-chan time.Time
+	if job.refuseBusy {
+		tick := time.NewTicker(refreshPollMax)
+		defer tick.Stop()
+		poll = tick.C
 	}
+	for {
+		select {
+		case <-job.done:
+			logWait(job, began, "job done", resultReason(job.res))
+			return job.res, nil
+		case <-timer.C:
+			logWait(job, began, "work deadline", errWorkDeadline.Error())
+			return gateResult{}, errWorkDeadline
+		case <-ctx.Done():
+			logWait(job, began, "handler gone", errHandlerGone.Error())
+			return gateResult{}, errHandlerGone
+		case <-poll:
+			if time.Since(began) >= refreshGrace && g.sectionStarting() && g.unqueue(uid, job) {
+				logWait(job, began, "not run", errQueuedDuringStart.Error())
+				return job.res, nil
+			}
+		}
+	}
+}
+
+// unqueue takes job off its pod's queue when the worker has not taken it
+// yet, with errQueuedDuringStart as its result, and reports whether it did.
+// A job the worker took (running, or refused by readLock) is left to it.
+func (g *podGate) unqueue(uid types.UID, job *gateJob) bool {
+	g.podMu.Lock()
+	defer g.podMu.Unlock()
+	w := g.workers[uid]
+	if w == nil {
+		return false
+	}
+	i := slices.Index(w.queue, job)
+	if i < 0 {
+		return false
+	}
+	w.queue = slices.Delete(w.queue, i, i+1)
+	g.refusedTotal.Add(1)
+	job.res = gateResult{err: errQueuedDuringStart}
+	close(job.done)
+	return true
 }
 
 // logWait logs a handler's wait for job: how long, why it ended, and where
@@ -644,7 +693,7 @@ func (g *podGate) JoinAndMark(ctx context.Context, sb gateSandbox, c sandboxpoli
 		},
 	})
 	g.podMu.Unlock()
-	res, err := await(ctx, job, deadline)
+	res, err := g.await(ctx, sb.UID, job, deadline)
 	if err != nil {
 		return nil, err
 	}
@@ -795,16 +844,16 @@ func (g *podGate) HoldUntilConfirmed(ctx context.Context, uid types.UID, sandbox
 			return gateResult{sections: bound, confirmations: g.backend.ConfirmPod(uid, cgroupID, plan), stamp: stamp}
 		}})
 		g.podMu.Unlock()
-		res, err := await(ctx, job, deadline)
+		res, err := g.await(ctx, uid, job, deadline)
 		if err != nil {
 			return unconfirmed(err)
 		}
-		if errors.Is(res.err, errRefreshBinding) {
+		if errors.Is(res.err, errRefreshBinding) || errors.Is(res.err, errQueuedDuringStart) {
 			// The job did not run: refused with no read-back (never
 			// admitted on an earlier one), naming a write that landed
 			// after that read-back too.
 			if last != nil && !current() {
-				return nil, errors.Join(errRefreshBinding, errCommittedAfterRead)
+				return nil, errors.Join(res.err, errCommittedAfterRead)
 			}
 			return nil, res.err
 		}
@@ -866,7 +915,7 @@ func (g *podGate) Unmark(ctx context.Context, sb gateSandbox, seq sandboxpolicy.
 	}
 	job := g.enqueueUnmarkLocked(sb.UID, cgroups, seq)
 	g.podMu.Unlock()
-	res, err := await(ctx, job, deadline)
+	res, err := g.await(ctx, sb.UID, job, deadline)
 	if err != nil {
 		return err
 	}

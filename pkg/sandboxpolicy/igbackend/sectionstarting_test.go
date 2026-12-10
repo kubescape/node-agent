@@ -233,6 +233,9 @@ func TestStartEndRaceLosesNoMark(t *testing.T) {
 			refused := make([]int, pods)
 			errs := make(chan error, pods)
 			start := make(chan struct{})
+			// One deadline for every pod's retries: a start that never ends
+			// fails the round with the last refusal instead of hanging.
+			until := time.Now().Add(5 * time.Second)
 			for n := range pods {
 				wg.Add(1)
 				go func() {
@@ -249,6 +252,10 @@ func TestStartEndRaceLosesNoMark(t *testing.T) {
 							return
 						}
 						refused[n]++
+						if time.Now().After(until) {
+							errs <- fmt.Errorf("pod %d: still refused after %d tries, the last: %w", n, refused[n], err)
+							return
+						}
 						time.Sleep(time.Duration(n%3) * 100 * time.Microsecond)
 					}
 				}()

@@ -322,6 +322,8 @@ func (b *releaseGateBackend) ReleasePod(ctx context.Context, uid types.UID, cgro
 // record.
 func TestPodGateReleaseNotAwaitedThenMarkRunsAfter(t *testing.T) {
 	b := &releaseGateBackend{fakeGateBackend: newFakeGateBackend(), release: make(chan struct{})}
+	unblock := sync.OnceFunc(func() { close(b.release) })
+	t.Cleanup(unblock) // a failed test leaves no worker blocked in ReleasePod
 	g, starting := gateWithStarter(t, b)
 	c := selected(sandboxpolicy.Seq{Config: 1, Input: 1}, gatePolicy("p1", api.ModeEnforce))
 	if _, err := g.JoinAndMark(t.Context(), testSandbox("sb1"), c, soon()); err != nil {
@@ -350,11 +352,11 @@ func TestPodGateReleaseNotAwaitedThenMarkRunsAfter(t *testing.T) {
 		res, err := g.JoinAndMark(t.Context(), sb2, c, soon())
 		done <- marked{res, err}
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitQueuedKey(t, g, "pod-uid", "mark/sb2/")
 	if n := b.count("MarkPod"); n != 1 {
 		t.Fatalf("the new mark ran before the release returned (%d MarkPod calls)", n)
 	}
-	close(b.release)
+	unblock()
 	m := <-done
 	if m.err != nil || len(m.res) != 1 || m.res[0].Err != nil {
 		t.Fatalf("the new sandbox's mark: %+v %v", m.res, m.err)
@@ -377,6 +379,152 @@ func TestPodGateReleaseNotAwaitedThenMarkRunsAfter(t *testing.T) {
 	}
 }
 
+// waitQueuedKey waits until a job whose key begins with prefix is in uid's
+// worker queue (queued, not taken), or fails the test after 5 s.
+func waitQueuedKey(t *testing.T, g *podGate, uid types.UID, prefix string) {
+	t.Helper()
+	until := time.Now().Add(5 * time.Second)
+	for {
+		g.podMu.Lock()
+		w := g.workers[uid]
+		queued := w != nil && slices.ContainsFunc(w.queue, func(j *gateJob) bool { return strings.HasPrefix(j.key, prefix) })
+		g.podMu.Unlock()
+		if queued {
+			return
+		}
+		if time.Now().After(until) {
+			t.Fatalf("no job %s* queued for %s", prefix, uid)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestPodGateMarkQueuedBehindAReleaseDuringStart (fu1270 CodeRabbit
+// r4871329517): a release not awaited during a start stays first on the
+// pod's worker. A new sandbox's mark queued behind it, while the start goes
+// on, is taken off the queue about refreshGrace after its handler began
+// waiting: it answers errQueuedDuringStart (ErrSectionStarting) at once, not
+// at the work deadline, and MarkPod is never called for it, also after the
+// release returns. The kubelet's retry after the start is marked.
+func TestPodGateMarkQueuedBehindAReleaseDuringStart(t *testing.T) {
+	b := &releaseGateBackend{fakeGateBackend: newFakeGateBackend(), release: make(chan struct{})}
+	unblock := sync.OnceFunc(func() { close(b.release) })
+	t.Cleanup(unblock)
+	g, starting := gateWithStarter(t, b)
+	c := selected(sandboxpolicy.Seq{Config: 1, Input: 1}, gatePolicy("p1", api.ModeEnforce))
+	if _, err := g.JoinAndMark(t.Context(), testSandbox("sb1"), c, soon()); err != nil {
+		t.Fatal(err)
+	}
+	starting.Store(true)
+	if err := g.ReleaseSandbox(t.Context(), testSandbox("sb1"), soon()); !errors.Is(err, errReleaseNotAwaited) {
+		t.Fatalf("release: %v, want errReleaseNotAwaited", err)
+	}
+	sb2 := testSandbox("sb2")
+	sb2.CgroupID = 88
+	began := time.Now()
+	res, err := g.JoinAndMark(t.Context(), sb2, c, time.Now().Add(1750*time.Millisecond))
+	if took := time.Since(began); took > refreshGrace+refreshReply {
+		t.Errorf("the queued mark took %s during a start", took)
+	}
+	if res != nil || !errors.Is(err, errQueuedDuringStart) || !errors.Is(err, sandboxpolicy.ErrSectionStarting) || !strings.Contains(err.Error(), "section instance starting; retry") {
+		t.Fatalf("mark queued behind the release during a start: %+v %v, want errQueuedDuringStart", res, err)
+	}
+	unblock()
+	starting.Store(false)
+	g.wait()
+	if n := b.count("MarkPod"); n != 1 {
+		t.Fatalf("the refused mark ran later (%d MarkPod calls)", n)
+	}
+	if res, err := g.JoinAndMark(t.Context(), sb2, c, soon()); err != nil || len(res) != 1 || res[0].Err != nil {
+		t.Fatalf("the retry after the start: %+v %v", res, err)
+	}
+	g.wait()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if r := b.records["pod-uid"]; r == nil || r.cgroup != 88 {
+		t.Fatalf("record %+v, want the retry's mark on cgroup 88", r)
+	}
+}
+
+// pendingOnceBackend answers its first ConfirmPod Pending, and calls
+// onFirst there (inside the hold's job).
+type pendingOnceBackend struct {
+	*fakeGateBackend
+	calls   atomic.Int32
+	onFirst func()
+}
+
+func (b *pendingOnceBackend) ConfirmPod(uid types.UID, cgroupID uint64, plan sandboxpolicy.Plan) []sandboxpolicy.PodSectionConfirmation {
+	out := b.fakeGateBackend.ConfirmPod(uid, cgroupID, plan)
+	if b.calls.Add(1) == 1 {
+		for i := range out {
+			out[i].State = sandboxpolicy.PodSectionPending
+		}
+		b.onFirst()
+	}
+	return out
+}
+
+// TestPodGateHoldQueuedDuringStartNamesTheLaterWrite (fu1270 cr5, revovr
+// Y2): a hold whose first read-back was not Confirmed reads again after its
+// pause, but its next job is queued behind a newer mark of the pod that is
+// still writing (it waits, as a release not awaited may) while a section
+// starts. The hold's job is taken off the queue: the hold refuses with no
+// read-back, errQueuedDuringStart joined with errCommittedAfterRead (the
+// last read-back is no longer the plan in force), not at the deadline.
+func TestPodGateHoldQueuedDuringStartNamesTheLaterWrite(t *testing.T) {
+	fb := newFakeGateBackend()
+	b := &pendingOnceBackend{fakeGateBackend: fb}
+	g, starting := gateWithStarter(t, b)
+	c := selected(sandboxpolicy.Seq{Config: 1, Input: 1}, gatePolicy("p1", api.ModeEnforce))
+	if _, err := g.JoinAndMark(t.Context(), testSandbox("sb1"), c, soon()); err != nil {
+		t.Fatal(err)
+	}
+	gate := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(unblock)
+	fb.mu.Lock()
+	fb.markGate = gate
+	fb.mu.Unlock()
+	marked := make(chan error, 1)
+	b.onFirst = func() {
+		// A newer mark of the pod, queued now (ahead of the hold's next
+		// job), that will block in MarkPod.
+		go func() {
+			_, err := g.JoinAndMark(t.Context(), testSandbox("sb1"), selected(sandboxpolicy.Seq{Config: 1, Input: 2}, gatePolicy("p1", api.ModeEnforce)), soon())
+			marked <- err
+		}()
+		for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(time.Millisecond) {
+			g.podMu.Lock()
+			w := g.workers["pod-uid"]
+			queued := w != nil && slices.ContainsFunc(w.queue, func(j *gateJob) bool { return strings.HasPrefix(j.key, "mark/sb1/") })
+			g.podMu.Unlock()
+			if queued {
+				return
+			}
+		}
+	}
+	starting.Store(true)
+	began := time.Now()
+	confs, err := g.HoldUntilConfirmed(t.Context(), "pod-uid", "sb1", c, time.Now().Add(1750*time.Millisecond))
+	took := time.Since(began)
+	unblock()
+	starting.Store(false)
+	if b.calls.Load() != 1 {
+		t.Fatalf("%d read-backs, want 1 (the second job must not run)", b.calls.Load())
+	}
+	if confs != nil || !errors.Is(err, errQueuedDuringStart) || !errors.Is(err, errCommittedAfterRead) || !errors.Is(err, sandboxpolicy.ErrSectionStarting) {
+		t.Fatalf("hold queued behind a write during a start: %+v %v, want errQueuedDuringStart joined with errCommittedAfterRead", confs, err)
+	}
+	if took > holdRetry+refreshGrace+refreshReply {
+		t.Errorf("the hold took %s during a start", took)
+	}
+	if err := <-marked; err != nil {
+		t.Fatalf("the newer mark: %v", err)
+	}
+	g.wait()
+}
+
 // TestServiceRefreshStampsAndRefusesDuringStart (fu1270 r2, MEDIUM-3): the
 // production refresh (Service.bindPodPlans) takes writeMu through
 // lockRefresh, so the hold log is stamped, and a mark that meets its pod
@@ -395,6 +543,8 @@ func TestServiceRefreshStampsAndRefusesDuringStart(t *testing.T) {
 	}
 	s.podSeq = &c.Seq
 	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock) // a failed test leaves no refresh blocked in its hook
 	var stamped atomic.Bool
 	var once sync.Once
 	backend.onBindAt = func() {
@@ -410,7 +560,13 @@ func TestServiceRefreshStampsAndRefusesDuringStart(t *testing.T) {
 		defer close(bound)
 		s.bindPodPlans(context.Background(), nil, nil, nil, nil, false)
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case <-bound:
+		t.Fatal("bindPodPlans returned without reaching its pod bind")
+	case <-time.After(5 * time.Second):
+		t.Fatal("bindPodPlans never reached its pod bind")
+	}
 	marks := backend.count("MarkPod")
 	began := time.Now()
 	_, err = n.JoinAndMark(t.Context(), sb, c, time.Now().Add(1750*time.Millisecond))
@@ -418,7 +574,7 @@ func TestServiceRefreshStampsAndRefusesDuringStart(t *testing.T) {
 	// Counted before the refresh ends: its reclassification marks the
 	// NRI-joined pod after it gave writeMu up, by design.
 	refusedMarks := backend.count("MarkPod") - marks
-	close(release)
+	unblock()
 	<-bound
 	starting.Store(false)
 	if !errors.Is(err, errRefreshBinding) {

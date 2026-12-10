@@ -1833,7 +1833,13 @@ deadline). A release is never refused: the handler waits for it as before,
 but once 100 ms have passed it stops waiting while a section's instance
 start is running and answers "release queued, not awaited". The release
 still runs: the sandbox is already tombstoned and released, and the
-pod's jobs run in order, so a later mark of the pod runs after it.
+pod's jobs run in order, so a later mark of the pod runs after it. A mark,
+create-bind or unmark job that is still queued behind another job of its pod
+(such as that release) 100 ms after its handler began waiting, while a
+section's instance start is running, is taken off the queue without running
+and refused with "start gate: queued behind another job of the pod during a
+start, not run: section instance starting; retry", so it does not wait for
+its work deadline either.
 
 Nothing is admitted on any of these refusals: a pod that was not marked or
 bound is refused, as for any failed mark, and a refused job calls no backend.
