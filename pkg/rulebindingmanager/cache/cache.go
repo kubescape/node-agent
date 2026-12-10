@@ -30,6 +30,8 @@ import (
 var _ rulebindingmanager.RuleBindingCache = (*RBCache)(nil)
 var _ watcher.Adaptor = (*RBCache)(nil)
 
+const defaultK8sAPITimeout = 10 * time.Second
+
 type pendingNotification struct {
 	notifiers []*chan rulebindingmanager.RuleBindingNotify
 	events    []rulebindingmanager.RuleBindingNotify
@@ -50,6 +52,14 @@ type RBCache struct {
 	mutex             sync.RWMutex
 	rulesForPod       *expirable.LRU[string, []rulemanagertypesv1.Rule]
 	notificationQueue chan pendingNotification
+	apiTimeout        time.Duration
+}
+
+func (c *RBCache) effectiveAPITimeout() time.Duration {
+	if c.apiTimeout > 0 {
+		return c.apiTimeout
+	}
+	return defaultK8sAPITimeout
 }
 
 func NewCache(config config.Config, k8sClient k8sclient.K8sClientInterface, ruleCreator rulecreator.RuleCreator) *RBCache {
@@ -168,7 +178,7 @@ func (c *RBCache) AddHandler(ctx context.Context, obj runtime.Object) {
 			logger.L().Warning("RBCache - failed to convert unstructured to rule binding", helpers.Error(err))
 			return
 		}
-		rbs = c.addRuleBinding(ruleBinding)
+		rbs = c.addRuleBinding(ctx, ruleBinding)
 	}
 
 	if len(c.notifiers) > 0 && len(rbs) > 0 {
@@ -204,7 +214,7 @@ func (c *RBCache) ModifyHandler(ctx context.Context, obj runtime.Object) {
 			logger.L().Warning("RBCache - failed to convert unstructured to rule binding", helpers.Error(err))
 			return
 		}
-		rbs = c.modifiedRuleBinding(ruleBinding)
+		rbs = c.modifiedRuleBinding(ctx, ruleBinding)
 	}
 
 	if len(c.notifiers) > 0 && len(rbs) > 0 {
@@ -218,7 +228,7 @@ func (c *RBCache) ModifyHandler(ctx context.Context, obj runtime.Object) {
 	}
 }
 
-func (c *RBCache) DeleteHandler(_ context.Context, obj runtime.Object) {
+func (c *RBCache) DeleteHandler(ctx context.Context, obj runtime.Object) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
@@ -231,7 +241,7 @@ func (c *RBCache) DeleteHandler(_ context.Context, obj runtime.Object) {
 		}
 		c.deletePod(uniqueName(pod))
 	} else if un, ok := obj.(*unstructured.Unstructured); ok {
-		rbs = c.deleteRuleBinding(uniqueName(un))
+		rbs = c.deleteRuleBinding(ctx, uniqueName(un))
 	}
 
 	if len(c.notifiers) > 0 && len(rbs) > 0 {
@@ -275,7 +285,10 @@ func (c *RBCache) RefreshRuleBindingsRules() {
 // ----------------- RuleBinding manager methods -----------------
 
 // AddRuleBinding adds a rule binding to the cache
-func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) []rulebindingmanager.RuleBindingNotify {
+func (c *RBCache) addRuleBinding(ctx context.Context, ruleBinding *typesv1.RuntimeAlertRuleBinding) []rulebindingmanager.RuleBindingNotify {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var rbs []rulebindingmanager.RuleBindingNotify
 	rbName := uniqueName(ruleBinding)
 	logger.L().Info("RBCache - ruleBinding added/modified", helpers.String("name", rbName))
@@ -304,7 +317,9 @@ func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) [
 
 	var namespaces *corev1.NamespaceList
 	// if ruleBinding.GetNamespace() == "" {
-	namespaces, err = c.k8sClient.GetKubernetesClient().CoreV1().Namespaces().List(context.Background(), metav1.ListOptions{LabelSelector: nsSelectorStr})
+	nsCtx, nsCancel := context.WithTimeout(ctx, c.effectiveAPITimeout())
+	namespaces, err = c.k8sClient.GetKubernetesClient().CoreV1().Namespaces().List(nsCtx, metav1.ListOptions{LabelSelector: nsSelectorStr})
+	nsCancel()
 	if err != nil {
 		logger.L().Warning("RBCache - failed to list namespaces", helpers.String("ruleBiding", rbName), helpers.String("nsSelector", nsSelectorStr), helpers.Error(err))
 		return rbs
@@ -319,7 +334,9 @@ func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) [
 			LabelSelector: podSelectorStr,
 			FieldSelector: "spec.nodeName=" + c.nodeName,
 		}
-		pods, err := c.k8sClient.GetKubernetesClient().CoreV1().Pods(ns.GetName()).List(context.Background(), lp)
+		podsCtx, podsCancel := context.WithTimeout(ctx, c.effectiveAPITimeout())
+		pods, err := c.k8sClient.GetKubernetesClient().CoreV1().Pods(ns.GetName()).List(podsCtx, lp)
+		podsCancel()
 		if err != nil {
 			logger.L().Warning("RBCache - failed to list pods", helpers.String("ruleBiding", rbName), helpers.String("podSelector", podSelectorStr), helpers.Error(err))
 			return rbs
@@ -346,7 +363,7 @@ func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) [
 	}
 	return rbs
 }
-func (c *RBCache) deleteRuleBinding(uniqueName string) []rulebindingmanager.RuleBindingNotify {
+func (c *RBCache) deleteRuleBinding(ctx context.Context, uniqueName string) []rulebindingmanager.RuleBindingNotify {
 	logger.L().Info("RBCache - ruleBinding deleted", helpers.String("name", uniqueName))
 	var rbs []rulebindingmanager.RuleBindingNotify
 
@@ -364,7 +381,7 @@ func (c *RBCache) deleteRuleBinding(uniqueName string) []rulebindingmanager.Rule
 			continue
 		}
 		namespace, name := uniqueNameToName(podName)
-		n, err := rulebindingmanager.RuleBindingNotifierImplWithK8s(c.k8sClient, rulebindingmanager.Removed, namespace, name)
+		n, err := rulebindingmanager.RuleBindingNotifierImplWithK8sContext(ctx, c.k8sClient, rulebindingmanager.Removed, namespace, name)
 		if err != nil {
 			logger.L().Warning("RBCache - failed to create notifier", helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
 			continue
@@ -381,9 +398,9 @@ func (c *RBCache) deleteRuleBinding(uniqueName string) []rulebindingmanager.Rule
 	return rbs
 }
 
-func (c *RBCache) modifiedRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) []rulebindingmanager.RuleBindingNotify {
-	rbsD := c.deleteRuleBinding(uniqueName(ruleBinding))
-	rbsA := c.addRuleBinding(ruleBinding)
+func (c *RBCache) modifiedRuleBinding(ctx context.Context, ruleBinding *typesv1.RuntimeAlertRuleBinding) []rulebindingmanager.RuleBindingNotify {
+	rbsD := c.deleteRuleBinding(ctx, uniqueName(ruleBinding))
+	rbsA := c.addRuleBinding(ctx, ruleBinding)
 
 	return diff(rbsD, rbsA)
 }

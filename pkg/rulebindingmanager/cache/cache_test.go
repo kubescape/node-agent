@@ -3,8 +3,11 @@ package cache
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/goradd/maps"
@@ -19,7 +22,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 )
 
 func TestRuntimeObjAddHandler(t *testing.T) {
@@ -149,7 +155,7 @@ func TestRuntimeObjAddHandler(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			for i := range tt.args.rb {
-				tt.args.c.addRuleBinding(&tt.args.rb[i])
+				tt.args.c.addRuleBinding(context.Background(), &tt.args.rb[i])
 			}
 			tt.args.c.addPod(context.Background(), tt.args.pod)
 			r := tt.args.c.ListRulesForPod(tt.args.pod.GetNamespace(), tt.args.pod.GetName())
@@ -561,7 +567,7 @@ func TestDeleteRuleBinding(t *testing.T) {
 
 			}
 
-			c.deleteRuleBinding(tt.uniqueName)
+			c.deleteRuleBinding(context.Background(), tt.uniqueName)
 
 			assert.False(t, c.rbNameToPods.Has(tt.uniqueName))
 			assert.False(t, c.rbNameToRB.Has(tt.uniqueName))
@@ -848,7 +854,7 @@ func TestAddRuleBinding(t *testing.T) {
 			c := NewCacheMock("")
 			c.k8sClient = k8sClient
 
-			c.addRuleBinding(tt.rb)
+			c.addRuleBinding(context.Background(), tt.rb)
 
 			rbName := uniqueName(tt.rb)
 
@@ -1047,4 +1053,60 @@ func TestCreateRulePrefilter(t *testing.T) {
 			}
 		})
 	}
+}
+
+type blockingK8sClient struct {
+	cs kubernetes.Interface
+}
+
+func (b *blockingK8sClient) GetWorkload(_, _, _ string) (k8sinterface.IWorkload, error) {
+	return nil, nil
+}
+
+func (b *blockingK8sClient) CalculateWorkloadParentRecursive(_ k8sinterface.IWorkload) (string, string, error) {
+	return "", "", nil
+}
+
+func (b *blockingK8sClient) GetKubernetesClient() kubernetes.Interface {
+	return b.cs
+}
+
+func (b *blockingK8sClient) GetDynamicClient() dynamic.Interface {
+	return nil
+}
+
+func TestAddRuleBinding_ContextCancelledAndAPITimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	require.NoError(t, err)
+
+	rb := &typesv1.RuntimeAlertRuleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-rb"},
+		Spec: typesv1.RuntimeAlertRuleBindingSpec{
+			NamespaceSelector: metav1.LabelSelector{},
+			PodSelector:       metav1.LabelSelector{},
+		},
+	}
+
+	c := NewCacheMock("node-1")
+	c.k8sClient = &blockingK8sClient{cs: cs}
+	c.apiTimeout = 40 * time.Millisecond
+
+	// 1. Cancelled caller context aborts Namespaces().List without waiting for timeout.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	rbs := c.addRuleBinding(ctx, rb)
+	assert.Empty(t, rbs)
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+
+	// 2. Hanging API server is bounded by apiTimeout.
+	start = time.Now()
+	rbs = c.addRuleBinding(context.Background(), rb)
+	assert.Empty(t, rbs)
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
 }
