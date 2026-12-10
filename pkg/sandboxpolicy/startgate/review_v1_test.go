@@ -180,7 +180,7 @@ func TestS5ReviewF7StatusBounded(t *testing.T) {
 	// A failed release still drops the entry.
 	p.setStatus(pod, sel(true), StateFaulted, "refused")
 	g.releaseErr = errors.New("instance not ready")
-	if err := p.RemovePodSandbox(t.Context(), pod); err == nil || len(p.Status()) != 0 {
+	if err := p.removePodSandbox(t.Context(), pod); err == nil || len(p.Status()) != 0 {
 		t.Fatalf("release: %v, status %v", err, p.Status())
 	}
 	// RunPodSandbox's mark clears an older state instead of recording Pending.

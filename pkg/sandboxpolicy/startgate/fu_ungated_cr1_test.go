@@ -37,6 +37,7 @@ func TestFUUGCR1CreateDecisionDoesNotCoverTheStart(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			ugSettle(p) // the replies reached the runtime (CR4)
 			p.connLost(5)
 			p.epoch.Store(6)
 			app.State = tc.state

@@ -31,7 +31,7 @@ func TestFU2ReproveAfterTheLastHeldSandbox(t *testing.T) {
 	}
 	remove := func(id string) {
 		t.Helper()
-		if err := p.RemovePodSandbox(t.Context(), testPod(id)); err != nil {
+		if err := p.removePodSandbox(t.Context(), testPod(id)); err != nil {
 			t.Fatal(err)
 		}
 	}

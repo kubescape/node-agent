@@ -30,7 +30,7 @@ func TestFUN41LowsRecordFaultedAfterASiblingHandler(t *testing.T) {
 			}
 		}},
 		{name: "the sibling's removal", run: func(t *testing.T, p *Plugin) {
-			if err := p.RemovePodSandbox(t.Context(), testPod("sb1")); err != nil {
+			if err := p.removePodSandbox(t.Context(), testPod("sb1")); err != nil {
 				t.Fatalf("RemovePodSandbox sb1 = %v", err)
 			}
 		}},
@@ -73,7 +73,7 @@ func TestFUN41LowsFaultedListingEndsWithTheRecord(t *testing.T) {
 	if st := p.Status(); len(st) != 1 || st[0].State != StateFaulted {
 		t.Fatalf("Status = %+v, want the recorded pod Faulted", st)
 	}
-	if err := p.RemovePodSandbox(t.Context(), testPod("sb2")); err != nil {
+	if err := p.removePodSandbox(t.Context(), testPod("sb2")); err != nil {
 		t.Fatal(err)
 	}
 	for _, st := range p.Status() {

@@ -57,7 +57,7 @@ func TestFUN41R6RecordKeepsCensusCgroup(t *testing.T) {
 	if len(g.synced) != 1 || g.synced[0] != "5:[1]" {
 		t.Fatalf("SetNRISynced = %v, want 5:[1] (77 unproven)", g.synced)
 	}
-	if err := p.RemovePodSandbox(t.Context(), fuN41Pod("sb2")); err != nil {
+	if err := p.removePodSandbox(t.Context(), fuN41Pod("sb2")); err != nil {
 		t.Fatal(err)
 	}
 	if n := g.count("Reprove 5 sb2 77"); n != 1 {

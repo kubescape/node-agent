@@ -283,10 +283,14 @@ type ungatedPod struct {
 }
 
 // seenContainer is what this plugin instance decided for a container
-// (Plugin.seen): its create, its start, at status sequence seq.
+// (Plugin.seen): its create, its start, at status sequence seq; the last
+// decision on connection epoch at time at (connLost voids it if the
+// connection is lost within ReturnMargin of it).
 type seenContainer struct {
 	seq           uint64
 	create, start bool
+	epoch         uint64
+	at            time.Time
 }
 
 // PodStatus is one pod's start-gate state.
@@ -677,8 +681,12 @@ func nextWait(last time.Duration, registered bool) time.Duration {
 	return min(2*last, reconnectMax)
 }
 
+// newStub is stub.New; a test reads what connect hands it.
+var newStub = stub.New
+
 // connect runs one connection: the registration gate, then the stub until
-// the connection closes.
+// the connection closes. The stub gets the connection's own handlers
+// (forConn), which judge its epoch.
 func (p *Plugin) connect(ctx context.Context) error {
 	if err := p.gate.Registration(); err != nil {
 		return fmt.Errorf("start gate: not registering: %w", err)
@@ -695,7 +703,7 @@ func (p *Plugin) connect(ctx context.Context) error {
 	if p.opts.dial != nil {
 		opts = append(opts, stub.WithDialer(p.opts.dial))
 	}
-	st, err := stub.New(p, opts...)
+	st, err := newStub(p.forConn(epoch), opts...)
 	if err != nil {
 		p.connLost(epoch)
 		return fmt.Errorf("start gate: %w", err)
@@ -731,13 +739,72 @@ func reply(err error) error {
 	return errors.New(err.Error())
 }
 
+// connPlugin is the plugin as connection epoch's stub sees it (forConn):
+// its handlers that judge their connection (a refusal's, a Synchronize's,
+// a decision's, a drop's) judge epoch, the connection that delivered the
+// request, not the newest one when the handler's goroutine starts
+// (abfa2c8 LOW on #1270). Every other handler is the plugin's.
+type connPlugin struct {
+	*Plugin
+	epoch uint64
+}
+
+// forConn is what connect hands connection epoch's stub.
+func (p *Plugin) forConn(epoch uint64) any { return connPlugin{p, epoch} }
+
+// The stub subscribes the handlers its plugin implements: connPlugin's
+// set is fixed here, so a signature drift fails the build instead of
+// silently dropping a handler (TestFUUGCR4ConnPluginHandlers checks no
+// other stub interface is implemented).
+var (
+	_ stub.ConfigureInterface       = connPlugin{}
+	_ stub.SynchronizeInterface     = connPlugin{}
+	_ stub.RunPodInterface          = connPlugin{}
+	_ stub.CreateContainerInterface = connPlugin{}
+	_ stub.StartContainerInterface  = connPlugin{}
+	_ stub.RemoveContainerInterface = connPlugin{}
+	_ stub.RemovePodInterface       = connPlugin{}
+)
+
+func (c connPlugin) Configure(ctx context.Context, cfg, runtime, version string) (api.EventMask, error) {
+	return c.configureOn(c.epoch, runtime, version)
+}
+
+func (c connPlugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
+	return c.synchronizeOn(ctx, c.epoch, pods, containers)
+}
+
+func (c connPlugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) error {
+	return c.runPodSandboxOn(ctx, c.epoch, pod)
+}
+
+func (c connPlugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
+	return nil, nil, reply(c.decide(ctx, c.epoch, pod, ctr, true))
+}
+
+func (c connPlugin) StartContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container) error {
+	return reply(c.decide(ctx, c.epoch, pod, ctr, false))
+}
+
+func (c connPlugin) RemovePodSandbox(ctx context.Context, pod *api.PodSandbox) error {
+	return c.removePodSandboxOn(ctx, c.epoch, pod)
+}
+
 // Configure subscribes the start gate's events and reads the runtime's
 // request timeout. It refuses (no registration) when the registration gate
-// does not hold or the timeout leaves no work budget.
+// does not hold or the timeout leaves no work budget. The plugin's own
+// handlers (Configure, Synchronize, RunPodSandbox, CreateContainer,
+// StartContainer; removePodSandbox) judge the newest connection: only
+// tests call them (the integration package's too, so the exported ones
+// stay exported). A connection's stub gets connPlugin's (forConn), which
+// judge its own; the stub never sees the plugin itself.
 func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.EventMask, error) {
-	// The connection's epoch, read at entry (as Synchronize does), so a
-	// refusal is not stamped with a later connection's epoch.
-	epoch := p.epoch.Load()
+	return p.configureOn(p.epoch.Load(), runtime, version)
+}
+
+// configureOn is Configure on connection epoch: a refusal is stamped with
+// it, not a later connection's.
+func (p *Plugin) configureOn(epoch uint64, runtime, version string) (api.EventMask, error) {
 	if err := p.gate.Registration(); err != nil {
 		err = fmt.Errorf("start gate: not registering: %w", err)
 		p.conn.Refused(epoch, err)
@@ -761,14 +828,29 @@ func (p *Plugin) Configure(_ context.Context, _, runtime, version string) (api.E
 	return mask, nil
 }
 
-// connLost ends connection epoch: the tracker, the gate, and lost.
+// connLost ends connection epoch: the tracker, the gate, and lost. Then
+// it voids the connection's decisions recorded within ReturnMargin before
+// the loss (abfa2c8 LOW on #1270): the runtime closes the plugin for one
+// request's overrun, and a reply to another that was still in flight is
+// then dropped (the runtime goes on without the plugin), while the stub
+// sees the close only after. A voided container is undecided, so the next
+// Synchronize may list its pod UngatedStart; voiding only adds listings.
+// After lost is raised (under statusMu, decide judges lost), so a decision
+// recorded before it is swept here.
 func (p *Plugin) connLost(epoch uint64) {
 	p.conn.Lost(epoch)
 	p.gate.SetNRIDisconnected(epoch)
 	for {
 		old := p.lost.Load()
 		if old >= epoch || p.lost.CompareAndSwap(old, epoch) {
-			return
+			break
+		}
+	}
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
+	for id, seen := range p.seen {
+		if seen.epoch == epoch && time.Since(seen.at) < ReturnMargin {
+			delete(p.seen, id)
 		}
 	}
 }
@@ -1273,7 +1355,10 @@ func (p *Plugin) reportSandbox(ctx context.Context, epoch uint64, pod *api.PodSa
 // Strict, that the gate holds no mark for (never one another sandbox that
 // is not proven also names: a Selected, Unknown or dead one).
 func (p *Plugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
-	epoch := p.epoch.Load()
+	return p.synchronizeOn(ctx, p.epoch.Load(), pods, containers)
+}
+
+func (p *Plugin) synchronizeOn(ctx context.Context, epoch uint64, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
 	err := p.synchronize(ctx, epoch, pods, containers)
 	switch {
 	case err == nil:
@@ -1656,14 +1741,13 @@ func (p *Plugin) ungatedAt(epoch, statusFrom uint64, pods []*api.PodSandbox, ctr
 
 // sawContainer records that this plugin instance decides ctr's create or
 // start (FU-UG): it is not an ungated start, and a pod's ungated container
-// of the same name is re-created (or started) through the gate.
-func (p *Plugin) sawContainer(pod *api.PodSandbox, ctr *api.Container, start bool) {
+// of the same name is re-created (or started) through the gate. Runs under
+// statusMu (decide).
+func (p *Plugin) sawContainer(pod *api.PodSandbox, ctr *api.Container, start bool, epoch uint64) {
 	uid := types.UID(pod.GetUid())
-	p.statusMu.Lock()
-	defer p.statusMu.Unlock()
 	p.statusSeq++
 	seen := p.seen[ctr.GetId()]
-	seen.seq = p.statusSeq
+	seen.seq, seen.epoch, seen.at = p.statusSeq, epoch, time.Now()
 	if start {
 		seen.start = true
 	} else {
@@ -1706,7 +1790,10 @@ func syncRefusedStatus(reason string) string {
 //     restart fence (D2, OD-2(a)): refused;
 //   - Selected: the mark; a failure refuses, Strict or Audit (D3(a)).
 func (p *Plugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) error {
-	epoch := p.epoch.Load()
+	return p.runPodSandboxOn(ctx, p.epoch.Load(), pod)
+}
+
+func (p *Plugin) runPodSandboxOn(ctx context.Context, epoch uint64, pod *api.PodSandbox) error {
 	deadline, err := p.deadline(ctx, time.Now())
 	if err != nil {
 		return reply(fmt.Errorf("start gate: RunPodSandbox %s: %v", podName(pod), err))
@@ -1718,19 +1805,19 @@ func (p *Plugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) error {
 // marks again (a class change since RunPodSandbox), and holds until the
 // sections confirm or the deadline passes (confirmDecision).
 func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	return nil, nil, reply(p.decide(ctx, pod, ctr, true))
+	return nil, nil, reply(p.decide(ctx, p.epoch.Load(), pod, ctr, true))
 }
 
 // StartContainer confirms again, with the same rules as CreateContainer
 // (no new mark), then binds a Selected pod's exec route (startExec).
 func (p *Plugin) StartContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container) error {
-	return reply(p.decide(ctx, pod, ctr, false))
+	return reply(p.decide(ctx, p.epoch.Load(), pod, ctr, false))
 }
 
 // decide is admitContainer, then records the container as decided by this
 // plugin instance (sawContainer, FU-UG) only when the runtime must have
-// had the answer: the container was admitted, on the connection the
-// handler started on, which was not lost meanwhile, within the runtime's
+// had the answer: the container was admitted, on the connection epoch that
+// delivered the request, which was not lost meanwhile, within the runtime's
 // request timeout. A handler that stopped waiting, ran past the timeout,
 // or lost its connection (the runtime then goes on without the plugin)
 // leaves the container undecided, so a registering Synchronize that finds
@@ -1739,16 +1826,20 @@ func (p *Plugin) StartContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 // did not count voids its create's decision (the runtime started the
 // container without the start's checks). The runtime's timer starts
 // before the handler's, so the handler must answer ReturnMargin before
-// the timeout, as its work deadline does.
-func (p *Plugin) decide(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, mark bool) error {
-	epoch, start := p.epoch.Load(), time.Now()
+// the timeout, as its work deadline does. The decision is judged and
+// published under one hold of statusMu (CodeRabbit #1270 4869691611): a
+// handler held off it until its connection was lost (connLost precedes
+// the next connection, and so its Synchronize's ungatedAt) or past the
+// timeout records nothing, and clears no UngatedStart.
+func (p *Plugin) decide(ctx context.Context, epoch uint64, pod *api.PodSandbox, ctr *api.Container, mark bool) error {
+	start := time.Now()
 	err := p.admitContainer(ctx, pod, ctr, mark, epoch)
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
 	if err == nil && p.lost.Load() < epoch && time.Since(start) < time.Duration(p.requestTimeout.Load())-ReturnMargin {
-		p.sawContainer(pod, ctr, !mark)
+		p.sawContainer(pod, ctr, !mark, epoch)
 	} else if !mark {
-		p.statusMu.Lock()
 		delete(p.seen, ctr.GetId())
-		p.statusMu.Unlock()
 	}
 	return err
 }
@@ -1936,13 +2027,19 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 	return nil
 }
 
-// RemovePodSandbox tombstones the sandbox and releases the pod when it was
-// its last joined sandbox (podGate.ReleaseSandbox). With no work budget the
-// sandbox is still tombstoned and the release queued, without a wait
-// (CodeRabbit #1176 4810415644): the runtime goes on removing it, and
-// nothing would queue that release later.
-func (p *Plugin) RemovePodSandbox(ctx context.Context, pod *api.PodSandbox) error {
-	epoch := p.epoch.Load()
+// removePodSandbox is RemovePodSandbox on the newest connection (tests;
+// no caller outside the package).
+func (p *Plugin) removePodSandbox(ctx context.Context, pod *api.PodSandbox) error {
+	return p.removePodSandboxOn(ctx, p.epoch.Load(), pod)
+}
+
+// removePodSandboxOn is RemovePodSandbox: it tombstones the sandbox and
+// releases the pod when it was its last joined sandbox
+// (podGate.ReleaseSandbox). With no work budget the sandbox is still
+// tombstoned and the release queued, without a wait (CodeRabbit #1176
+// 4810415644): the runtime goes on removing it, and nothing would queue
+// that release later.
+func (p *Plugin) removePodSandboxOn(ctx context.Context, epoch uint64, pod *api.PodSandbox) error {
 	deadline, timing := p.deadline(ctx, time.Now())
 	if timing != nil {
 		deadline = time.Now()
@@ -2337,9 +2434,9 @@ func (p *Plugin) forget(uid types.UID) {
 
 // drop drops the pod's status entry and its exec bind failures: its last
 // sandbox is gone, or it is Unselected (nothing of it is to bind). epoch is
-// the connection the dropping handler started on: an ungated start that a
-// newer connection's Synchronize recorded is not its to drop (CodeRabbit
-// #1270: an older handler that resumes late).
+// the connection that delivered the dropping handler's request: an ungated
+// start that a newer connection's Synchronize recorded is not its to drop
+// (CodeRabbit #1270: an older handler that resumes late).
 func (p *Plugin) drop(uid types.UID, epoch uint64) {
 	p.statusMu.Lock()
 	delete(p.status, uid)

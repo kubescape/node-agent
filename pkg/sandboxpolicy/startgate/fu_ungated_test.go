@@ -134,7 +134,7 @@ func TestFUUGUngatedStartClears(t *testing.T) {
 			}
 		}},
 		{name: "the pod's last sandbox goes", run: func(t *testing.T, p *Plugin) {
-			if err := p.RemovePodSandbox(t.Context(), testPod("sb1")); err != nil {
+			if err := p.removePodSandbox(t.Context(), testPod("sb1")); err != nil {
 				t.Fatal(err)
 			}
 		}},

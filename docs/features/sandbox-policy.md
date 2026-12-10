@@ -2178,14 +2178,21 @@ removes it):
   created needs its `CreateContainer` (or `StartContainer`) decided, and any
   other (running, or of an unknown state) its `StartContainer`. A create
   decided in time says nothing of a start the runtime made after the
-  connection was lost. A decision counts only when the runtime must have had the answer: the
-  container was admitted, on a connection that was not lost while the
-  handler ran, at least 250 ms (`ReturnMargin`) before the runtime's request
-  timeout (the runtime's timer starts first). A handler that stopped
-  waiting, answered late, lost its connection, or refused a container that
-  runs anyway decided nothing, and a `StartContainer` that did not count
-  voids its `CreateContainer`'s decision (the runtime then started the
-  container without the start's checks);
+  connection was lost. A decision counts only when the plugin can tell
+  the answer was not lost: the container was admitted, on the connection
+  that delivered the request (not a newer one the plugin made since), and
+  the decision was recorded at least 250 ms (`ReturnMargin`) before the
+  runtime's request timeout (the runtime's timer starts first) and at
+  least `ReturnMargin` before the plugin saw that connection's loss. The
+  last rule covers a reply still in flight when the runtime closes the
+  plugin for another request's overrun: the runtime drops it, and the
+  plugin sees the close only after. A handler that stopped waiting, answered late, lost its
+  connection, or refused a container that runs anyway decided nothing, and
+  a `StartContainer` that did not count voids its `CreateContainer`'s
+  decision (the runtime then started the container without the start's
+  checks). The one case left undetected is a reply dropped by such a
+  close that the plugin notices more than `ReturnMargin` after recording
+  it;
 - the runtime created it after the plugin instance started (NRI's
   `CreatedAt`; a creation time of 0, unknown, counts as after).
 
@@ -2210,8 +2217,8 @@ The state clears for a container when any of these happens:
 
 It clears for the whole pod when its last sandbox goes, or when it becomes
 Unselected, as a handler of the connection whose `Synchronize` recorded it
-(or a newer one) sees it: a handler of an older connection that resumes late
-does not clear it. A stale `Synchronize` changes none of it. A container created
+(or a newer one) sees it: a handler of a request an older connection
+delivered does not clear it, however late it runs. A stale `Synchronize` changes none of it. A container created
 before this node-agent process started is not judged: that is the
 documented gap of pods created while node-agent is down.
 
