@@ -185,6 +185,9 @@ type Controller struct {
 	// (pruneExecHolds, at each reconcile) or when an exec policy of the
 	// same class comes back. Guarded by mu.
 	execHolds map[string]execHold
+	// nativeIDs holds, by binding key, the native policy ID of the
+	// binding's exec route (applyNativeID). Pruned with execHolds.
+	nativeIDs map[string]types.UID
 }
 
 var _ watcher.Adaptor = (*Controller)(nil)
@@ -1273,13 +1276,23 @@ type preparedExecBinding struct {
 	err      error
 	// failed holds the policy UIDs that failed to compile for this binding.
 	failed map[string]bool
-	// held: plan carries the allow-all revision of an exec binding hold
-	// (holdExec).
+	// held: the binding has an exec hold (holdExec); with neither flag
+	// below, plan carries the hold's allow-all revision.
 	held *execHold
-	// holdModeChange: an exec policy came back in the other class over a
-	// held binding; plan is the held plan, and the held route is withdrawn
-	// instead of replaced (withdrawHeldExec).
-	holdModeChange bool
+	// holdRestore: an exec policy of the hold's class is back; plan is its
+	// plan, published on the live route (the hold ends when it commits).
+	holdRestore bool
+	// holdWithdraw: the hold ended with an exec policy present (other
+	// class, or past the deadline); plan is the held plan, and the held
+	// route is withdrawn instead of replaced (withdrawHeldExec).
+	holdWithdraw bool
+	// execTerminal: the binding's held route was withdrawn for the
+	// cgroup's life; plan has no exec, and the fence census classifies the
+	// binding Off.
+	execTerminal bool
+	// holdRefusal is reported on the selected exec policies (holdWithdraw,
+	// or execTerminal with an exec policy selected).
+	holdRefusal error
 }
 
 // prepareBinding compiles the binding's plan from policies, with the network
@@ -1358,7 +1371,7 @@ func (c *Controller) prepareBinding(ctx context.Context, key string, binding Bin
 }
 
 func (b preparedExecBinding) noExec() bool {
-	if b.held != nil {
+	if b.held != nil || b.execTerminal {
 		return false
 	}
 	if b.err != nil || len(b.selected) == 0 {
@@ -1456,16 +1469,9 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		prepared = make(map[string]preparedExecBinding, len(c.bindings))
 		fenceCandidates = make([]ExecFenceCandidate, 0, len(c.bindings))
 		for key, binding := range c.bindings {
-			b := c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)
+			b := c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now))
 			prepared[key] = b
-			candidate := fenceCandidate(binding, b, c.execPlan(b.plan), policies)
-			if b.held != nil {
-				// A held binding keeps its class: the census classifies the
-				// held plan, never a new exec policy's class.
-				candidate.Scope, candidate.NoExec = true, false
-				candidate.MayStrict = candidate.MayStrict || b.held.strict
-			}
-			fenceCandidates = append(fenceCandidates, candidate)
+			fenceCandidates = append(fenceCandidates, holdCandidate(fenceCandidate(binding, b, c.execPlan(b.plan), policies), b))
 		}
 		podHolds, err := c.options.ExecFence.Prepare(ctx, fenceCandidates)
 		if err != nil {
@@ -1553,7 +1559,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		current, found := prepared[key]
 		if !found {
-			current = c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)
+			current = c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now))
 		}
 		selected, old, hasOld, plan, candidateErr, failedHere := current.selected, current.old, current.hasOld, current.plan, current.err, current.failed
 		census := census
@@ -1565,14 +1571,26 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			complete = false
 		}
 		var backendErr error
-		if current.holdModeChange {
-			// Never publish the new class over the held route: withdraw it
-			// first (a held pod census is retried at the next reconcile).
-			backendErr = errExecHoldModeChange(current.held)
+		if current.holdRefusal != nil {
+			// The policy's exec is not applied to this container until it
+			// restarts (its held route is withdrawn or being withdrawn).
+			failures = append(failures, current.holdRefusal)
+			for _, p := range selected {
+				if p.hasExec() {
+					uid := string(p.identity.UID)
+					policyErrors[uid] = errors.Join(policyErrors[uid], current.holdRefusal)
+					failedHere[uid] = true
+				}
+			}
+		}
+		if current.holdWithdraw {
+			// Never publish the incoming policy over the held route:
+			// withdraw it first (a held pod census is retried at the next
+			// reconcile).
 			if census != nil {
-				backendErr = errors.Join(backendErr, census)
+				backendErr = census
 			} else {
-				backendErr = errors.Join(backendErr, c.withdrawHeldExec(ctx, key, old))
+				backendErr = c.withdrawHeldExec(ctx, key, old)
 			}
 		} else if len(selected) > MaxPoliciesPerBinding {
 			backendErr = candidateErr
@@ -1631,6 +1649,9 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		for uid := range failedHere {
 			failedBindings[uid]++
+		}
+		if current.held != nil && !current.holdWithdraw {
+			c.holdCommitted(key, current)
 		}
 	}
 	c.failedBindings = failedBindings
@@ -2412,7 +2433,11 @@ func (c *Controller) Refresh(ctx context.Context, snapshot func(context.Context,
 	if snapshot == nil {
 		err = fmt.Errorf("binding snapshot resolver is required")
 	} else {
-		bindings, err = snapshot(ctx, selectorFor(configuration))
+		selected := selectorFor(configuration)
+		// A container whose exec route a hold keeps stays discovered
+		// although no policy selects it any more (holdKeeps); its runtime
+		// identity is still checked, so an ended container retires.
+		bindings, err = snapshot(ctx, func(b Binding) bool { return selected(b) || c.holdKeeps(bindingKey(b)) })
 	}
 	// A pending-only snapshot still carries the complete correlated set. Bind it;
 	// the pending containers keep status NotReady. Pending containers are never

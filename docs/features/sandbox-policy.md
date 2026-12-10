@@ -673,8 +673,9 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   for it). Removing a running container's exec policy does not withdraw its
   route at once: the route is held allow-all for `sandboxPolicyExecHoldGrace`,
   and an exec policy of the same class added back within it is an in-place
-  edit (see [Exec binding hold](#exec-binding-hold)). Only a route withdrawn
-  after the hold, or for a class change, is refused this way. Known limit: a policy that also binds another section (privilege,
+  edit (see [Exec binding hold](#exec-binding-hold)). A container whose
+  hold ended keeps its exec classified Off and nothing is published for it,
+  so it reports `ExecHoldExpired` or `ExecHoldModeChange` instead. Known limit: a policy that also binds another section (privilege,
   network, file) commits in part and reports `ProtectionUnconfirmed`, as for
   `ExecBindingCapacityExhausted` (the safe direction). Coverage returns when
   the container restarts (a new cgroup binds afresh); the binding is removed
@@ -1401,53 +1402,73 @@ node-agent holds the route for a grace period instead of withdrawing it.
 - **Setting.** `sandboxPolicyExecHoldGrace` (duration, default `5m`). `0`
   turns the hold off: the route is withdrawn at once, as before.
 - **When a hold starts.** A valid configuration leaves a running container's
-  binding with no exec policy while its committed plan has one: the policy is
-  deleted, its exec section is removed, it is set to `off`, or its selector
-  stops matching. A binding whose protection is unconfirmed or whose cleanup
-  is pending is not held (there is no healthy route to keep), and an invalid
-  configuration keeps the last-good plan as before.
+  binding with no exec policy while its committed plan has exactly one exec
+  policy: the policy is deleted, its exec section is removed, it is set to
+  `off`, or its selector stops matching. Discovery keeps such a container
+  although no policy selects it any more (`holdKeeps`); its runtime identity
+  is still checked, so an ended container retires. A binding whose
+  protection is unconfirmed or whose cleanup is pending is not held (there is
+  no healthy route to keep), and an invalid configuration keeps the
+  last-good plan as before.
+- **Route identity.** IG fixes a route's policy ID and root role at its first
+  publication: a revision that changes either is terminal (G019). The policy
+  ID node-agent publishes is the route's native ID
+  (`CompiledPolicy.NativeID`): the Kubernetes UID of the first exec policy
+  the route published, kept for the binding's life. The held policy and any
+  later policy on the route (a re-created policy has a new UID) publish
+  under it. Verdicts are still attributed to the current plan's policy
+  (`FullVerdictDecoder` maps by plan, not by the published ID). Routes that
+  never change policy publish their UID, as before. A re-created policy with
+  another root role is refused by IG (terminal) as before.
 - **What runs during the hold.** One allow-all exec policy (`default: allow`,
-  no rules) with a synthetic identity (kind `ExecBindingHold`) in the class of
-  the plan it replaces: Strict unless that plan was Audit-only
-  (`ExecPlanAuditOnly`). The exec fence census classifies this held plan, so
-  the fence child keeps its class and is not deactivated. The other sections
-  of the binding follow the remaining policies as usual. The held policy is no
-  policy's binding: no status counts it as protection.
+  no rules) with a synthetic identity (kind `ExecBindingHold`), the root role
+  of the policy it replaces, in the class of that plan: Strict unless it was
+  Audit-only (`ExecPlanAuditOnly`). The exec fence census classifies this
+  held plan, so the fence child keeps its class and is not deactivated. The
+  other sections of the binding follow the remaining policies as usual. The
+  held policy is no policy's binding: no status counts it as protection.
 - **Costs.** A Strict hold still fails closed: an exec it cannot evaluate (a
   fault, a missing fact) gets `EPERM`, also in a pod that no longer has a
   policy. The held route keeps its binding slot on the shared node (see
   `ExecBindingCapacityExhausted`), and execs in the container keep paying the
   evaluation cost until the hold ends.
-- **Same class back within the hold.** An exec policy of the same class that
-  selects the container again (a re-created policy, a re-added exec section)
-  is published on the live route as an in-place edit. The hold ends and the
-  policy reports Ready as for any edit.
-- **Other class back within the hold.** IG refuses a class change on a live
-  route, and the fence would refuse it too. node-agent detects it before the
-  census: the census keeps the held class, nothing is published, and the held
-  route is withdrawn (the fence child is sealed first and set Off once the
-  withdrawal is confirmed). The policy reports Ready False with reason
-  `ExecHoldModeChange` ("restart the workload") for that refresh. A
-  withdrawal that does not commit is retried at the next refresh, and the new
-  class is not classified or published until it commits. From the next
-  refresh on, the container is as after any withdrawal of its route: IG
-  refuses the rebind (`ErrSharedBindingWithdrawn`) until the container
-  restarts (see [Health](#health)).
-- **When the hold ends.** The deadline is checked at each refresh (every 5
-  seconds), so the route is withdrawn within one refresh after it, as without
-  the hold. A container is held at most once: after its hold ended (expired
-  or class change) it is never held again, and the record is removed when the
-  container's binding goes away.
-- **Status.** Every policy that still selects the container (for example the
-  policy whose exec section was removed) gets the informational condition
-  `ExecBindingHeld` (reason `ExecPolicyRemoved`). Its message lists each held
-  container with its class and the end time of its hold. The condition does
-  not change Ready. A deleted policy has no status: if no other policy selects
-  the container, the hold is visible only in the node-agent log (one Info
-  line when it starts and one when it ends).
-- **Known limits.** A hold lives in node-agent's memory: it is not kept
-  across a node-agent restart, and the restarted agent treats the binding as
-  without the hold. The held class comes from the plan node-agent last
+- **Same class back before the deadline.** An exec policy of the same class
+  that selects the container again (a re-created policy, a re-added exec
+  section) is published on the live route as an in-place edit, under the
+  route's native ID. The hold ends once that publication commits and the
+  policy reports Ready as for any edit. A publication that does not commit
+  keeps the hold and its deadline.
+- **Hold ended with an exec policy present.** A policy back in the other
+  class (IG refuses a class change on a live route), or one back after the
+  deadline, is never classified or published on the route. The census
+  classifies the binding Off, the candidate a removed policy gets; the fence
+  keeps the child's last-good class until the withdrawal commits, so nothing
+  is strengthened. The held route is then withdrawn (the fence child sealed
+  first, set Off once the native withdrawal is confirmed). A withdrawal that
+  does not commit is retried at the next refresh.
+- **After a hold ended.** The deadline is checked at each refresh (every 5
+  seconds), so with no exec policy present the route is withdrawn within one
+  refresh after it, as without the hold. Once the held route is withdrawn,
+  exec is terminal for the container: its census candidate stays Off and no
+  exec plan is published for it, whatever selects it later, until it ends.
+  An exec policy that selects it reports Ready False with reason
+  `ExecHoldModeChange` (it came back in the other class) or `ExecHoldExpired`
+  (the hold had ended), "restart the workload", at every refresh. The
+  binding's other sections are still applied. A hold that ended because its
+  policy came back is removed, so a later removal can start a new hold. The
+  records are removed when the container's binding goes away.
+- **Status.** Every policy that is not `off` and still selects the container
+  (for example the policy whose exec section was removed) gets the
+  informational condition `ExecBindingHeld` (reason `ExecPolicyRemoved`) once
+  the held revision committed. Its message lists each held container with its
+  class and the end time of its hold. The condition does not change Ready. A
+  deleted policy has no status: if no other policy selects the container, the
+  hold is visible only in the node-agent log (one Info line when it starts
+  and one when it ends).
+- **Known limits.** A hold and a route's native ID live in node-agent's
+  memory: they are not kept across a node-agent restart (an exec route of a
+  running container is not rebound after a restart anyway; see
+  [Health](#health)). The held class comes from the plan node-agent last
   committed: after an Audit to Strict to Audit edit (the route latched Strict)
   the Audit hold is refused like any Strict to Audit edit
   (`ErrExecFenceKeepsStrict`).

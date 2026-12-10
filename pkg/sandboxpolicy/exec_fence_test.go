@@ -46,6 +46,8 @@ type reconcileFenceProbe struct {
 	// podPrepared lists PreparePod's candidates; preparePodError refuses.
 	podPrepared     []ExecFenceCandidate
 	preparePodError error
+	// requireOff: PrepareWithdrawal requires an Off census classification.
+	requireOff bool
 }
 
 func (p *reconcileFenceProbe) NativeOnly(_ context.Context, b Binding) bool {
@@ -104,8 +106,21 @@ func (p *reconcileFenceProbe) BeforeReplace(_ context.Context, b Binding, revisi
 	return fmt.Errorf("native publication of revision %q outside the census", revision)
 }
 
+// PrepareWithdrawal, with requireOff, refuses as ExecFenceManager.withdrawal
+// does a binding whose last census classification is not Off (a Known
+// removed or empty-exec candidate).
 func (p *reconcileFenceProbe) PrepareWithdrawal(_ context.Context, b Binding) (bool, error) {
 	p.withdrawalAsked = append(p.withdrawalAsked, b.ContainerID)
+	for i := len(p.prepared) - 1; p.requireOff && i >= 0; i-- {
+		c := p.prepared[i]
+		if bindingKey(c.Binding) != bindingKey(b) {
+			continue
+		}
+		if !c.Known || (!c.NoExec && len(c.Plan.Policies) != 0) {
+			return false, errors.New("withdrawal lacks authoritative Off classification")
+		}
+		break
+	}
 	if p.inherited {
 		if p.sealed == nil {
 			p.sealed = map[string]bool{}

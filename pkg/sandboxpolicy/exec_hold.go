@@ -18,26 +18,34 @@ import (
 // (sandboxPolicyExecHoldGrace).
 const DefaultExecHoldGrace = 5 * time.Minute
 
-// ExecHoldModeChange is the Ready reason of a policy re-added in the other
-// exec class (Audit or Strict) while a running container's exec binding was
-// held: IG refuses a class change on a live route, so the held route is
-// withdrawn instead, and exec coverage of that container returns when it
+// ExecHoldModeChange is the Ready reason of an exec policy that selects a
+// running container whose held exec route was withdrawn because the policy
+// came back in the other exec class (Audit or Strict): IG refuses a class
+// change on a live route. Exec coverage of that container returns when it
 // restarts.
 const ExecHoldModeChange = "ExecHoldModeChange"
 
+// ExecHoldExpired is the Ready reason of an exec policy that selects a
+// running container whose held exec route was withdrawn at the end of its
+// hold. Exec coverage of that container returns when it restarts.
+const ExecHoldExpired = "ExecHoldExpired"
+
 // execHoldKind is the kind of the synthetic policy identity of a held exec
 // binding. It names no Kubernetes object: no status is written for it, and
-// no policy's status counts it as its own binding.
+// no policy's status counts it as its own binding. It publishes under the
+// route's native ID (CompiledPolicy.NativeID).
 const execHoldKind = "ExecBindingHold"
 
-// execHoldEnd says why a hold ended. An ended hold stays recorded for the
-// binding's lifetime: the binding is never held again (as in V1, its exec
-// route is withdrawn for good once removed).
+// execHoldEnd says how a hold ended. A hold that ended by expiry or class
+// change stays recorded for the binding's lifetime: its route is withdrawn
+// for the cgroup's life, so the binding's exec is never published or
+// classified again (execTerminal). A hold whose policy came back is removed
+// once that policy commits.
 type execHoldEnd int
 
 const (
 	execHoldActive execHoldEnd = iota
-	// execHoldExpired: the grace period passed with no exec policy back.
+	// execHoldExpired: the grace period passed.
 	execHoldExpired
 	// execHoldModeChanged: an exec policy came back in the other class.
 	execHoldModeChanged
@@ -45,10 +53,9 @@ const (
 
 // execHold is a running container's exec binding kept as an allow-all
 // revision in its class after its exec section or policy was removed
-// (Options.ExecHoldGrace). Re-adding an exec policy of the same class within
-// the hold is an in-place edit of the live route.
+// (Options.ExecHoldGrace). An exec policy of the same class back within the
+// hold is published on the live route, under the same native ID.
 type execHold struct {
-	binding Binding
 	// strict is the class of the exec plan the hold replaced
 	// (!ExecPlanAuditOnly): the held revision keeps it.
 	strict   bool
@@ -56,9 +63,10 @@ type execHold struct {
 	since    time.Time
 	until    time.Time
 	end      execHoldEnd
-	// withdrawn: after execHoldModeChanged, the held route's withdrawal
-	// committed. Until then it is retried at each reconcile, and the new
-	// class is never classified or published.
+	// committed: the held revision committed (status reports only then).
+	committed bool
+	// withdrawn: the hold ended and the held route's withdrawal committed
+	// (or there was no route left): exec is terminal for the binding.
 	withdrawn bool
 }
 
@@ -88,10 +96,38 @@ func execPolicies(plan Plan) []CompiledPolicy {
 	return out
 }
 
+// nativeOf is the policy ID p publishes under.
+func nativeOf(p CompiledPolicy) types.UID {
+	if p.NativeID != "" {
+		return p.NativeID
+	}
+	return p.Identity.UID
+}
+
+// withoutExec is plan with no exec section: a policy that has another
+// section keeps it, a policy with only exec is dropped.
+func withoutExec(plan Plan) Plan {
+	var policies []CompiledPolicy
+	for _, p := range plan.Policies {
+		if p.Exec.Default == "" {
+			policies = append(policies, p)
+			continue
+		}
+		if p.Privilege == nil && p.Network == nil && p.File == nil {
+			continue
+		}
+		p.Exec, p.NativeID, p.Revision = api.ExecSection{}, "", ""
+		p.Revision = digest(p)
+		policies = append(policies, p)
+	}
+	return Plan{Revision: digest(policies), Policies: policies}
+}
+
 // heldPolicy is the allow-all exec policy of a hold: one policy (the shared
 // engine binds a single exec policy), in the class of the plan it replaced.
 // Its identity is synthetic and stable per binding, so each reconcile of
-// the hold publishes the same revision.
+// the hold publishes the same revision; applyNativeID gives it the route's
+// native ID.
 func heldPolicy(key string, h execHold) CompiledPolicy {
 	mode := api.ModeAudit
 	if h.strict {
@@ -119,42 +155,57 @@ func withHeld(key string, b preparedExecBinding, h execHold) preparedExecBinding
 // Options.ExecHoldGrace and docs/features/sandbox-policy.md, "Exec binding
 // hold"). It starts a hold when a valid input removes every exec policy of a
 // binding whose committed plan has one, keeps the held allow-all revision in
-// the plan while the hold lasts, and ends the hold when an exec policy comes
-// back (same class: the normal in-place edit; other class: the held route
-// is withdrawn, never republished in the new class) or when the grace period
-// passes (the binding then takes the usual withdrawal). Callers hold c.mu.
+// the plan while the hold lasts, publishes an exec policy of the same class
+// that comes back before the deadline on the live route, and ends the hold
+// otherwise. An end with no exec policy takes the usual withdrawal; an end
+// with an exec policy (other class, or past the deadline) withdraws the held
+// route without ever classifying or publishing that policy's exec
+// (holdWithdraw), and from then on exec is terminal for the binding
+// (execTerminal). Callers hold c.mu.
 func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) preparedExecBinding {
 	h, has := c.execHolds[key]
-	if has && h.end == execHoldModeChanged && !h.withdrawn && b.hasOld {
-		// The held route's withdrawal did not commit yet: retry it, and
-		// classify the binding by the held plan (never the new class).
-		b.plan, b.held, b.holdModeChange = b.old.plan, &h, true
-		return b
-	}
-	if has && h.end != execHoldActive {
-		return b
-	}
 	newExec := execPolicies(b.plan)
+	if has && h.end != execHoldActive {
+		if !h.withdrawn && (!b.hasOld || len(execPolicies(b.old.plan)) == 0) {
+			h.withdrawn = true // nothing of the held route is left
+			c.execHolds[key] = h
+		}
+		switch {
+		case h.withdrawn:
+			b.execTerminal = true
+			if len(newExec) > 0 {
+				b.plan = withoutExec(b.plan)
+				b.holdRefusal = errExecHoldEnded(c.bindings[key], h)
+			}
+		case h.end == execHoldExpired && len(newExec) == 0:
+			// The usual withdrawal (no exec policy) is retried as is.
+		default:
+			// The held route's withdrawal did not commit yet: retry it.
+			b.plan, b.held, b.holdWithdraw = b.old.plan, &h, true
+			b.holdRefusal = errExecHoldEnded(c.bindings[key], h)
+		}
+		return b
+	}
+	binding := c.bindings[key]
 	if has {
 		if len(newExec) > 0 {
-			if !ExecPlanAuditOnly(Plan{Policies: newExec}) == h.strict {
-				delete(c.execHolds, key)
-				logger.L().Info("sandbox policy: exec binding hold ended, an exec policy of the same class is back", helpers.String("pod", h.binding.Namespace+"/"+h.binding.PodName), helpers.String("container", h.binding.ContainerName), helpers.String("class", h.class()))
+			if !ExecPlanAuditOnly(Plan{Policies: newExec}) == h.strict && now.Before(h.until) {
+				// Published on the live route; the hold ends when it commits.
+				b.held, b.holdRestore = &h, true
 				return b
 			}
-			h.end = execHoldModeChanged
+			h.end = execHoldExpired
+			if !ExecPlanAuditOnly(Plan{Policies: newExec}) != h.strict {
+				h.end = execHoldModeChanged
+			}
 			c.execHolds[key] = h
-			logger.L().Warning("sandbox policy: exec policy re-added in the other class while the exec binding was held; withdrawing the held binding, exec coverage returns when the container restarts", helpers.String("pod", h.binding.Namespace+"/"+h.binding.PodName), helpers.String("container", h.binding.ContainerName), helpers.String("heldClass", h.class()))
-			if !b.hasOld {
-				return b
-			}
-			b.plan, b.held, b.holdModeChange = b.old.plan, &h, true
-			return b
+			logger.L().Warning("sandbox policy: exec policy back after its hold ended or in the other class; withdrawing the held exec binding, exec coverage returns when the container restarts", helpers.String("pod", binding.Namespace+"/"+binding.PodName), helpers.String("container", binding.ContainerName), helpers.String("heldClass", h.class()))
+			return c.holdExec(key, b, now)
 		}
 		if !now.Before(h.until) {
 			h.end = execHoldExpired
 			c.execHolds[key] = h
-			logger.L().Info("sandbox policy: exec binding hold expired; withdrawing exec until the container restarts", helpers.String("pod", h.binding.Namespace+"/"+h.binding.PodName), helpers.String("container", h.binding.ContainerName), helpers.String("class", h.class()))
+			logger.L().Info("sandbox policy: exec binding hold expired; withdrawing exec until the container restarts", helpers.String("pod", binding.Namespace+"/"+binding.PodName), helpers.String("container", binding.ContainerName), helpers.String("class", h.class()))
 			return b
 		}
 		return withHeld(key, b, h)
@@ -163,40 +214,143 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 		return b
 	}
 	oldExec := execPolicies(b.old.plan)
-	if len(oldExec) == 0 {
+	if len(oldExec) != 1 {
+		// The shared engine binds one exec policy; a route with several
+		// has no single native ID to keep.
 		return b
 	}
-	h = execHold{binding: b.old.binding, strict: !ExecPlanAuditOnly(Plan{Policies: oldExec}), rootRole: oldExec[0].RootRole, since: now, until: now.Add(c.options.ExecHoldGrace)}
+	h = execHold{strict: !ExecPlanAuditOnly(Plan{Policies: oldExec}), rootRole: oldExec[0].RootRole, since: now, until: now.Add(c.options.ExecHoldGrace)}
 	if c.execHolds == nil {
 		c.execHolds = map[string]execHold{}
 	}
 	c.execHolds[key] = h
-	logger.L().Info("sandbox policy: exec policy removed from a running container; holding its exec binding allow-all", helpers.String("pod", h.binding.Namespace+"/"+h.binding.PodName), helpers.String("container", h.binding.ContainerName), helpers.String("class", h.class()), helpers.String("until", h.until.UTC().Format(time.RFC3339)))
+	logger.L().Info("sandbox policy: exec policy removed from a running container; holding its exec binding allow-all", helpers.String("pod", binding.Namespace+"/"+binding.PodName), helpers.String("container", binding.ContainerName), helpers.String("class", h.class()), helpers.String("until", h.until.UTC().Format(time.RFC3339)))
 	return withHeld(key, b, h)
 }
 
-// pruneExecHolds forgets the holds of bindings that are gone: their
-// container ended, so its cgroup and route went with it.
+// applyNativeID gives the single exec policy of b's plan the native ID of
+// the binding's route: the ID of the first exec policy published on it,
+// kept for the binding's life. Plans with several exec policies keep their
+// UIDs (the shared engine refuses them anyway).
+func (c *Controller) applyNativeID(key string, b preparedExecBinding) preparedExecBinding {
+	id, known := c.nativeIDs[key]
+	if !known && b.hasOld {
+		if oldExec := execPolicies(b.old.plan); len(oldExec) == 1 {
+			id, known = nativeOf(oldExec[0]), true
+			if c.nativeIDs == nil {
+				c.nativeIDs = map[string]types.UID{}
+			}
+			c.nativeIDs[key] = id
+		}
+	}
+	if !known {
+		return b
+	}
+	idx := -1
+	for i, p := range b.plan.Policies {
+		if p.Exec.Default != "" {
+			if idx >= 0 {
+				return b
+			}
+			idx = i
+		}
+	}
+	if idx < 0 || b.plan.Policies[idx].NativeID == id || (b.plan.Policies[idx].Identity.UID == id && b.plan.Policies[idx].NativeID == "") {
+		return b
+	}
+	policies := append([]CompiledPolicy(nil), b.plan.Policies...)
+	policies[idx].NativeID = id
+	b.plan = Plan{Revision: b.plan.Revision, Policies: policies, GateStrict: b.plan.GateStrict, Absent: b.plan.Absent}
+	return b
+}
+
+// holdCandidate is the exec fence census candidate of a held binding: the
+// held class while the hold lasts; Off (the candidate of a removed policy)
+// for a route being withdrawn or withdrawn for good, so the census never
+// classifies, and never strengthens the child to, the class of a policy that
+// came back. The child keeps its last-good class until the committed
+// withdrawal sets it Off (ExecFenceManager.preparePod).
+func holdCandidate(candidate ExecFenceCandidate, b preparedExecBinding) ExecFenceCandidate {
+	switch {
+	case b.holdWithdraw || b.execTerminal:
+		return ExecFenceCandidate{Binding: candidate.Binding, Known: true, NoExec: true}
+	case b.held != nil && !b.holdRestore:
+		candidate.Scope, candidate.NoExec = true, false
+		candidate.MayStrict = candidate.MayStrict || b.held.strict
+	}
+	return candidate
+}
+
+// holdCommitted records the outcome of a held binding's replace: the held
+// revision committed (status may report it), or the restored policy
+// committed (the hold ends).
+func (c *Controller) holdCommitted(key string, b preparedExecBinding) {
+	h, ok := c.execHolds[key]
+	if !ok || h.end != execHoldActive {
+		return
+	}
+	installed, owned := c.active[key]
+	if !owned || installed.protectionUnconfirmed || installed.plan.Revision != b.plan.Revision {
+		return
+	}
+	if b.holdRestore {
+		delete(c.execHolds, key)
+		binding := c.bindings[key]
+		logger.L().Info("sandbox policy: exec binding hold ended, an exec policy of the same class is back", helpers.String("pod", binding.Namespace+"/"+binding.PodName), helpers.String("container", binding.ContainerName), helpers.String("class", h.class()))
+		return
+	}
+	h.committed = true
+	c.execHolds[key] = h
+}
+
+// pruneExecHolds forgets the holds and native IDs of bindings that are gone:
+// their container ended, so its cgroup and route went with it.
 func (c *Controller) pruneExecHolds() {
 	for key := range c.execHolds {
 		if _, ok := c.bindings[key]; !ok {
 			delete(c.execHolds, key)
 		}
 	}
+	for key := range c.nativeIDs {
+		if _, ok := c.bindings[key]; !ok {
+			delete(c.nativeIDs, key)
+		}
+	}
 }
 
-// errExecHoldModeChange is the refusal reported on the policies that came
-// back in the other class over a held binding.
-func errExecHoldModeChange(h *execHold) error {
-	return &BindingRefusedError{Section: "exec", Reason: ExecHoldModeChange,
-		Detail: fmt.Sprintf("the exec binding of %s/%s container %s was held allow-all in %s after its exec policy was removed; a policy in the other class cannot be applied to the live route, so the held binding is withdrawn: restart the workload to apply it", h.binding.Namespace, h.binding.PodName, h.binding.ContainerName, h.class())}
+// holdKeeps reports whether discovery keeps the container although no
+// policy selects it any more (Refresh): it owns a committed exec route that
+// a removal would hold, or it has a hold record. An ended hold keeps the
+// container too, for its lifetime, so its exec stays classified Off
+// (execTerminal) and a policy selecting it later is never classified over
+// the withdrawn route. Callers hold c.mu.
+func (c *Controller) holdKeeps(key string) bool {
+	if _, ok := c.execHolds[key]; ok {
+		return true
+	}
+	if c.options.ExecHoldGrace <= 0 {
+		return false
+	}
+	old, ok := c.active[key]
+	return ok && !old.protectionUnconfirmed && !old.cleanupPending && len(execPolicies(old.plan)) == 1
 }
 
-// withdrawHeldExec withdraws the held exec route of a binding whose exec
-// policy came back in the other class: only its exec section (with
-// sections), with the fence sealed first and set Off once the native
-// withdrawal is confirmed. The new class is published only after this
-// commits, and IG then refuses it on the withdrawn route (as in V1).
+// errExecHoldEnded is the refusal reported on the exec policies that select
+// a container whose held route was withdrawn (or is being withdrawn).
+func errExecHoldEnded(b Binding, h execHold) error {
+	if h.end == execHoldModeChanged {
+		return &BindingRefusedError{Section: "exec", Reason: ExecHoldModeChange,
+			Detail: fmt.Sprintf("the exec binding of %s/%s container %s was held allow-all in %s after its exec policy was removed; a policy in the other class cannot be applied to the live route, so the held binding is withdrawn: restart the workload to apply it", b.Namespace, b.PodName, b.ContainerName, h.class())}
+	}
+	return &BindingRefusedError{Section: "exec", Reason: ExecHoldExpired,
+		Detail: fmt.Sprintf("the exec binding of %s/%s container %s was held allow-all after its exec policy was removed and withdrawn when the hold ended at %s: restart the workload to apply exec policy to it", b.Namespace, b.PodName, b.ContainerName, h.until.UTC().Format(time.RFC3339))}
+}
+
+// withdrawHeldExec withdraws the held exec route of a binding whose hold
+// ended with an exec policy present: only its exec section (with sections),
+// with the fence sealed first (its census candidate is Off: holdCandidate)
+// and set Off once the native withdrawal is confirmed. The policy's exec is
+// never published on the binding afterwards (execTerminal).
 func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old installed) error {
 	needed := false
 	if c.options.ExecFence != nil {
@@ -226,7 +380,8 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 	}
 	c.markHeldWithdrawn(key)
 	// Its exec part is gone; the other sections keep their plan until the
-	// next replace.
+	// next replace, which publishes the plan without exec.
+	old.plan = withoutExec(old.plan)
 	old.protectionUnconfirmed = true
 	old.execMappingsNotEnforceable = false
 	c.active[key] = old
@@ -243,19 +398,21 @@ func (c *Controller) markHeldWithdrawn(key string) {
 	}
 }
 
-// execHoldNote lists, for the ExecBindingHeld condition, the active holds of
-// the bindings p selects. Empty when none.
+// execHoldNote lists, for the ExecBindingHeld condition, the committed
+// active holds of the bindings p selects, matched on the current binding.
+// Empty when none.
 func (c *Controller) execHoldNote(p desiredPolicy) string {
 	var held []string
-	for _, h := range c.execHolds {
-		if h.end != execHoldActive || !p.matches(h.binding) {
+	for key, h := range c.execHolds {
+		b, ok := c.bindings[key]
+		if !ok || h.end != execHoldActive || !h.committed || !p.matches(b) {
 			continue
 		}
-		held = append(held, fmt.Sprintf("%s/%s container %s (%s, until %s)", h.binding.Namespace, h.binding.PodName, h.binding.ContainerName, h.class(), h.until.UTC().Format(time.RFC3339)))
+		held = append(held, fmt.Sprintf("%s/%s container %s (%s, until %s)", b.Namespace, b.PodName, b.ContainerName, h.class(), h.until.UTC().Format(time.RFC3339)))
 	}
 	if len(held) == 0 {
 		return ""
 	}
 	sort.Strings(held)
-	return fmt.Sprintf("exec binding held allow-all after its exec policy was removed (re-adding an exec policy of the same class keeps exec enforcement without a restart; after the hold, exec is withdrawn until the container restarts): %s", strings.Join(held, "; "))
+	return fmt.Sprintf("exec binding held allow-all after its exec policy was removed (re-adding an exec policy of the same class before the hold ends keeps exec enforcement without a restart; after the hold, exec is withdrawn until the container restarts): %s", strings.Join(held, "; "))
 }

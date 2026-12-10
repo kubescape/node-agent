@@ -921,7 +921,7 @@ func degradedCondition(rep RateReport) *metav1.Condition {
 // later ones survives. Unlisted types go last.
 var conditionPriority = []string{"Ready", "Degraded", "StartGatePods", "StartGateUnavailable",
 	"NetworkNotEnforced", "FileNotEnforced", "IdentityNotEnforced", "ExecLoaderAllowed", "ExecMappingsNotEnforceable",
-	"ExecBindingHeld", "AdoptedLastGood", "RestartSurvival", "ExecRootMismatch", "RuntimeHelperExemption", "ActiveRevision"}
+	"AdoptedLastGood", "RestartSurvival", "ExecRootMismatch", "ExecBindingHeld", "RuntimeHelperExemption", "ActiveRevision"}
 
 // capConditions keeps at most api.MaxStatusConditions conditions, by
 // conditionPriority, in their original order; dropped reports a cut.

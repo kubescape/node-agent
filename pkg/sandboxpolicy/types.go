@@ -152,6 +152,14 @@ type CompiledPolicy struct {
 	Network *NetworkPlan `json:"network,omitempty"`
 	// File is nil when the policy has no file section.
 	File *FilePlan `json:"file,omitempty"`
+	// NativeID is the policy ID the exec engine publishes this policy under
+	// (empty: Identity.UID). IG fixes a route's policy ID at its first
+	// publication (G019: a revision that changes it is terminal), so the
+	// controller keeps the ID of the first exec policy a binding's route
+	// published for the binding's life (Controller.nativeIDs): an exec hold
+	// and a re-created policy publish under it. Verdicts are attributed to
+	// Identity, never to NativeID. Not part of any revision or digest.
+	NativeID types.UID `json:"-"`
 }
 
 type Plan struct {
