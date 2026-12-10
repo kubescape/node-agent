@@ -1815,7 +1815,12 @@ once a sibling prepared the pod. If the row cannot be written, the container
 still starts (Audit never blocks its start; refusing it would block more, and
 weakening the pod's fallback would fail open for its Strict siblings), and the
 report and the status say that its exec may be denied by the fallback until it
-is bound after start. A failed Audit exec bind is recorded
+is bound after start. Known fail-closed window: a container's Off
+classification (its pod had no exec scope) is kept until the next full
+refresh, even if a configuration change in between gives the pod exec scope;
+if the container is then an Audit container whose start-time bind is refused
+before its census row is rewritten, its exec is denied by the pod's fallback
+until that refresh. A failed Audit exec bind is recorded
 for that container: the pod stays listed `NotStartGated`, naming it, until
 that container binds, is removed, or the pod goes away or becomes
 Unselected. Another container's start does not clear it.
@@ -2188,7 +2193,10 @@ Forbidden, the network) is reported, never fatal, and retried after 1 s,
 doubling up to 1 min; nothing is retried or reported after shutdown. A taint
 already absent counts as removed. With the gate on, the removal runs on its
 own goroutine, one at a time, so a slow one (up to its 10 s bound) does not
-delay the gate's state metrics and label.
+delay the gate's state metrics and label. Shutdown (`Service.Close`), once
+the service loop has stopped, waits for the reporting goroutines (the label,
+the taint removal) to end, a call in flight within its 10 s bound, but not
+past its own deadline: an overrun is reported and shutdown goes on.
 
 The taint covers new scheduling only. A rebooted node keeps its bound pods,
 and the kubelet may restart them before node-agent runs; only the runtime's
