@@ -1507,7 +1507,9 @@ const startGateEntryFloor = 48
 // whenever any cut form of it fits. A cut entry keeps its State: the reason
 // is cut first ("ns/name: State (rea…"), and a key longer than c is cut in
 // the middle of its "ns/name" ("ns/na…me: State"; CodeRabbit #1270
-// 4873994865). So no single entry hides the others (Alon #1270 4873474493).
+// 4873994865). So no single entry hides every pod (Alon #1270 4873474493),
+// though the floor can move pods into "and N more" when the budget is tight
+// (CodeRabbit #1270 4874608610).
 func startGateEntries(states []startgate.PodStatus, budget int) []string {
 	if len(states) == 0 {
 		return nil // the eviction notice alone (abfa2c8, CR6)
