@@ -836,8 +836,12 @@ func (p *Plugin) configureOn(epoch uint64, runtime, version string) (api.EventMa
 // sees the close only after. A voided container is undecided, so the next
 // Synchronize may list its pod UngatedStart; voiding only adds listings.
 // After lost is raised (under statusMu, decide judges lost), so a decision
-// recorded before it is swept here.
+// recorded before it is swept here. The window is measured to the loss as
+// seen at entry, before anything here blocks (SetNRIDisconnected may wait
+// for the backend; CodeRabbit #1270 4871329581): a decision recorded
+// later than that, while lost was not raised yet, is in it too.
 func (p *Plugin) connLost(epoch uint64) {
+	at := time.Now()
 	p.conn.Lost(epoch)
 	p.gate.SetNRIDisconnected(epoch)
 	for {
@@ -849,7 +853,7 @@ func (p *Plugin) connLost(epoch uint64) {
 	p.statusMu.Lock()
 	defer p.statusMu.Unlock()
 	for id, seen := range p.seen {
-		if seen.epoch == epoch && time.Since(seen.at) < ReturnMargin {
+		if seen.epoch == epoch && at.Sub(seen.at) < ReturnMargin {
 			delete(p.seen, id)
 		}
 	}
@@ -1705,10 +1709,34 @@ func (p *Plugin) ungatedAt(epoch, statusFrom uint64, pods []*api.PodSandbox, ctr
 			listedCtr[ctr.GetId()] = true
 		}
 		o := outcomes[i]
+		uid := types.UID(pod.GetUid())
 		if !o.marked {
+			// Not marked now (no section a mark holds, or refused): the
+			// pod's ungated containers that are still listed stay
+			// recorded (CodeRabbit #1270 4871329587); only the clearing
+			// events do clear them. An Unselected pod was dropped in the
+			// walk (drop), so nothing of it is kept.
+			prev, ok := p.ungated[uid]
+			if !ok {
+				continue
+			}
+			for _, ctr := range ctrs[pod.GetId()] {
+				name, ok := prev.ctrs[ctr.GetId()]
+				if !ok {
+					continue
+				}
+				u, ok := ungated[uid]
+				if !ok {
+					// This commit's record: a handler of a connection
+					// older than it does not drop it (drop).
+					u = prev
+					u.ctrs, u.epoch = map[string]string{}, epoch
+				}
+				u.ctrs[ctr.GetId()] = name
+				ungated[uid] = u
+			}
 			continue
 		}
-		uid := types.UID(pod.GetUid())
 		for _, ctr := range ctrs[pod.GetId()] {
 			// A created container needs its create decided; any other
 			// (running, or of an unknown state) its start: a create
@@ -1838,7 +1866,10 @@ func (p *Plugin) decide(ctx context.Context, epoch uint64, pod *api.PodSandbox, 
 	defer p.statusMu.Unlock()
 	if err == nil && p.lost.Load() < epoch && time.Since(start) < time.Duration(p.requestTimeout.Load())-ReturnMargin {
 		p.sawContainer(pod, ctr, !mark, epoch)
-	} else if !mark {
+	} else if seen, ok := p.seen[ctr.GetId()]; !mark && ok && seen.epoch <= epoch {
+		// The void reaches only a decision of this handler's connection
+		// or an older one, not a newer connection's for the same
+		// container (CodeRabbit #1270 4871329597).
 		delete(p.seen, ctr.GetId())
 	}
 	return err

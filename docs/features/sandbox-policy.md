@@ -2255,14 +2255,16 @@ removes it):
   that delivered the request (not a newer one the plugin made since), and
   the decision was recorded at least 250 ms (`ReturnMargin`) before the
   runtime's request timeout (the runtime's timer starts first) and at
-  least `ReturnMargin` before the plugin saw that connection's loss. The
+  least `ReturnMargin` before the plugin saw that connection's loss (when
+  it starts handling the loss, not when that handling ends). The
   last rule covers a reply still in flight when the runtime closes the
   plugin for another request's overrun: the runtime drops it, and the
   plugin sees the close only after. A handler that stopped waiting, answered late, lost its
   connection, or refused a container that runs anyway decided nothing, and
   a `StartContainer` that did not count voids its `CreateContainer`'s
   decision (the runtime then started the container without the start's
-  checks). The one case left undetected is a reply dropped by such a
+  checks); that void reaches only a decision of the start's own connection
+  or an older one, never a newer connection's. The one case left undetected is a reply dropped by such a
   close that the plugin notices more than `ReturnMargin` after recording
   it;
 - the runtime created it after the plugin instance started (NRI's
@@ -2290,7 +2292,10 @@ The state clears for a container when any of these happens:
 It clears for the whole pod when its last sandbox goes, or when it becomes
 Unselected, as a handler of the connection whose `Synchronize` recorded it
 (or a newer one) sees it: a handler of a request an older connection
-delivered does not clear it, however late it runs. A stale `Synchronize` changes none of it. A container created
+delivered does not clear it, however late it runs. A later `Synchronize`
+that finds the pod still Selected but no longer marked (no section a pod
+mark holds now, or refused) keeps it: nothing but the events above clears
+it. A stale `Synchronize` changes none of it. A container created
 before this node-agent process started is not judged: that is the
 documented gap of pods created while node-agent is down.
 

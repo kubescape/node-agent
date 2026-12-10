@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,9 +19,11 @@ import (
 // slowNodePatch makes the first Node patch through a Service's client wait
 // for release, outside the fake clientset's lock, as slowNodeGet does for a
 // read: the node label is written by a patch alone. started is closed when
-// it begins; returned is set just before it returns.
+// it begins, after ctx holds the patch's context (it ends when the Service's
+// run context is cancelled); returned is set just before it returns.
 type slowNodePatch struct {
 	started, release chan struct{}
+	ctx              context.Context
 	returned         atomic.Bool
 	once             sync.Once
 	releaseOnce      sync.Once
@@ -56,6 +59,7 @@ func (n slowPatchNodes) Patch(ctx context.Context, name string, pt types.PatchTy
 	first := false
 	n.g.once.Do(func() { first = true })
 	if first {
+		n.g.ctx = ctx
 		close(n.g.started)
 		<-n.g.release
 		defer n.g.returned.Store(true)
@@ -99,29 +103,77 @@ func TestReportJoinCloseWaitsForLabelGoroutines(t *testing.T) {
 		},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s, _ := s7rService(t, tc.label)
-			tc.setup(s)
-			slow := newSlowNodePatch(t, s)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			if err := s.Start(ctx); err != nil {
-				t.Fatal(err)
+		// released: the patch is released while Close waits, and Close
+		// returns only after it ended. deadline: the patch is never
+		// released, and Close reports the overrun at its ctx deadline, which
+		// it does only if the goroutine is in reportWG. The second does not
+		// depend on how long the rest of Close takes.
+		for _, released := range []bool{true, false} {
+			mode := "deadline"
+			if released {
+				mode = "released"
 			}
-			waitStarted(t, slow.started)
-			closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer closeCancel()
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				_ = s.Close(closeCtx)
-			}()
-			stillBlocked(t, done, "Close")
-			slow.unblock()
-			waitDone(t, done, "Close")
-			if !slow.returned.Load() {
-				t.Fatal("Close returned before the reporting goroutine's patch ended")
-			}
-		})
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				s, _ := s7rService(t, tc.label)
+				tc.setup(s)
+				var mu sync.Mutex
+				var reports []error
+				s.options.OnError = func(err error) { mu.Lock(); reports = append(reports, err); mu.Unlock() }
+				slow := newSlowNodePatch(t, s)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if err := s.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				waitStarted(t, slow.started)
+				bound := 10 * time.Second
+				if !released {
+					bound = 2 * time.Second
+				}
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), bound)
+				defer closeCancel()
+				done := make(chan struct{})
+				var patchEndedAtReturn bool // written before done is closed
+				go func() {
+					defer close(done)
+					_ = s.Close(closeCtx)
+					patchEndedAtReturn = slow.returned.Load()
+				}()
+				// Close's own milestone: it cancels the run context, which
+				// ends the blocked patch's context. Only then is Close known
+				// to be running, so what follows checks the join, not the
+				// scheduler (CodeRabbit #1270 r4871329568).
+				select {
+				case <-slow.ctx.Done():
+					if !errors.Is(slow.ctx.Err(), context.Canceled) {
+						t.Fatalf("the patch's context ended by %v, not by Close", slow.ctx.Err())
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("Close did not cancel the run context")
+				}
+				if released {
+					stillBlocked(t, done, "Close")
+					slow.unblock()
+					waitDone(t, done, "Close")
+					if !patchEndedAtReturn {
+						t.Fatal("Close returned before the reporting goroutine's patch ended")
+					}
+					return
+				}
+				waitDone(t, done, "Close")
+				if patchEndedAtReturn {
+					t.Fatal("the patch ended before Close returned, but it was never released")
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				found := false
+				for _, err := range reports {
+					found = found || strings.Contains(err.Error(), "start gate reporting still running")
+				}
+				if !found {
+					t.Fatalf("Close returned without waiting for the reporting goroutine (no overrun report): %v", reports)
+				}
+			})
+		}
 	}
 }
