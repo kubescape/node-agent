@@ -66,7 +66,12 @@ func TestFUUGSynchronizeRecordsUngatedStart(t *testing.T) {
 			p, _ := ugPlugin(t, map[string]sandboxpolicy.PodClassification{"sb1": tc.class})
 			app := ugContainer("sb1", "app", tc.at)
 			if tc.decide {
+				// Its create and its start (CR1: a running container
+				// needs its start decided).
 				if _, _, err := p.CreateContainer(t.Context(), testPod("sb1"), app); err != nil {
+					t.Fatal(err)
+				}
+				if err := p.StartContainer(t.Context(), testPod("sb1"), app); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -257,6 +262,12 @@ func TestFUUGHandlerThatStoppedWaitingIsNotADecision(t *testing.T) {
 				t.Fatalf("handler = %v, want refused %v", err, tc.refused)
 			}
 			g.byID["sb1"] = sel(true)
+			// A create under test is judged as created (its create
+			// decision covers it, CR1); a start under test as running.
+			app.State = api.ContainerState_CONTAINER_CREATED
+			if tc.start {
+				app.State = api.ContainerState_CONTAINER_RUNNING
+			}
 			p.epoch.Store(6)
 			if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{testPod("sb1")}, []*api.Container{app}); err != nil {
 				t.Fatal(err)

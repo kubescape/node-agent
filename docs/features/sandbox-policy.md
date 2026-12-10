@@ -2174,8 +2174,11 @@ after the reconnect. At a registering
 counts as created or started ungated when two things hold (a container
 the runtime lists as created but not started counts too, until the kubelet
 removes it):
-- no `CreateContainer` or `StartContainer` of this plugin instance decided
-  it. A decision counts only when the runtime must have had the answer: the
+- this plugin instance did not decide it: a container the runtime lists as
+  created needs its `CreateContainer` (or `StartContainer`) decided, and any
+  other (running, or of an unknown state) its `StartContainer`. A create
+  decided in time says nothing of a start the runtime made after the
+  connection was lost. A decision counts only when the runtime must have had the answer: the
   container was admitted, on a connection that was not lost while the
   handler ran, at least 250 ms (`ReturnMargin`) before the runtime's request
   timeout (the runtime's timer starts first). A handler that stopped
@@ -2206,7 +2209,9 @@ The state clears for a container when any of these happens:
 - a registering `Synchronize` no longer lists it (it exited).
 
 It clears for the whole pod when its last sandbox goes, or when it becomes
-Unselected. A stale `Synchronize` changes none of it. A container created
+Unselected, as a handler of the connection whose `Synchronize` recorded it
+(or a newer one) sees it: a handler of an older connection that resumes late
+does not clear it. A stale `Synchronize` changes none of it. A container created
 before this node-agent process started is not judged: that is the
 documented gap of pods created while node-agent is down.
 

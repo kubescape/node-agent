@@ -277,6 +277,16 @@ type ungatedPod struct {
 	namespace, name string
 	policies        []types.UID
 	ctrs            map[string]string
+	// epoch is the connection whose Synchronize recorded it: a handler of
+	// an older connection does not drop it (drop).
+	epoch uint64
+}
+
+// seenContainer is what this plugin instance decided for a container
+// (Plugin.seen): its create, its start, at status sequence seq.
+type seenContainer struct {
+	seq           uint64
+	create, start bool
 }
 
 // PodStatus is one pod's start-gate state.
@@ -329,10 +339,10 @@ type Plugin struct {
 	// runtime created before it is not judged by ungated (FU-UG).
 	started time.Time
 	// seen holds the containers (by ID) whose CreateContainer or
-	// StartContainer this plugin instance decided, with the status
-	// sequence when it did (pruned at RemoveContainer and by a registering
-	// Synchronize). Guarded by statusMu.
-	seen map[string]uint64
+	// StartContainer this plugin instance decided (decide), which of the
+	// two, and the status sequence of the last (pruned at RemoveContainer
+	// and by a registering Synchronize). Guarded by statusMu.
+	seen map[string]seenContainer
 	// ungated holds, per pod, the containers that a registering
 	// Synchronize found running or created with no decision of this
 	// plugin instance (the runtime created them while the gate was not
@@ -615,7 +625,7 @@ func NewPlugin(gate Gate, opts Options) (*Plugin, error) {
 
 func newPlugin(gate Gate, opts Options) *Plugin {
 	p := &Plugin{gate: gate, opts: opts, alerted: map[string]time.Time{}, status: map[types.UID]PodStatus{}, execFailed: map[types.UID]map[string]string{},
-		started: time.Now(), seen: map[string]uint64{}, ungated: map[types.UID]ungatedPod{}}
+		started: time.Now(), seen: map[string]seenContainer{}, ungated: map[types.UID]ungatedPod{}}
 	p.conn.init(nil)
 	return p
 }
@@ -1132,7 +1142,7 @@ func (p *Plugin) unknown(pod *api.PodSandbox, c sandboxpolicy.PodClassification)
 // census accounts for the tasks of the pod's other listed sandboxes
 // (allow: taskAllowance), which share the pod cgroup; an allowance that
 // does not resolve is no proof.
-func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadline time.Time, dead bool, allow func(*api.PodSandbox) (TaskAllowance, error)) sandboxOutcome {
+func (p *Plugin) reportSandbox(ctx context.Context, epoch uint64, pod *api.PodSandbox, deadline time.Time, dead bool, allow func(*api.PodSandbox) (TaskAllowance, error)) sandboxOutcome {
 	sb, sbErr := p.gate.Sandbox(pod)
 	out := sandboxOutcome{cgroup: sb.CgroupID}
 	if dead {
@@ -1184,7 +1194,7 @@ func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadlin
 				out.err = fmt.Errorf("pod %s is Unselected; removing its mark failed: %v", podName(pod), err)
 				return out
 			}
-			p.drop(sb.UID)
+			p.drop(sb.UID, epoch)
 			out.proven = out.cgroup != 0
 			return out
 		case sandboxpolicy.PodSelected:
@@ -1324,7 +1334,7 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 			defer wg.Done()
 			defer func() { <-sem }()
 			dead := !withContainer[pod.GetId()] && !alive[pod.GetId()]
-			outcomes[i] = p.reportSandbox(ctx, pod, deadline, dead, allow)
+			outcomes[i] = p.reportSandbox(ctx, epoch, pod, deadline, dead, allow)
 		}()
 	}
 	wg.Wait()
@@ -1410,7 +1420,7 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	}
 	// Only a Synchronize that registers records (and reports) them: a
 	// failed one admits nothing anyway.
-	ungated := func() { p.ungatedAt(statusFrom, pods, ctrs, outcomes) }
+	ungated := func() { p.ungatedAt(epoch, statusFrom, pods, ctrs, outcomes) }
 	if err := p.commitSynchronize(epoch, listed, refused, heldBy, proven, ungated); err != nil {
 		return err
 	}
@@ -1600,7 +1610,7 @@ func (p *Plugin) syncRefusedReason(id string) (string, bool) {
 // name is gone (or exited) and leaves it. It prunes the decided
 // containers to the listed ones, but keeps a decision made after the walk
 // began (statusFrom).
-func (p *Plugin) ungatedAt(statusFrom uint64, pods []*api.PodSandbox, ctrs map[string][]*api.Container, outcomes []sandboxOutcome) {
+func (p *Plugin) ungatedAt(epoch, statusFrom uint64, pods []*api.PodSandbox, ctrs map[string][]*api.Container, outcomes []sandboxOutcome) {
 	p.statusMu.Lock()
 	defer p.statusMu.Unlock()
 	listedCtr := map[string]bool{}
@@ -1615,7 +1625,11 @@ func (p *Plugin) ungatedAt(statusFrom uint64, pods []*api.PodSandbox, ctrs map[s
 		}
 		uid := types.UID(pod.GetUid())
 		for _, ctr := range ctrs[pod.GetId()] {
-			if _, ok := p.seen[ctr.GetId()]; ok {
+			// A created container needs its create decided; any other
+			// (running, or of an unknown state) its start: a create
+			// decided in time says nothing of a start the runtime made
+			// without the plugin (CodeRabbit #1270).
+			if s, ok := p.seen[ctr.GetId()]; ok && (s.start || s.create && ctr.GetState() == api.ContainerState_CONTAINER_CREATED) {
 				continue
 			}
 			if at := ctr.GetCreatedAt(); at != 0 && time.Unix(0, at).Before(p.started) {
@@ -1623,7 +1637,7 @@ func (p *Plugin) ungatedAt(statusFrom uint64, pods []*api.PodSandbox, ctrs map[s
 			}
 			u, ok := ungated[uid]
 			if !ok {
-				u = ungatedPod{namespace: pod.GetNamespace(), name: pod.GetName(), ctrs: map[string]string{}}
+				u = ungatedPod{namespace: pod.GetNamespace(), name: pod.GetName(), ctrs: map[string]string{}, epoch: epoch}
 				for _, pol := range o.class.Policies {
 					u.policies = append(u.policies, pol.UID)
 				}
@@ -1633,8 +1647,8 @@ func (p *Plugin) ungatedAt(statusFrom uint64, pods []*api.PodSandbox, ctrs map[s
 		}
 	}
 	p.ungated = ungated
-	for id, seq := range p.seen {
-		if !listedCtr[id] && seq <= statusFrom {
+	for id, seen := range p.seen {
+		if !listedCtr[id] && seen.seq <= statusFrom {
 			delete(p.seen, id)
 		}
 	}
@@ -1643,12 +1657,19 @@ func (p *Plugin) ungatedAt(statusFrom uint64, pods []*api.PodSandbox, ctrs map[s
 // sawContainer records that this plugin instance decides ctr's create or
 // start (FU-UG): it is not an ungated start, and a pod's ungated container
 // of the same name is re-created (or started) through the gate.
-func (p *Plugin) sawContainer(pod *api.PodSandbox, ctr *api.Container) {
+func (p *Plugin) sawContainer(pod *api.PodSandbox, ctr *api.Container, start bool) {
 	uid := types.UID(pod.GetUid())
 	p.statusMu.Lock()
 	defer p.statusMu.Unlock()
 	p.statusSeq++
-	p.seen[ctr.GetId()] = p.statusSeq
+	seen := p.seen[ctr.GetId()]
+	seen.seq = p.statusSeq
+	if start {
+		seen.start = true
+	} else {
+		seen.create = true
+	}
+	p.seen[ctr.GetId()] = seen
 	u, ok := p.ungated[uid]
 	if !ok {
 		return
@@ -1685,11 +1706,12 @@ func syncRefusedStatus(reason string) string {
 //     restart fence (D2, OD-2(a)): refused;
 //   - Selected: the mark; a failure refuses, Strict or Audit (D3(a)).
 func (p *Plugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) error {
+	epoch := p.epoch.Load()
 	deadline, err := p.deadline(ctx, time.Now())
 	if err != nil {
 		return reply(fmt.Errorf("start gate: RunPodSandbox %s: %v", podName(pod), err))
 	}
-	return reply(p.reportSandbox(ctx, pod, deadline, false, nil).err)
+	return reply(p.reportSandbox(ctx, epoch, pod, deadline, false, nil).err)
 }
 
 // CreateContainer is the create hold: it reclassifies for the container,
@@ -1720,9 +1742,9 @@ func (p *Plugin) StartContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 // the timeout, as its work deadline does.
 func (p *Plugin) decide(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, mark bool) error {
 	epoch, start := p.epoch.Load(), time.Now()
-	err := p.admitContainer(ctx, pod, ctr, mark)
+	err := p.admitContainer(ctx, pod, ctr, mark, epoch)
 	if err == nil && p.lost.Load() < epoch && time.Since(start) < time.Duration(p.requestTimeout.Load())-ReturnMargin {
-		p.sawContainer(pod, ctr)
+		p.sawContainer(pod, ctr, !mark)
 	} else if !mark {
 		p.statusMu.Lock()
 		delete(p.seen, ctr.GetId())
@@ -1920,6 +1942,7 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 // (CodeRabbit #1176 4810415644): the runtime goes on removing it, and
 // nothing would queue that release later.
 func (p *Plugin) RemovePodSandbox(ctx context.Context, pod *api.PodSandbox) error {
+	epoch := p.epoch.Load()
 	deadline, timing := p.deadline(ctx, time.Now())
 	if timing != nil {
 		deadline = time.Now()
@@ -1934,7 +1957,7 @@ func (p *Plugin) RemovePodSandbox(ctx context.Context, pod *api.PodSandbox) erro
 	// answers (F7): S2 retries a failed unbind on its own. A surviving
 	// sandbox keeps it (CodeRabbit #1176 4810415652).
 	if last {
-		p.drop(sb.UID)
+		p.drop(sb.UID, epoch)
 	}
 	if timing != nil {
 		return reply(fmt.Errorf("start gate: RemovePodSandbox %s: %v (release queued, not awaited)", podName(pod), timing))
@@ -2028,7 +2051,7 @@ func systemdSlicePath(slice string) (string, bool) {
 //     not start-gated (OK); otherwise mark (create only), hold and
 //     confirmDecision. At StartContainer a pod with exec rules then binds
 //     the container's exec route before its init runs (startExec, S8a).
-func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, mark bool) error {
+func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, mark bool, epoch uint64) error {
 	if r, ok := p.syncRefusedFor(pod.GetId()); ok {
 		p.setStatus(pod, r.class, StateFaulted, syncRefusedStatus(r.reason))
 		return fmt.Errorf("start gate: container %s of %s: %s", ctr.GetName(), podName(pod), syncRefusedStatus(r.reason))
@@ -2064,7 +2087,7 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 			if err := p.adoptedRefusal(sb, deadline); err != nil {
 				return fmt.Errorf("start gate: container %s of %s: the pod is Unselected, but %v", ctr.GetName(), podName(pod), err)
 			}
-			p.drop(sb.UID)
+			p.drop(sb.UID, epoch)
 			return nil
 		case sandboxpolicy.PodSelected:
 		default:
@@ -2313,12 +2336,17 @@ func (p *Plugin) forget(uid types.UID) {
 }
 
 // drop drops the pod's status entry and its exec bind failures: its last
-// sandbox is gone, or it is Unselected (nothing of it is to bind).
-func (p *Plugin) drop(uid types.UID) {
+// sandbox is gone, or it is Unselected (nothing of it is to bind). epoch is
+// the connection the dropping handler started on: an ungated start that a
+// newer connection's Synchronize recorded is not its to drop (CodeRabbit
+// #1270: an older handler that resumes late).
+func (p *Plugin) drop(uid types.UID, epoch uint64) {
 	p.statusMu.Lock()
 	delete(p.status, uid)
 	delete(p.execFailed, uid)
-	delete(p.ungated, uid)
+	if u, ok := p.ungated[uid]; ok && u.epoch <= epoch {
+		delete(p.ungated, uid)
+	}
 	p.statusMu.Unlock()
 }
 
