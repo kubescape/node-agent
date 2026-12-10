@@ -21,6 +21,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/kubescape/node-agent/pkg/watcher"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -30,11 +31,20 @@ import (
 var _ rulebindingmanager.RuleBindingCache = (*RBCache)(nil)
 var _ watcher.Adaptor = (*RBCache)(nil)
 
-const defaultK8sAPITimeout = 10 * time.Second
+const (
+	defaultK8sAPITimeout    = 10 * time.Second
+	defaultReconcileDelay   = 2 * time.Second
+	maxReconcileRetries     = 5
+)
 
 type pendingNotification struct {
 	notifiers []*chan rulebindingmanager.RuleBindingNotify
 	events    []rulebindingmanager.RuleBindingNotify
+}
+
+type pendingRemoval struct {
+	namespace string
+	name      string
 }
 
 type RBCache struct {
@@ -53,6 +63,11 @@ type RBCache struct {
 	rulesForPod       *expirable.LRU[string, []rulemanagertypesv1.Rule]
 	notificationQueue chan pendingNotification
 	apiTimeout        time.Duration
+	reconcileDelay    time.Duration
+	pendingRBs        map[string]struct{}
+	pendingRemovals   map[string]pendingRemoval
+	reconcileTimer    *time.Timer
+	reconcileAttempts int
 }
 
 func (c *RBCache) effectiveAPITimeout() time.Duration {
@@ -60,6 +75,13 @@ func (c *RBCache) effectiveAPITimeout() time.Duration {
 		return c.apiTimeout
 	}
 	return defaultK8sAPITimeout
+}
+
+func (c *RBCache) effectiveReconcileDelay() time.Duration {
+	if c.reconcileDelay > 0 {
+		return c.reconcileDelay
+	}
+	return defaultReconcileDelay
 }
 
 func NewCache(config config.Config, k8sClient k8sclient.K8sClientInterface, ruleCreator rulecreator.RuleCreator) *RBCache {
@@ -75,6 +97,8 @@ func NewCache(config config.Config, k8sClient k8sclient.K8sClientInterface, rule
 		watchResources:    resourcesToWatch(config.NodeName, config.IgnoreRuleBindings),
 		rulesForPod:       expirable.NewLRU[string, []rulemanagertypesv1.Rule](1000, nil, 5*time.Second),
 		notificationQueue: make(chan pendingNotification, 10000),
+		pendingRBs:        make(map[string]struct{}),
+		pendingRemovals:   make(map[string]pendingRemoval),
 	}
 	go c.processNotifications()
 	return c
@@ -182,13 +206,20 @@ func (c *RBCache) AddHandler(ctx context.Context, obj runtime.Object) {
 	}
 
 	if len(c.notifiers) > 0 && len(rbs) > 0 {
-		notifiers := make([]*chan rulebindingmanager.RuleBindingNotify, len(c.notifiers))
-		copy(notifiers, c.notifiers)
-		select {
-		case c.notificationQueue <- pendingNotification{notifiers: notifiers, events: rbs}:
-		default:
-			logger.L().Error("RBCache - notification queue full, dropping notifications", helpers.Int("size", len(c.notificationQueue)))
-		}
+		c.enqueueNotificationsLocked(rbs)
+	}
+}
+
+func (c *RBCache) enqueueNotificationsLocked(events []rulebindingmanager.RuleBindingNotify) {
+	if len(c.notifiers) == 0 || len(events) == 0 {
+		return
+	}
+	notifiers := make([]*chan rulebindingmanager.RuleBindingNotify, len(c.notifiers))
+	copy(notifiers, c.notifiers)
+	select {
+	case c.notificationQueue <- pendingNotification{notifiers: notifiers, events: events}:
+	default:
+		logger.L().Error("RBCache - notification queue full, dropping notifications", helpers.Int("size", len(c.notificationQueue)))
 	}
 }
 
@@ -218,13 +249,7 @@ func (c *RBCache) ModifyHandler(ctx context.Context, obj runtime.Object) {
 	}
 
 	if len(c.notifiers) > 0 && len(rbs) > 0 {
-		notifiers := make([]*chan rulebindingmanager.RuleBindingNotify, len(c.notifiers))
-		copy(notifiers, c.notifiers)
-		select {
-		case c.notificationQueue <- pendingNotification{notifiers: notifiers, events: rbs}:
-		default:
-			logger.L().Error("RBCache - notification queue full, dropping notifications", helpers.Int("size", len(c.notificationQueue)))
-		}
+		c.enqueueNotificationsLocked(rbs)
 	}
 }
 
@@ -245,13 +270,7 @@ func (c *RBCache) DeleteHandler(ctx context.Context, obj runtime.Object) {
 	}
 
 	if len(c.notifiers) > 0 && len(rbs) > 0 {
-		notifiers := make([]*chan rulebindingmanager.RuleBindingNotify, len(c.notifiers))
-		copy(notifiers, c.notifiers)
-		select {
-		case c.notificationQueue <- pendingNotification{notifiers: notifiers, events: rbs}:
-		default:
-			logger.L().Error("RBCache - notification queue full, dropping notifications", helpers.Int("size", len(c.notificationQueue)))
-		}
+		c.enqueueNotificationsLocked(rbs)
 	}
 }
 
@@ -312,7 +331,9 @@ func (c *RBCache) addRuleBinding(ctx context.Context, ruleBinding *typesv1.Runti
 
 	// add the rule binding to the cache
 	c.rbNameToRB.Set(rbName, *ruleBinding)
-	c.rbNameToPods.Set(rbName, mapset.NewSet[string]())
+	if !c.rbNameToPods.Has(rbName) {
+		c.rbNameToPods.Set(rbName, mapset.NewSet[string]())
+	}
 	c.rbNameToRules.Set(rbName, c.createRules(ruleBinding.Spec.Rules))
 
 	var namespaces *corev1.NamespaceList
@@ -322,6 +343,9 @@ func (c *RBCache) addRuleBinding(ctx context.Context, ruleBinding *typesv1.Runti
 	nsCancel()
 	if err != nil {
 		logger.L().Warning("RBCache - failed to list namespaces", helpers.String("ruleBiding", rbName), helpers.String("nsSelector", nsSelectorStr), helpers.Error(err))
+		if ctx.Err() == nil {
+			c.markPendingRBLocked(rbName)
+		}
 		return rbs
 	}
 	// } else {
@@ -339,11 +363,15 @@ func (c *RBCache) addRuleBinding(ctx context.Context, ruleBinding *typesv1.Runti
 		podsCancel()
 		if err != nil {
 			logger.L().Warning("RBCache - failed to list pods", helpers.String("ruleBiding", rbName), helpers.String("podSelector", podSelectorStr), helpers.Error(err))
+			if ctx.Err() == nil {
+				c.markPendingRBLocked(rbName)
+			}
 			return rbs
 		}
 
 		for _, pod := range pods.Items {
 			podName := uniqueName(&pod)
+			alreadyBound := c.rbNameToPods.Get(rbName).Contains(podName)
 			if rbNames, ok := c.podToRBNames.Load(podName); !ok {
 				c.podToRBNames.Set(podName, mapset.NewSet[string](rbName))
 			} else {
@@ -351,8 +379,12 @@ func (c *RBCache) addRuleBinding(ctx context.Context, ruleBinding *typesv1.Runti
 			}
 
 			c.rbNameToPods.Get(rbName).Add(podName)
+			c.rulesForPod.Remove(podName)
+			if c.pendingRemovals != nil {
+				delete(c.pendingRemovals, podName)
+			}
 
-			if len(c.notifiers) == 0 {
+			if alreadyBound || len(c.notifiers) == 0 {
 				continue
 			}
 			n := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Added, pod)
@@ -361,15 +393,25 @@ func (c *RBCache) addRuleBinding(ctx context.Context, ruleBinding *typesv1.Runti
 			logger.L().Debug("RBCache - ruleBinding attached to pod", helpers.String("ruleBinding", rbName), helpers.String("pod", podName))
 		}
 	}
+	if c.pendingRBs != nil {
+		delete(c.pendingRBs, rbName)
+	}
 	return rbs
 }
 func (c *RBCache) deleteRuleBinding(ctx context.Context, uniqueName string) []rulebindingmanager.RuleBindingNotify {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	logger.L().Info("RBCache - ruleBinding deleted", helpers.String("name", uniqueName))
+	if c.pendingRBs != nil {
+		delete(c.pendingRBs, uniqueName)
+	}
 	var rbs []rulebindingmanager.RuleBindingNotify
 
 	// remove the rule binding from the pods
 	for _, podName := range c.podToRBNames.Keys() {
 		c.podToRBNames.Get(podName).Remove(uniqueName)
+		c.rulesForPod.Remove(podName)
 
 		if c.podToRBNames.Get(podName).Cardinality() != 0 {
 			// if this pod is still bound to other rule bindings, continue
@@ -381,10 +423,18 @@ func (c *RBCache) deleteRuleBinding(ctx context.Context, uniqueName string) []ru
 			continue
 		}
 		namespace, name := uniqueNameToName(podName)
-		n, err := rulebindingmanager.RuleBindingNotifierImplWithK8sContext(ctx, c.k8sClient, rulebindingmanager.Removed, namespace, name)
+		getCtx, getCancel := context.WithTimeout(ctx, c.effectiveAPITimeout())
+		n, err := rulebindingmanager.RuleBindingNotifierImplWithK8sContext(getCtx, c.k8sClient, rulebindingmanager.Removed, namespace, name)
+		getCancel()
 		if err != nil {
 			logger.L().Warning("RBCache - failed to create notifier", helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
+			if ctx.Err() == nil && !apierrors.IsNotFound(err) {
+				c.markPendingRemovalLocked(podName, namespace, name)
+			}
 			continue
+		}
+		if c.pendingRemovals != nil {
+			delete(c.pendingRemovals, podName)
 		}
 
 		rbs = append(rbs, n)
@@ -396,6 +446,87 @@ func (c *RBCache) deleteRuleBinding(ctx context.Context, uniqueName string) []ru
 	c.rbNameToPods.Delete(uniqueName)
 
 	return rbs
+}
+
+func (c *RBCache) markPendingRBLocked(rbName string) {
+	if c.pendingRBs == nil {
+		c.pendingRBs = make(map[string]struct{})
+	}
+	c.pendingRBs[rbName] = struct{}{}
+	c.reconcileAttempts = 0
+	c.scheduleReconcileLocked()
+}
+
+func (c *RBCache) markPendingRemovalLocked(podName, namespace, name string) {
+	if c.pendingRemovals == nil {
+		c.pendingRemovals = make(map[string]pendingRemoval)
+	}
+	c.pendingRemovals[podName] = pendingRemoval{namespace: namespace, name: name}
+	c.reconcileAttempts = 0
+	c.scheduleReconcileLocked()
+}
+
+func (c *RBCache) scheduleReconcileLocked() {
+	if c.reconcileTimer != nil || (len(c.pendingRBs) == 0 && len(c.pendingRemovals) == 0) {
+		return
+	}
+	c.reconcileTimer = time.AfterFunc(c.effectiveReconcileDelay(), c.reconcilePending)
+}
+
+func (c *RBCache) reconcilePending() {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.reconcileTimer = nil
+
+	if len(c.pendingRBs) == 0 && len(c.pendingRemovals) == 0 {
+		c.reconcileAttempts = 0
+		return
+	}
+
+	rbNames := make([]string, 0, len(c.pendingRBs))
+	for rbName := range c.pendingRBs {
+		rbNames = append(rbNames, rbName)
+	}
+	for _, rbName := range rbNames {
+		rb, ok := c.rbNameToRB.Load(rbName)
+		if !ok {
+			delete(c.pendingRBs, rbName)
+			continue
+		}
+		added := c.addRuleBinding(context.Background(), &rb)
+		c.enqueueNotificationsLocked(added)
+	}
+
+	removals := make(map[string]pendingRemoval, len(c.pendingRemovals))
+	for podName, pr := range c.pendingRemovals {
+		removals[podName] = pr
+	}
+	for podName, pr := range removals {
+		if c.podToRBNames.Has(podName) || len(c.notifiers) == 0 {
+			delete(c.pendingRemovals, podName)
+			continue
+		}
+		getCtx, getCancel := context.WithTimeout(context.Background(), c.effectiveAPITimeout())
+		n, err := rulebindingmanager.RuleBindingNotifierImplWithK8sContext(getCtx, c.k8sClient, rulebindingmanager.Removed, pr.namespace, pr.name)
+		getCancel()
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				delete(c.pendingRemovals, podName)
+			}
+			continue
+		}
+		delete(c.pendingRemovals, podName)
+		c.enqueueNotificationsLocked([]rulebindingmanager.RuleBindingNotify{n})
+	}
+
+	if len(c.pendingRBs) == 0 && len(c.pendingRemovals) == 0 {
+		c.reconcileAttempts = 0
+		return
+	}
+	if c.reconcileAttempts < maxReconcileRetries {
+		c.reconcileAttempts++
+		c.scheduleReconcileLocked()
+	}
 }
 
 func (c *RBCache) modifiedRuleBinding(ctx context.Context, ruleBinding *typesv1.RuntimeAlertRuleBinding) []rulebindingmanager.RuleBindingNotify {
