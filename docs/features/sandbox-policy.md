@@ -1438,9 +1438,10 @@ node-agent holds the route for a grace period instead of withdrawing it.
 - **Same class back before the deadline.** An exec policy of the same class
   that selects the container again (a re-created policy, a re-added exec
   section) is published on the live route as an in-place edit, under the
-  route's native ID. The hold ends once that publication commits and the
-  policy reports Ready as for any edit. A publication that does not commit
-  keeps the hold and its deadline.
+  route's native ID. The hold ends once the exec section commits that
+  publication (a failing network or file section does not keep it held),
+  and the policy reports Ready as for any edit. An exec publication that
+  does not commit keeps the hold and its deadline.
 - **Hold ended with an exec policy present.** A policy back in the other
   class (IG refuses a class change on a live route), or one back after the
   deadline, is never classified or published on the route. The census
@@ -1448,7 +1449,10 @@ node-agent holds the route for a grace period instead of withdrawing it.
   keeps the child's last-good class until the withdrawal commits, so nothing
   is strengthened. The held route is then withdrawn (the fence child sealed
   first, set Off once the native withdrawal is confirmed). A withdrawal that
-  does not commit is retried at the next refresh.
+  does not commit is retried at the next refresh. When the native
+  withdrawal committed but setting the child Off failed, only that fence
+  step is retried at each refresh until it succeeds; the other sections
+  are applied meanwhile.
 - **After a hold ended.** The deadline is checked at each refresh (every 5
   seconds), so with no exec policy present the route is withdrawn within one
   refresh after it, as without the hold. Once the held route is withdrawn,

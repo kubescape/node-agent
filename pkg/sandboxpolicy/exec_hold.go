@@ -68,6 +68,10 @@ type execHold struct {
 	// withdrawn: the hold ended and the held route's withdrawal committed
 	// (or there was no route left): exec is terminal for the binding.
 	withdrawn bool
+	// fencePending: the native withdrawal committed, confirmed, but
+	// ExecFence.Withdrawn failed; it is retried at each refresh (only the
+	// fence step: the route is gone) until it succeeds.
+	fencePending bool
 }
 
 func (h execHold) class() string {
@@ -123,11 +127,6 @@ func withoutExec(plan Plan) Plan {
 	return Plan{Revision: digest(policies), Policies: policies}
 }
 
-// heldPolicy is the allow-all exec policy of a hold: one policy (the shared
-// engine binds a single exec policy), in the class of the plan it replaced.
-// Its identity is synthetic and stable per binding, so each reconcile of
-// the hold publishes the same revision; applyNativeID gives it the route's
-// native ID.
 // execHoldRule is the held policy's one rule. IG refuses a shared policy
 // with no rule cell ("compiled shared policy has no rule"), so an allow-all
 // revision needs one. It allows a path, under a default that already
@@ -137,6 +136,11 @@ var execHoldRule = api.ExecRule{
 	Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/.kubescape-exec-hold"}}},
 }
 
+// heldPolicy is the allow-all exec policy of a hold: one policy (the shared
+// engine binds a single exec policy), in the class of the plan it replaced.
+// Its identity is synthetic and stable per binding, so each reconcile of
+// the hold publishes the same revision; applyNativeID gives it the route's
+// native ID.
 func heldPolicy(key string, h execHold) CompiledPolicy {
 	mode := api.ModeAudit
 	if h.strict {
@@ -181,7 +185,7 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 		}
 		switch {
 		case h.withdrawn:
-			b.execTerminal = true
+			b.execTerminal, b.holdFenceRetry = true, h.fencePending
 			if len(newExec) > 0 {
 				b.plan = withoutExec(b.plan)
 				b.holdRefusal = errExecHoldEnded(c.bindings[key], h)
@@ -290,16 +294,14 @@ func holdCandidate(candidate ExecFenceCandidate, b preparedExecBinding) ExecFenc
 	return candidate
 }
 
-// holdCommitted records the outcome of a held binding's replace: the held
-// revision committed (status may report it), or the restored policy
-// committed (the hold ends).
-func (c *Controller) holdCommitted(key string, b preparedExecBinding) {
+// holdCommitted records the outcome of a held binding's replace from the
+// exec section's own result (a failing network or file section does not
+// keep a restored exec route held, nor end a hold whose exec did not move):
+// the held revision committed (status may report it), or the restored
+// policy committed (the hold ends).
+func (c *Controller) holdCommitted(key string, b preparedExecBinding, exec ExecSectionResult) {
 	h, ok := c.execHolds[key]
-	if !ok || h.end != execHoldActive {
-		return
-	}
-	installed, owned := c.active[key]
-	if !owned || installed.protectionUnconfirmed || installed.plan.Revision != b.plan.Revision {
+	if !ok || h.end != execHoldActive || !exec.Committed || exec.Unconfirmed {
 		return
 	}
 	if b.holdRestore {
@@ -395,9 +397,39 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 	old.execMappingsNotEnforceable = false
 	c.active[key] = old
 	if needed {
-		err = errors.Join(err, c.fenceWithdrawn(ctx, old.binding, result))
+		fenceErr := c.fenceWithdrawn(ctx, old.binding, result)
+		if fenceErr != nil && !result.ProtectionUnconfirmed {
+			// The route is gone and confirmed so: only the fence step is
+			// left, retried at each refresh (retryHeldFence), as a
+			// withdrawSealed tombstone does. An unconfirmed withdrawal
+			// leaves the child sealed.
+			c.setHeldFencePending(key, true)
+		}
+		err = errors.Join(err, fenceErr)
 	}
 	return err
+}
+
+// retryHeldFence retries ExecFence.Withdrawn for a binding whose held route
+// was withdrawn but whose fence child was not set Off (fencePending). The
+// binding's other sections are replaced as usual meanwhile.
+func (c *Controller) retryHeldFence(ctx context.Context, key string, binding Binding) error {
+	if c.options.ExecFence == nil {
+		c.setHeldFencePending(key, false)
+		return nil
+	}
+	if err := c.options.ExecFence.Withdrawn(ctx, binding); err != nil {
+		return fmt.Errorf("exec fence withdrawal of the held route: %w", err)
+	}
+	c.setHeldFencePending(key, false)
+	return nil
+}
+
+func (c *Controller) setHeldFencePending(key string, pending bool) {
+	if h, ok := c.execHolds[key]; ok {
+		h.fencePending = pending
+		c.execHolds[key] = h
+	}
 }
 
 func (c *Controller) markHeldWithdrawn(key string) {

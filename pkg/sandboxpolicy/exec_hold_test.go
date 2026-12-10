@@ -573,3 +573,89 @@ func TestExecHoldSectionsModeChangeKeepsOtherSections(t *testing.T) {
 		t.Fatalf("Ready %+v", got)
 	}
 }
+
+// With sections: a same-class restore whose exec section commits ends the
+// hold although the network section fails, so the restored route is not
+// withdrawn when the original deadline passes.
+func TestExecHoldRestoreEndsOnExecResult(t *testing.T) {
+	both := execPolicy("both", api.ModeEnforce)
+	both.Spec.Network = netSpec(api.ActionDeny).Network
+	c, _, execBackend, _, network, _, client := sectionFenceSetup(t, both)
+	clock := &holdClock{now: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}
+	c.options.ExecHoldGrace, c.options.Now = time.Minute, clock.Now
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	noExec := both.DeepCopy()
+	noExec.Spec.Exec = nil
+	updatePolicy(t, client, noExec)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	heldPlanOf(t, execBackend.plans[key])
+	network.fail = true
+	updatePolicy(t, client, both)
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+		t.Fatal("network failure not reported")
+	}
+	if got := execBackend.plans[key].Policies; len(got) != 1 || got[0].Identity.UID != "both" {
+		t.Fatalf("exec section not restored: %+v", got)
+	}
+	if _, ok := c.execHolds[key]; ok {
+		t.Fatal("hold kept although the exec section committed the restored policy")
+	}
+	network.fail = false
+	clock.now = clock.now.Add(2 * time.Minute)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	if execBackend.withdrawals != 0 || len(execPolicies(execBackend.plans[key])) != 1 {
+		t.Fatalf("restored route withdrawn at the old deadline: withdrawals %d, plan %+v", execBackend.withdrawals, execBackend.plans[key])
+	}
+}
+
+// With sections: when the fence step of a held route's withdrawal fails
+// after the native withdrawal committed, it is retried at the next refresh
+// (only the fence step) until the child is Off.
+func TestExecHoldRetriesFenceAfterWithdrawal(t *testing.T) {
+	both := execPolicy("both", api.ModeAudit)
+	both.Spec.Network = netSpec(api.ActionDeny).Network
+	c, probe, execBackend, _, network, _, client := sectionFenceSetup(t, both)
+	probe.requireOff, probe.inherited = true, true
+	c.options.ExecHoldGrace = time.Minute
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	noExec := both.DeepCopy()
+	noExec.Spec.Exec = nil
+	updatePolicy(t, client, noExec)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	strict := both.DeepCopy()
+	strict.Spec.Mode = api.ModeEnforce
+	updatePolicy(t, client, strict)
+	probe.withdrawnError = errors.New("fence busy")
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil || execBackend.withdrawals != 1 {
+		t.Fatalf("mode change: %v (exec withdrawals %d)", err, execBackend.withdrawals)
+	}
+	if len(probe.removed) != 0 || !c.execHolds[key].fencePending {
+		t.Fatalf("fence step not left pending: removed %v, hold %+v", probe.removed, c.execHolds[key])
+	}
+	probe.withdrawnError = nil
+	err := c.Refresh(t.Context(), readBindings(b))
+	var refused *BindingRefusedError
+	if !errors.As(err, &refused) || refused.Reason != ExecHoldModeChange {
+		t.Fatalf("retry refresh: %v", err)
+	}
+	if !slices.Equal(probe.removed, []string{b.ContainerID}) || c.execHolds[key].fencePending {
+		t.Fatalf("fence step not retried: removed %v, hold %+v", probe.removed, c.execHolds[key])
+	}
+	if execBackend.withdrawals != 1 || network.withdrawals != 0 || len(network.plans[key].Policies) != 1 {
+		t.Fatalf("retry withdrew more than the fence step: exec %d, network %d %+v", execBackend.withdrawals, network.withdrawals, network.plans[key])
+	}
+}

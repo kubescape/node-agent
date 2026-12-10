@@ -1293,6 +1293,9 @@ type preparedExecBinding struct {
 	// holdRefusal is reported on the selected exec policies (holdWithdraw,
 	// or execTerminal with an exec policy selected).
 	holdRefusal error
+	// holdFenceRetry: execTerminal with the fence step of its withdrawal
+	// pending (execHold.fencePending).
+	holdFenceRetry bool
 }
 
 // prepareBinding compiles the binding's plan from policies, with the network
@@ -1583,6 +1586,11 @@ func (c *Controller) reconcile(ctx context.Context) error {
 				}
 			}
 		}
+		var heldFenceErr error
+		if current.holdFenceRetry {
+			heldFenceErr = c.retryHeldFence(ctx, key, binding)
+		}
+		var execOut ExecSectionResult
 		if current.holdWithdraw {
 			// Never publish the incoming policy over the held route:
 			// withdraw it first (a held pod census is retried at the next
@@ -1617,7 +1625,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 				backendErr = c.withdrawManagedFence(ctx, binding, old, hasOld)
 			}
 			if backendErr == nil {
-				backendErr = c.replace(ctx, binding, plan, census)
+				backendErr = c.replaceExec(ctx, binding, plan, census, &execOut)
 			}
 		} else if hasOld && census != nil && !(errors.As(census, new(*execFencePodHold)) && c.options.ExecFence.NativeOnly(ctx, old.binding)) {
 			backendErr = c.withdrawHoldingExec(ctx, old, census)
@@ -1632,6 +1640,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 				backendErr = c.withdrawManagedFence(ctx, binding, old, false)
 			}
 		}
+		backendErr = errors.Join(backendErr, heldFenceErr)
 		if backendErr != nil {
 			failures = append(failures, backendErr)
 			for _, p := range selected {
@@ -1651,7 +1660,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			failedBindings[uid]++
 		}
 		if current.held != nil && !current.holdWithdraw {
-			c.holdCommitted(key, current)
+			c.holdCommitted(key, current, execOut)
 		}
 	}
 	c.failedBindings = failedBindings
