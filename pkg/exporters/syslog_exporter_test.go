@@ -2,6 +2,8 @@ package exporters
 
 import (
 	"bufio"
+	"encoding/base64"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -552,9 +554,18 @@ func TestSyslogExporter_NonUTF8Path(t *testing.T) {
 	syslogExp := InitSyslogExporter("")
 	require.NotNil(t, syslogExp)
 
+	rawInvalidPath := "/tmp/bad-\xff\xfe-path"
+	literalEscapedPath := `/tmp/bad-\xff\xfe-path`
+
 	syslogExp.SendFimAlerts([]hostfimsensor.FimEvent{
 		&hostfimsensor.FimEventImpl{
-			Path:      "/tmp/bad-\xff\xfe-path",
+			Path:      rawInvalidPath,
+			EventType: hostfimsensor.FimEventTypeCreate,
+			Timestamp: time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+			HostName:  "worker-1",
+		},
+		&hostfimsensor.FimEventImpl{
+			Path:      literalEscapedPath,
 			EventType: hostfimsensor.FimEventTypeCreate,
 			Timestamp: time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
 			HostName:  "worker-1",
@@ -568,7 +579,7 @@ func TestSyslogExporter_NonUTF8Path(t *testing.T) {
 	})
 
 	var received []string
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		select {
 		case frame := <-frames:
 			received = append(received, frame)
@@ -576,6 +587,20 @@ func TestSyslogExporter_NonUTF8Path(t *testing.T) {
 			t.Fatalf("timed out waiting for frame %d", i+1)
 		}
 	}
-	assert.Contains(t, received[0], `/tmp/bad-\xff\xfe-path`)
-	assert.Contains(t, received[1], `/etc/passwd`)
+
+	encodedRaw := base64.StdEncoding.EncodeToString([]byte(rawInvalidPath))
+	assert.Contains(t, received[0], fmt.Sprintf(`path="%s"`, encodedRaw))
+	assert.Contains(t, received[0], `path_encoding="base64"`)
+	assert.Contains(t, received[0], "(base64)")
+
+	decoded, err := base64.StdEncoding.DecodeString(encodedRaw)
+	require.NoError(t, err)
+	assert.Equal(t, []byte(rawInvalidPath), decoded)
+
+	assert.Contains(t, received[1], fmt.Sprintf("FIM 'create' event detected on path '%s'", literalEscapedPath))
+	assert.Contains(t, received[1], `path_encoding="utf-8"`)
+	assert.NotEqual(t, received[0], received[1])
+
+	assert.Contains(t, received[2], `path="/etc/passwd"`)
+	assert.Contains(t, received[2], `path_encoding="utf-8"`)
 }

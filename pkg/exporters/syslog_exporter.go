@@ -1,6 +1,7 @@
 package exporters
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/syslog"
@@ -231,21 +232,26 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 			ts = time.Now()
 		}
 
-		hostName := sanitizeSyslogString(event.GetHostName())
+		hostName, _ := encodeSyslogValue(event.GetHostName())
 		if hostName == "" {
 			hostName = "-"
 		}
 
-		appName := sanitizeSyslogString(event.GetProcessName())
+		appName, _ := encodeSyslogValue(event.GetProcessName())
 		if appName == "" {
 			appName = "kubecop"
 		}
 
-		safePath := sanitizeSyslogString(event.GetPath())
-		safeHash := sanitizeSyslogString(event.GetFileHash())
-		safeProcessName := sanitizeSyslogString(event.GetProcessName())
-		safeProcessArgs := sanitizeSyslogString(strings.Join(event.GetProcessArgs(), " "))
-		safeAgentID := sanitizeSyslogString(event.GetAgentId())
+		safePath, pathEncoding := encodeSyslogValue(event.GetPath())
+		safeHash, _ := encodeSyslogValue(event.GetFileHash())
+		safeProcessName, _ := encodeSyslogValue(event.GetProcessName())
+		safeProcessArgs, _ := encodeSyslogValue(strings.Join(event.GetProcessArgs(), " "))
+		safeAgentID, _ := encodeSyslogValue(event.GetAgentId())
+
+		msgText := fmt.Sprintf("FIM '%s' event detected on path '%s'", event.GetEventType(), safePath)
+		if pathEncoding != "utf-8" {
+			msgText = fmt.Sprintf("FIM '%s' event detected on path '%s' (%s)", event.GetEventType(), safePath, pathEncoding)
+		}
 
 		message := rfc5424.Message{
 			Priority:  rfc5424.Warning,
@@ -264,6 +270,10 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 						{
 							Name:  "path",
 							Value: safePath,
+						},
+						{
+							Name:  "path_encoding",
+							Value: pathEncoding,
 						},
 						{
 							Name:  "file_hash",
@@ -316,7 +326,7 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 					},
 				},
 			},
-			Message: []byte(fmt.Sprintf("FIM '%s' event detected on path '%s'", event.GetEventType(), safePath)),
+			Message: []byte(msgText),
 		}
 
 		var err error
@@ -342,23 +352,13 @@ func (se *SyslogExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
 	}
 }
 
-func sanitizeSyslogString(s string) string {
+// encodeSyslogValue returns s unchanged with "utf-8" when valid UTF-8, or its
+// lossless base64 representation with "base64" when s contains invalid UTF-8 bytes.
+func encodeSyslogValue(s string) (string, string) {
 	if utf8.ValidString(s) {
-		return s
+		return s, "utf-8"
 	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			fmt.Fprintf(&b, `\x%02x`, s[i])
-			i++
-			continue
-		}
-		b.WriteString(s[i : i+size])
-		i += size
-	}
-	return b.String()
+	return base64.StdEncoding.EncodeToString([]byte(s)), "base64"
 }
 
 func (se *SyslogExporter) hasRawConn() bool {
