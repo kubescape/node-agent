@@ -1,7 +1,11 @@
 package rulebindingmanager
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -10,6 +14,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
 )
@@ -68,4 +73,29 @@ func TestRuleBindingNotifierImplWithK8s(t *testing.T) {
 
 	_, err = RuleBindingNotifierImplWithK8s(client, Added, "kubescape", "nonexistent-pod")
 	assert.Error(t, err)
+}
+
+func TestRuleBindingNotifierImplWithK8sContext_CancelledAndTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	require.NoError(t, err)
+	client := &stubK8sClient{clientset: cs}
+
+	// 1. Cancelled caller context aborts immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	_, err = RuleBindingNotifierImplWithK8sContext(ctx, client, Removed, "kubescape", "node-agent")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+
+	// 2. Hanging API server is bounded by the request timeout.
+	start = time.Now()
+	_, err = ruleBindingNotifierImplWithK8sTimeout(context.Background(), client, Removed, "kubescape", "node-agent", 40*time.Millisecond)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
 }

@@ -2,6 +2,7 @@ package rulebindingmanager
 
 import (
 	"context"
+	"time"
 
 	"github.com/kubescape/node-agent/pkg/k8sclient"
 
@@ -28,8 +29,24 @@ func NewRuleBindingNotifierImpl(action Actions, pod corev1.Pod) RuleBindingNotif
 		Action: action,
 	}
 }
+const defaultK8sRequestTimeout = 10 * time.Second
+
 func RuleBindingNotifierImplWithK8s(k8sClient k8sclient.K8sClientInterface, action Actions, namespace, name string) (RuleBindingNotify, error) {
-	pod, err := k8sClient.GetKubernetesClient().CoreV1().Pods(namespace).Get(context.Background(), name, metav1.GetOptions{})
+	return RuleBindingNotifierImplWithK8sContext(context.Background(), k8sClient, action, namespace, name)
+}
+
+func RuleBindingNotifierImplWithK8sContext(ctx context.Context, k8sClient k8sclient.K8sClientInterface, action Actions, namespace, name string) (RuleBindingNotify, error) {
+	return ruleBindingNotifierImplWithK8sTimeout(ctx, k8sClient, action, namespace, name, defaultK8sRequestTimeout)
+}
+
+func ruleBindingNotifierImplWithK8sTimeout(ctx context.Context, k8sClient k8sclient.K8sClientInterface, action Actions, namespace, name string, timeout time.Duration) (RuleBindingNotify, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	pod, err := k8sClient.GetKubernetesClient().CoreV1().Pods(namespace).Get(reqCtx, name, metav1.GetOptions{})
 	if err != nil {
 		return RuleBindingNotify{}, err
 	}

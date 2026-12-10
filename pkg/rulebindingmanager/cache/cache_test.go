@@ -2,15 +2,21 @@ package cache
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/goradd/maps"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/node-agent/mocks"
 	"github.com/kubescape/node-agent/pkg/rulebindingmanager"
+	rbtypes "github.com/kubescape/node-agent/pkg/rulebindingmanager/types"
 	typesv1 "github.com/kubescape/node-agent/pkg/rulebindingmanager/types/v1"
 	rulemanagertypesv1 "github.com/kubescape/node-agent/pkg/rulemanager/types/v1"
 	"github.com/stretchr/testify/assert"
@@ -19,7 +25,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 )
 
 func TestRuntimeObjAddHandler(t *testing.T) {
@@ -149,7 +158,7 @@ func TestRuntimeObjAddHandler(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			for i := range tt.args.rb {
-				tt.args.c.addRuleBinding(&tt.args.rb[i])
+				tt.args.c.addRuleBinding(context.Background(), &tt.args.rb[i])
 			}
 			tt.args.c.addPod(context.Background(), tt.args.pod)
 			r := tt.args.c.ListRulesForPod(tt.args.pod.GetNamespace(), tt.args.pod.GetName())
@@ -561,7 +570,7 @@ func TestDeleteRuleBinding(t *testing.T) {
 
 			}
 
-			c.deleteRuleBinding(tt.uniqueName)
+			c.deleteRuleBinding(context.Background(), tt.uniqueName)
 
 			assert.False(t, c.rbNameToPods.Has(tt.uniqueName))
 			assert.False(t, c.rbNameToRB.Has(tt.uniqueName))
@@ -848,7 +857,7 @@ func TestAddRuleBinding(t *testing.T) {
 			c := NewCacheMock("")
 			c.k8sClient = k8sClient
 
-			c.addRuleBinding(tt.rb)
+			c.addRuleBinding(context.Background(), tt.rb)
 
 			rbName := uniqueName(tt.rb)
 
@@ -1047,4 +1056,252 @@ func TestCreateRulePrefilter(t *testing.T) {
 			}
 		})
 	}
+}
+
+type blockingK8sClient struct {
+	cs kubernetes.Interface
+}
+
+func (b *blockingK8sClient) GetWorkload(_, _, _ string) (k8sinterface.IWorkload, error) {
+	return nil, nil
+}
+
+func (b *blockingK8sClient) CalculateWorkloadParentRecursive(_ k8sinterface.IWorkload) (string, string, error) {
+	return "", "", nil
+}
+
+func (b *blockingK8sClient) GetKubernetesClient() kubernetes.Interface {
+	return b.cs
+}
+
+func (b *blockingK8sClient) GetDynamicClient() dynamic.Interface {
+	return nil
+}
+
+func TestAddRuleBinding_ContextCancelledAndAPITimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL, QPS: 1000, Burst: 1000})
+	require.NoError(t, err)
+
+	rb := &typesv1.RuntimeAlertRuleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-rb"},
+		Spec: typesv1.RuntimeAlertRuleBindingSpec{
+			NamespaceSelector: metav1.LabelSelector{},
+			PodSelector:       metav1.LabelSelector{},
+		},
+	}
+
+	c := NewCacheMock("node-1")
+	c.k8sClient = &blockingK8sClient{cs: cs}
+	c.apiTimeout = 40 * time.Millisecond
+	c.reconcileDelay = 10 * time.Millisecond
+	t.Cleanup(func() {
+		c.mutex.Lock()
+		if c.reconcileTimer != nil {
+			c.reconcileTimer.Stop()
+		}
+		c.pendingRBs = nil
+		c.pendingRemovals = nil
+		c.mutex.Unlock()
+	})
+
+	// 1. Cancelled caller context aborts Namespaces().List without waiting for timeout.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	rbs := c.addRuleBinding(ctx, rb)
+	assert.Empty(t, rbs)
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+
+	// 2. Hanging API server is bounded by apiTimeout.
+	start = time.Now()
+	rbs = c.addRuleBinding(context.Background(), rb)
+	assert.Empty(t, rbs)
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+}
+
+func TestRuleBindingTimeoutRecovery(t *testing.T) {
+	var stallNS atomic.Bool
+	var stallPodGet atomic.Bool
+
+	nsList := corev1.NamespaceList{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NamespaceList"},
+		Items:    []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "default"}}},
+	}
+	pod := corev1.Pod{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-1",
+			Namespace: "default",
+			Labels:    map[string]string{"app": "web"},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-1"},
+	}
+	podList := corev1.PodList{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+		Items:    []corev1.Pod{pod},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/namespaces":
+			if stallNS.Load() {
+				<-r.Context().Done()
+				return
+			}
+			_ = json.NewEncoder(w).Encode(nsList)
+		case "/api/v1/namespaces/default/pods":
+			_ = json.NewEncoder(w).Encode(podList)
+		case "/api/v1/namespaces/default/pods/pod-1":
+			if stallPodGet.Load() {
+				<-r.Context().Done()
+				return
+			}
+			_ = json.NewEncoder(w).Encode(pod)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL, QPS: 1000, Burst: 1000})
+	require.NoError(t, err)
+
+	makeRBUnstructured := func(name, ruleID string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "kubescape.io/v1",
+				"kind":       rbtypes.RuntimeRuleBindingAlertKind,
+				"metadata":   map[string]any{"name": name, "namespace": "default"},
+				"spec": map[string]any{
+					"namespaceSelector": map[string]any{},
+					"podSelector":       map[string]any{},
+					"rules": []any{
+						map[string]any{"ruleID": ruleID},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("add_existing_pod_recovers_after_list_timeout", func(t *testing.T) {
+		c := NewCacheMock("node-1")
+		c.k8sClient = &blockingK8sClient{cs: cs}
+		c.apiTimeout = 40 * time.Millisecond
+		c.reconcileDelay = 20 * time.Millisecond
+
+		notifCh := make(chan rulebindingmanager.RuleBindingNotify, 10)
+		c.AddNotifier(&notifCh)
+
+		// Pre-bind pod-1 to an existing binding so addPod would skip it.
+		stallNS.Store(false)
+		c.AddHandler(context.Background(), makeRBUnstructured("rb-existing", "R0001"))
+		select {
+		case n := <-notifCh:
+			assert.Equal(t, rulebindingmanager.Added, n.GetAction())
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initial Added notification")
+		}
+
+		// Stall namespace list so rb-new times out, then recover.
+		stallNS.Store(true)
+		c.AddHandler(context.Background(), makeRBUnstructured("rb-new", "R0002"))
+		stallNS.Store(false)
+
+		require.Eventually(t, func() bool {
+			c.mutex.RLock()
+			defer c.mutex.RUnlock()
+			return c.rbNameToPods.Has("default/rb-new") && c.rbNameToPods.Get("default/rb-new").Contains("default/pod-1")
+		}, 2*time.Second, 10*time.Millisecond)
+
+		c.rulesForPod.Purge()
+		rules := c.ListRulesForPod("default", "pod-1")
+		require.Len(t, rules, 2)
+
+		select {
+		case n := <-notifCh:
+			assert.Equal(t, rulebindingmanager.Added, n.GetAction())
+			assert.Equal(t, "pod-1", n.GetPod().Name)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reconciled Added notification")
+		}
+	})
+
+	t.Run("modify_recovers_after_list_timeout", func(t *testing.T) {
+		c := NewCacheMock("node-1")
+		c.k8sClient = &blockingK8sClient{cs: cs}
+		c.apiTimeout = 40 * time.Millisecond
+		c.reconcileDelay = 20 * time.Millisecond
+
+		notifCh := make(chan rulebindingmanager.RuleBindingNotify, 10)
+		c.AddNotifier(&notifCh)
+
+		stallNS.Store(false)
+		c.AddHandler(context.Background(), makeRBUnstructured("rb-mod", "R0001"))
+		<-notifCh
+
+		// Stall namespace list during ModifyHandler, then recover.
+		stallNS.Store(true)
+		c.ModifyHandler(context.Background(), makeRBUnstructured("rb-mod", "R0002"))
+		stallNS.Store(false)
+
+		require.Eventually(t, func() bool {
+			c.mutex.RLock()
+			defer c.mutex.RUnlock()
+			return c.rbNameToPods.Has("default/rb-mod") && c.rbNameToPods.Get("default/rb-mod").Contains("default/pod-1")
+		}, 2*time.Second, 10*time.Millisecond)
+
+		c.rulesForPod.Purge()
+		rules := c.ListRulesForPod("default", "pod-1")
+		require.Len(t, rules, 1)
+		assert.Equal(t, "R0002", rules[0].ID)
+
+		// First notification is Removed from deleteRuleBinding before addRuleBinding timed out;
+		// second notification is Added once reconcilePending recovers.
+		select {
+		case n := <-notifCh:
+			assert.Equal(t, rulebindingmanager.Removed, n.GetAction())
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for modify Removed notification")
+		}
+		select {
+		case n := <-notifCh:
+			assert.Equal(t, rulebindingmanager.Added, n.GetAction())
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reconciled modify Added notification")
+		}
+	})
+
+	t.Run("delete_recovers_removal_after_pod_get_timeout", func(t *testing.T) {
+		c := NewCacheMock("node-1")
+		c.k8sClient = &blockingK8sClient{cs: cs}
+		c.apiTimeout = 40 * time.Millisecond
+		c.reconcileDelay = 20 * time.Millisecond
+
+		notifCh := make(chan rulebindingmanager.RuleBindingNotify, 10)
+		c.AddNotifier(&notifCh)
+
+		stallNS.Store(false)
+		stallPodGet.Store(false)
+		c.AddHandler(context.Background(), makeRBUnstructured("rb-del", "R0001"))
+		<-notifCh
+
+		// Stall Pod GET during DeleteHandler, then recover.
+		stallPodGet.Store(true)
+		c.DeleteHandler(context.Background(), makeRBUnstructured("rb-del", "R0001"))
+		stallPodGet.Store(false)
+
+		select {
+		case n := <-notifCh:
+			assert.Equal(t, rulebindingmanager.Removed, n.GetAction())
+			assert.Equal(t, "pod-1", n.GetPod().Name)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reconciled Removed notification")
+		}
+	})
 }
