@@ -112,6 +112,24 @@ type Gate interface {
 	// PauseAlive reports whether the sandbox's pause process is alive
 	// (true when that cannot be decided: fail-closed).
 	PauseAlive(pod *api.PodSandbox) bool
+	// OnlyPauseTasks proves that the sandbox's pod cgroup (sb: CgroupID and
+	// CgroupPath) and every cgroup below it hold no task but the pause
+	// process (pod's PID) and the tasks allow accounts for (the pod's other
+	// listed sandboxes): nil is the proof; any error, an allowed cgroup not
+	// below the pod cgroup included, says it is not proven (FU-N4-1). The
+	// runtime's container list cannot prove it: containerd omits EXITED and
+	// UNKNOWN containers, and an UNKNOWN container's task may still run.
+	OnlyPauseTasks(sb Sandbox, pod *api.PodSandbox, allow TaskAllowance) error
+	// NoLiveTasks proves that a sandbox whose pause process is gone runs no
+	// task: its pod cgroup is gone, or it and every cgroup below it hold no
+	// task but the ones allow accounts for (the pod's other listed
+	// sandboxes, which share the pod cgroup). The pod cgroup is the one the
+	// gate knows for the sandbox, else the payload's CgroupParent (the
+	// pause process cannot place it). nil is the proof; any error, an
+	// allowed cgroup not below the pod cgroup included, says it is not
+	// proven (FU-N4-1: the runtime lists neither EXITED nor UNKNOWN
+	// containers, and an UNKNOWN container's task may still run).
+	NoLiveTasks(pod *api.PodSandbox, allow TaskAllowance) error
 	// HoldsMark reports whether the gate holds a mark (a plan) for the pod.
 	// It takes no I/O and does not wait.
 	HoldsMark(uid types.UID) bool
@@ -202,7 +220,8 @@ const (
 	AlertExemptButSelected = "ExemptButSelected"
 	AlertUnknownPod        = "UnknownPod"
 	// AlertDeadSandbox: Synchronize listed a sandbox with no live pause
-	// process and no container, reported as Unselected (owner ruling F1).
+	// process and no container, proven to run no task (Gate.NoLiveTasks),
+	// reported as Unselected (owner ruling F1).
 	AlertDeadSandbox = "DeadSandbox"
 )
 
@@ -302,6 +321,25 @@ type Plugin struct {
 	heldMu    sync.Mutex
 	held      map[string]uint64
 	heldEpoch uint64
+	// syncRefused are the sandboxes a registering Synchronize found refused
+	// at create time (strictRefusal: D1, D2) with no listed container and
+	// with a pod cgroup proven to hold no task but the pause process
+	// (Gate.OnlyPauseTasks: the runtime lists neither EXITED nor UNKNOWN
+	// containers, and an UNKNOWN one's task may still run), by sandbox ID,
+	// with the refusal (FU-N4-1). Typically the runtime created them while
+	// the plugin was away (its required_plugins check guards CreateContainer
+	// only); a pod admitted earlier whose containers have all exited is
+	// recorded too. The pod stays Faulted and its cgroup unproven (held)
+	// while the record exists. They do not fail the
+	// Synchronize (D10a would then block registration, and every create on
+	// the node, until the pods are deleted), but every later CreateContainer
+	// or StartContainer in them is refused with that reason, whatever the
+	// classification (exemption included) then says (fail-closed: whether
+	// they hold a mark is not judged). RemovePodSandbox
+	// drops one; a Synchronize of the current or a newer epoch keeps only
+	// the sandboxes it lists (an older one prunes nothing). Guarded by
+	// heldMu.
+	syncRefused map[string]syncRefusal
 
 	// runtimeVersion is the runtime's version from Configure ("" before it).
 	runtimeVersion atomic.Pointer[string]
@@ -705,9 +743,108 @@ func podName(pod *api.PodSandbox) string {
 	return fmt.Sprintf("%s/%s (%s, sandbox %s)", pod.GetNamespace(), pod.GetName(), pod.GetUid(), pod.GetId())
 }
 
+// syncRefusal is a sandbox's refusal recorded at Synchronize (FU-N4-1):
+// the reason and the classification that refused it, for its Faulted
+// status.
+type syncRefusal struct {
+	reason string
+	class  sandboxpolicy.PodClassification
+	// cgroup is the sandbox's pod cgroup ID: never proven while the record
+	// exists (commitSynchronize).
+	cgroup uint64
+	// pod names the sandbox's pod (ID, UID, namespace, name) for its
+	// Faulted status (restoreSyncRefusedLocked).
+	pod *api.PodSandbox
+}
+
+// TaskAllowance is what a pod cgroup census (Gate.OnlyPauseTasks,
+// Gate.NoLiveTasks) attributes to the pod's other listed sandboxes
+// (FU-N4-1): a pod's sandboxes share its pod cgroup, so after a node
+// reboot or a pause death the census of an old sandbox sees the tasks of
+// the new one. Every task the census finds must be in one of Dirs (or a
+// cgroup below one); any other task is not accounted for (a live pause
+// sits in its own cgroup, so no PID is allowed by number: a reused PID
+// found anywhere else would pass). Synchronize builds it from its own
+// listing (taskAllowance).
+type TaskAllowance struct {
+	// Dirs are cgroup directories (paths of the runtime's cgroup
+	// hierarchy, as the OCI linux.cgroupsPath resolves): the cgroups of the
+	// pod's listed containers, and the pause cgroups of the pod's other
+	// listed sandboxes with a live pause process.
+	Dirs []string
+}
+
+// taskAllowance builds the census allowance of pod from Synchronize's
+// listing (pods; ctrs by sandbox ID; alive: the sandboxes whose pause
+// process is alive): the cgroup of every listed container of a listed
+// sandbox of the same pod UID, and the pause cgroup of every other listed
+// sandbox of that pod UID whose pause process is alive (PID not 0). A
+// dead sibling adds nothing, and neither do the unlisted (EXITED or
+// UNKNOWN) containers of any sandbox: their tasks stay unaccounted for.
+// A cgroups path that does not resolve (ociCgroupDir) fails it: the census
+// is then not proven.
+func taskAllowance(pod *api.PodSandbox, pods []*api.PodSandbox, ctrs map[string][]*api.Container, alive map[string]bool) (TaskAllowance, error) {
+	var a TaskAllowance
+	for _, other := range pods {
+		if other.GetUid() != pod.GetUid() {
+			continue
+		}
+		for _, ctr := range ctrs[other.GetId()] {
+			dir, err := ociCgroupDir(ctr.GetLinux().GetCgroupsPath(), ctr.GetId())
+			if err != nil {
+				return TaskAllowance{}, fmt.Errorf("container %s of sandbox %s: %w", ctr.GetId(), other.GetId(), err)
+			}
+			a.Dirs = append(a.Dirs, dir)
+		}
+		if other.GetId() == pod.GetId() || other.GetPid() == 0 || !alive[other.GetId()] {
+			continue
+		}
+		dir, err := ociCgroupDir(other.GetLinux().GetCgroupsPath(), other.GetId())
+		if err != nil {
+			return TaskAllowance{}, fmt.Errorf("sandbox %s: %w", other.GetId(), err)
+		}
+		a.Dirs = append(a.Dirs, dir)
+	}
+	return a, nil
+}
+
+// ociCgroupDir resolves the OCI linux.cgroupsPath that containerd's CRI
+// built for the container or sandbox id (getCgroupsPath, which NRI passes
+// on as CgroupsPath) to its cgroup directory, as runc does:
+//   - systemd driver: "<slice>:cri-containerd:<id>" is the slice's systemd
+//     expansion followed by "cri-containerd-<id>.scope";
+//   - cgroupfs driver: "<parent>/<id>", a clean absolute path, is itself.
+//
+// Anything else (empty, another form, prefix or name, a slice that does
+// not expand) is refused: it is not guessed (FU-N4-1).
+func ociCgroupDir(cgroupsPath, id string) (string, error) {
+	if id == "" || strings.ContainsAny(id, "/:") {
+		return "", fmt.Errorf("invalid ID %q", id)
+	}
+	if strings.HasPrefix(cgroupsPath, "/") {
+		if path.Clean(cgroupsPath) != cgroupsPath || path.Base(cgroupsPath) != id {
+			return "", fmt.Errorf("cgroups path %q is not <parent>/%s", cgroupsPath, id)
+		}
+		return cgroupsPath, nil
+	}
+	parts := strings.Split(cgroupsPath, ":")
+	if len(parts) != 3 || parts[1] != "cri-containerd" || parts[2] != id {
+		return "", fmt.Errorf("cgroups path %q is not <slice>:cri-containerd:%s", cgroupsPath, id)
+	}
+	slice, ok := systemdSlicePath(parts[0])
+	if !ok {
+		return "", fmt.Errorf("cgroups path %q: %q is not a systemd slice", cgroupsPath, parts[0])
+	}
+	return slice + "/cri-containerd-" + id + ".scope", nil
+}
+
 // sandboxOutcome is what reporting one sandbox found.
 type sandboxOutcome struct {
 	err error
+	// refused: err is a create-time refusal (strictRefusal), not a fault;
+	// class is the classification that refused it.
+	refused bool
+	class   sandboxpolicy.PodClassification
 	// cgroup is the sandbox's resolved pod cgroup (0: not resolved);
 	// proven: the pod is Unselected, or Selected, not Strict and with no
 	// section a pod mark holds, and the gate holds no mark for it (its
@@ -938,19 +1075,38 @@ func (p *Plugin) unknown(pod *api.PodSandbox, c sandboxpolicy.PodClassification)
 // mark refused as stale is retried once with a fresh classification.
 //
 // dead (Synchronize only): the sandbox has no live pause process and no
-// container in Synchronize's list, so it runs nothing and nothing can be
-// created in it (the kubelet makes a new sandbox). Owner ruling (batch 6,
-// F1): it joins as Unselected, with an alert, whatever its class. It is
-// never proven: its cgroup, when the gate knows it, stays held.
-func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadline time.Time, dead bool) sandboxOutcome {
+// container in Synchronize's list. The list omits EXITED and UNKNOWN
+// containers, and an UNKNOWN container's task may still run, so it is dead
+// only once the gate proves that it runs no task (Gate.NoLiveTasks: its pod
+// cgroup is gone or holds no task; FU-N4-1). Then nothing can be created
+// in it (the kubelet makes a new sandbox) and, by the owner ruling (batch
+// 6, F1), it joins as Unselected, with an alert, whatever its class. It is
+// never proven: its cgroup, when the gate knows it, stays held. Unproven,
+// it can be judged neither dead nor live: Synchronize fails (D10a). The
+// census accounts for the tasks of the pod's other listed sandboxes
+// (allow: taskAllowance), which share the pod cgroup; an allowance that
+// does not resolve is no proof.
+func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadline time.Time, dead bool, allow func(*api.PodSandbox) (TaskAllowance, error)) sandboxOutcome {
 	sb, sbErr := p.gate.Sandbox(pod)
 	out := sandboxOutcome{cgroup: sb.CgroupID}
 	if dead {
+		err := errors.New("no listing")
+		if allow != nil {
+			var a TaskAllowance
+			if a, err = allow(pod); err == nil {
+				err = p.gate.NoLiveTasks(pod, a)
+			}
+		}
+		if err != nil {
+			_ = p.gate.JoinUnselected(sb)
+			out.err = fmt.Errorf("pod %s: sandbox %s has no live pause process and no listed container, but it is not proven to run no task (FU-N4-1: the runtime does not list UNKNOWN containers), so it cannot be judged: %v", podName(pod), pod.GetId(), err)
+			return out
+		}
 		if err := p.gate.JoinUnselected(sb); err != nil && !errors.Is(err, ErrSandboxRemoved) {
 			out.err = fmt.Errorf("pod %s: dead sandbox: %v", podName(pod), err)
 			return out
 		}
-		p.alert(AlertDeadSandbox, pod.GetId(), fmt.Sprintf("sandbox %s of pod %s has no live pause process and no container: reported as Unselected", pod.GetId(), podName(pod)))
+		p.alert(AlertDeadSandbox, pod.GetId(), fmt.Sprintf("sandbox %s of pod %s has no live pause process and runs no task: reported as Unselected", pod.GetId(), podName(pod)))
 		return out
 	}
 	if sbErr != nil {
@@ -995,6 +1151,7 @@ func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadlin
 			_ = p.gate.JoinUnselected(sb)
 			p.setStatus(pod, c, StateFaulted, err.Error())
 			out.err = fmt.Errorf("pod %s: %v", podName(pod), err)
+			out.refused, out.class = true, c
 			return out
 		}
 		if len(c.Sections) == 0 {
@@ -1061,10 +1218,15 @@ func (p *Plugin) reportSandbox(ctx context.Context, pod *api.PodSandbox, deadlin
 func (p *Plugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
 	epoch := p.epoch.Load()
 	err := p.synchronize(ctx, epoch, pods, containers)
-	if err == nil {
+	switch {
+	case err == nil:
 		p.registered.Store(true)
 		p.conn.Registered(epoch)
-	} else {
+	case errors.Is(err, errStaleSynchronize):
+		// An older connection's handler: its error is not the current
+		// connection's last error, only reported (logged).
+		p.report(err)
+	default:
 		p.conn.Refused(epoch, err)
 	}
 	return nil, reply(err)
@@ -1084,13 +1246,27 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	// (configSeq and input epoch), so that classification saw exactly what
 	// the walk sees.
 	syncSeq := p.gate.ClassificationSeq(ctx)
+	// The status sequence before the walk: the prune below removes only
+	// entries written up to it.
+	p.statusMu.Lock()
+	statusFrom := p.statusSeq
+	p.statusMu.Unlock()
 	// The runtime lists every container that has not exited (containerd
 	// ListContainers drops EXITED and UNKNOWN): any of them keeps its
 	// sandbox live.
 	withContainer := map[string]bool{}
+	ctrs := map[string][]*api.Container{}
 	for _, ctr := range containers {
 		withContainer[ctr.GetPodSandboxId()] = true
+		ctrs[ctr.GetPodSandboxId()] = append(ctrs[ctr.GetPodSandboxId()], ctr)
 	}
+	// Whose pause process is alive, before the walk: a census accounts for
+	// the live pause processes of the pod's other sandboxes (taskAllowance).
+	alive := make(map[string]bool, len(pods))
+	for _, pod := range pods {
+		alive[pod.GetId()] = p.gate.PauseAlive(pod)
+	}
+	allow := func(pod *api.PodSandbox) (TaskAllowance, error) { return taskAllowance(pod, pods, ctrs, alive) }
 	outcomes := make([]sandboxOutcome, len(pods))
 	sem := make(chan struct{}, syncParallel)
 	var wg sync.WaitGroup
@@ -1100,41 +1276,96 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			dead := !withContainer[pod.GetId()] && !p.gate.PauseAlive(pod)
-			outcomes[i] = p.reportSandbox(ctx, pod, deadline, dead)
+			dead := !withContainer[pod.GetId()] && !alive[pod.GetId()]
+			outcomes[i] = p.reportSandbox(ctx, pod, deadline, dead, allow)
 		}()
 	}
 	wg.Wait()
-	proven := map[uint64]bool{}
-	held := map[uint64]bool{}
-	heldBy := map[string]uint64{}
+	listed := make(map[string]bool, len(pods))
+	for _, pod := range pods {
+		listed[pod.GetId()] = true
+	}
 	var errs []error
+	refused := map[string]syncRefusal{}
 	for i, o := range outcomes {
+		if o.refused && !withContainer[pods[i].GetId()] {
+			// FU-N4-1: a refused sandbox with no listed container (created
+			// while the plugin was away) is recorded, not a Synchronize
+			// failure, only when its pod cgroup is proven to hold no task
+			// but the pause process: the runtime's list omits UNKNOWN
+			// containers, whose task may still run. Its containers stay
+			// refused (syncRefused), its cgroup unproven (held, below).
+			cgroup, err := p.onlyPauseTasks(pods[i], allow)
+			if err == nil && o.cgroup != 0 && o.cgroup != cgroup {
+				err = fmt.Errorf("its pod cgroup resolved as %d, then as %d", o.cgroup, cgroup)
+			}
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%v; not recorded as a refused sandbox with no container (FU-N4-1): its pod cgroup is not proven to hold only the pause process: %v", o.err, err))
+				continue
+			}
+			// The cgroup the census proved: the walk's own lookup may have
+			// failed (cgroup 0), and a record without its cgroup would be
+			// neither held nor reproved (CodeRabbit #1258).
+			pod := pods[i]
+			refused[pod.GetId()] = syncRefusal{reason: o.err.Error(), class: o.class, cgroup: cgroup,
+				pod: &api.PodSandbox{Id: pod.GetId(), Uid: pod.GetUid(), Namespace: pod.GetNamespace(), Name: pod.GetName()}}
+			continue
+		}
 		if o.err != nil {
 			errs = append(errs, o.err)
 		}
-		if o.cgroup == 0 {
+	}
+	// The recorded sandboxes this Synchronize keeps (still listed) and the
+	// ones it records: their cgroups are never proven, whatever their
+	// sandbox classifies now (Unselected or not start-gated included), and
+	// their pods stay Faulted (restoreSyncRefusedLocked, at every exit
+	// after the walk: commit, stale or failed).
+	kept := p.listedSyncRefused(listed)
+	proven := map[uint64]bool{}
+	held := map[uint64]bool{}
+	heldBy := map[string]uint64{}
+	for i, o := range outcomes {
+		id := pods[i].GetId()
+		cgroup := o.cgroup
+		r, recorded := refused[id]
+		if !recorded {
+			r, recorded = kept[id]
+		}
+		if recorded {
+			// A record is held by its own cgroup (never 0: the census
+			// proved it), whatever this walk resolved.
+			cgroup = r.cgroup
+			if cgroup == 0 {
+				errs = append(errs, fmt.Errorf("pod sandbox %s: recorded refused with no pod cgroup (FU-N4-1)", id))
+				continue
+			}
+		}
+		if cgroup == 0 {
 			continue
 		}
-		if o.proven {
-			proven[o.cgroup] = true
+		if o.proven && !recorded {
+			proven[cgroup] = true
 		} else {
-			held[o.cgroup] = true
-			heldBy[pods[i].GetId()] = o.cgroup
+			held[cgroup] = true
+			heldBy[id] = cgroup
 		}
 	}
 	if len(errs) > 0 {
+		p.restoreSyncRefused()
 		return fmt.Errorf("start gate: Synchronize failed for %d of %d pod sandboxes (D10a, not registering): %v", len(errs), len(pods), errors.Join(errs...))
 	}
 	if !time.Now().Before(deadline) {
+		p.restoreSyncRefused()
 		return errors.New("start gate: Synchronize did not complete before its work deadline")
 	}
 	for id := range held {
 		delete(proven, id)
 	}
-	p.heldMu.Lock()
-	p.held, p.heldEpoch = heldBy, epoch
-	p.heldMu.Unlock()
+	// Only a Synchronize that registers records (and reports) them: a
+	// failed one admits nothing anyway.
+	if err := p.commitSynchronize(epoch, listed, refused, heldBy, proven); err != nil {
+		return err
+	}
 	p.gate.SetNRISynced(epoch, proven)
 	// With no classification snapshot yet (Config 0: configSeq counts from
 	// the first snapshot) the bound proves nothing: no sequence, so no
@@ -1142,19 +1373,174 @@ func (p *Plugin) synchronize(ctx context.Context, epoch uint64, pods []*api.PodS
 	if syncSeq.Config != 0 {
 		p.gate.SetNRISyncSeq(epoch, syncSeq)
 	}
-	// The status keeps only the pods the runtime still lists (F7).
-	listed := make(map[types.UID]bool, len(pods))
+	// The status keeps only the pods the runtime still lists (F7), of the
+	// entries written before this walk began (statusFrom): a later write
+	// (a newer Synchronize's, or a handler's for a pod this listing
+	// predates) is not this listing's to judge (CodeRabbit #1258).
+	listedUID := make(map[types.UID]bool, len(pods))
 	for _, pod := range pods {
-		listed[types.UID(pod.GetUid())] = true
+		listedUID[types.UID(pod.GetUid())] = true
 	}
 	p.statusMu.Lock()
-	for uid := range p.status {
-		if !listed[uid] {
+	for uid, st := range p.status {
+		if !listedUID[uid] && st.seq <= statusFrom {
 			delete(p.status, uid)
 		}
 	}
 	p.statusMu.Unlock()
 	return nil
+}
+
+// onlyPauseTasks proves that the pod's sandbox runs no task but its pause
+// process and the tasks of the pod's other listed sandboxes
+// (Gate.OnlyPauseTasks, allow: taskAllowance); an unresolved pod cgroup, no
+// pause PID, or an allowance that does not resolve proves nothing
+// (FU-N4-1).
+func (p *Plugin) onlyPauseTasks(pod *api.PodSandbox, allow func(*api.PodSandbox) (TaskAllowance, error)) (uint64, error) {
+	sb, err := p.gate.Sandbox(pod)
+	switch {
+	case err != nil:
+		return 0, err
+	case sb.CgroupID == 0:
+		return 0, errors.New("its pod cgroup is not resolved")
+	case pod.GetPid() == 0:
+		return 0, errors.New("it has no pause PID")
+	}
+	a, err := allow(pod)
+	if err != nil {
+		return 0, err
+	}
+	if err := p.gate.OnlyPauseTasks(sb, pod, a); err != nil {
+		return 0, err
+	}
+	return sb.CgroupID, nil
+}
+
+// listedSyncRefused returns the recorded refused sandboxes that listed
+// names.
+func (p *Plugin) listedSyncRefused(listed map[string]bool) map[string]syncRefusal {
+	p.heldMu.Lock()
+	defer p.heldMu.Unlock()
+	kept := map[string]syncRefusal{}
+	for id, r := range p.syncRefused {
+		if listed[id] {
+			kept[id] = r
+		}
+	}
+	return kept
+}
+
+// errStaleSynchronize is a Synchronize of an older connection than the last
+// committed one (commitSynchronize).
+var errStaleSynchronize = errors.New("nothing recorded or proven")
+
+// commitSynchronize commits a completed Synchronize on epoch, in one heldMu
+// section. A newer epoch's commit is authoritative: a Synchronize of an
+// older epoch than the last committed one (an older connection's handler
+// that resumed late; its connection is gone) changes nothing and fails,
+// so it neither records nor proves anything (CodeRabbit #1258 4847735586).
+// The newer Synchronize classified every sandbox it listed itself, and
+// recorded or failed on each refused one, so nothing it needs is dropped.
+// Otherwise it keeps of the recorded sandboxes only those listed, records
+// refused (the refused sandboxes with no container it found, FU-N4-1),
+// replaces held and sets heldEpoch, so a later stale commit, also one in
+// the window before SetNRISynced runs, is refused. A sandbox stays
+// recorded once recorded, even if it classifies otherwise now: it was
+// never marked. Each is reported once, when first recorded.
+//
+// The records are reconciled with proven (the cgroups the caller then
+// passes to SetNRISynced) in the same section: the cgroup of every record
+// that exists after the commit is removed from proven, and its sandbox is
+// held.
+func (p *Plugin) commitSynchronize(epoch uint64, listed map[string]bool, refused map[string]syncRefusal, heldBy map[string]uint64, proven map[uint64]bool) error {
+	var added []string
+	p.heldMu.Lock()
+	if epoch < p.heldEpoch {
+		committed := p.heldEpoch
+		p.restoreSyncRefusedLocked()
+		p.heldMu.Unlock()
+		return fmt.Errorf("start gate: Synchronize on connection %d is stale (connection %d already synchronized): %w", epoch, committed, errStaleSynchronize)
+	}
+	for id := range p.syncRefused {
+		if !listed[id] {
+			delete(p.syncRefused, id)
+		}
+	}
+	p.held, p.heldEpoch = heldBy, epoch
+	for id, r := range refused {
+		if _, ok := p.syncRefused[id]; ok {
+			continue
+		}
+		if p.syncRefused == nil {
+			p.syncRefused = map[string]syncRefusal{}
+		}
+		p.syncRefused[id] = r
+		added = append(added, fmt.Sprintf("sandbox %s: %s", id, r.reason))
+	}
+	for id, r := range p.syncRefused {
+		if r.cgroup == 0 {
+			continue
+		}
+		delete(proven, r.cgroup)
+		if p.held == nil {
+			p.held = map[string]uint64{}
+		}
+		p.held[id] = r.cgroup
+	}
+	p.restoreSyncRefusedLocked()
+	p.heldMu.Unlock()
+	slices.Sort(added)
+	for _, a := range added {
+		p.report(fmt.Errorf("start gate: Synchronize: refused sandbox with no container recorded, its containers stay refused (FU-N4-1): %s", a))
+	}
+	return nil
+}
+
+// restoreSyncRefused is restoreSyncRefusedLocked for a Synchronize that
+// does not commit (it failed).
+func (p *Plugin) restoreSyncRefused() {
+	p.heldMu.Lock()
+	defer p.heldMu.Unlock()
+	p.restoreSyncRefusedLocked()
+}
+
+// restoreSyncRefusedLocked keeps Faulted the pod of every sandbox that a
+// Synchronize recorded refused (committed records only), at every exit of
+// a Synchronize that walked (committed, stale or failed): a walk, its own
+// or an older one's that resumed late, may have forgotten or dropped the
+// pod's status (an Unselected sibling sandbox of the same pod, classified
+// from another snapshot, drops it; CodeRabbit #1258). So a record always
+// leaves its pod Faulted when a Synchronize returns. A refused sandbox
+// that is not recorded keeps the walk's own reason. Called with heldMu
+// held: the lock order is heldMu, then statusMu (setStatus), and no path
+// takes heldMu under statusMu.
+func (p *Plugin) restoreSyncRefusedLocked() {
+	for _, r := range p.syncRefused {
+		if r.pod != nil {
+			p.setStatus(r.pod, r.class, StateFaulted, syncRefusedStatus(r.reason))
+		}
+	}
+}
+
+// syncRefusedFor is the refusal Synchronize recorded for sandbox id.
+func (p *Plugin) syncRefusedFor(id string) (syncRefusal, bool) {
+	p.heldMu.Lock()
+	defer p.heldMu.Unlock()
+	r, ok := p.syncRefused[id]
+	return r, ok
+}
+
+// syncRefusedReason is the refusal reason Synchronize recorded for sandbox
+// id.
+func (p *Plugin) syncRefusedReason(id string) (string, bool) {
+	r, ok := p.syncRefusedFor(id)
+	return r.reason, ok
+}
+
+// syncRefusedStatus is the Faulted status reason of a pod whose sandbox
+// Synchronize recorded refused.
+func syncRefusedStatus(reason string) string {
+	return "its sandbox was refused at Synchronize (delete the pod to retry): " + reason
 }
 
 // RunPodSandbox reports the new sandbox and marks a Selected pod:
@@ -1168,7 +1554,7 @@ func (p *Plugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) error {
 	if err != nil {
 		return reply(fmt.Errorf("start gate: RunPodSandbox %s: %v", podName(pod), err))
 	}
-	return reply(p.reportSandbox(ctx, pod, deadline, false).err)
+	return reply(p.reportSandbox(ctx, pod, deadline, false, nil).err)
 }
 
 // CreateContainer is the create hold: it reclassifies for the container,
@@ -1370,6 +1756,9 @@ func (p *Plugin) RemovePodSandbox(ctx context.Context, pod *api.PodSandbox) erro
 	sb, _ := p.gate.Sandbox(pod)
 	last, err := p.gate.ReleaseSandbox(ctx, sb, deadline)
 	p.reproveAfter(sb)
+	p.heldMu.Lock()
+	delete(p.syncRefused, pod.GetId())
+	p.heldMu.Unlock()
 	// The pod's status goes with its last sandbox, whatever the release
 	// answers (F7): S2 retries a failed unbind on its own. A surviving
 	// sandbox keeps it (CodeRabbit #1176 4810415652).
@@ -1469,6 +1858,10 @@ func systemdSlicePath(slice string) (string, bool) {
 //     confirmDecision. At StartContainer a pod with exec rules then binds
 //     the container's exec route before its init runs (startExec, S8a).
 func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, mark bool) error {
+	if r, ok := p.syncRefusedFor(pod.GetId()); ok {
+		p.setStatus(pod, r.class, StateFaulted, syncRefusedStatus(r.reason))
+		return fmt.Errorf("start gate: container %s of %s: %s", ctr.GetName(), podName(pod), syncRefusedStatus(r.reason))
+	}
 	req := sandboxpolicy.ClassifyRequest{Pod: nriPod(pod), Container: ctr.GetName(), ContainerInPodCgroup: ContainerInPodCgroup(pod, ctr)}
 	deadline, err := p.deadline(ctx, time.Now())
 	if err != nil {

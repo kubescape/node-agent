@@ -1986,6 +1986,115 @@ in the gate's last error: after a refused `Configure` or `Synchronize`, the
 connection close that follows (for example "ttrpc: server closed") does not
 replace the refusal as the last error (`startgate.ConnTracker.Closed`).
 
+**A refused pod with no container does not block registration (FU-N4-1).**
+containerd's `required_plugins` check guards container creates only, not pod
+sandboxes. While the plugin is away (a node-agent restart, for example),
+kubelet can therefore create the sandbox of a pod the gate refuses at create
+time: a Strict pod with exec rules while the exec restart fence is not active
+(D2), or a refused Strict shape (D1). Such a sandbox runs only its pause
+process, because its container creates were refused. If `Synchronize`
+failed on it, the gate would never register again, and the node would refuse
+every create until the pod is deleted. So `Synchronize` does not fail on a
+sandbox it refuses for D1 or D2 when the runtime lists no container in it
+and the gate proves that the sandbox runs nothing but its pause process.
+The runtime's list alone does not prove that: containerd lists neither
+exited containers nor containers in the Unknown state, and an Unknown
+container's task may still run. The proof is a census of the host's cgroup
+v2 tree: `cgroup.procs` of the sandbox's pod cgroup and of every cgroup
+below it must list the pause process and no other process that the pod's
+other listed sandboxes do not account for (see "Census attribution" below).
+Any read error, an unresolved pod cgroup, a cgroups path that does not
+resolve, or any other process leaves the sandbox unproven, and
+`Synchronize` fails on it as before (D10(a)), with the census's reason. A
+sandbox with pause PID 0 is not alive (`PauseAlive`), so with no listed
+container it takes the dead-sandbox path below, not this one. A pod admitted earlier whose containers
+have all exited passes the census and is treated as a refused sandbox.
+`Synchronize` records the proven sandbox as refused instead (only when it
+registers), lists the pod `Faulted` with the reason, and reports it once
+("refused sandbox with no container recorded, its containers stay
+refused"). Every later `CreateContainer` and `StartContainer` in that
+sandbox is refused with the recorded reason ("its sandbox was refused at
+Synchronize (delete the pod to retry)"). That holds even if the pod would be
+admitted now, for example after the fence became active or the pod became
+exempt: the gate does not judge what such a sandbox holds, so it fails
+closed. While the record exists, the pod stays `Faulted`, whatever a later
+`Synchronize` classifies, and the cgroup of the sandbox is not proven at
+any `Synchronize`. Deleting the pod clears the record; the new sandbox is
+judged at `RunPodSandbox` as usual. A late `Synchronize` of an older
+connection, after a newer one committed, fails: it records, prunes and
+proves nothing, because the newer `Synchronize` judged every sandbox it listed itself, and the
+newer one's commit is authoritative. The records are reconciled with the
+proof when `Synchronize` commits, under the same lock that rejects a stale
+`Synchronize`: the cgroup of every record that exists then is removed from
+the cgroups that `Synchronize` proves. So no proof is published next to a
+record of the same cgroup. These cases still fail `Synchronize` (D10(a)):
+- a refused pod that has a running container;
+- a refused pod whose sandbox is not proven to run only its pause process
+  (a container in the Unknown state, for example);
+- a sandbox with no live pause process and no listed container that is not
+  proven to run no task (below);
+- an Unknown pod;
+- a pod whose mark failed.
+
+**A dead sandbox is skipped only once proven empty or gone (owner F1,
+FU-N4-1).** A sandbox the runtime lists with no live pause process (pause
+PID 0 counts as not alive) and no listed container is treated as dead: it joins the gate as
+Unselected, whatever its class, with a `DeadSandbox` alert, its cgroup is not
+proven, and it does not fail `Synchronize`. It is treated so only when the
+gate proves that it runs no task, because the runtime's list omits Unknown
+containers, whose task may still run. The proof does not use the pause
+process (it is gone). The pod cgroup is the one the gate knows for the
+sandbox from its join, otherwise the one the payload's `CgroupParent` names.
+That pod cgroup must be gone (its parent, on cgroup v2, has no such entry),
+or it and every cgroup below it must list no process in `cgroup.procs`
+(read with `openat2` beneath the host cgroup root, no symlinks) but the
+ones the pod's other listed sandboxes account for (census attribution,
+below). A pod cgroup that cannot be derived, a missing parent, a file
+system that is not cgroup v2, any read error, a cgroups path that does not
+resolve, or any other process in the census leaves the sandbox unproven. An unproven sandbox is neither skipped nor classified:
+`Synchronize` fails (D10(a)) with a reason that names the sandbox and the
+census error.
+
+**Census attribution (FU-N4-1).** The sandboxes of a pod share its pod
+cgroup. After a node reboot or a pause death, the pod has its old sandbox
+(NotReady, pause PID 0, its exited containers not listed: dead) and a new
+one that runs in the same pod cgroup. The kubelet does not remove the old
+sandbox while an exited container still names it (`evictSandboxes`), and
+container GC keeps one dead container per pod and container name, so the
+old sandbox can stay until the pod is deleted. So both censuses (a dead
+sandbox's, and a refused sandbox's with no container) account for the
+tasks of the pod's other listed sandboxes, from the same `Synchronize`
+listing:
+- the cgroup of every listed container of a listed sandbox of the same pod
+  UID, and every cgroup below it;
+- the pause cgroup of every other listed sandbox of that pod UID whose
+  pause process is alive (PID not 0), and every cgroup below it.
+
+Attribution is by cgroup only: no PID is allowed by number, so a live
+sibling's pause PID found in any other cgroup is not accounted for. The
+one PID check is the refused sandbox's own pause process
+(`OnlyPauseTasks`).
+
+A cgroup is taken from the OCI `linux.cgroupsPath` that NRI passes as
+`CgroupsPath`, which containerd's CRI builds (`getCgroupsPath`), resolved
+as runc resolves it: under the systemd driver
+`<slice>:cri-containerd:<id>` is the slice's systemd expansion followed by
+`cri-containerd-<id>.scope`; under cgroupfs `<parent>/<id>` is that path.
+`<id>` must be the container's or sandbox's own ID. Anything else (an empty
+or garbled path, another form, prefix or name, a slice that does not
+expand) does not resolve. Only containerd's CRI prefix `cri-containerd`
+is known: a runtime that builds another form (CRI-O's `crio`, or a
+custom prefix) never resolves, so on such a node every census with a
+listed container or live sibling fails closed (D10(a)). A resolved
+cgroup that is not strictly below the pod cgroup the census walks is
+refused too: either leaves the sandbox unproven (D10(a)). A task is attributed by the cgroup path the census read
+it at, under the same `openat2` root. Any other task fails the census: a
+task in the pod cgroup itself, in the cgroup of an unlisted (exited or
+Unknown) container, of the dead sandbox's own or any other sandbox's, or
+in a dead sibling's pause cgroup. A sandbox or container that starts
+after the listing is not accounted for either: that `Synchronize` fails
+(D10(a)), and the next registration's listing names it.
+
 **Status.** The start-gate status writer adds, to every policy's node report
 that is not `Off`:
 

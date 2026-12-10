@@ -66,7 +66,7 @@ func nriTestService(t *testing.T) (*Service, *nriTestBackend) {
 const nriTestPodPath = "/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podpod_uid.slice"
 
 func nriTestPod(id string, pid uint32) *nriapi.PodSandbox {
-	return &nriapi.PodSandbox{Id: id, Uid: "pod-uid", Namespace: "ns", Name: "pod", Pid: pid, Linux: &nriapi.LinuxPodSandbox{CgroupParent: "kubepods-besteffort-podpod_uid.slice"}}
+	return &nriapi.PodSandbox{Id: id, Uid: "pod-uid", Namespace: "ns", Name: "pod", Pid: pid, Linux: &nriapi.LinuxPodSandbox{CgroupParent: "kubepods-besteffort-podpod_uid.slice", CgroupsPath: "kubepods-besteffort-podpod_uid.slice:cri-containerd:" + id}}
 }
 
 // TestS5NRIGateThroughPodGate: the adapter between the plugin and the pod
