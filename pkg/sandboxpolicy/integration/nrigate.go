@@ -1495,43 +1495,63 @@ func (w startGateStatusWriter) WriteStatus(ctx context.Context, report *sandboxa
 }
 
 // startGateEntryFloor is the fewest runes an entry is cut to while
-// startGateEntries still adds pods; below it, the rest go to "and N more".
+// startGateEntries places two pods or more; below it, the rest go to "and
+// N more". It leaves every cut form room for its State.
 const startGateEntryFloor = 48
 
 // startGateEntries are the StartGatePods entries ("ns/name: State
-// (reason)"), joined by "; " within budget runes: as many pods as fit with
-// each entry cut to a common length of at least startGateEntryFloor (an
-// entry shorter than that is whole), then "and N more" for the rest. An
-// over-long entry is cut ("…"), never dropped, so no single entry hides the
-// others (Alon #1270 4873474493); a cut entry keeps its "ns/name: State".
+// (reason)"), joined by "; " within budget runes: as many pods as fit, up
+// to startGateStatusLimit, with every entry longer than one common length
+// c cut to exactly c runes, then "and N more" for the rest. c is at least
+// startGateEntryFloor when two pods or more are placed; one pod is placed
+// whenever any cut form of it fits. A cut entry keeps its State: the reason
+// is cut first ("ns/name: State (rea…"), and a key longer than c is cut in
+// the middle of its "ns/name" ("ns/na…me: State"; CodeRabbit #1270
+// 4873994865). So no single entry hides the others (Alon #1270 4873474493).
 func startGateEntries(states []startgate.PodStatus, budget int) []string {
 	if len(states) == 0 {
 		return nil // the eviction notice alone (abfa2c8, CR6)
 	}
 	more := func(n int) string { return fmt.Sprintf("and %d more", n) }
 	entries := make([][]rune, len(states))
-	keep := make([]int, len(states)) // "ns/name: State" plus the "…"
+	ids := make([][]rune, len(states))   // "ns/name"
+	tails := make([][]rune, len(states)) // ": State"
 	for i, st := range states {
-		keep[i] = utf8.RuneCountInString(fmt.Sprintf("%s/%s: %s", st.Namespace, st.Name, st.State)) + 1
+		ids[i] = []rune(st.Namespace + "/" + st.Name)
+		tails[i] = []rune(": " + string(st.State))
 		entries[i] = []rune(fmt.Sprintf("%s/%s: %s (%s)", st.Namespace, st.Name, st.State, st.Reason))
 	}
-	// cost is entry i's length cut to c.
-	cost := func(i, c int) int { return min(len(entries[i]), max(c, keep[i])) }
+	// least is the shortest cut form of entry i: "…: State".
+	least := func(i int) int { return min(len(entries[i]), 1+len(tails[i])) }
+	// cut is entry i cut to c runes (c >= least(i)).
+	cut := func(i, c int) string {
+		e := entries[i]
+		switch key := len(ids[i]) + len(tails[i]); {
+		case len(e) <= c:
+			return string(e)
+		case key+1 <= c:
+			return string(e[:c-1]) + "…"
+		default:
+			m := c - len(tails[i]) - 1 // the runes of "ns/name" kept
+			head := (m + 1) / 2
+			return string(ids[i][:head]) + "…" + string(ids[i][len(ids[i])-(m-head):]) + string(tails[i])
+		}
+	}
 	for k := min(len(states), startGateStatusLimit); k > 0; k-- {
 		avail := budget - 2*(k-1)
 		if rest := len(states) - k; rest > 0 {
 			avail -= len("; ") + utf8.RuneCountInString(more(rest))
 		}
-		// The longest common cut c that fits (binary search: the total
-		// grows with c).
-		lo, hi, fits := 0, 0, false
+		// The longest common length c that fits (binary search: the
+		// total grows with c).
+		lo, hi, floor, fits := 0, 0, 0, false
 		for i := range k {
-			hi = max(hi, len(entries[i]))
+			hi, floor = max(hi, len(entries[i])), max(floor, least(i))
 		}
 		for lo <= hi {
 			c, total := (lo+hi)/2, 0
 			for i := range k {
-				total += cost(i, c)
+				total += min(len(entries[i]), c)
 			}
 			if total <= avail {
 				lo, fits = c+1, true
@@ -1543,16 +1563,15 @@ func startGateEntries(states []startgate.PodStatus, budget int) []string {
 		for i := range k {
 			whole = whole && len(entries[i]) <= c
 		}
-		if !fits || (c < startGateEntryFloor && !whole) {
+		if k > 1 {
+			floor = max(floor, startGateEntryFloor)
+		}
+		if !fits || (c < floor && !whole) {
 			continue
 		}
 		parts := make([]string, 0, k+1)
 		for i := range k {
-			if n := cost(i, c); n < len(entries[i]) {
-				parts = append(parts, string(entries[i][:n-1])+"…")
-			} else {
-				parts = append(parts, string(entries[i]))
-			}
+			parts = append(parts, cut(i, c))
 		}
 		if rest := len(states) - k; rest > 0 {
 			parts = append(parts, more(rest))

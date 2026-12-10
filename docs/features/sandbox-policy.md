@@ -2286,19 +2286,26 @@ listing them all would name every running container of every marked pod
 after each node-agent start.
 
 Such a pod is listed in `StartGatePods` with state `UngatedStart`, naming
-the first two containers by name (no IDs), then "+N more". That state outranks every other state, `Faulted` included,
-because the container runs whatever a decision (a late handler's included)
-answered, and the pod is never reported as confirmed while it lasts. The
-pod's last decision's state (for example a late handler's `Faulted`) is
-kept in the reason as "last decision", without that decision's own reason,
-which comes back once the state clears. Only a `Synchronize` refusal
-record (FU-N4-1) outranks it.
+the first two containers by name (no IDs), then "+N more". That state
+outranks every other state, `Faulted` included, because the container runs
+whatever a decision (a late handler's included) answered, and the pod is
+never reported as confirmed while it lasts. Only a `Synchronize` refusal
+record (FU-N4-1) outranks it. The pod's last decision's state (for example
+a late handler's `Faulted`) is kept in the reason as "last decision",
+without that decision's own reason. That reason comes back once the state
+clears, unless a newer decision for the pod was recorded meanwhile (a
+create or start through the gate): the pod then shows that newer
+decision's state and reason, or is not listed if it confirmed the pod.
 
 The `StartGatePods` message is bounded (512 runes in all). Its writer
 (`startGateEntries`) names as many pods as fit, up to 20, with every entry
-cut to one common length of at least 48 runes ("…"; a cut entry keeps its
-`namespace/name: State`), then counts the rest as "and N more". No single
-long entry, an `UngatedStart` one included, hides the pods after it.
+longer than one common length cut to exactly that length, then counts the
+rest as "and N more". The common length is at least 48 runes when two pods
+or more are named; one pod is named whenever any cut form of it fits. A cut
+entry keeps its State: the reason is cut first (`ns/name: State (rea…`),
+and a `namespace/name` too long for the length is cut in its middle
+(`ns/na…me: State`). No single long entry, an `UngatedStart` one or one
+with a long namespace and name included, hides the pods after it.
 
 On VMs with containerd closing the plugin on injected per-request closes,
 before this state existed the reconnect listed such a pod in only 3 of 18

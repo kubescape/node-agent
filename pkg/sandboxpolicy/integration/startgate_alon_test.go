@@ -46,18 +46,62 @@ func TestAlonStartGatePodsNamesEveryPod(t *testing.T) {
 	}
 }
 
-// FU-UG (Alon, #1270): with long namespaces and names, a cut entry still
-// keeps its whole "namespace/name: State": the cut takes the reason only.
-// Pods whose names do not all fit whole are counted in "and N more", never
-// named in part.
-func TestAlonStartGatePodsCutKeepsTheName(t *testing.T) {
+// FU-UG (Alon, #1270; CodeRabbit 4873994865): every named entry shows its
+// pod's state, and cut entries are all one common length: an over-long
+// "namespace/name" is cut in the middle, never the State.
+func TestAlonStartGatePodsCutKeepsTheState(t *testing.T) {
 	var states []startgate.PodStatus
 	for i := range 5 {
 		states = append(states, startgate.PodStatus{Namespace: "namespace-" + strings.Repeat("n", 40), Name: fmt.Sprintf("pod-%d-%s", i, strings.Repeat("p", 60)),
 			State: startgate.StateFaulted, Reason: strings.Repeat("reason ", 40), Policies: []types.UID{"p1"}})
 	}
+	msg := cr7Message(t, states, 0)
+	parts := cr7Parts(msg, len(states))
+	cutLen := 0
+	for _, part := range parts {
+		if !strings.HasSuffix(part, " more") && (!strings.Contains(part, ": Faulted") || !strings.HasPrefix(part, "namespace-")) {
+			t.Errorf("entry %q does not show its namespace start and its State", part)
+		}
+		if strings.Contains(part, "…") {
+			if n := utf8.RuneCountInString(part); cutLen == 0 {
+				cutLen = n
+			} else if n != cutLen {
+				t.Errorf("cut entry %q is %d runes, another %d: not one common length", part, n, cutLen)
+			}
+		}
+	}
+	if len(parts) < 2 {
+		t.Fatalf("parts %q", parts)
+	}
+}
+
+// FU-UG (CodeRabbit #1270 4873994865, its repro): a 63-rune namespace and
+// a 243-rune name make a key longer than what the eviction notice leaves.
+// It is cut in the middle, keeping its State, and the short second pod is
+// named too.
+func TestCR7LongKeyHidesNoPod(t *testing.T) {
+	long := startgate.PodStatus{Namespace: strings.Repeat("a", 63), Name: strings.Repeat("b", 243), State: startgate.StateUngatedStart, Reason: "created or started while the gate was disconnected, no start-gate decision: app", Policies: []types.UID{"p1"}}
+	short := startgate.PodStatus{Namespace: "ns", Name: "short", State: startgate.StateFaulted, Reason: "refused", Policies: []types.UID{"p1"}}
+	msg := cr7Message(t, []startgate.PodStatus{long, short}, 3)
+	if !strings.Contains(msg, "ns/short: Faulted") || !strings.Contains(msg, ": UngatedStart") || !strings.Contains(msg, "aaaa") || strings.Contains(msg, " more") {
+		t.Fatalf("both pods are not named: %q", msg)
+	}
+}
+
+// FU-UG (CodeRabbit #1270 4873994865): one pod is placed whenever any cut
+// form of it fits, even below the common-length floor.
+func TestCR7OnePodPlacedBelowTheFloor(t *testing.T) {
+	st := startgate.PodStatus{Namespace: "ns", Name: "pod", State: startgate.StateFaulted, Reason: strings.Repeat("r", 100)}
+	parts := startGateEntries([]startgate.PodStatus{st}, 30)
+	if len(parts) != 1 || !strings.HasPrefix(parts[0], "ns/pod: Faulted") || utf8.RuneCountInString(parts[0]) > 30 {
+		t.Fatalf("parts = %q, want the pod cut to 30 runes", parts)
+	}
+}
+
+func cr7Message(t *testing.T, states []startgate.PodStatus, evicted uint64) string {
+	t.Helper()
 	inner := &captureStatus{}
-	w := startGateStatusWriter{inner: inner, states: func() []startgate.PodStatus { return states }}
+	w := startGateStatusWriter{inner: inner, states: func() []startgate.PodStatus { return states }, evicted: func() uint64 { return evicted }}
 	report := &api.SandboxPolicyNodeStatus{Spec: api.SandboxPolicyNodeStatusSpec{PolicyRef: api.SandboxPolicyReference{Kind: "SandboxPolicy", Name: "p1", UID: "p1"}},
 		Status: &api.NodeStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}}}
 	if err := w.WriteStatus(t.Context(), report); err != nil {
@@ -67,23 +111,19 @@ func TestAlonStartGatePodsCutKeepsTheName(t *testing.T) {
 	if n := utf8.RuneCountInString(msg); n > api.MaxStatusDiagnosticLength {
 		t.Fatalf("message is %d runes, over the bound: %q", n, msg)
 	}
-	named := 0
-	for _, part := range strings.Split(strings.TrimPrefix(msg, "5 pods selected by this policy were not confirmed by the start gate at its last decision: "), "; ") {
-		if strings.HasPrefix(part, "and ") && strings.HasSuffix(part, " more") {
-			continue
+	return msg
+}
+
+// cr7Parts are msg's pod entries and its "and N more" (not the notice).
+func cr7Parts(msg string, n int) []string {
+	body := strings.TrimPrefix(msg, fmt.Sprintf("%d pods selected by this policy were not confirmed by the start gate at its last decision: ", n))
+	var parts []string
+	for _, part := range strings.Split(body, "; ") {
+		if !strings.HasPrefix(part, "the node's start-gate status overflowed") {
+			parts = append(parts, part)
 		}
-		whole := false
-		for _, st := range states {
-			whole = whole || strings.HasPrefix(part, st.Namespace+"/"+st.Name+": Faulted")
-		}
-		if !whole {
-			t.Errorf("entry %q does not keep its namespace/name: State whole", part)
-		}
-		named++
 	}
-	if named == 0 {
-		t.Fatalf("no pod named: %q", msg)
-	}
+	return parts
 }
 
 // FU-UG (abfa2c8, CR6): with no pod of this policy left but entries
