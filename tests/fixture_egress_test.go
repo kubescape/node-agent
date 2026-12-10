@@ -42,6 +42,18 @@ func corefileOverride(corefile, block string) (string, error) {
 	return corefile[:i] + block + corefile[i:], nil
 }
 
+// corefileBackup returns corefile as the backup 28e/28f restore. It refuses
+// a Corefile that still carries fusioncoreCorefileBlock: the allowed case's
+// restore failed, and that block (no fallthrough) would answer fusioncore.ai
+// before their poisoning template, so they would fail on a poisoning check
+// for an unrelated reason, and restore the override afterwards.
+func corefileBackup(corefile string) (string, error) {
+	if strings.Contains(corefile, fusioncoreCorefileBlock) {
+		return "", fmt.Errorf("the Corefile still carries the fusioncore.ai override: allowed_fusioncore_no_alert did not restore CoreDNS")
+	}
+	return corefile, nil
+}
+
 // nslookupAnswers returns the addresses of the answer section of BusyBox or
 // bind nslookup output: the Address lines after the first Name line (the
 // server's own Address line comes before it), in the current form
@@ -88,6 +100,13 @@ func TestFixtureFusioncoreDNS(t *testing.T) {
 	require.Error(t, err, "applied twice")
 	_, err = corefileOverride(".:53 {\n    errors\n}\n", fusioncoreCorefileBlock)
 	require.Error(t, err, "no forward")
+
+	// 28e/28f back up only a Corefile without the override.
+	backup, err := corefileBackup(corefile)
+	require.NoError(t, err)
+	require.Equal(t, corefile, backup)
+	_, err = corefileBackup(got)
+	require.ErrorContains(t, err, "did not restore CoreDNS", "a left-over override")
 
 	// CoreDNS 1.11 and 1.12 with this block, queried by the curl image's
 	// BusyBox nslookup: the A answer only, exit status 0.

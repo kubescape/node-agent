@@ -79,7 +79,7 @@ func stillBlocked(t *testing.T, done <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-done:
-		t.Fatalf("%s returned while the Node read was still in flight", what)
+		t.Fatalf("%s returned while the blocked Node call was still in flight", what)
 	case <-time.After(300 * time.Millisecond):
 	}
 }

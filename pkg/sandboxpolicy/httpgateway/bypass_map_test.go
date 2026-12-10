@@ -62,7 +62,7 @@ func TestBypassLayoutKnownBytes(t *testing.T) {
 	}
 }
 
-// TestBypassMapSpecMatchesObject: once the redirect object declares the bypass map, it must be this one, or its loader cannot adopt the pin.
+// TestBypassMapSpecMatchesObject: the redirect object declares the bypass map (bpf/redirect.bpf.c), and it must be this one, or its loader cannot adopt the pin.
 func TestBypassMapSpecMatchesObject(t *testing.T) {
 	t.Parallel()
 	want := BypassMapSpec()
@@ -75,7 +75,7 @@ func TestBypassMapSpecMatchesObject(t *testing.T) {
 	}
 	got := spec.Maps[MapBypass]
 	if got == nil {
-		t.Skip("the redirect object does not declare the bypass map yet; the writer creates the pin")
+		t.Fatal("the redirect object does not declare the bypass map")
 	}
 	if got.Type != want.Type || got.KeySize != want.KeySize || got.ValueSize != want.ValueSize || got.MaxEntries != want.MaxEntries || got.Flags != want.Flags {
 		t.Errorf("object's bypass map %v differs from BypassMapSpec %v", got, want)
