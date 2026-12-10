@@ -2151,15 +2151,44 @@ func (p *Plugin) drop(uid types.UID) {
 }
 
 // Status returns the pods with a start-gate state, sorted by namespace and
-// name. A pod whose every section was Confirmed is not listed.
+// name. A pod whose every section was Confirmed is not listed. A pod with
+// a sandbox that Synchronize recorded refused is listed Faulted with the
+// record's reason while the record exists, whatever a handler of another
+// of its sandboxes wrote or dropped since (FU-N4-1): its creates there stay
+// refused. The records are read first and alone (heldMu), then the status
+// (statusMu): no lock is taken under the other.
 func (p *Plugin) Status() []PodStatus {
+	p.heldMu.Lock()
+	recorded := make(map[types.UID]PodStatus, len(p.syncRefused))
+	for _, id := range slices.Sorted(maps.Keys(p.syncRefused)) {
+		r := p.syncRefused[id]
+		if r.pod == nil {
+			continue
+		}
+		uid := types.UID(r.pod.GetUid())
+		if _, ok := recorded[uid]; ok {
+			continue
+		}
+		policies := make([]types.UID, 0, len(r.class.Policies))
+		for _, pol := range r.class.Policies {
+			policies = append(policies, pol.UID)
+		}
+		recorded[uid] = PodStatus{UID: uid, Namespace: r.pod.GetNamespace(), Name: r.pod.GetName(), State: StateFaulted, Reason: syncRefusedStatus(r.reason), Policies: policies}
+	}
+	p.heldMu.Unlock()
 	p.statusMu.Lock()
-	out := make([]PodStatus, 0, len(p.status))
-	for _, s := range p.status {
+	out := make([]PodStatus, 0, len(p.status)+len(recorded))
+	for uid, s := range p.status {
+		if _, ok := recorded[uid]; ok {
+			continue
+		}
 		s.Policies = slices.Clone(s.Policies)
 		out = append(out, s)
 	}
 	p.statusMu.Unlock()
+	for _, s := range recorded {
+		out = append(out, s)
+	}
 	slices.SortFunc(out, func(a, b PodStatus) int {
 		return strings.Compare(a.Namespace+"/"+a.Name+"/"+string(a.UID), b.Namespace+"/"+b.Name+"/"+string(b.UID))
 	})

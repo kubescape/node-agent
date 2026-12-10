@@ -2017,8 +2017,14 @@ sandbox is refused with the recorded reason ("its sandbox was refused at
 Synchronize (delete the pod to retry)"). That holds even if the pod would be
 admitted now, for example after the fence became active or the pod became
 exempt: the gate does not judge what such a sandbox holds, so it fails
-closed. While the record exists, the pod stays `Faulted`, whatever a later
-`Synchronize` classifies, and the cgroup of the sandbox is not proven at
+closed. While the record exists, the pod stays `Faulted` with the record's
+reason, whatever a later `Synchronize` classifies and whatever a handler of
+another sandbox of the pod writes or drops since (`Plugin.Status` lists
+every recorded pod that way). A record outlives its sandbox when the
+runtime removed it while the plugin was away: the pod is then listed
+`Faulted` until a registering `Synchronize` no longer lists the sandbox and
+drops the record. That is the record's own state, so the listing is
+honest. The cgroup of the sandbox is not proven at
 any `Synchronize`. Deleting the pod clears the record; the new sandbox is
 judged at `RunPodSandbox` as usual. A late `Synchronize` of an older
 connection, after a newer one committed, fails: it records, prunes and
@@ -2094,6 +2100,34 @@ Unknown) container, of the dead sandbox's own or any other sandbox's, or
 in a dead sibling's pause cgroup. A sandbox or container that starts
 after the listing is not accounted for either: that `Synchronize` fails
 (D10(a)), and the next registration's listing names it.
+
+**Census limits (FU-N4-1).** Each limit below either fails closed or lies
+outside the gate's threat model. None is relaxed:
+- The walk reads `cgroup.procs` one cgroup at a time. A task that moves
+  during the walk from a cgroup not yet read into one already read is not
+  seen. No task moves within a pod cgroup in normal operation. A task
+  enters a cgroup of the pod only by a fork within its own cgroup, or as
+  part of a sandbox or container that starts after the listing, which the
+  census does not account for (D10(a)). So the walk is not repeated: a
+  second walk would also fail live pods whose tasks fork or exit between
+  the walks.
+- A task that a host-privileged process (or a privileged container writing
+  to another cgroup's `cgroup.procs`) moved out of the pod cgroup is not
+  seen. That is the trust boundary of D1's container-in-pod-cgroup shape
+  too, and host root defeats the gate anyway.
+- A zombie that `cgroup.procs` still lists counts as a task: a spurious
+  D10(a) at worst, which `Run`'s backoff retries. Zombies are not filtered
+  through `/proc`, since that would add a race and admit more.
+- A dead sandbox's pod cgroup, when the gate knows no cgroup ID for it, is
+  the path its `CgroupParent` names, with no inode check. The name holds
+  the pod UID, which is never reused, and a missing parent proves nothing.
+- The allowed cgroups of listed containers and live sibling sandboxes are
+  matched by path within one walk, not by inode (NRI passes no cgroup IDs
+  for them). The walk resolves them beneath the inode-checked pod cgroup
+  with no symlinks. Defeating that takes a cgroup rename or a task move by
+  host root or a privileged container.
+- A tree more than 32 levels below the pod cgroup fails the census
+  (D10(a)).
 
 **Status.** The start-gate status writer adds, to every policy's node report
 that is not `Off`:
