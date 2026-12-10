@@ -197,18 +197,20 @@ func (r *startGateReporter) tick(ctx context.Context, now time.Time) {
 // stale StartGateNodeLabel an earlier run left, best effort.
 func (s *Service) startStartGateReporting(ctx context.Context) {
 	if _, ok := s.startGateConn(); ok {
-		go s.watchStartGate(ctx, func() startgate.ConnStatus {
-			st, _ := s.startGateConn()
-			return st
+		s.reportWG.Go(func() {
+			s.watchStartGate(ctx, func() startgate.ConnStatus {
+				st, _ := s.startGateConn()
+				return st
+			})
 		})
 		return
 	}
 	if s.nodeStartGateLabel != "" {
-		go s.removeStaleStartGateLabel(ctx)
+		s.reportWG.Go(func() { s.removeStaleStartGateLabel(ctx) })
 	}
 	if t := s.newStartupTaint(); t != nil {
 		logStartupTaintGateOff(t.key)
-		go s.removeStaleStartupTaint(ctx, t)
+		s.reportWG.Go(func() { s.removeStaleStartupTaint(ctx, t) })
 	}
 }
 

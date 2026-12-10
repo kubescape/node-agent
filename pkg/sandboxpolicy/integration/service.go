@@ -284,6 +284,11 @@ type Service struct {
 	gatewayMeshPods atomic.Pointer[meshPods]
 	// gatewayWG tracks the gateway startup retries.
 	gatewayWG sync.WaitGroup
+	// reportWG tracks the start gate's reporting goroutines
+	// (startStartGateReporting): they end with the run context, a label
+	// patch or taint removal in flight within its 10 s bound. Close joins
+	// them.
+	reportWG sync.WaitGroup
 	// gatewayInputsVal reads the nameservers and the API server's addresses for bypass entries.
 	gatewayInputsOnce sync.Once
 	gatewayInputsVal  *gatewayInputs
@@ -2258,6 +2263,19 @@ func (s *Service) Close(ctx context.Context) error {
 	// values as they are; an uninstall removes the pins just below. The
 	// startup retries end with the run context, cancelled above.
 	s.gatewayWG.Wait()
+	// The gate's reporting ends with the run context too; a label patch or
+	// taint removal in flight ends within its 10 s bound. Joined so none
+	// outlives Close, but only until ctx ends: it is reporting only.
+	reported := make(chan struct{})
+	go func() {
+		s.reportWG.Wait()
+		close(reported)
+	}()
+	select {
+	case <-reported:
+	case <-ctx.Done():
+		s.report(fmt.Errorf("sandbox start gate reporting still running at the shutdown deadline (continuing shutdown): %w", ctx.Err()))
+	}
 	if manager := s.gateway.Swap(nil); manager != nil {
 		manager.Close()
 	}
