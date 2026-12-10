@@ -1231,7 +1231,10 @@ func Test_21_AlertOnPartialThenLearnNetworkTest(t *testing.T) {
 		containerName = "curl"
 		subjectIP     = "1.1.1.1"
 		canaryDomain  = "fusioncore.ai"
-		fusioncoreIP  = "162.0.217.171"
+		// fusioncoreIP is only listed, never connected to: Test_21 only looks
+		// canaryDomain up (nslookup, the R0005 reload canary), so the
+		// domain's current public addresses do not matter here.
+		fusioncoreIP = "162.0.217.171"
 	)
 	port80 := int32(80)
 
@@ -2955,7 +2958,8 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 		cm, err := k8sClient.KubernetesClient.CoreV1().
 			ConfigMaps("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
 		require.NoError(t, err, "get coredns configmap")
-		originalCorefile := cm.Data["Corefile"]
+		originalCorefile, err := corefileBackup(cm.Data["Corefile"])
+		require.NoError(t, err, "back up the Corefile")
 
 		restartAndWaitCoreDNS := func() {
 			deploy, err := k8sClient.KubernetesClient.AppsV1().
@@ -3076,7 +3080,8 @@ func Test_28_UserDefinedNetworkNeighborhood(t *testing.T) {
 		cm, err := k8sClient.KubernetesClient.CoreV1().
 			ConfigMaps("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
 		require.NoError(t, err, "get coredns configmap")
-		originalCorefile := cm.Data["Corefile"]
+		originalCorefile, err := corefileBackup(cm.Data["Corefile"])
+		require.NoError(t, err, "back up the Corefile")
 
 		restartAndWaitCoreDNS := func() {
 			deploy, err := k8sClient.KubernetesClient.AppsV1().

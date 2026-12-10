@@ -1390,8 +1390,8 @@ func (s *Service) bindPodPlans(ctx context.Context, scheduled []sandboxpolicy.Bi
 		// From the pod cgroup lookup to afterBind, no pod gate worker writes
 		// (podGate.writeMu): a release or a new sandbox's mark decided
 		// meanwhile is written after this snapshot, never under it.
-		gate.writeMu.Lock()
-		unlock = sync.OnceFunc(gate.writeMu.Unlock)
+		gate.lockRefresh()
+		unlock = sync.OnceFunc(gate.unlockRefresh)
 		defer unlock()
 	}
 	binder := s.backend.(sandboxpolicy.PodBinder)

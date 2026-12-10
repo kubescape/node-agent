@@ -394,7 +394,7 @@ func TestS8aExecFailurePerContainer(t *testing.T) {
 	if err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app")); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.RemovePodSandbox(t.Context(), testPod("sb7")); err != nil {
+	if err := p.removePodSandbox(t.Context(), testPod("sb7")); err != nil {
 		t.Fatal(err)
 	}
 	if st, listed := statusOf(p, "pod-uid"); listed {

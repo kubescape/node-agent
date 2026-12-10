@@ -700,7 +700,7 @@ func TestS5NoContextErrorIsWrapped(t *testing.T) {
 			t.Fatalf("%v: run admitted", cause)
 		}
 		noFatal(t, err)
-		err = p.RemovePodSandbox(t.Context(), testPod("sb7"))
+		err = p.removePodSandbox(t.Context(), testPod("sb7"))
 		if err == nil {
 			t.Fatalf("%v: the release error was dropped", cause)
 		}
@@ -733,7 +733,7 @@ func TestS5NoContextErrorIsWrapped(t *testing.T) {
 	noFatal(t, err)
 	_, _, err = p.CreateContainer(ctx, testPod("sb7"), testContainer("app"))
 	noFatal(t, err)
-	err = p.RemovePodSandbox(ctx, testPod("sb7"))
+	err = p.removePodSandbox(ctx, testPod("sb7"))
 	noFatal(t, err)
 	_, err = p.Synchronize(ctx, nil, nil)
 	noFatal(t, err)
@@ -886,7 +886,7 @@ func TestS5RemovePodSandboxReleases(t *testing.T) {
 	if len(p.Status()) != 1 {
 		t.Fatalf("status %v", p.Status())
 	}
-	if err := p.RemovePodSandbox(t.Context(), testPod("sb9")); err != nil {
+	if err := p.removePodSandbox(t.Context(), testPod("sb9")); err != nil {
 		t.Fatal(err)
 	}
 	if g.count("Release sb9 9") != 1 || len(p.Status()) != 0 {

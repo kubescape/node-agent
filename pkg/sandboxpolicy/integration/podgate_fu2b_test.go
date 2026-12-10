@@ -62,13 +62,14 @@ func TestRefreshMergeBindWindowIsClosed(t *testing.T) {
 }
 
 // drainParkedOnWriteMu reports whether a worker of gate g (podGate.drain,
-// whose receiver the traceback prints) is blocked in writeMu.RLock.
+// whose receiver the traceback prints) is blocked in writeMu.RLock, or polls
+// for it in readLock (a refuseBusy job: fu1270 overrun r2).
 func drainParkedOnWriteMu(g *podGate) bool {
 	buf := make([]byte, 1<<22)
 	buf = buf[:runtime.Stack(buf, true)]
 	self := fmt.Sprintf("(*podGate).drain(%p", g)
 	for _, stack := range strings.Split(string(buf), "\n\n") {
-		if strings.Contains(stack, self) && strings.Contains(stack, "(*RWMutex).RLock") {
+		if strings.Contains(stack, self) && (strings.Contains(stack, "(*RWMutex).RLock") || strings.Contains(stack, "(*podGate).readLock")) {
 			return true
 		}
 	}

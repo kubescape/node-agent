@@ -24,7 +24,7 @@ func TestR1176RemovePodSandboxWithNoBudgetStillReleases(t *testing.T) {
 	g := &fakeGate{classes: []sandboxpolicy.PodClassification{sel(true)}, marks: [][]sandboxpolicy.PodSectionResult{ok()}}
 	var alerts []Alert
 	p := configured(t, g, &alerts)
-	err := p.RemovePodSandbox(underMargin(t), testPod("sb9"))
+	err := p.removePodSandbox(underMargin(t), testPod("sb9"))
 	if err == nil || !strings.Contains(err.Error(), "release queued") {
 		t.Fatalf("RemovePodSandbox with no budget: %v, want the timing error", err)
 	}
@@ -41,7 +41,7 @@ func TestR1176RemovePodSandboxKeepsASurvivorsStatus(t *testing.T) {
 	var alerts []Alert
 	p := configured(t, g, &alerts)
 	p.setStatus(testPod("sb1"), sel(true), StatePending, "admitted on a pending mark")
-	if err := p.RemovePodSandbox(t.Context(), testPod("sb2")); err != nil {
+	if err := p.removePodSandbox(t.Context(), testPod("sb2")); err != nil {
 		t.Fatal(err)
 	}
 	if len(p.Status()) != 1 {
@@ -50,7 +50,7 @@ func TestR1176RemovePodSandboxKeepsASurvivorsStatus(t *testing.T) {
 	g.mu.Lock()
 	g.survivor, g.releaseErr = false, context.DeadlineExceeded
 	g.mu.Unlock()
-	if err := p.RemovePodSandbox(t.Context(), testPod("sb1")); err == nil {
+	if err := p.removePodSandbox(t.Context(), testPod("sb1")); err == nil {
 		t.Fatal("setup: the failed release was not reported")
 	}
 	if len(p.Status()) != 0 {

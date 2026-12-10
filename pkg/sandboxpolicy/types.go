@@ -294,6 +294,14 @@ type PodBinder interface {
 // refused. It is returned, never skipped silently.
 var ErrStaleSequence = errors.New("stale sequence: a newer classification wrote this pod's mark")
 
+// ErrSectionStarting: the section's node instance is starting (a cold start
+// or a replacement: gadget init, attach, publish) and holds the section's
+// lock, so PodGate.MarkPod or PodGate.EnsurePodBound did not wait for it and
+// wrote nothing. A start can outlast any handler's work budget; the caller
+// refuses the pod (fail closed: nothing is marked or bound) and the runtime
+// retries the create. ConfirmPod answers Faulted with this reason.
+var ErrSectionStarting = errors.New("section instance starting; retry")
+
 // ErrPolicyEntry: the pod cgroup already holds an entry on a policy slot
 // that a previous run left (adopted), of a class at least as strict as the
 // plan asks; or a previous run's Strict pending mark (adopted) that an Audit

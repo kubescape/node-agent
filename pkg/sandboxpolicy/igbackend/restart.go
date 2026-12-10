@@ -583,6 +583,7 @@ func (b *nodeOwner[C]) settleWithoutPlan() error {
 	if len(kept) == 0 {
 		b.pins.adopted = map[uint32]enforcement.PinnedSlot{}
 		b.pins.settled = true
+		b.adoptedClear.Store(true)
 		logger.L().Info("sandbox " + b.section.name + " settled after restart: no policy uses the section")
 	}
 	return errors.Join(errs...)
@@ -685,6 +686,7 @@ func (b *nodeOwner[C]) settleAdopted(keep func(cgroup uint64, slot uint32, stric
 	b.pins.old = kept
 	if !b.pins.settled && len(kept) == 0 && len(b.pins.adopted) == 0 {
 		b.pins.settled = true
+		b.adoptedClear.Store(true)
 		logger.L().Info("sandbox " + b.section.name + " settled after restart")
 	}
 	return errors.Join(append(errs, b.writeManifest())...)
@@ -879,6 +881,7 @@ func (b *nodeOwner[C]) settleOldSets(past bool) error {
 	b.pins.old = kept
 	if len(kept) == 0 && len(b.pins.adopted) == 0 && !b.pins.settled {
 		b.pins.settled = true
+		b.adoptedClear.Store(true)
 		logger.L().Info("sandbox " + b.section.name + " settled after restart: every old set is covered")
 	}
 	return errors.Join(errs...)
@@ -1090,7 +1093,15 @@ func (b *nodeOwner[C]) holds(cgroup uint64) bool {
 // is an error, without the read (Copilot #1176 4810874483). With no old set
 // left to read, it does no I/O.
 func (b *nodeOwner[C]) AdoptedPending(cgroupID uint64, deadline time.Time) (bool, error) {
+	if b.adoptedClear.Load() {
+		// Settled: no previous run's mark can remain (the answer under mu
+		// would be false, nil too), so a start never refuses this.
+		return false, nil
+	}
 	if !b.lockBy(deadline) {
+		if b.starting.Load() {
+			return false, fmt.Errorf("%s: a previous run's pending marks were not read: %w", b.section.name, sandboxpolicy.ErrSectionStarting)
+		}
 		return false, fmt.Errorf("%s: busy until the work deadline: a previous run's pending marks were not read", b.section.name)
 	}
 	defer b.mu.Unlock()
@@ -1160,11 +1171,17 @@ func (b *nodeOwner[C]) AdoptedPending(cgroupID uint64, deadline time.Time) (bool
 // lockBy takes mu, trying until deadline at most (a passed deadline: one
 // try); false when it did not. It polls TryLock with a backoff of 1 ms up
 // to lockPollMax, so nothing waits on mu after it returns: no parked waiter
-// or goroutine outlives a timed-out call (Copilot #1176 4810874456).
+// or goroutine outlives a timed-out call (Copilot #1176 4810874456). It
+// gives up at once while an instance start holds mu (starting, as
+// lockUnlessStarting): a start can outlast any handler's work budget.
 func (b *nodeOwner[C]) lockBy(deadline time.Time) bool {
 	for pause := time.Millisecond; ; pause = min(2*pause, lockPollMax) {
 		if b.mu.TryLock() {
 			return true
+		}
+		if b.starting.Load() {
+			b.startRefused.Add(1)
+			return false
 		}
 		left := time.Until(deadline)
 		if left <= 0 {

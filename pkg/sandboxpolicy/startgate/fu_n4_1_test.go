@@ -174,7 +174,7 @@ func TestFUN41RecordedSandboxCreateRefused(t *testing.T) {
 		t.Fatalf("the recorded sandbox was marked %d times", n)
 	}
 	// Removed: the record goes.
-	if err := p.RemovePodSandbox(t.Context(), testPod("sb2")); err != nil {
+	if err := p.removePodSandbox(t.Context(), testPod("sb2")); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := p.syncRefusedReason("sb2"); ok {
@@ -315,7 +315,7 @@ func TestFUN41RecordedCgroupNeverProven(t *testing.T) {
 			if heldCgroup != 2 {
 				t.Fatalf("held[sb2] = %d, want its cgroup 2", heldCgroup)
 			}
-			if err := p.RemovePodSandbox(t.Context(), fuN41Pod("sb2")); err != nil {
+			if err := p.removePodSandbox(t.Context(), fuN41Pod("sb2")); err != nil {
 				t.Fatal(err)
 			}
 			if n := g.count("Reprove 5 sb2 2"); n != 1 {
@@ -408,7 +408,7 @@ func TestFUN41RecordedPodStaysFaulted(t *testing.T) {
 			}
 			// Removed: the status goes with the record (the pod's last
 			// sandbox).
-			if err := p.RemovePodSandbox(t.Context(), fuN41Pod("sb2")); err != nil {
+			if err := p.removePodSandbox(t.Context(), fuN41Pod("sb2")); err != nil {
 				t.Fatal(err)
 			}
 			if faultedWith(p, "sb2-uid", "") {

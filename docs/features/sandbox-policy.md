@@ -1777,6 +1777,84 @@ timeout, 2 s by default, minus a 250 ms reply margin). The shared exec node is
 started when node-agent starts, before the plugin registers, so the first
 bind does not pay its BPF load (several seconds).
 
+**A section instance start never holds a handler.** A privilege, network or
+file section starts its node instance (gadget init, LSM attaches, publish)
+under the section's lock: the first one when the first policy of that section
+arrives, and again to replace an instance that is not ready. That took 1.6 to
+2.6 s on the VMs measured, longer than the work budget. While a start holds
+the lock, these handler steps do not wait for it:
+- the pod mark (`RunPodSandbox`, and the marks of `Synchronize`), the create
+  bind and the unmark answer at once with `section instance starting; retry`
+  (`sandboxpolicy.ErrSectionStarting`) and write nothing: a refused unmark
+  keeps the mark, which keeps denying. The read-back is `Faulted` with that
+  reason;
+- the handler refuses the pod with that reason, in milliseconds, so it does
+  not wait for its work deadline and does not overrun the runtime's timeout.
+  A refused mark reads "not marked: strict section file: mark failed: file:
+  section instance starting; retry"; a refused create bind begins with
+  "refused: not confirmed: start gate: the bind was not tried: section
+  instance starting; retry" and goes on with one line per section that
+  answered so. An Audit pod is refused too (D3(a));
+- the kubelet retries the create, and the retry after the start is marked
+  and bound as usual;
+- a `Synchronize` whose marks meet a start fails at once (D10(a): the plugin
+  does not register) where it could wait for the start before. The plugin
+  reconnects after 1 s (doubling up to 30 s), and with `required_plugins` the
+  runtime refuses creates until it has registered (fail closed).
+
+The handler's read of a previous run's pending marks (`AdoptedPending`, asked
+for Unselected, exempt and no-section containers too) answers without the
+section's lock once restart survival has settled (no previous run's mark can
+remain), so a start does not refuse those containers. Before it settles, right
+after a node-agent restart, the read errs at once with that reason during a
+start, and every such container on the node is refused until the start ends.
+
+Known limit: on a node without restart survival (no host bpffs pin root),
+restart survival never settles, so that lock-free answer is never enabled.
+There, pods that no policy selects and exempt pods are refused with
+`ErrSectionStarting` for the length of each section's instance cold start,
+though the answer under the lock would admit them. This fails closed and is
+retriable: the kubelet retries the sandbox or container, and the retry after
+the start is admitted.
+
+The exec bind at `StartContainer` (`Controller.BindStarting`) takes the
+controller lock with its work deadline; while any section's instance start
+holds that section's lock, it gives up at once with the same reason instead
+(a Reconcile, or a section `Replace`, that holds the controller lock may be
+waiting for the start), and the container is refused as for any failed bind.
+
+A refresh's pod bind holds the gate's write lock from its pod cgroup lookup to
+the end of the bind, and that bind may wait for a start. A mark, create-bind
+or unmark job that finds the write lock wanted or held refuses at once with
+"start gate: a refresh's pod bind holds the gate's write lock: section
+instance starting; retry" while a section's instance start is running, and
+otherwise waits for the refresh as before (bounded by the handler's work
+deadline). A release is never refused: the handler waits for it as before,
+but once 100 ms have passed it stops waiting while a section's instance
+start is running and answers "release queued, not awaited". The release
+still runs: the sandbox is already tombstoned and released, and the
+pod's jobs run in order, so a later mark of the pod runs after it. A mark,
+create-bind or unmark job that is still queued behind another job of its pod
+(such as that release) 100 ms after its handler began waiting, while a
+section's instance start is running, is taken off the queue without running
+and refused with "start gate: queued behind another job of the pod during a
+start, not run: section instance starting; retry", so it does not wait for
+its work deadline either.
+
+Nothing is admitted on any of these refusals: a pod that was not marked or
+bound is refused, as for any failed mark, and a refused job calls no backend.
+A call that finds the section's lock held by anything other than a start
+waits for it as before. Logs:
+- each handler wait ("sandbox start gate wait": the job, how long it waited,
+  why it stopped, and its `stage`, still queued or running its backend call)
+  at debug level, or at info from 500 ms;
+- each start ("instance start held the section lock": how long, and how many
+  pod gate calls it refused) at info from 500 ms or with a refusal;
+- each refresh's hold of the write lock ("refresh held the write lock": how
+  long, how many jobs it refused, and the total) at info from 100 ms or with
+  a refusal. How long an ordinary refresh holds it is not measured yet; this
+  log measures it.
+
 **Outcomes.**
 
 | Pod | Bind confirmed | Bind refused, failed or past the deadline |
@@ -2022,8 +2100,14 @@ sandbox is refused with the recorded reason ("its sandbox was refused at
 Synchronize (delete the pod to retry)"). That holds even if the pod would be
 admitted now, for example after the fence became active or the pod became
 exempt: the gate does not judge what such a sandbox holds, so it fails
-closed. While the record exists, the pod stays `Faulted`, whatever a later
-`Synchronize` classifies, and the cgroup of the sandbox is not proven at
+closed. While the record exists, the pod stays `Faulted` with the record's
+reason, whatever a later `Synchronize` classifies and whatever a handler of
+another sandbox of the pod writes or drops since (`Plugin.Status` lists
+every recorded pod that way). A record outlives its sandbox when the
+runtime removed it while the plugin was away: the pod is then listed
+`Faulted` until a registering `Synchronize` no longer lists the sandbox and
+drops the record. That is the record's own state, so the listing is
+honest. The cgroup of the sandbox is not proven at
 any `Synchronize`. Deleting the pod clears the record; the new sandbox is
 judged at `RunPodSandbox` as usual. A late `Synchronize` of an older
 connection, after a newer one committed, fails: it records, prunes and
@@ -2100,6 +2184,34 @@ in a dead sibling's pause cgroup. A sandbox or container that starts
 after the listing is not accounted for either: that `Synchronize` fails
 (D10(a)), and the next registration's listing names it.
 
+**Census limits (FU-N4-1).** Each limit below either fails closed or lies
+outside the gate's threat model. None is relaxed:
+- The walk reads `cgroup.procs` one cgroup at a time. A task that moves
+  during the walk from a cgroup not yet read into one already read is not
+  seen. No task moves within a pod cgroup in normal operation. A task
+  enters a cgroup of the pod only by a fork within its own cgroup, or as
+  part of a sandbox or container that starts after the listing, which the
+  census does not account for (D10(a)). So the walk is not repeated: a
+  second walk would also fail live pods whose tasks fork or exit between
+  the walks.
+- A task that a host-privileged process (or a privileged container writing
+  to another cgroup's `cgroup.procs`) moved out of the pod cgroup is not
+  seen. That is the trust boundary of D1's container-in-pod-cgroup shape
+  too, and host root defeats the gate anyway.
+- A zombie that `cgroup.procs` still lists counts as a task: a spurious
+  D10(a) at worst, which `Run`'s backoff retries. Zombies are not filtered
+  through `/proc`, since that would add a race and admit more.
+- A dead sandbox's pod cgroup, when the gate knows no cgroup ID for it, is
+  the path its `CgroupParent` names, with no inode check. The name holds
+  the pod UID, which is never reused, and a missing parent proves nothing.
+- The allowed cgroups of listed containers and live sibling sandboxes are
+  matched by path within one walk, not by inode (NRI passes no cgroup IDs
+  for them). The walk resolves them beneath the inode-checked pod cgroup
+  with no symlinks. Defeating that takes a cgroup rename or a task move by
+  host root or a privileged container.
+- A tree more than 32 levels below the pod cgroup fails the census
+  (D10(a)).
+
 **Status.** The start-gate status writer adds, to every policy's node report
 that is not `Off`:
 
@@ -2126,6 +2238,102 @@ that is not `Off`:
   a stop report keeps its `AgentStopping` Ready. An Audit policy gets only the
   condition. The Strict demotion is node-wide: it does not wait for a pod to be
   selected, since the next pod created would start without the gate.
+
+**Pods created or started ungated (`UngatedStart`).** A pod whose container the
+runtime created while the gate was not connected stays visible after the
+gate reconnects. The `Connecting` window above is one case. Another is any
+handler (`RunPodSandbox`, `CreateContainer` or `StartContainer`) that
+overran the runtime's request timeout: containerd then closes the plugin
+and creates and starts the container without it (NRI treats the timeout
+as fatal for the plugin, not for the request). The pod whose request
+overran is exactly such a pod, and `Synchronize` enforces it again only
+after the reconnect. At a registering
+`Synchronize`, every listed container of a Selected pod that the gate marks
+counts as created or started ungated when two things hold (a container
+the runtime lists as created but not started counts too, until the kubelet
+removes it):
+- this plugin instance did not decide it: a container the runtime lists as
+  created needs its `CreateContainer` (or `StartContainer`) decided, and any
+  other (running, or of an unknown state) its `StartContainer`. A create
+  decided in time says nothing of a start the runtime made after the
+  connection was lost. A decision counts only when the plugin can tell
+  the answer was not lost: the container was admitted, on the connection
+  that delivered the request (not a newer one the plugin made since), and
+  the decision was recorded at least 250 ms (`ReturnMargin`) before the
+  runtime's request timeout (the runtime's timer starts first) and at
+  least `ReturnMargin` before the plugin saw that connection's loss (when
+  it starts handling the loss, not when that handling ends). The
+  last rule covers a reply still in flight when the runtime closes the
+  plugin for another request's overrun: the runtime drops it, and the
+  plugin sees the close only after. A handler that stopped waiting, answered late, lost its
+  connection, or refused a container that runs anyway decided nothing, and
+  a `StartContainer` that did not count voids its `CreateContainer`'s
+  decision (the runtime then started the container without the start's
+  checks); that void reaches only a decision of the start's own connection
+  or an older one, never a newer connection's. The one case left undetected is a reply dropped by such a
+  close that the plugin notices more than `ReturnMargin` after recording
+  it;
+- the runtime created it after the plugin instance started (NRI's
+  `CreatedAt`). A container with no creation time (0) is not judged: it is
+  never listed `UngatedStart`, and nothing claims it gated either; its
+  pod keeps whatever state its decisions gave it.
+
+This state needs a runtime that fills NRI's `CreatedAt`: containerd v2.3 or
+later (checked in the v2.3.4, v2.3.6, v2.3.7 and v2.4.1–v2.4.3 sources;
+v2.2.10 and earlier, and 1.7, never set it). On an older containerd no
+container has a creation time, so `UngatedStart` is never reported:
+listing them all would name every running container of every marked pod
+after each node-agent start.
+
+Such a pod is listed in `StartGatePods` with state `UngatedStart`, naming
+the first two containers by name (no IDs), then "+N more". That state
+outranks every other state, `Faulted` included, because the container runs
+whatever a decision (a late handler's included) answered, and the pod is
+never reported as confirmed while it lasts. Only a `Synchronize` refusal
+record (FU-N4-1) outranks it. The pod's last decision's state (for example
+a late handler's `Faulted`) is kept in the reason as "last decision",
+without that decision's own reason. That reason comes back once the state
+clears, unless a newer decision for the pod was recorded meanwhile (a
+create or start through the gate): the pod then shows that newer
+decision's state and reason, or is not listed if it confirmed the pod. The
+reason is also lost if the pod's stored entry was evicted meanwhile (the
+status map keeps at most 4096 pods and evicts the oldest, counted in the
+eviction notice): the pod stays `UngatedStart`, without the "last
+decision" suffix, and nothing comes back when the state clears.
+
+The `StartGatePods` message is bounded (512 runes in all). Its writer
+(`startGateEntries`) names as many pods as fit, up to 20, with every entry
+longer than one common length cut to exactly that length, then counts the
+rest as "and N more". The common length is at least 48 runes when two pods
+or more are named; one pod is named whenever any cut form of it fits. A cut
+entry keeps its State: the reason is cut first (`ns/name: State (rea…`),
+and a `namespace/name` too long for the length is cut in its middle
+(`ns/na…me: State`). So a long entry, an `UngatedStart` one or one with a
+long namespace and name included, never hides every pod. It can still move
+pods into the count: when two or more pods are named, each entry gets at
+least 48 runes, so a tight budget names fewer pods than would fit whole,
+and the rest are counted in "and N more".
+
+On VMs with containerd closing the plugin on injected per-request closes,
+before this state existed the reconnect listed such a pod in only 3 of 18
+cases (as that late `Faulted`); in the others the handler had run before
+the pod informer knew the pod (`UnknownPod`) and nothing was listed.
+
+The state clears for a container when any of these happens:
+- a container of the same name is created or started through the gate (the
+  kubelet re-creates it, or starts a container created while away);
+- the container is removed;
+- a registering `Synchronize` no longer lists it (it exited).
+
+It clears for the whole pod when its last sandbox goes, or when it becomes
+Unselected, as a handler of the connection whose `Synchronize` recorded it
+(or a newer one) sees it: a handler of a request an older connection
+delivered does not clear it, however late it runs. A later `Synchronize`
+that finds the pod still Selected but no longer marked (no section a pod
+mark holds now, or refused) keeps it: nothing but the events above clears
+it. A stale `Synchronize` changes none of it. A container created
+before this node-agent process started is not judged: that is the
+documented gap of pods created while node-agent is down.
 
 The runtime is NRI `Configure`'s name and version while connected, otherwise
 the Node's `status.nodeInfo.containerRuntimeVersion` (read when node-agent
