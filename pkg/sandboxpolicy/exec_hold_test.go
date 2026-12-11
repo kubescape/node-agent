@@ -102,19 +102,27 @@ func holdSetup(t *testing.T, grace time.Duration, objects ...runtime.Object) (*C
 	return c, routes, writer, client, clock
 }
 
-// discover is a snapshot that applies the controller's selector, as
-// integration discovery does: a container no policy selects (and that no
-// hold keeps) is not in it.
+// discover is a snapshot that applies the controller's selector as
+// integration discovery does without the fence census (snapshotBindings):
+// to the running container's API metadata, before its runtime identity is
+// known. A container no policy selects (and that no hold keeps) is not in
+// it.
 func discover(bindings ...Binding) func(context.Context, func(Binding) bool) ([]Binding, error) {
 	return func(_ context.Context, selected func(Binding) bool) ([]Binding, error) {
 		var out []Binding
 		for _, b := range bindings {
-			if selected(b) {
+			if selected(apiMetadata(b)) {
 				out = append(out, b)
 			}
 		}
 		return out, nil
 	}
+}
+
+// apiMetadata is b as snapshotBindings selects it: the pod's and
+// container's API metadata, no runtime identity.
+func apiMetadata(b Binding) Binding {
+	return Binding{PodUID: b.PodUID, KubeletPodUID: b.KubeletPodUID, Namespace: b.Namespace, PodName: b.PodName, ContainerName: b.ContainerName, Kind: b.Kind, PodLabels: b.PodLabels, NamespaceLabels: b.NamespaceLabels}
 }
 
 // createPolicy creates p, as a re-created object with a new UID.
@@ -663,5 +671,238 @@ func TestExecHoldRetriesFenceAfterWithdrawal(t *testing.T) {
 	}
 	if execBackend.withdrawals != 1 || network.withdrawals != 0 || len(network.plans[key].Policies) != 1 {
 		t.Fatalf("retry withdrew more than the fence step: exec %d, network %d %+v", execBackend.withdrawals, network.withdrawals, network.plans[key])
+	}
+}
+
+// Discovery keeps a held container by its API metadata (no runtime
+// identity yet), and only the held one: a restarted container of the same
+// pod and name (a new cgroup) is not kept by the full-identity test.
+func TestExecHoldKeeperMatchesAPIMetadata(t *testing.T) {
+	c, _, _, client, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeEnforce))
+	b := binding()
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	keeps := c.holdKeeper()
+	other := b
+	other.ContainerName = "sidecar"
+	restarted := b
+	restarted.ContainerID, restarted.CgroupID = "restarted", 13
+	for _, tc := range []struct {
+		name string
+		b    Binding
+		want bool
+	}{{"metadata", apiMetadata(b), true}, {"full", b, true}, {"other container", apiMetadata(other), false}, {"restarted", restarted, false}} {
+		if got := keeps(tc.b); got != tc.want {
+			t.Errorf("%s: kept %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Without the fence (the default), a SectionBackend still reports the exec
+// section's own outcome: a failing network section neither keeps a
+// restored exec route held nor hides a committed held revision.
+func TestExecHoldSectionsWithoutFence(t *testing.T) {
+	both := execPolicy("both", api.ModeEnforce)
+	both.Spec.Network = netSpec(api.ActionDeny).Network
+	c, _, execBackend, _, network, writer, client := sectionFenceSetup(t, both)
+	c.options.ExecFence = nil
+	clock := &holdClock{now: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}
+	c.options.ExecHoldGrace, c.options.Now = time.Minute, clock.Now
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	noExec := both.DeepCopy()
+	noExec.Spec.Exec = nil
+	updatePolicy(t, client, noExec)
+	network.fail = true
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+		t.Fatal("network failure not reported")
+	}
+	heldPlanOf(t, execBackend.plans[key])
+	if !c.execHolds[key].committed {
+		t.Fatalf("committed held revision not recorded: %+v", c.execHolds[key])
+	}
+	if got := condition(writer.reports["both"], "ExecBindingHeld"); got == nil {
+		t.Fatal("ExecBindingHeld not reported for a committed held revision")
+	}
+	updatePolicy(t, client, both)
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+		t.Fatal("network failure not reported")
+	}
+	if got := execBackend.plans[key].Policies; len(got) != 1 || got[0].Identity.UID != "both" {
+		t.Fatalf("exec section not restored: %+v", got)
+	}
+	if _, ok := c.execHolds[key]; ok {
+		t.Fatal("hold kept although the exec section committed the restored policy")
+	}
+	network.fail = false
+	clock.now = clock.now.Add(2 * time.Minute)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	if execBackend.withdrawals != 0 || len(execPolicies(execBackend.plans[key])) != 1 {
+		t.Fatalf("restored route withdrawn at the old deadline: withdrawals %d, plan %+v", execBackend.withdrawals, execBackend.plans[key])
+	}
+}
+
+// A binding snapshot that fails while a hold is active keeps the held
+// route: the hold's synthetic policy is not a deleted policy.
+func TestExecHoldSurvivesBindingError(t *testing.T) {
+	c, routes, _, client, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeEnforce))
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	failing := func(context.Context, func(Binding) bool) ([]Binding, error) {
+		return nil, errors.New("runtime discovery unavailable")
+	}
+	if err := c.Refresh(t.Context(), failing); err == nil {
+		t.Fatal("binding failure not reported")
+	}
+	if routes.withdrawals != 0 || routes.withdrawn[key] {
+		t.Fatalf("held route withdrawn on a binding error (withdrawals %d)", routes.withdrawals)
+	}
+	heldPlanOf(t, routes.plans[key])
+	createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatalf("re-created policy after the binding error: %v", err)
+	}
+	if got := execPolicies(routes.plans[key]); len(got) != 1 || got[0].Identity.UID != "exec-2" {
+		t.Fatalf("re-created policy not published on the held route: %+v", got)
+	}
+}
+
+// With sections and an exec-only binding: the held route's withdrawal
+// leaves no owned binding behind, so it is not withdrawn again and the pod
+// is free to be deactivated.
+func TestExecHoldSectionsExecOnlyWithdrawalDropsBinding(t *testing.T) {
+	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeAudit))
+	probe.requireOff, probe.inherited = true, true
+	c.options.ExecHoldGrace = time.Minute
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
+	for i := 0; i < 3; i++ {
+		var refused *BindingRefusedError
+		if err := c.Refresh(t.Context(), discover(b)); !errors.As(err, &refused) || refused.Reason != ExecHoldModeChange {
+			t.Fatalf("refresh %d: %v", i, err)
+		}
+		if _, owned := c.active[key]; owned {
+			t.Fatalf("refresh %d: withdrawn exec-only binding still owned: %+v", i, c.active[key])
+		}
+		if execBackend.withdrawals != 1 || !slices.Equal(probe.removed, []string{b.ContainerID}) {
+			t.Fatalf("refresh %d: exec withdrawals %d, fence Off %v", i, execBackend.withdrawals, probe.removed)
+		}
+	}
+}
+
+// With sections: a held route's withdrawal that commits but is not
+// confirmed leaves the fence child sealed and is retried (withdrawn again)
+// until a withdrawal is confirmed; only then is the child set Off.
+func TestExecHoldRetriesUnconfirmedWithdrawal(t *testing.T) {
+	both := execPolicy("both", api.ModeAudit)
+	both.Spec.Network = netSpec(api.ActionDeny).Network
+	c, probe, execBackend, _, network, _, client := sectionFenceSetup(t, both)
+	probe.requireOff, probe.inherited = true, true
+	c.options.ExecHoldGrace = time.Minute
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	noExec := both.DeepCopy()
+	noExec.Spec.Exec = nil
+	updatePolicy(t, client, noExec)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	strict := both.DeepCopy()
+	strict.Spec.Mode = api.ModeEnforce
+	updatePolicy(t, client, strict)
+	execBackend.withdrawUnconfirmed = true
+	for i := 0; i < 2; i++ {
+		if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+			t.Fatalf("refresh %d: unconfirmed withdrawal not reported", i)
+		}
+		if h := c.execHolds[key]; len(probe.removed) != 0 || !h.fencePending || !h.withdrawUnconfirmed {
+			t.Fatalf("refresh %d: fence set Off on an unconfirmed withdrawal, or not retried: removed %v, hold %+v", i, probe.removed, h)
+		}
+		if execBackend.withdrawals != i+1 {
+			t.Fatalf("refresh %d: unconfirmed withdrawal not retried: exec withdrawals %d", i, execBackend.withdrawals)
+		}
+	}
+	execBackend.withdrawUnconfirmed = false
+	err := c.Refresh(t.Context(), readBindings(b))
+	var refused *BindingRefusedError
+	if !errors.As(err, &refused) || refused.Reason != ExecHoldModeChange {
+		t.Fatalf("confirmed retry: %v", err)
+	}
+	if h := c.execHolds[key]; !slices.Equal(probe.removed, []string{b.ContainerID}) || h.fencePending || h.withdrawUnconfirmed {
+		t.Fatalf("fence not set Off after a confirmed withdrawal: removed %v, hold %+v", probe.removed, h)
+	}
+	if execBackend.withdrawals != 3 || network.withdrawals != 0 {
+		t.Fatalf("exec withdrawals %d (want 3), network withdrawals %d", execBackend.withdrawals, network.withdrawals)
+	}
+	if err := c.Refresh(t.Context(), readBindings(b)); !errors.As(err, &refused) || execBackend.withdrawals != 3 || len(probe.removed) != 1 {
+		t.Fatalf("settled hold retried again: %v, exec withdrawals %d, removed %v", err, execBackend.withdrawals, probe.removed)
+	}
+}
+
+// With sections and an exec-only binding whose held route was withdrawn but
+// whose fence step failed: once no policy selects the container, only the
+// hold retries the fence step (the route is not withdrawn again), and the
+// pod is not deactivated until its child is Off.
+func TestExecHoldPendingFenceBlocksDeactivate(t *testing.T) {
+	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeAudit))
+	probe.requireOff, probe.inherited = true, true
+	c.options.ExecHoldGrace = time.Minute
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
+	probe.withdrawnError = errors.New("fence busy")
+	if err := c.Refresh(t.Context(), discover(b)); err == nil || !c.execHolds[key].fencePending {
+		t.Fatalf("mode change: %v, hold %+v", err, c.execHolds[key])
+	}
+	deletePolicy(t, client, "exec")
+	for i := 0; i < 2; i++ {
+		if err := c.Refresh(t.Context(), discover(b)); err == nil {
+			t.Fatalf("refresh %d: failing fence step not reported", i)
+		}
+		if execBackend.withdrawals != 1 || len(probe.deactivated) != 0 || len(probe.removed) != 0 {
+			t.Fatalf("refresh %d: exec withdrawals %d, deactivated %v, fence Off %v", i, execBackend.withdrawals, probe.deactivated, probe.removed)
+		}
+	}
+	probe.withdrawnError = nil
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	if execBackend.withdrawals != 1 || !slices.Equal(probe.removed, []string{b.ContainerID}) || c.execHolds[key].fencePending {
+		t.Fatalf("fence step not retried: exec withdrawals %d, fence Off %v, hold %+v", execBackend.withdrawals, probe.removed, c.execHolds[key])
 	}
 }

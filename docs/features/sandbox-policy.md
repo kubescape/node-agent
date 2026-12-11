@@ -1405,8 +1405,12 @@ node-agent holds the route for a grace period instead of withdrawing it.
   binding with no exec policy while its committed plan has exactly one exec
   policy: the policy is deleted, its exec section is removed, it is set to
   `off`, or its selector stops matching. Discovery keeps such a container
-  although no policy selects it any more (`holdKeeps`); its runtime identity
-  is still checked, so an ended container retires. A binding whose
+  although no policy selects it any more (`holdKeeper`); its runtime identity
+  is still checked, so an ended container retires. Discovery without the
+  fence census selects a running container from its API metadata before its
+  runtime identity is known: that test matches a held or held-to-be binding
+  by pod UID, container name and kind; a test with the runtime identity
+  matches only the full binding, so a restarted container is not kept. A binding whose
   protection is unconfirmed or whose cleanup is pending is not held (there is
   no healthy route to keep), and an invalid configuration keeps the
   last-good plan as before.
@@ -1439,7 +1443,8 @@ node-agent holds the route for a grace period instead of withdrawing it.
   that selects the container again (a re-created policy, a re-added exec
   section) is published on the live route as an in-place edit, under the
   route's native ID. The hold ends once the exec section commits that
-  publication (a failing network or file section does not keep it held),
+  publication (a failing network or file section does not keep it held, with
+  or without the exec fence),
   and the policy reports Ready as for any edit. An exec publication that
   does not commit keeps the hold and its deadline.
 - **Hold ended with an exec policy present.** A policy back in the other
@@ -1450,12 +1455,16 @@ node-agent holds the route for a grace period instead of withdrawing it.
   The Off candidate keeps the pod's scope and Strict fallback from the
   policies that select the pod (the one that came back included), so the
   pod is not deactivated and a new child not yet classified still falls
-  back to Strict when one of them may be Strict. The held route is then withdrawn (the fence child sealed
-  first, set Off once the native withdrawal is confirmed). A withdrawal that
-  does not commit is retried at the next refresh. When the native
-  withdrawal committed but setting the child Off failed, only that fence
-  step is retried at each refresh until it succeeds; the other sections
-  are applied meanwhile.
+  back to Strict when one of them may be Strict. The held route is then
+  withdrawn (the fence child sealed first, set Off once the native
+  withdrawal is confirmed). A withdrawal that does not commit is retried at
+  the next refresh. When the native withdrawal committed but setting the
+  child Off failed, only that fence step is retried at each refresh until it
+  succeeds; when the native withdrawal committed but was not confirmed, the
+  exec section is withdrawn again at each refresh, and the child is set Off
+  only after a confirmed one. Until then the pod is not deactivated. The
+  other sections are applied meanwhile. An exec-only binding owns nothing
+  once its held route is withdrawn: it is not withdrawn again.
 - **After a hold ended.** The deadline is checked at each refresh (every 5
   seconds), so with no exec policy present the route is withdrawn within one
   refresh after it, as without the hold. Once the held route is withdrawn,
@@ -1481,7 +1490,10 @@ node-agent holds the route for a grace period instead of withdrawing it.
   [Health](#health)). The held class comes from the plan node-agent last
   committed: after an Audit to Strict to Audit edit (the route latched Strict)
   the Audit hold is refused like any Strict to Audit edit
-  (`ErrExecFenceKeepsStrict`).
+  (`ErrExecFenceKeepsStrict`). While binding discovery fails, holds are
+  not decided: a held route stays held (the held policy is not a deleted
+  policy), also past its deadline, until a snapshot succeeds; the next
+  refresh with bindings ends it as above.
 
 ## Node-agent restart (privilege, network and file sections)
 

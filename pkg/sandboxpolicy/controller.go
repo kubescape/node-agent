@@ -1635,7 +1635,9 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			backendErr = c.withdraw(ctx, old)
 		} else if hasOld {
 			backendErr = c.withdrawWithIntent(ctx, old, candidateErr == nil && len(selected) == 0)
-		} else if c.options.ExecFence != nil && census == nil && candidateErr == nil && len(selected) == 0 {
+		} else if c.options.ExecFence != nil && census == nil && candidateErr == nil && len(selected) == 0 && !current.execTerminal {
+			// A terminal held binding's fence step is retried by its hold
+			// (retryHeldFence), not withdrawn again here.
 			if _, pending := c.withdrawals[key]; !pending {
 				backendErr = c.withdrawManagedFence(ctx, binding, old, false)
 			}
@@ -1675,6 +1677,13 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		for _, binding := range c.withdrawals {
 			remaining[binding.binding.PodUID] = true
+		}
+		for key, h := range c.execHolds {
+			// A held route withdrawn without its fence step done: the
+			// pod is not deactivated before its child is Off.
+			if h.fencePending {
+				remaining[c.bindings[key].PodUID] = true
+			}
 		}
 		for _, candidate := range fenceCandidates {
 			if !candidate.Scope && candidate.Known && !remaining[candidate.Binding.PodUID] && held[candidate.Binding.PodUID] == nil {
@@ -1983,7 +1992,10 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			}
 		}
 	} else {
-		if hasSections && c.options.ExecFence != nil {
+		if hasSections {
+			// The exec section's own outcome, also without the fence: the
+			// hold (holdCommitted) reads it, and another section's failure
+			// must not hide a committed exec section.
 			result, exec, err = sections.ReplaceExec(ctx, binding, plan, nil)
 		} else {
 			result, err = c.backend.Replace(ctx, binding, plan)
@@ -2444,9 +2456,10 @@ func (c *Controller) Refresh(ctx context.Context, snapshot func(context.Context,
 	} else {
 		selected := selectorFor(configuration)
 		// A container whose exec route a hold keeps stays discovered
-		// although no policy selects it any more (holdKeeps); its runtime
+		// although no policy selects it any more (holdKeeper); its runtime
 		// identity is still checked, so an ended container retires.
-		bindings, err = snapshot(ctx, func(b Binding) bool { return selected(b) || c.holdKeeps(bindingKey(b)) })
+		keeps := c.holdKeeper()
+		bindings, err = snapshot(ctx, func(b Binding) bool { return selected(b) || keeps(b) })
 	}
 	// A pending-only snapshot still carries the complete correlated set. Bind it;
 	// the pending containers keep status NotReady. Pending containers are never
@@ -2533,10 +2546,13 @@ func (c *Controller) withdrawDisabled(ctx context.Context) error {
 	for _, pending := range c.withdrawals {
 		failures = append(failures, c.withdraw(ctx, pending))
 	}
-	for _, old := range c.active {
+	for key, old := range c.active {
 		retained := Plan{}
 		for _, p := range old.plan.Policies {
-			if keep[string(p.Identity.UID)] {
+			// A hold's synthetic policy names no object: it is kept while
+			// its hold is active (the hold is decided again once the
+			// bindings are known), never taken for a deleted policy.
+			if keep[string(p.Identity.UID)] || (p.Identity.Kind == execHoldKind && c.activeHold(key)) {
 				retained.Policies = append(retained.Policies, p)
 			}
 		}

@@ -68,10 +68,14 @@ type execHold struct {
 	// withdrawn: the hold ended and the held route's withdrawal committed
 	// (or there was no route left): exec is terminal for the binding.
 	withdrawn bool
-	// fencePending: the native withdrawal committed, confirmed, but
-	// ExecFence.Withdrawn failed; it is retried at each refresh (only the
-	// fence step: the route is gone) until it succeeds.
+	// fencePending: the native withdrawal committed but the fence child
+	// is not Off yet (ExecFence.Withdrawn failed, or the withdrawal was not
+	// confirmed); it is retried at each refresh until it succeeds.
 	fencePending bool
+	// withdrawUnconfirmed: the native withdrawal committed but was not
+	// confirmed: the retry withdraws the exec section again, and the fence
+	// child is set Off only once a withdrawal is confirmed.
+	withdrawUnconfirmed bool
 }
 
 func (h execHold) class() string {
@@ -332,21 +336,57 @@ func (c *Controller) pruneExecHolds() {
 	}
 }
 
-// holdKeeps reports whether discovery keeps the container although no
-// policy selects it any more (Refresh): it owns a committed exec route that
-// a removal would hold, or it has a hold record. An ended hold keeps the
-// container too, for its lifetime, so its exec stays classified Off
-// (execTerminal) and a policy selecting it later is never classified over
-// the withdrawn route. Callers hold c.mu.
-func (c *Controller) holdKeeps(key string) bool {
-	if _, ok := c.execHolds[key]; ok {
-		return true
+// holdKeeper returns the test discovery applies, besides the policy
+// selectors, to keep a container although no policy selects it any more
+// (Refresh): it owns a committed exec route that a removal would hold, or it
+// has a hold record. An ended hold keeps the container too, for its
+// lifetime, so its exec stays classified Off (execTerminal) and a policy
+// selecting it later is never classified over the withdrawn route.
+//
+// Discovery may test a container before it knows its runtime identity (the
+// API metadata of a running container: integration snapshotBindings without
+// the fence census): such a binding (no container ID, no cgroup) matches a
+// kept binding of the same pod UID, container name and kind. A binding with
+// its runtime identity matches only on the full binding key, so a restarted
+// container (a new cgroup) is never taken for the held one. Callers hold
+// c.mu; the returned func reads a copy and is called during the snapshot.
+func (c *Controller) holdKeeper() func(Binding) bool {
+	type meta struct {
+		pod       types.UID
+		container string
+		kind      string
 	}
-	if c.options.ExecHoldGrace <= 0 {
-		return false
+	full, byMeta := map[string]bool{}, map[meta]bool{}
+	add := func(key string, b Binding) {
+		full[key] = true
+		byMeta[meta{b.PodUID, b.ContainerName, b.Kind}] = true
 	}
-	old, ok := c.active[key]
-	return ok && !old.protectionUnconfirmed && !old.cleanupPending && len(execPolicies(old.plan)) == 1
+	for key := range c.execHolds {
+		if b, ok := c.bindings[key]; ok {
+			add(key, b)
+		} else {
+			full[key] = true
+		}
+	}
+	if c.options.ExecHoldGrace > 0 {
+		for key, old := range c.active {
+			if !old.protectionUnconfirmed && !old.cleanupPending && len(execPolicies(old.plan)) == 1 {
+				add(key, old.binding)
+			}
+		}
+	}
+	return func(b Binding) bool {
+		if b.ContainerID == "" && b.CgroupID == 0 {
+			return byMeta[meta{b.PodUID, b.ContainerName, b.Kind}]
+		}
+		return full[bindingKey(b)]
+	}
+}
+
+// activeHold reports whether the binding has a hold that has not ended.
+func (c *Controller) activeHold(key string) bool {
+	h, ok := c.execHolds[key]
+	return ok && h.end == execHoldActive
 }
 
 // errExecHoldEnded is the refusal reported on the exec policies that select
@@ -394,43 +434,66 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 	}
 	c.markHeldWithdrawn(key)
 	// Its exec part is gone; the other sections keep their plan until the
-	// next replace, which publishes the plan without exec.
+	// next replace, which publishes the plan without exec. An exec-only
+	// binding has nothing left (the SectionBackend dropped it too): it is
+	// no longer owned, so it is neither withdrawn again nor keeps its pod
+	// from being deactivated (the hold carries a pending fence step).
 	old.plan = withoutExec(old.plan)
-	old.protectionUnconfirmed = true
-	old.execMappingsNotEnforceable = false
-	c.active[key] = old
+	if len(old.plan.Policies) == 0 {
+		delete(c.active, key)
+	} else {
+		old.protectionUnconfirmed = true
+		old.execMappingsNotEnforceable = false
+		c.active[key] = old
+	}
 	if needed {
 		fenceErr := c.fenceWithdrawn(ctx, old.binding, result)
-		if fenceErr != nil && !result.ProtectionUnconfirmed {
-			// The route is gone and confirmed so: only the fence step is
-			// left, retried at each refresh (retryHeldFence), as a
-			// withdrawSealed tombstone does. An unconfirmed withdrawal
-			// leaves the child sealed.
-			c.setHeldFencePending(key, true)
+		if fenceErr != nil {
+			// Only the fence step is left, retried at each refresh
+			// (retryHeldFence) as a withdrawSealed tombstone does; an
+			// unconfirmed withdrawal is withdrawn again first, and the
+			// child stays sealed until one is confirmed.
+			c.setHeldFencePending(key, true, result.ProtectionUnconfirmed)
 		}
 		err = errors.Join(err, fenceErr)
 	}
 	return err
 }
 
-// retryHeldFence retries ExecFence.Withdrawn for a binding whose held route
-// was withdrawn but whose fence child was not set Off (fencePending). The
-// binding's other sections are replaced as usual meanwhile.
+// retryHeldFence retries the fence step for a binding whose held route was
+// withdrawn but whose fence child was not set Off (fencePending): a
+// withdrawal that was not confirmed is withdrawn again (only the exec
+// section) until one is, then ExecFence.Withdrawn. The binding's other
+// sections are replaced as usual meanwhile.
 func (c *Controller) retryHeldFence(ctx context.Context, key string, binding Binding) error {
 	if c.options.ExecFence == nil {
-		c.setHeldFencePending(key, false)
+		c.setHeldFencePending(key, false, false)
 		return nil
+	}
+	if c.execHolds[key].withdrawUnconfirmed {
+		sections, ok := c.backend.(execSections)
+		if !ok {
+			return errors.New("exec withdrawal of the held route not confirmed")
+		}
+		result, err := sections.WithdrawExec(ctx, binding)
+		if !result.Committed || result.ProtectionUnconfirmed {
+			return fmt.Errorf("exec withdrawal of the held route not confirmed: %w", errors.Join(err, errProtectionUnconfirmed))
+		}
+		c.setHeldFencePending(key, true, false)
+		if err != nil {
+			return err
+		}
 	}
 	if err := c.options.ExecFence.Withdrawn(ctx, binding); err != nil {
 		return fmt.Errorf("exec fence withdrawal of the held route: %w", err)
 	}
-	c.setHeldFencePending(key, false)
+	c.setHeldFencePending(key, false, false)
 	return nil
 }
 
-func (c *Controller) setHeldFencePending(key string, pending bool) {
+func (c *Controller) setHeldFencePending(key string, pending, unconfirmed bool) {
 	if h, ok := c.execHolds[key]; ok {
-		h.fencePending = pending
+		h.fencePending, h.withdrawUnconfirmed = pending, unconfirmed
 		c.execHolds[key] = h
 	}
 }
