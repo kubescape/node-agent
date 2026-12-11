@@ -47,10 +47,11 @@ var ErrExecKeepsAudit = errors.New("native publication refused: a running contai
 // IG's class-change refusal (Err) without the fence. The live Audit route
 // stays as it was: nothing was refenced or strengthened, so the fence never
 // denies the container's exec for it. Audit allows, as before the edit.
-// The controller sets unconfirmed when the kept Audit route fails its
-// attestation in the same pass (disownKeepsAudit): then nothing establishes
-// that it still serves (for example IG withdrew it), and the status claims
-// no Audit coverage.
+// The controller sets unconfirmed (disownKeepsAudit) when the kept Audit
+// route fails its attestation or health check in the same pass, or when
+// this agent owns no committed exec route for the binding (a first
+// publication that is pending or that IG refused): then nothing establishes
+// that an Audit route serves, and the status claims no Audit coverage.
 type ExecKeepsAuditError struct {
 	Err         error
 	unconfirmed bool
@@ -71,7 +72,7 @@ func (e *ExecKeepsAuditError) Unwrap() []error {
 
 const keepsAuditMessage = "Audit to Strict not applied to a running container: its live exec route cannot change class, so it keeps its last-good Audit exec policy until it restarts; restart it to apply Strict"
 
-const keepsAuditUnconfirmedMessage = "Audit to Strict not applied to a running container whose Audit exec route failed attestation: its exec protection is not confirmed until it restarts"
+const keepsAuditUnconfirmedMessage = "Audit to Strict not applied to a running container whose Audit exec route is not confirmed (it failed its health check, or this agent never committed one): its exec protection is not confirmed until it restarts"
 
 // countKeepsAudit counts every distinct ExecKeepsAuditError in err (a
 // policy's failures joined over all its bindings): kept Audit routes, and
@@ -118,13 +119,72 @@ func keepsAuditStatusMessage(kept, unconfirmed int) string {
 	case unconfirmed == 1:
 		parts = append(parts, keepsAuditUnconfirmedMessage)
 	case unconfirmed > 1:
-		parts = append(parts, fmt.Sprintf("Audit to Strict not applied to %d running containers whose Audit exec routes failed attestation: their exec protection is not confirmed until they restart", unconfirmed))
+		parts = append(parts, fmt.Sprintf("Audit to Strict not applied to %d running containers whose Audit exec routes are not confirmed (they failed their health check, or this agent never committed one): their exec protection is not confirmed until they restart", unconfirmed))
 	}
 	return strings.Join(parts, "; ")
 }
 
-// disownKeepsAudit marks every keeps-Audit refusal in err after the kept
-// Audit route failed attestation in the same pass: it may no longer serve.
+// keepsAuditOnly reports whether every cause in err is a kept keeps-Audit
+// refusal (not disowned), next to the unconfirmed note: like witnessOnly, the
+// note alone, or any other leaf, is not. Wrapping errors (fmt.Errorf, joins,
+// protectionError) are walked.
+func keepsAuditOnly(err error) bool {
+	found := false
+	var walk func(error) bool
+	walk = func(e error) bool {
+		switch u := e.(type) {
+		case nil:
+			return true
+		case *ExecKeepsAuditError:
+			found = found || !u.unconfirmed
+			return !u.unconfirmed
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				if !walk(inner) {
+					return false
+				}
+			}
+			return true
+		}
+		if e == errProtectionUnconfirmed {
+			return true
+		}
+		if inner := errors.Unwrap(e); inner != nil {
+			return walk(inner)
+		}
+		return false
+	}
+	return err != nil && walk(err) && found
+}
+
+// protectionKeepsAuditOnly reports whether every protectionError in err (an
+// unconfirmed binding of this pass) is unconfirmed only by a kept
+// keeps-Audit refusal (keepsAuditOnly).
+func protectionKeepsAuditOnly(err error) bool {
+	ok := true
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *protectionError:
+			ok = ok && keepsAuditOnly(u.error)
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+	return ok
+}
+
+// disownKeepsAudit marks every keeps-Audit refusal in err whose Audit route
+// is not established: it failed attestation or its health check in the same
+// pass, or this agent never committed one.
 func disownKeepsAudit(err error) {
 	var walk func(error)
 	walk = func(e error) {

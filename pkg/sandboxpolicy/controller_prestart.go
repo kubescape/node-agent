@@ -339,6 +339,7 @@ func (c *Controller) attestExec(ctx context.Context, owned installed) error {
 		return nil
 	}
 	owned.protectionUnconfirmed = true
+	owned.execKeepsAudit = false
 	c.active[bindingKey(owned.binding)] = owned
 	if c.options.ExecFence != nil {
 		if refErr := c.options.ExecFence.Refence(ctx, owned.binding); refErr != nil {

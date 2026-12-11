@@ -127,3 +127,105 @@ func TestExecKeepsAuditFailedAttestationClaimsNoCoverage(t *testing.T) {
 		}
 	}
 }
+
+// Review #1281 (controller.go): the first Audit publication never committed
+// (IG refused it, or it is pending), so no Audit route of this agent serves.
+// The fence still keeps the child Audit (its custody was taken before the
+// start), but the refusal claims no kept route: ProtectionUnconfirmed (or
+// the generic reason), never ExecModeSwitchRestartRequired or "keeps its
+// last-good Audit exec policy" (sections and section-less).
+func TestExecKeepsAuditWithoutCommittedRouteClaimsNoCoverage(t *testing.T) {
+	for _, withSections := range []bool{false, true} {
+		c, probe, writer, client := keepsStrictSetup(t, withSections)
+		updatePolicy(t, client, execPolicy("exec", api.ModeAudit))
+		b := binding()
+		probe.backend.failKeys = map[string]bool{bindingKey(b): true}
+		if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+			t.Fatalf("sections %v: setup: first publication committed", withSections)
+		}
+		probe.backend.failKeys = nil
+		probe.replaceError = &ExecKeepsAuditError{}
+		updatePolicy(t, client, execPolicy("exec", api.ModeEnforce))
+		if err := c.Refresh(t.Context(), readBindings(b)); !errors.Is(err, ErrExecKeepsAudit) {
+			t.Fatalf("sections %v: refusal not reported: %v", withSections, err)
+		}
+		ready := writer.reports["exec"].Status.Conditions[0]
+		if ready.Reason == ExecModeSwitchRestartRequired || strings.Contains(ready.Message, keepsAuditMessage) || !strings.HasSuffix(ready.Message, keepsAuditUnconfirmedMessage) {
+			t.Fatalf("sections %v: Ready %+v", withSections, ready)
+		}
+	}
+}
+
+// Review #1281 (sharedengine.go): without the fence, IG's class-change
+// refusal comes from the exec backend, whose health check of the kept route
+// failed in the same call (ProtectionUnconfirmed). The status claims no
+// kept Audit route.
+func TestExecKeepsAuditNoFenceFailedHealthClaimsNoCoverage(t *testing.T) {
+	both := execPolicy("both", api.ModeAudit)
+	both.Spec.Network = netSpec(api.ActionDeny).Network
+	c, _, exec, _, _, writer, client := sectionFenceSetup(t, both)
+	c.options.ExecFence = nil
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	strict := both.DeepCopy()
+	strict.Spec.Mode = api.ModeEnforce
+	updatePolicy(t, client, strict)
+	exec.failKeys, exec.failErr = map[string]bool{key: true}, &ExecKeepsAuditError{Err: errors.New("execution class change requires a new binding")}
+	exec.protectionUnconfirmed = true // the deferred Check failed
+	if err := c.Refresh(t.Context(), readBindings(b)); !errors.Is(err, ErrExecKeepsAudit) {
+		t.Fatalf("refusal not reported: %v", err)
+	}
+	ready := writer.reports["both"].Status.Conditions[0]
+	if ready.Reason != "ProtectionUnconfirmed" || strings.Contains(ready.Message, keepsAuditMessage) || !strings.HasSuffix(ready.Message, keepsAuditUnconfirmedMessage) {
+		t.Fatalf("Ready %+v", ready)
+	}
+}
+
+// Review #1281 (status.go): a kept Audit route next to another cause of
+// ProtectionUnconfirmed on the same policy (another binding's held exec,
+// another section of the same binding) keeps ProtectionUnconfirmed: the
+// refusal is added to the message, it does not name the reason.
+func TestExecKeepsAuditDoesNotMaskOtherUnconfirmed(t *testing.T) {
+	t.Run("other binding", func(t *testing.T) {
+		c, probe, _, _, _, writer, client := sectionFenceSetup(t, execPolicy("exec", api.ModeAudit))
+		kept, other := binding(), otherBinding()
+		if err := c.Refresh(t.Context(), readBindings(kept, other)); err != nil {
+			t.Fatal(err)
+		}
+		probe.replaceErrors = map[string]error{bindingKey(kept): &ExecKeepsAuditError{}, bindingKey(other): errors.New("exec fence row busy")}
+		updatePolicy(t, client, execPolicy("exec", api.ModeEnforce))
+		_ = c.Refresh(t.Context(), readBindings(kept, other))
+		ready := writer.reports["exec"].Status.Conditions[0]
+		if ready.Reason != "ProtectionUnconfirmed" || !strings.HasSuffix(ready.Message, keepsAuditMessage) {
+			t.Fatalf("Ready %+v", ready)
+		}
+		// The other binding recovers: only the kept route is left.
+		probe.replaceErrors = map[string]error{bindingKey(kept): &ExecKeepsAuditError{}}
+		_ = c.Refresh(t.Context(), readBindings(kept, other))
+		if ready := writer.reports["exec"].Status.Conditions[0]; ready.Reason != ExecModeSwitchRestartRequired {
+			t.Fatalf("recovered: Ready %+v", ready)
+		}
+	})
+	t.Run("other section", func(t *testing.T) {
+		both := execPolicy("both", api.ModeAudit)
+		both.Spec.Network = netSpec(api.ActionDeny).Network
+		c, probe, _, _, network, writer, client := sectionFenceSetup(t, both)
+		b := binding()
+		if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+			t.Fatal(err)
+		}
+		strict := both.DeepCopy()
+		strict.Spec.Mode = api.ModeEnforce
+		updatePolicy(t, client, strict)
+		probe.replaceError = &ExecKeepsAuditError{}
+		network.protectionUnconfirmed = true
+		_ = c.Refresh(t.Context(), readBindings(b))
+		ready := writer.reports["both"].Status.Conditions[0]
+		if ready.Reason != "ProtectionUnconfirmed" || !strings.HasSuffix(ready.Message, keepsAuditMessage) {
+			t.Fatalf("Ready %+v", ready)
+		}
+	})
+}

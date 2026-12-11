@@ -38,6 +38,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	// canaries report hooks not proven, Options.HooksUnproven).
 	var loaded []string
 	unconfirmed := false
+	// unconfirmedOther: an unconfirmed binding of the policy whose cause is
+	// not (only) a kept Audit route under a refused Audit to Strict plan.
+	unconfirmedOther := false
 	podFaulted := false
 	var cleanup *cleanupError
 	cleanupPending := errors.As(failure, &cleanup)
@@ -82,6 +85,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			}
 			if installed.protectionUnconfirmed {
 				unconfirmed = true
+				unconfirmedOther = unconfirmedOther || !installed.execKeepsAudit
 				continue
 			}
 			count(compiled, "exact")
@@ -270,17 +274,20 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		status.Error, status.Truncated = boundedText(stableErrorText(failure), api.MaxStatusErrorLength)
 		// Audit to Strict refused on running containers: they keep their
 		// last-good Audit exec route until they restart. The reason names
-		// it in place of the generic NotReady and of ProtectionUnconfirmed
-		// (a held exec section is never confirmed, so the refusal alone
-		// makes the binding unconfirmed); the message keeps what it said so
-		// far, and the refusal is added like keeps-Strict below. A
-		// node-wide cause, a refused section, the kernel runtime check and
-		// an unreadable witness keep their reason. Ready stays False: the
-		// Strict plan is not enforced.
+		// it in place of the generic NotReady, and of ProtectionUnconfirmed
+		// only when the refusal is its sole cause (a held exec section is
+		// never confirmed, so the refusal alone makes the binding
+		// unconfirmed): no other unconfirmed binding, section or pod binding
+		// of the policy. The message keeps what it said so far, and the
+		// refusal is added like keeps-Strict below. A node-wide cause, a
+		// refused section, the kernel runtime check and an unreadable witness
+		// keep their reason. Ready stays False: the Strict plan is not
+		// enforced.
 		if kept, lost := countKeepsAudit(failure); kept+lost > 0 {
-			// A kept route that failed attestation is not confirmed: its
-			// policy stays ProtectionUnconfirmed.
-			if lost == 0 && (reason == "NotReady" || reason == "ProtectionUnconfirmed") {
+			// A kept route that failed attestation, or no committed route,
+			// is not confirmed: its policy stays ProtectionUnconfirmed.
+			onlyRefusal := !unconfirmedOther && !podFaulted && protectionKeepsAuditOnly(failure)
+			if lost == 0 && (reason == "NotReady" || reason == "ProtectionUnconfirmed" && onlyRefusal) {
 				reason = ExecModeSwitchRestartRequired
 			}
 			refusal := keepsAuditStatusMessage(kept, lost)

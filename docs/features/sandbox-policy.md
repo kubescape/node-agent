@@ -1034,13 +1034,19 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   applied to a running container: its live exec route cannot change class,
   so it keeps its last-good Audit exec policy until it restarts"). With
   several bindings the message counts the containers. The reason replaces
-  the generic `NotReady` and `ProtectionUnconfirmed`: a refused exec section
-  is never confirmed, so the refusal alone would make the binding
-  unconfirmed. The message keeps the text from before.
-  If the kept Audit route fails its attestation in the same pass (for
-  example, IG withdrew it), the status claims no Audit coverage. The policy
-  stays `ProtectionUnconfirmed`, and the message says that the container's
-  exec protection is not confirmed until it restarts. A refused section,
+  the generic `NotReady`. It replaces `ProtectionUnconfirmed` only when the
+  refusal is that reason's sole cause: a refused exec section is never
+  confirmed, so the refusal alone makes the binding unconfirmed. Another
+  unconfirmed binding of the policy, a faulted pod binding, or another
+  section of the same binding that is unconfirmed keeps
+  `ProtectionUnconfirmed`. The message keeps the text from before, with the
+  refusal added.
+  In some cases no Audit route is established: the kept route fails its
+  attestation or health check in the same pass (for example, IG withdrew
+  it), or this agent never committed one (a first publication that is
+  pending or that IG refused). The status then claims no Audit coverage,
+  and the message says that the container's exec protection is not
+  confirmed until it restarts. A refused section,
   a failed kernel runtime check and a node-wide cause keep their reason.
   The refusal is added to their message. Without the fence, IG refuses the
   class change itself, the last-good Audit route stays, and the status is
