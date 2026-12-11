@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -28,6 +29,121 @@ type ExecFenceKeepsStrictError struct{ Bound, Unknown bool }
 
 func (e *ExecFenceKeepsStrictError) Error() string { return ErrExecFenceKeepsStrict.Error() }
 func (e *ExecFenceKeepsStrictError) Unwrap() error { return ErrExecFenceKeepsStrict }
+
+// ExecModeSwitchRestartRequired is the Ready reason of a policy whose exec
+// plan moved a running container from Audit to Strict: IG cannot change the
+// exec class of the container's live route (ErrSharedClassChange), so the
+// Strict plan is refused and the container keeps its last-good Audit exec
+// route, and its Audit fence class, until it restarts. Its other sections
+// (privilege, network, file) still move to the new plan.
+const ExecModeSwitchRestartRequired = "ExecModeSwitchRestartRequired"
+
+// ErrExecKeepsAudit refuses a Strict exec publication for a running
+// container whose live exec route is Audit.
+var ErrExecKeepsAudit = errors.New("native publication refused: a running container keeps its Audit exec route until it restarts (Audit to Strict is not applied to a live exec route)")
+
+// ExecKeepsAuditError is an ErrExecKeepsAudit refusal: from the exec fence,
+// which kept the child's last-good Audit class before the census, or from
+// IG's class-change refusal (Err) without the fence. The live Audit route
+// stays as it was: nothing was refenced or strengthened, so the fence never
+// denies the container's exec for it. Audit allows, as before the edit.
+// The controller sets unconfirmed when the kept Audit route fails its
+// attestation in the same pass (disownKeepsAudit): then nothing establishes
+// that it still serves (for example IG withdrew it), and the status claims
+// no Audit coverage.
+type ExecKeepsAuditError struct {
+	Err         error
+	unconfirmed bool
+}
+
+func (e *ExecKeepsAuditError) Error() string {
+	if e.Err == nil {
+		return ErrExecKeepsAudit.Error()
+	}
+	return ErrExecKeepsAudit.Error() + ": " + e.Err.Error()
+}
+func (e *ExecKeepsAuditError) Unwrap() []error {
+	if e.Err == nil {
+		return []error{ErrExecKeepsAudit}
+	}
+	return []error{ErrExecKeepsAudit, e.Err}
+}
+
+const keepsAuditMessage = "Audit to Strict not applied to a running container: its live exec route cannot change class, so it keeps its last-good Audit exec policy until it restarts; restart it to apply Strict"
+
+const keepsAuditUnconfirmedMessage = "Audit to Strict not applied to a running container whose Audit exec route failed attestation: its exec protection is not confirmed until it restarts"
+
+// countKeepsAudit counts every distinct ExecKeepsAuditError in err (a
+// policy's failures joined over all its bindings): kept Audit routes, and
+// unconfirmed ones (disownKeepsAudit).
+func countKeepsAudit(err error) (kept, unconfirmed int) {
+	seen := map[*ExecKeepsAuditError]bool{}
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecKeepsAuditError:
+			seen[u] = true
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+	for e := range seen {
+		if e.unconfirmed {
+			unconfirmed++
+		} else {
+			kept++
+		}
+	}
+	return kept, unconfirmed
+}
+
+// keepsAuditStatusMessage states a policy's keeps-Audit refusals.
+func keepsAuditStatusMessage(kept, unconfirmed int) string {
+	var parts []string
+	switch {
+	case kept == 1:
+		parts = append(parts, keepsAuditMessage)
+	case kept > 1:
+		parts = append(parts, fmt.Sprintf("Audit to Strict not applied to %d running containers: their live exec routes cannot change class, so they keep their last-good Audit exec policies until they restart; restart them to apply Strict", kept))
+	}
+	switch {
+	case unconfirmed == 1:
+		parts = append(parts, keepsAuditUnconfirmedMessage)
+	case unconfirmed > 1:
+		parts = append(parts, fmt.Sprintf("Audit to Strict not applied to %d running containers whose Audit exec routes failed attestation: their exec protection is not confirmed until they restart", unconfirmed))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// disownKeepsAudit marks every keeps-Audit refusal in err after the kept
+// Audit route failed attestation in the same pass: it may no longer serve.
+func disownKeepsAudit(err error) {
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecKeepsAuditError:
+			u.unconfirmed = true
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+}
 
 // keepsStrictError is an ErrExecFenceKeepsStrict refusal, with whether this
 // agent owns the binding's last-good native exec route and the fence attests

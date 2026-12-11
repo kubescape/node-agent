@@ -1939,8 +1939,10 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			}
 			// Owning an exec route is not enough: the fence must attest that
 			// its Strict child is bound to this agent's live route (a failed
-			// Audit to Strict publication leaves an owned Audit route and a
-			// refenced Strict child that denies every exec).
+			// Audit to Strict publication can leave an owned Audit route and
+			// a refenced Strict child that denies every exec: only when the
+			// fence did not know the route's class, native-only custody of a
+			// held pod; a known live Audit route keeps Audit, keepsAudit).
 			var bound *ExecFenceKeepsStrictError
 			attested := errors.As(refusal, &bound)
 			owned = owned && attested && bound.Bound && !bound.Unknown
@@ -1955,6 +1957,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 					if attestErr != nil {
 						var refenceFailed *execRefenceError
 						disownKeepsStrict(refusal, !errors.As(attestErr, &refenceFailed))
+						disownKeepsAudit(refusal)
 					}
 					return errors.Join(refusal, attestErr)
 				}
@@ -1989,6 +1992,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 					err = errors.Join(err, attestErr)
 				}
 				disownKeepsStrict(census, refErr == nil)
+				disownKeepsAudit(census)
 			}
 		}
 	} else {

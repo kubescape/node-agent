@@ -268,6 +268,28 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			reason, message, stale = r, m+"; bindings are unprotected", true
 		}
 		status.Error, status.Truncated = boundedText(stableErrorText(failure), api.MaxStatusErrorLength)
+		// Audit to Strict refused on running containers: they keep their
+		// last-good Audit exec route until they restart. The reason names
+		// it in place of the generic NotReady and of ProtectionUnconfirmed
+		// (a held exec section is never confirmed, so the refusal alone
+		// makes the binding unconfirmed); the message keeps what it said so
+		// far, and the refusal is added like keeps-Strict below. A
+		// node-wide cause, a refused section, the kernel runtime check and
+		// an unreadable witness keep their reason. Ready stays False: the
+		// Strict plan is not enforced.
+		if kept, lost := countKeepsAudit(failure); kept+lost > 0 {
+			// A kept route that failed attestation is not confirmed: its
+			// policy stays ProtectionUnconfirmed.
+			if lost == 0 && (reason == "NotReady" || reason == "ProtectionUnconfirmed") {
+				reason = ExecModeSwitchRestartRequired
+			}
+			refusal := keepsAuditStatusMessage(kept, lost)
+			head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(refusal)-2))
+			if message = refusal; head != "" {
+				message = head + "; " + refusal
+			}
+			status.Truncated = status.Truncated || cut
+		}
 		// Strict to Audit refused: say, over every binding of the policy,
 		// whether the Strict route still enforces or, owned by no one, the
 		// fence denies every exec. It is added last, after every cause that
