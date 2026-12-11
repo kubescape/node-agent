@@ -1,3 +1,4 @@
+import json
 import os
 import requests
 from datetime import datetime, timedelta, timezone
@@ -81,6 +82,49 @@ class PrometheusMetricsCollector:
         except requests.exceptions.RequestException as e:
             logger.error(f"Error querying Prometheus: {str(e)}")
             return None
+
+    def collect_event_counters(self):
+        """Save per-window counter increases in the node-agent benchmark artifacts."""
+        scope = f'{{namespace="{self.config.namespace}",pod=~"node-agent-.+"}}'
+        window = f"[{self.duration_minutes}m]"
+
+        def increase(metric):
+            return f"increase({metric}{scope}{window})"
+
+        def query(expression):
+            response = requests.get(
+                f"{self.config.url}/api/v1/query",
+                params={"query": expression, "time": self.end_time.isoformat()}, timeout=30,
+            )
+            response.raise_for_status()
+            data = response.json()
+            if data["status"] != "success":
+                raise RuntimeError(f"Prometheus counter query failed: {data}")
+            return data
+
+        queries = {
+            "events_total": f"sum by (event_type) ({increase('node_agent_ebpf_events_total')})",
+            "dedup_total": f"sum by (event_type, result) ({increase('node_agent_ebpf_dedup_total')})"
+                           f" or sum by (event_type, result) ({increase('node_agent_dedup_events_total')})",
+            "rule_total": f"sum by (rule_id) ({increase('node_agent_rule_processed_total')})"
+                          f" or sum by (rule_id) ({increase('node_agent_rule_counter')})",
+        }
+        for name, expression in queries.items():
+            data = query(expression)
+            if name == "events_total" and not data["data"]["result"]:
+                # Pre-OTel releases exposed one counter per event. increase() drops
+                # the metric name, so label each sum before combining the vectors.
+                legacy = ("exec", "open", "network", "dns", "syscall", "capability", "randomx",
+                          "symlink", "hardlink", "ssh", "http", "ptrace", "iouring", "kmod", "unshare", "bpf")
+                series = []
+                for old in legacy:
+                    count = increase(f"node_agent_{old}_counter")
+                    event = "capabilities" if old == "capability" else old
+                    series.append(f'label_replace(sum({count}), "event_type", "{event}", "", "")')
+                data = query(" or ".join(series))
+            with open(os.path.join(self.output_dir, f"{name}.json"), "w") as output:
+                json.dump(data, output, indent=2)
+            logger.info("Collected %s (%d series)", name, len(data["data"]["result"]))
 
     def process_metrics(self, metrics: List[Dict], metric_type: str) -> pd.DataFrame:
         """Process metrics into a DataFrame."""

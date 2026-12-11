@@ -17,6 +17,33 @@ one before/after eBPF dedup benchmark pass per PR and gates on
 methodology and the false-positive fix from
 [#519](https://github.com/armosec/private-node-agent/issues/519).
 
+## HTTP workload comparability
+
+The benchmark starts the load simulator before installing node-agent and keeps it
+running through the image swap. Each agent discovers the simulator in its startup
+scan. Comparing the same image twice also restarts the agent for the second
+measurement. After warmup, the harness checks each simulator's runtime
+container ID against its node-agent's collection add/remove records. It checks
+again after collecting metrics. The simulators must stay the same across both
+phases, and each agent must stay running throughout its measurement window.
+See [#1249](https://github.com/kubescape/node-agent/issues/1249) for the container
+discovery problem that made the original measurements bimodal.
+
+Each phase records counter increases over the same ten-minute window used for
+CPU and memory. The event, rule, and deduplication JSON files group by event
+type, rule ID, and event type/result respectively. The phase directory also
+contains the node-agent logs, the verified simulator identities, and the configured request count
+(`expected_http_requests`, from simulator replicas × HTTP rate × seconds).
+The artifact root records the Kind host's kernel release in `kernel-release.txt`.
+
+The gate requires a positive HTTP count in each phase. The node-wide HTTP
+counter includes background traffic and can count both ends of a request. A
+floor of 25% of the configured request count rejects runs with little traffic
+in both phases (15,000 events for one simulator at 100 requests/s for ten
+minutes). The larger count must also be within 10% of the smaller one. When
+either check fails, the report marks the workloads incomparable and the job
+fails before evaluating CPU or memory.
+
 ## Why Peak CPU is gated on p95, not max
 
 Each run samples node-agent CPU at 1-minute rate-window granularity over a
@@ -36,7 +63,7 @@ spike lands. The true max is still computed and shown in the report table
 ("Peak CPU (cores)") for visibility; it just no longer gates the build.
 
 Avg CPU and Avg/Peak Memory are unaffected — they don't show this bias (see
-#519's evidence) and remain gated on `SIGNIFICANT_THRESHOLD` (5%) against
+#519's evidence) and remain gated on `SIGNIFICANT_THRESHOLD` (10%) against
 their existing mean/max statistics.
 
 ### Verification
