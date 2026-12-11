@@ -1,0 +1,256 @@
+//go:build linux
+
+package integration
+
+import (
+	"errors"
+	"testing"
+
+	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+)
+
+// weakenFenceFake is a fence with restartfence's CommitClassWeaken (IG
+// kubescape/inspektor-gadget#75), which the pinned IG lacks.
+type weakenFenceFake struct {
+	*runtimeFenceFake
+	weakenErr error
+	weakened  []weakenCall
+}
+
+type weakenCall struct {
+	child      rf.ChildRef
+	generation uint64
+}
+
+func (f *weakenFenceFake) CommitClassWeaken(p rf.PodRef, c rf.ChildRef, generation uint64) (rf.PodRef, error) {
+	if f.weakenErr != nil {
+		return rf.PodRef{}, f.weakenErr
+	}
+	f.weakened = append(f.weakened, weakenCall{c, generation})
+	p.Revision++
+	return p, nil
+}
+
+// switchPlan is an Audit plan at revision with the switch intent.
+func switchPlan(revision string) sandboxpolicy.Plan {
+	p := revisionPlan(api.ModeAudit, revision)
+	p.ExecClassChange = true
+	return p
+}
+
+// liveStrictFence is a fence manager whose binding runs this agent's live
+// Strict route (census Strict at "s1", custody class Strict), handed over
+// to this agent (owner 1, generation 5). weaken: the fence has
+// CommitClassWeaken.
+func liveStrictFence(t *testing.T, weaken bool) (*ExecFenceManager, *runtimeFenceFake, *weakenFenceFake, sandboxpolicy.Binding, rf.ChildRef) {
+	t.Helper()
+	m, f, b := testFenceManager()
+	var w *weakenFenceFake
+	if weaken {
+		w = &weakenFenceFake{runtimeFenceFake: f}
+		m.kernel = w
+	}
+	child := rf.ChildRef{ID: 11, Identity: fenceBindingID(b)}
+	f.state = rf.PodState{PodRef: rf.PodRef{ID: 10, UIDHash: fenceHash("pod"), Revision: 2}, Fallback: rf.Strict, Children: []rf.ChildState{{ChildRef: child, Mode: rf.Strict}}}
+	strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeEnforce, "s1"), Known: true, Scope: true, MayStrict: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.RetainNativeBinding(t.Context(), b, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	f.state.Revision++
+	f.state.Children = []rf.ChildState{{ChildRef: child, Mode: rf.Strict, Owner: 1, Generation: 5}}
+	f.sealed, f.members = nil, nil
+	return m, f, w, b, child
+}
+
+// A Strict to Audit switch (DESIGN 4.4): the census keeps the child Strict
+// (no refence), BeforeReplace and the class-change guard admit the Audit
+// publication without a refence, and VerifyAndMove weakens the child at the
+// attested generation (CommitClassWeaken, not MoveChild). Afterwards the
+// child is Audit and an Audit plan without the intent publishes as usual.
+func TestExecFenceStrictToAuditSwitch(t *testing.T) {
+	m, f, w, b, child := liveStrictFence(t, true)
+	if !m.ClassWeakenSupported() {
+		t.Fatal("fence with CommitClassWeaken reports no weaken support")
+	}
+	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sealed) != 0 || len(f.members) != 1 || f.members[0].Mode != rf.Strict {
+		t.Fatalf("census: refenced %v members %+v, want the child kept Strict", f.sealed, f.members)
+	}
+	if err := m.BeforeReplace(t.Context(), b, "a1"); err != nil {
+		t.Fatalf("switch publication refused: %v", err)
+	}
+	if err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil || len(f.sealed) != 0 {
+		t.Fatalf("class-change guard: err %v refenced %v", err, f.sealed)
+	}
+	m.SetAttester(fenceTestAttester{generation: 6})
+	if err := m.VerifyAndMove(t.Context(), b, "a1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.weakened) != 1 || w.weakened[0] != (weakenCall{child, 6}) || len(f.moved) != 0 || len(f.sealed) != 0 {
+		t.Fatalf("weakened %v moved %v refenced %v, want one weaken at generation 6", w.weakened, f.moved, f.sealed)
+	}
+	key := fenceBindingID(b)
+	if v := m.bindings[key]; v.mode != rf.Audit || v.switching || m.native[key].class != rf.Audit {
+		t.Fatalf("after the weaken: binding %+v custody class %v", v, m.native[key].class)
+	}
+	// The next census lists the child Audit; a later Audit revision (no
+	// intent) is an ordinary same-class publication, handed over by
+	// MoveChild.
+	f.state.Children = []rf.ChildState{{ChildRef: child, Mode: rf.Audit, Owner: 1, Generation: 6}}
+	next := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeAudit, "a2"), Known: true, Scope: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{next}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.BeforeReplace(t.Context(), b, "a2"); err != nil || f.members[0].Mode != rf.Audit {
+		t.Fatalf("Audit revision after the switch: %v members %+v", err, f.members)
+	}
+	m.SetAttester(fenceTestAttester{generation: 7})
+	if err := m.VerifyAndMove(t.Context(), b, "a2"); err != nil || len(f.moved) != 1 || len(w.weakened) != 1 {
+		t.Fatalf("after the switch: err %v moved %v weakened %v", err, f.moved, w.weakened)
+	}
+}
+
+// Today's refusal stays without the intent, without CommitClassWeaken (the
+// pinned IG) and without this agent's Strict custody (a previous agent's
+// route after a restart): the child stays Strict and BeforeReplace refuses
+// with ErrExecFenceKeepsStrict.
+func TestExecFenceStrictToAuditRefusedWithoutSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		weaken, intent bool
+		dropCustody    bool
+		wantBound      bool
+		wantWeakenOK   bool
+	}{
+		{name: "no intent", weaken: true, wantBound: true, wantWeakenOK: true},
+		{name: "pinned fence", intent: true, wantBound: true},
+		{name: "no custody", weaken: true, intent: true, dropCustody: true, wantBound: true, wantWeakenOK: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, f, _, b, _ := liveStrictFence(t, tc.weaken)
+			if m.ClassWeakenSupported() != tc.wantWeakenOK {
+				t.Fatalf("ClassWeakenSupported %v", !tc.wantWeakenOK)
+			}
+			if tc.dropCustody {
+				delete(m.native, fenceBindingID(b))
+			}
+			plan := revisionPlan(api.ModeAudit, "a1")
+			plan.ExecClassChange = tc.intent
+			audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: plan, Known: true, Scope: true}
+			if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+				t.Fatal(err)
+			}
+			if f.members[0].Mode != rf.Strict {
+				t.Fatalf("census members %+v", f.members)
+			}
+			err := m.BeforeReplace(t.Context(), b, "a1")
+			var kept *sandboxpolicy.ExecFenceKeepsStrictError
+			if !errors.As(err, &kept) || kept.Bound != tc.wantBound {
+				t.Fatalf("BeforeReplace: %v, want keeps-Strict (bound %v)", err, tc.wantBound)
+			}
+			// Without a switching binding the class-change guard refences
+			// as every other native change does.
+			if err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil || len(f.sealed) != 1 {
+				t.Fatalf("class-change guard on a non-switching binding: err %v refenced %v", err, f.sealed)
+			}
+		})
+	}
+}
+
+// A switching binding is refenced by any native change other than its
+// class-change publication (a resume, an abort, a teardown): only
+// BeforeNativeClassChange keeps the handover.
+func TestExecFenceSwitchingBindingOtherNativeChangeRefences(t *testing.T) {
+	m, f, _, b, child := liveStrictFence(t, true)
+	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.BeforeNativeChange(t.Context(), b); err != nil || len(f.sealed) != 1 || f.sealed[0] != child {
+		t.Fatalf("BeforeNativeChange: err %v refenced %v", err, f.sealed)
+	}
+	// Another revision than the prepared one is not the switch either.
+	f.sealed = nil
+	if err := m.BeforeNativeClassChange(t.Context(), b, "other"); err != nil || len(f.sealed) != 1 {
+		t.Fatalf("class-change guard for another revision: err %v refenced %v", err, f.sealed)
+	}
+}
+
+// A failed weaken after the attested Audit commit is never refenced: the
+// child stays Strict and bound to this agent's route (stricter than it),
+// VerifyAndMove reports ExecFenceWeakenPendingError, and the next refresh
+// (census with the intent kept, same revision) weakens it.
+func TestExecFenceStrictToAuditWeakenRetried(t *testing.T) {
+	m, f, w, b, child := liveStrictFence(t, true)
+	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatal(err)
+	}
+	w.weakenErr = errors.New("fence row busy")
+	m.SetAttester(fenceTestAttester{generation: 6})
+	err := m.VerifyAndMove(t.Context(), b, "a1")
+	var pending *sandboxpolicy.ExecFenceWeakenPendingError
+	if !errors.As(err, &pending) {
+		t.Fatalf("failed weaken: %v, want ExecFenceWeakenPendingError", err)
+	}
+	if len(f.sealed) != 0 || len(f.moved) != 0 || m.bindings[fenceBindingID(b)].mode != rf.Strict {
+		t.Fatalf("after a failed weaken: refenced %v moved %v binding %+v", f.sealed, f.moved, m.bindings[fenceBindingID(b)])
+	}
+	// The retry: the route already runs the Audit revision.
+	w.weakenErr = nil
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sealed) != 0 || f.members[0].Mode != rf.Strict {
+		t.Fatalf("retry census: refenced %v members %+v", f.sealed, f.members)
+	}
+	if err := m.BeforeReplace(t.Context(), b, "a1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.VerifyAndMove(t.Context(), b, "a1"); err != nil || len(w.weakened) != 1 || w.weakened[0] != (weakenCall{child, 6}) {
+		t.Fatalf("retry: err %v weakened %v", err, w.weakened)
+	}
+}
+
+// A switch whose route fails attestation is refenced as any failed
+// attestation is (fail-closed), and nothing is weakened.
+func TestExecFenceStrictToAuditAttestationFailureRefences(t *testing.T) {
+	m, f, w, b, child := liveStrictFence(t, true)
+	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatal(err)
+	}
+	m.SetAttester(fenceTestAttester{err: errors.New("not protected")})
+	err := m.VerifyAndMove(t.Context(), b, "a1")
+	if err == nil || errors.As(err, new(*sandboxpolicy.ExecFenceWeakenPendingError)) {
+		t.Fatalf("failed attestation: %v", err)
+	}
+	if len(w.weakened) != 0 || len(f.sealed) != 1 || f.sealed[0] != child {
+		t.Fatalf("weakened %v refenced %v", w.weakened, f.sealed)
+	}
+}
+
+// A switching classification never becomes a first publication's custody:
+// the switch needs this agent's live Strict route.
+func TestExecFenceSwitchRefusesFirstPublicationCustody(t *testing.T) {
+	m, _, _, b, _ := liveStrictFence(t, true)
+	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatal(err)
+	}
+	release := m.native[fenceBindingID(b)]
+	delete(m.native, fenceBindingID(b))
+	// Custody dropped after the census: the binding stays switching.
+	if _, err := m.RetainNativeBinding(t.Context(), b, "a1"); err == nil {
+		t.Fatal("first publication admitted for a switching binding")
+	}
+	m.native[fenceBindingID(b)] = release
+}

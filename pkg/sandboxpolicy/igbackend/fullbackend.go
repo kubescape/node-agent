@@ -116,6 +116,15 @@ type NativeChangeGuard interface {
 	BeforeNativeChange(context.Context, sandboxpolicy.Binding) error
 }
 
+// NativeClassChangeGuard is a NativeChangeGuard that can admit a live exec
+// class change (Strict to Audit) without the refence BeforeNativeChange
+// does: the fence child keeps its Strict handover until the fence weakens
+// it after the commit. For any other change it refences as
+// BeforeNativeChange.
+type NativeClassChangeGuard interface {
+	BeforeNativeClassChange(ctx context.Context, binding sandboxpolicy.Binding, revision string) error
+}
+
 // NativeBindingRetainer is implemented by guards whose teardown evidence must
 // survive discovery loss. The returned callback does only local bookkeeping;
 // both calls run with the exact native record locked, never under b.mu.
@@ -174,6 +183,26 @@ func (b *FullBackend) beforeNativeChange(ctx context.Context, r *fullRecord) err
 		return nil
 	}
 	return guard.BeforeNativeChange(ctx, r.binding)
+}
+
+// beforeNativeUpdate is beforeNativeChange for a publication of plan on the
+// live route: a class-change publication (Plan.ExecClassChange) asks a
+// NativeClassChangeGuard, which keeps the handover only for a binding the
+// fence prepared for the switch.
+func (b *FullBackend) beforeNativeUpdate(ctx context.Context, r *fullRecord, plan sandboxpolicy.Plan) error {
+	b.mu.Lock()
+	guard := b.nativeChangeGuard
+	b.mu.Unlock()
+	if classGuard, ok := guard.(NativeClassChangeGuard); ok && plan.ExecClassChange {
+		return classGuard.BeforeNativeClassChange(ctx, r.binding, plan.Revision)
+	}
+	return b.beforeNativeChange(ctx, r)
+}
+
+// ExecModeSwitchSupported is the engine's (sandboxpolicy.ExecModeSwitcher).
+func (b *FullBackend) ExecModeSwitchSupported() bool {
+	switcher, ok := b.engine.(sandboxpolicy.ExecModeSwitcher)
+	return ok && switcher.ExecModeSwitchSupported()
 }
 
 func (b *FullBackend) retainNativeBinding(ctx context.Context, r *fullRecord, revision string) error {
@@ -489,7 +518,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		publication, e := r.instance.Activate(ctx)
 		err = errors.Join(e, b.publication(r, publication))
 	} else {
-		if err := b.beforeNativeChange(ctx, r); err != nil {
+		if err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
 		}
 		if err = r.catalog.Stage(generation, plan, program); err != nil {

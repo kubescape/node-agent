@@ -211,6 +211,13 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 				b.held, b.holdRestore = &h, true
 				return b
 			}
+			if now.Before(h.until) && strictToAudit(h.strict, h.rootRole, b.plan) && c.execModeSwitchSupported() {
+				// A held Strict route with an Audit policy back: switched
+				// in place (markClassChange sets the intent); the hold
+				// ends when its exec section commits, as above.
+				b.held, b.holdRestore = &h, true
+				return b
+			}
 			h.end = execHoldExpired
 			if !ExecPlanAuditOnly(Plan{Policies: newExec}) != h.strict {
 				h.end = execHoldModeChanged
@@ -332,6 +339,11 @@ func (c *Controller) pruneExecHolds() {
 	for key := range c.nativeIDs {
 		if _, ok := c.bindings[key]; !ok {
 			delete(c.nativeIDs, key)
+		}
+	}
+	for key := range c.execSwitches {
+		if _, ok := c.bindings[key]; !ok {
+			delete(c.execSwitches, key)
 		}
 	}
 }

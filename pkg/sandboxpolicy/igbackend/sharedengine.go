@@ -218,6 +218,10 @@ type SharedEngine struct {
 	attachReported   time.Time
 	attachSuppressed uint64
 
+	// classChange is IG's live class-change surface (sharedClassChange);
+	// set at construction.
+	classChange sharedClassChange
+
 	// unavailable is the product start's refusal at agent start (kernel or
 	// image selection, manifest binding, profile): nothing ever starts and
 	// health reports it. Set only at construction.
@@ -254,7 +258,7 @@ var _ sharedAuditFaultEngine = (*SharedEngine)(nil)
 func (e *SharedEngine) decodesSharedAuditFaults() bool { return true }
 
 func newSharedEngine(mode sharedEngineMode, start func(context.Context) (sharedNode, error), onError func(error)) *SharedEngine {
-	return &SharedEngine{mode: mode, start: start, onError: onError, instances: map[*sharedInstance]struct{}{}, cgroups: map[uint64]*sharedInstance{}, retired: map[retiredScope]struct{}{}, now: time.Now}
+	return &SharedEngine{mode: mode, start: start, onError: onError, instances: map[*sharedInstance]struct{}{}, cgroups: map[uint64]*sharedInstance{}, retired: map[retiredScope]struct{}{}, now: time.Now, classChange: pinnedClassChange{}}
 }
 
 func (e *SharedEngine) report(err error) {
@@ -942,6 +946,16 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	// enforceable.
 	wantGate := imageOnlyExec(input.Source)
 	input.ExecMap = fullruntime.SharedExecMap{Judge: wantGate}
+	// A Strict to Audit switch of the live route (the controller's intent,
+	// a capable product object, and the class IG froze is Strict): IG is
+	// asked to accept the class change. Without the intent or the
+	// capability IG refuses it as before (ErrSharedClassChange).
+	classChange := i.engine.classChange
+	switching := plan.ExecClassChange && classChange != nil && classChange.Supported() &&
+		sandboxpolicy.ExecPlanAuditOnly(plan) && !sandboxpolicy.ExecPlanAuditOnly(i.plan)
+	if switching {
+		classChange.Allow(&input)
+	}
 	retriedGate := false
 	for attempt := 0; attempt < SharedPublishAttempts; attempt++ {
 		compiled, err := i.session.Compile(input)
@@ -949,6 +963,9 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			if sharedTerminal(err) {
 				i.endLocked(0, err, plan)
 				return fullruntime.PublicationResult{}, terminalBindingError(err)
+			}
+			if switching && classChange.Draining(err) {
+				return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchDrainingError{Err: err}
 			}
 			if errors.Is(err, fullruntime.ErrSharedClassChange) && sandboxpolicy.ExecPlanAuditOnly(i.plan) && !sandboxpolicy.ExecPlanAuditOnly(plan) {
 				// Audit to Strict on the live route (its class is frozen
@@ -980,6 +997,14 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			return fullruntime.PublicationResult{}, terminalBindingError(err)
 		}
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
+		if switching && err != nil && classChange.Draining(err) && !errors.As(err, &outcomeUnknown) {
+			// The class change was refused before its commit (execs of the
+			// old revision still in flight): nothing is pending, the
+			// last-good route stays.
+			i.unstage(compiled.Generation)
+			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
+			return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchDrainingError{Err: err}
+		}
 		if input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable) && !errors.As(err, &outcomeUnknown) {
 			// Refused before any command, or a kernel refusal that BPF
 			// undid: nothing was committed. An older unknown outcome is
@@ -1047,6 +1072,11 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			}
 		}
 		i.epochs, i.routeEpochs = epochs, compiled.Epochs
+		if switching {
+			// IG froze the new class: later refusals (endLocked, the
+			// Audit to Strict refusal above) read it from i.plan.
+			i.plan = plan
+		}
 		return fullruntime.PublicationResult{Committed: true, Generation: header.Generation}, mismatch
 	}
 	return fullruntime.PublicationResult{}, fmt.Errorf("shared compilation stale after %d attempts: %w", SharedPublishAttempts, fullruntime.ErrSharedCompiledStale)
