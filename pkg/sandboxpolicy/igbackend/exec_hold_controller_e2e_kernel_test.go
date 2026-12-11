@@ -129,11 +129,14 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 	writer := &e2eStatusWriter{reports: map[string]*api.SandboxPolicyNodeStatus{}}
 	controller, err := sandboxpolicy.NewController(client, sections, nil, writer, sandboxpolicy.Options{Node: api.NodeReference{Name: "node", UID: "node-uid"}, AgentNamespace: "agent", ExecHoldGrace: grace})
 	require.NoError(t, err)
-	// refresh applies the controller's selector, as discovery does: the pod
-	// stays in the snapshot only while a policy selects it or a hold keeps it.
+	// refresh applies the controller's selector as discovery does without
+	// the fence census (snapshotBindings): to the container's API metadata,
+	// before its runtime identity is known. The pod stays in the snapshot
+	// only while a policy selects it or a hold keeps it.
+	metadata := sandboxpolicy.Binding{PodUID: pod.PodUID, KubeletPodUID: pod.KubeletPodUID, Namespace: pod.Namespace, PodName: pod.PodName, ContainerName: pod.ContainerName, Kind: pod.Kind, PodLabels: pod.PodLabels, NamespaceLabels: pod.NamespaceLabels}
 	refresh := func(label string) error {
 		err := controller.Refresh(ctx, func(_ context.Context, selected func(sandboxpolicy.Binding) bool) ([]sandboxpolicy.Binding, error) {
-			if selected(pod) {
+			if selected(metadata) {
 				return []sandboxpolicy.Binding{pod}, nil
 			}
 			t.Logf("SNAPSHOT %s: pod not selected", label)

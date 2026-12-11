@@ -140,8 +140,11 @@ IG_IMAGE_EVIDENCE_CONTAINER_ID=$CID IG_EXEC_E2E_POD_NAME=slot-h1 IG_EXEC_E2E_POD
   ./igbackend.test -test.run '^TestExecHoldControllerE2EKernel$' -test.v -test.count=1
 ```
 
-Each run binds policy `uid-hold-1` (deny `/tmp/x/true`) on one `serve`
-pod, deletes it (held: the denied path runs, no refresh error), then:
+The snapshot selects on the container's API metadata only, as
+`snapshotBindings` does without the fence census, so the hold keeps the
+container by pod UID, container name and kind. Each run binds policy
+`uid-hold-1` (deny `/tmp/x/true`) on one `serve` pod, deletes it (held: the
+denied path runs, no refresh error), then:
 
 | `IG_EXEC_E2E_HOLD_CASE` | Then | Expected |
 | --- | --- | --- |
