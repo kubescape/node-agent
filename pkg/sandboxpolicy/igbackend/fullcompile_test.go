@@ -345,3 +345,31 @@ func TestFullVerdictUserRulesKeepTheirNamesWithLoaderRules(t *testing.T) {
 		t.Fatalf("decoded rules %v, want %v", got, want)
 	}
 }
+
+// A route's native ID (CompiledPolicy.NativeID) is the policy ID published
+// to IG, which fixes it per route (G019); verdicts are still attributed to
+// the plan's own policy identity.
+func TestFullPoliciesPublishNativeID(t *testing.T) {
+	plan := loaderPlan(api.ActionDeny, execRule("sh", api.ActionAllow, "/bin/sh"))
+	policies, err := fullPolicies(sandboxpolicy.Binding{ContainerName: "app"}, plan)
+	if err != nil || policies[0].ID != "uid-loader" {
+		t.Fatalf("without a native ID: %q, %v", policies[0].ID, err)
+	}
+	plan.Policies[0].NativeID = "uid-first"
+	policies, err = fullPolicies(sandboxpolicy.Binding{ContainerName: "app"}, plan)
+	if err != nil || policies[0].ID != "uid-first" {
+		t.Fatalf("native ID not published: %q, %v", policies[0].ID, err)
+	}
+	binding := sandboxpolicy.Binding{ContainerName: "app", CgroupID: 12}
+	program, err := CompileFull(binding, plan, 3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder, err := NewFullVerdictDecoder(binding, plan, program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decoder.policies) != 1 || decoder.policies[0].Policy.UID != "uid-loader" {
+		t.Fatalf("verdicts attributed to %+v, want the plan's policy uid-loader", decoder.policies)
+	}
+}

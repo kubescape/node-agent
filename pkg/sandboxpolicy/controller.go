@@ -61,6 +61,15 @@ type Options struct {
 	// ExecRestartFence: the exec restart fence is active on this node
 	// (ExecRestartFence().Active); it selects StopReporting's final report.
 	ExecRestartFence bool
+	// ExecHoldGrace is how long a running container's exec binding is held
+	// as an allow-all revision in its class after its exec section or
+	// policy is removed, instead of being withdrawn (withdrawal is terminal
+	// per cgroup). Re-adding an exec policy of the same class within it is an
+	// in-place edit. Zero or less: no hold (the binding is withdrawn at
+	// once). See holdExec.
+	ExecHoldGrace time.Duration
+	// Now returns the current time (nil: time.Now). Tests set it.
+	Now func() time.Time
 }
 
 // HooksUnproven lists the hooks of a section not proven to run (hook ->
@@ -171,6 +180,14 @@ type Controller struct {
 	// valid, not-off policy with FileWriteActivityAnnotation "true" to that
 	// binding; set after each reconcile (see FileWriteActivityBinding).
 	fileWriteActivity atomic.Pointer[map[string]Binding]
+	// execHolds holds, by binding key, the exec binding holds (holdExec).
+	// An entry is removed when its binding leaves bindings
+	// (pruneExecHolds, at each reconcile) or when an exec policy of the
+	// same class comes back. Guarded by mu.
+	execHolds map[string]execHold
+	// nativeIDs holds, by binding key, the native policy ID of the
+	// binding's exec route (applyNativeID). Pruned with execHolds.
+	nativeIDs map[string]types.UID
 }
 
 var _ watcher.Adaptor = (*Controller)(nil)
@@ -1259,6 +1276,26 @@ type preparedExecBinding struct {
 	err      error
 	// failed holds the policy UIDs that failed to compile for this binding.
 	failed map[string]bool
+	// held: the binding has an exec hold (holdExec); with neither flag
+	// below, plan carries the hold's allow-all revision.
+	held *execHold
+	// holdRestore: an exec policy of the hold's class is back; plan is its
+	// plan, published on the live route (the hold ends when it commits).
+	holdRestore bool
+	// holdWithdraw: the hold ended with an exec policy present (other
+	// class, or past the deadline); plan is the held plan, and the held
+	// route is withdrawn instead of replaced (withdrawHeldExec).
+	holdWithdraw bool
+	// execTerminal: the binding's held route was withdrawn for the
+	// cgroup's life; plan has no exec, and the fence census classifies the
+	// binding Off.
+	execTerminal bool
+	// holdRefusal is reported on the selected exec policies (holdWithdraw,
+	// or execTerminal with an exec policy selected).
+	holdRefusal error
+	// holdFenceRetry: execTerminal with the fence step of its withdrawal
+	// pending (execHold.fencePending).
+	holdFenceRetry bool
 }
 
 // prepareBinding compiles the binding's plan from policies, with the network
@@ -1337,6 +1374,9 @@ func (c *Controller) prepareBinding(ctx context.Context, key string, binding Bin
 }
 
 func (b preparedExecBinding) noExec() bool {
+	if b.held != nil || b.execTerminal {
+		return false
+	}
 	if b.err != nil || len(b.selected) == 0 {
 		return false
 	}
@@ -1410,6 +1450,8 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	}
 	b := buildConfig(c.objects, c.clusterCIDRs, c.options.File)
 	built = &b
+	now := c.now()
+	c.pruneExecHolds()
 	failures, policies, classes, classErrors, policyErrors := b.failures, b.policies, b.classes, b.classErrors, b.policyErrors
 	networkPlans, filePlans := b.networkPlans, b.filePlans
 	failedBindings := make(map[string]int)
@@ -1430,9 +1472,9 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		prepared = make(map[string]preparedExecBinding, len(c.bindings))
 		fenceCandidates = make([]ExecFenceCandidate, 0, len(c.bindings))
 		for key, binding := range c.bindings {
-			b := c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans)
+			b := c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now))
 			prepared[key] = b
-			fenceCandidates = append(fenceCandidates, fenceCandidate(binding, b, c.execPlan(b.plan), policies))
+			fenceCandidates = append(fenceCandidates, holdCandidate(fenceCandidate(binding, b, c.execPlan(b.plan), policies), b))
 		}
 		podHolds, err := c.options.ExecFence.Prepare(ctx, fenceCandidates)
 		if err != nil {
@@ -1520,7 +1562,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		current, found := prepared[key]
 		if !found {
-			current = c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans)
+			current = c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now))
 		}
 		selected, old, hasOld, plan, candidateErr, failedHere := current.selected, current.old, current.hasOld, current.plan, current.err, current.failed
 		census := census
@@ -1532,7 +1574,33 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			complete = false
 		}
 		var backendErr error
-		if len(selected) > MaxPoliciesPerBinding {
+		if current.holdRefusal != nil {
+			// The policy's exec is not applied to this container until it
+			// restarts (its held route is withdrawn or being withdrawn).
+			failures = append(failures, current.holdRefusal)
+			for _, p := range selected {
+				if p.hasExec() {
+					uid := string(p.identity.UID)
+					policyErrors[uid] = errors.Join(policyErrors[uid], current.holdRefusal)
+					failedHere[uid] = true
+				}
+			}
+		}
+		var heldFenceErr error
+		if current.holdFenceRetry {
+			heldFenceErr = c.retryHeldFence(ctx, key, binding)
+		}
+		var execOut ExecSectionResult
+		if current.holdWithdraw {
+			// Never publish the incoming policy over the held route:
+			// withdraw it first (a held pod census is retried at the next
+			// reconcile).
+			if census != nil {
+				backendErr = census
+			} else {
+				backendErr = c.withdrawHeldExec(ctx, key, old)
+			}
+		} else if len(selected) > MaxPoliciesPerBinding {
 			backendErr = candidateErr
 			if hasOld {
 				backendErr = errors.Join(backendErr, c.attest(ctx, old))
@@ -1557,7 +1625,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 				backendErr = c.withdrawManagedFence(ctx, binding, old, hasOld)
 			}
 			if backendErr == nil {
-				backendErr = c.replace(ctx, binding, plan, census)
+				backendErr = c.replaceExec(ctx, binding, plan, census, &execOut)
 			}
 		} else if hasOld && census != nil && !(errors.As(census, new(*execFencePodHold)) && c.options.ExecFence.NativeOnly(ctx, old.binding)) {
 			backendErr = c.withdrawHoldingExec(ctx, old, census)
@@ -1567,11 +1635,14 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			backendErr = c.withdraw(ctx, old)
 		} else if hasOld {
 			backendErr = c.withdrawWithIntent(ctx, old, candidateErr == nil && len(selected) == 0)
-		} else if c.options.ExecFence != nil && census == nil && candidateErr == nil && len(selected) == 0 {
+		} else if c.options.ExecFence != nil && census == nil && candidateErr == nil && len(selected) == 0 && !current.execTerminal {
+			// A terminal held binding's fence step is retried by its hold
+			// (retryHeldFence), not withdrawn again here.
 			if _, pending := c.withdrawals[key]; !pending {
 				backendErr = c.withdrawManagedFence(ctx, binding, old, false)
 			}
 		}
+		backendErr = errors.Join(backendErr, heldFenceErr)
 		if backendErr != nil {
 			failures = append(failures, backendErr)
 			for _, p := range selected {
@@ -1590,6 +1661,9 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		for uid := range failedHere {
 			failedBindings[uid]++
 		}
+		if current.held != nil && !current.holdWithdraw {
+			c.holdCommitted(key, current, execOut)
+		}
 	}
 	c.failedBindings = failedBindings
 	c.plansComplete.Store(complete)
@@ -1603,6 +1677,13 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		for _, binding := range c.withdrawals {
 			remaining[binding.binding.PodUID] = true
+		}
+		for key, h := range c.execHolds {
+			// A held route withdrawn without its fence step done: the
+			// pod is not deactivated before its child is Off.
+			if h.fencePending {
+				remaining[c.bindings[key].PodUID] = true
+			}
 		}
 		for _, candidate := range fenceCandidates {
 			if !candidate.Scope && candidate.Known && !remaining[candidate.Binding.PodUID] && held[candidate.Binding.PodUID] == nil {
@@ -1911,7 +1992,10 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			}
 		}
 	} else {
-		if hasSections && c.options.ExecFence != nil {
+		if hasSections {
+			// The exec section's own outcome, also without the fence: the
+			// hold (holdCommitted) reads it, and another section's failure
+			// must not hide a committed exec section.
 			result, exec, err = sections.ReplaceExec(ctx, binding, plan, nil)
 		} else {
 			result, err = c.backend.Replace(ctx, binding, plan)
@@ -2370,7 +2454,12 @@ func (c *Controller) Refresh(ctx context.Context, snapshot func(context.Context,
 	if snapshot == nil {
 		err = fmt.Errorf("binding snapshot resolver is required")
 	} else {
-		bindings, err = snapshot(ctx, selectorFor(configuration))
+		selected := selectorFor(configuration)
+		// A container whose exec route a hold keeps stays discovered
+		// although no policy selects it any more (holdKeeper); its runtime
+		// identity is still checked, so an ended container retires.
+		keeps := c.holdKeeper()
+		bindings, err = snapshot(ctx, func(b Binding) bool { return selected(b) || keeps(b) })
 	}
 	// A pending-only snapshot still carries the complete correlated set. Bind it;
 	// the pending containers keep status NotReady. Pending containers are never
@@ -2457,10 +2546,13 @@ func (c *Controller) withdrawDisabled(ctx context.Context) error {
 	for _, pending := range c.withdrawals {
 		failures = append(failures, c.withdraw(ctx, pending))
 	}
-	for _, old := range c.active {
+	for key, old := range c.active {
 		retained := Plan{}
 		for _, p := range old.plan.Policies {
-			if keep[string(p.Identity.UID)] {
+			// A hold's synthetic policy names no object: it is kept while
+			// its hold is active (the hold is decided again once the
+			// bindings are known), never taken for a deleted policy.
+			if keep[string(p.Identity.UID)] || (p.Identity.Kind == execHoldKind && c.activeHold(key)) {
 				retained.Policies = append(retained.Policies, p)
 			}
 		}

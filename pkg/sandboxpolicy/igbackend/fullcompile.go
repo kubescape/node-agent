@@ -38,7 +38,11 @@ func fullPolicies(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan) ([]ful
 		if p.Exec.DefaultMode != "" {
 			return nil, fmt.Errorf("exec defaultMode requires native IG ABI support")
 		}
-		policy := fullpolicy.Policy{ID: string(p.Identity.UID), Revision: p.Revision, Mode: fullpolicy.Mode(p.Mode), RootRole: p.RootRole, Default: fullpolicy.Action(p.Exec.Default)}
+		id := p.Identity.UID
+		if p.NativeID != "" {
+			id = p.NativeID // the route's fixed policy ID (CompiledPolicy.NativeID)
+		}
+		policy := fullpolicy.Policy{ID: string(id), Revision: p.Revision, Mode: fullpolicy.Mode(p.Mode), RootRole: p.RootRole, Default: fullpolicy.Action(p.Exec.Default)}
 		for _, r := range p.Exec.Rules {
 			if r.Except != nil {
 				return nil, fmt.Errorf("rule %q exceptions require native IG ABI support", r.Name)

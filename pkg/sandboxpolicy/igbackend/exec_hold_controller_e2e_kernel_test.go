@@ -1,0 +1,272 @@
+package igbackend
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime/local"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic/fake"
+	orasoci "oras.land/oras-go/v2/content/oci"
+)
+
+// TestExecHoldControllerE2EKernel runs the exec binding hold (SUB-10610)
+// through the production controller on the shared product engine, on a
+// disposable containerd guest, for one running "serve" pod. Opt-in, root,
+// BPF LSM; see docs/features/sandbox-policy-kernel-e2e.md.
+//
+// Every case binds policy uid-hold-1 (deny /tmp/x/true), deletes it (the
+// route is held: the denied path runs, no error), then:
+//
+//   - same: re-creates it as uid-hold-2 in the same mode. IG accepts the
+//     revision (published under the route's native ID uid-hold-1), the
+//     policy is Ready, and the denied path is enforced again with verdicts
+//     attributed to uid-hold-2.
+//   - modechange: re-creates it in the other mode. Each refresh reports
+//     ExecHoldModeChange; the held route is withdrawn and no exec is refused
+//     (no EPERM window) at any point.
+//   - expiry: waits past the grace period; the route is withdrawn, and a
+//     re-created same-mode policy reports ExecHoldExpired at each refresh.
+//
+// Environment: IG_EXEC_E2E=1, IG_EXEC_E2E_HOLD_CASE (same | modechange |
+// expiry), IG_IMAGE_EVIDENCE_CONTAINER_ID, IG_EXEC_E2E_POD_NAME and
+// IG_EXEC_E2E_POD_UID (a serve pod and its CRI pod), IG_EXEC_E2E_MODE;
+// layout, image and digest as in TestExecRootContractE2EKernel.
+func TestExecHoldControllerE2EKernel(t *testing.T) {
+	hold := os.Getenv("IG_EXEC_E2E_HOLD_CASE")
+	if os.Getenv("IG_EXEC_E2E") != "1" || hold == "" {
+		t.Skip("explicit disposable containerd guest opt-in required")
+	}
+	require.Contains(t, []string{"same", "modechange", "expiry"}, hold)
+	id := os.Getenv("IG_IMAGE_EVIDENCE_CONTAINER_ID")
+	mode := api.PolicyMode(os.Getenv("IG_EXEC_E2E_MODE"))
+	require.True(t, fullContainerID(id))
+	require.Contains(t, []api.PolicyMode{api.ModeEnforce, api.ModeAudit}, mode)
+	other := map[api.PolicyMode]api.PolicyMode{api.ModeEnforce: api.ModeAudit, api.ModeAudit: api.ModeEnforce}[mode]
+	grace := 2 * time.Minute
+	if hold == "expiry" {
+		grace = 20 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+
+	store, err := orasoci.New(os.Getenv("IG_EXEC_E2E_LAYOUT"))
+	require.NoError(t, err)
+	var profile *fullruntime.SharedProfile
+	for _, pin := range fullruntime.SharedProductImagePins() {
+		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
+			profile = &pin.SharedProfile
+			require.Equal(t, productPinManifest(pin), os.Getenv("IG_EXEC_E2E_DIGEST"))
+		}
+	}
+	require.NotNil(t, profile)
+	rt := local.New()
+	require.NoError(t, rt.Init(nil))
+	defer rt.Close()
+	engine, err := NewSharedProductEngine(ctx, rt, SharedProductConfig{
+		Image: SharedProductImage{Image: os.Getenv("IG_EXEC_E2E_IMAGE"), ManifestDigest: os.Getenv("IG_EXEC_E2E_DIGEST"), Profile: profile},
+		Store: store, ContainerdAddress: "/run/containerd/containerd.sock", ImageProcRoot: "/proc", ImageHostRoot: "/",
+	}, func(err error) { t.Logf("engine report: %v", err) })
+	require.NoError(t, err)
+	source, err := NewContainerdFullSource("/run/containerd/containerd.sock", "/", "/proc", "/sys/fs/cgroup", ImageIndexLimits{})
+	require.NoError(t, err)
+	evidence, err := source.source.Evidence(ctx, id)
+	require.NoError(t, err)
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", evidence.PID))
+	require.NoError(t, err)
+	var cg string
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "0::") {
+			cg = strings.TrimPrefix(line, "0::")
+		}
+	}
+	var cgroup, mountns unix.Stat_t
+	require.NoError(t, unix.Stat("/sys/fs/cgroup"+cg, &cgroup))
+	require.NoError(t, unix.Stat(fmt.Sprintf("/proc/%d/ns/mnt", evidence.PID), &mountns))
+	pod := sandboxpolicy.Binding{Runtime: "containerd", ContainerID: id, PID: evidence.PID, CgroupID: cgroup.Ino, CgroupPath: cg, MountNamespace: mountns.Ino,
+		ContainerName: "c", PodUID: types.UID(os.Getenv("IG_EXEC_E2E_POD_UID")), Namespace: "rc", PodName: os.Getenv("IG_EXEC_E2E_POD_NAME"), Kind: "regular", PodLabels: map[string]string{"app": "e2e"}, NamespaceLabels: map[string]string{}}
+
+	verdicts := &e2eReceiver{}
+	full, err := NewFull(engine, &e2eSource{inner: source}, verdicts, func(err error) { t.Logf("backend report: %v", err) })
+	require.NoError(t, err)
+	sections, err := sandboxpolicy.NewSectionBackend(full, nil, nil)
+	require.NoError(t, err)
+	defer func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Minute)
+		defer closeCancel()
+		t.Logf("backend close: %v", full.Close(closeCtx))
+		t.Logf("source close: %v", source.Close())
+	}()
+
+	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		sandboxpolicy.PolicyGVR: "SandboxPolicyList", sandboxpolicy.ClusterPolicyGVR: "ClusterSandboxPolicyList",
+		sandboxpolicy.ClassesGVR: "SandboxPolicyClassesList", sandboxpolicy.NodeStatusGVR: "SandboxPolicyNodeStatusList"})
+	policies := client.Resource(sandboxpolicy.PolicyGVR).Namespace("rc")
+	create := func(uid string, m api.PolicyMode) {
+		p := &api.SandboxPolicy{TypeMeta: metav1.TypeMeta{APIVersion: api.SchemeGroupVersion.String(), Kind: "SandboxPolicy"},
+			ObjectMeta: metav1.ObjectMeta{Name: "hold", Namespace: "rc", UID: types.UID(uid), Generation: 1},
+			Spec: api.SandboxPolicySpec{PolicySpec: api.PolicySpec{Containers: []string{"*"}, Mode: m,
+				Exec: &api.ExecSection{Default: api.ActionAllow, Rules: []api.ExecRule{{Rule: api.Rule{Name: "deny-x", Action: api.ActionDeny}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/tmp/x/true"}}}}}}}}}
+		raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(p)
+		require.NoError(t, err)
+		_, err = policies.Create(ctx, &unstructured.Unstructured{Object: raw}, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	writer := &e2eStatusWriter{reports: map[string]*api.SandboxPolicyNodeStatus{}}
+	controller, err := sandboxpolicy.NewController(client, sections, nil, writer, sandboxpolicy.Options{Node: api.NodeReference{Name: "node", UID: "node-uid"}, AgentNamespace: "agent", ExecHoldGrace: grace})
+	require.NoError(t, err)
+	// refresh applies the controller's selector as discovery does without
+	// the fence census (snapshotBindings): to the container's API metadata,
+	// before its runtime identity is known. The pod stays in the snapshot
+	// only while a policy selects it or a hold keeps it.
+	metadata := sandboxpolicy.Binding{PodUID: pod.PodUID, KubeletPodUID: pod.KubeletPodUID, Namespace: pod.Namespace, PodName: pod.PodName, ContainerName: pod.ContainerName, Kind: pod.Kind, PodLabels: pod.PodLabels, NamespaceLabels: pod.NamespaceLabels}
+	refresh := func(label string) error {
+		err := controller.Refresh(ctx, func(_ context.Context, selected func(sandboxpolicy.Binding) bool) ([]sandboxpolicy.Binding, error) {
+			if selected(metadata) {
+				return []sandboxpolicy.Binding{pod}, nil
+			}
+			t.Logf("SNAPSHOT %s: pod not selected", label)
+			return nil, nil
+		})
+		t.Logf("REFRESH %s: err=%.400v", label, err)
+		return err
+	}
+	var failures []string
+	fail := func(format string, args ...any) {
+		failures = append(failures, fmt.Sprintf(format, args...))
+		t.Logf("MISMATCH "+format, args...)
+	}
+	ready := func(label, uid string, want metav1.ConditionStatus, reason string) {
+		c, ok := writer.ready(uid)
+		t.Logf("READY %s %s: %s %s %.300q", label, uid, c.Status, c.Reason, c.Message)
+		if !ok || c.Status != want || (reason != "" && c.Reason != reason) {
+			fail("%s: %s Ready %s/%s, want %s/%s", label, uid, c.Status, c.Reason, want, reason)
+		}
+	}
+	refused := func(label string, err error, reason string) {
+		var r *sandboxpolicy.BindingRefusedError
+		if !errors.As(err, &r) || r.Reason != reason {
+			fail("%s: refresh error %v, want %s", label, err, reason)
+		}
+	}
+	// probe runs the denied and the allowed path once in the pod. want is
+	// "enforce" (denied, deny verdict), "audit" (runs, would-deny verdict)
+	// or "none" (both run, no refusal). uid, when set, is the policy the
+	// verdict must be attributed to.
+	probe := func(label, want, uid string) {
+		mark := verdicts.count()
+		before, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/tmp/result", pod.PID))
+		require.NoError(t, e2eSend(ctx, pod.PID, "go"))
+		var out string
+		for range 200 {
+			data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/tmp/result", pod.PID))
+			if out = strings.TrimPrefix(string(data), string(before)); strings.Count(out, "\n") >= 2 {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		var got *sandboxpolicy.Verdict
+		for i := 0; i < 60 && want != "none"; i++ {
+			for _, v := range verdicts.since(mark) {
+				if v.TargetPath == "/tmp/x/true" && v.CgroupID == pod.CgroupID && (v.Verdict == api.ActionDeny || v.WouldDeny) {
+					got = &v
+				}
+			}
+			if got != nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		denied := !strings.Contains(out, "deny rc=0")
+		desc := "no verdict"
+		if got != nil {
+			desc = fmt.Sprintf("verdict %s would_deny=%v policy %s", got.Verdict, got.WouldDeny, got.Policy.UID)
+		}
+		t.Logf("EXEC %s: %q %s", label, out, desc)
+		if !strings.Contains(out, "allow rc=0") {
+			fail("%s: allowed path refused: %q", label, out)
+		}
+		switch want {
+		case "enforce":
+			if !denied || got == nil || got.Verdict != api.ActionDeny {
+				fail("%s: not enforced (Strict): %q, %s", label, out, desc)
+			}
+		case "audit":
+			if denied || got == nil || !got.WouldDeny {
+				fail("%s: not audited: %q, %s", label, out, desc)
+			}
+		case "none":
+			if denied {
+				fail("%s: exec refused with no exec policy (EPERM window): %q", label, out)
+			}
+		}
+		if got != nil && uid != "" && string(got.Policy.UID) != uid {
+			fail("%s: verdict attributed to %s, want %s", label, got.Policy.UID, uid)
+		}
+	}
+	class := map[api.PolicyMode]string{api.ModeEnforce: "enforce", api.ModeAudit: "audit"}
+
+	create("uid-hold-1", mode)
+	require.NoError(t, refresh("bind"))
+	ready("bind", "uid-hold-1", metav1.ConditionTrue, "")
+	probe("bind", class[mode], "uid-hold-1")
+
+	require.NoError(t, policies.Delete(ctx, "hold", metav1.DeleteOptions{}))
+	if err := refresh("held"); err != nil {
+		fail("held: %v", err)
+	}
+	probe("held", "none", "")
+	if err := refresh("held again"); err != nil {
+		fail("held again: %v", err)
+	}
+
+	switch hold {
+	case "same":
+		create("uid-hold-2", mode)
+		for i := 1; i <= 3; i++ {
+			label := fmt.Sprintf("re-created %d", i)
+			if err := refresh(label); err != nil {
+				fail("%s: IG refused the re-created policy: %v", label, err)
+			}
+			ready(label, "uid-hold-2", metav1.ConditionTrue, "")
+			probe(label, class[mode], "uid-hold-2")
+		}
+	case "modechange":
+		create("uid-hold-2", other)
+		probe("other class created", "none", "")
+		for i := 1; i <= 3; i++ {
+			label := fmt.Sprintf("other class %d", i)
+			refused(label, refresh(label), sandboxpolicy.ExecHoldModeChange)
+			ready(label, "uid-hold-2", metav1.ConditionFalse, sandboxpolicy.ExecHoldModeChange)
+			probe(label, "none", "")
+		}
+	case "expiry":
+		time.Sleep(grace + time.Second)
+		if err := refresh("expired"); err != nil {
+			fail("expired: %v", err)
+		}
+		probe("expired", "none", "")
+		create("uid-hold-2", mode)
+		for i := 1; i <= 2; i++ {
+			label := fmt.Sprintf("after expiry %d", i)
+			refused(label, refresh(label), sandboxpolicy.ExecHoldExpired)
+			ready(label, "uid-hold-2", metav1.ConditionFalse, sandboxpolicy.ExecHoldExpired)
+			probe(label, "none", "")
+		}
+	}
+	require.Empty(t, failures)
+}
