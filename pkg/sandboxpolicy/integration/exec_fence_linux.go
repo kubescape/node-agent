@@ -58,9 +58,13 @@ type fenceBinding struct {
 
 // Native custody outlives current-census publication authority. A zero pod
 // means the exact current native route never needed a fence child at capture.
+// class is the exec class of the route at capture (RetainNativeBinding: the
+// first publication, where IG freezes the route's class); 0 when not known
+// (native-only custody of a held pod). A census does not change it.
 type nativeFenceReceipt struct {
 	pod   uint64
 	child rf.ChildRef
+	class rf.Mode
 }
 
 // ExecFenceManager serializes census, native seals, and exact-generation handoff.
@@ -792,7 +796,7 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 		for _, c := range children {
 			m.unmarked[c.identity] = c.candidate.Plan.Revision
 			if native := m.native[c.identity]; native != nil {
-				*native = nativeFenceReceipt{}
+				native.pod, native.child = 0, rf.ChildRef{}
 			}
 		}
 		return nil
@@ -816,6 +820,15 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 			case old.Mode == rf.Off:
 			case mode == 0:
 				// An unknown classification keeps the last-good one.
+				mode = old.Mode
+			case old.Mode == rf.Audit && mode == rf.Strict && m.keepsAudit(c.identity):
+				// IG refuses the Strict revision of this agent's live Audit
+				// route: keep the last-good Audit class, neither refenced
+				// nor strengthened. desired stays Strict, so beforeReplace
+				// refuses the native publication before any command runs
+				// (ExecKeepsAuditError) and the route stays Audit.
+				// Strengthening here would leave a refenced Strict child
+				// that denies every exec in the container until it restarts.
 				mode = old.Mode
 			case old.Mode == rf.Audit && mode == rf.Strict:
 				// Strengthening applies to the live child. IG requires a
@@ -857,11 +870,32 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 	for k, v := range prepared {
 		m.bindings[k] = v
 		if native := m.native[k]; native != nil {
-			*native = nativeFenceReceipt{pod: v.pod, child: v.child}
+			native.pod, native.child = v.pod, v.child
 		}
 	}
 	return nil
 }
+
+// keepsAudit reports whether a live Audit child of the binding must keep its
+// class for a Strict plan: this agent's native engine holds the binding's
+// route, captured Audit (IG froze its class at the first publication), and
+// IG cannot switch that live route to Strict (liveClassSwitchEligible). Off
+// or unknown custody, and no custody (no route of this agent yet: a
+// container the start gate prepares, a first publication that failed, a
+// child bound to a previous agent's route after a restart), strengthen as
+// before: a first Strict publication is not a class change.
+func (m *ExecFenceManager) keepsAudit(key uint64) bool {
+	native := m.native[key]
+	return native != nil && native.class == rf.Audit && !liveClassSwitchEligible(key)
+}
+
+// liveClassSwitchEligible is where the live exec mode switch plugs in: IG's
+// answer whether the binding's live Audit route can switch to Strict in
+// place (eligibility census). The pinned IG has no switch: every class
+// change of a live route is refused (ErrSharedClassChange), so it is never
+// eligible.
+func liveClassSwitchEligible(uint64) bool { return false }
+
 func (m *ExecFenceManager) refence(b sandboxpolicy.Binding) error {
 	if m.refusal != nil {
 		return m.refusal
@@ -922,9 +956,10 @@ func (m *ExecFenceManager) BeforeNativeChange(_ context.Context, b sandboxpolicy
 var errExecFenceKeepsStrict = sandboxpolicy.ErrExecFenceKeepsStrict
 
 // Native class is fixed for a live binding, except that Prepare applies
-// Audit to Strict. Even a newly constructed native engine after restart must
-// not commit a different class than the persistent fence. Refusing
-// publication here preserves the predecessor's last good route.
+// Audit to Strict to a child with no Audit route of this agent (keepsAudit).
+// Even a newly constructed native engine after restart must not commit a
+// different class than the persistent fence. Refusing publication here
+// preserves the predecessor's last good route.
 func (m *ExecFenceManager) beforeReplace(key uint64, revision string) (fenceBinding, error) {
 	if m.refusal != nil {
 		return fenceBinding{}, m.refusal
@@ -942,6 +977,10 @@ func (m *ExecFenceManager) beforeReplace(key uint64, revision string) (fenceBind
 	if v.mode != v.desired {
 		if v.mode == rf.Strict && v.desired == rf.Audit {
 			return fenceBinding{}, errExecFenceKeepsStrict
+		}
+		if v.mode == rf.Audit && v.desired == rf.Strict {
+			// preparePod kept the live Audit class (keepsAudit).
+			return fenceBinding{}, &sandboxpolicy.ExecKeepsAuditError{}
 		}
 		return fenceBinding{}, fmt.Errorf("native publication refused: exec fence has class %v, desired %v", v.mode, v.desired)
 	}
@@ -1012,7 +1051,7 @@ func (m *ExecFenceManager) RetainNativeBinding(_ context.Context, b sandboxpolic
 	if m.native == nil {
 		m.native = map[uint64]*nativeFenceReceipt{}
 	}
-	receipt := &nativeFenceReceipt{pod: v.pod, child: v.child}
+	receipt := &nativeFenceReceipt{pod: v.pod, child: v.child, class: v.mode}
 	m.native[key] = receipt
 	return func() {
 		m.mu.Lock()

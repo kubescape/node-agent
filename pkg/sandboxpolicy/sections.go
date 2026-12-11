@@ -904,6 +904,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	next := old
 	next.other, next.cleanup = append([]Plan(nil), old.other...), append([]bool(nil), old.cleanup...)
 	unconfirmed, moved, ioUringHeld := false, false, false
+	othersUnconfirmed := false // a section other than exec
 	var failed, errs []error
 	var exec ExecSectionResult
 	skip := make([]bool, len(s.sections))
@@ -941,6 +942,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		skip[i] = true // done here
 		r := apply(ctx, sec.backend, binding, oldPlan, want.other[i])
 		unconfirmed = unconfirmed || r.unconfirmed
+		othersUnconfirmed = othersUnconfirmed || r.unconfirmed
 		if !r.committed {
 			sectionFailed[i] = true
 			failed = append(failed, fmt.Errorf("%s section: %w", sec.name, r.err))
@@ -978,6 +980,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		}
 		r := apply(ctx, sec.backend, binding, oldPlan, want.other[i])
 		unconfirmed = unconfirmed || r.unconfirmed
+		othersUnconfirmed = othersUnconfirmed || r.unconfirmed
 		ioUringHeld = ioUringHeld || r.ioUringHeld
 		if !r.committed {
 			sectionFailed[i] = true
@@ -992,7 +995,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	if len(failed) == 0 {
 		next.revision = want.revision
 		s.active[k] = next
-		return ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: unconfirmed, IoUringHeld: ioUringHeld, ExecMappingsNotEnforceable: next.execMappingsNotEnforceable}, exec, errors.Join(errs...)
+		return ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: unconfirmed, IoUringHeld: ioUringHeld, ExecMappingsNotEnforceable: next.execMappingsNotEnforceable, OtherSectionsUnconfirmed: othersUnconfirmed}, exec, errors.Join(errs...)
 	}
 	err := errors.Join(append(failed, errs...)...)
 	if !moved {
@@ -1002,14 +1005,14 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 			next.revision = old.revision
 			s.active[k] = next
 		}
-		return ReplaceResult{ProtectionUnconfirmed: unconfirmed || partial}, exec, err
+		return ReplaceResult{ProtectionUnconfirmed: unconfirmed || partial, OtherSectionsUnconfirmed: othersUnconfirmed}, exec, err
 	}
 	// In part: the sections that moved enforce the desired plan, the others
 	// their last-good plan. Committed, so the caller owns (and later
 	// withdraws) the binding, but never confirmed.
 	next.revision = "" // Attest fails until every section runs the desired plan
 	s.active[k] = next
-	return ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: true, IoUringHeld: ioUringHeld, ExecMappingsNotEnforceable: next.execMappingsNotEnforceable}, exec, err
+	return ReplaceResult{Committed: true, ActiveRevision: plan.Revision, ProtectionUnconfirmed: true, IoUringHeld: ioUringHeld, ExecMappingsNotEnforceable: next.execMappingsNotEnforceable, OtherSectionsUnconfirmed: othersUnconfirmed}, exec, err
 }
 
 // AttestExec attests, read-only, the exec section's active plan for the

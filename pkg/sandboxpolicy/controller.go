@@ -93,6 +93,13 @@ type installed struct {
 	// execMappingsNotEnforceable: the exec section runs without the
 	// executable-mapping gate (ReplaceResult.ExecMappingsNotEnforceable).
 	execMappingsNotEnforceable bool
+	// execKeepsAudit: the binding is unconfirmed only because its exec
+	// section keeps its last-good Audit route under a refused Audit to
+	// Strict plan (keepsAuditOnly), which attested. Any other cause that
+	// marks the binding unconfirmed clears it. Status names the refusal
+	// (ExecModeSwitchRestartRequired) only when every unconfirmed binding of
+	// the policy has it.
+	execKeepsAudit bool
 	// fenceWithdrawPending (a tombstone): the native withdrawal committed
 	// for an explicit removal but ExecFence.Withdrawn failed; the retry must
 	// complete it before the tombstone is cleared.
@@ -1867,6 +1874,7 @@ func (c *Controller) attest(ctx context.Context, old installed) error {
 		err = fmt.Errorf("backend does not support read-only protection attestation")
 	}
 	old.protectionUnconfirmed = err != nil
+	old.execKeepsAudit = false
 	c.active[bindingKey(old.binding)] = old
 	if err != nil {
 		if c.options.ExecFence != nil {
@@ -1939,8 +1947,16 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			}
 			// Owning an exec route is not enough: the fence must attest that
 			// its Strict child is bound to this agent's live route (a failed
-			// Audit to Strict publication leaves an owned Audit route and a
-			// refenced Strict child that denies every exec).
+			// Audit to Strict publication can leave an owned Audit route and
+			// a refenced Strict child that denies every exec: only when the
+			// fence did not know the route's class, native-only custody of a
+			// held pod; a known live Audit route keeps Audit, keepsAudit).
+			if !owned {
+				// No committed exec route of this agent (a first
+				// publication that is pending or that IG refused): there
+				// is no last-good Audit route to keep.
+				disownKeepsAudit(refusal)
+			}
 			var bound *ExecFenceKeepsStrictError
 			attested := errors.As(refusal, &bound)
 			owned = owned && attested && bound.Bound && !bound.Unknown
@@ -1955,6 +1971,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 					if attestErr != nil {
 						var refenceFailed *execRefenceError
 						disownKeepsStrict(refusal, !errors.As(attestErr, &refenceFailed))
+						disownKeepsAudit(refusal)
 					}
 					return errors.Join(refusal, attestErr)
 				}
@@ -1968,6 +1985,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		if !hasSections {
 			if old, found := c.active[key]; found {
 				old.protectionUnconfirmed = true
+				old.execKeepsAudit = false
 				c.active[key] = old
 			}
 			return &protectionError{errors.Join(census, errProtectionUnconfirmed)}
@@ -1989,17 +2007,27 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 					err = errors.Join(err, attestErr)
 				}
 				disownKeepsStrict(census, refErr == nil)
+				disownKeepsAudit(census)
 			}
 		}
 	} else {
+		ownsExec := false
 		if hasSections {
+			ownsExec = sections.OwnsExec(binding)
 			// The exec section's own outcome, also without the fence: the
 			// hold (holdCommitted) reads it, and another section's failure
 			// must not hide a committed exec section.
 			result, exec, err = sections.ReplaceExec(ctx, binding, plan, nil)
 		} else {
+			_, ownsExec = c.active[key]
 			result, err = c.backend.Replace(ctx, binding, plan)
 			exec = ExecSectionResult{Committed: result.Committed && result.ActiveRevision == plan.Revision, Unconfirmed: result.ProtectionUnconfirmed}
+		}
+		if exec.Unconfirmed || !ownsExec {
+			// IG's class-change refusal (no fence) names a kept Audit
+			// route only when this agent owns a committed exec route whose
+			// health check passed in the same call.
+			disownKeepsAudit(err)
 		}
 		if c.options.ExecFence != nil {
 			// The exec section's own outcome decides: another section's
@@ -2019,6 +2047,9 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		result.ProtectionUnconfirmed = true
 		err = errors.Join(podHold, err)
 	}
+	// The binding is unconfirmed only by its kept Audit route: no other
+	// section, cause or error.
+	keptAudit := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && keepsAuditOnly(err)
 	if result.ProtectionUnconfirmed {
 		err = &protectionError{errors.Join(err, errProtectionUnconfirmed)}
 	}
@@ -2026,7 +2057,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		if result.ActiveRevision != plan.Revision {
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
-		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable}
+		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit}
 		if err != nil && !result.ProtectionUnconfirmed {
 			return &cleanupError{err}
 		}
@@ -2036,6 +2067,9 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// binding already unconfirmed (for example its exec section
 			// withdrawn just before) stays unconfirmed until an attestation
 			// or a committed replace.
+			// An earlier unconfirmed state keeps the flag only if it was
+			// the kept Audit route too.
+			old.execKeepsAudit = keptAudit && (!old.protectionUnconfirmed || old.execKeepsAudit)
 			old.protectionUnconfirmed = old.protectionUnconfirmed || result.ProtectionUnconfirmed
 			c.active[key] = old
 		}
@@ -2137,6 +2171,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 			// cannot confirm the route leaves it unconfirmed.
 			if result.ProtectionUnconfirmed && hasOld {
 				old.protectionUnconfirmed = true
+				old.execKeepsAudit = false
 				c.active[bindingKey(binding)] = old
 			}
 			if err == nil {
@@ -2147,6 +2182,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 		if hasOld {
 			// Its exec part is gone until the replace that follows commits.
 			old.protectionUnconfirmed = true
+			old.execKeepsAudit = false
 			old.execMappingsNotEnforceable = false // no exec route: no gate to report
 			c.active[bindingKey(binding)] = old
 		}
@@ -2176,6 +2212,7 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 	holder, ok := c.backend.(execSections)
 	if !ok {
 		old.protectionUnconfirmed = true
+		old.execKeepsAudit = false
 		c.active[key] = old
 		return census
 	}
@@ -2183,6 +2220,7 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 	if !result.Committed {
 		if result.ProtectionUnconfirmed {
 			old.protectionUnconfirmed = true
+			old.execKeepsAudit = false
 			c.active[key] = old
 		}
 		if err == nil {
@@ -2228,6 +2266,7 @@ func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicit
 		if result.ProtectionUnconfirmed {
 			if retained, ok := c.active[key]; ok {
 				retained.protectionUnconfirmed = true
+				retained.execKeepsAudit = false
 				c.active[key] = retained
 			}
 		}
@@ -2258,6 +2297,7 @@ func (c *Controller) reportConfigFailure(ctx context.Context) error {
 	// Retain ownership without claiming protection until a fresh attestation.
 	for key, old := range c.active {
 		old.protectionUnconfirmed = true
+		old.execKeepsAudit = false
 		c.active[key] = old
 	}
 	failure := errors.Join(c.configError, c.bindingError)

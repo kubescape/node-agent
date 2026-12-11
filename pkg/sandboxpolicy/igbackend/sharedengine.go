@@ -950,6 +950,13 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 				i.endLocked(0, err, plan)
 				return fullruntime.PublicationResult{}, terminalBindingError(err)
 			}
+			if errors.Is(err, fullruntime.ErrSharedClassChange) && sandboxpolicy.ExecPlanAuditOnly(i.plan) && !sandboxpolicy.ExecPlanAuditOnly(plan) {
+				// Audit to Strict on the live route (its class is frozen
+				// at the first publication, i.plan): refused before any
+				// command, the last-good Audit route stays. Named like
+				// the fence's refusal, so the status says the same.
+				return fullruntime.PublicationResult{}, &sandboxpolicy.ExecKeepsAuditError{Err: err}
+			}
 			return fullruntime.PublicationResult{}, err
 		}
 		if compiled.Program == nil || compiled.Generation == 0 || !reflect.DeepEqual(compiled.Program.Rules, program.Rules) {

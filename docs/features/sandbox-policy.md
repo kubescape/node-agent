@@ -658,10 +658,18 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   [Workload root contract](#workload-root-contract)) is terminal the same way.
   Under an Audit-only plan whose route IG latched as Audit it keeps the specific reason,
   `ExecContainerRootMoved` or `ExecUserNamespaceNotHost`, at the refusal and
-  at every later refresh (in place of `ExecBindingTerminal`). After an Audit
-  to Strict to Audit edit the route is latched Strict (a live Strict binding
-  is never weakened to Audit), so the binding reports `ProtectionUnconfirmed`
-  even though the current plan is Audit-only. Under a Strict
+  at every later refresh (in place of `ExecBindingTerminal`). An Audit to
+  Strict edit does not change the class of a route this agent published
+  Audit: the fence child stays Audit (see the restart fence paragraph under
+  [Operational facts](#operational-facts-and-what-is-unproven)), so after an
+  Audit to Strict to Audit edit the binding keeps its Audit reason. While
+  the Strict plan is refused it reports `ProtectionUnconfirmed`, because the
+  withdrawn route fails attestation. Only a child that the fence
+  strengthened is latched Strict (a live Strict binding is never weakened to
+  Audit). That happens when the Strict plan came before any route of this
+  agent existed, for example as the first plan after an agent restart. Such
+  a binding then reports `ProtectionUnconfirmed`, even though the current
+  plan is Audit-only. Under a Strict
   plan the binding stays `ProtectionUnconfirmed` (IG holds the route latched
   fail-closed while the container runs); the IG reason is in `status.error`.
   After an agent restart both report `ProtectionUnconfirmed` (the rebind
@@ -1010,20 +1018,63 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   categories, such as the untracked (ENTRY) class of a `kubectl exec`
   process, are not inputs, so such a process gets its container's Audit or
   Strict class. Siblings move
-  separately after their committed generations are verified. A live child
-  may be strengthened from Audit to Strict: it is refenced (denied) first,
-  republished Strict, and handed over again once its Strict route is
-  verified. It is never weakened from Strict to Audit: the Audit publication
-  is refused and the policy reports Ready False until the container
-  restarts. The refusal holds only exec: the binding's privilege, network
+  separately after their committed generations are verified. A running
+  container's exec class does not change while this agent runs its exec
+  route, because IG freezes a route's class at its first publication
+  (`ErrSharedClassChange`).
+  **Audit to Strict.** If this agent's exec engine holds the binding's live
+  Audit route, the fence keeps the child's last-good Audit class. The child
+  is not refenced and not strengthened. The census still gets the Strict
+  fallback that the Strict plan asks for: new children that are not yet
+  classified fall back to Strict, and IG accepts an Audit child under a
+  Strict fallback. The Strict publication is refused before any native
+  command runs (`ErrExecKeepsAudit`), and the container keeps its
+  last-good Audit exec route until it restarts. The policy reports Ready
+  False with reason `ExecModeSwitchRestartRequired` ("Audit to Strict not
+  applied to a running container: its live exec route cannot change class,
+  so it keeps its last-good Audit exec policy until it restarts"). With
+  several bindings the message counts the containers. The reason replaces
+  the generic `NotReady`. It replaces `ProtectionUnconfirmed` only when the
+  refusal is that reason's sole cause: a refused exec section is never
+  confirmed, so the refusal alone makes the binding unconfirmed. Another
+  unconfirmed binding of the policy, a faulted pod binding, or another
+  section of the same binding that is unconfirmed keeps
+  `ProtectionUnconfirmed`. The message keeps the text from before, with the
+  refusal added.
+  In some cases no Audit route is established: the kept route fails its
+  attestation or health check in the same pass (for example, IG withdrew
+  it), or this agent never committed one (a first publication that is
+  pending or that IG refused). The status then claims no Audit coverage,
+  and the message says that the container's exec protection is not
+  confirmed until it restarts. A refused section,
+  a failed kernel runtime check and a node-wide cause keep their reason.
+  The refusal is added to their message. Without the fence, IG refuses the
+  class change itself, the last-good Audit route stays, and the status is
+  the same.
+  The live Audit binding keeps its last-good Audit class. It never blocks,
+  as before the edit, and the status never claims Strict. An Audit to
+  Strict to Audit edit while the edit is refused publishes Audit as usual.
+  The fence strengthens a child only when no route of this agent exists for
+  it (`keepsAudit` in `pkg/sandboxpolicy/integration/exec_fence_linux.go`):
+  a container that the start gate prepares before its first publication, a
+  first publication that failed, or a child bound to a previous agent's
+  route after a restart. There a Strict plan is a first publication, not a
+  class change. The fence refences the child (denies it) first,
+  republishes it Strict, and hands it over again once its Strict route is
+  verified.
+  **Strict to Audit.** A live child is never weakened from Strict to Audit:
+  the Audit publication is refused and the policy reports Ready False until
+  the container restarts. Each refusal holds only exec: the binding's privilege, network
   and file sections still move to the new plan (a refused exec publication
   is handled like a held census for that binding). If this agent owns the
   binding's exec route and the fence attests the Strict child bound to a
   route of this agent's live incarnation, that route stays (message `Strict
   policy kept`; it is refenced if it fails attestation). Otherwise (after an
   agent restart the child is bound to the previous agent's route; after a
-  failed Audit to Strict publication it is refenced while this agent still
-  runs its Audit route) nothing hands it over, and the fence denies every
+  failed Strict publication of a child the fence strengthened, it is
+  refenced while this agent still runs its Audit route, which happens only
+  when the fence did not know the route's class: native-only custody of a
+  held pod) nothing hands it over, and the fence denies every
   exec in the container until the container restarts; the status message
   says so; a kept route that fails attestation in the same pass is refenced
   and reported as denying every exec. The message covers every binding of
@@ -1488,9 +1539,11 @@ node-agent holds the route for a grace period instead of withdrawing it.
   memory: they are not kept across a node-agent restart (an exec route of a
   running container is not rebound after a restart anyway; see
   [Health](#health)). The held class comes from the plan node-agent last
-  committed: after an Audit to Strict to Audit edit (the route latched Strict)
-  the Audit hold is refused like any Strict to Audit edit
-  (`ErrExecFenceKeepsStrict`). While binding discovery fails, holds are
+  committed. A refused Audit to Strict edit leaves the binding unconfirmed,
+  so it is not held. After an Audit to Strict to Audit edit, the Audit hold
+  is refused like any Strict to Audit edit (`ErrExecFenceKeepsStrict`) only
+  when the fence strengthened the child (no route of this agent when the
+  Strict plan came). While binding discovery fails, holds are
   not decided: a held route stays held (the held policy is not a deleted
   policy), also past its deadline, until a snapshot succeeds; the next
   refresh with bindings ends it as above.

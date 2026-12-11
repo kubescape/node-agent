@@ -205,6 +205,11 @@ type ReplaceResult struct {
 	// dlopen, an explicit loader) are not judged. Reported in status, never
 	// blocking.
 	ExecMappingsNotEnforceable bool
+	// OtherSectionsUnconfirmed: a section other than exec reported its
+	// protection unconfirmed (SectionBackend). ProtectionUnconfirmed without
+	// it comes from the exec section alone (a held or failed exec section,
+	// a commit in part while exec keeps its last-good plan).
+	OtherSectionsUnconfirmed bool
 }
 
 // WithdrawResult records the point after which this binding is no longer
