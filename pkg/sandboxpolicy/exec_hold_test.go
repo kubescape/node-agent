@@ -906,3 +906,32 @@ func TestExecHoldPendingFenceBlocksDeactivate(t *testing.T) {
 		t.Fatalf("fence step not retried: exec withdrawals %d, fence Off %v, hold %+v", execBackend.withdrawals, probe.removed, c.execHolds[key])
 	}
 }
+
+// An exec-only binding whose held route is withdrawn with a confirmed
+// cleanup error keeps a withdrawal tombstone instead of being dropped: the
+// next refresh retries the cleanup (SUB-10631 review).
+func TestExecHoldWithdrawalCleanupErrorKeepsTombstone(t *testing.T) {
+	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeAudit))
+	probe.requireOff, probe.inherited = true, true
+	c.options.ExecHoldGrace = time.Minute
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
+	execBackend.withdrawPostCommit = true
+	_ = c.Refresh(t.Context(), discover(b))
+	if _, pending := c.withdrawals[key]; !pending || execBackend.withdrawals != 1 {
+		t.Fatalf("held withdrawal with a cleanup error: tombstones %v, %d exec withdrawals", c.withdrawals, execBackend.withdrawals)
+	}
+	execBackend.withdrawPostCommit = false
+	_ = c.Refresh(t.Context(), discover(b))
+	if _, pending := c.withdrawals[key]; pending || execBackend.withdrawals != 2 {
+		t.Fatalf("cleanup not retried: tombstones %v, %d exec withdrawals", c.withdrawals, execBackend.withdrawals)
+	}
+}

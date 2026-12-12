@@ -1303,3 +1303,12 @@ func (s *SectionBackend) RestartSurvival() []SectionRestart {
 // errExecNotPinned: exec enforcement is not pinned, so a node-agent restart
 // stops it until the new node-agent binds again.
 var errExecNotPinned = errors.New("exec enforcement is not pinned: it stops during a node-agent restart until the new node-agent binds")
+
+// ExecCleanupPending reports whether an exec withdrawal for the binding
+// committed with a cleanup error that no later call has finished
+// (execCleanup). The controller keeps returning for such a binding.
+func (s *SectionBackend) ExecCleanupPending(binding Binding) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active[bindingKey(binding)].execCleanup
+}

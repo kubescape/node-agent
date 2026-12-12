@@ -311,3 +311,90 @@ func TestExecFenceInvalidHTTPOnlyWithdrawsThroughFence(t *testing.T) {
 		}
 	}
 }
+
+func httpOnlyPolicy(name string) *api.SandboxPolicy {
+	p := policy(name, "ns")
+	p.Spec.Exec = nil
+	p.Spec.HTTP = &api.HTTPSection{Default: api.HTTPDefault{LLM: "allow", MCP: "allow", Other: "allow"}}
+	return p
+}
+
+// A managed exec withdrawal that commits with a cleanup error on a binding
+// the controller then drops (no policy left, and no plan of this process)
+// keeps a withdrawal tombstone: the next refresh retries the cleanup, and
+// the tombstone and the backend's entry go once it succeeds (SUB-10631
+// review: the controller guarantees a return for a pending exec cleanup).
+func TestExecFencePendingExecCleanupKeepsTombstone(t *testing.T) {
+	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce))
+	probe.inherited = true
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	delete(c.active, key) // as after a restart: the route is the fence's, not this plan's
+	deletePolicy(t, client, "exec")
+	execBackend.withdrawPostCommit = true
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if _, pending := c.withdrawals[key]; !pending || execBackend.withdrawals != 1 {
+		t.Fatalf("no tombstone for the pending exec cleanup: %v, %d exec withdrawals", c.withdrawals, execBackend.withdrawals)
+	}
+	execBackend.withdrawPostCommit = false
+	probe.inherited = false // the fence child is Off now: no managed withdrawal is needed again
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if _, pending := c.withdrawals[key]; pending || execBackend.withdrawals != 2 {
+		t.Fatalf("exec cleanup not retried: %v, %d exec withdrawals", c.withdrawals, execBackend.withdrawals)
+	}
+	if c.backend.(*SectionBackend).ExecCleanupPending(b) {
+		t.Fatal("backend still holds the pending exec cleanup")
+	}
+}
+
+// When a binding read fails, withdrawDisabled replaces the retained plan.
+// A retained http-only plan drops exec: the route goes through the fence's
+// withdrawal steps, as in reconcile (SUB-10631 review).
+func TestExecFenceWithdrawDisabledUsesFence(t *testing.T) {
+	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"))
+	probe.inherited = true
+	b := binding()
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	_ = c.Refresh(t.Context(), func(context.Context, func(Binding) bool) ([]Binding, error) {
+		return nil, errors.New("bindings unavailable")
+	})
+	if execBackend.withdrawals != 1 || !slices.Contains(probe.withdrawalAsked, b.ContainerID) {
+		t.Fatalf("%d exec withdrawals, fence asked %v", execBackend.withdrawals, probe.withdrawalAsked)
+	}
+}
+
+// The fence refusing the exec withdrawal (an invalid policy keeps the census
+// from being Off) holds only exec: the other sections still move, as on a
+// BeforeReplace refusal (SUB-10631 review).
+func TestExecFenceRefusedWithdrawalMovesOtherSections(t *testing.T) {
+	net := networkOnlyPolicy("net")
+	c, probe, execBackend, _, network, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"), net)
+	probe.inherited = true
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	before := network.plans[key].Revision
+	probe.requireOff = true
+	deletePolicy(t, client, "exec")
+	invalid := httpOnlyPolicy("http")
+	invalid.Spec.Mode = "bogus"
+	updatePolicy(t, client, invalid)
+	edited := net.DeepCopy()
+	edited.Spec.Network.Default.Listen = api.ActionDeny // a new deny in the network section
+	updatePolicy(t, client, edited)
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if execBackend.withdrawals != 0 {
+		t.Fatalf("exec withdrawn although the fence refused: %d", execBackend.withdrawals)
+	}
+	if after := network.plans[key].Revision; after == "" || after == before {
+		t.Fatalf("network section did not move: %q -> %q", before, after)
+	}
+}

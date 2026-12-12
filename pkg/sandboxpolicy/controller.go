@@ -1407,16 +1407,6 @@ func (p desiredPolicy) execScope(b Binding) bool {
 	return p.matchesPod(b)
 }
 
-// losesExec reports whether plan drops the exec route of the binding's
-// committed plan although the binding is not noExec (an invalid policy keeps
-// a last-good plan without exec). Its route then goes through the fence's
-// withdrawal steps, as for noExec; without a committed exec route there is
-// nothing to withdraw, and a held binding's route is the hold's to withdraw
-// (withdrawHeldExec).
-func (c *Controller) losesExec(b preparedExecBinding, old installed, hasOld bool, plan Plan) bool {
-	return hasOld && b.held == nil && !b.execTerminal && c.execPlan(old.plan).Revision != "" && c.execPlan(plan).Revision == ""
-}
-
 // execPlan is the plan the backend gives its exec backend for plan.
 func (c *Controller) execPlan(plan Plan) Plan {
 	if planner, ok := c.backend.(execPlanner); ok {
@@ -1635,13 +1625,11 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		} else if len(plan.Policies) > 0 {
 			// Same-plan Replace is an attestation/cleanup retry, not a gadget restart.
 			// Never infer current protection merely from a prior successful revision.
-			if c.options.ExecFence != nil && census == nil && (current.noExec() || c.losesExec(current, old, hasOld, plan)) {
+			if c.options.ExecFence != nil && census == nil && current.noExec() {
 				// A binding with no exec policy (http only, for example) gets
 				// no exec route and no exec fence: SectionBackend gives exec
 				// an empty plan. If a managed route is left, first commit its
-				// removal, then replace the binding's other sections. Also
-				// when an invalid policy keeps a last-good plan without exec
-				// (losesExec): the fence decides whether the route may go.
+				// removal, then replace the binding's other sections.
 				backendErr = c.withdrawManagedFence(ctx, binding, old, hasOld)
 			}
 			if backendErr == nil {
@@ -1930,6 +1918,17 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// unmarked, so its exec is allowed during the next outage: a held exec
 	// section is then unconfirmed, never just not ready.
 	censusHeld := census != nil
+	// A plan whose exec plan is empty on a binding whose exec route this
+	// agent runs (an invalid policy keeping a last-good plan without exec,
+	// or withdrawDisabled's retained plan) withdraws that route through the
+	// fence's withdrawal steps first, as for a noExec binding. A refusal
+	// holds only exec: the other sections still move.
+	if hasSections && c.options.ExecFence != nil && census == nil && sections.OwnsExec(binding) && c.execPlan(plan).Revision == "" {
+		old, hasOld := c.active[key]
+		if refusal := c.withdrawManagedFence(ctx, binding, old, hasOld); refusal != nil {
+			census = refusal
+		}
+	}
 	// A hold of this pod's census (not a node-wide refusal) does not keep a
 	// native-only binding from its product route: the fence says its native
 	// custody names no fence child of this agent process (no route yet, or
@@ -2179,6 +2178,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 	}
 	if sections, ok := c.backend.(execSections); ok {
 		result, err := sections.WithdrawExec(ctx, binding)
+		defer c.keepExecCleanup(binding, sections)
 		if !result.Committed {
 			// As in withdrawSealed: a withdrawal that did not commit and
 			// cannot confirm the route leaves it unconfirmed.
@@ -2205,6 +2205,21 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 		old = installed{binding: binding}
 	}
 	return c.withdrawSealed(ctx, old, true)
+}
+
+// keepExecCleanup keeps a withdrawal tombstone for a binding whose exec
+// cleanup is pending in the backend (ExecCleanupPending) and that the
+// controller no longer replaces: the tombstone's retry (withdraw) finishes
+// it. A binding still in active is replaced at every refresh, which
+// retries it. The backend owns the pending state; this guarantees a return.
+func (c *Controller) keepExecCleanup(binding Binding, sections execSections) {
+	key := bindingKey(binding)
+	if _, active := c.active[key]; active || !sections.ExecCleanupPending(binding) {
+		return
+	}
+	if _, pending := c.withdrawals[key]; !pending {
+		c.withdrawals[key] = installed{binding: binding}
+	}
 }
 
 // fenceWithdrawn publishes the fence child Off after a committed native
