@@ -260,7 +260,7 @@ func (s *SbomManager) processHostSbom(hostID string) {
 // sidecar. Readiness is recorded independently of the host offload switch:
 // a healthy sidecar may still serve container scans when host offload is off.
 func (s *SbomManager) hostOffloadAvailable() bool {
-	ready := s.scannerClient != nil && s.scannerClient.Ready()
+	ready := s.scannerReady()
 	s.metrics.SetSBOMScannerReady(ready)
 	return s.cfg.HostSbomOffloadEnabled && ready
 }

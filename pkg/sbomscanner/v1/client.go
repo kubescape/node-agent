@@ -44,8 +44,9 @@ type sbomScannerClient struct {
 //
 // If only readinessTimeout runs out, the client is still returned (with a nil
 // error) and Ready() reports false until the sidecar answers. The gRPC
-// connection keeps reconnecting, so a sidecar that starts late is picked up by
-// the SBOM manager's readiness watcher instead of being lost until restart.
+// connection keeps reconnecting, so a sidecar that starts late is used once it
+// answers instead of being lost until restart. Until the sidecar has been ready
+// once, the SBOM manager scans containers in-process.
 // Only a done ctx (shutdown) is returned as an error. A non-positive
 // readinessTimeout skips the wait.
 func NewSBOMScannerClient(ctx context.Context, socketPath string, readinessTimeout time.Duration) (SBOMScannerClient, error) {
