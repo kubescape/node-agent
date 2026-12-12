@@ -346,7 +346,7 @@ func (c *Controller) markClassChange(key string, b preparedExecBinding) prepared
 	eligible := b.err == nil && toAudit && !b.holdWithdraw && !b.execTerminal
 	switching := false
 	if eligible && b.hasOld {
-		if oldExec := execPolicies(b.old.plan); len(oldExec) == 1 {
+		if oldExec := b.old.committedExec(); len(oldExec) == 1 {
 			switching = strictToAudit(!ExecPlanAuditOnly(Plan{Policies: oldExec}), oldExec[0].RootRole, b.plan)
 		}
 	}

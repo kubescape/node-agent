@@ -114,6 +114,21 @@ type installed struct {
 	// execWeakenCause is the fence's error, named in that note.
 	execWeakenPending bool
 	execWeakenCause   string
+	// execSplit: the binding committed (another section moved) while its
+	// exec section did not (refused, held): exec still runs execPolicies,
+	// not plan's exec policies. Read through committedExec.
+	execSplit    bool
+	execPolicies []CompiledPolicy
+}
+
+// committedExec is the exec plan the exec section itself committed: the
+// exec class and route come only from exec's own commit, never from a
+// commit of the other sections.
+func (i installed) committedExec() []CompiledPolicy {
+	if i.execSplit {
+		return i.execPolicies
+	}
+	return execPolicies(i.plan)
 }
 
 type Controller struct {
@@ -2092,7 +2107,13 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		if result.ActiveRevision != plan.Revision {
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
-		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execWeakenPending: weakenPending && !result.ProtectionUnconfirmed, execWeakenCause: weakenCause}
+		next := installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execWeakenPending: weakenPending && !result.ProtectionUnconfirmed, execWeakenCause: weakenCause}
+		if !exec.Committed {
+			// Another section committed; exec keeps its last-good plan.
+			prev := c.active[key]
+			next.execSplit, next.execPolicies = true, prev.committedExec()
+		}
+		c.active[key] = next
 		if err != nil && !result.ProtectionUnconfirmed {
 			return &cleanupError{err}
 		}

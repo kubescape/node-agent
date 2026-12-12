@@ -183,7 +183,7 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 	h, has := c.execHolds[key]
 	newExec := execPolicies(b.plan)
 	if has && h.end != execHoldActive {
-		if !h.withdrawn && (!b.hasOld || len(execPolicies(b.old.plan)) == 0) {
+		if !h.withdrawn && (!b.hasOld || len(b.old.committedExec()) == 0) {
 			h.withdrawn = true // nothing of the held route is left
 			c.execHolds[key] = h
 		}
@@ -248,7 +248,7 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 	if c.options.ExecHoldGrace <= 0 || !b.hasOld || b.err != nil || len(newExec) > 0 || b.old.protectionUnconfirmed || b.old.cleanupPending {
 		return b
 	}
-	oldExec := execPolicies(b.old.plan)
+	oldExec := b.old.committedExec()
 	if len(oldExec) != 1 {
 		// The shared engine binds one exec policy; a route with several
 		// has no single native ID to keep.
@@ -270,7 +270,7 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 func (c *Controller) applyNativeID(key string, b preparedExecBinding) preparedExecBinding {
 	id, known := c.nativeIDs[key]
 	if !known && b.hasOld {
-		if oldExec := execPolicies(b.old.plan); len(oldExec) == 1 {
+		if oldExec := b.old.committedExec(); len(oldExec) == 1 {
 			id, known = nativeOf(oldExec[0]), true
 			if c.nativeIDs == nil {
 				c.nativeIDs = map[string]types.UID{}
@@ -393,7 +393,7 @@ func (c *Controller) holdKeeper() func(Binding) bool {
 	}
 	if c.options.ExecHoldGrace > 0 {
 		for key, old := range c.active {
-			if !old.protectionUnconfirmed && !old.cleanupPending && len(execPolicies(old.plan)) == 1 {
+			if !old.protectionUnconfirmed && !old.cleanupPending && len(old.committedExec()) == 1 {
 				add(key, old.binding)
 			}
 		}
@@ -470,6 +470,7 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 	// no longer owned, so it is neither withdrawn again nor keeps its pod
 	// from being deactivated (the hold carries a pending fence step).
 	old.plan = withoutExec(old.plan)
+	old.execSplit, old.execPolicies = false, nil
 	if len(old.plan.Policies) == 0 {
 		delete(c.active, key)
 	} else {

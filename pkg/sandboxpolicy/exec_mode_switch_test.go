@@ -69,6 +69,9 @@ type switchFence struct {
 	*reconcileFenceProbe
 	weaken      bool
 	weakenFails int
+	// attestFails: the switch's attestation fails first (a plain error,
+	// the child kept Strict, not refenced).
+	attestFails int
 	strict      map[string]bool
 	weakened    []string
 	// unowned: the Strict child is not bound to a route of this agent (a
@@ -117,6 +120,10 @@ func (f *switchFence) VerifyAndMove(ctx context.Context, b Binding, revision str
 	}
 	key := bindingKey(b)
 	if switching {
+		if f.attestFails > 0 {
+			f.attestFails--
+			return errors.New("committed route failed attestation")
+		}
 		if f.weakenFails > 0 {
 			f.weakenFails--
 			return &ExecFenceWeakenPendingError{Err: errors.New("fence row busy")}
@@ -899,5 +906,68 @@ func TestExecModeSwitchLongCauseKeepsRefusal(t *testing.T) {
 				t.Fatalf("refusal %q not kept whole in %q (%d runes)", tc.refusal, got.Message, utf8.RuneCountInString(got.Message))
 			}
 		})
+	}
+}
+
+// A policy with exec and network edited Strict to Audit: exec is refused (a
+// drain) while network commits, so the binding commits with exec on its
+// last-good Strict route. The exec class comes only from exec's own commit:
+// the next refresh still sets the intent and commits the switch. Before,
+// the whole-binding plan (Audit) read as the committed exec class, the
+// intent was dropped and the child stayed Strict until a restart.
+func TestExecModeSwitchAfterPartialCommit(t *testing.T) {
+	both := execPolicy("exec", api.ModeEnforce)
+	both.Spec.Network = netSpec(api.ActionDeny).Network
+	c, routes, writer, client, _ := holdSetup(t, time.Minute, both)
+	sr := &switchRoutes{igRoutes: routes, supported: true}
+	sections, err := NewSectionBackend(sr, &fakeBackend{plans: map[string]Plan{}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.backend = sections.WithNetwork(&fakeBackend{plans: map[string]Plan{}}, nil)
+	fence := &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend}, weaken: true, strict: map[string]bool{}}
+	c.options.ExecFence = fence
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil || !fence.strict[key] {
+		t.Fatalf("Strict publication: %v", err)
+	}
+	audit := execPolicy("exec", api.ModeAudit)
+	audit.Spec.Network = netSpec(api.ActionDeny).Network
+	updatePolicy(t, client, audit)
+	sr.drains = 1
+	_ = c.Refresh(t.Context(), discover(b))
+	if routes.class[key] != "strict" || len(fence.weakened) != 0 {
+		t.Fatalf("drain: class %q weakened %v", routes.class[key], fence.weakened)
+	}
+	sr.intents = nil
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if !slices.Contains(sr.intents, true) || routes.class[key] != "audit" || !slices.Equal(fence.weakened, []string{key}) {
+		t.Fatalf("retry: intents %v class %q weakened %v", sr.intents, routes.class[key], fence.weakened)
+	}
+	if got := writer.reports["exec"].Status.Conditions[0]; got.Status != metav1.ConditionTrue {
+		t.Fatalf("Ready %+v", got)
+	}
+}
+
+// A switch whose committed Audit route fails attestation is not Ready: Ready
+// requires a successful attestation of the route (a pending weaken keeps
+// Ready only after one). The switch is retried at the next refresh, which
+// attests, weakens and reports Ready.
+func TestExecModeSwitchAttestationFailureNotReady(t *testing.T) {
+	s := switchSetup(t, true, true)
+	key := bindingKey(s.b)
+	s.fence.attestFails = 1
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if got := s.ready(); got.Status == metav1.ConditionTrue || got.Reason != "ProtectionUnconfirmed" || len(s.fence.weakened) != 0 {
+		t.Fatalf("failed attestation: Ready %+v weakened %v", got, s.fence.weakened)
+	}
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got := s.ready(); got.Status != metav1.ConditionTrue || !slices.Equal(s.fence.weakened, []string{key}) {
+		t.Fatalf("retry: Ready %+v weakened %v", got, s.fence.weakened)
 	}
 }

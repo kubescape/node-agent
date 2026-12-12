@@ -961,7 +961,15 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 //
 //	outcome    context     pending / staging                   catalog  custody (fence)        status
 //	committed  any         cleared; route committed            Commit   class of the plan,     per commit; VerifyAndMove
-//	                                                                     maybeAudit cleared     hands back or weakens
+//	                                                                     maybeAudit cleared     hands back or weakens. Ready
+//	                                                                                            requires a successful
+//	                                                                                            attestation of the committed
+//	                                                                                            route: a switch whose route
+//	                                                                                            fails it keeps the handover
+//	                                                                                            (no refence) and is
+//	                                                                                            ProtectionUnconfirmed; only a
+//	                                                                                            weaken that fails after it is
+//	                                                                                            a pending weaken (Ready)
 //	definite   update      cleared; attempt unstaged           Abort    unchanged              switch: ExecModeSwitching or
 //	                                                                                            Draining (handover kept, last-
 //	                                                                                            good Strict true); otherwise

@@ -1618,7 +1618,10 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
 - **Draining.** IG refuses a class change while execs of the old revision
   are still in flight past its drain timeout. Nothing is published, the
   last-good Strict route stays, and the policy reports Ready False with
-  reason `ExecModeSwitchDraining`. The switch is retried at each refresh.
+  reason `ExecModeSwitchDraining`. The switch is retried at each refresh,
+  also when the policy's other sections (network, file, privilege)
+  committed the Audit revision in the same refresh: the exec class and
+  route come only from the exec section's own commit.
   For a held binding (its Strict policy was deleted and the allow-all
   exec hold runs) the Draining and Switching messages name the held
   allow-all route instead ("no exec policy is enforced while held") and
@@ -1670,10 +1673,12 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   adds "exec restart fence still Strict for N container(s) until its weaken
   step succeeds" with the fence's error in parentheses, and
   `appliedGeneration` is left out while any binding of the policy has the
-  step pending. A failed attestation of the route in this step is handled
-  the same way: the route may already run Audit, so the child is not
-  refenced (a Strict child bound to no route would deny every exec under
-  an Audit policy) and the step is retried. This holds only while the
+  step pending. Ready requires a successful attestation of the committed
+  route: if the attestation fails, the child is not refenced either (the
+  route may already run Audit, and a Strict child bound to no route would
+  deny every exec under an Audit policy), but the binding reports
+  `ProtectionUnconfirmed` (Ready False) and the step is retried at the
+  next refresh. This holds only while the
   fence row shows the child Strict and bound to this agent's route: a
   child refenced by an older cause (a Strict update that failed before the
   switch) is bound to no route, so every exec is denied. That failure, or an unreadable row, reports Ready

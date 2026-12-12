@@ -224,7 +224,8 @@ func TestExecFenceStrictToAuditWeakenRetried(t *testing.T) {
 // A failed attestation of a switching binding never refences the child: the
 // route may already run Audit, so a Strict child bound to no route would
 // deny every exec under an Audit policy. The child keeps its Strict
-// handover, the failure is a pending weaken, and nothing is weakened yet.
+// handover and nothing is weakened yet. It is not a pending weaken (which
+// keeps Ready): Ready requires a successful attestation of the route.
 func TestExecFenceStrictToAuditAttestationFailureKeepsHandover(t *testing.T) {
 	m, f, w, b, _ := liveStrictFence(t, true)
 	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
@@ -233,8 +234,8 @@ func TestExecFenceStrictToAuditAttestationFailureKeepsHandover(t *testing.T) {
 	}
 	m.SetAttester(fenceTestAttester{err: errors.New("not protected")})
 	err := m.VerifyAndMove(t.Context(), b, "a1")
-	if !errors.As(err, new(*sandboxpolicy.ExecFenceWeakenPendingError)) {
-		t.Fatalf("failed attestation: %v", err)
+	if err == nil || errors.As(err, new(*sandboxpolicy.ExecFenceWeakenPendingError)) {
+		t.Fatalf("failed attestation: %v, want an unconfirmed error", err)
 	}
 	if len(w.weakened) != 0 || len(f.sealed) != 0 {
 		t.Fatalf("weakened %v refenced %v", w.weakened, f.sealed)

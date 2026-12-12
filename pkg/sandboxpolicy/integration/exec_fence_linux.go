@@ -1138,8 +1138,16 @@ func (m *ExecFenceManager) BeforeReplace(_ context.Context, b sandboxpolicy.Bind
 // does a route of this agent still serve its exec. A disarmed fence or a
 // refenced child (for example after a failed Audit to Strict publication)
 // is not bound. A read error establishes neither: it is returned.
-// switchStepFailed is a failed fence step of a switching binding (its
-// attestation or its weaken), under m.mu; nothing is refenced. While the row
+// switchUnattested is a switching binding whose committed route failed its
+// attestation: nothing is refenced (the route may already run Audit) and
+// the error is no ExecFenceWeakenPendingError, so the controller reports
+// the binding unconfirmed and retries the step at the next refresh.
+func switchUnattested(err error) error {
+	return errors.Join(err, errors.New("exec restart fence keeps the Strict handover: the committed route failed attestation, retried at the next refresh"))
+}
+
+// switchStepFailed is a failed weaken of a switching binding after a
+// successful attestation, under m.mu; nothing is refenced. While the row
 // shows the child Strict and bound to this agent's route (stricter than the
 // Audit route), the failure is ExecFenceWeakenPendingError. A child bound to
 // no route (a refence by an older cause, an agent restart) denies every
@@ -1227,7 +1235,7 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 	if m.attester == nil {
 		err := errors.New("no native generation attester")
 		if v.switching {
-			err = m.switchStepFailed(v, err)
+			err = switchUnattested(err)
 		} else {
 			err = errors.Join(err, m.refence(b))
 		}
@@ -1269,8 +1277,10 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 			// route, denying every exec under an Audit policy. The child
 			// keeps its Strict handover (stricter than Audit) and the
 			// step is retried. A route that may be Audit without the
-			// switch never gets here: beforeReplace refuses it.
-			return m.switchStepFailed(v, err)
+			// switch never gets here: beforeReplace refuses it. Not a
+			// pending weaken: Ready requires a successful attestation of
+			// the committed route, so the binding is unconfirmed.
+			return switchUnattested(err)
 		}
 		return errors.Join(err, m.refence(b))
 	}
