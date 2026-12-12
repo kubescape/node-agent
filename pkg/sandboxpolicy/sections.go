@@ -961,24 +961,17 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		next.other[i], next.cleanup[i] = Plan{}, r.err != nil
 		errs = append(errs, r.err)
 	}
-	// A PreExisting container this backend does not track may hold a
-	// previous run's exec route. A plan without exec withdraws it, as the
-	// exec backend's Replace would overwrite it.
-	oldExec := old.exec
-	if !exists && binding.PreExisting && want.exec.Revision == "" {
-		oldExec.Revision = "inherited"
-	}
-	if held != nil && (oldExec.Revision != "" || want.exec.Revision != "") {
+	if held != nil && (old.exec.Revision != "" || want.exec.Revision != "") {
 		// Exec keeps its last-good plan, which nothing attests now.
-		unconfirmed = unconfirmed || oldExec.Revision != ""
+		unconfirmed = unconfirmed || old.exec.Revision != ""
 		failed = append(failed, fmt.Errorf("exec section: %w", held))
 		exec.Held = true
 	} else {
-		e := apply(ctx, s.exec, binding, oldExec, want.exec)
+		e := apply(ctx, s.exec, binding, old.exec, want.exec)
 		exec.Committed, exec.Unconfirmed = e.committed, e.unconfirmed
 		unconfirmed = unconfirmed || e.unconfirmed
 		if e.committed {
-			moved = moved || want.exec.Revision != oldExec.Revision
+			moved = moved || want.exec.Revision != old.exec.Revision
 			next.exec = want.exec
 			next.execMappingsNotEnforceable = e.mappingsNotEnforceable
 			errs = append(errs, e.err)
