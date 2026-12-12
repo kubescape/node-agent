@@ -1652,7 +1652,11 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   committed Audit route (`ExecModeSwitchRestartRequired`, no refence), the
   same outcome as had the switch committed. An Audit plan that commits
   makes the class known (Audit, so Strict still needs a restart, as for
-  any Audit route); a container restart ends it. The publication table next to
+  any Audit route); a container restart ends it. Until then the controller
+  keeps the switch intent, as for a pending weaken step, also when the
+  selection no longer qualifies for a new switch (a second Audit exec
+  policy, a changed root role), and every refusal of that binding reports
+  the unknown outcome, never the last-good Strict route. The publication table next to
   `publishLocked` (`pkg/sandboxpolicy/igbackend/sharedengine.go`) lists
   every outcome and context.
 - **Fence step pending.** If the weaken step fails after the commit, the

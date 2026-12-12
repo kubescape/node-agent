@@ -102,7 +102,17 @@ type execSwitch struct {
 	// succeed (ExecFence.VerifyAndMove failed): the intent is kept, so each
 	// refresh retries the fence step.
 	weakenPending bool
+	// unknown: a switch publication's outcome is unknown (IG may run
+	// Audit). Cleared only by a commit, as the fence's maybeAudit: an
+	// abort or a refusal does not tell whether that publication committed.
+	unknown bool
 }
+
+// mayBeAudit: the route may already be Audit (committed with the weaken
+// pending, or a switch publication of unknown outcome). The intent is kept
+// whatever the selection says now, and the status never claims a Strict
+// route for it.
+func (sw execSwitch) mayBeAudit() bool { return sw.weakenPending || sw.unknown }
 
 // execModeSwitchState marks a policy failure with a switch reason for one
 // binding; status picks the highest reason (execSwitchStatus).
@@ -284,8 +294,9 @@ func strictToAudit(strict bool, rootRole string, plan Plan) bool {
 // markClassChange sets the class-change intent (Plan.ExecClassChange) on a
 // prepared binding whose committed exec plan is one Strict policy and whose
 // new exec plan is one Audit policy with the same root role, or whose switch
-// committed but still has its fence step pending (execSwitch.weakenPending:
-// the census keeps the child Strict until the fence weakens it). Without
+// may already be Audit (execSwitch.mayBeAudit: committed with the fence step
+// pending, or of unknown outcome; the census keeps the child Strict until the
+// fence weakens it). Without
 // the capability the binding is marked switchUnsupported and nothing else
 // changes. Callers hold c.mu.
 func (c *Controller) markClassChange(key string, b preparedExecBinding) preparedExecBinding {
@@ -298,13 +309,14 @@ func (c *Controller) markClassChange(key string, b preparedExecBinding) prepared
 			switching = strictToAudit(!ExecPlanAuditOnly(Plan{Policies: oldExec}), oldExec[0].RootRole, b.plan)
 		}
 	}
-	pending := has && sw.weakenPending
+	pending := has && sw.mayBeAudit()
 	if pending && ExecPlanAuditOnly(Plan{Policies: execPolicies(b.plan)}) && !b.holdWithdraw && !b.execTerminal {
-		// The route already switched (IG committed Audit); only the fence
-		// weaken is left. Keep driving it whatever the selection (a second
-		// Audit policy, a failed one) or the capability says now: without
-		// the intent the fence keeps the child Strict and the status would
-		// claim a kept Strict route over a route that audits.
+		// The route may already be Audit (IG committed it and only the
+		// fence weaken is left, or the outcome is unknown). Keep driving
+		// it whatever the selection (a second Audit policy, a failed one)
+		// or the capability says now: without the intent the fence keeps
+		// the child Strict and the status would claim a kept Strict route
+		// over a route that may audit.
 		b.plan.ExecClassChange, b.classChange = true, true
 		return b
 	}
@@ -382,12 +394,14 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 		}
 		delete(c.execSwitches, key)
 		return backendErr
-	case errors.Is(backendErr, ErrPublicationPending):
+	case backendErr != nil && (errors.Is(backendErr, ErrPublicationPending) || sw.unknown):
 		// No Strict claim: IG may have committed the Audit route. The
-		// fence treats the route as possibly Audit until it is known.
-		// Before Draining: a resumed switch refused by a drain is still
-		// unknown (the refusal does not resolve the earlier outcome).
+		// fence treats the route as possibly Audit until a commit. Before
+		// Draining and the other refusals: they do not resolve an earlier
+		// unknown outcome (a resume's refusal, or a definite refusal of a
+		// revision published after an abort).
 		report("unknown")
+		sw.unknown = true
 		c.execSwitches[key] = sw
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, unknown: true})
 	case errors.As(backendErr, &draining):

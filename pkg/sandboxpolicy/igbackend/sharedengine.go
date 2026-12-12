@@ -984,7 +984,10 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 // tells the route's class: after an abort IG cannot tell node-agent whether
 // the dropped publication committed. A Strict plan meanwhile is refused like
 // over an Audit route (ExecModeSwitchRestartRequired), never refenced: the
-// same outcome as had the switch committed.
+// same outcome as had the switch committed. The controller keeps the same
+// fact (execSwitch.mayBeAudit): it keeps the switch intent whatever the
+// selection says, and every non-commit status of that binding is the
+// unknown one, never a last-good Strict claim.
 func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.Plan, program *fullpolicy.KernelProgram) (fullruntime.PublicationResult, error) {
 	if i.removed {
 		return fullruntime.PublicationResult{}, fmt.Errorf("shared binding removed")

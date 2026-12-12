@@ -30,7 +30,7 @@ func TestPublicationTable(t *testing.T) {
 		unknowns    int      // NativeOutcomeUnknown calls of the attempt
 	}
 	for _, tc := range []struct {
-		context string
+		context   string
 		switching bool
 		outcome   error // nil: committed
 		want      want

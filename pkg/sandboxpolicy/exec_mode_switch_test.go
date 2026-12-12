@@ -10,8 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"unicode/utf8"
 	"time"
+	"unicode/utf8"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -799,4 +799,38 @@ func TestAppendBounded(t *testing.T) {
 			t.Fatalf("part not kept: %q", got)
 		}
 	}
+}
+
+// A switch publication of unknown outcome keeps the intent like a pending
+// weaken does (the route may already be Audit), also when the selection
+// stops qualifying for a new switch (a second Audit exec policy). Without
+// it the fence keeps the child Strict and the status claims the last-good
+// Strict route while IG may run Audit.
+func TestExecModeSwitchUnknownOutcomeKeepsIntent(t *testing.T) {
+	s := switchSetup(t, true, true)
+	s.routes.refuse = fmt.Errorf("full publication 2 requires finalization: %w", ErrPublicationPending)
+	if err := s.c.Refresh(t.Context(), discover(s.b)); !errors.Is(err, ErrPublicationPending) {
+		t.Fatalf("unknown outcome: %v", err)
+	}
+	createPolicy(t, s.client, execPolicy("exec-b", api.ModeAudit), "uid-exec-b")
+	s.routes.intents = nil
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if !slices.Equal(s.routes.intents, []bool{true}) {
+		t.Fatalf("intents %v, want the switch intent kept", s.routes.intents)
+	}
+	check := func(step string) {
+		t.Helper()
+		for _, uid := range []string{"exec", "uid-exec-b"} {
+			got := s.writer.reports[uid].Status.Conditions[0]
+			if got.Reason != ExecModeSwitching || !strings.Contains(got.Message, execSwitchUnknownMessage) || strings.Contains(got.Message, "last-good Strict") {
+				t.Fatalf("%s: %s: Ready %+v", step, uid, got)
+			}
+		}
+	}
+	check("resumed")
+	// A definite refusal of a later revision (after an abort) does not
+	// resolve the earlier unknown outcome either.
+	s.routes.refuse = errors.New("route busy")
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	check("refused after abort")
 }
