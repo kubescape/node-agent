@@ -185,9 +185,9 @@ func (g *classGuard) BeforeNativeChange(context.Context, sandboxpolicy.Binding) 
 	g.calls = append(g.calls, "change")
 	return nil
 }
-func (g *classGuard) BeforeNativeClassChange(_ context.Context, _ sandboxpolicy.Binding, revision string) error {
+func (g *classGuard) BeforeNativeClassChange(_ context.Context, _ sandboxpolicy.Binding, revision string) (bool, error) {
 	g.calls = append(g.calls, "class:"+revision)
-	return nil
+	return true, nil
 }
 
 // Only a publication with the switch intent asks the fence's class-change
@@ -375,8 +375,11 @@ func TestSharedOrdinaryRevisionDrainRefusalNotPending(t *testing.T) {
 	next.Revision = first.Revision + "-next"
 	s := f.node.sessions[0]
 	s.publishErr = fmt.Errorf("revise: route busy: %w", fullruntime.ErrSharedRevisionDraining)
+	// The guard refenced the child before the update (BeforeNativeChange):
+	// with nothing committed it has no handover, so the binding is
+	// unconfirmed, never "last-good enforced".
 	r, err := f.backend.Replace(ctx, f.binding, next)
-	if r.Committed || r.ProtectionUnconfirmed || !errors.Is(err, fullruntime.ErrSharedRevisionDraining) || errors.As(err, new(*sandboxpolicy.ExecModeSwitchDrainingError)) {
+	if r.Committed || !r.ProtectionUnconfirmed || !errors.Is(err, fullruntime.ErrSharedRevisionDraining) || errors.As(err, new(*sandboxpolicy.ExecModeSwitchDrainingError)) {
 		t.Fatalf("drain refusal: %+v %v", r, err)
 	}
 	rec := f.backend.records[key(f.binding)]
@@ -490,7 +493,7 @@ func TestSharedRetryableRefusalNotPending(t *testing.T) {
 			next.Revision = first.Revision + "-next"
 			s := f.node.sessions[0]
 			s.publishErr = refusal
-			if r, err := f.backend.Replace(ctx, f.binding, next); r.Committed || r.ProtectionUnconfirmed || !errors.Is(err, fullruntime.ErrSharedRetryableRefusal) {
+			if r, err := f.backend.Replace(ctx, f.binding, next); r.Committed || !r.ProtectionUnconfirmed || !errors.Is(err, fullruntime.ErrSharedRetryableRefusal) {
 				t.Fatalf("refusal: %+v %v", r, err)
 			}
 			s.publishErr = nil

@@ -88,7 +88,7 @@ func TestExecFenceStrictToAuditSwitch(t *testing.T) {
 	if err := m.BeforeReplace(t.Context(), b, "a1"); err != nil {
 		t.Fatalf("switch publication refused: %v", err)
 	}
-	if err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil || len(f.sealed) != 0 {
+	if _, err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil || len(f.sealed) != 0 {
 		t.Fatalf("class-change guard: err %v refenced %v", err, f.sealed)
 	}
 	m.SetAttester(fenceTestAttester{generation: 6})
@@ -159,7 +159,7 @@ func TestExecFenceStrictToAuditRefusedWithoutSwitch(t *testing.T) {
 			}
 			// Without a switching binding the class-change guard refences
 			// as every other native change does.
-			if err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil || len(f.sealed) != 1 {
+			if _, err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil || len(f.sealed) != 1 {
 				t.Fatalf("class-change guard on a non-switching binding: err %v refenced %v", err, f.sealed)
 			}
 		})
@@ -180,7 +180,7 @@ func TestExecFenceSwitchingBindingOtherNativeChangeRefences(t *testing.T) {
 	}
 	// Another revision than the prepared one is not the switch either.
 	f.sealed = nil
-	if err := m.BeforeNativeClassChange(t.Context(), b, "other"); err != nil || len(f.sealed) != 1 {
+	if _, err := m.BeforeNativeClassChange(t.Context(), b, "other"); err != nil || len(f.sealed) != 1 {
 		t.Fatalf("class-change guard for another revision: err %v refenced %v", err, f.sealed)
 	}
 }
@@ -331,7 +331,7 @@ func TestExecFenceStrictEditAfterVerifyEarlyReturn(t *testing.T) {
 			if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil {
+			if _, err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil {
 				t.Fatal(err)
 			}
 			m.NativeCommitted(b, true) // IG committed the Audit revision
@@ -433,7 +433,7 @@ func TestExecFenceStrictEditWhileSwitchOutcomeUnknown(t *testing.T) {
 	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil || len(f.sealed) != 0 {
+	if _, err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil || len(f.sealed) != 0 {
 		t.Fatalf("resumed switch: %v refenced %v", err, f.sealed)
 	}
 	m.NativeCommitted(b, false) // the resume found the Strict route

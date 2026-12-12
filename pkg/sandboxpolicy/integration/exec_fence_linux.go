@@ -1062,19 +1062,19 @@ func (m *ExecFenceManager) BeforeNativeChange(_ context.Context, b sandboxpolicy
 // not handed over to a live owner). A refence would only add a window in
 // which the fence denies every exec of the container. Any other change
 // refences as BeforeNativeChange.
-func (m *ExecFenceManager) BeforeNativeClassChange(ctx context.Context, b sandboxpolicy.Binding, revision string) error {
+func (m *ExecFenceManager) BeforeNativeClassChange(ctx context.Context, b sandboxpolicy.Binding, revision string) (bool, error) {
 	m.mu.Lock()
 	v, err := m.beforeReplace(fenceBindingID(b), revision)
 	if err != nil || !v.switching {
 		m.mu.Unlock()
-		return m.BeforeNativeChange(ctx, b)
+		return false, m.BeforeNativeChange(ctx, b)
 	}
 	defer m.mu.Unlock()
 	if m.nativeEpoch == math.MaxUint64 {
-		return fmt.Errorf("native fence mutation epoch exhausted")
+		return false, fmt.Errorf("native fence mutation epoch exhausted")
 	}
 	m.nativeEpoch++
-	return nil
+	return true, nil
 }
 
 // errExecFenceKeepsStrict: a live Strict child is never weakened to Audit.

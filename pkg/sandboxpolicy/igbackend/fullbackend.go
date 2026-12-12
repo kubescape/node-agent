@@ -122,10 +122,10 @@ type NativeChangeGuard interface {
 // NativeClassChangeGuard is a NativeChangeGuard that can admit a live exec
 // class change (Strict to Audit) without the refence BeforeNativeChange
 // does: the fence child keeps its Strict handover until the fence weakens
-// it after the commit. For any other change it refences as
-// BeforeNativeChange.
+// it after the commit (kept). For any other change it refences as
+// BeforeNativeChange (kept false).
 type NativeClassChangeGuard interface {
-	BeforeNativeClassChange(ctx context.Context, binding sandboxpolicy.Binding, revision string) error
+	BeforeNativeClassChange(ctx context.Context, binding sandboxpolicy.Binding, revision string) (kept bool, err error)
 }
 
 // NativeBindingRetainer is implemented by guards whose teardown evidence must
@@ -203,15 +203,21 @@ func (b *FullBackend) beforeNativeChange(ctx context.Context, r *fullRecord) err
 // beforeNativeUpdate is beforeNativeChange for a publication of plan on the
 // live route: a class-change publication (Plan.ExecClassChange) asks a
 // NativeClassChangeGuard, which keeps the handover only for a binding the
-// fence prepared for the switch.
-func (b *FullBackend) beforeNativeUpdate(ctx context.Context, r *fullRecord, plan sandboxpolicy.Plan) error {
+// fence prepared for the switch. dropped: the guard refenced the child (its
+// handover is gone until a commit's VerifyAndMove hands it back), so a
+// publication that does not commit leaves the binding unconfirmed.
+func (b *FullBackend) beforeNativeUpdate(ctx context.Context, r *fullRecord, plan sandboxpolicy.Plan) (dropped bool, err error) {
 	b.mu.Lock()
 	guard := b.nativeChangeGuard
 	b.mu.Unlock()
-	if classGuard, ok := guard.(NativeClassChangeGuard); ok && plan.ExecClassChange {
-		return classGuard.BeforeNativeClassChange(ctx, r.binding, plan.Revision)
+	if guard == nil {
+		return false, nil
 	}
-	return b.beforeNativeChange(ctx, r)
+	if classGuard, ok := guard.(NativeClassChangeGuard); ok && plan.ExecClassChange {
+		kept, err := classGuard.BeforeNativeClassChange(ctx, r.binding, plan.Revision)
+		return !kept, err
+	}
+	return true, b.beforeNativeChange(ctx, r)
 }
 
 // ExecModeSwitchSupported is the engine's (sandboxpolicy.ExecModeSwitcher).
@@ -308,6 +314,17 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
 	}
 	defer func() { b.unlockRecord(k, r) }()
+	// The publication table (sharedengine.go, publishLocked): a guard that
+	// refenced the child for a publication that then did not commit
+	// (refused, unknown or pending) leaves the child without its handover,
+	// so the fence denies every exec until a commit's VerifyAndMove hands it
+	// back: the binding is unconfirmed, never "last-good enforced".
+	dropped := false
+	defer func() {
+		if dropped && !result.Committed {
+			result.ProtectionUnconfirmed = true
+		}
+	}()
 	// The executable-mapping gate's state of the committed publication
 	// (shared engine): read under the record lock.
 	defer func() {
@@ -418,8 +435,10 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		// A switch plan (Plan.ExecClassChange) keeps the Strict handover
 		// (beforeNativeUpdate): the aborted publication's outcome is
 		// unknown, and a refence would deny every exec until the weaken.
-		if err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
+		if d, err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
+		} else {
+			dropped = dropped || d
 		}
 		if err := aborter.AbortPending(ctx); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
@@ -437,8 +456,10 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 	if r.pending != 0 {
 		// The pending publication is plan's (the superseded one was
 		// aborted above): resuming a switch keeps the Strict handover.
-		if err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
+		if d, err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
+		} else {
+			dropped = dropped || d
 		}
 		publication, err := r.instance.Resume(ctx)
 		if e := b.publication(r, publication); e != nil {
@@ -539,8 +560,10 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		publication, e := r.instance.Activate(ctx)
 		err = errors.Join(e, b.publication(r, publication))
 	} else {
-		if err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
+		if d, err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
+		} else {
+			dropped = dropped || d
 		}
 		if err = r.catalog.Stage(generation, plan, program); err != nil {
 			return result, err

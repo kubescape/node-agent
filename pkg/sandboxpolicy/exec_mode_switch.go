@@ -382,6 +382,14 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 		}
 		delete(c.execSwitches, key)
 		return backendErr
+	case errors.Is(backendErr, ErrPublicationPending):
+		// No Strict claim: IG may have committed the Audit route. The
+		// fence treats the route as possibly Audit until it is known.
+		// Before Draining: a resumed switch refused by a drain is still
+		// unknown (the refusal does not resolve the earlier outcome).
+		report("unknown")
+		c.execSwitches[key] = sw
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, unknown: true})
 	case errors.As(backendErr, &draining):
 		report("draining")
 		if metrics != nil {
@@ -397,12 +405,6 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 		report("interrupted")
 		c.execSwitches[key] = sw
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchInterrupted})
-	case errors.Is(backendErr, ErrPublicationPending):
-		// No Strict claim: IG may have committed the Audit route. The
-		// fence treats the route as possibly Audit until it is known.
-		report("unknown")
-		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, unknown: true})
 	case backendErr != nil:
 		report("failed")
 		c.execSwitches[key] = sw

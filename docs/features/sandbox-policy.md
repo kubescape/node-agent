@@ -1626,23 +1626,35 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   refusal. A refresh holds the controller's lock while it publishes, so
   each container that does not drain adds up to about 3 s to that refresh.
   Every definite retryable refusal before the commit (a drain refusal, no
-  free policy object, a RETRY command result) of any revision, not only a
-  switch, leaves nothing pending (IG discarded the staged object): the
-  last-good route stays and the next refresh publishes again, with no
-  resume and no refence. This holds for an update of a live route; a
-  first publication refused this way stays pending and is resumed, so the
-  binding is kept (stopping it would make IG refuse the cgroup's rebind).
-  An unknown outcome stays pending, and the executable-mapping gate's
+  free policy object, a RETRY command result) of an update of a live
+  route, not only a switch, leaves nothing pending (IG discarded the
+  staged object) and the last-good route stays; the next refresh publishes
+  again, with no resume. A switch keeps the child's Strict handover
+  throughout. Any other update refences the child before it publishes (as
+  before this feature), so an update that does not commit (refused,
+  unknown or pending) reports the binding `ProtectionUnconfirmed` (Ready
+  False): the fence denies every exec of the container until a later
+  commit hands the child back. A first publication refused this way stays
+  pending and is resumed, so the binding is kept (stopping it would make
+  IG refuse the cgroup's rebind). The executable-mapping gate's
   image-index refusal keeps its own retry.
 - **Unknown outcome.** A switch publication whose outcome is unknown (a
-  lost reply, or a context that ended) stays pending, and the policy
-  reports Ready False with reason `ExecModeSwitching` and a message that
-  names the unknown outcome, with no claim of a Strict route: IG may
-  already run Audit. The fence then treats the route as possibly Audit: a
-  Strict edit is refused as over a committed Audit route (no refence)
-  until a commit's class is known. The next refresh resumes the
-  publication, or aborts it for a newer switch revision, through the
-  class-change guard, so the child keeps its Strict handover.
+  lost reply, or a context that ended while IG ran the command) stays
+  pending, and the policy reports Ready False with reason
+  `ExecModeSwitching` and a message that names the unknown outcome, with
+  no claim of a Strict route: IG may already run Audit. The next refresh
+  resumes it, or aborts it for a newer switch revision, through the
+  class-change guard, so the child keeps its Strict handover. A resume refused
+  before its commit does not resolve the earlier outcome: it stays unknown
+  and pending. The fence treats the route as possibly Audit until a commit
+  tells its class; an abort does not (IG cannot tell whether the dropped
+  publication committed). Meanwhile a Strict edit is refused as over a
+  committed Audit route (`ExecModeSwitchRestartRequired`, no refence), the
+  same outcome as had the switch committed. An Audit plan that commits
+  makes the class known (Audit, so Strict still needs a restart, as for
+  any Audit route); a container restart ends it. The publication table next to
+  `publishLocked` (`pkg/sandboxpolicy/igbackend/sharedengine.go`) lists
+  every outcome and context.
 - **Fence step pending.** If the weaken step fails after the commit, the
   child stays Strict and bound to this agent's route: stricter than the
   Audit route, so only an agent outage denies. It is not refenced. The

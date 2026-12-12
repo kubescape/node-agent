@@ -330,10 +330,11 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 				reason = switchReason
 			}
 			if switchMessage != "" {
-				head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(switchMessage)-2))
-				if message = switchMessage; head != "" {
-					message = head + "; " + switchMessage
-				}
+				// The switch message carries each binding's cause: bound
+				// it too, or the status write exceeds the CRD limit and
+				// the previous (perhaps Ready) status stays.
+				var cut bool
+				message, cut = appendBounded(message, switchMessage)
 				status.Truncated = status.Truncated || cut
 			}
 		}
@@ -345,11 +346,8 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// stay visible. The diagnostic bound cuts from the end: the other
 		// cause is shortened, never the refusal.
 		if owned, unowned, unknown := countKeepsStrict(failure); owned+unowned+unknown > 0 {
-			refusal := keepsStrictMessage(owned, unowned, unknown)
-			head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(refusal)-2))
-			if message = refusal; head != "" {
-				message = head + "; " + refusal
-			}
+			var cut bool
+			message, cut = appendBounded(message, keepsStrictMessage(owned, unowned, unknown))
 			status.Truncated = status.Truncated || cut
 		}
 	} else if r, m := notReady(network, file, p.identityStatus.NotReady); r != "" {
@@ -358,8 +356,11 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	}
 	if note := execWeakenNote(weakenPending, weakenCauses); note != "" {
 		// Ready stays as it is: the Audit route enforces and attested; the
-		// fence is stricter than it until the weaken step succeeds.
-		message += "; " + note
+		// fence is stricter than it until the weaken step succeeds. Added
+		// within the diagnostic bound, the message cut first.
+		var cut bool
+		message, cut = appendBounded(message, note)
+		status.Truncated = status.Truncated || cut
 	}
 	status.Stale = stale
 	// Admission rejects appliedGeneration above observedGeneration, which
@@ -589,6 +590,18 @@ func notReady(network, file *NetworkReport, identity string) (string, string) {
 		return "", ""
 	}
 	return reason, "A " + strings.Join(parts, "; a ") + "; see degraded and the NotEnforced conditions"
+}
+
+// appendBounded appends part to message ("; " between them) within the
+// status diagnostic bound: part is bounded first, then message is cut from
+// its end to make room, so part stays visible. cut reports either cut.
+func appendBounded(message, part string) (string, bool) {
+	part, cutPart := boundedText(part, api.MaxStatusDiagnosticLength)
+	head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(part)-2))
+	if head == "" {
+		return part, cut || cutPart
+	}
+	return head + "; " + part, cut || cutPart
 }
 
 func boundedText(value string, limit int) (string, bool) {

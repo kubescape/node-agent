@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 	"time"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -761,5 +762,41 @@ func TestExecModeSwitchHeldAuditBackWithFailedPolicy(t *testing.T) {
 	}
 	if _, held := c.execHolds[key]; held {
 		t.Fatal("hold not ended by the committed switch")
+	}
+}
+
+// A switch refusal with a long cause still writes a Ready message within the
+// CRD's diagnostic bound; an unbounded one would make the status write fail
+// and leave the previous (perhaps Ready) status in place.
+func TestExecModeSwitchLongCauseBounded(t *testing.T) {
+	s := switchSetup(t, true, true)
+	s.routes.refuse = errors.New(strings.Repeat("refused ", 200))
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	got := s.ready()
+	if got.Reason != ExecModeSwitching || utf8.RuneCountInString(got.Message) > api.MaxStatusDiagnosticLength {
+		t.Fatalf("Ready reason %s, message of %d runes (bound %d)", got.Reason, utf8.RuneCountInString(got.Message), api.MaxStatusDiagnosticLength)
+	}
+	if !s.writer.reports["exec"].Status.Truncated {
+		t.Fatal("cut message not marked Truncated")
+	}
+}
+
+// appendBounded keeps message + part within the bound whatever their sizes,
+// and keeps part (a weaken note, a switch message) visible.
+func TestAppendBounded(t *testing.T) {
+	note := execWeakenNote(1, []string{strings.Repeat("cause ", 100)})
+	for _, tc := range []struct{ message, part string }{
+		{strings.Repeat("m", 600), note},
+		{strings.Repeat("m", 300), note},
+		{"", strings.Repeat("p", 600)},
+		{"short", "part"},
+	} {
+		got, _ := appendBounded(tc.message, tc.part)
+		if n := utf8.RuneCountInString(got); n > api.MaxStatusDiagnosticLength {
+			t.Fatalf("message %d + part %d runes: %d > %d", len(tc.message), len(tc.part), n, api.MaxStatusDiagnosticLength)
+		}
+		if p, _ := boundedText(tc.part, api.MaxStatusDiagnosticLength); !strings.HasSuffix(got, p) {
+			t.Fatalf("part not kept: %q", got)
+		}
 	}
 }
