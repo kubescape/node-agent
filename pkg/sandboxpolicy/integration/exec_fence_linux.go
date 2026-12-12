@@ -1242,16 +1242,26 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 // commitClassWeaken is VerifyAndMove's step for a Strict to Audit switch,
 // under m.mu: the route attested Audit (the exact Audit revision) at
 // generation, so the child is set Audit and bound to it in one row update
-// (DESIGN 4.4, step 5). A failure is never refenced: the child stays Strict
-// and bound to this agent's route, stricter than it, and the step is
-// retried at the next refresh (ExecFenceWeakenPendingError).
+// (DESIGN 4.4, step 5). A failure is never refenced, and the step is
+// retried at the next refresh. While the row shows the child Strict and
+// bound to this agent's route (stricter than it), the failure is
+// ExecFenceWeakenPendingError. An earlier failed attestation can have
+// refenced the child: Strict and bound to no route, it denies every exec,
+// so that failure (or an unreadable row) is a plain error and the
+// binding's protection unconfirmed.
 func (m *ExecFenceManager) commitClassWeaken(key uint64, v fenceBinding, pod rf.PodRef, generation uint64) error {
-	weaken := m.classWeaker()
-	if weaken == nil {
-		return &sandboxpolicy.ExecFenceWeakenPendingError{Err: errors.New("exec restart fence has no class weaken operation")}
+	var err error
+	ref := pod
+	if weaken := m.classWeaker(); weaken == nil {
+		err = errors.New("exec restart fence has no class weaken operation")
+	} else {
+		ref, err = weaken.CommitClassWeaken(pod, v.child, generation)
 	}
-	ref, err := weaken.CommitClassWeaken(pod, v.child, generation)
 	if err != nil {
+		bound, readErr := m.strictChildBound(v)
+		if readErr != nil || !bound {
+			return errors.Join(err, readErr, errors.New("exec fence child is not bound to this agent's route: exec denied until the weaken succeeds"))
+		}
 		return &sandboxpolicy.ExecFenceWeakenPendingError{Err: err}
 	}
 	m.pods[v.pod] = ref

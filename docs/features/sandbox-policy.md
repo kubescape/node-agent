@@ -1620,9 +1620,12 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   context error and a publication left pending instead of the drain
   refusal. A refresh holds the controller's lock while it publishes, so
   each container that does not drain adds up to about 3 s to that refresh.
-  The drain refusal of any revision, not only a switch, leaves nothing
-  pending (IG discarded the staged object): the last-good route stays and
-  the next refresh publishes again, with no resume and no refence.
+  Every definite retryable refusal before the commit (a drain refusal, no
+  free policy object, a RETRY command result) of any revision, not only a
+  switch, leaves nothing pending (IG discarded the staged object): the
+  last-good route stays and the next refresh publishes again, with no
+  resume and no refence. An unknown outcome stays pending, and the
+  executable-mapping gate's image-index refusal keeps its own retry.
 - **Fence step pending.** If the weaken step fails after the commit, the
   child stays Strict and bound to this agent's route: stricter than the
   Audit route, so only an agent outage denies. It is not refenced. The
@@ -1630,10 +1633,16 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   adds "exec restart fence still Strict for N container(s) until its weaken
   step succeeds" with the fence's error in parentheses, and
   `appliedGeneration` is left out while any binding of the policy has the
-  step pending. Only a policy whose exec section is on that route is held
-  back: a policy without an exec section on the same container (network or
-  file only) reports its generation and no fence note. The intent is kept, so each refresh retries the step; the
-  route already runs the Audit revision, so nothing is published again.
+  step pending. This holds only while the fence row shows the child Strict
+  and bound to this agent's route: an earlier failed attestation refences
+  the child, and a weaken that then fails leaves it bound to no route, so
+  every exec is denied. That failure, or an unreadable row, reports Ready
+  False with reason `ProtectionUnconfirmed` instead. Only a policy whose
+  exec section is on that route is held back: a policy without an exec
+  section on the same container (network or file only) reports its
+  generation and no fence note. The intent is kept, so each refresh retries
+  the step; the route already runs the Audit revision, so nothing is
+  published again.
   The intent stays while the step is pending even when the selection would
   not start a new switch (a second Audit exec policy, a failed policy, the
   capability gone), as long as the exec plan is Audit only: the route has

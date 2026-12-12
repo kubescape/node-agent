@@ -1015,21 +1015,23 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		}
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
 		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))
-		if draining && !errors.As(err, &outcomeUnknown) {
-			// Refused before its commit (the route or its RETIRING record
-			// still held past the drain timeout): IG discarded the staged
-			// object and nothing was published, so nothing is pending and
-			// the last-good route stays. Any revision, not only a switch:
-			// an unknown outcome would make the next Replace resume it and
-			// refence the child.
+		gateRefused := input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable)
+		retryable := draining || errors.Is(err, fullruntime.ErrSharedRetryableRefusal)
+		if retryable && !gateRefused && !errors.As(err, &outcomeUnknown) {
+			// A definite retryable refusal before its commit (a drain past
+			// the timeout, no free policy object, a RETRY command result):
+			// IG discarded the staged object and nothing was published, so
+			// nothing is pending and the last-good route stays. Any
+			// revision, not only a switch: a pending one would make the
+			// next Replace resume it and refence the child.
 			i.unstage(compiled.Generation)
 			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
-			if switching {
+			if switching && draining {
 				return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchDrainingError{Err: err}
 			}
 			return fullruntime.PublicationResult{}, err
 		}
-		if input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable) && !errors.As(err, &outcomeUnknown) {
+		if gateRefused && !errors.As(err, &outcomeUnknown) {
 			// Refused before any command, or a kernel refusal that BPF
 			// undid: nothing was committed. An older unknown outcome is
 			// replaced by this publication, so its staging goes too.

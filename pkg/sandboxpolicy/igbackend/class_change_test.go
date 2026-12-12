@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -428,5 +429,75 @@ func TestFullBackendReportsCommittedClass(t *testing.T) {
 	}
 	if want := []bool{false, true}; len(guard.committed) != 2 || guard.committed[0] != want[0] || guard.committed[1] != want[1] {
 		t.Fatalf("committed classes %v, want %v (Strict, then the switch's Audit)", guard.committed, want)
+	}
+}
+
+// A definite pre-commit retryable refusal other than a drain (IG's "stage: no
+// free policy object", a RETRY command result) leaves nothing pending: IG
+// discarded the staged object. The next refresh then never resumes it, so it
+// never refences the last-good Strict child: a switch retries through the
+// class-change guard only, and a return to the last-good plan touches no
+// guard at all.
+func TestSharedRetryableRefusalNotPending(t *testing.T) {
+	stageRefusal := fmt.Errorf("revise slot 1: stage: %w: no free policy object for 4 cells until a retired object's pins drain", fullruntime.ErrSharedRetryableRefusal)
+	retryRefusal := fmt.Errorf("revise: %w", fullruntime.ErrSharedRetryableRefusal)
+	for _, refusal := range []error{stageRefusal, retryRefusal} {
+		t.Run("switch/"+refusal.Error(), func(t *testing.T) {
+			ctx := context.Background()
+			f, _ := switchFixture(t, true)
+			guard := &classGuard{}
+			if err := f.backend.SetNativeChangeGuard(guard); err != nil {
+				t.Fatal(err)
+			}
+			if r, err := f.backend.Replace(ctx, f.binding, singlePlan()); err != nil || !r.Committed {
+				t.Fatalf("Strict publication: %+v %v", r, err)
+			}
+			s := f.node.sessions[0]
+			s.publishErr = refusal
+			audit := intent(auditPlan())
+			r, err := f.backend.Replace(ctx, f.binding, audit)
+			if r.Committed || r.ProtectionUnconfirmed || !errors.Is(err, fullruntime.ErrSharedRetryableRefusal) {
+				t.Fatalf("refusal: %+v %v", r, err)
+			}
+			rec := f.backend.records[key(f.binding)]
+			if rec.instance.PendingGeneration() != 0 || rec.pending != 0 {
+				t.Fatalf("refusal left a pending publication: %d/%d", rec.instance.PendingGeneration(), rec.pending)
+			}
+			s.publishErr = nil
+			guard.calls = nil
+			if r, err := f.backend.Replace(ctx, f.binding, audit); err != nil || !r.Committed {
+				t.Fatalf("retry: %+v %v", r, err)
+			}
+			if want := []string{"class:" + audit.Revision}; !reflect.DeepEqual(guard.calls, want) {
+				t.Fatalf("retry native changes %v, want %v (no refence)", guard.calls, want)
+			}
+		})
+		t.Run("strict/"+refusal.Error(), func(t *testing.T) {
+			ctx := context.Background()
+			f, _ := switchFixture(t, true)
+			guard := &classGuard{}
+			if err := f.backend.SetNativeChangeGuard(guard); err != nil {
+				t.Fatal(err)
+			}
+			first := singlePlan()
+			if r, err := f.backend.Replace(ctx, f.binding, first); err != nil || !r.Committed {
+				t.Fatalf("Strict publication: %+v %v", r, err)
+			}
+			next := singlePlan()
+			next.Revision = first.Revision + "-next"
+			s := f.node.sessions[0]
+			s.publishErr = refusal
+			if r, err := f.backend.Replace(ctx, f.binding, next); r.Committed || r.ProtectionUnconfirmed || !errors.Is(err, fullruntime.ErrSharedRetryableRefusal) {
+				t.Fatalf("refusal: %+v %v", r, err)
+			}
+			s.publishErr = nil
+			guard.calls = nil
+			if r, err := f.backend.Replace(ctx, f.binding, first); err != nil || !r.Committed || r.ActiveRevision != first.Revision {
+				t.Fatalf("last-good plan: %+v %v", r, err)
+			}
+			if len(guard.calls) != 0 {
+				t.Fatalf("last-good plan native changes %v, want none (no refence, no abort)", guard.calls)
+			}
+		})
 	}
 }

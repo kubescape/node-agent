@@ -369,3 +369,41 @@ func TestExecFenceStrictEditAfterVerifyEarlyReturn(t *testing.T) {
 		})
 	}
 }
+
+// A failed attestation refences the child (its row loses owner and
+// generation); when the next refresh attests the Audit route but the weaken
+// fails, the child is Strict and bound to no route, so every exec is denied.
+// That is not a pending weaken (Ready with a note) but unconfirmed
+// protection: VerifyAndMove returns a plain error. An unreadable row is
+// unconfirmed too.
+func TestExecFenceWeakenFailureAfterRefenceUnconfirmed(t *testing.T) {
+	for _, unreadable := range []bool{false, true} {
+		m, f, w, b, child := liveStrictFence(t, true)
+		audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+			t.Fatal(err)
+		}
+		m.SetAttester(fenceTestAttester{err: errors.New("not protected")})
+		if err := m.VerifyAndMove(t.Context(), b, "a1"); err == nil || len(f.sealed) != 1 {
+			t.Fatalf("failed attestation: %v refenced %v", err, f.sealed)
+		}
+		// The kernel row after the refence: no owner, no generation.
+		f.state.Revision++
+		f.state.Children = []rf.ChildState{{ChildRef: child, Mode: rf.Strict}}
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.BeforeReplace(t.Context(), b, "a1"); err != nil {
+			t.Fatal(err)
+		}
+		m.SetAttester(fenceTestAttester{generation: 6})
+		w.weakenErr = errors.New("fence row busy")
+		if unreadable {
+			f.err = errors.New("row unreadable")
+		}
+		err := m.VerifyAndMove(t.Context(), b, "a1")
+		if err == nil || errors.As(err, new(*sandboxpolicy.ExecFenceWeakenPendingError)) {
+			t.Fatalf("unreadable %v: weaken failure over a refenced child: %v, want an unconfirmed error", unreadable, err)
+		}
+	}
+}
