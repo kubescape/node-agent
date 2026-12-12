@@ -74,7 +74,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	// executable-mapping gate (no image index).
 	mappingsUnjudged := 0
 	// weakenPending: bindings whose Strict to Audit switch committed with
-	// the fence weaken step pending (the Audit route enforces).
+	// the fence weaken step pending (the Audit route enforces), counted only
+	// when this policy's exec section is on that route (in the installed
+	// plan): another section of the binding does not wait for the fence.
 	weakenPending, weakenCauses := 0, []string(nil)
 	for _, installed := range c.active {
 		for _, compiled := range installed.plan.Policies {
@@ -87,7 +89,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			if installed.execMappingsNotEnforceable {
 				mappingsUnjudged++
 			}
-			if installed.execWeakenPending && !installed.protectionUnconfirmed {
+			if installed.execWeakenPending && !installed.protectionUnconfirmed && compiled.Exec.Default != "" {
 				weakenPending++
 				if !slices.Contains(weakenCauses, installed.execWeakenCause) {
 					weakenCauses = append(weakenCauses, installed.execWeakenCause)

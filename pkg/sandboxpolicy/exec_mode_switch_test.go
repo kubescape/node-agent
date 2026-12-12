@@ -675,3 +675,23 @@ func TestExecSwitchStatusCausesStable(t *testing.T) {
 		t.Fatalf("messages %q and %q, want %q for both orders", first, second, want)
 	}
 }
+
+// A network-only policy on the container of a switch whose fence weaken is
+// pending is not held back: it reports its applied generation and no fence
+// note. Only the exec policy on the switched route waits for the weaken.
+// Before, every policy in the binding's plan counted the pending weaken.
+func TestExecModeSwitchWeakenPendingOnlyHoldsExecPolicy(t *testing.T) {
+	s := switchSetup(t, true, true)
+	createPolicy(t, s.client, networkOnlyPolicy("net"), "uid-net")
+	s.fence.weakenFails = 1
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil {
+		t.Fatal(err)
+	}
+	exec, net := s.writer.reports["exec"].Status, s.writer.reports["uid-net"].Status
+	if exec.AppliedGeneration != 0 || !strings.Contains(exec.Conditions[0].Message, "exec restart fence still Strict") {
+		t.Fatalf("exec policy: applied %d Ready %+v, want held back with the note", exec.AppliedGeneration, exec.Conditions[0])
+	}
+	if net.AppliedGeneration == 0 || strings.Contains(net.Conditions[0].Message, "exec restart fence") {
+		t.Fatalf("network-only policy: applied %d Ready %+v, want its generation and no fence note", net.AppliedGeneration, net.Conditions[0])
+	}
+}
