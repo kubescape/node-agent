@@ -27,6 +27,9 @@ type invGuard struct {
 	routeAudit, unknownAudit bool
 	committed                []bool
 	violations               []string
+	// noCustody: a guard that keeps no route custody (refences freely), so
+	// R2 is checked without the fence's R1 refusal behind it.
+	noCustody bool
 }
 
 type invEvent struct {
@@ -35,7 +38,7 @@ type invEvent struct {
 	inputs int // publications compiled before the call
 }
 
-func (g *invGuard) mayBeAudit() bool { return g.routeAudit || g.unknownAudit }
+func (g *invGuard) mayBeAudit() bool { return !g.noCustody && (g.routeAudit || g.unknownAudit) }
 
 func (g *invGuard) BeforeNativeChange(context.Context, sandboxpolicy.Binding) error {
 	if g.mayBeAudit() {
@@ -85,7 +88,7 @@ func (g *invGuard) NativeOutcomeUnknown(sandboxpolicy.Binding) { g.unknownAudit 
 //     and only on a commit.
 //   - R6: a definite refusal leaves IG's route, the engine's live
 //     generation and its pending publication as before the attempt (a
-//     first publication stays pending by design); an unknown outcome
+//     first publication refused as retryable stays pending by design); an unknown outcome
 //     stays pending.
 func TestPublicationInvariants(t *testing.T) {
 	definite := fmt.Errorf("revise: stage: %w: no free policy object", fullruntime.ErrSharedRetryableRefusal)
@@ -101,23 +104,27 @@ func TestPublicationInvariants(t *testing.T) {
 		err       error
 		keep      bool  // the class-change guard keeps the handover
 		classErr  error // the class-change guard refuses
+		// noIntent: the resumed plan (same revision) lacks the intent its
+		// pending publication carries; the guard keeps no custody.
+		noIntent bool
 	}
 	var cells []cell
 	for _, o := range outcomes {
-		cells = append(cells, cell{"first", false, o.name, o.err, true, nil})
+		cells = append(cells, cell{"first", false, o.name, o.err, true, nil, false})
 		for _, ctxName := range []string{"update", "resume", "abort"} {
 			for _, sw := range []bool{false, true} {
 				if ctxName == "abort" && !sw {
 					continue // a superseded switch is aborted by a newer switch revision
 				}
-				cells = append(cells, cell{ctxName, sw, o.name, o.err, true, nil})
+				cells = append(cells, cell{ctxName, sw, o.name, o.err, true, nil, false})
 			}
 		}
 		// The census did not prepare the switch: the guard drops the
 		// handover (a refence), or refuses (no prepared classification).
-		cells = append(cells, cell{"update", true, o.name + "/guard-dropped", o.err, false, nil},
-			cell{"resume", true, o.name + "/guard-dropped", o.err, false, nil},
-			cell{"update", true, o.name + "/guard-refused", o.err, false, errors.New("no prepared classification")})
+		cells = append(cells, cell{"update", true, o.name + "/guard-dropped", o.err, false, nil, false},
+			cell{"resume", true, o.name + "/guard-dropped", o.err, false, nil, false},
+			cell{"update", true, o.name + "/guard-refused", o.err, false, errors.New("no prepared classification"), false},
+			cell{"resume", true, o.name + "/guard-dropped, plan without intent", o.err, false, nil, true})
 	}
 	for _, c := range cells {
 		t.Run(fmt.Sprintf("%s/switch=%v/%s", c.context, c.switching, c.outcome), func(t *testing.T) {
@@ -152,10 +159,13 @@ func TestPublicationInvariants(t *testing.T) {
 					if c.context == "abort" {
 						plan.Revision += "-newer"
 					}
+					if c.noIntent {
+						plan.ExecClassChange = false
+					}
 				}
 				f.node.sessions[0].publishErr = c.err
 			}
-			g.keep, g.classErr = c.keep, c.classErr
+			g.keep, g.classErr, g.noCustody = c.keep, c.classErr, c.noIntent
 			g.events, g.committed, g.violations = nil, nil, nil
 			var routeBefore, genBefore, pendBefore uint64
 			startInputs := g.inputs()

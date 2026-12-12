@@ -3,6 +3,7 @@ package sandboxpolicy
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic/fake"
 )
 
 // invWorld is the controller state a cell of TestInvariants leaves behind,
@@ -26,6 +28,11 @@ type invWorld struct {
 	denyAll bool
 	// weakenCause: a pending weaken's cause the status must name (R7).
 	weakenCause string
+	// terminal: the binding ended; nothing is retried, so no switch reason
+	// or state may claim a retry (R7: the status claims nothing false).
+	terminal bool
+	// client: the policy store (cells that edit a policy mid-way).
+	client *fake.FakeDynamicClient
 }
 
 // mayBeAudit: the route may be Audit over a Strict child (the fence's R1
@@ -67,7 +74,7 @@ func invSections(t *testing.T) (*invWorld, *switchRoutes, *fakeBackend) {
 	c.backend = sections.WithNetwork(network, nil)
 	fence := &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend}, weaken: true, strict: map[string]bool{}}
 	c.options.ExecFence = fence
-	w := &invWorld{c: c, routes: routes, sr: sr, fence: fence, writer: writer, uids: []string{"exec"}}
+	w := &invWorld{c: c, routes: routes, sr: sr, fence: fence, writer: writer, uids: []string{"exec"}, client: client}
 	w.watchRefences()
 	if err := c.Refresh(t.Context(), discover(binding())); err != nil || !fence.strict[bindingKey(binding())] {
 		t.Fatalf("Strict publication: %v", err)
@@ -122,6 +129,30 @@ func invRestart(t *testing.T, network bool) *invWorld {
 //
 // R2 and R6 are the engine's (TestPublicationInvariants in igbackend); R1 is
 // also checked on the real fence (TestFenceInvariantR1 in integration).
+// TestInvariantR7SwitchCauses: switch refusals on every route variant, each
+// with a cause at the bound, share one cause bound, so the status's bound
+// never cuts a variant's cause entirely (R7).
+func TestInvariantR7SwitchCauses(t *testing.T) {
+	var errs []error
+	for i, route := range switchRouteOrder {
+		cause := fmt.Sprintf("cause-%d-", i) + strings.Repeat("x", execWeakenCauseLength)
+		errs = append(errs, &execModeSwitchState{reason: ExecModeSwitching, route: route, cause: cause})
+	}
+	_, message := execSwitchStatus(errors.Join(errs...))
+	bare := 0
+	for _, route := range switchRouteOrder {
+		bare += utf8.RuneCountInString(execSwitchMessages[ExecModeSwitching][route]) + len(" (); ")
+	}
+	if n := utf8.RuneCountInString(message); n > bare+execWeakenCauseLength {
+		t.Errorf("R7: switch message of %d runes, want at most %d (one shared cause bound)", n, bare+execWeakenCauseLength)
+	}
+	for i := range switchRouteOrder {
+		if !strings.Contains(message, fmt.Sprintf("cause-%d-", i)) {
+			t.Errorf("R7: cause %d missing: %q", i, message)
+		}
+	}
+}
+
 func TestInvariants(t *testing.T) {
 	refresh := func(t *testing.T, w *invWorld) {
 		t.Helper()
@@ -191,6 +222,9 @@ func TestInvariants(t *testing.T) {
 			w, s := invSwitch(t)
 			s.routes.commitUnconfirmed = true
 			refresh(t, w)
+			if slices.Contains(s.metrics.results, "strict_to_audit/weaken_pending") {
+				t.Errorf("metrics: a failed check counted as weaken_pending: %v", s.metrics.results)
+			}
 			return w
 		}},
 		{"switch/committed, check failed, then retry", func(t *testing.T) *invWorld {
@@ -245,6 +279,13 @@ func TestInvariants(t *testing.T) {
 			refresh(t, w)
 			return w
 		}},
+		{"switch/terminal", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.routes.refuse = &ExecBindingTerminalError{Err: errors.New("binding withdrawn")}
+			refresh(t, w)
+			w.terminal = true
+			return w
+		}},
 		{"held/drain", func(t *testing.T) *invWorld { return invHeld(t, true) }},
 		{"held/definite refusal", func(t *testing.T) *invWorld { return invHeld(t, false) }},
 		{"partial commit/drain", func(t *testing.T) *invWorld {
@@ -269,6 +310,18 @@ func TestInvariants(t *testing.T) {
 			w.fence.weakenFails = 1
 			w.weakenCause = "fence row busy"
 			refresh(t, w)
+			return w
+		}},
+		{"partial commit/weaken pending, then exec refused while network commits", func(t *testing.T) *invWorld {
+			w, _, _ := invSections(t)
+			w.fence.weakenFails = 10
+			w.weakenCause = "fence row busy"
+			refresh(t, w) // the switch commits, its weaken stays pending
+			w.routes.fakeBackend.fail = true
+			edited := execPolicy("exec", api.ModeAudit)
+			edited.Spec.Network = netSpec(api.ActionAllow).Network
+			updatePolicy(t, w.client, edited)
+			refresh(t, w) // exec refused, the network edit commits
 			return w
 		}},
 		{"restart/exec only", func(t *testing.T) *invWorld { w := invRestart(t, false); refresh(t, w); return w }},
@@ -345,6 +398,9 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		if w.denyAll && ready.Reason != ExecModeSwitchInterrupted {
 			t.Errorf("R7: %s denies every exec but reports %s: %q", uid, ready.Reason, msg)
 		}
+		if w.terminal && (strings.HasPrefix(ready.Reason, "ExecModeSwitch") || strings.Contains(msg, "retried at the next refresh")) {
+			t.Errorf("R7: %s ended binding claims a retried switch: %s %q", uid, ready.Reason, msg)
+		}
 		if w.weakenCause != "" && !strings.Contains(msg, w.weakenCause) {
 			t.Errorf("R7: %s pending weaken without its cause %q: %s %q", uid, w.weakenCause, ready.Reason, msg)
 		}
@@ -354,6 +410,9 @@ func checkInvariants(t *testing.T, w *invWorld) {
 	// claims an unknown outcome only while the engine's last outcome is.
 	if w.fence != nil && w.routes.class[key] == "audit" && w.fence.strict[key] && !sw.mayBeAudit() {
 		t.Errorf("state: route Audit, fence child Strict, no switch state left to weaken it")
+	}
+	if _, has := w.c.execSwitches[key]; has && w.terminal {
+		t.Errorf("state: switch state outlives an ended binding")
 	}
 	if sw.unknown && !w.sr.lastUnknown {
 		t.Errorf("state: switch outcome still unknown after a known commit")

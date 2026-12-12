@@ -978,9 +978,18 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 //	                                                                                            Draining (handover kept, last-
 //	                                                                                            good Strict true); otherwise
 //	                                                                                            ProtectionUnconfirmed (refenced)
-//	definite   first       this attempt (kept so the binding   pending  unchanged              pending (ErrPublicationPending),
-//	                       is not stopped: IG refuses a rebind)                                ProtectionUnconfirmed (no route
-//	                                                                                            commits yet: Check fails)
+//	definite   update      as above                            Abort    unchanged (maybeAudit  the switch's unknown status
+//	 after abort of an                                                  stays)                 (no Strict claim): only a
+//	 unknown switch                                                                            commit resolves it
+//	definite   first,      this attempt (kept so the binding   pending  unchanged              pending (ErrPublicationPending),
+//	 retryable             is not stopped: IG refuses a rebind)                                ProtectionUnconfirmed (no route
+//	 (drain included)                                                                          commits yet: Check fails)
+//	definite   first,      nothing pending: FullBackend stops  -        unchanged              the error; IG latches the
+//	 other (compile,       the binding (IG withdraws the                                       withdrawn cgroup, so the next
+//	 admission, stale      cgroup)                                                             bind is ExecBindingTerminalError
+//	 after SharedPublish-                                                                      for the container's life (no
+//	 Attempts, provenance,                                                                     switch: nothing live to switch)
+//	 registerScope)
 //	definite   resume      the earlier unknown stays, its      pending  unchanged (maybeAudit  as unknown: this refusal does
 //	                       staging kept; attempt unstaged               stays)                 not resolve the earlier outcome
 //	unknown    any         this attempt; earlier staging kept  pending  Audit plan: maybeAudit switch: unknown, no Strict

@@ -50,7 +50,7 @@ import (
 //     with ExecModeSwitchRestartRequired and the route stays Audit.
 //
 // Environment: IG_EXEC_E2E=1, IG_EXEC_E2E_HOLD_CASE (same | modechange |
-// expiry), IG_IMAGE_EVIDENCE_CONTAINER_ID, IG_EXEC_E2E_POD_NAME and
+// expiry | switch, the last Strict only), IG_IMAGE_EVIDENCE_CONTAINER_ID, IG_EXEC_E2E_POD_NAME and
 // IG_EXEC_E2E_POD_UID (a serve pod and its CRI pod), IG_EXEC_E2E_MODE;
 // layout, image and digest as in TestExecRootContractE2EKernel.
 func TestExecHoldControllerE2EKernel(t *testing.T) {

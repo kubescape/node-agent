@@ -872,6 +872,12 @@ type ExecSectionResult struct {
 	// section committed but its fence step (ExecFence.VerifyAndMove) did
 	// not succeed.
 	FencePending bool
+	// WeakenPending: set by the controller: the fence step left only the
+	// weaken of a committed Strict to Audit switch (ExecFenceWeakenPendingError).
+	WeakenPending bool
+	// Published: set by the controller: how long the exec publication
+	// (the backend call) took, without the fence and attestation steps.
+	Published time.Duration
 }
 
 // ReplaceExec is Replace that also returns the exec section's own outcome.

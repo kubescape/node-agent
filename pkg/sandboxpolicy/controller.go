@@ -1674,9 +1674,8 @@ func (c *Controller) reconcile(ctx context.Context) error {
 				backendErr = c.withdrawManagedFence(ctx, binding, old, hasOld)
 			}
 			if backendErr == nil {
-				started := c.now()
 				backendErr = c.replaceExec(ctx, binding, plan, census, &execOut)
-				backendErr = c.execSwitchOutcome(key, current, execOut, backendErr, c.now().Sub(started))
+				backendErr = c.execSwitchOutcome(key, current, execOut, backendErr)
 			}
 		} else if hasOld && census != nil && !(errors.As(census, new(*execFencePodHold)) && c.options.ExecFence.NativeOnly(ctx, old.binding)) {
 			backendErr = c.withdrawHoldingExec(ctx, old, census)
@@ -2037,7 +2036,9 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			}
 			return &protectionError{errors.Join(census, errProtectionUnconfirmed)}
 		}
+		published := c.now()
 		result, exec, err = sections.ReplaceExec(ctx, binding, plan, census)
+		exec.Published = c.now().Sub(published)
 		if exec.Held && censusHeld {
 			result.ProtectionUnconfirmed = true
 		}
@@ -2064,11 +2065,14 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// The exec section's own outcome, also without the fence: the
 			// hold (holdCommitted) reads it, and another section's failure
 			// must not hide a committed exec section.
+			published := c.now()
 			result, exec, err = sections.ReplaceExec(ctx, binding, plan, nil)
+			exec.Published = c.now().Sub(published)
 		} else {
 			_, ownsExec = c.active[key]
+			published := c.now()
 			result, err = c.backend.Replace(ctx, binding, plan)
-			exec = ExecSectionResult{Committed: result.Committed && result.ActiveRevision == plan.Revision, Unconfirmed: result.ProtectionUnconfirmed}
+			exec = ExecSectionResult{Committed: result.Committed && result.ActiveRevision == plan.Revision, Unconfirmed: result.ProtectionUnconfirmed, Published: c.now().Sub(published)}
 		}
 		if exec.Unconfirmed || !ownsExec {
 			// IG's class-change refusal (no fence) names a kept Audit
@@ -2100,6 +2104,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 						// (stricter than it), so the binding is not
 						// unconfirmed: status keeps Ready and notes it.
 						weakenPending, weakenCause = true, weaken.Error()
+						exec.WeakenPending = true
 						break
 					}
 					result.ProtectionUnconfirmed = true
@@ -2125,9 +2130,11 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		}
 		next := installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execKeepsStrict: keptStrict, execWeakenPending: weakenPending, execWeakenCause: weakenCause}
 		if !exec.Committed {
-			// Another section committed; exec keeps its last-good plan.
+			// Another section committed; exec keeps its last-good plan,
+			// and a pending weaken of that plan stays pending (R7).
 			prev := c.active[key]
 			next.execSplit, next.execPolicies = true, prev.committedExec()
+			next.execWeakenPending, next.execWeakenCause = prev.execWeakenPending, prev.execWeakenCause
 		}
 		c.active[key] = next
 		if err != nil && !result.ProtectionUnconfirmed {

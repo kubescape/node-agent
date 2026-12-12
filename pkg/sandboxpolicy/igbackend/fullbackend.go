@@ -52,6 +52,10 @@ type fullRecord struct {
 	// pendingAudit: the pending plan is Audit only (the exec class it
 	// commits on the route).
 	pendingAudit bool
+	// pendingClassChange: the pending publication asked IG for the class
+	// change (AllowClassChange). A resume is guarded by it, not by the
+	// current plan's intent (R2).
+	pendingClassChange bool
 	// committed is the committed plan's policies and instance, for
 	// ExecRootStatus without r.mu (set at commit, under r.mu).
 	committed atomic.Pointer[fullCommitted]
@@ -471,7 +475,10 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 	}
 	if r.pending != 0 {
 		// The pending publication is plan's (the superseded one was
-		// aborted above): resuming a switch keeps the Strict handover.
+		// aborted above): resuming a switch keeps the Strict handover. The
+		// guard follows the pending publication's intent, which a
+		// same-revision plan may not carry.
+		plan.ExecClassChange = r.pendingClassChange
 		if d, err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
 		} else if dropped = dropped || d; d && plan.ExecClassChange {
@@ -594,6 +601,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		r.pendingRevision = plan.Revision
 		r.pendingPolicies = planPolicies(plan)
 		r.pendingAudit = sandboxpolicy.ExecPlanAuditOnly(plan)
+		r.pendingClassChange = plan.ExecClassChange
 		var publication fullruntime.PublicationResult
 		var e error
 		if updater, ok := r.instance.(FullPlanUpdater); ok {

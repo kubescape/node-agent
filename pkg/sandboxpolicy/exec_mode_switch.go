@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 )
 
 // Live exec mode switch, Strict to Audit (SUB-10615). A running container's
@@ -102,6 +101,8 @@ type execSwitch struct {
 	// succeed (ExecFence.VerifyAndMove failed): the intent is kept, so each
 	// refresh retries the fence step.
 	weakenPending bool
+	// weakenCounted: weaken_pending was counted (once per switch).
+	weakenCounted bool
 	// unknown: a switch publication's outcome is unknown (IG may run
 	// Audit). Cleared only by a commit, as the fence's maybeAudit: an
 	// abort or a refusal does not tell whether that publication committed.
@@ -249,13 +250,20 @@ func execSwitchStatus(err error) (string, string) {
 	for _, c := range causes {
 		slices.Sort(c)
 	}
+	// The route variants share one cause bound, like the weaken causes:
+	// the status adds the weaken note and the deny-all refusals after this
+	// message, and its bound must neither cut them nor a variant's cause.
+	withCause := 0
+	for _, route := range switchRouteOrder {
+		if byRoute[ExecModeSwitching][route] && len(causes[route]) > 0 {
+			withCause++
+		}
+	}
 	withCauses := func(message string, causes []string) string {
 		if len(causes) == 0 {
 			return message
 		}
-		// Bounded like the weaken causes: the status adds the deny-all
-		// refusals after this message, and the bound must not cut them.
-		cause, _ := boundedText(strings.Join(causes, "; "), execWeakenCauseLength)
+		cause, _ := boundedText(strings.Join(causes, "; "), execWeakenCauseLength/withCause)
 		return message + " (" + cause + ")"
 	}
 	best := ""
@@ -292,10 +300,6 @@ func execSwitchStatus(err error) (string, string) {
 	return best, strings.Join(parts, "; ")
 }
 
-// protectionKeepsStrictOnly reports whether every protectionError in err (an
-// unconfirmed binding of this pass) carries a keeps-Strict refusal: the
-// binding is unconfirmed because the fence keeps it Strict over no route of
-// this agent.
 // keepsStrictOnly reports whether err holds a keeps-Strict refusal and no
 // cause other than it and errProtectionUnconfirmed (wrappers aside): the
 // binding is unconfirmed only by the fence keeping its child Strict.
@@ -328,6 +332,10 @@ func keepsStrictOnly(err error) bool {
 	return walk(err) && found
 }
 
+// protectionKeepsStrictOnly reports whether every protectionError in err (an
+// unconfirmed binding of this pass) carries a keeps-Strict refusal: the
+// binding is unconfirmed because the fence keeps it Strict over no route of
+// this agent.
 func protectionKeepsStrictOnly(err error) bool {
 	ok := true
 	var walk func(error)
@@ -432,9 +440,10 @@ func (c *Controller) markClassChange(key string, b preparedExecBinding) prepared
 
 // execSwitchOutcome records the outcome of a binding's replace: the switch
 // state, its metrics, and the switch reason joined to backendErr for the
-// policy status. exec is the exec section's own result, took the time the
-// replace call took.
-func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec ExecSectionResult, backendErr error, took time.Duration) error {
+// policy status. exec is the exec section's own result (exec.Published: how
+// long its publication took).
+func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec ExecSectionResult, backendErr error) error {
+	took := exec.Published
 	metrics := c.options.ExecModeSwitchMetrics
 	report := func(result string) {
 		if metrics != nil {
@@ -447,6 +456,12 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 		}
 		report("unsupported")
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchUnsupported})
+	}
+	if errors.As(backendErr, new(*ExecBindingTerminalError)) {
+		// The binding ended (IG withdrew it, an adoption refusal): nothing
+		// is retried, so the switch ends with no reason and no metric.
+		delete(c.execSwitches, key)
+		return backendErr
 	}
 	var keepsStrict *keepsStrictError
 	if !b.classChange {
@@ -483,8 +498,11 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 			}
 		}
 		if exec.FencePending {
-			if !sw.weakenPending {
+			if exec.WeakenPending && !sw.weakenCounted {
+				// Only the weaken step is left; a failed check or
+				// attestation is not a pending weaken.
 				report("weaken_pending")
+				sw.weakenCounted = true
 			}
 			sw.weakenPending = true
 			c.execSwitches[key] = sw

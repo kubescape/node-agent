@@ -1586,9 +1586,13 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   (`enforce-exec-shared:g19pkg128`, built from IG `4a2729b5`) carries the
   image annotation `enforce-exec-shared-class-change: "1"`, and the engine
   asks the started node (`NodeEnforcer.SupportsClassChange`). A node whose
-  product engine does not start, a qualification engine, or a fence that is
-  not adopted has no switch: every Strict to Audit edit of a running
-  container is refused as before and reports `ExecModeSwitchUnsupported`.
+  product engine does not start, a qualification engine, or an adopted
+  fence that cannot weaken a child has no switch: every Strict to Audit
+  edit of a running container is refused as before and reports
+  `ExecModeSwitchUnsupported`. Without an adopted fence (no exec restart
+  fence, or one not adopted) the switch runs on the engine alone: no child
+  carries a Strict handover, so there is nothing to weaken after the
+  commit.
 - **Rules may change in the same switch.** The new Audit policy can have
   other rules than the old Strict one (P1 Strict to P2 Audit in one edit).
   Everything that ran was judged by the policy in force when it ran; the
@@ -1741,9 +1745,13 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
 - **Metrics.** `node_agent.sandbox_policy.exec_mode_switch.total` (labels
   `direction`: `strict_to_audit`; `result`: `committed`, `weaken_pending`,
   `draining`, `failed`, `interrupted`, `unknown`, `unsupported`) counts
-  outcomes; a refusal is counted at each refresh that refuses it.
+  outcomes; a refusal is counted at each refresh that refuses it, and
+  `weaken_pending` once per switch, only when the fence weaken is the one
+  step left (not for a failed check or attestation). A binding that ended
+  (`ExecBindingTerminalError`) ends its switch with no result.
   `node_agent.sandbox_policy.exec_mode_switch.drain_seconds` records how
-  long each committed or draining switch publication took.
+  long each committed or draining switch publication took: the exec
+  publication only, without the fence and attestation steps.
 - **IG refusals.** Matched with `errors.Is` on IG's sentinels.
   `ErrSharedRevisionDraining` (the route still busy with execs or forks
   past the drain timeout, or a retiring record still held) is
@@ -1815,8 +1823,12 @@ the states; `TestInvariants` (controller) and `TestPublicationInvariants`
 - **R6.** A definite or retryable refusal leaves IG's route, the engine's
   live generation and its pending publication as they were before the
   attempt; an unknown outcome stays pending until a commit resolves it.
-  The one exception is a refused first publication, which stays pending
-  so the binding is kept (IG refuses the cgroup's rebind). Why: a refusal
+  The one exception is a first publication refused with a retryable
+  refusal (a drain included), which stays pending so the binding is kept
+  (IG refuses the cgroup's rebind). A first publication refused otherwise
+  (compile or admission error, stale after every attempt) leaves nothing
+  pending; the backend stops the binding, and the container's next bind is
+  terminal (`ExecBindingTerminalError`). Why: a refusal
   publishes nothing, and an unknown outcome may already run.
 - **R7.** The status keeps the most serious claim: a deny-all refusal
   (keeps-Strict over no route, keeps-Audit), then the restart-required

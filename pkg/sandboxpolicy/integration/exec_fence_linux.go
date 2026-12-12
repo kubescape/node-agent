@@ -1179,11 +1179,6 @@ func (m *ExecFenceManager) BeforeReplace(_ context.Context, b sandboxpolicy.Bind
 	return err
 }
 
-// strictChildBound reports whether the pinned row shows the child Strict and
-// bound to a native generation of this agent's live incarnation: only then
-// does a route of this agent still serve its exec. A disarmed fence or a
-// refenced child (for example after a failed Audit to Strict publication)
-// is not bound. A read error establishes neither: it is returned.
 // switchUnattested is a switching binding whose committed route failed its
 // attestation: nothing is refenced (the route may already run Audit) and
 // the error is no ExecFenceWeakenPendingError, so the controller reports
@@ -1207,6 +1202,11 @@ func (m *ExecFenceManager) switchStepFailed(v fenceBinding, err error) error {
 	return &sandboxpolicy.ExecFenceWeakenPendingError{Err: err}
 }
 
+// strictChildBound reports whether the pinned row shows the child Strict and
+// bound to a native generation of this agent's live incarnation: only then
+// does a route of this agent still serve its exec. A disarmed fence or a
+// refenced child (for example after a failed Audit to Strict publication)
+// is not bound. A read error establishes neither: it is returned.
 func (m *ExecFenceManager) strictChildBound(v fenceBinding) (bool, error) {
 	s, err := m.kernel.Snapshot()
 	if err != nil {
