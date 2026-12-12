@@ -23,8 +23,9 @@ const (
 
 // SectionBackend drives one backend per policy section.
 //
-// A binding whose old and new plans have only exec sections goes straight to
-// the exec backend, unchanged. Otherwise the plan is split into an exec plan
+// A binding whose old and new plans have only exec sections, and every policy
+// of the new plan carries exec, goes straight to the exec backend, unchanged.
+// Otherwise the plan is split into an exec plan
 // and one plan per other section (privilege, network, file), each with its own
 // revision. When no policy object holds exec and another section, the exec
 // plan and its revision are what the controller gives the exec policies alone,
@@ -750,25 +751,30 @@ func (s *SectionBackend) split(plan Plan) sectionPlans {
 	}
 	if !found {
 		out.exec = plan
+		// Only exec policies reach exec: a policy with no section, or with
+		// only http, would make a second policy on the binding, which the
+		// shared engine refuses (one policy per binding, D3).
+		if exec := execPolicies(plan); len(exec) != len(plan.Policies) {
+			out.exec.Policies, out.exec.Revision = exec, ""
+			if len(exec) > 0 {
+				out.exec.Revision = digest(exec)
+			}
+		}
 		return out
 	}
 	shared := false
 	for _, p := range plan.Policies {
-		if p.Exec.Default != "" && s.hasOtherSection(p) {
+		if p.carriesExec() && s.hasOtherSection(p) {
 			shared = true
 		}
 	}
 	if !shared {
 		// No policy object carries exec and another section: the exec plan is
-		// the plan of the policies without another section, with the revision
-		// the controller gives that plan alone. Adding or removing a privilege
-		// or network policy then keeps the exec revision, so exec does not
+		// the plan of the exec policies, with the revision the controller
+		// gives that plan alone. Adding or removing a privilege, network or
+		// http-only policy then keeps the exec revision, so exec does not
 		// restart.
-		for _, p := range plan.Policies {
-			if !s.hasOtherSection(p) {
-				out.exec.Policies = append(out.exec.Policies, p)
-			}
-		}
+		out.exec.Policies = execPolicies(plan)
 		if len(out.exec.Policies) > 0 {
 			out.exec.Revision = digest(out.exec.Policies)
 		}
@@ -782,7 +788,7 @@ func (s *SectionBackend) split(plan Plan) sectionPlans {
 	}
 	var execParts []execPart
 	for _, p := range plan.Policies {
-		if p.Exec.Default == "" {
+		if !p.carriesExec() {
 			continue
 		}
 		e := p
@@ -877,7 +883,10 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	// moves every section.
 	_, exists := s.active[k]
 	partial := exists && old.revision == ""
-	if old.execOnly() && want.execOnly() {
+	// Exec runs the plan itself only when every policy carries exec; a
+	// policy without exec (http only) leaves exec a smaller plan, which the
+	// path below gives it.
+	if old.execOnly() && want.execOnly() && want.exec.Revision == plan.Revision {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
 		if held != nil {
 			return ReplaceResult{ProtectionUnconfirmed: exists}, ExecSectionResult{Held: true}, fmt.Errorf("exec section: %w", held)
@@ -1089,6 +1098,11 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	old := s.withFailing(k, s.normalize(s.active[k]))
 	if old.execOnly() {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
+		if _, tracked := s.active[k]; held != nil && tracked && old.exec.Revision == "" {
+			// No exec route here (an http-only binding): nothing to hold.
+			delete(s.active, k)
+			return WithdrawResult{Committed: true}, nil
+		}
 		if held != nil {
 			return WithdrawResult{ProtectionUnconfirmed: old.exec.Revision != ""}, fmt.Errorf("exec section: %w", held)
 		}
@@ -1147,7 +1161,7 @@ func (s *SectionBackend) Attest(ctx context.Context, binding Binding, revision s
 	plans, ok := s.active[bindingKey(binding)]
 	s.mu.Unlock()
 	plans = s.normalize(plans)
-	if !ok || plans.execOnly() {
+	if !ok || (plans.execOnly() && plans.exec.Revision == plans.revision) {
 		if a, isAttester := s.exec.(ProtectionAttester); isAttester {
 			return a.Attest(ctx, binding, revision)
 		}

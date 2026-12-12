@@ -42,7 +42,7 @@ func Compile(ctx context.Context, identity PolicyIdentity, spec api.PolicySpec, 
 	if err = json.Unmarshal(data, &copy); err != nil {
 		return result, err
 	}
-	result = CompiledPolicy{Identity: identity, Mode: copy.Mode, RootRole: copy.RootRole}
+	result = CompiledPolicy{Identity: identity, Mode: copy.Mode, RootRole: copy.RootRole, importsExec: len(copy.Sources) != 0}
 	if result.RootRole == "" {
 		result.RootRole = "agent"
 	}
