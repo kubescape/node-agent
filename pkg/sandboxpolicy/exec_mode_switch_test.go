@@ -659,3 +659,19 @@ func TestExecModeSwitchWeakenPendingKeepsIntent(t *testing.T) {
 		t.Fatalf("Ready %+v error %q, want the revision's own refusal over the Audit route", ready, status.Error)
 	}
 }
+
+// The ExecModeSwitching message names each distinct cause once, in one
+// order whatever the order of the error tree (built by ranging over the
+// bindings map). Before, the causes were joined in tree order, so two
+// containers of one policy with different causes rewrote the status at
+// each refresh.
+func TestExecSwitchStatusCausesStable(t *testing.T) {
+	a := &execModeSwitchState{reason: ExecModeSwitching, cause: "no free policy object"}
+	b := &execModeSwitchState{reason: ExecModeSwitching, cause: "fence row busy"}
+	_, first := execSwitchStatus(errors.Join(a, b, a))
+	_, second := execSwitchStatus(errors.Join(b, a))
+	want := execSwitchingMessage + " (fence row busy; no free policy object)"
+	if first != want || second != want {
+		t.Fatalf("messages %q and %q, want %q for both orders", first, second, want)
+	}
+}

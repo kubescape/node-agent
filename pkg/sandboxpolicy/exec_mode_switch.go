@@ -177,6 +177,9 @@ func execSwitchStatus(err error) (string, string) {
 		walk(errors.Unwrap(e))
 	}
 	walk(err)
+	// Sorted: the error tree is built by ranging over the bindings map, and
+	// a reordered message would rewrite the status at every refresh.
+	slices.Sort(causes)
 	best := ""
 	var parts []string
 	for _, r := range []string{ExecModeSwitchInterrupted, ExecModeSwitchDraining, ExecModeSwitchUnsupported, ExecModeSwitching} {

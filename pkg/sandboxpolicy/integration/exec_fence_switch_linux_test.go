@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -269,6 +270,7 @@ func TestExecFenceStrictEditWhileWeakenPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.weakenErr = errors.New("fence row busy")
+	m.NativeCommitted(b, true) // IG committed the Audit revision
 	m.SetAttester(fenceTestAttester{generation: 6})
 	if err := m.VerifyAndMove(t.Context(), b, "a1"); !errors.As(err, new(*sandboxpolicy.ExecFenceWeakenPendingError)) {
 		t.Fatalf("failed weaken: %v", err)
@@ -293,7 +295,77 @@ func TestExecFenceStrictEditWhileWeakenPending(t *testing.T) {
 	if err := m.VerifyAndMove(t.Context(), b, "a1"); err != nil || len(w.weakened) != 1 || w.weakened[0] != (weakenCall{child, 6}) || len(f.sealed) != 0 {
 		t.Fatalf("weaken after the refused edit: err %v weakened %v refenced %v", err, w.weakened, f.sealed)
 	}
-	if m.native[fenceBindingID(b)].weakenPending {
-		t.Fatal("weaken pending kept after the weaken")
+	if m.native[fenceBindingID(b)].class != rf.Audit {
+		t.Fatal("custody class not Audit after the weaken")
+	}
+}
+
+// epochBumpAttester attests generation, but another native change (another
+// binding's refence) runs during the attestation.
+type epochBumpAttester struct {
+	m          *ExecFenceManager
+	generation uint64
+}
+
+func (a epochBumpAttester) AttestFenceGeneration(context.Context, sandboxpolicy.Binding, string) (uint64, error) {
+	a.m.mu.Lock()
+	a.m.nativeEpoch++
+	a.m.mu.Unlock()
+	return a.generation, nil
+}
+
+// IG committed the Audit revision of a switch (NativeCommitted), and
+// VerifyAndMove returned before its weaken ran: the fence changed during the
+// attestation, or the prepared binding no longer matched. A Strict edit
+// then is refused before any refence (ExecKeepsAuditError), and the child
+// stays Strict and bound next to the Audit route. Before, only a failed
+// weaken recorded the committed Audit route, so these early returns left the
+// custody class Strict: the Strict edit refenced the child and IG then
+// refused Strict on the Audit route, which denied every exec in the
+// container until it restarted.
+func TestExecFenceStrictEditAfterVerifyEarlyReturn(t *testing.T) {
+	for _, tc := range []string{"fence changed", "prepare error"} {
+		t.Run(tc, func(t *testing.T) {
+			m, f, w, b, _ := liveStrictFence(t, true)
+			audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
+			if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil {
+				t.Fatal(err)
+			}
+			m.NativeCommitted(b, true) // IG committed the Audit revision
+			revision := "a1"
+			if tc == "fence changed" {
+				m.SetAttester(epochBumpAttester{m: m, generation: 6})
+			} else {
+				m.SetAttester(fenceTestAttester{generation: 6})
+				revision = "other" // beforeReplace: no exact prepared classification
+			}
+			if err := m.VerifyAndMove(t.Context(), b, revision); err == nil || errors.As(err, new(*sandboxpolicy.ExecFenceWeakenPendingError)) {
+				t.Fatalf("VerifyAndMove: %v, want an early return", err)
+			}
+			if len(w.weakened) != 0 || len(f.sealed) != 0 {
+				t.Fatalf("early return: weakened %v refenced %v", w.weakened, f.sealed)
+			}
+			strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeEnforce, "s2"), Known: true, Scope: true, MayStrict: true}
+			if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.BeforeReplace(t.Context(), b, "s2"); !errors.As(err, new(*sandboxpolicy.ExecKeepsAuditError)) {
+				t.Fatalf("Strict edit over the committed Audit route: %v, want ExecKeepsAuditError", err)
+			}
+			if len(f.sealed) != 0 || f.members[0].Mode != rf.Strict {
+				t.Fatalf("Strict edit: refenced %v members %+v", f.sealed, f.members)
+			}
+			// The intent comes back with the Audit plan: the weaken runs.
+			if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+				t.Fatal(err)
+			}
+			m.SetAttester(fenceTestAttester{generation: 6})
+			if err := m.VerifyAndMove(t.Context(), b, "a1"); err != nil || len(w.weakened) != 1 || len(f.sealed) != 0 {
+				t.Fatalf("weaken after the refused edit: err %v weakened %v refenced %v", err, w.weakened, f.sealed)
+			}
+		})
 	}
 }

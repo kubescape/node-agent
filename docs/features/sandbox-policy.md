@@ -1636,10 +1636,14 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   not start a new switch (a second Audit exec policy, a failed policy, the
   capability gone), as long as the exec plan is Audit only: the route has
   already switched. A later revision that fails then reports its own cause,
-  never a switch reason or a kept Strict route. An
-  edit back to Strict in this state is the Audit to Strict refusal
-  (`ExecModeSwitchRestartRequired`): the route stays Audit, and the child
-  stays Strict and bound, not refenced. A fence step that fails because the route failed
+  never a switch reason or a kept Strict route. The fence learns the
+  route's class from the backend at each commit (`NativeCommitted`), before
+  any fence step after it can fail, so the following holds whatever stopped
+  the weaken (it failed, the fence changed during the attestation, the
+  prepared binding no longer matched): an edit back to Strict in this state
+  is the Audit to Strict refusal (`ExecModeSwitchRestartRequired`), the
+  route stays Audit, and the child stays Strict and bound, not refenced. A
+  fence step that fails because the route failed
   attestation refences the child as usual (`ProtectionUnconfirmed`), and is
   retried the same way.
 - **Agent restart.** The switch's state is in memory only. An agent

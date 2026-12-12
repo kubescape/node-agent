@@ -391,3 +391,42 @@ func TestSharedOrdinaryRevisionDrainRefusalNotPending(t *testing.T) {
 		t.Fatalf("retry native changes %v, want one publication (no resume)", guard.calls)
 	}
 }
+
+// recordingGuard is classGuard that also records each committed class.
+type recordingGuard struct {
+	classGuard
+	committed []bool
+}
+
+func (g *recordingGuard) NativeCommitted(_ sandboxpolicy.Binding, audit bool) {
+	g.committed = append(g.committed, audit)
+}
+
+// FullBackend reports the exec class of each committed publication to the
+// guard (NativeClassRecorder) inside Replace, before the caller runs any
+// fence step: the Strict revision as Strict, a switch's Audit commit as
+// Audit, and nothing for a refused revision. The fence's custody class
+// then follows the route, whatever later fence step fails.
+func TestFullBackendReportsCommittedClass(t *testing.T) {
+	ctx := context.Background()
+	f, _ := switchFixture(t, true)
+	guard := &recordingGuard{}
+	if err := f.backend.SetNativeChangeGuard(guard); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := f.backend.Replace(ctx, f.binding, singlePlan()); err != nil || !r.Committed {
+		t.Fatalf("Strict publication: %+v %v", r, err)
+	}
+	s := f.node.sessions[0]
+	s.publishErr = errFakeDraining
+	if r, _ := f.backend.Replace(ctx, f.binding, intent(auditPlan())); r.Committed {
+		t.Fatal("drain refusal committed")
+	}
+	s.publishErr = nil
+	if r, err := f.backend.Replace(ctx, f.binding, intent(auditPlan())); err != nil || !r.Committed {
+		t.Fatalf("switch: %+v %v", r, err)
+	}
+	if want := []bool{false, true}; len(guard.committed) != 2 || guard.committed[0] != want[0] || guard.committed[1] != want[1] {
+		t.Fatalf("committed classes %v, want %v (Strict, then the switch's Audit)", guard.committed, want)
+	}
+}

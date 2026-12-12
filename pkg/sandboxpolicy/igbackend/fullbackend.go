@@ -49,6 +49,9 @@ type fullRecord struct {
 	retiring                  bool
 	protocolFault             bool
 	pendingPolicies           []types.UID
+	// pendingAudit: the pending plan is Audit only (the exec class it
+	// commits on the route).
+	pendingAudit bool
 	// committed is the committed plan's policies and instance, for
 	// ExecRootStatus without r.mu (set at commit, under r.mu).
 	committed atomic.Pointer[fullCommitted]
@@ -130,6 +133,15 @@ type NativeClassChangeGuard interface {
 // both calls run with the exact native record locked, never under b.mu.
 type NativeBindingRetainer interface {
 	RetainNativeBinding(context.Context, sandboxpolicy.Binding, string) (release func(), err error)
+}
+
+// NativeClassRecorder is implemented by guards that follow the exec class of
+// the native route. NativeCommitted runs with the exact native record locked,
+// never under b.mu, at each committed publication (a Strict to Audit switch
+// included), before any fence step after it can fail: audit is whether the
+// committed plan is Audit only.
+type NativeClassRecorder interface {
+	NativeCommitted(binding sandboxpolicy.Binding, audit bool)
 }
 
 // FullBackend publishes into one persistent native owner per exact binding.
@@ -480,6 +492,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 			return result, err
 		}
 		r.lease, r.catalog, r.pending, r.pendingRevision, r.pendingPolicies = lease, catalog, generation, plan.Revision, planPolicies(plan)
+		r.pendingAudit = sandboxpolicy.ExecPlanAuditOnly(plan)
 		// Acquisition is synchronous during Start. Ownership transfers exactly once;
 		// a failure before Acquire leaves the lease here for ordered cleanup.
 		acquire := func(ctx context.Context) (fullruntime.BindingLease, error) {
@@ -527,6 +540,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		r.pending = generation
 		r.pendingRevision = plan.Revision
 		r.pendingPolicies = planPolicies(plan)
+		r.pendingAudit = sandboxpolicy.ExecPlanAuditOnly(plan)
 		var publication fullruntime.PublicationResult
 		var e error
 		if updater, ok := r.instance.(FullPlanUpdater); ok {
@@ -577,6 +591,12 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 		}
 		r.revision = r.pendingRevision
 		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance})
+		b.mu.Lock()
+		recorder, ok := b.nativeChangeGuard.(NativeClassRecorder)
+		b.mu.Unlock()
+		if ok {
+			recorder.NativeCommitted(r.binding, r.pendingAudit)
+		}
 	}
 	if r.instance.PendingGeneration() == 0 {
 		if !p.Committed {
