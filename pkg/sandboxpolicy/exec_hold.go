@@ -92,12 +92,12 @@ func (c *Controller) now() time.Time {
 	return time.Now()
 }
 
-// execPolicies returns the policies of plan that carry an exec section (the
-// test SectionBackend.split uses).
+// execPolicies returns the policies of plan that reach exec (carriesExec,
+// the test SectionBackend.split uses).
 func execPolicies(plan Plan) []CompiledPolicy {
 	var out []CompiledPolicy
 	for _, p := range plan.Policies {
-		if p.Exec.Default != "" {
+		if p.carriesExec() {
 			out = append(out, p)
 		}
 	}
@@ -117,14 +117,14 @@ func nativeOf(p CompiledPolicy) types.UID {
 func withoutExec(plan Plan) Plan {
 	var policies []CompiledPolicy
 	for _, p := range plan.Policies {
-		if p.Exec.Default == "" {
+		if !p.carriesExec() {
 			policies = append(policies, p)
 			continue
 		}
 		if p.Privilege == nil && p.Network == nil && p.File == nil {
 			continue
 		}
-		p.Exec, p.NativeID, p.Revision = api.ExecSection{}, "", ""
+		p.Exec, p.importsExec, p.NativeID, p.Revision = api.ExecSection{}, false, "", ""
 		p.Revision = digest(p)
 		policies = append(policies, p)
 	}
@@ -265,7 +265,7 @@ func (c *Controller) applyNativeID(key string, b preparedExecBinding) preparedEx
 	}
 	idx := -1
 	for i, p := range b.plan.Policies {
-		if p.Exec.Default != "" {
+		if p.carriesExec() {
 			if idx >= 0 {
 				return b
 			}

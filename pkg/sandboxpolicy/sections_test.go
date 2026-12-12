@@ -1341,6 +1341,12 @@ func TestSectionBackendPolicyWithoutExecStaysOutOfExec(t *testing.T) {
 	if got := s.ExecPlan(plan(both, sourcesOnly, httpOnly)); len(got.Policies) != 2 || got.Policies[0].Network != nil {
 		t.Fatalf("shared: exec plan %+v", got)
 	}
+	// A binding without exec (an ended exec hold, withoutExec) gives exec
+	// nothing, also from a policy that imports execs next to another section.
+	sourcesNet := CompiledPolicy{Identity: PolicyIdentity{UID: "sn"}, Revision: "sn", importsExec: true, Network: networkPlan()}
+	if stripped := withoutExec(plan(sourcesNet, sourcesOnly)); len(stripped.Policies) != 1 || stripped.Policies[0].Network == nil || s.ExecPlan(stripped).Revision != "" {
+		t.Fatalf("without exec: %+v, exec plan %+v", stripped, s.ExecPlan(stripped))
+	}
 	for i, p := range []Plan{plan(httpOnly), plan(httpOnly, netPolicy)} {
 		if got := s.ExecPlan(p); got.Revision != "" || len(got.Policies) != 0 {
 			t.Fatalf("http only %d: exec plan %+v", i, got)
