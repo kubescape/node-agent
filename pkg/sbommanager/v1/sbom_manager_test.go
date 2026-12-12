@@ -55,6 +55,25 @@ func TestNormalizeimageDigest(t *testing.T) {
 			imageName:   "docker.io/library/nginx:latest",
 			want:        "docker.io/library/nginx@sha256:28402db69fec7c17e179ea87882667f1e054391138f77ffaf0c3eb388efc3ffb",
 		},
+		{
+			name:        "docker hub short name",
+			imageDigest: "sha256:28402db69fec7c17e179ea87882667f1e054391138f77ffaf0c3eb388efc3ffb",
+			imageName:   "nginx:latest",
+			want:        "docker.io/library/nginx@sha256:28402db69fec7c17e179ea87882667f1e054391138f77ffaf0c3eb388efc3ffb",
+		},
+		{
+			name:        "registry with a port",
+			imageDigest: "sha256:28402db69fec7c17e179ea87882667f1e054391138f77ffaf0c3eb388efc3ffb",
+			imageName:   "registry.local:5000/team/app:v1",
+			want:        "registry.local:5000/team/app@sha256:28402db69fec7c17e179ea87882667f1e054391138f77ffaf0c3eb388efc3ffb",
+		},
+		{
+			// Only the registry is Docker Hub's alias: this names another image.
+			name:        "repository containing index.docker.io",
+			imageDigest: "sha256:28402db69fec7c17e179ea87882667f1e054391138f77ffaf0c3eb388efc3ffb",
+			imageName:   "ghcr.io/acme/index.docker.io-app:v1",
+			want:        "ghcr.io/acme/index.docker.io-app@sha256:28402db69fec7c17e179ea87882667f1e054391138f77ffaf0c3eb388efc3ffb",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

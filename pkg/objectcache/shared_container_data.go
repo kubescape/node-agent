@@ -326,6 +326,15 @@ func normalizeImageName(image string) string {
 		logger.L().Debug("failed to parse image reference", helpers.Error(err), helpers.String("image", image))
 		return image
 	}
-	// docker.io is parsed as index.docker.io
-	return strings.Replace(ref.Name(), "index.docker.io", "docker.io", 1)
+	// docker.io is parsed as index.docker.io. Rename only the registry, so
+	// a repository or tag that contains "index.docker.io" keeps it.
+	registry := ref.Context().RegistryStr()
+	if registry == name.DefaultRegistry {
+		registry = "docker.io"
+	}
+	separator := ":"
+	if _, ok := ref.(name.Digest); ok {
+		separator = "@"
+	}
+	return registry + "/" + ref.Context().RepositoryStr() + separator + ref.Identifier()
 }
