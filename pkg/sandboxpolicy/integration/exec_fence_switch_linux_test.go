@@ -433,6 +433,29 @@ func TestFenceInvariantR2(t *testing.T) {
 	}
 }
 
+// R4 at the fence: while the route may be Audit (a switch committed before
+// its weaken), no refusal claims an owned Strict route. A transient read
+// failure in the census does not drop the switch ("not bound"): it holds
+// the census; and a keeps-Strict refusal there is unknown, never Bound
+// and known.
+func TestFenceInvariantR4WeakenPendingTransientRead(t *testing.T) {
+	m, f, _, b, _ := liveStrictFence(t, true)
+	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatal(err)
+	}
+	m.NativeCommitted(b, true) // the route is Audit, the weaken pending
+	f.snapshotErrs = 1
+	next := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a2"), Known: true, Scope: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{next}); err != nil {
+		return // the census is held: nothing is claimed
+	}
+	var strict *sandboxpolicy.ExecFenceKeepsStrictError
+	if err := m.BeforeReplace(t.Context(), b, "a2"); errors.As(err, &strict) && strict.Bound && !strict.Unknown {
+		t.Fatalf("R4: owned keeps-Strict while the route may be Audit: %+v", strict)
+	}
+}
+
 // A switch publication whose outcome is unknown (NativeOutcomeUnknown): IG
 // may already run the route Audit, so a Strict edit is refused like over a
 // committed Audit route (ExecKeepsAuditError) with no refence. The switch

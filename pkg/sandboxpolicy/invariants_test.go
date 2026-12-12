@@ -390,6 +390,30 @@ func TestInvariants(t *testing.T) {
 			w.terminalWeaken = true
 			return w
 		}},
+		{"switch/fence unreadable, then refused", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.fence.notSwitchable, s.fence.unknown = true, true
+			refresh(t, w)
+			return w
+		}},
+		{"switch/weaken pending, then a refusal reads the child bound", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.fence.weakenFails = 10
+			refresh(t, w) // the switch commits, its weaken stays pending
+			// A transient read dropped the switch (the old fence): the
+			// next census refuses it as keeps-Strict with the child bound.
+			s.fence.notSwitchable = true
+			refresh(t, w)
+			return w
+		}},
+		{"unsupported/refenced child (deny-all)", func(t *testing.T) *invWorld {
+			s := switchSetup(t, false, true)
+			w := &invWorld{c: s.c, routes: s.routes.igRoutes, sr: s.routes, fence: s.fence, writer: s.writer, uids: []string{"exec"}, client: s.client}
+			w.watchRefences()
+			s.fence.unowned = true
+			refresh(t, w)
+			return w
+		}},
 		{"held/drain", func(t *testing.T) *invWorld { return invHeld(t, true) }},
 		{"held/definite refusal", func(t *testing.T) *invWorld { return invHeld(t, false) }},
 		{"partial commit/drain", func(t *testing.T) *invWorld {
@@ -513,7 +537,15 @@ func checkInvariants(t *testing.T, w *invWorld) {
 				t.Errorf("R3: %s Ready with last fence step %v, unknown %v, unconfirmed %v", uid, move, sw.unknown, unconfirmed)
 			}
 		}
-		// R4.
+		// R4, every Strict claim (strictClaimPhrases, message and error):
+		// only for a confirmed Strict route of this agent.
+		confirmed := installed && w.routes.class[key] == "strict" && !held && !sw.mayBeAudit() && !unconfirmed &&
+			(w.fence == nil || !w.fence.unknown && !w.fence.unowned)
+		for _, phrase := range strictClaimPhrases {
+			if !confirmed && (strings.Contains(msg, phrase) || strings.Contains(report.Status.Error, phrase)) {
+				t.Errorf("R4: %s claims Strict (%q) with route %q, held %v, maybe Audit %v, unconfirmed %v, fence unknown/unowned: %q / %q", uid, phrase, w.routes.class[key], held, sw.mayBeAudit(), unconfirmed, msg, report.Status.Error)
+			}
+		}
 		if strings.Contains(msg, "last-good Strict exec policy enforced") {
 			if w.routes.class[key] != "strict" || held || sw.unknown || unconfirmed {
 				t.Errorf("R4: %s claims Strict with route %q, held %v, unknown %v, unconfirmed %v: %q", uid, w.routes.class[key], held, sw.unknown, unconfirmed, msg)

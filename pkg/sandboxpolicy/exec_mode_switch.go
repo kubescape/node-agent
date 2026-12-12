@@ -150,6 +150,19 @@ const (
 	routeStrictEdit = "strict-edit"
 )
 
+// strictClaimPhrases: every phrase by which a status claims this agent's
+// Strict exec route enforces. A message that contains one is chosen only
+// when strictConfirmed holds (R4); the invariant harness checks each
+// status against this list, so a new Strict-claiming message must be
+// added here.
+var strictClaimPhrases = []string{
+	"last-good Strict exec policy enforced",
+	"keeps its Strict exec policy",
+	"keeps the last-good Strict exec route",
+	"keep their last-good Strict exec routes",
+	"keeps the last-good Strict exec route of the other",
+}
+
 // switchRoutes orders the route variants of one reason in the message.
 var switchRouteOrder = []string{"", routeHeld, routeUnconfirmed}
 
@@ -176,6 +189,9 @@ func (e *execModeSwitchState) Error() string {
 	case ExecModeSwitchDraining:
 		return execSwitchMessages[ExecModeSwitchDraining][e.route]
 	case ExecModeSwitchUnsupported:
+		if e.route != "" {
+			return execSwitchUnsupportedUnconfirmedMessage
+		}
 		return execSwitchUnsupportedMessage
 	}
 	if e.unknown {
@@ -190,18 +206,19 @@ func (e *execModeSwitchState) Error() string {
 var ErrPublicationPending = errors.New("publication outcome unknown, finalized at the next refresh")
 
 const (
-	execSwitchInterruptedMessage         = "exec restart fence is still Strict for this container and this agent cannot change it; restart the container to apply Audit"
-	execSwitchDrainingMessage            = "switching exec from Strict to Audit: execs of the old revision were still in flight; last-good Strict exec policy enforced, retried at the next refresh"
-	execSwitchUnsupportedMessage         = "this node's exec engine cannot switch a running container from Strict to Audit; it keeps its Strict exec policy until it restarts"
-	execSwitchUnknownMessage             = "switching exec from Strict to Audit: the publication's outcome is unknown (the exec policy is Strict or Audit), finalized at the next refresh"
-	execSwitchEndedMessage               = "the exec route ended (IG withdrew it) before the exec restart fence weakened the child after the switch to Audit: the child stays Strict until the container restarts, and an agent restart before then denies every exec in it; restart the container"
-	execSwitchUnknownStrictEditMessage   = "switching exec from Strict to Audit: the publication's outcome is unknown (the exec policy is Strict or Audit); the edit back to Strict is not applied until it is resolved: edit the policy back to Audit to finalize the switch, or restart the container"
-	execSwitchingMessage                 = "switching exec from Strict to Audit did not commit; last-good Strict exec policy enforced, retried at the next refresh"
-	execSwitchHeldMessage                = "switching exec from Strict to Audit did not commit; the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh"
-	execSwitchUnconfirmedMessage         = "switching exec from Strict to Audit did not commit; this binding's exec protection is unconfirmed (no Strict exec policy is confirmed), retried at the next refresh"
-	execSwitchUnconfirmedDrainingMessage = "switching exec from Strict to Audit: execs of the old revision were still in flight; this binding's exec protection is unconfirmed (no Strict exec policy is confirmed), retried at the next refresh"
-	execSwitchHeldDrainingMessage        = "switching exec from Strict to Audit: execs of the old revision were still in flight; the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh"
-	execWeakenPendingNote                = "exec restart fence still Strict for %d container(s) until its weaken step succeeds (retried at each refresh); the Audit exec policy is enforced"
+	execSwitchInterruptedMessage            = "exec restart fence is still Strict for this container and this agent cannot change it; restart the container to apply Audit"
+	execSwitchDrainingMessage               = "switching exec from Strict to Audit: execs of the old revision were still in flight; last-good Strict exec policy enforced, retried at the next refresh"
+	execSwitchUnsupportedMessage            = "this node's exec engine cannot switch a running container from Strict to Audit; it keeps its Strict exec policy until it restarts"
+	execSwitchUnsupportedUnconfirmedMessage = "this node's exec engine cannot switch a running container from Strict to Audit; no Strict exec policy of this agent is confirmed for it (see the refusal); restart the container to apply Audit"
+	execSwitchUnknownMessage                = "switching exec from Strict to Audit: the publication's outcome is unknown (the exec policy is Strict or Audit), finalized at the next refresh"
+	execSwitchEndedMessage                  = "the exec route ended (IG withdrew it) before the exec restart fence weakened the child after the switch to Audit: the child stays Strict until the container restarts, and an agent restart before then denies every exec in it; restart the container"
+	execSwitchUnknownStrictEditMessage      = "switching exec from Strict to Audit: the publication's outcome is unknown (the exec policy is Strict or Audit); the edit back to Strict is not applied until it is resolved: edit the policy back to Audit to finalize the switch, or restart the container"
+	execSwitchingMessage                    = "switching exec from Strict to Audit did not commit; last-good Strict exec policy enforced, retried at the next refresh"
+	execSwitchHeldMessage                   = "switching exec from Strict to Audit did not commit; the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh"
+	execSwitchUnconfirmedMessage            = "switching exec from Strict to Audit did not commit; this binding's exec protection is unconfirmed (no Strict exec policy is confirmed), retried at the next refresh"
+	execSwitchUnconfirmedDrainingMessage    = "switching exec from Strict to Audit: execs of the old revision were still in flight; this binding's exec protection is unconfirmed (no Strict exec policy is confirmed), retried at the next refresh"
+	execSwitchHeldDrainingMessage           = "switching exec from Strict to Audit: execs of the old revision were still in flight; the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh"
+	execWeakenPendingNote                   = "exec restart fence still Strict for %d container(s) until its weaken step succeeds (retried at each refresh); the Audit exec policy is enforced"
 )
 
 // execSwitchRank orders the switch reasons, ExecModeSwitchRestartRequired
@@ -546,7 +563,7 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 			return nil
 		}
 		report("unsupported")
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchUnsupported})
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchUnsupported, route: c.switchRoute(key, b, backendErr)})
 	}
 	if errors.As(backendErr, new(*ExecBindingTerminalError)) {
 		if sw := c.execSwitches[key]; sw.weakenPending {
@@ -635,7 +652,7 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 			metrics.ReportSandboxPolicyExecModeSwitchDrain(took.Seconds())
 		}
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchDraining, route: switchRoute(b, backendErr)})
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchDraining, route: c.switchRoute(key, b, backendErr)})
 	case errors.As(backendErr, &keepsStrict) && !keepsStrict.owned && !keepsStrict.unknown:
 		// The fence refused the intent and no Strict route of this agent
 		// serves the child. A refusal over an owned route (custody not
@@ -647,25 +664,42 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 	case backendErr != nil:
 		report("failed")
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, cause: backendErr.Error(), route: switchRoute(b, backendErr)})
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, cause: backendErr.Error(), route: c.switchRoute(key, b, backendErr)})
 	}
 	return backendErr
 }
 
 // switchRoute is what serves a binding whose switch did not commit (R4): the
-// exec hold's allow-all route, an unconfirmed binding (backendErr carries a
-// protectionError: a refenced child, a partial commit, a held census), or
-// the last-good Strict route ("").
-func switchRoute(b preparedExecBinding, backendErr error) string {
+// exec hold's allow-all route, an unconfirmed binding, or the last-good
+// Strict route ("", only when strictConfirmed).
+func (c *Controller) switchRoute(key string, b preparedExecBinding, backendErr error) string {
 	switch {
 	case b.held != nil:
 		return routeHeld
-	case errors.As(backendErr, new(*protectionError)), b.hasOld && b.old.protectionUnconfirmed:
-		// Unconfirmed now, or since an earlier refresh (a refenced child):
-		// no Strict route is confirmed.
+	case !c.strictConfirmed(key, b, backendErr):
 		return routeUnconfirmed
 	}
 	return ""
+}
+
+// strictConfirmed is the one predicate behind every status claim that this
+// agent's Strict exec route enforces (R4, strictClaimPhrases): a keeps-Strict
+// refusal in backendErr is owned and known (the fence read the row and
+// attests the child bound to this agent's route), the route may not be Audit
+// (no switch committed before its weaken, no unknown outcome, no
+// keeps-Audit refusal), and protection is not unconfirmed, now or since an
+// earlier refresh.
+func (c *Controller) strictConfirmed(key string, b preparedExecBinding, backendErr error) bool {
+	var keepsStrict *keepsStrictError
+	switch {
+	case errors.As(backendErr, &keepsStrict) && (!keepsStrict.owned || keepsStrict.unknown):
+		return false
+	case c.execSwitches[key].mayBeAudit(), errors.As(backendErr, new(*ExecKeepsAuditError)):
+		return false
+	case errors.As(backendErr, new(*protectionError)), b.hasOld && b.old.protectionUnconfirmed:
+		return false
+	}
+	return true
 }
 
 // execWeakenNote states the bindings of p whose switch committed with the

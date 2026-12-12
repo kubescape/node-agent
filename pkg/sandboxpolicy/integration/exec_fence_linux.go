@@ -876,7 +876,7 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 				if old.Owner != 0 {
 					refence = append(refence, old.ChildRef)
 				}
-			case old.Mode == rf.Strict && mode == rf.Audit && c.candidate.Plan.ExecClassChange && m.classSwitchable(c.identity) && m.childBound(old):
+			case old.Mode == rf.Strict && mode == rf.Audit && c.candidate.Plan.ExecClassChange && m.classSwitchable(c.identity):
 				// Strict to Audit switch of this agent's live Strict
 				// route: the child keeps its last-good Strict class (and
 				// its handover) until the route commits Audit and
@@ -884,7 +884,13 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 				// child still bound to this incarnation (R2): a refenced
 				// one has no handover, so the publication is refused as
 				// keeps-Strict with Bound false (the deny-all refusal).
-				mode, switching = old.Mode, true
+				// An unreadable incarnation holds the census: "not bound"
+				// would drop a pending weaken's switch (R4).
+				bound, err := m.childBound(old)
+				if err != nil {
+					return err
+				}
+				mode, switching = old.Mode, bound
 			case mode != old.Mode:
 				// Weakening (Strict to Audit) or Off keeps the last-good
 				// class until the container restarts or an explicit
@@ -987,10 +993,14 @@ func (m *ExecFenceManager) classWeaker() classWeakener {
 }
 
 // childBound: the census row shows the child bound to a native route of
-// the live incarnation (its handover kept). A read error is not bound.
-func (m *ExecFenceManager) childBound(c rf.ChildState) bool {
+// the live incarnation (its handover kept). A read error is returned: the
+// caller holds the census instead of guessing.
+func (m *ExecFenceManager) childBound(c rf.ChildState) (bool, error) {
 	s, err := m.kernel.Snapshot()
-	return err == nil && s.LiveIncarnation != 0 && c.Owner == s.LiveIncarnation && c.Generation != 0
+	if err != nil {
+		return false, err
+	}
+	return s.LiveIncarnation != 0 && c.Owner == s.LiveIncarnation && c.Generation != 0, nil
 }
 
 // classSwitchable reports whether the binding's live Strict child can
@@ -1189,7 +1199,9 @@ func (m *ExecFenceManager) BeforeReplace(_ context.Context, b sandboxpolicy.Bind
 	_, err := m.beforeReplace(key, revision)
 	if errors.Is(err, errExecFenceKeepsStrict) {
 		bound, readErr := m.strictChildBound(m.bindings[key])
-		return &sandboxpolicy.ExecFenceKeepsStrictError{Bound: bound, Unknown: readErr != nil}
+		// While the route may be Audit, a bound Strict child is not a
+		// confirmed Strict route (R4): unknown, never owned.
+		return &sandboxpolicy.ExecFenceKeepsStrictError{Bound: bound, Unknown: readErr != nil || m.routeAudit(key)}
 	}
 	return err
 }

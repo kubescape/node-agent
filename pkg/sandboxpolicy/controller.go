@@ -2005,9 +2005,13 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			}
 			var bound *ExecFenceKeepsStrictError
 			attested := errors.As(refusal, &bound)
-			owned = owned && attested && bound.Bound && !bound.Unknown
+			// While the route may be Audit (a switch committed before its
+			// weaken, an unknown outcome) a bound Strict child is no
+			// confirmed Strict route, nor a deny-all: unknown (R4).
+			mayAudit := c.execSwitches[key].mayBeAudit()
+			owned = owned && attested && bound.Bound && !bound.Unknown && !mayAudit
 			if errors.Is(refusal, ErrExecFenceKeepsStrict) {
-				refusal = &keepsStrictError{owned: owned, unknown: attested && bound.Unknown, err: refusal}
+				refusal = &keepsStrictError{owned: owned, unknown: attested && (bound.Unknown || mayAudit), err: refusal}
 			}
 			if !hasSections {
 				// Refusing new publication does not revoke a healthy last-good

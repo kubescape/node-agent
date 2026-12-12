@@ -1827,11 +1827,20 @@ the states; `TestInvariants` (controller) and `TestPublicationInvariants`
   (known limit: an agent outage in that state denies every exec until the
   container restarts, DESIGN Q4). Why: Ready must not survive a failed
   verification.
-- **R4.** The status claims Strict enforcement ("last-good Strict exec
-  policy enforced") only for a Strict route that is confirmed: never when
-  the outcome is unknown, the binding is held (allow-all), or its
-  protection is unconfirmed. Why: a Strict claim over a route that may
-  audit, allow all, or deny all tells the operator the wrong risk.
+- **R4.** The status claims Strict enforcement only for a Strict route
+  that is confirmed. One predicate (`strictConfirmed`) decides it for
+  every message that can say so (`strictClaimPhrases`: the switching and
+  draining messages, the owned keeps-Strict refusal, the Unsupported
+  text). It requires a keeps-Strict refusal that is owned and known (the
+  fence read the row and attests the child bound), no route that may be
+  Audit (a switch committed before its weaken, an unknown outcome, a
+  keeps-Audit refusal), no hold, and protection not unconfirmed now or
+  since an earlier refresh. Otherwise each message takes its unconfirmed
+  variant. At the fence, a read error in the census holds the census
+  (it does not drop a switch as "not bound"), and a keeps-Strict refusal
+  while the route may be Audit is unknown, never owned. Why: a Strict
+  claim over a route that may audit, allow all, or deny all tells the
+  operator the wrong risk.
 - **R5.** The exec class of a binding comes only from the exec section's
   own commit (`installed.committedExec`, and the fence's native custody
   class from `NativeCommitted`), never from the whole binding's plan, and
