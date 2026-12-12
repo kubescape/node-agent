@@ -24,6 +24,12 @@ import (
 const (
 	healthCheckTimeout = 5 * time.Second
 	MaxgRPCMessageSize = 128 * 1024 * 1024
+	// DefaultReadinessTimeout bounds how long NewSBOMScannerClient waits for the
+	// sidecar to report ready.
+	DefaultReadinessTimeout = 60 * time.Second
+	// readinessMaxInterval caps the backoff between health checks so the wait
+	// ends close to the readiness timeout instead of a full interval past it.
+	readinessMaxInterval = 5 * time.Second
 )
 
 type sbomScannerClient struct {
@@ -31,7 +37,18 @@ type sbomScannerClient struct {
 	client pb.SBOMScannerClient
 }
 
-func NewSBOMScannerClient(socketPath string) (SBOMScannerClient, error) {
+// NewSBOMScannerClient connects to the scanner sidecar over its Unix socket and
+// waits for its health check to pass. The wait ends after readinessTimeout or
+// when ctx is done, whichever comes first, so a sidecar that never answers
+// cannot hold up startup.
+//
+// If only readinessTimeout runs out, the client is still returned (with a nil
+// error) and Ready() reports false until the sidecar answers. The gRPC
+// connection keeps reconnecting, so a sidecar that starts late is picked up by
+// the SBOM manager's readiness watcher instead of being lost until restart.
+// Only a done ctx (shutdown) is returned as an error. A non-positive
+// readinessTimeout skips the wait.
+func NewSBOMScannerClient(ctx context.Context, socketPath string, readinessTimeout time.Duration) (SBOMScannerClient, error) {
 	target := fmt.Sprintf("unix://%s", socketPath)
 	conn, err := grpc.NewClient(target,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -54,10 +71,14 @@ func NewSBOMScannerClient(socketPath string) (SBOMScannerClient, error) {
 		client: pb.NewSBOMScannerClient(conn),
 	}
 
-	_, err = backoff.Retry(context.Background(), func() (struct{}, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), healthCheckTimeout)
+	readinessCtx, readinessCancel := context.WithTimeout(ctx, readinessTimeout)
+	defer readinessCancel()
+	bo := backoff.NewExponentialBackOff()
+	bo.MaxInterval = readinessMaxInterval
+	_, err = backoff.Retry(readinessCtx, func() (struct{}, error) {
+		healthCtx, cancel := context.WithTimeout(readinessCtx, healthCheckTimeout)
 		defer cancel()
-		resp, err := c.client.Health(ctx, &pb.HealthRequest{})
+		resp, err := c.client.Health(healthCtx, &pb.HealthRequest{})
 		if err != nil {
 			return struct{}{}, fmt.Errorf("health check failed: %w", err)
 		}
@@ -65,11 +86,14 @@ func NewSBOMScannerClient(socketPath string) (SBOMScannerClient, error) {
 			return struct{}{}, fmt.Errorf("scanner not ready")
 		}
 		return struct{}{}, nil
-	}, backoff.WithBackOff(backoff.NewExponentialBackOff()))
+	}, backoff.WithBackOff(bo), backoff.WithMaxElapsedTime(readinessTimeout))
 	if err != nil {
-		logger.L().Error("SBOM scanner sidecar health check failed after retries", helpers.Error(err))
-		conn.Close()
-		return nil, err
+		if ctx.Err() != nil {
+			conn.Close()
+			return nil, err
+		}
+		logger.L().Warning("SBOM scanner sidecar not ready yet, scans stay in-process until it is", helpers.Error(err))
+		return c, nil
 	}
 
 	logger.L().Info("SBOM scanner sidecar connected")
