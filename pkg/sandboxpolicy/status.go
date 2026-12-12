@@ -103,6 +103,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			count(compiled, "exact")
 		}
 	}
+	weakenNote := execWeakenNote(weakenPending, weakenCauses)
 	// Pod cgroup bindings enforce too, even when no container binding does,
 	// but only where the witness counters confirm it.
 	if reporter, ok := c.backend.(PodPlanReporter); ok {
@@ -294,24 +295,19 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// only when the refusal is its sole cause (a held exec section is
 		// never confirmed, so the refusal alone makes the binding
 		// unconfirmed): no other unconfirmed binding, section or pod binding
-		// of the policy. The message keeps what it said so far, and the
-		// refusal is added like keeps-Strict below. A node-wide cause, a
-		// refused section, the kernel runtime check and an unreadable witness
-		// keep their reason. Ready stays False: the Strict plan is not
-		// enforced.
-		if kept, lost := countKeepsAudit(failure); kept+lost > 0 {
+		// of the policy. A node-wide cause, a refused section, the kernel
+		// runtime check and an unreadable witness keep their reason. Ready
+		// stays False: the Strict plan is not enforced. The refusal is added
+		// to the message like keeps-Strict below, after the switch message
+		// and the weaken note, so the bound never cuts it.
+		kept, lost := countKeepsAudit(failure)
+		if kept+lost > 0 {
 			// A kept route that failed attestation, or no committed route,
 			// is not confirmed: its policy stays ProtectionUnconfirmed.
 			onlyRefusal := !unconfirmedOther && !podFaulted && protectionKeepsAuditOnly(failure)
 			if lost == 0 && (reason == "NotReady" || reason == "ProtectionUnconfirmed" && onlyRefusal) {
 				reason = ExecModeSwitchRestartRequired
 			}
-			refusal := keepsAuditStatusMessage(kept, lost)
-			head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(refusal)-2))
-			if message = refusal; head != "" {
-				message = head + "; " + refusal
-			}
-			status.Truncated = status.Truncated || cut
 		}
 		// Live exec mode switch (Strict to Audit): the highest switch
 		// reason replaces NotReady and a lower switch reason
@@ -338,6 +334,19 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 				status.Truncated = status.Truncated || cut
 			}
 		}
+		if weakenNote != "" {
+			// The weaken note before the refusals below (they deny every exec
+			// and must stay whole under the bound).
+			var cut bool
+			message, cut = appendBounded(message, weakenNote)
+			weakenNote = ""
+			status.Truncated = status.Truncated || cut
+		}
+		if kept+lost > 0 {
+			var cut bool
+			message, cut = appendBounded(message, keepsAuditStatusMessage(kept, lost))
+			status.Truncated = status.Truncated || cut
+		}
 		// Strict to Audit refused: say, over every binding of the policy,
 		// whether the Strict route still enforces or, owned by no one, the
 		// fence denies every exec. It is added last, after every cause that
@@ -354,12 +363,12 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// The policy enforces, with degraded defaults (see Degraded).
 		ready, reason, message = metav1.ConditionFalse, r, m
 	}
-	if note := execWeakenNote(weakenPending, weakenCauses); note != "" {
+	if weakenNote != "" {
 		// Ready stays as it is: the Audit route enforces and attested; the
 		// fence is stricter than it until the weaken step succeeds. Added
 		// within the diagnostic bound, the message cut first.
 		var cut bool
-		message, cut = appendBounded(message, note)
+		message, cut = appendBounded(message, weakenNote)
 		status.Truncated = status.Truncated || cut
 	}
 	status.Stale = stale

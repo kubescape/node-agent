@@ -776,9 +776,6 @@ func TestExecModeSwitchLongCauseBounded(t *testing.T) {
 	if got.Reason != ExecModeSwitching || utf8.RuneCountInString(got.Message) > api.MaxStatusDiagnosticLength {
 		t.Fatalf("Ready reason %s, message of %d runes (bound %d)", got.Reason, utf8.RuneCountInString(got.Message), api.MaxStatusDiagnosticLength)
 	}
-	if !s.writer.reports["exec"].Status.Truncated {
-		t.Fatal("cut message not marked Truncated")
-	}
 }
 
 // appendBounded keeps message + part within the bound whatever their sizes,
@@ -833,4 +830,74 @@ func TestExecModeSwitchUnknownOutcomeKeepsIntent(t *testing.T) {
 	s.routes.refuse = errors.New("route busy")
 	_ = s.c.Refresh(t.Context(), discover(s.b))
 	check("refused after abort")
+}
+
+// A held Strict binding (policy deleted, the allow-all hold runs) whose
+// Audit policy comes back while the switch is refused (a drain, a retryable
+// refusal) claims no Strict enforcement: only the held allow-all route runs.
+func TestExecModeSwitchHeldRefusalNoStrictClaim(t *testing.T) {
+	for _, drain := range []bool{true, false} {
+		c, routes, writer, client, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeEnforce))
+		sr := &switchRoutes{igRoutes: routes, supported: true}
+		c.backend = sr
+		c.options.ExecFence = &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend, inherited: true}, weaken: true, strict: map[string]bool{}}
+		b := binding()
+		if err := c.Refresh(t.Context(), discover(b)); err != nil {
+			t.Fatal(err)
+		}
+		deletePolicy(t, client, "exec")
+		if err := c.Refresh(t.Context(), discover(b)); err != nil {
+			t.Fatal(err)
+		}
+		if drain {
+			sr.drains = 1
+		} else {
+			sr.refuse = errors.New("no free policy object")
+		}
+		createPolicy(t, client, execPolicy("exec", api.ModeAudit), "exec-2")
+		_ = c.Refresh(t.Context(), discover(b))
+		got := writer.reports["exec-2"].Status.Conditions[0]
+		want := execSwitchHeldMessage
+		if drain {
+			want = execSwitchHeldDrainingMessage
+		}
+		if !strings.Contains(got.Message, want) || strings.Contains(got.Message, "last-good Strict") {
+			t.Fatalf("drain %v: Ready %+v", drain, got)
+		}
+	}
+}
+
+// A long switch cause or weaken note never cuts a refusal from the status:
+// the switch message (its causes bounded) and the weaken note come before
+// the keeps-Audit and keeps-Strict refusals, which stay whole within the
+// diagnostic bound.
+func TestExecModeSwitchLongCauseKeepsRefusal(t *testing.T) {
+	long := strings.Repeat("c", 500)
+	for _, tc := range []struct {
+		name    string
+		failure error
+		weaken  bool
+		refusal string
+	}{
+		{"keeps-Audit after a switch cause", errors.Join(&execModeSwitchState{reason: ExecModeSwitching, cause: long}, &ExecKeepsAuditError{}), false, keepsAuditStatusMessage(1, 0)},
+		{"keeps-Strict after a switch cause", errors.Join(&execModeSwitchState{reason: ExecModeSwitching, cause: long}, &keepsStrictError{err: ErrExecFenceKeepsStrict}), false, keepsStrictMessage(0, 1, 0)},
+		{"keeps-Strict after the weaken note", errors.Join(errors.New("publish failed"), &keepsStrictError{err: ErrExecFenceKeepsStrict}), true, keepsStrictMessage(0, 1, 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, _, _ := setup(t, execPolicy("exec", api.ModeAudit))
+			p := parsePolicy(mustUnstructured(t, execPolicy("exec", api.ModeAudit)))
+			if tc.weaken {
+				compiled := CompiledPolicy{Identity: p.identity}
+				compiled.Exec.Default = "allow"
+				c.active["other"] = installed{plan: Plan{Policies: []CompiledPolicy{compiled}}, execWeakenPending: true, execWeakenCause: long}
+			}
+			got := c.report(p, tc.failure).Status.Conditions[0]
+			if tc.weaken && !strings.Contains(got.Message, "weaken step") {
+				t.Fatalf("no weaken note in %q", got.Message)
+			}
+			if !strings.HasSuffix(got.Message, tc.refusal) || utf8.RuneCountInString(got.Message) > api.MaxStatusDiagnosticLength {
+				t.Fatalf("refusal %q not kept whole in %q (%d runes)", tc.refusal, got.Message, utf8.RuneCountInString(got.Message))
+			}
+		})
+	}
 }

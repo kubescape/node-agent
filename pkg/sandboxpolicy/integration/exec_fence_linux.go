@@ -1138,6 +1138,21 @@ func (m *ExecFenceManager) BeforeReplace(_ context.Context, b sandboxpolicy.Bind
 // does a route of this agent still serve its exec. A disarmed fence or a
 // refenced child (for example after a failed Audit to Strict publication)
 // is not bound. A read error establishes neither: it is returned.
+// switchStepFailed is a failed fence step of a switching binding (its
+// attestation or its weaken), under m.mu; nothing is refenced. While the row
+// shows the child Strict and bound to this agent's route (stricter than the
+// Audit route), the failure is ExecFenceWeakenPendingError. A child bound to
+// no route (a refence by an older cause, an agent restart) denies every
+// exec, so that failure (or an unreadable row) is a plain error and the
+// binding's protection unconfirmed.
+func (m *ExecFenceManager) switchStepFailed(v fenceBinding, err error) error {
+	bound, readErr := m.strictChildBound(v)
+	if readErr != nil || !bound {
+		return errors.Join(err, readErr, errors.New("exec fence child is not bound to this agent's route: exec denied until the weaken succeeds"))
+	}
+	return &sandboxpolicy.ExecFenceWeakenPendingError{Err: err}
+}
+
 func (m *ExecFenceManager) strictChildBound(v fenceBinding) (bool, error) {
 	s, err := m.kernel.Snapshot()
 	if err != nil {
@@ -1210,7 +1225,12 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 		return prepareErr
 	}
 	if m.attester == nil {
-		err := errors.Join(errors.New("no native generation attester"), m.refence(b))
+		err := errors.New("no native generation attester")
+		if v.switching {
+			err = m.switchStepFailed(v, err)
+		} else {
+			err = errors.Join(err, m.refence(b))
+		}
 		m.mu.Unlock()
 		return err
 	}
@@ -1243,6 +1263,15 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 		return errors.Join(err, errors.New("exec fence changed during native generation attestation"))
 	}
 	if err != nil {
+		if v.switching {
+			// The route may already run Audit (the commit preceded this
+			// step): a refence would leave a Strict child bound to no
+			// route, denying every exec under an Audit policy. The child
+			// keeps its Strict handover (stricter than Audit) and the
+			// step is retried. A route that may be Audit without the
+			// switch never gets here: beforeReplace refuses it.
+			return m.switchStepFailed(v, err)
+		}
 		return errors.Join(err, m.refence(b))
 	}
 	if v.switching {
@@ -1260,12 +1289,7 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 // under m.mu: the route attested Audit (the exact Audit revision) at
 // generation, so the child is set Audit and bound to it in one row update
 // (DESIGN 4.4, step 5). A failure is never refenced, and the step is
-// retried at the next refresh. While the row shows the child Strict and
-// bound to this agent's route (stricter than it), the failure is
-// ExecFenceWeakenPendingError. An earlier failed attestation can have
-// refenced the child: Strict and bound to no route, it denies every exec,
-// so that failure (or an unreadable row) is a plain error and the
-// binding's protection unconfirmed.
+// retried at the next refresh (switchStepFailed).
 func (m *ExecFenceManager) commitClassWeaken(key uint64, v fenceBinding, pod rf.PodRef, generation uint64) error {
 	var err error
 	ref := pod
@@ -1275,11 +1299,7 @@ func (m *ExecFenceManager) commitClassWeaken(key uint64, v fenceBinding, pod rf.
 		ref, err = weaken.CommitClassWeaken(pod, v.child, generation)
 	}
 	if err != nil {
-		bound, readErr := m.strictChildBound(v)
-		if readErr != nil || !bound {
-			return errors.Join(err, readErr, errors.New("exec fence child is not bound to this agent's route: exec denied until the weaken succeeds"))
-		}
-		return &sandboxpolicy.ExecFenceWeakenPendingError{Err: err}
+		return m.switchStepFailed(v, err)
 	}
 	m.pods[v.pod] = ref
 	v.mode, v.switching = rf.Audit, false

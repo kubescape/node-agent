@@ -221,20 +221,22 @@ func TestExecFenceStrictToAuditWeakenRetried(t *testing.T) {
 	}
 }
 
-// A switch whose route fails attestation is refenced as any failed
-// attestation is (fail-closed), and nothing is weakened.
-func TestExecFenceStrictToAuditAttestationFailureRefences(t *testing.T) {
-	m, f, w, b, child := liveStrictFence(t, true)
+// A failed attestation of a switching binding never refences the child: the
+// route may already run Audit, so a Strict child bound to no route would
+// deny every exec under an Audit policy. The child keeps its Strict
+// handover, the failure is a pending weaken, and nothing is weakened yet.
+func TestExecFenceStrictToAuditAttestationFailureKeepsHandover(t *testing.T) {
+	m, f, w, b, _ := liveStrictFence(t, true)
 	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
 	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
 		t.Fatal(err)
 	}
 	m.SetAttester(fenceTestAttester{err: errors.New("not protected")})
 	err := m.VerifyAndMove(t.Context(), b, "a1")
-	if err == nil || errors.As(err, new(*sandboxpolicy.ExecFenceWeakenPendingError)) {
+	if !errors.As(err, new(*sandboxpolicy.ExecFenceWeakenPendingError)) {
 		t.Fatalf("failed attestation: %v", err)
 	}
-	if len(w.weakened) != 0 || len(f.sealed) != 1 || f.sealed[0] != child {
+	if len(w.weakened) != 0 || len(f.sealed) != 0 {
 		t.Fatalf("weakened %v refenced %v", w.weakened, f.sealed)
 	}
 }
@@ -370,9 +372,11 @@ func TestExecFenceStrictEditAfterVerifyEarlyReturn(t *testing.T) {
 	}
 }
 
-// A failed attestation refences the child (its row loses owner and
-// generation); when the next refresh attests the Audit route but the weaken
-// fails, the child is Strict and bound to no route, so every exec is denied.
+// A child refenced by an older cause (its row has no owner and no
+// generation: a Strict update that failed attestation before the switch; a
+// switch's own failed step never refences) is Strict and bound to no route.
+// When the refresh attests the Audit route but the weaken fails, every exec
+// is denied.
 // That is not a pending weaken (Ready with a note) but unconfirmed
 // protection: VerifyAndMove returns a plain error. An unreadable row is
 // unconfirmed too.
@@ -383,11 +387,7 @@ func TestExecFenceWeakenFailureAfterRefenceUnconfirmed(t *testing.T) {
 		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
 			t.Fatal(err)
 		}
-		m.SetAttester(fenceTestAttester{err: errors.New("not protected")})
-		if err := m.VerifyAndMove(t.Context(), b, "a1"); err == nil || len(f.sealed) != 1 {
-			t.Fatalf("failed attestation: %v refenced %v", err, f.sealed)
-		}
-		// The kernel row after the refence: no owner, no generation.
+		// The kernel row after the older refence: no owner, no generation.
 		f.state.Revision++
 		f.state.Children = []rf.ChildState{{ChildRef: child, Mode: rf.Strict}}
 		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {

@@ -1619,6 +1619,10 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   are still in flight past its drain timeout. Nothing is published, the
   last-good Strict route stays, and the policy reports Ready False with
   reason `ExecModeSwitchDraining`. The switch is retried at each refresh.
+  For a held binding (its Strict policy was deleted and the allow-all
+  exec hold runs) the Draining and Switching messages name the held
+  allow-all route instead ("no exec policy is enforced while held") and
+  claim no Strict enforcement.
   node-agent sets IG's drain timeout (`SharedRevisionDrainTimeout`, 3 s per
   attempt) below the bound of a live route's update (`FullOperationTimeout`,
   5 s); IG's default (10 s) would let that bound end the wait first, with a
@@ -1666,10 +1670,13 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   adds "exec restart fence still Strict for N container(s) until its weaken
   step succeeds" with the fence's error in parentheses, and
   `appliedGeneration` is left out while any binding of the policy has the
-  step pending. This holds only while the fence row shows the child Strict
-  and bound to this agent's route: an earlier failed attestation refences
-  the child, and a weaken that then fails leaves it bound to no route, so
-  every exec is denied. That failure, or an unreadable row, reports Ready
+  step pending. A failed attestation of the route in this step is handled
+  the same way: the route may already run Audit, so the child is not
+  refenced (a Strict child bound to no route would deny every exec under
+  an Audit policy) and the step is retried. This holds only while the
+  fence row shows the child Strict and bound to this agent's route: a
+  child refenced by an older cause (a Strict update that failed before the
+  switch) is bound to no route, so every exec is denied. That failure, or an unreadable row, reports Ready
   False with reason `ProtectionUnconfirmed` instead. Only a policy whose
   exec section is on that route is held back: a policy without an exec
   section on the same container (network or file only) reports its
@@ -1686,10 +1693,7 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   the weaken (it failed, the fence changed during the attestation, the
   prepared binding no longer matched): an edit back to Strict in this state
   is the Audit to Strict refusal (`ExecModeSwitchRestartRequired`), the
-  route stays Audit, and the child stays Strict and bound, not refenced. A
-  fence step that fails because the route failed
-  attestation refences the child as usual (`ProtectionUnconfirmed`), and is
-  retried the same way.
+  route stays Audit, and the child stays Strict and bound, not refenced.
 - **Agent restart.** The switch's state is in memory only. An agent
   restart before the weaken leaves the fence Strict with no route of this
   agent: the fence denies every exec in the container until it restarts. On
