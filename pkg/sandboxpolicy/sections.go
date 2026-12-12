@@ -750,6 +750,15 @@ func (s *SectionBackend) split(plan Plan) sectionPlans {
 	}
 	if !found {
 		out.exec = plan
+		// Only exec policies reach exec: a policy with no section, or with
+		// only http, would make a second policy on the binding, which the
+		// shared engine refuses (one policy per binding, D3).
+		if exec := execPolicies(plan); len(exec) != len(plan.Policies) {
+			out.exec.Policies, out.exec.Revision = exec, ""
+			if len(exec) > 0 {
+				out.exec.Revision = digest(exec)
+			}
+		}
 		return out
 	}
 	shared := false
@@ -760,15 +769,11 @@ func (s *SectionBackend) split(plan Plan) sectionPlans {
 	}
 	if !shared {
 		// No policy object carries exec and another section: the exec plan is
-		// the plan of the policies without another section, with the revision
-		// the controller gives that plan alone. Adding or removing a privilege
-		// or network policy then keeps the exec revision, so exec does not
+		// the plan of the exec policies, with the revision the controller
+		// gives that plan alone. Adding or removing a privilege, network or
+		// http-only policy then keeps the exec revision, so exec does not
 		// restart.
-		for _, p := range plan.Policies {
-			if !s.hasOtherSection(p) {
-				out.exec.Policies = append(out.exec.Policies, p)
-			}
-		}
+		out.exec.Policies = execPolicies(plan)
 		if len(out.exec.Policies) > 0 {
 			out.exec.Revision = digest(out.exec.Policies)
 		}
@@ -877,7 +882,10 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	// moves every section.
 	_, exists := s.active[k]
 	partial := exists && old.revision == ""
-	if old.execOnly() && want.execOnly() {
+	// Exec runs the plan itself only when every policy carries exec; a
+	// policy without exec (http only) leaves exec a smaller plan, which the
+	// path below gives it.
+	if old.execOnly() && want.execOnly() && want.exec.Revision == plan.Revision {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
 		if held != nil {
 			return ReplaceResult{ProtectionUnconfirmed: exists}, ExecSectionResult{Held: true}, fmt.Errorf("exec section: %w", held)
@@ -1147,7 +1155,7 @@ func (s *SectionBackend) Attest(ctx context.Context, binding Binding, revision s
 	plans, ok := s.active[bindingKey(binding)]
 	s.mu.Unlock()
 	plans = s.normalize(plans)
-	if !ok || plans.execOnly() {
+	if !ok || (plans.execOnly() && plans.exec.Revision == plans.revision) {
 		if a, isAttester := s.exec.(ProtectionAttester); isAttester {
 			return a.Attest(ctx, binding, revision)
 		}

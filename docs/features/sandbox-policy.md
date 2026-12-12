@@ -755,7 +755,7 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
 - A Ready node never raises Ready: the controller's own Ready condition (True
   only when every binding was confirmed) is kept.
 - This health applies only to the status of active (not Off) policies with exec rules (an exec section or profile sources); for those, an existing Degraded condition is kept and the shared engine's reasons are merged into it, and other policies' Ready and Degraded are untouched. Condition reasons are cut to 128 characters (whole reasons, then `More`) and messages to 512, with `truncated` set.
-- An active policy without exec rules still binds its containers to the shared engine (an empty exec policy is published) and skips the node Degraded overlay, but its Ready still requires the node to be Ready, through each binding's check.
+- An active policy without exec rules (for example http only, or no section) never reaches the shared engine: `SectionBackend.split` gives exec only the policies with an exec section, so such a policy publishes no exec policy, takes no exec route slot, and does not make a second policy on a binding it shares with an exec policy (the engine refuses multi-policy plans, D3). It skips the node Degraded overlay, and its Ready requires the node to be Ready only through the bindings it shares with an exec policy.
 - `AgentStopping`: after the agent arms and attests the exec fence, it
   writes Ready False before withdrawing product routes. The fence is not
   an attestation of the product generation. Without positive fencing

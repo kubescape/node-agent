@@ -1294,3 +1294,53 @@ func TestSectionBackendKeepsExecMappingsState(t *testing.T) {
 		t.Fatalf("after a failed exec withdrawal: %+v %v", r, err)
 	}
 }
+
+// A policy without an exec section (http only, or no section) must not reach
+// exec: the shared engine accepts one policy per binding (SUB-10631). Adding
+// it to an exec binding keeps the exec plan and revision, with or without a
+// network policy on the binding, and alone it gives exec nothing.
+func TestSectionBackendPolicyWithoutExecStaysOutOfExec(t *testing.T) {
+	exec, network := &fakeBackend{plans: map[string]Plan{}}, &fakeBackend{plans: map[string]Plan{}}
+	s, _ := NewSectionBackend(exec, nil, nil)
+	s.WithNetwork(network, nil)
+	b := Binding{ContainerID: "c"}
+	execPolicy := CompiledPolicy{Identity: PolicyIdentity{UID: "e"}, Revision: "e", Exec: api.ExecSection{Default: api.ActionDeny}}
+	httpOnly := CompiledPolicy{Identity: PolicyIdentity{UID: "h"}, Revision: "h"}
+	netPolicy := CompiledPolicy{Identity: PolicyIdentity{UID: "n"}, Revision: "n", Network: networkPlan()}
+	plan := func(policies ...CompiledPolicy) Plan { return Plan{Revision: digest(policies), Policies: policies} }
+	execRevision := plan(execPolicy).Revision
+	for i, p := range []Plan{plan(execPolicy), plan(execPolicy, httpOnly), plan(execPolicy, httpOnly, netPolicy)} {
+		if got := s.ExecPlan(p); got.Revision != execRevision || len(got.Policies) != 1 || got.Policies[0].Identity.UID != "e" {
+			t.Fatalf("step %d: exec plan %+v", i, got)
+		}
+		r, err := s.Replace(context.Background(), b, p)
+		if err != nil || !r.Committed || r.ActiveRevision != p.Revision {
+			t.Fatalf("step %d: %+v %v", i, r, err)
+		}
+		if got := exec.plans[bindingKey(b)]; got.Revision != execRevision || len(got.Policies) != 1 {
+			t.Fatalf("step %d: exec runs %+v", i, got)
+		}
+		if err := s.Attest(context.Background(), b, p.Revision); err != nil {
+			t.Fatalf("step %d: attest: %v", i, err)
+		}
+	}
+	if exec.replacements != 1 {
+		t.Fatalf("exec restarted: %d replacements", exec.replacements)
+	}
+	for i, p := range []Plan{plan(httpOnly), plan(httpOnly, netPolicy)} {
+		if got := s.ExecPlan(p); got.Revision != "" || len(got.Policies) != 0 {
+			t.Fatalf("http only %d: exec plan %+v", i, got)
+		}
+		hb := Binding{ContainerID: fmt.Sprintf("h%d", i)}
+		r, err := s.Replace(context.Background(), hb, p)
+		if err != nil || !r.Committed || r.ActiveRevision != p.Revision {
+			t.Fatalf("http only %d: %+v %v", i, r, err)
+		}
+		if _, routed := exec.plans[bindingKey(hb)]; routed || s.OwnsExec(hb) {
+			t.Fatalf("http only %d: exec route published", i)
+		}
+		if err := s.Attest(context.Background(), hb, p.Revision); err != nil {
+			t.Fatalf("http only %d: attest: %v", i, err)
+		}
+	}
+}
