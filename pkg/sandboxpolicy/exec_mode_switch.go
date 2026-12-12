@@ -275,6 +275,15 @@ func (c *Controller) markClassChange(key string, b preparedExecBinding) prepared
 		}
 	}
 	pending := has && sw.weakenPending
+	if pending && ExecPlanAuditOnly(Plan{Policies: execPolicies(b.plan)}) && !b.holdWithdraw && !b.execTerminal {
+		// The route already switched (IG committed Audit); only the fence
+		// weaken is left. Keep driving it whatever the selection (a second
+		// Audit policy, a failed one) or the capability says now: without
+		// the intent the fence keeps the child Strict and the status would
+		// claim a kept Strict route over a route that audits.
+		b.plan.ExecClassChange, b.classChange = true, true
+		return b
+	}
 	if !switching && !(pending && eligible) {
 		if has && !pending {
 			delete(c.execSwitches, key)
@@ -316,13 +325,19 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 		// No intent: no live Strict route of this agent to switch. The
 		// fence keeping the child Strict with no route of this agent is
 		// what an interrupted switch leaves behind.
-		if backendErr != nil && errors.As(backendErr, &keepsStrict) && !keepsStrict.owned && c.execModeSwitchSupported() {
+		if backendErr != nil && errors.As(backendErr, &keepsStrict) && !keepsStrict.owned && !keepsStrict.unknown && c.execModeSwitchSupported() {
 			report("interrupted")
 			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchInterrupted})
 		}
 		return backendErr
 	}
 	sw := c.execSwitches[key]
+	if sw.weakenPending && !exec.Committed {
+		// The switch committed earlier: the route audits and only the
+		// fence weaken is left. This revision failed for its own cause;
+		// a switch reason would claim the last-good Strict route.
+		return backendErr
+	}
 	var draining *ExecModeSwitchDrainingError
 	switch {
 	case exec.Committed:
@@ -350,10 +365,11 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 		}
 		c.execSwitches[key] = sw
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchDraining})
-	case errors.As(backendErr, &keepsStrict) && !keepsStrict.owned:
+	case errors.As(backendErr, &keepsStrict) && !keepsStrict.owned && !keepsStrict.unknown:
 		// The fence refused the intent and no Strict route of this agent
 		// serves the child. A refusal over an owned route (custody not
-		// switchable yet, a held census) is retried as ExecModeSwitching.
+		// switchable yet, a held census) or an unknown one (the fence
+		// could not be read) is retried as ExecModeSwitching.
 		report("interrupted")
 		c.execSwitches[key] = sw
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchInterrupted})

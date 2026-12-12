@@ -1014,13 +1014,20 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			return fullruntime.PublicationResult{}, terminalBindingError(err)
 		}
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
-		if switching && err != nil && classChange.Draining(err) && !errors.As(err, &outcomeUnknown) {
-			// The class change was refused before its commit (execs of the
-			// old revision still in flight): nothing is pending, the
-			// last-good route stays.
+		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))
+		if draining && !errors.As(err, &outcomeUnknown) {
+			// Refused before its commit (the route or its RETIRING record
+			// still held past the drain timeout): IG discarded the staged
+			// object and nothing was published, so nothing is pending and
+			// the last-good route stays. Any revision, not only a switch:
+			// an unknown outcome would make the next Replace resume it and
+			// refence the child.
 			i.unstage(compiled.Generation)
 			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
-			return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchDrainingError{Err: err}
+			if switching {
+				return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchDrainingError{Err: err}
+			}
+			return fullruntime.PublicationResult{}, err
 		}
 		if input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable) && !errors.As(err, &outcomeUnknown) {
 			// Refused before any command, or a kernel refusal that BPF

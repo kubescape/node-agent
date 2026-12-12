@@ -351,3 +351,43 @@ func TestSharedRevisionDrainTimeoutBelowOperationTimeout(t *testing.T) {
 		t.Fatalf("explicit drain timeout replaced: %s", got)
 	}
 }
+
+// An ordinary revision (Strict to Strict, no intent) that IG refuses for a
+// drain (ErrSharedRevisionDraining: staged object discarded, nothing
+// published) is a refusal with nothing pending: the last-good route stays,
+// the binding is not unconfirmed, and the next Replace publishes again
+// instead of resuming an unknown outcome (which refences the fence child).
+// Before, only a switch's drain refusal was mapped; any other revision kept
+// it pending ("requires finalization").
+func TestSharedOrdinaryRevisionDrainRefusalNotPending(t *testing.T) {
+	ctx := context.Background()
+	f, _ := switchFixture(t, true)
+	guard := &classGuard{}
+	if err := f.backend.SetNativeChangeGuard(guard); err != nil {
+		t.Fatal(err)
+	}
+	first := singlePlan()
+	if r, err := f.backend.Replace(ctx, f.binding, first); err != nil || !r.Committed {
+		t.Fatalf("Strict publication: %+v %v", r, err)
+	}
+	next := singlePlan()
+	next.Revision = first.Revision + "-next"
+	s := f.node.sessions[0]
+	s.publishErr = fmt.Errorf("revise: route busy: %w", fullruntime.ErrSharedRevisionDraining)
+	r, err := f.backend.Replace(ctx, f.binding, next)
+	if r.Committed || r.ProtectionUnconfirmed || !errors.Is(err, fullruntime.ErrSharedRevisionDraining) || errors.As(err, new(*sandboxpolicy.ExecModeSwitchDrainingError)) {
+		t.Fatalf("drain refusal: %+v %v", r, err)
+	}
+	rec := f.backend.records[key(f.binding)]
+	if rec.revision != first.Revision || rec.instance.PendingGeneration() != 0 || rec.pending != 0 {
+		t.Fatalf("drain refusal left a pending publication: revision %q pending %d/%d", rec.revision, rec.instance.PendingGeneration(), rec.pending)
+	}
+	s.publishErr = nil
+	guard.calls = nil
+	if r, err := f.backend.Replace(ctx, f.binding, next); err != nil || !r.Committed || r.ActiveRevision != next.Revision {
+		t.Fatalf("retry: %+v %v", r, err)
+	}
+	if len(guard.calls) != 1 {
+		t.Fatalf("retry native changes %v, want one publication (no resume)", guard.calls)
+	}
+}

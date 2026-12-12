@@ -1620,6 +1620,9 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   context error and a publication left pending instead of the drain
   refusal. A refresh holds the controller's lock while it publishes, so
   each container that does not drain adds up to about 3 s to that refresh.
+  The drain refusal of any revision, not only a switch, leaves nothing
+  pending (IG discarded the staged object): the last-good route stays and
+  the next refresh publishes again, with no resume and no refence.
 - **Fence step pending.** If the weaken step fails after the commit, the
   child stays Strict and bound to this agent's route: stricter than the
   Audit route, so only an agent outage denies. It is not refenced. The
@@ -1628,7 +1631,12 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   step succeeds" with the fence's error in parentheses, and
   `appliedGeneration` is left out while any binding of the policy has the
   step pending. The intent is kept, so each refresh retries the step; the
-  route already runs the Audit revision, so nothing is published again. An
+  route already runs the Audit revision, so nothing is published again.
+  The intent stays while the step is pending even when the selection would
+  not start a new switch (a second Audit exec policy, a failed policy, the
+  capability gone), as long as the exec plan is Audit only: the route has
+  already switched. A later revision that fails then reports its own cause,
+  never a switch reason or a kept Strict route. An
   edit back to Strict in this state is the Audit to Strict refusal
   (`ExecModeSwitchRestartRequired`): the route stays Audit, and the child
   stays Strict and bound, not refenced. A fence step that fails because the route failed
@@ -1645,8 +1653,9 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   neither. After the weaken the child is Audit, and a restart ends as for
   any Audit container (`ProtectionUnconfirmed`, not rebound). A fence
   refusal while this agent's own Strict route is bound and serves (its
-  custody cannot switch yet, for example a held census) is
-  `ExecModeSwitching` with the refusal as cause, not Interrupted.
+  custody cannot switch yet, for example a held census), or with an unknown
+  fence state (the fence could not be read), is `ExecModeSwitching` with
+  the refusal as cause, not Interrupted.
 - **Reasons and precedence.** Highest first: `ExecModeSwitchInterrupted`,
   `ExecModeSwitchRestartRequired`, `ExecModeSwitchDraining`,
   `ExecModeSwitchUnsupported`, `ExecModeSwitching` (a switch that did not

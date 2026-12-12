@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic/fake"
 )
 
 var errSwitchDraining = errors.New("revision drain timed out")
@@ -74,6 +75,9 @@ type switchFence struct {
 	// notSwitchable: the fence refuses the intent although this agent's
 	// Strict route is bound (custody without a census child yet).
 	notSwitchable bool
+	// unknown: the fence could not read the child (Snapshot or ReadPod
+	// failed): its refusal is ExecFenceKeepsStrictError{Unknown: true}.
+	unknown bool
 }
 
 func (f *switchFence) ClassWeakenSupported() bool { return f.weaken }
@@ -93,13 +97,13 @@ func (f *switchFence) switching(b Binding, revision string) (bool, bool) {
 	if c == nil || !f.strict[bindingKey(b)] || !ExecPlanAuditOnly(Plan{Policies: execPolicies(c.Plan)}) {
 		return false, false
 	}
-	return f.weaken && c.Plan.ExecClassChange && !f.unowned && !f.notSwitchable, true
+	return f.weaken && c.Plan.ExecClassChange && !f.unowned && !f.notSwitchable && !f.unknown, true
 }
 
 func (f *switchFence) BeforeReplace(ctx context.Context, b Binding, revision string) error {
 	if switching, weakening := f.switching(b, revision); weakening && !switching {
 		f.beforeReplaced = append(f.beforeReplaced, b.ContainerID)
-		return &ExecFenceKeepsStrictError{Bound: !f.unowned}
+		return &ExecFenceKeepsStrictError{Bound: !f.unowned, Unknown: f.unknown}
 	}
 	return f.reconcileFenceProbe.BeforeReplace(ctx, b, revision)
 }
@@ -143,6 +147,7 @@ type switchCase struct {
 	writer  *fakeWriter
 	metrics *switchMetrics
 	b       Binding
+	client  *fake.FakeDynamicClient
 }
 
 // switchSetup runs a Strict exec policy on one running container, on a node
@@ -164,7 +169,7 @@ func switchSetup(t *testing.T, supported, weaken bool) *switchCase {
 		t.Fatal("Strict route not handed over")
 	}
 	updatePolicy(t, client, execPolicy("exec", api.ModeAudit))
-	return &switchCase{c, sr, fence, writer, metrics, b}
+	return &switchCase{c, sr, fence, writer, metrics, b, client}
 }
 
 func (s *switchCase) ready() metav1.Condition { return s.writer.reports["exec"].Status.Conditions[0] }
@@ -599,5 +604,58 @@ func TestExecModeSwitchOwnedKeepsStrictNotInterrupted(t *testing.T) {
 	}
 	if ready := s.ready(); ready.Status != metav1.ConditionTrue {
 		t.Fatalf("after custody became switchable: Ready %+v", ready)
+	}
+}
+
+// A fence that cannot be read (Snapshot or ReadPod failed) refuses the
+// intent with an unknown state: that is ExecModeSwitching, retried, never
+// ExecModeSwitchInterrupted ("restart the container"), with or without the
+// intent. Before, an unknown refusal counted as not owned and reported
+// Interrupted.
+func TestExecModeSwitchUnknownFenceNotInterrupted(t *testing.T) {
+	s := switchSetup(t, true, true)
+	s.fence.unknown = true
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err == nil {
+		t.Fatal("refused switch reported no error")
+	}
+	if ready := s.ready(); ready.Reason == ExecModeSwitchInterrupted || slices.Contains(s.metrics.results, "strict_to_audit/interrupted") {
+		t.Fatalf("unknown fence state reported Interrupted: Ready %+v metrics %v", ready, s.metrics.results)
+	}
+	if ready := s.ready(); ready.Reason != ExecModeSwitching {
+		t.Fatalf("Ready %+v, want ExecModeSwitching", ready)
+	}
+}
+
+// After the switch committed with the fence weaken pending, a second Audit
+// exec policy selecting the container (no longer one policy, so not
+// eligible for a new switch) keeps the intent: the route already audits.
+// IG refuses that revision for its own cause (another policy UID), and the
+// status names that refusal, never a kept Strict route or a switch that
+// did not commit. Before, the intent was dropped and the fence's refusal
+// reported "this agent keeps the last-good Strict exec route".
+func TestExecModeSwitchWeakenPendingKeepsIntent(t *testing.T) {
+	s := switchSetup(t, true, true)
+	key := bindingKey(s.b)
+	s.fence.weakenFails = 1
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil {
+		t.Fatal(err)
+	}
+	if !s.c.execSwitches[key].weakenPending {
+		t.Fatal("weaken not pending")
+	}
+	createPolicy(t, s.client, execPolicy("exec2", api.ModeAudit), "uid-exec2")
+	s.routes.intents = nil
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err == nil {
+		t.Fatal("revision with another policy UID committed")
+	}
+	if !slices.Equal(s.routes.intents, []bool{true}) || s.routes.class[key] != "audit" {
+		t.Fatalf("intents %v class %q, want the intent kept on the Audit route", s.routes.intents, s.routes.class[key])
+	}
+	ready := s.ready()
+	if strings.Contains(ready.Message, "Strict policy kept") || strings.Contains(ready.Message, "last-good Strict") || ready.Reason == ExecModeSwitching || ready.Reason == ExecModeSwitchUnsupported {
+		t.Fatalf("status claims a kept Strict route over the Audit route: %+v", ready)
+	}
+	if status := s.writer.reports["exec"].Status; !strings.Contains(status.Error, "policy UID") || !strings.Contains(ready.Message, "Audit exec policy is enforced") {
+		t.Fatalf("Ready %+v error %q, want the revision's own refusal over the Audit route", ready, status.Error)
 	}
 }
