@@ -49,12 +49,13 @@ type execFenceKernel interface {
 // switch (IG kubescape/inspektor-gadget#75, DESIGN 4.3): set a Strict child
 // Audit and bind it to (this incarnation, generation) in one row update,
 // after its product route committed and attested Audit at generation. The
-// pinned IG's fence has no such operation: the manager finds it on its
-// kernel by type assertion (classWeaker), so no switch is ever admitted
-// until the IG bump brings it.
+// manager finds it on its kernel by type assertion (classWeaker): a test
+// kernel without it never admits a switch.
 type classWeakener interface {
 	CommitClassWeaken(rf.PodRef, rf.ChildRef, uint64) (rf.PodRef, error)
 }
+
+var _ classWeakener = (*rf.Fence)(nil)
 
 type execFenceStartup interface {
 	execFenceKernel
@@ -913,14 +914,13 @@ func (m *ExecFenceManager) keepsAudit(key uint64) bool {
 	return native != nil && native.class == rf.Audit && !liveClassSwitchEligible(key)
 }
 
-// liveClassSwitchEligible is where the live exec mode switch plugs in: IG's
-// answer whether the binding's live Audit route can switch to Strict in
-// place (eligibility census). The pinned IG has no switch: every class
-// change of a live route is refused (ErrSharedClassChange), so it is never
-// eligible.
+// liveClassSwitchEligible is where the live Audit to Strict switch plugs in
+// (IG's eligibility census, SUB-10616). Release A switches only Strict to
+// Audit: the engine never asks IG for an Audit to Strict class change, which
+// is refused (ErrSharedClassChange), so it is never eligible.
 func liveClassSwitchEligible(uint64) bool { return false }
 
-// classWeaker returns the fence's CommitClassWeaken, or nil (pinned IG).
+// classWeaker returns the fence's CommitClassWeaken, or nil (a test kernel).
 func (m *ExecFenceManager) classWeaker() classWeakener {
 	w, _ := m.kernel.(classWeakener)
 	return w

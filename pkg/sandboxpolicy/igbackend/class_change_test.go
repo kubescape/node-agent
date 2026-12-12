@@ -54,8 +54,8 @@ func TestSharedAuditToStrictClassChangeKeepsAudit(t *testing.T) {
 
 var errFakeDraining = errors.New("fake: revision drain timed out (ErrSharedRevisionDraining)")
 
-// fakeClassChange stands in for the IG class-change API the pinned IG
-// lacks: a capable product object whose Allow makes the session accept the
+// fakeClassChange stands in for the IG class-change API: a capable
+// product object whose Allow makes the session accept the
 // class change (it clears the session's ErrSharedClassChange refusal), and
 // whose drain refusal is errFakeDraining.
 type fakeClassChange struct {
@@ -94,7 +94,7 @@ func intent(p sandboxpolicy.Plan) sandboxpolicy.Plan {
 // A Strict to Audit revision of a live route with the intent, on a capable
 // product object, asks IG for the class change and commits; the class IG
 // froze becomes Audit, so a later Strict revision is the Audit to Strict
-// refusal (ExecKeepsAuditError). Without the capability (the pinned IG) or
+// refusal (ExecKeepsAuditError). Without the capability (an older product object) or
 // without the intent, IG is not asked and refuses as before.
 func TestSharedStrictToAuditClassChange(t *testing.T) {
 	ctx := context.Background()
@@ -105,7 +105,7 @@ func TestSharedStrictToAuditClassChange(t *testing.T) {
 		commit            bool
 	}{
 		{"capable with intent", true, true, true},
-		{"pinned IG with intent", false, true, false},
+		{"older object with intent", false, true, false},
 		{"capable without intent", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -213,5 +213,126 @@ func TestFullBackendClassChangeGuard(t *testing.T) {
 	want := []string{"change", "class:" + auditPlan().Revision}
 	if fmt.Sprint(guard.calls) != fmt.Sprint(want) {
 		t.Fatalf("guard calls %v, want %v", guard.calls, want)
+	}
+}
+
+// capableNode is a started node whose product object advertises the class
+// change (realSharedNode forwards NodeEnforcer.SupportsClassChange).
+type capableNode struct{ sharedNode }
+
+func (capableNode) SupportsClassChange() bool { return true }
+
+// capableFixture uses the real nodeClassChange on a node that advertises the
+// capability once started.
+func capableFixture(t *testing.T) *sharedFixture {
+	t.Helper()
+	f := newProductFixture(t)
+	start := f.engine.start
+	f.engine.start = func(ctx context.Context) (sharedNode, error) {
+		n, err := start(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return capableNode{n}, nil
+	}
+	return f
+}
+
+// How IG's refusals of a class change map (release A). Only a real drain
+// (ErrSharedRevisionDraining: the route busy past the drain timeout, or a
+// retiring record still held) is ExecModeSwitchDrainingError. Every other
+// retryable refusal (ErrSharedRetryableRefusal alone: no free policy object,
+// a kernel retry) is a plain publication error: last-good kept, retried at
+// the next refresh, reported ExecModeSwitching by the controller. Matched
+// with errors.Is on IG's sentinels, never on the message.
+func TestSharedClassChangeRefusalMapping(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		err      error
+		draining bool
+	}{
+		{"route busy past the drain timeout", fmt.Errorf("revise: route busy: %w", fullruntime.ErrSharedRevisionDraining), true},
+		{"class change did not drain", fmt.Errorf("class change of route slot 1: the route did not drain within 10s: %w", fullruntime.ErrSharedRevisionDraining), true},
+		{"retiring record held", fullruntime.ErrSharedRevisionDraining, true},
+		{"no free policy object", fmt.Errorf("stage: %w: no free policy object for 4 cells until a retired object's pins drain", fullruntime.ErrSharedRetryableRefusal), false},
+		{"kernel retry", fmt.Errorf("revise: %w", fullruntime.ErrSharedRetryableRefusal), false},
+		{"not a drain, message says drain", errors.New("route busy: the route did not drain"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := (nodeClassChange{}).Draining(tc.err); got != tc.draining {
+				t.Fatalf("Draining %v", got)
+			}
+			f := capableFixture(t)
+			if r, err := f.backend.Replace(ctx, f.binding, singlePlan()); err != nil || !r.Committed {
+				t.Fatalf("Strict publication: %+v %v", r, err)
+			}
+			if !f.backend.ExecModeSwitchSupported() {
+				t.Fatal("capable node not supported")
+			}
+			s := f.node.sessions[0]
+			s.publishErr = tc.err
+			r, err := f.backend.Replace(ctx, f.binding, intent(auditPlan()))
+			if r.Committed || !errors.Is(err, tc.err) {
+				t.Fatalf("refusal: %+v %v", r, err)
+			}
+			if got := errors.As(err, new(*sandboxpolicy.ExecModeSwitchDrainingError)); got != tc.draining {
+				t.Fatalf("ExecModeSwitchDrainingError %v: %v", got, err)
+			}
+			if last := s.inputs[len(s.inputs)-1]; !last.AllowClassChange {
+				t.Fatal("switch publication without AllowClassChange")
+			}
+			if rec := f.backend.records[key(f.binding)]; rec.revision != singlePlan().Revision {
+				t.Fatalf("last-good not kept: %q", rec.revision)
+			}
+			s.publishErr = nil
+			if r, err := f.backend.Replace(ctx, f.binding, intent(auditPlan())); err != nil || !r.Committed {
+				t.Fatalf("retry: %+v %v", r, err)
+			}
+		})
+	}
+	// The capability is the started node's: none before a start, none on a
+	// node that does not advertise it.
+	f := newProductFixture(t)
+	if f.backend.ExecModeSwitchSupported() {
+		t.Fatal("supported before the node started")
+	}
+	if _, err := f.backend.Replace(ctx, f.binding, singlePlan()); err != nil {
+		t.Fatal(err)
+	}
+	if f.backend.ExecModeSwitchSupported() {
+		t.Fatal("supported on a node without the capability")
+	}
+}
+
+// Release A: on a capable node an Audit to Strict revision is never sent
+// with AllowClassChange, also when a plan carries the intent: it ends in the
+// Audit to Strict refusal (ExecKeepsAuditError, the controller's
+// ExecModeSwitchRestartRequired) with the live Audit route kept.
+// ErrSharedClassChangeTainted is unreachable (IG runs its census only for a
+// strictward class change it was asked for).
+func TestSharedAuditToStrictNeverAllowed(t *testing.T) {
+	ctx := context.Background()
+	refusal := fmt.Errorf("revision of route slot 1 changes the execution class: %w", fullruntime.ErrSharedClassChange)
+	for _, withIntent := range []bool{false, true} {
+		f := capableFixture(t)
+		if r, err := f.backend.Replace(ctx, f.binding, auditPlan()); err != nil || !r.Committed {
+			t.Fatalf("Audit publication: %+v %v", r, err)
+		}
+		s := f.node.sessions[0]
+		s.compileErr = refusal
+		next := singlePlan()
+		next.ExecClassChange = withIntent
+		if _, err := f.backend.Replace(ctx, f.binding, next); !errors.As(err, new(*sandboxpolicy.ExecKeepsAuditError)) {
+			t.Fatalf("intent %v: %v, want the Audit to Strict refusal", withIntent, err)
+		}
+		for _, in := range s.inputs {
+			if in.AllowClassChange {
+				t.Fatalf("intent %v: AllowClassChange sent", withIntent)
+			}
+		}
+		if rec := f.backend.records[key(f.binding)]; rec.revision != auditPlan().Revision {
+			t.Fatalf("last-good Audit not kept: %q", rec.revision)
+		}
 	}
 }

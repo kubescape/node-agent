@@ -6,6 +6,7 @@ package sandboxpolicy
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -14,9 +15,9 @@ import (
 // exec route is switched in place from Strict to Audit when the product
 // exec engine can change the class of a live route (ExecModeSwitcher) and
 // the exec restart fence can weaken a committed child (it implements
-// execClassWeakenFence). No released product object can yet: the pinned IG
-// reports no capability, so every Strict to Audit edit of a running
-// container keeps today's refusal, reported as ExecModeSwitchUnsupported.
+// execClassWeakenFence). Without either (an older product object, a node
+// without the fence's weaken) a Strict to Audit edit of a running container
+// keeps the refusal, reported as ExecModeSwitchUnsupported.
 // See docs/features/sandbox-policy.md, "Live exec mode switch".
 
 // Ready reasons of the live exec mode switch, in precedence order (highest
@@ -107,6 +108,9 @@ type execSwitch struct {
 // binding; status picks the highest reason (execSwitchStatus).
 type execModeSwitchState struct {
 	reason string
+	// cause names the refusal of an ExecModeSwitching switch in the status
+	// message, so a refusal that persists is never silent.
+	cause string
 }
 
 func (e *execModeSwitchState) Error() string {
@@ -148,9 +152,11 @@ func execSwitchRank(reason string) int {
 }
 
 // execSwitchStatus returns the highest switch reason in err and its message
-// (each distinct reason once, highest first).
+// (each distinct reason once, highest first; ExecModeSwitching with its
+// distinct causes).
 func execSwitchStatus(err error) (string, string) {
 	found := map[string]bool{}
+	var causes []string
 	var walk func(error)
 	walk = func(e error) {
 		switch u := e.(type) {
@@ -158,6 +164,9 @@ func execSwitchStatus(err error) (string, string) {
 			return
 		case *execModeSwitchState:
 			found[u.reason] = true
+			if u.cause != "" && !slices.Contains(causes, u.cause) {
+				causes = append(causes, u.cause)
+			}
 			return
 		case interface{ Unwrap() []error }:
 			for _, inner := range u.Unwrap() {
@@ -178,7 +187,10 @@ func execSwitchStatus(err error) (string, string) {
 			// Unsupported keeps today's message (the keeps-Strict refusal,
 			// or IG's class-change refusal in the error): only the reason
 			// names it.
-			if r != ExecModeSwitchUnsupported {
+			switch {
+			case r == ExecModeSwitching && len(causes) > 0:
+				parts = append(parts, execSwitchingMessage+" ("+strings.Join(causes, "; ")+")")
+			case r != ExecModeSwitchUnsupported:
 				parts = append(parts, (&execModeSwitchState{reason: r}).Error())
 			}
 		}
@@ -346,7 +358,7 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 	case backendErr != nil:
 		report("failed")
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching})
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, cause: backendErr.Error()})
 	}
 	return backendErr
 }

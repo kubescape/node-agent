@@ -258,7 +258,9 @@ var _ sharedAuditFaultEngine = (*SharedEngine)(nil)
 func (e *SharedEngine) decodesSharedAuditFaults() bool { return true }
 
 func newSharedEngine(mode sharedEngineMode, start func(context.Context) (sharedNode, error), onError func(error)) *SharedEngine {
-	return &SharedEngine{mode: mode, start: start, onError: onError, instances: map[*sharedInstance]struct{}{}, cgroups: map[uint64]*sharedInstance{}, retired: map[retiredScope]struct{}{}, now: time.Now, classChange: pinnedClassChange{}}
+	e := &SharedEngine{mode: mode, start: start, onError: onError, instances: map[*sharedInstance]struct{}{}, cgroups: map[uint64]*sharedInstance{}, retired: map[retiredScope]struct{}{}, now: time.Now}
+	e.classChange = nodeClassChange{engine: e}
+	return e
 }
 
 func (e *SharedEngine) report(err error) {
@@ -954,6 +956,8 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	switching := plan.ExecClassChange && classChange != nil && classChange.Supported() &&
 		sandboxpolicy.ExecPlanAuditOnly(plan) && !sandboxpolicy.ExecPlanAuditOnly(i.plan)
 	if switching {
+		// Never strictward (plan Audit-only, frozen class Strict), so IG never
+		// runs its census and ErrSharedClassChangeTainted cannot arrive.
 		classChange.Allow(&input)
 	}
 	retriedGate := false
@@ -1533,6 +1537,8 @@ func (n *realSharedNode) Bind(ctx context.Context, c fullruntime.SharedBindingCo
 }
 
 func (n *realSharedNode) StopNode(ctx context.Context) error { return n.node.StopNode(ctx) }
+
+func (n *realSharedNode) SupportsClassChange() bool { return n.node.SupportsClassChange() }
 
 func (n *realSharedNode) Ready() error {
 	gc, err := n.context()

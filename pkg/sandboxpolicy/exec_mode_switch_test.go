@@ -29,6 +29,9 @@ type switchRoutes struct {
 	drains    int
 	// intents records each Replace's intent, in order.
 	intents []bool
+	// refuse, when set, refuses a switch publication before any commit
+	// (a retryable IG refusal that is not a drain).
+	refuse error
 }
 
 func (r *switchRoutes) ExecModeSwitchSupported() bool { return r.supported }
@@ -38,11 +41,18 @@ func (r *switchRoutes) Replace(ctx context.Context, b Binding, plan Plan) (Repla
 	key := bindingKey(b)
 	class := probeExecClass(Plan{Policies: execPolicies(plan)})
 	if live, ok := r.class[key]; ok && live == "strict" && class == "audit" && plan.ExecClassChange && r.supported {
+		if r.refuse != nil {
+			return ReplaceResult{}, r.refuse
+		}
 		if r.drains > 0 {
 			r.drains--
 			return ReplaceResult{}, &ExecModeSwitchDrainingError{Err: errSwitchDraining}
 		}
 		r.class[key] = class // IG accepts the class change
+	}
+	if live, ok := r.class[key]; ok && live == "audit" && class == "strict" {
+		// The engine's Audit to Strict refusal (release A never asks IG).
+		return ReplaceResult{}, &ExecKeepsAuditError{Err: errRouteClassChange}
 	}
 	return r.igRoutes.Replace(ctx, b, plan)
 }
@@ -376,11 +386,11 @@ func TestExecModeSwitchStatusPrecedence(t *testing.T) {
 		failure error
 		want    string
 	}{
-		{"draining over switching", errors.Join(&execModeSwitchState{ExecModeSwitching}, &execModeSwitchState{ExecModeSwitchDraining}), ExecModeSwitchDraining},
-		{"draining over unsupported", errors.Join(&execModeSwitchState{ExecModeSwitchUnsupported}, &execModeSwitchState{ExecModeSwitchDraining}), ExecModeSwitchDraining},
-		{"restart required over draining", errors.Join(keepsAudit, &execModeSwitchState{ExecModeSwitchDraining}), ExecModeSwitchRestartRequired},
-		{"interrupted over restart required", errors.Join(keepsAudit, &execModeSwitchState{ExecModeSwitchInterrupted}), ExecModeSwitchInterrupted},
-		{"switching over NotReady", errors.Join(errors.New("publish failed"), &execModeSwitchState{ExecModeSwitching}), ExecModeSwitching},
+		{"draining over switching", errors.Join(&execModeSwitchState{reason: ExecModeSwitching}, &execModeSwitchState{reason: ExecModeSwitchDraining}), ExecModeSwitchDraining},
+		{"draining over unsupported", errors.Join(&execModeSwitchState{reason: ExecModeSwitchUnsupported}, &execModeSwitchState{reason: ExecModeSwitchDraining}), ExecModeSwitchDraining},
+		{"restart required over draining", errors.Join(keepsAudit, &execModeSwitchState{reason: ExecModeSwitchDraining}), ExecModeSwitchRestartRequired},
+		{"interrupted over restart required", errors.Join(keepsAudit, &execModeSwitchState{reason: ExecModeSwitchInterrupted}), ExecModeSwitchInterrupted},
+		{"switching over NotReady", errors.Join(errors.New("publish failed"), &execModeSwitchState{reason: ExecModeSwitching}), ExecModeSwitching},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _, _, _ := setup(t, execPolicy("exec", api.ModeAudit))
@@ -394,11 +404,11 @@ func TestExecModeSwitchStatusPrecedence(t *testing.T) {
 	c, _, _, _ := setup(t, execPolicy("exec", api.ModeAudit))
 	c.options.EnforcementUnavailable = &EnforcementUnavailableError{Section: "exec", Reason: "NoBPFLSM", Detail: "no BPF LSM"}
 	p := parsePolicy(mustUnstructured(t, execPolicy("exec", api.ModeAudit)))
-	if got := c.report(p, &execModeSwitchState{ExecModeSwitchInterrupted}).Status.Conditions[0]; got.Reason != "NoBPFLSM" {
+	if got := c.report(p, &execModeSwitchState{reason: ExecModeSwitchInterrupted}).Status.Conditions[0]; got.Reason != "NoBPFLSM" {
 		t.Fatalf("node-wide cause: %+v", got)
 	}
 	// Another unconfirmed cause keeps ProtectionUnconfirmed.
-	other := errors.Join(&protectionError{errors.New("health check failed")}, &execModeSwitchState{ExecModeSwitchInterrupted})
+	other := errors.Join(&protectionError{errors.New("health check failed")}, &execModeSwitchState{reason: ExecModeSwitchInterrupted})
 	c.options.EnforcementUnavailable = nil
 	if got := c.report(p, other).Status.Conditions[0]; got.Reason != "ProtectionUnconfirmed" {
 		t.Fatalf("unconfirmed by another cause: %+v", got)
@@ -496,5 +506,68 @@ func TestExecModeSwitchHoldDuringPendingWeaken(t *testing.T) {
 	heldPlanOf(t, routes.plans[key])
 	if !slices.Equal(sr.intents, []bool{true}) || !slices.Equal(fence.weakened, []string{key}) || routes.withdrawals != 0 {
 		t.Fatalf("intents %v weakened %v withdrawals %d", sr.intents, fence.weakened, routes.withdrawals)
+	}
+}
+
+// Release A: an Audit to Strict edit on a node that supports the switch
+// (capable engine, fence with the weaken) never carries the switch intent,
+// so the engine never asks IG for the class change; the edit ends in #1281's
+// ExecModeSwitchRestartRequired with the live Audit route kept.
+func TestExecModeSwitchAuditToStrictStaysRefused(t *testing.T) {
+	c, routes, writer, client, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeAudit))
+	sr := &switchRoutes{igRoutes: routes, supported: true}
+	c.backend = sr
+	c.options.ExecFence = &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend}, weaken: true, strict: map[string]bool{}}
+	b := binding()
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	updatePolicy(t, client, execPolicy("exec", api.ModeEnforce))
+	for range 2 {
+		if err := c.Refresh(t.Context(), discover(b)); !errors.Is(err, ErrExecKeepsAudit) {
+			t.Fatalf("refusal: %v", err)
+		}
+	}
+	if slices.Contains(sr.intents, true) || len(sr.intents) != 3 {
+		t.Fatalf("intents %v, want none", sr.intents)
+	}
+	if _, ok := c.execSwitches[bindingKey(b)]; ok || routes.class[bindingKey(b)] != "audit" {
+		t.Fatalf("switch record %v, class %q", c.execSwitches, routes.class[bindingKey(b)])
+	}
+	if ready := writer.reports["exec"].Status.Conditions[0]; ready.Reason != ExecModeSwitchRestartRequired {
+		t.Fatalf("Ready %+v", ready)
+	}
+}
+
+// A retryable IG refusal that is not a drain (no free policy object) and
+// persists is never silent: each refresh keeps the last-good Strict route,
+// reports ExecModeSwitching with the refusal in the message, and counts
+// "failed"; the switch commits once the refusal clears.
+func TestExecModeSwitchPersistentRefusal(t *testing.T) {
+	s := switchSetup(t, true, true)
+	key := bindingKey(s.b)
+	refusal := errors.New("stage: retryable refusal (in-flight claims or pins): no free policy object for 4 cells")
+	s.routes.refuse = refusal
+	for range 2 {
+		if err := s.c.Refresh(t.Context(), discover(s.b)); !errors.Is(err, refusal) {
+			t.Fatalf("refusal not reported: %v", err)
+		}
+		ready := s.ready()
+		if ready.Status != metav1.ConditionFalse || ready.Reason != ExecModeSwitching || !strings.Contains(ready.Message, "no free policy object") || !strings.Contains(ready.Message, execSwitchingMessage) {
+			t.Fatalf("Ready %+v", ready)
+		}
+		if s.routes.class[key] != "strict" {
+			t.Fatalf("last-good Strict not kept: %q", s.routes.class[key])
+		}
+	}
+	if want := []string{"strict_to_audit/failed", "strict_to_audit/failed"}; !slices.Equal(s.metrics.results, want) {
+		t.Fatalf("metrics %v, want %v", s.metrics.results, want)
+	}
+	s.routes.refuse = nil
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil {
+		t.Fatal(err)
+	}
+	if ready := s.ready(); ready.Status != metav1.ConditionTrue || s.routes.class[key] != "audit" {
+		t.Fatalf("after the refusal cleared: Ready %+v class %q", ready, s.routes.class[key])
 	}
 }

@@ -12,7 +12,7 @@ import (
 )
 
 // weakenFenceFake is a fence with restartfence's CommitClassWeaken (IG
-// kubescape/inspektor-gadget#75), which the pinned IG lacks.
+// kubescape/inspektor-gadget#75); runtimeFenceFake alone has none.
 type weakenFenceFake struct {
 	*runtimeFenceFake
 	weakenErr error
@@ -118,8 +118,8 @@ func TestExecFenceStrictToAuditSwitch(t *testing.T) {
 	}
 }
 
-// Today's refusal stays without the intent, without CommitClassWeaken (the
-// pinned IG) and without this agent's Strict custody (a previous agent's
+// Today's refusal stays without the intent, without CommitClassWeaken (a fence
+// kernel without it) and without this agent's Strict custody (a previous agent's
 // route after a restart): the child stays Strict and BeforeReplace refuses
 // with ErrExecFenceKeepsStrict.
 func TestExecFenceStrictToAuditRefusedWithoutSwitch(t *testing.T) {
