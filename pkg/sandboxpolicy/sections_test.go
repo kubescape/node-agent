@@ -1442,3 +1442,36 @@ func TestSectionBackendRetriesExecCleanupOnHTTPOnlyPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A pending exec cleanup survives a held withdrawal of the binding's other
+// sections and is retried by the next ordinary withdrawal (SUB-10631
+// review).
+func TestSectionBackendKeepsPendingExecCleanup(t *testing.T) {
+	ctx := context.Background()
+	execPolicy := CompiledPolicy{Identity: PolicyIdentity{UID: "e"}, Revision: "e", Exec: api.ExecSection{Default: api.ActionDeny}}
+	netPolicy := CompiledPolicy{Identity: PolicyIdentity{UID: "n"}, Revision: "n", Network: networkPlan()}
+	plan := func(policies ...CompiledPolicy) Plan { return Plan{Revision: digest(policies), Policies: policies} }
+	b := Binding{ContainerID: "c"}
+	setup := func() (*fakeBackend, *SectionBackend) {
+		exec, network := &fakeBackend{plans: map[string]Plan{}}, &fakeBackend{plans: map[string]Plan{}}
+		s, _ := NewSectionBackend(exec, nil, nil)
+		s.WithNetwork(network, nil)
+		if _, err := s.Replace(ctx, b, plan(execPolicy, netPolicy)); err != nil {
+			t.Fatal(err)
+		}
+		return exec, s
+	}
+
+	exec, s := setup()
+	exec.withdrawPostCommit = true
+	if _, err := s.Replace(ctx, b, plan(netPolicy)); err == nil {
+		t.Fatal("exec cleanup error not reported")
+	}
+	exec.withdrawPostCommit = false
+	if r, err := s.WithdrawHoldingExec(ctx, b, errors.New("census held")); err == nil || r.Committed || exec.withdrawals != 1 {
+		t.Fatalf("held withdraw: %+v %v, %d exec withdrawals", r, err, exec.withdrawals)
+	}
+	if r, err := s.Withdraw(ctx, b); err != nil || !r.Committed || exec.withdrawals != 2 {
+		t.Fatalf("withdraw: %+v %v, %d exec withdrawals", r, err, exec.withdrawals)
+	}
+}

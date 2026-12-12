@@ -1074,12 +1074,15 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 		}
 		return r, err
 	}
+	// A cleanup error is the caller's to retry (the exec hold retries its
+	// withdrawal, retryHeldFence); a clean withdrawal ends a pending one.
 	if old, exists := s.active[k]; exists {
 		old = s.normalize(old)
 		if old.execOnly() {
 			delete(s.active, k)
 		} else {
 			old.exec, old.revision, old.execMappingsNotEnforceable = Plan{}, "", false
+			old.execCleanup = old.execCleanup && err != nil
 			s.active[k] = old
 		}
 	}
@@ -1108,16 +1111,19 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	if old.execOnly() {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
 		if held != nil {
-			return WithdrawResult{ProtectionUnconfirmed: old.exec.Revision != ""}, fmt.Errorf("exec section: %w", held)
+			return WithdrawResult{ProtectionUnconfirmed: old.exec.Revision != "" || old.execCleanup}, fmt.Errorf("exec section: %w", held)
 		}
 		r, err := s.exec.Withdraw(ctx, binding)
-		if r.Committed {
+		switch {
+		case r.Committed && err != nil:
+			s.active[k] = s.normalize(sectionPlans{execCleanup: true}) // retried by the next call
+		case r.Committed:
 			delete(s.active, k)
 		}
 		return r, err
 	}
 	e, eerr := WithdrawResult{Committed: true}, error(nil)
-	if held != nil && old.exec.Revision != "" {
+	if held != nil && (old.exec.Revision != "" || old.execCleanup) {
 		e, eerr = WithdrawResult{ProtectionUnconfirmed: true}, fmt.Errorf("exec section: %w", held)
 	} else if held == nil {
 		e, eerr = s.exec.Withdraw(ctx, binding)
@@ -1125,10 +1131,13 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	result := WithdrawResult{Committed: e.Committed, ProtectionUnconfirmed: e.ProtectionUnconfirmed}
 	errs := []error{eerr}
 	left := s.normalize(sectionPlans{})
-	if !e.Committed {
-		left.exec, left.execMappingsNotEnforceable = old.exec, old.execMappingsNotEnforceable
-	}
 	someCommitted, cleanup := e.Committed, false
+	switch {
+	case !e.Committed:
+		left.exec, left.execMappingsNotEnforceable, left.execCleanup = old.exec, old.execMappingsNotEnforceable, old.execCleanup
+	case eerr != nil:
+		left.execCleanup, cleanup = true, true
+	}
 	sectionFailed := make([]bool, len(s.sections))
 	defer func() { s.track(k, sectionFailed) }()
 	for i, sec := range s.sections {
