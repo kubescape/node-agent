@@ -1,0 +1,233 @@
+package igbackend
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+)
+
+// invGuard models the exec restart fence behind FullBackend for the live
+// switch invariants (docs/features/sandbox-policy.md, "Live switch
+// invariants"): it records each guard call against the publications IG
+// compiled so far, and the route class the fence would hold (R1).
+type invGuard struct {
+	inputs func() int
+	// keep: the class-change guard keeps the handover (the census prepared
+	// the switch); false drops it (refence). classErr refuses instead.
+	keep     bool
+	classErr error
+	events   []invEvent
+	// routeAudit, unknownAudit: the fence's custody (NativeCommitted Audit,
+	// NativeOutcomeUnknown) while the child is Strict: the route may be
+	// Audit (R1).
+	routeAudit, unknownAudit bool
+	committed                []bool
+	violations               []string
+}
+
+type invEvent struct {
+	kind   string // "change" (refence), "class" (class-change guard)
+	kept   bool
+	inputs int // publications compiled before the call
+}
+
+func (g *invGuard) mayBeAudit() bool { return g.routeAudit || g.unknownAudit }
+
+func (g *invGuard) BeforeNativeChange(context.Context, sandboxpolicy.Binding) error {
+	if g.mayBeAudit() {
+		g.violations = append(g.violations, "R1: refence while the route may be Audit")
+	}
+	g.events = append(g.events, invEvent{kind: "change", inputs: g.inputs()})
+	return nil
+}
+
+// BeforeNativeUpdate is the fence's contract for an update (R1): no
+// refence while the route may be Audit, a refusal instead.
+func (g *invGuard) BeforeNativeUpdate(ctx context.Context, b sandboxpolicy.Binding) error {
+	if g.mayBeAudit() {
+		g.events = append(g.events, invEvent{kind: "refused", inputs: g.inputs()})
+		return errors.New("refence refused: the route may be Audit")
+	}
+	return g.BeforeNativeChange(ctx, b)
+}
+
+func (g *invGuard) BeforeNativeClassChange(ctx context.Context, b sandboxpolicy.Binding, _ string) (bool, error) {
+	if g.classErr != nil {
+		g.events = append(g.events, invEvent{kind: "refused", inputs: g.inputs()})
+		return false, g.classErr
+	}
+	if !g.keep {
+		return false, g.BeforeNativeUpdate(ctx, b)
+	}
+	g.events = append(g.events, invEvent{kind: "class", kept: true, inputs: g.inputs()})
+	return true, nil
+}
+
+func (g *invGuard) NativeCommitted(_ sandboxpolicy.Binding, audit bool) {
+	g.routeAudit, g.unknownAudit = audit, false
+	g.committed = append(g.committed, audit)
+}
+
+func (g *invGuard) NativeOutcomeUnknown(sandboxpolicy.Binding) { g.unknownAudit = true }
+
+// TestPublicationInvariants drives every cell of the publication table
+// (sharedengine.go, publishLocked) through FullBackend and the shared
+// engine, and checks on each cell the rules this layer owns:
+//
+//   - R1: no refence while the fence's custody says the route may be Audit.
+//   - R2: a publication asks AllowClassChange only after the class-change
+//     guard kept the handover in the same Replace, with no refence since.
+//   - R5: NativeCommitted reports the class of the plan that committed,
+//     and only on a commit.
+//   - R6: a definite refusal leaves IG's route, the engine's live
+//     generation and its pending publication as before the attempt (a
+//     first publication stays pending by design); an unknown outcome
+//     stays pending.
+func TestPublicationInvariants(t *testing.T) {
+	definite := fmt.Errorf("revise: stage: %w: no free policy object", fullruntime.ErrSharedRetryableRefusal)
+	unknown := fmt.Errorf("revise: %w", context.DeadlineExceeded)
+	outcomes := []struct {
+		name string
+		err  error
+	}{{"committed", nil}, {"definite", definite}, {"drain", fmt.Errorf("%w (%w)", errFakeDraining, fullruntime.ErrSharedRevisionDraining)}, {"unknown", unknown}}
+	type cell struct {
+		context   string // first, update, resume, abort
+		switching bool
+		outcome   string
+		err       error
+		keep      bool  // the class-change guard keeps the handover
+		classErr  error // the class-change guard refuses
+	}
+	var cells []cell
+	for _, o := range outcomes {
+		cells = append(cells, cell{"first", false, o.name, o.err, true, nil})
+		for _, ctxName := range []string{"update", "resume", "abort"} {
+			for _, sw := range []bool{false, true} {
+				if ctxName == "abort" && !sw {
+					continue // a superseded switch is aborted by a newer switch revision
+				}
+				cells = append(cells, cell{ctxName, sw, o.name, o.err, true, nil})
+			}
+		}
+		// The census did not prepare the switch: the guard drops the
+		// handover (a refence), or refuses (no prepared classification).
+		cells = append(cells, cell{"update", true, o.name + "/guard-dropped", o.err, false, nil},
+			cell{"resume", true, o.name + "/guard-dropped", o.err, false, nil},
+			cell{"update", true, o.name + "/guard-refused", o.err, false, errors.New("no prepared classification")})
+	}
+	for _, c := range cells {
+		t.Run(fmt.Sprintf("%s/switch=%v/%s", c.context, c.switching, c.outcome), func(t *testing.T) {
+			ctx := context.Background()
+			f, _ := switchFixture(t, true)
+			g := &invGuard{keep: true, inputs: func() int {
+				if len(f.node.sessions) == 0 {
+					return 0
+				}
+				return len(f.node.sessions[0].inputs)
+			}}
+			if err := f.backend.SetNativeChangeGuard(g); err != nil {
+				t.Fatal(err)
+			}
+			plan := singlePlan()
+			if c.context == "first" {
+				attach := f.node.onBind
+				f.node.onBind = func(s *fakeSharedSession) { attach(s); s.publishErr = c.err }
+			} else {
+				if r, err := f.backend.Replace(ctx, f.binding, plan); err != nil || !r.Committed {
+					t.Fatalf("Strict publication: %+v %v", r, err)
+				}
+				plan.Revision += "-next"
+				if c.switching {
+					plan = intent(auditPlan())
+				}
+				if c.context == "resume" || c.context == "abort" {
+					f.node.sessions[0].publishErr = unknown
+					if _, err := f.backend.Replace(ctx, f.binding, plan); !errors.Is(err, sandboxpolicy.ErrPublicationPending) {
+						t.Fatalf("setup unknown outcome: %v", err)
+					}
+					if c.context == "abort" {
+						plan.Revision += "-newer"
+					}
+				}
+				f.node.sessions[0].publishErr = c.err
+			}
+			g.keep, g.classErr = c.keep, c.classErr
+			g.events, g.committed, g.violations = nil, nil, nil
+			var routeBefore, genBefore, pendBefore uint64
+			startInputs := g.inputs()
+			rec := f.backend.records[key(f.binding)]
+			if rec != nil {
+				routeBefore, genBefore, pendBefore = f.node.sessions[0].route, rec.instance.Generation(), rec.instance.PendingGeneration()
+			}
+
+			r, err := f.backend.Replace(ctx, f.binding, plan)
+
+			rec = f.backend.records[key(f.binding)]
+			s := f.node.sessions[0]
+			// R1 (the guard model records violations).
+			for _, v := range g.violations {
+				t.Errorf("%s (err %v)", v, err)
+			}
+			// R2.
+			for j := startInputs; j < len(s.inputs); j++ {
+				if !s.inputs[j].AllowClassChange {
+					continue
+				}
+				var last *invEvent
+				for i := range g.events {
+					if g.events[i].inputs <= j {
+						last = &g.events[i]
+					}
+				}
+				if last == nil || last.kind != "class" || !last.kept {
+					t.Errorf("R2: publication %d asked AllowClassChange after guard event %+v", j, last)
+				}
+			}
+			// R5.
+			if r.Committed {
+				audit := sandboxpolicy.ExecPlanAuditOnly(plan)
+				if len(g.committed) != 1 || g.committed[0] != audit {
+					t.Errorf("R5: committed %v, NativeCommitted %v, want [%v]", r.Committed, g.committed, audit)
+				}
+			} else if len(g.committed) != 0 {
+				t.Errorf("R5: NativeCommitted %v without a commit", g.committed)
+			}
+			// R6.
+			if rec == nil {
+				return
+			}
+			pending := rec.instance.PendingGeneration()
+			switch {
+			case r.Committed:
+			case len(s.inputs) == startInputs:
+				// Nothing was published (the guard refused): nothing moved.
+				if s.route != routeBefore || pending != pendBefore {
+					t.Errorf("R6: refused before publishing, state moved: route %d->%d pending %d->%d", routeBefore, s.route, pendBefore, pending)
+				}
+			case c.err == unknown:
+				if pending == 0 {
+					t.Errorf("R6: unknown outcome not pending (err %v)", err)
+				}
+			case c.context == "first":
+				// By design: a refused first publication stays pending so
+				// the binding is kept (IG refuses the cgroup's rebind).
+			case c.context == "abort":
+				// The superseded unknown was aborted (its outcome stays
+				// unknown to the fence); the refused newer attempt leaves
+				// IG's route as it was.
+				if s.route != routeBefore || pending != 0 {
+					t.Errorf("R6: abort then refusal: route %d->%d pending %d", routeBefore, s.route, pending)
+				}
+			default:
+				if s.route != routeBefore || rec.instance.Generation() != genBefore || pending != pendBefore {
+					t.Errorf("R6: refusal moved state: route %d->%d generation %d->%d pending %d->%d (err %v)",
+						routeBefore, s.route, genBefore, rec.instance.Generation(), pendBefore, pending, err)
+				}
+			}
+		})
+	}
+}

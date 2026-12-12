@@ -35,6 +35,9 @@ type switchRoutes struct {
 	// refuse, when set, refuses a switch publication before any commit
 	// (a retryable IG refusal that is not a drain).
 	refuse error
+	// refuseUnconfirmed: the refusal also reports the binding unconfirmed
+	// (the backend's guard dropped the handover, a lock timeout).
+	refuseUnconfirmed bool
 }
 
 func (r *switchRoutes) ExecModeSwitchSupported() bool { return r.supported }
@@ -45,7 +48,7 @@ func (r *switchRoutes) Replace(ctx context.Context, b Binding, plan Plan) (Repla
 	class := probeExecClass(Plan{Policies: execPolicies(plan)})
 	if live, ok := r.class[key]; ok && live == "strict" && class == "audit" && plan.ExecClassChange && r.supported {
 		if r.refuse != nil {
-			return ReplaceResult{}, r.refuse
+			return ReplaceResult{ProtectionUnconfirmed: r.refuseUnconfirmed}, r.refuse
 		}
 		if r.drains > 0 {
 			r.drains--
@@ -83,6 +86,17 @@ type switchFence struct {
 	// unknown: the fence could not read the child (Snapshot or ReadPod
 	// failed): its refusal is ExecFenceKeepsStrictError{Unknown: true}.
 	unknown bool
+	// lastMove: each binding's last VerifyAndMove result (R3).
+	lastMove map[string]error
+	// onRefence, when set, sees each Refence (R1).
+	onRefence func(key string)
+}
+
+func (f *switchFence) Refence(ctx context.Context, b Binding) error {
+	if f.onRefence != nil {
+		f.onRefence(bindingKey(b))
+	}
+	return f.reconcileFenceProbe.Refence(ctx, b)
 }
 
 func (f *switchFence) ClassWeakenSupported() bool { return f.weaken }
@@ -114,6 +128,15 @@ func (f *switchFence) BeforeReplace(ctx context.Context, b Binding, revision str
 }
 
 func (f *switchFence) VerifyAndMove(ctx context.Context, b Binding, revision string) error {
+	err := f.verifyAndMove(ctx, b, revision)
+	if f.lastMove == nil {
+		f.lastMove = map[string]error{}
+	}
+	f.lastMove[bindingKey(b)] = err
+	return err
+}
+
+func (f *switchFence) verifyAndMove(ctx context.Context, b Binding, revision string) error {
 	switching, _ := f.switching(b, revision)
 	if err := f.reconcileFenceProbe.VerifyAndMove(ctx, b, revision); err != nil {
 		return err

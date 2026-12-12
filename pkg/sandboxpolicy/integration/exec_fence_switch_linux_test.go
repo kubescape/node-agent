@@ -157,10 +157,12 @@ func TestExecFenceStrictToAuditRefusedWithoutSwitch(t *testing.T) {
 			if !errors.As(err, &kept) || kept.Bound != tc.wantBound {
 				t.Fatalf("BeforeReplace: %v, want keeps-Strict (bound %v)", err, tc.wantBound)
 			}
-			// Without a switching binding the class-change guard refences
-			// as every other native change does.
-			if _, err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil || len(f.sealed) != 1 {
-				t.Fatalf("class-change guard on a non-switching binding: err %v refenced %v", err, f.sealed)
+			// The class-change guard refuses the publication with the same
+			// refusal and no refence: an intent publication next to a
+			// refenced child could switch the route to Audit over a child
+			// bound to no route.
+			if kept, err := m.BeforeNativeClassChange(t.Context(), b, "a1"); kept || !errors.Is(err, sandboxpolicy.ErrExecFenceKeepsStrict) || len(f.sealed) != 0 {
+				t.Fatalf("class-change guard on a non-switching binding: kept %v err %v refenced %v", kept, err, f.sealed)
 			}
 		})
 	}
@@ -178,10 +180,12 @@ func TestExecFenceSwitchingBindingOtherNativeChangeRefences(t *testing.T) {
 	if err := m.BeforeNativeChange(t.Context(), b); err != nil || len(f.sealed) != 1 || f.sealed[0] != child {
 		t.Fatalf("BeforeNativeChange: err %v refenced %v", err, f.sealed)
 	}
-	// Another revision than the prepared one is not the switch either.
+	// Another revision than the prepared one is not the switch either: the
+	// class-change guard refuses it (no prepared classification), without
+	// a refence and without keeping a handover.
 	f.sealed = nil
-	if _, err := m.BeforeNativeClassChange(t.Context(), b, "other"); err != nil || len(f.sealed) != 1 {
-		t.Fatalf("class-change guard for another revision: err %v refenced %v", err, f.sealed)
+	if kept, err := m.BeforeNativeClassChange(t.Context(), b, "other"); kept || err == nil || len(f.sealed) != 0 {
+		t.Fatalf("class-change guard for another revision: kept %v err %v refenced %v", kept, err, f.sealed)
 	}
 }
 
@@ -440,5 +444,45 @@ func TestExecFenceStrictEditWhileSwitchOutcomeUnknown(t *testing.T) {
 	m.NativeCommitted(b, false) // the resume found the Strict route
 	if m.routeAudit(fenceBindingID(b)) {
 		t.Fatal("route still possibly Audit after a known Strict commit")
+	}
+}
+
+// R1 ("Live switch invariants"): the fence never refences a Strict child
+// while its route may be Audit, for any native update that reaches it: an
+// update of the route (BeforeNativeUpdate, also on the native-only path
+// that skips BeforeReplace) or a class-change publication the census did not
+// prepare as a switch (BeforeNativeClassChange). States: the switch
+// committed Audit with the weaken pending, and a switch publication of
+// unknown outcome. The update is refused instead.
+func TestFenceInvariantR1(t *testing.T) {
+	for _, state := range []string{"committed audit, weaken pending", "unknown outcome"} {
+		for _, call := range []string{"update", "class change not prepared as switch"} {
+			t.Run(state+"/"+call, func(t *testing.T) {
+				m, f, _, b, _ := liveStrictFence(t, true)
+				audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
+				if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+					t.Fatal(err)
+				}
+				if state == "unknown outcome" {
+					m.NativeOutcomeUnknown(b)
+				} else {
+					m.NativeCommitted(b, true)
+				}
+				var err error
+				if call == "update" {
+					err = m.BeforeNativeUpdate(t.Context(), b)
+				} else {
+					// An Audit plan without the intent: classified, not switching.
+					plain := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeAudit, "a2"), Known: true, Scope: true}
+					if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{plain}); err != nil {
+						t.Fatal(err)
+					}
+					_, err = m.BeforeNativeClassChange(t.Context(), b, "a2")
+				}
+				if err == nil || len(f.sealed) != 0 {
+					t.Fatalf("R1: err %v refenced %v, want a refusal and no refence", err, f.sealed)
+				}
+			})
+		}
 	}
 }

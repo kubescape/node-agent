@@ -943,6 +943,10 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 // provenance for program, stages route->backend generation and publishes.
 // A stale compilation is dropped and recompiled (bounded).
 //
+// Every cell keeps the live switch invariants R1 to R7
+// (docs/features/sandbox-policy.md, "Live switch invariants"), checked by
+// TestPublicationInvariants here and TestInvariants in the controller.
+//
 // Publication table. One attempt's outcome:
 //   - committed: PublishCompiled succeeded.
 //   - definite: refused before any commit (a stale compilation, any
@@ -985,6 +989,18 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 //	                                                                                            or first: nothing committed)
 //	-          abort       dropped (AbortPending)              Abort    maybeAudit stays: the  guard of the new plan (a switch
 //	                                                                     outcome stays unknown  keeps the handover)
+//
+// Guard rows (FullBackend, before any attempt; R1, R2):
+//
+//	guard                       context        publication                         fence
+//	kept the handover           update/resume  with the intent (AllowClassChange)  handover kept
+//	dropped it (refenced)       update         without the intent: IG refuses the  refenced: ProtectionUnconfirmed
+//	                                           class change, the route stays
+//	dropped it (refenced)       resume         refused, not resumed (the pending   refenced: ProtectionUnconfirmed
+//	                                           publication carries the intent)
+//	refused (no prepared        any            none (ProtectionUnconfirmed)        no refence
+//	classification; the route
+//	may be Audit, R1)
 //
 // The fence column is FullBackend's: a guard that refenced the child for an
 // attempt that does not commit reports the binding unconfirmed. maybeAudit

@@ -89,7 +89,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			if installed.execMappingsNotEnforceable {
 				mappingsUnjudged++
 			}
-			if installed.execWeakenPending && !installed.protectionUnconfirmed && compiled.Exec.Default != "" {
+			if installed.execWeakenPending && compiled.Exec.Default != "" {
 				weakenPending++
 				if !slices.Contains(weakenCauses, installed.execWeakenCause) {
 					weakenCauses = append(weakenCauses, installed.execWeakenCause)
@@ -97,7 +97,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			}
 			if installed.protectionUnconfirmed {
 				unconfirmed = true
-				unconfirmedOther = unconfirmedOther || !installed.execKeepsAudit
+				unconfirmedOther = unconfirmedOther || !installed.execKeepsAudit && !installed.execKeepsStrict
 				continue
 			}
 			count(compiled, "exact")

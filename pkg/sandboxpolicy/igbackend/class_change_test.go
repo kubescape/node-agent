@@ -67,7 +67,8 @@ type fakeClassChange struct {
 }
 
 func (f *fakeClassChange) Supported() bool { return f.supported }
-func (f *fakeClassChange) Allow(*fullruntime.SharedBindingPolicy) {
+func (f *fakeClassChange) Allow(p *fullruntime.SharedBindingPolicy) {
+	p.AllowClassChange = true // as nodeClassChange: the input asks IG
 	f.allowed++
 	if s := f.session(); s != nil && errors.Is(s.compileErr, fullruntime.ErrSharedClassChange) {
 		s.compileErr = nil

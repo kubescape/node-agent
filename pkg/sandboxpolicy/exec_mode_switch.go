@@ -124,9 +124,34 @@ type execModeSwitchState struct {
 	// unknown: the switch publication's outcome is unknown (IG may run
 	// Audit already), so the message claims no Strict route.
 	unknown bool
-	// held: the binding's live route is the exec hold's allow-all route,
-	// so the message claims no Strict enforcement.
-	held bool
+	// route: what serves the binding while the switch waits, so the
+	// message claims Strict enforcement only for a confirmed Strict route
+	// (R4): "" the last-good Strict route, routeHeld the exec hold's
+	// allow-all route, routeUnconfirmed a binding whose protection is
+	// unconfirmed (a refenced child, a partial commit, a held census).
+	route string
+}
+
+const (
+	routeHeld        = "held"
+	routeUnconfirmed = "unconfirmed"
+)
+
+// switchRoutes orders the route variants of one reason in the message.
+var switchRouteOrder = []string{"", routeHeld, routeUnconfirmed}
+
+// execSwitchMessages: the message of each waiting reason per route variant.
+var execSwitchMessages = map[string]map[string]string{
+	ExecModeSwitching: {
+		"":               execSwitchingMessage,
+		routeHeld:        execSwitchHeldMessage,
+		routeUnconfirmed: execSwitchUnconfirmedMessage,
+	},
+	ExecModeSwitchDraining: {
+		"":               execSwitchDrainingMessage,
+		routeHeld:        execSwitchHeldDrainingMessage,
+		routeUnconfirmed: execSwitchUnconfirmedDrainingMessage,
+	},
 }
 
 func (e *execModeSwitchState) Error() string {
@@ -134,20 +159,14 @@ func (e *execModeSwitchState) Error() string {
 	case ExecModeSwitchInterrupted:
 		return execSwitchInterruptedMessage
 	case ExecModeSwitchDraining:
-		if e.held {
-			return execSwitchHeldDrainingMessage
-		}
-		return execSwitchDrainingMessage
+		return execSwitchMessages[ExecModeSwitchDraining][e.route]
 	case ExecModeSwitchUnsupported:
 		return execSwitchUnsupportedMessage
 	}
 	if e.unknown {
 		return execSwitchUnknownMessage
 	}
-	if e.held {
-		return execSwitchHeldMessage
-	}
-	return execSwitchingMessage
+	return execSwitchMessages[ExecModeSwitching][e.route]
 }
 
 // ErrPublicationPending marks a native publication whose outcome is
@@ -156,14 +175,16 @@ func (e *execModeSwitchState) Error() string {
 var ErrPublicationPending = errors.New("publication outcome unknown, finalized at the next refresh")
 
 const (
-	execSwitchInterruptedMessage  = "exec restart fence is still Strict for this container and this agent cannot change it; restart the container to apply Audit"
-	execSwitchDrainingMessage     = "switching exec from Strict to Audit: execs of the old revision were still in flight; last-good Strict exec policy enforced, retried at the next refresh"
-	execSwitchUnsupportedMessage  = "this node's exec engine cannot switch a running container from Strict to Audit; it keeps its Strict exec policy until it restarts"
-	execSwitchUnknownMessage      = "switching exec from Strict to Audit: the publication's outcome is unknown (the exec policy is Strict or Audit), finalized at the next refresh"
-	execSwitchingMessage          = "switching exec from Strict to Audit did not commit; last-good Strict exec policy enforced, retried at the next refresh"
-	execSwitchHeldMessage         = "switching exec from Strict to Audit did not commit; the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh"
-	execSwitchHeldDrainingMessage = "switching exec from Strict to Audit: execs of the old revision were still in flight; the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh"
-	execWeakenPendingNote         = "exec restart fence still Strict for %d container(s) until its weaken step succeeds (retried at each refresh); the Audit exec policy is enforced"
+	execSwitchInterruptedMessage         = "exec restart fence is still Strict for this container and this agent cannot change it; restart the container to apply Audit"
+	execSwitchDrainingMessage            = "switching exec from Strict to Audit: execs of the old revision were still in flight; last-good Strict exec policy enforced, retried at the next refresh"
+	execSwitchUnsupportedMessage         = "this node's exec engine cannot switch a running container from Strict to Audit; it keeps its Strict exec policy until it restarts"
+	execSwitchUnknownMessage             = "switching exec from Strict to Audit: the publication's outcome is unknown (the exec policy is Strict or Audit), finalized at the next refresh"
+	execSwitchingMessage                 = "switching exec from Strict to Audit did not commit; last-good Strict exec policy enforced, retried at the next refresh"
+	execSwitchHeldMessage                = "switching exec from Strict to Audit did not commit; the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh"
+	execSwitchUnconfirmedMessage         = "switching exec from Strict to Audit did not commit; this binding's exec protection is unconfirmed (no Strict exec policy is confirmed), retried at the next refresh"
+	execSwitchUnconfirmedDrainingMessage = "switching exec from Strict to Audit: execs of the old revision were still in flight; this binding's exec protection is unconfirmed (no Strict exec policy is confirmed), retried at the next refresh"
+	execSwitchHeldDrainingMessage        = "switching exec from Strict to Audit: execs of the old revision were still in flight; the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh"
+	execWeakenPendingNote                = "exec restart fence still Strict for %d container(s) until its weaken step succeeds (retried at each refresh); the Audit exec policy is enforced"
 )
 
 // execSwitchRank orders the switch reasons, ExecModeSwitchRestartRequired
@@ -188,10 +209,12 @@ func execSwitchRank(reason string) int {
 // (each distinct reason once, highest first; ExecModeSwitching with its
 // distinct causes).
 func execSwitchStatus(err error) (string, string) {
-	// found: any state of the reason; plain and held: those that are
-	// neither unknown nor held, and the held ones (each its own message).
-	found, plain, held := map[string]bool{}, map[string]bool{}, map[string]bool{}
-	var causes, heldCauses []string
+	// found: any state of the reason; byRoute: the reasons' states that
+	// are not unknown, per route variant, with their causes (each variant
+	// its own message).
+	found := map[string]bool{}
+	byRoute := map[string]map[string]bool{}
+	causes := map[string][]string{}
 	unknown := false
 	var walk func(error)
 	walk = func(e error) {
@@ -201,18 +224,15 @@ func execSwitchStatus(err error) (string, string) {
 		case *execModeSwitchState:
 			found[u.reason] = true
 			unknown = unknown || u.unknown
-			switch {
-			case u.unknown:
-			case u.held:
-				held[u.reason] = true
-				if u.cause != "" && !slices.Contains(heldCauses, u.cause) {
-					heldCauses = append(heldCauses, u.cause)
-				}
-			default:
-				plain[u.reason] = true
-				if u.cause != "" && !slices.Contains(causes, u.cause) {
-					causes = append(causes, u.cause)
-				}
+			if u.unknown {
+				return
+			}
+			if byRoute[u.reason] == nil {
+				byRoute[u.reason] = map[string]bool{}
+			}
+			byRoute[u.reason][u.route] = true
+			if u.cause != "" && !slices.Contains(causes[u.route], u.cause) {
+				causes[u.route] = append(causes[u.route], u.cause)
 			}
 			return
 		case interface{ Unwrap() []error }:
@@ -226,8 +246,9 @@ func execSwitchStatus(err error) (string, string) {
 	walk(err)
 	// Sorted: the error tree is built by ranging over the bindings map, and
 	// a reordered message would rewrite the status at every refresh.
-	slices.Sort(causes)
-	slices.Sort(heldCauses)
+	for _, c := range causes {
+		slices.Sort(c)
+	}
 	withCauses := func(message string, causes []string) string {
 		if len(causes) == 0 {
 			return message
@@ -240,34 +261,32 @@ func execSwitchStatus(err error) (string, string) {
 	best := ""
 	var parts []string
 	for _, r := range []string{ExecModeSwitchInterrupted, ExecModeSwitchDraining, ExecModeSwitchUnsupported, ExecModeSwitching} {
-		if found[r] {
-			if best == "" {
-				best = r
+		if !found[r] {
+			continue
+		}
+		if best == "" {
+			best = r
+		}
+		// Unsupported keeps today's message (the keeps-Strict refusal, or
+		// IG's class-change refusal in the error): only the reason names
+		// it.
+		switch r {
+		case ExecModeSwitching, ExecModeSwitchDraining:
+			if r == ExecModeSwitching && unknown {
+				parts = append(parts, execSwitchUnknownMessage)
 			}
-			// Unsupported keeps today's message (the keeps-Strict refusal,
-			// or IG's class-change refusal in the error): only the reason
-			// names it.
-			switch {
-			case r == ExecModeSwitching:
-				if unknown {
-					parts = append(parts, execSwitchUnknownMessage)
+			for _, route := range switchRouteOrder {
+				if !byRoute[r][route] {
+					continue
 				}
-				if plain[r] {
-					parts = append(parts, withCauses(execSwitchingMessage, causes))
+				message := execSwitchMessages[r][route]
+				if r == ExecModeSwitching {
+					message = withCauses(message, causes[route])
 				}
-				if held[r] {
-					parts = append(parts, withCauses(execSwitchHeldMessage, heldCauses))
-				}
-			case r == ExecModeSwitchDraining:
-				if plain[r] {
-					parts = append(parts, execSwitchDrainingMessage)
-				}
-				if held[r] {
-					parts = append(parts, execSwitchHeldDrainingMessage)
-				}
-			case r != ExecModeSwitchUnsupported:
-				parts = append(parts, (&execModeSwitchState{reason: r}).Error())
+				parts = append(parts, message)
 			}
+		case ExecModeSwitchInterrupted:
+			parts = append(parts, execSwitchInterruptedMessage)
 		}
 	}
 	return best, strings.Join(parts, "; ")
@@ -277,6 +296,38 @@ func execSwitchStatus(err error) (string, string) {
 // unconfirmed binding of this pass) carries a keeps-Strict refusal: the
 // binding is unconfirmed because the fence keeps it Strict over no route of
 // this agent.
+// keepsStrictOnly reports whether err holds a keeps-Strict refusal and no
+// cause other than it and errProtectionUnconfirmed (wrappers aside): the
+// binding is unconfirmed only by the fence keeping its child Strict.
+func keepsStrictOnly(err error) bool {
+	found := false
+	var walk func(error) bool
+	walk = func(e error) bool {
+		switch u := e.(type) {
+		case nil:
+			return true
+		case *keepsStrictError:
+			found = true
+			return true
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				if !walk(inner) {
+					return false
+				}
+			}
+			return true
+		}
+		if e == errProtectionUnconfirmed {
+			return true
+		}
+		if inner := errors.Unwrap(e); inner != nil {
+			return walk(inner)
+		}
+		return false
+	}
+	return walk(err) && found
+}
+
 func protectionKeepsStrictOnly(err error) bool {
 	ok := true
 	var walk func(error)
@@ -451,7 +502,7 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 			metrics.ReportSandboxPolicyExecModeSwitchDrain(took.Seconds())
 		}
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchDraining, held: b.held != nil})
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchDraining, route: switchRoute(b, backendErr)})
 	case errors.As(backendErr, &keepsStrict) && !keepsStrict.owned && !keepsStrict.unknown:
 		// The fence refused the intent and no Strict route of this agent
 		// serves the child. A refusal over an owned route (custody not
@@ -463,9 +514,23 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 	case backendErr != nil:
 		report("failed")
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, cause: backendErr.Error(), held: b.held != nil})
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, cause: backendErr.Error(), route: switchRoute(b, backendErr)})
 	}
 	return backendErr
+}
+
+// switchRoute is what serves a binding whose switch did not commit (R4): the
+// exec hold's allow-all route, an unconfirmed binding (backendErr carries a
+// protectionError: a refenced child, a partial commit, a held census), or
+// the last-good Strict route ("").
+func switchRoute(b preparedExecBinding, backendErr error) string {
+	switch {
+	case b.held != nil:
+		return routeHeld
+	case errors.As(backendErr, new(*protectionError)):
+		return routeUnconfirmed
+	}
+	return ""
 }
 
 // execWeakenNote states the bindings of p whose switch committed with the

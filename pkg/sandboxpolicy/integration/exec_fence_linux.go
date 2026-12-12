@@ -1055,19 +1055,49 @@ func (m *ExecFenceManager) BeforeNativeChange(_ context.Context, b sandboxpolicy
 	return nil
 }
 
+// BeforeNativeUpdate is BeforeNativeChange before an update of the live
+// route (igbackend.NativeUpdateGuard): while the route may already be Audit
+// (committed Audit, or an Audit publication of unknown outcome) over a
+// child the census did not show weakened, it refuses with no refence (R1,
+// "Live switch invariants"): a Strict child bound to no route denies every
+// exec under an Audit route. The update is not published.
+func (m *ExecFenceManager) BeforeNativeUpdate(ctx context.Context, b sandboxpolicy.Binding) error {
+	m.mu.Lock()
+	key := fenceBindingID(b)
+	if m.routeAudit(key) {
+		if v, ok := m.bindings[key]; !ok || v.mode != rf.Audit {
+			m.mu.Unlock()
+			return errRefenceOverAudit
+		}
+	}
+	m.mu.Unlock()
+	return m.BeforeNativeChange(ctx, b)
+}
+
+var errRefenceOverAudit = errors.New("exec restart fence refuses the native update: the route may already run Audit over a Strict child, and a refence would deny every exec")
+
 // BeforeNativeClassChange admits a Strict to Audit publication of revision
 // without a refence when the census prepared the binding for the switch
 // (switching): the child keeps its Strict handover, so while this agent
 // lives its route decides, and after an outage the fence denies (Strict,
 // not handed over to a live owner). A refence would only add a window in
 // which the fence denies every exec of the container. Any other change
-// refences as BeforeNativeChange.
+// refences as BeforeNativeChange (kept false: the publication must not
+// carry the intent). A binding the census did not prepare for this
+// revision (beforeReplace's refusal: no exact classification, a held or
+// changed census, a kept Strict child) refuses the publication with that
+// error and no refence: nothing is published, so the child keeps its
+// handover.
 func (m *ExecFenceManager) BeforeNativeClassChange(ctx context.Context, b sandboxpolicy.Binding, revision string) (bool, error) {
 	m.mu.Lock()
 	v, err := m.beforeReplace(fenceBindingID(b), revision)
-	if err != nil || !v.switching {
+	if err != nil {
 		m.mu.Unlock()
-		return false, m.BeforeNativeChange(ctx, b)
+		return false, err
+	}
+	if !v.switching {
+		m.mu.Unlock()
+		return false, m.BeforeNativeUpdate(ctx, b)
 	}
 	defer m.mu.Unlock()
 	if m.nativeEpoch == math.MaxUint64 {

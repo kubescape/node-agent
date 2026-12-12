@@ -119,6 +119,15 @@ type NativeChangeGuard interface {
 	BeforeNativeChange(context.Context, sandboxpolicy.Binding) error
 }
 
+// NativeUpdateGuard is a NativeChangeGuard with an update-specific check
+// (R1, "Live switch invariants"): before an update of a live route it
+// refuses, with no refence, while the route may already be Audit over a
+// Strict child; otherwise it refences as BeforeNativeChange. A teardown
+// (stop) still uses BeforeNativeChange.
+type NativeUpdateGuard interface {
+	BeforeNativeUpdate(ctx context.Context, binding sandboxpolicy.Binding) error
+}
+
 // NativeClassChangeGuard is a NativeChangeGuard that can admit a live exec
 // class change (Strict to Audit) without the refence BeforeNativeChange
 // does: the fence child keeps its Strict handover until the fence weakens
@@ -190,6 +199,10 @@ func (b *FullBackend) SetNativeChangeGuard(guard NativeChangeGuard) error {
 	return nil
 }
 
+// errClassChangeHandoverDropped refuses to resume a class-change
+// publication whose guard refenced the child.
+var errClassChangeHandoverDropped = errors.New("exec class-change publication not resumed: the exec restart fence did not keep the Strict handover")
+
 func (b *FullBackend) beforeNativeChange(ctx context.Context, r *fullRecord) error {
 	b.mu.Lock()
 	guard := b.nativeChangeGuard
@@ -215,7 +228,10 @@ func (b *FullBackend) beforeNativeUpdate(ctx context.Context, r *fullRecord, pla
 	}
 	if classGuard, ok := guard.(NativeClassChangeGuard); ok && plan.ExecClassChange {
 		kept, err := classGuard.BeforeNativeClassChange(ctx, r.binding, plan.Revision)
-		return !kept, err
+		return !kept && err == nil, err
+	}
+	if updateGuard, ok := guard.(NativeUpdateGuard); ok {
+		return true, updateGuard.BeforeNativeUpdate(ctx, r.binding)
 	}
 	return true, b.beforeNativeChange(ctx, r)
 }
@@ -458,8 +474,11 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		// aborted above): resuming a switch keeps the Strict handover.
 		if d, err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
-		} else {
-			dropped = dropped || d
+		} else if dropped = dropped || d; d && plan.ExecClassChange {
+			// The guard refenced the child: the pending publication
+			// carries the intent, and IG could switch the route to Audit
+			// next to a child bound to no route. Refused, not resumed.
+			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errClassChangeHandoverDropped
 		}
 		publication, err := r.instance.Resume(ctx)
 		if e := b.publication(r, publication); e != nil {
@@ -562,8 +581,11 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 	} else {
 		if d, err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
-		} else {
-			dropped = dropped || d
+		} else if dropped = dropped || d; d {
+			// The guard refenced the child: never ask IG for the class
+			// change next to a child bound to no route. Without the
+			// intent IG refuses Strict to Audit and the route stays.
+			plan.ExecClassChange = false
 		}
 		if err = r.catalog.Stage(generation, plan, program); err != nil {
 			return result, err

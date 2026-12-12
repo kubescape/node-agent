@@ -103,6 +103,12 @@ type installed struct {
 	// (ExecModeSwitchRestartRequired) only when every unconfirmed binding of
 	// the policy has it.
 	execKeepsAudit bool
+	// execKeepsStrict: the binding is unconfirmed only because the fence
+	// keeps its child Strict under a refused Audit plan (keepsStrictOnly),
+	// also when another section committed (a partial commit). Status
+	// excludes it from the other unconfirmed causes, so an interrupted
+	// switch still reports ExecModeSwitchInterrupted (R7).
+	execKeepsStrict bool
 	// fenceWithdrawPending (a tombstone): the native withdrawal committed
 	// for an explicit removal but ExecFence.Withdrawn failed; the retry must
 	// complete it before the tombstone is cleared.
@@ -110,8 +116,10 @@ type installed struct {
 	// execWeakenPending: the exec section committed a Strict to Audit
 	// switch whose fence step is pending (ExecFenceWeakenPendingError): the
 	// Audit route enforces and attested, the fence child is still Strict.
-	// Status keeps Ready, notes it and holds appliedGeneration back.
-	// execWeakenCause is the fence's error, named in that note.
+	// Status keeps Ready, notes it and holds appliedGeneration back; the
+	// note stays also when another section leaves the binding unconfirmed
+	// (R7: a pending weaken always names its cause). execWeakenCause is
+	// the fence's error, named in that note.
 	execWeakenPending bool
 	execWeakenCause   string
 	// execSplit: the binding committed (another section moved) while its
@@ -1910,7 +1918,7 @@ func (c *Controller) attest(ctx context.Context, old installed) error {
 		err = fmt.Errorf("backend does not support read-only protection attestation")
 	}
 	old.protectionUnconfirmed = err != nil
-	old.execKeepsAudit = false
+	old.execKeepsAudit, old.execKeepsStrict = false, false
 	c.active[bindingKey(old.binding)] = old
 	if err != nil {
 		if c.options.ExecFence != nil {
@@ -2024,7 +2032,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		if !hasSections {
 			if old, found := c.active[key]; found {
 				old.protectionUnconfirmed = true
-				old.execKeepsAudit = false
+				old.execKeepsAudit, old.execKeepsStrict = false, false
 				c.active[key] = old
 			}
 			return &protectionError{errors.Join(census, errProtectionUnconfirmed)}
@@ -2100,6 +2108,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// The binding is unconfirmed only by its kept Audit route: no other
 	// section, cause or error.
 	keptAudit := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && keepsAuditOnly(err)
+	keptStrict := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && keepsStrictOnly(err)
 	if result.ProtectionUnconfirmed {
 		err = &protectionError{errors.Join(err, errProtectionUnconfirmed)}
 	}
@@ -2107,7 +2116,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		if result.ActiveRevision != plan.Revision {
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
-		next := installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execWeakenPending: weakenPending && !result.ProtectionUnconfirmed, execWeakenCause: weakenCause}
+		next := installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execKeepsStrict: keptStrict, execWeakenPending: weakenPending, execWeakenCause: weakenCause}
 		if !exec.Committed {
 			// Another section committed; exec keeps its last-good plan.
 			prev := c.active[key]
@@ -2126,6 +2135,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// An earlier unconfirmed state keeps the flag only if it was
 			// the kept Audit route too.
 			old.execKeepsAudit = keptAudit && (!old.protectionUnconfirmed || old.execKeepsAudit)
+			old.execKeepsStrict = keptStrict && (!old.protectionUnconfirmed || old.execKeepsStrict)
 			old.protectionUnconfirmed = old.protectionUnconfirmed || result.ProtectionUnconfirmed
 			c.active[key] = old
 		}
@@ -2227,7 +2237,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 			// cannot confirm the route leaves it unconfirmed.
 			if result.ProtectionUnconfirmed && hasOld {
 				old.protectionUnconfirmed = true
-				old.execKeepsAudit = false
+				old.execKeepsAudit, old.execKeepsStrict = false, false
 				c.active[bindingKey(binding)] = old
 			}
 			if err == nil {
@@ -2238,7 +2248,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 		if hasOld {
 			// Its exec part is gone until the replace that follows commits.
 			old.protectionUnconfirmed = true
-			old.execKeepsAudit = false
+			old.execKeepsAudit, old.execKeepsStrict = false, false
 			old.execMappingsNotEnforceable = false // no exec route: no gate to report
 			c.active[bindingKey(binding)] = old
 		}
@@ -2268,7 +2278,7 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 	holder, ok := c.backend.(execSections)
 	if !ok {
 		old.protectionUnconfirmed = true
-		old.execKeepsAudit = false
+		old.execKeepsAudit, old.execKeepsStrict = false, false
 		c.active[key] = old
 		return census
 	}
@@ -2276,7 +2286,7 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 	if !result.Committed {
 		if result.ProtectionUnconfirmed {
 			old.protectionUnconfirmed = true
-			old.execKeepsAudit = false
+			old.execKeepsAudit, old.execKeepsStrict = false, false
 			c.active[key] = old
 		}
 		if err == nil {
@@ -2322,7 +2332,7 @@ func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicit
 		if result.ProtectionUnconfirmed {
 			if retained, ok := c.active[key]; ok {
 				retained.protectionUnconfirmed = true
-				retained.execKeepsAudit = false
+				retained.execKeepsAudit, retained.execKeepsStrict = false, false
 				c.active[key] = retained
 			}
 		}
@@ -2353,7 +2363,7 @@ func (c *Controller) reportConfigFailure(ctx context.Context) error {
 	// Retain ownership without claiming protection until a fresh attestation.
 	for key, old := range c.active {
 		old.protectionUnconfirmed = true
-		old.execKeepsAudit = false
+		old.execKeepsAudit, old.execKeepsStrict = false, false
 		c.active[key] = old
 	}
 	failure := errors.Join(c.configError, c.bindingError)

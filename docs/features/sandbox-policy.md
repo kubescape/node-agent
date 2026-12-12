@@ -1625,7 +1625,10 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   For a held binding (its Strict policy was deleted and the allow-all
   exec hold runs) the Draining and Switching messages name the held
   allow-all route instead ("no exec policy is enforced while held") and
-  claim no Strict enforcement.
+  claim no Strict enforcement. A binding whose protection is unconfirmed
+  while its switch waits (a refenced child, a partial commit, a held
+  census) gets the same messages without the Strict claim ("this
+  binding's exec protection is unconfirmed").
   node-agent sets IG's drain timeout (`SharedRevisionDrainTimeout`, 3 s per
   attempt) below the bound of a live route's update (`FullOperationTimeout`,
   5 s); IG's default (10 s) would let that bound end the wait first, with a
@@ -1663,7 +1666,13 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   keeps the switch intent, as for a pending weaken step, also when the
   selection no longer qualifies for a new switch (a second Audit exec
   policy, a changed root role), and every refusal of that binding reports
-  the unknown outcome, never the last-good Strict route. The publication table next to
+  the unknown outcome, never the last-good Strict route. The fence refuses
+  any other native update of the route meanwhile (also on the native-only
+  path of a held census), with no refence: a class-change publication it
+  did not prepare as a switch, or an update without the intent. A
+  publication whose class-change guard refenced the child is sent without
+  the intent (IG then refuses the class change), and a pending one is not
+  resumed. The publication table next to
   `publishLocked` (`pkg/sandboxpolicy/igbackend/sharedengine.go`) lists
   every outcome and context.
 - **Fence step pending.** If the weaken step fails after the commit, the
@@ -1699,7 +1708,9 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   prepared binding no longer matched): an edit back to Strict in this state
   is the Audit to Strict refusal (`ExecModeSwitchRestartRequired`), the
   route stays Audit, and the child stays Strict and bound, not refenced.
-- **Agent restart.** The switch's state is in memory only. An agent
+- **Agent restart.** The switch's state is in memory only. The reason below
+  holds also when the policy's other sections committed in the same
+  refresh (the binding is unconfirmed only by the kept Strict child). An agent
   restart before the weaken leaves the fence Strict with no route of this
   agent: the fence denies every exec in the container until it restarts. On
   a node that supports the switch, a policy that is now Audit for such a
@@ -1752,8 +1763,63 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
     seen (the IG owner accepted it as a known limit).
   - The kernel side is tested with attached tests on x86 only (AL2023 6.12
     and 6.18 kernels). There are no arm64 attached tests yet.
-  - A crash between the commit and the fence weaken leaves the container
-    denied until it restarts (`ExecModeSwitchInterrupted` above).
+  - Agent outage while a weaken is pending (owner decision, DESIGN Q4,
+    fail-closed): the policy stays Ready with the weaken note while the
+    child is Strict and bound to this agent's Audit route (R3's one
+    exception). If the agent stops or crashes in that state, or between
+    the commit and the weaken, the fence denies every exec of the
+    container until it restarts (`ExecModeSwitchInterrupted` above).
+  - Drain wait under the controller lock (owner decision): a refresh
+    holds the controller's lock while it publishes, so each container
+    whose old revision does not drain adds up to 3 s
+    (`SharedRevisionDrainTimeout`) to that refresh, for every policy.
+
+#### Live switch invariants
+
+Every state of a live switch keeps these rules. The publication table next
+to `publishLocked` (`pkg/sandboxpolicy/igbackend/sharedengine.go`) lists
+the states; `TestInvariants` (controller) and `TestPublicationInvariants`
+(engine) check each rule on every state they can drive.
+
+- **R1.** The fence never strips a Strict child's handover (a refence)
+  for a publication or a fence step while the route may be Audit:
+  committed Audit, a weaken pending, or an Audit publication of unknown
+  outcome. The native update is refused instead. A withdrawal of the
+  exec route (its teardown) is outside this rule: it removes the route
+  the handover points to, and the exec hold governs that case. Why: a
+  Strict child bound to no route denies every exec, which under an Audit
+  route is an Audit binding that blocks.
+- **R2.** A publication asks IG for a class change (`AllowClassChange`)
+  only when the fence's class-change guard kept the child's handover for
+  that same publication. Why: IG would otherwise switch the route to
+  Audit next to a refenced child, the deny-all of R1.
+- **R3.** Ready is True only after a successful attestation of the exec
+  route that actually committed. The one exception is a pending weaken
+  whose child is Strict and bound to this agent's attested Audit route
+  (known limit: an agent outage in that state denies every exec until the
+  container restarts, DESIGN Q4). Why: Ready must not survive a failed
+  verification.
+- **R4.** The status claims Strict enforcement ("last-good Strict exec
+  policy enforced") only for a Strict route that is confirmed: never when
+  the outcome is unknown, the binding is held (allow-all), or its
+  protection is unconfirmed. Why: a Strict claim over a route that may
+  audit, allow all, or deny all tells the operator the wrong risk.
+- **R5.** The exec class of a binding comes only from the exec section's
+  own commit (`installed.committedExec`, and the fence's native custody
+  class from `NativeCommitted`), never from the whole binding's plan.
+  Why: another section can commit the new plan while exec keeps its old
+  route, and the switch must still be retried.
+- **R6.** A definite or retryable refusal leaves IG's route, the engine's
+  live generation and its pending publication as they were before the
+  attempt; an unknown outcome stays pending until a commit resolves it.
+  The one exception is a refused first publication, which stays pending
+  so the binding is kept (IG refuses the cgroup's rebind). Why: a refusal
+  publishes nothing, and an unknown outcome may already run.
+- **R7.** The status keeps the most serious claim: a deny-all refusal
+  (keeps-Strict over no route, keeps-Audit), then the restart-required
+  reason, then the cause. The message stays within 512 runes, and every
+  pending weaken or switch refusal names its cause. Why: the bound cuts
+  from the end, and a silent pending step hides lost protection.
 
 ## Node-agent restart (privilege, network and file sections)
 
