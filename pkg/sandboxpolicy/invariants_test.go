@@ -17,7 +17,8 @@ import (
 type invWorld struct {
 	c      *Controller
 	routes *igRoutes
-	fence  *switchFence
+	sr     *switchRoutes
+	fence  *switchFence // nil: no exec restart fence
 	writer *fakeWriter
 	uids   []string
 	// denyAll: the fence keeps the child Strict over no route of this
@@ -25,18 +26,20 @@ type invWorld struct {
 	denyAll bool
 	// weakenCause: a pending weaken's cause the status must name (R7).
 	weakenCause string
-	r1          []string // R1 violations seen by the fence
 }
 
+// mayBeAudit: the route may be Audit over a Strict child (the fence's R1
+// state: committed Audit before the weaken, or a switch of unknown outcome).
 func (w *invWorld) mayBeAudit(key string) bool {
-	return (w.routes.class[key] == "audit" && w.fence.strict[key]) || w.c.execSwitches[key].unknown
+	return w.fence != nil && w.fence.strict[key] && (w.routes.class[key] == "audit" || w.sr.lastUnknown)
 }
 
+// watchRefences gives the fake fence the real fence's R1 contract
+// (ExecFenceManager.Refence refuses, TestFenceInvariantR1): every caller
+// then sees the refusal, as in production.
 func (w *invWorld) watchRefences() {
-	w.fence.onRefence = func(key string) {
-		if w.mayBeAudit(key) {
-			w.r1 = append(w.r1, "R1: refence of "+key+" while the route may be Audit")
-		}
+	if w.fence != nil {
+		w.fence.refusesRefence = w.mayBeAudit
 	}
 }
 
@@ -44,7 +47,7 @@ func (w *invWorld) watchRefences() {
 // Audit, not refreshed yet).
 func invSwitch(t *testing.T) (*invWorld, *switchCase) {
 	s := switchSetup(t, true, true)
-	w := &invWorld{c: s.c, routes: s.routes.igRoutes, fence: s.fence, writer: s.writer, uids: []string{"exec"}}
+	w := &invWorld{c: s.c, routes: s.routes.igRoutes, sr: s.routes, fence: s.fence, writer: s.writer, uids: []string{"exec"}}
 	w.watchRefences()
 	return w, s
 }
@@ -64,7 +67,7 @@ func invSections(t *testing.T) (*invWorld, *switchRoutes, *fakeBackend) {
 	c.backend = sections.WithNetwork(network, nil)
 	fence := &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend}, weaken: true, strict: map[string]bool{}}
 	c.options.ExecFence = fence
-	w := &invWorld{c: c, routes: routes, fence: fence, writer: writer, uids: []string{"exec"}}
+	w := &invWorld{c: c, routes: routes, sr: sr, fence: fence, writer: writer, uids: []string{"exec"}}
 	w.watchRefences()
 	if err := c.Refresh(t.Context(), discover(binding())); err != nil || !fence.strict[bindingKey(binding())] {
 		t.Fatalf("Strict publication: %v", err)
@@ -96,7 +99,7 @@ func invRestart(t *testing.T, network bool) *invWorld {
 	probe := &reconcileFenceProbe{backend: routes.fakeBackend, replaceError: keepsStrictRefusal(false)}
 	fence := &switchFence{reconcileFenceProbe: probe, weaken: true, strict: map[string]bool{}}
 	c.options.ExecFence = fence
-	w := &invWorld{c: c, routes: routes, fence: fence, writer: writer, uids: []string{"exec"}, denyAll: true}
+	w := &invWorld{c: c, routes: routes, sr: sr, fence: fence, writer: writer, uids: []string{"exec"}, denyAll: true}
 	w.watchRefences()
 	return w
 }
@@ -184,6 +187,64 @@ func TestInvariants(t *testing.T) {
 			refresh(t, w)
 			return w
 		}},
+		{"switch/committed, check failed", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.routes.commitUnconfirmed = true
+			refresh(t, w)
+			return w
+		}},
+		{"switch/committed, check failed, then retry", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.routes.commitUnconfirmed = true
+			refresh(t, w)
+			s.routes.commitUnconfirmed = false
+			refresh(t, w)
+			if w.fence.strict[bindingKey(binding())] {
+				t.Errorf("state: weaken not retried after a commit whose check failed")
+			}
+			return w
+		}},
+		{"switch/unknown, unconfirmed", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.routes.refuse, s.routes.refuseUnconfirmed = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending), true
+			refresh(t, w)
+			return w
+		}},
+		{"unconfirmed from an earlier refresh, then switch drain", func(t *testing.T) *invWorld {
+			c, routes, writer, client, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeEnforce))
+			sr := &switchRoutes{igRoutes: routes, supported: true}
+			c.backend = sr
+			fence := &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend}, weaken: true, strict: map[string]bool{}}
+			c.options.ExecFence = fence
+			w := &invWorld{c: c, routes: routes, sr: sr, fence: fence, writer: writer, uids: []string{"exec"}}
+			w.watchRefences()
+			refresh(t, w)
+			routes.fakeBackend.protectionUnconfirmed = true // the Strict route's check fails: refenced
+			refresh(t, w)
+			routes.fakeBackend.protectionUnconfirmed = false
+			updatePolicy(t, client, execPolicy("exec", api.ModeAudit))
+			sr.drains = 1
+			refresh(t, w)
+			return w
+		}},
+		{"no fence/unknown, then Strict commit, then selection change", func(t *testing.T) *invWorld {
+			c, routes, writer, client, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeEnforce))
+			sr := &switchRoutes{igRoutes: routes, supported: true}
+			c.backend = sr
+			w := &invWorld{c: c, routes: routes, sr: sr, writer: writer, uids: []string{"exec"}}
+			refresh(t, w)
+			updatePolicy(t, client, execPolicy("exec", api.ModeAudit))
+			sr.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			refresh(t, w)
+			sr.refuse = nil
+			updatePolicy(t, client, execPolicy("exec", api.ModeEnforce))
+			refresh(t, w) // the Strict revision commits: the class is known
+			updatePolicy(t, client, execPolicy("exec", api.ModeAudit))
+			createPolicy(t, client, execPolicy("exec-b", api.ModeAudit), "uid-exec-b")
+			w.uids = append(w.uids, "uid-exec-b")
+			refresh(t, w)
+			return w
+		}},
 		{"held/drain", func(t *testing.T) *invWorld { return invHeld(t, true) }},
 		{"held/definite refusal", func(t *testing.T) *invWorld { return invHeld(t, false) }},
 		{"partial commit/drain", func(t *testing.T) *invWorld {
@@ -229,7 +290,7 @@ func invHeld(t *testing.T, drain bool) *invWorld {
 	c.backend = sr
 	fence := &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend, inherited: true}, weaken: true, strict: map[string]bool{}}
 	c.options.ExecFence = fence
-	w := &invWorld{c: c, routes: routes, fence: fence, writer: writer, uids: []string{"exec-2"}}
+	w := &invWorld{c: c, routes: routes, sr: sr, fence: fence, writer: writer, uids: []string{"exec-2"}}
 	w.watchRefences()
 	b := binding()
 	if err := c.Refresh(t.Context(), discover(b)); err != nil {
@@ -252,9 +313,6 @@ func invHeld(t *testing.T, drain bool) *invWorld {
 func checkInvariants(t *testing.T, w *invWorld) {
 	t.Helper()
 	key := bindingKey(binding())
-	for _, v := range w.r1 {
-		t.Error(v)
-	}
 	inst, installed := w.c.active[key]
 	h, hasHold := w.c.execHolds[key]
 	held := hasHold && h.end == execHoldActive
@@ -268,7 +326,7 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		ready := report.Status.Conditions[0]
 		msg := ready.Message
 		// R3.
-		if ready.Status == metav1.ConditionTrue {
+		if ready.Status == metav1.ConditionTrue && w.fence != nil {
 			move := w.fence.lastMove[key]
 			if (move != nil && !errors.As(move, new(*ExecFenceWeakenPendingError))) || sw.unknown || unconfirmed {
 				t.Errorf("R3: %s Ready with last fence step %v, unknown %v, unconfirmed %v", uid, move, sw.unknown, unconfirmed)
@@ -290,6 +348,15 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		if w.weakenCause != "" && !strings.Contains(msg, w.weakenCause) {
 			t.Errorf("R7: %s pending weaken without its cause %q: %s %q", uid, w.weakenCause, ready.Reason, msg)
 		}
+	}
+	// State: a route that runs Audit while the fence keeps the child Strict
+	// stays driven by the switch (its weaken is retried), and the switch
+	// claims an unknown outcome only while the engine's last outcome is.
+	if w.fence != nil && w.routes.class[key] == "audit" && w.fence.strict[key] && !sw.mayBeAudit() {
+		t.Errorf("state: route Audit, fence child Strict, no switch state left to weaken it")
+	}
+	if sw.unknown && !w.sr.lastUnknown {
+		t.Errorf("state: switch outcome still unknown after a known commit")
 	}
 	// R5.
 	if installed && !held && w.routes.class[key] != "" {

@@ -1672,7 +1672,10 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   did not prepare as a switch, or an update without the intent. A
   publication whose class-change guard refenced the child is sent without
   the intent (IG then refuses the class change), and a pending one is not
-  resumed. The publication table next to
+  resumed. The controller's own refence (an unconfirmed exec result, a
+  failed attestation) is refused the same way: a switch that committed but
+  whose check failed keeps its intent and retries the weaken, and a known
+  commit without the intent ends the switch state. The publication table next to
   `publishLocked` (`pkg/sandboxpolicy/igbackend/sharedengine.go`) lists
   every outcome and context.
 - **Fence step pending.** If the weaken step fails after the commit, the

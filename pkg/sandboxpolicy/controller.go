@@ -2081,7 +2081,14 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// failure leaves a committed exec section handed over.
 			switch {
 			case exec.Unconfirmed:
+				// The fence refuses this refence while the route may be
+				// Audit over a Strict child (R1).
 				err = errors.Join(err, c.options.ExecFence.Refence(ctx, binding))
+				if exec.Committed {
+					// The fence step did not run: a switch keeps its
+					// intent (execSwitch.weakenPending) and retries it.
+					exec.FencePending = true
+				}
 			case exec.Committed && execRevision != "":
 				if moveErr := c.options.ExecFence.VerifyAndMove(ctx, binding, execRevision); moveErr != nil {
 					exec.FencePending = true

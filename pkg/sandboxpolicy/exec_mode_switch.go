@@ -450,6 +450,12 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 	}
 	var keepsStrict *keepsStrictError
 	if !b.classChange {
+		if exec.Committed {
+			// A known commit without the intent (a Strict revision after
+			// an aborted unknown switch, an exec section removed): the
+			// route's class is known again, so no switch state outlives it.
+			delete(c.execSwitches, key)
+		}
 		// No intent: no live Strict route of this agent to switch. The
 		// fence keeping the child Strict with no route of this agent is
 		// what an interrupted switch leaves behind.
@@ -527,7 +533,9 @@ func switchRoute(b preparedExecBinding, backendErr error) string {
 	switch {
 	case b.held != nil:
 		return routeHeld
-	case errors.As(backendErr, new(*protectionError)):
+	case errors.As(backendErr, new(*protectionError)), b.hasOld && b.old.protectionUnconfirmed:
+		// Unconfirmed now, or since an earlier refresh (a refenced child):
+		// no Strict route is confirmed.
 		return routeUnconfirmed
 	}
 	return ""

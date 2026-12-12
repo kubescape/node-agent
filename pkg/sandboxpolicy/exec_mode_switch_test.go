@@ -38,6 +38,12 @@ type switchRoutes struct {
 	// refuseUnconfirmed: the refusal also reports the binding unconfirmed
 	// (the backend's guard dropped the handover, a lock timeout).
 	refuseUnconfirmed bool
+	// commitUnconfirmed: a switch publication commits but the backend's
+	// check fails (ProtectionUnconfirmed: a lost reply, a protocol fault).
+	commitUnconfirmed bool
+	// lastUnknown: a switch publication's outcome is unknown (its refusal
+	// wraps ErrPublicationPending) and no commit followed.
+	lastUnknown bool
 }
 
 func (r *switchRoutes) ExecModeSwitchSupported() bool { return r.supported }
@@ -48,6 +54,8 @@ func (r *switchRoutes) Replace(ctx context.Context, b Binding, plan Plan) (Repla
 	class := probeExecClass(Plan{Policies: execPolicies(plan)})
 	if live, ok := r.class[key]; ok && live == "strict" && class == "audit" && plan.ExecClassChange && r.supported {
 		if r.refuse != nil {
+			// Only a commit resolves an unknown outcome (R6).
+			r.lastUnknown = r.lastUnknown || errors.Is(r.refuse, ErrPublicationPending)
 			return ReplaceResult{ProtectionUnconfirmed: r.refuseUnconfirmed}, r.refuse
 		}
 		if r.drains > 0 {
@@ -60,7 +68,14 @@ func (r *switchRoutes) Replace(ctx context.Context, b Binding, plan Plan) (Repla
 		// The engine's Audit to Strict refusal (release A never asks IG).
 		return ReplaceResult{}, &ExecKeepsAuditError{Err: errRouteClassChange}
 	}
-	return r.igRoutes.Replace(ctx, b, plan)
+	result, err := r.igRoutes.Replace(ctx, b, plan)
+	if result.Committed {
+		r.lastUnknown = false
+		if r.commitUnconfirmed && plan.ExecClassChange {
+			result.ProtectionUnconfirmed = true
+		}
+	}
+	return result, err
 }
 
 // switchFence is reconcileFenceProbe with the fence's class rules: a child
@@ -88,13 +103,14 @@ type switchFence struct {
 	unknown bool
 	// lastMove: each binding's last VerifyAndMove result (R3).
 	lastMove map[string]error
-	// onRefence, when set, sees each Refence (R1).
-	onRefence func(key string)
+	// refusesRefence, when set, is the fence's R1 contract: Refence refuses
+	// (no refence) while it says the route may be Audit over a Strict child.
+	refusesRefence func(key string) bool
 }
 
 func (f *switchFence) Refence(ctx context.Context, b Binding) error {
-	if f.onRefence != nil {
-		f.onRefence(bindingKey(b))
+	if f.refusesRefence != nil && f.refusesRefence(bindingKey(b)) {
+		return errors.New("refence refused: the route may be Audit")
 	}
 	return f.reconcileFenceProbe.Refence(ctx, b)
 }

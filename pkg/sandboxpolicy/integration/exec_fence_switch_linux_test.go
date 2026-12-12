@@ -456,7 +456,7 @@ func TestExecFenceStrictEditWhileSwitchOutcomeUnknown(t *testing.T) {
 // unknown outcome. The update is refused instead.
 func TestFenceInvariantR1(t *testing.T) {
 	for _, state := range []string{"committed audit, weaken pending", "unknown outcome"} {
-		for _, call := range []string{"update", "class change not prepared as switch"} {
+		for _, call := range []string{"update", "class change not prepared as switch", "controller refence"} {
 			t.Run(state+"/"+call, func(t *testing.T) {
 				m, f, _, b, _ := liveStrictFence(t, true)
 				audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
@@ -469,9 +469,13 @@ func TestFenceInvariantR1(t *testing.T) {
 					m.NativeCommitted(b, true)
 				}
 				var err error
-				if call == "update" {
+				switch call {
+				case "update":
 					err = m.BeforeNativeUpdate(t.Context(), b)
-				} else {
+				case "controller refence":
+					// An unconfirmed exec result, a failed attestation.
+					err = m.Refence(t.Context(), b)
+				default:
 					// An Audit plan without the intent: classified, not switching.
 					plain := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeAudit, "a2"), Known: true, Scope: true}
 					if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{plain}); err != nil {

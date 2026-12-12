@@ -1037,10 +1037,29 @@ func (m *ExecFenceManager) refence(b sandboxpolicy.Binding) error {
 	}
 	return err
 }
+
+// Refence is the controller's explicit refence (an unconfirmed exec
+// result, a failed attestation). While the route may be Audit over a Strict
+// child (refusesRefence) it refuses with no refence (R1): the child keeps its
+// Strict handover, and the caller reports the binding unconfirmed.
 func (m *ExecFenceManager) Refence(_ context.Context, b sandboxpolicy.Binding) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.refusesRefence(fenceBindingID(b)) {
+		return errRefenceOverAudit
+	}
 	return m.refence(b)
+}
+
+// refusesRefence: the route may be Audit (committed Audit, or an Audit
+// publication of unknown outcome) and the census does not show the child
+// weakened (Audit). Under m.mu.
+func (m *ExecFenceManager) refusesRefence(key uint64) bool {
+	if !m.routeAudit(key) {
+		return false
+	}
+	v, ok := m.bindings[key]
+	return !ok || v.mode != rf.Audit
 }
 func (m *ExecFenceManager) BeforeNativeChange(_ context.Context, b sandboxpolicy.Binding) error {
 	m.mu.Lock()
@@ -1063,14 +1082,11 @@ func (m *ExecFenceManager) BeforeNativeChange(_ context.Context, b sandboxpolicy
 // exec under an Audit route. The update is not published.
 func (m *ExecFenceManager) BeforeNativeUpdate(ctx context.Context, b sandboxpolicy.Binding) error {
 	m.mu.Lock()
-	key := fenceBindingID(b)
-	if m.routeAudit(key) {
-		if v, ok := m.bindings[key]; !ok || v.mode != rf.Audit {
-			m.mu.Unlock()
-			return errRefenceOverAudit
-		}
-	}
+	refuse := m.refusesRefence(fenceBindingID(b))
 	m.mu.Unlock()
+	if refuse {
+		return errRefenceOverAudit
+	}
 	return m.BeforeNativeChange(ctx, b)
 }
 

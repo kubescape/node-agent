@@ -990,6 +990,20 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 //	-          abort       dropped (AbortPending)              Abort    maybeAudit stays: the  guard of the new plan (a switch
 //	                                                                     outcome stays unknown  keeps the handover)
 //
+// Check rows (FullBackend's deferred Check after the attempt; controller):
+//
+//	outcome                    controller                          fence
+//	committed, Check failed    ProtectionUnconfirmed; the fence    the controller's refence is
+//	(lost reply, protocol      step did not run, so a switch keeps refused while the route may be
+//	fault)                     its intent (FencePending) and       Audit over a Strict child (R1)
+//	                           retries the weaken
+//	unknown, unconfirmed       the unknown status (no Strict       as above
+//	                           claim), intent kept
+//
+// Any known commit without the intent clears the switch state (R5), and a
+// switch refusal over a binding left unconfirmed by an earlier refresh
+// claims no Strict route (R4).
+//
 // Guard rows (FullBackend, before any attempt; R1, R2):
 //
 //	guard                       context        publication                         fence
