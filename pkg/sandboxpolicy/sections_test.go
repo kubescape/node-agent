@@ -1362,12 +1362,41 @@ func TestSectionBackendPolicyWithoutExecStaysOutOfExec(t *testing.T) {
 		if err := s.Attest(context.Background(), hb, p.Revision); err != nil {
 			t.Fatalf("http only %d: attest: %v", i, err)
 		}
-		// No exec route to hold: a held exec census does not block withdrawal.
-		if r, err := s.WithdrawHoldingExec(context.Background(), hb, errors.New("census held")); err != nil || !r.Committed {
-			t.Fatalf("http only %d: withdraw while held: %+v %v", i, r, err)
-		}
 	}
-	if exec.withdrawals != 0 {
-		t.Fatalf("exec withdrawn %d times", exec.withdrawals)
+}
+
+// A PreExisting container may hold an exec route from the previous agent run
+// that SectionBackend does not track. A plan with no exec policy (http only)
+// must withdraw that route before it commits, and must not commit while the
+// exec census is held (SUB-10631 review).
+func TestSectionBackendHTTPOnlyWithdrawsInheritedExecRoute(t *testing.T) {
+	httpOnly := CompiledPolicy{Identity: PolicyIdentity{UID: "h"}, Revision: "h"}
+	plan := Plan{Revision: digest([]CompiledPolicy{httpOnly}), Policies: []CompiledPolicy{httpOnly}}
+	b := Binding{ContainerID: "c", PreExisting: true}
+	inherited := func() (*fakeBackend, *SectionBackend) {
+		exec := &fakeBackend{plans: map[string]Plan{bindingKey(b): {Revision: "previous-run"}}}
+		s, _ := NewSectionBackend(exec, nil, nil)
+		return exec, s
+	}
+
+	exec, s := inherited()
+	r, err := s.Replace(context.Background(), b, plan)
+	if err != nil || !r.Committed || exec.withdrawals != 1 {
+		t.Fatalf("replace: %+v %v, %d exec withdrawals", r, err, exec.withdrawals)
+	}
+
+	exec, s = inherited()
+	r, _, err = s.ReplaceExec(context.Background(), b, plan, errors.New("census held"))
+	if err == nil || r.Committed || !r.ProtectionUnconfirmed || exec.withdrawals != 0 {
+		t.Fatalf("held replace: %+v %v, %d exec withdrawals", r, err, exec.withdrawals)
+	}
+	// Under a hold, withdrawal never claims the exec route gone without
+	// asking the exec backend, also for a tracked binding with no exec plan.
+	exec, s = inherited()
+	if _, err := s.Replace(context.Background(), b, plan); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.WithdrawHoldingExec(context.Background(), b, errors.New("census held")); err == nil || r.Committed {
+		t.Fatalf("held withdraw: %+v %v", r, err)
 	}
 }
