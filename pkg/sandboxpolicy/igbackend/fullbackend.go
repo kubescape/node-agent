@@ -643,21 +643,34 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 			r.protocolFault = true
 		}
 	}()
+	b.mu.Lock()
+	recorder, _ := b.nativeChangeGuard.(NativeClassRecorder)
+	b.mu.Unlock()
 	if p.Committed {
+		// IG committed: the fence learns the route's class before any
+		// protocol-fault return below, or it would refence a Strict child
+		// next to a route that may run Audit (R1). A fault latches
+		// protocolFault (unconfirmed for the record's life); nothing stays
+		// pending for a Resume that IG would refuse ("nothing pending").
 		if p.Generation != r.pending || r.instance.Generation() != r.pending {
+			// Which plan IG committed is unknown.
+			if recorder != nil && r.pendingAudit {
+				recorder.NativeOutcomeUnknown(r.binding)
+			}
+			if r.instance.PendingGeneration() == 0 {
+				r.pending, r.pendingRevision = 0, ""
+			}
 			return fmt.Errorf("native publication generation mismatch")
 		}
+		if recorder != nil {
+			recorder.NativeCommitted(r.binding, r.pendingAudit)
+		}
 		if err := r.catalog.Commit(r.pending); err != nil {
+			r.pending, r.pendingRevision = 0, ""
 			return err
 		}
 		r.revision = r.pendingRevision
 		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance})
-		b.mu.Lock()
-		recorder, ok := b.nativeChangeGuard.(NativeClassRecorder)
-		b.mu.Unlock()
-		if ok {
-			recorder.NativeCommitted(r.binding, r.pendingAudit)
-		}
 	}
 	if r.instance.PendingGeneration() == 0 {
 		if !p.Committed {
@@ -669,13 +682,8 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 		r.pendingRevision = ""
 	} else if r.instance.PendingGeneration() != r.pending {
 		return fmt.Errorf("native pending generation mismatch")
-	} else if r.pendingAudit {
-		b.mu.Lock()
-		recorder, ok := b.nativeChangeGuard.(NativeClassRecorder)
-		b.mu.Unlock()
-		if ok {
-			recorder.NativeOutcomeUnknown(r.binding)
-		}
+	} else if r.pendingAudit && recorder != nil {
+		recorder.NativeOutcomeUnknown(r.binding)
 	}
 	return nil
 }

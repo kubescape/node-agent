@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
@@ -37,6 +38,12 @@ type invEvent struct {
 	kept   bool
 	inputs int // publications compiled before the call
 }
+
+// skewInstance reports a wrong committed generation: IG committed, but
+// node-agent sees a protocol fault (publication's generation check).
+type skewInstance struct{ *sharedInstance }
+
+func (s skewInstance) Generation() uint64 { return s.sharedInstance.Generation() + 1000 }
 
 func (g *invGuard) mayBeAudit() bool { return !g.noCustody && (g.routeAudit || g.unknownAudit) }
 
@@ -107,25 +114,30 @@ func TestPublicationInvariants(t *testing.T) {
 		// noIntent: the resumed plan (same revision) lacks the intent its
 		// pending publication carries; the guard keeps no custody.
 		noIntent bool
+		// fault: IG commits, then node-agent sees a protocol fault.
+		fault bool
 	}
 	var cells []cell
 	for _, o := range outcomes {
-		cells = append(cells, cell{"first", false, o.name, o.err, true, nil, false})
+		cells = append(cells, cell{"first", false, o.name, o.err, true, nil, false, false})
 		for _, ctxName := range []string{"update", "resume", "abort"} {
 			for _, sw := range []bool{false, true} {
 				if ctxName == "abort" && !sw {
 					continue // a superseded switch is aborted by a newer switch revision
 				}
-				cells = append(cells, cell{ctxName, sw, o.name, o.err, true, nil, false})
+				cells = append(cells, cell{ctxName, sw, o.name, o.err, true, nil, false, false})
 			}
 		}
 		// The census did not prepare the switch: the guard drops the
 		// handover (a refence), or refuses (no prepared classification).
-		cells = append(cells, cell{"update", true, o.name + "/guard-dropped", o.err, false, nil, false},
-			cell{"resume", true, o.name + "/guard-dropped", o.err, false, nil, false},
-			cell{"update", true, o.name + "/guard-refused", o.err, false, errors.New("no prepared classification"), false},
-			cell{"resume", true, o.name + "/guard-dropped, plan without intent", o.err, false, nil, true})
+		cells = append(cells, cell{"update", true, o.name + "/guard-dropped", o.err, false, nil, false, false},
+			cell{"resume", true, o.name + "/guard-dropped", o.err, false, nil, false, false},
+			cell{"update", true, o.name + "/guard-refused", o.err, false, errors.New("no prepared classification"), false, false},
+			cell{"resume", true, o.name + "/guard-dropped, plan without intent", o.err, false, nil, true, false})
 	}
+	// IG commits, node-agent sees a protocol fault (a row of the table).
+	cells = append(cells, cell{"update", false, "committed/protocol-fault", nil, true, nil, false, true},
+		cell{"update", true, "committed/protocol-fault", nil, true, nil, false, true})
 	for _, c := range cells {
 		t.Run(fmt.Sprintf("%s/switch=%v/%s", c.context, c.switching, c.outcome), func(t *testing.T) {
 			ctx := context.Background()
@@ -174,10 +186,27 @@ func TestPublicationInvariants(t *testing.T) {
 				routeBefore, genBefore, pendBefore = f.node.sessions[0].route, rec.instance.Generation(), rec.instance.PendingGeneration()
 			}
 
+			if c.fault {
+				rec.instance = skewInstance{rec.instance.(*sharedInstance)}
+			}
+
 			r, err := f.backend.Replace(ctx, f.binding, plan)
 
 			rec = f.backend.records[key(f.binding)]
 			s := f.node.sessions[0]
+			// R1, custody: IG running a route that may be Audit is known to
+			// the fence, whatever node-agent's own bookkeeping says.
+			if !g.noCustody && s.route != routeBefore && sandboxpolicy.ExecPlanAuditOnly(plan) && !g.mayBeAudit() {
+				t.Errorf("R1: IG committed an Audit route, the fence's custody does not say so (err %v)", err)
+			}
+			if c.fault {
+				if r.Committed || err == nil {
+					t.Errorf("protocol fault: committed %v err %v", r.Committed, err)
+				}
+				if _, again := f.backend.Replace(ctx, f.binding, plan); again != nil && strings.Contains(again.Error(), "nothing pending") {
+					t.Errorf("protocol fault: a later Replace resumes nothing: %v", again)
+				}
+			}
 			// R1 (the guard model records violations).
 			for _, v := range g.violations {
 				t.Errorf("%s (err %v)", v, err)
@@ -212,7 +241,8 @@ func TestPublicationInvariants(t *testing.T) {
 			}
 			pending := rec.instance.PendingGeneration()
 			switch {
-			case r.Committed:
+			case r.Committed, c.fault:
+				// A commit (in IG, for a protocol fault): not a refusal.
 			case len(s.inputs) == startInputs:
 				// Nothing was published (the guard refused): nothing moved.
 				if s.route != routeBefore || pending != pendBefore {

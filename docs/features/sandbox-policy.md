@@ -1663,8 +1663,11 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   and pending. The fence treats the route as possibly Audit until a commit
   tells its class; an abort does not (IG cannot tell whether the dropped
   publication committed). Meanwhile a Strict edit is refused as over a
-  committed Audit route (`ExecModeSwitchRestartRequired`, no refence), the
-  same outcome as had the switch committed. An Audit plan that commits
+  committed Audit route (no refence), and the policy reports
+  `ExecModeSwitching` with the unknown outcome, with no claim of a
+  last-good Audit or Strict route: IG may run either. The pending
+  publication is not finalized (that would apply the Audit edit just
+  undone): an edit back to Audit resumes it, a container restart ends it. An Audit plan that commits
   makes the class known (Audit, so Strict still needs a restart, as for
   any Audit route); a container restart ends it. Until then the controller
   keeps the switch intent, as for a pending weaken step, also when the
@@ -1679,7 +1682,12 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   resumed. The controller's own refence (an unconfirmed exec result, a
   failed attestation) is refused the same way: a switch that committed but
   whose check failed keeps its intent and retries the weaken, and a known
-  commit without the intent ends the switch state. The publication table next to
+  commit without the intent ends the switch state. If IG commits but
+  node-agent sees a protocol fault (its generation or catalog check), the
+  fence still learns the route's class before the fault is returned (the
+  committed class, or a possible Audit for a generation mismatch), so no
+  refence follows; the binding stays unconfirmed for the record's life,
+  and nothing stays pending. The publication table next to
   `publishLocked` (`pkg/sandboxpolicy/igbackend/sharedengine.go`) lists
   every outcome and context.
 - **Fence step pending.** If the weaken step fails after the commit, the
@@ -1832,9 +1840,12 @@ the states; `TestInvariants` (controller) and `TestPublicationInvariants`
   publishes nothing, and an unknown outcome may already run.
 - **R7.** The status keeps the most serious claim: a deny-all refusal
   (keeps-Strict over no route, keeps-Audit), then the restart-required
-  reason, then the cause. The message stays within 512 runes, and every
-  pending weaken or switch refusal names its cause. Why: the bound cuts
-  from the end, and a silent pending step hides lost protection.
+  reason, then the cause. The message stays within 512 runes: the
+  refusals are kept whole, and the room left is shared fairly by the
+  switch messages and the weaken note, so every pending weaken or switch
+  refusal keeps at least a part of its own cause (TestInvariantR7SwitchCauses
+  drives every combination). Why: the bound cuts from the end, and a silent
+  pending step hides lost protection.
 
 ## Node-agent restart (privilege, network and file sections)
 

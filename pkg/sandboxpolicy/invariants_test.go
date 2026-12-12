@@ -129,26 +129,60 @@ func invRestart(t *testing.T, network bool) *invWorld {
 //
 // R2 and R6 are the engine's (TestPublicationInvariants in igbackend); R1 is
 // also checked on the real fence (TestFenceInvariantR1 in integration).
-// TestInvariantR7SwitchCauses: switch refusals on every route variant, each
-// with a cause at the bound, share one cause bound, so the status's bound
-// never cuts a variant's cause entirely (R7).
+// TestInvariantR7SwitchCauses drives the policy status (c.report) through
+// every combination of switch refusals (1 to 3 route variants), a pending
+// weaken and the keeps-Audit and keeps-Strict refusals, each cause long. R7:
+// the message stays within the bound, every refusal stays whole, and every
+// cause-carrying part keeps a piece of its own cause.
 func TestInvariantR7SwitchCauses(t *testing.T) {
-	var errs []error
-	for i, route := range switchRouteOrder {
-		cause := fmt.Sprintf("cause-%d-", i) + strings.Repeat("x", execWeakenCauseLength)
-		errs = append(errs, &execModeSwitchState{reason: ExecModeSwitching, route: route, cause: cause})
-	}
-	_, message := execSwitchStatus(errors.Join(errs...))
-	bare := 0
-	for _, route := range switchRouteOrder {
-		bare += utf8.RuneCountInString(execSwitchMessages[ExecModeSwitching][route]) + len(" (); ")
-	}
-	if n := utf8.RuneCountInString(message); n > bare+execWeakenCauseLength {
-		t.Errorf("R7: switch message of %d runes, want at most %d (one shared cause bound)", n, bare+execWeakenCauseLength)
-	}
-	for i := range switchRouteOrder {
-		if !strings.Contains(message, fmt.Sprintf("cause-%d-", i)) {
-			t.Errorf("R7: cause %d missing: %q", i, message)
+	cause := func(tag string) string { return tag + strings.Repeat("x", 400) }
+	for variants := 0; variants <= len(switchRouteOrder); variants++ {
+		for _, weaken := range []bool{false, true} {
+			for _, refusal := range []string{"", "keeps-Audit", "keeps-Strict", "both"} {
+				if variants == 0 && !weaken {
+					continue
+				}
+				name := fmt.Sprintf("variants=%d/weaken=%v/refusal=%s", variants, weaken, refusal)
+				t.Run(name, func(t *testing.T) {
+					c, _, _, _ := setup(t, execPolicy("exec", api.ModeAudit))
+					p := parsePolicy(mustUnstructured(t, execPolicy("exec", api.ModeAudit)))
+					errs := []error{errors.New("publish failed")}
+					var tags, whole []string
+					for i := range variants {
+						tag := fmt.Sprintf("sw%d:", i)
+						tags = append(tags, tag)
+						errs = append(errs, &execModeSwitchState{reason: ExecModeSwitching, route: switchRouteOrder[i], cause: cause(tag)})
+					}
+					if weaken {
+						compiled := CompiledPolicy{Identity: p.identity}
+						compiled.Exec.Default = "allow"
+						c.active["other"] = installed{plan: Plan{Policies: []CompiledPolicy{compiled}}, execWeakenPending: true, execWeakenCause: cause("wk:")}
+						tags = append(tags, "wk:")
+					}
+					if refusal == "keeps-Audit" || refusal == "both" {
+						errs = append(errs, &ExecKeepsAuditError{})
+						whole = append(whole, keepsAuditStatusMessage(1, 0))
+					}
+					if refusal == "keeps-Strict" || refusal == "both" {
+						errs = append(errs, &keepsStrictError{err: ErrExecFenceKeepsStrict})
+						whole = append(whole, keepsStrictMessage(0, 1, 0))
+					}
+					msg := c.report(p, errors.Join(errs...)).Status.Conditions[0].Message
+					if n := utf8.RuneCountInString(msg); n > api.MaxStatusDiagnosticLength {
+						t.Errorf("R7: %d runes", n)
+					}
+					for _, r := range whole {
+						if !strings.Contains(msg, r) {
+							t.Errorf("R7: refusal cut: %q in %q", r, msg)
+						}
+					}
+					for _, tag := range tags {
+						if !strings.Contains(msg, tag) {
+							t.Errorf("R7: cause %q dropped entirely: %q", tag, msg)
+						}
+					}
+				})
+			}
 		}
 	}
 }
@@ -286,6 +320,17 @@ func TestInvariants(t *testing.T) {
 			w.terminal = true
 			return w
 		}},
+		{"switch/unknown, then a Strict edit", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			refresh(t, w)
+			updatePolicy(t, s.client, execPolicy("exec", api.ModeEnforce))
+			// The real fence refuses a Strict plan while the route may be
+			// Audit (beforeReplace, routeAudit): ExecKeepsAuditError.
+			s.fence.replaceErrors = map[string]error{bindingKey(binding()): &ExecKeepsAuditError{}}
+			refresh(t, w)
+			return w
+		}},
 		{"held/drain", func(t *testing.T) *invWorld { return invHeld(t, true) }},
 		{"held/definite refusal", func(t *testing.T) *invWorld { return invHeld(t, false) }},
 		{"partial commit/drain", func(t *testing.T) *invWorld {
@@ -390,6 +435,14 @@ func checkInvariants(t *testing.T, w *invWorld) {
 			if w.routes.class[key] != "strict" || held || sw.unknown || unconfirmed {
 				t.Errorf("R4: %s claims Strict with route %q, held %v, unknown %v, unconfirmed %v: %q", uid, w.routes.class[key], held, sw.unknown, unconfirmed, msg)
 			}
+		}
+		// R4, Audit side: no last-good Audit claim while the outcome is
+		// unknown (IG may run Strict).
+		if sw.unknown && strings.Contains(msg, "keeps its last-good Audit exec policy") {
+			t.Errorf("R4: %s claims the last-good Audit route while the outcome is unknown: %q", uid, msg)
+		}
+		if sw.unknown && !strings.Contains(msg, "outcome is unknown") {
+			t.Errorf("R4: %s outcome unknown but the status does not say so: %s %q", uid, ready.Reason, msg)
 		}
 		// R7.
 		if n := utf8.RuneCountInString(msg); n > api.MaxStatusDiagnosticLength {

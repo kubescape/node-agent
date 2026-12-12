@@ -1006,6 +1006,16 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 //	(lost reply, protocol      step did not run, so a switch keeps refused while the route may be
 //	fault)                     its intent (FencePending) and       Audit over a Strict child (R1)
 //	                           retries the weaken
+//	committed in IG, protocol  not Committed, ProtectionUnconfirmed  told before the fault return
+//	fault in node-agent        (protocolFault latches for the     (FullBackend.publication):
+//	(publication's generation  record's life); nothing stays      NativeCommitted, or for a
+//	or catalog check)          pending for a Resume                generation mismatch
+//	                                                               NativeOutcomeUnknown (Audit
+//	                                                               plan); the refence is refused
+//	unknown switch, then an    the fence refuses the Strict plan  maybeAudit stays; the pending
+//	edit back to Strict        (keeps-Audit, disowned): the       publication is not finalized:
+//	                           unknown status (no Audit and no    an edit back to Audit resumes
+//	                           Strict claim)                      it, a restart ends it
 //	unknown, unconfirmed       the unknown status (no Strict       as above
 //	                           claim), intent kept
 //

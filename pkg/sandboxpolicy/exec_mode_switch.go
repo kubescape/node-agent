@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
+
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
 // Live exec mode switch, Strict to Audit (SUB-10615). A running container's
@@ -136,6 +139,8 @@ type execModeSwitchState struct {
 const (
 	routeHeld        = "held"
 	routeUnconfirmed = "unconfirmed"
+	// routeStrictEdit marks an unknown outcome under an edit back to Strict.
+	routeStrictEdit = "strict-edit"
 )
 
 // switchRoutes orders the route variants of one reason in the message.
@@ -180,6 +185,7 @@ const (
 	execSwitchDrainingMessage            = "switching exec from Strict to Audit: execs of the old revision were still in flight; last-good Strict exec policy enforced, retried at the next refresh"
 	execSwitchUnsupportedMessage         = "this node's exec engine cannot switch a running container from Strict to Audit; it keeps its Strict exec policy until it restarts"
 	execSwitchUnknownMessage             = "switching exec from Strict to Audit: the publication's outcome is unknown (the exec policy is Strict or Audit), finalized at the next refresh"
+	execSwitchUnknownStrictEditMessage   = "switching exec from Strict to Audit: the publication's outcome is unknown (the exec policy is Strict or Audit); the edit back to Strict is not applied until it is resolved: edit the policy back to Audit to finalize the switch, or restart the container"
 	execSwitchingMessage                 = "switching exec from Strict to Audit did not commit; last-good Strict exec policy enforced, retried at the next refresh"
 	execSwitchHeldMessage                = "switching exec from Strict to Audit did not commit; the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh"
 	execSwitchUnconfirmedMessage         = "switching exec from Strict to Audit did not commit; this binding's exec protection is unconfirmed (no Strict exec policy is confirmed), retried at the next refresh"
@@ -210,13 +216,21 @@ func execSwitchRank(reason string) int {
 // (each distinct reason once, highest first; ExecModeSwitching with its
 // distinct causes).
 func execSwitchStatus(err error) (string, string) {
+	reason, parts := execSwitchParts(err)
+	message, _ := composeStatusTail(parts, nil)
+	return reason, message
+}
+
+// execSwitchParts is execSwitchStatus with each part's causes kept apart, so
+// the status can cut them to one shared budget (composeStatusTail).
+func execSwitchParts(err error) (string, []statusPart) {
 	// found: any state of the reason; byRoute: the reasons' states that
 	// are not unknown, per route variant, with their causes (each variant
 	// its own message).
 	found := map[string]bool{}
 	byRoute := map[string]map[string]bool{}
 	causes := map[string][]string{}
-	unknown := false
+	unknown, unknownStrictEdit := false, false
 	var walk func(error)
 	walk = func(e error) {
 		switch u := e.(type) {
@@ -224,8 +238,12 @@ func execSwitchStatus(err error) (string, string) {
 			return
 		case *execModeSwitchState:
 			found[u.reason] = true
-			unknown = unknown || u.unknown
 			if u.unknown {
+				if u.route == routeStrictEdit {
+					unknownStrictEdit = true
+				} else {
+					unknown = true
+				}
 				return
 			}
 			if byRoute[u.reason] == nil {
@@ -250,24 +268,8 @@ func execSwitchStatus(err error) (string, string) {
 	for _, c := range causes {
 		slices.Sort(c)
 	}
-	// The route variants share one cause bound, like the weaken causes:
-	// the status adds the weaken note and the deny-all refusals after this
-	// message, and its bound must neither cut them nor a variant's cause.
-	withCause := 0
-	for _, route := range switchRouteOrder {
-		if byRoute[ExecModeSwitching][route] && len(causes[route]) > 0 {
-			withCause++
-		}
-	}
-	withCauses := func(message string, causes []string) string {
-		if len(causes) == 0 {
-			return message
-		}
-		cause, _ := boundedText(strings.Join(causes, "; "), execWeakenCauseLength/withCause)
-		return message + " (" + cause + ")"
-	}
 	best := ""
-	var parts []string
+	var parts []statusPart
 	for _, r := range []string{ExecModeSwitchInterrupted, ExecModeSwitchDraining, ExecModeSwitchUnsupported, ExecModeSwitching} {
 		if !found[r] {
 			continue
@@ -281,23 +283,106 @@ func execSwitchStatus(err error) (string, string) {
 		switch r {
 		case ExecModeSwitching, ExecModeSwitchDraining:
 			if r == ExecModeSwitching && unknown {
-				parts = append(parts, execSwitchUnknownMessage)
+				parts = append(parts, statusPart{text: execSwitchUnknownMessage})
+			}
+			if r == ExecModeSwitching && unknownStrictEdit {
+				parts = append(parts, statusPart{text: execSwitchUnknownStrictEditMessage})
 			}
 			for _, route := range switchRouteOrder {
 				if !byRoute[r][route] {
 					continue
 				}
-				message := execSwitchMessages[r][route]
+				part := statusPart{text: execSwitchMessages[r][route]}
 				if r == ExecModeSwitching {
-					message = withCauses(message, causes[route])
+					part.cause = strings.Join(causes[route], "; ")
 				}
-				parts = append(parts, message)
+				parts = append(parts, part)
 			}
 		case ExecModeSwitchInterrupted:
-			parts = append(parts, execSwitchInterruptedMessage)
+			parts = append(parts, statusPart{text: execSwitchInterruptedMessage})
 		}
 	}
-	return best, strings.Join(parts, "; ")
+	return best, parts
+}
+
+// statusPart is one part of a status message: its fixed text, and its
+// causes, cut to the part's share of the bound (composeStatusTail).
+type statusPart struct{ text, cause string }
+
+// composeStatusTail joins parts, then refusals, within the diagnostic bound
+// (R7). The refusals (deny-all, restart-required) are reserved whole. Parts
+// that fit as they are (causes at most execWeakenCauseLength) are kept;
+// otherwise the room left is split fairly over the parts, a part within its
+// share keeps it whole and gives the rest back, and a longer part is cut to
+// its share, keeping at least statusCauseMinimum runes of its own cause: no
+// part and no cause is dropped entirely.
+func composeStatusTail(parts []statusPart, refusals []string) (string, bool) {
+	const sep = len("; ")
+	room := api.MaxStatusDiagnosticLength
+	for _, r := range refusals {
+		room -= utf8.RuneCountInString(r) + sep
+	}
+	cut := false
+	natural := make([]string, len(parts))
+	total := 0
+	for i, p := range parts {
+		natural[i] = p.text
+		if p.cause != "" {
+			cause, c := boundedText(p.cause, execWeakenCauseLength)
+			cut = cut || c
+			natural[i] += " (" + cause + ")"
+		}
+		total += utf8.RuneCountInString(natural[i]) + sep
+	}
+	rendered := natural
+	if total > room {
+		cut = true
+		rendered = make([]string, len(parts))
+		open := make([]int, 0, len(parts))
+		for i := range parts {
+			open = append(open, i)
+		}
+		remaining := max(room, 0)
+		for moved := true; moved && len(open) > 0; {
+			moved = false
+			share := remaining/len(open) - sep
+			kept := open[:0]
+			for _, i := range open {
+				if n := utf8.RuneCountInString(natural[i]); n <= share {
+					rendered[i], remaining, moved = natural[i], remaining-n-sep, true
+				} else {
+					kept = append(kept, i)
+				}
+			}
+			open = kept
+		}
+		if len(open) > 0 {
+			share := max(remaining/len(open)-sep, 0)
+			for _, i := range open {
+				rendered[i] = fitStatusPart(parts[i], share)
+			}
+		}
+	}
+	all := append(slices.DeleteFunc(rendered, func(s string) bool { return s == "" }), refusals...)
+	return strings.Join(all, "; "), cut
+}
+
+// statusCauseMinimum is the least of its own cause a part keeps when the
+// status is cut to its share.
+const statusCauseMinimum = 16
+
+// fitStatusPart cuts p to share runes: its cause to what the text leaves
+// (at least statusCauseMinimum), then the text to the rest.
+func fitStatusPart(p statusPart, share int) string {
+	if p.cause == "" {
+		text, _ := boundedText(p.text, share)
+		return text
+	}
+	const wrap = len(" ()")
+	causeLen := min(utf8.RuneCountInString(p.cause), execWeakenCauseLength, max(share-utf8.RuneCountInString(p.text)-wrap, statusCauseMinimum))
+	cause, _ := boundedText(p.cause, causeLen)
+	text, _ := boundedText(p.text, max(share-wrap-causeLen, 0))
+	return text + " (" + cause + ")"
 }
 
 // keepsStrictOnly reports whether err holds a keeps-Strict refusal and no
@@ -470,6 +555,16 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 			// an aborted unknown switch, an exec section removed): the
 			// route's class is known again, so no switch state outlives it.
 			delete(c.execSwitches, key)
+		} else if c.execSwitches[key].unknown {
+			// An edit back to Strict while a switch's outcome is unknown:
+			// the fence refuses it (the route may be Audit), and IG may
+			// run Strict, so neither the last-good Audit nor a Strict
+			// route is claimed. The pending publication is not finalized
+			// (that would apply the Audit edit the user undid): an edit
+			// back to Audit resumes it, a restart ends it.
+			disownKeepsAudit(backendErr)
+			report("unknown")
+			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, unknown: true, route: routeStrictEdit})
 		}
 		// No intent: no live Strict route of this agent to switch. The
 		// fence keeping the child Strict with no route of this agent is
@@ -564,19 +659,25 @@ func switchRoute(b preparedExecBinding, backendErr error) string {
 // weaken steps (bounded: a restart in this state leaves the container
 // denying every exec, so the cause must be visible).
 func execWeakenNote(n int, causes []string) string {
-	if n == 0 {
+	part := execWeakenPart(n, causes)
+	if part.text == "" {
 		return ""
 	}
-	note := fmt.Sprintf(execWeakenPendingNote, n)
+	note, _ := composeStatusTail([]statusPart{part}, nil)
+	return note
+}
+
+// execWeakenPart is the weaken note with its causes kept apart (no text:
+// no pending weaken).
+func execWeakenPart(n int, causes []string) statusPart {
+	if n == 0 {
+		return statusPart{}
+	}
 	// Sorted: c.active is a map, and a reordered message would rewrite the
 	// status at every refresh.
 	causes = slices.DeleteFunc(slices.Clone(causes), func(c string) bool { return c == "" })
 	slices.Sort(causes)
-	if len(causes) > 0 {
-		cause, _ := boundedText(strings.Join(causes, "; "), execWeakenCauseLength)
-		note += " (" + cause + ")"
-	}
-	return note
+	return statusPart{text: fmt.Sprintf(execWeakenPendingNote, n), cause: strings.Join(causes, "; ")}
 }
 
 // execWeakenCauseLength bounds the weaken causes in the status note, and

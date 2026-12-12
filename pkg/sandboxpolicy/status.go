@@ -103,7 +103,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			count(compiled, "exact")
 		}
 	}
-	weakenNote := execWeakenNote(weakenPending, weakenCauses)
+	weakenPart := execWeakenPart(weakenPending, weakenCauses)
 	// Pod cgroup bindings enforce too, even when no container binding does,
 	// but only where the witness counters confirm it.
 	if reporter, ok := c.backend.(PodPlanReporter); ok {
@@ -317,7 +317,12 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// Strict over no route of this agent. A node-wide cause, a refused
 		// section, the kernel runtime check and an unreadable witness keep
 		// their reason.
-		if switchReason, switchMessage := execSwitchStatus(failure); switchReason != "" {
+		// The switch parts, the weaken note and the refusals are appended
+		// once, within one budget (composeStatusTail): the refusals whole,
+		// every cause cut to its share, none dropped (R7).
+		var tail []statusPart
+		var refusals []string
+		if switchReason, switchParts := execSwitchParts(failure); switchReason != "" {
 			onlyKeepsStrict := !unconfirmedOther && !podFaulted && protectionKeepsStrictOnly(failure)
 			switch {
 			case reason == "NotReady",
@@ -325,27 +330,14 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 				reason == "ProtectionUnconfirmed" && switchReason == ExecModeSwitchInterrupted && onlyKeepsStrict:
 				reason = switchReason
 			}
-			if switchMessage != "" {
-				// The switch message carries each binding's cause: bound
-				// it too, or the status write exceeds the CRD limit and
-				// the previous (perhaps Ready) status stays.
-				var cut bool
-				message, cut = appendBounded(message, switchMessage)
-				status.Truncated = status.Truncated || cut
-			}
+			tail = append(tail, switchParts...)
 		}
-		if weakenNote != "" {
-			// The weaken note before the refusals below (they deny every exec
-			// and must stay whole under the bound).
-			var cut bool
-			message, cut = appendBounded(message, weakenNote)
-			weakenNote = ""
-			status.Truncated = status.Truncated || cut
+		if weakenPart.text != "" {
+			tail = append(tail, weakenPart)
+			weakenPart = statusPart{}
 		}
 		if kept+lost > 0 {
-			var cut bool
-			message, cut = appendBounded(message, keepsAuditStatusMessage(kept, lost))
-			status.Truncated = status.Truncated || cut
+			refusals = append(refusals, keepsAuditStatusMessage(kept, lost))
 		}
 		// Strict to Audit refused: say, over every binding of the policy,
 		// whether the Strict route still enforces or, owned by no one, the
@@ -355,21 +347,27 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// stay visible. The diagnostic bound cuts from the end: the other
 		// cause is shortened, never the refusal.
 		if owned, unowned, unknown := countKeepsStrict(failure); owned+unowned+unknown > 0 {
+			refusals = append(refusals, keepsStrictMessage(owned, unowned, unknown))
+		}
+		if len(tail)+len(refusals) > 0 {
+			// The message before the tail is cut first.
+			composed, composedCut := composeStatusTail(tail, refusals)
 			var cut bool
-			message, cut = appendBounded(message, keepsStrictMessage(owned, unowned, unknown))
-			status.Truncated = status.Truncated || cut
+			message, cut = appendBounded(message, composed)
+			status.Truncated = status.Truncated || cut || composedCut
 		}
 	} else if r, m := notReady(network, file, p.identityStatus.NotReady); r != "" {
 		// The policy enforces, with degraded defaults (see Degraded).
 		ready, reason, message = metav1.ConditionFalse, r, m
 	}
-	if weakenNote != "" {
+	if weakenPart.text != "" {
 		// Ready stays as it is: the Audit route enforces and attested; the
 		// fence is stricter than it until the weaken step succeeds. Added
 		// within the diagnostic bound, the message cut first.
+		composed, composedCut := composeStatusTail([]statusPart{weakenPart}, nil)
 		var cut bool
-		message, cut = appendBounded(message, weakenNote)
-		status.Truncated = status.Truncated || cut
+		message, cut = appendBounded(message, composed)
+		status.Truncated = status.Truncated || cut || composedCut
 	}
 	status.Stale = stale
 	// Admission rejects appliedGeneration above observedGeneration, which
