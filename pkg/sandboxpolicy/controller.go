@@ -1626,9 +1626,10 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			// Same-plan Replace is an attestation/cleanup retry, not a gadget restart.
 			// Never infer current protection merely from a prior successful revision.
 			if c.options.ExecFence != nil && census == nil && current.noExec() {
-				// A valid empty exec policy uses the native backend but no exec
-				// fence. If it replaces a managed route, first commit removal
-				// of that route, then publish the empty policy.
+				// A binding with no exec policy (http only, for example) gets
+				// no exec route and no exec fence: SectionBackend gives exec
+				// an empty plan. If a managed route is left, first commit its
+				// removal, then replace the binding's other sections.
 				backendErr = c.withdrawManagedFence(ctx, binding, old, hasOld)
 			}
 			if backendErr == nil {

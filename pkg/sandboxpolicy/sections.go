@@ -24,7 +24,7 @@ const (
 // SectionBackend drives one backend per policy section.
 //
 // A binding whose old and new plans have only exec sections, and every policy
-// of them carries exec, goes straight to the exec backend, unchanged.
+// of the new plan carries exec, goes straight to the exec backend, unchanged.
 // Otherwise the plan is split into an exec plan
 // and one plan per other section (privilege, network, file), each with its own
 // revision. When no policy object holds exec and another section, the exec
