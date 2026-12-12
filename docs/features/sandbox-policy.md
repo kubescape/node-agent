@@ -1814,7 +1814,12 @@ the states; `TestInvariants` (controller) and `TestPublicationInvariants`
   route is an Audit binding that blocks.
 - **R2.** A publication asks IG for a class change (`AllowClassChange`)
   only when the fence's class-change guard kept the child's handover for
-  that same publication. Why: IG would otherwise switch the route to
+  that same publication, and the guard keeps it only when the fence row
+  shows the child bound to this agent's live incarnation at that moment.
+  A child refenced earlier (a refused or unknown Strict update, a failed
+  attestation) is not switched: the publication is refused as keeps-Strict
+  with the deny-all reason (no handover), and nothing is refenced
+  (TestFenceInvariantR2). Why: IG would otherwise switch the route to
   Audit next to a refenced child, the deny-all of R1.
 - **R3.** Ready is True only after a successful attestation of the exec
   route that actually committed. The one exception is a pending weaken

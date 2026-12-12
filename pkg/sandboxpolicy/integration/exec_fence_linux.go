@@ -876,11 +876,14 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 				if old.Owner != 0 {
 					refence = append(refence, old.ChildRef)
 				}
-			case old.Mode == rf.Strict && mode == rf.Audit && c.candidate.Plan.ExecClassChange && m.classSwitchable(c.identity):
+			case old.Mode == rf.Strict && mode == rf.Audit && c.candidate.Plan.ExecClassChange && m.classSwitchable(c.identity) && m.childBound(old):
 				// Strict to Audit switch of this agent's live Strict
 				// route: the child keeps its last-good Strict class (and
 				// its handover) until the route commits Audit and
-				// CommitClassWeaken weakens it (VerifyAndMove).
+				// CommitClassWeaken weakens it (VerifyAndMove). Only a
+				// child still bound to this incarnation (R2): a refenced
+				// one has no handover, so the publication is refused as
+				// keeps-Strict with Bound false (the deny-all refusal).
 				mode, switching = old.Mode, true
 			case mode != old.Mode:
 				// Weakening (Strict to Audit) or Off keeps the last-good
@@ -981,6 +984,13 @@ func liveClassSwitchEligible(uint64) bool { return false }
 func (m *ExecFenceManager) classWeaker() classWeakener {
 	w, _ := m.kernel.(classWeakener)
 	return w
+}
+
+// childBound: the census row shows the child bound to a native route of
+// the live incarnation (its handover kept). A read error is not bound.
+func (m *ExecFenceManager) childBound(c rf.ChildState) bool {
+	s, err := m.kernel.Snapshot()
+	return err == nil && s.LiveIncarnation != 0 && c.Owner == s.LiveIncarnation && c.Generation != 0
 }
 
 // classSwitchable reports whether the binding's live Strict child can
@@ -1116,6 +1126,11 @@ func (m *ExecFenceManager) BeforeNativeClassChange(ctx context.Context, b sandbo
 		return false, m.BeforeNativeUpdate(ctx, b)
 	}
 	defer m.mu.Unlock()
+	// R2: kept only for a child the row shows bound now, whatever the
+	// census prepared. No refence either way.
+	if bound, err := m.strictChildBound(v); !bound {
+		return false, &sandboxpolicy.ExecFenceKeepsStrictError{Unknown: err != nil}
+	}
 	if m.nativeEpoch == math.MaxUint64 {
 		return false, fmt.Errorf("native fence mutation epoch exhausted")
 	}

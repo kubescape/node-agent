@@ -377,39 +377,59 @@ func TestExecFenceStrictEditAfterVerifyEarlyReturn(t *testing.T) {
 	}
 }
 
-// A child refenced by an older cause (its row has no owner and no
-// generation: a Strict update that failed attestation before the switch; a
-// switch's own failed step never refences) is Strict and bound to no route.
-// When the refresh attests the Audit route but the weaken fails, every exec
-// is denied.
-// That is not a pending weaken (Ready with a note) but unconfirmed
-// protection: VerifyAndMove returns a plain error. An unreadable row is
-// unconfirmed too.
-func TestExecFenceWeakenFailureAfterRefenceUnconfirmed(t *testing.T) {
-	for _, unreadable := range []bool{false, true} {
-		m, f, w, b, child := liveStrictFence(t, true)
-		audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
-		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
-			t.Fatal(err)
-		}
-		// The kernel row after the older refence: no owner, no generation.
-		f.state.Revision++
-		f.state.Children = []rf.ChildState{{ChildRef: child, Mode: rf.Strict}}
-		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
-			t.Fatal(err)
-		}
-		if err := m.BeforeReplace(t.Context(), b, "a1"); err != nil {
-			t.Fatal(err)
-		}
-		m.SetAttester(fenceTestAttester{generation: 6})
-		w.weakenErr = errors.New("fence row busy")
-		if unreadable {
-			f.err = errors.New("row unreadable")
-		}
-		err := m.VerifyAndMove(t.Context(), b, "a1")
-		if err == nil || errors.As(err, new(*sandboxpolicy.ExecFenceWeakenPendingError)) {
-			t.Fatalf("unreadable %v: weaken failure over a refenced child: %v, want an unconfirmed error", unreadable, err)
-		}
+// R2: the class-change guard keeps the handover (kept) only for a child its
+// row shows bound to this incarnation now. A child refenced by an older
+// cause (a refused or unknown Strict update, a failed attestation: no
+// owner, no generation) has no handover, so the switch is refused as
+// keeps-Strict with Bound false (the deny-all refusal), with no refence:
+// IG must not switch the route next to an unbound Strict child. The guard
+// rereads the row, so a child refenced after the census is refused too.
+func TestFenceInvariantR2(t *testing.T) {
+	for _, state := range []string{"bound", "refenced (unbound) before the switch", "refenced after the census", "row unreadable after the census"} {
+		t.Run(state, func(t *testing.T) {
+			m, f, _, b, child := liveStrictFence(t, true)
+			unbound := []rf.ChildState{{ChildRef: child, Mode: rf.Strict}}
+			if state == "refenced (unbound) before the switch" {
+				f.state.Revision++
+				f.state.Children = unbound
+			}
+			audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
+			if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+				t.Fatal(err)
+			}
+			replaceErr := m.BeforeReplace(t.Context(), b, "a1")
+			switch state {
+			case "refenced after the census":
+				f.state.Revision++
+				f.state.Children = unbound
+			case "row unreadable after the census":
+				f.err = errors.New("row unreadable")
+			}
+			kept, err := m.BeforeNativeClassChange(t.Context(), b, "a1")
+			f.err = nil
+			bound, _ := m.strictChildBound(m.bindings[fenceBindingID(b)])
+			if kept && (!bound || state == "row unreadable after the census") {
+				t.Fatalf("R2: kept the handover of an unbound child (err %v)", err)
+			}
+			if len(f.sealed) != 0 {
+				t.Fatalf("refused switch refenced %v", f.sealed)
+			}
+			if state == "bound" {
+				if replaceErr != nil || err != nil || !kept {
+					t.Fatalf("bound child: replace %v guard %v kept %v", replaceErr, err, kept)
+				}
+				return
+			}
+			if kept || err == nil {
+				t.Fatalf("unbound child: kept %v err %v, want a refusal", kept, err)
+			}
+			if state == "refenced (unbound) before the switch" {
+				var strict *sandboxpolicy.ExecFenceKeepsStrictError
+				if !errors.As(replaceErr, &strict) || strict.Bound {
+					t.Fatalf("unbound before the switch: BeforeReplace %v, want keeps-Strict with Bound false", replaceErr)
+				}
+			}
+		})
 	}
 }
 
