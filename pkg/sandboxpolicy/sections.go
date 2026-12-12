@@ -23,8 +23,9 @@ const (
 
 // SectionBackend drives one backend per policy section.
 //
-// A binding whose old and new plans have only exec sections goes straight to
-// the exec backend, unchanged. Otherwise the plan is split into an exec plan
+// A binding whose old and new plans have only exec sections, and every policy
+// of them carries exec, goes straight to the exec backend, unchanged.
+// Otherwise the plan is split into an exec plan
 // and one plan per other section (privilege, network, file), each with its own
 // revision. When no policy object holds exec and another section, the exec
 // plan and its revision are what the controller gives the exec policies alone,
@@ -763,7 +764,7 @@ func (s *SectionBackend) split(plan Plan) sectionPlans {
 	}
 	shared := false
 	for _, p := range plan.Policies {
-		if p.Exec.Default != "" && s.hasOtherSection(p) {
+		if p.carriesExec() && s.hasOtherSection(p) {
 			shared = true
 		}
 	}
@@ -787,7 +788,7 @@ func (s *SectionBackend) split(plan Plan) sectionPlans {
 	}
 	var execParts []execPart
 	for _, p := range plan.Policies {
-		if p.Exec.Default == "" {
+		if !p.carriesExec() {
 			continue
 		}
 		e := p
@@ -1108,6 +1109,11 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	old := s.withFailing(k, s.normalize(s.active[k]))
 	if old.execOnly() {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
+		if _, tracked := s.active[k]; held != nil && tracked && old.exec.Revision == "" {
+			// No exec route here (an http-only binding): nothing to hold.
+			delete(s.active, k)
+			return WithdrawResult{Committed: true}, nil
+		}
 		if held != nil {
 			return WithdrawResult{ProtectionUnconfirmed: old.exec.Revision != ""}, fmt.Errorf("exec section: %w", held)
 		}

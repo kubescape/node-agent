@@ -1335,6 +1335,12 @@ func TestSectionBackendPolicyWithoutExecStaysOutOfExec(t *testing.T) {
 			t.Fatalf("sources only %d: exec plan %+v", i, got)
 		}
 	}
+	// Also next to a policy that holds exec and another section: both reach
+	// exec (the shared engine then refuses the two-policy plan, D3).
+	both := CompiledPolicy{Identity: PolicyIdentity{UID: "b"}, Revision: "b", Exec: api.ExecSection{Default: api.ActionDeny}, Network: networkPlan()}
+	if got := s.ExecPlan(plan(both, sourcesOnly, httpOnly)); len(got.Policies) != 2 || got.Policies[0].Network != nil {
+		t.Fatalf("shared: exec plan %+v", got)
+	}
 	for i, p := range []Plan{plan(httpOnly), plan(httpOnly, netPolicy)} {
 		if got := s.ExecPlan(p); got.Revision != "" || len(got.Policies) != 0 {
 			t.Fatalf("http only %d: exec plan %+v", i, got)
@@ -1350,5 +1356,12 @@ func TestSectionBackendPolicyWithoutExecStaysOutOfExec(t *testing.T) {
 		if err := s.Attest(context.Background(), hb, p.Revision); err != nil {
 			t.Fatalf("http only %d: attest: %v", i, err)
 		}
+		// No exec route to hold: a held exec census does not block withdrawal.
+		if r, err := s.WithdrawHoldingExec(context.Background(), hb, errors.New("census held")); err != nil || !r.Committed {
+			t.Fatalf("http only %d: withdraw while held: %+v %v", i, r, err)
+		}
+	}
+	if exec.withdrawals != 0 {
+		t.Fatalf("exec withdrawn %d times", exec.withdrawals)
 	}
 }
