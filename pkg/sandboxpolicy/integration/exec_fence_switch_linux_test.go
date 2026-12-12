@@ -254,3 +254,46 @@ func TestExecFenceSwitchRefusesFirstPublicationCustody(t *testing.T) {
 	}
 	m.native[fenceBindingID(b)] = release
 }
+
+// An edit back to Strict while a committed switch waits for its weaken: IG
+// froze the route Audit, so the Strict publication is refused before any
+// refence (ExecKeepsAuditError), and the child stays Strict and bound to
+// this agent's Audit route. Before, the census saw Strict over Strict, the
+// native change refenced the child, and IG then refused Strict on the Audit
+// route: every exec in the container was denied until it restarted. An
+// Audit plan with the intent afterwards still completes the weaken.
+func TestExecFenceStrictEditWhileWeakenPending(t *testing.T) {
+	m, f, w, b, child := liveStrictFence(t, true)
+	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatal(err)
+	}
+	w.weakenErr = errors.New("fence row busy")
+	m.SetAttester(fenceTestAttester{generation: 6})
+	if err := m.VerifyAndMove(t.Context(), b, "a1"); !errors.As(err, new(*sandboxpolicy.ExecFenceWeakenPendingError)) {
+		t.Fatalf("failed weaken: %v", err)
+	}
+	strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeEnforce, "s2"), Known: true, Scope: true, MayStrict: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.BeforeReplace(t.Context(), b, "s2"); !errors.As(err, new(*sandboxpolicy.ExecKeepsAuditError)) {
+		t.Fatalf("Strict edit while the weaken is pending: %v, want ExecKeepsAuditError", err)
+	}
+	if len(f.sealed) != 0 || f.members[0].Mode != rf.Strict {
+		t.Fatalf("Strict edit: refenced %v members %+v, want the child kept Strict and bound", f.sealed, f.members)
+	}
+	w.weakenErr = nil
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.BeforeReplace(t.Context(), b, "a1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.VerifyAndMove(t.Context(), b, "a1"); err != nil || len(w.weakened) != 1 || w.weakened[0] != (weakenCall{child, 6}) || len(f.sealed) != 0 {
+		t.Fatalf("weaken after the refused edit: err %v weakened %v refenced %v", err, w.weakened, f.sealed)
+	}
+	if m.native[fenceBindingID(b)].weakenPending {
+		t.Fatal("weaken pending kept after the weaken")
+	}
+}

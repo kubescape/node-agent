@@ -111,7 +111,9 @@ type installed struct {
 	// switch whose fence step is pending (ExecFenceWeakenPendingError): the
 	// Audit route enforces and attested, the fence child is still Strict.
 	// Status keeps Ready, notes it and holds appliedGeneration back.
+	// execWeakenCause is the fence's error, named in that note.
 	execWeakenPending bool
+	execWeakenCause   string
 }
 
 type Controller struct {
@@ -1948,7 +1950,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// route handed over without a committed binding is never native-only.
 	// weakenPending: the exec section committed a Strict to Audit switch
 	// whose fence weaken step failed (ExecFenceWeakenPendingError).
-	weakenPending := false
+	weakenPending, weakenCause := false, ""
 	var podHold *execFencePodHold
 	nativeOnly := false
 	if errors.As(census, &podHold) {
@@ -2067,7 +2069,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 						// child stays Strict and bound to this route
 						// (stricter than it), so the binding is not
 						// unconfirmed: status keeps Ready and notes it.
-						weakenPending = true
+						weakenPending, weakenCause = true, weaken.Error()
 						break
 					}
 					result.ProtectionUnconfirmed = true
@@ -2090,7 +2092,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		if result.ActiveRevision != plan.Revision {
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
-		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execWeakenPending: weakenPending && !result.ProtectionUnconfirmed}
+		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execWeakenPending: weakenPending && !result.ProtectionUnconfirmed, execWeakenCause: weakenCause}
 		if err != nil && !result.ProtectionUnconfirmed {
 			return &cleanupError{err}
 		}

@@ -1611,19 +1611,27 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   The class the exec engine froze becomes Audit, so a later Strict edit is
   the Audit to Strict refusal.
 - **Draining.** IG refuses a class change while execs of the old revision
-  are still in flight past its drain timeout (per attempt). Nothing is
-  published, the last-good Strict route stays, and the policy reports Ready
-  False with reason `ExecModeSwitchDraining`. The switch is retried at each
-  refresh.
+  are still in flight past its drain timeout. Nothing is published, the
+  last-good Strict route stays, and the policy reports Ready False with
+  reason `ExecModeSwitchDraining`. The switch is retried at each refresh.
+  node-agent sets IG's drain timeout (`SharedRevisionDrainTimeout`, 3 s per
+  attempt) below the bound of a live route's update (`FullOperationTimeout`,
+  5 s); IG's default (10 s) would let that bound end the wait first, with a
+  context error and a publication left pending instead of the drain
+  refusal. A refresh holds the controller's lock while it publishes, so
+  each container that does not drain adds up to about 3 s to that refresh.
 - **Fence step pending.** If the weaken step fails after the commit, the
   child stays Strict and bound to this agent's route: stricter than the
   Audit route, so only an agent outage denies. It is not refenced. The
   policy stays Ready (the Audit route enforces and attested), its message
   adds "exec restart fence still Strict for N container(s) until its weaken
-  step succeeds", and `appliedGeneration` is left out while any binding of
-  the policy has the step pending. The intent is kept, so each refresh
-  retries the step; the route already runs the Audit revision, so nothing
-  is published again. A fence step that fails because the route failed
+  step succeeds" with the fence's error in parentheses, and
+  `appliedGeneration` is left out while any binding of the policy has the
+  step pending. The intent is kept, so each refresh retries the step; the
+  route already runs the Audit revision, so nothing is published again. An
+  edit back to Strict in this state is the Audit to Strict refusal
+  (`ExecModeSwitchRestartRequired`): the route stays Audit, and the child
+  stays Strict and bound, not refenced. A fence step that fails because the route failed
   attestation refences the child as usual (`ProtectionUnconfirmed`), and is
   retried the same way.
 - **Agent restart.** The switch's state is in memory only. An agent
@@ -1635,7 +1643,10 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   the container to apply Audit"). The agent cannot tell an interrupted
   switch from an edit made while it was down, and the message claims
   neither. After the weaken the child is Audit, and a restart ends as for
-  any Audit container (`ProtectionUnconfirmed`, not rebound).
+  any Audit container (`ProtectionUnconfirmed`, not rebound). A fence
+  refusal while this agent's own Strict route is bound and serves (its
+  custody cannot switch yet, for example a held census) is
+  `ExecModeSwitching` with the refusal as cause, not Interrupted.
 - **Reasons and precedence.** Highest first: `ExecModeSwitchInterrupted`,
   `ExecModeSwitchRestartRequired`, `ExecModeSwitchDraining`,
   `ExecModeSwitchUnsupported`, `ExecModeSwitching` (a switch that did not

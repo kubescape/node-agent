@@ -136,8 +136,21 @@ type SharedEngineConfig struct {
 	RevisionDrainTimeout         time.Duration
 }
 
+// SharedRevisionDrainTimeout is IG's revision drain bound (SharedNodeConfig
+// RevisionDrainTimeout) when SharedEngineConfig leaves it 0. It stays below
+// FullOperationTimeout, which bounds a live route's Replace: with IG's
+// default (10 s) the context ended the drain wait first, so a busy Strict to
+// Audit switch failed with the context error and a publication pending
+// finalization instead of ErrSharedRevisionDraining
+// (ExecModeSwitchDraining). It also bounds how long one draining binding
+// holds the controller's lock per refresh.
+const SharedRevisionDrainTimeout = 3 * time.Second
+
 func (c SharedEngineConfig) nodeConfig() fullruntime.SharedNodeConfig {
 	n := fullruntime.SharedNodeConfig{Profile: c.Profile, ABI3Development: true, Image: c.Image, FailClosedPollInterval: c.FailClosedPollInterval, RevisionDrainTimeout: c.RevisionDrainTimeout, ContainerdAddress: c.ContainerdAddress, ImageProcRoot: c.ImageProcRoot, ImageHostRoot: c.ImageHostRoot}
+	if n.RevisionDrainTimeout == 0 {
+		n.RevisionDrainTimeout = SharedRevisionDrainTimeout
+	}
 	if n.ImageProcRoot == "" {
 		n.ImageProcRoot = SharedDefaultImageProcRoot
 	}

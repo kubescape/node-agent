@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -74,7 +75,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	mappingsUnjudged := 0
 	// weakenPending: bindings whose Strict to Audit switch committed with
 	// the fence weaken step pending (the Audit route enforces).
-	weakenPending := 0
+	weakenPending, weakenCauses := 0, []string(nil)
 	for _, installed := range c.active {
 		for _, compiled := range installed.plan.Policies {
 			if compiled.Identity.UID != p.identity.UID {
@@ -88,6 +89,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			}
 			if installed.execWeakenPending && !installed.protectionUnconfirmed {
 				weakenPending++
+				if !slices.Contains(weakenCauses, installed.execWeakenCause) {
+					weakenCauses = append(weakenCauses, installed.execWeakenCause)
+				}
 			}
 			if installed.protectionUnconfirmed {
 				unconfirmed = true
@@ -350,7 +354,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// The policy enforces, with degraded defaults (see Degraded).
 		ready, reason, message = metav1.ConditionFalse, r, m
 	}
-	if note := execWeakenNote(weakenPending); note != "" {
+	if note := execWeakenNote(weakenPending, weakenCauses); note != "" {
 		// Ready stays as it is: the Audit route enforces and attested; the
 		// fence is stricter than it until the weaken step succeeds.
 		message += "; " + note

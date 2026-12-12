@@ -350,8 +350,10 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 		}
 		c.execSwitches[key] = sw
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchDraining})
-	case errors.As(backendErr, &keepsStrict):
-		// The fence refused the intent: no switchable route of this agent.
+	case errors.As(backendErr, &keepsStrict) && !keepsStrict.owned:
+		// The fence refused the intent and no Strict route of this agent
+		// serves the child. A refusal over an owned route (custody not
+		// switchable yet, a held census) is retried as ExecModeSwitching.
 		report("interrupted")
 		c.execSwitches[key] = sw
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchInterrupted})
@@ -364,10 +366,24 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 }
 
 // execWeakenNote states the bindings of p whose switch committed with the
-// fence step pending ("" none).
-func execWeakenNote(n int) string {
+// fence step pending ("" none), and the distinct causes of their failed
+// weaken steps (bounded: a restart in this state leaves the container
+// denying every exec, so the cause must be visible).
+func execWeakenNote(n int, causes []string) string {
 	if n == 0 {
 		return ""
 	}
-	return fmt.Sprintf(execWeakenPendingNote, n)
+	note := fmt.Sprintf(execWeakenPendingNote, n)
+	// Sorted: c.active is a map, and a reordered message would rewrite the
+	// status at every refresh.
+	causes = slices.DeleteFunc(slices.Clone(causes), func(c string) bool { return c == "" })
+	slices.Sort(causes)
+	if len(causes) > 0 {
+		cause, _ := boundedText(strings.Join(causes, "; "), execWeakenCauseLength)
+		note += " (" + cause + ")"
+	}
+	return note
 }
+
+// execWeakenCauseLength bounds the weaken causes in the status note.
+const execWeakenCauseLength = 256

@@ -71,6 +71,9 @@ type switchFence struct {
 	// unowned: the Strict child is not bound to a route of this agent (a
 	// previous agent's, after a restart).
 	unowned bool
+	// notSwitchable: the fence refuses the intent although this agent's
+	// Strict route is bound (custody without a census child yet).
+	notSwitchable bool
 }
 
 func (f *switchFence) ClassWeakenSupported() bool { return f.weaken }
@@ -90,7 +93,7 @@ func (f *switchFence) switching(b Binding, revision string) (bool, bool) {
 	if c == nil || !f.strict[bindingKey(b)] || !ExecPlanAuditOnly(Plan{Policies: execPolicies(c.Plan)}) {
 		return false, false
 	}
-	return f.weaken && c.Plan.ExecClassChange && !f.unowned, true
+	return f.weaken && c.Plan.ExecClassChange && !f.unowned && !f.notSwitchable, true
 }
 
 func (f *switchFence) BeforeReplace(ctx context.Context, b Binding, revision string) error {
@@ -264,7 +267,7 @@ func TestExecModeSwitchWeakenPendingThenRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := s.writer.reports["exec"].Status
-	if got := s.ready(); got.Status != metav1.ConditionTrue || !strings.Contains(got.Message, "exec restart fence still Strict for 1 container(s)") || report.AppliedGeneration != 0 {
+	if got := s.ready(); got.Status != metav1.ConditionTrue || !strings.Contains(got.Message, "exec restart fence still Strict for 1 container(s)") || !strings.Contains(got.Message, "fence row busy") || report.AppliedGeneration != 0 {
 		t.Fatalf("weaken pending: Ready %+v applied %d", got, report.AppliedGeneration)
 	}
 	if s.routes.class[key] != "audit" || len(s.fence.refenced) != 0 || !s.c.execSwitches[key].weakenPending {
@@ -569,5 +572,32 @@ func TestExecModeSwitchPersistentRefusal(t *testing.T) {
 	}
 	if ready := s.ready(); ready.Status != metav1.ConditionTrue || s.routes.class[key] != "audit" {
 		t.Fatalf("after the refusal cleared: Ready %+v class %q", ready, s.routes.class[key])
+	}
+}
+
+// The fence refuses the intent while this agent's own Strict route is bound
+// and serves (custody not switchable yet): the status is ExecModeSwitching
+// with the refusal as cause, never ExecModeSwitchInterrupted, which says the
+// container must restart. Before, every keeps-Strict refusal with the intent
+// reported Interrupted.
+func TestExecModeSwitchOwnedKeepsStrictNotInterrupted(t *testing.T) {
+	s := switchSetup(t, true, true)
+	s.fence.notSwitchable = true
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err == nil {
+		t.Fatal("refused switch reported no error")
+	}
+	ready := s.ready()
+	if ready.Status != metav1.ConditionFalse || ready.Reason != ExecModeSwitching || !strings.Contains(ready.Message, execSwitchingMessage) {
+		t.Fatalf("Ready %+v, want ExecModeSwitching", ready)
+	}
+	if !slices.Equal(s.metrics.results, []string{"strict_to_audit/failed"}) {
+		t.Fatalf("metrics %v", s.metrics.results)
+	}
+	s.fence.notSwitchable = false
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil {
+		t.Fatal(err)
+	}
+	if ready := s.ready(); ready.Status != metav1.ConditionTrue {
+		t.Fatalf("after custody became switchable: Ready %+v", ready)
 	}
 }

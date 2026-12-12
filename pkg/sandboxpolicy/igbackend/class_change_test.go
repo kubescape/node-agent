@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
@@ -334,5 +335,19 @@ func TestSharedAuditToStrictNeverAllowed(t *testing.T) {
 		if rec := f.backend.records[key(f.binding)]; rec.revision != auditPlan().Revision {
 			t.Fatalf("last-good Audit not kept: %q", rec.revision)
 		}
+	}
+}
+
+// IG's drain wait for a busy route must end before FullBackend's operation
+// timeout does: otherwise the context ends it, and a Strict to Audit switch
+// that waits for an exec fails with the context error and a pending
+// publication instead of ErrSharedRevisionDraining. Before, the agent left
+// the drain timeout 0 (IG's default, 10 s, above the 5 s operation bound).
+func TestSharedRevisionDrainTimeoutBelowOperationTimeout(t *testing.T) {
+	if got := (SharedEngineConfig{}).nodeConfig().RevisionDrainTimeout; got <= 0 || got >= FullOperationTimeout {
+		t.Fatalf("revision drain timeout %s, want in (0, %s)", got, FullOperationTimeout)
+	}
+	if got := (SharedEngineConfig{RevisionDrainTimeout: time.Second}).nodeConfig().RevisionDrainTimeout; got != time.Second {
+		t.Fatalf("explicit drain timeout replaced: %s", got)
 	}
 }
