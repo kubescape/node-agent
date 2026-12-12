@@ -938,10 +938,10 @@ func TestExecModeSwitchLongCauseKeepsRefusal(t *testing.T) {
 				c.active["other"] = installed{plan: Plan{Policies: []CompiledPolicy{compiled}}, execWeakenPending: true, execWeakenCause: long}
 			}
 			got := c.report(p, tc.failure).Status.Conditions[0]
-			if tc.weaken && !strings.Contains(got.Message, "weaken step") {
+			if tc.weaken && !strings.Contains(got.Message, "weaken step") && !strings.Contains(got.Message, "more (see the status error)") {
 				t.Fatalf("no weaken note in %q", got.Message)
 			}
-			if !strings.HasSuffix(got.Message, tc.refusal) || utf8.RuneCountInString(got.Message) > api.MaxStatusDiagnosticLength {
+			if !strings.Contains(got.Message, tc.refusal) || utf8.RuneCountInString(got.Message) > api.MaxStatusDiagnosticLength {
 				t.Fatalf("refusal %q not kept whole in %q (%d runes)", tc.refusal, got.Message, utf8.RuneCountInString(got.Message))
 			}
 		})

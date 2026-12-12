@@ -122,6 +122,9 @@ var errSharedQualificationOnly = fmt.Errorf("shared node engine is qualification
 // SharedEngineConfig is administrator configuration, never policy input.
 type SharedEngineConfig struct {
 	Profile fullruntime.SharedProfile
+	// classChange: the image advertises the live class change (read at
+	// selection, sharedImageClassChange).
+	classChange bool
 	// Image names the trusted shared image in Store (an explicit OCI target
 	// is pretrusted by IG, not signature-verified here; the product start
 	// also binds its manifest digest).
@@ -234,6 +237,10 @@ type SharedEngine struct {
 	// classChange is IG's live class-change surface (sharedClassChange);
 	// set at construction.
 	classChange sharedClassChange
+	// imageClassChange: the product image advertises the class change
+	// (read at agent start); nodeClassChange answers with it until the
+	// node starts.
+	imageClassChange bool
 
 	// unavailable is the product start's refusal at agent start (kernel or
 	// image selection, manifest binding, profile): nothing ever starts and

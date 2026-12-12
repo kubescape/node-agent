@@ -1,15 +1,23 @@
 package igbackend
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	goruntime "runtime"
 	"testing"
 	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime/local"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/specs-go"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2/content/memory"
 )
 
 // Without the exec fence, IG refuses an Audit to Strict revision of a live
@@ -578,4 +586,73 @@ func TestSharedSwitchUnknownOutcomeKeepsHandover(t *testing.T) {
 			t.Fatalf("superseded %v: no class-change guard call", superseded)
 		}
 	}
+}
+
+// After an agent restart the fence refuses every publication of an
+// interrupted switch, so no binding starts the node: the capability comes
+// from the image (its config's class-change annotation, read at agent
+// start), or the controller would skip ExecModeSwitchInterrupted and report
+// ProtectionUnconfirmed. The started node's answer replaces it.
+func TestExecModeSwitchSupportedBeforeNodeStart(t *testing.T) {
+	ctx := context.Background()
+	const ref = "ghcr.io/inspektor-gadget/gadget/shared:abi3-development"
+	withSharedProductKernel(t, func() (fullruntime.KernelIdentity, error) { return testProductKernel, nil })
+	profile := writeTestProfile(t, testSharedProductProfile)
+	for _, tc := range []struct {
+		name, config string
+		supported    bool
+		refused      bool
+	}{
+		{"advertised", "annotations:\n  " + fullruntime.SharedClassChangeAnnotation + ": \"1\"\n", true, false},
+		{"not advertised", "annotations:\n  other: x\n", false, false},
+		{"malformed", "annotations:\n  " + fullruntime.SharedClassChangeAnnotation + ": \"2\"\n", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, manifest := testImageStoreConfig(t, ref, []byte(tc.config))
+			e, err := NewSharedProductEngine(ctx, local.New(), SharedProductConfig{Image: SharedProductImage{Image: ref, ProfileFile: profile, ManifestDigest: manifest}, Store: store}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (e.unavailable != nil) != tc.refused {
+				t.Fatalf("unavailable %v, want refused %v", e.unavailable, tc.refused)
+			}
+			if e.node != nil {
+				t.Fatal("node started")
+			}
+			if got := e.ExecModeSwitchSupported(); got != tc.supported {
+				t.Fatalf("ExecModeSwitchSupported before the node starts: %v, want %v", got, tc.supported)
+			}
+		})
+	}
+}
+
+// testImageStoreConfig is testImageStore with config as the manifest's
+// config blob (IG's gadget metadata).
+func testImageStoreConfig(t *testing.T, ref string, config []byte) (*memory.Store, string) {
+	t.Helper()
+	ctx := context.Background()
+	store := memory.New()
+	push := func(mediaType string, data []byte) ocispec.Descriptor {
+		desc := ocispec.Descriptor{MediaType: mediaType, Digest: digest.FromBytes(data), Size: int64(len(data))}
+		if err := store.Push(ctx, desc, bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		return desc
+	}
+	cfg := push(ocispec.MediaTypeImageConfig, config)
+	layer := push("application/vnd.gadget.ebpf.program.v1+binary", []byte("elf"))
+	data, err := json.Marshal(ocispec.Manifest{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest, Config: cfg, Layers: []ocispec.Descriptor{layer}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := push(ocispec.MediaTypeImageManifest, data)
+	m.Platform = &ocispec.Platform{OS: "linux", Architecture: goruntime.GOARCH}
+	data, err = json.Marshal(ocispec.Index{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex, Manifests: []ocispec.Descriptor{m}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Tag(ctx, push(ocispec.MediaTypeImageIndex, data), ref); err != nil {
+		t.Fatal(err)
+	}
+	return store, m.Digest.String()
 }

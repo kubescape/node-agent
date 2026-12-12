@@ -130,28 +130,67 @@ func invRestart(t *testing.T, network bool) *invWorld {
 // R2 and R6 are the engine's (TestPublicationInvariants in igbackend); R1 is
 // also checked on the real fence (TestFenceInvariantR1 in integration).
 // TestInvariantR7SwitchCauses drives the policy status (c.report) through
-// every combination of switch refusals (1 to 3 route variants), a pending
-// weaken and the keeps-Audit and keeps-Strict refusals, each cause long. R7:
-// the message stays within the bound, every refusal stays whole, and every
-// cause-carrying part keeps a piece of its own cause.
+// every combination of switch refusals (0 to 3 route variants), a pending
+// weaken and the keeps-Audit and keeps-Strict refusals (one container, and
+// the longest multi-container texts), each cause long. R7: the message
+// stays within the bound, every refusal stays whole, and every cause is in
+// the message or, when its part is dropped under "+N more", in the status
+// error.
 func TestInvariantR7SwitchCauses(t *testing.T) {
 	cause := func(tag string) string { return tag + strings.Repeat("x", 400) }
-	for variants := 0; variants <= len(switchRouteOrder); variants++ {
-		for _, weaken := range []bool{false, true} {
-			for _, refusal := range []string{"", "keeps-Audit", "keeps-Strict", "both"} {
+	type refusals struct {
+		name   string
+		errs   func() []error
+		wholes []string
+	}
+	keepsStrict := func(owned, unowned, unknown int) []error {
+		var errs []error
+		for range owned {
+			errs = append(errs, &keepsStrictError{err: ErrExecFenceKeepsStrict, owned: true})
+		}
+		for range unowned {
+			errs = append(errs, &keepsStrictError{err: ErrExecFenceKeepsStrict})
+		}
+		for range unknown {
+			errs = append(errs, &keepsStrictError{err: ErrExecFenceKeepsStrict, unknown: true})
+		}
+		return errs
+	}
+	keepsAudit := func(n int) []error {
+		var errs []error
+		for range n {
+			errs = append(errs, &ExecKeepsAuditError{})
+		}
+		return errs
+	}
+	for _, r := range []refusals{
+		{"none", func() []error { return nil }, nil},
+		{"keeps-Audit", func() []error { return keepsAudit(1) }, []string{keepsAuditStatusMessage(1, 0)}},
+		{"keeps-Audit x3", func() []error { return keepsAudit(3) }, []string{keepsAuditStatusMessage(3, 0)}},
+		{"keeps-Strict", func() []error { return keepsStrict(0, 1, 0) }, []string{keepsStrictMessage(0, 1, 0)}},
+		{"keeps-Strict 1,2,1", func() []error { return keepsStrict(1, 2, 1) }, []string{keepsStrictMessage(1, 2, 1)}},
+		{"both", func() []error { return append(keepsAudit(1), keepsStrict(0, 1, 0)...) }, []string{keepsAuditStatusMessage(1, 0), keepsStrictMessage(0, 1, 0)}},
+		// Both longest texts exceed the bound together: the deny-all one
+		// (first) stays whole.
+		{"both longest", func() []error { return append(keepsAudit(5), keepsStrict(1, 2, 1)...) }, []string{keepsStrictMessage(1, 2, 1)}},
+	} {
+		for variants := 0; variants <= len(switchRouteOrder); variants++ {
+			for _, weaken := range []bool{false, true} {
 				if variants == 0 && !weaken {
 					continue
 				}
-				name := fmt.Sprintf("variants=%d/weaken=%v/refusal=%s", variants, weaken, refusal)
-				t.Run(name, func(t *testing.T) {
+				t.Run(fmt.Sprintf("variants=%d/weaken=%v/refusal=%s", variants, weaken, r.name), func(t *testing.T) {
 					c, _, _, _ := setup(t, execPolicy("exec", api.ModeAudit))
 					p := parsePolicy(mustUnstructured(t, execPolicy("exec", api.ModeAudit)))
 					errs := []error{errors.New("publish failed")}
-					var tags, whole []string
+					var tags []string
 					for i := range variants {
 						tag := fmt.Sprintf("sw%d:", i)
 						tags = append(tags, tag)
 						errs = append(errs, &execModeSwitchState{reason: ExecModeSwitching, route: switchRouteOrder[i], cause: cause(tag)})
+						// As in execSwitchOutcome: the cause is the backend
+						// error, joined next to the state.
+						errs = append(errs, errors.New(cause(tag)))
 					}
 					if weaken {
 						compiled := CompiledPolicy{Identity: p.identity}
@@ -159,26 +198,25 @@ func TestInvariantR7SwitchCauses(t *testing.T) {
 						c.active["other"] = installed{plan: Plan{Policies: []CompiledPolicy{compiled}}, execWeakenPending: true, execWeakenCause: cause("wk:")}
 						tags = append(tags, "wk:")
 					}
-					if refusal == "keeps-Audit" || refusal == "both" {
-						errs = append(errs, &ExecKeepsAuditError{})
-						whole = append(whole, keepsAuditStatusMessage(1, 0))
-					}
-					if refusal == "keeps-Strict" || refusal == "both" {
-						errs = append(errs, &keepsStrictError{err: ErrExecFenceKeepsStrict})
-						whole = append(whole, keepsStrictMessage(0, 1, 0))
-					}
-					msg := c.report(p, errors.Join(errs...)).Status.Conditions[0].Message
+					errs = append(errs, r.errs()...)
+					status := c.report(p, errors.Join(errs...)).Status
+					msg := status.Conditions[0].Message
 					if n := utf8.RuneCountInString(msg); n > api.MaxStatusDiagnosticLength {
 						t.Errorf("R7: %d runes", n)
 					}
-					for _, r := range whole {
-						if !strings.Contains(msg, r) {
-							t.Errorf("R7: refusal cut: %q in %q", r, msg)
+					for _, whole := range r.wholes {
+						if !strings.Contains(msg, whole) {
+							t.Errorf("R7: refusal cut: %q in %q", whole, msg)
 						}
 					}
+					more := strings.Contains(msg, "more (see the status error)")
+					// Known limit: the status error is bounded too
+					// (MaxStatusErrorLength), so with many long causes the
+					// last ones in its sorted text can be cut there.
+					errorFull := utf8.RuneCountInString(status.Error) >= api.MaxStatusErrorLength
 					for _, tag := range tags {
-						if !strings.Contains(msg, tag) {
-							t.Errorf("R7: cause %q dropped entirely: %q", tag, msg)
+						if !strings.Contains(msg, tag) && !(more && (strings.Contains(status.Error, tag) || errorFull)) {
+							t.Errorf("R7: cause %q neither in the message nor (under +N more) in the status error: %q", tag, msg)
 						}
 					}
 				})

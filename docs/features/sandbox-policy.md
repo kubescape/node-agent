@@ -1585,7 +1585,11 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   `CommitClassWeaken`). The compiled-in product image
   (`enforce-exec-shared:g19pkg128`, built from IG `4a2729b5`) carries the
   image annotation `enforce-exec-shared-class-change: "1"`, and the engine
-  asks the started node (`NodeEnforcer.SupportsClassChange`). A node whose
+  asks the started node (`NodeEnforcer.SupportsClassChange`). Until the
+  node starts, the engine answers with the annotation it read from the
+  image's config at agent start: after an agent restart the fence refuses
+  every publication of an interrupted switch, so no binding starts the
+  node, and the status still reports `ExecModeSwitchInterrupted`. A node whose
   product engine does not start, a qualification engine, or an adopted
   fence that cannot weaken a child has no switch: every Strict to Audit
   edit of a running container is refused as before and reports
@@ -1840,12 +1844,19 @@ the states; `TestInvariants` (controller) and `TestPublicationInvariants`
   publishes nothing, and an unknown outcome may already run.
 - **R7.** The status keeps the most serious claim: a deny-all refusal
   (keeps-Strict over no route, keeps-Audit), then the restart-required
-  reason, then the cause. The message stays within 512 runes: the
-  refusals are kept whole, and the room left is shared fairly by the
-  switch messages and the weaken note, so every pending weaken or switch
-  refusal keeps at least a part of its own cause (TestInvariantR7SwitchCauses
-  drives every combination). Why: the bound cuts from the end, and a silent
-  pending step hides lost protection.
+  reason, then the cause. The message stays within 512 runes. The refusals
+  come first, the deny-all one before the restart-required one, so a cut
+  lands on what follows them. Then each switch message and the weaken note,
+  whole or with its cause cut to the room left (at least 32 runes); one
+  that does not fit is dropped and counted in a closing "+N more (see the
+  status error)". The status error carries every switch and weaken cause,
+  so a dropped cause stays readable there (TestInvariantR7SwitchCauses
+  drives every combination). Known limits: the status error is bounded too
+  (2048 runes), so with many long causes its last entries can be cut; and
+  the two longest refusals together (several containers each) exceed 512
+  runes, so the restart-required one is cut after the whole deny-all one.
+  The status has no per-binding field for causes. Why: the bound cuts from
+  the end, and a silent pending step hides lost protection.
 
 ## Node-agent restart (privilege, network and file sections)
 

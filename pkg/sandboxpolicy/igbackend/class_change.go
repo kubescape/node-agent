@@ -26,7 +26,10 @@ type sharedClassChange interface {
 	Draining(error) bool
 }
 
-// nodeClassChange asks the engine's started node.
+// nodeClassChange asks the engine's started node, and before the node
+// starts the image's advertised capability (SharedEngine.imageClassChange):
+// an agent restart must tell an interrupted switch (ExecModeSwitchInterrupted)
+// even when the fence refuses every publication that would start the node.
 type nodeClassChange struct{ engine *SharedEngine }
 
 // classChangeNode is the node's capability (realSharedNode). A node without
@@ -37,6 +40,9 @@ func (c nodeClassChange) Supported() bool {
 	c.engine.nodeMu.Lock()
 	node := c.engine.node
 	c.engine.nodeMu.Unlock()
+	if node == nil {
+		return c.engine.imageClassChange
+	}
 	n, ok := node.(classChangeNode)
 	return ok && n.SupportsClassChange()
 }

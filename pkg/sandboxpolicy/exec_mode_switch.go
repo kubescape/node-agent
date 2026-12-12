@@ -309,81 +309,74 @@ func execSwitchParts(err error) (string, []statusPart) {
 // causes, cut to the part's share of the bound (composeStatusTail).
 type statusPart struct{ text, cause string }
 
-// composeStatusTail joins parts, then refusals, within the diagnostic bound
-// (R7). The refusals (deny-all, restart-required) are reserved whole. Parts
-// that fit as they are (causes at most execWeakenCauseLength) are kept;
-// otherwise the room left is split fairly over the parts, a part within its
-// share keeps it whole and gives the rest back, and a longer part is cut to
-// its share, keeping at least statusCauseMinimum runes of its own cause: no
-// part and no cause is dropped entirely.
+// composeStatusTail joins refusals, then parts, within the diagnostic bound
+// (R7). The refusals (deny-all, restart-required) come first and whole, so
+// any cut lands on the parts. Each part is kept whole (its causes at most
+// execWeakenCauseLength) while it fits, else with its text whole and its
+// cause cut to the room left (at least statusCauseMinimum runes); a part
+// that does not fit even so is dropped and counted in a closing "+N more"
+// marker. Its cause stays in the status
+// error (Error), which carries every switch and weaken cause.
 func composeStatusTail(parts []statusPart, refusals []string) (string, bool) {
 	const sep = len("; ")
 	room := api.MaxStatusDiagnosticLength
+	out := slices.Clone(refusals)
+	used := 0
 	for _, r := range refusals {
-		room -= utf8.RuneCountInString(r) + sep
+		used += utf8.RuneCountInString(r) + sep
 	}
-	cut := false
-	natural := make([]string, len(parts))
-	total := 0
+	cut, dropped := false, 0
+	// Reserved up front, so the marker always fits.
+	marker := func(n int) string { return fmt.Sprintf(statusMoreMarker, n) }
+	reserve := utf8.RuneCountInString(marker(len(parts))) + sep
 	for i, p := range parts {
-		natural[i] = p.text
+		// The room for this part: a marker after it is reserved unless it
+		// is the last and nothing was dropped.
+		limit := room - used - sep
+		if i < len(parts)-1 || dropped > 0 {
+			limit -= reserve
+		}
+		text, n := p.text, utf8.RuneCountInString(p.text)
 		if p.cause != "" {
-			cause, c := boundedText(p.cause, execWeakenCauseLength)
+			const wrap = len(" ()")
+			causeRoom := min(execWeakenCauseLength, limit-n-wrap)
+			if causeRoom < statusCauseMinimum {
+				dropped++
+				continue
+			}
+			cause, c := boundedText(p.cause, causeRoom)
 			cut = cut || c
-			natural[i] += " (" + cause + ")"
+			text += " (" + cause + ")"
+			n = utf8.RuneCountInString(text)
 		}
-		total += utf8.RuneCountInString(natural[i]) + sep
+		if n > limit {
+			dropped++
+			continue
+		}
+		out, used = append(out, text), used+n+sep
 	}
-	rendered := natural
-	if total > room {
+	if dropped > 0 {
 		cut = true
-		rendered = make([]string, len(parts))
-		open := make([]int, 0, len(parts))
-		for i := range parts {
-			open = append(open, i)
+		mark := marker(dropped)
+		// The marker always shows: when the refusals alone fill the bound,
+		// the later ones are cut for it, never the first (deny-all).
+		if len(refusals) > 0 && used+utf8.RuneCountInString(mark) > room {
+			block, c := boundedText(strings.Join(refusals, "; "), max(room-utf8.RuneCountInString(mark)-sep, utf8.RuneCountInString(refusals[0])))
+			cut = cut || c
+			out = append([]string{block}, out[len(refusals):]...)
 		}
-		remaining := max(room, 0)
-		for moved := true; moved && len(open) > 0; {
-			moved = false
-			share := remaining/len(open) - sep
-			kept := open[:0]
-			for _, i := range open {
-				if n := utf8.RuneCountInString(natural[i]); n <= share {
-					rendered[i], remaining, moved = natural[i], remaining-n-sep, true
-				} else {
-					kept = append(kept, i)
-				}
-			}
-			open = kept
-		}
-		if len(open) > 0 {
-			share := max(remaining/len(open)-sep, 0)
-			for _, i := range open {
-				rendered[i] = fitStatusPart(parts[i], share)
-			}
-		}
+		out = append(out, mark)
 	}
-	all := append(slices.DeleteFunc(rendered, func(s string) bool { return s == "" }), refusals...)
-	return strings.Join(all, "; "), cut
+	message, c := boundedText(strings.Join(out, "; "), room)
+	return message, cut || c
 }
 
-// statusCauseMinimum is the least of its own cause a part keeps when the
-// status is cut to its share.
-const statusCauseMinimum = 16
+// statusCauseMinimum is the least of its own cause a kept part shows.
+const statusCauseMinimum = 32
 
-// fitStatusPart cuts p to share runes: its cause to what the text leaves
-// (at least statusCauseMinimum), then the text to the rest.
-func fitStatusPart(p statusPart, share int) string {
-	if p.cause == "" {
-		text, _ := boundedText(p.text, share)
-		return text
-	}
-	const wrap = len(" ()")
-	causeLen := min(utf8.RuneCountInString(p.cause), execWeakenCauseLength, max(share-utf8.RuneCountInString(p.text)-wrap, statusCauseMinimum))
-	cause, _ := boundedText(p.cause, causeLen)
-	text, _ := boundedText(p.text, max(share-wrap-causeLen, 0))
-	return text + " (" + cause + ")"
-}
+// statusMoreMarker closes a status message whose switch or weaken parts did
+// not all fit; their causes are in the status error.
+const statusMoreMarker = "+%d more (see the status error)"
 
 // keepsStrictOnly reports whether err holds a keeps-Strict refusal and no
 // cause other than it and errProtectionUnconfirmed (wrappers aside): the

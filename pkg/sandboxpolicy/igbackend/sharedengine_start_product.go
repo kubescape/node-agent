@@ -22,6 +22,7 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/oci"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"gopkg.in/yaml.v3"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
 )
@@ -84,6 +85,7 @@ func NewSharedProductEngine(ctx context.Context, rt runtime.Runtime, c SharedPro
 		return e, nil
 	}
 	e.profile = &config.Profile
+	e.imageClassChange = config.classChange
 	e.start = func(ctx context.Context) (sharedNode, error) {
 		// The kernel controls can change after agent start, and IG resolves
 		// the same reference in the same read-only store: check both again
@@ -153,10 +155,42 @@ func selectSharedProduct(ctx context.Context, c SharedProductConfig) (SharedEngi
 	} else if profile, err = LoadSharedProfile(image.ProfileFile); err != nil {
 		return SharedEngineConfig{}, fmt.Errorf("kernel %s: %w: %w", kernel.Release, err, fullruntime.ErrSharedNativeUnavailable)
 	}
-	if err := verifySharedManifest(ctx, c.Store, image.Image, image.ManifestDigest); err != nil {
+	manifest, err := selectSharedManifest(ctx, c.Store, image.Image, image.ManifestDigest, goruntime.GOARCH)
+	if err != nil {
 		return SharedEngineConfig{}, fmt.Errorf("kernel %s: %w: %w", kernel.Release, err, fullruntime.ErrSharedNativeUnavailable)
 	}
-	return SharedEngineConfig{Profile: profile, Image: image.Image, Store: c.Store, ContainerdAddress: c.ContainerdAddress, ImageProcRoot: c.ImageProcRoot, ImageHostRoot: c.ImageHostRoot}, nil
+	classChange, err := sharedImageClassChange(ctx, c.Store, manifest)
+	if err != nil {
+		return SharedEngineConfig{}, fmt.Errorf("kernel %s: %w: %w", kernel.Release, err, fullruntime.ErrSharedNativeUnavailable)
+	}
+	return SharedEngineConfig{Profile: profile, Image: image.Image, Store: c.Store, ContainerdAddress: c.ContainerdAddress, ImageProcRoot: c.ImageProcRoot, ImageHostRoot: c.ImageHostRoot, classChange: classChange}, nil
+}
+
+// sharedImageClassChange reads the class-change capability the image
+// advertises (fullruntime.SharedClassChangeAnnotation "1") from its config
+// blob, IG's gadget metadata, fetched digest- and size-verified. IG admits
+// the image at node start only if the annotation matches the object
+// (sharedClassChangeOf), and the started node's answer then replaces this
+// one (nodeClassChange.Supported).
+func sharedImageClassChange(ctx context.Context, store oras.ReadOnlyTarget, manifest ocispec.Manifest) (bool, error) {
+	data, err := content.FetchAll(ctx, store, manifest.Config)
+	if err != nil {
+		return false, fmt.Errorf("shared image config: %w", err)
+	}
+	var metadata struct {
+		Annotations map[string]string `yaml:"annotations"`
+	}
+	if err := yaml.Unmarshal(data, &metadata); err != nil {
+		return false, fmt.Errorf("shared image config: %w", err)
+	}
+	switch value := metadata.Annotations[fullruntime.SharedClassChangeAnnotation]; value {
+	case "":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, fmt.Errorf("shared image %s %q, want \"1\" or none", fullruntime.SharedClassChangeAnnotation, value)
+	}
 }
 
 // verifySharedManifest is the agent's start check of a product image:

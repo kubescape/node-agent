@@ -288,7 +288,16 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		if r, m, ok := unavailableReason(kernelRuntime); ok {
 			reason, message, stale = r, m+"; bindings are unprotected", true
 		}
-		status.Error, status.Truncated = boundedText(stableErrorText(failure), api.MaxStatusErrorLength)
+		// The weaken causes too: the message may drop a weaken note under
+		// "+N more" (composeStatusTail), and only the installed record
+		// holds its cause.
+		causes := []error{failure}
+		for _, cause := range weakenCauses {
+			if cause != "" {
+				causes = append(causes, errors.New(cause))
+			}
+		}
+		status.Error, status.Truncated = boundedText(stableErrorText(errors.Join(causes...)), api.MaxStatusErrorLength)
 		// Audit to Strict refused on running containers: they keep their
 		// last-good Audit exec route until they restart. The reason names
 		// it in place of the generic NotReady, and of ProtectionUnconfirmed
@@ -347,7 +356,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// stay visible. The diagnostic bound cuts from the end: the other
 		// cause is shortened, never the refusal.
 		if owned, unowned, unknown := countKeepsStrict(failure); owned+unowned+unknown > 0 {
-			refusals = append(refusals, keepsStrictMessage(owned, unowned, unknown))
+			// First: the deny-all refusal is the most serious claim (R7);
+			// if both refusals exceed the bound, the keeps-Audit one is cut.
+			refusals = append([]string{keepsStrictMessage(owned, unowned, unknown)}, refusals...)
 		}
 		if len(tail)+len(refusals) > 0 {
 			// The message before the tail is cut first.

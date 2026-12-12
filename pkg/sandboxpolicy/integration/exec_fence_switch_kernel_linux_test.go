@@ -46,7 +46,9 @@ import (
 //     Strict and bound to the dead incarnation, so every exec in the
 //     container is refused, and the fence refuses an Audit publication for
 //     it (ErrExecFenceKeepsStrict, not this agent's route): the controller
-//     reports ExecModeSwitchInterrupted for it.
+//     reports ExecModeSwitchInterrupted for it, because the product engine
+//     advertises the class change from its image before its node starts
+//     (asserted in every phase).
 //
 // Environment: NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1, FENCE_PROVISION_BIN,
 // FENCE_SWITCH_PHASE, FENCE_SWITCH_CONTAINER_ID, FENCE_SWITCH_PID and FENCE_SWITCH_POD_UID (a
@@ -99,6 +101,34 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 	}
 	self := snapshot.LiveIncarnation
 
+	store, err := orasoci.New(os.Getenv("IG_EXEC_E2E_LAYOUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profile *fullruntime.SharedProfile
+	for _, pin := range fullruntime.SharedProductImagePins() {
+		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
+			profile = &pin.SharedProfile
+		}
+	}
+	rt := local.New()
+	if err := rt.Init(nil); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := igbackend.NewSharedProductEngine(ctx, rt, igbackend.SharedProductConfig{
+		Image: igbackend.SharedProductImage{Image: os.Getenv("IG_EXEC_E2E_IMAGE"), ManifestDigest: os.Getenv("IG_EXEC_E2E_DIGEST"), Profile: profile},
+		Store: store, ContainerdAddress: "/run/containerd/containerd.sock", ImageProcRoot: "/proc", ImageHostRoot: "/",
+	}, func(err error) { t.Logf("engine report: %v", err) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The capability comes from the image before any node starts: after a
+	// restart the fence refuses every publication of an interrupted switch,
+	// so no binding starts the node, and the controller needs it to report
+	// ExecModeSwitchInterrupted rather than ProtectionUnconfirmed.
+	if !engine.ExecModeSwitchSupported() {
+		t.Fatal("product engine does not advertise the class change before its node starts")
+	}
 	if phase == "after-kill" {
 		audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: fenceSwitchPlan(api.ModeAudit, "a1"), Known: true, Scope: true}
 		if err := prepareAll(ctx, m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
@@ -121,27 +151,6 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		return
 	}
 
-	store, err := orasoci.New(os.Getenv("IG_EXEC_E2E_LAYOUT"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var profile *fullruntime.SharedProfile
-	for _, pin := range fullruntime.SharedProductImagePins() {
-		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
-			profile = &pin.SharedProfile
-		}
-	}
-	rt := local.New()
-	if err := rt.Init(nil); err != nil {
-		t.Fatal(err)
-	}
-	engine, err := igbackend.NewSharedProductEngine(ctx, rt, igbackend.SharedProductConfig{
-		Image: igbackend.SharedProductImage{Image: os.Getenv("IG_EXEC_E2E_IMAGE"), ManifestDigest: os.Getenv("IG_EXEC_E2E_DIGEST"), Profile: profile},
-		Store: store, ContainerdAddress: "/run/containerd/containerd.sock", ImageProcRoot: "/proc", ImageHostRoot: "/",
-	}, func(err error) { t.Logf("engine report: %v", err) })
-	if err != nil {
-		t.Fatal(err)
-	}
 	source, err := igbackend.NewContainerdFullSource("/run/containerd/containerd.sock", "/", "/proc", "/sys/fs/cgroup", igbackend.ImageIndexLimits{})
 	if err != nil {
 		t.Fatal(err)
