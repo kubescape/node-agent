@@ -116,28 +116,33 @@ func TestPublicationInvariants(t *testing.T) {
 		noIntent bool
 		// fault: IG commits, then node-agent sees a protocol fault.
 		fault bool
+		// stale: every attempt is refused as stale (SharedPublishAttempts).
+		stale bool
 	}
 	var cells []cell
 	for _, o := range outcomes {
-		cells = append(cells, cell{"first", false, o.name, o.err, true, nil, false, false})
+		cells = append(cells, cell{"first", false, o.name, o.err, true, nil, false, false, false})
 		for _, ctxName := range []string{"update", "resume", "abort"} {
 			for _, sw := range []bool{false, true} {
 				if ctxName == "abort" && !sw {
 					continue // a superseded switch is aborted by a newer switch revision
 				}
-				cells = append(cells, cell{ctxName, sw, o.name, o.err, true, nil, false, false})
+				cells = append(cells, cell{ctxName, sw, o.name, o.err, true, nil, false, false, false})
 			}
 		}
 		// The census did not prepare the switch: the guard drops the
 		// handover (a refence), or refuses (no prepared classification).
-		cells = append(cells, cell{"update", true, o.name + "/guard-dropped", o.err, false, nil, false, false},
-			cell{"resume", true, o.name + "/guard-dropped", o.err, false, nil, false, false},
-			cell{"update", true, o.name + "/guard-refused", o.err, false, errors.New("no prepared classification"), false, false},
-			cell{"resume", true, o.name + "/guard-dropped, plan without intent", o.err, false, nil, true, false})
+		cells = append(cells, cell{"update", true, o.name + "/guard-dropped", o.err, false, nil, false, false, false},
+			cell{"resume", true, o.name + "/guard-dropped", o.err, false, nil, false, false, false},
+			cell{"update", true, o.name + "/guard-refused", o.err, false, errors.New("no prepared classification"), false, false, false},
+			cell{"resume", true, o.name + "/guard-dropped, plan without intent", o.err, false, nil, true, false, false})
 	}
 	// IG commits, node-agent sees a protocol fault (a row of the table).
-	cells = append(cells, cell{"update", false, "committed/protocol-fault", nil, true, nil, false, true},
-		cell{"update", true, "committed/protocol-fault", nil, true, nil, false, true})
+	cells = append(cells, cell{"update", false, "committed/protocol-fault", nil, true, nil, false, true, false},
+		cell{"update", true, "committed/protocol-fault", nil, true, nil, false, true, false},
+		// Owner decision: a first publication still stale after every
+		// attempt stays pending like a retryable refusal.
+		cell{"first", false, "stale after SharedPublishAttempts", nil, true, nil, false, false, true})
 	for _, c := range cells {
 		t.Run(fmt.Sprintf("%s/switch=%v/%s", c.context, c.switching, c.outcome), func(t *testing.T) {
 			ctx := context.Background()
@@ -154,7 +159,13 @@ func TestPublicationInvariants(t *testing.T) {
 			plan := singlePlan()
 			if c.context == "first" {
 				attach := f.node.onBind
-				f.node.onBind = func(s *fakeSharedSession) { attach(s); s.publishErr = c.err }
+				f.node.onBind = func(s *fakeSharedSession) {
+					attach(s)
+					s.publishErr = c.err
+					if c.stale {
+						s.stale = SharedPublishAttempts
+					}
+				}
 			} else {
 				if r, err := f.backend.Replace(ctx, f.binding, plan); err != nil || !r.Committed {
 					t.Fatalf("Strict publication: %+v %v", r, err)
@@ -191,6 +202,16 @@ func TestPublicationInvariants(t *testing.T) {
 			}
 
 			r, err := f.backend.Replace(ctx, f.binding, plan)
+			// Every cell: a later publication on the same record can stage
+			// (nothing left pending in the verdict catalog for good).
+			defer func() {
+				f.node.sessions[0].publishErr = nil
+				next := plan
+				next.Revision += "-follow"
+				if _, err := f.backend.Replace(ctx, f.binding, next); err != nil && strings.Contains(err.Error(), "still pending") {
+					t.Errorf("follow-up publication cannot stage: %v", err)
+				}
+			}()
 
 			rec = f.backend.records[key(f.binding)]
 			s := f.node.sessions[0]
@@ -198,6 +219,17 @@ func TestPublicationInvariants(t *testing.T) {
 			// the fence, whatever node-agent's own bookkeeping says.
 			if !g.noCustody && s.route != routeBefore && sandboxpolicy.ExecPlanAuditOnly(plan) && !g.mayBeAudit() {
 				t.Errorf("R1: IG committed an Audit route, the fence's custody does not say so (err %v)", err)
+			}
+			if c.stale {
+				if rec == nil || rec.instance == nil || rec.instance.PendingGeneration() == 0 || !errors.Is(err, sandboxpolicy.ErrPublicationPending) || !errors.Is(err, fullruntime.ErrSharedCompiledStale) {
+					t.Fatalf("stale first publication: stopped or not pending (record %v, err %v)", rec != nil && rec.instance != nil, err)
+				}
+				// After the checks below (deferred): the next refresh resumes it.
+				defer func() {
+					if r, err := f.backend.Replace(ctx, f.binding, plan); err != nil || !r.Committed {
+						t.Errorf("stale first publication not resumed at the next refresh: %+v %v", r, err)
+					}
+				}()
 			}
 			if c.fault {
 				if r.Committed || err == nil {

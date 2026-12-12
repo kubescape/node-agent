@@ -75,25 +75,33 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	mappingsUnjudged := 0
 	// weakenPending: bindings whose Strict to Audit switch committed with
 	// the fence weaken step pending (the Audit route enforces), counted only
-	// when this policy's exec section is on that route (in the installed
-	// plan): another section of the binding does not wait for the fence.
+	// when this policy's exec section is on that route: the exec policies
+	// exec committed (committedExec, R5), not the plan, which after a split
+	// names the exec policy that did not commit. Another section of the
+	// binding does not wait for the fence. The mapping gate is the exec
+	// route's too.
 	weakenPending, weakenCauses := 0, []string(nil)
 	for _, installed := range c.active {
+		onExecRoute := slices.ContainsFunc(installed.committedExec(), func(compiled CompiledPolicy) bool {
+			return compiled.Identity.UID == p.identity.UID
+		})
+		// A binding that ended with the weaken pending reports that instead
+		// (execSwitchEndedMessage): nothing there is enforced or retried.
+		if installed.execWeakenPending && onExecRoute && !c.execSwitches[bindingKey(installed.binding)].ended {
+			weakenPending++
+			if !slices.Contains(weakenCauses, installed.execWeakenCause) {
+				weakenCauses = append(weakenCauses, installed.execWeakenCause)
+			}
+		}
+		if installed.execMappingsNotEnforceable && onExecRoute {
+			mappingsUnjudged++
+		}
 		for _, compiled := range installed.plan.Policies {
 			if compiled.Identity.UID != p.identity.UID {
 				continue
 			}
 			if installed.ioUringHeld {
 				ioUringHeld++
-			}
-			if installed.execMappingsNotEnforceable {
-				mappingsUnjudged++
-			}
-			if installed.execWeakenPending && compiled.Exec.Default != "" {
-				weakenPending++
-				if !slices.Contains(weakenCauses, installed.execWeakenCause) {
-					weakenCauses = append(weakenCauses, installed.execWeakenCause)
-				}
 			}
 			if installed.protectionUnconfirmed {
 				unconfirmed = true

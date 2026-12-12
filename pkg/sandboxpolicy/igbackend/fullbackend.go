@@ -637,6 +637,22 @@ func pendingError(r *fullRecord) error {
 	}
 	return nil
 }
+
+// settleCatalog, after IG committed with a protocol fault, leaves nothing
+// pending, so the next publication can stage: r.pending's provenance is
+// committed (IG committed, never Abort a committed publication), and any
+// other generation the catalog still holds pending is dropped.
+func (r *fullRecord) settleCatalog() error {
+	err := r.catalog.Commit(r.pending)
+	if g := r.catalog.Pending(); g != 0 {
+		err = errors.Join(err, r.catalog.Abort(g))
+	} else {
+		err = nil
+	}
+	r.pending, r.pendingRevision = 0, ""
+	return err
+}
+
 func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult) (err error) {
 	defer func() {
 		if err != nil {
@@ -657,17 +673,17 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 			if recorder != nil && r.pendingAudit {
 				recorder.NativeOutcomeUnknown(r.binding)
 			}
+			err := fmt.Errorf("native publication generation mismatch")
 			if r.instance.PendingGeneration() == 0 {
-				r.pending, r.pendingRevision = 0, ""
+				err = errors.Join(err, r.settleCatalog())
 			}
-			return fmt.Errorf("native publication generation mismatch")
+			return err
 		}
 		if recorder != nil {
 			recorder.NativeCommitted(r.binding, r.pendingAudit)
 		}
 		if err := r.catalog.Commit(r.pending); err != nil {
-			r.pending, r.pendingRevision = 0, ""
-			return err
+			return errors.Join(err, r.settleCatalog())
 		}
 		r.revision = r.pendingRevision
 		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance})

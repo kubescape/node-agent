@@ -1829,19 +1829,25 @@ the states; `TestInvariants` (controller) and `TestPublicationInvariants`
   audit, allow all, or deny all tells the operator the wrong risk.
 - **R5.** The exec class of a binding comes only from the exec section's
   own commit (`installed.committedExec`, and the fence's native custody
-  class from `NativeCommitted`), never from the whole binding's plan.
+  class from `NativeCommitted`), never from the whole binding's plan, and
+  so does every exec-route claim in a policy's status (the weaken note,
+  the mapping gate): it is made only for the policies exec committed.
   Why: another section can commit the new plan while exec keeps its old
   route, and the switch must still be retried.
 - **R6.** A definite or retryable refusal leaves IG's route, the engine's
   live generation and its pending publication as they were before the
   attempt; an unknown outcome stays pending until a commit resolves it.
   The one exception is a first publication refused with a retryable
-  refusal (a drain included), which stays pending so the binding is kept
-  (IG refuses the cgroup's rebind). A first publication refused otherwise
-  (compile or admission error, stale after every attempt) leaves nothing
-  pending; the backend stops the binding, and the container's next bind is
-  terminal (`ExecBindingTerminalError`). Why: a refusal
-  publishes nothing, and an unknown outcome may already run.
+  refusal (a drain included) or still stale after every attempt, which
+  stays pending so the binding is kept (IG refuses the cgroup's rebind):
+  the binding is ProtectionUnconfirmed with that cause, and each refresh
+  resumes it (`SharedPublishAttempts` attempts). A first publication
+  refused otherwise (compile or admission error, a provenance mismatch)
+  leaves nothing pending; the backend stops the binding, and the
+  container's next bind is terminal (`ExecBindingTerminalError`). After a
+  protocol fault on a commit IG made, nothing stays pending in the engine
+  or the verdict catalog, so later publications still stage. Why: a
+  refusal publishes nothing, and an unknown outcome may already run.
 - **R7.** The status keeps the most serious claim: a deny-all refusal
   (keeps-Strict over no route, keeps-Audit), then the restart-required
   reason, then the cause. The message stays within 512 runes. The refusals
@@ -1857,6 +1863,22 @@ the states; `TestInvariants` (controller) and `TestPublicationInvariants`
   runes, so the restart-required one is cut after the whole deny-all one.
   The status has no per-binding field for causes. Why: the bound cuts from
   the end, and a silent pending step hides lost protection.
+
+Owner decisions on these rules:
+
+- R1: a withdrawal (teardown) of the exec route is outside R1; the exec
+  hold governs it.
+- R6: a first publication refused as retryable, or still stale after every
+  attempt, stays pending (the binding is kept; IG refuses a rebind).
+- R7: the status error is capped at 2048 runes, so with many long causes
+  its last entries can be cut; the two longest refusals do not fit 512
+  runes together, and the deny-all one is kept whole.
+
+Known limit (R3): a binding that ended (IG withdrew its route) while the
+weaken was pending cannot be weakened, because the fence step attests the
+live route first. The policy reports it ("before the exec restart fence
+weakened the child"), never Ready or "enforced", until the container
+restarts; an agent restart before then denies every exec in it.
 
 ## Node-agent restart (privilege, network and file sections)
 

@@ -989,14 +989,15 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 //	 after abort of an                                                  stays)                 (no Strict claim): only a
 //	 unknown switch                                                                            commit resolves it
 //	definite   first,      this attempt (kept so the binding   pending  unchanged              pending (ErrPublicationPending),
-//	 retryable             is not stopped: IG refuses a rebind)                                ProtectionUnconfirmed (no route
-//	 (drain included)                                                                          commits yet: Check fails)
+//	 retryable (drain      is not stopped: IG refuses a                                        ProtectionUnconfirmed (no route
+//	 included), or stale   rebind); each refresh resumes it                                    commits yet: Check fails), with
+//	 after SharedPublish-  (SharedPublishAttempts attempts)                                    the cause
+//	 Attempts
 //	definite   first,      nothing pending: FullBackend stops  -        unchanged              the error; IG latches the
 //	 other (compile,       the binding (IG withdraws the                                       withdrawn cgroup, so the next
-//	 admission, stale      cgroup)                                                             bind is ExecBindingTerminalError
-//	 after SharedPublish-                                                                      for the container's life (no
-//	 Attempts, provenance,                                                                     switch: nothing live to switch)
-//	 registerScope)
+//	 admission,            cgroup)                                                             bind is ExecBindingTerminalError
+//	 provenance,                                                                               for the container's life (no
+//	 registerScope)                                                                            switch: nothing live to switch)
 //	definite   resume      the earlier unknown stays, its      pending  unchanged (maybeAudit  as unknown: this refusal does
 //	                       staging kept; attempt unstaged               stays)                 not resolve the earlier outcome
 //	unknown    any         this attempt; earlier staging kept  pending  Audit plan: maybeAudit switch: unknown, no Strict
@@ -1023,6 +1024,13 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 //	edit back to Strict        (keeps-Audit, disowned): the       publication is not finalized:
 //	                           unknown status (no Audit and no    an edit back to Audit resumes
 //	                           Strict claim)                      it, a restart ends it
+//	terminal (update or        the binding ends; a switch whose   no weaken: the fence step
+//	resume), after a committed weaken was pending reports the end  attests the live route first,
+//	switch, weaken pending     (execSwitchEndedMessage, not Ready  which IG withdrew; the child
+//	                           or "enforced"); its state stays    stays Strict until the
+//	                           until the binding goes             container restarts
+//	terminal, otherwise        the switch state ends, no reason   unchanged
+//	                           or metric
 //	unknown, unconfirmed       the unknown status (no Strict       as above
 //	                           claim), intent kept
 //
@@ -1125,6 +1133,16 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		i.stage(compiled.Generation, header.Generation)
 		state, err := i.session.PublishCompiled(ctx, compiled)
 		if errors.Is(err, fullruntime.ErrSharedCompiledStale) {
+			if attempt == SharedPublishAttempts-1 && i.generation == 0 && !resuming {
+				// A first publication still stale after every attempt is
+				// kept pending like a retryable refusal (owner decision):
+				// with nothing pending the backend would stop the binding,
+				// and IG refuses the cgroup's rebind. Each refresh resumes
+				// it (SharedPublishAttempts attempts), and the binding is
+				// ProtectionUnconfirmed with this cause meanwhile.
+				i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = header.Generation, compiled.Generation, plan, program
+				return fullruntime.PublicationResult{}, fmt.Errorf("shared compilation stale after %d attempts: %w", SharedPublishAttempts, err)
+			}
 			// Refused before any command ran: nothing can be committed.
 			notCommitted(compiled.Generation)
 			continue

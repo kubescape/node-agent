@@ -41,6 +41,8 @@ type switchRoutes struct {
 	// commitUnconfirmed: a switch publication commits but the backend's
 	// check fails (ProtectionUnconfirmed: a lost reply, a protocol fault).
 	commitUnconfirmed bool
+	// terminal, when set, ends every publication (IG withdrew the route).
+	terminal error
 	// lastUnknown: a switch publication's outcome is unknown (its refusal
 	// wraps ErrPublicationPending) and no commit followed.
 	lastUnknown bool
@@ -50,6 +52,9 @@ func (r *switchRoutes) ExecModeSwitchSupported() bool { return r.supported }
 
 func (r *switchRoutes) Replace(ctx context.Context, b Binding, plan Plan) (ReplaceResult, error) {
 	r.intents = append(r.intents, plan.ExecClassChange)
+	if r.terminal != nil {
+		return ReplaceResult{}, r.terminal
+	}
 	key := bindingKey(b)
 	class := probeExecClass(Plan{Policies: execPolicies(plan)})
 	if live, ok := r.class[key]; ok && live == "strict" && class == "audit" && plan.ExecClassChange && r.supported {

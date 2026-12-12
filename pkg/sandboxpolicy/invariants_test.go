@@ -28,6 +28,10 @@ type invWorld struct {
 	denyAll bool
 	// weakenCause: a pending weaken's cause the status must name (R7).
 	weakenCause string
+	// terminalWeaken: the binding ended while the fence weaken was pending:
+	// the child stays Strict, so nothing may claim Ready or "enforced", and
+	// the state must say so.
+	terminalWeaken bool
 	// terminal: the binding ended; nothing is retried, so no switch reason
 	// or state may claim a retry (R7: the status claims nothing false).
 	terminal bool
@@ -225,6 +229,14 @@ func TestInvariantR7SwitchCauses(t *testing.T) {
 	}
 }
 
+func policyUIDs(policies []CompiledPolicy) []string {
+	var uids []string
+	for _, p := range policies {
+		uids = append(uids, string(p.Identity.UID))
+	}
+	return uids
+}
+
 func TestInvariants(t *testing.T) {
 	refresh := func(t *testing.T, w *invWorld) {
 		t.Helper()
@@ -369,6 +381,15 @@ func TestInvariants(t *testing.T) {
 			refresh(t, w)
 			return w
 		}},
+		{"switch/weaken pending, then terminal", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.fence.weakenFails = 10
+			refresh(t, w) // the switch commits, its weaken stays pending
+			s.routes.terminal = &ExecBindingTerminalError{Audit: true, Err: errors.New("shared binding withdrawn")}
+			refresh(t, w)
+			w.terminalWeaken = true
+			return w
+		}},
 		{"held/drain", func(t *testing.T) *invWorld { return invHeld(t, true) }},
 		{"held/definite refusal", func(t *testing.T) *invWorld { return invHeld(t, false) }},
 		{"partial commit/drain", func(t *testing.T) *invWorld {
@@ -405,6 +426,22 @@ func TestInvariants(t *testing.T) {
 			edited.Spec.Network = netSpec(api.ActionAllow).Network
 			updatePolicy(t, w.client, edited)
 			refresh(t, w) // exec refused, the network edit commits
+			return w
+		}},
+		{"partial commit/weaken pending, then a second Audit exec policy refused while network commits", func(t *testing.T) *invWorld {
+			w, _, _ := invSections(t)
+			w.fence.weakenFails = 10
+			w.weakenCause = "fence row busy"
+			refresh(t, w) // the switch commits, its weaken stays pending
+			w.routes.fakeBackend.fail = true
+			second := execPolicy("exec-3", api.ModeAudit)
+			second.Spec.Network = netSpec(api.ActionAllow).Network
+			createPolicy(t, w.client, second, "uid-exec-3")
+			w.uids = append(w.uids, "uid-exec-3")
+			refresh(t, w) // exec refused, the network section commits
+			if a := w.c.active[bindingKey(binding())]; !a.execSplit {
+				t.Fatalf("setup: no split (plan %v)", policyUIDs(a.plan.Policies))
+			}
 			return w
 		}},
 		{"restart/exec only", func(t *testing.T) *invWorld { w := invRestart(t, false); refresh(t, w); return w }},
@@ -461,6 +498,14 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		}
 		ready := report.Status.Conditions[0]
 		msg := ready.Message
+		// R5: an exec-route claim (the weaken note: "the Audit exec policy
+		// is enforced") only for a policy that exec committed.
+		if strings.Contains(msg, "until its weaken step succeeds") {
+			active, ok := w.c.active[bindingKey(binding())]
+			if !ok || !slices.ContainsFunc(active.committedExec(), func(c CompiledPolicy) bool { return string(c.Identity.UID) == uid }) {
+				t.Errorf("R5: %s carries the weaken note but is not on the exec route (committed exec %v)", uid, policyUIDs(active.committedExec()))
+			}
+		}
 		// R3.
 		if ready.Status == metav1.ConditionTrue && w.fence != nil {
 			move := w.fence.lastMove[key]
@@ -489,10 +534,14 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		if w.denyAll && ready.Reason != ExecModeSwitchInterrupted {
 			t.Errorf("R7: %s denies every exec but reports %s: %q", uid, ready.Reason, msg)
 		}
+		if w.terminalWeaken && (ready.Status == metav1.ConditionTrue || strings.Contains(msg, "exec policy is enforced") || !strings.Contains(msg, "before the exec restart fence weakened the child")) {
+			t.Errorf("R3/R7: %s binding ended with the weaken pending: %s %s %q", uid, ready.Status, ready.Reason, msg)
+		}
 		if w.terminal && (strings.HasPrefix(ready.Reason, "ExecModeSwitch") || strings.Contains(msg, "retried at the next refresh")) {
 			t.Errorf("R7: %s ended binding claims a retried switch: %s %q", uid, ready.Reason, msg)
 		}
-		if w.weakenCause != "" && !strings.Contains(msg, w.weakenCause) {
+		onExecRoute := slices.ContainsFunc(w.c.active[bindingKey(binding())].committedExec(), func(c CompiledPolicy) bool { return string(c.Identity.UID) == uid })
+		if w.weakenCause != "" && onExecRoute && !strings.Contains(msg, w.weakenCause) {
 			t.Errorf("R7: %s pending weaken without its cause %q: %s %q", uid, w.weakenCause, ready.Reason, msg)
 		}
 	}
