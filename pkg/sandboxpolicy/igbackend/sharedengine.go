@@ -1017,13 +1017,16 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))
 		gateRefused := input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable)
 		retryable := draining || errors.Is(err, fullruntime.ErrSharedRetryableRefusal)
-		if retryable && !gateRefused && !errors.As(err, &outcomeUnknown) {
-			// A definite retryable refusal before its commit (a drain past
-			// the timeout, no free policy object, a RETRY command result):
-			// IG discarded the staged object and nothing was published, so
-			// nothing is pending and the last-good route stays. Any
-			// revision, not only a switch: a pending one would make the
-			// next Replace resume it and refence the child.
+		if retryable && !gateRefused && i.generation != 0 && !errors.As(err, &outcomeUnknown) {
+			// A definite retryable refusal of a live route's update before
+			// its commit (a drain past the timeout, no free policy object, a
+			// RETRY command result): IG discarded the staged object and
+			// nothing was published, so nothing is pending and the
+			// last-good route stays. Any revision, not only a switch: a
+			// pending one would make the next Replace resume it and refence
+			// the child. A first publication (no live route) stays pending
+			// below: with nothing pending the backend would stop the
+			// binding, and IG refuses the cgroup's rebind.
 			i.unstage(compiled.Generation)
 			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
 			if switching && draining {

@@ -6,6 +6,7 @@ package sandboxpolicy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -693,5 +694,72 @@ func TestExecModeSwitchWeakenPendingOnlyHoldsExecPolicy(t *testing.T) {
 	}
 	if net.AppliedGeneration == 0 || strings.Contains(net.Conditions[0].Message, "exec restart fence") {
 		t.Fatalf("network-only policy: applied %d Ready %+v, want its generation and no fence note", net.AppliedGeneration, net.Conditions[0])
+	}
+}
+
+// A switch publication whose outcome is unknown (the backend keeps it
+// pending, ErrPublicationPending) never claims the last-good Strict route:
+// IG may already run Audit. The reason stays ExecModeSwitching, with its
+// own message.
+func TestExecModeSwitchUnknownOutcomeNoStrictClaim(t *testing.T) {
+	s := switchSetup(t, true, true)
+	s.routes.refuse = fmt.Errorf("full publication 2 requires finalization: %w", ErrPublicationPending)
+	if err := s.c.Refresh(t.Context(), discover(s.b)); !errors.Is(err, ErrPublicationPending) {
+		t.Fatalf("unknown outcome: %v", err)
+	}
+	got := s.ready()
+	if got.Status != metav1.ConditionFalse || got.Reason != ExecModeSwitching || !strings.Contains(got.Message, execSwitchUnknownMessage) || strings.Contains(got.Message, "last-good Strict") {
+		t.Fatalf("Ready %+v", got)
+	}
+	if !slices.Equal(s.metrics.results, []string{"strict_to_audit/unknown"}) {
+		t.Fatalf("metrics %v", s.metrics.results)
+	}
+}
+
+// A held Strict binding whose policy comes back Audit while another policy
+// selecting the container fails (b.err): markClassChange sets no intent (the
+// failed policy may be Strict), so the hold keeps its allow-all route and
+// says why, instead of restoring a publication the fence refuses at each
+// refresh until the hold ends withdrawn. Once the error clears within the
+// hold, the binding is switched.
+func TestExecModeSwitchHeldAuditBackWithFailedPolicy(t *testing.T) {
+	c, routes, writer, client, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeEnforce))
+	sr := &switchRoutes{igRoutes: routes, supported: true}
+	c.backend = sr
+	fence := &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend, inherited: true}, weaken: true, strict: map[string]bool{}}
+	c.options.ExecFence = fence
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	bad := networkOnlyPolicy("bad")
+	bad.Spec.Mode = "Bogus"
+	createPolicy(t, client, bad, "uid-bad")
+	createPolicy(t, client, execPolicy("exec", api.ModeAudit), "exec-2")
+	_ = c.Refresh(t.Context(), discover(b)) // the invalid policy's error
+	if h, held := c.execHolds[key]; !held || h.end != execHoldActive {
+		t.Fatalf("hold %+v held %v, want still active", h, held)
+	}
+	heldPlanOf(t, routes.plans[key])
+	if st := writer.reports["exec-2"].Status; st.Conditions[0].Status == metav1.ConditionTrue || !strings.Contains(st.Error, "switched in once every policy selecting the container is valid") {
+		t.Fatalf("Audit policy while held: Ready %+v error %q", st.Conditions[0], st.Error)
+	}
+	if routes.withdrawals != 0 {
+		t.Fatalf("held route withdrawn: %d", routes.withdrawals)
+	}
+	deletePolicy(t, client, "bad")
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	if routes.withdrawals != 0 || routes.class[key] != "audit" || !slices.Equal(fence.weakened, []string{key}) {
+		t.Fatalf("after the error cleared: withdrawals %d class %q weakened %v", routes.withdrawals, routes.class[key], fence.weakened)
+	}
+	if _, held := c.execHolds[key]; held {
+		t.Fatal("hold not ended by the committed switch")
 	}
 }

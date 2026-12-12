@@ -91,6 +91,9 @@ type nativeFenceReceipt struct {
 	pod   uint64
 	child rf.ChildRef
 	class rf.Mode
+	// maybeAudit: an Audit-only publication's outcome is unknown, so the
+	// route may run Audit whatever class says, until a commit is known.
+	maybeAudit bool
 }
 
 // ExecFenceManager serializes census, native seals, and exact-generation handoff.
@@ -927,10 +930,11 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 // child bound to a previous agent's route after a restart), strengthen as
 // before: a first Strict publication is not a class change.
 // routeAudit reports whether the binding's route (this agent's native
-// custody) committed Audit.
+// custody) committed Audit, or may have (an Audit publication of unknown
+// outcome).
 func (m *ExecFenceManager) routeAudit(key uint64) bool {
 	native := m.native[key]
-	return native != nil && native.class == rf.Audit
+	return native != nil && (native.class == rf.Audit || native.maybeAudit)
 }
 
 // NativeCommitted records the exec class of a committed publication on the
@@ -943,9 +947,22 @@ func (m *ExecFenceManager) NativeCommitted(b sandboxpolicy.Binding, audit bool) 
 	if native == nil || native.class == 0 {
 		return
 	}
-	native.class = rf.Strict
+	native.class, native.maybeAudit = rf.Strict, false
 	if audit {
 		native.class = rf.Audit
+	}
+}
+
+// NativeOutcomeUnknown records that an Audit-only publication on the
+// binding's route has an unknown outcome (igbackend.NativeClassRecorder):
+// IG may run the route Audit, so a Strict plan is refused like over a
+// committed Audit route (routeAudit) instead of refencing the child. A
+// later known commit (NativeCommitted) clears it.
+func (m *ExecFenceManager) NativeOutcomeUnknown(b sandboxpolicy.Binding) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if native := m.native[fenceBindingID(b)]; native != nil && native.class != 0 {
+		native.maybeAudit = true
 	}
 }
 

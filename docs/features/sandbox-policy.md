@@ -1510,9 +1510,14 @@ node-agent holds the route for a grace period instead of withdrawing it.
   supports the [live exec mode switch](#live-exec-mode-switch-strict-to-audit),
   a held Strict route whose exec policy comes back as one Audit policy with
   the same root role is switched in place, like a same-class restore: the
-  hold ends once the exec section commits the Audit publication. Without
-  the capability it ends as below (`ExecHoldModeChange`). A held Audit
-  route whose policy comes back Strict always ends as below.
+  hold ends once the exec section commits the Audit publication. While
+  another policy that selects the container fails (it may be Strict), the
+  switch waits: the hold keeps its allow-all route, the exec policies
+  report the wait in `status.error`, and the switch happens once every
+  selected policy is valid, if that is before the deadline; otherwise the
+  hold ends as below. Without the capability it ends as below
+  (`ExecHoldModeChange`). A held Audit route whose policy comes back Strict
+  always ends as below.
 - **Hold ended with an exec policy present.** A policy back in the other
   class (IG refuses a class change on a live route, except the switch
   above), or one back after the deadline, is never classified or published on the route. The census
@@ -1624,8 +1629,20 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   free policy object, a RETRY command result) of any revision, not only a
   switch, leaves nothing pending (IG discarded the staged object): the
   last-good route stays and the next refresh publishes again, with no
-  resume and no refence. An unknown outcome stays pending, and the
-  executable-mapping gate's image-index refusal keeps its own retry.
+  resume and no refence. This holds for an update of a live route; a
+  first publication refused this way stays pending and is resumed, so the
+  binding is kept (stopping it would make IG refuse the cgroup's rebind).
+  An unknown outcome stays pending, and the executable-mapping gate's
+  image-index refusal keeps its own retry.
+- **Unknown outcome.** A switch publication whose outcome is unknown (a
+  lost reply, or a context that ended) stays pending, and the policy
+  reports Ready False with reason `ExecModeSwitching` and a message that
+  names the unknown outcome, with no claim of a Strict route: IG may
+  already run Audit. The fence then treats the route as possibly Audit: a
+  Strict edit is refused as over a committed Audit route (no refence)
+  until a commit's class is known. The next refresh resumes the
+  publication, or aborts it for a newer switch revision, through the
+  class-change guard, so the child keeps its Strict handover.
 - **Fence step pending.** If the weaken step fails after the commit, the
   child stays Strict and bound to this agent's route: stricter than the
   Audit route, so only an agent outage denies. It is not refenced. The
@@ -1684,8 +1701,8 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   unreadable witness and any other unconfirmed binding keep their reason.
 - **Metrics.** `node_agent.sandbox_policy.exec_mode_switch.total` (labels
   `direction`: `strict_to_audit`; `result`: `committed`, `weaken_pending`,
-  `draining`, `failed`, `interrupted`, `unsupported`) counts outcomes; a
-  refusal is counted at each refresh that refuses it.
+  `draining`, `failed`, `interrupted`, `unknown`, `unsupported`) counts
+  outcomes; a refusal is counted at each refresh that refuses it.
   `node_agent.sandbox_policy.exec_mode_switch.drain_seconds` records how
   long each committed or draining switch publication took.
 - **IG refusals.** Matched with `errors.Is` on IG's sentinels.

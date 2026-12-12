@@ -139,9 +139,12 @@ type NativeBindingRetainer interface {
 // the native route. NativeCommitted runs with the exact native record locked,
 // never under b.mu, at each committed publication (a Strict to Audit switch
 // included), before any fence step after it can fail: audit is whether the
-// committed plan is Audit only.
+// committed plan is Audit only. NativeOutcomeUnknown runs the same way
+// when an Audit-only publication's outcome is unknown (kept pending): the
+// route may already run Audit.
 type NativeClassRecorder interface {
 	NativeCommitted(binding sandboxpolicy.Binding, audit bool)
+	NativeOutcomeUnknown(binding sandboxpolicy.Binding)
 }
 
 // FullBackend publishes into one persistent native owner per exact binding.
@@ -412,7 +415,10 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		if !ok {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, fmt.Errorf("superseded pending publication cannot be safely aborted")
 		}
-		if err := b.beforeNativeChange(ctx, r); err != nil {
+		// A switch plan (Plan.ExecClassChange) keeps the Strict handover
+		// (beforeNativeUpdate): the aborted publication's outcome is
+		// unknown, and a refence would deny every exec until the weaken.
+		if err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
 		}
 		if err := aborter.AbortPending(ctx); err != nil {
@@ -429,7 +435,9 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		r.pendingRevision = ""
 	}
 	if r.pending != 0 {
-		if err := b.beforeNativeChange(ctx, r); err != nil {
+		// The pending publication is plan's (the superseded one was
+		// aborted above): resuming a switch keeps the Strict handover.
+		if err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
 		}
 		publication, err := r.instance.Resume(ctx)
@@ -572,7 +580,7 @@ func fullTerminal(instance FullInstance) (bool, error) {
 
 func pendingError(r *fullRecord) error {
 	if r.pending != 0 {
-		return fmt.Errorf("full publication %d requires finalization", r.pending)
+		return fmt.Errorf("full publication %d requires finalization: %w", r.pending, sandboxpolicy.ErrPublicationPending)
 	}
 	return nil
 }
@@ -608,6 +616,13 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 		r.pendingRevision = ""
 	} else if r.instance.PendingGeneration() != r.pending {
 		return fmt.Errorf("native pending generation mismatch")
+	} else if r.pendingAudit {
+		b.mu.Lock()
+		recorder, ok := b.nativeChangeGuard.(NativeClassRecorder)
+		b.mu.Unlock()
+		if ok {
+			recorder.NativeOutcomeUnknown(r.binding)
+		}
 	}
 	return nil
 }

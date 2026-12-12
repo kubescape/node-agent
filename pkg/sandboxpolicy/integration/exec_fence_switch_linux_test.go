@@ -407,3 +407,37 @@ func TestExecFenceWeakenFailureAfterRefenceUnconfirmed(t *testing.T) {
 		}
 	}
 }
+
+// A switch publication whose outcome is unknown (NativeOutcomeUnknown): IG
+// may already run the route Audit, so a Strict edit is refused like over a
+// committed Audit route (ExecKeepsAuditError) with no refence. The switch
+// plan is still admitted through the class-change guard, and a known commit
+// clears the state.
+func TestExecFenceStrictEditWhileSwitchOutcomeUnknown(t *testing.T) {
+	m, f, _, b, _ := liveStrictFence(t, true)
+	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: switchPlan("a1"), Known: true, Scope: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatal(err)
+	}
+	m.NativeOutcomeUnknown(b)
+	strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeEnforce, "s2"), Known: true, Scope: true, MayStrict: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.BeforeReplace(t.Context(), b, "s2"); !errors.As(err, new(*sandboxpolicy.ExecKeepsAuditError)) {
+		t.Fatalf("Strict edit while the switch outcome is unknown: %v, want ExecKeepsAuditError", err)
+	}
+	if len(f.sealed) != 0 || f.members[0].Mode != rf.Strict {
+		t.Fatalf("Strict edit: refenced %v members %+v", f.sealed, f.members)
+	}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.BeforeNativeClassChange(t.Context(), b, "a1"); err != nil || len(f.sealed) != 0 {
+		t.Fatalf("resumed switch: %v refenced %v", err, f.sealed)
+	}
+	m.NativeCommitted(b, false) // the resume found the Strict route
+	if m.routeAudit(fenceBindingID(b)) {
+		t.Fatal("route still possibly Audit after a known Strict commit")
+	}
+}

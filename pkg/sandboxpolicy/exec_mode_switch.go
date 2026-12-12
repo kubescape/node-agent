@@ -111,6 +111,9 @@ type execModeSwitchState struct {
 	// cause names the refusal of an ExecModeSwitching switch in the status
 	// message, so a refusal that persists is never silent.
 	cause string
+	// unknown: the switch publication's outcome is unknown (IG may run
+	// Audit already), so the message claims no Strict route.
+	unknown bool
 }
 
 func (e *execModeSwitchState) Error() string {
@@ -122,13 +125,22 @@ func (e *execModeSwitchState) Error() string {
 	case ExecModeSwitchUnsupported:
 		return execSwitchUnsupportedMessage
 	}
+	if e.unknown {
+		return execSwitchUnknownMessage
+	}
 	return execSwitchingMessage
 }
+
+// ErrPublicationPending marks a native publication whose outcome is
+// unknown: the backend keeps it pending and finalizes it at the next
+// refresh (resumed, or aborted when superseded).
+var ErrPublicationPending = errors.New("publication outcome unknown, finalized at the next refresh")
 
 const (
 	execSwitchInterruptedMessage = "exec restart fence is still Strict for this container and this agent cannot change it; restart the container to apply Audit"
 	execSwitchDrainingMessage    = "switching exec from Strict to Audit: execs of the old revision were still in flight; last-good Strict exec policy enforced, retried at the next refresh"
 	execSwitchUnsupportedMessage = "this node's exec engine cannot switch a running container from Strict to Audit; it keeps its Strict exec policy until it restarts"
+	execSwitchUnknownMessage     = "switching exec from Strict to Audit: the publication's outcome is unknown (the exec policy is Strict or Audit), finalized at the next refresh"
 	execSwitchingMessage         = "switching exec from Strict to Audit did not commit; last-good Strict exec policy enforced, retried at the next refresh"
 	execWeakenPendingNote        = "exec restart fence still Strict for %d container(s) until its weaken step succeeds (retried at each refresh); the Audit exec policy is enforced"
 )
@@ -157,6 +169,7 @@ func execSwitchRank(reason string) int {
 func execSwitchStatus(err error) (string, string) {
 	found := map[string]bool{}
 	var causes []string
+	unknown := false
 	var walk func(error)
 	walk = func(e error) {
 		switch u := e.(type) {
@@ -164,7 +177,8 @@ func execSwitchStatus(err error) (string, string) {
 			return
 		case *execModeSwitchState:
 			found[u.reason] = true
-			if u.cause != "" && !slices.Contains(causes, u.cause) {
+			unknown = unknown || u.unknown
+			if !u.unknown && u.cause != "" && !slices.Contains(causes, u.cause) {
 				causes = append(causes, u.cause)
 			}
 			return
@@ -191,8 +205,15 @@ func execSwitchStatus(err error) (string, string) {
 			// or IG's class-change refusal in the error): only the reason
 			// names it.
 			switch {
-			case r == ExecModeSwitching && len(causes) > 0:
-				parts = append(parts, execSwitchingMessage+" ("+strings.Join(causes, "; ")+")")
+			case r == ExecModeSwitching:
+				if unknown {
+					parts = append(parts, execSwitchUnknownMessage)
+				}
+				if len(causes) > 0 {
+					parts = append(parts, execSwitchingMessage+" ("+strings.Join(causes, "; ")+")")
+				} else if !unknown {
+					parts = append(parts, execSwitchingMessage)
+				}
 			case r != ExecModeSwitchUnsupported:
 				parts = append(parts, (&execModeSwitchState{reason: r}).Error())
 			}
@@ -376,6 +397,12 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 		report("interrupted")
 		c.execSwitches[key] = sw
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchInterrupted})
+	case errors.Is(backendErr, ErrPublicationPending):
+		// No Strict claim: IG may have committed the Audit route. The
+		// fence treats the route as possibly Audit until it is known.
+		report("unknown")
+		c.execSwitches[key] = sw
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, unknown: true})
 	case backendErr != nil:
 		report("failed")
 		c.execSwitches[key] = sw

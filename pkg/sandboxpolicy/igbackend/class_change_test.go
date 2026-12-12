@@ -397,7 +397,10 @@ func TestSharedOrdinaryRevisionDrainRefusalNotPending(t *testing.T) {
 type recordingGuard struct {
 	classGuard
 	committed []bool
+	unknown   int
 }
+
+func (g *recordingGuard) NativeOutcomeUnknown(sandboxpolicy.Binding) { g.unknown++ }
 
 func (g *recordingGuard) NativeCommitted(_ sandboxpolicy.Binding, audit bool) {
 	g.committed = append(g.committed, audit)
@@ -499,5 +502,76 @@ func TestSharedRetryableRefusalNotPending(t *testing.T) {
 				t.Fatalf("last-good plan native changes %v, want none (no refence, no abort)", guard.calls)
 			}
 		})
+	}
+}
+
+// A retryable refusal of the first publication keeps the binding: there is
+// no live route, so the publication stays pending and resumes on the same
+// session. Stopping it would make IG refuse the cgroup's rebind
+// (ErrSharedBindingWithdrawn) for the container's life.
+func TestSharedFirstPublicationRetryableRefusalKeepsBinding(t *testing.T) {
+	ctx := context.Background()
+	f, _ := switchFixture(t, true)
+	attach := f.node.onBind
+	f.node.onBind = func(s *fakeSharedSession) {
+		attach(s)
+		s.publishErr = fmt.Errorf("publish: stage: %w: no free policy object", fullruntime.ErrSharedRetryableRefusal)
+	}
+	plan := singlePlan()
+	if r, err := f.backend.Replace(ctx, f.binding, plan); r.Committed || !errors.Is(err, fullruntime.ErrSharedRetryableRefusal) {
+		t.Fatalf("refused first publication: %+v %v", r, err)
+	}
+	if len(f.node.sessions) != 1 {
+		t.Fatalf("binding sessions %d, want 1", len(f.node.sessions))
+	}
+	f.node.sessions[0].publishErr = nil
+	if r, err := f.backend.Replace(ctx, f.binding, plan); err != nil || !r.Committed {
+		t.Fatalf("retry: %+v %v", r, err)
+	}
+	if len(f.node.sessions) != 1 {
+		t.Fatalf("retry rebound the cgroup: %d sessions, want 1", len(f.node.sessions))
+	}
+}
+
+// A switch publication whose outcome is unknown stays pending, and the
+// guard learns the route may run Audit (NativeOutcomeUnknown). The next
+// refresh resumes it, or aborts it for a newer switch revision, through the
+// class-change guard: no refence, which would deny every exec until the
+// weaken.
+func TestSharedSwitchUnknownOutcomeKeepsHandover(t *testing.T) {
+	for _, superseded := range []bool{false, true} {
+		ctx := context.Background()
+		f, _ := switchFixture(t, true)
+		guard := &recordingGuard{}
+		if err := f.backend.SetNativeChangeGuard(guard); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := f.backend.Replace(ctx, f.binding, singlePlan()); err != nil || !r.Committed {
+			t.Fatalf("Strict publication: %+v %v", r, err)
+		}
+		s := f.node.sessions[0]
+		s.publishErr = fmt.Errorf("revise: %w", &fullruntime.ErrSharedPublishUnknown{Slot: 1, Err: errors.New("reply lost")})
+		audit := intent(auditPlan())
+		r, err := f.backend.Replace(ctx, f.binding, audit)
+		if r.Committed || !errors.Is(err, sandboxpolicy.ErrPublicationPending) || guard.unknown != 1 {
+			t.Fatalf("unknown outcome: %+v %v, unknown reports %d", r, err, guard.unknown)
+		}
+		s.publishErr = nil
+		guard.calls = nil
+		next := audit
+		if superseded {
+			next.Revision += "-next"
+		}
+		if r, err := f.backend.Replace(ctx, f.binding, next); err != nil || !r.Committed {
+			t.Fatalf("superseded %v: finalize: %+v %v", superseded, r, err)
+		}
+		for _, call := range guard.calls {
+			if call != "class:"+next.Revision {
+				t.Fatalf("superseded %v: native changes %v, want only class:%s (no refence)", superseded, guard.calls, next.Revision)
+			}
+		}
+		if len(guard.calls) == 0 {
+			t.Fatalf("superseded %v: no class-change guard call", superseded)
+		}
 	}
 }

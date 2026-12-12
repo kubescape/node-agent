@@ -124,7 +124,7 @@ type MetricsManager interface {
 	ReportSandboxPolicyStartGateDisconnects(delta uint64)
 	// ReportSandboxPolicyExecModeSwitch counts one live exec mode switch
 	// outcome of a running container (direction strict_to_audit; result
-	// committed, weaken_pending, draining, failed, interrupted,
+	// committed, weaken_pending, draining, failed, interrupted, unknown,
 	// unsupported).
 	ReportSandboxPolicyExecModeSwitch(direction, result string)
 	// ReportSandboxPolicyExecModeSwitchDrain records how long one switch

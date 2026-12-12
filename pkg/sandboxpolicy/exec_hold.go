@@ -212,6 +212,17 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 				return b
 			}
 			if now.Before(h.until) && strictToAudit(h.strict, h.rootRole, b.plan) && c.execModeSwitchSupported() {
+				if b.err != nil || !b.hasOld {
+					// markClassChange sets no intent while a selected
+					// policy failed (it may be Strict) or without the
+					// live route: keep the held allow-all route and wait
+					// for it within the hold, instead of a publication
+					// the fence refuses until the hold ends withdrawn.
+					b.plan = withoutExec(b.plan)
+					b = withHeld(key, b, h)
+					b.holdRefusal = errExecHoldSwitchWaits(binding, h)
+					return b
+				}
 				// A held Strict route with an Audit policy back: switched
 				// in place (markClassChange sets the intent); the hold
 				// ends when its exec section commits, as above.
@@ -410,6 +421,13 @@ func errExecHoldEnded(b Binding, h execHold) error {
 	}
 	return &BindingRefusedError{Section: "exec", Reason: ExecHoldExpired,
 		Detail: fmt.Sprintf("the exec binding of %s/%s container %s was held allow-all after its exec policy was removed and withdrawn when the hold ended at %s: restart the workload to apply exec policy to it", b.Namespace, b.PodName, b.ContainerName, h.until.UTC().Format(time.RFC3339))}
+}
+
+// errExecHoldSwitchWaits is reported on the exec policies of a held Strict
+// container whose Audit policy is back while a policy selecting it fails:
+// the switch waits for that policy, within the hold.
+func errExecHoldSwitchWaits(b Binding, h execHold) error {
+	return fmt.Errorf("the exec binding of %s/%s container %s is held allow-all; its Audit exec policy is switched in once every policy selecting the container is valid, if before the hold ends at %s", b.Namespace, b.PodName, b.ContainerName, h.until.UTC().Format(time.RFC3339))
 }
 
 // withdrawHeldExec withdraws the held exec route of a binding whose hold
