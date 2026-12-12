@@ -1878,11 +1878,17 @@ func (c *Controller) attest(ctx context.Context, old installed) error {
 	} else {
 		err = fmt.Errorf("backend does not support read-only protection attestation")
 	}
+	attestErr := err
+	if old.execWithdrawPending {
+		// The backend no longer knows the route: only the controller does.
+		// It is not refenced for that: the withdrawal takes the route away.
+		err = errors.Join(err, errExecWithdrawPending)
+	}
 	old.protectionUnconfirmed = err != nil
 	old.execKeepsAudit = false
 	c.active[bindingKey(old.binding)] = old
 	if err != nil {
-		if c.options.ExecFence != nil {
+		if attestErr != nil && c.options.ExecFence != nil {
 			// This is an explicit coordinator action after a read-only
 			// backend attestation, not a mutation hidden in that API.
 			if refErr := c.options.ExecFence.Refence(ctx, old.binding); refErr != nil {
@@ -1934,10 +1940,21 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// Kept while a census skips the gate and the exec plan stays empty.
 	withdrawPending := c.active[key].execWithdrawPending && c.execPlan(plan).Revision == ""
 	if hasSections && c.options.ExecFence != nil && census == nil && c.execPlan(plan).Revision == "" && (sections.OwnsExec(binding) || withdrawPending) {
-		withdrawPending = false
+		retry := withdrawPending
 		old, hasOld := c.active[key]
-		if withdrawErr = c.withdrawManagedFence(ctx, binding, old, hasOld); withdrawErr != nil {
-			census, withdrawPending = withdrawErr, true
+		withdrawErr = c.withdrawManagedFence(ctx, binding, old, hasOld)
+		if withdrawErr == nil && retry {
+			// The fence may need no step any more (its child went Off with
+			// the first attempt): the exec cleanup is retried here, so the
+			// flag clears only after a clean withdrawal.
+			r, wErr := sections.WithdrawExec(ctx, binding)
+			if !r.Committed || r.ProtectionUnconfirmed || wErr != nil {
+				withdrawErr = errors.Join(wErr, errors.New("exec withdrawal of the binding's exec route not confirmed"))
+			}
+		}
+		withdrawPending = withdrawErr != nil
+		if withdrawPending {
+			census = withdrawErr
 		}
 	}
 	// A hold of this pod's census (not a node-wide refusal) does not keep a
@@ -2072,7 +2089,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	}
 	if withdrawPending {
 		result.ProtectionUnconfirmed = true
-		err = errors.Join(withdrawErr, err, errors.New("exec fence withdrawal of the binding's exec route is pending"))
+		err = errors.Join(withdrawErr, err, errExecWithdrawPending)
 	}
 	// The binding is unconfirmed only by its kept Audit route: no other
 	// section, cause or error.
@@ -2098,6 +2115,9 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// the kept Audit route too.
 			old.execKeepsAudit = keptAudit && (!old.protectionUnconfirmed || old.execKeepsAudit)
 			old.protectionUnconfirmed = old.protectionUnconfirmed || result.ProtectionUnconfirmed
+			// The gate ran (or was skipped) in this call: its outcome is
+			// kept also when the replace commits nothing.
+			old.execWithdrawPending = withdrawPending
 			c.active[key] = old
 		}
 		if err == nil {
@@ -2106,6 +2126,11 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	}
 	return err
 }
+
+// errExecWithdrawPending: replaceExec's fence withdrawal of the binding's
+// exec route has not finished (execWithdrawPending); the binding is
+// unconfirmed until it does, whatever path writes its state.
+var errExecWithdrawPending = errors.New("exec fence withdrawal of the binding's exec route is pending")
 
 type protectionError struct{ error }
 

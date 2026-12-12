@@ -396,3 +396,70 @@ func TestExecFenceFailedGateWithdrawalIsRetried(t *testing.T) {
 		t.Fatalf("fence withdrawal not retried: asked %v, %+v", probe.withdrawalAsked, old)
 	}
 }
+
+// A pending gate withdrawal (execWithdrawPending) survives every path: a
+// replace that commits nothing (another section fails), an attestation
+// (withdrawDisabled), and a retry the fence no longer asks for while the
+// exec cleanup failed (SUB-10631 review at e696a57f).
+func TestExecFenceGateWithdrawalPendingSurvives(t *testing.T) {
+	for _, tc := range []string{"replace commits nothing", "attest", "fence already off, cleanup failed"} {
+		t.Run(tc, func(t *testing.T) {
+			c, probe, execBackend, _, network, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"), networkOnlyPolicy("net"))
+			probe.inherited = true
+			b := binding()
+			key := bindingKey(b)
+			if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+				t.Fatal(err)
+			}
+			deletePolicy(t, client, "exec")
+			invalid := httpOnlyPolicy("http")
+			invalid.Spec.Mode = "bogus"
+			updatePolicy(t, client, invalid)
+			switch tc {
+			case "fence already off, cleanup failed":
+				execBackend.withdrawPostCommit = true
+			case "replace commits nothing":
+				network.fail = true
+				probe.withdrawnError = errors.New("fence busy")
+			default:
+				probe.withdrawnError = errors.New("fence busy")
+			}
+			_ = c.Refresh(t.Context(), readBindings(b))
+			if !c.active[key].execWithdrawPending {
+				t.Fatalf("gate failure not pending: %+v", c.active[key])
+			}
+			probe.withdrawnError, execBackend.withdrawPostCommit = nil, false
+			switch tc {
+			case "replace commits nothing":
+				// The route is gone from the exec section (OwnsExec false):
+				// only the flag brings the gate back.
+				network.fail = false
+				probe.inherited = false
+				withdrawals := execBackend.withdrawals
+				_ = c.Refresh(t.Context(), readBindings(b))
+				if execBackend.withdrawals == withdrawals {
+					t.Fatal("gate not run again after a replace that committed nothing")
+				}
+				return
+			case "attest":
+				_ = c.Refresh(t.Context(), func(context.Context, func(Binding) bool) ([]Binding, error) {
+					return nil, errors.New("bindings unavailable")
+				})
+			case "fence already off, cleanup failed":
+				probe.inherited = false // the child is Off: PrepareWithdrawal needs nothing
+				withdrawals := execBackend.withdrawals
+				_ = c.Refresh(t.Context(), readBindings(b))
+				if execBackend.withdrawals == withdrawals {
+					t.Fatal("exec cleanup not retried")
+				}
+				if old := c.active[key]; old.execWithdrawPending || old.protectionUnconfirmed {
+					t.Fatalf("clean retry still pending: %+v", old)
+				}
+				return
+			}
+			if old := c.active[key]; !old.execWithdrawPending || !old.protectionUnconfirmed {
+				t.Fatalf("pending gate withdrawal lost: %+v", old)
+			}
+		})
+	}
+}
