@@ -1077,7 +1077,7 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 	// shortcut: a cleanup error of this withdrawal is not kept pending
 	// (execCleanup) and is retried only by the exec hold
 	// (retryHeldFence); a pending exec cleanup needs a design for every
-	// caller first, see the SUB-10631 follow-up.
+	// caller first (SUB-10632).
 	if old, exists := s.active[k]; exists {
 		old = s.normalize(old)
 		if old.execOnly() {
