@@ -117,6 +117,10 @@ type sectionPlans struct {
 	// executable-mapping gate. Kept with exec: a failed exec move keeps the
 	// last-good plan and its state.
 	execMappingsNotEnforceable bool
+	// execCleanup: an exec withdraw committed with a cleanup error (the
+	// binding has no exec plan now); later calls retry it and the binding
+	// does not attest until it succeeds.
+	execCleanup bool
 	// other and cleanup have one entry per SectionBackend.sections. cleanup:
 	// a withdraw committed with a cleanup error; later calls retry it.
 	other   []Plan
@@ -961,18 +965,23 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		next.other[i], next.cleanup[i] = Plan{}, r.err != nil
 		errs = append(errs, r.err)
 	}
-	if held != nil && (old.exec.Revision != "" || want.exec.Revision != "") {
+	oldExec := old.exec
+	if old.execCleanup && oldExec.Revision == "" {
+		oldExec.Revision = "cleanup" // forces a Withdraw retry
+	}
+	if held != nil && (oldExec.Revision != "" || want.exec.Revision != "") {
 		// Exec keeps its last-good plan, which nothing attests now.
-		unconfirmed = unconfirmed || old.exec.Revision != ""
+		unconfirmed = unconfirmed || oldExec.Revision != ""
 		failed = append(failed, fmt.Errorf("exec section: %w", held))
 		exec.Held = true
 	} else {
-		e := apply(ctx, s.exec, binding, old.exec, want.exec)
+		e := apply(ctx, s.exec, binding, oldExec, want.exec)
 		exec.Committed, exec.Unconfirmed = e.committed, e.unconfirmed
 		unconfirmed = unconfirmed || e.unconfirmed
 		if e.committed {
 			moved = moved || want.exec.Revision != old.exec.Revision
 			next.exec = want.exec
+			next.execCleanup = want.exec.Revision == "" && e.err != nil
 			next.execMappingsNotEnforceable = e.mappingsNotEnforceable
 			errs = append(errs, e.err)
 		} else {
@@ -1164,6 +1173,9 @@ func (s *SectionBackend) Attest(ctx context.Context, binding Binding, revision s
 	}
 	if plans.revision != revision {
 		return fmt.Errorf("revision %q is not active", revision)
+	}
+	if plans.execCleanup {
+		return fmt.Errorf("exec section: cleanup of the withdrawn exec route is pending")
 	}
 	var errs []error
 	check := func(backend Backend, plan Plan) {

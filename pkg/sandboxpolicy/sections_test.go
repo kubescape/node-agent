@@ -1381,3 +1381,64 @@ func TestSectionBackendHTTPOnlyHeldWithdrawRefuses(t *testing.T) {
 		t.Fatalf("held withdraw: %+v %v, %d exec withdrawals", r, err, exec.withdrawals)
 	}
 }
+
+// A policy with ContainerProfile sources and no authored exec section,
+// compiled, reaches exec; an http-only policy compiled next to it does not
+// (SUB-10631 review: the compiler must set importsExec).
+func TestSectionBackendCompiledSourcesOnlyReachesExec(t *testing.T) {
+	ctx := context.Background()
+	binding := Binding{Namespace: "ns", ContainerName: "app"}
+	resolver := resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) {
+		return []api.ExecRule{{Rule: api.Rule{Name: "imported", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}, nil
+	})
+	sources := api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce, Sources: []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}}
+	sourced, err := Compile(ctx, PolicyIdentity{UID: "s"}, sources, api.PolicyClasses{}, binding, resolver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpOnly, err := Compile(ctx, PolicyIdentity{UID: "h"}, api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce, HTTP: &api.HTTPSection{Default: api.HTTPDefault{LLM: "allow", MCP: "allow", Other: "allow"}}}, api.PolicyClasses{}, binding, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := NewSectionBackend(&fakeBackend{plans: map[string]Plan{}}, nil, nil)
+	policies := []CompiledPolicy{sourced, httpOnly}
+	if got := s.ExecPlan(Plan{Revision: digest(policies), Policies: policies}); len(got.Policies) != 1 || got.Policies[0].Identity.UID != "s" {
+		t.Fatalf("exec plan %+v", got)
+	}
+}
+
+// A withdrawal that commits with a cleanup error (the exec instance detached,
+// its cleanup failed) when a binding becomes http only is retried by every
+// later Replace until it succeeds, and the binding does not attest meanwhile.
+func TestSectionBackendRetriesExecCleanupOnHTTPOnlyPlan(t *testing.T) {
+	ctx := context.Background()
+	exec := &fakeBackend{plans: map[string]Plan{}}
+	s, _ := NewSectionBackend(exec, nil, nil)
+	b := Binding{ContainerID: "c"}
+	execPolicy := CompiledPolicy{Identity: PolicyIdentity{UID: "e"}, Revision: "e", Exec: api.ExecSection{Default: api.ActionDeny}}
+	httpOnly := CompiledPolicy{Identity: PolicyIdentity{UID: "h"}, Revision: "h"}
+	plan := func(policies ...CompiledPolicy) Plan { return Plan{Revision: digest(policies), Policies: policies} }
+	if _, err := s.Replace(ctx, b, plan(execPolicy)); err != nil {
+		t.Fatal(err)
+	}
+	exec.withdrawPostCommit = true
+	h := plan(httpOnly)
+	for i := 1; i <= 2; i++ {
+		r, err := s.Replace(ctx, b, h)
+		if err == nil || exec.withdrawals != i {
+			t.Fatalf("call %d: %+v %v, %d exec withdrawals", i, r, err, exec.withdrawals)
+		}
+		if err := s.Attest(ctx, b, h.Revision); err == nil {
+			t.Fatalf("call %d: attested with exec cleanup pending", i)
+		}
+	}
+	exec.withdrawPostCommit = false
+	for i := 0; i < 2; i++ {
+		if r, err := s.Replace(ctx, b, h); err != nil || !r.Committed || exec.withdrawals != 3 {
+			t.Fatalf("after cleanup %d: %+v %v, %d exec withdrawals", i, r, err, exec.withdrawals)
+		}
+	}
+	if err := s.Attest(ctx, b, h.Revision); err != nil {
+		t.Fatal(err)
+	}
+}
