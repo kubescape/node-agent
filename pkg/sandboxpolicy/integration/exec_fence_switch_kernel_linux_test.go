@@ -1,0 +1,300 @@
+//go:build linux && fence_retirement_helper && go1.27
+
+// Copyright 2026 The Kubescape authors
+// SPDX-License-Identifier: Apache-2.0
+
+package integration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
+	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime/local"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"golang.org/x/sys/unix"
+	"k8s.io/apimachinery/pkg/types"
+	orasoci "oras.land/oras-go/v2/content/oci"
+)
+
+// TestExecFenceSwitchKernel runs the live Strict to Audit switch (SUB-10615)
+// on a real exec restart fence and the shared product engine, for one CRI
+// pod under a kubelet pod cgroup, in the controller's order (census,
+// BeforeReplace, native publication through the fence's guard,
+// VerifyAndMove). It changes the HOST (fence graph, BPF LSM programs): run
+// it only on a disposable BPF LSM VM, as root; see
+// docs/features/sandbox-policy-kernel-e2e.md.
+//
+// FENCE_SWITCH_PHASE:
+//   - clean: Strict is enforced and handed over (child Strict, bound); the
+//     switch publishes Audit with no refence and weakens the child with
+//     IG's CommitClassWeaken (child Audit, bound at the new generation);
+//     the denied path then runs (would-deny). After a graceful stop the
+//     Audit child allows every exec.
+//   - kill: as clean, but the process kills itself (SIGKILL) after the
+//     Audit publication committed and before VerifyAndMove.
+//   - after-kill: a new agent process adopts the fence. The child is still
+//     Strict and bound to the dead incarnation, so every exec in the
+//     container is refused, and the fence refuses an Audit publication for
+//     it (ErrExecFenceKeepsStrict, not this agent's route): the controller
+//     reports ExecModeSwitchInterrupted for it.
+//
+// Environment: NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1, FENCE_PROVISION_BIN,
+// FENCE_SWITCH_PHASE, FENCE_SWITCH_CONTAINER_ID, FENCE_SWITCH_PID and FENCE_SWITCH_POD_UID (a
+// pods.sh serve pod created with POD_UID set), IG_EXEC_E2E_LAYOUT,
+// IG_EXEC_E2E_IMAGE, IG_EXEC_E2E_DIGEST.
+func TestExecFenceSwitchKernel(t *testing.T) {
+	if os.Getenv("NODE_AGENT_FENCE_SWITCH_KERNEL_TEST") != "1" {
+		t.Skip("set NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 on a disposable BPF LSM host")
+	}
+	phase, bin := os.Getenv("FENCE_SWITCH_PHASE"), os.Getenv("FENCE_PROVISION_BIN")
+	if os.Geteuid() != 0 || bin == "" || (phase != "clean" && phase != "kill" && phase != "after-kill") {
+		t.Fatal("needs root, FENCE_PROVISION_BIN and FENCE_SWITCH_PHASE (clean | kill | after-kill)")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+
+	if p := runExecFenceProvision(ctx, bin, []string{"-node=kernel-test"}, execFenceProvisionTimeout); p.err != nil {
+		t.Fatalf("provision: %s", p.String())
+	}
+	m := newExecFenceManager(ctx, "", "/proc", "/sys/fs/cgroup", openExecFence)
+	if !m.Adopted() {
+		fallback, cause := m.Fallback()
+		t.Fatalf("fence not adopted: %v (%v %q)", m.Refusal(), fallback, cause)
+	}
+	if !m.ClassWeakenSupported() {
+		t.Fatal("the real fence has no CommitClassWeaken")
+	}
+
+	b := fenceSwitchBinding(t)
+	podRow := func(label string) rf.ChildState {
+		t.Helper()
+		for _, ref := range m.pods {
+			state, ok, err := m.kernel.ReadPod(ref.ID)
+			if err != nil || !ok {
+				t.Fatalf("%s: read pod: %v %v", label, ok, err)
+			}
+			for _, c := range state.Children {
+				if c.Identity == fenceBindingID(b) {
+					t.Logf("ROW %s: mode %v owner %d generation %d fallback %v", label, c.Mode, c.Owner, c.Generation, state.Fallback)
+					return c
+				}
+			}
+		}
+		t.Fatalf("%s: no fence child for the binding", label)
+		return rf.ChildState{}
+	}
+	snapshot, err := m.kernel.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := snapshot.LiveIncarnation
+
+	if phase == "after-kill" {
+		audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: fenceSwitchPlan(api.ModeAudit, "a1"), Known: true, Scope: true}
+		if err := prepareAll(ctx, m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+			t.Fatalf("census: %v", err)
+		}
+		row := podRow("after kill")
+		if row.Mode != rf.Strict || row.Owner == 0 || row.Owner == self {
+			t.Fatalf("child after the kill: mode %v owner %d (this incarnation %d), want Strict bound to the dead one", row.Mode, row.Owner, self)
+		}
+		if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=126") || strings.Contains(out, "allow rc=0") {
+			t.Fatalf("exec in the container after the kill: %q, want every exec refused", out)
+		}
+		if err := m.BeforeReplace(ctx, b, "a1"); !errors.Is(err, sandboxpolicy.ErrExecFenceKeepsStrict) {
+			t.Fatalf("Audit publication after the kill: %v, want ErrExecFenceKeepsStrict", err)
+		}
+		if _, err := m.ArmAndVerify(); err != nil {
+			t.Logf("arm: %v", err)
+		}
+		_ = m.Close()
+		return
+	}
+
+	store, err := orasoci.New(os.Getenv("IG_EXEC_E2E_LAYOUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profile *fullruntime.SharedProfile
+	for _, pin := range fullruntime.SharedProductImagePins() {
+		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
+			profile = &pin.SharedProfile
+		}
+	}
+	rt := local.New()
+	if err := rt.Init(nil); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := igbackend.NewSharedProductEngine(ctx, rt, igbackend.SharedProductConfig{
+		Image: igbackend.SharedProductImage{Image: os.Getenv("IG_EXEC_E2E_IMAGE"), ManifestDigest: os.Getenv("IG_EXEC_E2E_DIGEST"), Profile: profile},
+		Store: store, ContainerdAddress: "/run/containerd/containerd.sock", ImageProcRoot: "/proc", ImageHostRoot: "/",
+	}, func(err error) { t.Logf("engine report: %v", err) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := igbackend.NewContainerdFullSource("/run/containerd/containerd.sock", "/", "/proc", "/sys/fs/cgroup", igbackend.ImageIndexLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := igbackend.NewFull(engine, source, discardVerdicts{}, func(err error) { t.Logf("backend report: %v", err) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.SetAttester(full)
+	if err := full.SetNativeChangeGuard(m); err != nil {
+		t.Fatal(err)
+	}
+	// publish runs one revision in the controller's order.
+	publish := func(label string, plan sandboxpolicy.Plan, mayStrict bool, beforeMove func()) {
+		t.Helper()
+		c := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: plan, Known: true, Scope: true, MayStrict: mayStrict}
+		if err := prepareAll(ctx, m, []sandboxpolicy.ExecFenceCandidate{c}); err != nil {
+			t.Fatalf("%s: census: %v", label, err)
+		}
+		if err := m.BeforeReplace(ctx, b, plan.Revision); err != nil {
+			t.Fatalf("%s: BeforeReplace: %v", label, err)
+		}
+		r, err := full.Replace(ctx, b, plan)
+		if err != nil || !r.Committed || r.ProtectionUnconfirmed {
+			t.Fatalf("%s: publication %+v %v", label, r, err)
+		}
+		if beforeMove != nil {
+			beforeMove()
+		}
+		if err := m.VerifyAndMove(ctx, b, plan.Revision); err != nil {
+			t.Fatalf("%s: VerifyAndMove: %v", label, err)
+		}
+	}
+
+	publish("strict", fenceSwitchPlan(api.ModeEnforce, "s1"), true, nil)
+	strict := podRow("strict")
+	if strict.Mode != rf.Strict || strict.Owner != self || strict.Generation == 0 {
+		t.Fatalf("Strict child %+v, want Strict bound to this incarnation", strict)
+	}
+	if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=126") || !strings.Contains(out, "allow rc=0") {
+		t.Fatalf("Strict: %q", out)
+	}
+
+	plan := fenceSwitchPlan(api.ModeAudit, "a1")
+	plan.ExecClassChange = true
+	var kill func()
+	if phase == "kill" {
+		kill = func() {
+			row := podRow("committed, before the weaken")
+			t.Logf("KILL after the commit: child mode %v generation %d", row.Mode, row.Generation)
+			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+			select {}
+		}
+	}
+	publish("switch", plan, false, kill)
+	audit := podRow("switched")
+	if audit.Mode != rf.Audit || audit.Owner != self || audit.Generation <= strict.Generation {
+		t.Fatalf("child after the switch %+v, want Audit bound past generation %d", audit, strict.Generation)
+	}
+	if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=0") || !strings.Contains(out, "allow rc=0") {
+		t.Fatalf("Audit: %q", out)
+	}
+
+	// Graceful stop: arm, then close the backend. The child stays Audit
+	// with no owner, so the fence allows every exec.
+	if _, err := m.ArmAndVerify(); err != nil {
+		t.Fatalf("arm: %v", err)
+	}
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Minute)
+	defer closeCancel()
+	if err := full.Close(closeCtx); err != nil {
+		t.Logf("backend close: %v", err)
+	}
+	_ = source.Close()
+	_ = rt.Close()
+	if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=0") || !strings.Contains(out, "allow rc=0") {
+		t.Fatalf("after the stop, Audit child: %q, want every exec allowed", out)
+	}
+	_ = m.Close()
+}
+
+type discardVerdicts struct{}
+
+func (discardVerdicts) ReportVerdict(context.Context, sandboxpolicy.Verdict) error { return nil }
+
+func fenceSwitchPlan(mode api.PolicyMode, revision string) sandboxpolicy.Plan {
+	return sandboxpolicy.Plan{Revision: revision, Policies: []sandboxpolicy.CompiledPolicy{{
+		Identity: sandboxpolicy.PolicyIdentity{UID: "uid-switch", Namespace: "rc", Name: "switch"}, Revision: revision, Mode: mode, RootRole: "root",
+		Exec: api.ExecSection{Default: api.ActionAllow, Rules: []api.ExecRule{{Rule: api.Rule{Name: "deny-x", Action: api.ActionDeny}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/tmp/x/true"}}}}}},
+	}}}
+}
+
+// fenceSwitchBinding is the binding of the pods.sh serve pod.
+func fenceSwitchBinding(t *testing.T) sandboxpolicy.Binding {
+	t.Helper()
+	id, uid := os.Getenv("FENCE_SWITCH_CONTAINER_ID"), os.Getenv("FENCE_SWITCH_POD_UID")
+	pid := fenceSwitchPID(t, id)
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cg string
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "0::") {
+			cg = strings.TrimPrefix(line, "0::")
+		}
+	}
+	var cgroup, mountns unix.Stat_t
+	if err := unix.Stat("/sys/fs/cgroup"+cg, &cgroup); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat(fmt.Sprintf("/proc/%d/ns/mnt", pid), &mountns); err != nil {
+		t.Fatal(err)
+	}
+	return sandboxpolicy.Binding{Runtime: "containerd", ContainerID: id, PID: pid, CgroupID: cgroup.Ino, CgroupPath: cg, MountNamespace: mountns.Ino,
+		ContainerName: "c", PodUID: types.UID(uid), Namespace: "rc", PodName: "slot-fsw", Kind: "regular"}
+}
+
+// fenceSwitchPID is the container's init PID (FENCE_SWITCH_PID, from
+// crictl inspect).
+func fenceSwitchPID(t *testing.T, _ string) uint32 {
+	t.Helper()
+	var pid uint32
+	if _, err := fmt.Sscan(os.Getenv("FENCE_SWITCH_PID"), &pid); err != nil || pid == 0 {
+		t.Fatalf("FENCE_SWITCH_PID: %v", err)
+	}
+	return pid
+}
+
+// fenceSwitchProbe runs the serve pod's "go" command once: it runs the
+// denied path /tmp/x/true and the allowed /tmp/y/true and appends their
+// exit codes ("deny rc=N", "allow rc=N") to /tmp/result.
+func fenceSwitchProbe(ctx context.Context, t *testing.T, pid uint32) string {
+	t.Helper()
+	result := fmt.Sprintf("/proc/%d/root/tmp/result", pid)
+	before, _ := os.ReadFile(result)
+	fd, err := unix.Open(fmt.Sprintf("/proc/%d/root/tmp/ctl", pid), unix.O_WRONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open the pod's control FIFO: %v", err)
+	}
+	_, err = unix.Write(fd, []byte("go\n"))
+	unix.Close(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out string
+	for range 200 {
+		data, _ := os.ReadFile(result)
+		if out = strings.TrimPrefix(string(data), string(before)); strings.Count(out, "\n") >= 2 || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Logf("EXEC %q", out)
+	return out
+}
