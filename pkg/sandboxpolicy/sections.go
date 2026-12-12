@@ -753,7 +753,7 @@ func (s *SectionBackend) split(plan Plan) sectionPlans {
 		// Only exec policies reach exec: a policy with no section, or with
 		// only http, would make a second policy on the binding, which the
 		// shared engine refuses (one policy per binding, D3).
-		if exec := execPolicies(plan); len(exec) != len(plan.Policies) {
+		if exec := carryingExec(plan); len(exec) != len(plan.Policies) {
 			out.exec.Policies, out.exec.Revision = exec, ""
 			if len(exec) > 0 {
 				out.exec.Revision = digest(exec)
@@ -773,7 +773,7 @@ func (s *SectionBackend) split(plan Plan) sectionPlans {
 		// gives that plan alone. Adding or removing a privilege, network or
 		// http-only policy then keeps the exec revision, so exec does not
 		// restart.
-		out.exec.Policies = execPolicies(plan)
+		out.exec.Policies = carryingExec(plan)
 		if len(out.exec.Policies) > 0 {
 			out.exec.Revision = digest(out.exec.Policies)
 		}
@@ -799,6 +799,17 @@ func (s *SectionBackend) split(plan Plan) sectionPlans {
 	}
 	if len(execParts) > 0 {
 		out.exec.Revision = digest(execParts)
+	}
+	return out
+}
+
+// carryingExec returns the policies of plan that reach exec (carriesExec).
+func carryingExec(plan Plan) []CompiledPolicy {
+	var out []CompiledPolicy
+	for _, p := range plan.Policies {
+		if p.carriesExec() {
+			out = append(out, p)
+		}
 	}
 	return out
 }

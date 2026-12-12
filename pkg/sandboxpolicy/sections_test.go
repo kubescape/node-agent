@@ -1327,6 +1327,14 @@ func TestSectionBackendPolicyWithoutExecStaysOutOfExec(t *testing.T) {
 	if exec.replacements != 1 {
 		t.Fatalf("exec restarted: %d replacements", exec.replacements)
 	}
+	// A policy that imports execs (ContainerProfile sources) and has no exec
+	// section still reaches exec, as the controller counts it an exec policy.
+	sourcesOnly := CompiledPolicy{Identity: PolicyIdentity{UID: "s"}, Revision: "s", importsExec: true}
+	for i, p := range []Plan{plan(sourcesOnly), plan(sourcesOnly, httpOnly), plan(sourcesOnly, httpOnly, netPolicy)} {
+		if got := s.ExecPlan(p); len(got.Policies) != 1 || got.Policies[0].Identity.UID != "s" || got.Revision != plan(sourcesOnly).Revision {
+			t.Fatalf("sources only %d: exec plan %+v", i, got)
+		}
+	}
 	for i, p := range []Plan{plan(httpOnly), plan(httpOnly, netPolicy)} {
 		if got := s.ExecPlan(p); got.Revision != "" || len(got.Policies) != 0 {
 			t.Fatalf("http only %d: exec plan %+v", i, got)
