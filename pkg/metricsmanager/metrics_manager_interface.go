@@ -122,4 +122,12 @@ type MetricsManager interface {
 	// ReportSandboxPolicyStartGateDisconnects counts the registered NRI
 	// connections the start gate lost.
 	ReportSandboxPolicyStartGateDisconnects(delta uint64)
+	// ReportSandboxPolicyExecModeSwitch counts one live exec mode switch
+	// outcome of a running container (direction strict_to_audit; result
+	// committed, weaken_pending, draining, failed, interrupted,
+	// unsupported).
+	ReportSandboxPolicyExecModeSwitch(direction, result string)
+	// ReportSandboxPolicyExecModeSwitchDrain records how long one switch
+	// publication took (committed, or refused as draining), in seconds.
+	ReportSandboxPolicyExecModeSwitchDrain(seconds float64)
 }

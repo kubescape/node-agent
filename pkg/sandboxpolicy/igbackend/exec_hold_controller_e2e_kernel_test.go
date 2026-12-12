@@ -36,11 +36,18 @@ import (
 //     revision (published under the route's native ID uid-hold-1), the
 //     policy is Ready, and the denied path is enforced again with verdicts
 //     attributed to uid-hold-2.
-//   - modechange: re-creates it in the other mode. Each refresh reports
-//     ExecHoldModeChange; the held route is withdrawn and no exec is refused
-//     (no EPERM window) at any point.
+//   - modechange: re-creates it in the other mode. Held Audit, Strict back:
+//     each refresh reports ExecHoldModeChange; the held route is withdrawn
+//     and no exec is refused (no EPERM window) at any point. Held Strict,
+//     Audit back: the product image supports the live switch, so the held
+//     route is switched to Audit in place (Ready, would-deny verdicts
+//     attributed to uid-hold-2), SUB-10615.
 //   - expiry: waits past the grace period; the route is withdrawn, and a
 //     re-created same-mode policy reports ExecHoldExpired at each refresh.
+//   - switch (Strict only): no hold. The bound policy is edited in place
+//     to Audit: the live route switches (Ready, would-deny verdicts, no
+//     refused exec at any probe), then an edit back to Strict is refused
+//     with ExecModeSwitchRestartRequired and the route stays Audit.
 //
 // Environment: IG_EXEC_E2E=1, IG_EXEC_E2E_HOLD_CASE (same | modechange |
 // expiry), IG_IMAGE_EVIDENCE_CONTAINER_ID, IG_EXEC_E2E_POD_NAME and
@@ -51,7 +58,7 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 	if os.Getenv("IG_EXEC_E2E") != "1" || hold == "" {
 		t.Skip("explicit disposable containerd guest opt-in required")
 	}
-	require.Contains(t, []string{"same", "modechange", "expiry"}, hold)
+	require.Contains(t, []string{"same", "modechange", "expiry", "switch"}, hold)
 	id := os.Getenv("IG_IMAGE_EVIDENCE_CONTAINER_ID")
 	mode := api.PolicyMode(os.Getenv("IG_EXEC_E2E_MODE"))
 	require.True(t, fullContainerID(id))
@@ -116,14 +123,25 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 		sandboxpolicy.PolicyGVR: "SandboxPolicyList", sandboxpolicy.ClusterPolicyGVR: "ClusterSandboxPolicyList",
 		sandboxpolicy.ClassesGVR: "SandboxPolicyClassesList", sandboxpolicy.NodeStatusGVR: "SandboxPolicyNodeStatusList"})
 	policies := client.Resource(sandboxpolicy.PolicyGVR).Namespace("rc")
-	create := func(uid string, m api.PolicyMode) {
+	policy := func(uid string, m api.PolicyMode) *unstructured.Unstructured {
 		p := &api.SandboxPolicy{TypeMeta: metav1.TypeMeta{APIVersion: api.SchemeGroupVersion.String(), Kind: "SandboxPolicy"},
 			ObjectMeta: metav1.ObjectMeta{Name: "hold", Namespace: "rc", UID: types.UID(uid), Generation: 1},
 			Spec: api.SandboxPolicySpec{PolicySpec: api.PolicySpec{Containers: []string{"*"}, Mode: m,
 				Exec: &api.ExecSection{Default: api.ActionAllow, Rules: []api.ExecRule{{Rule: api.Rule{Name: "deny-x", Action: api.ActionDeny}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/tmp/x/true"}}}}}}}}}
 		raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(p)
 		require.NoError(t, err)
-		_, err = policies.Create(ctx, &unstructured.Unstructured{Object: raw}, metav1.CreateOptions{})
+		return &unstructured.Unstructured{Object: raw}
+	}
+	create := func(uid string, m api.PolicyMode) {
+		_, err := policies.Create(ctx, policy(uid, m), metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	// edit changes the mode of the bound policy in place (same UID, next
+	// generation).
+	edit := func(uid string, m api.PolicyMode, generation int64) {
+		u := policy(uid, m)
+		u.SetGeneration(generation)
+		_, err := policies.Update(ctx, u, metav1.UpdateOptions{})
 		require.NoError(t, err)
 	}
 	writer := &e2eStatusWriter{reports: map[string]*api.SandboxPolicyNodeStatus{}}
@@ -225,6 +243,31 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 	ready("bind", "uid-hold-1", metav1.ConditionTrue, "")
 	probe("bind", class[mode], "uid-hold-1")
 
+	if hold == "switch" {
+		require.Equal(t, api.ModeEnforce, mode, "the switch case starts Strict")
+		require.True(t, sections.ExecModeSwitchSupported(), "the product image must advertise the class change")
+		edit("uid-hold-1", api.ModeAudit, 2)
+		for i := 1; i <= 2; i++ {
+			label := fmt.Sprintf("switched %d", i)
+			if err := refresh(label); err != nil {
+				fail("%s: %v", label, err)
+			}
+			ready(label, "uid-hold-1", metav1.ConditionTrue, "")
+			probe(label, "audit", "uid-hold-1")
+		}
+		edit("uid-hold-1", api.ModeEnforce, 3)
+		for i := 1; i <= 2; i++ {
+			label := fmt.Sprintf("back to Strict %d", i)
+			if err := refresh(label); !errors.Is(err, sandboxpolicy.ErrExecKeepsAudit) {
+				fail("%s: refresh error %v, want the Audit to Strict refusal", label, err)
+			}
+			ready(label, "uid-hold-1", metav1.ConditionFalse, sandboxpolicy.ExecModeSwitchRestartRequired)
+			probe(label, "audit", "")
+		}
+		require.Empty(t, failures)
+		return
+	}
+
 	require.NoError(t, policies.Delete(ctx, "hold", metav1.DeleteOptions{}))
 	if err := refresh("held"); err != nil {
 		fail("held: %v", err)
@@ -248,6 +291,18 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 	case "modechange":
 		create("uid-hold-2", other)
 		probe("other class created", "none", "")
+		if mode == api.ModeEnforce {
+			// Held Strict, Audit back: switched in place (SUB-10615).
+			for i := 1; i <= 2; i++ {
+				label := fmt.Sprintf("switched back %d", i)
+				if err := refresh(label); err != nil {
+					fail("%s: %v", label, err)
+				}
+				ready(label, "uid-hold-2", metav1.ConditionTrue, "")
+				probe(label, "audit", "uid-hold-2")
+			}
+			break
+		}
 		for i := 1; i <= 3; i++ {
 			label := fmt.Sprintf("other class %d", i)
 			refused(label, refresh(label), sandboxpolicy.ExecHoldModeChange)

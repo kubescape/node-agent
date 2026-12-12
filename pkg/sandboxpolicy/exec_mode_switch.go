@@ -1,0 +1,408 @@
+// Copyright 2026 The Kubescape authors
+// SPDX-License-Identifier: Apache-2.0
+
+package sandboxpolicy
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Live exec mode switch, Strict to Audit (SUB-10615). A running container's
+// exec route is switched in place from Strict to Audit when the product
+// exec engine can change the class of a live route (ExecModeSwitcher) and
+// the exec restart fence can weaken a committed child (it implements
+// execClassWeakenFence). Without either (an older product object, a node
+// without the fence's weaken) a Strict to Audit edit of a running container
+// keeps the refusal, reported as ExecModeSwitchUnsupported.
+// See docs/features/sandbox-policy.md, "Live exec mode switch".
+
+// Ready reasons of the live exec mode switch, in precedence order (highest
+// first; ExecModeSwitchRestartRequired, the refused Audit to Strict edit,
+// ranks between Interrupted and Draining).
+const (
+	// ExecModeSwitchInterrupted: the exec restart fence keeps the container
+	// Strict and this agent has no live Strict route of it to switch (an
+	// agent restart during a switch, or an edit to Audit while the agent was
+	// down or after its Strict route was lost). The fence denies its exec
+	// while no route of this agent serves it, until it restarts.
+	ExecModeSwitchInterrupted = "ExecModeSwitchInterrupted"
+	// ExecModeSwitchDraining: the switch was refused because execs of the
+	// old revision were still in flight past the drain timeout; the
+	// last-good Strict route stays and the switch is retried at each
+	// refresh.
+	ExecModeSwitchDraining = "ExecModeSwitchDraining"
+	// ExecModeSwitchUnsupported: this node's exec engine (or exec restart
+	// fence) cannot switch a running container; the container keeps its
+	// Strict exec route until it restarts.
+	ExecModeSwitchUnsupported = "ExecModeSwitchUnsupported"
+	// ExecModeSwitching: a switch was attempted and did not commit for
+	// another cause (named in the error); the last-good Strict route stays
+	// and the switch is retried at each refresh.
+	ExecModeSwitching = "ExecModeSwitching"
+)
+
+// execSwitchStrictToAudit is the direction label of the switch metrics.
+const execSwitchStrictToAudit = "strict_to_audit"
+
+// ExecModeSwitcher is a Backend whose exec engine can change the exec class
+// of a live route (the product object advertises the capability).
+type ExecModeSwitcher interface {
+	ExecModeSwitchSupported() bool
+}
+
+// execClassWeakenFence is an ExecFence that can weaken a live Strict child
+// after its route committed Audit (restartfence CommitClassWeaken).
+type execClassWeakenFence interface {
+	ClassWeakenSupported() bool
+}
+
+// ExecModeSwitchMetrics receives the switch metrics (Options.ExecModeSwitchMetrics).
+// metricsmanager.MetricsManager implements it.
+type ExecModeSwitchMetrics interface {
+	// ReportSandboxPolicyExecModeSwitch counts one switch outcome.
+	ReportSandboxPolicyExecModeSwitch(direction, result string)
+	// ReportSandboxPolicyExecModeSwitchDrain records how long one switch
+	// publication (committed or refused as draining) took.
+	ReportSandboxPolicyExecModeSwitchDrain(seconds float64)
+}
+
+// ExecModeSwitchDrainingError is a class-change publication the exec engine
+// refused because execs of the old revision were still in flight (IG's
+// revision drain timed out). Nothing was published: the last-good route
+// stays.
+type ExecModeSwitchDrainingError struct{ Err error }
+
+func (e *ExecModeSwitchDrainingError) Error() string {
+	return "exec mode switch not committed: in-flight execs of the old revision did not drain: " + e.Err.Error()
+}
+func (e *ExecModeSwitchDrainingError) Unwrap() error { return e.Err }
+
+// ExecFenceWeakenPendingError is the fence's refusal to weaken a Strict
+// child after its route committed and attested Audit. The child stays
+// Strict and bound to this agent's route (stricter than the route: only an
+// agent outage denies), and the step is retried at each refresh.
+type ExecFenceWeakenPendingError struct{ Err error }
+
+func (e *ExecFenceWeakenPendingError) Error() string {
+	return "exec restart fence weaken step pending: " + e.Err.Error()
+}
+func (e *ExecFenceWeakenPendingError) Unwrap() error { return e.Err }
+
+// execSwitch is a binding's Strict to Audit switch in progress: from the
+// first attempt until its route committed Audit and the fence child is
+// Audit too. Pruned with the binding (pruneExecHolds).
+type execSwitch struct {
+	// committed: the Audit route committed (counted once).
+	committed bool
+	// weakenPending: the route committed Audit but the fence step did not
+	// succeed (ExecFence.VerifyAndMove failed): the intent is kept, so each
+	// refresh retries the fence step.
+	weakenPending bool
+}
+
+// execModeSwitchState marks a policy failure with a switch reason for one
+// binding; status picks the highest reason (execSwitchStatus).
+type execModeSwitchState struct {
+	reason string
+	// cause names the refusal of an ExecModeSwitching switch in the status
+	// message, so a refusal that persists is never silent.
+	cause string
+}
+
+func (e *execModeSwitchState) Error() string {
+	switch e.reason {
+	case ExecModeSwitchInterrupted:
+		return execSwitchInterruptedMessage
+	case ExecModeSwitchDraining:
+		return execSwitchDrainingMessage
+	case ExecModeSwitchUnsupported:
+		return execSwitchUnsupportedMessage
+	}
+	return execSwitchingMessage
+}
+
+const (
+	execSwitchInterruptedMessage = "exec restart fence is still Strict for this container and this agent cannot change it; restart the container to apply Audit"
+	execSwitchDrainingMessage    = "switching exec from Strict to Audit: execs of the old revision were still in flight; last-good Strict exec policy enforced, retried at the next refresh"
+	execSwitchUnsupportedMessage = "this node's exec engine cannot switch a running container from Strict to Audit; it keeps its Strict exec policy until it restarts"
+	execSwitchingMessage         = "switching exec from Strict to Audit did not commit; last-good Strict exec policy enforced, retried at the next refresh"
+	execWeakenPendingNote        = "exec restart fence still Strict for %d container(s) until its weaken step succeeds (retried at each refresh); the Audit exec policy is enforced"
+)
+
+// execSwitchRank orders the switch reasons, ExecModeSwitchRestartRequired
+// included (higher wins).
+func execSwitchRank(reason string) int {
+	switch reason {
+	case ExecModeSwitchInterrupted:
+		return 5
+	case ExecModeSwitchRestartRequired:
+		return 4
+	case ExecModeSwitchDraining:
+		return 3
+	case ExecModeSwitchUnsupported:
+		return 2
+	case ExecModeSwitching:
+		return 1
+	}
+	return 0
+}
+
+// execSwitchStatus returns the highest switch reason in err and its message
+// (each distinct reason once, highest first; ExecModeSwitching with its
+// distinct causes).
+func execSwitchStatus(err error) (string, string) {
+	found := map[string]bool{}
+	var causes []string
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *execModeSwitchState:
+			found[u.reason] = true
+			if u.cause != "" && !slices.Contains(causes, u.cause) {
+				causes = append(causes, u.cause)
+			}
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+	// Sorted: the error tree is built by ranging over the bindings map, and
+	// a reordered message would rewrite the status at every refresh.
+	slices.Sort(causes)
+	best := ""
+	var parts []string
+	for _, r := range []string{ExecModeSwitchInterrupted, ExecModeSwitchDraining, ExecModeSwitchUnsupported, ExecModeSwitching} {
+		if found[r] {
+			if best == "" {
+				best = r
+			}
+			// Unsupported keeps today's message (the keeps-Strict refusal,
+			// or IG's class-change refusal in the error): only the reason
+			// names it.
+			switch {
+			case r == ExecModeSwitching && len(causes) > 0:
+				parts = append(parts, execSwitchingMessage+" ("+strings.Join(causes, "; ")+")")
+			case r != ExecModeSwitchUnsupported:
+				parts = append(parts, (&execModeSwitchState{reason: r}).Error())
+			}
+		}
+	}
+	return best, strings.Join(parts, "; ")
+}
+
+// protectionKeepsStrictOnly reports whether every protectionError in err (an
+// unconfirmed binding of this pass) carries a keeps-Strict refusal: the
+// binding is unconfirmed because the fence keeps it Strict over no route of
+// this agent.
+func protectionKeepsStrictOnly(err error) bool {
+	ok := true
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *protectionError:
+			ok = ok && errors.As(u.error, new(*keepsStrictError))
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+	return ok
+}
+
+// execModeSwitchSupported reports whether a running container can switch
+// from Strict to Audit on this node: the exec engine can change the class
+// of a live route, and the exec restart fence, when there is one, can
+// weaken the child after the commit.
+func (c *Controller) execModeSwitchSupported() bool {
+	switcher, ok := c.backend.(ExecModeSwitcher)
+	if !ok || !switcher.ExecModeSwitchSupported() {
+		return false
+	}
+	if c.options.ExecFence == nil {
+		return true
+	}
+	weaken, ok := c.options.ExecFence.(execClassWeakenFence)
+	return ok && weaken.ClassWeakenSupported()
+}
+
+// singleAuditExec reports whether plan has one exec policy and it is Audit.
+func singleAuditExec(plan Plan) (CompiledPolicy, bool) {
+	exec := execPolicies(plan)
+	if len(exec) != 1 || !ExecPlanAuditOnly(Plan{Policies: exec}) {
+		return CompiledPolicy{}, false
+	}
+	return exec[0], true
+}
+
+// strictToAudit reports whether a held Strict exec route (class strict, root
+// role rootRole) can switch in place to plan: one Audit exec policy with the
+// same root role (IG refuses a root role change on a live route).
+func strictToAudit(strict bool, rootRole string, plan Plan) bool {
+	p, ok := singleAuditExec(plan)
+	return strict && ok && p.RootRole == rootRole
+}
+
+// markClassChange sets the class-change intent (Plan.ExecClassChange) on a
+// prepared binding whose committed exec plan is one Strict policy and whose
+// new exec plan is one Audit policy with the same root role, or whose switch
+// committed but still has its fence step pending (execSwitch.weakenPending:
+// the census keeps the child Strict until the fence weakens it). Without
+// the capability the binding is marked switchUnsupported and nothing else
+// changes. Callers hold c.mu.
+func (c *Controller) markClassChange(key string, b preparedExecBinding) preparedExecBinding {
+	sw, has := c.execSwitches[key]
+	_, toAudit := singleAuditExec(b.plan)
+	eligible := b.err == nil && toAudit && !b.holdWithdraw && !b.execTerminal
+	switching := false
+	if eligible && b.hasOld {
+		if oldExec := execPolicies(b.old.plan); len(oldExec) == 1 {
+			switching = strictToAudit(!ExecPlanAuditOnly(Plan{Policies: oldExec}), oldExec[0].RootRole, b.plan)
+		}
+	}
+	pending := has && sw.weakenPending
+	if pending && ExecPlanAuditOnly(Plan{Policies: execPolicies(b.plan)}) && !b.holdWithdraw && !b.execTerminal {
+		// The route already switched (IG committed Audit); only the fence
+		// weaken is left. Keep driving it whatever the selection (a second
+		// Audit policy, a failed one) or the capability says now: without
+		// the intent the fence keeps the child Strict and the status would
+		// claim a kept Strict route over a route that audits.
+		b.plan.ExecClassChange, b.classChange = true, true
+		return b
+	}
+	if !switching && !(pending && eligible) {
+		if has && !pending {
+			delete(c.execSwitches, key)
+		}
+		return b
+	}
+	if !c.execModeSwitchSupported() {
+		b.switchUnsupported = true
+		return b
+	}
+	if c.execSwitches == nil {
+		c.execSwitches = map[string]execSwitch{}
+	}
+	c.execSwitches[key] = sw
+	b.plan.ExecClassChange, b.classChange = true, true
+	return b
+}
+
+// execSwitchOutcome records the outcome of a binding's replace: the switch
+// state, its metrics, and the switch reason joined to backendErr for the
+// policy status. exec is the exec section's own result, took the time the
+// replace call took.
+func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec ExecSectionResult, backendErr error, took time.Duration) error {
+	metrics := c.options.ExecModeSwitchMetrics
+	report := func(result string) {
+		if metrics != nil {
+			metrics.ReportSandboxPolicyExecModeSwitch(execSwitchStrictToAudit, result)
+		}
+	}
+	if b.switchUnsupported {
+		if backendErr == nil {
+			return nil
+		}
+		report("unsupported")
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchUnsupported})
+	}
+	var keepsStrict *keepsStrictError
+	if !b.classChange {
+		// No intent: no live Strict route of this agent to switch. The
+		// fence keeping the child Strict with no route of this agent is
+		// what an interrupted switch leaves behind.
+		if backendErr != nil && errors.As(backendErr, &keepsStrict) && !keepsStrict.owned && !keepsStrict.unknown && c.execModeSwitchSupported() {
+			report("interrupted")
+			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchInterrupted})
+		}
+		return backendErr
+	}
+	sw := c.execSwitches[key]
+	if sw.weakenPending && !exec.Committed {
+		// The switch committed earlier: the route audits and only the
+		// fence weaken is left. This revision failed for its own cause;
+		// a switch reason would claim the last-good Strict route.
+		return backendErr
+	}
+	var draining *ExecModeSwitchDrainingError
+	switch {
+	case exec.Committed:
+		if !sw.committed {
+			sw.committed = true
+			report("committed")
+			if metrics != nil {
+				metrics.ReportSandboxPolicyExecModeSwitchDrain(took.Seconds())
+			}
+		}
+		if exec.FencePending {
+			if !sw.weakenPending {
+				report("weaken_pending")
+			}
+			sw.weakenPending = true
+			c.execSwitches[key] = sw
+			return backendErr
+		}
+		delete(c.execSwitches, key)
+		return backendErr
+	case errors.As(backendErr, &draining):
+		report("draining")
+		if metrics != nil {
+			metrics.ReportSandboxPolicyExecModeSwitchDrain(took.Seconds())
+		}
+		c.execSwitches[key] = sw
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchDraining})
+	case errors.As(backendErr, &keepsStrict) && !keepsStrict.owned && !keepsStrict.unknown:
+		// The fence refused the intent and no Strict route of this agent
+		// serves the child. A refusal over an owned route (custody not
+		// switchable yet, a held census) or an unknown one (the fence
+		// could not be read) is retried as ExecModeSwitching.
+		report("interrupted")
+		c.execSwitches[key] = sw
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchInterrupted})
+	case backendErr != nil:
+		report("failed")
+		c.execSwitches[key] = sw
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, cause: backendErr.Error()})
+	}
+	return backendErr
+}
+
+// execWeakenNote states the bindings of p whose switch committed with the
+// fence step pending ("" none), and the distinct causes of their failed
+// weaken steps (bounded: a restart in this state leaves the container
+// denying every exec, so the cause must be visible).
+func execWeakenNote(n int, causes []string) string {
+	if n == 0 {
+		return ""
+	}
+	note := fmt.Sprintf(execWeakenPendingNote, n)
+	// Sorted: c.active is a map, and a reordered message would rewrite the
+	// status at every refresh.
+	causes = slices.DeleteFunc(slices.Clone(causes), func(c string) bool { return c == "" })
+	slices.Sort(causes)
+	if len(causes) > 0 {
+		cause, _ := boundedText(strings.Join(causes, "; "), execWeakenCauseLength)
+		note += " (" + cause + ")"
+	}
+	return note
+}
+
+// execWeakenCauseLength bounds the weaken causes in the status note.
+const execWeakenCauseLength = 256

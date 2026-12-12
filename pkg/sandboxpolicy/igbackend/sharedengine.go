@@ -136,8 +136,21 @@ type SharedEngineConfig struct {
 	RevisionDrainTimeout         time.Duration
 }
 
+// SharedRevisionDrainTimeout is IG's revision drain bound (SharedNodeConfig
+// RevisionDrainTimeout) when SharedEngineConfig leaves it 0. It stays below
+// FullOperationTimeout, which bounds a live route's Replace: with IG's
+// default (10 s) the context ended the drain wait first, so a busy Strict to
+// Audit switch failed with the context error and a publication pending
+// finalization instead of ErrSharedRevisionDraining
+// (ExecModeSwitchDraining). It also bounds how long one draining binding
+// holds the controller's lock per refresh.
+const SharedRevisionDrainTimeout = 3 * time.Second
+
 func (c SharedEngineConfig) nodeConfig() fullruntime.SharedNodeConfig {
 	n := fullruntime.SharedNodeConfig{Profile: c.Profile, ABI3Development: true, Image: c.Image, FailClosedPollInterval: c.FailClosedPollInterval, RevisionDrainTimeout: c.RevisionDrainTimeout, ContainerdAddress: c.ContainerdAddress, ImageProcRoot: c.ImageProcRoot, ImageHostRoot: c.ImageHostRoot}
+	if n.RevisionDrainTimeout == 0 {
+		n.RevisionDrainTimeout = SharedRevisionDrainTimeout
+	}
 	if n.ImageProcRoot == "" {
 		n.ImageProcRoot = SharedDefaultImageProcRoot
 	}
@@ -218,6 +231,10 @@ type SharedEngine struct {
 	attachReported   time.Time
 	attachSuppressed uint64
 
+	// classChange is IG's live class-change surface (sharedClassChange);
+	// set at construction.
+	classChange sharedClassChange
+
 	// unavailable is the product start's refusal at agent start (kernel or
 	// image selection, manifest binding, profile): nothing ever starts and
 	// health reports it. Set only at construction.
@@ -254,7 +271,9 @@ var _ sharedAuditFaultEngine = (*SharedEngine)(nil)
 func (e *SharedEngine) decodesSharedAuditFaults() bool { return true }
 
 func newSharedEngine(mode sharedEngineMode, start func(context.Context) (sharedNode, error), onError func(error)) *SharedEngine {
-	return &SharedEngine{mode: mode, start: start, onError: onError, instances: map[*sharedInstance]struct{}{}, cgroups: map[uint64]*sharedInstance{}, retired: map[retiredScope]struct{}{}, now: time.Now}
+	e := &SharedEngine{mode: mode, start: start, onError: onError, instances: map[*sharedInstance]struct{}{}, cgroups: map[uint64]*sharedInstance{}, retired: map[retiredScope]struct{}{}, now: time.Now}
+	e.classChange = nodeClassChange{engine: e}
+	return e
 }
 
 func (e *SharedEngine) report(err error) {
@@ -942,6 +961,18 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	// enforceable.
 	wantGate := imageOnlyExec(input.Source)
 	input.ExecMap = fullruntime.SharedExecMap{Judge: wantGate}
+	// A Strict to Audit switch of the live route (the controller's intent,
+	// a capable product object, and the class IG froze is Strict): IG is
+	// asked to accept the class change. Without the intent or the
+	// capability IG refuses it as before (ErrSharedClassChange).
+	classChange := i.engine.classChange
+	switching := plan.ExecClassChange && classChange != nil && classChange.Supported() &&
+		sandboxpolicy.ExecPlanAuditOnly(plan) && !sandboxpolicy.ExecPlanAuditOnly(i.plan)
+	if switching {
+		// Never strictward (plan Audit-only, frozen class Strict), so IG never
+		// runs its census and ErrSharedClassChangeTainted cannot arrive.
+		classChange.Allow(&input)
+	}
 	retriedGate := false
 	for attempt := 0; attempt < SharedPublishAttempts; attempt++ {
 		compiled, err := i.session.Compile(input)
@@ -949,6 +980,9 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			if sharedTerminal(err) {
 				i.endLocked(0, err, plan)
 				return fullruntime.PublicationResult{}, terminalBindingError(err)
+			}
+			if switching && classChange.Draining(err) {
+				return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchDrainingError{Err: err}
 			}
 			if errors.Is(err, fullruntime.ErrSharedClassChange) && sandboxpolicy.ExecPlanAuditOnly(i.plan) && !sandboxpolicy.ExecPlanAuditOnly(plan) {
 				// Audit to Strict on the live route (its class is frozen
@@ -980,7 +1014,24 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			return fullruntime.PublicationResult{}, terminalBindingError(err)
 		}
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
-		if input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable) && !errors.As(err, &outcomeUnknown) {
+		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))
+		gateRefused := input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable)
+		retryable := draining || errors.Is(err, fullruntime.ErrSharedRetryableRefusal)
+		if retryable && !gateRefused && !errors.As(err, &outcomeUnknown) {
+			// A definite retryable refusal before its commit (a drain past
+			// the timeout, no free policy object, a RETRY command result):
+			// IG discarded the staged object and nothing was published, so
+			// nothing is pending and the last-good route stays. Any
+			// revision, not only a switch: a pending one would make the
+			// next Replace resume it and refence the child.
+			i.unstage(compiled.Generation)
+			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
+			if switching && draining {
+				return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchDrainingError{Err: err}
+			}
+			return fullruntime.PublicationResult{}, err
+		}
+		if gateRefused && !errors.As(err, &outcomeUnknown) {
 			// Refused before any command, or a kernel refusal that BPF
 			// undid: nothing was committed. An older unknown outcome is
 			// replaced by this publication, so its staging goes too.
@@ -1047,6 +1098,11 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			}
 		}
 		i.epochs, i.routeEpochs = epochs, compiled.Epochs
+		if switching {
+			// IG froze the new class: later refusals (endLocked, the
+			// Audit to Strict refusal above) read it from i.plan.
+			i.plan = plan
+		}
 		return fullruntime.PublicationResult{Committed: true, Generation: header.Generation}, mismatch
 	}
 	return fullruntime.PublicationResult{}, fmt.Errorf("shared compilation stale after %d attempts: %w", SharedPublishAttempts, fullruntime.ErrSharedCompiledStale)
@@ -1503,6 +1559,8 @@ func (n *realSharedNode) Bind(ctx context.Context, c fullruntime.SharedBindingCo
 }
 
 func (n *realSharedNode) StopNode(ctx context.Context) error { return n.node.StopNode(ctx) }
+
+func (n *realSharedNode) SupportsClassChange() bool { return n.node.SupportsClassChange() }
 
 func (n *realSharedNode) Ready() error {
 	gc, err := n.context()

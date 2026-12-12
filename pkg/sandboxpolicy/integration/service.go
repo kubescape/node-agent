@@ -541,7 +541,7 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, full))
 	}
 	s.backend = sections.WithNetwork(network, networkUnavailable).WithFile(file, fileUnavailable)
-	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: s.startGateWriter(engineStatusWriter(engine, statusWriter)), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active, ExecHoldGrace: options.ExecHoldGrace})
+	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: s.startGateWriter(engineStatusWriter(engine, statusWriter)), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active, ExecHoldGrace: options.ExecHoldGrace, ExecModeSwitchMetrics: switchMetrics(options.Metrics)})
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, s.backend))
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -72,6 +73,11 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	// mappingsUnjudged: bindings whose exec section runs without the
 	// executable-mapping gate (no image index).
 	mappingsUnjudged := 0
+	// weakenPending: bindings whose Strict to Audit switch committed with
+	// the fence weaken step pending (the Audit route enforces), counted only
+	// when this policy's exec section is on that route (in the installed
+	// plan): another section of the binding does not wait for the fence.
+	weakenPending, weakenCauses := 0, []string(nil)
 	for _, installed := range c.active {
 		for _, compiled := range installed.plan.Policies {
 			if compiled.Identity.UID != p.identity.UID {
@@ -82,6 +88,12 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			}
 			if installed.execMappingsNotEnforceable {
 				mappingsUnjudged++
+			}
+			if installed.execWeakenPending && !installed.protectionUnconfirmed && compiled.Exec.Default != "" {
+				weakenPending++
+				if !slices.Contains(weakenCauses, installed.execWeakenCause) {
+					weakenCauses = append(weakenCauses, installed.execWeakenCause)
+				}
 			}
 			if installed.protectionUnconfirmed {
 				unconfirmed = true
@@ -185,6 +197,10 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		status.Tier = "none"
 		status.AppliedGeneration = 0
 		failure = errors.Join(failure, kernelRuntime)
+	}
+	if weakenPending > 0 {
+		// The generation is applied only once its fence step is done.
+		status.AppliedGeneration = 0
 	}
 	var uncertain *protectionError
 	unconfirmed = unconfirmed || errors.As(failure, &uncertain)
@@ -297,6 +313,30 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			}
 			status.Truncated = status.Truncated || cut
 		}
+		// Live exec mode switch (Strict to Audit): the highest switch
+		// reason replaces NotReady and a lower switch reason
+		// (ExecModeSwitchRestartRequired ranks between Interrupted and
+		// Draining); Interrupted also replaces ProtectionUnconfirmed when
+		// every unconfirmed binding of the policy is one the fence keeps
+		// Strict over no route of this agent. A node-wide cause, a refused
+		// section, the kernel runtime check and an unreadable witness keep
+		// their reason.
+		if switchReason, switchMessage := execSwitchStatus(failure); switchReason != "" {
+			onlyKeepsStrict := !unconfirmedOther && !podFaulted && protectionKeepsStrictOnly(failure)
+			switch {
+			case reason == "NotReady",
+				execSwitchRank(reason) > 0 && execSwitchRank(switchReason) > execSwitchRank(reason),
+				reason == "ProtectionUnconfirmed" && switchReason == ExecModeSwitchInterrupted && onlyKeepsStrict:
+				reason = switchReason
+			}
+			if switchMessage != "" {
+				head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(switchMessage)-2))
+				if message = switchMessage; head != "" {
+					message = head + "; " + switchMessage
+				}
+				status.Truncated = status.Truncated || cut
+			}
+		}
 		// Strict to Audit refused: say, over every binding of the policy,
 		// whether the Strict route still enforces or, owned by no one, the
 		// fence denies every exec. It is added last, after every cause that
@@ -315,6 +355,11 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	} else if r, m := notReady(network, file, p.identityStatus.NotReady); r != "" {
 		// The policy enforces, with degraded defaults (see Degraded).
 		ready, reason, message = metav1.ConditionFalse, r, m
+	}
+	if note := execWeakenNote(weakenPending, weakenCauses); note != "" {
+		// Ready stays as it is: the Audit route enforces and attested; the
+		// fence is stricter than it until the weaken step succeeds.
+		message += "; " + note
 	}
 	status.Stale = stale
 	// Admission rejects appliedGeneration above observedGeneration, which

@@ -514,8 +514,8 @@ require (
 	zombiezen.com/go/sqlite v1.4.0 // indirect
 )
 
-// Pinned to the merge commit of kubescape/inspektor-gadget#70 (303bbcaf: the container hook records execve args with a kprobe, not sys_enter_execve, which runs on one CPU only on some kernels), on top of the merge commit of #69 (2df9f0eb: a gatekeeper that stops answering pings is killed and counts as lost), on top of the merge commit of #68 (b7a70e40: ring buffer loss coverage ends only after the programs are detached), on top of the merge commit of #67 (fd0ea890: ring buffer loss counted when polled without resetting the map, perf tracers hold datasource.LostDataCheckedAt at zero), on top of the merge commit of #66 (839e0e0c: ReportLostData counts lost samples); main there includes #65 and #41 (the fanotify gatekeeper and containerhook.Health).
-replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261208164037-303bbcaf5084
+// Pinned to the merge commit of kubescape/inspektor-gadget#78 (4a2729b5: product pins rotated for the live exec class change; the compiled-in image advertises enforce-exec-shared-class-change), on top of the merge commit of #77 (304e7c5a: live class change Go API: NodeEnforcer.SupportsClassChange, SharedBindingPolicy.AllowClassChange, ErrSharedRevisionDraining, ErrSharedClassChangeTainted), on top of the merge commit of #76 (a54b0204: live class change BPF, drain-then-flip and taint census), on top of the merge commit of #75 (a02348be: restartfence StrengthenChild and CommitClassWeaken), on top of #72 (2c5d8a10: nested container events, opt-in; node-agent does not enable it); main there includes #74 and #73 (container-hook tests only) and #70 (303bbcaf: the container hook records execve args with a kprobe) down to #66.
+replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/inspektor-gadget v0.0.0-20261212123756-4a2729b5f721
 
 // Carried over from the inspektor-gadget fork go.mod; keep in sync with it.
 replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3

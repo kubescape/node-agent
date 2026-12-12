@@ -734,6 +734,18 @@ func sectionRevision(policies []CompiledPolicy, part func(CompiledPolicy) any) s
 }
 
 func (s *SectionBackend) split(plan Plan) sectionPlans {
+	out := s.splitPlan(plan)
+	out.exec.ExecClassChange = plan.ExecClassChange && out.exec.Revision != ""
+	return out
+}
+
+// ExecModeSwitchSupported is the exec backend's (ExecModeSwitcher).
+func (s *SectionBackend) ExecModeSwitchSupported() bool {
+	switcher, ok := s.exec.(ExecModeSwitcher)
+	return ok && switcher.ExecModeSwitchSupported()
+}
+
+func (s *SectionBackend) splitPlan(plan Plan) sectionPlans {
 	out := s.normalize(sectionPlans{revision: plan.Revision})
 	found := false
 	for i, sec := range s.sections {
@@ -856,6 +868,10 @@ type ExecSectionResult struct {
 	Committed bool
 	// Unconfirmed: the exec backend reported its protection unconfirmed.
 	Unconfirmed bool
+	// FencePending: set by the controller, not the backend: the exec
+	// section committed but its fence step (ExecFence.VerifyAndMove) did
+	// not succeed.
+	FencePending bool
 }
 
 // ReplaceExec is Replace that also returns the exec section's own outcome.

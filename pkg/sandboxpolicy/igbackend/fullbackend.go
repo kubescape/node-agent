@@ -49,6 +49,9 @@ type fullRecord struct {
 	retiring                  bool
 	protocolFault             bool
 	pendingPolicies           []types.UID
+	// pendingAudit: the pending plan is Audit only (the exec class it
+	// commits on the route).
+	pendingAudit bool
 	// committed is the committed plan's policies and instance, for
 	// ExecRootStatus without r.mu (set at commit, under r.mu).
 	committed atomic.Pointer[fullCommitted]
@@ -116,11 +119,29 @@ type NativeChangeGuard interface {
 	BeforeNativeChange(context.Context, sandboxpolicy.Binding) error
 }
 
+// NativeClassChangeGuard is a NativeChangeGuard that can admit a live exec
+// class change (Strict to Audit) without the refence BeforeNativeChange
+// does: the fence child keeps its Strict handover until the fence weakens
+// it after the commit. For any other change it refences as
+// BeforeNativeChange.
+type NativeClassChangeGuard interface {
+	BeforeNativeClassChange(ctx context.Context, binding sandboxpolicy.Binding, revision string) error
+}
+
 // NativeBindingRetainer is implemented by guards whose teardown evidence must
 // survive discovery loss. The returned callback does only local bookkeeping;
 // both calls run with the exact native record locked, never under b.mu.
 type NativeBindingRetainer interface {
 	RetainNativeBinding(context.Context, sandboxpolicy.Binding, string) (release func(), err error)
+}
+
+// NativeClassRecorder is implemented by guards that follow the exec class of
+// the native route. NativeCommitted runs with the exact native record locked,
+// never under b.mu, at each committed publication (a Strict to Audit switch
+// included), before any fence step after it can fail: audit is whether the
+// committed plan is Audit only.
+type NativeClassRecorder interface {
+	NativeCommitted(binding sandboxpolicy.Binding, audit bool)
 }
 
 // FullBackend publishes into one persistent native owner per exact binding.
@@ -174,6 +195,26 @@ func (b *FullBackend) beforeNativeChange(ctx context.Context, r *fullRecord) err
 		return nil
 	}
 	return guard.BeforeNativeChange(ctx, r.binding)
+}
+
+// beforeNativeUpdate is beforeNativeChange for a publication of plan on the
+// live route: a class-change publication (Plan.ExecClassChange) asks a
+// NativeClassChangeGuard, which keeps the handover only for a binding the
+// fence prepared for the switch.
+func (b *FullBackend) beforeNativeUpdate(ctx context.Context, r *fullRecord, plan sandboxpolicy.Plan) error {
+	b.mu.Lock()
+	guard := b.nativeChangeGuard
+	b.mu.Unlock()
+	if classGuard, ok := guard.(NativeClassChangeGuard); ok && plan.ExecClassChange {
+		return classGuard.BeforeNativeClassChange(ctx, r.binding, plan.Revision)
+	}
+	return b.beforeNativeChange(ctx, r)
+}
+
+// ExecModeSwitchSupported is the engine's (sandboxpolicy.ExecModeSwitcher).
+func (b *FullBackend) ExecModeSwitchSupported() bool {
+	switcher, ok := b.engine.(sandboxpolicy.ExecModeSwitcher)
+	return ok && switcher.ExecModeSwitchSupported()
 }
 
 func (b *FullBackend) retainNativeBinding(ctx context.Context, r *fullRecord, revision string) error {
@@ -451,6 +492,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 			return result, err
 		}
 		r.lease, r.catalog, r.pending, r.pendingRevision, r.pendingPolicies = lease, catalog, generation, plan.Revision, planPolicies(plan)
+		r.pendingAudit = sandboxpolicy.ExecPlanAuditOnly(plan)
 		// Acquisition is synchronous during Start. Ownership transfers exactly once;
 		// a failure before Acquire leaves the lease here for ordered cleanup.
 		acquire := func(ctx context.Context) (fullruntime.BindingLease, error) {
@@ -489,7 +531,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		publication, e := r.instance.Activate(ctx)
 		err = errors.Join(e, b.publication(r, publication))
 	} else {
-		if err := b.beforeNativeChange(ctx, r); err != nil {
+		if err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
 		}
 		if err = r.catalog.Stage(generation, plan, program); err != nil {
@@ -498,6 +540,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		r.pending = generation
 		r.pendingRevision = plan.Revision
 		r.pendingPolicies = planPolicies(plan)
+		r.pendingAudit = sandboxpolicy.ExecPlanAuditOnly(plan)
 		var publication fullruntime.PublicationResult
 		var e error
 		if updater, ok := r.instance.(FullPlanUpdater); ok {
@@ -548,6 +591,12 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 		}
 		r.revision = r.pendingRevision
 		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance})
+		b.mu.Lock()
+		recorder, ok := b.nativeChangeGuard.(NativeClassRecorder)
+		b.mu.Unlock()
+		if ok {
+			recorder.NativeCommitted(r.binding, r.pendingAudit)
+		}
 	}
 	if r.instance.PendingGeneration() == 0 {
 		if !p.Committed {

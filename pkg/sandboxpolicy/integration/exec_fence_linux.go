@@ -28,6 +28,7 @@ import (
 var _ sandboxpolicy.ExecFence = (*ExecFenceManager)(nil)
 var _ igbackend.NativeChangeGuard = (*ExecFenceManager)(nil)
 var _ igbackend.NativeBindingRetainer = (*ExecFenceManager)(nil)
+var _ igbackend.NativeClassChangeGuard = (*ExecFenceManager)(nil)
 
 type FenceGenerationAttester interface {
 	AttestFenceGeneration(context.Context, sandboxpolicy.Binding, string) (uint64, error)
@@ -44,6 +45,18 @@ type execFenceKernel interface {
 	Close() error
 }
 
+// classWeakener is the restartfence operation of a live Strict to Audit
+// switch (IG kubescape/inspektor-gadget#75, DESIGN 4.3): set a Strict child
+// Audit and bind it to (this incarnation, generation) in one row update,
+// after its product route committed and attested Audit at generation. The
+// manager finds it on its kernel by type assertion (classWeaker): a test
+// kernel without it never admits a switch.
+type classWeakener interface {
+	CommitClassWeaken(rf.PodRef, rf.ChildRef, uint64) (rf.PodRef, error)
+}
+
+var _ classWeakener = (*rf.Fence)(nil)
+
 type execFenceStartup interface {
 	execFenceKernel
 	Register() (uint64, error)
@@ -54,13 +67,26 @@ type fenceBinding struct {
 	revision string
 	mode     rf.Mode
 	desired  rf.Mode
+	// switching: the census kept a live Strict child for an Audit plan
+	// with the switch intent (Plan.ExecClassChange) over this agent's
+	// Strict route, and the fence can weaken it: beforeReplace admits the
+	// Audit publication, and VerifyAndMove weakens the child after it.
+	switching bool
+	// routeAudit: a Strict plan over a Strict child whose route committed
+	// Audit (a switch whose weaken has not run or failed; custody class
+	// Audit): IG froze the route Audit, so beforeReplace refuses the
+	// publication (ExecKeepsAuditError) before any refence.
+	routeAudit bool
 }
 
 // Native custody outlives current-census publication authority. A zero pod
 // means the exact current native route never needed a fence child at capture.
-// class is the exec class of the route at capture (RetainNativeBinding: the
-// first publication, where IG freezes the route's class); 0 when not known
-// (native-only custody of a held pod). A census does not change it.
+// class is the exec class of the route: set at capture (RetainNativeBinding:
+// the first publication, where IG freezes the route's class), then at each
+// committed publication (NativeCommitted, so a Strict to Audit switch makes
+// it Audit at IG's commit, before any fence step can fail); 0 when not known
+// (native-only custody of a held pod). A census does not change it. A
+// Strict child under an Audit class is a switch whose weaken is still due.
 type nativeFenceReceipt struct {
 	pod   uint64
 	child rf.ChildRef
@@ -809,6 +835,7 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 			return err
 		}
 		mode := c.mode
+		switching, routeAudit := false, false
 		for _, old := range state.Children {
 			if old.ID != c.cgroups.ContainerID {
 				continue
@@ -821,6 +848,15 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 			case mode == 0:
 				// An unknown classification keeps the last-good one.
 				mode = old.Mode
+			case old.Mode == rf.Strict && mode == rf.Strict && m.routeAudit(c.identity):
+				// A Strict plan while a committed switch waits for its
+				// weaken (whatever stopped it: a failed weaken, a fence
+				// that changed during attestation, a refusal): IG froze
+				// the route Audit and refuses Strict on it. Keep the child Strict and bound (no refence), and
+				// refuse the publication like keepsAudit does; a
+				// refenced child next to the Audit route would deny every
+				// exec in the container until it restarts.
+				routeAudit = true
 			case old.Mode == rf.Audit && mode == rf.Strict && m.keepsAudit(c.identity):
 				// IG refuses the Strict revision of this agent's live Audit
 				// route: keep the last-good Audit class, neither refenced
@@ -837,6 +873,12 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 				if old.Owner != 0 {
 					refence = append(refence, old.ChildRef)
 				}
+			case old.Mode == rf.Strict && mode == rf.Audit && c.candidate.Plan.ExecClassChange && m.classSwitchable(c.identity):
+				// Strict to Audit switch of this agent's live Strict
+				// route: the child keeps its last-good Strict class (and
+				// its handover) until the route commits Audit and
+				// CommitClassWeaken weakens it (VerifyAndMove).
+				mode, switching = old.Mode, true
 			case mode != old.Mode:
 				// Weakening (Strict to Audit) or Off keeps the last-good
 				// class until the container restarts or an explicit
@@ -851,7 +893,7 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 		members = append(members, rf.PodMember{Cgroup: c.cgroups.Container, Identity: c.identity, Mode: mode})
 		prepared[c.identity] = fenceBinding{
 			pod: id, child: rf.ChildRef{ID: c.cgroups.ContainerID, Identity: c.identity},
-			revision: c.candidate.Plan.Revision, mode: mode, desired: c.mode,
+			revision: c.candidate.Plan.Revision, mode: mode, desired: c.mode, switching: switching, routeAudit: routeAudit,
 		}
 	}
 	ref := state.PodRef
@@ -884,17 +926,62 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 // container the start gate prepares, a first publication that failed, a
 // child bound to a previous agent's route after a restart), strengthen as
 // before: a first Strict publication is not a class change.
+// routeAudit reports whether the binding's route (this agent's native
+// custody) committed Audit.
+func (m *ExecFenceManager) routeAudit(key uint64) bool {
+	native := m.native[key]
+	return native != nil && native.class == rf.Audit
+}
+
+// NativeCommitted records the exec class of a committed publication on the
+// binding's route (igbackend.NativeClassRecorder). Custody of unknown class
+// (a held pod's native-only custody) stays unknown.
+func (m *ExecFenceManager) NativeCommitted(b sandboxpolicy.Binding, audit bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	native := m.native[fenceBindingID(b)]
+	if native == nil || native.class == 0 {
+		return
+	}
+	native.class = rf.Strict
+	if audit {
+		native.class = rf.Audit
+	}
+}
+
 func (m *ExecFenceManager) keepsAudit(key uint64) bool {
 	native := m.native[key]
 	return native != nil && native.class == rf.Audit && !liveClassSwitchEligible(key)
 }
 
-// liveClassSwitchEligible is where the live exec mode switch plugs in: IG's
-// answer whether the binding's live Audit route can switch to Strict in
-// place (eligibility census). The pinned IG has no switch: every class
-// change of a live route is refused (ErrSharedClassChange), so it is never
-// eligible.
+// liveClassSwitchEligible is where the live Audit to Strict switch plugs in
+// (IG's eligibility census, SUB-10616). Release A switches only Strict to
+// Audit: the engine never asks IG for an Audit to Strict class change, which
+// is refused (ErrSharedClassChange), so it is never eligible.
 func liveClassSwitchEligible(uint64) bool { return false }
+
+// classWeaker returns the fence's CommitClassWeaken, or nil (a test kernel).
+func (m *ExecFenceManager) classWeaker() classWeakener {
+	w, _ := m.kernel.(classWeakener)
+	return w
+}
+
+// classSwitchable reports whether the binding's live Strict child can
+// switch to Audit: this agent's native engine holds its route, of known
+// class (Strict: the switch; Audit: a committed switch whose weaken is
+// still due), with a committed census child, and the fence can weaken it.
+func (m *ExecFenceManager) classSwitchable(key uint64) bool {
+	native := m.native[key]
+	return native != nil && native.pod != 0 && native.class != 0 && m.classWeaker() != nil
+}
+
+// ClassWeakenSupported reports whether this fence can weaken a live child
+// after a Strict to Audit switch (the controller's capability check).
+func (m *ExecFenceManager) ClassWeakenSupported() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.refusal == nil && m.classWeaker() != nil
+}
 
 func (m *ExecFenceManager) refence(b sandboxpolicy.Binding) error {
 	if m.refusal != nil {
@@ -951,6 +1038,28 @@ func (m *ExecFenceManager) BeforeNativeChange(_ context.Context, b sandboxpolicy
 	return nil
 }
 
+// BeforeNativeClassChange admits a Strict to Audit publication of revision
+// without a refence when the census prepared the binding for the switch
+// (switching): the child keeps its Strict handover, so while this agent
+// lives its route decides, and after an outage the fence denies (Strict,
+// not handed over to a live owner). A refence would only add a window in
+// which the fence denies every exec of the container. Any other change
+// refences as BeforeNativeChange.
+func (m *ExecFenceManager) BeforeNativeClassChange(ctx context.Context, b sandboxpolicy.Binding, revision string) error {
+	m.mu.Lock()
+	v, err := m.beforeReplace(fenceBindingID(b), revision)
+	if err != nil || !v.switching {
+		m.mu.Unlock()
+		return m.BeforeNativeChange(ctx, b)
+	}
+	defer m.mu.Unlock()
+	if m.nativeEpoch == math.MaxUint64 {
+		return fmt.Errorf("native fence mutation epoch exhausted")
+	}
+	m.nativeEpoch++
+	return nil
+}
+
 // errExecFenceKeepsStrict: a live Strict child is never weakened to Audit.
 // Its last-good Strict route stays until the container restarts.
 var errExecFenceKeepsStrict = sandboxpolicy.ErrExecFenceKeepsStrict
@@ -974,8 +1083,16 @@ func (m *ExecFenceManager) beforeReplace(key uint64, revision string) (fenceBind
 	if !ok || v.revision != revision || v.desired == 0 {
 		return fenceBinding{}, errors.New("native publication has no exact prepared exec classification")
 	}
+	if v.routeAudit {
+		// preparePod kept the Strict child of an Audit route (routeAudit).
+		return fenceBinding{}, &sandboxpolicy.ExecKeepsAuditError{}
+	}
 	if v.mode != v.desired {
 		if v.mode == rf.Strict && v.desired == rf.Audit {
+			if v.switching {
+				// The census prepared a Strict to Audit switch.
+				return v, nil
+			}
 			return fenceBinding{}, errExecFenceKeepsStrict
 		}
 		if v.mode == rf.Audit && v.desired == rf.Strict {
@@ -1045,6 +1162,11 @@ func (m *ExecFenceManager) RetainNativeBinding(_ context.Context, b sandboxpolic
 		}
 		v = fenceBinding{}
 	}
+	if v.switching {
+		// A switch needs this agent's live Strict route; a first
+		// publication is not one.
+		return nil, errors.New("exec class change without a live native route")
+	}
 	if m.native[key] != nil {
 		return nil, errors.New("native fence custody already retained")
 	}
@@ -1106,11 +1228,48 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 	if err != nil {
 		return errors.Join(err, m.refence(b))
 	}
+	if v.switching {
+		return m.commitClassWeaken(key, v, expectedPod, generation)
+	}
 	ref, err := m.kernel.MoveChild(expectedPod, v.child, generation)
 	if err != nil {
 		return errors.Join(err, m.refence(b))
 	}
 	m.pods[v.pod] = ref
+	return nil
+}
+
+// commitClassWeaken is VerifyAndMove's step for a Strict to Audit switch,
+// under m.mu: the route attested Audit (the exact Audit revision) at
+// generation, so the child is set Audit and bound to it in one row update
+// (DESIGN 4.4, step 5). A failure is never refenced, and the step is
+// retried at the next refresh. While the row shows the child Strict and
+// bound to this agent's route (stricter than it), the failure is
+// ExecFenceWeakenPendingError. An earlier failed attestation can have
+// refenced the child: Strict and bound to no route, it denies every exec,
+// so that failure (or an unreadable row) is a plain error and the
+// binding's protection unconfirmed.
+func (m *ExecFenceManager) commitClassWeaken(key uint64, v fenceBinding, pod rf.PodRef, generation uint64) error {
+	var err error
+	ref := pod
+	if weaken := m.classWeaker(); weaken == nil {
+		err = errors.New("exec restart fence has no class weaken operation")
+	} else {
+		ref, err = weaken.CommitClassWeaken(pod, v.child, generation)
+	}
+	if err != nil {
+		bound, readErr := m.strictChildBound(v)
+		if readErr != nil || !bound {
+			return errors.Join(err, readErr, errors.New("exec fence child is not bound to this agent's route: exec denied until the weaken succeeds"))
+		}
+		return &sandboxpolicy.ExecFenceWeakenPendingError{Err: err}
+	}
+	m.pods[v.pod] = ref
+	v.mode, v.switching = rf.Audit, false
+	m.bindings[key] = v
+	if native := m.native[key]; native != nil {
+		native.class = rf.Audit
+	}
 	return nil
 }
 
@@ -1220,3 +1379,5 @@ func (m *ExecFenceManager) Deactivate(_ context.Context, b sandboxpolicy.Binding
 	}
 	return err
 }
+
+var _ igbackend.NativeClassRecorder = (*ExecFenceManager)(nil)
