@@ -407,5 +407,4 @@ type execSections interface {
 	OwnsExec(Binding) bool
 	WithdrawExec(context.Context, Binding) (WithdrawResult, error)
 	WithdrawHoldingExec(context.Context, Binding, error) (WithdrawResult, error)
-	ExecCleanupPending(Binding) bool
 }

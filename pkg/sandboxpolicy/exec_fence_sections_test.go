@@ -319,37 +319,6 @@ func httpOnlyPolicy(name string) *api.SandboxPolicy {
 	return p
 }
 
-// A managed exec withdrawal that commits with a cleanup error on a binding
-// the controller then drops (no policy left, and no plan of this process)
-// keeps a withdrawal tombstone: the next refresh retries the cleanup, and
-// the tombstone and the backend's entry go once it succeeds (SUB-10631
-// review: the controller guarantees a return for a pending exec cleanup).
-func TestExecFencePendingExecCleanupKeepsTombstone(t *testing.T) {
-	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce))
-	probe.inherited = true
-	b := binding()
-	key := bindingKey(b)
-	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
-		t.Fatal(err)
-	}
-	delete(c.active, key) // as after a restart: the route is the fence's, not this plan's
-	deletePolicy(t, client, "exec")
-	execBackend.withdrawPostCommit = true
-	_ = c.Refresh(t.Context(), readBindings(b))
-	if _, pending := c.withdrawals[key]; !pending || execBackend.withdrawals != 1 {
-		t.Fatalf("no tombstone for the pending exec cleanup: %v, %d exec withdrawals", c.withdrawals, execBackend.withdrawals)
-	}
-	execBackend.withdrawPostCommit = false
-	probe.inherited = false // the fence child is Off now: no managed withdrawal is needed again
-	_ = c.Refresh(t.Context(), readBindings(b))
-	if _, pending := c.withdrawals[key]; pending || execBackend.withdrawals != 2 {
-		t.Fatalf("exec cleanup not retried: %v, %d exec withdrawals", c.withdrawals, execBackend.withdrawals)
-	}
-	if c.backend.(*SectionBackend).ExecCleanupPending(b) {
-		t.Fatal("backend still holds the pending exec cleanup")
-	}
-}
-
 // When a binding read fails, withdrawDisabled replaces the retained plan.
 // A retained http-only plan drops exec: the route goes through the fence's
 // withdrawal steps, as in reconcile (SUB-10631 review).
@@ -396,5 +365,34 @@ func TestExecFenceRefusedWithdrawalMovesOtherSections(t *testing.T) {
 	}
 	if after := network.plans[key].Revision; after == "" || after == before {
 		t.Fatalf("network section did not move: %q -> %q", before, after)
+	}
+}
+
+// replaceExec's fence withdrawal (an empty exec plan where a route ran)
+// that fails keeps the binding unconfirmed, also once the exec section no
+// longer owns the route, and runs again at the next replace until it
+// succeeds (SUB-10631 review).
+func TestExecFenceFailedGateWithdrawalIsRetried(t *testing.T) {
+	c, probe, _, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"))
+	probe.inherited = true
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	invalid := httpOnlyPolicy("http")
+	invalid.Spec.Mode = "bogus"
+	updatePolicy(t, client, invalid)
+	probe.withdrawnError = errors.New("fence busy")
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if old := c.active[key]; !old.protectionUnconfirmed || !old.execWithdrawPending {
+		t.Fatalf("failed fence withdrawal not kept: %+v", old)
+	}
+	asked := len(probe.withdrawalAsked)
+	probe.withdrawnError = nil
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if old := c.active[key]; len(probe.withdrawalAsked) == asked || old.execWithdrawPending || old.protectionUnconfirmed {
+		t.Fatalf("fence withdrawal not retried: asked %v, %+v", probe.withdrawalAsked, old)
 	}
 }

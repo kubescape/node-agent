@@ -422,7 +422,6 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 		return err
 	}
 	result, err := sections.WithdrawExec(ctx, old.binding)
-	defer c.keepExecCleanup(old.binding, sections)
 	if !result.Committed {
 		if result.ProtectionUnconfirmed {
 			old.protectionUnconfirmed = true
@@ -437,10 +436,9 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 	c.markHeldWithdrawn(key)
 	// Its exec part is gone; the other sections keep their plan until the
 	// next replace, which publishes the plan without exec. An exec-only
-	// binding has nothing left: it is no longer owned, so it is neither
-	// withdrawn again nor keeps its pod from being deactivated (the hold
-	// carries a pending fence step). A pending exec cleanup keeps a
-	// withdrawal tombstone instead (keepExecCleanup).
+	// binding has nothing left (the SectionBackend dropped it too): it is
+	// no longer owned, so it is neither withdrawn again nor keeps its pod
+	// from being deactivated (the hold carries a pending fence step).
 	old.plan = withoutExec(old.plan)
 	if len(old.plan.Policies) == 0 {
 		delete(c.active, key)
@@ -480,7 +478,6 @@ func (c *Controller) retryHeldFence(ctx context.Context, key string, binding Bin
 			return errors.New("exec withdrawal of the held route not confirmed")
 		}
 		result, err := sections.WithdrawExec(ctx, binding)
-		c.keepExecCleanup(binding, sections)
 		if !result.Committed || result.ProtectionUnconfirmed {
 			return fmt.Errorf("exec withdrawal of the held route not confirmed: %w", errors.Join(err, errProtectionUnconfirmed))
 		}

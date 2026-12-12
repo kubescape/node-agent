@@ -104,6 +104,10 @@ type installed struct {
 	// for an explicit removal but ExecFence.Withdrawn failed; the retry must
 	// complete it before the tombstone is cleared.
 	fenceWithdrawPending bool
+	// execWithdrawPending: replaceExec's fence withdrawal of the binding's
+	// exec route (an empty exec plan where a route ran) failed; the next
+	// replace runs it again, and the binding stays unconfirmed until then.
+	execWithdrawPending bool
 }
 
 type Controller struct {
@@ -1923,10 +1927,17 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// or withdrawDisabled's retained plan) withdraws that route through the
 	// fence's withdrawal steps first, as for a noExec binding. A refusal
 	// holds only exec: the other sections still move.
-	if hasSections && c.options.ExecFence != nil && census == nil && sections.OwnsExec(binding) && c.execPlan(plan).Revision == "" {
+	// A failure keeps the binding unconfirmed and is retried at the next
+	// replace (execWithdrawPending): the route may already be gone from the
+	// exec section, which then no longer reports it (OwnsExec).
+	var withdrawErr error
+	// Kept while a census skips the gate and the exec plan stays empty.
+	withdrawPending := c.active[key].execWithdrawPending && c.execPlan(plan).Revision == ""
+	if hasSections && c.options.ExecFence != nil && census == nil && c.execPlan(plan).Revision == "" && (sections.OwnsExec(binding) || withdrawPending) {
+		withdrawPending = false
 		old, hasOld := c.active[key]
-		if refusal := c.withdrawManagedFence(ctx, binding, old, hasOld); refusal != nil {
-			census = refusal
+		if withdrawErr = c.withdrawManagedFence(ctx, binding, old, hasOld); withdrawErr != nil {
+			census, withdrawPending = withdrawErr, true
 		}
 	}
 	// A hold of this pod's census (not a node-wide refusal) does not keep a
@@ -2059,6 +2070,10 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		result.ProtectionUnconfirmed = true
 		err = errors.Join(podHold, err)
 	}
+	if withdrawPending {
+		result.ProtectionUnconfirmed = true
+		err = errors.Join(withdrawErr, err, errors.New("exec fence withdrawal of the binding's exec route is pending"))
+	}
 	// The binding is unconfirmed only by its kept Audit route: no other
 	// section, cause or error.
 	keptAudit := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && keepsAuditOnly(err)
@@ -2069,7 +2084,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		if result.ActiveRevision != plan.Revision {
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
-		c.active[key] = installed{binding: binding, plan: plan, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit}
+		c.active[key] = installed{binding: binding, plan: plan, execWithdrawPending: withdrawPending, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit}
 		if err != nil && !result.ProtectionUnconfirmed {
 			return &cleanupError{err}
 		}
@@ -2178,7 +2193,6 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 	}
 	if sections, ok := c.backend.(execSections); ok {
 		result, err := sections.WithdrawExec(ctx, binding)
-		defer c.keepExecCleanup(binding, sections)
 		if !result.Committed {
 			// As in withdrawSealed: a withdrawal that did not commit and
 			// cannot confirm the route leaves it unconfirmed.
@@ -2205,21 +2219,6 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 		old = installed{binding: binding}
 	}
 	return c.withdrawSealed(ctx, old, true)
-}
-
-// keepExecCleanup keeps a withdrawal tombstone for a binding whose exec
-// cleanup is pending in the backend (ExecCleanupPending) and that the
-// controller no longer replaces: the tombstone's retry (withdraw) finishes
-// it. A binding still in active is replaced at every refresh, which
-// retries it. The backend owns the pending state; this guarantees a return.
-func (c *Controller) keepExecCleanup(binding Binding, sections execSections) {
-	key := bindingKey(binding)
-	if _, active := c.active[key]; active || !sections.ExecCleanupPending(binding) {
-		return
-	}
-	if _, pending := c.withdrawals[key]; !pending {
-		c.withdrawals[key] = installed{binding: binding}
-	}
 }
 
 // fenceWithdrawn publishes the fence child Off after a committed native

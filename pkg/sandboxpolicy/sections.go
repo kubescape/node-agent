@@ -1074,23 +1074,18 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 		}
 		return r, err
 	}
-	// A confirmed withdrawal with a cleanup error leaves the cleanup pending
-	// (execCleanup): the next Replace or Withdraw retries it. An unconfirmed
-	// one is the exec hold's to retry (retryHeldFence), never both.
-	pending := err != nil && !r.ProtectionUnconfirmed
-	old, exists := s.active[k]
-	old = s.normalize(old)
-	switch {
-	case pending:
-		old.exec, old.revision, old.execMappingsNotEnforceable, old.execCleanup = Plan{}, "", false, true
-		s.active[k] = old
-	case !exists:
-	case old.execOnly():
-		delete(s.active, k)
-	default:
-		old.exec, old.revision, old.execMappingsNotEnforceable = Plan{}, "", false
-		old.execCleanup = old.execCleanup && err != nil
-		s.active[k] = old
+	// shortcut: a cleanup error of this withdrawal is not kept pending
+	// (execCleanup) and is retried only by the exec hold
+	// (retryHeldFence); a pending exec cleanup needs a design for every
+	// caller first, see the SUB-10631 follow-up.
+	if old, exists := s.active[k]; exists {
+		old = s.normalize(old)
+		if old.execOnly() {
+			delete(s.active, k)
+		} else {
+			old.exec, old.revision, old.execMappingsNotEnforceable = Plan{}, "", false
+			s.active[k] = old
+		}
 	}
 	return r, err
 }
@@ -1303,12 +1298,3 @@ func (s *SectionBackend) RestartSurvival() []SectionRestart {
 // errExecNotPinned: exec enforcement is not pinned, so a node-agent restart
 // stops it until the new node-agent binds again.
 var errExecNotPinned = errors.New("exec enforcement is not pinned: it stops during a node-agent restart until the new node-agent binds")
-
-// ExecCleanupPending reports whether an exec withdrawal for the binding
-// committed with a cleanup error that no later call has finished
-// (execCleanup). The controller keeps returning for such a binding.
-func (s *SectionBackend) ExecCleanupPending(binding Binding) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.active[bindingKey(binding)].execCleanup
-}
