@@ -10,7 +10,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecRootContractE2EKernel` | one container through `FullBackend` + the shared product engine: commit and enforcement, or the expected refusal |
 | `TestExecRefusalControllerE2EKernel` | a refused container through the controller: Ready reason across refreshes, `status.error`, its slot |
 | `TestExecSlotRecycleE2EKernel` | refused adoptions (`fork`: `AdoptionIdentity`, `userns`: `AdoptionUserNamespaceNotHost`) free their slot once removed |
-| `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a class change or an expired hold withdraws with no EPERM window |
+| `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a held Strict route whose policy comes back Audit switches in place, a held Audit route whose policy comes back Strict or an expired hold withdraws with no EPERM window; and the live exec mode switch (case `switch`) |
 
 Measured on Debian 13 (6.12, containerd 1.7, runc 1.1) and Ubuntu 26.04
 (7.0, containerd 2.2, runc 1.4).
@@ -149,10 +149,14 @@ denied path runs, no refresh error), then:
 | `IG_EXEC_E2E_HOLD_CASE` | Then | Expected |
 | --- | --- | --- |
 | `same` | re-create as `uid-hold-2`, same mode | IG accepts it, Ready True, enforced (Strict: EPERM; Audit: would-deny) with verdicts attributed to `uid-hold-2` |
-| `modechange` | re-create in the other mode | each refresh `ExecHoldModeChange`; no exec refused at any point |
+| `modechange` | re-create in the other mode | Audit held, Strict back: each refresh `ExecHoldModeChange`; no exec refused at any point. Strict held, Audit back: switched in place (live exec mode switch), Ready True, would-deny verdicts attributed to `uid-hold-2` |
+| `switch` (`enforce` only) | no delete: edit the bound policy to Audit, then back to Strict | Audit: Ready True, the denied path runs with a would-deny verdict (no exec refused). Strict again: each refresh `ExecModeSwitchRestartRequired`, the route stays Audit |
 | `expiry` | wait past the 20 s grace, then re-create same mode | withdrawn at expiry; each refresh `ExecHoldExpired`; no exec refused |
 
-Measured on Debian 13 (6.12, containerd 1.7), both modes.
+Measured on Debian 13 (6.12, containerd 1.7), both modes. With IG
+`4a2729b5` (live exec mode switch) every case, `switch` included, was run on
+AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3, runc 1.4); `modechange`
+in both modes, `same` in both modes, `expiry` Strict.
 
 ## Reading the logs
 
