@@ -275,3 +275,39 @@ func TestExecFenceCountsCompileFailurePerBinding(t *testing.T) {
 		t.Fatalf("compile failure not counted: %+v", got)
 	}
 }
+
+// An http-only policy that gets an invalid edit while the binding's exec
+// policy is deleted keeps its last-good plan, which has no exec: the exec
+// route is withdrawn through the fence's withdrawal steps, never directly
+// by the exec section (SUB-10631 review).
+func TestExecFenceInvalidHTTPOnlyWithdrawsThroughFence(t *testing.T) {
+	for _, requireOff := range []bool{false, true} {
+		httpOnly := policy("http", "ns")
+		httpOnly.Spec.Exec = nil
+		httpOnly.Spec.HTTP = &api.HTTPSection{Default: api.HTTPDefault{LLM: "allow", MCP: "allow", Other: "allow"}}
+		c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnly)
+		probe.inherited = true
+		b := binding()
+		if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+			t.Fatal(err)
+		}
+		if _, routed := execBackend.plans[bindingKey(b)]; !routed {
+			t.Fatal("setup: no exec route")
+		}
+		// As ExecFenceManager: with an invalid policy selected, the census
+		// is not Off, so the fence refuses the withdrawal and the route
+		// stays (fail-closed) until the policy is valid again.
+		probe.requireOff = requireOff
+		deletePolicy(t, client, "exec")
+		invalid := httpOnly.DeepCopy()
+		invalid.Spec.Mode = "bogus"
+		updatePolicy(t, client, invalid)
+		_ = c.Refresh(t.Context(), readBindings(b))
+		if !slices.Contains(probe.withdrawalAsked, b.ContainerID) {
+			t.Fatalf("requireOff %v: the fence's withdrawal steps were skipped (asked %v)", requireOff, probe.withdrawalAsked)
+		}
+		if withdrawn := execBackend.withdrawals != 0; withdrawn == requireOff {
+			t.Fatalf("requireOff %v: %d exec withdrawals", requireOff, execBackend.withdrawals)
+		}
+	}
+}

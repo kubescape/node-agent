@@ -1074,17 +1074,23 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 		}
 		return r, err
 	}
-	// A cleanup error is the caller's to retry (the exec hold retries its
-	// withdrawal, retryHeldFence); a clean withdrawal ends a pending one.
-	if old, exists := s.active[k]; exists {
-		old = s.normalize(old)
-		if old.execOnly() {
-			delete(s.active, k)
-		} else {
-			old.exec, old.revision, old.execMappingsNotEnforceable = Plan{}, "", false
-			old.execCleanup = old.execCleanup && err != nil
-			s.active[k] = old
-		}
+	// A confirmed withdrawal with a cleanup error leaves the cleanup pending
+	// (execCleanup): the next Replace or Withdraw retries it. An unconfirmed
+	// one is the exec hold's to retry (retryHeldFence), never both.
+	pending := err != nil && !r.ProtectionUnconfirmed
+	old, exists := s.active[k]
+	old = s.normalize(old)
+	switch {
+	case pending:
+		old.exec, old.revision, old.execMappingsNotEnforceable, old.execCleanup = Plan{}, "", false, true
+		s.active[k] = old
+	case !exists:
+	case old.execOnly():
+		delete(s.active, k)
+	default:
+		old.exec, old.revision, old.execMappingsNotEnforceable = Plan{}, "", false
+		old.execCleanup = old.execCleanup && err != nil
+		s.active[k] = old
 	}
 	return r, err
 }
@@ -1174,7 +1180,7 @@ func (s *SectionBackend) Attest(ctx context.Context, binding Binding, revision s
 	plans, ok := s.active[bindingKey(binding)]
 	s.mu.Unlock()
 	plans = s.normalize(plans)
-	if !ok || (plans.execOnly() && plans.exec.Revision == plans.revision) {
+	if !ok || (plans.execOnly() && plans.exec.Revision == plans.revision && !plans.execCleanup) {
 		if a, isAttester := s.exec.(ProtectionAttester); isAttester {
 			return a.Attest(ctx, binding, revision)
 		}

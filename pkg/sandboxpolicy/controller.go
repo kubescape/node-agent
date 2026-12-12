@@ -1407,6 +1407,16 @@ func (p desiredPolicy) execScope(b Binding) bool {
 	return p.matchesPod(b)
 }
 
+// losesExec reports whether plan drops the exec route of the binding's
+// committed plan although the binding is not noExec (an invalid policy keeps
+// a last-good plan without exec). Its route then goes through the fence's
+// withdrawal steps, as for noExec; without a committed exec route there is
+// nothing to withdraw, and a held binding's route is the hold's to withdraw
+// (withdrawHeldExec).
+func (c *Controller) losesExec(b preparedExecBinding, old installed, hasOld bool, plan Plan) bool {
+	return hasOld && b.held == nil && !b.execTerminal && c.execPlan(old.plan).Revision != "" && c.execPlan(plan).Revision == ""
+}
+
 // execPlan is the plan the backend gives its exec backend for plan.
 func (c *Controller) execPlan(plan Plan) Plan {
 	if planner, ok := c.backend.(execPlanner); ok {
@@ -1625,11 +1635,13 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		} else if len(plan.Policies) > 0 {
 			// Same-plan Replace is an attestation/cleanup retry, not a gadget restart.
 			// Never infer current protection merely from a prior successful revision.
-			if c.options.ExecFence != nil && census == nil && current.noExec() {
+			if c.options.ExecFence != nil && census == nil && (current.noExec() || c.losesExec(current, old, hasOld, plan)) {
 				// A binding with no exec policy (http only, for example) gets
 				// no exec route and no exec fence: SectionBackend gives exec
 				// an empty plan. If a managed route is left, first commit its
-				// removal, then replace the binding's other sections.
+				// removal, then replace the binding's other sections. Also
+				// when an invalid policy keeps a last-good plan without exec
+				// (losesExec): the fence decides whether the route may go.
 				backendErr = c.withdrawManagedFence(ctx, binding, old, hasOld)
 			}
 			if backendErr == nil {
