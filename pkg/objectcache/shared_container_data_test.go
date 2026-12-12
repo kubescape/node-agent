@@ -1,6 +1,7 @@
 package objectcache
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,35 @@ func TestNormalizeImageName(t *testing.T) {
 		{
 			name: "nginx:tag",
 			want: "docker.io/library/nginx:tag",
+		},
+		{
+			name: "index.docker.io/acme/app:v1",
+			want: "docker.io/acme/app:v1",
+		},
+		{
+			name: "nginx@sha256:" + strings.Repeat("a", 64),
+			want: "docker.io/library/nginx@sha256:" + strings.Repeat("a", 64),
+		},
+		{
+			name: "registry.local:5000/team/app:v1",
+			want: "registry.local:5000/team/app:v1",
+		},
+		{
+			// Only the registry is Docker Hub's alias: these name other images.
+			name: "ghcr.io/acme/index.docker.io-app:v1",
+			want: "ghcr.io/acme/index.docker.io-app:v1",
+		},
+		{
+			name: "docker.io/acme/index.docker.io-app",
+			want: "docker.io/acme/index.docker.io-app:latest",
+		},
+		{
+			name: "ghcr.io/acme/app:index.docker.io",
+			want: "ghcr.io/acme/app:index.docker.io",
+		},
+		{
+			name: "Not A Reference",
+			want: "Not A Reference",
 		},
 	}
 	for _, tt := range tests {
