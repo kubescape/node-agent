@@ -816,3 +816,46 @@ func TestExecFenceSupersededOffStepKeptUntilTombstoneClears(t *testing.T) {
 		t.Fatalf("child not set Off after the replacement went away: tombstones %+v, fence Off %v", c.withdrawals, probe.removed)
 	}
 }
+
+// A running container keeps a pending fence Off step after its last policy
+// goes (SUB-10631 review at 68653d90): Refresh's snapshot keeps it while the
+// step is pending, so the step is not dropped as if the container had exited,
+// and once it is done the container leaves the snapshot.
+func TestExecFencePendingOffStepSurvivesLastPolicyRemoval(t *testing.T) {
+	for _, tc := range []string{"gate pending", "tombstone pending"} {
+		t.Run(tc, func(t *testing.T) {
+			c, probe, _, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"))
+			probe.inherited = true
+			b := binding()
+			key := bindingKey(b)
+			if err := c.Refresh(t.Context(), discover(b)); err != nil {
+				t.Fatal(err)
+			}
+			deletePolicy(t, client, "exec")
+			probe.withdrawnError = errors.New("fence busy")
+			_ = c.Refresh(t.Context(), discover(b))
+			if !c.active[key].execWithdrawPending {
+				t.Fatalf("gate failure not pending: %+v", c.active[key])
+			}
+			deletePolicy(t, client, "http")
+			if tc == "gate pending" {
+				probe.withdrawnError = nil
+			}
+			_ = c.Refresh(t.Context(), discover(b))
+			if tc == "tombstone pending" {
+				if old, pending := c.withdrawals[key]; !pending || !old.fenceWithdrawPending {
+					t.Fatalf("pending fence step dropped for a running container: tombstones %+v", c.withdrawals)
+				}
+				probe.withdrawnError = nil
+				_ = c.Refresh(t.Context(), discover(b))
+			}
+			if _, pending := c.withdrawals[key]; pending || !slices.Contains(probe.removed, b.ContainerID) {
+				t.Fatalf("running container's child not set Off: tombstones %+v, fence Off %v", c.withdrawals, probe.removed)
+			}
+			_ = c.Refresh(t.Context(), discover(b))
+			if _, bound := c.bindings[key]; bound {
+				t.Fatal("container kept in the snapshot after its fence step completed")
+			}
+		})
+	}
+}

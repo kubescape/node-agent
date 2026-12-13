@@ -364,7 +364,11 @@ func (c *Controller) pruneExecHolds() {
 // (Refresh): it owns a committed exec route that a removal would hold, or it
 // has a hold record. An ended hold keeps the container too, for its
 // lifetime, so its exec stays classified Off (execTerminal) and a policy
-// selecting it later is never classified over the withdrawn route.
+// selecting it later is never classified over the withdrawn route. A
+// container with a pending fence Off step (execWithdrawPending, or a
+// tombstone's fenceWithdrawPending) is kept until the step completes:
+// withdrawSealed drops the step of a container gone from c.bindings as
+// exited, so a running one must stay there.
 //
 // Discovery may test a container before it knows its runtime identity (the
 // API metadata of a running container: integration snapshotBindings without
@@ -389,6 +393,16 @@ func (c *Controller) holdKeeper() func(Binding) bool {
 			add(key, b)
 		} else {
 			full[key] = true
+		}
+	}
+	for key, old := range c.active {
+		if old.execWithdrawPending {
+			add(key, old.binding)
+		}
+	}
+	for key, old := range c.withdrawals {
+		if old.fenceWithdrawPending {
+			add(key, old.binding)
 		}
 	}
 	if c.options.ExecHoldGrace > 0 {
