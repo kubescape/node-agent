@@ -1656,6 +1656,45 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 			t.Fatalf("finished cleanup left state: %+v", s.active[k])
 		}
 	})
+	// An exec plan back on the binding owns the record once its Replace
+	// reaches the exec backend, committed or not; while exec is held for
+	// an exec plan, the sweep does not withdraw (SUB-10632 review at
+	// c9da64ef).
+	t.Run("exec plan back, not committed, then held", func(t *testing.T) {
+		exec, s := setup(t, execPolicy)
+		exec.withdrawPostCommit = true
+		if r, err := s.WithdrawExec(ctx, b); err == nil || !r.Committed {
+			t.Fatalf("withdraw: %+v %v", r, err)
+		}
+		retry(t, exec, s, true, 1) // skipped once
+		exec.failKeys = map[string]bool{k: true}
+		if r, err := s.Replace(ctx, b, plan(execPolicy)); err == nil || r.Committed {
+			t.Fatalf("replace: %+v %v", r, err)
+		}
+		for i := 0; i < 2; i++ {
+			if _, _, err := s.ReplaceExec(ctx, b, plan(execPolicy), errors.New("census held")); err == nil {
+				t.Fatal("held replace succeeded")
+			}
+			retry(t, exec, s, false, 1) // the Replace owns it: no withdrawal
+		}
+	})
+	t.Run("held for an exec plan", func(t *testing.T) {
+		exec, s := setup(t, execPolicy)
+		exec.withdrawPostCommit = true
+		if r, err := s.WithdrawExec(ctx, b); err == nil || !r.Committed {
+			t.Fatalf("withdraw: %+v %v", r, err)
+		}
+		retry(t, exec, s, true, 1)
+		for i := 0; i < 2; i++ {
+			if _, _, err := s.ReplaceExec(ctx, b, plan(execPolicy), errors.New("census held")); err == nil {
+				t.Fatal("held replace succeeded")
+			}
+			retry(t, exec, s, true, 1) // skipped while held, reported
+		}
+		if len(s.execCleanups) != 1 {
+			t.Fatalf("entry lost while held: %+v", s.execCleanups)
+		}
+	})
 	t.Run("container gone", func(t *testing.T) {
 		for _, mixed := range []bool{false, true} {
 			policies := []CompiledPolicy{execPolicy}

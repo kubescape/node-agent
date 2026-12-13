@@ -89,6 +89,31 @@ func (s *SectionBackend) touchExecCleanup(k string) {
 	}
 }
 
+// claimExecCleanup runs right before a Replace calls the exec backend with
+// the binding's exec plan: a plan with exec takes the record over from
+// then on, committed or not (the exec backend's Replace stops the retiring
+// record first), so the pending cleanup leaves RetryExecCleanups, which
+// would otherwise withdraw what that Replace starts. An empty plan retries
+// the cleanup itself (touchExecCleanup). Runs under mu.
+func (s *SectionBackend) claimExecCleanup(k string, exec Plan) {
+	if exec.Revision != "" {
+		delete(s.execCleanups, k)
+		return
+	}
+	s.touchExecCleanup(k)
+}
+
+// holdExecCleanup runs when a Replace holds exec: one that wants an exec
+// plan skips the sweep for the binding (the exec backend's state is held
+// at last-good, which a withdrawal would change); one with no exec plan
+// leaves the sweep to retry it (a held call does not run exec). Runs
+// under mu.
+func (s *SectionBackend) holdExecCleanup(k string, exec Plan) {
+	if exec.Revision != "" {
+		s.touchExecCleanup(k)
+	}
+}
+
 // section is one section backend next to exec.
 type section struct {
 	name    string
@@ -975,9 +1000,10 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	if old.execOnly() && want.execOnly() && want.exec.Revision == plan.Revision {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
 		if held != nil {
+			s.holdExecCleanup(k, want.exec)
 			return ReplaceResult{ProtectionUnconfirmed: exists}, ExecSectionResult{Held: true}, fmt.Errorf("exec section: %w", held)
 		}
-		s.touchExecCleanup(k)
+		s.claimExecCleanup(k, want.exec)
 		start := s.clock()
 		r, err := s.exec.Replace(ctx, binding, plan)
 		exec := ExecSectionResult{Committed: r.Committed && r.ActiveRevision == plan.Revision, Unconfirmed: r.ProtectionUnconfirmed, Published: s.clock().Sub(start)}
@@ -1058,8 +1084,9 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		unconfirmed = unconfirmed || oldExec.Revision != ""
 		failed = append(failed, fmt.Errorf("exec section: %w", held))
 		exec.Held = true
+		s.holdExecCleanup(k, want.exec)
 	} else {
-		s.touchExecCleanup(k)
+		s.claimExecCleanup(k, want.exec)
 		start := s.clock()
 		e := apply(ctx, s.exec, binding, oldExec, want.exec)
 		if oldExec.Revision != "" || want.exec.Revision != "" {

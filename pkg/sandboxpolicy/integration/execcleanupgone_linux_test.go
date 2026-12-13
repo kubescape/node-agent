@@ -15,23 +15,44 @@ func TestExecCleanupGone(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "kubepods", "c1"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(filepath.Join(root, "kubepods", "c1"))
-	if err != nil {
-		t.Fatal(err)
+	inode := func(p string) uint64 {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Sys().(*syscall.Stat_t).Ino
 	}
-	ino := info.Sys().(*syscall.Stat_t).Ino
-	// The test directory is not cgroup v2: the magic is injected, and a
-	// real root that is not cgroup v2 is no proof at all.
-	cgroup2 := func(int) (int64, error) { return unix.CGROUP2_SUPER_MAGIC, nil }
-	gone := execCleanupGone(root, cgroup2)
+	ino, rootIno := inode(filepath.Join(root, "kubepods", "c1")), inode(root)
+	// The test directory is not a cgroup v2 hierarchy: stat reports the
+	// real inode with the type rootType gives the root and dirType every
+	// other directory, and the root's inode as 1 when atRoot.
+	fake := func(rootType, dirType int64, atRoot bool) func(int) (int64, uint64, error) {
+		return func(fd int) (int64, uint64, error) {
+			_, i, err := fdStat(fd)
+			if err != nil {
+				return 0, 0, err
+			}
+			if i == rootIno {
+				if atRoot {
+					i = cgroupRootIno
+				}
+				return rootType, i, nil
+			}
+			return dirType, i, nil
+		}
+	}
+	const v2 = unix.CGROUP2_SUPER_MAGIC
+	gone := execCleanupGone(root, fake(v2, v2, true))
+	missing := sandboxpolicy.Binding{CgroupPath: "/kubepods/c2", CgroupID: ino}
+	replaced := sandboxpolicy.Binding{CgroupPath: "/kubepods/c1", CgroupID: ino + 1}
 	for _, tc := range []struct {
 		name string
 		b    sandboxpolicy.Binding
 		want bool
 	}{
 		{"live", sandboxpolicy.Binding{CgroupPath: "/kubepods/c1", CgroupID: ino}, false},
-		{"missing", sandboxpolicy.Binding{CgroupPath: "/kubepods/c2", CgroupID: ino}, true},
-		{"replaced", sandboxpolicy.Binding{CgroupPath: "/kubepods/c1", CgroupID: ino + 1}, true},
+		{"missing", missing, true},
+		{"replaced", replaced, true},
 		{"no identity", sandboxpolicy.Binding{CgroupPath: "/kubepods/c2"}, false},
 		{"relative path", sandboxpolicy.Binding{CgroupPath: "kubepods/c2", CgroupID: ino}, false},
 		{"escape", sandboxpolicy.Binding{CgroupPath: "/../c2", CgroupID: ino}, false},
@@ -40,33 +61,25 @@ func TestExecCleanupGone(t *testing.T) {
 			t.Errorf("%s: gone %v, want %v", tc.name, got, tc.want)
 		}
 	}
-	if execCleanupGone(filepath.Join(root, "absent"), cgroup2)(sandboxpolicy.Binding{CgroupPath: "/kubepods/c2", CgroupID: ino}) {
+	if execCleanupGone(filepath.Join(root, "absent"), fake(v2, v2, true))(missing) {
 		t.Error("an unreadable root is proof of nothing")
 	}
-	// A root that is not the cgroup v2 mount (a v1 or hybrid tmpfs, an
-	// empty hostPath) makes every path missing or mismatched: no proof.
-	for name, fsType := range map[string]func(int) (int64, error){
-		"real statfs (not cgroup v2)": fstatfsType,
-		"tmpfs":                       func(int) (int64, error) { return unix.TMPFS_MAGIC, nil },
+	// A root that is not the host's cgroup v2 hierarchy root makes every
+	// path missing or mismatched: no proof.
+	for name, stat := range map[string]func(int) (int64, uint64, error){
+		"real stat (not cgroup v2)":          fdStat,
+		"tmpfs root":                         fake(unix.TMPFS_MAGIC, v2, true),
+		"cgroup v2 below the hierarchy root": fake(v2, v2, false),
+		"cgroup v2 root, directory not v2":   fake(v2, unix.TMPFS_MAGIC, true),
 	} {
-		notV2 := execCleanupGone(root, fsType)
-		for _, b := range []sandboxpolicy.Binding{{CgroupPath: "/kubepods/c2", CgroupID: ino}, {CgroupPath: "/kubepods/c1", CgroupID: ino + 1}} {
-			if notV2(b) {
+		notProof := execCleanupGone(root, stat)
+		for _, b := range []sandboxpolicy.Binding{missing, replaced} {
+			if name == "cgroup v2 root, directory not v2" && b.CgroupPath == missing.CgroupPath {
+				continue // no directory to check: the root decides
+			}
+			if notProof(b) {
 				t.Errorf("%s: %s taken for gone", name, b.CgroupPath)
 			}
 		}
-	}
-	// The root is cgroup v2, the directory found is not: a mismatch there
-	// is no proof.
-	calls := 0
-	mixed := execCleanupGone(root, func(int) (int64, error) {
-		calls++
-		if calls%2 == 1 {
-			return unix.CGROUP2_SUPER_MAGIC, nil
-		}
-		return unix.TMPFS_MAGIC, nil
-	})
-	if mixed(sandboxpolicy.Binding{CgroupPath: "/kubepods/c1", CgroupID: ino + 1}) {
-		t.Error("inode mismatch off cgroup v2 taken for gone")
 	}
 }
