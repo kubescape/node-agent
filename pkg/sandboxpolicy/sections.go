@@ -43,10 +43,33 @@ type SectionBackend struct {
 	exec     Backend
 	sections []*section
 	active   map[string]sectionPlans
+	// execCleanups: bindings whose WithdrawExec committed with a cleanup
+	// error. RetryExecCleanups retries each one whose entry in active still
+	// has the cleanup pending and no exec plan, and drops every other one:
+	// a later Replace or Withdraw of the binding retries it or runs a new
+	// plan.
+	execCleanups map[string]execCleanup
 	// prepareMu guards section.prepared.
 	prepareMu sync.Mutex
 	// watermark is the cgroup-ID watermark (SetCgroupWatermark; 0: none).
 	watermark atomic.Uint64
+}
+
+// execCleanup is a pending exec cleanup of a WithdrawExec. touched: a
+// call for the binding ran since the last RetryExecCleanups, which skips
+// it once so a caller that retries on its own is not doubled.
+type execCleanup struct {
+	binding Binding
+	touched bool
+}
+
+// touchExecCleanup marks the binding's pending exec cleanup as retried by
+// another call. Runs under mu.
+func (s *SectionBackend) touchExecCleanup(k string) {
+	if e, ok := s.execCleanups[k]; ok {
+		e.touched = true
+		s.execCleanups[k] = e
+	}
 }
 
 // section is one section backend next to exec.
@@ -881,6 +904,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := bindingKey(binding)
+	s.touchExecCleanup(k)
 	old := s.withFailing(k, s.normalize(s.active[k]))
 	want := s.split(plan)
 	// A partial commit (revision "") stays unconfirmed until a Replace
@@ -1074,20 +1098,70 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 		}
 		return r, err
 	}
-	// shortcut: a cleanup error of this withdrawal is not kept pending
-	// (execCleanup) and is retried only by the exec hold
-	// (retryHeldFence); a pending exec cleanup needs a design for every
-	// caller first (SUB-10632).
-	if old, exists := s.active[k]; exists {
-		old = s.normalize(old)
-		if old.execOnly() {
-			delete(s.active, k)
-		} else {
-			old.exec, old.revision, old.execMappingsNotEnforceable = Plan{}, "", false
-			s.active[k] = old
+	// A cleanup error stays pending (execCleanup): the binding's next
+	// Replace or Withdraw retries it, Attest refuses until then, and
+	// RetryExecCleanups retries it when the caller drops the binding.
+	old, exists := s.active[k]
+	old = s.normalize(old)
+	switch {
+	case err != nil:
+		old.exec, old.revision, old.execMappingsNotEnforceable, old.execCleanup = Plan{}, "", false, true
+		s.active[k] = old
+		if s.execCleanups == nil {
+			s.execCleanups = map[string]execCleanup{}
 		}
+		s.execCleanups[k] = execCleanup{binding: binding, touched: true}
+	case !exists:
+	case old.execOnly():
+		delete(s.active, k)
+	default:
+		old.exec, old.revision, old.execMappingsNotEnforceable, old.execCleanup = Plan{}, "", false, false
+		s.active[k] = old
 	}
 	return r, err
+}
+
+// RetryExecCleanups retries the exec cleanup of each binding whose
+// WithdrawExec committed with a cleanup error and that still has it pending
+// with no exec plan. It never withdraws a binding that runs an exec plan:
+// that entry is dropped, as is one whose cleanup a Replace or Withdraw
+// finished. A binding that another call retried since the last
+// RetryExecCleanups is skipped once, reported as pending; one still
+// pending after a failed retry stays.
+func (s *SectionBackend) RetryExecCleanups(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var errs []error
+	for k, pending := range s.execCleanups {
+		plans, ok := s.active[k]
+		if !ok || !plans.execCleanup || plans.exec.Revision != "" {
+			delete(s.execCleanups, k)
+			continue
+		}
+		if pending.touched {
+			pending.touched = false
+			s.execCleanups[k] = pending
+			errs = append(errs, fmt.Errorf("exec section: cleanup of the withdrawn exec route is pending"))
+			continue
+		}
+		r, err := s.exec.Withdraw(ctx, pending.binding)
+		if r.Committed && err == nil {
+			delete(s.execCleanups, k)
+			plans = s.normalize(plans)
+			plans.execCleanup = false
+			if plans.execOnly() {
+				delete(s.active, k)
+			} else {
+				s.active[k] = plans
+			}
+			continue
+		}
+		if err == nil {
+			err = fmt.Errorf("withdraw not committed")
+		}
+		errs = append(errs, fmt.Errorf("exec section: cleanup of the withdrawn exec route: %w", err))
+	}
+	return errors.Join(errs...)
 }
 
 func (s *SectionBackend) Withdraw(ctx context.Context, binding Binding) (WithdrawResult, error) {
@@ -1108,6 +1182,7 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := bindingKey(binding)
+	s.touchExecCleanup(k)
 	old := s.withFailing(k, s.normalize(s.active[k]))
 	if old.execOnly() {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved

@@ -1475,3 +1475,126 @@ func TestSectionBackendKeepsPendingExecCleanup(t *testing.T) {
 		t.Fatalf("withdraw: %+v %v, %d exec withdrawals", r, err, exec.withdrawals)
 	}
 }
+
+// WithdrawExec states (SUB-10632; the table is in sandbox-policy.md): a
+// committed withdrawal with a cleanup error keeps the cleanup pending, the
+// binding does not attest, and RetryExecCleanups retries it until it
+// succeeds; a confirmed or uncommitted withdrawal leaves nothing to retry.
+func TestSectionBackendWithdrawExecStates(t *testing.T) {
+	ctx := context.Background()
+	execPolicy := CompiledPolicy{Identity: PolicyIdentity{UID: "e"}, Revision: "e", Exec: api.ExecSection{Default: api.ActionDeny}}
+	netPolicy := CompiledPolicy{Identity: PolicyIdentity{UID: "n"}, Revision: "n", Network: networkPlan()}
+	plan := func(policies ...CompiledPolicy) Plan { return Plan{Revision: digest(policies), Policies: policies} }
+	b := Binding{ContainerID: "c"}
+	k := bindingKey(b)
+	setup := func(t *testing.T, policies ...CompiledPolicy) (*fakeBackend, *SectionBackend) {
+		exec, network := &fakeBackend{plans: map[string]Plan{}}, &fakeBackend{plans: map[string]Plan{}}
+		s, _ := NewSectionBackend(exec, nil, nil)
+		s.WithNetwork(network, nil)
+		if len(policies) > 0 {
+			if _, err := s.Replace(ctx, b, plan(policies...)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return exec, s
+	}
+	retry := func(t *testing.T, exec *fakeBackend, s *SectionBackend, wantErr bool, wantWithdrawals int) {
+		t.Helper()
+		if err := s.RetryExecCleanups(ctx); (err != nil) != wantErr || exec.withdrawals != wantWithdrawals {
+			t.Fatalf("retry: %v, %d exec withdrawals (want %d)", err, exec.withdrawals, wantWithdrawals)
+		}
+	}
+	for _, unconfirmed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exec-only cleanup error, unconfirmed %v", unconfirmed), func(t *testing.T) {
+			exec, s := setup(t, execPolicy)
+			exec.withdrawPostCommit, exec.withdrawUnconfirmed = !unconfirmed, unconfirmed
+			if r, err := s.WithdrawExec(ctx, b); err == nil || !r.Committed {
+				t.Fatalf("withdraw: %+v %v", r, err)
+			}
+			if !s.active[k].execCleanup || s.OwnsExec(b) {
+				t.Fatalf("cleanup not kept pending: %+v", s.active[k])
+			}
+			if err := s.Attest(ctx, b, plan(execPolicy).Revision); err == nil {
+				t.Fatal("attested with exec cleanup pending")
+			}
+			retry(t, exec, s, true, 1) // just withdrawn: skipped once, reported
+			retry(t, exec, s, true, 2) // still failing: kept
+			exec.withdrawPostCommit, exec.withdrawUnconfirmed = false, false
+			retry(t, exec, s, false, 3)
+			if _, left := s.active[k]; left || len(s.execCleanups) != 0 {
+				t.Fatalf("finished cleanup left state: %+v %v", s.active[k], s.execCleanups)
+			}
+			retry(t, exec, s, false, 3) // nothing left to retry
+		})
+	}
+	t.Run("inherited route, cleanup error", func(t *testing.T) {
+		exec, s := setup(t)
+		exec.withdrawPostCommit = true
+		if r, err := s.WithdrawExec(ctx, b); err == nil || !r.Committed || !s.active[k].execCleanup {
+			t.Fatalf("withdraw: %+v %v, %+v", r, err, s.active[k])
+		}
+		exec.withdrawPostCommit = false
+		retry(t, exec, s, true, 1)
+		retry(t, exec, s, false, 2)
+		if _, left := s.active[k]; left {
+			t.Fatalf("finished cleanup left state: %+v", s.active[k])
+		}
+	})
+	t.Run("exec and network, cleanup error, next Replace retries", func(t *testing.T) {
+		exec, s := setup(t, execPolicy, netPolicy)
+		exec.withdrawPostCommit = true
+		if r, err := s.WithdrawExec(ctx, b); err == nil || !r.Committed {
+			t.Fatalf("withdraw: %+v %v", r, err)
+		}
+		if p := s.active[k]; !p.execCleanup || p.other[1].Revision == "" {
+			t.Fatalf("cleanup not kept pending, or network plan lost: %+v", p)
+		}
+		exec.withdrawPostCommit = false
+		n := plan(netPolicy)
+		if r, err := s.Replace(ctx, b, n); err != nil || !r.Committed || exec.withdrawals != 2 {
+			t.Fatalf("replace: %+v %v, %d exec withdrawals", r, err, exec.withdrawals)
+		}
+		if err := s.Attest(ctx, b, n.Revision); err != nil {
+			t.Fatal(err)
+		}
+		retry(t, exec, s, false, 2) // the Replace finished it
+		if _, left := s.active[k]; !left {
+			t.Fatal("retry dropped a live binding")
+		}
+	})
+	t.Run("cleanup error, then a new exec route", func(t *testing.T) {
+		exec, s := setup(t, execPolicy)
+		exec.withdrawPostCommit = true
+		_, _ = s.WithdrawExec(ctx, b)
+		exec.withdrawPostCommit = false
+		e := plan(execPolicy)
+		if r, err := s.Replace(ctx, b, e); err != nil || !r.Committed {
+			t.Fatalf("replace: %+v %v", r, err)
+		}
+		retry(t, exec, s, false, 1) // never withdraws the live route
+		if !s.OwnsExec(b) || exec.plans[k].Revision != e.Revision || len(s.execCleanups) != 0 {
+			t.Fatalf("live route touched: owns %v, plan %+v, pending %v", s.OwnsExec(b), exec.plans[k], s.execCleanups)
+		}
+	})
+	t.Run("confirmed", func(t *testing.T) {
+		exec, s := setup(t, execPolicy)
+		if r, err := s.WithdrawExec(ctx, b); err != nil || !r.Committed {
+			t.Fatalf("withdraw: %+v %v", r, err)
+		}
+		if _, left := s.active[k]; left {
+			t.Fatalf("confirmed withdrawal left state: %+v", s.active[k])
+		}
+		retry(t, exec, s, false, 1)
+	})
+	t.Run("not committed", func(t *testing.T) {
+		exec, s := setup(t, execPolicy)
+		exec.withdrawFail = true
+		if r, err := s.WithdrawExec(ctx, b); err == nil || r.Committed {
+			t.Fatalf("withdraw: %+v %v", r, err)
+		}
+		if !s.OwnsExec(b) || s.active[k].execCleanup {
+			t.Fatalf("last-good plan not kept: %+v", s.active[k])
+		}
+		retry(t, exec, s, false, 1) // the caller retries, not the sweep
+	})
+}

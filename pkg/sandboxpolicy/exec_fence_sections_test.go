@@ -396,3 +396,33 @@ func TestExecFenceFailedGateWithdrawalIsRetried(t *testing.T) {
 		t.Fatalf("fence withdrawal not retried: asked %v, %+v", probe.withdrawalAsked, old)
 	}
 }
+
+// An inherited route with no policy left (no record in this process) whose
+// withdrawal commits with a cleanup error: the fence child is set Off, and
+// once the fence no longer asks for the withdrawal the next reconcile
+// retries the cleanup (RetryExecCleanups) until it succeeds (SUB-10632).
+func TestExecFenceNoPlanCleanupErrorIsRetried(t *testing.T) {
+	c, probe, execBackend, _, _, _, _ := sectionFenceSetup(t)
+	probe.inherited = true
+	b := binding()
+	execBackend.withdrawPostCommit = true
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+		t.Fatal("cleanup error not reported")
+	}
+	if execBackend.withdrawals != 1 || !slices.Equal(probe.removed, []string{b.ContainerID}) || len(c.withdrawals) != 0 {
+		t.Fatalf("exec withdrawals %d, fence Off %v, tombstones %+v", execBackend.withdrawals, probe.removed, c.withdrawals)
+	}
+	probe.inherited = false // the child is Off: the fence asks for nothing more
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil || execBackend.withdrawals != 1 {
+		t.Fatalf("pending cleanup not reported, or retried twice: %v, %d exec withdrawals", err, execBackend.withdrawals)
+	}
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil || execBackend.withdrawals != 2 {
+		t.Fatalf("failing cleanup not retried: %v, %d exec withdrawals", err, execBackend.withdrawals)
+	}
+	execBackend.withdrawPostCommit = false
+	for i := 0; i < 2; i++ {
+		if err := c.Refresh(t.Context(), readBindings(b)); err != nil || execBackend.withdrawals != 3 {
+			t.Fatalf("refresh %d: %v, %d exec withdrawals (want 3)", i, err, execBackend.withdrawals)
+		}
+	}
+}

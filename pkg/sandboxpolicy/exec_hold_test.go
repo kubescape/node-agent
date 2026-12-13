@@ -839,6 +839,10 @@ func TestExecHoldRetriesUnconfirmedWithdrawal(t *testing.T) {
 	strict.Spec.Mode = api.ModeEnforce
 	updatePolicy(t, client, strict)
 	execBackend.withdrawUnconfirmed = true
+	// The pending cleanup (SUB-10632) is also retried by the binding's
+	// Replace (it keeps a network section): at least one withdrawal per
+	// refresh.
+	prev := 0
 	for i := 0; i < 2; i++ {
 		if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
 			t.Fatalf("refresh %d: unconfirmed withdrawal not reported", i)
@@ -846,9 +850,10 @@ func TestExecHoldRetriesUnconfirmedWithdrawal(t *testing.T) {
 		if h := c.execHolds[key]; len(probe.removed) != 0 || !h.fencePending || !h.withdrawUnconfirmed {
 			t.Fatalf("refresh %d: fence set Off on an unconfirmed withdrawal, or not retried: removed %v, hold %+v", i, probe.removed, h)
 		}
-		if execBackend.withdrawals != i+1 {
+		if execBackend.withdrawals <= prev {
 			t.Fatalf("refresh %d: unconfirmed withdrawal not retried: exec withdrawals %d", i, execBackend.withdrawals)
 		}
+		prev = execBackend.withdrawals
 	}
 	execBackend.withdrawUnconfirmed = false
 	err := c.Refresh(t.Context(), readBindings(b))
@@ -859,10 +864,10 @@ func TestExecHoldRetriesUnconfirmedWithdrawal(t *testing.T) {
 	if h := c.execHolds[key]; !slices.Equal(probe.removed, []string{b.ContainerID}) || h.fencePending || h.withdrawUnconfirmed {
 		t.Fatalf("fence not set Off after a confirmed withdrawal: removed %v, hold %+v", probe.removed, h)
 	}
-	if execBackend.withdrawals != 3 || network.withdrawals != 0 {
-		t.Fatalf("exec withdrawals %d (want 3), network withdrawals %d", execBackend.withdrawals, network.withdrawals)
+	if execBackend.withdrawals != prev+1 || network.withdrawals != 0 {
+		t.Fatalf("exec withdrawals %d (want %d), network withdrawals %d", execBackend.withdrawals, prev+1, network.withdrawals)
 	}
-	if err := c.Refresh(t.Context(), readBindings(b)); !errors.As(err, &refused) || execBackend.withdrawals != 3 || len(probe.removed) != 1 {
+	if err := c.Refresh(t.Context(), readBindings(b)); !errors.As(err, &refused) || execBackend.withdrawals != prev+1 || len(probe.removed) != 1 {
 		t.Fatalf("settled hold retried again: %v, exec withdrawals %d, removed %v", err, execBackend.withdrawals, probe.removed)
 	}
 }
@@ -904,5 +909,45 @@ func TestExecHoldPendingFenceBlocksDeactivate(t *testing.T) {
 	}
 	if execBackend.withdrawals != 1 || !slices.Equal(probe.removed, []string{b.ContainerID}) || c.execHolds[key].fencePending {
 		t.Fatalf("fence step not retried: exec withdrawals %d, fence Off %v, hold %+v", execBackend.withdrawals, probe.removed, c.execHolds[key])
+	}
+}
+
+// An exec-only held withdrawal that commits with a cleanup error drops the
+// binding and sets the fence child Off (confirmed); the next reconcile
+// retries the cleanup (RetryExecCleanups), once, without a tombstone that
+// would retire the binding or stand in front of the fence (SUB-10632).
+func TestExecHoldExecOnlyCleanupErrorIsRetried(t *testing.T) {
+	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeAudit))
+	probe.requireOff, probe.inherited = true, true
+	c.options.ExecHoldGrace = time.Minute
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
+	execBackend.withdrawPostCommit = true
+	var refused *BindingRefusedError
+	if err := c.Refresh(t.Context(), discover(b)); !errors.As(err, &refused) || refused.Reason != ExecHoldModeChange {
+		t.Fatalf("held withdrawal: %v", err)
+	}
+	if _, owned := c.active[key]; owned || len(c.withdrawals) != 0 {
+		t.Fatalf("binding kept or tombstoned: %+v %+v", c.active[key], c.withdrawals)
+	}
+	if execBackend.withdrawals != 1 || !slices.Equal(probe.removed, []string{b.ContainerID}) {
+		t.Fatalf("exec withdrawals %d, fence Off %v", execBackend.withdrawals, probe.removed)
+	}
+	execBackend.withdrawPostCommit = false
+	for i, want := range []int{1, 2, 2} {
+		if err := c.Refresh(t.Context(), discover(b)); !errors.As(err, &refused) || refused.Reason != ExecHoldModeChange {
+			t.Fatalf("refresh %d: %v", i, err)
+		}
+		if execBackend.withdrawals != want || len(probe.removed) != 1 {
+			t.Fatalf("refresh %d: exec withdrawals %d (want %d), fence Off %v", i, execBackend.withdrawals, want, probe.removed)
+		}
 	}
 }
