@@ -46,6 +46,16 @@ type SectionBackend struct {
 	prepareMu sync.Mutex
 	// watermark is the cgroup-ID watermark (SetCgroupWatermark; 0: none).
 	watermark atomic.Uint64
+	// now times the exec backend call (ExecSectionResult.Published); nil:
+	// time.Now.
+	now func() time.Time
+}
+
+func (s *SectionBackend) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 // section is one section backend next to exec.
@@ -734,6 +744,18 @@ func sectionRevision(policies []CompiledPolicy, part func(CompiledPolicy) any) s
 }
 
 func (s *SectionBackend) split(plan Plan) sectionPlans {
+	out := s.splitPlan(plan)
+	out.exec.ExecClassChange = plan.ExecClassChange && out.exec.Revision != ""
+	return out
+}
+
+// ExecModeSwitchSupported is the exec backend's (ExecModeSwitcher).
+func (s *SectionBackend) ExecModeSwitchSupported() bool {
+	switcher, ok := s.exec.(ExecModeSwitcher)
+	return ok && switcher.ExecModeSwitchSupported()
+}
+
+func (s *SectionBackend) splitPlan(plan Plan) sectionPlans {
 	out := s.normalize(sectionPlans{revision: plan.Revision})
 	found := false
 	for i, sec := range s.sections {
@@ -856,6 +878,18 @@ type ExecSectionResult struct {
 	Committed bool
 	// Unconfirmed: the exec backend reported its protection unconfirmed.
 	Unconfirmed bool
+	// FencePending: set by the controller, not the backend: the exec
+	// section committed but its fence step (ExecFence.VerifyAndMove) did
+	// not succeed.
+	FencePending bool
+	// WeakenPending: set by the controller: the fence step left only the
+	// weaken of a committed Strict to Audit switch (ExecFenceWeakenPendingError).
+	WeakenPending bool
+	// Published: how long the exec backend call took: the other sections'
+	// work, the fence and attestation steps are not in it. Set by
+	// SectionBackend around its exec call, by the controller for a plain
+	// backend.
+	Published time.Duration
 }
 
 // ReplaceExec is Replace that also returns the exec section's own outcome.
@@ -882,8 +916,9 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		if held != nil {
 			return ReplaceResult{ProtectionUnconfirmed: exists}, ExecSectionResult{Held: true}, fmt.Errorf("exec section: %w", held)
 		}
+		start := s.clock()
 		r, err := s.exec.Replace(ctx, binding, plan)
-		exec := ExecSectionResult{Committed: r.Committed && r.ActiveRevision == plan.Revision, Unconfirmed: r.ProtectionUnconfirmed}
+		exec := ExecSectionResult{Committed: r.Committed && r.ActiveRevision == plan.Revision, Unconfirmed: r.ProtectionUnconfirmed, Published: s.clock().Sub(start)}
 		if r.Committed {
 			want.execMappingsNotEnforceable = r.ExecMappingsNotEnforceable
 			s.active[k] = want
@@ -958,7 +993,9 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		failed = append(failed, fmt.Errorf("exec section: %w", held))
 		exec.Held = true
 	} else {
+		start := s.clock()
 		e := apply(ctx, s.exec, binding, old.exec, want.exec)
+		exec.Published = s.clock().Sub(start)
 		exec.Committed, exec.Unconfirmed = e.committed, e.unconfirmed
 		unconfirmed = unconfirmed || e.unconfirmed
 		if e.committed {

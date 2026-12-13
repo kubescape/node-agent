@@ -1192,7 +1192,10 @@ func TestExecMappingsNotEnforceableIsReported(t *testing.T) {
 	c, _, _, _ := setup(t)
 	p := parseTypedPolicy(t, policy("policy", "ns"))
 	b := binding()
-	c.active[bindingKey(b)] = installed{binding: b, execMappingsNotEnforceable: true, plan: Plan{Policies: []CompiledPolicy{{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Revision: "r"}}}}
+	// The flag is the exec route's: the policy is on it (an exec section).
+	compiled := CompiledPolicy{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Revision: "r"}
+	compiled.Exec.Default = "allow"
+	c.active[bindingKey(b)] = installed{binding: b, execMappingsNotEnforceable: true, plan: Plan{Policies: []CompiledPolicy{compiled}}}
 	r := c.report(p, nil)
 	found := false
 	for _, cond := range r.Status.Conditions {

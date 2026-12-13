@@ -95,9 +95,10 @@ func TestExecKeepsAuditCountedAndPrecedence(t *testing.T) {
 	if ready := c.report(p, errors.Join(refused, one)).Status.Conditions[0]; ready.Reason != ExecBindingCapacityExhausted || !strings.HasSuffix(ready.Message, keepsAuditMessage) {
 		t.Fatalf("refused binding next to the refusal: %+v", ready)
 	}
-	// Next to a keeps-Strict refusal both stay, keeps-Strict last.
+	// Next to a keeps-Strict refusal both stay, keeps-Strict first (the
+	// most serious claim, R7: a cut lands on what follows it).
 	strict := &keepsStrictError{owned: true, err: ErrExecFenceKeepsStrict}
-	if ready := c.report(p, errors.Join(one, strict)).Status.Conditions[0]; ready.Reason != ExecModeSwitchRestartRequired || !strings.HasSuffix(ready.Message, keepsAuditMessage+"; "+keepsStrictOwnedMessage) {
+	if ready := c.report(p, errors.Join(one, strict)).Status.Conditions[0]; ready.Reason != ExecModeSwitchRestartRequired || !strings.HasSuffix(ready.Message, keepsStrictOwnedMessage+"; "+keepsAuditMessage) {
 		t.Fatalf("both refusals: %+v", ready)
 	}
 }
