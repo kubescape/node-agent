@@ -44,13 +44,34 @@ fork also requires the k8s.io v0.37 modules (`k8s.io/kubectl` v0.37.1).
 
 ### Gadget images
 
-The upstream gadgets (`trace_capabilities`, `trace_dns`, `advise_seccomp`) are
-pulled unmodified at `v0.57.0` (`Makefile` `VERSION`).
-The `trace_capabilities` 10240 change that used to need the fork is upstream in
-v0.57.0. `trace_open` is vendored under `pkg/ebpf/gadgets/trace_open` (upstream
+Every gadget that filters events by container is built with the headers of the
+fork commit that `go.mod` pins (`include/gadget` there), not with the headers
+of the gadget builder image. The container filter is in those headers and has
+to match the Go side of the same commit: a gadget built with other headers
+does not have, for example, the filter for nested containers
+([nested-containers.md](nested-containers.md)).
+
+`make gadgets` does this:
+
+- `make ig-checkout` checks out the pinned commit in
+  `$(PRODUCT_IMAGES_DIR)/inspektor-gadget`, the checkout the enforce_exec
+  product images are also built in.
+- The gadgets under `pkg/ebpf/gadgets` are copied into that checkout and built
+  there with `IG_SOURCE_PATH`, because `ig image build` takes the headers of a
+  source tree only for a gadget inside it. The copy is removed after the build.
+- `trace_capabilities`, `trace_dns` and `advise_seccomp` (`GADGETS`) are built
+  from the checkout's own `gadgets/` folder, under their upstream image names
+  at `VERSION`. They are no longer pulled from the upstream registry.
+- The `enforce_*` gadgets do not use the container filter and are pinned by
+  digest, so they are still built in place.
+
+The `ig` binary and the builder image stay at v0.57.0. Moving the pin
+rebuilds every gadget image with the new headers.
+
+`trace_open` is vendored under `pkg/ebpf/gadgets/trace_open` (upstream
 v0.57.0 plus the local dirfd path-resolution patch) and `trace_exec` under
-`pkg/ebpf/gadgets/trace_exec` (upstream v0.57.0 without its wasm module). Both are built with the v0.57.0
-gadget builder under their upstream image names (`BUILT_GADGETS`), and both
+`pkg/ebpf/gadgets/trace_exec` (upstream v0.57.0 without its wasm module). Both
+are built under their upstream image names (`BUILT_GADGETS`), and both
 attach their syscall enter side to a kprobe instead of a `sys_enter_*`
 tracepoint ([syscall-enter-ksyscall.md](syscall-enter-ksyscall.md)).
 

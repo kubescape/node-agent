@@ -13,6 +13,7 @@ import (
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	containerutilsTypes "github.com/inspektor-gadget/inspektor-gadget/pkg/container-utils/types"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/nestedcontainers"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/socketenricher"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime/local"
@@ -77,6 +78,9 @@ type ContainerWatcher struct {
 	containerCollection *containercollection.ContainerCollection
 	tracerCollection    *tracercollection.TracerCollection
 	socketEnricher      *socketenricher.SocketEnricher
+	// nestedStarted is set when Start started the tracker of nested containers,
+	// so Stop stops it.
+	nestedStarted bool
 
 	// New components
 	orderedEventQueue   *OrderedEventQueue
@@ -347,6 +351,19 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	// select on cw.ctx.Done(). The parent ctx is honored too.
 	cw.ctx, cw.cancel = context.WithCancel(ctx)
 
+	// The tracker is process-wide and every gadget reads it when it starts, so
+	// it starts before the first gadget, the ones of the sandbox policy
+	// included. The agent builds its own gadget managers, so it starts the
+	// tracker itself. A tracker that cannot start must not stop the agent:
+	// the gadgets then filter as without the option.
+	if cw.cfg.NestedContainersEnabled {
+		if err := nestedcontainers.Start(); err != nil {
+			logger.L().Ctx(ctx).Warning("nested containers: the tracker did not start, events of nested containers are not kept", helpers.Error(err))
+		} else {
+			cw.nestedStarted = true
+		}
+	}
+
 	go func() {
 		// Read from the container EOL notification channel and call unregisterContainer
 		for {
@@ -498,6 +515,11 @@ func (cw *ContainerWatcher) Stop() {
 	cw.finishQueueAccounting()
 
 	cw.gadgetRuntime.Close()
+
+	if cw.nestedStarted {
+		nestedcontainers.Stop()
+		cw.nestedStarted = false
+	}
 
 	// workerChan is intentionally not closed: the consumer (workerPoolLoop) and
 	// producer (eventProcessingLoop -> enrichAndProcess) already exit on

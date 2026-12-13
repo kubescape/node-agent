@@ -42,7 +42,8 @@ static unsigned long long load_byte(const void *skb, unsigned long long off) {
  return off < s->len ? packet[off] : 0;
 }
 static struct gadget_socket_value *gadget_socket_lookup(struct __sk_buff *skb) { return socket_available ? &socket_value : NULL; }
-static bool gadget_should_discard_data_by_skb(struct gadget_socket_value *s) { return discard; }
-static void gadget_process_populate_from_socket(struct gadget_socket_value *s, struct gadget_process *p) { p->pid = 42; }
+static bool gadget_should_discard_packet(const struct __sk_buff *skb, struct gadget_socket_value *s) { return discard; }
+// As the real helper, it leaves the process untouched without a socket record.
+static void gadget_process_populate_from_socket(struct gadget_socket_value *s, struct gadget_process *p) { if (s) p->pid = 42; }
 static __u64 bpf_ktime_get_boot_ns(void) { return 123; }
 static int bpf_perf_event_output(void *ctx, void *map, __u64 flags, void *data, __u64 size) { emitted++; return 0; }

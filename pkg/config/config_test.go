@@ -1151,3 +1151,23 @@ func TestSandboxPolicyStartGateExemptionAnnotation(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfig_NestedContainersEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		json string
+		want bool
+	}{
+		{"off by default", `{}`, false},
+		{"explicit", `{"nestedContainersEnabled":true}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(dir+"/config.json", []byte(tc.json), 0o600))
+			cfg, err := LoadConfigOptional(dir, false)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.NestedContainersEnabled)
+		})
+	}
+}
