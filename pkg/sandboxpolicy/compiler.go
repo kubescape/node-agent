@@ -95,6 +95,14 @@ func Compile(ctx context.Context, identity PolicyIdentity, spec api.PolicySpec, 
 			result.Exec.Rules = append(result.Exec.Rules, cloned)
 		}
 	}
+	if result.importsExec && copy.Exec == nil && len(result.Exec.Rules) == 0 {
+		// Its profiles resolve no exec rule (yet): the shared engine
+		// refuses a policy with no rule, so the policy publishes one rule
+		// that changes no decision. It keeps its exec route in its own
+		// class while its rule count changes (a profile regeneration is an
+		// in-place edit, never a hold or a withdrawal).
+		result.Exec.Rules = append(result.Exec.Rules, sourcePlaceholderRule)
+	}
 	if len(result.Exec.Rules) > MaxRulesPerPolicy {
 		return result, fmt.Errorf("policy exceeds %d exec rules", MaxRulesPerPolicy)
 	}
@@ -200,4 +208,13 @@ func validateShape(spec api.PolicySpec) error {
 		}
 	}
 	return nil
+}
+
+// sourcePlaceholderRule is the one rule of a sources policy without an exec
+// section whose profiles resolve no exec rule. Such a policy has no default
+// action (no decision for an exec no rule matches), and the rule allows a
+// path nothing runs, so it changes no decision.
+var sourcePlaceholderRule = api.ExecRule{
+	Rule:   api.Rule{Name: "source-none", Action: api.ActionAllow},
+	Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/.kubescape-no-source-exec"}}},
 }

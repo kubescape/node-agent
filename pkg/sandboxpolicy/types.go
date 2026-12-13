@@ -168,7 +168,8 @@ type CompiledPolicy struct {
 }
 
 // carriesExec reports whether p reaches the exec engine: it has an exec
-// section or imports execs.
+// section or imports execs. A sources policy whose profiles resolve no exec
+// rule carries Compile's placeholder rule (sourcePlaceholderRule).
 func (p CompiledPolicy) carriesExec() bool { return p.Exec.Default != "" || p.importsExec }
 
 type Plan struct {
@@ -190,6 +191,13 @@ type Plan struct {
 	// shows absent (owner batch 12; PR #1231 CodeRabbit 4813796539, rev-b
 	// HIGH-3). Not part of the revision or combination keys.
 	Absent map[string]bool `json:"-"`
+	// ExecClassChange is the live exec mode switch intent (Strict to Audit,
+	// markClassChange): the exec route of the running container may change
+	// class in place. The controller sets it only when the exec engine and
+	// the exec restart fence support the switch; the fence lets the
+	// publication through only with it, and the exec engine asks IG for a
+	// class change only with it. Not part of the revision.
+	ExecClassChange bool `json:"-"`
 }
 
 // ReplaceResult distinguishes a failed candidate from a committed candidate whose

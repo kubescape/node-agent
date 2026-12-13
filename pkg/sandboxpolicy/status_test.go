@@ -782,6 +782,15 @@ func TestStatusRestartSurvival(t *testing.T) {
 	if rs := find(c.report(noExec, nil).Status.Conditions, "RestartSurvival"); rs == nil || rs.Status != metav1.ConditionTrue || rs.Reason != "Pinned" || !strings.Contains(rs.Message, "privilege") {
 		t.Fatalf("every used section pinned: %+v", rs)
 	}
+	// A sources policy without an exec section publishes its imported exec
+	// rules (carriesExec): exec is used, and it is never pinned (SUB-10631
+	// review at bda13d0e).
+	r.restart = []SectionRestart{{Section: SectionPrivilege, Pinned: true}, {Section: "exec", Err: errExecNotPinned}}
+	sourced := noExec
+	sourced.spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	if rs := find(c.report(sourced, nil).Status.Conditions, "RestartSurvival"); rs == nil || rs.Status != metav1.ConditionFalse || rs.Reason != "PartlyPinned" {
+		t.Fatalf("sources policy with a pinned section: %+v", rs)
+	}
 	r.restart = []SectionRestart{{Section: SectionPrivilege, Pinned: true}, {Section: "exec", Err: errExecNotPinned}}
 	r.restart[0] = SectionRestart{Section: SectionPrivilege, Err: errors.New("bpffs full")}
 	if rs := find(c.report(p, nil).Status.Conditions, "RestartSurvival"); rs == nil || rs.Status != metav1.ConditionFalse || rs.Reason != "PinFailed" {
@@ -1192,7 +1201,10 @@ func TestExecMappingsNotEnforceableIsReported(t *testing.T) {
 	c, _, _, _ := setup(t)
 	p := parseTypedPolicy(t, policy("policy", "ns"))
 	b := binding()
-	c.active[bindingKey(b)] = installed{binding: b, execMappingsNotEnforceable: true, plan: Plan{Policies: []CompiledPolicy{{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Revision: "r"}}}}
+	// The flag is the exec route's: the policy is on it (an exec section).
+	compiled := CompiledPolicy{Identity: PolicyIdentity{UID: p.identity.UID, Generation: p.identity.Generation}, Revision: "r"}
+	compiled.Exec.Default = "allow"
+	c.active[bindingKey(b)] = installed{binding: b, execMappingsNotEnforceable: true, plan: Plan{Policies: []CompiledPolicy{compiled}}}
 	r := c.report(p, nil)
 	found := false
 	for _, cond := range r.Status.Conditions {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 )
 
 const (
@@ -202,4 +203,13 @@ func (s *Service) kernelTotals(ctx context.Context) (submitted, lost, observatio
 	total.Lost += stats.Retired.Lost
 	total.ObservationErrors += stats.Retired.ObservationErrors
 	return total.Submitted, total.Lost, total.ObservationErrors, err == nil, nil
+}
+
+// switchMetrics is the controller's live exec mode switch metrics sink
+// (nil when no metrics manager is configured).
+func switchMetrics(m metricsmanager.MetricsManager) sandboxpolicy.ExecModeSwitchMetrics {
+	if m == nil {
+		return nil
+	}
+	return m
 }

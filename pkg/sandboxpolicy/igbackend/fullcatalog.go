@@ -84,6 +84,13 @@ func (c *FullVerdictCatalog) Commit(generation uint64) error {
 
 // Abort removes only an uncommitted pending attempt after the kernel publisher
 // confirms it did not commit. The attempt number is never reusable.
+// Pending is the staged, uncommitted generation (0: none).
+func (c *FullVerdictCatalog) Pending() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.pending
+}
+
 func (c *FullVerdictCatalog) Abort(generation uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

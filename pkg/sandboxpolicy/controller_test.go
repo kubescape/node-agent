@@ -37,6 +37,8 @@ type fakeBackend struct {
 	mappingsNotEnforceable bool
 	// withdrawUnconfirmed: Withdraw commits but cannot confirm removal.
 	withdrawUnconfirmed bool
+	// withdrawUnconfirmedNoError: as withdrawUnconfirmed, with no error.
+	withdrawUnconfirmedNoError bool
 	// withdrawFail fails Withdraw only (Replace still commits).
 	withdrawFail bool
 }
@@ -104,6 +106,9 @@ func (b *fakeBackend) Withdraw(_ context.Context, binding Binding) (WithdrawResu
 	delete(b.plans, bindingKey(binding))
 	if b.withdrawUnconfirmed {
 		return WithdrawResult{Committed: true, ProtectionUnconfirmed: true}, errors.New("withdrawal not confirmed")
+	}
+	if b.withdrawUnconfirmedNoError {
+		return WithdrawResult{Committed: true, ProtectionUnconfirmed: true}, nil
 	}
 	if b.withdrawPostCommit {
 		return WithdrawResult{Committed: true}, errors.New("withdraw cleanup failed after commit")

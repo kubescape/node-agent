@@ -18,13 +18,15 @@ import (
 )
 
 type runtimeFenceFake struct {
-	state     rf.PodState
-	snapshot  rf.Snapshot
-	err       error
-	moved     []rf.ChildRef
-	sealed    []rf.ChildRef
-	members   []rf.PodMember
-	publishes int
+	// snapshotErrs: the next Snapshot calls fail (a transient read).
+	snapshotErrs int
+	state        rf.PodState
+	snapshot     rf.Snapshot
+	err          error
+	moved        []rf.ChildRef
+	sealed       []rf.ChildRef
+	members      []rf.PodMember
+	publishes    int
 	// expected is the pod revision the last PublishCensus expected.
 	expected uint64
 	// armKeepsLive: Arm returns without clearing the live incarnation.
@@ -66,8 +68,14 @@ func (f *runtimeFenceFake) Arm() error {
 	}
 	return f.err
 }
-func (f *runtimeFenceFake) Snapshot() (rf.Snapshot, error) { return f.snapshot, f.err }
-func (f *runtimeFenceFake) Close() error                   { return f.err }
+func (f *runtimeFenceFake) Snapshot() (rf.Snapshot, error) {
+	if f.snapshotErrs > 0 {
+		f.snapshotErrs--
+		return rf.Snapshot{}, errors.New("transient snapshot failure")
+	}
+	return f.snapshot, f.err
+}
+func (f *runtimeFenceFake) Close() error { return f.err }
 
 type fenceTestLease struct{}
 

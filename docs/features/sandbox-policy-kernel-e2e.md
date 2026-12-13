@@ -2,7 +2,7 @@
 
 The exec root contract ([Workload root contract](sandbox-policy.md#workload-root-contract))
 and IG's adoption refusals are proven on real containerd CRI pods by three
-opt-in tests in `pkg/sandboxpolicy/igbackend`, and the exec binding hold by a fourth. They run as root, load BPF LSM
+opt-in tests in `pkg/sandboxpolicy/igbackend`, the exec binding hold by a fourth, and the live exec mode switch on the restart fence by a fifth (`pkg/sandboxpolicy/integration`). They run as root, load BPF LSM
 programs and create pods: use a throwaway VM, never a shared host.
 
 | Test | Proves |
@@ -10,7 +10,8 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecRootContractE2EKernel` | one container through `FullBackend` + the shared product engine: commit and enforcement, or the expected refusal |
 | `TestExecRefusalControllerE2EKernel` | a refused container through the controller: Ready reason across refreshes, `status.error`, its slot |
 | `TestExecSlotRecycleE2EKernel` | refused adoptions (`fork`: `AdoptionIdentity`, `userns`: `AdoptionUserNamespaceNotHost`) free their slot once removed |
-| `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a class change or an expired hold withdraws with no EPERM window |
+| `TestExecFenceSwitchKernel` (package `integration`) | the live exec mode switch on the real exec restart fence: `CommitClassWeaken` after the Audit commit, and an agent killed between the commit and the weaken |
+| `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a held Strict route whose policy comes back Audit switches in place, a held Audit route whose policy comes back Strict or an expired hold withdraws with no EPERM window; and the live exec mode switch (case `switch`) |
 
 Measured on Debian 13 (6.12, containerd 1.7, runc 1.1) and Ubuntu 26.04
 (7.0, containerd 2.2, runc 1.4).
@@ -51,13 +52,13 @@ Copy the three to the guest. Common environment:
 ```sh
 export IG_EXEC_E2E=1 IG_EXEC_E2E_LAYOUT=/root/product-layout \
   IG_EXEC_E2E_IMAGE=enforce-exec-shared:g19pkg128 \
-  IG_EXEC_E2E_DIGEST=sha256:355b2beba0615b53a9f6a02f7939f05657fd75171e8bfaf03bf0774910846be7 \
+  IG_EXEC_E2E_DIGEST=sha256:8184a292dcf02e227f3bbfe6ee17a447b7b6c99d1fb875edebfacdaf06dee7be \
   IG_EXEC_E2E_PODS=/root/pods.sh
 ```
 
 `IG_EXEC_E2E_DIGEST` is the product image's manifest for the guest's
 architecture: the amd64 one above, or on an arm64 guest
-`sha256:98b753c550f83c9aa00bcd55caf6f34e173c8546e4ed8881468e7c772769780e`.
+`sha256:3b749170aaf5c7157d58b39ba5b0f8adf669031d1f5f572425e56ab188d3d290`.
 
 The digest is the image's row in the product image table of
 [sandbox-policy.md](sandbox-policy.md); the tests fail if it is not IG's pin.
@@ -149,10 +150,45 @@ denied path runs, no refresh error), then:
 | `IG_EXEC_E2E_HOLD_CASE` | Then | Expected |
 | --- | --- | --- |
 | `same` | re-create as `uid-hold-2`, same mode | IG accepts it, Ready True, enforced (Strict: EPERM; Audit: would-deny) with verdicts attributed to `uid-hold-2` |
-| `modechange` | re-create in the other mode | each refresh `ExecHoldModeChange`; no exec refused at any point |
+| `modechange` | re-create in the other mode | Audit held, Strict back: each refresh `ExecHoldModeChange`; no exec refused at any point. Strict held, Audit back: switched in place (live exec mode switch), Ready True, would-deny verdicts attributed to `uid-hold-2` |
+| `switch` (`enforce` only) | no delete: edit the bound policy to Audit, then back to Strict | Audit: Ready True, the denied path runs with a would-deny verdict (no exec refused). Strict again: each refresh `ExecModeSwitchRestartRequired`, the route stays Audit |
 | `expiry` | wait past the 20 s grace, then re-create same mode | withdrawn at expiry; each refresh `ExecHoldExpired`; no exec refused |
 
-Measured on Debian 13 (6.12, containerd 1.7), both modes.
+Measured on Debian 13 (6.12, containerd 1.7), both modes. With IG
+`4a2729b5` (live exec mode switch) every case, `switch` included, was run on
+AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3, runc 1.4); `modechange`
+in both modes, `same` in both modes, `expiry` Strict.
+
+### Live exec mode switch on the restart fence (`TestExecFenceSwitchKernel`)
+
+In `pkg/sandboxpolicy/integration` (build tag `fence_retirement_helper`). It
+provisions and adopts the real exec restart fence (it changes the host's
+bpffs and `/run/kubescape`), then drives the fence manager and the product
+backend in the controller's order on one `serve` pod created with `POD_UID`
+(a canonical UID: `pods.sh` puts the pod under
+`/kubepods/besteffort/pod<uid>`, the kubelet layout the fence requires).
+
+```sh
+go test -c -tags fence_retirement_helper -o integration.test ./pkg/sandboxpolicy/integration/
+go build -tags fence_retirement_helper,fence_retirement_provisioner -o fence-provision \
+  github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence/cmd/fence-provision
+UID_=$(cat /proc/sys/kernel/random/uuid)
+CID=$(POD_UID=$UID_ ./pods.sh create fsw serve)
+PID=$(crictl inspect -o go-template --template '{{.info.pid}}' $CID)
+NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 FENCE_PROVISION_BIN=$PWD/fence-provision FENCE_SWITCH_PHASE=clean \
+  FENCE_SWITCH_CONTAINER_ID=$CID FENCE_SWITCH_PID=$PID FENCE_SWITCH_POD_UID=$UID_ \
+  IG_EXEC_E2E_LAYOUT=... IG_EXEC_E2E_IMAGE=... IG_EXEC_E2E_DIGEST=... \
+  ./integration.test -test.run '^TestExecFenceSwitchKernel$' -test.v -test.count=1
+```
+
+| `FENCE_SWITCH_PHASE` | Expected |
+| --- | --- |
+| `clean` | Strict enforced, child Strict bound to this incarnation; the switch publishes Audit with no refence and `CommitClassWeaken` makes the child Audit, bound at the next generation; the denied path runs; after a graceful stop (arm, close) the Audit child allows every exec |
+| `kill` | as `clean` up to the committed Audit publication; the process then kills itself (SIGKILL, exit 137) before the weaken |
+| `after-kill` (same pod, right after `kill`) | a new process adopts the fence: the child is still Strict, bound to the dead incarnation; every exec in the container is refused; an Audit publication is refused with `ErrExecFenceKeepsStrict` (the controller's `ExecModeSwitchInterrupted`) |
+
+Measured on AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3.7, runc 1.4.3),
+IG `4a2729b5`.
 
 ## Reading the logs
 

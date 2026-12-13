@@ -29,7 +29,9 @@
 #   userns-pre  the init enters a new user and mount namespace at once
 #   chroot-pre  the init chroots into /w/fake at once
 # blind, userns and userns-pre run Unconfined: RuntimeDefault refuses
-# unshare(CLONE_NEWUSER) without CAP_SYS_ADMIN. SECCOMP overrides the seccomp
+# unshare(CLONE_NEWUSER) without CAP_SYS_ADMIN. POD_UID (canonical) sets the
+# pod UID and a kubelet pod cgroup parent (exec restart fence tests).
+# SECCOMP overrides the seccomp
 # profile of the other kinds (CRI JSON, default RuntimeDefault).
 set -uo pipefail
 IMG=${IMG:-docker.io/library/busybox:1.36}
@@ -87,8 +89,15 @@ create)
 	# the sandbox (with its container).
 	trap 'rm -rf "$dir"; [ -n "$pod" ] && { crictl stopp "$pod" >/dev/null; crictl rmp "$pod" >/dev/null; }' EXIT
 	mkdir -p "/tmp/rc-logs/$name"
+	# POD_UID (a canonical UID) places the pod under a kubelet pod cgroup
+	# (/kubepods/besteffort/pod<uid>, cgroupfs driver), as the exec restart
+	# fence requires.
+	uid="uid-slot-$name" parent=""
+	if [ -n "${POD_UID:-}" ]; then
+		uid=$POD_UID parent=",\"cgroup_parent\":\"/kubepods/besteffort/pod$POD_UID\""
+	fi
 	cat > "$dir/pod.json" <<J
-{"metadata":{"name":"slot-$name","namespace":"rc","uid":"uid-slot-$name","attempt":0},"log_directory":"/tmp/rc-logs/$name","linux":{"security_context":{"namespace_options":{$ns}}}}
+{"metadata":{"name":"slot-$name","namespace":"rc","uid":"$uid","attempt":0},"log_directory":"/tmp/rc-logs/$name","linux":{"security_context":{"namespace_options":{$ns}}$parent}}
 J
 	cat > "$dir/ctr.json" <<J
 {"metadata":{"name":"c"},"image":{"image":"$IMG"},"command":["sh","-c",$(printf '%s' "$cmd" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')],"log_path":"c.log","linux":{"security_context":{"namespace_options":{$ns},"seccomp":$sec$extra}}}

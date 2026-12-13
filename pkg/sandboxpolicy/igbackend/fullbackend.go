@@ -49,6 +49,13 @@ type fullRecord struct {
 	retiring                  bool
 	protocolFault             bool
 	pendingPolicies           []types.UID
+	// pendingAudit: the pending plan is Audit only (the exec class it
+	// commits on the route).
+	pendingAudit bool
+	// pendingClassChange: the pending publication asked IG for the class
+	// change (AllowClassChange). A resume is guarded by it, not by the
+	// current plan's intent (R2).
+	pendingClassChange bool
 	// committed is the committed plan's policies and instance, for
 	// ExecRootStatus without r.mu (set at commit, under r.mu).
 	committed atomic.Pointer[fullCommitted]
@@ -116,11 +123,41 @@ type NativeChangeGuard interface {
 	BeforeNativeChange(context.Context, sandboxpolicy.Binding) error
 }
 
+// NativeUpdateGuard is a NativeChangeGuard with an update-specific check
+// (R1, "Live switch invariants"): before an update of a live route it
+// refuses, with no refence, while the route may already be Audit over a
+// Strict child; otherwise it refences as BeforeNativeChange. A teardown
+// (stop) still uses BeforeNativeChange.
+type NativeUpdateGuard interface {
+	BeforeNativeUpdate(ctx context.Context, binding sandboxpolicy.Binding) error
+}
+
+// NativeClassChangeGuard is a NativeChangeGuard that can admit a live exec
+// class change (Strict to Audit) without the refence BeforeNativeChange
+// does: the fence child keeps its Strict handover until the fence weakens
+// it after the commit (kept). For any other change it refences as
+// BeforeNativeChange (kept false).
+type NativeClassChangeGuard interface {
+	BeforeNativeClassChange(ctx context.Context, binding sandboxpolicy.Binding, revision string) (kept bool, err error)
+}
+
 // NativeBindingRetainer is implemented by guards whose teardown evidence must
 // survive discovery loss. The returned callback does only local bookkeeping;
 // both calls run with the exact native record locked, never under b.mu.
 type NativeBindingRetainer interface {
 	RetainNativeBinding(context.Context, sandboxpolicy.Binding, string) (release func(), err error)
+}
+
+// NativeClassRecorder is implemented by guards that follow the exec class of
+// the native route. NativeCommitted runs with the exact native record locked,
+// never under b.mu, at each committed publication (a Strict to Audit switch
+// included), before any fence step after it can fail: audit is whether the
+// committed plan is Audit only. NativeOutcomeUnknown runs the same way
+// when an Audit-only publication's outcome is unknown (kept pending): the
+// route may already run Audit.
+type NativeClassRecorder interface {
+	NativeCommitted(binding sandboxpolicy.Binding, audit bool)
+	NativeOutcomeUnknown(binding sandboxpolicy.Binding)
 }
 
 // FullBackend publishes into one persistent native owner per exact binding.
@@ -166,6 +203,10 @@ func (b *FullBackend) SetNativeChangeGuard(guard NativeChangeGuard) error {
 	return nil
 }
 
+// errClassChangeHandoverDropped refuses to resume a class-change
+// publication whose guard refenced the child.
+var errClassChangeHandoverDropped = errors.New("exec class-change publication not resumed: the exec restart fence did not keep the Strict handover")
+
 func (b *FullBackend) beforeNativeChange(ctx context.Context, r *fullRecord) error {
 	b.mu.Lock()
 	guard := b.nativeChangeGuard
@@ -174,6 +215,35 @@ func (b *FullBackend) beforeNativeChange(ctx context.Context, r *fullRecord) err
 		return nil
 	}
 	return guard.BeforeNativeChange(ctx, r.binding)
+}
+
+// beforeNativeUpdate is beforeNativeChange for a publication of plan on the
+// live route: a class-change publication (Plan.ExecClassChange) asks a
+// NativeClassChangeGuard, which keeps the handover only for a binding the
+// fence prepared for the switch. dropped: the guard refenced the child (its
+// handover is gone until a commit's VerifyAndMove hands it back), so a
+// publication that does not commit leaves the binding unconfirmed.
+func (b *FullBackend) beforeNativeUpdate(ctx context.Context, r *fullRecord, plan sandboxpolicy.Plan) (dropped bool, err error) {
+	b.mu.Lock()
+	guard := b.nativeChangeGuard
+	b.mu.Unlock()
+	if guard == nil {
+		return false, nil
+	}
+	if classGuard, ok := guard.(NativeClassChangeGuard); ok && plan.ExecClassChange {
+		kept, err := classGuard.BeforeNativeClassChange(ctx, r.binding, plan.Revision)
+		return !kept && err == nil, err
+	}
+	if updateGuard, ok := guard.(NativeUpdateGuard); ok {
+		return true, updateGuard.BeforeNativeUpdate(ctx, r.binding)
+	}
+	return true, b.beforeNativeChange(ctx, r)
+}
+
+// ExecModeSwitchSupported is the engine's (sandboxpolicy.ExecModeSwitcher).
+func (b *FullBackend) ExecModeSwitchSupported() bool {
+	switcher, ok := b.engine.(sandboxpolicy.ExecModeSwitcher)
+	return ok && switcher.ExecModeSwitchSupported()
 }
 
 func (b *FullBackend) retainNativeBinding(ctx context.Context, r *fullRecord, revision string) error {
@@ -264,6 +334,17 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
 	}
 	defer func() { b.unlockRecord(k, r) }()
+	// The publication table (sharedengine.go, publishLocked): a guard that
+	// refenced the child for a publication that then did not commit
+	// (refused, unknown or pending) leaves the child without its handover,
+	// so the fence denies every exec until a commit's VerifyAndMove hands it
+	// back: the binding is unconfirmed, never "last-good enforced".
+	dropped := false
+	defer func() {
+		if dropped && !result.Committed {
+			result.ProtectionUnconfirmed = true
+		}
+	}()
 	// The executable-mapping gate's state of the committed publication
 	// (shared engine): read under the record lock.
 	defer func() {
@@ -364,6 +445,12 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		}
 		return result, errors.Join(terminalBindingError(terminal), pendingError(r))
 	}
+	if r.protocolFault && r.revision == "" && r.pending != 0 {
+		// A first publication IG committed with a protocol fault: neither
+		// resumed (IG has nothing pending) nor superseded, and the record
+		// is not stopped (R6): unconfirmed until the container restarts.
+		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errFirstPublicationFault
+	}
 	if r.pending != 0 && r.pendingRevision != plan.Revision && r.instance.Generation() != r.pending {
 		// An uncommitted candidate is not authority to publish a now-superseded
 		// revision. Abort its staging before considering the current request.
@@ -371,8 +458,13 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		if !ok {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, fmt.Errorf("superseded pending publication cannot be safely aborted")
 		}
-		if err := b.beforeNativeChange(ctx, r); err != nil {
+		// A switch plan (Plan.ExecClassChange) keeps the Strict handover
+		// (beforeNativeUpdate): the aborted publication's outcome is
+		// unknown, and a refence would deny every exec until the weaken.
+		if d, err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
+		} else {
+			dropped = dropped || d
 		}
 		if err := aborter.AbortPending(ctx); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
@@ -388,8 +480,18 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		r.pendingRevision = ""
 	}
 	if r.pending != 0 {
-		if err := b.beforeNativeChange(ctx, r); err != nil {
+		// The pending publication is plan's (the superseded one was
+		// aborted above): resuming a switch keeps the Strict handover. The
+		// guard follows the pending publication's intent, which a
+		// same-revision plan may not carry.
+		plan.ExecClassChange = r.pendingClassChange
+		if d, err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
+		} else if dropped = dropped || d; d && plan.ExecClassChange {
+			// The guard refenced the child: the pending publication
+			// carries the intent, and IG could switch the route to Audit
+			// next to a child bound to no route. Refused, not resumed.
+			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errClassChangeHandoverDropped
 		}
 		publication, err := r.instance.Resume(ctx)
 		if e := b.publication(r, publication); e != nil {
@@ -451,6 +553,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 			return result, err
 		}
 		r.lease, r.catalog, r.pending, r.pendingRevision, r.pendingPolicies = lease, catalog, generation, plan.Revision, planPolicies(plan)
+		r.pendingAudit = sandboxpolicy.ExecPlanAuditOnly(plan)
 		// Acquisition is synchronous during Start. Ownership transfers exactly once;
 		// a failure before Acquire leaves the lease here for ordered cleanup.
 		acquire := func(ctx context.Context) (fullruntime.BindingLease, error) {
@@ -489,8 +592,13 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		publication, e := r.instance.Activate(ctx)
 		err = errors.Join(e, b.publication(r, publication))
 	} else {
-		if err := b.beforeNativeChange(ctx, r); err != nil {
+		if d, err := b.beforeNativeUpdate(ctx, r, plan); err != nil {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
+		} else if dropped = dropped || d; d {
+			// The guard refenced the child: never ask IG for the class
+			// change next to a child bound to no route. Without the
+			// intent IG refuses Strict to Audit and the route stays.
+			plan.ExecClassChange = false
 		}
 		if err = r.catalog.Stage(generation, plan, program); err != nil {
 			return result, err
@@ -498,6 +606,8 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		r.pending = generation
 		r.pendingRevision = plan.Revision
 		r.pendingPolicies = planPolicies(plan)
+		r.pendingAudit = sandboxpolicy.ExecPlanAuditOnly(plan)
+		r.pendingClassChange = plan.ExecClassChange
 		var publication fullruntime.PublicationResult
 		var e error
 		if updater, ok := r.instance.(FullPlanUpdater); ok {
@@ -529,22 +639,74 @@ func fullTerminal(instance FullInstance) (bool, error) {
 
 func pendingError(r *fullRecord) error {
 	if r.pending != 0 {
-		return fmt.Errorf("full publication %d requires finalization", r.pending)
+		return fmt.Errorf("full publication %d requires finalization: %w", r.pending, sandboxpolicy.ErrPublicationPending)
 	}
 	return nil
 }
+
+// errFirstPublicationFault: IG committed a binding's first publication and
+// node-agent saw a protocol fault. The route IG runs is kept (stopping the
+// record would withdraw it, and IG refuses the cgroup's rebind), its
+// publication stays pending, and the binding is unconfirmed for the
+// record's life: nothing is resumed or published until the container
+// restarts.
+var errFirstPublicationFault = errors.New("the binding's first publication committed in IG with a protocol fault: it stays unconfirmed until the container restarts")
+
+// settleCatalog, after IG committed an update with a protocol fault, leaves
+// nothing pending, so the next publication can stage. known: IG committed
+// r.pending's plan, so its provenance is committed (never Abort a committed
+// publication); after a generation mismatch which plan IG committed is
+// unknown, so nothing is committed. Any generation still pending is
+// dropped. A first publication is never settled (errFirstPublicationFault).
+func (r *fullRecord) settleCatalog(known bool) error {
+	var err error
+	if known {
+		err = r.catalog.Commit(r.pending)
+	}
+	if g := r.catalog.Pending(); g != 0 {
+		err = errors.Join(err, r.catalog.Abort(g))
+	}
+	r.pending, r.pendingRevision = 0, ""
+	return err
+}
+
 func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult) (err error) {
 	defer func() {
 		if err != nil {
 			r.protocolFault = true
 		}
 	}()
+	b.mu.Lock()
+	recorder, _ := b.nativeChangeGuard.(NativeClassRecorder)
+	b.mu.Unlock()
 	if p.Committed {
+		// IG committed: the fence learns the route's class before any
+		// protocol-fault return below, or it would refence a Strict child
+		// next to a route that may run Audit (R1). A fault latches
+		// protocolFault (unconfirmed for the record's life); nothing stays
+		// pending for a Resume that IG would refuse ("nothing pending").
 		if p.Generation != r.pending || r.instance.Generation() != r.pending {
-			return fmt.Errorf("native publication generation mismatch")
+			// Which plan IG committed is unknown.
+			if recorder != nil && r.pendingAudit {
+				recorder.NativeOutcomeUnknown(r.binding)
+			}
+			err := fmt.Errorf("native publication generation mismatch")
+			if r.revision == "" {
+				return errors.Join(err, errFirstPublicationFault)
+			}
+			if r.instance.PendingGeneration() == 0 {
+				err = errors.Join(err, r.settleCatalog(false))
+			}
+			return err
+		}
+		if recorder != nil {
+			recorder.NativeCommitted(r.binding, r.pendingAudit)
 		}
 		if err := r.catalog.Commit(r.pending); err != nil {
-			return err
+			if r.revision == "" {
+				return errors.Join(err, errFirstPublicationFault)
+			}
+			return errors.Join(err, r.settleCatalog(true))
 		}
 		r.revision = r.pendingRevision
 		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance})
@@ -559,6 +721,8 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 		r.pendingRevision = ""
 	} else if r.instance.PendingGeneration() != r.pending {
 		return fmt.Errorf("native pending generation mismatch")
+	} else if r.pendingAudit && recorder != nil {
+		recorder.NativeOutcomeUnknown(r.binding)
 	}
 	return nil
 }
