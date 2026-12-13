@@ -592,3 +592,61 @@ func TestExecFenceGateWithdrawalPendingSurvivesHeldExecPlan(t *testing.T) {
 		t.Fatalf("binding confirmed with its exec withdrawal pending and the exec plan held: %+v", old)
 	}
 }
+
+// A tombstone with a pending fence Off step on a container that is still
+// live and that a replacement exec policy selects: the census classifies the
+// container for the replacement, so the Off step is superseded and dropped.
+// The tombstone clears, the replacement publishes, and the tombstone never
+// withdraws the replacement's plan. Both orders: the replacement arrives
+// after the census recovers, or while it is still held (SUB-10631 owner
+// comment and review at 73165b90).
+func TestExecFencePendingOffStepSupersededByReplacement(t *testing.T) {
+	for _, tc := range []string{"census recovered first", "replacement while held"} {
+		t.Run(tc, func(t *testing.T) {
+			c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"), networkOnlyPolicy("net"))
+			probe.inherited = true
+			b := binding()
+			key := bindingKey(b)
+			if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+				t.Fatal(err)
+			}
+			deletePolicy(t, client, "exec")
+			invalid := httpOnlyPolicy("http")
+			invalid.Spec.Mode = "bogus"
+			updatePolicy(t, client, invalid)
+			probe.withdrawnError = errors.New("fence busy")
+			_ = c.Refresh(t.Context(), readBindings(b))
+			deletePolicy(t, client, "http")
+			deletePolicy(t, client, "net")
+			probe.prepareError = errors.New("census failed")
+			_ = c.Refresh(t.Context(), readBindings(b))
+			if !c.withdrawals[key].fenceWithdrawPending {
+				t.Fatalf("no pending fence step: %+v", c.withdrawals)
+			}
+			// From here the probe refuses a withdrawal step of a binding the
+			// census does not classify Off, as ExecFenceManager.withdrawal.
+			probe.withdrawnError, probe.requireOff = nil, true
+			if tc == "census recovered first" {
+				probe.prepareError = nil
+			}
+			createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
+			_ = c.Refresh(t.Context(), readBindings(b))
+			probe.prepareError = nil
+			withdrawals := execBackend.withdrawals
+			for i := 0; i < 3; i++ {
+				if err := c.Refresh(t.Context(), readBindings(b)); err != nil && i > 0 {
+					t.Fatalf("refresh %d: %v", i, err)
+				}
+			}
+			if _, pending := c.withdrawals[key]; pending {
+				t.Fatalf("tombstone kept: %+v", c.withdrawals)
+			}
+			if got := execBackend.plans[key]; got.Revision == "" || got.Revision != c.execPlan(c.active[key].plan).Revision {
+				t.Fatalf("replacement not published: exec runs %+v, active %+v", got, c.active[key])
+			}
+			if execBackend.withdrawals != withdrawals || c.active[key].protectionUnconfirmed {
+				t.Fatalf("replacement withdrawn again or unconfirmed: %d -> %d exec withdrawals, %+v", withdrawals, execBackend.withdrawals, c.active[key])
+			}
+		})
+	}
+}

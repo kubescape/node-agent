@@ -108,6 +108,10 @@ type installed struct {
 	// exec route (an empty exec plan where a route ran) failed; the next
 	// replace runs it again, and the binding stays unconfirmed until then.
 	execWithdrawPending bool
+	// fenceOnly (a tombstone): its backend withdrawal committed cleanly;
+	// only the fence step is left, so a retry never withdraws the key again
+	// (the key may hold a plan published after it).
+	fenceOnly bool
 }
 
 type Controller struct {
@@ -1539,7 +1543,14 @@ func (c *Controller) reconcile(ctx context.Context) error {
 
 	// Finish committed removals before admitting a new plan for the same identity.
 	// Tombstones are cleanup ownership only, never evidence of active protection.
-	for _, old := range c.withdrawals {
+	for key, old := range c.withdrawals {
+		if p, live := prepared[key]; live && old.fenceWithdrawPending && !(p.err == nil && (p.noExec() || c.execPlan(p.plan).Revision == "")) {
+			// The census classifies the live container for an exec plan
+			// again (a replacement policy), never Off: the old Off step is
+			// superseded (Withdrawn would refuse it on every retry), and the
+			// replacement's own fence handover decides the child.
+			old.fenceWithdrawPending, old.execWithdrawPending = false, false
+		}
 		if err := c.withdraw(ctx, old); err != nil {
 			failures = append(failures, err)
 			for _, p := range old.plan.Policies {
@@ -2294,6 +2305,7 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 		// The route went with the gate; its fence step did not: the
 		// tombstone retries it (withdrawSealed) once the census allows.
 		old.fenceWithdrawPending, old.execWithdrawPending = true, false
+		old.fenceOnly = err == nil
 		err = errors.Join(err, errExecWithdrawPending)
 	}
 	if err != nil {
@@ -2324,7 +2336,14 @@ func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicit
 	_, live := c.bindings[key]
 	old.fenceWithdrawPending = live && (old.fenceWithdrawPending || old.execWithdrawPending)
 	old.execWithdrawPending = false
-	result, err := c.backend.Withdraw(ctx, old.binding)
+	var result WithdrawResult
+	var err error
+	if old.fenceOnly {
+		result = WithdrawResult{Committed: true}
+	} else {
+		result, err = c.backend.Withdraw(ctx, old.binding)
+	}
+	backendErr := err
 	if result.Committed {
 		// A tombstone keeps the removal intent until the fence withdrawal
 		// completes (a retry runs without explicit intent).
@@ -2333,8 +2352,11 @@ func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicit
 			old.fenceWithdrawPending = fenceErr != nil
 			err = errors.Join(err, fenceErr)
 		}
-		delete(c.active, key)
+		if !old.fenceOnly {
+			delete(c.active, key)
+		}
 		if err != nil {
+			old.fenceOnly = backendErr == nil
 			c.withdrawals[key] = old
 			return &withdrawalCleanupError{err}
 		}
