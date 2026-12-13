@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -72,7 +73,34 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	// mappingsUnjudged: bindings whose exec section runs without the
 	// executable-mapping gate (no image index).
 	mappingsUnjudged := 0
+	// weakenPending: bindings whose Strict to Audit switch committed with
+	// the fence weaken step pending (the Audit route enforces), counted only
+	// when this policy's exec section is on that route: the exec policies
+	// exec committed (committedExec, R5), not the plan, which after a split
+	// names the exec policy that did not commit. Another section of the
+	// binding does not wait for the fence. The mapping gate is the exec
+	// route's too.
+	weakenPending, weakenCauses := 0, []string(nil)
+	// weakenUnconfirmed: a binding with the weaken pending is unconfirmed
+	// now (its handover may be gone): the note keeps its cause but not the
+	// Audit claim (auditClaimPhrase).
+	weakenUnconfirmed := false
 	for _, installed := range c.active {
+		onExecRoute := slices.ContainsFunc(installed.committedExec(), func(compiled CompiledPolicy) bool {
+			return compiled.Identity.UID == p.identity.UID
+		})
+		// A binding that ended with the weaken pending reports that instead
+		// (execSwitchEndedMessage): nothing there is enforced or retried.
+		if installed.execWeakenPending && onExecRoute && !c.execSwitches[bindingKey(installed.binding)].ended {
+			weakenPending++
+			weakenUnconfirmed = weakenUnconfirmed || installed.protectionUnconfirmed
+			if !slices.Contains(weakenCauses, installed.execWeakenCause) {
+				weakenCauses = append(weakenCauses, installed.execWeakenCause)
+			}
+		}
+		if installed.execMappingsNotEnforceable && onExecRoute {
+			mappingsUnjudged++
+		}
 		for _, compiled := range installed.plan.Policies {
 			if compiled.Identity.UID != p.identity.UID {
 				continue
@@ -80,17 +108,22 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			if installed.ioUringHeld {
 				ioUringHeld++
 			}
-			if installed.execMappingsNotEnforceable {
-				mappingsUnjudged++
-			}
 			if installed.protectionUnconfirmed {
 				unconfirmed = true
-				unconfirmedOther = unconfirmedOther || !installed.execKeepsAudit
+				unconfirmedOther = unconfirmedOther || !installed.execKeepsAudit && !installed.execKeepsStrict
 				continue
 			}
 			count(compiled, "exact")
 		}
 	}
+	// Sorted: c.active is a map, and a reordered status error reads as a
+	// change (statusWriteDue) and rewrites the status at every refresh.
+	slices.Sort(weakenCauses)
+	// weakenInMessage: the failure branch put the weaken note (no claim)
+	// in the message; an override that replaces the message clears it, and
+	// the note is added after the last override (with the claim only when
+	// the final Ready is True and the handover confirmed).
+	weakenInMessage := false
 	// Pod cgroup bindings enforce too, even when no container binding does,
 	// but only where the witness counters confirm it.
 	if reporter, ok := c.backend.(PodPlanReporter); ok {
@@ -186,6 +219,10 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		status.AppliedGeneration = 0
 		failure = errors.Join(failure, kernelRuntime)
 	}
+	if weakenPending > 0 {
+		// The generation is applied only once its fence step is done.
+		status.AppliedGeneration = 0
+	}
 	var uncertain *protectionError
 	unconfirmed = unconfirmed || errors.As(failure, &uncertain)
 	// An unreadable witness counter, and nothing else, leaves the protection
@@ -271,31 +308,67 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		if r, m, ok := unavailableReason(kernelRuntime); ok {
 			reason, message, stale = r, m+"; bindings are unprotected", true
 		}
-		status.Error, status.Truncated = boundedText(stableErrorText(failure), api.MaxStatusErrorLength)
+		// The weaken causes too: the message may drop a weaken note under
+		// "+N more" (composeStatusTail), and only the installed record
+		// holds its cause.
+		causes := []error{failure}
+		for _, cause := range weakenCauses {
+			if cause != "" {
+				causes = append(causes, errors.New(cause))
+			}
+		}
+		status.Error, status.Truncated = boundedText(stableErrorText(errors.Join(causes...)), api.MaxStatusErrorLength)
 		// Audit to Strict refused on running containers: they keep their
 		// last-good Audit exec route until they restart. The reason names
 		// it in place of the generic NotReady, and of ProtectionUnconfirmed
 		// only when the refusal is its sole cause (a held exec section is
 		// never confirmed, so the refusal alone makes the binding
 		// unconfirmed): no other unconfirmed binding, section or pod binding
-		// of the policy. The message keeps what it said so far, and the
-		// refusal is added like keeps-Strict below. A node-wide cause, a
-		// refused section, the kernel runtime check and an unreadable witness
-		// keep their reason. Ready stays False: the Strict plan is not
-		// enforced.
-		if kept, lost := countKeepsAudit(failure); kept+lost > 0 {
+		// of the policy. A node-wide cause, a refused section, the kernel
+		// runtime check and an unreadable witness keep their reason. Ready
+		// stays False: the Strict plan is not enforced. The refusal is added
+		// to the message like keeps-Strict below, after the switch message
+		// and the weaken note, so the bound never cuts it.
+		kept, lost := countKeepsAudit(failure)
+		if kept+lost > 0 {
 			// A kept route that failed attestation, or no committed route,
 			// is not confirmed: its policy stays ProtectionUnconfirmed.
 			onlyRefusal := !unconfirmedOther && !podFaulted && protectionKeepsAuditOnly(failure)
 			if lost == 0 && (reason == "NotReady" || reason == "ProtectionUnconfirmed" && onlyRefusal) {
 				reason = ExecModeSwitchRestartRequired
 			}
-			refusal := keepsAuditStatusMessage(kept, lost)
-			head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(refusal)-2))
-			if message = refusal; head != "" {
-				message = head + "; " + refusal
+		}
+		// Live exec mode switch (Strict to Audit): the highest switch
+		// reason replaces NotReady and a lower switch reason
+		// (ExecModeSwitchRestartRequired ranks between Interrupted and
+		// Draining); Interrupted also replaces ProtectionUnconfirmed when
+		// every unconfirmed binding of the policy is one the fence keeps
+		// Strict over no route of this agent. A node-wide cause, a refused
+		// section, the kernel runtime check and an unreadable witness keep
+		// their reason.
+		// The switch parts, the weaken note and the refusals are appended
+		// once, within one budget (composeStatusTail): the refusals whole,
+		// every cause cut to its share, none dropped (R7).
+		var tail []statusPart
+		var refusals []string
+		if switchReason, switchParts := execSwitchParts(failure); switchReason != "" {
+			onlyKeepsStrict := !unconfirmedOther && !podFaulted && protectionKeepsStrictOnly(failure)
+			switch {
+			case reason == "NotReady",
+				execSwitchRank(reason) > 0 && execSwitchRank(switchReason) > execSwitchRank(reason),
+				reason == "ProtectionUnconfirmed" && switchReason == ExecModeSwitchInterrupted && onlyKeepsStrict:
+				reason = switchReason
 			}
-			status.Truncated = status.Truncated || cut
+			tail = append(tail, switchParts...)
+		}
+		if weakenPending > 0 {
+			// Not Ready: no current evidence confirms the handover, so the
+			// note keeps the pending weaken and its cause, not the claim.
+			tail = append(tail, execWeakenPart(weakenPending, weakenCauses, false))
+			weakenInMessage = true
+		}
+		if kept+lost > 0 {
+			refusals = append(refusals, keepsAuditStatusMessage(kept, lost))
 		}
 		// Strict to Audit refused: say, over every binding of the policy,
 		// whether the Strict route still enforces or, owned by no one, the
@@ -305,12 +378,16 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// stay visible. The diagnostic bound cuts from the end: the other
 		// cause is shortened, never the refusal.
 		if owned, unowned, unknown := countKeepsStrict(failure); owned+unowned+unknown > 0 {
-			refusal := keepsStrictMessage(owned, unowned, unknown)
-			head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(refusal)-2))
-			if message = refusal; head != "" {
-				message = head + "; " + refusal
-			}
-			status.Truncated = status.Truncated || cut
+			// First: the deny-all refusal is the most serious claim (R7);
+			// if both refusals exceed the bound, the keeps-Audit one is cut.
+			refusals = append([]string{keepsStrictMessage(owned, unowned, unknown)}, refusals...)
+		}
+		if len(tail)+len(refusals) > 0 {
+			// The message before the tail is cut first.
+			composed, composedCut := composeStatusTail(tail, refusals)
+			var cut bool
+			message, cut = appendBounded(message, composed)
+			status.Truncated = status.Truncated || cut || composedCut
 		}
 	} else if r, m := notReady(network, file, p.identityStatus.NotReady); r != "" {
 		// The policy enforces, with degraded defaults (see Degraded).
@@ -332,6 +409,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	if ready == metav1.ConditionTrue && adoption.linkErr != nil {
 		ready, reason = metav1.ConditionUnknown, "AdoptedLinkMissing"
 		message = "A pinned link of the previous node-agent run no longer runs its program: " + adoption.linkErr.Error()
+		weakenInMessage = false
 	}
 	// A known rate breach wins over an unreadable witness. Keep other
 	// readiness reasons and report recent activity separately in Degraded.
@@ -342,11 +420,49 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			switch {
 			case rep.NotReady && (ready == metav1.ConditionTrue || reason == "WitnessUnknown"):
 				ready, reason, message = metav1.ConditionFalse, "FailClosedRate", "Fail-closed rate above the threshold: "+rep.Message
+				weakenInMessage = false
 			case rep.Unknown != nil && ready == metav1.ConditionTrue:
 				ready, reason = metav1.ConditionUnknown, "WitnessUnknown"
 				message = "Enforcement counters cannot be read; protection is unknown: " + rep.Unknown.Error()
+				weakenInMessage = false
 			}
 		}
+	}
+	if weakenPending > 0 && !weakenInMessage {
+		// After every readiness override: the pending weaken and its cause
+		// always; "the Audit exec policy is enforced" only when the final
+		// Ready is True (R3's exception) and no binding with the weaken
+		// pending is unconfirmed now. The message before the note comes
+		// first (the most serious claim, R7); it is cut only so the note
+		// fits as composed alone (its causes already bounded), e.g. after
+		// an override's long error. The status error carries every weaken
+		// cause on this path too.
+		part := execWeakenPart(weakenPending, weakenCauses, ready == metav1.ConditionTrue && !weakenUnconfirmed)
+		alone, _ := composeStatusTail([]statusPart{part}, nil)
+		// composeStatusTail counts a separator after the refusal and
+		// one before the part.
+		room := api.MaxStatusDiagnosticLength - utf8.RuneCountInString(alone) - 2*len("; ")
+		var cutMessage bool
+		message, cutMessage = boundedText(message, max(0, room))
+		status.Truncated = status.Truncated || cutMessage
+		causes := []string{}
+		if status.Error != "" {
+			causes = append(causes, status.Error)
+		}
+		for _, cause := range weakenCauses {
+			if cause != "" && !strings.Contains(status.Error, cause) {
+				causes = append(causes, cause)
+			}
+		}
+		var errCut bool
+		status.Error, errCut = boundedText(strings.Join(causes, "\n"), api.MaxStatusErrorLength)
+		status.Truncated = status.Truncated || errCut
+		composed, cut := composeStatusTail([]statusPart{part}, []string{message})
+		if message == "" {
+			composed, cut = composeStatusTail([]statusPart{part}, nil)
+		}
+		message = composed
+		status.Truncated = status.Truncated || cut
 	}
 	if adoption.degraded {
 		// Past the deadline Degraded is True. Its reason is the deadline,
@@ -544,6 +660,18 @@ func notReady(network, file *NetworkReport, identity string) (string, string) {
 		return "", ""
 	}
 	return reason, "A " + strings.Join(parts, "; a ") + "; see degraded and the NotEnforced conditions"
+}
+
+// appendBounded appends part to message ("; " between them) within the
+// status diagnostic bound: part is bounded first, then message is cut from
+// its end to make room, so part stays visible. cut reports either cut.
+func appendBounded(message, part string) (string, bool) {
+	part, cutPart := boundedText(part, api.MaxStatusDiagnosticLength)
+	head, cut := boundedText(message, max(0, api.MaxStatusDiagnosticLength-utf8.RuneCountInString(part)-2))
+	if head == "" {
+		return part, cut || cutPart
+	}
+	return head + "; " + part, cut || cutPart
 }
 
 func boundedText(value string, limit int) (string, bool) {

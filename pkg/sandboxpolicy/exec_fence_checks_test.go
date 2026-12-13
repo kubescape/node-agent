@@ -399,7 +399,8 @@ func TestExecFenceFailedStrengtheningKeepsStrictStatus(t *testing.T) {
 
 // The keeps-Strict refusal adds to another cause's message, never replaces
 // it: unconfirmed protection, pending containers, a withdrawal cleanup and a
-// node-wide unavailability keep their reason and message.
+// node-wide unavailability keep their message, and their reason except the
+// generic NotReady.
 func TestExecFenceKeepsStrictAddsToOtherCauses(t *testing.T) {
 	other := binding()
 	other.ContainerID, other.CgroupID, other.PodUID = "other", 13, "other-pod"
@@ -411,7 +412,11 @@ func TestExecFenceKeepsStrictAddsToOtherCauses(t *testing.T) {
 		{"unconfirmed", "ProtectionUnconfirmed", "other bindings may be unprotected",
 			func(_ *Controller, backend *fakeBackend) { backend.protectionUnconfirmed = true },
 			readBindings(binding(), other)},
-		{"pending", "NotReady", "live container(s) selected by policies on this node are not yet bound",
+		// Pending containers keep the generic reason NotReady, which a
+		// Strict to Audit refusal on a node that cannot switch a running
+		// container names (ExecModeSwitchUnsupported); the message keeps
+		// both.
+		{"pending", ExecModeSwitchUnsupported, "live container(s) selected by policies on this node are not yet bound",
 			func(*Controller, *fakeBackend) {},
 			func(context.Context, func(Binding) bool) ([]Binding, error) {
 				return []Binding{binding(), other}, &BindingPendingError{Containers: 1}

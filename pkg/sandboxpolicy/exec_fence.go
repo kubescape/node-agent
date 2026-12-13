@@ -222,7 +222,7 @@ type keepsStrictError struct {
 const (
 	keepsStrictOwnedMessage   = "Strict policy kept: the exec restart fence refuses Strict to Audit for a live container until it restarts; this agent keeps the last-good Strict exec route, which serves while it attests"
 	keepsStrictUnownedMessage = "Strict to Audit refused for a live container, and no Strict exec route of this agent serves it: the exec restart fence denies every exec in the container until it restarts"
-	keepsStrictUnknownMessage = "Strict to Audit refused for a live container whose exec protection is unknown: its Strict exec route failed attestation and could not be refenced, or the exec restart fence could not be read"
+	keepsStrictUnknownMessage = "Strict to Audit refused for a live container whose exec protection is unknown: its Strict exec route failed attestation and could not be refenced, or its fence or route class is unknown"
 )
 
 func (e *keepsStrictError) Error() string {
@@ -281,7 +281,7 @@ func keepsStrictMessage(owned, unowned, unknown int) string {
 	case unknown == 1:
 		unknownPart = keepsStrictUnknownMessage
 	case unknown > 1:
-		unknownPart = fmt.Sprintf("Strict to Audit refused for %d live containers whose exec protection is unknown: their Strict exec routes failed attestation and could not be refenced, or the exec restart fence could not be read", unknown)
+		unknownPart = fmt.Sprintf("Strict to Audit refused for %d live containers whose exec protection is unknown: their Strict exec routes failed attestation and could not be refenced, or their fence or route class is unknown", unknown)
 	}
 	if owned+unowned == 0 {
 		return unknownPart

@@ -122,6 +122,9 @@ var errSharedQualificationOnly = fmt.Errorf("shared node engine is qualification
 // SharedEngineConfig is administrator configuration, never policy input.
 type SharedEngineConfig struct {
 	Profile fullruntime.SharedProfile
+	// classChange: the image advertises the live class change (read at
+	// selection, sharedImageClassChange).
+	classChange bool
 	// Image names the trusted shared image in Store (an explicit OCI target
 	// is pretrusted by IG, not signature-verified here; the product start
 	// also binds its manifest digest).
@@ -136,8 +139,21 @@ type SharedEngineConfig struct {
 	RevisionDrainTimeout         time.Duration
 }
 
+// SharedRevisionDrainTimeout is IG's revision drain bound (SharedNodeConfig
+// RevisionDrainTimeout) when SharedEngineConfig leaves it 0. It stays below
+// FullOperationTimeout, which bounds a live route's Replace: with IG's
+// default (10 s) the context ended the drain wait first, so a busy Strict to
+// Audit switch failed with the context error and a publication pending
+// finalization instead of ErrSharedRevisionDraining
+// (ExecModeSwitchDraining). It also bounds how long one draining binding
+// holds the controller's lock per refresh.
+const SharedRevisionDrainTimeout = 3 * time.Second
+
 func (c SharedEngineConfig) nodeConfig() fullruntime.SharedNodeConfig {
 	n := fullruntime.SharedNodeConfig{Profile: c.Profile, ABI3Development: true, Image: c.Image, FailClosedPollInterval: c.FailClosedPollInterval, RevisionDrainTimeout: c.RevisionDrainTimeout, ContainerdAddress: c.ContainerdAddress, ImageProcRoot: c.ImageProcRoot, ImageHostRoot: c.ImageHostRoot}
+	if n.RevisionDrainTimeout == 0 {
+		n.RevisionDrainTimeout = SharedRevisionDrainTimeout
+	}
 	if n.ImageProcRoot == "" {
 		n.ImageProcRoot = SharedDefaultImageProcRoot
 	}
@@ -218,6 +234,14 @@ type SharedEngine struct {
 	attachReported   time.Time
 	attachSuppressed uint64
 
+	// classChange is IG's live class-change surface (sharedClassChange);
+	// set at construction.
+	classChange sharedClassChange
+	// imageClassChange: the product image advertises the class change
+	// (read at agent start); nodeClassChange answers with it until the
+	// node starts.
+	imageClassChange bool
+
 	// unavailable is the product start's refusal at agent start (kernel or
 	// image selection, manifest binding, profile): nothing ever starts and
 	// health reports it. Set only at construction.
@@ -254,7 +278,9 @@ var _ sharedAuditFaultEngine = (*SharedEngine)(nil)
 func (e *SharedEngine) decodesSharedAuditFaults() bool { return true }
 
 func newSharedEngine(mode sharedEngineMode, start func(context.Context) (sharedNode, error), onError func(error)) *SharedEngine {
-	return &SharedEngine{mode: mode, start: start, onError: onError, instances: map[*sharedInstance]struct{}{}, cgroups: map[uint64]*sharedInstance{}, retired: map[retiredScope]struct{}{}, now: time.Now}
+	e := &SharedEngine{mode: mode, start: start, onError: onError, instances: map[*sharedInstance]struct{}{}, cgroups: map[uint64]*sharedInstance{}, retired: map[retiredScope]struct{}{}, now: time.Now}
+	e.classChange = nodeClassChange{engine: e}
+	return e
 }
 
 func (e *SharedEngine) report(err error) {
@@ -922,8 +948,118 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 // publishLocked compiles plan's single policy through IG at the route's next
 // generation, checks that its matched-rule mapping equals the backend's
 // provenance for program, stages route->backend generation and publishes.
-// A stale compilation is dropped and recompiled (bounded). Publication is
-// all-or-nothing: nothing ever remains pending.
+// A stale compilation is dropped and recompiled (bounded).
+//
+// Every cell keeps the live switch invariants R1 to R7
+// (docs/features/sandbox-policy.md, "Live switch invariants"), checked by
+// TestPublicationInvariants here and TestInvariants in the controller.
+//
+// Publication table. One attempt's outcome:
+//   - committed: PublishCompiled succeeded.
+//   - definite: refused before any commit (a stale compilation, any
+//     ErrSharedRetryableRefusal, a drain included, the mapping gate's
+//     image-index refusal, a compile or admission error). IG discarded
+//     the staged object.
+//   - unknown: any other error (ErrSharedPublishUnknown, or a context that
+//     ended while IG ran an accepted command, after which IG's own record
+//     can be wrong).
+//   - terminal: sharedTerminal; endLocked ends the binding.
+//
+// Context: first (no live route, i.generation 0, nothing pending), update
+// (live route, nothing pending), resume (i.pending set on entry: Resume of
+// an unknown outcome, the same plan and program), abort (FullBackend drops
+// a superseded pending publication before publishing another plan).
+//
+//	outcome    context     pending / staging                   catalog  custody (fence)        status
+//	committed  any         cleared; route committed            Commit   class of the plan,     per commit; VerifyAndMove
+//	                                                                     maybeAudit cleared     hands back or weakens. Ready
+//	                                                                                            requires a successful
+//	                                                                                            attestation of the committed
+//	                                                                                            route: a switch whose route
+//	                                                                                            fails it keeps the handover
+//	                                                                                            (no refence) and is
+//	                                                                                            ProtectionUnconfirmed; only a
+//	                                                                                            weaken that fails after it is
+//	                                                                                            a pending weaken (Ready)
+//	definite   update      cleared; attempt unstaged           Abort    unchanged              switch: ExecModeSwitching or
+//	                                                                                            Draining (handover kept, last-
+//	                                                                                            good Strict true); otherwise
+//	                                                                                            ProtectionUnconfirmed (refenced)
+//	definite   update      as above                            Abort    unchanged (maybeAudit  the switch's unknown status
+//	 after abort of an                                                  stays)                 (no Strict claim): only a
+//	 unknown switch                                                                            commit resolves it
+//	definite   first,      this attempt (kept so the binding   pending  unchanged              pending (ErrPublicationPending),
+//	 retryable (drain      is not stopped: IG refuses a                                        ProtectionUnconfirmed (no route
+//	 included), or stale   rebind); each refresh resumes it                                    commits yet: Check fails), with
+//	 after SharedPublish-  (SharedPublishAttempts attempts)                                    the cause
+//	 Attempts
+//	definite   first,      nothing pending: FullBackend stops  -        unchanged              the error; IG latches the
+//	 other (compile,       the binding (IG withdraws the                                       withdrawn cgroup, so the next
+//	 admission,            cgroup)                                                             bind is ExecBindingTerminalError
+//	 provenance,                                                                               for the container's life (no
+//	 registerScope)                                                                            switch: nothing live to switch)
+//	definite   resume      the earlier unknown stays, its      pending  unchanged (maybeAudit  as unknown: this refusal does
+//	                       staging kept; attempt unstaged               stays)                 not resolve the earlier outcome
+//	unknown    any         this attempt; earlier staging kept  pending  Audit plan: maybeAudit switch: unknown, no Strict
+//	                       (bounded by stage's eviction)                (NativeOutcomeUnknown) claim; otherwise
+//	                                                                                            ProtectionUnconfirmed (refenced,
+//	                                                                                            or first: nothing committed)
+//	-          abort       dropped (AbortPending)              Abort    maybeAudit stays: the  guard of the new plan (a switch
+//	                                                                     outcome stays unknown  keeps the handover)
+//
+// Check rows (FullBackend's deferred Check after the attempt; controller):
+//
+//	outcome                    controller                          fence
+//	committed, Check failed    ProtectionUnconfirmed; the fence    the controller's refence is
+//	(lost reply, protocol      step did not run, so a switch keeps refused while the route may be
+//	fault)                     its intent (FencePending) and       Audit over a Strict child (R1)
+//	                           retries the weaken
+//	committed in IG, protocol  not Committed, ProtectionUnconfirmed  told before the fault return
+//	fault in node-agent        (protocolFault latches for the     (FullBackend.publication):
+//	(publication's generation  record's life); nothing stays      NativeCommitted, or for a
+//	or catalog check)          pending for a Resume                generation mismatch
+//	                                                               NativeOutcomeUnknown (Audit
+//	                                                               plan); the refence is refused
+//	unknown switch, then an    the fence refuses the Strict plan  maybeAudit stays; the pending
+//	edit back to Strict        (keeps-Audit, disowned): the       publication is not finalized:
+//	                           unknown status (no Audit and no    an edit back to Audit resumes
+//	                           Strict claim)                      it, a restart ends it
+//	terminal (update or        the binding ends; a switch whose   no weaken: the fence step
+//	resume), after a committed weaken was pending reports the end  attests the live route first,
+//	switch, weaken pending     (execSwitchEndedMessage, not Ready  which IG withdrew; the child
+//	                           or "enforced"); its state stays    stays Strict until the
+//	                           until the binding goes             container restarts
+//	terminal, otherwise        the switch state ends, no reason   unchanged
+//	                           or metric
+//	unknown, unconfirmed       the unknown status (no Strict       as above
+//	                           claim), intent kept
+//
+// Any known commit without the intent clears the switch state (R5), and a
+// switch refusal over a binding left unconfirmed by an earlier refresh
+// claims no Strict route (R4).
+//
+// Guard rows (FullBackend, before any attempt; R1, R2):
+//
+//	guard                       context        publication                         fence
+//	kept the handover           update/resume  with the intent (AllowClassChange)  handover kept
+//	dropped it (refenced)       update         without the intent: IG refuses the  refenced: ProtectionUnconfirmed
+//	                                           class change, the route stays
+//	dropped it (refenced)       resume         refused, not resumed (the pending   refenced: ProtectionUnconfirmed
+//	                                           publication carries the intent)
+//	refused (no prepared        any            none (ProtectionUnconfirmed)        no refence
+//	classification; the route
+//	may be Audit, R1)
+//
+// The fence column is FullBackend's: a guard that refenced the child for an
+// attempt that does not commit reports the binding unconfirmed. maybeAudit
+// (the route may run Audit) is cleared only by a commit, the one event that
+// tells the route's class: after an abort IG cannot tell node-agent whether
+// the dropped publication committed. A Strict plan meanwhile is refused like
+// over an Audit route (ExecModeSwitchRestartRequired), never refenced: the
+// same outcome as had the switch committed. The controller keeps the same
+// fact (execSwitch.mayBeAudit): it keeps the switch intent whatever the
+// selection says, and every non-commit status of that binding is the
+// unknown one, never a last-good Strict claim.
 func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.Plan, program *fullpolicy.KernelProgram) (fullruntime.PublicationResult, error) {
 	if i.removed {
 		return fullruntime.PublicationResult{}, fmt.Errorf("shared binding removed")
@@ -942,6 +1078,32 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	// enforceable.
 	wantGate := imageOnlyExec(input.Source)
 	input.ExecMap = fullruntime.SharedExecMap{Judge: wantGate}
+	// A Strict to Audit switch of the live route (the controller's intent,
+	// a capable product object, and the class IG froze is Strict): IG is
+	// asked to accept the class change. Without the intent or the
+	// capability IG refuses it as before (ErrSharedClassChange).
+	classChange := i.engine.classChange
+	switching := plan.ExecClassChange && classChange != nil && classChange.Supported() &&
+		sandboxpolicy.ExecPlanAuditOnly(plan) && !sandboxpolicy.ExecPlanAuditOnly(i.plan)
+	if switching {
+		// Never strictward (plan Audit-only, frozen class Strict), so IG never
+		// runs its census and ErrSharedClassChangeTainted cannot arrive.
+		classChange.Allow(&input)
+	}
+	// A resume republishes an unknown outcome: an attempt refused before its
+	// commit does not resolve that outcome (the earlier publication may have
+	// committed), so the earlier pending publication and its staging stay.
+	resuming := i.pending != 0
+	priorPending, priorRoute, priorPlan, priorProgram := i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram
+	notCommitted := func(route uint64) {
+		if !resuming || route != priorRoute {
+			i.unstage(route)
+		}
+		i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
+		if resuming {
+			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = priorPending, priorRoute, priorPlan, priorProgram
+		}
+	}
 	retriedGate := false
 	for attempt := 0; attempt < SharedPublishAttempts; attempt++ {
 		compiled, err := i.session.Compile(input)
@@ -949,6 +1111,9 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			if sharedTerminal(err) {
 				i.endLocked(0, err, plan)
 				return fullruntime.PublicationResult{}, terminalBindingError(err)
+			}
+			if switching && classChange.Draining(err) {
+				return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchDrainingError{Err: err}
 			}
 			if errors.Is(err, fullruntime.ErrSharedClassChange) && sandboxpolicy.ExecPlanAuditOnly(i.plan) && !sandboxpolicy.ExecPlanAuditOnly(plan) {
 				// Audit to Strict on the live route (its class is frozen
@@ -968,9 +1133,18 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		i.stage(compiled.Generation, header.Generation)
 		state, err := i.session.PublishCompiled(ctx, compiled)
 		if errors.Is(err, fullruntime.ErrSharedCompiledStale) {
+			if attempt == SharedPublishAttempts-1 && i.generation == 0 && !resuming {
+				// A first publication still stale after every attempt is
+				// kept pending like a retryable refusal (owner decision):
+				// with nothing pending the backend would stop the binding,
+				// and IG refuses the cgroup's rebind. Each refresh resumes
+				// it (SharedPublishAttempts attempts), and the binding is
+				// ProtectionUnconfirmed with this cause meanwhile.
+				i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = header.Generation, compiled.Generation, plan, program
+				return fullruntime.PublicationResult{}, fmt.Errorf("shared compilation stale after %d attempts: %w", SharedPublishAttempts, err)
+			}
 			// Refused before any command ran: nothing can be committed.
-			i.unstage(compiled.Generation)
-			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
+			notCommitted(compiled.Generation)
 			continue
 		}
 		if sharedTerminal(err) {
@@ -980,15 +1154,29 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			return fullruntime.PublicationResult{}, terminalBindingError(err)
 		}
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
-		if input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable) && !errors.As(err, &outcomeUnknown) {
-			// Refused before any command, or a kernel refusal that BPF
-			// undid: nothing was committed. An older unknown outcome is
-			// replaced by this publication, so its staging goes too.
-			i.unstage(compiled.Generation)
-			if i.pending != 0 && i.pendingRoute != compiled.Generation {
-				i.unstage(i.pendingRoute)
+		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))
+		gateRefused := input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable)
+		retryable := draining || errors.Is(err, fullruntime.ErrSharedRetryableRefusal)
+		if retryable && !gateRefused && (i.generation != 0 || resuming) && !errors.As(err, &outcomeUnknown) {
+			// A definite retryable refusal before its commit (a drain past
+			// the timeout, no free policy object, a RETRY command result):
+			// IG discarded the staged object. An update leaves nothing
+			// pending and the last-good route stays (a pending one would
+			// make the next Replace resume it); a resume keeps the earlier
+			// unknown outcome. A first publication (no live route, nothing
+			// pending) stays pending below: with nothing pending the
+			// backend would stop the binding, and IG refuses the rebind.
+			notCommitted(compiled.Generation)
+			if switching && draining {
+				return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchDrainingError{Err: err}
 			}
-			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
+			return fullruntime.PublicationResult{}, err
+		}
+		if gateRefused && !errors.As(err, &outcomeUnknown) {
+			// Refused before any command, or a kernel refusal that BPF
+			// undid: nothing of this attempt was committed. A resume keeps
+			// the earlier unknown outcome until an attempt commits.
+			notCommitted(compiled.Generation)
 			if errors.Is(err, fullruntime.ErrSharedRetryableRefusal) && !retriedGate {
 				// A transient kernel refusal: try the gate once more.
 				retriedGate = true
@@ -1047,6 +1235,11 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			}
 		}
 		i.epochs, i.routeEpochs = epochs, compiled.Epochs
+		if switching {
+			// IG froze the new class: later refusals (endLocked, the
+			// Audit to Strict refusal above) read it from i.plan.
+			i.plan = plan
+		}
 		return fullruntime.PublicationResult{Committed: true, Generation: header.Generation}, mismatch
 	}
 	return fullruntime.PublicationResult{}, fmt.Errorf("shared compilation stale after %d attempts: %w", SharedPublishAttempts, fullruntime.ErrSharedCompiledStale)
@@ -1503,6 +1696,8 @@ func (n *realSharedNode) Bind(ctx context.Context, c fullruntime.SharedBindingCo
 }
 
 func (n *realSharedNode) StopNode(ctx context.Context) error { return n.node.StopNode(ctx) }
+
+func (n *realSharedNode) SupportsClassChange() bool { return n.node.SupportsClassChange() }
 
 func (n *realSharedNode) Ready() error {
 	gc, err := n.context()

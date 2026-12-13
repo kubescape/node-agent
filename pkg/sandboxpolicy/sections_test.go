@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	filepolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_file/policy"
 	netpolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_network/policy"
@@ -1587,5 +1588,28 @@ func TestSectionBackendExecPlanBackFinishesCleanup(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// A plan with no exec plan before or after (http only) makes no exec call,
+// so its exec section reports nothing published (zero); an exec plan is
+// timed (SUB-10631 merge of #1283's exec timing).
+func TestSectionBackendNoExecPublishesNothing(t *testing.T) {
+	exec := &fakeBackend{plans: map[string]Plan{}}
+	s, _ := NewSectionBackend(exec, nil, nil)
+	at := time.Unix(0, 0)
+	s.now = func() time.Time { at = at.Add(time.Second); return at }
+	plan := func(policies ...CompiledPolicy) Plan { return Plan{Revision: digest(policies), Policies: policies} }
+	httpOnly := CompiledPolicy{Identity: PolicyIdentity{UID: "h"}, Revision: "h"}
+	b := Binding{ContainerID: "c"}
+	for i := 0; i < 2; i++ {
+		r, e, err := s.ReplaceExec(context.Background(), b, plan(httpOnly), nil)
+		if err != nil || !r.Committed || e.Published != 0 || exec.replacements != 0 || exec.withdrawals != 0 {
+			t.Fatalf("http only %d: %+v %+v %v, %d exec replacements, %d withdrawals", i, r, e, err, exec.replacements, exec.withdrawals)
+		}
+	}
+	execPolicy := CompiledPolicy{Identity: PolicyIdentity{UID: "e"}, Revision: "e", Exec: api.ExecSection{Default: api.ActionDeny}}
+	if _, e, err := s.ReplaceExec(context.Background(), b, plan(execPolicy, httpOnly), nil); err != nil || e.Published == 0 {
+		t.Fatalf("exec plan not timed: %+v %v", e, err)
 	}
 }

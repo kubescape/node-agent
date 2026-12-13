@@ -70,6 +70,9 @@ type Options struct {
 	ExecHoldGrace time.Duration
 	// Now returns the current time (nil: time.Now). Tests set it.
 	Now func() time.Time
+	// ExecModeSwitchMetrics receives the live exec mode switch metrics
+	// (nil: not exported).
+	ExecModeSwitchMetrics ExecModeSwitchMetrics
 }
 
 // HooksUnproven lists the hooks of a section not proven to run (hook ->
@@ -100,18 +103,49 @@ type installed struct {
 	// (ExecModeSwitchRestartRequired) only when every unconfirmed binding of
 	// the policy has it.
 	execKeepsAudit bool
+	// execKeepsStrict: the binding is unconfirmed only because the fence
+	// keeps its child Strict under a refused Audit plan (keepsStrictOnly),
+	// also when another section committed (a partial commit). Status
+	// excludes it from the other unconfirmed causes, so an interrupted
+	// switch still reports ExecModeSwitchInterrupted (R7).
+	execKeepsStrict bool
 	// fenceWithdrawPending (a tombstone): the native withdrawal committed
 	// for an explicit removal but ExecFence.Withdrawn failed; the retry must
 	// complete it before the tombstone is cleared.
 	fenceWithdrawPending bool
+	// execWeakenPending: the exec section committed a Strict to Audit
+	// switch whose fence step is pending (ExecFenceWeakenPendingError): the
+	// Audit route enforces and attested, the fence child is still Strict.
+	// Status keeps Ready, notes it and holds appliedGeneration back; the
+	// note stays also when another section leaves the binding unconfirmed
+	// (R7: a pending weaken always names its cause). execWeakenCause is
+	// the fence's error, named in that note.
+	execWeakenPending bool
+	execWeakenCause   string
+	// execSplit: the binding committed (another section moved) while its
+	// exec section did not (refused, held): exec still runs execPolicies,
+	// not plan's exec policies. Read through committedExec.
+	execSplit    bool
+	execPolicies []CompiledPolicy
 	// execWithdrawPending: replaceExec's fence withdrawal of the binding's
 	// exec route (an empty exec plan where a route ran) failed; the next
 	// replace runs it again, and the binding stays unconfirmed until then.
 	execWithdrawPending bool
 	// fenceOnly (a tombstone): its backend withdrawal committed cleanly,
-	// with no earlier exec cleanup error left; only the fence step is left, so a retry never withdraws the key again
-	// (the key may hold a plan published after it).
+	// with no earlier exec cleanup error left; only the fence step is
+	// left, so a retry never withdraws the key again (the key may hold a
+	// plan published after it).
 	fenceOnly bool
+}
+
+// committedExec is the exec plan the exec section itself committed: the
+// exec class and route come only from exec's own commit, never from a
+// commit of the other sections.
+func (i installed) committedExec() []CompiledPolicy {
+	if i.execSplit {
+		return i.execPolicies
+	}
+	return execPolicies(i.plan)
 }
 
 type Controller struct {
@@ -200,6 +234,9 @@ type Controller struct {
 	// (pruneExecHolds, at each reconcile) or when an exec policy of the
 	// same class comes back. Guarded by mu.
 	execHolds map[string]execHold
+	// execSwitches: bindings with a Strict to Audit switch in progress
+	// (markClassChange), pruned with the binding. Guarded by mu.
+	execSwitches map[string]execSwitch
 	// nativeIDs holds, by binding key, the native policy ID of the
 	// binding's exec route (applyNativeID). Pruned with execHolds.
 	nativeIDs map[string]types.UID
@@ -1311,6 +1348,12 @@ type preparedExecBinding struct {
 	// holdFenceRetry: execTerminal with the fence step of its withdrawal
 	// pending (execHold.fencePending).
 	holdFenceRetry bool
+	// classChange: plan carries the Strict to Audit switch intent
+	// (markClassChange).
+	classChange bool
+	// switchUnsupported: a Strict to Audit switch of a live route that
+	// this node cannot do (no capability): today's refusal applies.
+	switchUnsupported bool
 }
 
 // prepareBinding compiles the binding's plan from policies, with the network
@@ -1487,7 +1530,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		prepared = make(map[string]preparedExecBinding, len(c.bindings))
 		fenceCandidates = make([]ExecFenceCandidate, 0, len(c.bindings))
 		for key, binding := range c.bindings {
-			b := c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now))
+			b := c.markClassChange(key, c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
 			prepared[key] = b
 			fenceCandidates = append(fenceCandidates, holdCandidate(fenceCandidate(binding, b, c.execPlan(b.plan), policies), b))
 		}
@@ -1584,7 +1627,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		current, found := prepared[key]
 		if !found {
-			current = c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now))
+			current = c.markClassChange(key, c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
 		}
 		selected, old, hasOld, plan, candidateErr, failedHere := current.selected, current.old, current.hasOld, current.plan, current.err, current.failed
 		census := census
@@ -1649,6 +1692,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			}
 			if backendErr == nil {
 				backendErr = c.replaceExec(ctx, binding, plan, census, &execOut)
+				backendErr = c.execSwitchOutcome(key, current, execOut, backendErr)
 			}
 		} else if hasOld && census != nil && !(errors.As(census, new(*execFencePodHold)) && c.options.ExecFence.NativeOnly(ctx, old.binding)) {
 			backendErr = c.withdrawHoldingExec(ctx, old, census)
@@ -1896,7 +1940,7 @@ func (c *Controller) attest(ctx context.Context, old installed) error {
 		err = errors.Join(err, errExecWithdrawPending)
 	}
 	old.protectionUnconfirmed = err != nil
-	old.execKeepsAudit = false
+	old.execKeepsAudit, old.execKeepsStrict = false, false
 	c.active[bindingKey(old.binding)] = old
 	if err != nil {
 		if attestErr != nil && c.options.ExecFence != nil {
@@ -1980,6 +2024,9 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// child of this agent process stays held as above: updating it would
 	// refence that child. The fence decides, not controller memory, so a
 	// route handed over without a committed binding is never native-only.
+	// weakenPending: the exec section committed a Strict to Audit switch
+	// whose fence weaken step failed (ExecFenceWeakenPendingError).
+	weakenPending, weakenCause := false, ""
 	var podHold *execFencePodHold
 	nativeOnly := false
 	if errors.As(census, &podHold) {
@@ -2012,9 +2059,13 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			}
 			var bound *ExecFenceKeepsStrictError
 			attested := errors.As(refusal, &bound)
-			owned = owned && attested && bound.Bound && !bound.Unknown
+			// While the route may be Audit (a switch committed before its
+			// weaken, an unknown outcome) a bound Strict child is no
+			// confirmed Strict route, nor a deny-all: unknown (R4).
+			mayAudit := c.execSwitches[key].mayBeAudit()
+			owned = owned && attested && bound.Bound && !bound.Unknown && !mayAudit
 			if errors.Is(refusal, ErrExecFenceKeepsStrict) {
-				refusal = &keepsStrictError{owned: owned, unknown: attested && bound.Unknown, err: refusal}
+				refusal = &keepsStrictError{owned: owned, unknown: attested && (bound.Unknown || mayAudit), err: refusal}
 			}
 			if !hasSections {
 				// Refusing new publication does not revoke a healthy last-good
@@ -2038,11 +2089,12 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		if !hasSections {
 			if old, found := c.active[key]; found {
 				old.protectionUnconfirmed = true
-				old.execKeepsAudit = false
+				old.execKeepsAudit, old.execKeepsStrict = false, false
 				c.active[key] = old
 			}
 			return &protectionError{errors.Join(census, errProtectionUnconfirmed)}
 		}
+		// exec.Published: SectionBackend times its exec call only.
 		result, exec, err = sections.ReplaceExec(ctx, binding, plan, census)
 		if exec.Held && censusHeld {
 			result.ProtectionUnconfirmed = true
@@ -2073,8 +2125,9 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			result, exec, err = sections.ReplaceExec(ctx, binding, plan, nil)
 		} else {
 			_, ownsExec = c.active[key]
+			published := c.now()
 			result, err = c.backend.Replace(ctx, binding, plan)
-			exec = ExecSectionResult{Committed: result.Committed && result.ActiveRevision == plan.Revision, Unconfirmed: result.ProtectionUnconfirmed}
+			exec = ExecSectionResult{Committed: result.Committed && result.ActiveRevision == plan.Revision, Unconfirmed: result.ProtectionUnconfirmed, Published: c.now().Sub(published)}
 		}
 		if exec.Unconfirmed || !ownsExec {
 			// IG's class-change refusal (no fence) names a kept Audit
@@ -2087,9 +2140,28 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// failure leaves a committed exec section handed over.
 			switch {
 			case exec.Unconfirmed:
+				// The fence refuses this refence while the route may be
+				// Audit over a Strict child (R1).
 				err = errors.Join(err, c.options.ExecFence.Refence(ctx, binding))
+				if exec.Committed {
+					// The fence step did not run: a switch keeps its
+					// intent (execSwitch.weakenPending) and retries it.
+					exec.FencePending = true
+				}
 			case exec.Committed && execRevision != "":
 				if moveErr := c.options.ExecFence.VerifyAndMove(ctx, binding, execRevision); moveErr != nil {
+					exec.FencePending = true
+					var weaken *ExecFenceWeakenPendingError
+					if errors.As(moveErr, &weaken) {
+						// A Strict to Audit switch committed and attested
+						// Audit; only the fence weaken step is left. The
+						// child stays Strict and bound to this route
+						// (stricter than it), so the binding is not
+						// unconfirmed: status keeps Ready and notes it.
+						weakenPending, weakenCause = true, weaken.Error()
+						exec.WeakenPending = true
+						break
+					}
 					result.ProtectionUnconfirmed = true
 					err = errors.Join(err, moveErr)
 				}
@@ -2110,6 +2182,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// The binding is unconfirmed only by its kept Audit route: no other
 	// section, cause or error.
 	keptAudit := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && keepsAuditOnly(err)
+	keptStrict := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && keepsStrictOnly(err)
 	if result.ProtectionUnconfirmed {
 		err = &protectionError{errors.Join(err, errProtectionUnconfirmed)}
 	}
@@ -2117,7 +2190,15 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		if result.ActiveRevision != plan.Revision {
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
-		c.active[key] = installed{binding: binding, plan: plan, execWithdrawPending: withdrawPending, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit}
+		next := installed{binding: binding, plan: plan, execWithdrawPending: withdrawPending, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execKeepsStrict: keptStrict, execWeakenPending: weakenPending, execWeakenCause: weakenCause}
+		if !exec.Committed {
+			// Another section committed; exec keeps its last-good plan,
+			// and a pending weaken of that plan stays pending (R7).
+			prev := c.active[key]
+			next.execSplit, next.execPolicies = true, prev.committedExec()
+			next.execWeakenPending, next.execWeakenCause = prev.execWeakenPending, prev.execWeakenCause
+		}
+		c.active[key] = next
 		if err != nil && !result.ProtectionUnconfirmed {
 			return &cleanupError{err}
 		}
@@ -2130,6 +2211,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// An earlier unconfirmed state keeps the flag only if it was
 			// the kept Audit route too.
 			old.execKeepsAudit = keptAudit && (!old.protectionUnconfirmed || old.execKeepsAudit)
+			old.execKeepsStrict = keptStrict && (!old.protectionUnconfirmed || old.execKeepsStrict)
 			old.protectionUnconfirmed = old.protectionUnconfirmed || result.ProtectionUnconfirmed
 			// The gate ran (or was skipped) in this call: its outcome is
 			// kept also when the replace commits nothing.
@@ -2239,7 +2321,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 			// cannot confirm the route leaves it unconfirmed.
 			if result.ProtectionUnconfirmed && hasOld {
 				old.protectionUnconfirmed = true
-				old.execKeepsAudit = false
+				old.execKeepsAudit, old.execKeepsStrict = false, false
 				c.active[bindingKey(binding)] = old
 			}
 			if err == nil {
@@ -2251,7 +2333,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 		if hasOld {
 			// Its exec part is gone until the replace that follows commits.
 			old.protectionUnconfirmed = true
-			old.execKeepsAudit = false
+			old.execKeepsAudit, old.execKeepsStrict = false, false
 			old.execMappingsNotEnforceable = false // no exec route: no gate to report
 			// The exec section no longer reports the route (OwnsExec): an
 			// unfinished withdrawal is retried by replaceExec's gate.
@@ -2284,7 +2366,7 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 	holder, ok := c.backend.(execSections)
 	if !ok {
 		old.protectionUnconfirmed = true
-		old.execKeepsAudit = false
+		old.execKeepsAudit, old.execKeepsStrict = false, false
 		c.active[key] = old
 		return census
 	}
@@ -2292,7 +2374,7 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 	if !result.Committed {
 		if result.ProtectionUnconfirmed {
 			old.protectionUnconfirmed = true
-			old.execKeepsAudit = false
+			old.execKeepsAudit, old.execKeepsStrict = false, false
 			c.active[key] = old
 		}
 		if err == nil {
@@ -2368,7 +2450,7 @@ func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicit
 		if result.ProtectionUnconfirmed {
 			if retained, ok := c.active[key]; ok {
 				retained.protectionUnconfirmed = true
-				retained.execKeepsAudit = false
+				retained.execKeepsAudit, retained.execKeepsStrict = false, false
 				c.active[key] = retained
 			}
 		}
@@ -2399,7 +2481,7 @@ func (c *Controller) reportConfigFailure(ctx context.Context) error {
 	// Retain ownership without claiming protection until a fresh attestation.
 	for key, old := range c.active {
 		old.protectionUnconfirmed = true
-		old.execKeepsAudit = false
+		old.execKeepsAudit, old.execKeepsStrict = false, false
 		c.active[key] = old
 	}
 	failure := errors.Join(c.configError, c.bindingError)

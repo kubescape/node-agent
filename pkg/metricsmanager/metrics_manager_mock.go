@@ -173,6 +173,15 @@ func (m *MetricsMock) ReportSandboxPolicyStartGateDisconnects(delta uint64) {
 	m.SandboxPolicyCounter.Set("start_gate_disconnects", m.SandboxPolicyCounter.Get("start_gate_disconnects")+delta)
 }
 
+func (m *MetricsMock) ReportSandboxPolicyExecModeSwitch(direction, result string) {
+	key := "exec_mode_switch/" + direction + "/" + result
+	m.SandboxPolicyCounter.Set(key, m.SandboxPolicyCounter.Get(key)+1)
+}
+
+func (m *MetricsMock) ReportSandboxPolicyExecModeSwitchDrain(float64) {
+	m.SandboxPolicyCounter.Set("exec_mode_switch_drain", m.SandboxPolicyCounter.Get("exec_mode_switch_drain")+1)
+}
+
 func (m *MetricsMock) SetSandboxPolicyKernelStatsComplete(complete bool) {
 	m.SandboxPolicyKernelStatsComplete.Store(complete)
 }

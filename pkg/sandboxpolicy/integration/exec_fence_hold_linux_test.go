@@ -352,6 +352,32 @@ func TestExecFencePrepareHoldsPodWhoseCensusPublicationFails(t *testing.T) {
 	}
 }
 
+// Native-only custody of a held pod (pod 0) with a committed Audit route:
+// there is no fence child of this agent, so a refence strips nothing and
+// an ordinary Audit edit is not refused as a refence over an Audit route
+// (R1 guards a Strict child's handover, which this binding has none of).
+func TestExecFenceHeldPodAuditCustodyRefences(t *testing.T) {
+	m, k, _ := holdTestManager()
+	b := kubeletBinding(exitingPodUID, exitingPodUID, "new", 41)
+	k.publishErr = map[uint64]error{fenceHash(exitingPodUID): errors.New("full")}
+	audit := strictCandidate(b)
+	audit.Plan = revisionPlan(api.ModeAudit, "r")
+	audit.MayStrict = false
+	if held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{audit}); err != nil || held[b.PodUID] == nil {
+		t.Fatalf("pod not held: %v %v", held, err)
+	}
+	if _, err := m.RetainNativeBinding(t.Context(), b, "r"); err != nil {
+		t.Fatal(err)
+	}
+	m.NativeCommitted(b, true)
+	if err := m.Refence(t.Context(), b); err != nil || len(k.sealed) != 0 {
+		t.Fatalf("refence of native-only Audit custody: %v refenced %v", err, k.sealed)
+	}
+	if err := m.BeforeNativeUpdate(t.Context(), b); err != nil || len(k.sealed) != 0 {
+		t.Fatalf("native update of native-only Audit custody: %v refenced %v", err, k.sealed)
+	}
+}
+
 // A pod whose census stays held (a static pod whose proof fails, a cgroup
 // layout outside kubepods, a full fence table) may still take native custody
 // of its exact exec plan, so its product route is published as without the
@@ -424,12 +450,20 @@ func TestExecFenceHeldPodTakesNativeOnlyCustody(t *testing.T) {
 	if _, err := m.RetainNativeBinding(t.Context(), b, "r"); err != nil {
 		t.Fatal(err)
 	}
+	// IG commits the Strict route: the commit gives the custody its class
+	// (it had none while the census was held).
+	m.NativeCommitted(b, false)
 	k.publishErr = nil
 	if held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{strictCandidate(b)}); err != nil || len(held) != 0 {
 		t.Fatalf("census not committed: %v %v", held, err)
 	}
-	if got := *m.native[fenceBindingID(b)]; got.pod == 0 || got.child.ID != b.CgroupID {
-		t.Fatalf("receipt after the committed census: %+v", got)
+	if got := *m.native[fenceBindingID(b)]; got.pod == 0 || got.child.ID != b.CgroupID || got.class != rf.Strict {
+		t.Fatalf("receipt after the committed census: %+v, want its child and class Strict", got)
+	}
+	// With the weaken capability, that custody can switch Strict to Audit
+	// (before, class 0 left it "switching ... retried" for good).
+	if m.classWeaker() != nil && !m.classSwitchable(fenceBindingID(b)) {
+		t.Fatal("custody from a held census cannot switch")
 	}
 	// Held again: the custody names its child, so it is not native-only.
 	k.publishErr = map[uint64]error{fenceHash(exitingPodUID): errors.New("full")}
