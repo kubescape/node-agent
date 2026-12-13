@@ -436,9 +436,10 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 	c.markHeldWithdrawn(key)
 	// Its exec part is gone; the other sections keep their plan until the
 	// next replace, which publishes the plan without exec. An exec-only
-	// binding has nothing left (the SectionBackend dropped it too): it is
-	// no longer owned, so it is neither withdrawn again nor keeps its pod
-	// from being deactivated (the hold carries a pending fence step).
+	// binding has no plan left: the controller no longer owns it, so it
+	// does not withdraw it again nor keep its pod from being deactivated
+	// (the hold carries a pending fence step). A cleanup error stays
+	// pending in the SectionBackend, which retries it (RetryExecCleanups).
 	old.plan = withoutExec(old.plan)
 	if len(old.plan.Policies) == 0 {
 		delete(c.active, key)
