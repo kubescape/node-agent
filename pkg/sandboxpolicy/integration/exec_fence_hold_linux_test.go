@@ -424,12 +424,20 @@ func TestExecFenceHeldPodTakesNativeOnlyCustody(t *testing.T) {
 	if _, err := m.RetainNativeBinding(t.Context(), b, "r"); err != nil {
 		t.Fatal(err)
 	}
+	// IG commits the Strict route: the commit gives the custody its class
+	// (it had none while the census was held).
+	m.NativeCommitted(b, false)
 	k.publishErr = nil
 	if held, err := m.Prepare(t.Context(), []sandboxpolicy.ExecFenceCandidate{strictCandidate(b)}); err != nil || len(held) != 0 {
 		t.Fatalf("census not committed: %v %v", held, err)
 	}
-	if got := *m.native[fenceBindingID(b)]; got.pod == 0 || got.child.ID != b.CgroupID {
-		t.Fatalf("receipt after the committed census: %+v", got)
+	if got := *m.native[fenceBindingID(b)]; got.pod == 0 || got.child.ID != b.CgroupID || got.class != rf.Strict {
+		t.Fatalf("receipt after the committed census: %+v, want its child and class Strict", got)
+	}
+	// With the weaken capability, that custody can switch Strict to Audit
+	// (before, class 0 left it "switching ... retried" for good).
+	if m.classWeaker() != nil && !m.classSwitchable(fenceBindingID(b)) {
+		t.Fatal("custody from a held census cannot switch")
 	}
 	// Held again: the custody names its child, so it is not native-only.
 	k.publishErr = map[uint64]error{fenceHash(exitingPodUID): errors.New("full")}

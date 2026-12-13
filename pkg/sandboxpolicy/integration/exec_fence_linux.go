@@ -953,9 +953,12 @@ func (m *ExecFenceManager) NativeCommitted(b sandboxpolicy.Binding, audit bool) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	native := m.native[fenceBindingID(b)]
-	if native == nil || native.class == 0 {
+	if native == nil {
 		return
 	}
+	// A custody first published while its pod's census was held has class
+	// 0; the commit tells the route's class, so a later census child of it
+	// can switch (classSwitchable).
 	native.class, native.maybeAudit = rf.Strict, false
 	if audit {
 		native.class = rf.Audit

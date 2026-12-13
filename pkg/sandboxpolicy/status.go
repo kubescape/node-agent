@@ -116,7 +116,11 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			count(compiled, "exact")
 		}
 	}
-	weakenPart := execWeakenPart(weakenPending, weakenCauses, !weakenUnconfirmed)
+	// weakenInMessage: the failure branch put the weaken note (no claim)
+	// in the message; an override that replaces the message clears it, and
+	// the note is added after the last override (with the claim only when
+	// the final Ready is True and the handover confirmed).
+	weakenInMessage := false
 	// Pod cgroup bindings enforce too, even when no container binding does,
 	// but only where the witness counters confirm it.
 	if reporter, ok := c.backend.(PodPlanReporter); ok {
@@ -354,11 +358,11 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			}
 			tail = append(tail, switchParts...)
 		}
-		if weakenPart.text != "" {
+		if weakenPending > 0 {
 			// Not Ready: no current evidence confirms the handover, so the
 			// note keeps the pending weaken and its cause, not the claim.
 			tail = append(tail, execWeakenPart(weakenPending, weakenCauses, false))
-			weakenPart = statusPart{}
+			weakenInMessage = true
 		}
 		if kept+lost > 0 {
 			refusals = append(refusals, keepsAuditStatusMessage(kept, lost))
@@ -386,15 +390,6 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// The policy enforces, with degraded defaults (see Degraded).
 		ready, reason, message = metav1.ConditionFalse, r, m
 	}
-	if weakenPart.text != "" {
-		// Ready stays as it is: the Audit route enforces and attested; the
-		// fence is stricter than it until the weaken step succeeds. Added
-		// within the diagnostic bound, the message cut first.
-		composed, composedCut := composeStatusTail([]statusPart{weakenPart}, nil)
-		var cut bool
-		message, cut = appendBounded(message, composed)
-		status.Truncated = status.Truncated || cut || composedCut
-	}
 	status.Stale = stale
 	// Admission rejects appliedGeneration above observedGeneration, which
 	// would leave the previous (perhaps Ready) status in place; an installed
@@ -411,6 +406,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	if ready == metav1.ConditionTrue && adoption.linkErr != nil {
 		ready, reason = metav1.ConditionUnknown, "AdoptedLinkMissing"
 		message = "A pinned link of the previous node-agent run no longer runs its program: " + adoption.linkErr.Error()
+		weakenInMessage = false
 	}
 	// A known rate breach wins over an unreadable witness. Keep other
 	// readiness reasons and report recent activity separately in Degraded.
@@ -421,11 +417,28 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			switch {
 			case rep.NotReady && (ready == metav1.ConditionTrue || reason == "WitnessUnknown"):
 				ready, reason, message = metav1.ConditionFalse, "FailClosedRate", "Fail-closed rate above the threshold: "+rep.Message
+				weakenInMessage = false
 			case rep.Unknown != nil && ready == metav1.ConditionTrue:
 				ready, reason = metav1.ConditionUnknown, "WitnessUnknown"
 				message = "Enforcement counters cannot be read; protection is unknown: " + rep.Unknown.Error()
+				weakenInMessage = false
 			}
 		}
+	}
+	if weakenPending > 0 && !weakenInMessage {
+		// After every readiness override: the pending weaken and its cause
+		// always; "the Audit exec policy is enforced" only when the final
+		// Ready is True (R3's exception) and no binding with the weaken
+		// pending is unconfirmed now. The message before the note stays
+		// whole (the most serious claim, R7) and the note's cause is cut to
+		// the room left; the status error keeps every cause.
+		part := execWeakenPart(weakenPending, weakenCauses, ready == metav1.ConditionTrue && !weakenUnconfirmed)
+		composed, cut := composeStatusTail([]statusPart{part}, []string{message})
+		if message == "" {
+			composed, cut = composeStatusTail([]statusPart{part}, nil)
+		}
+		message = composed
+		status.Truncated = status.Truncated || cut
 	}
 	if adoption.degraded {
 		// Past the deadline Degraded is True. Its reason is the deadline,

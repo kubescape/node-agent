@@ -445,6 +445,12 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		}
 		return result, errors.Join(terminalBindingError(terminal), pendingError(r))
 	}
+	if r.protocolFault && r.revision == "" && r.pending != 0 {
+		// A first publication IG committed with a protocol fault: neither
+		// resumed (IG has nothing pending) nor superseded, and the record
+		// is not stopped (R6): unconfirmed until the container restarts.
+		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errFirstPublicationFault
+	}
 	if r.pending != 0 && r.pendingRevision != plan.Revision && r.instance.Generation() != r.pending {
 		// An uncommitted candidate is not authority to publish a now-superseded
 		// revision. Abort its staging before considering the current request.
@@ -638,16 +644,27 @@ func pendingError(r *fullRecord) error {
 	return nil
 }
 
-// settleCatalog, after IG committed with a protocol fault, leaves nothing
-// pending, so the next publication can stage: r.pending's provenance is
-// committed (IG committed, never Abort a committed publication), and any
-// other generation the catalog still holds pending is dropped.
-func (r *fullRecord) settleCatalog() error {
-	err := r.catalog.Commit(r.pending)
+// errFirstPublicationFault: IG committed a binding's first publication and
+// node-agent saw a protocol fault. The route IG runs is kept (stopping the
+// record would withdraw it, and IG refuses the cgroup's rebind), its
+// publication stays pending, and the binding is unconfirmed for the
+// record's life: nothing is resumed or published until the container
+// restarts.
+var errFirstPublicationFault = errors.New("the binding's first publication committed in IG with a protocol fault: it stays unconfirmed until the container restarts")
+
+// settleCatalog, after IG committed an update with a protocol fault, leaves
+// nothing pending, so the next publication can stage. known: IG committed
+// r.pending's plan, so its provenance is committed (never Abort a committed
+// publication); after a generation mismatch which plan IG committed is
+// unknown, so nothing is committed. Any generation still pending is
+// dropped. A first publication is never settled (errFirstPublicationFault).
+func (r *fullRecord) settleCatalog(known bool) error {
+	var err error
+	if known {
+		err = r.catalog.Commit(r.pending)
+	}
 	if g := r.catalog.Pending(); g != 0 {
 		err = errors.Join(err, r.catalog.Abort(g))
-	} else {
-		err = nil
 	}
 	r.pending, r.pendingRevision = 0, ""
 	return err
@@ -674,8 +691,11 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 				recorder.NativeOutcomeUnknown(r.binding)
 			}
 			err := fmt.Errorf("native publication generation mismatch")
+			if r.revision == "" {
+				return errors.Join(err, errFirstPublicationFault)
+			}
 			if r.instance.PendingGeneration() == 0 {
-				err = errors.Join(err, r.settleCatalog())
+				err = errors.Join(err, r.settleCatalog(false))
 			}
 			return err
 		}
@@ -683,7 +703,10 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 			recorder.NativeCommitted(r.binding, r.pendingAudit)
 		}
 		if err := r.catalog.Commit(r.pending); err != nil {
-			return errors.Join(err, r.settleCatalog())
+			if r.revision == "" {
+				return errors.Join(err, errFirstPublicationFault)
+			}
+			return errors.Join(err, r.settleCatalog(true))
 		}
 		r.revision = r.pendingRevision
 		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance})

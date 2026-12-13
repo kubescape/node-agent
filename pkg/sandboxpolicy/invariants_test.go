@@ -11,6 +11,7 @@ import (
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic/fake"
 )
 
@@ -229,6 +230,17 @@ func TestInvariantR7SwitchCauses(t *testing.T) {
 	}
 }
 
+// rateSwitchRoutes is switchRoutes with a fail-closed rate breach.
+type rateSwitchRoutes struct {
+	*switchRoutes
+	report RateReport
+}
+
+func (r *rateSwitchRoutes) SampleRates(time.Time) {}
+func (r *rateSwitchRoutes) PolicyRates(types.UID, time.Time) (RateReport, bool) {
+	return r.report, true
+}
+
 func policyUIDs(policies []CompiledPolicy) []string {
 	var uids []string
 	for _, p := range policies {
@@ -422,6 +434,32 @@ func TestInvariants(t *testing.T) {
 			// the revision with the child unbound (owner's repro, #1283).
 			s.fence.notSwitchable, s.fence.unowned = true, true
 			refresh(t, w)
+			return w
+		}},
+		{"switch/weaken pending, identity NotEnforceable", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.fence.weakenFails = 10
+			w.weakenCause = "fence row busy"
+			// The Audit edit also carries an identity enforce default deny,
+			// which nothing enforces: Ready is False (NotEnforceable).
+			audit := execPolicy("exec", api.ModeAudit)
+			audit.Spec.Identity = &api.IdentitySection{Default: api.ActionDeny, DefaultMode: api.RuleEnforce}
+			updatePolicy(t, s.client, audit)
+			refresh(t, w)
+			if r := w.writer.reports["exec"].Status.Conditions[0]; r.Reason != "NotEnforceable" || !w.c.active[bindingKey(binding())].execWeakenPending {
+				t.Fatalf("setup: reason %s, weaken pending %v", r.Reason, w.c.active[bindingKey(binding())].execWeakenPending)
+			}
+			return w
+		}},
+		{"switch/weaken pending, FailClosedRate", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.fence.weakenFails = 10
+			w.weakenCause = "fence row busy"
+			w.c.backend = &rateSwitchRoutes{switchRoutes: s.routes, report: RateReport{NotReady: true, Message: "fail-closed denies 12/s"}}
+			refresh(t, w)
+			if r := w.writer.reports["exec"].Status.Conditions[0]; r.Reason != "FailClosedRate" || !w.c.active[bindingKey(binding())].execWeakenPending {
+				t.Fatalf("setup: reason %s, weaken pending %v", r.Reason, w.c.active[bindingKey(binding())].execWeakenPending)
+			}
 			return w
 		}},
 		{"held/drain", func(t *testing.T) *invWorld { return invHeld(t, true) }},

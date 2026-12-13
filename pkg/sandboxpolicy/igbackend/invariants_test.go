@@ -45,6 +45,18 @@ type skewInstance struct{ *sharedInstance }
 
 func (s skewInstance) Generation() uint64 { return s.sharedInstance.Generation() + 1000 }
 
+// skewEngine starts skewInstances: a first publication IG commits, then
+// node-agent sees a protocol fault.
+type skewEngine struct{ *SharedEngine }
+
+func (e skewEngine) Start(ctx context.Context, name string, config FullStartConfig, emit func(RawFullVerdict)) (FullInstance, error) {
+	instance, err := e.SharedEngine.Start(ctx, name, config, emit)
+	if shared, ok := instance.(*sharedInstance); ok {
+		return skewInstance{shared}, err
+	}
+	return instance, err
+}
+
 func (g *invGuard) mayBeAudit() bool { return !g.noCustody && (g.routeAudit || g.unknownAudit) }
 
 func (g *invGuard) BeforeNativeChange(context.Context, sandboxpolicy.Binding) error {
@@ -140,6 +152,8 @@ func TestPublicationInvariants(t *testing.T) {
 	// IG commits, node-agent sees a protocol fault (a row of the table).
 	cells = append(cells, cell{"update", false, "committed/protocol-fault", nil, true, nil, false, true, false},
 		cell{"update", true, "committed/protocol-fault", nil, true, nil, false, true, false},
+		// A first publication: the record is kept, never stopped (R6).
+		cell{"first", false, "committed/protocol-fault", nil, true, nil, false, true, false},
 		// Owner decision: a first publication still stale after every
 		// attempt stays pending like a retryable refusal.
 		cell{"first", false, "stale after SharedPublishAttempts", nil, true, nil, false, false, true})
@@ -197,8 +211,10 @@ func TestPublicationInvariants(t *testing.T) {
 				routeBefore, genBefore, pendBefore = f.node.sessions[0].route, rec.instance.Generation(), rec.instance.PendingGeneration()
 			}
 
-			if c.fault {
+			if c.fault && rec != nil {
 				rec.instance = skewInstance{rec.instance.(*sharedInstance)}
+			} else if c.fault {
+				f.backend.engine = skewEngine{f.engine}
 			}
 
 			r, err := f.backend.Replace(ctx, f.binding, plan)
@@ -237,6 +253,11 @@ func TestPublicationInvariants(t *testing.T) {
 				}
 				if _, again := f.backend.Replace(ctx, f.binding, plan); again != nil && strings.Contains(again.Error(), "nothing pending") {
 					t.Errorf("protocol fault: a later Replace resumes nothing: %v", again)
+				}
+				// R6: a first publication IG committed is never withdrawn:
+				// the record stays, also after a later refresh.
+				if again := f.backend.records[key(f.binding)]; c.context == "first" && (again == nil || again.instance == nil || again.retiring) {
+					t.Errorf("R6: first publication committed in IG, then the record was stopped (IG withdraws the route)")
 				}
 			}
 			// R1 (the guard model records violations).

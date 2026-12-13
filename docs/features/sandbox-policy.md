@@ -1829,9 +1829,12 @@ the states; `TestInvariants` (controller) and `TestPublicationInvariants`
   (known limit: an agent outage in that state denies every exec until the
   container restarts, DESIGN Q4). The weaken note claims "the Audit exec
   policy is enforced" only in that Ready state, on current evidence: when
-  the policy is not Ready, or a binding with the weaken pending is
-  unconfirmed now (its handover may be gone), the note keeps the pending
-  weaken and its cause without the claim. Why: Ready, and the claim, must
+  the final Ready (after every override: NotEnforceable, an adopted link,
+  FailClosedRate, an unreadable witness) is not True, or a binding with the
+  weaken pending is unconfirmed now (its handover may be gone), the note
+  keeps the pending weaken and its cause without the claim. The note is
+  composed after those overrides, so none drops it; the message before it
+  stays whole and the note's cause is cut to the room left (R7). Why: Ready, and the claim, must
   not survive a failed verification.
 - **R4.** The status claims Strict enforcement only for a Strict route
   that is confirmed. One predicate (`strictConfirmed`) decides it for
@@ -1865,8 +1868,12 @@ the states; `TestInvariants` (controller) and `TestPublicationInvariants`
   refused otherwise (compile or admission error, a provenance mismatch)
   leaves nothing pending; the backend stops the binding, and the
   container's next bind is terminal (`ExecBindingTerminalError`). After a
-  protocol fault on a commit IG made, nothing stays pending in the engine
-  or the verdict catalog, so later publications still stage. Why: a
+  protocol fault on an update IG committed, nothing stays pending in the
+  engine or the verdict catalog, so later publications still stage (the
+  catalog commits the publication's provenance only when IG's generation
+  matches; after a mismatch it commits none). After one on a first
+  publication, the publication stays pending and the record is kept, never
+  stopped: the binding is unconfirmed until the container restarts. Why: a
   refusal publishes nothing, and an unknown outcome may already run.
 - **R7.** The status keeps the most serious claim: a deny-all refusal
   (keeps-Strict over no route, keeps-Audit), then the restart-required
@@ -1889,7 +1896,10 @@ Owner decisions on these rules:
 - R1: a withdrawal (teardown) of the exec route is outside R1; the exec
   hold governs it.
 - R6: a first publication refused as retryable, or still stale after every
-  attempt, stays pending (the binding is kept; IG refuses a rebind).
+  attempt, stays pending (the binding is kept; IG refuses a rebind). A
+  first publication IG committed with a protocol fault also stays pending:
+  the record is never stopped (that would withdraw the route) and the
+  binding is unconfirmed until the container restarts.
 - R7: the status error is capped at 2048 runes, so with many long causes
   its last entries can be cut; the two longest refusals do not fit 512
   runes together, and the deny-all one is kept whole.
