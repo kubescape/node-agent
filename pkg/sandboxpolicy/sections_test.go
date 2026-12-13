@@ -1476,6 +1476,98 @@ func TestSectionBackendKeepsPendingExecCleanup(t *testing.T) {
 	}
 }
 
+// retiringBackend models FullBackend's retiring record: a withdrawal that
+// commits with a cleanup error leaves the record retiring, and the next
+// Replace runs stop (the cleanup) first, returning uncommitted when it
+// fails (igbackend/fullbackend.go, the r.retiring branch of Replace).
+type retiringBackend struct {
+	*fakeBackend
+	retiring          map[string]bool
+	stopFail          bool
+	stops             int
+	failingWithdrawal bool
+}
+
+func (b *retiringBackend) Withdraw(ctx context.Context, binding Binding) (WithdrawResult, error) {
+	b.withdrawPostCommit = b.failingWithdrawal
+	r, err := b.fakeBackend.Withdraw(ctx, binding)
+	b.retiring[bindingKey(binding)] = r.Committed && err != nil
+	return r, err
+}
+
+func (b *retiringBackend) Replace(ctx context.Context, binding Binding, plan Plan) (ReplaceResult, error) {
+	if b.retiring[bindingKey(binding)] {
+		b.stops++
+		if b.stopFail {
+			return ReplaceResult{}, errors.New("retiring stop failed")
+		}
+		b.retiring[bindingKey(binding)] = false
+	}
+	return b.fakeBackend.Replace(ctx, binding, plan)
+}
+
+// A pending exec cleanup is finished by the Replace that brings an exec plan
+// back, on the exec-only fast path and on the per-section path: that Replace
+// runs the retiring stop first and commits only when it succeeds, so the
+// flag clears only on a clean cleanup (SUB-10631 review at 994b17a5).
+func TestSectionBackendExecPlanBackFinishesCleanup(t *testing.T) {
+	ctx := context.Background()
+	execPolicy := CompiledPolicy{Identity: PolicyIdentity{UID: "e"}, Revision: "e", Exec: api.ExecSection{Default: api.ActionDeny}}
+	httpOnly := CompiledPolicy{Identity: PolicyIdentity{UID: "h"}, Revision: "h"}
+	netPolicy := CompiledPolicy{Identity: PolicyIdentity{UID: "n"}, Revision: "n", Network: networkPlan()}
+	plan := func(policies ...CompiledPolicy) Plan { return Plan{Revision: digest(policies), Policies: policies} }
+	for _, tc := range []struct {
+		name        string
+		start, back Plan
+	}{
+		// An exec-only binding withdrawn with a cleanup error keeps an
+		// exec-only entry with the flag: an exec-only plan takes the fast path.
+		{"fast path", plan(execPolicy), plan(execPolicy)},
+		{"per section", plan(execPolicy, netPolicy), plan(execPolicy, netPolicy)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &retiringBackend{fakeBackend: &fakeBackend{plans: map[string]Plan{}}, retiring: map[string]bool{}}
+			network := &fakeBackend{plans: map[string]Plan{}}
+			s, _ := NewSectionBackend(exec, nil, nil)
+			s.WithNetwork(network, nil)
+			b := Binding{ContainerID: "c"}
+			k := bindingKey(b)
+			if _, err := s.Replace(ctx, b, tc.start); err != nil {
+				t.Fatal(err)
+			}
+			exec.failingWithdrawal = true
+			if tc.name == "fast path" {
+				if _, err := s.Withdraw(ctx, b); err == nil {
+					t.Fatal("exec cleanup error not reported")
+				}
+			} else if _, err := s.Replace(ctx, b, plan(httpOnly, netPolicy)); err == nil {
+				t.Fatal("exec cleanup error not reported")
+			}
+			if !s.active[k].execCleanup {
+				t.Fatalf("no pending exec cleanup: %+v", s.active[k])
+			}
+			exec.failingWithdrawal, exec.stopFail = false, true
+			if _, err := s.Replace(ctx, b, tc.back); err == nil {
+				t.Fatal("exec plan back without error while the cleanup fails")
+			}
+			if !s.active[k].execCleanup || s.Attest(ctx, b, tc.back.Revision) == nil {
+				t.Fatalf("pending exec cleanup dropped while the stop fails: %+v", s.active[k])
+			}
+			exec.stopFail = false
+			if r, err := s.Replace(ctx, b, tc.back); err != nil || !r.Committed {
+				t.Fatalf("exec plan back: %+v %v", r, err)
+			}
+			if s.active[k].execCleanup || exec.stops != 2 {
+				t.Fatalf("cleanup not finished by the stop: flag %v, stops %d", s.active[k].execCleanup, exec.stops)
+			}
+			if err := s.Attest(ctx, b, tc.back.Revision); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+
+}
+
 // WithdrawExec states (SUB-10632; the table is in sandbox-policy.md): a
 // committed withdrawal with a cleanup error keeps the cleanup pending, the
 // binding does not attest, and RetryExecCleanups retries it until it
