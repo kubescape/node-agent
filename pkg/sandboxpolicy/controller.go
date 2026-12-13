@@ -2316,11 +2316,13 @@ func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicit
 	key := bindingKey(old.binding)
 	// A gate withdrawal whose fence step failed (execWithdrawPending) is a
 	// pending fence step of this withdrawal too.
-	// A container gone from the census has no fence row to set Off
-	// (ExecFenceManager.withdrawal refuses it), so it gets no such step.
-	if _, live := c.bindings[key]; live {
-		old.fenceWithdrawPending = old.fenceWithdrawPending || old.execWithdrawPending
-	}
+	// The one place that decides a pending fence step: a container gone
+	// from the census has no fence row to set Off (ExecFenceManager.
+	// withdrawal refuses it), so it gets none, whatever set the step
+	// (execWithdrawPending, or a tombstone of withdrawHoldingExec or of an
+	// explicit removal written while it was live).
+	_, live := c.bindings[key]
+	old.fenceWithdrawPending = live && (old.fenceWithdrawPending || old.execWithdrawPending)
 	old.execWithdrawPending = false
 	result, err := c.backend.Withdraw(ctx, old.binding)
 	if result.Committed {

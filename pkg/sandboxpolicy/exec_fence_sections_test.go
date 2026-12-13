@@ -470,7 +470,7 @@ func TestExecFenceGateWithdrawalPendingSurvives(t *testing.T) {
 // carries it as a pending fence step (fenceWithdrawPending), and Withdrawn
 // is retried until it succeeds (SUB-10631 review at 994b17a5).
 func TestExecFenceGateWithdrawalPendingSurvivesWithdraw(t *testing.T) {
-	for _, tc := range []string{"binding gone", "pod census held", "census failed"} {
+	for _, tc := range []string{"binding gone", "pod census held", "census failed", "census failed, then gone"} {
 		t.Run(tc, func(t *testing.T) {
 			c, probe, _, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"), networkOnlyPolicy("net"))
 			probe.inherited = true
@@ -496,7 +496,7 @@ func TestExecFenceGateWithdrawalPendingSurvivesWithdraw(t *testing.T) {
 				deletePolicy(t, client, "http")
 				deletePolicy(t, client, "net")
 				probe.held = map[types.UID]error{b.PodUID: errors.New("census held")}
-			case "census failed": // withdrawHoldingExec
+			case "census failed", "census failed, then gone": // withdrawHoldingExec
 				deletePolicy(t, client, "http")
 				deletePolicy(t, client, "net")
 				probe.prepareError = errors.New("census failed")
@@ -513,6 +513,18 @@ func TestExecFenceGateWithdrawalPendingSurvivesWithdraw(t *testing.T) {
 			}
 			if _, pending := c.withdrawals[key]; !pending || !c.withdrawals[key].fenceWithdrawPending {
 				t.Fatalf("pending fence step dropped: active %+v, tombstones %+v", c.active[key], c.withdrawals)
+			}
+			if tc == "census failed, then gone" {
+				// The container exits before the hold clears: no fence row
+				// is left (ExecFenceManager.withdrawal would refuse every
+				// retry, as withdrawnError does here), so the tombstone
+				// drops its fence step and clears.
+				probe.prepareError = nil
+				_ = c.Refresh(t.Context(), readBindings())
+				if _, pending := c.withdrawals[key]; pending {
+					t.Fatalf("tombstone of a gone container kept: %+v", c.withdrawals)
+				}
+				return
 			}
 			probe.withdrawnError, probe.held, probe.prepareError = nil, nil, nil
 			_ = c.Refresh(t.Context(), read)
