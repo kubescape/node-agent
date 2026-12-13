@@ -76,6 +76,23 @@ type execHold struct {
 	// confirmed: the retry withdraws the exec section again, and the fence
 	// child is set Off only once a withdrawal is confirmed.
 	withdrawUnconfirmed bool
+	// intent: at the last reconcile a selected policy still had exec
+	// intent (hasExec) without reaching exec: a ContainerProfile sources
+	// policy whose profile resolves no exec rule. The hold does not expire
+	// meanwhile; its grace starts again when the intent ends.
+	intent bool
+}
+
+// execIntent reports whether a valid selected policy of b has exec intent
+// (hasExec) although none reaches exec (carriesExec): a sources policy whose
+// profiles resolve no exec rule yet.
+func execIntent(b preparedExecBinding) bool {
+	for _, p := range b.selected {
+		if p.err == nil && p.hasExec() {
+			return true
+		}
+	}
+	return false
 }
 
 func (h execHold) class() string {
@@ -206,7 +223,7 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 	binding := c.bindings[key]
 	if has {
 		if len(newExec) > 0 {
-			if !ExecPlanAuditOnly(Plan{Policies: newExec}) == h.strict && now.Before(h.until) {
+			if !ExecPlanAuditOnly(Plan{Policies: newExec}) == h.strict && (now.Before(h.until) || h.intent) {
 				// Published on the live route; the hold ends when it commits.
 				b.held, b.holdRestore = &h, true
 				return b
@@ -219,6 +236,17 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 			logger.L().Warning("sandbox policy: exec policy back after its hold ended or in the other class; withdrawing the held exec binding, exec coverage returns when the container restarts", helpers.String("pod", binding.Namespace+"/"+binding.PodName), helpers.String("container", binding.ContainerName), helpers.String("heldClass", h.class()))
 			return c.holdExec(key, b, now)
 		}
+		if b.err == nil && execIntent(b) {
+			// Only the profile's resolved rule count changed (a profile
+			// regeneration): the policy still selects the container for
+			// exec, so the hold lasts until its rules come back or the
+			// intent ends, never into a terminal binding.
+			h.intent, h.until = true, now.Add(c.options.ExecHoldGrace)
+			c.execHolds[key] = h
+			return withHeld(key, b, h)
+		}
+		h.intent = false
+		c.execHolds[key] = h
 		if !now.Before(h.until) {
 			h.end = execHoldExpired
 			c.execHolds[key] = h
@@ -236,7 +264,7 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 		// has no single native ID to keep.
 		return b
 	}
-	h = execHold{strict: !ExecPlanAuditOnly(Plan{Policies: oldExec}), rootRole: oldExec[0].RootRole, since: now, until: now.Add(c.options.ExecHoldGrace)}
+	h = execHold{strict: !ExecPlanAuditOnly(Plan{Policies: oldExec}), rootRole: oldExec[0].RootRole, since: now, until: now.Add(c.options.ExecHoldGrace), intent: execIntent(b)}
 	if c.execHolds == nil {
 		c.execHolds = map[string]execHold{}
 	}

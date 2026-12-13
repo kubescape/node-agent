@@ -1498,6 +1498,15 @@ node-agent holds the route for a grace period instead of withdrawing it.
   or without the exec fence),
   and the policy reports Ready as for any edit. An exec publication that
   does not commit keeps the hold and its deadline.
+- **A sources policy with no resolved exec rule.** A ContainerProfile
+  sources policy stays out of exec while its profiles resolve no exec rule
+  (`carriesExec`), so its rules dropping to zero (a profile regeneration)
+  starts a hold like a removal. While such a policy still selects the
+  container, the hold does not expire: its grace starts again once no
+  selected policy has exec intent (`execIntent`). When the profile's rules
+  come back in the same class, they are published on the live route, also
+  after the grace, and the hold ends; in the other class, the hold ends as
+  below.
 - **Hold ended with an exec policy present.** A policy back in the other
   class (IG refuses a class change on a live route), or one back after the
   deadline, is never classified or published on the route. The census
@@ -1679,7 +1688,8 @@ only over-enforces; fix the policy to let them go.
   survives a restart; `Unknown` (`PinPending`) while a section is not pinned
   yet; `False` when the last pin failed (`PinFailed`), when nothing survives
   (`NotPinned`), or when some sections do not (`PartlyPinned`: exec is never
-  pinned).
+  pinned). A policy with ContainerProfile sources counts as using exec, also
+  without an exec section.
 - **Restore checks.** A pinned state is restored only into the gadget image
   that pinned it (the manifest records the image digest) and only when its
   state maps carry the section's current prefix; otherwise the first start

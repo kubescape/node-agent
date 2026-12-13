@@ -906,3 +906,46 @@ func TestExecHoldPendingFenceBlocksDeactivate(t *testing.T) {
 		t.Fatalf("fence step not retried: exec withdrawals %d, fence Off %v, hold %+v", execBackend.withdrawals, probe.removed, c.execHolds[key])
 	}
 }
+
+// A sources policy whose profile drops from N exec rules to none, past the
+// hold's grace, and then back: the policy still selects the container with
+// exec intent (hasExec), so its hold does not expire into a terminal
+// binding, and the rules are published again on the live route (SUB-10631
+// review at bda13d0e).
+func TestExecHoldSourcesZeroRulesDoesNotExpire(t *testing.T) {
+	p := policy("src", "ns")
+	p.Spec.Exec = nil
+	p.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	c, routes, _, _, clock := holdSetup(t, time.Minute, p)
+	rules := []api.ExecRule{{Rule: api.Rule{Name: "profile", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}
+	resolved := rules
+	c.resolver = resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return resolved, nil })
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	resolved = nil
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	clock.now = clock.now.Add(2 * time.Minute)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	if routes.withdrawn[key] {
+		t.Fatal("route withdrawn while the sources policy resolves no rule")
+	}
+	// No reconcile for longer than the grace before the rules come back.
+	clock.now = clock.now.Add(5 * time.Minute)
+	resolved = rules
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatalf("rules back: %v", err)
+	}
+	if h, held := c.execHolds[key]; held || routes.withdrawn[key] {
+		t.Fatalf("binding not restored: hold %+v, withdrawn %v", h, routes.withdrawn[key])
+	}
+	if got := execPolicies(c.active[key].plan); len(got) != 1 || got[0].Identity.UID != p.UID {
+		t.Fatalf("rules not published again: %+v", c.active[key].plan)
+	}
+}
