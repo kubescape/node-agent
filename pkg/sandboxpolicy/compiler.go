@@ -101,7 +101,7 @@ func Compile(ctx context.Context, identity PolicyIdentity, spec api.PolicySpec, 
 		// that changes no decision. It keeps its exec route in its own
 		// class while its rule count changes (a profile regeneration is an
 		// in-place edit, never a hold or a withdrawal).
-		result.Exec.Rules = append(result.Exec.Rules, sourcePlaceholderRule)
+		result.Exec.Rules = append(result.Exec.Rules, sourcePlaceholderRule())
 	}
 	if len(result.Exec.Rules) > MaxRulesPerPolicy {
 		return result, fmt.Errorf("policy exceeds %d exec rules", MaxRulesPerPolicy)
@@ -213,8 +213,13 @@ func validateShape(spec api.PolicySpec) error {
 // sourcePlaceholderRule is the one rule of a sources policy without an exec
 // section whose profiles resolve no exec rule. Such a policy has no default
 // action (no decision for an exec no rule matches), and the rule allows a
-// path nothing runs, so it changes no decision.
-var sourcePlaceholderRule = api.ExecRule{
-	Rule:   api.Rule{Name: "source-none", Action: api.ActionAllow},
-	Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/.kubescape-no-source-exec"}}},
+// path nothing runs, so it changes no decision. Each call builds a new path
+// slice: the compiled policy owns it, and later steps write it in place.
+func sourcePlaceholderRule() api.ExecRule {
+	return api.ExecRule{
+		Rule:   api.Rule{Name: sourcePlaceholderName, Action: api.ActionAllow},
+		Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/.kubescape-no-source-exec"}}},
+	}
 }
+
+const sourcePlaceholderName = "source-none"

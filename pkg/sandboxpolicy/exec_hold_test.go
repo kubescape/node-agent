@@ -928,21 +928,39 @@ func TestExecHoldSourcesZeroRulesKeepsRoute(t *testing.T) {
 	}
 	class := routes.class[key]
 	resolved = nil
-	for i, step := range []func(){
-		func() {},
-		func() { clock.now = clock.now.Add(10 * time.Minute) },
-		func() { resolveErr = errors.New("profile read failed") },
-		func() { clock.now = clock.now.Add(10 * time.Minute); resolveErr = nil },
-		func() { resolved = rules },
+	// held is the one exec rule the backend holds for the container.
+	held := func() api.ExecRule {
+		got := execPolicies(routes.plans[key])
+		if len(got) != 1 || got[0].Identity.UID != p.UID || len(got[0].Exec.Rules) != 1 {
+			t.Fatalf("backend holds %+v", routes.plans[key])
+		}
+		return got[0].Exec.Rules[0]
+	}
+	for i, step := range []struct {
+		change  func()
+		wantErr bool
+	}{
+		{change: func() {}},
+		{change: func() { clock.now = clock.now.Add(10 * time.Minute) }},
+		{change: func() { resolveErr = errors.New("profile read failed") }, wantErr: true},
+		{change: func() { clock.now = clock.now.Add(10 * time.Minute); resolveErr = nil }},
+		{change: func() { resolved = rules }},
 	} {
-		step()
-		_ = c.Refresh(t.Context(), discover(b))
+		step.change()
+		if err := c.Refresh(t.Context(), discover(b)); (err != nil) != step.wantErr {
+			t.Fatalf("step %d: refresh error %v, want error %v", i, err, step.wantErr)
+		}
 		if len(c.execHolds) != 0 || routes.withdrawn[key] || routes.class[key] != class {
 			t.Fatalf("step %d: holds %+v, withdrawn %v, class %q (was %q)", i, c.execHolds, routes.withdrawn[key], routes.class[key], class)
 		}
+		if i == 0 {
+			if r := held(); r.Name != sourcePlaceholderName {
+				t.Fatalf("zero-rule refresh: backend holds %+v, want the placeholder", r)
+			}
+		}
 	}
-	if got := execPolicies(c.active[key].plan); len(got) != 1 || got[0].Identity.UID != p.UID || got[0].Exec.Rules[0].Name == sourcePlaceholderRule.Name {
-		t.Fatalf("rules not published again: %+v", c.active[key].plan)
+	if r := held(); r.Name == sourcePlaceholderName || len(r.Target.Path) != 1 || r.Target.Path[0] != "/bin/sh" {
+		t.Fatalf("rules not published again: backend holds %+v", r)
 	}
 }
 
