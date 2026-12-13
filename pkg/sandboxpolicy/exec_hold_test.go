@@ -907,101 +907,83 @@ func TestExecHoldPendingFenceBlocksDeactivate(t *testing.T) {
 	}
 }
 
-// A sources policy whose profile drops from N exec rules to none, past the
-// hold's grace, and then back: the policy still selects the container with
-// exec intent (hasExec), so its hold does not expire into a terminal
-// binding, and the rules are published again on the live route (SUB-10631
-// review at bda13d0e).
-func TestExecHoldSourcesZeroRulesDoesNotExpire(t *testing.T) {
+// A sources policy whose profile drops from N exec rules to none and back,
+// with no reconcile for longer than the grace and a profile read error in
+// between: the policy keeps its exec route in its own class (the
+// placeholder rule), so no hold starts and the binding never goes terminal
+// (SUB-10631 reviews at bda13d0e, 484cced0 and 5ec6baa5).
+func TestExecHoldSourcesZeroRulesKeepsRoute(t *testing.T) {
 	p := policy("src", "ns")
 	p.Spec.Exec = nil
 	p.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
 	c, routes, _, _, clock := holdSetup(t, time.Minute, p)
 	rules := []api.ExecRule{{Rule: api.Rule{Name: "profile", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}
 	resolved := rules
-	c.resolver = resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return resolved, nil })
+	var resolveErr error
+	c.resolver = resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return resolved, resolveErr })
 	b := binding()
 	key := bindingKey(b)
 	if err := c.Refresh(t.Context(), discover(b)); err != nil {
 		t.Fatal(err)
 	}
+	class := routes.class[key]
 	resolved = nil
-	if err := c.Refresh(t.Context(), discover(b)); err != nil {
-		t.Fatal(err)
+	for i, step := range []func(){
+		func() {},
+		func() { clock.now = clock.now.Add(10 * time.Minute) },
+		func() { resolveErr = errors.New("profile read failed") },
+		func() { clock.now = clock.now.Add(10 * time.Minute); resolveErr = nil },
+		func() { resolved = rules },
+	} {
+		step()
+		_ = c.Refresh(t.Context(), discover(b))
+		if len(c.execHolds) != 0 || routes.withdrawn[key] || routes.class[key] != class {
+			t.Fatalf("step %d: holds %+v, withdrawn %v, class %q (was %q)", i, c.execHolds, routes.withdrawn[key], routes.class[key], class)
+		}
 	}
-	clock.now = clock.now.Add(2 * time.Minute)
-	if err := c.Refresh(t.Context(), discover(b)); err != nil {
-		t.Fatal(err)
-	}
-	if routes.withdrawn[key] {
-		t.Fatal("route withdrawn while the sources policy resolves no rule")
-	}
-	// No reconcile for longer than the grace before the rules come back.
-	clock.now = clock.now.Add(5 * time.Minute)
-	resolved = rules
-	if err := c.Refresh(t.Context(), discover(b)); err != nil {
-		t.Fatalf("rules back: %v", err)
-	}
-	if h, held := c.execHolds[key]; held || routes.withdrawn[key] {
-		t.Fatalf("binding not restored: hold %+v, withdrawn %v", h, routes.withdrawn[key])
-	}
-	if got := execPolicies(c.active[key].plan); len(got) != 1 || got[0].Identity.UID != p.UID {
+	if got := execPolicies(c.active[key].plan); len(got) != 1 || got[0].Identity.UID != p.UID || got[0].Exec.Rules[0].Name == sourcePlaceholderRule.Name {
 		t.Fatalf("rules not published again: %+v", c.active[key].plan)
 	}
 }
 
-// A hold kept by exec intent (a sources policy that resolves no exec rule)
-// gets its full grace again when the intent ends, however long ago the last
-// reconcile with intent was; and a reconcile whose policy fails to compile
-// (a profile read error) neither ends the intent nor expires the hold
-// (SUB-10631 review at 484cced0).
-func TestExecHoldIntentEndRestartsGraceAndSurvivesErrors(t *testing.T) {
-	for _, tc := range []string{"intent ends", "compile error"} {
+// No hold outlives its grace because of a sources policy with no resolved
+// exec rule (SUB-10631 review at 5ec6baa5): a Strict exec policy deleted
+// while an Audit one selects the container keeps no Strict held route, and
+// a sources policy deleted next to an unrelated invalid policy freezes no
+// hold.
+func TestExecHoldSourcesZeroRulesNoUnboundedHold(t *testing.T) {
+	for _, tc := range []string{"audit sources left", "unrelated invalid policy"} {
 		t.Run(tc, func(t *testing.T) {
-			p := policy("src", "ns")
-			p.Spec.Exec = nil
-			p.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
-			c, routes, _, client, clock := holdSetup(t, time.Minute, p)
-			rules := []api.ExecRule{{Rule: api.Rule{Name: "profile", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}
-			resolved := rules
-			var resolveErr error
-			c.resolver = resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return resolved, resolveErr })
+			c, _, _, client, clock := holdSetup(t, time.Minute, execPolicy("exec", api.ModeEnforce))
+			c.resolver = resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return nil, nil })
 			b := binding()
 			key := bindingKey(b)
 			if err := c.Refresh(t.Context(), discover(b)); err != nil {
 				t.Fatal(err)
 			}
-			resolved = nil
-			if err := c.Refresh(t.Context(), discover(b)); err != nil {
-				t.Fatal(err)
+			src := policy("src", "ns")
+			src.Spec.Exec = nil
+			src.Spec.Mode = api.ModeEnforce
+			if tc == "audit sources left" {
+				src.Spec.Mode = api.ModeAudit
 			}
-			// No reconcile for longer than the grace.
-			clock.now = clock.now.Add(10 * time.Minute)
-			switch tc {
-			case "intent ends":
+			src.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+			createPolicy(t, client, src, "src")
+			deletePolicy(t, client, "exec")
+			_ = c.Refresh(t.Context(), discover(b))
+			if tc == "unrelated invalid policy" {
+				invalid := httpOnlyPolicy("http")
+				invalid.Spec.Mode = "bogus"
+				createPolicy(t, client, invalid, "http")
 				deletePolicy(t, client, "src")
 				_ = c.Refresh(t.Context(), discover(b))
-				if h := c.execHolds[key]; routes.withdrawn[key] || h.end != execHoldActive {
-					t.Fatalf("hold expired when the intent ended: %+v, withdrawn %v", h, routes.withdrawn[key])
-				}
-				clock.now = clock.now.Add(time.Minute)
+			}
+			for i := 0; i < 3; i++ {
+				clock.now = clock.now.Add(time.Hour)
 				_ = c.Refresh(t.Context(), discover(b))
-				if !routes.withdrawn[key] {
-					t.Fatalf("hold not expired a grace after the intent ended: %+v", c.execHolds[key])
-				}
-			case "compile error":
-				resolveErr = errors.New("profile read failed")
-				_ = c.Refresh(t.Context(), discover(b))
-				if h := c.execHolds[key]; routes.withdrawn[key] || h.end != execHoldActive || !h.intent {
-					t.Fatalf("hold ended on a compile error: %+v, withdrawn %v", h, routes.withdrawn[key])
-				}
-				resolveErr, resolved = nil, rules
-				if err := c.Refresh(t.Context(), discover(b)); err != nil {
-					t.Fatalf("rules back: %v", err)
-				}
-				if _, held := c.execHolds[key]; held || routes.withdrawn[key] || len(execPolicies(c.active[key].plan)) != 1 {
-					t.Fatalf("not restored: %+v", c.active[key].plan)
-				}
+			}
+			if h, held := c.execHolds[key]; held && h.end == execHoldActive {
+				t.Fatalf("hold still active after hours: %+v", h)
 			}
 		})
 	}

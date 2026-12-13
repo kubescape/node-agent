@@ -776,3 +776,43 @@ func TestExecFencePendingOffStepSurvivesCandidateError(t *testing.T) {
 		t.Fatalf("pending fence step dropped on a candidate error: %+v", c.withdrawals)
 	}
 }
+
+// A tombstone's pending Off step skipped for a replacement exec policy stays
+// on the tombstone while it exists: when its withdrawal keeps a cleanup
+// error and the replacement is deleted before it publishes, the retry still
+// sets the child Off (SUB-10631 review at 5ec6baa5).
+func TestExecFenceSupersededOffStepKeptUntilTombstoneClears(t *testing.T) {
+	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"), networkOnlyPolicy("net"))
+	probe.inherited = true
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	invalid := httpOnlyPolicy("http")
+	invalid.Spec.Mode = "bogus"
+	updatePolicy(t, client, invalid)
+	probe.withdrawnError = errors.New("fence busy")
+	_ = c.Refresh(t.Context(), readBindings(b))
+	deletePolicy(t, client, "http")
+	deletePolicy(t, client, "net")
+	probe.prepareError = errors.New("census failed")
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if !c.withdrawals[key].fenceWithdrawPending {
+		t.Fatalf("no pending fence step: %+v", c.withdrawals)
+	}
+	probe.withdrawnError, probe.prepareError = nil, nil
+	createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
+	execBackend.withdrawPostCommit = true
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if old, kept := c.withdrawals[key]; !kept || !old.fenceWithdrawPending {
+		t.Fatalf("Off step dropped from the kept tombstone: %+v", c.withdrawals)
+	}
+	deletePolicy(t, client, "exec")
+	execBackend.withdrawPostCommit = false
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if _, kept := c.withdrawals[key]; kept || !slices.Contains(probe.removed, b.ContainerID) {
+		t.Fatalf("child not set Off after the replacement went away: tombstones %+v, fence Off %v", c.withdrawals, probe.removed)
+	}
+}

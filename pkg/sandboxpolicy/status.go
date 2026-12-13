@@ -988,8 +988,7 @@ func (c *Controller) restartCondition(p desiredPolicy) (metav1.Condition, bool) 
 		return metav1.Condition{}, false
 	}
 	// Exec is used also by ContainerProfile sources without an exec
-	// section (carriesExec): counted per policy, also on a node where its
-	// profiles resolve no exec rule yet, so the condition never claims more.
+	// section (carriesExec; with no resolved rule, the placeholder rule).
 	uses := map[string]bool{SectionPrivilege: p.spec.Privilege != nil, SectionNetwork: p.spec.Network != nil, SectionFile: p.spec.File != nil, "exec": p.spec.Exec != nil || len(p.spec.Sources) != 0}
 	var survive, lost, failed, pending []string
 	for _, s := range survivor.RestartSurvival() {

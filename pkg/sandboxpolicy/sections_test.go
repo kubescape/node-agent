@@ -1385,11 +1385,12 @@ func TestSectionBackendHTTPOnlyHeldWithdrawRefuses(t *testing.T) {
 }
 
 // A policy with ContainerProfile sources and no authored exec section,
-// compiled, reaches exec once its profile resolves an exec rule; an
-// http-only policy compiled next to it does not (SUB-10631 review: the
-// compiler must set importsExec). A profile with no exec entry yet keeps
-// the policy out of exec, also with a network section: the shared engine
-// refuses a policy with no rule (SUB-10631 owner review at 0552217e).
+// compiled, reaches exec; an http-only policy compiled next to it does not
+// (SUB-10631 review: the compiler must set importsExec). A profile with no
+// exec entry yet publishes the placeholder rule, also with a network
+// section: the shared engine refuses a policy with no rule (SUB-10631 owner
+// review at 0552217e), and the policy keeps its route in its own class
+// while its rule count changes (review at 5ec6baa5).
 func TestSectionBackendCompiledSourcesOnlyReachesExec(t *testing.T) {
 	ctx := context.Background()
 	binding := Binding{Namespace: "ns", ContainerName: "app"}
@@ -1403,12 +1404,11 @@ func TestSectionBackendCompiledSourcesOnlyReachesExec(t *testing.T) {
 		name    string
 		rules   []api.ExecRule
 		network bool
-		inExec  bool
 	}{
-		{"one rule", []api.ExecRule{{Rule: api.Rule{Name: "imported", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}, false, true},
-		{"one rule, network", []api.ExecRule{{Rule: api.Rule{Name: "imported", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}, true, true},
-		{"no rule", nil, false, false},
-		{"no rule, network", nil, true, false},
+		{"one rule", []api.ExecRule{{Rule: api.Rule{Name: "imported", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}, false},
+		{"one rule, network", []api.ExecRule{{Rule: api.Rule{Name: "imported", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}, true},
+		{"no rule", nil, false},
+		{"no rule, network", nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resolver := resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return tc.rules, nil })
@@ -1421,11 +1421,11 @@ func TestSectionBackendCompiledSourcesOnlyReachesExec(t *testing.T) {
 			}
 			policies := []CompiledPolicy{sourced, httpOnly}
 			got := s.ExecPlan(Plan{Revision: digest(policies), Policies: policies})
-			if tc.inExec && (len(got.Policies) != 1 || got.Policies[0].Identity.UID != "s") {
+			if len(got.Policies) != 1 || got.Policies[0].Identity.UID != "s" || len(got.Policies[0].Exec.Rules) == 0 {
 				t.Fatalf("exec plan %+v", got)
 			}
-			if !tc.inExec && (len(got.Policies) != 0 || got.Revision != "") {
-				t.Fatalf("a sources policy with no resolved exec rule reaches exec: %+v", got)
+			if placeholder := got.Policies[0].Exec.Rules[0].Name == sourcePlaceholderRule.Name; placeholder != (len(tc.rules) == 0) || got.Policies[0].Exec.Default != "" {
+				t.Fatalf("rules %+v", got.Policies[0].Exec)
 			}
 		})
 	}

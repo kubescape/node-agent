@@ -1587,16 +1587,26 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	// Finish committed removals before admitting a new plan for the same identity.
 	// Tombstones are cleanup ownership only, never evidence of active protection.
 	for key, old := range c.withdrawals {
+		superseded := false
 		if p, live := prepared[key]; live && old.fenceWithdrawPending && p.err == nil && !p.noExec() && c.execPlan(p.plan).Revision != "" {
 			// The census classifies the live container for an exec plan
-			// again (a replacement policy), never Off: the old Off step is
-			// superseded (Withdrawn would refuse it on every retry), and the
-			// replacement's own fence handover decides the child. A
-			// candidate with only an error (an invalid policy, a profile
-			// read error) has no replacement plan: the step stays.
+			// again (a replacement policy), never Off: this retry skips the
+			// old Off step (Withdrawn would refuse it), and the
+			// replacement's own fence handover decides the child once the
+			// tombstone clears. A candidate with only an error (an invalid
+			// policy, a profile read error) has no replacement plan: the
+			// step stays.
+			superseded = true
 			old.fenceWithdrawPending, old.execWithdrawPending = false, false
 		}
-		if err := c.withdraw(ctx, old); err != nil {
+		err := c.withdraw(ctx, old)
+		if t, kept := c.withdrawals[key]; kept && superseded {
+			// The tombstone stays (a cleanup error): so does its Off step,
+			// in case the replacement goes away before it publishes.
+			t.fenceWithdrawPending = true
+			c.withdrawals[key] = t
+		}
+		if err != nil {
 			failures = append(failures, err)
 			for _, p := range old.plan.Policies {
 				policyErrors[string(p.Identity.UID)] = errors.Join(policyErrors[string(p.Identity.UID)], err)

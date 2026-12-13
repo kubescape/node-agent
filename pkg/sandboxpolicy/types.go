@@ -168,13 +168,9 @@ type CompiledPolicy struct {
 }
 
 // carriesExec reports whether p reaches the exec engine: it has an exec
-// section, or it imports execs and its sources resolved at least one rule.
-// A sources policy whose profiles resolve no exec rule yet stays out: the
-// shared engine refuses a policy with no rule, which would leave its other
-// sections committed only in part.
-func (p CompiledPolicy) carriesExec() bool {
-	return p.Exec.Default != "" || (p.importsExec && len(p.Exec.Rules) > 0)
-}
+// section or imports execs. A sources policy whose profiles resolve no exec
+// rule carries Compile's placeholder rule (sourcePlaceholderRule).
+func (p CompiledPolicy) carriesExec() bool { return p.Exec.Default != "" || p.importsExec }
 
 type Plan struct {
 	Revision string           `json:"revision"`
