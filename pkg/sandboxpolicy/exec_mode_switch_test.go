@@ -1069,3 +1069,27 @@ func TestExecModeSwitchAttestationFailureNotReady(t *testing.T) {
 		t.Fatalf("retry: Ready %+v weakened %v", got, s.fence.weakened)
 	}
 }
+
+// Two bindings with the weaken pending and different causes: the status
+// error and message are the same at every report. c.active is a map; a
+// reordered cause list read as a change and rewrote the Kubernetes status
+// (statusWriteDue) at every refresh.
+func TestExecModeSwitchWeakenCausesStableOrder(t *testing.T) {
+	c, _, _, _ := setup(t, execPolicy("exec", api.ModeAudit))
+	p := parsePolicy(mustUnstructured(t, execPolicy("exec", api.ModeAudit)))
+	compiled := CompiledPolicy{Identity: p.identity}
+	compiled.Exec.Default = "allow"
+	for _, k := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		c.active[k] = installed{plan: Plan{Policies: []CompiledPolicy{compiled}}, execWeakenPending: true, execWeakenCause: "weaken failed " + k}
+	}
+	first := c.report(p, nil).Status
+	if !strings.Contains(first.Error, "weaken failed a") || !strings.Contains(first.Error, "weaken failed h") {
+		t.Fatalf("causes missing from the status error %q", first.Error)
+	}
+	for range 100 {
+		got := c.report(p, nil).Status
+		if got.Error != first.Error || got.Conditions[0].Message != first.Conditions[0].Message {
+			t.Fatalf("unstable status:\nerror %q\nwant  %q\nmessage %q\nwant    %q", got.Error, first.Error, got.Conditions[0].Message, first.Conditions[0].Message)
+		}
+	}
+}

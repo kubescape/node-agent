@@ -116,6 +116,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			count(compiled, "exact")
 		}
 	}
+	// Sorted: c.active is a map, and a reordered status error reads as a
+	// change (statusWriteDue) and rewrites the status at every refresh.
+	slices.Sort(weakenCauses)
 	// weakenInMessage: the failure branch put the weaken note (no claim)
 	// in the message; an override that replaces the message clears it, and
 	// the note is added after the last override (with the claim only when
