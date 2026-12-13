@@ -1558,14 +1558,6 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			}
 		}
 	}
-	// A pending exec cleanup of a WithdrawExec whose binding no caller
-	// replaces or withdraws again (an exec-only held withdrawal, a route
-	// with no plan left) has no other retry.
-	if sections, ok := c.backend.(execSections); ok {
-		if err := sections.RetryExecCleanups(ctx); err != nil {
-			failures = append(failures, err)
-		}
-	}
 	for key, old := range c.active {
 		if _, ok := c.bindings[key]; !ok {
 			if err := c.withdraw(ctx, old); err != nil {
@@ -1694,6 +1686,15 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		if current.held != nil && !current.holdWithdraw {
 			c.holdCommitted(key, current, execOut)
+		}
+	}
+	// A pending exec cleanup of a WithdrawExec whose binding no caller
+	// replaces or withdraws again (an exec-only held withdrawal, a route
+	// with no plan left) has no other retry. After the binding calls, so
+	// a cleanup one of them finished is not reported as pending.
+	if sections, ok := c.backend.(execSections); ok {
+		if err := sections.RetryExecCleanups(ctx); err != nil {
+			failures = append(failures, err)
 		}
 	}
 	c.failedBindings = failedBindings
@@ -2697,9 +2698,6 @@ func (c *Controller) withdrawDisabled(ctx context.Context) error {
 	for _, pending := range c.withdrawals {
 		failures = append(failures, c.withdraw(ctx, pending))
 	}
-	if sections, ok := c.backend.(execSections); ok {
-		failures = append(failures, sections.RetryExecCleanups(ctx))
-	}
 	for key, old := range c.active {
 		retained := Plan{}
 		for _, p := range old.plan.Policies {
@@ -2723,6 +2721,10 @@ func (c *Controller) withdrawDisabled(ctx context.Context) error {
 		}
 		retained.Revision = digest(retained.Policies)
 		failures = append(failures, c.replace(ctx, old.binding, retained, nil))
+	}
+	// After the binding calls, as in reconcile.
+	if sections, ok := c.backend.(execSections); ok {
+		failures = append(failures, sections.RetryExecCleanups(ctx))
 	}
 	return errors.Join(failures...)
 }

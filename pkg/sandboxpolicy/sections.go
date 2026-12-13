@@ -64,7 +64,9 @@ type execCleanup struct {
 }
 
 // touchExecCleanup marks the binding's pending exec cleanup as retried by
-// another call. Runs under mu.
+// another call: call it only right before that call runs the exec backend
+// (a held call does not), or a binding held across refreshes is never
+// retried. Runs under mu.
 func (s *SectionBackend) touchExecCleanup(k string) {
 	if e, ok := s.execCleanups[k]; ok {
 		e.touched = true
@@ -904,7 +906,6 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := bindingKey(binding)
-	s.touchExecCleanup(k)
 	old := s.withFailing(k, s.normalize(s.active[k]))
 	want := s.split(plan)
 	// A partial commit (revision "") stays unconfirmed until a Replace
@@ -923,6 +924,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		if held != nil {
 			return ReplaceResult{ProtectionUnconfirmed: exists}, ExecSectionResult{Held: true}, fmt.Errorf("exec section: %w", held)
 		}
+		s.touchExecCleanup(k)
 		r, err := s.exec.Replace(ctx, binding, plan)
 		exec := ExecSectionResult{Committed: r.Committed && r.ActiveRevision == plan.Revision, Unconfirmed: r.ProtectionUnconfirmed}
 		if r.Committed {
@@ -1003,6 +1005,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		failed = append(failed, fmt.Errorf("exec section: %w", held))
 		exec.Held = true
 	} else {
+		s.touchExecCleanup(k)
 		e := apply(ctx, s.exec, binding, oldExec, want.exec)
 		exec.Committed, exec.Unconfirmed = e.committed, e.unconfirmed
 		unconfirmed = unconfirmed || e.unconfirmed
@@ -1189,13 +1192,13 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := bindingKey(binding)
-	s.touchExecCleanup(k)
 	old := s.withFailing(k, s.normalize(s.active[k]))
 	if old.execOnly() {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
 		if held != nil {
 			return WithdrawResult{ProtectionUnconfirmed: old.exec.Revision != "" || old.execCleanup}, fmt.Errorf("exec section: %w", held)
 		}
+		s.touchExecCleanup(k)
 		r, err := s.exec.Withdraw(ctx, binding)
 		switch {
 		case r.Committed && err != nil:
@@ -1209,6 +1212,7 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	if held != nil && (old.exec.Revision != "" || old.execCleanup) {
 		e, eerr = WithdrawResult{ProtectionUnconfirmed: true}, fmt.Errorf("exec section: %w", held)
 	} else if held == nil {
+		s.touchExecCleanup(k)
 		e, eerr = s.exec.Withdraw(ctx, binding)
 	}
 	result := WithdrawResult{Committed: e.Committed, ProtectionUnconfirmed: e.ProtectionUnconfirmed}

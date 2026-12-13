@@ -942,7 +942,7 @@ func TestExecHoldExecOnlyCleanupErrorIsRetried(t *testing.T) {
 		t.Fatalf("exec withdrawals %d, fence Off %v", execBackend.withdrawals, probe.removed)
 	}
 	execBackend.withdrawPostCommit = false
-	for i, want := range []int{1, 2, 2} {
+	for i, want := range []int{2, 2, 2} {
 		if err := c.Refresh(t.Context(), discover(b)); !errors.As(err, &refused) || refused.Reason != ExecHoldModeChange {
 			t.Fatalf("refresh %d: %v", i, err)
 		}

@@ -726,9 +726,6 @@ func TestExecFenceNoPlanCleanupErrorIsRetried(t *testing.T) {
 		t.Fatalf("exec withdrawals %d, fence Off %v, tombstones %+v", execBackend.withdrawals, probe.removed, c.withdrawals)
 	}
 	probe.inherited = false // the child is Off: the fence asks for nothing more
-	if err := c.Refresh(t.Context(), readBindings(b)); err == nil || execBackend.withdrawals != 1 {
-		t.Fatalf("pending cleanup not reported, or retried twice: %v, %d exec withdrawals", err, execBackend.withdrawals)
-	}
 	if err := c.Refresh(t.Context(), readBindings(b)); err == nil || execBackend.withdrawals != 2 {
 		t.Fatalf("failing cleanup not retried: %v, %d exec withdrawals", err, execBackend.withdrawals)
 	}
@@ -737,5 +734,66 @@ func TestExecFenceNoPlanCleanupErrorIsRetried(t *testing.T) {
 		if err := c.Refresh(t.Context(), readBindings(b)); err != nil || execBackend.withdrawals != 3 {
 			t.Fatalf("refresh %d: %v, %d exec withdrawals (want 3)", i, err, execBackend.withdrawals)
 		}
+	}
+}
+
+// A mixed binding (exec and network) whose gate exec withdrawal committed
+// with a cleanup error: the refresh where the exec backend recovers
+// finishes the cleanup in the binding's Replace and succeeds, with no
+// pending report from RetryExecCleanups (SUB-10632 owner comment at
+// 6808af11, controller.go).
+func TestExecFenceMixedCleanupRecoveryRefreshSucceeds(t *testing.T) {
+	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), networkOnlyPolicy("net"))
+	probe.inherited = true
+	b := binding()
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	execBackend.withdrawPostCommit = true
+	if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+		t.Fatal("cleanup error not reported")
+	}
+	execBackend.withdrawPostCommit = false
+	probe.inherited = false
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatalf("recovery refresh: %v", err)
+	}
+	if n := len(c.backend.(*SectionBackend).execCleanups); n != 0 {
+		t.Fatalf("%d exec cleanups still pending", n)
+	}
+}
+
+// A mixed binding whose exec cleanup is pending, held by a failed fence census
+// across refreshes: its held Replace never calls exec, so it does not stop
+// RetryExecCleanups, which retries the cleanup each refresh and finishes
+// it once the exec backend recovers (SUB-10632 owner comment at 6808af11,
+// sections.go).
+func TestExecFenceHeldMixedCleanupIsRetried(t *testing.T) {
+	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), networkOnlyPolicy("net"))
+	probe.inherited = true
+	b := binding()
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	execBackend.withdrawPostCommit = true
+	_ = c.Refresh(t.Context(), readBindings(b))
+	sections := c.backend.(*SectionBackend)
+	if len(sections.execCleanups) != 1 {
+		t.Fatalf("cleanup not pending: %+v", sections.execCleanups)
+	}
+	probe.prepareError = errors.New("census failed")
+	for i := 0; i < 2; i++ {
+		withdrawals := execBackend.withdrawals
+		_ = c.Refresh(t.Context(), readBindings(b))
+		if execBackend.withdrawals != withdrawals+1 {
+			t.Fatalf("held refresh %d: %d -> %d exec withdrawals (want one retry)", i, withdrawals, execBackend.withdrawals)
+		}
+	}
+	execBackend.withdrawPostCommit = false
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if len(sections.execCleanups) != 0 || sections.active[bindingKey(b)].execCleanup {
+		t.Fatalf("cleanup not finished after recovery: %+v, %+v", sections.execCleanups, sections.active[bindingKey(b)])
 	}
 }
