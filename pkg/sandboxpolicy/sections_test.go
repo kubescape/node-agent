@@ -1424,7 +1424,7 @@ func TestSectionBackendCompiledSourcesOnlyReachesExec(t *testing.T) {
 			if len(got.Policies) != 1 || got.Policies[0].Identity.UID != "s" || len(got.Policies[0].Exec.Rules) == 0 {
 				t.Fatalf("exec plan %+v", got)
 			}
-			if placeholder := got.Policies[0].Exec.Rules[0].Name == sourcePlaceholderRule.Name; placeholder != (len(tc.rules) == 0) || got.Policies[0].Exec.Default != "" {
+			if placeholder := got.Policies[0].Exec.Rules[0].Name == sourcePlaceholderName; placeholder != (len(tc.rules) == 0) || got.Policies[0].Exec.Default != "" {
 				t.Fatalf("rules %+v", got.Policies[0].Exec)
 			}
 		})
