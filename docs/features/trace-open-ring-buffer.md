@@ -12,7 +12,7 @@ related_code:
 
 The trace_open gadget sends its events to user space through an 8 MiB BPF
 ring buffer (`GADGET_TRACER_MAP(events, 8 * 1024 * 1024)`). The other gadgets
-keep 256 KiB.
+keep 256 KiB or 1 MiB.
 
 ## Why 8 MiB
 
@@ -33,7 +33,9 @@ alerted. 8 MiB holds about 5,800 open events.
 ## Cost
 
 The ring buffer is kernel memory, allocated once per node when the gadget
-starts: 8 MiB instead of 256 KiB. A BPF ring buffer size must be a power of
+starts: 8 MiB instead of 256 KiB. On kernel 5.11 and newer it is charged to
+the memory cgroup of node-agent, so it counts against the agent's memory
+limit. A BPF ring buffer size must be a power of
 two and a multiple of the page size.
 
 ## Seeing loss
