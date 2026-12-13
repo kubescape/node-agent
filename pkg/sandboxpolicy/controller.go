@@ -1937,8 +1937,10 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// replace (execWithdrawPending): the route may already be gone from the
 	// exec section, which then no longer reports it (OwnsExec).
 	var withdrawErr error
-	// Kept while a census skips the gate and the exec plan stays empty.
-	withdrawPending := c.active[key].execWithdrawPending && c.execPlan(plan).Revision == ""
+	// Kept until the gate withdraws cleanly or an exec plan commits (its
+	// fence handover replaces the withdrawal): a held or failed exec plan
+	// leaves it pending.
+	withdrawPending := c.active[key].execWithdrawPending
 	if hasSections && c.options.ExecFence != nil && census == nil && c.execPlan(plan).Revision == "" && (sections.OwnsExec(binding) || withdrawPending) {
 		retry := withdrawPending
 		old, hasOld := c.active[key]
@@ -2087,6 +2089,9 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		result.ProtectionUnconfirmed = true
 		err = errors.Join(podHold, err)
 	}
+	if exec.Committed && execRevision != "" {
+		withdrawPending = false
+	}
 	if withdrawPending {
 		result.ProtectionUnconfirmed = true
 		err = errors.Join(withdrawErr, err, errExecWithdrawPending)
@@ -2231,14 +2236,18 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 			}
 			return err
 		}
+		fenceErr := c.fenceWithdrawn(ctx, binding, result)
 		if hasOld {
 			// Its exec part is gone until the replace that follows commits.
 			old.protectionUnconfirmed = true
 			old.execKeepsAudit = false
 			old.execMappingsNotEnforceable = false // no exec route: no gate to report
+			// The exec section no longer reports the route (OwnsExec): an
+			// unfinished withdrawal is retried by replaceExec's gate.
+			old.execWithdrawPending = old.execWithdrawPending || err != nil || fenceErr != nil
 			c.active[bindingKey(binding)] = old
 		}
-		return errors.Join(err, c.fenceWithdrawn(ctx, binding, result))
+		return errors.Join(err, fenceErr)
 	}
 	if !hasOld {
 		old = installed{binding: binding}
@@ -2307,7 +2316,11 @@ func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicit
 	key := bindingKey(old.binding)
 	// A gate withdrawal whose fence step failed (execWithdrawPending) is a
 	// pending fence step of this withdrawal too.
-	old.fenceWithdrawPending = old.fenceWithdrawPending || old.execWithdrawPending
+	// A container gone from the census has no fence row to set Off
+	// (ExecFenceManager.withdrawal refuses it), so it gets no such step.
+	if _, live := c.bindings[key]; live {
+		old.fenceWithdrawPending = old.fenceWithdrawPending || old.execWithdrawPending
+	}
 	old.execWithdrawPending = false
 	result, err := c.backend.Withdraw(ctx, old.binding)
 	if result.Committed {
