@@ -462,6 +462,18 @@ func TestInvariants(t *testing.T) {
 			}
 			return w
 		}},
+		{"switch/weaken pending, WitnessUnknown with a long error", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.fence.weakenFails = 10
+			w.weakenCause = "fence row busy"
+			long := errors.New("counter read failed: " + strings.Repeat("e", 700))
+			w.c.backend = &rateSwitchRoutes{switchRoutes: s.routes, report: RateReport{Unknown: long}}
+			refresh(t, w)
+			if r := w.writer.reports["exec"].Status; r.Conditions[0].Reason != "WitnessUnknown" || !strings.Contains(r.Error, "fence row busy") {
+				t.Fatalf("setup: reason %s; the status error must carry the weaken cause: %q", r.Conditions[0].Reason, r.Error)
+			}
+			return w
+		}},
 		{"held/drain", func(t *testing.T) *invWorld { return invHeld(t, true) }},
 		{"held/definite refusal", func(t *testing.T) *invWorld { return invHeld(t, false) }},
 		{"partial commit/drain", func(t *testing.T) *invWorld {

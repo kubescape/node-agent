@@ -1081,8 +1081,16 @@ func (m *ExecFenceManager) refusesRefence(key uint64) bool {
 	if !m.routeAudit(key) {
 		return false
 	}
+	if _, unmarked := m.unmarked[key]; unmarked {
+		return false // no marked exec route: refence strips nothing
+	}
 	v, ok := m.bindings[key]
-	return !ok || v.mode != rf.Audit
+	if !ok {
+		// Native-only custody (a held pod's census): no fence child of this
+		// agent, so refence strips no handover (it returns nil).
+		return m.native[key] == nil || m.native[key].pod != 0
+	}
+	return v.mode != rf.Audit
 }
 func (m *ExecFenceManager) BeforeNativeChange(_ context.Context, b sandboxpolicy.Binding) error {
 	m.mu.Lock()

@@ -1833,8 +1833,10 @@ the states; `TestInvariants` (controller) and `TestPublicationInvariants`
   FailClosedRate, an unreadable witness) is not True, or a binding with the
   weaken pending is unconfirmed now (its handover may be gone), the note
   keeps the pending weaken and its cause without the claim. The note is
-  composed after those overrides, so none drops it; the message before it
-  stays whole and the note's cause is cut to the room left (R7). Why: Ready, and the claim, must
+  composed after those overrides, so none drops it: the message before it
+  comes first and is cut only as far as the note needs (an override's long
+  error), and the status error carries every weaken cause on every path
+  (R7). Why: Ready, and the claim, must
   not survive a failed verification.
 - **R4.** The status claims Strict enforcement only for a Strict route
   that is confirmed. One predicate (`strictConfirmed`) decides it for

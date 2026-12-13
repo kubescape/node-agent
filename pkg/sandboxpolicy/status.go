@@ -429,10 +429,31 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// After every readiness override: the pending weaken and its cause
 		// always; "the Audit exec policy is enforced" only when the final
 		// Ready is True (R3's exception) and no binding with the weaken
-		// pending is unconfirmed now. The message before the note stays
-		// whole (the most serious claim, R7) and the note's cause is cut to
-		// the room left; the status error keeps every cause.
+		// pending is unconfirmed now. The message before the note comes
+		// first (the most serious claim, R7); it is cut only so the note
+		// fits as composed alone (its causes already bounded), e.g. after
+		// an override's long error. The status error carries every weaken
+		// cause on this path too.
 		part := execWeakenPart(weakenPending, weakenCauses, ready == metav1.ConditionTrue && !weakenUnconfirmed)
+		alone, _ := composeStatusTail([]statusPart{part}, nil)
+		// composeStatusTail counts a separator after the refusal and
+		// one before the part.
+		room := api.MaxStatusDiagnosticLength - utf8.RuneCountInString(alone) - 2*len("; ")
+		var cutMessage bool
+		message, cutMessage = boundedText(message, max(0, room))
+		status.Truncated = status.Truncated || cutMessage
+		causes := []string{}
+		if status.Error != "" {
+			causes = append(causes, status.Error)
+		}
+		for _, cause := range weakenCauses {
+			if cause != "" && !strings.Contains(status.Error, cause) {
+				causes = append(causes, cause)
+			}
+		}
+		var errCut bool
+		status.Error, errCut = boundedText(strings.Join(causes, "\n"), api.MaxStatusErrorLength)
+		status.Truncated = status.Truncated || errCut
 		composed, cut := composeStatusTail([]statusPart{part}, []string{message})
 		if message == "" {
 			composed, cut = composeStatusTail([]statusPart{part}, nil)
