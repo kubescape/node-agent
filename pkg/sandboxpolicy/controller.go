@@ -2040,9 +2040,8 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			}
 			return &protectionError{errors.Join(census, errProtectionUnconfirmed)}
 		}
-		published := c.now()
+		// exec.Published: SectionBackend times its exec call only.
 		result, exec, err = sections.ReplaceExec(ctx, binding, plan, census)
-		exec.Published = c.now().Sub(published)
 		if exec.Held && censusHeld {
 			result.ProtectionUnconfirmed = true
 		}
@@ -2069,9 +2068,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// The exec section's own outcome, also without the fence: the
 			// hold (holdCommitted) reads it, and another section's failure
 			// must not hide a committed exec section.
-			published := c.now()
 			result, exec, err = sections.ReplaceExec(ctx, binding, plan, nil)
-			exec.Published = c.now().Sub(published)
 		} else {
 			_, ownsExec = c.active[key]
 			published := c.now()

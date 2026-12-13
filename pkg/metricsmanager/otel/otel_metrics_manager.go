@@ -289,7 +289,7 @@ func NewOTELMetricsManager(ownContainerID, ownPodUID string, hostCgroupMounted b
 	m.sandboxExecModeSwitchTotal = mustCounter("node_agent.sandbox_policy.exec_mode_switch.total",
 		"Live exec mode switch outcomes of running containers, by direction and result")
 	m.sandboxExecModeSwitchDrain = mustHistogram("node_agent.sandbox_policy.exec_mode_switch.drain_seconds",
-		"Duration of a live exec mode switch publication (committed, or refused while in-flight execs drained)", "s",
+		"Duration of a live exec mode switch's exec backend call (committed, or refused while in-flight execs drained); other sections' work is not included", "s",
 		[]float64{0.01, 0.05, 0.1, 0.5, 1, 2.5, 5, 10, 15, 30})
 
 	registerResourceMetrics(meter, &m.containerCount, ownContainerID, ownPodUID, hostCgroupMounted)

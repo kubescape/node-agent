@@ -163,6 +163,14 @@ var strictClaimPhrases = []string{
 	"keeps the last-good Strict exec route of the other",
 }
 
+// auditClaimPhrase: the weaken note's claim that this agent's Audit exec
+// route enforces. Made only on current evidence of the handover: the
+// policy is Ready (the R3 exception: attested Audit route, child bound) and
+// no binding with the weaken pending is unconfirmed now. Otherwise the note
+// keeps the pending weaken and its cause, without the claim. The invariant
+// harness checks it.
+const auditClaimPhrase = "the Audit exec policy is enforced"
+
 // switchRoutes orders the route variants of one reason in the message.
 var switchRouteOrder = []string{"", routeHeld, routeUnconfirmed}
 
@@ -218,7 +226,7 @@ const (
 	execSwitchUnconfirmedMessage            = "switching exec from Strict to Audit did not commit; this binding's exec protection is unconfirmed (no Strict exec policy is confirmed), retried at the next refresh"
 	execSwitchUnconfirmedDrainingMessage    = "switching exec from Strict to Audit: execs of the old revision were still in flight; this binding's exec protection is unconfirmed (no Strict exec policy is confirmed), retried at the next refresh"
 	execSwitchHeldDrainingMessage           = "switching exec from Strict to Audit: execs of the old revision were still in flight; the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh"
-	execWeakenPendingNote                   = "exec restart fence still Strict for %d container(s) until its weaken step succeeds (retried at each refresh); the Audit exec policy is enforced"
+	execWeakenPendingNote                   = "exec restart fence still Strict for %d container(s) until its weaken step succeeds (retried at each refresh)"
 )
 
 // execSwitchRank orders the switch reasons, ExecModeSwitchRestartRequired
@@ -707,7 +715,7 @@ func (c *Controller) strictConfirmed(key string, b preparedExecBinding, backendE
 // weaken steps (bounded: a restart in this state leaves the container
 // denying every exec, so the cause must be visible).
 func execWeakenNote(n int, causes []string) string {
-	part := execWeakenPart(n, causes)
+	part := execWeakenPart(n, causes, true)
 	if part.text == "" {
 		return ""
 	}
@@ -717,7 +725,7 @@ func execWeakenNote(n int, causes []string) string {
 
 // execWeakenPart is the weaken note with its causes kept apart (no text:
 // no pending weaken).
-func execWeakenPart(n int, causes []string) statusPart {
+func execWeakenPart(n int, causes []string, claim bool) statusPart {
 	if n == 0 {
 		return statusPart{}
 	}
@@ -725,7 +733,11 @@ func execWeakenPart(n int, causes []string) statusPart {
 	// status at every refresh.
 	causes = slices.DeleteFunc(slices.Clone(causes), func(c string) bool { return c == "" })
 	slices.Sort(causes)
-	return statusPart{text: fmt.Sprintf(execWeakenPendingNote, n), cause: strings.Join(causes, "; ")}
+	text := fmt.Sprintf(execWeakenPendingNote, n)
+	if claim {
+		text += "; " + auditClaimPhrase
+	}
+	return statusPart{text: text, cause: strings.Join(causes, "; ")}
 }
 
 // execWeakenCauseLength bounds the weaken causes in the status note, and

@@ -414,6 +414,16 @@ func TestInvariants(t *testing.T) {
 			refresh(t, w)
 			return w
 		}},
+		{"switch/weaken fails while bound, then the child is unbound", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.fence.weakenFails = 10
+			refresh(t, w) // the switch commits, its weaken fails, the child bound
+			// The next refresh finds the handover gone: the census refuses
+			// the revision with the child unbound (owner's repro, #1283).
+			s.fence.notSwitchable, s.fence.unowned = true, true
+			refresh(t, w)
+			return w
+		}},
 		{"held/drain", func(t *testing.T) *invWorld { return invHeld(t, true) }},
 		{"held/definite refusal", func(t *testing.T) *invWorld { return invHeld(t, false) }},
 		{"partial commit/drain", func(t *testing.T) *invWorld {
@@ -529,6 +539,11 @@ func checkInvariants(t *testing.T, w *invWorld) {
 			if !ok || !slices.ContainsFunc(active.committedExec(), func(c CompiledPolicy) bool { return string(c.Identity.UID) == uid }) {
 				t.Errorf("R5: %s carries the weaken note but is not on the exec route (committed exec %v)", uid, policyUIDs(active.committedExec()))
 			}
+		}
+		// R3/R4, Audit side: "the Audit exec policy is enforced" only on
+		// current evidence of the handover (not unconfirmed now).
+		if strings.Contains(msg, auditClaimPhrase) && (unconfirmed || ready.Status != metav1.ConditionTrue) {
+			t.Errorf("R3/R4: %s claims Audit enforced without a confirmed handover (Ready %s, unconfirmed %v): %q", uid, ready.Status, unconfirmed, msg)
 		}
 		// R3.
 		if ready.Status == metav1.ConditionTrue && w.fence != nil {

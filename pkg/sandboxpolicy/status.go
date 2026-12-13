@@ -81,6 +81,10 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	// binding does not wait for the fence. The mapping gate is the exec
 	// route's too.
 	weakenPending, weakenCauses := 0, []string(nil)
+	// weakenUnconfirmed: a binding with the weaken pending is unconfirmed
+	// now (its handover may be gone): the note keeps its cause but not the
+	// Audit claim (auditClaimPhrase).
+	weakenUnconfirmed := false
 	for _, installed := range c.active {
 		onExecRoute := slices.ContainsFunc(installed.committedExec(), func(compiled CompiledPolicy) bool {
 			return compiled.Identity.UID == p.identity.UID
@@ -89,6 +93,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		// (execSwitchEndedMessage): nothing there is enforced or retried.
 		if installed.execWeakenPending && onExecRoute && !c.execSwitches[bindingKey(installed.binding)].ended {
 			weakenPending++
+			weakenUnconfirmed = weakenUnconfirmed || installed.protectionUnconfirmed
 			if !slices.Contains(weakenCauses, installed.execWeakenCause) {
 				weakenCauses = append(weakenCauses, installed.execWeakenCause)
 			}
@@ -111,7 +116,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			count(compiled, "exact")
 		}
 	}
-	weakenPart := execWeakenPart(weakenPending, weakenCauses)
+	weakenPart := execWeakenPart(weakenPending, weakenCauses, !weakenUnconfirmed)
 	// Pod cgroup bindings enforce too, even when no container binding does,
 	// but only where the witness counters confirm it.
 	if reporter, ok := c.backend.(PodPlanReporter); ok {
@@ -350,7 +355,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			tail = append(tail, switchParts...)
 		}
 		if weakenPart.text != "" {
-			tail = append(tail, weakenPart)
+			// Not Ready: no current evidence confirms the handover, so the
+			// note keeps the pending weaken and its cause, not the claim.
+			tail = append(tail, execWeakenPart(weakenPending, weakenCauses, false))
 			weakenPart = statusPart{}
 		}
 		if kept+lost > 0 {

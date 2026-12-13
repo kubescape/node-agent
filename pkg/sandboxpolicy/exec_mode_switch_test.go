@@ -184,14 +184,66 @@ func (f *switchFence) verifyAndMove(ctx context.Context, b Binding, revision str
 
 // switchMetrics records the switch metrics.
 type switchMetrics struct {
-	results []string
-	drains  int
+	results      []string
+	drains       int
+	drainSeconds []float64
 }
 
 func (m *switchMetrics) ReportSandboxPolicyExecModeSwitch(direction, result string) {
 	m.results = append(m.results, direction+"/"+result)
 }
-func (m *switchMetrics) ReportSandboxPolicyExecModeSwitchDrain(float64) { m.drains++ }
+func (m *switchMetrics) ReportSandboxPolicyExecModeSwitchDrain(seconds float64) {
+	m.drains++
+	m.drainSeconds = append(m.drainSeconds, seconds)
+}
+
+// slowBackend is a section backend whose Replace takes step on the test
+// clock.
+type slowBackend struct {
+	Backend
+	clk  *time.Time
+	step time.Duration
+}
+
+func (b *slowBackend) Replace(ctx context.Context, binding Binding, plan Plan) (ReplaceResult, error) {
+	*b.clk = b.clk.Add(b.step)
+	return b.Backend.Replace(ctx, binding, plan)
+}
+
+// exec_mode_switch.drain_seconds times the exec backend call only: a slow
+// network section moved in the same SectionBackend call is not in it
+// (#1283 review). Before, the controller timed the whole ReplaceExec.
+func TestExecModeSwitchDrainTimesOnlyExec(t *testing.T) {
+	both := execPolicy("exec", api.ModeEnforce)
+	both.Spec.Network = netSpec(api.ActionDeny).Network
+	c, routes, _, client, _ := holdSetup(t, time.Minute, both)
+	clk := time.Unix(1_000_000, 0)
+	now := func() time.Time { return clk }
+	c.options.Now = now
+	sr := &switchRoutes{igRoutes: routes, supported: true}
+	sections, err := NewSectionBackend(sr, &fakeBackend{plans: map[string]Plan{}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sections.now = now
+	c.backend = sections.WithNetwork(&slowBackend{Backend: &fakeBackend{plans: map[string]Plan{}}, clk: &clk, step: 10 * time.Second}, nil)
+	c.options.ExecFence = &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend}, weaken: true, strict: map[string]bool{}}
+	metrics := &switchMetrics{}
+	c.options.ExecModeSwitchMetrics = metrics
+	b := binding()
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	audit := execPolicy("exec", api.ModeAudit)
+	audit.Spec.Network = netSpec(api.ActionAllow).Network // the network section moves too
+	updatePolicy(t, client, audit)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(metrics.results, execSwitchStrictToAudit+"/committed") || !slices.Equal(metrics.drainSeconds, []float64{0}) {
+		t.Fatalf("results %v drain seconds %v, want one committed switch timed without the 10s network section", metrics.results, metrics.drainSeconds)
+	}
+}
 
 type switchCase struct {
 	c       *Controller
@@ -708,8 +760,10 @@ func TestExecModeSwitchWeakenPendingKeepsIntent(t *testing.T) {
 	if strings.Contains(ready.Message, "Strict policy kept") || strings.Contains(ready.Message, "last-good Strict") || ready.Reason == ExecModeSwitching || ready.Reason == ExecModeSwitchUnsupported {
 		t.Fatalf("status claims a kept Strict route over the Audit route: %+v", ready)
 	}
-	if status := s.writer.reports["exec"].Status; !strings.Contains(status.Error, "policy UID") || !strings.Contains(ready.Message, "Audit exec policy is enforced") {
-		t.Fatalf("Ready %+v error %q, want the revision's own refusal over the Audit route", ready, status.Error)
+	// Not Ready: the note keeps the pending weaken and its cause, but
+	// claims no enforcement without current evidence (auditClaimPhrase).
+	if status := s.writer.reports["exec"].Status; !strings.Contains(status.Error, "policy UID") || !strings.Contains(ready.Message, "until its weaken step succeeds") || strings.Contains(ready.Message, auditClaimPhrase) {
+		t.Fatalf("Ready %+v error %q, want the revision's own refusal and the weaken note without the Audit claim", ready, status.Error)
 	}
 }
 

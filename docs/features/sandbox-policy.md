@@ -1763,7 +1763,9 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   (`ExecBindingTerminalError`) ends its switch with no result.
   `node_agent.sandbox_policy.exec_mode_switch.drain_seconds` records how
   long each committed or draining switch publication took: the exec
-  publication only, without the fence and attestation steps.
+  backend call only (timed inside `SectionBackend` for a mixed policy),
+  without the other sections' work and without the fence and attestation
+  steps.
 - **IG refusals.** Matched with `errors.Is` on IG's sentinels.
   `ErrSharedRevisionDraining` (the route still busy with execs or forks
   past the drain timeout, or a retiring record still held) is
@@ -1825,8 +1827,12 @@ the states; `TestInvariants` (controller) and `TestPublicationInvariants`
   route that actually committed. The one exception is a pending weaken
   whose child is Strict and bound to this agent's attested Audit route
   (known limit: an agent outage in that state denies every exec until the
-  container restarts, DESIGN Q4). Why: Ready must not survive a failed
-  verification.
+  container restarts, DESIGN Q4). The weaken note claims "the Audit exec
+  policy is enforced" only in that Ready state, on current evidence: when
+  the policy is not Ready, or a binding with the weaken pending is
+  unconfirmed now (its handover may be gone), the note keeps the pending
+  weaken and its cause without the claim. Why: Ready, and the claim, must
+  not survive a failed verification.
 - **R4.** The status claims Strict enforcement only for a Strict route
   that is confirmed. One predicate (`strictConfirmed`) decides it for
   every message that can say so (`strictClaimPhrases`: the switching and
