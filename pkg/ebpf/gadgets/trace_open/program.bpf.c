@@ -60,7 +60,11 @@ struct {
 	__type(value, struct args_t);
 } start SEC(".maps");
 
-GADGET_TRACER_MAP(events, 1024 * 256);
+/* 8 MiB, about 5,800 open events. An event is about 1.4 KiB (exepath, fpath,
+ * fname, ustack), so the earlier 256 KiB held about 180: a burst of process
+ * starts filled it, and the kernel dropped every open of whole processes.
+ * See docs/features/trace-open-ring-buffer.md. */
+GADGET_TRACER_MAP(events, 8 * 1024 * 1024);
 
 GADGET_TRACER(open, events, event);
 
