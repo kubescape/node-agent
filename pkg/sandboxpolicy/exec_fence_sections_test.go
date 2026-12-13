@@ -535,6 +535,61 @@ func TestExecFenceGateWithdrawalPendingSurvivesWithdraw(t *testing.T) {
 	}
 }
 
+// The gate's exec withdrawal committed with a cleanup error, the remaining
+// policies are then removed while the census fails (withdrawHoldingExec:
+// exec is not called), and the container exits: the exit drops the fence
+// Off step, but the tombstone still retries the native exec cleanup until it
+// is clean (SUB-10631 owner comment at 263f7ecf).
+func TestExecFenceGateCleanupErrorSurvivesHeldWithdrawAndExit(t *testing.T) {
+	for _, tc := range []string{"unconfirmed", "cleanup error"} {
+		t.Run(tc, func(t *testing.T) {
+			c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"), networkOnlyPolicy("net"))
+			probe.inherited = true
+			b := binding()
+			key := bindingKey(b)
+			if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+				t.Fatal(err)
+			}
+			deletePolicy(t, client, "exec")
+			fail := func(on bool) {
+				if tc == "unconfirmed" {
+					execBackend.withdrawUnconfirmed = on
+				} else {
+					execBackend.withdrawPostCommit = on
+				}
+			}
+			fail(true)
+			_ = c.Refresh(t.Context(), readBindings(b))
+			if !c.active[key].execWithdrawPending {
+				t.Fatalf("gate cleanup error not pending: %+v", c.active[key])
+			}
+			deletePolicy(t, client, "http")
+			deletePolicy(t, client, "net")
+			probe.prepareError = errors.New("census failed")
+			_ = c.Refresh(t.Context(), readBindings(b))
+			if _, pending := c.withdrawals[key]; !pending {
+				t.Fatalf("no tombstone after the held withdrawal: active %+v", c.active[key])
+			}
+			probe.prepareError = nil
+			withdrawals := execBackend.withdrawals
+			_ = c.Refresh(t.Context(), readBindings())
+			old, pending := c.withdrawals[key]
+			if !pending || execBackend.withdrawals == withdrawals {
+				t.Fatalf("exec cleanup dropped with the container: %d -> %d exec withdrawals, tombstones %+v", withdrawals, execBackend.withdrawals, c.withdrawals)
+			}
+			if old.fenceWithdrawPending {
+				t.Fatalf("fence Off step kept for a gone container: %+v", old)
+			}
+			fail(false)
+			withdrawals = execBackend.withdrawals
+			_ = c.Refresh(t.Context(), readBindings())
+			if _, pending := c.withdrawals[key]; pending || execBackend.withdrawals == withdrawals {
+				t.Fatalf("exec cleanup not retried to clean: %d -> %d exec withdrawals, tombstones %+v", withdrawals, execBackend.withdrawals, c.withdrawals)
+			}
+		})
+	}
+}
+
 // An http-only binding (noExec) whose exec withdrawal commits with a cleanup
 // error keeps the withdrawal pending: the next reconcile retries it, also
 // when the fence needs no step any more, and the binding is confirmed only

@@ -108,8 +108,8 @@ type installed struct {
 	// exec route (an empty exec plan where a route ran) failed; the next
 	// replace runs it again, and the binding stays unconfirmed until then.
 	execWithdrawPending bool
-	// fenceOnly (a tombstone): its backend withdrawal committed cleanly;
-	// only the fence step is left, so a retry never withdraws the key again
+	// fenceOnly (a tombstone): its backend withdrawal committed cleanly,
+	// with no earlier exec cleanup error left; only the fence step is left, so a retry never withdraws the key again
 	// (the key may hold a plan published after it).
 	fenceOnly bool
 }
@@ -2304,8 +2304,11 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 	if old.execWithdrawPending {
 		// The route went with the gate; its fence step did not: the
 		// tombstone retries it (withdrawSealed) once the census allows.
+		// Not fenceOnly: the gate's exec withdrawal may have left a
+		// cleanup error (WithdrawExec keeps none pending), and this hold
+		// never called exec, so the tombstone's backend Withdraw retries
+		// that cleanup, also after the container exits.
 		old.fenceWithdrawPending, old.execWithdrawPending = true, false
-		old.fenceOnly = err == nil
 		err = errors.Join(err, errExecWithdrawPending)
 	}
 	if err != nil {
