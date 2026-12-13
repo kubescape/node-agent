@@ -1587,11 +1587,13 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	// Finish committed removals before admitting a new plan for the same identity.
 	// Tombstones are cleanup ownership only, never evidence of active protection.
 	for key, old := range c.withdrawals {
-		if p, live := prepared[key]; live && old.fenceWithdrawPending && !(p.err == nil && (p.noExec() || c.execPlan(p.plan).Revision == "")) {
+		if p, live := prepared[key]; live && old.fenceWithdrawPending && p.err == nil && !p.noExec() && c.execPlan(p.plan).Revision != "" {
 			// The census classifies the live container for an exec plan
 			// again (a replacement policy), never Off: the old Off step is
 			// superseded (Withdrawn would refuse it on every retry), and the
-			// replacement's own fence handover decides the child.
+			// replacement's own fence handover decides the child. A
+			// candidate with only an error (an invalid policy, a profile
+			// read error) has no replacement plan: the step stays.
 			old.fenceWithdrawPending, old.execWithdrawPending = false, false
 		}
 		if err := c.withdraw(ctx, old); err != nil {
@@ -2441,7 +2443,10 @@ func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicit
 			delete(c.active, key)
 		}
 		if err != nil {
-			old.fenceOnly = backendErr == nil
+			// Clean only when confirmed too: fenceWithdrawn refuses an
+			// unconfirmed withdrawal, and a fenceOnly retry would set the
+			// child Off without withdrawing again.
+			old.fenceOnly = backendErr == nil && !result.ProtectionUnconfirmed
 			c.withdrawals[key] = old
 			return &withdrawalCleanupError{err}
 		}

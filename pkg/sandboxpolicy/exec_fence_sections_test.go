@@ -705,3 +705,74 @@ func TestExecFencePendingOffStepSupersededByReplacement(t *testing.T) {
 		})
 	}
 }
+
+// A tombstone whose backend withdrawal committed unconfirmed (no error) is
+// not fenceOnly: its retry withdraws the backend again, and the fence child
+// is set Off only after a confirmed withdrawal (SUB-10631 review at
+// c4ad83f8).
+func TestExecFenceUnconfirmedWithdrawalIsNotFenceOnly(t *testing.T) {
+	c, backend, _, client := setup(t, execPolicy("exec", api.ModeEnforce))
+	probe := &reconcileFenceProbe{backend: backend, inherited: true}
+	c.options.ExecFence = probe
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	backend.withdrawUnconfirmedNoError = true
+	_ = c.Refresh(t.Context(), readBindings(b))
+	old, pending := c.withdrawals[key]
+	if !pending || old.fenceOnly || slices.Contains(probe.removed, b.ContainerID) {
+		t.Fatalf("unconfirmed withdrawal: tombstone %+v (kept %v), fence Off %v", old, pending, probe.removed)
+	}
+	withdrawals := backend.withdrawals
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if backend.withdrawals == withdrawals || slices.Contains(probe.removed, b.ContainerID) {
+		t.Fatalf("retry skipped the backend or set the child Off unconfirmed: %d -> %d withdrawals, fence Off %v", withdrawals, backend.withdrawals, probe.removed)
+	}
+	backend.withdrawUnconfirmedNoError = false
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if _, pending := c.withdrawals[key]; pending || !slices.Contains(probe.removed, b.ContainerID) {
+		t.Fatalf("confirmed retry did not finish: tombstones %+v, fence Off %v", c.withdrawals, probe.removed)
+	}
+}
+
+// A pending fence Off step is not superseded by a candidate that only has
+// an error (a profile read error for one reconcile): the census classifies
+// the container for no replacement exec plan, so the step stays (SUB-10631
+// review at c4ad83f8).
+func TestExecFencePendingOffStepSurvivesCandidateError(t *testing.T) {
+	c, probe, _, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"), networkOnlyPolicy("net"))
+	probe.inherited = true
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	invalid := httpOnlyPolicy("http")
+	invalid.Spec.Mode = "bogus"
+	updatePolicy(t, client, invalid)
+	probe.withdrawnError = errors.New("fence busy")
+	_ = c.Refresh(t.Context(), readBindings(b))
+	deletePolicy(t, client, "http")
+	deletePolicy(t, client, "net")
+	probe.prepareError = errors.New("census failed")
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if !c.withdrawals[key].fenceWithdrawPending {
+		t.Fatalf("no pending fence step: %+v", c.withdrawals)
+	}
+	probe.prepareError = nil
+	src := policy("src", "ns")
+	src.Spec.Exec = nil
+	src.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	c.resolver = resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) {
+		return nil, errors.New("profile read failed")
+	})
+	createPolicy(t, client, src, "src")
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if old, pending := c.withdrawals[key]; !pending || !old.fenceWithdrawPending {
+		t.Fatalf("pending fence step dropped on a candidate error: %+v", c.withdrawals)
+	}
+}
