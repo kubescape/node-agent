@@ -1137,8 +1137,12 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 // that entry is dropped, as is one whose cleanup a Replace or Withdraw
 // finished. A binding that another call retried since the last
 // RetryExecCleanups is skipped once, reported as pending; one still
-// pending after a failed retry stays.
-func (s *SectionBackend) RetryExecCleanups(ctx context.Context) error {
+// pending after a failed retry stays while its container is live.
+// gone(key) reports a binding whose container left the snapshot (nil: none
+// is known gone): its entry is dropped without a retry, as is an exec-only
+// record, so a cleanup that never succeeds cannot fail every reconcile for
+// the life of the node.
+func (s *SectionBackend) RetryExecCleanups(ctx context.Context, gone func(key string) bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var errs []error
@@ -1148,10 +1152,21 @@ func (s *SectionBackend) RetryExecCleanups(ctx context.Context) error {
 			delete(s.execCleanups, k)
 			continue
 		}
+		if gone != nil && gone(k) {
+			// shortcut: the exec backend's stale state for the gone
+			// container is abandoned, not retried; its record is the exec
+			// backend's to drop. A record with other sections stays: the
+			// controller's Withdraw of the gone binding retries it.
+			delete(s.execCleanups, k)
+			if plans = s.normalize(plans); plans.execOnly() {
+				delete(s.active, k)
+			}
+			continue
+		}
 		if pending.touched {
 			pending.touched = false
 			s.execCleanups[k] = pending
-			errs = append(errs, fmt.Errorf("exec section: cleanup of the withdrawn exec route is pending"))
+			errs = append(errs, fmt.Errorf("exec section: container %s: cleanup of the withdrawn exec route is pending", pending.binding.ContainerID))
 			continue
 		}
 		r, err := s.exec.Withdraw(ctx, pending.binding)
@@ -1169,7 +1184,7 @@ func (s *SectionBackend) RetryExecCleanups(ctx context.Context) error {
 		if err == nil {
 			err = fmt.Errorf("withdraw not committed")
 		}
-		errs = append(errs, fmt.Errorf("exec section: cleanup of the withdrawn exec route: %w", err))
+		errs = append(errs, fmt.Errorf("exec section: container %s: cleanup of the withdrawn exec route: %w", pending.binding.ContainerID, err))
 	}
 	return errors.Join(errs...)
 }

@@ -951,3 +951,42 @@ func TestExecHoldExecOnlyCleanupErrorIsRetried(t *testing.T) {
 		}
 	}
 }
+
+// An exec-only held withdrawal whose cleanup keeps failing: the pending
+// cleanup is retried while the container runs, and dropped once it exits,
+// so it does not fail every reconcile for the life of the node (SUB-10632
+// review round at e78ac356).
+func TestExecHoldExecOnlyCleanupDroppedOnExit(t *testing.T) {
+	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeAudit))
+	probe.requireOff, probe.inherited = true, true
+	c.options.ExecHoldGrace = time.Minute
+	b := binding()
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
+	execBackend.withdrawPostCommit = true
+	_ = c.Refresh(t.Context(), discover(b))
+	_ = c.Refresh(t.Context(), discover(b))
+	err := c.Refresh(t.Context(), discover(b))
+	if err == nil || !strings.Contains(err.Error(), "container "+b.ContainerID+": cleanup of the withdrawn exec route") {
+		t.Fatalf("failing cleanup not reported with its container: %v", err)
+	}
+	sections := c.backend.(*SectionBackend)
+	if len(sections.execCleanups) != 1 {
+		t.Fatalf("cleanup not pending: %+v", sections.execCleanups)
+	}
+	withdrawals := execBackend.withdrawals
+	for i := 0; i < 2; i++ {
+		if err := c.Refresh(t.Context(), discover()); err != nil {
+			t.Fatalf("refresh %d after exit: %v", i, err)
+		}
+	}
+	if len(sections.execCleanups) != 0 || len(sections.active) != 0 || execBackend.withdrawals != withdrawals {
+		t.Fatalf("gone container kept: cleanups %+v, active %+v, %d -> %d exec withdrawals", sections.execCleanups, sections.active, withdrawals, execBackend.withdrawals)
+	}
+}

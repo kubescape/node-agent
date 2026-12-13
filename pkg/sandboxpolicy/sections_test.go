@@ -1592,7 +1592,7 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 	}
 	retry := func(t *testing.T, exec *fakeBackend, s *SectionBackend, wantErr bool, wantWithdrawals int) {
 		t.Helper()
-		if err := s.RetryExecCleanups(ctx); (err != nil) != wantErr || exec.withdrawals != wantWithdrawals {
+		if err := s.RetryExecCleanups(ctx, nil); (err != nil) != wantErr || exec.withdrawals != wantWithdrawals {
 			t.Fatalf("retry: %v, %d exec withdrawals (want %d)", err, exec.withdrawals, wantWithdrawals)
 		}
 	}
@@ -1630,6 +1630,28 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 		retry(t, exec, s, false, 2)
 		if _, left := s.active[k]; left {
 			t.Fatalf("finished cleanup left state: %+v", s.active[k])
+		}
+	})
+	t.Run("container gone", func(t *testing.T) {
+		gone := func(string) bool { return true }
+		for _, mixed := range []bool{false, true} {
+			policies := []CompiledPolicy{execPolicy}
+			if mixed {
+				policies = append(policies, netPolicy)
+			}
+			exec, s := setup(t, policies...)
+			exec.withdrawPostCommit = true
+			if r, err := s.WithdrawExec(ctx, b); err == nil || !r.Committed {
+				t.Fatalf("withdraw: %+v %v", r, err)
+			}
+			if err := s.RetryExecCleanups(ctx, gone); err != nil || exec.withdrawals != 1 || len(s.execCleanups) != 0 {
+				t.Fatalf("mixed %v: %v, %d exec withdrawals, %+v", mixed, err, exec.withdrawals, s.execCleanups)
+			}
+			// A record with other sections stays for the controller's
+			// Withdraw of the gone binding, which retries the cleanup.
+			if p, left := s.active[k]; left != mixed || (mixed && !p.execCleanup) {
+				t.Fatalf("mixed %v: record %v %+v", mixed, left, p)
+			}
 		}
 	})
 	t.Run("exec and network, cleanup error, next Replace retries", func(t *testing.T) {
