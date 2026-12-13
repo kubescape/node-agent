@@ -575,10 +575,13 @@ func TestExecFenceGateCleanupErrorSurvivesHeldWithdrawAndExit(t *testing.T) {
 				t.Fatalf("held withdrawal with a pending exec cleanup: active %+v, tombstones %+v", c.active[key], c.withdrawals)
 			}
 			probe.prepareError = nil
+			// Exactly one exec withdrawal per refresh: the tombstone's
+			// backend Withdraw runs exec, so RetryExecCleanups skips the
+			// key (no second retry owner).
 			withdrawals := execBackend.withdrawals
 			_ = c.Refresh(t.Context(), readBindings())
 			old, pending := c.withdrawals[key]
-			if !pending || execBackend.withdrawals == withdrawals {
+			if !pending || execBackend.withdrawals != withdrawals+1 {
 				t.Fatalf("exec cleanup dropped with the container: %d -> %d exec withdrawals, tombstones %+v", withdrawals, execBackend.withdrawals, c.withdrawals)
 			}
 			if old.fenceWithdrawPending {
@@ -587,7 +590,7 @@ func TestExecFenceGateCleanupErrorSurvivesHeldWithdrawAndExit(t *testing.T) {
 			fail(false)
 			withdrawals = execBackend.withdrawals
 			_ = c.Refresh(t.Context(), readBindings())
-			if _, pending := c.withdrawals[key]; pending || execBackend.withdrawals == withdrawals {
+			if _, pending := c.withdrawals[key]; pending || execBackend.withdrawals != withdrawals+1 {
 				t.Fatalf("exec cleanup not retried to clean: %d -> %d exec withdrawals, tombstones %+v", withdrawals, execBackend.withdrawals, c.withdrawals)
 			}
 		})
