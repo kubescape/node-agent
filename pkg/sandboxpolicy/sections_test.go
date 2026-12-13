@@ -1328,8 +1328,9 @@ func TestSectionBackendPolicyWithoutExecStaysOutOfExec(t *testing.T) {
 		t.Fatalf("exec restarted: %d replacements", exec.replacements)
 	}
 	// A policy that imports execs (ContainerProfile sources) and has no exec
-	// section still reaches exec, as the controller counts it an exec policy.
-	sourcesOnly := CompiledPolicy{Identity: PolicyIdentity{UID: "s"}, Revision: "s", importsExec: true}
+	// section still reaches exec once its sources resolved a rule.
+	imported := api.ExecSection{Rules: []api.ExecRule{{Rule: api.Rule{Name: "imported", Action: api.ActionAllow}}}}
+	sourcesOnly := CompiledPolicy{Identity: PolicyIdentity{UID: "s"}, Revision: "s", importsExec: true, Exec: imported}
 	for i, p := range []Plan{plan(sourcesOnly), plan(sourcesOnly, httpOnly), plan(sourcesOnly, httpOnly, netPolicy)} {
 		if got := s.ExecPlan(p); len(got.Policies) != 1 || got.Policies[0].Identity.UID != "s" || got.Revision != plan(sourcesOnly).Revision {
 			t.Fatalf("sources only %d: exec plan %+v", i, got)
@@ -1343,7 +1344,7 @@ func TestSectionBackendPolicyWithoutExecStaysOutOfExec(t *testing.T) {
 	}
 	// A binding without exec (an ended exec hold, withoutExec) gives exec
 	// nothing, also from a policy that imports execs next to another section.
-	sourcesNet := CompiledPolicy{Identity: PolicyIdentity{UID: "sn"}, Revision: "sn", importsExec: true, Network: networkPlan()}
+	sourcesNet := CompiledPolicy{Identity: PolicyIdentity{UID: "sn"}, Revision: "sn", importsExec: true, Exec: imported, Network: networkPlan()}
 	if stripped := withoutExec(plan(sourcesNet, sourcesOnly)); len(stripped.Policies) != 1 || stripped.Policies[0].Network == nil || s.ExecPlan(stripped).Revision != "" {
 		t.Fatalf("without exec: %+v, exec plan %+v", stripped, s.ExecPlan(stripped))
 	}
@@ -1383,27 +1384,49 @@ func TestSectionBackendHTTPOnlyHeldWithdrawRefuses(t *testing.T) {
 }
 
 // A policy with ContainerProfile sources and no authored exec section,
-// compiled, reaches exec; an http-only policy compiled next to it does not
-// (SUB-10631 review: the compiler must set importsExec).
+// compiled, reaches exec once its profile resolves an exec rule; an
+// http-only policy compiled next to it does not (SUB-10631 review: the
+// compiler must set importsExec). A profile with no exec entry yet keeps
+// the policy out of exec, also with a network section: the shared engine
+// refuses a policy with no rule (SUB-10631 owner review at 0552217e).
 func TestSectionBackendCompiledSourcesOnlyReachesExec(t *testing.T) {
 	ctx := context.Background()
 	binding := Binding{Namespace: "ns", ContainerName: "app"}
-	resolver := resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) {
-		return []api.ExecRule{{Rule: api.Rule{Name: "imported", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}, nil
-	})
 	sources := api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce, Sources: []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}}
-	sourced, err := Compile(ctx, PolicyIdentity{UID: "s"}, sources, api.PolicyClasses{}, binding, resolver)
-	if err != nil {
-		t.Fatal(err)
-	}
 	httpOnly, err := Compile(ctx, PolicyIdentity{UID: "h"}, api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce, HTTP: &api.HTTPSection{Default: api.HTTPDefault{LLM: "allow", MCP: "allow", Other: "allow"}}}, api.PolicyClasses{}, binding, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s, _ := NewSectionBackend(&fakeBackend{plans: map[string]Plan{}}, nil, nil)
-	policies := []CompiledPolicy{sourced, httpOnly}
-	if got := s.ExecPlan(Plan{Revision: digest(policies), Policies: policies}); len(got.Policies) != 1 || got.Policies[0].Identity.UID != "s" {
-		t.Fatalf("exec plan %+v", got)
+	for _, tc := range []struct {
+		name    string
+		rules   []api.ExecRule
+		network bool
+		inExec  bool
+	}{
+		{"one rule", []api.ExecRule{{Rule: api.Rule{Name: "imported", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}, false, true},
+		{"one rule, network", []api.ExecRule{{Rule: api.Rule{Name: "imported", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}, true, true},
+		{"no rule", nil, false, false},
+		{"no rule, network", nil, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolver := resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return tc.rules, nil })
+			sourced, err := Compile(ctx, PolicyIdentity{UID: "s"}, sources, api.PolicyClasses{}, binding, resolver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.network {
+				sourced.Network = networkPlan()
+			}
+			policies := []CompiledPolicy{sourced, httpOnly}
+			got := s.ExecPlan(Plan{Revision: digest(policies), Policies: policies})
+			if tc.inExec && (len(got.Policies) != 1 || got.Policies[0].Identity.UID != "s") {
+				t.Fatalf("exec plan %+v", got)
+			}
+			if !tc.inExec && (len(got.Policies) != 0 || got.Revision != "") {
+				t.Fatalf("a sources policy with no resolved exec rule reaches exec: %+v", got)
+			}
+		})
 	}
 }
 
