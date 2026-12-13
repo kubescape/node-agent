@@ -800,3 +800,34 @@ func TestExecFenceHeldMixedCleanupIsRetried(t *testing.T) {
 		t.Fatalf("cleanup not finished after recovery: %+v, %+v", sections.execCleanups, sections.active[bindingKey(b)])
 	}
 }
+
+// After an agent restart, the first reconcile of a noExec binding (network
+// only) finds an inherited exec route with no record in this process
+// (withdrawManagedFence with hasOld false, which writes no
+// execWithdrawPending): a cleanup error of its WithdrawExec stays pending in
+// the section backend and is retried until it succeeds (SUB-10632, #1284
+// review case a).
+func TestExecFenceNoExecInheritedCleanupErrorIsRetried(t *testing.T) {
+	c, probe, execBackend, _, _, _, _ := sectionFenceSetup(t, networkOnlyPolicy("net"))
+	probe.inherited = true
+	b := binding()
+	execBackend.withdrawPostCommit = true
+	_ = c.Refresh(t.Context(), readBindings(b))
+	sections := c.backend.(*SectionBackend)
+	if execBackend.withdrawals != 1 || len(sections.execCleanups) != 1 {
+		t.Fatalf("inherited route: %d exec withdrawals, cleanups %+v", execBackend.withdrawals, sections.execCleanups)
+	}
+	probe.inherited = false // the child is Off
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if execBackend.withdrawals < 2 {
+		t.Fatalf("failing cleanup not retried: %d exec withdrawals", execBackend.withdrawals)
+	}
+	execBackend.withdrawPostCommit = false
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+		t.Fatalf("after recovery: %v", err)
+	}
+	if len(sections.execCleanups) != 0 || sections.active[bindingKey(b)].execCleanup || c.active[bindingKey(b)].protectionUnconfirmed {
+		t.Fatalf("cleanup not finished: %+v, %+v, %+v", sections.execCleanups, sections.active[bindingKey(b)], c.active[bindingKey(b)])
+	}
+}
