@@ -1082,10 +1082,11 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 		return r, err
 	}
 	// shortcut: a cleanup error of this withdrawal is not kept pending
-	// (execCleanup). It is retried by the exec hold (retryHeldFence) and by
-	// the controller's replaceExec gate (execWithdrawPending, also set by
-	// withdrawManagedFence), not by a caller that drops the binding; a
-	// pending exec cleanup for every caller needs a design first (SUB-10632).
+	// (execCleanup). Only the controller's replaceExec gate retries it
+	// (execWithdrawPending, set by withdrawManagedFence). The exec hold
+	// (withdrawHeldExec) retries an unconfirmed withdrawal, not a cleanup
+	// error, and a caller that drops the binding retries nothing; a pending
+	// exec cleanup for every caller is SUB-10632.
 	if old, exists := s.active[k]; exists {
 		old = s.normalize(old)
 		if old.execOnly() {

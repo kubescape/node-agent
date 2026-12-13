@@ -949,3 +949,60 @@ func TestExecHoldSourcesZeroRulesDoesNotExpire(t *testing.T) {
 		t.Fatalf("rules not published again: %+v", c.active[key].plan)
 	}
 }
+
+// A hold kept by exec intent (a sources policy that resolves no exec rule)
+// gets its full grace again when the intent ends, however long ago the last
+// reconcile with intent was; and a reconcile whose policy fails to compile
+// (a profile read error) neither ends the intent nor expires the hold
+// (SUB-10631 review at 484cced0).
+func TestExecHoldIntentEndRestartsGraceAndSurvivesErrors(t *testing.T) {
+	for _, tc := range []string{"intent ends", "compile error"} {
+		t.Run(tc, func(t *testing.T) {
+			p := policy("src", "ns")
+			p.Spec.Exec = nil
+			p.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+			c, routes, _, client, clock := holdSetup(t, time.Minute, p)
+			rules := []api.ExecRule{{Rule: api.Rule{Name: "profile", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}
+			resolved := rules
+			var resolveErr error
+			c.resolver = resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return resolved, resolveErr })
+			b := binding()
+			key := bindingKey(b)
+			if err := c.Refresh(t.Context(), discover(b)); err != nil {
+				t.Fatal(err)
+			}
+			resolved = nil
+			if err := c.Refresh(t.Context(), discover(b)); err != nil {
+				t.Fatal(err)
+			}
+			// No reconcile for longer than the grace.
+			clock.now = clock.now.Add(10 * time.Minute)
+			switch tc {
+			case "intent ends":
+				deletePolicy(t, client, "src")
+				_ = c.Refresh(t.Context(), discover(b))
+				if h := c.execHolds[key]; routes.withdrawn[key] || h.end != execHoldActive {
+					t.Fatalf("hold expired when the intent ended: %+v, withdrawn %v", h, routes.withdrawn[key])
+				}
+				clock.now = clock.now.Add(time.Minute)
+				_ = c.Refresh(t.Context(), discover(b))
+				if !routes.withdrawn[key] {
+					t.Fatalf("hold not expired a grace after the intent ended: %+v", c.execHolds[key])
+				}
+			case "compile error":
+				resolveErr = errors.New("profile read failed")
+				_ = c.Refresh(t.Context(), discover(b))
+				if h := c.execHolds[key]; routes.withdrawn[key] || h.end != execHoldActive || !h.intent {
+					t.Fatalf("hold ended on a compile error: %+v, withdrawn %v", h, routes.withdrawn[key])
+				}
+				resolveErr, resolved = nil, rules
+				if err := c.Refresh(t.Context(), discover(b)); err != nil {
+					t.Fatalf("rules back: %v", err)
+				}
+				if _, held := c.execHolds[key]; held || routes.withdrawn[key] || len(execPolicies(c.active[key].plan)) != 1 {
+					t.Fatalf("not restored: %+v", c.active[key].plan)
+				}
+			}
+		})
+	}
+}

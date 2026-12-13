@@ -236,6 +236,12 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 			logger.L().Warning("sandbox policy: exec policy back after its hold ended or in the other class; withdrawing the held exec binding, exec coverage returns when the container restarts", helpers.String("pod", binding.Namespace+"/"+binding.PodName), helpers.String("container", binding.ContainerName), helpers.String("heldClass", h.class()))
 			return c.holdExec(key, b, now)
 		}
+		if b.err != nil && h.intent {
+			// A failed compile (a profile read error, sources not ready)
+			// is still exec intent (hasExec): the hold and its intent stay
+			// as they are, and the hold does not expire on it.
+			return withHeld(key, b, h)
+		}
 		if b.err == nil && execIntent(b) {
 			// Only the profile's resolved rule count changed (a profile
 			// regeneration): the policy still selects the container for
@@ -245,7 +251,10 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 			c.execHolds[key] = h
 			return withHeld(key, b, h)
 		}
-		h.intent = false
+		if h.intent {
+			// The intent ended: the full grace starts now.
+			h.intent, h.until = false, now.Add(c.options.ExecHoldGrace)
+		}
 		c.execHolds[key] = h
 		if !now.Before(h.until) {
 			h.end = execHoldExpired
