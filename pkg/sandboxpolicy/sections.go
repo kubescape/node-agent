@@ -890,6 +890,10 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	// Exec runs the plan itself only when every policy carries exec; a
 	// policy without exec (http only) leaves exec a smaller plan, which the
 	// path below gives it.
+	// A pending exec cleanup (execCleanup) needs no Withdraw here: the exec
+	// backend's Replace finishes it first and commits only when it succeeds
+	// (igbackend.FullBackend.Replace runs stop on a retiring record), so a
+	// committed Replace replaces the entry and its flag.
 	if old.execOnly() && want.execOnly() && want.exec.Revision == plan.Revision {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
 		if held != nil {
@@ -981,6 +985,9 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		if e.committed {
 			moved = moved || want.exec.Revision != old.exec.Revision
 			next.exec = want.exec
+			// A committed exec plan proves an earlier cleanup finished: the
+			// exec backend's Replace runs it first (FullBackend's stop on a
+			// retiring record) and does not commit when it fails.
 			next.execCleanup = want.exec.Revision == "" && e.err != nil
 			next.execMappingsNotEnforceable = e.mappingsNotEnforceable
 			errs = append(errs, e.err)

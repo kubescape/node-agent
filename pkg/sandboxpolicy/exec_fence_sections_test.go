@@ -6,6 +6,7 @@ package sandboxpolicy
 import (
 	"context"
 	"errors"
+	"k8s.io/apimachinery/pkg/types"
 	"slices"
 	"strings"
 	"testing"
@@ -459,6 +460,55 @@ func TestExecFenceGateWithdrawalPendingSurvives(t *testing.T) {
 			}
 			if old := c.active[key]; !old.execWithdrawPending || !old.protectionUnconfirmed {
 				t.Fatalf("pending gate withdrawal lost: %+v", old)
+			}
+		})
+	}
+}
+
+// A pending gate withdrawal (execWithdrawPending) is not dropped when the
+// binding is then withdrawn by a path other than replace: the tombstone
+// carries it as a pending fence step (fenceWithdrawPending), and Withdrawn
+// is retried until it succeeds (SUB-10631 review at 994b17a5).
+func TestExecFenceGateWithdrawalPendingSurvivesWithdraw(t *testing.T) {
+	for _, tc := range []string{"binding gone", "pod census held", "census failed"} {
+		t.Run(tc, func(t *testing.T) {
+			c, probe, _, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"), networkOnlyPolicy("net"))
+			probe.inherited = true
+			b := binding()
+			key := bindingKey(b)
+			if err := c.Refresh(t.Context(), readBindings(b)); err != nil {
+				t.Fatal(err)
+			}
+			deletePolicy(t, client, "exec")
+			invalid := httpOnlyPolicy("http")
+			invalid.Spec.Mode = "bogus"
+			updatePolicy(t, client, invalid)
+			probe.withdrawnError = errors.New("fence busy")
+			_ = c.Refresh(t.Context(), readBindings(b))
+			if !c.active[key].execWithdrawPending {
+				t.Fatalf("gate failure not pending: %+v", c.active[key])
+			}
+			read := readBindings(b)
+			switch tc {
+			case "binding gone":
+				read = readBindings()
+			case "pod census held": // route gone: native-only, withdrawn without the hold
+				deletePolicy(t, client, "http")
+				deletePolicy(t, client, "net")
+				probe.held = map[types.UID]error{b.PodUID: errors.New("census held")}
+			case "census failed": // withdrawHoldingExec
+				deletePolicy(t, client, "http")
+				deletePolicy(t, client, "net")
+				probe.prepareError = errors.New("census failed")
+			}
+			_ = c.Refresh(t.Context(), read)
+			if _, pending := c.withdrawals[key]; !pending || !c.withdrawals[key].fenceWithdrawPending {
+				t.Fatalf("pending fence step dropped: active %+v, tombstones %+v", c.active[key], c.withdrawals)
+			}
+			probe.withdrawnError, probe.held, probe.prepareError = nil, nil, nil
+			_ = c.Refresh(t.Context(), read)
+			if _, pending := c.withdrawals[key]; pending || !slices.Contains(probe.removed, b.ContainerID) {
+				t.Fatalf("fence Off not retried: tombstones %+v, fence Off %v", c.withdrawals, probe.removed)
 			}
 		})
 	}

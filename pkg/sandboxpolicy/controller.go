@@ -2281,6 +2281,12 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 		return err
 	}
 	delete(c.active, key)
+	if old.execWithdrawPending {
+		// The route went with the gate; its fence step did not: the
+		// tombstone retries it (withdrawSealed) once the census allows.
+		old.fenceWithdrawPending, old.execWithdrawPending = true, false
+		err = errors.Join(err, errExecWithdrawPending)
+	}
 	if err != nil {
 		c.withdrawals[key] = old
 		return &withdrawalCleanupError{err}
@@ -2299,6 +2305,10 @@ func (c *Controller) withdrawWithIntent(ctx context.Context, old installed, expl
 
 func (c *Controller) withdrawSealed(ctx context.Context, old installed, explicitPolicyRemoval bool) error {
 	key := bindingKey(old.binding)
+	// A gate withdrawal whose fence step failed (execWithdrawPending) is a
+	// pending fence step of this withdrawal too.
+	old.fenceWithdrawPending = old.fenceWithdrawPending || old.execWithdrawPending
+	old.execWithdrawPending = false
 	result, err := c.backend.Withdraw(ctx, old.binding)
 	if result.Committed {
 		// A tombstone keeps the removal intent until the fence withdrawal
