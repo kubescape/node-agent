@@ -149,19 +149,23 @@ func (i installed) committedExec() []CompiledPolicy {
 }
 
 type Controller struct {
-	mu           sync.Mutex
-	client       dynamic.Interface
-	backend      Backend
-	resolver     SourceResolver
-	writer       StatusWriter
-	options      Options
-	objects      map[string]*unstructured.Unstructured
-	bindings     map[string]Binding
-	active       map[string]installed
-	withdrawals  map[string]installed
-	lastError    error
-	bindingError error
-	configError  error
+	mu          sync.Mutex
+	client      dynamic.Interface
+	backend     Backend
+	resolver    SourceResolver
+	writer      StatusWriter
+	options     Options
+	objects     map[string]*unstructured.Unstructured
+	bindings    map[string]Binding
+	active      map[string]installed
+	withdrawals map[string]installed
+	// supersededOff holds the running containers whose tombstone skipped
+	// its fence Off step for a replacement exec plan (reconcile), until
+	// that plan commits, the step is done, or the container is gone.
+	supersededOff map[string]Binding
+	lastError     error
+	bindingError  error
+	configError   error
 	// clusterCIDRs fills the clusterInternal class (SetClusterCIDRs).
 	clusterCIDRs ClusterCIDRs
 	// readClusterCIDRs, when set, reads the class (SetClusterCIDRsReader).
@@ -1596,8 +1600,15 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			// tombstone clears. A candidate with only an error (an invalid
 			// policy, a profile read error) has no replacement plan: the
 			// step stays.
+			// Until the replacement commits, supersededOff keeps the step:
+			// a census or backend failure can keep it from committing,
+			// and it can go away before it does.
 			superseded = true
 			old.fenceWithdrawPending, old.execWithdrawPending = false, false
+			if c.supersededOff == nil {
+				c.supersededOff = map[string]Binding{}
+			}
+			c.supersededOff[key] = c.bindings[key]
 		}
 		err := c.withdraw(ctx, old)
 		if t, kept := c.withdrawals[key]; kept && superseded {
@@ -1719,6 +1730,9 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			// (retryHeldFence), not withdrawn again here.
 			if _, pending := c.withdrawals[key]; !pending {
 				backendErr = c.withdrawManagedFence(ctx, binding, old, false)
+				if backendErr == nil {
+					delete(c.supersededOff, key)
+				}
 			}
 		}
 		backendErr = errors.Join(backendErr, heldFenceErr)
@@ -1746,6 +1760,14 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	}
 	c.failedBindings = failedBindings
 	c.plansComplete.Store(complete)
+	for key := range c.supersededOff {
+		// Gone: no fence row to set Off (as withdrawSealed). Committed: the
+		// replacement's handover decided the child.
+		old, owned := c.active[key]
+		if _, bound := c.bindings[key]; !bound || owned && !old.protectionUnconfirmed && len(old.committedExec()) != 0 {
+			delete(c.supersededOff, key)
+		}
+	}
 	if c.options.ExecFence != nil && census == nil && c.bindingPending == nil {
 		remaining := make(map[types.UID]bool)
 		for key, binding := range c.active {
@@ -1756,6 +1778,9 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		for _, binding := range c.withdrawals {
 			remaining[binding.binding.PodUID] = true
+		}
+		for _, binding := range c.supersededOff {
+			remaining[binding.PodUID] = true
 		}
 		for key, h := range c.execHolds {
 			// A held route withdrawn without its fence step done: the

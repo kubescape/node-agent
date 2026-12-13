@@ -702,6 +702,9 @@ func TestExecFencePendingOffStepSupersededByReplacement(t *testing.T) {
 			if execBackend.withdrawals != withdrawals || c.active[key].protectionUnconfirmed {
 				t.Fatalf("replacement withdrawn again or unconfirmed: %d -> %d exec withdrawals, %+v", withdrawals, execBackend.withdrawals, c.active[key])
 			}
+			if len(c.supersededOff) != 0 {
+				t.Fatalf("skipped Off step kept after the replacement committed: %v", c.supersededOff)
+			}
 		})
 	}
 }
@@ -858,4 +861,53 @@ func TestExecFencePendingOffStepSurvivesLastPolicyRemoval(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A tombstone's Off step skipped for a replacement exec policy is not lost
+// when the replacement never commits (SUB-10631 review at 429d3445): the
+// census fails in the reconcile that clears the tombstone, so exec is held,
+// and the replacement is deleted. The running container stays in discovery
+// and its child is set Off.
+func TestExecFenceSupersededOffStepKeptUntilReplacementCommits(t *testing.T) {
+	c, probe, _, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"))
+	probe.inherited = true
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	probe.withdrawnError = errors.New("fence busy")
+	_ = c.Refresh(t.Context(), discover(b))
+	deletePolicy(t, client, "http")
+	_ = c.Refresh(t.Context(), discover(b))
+	if !c.withdrawals[key].fenceWithdrawPending {
+		t.Fatalf("no pending fence step: %+v", c.withdrawals)
+	}
+	probe.withdrawnError = nil
+	createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
+	probe.prepareError = errors.New("census failed")
+	_ = c.Refresh(t.Context(), discover(b))
+	if len(c.committedExecOf(key)) != 0 {
+		t.Fatalf("replacement committed under a failed census: %+v", c.active[key])
+	}
+	probe.prepareError = nil
+	deletePolicy(t, client, "exec")
+	_ = c.Refresh(t.Context(), discover(b))
+	if !slices.Contains(probe.removed, b.ContainerID) {
+		t.Fatalf("child not set Off after the replacement went away uncommitted: bindings %v, tombstones %+v", c.bindings, c.withdrawals)
+	}
+	_ = c.Refresh(t.Context(), discover(b))
+	if _, bound := c.bindings[key]; bound {
+		t.Fatal("container kept in the snapshot after its fence step completed")
+	}
+}
+
+// committedExecOf is the exec the backend holds committed for key.
+func (c *Controller) committedExecOf(key string) []CompiledPolicy {
+	old, ok := c.active[key]
+	if !ok {
+		return nil
+	}
+	return old.committedExec()
 }
