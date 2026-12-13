@@ -1668,7 +1668,11 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 				t.Fatalf("withdraw: %+v %v", r, err)
 			}
 			gone := false
-			s.SetCgroupGone(func(cgroup uint64) bool { return gone && cgroup == b.CgroupID })
+			if mixed { // either proof drops it
+				s.SetCgroupGone(func(cgroup uint64) bool { return gone && cgroup == b.CgroupID })
+			} else {
+				s.SetExecCleanupGone(func(c Binding) bool { return gone && c.CgroupID == b.CgroupID })
+			}
 			retry(t, exec, s, true, 1) // just withdrawn: skipped once
 			retry(t, exec, s, true, 2) // live (no proof): retried, kept
 			gone = true

@@ -1036,9 +1036,11 @@ func TestExecHoldExecOnlyCleanupErrorIsRetried(t *testing.T) {
 
 // An exec-only held withdrawal whose cleanup keeps failing: the pending
 // cleanup is retried while the container runs, also once no policy selects
-// it (it leaves the snapshot, but its cgroup is live), and dropped only
-// once its cgroup is proven gone, so it does not fail every reconcile for
-// the life of the node (SUB-10632 review rounds at e78ac356 and 47d64f2a).
+// it (it leaves the snapshot, but its cgroup is live) and when the snapshot
+// cannot be read, and dropped only once its cgroup is proven gone
+// (SetExecCleanupGone, which needs no start gate), so it does not fail every
+// reconcile for the life of the node (SUB-10632 review rounds at e78ac356,
+// 47d64f2a and 9c9fcb7c).
 func TestExecHoldExecOnlyCleanupDroppedOnExit(t *testing.T) {
 	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeAudit))
 	probe.requireOff, probe.inherited = true, true
@@ -1046,7 +1048,7 @@ func TestExecHoldExecOnlyCleanupDroppedOnExit(t *testing.T) {
 	b := binding()
 	sections := c.backend.(*SectionBackend)
 	exited := false
-	sections.SetCgroupGone(func(cgroup uint64) bool { return exited && cgroup == b.CgroupID })
+	sections.SetExecCleanupGone(func(gone Binding) bool { return exited && gone.CgroupID == b.CgroupID })
 	if err := c.Refresh(t.Context(), discover(b)); err != nil {
 		t.Fatal(err)
 	}
@@ -1074,8 +1076,16 @@ func TestExecHoldExecOnlyCleanupDroppedOnExit(t *testing.T) {
 			t.Fatalf("unselected refresh %d: %v, %d -> %d exec withdrawals, cleanups %+v", i, err, withdrawals, execBackend.withdrawals, sections.execCleanups)
 		}
 	}
-	exited = true
+	// The snapshot cannot be read: nothing is dropped.
 	withdrawals := execBackend.withdrawals
+	_ = c.Refresh(t.Context(), func(context.Context, func(Binding) bool) ([]Binding, error) {
+		return nil, errors.New("bindings unavailable")
+	})
+	if len(sections.execCleanups) != 1 || execBackend.withdrawals != withdrawals+1 {
+		t.Fatalf("snapshot error: %d -> %d exec withdrawals, cleanups %+v", withdrawals, execBackend.withdrawals, sections.execCleanups)
+	}
+	exited = true
+	withdrawals = execBackend.withdrawals
 	for i := 0; i < 2; i++ {
 		if err := c.Refresh(t.Context(), discover()); err != nil {
 			t.Fatalf("refresh %d after exit: %v", i, err)
