@@ -1601,7 +1601,7 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 	execPolicy := CompiledPolicy{Identity: PolicyIdentity{UID: "e"}, Revision: "e", Exec: api.ExecSection{Default: api.ActionDeny}}
 	netPolicy := CompiledPolicy{Identity: PolicyIdentity{UID: "n"}, Revision: "n", Network: networkPlan()}
 	plan := func(policies ...CompiledPolicy) Plan { return Plan{Revision: digest(policies), Policies: policies} }
-	b := Binding{ContainerID: "c"}
+	b := Binding{ContainerID: "c", CgroupID: 7}
 	k := bindingKey(b)
 	setup := func(t *testing.T, policies ...CompiledPolicy) (*fakeBackend, *SectionBackend) {
 		exec, network := &fakeBackend{plans: map[string]Plan{}}, &fakeBackend{plans: map[string]Plan{}}
@@ -1616,7 +1616,7 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 	}
 	retry := func(t *testing.T, exec *fakeBackend, s *SectionBackend, wantErr bool, wantWithdrawals int) {
 		t.Helper()
-		if err := s.RetryExecCleanups(ctx, nil); (err != nil) != wantErr || exec.withdrawals != wantWithdrawals {
+		if err := s.RetryExecCleanups(ctx); (err != nil) != wantErr || exec.withdrawals != wantWithdrawals {
 			t.Fatalf("retry: %v, %d exec withdrawals (want %d)", err, exec.withdrawals, wantWithdrawals)
 		}
 	}
@@ -1657,7 +1657,6 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 		}
 	})
 	t.Run("container gone", func(t *testing.T) {
-		gone := func(string) bool { return true }
 		for _, mixed := range []bool{false, true} {
 			policies := []CompiledPolicy{execPolicy}
 			if mixed {
@@ -1668,7 +1667,12 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 			if r, err := s.WithdrawExec(ctx, b); err == nil || !r.Committed {
 				t.Fatalf("withdraw: %+v %v", r, err)
 			}
-			if err := s.RetryExecCleanups(ctx, gone); err != nil || exec.withdrawals != 1 || len(s.execCleanups) != 0 {
+			gone := false
+			s.SetCgroupGone(func(cgroup uint64) bool { return gone && cgroup == b.CgroupID })
+			retry(t, exec, s, true, 1) // just withdrawn: skipped once
+			retry(t, exec, s, true, 2) // live (no proof): retried, kept
+			gone = true
+			if err := s.RetryExecCleanups(ctx); err != nil || exec.withdrawals != 2 || len(s.execCleanups) != 0 {
 				t.Fatalf("mixed %v: %v, %d exec withdrawals, %+v", mixed, err, exec.withdrawals, s.execCleanups)
 			}
 			// A record with other sections stays for the controller's

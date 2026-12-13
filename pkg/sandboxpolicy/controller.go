@@ -1749,8 +1749,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	// with no plan left) has no other retry. After the binding calls, so
 	// a cleanup one of them finished is not reported as pending.
 	if sections, ok := c.backend.(execSections); ok {
-		gone := func(key string) bool { _, live := c.bindings[key]; return !live }
-		if err := sections.RetryExecCleanups(ctx, gone); err != nil {
+		if err := sections.RetryExecCleanups(ctx); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -2820,10 +2819,9 @@ func (c *Controller) withdrawDisabled(ctx context.Context) error {
 		retained.Revision = digest(retained.Policies)
 		failures = append(failures, c.replace(ctx, old.binding, retained, nil))
 	}
-	// After the binding calls, as in reconcile. The snapshot is not
-	// trusted here: no container is taken for gone.
+	// After the binding calls, as in reconcile.
 	if sections, ok := c.backend.(execSections); ok {
-		failures = append(failures, sections.RetryExecCleanups(ctx, nil))
+		failures = append(failures, sections.RetryExecCleanups(ctx))
 	}
 	return errors.Join(failures...)
 }

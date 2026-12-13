@@ -49,6 +49,9 @@ type SectionBackend struct {
 	// a later Replace or Withdraw of the binding retries it or runs a new
 	// plan.
 	execCleanups map[string]execCleanup
+	// cgroupGone proves a cgroup no longer exists (SetCgroupGone; nil: no
+	// proof). Guarded by mu.
+	cgroupGone func(cgroup uint64) bool
 	// prepareMu guards section.prepared.
 	prepareMu sync.Mutex
 	// watermark is the cgroup-ID watermark (SetCgroupWatermark; 0: none).
@@ -599,7 +602,12 @@ func (s *SectionBackend) SetNRIDisconnected(epoch uint64) {
 
 // SetCgroupGone sets the cgroup-gone proof in every section with a pod gate
 // (PodGate.SetCgroupGone).
+// RetryExecCleanups uses it too: a pending exec cleanup of a container
+// whose cgroup is proven gone is dropped.
 func (s *SectionBackend) SetCgroupGone(gone func(cgroup uint64) bool) {
+	s.mu.Lock()
+	s.cgroupGone = gone
+	s.mu.Unlock()
 	for _, sec := range s.sections {
 		if gate, ok := sec.backend.(PodGate); ok {
 			gate.SetCgroupGone(gone)
@@ -1178,12 +1186,13 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 // that entry is dropped, as is one whose cleanup a Replace or Withdraw
 // finished. A binding that another call retried since the last
 // RetryExecCleanups is skipped once, reported as pending; one still
-// pending after a failed retry stays while its container is live.
-// gone(key) reports a binding whose container left the snapshot (nil: none
-// is known gone): its entry is dropped without a retry, as is an exec-only
-// record, so a cleanup that never succeeds cannot fail every reconcile for
-// the life of the node.
-func (s *SectionBackend) RetryExecCleanups(ctx context.Context, gone func(key string) bool) error {
+// pending after a failed retry stays until its container's cgroup is
+// proven gone (SetCgroupGone): then the entry is dropped without a retry,
+// as is an exec-only record, so a cleanup that never succeeds does not fail
+// every reconcile for the life of the node. A container that is only
+// unselected (no policy, no hold) is not gone: it keeps being retried.
+// Without the proof nothing is dropped.
+func (s *SectionBackend) RetryExecCleanups(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var errs []error
@@ -1193,11 +1202,14 @@ func (s *SectionBackend) RetryExecCleanups(ctx context.Context, gone func(key st
 			delete(s.execCleanups, k)
 			continue
 		}
-		if gone != nil && gone(k) {
+		if s.cgroupGone != nil && pending.binding.CgroupID != 0 && s.cgroupGone(pending.binding.CgroupID) {
 			// shortcut: the exec backend's stale state for the gone
 			// container is abandoned, not retried; its record is the exec
 			// backend's to drop. A record with other sections stays: the
-			// controller's Withdraw of the gone binding retries it.
+			// controller's Withdraw of the gone binding retries it. Without
+			// the proof (start gate off, the default) a cleanup that never
+			// succeeds is retried and reported at every reconcile; wire the
+			// proof without the gate if that shows up.
 			delete(s.execCleanups, k)
 			if plans = s.normalize(plans); plans.execOnly() {
 				delete(s.active, k)

@@ -1035,14 +1035,18 @@ func TestExecHoldExecOnlyCleanupErrorIsRetried(t *testing.T) {
 }
 
 // An exec-only held withdrawal whose cleanup keeps failing: the pending
-// cleanup is retried while the container runs, and dropped once it exits,
-// so it does not fail every reconcile for the life of the node (SUB-10632
-// review round at e78ac356).
+// cleanup is retried while the container runs, also once no policy selects
+// it (it leaves the snapshot, but its cgroup is live), and dropped only
+// once its cgroup is proven gone, so it does not fail every reconcile for
+// the life of the node (SUB-10632 review rounds at e78ac356 and 47d64f2a).
 func TestExecHoldExecOnlyCleanupDroppedOnExit(t *testing.T) {
 	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeAudit))
 	probe.requireOff, probe.inherited = true, true
 	c.options.ExecHoldGrace = time.Minute
 	b := binding()
+	sections := c.backend.(*SectionBackend)
+	exited := false
+	sections.SetCgroupGone(func(cgroup uint64) bool { return exited && cgroup == b.CgroupID })
 	if err := c.Refresh(t.Context(), discover(b)); err != nil {
 		t.Fatal(err)
 	}
@@ -1058,10 +1062,19 @@ func TestExecHoldExecOnlyCleanupDroppedOnExit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "container "+b.ContainerID+": cleanup of the withdrawn exec route") {
 		t.Fatalf("failing cleanup not reported with its container: %v", err)
 	}
-	sections := c.backend.(*SectionBackend)
 	if len(sections.execCleanups) != 1 {
 		t.Fatalf("cleanup not pending: %+v", sections.execCleanups)
 	}
+	// No policy selects the running container any more: it leaves the
+	// snapshot, but its cgroup is live, so the cleanup is still retried.
+	deletePolicy(t, client, "exec")
+	for i := 0; i < 2; i++ {
+		withdrawals := execBackend.withdrawals
+		if err := c.Refresh(t.Context(), discover()); err == nil || execBackend.withdrawals != withdrawals+1 || len(sections.execCleanups) != 1 {
+			t.Fatalf("unselected refresh %d: %v, %d -> %d exec withdrawals, cleanups %+v", i, err, withdrawals, execBackend.withdrawals, sections.execCleanups)
+		}
+	}
+	exited = true
 	withdrawals := execBackend.withdrawals
 	for i := 0; i < 2; i++ {
 		if err := c.Refresh(t.Context(), discover()); err != nil {
