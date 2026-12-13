@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -42,9 +43,11 @@ func TestExecCleanupGone(t *testing.T) {
 		}
 	}
 	const v2 = unix.CGROUP2_SUPER_MAGIC
-	gone := execCleanupGone(root, fake(v2, v2, true))
-	missing := sandboxpolicy.Binding{CgroupPath: "/kubepods/c2", CgroupID: ino}
-	replaced := sandboxpolicy.Binding{CgroupPath: "/kubepods/c1", CgroupID: ino + 1}
+	// goneID names no directory of the test tree.
+	const goneID = uint64(1) << 62
+	gone := execCleanupGone(root, fake(v2, v2, true), walkCgroupIDs)
+	missing := sandboxpolicy.Binding{CgroupPath: "/kubepods/c2", CgroupID: goneID}
+	replaced := sandboxpolicy.Binding{CgroupPath: "/kubepods/c1", CgroupID: goneID}
 	for _, tc := range []struct {
 		name string
 		b    sandboxpolicy.Binding
@@ -53,15 +56,22 @@ func TestExecCleanupGone(t *testing.T) {
 		{"live", sandboxpolicy.Binding{CgroupPath: "/kubepods/c1", CgroupID: ino}, false},
 		{"missing", missing, true},
 		{"replaced", replaced, true},
+		// The path is gone but the ID lives under another name: no proof.
+		{"missing path, live ID", sandboxpolicy.Binding{CgroupPath: "/kubepods/c2", CgroupID: ino}, false},
+		{"other ID at path, live ID", sandboxpolicy.Binding{CgroupPath: "/kubepods", CgroupID: ino}, false},
 		{"no identity", sandboxpolicy.Binding{CgroupPath: "/kubepods/c2"}, false},
-		{"relative path", sandboxpolicy.Binding{CgroupPath: "kubepods/c2", CgroupID: ino}, false},
-		{"escape", sandboxpolicy.Binding{CgroupPath: "/../c2", CgroupID: ino}, false},
+		{"relative path", sandboxpolicy.Binding{CgroupPath: "kubepods/c2", CgroupID: goneID}, false},
+		{"escape", sandboxpolicy.Binding{CgroupPath: "/../c2", CgroupID: goneID}, false},
 	} {
 		if got := gone(tc.b); got != tc.want {
 			t.Errorf("%s: gone %v, want %v", tc.name, got, tc.want)
 		}
 	}
-	if execCleanupGone(filepath.Join(root, "absent"), fake(v2, v2, true))(missing) {
+	failedWalk := func(string) (map[uint64]string, error) { return nil, errors.New("walk failed") }
+	if execCleanupGone(root, fake(v2, v2, true), failedWalk)(missing) {
+		t.Error("a failed search is proof of nothing")
+	}
+	if execCleanupGone(filepath.Join(root, "absent"), fake(v2, v2, true), walkCgroupIDs)(missing) {
 		t.Error("an unreadable root is proof of nothing")
 	}
 	// A root that is not the host's cgroup v2 hierarchy root makes every
@@ -72,7 +82,7 @@ func TestExecCleanupGone(t *testing.T) {
 		"cgroup v2 below the hierarchy root": fake(v2, v2, false),
 		"cgroup v2 root, directory not v2":   fake(v2, unix.TMPFS_MAGIC, true),
 	} {
-		notProof := execCleanupGone(root, stat)
+		notProof := execCleanupGone(root, stat, walkCgroupIDs)
 		for _, b := range []sandboxpolicy.Binding{missing, replaced} {
 			if name == "cgroup v2 root, directory not v2" && b.CgroupPath == missing.CgroupPath {
 				continue // no directory to check: the root decides

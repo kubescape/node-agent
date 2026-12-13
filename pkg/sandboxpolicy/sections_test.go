@@ -1660,7 +1660,10 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 	// reaches the exec backend, committed or not; while exec is held for
 	// an exec plan, the sweep does not withdraw (SUB-10632 review at
 	// c9da64ef).
-	t.Run("exec plan back, not committed, then held", func(t *testing.T) {
+	// An exec plan back whose Replace does not commit owns nothing: while
+	// the binding gets calls (failed, then held) the sweep only reports the
+	// cleanup; once its policy is gone (no call) the sweep retries it.
+	t.Run("exec plan back, not committed, then held, then dropped", func(t *testing.T) {
 		exec, s := setup(t, execPolicy)
 		exec.withdrawPostCommit = true
 		if r, err := s.WithdrawExec(ctx, b); err == nil || !r.Committed {
@@ -1671,11 +1674,18 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 		if r, err := s.Replace(ctx, b, plan(execPolicy)); err == nil || r.Committed {
 			t.Fatalf("replace: %+v %v", r, err)
 		}
+		retry(t, exec, s, true, 1) // the failed Replace ran exec: skipped, reported
 		for i := 0; i < 2; i++ {
 			if _, _, err := s.ReplaceExec(ctx, b, plan(execPolicy), errors.New("census held")); err == nil {
 				t.Fatal("held replace succeeded")
 			}
-			retry(t, exec, s, false, 1) // the Replace owns it: no withdrawal
+			retry(t, exec, s, true, 1) // held: exec must not change
+		}
+		retry(t, exec, s, true, 2) // policy removed, no call: retried, fails again
+		exec.withdrawPostCommit = false
+		retry(t, exec, s, false, 3)
+		if len(s.execCleanups) != 0 || len(s.active) != 0 {
+			t.Fatalf("cleanup not finished: %+v %+v", s.execCleanups, s.active)
 		}
 	})
 	t.Run("held for an exec plan", func(t *testing.T) {

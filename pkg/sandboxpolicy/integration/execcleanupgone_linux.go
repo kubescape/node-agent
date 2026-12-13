@@ -28,15 +28,22 @@ func fdStat(fd int) (int64, uint64, error) {
 
 // execCleanupGone proves that a binding's container cgroup no longer exists,
 // for SectionBackend.SetExecCleanupGone: root is the root of the host's
-// cgroup v2 hierarchy (cgroup v2, inode 1) and the binding's cgroup path
-// under it is missing, or now names another cgroup (also on cgroup v2,
-// inode not the binding's cgroup ID). Any other outcome (no complete
-// identity, a root that is not cgroup v2 or is a cgroup below the hierarchy
-// root, as in a private cgroup namespace, a directory that is not cgroup
-// v2, an open or stat error) is no proof: such a root would make every path
-// missing. A plain path open: no capability beyond reading the host
-// cgroupfs, which arming already needs. stat is fdStat outside tests.
-func execCleanupGone(root string, stat func(fd int) (fsType int64, ino uint64, err error)) func(sandboxpolicy.Binding) bool {
+// cgroup v2 hierarchy (cgroup v2, inode 1), the binding's cgroup path under
+// it is missing or now names another cgroup (also on cgroup v2, inode not
+// the binding's cgroup ID), and a full search of the hierarchy (walk,
+// walkCgroupIDs outside tests) finds no directory with the binding's
+// cgroup ID. The path alone proves nothing (as liveByPath says: it may be
+// another name of a live cgroup); the ID, which the kernel never reuses,
+// does. Any other outcome (no complete identity, a root that is not
+// cgroup v2 or is a cgroup below the hierarchy root, as in a private
+// cgroup namespace, a directory that is not cgroup v2, an open, stat or
+// walk error) is no proof. Plain path opens: no capability beyond reading
+// the host cgroupfs, which arming already needs. stat is fdStat outside
+// tests.
+// shortcut: a cgroup renamed across the walk's position while it runs can
+// be missed (no runtime renames a container cgroup); add the start gate's
+// ESTALE check (cgroupGoneChecker) if one ever does.
+func execCleanupGone(root string, stat func(fd int) (fsType int64, ino uint64, err error), walk func(root string) (map[uint64]string, error)) func(sandboxpolicy.Binding) bool {
 	cgroup2 := func(fd int) (uint64, bool) {
 		t, ino, err := stat(fd)
 		return ino, err == nil && t == unix.CGROUP2_SUPER_MAGIC
@@ -55,10 +62,21 @@ func execCleanupGone(root string, stat func(fd int) (fsType int64, ino uint64, e
 		}
 		fd, err := unix.Openat2(rootFD, strings.TrimPrefix(b.CgroupPath, "/"), &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS})
 		if err != nil {
-			return errors.Is(err, unix.ENOENT)
+			if !errors.Is(err, unix.ENOENT) {
+				return false
+			}
+		} else {
+			ino, ok := cgroup2(fd)
+			_ = unix.Close(fd)
+			if !ok || ino == b.CgroupID {
+				return false
+			}
 		}
-		defer func() { _ = unix.Close(fd) }()
-		ino, ok := cgroup2(fd)
-		return ok && ino != b.CgroupID
+		ids, err := walk(root)
+		if err != nil {
+			return false
+		}
+		_, live := ids[b.CgroupID]
+		return !live
 	}
 }

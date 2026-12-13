@@ -71,46 +71,25 @@ func (s *SectionBackend) clock() time.Time {
 }
 
 // execCleanup is a pending exec cleanup of a WithdrawExec. touched: a
-// call for the binding ran since the last RetryExecCleanups, which skips
-// it once so a caller that retries on its own is not doubled.
+// Replace or Withdraw of the binding ran or was held since the last
+// RetryExecCleanups, which skips it once: a call that runs exec retries
+// the cleanup itself (or commits an exec plan, which drops the entry), and
+// a held call means exec must not change (only the exec fence's steps
+// withdraw it while the census is not Off).
 type execCleanup struct {
 	binding Binding
 	touched bool
 }
 
-// touchExecCleanup marks the binding's pending exec cleanup as retried by
-// another call: call it only right before that call runs the exec backend
-// (a held call does not), or a binding held across refreshes is never
-// retried. Runs under mu.
+// touchExecCleanup marks the binding's pending exec cleanup as owned by a
+// call for this refresh (see execCleanup). The entry stays until the sweep
+// sees the cleanup finished or an exec plan committed, so a call that does
+// not commit leaves it to the sweep once the binding gets no more calls.
+// Runs under mu.
 func (s *SectionBackend) touchExecCleanup(k string) {
 	if e, ok := s.execCleanups[k]; ok {
 		e.touched = true
 		s.execCleanups[k] = e
-	}
-}
-
-// claimExecCleanup runs right before a Replace calls the exec backend with
-// the binding's exec plan: a plan with exec takes the record over from
-// then on, committed or not (the exec backend's Replace stops the retiring
-// record first), so the pending cleanup leaves RetryExecCleanups, which
-// would otherwise withdraw what that Replace starts. An empty plan retries
-// the cleanup itself (touchExecCleanup). Runs under mu.
-func (s *SectionBackend) claimExecCleanup(k string, exec Plan) {
-	if exec.Revision != "" {
-		delete(s.execCleanups, k)
-		return
-	}
-	s.touchExecCleanup(k)
-}
-
-// holdExecCleanup runs when a Replace holds exec: one that wants an exec
-// plan skips the sweep for the binding (the exec backend's state is held
-// at last-good, which a withdrawal would change); one with no exec plan
-// leaves the sweep to retry it (a held call does not run exec). Runs
-// under mu.
-func (s *SectionBackend) holdExecCleanup(k string, exec Plan) {
-	if exec.Revision != "" {
-		s.touchExecCleanup(k)
 	}
 }
 
@@ -984,6 +963,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := bindingKey(binding)
+	s.touchExecCleanup(k) // every Replace runs exec or holds it
 	old := s.withFailing(k, s.normalize(s.active[k]))
 	want := s.split(plan)
 	// A partial commit (revision "") stays unconfirmed until a Replace
@@ -1000,10 +980,8 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	if old.execOnly() && want.execOnly() && want.exec.Revision == plan.Revision {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
 		if held != nil {
-			s.holdExecCleanup(k, want.exec)
 			return ReplaceResult{ProtectionUnconfirmed: exists}, ExecSectionResult{Held: true}, fmt.Errorf("exec section: %w", held)
 		}
-		s.claimExecCleanup(k, want.exec)
 		start := s.clock()
 		r, err := s.exec.Replace(ctx, binding, plan)
 		exec := ExecSectionResult{Committed: r.Committed && r.ActiveRevision == plan.Revision, Unconfirmed: r.ProtectionUnconfirmed, Published: s.clock().Sub(start)}
@@ -1084,9 +1062,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		unconfirmed = unconfirmed || oldExec.Revision != ""
 		failed = append(failed, fmt.Errorf("exec section: %w", held))
 		exec.Held = true
-		s.holdExecCleanup(k, want.exec)
 	} else {
-		s.claimExecCleanup(k, want.exec)
 		start := s.clock()
 		e := apply(ctx, s.exec, binding, oldExec, want.exec)
 		if oldExec.Revision != "" || want.exec.Revision != "" {
@@ -1231,7 +1207,7 @@ func (s *SectionBackend) execCleanupGone(b Binding) bool {
 // WithdrawExec committed with a cleanup error and that still has it pending
 // with no exec plan. It never withdraws a binding that runs an exec plan:
 // that entry is dropped, as is one whose cleanup a Replace or Withdraw
-// finished. A binding that another call retried since the last
+// finished. A binding that another call ran or held since the last
 // RetryExecCleanups is skipped once, reported as pending; one still
 // pending after a failed retry stays until its container's cgroup is
 // proven gone (SetExecCleanupGone or SetCgroupGone): then the entry is
@@ -1305,13 +1281,13 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := bindingKey(binding)
+	s.touchExecCleanup(k) // runs exec, holds it, or the binding has no exec state
 	old := s.withFailing(k, s.normalize(s.active[k]))
 	if old.execOnly() {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
 		if held != nil {
 			return WithdrawResult{ProtectionUnconfirmed: old.exec.Revision != "" || old.execCleanup}, fmt.Errorf("exec section: %w", held)
 		}
-		s.touchExecCleanup(k)
 		r, err := s.exec.Withdraw(ctx, binding)
 		switch {
 		case r.Committed && err != nil:
@@ -1325,7 +1301,6 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	if held != nil && (old.exec.Revision != "" || old.execCleanup) {
 		e, eerr = WithdrawResult{ProtectionUnconfirmed: true}, fmt.Errorf("exec section: %w", held)
 	} else if held == nil {
-		s.touchExecCleanup(k)
 		e, eerr = s.exec.Withdraw(ctx, binding)
 	}
 	result := WithdrawResult{Committed: e.Committed, ProtectionUnconfirmed: e.ProtectionUnconfirmed}

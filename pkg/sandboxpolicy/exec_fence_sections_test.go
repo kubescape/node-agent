@@ -878,12 +878,12 @@ func TestExecFenceMixedCleanupRecoveryRefreshSucceeds(t *testing.T) {
 	}
 }
 
-// A mixed binding whose exec cleanup is pending, held by a failed fence census
-// across refreshes: its held Replace never calls exec, so it does not stop
-// RetryExecCleanups, which retries the cleanup each refresh and finishes
-// it once the exec backend recovers (SUB-10632 owner comment at 6808af11,
-// sections.go).
-func TestExecFenceHeldMixedCleanupIsRetried(t *testing.T) {
+// A mixed binding whose exec withdrawal committed with a cleanup error,
+// while the fence census fails (exec held): exec is not changed, neither by
+// the held Replace nor by RetryExecCleanups (only the fence's steps
+// withdraw exec while the census is not Off); the cleanup is reported
+// pending and finishes once the census recovers (SUB-10632).
+func TestExecFenceHeldMixedCleanupWaitsForCensus(t *testing.T) {
 	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), networkOnlyPolicy("net"))
 	probe.inherited = true
 	b := binding()
@@ -898,14 +898,18 @@ func TestExecFenceHeldMixedCleanupIsRetried(t *testing.T) {
 		t.Fatalf("cleanup not pending: %+v", sections.execCleanups)
 	}
 	probe.prepareError = errors.New("census failed")
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		withdrawals := execBackend.withdrawals
-		_ = c.Refresh(t.Context(), readBindings(b))
-		if execBackend.withdrawals != withdrawals+1 {
-			t.Fatalf("held refresh %d: %d -> %d exec withdrawals (want one retry)", i, withdrawals, execBackend.withdrawals)
+		if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+			t.Fatalf("held refresh %d: no error for a pending cleanup", i)
+		}
+		if execBackend.withdrawals != withdrawals || len(sections.execCleanups) != 1 {
+			t.Fatalf("held refresh %d: %d -> %d exec withdrawals (want none), cleanups %+v", i, withdrawals, execBackend.withdrawals, sections.execCleanups)
 		}
 	}
+	probe.prepareError = nil
 	execBackend.withdrawPostCommit = false
+	_ = c.Refresh(t.Context(), readBindings(b))
 	_ = c.Refresh(t.Context(), readBindings(b))
 	if len(sections.execCleanups) != 0 || sections.active[bindingKey(b)].execCleanup {
 		t.Fatalf("cleanup not finished after recovery: %+v, %+v", sections.execCleanups, sections.active[bindingKey(b)])
