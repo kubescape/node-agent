@@ -23,8 +23,9 @@ const (
 
 // SectionBackend drives one backend per policy section.
 //
-// A binding whose old and new plans have only exec sections goes straight to
-// the exec backend, unchanged. Otherwise the plan is split into an exec plan
+// A binding whose old and new plans have only exec sections, and every policy
+// of the new plan carries exec, goes straight to the exec backend, unchanged.
+// Otherwise the plan is split into an exec plan
 // and one plan per other section (privilege, network, file), each with its own
 // revision. When no policy object holds exec and another section, the exec
 // plan and its revision are what the controller gives the exec policies alone,
@@ -126,6 +127,10 @@ type sectionPlans struct {
 	// executable-mapping gate. Kept with exec: a failed exec move keeps the
 	// last-good plan and its state.
 	execMappingsNotEnforceable bool
+	// execCleanup: an exec withdraw committed with a cleanup error (the
+	// binding has no exec plan now); later calls retry it and the binding
+	// does not attest until it succeeds.
+	execCleanup bool
 	// other and cleanup have one entry per SectionBackend.sections. cleanup:
 	// a withdraw committed with a cleanup error; later calls retry it.
 	other   []Plan
@@ -772,25 +777,30 @@ func (s *SectionBackend) splitPlan(plan Plan) sectionPlans {
 	}
 	if !found {
 		out.exec = plan
+		// Only exec policies reach exec: a policy with no section, or with
+		// only http, would make a second policy on the binding, which the
+		// shared engine refuses (one policy per binding, D3).
+		if exec := execPolicies(plan); len(exec) != len(plan.Policies) {
+			out.exec.Policies, out.exec.Revision = exec, ""
+			if len(exec) > 0 {
+				out.exec.Revision = digest(exec)
+			}
+		}
 		return out
 	}
 	shared := false
 	for _, p := range plan.Policies {
-		if p.Exec.Default != "" && s.hasOtherSection(p) {
+		if p.carriesExec() && s.hasOtherSection(p) {
 			shared = true
 		}
 	}
 	if !shared {
 		// No policy object carries exec and another section: the exec plan is
-		// the plan of the policies without another section, with the revision
-		// the controller gives that plan alone. Adding or removing a privilege
-		// or network policy then keeps the exec revision, so exec does not
+		// the plan of the exec policies, with the revision the controller
+		// gives that plan alone. Adding or removing a privilege, network or
+		// http-only policy then keeps the exec revision, so exec does not
 		// restart.
-		for _, p := range plan.Policies {
-			if !s.hasOtherSection(p) {
-				out.exec.Policies = append(out.exec.Policies, p)
-			}
-		}
+		out.exec.Policies = execPolicies(plan)
 		if len(out.exec.Policies) > 0 {
 			out.exec.Revision = digest(out.exec.Policies)
 		}
@@ -804,7 +814,7 @@ func (s *SectionBackend) splitPlan(plan Plan) sectionPlans {
 	}
 	var execParts []execPart
 	for _, p := range plan.Policies {
-		if p.Exec.Default == "" {
+		if !p.carriesExec() {
 			continue
 		}
 		e := p
@@ -911,7 +921,14 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	// moves every section.
 	_, exists := s.active[k]
 	partial := exists && old.revision == ""
-	if old.execOnly() && want.execOnly() {
+	// Exec runs the plan itself only when every policy carries exec; a
+	// policy without exec (http only) leaves exec a smaller plan, which the
+	// path below gives it.
+	// A pending exec cleanup (execCleanup) needs no Withdraw here: the exec
+	// backend's Replace finishes it first and commits only when it succeeds
+	// (igbackend.FullBackend.Replace runs stop on a retiring record), so a
+	// committed Replace replaces the entry and its flag.
+	if old.execOnly() && want.execOnly() && want.exec.Revision == plan.Revision {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
 		if held != nil {
 			return ReplaceResult{ProtectionUnconfirmed: exists}, ExecSectionResult{Held: true}, fmt.Errorf("exec section: %w", held)
@@ -987,20 +1004,32 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 		next.other[i], next.cleanup[i] = Plan{}, r.err != nil
 		errs = append(errs, r.err)
 	}
-	if held != nil && (old.exec.Revision != "" || want.exec.Revision != "") {
+	oldExec := old.exec
+	if old.execCleanup && oldExec.Revision == "" {
+		oldExec.Revision = "cleanup" // forces a Withdraw retry
+	}
+	if held != nil && (oldExec.Revision != "" || want.exec.Revision != "") {
 		// Exec keeps its last-good plan, which nothing attests now.
-		unconfirmed = unconfirmed || old.exec.Revision != ""
+		unconfirmed = unconfirmed || oldExec.Revision != ""
 		failed = append(failed, fmt.Errorf("exec section: %w", held))
 		exec.Held = true
 	} else {
 		start := s.clock()
-		e := apply(ctx, s.exec, binding, old.exec, want.exec)
-		exec.Published = s.clock().Sub(start)
+		e := apply(ctx, s.exec, binding, oldExec, want.exec)
+		if oldExec.Revision != "" || want.exec.Revision != "" {
+			// No exec plan before or after (noExec): no exec call, so
+			// nothing was published (zero).
+			exec.Published = s.clock().Sub(start)
+		}
 		exec.Committed, exec.Unconfirmed = e.committed, e.unconfirmed
 		unconfirmed = unconfirmed || e.unconfirmed
 		if e.committed {
 			moved = moved || want.exec.Revision != old.exec.Revision
 			next.exec = want.exec
+			// A committed exec plan proves an earlier cleanup finished: the
+			// exec backend's Replace runs it first (FullBackend's stop on a
+			// retiring record) and does not commit when it fails.
+			next.execCleanup = want.exec.Revision == "" && e.err != nil
 			next.execMappingsNotEnforceable = e.mappingsNotEnforceable
 			errs = append(errs, e.err)
 		} else {
@@ -1093,6 +1122,12 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 		}
 		return r, err
 	}
+	// shortcut: a cleanup error of this withdrawal is not kept pending
+	// (execCleanup). Only the controller's replaceExec gate retries it
+	// (execWithdrawPending, set by withdrawManagedFence). The exec hold
+	// (withdrawHeldExec) retries an unconfirmed withdrawal, not a cleanup
+	// error, and a caller that drops the binding retries nothing; a pending
+	// exec cleanup for every caller is SUB-10632.
 	if old, exists := s.active[k]; exists {
 		old = s.normalize(old)
 		if old.execOnly() {
@@ -1127,16 +1162,19 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	if old.execOnly() {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved
 		if held != nil {
-			return WithdrawResult{ProtectionUnconfirmed: old.exec.Revision != ""}, fmt.Errorf("exec section: %w", held)
+			return WithdrawResult{ProtectionUnconfirmed: old.exec.Revision != "" || old.execCleanup}, fmt.Errorf("exec section: %w", held)
 		}
 		r, err := s.exec.Withdraw(ctx, binding)
-		if r.Committed {
+		switch {
+		case r.Committed && err != nil:
+			s.active[k] = s.normalize(sectionPlans{execCleanup: true}) // retried by the next call
+		case r.Committed:
 			delete(s.active, k)
 		}
 		return r, err
 	}
 	e, eerr := WithdrawResult{Committed: true}, error(nil)
-	if held != nil && old.exec.Revision != "" {
+	if held != nil && (old.exec.Revision != "" || old.execCleanup) {
 		e, eerr = WithdrawResult{ProtectionUnconfirmed: true}, fmt.Errorf("exec section: %w", held)
 	} else if held == nil {
 		e, eerr = s.exec.Withdraw(ctx, binding)
@@ -1144,10 +1182,13 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	result := WithdrawResult{Committed: e.Committed, ProtectionUnconfirmed: e.ProtectionUnconfirmed}
 	errs := []error{eerr}
 	left := s.normalize(sectionPlans{})
-	if !e.Committed {
-		left.exec, left.execMappingsNotEnforceable = old.exec, old.execMappingsNotEnforceable
-	}
 	someCommitted, cleanup := e.Committed, false
+	switch {
+	case !e.Committed:
+		left.exec, left.execMappingsNotEnforceable, left.execCleanup = old.exec, old.execMappingsNotEnforceable, old.execCleanup
+	case eerr != nil:
+		left.execCleanup, cleanup = true, true
+	}
 	sectionFailed := make([]bool, len(s.sections))
 	defer func() { s.track(k, sectionFailed) }()
 	for i, sec := range s.sections {
@@ -1184,7 +1225,7 @@ func (s *SectionBackend) Attest(ctx context.Context, binding Binding, revision s
 	plans, ok := s.active[bindingKey(binding)]
 	s.mu.Unlock()
 	plans = s.normalize(plans)
-	if !ok || plans.execOnly() {
+	if !ok || (plans.execOnly() && plans.exec.Revision == plans.revision && !plans.execCleanup) {
 		if a, isAttester := s.exec.(ProtectionAttester); isAttester {
 			return a.Attest(ctx, binding, revision)
 		}
@@ -1192,6 +1233,9 @@ func (s *SectionBackend) Attest(ctx context.Context, binding Binding, revision s
 	}
 	if plans.revision != revision {
 		return fmt.Errorf("revision %q is not active", revision)
+	}
+	if plans.execCleanup {
+		return fmt.Errorf("exec section: cleanup of the withdrawn exec route is pending")
 	}
 	var errs []error
 	check := func(backend Backend, plan Plan) {

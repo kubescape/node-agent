@@ -42,7 +42,7 @@ func Compile(ctx context.Context, identity PolicyIdentity, spec api.PolicySpec, 
 	if err = json.Unmarshal(data, &copy); err != nil {
 		return result, err
 	}
-	result = CompiledPolicy{Identity: identity, Mode: copy.Mode, RootRole: copy.RootRole}
+	result = CompiledPolicy{Identity: identity, Mode: copy.Mode, RootRole: copy.RootRole, importsExec: len(copy.Sources) != 0}
 	if result.RootRole == "" {
 		result.RootRole = "agent"
 	}
@@ -94,6 +94,14 @@ func Compile(ctx context.Context, identity PolicyIdentity, spec api.PolicySpec, 
 			}
 			result.Exec.Rules = append(result.Exec.Rules, cloned)
 		}
+	}
+	if result.importsExec && copy.Exec == nil && len(result.Exec.Rules) == 0 {
+		// Its profiles resolve no exec rule (yet): the shared engine
+		// refuses a policy with no rule, so the policy publishes one rule
+		// that changes no decision. It keeps its exec route in its own
+		// class while its rule count changes (a profile regeneration is an
+		// in-place edit, never a hold or a withdrawal).
+		result.Exec.Rules = append(result.Exec.Rules, sourcePlaceholderRule(copy))
 	}
 	if len(result.Exec.Rules) > MaxRulesPerPolicy {
 		return result, fmt.Errorf("policy exceeds %d exec rules", MaxRulesPerPolicy)
@@ -201,3 +209,50 @@ func validateShape(spec api.PolicySpec) error {
 	}
 	return nil
 }
+
+// sourcePlaceholderRule is the one rule of a sources policy without an exec
+// section whose profiles resolve no exec rule. Such a policy has no default
+// action (no decision for an exec no rule matches), and the rule allows a
+// path nothing runs, so it changes no decision. Each call builds a new path
+// slice: the compiled policy owns it, and later steps write it in place.
+// Rule names are unique across the policy and any name can be authored, so
+// it takes the first of source-none, source-none-1, ... that no authored
+// rule of spec's other sections has.
+func sourcePlaceholderRule(spec api.PolicySpec) api.ExecRule {
+	taken := map[string]bool{}
+	if spec.File != nil {
+		for _, r := range spec.File.Rules {
+			taken[r.Name] = true
+		}
+	}
+	if spec.Network != nil {
+		for _, r := range spec.Network.Rules {
+			taken[r.Name] = true
+		}
+	}
+	if spec.Privilege != nil {
+		for _, r := range spec.Privilege.Rules {
+			taken[r.Name] = true
+		}
+	}
+	if spec.Identity != nil {
+		for _, r := range spec.Identity.Rules {
+			taken[r.Name] = true
+		}
+	}
+	if spec.HTTP != nil {
+		for _, r := range spec.HTTP.Rules {
+			taken[r.Name] = true
+		}
+	}
+	name := sourcePlaceholderName
+	for i := 1; taken[name]; i++ {
+		name = fmt.Sprintf("%s-%d", sourcePlaceholderName, i)
+	}
+	return api.ExecRule{
+		Rule:   api.Rule{Name: name, Action: api.ActionAllow},
+		Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/.kubescape-no-source-exec"}}},
+	}
+}
+
+const sourcePlaceholderName = "source-none"

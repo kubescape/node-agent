@@ -906,3 +906,103 @@ func TestExecHoldPendingFenceBlocksDeactivate(t *testing.T) {
 		t.Fatalf("fence step not retried: exec withdrawals %d, fence Off %v, hold %+v", execBackend.withdrawals, probe.removed, c.execHolds[key])
 	}
 }
+
+// A sources policy whose profile drops from N exec rules to none and back,
+// with no reconcile for longer than the grace and a profile read error in
+// between: the policy keeps its exec route in its own class (the
+// placeholder rule), so no hold starts and the binding never goes terminal
+// (SUB-10631 reviews at bda13d0e, 484cced0 and 5ec6baa5).
+func TestExecHoldSourcesZeroRulesKeepsRoute(t *testing.T) {
+	p := policy("src", "ns")
+	p.Spec.Exec = nil
+	p.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	c, routes, _, _, clock := holdSetup(t, time.Minute, p)
+	rules := []api.ExecRule{{Rule: api.Rule{Name: "profile", Action: api.ActionAllow}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/bin/sh"}}}}}
+	resolved := rules
+	var resolveErr error
+	c.resolver = resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return resolved, resolveErr })
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	class := routes.class[key]
+	resolved = nil
+	// held is the one exec rule the backend holds for the container.
+	held := func() api.ExecRule {
+		got := execPolicies(routes.plans[key])
+		if len(got) != 1 || got[0].Identity.UID != p.UID || len(got[0].Exec.Rules) != 1 {
+			t.Fatalf("backend holds %+v", routes.plans[key])
+		}
+		return got[0].Exec.Rules[0]
+	}
+	for i, step := range []struct {
+		change  func()
+		wantErr bool
+	}{
+		{change: func() {}},
+		{change: func() { clock.now = clock.now.Add(10 * time.Minute) }},
+		{change: func() { resolveErr = errors.New("profile read failed") }, wantErr: true},
+		{change: func() { clock.now = clock.now.Add(10 * time.Minute); resolveErr = nil }},
+		{change: func() { resolved = rules }},
+	} {
+		step.change()
+		if err := c.Refresh(t.Context(), discover(b)); (err != nil) != step.wantErr {
+			t.Fatalf("step %d: refresh error %v, want error %v", i, err, step.wantErr)
+		}
+		if len(c.execHolds) != 0 || routes.withdrawn[key] || routes.class[key] != class {
+			t.Fatalf("step %d: holds %+v, withdrawn %v, class %q (was %q)", i, c.execHolds, routes.withdrawn[key], routes.class[key], class)
+		}
+		if i == 0 {
+			if r := held(); r.Name != sourcePlaceholderName {
+				t.Fatalf("zero-rule refresh: backend holds %+v, want the placeholder", r)
+			}
+		}
+	}
+	if r := held(); r.Name == sourcePlaceholderName || len(r.Target.Path) != 1 || r.Target.Path[0] != "/bin/sh" {
+		t.Fatalf("rules not published again: backend holds %+v", r)
+	}
+}
+
+// No hold outlives its grace because of a sources policy with no resolved
+// exec rule (SUB-10631 review at 5ec6baa5): a Strict exec policy deleted
+// while an Audit one selects the container keeps no Strict held route, and
+// a sources policy deleted next to an unrelated invalid policy freezes no
+// hold.
+func TestExecHoldSourcesZeroRulesNoUnboundedHold(t *testing.T) {
+	for _, tc := range []string{"audit sources left", "unrelated invalid policy"} {
+		t.Run(tc, func(t *testing.T) {
+			c, _, _, client, clock := holdSetup(t, time.Minute, execPolicy("exec", api.ModeEnforce))
+			c.resolver = resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return nil, nil })
+			b := binding()
+			key := bindingKey(b)
+			if err := c.Refresh(t.Context(), discover(b)); err != nil {
+				t.Fatal(err)
+			}
+			src := policy("src", "ns")
+			src.Spec.Exec = nil
+			src.Spec.Mode = api.ModeEnforce
+			if tc == "audit sources left" {
+				src.Spec.Mode = api.ModeAudit
+			}
+			src.Spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+			createPolicy(t, client, src, "src")
+			deletePolicy(t, client, "exec")
+			_ = c.Refresh(t.Context(), discover(b))
+			if tc == "unrelated invalid policy" {
+				invalid := httpOnlyPolicy("http")
+				invalid.Spec.Mode = "bogus"
+				createPolicy(t, client, invalid, "http")
+				deletePolicy(t, client, "src")
+				_ = c.Refresh(t.Context(), discover(b))
+			}
+			for i := 0; i < 3; i++ {
+				clock.now = clock.now.Add(time.Hour)
+				_ = c.Refresh(t.Context(), discover(b))
+			}
+			if h, held := c.execHolds[key]; held && h.end == execHoldActive {
+				t.Fatalf("hold still active after hours: %+v", h)
+			}
+		})
+	}
+}

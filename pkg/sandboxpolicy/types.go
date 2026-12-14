@@ -160,7 +160,17 @@ type CompiledPolicy struct {
 	// and a re-created policy publish under it. Verdicts are attributed to
 	// Identity, never to NativeID. Not part of any revision or digest.
 	NativeID types.UID `json:"-"`
+	// importsExec: the spec has ContainerProfile sources, which import
+	// execs. Such a policy reaches exec without an exec section, as the
+	// controller counts it an exec policy (desiredPolicy.hasExec).
+	// Unexported: not part of any revision or digest.
+	importsExec bool
 }
+
+// carriesExec reports whether p reaches the exec engine: it has an exec
+// section or imports execs. A sources policy whose profiles resolve no exec
+// rule carries Compile's placeholder rule (sourcePlaceholderRule).
+func (p CompiledPolicy) carriesExec() bool { return p.Exec.Default != "" || p.importsExec }
 
 type Plan struct {
 	Revision string           `json:"revision"`

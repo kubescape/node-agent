@@ -343,8 +343,10 @@ type ExecFenceCandidate struct {
 	// is not Strict), so a one-candidate PreparePod decides the same fallback
 	// as a full Prepare.
 	MayStrict bool
-	// NoExec is a valid selected empty exec policy. Preserve its usual
-	// native lifecycle without marking it for exec outage enforcement.
+	// NoExec: the binding is selected only by valid policies without exec
+	// (http only, for example). It gets no exec route; a route left from
+	// an earlier plan is withdrawn through the fence (withdrawManagedFence),
+	// and it is not marked for exec outage enforcement.
 	NoExec bool
 }
 

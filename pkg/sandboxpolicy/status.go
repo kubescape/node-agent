@@ -987,7 +987,9 @@ func (c *Controller) restartCondition(p desiredPolicy) (metav1.Condition, bool) 
 	if !ok {
 		return metav1.Condition{}, false
 	}
-	uses := map[string]bool{SectionPrivilege: p.spec.Privilege != nil, SectionNetwork: p.spec.Network != nil, SectionFile: p.spec.File != nil, "exec": p.spec.Exec != nil}
+	// Exec is used also by ContainerProfile sources without an exec
+	// section (carriesExec; with no resolved rule, the placeholder rule).
+	uses := map[string]bool{SectionPrivilege: p.spec.Privilege != nil, SectionNetwork: p.spec.Network != nil, SectionFile: p.spec.File != nil, "exec": p.spec.Exec != nil || len(p.spec.Sources) != 0}
 	var survive, lost, failed, pending []string
 	for _, s := range survivor.RestartSurvival() {
 		if !uses[s.Section] {

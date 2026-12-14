@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type resolverFunc func(context.Context, string, string, string) ([]api.ExecRule, error)
@@ -188,5 +189,48 @@ func TestCompileLoaderRuleSlotAfterResolution(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// Each compiled placeholder rule owns its path slice (SUB-10631 review at
+// 9859c0d6): a shared package-level slice let one policy's edit change
+// another's path after its revision was computed, and let concurrent
+// compiles race on it.
+func TestCompileSourcePlaceholderOwnsItsPath(t *testing.T) {
+	spec := api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce, Sources: []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}}
+	none := resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return nil, nil })
+	compile := func(uid types.UID) CompiledPolicy {
+		p, err := Compile(context.Background(), PolicyIdentity{UID: uid}, spec, api.PolicyClasses{}, Binding{Namespace: "ns", ContainerName: "app"}, none)
+		if err != nil || len(p.Exec.Rules) != 1 || p.Exec.Rules[0].Name != sourcePlaceholderName {
+			t.Fatalf("compile %s: %+v, %v", uid, p.Exec, err)
+		}
+		return p
+	}
+	a, b := compile("a"), compile("b")
+	want := b.Exec.Rules[0].Target.Path[0]
+	a.Exec.Rules[0].Target.Path[0] = "/edited"
+	if got := b.Exec.Rules[0].Target.Path[0]; got != want {
+		t.Fatalf("editing one policy's placeholder path changed another's: %q, want %q", got, want)
+	}
+	if got := compile("c").Exec.Rules[0].Target.Path[0]; got != want {
+		t.Fatalf("editing a compiled placeholder path changed the next compile: %q, want %q", got, want)
+	}
+}
+
+// The placeholder rule never takes a name an authored rule of another
+// section has (SUB-10631 review at 22ae5ad7): rule names are unique across
+// the policy, so a network rule named source-none would reject the whole
+// policy, its network section included, until the profile records an exec.
+func TestCompileSourcePlaceholderAvoidsAuthoredNames(t *testing.T) {
+	spec := netSpec(api.ActionDeny, netRule(sourcePlaceholderName, api.ActionAllow, api.NetworkTarget{DNSName: []string{"api.example.com"}}))
+	spec.File = fileSpec(api.ActionAllow, fileRule(sourcePlaceholderName+"-1", api.ActionDeny, api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/etc/shadow"}}})).File
+	spec.Sources = []api.PolicySource{{ContainerProfile: api.ContainerProfileReference{Name: "profile"}, Include: []string{"execs"}}}
+	none := resolverFunc(func(context.Context, string, string, string) ([]api.ExecRule, error) { return nil, nil })
+	p, err := Compile(context.Background(), PolicyIdentity{UID: "p"}, spec, api.PolicyClasses{}, Binding{Namespace: "ns", ContainerName: "app"}, none)
+	if err != nil {
+		t.Fatalf("policy rejected: %v", err)
+	}
+	if len(p.Exec.Rules) != 1 || p.Exec.Rules[0].Name != sourcePlaceholderName+"-2" {
+		t.Fatalf("placeholder: %+v", p.Exec.Rules)
 	}
 }
