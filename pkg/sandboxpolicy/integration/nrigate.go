@@ -602,9 +602,11 @@ func (s *Service) newNRIGate(syncer nriSyncer, procRoot string) *nriGate {
 // podFacts is the classification's view of a pod: init, regular and
 // ephemeral containers, by kind.
 func podFacts(pod *corev1.Pod, namespaceLabels map[string]string) sandboxpolicy.PodFacts {
-	f := sandboxpolicy.PodFacts{UID: pod.UID, Labels: pod.Labels, Annotations: pod.Annotations, NamespaceLabels: namespaceLabels}
+	f := sandboxpolicy.PodFacts{UID: pod.UID, Labels: pod.Labels, Annotations: pod.Annotations, NamespaceLabels: namespaceLabels, RestartNever: pod.Spec.RestartPolicy == corev1.RestartPolicyNever}
 	for _, c := range pod.Spec.InitContainers {
-		f.Containers = append(f.Containers, sandboxpolicy.PodContainer{Name: c.Name, Kind: "init"})
+		// A sidecar (restartPolicy Always) is restarted whatever the pod's policy.
+		sidecar := c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways
+		f.Containers = append(f.Containers, sandboxpolicy.PodContainer{Name: c.Name, Kind: "init", RestartAlways: sidecar})
 	}
 	for _, c := range pod.Spec.Containers {
 		f.Containers = append(f.Containers, sandboxpolicy.PodContainer{Name: c.Name, Kind: "regular"})

@@ -954,6 +954,27 @@ func TestClassifyExecStrict(t *testing.T) {
 	}
 }
 
+// StartRetried: kubelet retries a refused start of the request's container
+// unless it is ephemeral or the pod's restartPolicy is Never (a sidecar init
+// container is restarted anyway). Review round 6.
+func TestClassifyStartRetried(t *testing.T) {
+	pod, facts := testPod("ns", "pod")
+	facts.Containers = append(facts.Containers, PodContainer{Name: "debug", Kind: "ephemeral"}, PodContainer{Name: "init", Kind: "init"}, PodContainer{Name: "side", Kind: "init", RestartAlways: true})
+	c := syncedController(t, policy("p", "ns"))
+	for _, tc := range []struct {
+		container string
+		never     bool
+		want      bool
+	}{
+		{"app", false, true}, {"app", true, false}, {"debug", false, false}, {"init", false, true}, {"init", true, false}, {"side", true, true},
+	} {
+		facts.RestartNever = tc.never
+		if got := classifyContainer(t, c, pod, facts, tc.container); got.Class != PodSelected || got.StartRetried != tc.want {
+			t.Errorf("%s, restartPolicy Never %v: StartRetried %v, want %v (%+v)", tc.container, tc.never, got.StartRetried, tc.want, got)
+		}
+	}
+}
+
 // expandIdentity removes the identity section before classification, so the
 // gate reads what it requested from identityStatus: an identity default with an
 // enforce override makes an Audit policy Strict, and identity next to http is

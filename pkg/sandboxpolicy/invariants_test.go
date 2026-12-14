@@ -766,7 +766,11 @@ func checkInvariants(t *testing.T, w *invWorld) {
 				t.Errorf("R4: %s claims the last-good Audit route with route %q, unknown %v, rollback pending %v, unconfirmed %v: %q", uid, w.routes.class[key], sw.unknown, sw.rollbackPending, unconfirmed, msg)
 			}
 		}
-		if sw.rollbackPending && (ready.Status == metav1.ConditionTrue || !strings.Contains(msg, execSwitchRollbackTail)) {
+		rollbackTail := execSwitchRollbackTail
+		if sw.rollbackUnbound {
+			rollbackTail = execSwitchRollbackUnboundTail
+		}
+		if sw.rollbackPending && (ready.Status == metav1.ConditionTrue || !strings.Contains(msg, rollbackTail)) {
 			t.Errorf("R7: %s rollback pending (child Strict) but the status does not say so: %s %q", uid, ready.Status, msg)
 		}
 		// R4, Audit side: no last-good Audit claim while the outcome is

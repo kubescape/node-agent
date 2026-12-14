@@ -119,6 +119,10 @@ type nativeFenceReceipt struct {
 	// maybeAudit: an Audit-only publication's outcome is unknown, so the
 	// route may run Audit whatever class says, until a commit is known.
 	maybeAudit bool
+	// strengthened: this agent strengthened the child for an Audit to
+	// Strict switch (strengthenChild) and neither the move nor a rollback
+	// followed yet. Only then is there something to roll back.
+	strengthened bool
 }
 
 // ExecFenceManager serializes census, native seals, and exact-generation handoff.
@@ -1340,32 +1344,38 @@ func (m *ExecFenceManager) strictChildBound(v fenceBinding) (bool, error) {
 	return false, nil
 }
 
-// rollbackChild reads v's child for RollbackClassStrengthen: true when it
-// is Strict and bound to this incarnation (rolled back), false when there
-// is nothing to roll back (no row, no child, not Strict). A Strict child
-// not bound to this incarnation, or no live incarnation, is an error: it
-// denies every exec of the container and this agent cannot bind it back
-// over its Audit route, so the rollback stays pending and the status says
-// so (never a claimed Audit route).
-func (m *ExecFenceManager) rollbackChild(v fenceBinding) (bool, error) {
+// rollbackChild reads v's child for RollbackClassStrengthen: strict when
+// it is Strict and either bound to this incarnation or unbound (refenced
+// after the strengthen: CommitClassWeaken binds it back), so it is rolled
+// back; unbound reports the latter (every exec of the container is denied
+// until it is). Nothing to roll back (false) with no row, no child or a
+// child that is not Strict. A Strict child bound to another owner, or no
+// live incarnation, is an error: this agent cannot bind it back, so the
+// rollback stays pending and the status says so.
+func (m *ExecFenceManager) rollbackChild(v fenceBinding) (strict, unbound bool, err error) {
 	s, err := m.kernel.Snapshot()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	state, found, err := m.kernel.ReadPod(v.pod)
 	if err != nil || !found {
-		return false, err
+		return false, false, err
 	}
 	for _, c := range state.Children {
 		if c.ChildRef != v.child || c.Mode != rf.Strict {
 			continue
 		}
-		if s.LiveIncarnation == 0 || c.Owner != s.LiveIncarnation || c.Generation == 0 {
-			return false, fmt.Errorf("exec fence rollback: child %d is Strict but not bound to this agent (owner %d, generation %d, live incarnation %d)", c.ID, c.Owner, c.Generation, s.LiveIncarnation)
+		switch {
+		case s.LiveIncarnation == 0:
+			return false, false, errors.New("exec fence rollback: no live fence incarnation")
+		case c.Owner == 0 || c.Generation == 0:
+			return true, true, nil
+		case c.Owner != s.LiveIncarnation:
+			return false, false, fmt.Errorf("exec fence rollback: child %d is Strict and bound to another owner (owner %d, live incarnation %d)", c.ID, c.Owner, s.LiveIncarnation)
 		}
-		return true, nil
+		return true, false, nil
 	}
-	return false, nil
+	return false, false, nil
 }
 
 func (m *ExecFenceManager) RetainNativeBinding(_ context.Context, b sandboxpolicy.Binding, revision string) (func(), error) {
@@ -1486,6 +1496,9 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 		v.strengthen = false
 		m.bindings[key] = v
 	}
+	if r := m.native[key]; r != nil {
+		r.strengthened = false
+	}
 	return nil
 }
 
@@ -1526,6 +1539,9 @@ func (m *ExecFenceManager) strengthenChild(key uint64, v fenceBinding) error {
 	m.nativeEpoch++
 	v.mode = rf.Strict
 	m.bindings[key] = v
+	if r := m.native[key]; r != nil {
+		r.strengthened = true
+	}
 	return nil
 }
 
@@ -1550,8 +1566,10 @@ func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandbo
 	}
 	v, ok := m.bindings[key]
 	native := m.native[key]
-	if native == nil || native.class != rf.Audit || native.maybeAudit {
-		// No committed Audit route of this agent: nothing to roll back.
+	if native == nil || native.class != rf.Audit || native.maybeAudit || !native.strengthened {
+		// No committed Audit route of this agent, or a child this agent
+		// did not strengthen (the publication never reached
+		// BeforeNativeClassChange): nothing to roll back.
 		m.mu.Unlock()
 		return nil
 	}
@@ -1562,16 +1580,24 @@ func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandbo
 		m.mu.Unlock()
 		return fmt.Errorf("exec fence rollback of container %s: the pod is not prepared in this census; retried at the next refresh", b.ContainerID)
 	}
-	strict, err := m.rollbackChild(v)
+	strict, unbound, err := m.rollbackChild(v)
 	if err != nil || !strict {
 		m.mu.Unlock()
+		return err
+	}
+	// An unbound Strict child (refenced) denies every exec now: a failure
+	// below says so (ErrExecFenceChildUnbound).
+	failed := func(err error) error {
+		if unbound {
+			return fmt.Errorf("%w: %w", sandboxpolicy.ErrExecFenceChildUnbound, err)
+		}
 		return err
 	}
 	attester, _ := m.attester.(CommittedAuditAttester)
 	expectedPod, nativeEpoch, validator := m.pods[v.pod], m.nativeEpoch, m.validator
 	m.mu.Unlock()
 	if attester == nil {
-		return errors.New("no committed Audit route attester: the exec fence child stays Strict")
+		return failed(errors.New("no committed Audit route attester: the exec fence child stays Strict"))
 	}
 	// Backend mutation takes the native record lock before entering our
 	// guard: never call the attester under m.mu (as VerifyAndMove).
@@ -1591,25 +1617,30 @@ func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandbo
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
-		return err
+		return failed(err)
 	}
 	if m.refusal != nil {
 		return m.refusal
 	}
 	if m.bindings[key] != v || m.pods[v.pod] != expectedPod || m.nativeEpoch != nativeEpoch {
-		return errors.New("exec fence changed during the rollback's attestation")
+		return failed(errors.New("exec fence changed during the rollback's attestation"))
 	}
 	weaken := m.classWeaker()
 	if weaken == nil {
-		return errors.New("exec restart fence has no class weaken operation")
+		return failed(errors.New("exec restart fence has no class weaken operation"))
 	}
+	// CommitClassWeaken sets the child Audit and binds it to the attested
+	// generation in one row update, also a refenced (unbound) one.
 	ref, err := weaken.CommitClassWeaken(expectedPod, v.child, generation)
 	if err != nil {
-		return err
+		return failed(err)
 	}
 	m.pods[v.pod] = ref
 	v.mode, v.strengthen = rf.Audit, false
 	m.bindings[key] = v
+	if r := m.native[key]; r != nil {
+		r.strengthened = false
+	}
 	return nil
 }
 

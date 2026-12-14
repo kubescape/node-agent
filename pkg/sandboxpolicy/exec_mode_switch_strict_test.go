@@ -14,6 +14,7 @@ import (
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // strictRoutes is switchRoutes whose exec engine also switches a live Audit
@@ -77,6 +78,8 @@ type strictFence struct {
 	strengthen    bool
 	rollbacks     int
 	rollbackFails int
+	// rollbackErr replaces the default failure of a failing rollback.
+	rollbackErr error
 }
 
 func (f *strictFence) ClassStrengthenSupported() bool { return f.strengthen }
@@ -85,6 +88,9 @@ func (f *strictFence) RollbackClassStrengthen(_ context.Context, b Binding) erro
 	f.rollbacks++
 	if f.rollbackFails > 0 {
 		f.rollbackFails--
+		if f.rollbackErr != nil {
+			return f.rollbackErr
+		}
 		return errors.New("fence row busy")
 	}
 	f.strict[bindingKey(b)] = false
@@ -642,5 +648,53 @@ func TestExecModeSwitchHeldAuditStrictBackPendingResumed(t *testing.T) {
 		if got := writer.reports["exec"].Status.Conditions[0]; got.Status != metav1.ConditionTrue {
 			t.Fatalf("past deadline %v: Ready %+v", pastDeadline, got)
 		}
+	}
+}
+
+// Review round 6 #1: the fence census holds the pod in the refresh of an
+// eligible edit toward Strict: exec is held, nothing is published or
+// strengthened. No rollback is asked (the real fence would refuse it: "not
+// prepared"), no switch outcome is counted, and the status claims no Strict
+// child. The next refresh switches.
+func TestExecModeSwitchAuditToStrictFenceHeld(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.fence.held = map[types.UID]error{s.b.PodUID: errors.New("cgroup busy")}
+	s.fence.rollbackFails = 10
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if s.fence.rollbacks != 0 || s.c.execSwitches[key].rollbackPending {
+		t.Fatalf("rollbacks %d, state %+v: want no rollback of a held publication", s.fence.rollbacks, s.c.execSwitches[key])
+	}
+	if slices.Contains(s.metrics.results, "to_strict/failed") {
+		t.Fatalf("metrics %v: a held publication counted as a failed switch", s.metrics.results)
+	}
+	if got := s.ready(); strings.Contains(got.Message, execSwitchRollbackTail) {
+		t.Fatalf("Ready %+v: claims the fence keeps the child Strict", got)
+	}
+	s.fence.held = nil
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil || s.routes.class[key] != "strict" {
+		t.Fatalf("next refresh: %v class %q", err, s.routes.class[key])
+	}
+}
+
+// Review round 6 #3: a failed rollback over a refenced (unbound) Strict
+// child says every exec is denied now, not only after an agent outage.
+func TestExecModeSwitchAuditToStrictRollbackUnbound(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.routes.refuse = errors.New("no free policy object")
+	s.fence.rollbackFails, s.fence.rollbackErr = 10, fmt.Errorf("%w: route not protected", ErrExecFenceChildUnbound)
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	got := s.ready()
+	if sw := s.c.execSwitches[key]; !sw.rollbackPending || !sw.rollbackUnbound {
+		t.Fatalf("state %+v", sw)
+	}
+	if got.Status != metav1.ConditionFalse || !strings.Contains(got.Message, execSwitchRollbackUnboundTail) || strings.Contains(got.Message, execSwitchRollbackTail) {
+		t.Fatalf("Ready %+v, want the unbound wording", got)
+	}
+	// The retry at the next refresh keeps it.
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if got := s.ready(); !strings.Contains(got.Message, execSwitchRollbackUnboundTail) {
+		t.Fatalf("after the retry: Ready %+v", got)
 	}
 }

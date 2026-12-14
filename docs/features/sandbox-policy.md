@@ -2109,10 +2109,16 @@ switch after a hold does not judge them again (see
   finalize the switch, or restart the container"), never Ready.
 - **Rollback retry.** A pending rollback is retried at the start of each
   refresh, before the fence census, so the refresh publishes over the
-  child as it is. It stays pending, and the status keeps the rollback
-  wording, while the census held the pod (no prepared binding to read)
-  and while the child is Strict but not bound to this agent: only an Audit
-  child, or no child, ends it.
+  child as it is. Only a child this agent strengthened is rolled back: a
+  publication that never reached the strengthen (exec held by the fence
+  census in that refresh) asks no rollback and counts no switch outcome.
+  The rollback stays pending, and the status keeps the rollback wording,
+  while the census held the pod (no prepared binding to read) and while
+  the child is Strict and bound to another owner. A strengthened child
+  that was refenced since (Strict and unbound: every exec of the container
+  is denied now) is rolled back too: after the Audit route's attestation,
+  `CommitClassWeaken` binds and weakens it in one row update; until that
+  succeeds the status says every exec is denied now.
 - **Held bindings.** See [Exec binding hold](#exec-binding-hold): an
   eligible held Audit binding whose policy comes back Strict switches in
   place; an ineligible one keeps the allow-all hold until its deadline
@@ -2135,6 +2141,10 @@ switch after a hold does not judge them again (see
   - An agent outage while a rollback is pending (the child Strict, bound
     to this agent's Audit route) denies every exec of the container until
     it restarts (fail-closed).
+  - A strengthened child refenced while its rollback is pending (a held
+    exec section whose route failed attestation) denies every exec of the
+    container now, until the rollback's next attestation succeeds; the
+    status says so.
   - Crash window (owner decision, DESIGN 4.5 row "A->S after step 2",
     fail-closed like Q4): if the agent stops or crashes after the fence
     strengthened the child and before the commit or the rollback, the
@@ -2535,7 +2545,12 @@ Selected pod with exec rules, `StartContainer`:
    rule or default overridden to enforce; and a different `ConfigDigest`),
    the start is refused, the container's exec binding is removed (it never
    starts, so no refresh switches or reports it) and the pod's gate state is
-   faulted. The kubelet retries, and the new container starts Strict. A change of another
+   faulted. The kubelet retries, and the new container starts Strict. Only
+   where kubelet retries the start: an ephemeral container (`kubectl
+   debug`) or a container of a `restartPolicy: Never` pod (a sidecar init
+   container excepted) would fail for good, so it is admitted on its Audit
+   route with an error report and left to the live switch
+   (`PodClassification.StartRetried`). A change of another
    section (an enforce network policy that makes the pod gate-Strict) or of
    a sibling container's exec policy does not refuse the start. A
    classification that is Unknown at this point (an informer miss, the

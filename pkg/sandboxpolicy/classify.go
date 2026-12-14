@@ -191,6 +191,10 @@ type PodClassification struct {
 	// other sections and the pod's other containers: the start gate's
 	// Audit to Strict check reads it. False with no request container.
 	ContainerExecStrict bool
+	// StartRetried: kubelet retries a refused start of the request's
+	// container: it is not ephemeral, and the pod's restartPolicy is not
+	// Never (or it is a sidecar). False with no request container.
+	StartRetried bool
 	// Strict: a selecting policy is gate-Strict (gateStrict): an enforce
 	// policy other than an http-only one, or an Audit policy that overrides
 	// a rule or default of a section other than http to enforce.
@@ -241,6 +245,9 @@ type NRIPod struct {
 type PodContainer struct {
 	Name string
 	Kind string
+	// RestartAlways: a sidecar init container (restartPolicy Always),
+	// restarted by kubelet whatever the pod's restart policy.
+	RestartAlways bool
 }
 
 // PodFacts is the API view of a pod and its namespace.
@@ -250,6 +257,9 @@ type PodFacts struct {
 	Annotations     map[string]string
 	Containers      []PodContainer
 	NamespaceLabels map[string]string
+	// RestartNever: the pod's restartPolicy is Never (kubelet does not
+	// retry a failed container start).
+	RestartNever bool
 }
 
 // PodSource gives ClassifyPod its inputs besides the snapshot.
@@ -497,6 +507,11 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 		return unknown("container %s is not in the pod spec", req.Container)
 	}
 	out := PodClassification{Class: PodSelected, Seq: seq, LabelsDigest: LabelsDigest(facts.Labels, facts.NamespaceLabels)}
+	for _, pc := range facts.Containers {
+		if req.Container != "" && pc.Name == req.Container {
+			out.StartRetried = pc.Kind != "ephemeral" && (!facts.RestartNever || pc.RestartAlways)
+		}
+	}
 	selecting := map[types.UID]PolicyIdentity{}
 	// specs holds the spec of each policy selecting a container.
 	specs := map[types.UID]api.PolicySpec{}

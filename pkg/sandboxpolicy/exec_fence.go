@@ -42,6 +42,11 @@ const ExecModeSwitchRestartRequired = "ExecModeSwitchRestartRequired"
 // container whose live exec route is Audit.
 var ErrExecKeepsAudit = errors.New("native publication refused: a running container keeps its Audit exec route until it restarts (Audit to Strict is not applied to a live exec route)")
 
+// ErrExecFenceChildUnbound marks a failed rollback of an Audit to Strict
+// switch whose fence child is Strict and unbound (refenced): the fence
+// denies every exec of the container now, not only after an agent outage.
+var ErrExecFenceChildUnbound = errors.New("the exec fence child is Strict and unbound: every exec of the container is denied")
+
 // ExecKeepsAuditError is an ErrExecKeepsAudit refusal: from the exec fence,
 // which kept the child's last-good Audit class before the census, or from
 // IG's class-change refusal (Err) without the fence. The live Audit route

@@ -507,7 +507,13 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 	// policy, may make it gate-Strict).
 	execAt := func(gate, execStrict bool, d byte) sandboxpolicy.PodClassification {
 		c := at(withExec(sel(gate)), d)
-		c.ContainerExecStrict = execStrict
+		c.ContainerExecStrict, c.StartRetried = execStrict, true
+		return c
+	}
+	// notRetried: kubelet does not retry the container's start (an
+	// ephemeral container, a restartPolicy Never pod).
+	notRetried := func(c sandboxpolicy.PodClassification) sandboxpolicy.PodClassification {
+		c.StartRetried = false
 		return c
 	}
 	for _, tc := range []struct {
@@ -531,6 +537,9 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 		// admission (a sibling's enforce exec policy does not make it so:
 		// TestClassifyExecStrict): no move, the start goes on.
 		{name: "exec strict before and after", from: execAt(true, true, 1), to: execAt(true, true, 2), execAudit: true},
+		// Review round 6: kubelet would not retry the start: admitted on
+		// the Audit route (reported), left to the live switch.
+		{name: "moved to strict, start not retried", from: notRetried(execAt(false, false, 1)), to: notRetried(execAt(true, true, 2)), execAudit: true},
 		// Review round 4: Unknown after the Audit bind is admitted (an
 		// Audit binding never blocks, OD-4(b)) and alerted.
 		{name: "unknown after the bind", from: execAt(false, false, 1), to: brokenCls, execAudit: true, alert: AlertBrokenPolicy},

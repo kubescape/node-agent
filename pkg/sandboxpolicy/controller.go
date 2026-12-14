@@ -2155,6 +2155,9 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	}
 	if census != nil {
 		if !hasSections {
+			// Exec is held: the backend is not called (the switch outcome
+			// reads it: nothing published or strengthened).
+			exec.Held = true
 			if old, found := c.active[key]; found {
 				old.protectionUnconfirmed = true
 				old.execKeepsAudit, old.execKeepsStrict = false, false

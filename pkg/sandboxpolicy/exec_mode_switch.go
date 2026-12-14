@@ -128,6 +128,9 @@ type execSwitch struct {
 	// whatever the selection says; rollbackCause names the failure.
 	rollbackPending bool
 	rollbackCause   string
+	// rollbackUnbound: the failed rollback found the child Strict and
+	// unbound (refenced): every exec of the container is denied now.
+	rollbackUnbound bool
 }
 
 // mayBeAudit: the route may already be Audit (committed with the weaken
@@ -171,6 +174,9 @@ const (
 	// routeRollback marks an Audit to Strict switch whose rollback is
 	// pending: the fence keeps the child Strict over the Audit route.
 	routeRollback = "rollback"
+	// routeRollbackUnbound is routeRollback with the child unbound
+	// (ErrExecFenceChildUnbound): every exec is denied now.
+	routeRollbackUnbound = "rollback-unbound"
 	// routeUnknown marks an Audit to Strict switch of unknown outcome that
 	// the next refresh resumes.
 	routeUnknown = "unknown"
@@ -481,6 +487,8 @@ func toStrictMessage(reason, route string, census *ExecStrictCensus) string {
 		tail = "the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh until the hold ends"
 	case routeRollback:
 		tail = execSwitchRollbackTail
+	case routeRollbackUnbound:
+		tail = execSwitchRollbackUnboundTail
 	}
 	return head + "; " + tail
 }
@@ -489,6 +497,9 @@ const (
 	// execSwitchRollbackTail: the fence keeps the child Strict over the
 	// Audit route (fail-closed), no Audit coverage claimed.
 	execSwitchRollbackTail = "the exec restart fence keeps this container Strict until the switch's rollback step succeeds (an agent outage denies every exec in it), retried at each refresh"
+	// execSwitchRollbackUnboundTail: the child is Strict and unbound
+	// (refenced): the fence denies every exec now.
+	execSwitchRollbackUnboundTail = "the exec restart fence holds this container Strict and unbound: every exec in it is denied now, until the switch's rollback step succeeds, retried at each refresh"
 	// execSwitchToStrictUnknownMessage: an Audit to Strict switch whose
 	// outcome is unknown and never finalized (IG latched the binding).
 	execSwitchToStrictUnknownMessage = "IG publishes nothing more on this exec binding after a switch to Strict whose outcome is unknown: " + execEndedMayBeAuditPhrase + "; restart the container"
@@ -767,11 +778,19 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 	// markClassChange retried the rollback before this publication and it
 	// failed again: the fence keeps the child Strict (fail-closed). A
 	// census refusal in this refresh names the Audit history too.
-	state := &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, route: routeRollback, cause: rollback.rollbackCause}
+	state := &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, route: rollback.rollbackRoute(), cause: rollback.rollbackCause}
 	if b.strictRefused {
 		state.reason, state.census = ExecModeSwitchRestartRequired, b.strictCensus
 	}
 	return errors.Join(err, state)
+}
+
+// rollbackRoute is the status route of sw's pending rollback.
+func (sw execSwitch) rollbackRoute() string {
+	if sw.rollbackUnbound {
+		return routeRollbackUnbound
+	}
+	return routeRollback
 }
 
 // retryRollback retries a pending rollback of a strengthened child before
@@ -784,11 +803,11 @@ func (c *Controller) retryRollback(ctx context.Context, key string) {
 		return
 	}
 	if err := c.rollbackStrengthen(ctx, key); err != nil {
-		sw.rollbackCause = err.Error()
+		sw.rollbackCause, sw.rollbackUnbound = err.Error(), errors.Is(err, ErrExecFenceChildUnbound)
 		c.execSwitches[key] = sw
 		return
 	}
-	sw.rollbackPending, sw.rollbackCause = false, ""
+	sw.rollbackPending, sw.rollbackCause, sw.rollbackUnbound = false, "", false
 	if sw == (execSwitch{toStrict: true}) {
 		delete(c.execSwitches, key)
 		return
@@ -1202,6 +1221,17 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 	}
 	sw := c.execSwitches[key]
 	sw.toStrict = true
+	if exec.Held {
+		// The exec backend was not called (the fence census held the
+		// pod): nothing was published or strengthened, so there is
+		// nothing to roll back and no switch outcome to count. The held
+		// exec reports itself; the next refresh reads the census again.
+		if !sw.rollbackPending {
+			delete(c.execSwitches, key)
+			return backendErr
+		}
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, route: sw.rollbackRoute(), cause: sw.rollbackCause})
+	}
 	if exec.Committed {
 		report("committed")
 		if metrics != nil {
@@ -1237,10 +1267,10 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 	}
 	route := ""
 	if rbErr := c.rollbackStrengthen(ctx, key); rbErr != nil {
-		sw.rollbackPending, sw.rollbackCause = true, rbErr.Error()
-		route = routeRollback
+		sw.rollbackPending, sw.rollbackCause, sw.rollbackUnbound = true, rbErr.Error(), errors.Is(rbErr, ErrExecFenceChildUnbound)
+		route = sw.rollbackRoute()
 	} else {
-		sw.rollbackPending, sw.rollbackCause = false, ""
+		sw.rollbackPending, sw.rollbackCause, sw.rollbackUnbound = false, "", false
 	}
 	if route == "" && (b.held != nil) {
 		route = routeHeld
@@ -1279,7 +1309,7 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 	default:
 		return backendErr
 	}
-	if sw.rollbackPending && route == routeRollback {
+	if sw.rollbackPending && (route == routeRollback || route == routeRollbackUnbound) {
 		state.cause = strings.Join(slices.DeleteFunc([]string{state.cause, "rollback: " + sw.rollbackCause}, func(s string) bool { return s == "" || s == "rollback: " }), "; ")
 	}
 	return errors.Join(backendErr, state)

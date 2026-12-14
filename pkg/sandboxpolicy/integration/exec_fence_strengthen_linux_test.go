@@ -310,3 +310,54 @@ func TestExecFenceAuditToStrictRollbackUnboundStrictChild(t *testing.T) {
 		t.Fatalf("rollback of an Audit child: %v weakened %v", err, f.weakened)
 	}
 }
+
+// Review round 6 #1: a census that holds the pod in the refresh of an
+// eligible edit: the publication never reached BeforeNativeClassChange, so
+// nothing was strengthened and the rollback has nothing to do (nil). Before,
+// it failed ("not prepared"), and the controller reported the child Strict.
+func TestExecFenceAuditToStrictRollbackNothingStrengthened(t *testing.T) {
+	m, f, b, _ := liveAuditSwitchFence(t)
+	strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: strictSwitchPlan("s1"), Known: true, Scope: true, MayStrict: true}
+	m.open = func(sandboxpolicy.Binding) (*FenceCgroups, error) { return nil, errors.New("cgroup busy") }
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err == nil {
+		t.Fatal("census: want the pod held")
+	}
+	m.SetAttester(&auditAttester{generation: 5})
+	if err := m.RollbackClassStrengthen(t.Context(), b); err != nil || len(f.weakened) != 0 || len(f.strengthened) != 0 {
+		t.Fatalf("rollback with nothing strengthened: %v weakened %v strengthened %v", err, f.weakened, f.strengthened)
+	}
+}
+
+// Review round 6 #3: a strengthened child that was refenced (Strict,
+// unbound: it denies every exec now) is rolled back: after the Audit
+// route's attestation, CommitClassWeaken binds and weakens it in one row
+// update. A failed attestation keeps it pending and says the child is
+// unbound (ErrExecFenceChildUnbound). Before, it errored forever.
+func TestExecFenceAuditToStrictRollbackRefencedChild(t *testing.T) {
+	for _, attestFails := range []bool{true, false} {
+		m, f, b, child := liveAuditSwitchFence(t)
+		strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: strictSwitchPlan("s1"), Known: true, Scope: true, MayStrict: true}
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.BeforeNativeClassChange(t.Context(), b, "s1"); err != nil {
+			t.Fatal(err)
+		}
+		f.state.Children = []rf.ChildState{{ChildRef: child, Mode: rf.Strict}}
+		attester := &auditAttester{generation: 5}
+		if attestFails {
+			attester.err = errors.New("route not protected")
+		}
+		m.SetAttester(attester)
+		err := m.RollbackClassStrengthen(t.Context(), b)
+		if attestFails {
+			if !errors.Is(err, sandboxpolicy.ErrExecFenceChildUnbound) || len(f.weakened) != 0 {
+				t.Fatalf("failed attestation: %v weakened %v, want ErrExecFenceChildUnbound", err, f.weakened)
+			}
+			continue
+		}
+		if err != nil || len(f.weakened) != 1 || f.weakened[0] != (weakenCall{child, 5}) {
+			t.Fatalf("rollback of a refenced child: %v weakened %v", err, f.weakened)
+		}
+	}
+}
