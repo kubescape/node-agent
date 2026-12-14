@@ -272,8 +272,8 @@ type HealthGate struct {
 	bypass map[string]int64
 	// published is state, readable without the lock (InitialGate).
 	published atomic.Uint32
-	// starvedSince is when the current run of starved rounds began (Run's
-	// goroutine only); lag measures node-agent's own wake-up delay.
+	// starvedSince is when the current run of starved rounds began; lag
+	// measures node-agent's own wake-up delay.
 	starvedSince time.Time
 	lag          func() func() time.Duration
 }
@@ -349,11 +349,16 @@ func (g *HealthGate) status() GateStatus {
 
 // Observe takes one round of probes through the state machine.
 func (g *HealthGate) Observe(ctx context.Context, h Health) error {
+	return g.observeRound(ctx, h, false)
+}
+
+// observeRound is Observe for a round that may be starved (round).
+func (g *HealthGate) observeRound(ctx context.Context, h Health, starved bool) error {
 	// Before the gate's lock: the reconciler's lock comes first.
 	pods := g.pods()
 	g.mu.Lock()
 	before := g.status()
-	err := g.observe(ctx, h, pods)
+	err := g.observe(ctx, h, starved, pods)
 	after := g.status()
 	g.mu.Unlock()
 	if g.OnChange != nil && (before.State != after.State || before.Unhealthy != after.Unhealthy ||
@@ -364,9 +369,15 @@ func (g *HealthGate) Observe(ctx context.Context, h Health) error {
 	return err
 }
 
-func (g *HealthGate) observe(ctx context.Context, h Health, pods []PodState) error {
+func (g *HealthGate) observe(ctx context.Context, h Health, starved bool, pods []PodState) error {
 	if err := g.start(); err != nil {
 		return err
+	}
+	// After start: a window the last process left open is never held.
+	if g.holdStarved(starved) {
+		// Only the timeouts are set aside: the rest of the round (the
+		// certificate signal, an adopted window) still counts.
+		h.Envoy, h.Processor, h.TimedOut = true, true, false
 	}
 	now := g.now()
 	if h.CertsAnswered {
@@ -542,15 +553,15 @@ func (g *HealthGate) round(ctx context.Context, prober Prober) (h Health, starve
 	return h, onlyTimedOut(h) && late >= min(starvedLag, g.cfg.Timeout/4)
 }
 
-// holdStarved reports whether Run holds a round: a starved round does not
-// open a redirecting gate, until starved rounds have lasted StarvedFor. Any
-// other round resets the count. Only Run calls it.
+// holdStarved reports whether a round is held: a starved round does not open
+// a redirecting gate, until starved rounds have lasted StarvedFor. Any other
+// round resets the count. Called under the gate's lock, after start.
 func (g *HealthGate) holdStarved(starved bool) bool {
 	if !starved {
 		g.starvedSince = time.Time{}
 		return false
 	}
-	if Gate(g.published.Load()) != GateRedirecting {
+	if g.state != GateRedirecting {
 		return false
 	}
 	now := g.now()
@@ -724,12 +735,7 @@ func (g *HealthGate) Run(ctx context.Context, prober Prober, report func(error))
 		if ctx.Err() != nil {
 			return
 		}
-		if g.holdStarved(starved) {
-			// Only the timeouts are set aside: the rest of the round (the
-			// certificate signal, an adopted window) still counts.
-			h.Envoy, h.Processor, h.TimedOut = true, true, false
-		}
-		if err := g.Observe(ctx, h); err != nil && report != nil {
+		if err := g.observeRound(ctx, h, starved); err != nil && report != nil {
 			report(err)
 		}
 		select {

@@ -967,10 +967,7 @@ func TestGateHungListenerOpensOnFirstRound(t *testing.T) {
 	if !h.TimedOut || starved {
 		t.Fatalf("health %+v starved %v: want a timeout, not starved", h, starved)
 	}
-	if f.gate.holdStarved(starved) {
-		t.Fatal("held")
-	}
-	if err := f.gate.Observe(context.Background(), h); err != nil {
+	if err := f.gate.observeRound(context.Background(), h, starved); err != nil {
 		t.Fatal(err)
 	}
 	f.want("hung", GateFailingOpen, [3]Gate{1, 1, 0})
@@ -989,4 +986,33 @@ func TestMeasureLagLateSampler(t *testing.T) {
 	if late := measureLag(lagTick)(); late < starvedLag {
 		t.Fatalf("lag %s, want at least %s", late, starvedLag)
 	}
+}
+
+// A starved timeout on startup, with a window the last process left open,
+// counts as a failure: it does not start the healthy time.
+func TestGateRunStarvedAdoptsOpenWindow(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.bindings[100] = Binding{ID: 1, Gate: GateFailingOpen}
+	f.maps.bindings[101] = Binding{ID: 1, Gate: GateFailingOpen}
+	cfg := DefaultGateConfig()
+	cfg.Interval = time.Millisecond
+	f.gate = NewHealthGate(cfg, f.maps, f, func() []PodState { return f.pods }, func() time.Time { return f.clock })
+	f.gate.lag = func() func() time.Duration { return func() time.Duration { return 90 * time.Millisecond } }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	f.gate.Run(ctx, proberFunc(func(context.Context) Health {
+		if calls++; calls > 1 {
+			cancel()
+		}
+		return Health{Processor: true, TimedOut: true}
+	}), nil)
+	f.gate.mu.Lock()
+	since := f.gate.healthySince
+	f.gate.mu.Unlock()
+	if st := f.gate.Status(); !st.Unhealthy || !since.IsZero() {
+		t.Fatalf("unhealthy %v, healthy since %v: want the timeout counted", st.Unhealthy, since)
+	}
+	f.step(10*time.Second, f.healthy())
+	f.want("first healthy round", GateFailingOpen, [3]Gate{1, 1, 0})
 }
