@@ -656,3 +656,47 @@ func testImageStoreConfig(t *testing.T, ref string, config []byte) (*memory.Stor
 	}
 	return store, m.Digest.String()
 }
+
+// A revision IG proved not committed (IG #80: the route read back at the
+// expected generation after a lost reply, or a command that never ran) is
+// definite: nothing stays pending, the guard is not told the route may be
+// Audit, and the last-good Strict route stays. Before, any such error was
+// kept pending as an unknown outcome (ErrPublicationPending,
+// NativeOutcomeUnknown).
+func TestSharedRevisionNotCommittedIsDefinite(t *testing.T) {
+	for name, refusal := range map[string]error{
+		"lost reply": fmt.Errorf("revise: revise slot 1: reply lost: %w", fullruntime.ErrSharedRevisionNotCommitted),
+		"not run":    fmt.Errorf("revise: revise slot 1: command not run: context canceled: %w", fullruntime.ErrSharedRevisionNotCommitted),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f, _ := switchFixture(t, true)
+			guard := &recordingGuard{}
+			if err := f.backend.SetNativeChangeGuard(guard); err != nil {
+				t.Fatal(err)
+			}
+			if r, err := f.backend.Replace(ctx, f.binding, singlePlan()); err != nil || !r.Committed {
+				t.Fatalf("Strict publication: %+v %v", r, err)
+			}
+			s := f.node.sessions[0]
+			s.publishErr = refusal
+			audit := intent(auditPlan())
+			r, err := f.backend.Replace(ctx, f.binding, audit)
+			if r.Committed || r.ProtectionUnconfirmed || errors.Is(err, sandboxpolicy.ErrPublicationPending) || !errors.Is(err, fullruntime.ErrSharedRevisionNotCommitted) {
+				t.Fatalf("not committed: %+v %v", r, err)
+			}
+			rec := f.backend.records[key(f.binding)]
+			if rec.instance.PendingGeneration() != 0 || rec.pending != 0 || guard.unknown != 0 {
+				t.Fatalf("not committed left an unknown outcome: pending %d/%d, unknown reports %d", rec.instance.PendingGeneration(), rec.pending, guard.unknown)
+			}
+			s.publishErr = nil
+			guard.calls = nil
+			if r, err := f.backend.Replace(ctx, f.binding, audit); err != nil || !r.Committed {
+				t.Fatalf("retry: %+v %v", r, err)
+			}
+			if want := []string{"class:" + audit.Revision}; !reflect.DeepEqual(guard.calls, want) {
+				t.Fatalf("retry native changes %v, want %v (no refence)", guard.calls, want)
+			}
+		})
+	}
+}

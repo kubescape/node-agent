@@ -735,10 +735,11 @@ type sharedInstance struct {
 	generations map[uint64]uint64
 	committed   uint64 // route generation of the committed publication
 	scope       uint64 // route scope, known before the first staging (0 before)
-	// unconfirmedScope is the scope IG minted for a first publication whose
-	// outcome is unknown (fullruntime.ErrSharedPublishUnknown): the latched
-	// route, if committed, carries it. Stop tombstones it; it is never
-	// registered, so deliver never attributes an event by it. One field
+	// unconfirmedScope is the scope of a publication whose outcome is
+	// unknown (fullruntime.ErrSharedPublishUnknown). A first publication's
+	// was minted by IG and is never registered, so deliver never attributes
+	// an event by it; a revision's is the live route's registered scope.
+	// The latched route, if committed, carries it. Stop tombstones it. One field
 	// suffices: IG makes the session terminal after an unknown outcome, so
 	// no second minted scope is possible.
 	unconfirmedScope uint64
@@ -957,12 +958,15 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 // Publication table. One attempt's outcome:
 //   - committed: PublishCompiled succeeded.
 //   - definite: refused before any commit (a stale compilation, any
-//     ErrSharedRetryableRefusal, a drain included, the mapping gate's
-//     image-index refusal, a compile or admission error). IG discarded
-//     the staged object.
-//   - unknown: any other error (ErrSharedPublishUnknown, or a context that
-//     ended while IG ran an accepted command, after which IG's own record
-//     can be wrong).
+//     ErrSharedRetryableRefusal, a drain included, a revision IG proved not
+//     committed (ErrSharedRevisionNotCommitted: the route read back at the
+//     expected generation, or a command that never ran), the mapping
+//     gate's image-index refusal, a compile or admission error). IG
+//     discarded the staged object.
+//   - unknown: any other error (ErrSharedPublishUnknown: IG's read-back
+//     could not decide, and a revision's session is then terminal; or an
+//     error IG does not classify). A reply the program returned stands
+//     even after the context ended, so it is not unknown.
 //   - terminal: sharedTerminal; endLocked ends the binding.
 //
 // Context: first (no live route, i.generation 0, nothing pending), update
@@ -1156,11 +1160,13 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
 		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))
 		gateRefused := input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable)
-		retryable := draining || errors.Is(err, fullruntime.ErrSharedRetryableRefusal)
+		// A revision IG proved not committed (the route read back at the
+		// expected generation, or a command that never ran) is definite.
+		retryable := draining || errors.Is(err, fullruntime.ErrSharedRetryableRefusal) || errors.Is(err, fullruntime.ErrSharedRevisionNotCommitted)
 		if retryable && !gateRefused && (i.generation != 0 || resuming) && !errors.As(err, &outcomeUnknown) {
-			// A definite retryable refusal before its commit (a drain past
-			// the timeout, no free policy object, a RETRY command result):
-			// IG discarded the staged object. An update leaves nothing
+			// A definite refusal before its commit (a drain past the
+			// timeout, no free policy object, a RETRY command result, a
+			// revision not committed): IG discarded the staged object. An update leaves nothing
 			// pending and the last-good route stays (a pending one would
 			// make the next Replace resume it); a resume keeps the earlier
 			// unknown outcome. A first publication (no live route, nothing
@@ -1194,7 +1200,9 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		}
 		if err != nil {
 			// The outcome may be unknown (the kernel may have committed):
-			// keep the staging pending until Resume or AbortPending.
+			// keep the staging pending until Resume or AbortPending. A
+			// revision's ErrSharedPublishUnknown also makes IG's session
+			// terminal (ErrSharedBindingWithdrawn at the next publish).
 			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = header.Generation, compiled.Generation, plan, program
 			var unknown *fullruntime.ErrSharedPublishUnknown
 			if errors.As(err, &unknown) && unknown.Scope != 0 {

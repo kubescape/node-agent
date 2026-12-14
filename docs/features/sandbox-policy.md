@@ -1671,11 +1671,28 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   pending and is resumed, so the binding is kept (stopping it would make
   IG refuse the cgroup's rebind). The executable-mapping gate's
   image-index refusal keeps its own retry.
-- **Unknown outcome.** A switch publication whose outcome is unknown (a
-  lost reply, or a context that ended while IG ran the command) stays
+- **Not committed.** IG reads the route back after a lost reply, a
+  failed undo or a cancelled context. A revision it proves not committed
+  (the route still at the expected generation, or a command that never
+  reached the kernel; `fullruntime.ErrSharedRevisionNotCommitted`) is a
+  definite refusal: IG released the staged object, nothing stays pending,
+  the last-good route stays, and the route is not treated as possibly
+  Audit (`TestSharedRevisionNotCommittedIsDefinite`). A reply that the
+  program returned stands even after the context ended, so it is never an
+  unknown outcome.
+- **Unknown outcome.** A switch publication whose outcome IG could not
+  decide (`fullruntime.ErrSharedPublishUnknown`: the read-back failed or
+  matched neither case; or an error IG does not classify) stays
   pending, and the policy reports Ready False with reason
   `ExecModeSwitching` and a message that names the unknown outcome, with
-  no claim of a Strict route: IG may already run Audit. The next refresh
+  no claim of a Strict route: IG may already run Audit. IG reports the
+  slot Degraded (`PublishUnconfirmed`, in the node's Degraded condition)
+  until the route is withdrawn or recycled, and makes the session
+  terminal after `ErrSharedPublishUnknown`: the next refresh's resume is
+  refused as `ErrSharedBindingWithdrawn` and the binding ends
+  (`ExecBindingTerminalError`, unconfirmed unless the route's frozen
+  class and both plans are Audit); the fence keeps the route as possibly
+  Audit, so the child is not refenced. Otherwise the next refresh
   resumes it, or aborts it for a newer switch revision, through the
   class-change guard, so the child keeps its Strict handover. A resume refused
   before its commit does not resolve the earlier outcome: it stays unknown
@@ -1876,7 +1893,8 @@ the states; `TestInvariants` (controller) and `TestPublicationInvariants`
   route, and the switch must still be retried.
 - **R6.** A definite or retryable refusal leaves IG's route, the engine's
   live generation and its pending publication as they were before the
-  attempt; an unknown outcome stays pending until a commit resolves it.
+  attempt (a revision IG proves not committed included); an unknown
+  outcome stays pending until a commit resolves it or the binding ends.
   The one exception is a first publication refused with a retryable
   refusal (a drain included) or still stale after every attempt, which
   stays pending so the binding is kept (IG refuses the cgroup's rebind):
