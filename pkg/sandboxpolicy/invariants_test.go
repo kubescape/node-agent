@@ -608,6 +608,9 @@ func TestInvariants(t *testing.T) {
 		{"to strict/refusal, rollback failed", toStrict(func(s *strictCase) {
 			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 1
 		}, 1)},
+		{"to strict/uncommitted, rollback failed", toStrict(func(s *strictCase) {
+			s.routes.uncommitted, s.fence.rollbackFails = true, 10
+		}, 2)},
 		{"to strict/rollback failed then retried", toStrict(func(s *strictCase) {
 			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 1
 		}, 2)},

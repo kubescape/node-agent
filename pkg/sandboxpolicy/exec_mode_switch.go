@@ -1347,6 +1347,10 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 	case backendErr != nil:
 		report("failed")
 		state = &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, cause: backendErr.Error(), route: route}
+	case sw.rollbackPending:
+		// No error and no commit, and the rollback of the strengthened
+		// child failed: the fence keeps it Strict, which the status says.
+		state = &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, route: route}
 	default:
 		return backendErr
 	}

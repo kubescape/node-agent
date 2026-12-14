@@ -30,6 +30,9 @@ type strictRoutes struct {
 	tainted     *ExecStrictCensus
 	refuse      error
 	unknown     bool
+	// uncommitted: the switch publication returns no error and commits
+	// nothing.
+	uncommitted bool
 	toStrict    int
 	// onStrengthen: the fence's guard strengthened the child before this
 	// publication (the fake fence's Strict child).
@@ -64,6 +67,8 @@ func (r *strictRoutes) Replace(ctx context.Context, b Binding, plan Plan) (Repla
 			return ReplaceResult{}, &PublicationLatchedError{Generation: 9}
 		case r.refuse != nil:
 			return ReplaceResult{}, r.refuse
+		case r.uncommitted:
+			return ReplaceResult{}, nil
 		}
 		r.class[key] = "strict" // IG accepts the class change
 		return r.igRoutes.Replace(ctx, b, plan)
@@ -843,5 +848,32 @@ func TestExecModeSwitchAuditToStrictUnknownAuditEditEnded(t *testing.T) {
 				t.Fatalf("switch %+v, outcome %v", sw, err)
 			}
 		})
+	}
+}
+
+// Review round 11: the switch publication returns no error and commits
+// nothing, and the rollback of the strengthened child fails: the status
+// states the pending rollback (the fence keeps the child Strict), never
+// nothing. Through Refresh, replaceExec already turns a nil-error,
+// uncommitted result into an error (pinned below); the outcome itself must
+// not depend on that.
+func TestExecModeSwitchAuditToStrictUncommittedRollbackFailed(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.c.execSwitches = map[string]execSwitch{}
+	s.fence.rollbackFails = 10
+	s.c.mu.Lock()
+	err := s.c.execSwitchOutcome(t.Context(), key, preparedExecBinding{toStrict: true}, ExecSectionResult{}, nil)
+	s.c.mu.Unlock()
+	var state *execModeSwitchState
+	if !s.c.execSwitches[key].rollbackPending || !errors.As(err, &state) || state.route != routeRollback {
+		t.Fatalf("switch %+v, outcome %v: want the rollback state", s.c.execSwitches[key], err)
+	}
+	// End to end (pinning): rollback status, not Ready.
+	s = strictSetup(t)
+	s.routes.uncommitted, s.fence.rollbackFails = true, 10
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if got := s.ready(); got.Status == metav1.ConditionTrue || !strings.Contains(got.Message, execSwitchRollbackTail) {
+		t.Fatalf("Ready %+v, want the rollback wording", got)
 	}
 }
