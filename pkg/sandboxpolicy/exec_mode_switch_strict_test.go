@@ -67,7 +67,11 @@ func (r *strictRoutes) Replace(ctx context.Context, b Binding, plan Plan) (Repla
 		if r.onStrengthen != nil {
 			r.onStrengthen(key)
 		}
-		r.lastUnknown = r.unknown || errors.Is(r.refuse, ErrPublicationPending)
+		if !errors.As(r.refuse, new(*ExecKeepsAuditError)) {
+			// A keeps-Audit refusal comes before IG is asked: an earlier
+			// unknown outcome stays unknown.
+			r.lastUnknown = r.unknown || errors.Is(r.refuse, ErrPublicationPending)
+		}
 		switch {
 		case r.tainted != nil:
 			return ReplaceResult{}, &ExecModeSwitchTaintedError{Census: *r.tainted, Err: errors.New("fake census refusal")}
@@ -96,12 +100,23 @@ type strictFence struct {
 	rollbackFails int
 	// rollbackErr replaces the default failure of a failing rollback.
 	rollbackErr error
+	// rollbackHangs: the rollback blocks until its context ends (at most
+	// 2s, a hung attestation).
+	rollbackHangs bool
 }
 
 func (f *strictFence) ClassStrengthenSupported() bool { return f.strengthen }
 
-func (f *strictFence) RollbackClassStrengthen(_ context.Context, b Binding) error {
+func (f *strictFence) RollbackClassStrengthen(ctx context.Context, b Binding) error {
 	f.rollbacks++
+	if f.rollbackHangs {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+			return errors.New("hung rollback not bounded")
+		}
+	}
 	if f.rollbackFails > 0 {
 		f.rollbackFails--
 		if f.rollbackErr != nil {
@@ -965,7 +980,95 @@ func TestExecStrictCensusBudget(t *testing.T) {
 	reads := s.routes.censusReads
 	_, err := s.c.strictCensus(t.Context(), bindingKey(s.b), "p")
 	s.c.mu.Unlock()
-	if !errors.Is(err, errStrictCensusBudget) || s.routes.censusReads != reads {
+	if !errors.Is(err, errSwitchBudget) || s.routes.censusReads != reads {
 		t.Fatalf("after the budget: %v, reads %d", err, s.routes.censusReads-reads)
+	}
+}
+
+// Review round 14 #1: a pending switch to Strict, then the resume is refused
+// as keeps-Audit (the strengthened child was refenced meanwhile). IG may
+// run Strict: no kept last-good Audit route is claimed (switchState
+// disowns it for every state that names no confirmed Audit route).
+func TestExecModeSwitchAuditToStrictUnknownKeepsAuditDisowned(t *testing.T) {
+	s := strictSetup(t)
+	s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	s.routes.refuse = &ExecKeepsAuditError{Err: errors.New("child refenced")}
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	got := s.ready()
+	if !s.c.execSwitches[bindingKey(s.b)].unknown || !strings.Contains(got.Message, "outcome is unknown") || strings.Contains(got.Message, "last-good Audit exec polic") {
+		t.Fatalf("Ready %+v", got)
+	}
+}
+
+// Review round 14 #2: rollback retries run under c.mu, so they share the
+// reconcile's switch budget with the census reads: N hung rollbacks end at
+// the budget (one tried, the rest not), all still pending.
+func TestExecModeSwitchRollbackRetryBudget(t *testing.T) {
+	s := strictSetup(t)
+	s.c.strictCensusBudget = 50 * time.Millisecond
+	s.fence.rollbackHangs = true
+	keys := []string{"a", "b", "c", "d", "e"}
+	s.c.execSwitches = map[string]execSwitch{}
+	for _, k := range keys {
+		s.c.execSwitches[k] = execSwitch{toStrict: true, rollbackPending: true, rollbackCause: "earlier"}
+	}
+	start := time.Now()
+	s.c.mu.Lock()
+	s.c.resetStrictEligibility(false)
+	for _, k := range keys {
+		s.c.retryRollback(t.Context(), k)
+	}
+	s.c.mu.Unlock()
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("%d hung rollbacks held c.mu %v, budget 50ms", len(keys), took)
+	}
+	if s.fence.rollbacks != 1 {
+		t.Fatalf("rollbacks tried %d, want 1 (the rest past the budget)", s.fence.rollbacks)
+	}
+	for _, k := range keys {
+		if !s.c.execSwitches[k].rollbackPending {
+			t.Fatalf("%s: rollback no longer pending", k)
+		}
+	}
+	if cause := s.c.execSwitches["e"].rollbackCause; cause != errSwitchBudget.Error() {
+		t.Fatalf("cause %q, want the budget", cause)
+	}
+}
+
+// Review round 14 #2: an ended rollback (IG withdrew the binding) mostly
+// cannot succeed until the container is gone: its retries back off,
+// doubling from 10s up to 5 minutes; it stays pending meanwhile.
+func TestExecModeSwitchRollbackEndedBackoff(t *testing.T) {
+	s := strictSetup(t)
+	now := time.Unix(1000, 0)
+	s.c.options.Now = func() time.Time { return now }
+	s.fence.rollbackFails = 1000
+	key := "k"
+	s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, rollbackPending: true, rollbackEnded: true}}
+	retry := func() int {
+		before := s.fence.rollbacks
+		s.c.mu.Lock()
+		s.c.resetStrictEligibility(false)
+		s.c.retryRollback(t.Context(), key)
+		s.c.mu.Unlock()
+		return s.fence.rollbacks - before
+	}
+	// Ended without a schedule: tried now, then 10s, 20s, 40s ... 5m.
+	if retry() != 1 {
+		t.Fatal("first retry not tried")
+	}
+	for _, delay := range []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second, 160 * time.Second, 5 * time.Minute, 5 * time.Minute} {
+		now = now.Add(delay - time.Second)
+		if retry() != 0 {
+			t.Fatalf("retried before the %v backoff", delay)
+		}
+		now = now.Add(time.Second)
+		if retry() != 1 {
+			t.Fatalf("not retried after the %v backoff", delay)
+		}
+		if !s.c.execSwitches[key].rollbackPending {
+			t.Fatal("rollback no longer pending")
+		}
 	}
 }

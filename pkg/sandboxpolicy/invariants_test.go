@@ -608,6 +608,14 @@ func TestInvariants(t *testing.T) {
 		{"to strict/refusal, rollback failed", toStrict(func(s *strictCase) {
 			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 1
 		}, 1)},
+		{"to strict/unknown then keeps-Audit at the resume", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			s.routes.refuse = &ExecKeepsAuditError{Err: errors.New("child refenced")}
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			return w
+		}},
 		{"to strict/strengthened then terminal", toStrict(func(s *strictCase) {
 			s.routes.refuse, s.fence.rollbackFails = &ExecBindingTerminalError{Err: errors.New("route withdrawn")}, 100
 		}, 2)},

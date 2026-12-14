@@ -247,9 +247,10 @@ type Controller struct {
 	// are reset at each reconcile and before every other status write
 	// (resetStrictEligibility). Guarded by mu.
 	strictCensusReads map[string]strictCensusRead
-	// strictCensusDeadline ends this reconcile's census reads (set at the
-	// first one, reset with strictCensusReads); strictCensusBudget is its
-	// length (0: execStrictCensusBudget).
+	// strictCensusDeadline ends this reconcile's switch I/O under c.mu
+	// (census reads, rollbacks; switchBudget), set at the first use and
+	// reset with strictCensusReads; strictCensusBudget is its length (0:
+	// execSwitchBudget).
 	strictCensusDeadline time.Time
 	strictCensusBudget   time.Duration
 	strictEligible       map[string]strictEligibility

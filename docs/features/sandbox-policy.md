@@ -709,7 +709,7 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   eligible): later reads report the lasting history without live counts
   ("live process counts not read again"), never a stale count. The reads run under the
   controller lock, so all of one refresh share one budget of an IG
-  operation timeout (5 s); a read past it, or one IG does not answer in
+  operation timeout (5 s) with the rollback retries; a read past it, or one IG does not answer in
   time, is Unknown (`CensusUnavailable`, counted `unknown`) and read again
   at the next refresh. A policy with no such binding (none
   moved toward Strict, the switch committed, the node cannot switch, or
@@ -2134,7 +2134,9 @@ switch after a hold does not judge them again (see
   for a latched outcome.
 - **Rollback retry.** A pending rollback is retried at the start of each
   refresh, before the fence census, so the refresh publishes over the
-  child as it is. Only a child this agent strengthened is rolled back: a
+  child as it is. Rollbacks run under the controller lock and share the
+  refresh's 5 s budget with the census reads: one past it is not tried
+  and stays pending (reported as such) until the next refresh. Only a child this agent strengthened is rolled back: a
   publication that never reached the strengthen (exec held by the fence
   census in that refresh) asks no rollback and counts no switch outcome.
   The rollback stays pending, and the status keeps the rollback wording,
@@ -2168,7 +2170,8 @@ switch after a hold does not judge them again (see
     Audit, so the rollback fails and the Strict child denies every exec
     until the container restarts. The fence's withdrawal (child Off) needs
     an Off classification, which a selected container never has, so the
-    switch state stays (`execSwitch.rollbackEnded`, retried) and the
+    switch state stays (`execSwitch.rollbackEnded`, retried with a
+    backoff that doubles from 10 s up to 5 minutes) and the
     policy reports `ExecModeSwitchRestartRequired` ("every exec in it is
     denied now ... restart the container"), also after an edit back to
     Audit.

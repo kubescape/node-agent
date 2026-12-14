@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -137,6 +138,12 @@ type execSwitch struct {
 	// set it Off while a policy selects the container (the fence needs an
 	// Off classification), so only a restart ends it. Still retried.
 	rollbackEnded bool
+	// rollbackNext, rollbackDelay: the backoff of an ended rollback's
+	// retries (it mostly cannot succeed until the container is gone):
+	// retried at rollbackNext, the delay doubled up to
+	// execRollbackEndedMaxDelay.
+	rollbackNext  time.Time
+	rollbackDelay time.Duration
 }
 
 // mayBeAudit: the route may already be Audit (committed with the weaken
@@ -797,9 +804,9 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 			// finalizes it, so only a restart resolves it.
 			sw.ended = true
 			c.execSwitches[key] = sw
-			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
+			return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
 		}
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeAuditEdit})
+		return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeAuditEdit})
 	}
 	err := c.strictwardOutcome(key, b, exec, backendErr)
 	if !rollback.rollbackPending {
@@ -815,7 +822,38 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 	if b.strictRefused {
 		state.reason, state.census = ExecModeSwitchRestartRequired, b.strictCensus
 	}
+	return switchState(err, state)
+}
+
+// switchState joins a switch state to err, the binding's backend error. A
+// state that names no confirmed last-good Audit route (an unknown outcome,
+// or any route: unconfirmed, held, rollback, ended, an edit while
+// unknown) disowns err's keeps-Audit refusals, so the status never claims
+// a kept Audit route next to it; a rollback route also marks them covered
+// by the rollback. Every switch state goes through here.
+func switchState(err error, state *execModeSwitchState) error {
+	if state.unknown || state.route != "" {
+		disownKeepsAudit(err)
+	}
+	switch state.route {
+	case routeRollback, routeRollbackUnbound, routeRollbackEnded:
+		markKeepsAuditRollback(err)
+	}
 	return errors.Join(err, state)
+}
+
+// execRollbackEndedMinDelay and execRollbackEndedMaxDelay bound the backoff
+// of an ended rollback's retries (execSwitch.rollbackNext).
+const (
+	execRollbackEndedMinDelay = 10 * time.Second
+	execRollbackEndedMaxDelay = 5 * time.Minute
+)
+
+// backOff schedules an ended rollback's next retry after a failure.
+func (sw execSwitch) backOff(now time.Time) execSwitch {
+	sw.rollbackDelay = min(max(2*sw.rollbackDelay, execRollbackEndedMinDelay), execRollbackEndedMaxDelay)
+	sw.rollbackNext = now.Add(sw.rollbackDelay)
+	return sw
 }
 
 // rollbackReason is the status reason of sw's pending rollback.
@@ -846,12 +884,19 @@ func (c *Controller) retryRollback(ctx context.Context, key string) {
 	if !ok || !sw.rollbackPending {
 		return
 	}
+	if sw.rollbackEnded && c.now().Before(sw.rollbackNext) {
+		return // backing off: still pending, reported as such
+	}
 	if err := c.rollbackStrengthen(ctx, key); err != nil {
 		sw.rollbackCause, sw.rollbackUnbound = err.Error(), errors.Is(err, ErrExecFenceChildUnbound)
+		if sw.rollbackEnded {
+			sw = sw.backOff(c.now())
+		}
 		c.execSwitches[key] = sw
 		return
 	}
 	sw.rollbackPending, sw.rollbackCause, sw.rollbackUnbound, sw.rollbackEnded = false, "", false, false
+	sw.rollbackNext, sw.rollbackDelay = time.Time{}, 0
 	if sw == (execSwitch{toStrict: true}) {
 		delete(c.execSwitches, key)
 		return
@@ -874,7 +919,7 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 			return nil
 		}
 		report("unsupported")
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchUnsupported, route: c.switchRoute(key, b, backendErr)})
+		return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchUnsupported, route: c.switchRoute(key, b, backendErr)})
 	}
 	if errors.As(backendErr, new(*ExecBindingTerminalError)) {
 		if sw := c.execSwitches[key]; sw.weakenPending {
@@ -883,7 +928,7 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 			// longer runs. Reported, not dropped (R3, R7).
 			sw.ended = true
 			c.execSwitches[key] = sw
-			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEnded})
+			return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEnded})
 		}
 		if sw := c.execSwitches[key]; sw.unknown || errors.Is(backendErr, ErrPublicationLatched) {
 			// A switch of unknown outcome, then the binding ended (IG
@@ -893,7 +938,7 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 			// reported, never the last-good bindings.
 			sw.unknown, sw.ended = true, true
 			c.execSwitches[key] = sw
-			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown, toStrict: c.execSwitches[key].toStrict})
+			return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown, toStrict: c.execSwitches[key].toStrict})
 		}
 		// The binding ended (IG withdrew it, an adoption refusal): nothing
 		// is retried, so the switch ends with no reason and no metric.
@@ -901,6 +946,9 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 		// each refresh while the fence holds its custody; execSwitchOutcome
 		// reports it): the child is Strict.
 		if sw := c.execSwitches[key]; sw.rollbackPending {
+			if !sw.rollbackEnded {
+				sw = sw.backOff(c.now())
+			}
 			sw.rollbackEnded = true
 			c.execSwitches[key] = sw
 			return backendErr
@@ -921,7 +969,7 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 			// be Audit, so no last-good Audit claim either), and nothing
 			// but a restart resolves it.
 			disownKeepsAudit(backendErr)
-			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown, toStrict: c.execSwitches[key].toStrict})
+			return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown, toStrict: c.execSwitches[key].toStrict})
 		} else if c.execSwitches[key].unknown {
 			// An edit back to Strict while a switch's outcome is unknown:
 			// the fence refuses it (the route may be Audit), and IG may
@@ -931,14 +979,14 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 			// back to Audit resumes it, a restart ends it.
 			disownKeepsAudit(backendErr)
 			report("unknown")
-			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, unknown: true, route: routeStrictEdit})
+			return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitching, unknown: true, route: routeStrictEdit})
 		}
 		// No intent: no live Strict route of this agent to switch. The
 		// fence keeping the child Strict with no route of this agent is
 		// what an interrupted switch leaves behind.
 		if backendErr != nil && errors.As(backendErr, &keepsStrict) && !keepsStrict.owned && !keepsStrict.unknown && c.execModeSwitchSupported() {
 			report("interrupted")
-			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchInterrupted})
+			return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchInterrupted})
 		}
 		return backendErr
 	}
@@ -980,7 +1028,7 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 		}
 		sw.unknown, sw.ended = true, true
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown, toStrict: c.execSwitches[key].toStrict})
+		return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown, toStrict: c.execSwitches[key].toStrict})
 	case backendErr != nil && (errors.Is(backendErr, ErrPublicationPending) || sw.unknown):
 		// No Strict claim: IG may have committed the Audit route. The
 		// fence treats the route as possibly Audit until a commit. Before
@@ -990,14 +1038,14 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 		report("unknown")
 		sw.unknown = true
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, unknown: true})
+		return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitching, unknown: true})
 	case errors.As(backendErr, &draining):
 		report("draining")
 		if metrics != nil {
 			metrics.ReportSandboxPolicyExecModeSwitchDrain(took.Seconds())
 		}
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchDraining, route: c.switchRoute(key, b, backendErr)})
+		return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchDraining, route: c.switchRoute(key, b, backendErr)})
 	case errors.As(backendErr, &keepsStrict) && !keepsStrict.owned && !keepsStrict.unknown:
 		// The fence refused the intent and no Strict route of this agent
 		// serves the child. A refusal over an owned route (custody not
@@ -1005,11 +1053,11 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 		// could not be read) is retried as ExecModeSwitching.
 		report("interrupted")
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchInterrupted})
+		return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchInterrupted})
 	case backendErr != nil:
 		report("failed")
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, cause: backendErr.Error(), route: c.switchRoute(key, b, backendErr)})
+		return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitching, cause: backendErr.Error(), route: c.switchRoute(key, b, backendErr)})
 	}
 	return backendErr
 }
@@ -1273,7 +1321,14 @@ func (c *Controller) rollbackStrengthen(ctx context.Context, key string) error {
 	if !ok {
 		return errors.New("the exec restart fence cannot roll back a strengthened child")
 	}
-	return rollback.RollbackClassStrengthen(ctx, c.bindings[key])
+	// Under c.mu: the reconcile's switch budget bounds it with the census
+	// reads; past it the rollback stays pending and is retried next time.
+	budgetCtx, cancel, ok := c.switchBudget(ctx)
+	if !ok {
+		return errSwitchBudget
+	}
+	defer cancel()
+	return rollback.RollbackClassStrengthen(budgetCtx, c.bindings[key])
 }
 
 // strictSwitchOutcome records the outcome of an Audit to Strict switch
@@ -1305,15 +1360,15 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		if sw.unknown {
 			c.execSwitches[key] = sw
 			if sw.ended {
-				return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
+				return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
 			}
-			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeUnknown})
+			return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeUnknown})
 		}
 		if !sw.rollbackPending {
 			delete(c.execSwitches, key)
 			return backendErr
 		}
-		return errors.Join(backendErr, &execModeSwitchState{reason: sw.rollbackReason(), toStrict: true, route: sw.rollbackRoute(), cause: sw.rollbackCause})
+		return switchState(backendErr, &execModeSwitchState{reason: sw.rollbackReason(), toStrict: true, route: sw.rollbackRoute(), cause: sw.rollbackCause})
 	}
 	if exec.Committed {
 		report("committed")
@@ -1341,10 +1396,10 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		if sw.ended || errors.Is(backendErr, ErrPublicationLatched) {
 			sw.ended = true
 			c.execSwitches[key] = sw
-			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
+			return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
 		}
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeUnknown})
+		return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeUnknown})
 	}
 	if terminal {
 		// IG withdrew the route: nothing to switch; the child stays Strict
@@ -1362,9 +1417,12 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 			}
 		}
 		if sw.rollbackPending {
+			if !sw.rollbackEnded {
+				sw = sw.backOff(c.now())
+			}
 			sw.rollbackEnded = true
 			c.execSwitches[key] = sw
-			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: sw.rollbackRoute(), cause: "rollback: " + sw.rollbackCause})
+			return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: sw.rollbackRoute(), cause: "rollback: " + sw.rollbackCause})
 		}
 		delete(c.execSwitches, key)
 		return backendErr
@@ -1420,5 +1478,5 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 	if sw.rollbackPending && (route == routeRollback || route == routeRollbackUnbound || route == routeRollbackEnded) {
 		state.cause = strings.Join(slices.DeleteFunc([]string{state.cause, "rollback: " + sw.rollbackCause}, func(s string) bool { return s == "" || s == "rollback: " }), "; ")
 	}
-	return errors.Join(backendErr, state)
+	return switchState(backendErr, state)
 }

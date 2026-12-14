@@ -40,13 +40,32 @@ type strictEligibility struct {
 	cause  string            // why unknown
 }
 
-// execStrictCensusBudget bounds all census reads of one reconcile (they run
-// under c.mu): one IG operation timeout (igbackend.FullOperationTimeout).
-const execStrictCensusBudget = 5 * time.Second
+// execSwitchBudget bounds the switch I/O of one reconcile that runs under
+// c.mu (IG census reads, rollbacks of strengthened children): one IG
+// operation timeout (igbackend.FullOperationTimeout), shared by all.
+const execSwitchBudget = 5 * time.Second
 
-// errStrictCensusBudget: the reconcile's census budget was spent on earlier
-// reads; this binding's census is unknown until the next reconcile.
-var errStrictCensusBudget = errors.New("class-change census not read: this refresh's census time budget is spent, read at the next refresh")
+// errSwitchBudget: the reconcile's switch budget was spent: the census is
+// unknown, or the rollback stays pending, until the next reconcile.
+var errSwitchBudget = errors.New("not tried: this refresh's time budget for live exec mode switch operations is spent, retried at the next refresh")
+
+// switchBudget is ctx bounded by the reconcile's switch budget, started at
+// its first use (reset with the census reads); ok false once it is spent.
+// Callers hold c.mu and cancel the context.
+func (c *Controller) switchBudget(ctx context.Context) (context.Context, context.CancelFunc, bool) {
+	if c.strictCensusDeadline.IsZero() {
+		budget := c.strictCensusBudget
+		if budget <= 0 {
+			budget = execSwitchBudget
+		}
+		c.strictCensusDeadline = time.Now().Add(budget)
+	}
+	if !time.Now().Before(c.strictCensusDeadline) {
+		return ctx, func() {}, false
+	}
+	budgetCtx, cancel := context.WithDeadline(ctx, c.strictCensusDeadline)
+	return budgetCtx, cancel, true
+}
 
 // strictCensusRead is one census read of this reconcile (strictCensus).
 type strictCensusRead struct {
@@ -82,21 +101,13 @@ func (c *Controller) strictCensus(ctx context.Context, key string, policy types.
 		return read.census, read.err
 	}
 	read := strictCensusRead{policy: policy}
-	// The reads run under c.mu: one budget bounds them all per reconcile;
-	// a read past it is unknown (never eligible), retried next reconcile.
-	if c.strictCensusDeadline.IsZero() {
-		budget := c.strictCensusBudget
-		if budget <= 0 {
-			budget = execStrictCensusBudget
-		}
-		c.strictCensusDeadline = time.Now().Add(budget)
-	}
+	// A read past the reconcile's switch budget is unknown (never
+	// eligible), retried next reconcile.
 	if reader, ok := c.backend.(ExecStrictEligibilityReader); !ok {
 		read.err = errors.New("the backend reads no class-change census")
-	} else if !time.Now().Before(c.strictCensusDeadline) {
-		read.err = errStrictCensusBudget
+	} else if readCtx, cancel, ok := c.switchBudget(ctx); !ok {
+		read.err = errSwitchBudget
 	} else {
-		readCtx, cancel := context.WithDeadline(ctx, c.strictCensusDeadline)
 		census, err := reader.ExecStrictEligibility(readCtx, c.bindings[key])
 		cancel()
 		if err != nil {
