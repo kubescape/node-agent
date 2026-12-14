@@ -232,8 +232,13 @@ Every other round counts at once: a gateway that refuses, resets, answers an
 error or hangs while node-agent runs opens the gate on its first round, about
 a second in the worst case. A held round still counts its certificate answer.
 A refusal or reset read after the deadline is still a refusal: only a request
-that ran out of time is a timeout. The default prober keeps up to three idle
-connections to the health listener, one per concurrent probe.
+that ran out of time is a timeout. Go's HTTP transport can report the deadline
+instead of a dial refused as it passed, so the default prober records each
+dial's error itself, and waits up to 100 ms for a dial still running. The lag
+timer counts from the round's start, even when its goroutine first runs late.
+A window left open by the last process is adopted before a round is held, so
+a starved round never starts its healthy time. The default prober keeps up to
+three idle connections to the health listener, one per concurrent probe.
 
 What open means depends on the pod's posture. Bindings with posture `allow`
 get gate value 1: their new connections keep their own route, and the UDP and
