@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"time"
 
@@ -40,31 +42,105 @@ type strictEligibility struct {
 	cause  string            // why unknown
 }
 
-// execSwitchBudget bounds the switch I/O of one reconcile that runs under
-// c.mu (IG census reads, rollbacks of strengthened children): one IG
-// operation timeout (igbackend.FullOperationTimeout), shared by all.
+// execSwitchBudget bounds one round of IG census reads, outside c.mu
+// (readWantedCensuses): one IG operation timeout
+// (igbackend.FullOperationTimeout), shared by all.
 const execSwitchBudget = 5 * time.Second
 
-// errSwitchBudget: the reconcile's switch budget was spent: the census is
-// unknown, or the rollback stays pending, until the next reconcile.
+// execRollbackLockCap bounds the rollback time of one reconcile under c.mu
+// (rollbackStrengthen), well below the start gate's work deadline (the NRI
+// request timeout, 2 s by default, minus a 250 ms reply margin) that
+// BindStarting waits for c.mu within.
+const execRollbackLockCap = 500 * time.Millisecond
+
+// errSwitchBudget: the switch budget was spent: the census is unknown, or
+// the rollback stays pending, until the next reconcile.
 var errSwitchBudget = errors.New("not tried: this refresh's time budget for live exec mode switch operations is spent, retried at the next refresh")
 
-// switchBudget is ctx bounded by the reconcile's switch budget, started at
-// its first use (reset with the census reads); ok false once it is spent.
-// Callers hold c.mu and cancel the context.
-func (c *Controller) switchBudget(ctx context.Context) (context.Context, context.CancelFunc, bool) {
-	if c.strictCensusDeadline.IsZero() {
-		budget := c.strictCensusBudget
-		if budget <= 0 {
-			budget = execSwitchBudget
+// errCensusNotRead: no census of the binding was read outside the
+// controller lock yet (a binding that just moved toward Strict): unknown
+// for this pass; Refresh reads it and reconciles again.
+var errCensusNotRead = errors.New("not read yet: the class-change census is read outside the controller lock, retried at once")
+
+// censusWant identifies the census a reconcile asked for: the binding's
+// identity, the plan revision of its installed route and the policy it
+// moves to. A read is used only while all three are unchanged.
+type censusWant struct {
+	runtime, containerID string
+	cgroupID, mountNS    uint64
+	pid                  uint32
+	podUID               types.UID
+	revision             string
+	policy               types.UID
+}
+
+// censusCacheEntry is one census read outside c.mu.
+type censusCacheEntry struct {
+	want   censusWant
+	census *ExecStrictCensus
+	err    error
+}
+
+// censusWantOf is the census want of key's binding for policy. Callers
+// hold c.mu.
+func (c *Controller) censusWantOf(key string, policy types.UID) censusWant {
+	b := c.bindings[key]
+	return censusWant{runtime: b.Runtime, containerID: b.ContainerID, cgroupID: b.CgroupID, mountNS: b.MountNamespace, pid: b.PID, podUID: b.PodUID, revision: c.active[key].plan.Revision, policy: policy}
+}
+
+// readWantedCensuses reads, outside c.mu, the censuses the reconciles
+// since the last round asked for, within one execSwitchBudget, and keeps
+// each read only if its binding is unchanged after it (identity, plan
+// revision): otherwise it is not used (unknown for the next pass). It
+// reports whether anything was read. Callers do not hold c.mu.
+func (c *Controller) readWantedCensuses(ctx context.Context) bool {
+	c.mu.Lock()
+	wants := c.censusWanted
+	bindings := make(map[string]Binding, len(wants))
+	for key := range wants {
+		bindings[key] = c.bindings[key]
+	}
+	c.censusWanted, c.censusMissed = nil, false
+	for key := range c.censusCache {
+		if _, live := c.bindings[key]; !live {
+			delete(c.censusCache, key)
 		}
-		c.strictCensusDeadline = time.Now().Add(budget)
 	}
-	if !time.Now().Before(c.strictCensusDeadline) {
-		return ctx, func() {}, false
+	reader, ok := c.backend.(ExecStrictEligibilityReader)
+	budget := c.strictCensusBudget
+	c.mu.Unlock()
+	if len(wants) == 0 || !ok {
+		return false
 	}
-	budgetCtx, cancel := context.WithDeadline(ctx, c.strictCensusDeadline)
-	return budgetCtx, cancel, true
+	if budget <= 0 {
+		budget = execSwitchBudget
+	}
+	readCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	keys := slices.Sorted(maps.Keys(wants))
+	read := make(map[string]censusCacheEntry, len(keys))
+	for _, key := range keys {
+		entry := censusCacheEntry{want: wants[key]}
+		if readCtx.Err() != nil {
+			entry.err = errSwitchBudget // unknown, never eligible
+		} else if census, err := reader.ExecStrictEligibility(readCtx, bindings[key]); err != nil {
+			entry.err = err
+		} else {
+			entry.census = &census
+		}
+		read[key] = entry
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.censusCache == nil {
+		c.censusCache = map[string]censusCacheEntry{}
+	}
+	for key, entry := range read {
+		if _, live := c.bindings[key]; live && c.censusWantOf(key, entry.want.policy) == entry.want {
+			c.censusCache[key] = entry
+		}
+	}
+	return true
 }
 
 // strictCensusRead is one census read of this reconcile (strictCensus).
@@ -74,21 +150,41 @@ type strictCensusRead struct {
 	err    error
 }
 
+// gaugeReset says what resetStrictEligibility does with the gauge.
+type gaugeReset int
+
+const (
+	// gaugeKeep: the start of a reconcile; the gauge keeps its last counts
+	// until refreshStrictEligibility writes the new ones (a scrape in
+	// between never reads a false 0).
+	gaugeKeep gaugeReset = iota
+	// gaugeUnknown: a configuration or binding discovery failure; no census
+	// is read, so every binding the last refresh counted that is still live
+	// is unknown (never 0: their history is not known to be gone).
+	gaugeUnknown
+	// gaugeStop: the agent stopping; nothing is written (an OTel gauge has
+	// no delete, and the series ends with the process's exporter).
+	gaugeStop
+)
+
 // resetStrictEligibility forgets the censuses: at the start of each
 // reconcile, and before every status written without one (a configuration
 // or binding failure, stopping, a rewrite), so ExecStrictEligible is never
-// carried over from an earlier census. zeroGauge also sets the gauge to
-// zero: on those failure and stop paths, never at the start of a reconcile,
-// where the gauge keeps its last counts until refreshStrictEligibility
-// writes the new ones (a scrape in between never reads a false 0). Callers
-// hold c.mu.
-func (c *Controller) resetStrictEligibility(zeroGauge bool) {
-	c.strictCensusReads, c.strictEligible, c.strictCensusDeadline, c.ownRollbackSpent, c.rollbackRetried = nil, nil, time.Time{}, 0, nil
-	if !zeroGauge {
+// carried over from an earlier census; gauge says what the gauge reports.
+// Callers hold c.mu.
+func (c *Controller) resetStrictEligibility(gauge gaugeReset) {
+	unknown := 0
+	for key := range c.strictCounted {
+		if _, live := c.bindings[key]; live {
+			unknown++
+		}
+	}
+	c.strictCensusReads, c.strictEligible, c.rollbackSpent, c.rollbackRetried = nil, nil, 0, nil
+	if gauge != gaugeUnknown {
 		return
 	}
-	if gauge, ok := c.options.ExecModeSwitchMetrics.(ExecModeSwitchIneligibleGauge); ok {
-		gauge.ReportSandboxPolicyExecModeSwitchIneligible(0, 0)
+	if g, ok := c.options.ExecModeSwitchMetrics.(ExecModeSwitchIneligibleGauge); ok {
+		g.ReportSandboxPolicyExecModeSwitchIneligible(0, unknown)
 	}
 }
 
@@ -101,19 +197,21 @@ func (c *Controller) strictCensus(ctx context.Context, key string, policy types.
 		return read.census, read.err
 	}
 	read := strictCensusRead{policy: policy}
-	// A read past the reconcile's switch budget is unknown (never
-	// eligible), retried next reconcile.
-	if reader, ok := c.backend.(ExecStrictEligibilityReader); !ok {
+	// Never an IG call under c.mu: the read outside it (readWantedCensuses)
+	// for this exact binding, revision and policy, else unknown for this
+	// pass. Every use asks for the next round's read.
+	want := c.censusWantOf(key, policy)
+	if _, ok := c.backend.(ExecStrictEligibilityReader); !ok {
 		read.err = errors.New("the backend reads no class-change census")
-	} else if readCtx, cancel, ok := c.switchBudget(ctx); !ok {
-		read.err = errSwitchBudget
 	} else {
-		census, err := reader.ExecStrictEligibility(readCtx, c.bindings[key])
-		cancel()
-		if err != nil {
-			read.err = err
+		if c.censusWanted == nil {
+			c.censusWanted = map[string]censusWant{}
+		}
+		c.censusWanted[key] = want
+		if entry, ok := c.censusCache[key]; ok && entry.want == want {
+			read.census, read.err = entry.census, entry.err
 		} else {
-			read.census = &census
+			read.err, c.censusMissed = errCensusNotRead, true
 		}
 	}
 	if c.strictCensusReads == nil {
@@ -128,6 +226,13 @@ func (c *Controller) strictCensus(ctx context.Context, key string, policy types.
 // that committed is not listed), and reports the gauge. Callers hold c.mu.
 func (c *Controller) refreshStrictEligibility() {
 	c.strictEligible = map[string]strictEligibility{}
+	defer func() {
+		// The bindings the gauge counted, for a failure path's unknown.
+		c.strictCounted = map[string]bool{}
+		for key := range c.strictEligible {
+			c.strictCounted[key] = true
+		}
+	}()
 	ineligible, unknown := 0, 0
 	for key, read := range c.strictCensusReads {
 		if _, live := c.bindings[key]; !live {

@@ -65,6 +65,9 @@ func (e *SharedEngine) ExecModeSwitchSupported() bool {
 }
 
 // strictCensus is IG's census in the controller's terms.
+// TODO(IG bump past kubescape/inspektor-gadget#83): IG reports an unstamped
+// cell as fullruntime.ErrSharedClassChangeUnstamped instead; see
+// sandboxpolicy.censusUnread.
 func strictCensus(c fullruntime.SharedClassChangeCensus) sandboxpolicy.ExecStrictCensus {
 	return sandboxpolicy.ExecStrictCensus{
 		Tainted:   c.Tainted + c.Quarantined + c.Unreadable,

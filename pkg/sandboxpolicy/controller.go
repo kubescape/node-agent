@@ -249,16 +249,28 @@ type Controller struct {
 	// are reset at each reconcile and before every other status write
 	// (resetStrictEligibility). Guarded by mu.
 	strictCensusReads map[string]strictCensusRead
-	// strictCensusDeadline ends this reconcile's switch I/O under c.mu
-	// (census reads, rollbacks; switchBudget), set at the first use and
-	// reset with strictCensusReads; strictCensusBudget is its length (0:
-	// execSwitchBudget).
-	strictCensusDeadline time.Time
-	strictCensusBudget   time.Duration
-	// ownRollbackSpent is the time this reconcile's own rollbacks (the
-	// rollback right after a refused publication) took under c.mu, capped
-	// at twice the switch budget in all, kept apart from it; reset with it.
-	ownRollbackSpent time.Duration
+	// strictCensusBudget bounds one round of census reads outside c.mu
+	// (readWantedCensuses; 0: execSwitchBudget).
+	strictCensusBudget time.Duration
+	// censusCache: the last census read outside c.mu per binding, used by
+	// strictCensus only for the same identity, plan revision and policy;
+	// censusWanted: the reads strictCensus asked for since the last round
+	// (each use asks again, so a read is never older than one round);
+	// censusMissed: one of them had no usable read (a new Strict edit),
+	// so Refresh reads and reconciles once more. Pruned to c.bindings at
+	// each round. Guarded by mu.
+	censusCache  map[string]censusCacheEntry
+	censusWanted map[string]censusWant
+	censusMissed bool
+	// rollbackSpent is the rollback time of this reconcile under c.mu
+	// (rollbackStrengthen), capped at rollbackCap (0: execRollbackLockCap);
+	// reset with strictCensusReads.
+	rollbackSpent time.Duration
+	rollbackCap   time.Duration
+	// strictCounted: the bindings the last refreshStrictEligibility counted
+	// in the gauge (kept through resets: a configuration or discovery
+	// failure reports those still live as unknown, gaugeUnknown).
+	strictCounted map[string]bool
 	// rollbackRetried: the pending rollbacks retried in this reconcile
 	// (attemptRollback), one attempt each; reset with the deadlines.
 	rollbackRetried map[string]bool
@@ -1192,7 +1204,7 @@ func (c *Controller) stopReporting(ctx context.Context, reason, message string) 
 }
 
 func (c *Controller) reportStopping(ctx context.Context, reason, message string) error {
-	c.resetStrictEligibility(true)
+	c.resetStrictEligibility(gaugeStop)
 	if c.writer == nil {
 		return nil
 	}
@@ -1396,6 +1408,10 @@ type preparedExecBinding struct {
 	// (ExecStrictCensus.unreadOnly): no history read, so no history
 	// claimed and no restart asked for; ExecModeSwitching, retried.
 	strictUnread bool
+	// strictNotRead: strictUnread only because no census was read outside
+	// c.mu yet (errCensusNotRead): Refresh reads it and reconciles again,
+	// so this pass counts no switch result.
+	strictNotRead bool
 }
 
 // prepareBinding compiles the binding's plan from policies, with the network
@@ -1542,7 +1558,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	var built *configBuild
 	defer func() { c.publishClassifySnap(built) }()
 	c.plansComplete.Store(false)
-	c.resetStrictEligibility(false)
+	c.resetStrictEligibility(gaugeKeep)
 	if c.configError != nil {
 		return c.reportConfigFailure(ctx)
 	}
@@ -1992,7 +2008,7 @@ func (c *Controller) rejectBindings(ctx context.Context, failure error) error {
 }
 
 func (c *Controller) reportBindingFailure(ctx context.Context, failure error) error {
-	c.resetStrictEligibility(true)
+	c.resetStrictEligibility(gaugeUnknown)
 	// No binding was applied from this snapshot: there is no count to report.
 	c.failedBindings = nil
 	var statusErrors []error
@@ -2599,7 +2615,7 @@ func (e *withdrawalCleanupError) Unwrap() error { return e.error }
 // bindings during API loss rather than use an incomplete config snapshot to
 // authorize state transitions. Backend.Close remains the shutdown cleanup path.
 func (c *Controller) reportConfigFailure(ctx context.Context) error {
-	c.resetStrictEligibility(true)
+	c.resetStrictEligibility(gaugeUnknown)
 	// No backend call is safe here: Replace may resume a pending publication.
 	// Retain ownership without claiming protection until a fresh attestation.
 	for key, old := range c.active {
@@ -2776,6 +2792,30 @@ func (c *Controller) AdoptedWithoutPolicy() (counts map[string]int, ok bool) {
 // NotReady reports, while last-good binding state is preserved. Valid explicit
 // off/deletion may withdraw previously owned policies; no new plan is installed.
 func (c *Controller) Refresh(ctx context.Context, snapshot func(context.Context, func(Binding) bool) ([]Binding, error)) error {
+	// IG census reads run outside c.mu (BindStarting takes it within the
+	// start gate's work deadline): the round asked for by the last
+	// reconciles first, then, when this pass asked for one it had no read
+	// for (a binding that just moved toward Strict), that read and one more
+	// reconcile.
+	c.readWantedCensuses(ctx)
+	err := c.refresh(ctx, snapshot)
+	c.mu.Lock()
+	missed := c.censusMissed
+	c.mu.Unlock()
+	if !missed || !c.readWantedCensuses(ctx) {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.configError != nil {
+		return err // the pass above reported it; nothing to reconcile
+	}
+	c.lastError = c.reconcile(ctx)
+	return c.lastError
+}
+
+// refresh is Refresh's pass under c.mu: lists, bindings, reconcile.
+func (c *Controller) refresh(ctx context.Context, snapshot func(context.Context, func(Binding) bool) ([]Binding, error)) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	configuration, err := c.loadConfiguration(ctx)

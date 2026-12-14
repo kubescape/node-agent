@@ -885,6 +885,9 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 		// Audit part next to it.
 		if !rollback.rollbackPending {
 			markKeepsAuditUnread(backendErr)
+			if metrics := c.options.ExecModeSwitchMetrics; metrics != nil && !b.strictNotRead {
+				metrics.ReportSandboxPolicyExecModeSwitch(execSwitchAuditToStrict, "failed")
+			}
 			b.strictRefused, b.strictUnread = false, false
 			route := ""
 			if b.held != nil {
@@ -896,11 +899,19 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 		}
 	}
 	if b.strictRefused {
-		if !rollback.rollbackPending {
+		if !rollback.rollbackPending && !b.strictUnread {
 			markKeepsAuditHistory(backendErr, b.strictCensus)
 		}
-		if metrics := c.options.ExecModeSwitchMetrics; metrics != nil && b.strictCensus != nil {
-			metrics.ReportSandboxPolicyExecModeSwitch(execSwitchAuditToStrict, "tainted")
+		if metrics := c.options.ExecModeSwitchMetrics; metrics != nil {
+			switch {
+			case b.strictNotRead:
+			case b.strictUnread:
+				// No history read (also under a pending rollback, which
+				// skips the unread block above): failed, never tainted.
+				metrics.ReportSandboxPolicyExecModeSwitch(execSwitchAuditToStrict, "failed")
+			case b.strictCensus != nil:
+				metrics.ReportSandboxPolicyExecModeSwitch(execSwitchAuditToStrict, "tainted")
+			}
 		}
 	}
 	if b.toStrict {
@@ -1141,7 +1152,7 @@ func (c *Controller) attemptRollback(ctx context.Context, key string, sw execSwi
 		c.rollbackRetried = map[string]bool{}
 	}
 	c.rollbackRetried[key] = true
-	err := c.rollbackStrengthen(ctx, key, false)
+	err := c.rollbackStrengthen(ctx, key)
 	if err == nil {
 		c.clearRollback(key, sw)
 		return sw, true
@@ -1162,8 +1173,9 @@ func (c *Controller) attemptRollback(ctx context.Context, key string, sw execSwi
 // class-change census (holdExec's, markClassChange's), every pending
 // rollback that can still attest: not ended (retried with its backoff, or
 // released, in markClassChange), not released, no switch outcome unknown
-// (R1). The shared switch budget is still unspent, so a slow census never
-// keeps a deny-all child for another refresh. markClassChange's
+// (R1). The reconcile's rollback cap is still unspent, and no census runs
+// under c.mu, so a slow census never keeps a deny-all child for another
+// refresh. markClassChange's
 // retryRollback then decides only the release. Callers hold c.mu.
 func (c *Controller) retryPendingRollbacks(ctx context.Context) {
 	for key, sw := range c.execSwitches {
@@ -1576,6 +1588,15 @@ const execHistoryUnreadCause = "the route's Audit history could not be read (a c
 // census with nothing else counted. Every census path maps it the same
 // way: ExecModeSwitching with execHistoryUnreadCause, retried, never a
 // restart or a history claim.
+//
+// TODO(IG bump past kubescape/inspektor-gadget#83): IG then refuses an
+// unstamped census with fullruntime.ErrSharedClassChangeUnstamped (not a
+// SharedClassChangeTaintedError with Stamped false) at the publication and
+// the advisory read; map errors.Is(err, ErrSharedClassChangeUnstamped) here
+// and in strictSwitchOutcome to execHistoryUnreadCause, and drop the
+// Stamped-false path once nothing sends it. A census INVARIANT error of an
+// Active route with an unstamped cell is a read error: censusUnread already
+// maps it (err != nil).
 func censusUnread(census *ExecStrictCensus, err error) bool {
 	return err != nil || census == nil || census.unreadOnly()
 }
@@ -1669,6 +1690,7 @@ func (c *Controller) markStrictward(ctx context.Context, key string, b preparedE
 			return b
 		}
 		b.strictRefused, b.strictCensus, b.strictUnread = true, census, censusUnread(census, err)
+		b.strictNotRead = errors.Is(err, errCensusNotRead)
 		if err != nil {
 			b.strictCensus = nil
 		}
@@ -1687,7 +1709,7 @@ func (c *Controller) markStrictward(ctx context.Context, key string, b preparedE
 // rollbackStrengthen asks the fence to bind a child it strengthened for an
 // Audit to Strict switch back to the committed Audit route (nil: nothing to
 // do, or no fence).
-func (c *Controller) rollbackStrengthen(ctx context.Context, key string, own bool) error {
+func (c *Controller) rollbackStrengthen(ctx context.Context, key string) error {
 	if c.options.ExecFence == nil {
 		return nil
 	}
@@ -1695,45 +1717,35 @@ func (c *Controller) rollbackStrengthen(ctx context.Context, key string, own boo
 	if !ok {
 		return errors.New("the exec restart fence cannot roll back a strengthened child")
 	}
-	// Under c.mu. A retry of an earlier pending rollback shares the
-	// reconcile's switch budget with the census reads (past it the
-	// rollback stays pending, retried next time). The rollback right after
-	// this refresh's own refused publication (own) undoes this refresh's
-	// strengthen: not charged to the switch budget (the publications of
-	// the reconcile, IG's drain waits included, run outside it), but all
-	// own rollbacks of a reconcile share their own cap, twice the switch
-	// budget of rollback time (their summed durations, never the wall
-	// clock the publications between them took), each at most one budget.
+	// Under c.mu, which BindStarting also takes within the start gate's
+	// work deadline (the NRI request timeout, 2 s by default, minus a 250 ms
+	// reply margin): every rollback of a reconcile (the retries of earlier
+	// pending ones, and the one right after this refresh's own refused
+	// publication) shares one cap of rollback time (their summed
+	// durations, never the wall clock of the publications between them),
+	// execRollbackLockCap (500 ms) by default, each at most half of it.
 	// Past the cap the fence is still asked, with a context already ended:
 	// a child it never strengthened is nil (its kept Audit claim stays
 	// true); a strengthened one stays pending (errSwitchBudget), and the
-	// next refresh's retryRollback runs it first.
-	var budgetCtx context.Context
-	var cancel context.CancelFunc
-	if own {
-		budget := c.strictCensusBudget
-		if budget <= 0 {
-			budget = execSwitchBudget
-		}
-		left := min(budget, 2*budget-c.ownRollbackSpent)
-		if left <= 0 {
-			spentCtx, cancelSpent := context.WithCancelCause(ctx)
-			cancelSpent(errSwitchBudget)
-			err := rollback.RollbackClassStrengthen(spentCtx, c.bindings[key])
-			if err != nil {
-				err = fmt.Errorf("%w: %w", errSwitchBudget, err)
-			}
-			return err
-		}
-		start := time.Now()
-		defer func() { c.ownRollbackSpent += time.Since(start) }()
-		budgetCtx, cancel = context.WithTimeout(ctx, left)
-	} else {
-		var ok bool
-		if budgetCtx, cancel, ok = c.switchBudget(ctx); !ok {
-			return errSwitchBudget
-		}
+	// next refresh's retry runs it first. IG census reads run outside c.mu
+	// (readWantedCensuses).
+	limit := c.rollbackCap
+	if limit <= 0 {
+		limit = execRollbackLockCap
 	}
+	left := min(limit/2, limit-c.rollbackSpent)
+	if left <= 0 {
+		spentCtx, cancelSpent := context.WithCancelCause(ctx)
+		cancelSpent(errSwitchBudget)
+		err := rollback.RollbackClassStrengthen(spentCtx, c.bindings[key])
+		if err != nil {
+			err = fmt.Errorf("%w: %w", errSwitchBudget, err)
+		}
+		return err
+	}
+	start := time.Now()
+	defer func() { c.rollbackSpent += time.Since(start) }()
+	budgetCtx, cancel := context.WithTimeout(ctx, left)
 	defer cancel()
 	return rollback.RollbackClassStrengthen(budgetCtx, c.bindings[key])
 }
@@ -1826,7 +1838,7 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 			return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
 		}
 		if !sw.rollbackPending {
-			if rbErr := c.rollbackStrengthen(ctx, key, true); rbErr != nil {
+			if rbErr := c.rollbackStrengthen(ctx, key); rbErr != nil {
 				sw.rollbackPending, sw.rollbackCause = true, rbErr.Error()
 				if unbound, read := rollbackChildUnbound(rbErr); read {
 					sw.rollbackUnbound = unbound
@@ -1849,7 +1861,7 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		// A released child is not the one this refresh's guard could have
 		// strengthened: a nil rollback would not mean rolled back.
 		route = sw.rollbackRoute()
-	} else if rbErr := c.rollbackStrengthen(ctx, key, true); rbErr != nil {
+	} else if rbErr := c.rollbackStrengthen(ctx, key); rbErr != nil {
 		sw.rollbackPending, sw.rollbackCause = true, rbErr.Error()
 		if unbound, read := rollbackChildUnbound(rbErr); read {
 			sw.rollbackUnbound = unbound

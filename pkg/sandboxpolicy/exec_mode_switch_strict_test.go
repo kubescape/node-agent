@@ -30,6 +30,10 @@ type strictRoutes struct {
 	// censusHangs: the census read blocks until its context ends (at most
 	// 2s, the hung IG of the test).
 	censusHangs bool
+	// censusStarted, when set, is closed by the first census read.
+	censusStarted chan struct{}
+	// onCensus runs at each census read (outside c.mu).
+	onCensus func()
 	// drainTakes: a drain refusal comes after this long (IG's drain wait).
 	drainTakes time.Duration
 	tainted    *ExecStrictCensus
@@ -46,6 +50,13 @@ type strictRoutes struct {
 
 func (r *strictRoutes) ExecStrictEligibility(ctx context.Context, b Binding) (ExecStrictCensus, error) {
 	r.censusReads++
+	if r.onCensus != nil {
+		r.onCensus()
+	}
+	if r.censusStarted != nil {
+		close(r.censusStarted)
+		r.censusStarted = nil
+	}
 	if r.censusHangs {
 		select {
 		case <-ctx.Done():
@@ -471,15 +482,22 @@ func TestExecStrictEligibleNeverStale(t *testing.T) {
 	_ = s.c.Refresh(t.Context(), func(context.Context, func(Binding) bool) ([]Binding, error) {
 		return nil, errors.New("discovery failed")
 	})
-	want("binding failure", "", [2]int{0, 0})
+	// Review round 22 #2: the census is not read, the ineligible binding
+	// is still live: unknown, never a 0.
+	want("binding failure", "", [2]int{0, 1})
 
 	// Stopping: the stop report carries no census.
 	refresh("ineligible before the stop")
 	want("ineligible before the stop", metav1.ConditionFalse, [2]int{1, 0})
+	written := len(metrics.gauge)
 	if err := s.c.StopReporting(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	want("stopping", "", [2]int{0, 0})
+	// Review round 22 #2: stopping writes nothing (no 0 over live history).
+	if len(metrics.gauge) != written {
+		t.Fatalf("stopping: gauge written %v", metrics.gauge[written:])
+	}
+	want("stopping", "", [2]int{1, 0})
 
 	// A new agent process has read no census: no condition.
 	c2, routes2, writer2, _, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeEnforce))
@@ -557,12 +575,13 @@ func TestExecModeSwitchAuditToStrictPendingResumed(t *testing.T) {
 		t.Fatalf("pending: switch %+v rollbacks %d", sw, s.fence.rollbacks)
 	}
 	s.routes.refuse = nil
-	reads := s.routes.censusReads
 	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil {
 		t.Fatal(err)
 	}
-	if s.routes.class[key] != "strict" || s.ready().Status != metav1.ConditionTrue || s.routes.toStrict != 2 || s.routes.censusReads != reads {
-		t.Fatalf("resume: class %q Ready %+v switches %d census reads %d", s.routes.class[key], s.ready(), s.routes.toStrict, s.routes.censusReads-reads)
+	// The resume asks for no census (the round outside c.mu at the start
+	// of the refresh may read the one the pending pass asked for).
+	if s.routes.class[key] != "strict" || s.ready().Status != metav1.ConditionTrue || s.routes.toStrict != 2 || len(s.c.censusWanted) != 0 {
+		t.Fatalf("resume: class %q Ready %+v switches %d census wanted %v", s.routes.class[key], s.ready(), s.routes.toStrict, s.c.censusWanted)
 	}
 	if got := lastCandidate(s.fence.reconcileFenceProbe, key); got == nil || !got.Plan.ExecClassChange {
 		t.Fatalf("resume without the intent: %+v", got)
@@ -783,7 +802,8 @@ func TestExecModeSwitchAuditToStrictPendingThenHeld(t *testing.T) {
 
 // Review round 7 #3: the ineligible gauge keeps its last counts through a
 // reconcile: no (0,0) is written at its start before the new counts, so a
-// scrape in between never reads a false zero. The stop path still zeroes it.
+// scrape in between never reads a false zero. The stop path writes nothing
+// (review round 22 #2).
 func TestExecStrictIneligibleGaugeNoZeroMidReconcile(t *testing.T) {
 	s := strictSetup(t)
 	metrics := &gaugeMetrics{switchMetrics: s.metrics}
@@ -803,8 +823,8 @@ func TestExecStrictIneligibleGaugeNoZeroMidReconcile(t *testing.T) {
 	if err := s.c.StopReporting(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if metrics.last() != [2]int{0, 0} {
-		t.Fatalf("after stop: gauge %v, want [0 0]", metrics.last())
+	if metrics.last() != [2]int{1, 0} {
+		t.Fatalf("after stop: gauge %v, want the last counts kept (no 0 written)", metrics.last())
 	}
 }
 
@@ -981,10 +1001,10 @@ func TestExecModeSwitchAuditToStrictStrengthenedThenTerminal(t *testing.T) {
 	}
 }
 
-// Review round 13 #2(b): the census reads run under c.mu, so one budget
-// bounds them per reconcile: a hung IG census ends at the budget (unknown,
-// never eligible) instead of holding c.mu, and a read after the budget is
-// not tried.
+// Review round 13 #2(b), round 22 #3: one budget bounds a round of census
+// reads, which run outside c.mu: a hung IG census ends at the budget
+// (unknown, never eligible), and strictCensus under c.mu never reads IG
+// (a binding with no read of its own is unknown for the pass).
 func TestExecStrictCensusBudget(t *testing.T) {
 	s := strictSetup(t)
 	s.c.strictCensusBudget = 50 * time.Millisecond
@@ -1000,14 +1020,14 @@ func TestExecStrictCensusBudget(t *testing.T) {
 	if s.routes.class[bindingKey(s.b)] != "audit" {
 		t.Fatal("switched on an unread census")
 	}
-	// Past the budget, no read is tried.
+	// Under c.mu, no read is tried: a policy with no read is unknown.
 	s.c.mu.Lock()
-	s.c.strictCensusReads, s.c.strictCensusDeadline = nil, time.Now().Add(-time.Second)
+	s.c.strictCensusReads = nil
 	reads := s.routes.censusReads
-	_, err := s.c.strictCensus(t.Context(), bindingKey(s.b), "p")
+	_, err := s.c.strictCensus(t.Context(), bindingKey(s.b), "another-policy")
 	s.c.mu.Unlock()
-	if !errors.Is(err, errSwitchBudget) || s.routes.censusReads != reads {
-		t.Fatalf("after the budget: %v, reads %d", err, s.routes.censusReads-reads)
+	if !errors.Is(err, errCensusNotRead) || s.routes.censusReads != reads {
+		t.Fatalf("under c.mu: %v, reads %d", err, s.routes.censusReads-reads)
 	}
 }
 
@@ -1027,12 +1047,12 @@ func TestExecModeSwitchAuditToStrictUnknownKeepsAuditDisowned(t *testing.T) {
 	}
 }
 
-// Review round 14 #2: rollback retries run under c.mu, so they share the
-// reconcile's switch budget with the census reads: N hung rollbacks end at
-// the budget (one tried, the rest not), all still pending.
+// Review round 14 #2, round 22 #3: rollback retries run under c.mu, so the
+// reconcile's rollback cap bounds them: N hung rollbacks end at the cap
+// (the first ones tried, the rest past it), all still pending.
 func TestExecModeSwitchRollbackRetryBudget(t *testing.T) {
 	s := strictSetup(t)
-	s.c.strictCensusBudget = 50 * time.Millisecond
+	s.c.rollbackCap = 100 * time.Millisecond
 	s.fence.rollbackHangs = true
 	keys := []string{"a", "b", "c", "d", "e"}
 	s.c.execSwitches = map[string]execSwitch{}
@@ -1041,24 +1061,24 @@ func TestExecModeSwitchRollbackRetryBudget(t *testing.T) {
 	}
 	start := time.Now()
 	s.c.mu.Lock()
-	s.c.resetStrictEligibility(false)
+	s.c.resetStrictEligibility(gaugeKeep)
 	for _, k := range keys {
 		s.c.retryRollback(t.Context(), k, preparedExecBinding{err: errors.New("test: no plan")})
 	}
 	s.c.mu.Unlock()
 	if took := time.Since(start); took > time.Second {
-		t.Fatalf("%d hung rollbacks held c.mu %v, budget 50ms", len(keys), took)
-	}
-	if s.fence.rollbacks != 1 {
-		t.Fatalf("rollbacks tried %d, want 1 (the rest past the budget)", s.fence.rollbacks)
+		t.Fatalf("%d hung rollbacks held c.mu %v, cap 100ms", len(keys), took)
 	}
 	for _, k := range keys {
 		if !s.c.execSwitches[k].rollbackPending {
 			t.Fatalf("%s: rollback no longer pending", k)
 		}
 	}
-	if cause := s.c.execSwitches["e"].rollbackCause; cause != errSwitchBudget.Error() {
-		t.Fatalf("cause %q, want the budget", cause)
+	if cause := s.c.execSwitches["a"].rollbackCause; strings.Contains(cause, errSwitchBudget.Error()) {
+		t.Fatalf("first rollback cause %q, want it tried", cause)
+	}
+	if cause := s.c.execSwitches["e"].rollbackCause; !strings.Contains(cause, errSwitchBudget.Error()) {
+		t.Fatalf("cause %q, want the cap", cause)
 	}
 }
 
@@ -1075,7 +1095,7 @@ func TestExecModeSwitchRollbackEndedBackoff(t *testing.T) {
 	retry := func() int {
 		before := s.fence.rollbacks
 		s.c.mu.Lock()
-		s.c.resetStrictEligibility(false)
+		s.c.resetStrictEligibility(gaugeKeep)
 		s.c.retryRollback(t.Context(), key, preparedExecBinding{err: errors.New("test: no plan")})
 		s.c.mu.Unlock()
 		return s.fence.rollbacks - before
@@ -1127,16 +1147,16 @@ func TestExecModeSwitchRollbackUnboundKeptOnUnreadFailure(t *testing.T) {
 	key := bindingKey(s.b)
 	s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, rollbackPending: true, rollbackUnbound: true, rollbackCause: "unbound"}}
 	s.c.mu.Lock()
-	s.c.strictCensusDeadline = time.Now().Add(-time.Second)
+	s.c.rollbackSpent = execRollbackLockCap
 	s.c.retryRollback(t.Context(), key, preparedExecBinding{err: errors.New("test: no plan")})
 	s.c.mu.Unlock()
-	if sw := s.c.execSwitches[key]; !sw.rollbackUnbound || sw.rollbackCause != errSwitchBudget.Error() {
+	if sw := s.c.execSwitches[key]; !sw.rollbackUnbound || !strings.Contains(sw.rollbackCause, errSwitchBudget.Error()) {
 		t.Fatalf("switch %+v: want the unbound state kept", sw)
 	}
 	// A failure that read the child bound clears it.
 	s.fence.rollbackFails, s.fence.rollbackErr = 1, fmt.Errorf("%w: attestation failed", ErrExecFenceChildBound)
 	s.c.mu.Lock()
-	s.c.strictCensusDeadline, s.c.rollbackRetried = time.Time{}, nil // the next reconcile
+	s.c.rollbackSpent, s.c.rollbackRetried = 0, nil // the next reconcile
 	s.c.retryRollback(t.Context(), key, preparedExecBinding{err: errors.New("test: no plan")})
 	s.c.mu.Unlock()
 	if sw := s.c.execSwitches[key]; sw.rollbackUnbound {
@@ -1335,7 +1355,7 @@ func TestExecModeSwitchRollbackRouteGone(t *testing.T) {
 // budget per binding; the rest stay pending with the budget cause.
 func TestExecModeSwitchOwnRollbackCap(t *testing.T) {
 	s := strictSetup(t)
-	s.c.strictCensusBudget = 50 * time.Millisecond
+	s.c.rollbackCap = 100 * time.Millisecond
 	s.fence.rollbackHangs = true
 	keys := []string{}
 	for i := range 6 {
@@ -1347,11 +1367,11 @@ func TestExecModeSwitchOwnRollbackCap(t *testing.T) {
 	}
 	s.fence.notStrictNil = true
 	s.c.mu.Lock()
-	s.c.resetStrictEligibility(false)
+	s.c.resetStrictEligibility(gaugeKeep)
 	start := time.Now()
 	errs := []error{}
 	for _, k := range keys {
-		errs = append(errs, s.c.rollbackStrengthen(t.Context(), k, true))
+		errs = append(errs, s.c.rollbackStrengthen(t.Context(), k))
 	}
 	took := time.Since(start)
 	s.c.mu.Unlock()
@@ -1363,14 +1383,6 @@ func TestExecModeSwitchOwnRollbackCap(t *testing.T) {
 	}
 	if !errors.Is(errs[len(errs)-1], errSwitchBudget) {
 		t.Fatalf("last own rollback: %v, want pending past the cap", errs[len(errs)-1])
-	}
-	// The shared switch budget is untouched by them.
-	s.c.mu.Lock()
-	_, cancel, ok := s.c.switchBudget(t.Context())
-	cancel()
-	s.c.mu.Unlock()
-	if !ok {
-		t.Fatal("own rollbacks spent the switch budget")
 	}
 }
 
@@ -1560,7 +1572,7 @@ func TestExecModeSwitchHeldCensusReadError(t *testing.T) {
 // claim. The cap counts rollback time, not the wall clock between them.
 func TestExecModeSwitchOwnRollbackCapNotStrengthened(t *testing.T) {
 	s := strictSetup(t)
-	s.c.strictCensusBudget = 50 * time.Millisecond
+	s.c.rollbackCap = 100 * time.Millisecond
 	s.fence.notStrictNil = true
 	key := func(id string) string {
 		b := s.b
@@ -1571,28 +1583,146 @@ func TestExecModeSwitchOwnRollbackCapNotStrengthened(t *testing.T) {
 	hung, plain := []string{key("h-0"), key("h-1")}, key("plain")
 	s.c.mu.Lock()
 	defer s.c.mu.Unlock()
-	s.c.resetStrictEligibility(false)
+	s.c.resetStrictEligibility(gaugeKeep)
 	s.fence.rollbackHangs = true
 	for _, k := range hung { // two hung rollbacks spend the cap
 		s.fence.strict[k] = true
-		_ = s.c.rollbackStrengthen(t.Context(), k, true)
+		_ = s.c.rollbackStrengthen(t.Context(), k)
 	}
 	s.fence.rollbackHangs = false
-	if err := s.c.rollbackStrengthen(t.Context(), plain, true); err != nil {
+	if err := s.c.rollbackStrengthen(t.Context(), plain); err != nil {
 		t.Fatalf("not strengthened, past the cap: %v, want nil", err)
 	}
 	s.fence.strict[plain] = true
-	if err := s.c.rollbackStrengthen(t.Context(), plain, true); !errors.Is(err, errSwitchBudget) || !s.fence.strict[plain] {
+	if err := s.c.rollbackStrengthen(t.Context(), plain); !errors.Is(err, errSwitchBudget) || !s.fence.strict[plain] {
 		t.Fatalf("strengthened, past the cap: %v, want errSwitchBudget, kept Strict", err)
 	}
 	// Wall clock that is not rollback time does not spend the cap.
-	s.c.resetStrictEligibility(false)
-	if err := s.c.rollbackStrengthen(t.Context(), plain, true); err != nil {
+	s.c.resetStrictEligibility(gaugeKeep)
+	if err := s.c.rollbackStrengthen(t.Context(), plain); err != nil {
 		t.Fatalf("first own rollback: %v", err)
 	}
 	s.fence.strict[plain] = true
-	time.Sleep(3 * s.c.strictCensusBudget) // publications between rollbacks
-	if err := s.c.rollbackStrengthen(t.Context(), plain, true); err != nil || s.fence.strict[plain] {
+	time.Sleep(3 * s.c.rollbackCap) // publications between rollbacks
+	if err := s.c.rollbackStrengthen(t.Context(), plain); err != nil || s.fence.strict[plain] {
 		t.Fatalf("after idle wall clock: %v strict %v, want rolled back", err, s.fence.strict[plain])
+	}
+}
+
+// Review round 22 #1: with a rollback pending, a census that read no
+// history (unstamped) is counted failed, never tainted; also without one.
+// Before, the pending-rollback path skipped the unread block and counted
+// it tainted.
+func TestExecModeSwitchUnreadCensusNotCountedTainted(t *testing.T) {
+	for _, pending := range []bool{true, false} {
+		s := strictSetup(t)
+		key := bindingKey(s.b)
+		if pending {
+			s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, execRollback: execRollback{rollbackPending: true, rollbackUnbound: true, rollbackCause: "unbound"}}}
+			s.fence.strict[key] = true
+			s.fence.rollbackFails, s.fence.rollbackErr = 100, fmt.Errorf("%w: route not protected", ErrExecFenceChildUnbound)
+		}
+		s.routes.census = ExecStrictCensus{Unstamped: true}
+		s.metrics.results = nil
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		if slices.Contains(s.metrics.results, "to_strict/tainted") || !slices.Contains(s.metrics.results, "to_strict/failed") {
+			t.Fatalf("pending %v: metrics %v, want to_strict/failed, never tainted", pending, s.metrics.results)
+		}
+	}
+}
+
+// Review round 22 #2: a configuration failure reads no census; a binding
+// whose census read Audit history at the last refresh and that is still
+// live is reported unknown, never 0. Before, the failure path wrote (0, 0).
+func TestExecStrictIneligibleGaugeConfigFailureUnknown(t *testing.T) {
+	s := strictSetup(t)
+	metrics := &gaugeMetrics{switchMetrics: s.metrics}
+	s.c.options.ExecModeSwitchMetrics = metrics
+	s.routes.census = ExecStrictCensus{Tainted: 1}
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if metrics.last() != [2]int{1, 0} {
+		t.Fatalf("gauge %v, want [1 0]", metrics.last())
+	}
+	s.c.mu.Lock()
+	s.c.configError = errors.New("policy list failed")
+	_ = s.c.reconcile(t.Context())
+	s.c.mu.Unlock()
+	if metrics.last() != [2]int{0, 1} {
+		t.Fatalf("config failure: gauge %v, want [0 1] (unknown, never 0)", metrics.last())
+	}
+}
+
+// Review round 22 #3: a census that hangs for the whole switch budget does
+// not hold c.mu: a BindStarting meanwhile takes the lock within its work
+// deadline. Before, the census ran under c.mu and BindStarting gave up
+// ("controller lock not taken by the work deadline").
+func TestExecStrictCensusOutsideLock(t *testing.T) {
+	s := strictSetup(t)
+	s.c.strictCensusBudget = time.Second
+	s.routes.censusHangs = true
+	started := make(chan struct{})
+	s.routes.censusStarted = started
+	done := make(chan error, 1)
+	go func() { done <- s.c.Refresh(t.Context(), discover(s.b)) }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no census read")
+	}
+	starting := prestartBinding()
+	begin := time.Now()
+	_, err := s.c.BindStarting(context.Background(), starting, classOf(s.c, starting), begin.Add(300*time.Millisecond))
+	if err != nil && strings.Contains(err.Error(), "controller lock not taken") {
+		t.Fatalf("BindStarting waited on a census: %v after %v", err, time.Since(begin))
+	}
+	if took := time.Since(begin); took > 300*time.Millisecond {
+		t.Fatalf("BindStarting took %v, deadline 300ms", took)
+	}
+	<-done
+	if cond, ok := s.condition(ExecStrictEligible); !ok || cond.Status != metav1.ConditionUnknown {
+		t.Fatalf("ExecStrictEligible %+v, want Unknown after the hung census", cond)
+	}
+}
+
+// Review round 22 #3: a census read outside c.mu is used only for the
+// binding it was read for: when the identity changed during the read (here
+// a reused container ID with a new PID), it is dropped and the census
+// stays unknown, never the old container's history.
+func TestExecStrictCensusIdentityChanged(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.c.mu.Lock()
+	_, err := s.c.strictCensus(t.Context(), key, "exec-uid")
+	s.c.mu.Unlock()
+	if !errors.Is(err, errCensusNotRead) {
+		t.Fatalf("first use: %v, want not read yet", err)
+	}
+	s.routes.onCensus = func() {
+		s.c.mu.Lock()
+		b := s.c.bindings[key]
+		b.PID++
+		s.c.bindings[key] = b
+		s.c.mu.Unlock()
+	}
+	if !s.c.readWantedCensuses(t.Context()) {
+		t.Fatal("no census read")
+	}
+	if _, ok := s.c.censusCache[key]; ok {
+		t.Fatal("a census read for the old identity was kept")
+	}
+	// Unchanged identity: kept and used.
+	s.routes.onCensus = nil
+	s.c.mu.Lock()
+	s.c.bindings[key] = s.b
+	s.c.strictCensusReads = nil
+	_, _ = s.c.strictCensus(t.Context(), key, "exec-uid")
+	s.c.mu.Unlock()
+	s.c.readWantedCensuses(t.Context())
+	s.c.mu.Lock()
+	s.c.strictCensusReads = nil
+	census, err := s.c.strictCensus(t.Context(), key, "exec-uid")
+	s.c.mu.Unlock()
+	if err != nil || census == nil {
+		t.Fatalf("unchanged identity: %v %v", census, err)
 	}
 }

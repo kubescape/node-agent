@@ -708,11 +708,20 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   publication (False, counted by the gauge). A census with IG's sticky
   history is read once per route incarnation and kept (it never becomes
   eligible): later reads report the lasting history without live counts
-  ("live process counts not read again"), never a stale count. The reads run under the
-  controller lock, so all of one refresh share one budget of an IG
-  operation timeout (5 s) with the rollback retries; a read past it, or one IG does not answer in
-  time, is Unknown (`CensusUnavailable`, counted `unknown`) and read again
-  at the next refresh. A policy with no such binding (none
+  ("live process counts not read again"), never a stale count. The reads run
+  outside the controller lock (a start-gate bind takes it within its work
+  deadline): at the start of each refresh, for the bindings the previous
+  reconciles asked for, all within one budget of an IG operation timeout
+  (5 s). A read is used only while the binding's identity (runtime,
+  container ID, cgroup ID, mount namespace, PID, pod UID), its route's plan
+  revision and the policy are those it was read for; otherwise it is
+  dropped. A reconcile under the lock never reads IG: a binding with no
+  usable read is Unknown for that pass ("not read yet", no switch counted),
+  and the refresh then reads it and reconciles once more. A reconcile
+  between refreshes (a watch event) uses the read of the last refresh; IG
+  checks the history again at the commit. A read past the budget, or one
+  IG does not answer in time, is Unknown (`CensusUnavailable`, counted
+  `unknown`) and read again at the next refresh. A policy with no such binding (none
   moved toward Strict, the switch committed, the node cannot switch, or
   the binding ended) has no condition, so an earlier True is dropped at the
   next status write. Every status written without a census of its own
@@ -723,8 +732,11 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   history at the last refresh, `unknown` those whose census could not be
   read (never counted as zero). Both keep their last counts through a
   refresh until it writes the new ones (a scrape in between never reads a
-  false 0); they are reset to 0 on the paths that drop the condition (a
-  configuration or binding discovery failure, the agent stopping).
+  false 0). A configuration or binding discovery failure reads no census:
+  every binding the last refresh counted that is still live is reported
+  `unknown` (`ineligible` 0), never a 0 over history that may remain. The
+  agent stopping writes nothing (an OTel gauge has no delete; the series
+  ends with the agent's exporter).
   The storage status has no per-binding field, so the condition is per
   policy.
 - **Strict containers that ran before node-agent stopped.** Once node-agent
@@ -2176,16 +2188,17 @@ switch after a hold does not judge them again (see
   start of each refresh, in one pass before any class-change census (a
   held binding's included), so the refresh publishes over the child as it
   is and a slow census never keeps a deny-all child for another refresh.
-  These retries run under the controller lock on the refresh's 5 s budget,
-  which the census reads then share: one past it is not tried and stays
-  pending (reported as such) until the next refresh. An ended rollback is
-  retried (with its backoff) or released when its binding is prepared. The
-  rollback right after the refresh's own refused publication undoes that
-  refresh's strengthen: it is not charged to that budget (the budget also
-  spans the publications, IG's drain waits included), but the own
-  rollbacks of a refresh share their own cap of 10 s of rollback time
-  (their summed durations, not the wall clock of the publications between
-  them), each at most 5 s. Past the cap the fence is still asked, with a
+  An ended rollback is retried (with its backoff) or released when its
+  binding is prepared. The rollback right after the refresh's own refused
+  publication undoes that refresh's strengthen. Rollbacks run under the
+  controller lock, which a start-gate bind takes within its work deadline
+  (the NRI request timeout, 2 s by default, minus a 250 ms reply margin):
+  all rollbacks of one reconcile, the retries and the own ones, share a
+  cap of 500 ms of rollback time (`execRollbackLockCap`; their summed
+  durations, not the wall clock of the publications between them), each
+  at most 250 ms, so a reconcile's rollbacks never hold the lock past the
+  bind's deadline (the census reads no longer run under it). Past the cap
+  the fence is still asked, with a
   context already ended: a child it never strengthened (the publication
   was refused before `BeforeNativeClassChange`) needs no rollback and
   keeps its kept-Audit claim; a strengthened one stays pending, reported
