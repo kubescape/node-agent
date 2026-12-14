@@ -821,3 +821,27 @@ func TestExecModeSwitchAuditToStrictKernelRefusal(t *testing.T) {
 		t.Fatalf("Ready %+v", got)
 	}
 }
+
+// Review round 9: another plan while a switch to Strict is of unknown
+// outcome, refused because IG latched or withdrew the binding: nothing can
+// resume or finalize the switch, so it ends (RestartRequired), never
+// "resumed at the next refresh".
+func TestExecModeSwitchAuditToStrictUnknownAuditEditEnded(t *testing.T) {
+	for name, backendErr := range map[string]error{
+		"latched":  &PublicationLatchedError{Generation: 9},
+		"terminal": &ExecBindingTerminalError{Err: errors.New("withdrawn")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := strictSetup(t)
+			key := bindingKey(s.b)
+			s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, unknown: true}}
+			s.c.mu.Lock()
+			err := s.c.execSwitchOutcome(t.Context(), key, preparedExecBinding{}, ExecSectionResult{}, backendErr)
+			s.c.mu.Unlock()
+			var state *execModeSwitchState
+			if sw := s.c.execSwitches[key]; !sw.ended || !sw.unknown || !errors.As(err, &state) || state.reason != ExecModeSwitchRestartRequired || state.route != routeEndedUnknown {
+				t.Fatalf("switch %+v, outcome %v", sw, err)
+			}
+		})
+	}
+}

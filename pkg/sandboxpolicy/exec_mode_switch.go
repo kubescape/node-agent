@@ -777,6 +777,14 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 		// the Strict plan resumes the switch. No kept Audit route is
 		// claimed: IG may run Strict.
 		disownKeepsAudit(backendErr)
+		if errors.Is(backendErr, ErrPublicationLatched) || errors.As(backendErr, new(*ExecBindingTerminalError)) {
+			// IG latched or withdrew the binding: no refresh resumes the
+			// switch (markClassChange needs a live binding) and no edit
+			// finalizes it, so only a restart resolves it.
+			sw.ended = true
+			c.execSwitches[key] = sw
+			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
+		}
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeAuditEdit})
 	}
 	err := c.strictwardOutcome(key, b, exec, backendErr)

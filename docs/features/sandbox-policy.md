@@ -2120,7 +2120,11 @@ switch after a hold does not judge them again (see
   Audit) carries no intent: the fence keeps the strengthened child Strict
   and refuses it, and the policy reports `ExecModeSwitching` ("the edit is
   not applied until it is resolved: edit the policy back to Strict to
-  finalize the switch, or restart the container"), never Ready.
+  finalize the switch, or restart the container"), never Ready. If IG
+  latched or withdrew the binding meanwhile (`ErrPublicationLatched`,
+  `ExecBindingTerminalError`), nothing can resume or finalize it: the
+  switch ends and the policy reports `ExecModeSwitchRestartRequired`, as
+  for a latched outcome.
 - **Rollback retry.** A pending rollback is retried at the start of each
   refresh, before the fence census, so the refresh publishes over the
   child as it is. Only a child this agent strengthened is rolled back: a
