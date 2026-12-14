@@ -1759,8 +1759,11 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	// replaces or withdraws again (an exec-only held withdrawal, a route
 	// with no plan left) has no other retry. After the binding calls, so
 	// a cleanup one of them finished is not reported as pending.
+	// A binding whose exec is held (the census, node-wide or of its pod,
+	// was not committed) gets no exec change from the sweep either.
 	if sections, ok := c.backend.(execSections); ok {
-		if err := sections.RetryExecCleanups(ctx); err != nil {
+		heldExec := func(b Binding) bool { return census != nil || held[b.PodUID] != nil }
+		if err := sections.RetryExecCleanups(ctx, heldExec); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -2848,9 +2851,11 @@ func (c *Controller) withdrawDisabled(ctx context.Context) error {
 		retained.Revision = digest(retained.Policies)
 		failures = append(failures, c.replace(ctx, old.binding, retained, nil))
 	}
-	// After the binding calls, as in reconcile.
+	// After the binding calls, as in reconcile. This path takes no census:
+	// with the exec fence active every binding's exec counts as held.
 	if sections, ok := c.backend.(execSections); ok {
-		failures = append(failures, sections.RetryExecCleanups(ctx))
+		fenced := c.options.ExecFence != nil
+		failures = append(failures, sections.RetryExecCleanups(ctx, func(Binding) bool { return fenced }))
 	}
 	return errors.Join(failures...)
 }

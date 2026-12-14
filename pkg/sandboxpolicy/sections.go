@@ -1218,7 +1218,15 @@ func (s *SectionBackend) execCleanupGone(b Binding) bool {
 // (RetryRetired, called at the end of every sweep). A container that is
 // only unselected (no policy, no hold) is not gone: it keeps being
 // retried. Without a proof nothing is dropped.
-func (s *SectionBackend) RetryExecCleanups(ctx context.Context) error {
+//
+// held reports a binding whose exec must not change this reconcile (its
+// exec fence census was not committed; nil: none): its entry is reported
+// as pending and not retried, and the exec backend's own retry
+// (RetiredRetrier) skips its record too.
+func (s *SectionBackend) RetryExecCleanups(ctx context.Context, held func(Binding) bool) error {
+	if held == nil {
+		held = func(Binding) bool { return false }
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var errs []error
@@ -1237,6 +1245,10 @@ func (s *SectionBackend) RetryExecCleanups(ctx context.Context) error {
 			if plans = s.normalize(plans); plans.execOnly() {
 				delete(s.active, k)
 			}
+			continue
+		}
+		if held(pending.binding) {
+			errs = append(errs, fmt.Errorf("exec section: container %s: cleanup of the withdrawn exec route is pending (exec held)", pending.binding.ContainerID))
 			continue
 		}
 		if pending.touched {
@@ -1263,7 +1275,7 @@ func (s *SectionBackend) RetryExecCleanups(ctx context.Context) error {
 		errs = append(errs, fmt.Errorf("exec section: container %s: cleanup of the withdrawn exec route: %w", pending.binding.ContainerID, err))
 	}
 	if r, ok := s.exec.(RetiredRetrier); ok {
-		r.RetryRetired(ctx)
+		r.RetryRetired(ctx, held)
 	}
 	return errors.Join(errs...)
 }
@@ -1271,10 +1283,11 @@ func (s *SectionBackend) RetryExecCleanups(ctx context.Context) error {
 // RetiredRetrier is an exec backend that owns the retry of its withdrawn
 // records whose cleanup failed (igbackend.FullBackend: a detached instance
 // keeps its reservation until its stop succeeds), also after the section
-// backend forgot the binding. RetryExecCleanups calls it once per sweep;
-// it reports its own failures.
+// backend forgot the binding. RetryExecCleanups calls it once per sweep,
+// with the sweep's held check: a record of a held binding is not stopped.
+// It reports its own failures.
 type RetiredRetrier interface {
-	RetryRetired(context.Context)
+	RetryRetired(ctx context.Context, held func(Binding) bool)
 }
 
 func (s *SectionBackend) Withdraw(ctx context.Context, binding Binding) (WithdrawResult, error) {

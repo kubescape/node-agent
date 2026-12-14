@@ -854,6 +854,39 @@ func TestExecFenceNoPlanCleanupErrorIsRetried(t *testing.T) {
 	}
 }
 
+// An inherited route with no policy left (no call for it in the next
+// reconciles) whose withdrawal committed with a cleanup error, and then a
+// census that fails: the sweep does not withdraw it and the exec backend
+// does not stop its record while exec is held; both retry once the census
+// commits again (SUB-10632 review at bd02ef01).
+func TestExecFenceNoPlanCleanupHeldByFailedCensus(t *testing.T) {
+	c, probe, execBackend, _, _, _, _ := sectionFenceSetup(t)
+	probe.inherited = true
+	b := binding()
+	execBackend.withdrawPostCommit = true
+	_ = c.Refresh(t.Context(), readBindings(b))
+	sections := c.backend.(*SectionBackend)
+	if execBackend.withdrawals != 1 || len(sections.execCleanups) != 1 || len(execBackend.retired) != 1 {
+		t.Fatalf("inherited route: %d exec withdrawals, cleanups %+v, retired %v", execBackend.withdrawals, sections.execCleanups, execBackend.retired)
+	}
+	probe.inherited = false // the child is Off: no call for the binding any more
+	probe.prepareError = errors.New("census failed")
+	for i := 0; i < 3; i++ {
+		if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+			t.Fatalf("held refresh %d: no error", i)
+		}
+		if execBackend.withdrawals != 1 || len(sections.execCleanups) != 1 || execBackend.retiredStops != 0 {
+			t.Fatalf("held refresh %d: exec changed while held: %d exec withdrawals, cleanups %+v, %d backend stops", i, execBackend.withdrawals, sections.execCleanups, execBackend.retiredStops)
+		}
+	}
+	probe.prepareError = nil
+	execBackend.withdrawPostCommit = false
+	_ = c.Refresh(t.Context(), readBindings(b))
+	if execBackend.withdrawals != 2 || len(sections.execCleanups) != 0 {
+		t.Fatalf("after the census recovered: %d exec withdrawals, cleanups %+v", execBackend.withdrawals, sections.execCleanups)
+	}
+}
+
 // A mixed binding (exec and network) whose gate exec withdrawal committed
 // with a cleanup error: the refresh where the exec backend recovers
 // finishes the cleanup in the binding's Replace and succeeds, with no
@@ -884,8 +917,9 @@ func TestExecFenceMixedCleanupRecoveryRefreshSucceeds(t *testing.T) {
 // A mixed binding whose exec withdrawal committed with a cleanup error,
 // while the fence census fails (exec held): exec is not changed, neither by
 // the held Replace nor by RetryExecCleanups (only the fence's steps
-// withdraw exec while the census is not Off); the cleanup is reported
-// pending and finishes once the census recovers (SUB-10632).
+// withdraw exec while the census is not Off), nor by the exec backend's own
+// retry of its record (RetiredRetrier); the cleanup is reported pending and
+// finishes once the census recovers (SUB-10632).
 func TestExecFenceHeldMixedCleanupWaitsForCensus(t *testing.T) {
 	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), networkOnlyPolicy("net"))
 	probe.inherited = true
@@ -908,6 +942,10 @@ func TestExecFenceHeldMixedCleanupWaitsForCensus(t *testing.T) {
 		}
 		if execBackend.withdrawals != withdrawals || len(sections.execCleanups) != 1 {
 			t.Fatalf("held refresh %d: %d -> %d exec withdrawals (want none), cleanups %+v", i, withdrawals, execBackend.withdrawals, sections.execCleanups)
+		}
+		// The exec backend's own retry (RetiredRetrier) is held too.
+		if execBackend.retiredStops != 0 || len(execBackend.retired) != 1 {
+			t.Fatalf("held refresh %d: the backend stopped the held record: %d stops, retired %v", i, execBackend.retiredStops, execBackend.retired)
 		}
 	}
 	probe.prepareError = nil

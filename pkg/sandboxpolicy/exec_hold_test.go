@@ -1054,8 +1054,9 @@ func TestExecHoldExecOnlyCleanupErrorIsRetried(t *testing.T) {
 
 // An exec-only held withdrawal whose cleanup keeps failing: the pending
 // cleanup is retried while the container runs, also once no policy selects
-// it (it leaves the snapshot, but its cgroup is live) and when the snapshot
-// cannot be read, and dropped only once its cgroup is proven gone
+// it (it leaves the snapshot, but its cgroup is live), kept but not
+// withdrawn when the snapshot cannot be read (no census: exec held), and
+// dropped only once its cgroup is proven gone
 // (SetExecCleanupGone, which needs no start gate), so it does not fail every
 // reconcile for the life of the node (SUB-10632 review rounds at e78ac356,
 // 47d64f2a and 9c9fcb7c).
@@ -1094,12 +1095,15 @@ func TestExecHoldExecOnlyCleanupDroppedOnExit(t *testing.T) {
 			t.Fatalf("unselected refresh %d: %v, %d -> %d exec withdrawals, cleanups %+v", i, err, withdrawals, execBackend.withdrawals, sections.execCleanups)
 		}
 	}
-	// The snapshot cannot be read: nothing is dropped.
+	// The snapshot cannot be read (withdrawDisabled, which takes no fence
+	// census, so exec counts as held): nothing is dropped or withdrawn.
 	withdrawals := execBackend.withdrawals
-	_ = c.Refresh(t.Context(), func(context.Context, func(Binding) bool) ([]Binding, error) {
+	if err := c.Refresh(t.Context(), func(context.Context, func(Binding) bool) ([]Binding, error) {
 		return nil, errors.New("bindings unavailable")
-	})
-	if len(sections.execCleanups) != 1 || execBackend.withdrawals != withdrawals+1 {
+	}); err == nil || !strings.Contains(err.Error(), "pending (exec held)") {
+		t.Fatalf("snapshot error: cleanup not reported held: %v", err)
+	}
+	if len(sections.execCleanups) != 1 || execBackend.withdrawals != withdrawals {
 		t.Fatalf("snapshot error: %d -> %d exec withdrawals, cleanups %+v", withdrawals, execBackend.withdrawals, sections.execCleanups)
 	}
 	exited = true

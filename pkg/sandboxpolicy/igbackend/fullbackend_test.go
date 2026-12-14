@@ -368,7 +368,7 @@ func TestFullBackendRetryRetiredReleasesDetachedRecord(t *testing.T) {
 	step := func(d time.Duration, wantStops, wantRecords int) {
 		t.Helper()
 		at = at.Add(d)
-		b.RetryRetired(ctx)
+		b.RetryRetired(ctx, nil)
 		if e.instance.stops != wantStops || len(b.records) != wantRecords {
 			t.Fatalf("after %s: %d stops (want %d), %d records (want %d)", d, e.instance.stops, wantStops, len(b.records), wantRecords)
 		}
@@ -404,12 +404,42 @@ func TestFullBackendRetryRetiredLeavesUncommittedRetirement(t *testing.T) {
 	e.instance.failStop = false // a retry would now succeed
 	for _, d := range []time.Duration{retiredRetryMin, retiredRetryMax, retiredRetryMax} {
 		at = at.Add(d)
-		b.RetryRetired(ctx)
+		b.RetryRetired(ctx, nil)
 		if e.instance.stops != 1 || len(b.records) != 1 {
 			t.Fatalf("live route stopped in the background: %d stops, %d records", e.instance.stops, len(b.records))
 		}
 	}
 	if r, err := b.Withdraw(ctx, binding); err != nil || !r.Committed || len(b.records) != 0 {
 		t.Fatalf("caller's retry: %+v %v, %d records", r, err, len(b.records))
+	}
+}
+
+// A detached record whose binding's exec is held (the caller's census was
+// not committed) is not stopped: its stop runs the native change guard,
+// which refences. It is stopped once the hold ends (SUB-10632).
+func TestFullBackendRetryRetiredSkipsHeldBinding(t *testing.T) {
+	b, e, _, binding := fullBackendFixture(t)
+	ctx := context.Background()
+	at := time.Unix(1000, 0)
+	b.now = func() time.Time { return at }
+	if _, err := b.Replace(ctx, binding, verdictPlan()); err != nil {
+		t.Fatal(err)
+	}
+	e.instance.failStopDetached = true
+	if r, err := b.Withdraw(ctx, binding); err == nil || !r.Committed {
+		t.Fatalf("withdraw: %+v %v", r, err)
+	}
+	e.instance.failStopDetached = false
+	held := true
+	isHeld := func(c sandboxpolicy.Binding) bool { return held && c.ContainerID == binding.ContainerID }
+	at = at.Add(retiredRetryMax)
+	b.RetryRetired(ctx, isHeld)
+	if e.instance.stops != 1 || len(b.records) != 1 {
+		t.Fatalf("held record stopped: %d stops, %d records", e.instance.stops, len(b.records))
+	}
+	held = false
+	b.RetryRetired(ctx, isHeld)
+	if e.instance.stops != 2 || len(b.records) != 0 {
+		t.Fatalf("record not released after the hold: %d stops, %d records", e.instance.stops, len(b.records))
 	}
 }

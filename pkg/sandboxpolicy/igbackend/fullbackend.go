@@ -931,9 +931,10 @@ func (b *FullBackend) backoffRetired(r *fullRecord) {
 // before the route detached) is never stopped here: the route is still
 // live and its caller keeps it as last-good, also while exec is held, so
 // only the caller's next call retries it. A record locked by another
-// operation is skipped (that operation stops it). Failures go to
-// onError. Each stop is bounded by the operation timeout.
-func (b *FullBackend) RetryRetired(ctx context.Context) {
+// operation is skipped (that operation stops it), and so is one whose
+// binding's exec is held (held, the caller's census check): its stop runs
+// the native change guard, which refences. Failures go to onError. Each stop is bounded by the operation timeout.
+func (b *FullBackend) RetryRetired(ctx context.Context, held func(sandboxpolicy.Binding) bool) {
 	now := time.Now
 	if b.now != nil {
 		now = b.now
@@ -961,7 +962,7 @@ func (b *FullBackend) RetryRetired(ctx context.Context) {
 		b.mu.Lock()
 		current := !b.closed && b.records[d.k] == d.r
 		b.mu.Unlock()
-		if !current || !d.r.retiring || d.r.instance == nil || !d.r.instance.Detached() {
+		if !current || !d.r.retiring || d.r.instance == nil || !d.r.instance.Detached() || (held != nil && held(d.r.binding)) {
 			d.r.mu.Unlock()
 			continue
 		}

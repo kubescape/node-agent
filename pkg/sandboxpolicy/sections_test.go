@@ -1616,7 +1616,7 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 	}
 	retry := func(t *testing.T, exec *fakeBackend, s *SectionBackend, wantErr bool, wantWithdrawals int) {
 		t.Helper()
-		if err := s.RetryExecCleanups(ctx); (err != nil) != wantErr || exec.withdrawals != wantWithdrawals {
+		if err := s.RetryExecCleanups(ctx, nil); (err != nil) != wantErr || exec.withdrawals != wantWithdrawals {
 			t.Fatalf("retry: %v, %d exec withdrawals (want %d)", err, exec.withdrawals, wantWithdrawals)
 		}
 	}
@@ -1738,7 +1738,7 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 		}
 		s.SetExecCleanupGone(func(Binding) bool { return true })
 		for i := 1; i <= 2; i++ {
-			if err := s.RetryExecCleanups(ctx); err != nil || len(s.execCleanups) != 0 || exec.retries != i {
+			if err := s.RetryExecCleanups(ctx, nil); err != nil || len(s.execCleanups) != 0 || exec.retries != i {
 				t.Fatalf("sweep %d: %v, cleanups %+v, %d backend retries", i, err, s.execCleanups, exec.retries)
 			}
 		}
@@ -1763,7 +1763,7 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 			retry(t, exec, s, true, 1) // just withdrawn: skipped once
 			retry(t, exec, s, true, 2) // live (no proof): retried, kept
 			gone = true
-			if err := s.RetryExecCleanups(ctx); err != nil || exec.withdrawals != 2 || len(s.execCleanups) != 0 {
+			if err := s.RetryExecCleanups(ctx, nil); err != nil || exec.withdrawals != 2 || len(s.execCleanups) != 0 {
 				t.Fatalf("mixed %v: %v, %d exec withdrawals, %+v", mixed, err, exec.withdrawals, s.execCleanups)
 			}
 			// A record with other sections stays for the controller's
@@ -1861,4 +1861,4 @@ type retiredFakeBackend struct {
 	retries int
 }
 
-func (b *retiredFakeBackend) RetryRetired(context.Context) { b.retries++ }
+func (b *retiredFakeBackend) RetryRetired(context.Context, func(Binding) bool) { b.retries++ }

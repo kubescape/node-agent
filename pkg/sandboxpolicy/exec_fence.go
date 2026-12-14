@@ -409,5 +409,5 @@ type execSections interface {
 	OwnsExec(Binding) bool
 	WithdrawExec(context.Context, Binding) (WithdrawResult, error)
 	WithdrawHoldingExec(context.Context, Binding, error) (WithdrawResult, error)
-	RetryExecCleanups(context.Context) error
+	RetryExecCleanups(ctx context.Context, held func(Binding) bool) error
 }
