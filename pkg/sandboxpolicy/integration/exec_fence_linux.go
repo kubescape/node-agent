@@ -1371,7 +1371,7 @@ func (m *ExecFenceManager) rollbackChild(v fenceBinding) (strict, unbound bool, 
 		case c.Owner == 0 || c.Generation == 0:
 			return true, true, nil
 		case c.Owner != s.LiveIncarnation:
-			return false, false, fmt.Errorf("exec fence rollback: child %d is Strict and bound to another owner (owner %d, live incarnation %d)", c.ID, c.Owner, s.LiveIncarnation)
+			return false, false, fmt.Errorf("%w: exec fence rollback: child %d is Strict and bound to another owner (owner %d, live incarnation %d)", sandboxpolicy.ErrExecFenceChildBound, c.ID, c.Owner, s.LiveIncarnation)
 		}
 		return true, false, nil
 	}
@@ -1615,13 +1615,13 @@ func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandbo
 		m.mu.Unlock()
 		return err
 	}
-	// An unbound Strict child (refenced) denies every exec now: a failure
-	// below says so (ErrExecFenceChildUnbound).
+	// The child was read: a failure below says whether it is unbound (a
+	// refenced Strict child denies every exec now) or bound.
 	failed := func(err error) error {
 		if unbound {
 			return fmt.Errorf("%w: %w", sandboxpolicy.ErrExecFenceChildUnbound, err)
 		}
-		return err
+		return fmt.Errorf("%w: %w", sandboxpolicy.ErrExecFenceChildBound, err)
 	}
 	attester, _ := m.attester.(CommittedAuditAttester)
 	expectedPod, nativeEpoch, validator := m.pods[v.pod], m.nativeEpoch, m.validator

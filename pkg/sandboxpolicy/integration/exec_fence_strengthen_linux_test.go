@@ -153,6 +153,11 @@ func TestExecFenceAuditToStrictRollback(t *testing.T) {
 			if err == nil || len(f.weakened) != 0 || len(f.sealed) != 0 || m.bindings[fenceBindingID(b)].mode != rf.Strict {
 				t.Fatalf("failed attestation: %v weakened %v refenced %v", err, f.weakened, f.sealed)
 			}
+			// Review round 15: the child was read bound, which the failure
+			// says (the controller clears a known unbound state only then).
+			if !errors.Is(err, sandboxpolicy.ErrExecFenceChildBound) || errors.Is(err, sandboxpolicy.ErrExecFenceChildUnbound) {
+				t.Fatalf("failed attestation of a bound child: %v, want ErrExecFenceChildBound", err)
+			}
 			continue
 		}
 		if err != nil || len(f.weakened) != 1 || f.weakened[0] != (weakenCall{child, 5}) || len(f.sealed) != 0 {

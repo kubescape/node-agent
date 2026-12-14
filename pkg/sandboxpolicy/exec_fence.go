@@ -47,6 +47,24 @@ var ErrExecKeepsAudit = errors.New("native publication refused: a running contai
 // denies every exec of the container now, not only after an agent outage.
 var ErrExecFenceChildUnbound = errors.New("the exec fence child is Strict and unbound: every exec of the container is denied")
 
+// ErrExecFenceChildBound marks a failed rollback that read the fence child
+// Strict and bound (to this agent's route, or another owner's). A failure
+// with neither this nor ErrExecFenceChildUnbound did not read the child
+// (a refusal, a held census, a budget): the last known state stands.
+var ErrExecFenceChildBound = errors.New("the exec fence child is Strict and bound")
+
+// rollbackChildUnbound reports what a failed rollback read of its child:
+// unbound, bound, or nothing (read false: keep the last known state).
+func rollbackChildUnbound(err error) (unbound, read bool) {
+	switch {
+	case errors.Is(err, ErrExecFenceChildUnbound):
+		return true, true
+	case errors.Is(err, ErrExecFenceChildBound):
+		return false, true
+	}
+	return false, false
+}
+
 // ExecKeepsAuditError is an ErrExecKeepsAudit refusal: from the exec fence,
 // which kept the child's last-good Audit class before the census, or from
 // IG's class-change refusal (Err) without the fence. The live Audit route

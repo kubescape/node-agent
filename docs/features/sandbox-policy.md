@@ -2134,9 +2134,16 @@ switch after a hold does not judge them again (see
   for a latched outcome.
 - **Rollback retry.** A pending rollback is retried at the start of each
   refresh, before the fence census, so the refresh publishes over the
-  child as it is. Rollbacks run under the controller lock and share the
-  refresh's 5 s budget with the census reads: one past it is not tried
-  and stays pending (reported as such) until the next refresh. Only a child this agent strengthened is rolled back: a
+  child as it is. These retries run under the controller lock and share
+  the refresh's 5 s budget with the census reads: one past it is not
+  tried and stays pending (reported as such) until the next refresh. The
+  rollback right after the refresh's own refused publication undoes that
+  refresh's strengthen: it always runs, bounded by its own 5 s timeout
+  (the budget also spans the publications, IG's drain waits included).
+  Whether the child is unbound (every exec denied now) changes only when
+  the fence read the child (`ErrExecFenceChildUnbound`,
+  `ErrExecFenceChildBound`); a failure that did not read it keeps the
+  last known state. Only a child this agent strengthened is rolled back: a
   publication that never reached the strengthen (exec held by the fence
   census in that refresh) asks no rollback and counts no switch outcome.
   The rollback stays pending, and the status keeps the rollback wording,

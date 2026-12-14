@@ -30,9 +30,11 @@ type strictRoutes struct {
 	// censusHangs: the census read blocks until its context ends (at most
 	// 2s, the hung IG of the test).
 	censusHangs bool
-	tainted     *ExecStrictCensus
-	refuse      error
-	unknown     bool
+	// drainTakes: a drain refusal comes after this long (IG's drain wait).
+	drainTakes time.Duration
+	tainted    *ExecStrictCensus
+	refuse     error
+	unknown    bool
 	// uncommitted: the switch publication returns no error and commits
 	// nothing.
 	uncommitted bool
@@ -77,6 +79,7 @@ func (r *strictRoutes) Replace(ctx context.Context, b Binding, plan Plan) (Repla
 			return ReplaceResult{}, &ExecModeSwitchTaintedError{Census: *r.tainted, Err: errors.New("fake census refusal")}
 		case r.drains > 0:
 			r.drains--
+			time.Sleep(r.drainTakes)
 			return ReplaceResult{}, &ExecModeSwitchDrainingError{Err: errSwitchDraining}
 		case r.unknown:
 			return ReplaceResult{}, &PublicationLatchedError{Generation: 9}
@@ -1070,5 +1073,50 @@ func TestExecModeSwitchRollbackEndedBackoff(t *testing.T) {
 		if !s.c.execSwitches[key].rollbackPending {
 			t.Fatal("rollback no longer pending")
 		}
+	}
+}
+
+// Review round 15 #1: the switch budget runs from the first census read,
+// across the publications (IG's drain wait included). The rollback right
+// after this refresh's own refused publication undoes this refresh's
+// strengthen: it runs in the same refresh with its own timeout, never
+// skipped for the shared budget, so the status is Draining over the
+// last-good Audit route, not a pending rollback.
+func TestExecModeSwitchOwnRollbackPastBudget(t *testing.T) {
+	s := strictSetup(t)
+	s.c.strictCensusBudget = 20 * time.Millisecond
+	s.routes.drains, s.routes.drainTakes = 1, 60*time.Millisecond
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	sw := s.c.execSwitches[bindingKey(s.b)]
+	if s.fence.rollbacks != 1 || sw.rollbackPending {
+		t.Fatalf("rollbacks %d, switch %+v: want the own rollback run in the refresh", s.fence.rollbacks, sw)
+	}
+	if got := s.ready(); got.Reason != ExecModeSwitchDraining || !strings.Contains(got.Message, "last-good Audit exec policy enforced") {
+		t.Fatalf("Ready %+v", got)
+	}
+}
+
+// Review round 15 #2: a failure that did not read the fence child (here a
+// retry skipped for the budget) keeps the last known unbound state: the
+// status still says every exec is denied now.
+func TestExecModeSwitchRollbackUnboundKeptOnUnreadFailure(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, rollbackPending: true, rollbackUnbound: true, rollbackCause: "unbound"}}
+	s.c.mu.Lock()
+	s.c.strictCensusDeadline = time.Now().Add(-time.Second)
+	s.c.retryRollback(t.Context(), key)
+	s.c.mu.Unlock()
+	if sw := s.c.execSwitches[key]; !sw.rollbackUnbound || sw.rollbackCause != errSwitchBudget.Error() {
+		t.Fatalf("switch %+v: want the unbound state kept", sw)
+	}
+	// A failure that read the child bound clears it.
+	s.fence.rollbackFails, s.fence.rollbackErr = 1, fmt.Errorf("%w: attestation failed", ErrExecFenceChildBound)
+	s.c.mu.Lock()
+	s.c.strictCensusDeadline = time.Time{}
+	s.c.retryRollback(t.Context(), key)
+	s.c.mu.Unlock()
+	if sw := s.c.execSwitches[key]; sw.rollbackUnbound {
+		t.Fatalf("switch %+v: a read bound child not cleared", sw)
 	}
 }

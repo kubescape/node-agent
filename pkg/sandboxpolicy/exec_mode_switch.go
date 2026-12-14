@@ -887,8 +887,11 @@ func (c *Controller) retryRollback(ctx context.Context, key string) {
 	if sw.rollbackEnded && c.now().Before(sw.rollbackNext) {
 		return // backing off: still pending, reported as such
 	}
-	if err := c.rollbackStrengthen(ctx, key); err != nil {
-		sw.rollbackCause, sw.rollbackUnbound = err.Error(), errors.Is(err, ErrExecFenceChildUnbound)
+	if err := c.rollbackStrengthen(ctx, key, false); err != nil {
+		sw.rollbackCause = err.Error()
+		if unbound, read := rollbackChildUnbound(err); read {
+			sw.rollbackUnbound = unbound
+		}
 		if sw.rollbackEnded {
 			sw = sw.backOff(c.now())
 		}
@@ -1313,7 +1316,7 @@ func (c *Controller) markStrictward(ctx context.Context, key string, b preparedE
 // rollbackStrengthen asks the fence to bind a child it strengthened for an
 // Audit to Strict switch back to the committed Audit route (nil: nothing to
 // do, or no fence).
-func (c *Controller) rollbackStrengthen(ctx context.Context, key string) error {
+func (c *Controller) rollbackStrengthen(ctx context.Context, key string, own bool) error {
 	if c.options.ExecFence == nil {
 		return nil
 	}
@@ -1321,11 +1324,22 @@ func (c *Controller) rollbackStrengthen(ctx context.Context, key string) error {
 	if !ok {
 		return errors.New("the exec restart fence cannot roll back a strengthened child")
 	}
-	// Under c.mu: the reconcile's switch budget bounds it with the census
-	// reads; past it the rollback stays pending and is retried next time.
-	budgetCtx, cancel, ok := c.switchBudget(ctx)
-	if !ok {
-		return errSwitchBudget
+	// Under c.mu. A retry of an earlier pending rollback shares the
+	// reconcile's switch budget with the census reads (past it the
+	// rollback stays pending, retried next time). The rollback right after
+	// this refresh's own refused publication (own) undoes this refresh's
+	// strengthen: never skipped for the budget, bounded by its own
+	// operation timeout (the publications of the reconcile, IG's drain
+	// waits included, run outside the budget's switch I/O).
+	var budgetCtx context.Context
+	var cancel context.CancelFunc
+	if own {
+		budgetCtx, cancel = context.WithTimeout(ctx, execSwitchBudget)
+	} else {
+		var ok bool
+		if budgetCtx, cancel, ok = c.switchBudget(ctx); !ok {
+			return errSwitchBudget
+		}
 	}
 	defer cancel()
 	return rollback.RollbackClassStrengthen(budgetCtx, c.bindings[key])
@@ -1412,8 +1426,11 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		// (the withdrawn route cannot attest Audit) the Strict child
 		// denies every exec: reported until the restart, never dropped.
 		if !sw.rollbackPending {
-			if rbErr := c.rollbackStrengthen(ctx, key); rbErr != nil {
-				sw.rollbackPending, sw.rollbackCause, sw.rollbackUnbound = true, rbErr.Error(), errors.Is(rbErr, ErrExecFenceChildUnbound)
+			if rbErr := c.rollbackStrengthen(ctx, key, true); rbErr != nil {
+				sw.rollbackPending, sw.rollbackCause = true, rbErr.Error()
+				if unbound, read := rollbackChildUnbound(rbErr); read {
+					sw.rollbackUnbound = unbound
+				}
 			}
 		}
 		if sw.rollbackPending {
@@ -1428,8 +1445,11 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		return backendErr
 	}
 	route := ""
-	if rbErr := c.rollbackStrengthen(ctx, key); rbErr != nil {
-		sw.rollbackPending, sw.rollbackCause, sw.rollbackUnbound = true, rbErr.Error(), errors.Is(rbErr, ErrExecFenceChildUnbound)
+	if rbErr := c.rollbackStrengthen(ctx, key, true); rbErr != nil {
+		sw.rollbackPending, sw.rollbackCause = true, rbErr.Error()
+		if unbound, read := rollbackChildUnbound(rbErr); read {
+			sw.rollbackUnbound = unbound
+		}
 		route = sw.rollbackRoute()
 	} else {
 		sw.rollbackPending, sw.rollbackCause, sw.rollbackUnbound = false, "", false
