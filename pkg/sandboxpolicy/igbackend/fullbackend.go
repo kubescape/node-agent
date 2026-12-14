@@ -921,19 +921,22 @@ func (b *FullBackend) backoffRetired(r *fullRecord) {
 	r.retryAt = now().Add(r.retryDelay)
 }
 
-// RetryRetired retries the stop of every retiring record whose withdrawal
-// committed: its instance is detached (Detached), as a committed cleanup
-// error leaves it, which keeps its reservation (FullBackendMaxBindings)
-// until the stop succeeds. The backend owns these records: they are
-// retried also after the caller forgot the binding (its container
-// exited), with backoff per record after any failed stop
-// (backoffRetired). A retirement that did not commit (the stop failed
-// before the route detached) is never stopped here: the route is still
-// live and its caller keeps it as last-good, also while exec is held, so
-// only the caller's next call retries it. A record locked by another
-// operation is skipped (that operation stops it), and so is one whose
-// binding's exec is held (held, the caller's census check): its stop runs
-// the native change guard, which refences. Failures go to onError. Each stop is bounded by the operation timeout.
+// RetryRetired retries the stop of every retiring record with no attached
+// route left that still holds something: a lease whose Close failed (after
+// the instance stopped, or after a failed Prepare or Start in a Replace
+// that never committed), or an instance that reports it is detached. Such
+// a record keeps its reservation (FullBackendMaxBindings) until the stop
+// succeeds. The backend owns these records: they are retried also after
+// the caller forgot the binding (its container exited), with backoff per
+// record after any failed stop (backoffRetired). A retirement whose
+// instance is still attached (the stop failed before the route detached)
+// is never stopped here: the route is still live and its caller keeps it
+// as last-good, also while exec is held, so only the caller's next call
+// retries it. A record locked by another operation is skipped (that
+// operation stops it), and so is one whose binding's exec is held (held,
+// the caller's census check): its stop runs the native change guard,
+// which refences. Failures go to onError. Each stop is bounded by the
+// operation timeout.
 func (b *FullBackend) RetryRetired(ctx context.Context, held func(sandboxpolicy.Binding) bool) {
 	now := time.Now
 	if b.now != nil {
@@ -962,7 +965,10 @@ func (b *FullBackend) RetryRetired(ctx context.Context, held func(sandboxpolicy.
 		b.mu.Lock()
 		current := !b.closed && b.records[d.k] == d.r
 		b.mu.Unlock()
-		if !current || !d.r.retiring || d.r.instance == nil || !d.r.instance.Detached() || (held != nil && held(d.r.binding)) {
+		// No attached route left: a lease only (the instance stopped, or
+		// never started), or an instance that reports it is detached.
+		attached := d.r.instance != nil && !d.r.instance.Detached()
+		if !current || !d.r.retiring || attached || (d.r.instance == nil && d.r.lease == nil) || (held != nil && held(d.r.binding)) {
 			d.r.mu.Unlock()
 			continue
 		}

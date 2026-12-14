@@ -1281,8 +1281,9 @@ func (s *SectionBackend) RetryExecCleanups(ctx context.Context, held func(Bindin
 }
 
 // RetiredRetrier is an exec backend that owns the retry of its withdrawn
-// records whose cleanup failed (igbackend.FullBackend: a detached instance
-// keeps its reservation until its stop succeeds), also after the section
+// records whose cleanup failed (igbackend.FullBackend: a record with no
+// attached route left, such as a lease whose Close failed, keeps its
+// reservation until its stop succeeds), also after the section
 // backend forgot the binding. RetryExecCleanups calls it once per sweep,
 // with the sweep's held check: a record of a held binding is not stopped.
 // It reports its own failures.
