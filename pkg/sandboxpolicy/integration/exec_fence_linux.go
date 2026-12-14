@@ -1526,6 +1526,9 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 	}
 	ref, err := m.kernel.MoveChild(expectedPod, v.child, generation)
 	if err != nil {
+		// The committed route is Strict: a Strict child is no longer this
+		// switch's strengthen to roll back or release.
+		m.clearStrengthened(key)
 		return errors.Join(err, m.refence(b))
 	}
 	m.pods[v.pod] = ref
@@ -1647,6 +1650,9 @@ func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandbo
 	}
 	strict, unbound, err := m.rollbackChild(v)
 	if err != nil || !strict {
+		if err == nil {
+			m.clearStrengthened(key) // read not Strict: nothing strengthened
+		}
 		m.mu.Unlock()
 		return err
 	}
@@ -1820,7 +1826,18 @@ func (m *ExecFenceManager) commitClassWeaken(key uint64, v fenceBinding, pod rf.
 	if native := m.native[key]; native != nil {
 		native.class = rf.Audit
 	}
+	m.clearStrengthened(key)
 	return nil
+}
+
+// clearStrengthened: the child is no longer one this agent strengthened for
+// an Audit to Strict switch (its receipt, and strengthenedGone). Callers
+// hold m.mu.
+func (m *ExecFenceManager) clearStrengthened(key uint64) {
+	if r := m.native[key]; r != nil {
+		r.strengthened = false
+	}
+	delete(m.strengthenedGone, key)
 }
 
 func (m *ExecFenceManager) withdrawal(b sandboxpolicy.Binding) (uint64, fenceBinding, bool, error) {

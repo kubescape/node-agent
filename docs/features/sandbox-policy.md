@@ -700,7 +700,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   message counts the bindings and sums the live tainted processes, the
   untracked tasks and whether the route has lasting Audit history (IG's
   sticky history), within 512 runes. Unknown (`CensusUnavailable`): a census could not be
-  read. True (`NoAuditHistory`): every census read no history, and the
+  read, or read no history (an unstamped census with nothing else
+  counted; gauge `unknown`, never ineligible). True (`NoAuditHistory`): every census read no history, and the
   switch did not commit for another cause (a drain, a refusal). It is
   never True on a failed census. When IG's own census at the commit
   refuses the switch, its counts replace the read made before the
@@ -2084,10 +2085,17 @@ switch after a hold does not judge them again (see
   counted the same way: the plain binding keeps its last-good Audit route
   ("could not be read", not counted as a restart), the held binding keeps
   its allow-all hold (not eligible this refresh), both
-  `ExecModeSwitching`, retried at the next refresh. Only a stamped census whose
+  `ExecModeSwitching`, retried at the next refresh. A census read error
+  (an IG timeout, the spent switch budget, no committed route to census)
+  is mapped the same way on every path (`censusUnread`): the plain
+  binding, the held binding in `holdExec` and `markStrictward`, and a
+  binding with a pending rollback, whose rollback state carries the
+  "could not be read" cause instead of a second, last-good Audit part. The
+  could-not-be-read state names the route the binding has (the held
+  allow-all hold, an unconfirmed route, or the last-good Audit route).
+  Only a stamped census whose
   counts agree with IG's verdict keeps the lasting history (read once,
-  then claimed without its live counts). Any of them, or a census read
-  error, keeps the last-good Audit
+  then claimed without its live counts). Any of them keeps the last-good Audit
   route: no intent, nothing strengthened, Ready False with reason
   `ExecModeSwitchRestartRequired` and the counts ("Audit to Strict not
   applied: the container has Audit history (...); restart the container to
@@ -2162,9 +2170,18 @@ switch after a hold does not judge them again (see
   rollback right after the refresh's own refused publication undoes that
   refresh's strengthen: it is not charged to that budget (the budget also
   spans the publications, IG's drain waits included), but the own
-  rollbacks of a refresh share their own cap of 10 s, each at most 5 s.
-  Past the cap one stays pending, reported with the rollback wording, and
-  the next refresh's retry runs it first, before any census.
+  rollbacks of a refresh share their own cap of 10 s of rollback time
+  (their summed durations, not the wall clock of the publications between
+  them), each at most 5 s. Past the cap the fence is still asked, with a
+  context already ended: a child it never strengthened (the publication
+  was refused before `BeforeNativeClassChange`) needs no rollback and
+  keeps its kept-Audit claim; a strengthened one stays pending, reported
+  with the rollback wording, and the next refresh's retry runs it first,
+  before any census. The fence's mark that it strengthened a child goes
+  with the strengthen: a rollback that reads the child no longer Strict, a
+  committed switch whose move failed (refenced, its route Strict) and a
+  committed Strict to Audit weaken all clear it, so an ended custody of
+  such a route is not `ErrExecFenceRouteGone`.
   Whether the child is unbound (every exec denied now) changes only when
   the fence read the child (`ErrExecFenceChildUnbound`,
   `ErrExecFenceChildBound`); a failure that did not read it keeps the

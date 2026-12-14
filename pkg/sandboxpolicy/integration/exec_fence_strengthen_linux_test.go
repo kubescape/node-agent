@@ -18,6 +18,35 @@ type strengthenFenceFake struct {
 	*weakenFenceFake
 	strengthenErr error
 	strengthened  []rf.ChildRef
+	// moveErr fails MoveChild only.
+	moveErr error
+}
+
+func (f *strengthenFenceFake) MoveChild(p rf.PodRef, c rf.ChildRef, g uint64) (rf.PodRef, error) {
+	if f.moveErr != nil {
+		return rf.PodRef{}, f.moveErr
+	}
+	return f.weakenFenceFake.MoveChild(p, c, g)
+}
+
+// checkStrengthenedStrict: a receipt (or a gone route) marked strengthened
+// names a child the fake kernel holds Strict (review round 21 #6).
+func (f *strengthenFenceFake) checkStrengthenedStrict(t *testing.T, m *ExecFenceManager, b sandboxpolicy.Binding) {
+	t.Helper()
+	key := fenceBindingID(b)
+	marked := m.strengthenedGone[key]
+	if r := m.native[key]; r != nil && r.strengthened {
+		marked = true
+	}
+	if !marked {
+		return
+	}
+	for _, c := range f.state.Children {
+		if c.Mode == rf.Strict {
+			return
+		}
+	}
+	t.Fatalf("strengthened marked, children %+v: none Strict", f.state.Children)
 }
 
 func (f *strengthenFenceFake) StrengthenChild(p rf.PodRef, c rf.ChildRef) (rf.PodRef, error) {
@@ -509,4 +538,66 @@ func TestExecFenceReleaseStrictChildNoExec(t *testing.T) {
 	if !m.StrictChildReleased(t.Context(), b) {
 		t.Fatalf("no-exec child Off after the census: want released, binding %+v", m.bindings[fenceBindingID(b)])
 	}
+}
+
+// Review round 21 #6: the strengthened mark goes with the strengthen. A
+// rollback that reads the child no longer Strict, and a committed Strict
+// switch whose MoveChild failed (refenced), leave no child of this switch
+// to roll back or release: the mark is cleared, so an ended custody leaves
+// no strengthenedGone and a later rollback is not ErrExecFenceRouteGone.
+// Before, both kept it.
+func TestExecFenceStrengthenedClearedWithTheStrengthen(t *testing.T) {
+	strengthen := func(t *testing.T) (*ExecFenceManager, *strengthenFenceFake, sandboxpolicy.Binding) {
+		m, f, b, _ := liveAuditSwitchFence(t)
+		strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: strictSwitchPlan("s1"), Known: true, Scope: true, MayStrict: true}
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.BeforeReplace(t.Context(), b, "s1"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.BeforeNativeClassChange(t.Context(), b, "s1"); err != nil {
+			t.Fatal(err)
+		}
+		if !m.native[fenceBindingID(b)].strengthened {
+			t.Fatal("not marked strengthened")
+		}
+		return m, f, b
+	}
+	ended := func(t *testing.T, m *ExecFenceManager, b sandboxpolicy.Binding) {
+		t.Helper()
+		key := fenceBindingID(b)
+		if r := m.native[key]; r != nil {
+			if r.strengthened {
+				t.Fatal("strengthened mark kept")
+			}
+			m.endNativeCustody(key, r)
+		}
+		if m.strengthenedGone[key] {
+			t.Fatal("custody ended as strengthened")
+		}
+		if err := m.RollbackClassStrengthen(t.Context(), b); errors.Is(err, sandboxpolicy.ErrExecFenceRouteGone) {
+			t.Fatalf("rollback: %v, want no route-gone for a child not strengthened", err)
+		}
+	}
+	t.Run("rollback reads not Strict", func(t *testing.T) {
+		m, f, b := strengthen(t)
+		f.state.Children[0].Mode = rf.Audit // weakened outside this switch
+		if err := m.RollbackClassStrengthen(t.Context(), b); err != nil {
+			t.Fatal(err)
+		}
+		f.checkStrengthenedStrict(t, m, b)
+		ended(t, m, b)
+	})
+	t.Run("move fails after commit", func(t *testing.T) {
+		m, f, b := strengthen(t)
+		m.NativeCommitted(b, false)
+		m.SetAttester(&auditAttester{moveGeneration: 6})
+		f.moveErr = errors.New("move failed")
+		if err := m.VerifyAndMove(t.Context(), b, "s1"); err == nil {
+			t.Fatal("VerifyAndMove: want the move failure")
+		}
+		f.checkStrengthenedStrict(t, m, b)
+		ended(t, m, b)
+	})
 }

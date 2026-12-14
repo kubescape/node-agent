@@ -651,6 +651,19 @@ func TestInvariants(t *testing.T) {
 			_ = w.c.Refresh(t.Context(), discover(binding()))
 			return w
 		}},
+		// Review round 21 #1: a pending rollback (unbound: deny-all), then a
+		// pre-publish census that reads no history (unstamped): the unread
+		// cause goes into the rollback state, never a last-good Audit part.
+		{"to strict/rollback pending, then an unstamped census", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			key := bindingKey(s.b)
+			s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, execRollback: execRollback{rollbackPending: true, rollbackUnbound: true, rollbackCause: "unbound"}}}
+			s.fence.strict[key] = true
+			s.fence.rollbackFails, s.fence.rollbackErr = 100, fmt.Errorf("%w: route not protected", ErrExecFenceChildUnbound)
+			s.routes.census = ExecStrictCensus{Unstamped: true}
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			return w
+		}},
 		{"to strict/rollback pending then over the policy cap", func(t *testing.T) *invWorld {
 			w, s := invStrict(t)
 			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 100
@@ -777,6 +790,16 @@ func invHeld(t *testing.T, drain bool) *invWorld {
 }
 
 func checkInvariants(t *testing.T, w *invWorld) {
+	// Review round 21 #1: never a last-good Audit claim next to the
+	// deny-all wording.
+	for _, uid := range w.uids {
+		if r := w.writer.reports[uid]; r != nil && len(r.Status.Conditions) > 0 {
+			msg := r.Status.Conditions[0].Message + " " + r.Status.Error // a cut part is in the error
+			if strings.Contains(msg, "last-good Audit exec policy enforced") && strings.Contains(msg, "every exec in it is denied now") {
+				t.Errorf("R4: %s claims the last-good Audit route next to every exec denied: %q", uid, msg)
+			}
+		}
+	}
 	// R1: no weaken (a rollback) or release of the strengthened child
 	// while a switch to Strict has an unknown outcome (IG may commit
 	// Strict on the route).

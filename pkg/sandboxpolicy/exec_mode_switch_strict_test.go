@@ -106,6 +106,9 @@ type strictFence struct {
 	// rollbackHangs: the rollback blocks until its context ends (at most
 	// 2s, a hung attestation).
 	rollbackHangs bool
+	// notStrictNil: a child that is not Strict is nil before the context
+	// is read, as the fence's nothing-to-roll-back paths.
+	notStrictNil bool
 	// c, whileUnknown: rollbacks and releases asked while the binding's
 	// switch to Strict had an unknown outcome (R1: never).
 	c            *Controller
@@ -123,6 +126,12 @@ func (f *strictFence) ClassStrengthenSupported() bool { return f.strengthen }
 func (f *strictFence) RollbackClassStrengthen(ctx context.Context, b Binding) error {
 	f.noteUnknown(b)
 	f.rollbacks++
+	if f.notStrictNil && !f.strict[bindingKey(b)] {
+		return nil // as the fence: nothing strengthened, ctx never read
+	}
+	if err := ctx.Err(); err != nil {
+		return err // the fence's lease and attestation read ctx
+	}
 	if f.rollbackHangs {
 		select {
 		case <-ctx.Done():
@@ -253,8 +262,8 @@ func TestExecModeSwitchAuditToStrictIneligibleThenClears(t *testing.T) {
 	}
 }
 
-// A census that cannot be read is never eligible: no intent, the
-// restart-required refusal says the history could not be read, and the
+// A census that cannot be read is never eligible: no intent, the refusal
+// says the history could not be read (retried, no restart), and the
 // eligibility condition is Unknown (never True on an error).
 func TestExecModeSwitchAuditToStrictCensusUnreadable(t *testing.T) {
 	s := strictSetup(t)
@@ -263,7 +272,9 @@ func TestExecModeSwitchAuditToStrictCensusUnreadable(t *testing.T) {
 	if s.routes.toStrict != 0 {
 		t.Fatal("switched on an unreadable census")
 	}
-	if got := s.ready(); got.Reason != ExecModeSwitchRestartRequired || !strings.Contains(got.Message, "could not be read") {
+	// Review round 21 #3: a read error is ExecModeSwitching, retried,
+	// never a restart (no history was read).
+	if got := s.ready(); got.Reason != ExecModeSwitching || !strings.Contains(got.Message, "could not be read") || strings.Contains(got.Message, "restart") {
 		t.Fatalf("Ready %+v", got)
 	}
 	if cond, ok := s.condition(ExecStrictEligible); !ok || cond.Status != metav1.ConditionUnknown {
@@ -1332,7 +1343,9 @@ func TestExecModeSwitchOwnRollbackCap(t *testing.T) {
 		b.ContainerID = fmt.Sprintf("c-%d", i)
 		keys = append(keys, bindingKey(b))
 		s.c.bindings[bindingKey(b)] = b
+		s.fence.strict[bindingKey(b)] = true
 	}
+	s.fence.notStrictNil = true
 	s.c.mu.Lock()
 	s.c.resetStrictEligibility(false)
 	start := time.Now()
@@ -1345,8 +1358,8 @@ func TestExecModeSwitchOwnRollbackCap(t *testing.T) {
 	if took > 500*time.Millisecond {
 		t.Fatalf("own rollbacks held c.mu %v, want about the cap (100ms)", took)
 	}
-	if s.fence.rollbacks < 2 || s.fence.rollbacks >= len(keys) {
-		t.Fatalf("rollbacks run %d of %d, want the first ones only", s.fence.rollbacks, len(keys))
+	if errors.Is(errs[0], errSwitchBudget) || errors.Is(errs[1], errSwitchBudget) {
+		t.Fatalf("own rollbacks %v, want the first two run (the cap is two budgets of rollback time)", errs)
 	}
 	if !errors.Is(errs[len(errs)-1], errSwitchBudget) {
 		t.Fatalf("last own rollback: %v, want pending past the cap", errs[len(errs)-1])
@@ -1491,9 +1504,15 @@ func TestExecModeSwitchUnstampedCensusBeforePublish(t *testing.T) {
 	}
 	t.Run("plain", func(t *testing.T) {
 		s := strictSetup(t)
+		metrics := &gaugeMetrics{switchMetrics: s.metrics}
+		s.c.options.ExecModeSwitchMetrics = metrics
 		s.routes.census = ExecStrictCensus{Unstamped: true}
 		_ = s.c.Refresh(t.Context(), discover(s.b))
 		got := s.ready()
+		// Review round 21 #5: no history read is unknown, never ineligible.
+		if cond, ok := s.condition(ExecStrictEligible); !ok || cond.Status != metav1.ConditionUnknown || cond.Reason != "CensusUnavailable" || metrics.last() != [2]int{0, 1} {
+			t.Fatalf("ExecStrictEligible %+v %v, gauge %v: want Unknown/CensusUnavailable, (0, 1)", cond, ok, metrics.last())
+		}
 		noClaims(t, "unstamped", got, s.writer.reports["exec"].Status.Error)
 		if !strings.Contains(got.Message, "last-good Audit exec polic") || s.routes.class[bindingKey(s.b)] != "audit" {
 			t.Fatalf("Ready %+v, route %q: want the last-good Audit route kept", got, s.routes.class[bindingKey(s.b)])
@@ -1517,4 +1536,63 @@ func TestExecModeSwitchUnstampedCensusBeforePublish(t *testing.T) {
 			t.Fatalf("Ready %+v, want the hold named", got)
 		}
 	})
+}
+
+// Review round 21 #3: a census read error on a held binding (holdExec) is
+// ExecModeSwitching with the could-not-be-read cause, the hold kept, never
+// a restart. Before, it was ExecModeSwitchRestartRequired.
+func TestExecModeSwitchHeldCensusReadError(t *testing.T) {
+	c, routes, _, writer, _, b := heldAuditSetup(t)
+	routes.censusErr = errors.New("census: IG timeout")
+	_ = c.Refresh(t.Context(), discover(b))
+	if h, held := c.execHolds[bindingKey(b)]; !held || h.end != execHoldActive {
+		t.Fatalf("hold %+v %v, want kept", h, held)
+	}
+	got := writer.reports["exec-2"].Status.Conditions[0]
+	if got.Reason != ExecModeSwitching || !strings.Contains(got.Message, "could not be read") || strings.Contains(got.Message, "restart") || !strings.Contains(got.Message, "held allow-all") {
+		t.Fatalf("Ready %+v", got)
+	}
+}
+
+// Review round 21 #2: past the own-rollback cap, a binding whose child was
+// never strengthened (refused before BeforeNativeClassChange) is nil, not
+// errSwitchBudget: it is not marked pending and keeps its true kept-Audit
+// claim. The cap counts rollback time, not the wall clock between them.
+func TestExecModeSwitchOwnRollbackCapNotStrengthened(t *testing.T) {
+	s := strictSetup(t)
+	s.c.strictCensusBudget = 50 * time.Millisecond
+	s.fence.notStrictNil = true
+	key := func(id string) string {
+		b := s.b
+		b.ContainerID = id
+		s.c.bindings[bindingKey(b)] = b
+		return bindingKey(b)
+	}
+	hung, plain := []string{key("h-0"), key("h-1")}, key("plain")
+	s.c.mu.Lock()
+	defer s.c.mu.Unlock()
+	s.c.resetStrictEligibility(false)
+	s.fence.rollbackHangs = true
+	for _, k := range hung { // two hung rollbacks spend the cap
+		s.fence.strict[k] = true
+		_ = s.c.rollbackStrengthen(t.Context(), k, true)
+	}
+	s.fence.rollbackHangs = false
+	if err := s.c.rollbackStrengthen(t.Context(), plain, true); err != nil {
+		t.Fatalf("not strengthened, past the cap: %v, want nil", err)
+	}
+	s.fence.strict[plain] = true
+	if err := s.c.rollbackStrengthen(t.Context(), plain, true); !errors.Is(err, errSwitchBudget) || !s.fence.strict[plain] {
+		t.Fatalf("strengthened, past the cap: %v, want errSwitchBudget, kept Strict", err)
+	}
+	// Wall clock that is not rollback time does not spend the cap.
+	s.c.resetStrictEligibility(false)
+	if err := s.c.rollbackStrengthen(t.Context(), plain, true); err != nil {
+		t.Fatalf("first own rollback: %v", err)
+	}
+	s.fence.strict[plain] = true
+	time.Sleep(3 * s.c.strictCensusBudget) // publications between rollbacks
+	if err := s.c.rollbackStrengthen(t.Context(), plain, true); err != nil || s.fence.strict[plain] {
+		t.Fatalf("after idle wall clock: %v strict %v, want rolled back", err, s.fence.strict[plain])
+	}
 }

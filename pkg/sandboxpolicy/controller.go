@@ -253,10 +253,10 @@ type Controller struct {
 	// execSwitchBudget).
 	strictCensusDeadline time.Time
 	strictCensusBudget   time.Duration
-	// ownRollbackDeadline caps this reconcile's own rollbacks (the
-	// rollback right after a refused publication) under c.mu: twice the
-	// switch budget in all, kept apart from it; reset with it.
-	ownRollbackDeadline time.Time
+	// ownRollbackSpent is the time this reconcile's own rollbacks (the
+	// rollback right after a refused publication) took under c.mu, capped
+	// at twice the switch budget in all, kept apart from it; reset with it.
+	ownRollbackSpent time.Duration
 	// rollbackRetried: the pending rollbacks retried in this reconcile
 	// (attemptRollback), one attempt each; reset with the deadlines.
 	rollbackRetried map[string]bool

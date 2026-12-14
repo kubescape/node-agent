@@ -83,7 +83,7 @@ type strictCensusRead struct {
 // writes the new ones (a scrape in between never reads a false 0). Callers
 // hold c.mu.
 func (c *Controller) resetStrictEligibility(zeroGauge bool) {
-	c.strictCensusReads, c.strictEligible, c.strictCensusDeadline, c.ownRollbackDeadline, c.rollbackRetried = nil, nil, time.Time{}, time.Time{}, nil
+	c.strictCensusReads, c.strictEligible, c.strictCensusDeadline, c.ownRollbackSpent, c.rollbackRetried = nil, nil, time.Time{}, 0, nil
 	if !zeroGauge {
 		return
 	}
@@ -141,6 +141,10 @@ func (c *Controller) refreshStrictEligibility() {
 		switch {
 		case read.err != nil:
 			entry.cause = read.err.Error()
+			unknown++
+		case read.census.unreadOnly():
+			// No history read (unstamped): unknown, never ineligible.
+			entry.census, entry.cause = nil, execHistoryUnreadCause
 			unknown++
 		case !read.census.Eligible():
 			ineligible++

@@ -822,11 +822,20 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 		// last-good Audit route serves) with the "could not be read"
 		// cause, not counted as a restart; the switch is stated as
 		// ExecModeSwitching, retried at the next refresh.
+		// A pending rollback states it (the child Strict): the unread
+		// cause goes into the rollback state, never a separate last-good
+		// Audit part next to it.
 		if !rollback.rollbackPending {
 			markKeepsAuditUnread(backendErr)
+			b.strictRefused, b.strictUnread = false, false
+			route := ""
+			if b.held != nil {
+				route = routeHeld
+			} else if errors.As(backendErr, new(*protectionError)) || b.hasOld && b.old.protectionUnconfirmed {
+				route = routeUnconfirmed
+			}
+			return errors.Join(c.execSwitchOutcome(ctx, key, b, exec, backendErr), execHistoryUnreadState(route))
 		}
-		b.strictRefused, b.strictUnread = false, false
-		return errors.Join(c.execSwitchOutcome(ctx, key, b, exec, backendErr), execHistoryUnreadState(""))
 	}
 	if b.strictRefused {
 		if !rollback.rollbackPending {
@@ -878,7 +887,12 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 	// failed again: the fence keeps the child Strict (fail-closed). A
 	// census refusal in this refresh names the Audit history too.
 	state := &execModeSwitchState{reason: rollback.rollbackReason(), toStrict: true, route: rollback.rollbackRoute(), cause: rollback.rollbackCause}
-	if b.strictRefused {
+	switch {
+	case b.strictUnread:
+		// No history read: the rollback's state with the unread cause,
+		// never a restart for history.
+		state.cause = strings.Join(slices.DeleteFunc([]string{state.cause, execHistoryUnreadCause}, func(s string) bool { return s == "" }), "; ")
+	case b.strictRefused:
 		state.reason, state.census = ExecModeSwitchRestartRequired, b.strictCensus
 	}
 	return switchState(err, state)
@@ -1481,7 +1495,16 @@ func execHistoryUnreadState(route string) *execModeSwitchState {
 }
 
 // execHistoryUnreadCause: an unstamped census with nothing else counted.
-const execHistoryUnreadCause = "the route's Audit history could not be read (IG's history cell is not this route's), retried at the next refresh"
+const execHistoryUnreadCause = "the route's Audit history could not be read (a census read error, or IG's history cell is not this route's), retried at the next refresh"
+
+// censusUnread: a class-change census that read no history: a read error
+// (an IG timeout, the switch budget, no committed route) or an unstamped
+// census with nothing else counted. Every census path maps it the same
+// way: ExecModeSwitching with execHistoryUnreadCause, retried, never a
+// restart or a history claim.
+func censusUnread(census *ExecStrictCensus, err error) bool {
+	return err != nil || census == nil || census.unreadOnly()
+}
 
 // unreadOnly: the census refused only because it is unstamped (IG's
 // history cell belongs to another incarnation): no history is known, so
@@ -1566,16 +1589,14 @@ func (c *Controller) markStrictward(ctx context.Context, key string, b preparedE
 			b.plan = withoutExec(b.plan)
 			b = withHeld(key, b, h)
 			b.holdRefusal = &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, census: census, route: routeHeld}
-			if err == nil && census.unreadOnly() {
+			if censusUnread(census, err) {
 				b.holdRefusal = execHistoryUnreadState(routeHeld)
 			}
 			return b
 		}
-		b.strictRefused, b.strictCensus = true, census
+		b.strictRefused, b.strictCensus, b.strictUnread = true, census, censusUnread(census, err)
 		if err != nil {
 			b.strictCensus = nil
-		} else if census.unreadOnly() {
-			b.strictUnread = true
 		}
 		return b
 	}
@@ -1607,8 +1628,12 @@ func (c *Controller) rollbackStrengthen(ctx context.Context, key string, own boo
 	// strengthen: not charged to the switch budget (the publications of
 	// the reconcile, IG's drain waits included, run outside it), but all
 	// own rollbacks of a reconcile share their own cap, twice the switch
-	// budget, each at most one budget. Past the cap it stays pending
-	// (errSwitchBudget): the next refresh's retryRollback runs it first.
+	// budget of rollback time (their summed durations, never the wall
+	// clock the publications between them took), each at most one budget.
+	// Past the cap the fence is still asked, with a context already ended:
+	// a child it never strengthened is nil (its kept Audit claim stays
+	// true); a strengthened one stays pending (errSwitchBudget), and the
+	// next refresh's retryRollback runs it first.
 	var budgetCtx context.Context
 	var cancel context.CancelFunc
 	if own {
@@ -1616,18 +1641,19 @@ func (c *Controller) rollbackStrengthen(ctx context.Context, key string, own boo
 		if budget <= 0 {
 			budget = execSwitchBudget
 		}
-		now := time.Now()
-		if c.ownRollbackDeadline.IsZero() {
-			c.ownRollbackDeadline = now.Add(2 * budget)
+		left := min(budget, 2*budget-c.ownRollbackSpent)
+		if left <= 0 {
+			spentCtx, cancelSpent := context.WithCancelCause(ctx)
+			cancelSpent(errSwitchBudget)
+			err := rollback.RollbackClassStrengthen(spentCtx, c.bindings[key])
+			if err != nil {
+				err = fmt.Errorf("%w: %w", errSwitchBudget, err)
+			}
+			return err
 		}
-		if !now.Before(c.ownRollbackDeadline) {
-			return errSwitchBudget
-		}
-		deadline := now.Add(budget)
-		if c.ownRollbackDeadline.Before(deadline) {
-			deadline = c.ownRollbackDeadline
-		}
-		budgetCtx, cancel = context.WithDeadline(ctx, deadline)
+		start := time.Now()
+		defer func() { c.ownRollbackSpent += time.Since(start) }()
+		budgetCtx, cancel = context.WithTimeout(ctx, left)
 	} else {
 		var ok bool
 		if budgetCtx, cancel, ok = c.switchBudget(ctx); !ok {
