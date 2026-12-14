@@ -2,7 +2,7 @@
 
 The exec root contract ([Workload root contract](sandbox-policy.md#workload-root-contract))
 and IG's adoption refusals are proven on real containerd CRI pods by three
-opt-in tests in `pkg/sandboxpolicy/igbackend`, the exec binding hold by a fourth, and the live exec mode switch on the restart fence by a fifth (`pkg/sandboxpolicy/integration`). They run as root, load BPF LSM
+opt-in tests in `pkg/sandboxpolicy/igbackend`, the exec binding hold by a fourth, and the live exec mode switch on the restart fence by a fifth (`pkg/sandboxpolicy/integration`). The live exec mode switch (Strict -> Audit, release A) and its cleanup have five more: four in `igbackend` and one in `integration` (table below). They run as root, load BPF LSM
 programs and create pods: use a throwaway VM, never a shared host.
 
 | Test | Proves |
@@ -12,6 +12,11 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecSlotRecycleE2EKernel` | refused adoptions (`fork`: `AdoptionIdentity`, `userns`: `AdoptionUserNamespaceNotHost`) free their slot once removed |
 | `TestExecFenceSwitchKernel` (package `integration`) | the live exec mode switch on the real exec restart fence: `CommitClassWeaken` after the Audit commit, and an agent killed between the commit and the weaken |
 | `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a held Strict route whose policy comes back Audit switches in place, a held Audit route whose policy comes back Strict or an expired hold withdraws with no EPERM window; and the live exec mode switch (case `switch`) |
+| `TestExecSwitchDrainE2EKernel` | a Strict -> Audit switch while a task is blocked inside its exec (ptrace exec stop, or a held FUSE read): refused with `ExecModeSwitchDraining` (Ready False), last-good Strict still enforced; the next refresh after the release commits |
+| `TestExecSwitchForkAfterFlipE2EKernel` | K2: a child and a grandchild forked under Strict exec the denied path after the switch: allowed, would-deny verdicts of the new generation |
+| `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding or IG slot left per cycle |
+| `TestExecRetryRetiredE2EKernel` | #1287 against the real shared engine: a retiring lease-only record whose lease Close fails once is skipped while held and before its backoff, then retried and released by `RetryExecCleanups` |
+| `TestExecCleanupGoneRealCgroupfs` (package `integration`) | #1287's exec cleanup gone proof on the host's cgroup v2 hierarchy: live, missing path with a live ID, removed, and path reused by a new cgroup ID |
 
 Measured on Debian 13 (6.12, containerd 1.7, runc 1.1) and Ubuntu 26.04
 (7.0, containerd 2.2, runc 1.4).
@@ -41,7 +46,8 @@ Measured on Debian 13 (6.12, containerd 1.7, runc 1.1) and Ubuntu 26.04
   `make "$HOME/.cache/node-agent/product-images/$(make -s ig-product-commit).tar"`.
   Unpack it on the guest: `mkdir product-layout && tar -C product-layout -xf <commit>.tar`.
 - `pkg/sandboxpolicy/igbackend/testdata/kernel-e2e/pods.sh`: creates and
-  removes the pods (kinds `serve`, `blind`, `fork`, `userns`, `chroot`,
+  removes the pods (kinds `serve` (with the switch tests' `hold`, `fuse`,
+  `k2`, `births` and `stop` commands), `blind`, `fork`, `userns`, `chroot`,
   `userns-pre`, `chroot-pre`; see its header). `create` returns once the
   init reached its starting state (its control FIFO, or its final `sleep`),
   and removes the pod if it does not within 60 s; `remove` matches the exact
@@ -190,9 +196,126 @@ NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 FENCE_PROVISION_BIN=$PWD/fence-provision F
 Measured on AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3.7, runc 1.4.3),
 IG `4a2729b5`.
 
+## Live exec mode switch tests
+
+In `pkg/sandboxpolicy/igbackend` (common environment above). Each test
+creates its own `serve` pods with `pods.sh` (`IG_EXEC_E2E_PODS`) and removes
+them at the end; the policy denies `/tmp/x/true` in namespace `rc`.
+
+### Blocked-exec drain (`TestExecSwitchDrainE2EKernel`)
+
+```sh
+IG_EXEC_E2E_DRAIN_CASE=ptrace ./igbackend.test -test.run '^TestExecSwitchDrainE2EKernel$' -test.v -test.count=1
+IG_EXEC_E2E_DRAIN_CASE=fuse   ./igbackend.test -test.run '^TestExecSwitchDrainE2EKernel$' -test.v -test.count=1
+```
+
+Both cases hold a task between IG's `bprm_check_security` claim and the
+end of `bprm_execve`:
+
+- `ptrace`: the pod's `hold` child is seized with `PTRACE_O_TRACEEXEC` and
+  stops at its exec event. Needs `kernel.yama.ptrace_scope` below 3.
+- `fuse`: the test mounts a one-file FUSE file system (direct I/O) at
+  `/tmp/f` in the pod's mount namespace. A child execs `/tmp/f/true`, and
+  the read of its program headers is held. Needs `/dev/fuse`.
+
+Expected while the task is held: two refreshes, each refused with
+`ExecModeSwitchDraining` (wrapping IG's `ErrSharedRevisionDraining`, after
+the drain timeout). Ready is False with that reason, and the denied path
+still gets EPERM with a deny verdict of generation 1. After the release,
+the next refresh commits: Ready True, with would-deny verdicts of
+generation 2.
+
+### Fork after the flip (`TestExecSwitchForkAfterFlipE2EKernel`)
+
+```sh
+IG_EXEC_E2E_K2=1 ./igbackend.test -test.run '^TestExecSwitchForkAfterFlipE2EKernel$' -test.v -test.count=1
+```
+
+The pod's `k2` command forks a child, and the child forks a grandchild.
+Neither execs before the switch. After the switch, both exec the denied
+path. Expected: `k2 deny rc=0`, `k2g deny rc=0`, and exactly two verdicts,
+both would-deny of the policy at generation 2.
+
+### Switch soak (`TestExecSwitchSoakE2EKernel`)
+
+```sh
+IG_EXEC_E2E_SOAK=10m ./igbackend.test -test.run '^TestExecSwitchSoakE2EKernel$' -test.v -test.count=1 -test.timeout 30m
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `IG_EXEC_E2E_SOAK` | (required) | duration |
+| `IG_EXEC_E2E_SOAK_PODS` | 2 | pods per cycle (g19pkg128 binds 2) |
+| `IG_EXEC_E2E_SOAK_LOOPS` | 1 | births loops per pod |
+| `IG_EXEC_E2E_SOAK_SLEEP` | 0.004 | seconds between turns |
+| `IG_EXEC_E2E_SOAK_RATE` | 400 | births/s the run must reach (90%) |
+| `IG_EXEC_E2E_SOAK_PHASE` | 3s | time in each mode |
+
+Each cycle goes through these steps:
+
+1. Create the pods and a Strict policy with a new UID, and bind them.
+2. Start the births loops (`pods.sh` `births`).
+3. Switch the policy to Audit in place. A Draining refresh is retried up to
+   5 times and counted.
+4. Stop the loops, then remove the pods and the policy.
+
+Release A switches only toward Audit, so each cycle returns to Strict by
+re-creating the pods and the policy. Each cycle checks:
+
+- no allowed exec or fork fails;
+- deny verdicts of generation 1 and would-deny verdicts of generation 2;
+- no engine instance, backend record or IG slot is left.
+
+At the end, the run checks that IG's fail-closed witness, root barrier and
+exec mapping counters did not move, that no verdict failed to decode, and
+the births rate. The profile has 4 policy objects, so a leak of one
+object per cycle stops the run within 4 cycles.
+
+### Withdrawn record retry (`TestExecRetryRetiredE2EKernel`)
+
+```sh
+IG_EXEC_E2E_RETRY=1 ./igbackend.test -test.run '^TestExecRetryRetiredE2EKernel$' -test.v -test.count=1
+```
+
+Backend A binds one pod. Backend B, on the same engine, binds the same
+container: the engine refuses (`cgroup ... is already bound`), and B's
+lease Close fails once (an injected wrapper). The test drives
+`SectionBackend.RetryExecCleanups` on B's clock and expects these lease
+Close counts and states:
+
+| Sweep | Lease Close calls | State after |
+| --- | --- | --- |
+| held | 1 | record kept |
+| unheld, before the 10 s backoff | 1 | record kept |
+| held, after the backoff | 1 | record kept |
+| unheld, after the backoff | 2 | record and source lease released |
+
+A's route stays enforced throughout.
+
+A WithdrawExec that commits with a cleanup error, the other input of
+`RetryExecCleanups`, cannot be produced with the real engine: on error,
+`sharedInstance.Stop` neither detaches the route nor drops the lease, and
+it never reports Detached.
+
+### Cleanup gone proof on cgroupfs (`TestExecCleanupGoneRealCgroupfs`)
+
+In `pkg/sandboxpolicy/integration`, without build tags:
+
+```sh
+go test -c -o integration.test ./pkg/sandboxpolicy/integration/
+NODE_AGENT_CGROUP_KERNEL_TEST=1 ./integration.test -test.run '^TestExecCleanupGoneRealCgroupfs$' -test.v
+```
+
+It creates and removes cgroups under `/sys/fs/cgroup/kt-gone-<pid>`.
+cgroup v2 refuses rename, so the "ID alive under another name" case uses a
+path that never existed.
+
+Measured on AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3, runc 1.4),
+IG `b795ff0e`.
+
 ## Reading the logs
 
-Lines prefixed `RESULT`, `RACE`, `READY`, `SLOT`, `FRESH`, `BLIND`, `REFRESH` and `EXEC` carry the
+Lines prefixed `RESULT`, `RACE`, `READY`, `SLOT`, `FRESH`, `BLIND`, `REFRESH`, `EXEC`, `HOLD`, `DRAIN`, `K2`, `SOAK` and `RETRY` carry the
 outcome; `engine report` lines are IG's own reports. Clean up with
 `crictl pods -q | xargs -r -n1 crictl stopp` and `... crictl rmp`, or discard
 the VM.
