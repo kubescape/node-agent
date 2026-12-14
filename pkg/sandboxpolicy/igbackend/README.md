@@ -115,7 +115,9 @@ IG's tainted, quarantined and unreadable tasks are summed as live Audit
 history, with the untracked tasks, IG's sticky history (root or mount change, mapping-gate would-deny, unevaluated birth), and an
 unstamped census; a census that disagrees with IG's own verdict is reported
 unstamped (never eligible). IG's census refusal at the commit
-(`fullruntime.ErrSharedClassChangeTainted`) is a definite refusal:
-`sandboxpolicy.ExecModeSwitchTaintedError` with the counts, nothing pending, the
-last-good Audit route kept. `FullBackend.AttestCommittedAuditGeneration` attests
+(`fullruntime.ErrSharedClassChangeTainted`) on a fresh publication is a
+definite refusal: `sandboxpolicy.ExecModeSwitchTaintedError` with the counts,
+nothing pending, the last-good Audit route kept. On a resume of a publication
+whose outcome is unknown it keeps that publication pending and is reported as
+`sandboxpolicy.ErrPublicationPending`. `FullBackend.AttestCommittedAuditGeneration` attests
 the committed Audit route for the fence's rollback of a strengthened child.

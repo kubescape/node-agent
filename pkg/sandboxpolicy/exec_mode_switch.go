@@ -1226,6 +1226,15 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		// pod): nothing was published or strengthened, so there is
 		// nothing to roll back and no switch outcome to count. The held
 		// exec reports itself; the next refresh reads the census again.
+		// A switch of unknown outcome stays unknown (resumed later), as
+		// on ErrPublicationPending: the route may be Strict.
+		if sw.unknown {
+			c.execSwitches[key] = sw
+			if sw.ended {
+				return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
+			}
+			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeUnknown})
+		}
 		if !sw.rollbackPending {
 			delete(c.execSwitches, key)
 			return backendErr

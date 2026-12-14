@@ -116,3 +116,31 @@ func TestSharedStrictEligibility(t *testing.T) {
 		t.Fatal("census error read as a census")
 	}
 }
+
+// Review round 7 #2: a resume of an Audit to Strict publication whose
+// outcome is unknown meets IG's taint refusal. The earlier publication
+// stays pending (it may have committed Strict): the refusal is reported
+// pending (ErrPublicationPending), never as a definite tainted refusal.
+// A fresh publication's refusal stays definite (TestSharedAuditToStrictTaintedRefusal).
+func TestSharedAuditToStrictTaintedOnResume(t *testing.T) {
+	ctx := context.Background()
+	f, _ := switchFixture(t, true)
+	if r, err := f.backend.Replace(ctx, f.binding, auditPlan()); err != nil || !r.Committed {
+		t.Fatalf("Audit publication: %+v %v", r, err)
+	}
+	s := f.node.sessions[0]
+	s.compileErr = fmt.Errorf("fake: %w", fullruntime.ErrSharedClassChange)
+	s.publishErr = errors.New("reply lost")
+	if _, err := f.backend.Replace(ctx, f.binding, intent(singlePlan())); !errors.Is(err, sandboxpolicy.ErrPublicationPending) {
+		t.Fatalf("unclassified error: %v, want pending", err)
+	}
+	pending := f.backend.records[key(f.binding)].pending
+	s.publishErr = &fullruntime.SharedClassChangeTaintedError{Slot: 1, Census: fullruntime.SharedClassChangeCensus{Stamped: true, Untracked: 1}}
+	r, err := f.backend.Replace(ctx, f.binding, intent(singlePlan()))
+	if r.Committed || !errors.Is(err, sandboxpolicy.ErrPublicationPending) || errors.As(err, new(*sandboxpolicy.ExecModeSwitchTaintedError)) {
+		t.Fatalf("resume refused for taint: %+v %v, want pending and not a definite tainted refusal", r, err)
+	}
+	if rec := f.backend.records[key(f.binding)]; pending == 0 || rec.pending != pending || rec.instance.PendingGeneration() == 0 {
+		t.Fatalf("pending %d -> %d (instance %d), want the earlier publication kept", pending, rec.pending, rec.instance.PendingGeneration())
+	}
+}

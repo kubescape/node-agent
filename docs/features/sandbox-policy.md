@@ -713,7 +713,10 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   `node_agent.sandbox_policy.exec_mode_switch.ineligible_bindings` has the
   label `census`: `ineligible` counts the bindings whose census read
   history at the last refresh, `unknown` those whose census could not be
-  read (never counted as zero); both are reset to 0 with the condition.
+  read (never counted as zero). Both keep their last counts through a
+  refresh until it writes the new ones (a scrape in between never reads a
+  false 0); they are reset to 0 on the paths that drop the condition (a
+  configuration or binding discovery failure, the agent stopping).
   The storage status has no per-binding field, so the condition is per
   policy.
 - **Strict containers that ran before node-agent stopped.** Once node-agent
@@ -2076,9 +2079,13 @@ switch after a hold does not judge them again (see
   child to its generation (`MoveChild`). A child not bound to this agent's
   route is not strengthened: the publication is refused as keeps-Audit.
 - **Refused after the strengthen.** IG's census refusal at the commit
-  (`ErrSharedClassChangeTainted`, a definite refusal:
-  `ExecModeSwitchTaintedError`, nothing pending), a drain refusal, or any
-  other definite refusal leaves the Audit route. The controller rolls the
+  (`ErrSharedClassChangeTainted`, on a fresh publication a definite
+  refusal: `ExecModeSwitchTaintedError`, nothing pending), a drain
+  refusal, or any other definite refusal leaves the Audit route. On a
+  resume of a publication whose outcome is unknown, the same refusal
+  leaves that earlier publication pending (it may have committed Strict):
+  it is reported pending (`ErrPublicationPending`) and handled as an
+  unknown outcome below (no rollback, no `tainted` count). The controller rolls the
   child back (`RollbackClassStrengthen`): the fence attests the committed
   Audit generation (`AttestCommittedAuditGeneration`, outside its lock)
   and binds the child Audit to it (`CommitClassWeaken`). The status is

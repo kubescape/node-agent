@@ -49,10 +49,16 @@ type strictCensusRead struct {
 // resetStrictEligibility forgets the censuses: at the start of each
 // reconcile, and before every status written without one (a configuration
 // or binding failure, stopping, a rewrite), so ExecStrictEligible is never
-// carried over from an earlier census. The gauge is reset with it. Callers
+// carried over from an earlier census. zeroGauge also sets the gauge to
+// zero: on those failure and stop paths, never at the start of a reconcile,
+// where the gauge keeps its last counts until refreshStrictEligibility
+// writes the new ones (a scrape in between never reads a false 0). Callers
 // hold c.mu.
-func (c *Controller) resetStrictEligibility() {
+func (c *Controller) resetStrictEligibility(zeroGauge bool) {
 	c.strictCensusReads, c.strictEligible = nil, nil
+	if !zeroGauge {
+		return
+	}
 	if gauge, ok := c.options.ExecModeSwitchMetrics.(ExecModeSwitchIneligibleGauge); ok {
 		gauge.ReportSandboxPolicyExecModeSwitchIneligible(0, 0)
 	}

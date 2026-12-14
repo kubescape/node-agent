@@ -1176,10 +1176,15 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		var tainted *fullruntime.SharedClassChangeTaintedError
 		if switching && errors.As(err, &tainted) {
 			// IG's census (or the kernel's taint token) refused the Audit to
-			// Strict switch before any commit: nothing is pending, the
-			// last-good Audit route stays. A resume keeps the earlier
-			// unknown outcome.
+			// Strict switch before any commit of this attempt. A fresh
+			// publication: definite, nothing is pending, the last-good
+			// Audit route stays. A resume keeps the earlier unknown outcome
+			// (that publication may have committed Strict): the refusal is
+			// reported pending (ErrPublicationPending), never definite.
 			notCommitted(compiled.Generation)
+			if resuming {
+				return fullruntime.PublicationResult{}, fmt.Errorf("publication %d stays pending (its outcome is unknown) after the resume's class-change census refusal: %w: %w", priorPending, sandboxpolicy.ErrPublicationPending, err)
+			}
 			return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchTaintedError{Census: strictCensus(tainted.Census), Err: err}
 		}
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown

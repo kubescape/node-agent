@@ -1177,7 +1177,7 @@ func (c *Controller) stopReporting(ctx context.Context, reason, message string) 
 }
 
 func (c *Controller) reportStopping(ctx context.Context, reason, message string) error {
-	c.resetStrictEligibility()
+	c.resetStrictEligibility(true)
 	if c.writer == nil {
 		return nil
 	}
@@ -1523,7 +1523,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	var built *configBuild
 	defer func() { c.publishClassifySnap(built) }()
 	c.plansComplete.Store(false)
-	c.resetStrictEligibility()
+	c.resetStrictEligibility(false)
 	if c.configError != nil {
 		return c.reportConfigFailure(ctx)
 	}
@@ -1961,7 +1961,7 @@ func (c *Controller) rejectBindings(ctx context.Context, failure error) error {
 }
 
 func (c *Controller) reportBindingFailure(ctx context.Context, failure error) error {
-	c.resetStrictEligibility()
+	c.resetStrictEligibility(true)
 	// No binding was applied from this snapshot: there is no count to report.
 	c.failedBindings = nil
 	var statusErrors []error
@@ -2559,7 +2559,7 @@ func (e *withdrawalCleanupError) Unwrap() error { return e.error }
 // bindings during API loss rather than use an incomplete config snapshot to
 // authorize state transitions. Backend.Close remains the shutdown cleanup path.
 func (c *Controller) reportConfigFailure(ctx context.Context) error {
-	c.resetStrictEligibility()
+	c.resetStrictEligibility(true)
 	// No backend call is safe here: Replace may resume a pending publication.
 	// Retain ownership without claiming protection until a fresh attestation.
 	for key, old := range c.active {

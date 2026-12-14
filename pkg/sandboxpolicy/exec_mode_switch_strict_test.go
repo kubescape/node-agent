@@ -698,3 +698,55 @@ func TestExecModeSwitchAuditToStrictRollbackUnbound(t *testing.T) {
 		t.Fatalf("after the retry: Ready %+v", got)
 	}
 }
+
+// Review round 7 #1: a resume of a pending switch meets a held fence
+// census. The unknown state is kept (the route may be Strict): Switching,
+// outcome unknown, never a last-good Audit claim; the next refresh resumes
+// the publication.
+func TestExecModeSwitchAuditToStrictPendingThenHeld(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	s.routes.refuse = nil
+	s.fence.held = map[types.UID]error{s.b.PodUID: errors.New("cgroup busy")}
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if sw := s.c.execSwitches[key]; !sw.toStrict || !sw.unknown {
+		t.Fatalf("held: switch %+v, want unknown kept", sw)
+	}
+	if got := s.ready(); got.Status == metav1.ConditionTrue || !strings.Contains(got.Message, "outcome is unknown") || strings.Contains(got.Message, "last-good Audit exec polic") {
+		t.Fatalf("held: Ready %+v", got)
+	}
+	s.fence.held = nil
+	s.routes.censusErr = errors.New("no committed exec route to census")
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil || s.routes.class[key] != "strict" || s.ready().Status != metav1.ConditionTrue {
+		t.Fatalf("resume: %v class %q Ready %+v", err, s.routes.class[key], s.ready())
+	}
+}
+
+// Review round 7 #3: the ineligible gauge keeps its last counts through a
+// reconcile: no (0,0) is written at its start before the new counts, so a
+// scrape in between never reads a false zero. The stop path still zeroes it.
+func TestExecStrictIneligibleGaugeNoZeroMidReconcile(t *testing.T) {
+	s := strictSetup(t)
+	metrics := &gaugeMetrics{switchMetrics: s.metrics}
+	s.c.options.ExecModeSwitchMetrics = metrics
+	s.routes.census = ExecStrictCensus{Tainted: 1}
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if metrics.last() != [2]int{1, 0} {
+		t.Fatalf("gauge %v, want [1 0]", metrics.last())
+	}
+	before := len(metrics.gauge)
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	for _, g := range metrics.gauge[before:] {
+		if g != [2]int{1, 0} {
+			t.Fatalf("gauge reports during the second reconcile %v, want only [1 0]", metrics.gauge[before:])
+		}
+	}
+	if err := s.c.StopReporting(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if metrics.last() != [2]int{0, 0} {
+		t.Fatalf("after stop: gauge %v, want [0 0]", metrics.last())
+	}
+}
