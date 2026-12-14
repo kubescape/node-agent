@@ -205,6 +205,15 @@ func (c *Controller) holdExec(ctx context.Context, key string, b preparedExecBin
 	}
 	binding := c.bindings[key]
 	if has {
+		if sw := c.execSwitches[key]; len(newExec) > 0 && sw.toStrict && sw.unknown && !sw.ended && auditToStrict(!h.strict, h.rootRole, b.plan) {
+			// The held Audit route's switch to Strict has an unknown
+			// outcome: resume it with the Strict plan (markClassChange),
+			// with no census (IG has no committed route to read while it
+			// is pending) and whatever the deadline (the publication is in
+			// flight; its outcome decides). The hold ends when it commits.
+			b.held, b.holdRestore = &h, true
+			return b
+		}
 		if len(newExec) > 0 {
 			if !ExecPlanAuditOnly(Plan{Policies: newExec}) == h.strict && now.Before(h.until) {
 				// Published on the live route; the hold ends when it commits.

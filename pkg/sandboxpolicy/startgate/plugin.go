@@ -2079,6 +2079,10 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 			p.report(fmt.Errorf("start gate: container %s of pod %s admitted on its Audit exec route: %w", ctr.GetName(), podName(pod), p.unknown(pod, now)))
 		case now.Class == sandboxpolicy.PodSelected && !c.ContainerExecStrict && now.ContainerExecStrict && now.ConfigDigest != c.ConfigDigest:
 			why := "the container's exec class moved to Strict after its exec route was published Audit; the start is refused and retried Strict"
+			// The container never starts: its Audit binding goes, as on
+			// a stale bind, so no refresh censuses, switches or reports
+			// it; kubelet's retry binds again.
+			p.gate.RemoveContainer(ctr)
 			p.setStatus(pod, now, StateFaulted, why)
 			return fmt.Errorf("start gate: container %s of pod %s refused: %s", ctr.GetName(), podName(pod), why)
 		}

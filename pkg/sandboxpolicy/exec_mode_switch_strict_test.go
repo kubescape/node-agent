@@ -227,7 +227,18 @@ func TestExecModeSwitchAuditToStrictTaintedAtPublish(t *testing.T) {
 	s := strictSetup(t)
 	key := bindingKey(s.b)
 	s.routes.tainted = &ExecStrictCensus{Sticky: true}
+	metrics := &gaugeMetrics{switchMetrics: s.metrics}
+	s.c.options.ExecModeSwitchMetrics = metrics
 	_ = s.c.Refresh(t.Context(), discover(s.b))
+	// Review round 5: the read before the publish was eligible; IG's
+	// census at the commit refused. The condition and the gauge follow the
+	// commit's census, never "can switch" next to the refusal.
+	if cond, ok := s.condition(ExecStrictEligible); !ok || cond.Status != metav1.ConditionFalse {
+		t.Fatalf("ExecStrictEligible %+v (ok %v), want False", cond, ok)
+	}
+	if metrics.last() != [2]int{1, 0} {
+		t.Fatalf("gauge %v, want [1 0]", metrics.last())
+	}
 	if s.fence.rollbacks != 1 || s.routes.class[key] != "audit" {
 		t.Fatalf("rollbacks %d class %q", s.fence.rollbacks, s.routes.class[key])
 	}
@@ -238,8 +249,8 @@ func TestExecModeSwitchAuditToStrictTaintedAtPublish(t *testing.T) {
 	if _, kept := s.c.execSwitches[key]; kept {
 		t.Fatal("state kept after a clean rollback")
 	}
-	if !slices.Equal(s.metrics.results, []string{"to_strict/tainted"}) {
-		t.Fatalf("metrics %v", s.metrics.results)
+	if !slices.Equal(metrics.results, []string{"to_strict/tainted"}) {
+		t.Fatalf("metrics %v", metrics.results)
 	}
 }
 
@@ -596,5 +607,40 @@ func TestExecModeSwitchAuditToStrictPendingThenAuditEdit(t *testing.T) {
 	}
 	if s.routes.class[key] != "strict" || s.ready().Status != metav1.ConditionTrue {
 		t.Fatalf("back to Strict: class %q Ready %+v", s.routes.class[key], s.ready())
+	}
+}
+
+// Review round 5: a held Audit binding whose switch to Strict has an
+// unknown outcome is resumed. The census fails while the publication is
+// pending (IG has no committed route to read), so holdExec must not ask it:
+// the Strict plan resumes, also past the hold's deadline (the publication
+// is in flight; its outcome decides). Before, the held plan replaced the
+// Strict one, the status asked to edit back to Strict, and at the deadline
+// the hold was withdrawn.
+func TestExecModeSwitchHeldAuditStrictBackPendingResumed(t *testing.T) {
+	for _, pastDeadline := range []bool{false, true} {
+		c, routes, _, writer, clock, b := heldAuditSetup(t)
+		key := bindingKey(b)
+		routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+		_ = c.Refresh(t.Context(), discover(b))
+		if sw := c.execSwitches[key]; !sw.toStrict || !sw.unknown {
+			t.Fatalf("past deadline %v: switch %+v, want unknown toward Strict", pastDeadline, sw)
+		}
+		routes.refuse, routes.censusErr = nil, errors.New("no committed exec route to census")
+		if pastDeadline {
+			clock.now = clock.now.Add(2 * time.Minute)
+		}
+		if err := c.Refresh(t.Context(), discover(b)); err != nil {
+			t.Fatalf("past deadline %v: resume: %v", pastDeadline, err)
+		}
+		if routes.withdrawals != 0 || routes.class[key] != "strict" {
+			t.Fatalf("past deadline %v: withdrawals %d class %q", pastDeadline, routes.withdrawals, routes.class[key])
+		}
+		if _, held := c.execHolds[key]; held {
+			t.Fatalf("past deadline %v: hold not ended by the resumed switch", pastDeadline)
+		}
+		if got := writer.reports["exec"].Status.Conditions[0]; got.Status != metav1.ConditionTrue {
+			t.Fatalf("past deadline %v: Ready %+v", pastDeadline, got)
+		}
 	}
 }

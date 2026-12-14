@@ -284,3 +284,29 @@ func TestExecFenceAuditToStrictRollbackAfterHeldCensus(t *testing.T) {
 		t.Fatalf("rollback after the census: %v weakened %v", err, f.weakened)
 	}
 }
+
+// Review round 5: a Strict child that is not bound to this incarnation
+// (owner 9) denies every exec, and this agent cannot bind it back over its
+// Audit route: the rollback reports an error (stays pending), weakening
+// nothing. Before, it returned nil (nothing to do) and the controller
+// claimed the last-good Audit route.
+func TestExecFenceAuditToStrictRollbackUnboundStrictChild(t *testing.T) {
+	m, f, b, child := liveAuditSwitchFence(t)
+	strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: strictSwitchPlan("s1"), Known: true, Scope: true, MayStrict: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.BeforeNativeClassChange(t.Context(), b, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	f.state.Children = []rf.ChildState{{ChildRef: child, Mode: rf.Strict, Owner: 9, Generation: 5}}
+	m.SetAttester(&auditAttester{generation: 5})
+	if err := m.RollbackClassStrengthen(t.Context(), b); err == nil || len(f.weakened) != 0 {
+		t.Fatalf("rollback of an unbound Strict child: %v weakened %v, want an error", err, f.weakened)
+	}
+	// An Audit child: nothing to do.
+	f.state.Children = []rf.ChildState{{ChildRef: child, Mode: rf.Audit, Owner: 1, Generation: 5}}
+	if err := m.RollbackClassStrengthen(t.Context(), b); err != nil || len(f.weakened) != 0 {
+		t.Fatalf("rollback of an Audit child: %v weakened %v", err, f.weakened)
+	}
+}

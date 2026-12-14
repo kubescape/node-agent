@@ -551,6 +551,11 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 			if tc.alert != "" && !slices.ContainsFunc(alerts, func(a Alert) bool { return a.Kind == tc.alert }) {
 				t.Fatalf("alerts %+v, want %s", alerts, tc.alert)
 			}
+			// Review round 5: a refused start removes the binding its bind
+			// registered; an admitted one keeps it.
+			if removed := g.count("RemoveContainer"); tc.refused != (removed == 1) || removed > 1 {
+				t.Fatalf("RemoveContainer called %d times, refused %v: %v", removed, tc.refused, g.calls)
+			}
 			if n := g.count("BindExec"); n != 1 {
 				t.Fatalf("BindExec called %d times: %v", n, g.calls)
 			}

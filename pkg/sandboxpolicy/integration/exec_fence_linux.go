@@ -1340,6 +1340,34 @@ func (m *ExecFenceManager) strictChildBound(v fenceBinding) (bool, error) {
 	return false, nil
 }
 
+// rollbackChild reads v's child for RollbackClassStrengthen: true when it
+// is Strict and bound to this incarnation (rolled back), false when there
+// is nothing to roll back (no row, no child, not Strict). A Strict child
+// not bound to this incarnation, or no live incarnation, is an error: it
+// denies every exec of the container and this agent cannot bind it back
+// over its Audit route, so the rollback stays pending and the status says
+// so (never a claimed Audit route).
+func (m *ExecFenceManager) rollbackChild(v fenceBinding) (bool, error) {
+	s, err := m.kernel.Snapshot()
+	if err != nil {
+		return false, err
+	}
+	state, found, err := m.kernel.ReadPod(v.pod)
+	if err != nil || !found {
+		return false, err
+	}
+	for _, c := range state.Children {
+		if c.ChildRef != v.child || c.Mode != rf.Strict {
+			continue
+		}
+		if s.LiveIncarnation == 0 || c.Owner != s.LiveIncarnation || c.Generation == 0 {
+			return false, fmt.Errorf("exec fence rollback: child %d is Strict but not bound to this agent (owner %d, generation %d, live incarnation %d)", c.ID, c.Owner, c.Generation, s.LiveIncarnation)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func (m *ExecFenceManager) RetainNativeBinding(_ context.Context, b sandboxpolicy.Binding, revision string) (func(), error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1534,7 +1562,7 @@ func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandbo
 		m.mu.Unlock()
 		return fmt.Errorf("exec fence rollback of container %s: the pod is not prepared in this census; retried at the next refresh", b.ContainerID)
 	}
-	strict, err := m.strictChildBound(v)
+	strict, err := m.rollbackChild(v)
 	if err != nil || !strict {
 		m.mu.Unlock()
 		return err

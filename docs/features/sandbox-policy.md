@@ -702,7 +702,9 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   sticky history), within 512 runes. Unknown (`CensusUnavailable`): a census could not be
   read. True (`NoAuditHistory`): every census read no history, and the
   switch did not commit for another cause (a drain, a refusal). It is
-  never True on a failed census. A policy with no such binding (none
+  never True on a failed census. When IG's own census at the commit
+  refuses the switch, its counts replace the read made before the
+  publication (False, counted by the gauge). A policy with no such binding (none
   moved toward Strict, the switch committed, the node cannot switch, or
   the binding ended) has no condition, so an earlier True is dropped at the
   next status write. Every status written without a census of its own
@@ -2107,12 +2109,17 @@ switch after a hold does not judge them again (see
   finalize the switch, or restart the container"), never Ready.
 - **Rollback retry.** A pending rollback is retried at the start of each
   refresh, before the fence census, so the refresh publishes over the
-  child as it is.
+  child as it is. It stays pending, and the status keeps the rollback
+  wording, while the census held the pod (no prepared binding to read)
+  and while the child is Strict but not bound to this agent: only an Audit
+  child, or no child, ends it.
 - **Held bindings.** See [Exec binding hold](#exec-binding-hold): an
   eligible held Audit binding whose policy comes back Strict switches in
   place; an ineligible one keeps the allow-all hold until its deadline
-  (`ExecHoldExpired`). The switch does not judge again the execs that ran
-  under the allow-all hold.
+  (`ExecHoldExpired`). A switch from a held route whose outcome is unknown
+  is resumed with the Strict plan at the next refresh, with no census and
+  also past the deadline (the publication is in flight). The switch does
+  not judge again the execs that ran under the allow-all hold.
 - **Start gate.** See
   [The exec bind at StartContainer](#the-exec-bind-at-startcontainer): no
   class change runs in the NRI handler.
@@ -2526,8 +2533,9 @@ Selected pod with exec rules, `StartContainer`:
    from Audit to Strict meanwhile (`PodClassification.ContainerExecStrict`:
    an exec policy selecting the container in enforce mode, or with an exec
    rule or default overridden to enforce; and a different `ConfigDigest`),
-   the start is refused and the pod's gate state is faulted. The kubelet
-   retries, and the new container starts Strict. A change of another
+   the start is refused, the container's exec binding is removed (it never
+   starts, so no refresh switches or reports it) and the pod's gate state is
+   faulted. The kubelet retries, and the new container starts Strict. A change of another
    section (an enforce network policy that makes the pod gate-Strict) or of
    a sibling container's exec policy does not refuse the start. A
    classification that is Unknown at this point (an informer miss, the

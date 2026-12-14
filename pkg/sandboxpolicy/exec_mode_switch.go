@@ -1259,6 +1259,13 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 	case errors.As(backendErr, &tainted):
 		report("tainted")
 		census := tainted.Census
+		// IG's census at the commit is newer than the read before the
+		// publish: ExecStrictEligible and the gauge count it (never an
+		// eligible read next to this refusal).
+		if read, ok := c.strictCensusReads[key]; ok {
+			read.census, read.err = &census, nil
+			c.strictCensusReads[key] = read
+		}
 		state = &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, census: &census, route: route}
 	case errors.As(backendErr, &draining):
 		report("draining")
