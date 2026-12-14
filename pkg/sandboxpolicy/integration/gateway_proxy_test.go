@@ -258,12 +258,16 @@ func TestHeldEscapeCapabilitiesBoundOnly(t *testing.T) {
 	pins := corev1.Volume{Name: "bpf", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/fs/bpf/kubescape-sandbox/http"}}}
 	hostRoot := corev1.Volume{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}}}
 	logs := corev1.Volume{Name: "logs", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/log"}}}
+	bpffsRoot := corev1.Volume{Name: "bpffs", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/fs/bpf"}}}
 	mount := func(names ...string) []corev1.VolumeMount {
 		var out []corev1.VolumeMount
 		for _, n := range names {
 			out = append(out, corev1.VolumeMount{Name: n, MountPath: "/" + n})
 		}
 		return out
+	}
+	sub := func(volume, subPath, expr string) []corev1.VolumeMount {
+		return []corev1.VolumeMount{{Name: volume, MountPath: "/m", SubPath: subPath, SubPathExpr: expr}}
 	}
 	for name, tc := range map[string]struct {
 		sc     *corev1.SecurityContext
@@ -282,9 +286,19 @@ func TestHeldEscapeCapabilitiesBoundOnly(t *testing.T) {
 		"pins, user unset":                       {sc(nil, &no), nil, mount("bpf"), []string{"gw: host bpffs"}},
 		"host root, root":                        {sc(&root, &no), nil, mount("host"), []string{"gw: host bpffs"}},
 		"other hostPath, root":                   {sc(&root, &no), nil, mount("logs"), nil},
+		"host root, subPath var/log":             {sc(&root, &no), nil, sub("host", "var/log", ""), nil},
+		"host root, subPath sys/fs/bpf":          {sc(&root, &no), nil, sub("host", "sys/fs/bpf", ""), []string{"gw: host bpffs"}},
+		"host root, subPath sys (above bpffs)":   {sc(&root, &no), nil, sub("host", "sys", ""), []string{"gw: host bpffs"}},
+		"host root, subPath of the pin dir":      {sc(&root, &no), nil, sub("host", "sys/fs/bpf/kubescape-sandbox/http/", ""), []string{"gw: host bpffs"}},
+		"bpffs root, subPath of the pin dir":     {sc(&root, &no), nil, sub("bpffs", "kubescape-sandbox/http", ""), []string{"gw: host bpffs"}},
+		"logs, subPath":                          {sc(&root, &no), nil, sub("logs", "pods", ""), nil},
+		"host root, subPathExpr":                 {sc(&root, &no), nil, sub("host", "", "$(POD_NAME)"), []string{"gw: host bpffs"}},
+		"logs, subPathExpr":                      {sc(&root, &no), nil, sub("logs", "", "$(POD_NAME)"), nil},
+		"host root, subPath with ..":             {sc(&root, &no), nil, sub("host", "var/../sys/fs/bpf", ""), []string{"gw: host bpffs"}},
+		"host root, subPath sys/fs/bpf, BPF ok":  {sc(&uid, &no, "BPF"), nil, sub("host", "sys/fs/bpf", ""), nil},
 	} {
 		pod := &corev1.Pod{Spec: corev1.PodSpec{
-			Volumes:    []corev1.Volume{pins, hostRoot, logs},
+			Volumes:    []corev1.Volume{pins, hostRoot, logs, bpffsRoot},
 			Containers: []corev1.Container{{Name: "gw", SecurityContext: tc.sc, VolumeMounts: tc.mounts}},
 		}}
 		if tc.podUID != nil {

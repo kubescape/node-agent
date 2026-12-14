@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
 	"golang.org/x/sys/unix"
 )
@@ -31,7 +32,8 @@ const (
 const openEnv = "HTTPGW_TEST_OPEN"
 
 // runOpen tries "<op>:<path>" and prints "ok" or the error: ro and rw open a pinned map, link a pinned link,
-// remove unlinks the path, create makes a file in the directory path, dial connects to a unix socket. A path
+// remove unlinks the path, create makes a file in the directory path, dial connects to a unix socket, migrate sets
+// tcp_migrate_req in the network namespace at path, progwrite loads a program that writes the map opened read-only. A path
 // that starts with "@" is below the directory asUser passed as fd 3, as a hostPath mount of it would be: the
 // directories above it are not searched.
 func runOpen(spec string) {
@@ -60,6 +62,10 @@ func runOpen(spec string) {
 		if c, err = net.Dial("unix", path); err == nil {
 			_ = c.Close()
 		}
+	case "migrate":
+		err = SetNetNSSysctl(path, tcpMigrateReq, "1")
+	case "progwrite":
+		err = loadMapWriter(path)
 	default:
 		err = fmt.Errorf("unknown op %q", op)
 	}
@@ -70,9 +76,42 @@ func runOpen(spec string) {
 	fmt.Println("ok")
 }
 
+// loadMapWriter opens the pinned map at path read-only and loads a socket filter that updates it through that fd.
+func loadMapWriter(path string) error {
+	m, err := ebpf.LoadPinnedMap(path, &ebpf.LoadPinOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = m.Close() }()
+	insns := asm.Instructions{}
+	for off := int16(-128); off < 0; off += 8 { // a zero key at fp-64 and value at fp-128, 64 bytes each
+		insns = append(insns, asm.StoreImm(asm.RFP, off, 0, asm.DWord))
+	}
+	insns = append(insns,
+		asm.LoadMapPtr(asm.R1, m.FD()),
+		asm.Mov.Reg(asm.R2, asm.RFP), asm.Add.Imm(asm.R2, -64),
+		asm.Mov.Reg(asm.R3, asm.RFP), asm.Add.Imm(asm.R3, -128),
+		asm.Mov.Imm(asm.R4, 0),
+		asm.FnMapUpdateElem.Call(),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Return(),
+	)
+	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{Type: ebpf.SocketFilter, License: "GPL", Instructions: insns})
+	if err != nil {
+		return err
+	}
+	return prog.Close()
+}
+
 // asUser runs runOpen(spec) in a copy of this test binary as uid with only gid as its group, no capabilities,
 // with mounted ("" none) open as fd 3.
 func asUser(t *testing.T, uid, gid uint32, mounted, spec string) string {
+	t.Helper()
+	return asUserWithCaps(t, uid, gid, mounted, spec, nil)
+}
+
+// asUserWithCaps is asUser with ambient capabilities caps, so they are effective after exec.
+func asUserWithCaps(t *testing.T, uid, gid uint32, mounted, spec string, caps []uintptr) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "gwaccess")
 	if err != nil {
@@ -109,7 +148,7 @@ func asUser(t *testing.T, uid, gid uint32, mounted, spec string) string {
 		defer func() { _ = f.Close() }()
 		cmd.ExtraFiles = []*os.File{f}
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: gid, Groups: []uint32{}}}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: gid, Groups: []uint32{}}, AmbientCaps: caps}
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("%s as %d:%d: %v", spec, uid, gid, err)
@@ -262,6 +301,80 @@ func TestLookupSocketProcessorGroup(t *testing.T) {
 	}
 }
 
+// Group 0 is set on the socket, so a setgid directory's group does not get it.
+func TestLookupSocketRootOnlyUnderSetgidDir(t *testing.T) {
+	requireNetNSRoot(t)
+	dir, err := os.MkdirTemp("/tmp", "gwsgid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := errors.Join(os.Chown(dir, 0, processorGID), os.Chmod(dir, 0o755|os.ModeSetgid)); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "lookup.sock")
+	l, err := ListenLookup(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	if gid, mode := statOf(t, path); gid != 0 || mode != 0o660 {
+		t.Fatalf("socket group %d mode %o, want 0 660", gid, mode)
+	}
+	if got := asUser(t, processorUID, processorGID, "", "dial:"+path); !denied(got) {
+		t.Fatalf("the setgid directory's group connected: %s", got)
+	}
+}
+
+// A lookup directory node-agent creates lets the processor's group search it, and only search it.
+func TestLookupDirCreatedForProcessor(t *testing.T) {
+	requireNetNSRoot(t)
+	parent, err := os.MkdirTemp("/tmp", "gwdir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(parent) })
+	if err := os.Chmod(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		gid      int
+		wantMode os.FileMode
+		dial     string // "ok" or denied
+	}{
+		{processorGID, 0o710, "ok"},
+		{0, 0o700, "denied"},
+	} {
+		dir := filepath.Join(parent, fmt.Sprintf("run-%d", c.gid))
+		path := filepath.Join(dir, "lookup.sock")
+		l, err := ListenLookup(path, c.gid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gid, mode := statOf(t, dir); gid != uint32(c.gid) || mode != c.wantMode {
+			t.Errorf("gid %d: directory group %d mode %o, want %d %o", c.gid, gid, mode, c.gid, c.wantMode)
+		}
+		got := asUser(t, processorUID, processorGID, "", "dial:"+path)
+		if (c.dial == "ok") != (got == "ok") || (c.dial == "denied" && !denied(got)) {
+			t.Errorf("gid %d: the processor dialed: %s, want %s", c.gid, got, c.dial)
+		}
+		_ = l.Close()
+	}
+	// A directory that exists is left alone.
+	dir := filepath.Join(parent, "existing")
+	if err := os.Mkdir(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	l, err := ListenLookup(filepath.Join(dir, "lookup.sock"), processorGID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = l.Close()
+	if gid, mode := statOf(t, dir); gid != 0 || mode != 0o750 {
+		t.Errorf("an existing directory changed: group %d mode %o", gid, mode)
+	}
+}
+
 // The processor's user reads conns and bindings and nothing else, and can neither write nor replace a pin. It
 // reaches the pin directory as the chart mounts it, without searching the directories above it.
 func TestProcessorReadsOnlyItsMaps(t *testing.T) {
@@ -301,45 +414,74 @@ func TestProcessorReadsOnlyItsMaps(t *testing.T) {
 	}
 }
 
-// The sysctl is written in the namespace named, not in the caller's.
+// With CAP_BPF effective (a file capability raises it from the bounding set even under no_new_privs), the
+// processor's user can load a program that writes a map through its read-only fd. No program may write bindings;
+// conns, which node-agent's sockops program writes, stays writable that way.
+func TestProcessorProgramCannotWriteBindings(t *testing.T) {
+	e := newEnv(t)
+	e.redirect.Close()
+	r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup), Gateway: gatewayAddr, ProcessorGID: processorGID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.redirect = r
+	withBPF := func(spec string) string {
+		return asUserWithCaps(t, processorUID, processorGID, e.pinDir, spec, []uintptr{unix.CAP_BPF})
+	}
+	// Positive control: the child can load a program, and the read-only fd does not stop it writing conns.
+	if got := withBPF("progwrite:@/conns"); got != "ok" {
+		t.Fatalf("conns: %s, want ok", got)
+	}
+	if got := withBPF("progwrite:@/bindings"); !strings.Contains(got, "write into map forbidden") {
+		t.Fatalf("bindings: %s, want the verifier's refusal", got)
+	}
+}
+
+const tcpMigrateReq = "/proc/sys/net/ipv4/tcp_migrate_req"
+
+// The sysctl is written in the namespace named, not in the caller's. The caller is a copy of this test binary in a
+// new namespace, so both values are known to start at 0.
 func TestSetNetNSSysctl(t *testing.T) {
 	requireNetNSRoot(t)
-	const path = "/proc/sys/net/ipv4/tcp_migrate_req"
-	if _, err := os.Stat(path); err != nil {
-		t.Skipf("kernel has no %s: %v", path, err)
+	if _, err := os.Stat(tcpMigrateReq); err != nil {
+		t.Skipf("kernel has no %s: %v", tcpMigrateReq, err)
 	}
-	read := func(args ...string) string {
+	run := func(env string, args ...string) string {
 		t.Helper()
-		out, err := exec.Command(args[0], args[1:]...).Output()
+		cmd := exec.Command(args[0], args[1:]...)
+		if env != "" {
+			cmd.Env = append(os.Environ(), env)
+		}
+		out, err := cmd.Output()
 		if err != nil {
 			t.Fatalf("%v: %v", args, err)
 		}
 		return strings.TrimSpace(string(out))
 	}
-	// Two new namespaces: the value lands in the one named, not in the caller's (b stands in when the caller's is already 1).
+	read := func(ns string) string { return run("", "ip", "netns", "exec", ns, "cat", tcpMigrateReq) }
 	prefix := fmt.Sprintf("nasysctl-%d-", os.Getpid())
-	realNetNS(t, prefix+"a")
-	realNetNS(t, prefix+"b")
-	own := read("cat", path)
-	for _, ns := range []string{prefix + "a", prefix + "b"} {
-		if got := read("ip", "netns", "exec", ns, "cat", path); got != "0" {
+	target, caller := prefix+"target", prefix+"caller"
+	realNetNS(t, target)
+	realNetNS(t, caller)
+	for _, ns := range []string{target, caller} {
+		if got := read(ns); got != "0" {
 			t.Fatalf("a new namespace starts with %s", got)
 		}
 	}
-	if err := SetNetNSSysctl(filepath.Join("/var/run/netns", prefix+"a"), path, "1"); err != nil {
+	self, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := read("ip", "netns", "exec", prefix+"a", "cat", path); got != "1" {
+	if got := run(openEnv+"=migrate:"+filepath.Join("/var/run/netns", target), "ip", "netns", "exec", caller, self); got != "ok" {
+		t.Fatalf("set from the caller's namespace: %s", got)
+	}
+	if got := read(target); got != "1" {
 		t.Fatalf("the namespace named has %s", got)
 	}
-	if got := read("ip", "netns", "exec", prefix+"b", "cat", path); got != "0" {
-		t.Fatalf("another namespace changed to %s", got)
+	if got := read(caller); got != "0" {
+		t.Fatalf("the caller's namespace changed to %s", got)
 	}
-	if got := read("cat", path); got != own {
-		t.Fatalf("the caller's namespace changed from %s to %s", own, got)
-	}
-	name := prefix + "a"
-	if err := SetNetNSSysctl(filepath.Join("/var/run/netns", name), "/proc/sys/net/ipv4/no_such_sysctl", "1"); err == nil {
+	if err := SetNetNSSysctl(filepath.Join("/var/run/netns", target), "/proc/sys/net/ipv4/no_such_sysctl", "1"); err == nil {
 		t.Fatal("a missing sysctl was not reported")
 	}
 }

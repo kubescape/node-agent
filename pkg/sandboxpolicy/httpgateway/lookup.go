@@ -73,9 +73,18 @@ func ServeLookup(ctx context.Context, path string, owner func(cgroup uint64) (Wo
 
 // ListenLookup creates the lookup socket at path. A socket file left by an
 // earlier process is replaced; anything else at path is an error. The socket's
-// mode is 0660 and its group gid (0: node-agent's own), so the gateway's processor reaches it through that group.
+// mode is 0660 and its group gid (0: node-agent's own), so the gateway's processor reaches it through that group. A
+// directory it creates is node-agent:gid 0710 (0700 for gid 0); one that exists is left alone (the chart's gateway owns it).
 func ListenLookup(path string, gid int) (net.Listener, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+	dir := filepath.Dir(path)
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("httpgateway: lookup socket directory: %w", err)
+		}
+		if err := lookupDirAccess(dir, gid); err != nil {
+			return nil, fmt.Errorf("httpgateway: lookup socket directory access: %w", err)
+		}
+	} else if err != nil {
 		return nil, fmt.Errorf("httpgateway: lookup socket directory: %w", err)
 	}
 	info, err := os.Lstat(path)

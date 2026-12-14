@@ -106,19 +106,29 @@ const hostBPFFS = "/sys/fs/bpf"
 // holds all. NET_RAW is in the runtime's default set, so it is held unless
 // dropped (by name or ALL); the others are not, so they are held only when
 // added (by name or ALL). Names compare case-insensitively, with or without
-// the CAP_ prefix. An added BPF is not held by a container that cannot raise
-// it (boundOnly): the runtime's default seccomp profile allows bpf(2) only with
-// BPF or SYS_ADMIN in the bounding set, so a pod that reads node-agent's maps
-// adds it. A container that mounts the host bpffs and is not boundOnly gets
-// "<container>: host bpffs": as uid 0 it owns the 0600 pins, and could write the
-// limit's maps or detach its links with no capability at all.
+// the CAP_ prefix. An added BPF is not counted on a non-root container without
+// privilege escalation (boundOnly): the runtime's default seccomp profile allows
+// bpf(2) only with BPF or SYS_ADMIN in the bounding set, so a pod that reads
+// node-agent's maps adds it. A container that mounts the host bpffs and is not
+// boundOnly gets "<container>: host bpffs": as uid 0 it owns the 0600 pins, and
+// could write the limit's maps or detach its links with no capability at all.
 func heldEscapeCapabilities(pod *corev1.Pod) []string {
 	var out []string
-	bpffs := map[string]bool{}
+	hostPaths := map[string]string{}
 	for _, v := range pod.Spec.Volumes {
-		if v.HostPath != nil && exposesHostBPFFS(v.HostPath.Path) {
-			bpffs[v.Name] = true
+		if v.HostPath != nil {
+			hostPaths[v.Name] = v.HostPath.Path
 		}
+	}
+	bpffs := func(m corev1.VolumeMount) bool {
+		path, ok := hostPaths[m.Name]
+		if !ok {
+			return false
+		}
+		if m.SubPathExpr != "" {
+			return exposesHostBPFFS(path) // expanded by the kubelet: judged by the whole volume
+		}
+		return exposesHostBPFFS(filepath.Join(path, m.SubPath)) // the API refuses an absolute subPath or ".."
 	}
 	check := func(name string, sc *corev1.SecurityContext, mounts []corev1.VolumeMount) {
 		var add, drop []corev1.Capability
@@ -145,7 +155,7 @@ func heldEscapeCapabilities(pod *corev1.Pod) []string {
 				out = append(out, name+": "+c)
 			}
 		}
-		if !inert && slices.ContainsFunc(mounts, func(m corev1.VolumeMount) bool { return bpffs[m.Name] }) {
+		if !inert && slices.ContainsFunc(mounts, bpffs) {
 			out = append(out, name+": host bpffs")
 		}
 	}
@@ -161,10 +171,12 @@ func heldEscapeCapabilities(pod *corev1.Pod) []string {
 	return out
 }
 
-// boundOnly reports whether an added capability stays in the container's
-// bounding set: not privileged, an explicit non-root user, and
-// allowPrivilegeEscalation false (no_new_privs: no setuid or file capability
-// raises it; runtimes set no ambient capabilities).
+// boundOnly reports whether a container is not privileged, runs as an explicit
+// non-root user and sets allowPrivilegeEscalation false. An added BPF is then
+// in its bounding set, and effective only through a file capability (the
+// runtime puts it in the permitted set, so no_new_privs does not stop that).
+// Even effective, it reaches only the read-only conns and bindings fds the
+// processor's group gets, and bindings is read-only to programs too.
 func boundOnly(pod *corev1.Pod, sc *corev1.SecurityContext) bool {
 	if sc == nil || (sc.Privileged != nil && *sc.Privileged) || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
 		return false
@@ -176,7 +188,7 @@ func boundOnly(pod *corev1.Pod, sc *corev1.SecurityContext) bool {
 	return uid != nil && *uid > 0
 }
 
-// exposesHostBPFFS reports whether a hostPath at path shows the host bpffs: it or a directory above or below it.
+// exposesHostBPFFS reports whether the host path shows the host bpffs: it or a directory above or below it.
 func exposesHostBPFFS(path string) bool {
 	p := filepath.Clean("/" + path)
 	return p == "/" || p == hostBPFFS || strings.HasPrefix(p, hostBPFFS+"/") || strings.HasPrefix(hostBPFFS, p+"/")

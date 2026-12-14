@@ -62,12 +62,22 @@ func setGroupMode(path string, gid int, mode, typ uint32) error {
 	return nil
 }
 
-// socketAccess makes the lookup socket at path mode 0660, group gid (0: the group it was created with).
+// socketAccess makes the lookup socket at path mode 0660, group gid (0: node-agent's own, set explicitly so that
+// a setgid directory's group is not kept).
 func socketAccess(path string, gid int) error {
 	if gid == 0 {
-		gid = -1
+		gid = os.Getegid()
 	}
 	return setGroupMode(path, gid, 0o660, unix.S_IFSOCK)
+}
+
+// lookupDirAccess lets group gid search a lookup socket directory node-agent created (0: node-agent's alone).
+func lookupDirAccess(dir string, gid int) error {
+	mode := uint32(0o710)
+	if gid == 0 {
+		gid, mode = os.Getegid(), 0o700
+	}
+	return setGroupMode(dir, gid, mode, unix.S_IFDIR)
 }
 
 // SetNetNSSysctl writes value to the sysctl file at path from inside the network namespace at netns. A net sysctl
