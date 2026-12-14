@@ -50,6 +50,10 @@ func TestLoadConfig_OpenEventsBufferBytes(t *testing.T) {
 		{"4 GiB + 4 KiB is refused, not wrapped to 4 KiB", `{"openEventsBufferBytes": 4294971392}`, "", 0, true},
 		{"4 GiB is refused, not wrapped to 0", `{"openEventsBufferBytes": 4294967296}`, "", 0, true},
 		{"negative is refused", `{"openEventsBufferBytes": -4096}`, "", 0, true},
+		{"a fraction below 1 is refused, not truncated to the default", `{"openEventsBufferBytes": -0.5}`, "", 0, true},
+		{"a fraction is refused, not truncated", `{"openEventsBufferBytes": 8388608.5}`, "", 0, true},
+		{"a whole number written as a float is accepted", `{"openEventsBufferBytes": 8388608.0}`, "", 8 * 1024 * 1024, false},
+		{"a fraction in the environment is refused", `{}`, "8388608.5", 0, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

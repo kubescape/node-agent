@@ -576,6 +576,10 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		}
 	}
 
+	if err := checkOpenEventsBufferBytesInteger(viper.Get("openEventsBufferBytes")); err != nil {
+		return Config{}, err
+	}
+
 	var config Config
 	if err := viper.Unmarshal(&config); err != nil {
 		return Config{}, err
@@ -828,6 +832,27 @@ func (c *Config) IsMetricsEnabled() bool {
 		os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" ||
 		os.Getenv("OTEL_METRICS_EXPORTER") != "" ||
 		os.Getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") != ""
+}
+
+// checkOpenEventsBufferBytesInteger refuses a number with a fraction for
+// openEventsBufferBytes. The decoder truncates it to an integer without an
+// error (-0.5 becomes 0, the gadget default), so it is checked on the raw
+// value, before decoding. A string from the environment that is not an
+// integer already fails in the decoder.
+func checkOpenEventsBufferBytesInteger(raw any) error {
+	var f float64
+	switch v := raw.(type) {
+	case float64:
+		f = v
+	case float32:
+		f = float64(v)
+	default:
+		return nil
+	}
+	if f != math.Trunc(f) {
+		return fmt.Errorf("openEventsBufferBytes must be an integer, got %v", raw)
+	}
+	return nil
 }
 
 // validateOpenEventsBufferBytes accepts 0 (the gadget default) or a BPF ring
