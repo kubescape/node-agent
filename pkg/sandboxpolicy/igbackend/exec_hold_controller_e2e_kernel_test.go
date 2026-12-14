@@ -37,8 +37,9 @@ import (
 //     policy is Ready, and the denied path is enforced again with verdicts
 //     attributed to uid-hold-2.
 //   - modechange: re-creates it in the other mode. Held Audit, Strict back:
-//     each refresh reports ExecHoldModeChange; the held route is withdrawn
-//     and no exec is refused (no EPERM window) at any point. Held Strict,
+//     the census reads no live Audit history, so the held route switches
+//     to Strict in place (Ready, enforced, deny verdicts attributed to
+//     uid-hold-2), SUB-10616. Held Strict,
 //     Audit back: the product image supports the live switch, so the held
 //     route is switched to Audit in place (Ready, would-deny verdicts
 //     attributed to uid-hold-2), SUB-10615.
@@ -366,11 +367,16 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 			}
 			break
 		}
-		for i := 1; i <= 3; i++ {
-			label := fmt.Sprintf("other class %d", i)
-			refused(label, refresh(label), sandboxpolicy.ExecHoldModeChange)
-			ready(label, "uid-hold-2", metav1.ConditionFalse, sandboxpolicy.ExecHoldModeChange)
-			probe(label, "none", "")
+		// Held Audit, Strict back: IG's census reads no live Audit history
+		// (the audited probes exited), so the held route is switched to
+		// Strict in place (SUB-10616, Q12).
+		for i := 1; i <= 2; i++ {
+			label := fmt.Sprintf("switched to Strict %d", i)
+			if err := refresh(label); err != nil {
+				fail("%s: %v", label, err)
+			}
+			ready(label, "uid-hold-2", metav1.ConditionTrue, "")
+			probe(label, "enforce", "uid-hold-2")
 		}
 	case "expiry":
 		time.Sleep(grace + time.Second)

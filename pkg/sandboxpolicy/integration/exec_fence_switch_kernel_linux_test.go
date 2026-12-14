@@ -152,6 +152,12 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		t.Fatal("product engine does not advertise the class change before its node starts")
 	}
 	if phase == "after-strengthen-kill" {
+		// The policy reverted to Audit: the census keeps the child Strict
+		// (its last-good class), then the publication is refused.
+		audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: fenceSwitchPlan(api.ModeAudit, "a2"), Known: true, Scope: true}
+		if err := prepareAll(ctx, m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+			t.Fatalf("census: %v", err)
+		}
 		row := podRow("after the strengthen kill")
 		if row.Mode != rf.Strict || row.Owner == 0 || row.Owner == self {
 			t.Fatalf("child after the kill: mode %v owner %d (this incarnation %d), want Strict bound to the dead one", row.Mode, row.Owner, self)
@@ -159,12 +165,8 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=126") || strings.Contains(out, "allow rc=0") {
 			t.Fatalf("exec in the container after the kill: %q, want every exec refused", out)
 		}
-		// The policy reverted to Audit: refused as keeps-Strict over no
-		// route of this agent (the controller's ExecModeSwitchInterrupted).
-		audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: fenceSwitchPlan(api.ModeAudit, "a2"), Known: true, Scope: true}
-		if err := prepareAll(ctx, m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
-			t.Fatalf("census: %v", err)
-		}
+		// Refused as keeps-Strict over no route of this agent (the
+		// controller's ExecModeSwitchInterrupted).
 		var kept *sandboxpolicy.ExecFenceKeepsStrictError
 		if err := m.BeforeReplace(ctx, b, "a2"); !errors.As(err, &kept) || kept.Bound {
 			t.Fatalf("Audit publication after the kill: %v, want keeps-Strict over no route of this agent", err)
