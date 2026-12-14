@@ -743,6 +743,14 @@ type sharedInstance struct {
 	// suffices: IG makes the session terminal after an unknown outcome, so
 	// no second minted scope is possible.
 	unconfirmedScope uint64
+	// latchedRoute and latchedGeneration: the route generation, and the
+	// backend generation that decodes it, of a revision whose outcome IG
+	// could not decide (fullruntime.ErrSharedPublishUnknown). IG then
+	// latches the session, so the route may run that revision for the
+	// binding's life: its staging is never unstaged or aborted, so its
+	// verdicts are still attributed. Bounded: one per binding (IG publishes
+	// nothing after it), dropped with the instance.
+	latchedRoute, latchedGeneration uint64
 	// fault latches a commit-time protocol fault (a receipt at another
 	// generation than compiled, a zero or mismatched receipt scope). Check
 	// fails while it is set; only a later clean commit (the compiled
@@ -820,7 +828,7 @@ func (i *sharedInstance) stage(route, generation uint64) {
 	if len(i.generations) >= FullVerdictCatalogCapacity {
 		var oldest uint64
 		for g := range i.generations {
-			if g != i.committed && (oldest == 0 || g < oldest) {
+			if g != i.committed && g != i.latchedRoute && (oldest == 0 || g < oldest) {
 				oldest = g
 			}
 		}
@@ -832,7 +840,7 @@ func (i *sharedInstance) stage(route, generation uint64) {
 func (i *sharedInstance) unstage(route uint64) {
 	i.genMu.Lock()
 	defer i.genMu.Unlock()
-	if route != i.committed {
+	if route != i.committed && route != i.latchedRoute {
 		delete(i.generations, route)
 	}
 }
@@ -1033,6 +1041,11 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 //	switch, weaken pending     (execSwitchEndedMessage, not Ready  which IG withdrew; the child
 //	                           or "enforced"); its state stays    stays Strict until the
 //	                           until the binding goes             container restarts
+//	terminal (update or        the binding ends; the switch state  the latched route may run the
+//	resume), after an unknown  stays (ended, mayBeAudit) and is    undecided revision for the
+//	switch                     ExecModeSwitchRestartRequired: the  binding's life: its staging and
+//	                           route may be Audit, protection      provenance stay (latchedRoute,
+//	                           unconfirmed until a restart         FullVerdictCatalog.Retain)
 //	terminal, otherwise        the switch state ends, no reason   unchanged
 //	                           or metric
 //	unknown, unconfirmed       the unknown status (no Strict       as above
@@ -1212,6 +1225,14 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 				i.unconfirmedScope = unknown.Scope
 				i.genMu.Unlock()
 			}
+			if errors.As(err, &unknown) && i.generation != 0 {
+				// A revision IG could not decide: its session is latched,
+				// and the kernel may run this revision until the route is
+				// withdrawn. Its staging stays (see latchedRoute).
+				i.genMu.Lock()
+				i.latchedRoute, i.latchedGeneration = compiled.Generation, header.Generation
+				i.genMu.Unlock()
+			}
 			return fullruntime.PublicationResult{}, err
 		}
 		i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = 0, 0, sandboxpolicy.Plan{}, nil
@@ -1283,6 +1304,14 @@ func (i *sharedInstance) endLocked(route uint64, terminal error, plan sandboxpol
 
 // TerminalError reports whether the latched route can only audit and IG's
 // latched terminal refusal (nil: none).
+// LatchedGeneration is the backend generation of a revision IG could not
+// decide (latchedGeneration; 0 none): its provenance must stay decodable.
+func (i *sharedInstance) LatchedGeneration() uint64 {
+	i.genMu.Lock()
+	defer i.genMu.Unlock()
+	return i.latchedGeneration
+}
+
 func (i *sharedInstance) TerminalError() (audit bool, cause error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -1311,7 +1340,7 @@ func (i *sharedInstance) AbortPending(context.Context) error {
 		return nil
 	}
 	i.genMu.Lock()
-	if i.generations[i.pendingRoute] == i.pending && i.pendingRoute != i.committed {
+	if i.generations[i.pendingRoute] == i.pending && i.pendingRoute != i.committed && i.pendingRoute != i.latchedRoute {
 		delete(i.generations, i.pendingRoute)
 	}
 	i.genMu.Unlock()

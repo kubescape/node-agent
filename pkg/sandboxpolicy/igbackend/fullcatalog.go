@@ -102,6 +102,21 @@ func (c *FullVerdictCatalog) Abort(generation uint64) error {
 	return nil
 }
 
+// Retain ends the pending attempt generation but keeps its provenance: the
+// kernel may run it for the binding's life (a revision whose outcome IG could
+// not decide, after which IG publishes nothing). Like Abort it leaves nothing
+// pending; unlike Abort its late events still decode. Bounded like every
+// staged generation (FullVerdictCatalogCapacity), dropped with the catalog.
+func (c *FullVerdictCatalog) Retain(generation uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if generation == 0 || c.pending != generation {
+		return fmt.Errorf("verdict generation %d is not pending", generation)
+	}
+	c.pending = 0
+	return nil
+}
+
 func (c *FullVerdictCatalog) Decode(raw RawFullVerdict) (sandboxpolicy.Verdict, error) {
 	c.mu.RLock()
 	d := c.decoders[raw.Generation]

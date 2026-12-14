@@ -1695,7 +1695,14 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   Audit (its custody, and so its `maybeAudit`, lasts until the binding is
   withdrawn), so the child is not refenced. The ended binding's Check
   still runs: it fails while the kernel route differs from the last-good
-  one, and the policy is never Ready
+  one, and the policy is never Ready. The controller keeps the switch
+  state (ended) and reports `ExecModeSwitchRestartRequired` (or
+  `ProtectionUnconfirmed`) with "the exec route may be Audit and
+  protection is unconfirmed until the container restarts", never the
+  retained last-good bindings. The kernel may run the undecided revision
+  until the container ends, so the engine keeps its route staging and the
+  backend its verdict provenance (`FullVerdictCatalog.Retain`), also when
+  a newer revision superseded it: its verdicts are still attributed
   (`TestSharedSwitchUndecidableRevisionEndsBinding`, `TestInvariants`
   "switch/unknown, then terminal"). Otherwise, for an error IG does not
   classify, the next refresh

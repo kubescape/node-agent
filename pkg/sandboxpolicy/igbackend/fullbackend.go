@@ -443,7 +443,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		// IG never publishes this binding again: publish nothing, and drop
 		// any candidate the instance has already discarded.
 		if r.pending != 0 && r.instance.PendingGeneration() == 0 {
-			if err := r.catalog.Abort(r.pending); err != nil {
+			if err := r.dropPending(); err != nil {
 				r.protocolFault = true
 				return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errors.Join(terminalBindingError(terminal), err)
 			}
@@ -479,7 +479,7 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 		if r.instance.PendingGeneration() != 0 {
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, fmt.Errorf("superseded publication remains pending after abort")
 		}
-		if err := r.catalog.Abort(r.pending); err != nil {
+		if err := r.dropPending(); err != nil {
 			r.protocolFault = true
 			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
 		}
@@ -644,6 +644,22 @@ func fullTerminal(instance FullInstance) (bool, error) {
 	return false, nil
 }
 
+// fullLatchedReporter is an instance that reports the backend generation of
+// a revision IG could not decide and then latched (sharedInstance): the
+// kernel may run it for the binding's life.
+type fullLatchedReporter interface {
+	LatchedGeneration() uint64
+}
+
+// dropPending ends r.pending in the catalog: Abort, or Retain when the
+// instance reports it latched, so the route's late verdicts still decode.
+func (r *fullRecord) dropPending() error {
+	if l, ok := r.instance.(fullLatchedReporter); ok && r.pending != 0 && l.LatchedGeneration() == r.pending {
+		return r.catalog.Retain(r.pending)
+	}
+	return r.catalog.Abort(r.pending)
+}
+
 func pendingError(r *fullRecord) error {
 	if r.pending != 0 {
 		return fmt.Errorf("full publication %d requires finalization: %w", r.pending, sandboxpolicy.ErrPublicationPending)
@@ -720,7 +736,7 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 	}
 	if r.instance.PendingGeneration() == 0 {
 		if !p.Committed {
-			if err := r.catalog.Abort(r.pending); err != nil {
+			if err := r.dropPending(); err != nil {
 				return err
 			}
 		}

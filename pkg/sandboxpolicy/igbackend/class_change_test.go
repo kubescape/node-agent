@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	goruntime "runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -604,10 +605,14 @@ func TestSharedSwitchUnknownOutcomeKeepsHandover(t *testing.T) {
 //     and the binding is unconfirmed; when it still reads the last-good
 //     Strict tuple the Strict claim rests on that read, and the error
 //     still names the ended binding (the controller is never Ready:
-//     TestInvariants "switch/unknown, then terminal").
+//     TestInvariants "switch/unknown, then terminal");
+//   - the route may run the undecided revision for the container's life,
+//     so its verdicts still decode with its provenance, also after a
+//     newer revision superseded (aborted) it.
 func TestSharedSwitchUndecidableRevisionEndsBinding(t *testing.T) {
-	for _, moved := range []bool{true, false} {
-		t.Run(fmt.Sprintf("kernel route moved %v", moved), func(t *testing.T) {
+	for _, tc := range []struct{ moved, superseded bool }{{true, false}, {false, false}, {false, true}} {
+		moved := tc.moved
+		t.Run(fmt.Sprintf("kernel route moved %v superseded %v", tc.moved, tc.superseded), func(t *testing.T) {
 			ctx := context.Background()
 			f, _ := switchFixture(t, true)
 			guard := &recordingGuard{}
@@ -628,15 +633,20 @@ func TestSharedSwitchUndecidableRevisionEndsBinding(t *testing.T) {
 			}
 			s.publishErr = fmt.Errorf("revise: %w", &fullruntime.ErrSharedPublishUnknown{Slot: 1, Cgroup: 19, Scope: 0x5c09e, Err: errors.New("read-back failed")})
 			audit := intent(auditPlan())
+			latched := s.route + 1 // the undecided revision's route generation
 			r, err := f.backend.Replace(ctx, f.binding, audit)
 			if r.Committed || !errors.Is(err, sandboxpolicy.ErrPublicationPending) || guard.unknown != 1 || !s.withdrawn {
 				t.Fatalf("undecidable revise: %+v %v, unknown reports %d, session withdrawn %v", r, err, guard.unknown, s.withdrawn)
 			}
 			committed := len(guard.committed)
 			guard.calls = nil
+			next := audit
+			if tc.superseded {
+				next.Revision += "-next"
+			}
 			for i := range 3 {
 				before := inspects
-				r, err := f.backend.Replace(ctx, f.binding, audit)
+				r, err := f.backend.Replace(ctx, f.binding, next)
 				var terminal *sandboxpolicy.ExecBindingTerminalError
 				if !errors.As(err, &terminal) || terminal.Audit || !errors.Is(err, fullruntime.ErrSharedBindingWithdrawn) {
 					t.Fatalf("refresh %d: want a Strict terminal withdrawn binding, got %v", i, err)
@@ -653,9 +663,18 @@ func TestSharedSwitchUndecidableRevisionEndsBinding(t *testing.T) {
 				t.Fatalf("NativeCommitted after the undecidable revise: %v (would clear the fence's maybeAudit)", guard.committed[committed:])
 			}
 			for _, call := range guard.calls {
-				if call != "class:"+audit.Revision {
-					t.Fatalf("native changes %v, want only class:%s (no refence)", guard.calls, audit.Revision)
+				if !strings.HasPrefix(call, "class:") {
+					t.Fatalf("native changes %v, want only class-change guard calls (no refence)", guard.calls)
 				}
+			}
+			// The kernel may run the undecided revision: its verdicts decode
+			// with its provenance, for the binding's life.
+			f.receiver.verdicts, f.errs = nil, nil
+			ev := sharedEvent(s.scope, latched)
+			ev.Mode, ev.ExecClass = 1, 1 // an Audit route's would-deny
+			f.engine.route(ev)
+			if len(f.receiver.verdicts) != 1 || len(f.errs) != 0 || f.receiver.verdicts[0].Revision != audit.Revision {
+				t.Fatalf("verdict at the latched generation %d: verdicts %+v errors %v", latched, f.receiver.verdicts, f.errs)
 			}
 		})
 	}

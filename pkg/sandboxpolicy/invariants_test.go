@@ -36,6 +36,10 @@ type invWorld struct {
 	// terminal: the binding ended; nothing is retried, so no switch reason
 	// or state may claim a retry (R7: the status claims nothing false).
 	terminal bool
+	// terminalUnknown: the binding ended while a switch's outcome was
+	// unknown: the route may run Audit, so the status says so and claims
+	// neither Ready nor a retained last-good binding (R3, R4).
+	terminalUnknown bool
 	// client: the policy store (cells that edit a policy mid-way).
 	client *fake.FakeDynamicClient
 }
@@ -393,7 +397,7 @@ func TestInvariants(t *testing.T) {
 			refresh(t, w)
 			s.routes.refuse, s.routes.refuseUnconfirmed = &ExecBindingTerminalError{Err: errors.New("shared binding withdrawn")}, true
 			refresh(t, w)
-			w.terminal = true
+			w.terminalUnknown = true
 			return w
 		}},
 		{"switch/unknown, then terminal, check passes", func(t *testing.T) *invWorld {
@@ -403,7 +407,7 @@ func TestInvariants(t *testing.T) {
 			s.routes.refuse = &ExecBindingTerminalError{Err: errors.New("shared binding withdrawn")}
 			refresh(t, w)
 			refresh(t, w)
-			w.terminal = true
+			w.terminalUnknown = true
 			return w
 		}},
 		{"switch/unknown, then a Strict edit", func(t *testing.T) *invWorld {
@@ -657,6 +661,12 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		}
 		if w.terminalWeaken && (ready.Status == metav1.ConditionTrue || strings.Contains(msg, "exec policy is enforced") || !strings.Contains(msg, "before the exec restart fence weakened the child")) {
 			t.Errorf("R3/R7: %s binding ended with the weaken pending: %s %s %q", uid, ready.Status, ready.Reason, msg)
+		}
+		// R4: an ended binding whose route may be Audit says so, and never
+		// claims Ready or the retained last-good bindings.
+		if w.terminalUnknown && w.mayBeAudit(key) && (ready.Status == metav1.ConditionTrue || ready.Reason != ExecModeSwitchRestartRequired && ready.Reason != "ProtectionUnconfirmed" ||
+			!strings.Contains(msg, execEndedMayBeAuditPhrase) || strings.Contains(msg, "retaining existing last-good") || strings.Contains(msg, "retried at the next refresh")) {
+			t.Errorf("R4: %s ended while the route may be Audit: %s %s %q", uid, ready.Status, ready.Reason, msg)
 		}
 		if w.terminal && (strings.HasPrefix(ready.Reason, "ExecModeSwitch") || strings.Contains(msg, "retried at the next refresh")) {
 			t.Errorf("R7: %s ended binding claims a retried switch: %s %q", uid, ready.Reason, msg)

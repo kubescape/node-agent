@@ -65,7 +65,9 @@ stays pending with its staging (Resume republishes it, AbortPending discards
 it); after a revision's `ErrSharedPublishUnknown` IG makes the session
 terminal, so the resume ends the binding (`ErrSharedBindingWithdrawn`) and
 IG reports the slot Degraded (`PublishUnconfirmed`) until it is withdrawn or
-recycled. A refused root-task adoption (`fullruntime.ErrSharedAdoptionRefused`) or
+recycled. The kernel may run that revision until then: its route staging
+(`latchedRoute`) and verdict provenance (`FullVerdictCatalog.Retain`, not
+Abort) stay with the binding, so its verdicts are still attributed. A refused root-task adoption (`fullruntime.ErrSharedAdoptionRefused`) or
 a withdrawn route (`fullruntime.ErrSharedBindingWithdrawn`) is terminal: the
 instance discards its pending publication, latches IG's refusal
 (`FullTerminalReporter`) and refuses every later publication without calling

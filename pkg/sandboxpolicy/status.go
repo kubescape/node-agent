@@ -353,6 +353,11 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		var refusals []string
 		if switchReason, switchParts := execSwitchParts(failure); switchReason != "" {
 			onlyKeepsStrict := !unconfirmedOther && !podFaulted && protectionKeepsStrictOnly(failure)
+			if reason == "NotReady" && slices.ContainsFunc(switchParts, func(part statusPart) bool { return part.text == execSwitchEndedUnknownMessage }) {
+				// The last-good Strict route is not retained: IG's
+				// latched route may run Audit (the part says so).
+				message = "Desired revision rejected"
+			}
 			switch {
 			case reason == "NotReady",
 				execSwitchRank(reason) > 0 && execSwitchRank(switchReason) > execSwitchRank(reason),
