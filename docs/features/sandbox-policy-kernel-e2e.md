@@ -263,7 +263,10 @@ Release A switches only toward Audit, so each cycle returns to Strict by
 re-creating the pods and the policy. Each cycle checks:
 
 - no allowed exec or fork fails;
-- deny verdicts of generation 1 and would-deny verdicts of generation 2;
+- per pod, every refusal of the denied path is a Strict deny of
+  generation 1 and every run of it is a would-deny of generation 2 (both
+  counts above 0, no other verdict on that path): a pod left Strict after
+  the switch, or an Audit route that still blocks, fails the cycle;
 - no engine instance or backend record is left;
 - every IG binding slot can be bound again. IG exposes no slot occupancy,
   so this is a bind of as many pods as the profile has slots: a slot left

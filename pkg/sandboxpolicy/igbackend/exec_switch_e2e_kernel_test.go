@@ -752,12 +752,14 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 			require.NoError(t, e2eSend(ctx, pod.PID, "stop"))
 		}
 		var sum births
-		for _, pod := range pods {
+		perPod := make([]births, len(pods))
+		for i, pod := range pods {
 			var b births
 			require.Eventually(t, func() bool {
 				b, err = readBirths(pod, loops)
 				return err == nil && b.stopped == loops
 			}, 10*time.Second, 50*time.Millisecond, "cycle %d: births loops stop", cycle)
+			perPod[i] = b
 			sum.turns += b.turns
 			sum.failed += b.failed
 			sum.refused += b.refused
@@ -769,20 +771,37 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 		if sum.failed != 0 {
 			h.fail("cycle %d: %d allowed execs or forks refused", cycle, sum.failed)
 		}
+		// Per pod, every refusal of the denied path is a Strict deny of
+		// generation 1 and every run is a would-deny of generation 2: an
+		// Audit route that still blocks, or a pod left Strict after the
+		// switch, breaks one of the equalities. Verdicts arrive
+		// asynchronously, so the counts may catch up for 10 s.
 		var deny, wouldDeny int
-		for _, v := range h.verdicts.since(mark) {
-			if v.TargetPath != "/tmp/x/true" || string(v.Policy.UID) != uid {
-				continue
+		for i, pod := range pods {
+			var d1, w2, other int
+			ok := waitFor(10*time.Second, func() bool {
+				d1, w2, other = 0, 0, 0
+				for _, v := range h.verdicts.since(mark) {
+					if v.TargetPath != "/tmp/x/true" || v.CgroupID != pod.CgroupID {
+						continue
+					}
+					switch {
+					case string(v.Policy.UID) == uid && !v.WouldDeny && v.Verdict == api.ActionDeny && v.Policy.Generation == 1:
+						d1++
+					case string(v.Policy.UID) == uid && v.WouldDeny && v.Policy.Generation == 2:
+						w2++
+					default:
+						other++
+					}
+				}
+				return d1 == perPod[i].refused && w2 == perPod[i].ran && other == 0
+			})
+			if !ok || d1 == 0 || w2 == 0 {
+				h.fail("cycle %d pod %d (cgroup %d): refused %d ran %d, verdicts deny gen 1 %d, would-deny gen 2 %d, other %d; want refused == deny > 0, ran == would-deny > 0, other 0",
+					cycle, i+1, pod.CgroupID, perPod[i].refused, perPod[i].ran, d1, w2, other)
 			}
-			switch {
-			case !v.WouldDeny && v.Verdict == api.ActionDeny && v.Policy.Generation == 1:
-				deny++
-			case v.WouldDeny && v.Policy.Generation == 2:
-				wouldDeny++
-			}
-		}
-		if deny == 0 || wouldDeny == 0 {
-			h.fail("cycle %d: %d deny verdicts of generation 1, %d would-deny of generation 2; want both", cycle, deny, wouldDeny)
+			deny += d1
+			wouldDeny += w2
 		}
 		t.Logf("SOAK cycle %d: %d births in %s (%.0f/s), denied path refused %d ran %d, verdicts deny %d would-deny %d",
 			cycle, sum.turns, elapsed.Round(time.Millisecond), float64(sum.turns)/elapsed.Seconds(), sum.refused, sum.ran, deny, wouldDeny)
@@ -840,6 +859,18 @@ func (h *switchE2E) mustBeEmpty(label string) {
 	h.full.mu.Unlock()
 	if instances != 0 || records != 0 {
 		h.fail("%s: %d engine instances, %d backend records left", label, instances, records)
+	}
+}
+
+// waitFor polls cond every 50 ms until it holds or timeout passes.
+func waitFor(timeout time.Duration, cond func() bool) bool {
+	for deadline := time.Now().Add(timeout); ; time.Sleep(50 * time.Millisecond) {
+		if cond() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
 	}
 }
 
