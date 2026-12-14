@@ -200,9 +200,13 @@ IG `4a2729b5`.
 
 In `pkg/sandboxpolicy/igbackend` (common environment above). Each test
 creates its own `serve` pods with `pods.sh` (`IG_EXEC_E2E_PODS`) and removes
-them at the end, once and by the container ID it created
+them at the end by the container ID it created
 (`pods.sh remove-container`): a failed create never removes another run's pod
-of the same name. The policy denies `/tmp/x/true` in namespace `rc`.
+of the same name. `remove-container` reports a container as absent only when
+`crictl ps` succeeds and lists nothing; any `crictl` failure exits nonzero.
+The test keeps the ID until a removal succeeds, so the cleanup retries a
+removal that failed during the test, and a cleanup that still fails is a test
+error (`t.Errorf`). The policy denies `/tmp/x/true` in namespace `rc`.
 
 ### Blocked-exec drain (`TestExecSwitchDrainE2EKernel`)
 

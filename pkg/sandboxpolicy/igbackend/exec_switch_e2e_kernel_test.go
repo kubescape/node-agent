@@ -120,7 +120,11 @@ func (h *switchE2E) createPod(name string) sandboxpolicy.Binding {
 	h.mu.Lock()
 	h.ids[name] = id
 	h.mu.Unlock()
-	t.Cleanup(func() { _ = h.removePod(name) })
+	t.Cleanup(func() {
+		if err := h.removePod(name); err != nil {
+			t.Errorf("cleanup: remove %s (container %s): %v", name, id, err)
+		}
+	})
 	b := e2eBinding(t, h.ctx, h.source, id)
 	b.ContainerName, b.PodUID, b.Namespace, b.PodName, b.Kind = "c", types.UID("uid-slot-"+name), "rc", "slot-"+name, "regular"
 	b.PodLabels, b.NamespaceLabels = map[string]string{"app": "e2e"}, map[string]string{}
@@ -131,19 +135,26 @@ func (h *switchE2E) createPod(name string) sandboxpolicy.Binding {
 }
 
 // removePod drops the pod from the snapshot and removes the pod this run
-// created under that name, once (later calls do nothing).
+// created under that name. The container ID is kept until the removal
+// succeeds, so the cleanup retries a failed removal; after a success later
+// calls do nothing.
 func (h *switchE2E) removePod(name string) error {
 	h.mu.Lock()
 	delete(h.pods, name)
 	id, ok := h.ids[name]
-	delete(h.ids, name)
 	h.mu.Unlock()
 	if !ok {
 		return nil
 	}
 	out, err := exec.Command(h.podsScript, "remove-container", id).CombinedOutput()
 	h.t.Logf("remove %s: %v %s", name, err, strings.TrimSpace(string(out)))
-	return err
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	h.mu.Lock()
+	delete(h.ids, name)
+	h.mu.Unlock()
+	return nil
 }
 
 // e2eBinding is the runtime identity of a running container: init PID,

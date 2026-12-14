@@ -9,8 +9,10 @@
 #                                  its container ID
 #   pods.sh remove <name>          remove pod slot-<name> (absent is success)
 #   pods.sh remove-pod <pod name>  remove a pod by its full name
-#   pods.sh remove-container <id>  remove the pod of container <id> (absent
-#                                  is success; never another run's pod)
+#   pods.sh remove-container <id>  remove the pod of container <id> (absent,
+#                                  as listed by crictl ps, is success; a
+#                                  crictl failure is not; never another
+#                                  run's pod)
 #
 # Kinds (busybox, host network, container PID namespace):
 #   serve       the init serves the FIFO /tmp/ctl and appends to /tmp/result:
@@ -141,7 +143,10 @@ J
 remove-container)
 	sandbox=$(crictl inspect -o go-template --template '{{.info.sandboxID}}' "$2" 2>/dev/null)
 	if [ -z "$sandbox" ]; then
-		crictl ps -a -q --id "$2" | grep -q . && { echo "lookup of container $2 failed" >&2; exit 1; }
+		# Absent only when crictl ps succeeds and lists nothing: a CRI
+		# failure must not pass for a removed pod.
+		listed=$(crictl ps -a -q --id "$2") || { echo "listing container $2 failed" >&2; exit 1; }
+		[ -n "$listed" ] && { echo "lookup of container $2 failed" >&2; exit 1; }
 		echo "absent container $2"
 		exit 0
 	fi
@@ -166,7 +171,7 @@ for p in json.load(sys.stdin).get("items") or []:
 	esac
 	;;
 *)
-	sed -n '3,55p' "$0"
+	sed -n '3,57p' "$0"
 	exit 2
 	;;
 esac
