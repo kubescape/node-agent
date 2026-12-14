@@ -384,3 +384,32 @@ func TestFullBackendRetryRetiredReleasesDetachedRecord(t *testing.T) {
 	step(4*retiredRetryMin, 4, 0) // released: the slot counts no more
 	step(retiredRetryMax, 4, 0)
 }
+
+// A withdrawal whose stop fails before the route detaches does not commit:
+// the route is still live and its caller keeps it as last-good (also while
+// exec is held). RetryRetired never stops it; only the caller's next call
+// does (SUB-10632).
+func TestFullBackendRetryRetiredLeavesUncommittedRetirement(t *testing.T) {
+	b, e, _, binding := fullBackendFixture(t)
+	ctx := context.Background()
+	at := time.Unix(1000, 0)
+	b.now = func() time.Time { return at }
+	if _, err := b.Replace(ctx, binding, verdictPlan()); err != nil {
+		t.Fatal(err)
+	}
+	e.instance.failStop = true
+	if r, err := b.Withdraw(ctx, binding); err == nil || r.Committed {
+		t.Fatalf("withdraw: %+v %v", r, err)
+	}
+	e.instance.failStop = false // a retry would now succeed
+	for _, d := range []time.Duration{retiredRetryMin, retiredRetryMax, retiredRetryMax} {
+		at = at.Add(d)
+		b.RetryRetired(ctx)
+		if e.instance.stops != 1 || len(b.records) != 1 {
+			t.Fatalf("live route stopped in the background: %d stops, %d records", e.instance.stops, len(b.records))
+		}
+	}
+	if r, err := b.Withdraw(ctx, binding); err != nil || !r.Committed || len(b.records) != 0 {
+		t.Fatalf("caller's retry: %+v %v, %d records", r, err, len(b.records))
+	}
+}

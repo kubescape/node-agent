@@ -921,15 +921,18 @@ func (b *FullBackend) backoffRetired(r *fullRecord) {
 	r.retryAt = now().Add(r.retryDelay)
 }
 
-// RetryRetired retries the stop of every retiring record that still holds
-// an instance or a lease: a Withdraw or a Replace whose stop failed (a
-// committed cleanup error leaves a detached instance), which keeps its
-// reservation (FullBackendMaxBindings) until the stop succeeds. The
-// backend owns these records: they are retried also after the caller
-// forgot the binding (its container exited), with backoff per record after
-// any failed stop (backoffRetired). A
-// record locked by another operation is skipped (that operation stops it).
-// Failures go to onError. Each stop is bounded by the operation timeout.
+// RetryRetired retries the stop of every retiring record whose withdrawal
+// committed: its instance is detached (Detached), as a committed cleanup
+// error leaves it, which keeps its reservation (FullBackendMaxBindings)
+// until the stop succeeds. The backend owns these records: they are
+// retried also after the caller forgot the binding (its container
+// exited), with backoff per record after any failed stop
+// (backoffRetired). A retirement that did not commit (the stop failed
+// before the route detached) is never stopped here: the route is still
+// live and its caller keeps it as last-good, also while exec is held, so
+// only the caller's next call retries it. A record locked by another
+// operation is skipped (that operation stops it). Failures go to
+// onError. Each stop is bounded by the operation timeout.
 func (b *FullBackend) RetryRetired(ctx context.Context) {
 	now := time.Now
 	if b.now != nil {
@@ -940,11 +943,12 @@ func (b *FullBackend) RetryRetired(ctx context.Context) {
 		r *fullRecord
 	}
 	var list []due
+	// retiring and instance are guarded by r.mu: checked once it is held.
 	b.mu.Lock()
 	if !b.closed {
 		at := now()
 		for k, r := range b.records {
-			if r.retiring && (r.instance != nil || r.lease != nil) && !at.Before(r.retryAt) {
+			if !at.Before(r.retryAt) {
 				list = append(list, due{k, r})
 			}
 		}
@@ -955,9 +959,9 @@ func (b *FullBackend) RetryRetired(ctx context.Context) {
 			continue
 		}
 		b.mu.Lock()
-		current := !b.closed && b.records[d.k] == d.r && d.r.retiring
+		current := !b.closed && b.records[d.k] == d.r
 		b.mu.Unlock()
-		if !current {
+		if !current || !d.r.retiring || d.r.instance == nil || !d.r.instance.Detached() {
 			d.r.mu.Unlock()
 			continue
 		}
