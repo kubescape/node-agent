@@ -1508,7 +1508,9 @@ func (m *ExecFenceManager) strengthenChild(key uint64, v fenceBinding) error {
 // attested Audit first (AttestCommittedAuditGeneration), then
 // CommitClassWeaken sets the child Audit at that generation in one row
 // update: no refence, no EPERM window. Nothing to do (nil) when the child is
-// not Strict and bound over a committed Audit route of this agent. On a
+// not Strict and bound over a committed Audit route of this agent; an error
+// (retried) when this agent holds a committed Audit route but the last
+// census did not prepare the pod (held), so the child cannot be read. On a
 // failure the child stays Strict and bound (fail-closed: only an agent
 // outage denies) and the caller retries at the next refresh.
 func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandboxpolicy.Binding) error {
@@ -1520,9 +1522,17 @@ func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandbo
 	}
 	v, ok := m.bindings[key]
 	native := m.native[key]
-	if !ok || v.pod == 0 || native == nil || native.class != rf.Audit || native.maybeAudit {
+	if native == nil || native.class != rf.Audit || native.maybeAudit {
+		// No committed Audit route of this agent: nothing to roll back.
 		m.mu.Unlock()
 		return nil
+	}
+	if !ok || v.pod == 0 {
+		// The last census held the pod (a transient lease or cgroup
+		// error) or did not prepare it: the child may still be Strict
+		// over the Audit route. Not done: the caller keeps it pending.
+		m.mu.Unlock()
+		return fmt.Errorf("exec fence rollback of container %s: the pod is not prepared in this census; retried at the next refresh", b.ContainerID)
 	}
 	strict, err := m.strictChildBound(v)
 	if err != nil || !strict {

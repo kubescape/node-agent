@@ -60,6 +60,11 @@ type ExecKeepsAuditError struct {
 	// Audit history (SUB-10616), or could not be read (historyUnknown).
 	history        *ExecStrictCensus
 	historyUnknown bool
+	// rollback: an Audit to Strict rollback of this binding is pending
+	// (the fence keeps the child Strict over the Audit route): the
+	// switch's rollback state states it, and the refusal claims no kept
+	// Audit route (markKeepsAuditRollback).
+	rollback bool
 }
 
 func (e *ExecKeepsAuditError) Error() string {
@@ -102,6 +107,9 @@ func countKeepsAudit(err error) (kept, unconfirmed int) {
 	}
 	walk(err)
 	for e := range seen {
+		if e.rollback {
+			continue
+		}
 		if e.unconfirmed {
 			unconfirmed++
 		} else {
@@ -138,6 +146,7 @@ func keepsAuditStatus(err error) string {
 	var history ExecStrictCensus
 	for e := range seen {
 		switch {
+		case e.rollback:
 		case e.unconfirmed:
 			unconfirmed++
 		case e.history != nil:
@@ -168,6 +177,28 @@ const keepsAuditHistoryMessage = "Audit to Strict not applied to %d running cont
 
 // keepsAuditHistoryUnknownMessage: the census could not be read.
 const keepsAuditHistoryUnknownMessage = "Audit to Strict not applied to %d running container(s) whose Audit history could not be read: they keep their last-good Audit exec policy and the switch is retried at each refresh"
+
+// markKeepsAuditRollback marks every keeps-Audit refusal in err as covered
+// by the binding's pending rollback: no kept Audit route is claimed.
+func markKeepsAuditRollback(err error) {
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecKeepsAuditError:
+			u.rollback = true
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+}
 
 // markKeepsAuditHistory annotates every keeps-Audit refusal in err with the
 // census that refused the switch (nil census: it could not be read).

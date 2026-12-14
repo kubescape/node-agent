@@ -633,6 +633,18 @@ func TestInvariants(t *testing.T) {
 			refresh(t, w)
 			return w
 		}},
+		{"to strict/rollback failed, then ineligible", func(t *testing.T) *invWorld {
+			// Review round 3: the census reads Audit history while the
+			// rollback is still pending (the child Strict over the Audit
+			// route): no claim of a kept last-good Audit route.
+			w, s := invStrict(t)
+			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 10
+			refresh(t, w)
+			checkInvariants(t, w)
+			s.routes.refuse, s.routes.census = nil, ExecStrictCensus{Tainted: 1}
+			refresh(t, w)
+			return w
+		}},
 		{"to strict/pending twice", toStrict(func(s *strictCase) {
 			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
 		}, 2)},

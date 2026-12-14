@@ -735,8 +735,15 @@ func (c *Controller) markClassChange(ctx context.Context, key string, b prepared
 // own outcome (strictSwitchOutcome); a rollback of an earlier one still
 // pending after markClassChange's retry is reported.
 func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b preparedExecBinding, exec ExecSectionResult, backendErr error) error {
+	rollback := c.execSwitches[key]
 	if b.strictRefused {
-		markKeepsAuditHistory(backendErr, b.strictCensus)
+		if rollback.rollbackPending {
+			// The fence keeps the child Strict over the Audit route: the
+			// rollback state below states it, never a kept Audit route.
+			markKeepsAuditRollback(backendErr)
+		} else {
+			markKeepsAuditHistory(backendErr, b.strictCensus)
+		}
 		if metrics := c.options.ExecModeSwitchMetrics; metrics != nil && b.strictCensus != nil {
 			metrics.ReportSandboxPolicyExecModeSwitch(execSwitchAuditToStrict, "tainted")
 		}
@@ -750,14 +757,18 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 		// the Strict plan resumes the switch.
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeAuditEdit})
 	}
-	rollback := c.execSwitches[key]
 	err := c.strictwardOutcome(key, b, exec, backendErr)
 	if !rollback.rollbackPending {
 		return err
 	}
 	// markClassChange retried the rollback before this publication and it
-	// failed again: the fence keeps the child Strict (fail-closed).
-	return errors.Join(err, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, route: routeRollback, cause: rollback.rollbackCause})
+	// failed again: the fence keeps the child Strict (fail-closed). A
+	// census refusal in this refresh names the Audit history too.
+	state := &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, route: routeRollback, cause: rollback.rollbackCause}
+	if b.strictRefused {
+		state.reason, state.census = ExecModeSwitchRestartRequired, b.strictCensus
+	}
+	return errors.Join(err, state)
 }
 
 // retryRollback retries a pending rollback of a strengthened child before

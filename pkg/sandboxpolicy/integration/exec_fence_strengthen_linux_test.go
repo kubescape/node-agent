@@ -247,3 +247,40 @@ func TestExecFenceAuditToStrictCrashAfterStrengthen(t *testing.T) {
 		t.Fatalf("weakened %v refenced %v, want the child left Strict", s.weakened, f.sealed)
 	}
 }
+
+// Review round 3: a rollback that failed, then a census that holds the pod
+// (a transient cgroup error) before the retry. The held census prepares no
+// binding, but the child is still Strict over this agent's Audit route:
+// the retry must fail (the caller keeps it pending), never report done. The
+// next census prepares the pod again and the retry rolls back.
+func TestExecFenceAuditToStrictRollbackAfterHeldCensus(t *testing.T) {
+	m, f, b, child := liveAuditSwitchFence(t)
+	strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: strictSwitchPlan("s1"), Known: true, Scope: true, MayStrict: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.BeforeNativeClassChange(t.Context(), b, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	attester := &auditAttester{generation: 5, err: errors.New("route not protected")}
+	m.SetAttester(attester)
+	if err := m.RollbackClassStrengthen(t.Context(), b); err == nil {
+		t.Fatal("first rollback: want the attestation error")
+	}
+	open := m.open
+	m.open = func(sandboxpolicy.Binding) (*FenceCgroups, error) { return nil, errors.New("cgroup busy") }
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err == nil {
+		t.Fatal("census: want the pod held")
+	}
+	attester.err = nil
+	if err := m.RollbackClassStrengthen(t.Context(), b); err == nil || len(f.weakened) != 0 {
+		t.Fatalf("rollback after a held census: %v weakened %v, want an error (still pending)", err, f.weakened)
+	}
+	m.open = open
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RollbackClassStrengthen(t.Context(), b); err != nil || len(f.weakened) != 1 || f.weakened[0] != (weakenCall{child, 5}) {
+		t.Fatalf("rollback after the census: %v weakened %v", err, f.weakened)
+	}
+}

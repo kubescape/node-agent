@@ -184,11 +184,13 @@ type PodClassification struct {
 	Sections map[string]SectionPlan
 	// Exec: a selecting policy has exec rules (an exec section or sources).
 	Exec bool
-	// ExecStrict: a selecting policy with exec rules is Strict for exec
+	// ContainerExecStrict: a policy with exec rules that selects the
+	// request's container (ClassifyRequest.Container) is Strict for exec
 	// (enforce mode, or an exec rule or default overridden to enforce), as
 	// ExecPlanAuditOnly classes the exec plan. Unlike Strict it ignores the
-	// other sections: the start gate's Audit to Strict check reads it.
-	ExecStrict bool
+	// other sections and the pod's other containers: the start gate's
+	// Audit to Strict check reads it. False with no request container.
+	ContainerExecStrict bool
 	// Strict: a selecting policy is gate-Strict (gateStrict): an enforce
 	// policy other than an http-only one, or an Audit policy that overrides
 	// a rule or default of a section other than http to enforce.
@@ -527,7 +529,9 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 			specs[p.identity.UID] = p.spec
 			out.Strict = out.Strict || p.gateStrict()
 			out.Exec = out.Exec || p.hasExec()
-			out.ExecStrict = out.ExecStrict || p.execStrict()
+			if pc.Name == req.Container && p.execStrict() {
+				out.ContainerExecStrict = true
+			}
 			// Before sources: a source must not hide a known class error.
 			if err := policyClassError(p, snap.classErrors); err != nil {
 				return unknown("policy %s/%s: class error: %v", p.identity.Namespace, p.identity.Name, err)

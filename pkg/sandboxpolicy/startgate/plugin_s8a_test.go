@@ -501,12 +501,12 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 		c.ConfigDigest = digest(d)
 		return c
 	}
-	// execAt: a pod with exec rules whose exec class is execStrict and
+	// execAt: a pod with exec rules whose container's exec class is execStrict and
 	// whose pod-wide gate class is gate (another section, a network
 	// policy, may make it gate-Strict).
 	execAt := func(gate, execStrict bool, d byte) sandboxpolicy.PodClassification {
 		c := at(withExec(sel(gate)), d)
-		c.ExecStrict = execStrict
+		c.ContainerExecStrict = execStrict
 		return c
 	}
 	for _, tc := range []struct {
@@ -514,6 +514,7 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 		from, to  sandboxpolicy.PodClassification
 		execAudit bool
 		refused   bool
+		reason    string
 	}{
 		{name: "audit to strict", from: execAt(false, false, 1), to: execAt(true, true, 2), execAudit: true, refused: true},
 		{name: "no move", from: execAt(false, false, 1), to: execAt(false, false, 1), execAudit: true},
@@ -524,6 +525,12 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 		// with an Audit exec plan; another edit moves the digest only.
 		{name: "gate strict, exec audit, digest moved", from: execAt(true, false, 1), to: execAt(true, false, 2), execAudit: true},
 		{name: "gate strict, exec moved to strict", from: execAt(true, false, 1), to: execAt(true, true, 2), execAudit: true, refused: true},
+		// Review round 3: the container's exec class was already Strict at
+		// admission (a sibling's enforce exec policy does not make it so:
+		// TestClassifyExecStrict): no move, the start goes on.
+		{name: "exec strict before and after", from: execAt(true, true, 1), to: execAt(true, true, 2), execAudit: true},
+		// Unknown after the Audit bind is refused as at admission.
+		{name: "unknown after the bind", from: execAt(false, false, 1), to: brokenCls, execAudit: true, refused: true, reason: "cannot be classified"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := &fakeGate{classes: []sandboxpolicy.PodClassification{tc.from, tc.to}, marks: [][]sandboxpolicy.PodSectionResult{ok()}, confs: conf(sandboxpolicy.PodSectionConfirmed, tc.from.Strict), fenceActive: true, bind: ExecBindResult{Confirmed: true, ExecAudit: tc.execAudit}}
@@ -531,7 +538,11 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 			p := configured(t, g, &alerts)
 			err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app"))
 			noFatal(t, err)
-			if refused := err != nil && strings.Contains(err.Error(), "moved to Strict"); refused != tc.refused || !tc.refused && err != nil {
+			reason := tc.reason
+			if reason == "" {
+				reason = "moved to Strict"
+			}
+			if refused := err != nil && strings.Contains(err.Error(), reason); refused != tc.refused || !tc.refused && err != nil {
 				t.Fatalf("err = %v, want refused %v", err, tc.refused)
 			}
 			if n := g.count("BindExec"); n != 1 {

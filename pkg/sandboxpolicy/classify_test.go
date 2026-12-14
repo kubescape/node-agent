@@ -64,6 +64,12 @@ func classifyOne(t *testing.T, c *Controller, pod NRIPod, facts PodFacts) PodCla
 	return c.ClassifyPod(context.Background(), ClassifyRequest{Pod: pod}, pods.source())
 }
 
+func classifyContainer(t *testing.T, c *Controller, pod NRIPod, facts PodFacts, container string) PodClassification {
+	t.Helper()
+	pods := newFakePods(map[string]PodFacts{pod.Namespace + "/" + pod.Name: facts})
+	return c.ClassifyPod(context.Background(), ClassifyRequest{Pod: pod, Container: container}, pods.source())
+}
+
 func syncedController(t *testing.T, objects ...runtime.Object) *Controller {
 	t.Helper()
 	c, _, _, _ := setup(t, objects...)
@@ -922,6 +928,10 @@ func TestClassifyExecStrict(t *testing.T) {
 	execRule.Exec.Rules[0].Action, execRule.Exec.Rules[0].Mode = api.ActionDeny, api.RuleEnforce
 	priv := api.PolicySpec{Containers: []string{"*"}, Privilege: privilegeSection(api.ActionAllow)}
 	priv.Privilege.Rules[0].Mode = api.RuleEnforce
+	facts.Containers = append(facts.Containers, PodContainer{Name: "side", Kind: "regular"})
+	sideSpec := execSpec()
+	sideSpec.Containers = []string{"side"}
+	sibling := mode("s", api.ModeEnforce, sideSpec)
 	for _, tc := range []struct {
 		name               string
 		policies           []runtime.Object
@@ -933,10 +943,13 @@ func TestClassifyExecStrict(t *testing.T) {
 		{"audit exec, enforce network", []runtime.Object{mode("e", api.ModeAudit, execSpec()), mode("n", api.ModeEnforce, netSpec(api.ActionDeny))}, true, false},
 		{"audit exec, enforce privilege override", []runtime.Object{mode("e", api.ModeAudit, execSpec()), mode("p", api.ModeAudit, priv)}, true, false},
 		{"enforce network, no exec", []runtime.Object{mode("n", api.ModeEnforce, netSpec(api.ActionDeny))}, true, false},
+		// Round 3: a sibling container's enforce exec policy is not this
+		// container's exec class.
+		{"audit exec, sibling enforce exec", []runtime.Object{mode("e", api.ModeAudit, execSpec()), sibling}, true, false},
 	} {
-		got := classifyOne(t, syncedController(t, tc.policies...), pod, facts)
-		if got.Class != PodSelected || got.Strict != tc.strict || got.ExecStrict != tc.execStrict {
-			t.Errorf("%s: Strict %v ExecStrict %v, want %v %v: %+v", tc.name, got.Strict, got.ExecStrict, tc.strict, tc.execStrict, got)
+		got := classifyContainer(t, syncedController(t, tc.policies...), pod, facts, "app")
+		if got.Class != PodSelected || got.Strict != tc.strict || got.ContainerExecStrict != tc.execStrict {
+			t.Errorf("%s: Strict %v ContainerExecStrict %v, want %v %v: %+v", tc.name, got.Strict, got.ContainerExecStrict, tc.strict, tc.execStrict, got)
 		}
 	}
 }

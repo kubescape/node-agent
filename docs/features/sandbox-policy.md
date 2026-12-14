@@ -1545,6 +1545,13 @@ node-agent holds the route for a grace period instead of withdrawing it.
   held plan, so the fence child keeps its class and is not deactivated. The
   other sections of the binding follow the remaining policies as usual. The
   held policy is no policy's binding: no status counts it as protection.
+  Every exec during the hold is allowed by the policy in force (allow-all):
+  none is would-deny, so none taints the route. Under an Audit hold IG's
+  census still counts an `ENTRY` (`kubectl exec`), an unevaluated birth and
+  a root or mount operation.
+  A restore or switch after the hold does not judge again what ran under
+  it: a process started during the hold that the restored policy would
+  deny keeps running until the container restarts.
 - **Costs.** A Strict hold still fails closed: an exec it cannot evaluate (a
   fault, a missing fact) gets `EPERM`, also in a pod that no longer has a
   policy. The held route keeps its binding slot on the shared node (see
@@ -1577,6 +1584,9 @@ node-agent holds the route for a grace period instead of withdrawing it.
   refresh (Ready False, `ExecModeSwitchRestartRequired` with the counts,
   "held allow-all"); at the deadline the hold ends as `ExecHoldExpired`.
   Without the capability it ends as below (`ExecHoldModeChange`).
+  Like a same-class Strict restore, the switch to Strict does not judge the
+  execs that ran under the allow-all hold (see "What runs during the
+  hold").
 - **Hold ended with an exec policy present.** A policy back in the other
   class (IG refuses a class change on a live route, except the switch
   above), or one back after the deadline, is never classified or published on the route. The census
@@ -1627,6 +1637,11 @@ node-agent holds the route for a grace period instead of withdrawing it.
   not decided: a held route stays held (the held policy is not a deleted
   policy), also past its deadline, until a snapshot succeeds; the next
   refresh with bindings ends it as above.
+  A restore in place after a hold (same class, or Audit to Strict) does
+  not judge the execs that ran under the allow-all hold again: processes
+  they started keep running, also when the restored policy would deny
+  them, until the container restarts (by design, as for the same-class
+  Strict restore; DESIGN 6.2).
 
 ### Live exec mode switch (Strict to Audit)
 
@@ -2014,9 +2029,13 @@ restarts; an agent restart before then denies every exec in it.
 
 An edit that moves a running Audit container to Strict is applied in place
 when nothing that ran under Audit can still act in it: IG's census of the
-route reads no Audit history. Strict adds denials, so an exec that Audit let
-run unchecked (or reported as would-deny) must not keep running under a
-Strict claim; such a container keeps its Audit route and needs a restart.
+route reads no Audit history. Strict adds denials, so an exec that an Audit
+policy let run unchecked (or reported as would-deny) must not keep running
+under a Strict claim; such a container keeps its Audit route and needs a
+restart. Execs that ran under an exec binding hold are not of this kind:
+the hold is allow-all, they were allowed by the policy in force, and a
+switch after a hold does not judge them again (see
+[Exec binding hold](#exec-binding-hold), Known limits).
 
 - **Availability.** The same product object as Strict to Audit (IG's
   class-change capability), a backend that reads IG's census
@@ -2092,7 +2111,8 @@ Strict claim; such a container keeps its Audit route and needs a restart.
 - **Held bindings.** See [Exec binding hold](#exec-binding-hold): an
   eligible held Audit binding whose policy comes back Strict switches in
   place; an ineligible one keeps the allow-all hold until its deadline
-  (`ExecHoldExpired`).
+  (`ExecHoldExpired`). The switch does not judge again the execs that ran
+  under the allow-all hold.
 - **Start gate.** See
   [The exec bind at StartContainer](#the-exec-bind-at-startcontainer): no
   class change runs in the NRI handler.
@@ -2125,6 +2145,18 @@ Strict claim; such a container keeps its Audit route and needs a restart.
     switch stays refused after the shell exits, until the container
     restarts. Measured with the IG pin of this release
     (`TestExecHoldControllerE2EKernel` case `switch-untracked`).
+  - A switch or restore after an exec binding hold does not judge again the
+    execs that ran under the allow-all hold: a process the Strict policy
+    would deny, started during the hold, keeps running until the container
+    restarts (by design, DESIGN 6.2; as for the same-class Strict restore).
+  - An error of IG's class-change census inside the publication (before
+    anything is staged) is not marked as not committed at the IG pin of
+    this release: the outcome is treated as unknown, fail-closed. The child
+    stays Strict, the status is `ExecModeSwitching` (outcome unknown, never
+    Ready), and the switch is resumed at the next refresh. This goes away
+    with the next IG pin (the census errors are wrapped as
+    `ErrSharedRevisionNotCommitted`, then a definite refusal that rolls
+    back).
   - Kernel side: attached tests on x86 only (AL2023 6.12 and 6.18).
 
 ## Node-agent restart (privilege, network and file sections)
@@ -2490,14 +2522,17 @@ Selected pod with exec rules, `StartContainer`:
    exec section committed the plan and IG adopted the init), the handover
    and the attestation passed. A nil error alone is never confirmation.
 8. when the confirmed route is Audit (`ExecBindResult.ExecAudit`), classifies
-   the pod again: if the configuration moved its exec class to Strict
-   meanwhile (`PodClassification.ExecStrict`: an exec policy in enforce mode,
-   or an exec rule or default overridden to enforce; and a different
-   `ConfigDigest`), the start is refused and the pod's gate state is faulted.
-   The kubelet retries, and the new container starts Strict. A change of
-   another section (an enforce network policy that makes the pod
-   gate-Strict) does not refuse the start. No class change runs in the NRI
-   handler.
+   the pod again: if the configuration moved this container's exec class
+   from Audit to Strict meanwhile (`PodClassification.ContainerExecStrict`:
+   an exec policy selecting the container in enforce mode, or with an exec
+   rule or default overridden to enforce; and a different `ConfigDigest`),
+   the start is refused and the pod's gate state is faulted. The kubelet
+   retries, and the new container starts Strict. A change of another
+   section (an enforce network policy that makes the pod gate-Strict) or of
+   a sibling container's exec policy does not refuse the start. A
+   classification that is Unknown at this point is refused as at admission
+   (the configuration may have moved to Strict). No class change runs in
+   the NRI handler.
 
 A container of the pod that no exec policy selects (for example an init
 container under `containers: ["*"]`, or a sidecar outside the policy's

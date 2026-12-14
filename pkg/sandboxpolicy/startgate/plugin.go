@@ -2062,14 +2062,21 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 		return nil
 	}
 	if err == nil && res.Confirmed && res.ExecAudit {
-		// The route was published Audit. A configuration whose exec class
-		// moved to Strict since (DESIGN 5, Q8) refuses the start: nothing
-		// more is published here, no class change runs in the NRI handler,
-		// and kubelet's retry starts a new container Strict from its first
-		// publication. A move toward Audit, none, or a change of another
-		// section (a gate-Strict network policy) starts.
-		if now := p.classify(ctx, req, deadline); now.Class == sandboxpolicy.PodSelected && now.ExecStrict && now.ConfigDigest != c.ConfigDigest {
-			why := "the classification moved to Strict after the exec route was published Audit; the start is refused and retried Strict"
+		// The route was published Audit. A configuration that moved this
+		// container's exec class to Strict since (DESIGN 5, Q8) refuses the
+		// start: nothing more is published here, no class change runs in
+		// the NRI handler, and kubelet's retry starts a new container
+		// Strict from its first publication. A move toward Audit, none, a
+		// change of another section (a gate-Strict network policy) or of a
+		// sibling container's exec policy starts. A classification that is
+		// Unknown now is refused as at admission (kubelet retries): the
+		// configuration may have moved to Strict.
+		now := p.classify(ctx, req, deadline)
+		switch {
+		case now.Class == sandboxpolicy.PodUnknown:
+			return fmt.Errorf("start gate: container %s after its Audit exec bind: %v", ctr.GetName(), p.unknown(pod, now))
+		case now.Class == sandboxpolicy.PodSelected && !c.ContainerExecStrict && now.ContainerExecStrict && now.ConfigDigest != c.ConfigDigest:
+			why := "the container's exec class moved to Strict after its exec route was published Audit; the start is refused and retried Strict"
 			p.setStatus(pod, now, StateFaulted, why)
 			return fmt.Errorf("start gate: container %s of pod %s refused: %s", ctr.GetName(), podName(pod), why)
 		}
