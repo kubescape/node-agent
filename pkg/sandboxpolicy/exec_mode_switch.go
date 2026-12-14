@@ -1007,10 +1007,12 @@ type ExecStrictCensus struct {
 	// (tainted, quarantined or unreadable TASKs).
 	Tainted uint32
 	// Untracked: live tasks with no TASK (a kubectl exec shell, an
-	// unevaluated birth).
+	// unevaluated birth). Entering with kubectl exec also sets Sticky.
 	Untracked uint32
-	// Sticky: a root or mount change (root barrier or mapping gate
-	// would-deny) under Audit since adoption: lasts the container's life.
+	// Sticky: IG's sticky history, an Audit event that left no task mark
+	// since adoption: a root barrier operation (root or mount change), a
+	// mapping-gate would-deny or an unevaluated birth (a kubectl exec
+	// leaves one). Lasts the container's life.
 	Sticky bool
 	// Unstamped: IG could not read the route's taint cell as this route's
 	// (never eligible).
@@ -1023,11 +1025,11 @@ func (c ExecStrictCensus) Eligible() bool {
 }
 
 func (c ExecStrictCensus) String() string {
-	mounts := "no"
+	sticky := "no"
 	if c.Sticky {
-		mounts = "yes"
+		sticky = "yes"
 	}
-	s := fmt.Sprintf("%d live processes started by execs Audit let run unchecked or reported as would-deny; %d untracked tasks; root or mount changes under Audit: %s", c.Tainted, c.Untracked, mounts)
+	s := fmt.Sprintf("%d live processes started by execs Audit let run unchecked or reported as would-deny; %d untracked tasks; lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): %s", c.Tainted, c.Untracked, sticky)
 	if c.Unstamped {
 		s += "; the route's Audit history could not be read"
 	}

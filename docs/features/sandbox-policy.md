@@ -698,8 +698,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   moved toward Strict: nothing is read for a policy that does not move.
   False (`AuditHistory`): at least one binding has Audit history; the
   message counts the bindings and sums the live tainted processes, the
-  untracked tasks and whether a root or mount change ran under Audit,
-  within 512 runes. Unknown (`CensusUnavailable`): a census could not be
+  untracked tasks and whether the route has lasting Audit history (IG's
+  sticky history), within 512 runes. Unknown (`CensusUnavailable`): a census could not be
   read. True (`NoAuditHistory`): every census read no history, and the
   switch did not commit for another cause (a drain, a refusal). It is
   never True on a failed census. A policy with no such binding (none
@@ -2035,9 +2035,10 @@ Strict claim; such a container keeps its Audit route and needs a restart.
 - **Eligibility first.** Before the fence census the controller reads IG's
   census of the route (`markStrictward`). The counts: live processes that
   Audit let run unchecked or reported as would-deny (IG's tainted,
-  quarantined and unreadable tasks), untracked tasks, and whether a root or
-  mount change ran under Audit (IG's sticky taint), plus an unstamped
-  census. Any of them, or a census read error, keeps the last-good Audit
+  quarantined and unreadable tasks), untracked tasks, and whether the route
+  has lasting Audit history (IG's sticky history: a root or mount change, a
+  mapping-gate would-deny or an unevaluated birth under Audit since
+  adoption, for the container's life), plus an unstamped census. Any of them, or a census read error, keeps the last-good Audit
   route: no intent, nothing strengthened, Ready False with reason
   `ExecModeSwitchRestartRequired` and the counts ("Audit to Strict not
   applied: the container has Audit history (...); restart the container to
@@ -2119,6 +2120,11 @@ Strict claim; such a container keeps its Audit route and needs a restart.
     agent), a Strict policy `ProtectionUnconfirmed` (a running container is
     not rebound after a restart). Kernel evidence: `TestExecFenceSwitchKernel`
     phases `strengthen-kill` and `after-strengthen-kill`.
+  - A `kubectl exec` (or `crictl exec`) into the container while it runs
+    Audit leaves IG's sticky history, not only an untracked task: the
+    switch stays refused after the shell exits, until the container
+    restarts. Measured with the IG pin of this release
+    (`TestExecHoldControllerE2EKernel` case `switch-untracked`).
   - Kernel side: attached tests on x86 only (AL2023 6.12 and 6.18).
 
 ## Node-agent restart (privilege, network and file sections)

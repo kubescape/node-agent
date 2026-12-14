@@ -232,7 +232,7 @@ func TestExecModeSwitchAuditToStrictTaintedAtPublish(t *testing.T) {
 		t.Fatalf("rollbacks %d class %q", s.fence.rollbacks, s.routes.class[key])
 	}
 	got := s.ready()
-	if got.Status != metav1.ConditionFalse || got.Reason != ExecModeSwitchRestartRequired || !strings.Contains(got.Message, "root or mount changes under Audit: yes") || !strings.Contains(got.Message, "last-good Audit exec policy enforced") {
+	if got.Status != metav1.ConditionFalse || got.Reason != ExecModeSwitchRestartRequired || !strings.Contains(got.Message, "lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes") || !strings.Contains(got.Message, "last-good Audit exec policy enforced") {
 		t.Fatalf("Ready %+v", got)
 	}
 	if _, kept := s.c.execSwitches[key]; kept {

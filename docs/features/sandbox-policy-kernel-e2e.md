@@ -11,7 +11,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecRefusalControllerE2EKernel` | a refused container through the controller: Ready reason across refreshes, `status.error`, its slot |
 | `TestExecSlotRecycleE2EKernel` | refused adoptions (`fork`: `AdoptionIdentity`, `userns`: `AdoptionUserNamespaceNotHost`) free their slot once removed |
 | `TestExecFenceSwitchKernel` (package `integration`) | the live exec mode switch on the real exec restart fence: `CommitClassWeaken` after the Audit commit, and an agent killed between the commit and the weaken |
-| `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a held route whose policy comes back in the other class switches in place (Strict to Audit, and Audit to Strict with no live Audit history), an expired hold withdraws with no EPERM window; and the live exec mode switch (cases `switch` and `switch-tainted`) |
+| `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a held route whose policy comes back in the other class switches in place (Strict to Audit, and Audit to Strict with no live Audit history), an expired hold withdraws with no EPERM window; and the live exec mode switch (cases `switch` and `switch-<source>`, one per source of Audit history) |
 | `TestExecSwitchDrainE2EKernel` | a Strict -> Audit switch while a task is blocked inside its exec (ptrace exec stop, or a held FUSE read): refused with `ExecModeSwitchDraining` (Ready False), last-good Strict still enforced; the next refresh after the release commits |
 | `TestExecSwitchForkAfterFlipE2EKernel` | K2: a child and a grandchild forked under Strict exec the denied path in place after the switch: allowed, would-deny verdicts of the new generation, and IG's birth park counts both as cross-generation admissions |
 | `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding left and every IG binding slot bindable again after each cycle |
@@ -159,6 +159,9 @@ denied path runs, no refresh error), then:
 | `modechange` | re-create in the other mode | Audit held, Strict back: switched to Strict in place (live Audit to Strict switch, no live Audit history), Ready True, deny verdicts attributed to `uid-hold-2` (before SUB-10616: each refresh `ExecHoldModeChange`). Strict held, Audit back: switched in place (live exec mode switch), Ready True, would-deny verdicts attributed to `uid-hold-2` |
 | `switch` (`enforce` only) | no delete: edit the bound policy to Audit, then back to Strict | Audit: Ready True, the denied path runs with a would-deny verdict (no exec refused). Strict again (live Audit to Strict switch, the audited probes have exited): Ready True, the denied path is denied with a deny verdict attributed to `uid-hold-1`. |
 | `switch-tainted` (`enforce` only) | as `switch`, with a live `/tmp/x/sleep` started under Audit (`pods.sh` `taint`) before the edit back to Strict, then killed (`untaint`) | Strict with the live process: each refresh `ExecModeSwitchRestartRequired` with the Audit history counts, the route stays Audit (would-deny). After `untaint`: switched, Ready True, enforced |
+| `switch-untracked` (`enforce` only) | as `switch`, with a shell entered by `crictl exec` held open before the edit back to Strict, then closed | `ExecModeSwitchRestartRequired` with 1 untracked task and lasting Audit history (IG's sticky history: runc's entry leaves an Audit event with no task mark). After the shell exits: 0 untracked tasks, still refused (sticky), the route stays Audit |
+| `switch-chroot` (`enforce` only) | as `switch`, with a `chroot` under Audit (`pods.sh` `chroot`) before the edit back to Strict | `ExecModeSwitchRestartRequired` with lasting Audit history, still refused at later refreshes after the chroot process exited |
+| `switch-mnt` (`enforce` only, kind `blind`: Unconfined) | as `switch-chroot`, with a user and mount namespace (`pods.sh` `mnt`) | as `switch-chroot` |
 | `expiry` | wait past the 20 s grace, then re-create same mode | withdrawn at expiry; each refresh `ExecHoldExpired`; no exec refused |
 
 Measured on Debian 13 (6.12, containerd 1.7), both modes. With IG
@@ -166,8 +169,12 @@ Measured on Debian 13 (6.12, containerd 1.7), both modes. With IG
 AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3, runc 1.4); `modechange`
 in both modes, `same` in both modes, `expiry` Strict.
 With the live Audit to Strict switch (SUB-10616) every case above (`same` and
-`modechange` in both modes, `switch`, `switch-tainted`, `expiry` Strict) passed
-on AL2023 6.12.113 and 6.18.56 (x86, IG pin `b795ff0e8`).
+`modechange` in both modes, `switch`, `switch-tainted`, `switch-untracked`,
+`switch-chroot`, `switch-mnt`, `expiry` Strict) passed on AL2023 6.12.113 and
+6.18.56 (x86, IG pin `b795ff0e8`). Not run on a kernel: the quarantined
+task (an Audit engine fault, no injection seam), a mapping-gate would-deny
+(needs an image-only policy, which this case's allow probe does not fit) and
+births past the TASK quota.
 
 ### Live exec mode switch on the restart fence (`TestExecFenceSwitchKernel`)
 

@@ -1,10 +1,12 @@
 package igbackend
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -55,9 +57,17 @@ import (
 //     the edit back to Strict reports ExecModeSwitchRestartRequired with
 //     the counts at each refresh and the route stays Audit; once the
 //     process is killed ("untaint") the next refresh switches.
+//   - switch-untracked, switch-chroot, switch-mnt (Strict only): as
+//     switch-tainted with another source of Audit history: a crictl exec
+//     shell held open (an untracked task, plus IG's sticky history: still
+//     refused after it exits), a chroot
+//     and a user and mount namespace under Audit (sticky: still refused
+//     after the process exits). switch-mnt needs an Unconfined pod
+//     (pods.sh kind blind).
 //
 // Environment: IG_EXEC_E2E=1, IG_EXEC_E2E_HOLD_CASE (same | modechange |
-// expiry | switch | switch-tainted, the last two Strict only), IG_IMAGE_EVIDENCE_CONTAINER_ID, IG_EXEC_E2E_POD_NAME and
+// expiry | switch | switch-<tainted|untracked|chroot|mnt>, the switch cases
+// Strict only), IG_IMAGE_EVIDENCE_CONTAINER_ID, IG_EXEC_E2E_POD_NAME and
 // IG_EXEC_E2E_POD_UID (a serve pod and its CRI pod), IG_EXEC_E2E_MODE;
 // layout, image and digest as in TestExecRootContractE2EKernel.
 func TestExecHoldControllerE2EKernel(t *testing.T) {
@@ -65,7 +75,7 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 	if os.Getenv("IG_EXEC_E2E") != "1" || hold == "" {
 		t.Skip("explicit disposable containerd guest opt-in required")
 	}
-	require.Contains(t, []string{"same", "modechange", "expiry", "switch", "switch-tainted"}, hold)
+	require.Contains(t, []string{"same", "modechange", "expiry", "switch", "switch-tainted", "switch-untracked", "switch-chroot", "switch-mnt"}, hold)
 	id := os.Getenv("IG_IMAGE_EVIDENCE_CONTAINER_ID")
 	mode := api.PolicyMode(os.Getenv("IG_EXEC_E2E_MODE"))
 	require.True(t, fullContainerID(id))
@@ -177,7 +187,7 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 	}
 	ready := func(label, uid string, want metav1.ConditionStatus, reason string) {
 		c, ok := writer.ready(uid)
-		t.Logf("READY %s %s: %s %s %.300q", label, uid, c.Status, c.Reason, c.Message)
+		t.Logf("READY %s %s: %s %s %q", label, uid, c.Status, c.Reason, c.Message)
 		if !ok || c.Status != want || (reason != "" && c.Reason != reason) {
 			fail("%s: %s Ready %s/%s, want %s/%s", label, uid, c.Status, c.Reason, want, reason)
 		}
@@ -250,8 +260,8 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 	ready("bind", "uid-hold-1", metav1.ConditionTrue, "")
 	probe("bind", class[mode], "uid-hold-1")
 
-	if hold == "switch-tainted" {
-		require.Equal(t, api.ModeEnforce, mode, "the switch case starts Strict")
+	if source, ok := strings.CutPrefix(hold, "switch-"); ok {
+		require.Equal(t, api.ModeEnforce, mode, "the switch cases start Strict")
 		require.True(t, sections.ExecModeSwitchSupported(), "the product image must advertise the class change")
 		edit("uid-hold-1", api.ModeAudit, 2)
 		if err := refresh("switched"); err != nil {
@@ -259,8 +269,6 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 		}
 		ready("switched", "uid-hold-1", metav1.ConditionTrue, "")
 		probe("switched", "audit", "uid-hold-1")
-		// A live process started by a would-deny exec under Audit: Audit
-		// history, so the edit back to Strict keeps the Audit route.
 		send := func(cmd string) string {
 			before, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/tmp/result", pod.PID))
 			require.NoError(t, e2eSend(ctx, pod.PID, cmd))
@@ -275,26 +283,103 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 			t.Logf("EXEC %s: %q", cmd, out)
 			return out
 		}
-		if out := send("taint"); !strings.Contains(out, "taint rc=0") {
-			fail("hold: %q", out)
+		// Each source of Audit history (DESIGN 4.4 step 1): the count the
+		// refusal must name, and how a live one clears (nil: sticky for
+		// the container's life).
+		var want string
+		var clear func()
+		switch source {
+		case "tainted":
+			// A live process started by a would-deny exec under Audit.
+			want = "1 live processes"
+			if out := send("taint"); !strings.Contains(out, "taint rc=0") {
+				fail("taint: %q", out)
+			}
+			clear = func() {
+				if out := send("untaint"); !strings.Contains(out, "untaint rc=0") {
+					fail("untaint: %q", out)
+				}
+			}
+		case "untracked":
+			// A shell entered with crictl exec (ENTRY: no TASK), held open:
+			// 1 untracked task, and IG's sticky history too (runc's entry
+			// leaves an Audit event with no task mark), so the switch
+			// stays refused after the shell exits (measured on 6.12 and
+			// 6.18; DESIGN Q6 expected it to clear).
+			want = "1 untracked tasks; lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes"
+			shell := exec.CommandContext(ctx, "crictl", "exec", "-i", id, "sh", "-c", "echo up; read x")
+			stdin, err := shell.StdinPipe()
+			require.NoError(t, err)
+			stdout, err := shell.StdoutPipe()
+			require.NoError(t, err)
+			require.NoError(t, shell.Start())
+			line, err := bufio.NewReader(stdout).ReadString('\n')
+			t.Logf("EXEC crictl exec shell: %q %v", line, err)
+			require.Equal(t, "up\n", line)
+			clear = func() {
+				_ = stdin.Close()
+				t.Logf("EXEC crictl exec shell exited: %v", shell.Wait())
+			}
+		case "chroot":
+			// A chroot under Audit: sticky, also after the process exits.
+			want = "lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes"
+			if out := send("chroot"); !strings.Contains(out, "chroot") {
+				fail("chroot: %q", out)
+			}
+		case "mnt":
+			// A user and mount namespace under Audit (an Unconfined pod,
+			// created with pods.sh kind blind): sticky.
+			want = "lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes"
+			if out := send("mnt"); !strings.Contains(out, "mnt") {
+				fail("mnt: %q", out)
+			}
+		default:
+			t.Fatalf("unknown switch source %q", source)
 		}
 		edit("uid-hold-1", api.ModeEnforce, 3)
-		for i := 1; i <= 2; i++ {
-			label := fmt.Sprintf("tainted %d", i)
-			_ = refresh(label)
-			ready(label, "uid-hold-1", metav1.ConditionFalse, sandboxpolicy.ExecModeSwitchRestartRequired)
-			if c, _ := writer.ready("uid-hold-1"); !strings.Contains(c.Message, "Audit history") || !strings.Contains(c.Message, "last-good Audit exec policy") {
-				fail("%s: message %q, want the Audit history counts and the kept Audit route", label, c.Message)
+		refusedUntil := func(prefix string, n int) {
+			for i := 1; i <= n; i++ {
+				label := fmt.Sprintf("%s %d", prefix, i)
+				_ = refresh(label)
+				ready(label, "uid-hold-1", metav1.ConditionFalse, sandboxpolicy.ExecModeSwitchRestartRequired)
+				if c, _ := writer.ready("uid-hold-1"); !strings.Contains(c.Message, "Audit history") || !strings.Contains(c.Message, want) || !strings.Contains(c.Message, "last-good Audit exec policy") {
+					fail("%s: message %q, want the Audit history with %q and the kept Audit route", label, c.Message, want)
+				}
+				probe(label, "audit", "")
 			}
-			probe(label, "audit", "")
 		}
-		// The held process ends: the next refresh switches in place.
-		if out := send("untaint"); !strings.Contains(out, "untaint rc=0") {
-			fail("release: %q", out)
+		refusedUntil(source, 2)
+		if source == "untracked" {
+			clear()
+			want = "0 untracked tasks; lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes"
+			refusedUntil(source+" exited, sticky", 2)
+			require.Empty(t, failures)
+			return
 		}
-		time.Sleep(time.Second)
+		if clear == nil {
+			// Sticky: the process that caused it has exited.
+			refusedUntil(source+", sticky", 2)
+			require.Empty(t, failures)
+			return
+		}
+		clear()
+		// The live source is gone: a refresh switches in place once IG's
+		// census no longer sees it (bounded wait, no fixed sleep).
+		switched := false
+		for i := 1; i <= 20 && !switched; i++ {
+			label := fmt.Sprintf("cleared %d", i)
+			err := refresh(label)
+			c, _ := writer.ready("uid-hold-1")
+			switched = err == nil && c.Status == metav1.ConditionTrue
+			if !switched {
+				time.Sleep(250 * time.Millisecond)
+			}
+		}
+		if !switched {
+			fail("cleared: never switched")
+		}
 		for i := 1; i <= 2; i++ {
-			label := fmt.Sprintf("released %d", i)
+			label := fmt.Sprintf("cleared, switched %d", i)
 			if err := refresh(label); err != nil {
 				fail("%s: %v", label, err)
 			}

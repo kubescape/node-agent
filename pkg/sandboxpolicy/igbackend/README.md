@@ -112,7 +112,7 @@ class-change guard kept the handover, in both directions. Toward Strict,
 `FullBackend.ExecStrictEligibility` reads IG's census of the live Audit route
 (`BindingSession.ClassChangeEligibility`) as a `sandboxpolicy.ExecStrictCensus`:
 IG's tainted, quarantined and unreadable tasks are summed as live Audit
-history, with the untracked tasks, the sticky root or mount taint, and an
+history, with the untracked tasks, IG's sticky history (root or mount change, mapping-gate would-deny, unevaluated birth), and an
 unstamped census; a census that disagrees with IG's own verdict is reported
 unstamped (never eligible). IG's census refusal at the commit
 (`fullruntime.ErrSharedClassChangeTainted`) is a definite refusal:
