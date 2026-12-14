@@ -1164,6 +1164,7 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := bindingKey(binding)
+	s.touchExecCleanup(k) // an attempt, also when it does not commit
 	r, err := s.exec.Withdraw(ctx, binding)
 	if !r.Committed {
 		if err == nil {
@@ -1211,11 +1212,12 @@ func (s *SectionBackend) execCleanupGone(b Binding) bool {
 // RetryExecCleanups is skipped once, reported as pending; one still
 // pending after a failed retry stays until its container's cgroup is
 // proven gone (SetExecCleanupGone or SetCgroupGone): then the entry is
-// dropped without a retry,
-// as is an exec-only record, so a cleanup that never succeeds does not fail
-// every reconcile for the life of the node. A container that is only
-// unselected (no policy, no hold) is not gone: it keeps being retried.
-// Without a proof nothing is dropped.
+// dropped without a retry, as is an exec-only record, so a cleanup that
+// never succeeds does not fail every reconcile for the life of the node;
+// an exec backend that is a RetiredRetrier keeps retrying its own record
+// (RetryRetired, called at the end of every sweep). A container that is
+// only unselected (no policy, no hold) is not gone: it keeps being
+// retried. Without a proof nothing is dropped.
 func (s *SectionBackend) RetryExecCleanups(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1227,10 +1229,10 @@ func (s *SectionBackend) RetryExecCleanups(ctx context.Context) error {
 			continue
 		}
 		if s.execCleanupGone(pending.binding) {
-			// shortcut: the exec backend's stale state for the gone
-			// container is abandoned, not retried; its record is the exec
-			// backend's to drop. A record with other sections stays: the
-			// controller's Withdraw of the gone binding retries it.
+			// The exec backend's record of the gone container is its own
+			// to retry (RetiredRetrier, below); one with other sections
+			// stays: the controller's Withdraw of the gone binding retries
+			// it.
 			delete(s.execCleanups, k)
 			if plans = s.normalize(plans); plans.execOnly() {
 				delete(s.active, k)
@@ -1260,7 +1262,19 @@ func (s *SectionBackend) RetryExecCleanups(ctx context.Context) error {
 		}
 		errs = append(errs, fmt.Errorf("exec section: container %s: cleanup of the withdrawn exec route: %w", pending.binding.ContainerID, err))
 	}
+	if r, ok := s.exec.(RetiredRetrier); ok {
+		r.RetryRetired(ctx)
+	}
 	return errors.Join(errs...)
+}
+
+// RetiredRetrier is an exec backend that owns the retry of its withdrawn
+// records whose cleanup failed (igbackend.FullBackend: a detached instance
+// keeps its reservation until its stop succeeds), also after the section
+// backend forgot the binding. RetryExecCleanups calls it once per sweep;
+// it reports its own failures.
+type RetiredRetrier interface {
+	RetryRetired(context.Context)
 }
 
 func (s *SectionBackend) Withdraw(ctx context.Context, binding Binding) (WithdrawResult, error) {

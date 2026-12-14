@@ -1688,6 +1688,23 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 			t.Fatalf("cleanup not finished: %+v %+v", s.execCleanups, s.active)
 		}
 	})
+	// A fence retry whose WithdrawExec does not commit (a lock timeout) is
+	// an attempt too: the sweep of the same reconcile does not call the
+	// exec backend a second time.
+	t.Run("committed error, then uncommitted retry", func(t *testing.T) {
+		exec, s := setup(t, execPolicy)
+		exec.withdrawPostCommit = true
+		if r, err := s.WithdrawExec(ctx, b); err == nil || !r.Committed {
+			t.Fatalf("withdraw: %+v %v", r, err)
+		}
+		retry(t, exec, s, true, 1) // skipped once
+		exec.withdrawFail = true
+		if r, err := s.WithdrawExec(ctx, b); err == nil || r.Committed {
+			t.Fatalf("retry withdraw: %+v %v", r, err)
+		}
+		retry(t, exec, s, true, 2) // the uncommitted retry counts: skipped
+		retry(t, exec, s, true, 3) // the next reconcile retries
+	})
 	t.Run("held for an exec plan", func(t *testing.T) {
 		exec, s := setup(t, execPolicy)
 		exec.withdrawPostCommit = true
@@ -1703,6 +1720,27 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 		}
 		if len(s.execCleanups) != 1 {
 			t.Fatalf("entry lost while held: %+v", s.execCleanups)
+		}
+	})
+	// The sweep hands the exec backend its own retry (RetiredRetrier) at
+	// every sweep, also once it dropped a gone container's entry: the
+	// backend's record is still released.
+	t.Run("container gone, backend keeps retrying", func(t *testing.T) {
+		fake := &fakeBackend{plans: map[string]Plan{}}
+		exec := &retiredFakeBackend{fakeBackend: fake}
+		s, _ := NewSectionBackend(exec, nil, nil)
+		if _, err := s.Replace(ctx, b, plan(execPolicy)); err != nil {
+			t.Fatal(err)
+		}
+		fake.withdrawPostCommit = true
+		if r, err := s.WithdrawExec(ctx, b); err == nil || !r.Committed {
+			t.Fatalf("withdraw: %+v %v", r, err)
+		}
+		s.SetExecCleanupGone(func(Binding) bool { return true })
+		for i := 1; i <= 2; i++ {
+			if err := s.RetryExecCleanups(ctx); err != nil || len(s.execCleanups) != 0 || exec.retries != i {
+				t.Fatalf("sweep %d: %v, cleanups %+v, %d backend retries", i, err, s.execCleanups, exec.retries)
+			}
 		}
 	})
 	t.Run("container gone", func(t *testing.T) {
@@ -1816,3 +1854,11 @@ func TestSectionBackendNoExecPublishesNothing(t *testing.T) {
 		t.Fatalf("exec plan not timed: %+v %v", e, err)
 	}
 }
+
+// retiredFakeBackend is a fakeBackend that counts RetryRetired calls.
+type retiredFakeBackend struct {
+	*fakeBackend
+	retries int
+}
+
+func (b *retiredFakeBackend) RetryRetired(context.Context) { b.retries++ }

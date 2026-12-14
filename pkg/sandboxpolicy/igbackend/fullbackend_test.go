@@ -61,10 +61,13 @@ type fullTestInstance struct {
 	generation, pending                 uint64
 	epochs                              map[string]uint64
 	failUpdate, commitFailure, failStop bool
-	rootMismatches                      uint64
-	updates, stops, resumes             int
-	lease                               fullruntime.BindingLease
-	emit                                func(RawFullVerdict)
+	// failStopDetached: Stop detaches the route (closes the lease) and then
+	// fails, as a committed withdrawal with a cleanup error.
+	failStopDetached        bool
+	rootMismatches          uint64
+	updates, stops, resumes int
+	lease                   fullruntime.BindingLease
+	emit                    func(RawFullVerdict)
 }
 
 func (i *fullTestInstance) publish() (fullruntime.PublicationResult, error) {
@@ -121,7 +124,12 @@ func (i *fullTestInstance) Stop(context.Context) error {
 	if i.lease != nil {
 		err := i.lease.Close()
 		i.lease = nil
-		return err
+		if err != nil {
+			return err
+		}
+	}
+	if i.failStopDetached {
+		return errors.New("cleanup after detach")
 	}
 	return nil
 }
@@ -334,4 +342,45 @@ func TestFullBackendExecRootStatusClearedOnStopAndRestart(t *testing.T) {
 	if report, ok := b.ExecRootStatus(uid); ok {
 		t.Fatalf("failed restart still reports %+v", report)
 	}
+}
+
+// A withdrawal that commits with a cleanup error (a detached instance)
+// keeps its reservation; RetryRetired owns retrying its stop, with backoff,
+// also when no caller withdraws the binding again (its container exited),
+// and releases the reservation once the stop succeeds (SUB-10632).
+func TestFullBackendRetryRetiredReleasesDetachedRecord(t *testing.T) {
+	b, e, _, binding := fullBackendFixture(t)
+	ctx := context.Background()
+	at := time.Unix(1000, 0)
+	b.now = func() time.Time { return at }
+	var reported []error
+	b.onError = func(err error) { reported = append(reported, err) }
+	if _, err := b.Replace(ctx, binding, verdictPlan()); err != nil {
+		t.Fatal(err)
+	}
+	e.instance.failStopDetached = true
+	if r, err := b.Withdraw(ctx, binding); err == nil || !r.Committed {
+		t.Fatalf("withdraw: %+v %v", r, err)
+	}
+	if len(b.records) != 1 || e.instance.stops != 1 {
+		t.Fatalf("detached record: %d records, %d stops", len(b.records), e.instance.stops)
+	}
+	step := func(d time.Duration, wantStops, wantRecords int) {
+		t.Helper()
+		at = at.Add(d)
+		b.RetryRetired(ctx)
+		if e.instance.stops != wantStops || len(b.records) != wantRecords {
+			t.Fatalf("after %s: %d stops (want %d), %d records (want %d)", d, e.instance.stops, wantStops, len(b.records), wantRecords)
+		}
+	}
+	step(0, 1, 1)               // the Withdraw's failed stop backs off
+	step(retiredRetryMin, 2, 1) // retried, fails again: backoff doubles
+	step(retiredRetryMin, 2, 1) // not due yet
+	step(retiredRetryMin, 3, 1) // due
+	if len(reported) != 2 {
+		t.Fatalf("failures reported: %v", reported)
+	}
+	e.instance.failStopDetached = false
+	step(4*retiredRetryMin, 4, 0) // released: the slot counts no more
+	step(retiredRetryMax, 4, 0)
 }
