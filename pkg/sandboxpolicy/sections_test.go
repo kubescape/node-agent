@@ -1614,12 +1614,17 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 		}
 		return exec, s
 	}
-	retry := func(t *testing.T, exec *fakeBackend, s *SectionBackend, wantErr bool, wantWithdrawals int) {
+	retryHeld := func(t *testing.T, exec *fakeBackend, s *SectionBackend, held func(Binding) bool, wantErr bool, wantWithdrawals int) {
 		t.Helper()
-		if err := s.RetryExecCleanups(ctx, nil); (err != nil) != wantErr || exec.withdrawals != wantWithdrawals {
+		if err := s.RetryExecCleanups(ctx, held); (err != nil) != wantErr || exec.withdrawals != wantWithdrawals {
 			t.Fatalf("retry: %v, %d exec withdrawals (want %d)", err, exec.withdrawals, wantWithdrawals)
 		}
 	}
+	retry := func(t *testing.T, exec *fakeBackend, s *SectionBackend, wantErr bool, wantWithdrawals int) {
+		t.Helper()
+		retryHeld(t, exec, s, nil, wantErr, wantWithdrawals)
+	}
+	heldAll := func(Binding) bool { return true }
 	for _, unconfirmed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("exec-only cleanup error, unconfirmed %v", unconfirmed), func(t *testing.T) {
 			exec, s := setup(t, execPolicy)
@@ -1679,9 +1684,9 @@ func TestSectionBackendWithdrawExecStates(t *testing.T) {
 			if _, _, err := s.ReplaceExec(ctx, b, plan(execPolicy), errors.New("census held")); err == nil {
 				t.Fatal("held replace succeeded")
 			}
-			retry(t, exec, s, true, 1) // held: exec must not change
+			retryHeld(t, exec, s, heldAll, true, 1) // held, as the controller passes it: exec must not change
 		}
-		retry(t, exec, s, true, 2) // policy removed, no call: retried, fails again
+		retry(t, exec, s, true, 2) // hold lifted, policy removed, no call: retried, fails again
 		exec.withdrawPostCommit = false
 		retry(t, exec, s, false, 3)
 		if len(s.execCleanups) != 0 || len(s.active) != 0 {

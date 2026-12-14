@@ -1248,6 +1248,10 @@ func (s *SectionBackend) RetryExecCleanups(ctx context.Context, held func(Bindin
 			continue
 		}
 		if held(pending.binding) {
+			// The call this sweep follows was held too: it counts as the
+			// skip, so the first unheld sweep retries.
+			pending.touched = false
+			s.execCleanups[k] = pending
 			errs = append(errs, fmt.Errorf("exec section: container %s: cleanup of the withdrawn exec route is pending (exec held)", pending.binding.ContainerID))
 			continue
 		}
