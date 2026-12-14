@@ -157,16 +157,17 @@ denied path runs, no refresh error), then:
 | --- | --- | --- |
 | `same` | re-create as `uid-hold-2`, same mode | IG accepts it, Ready True, enforced (Strict: EPERM; Audit: would-deny) with verdicts attributed to `uid-hold-2` |
 | `modechange` | re-create in the other mode | Audit held, Strict back: switched to Strict in place (live Audit to Strict switch, no live Audit history), Ready True, deny verdicts attributed to `uid-hold-2` (before SUB-10616: each refresh `ExecHoldModeChange`). Strict held, Audit back: switched in place (live exec mode switch), Ready True, would-deny verdicts attributed to `uid-hold-2` |
-| `switch` (`enforce` only) | no delete: edit the bound policy to Audit, then back to Strict | Audit: Ready True, the denied path runs with a would-deny verdict (no exec refused). Strict again (live Audit to Strict switch, the audited probes have exited): Ready True, the denied path is denied with a deny verdict attributed to `uid-hold-1`. Not run yet on a kernel guest for SUB-10616 |
-| `switch-tainted` (`enforce` only) | as `switch`, with a live `/tmp/x/sleep` started under Audit (`pods.sh` `taint`) before the edit back to Strict, then killed (`untaint`) | Strict with the live process: each refresh `ExecModeSwitchRestartRequired` with the Audit history counts, the route stays Audit (would-deny). After `untaint`: switched, Ready True, enforced. Not run yet |
+| `switch` (`enforce` only) | no delete: edit the bound policy to Audit, then back to Strict | Audit: Ready True, the denied path runs with a would-deny verdict (no exec refused). Strict again (live Audit to Strict switch, the audited probes have exited): Ready True, the denied path is denied with a deny verdict attributed to `uid-hold-1`. |
+| `switch-tainted` (`enforce` only) | as `switch`, with a live `/tmp/x/sleep` started under Audit (`pods.sh` `taint`) before the edit back to Strict, then killed (`untaint`) | Strict with the live process: each refresh `ExecModeSwitchRestartRequired` with the Audit history counts, the route stays Audit (would-deny). After `untaint`: switched, Ready True, enforced |
 | `expiry` | wait past the 20 s grace, then re-create same mode | withdrawn at expiry; each refresh `ExecHoldExpired`; no exec refused |
 
 Measured on Debian 13 (6.12, containerd 1.7), both modes. With IG
 `4a2729b5` (live exec mode switch) every case, `switch` included, was run on
 AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3, runc 1.4); `modechange`
 in both modes, `same` in both modes, `expiry` Strict.
-The `switch` case's back-to-Strict step changed with the live Audit to
-Strict switch (SUB-10616); that run predates it.
+With the live Audit to Strict switch (SUB-10616) every case above (`same` and
+`modechange` in both modes, `switch`, `switch-tainted`, `expiry` Strict) passed
+on AL2023 6.12.113 and 6.18.56 (x86, IG pin `b795ff0e8`).
 
 ### Live exec mode switch on the restart fence (`TestExecFenceSwitchKernel`)
 
@@ -200,7 +201,8 @@ NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 FENCE_PROVISION_BIN=$PWD/fence-provision F
 | `strengthen-kill` (fresh pod) | as `strengthen` up to the guard's strengthen; the process then kills itself (SIGKILL, exit 137) before IG's commit |
 | `after-strengthen-kill` (same pod, right after `strengthen-kill`) | a new process adopts the fence: the child is Strict, bound to the dead incarnation; every exec in the container is refused (fail-closed); an Audit publication (the policy reverted) is refused as keeps-Strict over no route of this agent (the controller's `ExecModeSwitchInterrupted`) |
 
-The four Audit to Strict phases (SUB-10616) are not run yet.
+The four Audit to Strict phases (SUB-10616) passed on AL2023 6.12.113 and 6.18.56
+(x86), with every `TestExecHoldControllerE2EKernel` case of the table above.
 
 Measured on AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3.7, runc 1.4.3),
 IG `4a2729b5`.
