@@ -2062,12 +2062,13 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 		return nil
 	}
 	if err == nil && res.Confirmed && res.ExecAudit {
-		// The route was published Audit. A configuration that moved to a
-		// Strict classification since (DESIGN 5, Q8) refuses the start:
-		// nothing more is published here, no class change runs in the NRI
-		// handler, and kubelet's retry starts a new container Strict from
-		// its first publication. A move toward Audit, or none, starts.
-		if now := p.classify(ctx, req, deadline); now.Class == sandboxpolicy.PodSelected && now.Strict && now.ConfigDigest != c.ConfigDigest {
+		// The route was published Audit. A configuration whose exec class
+		// moved to Strict since (DESIGN 5, Q8) refuses the start: nothing
+		// more is published here, no class change runs in the NRI handler,
+		// and kubelet's retry starts a new container Strict from its first
+		// publication. A move toward Audit, none, or a change of another
+		// section (a gate-Strict network policy) starts.
+		if now := p.classify(ctx, req, deadline); now.Class == sandboxpolicy.PodSelected && now.ExecStrict && now.ConfigDigest != c.ConfigDigest {
 			why := "the classification moved to Strict after the exec route was published Audit; the start is refused and retried Strict"
 			p.setStatus(pod, now, StateFaulted, why)
 			return fmt.Errorf("start gate: container %s of pod %s refused: %s", ctr.GetName(), podName(pod), why)

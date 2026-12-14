@@ -501,17 +501,29 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 		c.ConfigDigest = digest(d)
 		return c
 	}
+	// execAt: a pod with exec rules whose exec class is execStrict and
+	// whose pod-wide gate class is gate (another section, a network
+	// policy, may make it gate-Strict).
+	execAt := func(gate, execStrict bool, d byte) sandboxpolicy.PodClassification {
+		c := at(withExec(sel(gate)), d)
+		c.ExecStrict = execStrict
+		return c
+	}
 	for _, tc := range []struct {
 		name      string
 		from, to  sandboxpolicy.PodClassification
 		execAudit bool
 		refused   bool
 	}{
-		{name: "audit to strict", from: at(withExec(sel(false)), 1), to: at(withExec(sel(true)), 2), execAudit: true, refused: true},
-		{name: "no move", from: at(withExec(sel(false)), 1), to: at(withExec(sel(false)), 1), execAudit: true},
-		{name: "same digest", from: at(withExec(sel(false)), 1), to: at(withExec(sel(true)), 1), execAudit: true},
-		{name: "strict bind", from: at(withExec(sel(true)), 1), to: at(withExec(sel(true)), 2)},
-		{name: "toward audit", from: at(withExec(sel(true)), 1), to: at(withExec(sel(false)), 2)},
+		{name: "audit to strict", from: execAt(false, false, 1), to: execAt(true, true, 2), execAudit: true, refused: true},
+		{name: "no move", from: execAt(false, false, 1), to: execAt(false, false, 1), execAudit: true},
+		{name: "same digest", from: execAt(false, false, 1), to: execAt(true, true, 1), execAudit: true},
+		{name: "strict bind", from: execAt(true, true, 1), to: execAt(true, true, 2)},
+		{name: "toward audit", from: execAt(true, true, 1), to: execAt(false, false, 2)},
+		// Review round 2: a gate-Strict pod (an enforce network policy)
+		// with an Audit exec plan; another edit moves the digest only.
+		{name: "gate strict, exec audit, digest moved", from: execAt(true, false, 1), to: execAt(true, false, 2), execAudit: true},
+		{name: "gate strict, exec moved to strict", from: execAt(true, false, 1), to: execAt(true, true, 2), execAudit: true, refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := &fakeGate{classes: []sandboxpolicy.PodClassification{tc.from, tc.to}, marks: [][]sandboxpolicy.PodSectionResult{ok()}, confs: conf(sandboxpolicy.PodSectionConfirmed, tc.from.Strict), fenceActive: true, bind: ExecBindResult{Confirmed: true, ExecAudit: tc.execAudit}}

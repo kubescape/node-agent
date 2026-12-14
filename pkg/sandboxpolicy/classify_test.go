@@ -907,6 +907,40 @@ func TestClassifyAuditPolicyWithEnforceOverrideIsStrict(t *testing.T) {
 	}
 }
 
+// ExecStrict is the exec class only: another section's enforce (a network
+// policy, an enforce override of privilege) leaves an Audit exec plan
+// Audit, while the pod-wide Strict follows it (SUB-10616 review round 2).
+func TestClassifyExecStrict(t *testing.T) {
+	pod, facts := testPod("ns", "pod")
+	mode := func(name string, m api.PolicyMode, spec api.PolicySpec) *api.SandboxPolicy {
+		p := policy(name, "ns")
+		p.Spec.PolicySpec = spec
+		p.Spec.Mode = m
+		return p
+	}
+	execRule := execSpec()
+	execRule.Exec.Rules[0].Action, execRule.Exec.Rules[0].Mode = api.ActionDeny, api.RuleEnforce
+	priv := api.PolicySpec{Containers: []string{"*"}, Privilege: privilegeSection(api.ActionAllow)}
+	priv.Privilege.Rules[0].Mode = api.RuleEnforce
+	for _, tc := range []struct {
+		name               string
+		policies           []runtime.Object
+		strict, execStrict bool
+	}{
+		{"audit exec", []runtime.Object{mode("e", api.ModeAudit, execSpec())}, false, false},
+		{"enforce exec", []runtime.Object{mode("e", api.ModeEnforce, execSpec())}, true, true},
+		{"audit exec, enforce exec rule", []runtime.Object{mode("e", api.ModeAudit, execRule)}, true, true},
+		{"audit exec, enforce network", []runtime.Object{mode("e", api.ModeAudit, execSpec()), mode("n", api.ModeEnforce, netSpec(api.ActionDeny))}, true, false},
+		{"audit exec, enforce privilege override", []runtime.Object{mode("e", api.ModeAudit, execSpec()), mode("p", api.ModeAudit, priv)}, true, false},
+		{"enforce network, no exec", []runtime.Object{mode("n", api.ModeEnforce, netSpec(api.ActionDeny))}, true, false},
+	} {
+		got := classifyOne(t, syncedController(t, tc.policies...), pod, facts)
+		if got.Class != PodSelected || got.Strict != tc.strict || got.ExecStrict != tc.execStrict {
+			t.Errorf("%s: Strict %v ExecStrict %v, want %v %v: %+v", tc.name, got.Strict, got.ExecStrict, tc.strict, tc.execStrict, got)
+		}
+	}
+}
+
 // expandIdentity removes the identity section before classification, so the
 // gate reads what it requested from identityStatus: an identity default with an
 // enforce override makes an Audit policy Strict, and identity next to http is

@@ -2490,10 +2490,14 @@ Selected pod with exec rules, `StartContainer`:
    exec section committed the plan and IG adopted the init), the handover
    and the attestation passed. A nil error alone is never confirmation.
 8. when the confirmed route is Audit (`ExecBindResult.ExecAudit`), classifies
-   the pod again: if the configuration moved it to Strict meanwhile (a
-   different `ConfigDigest`), the start is refused and the pod's gate state
-   is faulted. The kubelet retries, and the new container starts Strict. No
-   class change runs in the NRI handler.
+   the pod again: if the configuration moved its exec class to Strict
+   meanwhile (`PodClassification.ExecStrict`: an exec policy in enforce mode,
+   or an exec rule or default overridden to enforce; and a different
+   `ConfigDigest`), the start is refused and the pod's gate state is faulted.
+   The kubelet retries, and the new container starts Strict. A change of
+   another section (an enforce network policy that makes the pod
+   gate-Strict) does not refuse the start. No class change runs in the NRI
+   handler.
 
 A container of the pod that no exec policy selects (for example an init
 container under `containers: ["*"]`, or a sidecar outside the policy's
