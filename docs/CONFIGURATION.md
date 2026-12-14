@@ -159,7 +159,7 @@ correlation is an upgrade, not a dependency.
 | `hostMonitoringEnabled` | bool | `false` | Monitor the host's own namespace as a synthetic container |
 | `prometheusExporterEnabled` | bool | `false` | Enable Prometheus metrics |
 | `fullPathTracingEnabled` | bool | `true` | Include full executable paths |
-| `openEventsBufferBytes` | uint32 | `0` | Size of the open event ring buffer in bytes. 0 keeps the gadget default (256 KiB). Otherwise a power of two of at least one page. See `docs/features/trace-open-ring-buffer.md` |
+| `openEventsBufferBytes` | int64 | `0` | Size of the open event ring buffer in bytes. 0 keeps the gadget default (256 KiB). Otherwise a power of two from one page to 2 GiB. See `docs/features/trace-open-ring-buffer.md` |
 | `enableEmbeddedSBOMs` | bool | `false` | Use embedded SBOMs from images |
 | `partialProfileGenerationEnabled` | bool | `true` | Allow partial profile generation |
 | `ignoreRuleBindings` | bool | `false` | Apply all rules to all pods regardless of bindings. When enabled, RuntimeAlertRuleBinding objects are not watched, every monitored container is kept for runtime detection, and per-pod binding bookkeeping is skipped (rules are resolved directly from the rule creator). |

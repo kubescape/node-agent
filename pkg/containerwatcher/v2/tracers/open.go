@@ -148,7 +148,7 @@ func openGadgetParams(cfg config.Config) map[string]string {
 		"operator.oci.ebpf.paths": strconv.FormatBool(cfg.EnableFullPathTracing),
 	}
 	if cfg.OpenEventsBufferBytes != 0 {
-		params["operator.oci.ebpf.events_max_entries"] = strconv.FormatUint(uint64(cfg.OpenEventsBufferBytes), 10)
+		params["operator.oci.ebpf.events_max_entries"] = strconv.FormatInt(cfg.OpenEventsBufferBytes, 10)
 	}
 	return params
 }

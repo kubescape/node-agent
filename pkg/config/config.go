@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -177,7 +178,7 @@ type Config struct {
 	NetworkStreamingInterval       time.Duration                        `mapstructure:"networkStreamingInterval"`
 	NodeName                       string                               `mapstructure:"nodeName"`
 	NodeProfileInterval            time.Duration                        `mapstructure:"nodeProfileInterval"`
-	OpenEventsBufferBytes          uint32                               `mapstructure:"openEventsBufferBytes"`
+	OpenEventsBufferBytes          int64                                `mapstructure:"openEventsBufferBytes"`
 	OrderedEventQueue              OrderedEventQueueConfig              `mapstructure:"orderedEventQueue"`
 	PodName                        string                               `mapstructure:"podName"`
 	ProcfsPidScanInterval          time.Duration                        `mapstructure:"procfsPidScanInterval"`
@@ -832,12 +833,14 @@ func (c *Config) IsMetricsEnabled() bool {
 // validateOpenEventsBufferBytes accepts 0 (the gadget default) or a BPF ring
 // buffer size: a power of two of at least one page. The kernel rejects other
 // sizes when the open gadget loads, which would stop open events.
-func validateOpenEventsBufferBytes(n uint32) error {
+func validateOpenEventsBufferBytes(n int64) error {
 	if n == 0 {
 		return nil
 	}
-	if n < uint32(os.Getpagesize()) || n&(n-1) != 0 {
-		return fmt.Errorf("openEventsBufferBytes must be 0 or a power of two of at least %d bytes, got %d", os.Getpagesize(), n)
+	// The gadget parameter is a __u32, so a bigger value must fail here
+	// instead of wrapping around.
+	if n < int64(os.Getpagesize()) || n > math.MaxUint32 || n&(n-1) != 0 {
+		return fmt.Errorf("openEventsBufferBytes must be 0 or a power of two from %d to 2147483648 bytes, got %d", os.Getpagesize(), n)
 	}
 	return nil
 }

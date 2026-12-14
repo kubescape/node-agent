@@ -8,10 +8,10 @@ import (
 )
 
 func TestValidateOpenEventsBufferBytes(t *testing.T) {
-	page := uint32(os.Getpagesize())
+	page := int64(os.Getpagesize())
 	tests := []struct {
 		name    string
-		n       uint32
+		n       int64
 		wantErr bool
 	}{
 		{"zero keeps the gadget default", 0, false},
@@ -21,6 +21,9 @@ func TestValidateOpenEventsBufferBytes(t *testing.T) {
 		{"below one page", page / 2, true},
 		{"not a power of two", 3 * 1024 * 1024, true},
 		{"one byte", 1, true},
+		{"2 GiB, the largest power of two in a u32", 1 << 31, false},
+		{"4 GiB does not fit the gadget parameter", 1 << 32, true},
+		{"negative", -4096, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -37,13 +40,16 @@ func TestLoadConfig_OpenEventsBufferBytes(t *testing.T) {
 		name    string
 		json    string
 		env     string
-		want    uint32
+		want    int64
 		wantErr bool
 	}{
 		{"absent keeps the gadget default", `{}`, "", 0, false},
 		{"set in config.json", `{"openEventsBufferBytes": 8388608}`, "", 8 * 1024 * 1024, false},
 		{"set only in the environment", `{}`, "8388608", 8 * 1024 * 1024, false},
 		{"not a power of two is refused", `{"openEventsBufferBytes": 3000000}`, "", 0, true},
+		{"4 GiB + 4 KiB is refused, not wrapped to 4 KiB", `{"openEventsBufferBytes": 4294971392}`, "", 0, true},
+		{"4 GiB is refused, not wrapped to 0", `{"openEventsBufferBytes": 4294967296}`, "", 0, true},
+		{"negative is refused", `{"openEventsBufferBytes": -4096}`, "", 0, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
