@@ -923,10 +923,14 @@ func TestExecFenceHeldMixedCleanupWaitsForCensus(t *testing.T) {
 // only) finds an inherited exec route with no record in this process
 // (withdrawManagedFence with hasOld false, which writes no
 // execWithdrawPending): a cleanup error of its WithdrawExec stays pending in
-// the section backend and is retried until it succeeds (SUB-10632, #1284
-// review case a).
+// the section backend (execCleanup, execCleanups). Once the child is Off the
+// gate is skipped, but the binding's Replace still sees the pending cleanup
+// and retries it at every reconcile (RetryExecCleanups too, once no call
+// touches the binding); the policy is not Ready and the binding does not
+// attest until it succeeds (SUB-10632, #1284 review case a, and the
+// controller.go withdrawManagedFence hasOld finding at 549424bb).
 func TestExecFenceNoExecInheritedCleanupErrorIsRetried(t *testing.T) {
-	c, probe, execBackend, _, _, _, _ := sectionFenceSetup(t, networkOnlyPolicy("net"))
+	c, probe, execBackend, _, _, writer, _ := sectionFenceSetup(t, networkOnlyPolicy("net"))
 	probe.inherited = true
 	b := binding()
 	execBackend.withdrawPostCommit = true
@@ -935,10 +939,24 @@ func TestExecFenceNoExecInheritedCleanupErrorIsRetried(t *testing.T) {
 	if execBackend.withdrawals != 1 || len(sections.execCleanups) != 1 {
 		t.Fatalf("inherited route: %d exec withdrawals, cleanups %+v", execBackend.withdrawals, sections.execCleanups)
 	}
-	probe.inherited = false // the child is Off
-	_ = c.Refresh(t.Context(), readBindings(b))
-	if execBackend.withdrawals < 2 {
-		t.Fatalf("failing cleanup not retried: %d exec withdrawals", execBackend.withdrawals)
+	if _, owned := c.active[bindingKey(b)]; owned {
+		t.Fatalf("restart scenario: the gate wrote a controller record: %+v", c.active[bindingKey(b)])
+	}
+	probe.inherited = false // the child is Off: the gate is skipped
+	for i := 0; i < 2; i++ {
+		withdrawals := execBackend.withdrawals
+		if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
+			t.Fatalf("refresh %d: no error while the cleanup fails", i)
+		}
+		if execBackend.withdrawals <= withdrawals || len(sections.execCleanups) != 1 {
+			t.Fatalf("refresh %d: failing cleanup not retried: %d -> %d exec withdrawals, cleanups %+v", i, withdrawals, execBackend.withdrawals, sections.execCleanups)
+		}
+		if cond := condition(writer.reports["net"], "Ready"); cond == nil || cond.Status == metav1.ConditionTrue {
+			t.Fatalf("refresh %d: policy Ready while its exec cleanup fails: %+v", i, cond)
+		}
+		if err := sections.Attest(t.Context(), b, sections.active[bindingKey(b)].revision); err == nil {
+			t.Fatalf("refresh %d: binding attests while its exec cleanup fails", i)
+		}
 	}
 	execBackend.withdrawPostCommit = false
 	_ = c.Refresh(t.Context(), readBindings(b))
@@ -947,6 +965,9 @@ func TestExecFenceNoExecInheritedCleanupErrorIsRetried(t *testing.T) {
 	}
 	if len(sections.execCleanups) != 0 || sections.active[bindingKey(b)].execCleanup || c.active[bindingKey(b)].protectionUnconfirmed {
 		t.Fatalf("cleanup not finished: %+v, %+v, %+v", sections.execCleanups, sections.active[bindingKey(b)], c.active[bindingKey(b)])
+	}
+	if cond := condition(writer.reports["net"], "Ready"); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("policy not Ready after the cleanup succeeded: %+v", cond)
 	}
 }
 
