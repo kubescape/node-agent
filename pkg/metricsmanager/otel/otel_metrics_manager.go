@@ -294,7 +294,7 @@ func NewOTELMetricsManager(ownContainerID, ownPodUID string, hostCgroupMounted b
 		[]float64{0.01, 0.05, 0.1, 0.5, 1, 2.5, 5, 10, 15, 30})
 
 	m.sandboxExecModeSwitchIneligible = mustGauge("node_agent.sandbox_policy.exec_mode_switch.ineligible_bindings",
-		"Audit exec bindings whose class-change census read Audit history at the last reconcile: they cannot switch to Strict without a restart")
+		"Audit exec bindings whose policy moved toward Strict at the last reconcile, by census: ineligible (IG's class-change census read Audit history, a restart is needed) or unknown (the census could not be read)")
 
 	registerResourceMetrics(meter, &m.containerCount, ownContainerID, ownPodUID, hostCgroupMounted)
 
@@ -671,8 +671,9 @@ func (m *OTELMetricsManager) ReportSandboxPolicyExecModeSwitch(direction, result
 	m.sandboxExecModeSwitchTotal.Add(context.Background(), 1, metric.WithAttributes(attribute.String("direction", direction), attribute.String("result", result)))
 }
 
-func (m *OTELMetricsManager) ReportSandboxPolicyExecModeSwitchIneligible(bindings int) {
-	m.sandboxExecModeSwitchIneligible.Record(context.Background(), float64(bindings))
+func (m *OTELMetricsManager) ReportSandboxPolicyExecModeSwitchIneligible(ineligible, unknown int) {
+	m.sandboxExecModeSwitchIneligible.Record(context.Background(), float64(ineligible), metric.WithAttributes(attribute.String("census", "ineligible")))
+	m.sandboxExecModeSwitchIneligible.Record(context.Background(), float64(unknown), metric.WithAttributes(attribute.String("census", "unknown")))
 }
 
 func (m *OTELMetricsManager) ReportSandboxPolicyExecModeSwitchDrain(seconds float64) {

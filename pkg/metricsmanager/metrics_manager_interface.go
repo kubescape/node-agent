@@ -128,10 +128,12 @@ type MetricsManager interface {
 	// unsupported; direction to_strict: committed, tainted, draining,
 	// failed, unknown).
 	ReportSandboxPolicyExecModeSwitch(direction, result string)
-	// ReportSandboxPolicyExecModeSwitchIneligible sets how many Audit exec
-	// bindings IG's census read with Audit history at the last reconcile
-	// (they cannot switch to Strict without a restart).
-	ReportSandboxPolicyExecModeSwitchIneligible(bindings int)
+	// ReportSandboxPolicyExecModeSwitchIneligible sets, for the Audit exec
+	// bindings whose policy moved toward Strict at the last reconcile, how
+	// many IG's census read with Audit history (they cannot switch without a
+	// restart) and how many it could not read (unknown, never counted as
+	// eligible).
+	ReportSandboxPolicyExecModeSwitchIneligible(ineligible, unknown int)
 	// ReportSandboxPolicyExecModeSwitchDrain records how long one switch
 	// publication took (committed, or refused as draining), in seconds.
 	ReportSandboxPolicyExecModeSwitchDrain(seconds float64)

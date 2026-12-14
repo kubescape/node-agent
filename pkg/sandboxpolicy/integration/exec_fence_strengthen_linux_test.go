@@ -210,3 +210,40 @@ func TestExecFenceAuditToStrictAfterFailedRollback(t *testing.T) {
 		}
 	}
 }
+
+// An agent that crashed after the strengthen, before the commit or the
+// rollback (DESIGN 4.5 "A->S after step 2", accepted fail-closed): the next
+// agent finds the child Strict, bound to the dead incarnation, under a
+// Strict pod fallback, and holds no custody of its route. An Audit plan
+// (the policy reverted) is refused as keeps-Strict over no route of this
+// agent (Bound false), which the controller reports as
+// ExecModeSwitchInterrupted on a node that can switch
+// (TestExecModeSwitchInterruptedAfterRestart), never Ready; nothing is
+// weakened or refenced, and RollbackClassStrengthen does nothing (no
+// custody). The kernel phases strengthen-kill and after-strengthen-kill
+// show the same on a real fence.
+func TestExecFenceAuditToStrictCrashAfterStrengthen(t *testing.T) {
+	m, f, b := testFenceManager()
+	s := &strengthenFenceFake{weakenFenceFake: &weakenFenceFake{runtimeFenceFake: f}}
+	m.kernel = s
+	child := rf.ChildRef{ID: 11, Identity: fenceBindingID(b)}
+	f.state = rf.PodState{PodRef: rf.PodRef{ID: 10, UIDHash: fenceHash("pod"), Revision: 4}, Fallback: rf.Strict, Children: []rf.ChildState{{ChildRef: child, Mode: rf.Strict, Owner: 7, Generation: 5}}}
+	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeAudit, "a1"), Known: true, Scope: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.members) != 1 || f.members[0].Mode != rf.Strict {
+		t.Fatalf("census members %+v, want the child kept Strict", f.members)
+	}
+	var kept *sandboxpolicy.ExecFenceKeepsStrictError
+	if err := m.BeforeReplace(t.Context(), b, "a1"); !errors.As(err, &kept) || kept.Bound {
+		t.Fatalf("BeforeReplace: %v, want keeps-Strict over no route of this agent", err)
+	}
+	m.SetAttester(&auditAttester{generation: 5})
+	if err := m.RollbackClassStrengthen(t.Context(), b); err != nil {
+		t.Fatalf("rollback without custody: %v", err)
+	}
+	if len(s.weakened) != 0 || len(f.sealed) != 0 {
+		t.Fatalf("weakened %v refenced %v, want the child left Strict", s.weakened, f.sealed)
+	}
+}

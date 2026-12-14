@@ -241,10 +241,13 @@ type Controller struct {
 	// execSwitches: bindings with a Strict to Audit switch in progress
 	// (markClassChange), pruned with the binding. Guarded by mu.
 	execSwitches map[string]execSwitch
-	// strictEligible: IG's Audit to Strict census of each live Audit exec
-	// binding at the last reconcile (refreshStrictEligibility), rebuilt each
-	// time. Guarded by mu.
-	strictEligible map[string]strictEligibility
+	// strictCensusReads: IG's Audit to Strict census of each binding whose
+	// policy moved toward Strict, read once per reconcile (strictCensus);
+	// strictEligible is built from them (refreshStrictEligibility). Both
+	// are reset at each reconcile and before every other status write
+	// (resetStrictEligibility). Guarded by mu.
+	strictCensusReads map[string]strictCensusRead
+	strictEligible    map[string]strictEligibility
 	// nativeIDs holds, by binding key, the native policy ID of the
 	// binding's exec route (applyNativeID). Pruned with execHolds.
 	nativeIDs map[string]types.UID
@@ -1082,6 +1085,8 @@ func (c *Controller) RewriteExecStatuses(ctx context.Context) error {
 			report = c.report(p, errExecStatusNotReported)
 		} else {
 			report = report.DeepCopy()
+			// The census behind it is not current.
+			report.Status.Conditions = slices.DeleteFunc(report.Status.Conditions, func(c metav1.Condition) bool { return c.Type == ExecStrictEligible })
 		}
 		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, true), p.gateClass()), report); err != nil {
 			errs = append(errs, fmt.Errorf("write node status %s: %w", report.Name, err))
@@ -1172,6 +1177,7 @@ func (c *Controller) stopReporting(ctx context.Context, reason, message string) 
 }
 
 func (c *Controller) reportStopping(ctx context.Context, reason, message string) error {
+	c.resetStrictEligibility()
 	if c.writer == nil {
 		return nil
 	}
@@ -1517,6 +1523,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	var built *configBuild
 	defer func() { c.publishClassifySnap(built) }()
 	c.plansComplete.Store(false)
+	c.resetStrictEligibility()
 	if c.configError != nil {
 		return c.reportConfigFailure(ctx)
 	}
@@ -1820,7 +1827,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 	}
 
-	c.refreshStrictEligibility(ctx)
+	c.refreshStrictEligibility()
 	if c.writer != nil {
 		for _, p := range policies {
 			if p.identity.UID == "" {
@@ -1954,6 +1961,7 @@ func (c *Controller) rejectBindings(ctx context.Context, failure error) error {
 }
 
 func (c *Controller) reportBindingFailure(ctx context.Context, failure error) error {
+	c.resetStrictEligibility()
 	// No binding was applied from this snapshot: there is no count to report.
 	c.failedBindings = nil
 	var statusErrors []error
@@ -2548,6 +2556,7 @@ func (e *withdrawalCleanupError) Unwrap() error { return e.error }
 // bindings during API loss rather than use an incomplete config snapshot to
 // authorize state transitions. Backend.Close remains the shutdown cleanup path.
 func (c *Controller) reportConfigFailure(ctx context.Context) error {
+	c.resetStrictEligibility()
 	// No backend call is safe here: Replace may resume a pending publication.
 	// Retain ownership without claiming protection until a fresh attestation.
 	for key, old := range c.active {

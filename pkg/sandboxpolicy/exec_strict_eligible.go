@@ -5,27 +5,31 @@ package sandboxpolicy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// ExecStrictEligible is the informational condition that tells, before an
-// edit, whether a policy's running containers on this node could switch
-// their exec from Audit to Strict without a restart (SUB-10616, DESIGN 6.3):
-// True when IG's census of every Audit exec binding of the policy reads no
-// Audit history, False when at least one has history (the message gives the
-// counts), Unknown when a census could not be read or the node cannot
-// switch. A policy with no Audit exec binding on this node has no such
+// ExecStrictEligible is the informational condition on a policy edited
+// from Audit to Strict whose running containers on this node keep their
+// Audit route this refresh (SUB-10616, DESIGN 6.3): True when IG's census of
+// each such binding read no Audit history (the switch did not commit for
+// another cause), False when at least one has history (the message gives
+// the counts), Unknown when a census could not be read. The census is read
+// only for a binding whose policy moved toward Strict, once per refresh
+// (strictCensus), so a policy with no such binding on this node has no
 // condition. Like ExecBindingHeld it never changes Ready.
 const ExecStrictEligible = "ExecStrictEligible"
 
 // ExecModeSwitchIneligibleGauge is an ExecModeSwitchMetrics that also
-// reports the number of Audit exec bindings whose census read Audit history
-// at the last reconcile (node_agent.sandbox_policy.exec_mode_switch.ineligible_bindings).
+// reports, for the bindings whose census was read at the last reconcile,
+// how many read Audit history and how many could not be read
+// (node_agent.sandbox_policy.exec_mode_switch.ineligible_bindings, by
+// census).
 type ExecModeSwitchIneligibleGauge interface {
-	ReportSandboxPolicyExecModeSwitchIneligible(bindings int)
+	ReportSandboxPolicyExecModeSwitchIneligible(ineligible, unknown int)
 }
 
 // strictEligibility is one binding's census at the last reconcile.
@@ -35,44 +39,80 @@ type strictEligibility struct {
 	cause  string            // why unknown
 }
 
-// refreshStrictEligibility reads IG's census of every binding whose
-// committed exec route is one Audit policy, after the reconcile's
-// publications. The map is rebuilt each time: a binding that ended, a census
-// that failed, or a new agent process (empty) never keeps an old True.
-// Callers hold c.mu.
-func (c *Controller) refreshStrictEligibility(ctx context.Context) {
+// strictCensusRead is one census read of this reconcile (strictCensus).
+type strictCensusRead struct {
+	policy types.UID
+	census *ExecStrictCensus
+	err    error
+}
+
+// resetStrictEligibility forgets the censuses: at the start of each
+// reconcile, and before every status written without one (a configuration
+// or binding failure, stopping, a rewrite), so ExecStrictEligible is never
+// carried over from an earlier census. The gauge is reset with it. Callers
+// hold c.mu.
+func (c *Controller) resetStrictEligibility() {
+	c.strictCensusReads, c.strictEligible = nil, nil
+	if gauge, ok := c.options.ExecModeSwitchMetrics.(ExecModeSwitchIneligibleGauge); ok {
+		gauge.ReportSandboxPolicyExecModeSwitchIneligible(0, 0)
+	}
+}
+
+// strictCensus reads IG's census of the binding's route at most once per
+// reconcile (DESIGN 4.4 step 1), for policy, the Strict policy the binding
+// moves to. The hold path and markStrictward share the read, so one refresh
+// never decides on two different censuses. Callers hold c.mu.
+func (c *Controller) strictCensus(ctx context.Context, key string, policy types.UID) (*ExecStrictCensus, error) {
+	if read, ok := c.strictCensusReads[key]; ok {
+		return read.census, read.err
+	}
+	read := strictCensusRead{policy: policy}
+	if reader, ok := c.backend.(ExecStrictEligibilityReader); !ok {
+		read.err = errors.New("the backend reads no class-change census")
+	} else if census, err := reader.ExecStrictEligibility(ctx, c.bindings[key]); err != nil {
+		read.err = err
+	} else {
+		read.census = &census
+	}
+	if c.strictCensusReads == nil {
+		c.strictCensusReads = map[string]strictCensusRead{}
+	}
+	c.strictCensusReads[key] = read
+	return read.census, read.err
+}
+
+// refreshStrictEligibility builds ExecStrictEligible from this reconcile's
+// census reads, for the bindings still live on their Audit route (a switch
+// that committed is not listed), and reports the gauge. Callers hold c.mu.
+func (c *Controller) refreshStrictEligibility() {
 	c.strictEligible = map[string]strictEligibility{}
-	supported := c.execStrictSwitchSupported()
-	ineligible := 0
-	for key, old := range c.active {
+	ineligible, unknown := 0, 0
+	for key, read := range c.strictCensusReads {
 		if _, live := c.bindings[key]; !live {
 			continue
 		}
-		exec := old.committedExec()
-		if len(exec) != 1 || !ExecPlanAuditOnly(Plan{Policies: exec}) {
+		old, ok := c.active[key]
+		if exec := old.committedExec(); !ok || len(exec) != 1 || !ExecPlanAuditOnly(Plan{Policies: exec}) {
 			continue
 		}
-		entry := strictEligibility{policy: exec[0].Identity.UID}
-		if !supported {
-			entry.cause = "this node's exec engine or exec restart fence cannot switch a running container"
-		} else if census, err := c.strictCensus(ctx, key); err != nil {
-			entry.cause = err.Error()
-		} else {
-			entry.census = census
-			if !census.Eligible() {
-				ineligible++
-			}
+		entry := strictEligibility{policy: read.policy, census: read.census}
+		switch {
+		case read.err != nil:
+			entry.cause = read.err.Error()
+			unknown++
+		case !read.census.Eligible():
+			ineligible++
 		}
 		c.strictEligible[key] = entry
 	}
 	if gauge, ok := c.options.ExecModeSwitchMetrics.(ExecModeSwitchIneligibleGauge); ok {
-		gauge.ReportSandboxPolicyExecModeSwitchIneligible(ineligible)
+		gauge.ReportSandboxPolicyExecModeSwitchIneligible(ineligible, unknown)
 	}
 }
 
 // strictEligibleCondition is the ExecStrictEligible status, reason and
 // message for policy uid, from the last reconcile's censuses.
-// ok is false when the policy has no Audit exec binding on this node.
+// ok is false when no census was read for the policy this reconcile.
 func (c *Controller) strictEligibleCondition(uid types.UID) (status, reason, message string, ok bool) {
 	eligible, unknown := 0, 0
 	var history ExecStrictCensus

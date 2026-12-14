@@ -6,6 +6,7 @@ package sandboxpolicy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -29,6 +30,9 @@ type strictRoutes struct {
 	refuse      error
 	unknown     bool
 	toStrict    int
+	// onStrengthen: the fence's guard strengthened the child before this
+	// publication (the fake fence's Strict child).
+	onStrengthen func(key string)
 }
 
 func (r *strictRoutes) ExecStrictEligibility(_ context.Context, b Binding) (ExecStrictCensus, error) {
@@ -45,6 +49,9 @@ func (r *strictRoutes) Replace(ctx context.Context, b Binding, plan Plan) (Repla
 	if r.class[key] == "audit" && class == "strict" && plan.ExecClassChange && r.supported {
 		r.intents = append(r.intents, true)
 		r.toStrict++
+		if r.onStrengthen != nil {
+			r.onStrengthen(key)
+		}
 		r.lastUnknown = r.unknown || errors.Is(r.refuse, ErrPublicationPending)
 		switch {
 		case r.tainted != nil:
@@ -74,12 +81,13 @@ type strictFence struct {
 
 func (f *strictFence) ClassStrengthenSupported() bool { return f.strengthen }
 
-func (f *strictFence) RollbackClassStrengthen(context.Context, Binding) error {
+func (f *strictFence) RollbackClassStrengthen(_ context.Context, b Binding) error {
 	f.rollbacks++
 	if f.rollbackFails > 0 {
 		f.rollbackFails--
 		return errors.New("fence row busy")
 	}
+	f.strict[bindingKey(b)] = false
 	return nil
 }
 
@@ -98,6 +106,7 @@ func strictSetup(t *testing.T) *strictCase {
 	c.backend = sr
 	sf := &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend}, weaken: true, strict: map[string]bool{}}
 	fence := &strictFence{switchFence: sf, strengthen: true}
+	sr.onStrengthen = func(key string) { sf.strict[key] = true }
 	c.options.ExecFence = fence
 	metrics := &switchMetrics{}
 	c.options.ExecModeSwitchMetrics = metrics
@@ -313,82 +322,180 @@ func TestExecModeSwitchAuditToStrictUnsupportedFence(t *testing.T) {
 	if got := s.ready(); got.Reason != ExecModeSwitchRestartRequired || !strings.Contains(got.Message, "cannot change class") {
 		t.Fatalf("Ready %+v", got)
 	}
-	if cond, ok := s.condition(ExecStrictEligible); !ok || cond.Status != metav1.ConditionUnknown {
-		t.Fatalf("eligibility %+v %v", cond, ok)
+	if cond, ok := s.condition(ExecStrictEligible); ok {
+		t.Fatalf("eligibility written with no census read: %+v", cond)
 	}
 }
 
 // gaugeMetrics is switchMetrics with the ineligible-bindings gauge.
 type gaugeMetrics struct {
 	*switchMetrics
-	ineligible []int
+	gauge [][2]int // (ineligible, unknown) per report
 }
 
-func (m *gaugeMetrics) ReportSandboxPolicyExecModeSwitchIneligible(n int) {
-	m.ineligible = append(m.ineligible, n)
+func (m *gaugeMetrics) ReportSandboxPolicyExecModeSwitchIneligible(ineligible, unknown int) {
+	m.gauge = append(m.gauge, [2]int{ineligible, unknown})
 }
 
-// The ExecStrictEligible condition and the gauge come only from this
-// reconcile's censuses: a True never outlives a census that fails, a
-// binding that ends, or the agent process (a new controller has read
-// nothing, so it writes no True).
+func (m *gaugeMetrics) last() [2]int { return m.gauge[len(m.gauge)-1] }
+
+// ExecStrictEligible and the gauge come only from this refresh's census
+// reads, made only for a binding whose policy moved toward Strict, once per
+// binding: never True or zero on a failed census, and never carried over to
+// a refresh that read none (a binding that ended, a binding discovery
+// failure, a stopping agent, a restarted agent). Before, the condition was
+// rebuilt only by reconcile from a census of every Audit binding, and the
+// failure and stop reports reused the last one (review round 1, findings 1
+// to 3).
 func TestExecStrictEligibleNeverStale(t *testing.T) {
-	c, routes, writer, _, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeAudit))
-	sr := &strictRoutes{switchRoutes: &switchRoutes{igRoutes: routes, supported: true}}
-	c.backend = sr
-	c.options.ExecFence = &strictFence{switchFence: &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend}, weaken: true, strict: map[string]bool{}}, strengthen: true}
-	metrics := &gaugeMetrics{switchMetrics: &switchMetrics{}}
-	c.options.ExecModeSwitchMetrics = metrics
-	b := binding()
-	cond := func() (metav1.Condition, bool) {
-		for _, x := range writer.reports["exec"].Status.Conditions {
-			if x.Type == ExecStrictEligible {
-				return x, true
-			}
+	s := strictSetup(t)
+	metrics := &gaugeMetrics{switchMetrics: s.metrics}
+	s.c.options.ExecModeSwitchMetrics = metrics
+	refresh := func(label string) {
+		t.Helper()
+		s.routes.censusReads = 0
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		if s.routes.censusReads > 1 {
+			t.Fatalf("%s: %d census reads for one binding in one refresh", label, s.routes.censusReads)
 		}
-		return metav1.Condition{}, false
 	}
-	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+	want := func(label string, status metav1.ConditionStatus, gauge [2]int) {
+		t.Helper()
+		got, ok := s.condition(ExecStrictEligible)
+		if status == "" && ok || status != "" && (!ok || got.Status != status) {
+			t.Fatalf("%s: condition %+v (present %v), want %q", label, got, ok, status)
+		}
+		if metrics.last() != gauge {
+			t.Fatalf("%s: gauge %v, want %v", label, metrics.last(), gauge)
+		}
+	}
+	// Before the Strict edit no census is read: no condition.
+	updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+	refresh("audit")
+	if s.routes.censusReads != 0 {
+		t.Fatal("census read for a policy that did not move toward Strict")
+	}
+	want("audit", "", [2]int{0, 0})
+	updatePolicy(t, s.client, execPolicy("exec", api.ModeEnforce))
+
+	s.routes.census = ExecStrictCensus{Tainted: 1}
+	refresh("ineligible")
+	want("ineligible", metav1.ConditionFalse, [2]int{1, 0})
+	s.routes.census, s.routes.censusErr = ExecStrictCensus{}, errors.New("census failed")
+	refresh("census failed")
+	want("census failed", metav1.ConditionUnknown, [2]int{0, 1})
+	// Eligible, the switch drains: True (the container could switch).
+	s.routes.censusErr, s.routes.drains = nil, 1
+	refresh("eligible, draining")
+	want("eligible, draining", metav1.ConditionTrue, [2]int{0, 0})
+
+	// A refresh whose binding discovery fails writes no census.
+	s.routes.drains = 1
+	refresh("eligible, draining again")
+	want("eligible, draining again", metav1.ConditionTrue, [2]int{0, 0})
+	s.routes.census = ExecStrictCensus{Tainted: 1}
+	refresh("ineligible again")
+	_ = s.c.Refresh(t.Context(), func(context.Context, func(Binding) bool) ([]Binding, error) {
+		return nil, errors.New("discovery failed")
+	})
+	want("binding failure", "", [2]int{0, 0})
+
+	// Stopping: the stop report carries no census.
+	refresh("ineligible before the stop")
+	want("ineligible before the stop", metav1.ConditionFalse, [2]int{1, 0})
+	if err := s.c.StopReporting(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := cond(); !ok || got.Status != metav1.ConditionTrue {
-		t.Fatalf("clean census: %+v %v", got, ok)
-	}
-	sr.census = ExecStrictCensus{Sticky: true}
-	if err := c.Refresh(t.Context(), discover(b)); err != nil {
-		t.Fatal(err)
-	}
-	if got, ok := cond(); !ok || got.Status != metav1.ConditionFalse || !strings.Contains(got.Message, "root or mount changes under Audit: yes") {
-		t.Fatalf("sticky history: %+v %v", got, ok)
-	}
-	sr.census, sr.censusErr = ExecStrictCensus{}, errors.New("census failed")
-	if err := c.Refresh(t.Context(), discover(b)); err != nil {
-		t.Fatal(err)
-	}
-	if got, ok := cond(); !ok || got.Status != metav1.ConditionUnknown {
-		t.Fatalf("failed census: %+v %v", got, ok)
-	}
-	if !slices.Equal(metrics.ineligible, []int{0, 1, 0}) {
-		t.Fatalf("gauge %v", metrics.ineligible)
-	}
-	sr.censusErr = nil
-	if err := c.Refresh(t.Context(), discover()); err != nil {
-		t.Fatal(err)
-	}
-	if got, ok := cond(); ok {
-		t.Fatalf("condition after the binding ended: %+v", got)
-	}
-	// A new agent process: its controller owns no route of the container
-	// until it commits one, so it writes no True for it.
-	c2, routes2, writer2, _, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeAudit))
-	sr2 := &strictRoutes{switchRoutes: &switchRoutes{igRoutes: routes2, supported: true}, census: ExecStrictCensus{}}
-	routes2.withdrawn[bindingKey(b)] = true // IG refuses the rebind
-	c2.backend = sr2
-	_ = c2.Refresh(t.Context(), discover(b))
+	want("stopping", "", [2]int{0, 0})
+
+	// A new agent process has read no census: no condition.
+	c2, routes2, writer2, _, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeEnforce))
+	routes2.withdrawn[bindingKey(s.b)] = true // IG refuses the rebind
+	c2.backend = &strictRoutes{switchRoutes: &switchRoutes{igRoutes: routes2, supported: true}}
+	_ = c2.Refresh(t.Context(), discover(s.b))
 	for _, x := range writer2.reports["exec"].Status.Conditions {
-		if x.Type == ExecStrictEligible && x.Status == metav1.ConditionTrue {
-			t.Fatalf("restarted agent claims eligibility: %+v", x)
+		if x.Type == ExecStrictEligible {
+			t.Fatalf("restarted agent writes eligibility: %+v", x)
 		}
+	}
+
+	// The binding ends: no condition, the gauge back to zero.
+	e := strictSetup(t)
+	em := &gaugeMetrics{switchMetrics: e.metrics}
+	e.c.options.ExecModeSwitchMetrics = em
+	e.routes.census = ExecStrictCensus{Tainted: 1}
+	_ = e.c.Refresh(t.Context(), discover(e.b))
+	if got, ok := e.condition(ExecStrictEligible); !ok || got.Status != metav1.ConditionFalse || em.last() != [2]int{1, 0} {
+		t.Fatalf("before the end: %+v %v gauge %v", got, ok, em.last())
+	}
+	_ = e.c.Refresh(t.Context(), discover())
+	if got, ok := e.condition(ExecStrictEligible); ok || em.last() != [2]int{0, 0} {
+		t.Fatalf("ended: %+v gauge %v", got, em.last())
+	}
+}
+
+// A held Audit binding whose Strict policy came back reads IG's census once
+// per refresh (holdExec and markStrictward share it), so a census that
+// changes between the two reads can never report the held binding as
+// keeping a last-good Audit policy (review round 1, finding 5).
+func TestExecModeSwitchHeldAuditStrictBackOneCensus(t *testing.T) {
+	c, routes, _, writer, _, b := heldAuditSetup(t)
+	flaky := &flakyCensus{strictRoutes: routes}
+	c.backend = flaky
+	_ = c.Refresh(t.Context(), discover(b))
+	if flaky.reads != 1 {
+		t.Fatalf("census reads %d, want 1", flaky.reads)
+	}
+	if got := writer.reports["exec-2"].Status.Conditions[0]; got.Status != metav1.ConditionTrue || strings.Contains(got.Message, "last-good Audit") {
+		t.Fatalf("Ready %+v", got)
+	}
+}
+
+// flakyCensus reads eligible first, then Audit history.
+type flakyCensus struct {
+	*strictRoutes
+	reads int
+}
+
+func (f *flakyCensus) ExecStrictEligibility(ctx context.Context, b Binding) (ExecStrictCensus, error) {
+	f.reads++
+	if f.reads > 1 {
+		return ExecStrictCensus{Tainted: 1}, nil
+	}
+	return f.strictRoutes.ExecStrictEligibility(ctx, b)
+}
+
+// A switch to Strict whose outcome is pending but not latched keeps its
+// intent: the next refresh resumes it with the intent (the fence keeps the
+// child, no refence) and it commits. It reports ExecModeSwitching with the
+// unknown outcome meanwhile, never a restart. Before, it was ended like a
+// latched outcome ("restart the container") and never finalized (review
+// round 1, finding 6).
+func TestExecModeSwitchAuditToStrictPendingResumed(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	got := s.ready()
+	if got.Reason != ExecModeSwitching || !strings.Contains(got.Message, "outcome is unknown") || strings.Contains(got.Message, "restart the container") || strings.Contains(got.Message, "Audit exec policy enforced") {
+		t.Fatalf("pending: Ready %+v", got)
+	}
+	if sw := s.c.execSwitches[key]; !sw.unknown || sw.ended || s.fence.rollbacks != 0 {
+		t.Fatalf("pending: switch %+v rollbacks %d", sw, s.fence.rollbacks)
+	}
+	s.routes.refuse = nil
+	reads := s.routes.censusReads
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil {
+		t.Fatal(err)
+	}
+	if s.routes.class[key] != "strict" || s.ready().Status != metav1.ConditionTrue || s.routes.toStrict != 2 || s.routes.censusReads != reads {
+		t.Fatalf("resume: class %q Ready %+v switches %d census reads %d", s.routes.class[key], s.ready(), s.routes.toStrict, s.routes.censusReads-reads)
+	}
+	if got := lastCandidate(s.fence.reconcileFenceProbe, key); got == nil || !got.Plan.ExecClassChange {
+		t.Fatalf("resume without the intent: %+v", got)
+	}
+	if _, kept := s.c.execSwitches[key]; kept {
+		t.Fatal("switch state kept after the resumed commit")
 	}
 }
 
@@ -400,6 +507,7 @@ func heldAuditSetup(t *testing.T) (*Controller, *strictRoutes, *strictFence, *fa
 	sr := &strictRoutes{switchRoutes: &switchRoutes{igRoutes: routes, supported: true}}
 	c.backend = sr
 	fence := &strictFence{switchFence: &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend, inherited: true}, weaken: true, strict: map[string]bool{}}, strengthen: true}
+	sr.onStrengthen = func(key string) { fence.strict[key] = true }
 	c.options.ExecFence = fence
 	b := binding()
 	key := bindingKey(b)
@@ -462,5 +570,31 @@ func TestExecModeSwitchHeldAuditStrictBackIneligible(t *testing.T) {
 	var refused *BindingRefusedError
 	if !errors.As(err, &refused) || refused.Reason != ExecHoldExpired {
 		t.Fatalf("at the deadline: %v", err)
+	}
+}
+
+// An edit back to Audit while a switch to Strict is of unknown outcome: the
+// fence keeps the strengthened child Strict and refuses the Audit plan, and
+// the status says the switch is unresolved, never Ready, never an Audit or
+// Strict claim; an edit back to Strict resumes and commits it.
+func TestExecModeSwitchAuditToStrictPendingThenAuditEdit(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	s.routes.refuse = nil
+	updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	got := s.ready()
+	if got.Status == metav1.ConditionTrue || got.Reason != ExecModeSwitching || !strings.Contains(got.Message, execSwitchToStrictPendingEditMessage) ||
+		strings.Contains(got.Message, "Audit exec policy enforced") || strings.Contains(got.Message, "last-good Strict") {
+		t.Fatalf("Audit edit: Ready %+v", got)
+	}
+	updatePolicy(t, s.client, execPolicy("exec", api.ModeEnforce))
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil {
+		t.Fatal(err)
+	}
+	if s.routes.class[key] != "strict" || s.ready().Status != metav1.ConditionTrue {
+		t.Fatalf("back to Strict: class %q Ready %+v", s.routes.class[key], s.ready())
 	}
 }

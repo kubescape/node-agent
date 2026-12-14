@@ -171,6 +171,12 @@ const (
 	// routeRollback marks an Audit to Strict switch whose rollback is
 	// pending: the fence keeps the child Strict over the Audit route.
 	routeRollback = "rollback"
+	// routeUnknown marks an Audit to Strict switch of unknown outcome that
+	// the next refresh resumes.
+	routeUnknown = "unknown"
+	// routeAuditEdit marks an Audit to Strict switch of unknown outcome
+	// under another plan (an edit back to Audit).
+	routeAuditEdit = "audit-edit"
 )
 
 // strictClaimPhrases: every phrase by which a status claims this agent's
@@ -449,8 +455,13 @@ type strictPart struct {
 // routeUnconfirmed, routeHeld, routeRollback (the fence keeps the child
 // Strict), routeEndedUnknown (the outcome is unknown and never finalized).
 func toStrictMessage(reason, route string, census *ExecStrictCensus) string {
-	if route == routeEndedUnknown {
+	switch route {
+	case routeEndedUnknown:
 		return execSwitchToStrictUnknownMessage
+	case routeUnknown:
+		return execSwitchToStrictPendingMessage
+	case routeAuditEdit:
+		return execSwitchToStrictPendingEditMessage
 	}
 	head := "switching exec from Audit to Strict did not commit"
 	switch reason {
@@ -481,6 +492,11 @@ const (
 	// execSwitchToStrictUnknownMessage: an Audit to Strict switch whose
 	// outcome is unknown and never finalized (IG latched the binding).
 	execSwitchToStrictUnknownMessage = "IG publishes nothing more on this exec binding after a switch to Strict whose outcome is unknown: " + execEndedMayBeAuditPhrase + "; restart the container"
+	// execSwitchToStrictPendingMessage: an Audit to Strict switch whose
+	// outcome is unknown, resumed at the next refresh.
+	execSwitchToStrictPendingMessage = "switching exec from Audit to Strict: the publication's outcome is unknown (the exec route is Audit or Strict; the exec restart fence keeps the container Strict), resumed at the next refresh"
+	// execSwitchToStrictPendingEditMessage: the same under another plan.
+	execSwitchToStrictPendingEditMessage = "switching exec from Audit to Strict: the publication's outcome is unknown (the exec route is Audit or Strict; the exec restart fence keeps the container Strict); the edit is not applied until it is resolved: edit the policy back to Strict to finalize the switch, or restart the container"
 )
 
 // statusPart is one part of a status message: its fixed text, and its
@@ -656,7 +672,20 @@ func strictToAudit(strict bool, rootRole string, plan Plan) bool {
 // the capability the binding is marked switchUnsupported and nothing else
 // changes. Callers hold c.mu.
 func (c *Controller) markClassChange(ctx context.Context, key string, b preparedExecBinding) preparedExecBinding {
+	c.retryRollback(ctx, key)
 	sw, has := c.execSwitches[key]
+	if has && sw.toStrict && sw.unknown && !sw.ended {
+		// An Audit to Strict switch of unknown outcome: the same Strict
+		// plan resumes it with the intent (no new census: IG's census runs
+		// at the commit); any other plan carries no intent, so it never
+		// asks IG for a class change.
+		if b.err == nil && b.hasOld && !b.holdWithdraw && !b.execTerminal {
+			if oldExec := b.old.committedExec(); len(oldExec) == 1 && auditToStrict(ExecPlanAuditOnly(Plan{Policies: oldExec}), oldExec[0].RootRole, b.plan) {
+				b.plan.ExecClassChange, b.classChange, b.toStrict = true, true, true
+			}
+		}
+		return b
+	}
 	if b.err == nil && b.hasOld && !b.holdWithdraw && !b.execTerminal && !sw.mayBeAudit() {
 		if oldExec := b.old.committedExec(); len(oldExec) == 1 && auditToStrict(ExecPlanAuditOnly(Plan{Policies: oldExec}), oldExec[0].RootRole, b.plan) {
 			return c.markStrictward(ctx, key, b)
@@ -703,8 +732,8 @@ func (c *Controller) markClassChange(ctx context.Context, key string, b prepared
 // state, its metrics, and the switch reason joined to backendErr for the
 // policy status. exec is the exec section's own result (exec.Published: how
 // long its publication took). An Audit to Strict switch (toStrict) has its
-// own outcome (strictSwitchOutcome); a pending rollback of an earlier one is
-// retried first, whatever this refresh publishes.
+// own outcome (strictSwitchOutcome); a rollback of an earlier one still
+// pending after markClassChange's retry is reported.
 func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b preparedExecBinding, exec ExecSectionResult, backendErr error) error {
 	if b.strictRefused {
 		markKeepsAuditHistory(backendErr, b.strictCensus)
@@ -715,30 +744,42 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 	if b.toStrict {
 		return c.strictSwitchOutcome(ctx, key, b, exec, backendErr)
 	}
-	rollback := c.execSwitches[key]
-	if !rollback.rollbackPending {
-		return c.strictwardOutcome(key, b, exec, backendErr)
+	if sw := c.execSwitches[key]; sw.toStrict && sw.unknown && !sw.ended && !exec.Committed {
+		// Another plan while a switch to Strict is of unknown outcome: the
+		// fence keeps the strengthened child Strict and refuses it; only
+		// the Strict plan resumes the switch.
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeAuditEdit})
 	}
-	rbErr := c.rollbackStrengthen(ctx, key)
+	rollback := c.execSwitches[key]
 	err := c.strictwardOutcome(key, b, exec, backendErr)
-	if rbErr == nil {
-		if sw, ok := c.execSwitches[key]; ok && sw.rollbackPending {
-			sw.rollbackPending, sw.rollbackCause = false, ""
-			if sw == (execSwitch{toStrict: true}) {
-				delete(c.execSwitches, key)
-			} else {
-				c.execSwitches[key] = sw
-			}
-		}
+	if !rollback.rollbackPending {
 		return err
 	}
-	sw := c.execSwitches[key]
-	sw.toStrict, sw.rollbackPending, sw.rollbackCause = true, true, rbErr.Error()
-	if c.execSwitches == nil {
-		c.execSwitches = map[string]execSwitch{}
+	// markClassChange retried the rollback before this publication and it
+	// failed again: the fence keeps the child Strict (fail-closed).
+	return errors.Join(err, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, route: routeRollback, cause: rollback.rollbackCause})
+}
+
+// retryRollback retries a pending rollback of a strengthened child before
+// anything else is prepared for the binding, so the fence's census and this
+// refresh's publication see the child as it is: Audit again (cleared), or
+// still Strict (the cause updated). Callers hold c.mu.
+func (c *Controller) retryRollback(ctx context.Context, key string) {
+	sw, ok := c.execSwitches[key]
+	if !ok || !sw.rollbackPending {
+		return
+	}
+	if err := c.rollbackStrengthen(ctx, key); err != nil {
+		sw.rollbackCause = err.Error()
+		c.execSwitches[key] = sw
+		return
+	}
+	sw.rollbackPending, sw.rollbackCause = false, ""
+	if sw == (execSwitch{toStrict: true}) {
+		delete(c.execSwitches, key)
+		return
 	}
 	c.execSwitches[key] = sw
-	return errors.Join(err, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, route: routeRollback, cause: sw.rollbackCause})
 }
 
 // strictwardOutcome is execSwitchOutcome of a binding with no Audit to
@@ -1071,20 +1112,6 @@ func auditToStrict(audit bool, rootRole string, plan Plan) bool {
 	return audit && ok && p.RootRole == rootRole
 }
 
-// strictCensus reads IG's census of the binding's live Audit route
-// (ExecStrictEligibilityReader); nil with an error when it cannot.
-func (c *Controller) strictCensus(ctx context.Context, key string) (*ExecStrictCensus, error) {
-	reader, ok := c.backend.(ExecStrictEligibilityReader)
-	if !ok {
-		return nil, errors.New("the backend reads no class-change census")
-	}
-	census, err := reader.ExecStrictEligibility(ctx, c.bindings[key])
-	if err != nil {
-		return nil, err
-	}
-	return &census, nil
-}
-
 // markStrictward decides an Audit to Strict edit of a live route (DESIGN
 // 4.4 step 1), before the fence census: eligible (IG's census reads no Audit
 // history), the plan carries the intent and the fence strengthens the child
@@ -1097,8 +1124,19 @@ func (c *Controller) markStrictward(ctx context.Context, key string, b preparedE
 	if !c.execStrictSwitchSupported() {
 		return b
 	}
-	census, err := c.strictCensus(ctx, key)
+	census, err := c.strictCensus(ctx, key, execPolicies(b.plan)[0].Identity.UID)
 	if err != nil || !census.Eligible() {
+		if b.held != nil && b.holdRestore {
+			// A held Audit route (holdExec read the same census, so this
+			// is defensive): the allow-all hold stays and the refusal names
+			// it, never a kept last-good Audit policy.
+			h := *b.held
+			b.holdRestore, b.held = false, nil
+			b.plan = withoutExec(b.plan)
+			b = withHeld(key, b, h)
+			b.holdRefusal = &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, census: census, route: routeHeld}
+			return b
+		}
 		b.strictRefused, b.strictCensus = true, census
 		if err != nil {
 			b.strictCensus = nil
@@ -1156,16 +1194,24 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		delete(c.execSwitches, key)
 		return backendErr
 	}
-	if errors.Is(backendErr, ErrPublicationPending) || errors.Is(backendErr, ErrPublicationLatched) {
+	if errors.Is(backendErr, ErrPublicationPending) {
 		// IG may have committed Strict, or not: no rollback (the route may
-		// be Strict), and the status claims neither class. A revision's
-		// unknown outcome latches the binding, so only a restart ends it.
+		// be Strict, and the child is), and the status claims neither
+		// class. A latched outcome (ErrPublicationLatched, IG made the
+		// session terminal) is never finalized, so only a restart ends it;
+		// any other pending outcome keeps the intent, and the next refresh
+		// resumes it through the class-change guard (no refence).
 		if !sw.unknown {
 			report("unknown")
 		}
-		sw.unknown, sw.ended = true, true
+		sw.unknown = true
+		if errors.Is(backendErr, ErrPublicationLatched) {
+			sw.ended = true
+			c.execSwitches[key] = sw
+			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
+		}
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeUnknown})
 	}
 	if errors.As(backendErr, new(*ExecBindingTerminalError)) {
 		// IG withdrew the route: nothing to switch or roll back; the child

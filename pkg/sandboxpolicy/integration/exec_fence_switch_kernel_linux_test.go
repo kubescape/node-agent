@@ -159,6 +159,16 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=126") || strings.Contains(out, "allow rc=0") {
 			t.Fatalf("exec in the container after the kill: %q, want every exec refused", out)
 		}
+		// The policy reverted to Audit: refused as keeps-Strict over no
+		// route of this agent (the controller's ExecModeSwitchInterrupted).
+		audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: fenceSwitchPlan(api.ModeAudit, "a2"), Known: true, Scope: true}
+		if err := prepareAll(ctx, m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+			t.Fatalf("census: %v", err)
+		}
+		var kept *sandboxpolicy.ExecFenceKeepsStrictError
+		if err := m.BeforeReplace(ctx, b, "a2"); !errors.As(err, &kept) || kept.Bound {
+			t.Fatalf("Audit publication after the kill: %v, want keeps-Strict over no route of this agent", err)
+		}
 		if _, err := m.ArmAndVerify(); err != nil {
 			t.Logf("arm: %v", err)
 		}

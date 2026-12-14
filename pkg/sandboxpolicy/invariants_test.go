@@ -616,6 +616,26 @@ func TestInvariants(t *testing.T) {
 		}, 1)},
 		{"to strict/latched", toStrict(func(s *strictCase) { s.routes.unknown = true }, 2)},
 		{"to strict/unsupported fence", toStrict(func(s *strictCase) { s.fence.strengthen = false }, 1)},
+		{"to strict/pending, then resumed", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			refresh(t, w)
+			checkInvariants(t, w)
+			s.routes.refuse = nil
+			refresh(t, w)
+			return w
+		}},
+		{"to strict/pending, then edited back to Audit", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			refresh(t, w)
+			updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+			refresh(t, w)
+			return w
+		}},
+		{"to strict/pending twice", toStrict(func(s *strictCase) {
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+		}, 2)},
 	}...)
 	for _, cell := range cells {
 		t.Run(cell.name, func(t *testing.T) {
@@ -761,7 +781,7 @@ func checkInvariants(t *testing.T, w *invWorld) {
 	// State: a route that runs Audit while the fence keeps the child Strict
 	// stays driven by the switch (its weaken is retried), and the switch
 	// claims an unknown outcome only while the engine's last outcome is.
-	if w.fence != nil && w.routes.class[key] == "audit" && w.fence.strict[key] && !sw.mayBeAudit() {
+	if w.fence != nil && w.routes.class[key] == "audit" && w.fence.strict[key] && !sw.mayBeAudit() && !sw.rollbackPending {
 		t.Errorf("state: route Audit, fence child Strict, no switch state left to weaken it")
 	}
 	if _, has := w.c.execSwitches[key]; has && w.terminal {

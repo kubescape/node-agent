@@ -198,7 +198,7 @@ NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 FENCE_PROVISION_BIN=$PWD/fence-provision F
 | `strengthen` (fresh pod) | Audit enforced and handed over (child Audit, bound); the backend's census reads eligible; the Strict plan with the intent keeps the child Audit and bound at the census, the guard strengthens it in place (`StrengthenChild`), IG commits, `VerifyAndMove` moves it to the Strict generation; the denied path is refused (rc 126), the allowed one runs |
 | `rollback` (fresh pod) | as `strengthen`, with a live `/tmp/x/sleep` started under Audit (`hold`): the census reads it ineligible, IG refuses the class change at the commit (`ExecModeSwitchTaintedError`), the child is Strict and bound; `RollbackClassStrengthen` binds it Audit at the committed Audit generation; the denied path runs |
 | `strengthen-kill` (fresh pod) | as `strengthen` up to the guard's strengthen; the process then kills itself (SIGKILL, exit 137) before IG's commit |
-| `after-strengthen-kill` (same pod, right after `strengthen-kill`) | a new process adopts the fence: the child is Strict, bound to the dead incarnation; every exec in the container is refused (fail-closed) |
+| `after-strengthen-kill` (same pod, right after `strengthen-kill`) | a new process adopts the fence: the child is Strict, bound to the dead incarnation; every exec in the container is refused (fail-closed); an Audit publication (the policy reverted) is refused as keeps-Strict over no route of this agent (the controller's `ExecModeSwitchInterrupted`) |
 
 The four Audit to Strict phases (SUB-10616) are not run yet.
 

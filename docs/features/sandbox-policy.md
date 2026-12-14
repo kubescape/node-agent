@@ -689,26 +689,31 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   `ExecBindingCapacityExhausted` (the safe direction). Coverage returns when
   the container restarts (a new cgroup binds afresh); the binding is removed
   when the container ends.
-- **`ExecStrictEligible` (informational).** A policy (not `off`) whose
-  exec section is committed as one Audit policy on a live binding of this
-  node gets this condition; it does not change Ready, like
-  `ExecBindingHeld`. It says whether an edit of that policy to Strict can
-  switch those containers in place
-  ([Audit to Strict](#live-exec-mode-switch-audit-to-strict)). True
-  (`NoAuditHistory`): IG's census of every such binding reads no Audit
-  history. False (`AuditHistory`): at least one binding has history; the
+- **`ExecStrictEligible` (informational).** A policy (not `off`) edited
+  from Audit to Strict whose running containers on this node still run
+  their Audit route after the refresh gets this condition; it does not
+  change Ready, like `ExecBindingHeld`. It comes from IG's census of each
+  such binding ([Audit to Strict](#live-exec-mode-switch-audit-to-strict)),
+  read once per binding per refresh, and only for a binding whose policy
+  moved toward Strict: nothing is read for a policy that does not move.
+  False (`AuditHistory`): at least one binding has Audit history; the
   message counts the bindings and sums the live tainted processes, the
   untracked tasks and whether a root or mount change ran under Audit,
   within 512 runes. Unknown (`CensusUnavailable`): a census could not be
-  read, or this node's exec engine or fence cannot switch; never True on
-  an error. The condition is rebuilt at each refresh from that refresh's
-  censuses only, so a True never outlives a failed census, a binding that
-  ended, or the agent process. A policy with no live Audit exec binding on
-  this node has no condition: when its last Audit binding ends (or switches
-  to Strict), the next status write drops an earlier True. The gauge
-  `node_agent.sandbox_policy.exec_mode_switch.ineligible_bindings` counts
-  the ineligible bindings of the node at the last refresh. The storage
-  status has no per-binding field, so the condition is per policy.
+  read. True (`NoAuditHistory`): every census read no history, and the
+  switch did not commit for another cause (a drain, a refusal). It is
+  never True on a failed census. A policy with no such binding (none
+  moved toward Strict, the switch committed, the node cannot switch, or
+  the binding ended) has no condition, so an earlier True is dropped at the
+  next status write. Every status written without a census of its own
+  (a configuration or binding discovery failure, the agent stopping, a
+  status rewrite, a new agent process) drops it too. The gauge
+  `node_agent.sandbox_policy.exec_mode_switch.ineligible_bindings` has the
+  label `census`: `ineligible` counts the bindings whose census read
+  history at the last refresh, `unknown` those whose census could not be
+  read (never counted as zero); both are reset to 0 with the condition.
+  The storage status has no per-binding field, so the condition is per
+  policy.
 - **Strict containers that ran before node-agent stopped.** Once node-agent
   has stopped (killed, or its DaemonSet deleted without an authorized fence
   retirement), the next node-agent run does not rebind a Strict container
@@ -2064,11 +2069,25 @@ Strict claim; such a container keeps its Audit route and needs a restart.
   status says so ("the exec restart fence keeps this container Strict
   until the switch's rollback step succeeds") and claims no Audit
   coverage, and Ready is False.
-- **Unknown outcome.** A publication IG could not decide
-  (`ErrPublicationPending`, `ErrPublicationLatched`) is not rolled back (the
-  route may run Strict). The policy reports `ExecModeSwitchRestartRequired`
-  with "the exec route may be Audit and protection is unconfirmed until the
-  container restarts", claiming neither class (`to_strict`/`unknown`).
+- **Unknown outcome.** A publication IG could not decide is not rolled
+  back (the route may run Strict, and the child is Strict), and the status
+  claims neither class (`to_strict`/`unknown`, counted once). A latched
+  outcome (`ErrPublicationLatched`: IG made the session terminal) is never
+  finalized: the policy reports `ExecModeSwitchRestartRequired` with "the
+  exec route may be Audit and protection is unconfirmed until the
+  container restarts". Any other pending outcome (`ErrPublicationPending`)
+  keeps the switch intent: the policy reports `ExecModeSwitching` ("the
+  publication's outcome is unknown ..., resumed at the next refresh"), and
+  the next refresh with the same Strict plan resumes it through the
+  class-change guard (the child stays Strict and bound, no refence, no new
+  census). A plan that is no longer that Strict policy (an edit back to
+  Audit) carries no intent: the fence keeps the strengthened child Strict
+  and refuses it, and the policy reports `ExecModeSwitching` ("the edit is
+  not applied until it is resolved: edit the policy back to Strict to
+  finalize the switch, or restart the container"), never Ready.
+- **Rollback retry.** A pending rollback is retried at the start of each
+  refresh, before the fence census, so the refresh publishes over the
+  child as it is.
 - **Held bindings.** See [Exec binding hold](#exec-binding-hold): an
   eligible held Audit binding whose policy comes back Strict switches in
   place; an ineligible one keeps the allow-all hold until its deadline
@@ -2088,6 +2107,18 @@ Strict claim; such a container keeps its Audit route and needs a restart.
   - An agent outage while a rollback is pending (the child Strict, bound
     to this agent's Audit route) denies every exec of the container until
     it restarts (fail-closed).
+  - Crash window (owner decision, DESIGN 4.5 row "A->S after step 2",
+    fail-closed like Q4): if the agent stops or crashes after the fence
+    strengthened the child and before the commit or the rollback, the
+    child stays Strict, bound to the dead agent's route, and the fence
+    denies every exec of the container until it restarts, also when the
+    policy is reverted to Audit. The rollback state is in memory only, and
+    a new agent does not repair it. Its status for such a container is never
+    Ready: an Audit policy reports `ExecModeSwitchInterrupted` (the fence
+    refuses the Audit publication as keeps-Strict over no route of this
+    agent), a Strict policy `ProtectionUnconfirmed` (a running container is
+    not rebound after a restart). Kernel evidence: `TestExecFenceSwitchKernel`
+    phases `strengthen-kill` and `after-strengthen-kill`.
   - Kernel side: attached tests on x86 only (AL2023 6.12 and 6.18).
 
 ## Node-agent restart (privilege, network and file sections)
