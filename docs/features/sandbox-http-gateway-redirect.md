@@ -216,6 +216,25 @@ than five minutes away. A certificate probe that does not answer opens nothing
 by itself: the last answer stands, and the node controller is reported as
 degraded. Before the first answer there is no certificate signal.
 
+A probe that gets no answer before the 400 ms timeout (no refusal, reset or
+error status) is proof only when node-agent itself was running: a node-agent
+throttled by its CPU limit reads an answer the gateway sent in a millisecond
+too late. On dev, a node-agent throttled in 96% of its CFS periods flapped the
+gate every few seconds this way. So each round also measures how late a 20 ms
+timer of node-agent fires; when Envoy or the processor only timed out and that
+timer was 50 ms late or more (a quarter of the timeout when that is less), the
+round is starved and does not open a redirecting gate. Measured under a 200m
+limit, every such timeout came with 90 ms or more of lag, and a hung gateway
+probed by a running node-agent (busy or not) with 12 ms or less. Starved
+rounds open the gate once they have lasted 5 s, so a gateway that hangs while
+node-agent is starved still fails each pod's posture, 5 s later than usual.
+Every other round counts at once: a gateway that refuses, resets, answers an
+error or hangs while node-agent runs opens the gate on its first round, about
+a second in the worst case. A held round still counts its certificate answer.
+A refusal or reset read after the deadline is still a refusal: only a request
+that ran out of time is a timeout. The default prober keeps up to three idle
+connections to the health listener, one per concurrent probe.
+
 What open means depends on the pod's posture. Bindings with posture `allow`
 get gate value 1: their new connections keep their own route, and the UDP and
 IPv6 refusals lift. Bindings with posture `deny` keep gate value 0: their

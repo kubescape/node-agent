@@ -7,10 +7,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -742,4 +746,232 @@ func TestGateRecoveryKillsPodReportedUnbound(t *testing.T) {
 	if len(f.kills) != 1 || f.kills[0] != "allow" {
 		t.Errorf("kills %v, want the pod with live rows", f.kills)
 	}
+}
+
+// TimedOut is set only when every failed liveness probe ran out of time.
+func TestHTTPProberTimedOut(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	var hangEnvoy, refuseProcessor atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case HealthPathEnvoy:
+			if hangEnvoy.Load() {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			}
+		case HealthPathProcessor:
+			if refuseProcessor.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		case HealthPathCerts:
+			_, _ = w.Write([]byte(`{"canDecrypt": true}`))
+		}
+	}))
+	defer srv.Close()
+	p := HTTPProber{Base: srv.URL, Client: &http.Client{Transport: ProbeTransport()}}
+	probe := func() Health {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		return p.Probe(ctx)
+	}
+	if h := probe(); !h.Envoy || !h.Processor || h.TimedOut {
+		t.Errorf("healthy: %+v", h)
+	}
+	hangEnvoy.Store(true)
+	if h := probe(); h.Envoy || !h.Processor || !h.TimedOut {
+		t.Errorf("envoy hangs: %+v, want TimedOut", h)
+	}
+	refuseProcessor.Store(true)
+	if h := probe(); h.Envoy || h.Processor || h.TimedOut {
+		t.Errorf("envoy hangs, processor answers 503: %+v, want not TimedOut", h)
+	}
+	hangEnvoy.Store(false)
+	if h := probe(); !h.Envoy || h.Processor || h.TimedOut {
+		t.Errorf("processor answers 503: %+v", h)
+	}
+	srv.Close()
+	if h := probe(); h.Envoy || h.Processor || h.TimedOut {
+		t.Errorf("listener gone: %+v, want not TimedOut", h)
+	}
+}
+
+// A round is starved only when it failed by timing out and node-agent itself
+// woke up late meanwhile; any answer that says the gateway cannot serve counts.
+func TestGateRoundStarved(t *testing.T) {
+	late := Health{Processor: true, CertsAnswered: true, CanDecrypt: true, TimedOut: true}
+	refused := Health{Processor: true, CertsAnswered: true, CanDecrypt: true}
+	lateCannotDecrypt := late
+	lateCannotDecrypt.CanDecrypt = false
+	lateUnlimited := late
+	lateUnlimited.ProxyUnlimited = true
+	for _, tc := range []struct {
+		name string
+		h    Health
+		lag  time.Duration
+		want bool
+	}{
+		{"timeout, node-agent starved", late, 90 * time.Millisecond, true},
+		{"timeout, node-agent running", late, 5 * time.Millisecond, false},
+		{"refused, node-agent starved", refused, 90 * time.Millisecond, false},
+		{"timeout and cannot decrypt", lateCannotDecrypt, 90 * time.Millisecond, false},
+		{"timeout and proxy unlimited", lateUnlimited, 90 * time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewHealthGate(DefaultGateConfig(), newFakeMaps(), nil, func() []PodState { return nil }, nil)
+			g.lag = func() func() time.Duration { return func() time.Duration { return tc.lag } }
+			h, starved := g.round(context.Background(), proberFunc(func(ctx context.Context) Health {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Error("probe without a deadline")
+				}
+				return tc.h
+			}))
+			if starved != tc.want || !reflect.DeepEqual(h, tc.h) {
+				t.Errorf("starved %v (want %v), health %+v", starved, tc.want, h)
+			}
+		})
+	}
+}
+
+// Starved rounds keep a redirecting gate for StarvedFor, then open it; any
+// other round restarts the count, and they never hold a gate that is open.
+func TestGateHoldStarved(t *testing.T) {
+	f := newGateFixture(t)
+	f.step(0, f.healthy())
+	for i := 0; i < 9; i++ {
+		f.clock = f.clock.Add(tick)
+		if !f.gate.holdStarved(true) {
+			t.Fatalf("starved round %d not held within %s", i, f.gate.cfg.StarvedFor)
+		}
+	}
+	f.clock = f.clock.Add(tick)
+	if f.gate.holdStarved(false) {
+		t.Fatal("a round that is not starved was held")
+	}
+	f.clock = f.clock.Add(tick)
+	if !f.gate.holdStarved(true) {
+		t.Fatal("the count did not restart")
+	}
+	f.clock = f.clock.Add(f.gate.cfg.StarvedFor)
+	if f.gate.holdStarved(true) {
+		t.Fatalf("starved rounds still held after %s", f.gate.cfg.StarvedFor)
+	}
+	f.step(0, Health{})
+	f.want("open", GateFailingOpen, [3]Gate{1, 1, 0})
+	if f.gate.holdStarved(true) {
+		t.Fatal("a starved round held an open gate")
+	}
+}
+
+// Through Run: timeouts while node-agent is starved leave the gate
+// redirecting; the same timeouts while it runs open it on the first round.
+func TestGateRunStarvedTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lag  time.Duration
+		want Gate
+	}{
+		{"starved", 90 * time.Millisecond, GateRedirecting},
+		{"running", 0, GateFailingOpen},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGateFixture(t)
+			cfg := DefaultGateConfig()
+			cfg.Interval = time.Millisecond
+			cfg.StarvedFor = time.Hour
+			f.gate = NewHealthGate(cfg, f.maps, f, func() []PodState { return f.pods }, nil)
+			f.gate.lag = func() func() time.Duration { return func() time.Duration { return tc.lag } }
+			var mu sync.Mutex
+			calls := 0
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				f.gate.Run(ctx, proberFunc(func(context.Context) Health {
+					mu.Lock()
+					defer mu.Unlock()
+					calls++
+					if calls == 1 {
+						h := f.healthy()
+						h.DecryptValidUntil = time.Now().Add(time.Hour)
+						return h
+					}
+					return Health{Processor: true, TimedOut: true, CertsAnswered: true, CanDecrypt: true, DecryptValidUntil: time.Now().Add(time.Hour), RootFingerprint: "bb22"}
+				}), nil)
+				close(done)
+			}()
+			for {
+				mu.Lock()
+				n := calls
+				mu.Unlock()
+				if n >= 10 {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			cancel()
+			<-done
+			if st := f.gate.Status(); st.State != tc.want || st.RootFingerprint != "bb22" {
+				t.Errorf("state %d (want %d), root %q (want the held rounds' bb22)", st.State, tc.want, st.RootFingerprint)
+			}
+		})
+	}
+}
+
+// A refusal or reset is never a timeout, even when read after the deadline.
+func TestProbeErrorTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 0)
+	defer cancel()
+	<-ctx.Done()
+	refused := &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{fmt.Errorf("get: %w", context.DeadlineExceeded), true},
+		{&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, true},
+		{refused, false},
+		{&net.OpError{Op: "read", Err: syscall.ECONNRESET}, false},
+	} {
+		if got := timeout(tc.err); got != tc.want {
+			t.Errorf("timeout(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+// Through a real listener with node-agent running: a gateway that hangs opens
+// the gate on its first round, within the probe timeout.
+func TestGateHungListenerOpensOnFirstRound(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == HealthPathEnvoy {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}
+	}))
+	defer srv.Close()
+	f := newGateFixture(t)
+	cfg := DefaultGateConfig()
+	cfg.Timeout = 100 * time.Millisecond
+	f.gate = NewHealthGate(cfg, f.maps, f, func() []PodState { return f.pods }, nil)
+	f.gate.lag = func() func() time.Duration { return func() time.Duration { return 0 } }
+	start := time.Now()
+	h, starved := f.gate.round(context.Background(), HTTPProber{Base: srv.URL, Client: &http.Client{Transport: ProbeTransport()}})
+	if elapsed := time.Since(start); elapsed > cfg.Timeout+time.Second {
+		t.Errorf("round took %s", elapsed)
+	}
+	if !h.TimedOut || starved {
+		t.Fatalf("health %+v starved %v: want a timeout, not starved", h, starved)
+	}
+	if f.gate.holdStarved(starved) {
+		t.Fatal("held")
+	}
+	if err := f.gate.Observe(context.Background(), h); err != nil {
+		t.Fatal(err)
+	}
+	f.want("hung", GateFailingOpen, [3]Gate{1, 1, 0})
 }
