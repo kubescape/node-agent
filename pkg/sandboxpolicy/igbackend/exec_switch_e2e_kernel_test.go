@@ -746,7 +746,9 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 			pods = append(pods, h.createPod(name))
 		}
 		h.create("soak", uid, api.ModeEnforce)
-		if err := h.refresh(fmt.Sprintf("cycle %d bind", cycle)); err != nil {
+		// With SOAK_PODS equal to the slots, this bind is the capacity check
+		// of the previous cycle's withdraw (see capacityProbe).
+		if err := h.bindRetry(fmt.Sprintf("cycle %d bind", cycle)); err != nil {
 			h.fail("cycle %d: bind: %v", cycle, err)
 		}
 		h.ready(fmt.Sprintf("cycle %d bind", cycle), uid, metav1.ConditionTrue, "")
@@ -914,6 +916,18 @@ func waitFor(timeout time.Duration, cond func() bool) bool {
 	}
 }
 
+// bindRetry refreshes until the bind commits or 30 s pass: a recycle of a
+// slot withdrawn just before may still be contended. A slot left reserved
+// still fails, with the last refresh's error.
+func (h *switchE2E) bindRetry(label string) error {
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		err := h.refresh(label)
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+	}
+}
+
 // capacityProbe binds as many pods as the profile has binding slots. IG
 // exposes no slot occupancy, so a slot that a withdraw left reserved (or a
 // recycle that never finished) shows here as a refused bind
@@ -928,14 +942,7 @@ func (h *switchE2E) capacityProbe(label string) {
 	}
 	uid := "uid-probe-" + label
 	h.create("probe", uid, api.ModeEnforce)
-	var err error
-	for deadline := time.Now().Add(30 * time.Second); ; {
-		if err = h.refresh(label + " capacity probe"); err == nil || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	if err != nil {
+	if err := h.bindRetry(label + " capacity probe"); err != nil {
 		h.fail("%s: binding all %d slots after the withdraw: %v", label, h.profile.Bindings, err)
 	} else {
 		h.ready(label+" capacity probe", uid, metav1.ConditionTrue, "")

@@ -286,7 +286,8 @@ re-creating the pods and the policy. Each cycle checks:
   reserved makes it fail with "shared binding capacity exhausted". With
   `IG_EXEC_E2E_SOAK_PODS` equal to the profile's slots (the default), the
   next cycle's bind is that probe; otherwise a probe runs after each
-  cycle. A last probe runs after the final cycle.
+  cycle. Both retry the bind for 30 s, since the recycle of a slot just
+  withdrawn can still be contended. A last probe runs after the final cycle.
 
 At the end, the run waits for a fail-closed sample IG took after the last
 births stopped (IG samples every few seconds), then checks that IG's
