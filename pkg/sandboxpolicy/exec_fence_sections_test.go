@@ -869,37 +869,55 @@ func TestExecFencePendingOffStepSurvivesLastPolicyRemoval(t *testing.T) {
 // and the replacement is deleted. The running container stays in discovery
 // and its child is set Off.
 func TestExecFenceSupersededOffStepKeptUntilReplacementCommits(t *testing.T) {
-	c, probe, _, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"))
-	probe.inherited = true
-	b := binding()
-	key := bindingKey(b)
-	if err := c.Refresh(t.Context(), discover(b)); err != nil {
-		t.Fatal(err)
-	}
-	deletePolicy(t, client, "exec")
-	probe.withdrawnError = errors.New("fence busy")
-	_ = c.Refresh(t.Context(), discover(b))
-	deletePolicy(t, client, "http")
-	_ = c.Refresh(t.Context(), discover(b))
-	if !c.withdrawals[key].fenceWithdrawPending {
-		t.Fatalf("no pending fence step: %+v", c.withdrawals)
-	}
-	probe.withdrawnError = nil
-	createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
-	probe.prepareError = errors.New("census failed")
-	_ = c.Refresh(t.Context(), discover(b))
-	if len(c.committedExecOf(key)) != 0 {
-		t.Fatalf("replacement committed under a failed census: %+v", c.active[key])
-	}
-	probe.prepareError = nil
-	deletePolicy(t, client, "exec")
-	_ = c.Refresh(t.Context(), discover(b))
-	if !slices.Contains(probe.removed, b.ContainerID) {
-		t.Fatalf("child not set Off after the replacement went away uncommitted: bindings %v, tombstones %+v", c.bindings, c.withdrawals)
-	}
-	_ = c.Refresh(t.Context(), discover(b))
-	if _, bound := c.bindings[key]; bound {
-		t.Fatal("container kept in the snapshot after its fence step completed")
+	for _, tc := range []string{"no policy left", "http policy left"} {
+		t.Run(tc, func(t *testing.T) {
+			c, probe, _, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeEnforce), httpOnlyPolicy("http"))
+			probe.inherited = true
+			b := binding()
+			key := bindingKey(b)
+			if err := c.Refresh(t.Context(), discover(b)); err != nil {
+				t.Fatal(err)
+			}
+			deletePolicy(t, client, "exec")
+			probe.withdrawnError = errors.New("fence busy")
+			_ = c.Refresh(t.Context(), discover(b))
+			deletePolicy(t, client, "http")
+			_ = c.Refresh(t.Context(), discover(b))
+			if !c.withdrawals[key].fenceWithdrawPending {
+				t.Fatalf("no pending fence step: %+v", c.withdrawals)
+			}
+			probe.withdrawnError = nil
+			createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
+			probe.prepareError = errors.New("census failed")
+			_ = c.Refresh(t.Context(), discover(b))
+			if len(c.committedExecOf(key)) != 0 {
+				t.Fatalf("replacement committed under a failed census: %+v", c.active[key])
+			}
+			probe.prepareError = nil
+			if tc == "http policy left" {
+				createPolicy(t, client, httpOnlyPolicy("http"), "http-2")
+			}
+			deletePolicy(t, client, "exec")
+			_ = c.Refresh(t.Context(), discover(b))
+			if !slices.Contains(probe.removed, b.ContainerID) {
+				t.Fatalf("child not set Off after the replacement went away uncommitted: bindings %v, tombstones %+v", c.bindings, c.withdrawals)
+			}
+			for i := 0; i < 2; i++ {
+				_ = c.Refresh(t.Context(), discover(b))
+			}
+			if len(c.supersededOff) != 0 {
+				t.Fatalf("Off step still pending after the child went Off: %v", c.supersededOff)
+			}
+			if tc == "no policy left" {
+				if _, bound := c.bindings[key]; bound {
+					t.Fatal("container kept in the snapshot after its fence step completed")
+				}
+				return
+			}
+			if _, owned := c.active[key]; !owned || !slices.Contains(probe.deactivated, b.ContainerID) {
+				t.Fatalf("pod not deactivated next to the http binding: active %v, deactivated %v", owned, probe.deactivated)
+			}
+		})
 	}
 }
 
