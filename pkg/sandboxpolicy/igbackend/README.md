@@ -119,5 +119,7 @@ unstamped (never eligible). IG's census refusal at the commit
 definite refusal: `sandboxpolicy.ExecModeSwitchTaintedError` with the counts,
 nothing pending, the last-good Audit route kept. On a resume of a publication
 whose outcome is unknown it keeps that publication pending and is reported as
-`sandboxpolicy.ErrPublicationPending`. `FullBackend.AttestCommittedAuditGeneration` attests
+`sandboxpolicy.ErrPublicationPending`. A kernel refusal (`Kernel` set: the
+taint token moved after the census) sets `ExecStrictCensus.KernelMoved`, since
+its counts are the census that passed. `FullBackend.AttestCommittedAuditGeneration` attests
 the committed Audit route for the fence's rollback of a strengthened child.

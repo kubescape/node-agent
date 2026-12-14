@@ -71,7 +71,9 @@ func TestSharedAuditToStrictTaintedRefusal(t *testing.T) {
 		if r.Committed || r.ProtectionUnconfirmed || !errors.As(err, &tainted) || errors.Is(err, sandboxpolicy.ErrPublicationPending) {
 			t.Fatalf("kernel %v: %+v %v", kernel, r, err)
 		}
-		if want := (sandboxpolicy.ExecStrictCensus{Tainted: 3, Untracked: 3, Sticky: true}); tainted.Census != want {
+		// Review round 8 #4: the kernel's refusal is marked (its counts are
+		// the census that passed), never read as eligible.
+		if want := (sandboxpolicy.ExecStrictCensus{Tainted: 3, Untracked: 3, Sticky: true, KernelMoved: kernel}); tainted.Census != want {
 			t.Fatalf("census %+v, want %+v", tainted.Census, want)
 		}
 		rec := f.backend.records[key(f.binding)]

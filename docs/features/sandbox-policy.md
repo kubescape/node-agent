@@ -2085,7 +2085,14 @@ switch after a hold does not judge them again (see
   resume of a publication whose outcome is unknown, the same refusal
   leaves that earlier publication pending (it may have committed Strict):
   it is reported pending (`ErrPublicationPending`) and handled as an
-  unknown outcome below (no rollback, no `tainted` count). The controller rolls the
+  unknown outcome below (no rollback, no `tainted` count). Any refusal
+  of a later publication while an earlier outcome is unknown (FullBackend
+  aborted the superseded one, which may have committed Strict) keeps the
+  outcome unknown the same way. The kernel's refusal (IG's taint token
+  moved after its census, or the cell was stale) carries the census that
+  passed: it is marked (`ExecStrictCensus.KernelMoved`), counted
+  ineligible, and the status says the kernel saw new Audit activity
+  during the switch instead of listing zero counts. The controller rolls the
   child back (`RollbackClassStrengthen`): the fence attests the committed
   Audit generation (`AttestCommittedAuditGeneration`, outside its lock)
   and binds the child Audit to it (`CommitClassWeaken`). The status is

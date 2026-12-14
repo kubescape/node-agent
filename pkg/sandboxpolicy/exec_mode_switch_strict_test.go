@@ -750,3 +750,74 @@ func TestExecStrictIneligibleGaugeNoZeroMidReconcile(t *testing.T) {
 		t.Fatalf("after stop: gauge %v, want [0 0]", metrics.last())
 	}
 }
+
+// Review round 8 #1: a pending switch to Strict, then a definite refusal of
+// the next publication (FullBackend aborted the superseded one, which may
+// have committed Strict). The unknown outcome stays: no rollback, no
+// tainted count, no last-good Audit claim.
+func TestExecModeSwitchAuditToStrictUnknownThenRefused(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	s.routes.refuse = nil
+	s.routes.tainted = &ExecStrictCensus{Untracked: 1}
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if sw := s.c.execSwitches[key]; !sw.unknown || sw.rollbackPending || s.fence.rollbacks != 0 {
+		t.Fatalf("switch %+v rollbacks %d, want the unknown outcome kept and no rollback", sw, s.fence.rollbacks)
+	}
+	if slices.Contains(s.metrics.results, "to_strict/tainted") {
+		t.Fatalf("metrics %v", s.metrics.results)
+	}
+	if got := s.ready(); !strings.Contains(got.Message, "outcome is unknown") || strings.Contains(got.Message, "last-good Audit exec polic") {
+		t.Fatalf("Ready %+v", got)
+	}
+}
+
+// Review round 8 #2: a keeps-Audit refusal of the Strict plan whose rollback
+// fails in the same refresh is marked as covered by the rollback.
+func TestExecModeSwitchAuditToStrictKeepsAuditRollbackSameRefresh(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.fence.rollbackFails = 1
+	if s.c.execSwitches == nil {
+		s.c.execSwitches = map[string]execSwitch{}
+	}
+	keeps := &ExecKeepsAuditError{Err: errors.New("class change refused")}
+	s.c.mu.Lock()
+	_ = s.c.execSwitchOutcome(t.Context(), key, preparedExecBinding{toStrict: true}, ExecSectionResult{}, keeps)
+	s.c.mu.Unlock()
+	if !s.c.execSwitches[key].rollbackPending || !keeps.rollback {
+		t.Fatalf("rollback pending %v, keeps-Audit marked %v", s.c.execSwitches[key].rollbackPending, keeps.rollback)
+	}
+}
+
+// Review round 8 #3: another plan while a switch to Strict is of unknown
+// outcome: its keeps-Audit refusal claims no confirmed Audit route.
+func TestExecModeSwitchAuditToStrictUnknownAuditEditDisowns(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, unknown: true}}
+	keeps := &ExecKeepsAuditError{Err: errors.New("no intent")}
+	s.c.mu.Lock()
+	_ = s.c.execSwitchOutcome(t.Context(), key, preparedExecBinding{}, ExecSectionResult{}, keeps)
+	s.c.mu.Unlock()
+	if !keeps.unconfirmed {
+		t.Fatal("keeps-Audit refusal counted as a confirmed Audit route while IG may run Strict")
+	}
+}
+
+// Review round 8 #4: the kernel's refusal (K3: the census passed, the token
+// moved) is never read as eligible, and the status names the kernel's view
+// instead of zero counts.
+func TestExecModeSwitchAuditToStrictKernelRefusal(t *testing.T) {
+	s := strictSetup(t)
+	s.routes.tainted = &ExecStrictCensus{KernelMoved: true}
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if cond, ok := s.condition(ExecStrictEligible); !ok || cond.Status == metav1.ConditionTrue {
+		t.Fatalf("ExecStrictEligible %+v next to the kernel's refusal", cond)
+	}
+	if got := s.ready(); got.Reason != ExecModeSwitchRestartRequired || !strings.Contains(got.Message, "the kernel saw new Audit activity during the switch") || strings.Contains(got.Message, "0 live processes") {
+		t.Fatalf("Ready %+v", got)
+	}
+}

@@ -1185,7 +1185,11 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			if resuming {
 				return fullruntime.PublicationResult{}, fmt.Errorf("publication %d stays pending (its outcome is unknown) after the resume's class-change census refusal: %w: %w", priorPending, sandboxpolicy.ErrPublicationPending, err)
 			}
-			return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchTaintedError{Census: strictCensus(tainted.Census), Err: err}
+			census := strictCensus(tainted.Census)
+			// The kernel's refusal carries the census that passed: the new
+			// Audit activity is the token's move, not in the counts.
+			census.KernelMoved = tainted.Kernel
+			return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchTaintedError{Census: census, Err: err}
 		}
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
 		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))

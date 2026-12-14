@@ -763,12 +763,20 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 		}
 	}
 	if b.toStrict {
-		return c.strictSwitchOutcome(ctx, key, b, exec, backendErr)
+		err := c.strictSwitchOutcome(ctx, key, b, exec, backendErr)
+		if c.execSwitches[key].rollbackPending {
+			// Also a rollback that failed in this refresh: no kept Audit
+			// route is claimed next to the rollback wording.
+			markKeepsAuditRollback(backendErr)
+		}
+		return err
 	}
 	if sw := c.execSwitches[key]; sw.toStrict && sw.unknown && !sw.ended && !exec.Committed {
 		// Another plan while a switch to Strict is of unknown outcome: the
 		// fence keeps the strengthened child Strict and refuses it; only
-		// the Strict plan resumes the switch.
+		// the Strict plan resumes the switch. No kept Audit route is
+		// claimed: IG may run Strict.
+		disownKeepsAudit(backendErr)
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeAuditEdit})
 	}
 	err := c.strictwardOutcome(key, b, exec, backendErr)
@@ -1050,14 +1058,23 @@ type ExecStrictCensus struct {
 	// Unstamped: IG could not read the route's taint cell as this route's
 	// (never eligible).
 	Unstamped bool
+	// KernelMoved: the kernel refused the switch at its commit (IG's K3
+	// taint token moved after its census, or the cell was stale): new
+	// Audit activity during the switch, which the counts (IG's census
+	// that passed) do not show. Never eligible.
+	KernelMoved bool
 }
 
 // Eligible: nothing in the census keeps the switch from being safe.
 func (c ExecStrictCensus) Eligible() bool {
-	return c.Tainted == 0 && c.Untracked == 0 && !c.Sticky && !c.Unstamped
+	return c.Tainted == 0 && c.Untracked == 0 && !c.Sticky && !c.Unstamped && !c.KernelMoved
 }
 
 func (c ExecStrictCensus) String() string {
+	const kernel = "the kernel saw new Audit activity during the switch"
+	if c.KernelMoved && c.Tainted == 0 && c.Untracked == 0 && !c.Sticky && !c.Unstamped {
+		return kernel
+	}
 	sticky := "no"
 	if c.Sticky {
 		sticky = "yes"
@@ -1066,12 +1083,15 @@ func (c ExecStrictCensus) String() string {
 	if c.Unstamped {
 		s += "; the route's Audit history could not be read"
 	}
+	if c.KernelMoved {
+		s += "; " + kernel
+	}
 	return s
 }
 
 // add sums two censuses (a policy's status over its bindings).
 func (c ExecStrictCensus) add(o ExecStrictCensus) ExecStrictCensus {
-	return ExecStrictCensus{Tainted: c.Tainted + o.Tainted, Untracked: c.Untracked + o.Untracked, Sticky: c.Sticky || o.Sticky, Unstamped: c.Unstamped || o.Unstamped}
+	return ExecStrictCensus{Tainted: c.Tainted + o.Tainted, Untracked: c.Untracked + o.Untracked, Sticky: c.Sticky || o.Sticky, Unstamped: c.Unstamped || o.Unstamped, KernelMoved: c.KernelMoved || o.KernelMoved}
 }
 
 // ExecStrictEligibilityReader is a Backend that reads IG's class-change
@@ -1249,10 +1269,14 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		delete(c.execSwitches, key)
 		return backendErr
 	}
-	if errors.Is(backendErr, ErrPublicationPending) {
+	terminal := errors.As(backendErr, new(*ExecBindingTerminalError))
+	if errors.Is(backendErr, ErrPublicationPending) || backendErr != nil && sw.unknown && !terminal {
 		// IG may have committed Strict, or not: no rollback (the route may
 		// be Strict, and the child is), and the status claims neither
-		// class. A latched outcome (ErrPublicationLatched, IG made the
+		// class. An earlier unknown outcome stays unknown under a refusal
+		// of this attempt (a resume's, or a definite refusal of a revision
+		// published after FullBackend aborted the superseded one), as in
+		// strictwardOutcome. A latched outcome (ErrPublicationLatched, IG made the
 		// session terminal) is never finalized, so only a restart ends it;
 		// any other pending outcome keeps the intent, and the next refresh
 		// resumes it through the class-change guard (no refence).
@@ -1260,7 +1284,7 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 			report("unknown")
 		}
 		sw.unknown = true
-		if errors.Is(backendErr, ErrPublicationLatched) {
+		if sw.ended || errors.Is(backendErr, ErrPublicationLatched) {
 			sw.ended = true
 			c.execSwitches[key] = sw
 			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
@@ -1268,7 +1292,7 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		c.execSwitches[key] = sw
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeUnknown})
 	}
-	if errors.As(backendErr, new(*ExecBindingTerminalError)) {
+	if terminal {
 		// IG withdrew the route: nothing to switch or roll back; the child
 		// stays Strict with no route (fail-closed) until the restart.
 		delete(c.execSwitches, key)
