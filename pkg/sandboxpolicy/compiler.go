@@ -101,7 +101,7 @@ func Compile(ctx context.Context, identity PolicyIdentity, spec api.PolicySpec, 
 		// that changes no decision. It keeps its exec route in its own
 		// class while its rule count changes (a profile regeneration is an
 		// in-place edit, never a hold or a withdrawal).
-		result.Exec.Rules = append(result.Exec.Rules, sourcePlaceholderRule())
+		result.Exec.Rules = append(result.Exec.Rules, sourcePlaceholderRule(copy))
 	}
 	if len(result.Exec.Rules) > MaxRulesPerPolicy {
 		return result, fmt.Errorf("policy exceeds %d exec rules", MaxRulesPerPolicy)
@@ -215,9 +215,42 @@ func validateShape(spec api.PolicySpec) error {
 // action (no decision for an exec no rule matches), and the rule allows a
 // path nothing runs, so it changes no decision. Each call builds a new path
 // slice: the compiled policy owns it, and later steps write it in place.
-func sourcePlaceholderRule() api.ExecRule {
+// Rule names are unique across the policy and any name can be authored, so
+// it takes the first of source-none, source-none-1, ... that no authored
+// rule of spec's other sections has.
+func sourcePlaceholderRule(spec api.PolicySpec) api.ExecRule {
+	taken := map[string]bool{}
+	if spec.File != nil {
+		for _, r := range spec.File.Rules {
+			taken[r.Name] = true
+		}
+	}
+	if spec.Network != nil {
+		for _, r := range spec.Network.Rules {
+			taken[r.Name] = true
+		}
+	}
+	if spec.Privilege != nil {
+		for _, r := range spec.Privilege.Rules {
+			taken[r.Name] = true
+		}
+	}
+	if spec.Identity != nil {
+		for _, r := range spec.Identity.Rules {
+			taken[r.Name] = true
+		}
+	}
+	if spec.HTTP != nil {
+		for _, r := range spec.HTTP.Rules {
+			taken[r.Name] = true
+		}
+	}
+	name := sourcePlaceholderName
+	for i := 1; taken[name]; i++ {
+		name = fmt.Sprintf("%s-%d", sourcePlaceholderName, i)
+	}
 	return api.ExecRule{
-		Rule:   api.Rule{Name: sourcePlaceholderName, Action: api.ActionAllow},
+		Rule:   api.Rule{Name: name, Action: api.ActionAllow},
 		Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/.kubescape-no-source-exec"}}},
 	}
 }
