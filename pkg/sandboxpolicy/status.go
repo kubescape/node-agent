@@ -353,8 +353,14 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		var refusals []string
 		if switchReason, switchParts := execSwitchParts(failure); switchReason != "" {
 			onlyKeepsStrict := !unconfirmedOther && !podFaulted && protectionKeepsStrictOnly(failure)
-			if slices.ContainsFunc(switchParts, func(part statusPart) bool {
-				return part.text == execSwitchEndedUnknownMessage || part.text == execSwitchToStrictUnknownMessage
+			if _, toStrict := lastGoodNotRetained(failure); toStrict {
+				// An Audit to Strict state that keeps no confirmed
+				// last-good Audit route (the predicate switchState uses):
+				// the route may be Strict (a strengthened child), Audit
+				// (an unknown outcome) or withdrawn (a released child).
+				message = strings.Replace(message, retainingLastGoodClause, notAllRetainedStrictClause, 1)
+			} else if slices.ContainsFunc(switchParts, func(part statusPart) bool {
+				return part.text == execSwitchEndedUnknownMessage
 			}) {
 				// The last-good Strict route is not retained: IG's
 				// latched route may run Audit (the part says so). Only
@@ -749,10 +755,14 @@ func BoundCondition(c *metav1.Condition) bool {
 
 // retainingLastGoodClause: the generic claim that a rejected revision keeps
 // the existing bindings; notAllRetainedClause replaces it when a binding
-// ended while its route may be Audit (execSwitchEndedUnknownMessage).
+// ended while its route may be Audit (execSwitchEndedUnknownMessage), and
+// notAllRetainedStrictClause for any Audit to Strict state that keeps no
+// confirmed last-good Audit route (lastGoodNotRetained).
 const (
 	retainingLastGoodClause = "retaining existing last-good bindings"
 	notAllRetainedClause    = "not every last-good binding is retained (an exec route may be Audit, see below)"
+	// notAllRetainedStrictClause: the same toward Strict.
+	notAllRetainedStrictClause = "not every last-good binding is retained (an exec route may be Strict, Audit or withdrawn, see below)"
 )
 
 const (

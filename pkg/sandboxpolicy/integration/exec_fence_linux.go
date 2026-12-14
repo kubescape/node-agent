@@ -1785,13 +1785,17 @@ func (m *ExecFenceManager) ReleaseStrictChild(_ context.Context, b sandboxpolicy
 }
 
 // StrictChildReleased reports whether the census republished a released
-// child Audit (ReleaseStrictChild): the binding's current classification
-// is Audit on a prepared pod.
+// child (ReleaseStrictChild) in its class: Audit for an Audit plan, or Off
+// for a plan with no exec (also an unscoped pod's unmarked child).
 func (m *ExecFenceManager) StrictChildReleased(_ context.Context, b sandboxpolicy.Binding) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	v, ok := m.bindings[fenceBindingID(b)]
-	return ok && v.pod != 0 && v.mode == rf.Audit
+	key := fenceBindingID(b)
+	if _, unmarked := m.unmarked[key]; unmarked {
+		return true // authoritative Off census, pod unscoped
+	}
+	v, ok := m.bindings[key]
+	return ok && v.pod != 0 && v.mode == v.desired && (v.mode == rf.Audit || v.mode == rf.Off)
 }
 
 // commitClassWeaken is VerifyAndMove's step for a Strict to Audit switch,

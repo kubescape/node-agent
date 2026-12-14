@@ -83,7 +83,7 @@ type strictCensusRead struct {
 // writes the new ones (a scrape in between never reads a false 0). Callers
 // hold c.mu.
 func (c *Controller) resetStrictEligibility(zeroGauge bool) {
-	c.strictCensusReads, c.strictEligible, c.strictCensusDeadline = nil, nil, time.Time{}
+	c.strictCensusReads, c.strictEligible, c.strictCensusDeadline, c.ownRollbackDeadline = nil, nil, time.Time{}, time.Time{}
 	if !zeroGauge {
 		return
 	}

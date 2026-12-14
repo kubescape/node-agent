@@ -801,6 +801,15 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		if sw.rollbackEnded {
 			rollbackTail = execSwitchRollbackEndedMessage
 		}
+		if sw.released {
+			rollbackTail = "pending republish"
+		}
+		// Review round 17 #3: an Audit to Strict state with no confirmed
+		// last-good Audit route (a pending rollback, an unknown outcome)
+		// never comes with the generic "retaining existing last-good" head.
+		if sw.toStrict && (sw.rollbackPending || sw.unknown) && strings.Contains(msg, retainingLastGoodClause) {
+			t.Errorf("R4: %s claims retained last-good bindings with rollback pending %v, unknown %v: %q", uid, sw.rollbackPending, sw.unknown, msg)
+		}
 		if sw.rollbackPending && (ready.Status == metav1.ConditionTrue || !strings.Contains(msg, rollbackTail)) {
 			t.Errorf("R7: %s rollback pending (child Strict) but the status does not say so: %s %q", uid, ready.Status, msg)
 		}

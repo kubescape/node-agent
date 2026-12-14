@@ -253,7 +253,11 @@ type Controller struct {
 	// execSwitchBudget).
 	strictCensusDeadline time.Time
 	strictCensusBudget   time.Duration
-	strictEligible       map[string]strictEligibility
+	// ownRollbackDeadline caps this reconcile's own rollbacks (the
+	// rollback right after a refused publication) under c.mu: twice the
+	// switch budget in all, kept apart from it; reset with it.
+	ownRollbackDeadline time.Time
+	strictEligible      map[string]strictEligibility
 	// nativeIDs holds, by binding key, the native policy ID of the
 	// binding's exec route (applyNativeID). Pruned with execHolds.
 	nativeIDs map[string]types.UID

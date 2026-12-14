@@ -1305,3 +1305,46 @@ func TestExecModeSwitchRollbackRouteGone(t *testing.T) {
 		}
 	}
 }
+
+// Review round 17 #2: own rollbacks (each right after a refused
+// publication) share a per-reconcile cap of twice the switch budget, apart
+// from it: with every rollback hanging, c.mu is held about the cap, not one
+// budget per binding; the rest stay pending with the budget cause.
+func TestExecModeSwitchOwnRollbackCap(t *testing.T) {
+	s := strictSetup(t)
+	s.c.strictCensusBudget = 50 * time.Millisecond
+	s.fence.rollbackHangs = true
+	keys := []string{}
+	for i := range 6 {
+		b := s.b
+		b.ContainerID = fmt.Sprintf("c-%d", i)
+		keys = append(keys, bindingKey(b))
+		s.c.bindings[bindingKey(b)] = b
+	}
+	s.c.mu.Lock()
+	s.c.resetStrictEligibility(false)
+	start := time.Now()
+	errs := []error{}
+	for _, k := range keys {
+		errs = append(errs, s.c.rollbackStrengthen(t.Context(), k, true))
+	}
+	took := time.Since(start)
+	s.c.mu.Unlock()
+	if took > 500*time.Millisecond {
+		t.Fatalf("own rollbacks held c.mu %v, want about the cap (100ms)", took)
+	}
+	if s.fence.rollbacks < 2 || s.fence.rollbacks >= len(keys) {
+		t.Fatalf("rollbacks run %d of %d, want the first ones only", s.fence.rollbacks, len(keys))
+	}
+	if !errors.Is(errs[len(errs)-1], errSwitchBudget) {
+		t.Fatalf("last own rollback: %v, want pending past the cap", errs[len(errs)-1])
+	}
+	// The shared switch budget is untouched by them.
+	s.c.mu.Lock()
+	_, cancel, ok := s.c.switchBudget(t.Context())
+	cancel()
+	s.c.mu.Unlock()
+	if !ok {
+		t.Fatal("own rollbacks spent the switch budget")
+	}
+}

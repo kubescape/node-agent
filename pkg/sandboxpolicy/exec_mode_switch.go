@@ -539,7 +539,7 @@ const (
 	// fence strengthened the child (execSwitch.rollbackEnded).
 	// execSwitchReleasedMessage: the fence released the Strict child
 	// (execSwitch.released); never Ready before the census republishes it.
-	execSwitchReleasedMessage      = "the exec restart fence released this container's Strict child, kept by a switch to Strict that did not commit, for its Audit exec policy: no exec in it is denied; released; Audit exec policy pending republish, confirmed at the next refresh"
+	execSwitchReleasedMessage      = "the exec restart fence released this container's Strict child, kept by a switch to Strict that did not commit, for its Audit exec policy, or because no exec policy selects it now: no exec in it is denied; released; Audit exec policy pending republish, confirmed at the next refresh"
 	execSwitchRollbackEndedMessage = "IG withdrew this exec binding after the exec restart fence made the container Strict for a switch to Strict: every exec in it is denied now, until the container restarts; restart the container"
 	// execSwitchToStrictUnknownMessage: an Audit to Strict switch whose
 	// outcome is unknown and never finalized (IG latched the binding).
@@ -852,6 +852,37 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 	return switchState(err, state)
 }
 
+// keepsNoLastGood reports whether the state names no confirmed last-good
+// route for its binding (an unknown outcome, or any route): switchState
+// disowns kept-route refusals for it, and the status replaces the
+// "retaining existing last-good bindings" clause.
+func (s *execModeSwitchState) keepsNoLastGood() bool { return s.unknown || s.route != "" }
+
+// lastGoodNotRetained walks err for switch states that keep no last-good
+// route (keepsNoLastGood): any, and whether one is Audit to Strict.
+func lastGoodNotRetained(err error) (found, toStrict bool) {
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *execModeSwitchState:
+			if u.keepsNoLastGood() {
+				found, toStrict = true, toStrict || u.toStrict
+			}
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+	return found, toStrict
+}
+
 // switchState joins a switch state to err, the binding's backend error. A
 // state that names no confirmed last-good Audit route (an unknown outcome,
 // or any route: unconfirmed, held, rollback, ended, an edit while
@@ -859,7 +890,7 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 // a kept Audit route next to it; a rollback route also marks them covered
 // by the rollback. Every switch state goes through here.
 func switchState(err error, state *execModeSwitchState) error {
-	if state.unknown || state.route != "" {
+	if state.keepsNoLastGood() {
 		disownKeepsAudit(err)
 	}
 	switch state.route {
@@ -1449,13 +1480,30 @@ func (c *Controller) rollbackStrengthen(ctx context.Context, key string, own boo
 	// reconcile's switch budget with the census reads (past it the
 	// rollback stays pending, retried next time). The rollback right after
 	// this refresh's own refused publication (own) undoes this refresh's
-	// strengthen: never skipped for the budget, bounded by its own
-	// operation timeout (the publications of the reconcile, IG's drain
-	// waits included, run outside the budget's switch I/O).
+	// strengthen: not charged to the switch budget (the publications of
+	// the reconcile, IG's drain waits included, run outside it), but all
+	// own rollbacks of a reconcile share their own cap, twice the switch
+	// budget, each at most one budget. Past the cap it stays pending
+	// (errSwitchBudget): the next refresh's retryRollback runs it first.
 	var budgetCtx context.Context
 	var cancel context.CancelFunc
 	if own {
-		budgetCtx, cancel = context.WithTimeout(ctx, execSwitchBudget)
+		budget := c.strictCensusBudget
+		if budget <= 0 {
+			budget = execSwitchBudget
+		}
+		now := time.Now()
+		if c.ownRollbackDeadline.IsZero() {
+			c.ownRollbackDeadline = now.Add(2 * budget)
+		}
+		if !now.Before(c.ownRollbackDeadline) {
+			return errSwitchBudget
+		}
+		deadline := now.Add(budget)
+		if c.ownRollbackDeadline.Before(deadline) {
+			deadline = c.ownRollbackDeadline
+		}
+		budgetCtx, cancel = context.WithDeadline(ctx, deadline)
 	} else {
 		var ok bool
 		if budgetCtx, cancel, ok = c.switchBudget(ctx); !ok {

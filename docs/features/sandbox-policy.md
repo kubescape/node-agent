@@ -2138,8 +2138,11 @@ switch after a hold does not judge them again (see
   the refresh's 5 s budget with the census reads: one past it is not
   tried and stays pending (reported as such) until the next refresh. The
   rollback right after the refresh's own refused publication undoes that
-  refresh's strengthen: it always runs, bounded by its own 5 s timeout
-  (the budget also spans the publications, IG's drain waits included).
+  refresh's strengthen: it is not charged to that budget (the budget also
+  spans the publications, IG's drain waits included), but the own
+  rollbacks of a refresh share their own cap of 10 s, each at most 5 s.
+  Past the cap one stays pending, reported with the rollback wording, and
+  the next refresh's retry runs it first, before any census.
   Whether the child is unbound (every exec denied now) changes only when
   the fence read the child (`ErrExecFenceChildUnbound`,
   `ErrExecFenceChildBound`); a failure that did not read it keeps the
@@ -2212,14 +2215,22 @@ switch after a hold does not judge them again (see
     - every selected policy was read.
 
     Between the release and the republish the child is Off and enforces
-    nothing, which is what an Audit plan gives (Audit never blocks). Until
-    a census shows the child republished, the policy is Ready=False with
+    nothing, which is what an Audit plan gives (Audit never blocks). The
+    child counts as republished when a census shows it in its class: Audit
+    for an Audit plan, Off for a plan with no exec. Until then the policy
+    is Ready=False with
     "released; Audit exec policy pending republish", and Audit is never
     claimed before. A failed release keeps the child Strict and the
     deny-all wording ("every exec in it is denied now ... restart the
     container"), as does a plan that is still Strict.
   - A pending rollback survives a known Audit commit without the intent
     (the commit does not end it; the child is still Strict).
+  - Status head: an Audit to Strict state that keeps no confirmed
+    last-good Audit route (a pending or ended rollback, a released child,
+    an unknown outcome) replaces "retaining existing last-good bindings"
+    with "not every last-good binding is retained (an exec route may be
+    Strict, Audit or withdrawn, see below)". The predicate is the one
+    that disowns kept-route refusals (`keepsNoLastGood`).
   - A pending rollback, or a switch that ended unknown, is stated on every
     path of the binding's refresh, also one that publishes nothing (a held
     withdrawal, the policy cap, a fence withdrawal error).

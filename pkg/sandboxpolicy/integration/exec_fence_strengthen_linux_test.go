@@ -481,3 +481,32 @@ func TestExecFenceReleaseStrictChild(t *testing.T) {
 		}
 	}
 }
+
+// Review round 17 #1: a child released for a plan with no exec stays Off at
+// the next census, which counts as republished (before, only Audit did, so
+// the released state never cleared).
+func TestExecFenceReleaseStrictChildNoExec(t *testing.T) {
+	m, f, b, _ := liveAuditSwitchFence(t)
+	strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: strictSwitchPlan("s1"), Known: true, Scope: true, MayStrict: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.BeforeNativeClassChange(t.Context(), b, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	f.state.Children[0].Owner, f.state.Children[0].Generation = 0, 0
+	noExec := sandboxpolicy.ExecFenceCandidate{Binding: b, Known: true, NoExec: true, Scope: true}
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{noExec}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ReleaseStrictChild(t.Context(), b); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	f.state.Children[0].Mode = rf.Off
+	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{noExec}); err != nil {
+		t.Fatal(err)
+	}
+	if !m.StrictChildReleased(t.Context(), b) {
+		t.Fatalf("no-exec child Off after the census: want released, binding %+v", m.bindings[fenceBindingID(b)])
+	}
+}
