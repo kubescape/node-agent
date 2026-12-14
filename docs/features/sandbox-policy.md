@@ -1290,6 +1290,14 @@ but never reaches Running (for example a hung exec PostStart hook) keeps every
 policy on the node at `BindingPending` indefinitely, but does not block the
 binding of any other container.
 
+A refresh that sees an input change while it runs (a container added or
+removed, a pod or namespace label change, a policy change) reports Ready False
+with reason `InputsChanged` and `stale: true`, and the next refresh replays it.
+An execve inside a container (`EventTypeExecContainer`, the host
+pseudo-container included) is not an input change: it changes no container,
+label or policy, and busy nodes publish one every few hundred milliseconds,
+which kept every refresh at `InputsChanged`.
+
 A live container is not pending when:
 
 - it has no Kubernetes metadata (host or non-Kubernetes discovery);

@@ -2002,6 +2002,11 @@ func underPod(containerPaths []string, podPath string) bool {
 // ContainerCallback is deliberately nonblocking: event delivery must never hold
 // discovery locks while a gadget is loading or Kubernetes is unavailable.
 func (s *Service) ContainerCallback(ev containercollection.PubSubEvent) {
+	// An execve inside a container (the host included) changes no input,
+	// and busy nodes publish one every few hundred milliseconds.
+	if ev.Type == containercollection.EventTypeExecContainer {
+		return
+	}
 	s.skipMeshProxy(ev)
 	s.invalidateInputs()
 }
