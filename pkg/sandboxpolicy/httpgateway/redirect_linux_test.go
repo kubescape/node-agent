@@ -936,6 +936,78 @@ func TestRestartKeepsRedirecting(t *testing.T) {
 	e.expectReply("failing open after the upgrade", e.reply(openDir, openID, "tcp4", target), "direct")
 }
 
+// TestCarryOverOpenErrorKeepsOldPin: an error other than a missing pin when
+// carryOver opens the old bindings fails the load and leaves the old pin, its
+// bindings and its programs; the retry carries them over.
+func TestCarryOverOpenErrorKeepsOldPin(t *testing.T) {
+	e := newEnv(t)
+	e.redirect.Close()
+	e.redirect = nil
+	if err := Remove(e.pinDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { redirectSpec, openPinnedMap = loadRedirect, ebpf.LoadPinnedMap })
+	redirectSpec = func() (*ebpf.CollectionSpec, error) {
+		spec, err := loadRedirect()
+		if err == nil {
+			spec.Maps[MapBindings].Flags &^= unix.BPF_F_RDONLY_PROG
+		}
+		return spec, err
+	}
+	e.mu.Lock()
+	e.load()
+	e.mu.Unlock()
+	dir, id := e.mkcgroup("pod/ctr")
+	want := map[uint64]Binding{id: {ID: 3, Posture: PostureDeny}}
+	if err := e.redirect.SetBinding(id, want[id]); err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.redirect.Close()
+	e.redirect = nil
+	e.mu.Unlock()
+	pinned := func() (uint32, map[uint64]Binding) {
+		t.Helper()
+		m, err := ebpf.LoadPinnedMap(filepath.Join(e.pinDir, MapBindings), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = m.Close() }()
+		got, err := (&Redirect{coll: &ebpf.Collection{Maps: map[string]*ebpf.Map{MapBindings: m}}}).Bindings()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.Flags(), got
+	}
+	target := netip.AddrPortFrom(extHost, 443)
+
+	redirectSpec = loadRedirect
+	openPinnedMap = func(path string, opts *ebpf.LoadPinOptions) (*ebpf.Map, error) {
+		openPinnedMap = ebpf.LoadPinnedMap
+		return nil, unix.EMFILE
+	}
+	if r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup), Gateway: gatewayAddr}); err == nil {
+		r.Close()
+		t.Fatal("Load succeeded although the old bindings could not be opened")
+	}
+	if flags, got := pinned(); flags&unix.BPF_F_RDONLY_PROG != 0 || !maps.Equal(got, want) {
+		t.Errorf("after the failed open: pinned flags %#x bindings %v, want the old map with %v", flags, got, want)
+	}
+	e.expectReply("after the failed open", e.reply(dir, id, "tcp4", target), "gateway")
+
+	r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup), Gateway: gatewayAddr})
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	e.mu.Lock()
+	e.redirect = r
+	e.mu.Unlock()
+	if flags, got := pinned(); flags&unix.BPF_F_RDONLY_PROG == 0 || !maps.Equal(got, want) {
+		t.Errorf("after the retry: pinned flags %#x bindings %v, want the new map with %v", flags, got, want)
+	}
+	e.expectReply("after the retry", e.reply(dir, id, "tcp4", target), "gateway")
+}
+
 // TestAttachMoves: links pinned at another cgroup (the cgroup root before the
 // attach moved) are replaced by links at the new one, an incompatible pinned
 // map is replaced, and a stale pin is removed.

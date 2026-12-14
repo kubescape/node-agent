@@ -57,6 +57,9 @@ var carriedTmp = []string{MapBindings + "_new"}
 // redirectSpec is the object Load loads; tests swap it for an earlier version's.
 var redirectSpec = loadRedirect
 
+// openPinnedMap opens a pin for carryOver; tests make it fail.
+var openPinnedMap = ebpf.LoadPinnedMap
+
 // attachments are the programs and where they attach, in attach order.
 var attachments = []struct {
 	program string
@@ -132,7 +135,7 @@ func Load(opts Options) (*Redirect, error) {
 			_ = m.Close()
 		}
 	}()
-	if err := dropIncompatiblePins(opts.PinDir, spec, carried); err != nil {
+	if err := dropIncompatiblePins(opts.PinDir, spec); err != nil {
 		return nil, err
 	}
 	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: opts.PinDir}, MapReplacements: carried})
@@ -295,14 +298,14 @@ func resolveUnder(root, rel string) (string, error) {
 }
 
 // dropIncompatiblePins removes pinned maps whose definition the object
-// changed, except the carried ones, and pins nothing reads any more. Programs
+// changed, except the carriedMaps, and pins nothing reads any more. Programs
 // still attached keep their own reference until their links get the new
 // programs.
-func dropIncompatiblePins(dir string, spec *ebpf.CollectionSpec, carried map[string]*ebpf.Map) error {
+func dropIncompatiblePins(dir string, spec *ebpf.CollectionSpec) error {
 	var errs []error
 	for name, ms := range spec.Maps {
-		if carried[name] != nil {
-			continue
+		if slices.Contains(carriedMaps, name) {
+			continue // carryOver replaces it, or the load fails on it
 		}
 		path := filepath.Join(dir, name)
 		m, err := ebpf.LoadPinnedMap(path, nil)
@@ -330,9 +333,15 @@ func carryOver(dir string, spec *ebpf.CollectionSpec) (map[string]*ebpf.Map, err
 	out := map[string]*ebpf.Map{}
 	for _, name := range carriedMaps {
 		ms := spec.Maps[name]
-		old, err := ebpf.LoadPinnedMap(filepath.Join(dir, name), nil)
+		old, err := openPinnedMap(filepath.Join(dir, name), nil)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
-			continue // absent, or not a map this process can open: the load reports it
+			for _, c := range out {
+				_ = c.Close()
+			}
+			return nil, fmt.Errorf("httpgateway: open the pinned %s map, the old one stays in use: %w", name, err)
 		}
 		if ms.Compatible(old) == nil {
 			_ = old.Close()
