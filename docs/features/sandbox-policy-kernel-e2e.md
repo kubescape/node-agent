@@ -200,7 +200,9 @@ IG `4a2729b5`.
 
 In `pkg/sandboxpolicy/igbackend` (common environment above). Each test
 creates its own `serve` pods with `pods.sh` (`IG_EXEC_E2E_PODS`) and removes
-them at the end; the policy denies `/tmp/x/true` in namespace `rc`.
+them at the end, once and by the container ID it created
+(`pods.sh remove-container`): a failed create never removes another run's pod
+of the same name. The policy denies `/tmp/x/true` in namespace `rc`.
 
 ### Blocked-exec drain (`TestExecSwitchDrainE2EKernel`)
 
@@ -312,7 +314,9 @@ Close counts and states:
 | held, after the backoff | 1 | record kept |
 | unheld, after the backoff | 2 | record and source lease released |
 
-A's route stays enforced throughout.
+A's route stays enforced throughout: at each checkpoint the denied path is
+refused and a fresh Strict deny verdict of A's policy names the pod's cgroup
+and the path (a nonzero exit code alone, such as 127, is not proof).
 
 A WithdrawExec that commits with a cleanup error, the other input of
 `RetryExecCleanups`, cannot be produced with the real engine: on error,

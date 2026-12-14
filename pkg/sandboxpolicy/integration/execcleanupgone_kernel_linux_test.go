@@ -35,16 +35,14 @@ func TestExecCleanupGoneRealCgroupfs(t *testing.T) {
 		t.Fatalf("%s is not a cgroup v2 mount (%v, %#x)", root, err, fs.Type)
 	}
 	rel := fmt.Sprintf("/kt-gone-%d", os.Getpid())
-	t.Cleanup(func() {
-		for _, d := range []string{"c1", ""} {
-			_ = unix.Rmdir(filepath.Join(root, rel, d))
-		}
-	})
+	// Each removal is registered only after its own Mkdir succeeded, so a
+	// failed run never removes a directory it did not create.
 	mk := func(name string) sandboxpolicy.Binding {
 		p := filepath.Join(rel, name)
 		if err := os.Mkdir(filepath.Join(root, p), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = unix.Rmdir(filepath.Join(root, p)) })
 		id, err := cgroupID(root, p)
 		if err != nil {
 			t.Fatal(err)
@@ -54,6 +52,7 @@ func TestExecCleanupGoneRealCgroupfs(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, rel), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = unix.Rmdir(filepath.Join(root, rel)) })
 	gone := execCleanupGone(root, fdStat, walkCgroupIDs)
 	check := func(label string, b sandboxpolicy.Binding, want bool) {
 		if got := gone(b); got != want {

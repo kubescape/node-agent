@@ -81,7 +81,11 @@ func TestExecRetryRetiredE2EKernel(t *testing.T) {
 	result, err := h.full.Replace(ctx, pod, plan)
 	require.NoError(t, err)
 	require.True(t, result.Committed)
+	// enforced: the denied path is refused by A's route, proven by a fresh
+	// Strict deny verdict of A's policy for this cgroup and path; a nonzero
+	// rc alone (127: a missing executable) proves nothing.
 	enforced := func(label string) {
+		mark := h.verdicts.count()
 		before, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/tmp/result", pod.PID))
 		require.NoError(t, e2eSend(ctx, pod.PID, "go"))
 		var out string
@@ -91,8 +95,11 @@ func TestExecRetryRetiredE2EKernel(t *testing.T) {
 			return strings.Count(out, "\n") >= 2
 		}, 10*time.Second, 50*time.Millisecond)
 		t.Logf("EXEC %s: %q", label, out)
-		if strings.Contains(out, "deny rc=0") || !strings.Contains(out, "allow rc=0") {
-			h.fail("%s: A's route is not enforced: %q", label, out)
+		got := h.waitVerdict(mark, pod.CgroupID, func(v sandboxpolicy.Verdict) bool {
+			return v.TargetPath == "/tmp/x/true" && v.Policy.UID == "uid-retry" && v.Verdict == api.ActionDeny && !v.WouldDeny
+		})
+		if strings.Contains(out, "deny rc=0") || !strings.Contains(out, "allow rc=0") || got == nil {
+			h.fail("%s: A's route is not enforced: %q, deny verdict of uid-retry %v", label, out, got != nil)
 		}
 	}
 	enforced("A bound")

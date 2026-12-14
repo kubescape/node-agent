@@ -55,11 +55,12 @@ type switchE2E struct {
 
 	mu       sync.Mutex
 	pods     map[string]sandboxpolicy.Binding
+	ids      map[string]string // pod name -> container ID this run created
 	failures []string
 }
 
 func newSwitchE2E(t *testing.T, ctx context.Context) *switchE2E {
-	h := &switchE2E{t: t, ctx: ctx, verdicts: &e2eReceiver{}, podsScript: os.Getenv("IG_EXEC_E2E_PODS"), pods: map[string]sandboxpolicy.Binding{}}
+	h := &switchE2E{t: t, ctx: ctx, verdicts: &e2eReceiver{}, podsScript: os.Getenv("IG_EXEC_E2E_PODS"), pods: map[string]sandboxpolicy.Binding{}, ids: map[string]string{}}
 	store, err := orasoci.New(os.Getenv("IG_EXEC_E2E_LAYOUT"))
 	require.NoError(t, err)
 	for _, pin := range fullruntime.SharedProductImagePins() {
@@ -110,11 +111,16 @@ func newSwitchE2E(t *testing.T, ctx context.Context) *switchE2E {
 // snapshot; its removal is registered first.
 func (h *switchE2E) createPod(name string) sandboxpolicy.Binding {
 	t := h.t
-	t.Cleanup(func() { _ = h.removePod(name) })
 	out, err := exec.Command(h.podsScript, "create", name, "serve").Output()
 	require.NoError(t, err, "create %s", name)
 	id := strings.TrimSpace(string(out))
 	require.True(t, fullContainerID(id), "create %s: %q", name, id)
+	// Registered only once this run created the pod, and by its container
+	// ID: a failed create never removes another run's pod of the same name.
+	h.mu.Lock()
+	h.ids[name] = id
+	h.mu.Unlock()
+	t.Cleanup(func() { _ = h.removePod(name) })
 	b := e2eBinding(t, h.ctx, h.source, id)
 	b.ContainerName, b.PodUID, b.Namespace, b.PodName, b.Kind = "c", types.UID("uid-slot-"+name), "rc", "slot-"+name, "regular"
 	b.PodLabels, b.NamespaceLabels = map[string]string{"app": "e2e"}, map[string]string{}
@@ -124,12 +130,18 @@ func (h *switchE2E) createPod(name string) sandboxpolicy.Binding {
 	return b
 }
 
-// removePod drops the pod from the snapshot and removes it.
+// removePod drops the pod from the snapshot and removes the pod this run
+// created under that name, once (later calls do nothing).
 func (h *switchE2E) removePod(name string) error {
 	h.mu.Lock()
 	delete(h.pods, name)
+	id, ok := h.ids[name]
+	delete(h.ids, name)
 	h.mu.Unlock()
-	out, err := exec.Command(h.podsScript, "remove", name).CombinedOutput()
+	if !ok {
+		return nil
+	}
+	out, err := exec.Command(h.podsScript, "remove-container", id).CombinedOutput()
 	h.t.Logf("remove %s: %v %s", name, err, strings.TrimSpace(string(out)))
 	return err
 }
