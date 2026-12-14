@@ -2664,10 +2664,15 @@ Selected pod with exec rules, `StartContainer`:
    a sibling container's exec policy does not refuse the start. A
    classification that is Unknown at this point (an informer miss, the
    deadline) admits the container on its Audit route with an alert and an
-   error report: an Audit exec binding never blocks a start (OD-4(b)). If
-   the configuration did move to Strict, the next refresh's live switch
-   moves the container when it is eligible. No class change runs in the
-   NRI handler.
+   error report: an Audit exec binding never blocks a start (OD-4(b)). The
+   alert is `UnknownPod` (or `BrokenPolicy`), and the error report ("admitted
+   on its Audit exec route") goes to the agent's diagnostic log. If the
+   configuration did move to Strict, such a container stays Audit until a
+   live switch to Strict succeeds: the next refresh's switch moves it
+   when it is eligible. Audit history blocks that switch until the
+   container restarts, for example a `kubectl exec` into it while it runs
+   Audit, until kubescape/inspektor-gadget#83 lands (see the switch's known limits). No class
+   change runs in the NRI handler.
 
 A container of the pod that no exec policy selects (for example an init
 container under `containers: ["*"]`, or a sidecar outside the policy's

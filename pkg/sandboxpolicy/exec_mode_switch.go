@@ -125,6 +125,15 @@ type execSwitch struct {
 	// toStrict: the switch is Audit to Strict (SUB-10616). Its unknown
 	// outcome may leave the route Strict or Audit; the child is Strict.
 	toStrict bool
+	// execRollback: the pending rollback of a strengthened child, one
+	// unit: cleared (clearRollback) and kept (execSwitchOutcome) whole, so
+	// no field of it is missed.
+	execRollback
+}
+
+// execRollback is the rollback state of an Audit to Strict switch
+// (execSwitch.execRollback).
+type execRollback struct {
 	// rollbackPending: an Audit to Strict switch did not commit after the
 	// fence strengthened the child, and binding it back to the Audit route
 	// (RollbackClassStrengthen) failed: the child stays Strict and bound
@@ -851,8 +860,7 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 		// strictwardOutcome dropped the switch (a known commit without the
 		// intent): the pending rollback is not its to drop, the child is
 		// still Strict. Kept, with whatever else is left of the switch.
-		now.rollbackPending, now.rollbackCause, now.rollbackUnbound, now.rollbackEnded = true, rollback.rollbackCause, rollback.rollbackUnbound, rollback.rollbackEnded
-		now.rollbackNext, now.rollbackDelay, now.released, now.toStrict = rollback.rollbackNext, rollback.rollbackDelay, rollback.released, true
+		now.execRollback, now.toStrict = rollback.execRollback, true
 		c.execSwitches[key] = now
 	}
 	// markClassChange retried the rollback before this publication and it
@@ -1054,8 +1062,7 @@ func (c *Controller) retryRollback(ctx context.Context, key string, b preparedEx
 // child republished); the switch state goes with it when nothing else is
 // left.
 func (c *Controller) clearRollback(key string, sw execSwitch) {
-	sw.rollbackPending, sw.rollbackCause, sw.rollbackUnbound, sw.rollbackEnded, sw.released = false, "", false, false, false
-	sw.rollbackNext, sw.rollbackDelay = time.Time{}, 0
+	sw.execRollback = execRollback{}
 	if sw == (execSwitch{toStrict: true}) {
 		delete(c.execSwitches, key)
 		return
@@ -1678,7 +1685,7 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		}
 		route = sw.rollbackRoute()
 	} else {
-		sw.rollbackPending, sw.rollbackCause, sw.rollbackUnbound = false, "", false
+		sw.execRollback = execRollback{} // rolled back: nothing of it is left
 	}
 	if route == "" && (b.held != nil) {
 		route = routeHeld

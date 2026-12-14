@@ -578,6 +578,11 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 			if tc.alert != "" && !slices.ContainsFunc(alerts, func(a Alert) bool { return a.Kind == tc.alert }) {
 				t.Fatalf("alerts %+v, want %s", alerts, tc.alert)
 			}
+			// Review round 19: the admission on doubt is reported, not only
+			// alerted (the agent's diagnostic log names it).
+			if tc.alert != "" && !slices.ContainsFunc(reports, func(e error) bool { return strings.Contains(e.Error(), "admitted on its Audit exec route") }) {
+				t.Fatalf("reports %v, want the Audit admission on doubt reported", reports)
+			}
 			// Review round 5: a refused start removes the binding its bind
 			// registered; an admitted one keeps it.
 			if removed := g.count("RemoveContainer"); tc.refused != (removed == 1) || removed > 1 {

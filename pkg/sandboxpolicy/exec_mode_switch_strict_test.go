@@ -1026,7 +1026,7 @@ func TestExecModeSwitchRollbackRetryBudget(t *testing.T) {
 	keys := []string{"a", "b", "c", "d", "e"}
 	s.c.execSwitches = map[string]execSwitch{}
 	for _, k := range keys {
-		s.c.execSwitches[k] = execSwitch{toStrict: true, rollbackPending: true, rollbackCause: "earlier"}
+		s.c.execSwitches[k] = execSwitch{toStrict: true, execRollback: execRollback{rollbackPending: true, rollbackCause: "earlier"}}
 	}
 	start := time.Now()
 	s.c.mu.Lock()
@@ -1392,5 +1392,19 @@ func TestExecModeSwitchReleasedThenStrict(t *testing.T) {
 	}
 	if f.releases != 1 {
 		t.Fatalf("releases %d, want 1", f.releases)
+	}
+}
+
+// Review round 19 #1: clearRollback ends the whole rollback state, the lost
+// release included, so a switch with nothing else left goes away (before,
+// {toStrict, releaseLost} survived and a later refused switch reported the
+// lost release's cause and remedy).
+func TestExecModeSwitchClearRollbackWhole(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.c.execSwitches = map[string]execSwitch{}
+	s.c.clearRollback(key, execSwitch{toStrict: true, execRollback: execRollback{rollbackPending: true, rollbackUnbound: true, released: true, releaseLost: true, rollbackCause: "unbound"}})
+	if sw, has := s.c.execSwitches[key]; has {
+		t.Fatalf("switch %+v left after clearRollback", sw)
 	}
 }

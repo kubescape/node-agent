@@ -25,8 +25,11 @@ type invWorld struct {
 	// strict: the Audit to Strict fence fake (R1: no rollback or release
 	// while a switch to Strict is unknown); nil without one.
 	strict *strictFence
-	writer *fakeWriter
-	uids   []string
+	// releaseLost: the world set a lost release (execSwitch.releaseLost):
+	// until its rollback state clears, the status never says released.
+	releaseLost bool
+	writer      *fakeWriter
+	uids        []string
 	// denyAll: the fence keeps the child Strict over no route of this
 	// agent, so it denies every exec (R7: the most serious claim).
 	denyAll bool
@@ -631,6 +634,23 @@ func TestInvariants(t *testing.T) {
 			_ = w.c.Refresh(t.Context(), discover(binding()))
 			return w
 		}},
+		// Review round 19 #2: a lost release, then the plan is Audit again
+		// and its publication commits without the intent (strictwardOutcome
+		// drops the switch): the restored rollback keeps the lost release.
+		{"to strict/release lost, then an Audit commit", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			key := bindingKey(s.b)
+			s.c.options.ExecFence = &releaseFence{strictFence: s.fence, released: map[string]bool{}}
+			s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, execRollback: execRollback{rollbackPending: true, rollbackUnbound: true, released: true, releaseLost: true, rollbackCause: "unbound"}}}
+			// The fake fence lets the Audit publication commit (no
+			// keeps-Strict refusal), so strictwardOutcome drops the switch.
+			s.fence.strict[key] = false
+			w.releaseLost = true
+			updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			return w
+		}},
 		{"to strict/rollback pending then over the policy cap", func(t *testing.T) *invWorld {
 			w, s := invStrict(t)
 			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 100
@@ -830,6 +850,9 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		if sw.released {
 			rollbackTail = "pending republish"
 		}
+		if sw.releaseLost {
+			rollbackTail = "no longer Audit"
+		}
 		// Review round 17 #3: an Audit to Strict state with no confirmed
 		// last-good Audit route (a pending rollback, an unknown outcome)
 		// never comes with the generic "retaining existing last-good" head.
@@ -838,6 +861,11 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		}
 		if sw.unknown {
 			rollbackTail = "outcome is unknown" // a pending rollback waits: stated with the unknown wording
+		}
+		// Review round 19 #2: a lost release is never stated as released
+		// (no exec denied) again until the rollback state clears.
+		if (sw.releaseLost || w.releaseLost && sw.rollbackPending) && (strings.Contains(msg, "no exec in it is denied") || !strings.Contains(msg, "no longer Audit")) {
+			t.Errorf("R7: %s release lost (the child may deny every exec) but the status says otherwise: %q", uid, msg)
 		}
 		if sw.rollbackPending && (ready.Status == metav1.ConditionTrue || !strings.Contains(msg, rollbackTail)) {
 			t.Errorf("R7: %s rollback pending (child Strict) but the status does not say so: %s %q", uid, ready.Status, msg)
