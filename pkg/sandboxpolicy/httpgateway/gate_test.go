@@ -1022,7 +1022,7 @@ func TestGateRunStarvedAdoptsOpenWindow(t *testing.T) {
 func TestHTTPProberRefusalAtTheDeadline(t *testing.T) {
 	type deadlineKey struct{}
 	tr := ProbeTransport()
-	tr.DialContext = watchDials(func(ctx context.Context, _, _ string) (net.Conn, error) {
+	tr.DialContext = watchConns(func(ctx context.Context, _, _ string) (net.Conn, error) {
 		<-ctx.Value(deadlineKey{}).(<-chan struct{})
 		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
 	})
@@ -1032,4 +1032,58 @@ func TestHTTPProberRefusalAtTheDeadline(t *testing.T) {
 	if h := p.Probe(context.WithValue(ctx, deadlineKey{}, ctx.Done())); h.Envoy || h.Processor || h.TimedOut {
 		t.Fatalf("health %+v: want a refusal, not TimedOut", h)
 	}
+}
+
+// lateReset returns a connection reset only after the probe deadline, as a
+// starved node-agent would read it.
+type lateReset struct {
+	net.Conn
+	resets *atomic.Int32
+}
+
+func (c lateReset) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if errors.Is(err, syscall.ECONNRESET) {
+		c.resets.Add(1)
+		time.Sleep(500 * time.Millisecond)
+	}
+	return n, err
+}
+
+// A gateway that accepts and then resets opens the gate on the first round,
+// even when node-agent reads the reset after the deadline and was starved.
+func TestGateResetAtTheDeadlineOpens(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.(*net.TCPConn).SetLinger(0)
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+	var resets atomic.Int32
+	tr := ProbeTransport()
+	dial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return lateReset{c, &resets}, nil
+	}
+	f := newGateFixture(t)
+	f.gate.lag = func() func() time.Duration { return func() time.Duration { return 90 * time.Millisecond } }
+	h, starved := f.gate.round(context.Background(), HTTPProber{Base: srv.URL, Client: &http.Client{Transport: tr}})
+	if resets.Load() == 0 {
+		t.Fatal("no reset read")
+	}
+	if h.TimedOut || starved {
+		t.Errorf("health %+v starved %v: want a reset, not a timeout", h, starved)
+	}
+	if err := f.gate.observeRound(context.Background(), h, starved); err != nil {
+		t.Fatal(err)
+	}
+	f.want("reset", GateFailingOpen, [3]Gate{1, 1, 0})
 }

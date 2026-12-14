@@ -233,8 +233,11 @@ error or hangs while node-agent runs opens the gate on its first round, about
 a second in the worst case. A held round still counts its certificate answer.
 A refusal or reset read after the deadline is still a refusal: only a request
 that ran out of time is a timeout. Go's HTTP transport can report the deadline
-instead of a dial refused as it passed, so the default prober records each
-dial's error itself, and waits up to 100 ms for a dial still running. The lag
+instead of a refusal or reset it read as the deadline passed, so the default
+prober records each dial's error, and each read or write error of the
+connection, against the request using it. It waits up to 100 ms for a dial
+still running. An EOF or a connection the transport closed itself is not
+recorded. The lag
 timer counts from the round's start, even when its goroutine first runs late.
 A window left open by the last process is adopted before a round is held, so
 a starved round never starts its healthy time. The default prober keeps up to

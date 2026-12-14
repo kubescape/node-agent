@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -68,15 +69,24 @@ func (p HTTPProber) Probe(ctx context.Context) Health {
 	// get returns the body of a 200 answer, and late when the request failed
 	// with no answer because the deadline passed.
 	get := func(path string) (body []byte, ok, late bool) {
-		dials := &dialWatch{}
-		req, err := http.NewRequestWithContext(context.WithValue(ctx, dialWatchKey{}, dials), http.MethodGet, p.Base+path, nil)
+		watch := &connWatch{}
+		reqCtx := httptrace.WithClientTrace(context.WithValue(ctx, connWatchKey{}, watch), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				// A pooled connection reports to the request now using it.
+				if c, ok := info.Conn.(*watchedConn); ok {
+					c.watch.Store(watch)
+				}
+			},
+		})
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, p.Base+path, nil)
 		if err != nil {
 			return nil, false, false
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			// The transport can report the deadline instead of a refused dial.
-			return nil, false, timeout(err) && !dials.refused(dialGrace)
+			// The transport can report the deadline instead of a refusal or
+			// reset it read.
+			return nil, false, timeout(err) && !watch.failed(dialGrace)
 		}
 		defer resp.Body.Close()
 		body, err = io.ReadAll(io.LimitReader(resp.Body, 1<<16))
@@ -123,33 +133,50 @@ func timeout(err error) bool {
 
 // ProbeTransport is the HTTP transport of the default prober: it keeps up to
 // three idle connections to the health listener, one per concurrent probe,
-// and records refused dials for Probe.
+// and records refused dials and reset connections for Probe.
 func ProbeTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxIdleConnsPerHost = 3
-	t.DialContext = watchDials(t.DialContext)
+	t.DialContext = watchConns(t.DialContext)
 	return t
 }
 
 // dialGrace is how long Probe waits, after a timeout, for a dial still running.
 const dialGrace = 100 * time.Millisecond
 
-type dialWatchKey struct{}
+type connWatchKey struct{}
 
-// dialWatch records the dials of one request: whether one was refused (any
-// error but a timeout or a cancel), and when none is running any more.
-type dialWatch struct {
+// connWatch records the failures of one request: a refused dial, or a reset
+// of its connection (any error but a timeout, a cancel, EOF or a close), and
+// when no dial is running any more.
+type connWatch struct {
 	mu      sync.Mutex
 	running int
-	refusal bool
+	failure bool
 	idle    chan struct{}
 }
 
-// watchDials records each dial in the request's dialWatch, before the
-// transport can replace its error with the request's deadline.
-func watchDials(dial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func (w *connWatch) record(err error) {
+	if !gatewayFailure(err) {
+		return
+	}
+	w.mu.Lock()
+	w.failure = true
+	w.mu.Unlock()
+}
+
+// gatewayFailure reports an error the gateway caused, not the deadline or the
+// transport closing the connection.
+func gatewayFailure(err error) bool {
+	return err != nil && !timeout(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed)
+}
+
+// watchConns records each dial, and each read or write of the connection, in
+// the watch of the request using it, before the transport can replace the
+// error with the request's deadline.
+func watchConns(dial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		w, _ := ctx.Value(dialWatchKey{}).(*dialWatch)
+		w, _ := ctx.Value(connWatchKey{}).(*connWatch)
 		if w == nil {
 			return dial(ctx, network, addr)
 		}
@@ -160,18 +187,43 @@ func watchDials(dial func(ctx context.Context, network, addr string) (net.Conn, 
 		w.running++
 		w.mu.Unlock()
 		conn, err := dial(ctx, network, addr)
+		w.record(err)
 		w.mu.Lock()
-		w.refusal = w.refusal || (err != nil && !timeout(err) && !errors.Is(err, context.Canceled))
 		if w.running--; w.running == 0 {
 			close(w.idle)
 		}
 		w.mu.Unlock()
-		return conn, err
+		if err != nil {
+			return conn, err
+		}
+		c := &watchedConn{Conn: conn}
+		c.watch.Store(w)
+		return c, nil
 	}
 }
 
-// refused reports a refused dial, waiting up to grace for a dial still running.
-func (w *dialWatch) refused(grace time.Duration) bool {
+// watchedConn records its read and write errors in the watch of the request
+// using it.
+type watchedConn struct {
+	net.Conn
+	watch atomic.Pointer[connWatch]
+}
+
+func (c *watchedConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.watch.Load().record(err)
+	return n, err
+}
+
+func (c *watchedConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.watch.Load().record(err)
+	return n, err
+}
+
+// failed reports a refusal or reset, waiting up to grace for a dial still
+// running.
+func (w *connWatch) failed(grace time.Duration) bool {
 	w.mu.Lock()
 	idle, running := w.idle, w.running
 	w.mu.Unlock()
@@ -185,7 +237,7 @@ func (w *dialWatch) refused(grace time.Duration) bool {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.refusal
+	return w.failure
 }
 
 // GateConfig holds the gate's timers.
