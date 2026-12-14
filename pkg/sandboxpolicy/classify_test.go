@@ -959,7 +959,9 @@ func TestClassifyExecStrict(t *testing.T) {
 // container is restarted anyway). Review round 6.
 func TestClassifyStartRetried(t *testing.T) {
 	pod, facts := testPod("ns", "pod")
-	facts.Containers = append(facts.Containers, PodContainer{Name: "debug", Kind: "ephemeral"}, PodContainer{Name: "init", Kind: "init"}, PodContainer{Name: "side", Kind: "init", RestartAlways: true})
+	facts.Containers = append(facts.Containers, PodContainer{Name: "debug", Kind: "ephemeral"}, PodContainer{Name: "init", Kind: "init"}, PodContainer{Name: "side", Kind: "init", RestartPolicy: "Always"},
+		// Review round 12: a container's own restartPolicy overrides the pod's.
+		PodContainer{Name: "app-never", Kind: "regular", RestartPolicy: "Never"}, PodContainer{Name: "app-onfailure", Kind: "regular", RestartPolicy: "OnFailure"}, PodContainer{Name: "app-always", Kind: "regular", RestartPolicy: "Always"}, PodContainer{Name: "init-never", Kind: "init", RestartPolicy: "Never"})
 	c := syncedController(t, policy("p", "ns"))
 	for _, tc := range []struct {
 		container string
@@ -967,6 +969,7 @@ func TestClassifyStartRetried(t *testing.T) {
 		want      bool
 	}{
 		{"app", false, true}, {"app", true, false}, {"debug", false, false}, {"init", false, true}, {"init", true, false}, {"side", true, true},
+		{"app-never", false, false}, {"app-onfailure", true, true}, {"app-always", true, true}, {"init-never", false, false},
 	} {
 		facts.RestartNever = tc.never
 		if got := classifyContainer(t, c, pod, facts, tc.container); got.Class != PodSelected || got.StartRetried != tc.want {

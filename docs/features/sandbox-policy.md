@@ -2566,8 +2566,11 @@ Selected pod with exec rules, `StartContainer`:
    starts, so no refresh switches or reports it) and the pod's gate state is
    faulted. The kubelet retries, and the new container starts Strict. Only
    where kubelet retries the start: an ephemeral container (`kubectl
-   debug`) or a container of a `restartPolicy: Never` pod (a sidecar init
-   container excepted) would fail for good, so it is admitted on its Audit
+   debug`) or a container whose restart policy is `Never` (its own
+   `restartPolicy` when set, which overrides the pod's, else the pod's; a
+   sidecar init container is `Always`; a container-level `Never` counts
+   even with `restartPolicyRules`, since a refused start has no exit code
+   a rule is sure to match) would fail for good, so it is admitted on its Audit
    route with an error report and left to the live switch
    (`PodClassification.StartRetried`). A change of another
    section (an enforce network policy that makes the pod gate-Strict) or of

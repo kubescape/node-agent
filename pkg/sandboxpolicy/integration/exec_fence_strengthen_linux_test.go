@@ -361,3 +361,42 @@ func TestExecFenceAuditToStrictRollbackRefencedChild(t *testing.T) {
 		}
 	}
 }
+
+// Review round 12 #1: a Strict route committed over a child the switch
+// never strengthened. A refence keeps the child's mode (restartfence
+// refencePodChild clears only its binding; the fake's RefenceChild leaves
+// the row alone, like IG), so the child is strengthened in place and moved
+// to the attested Strict generation: never Audit under a Strict route. A
+// failed strengthen is an error (unconfirmed), refenced for the census.
+func TestExecFenceAuditToStrictCommittedNotStrengthened(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		m, f, b, child := liveAuditSwitchFence(t)
+		strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: strictSwitchPlan("s1"), Known: true, Scope: true, MayStrict: true}
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.BeforeReplace(t.Context(), b, "s1"); err != nil {
+			t.Fatal(err)
+		}
+		// No BeforeNativeClassChange: the commit came without the strengthen.
+		m.NativeCommitted(b, false)
+		m.SetAttester(&auditAttester{moveGeneration: 6})
+		if fails {
+			f.strengthenErr = errors.New("row busy")
+		}
+		err := m.VerifyAndMove(t.Context(), b, "s1")
+		mode := f.state.Children[0].Mode
+		if fails {
+			if err == nil || len(f.sealed) != 1 || len(f.moved) != 0 {
+				t.Fatalf("failed strengthen: %v refenced %v moved %v", err, f.sealed, f.moved)
+			}
+			continue
+		}
+		if err != nil || mode != rf.Strict || len(f.strengthened) != 1 || f.strengthened[0] != child || len(f.moved) != 1 || len(f.sealed) != 0 {
+			t.Fatalf("%v: child mode %v strengthened %v moved %v refenced %v", err, mode, f.strengthened, f.moved, f.sealed)
+		}
+		if v := m.bindings[fenceBindingID(b)]; v.mode != rf.Strict || v.strengthen {
+			t.Fatalf("binding %+v", v)
+		}
+	}
+}

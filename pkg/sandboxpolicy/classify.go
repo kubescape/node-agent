@@ -192,8 +192,10 @@ type PodClassification struct {
 	// Audit to Strict check reads it. False with no request container.
 	ContainerExecStrict bool
 	// StartRetried: kubelet retries a refused start of the request's
-	// container: it is not ephemeral, and the pod's restartPolicy is not
-	// Never (or it is a sidecar). False with no request container.
+	// container: it is not ephemeral, and its restartPolicy is not Never
+	// (the container's own policy when set, else the pod's; a
+	// container-level Never counts even with restartPolicyRules). False
+	// with no request container.
 	StartRetried bool
 	// Strict: a selecting policy is gate-Strict (gateStrict): an enforce
 	// policy other than an http-only one, or an Audit policy that overrides
@@ -245,9 +247,10 @@ type NRIPod struct {
 type PodContainer struct {
 	Name string
 	Kind string
-	// RestartAlways: a sidecar init container (restartPolicy Always),
-	// restarted by kubelet whatever the pod's restart policy.
-	RestartAlways bool
+	// RestartPolicy: the container's own restartPolicy (Always, OnFailure
+	// or Never; empty when unset), which overrides the pod's. Always on an
+	// init container makes it a sidecar.
+	RestartPolicy string
 }
 
 // PodFacts is the API view of a pod and its namespace.
@@ -509,7 +512,14 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 	out := PodClassification{Class: PodSelected, Seq: seq, LabelsDigest: LabelsDigest(facts.Labels, facts.NamespaceLabels)}
 	for _, pc := range facts.Containers {
 		if req.Container != "" && pc.Name == req.Container {
-			out.StartRetried = pc.Kind != "ephemeral" && (!facts.RestartNever || pc.RestartAlways)
+			// The container's policy overrides the pod's. A container-level
+			// Never is not retried even with restartPolicyRules: a refused
+			// start has no exit code a rule is sure to match.
+			never := facts.RestartNever
+			if pc.RestartPolicy != "" {
+				never = pc.RestartPolicy == "Never"
+			}
+			out.StartRetried = pc.Kind != "ephemeral" && !never
 		}
 	}
 	selecting := map[types.UID]PolicyIdentity{}

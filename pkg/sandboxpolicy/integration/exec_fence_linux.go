@@ -1483,9 +1483,17 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 	}
 	if v.strengthen && v.mode != rf.Strict {
 		// A committed Strict route over a child the switch never
-		// strengthened (the census changed under it): the refence makes the
-		// child Strict, unbound (the route is Strict now: R1 allows it).
-		return errors.Join(errors.New("exec fence child not strengthened for the committed switch to Strict"), m.refence(b))
+		// strengthened (the census changed under it). A refence keeps the
+		// child's mode (restartfence refencePodChild clears only its
+		// binding), so an Audit child would let the container exec freely
+		// after an agent outage: strengthen it in place first (handover
+		// kept), then move it to the attested Strict generation below.
+		if err := m.strengthenCommitted(key, &v); err != nil {
+			// Still Audit: unconfirmed (VerifyAndMove's error), refenced so
+			// the next census strengthens the unbound child (PublishCensus).
+			return errors.Join(errors.New("exec fence child not strengthened for the committed switch to Strict"), err, m.refence(b))
+		}
+		expectedPod = m.pods[v.pod]
 	}
 	ref, err := m.kernel.MoveChild(expectedPod, v.child, generation)
 	if err != nil {
@@ -1499,6 +1507,28 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 	if r := m.native[key]; r != nil {
 		r.strengthened = false
 	}
+	return nil
+}
+
+// strengthenCommitted sets a binding's Audit child Strict in place after its
+// Strict route committed without the class-change guard's strengthen, under
+// m.mu. The handover is kept; the caller moves or refences it.
+func (m *ExecFenceManager) strengthenCommitted(key uint64, v *fenceBinding) error {
+	strengthen, ok := m.kernel.(classStrengthener)
+	if !ok {
+		return errors.New("exec restart fence has no class strengthen operation")
+	}
+	if m.nativeEpoch == math.MaxUint64 {
+		return fmt.Errorf("native fence mutation epoch exhausted")
+	}
+	ref, err := strengthen.StrengthenChild(m.pods[v.pod], v.child)
+	if err != nil {
+		return err
+	}
+	m.pods[v.pod] = ref
+	m.nativeEpoch++
+	v.mode = rf.Strict
+	m.bindings[key] = *v
 	return nil
 }
 

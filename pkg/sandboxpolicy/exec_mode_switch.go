@@ -869,6 +869,12 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 		}
 		// The binding ended (IG withdrew it, an adoption refusal): nothing
 		// is retried, so the switch ends with no reason and no metric.
+		// A pending rollback of a strengthened child stays (retried at
+		// each refresh while the fence holds its custody; execSwitchOutcome
+		// reports it): the child is Strict.
+		if c.execSwitches[key].rollbackPending {
+			return backendErr
+		}
 		delete(c.execSwitches, key)
 		return backendErr
 	}
@@ -1301,8 +1307,15 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, unknown: true, route: routeUnknown})
 	}
 	if terminal {
-		// IG withdrew the route: nothing to switch or roll back; the child
-		// stays Strict with no route (fail-closed) until the restart.
+		// IG withdrew the route: nothing to switch; the child stays Strict
+		// with no route (fail-closed) until the restart. A pending rollback
+		// of the strengthened child stays and is reported (retried at each
+		// refresh while the fence holds its custody; the custody goes with
+		// the container).
+		if sw.rollbackPending {
+			c.execSwitches[key] = sw
+			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, route: sw.rollbackRoute(), cause: "rollback: " + sw.rollbackCause})
+		}
 		delete(c.execSwitches, key)
 		return backendErr
 	}

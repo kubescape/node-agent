@@ -877,3 +877,25 @@ func TestExecModeSwitchAuditToStrictUncommittedRollbackFailed(t *testing.T) {
 		t.Fatalf("Ready %+v, want the rollback wording", got)
 	}
 }
+
+// Review round 12 #2: the binding ends (IG withdrew it) while a rollback of
+// the strengthened child is pending: the rollback state stays and is
+// reported, for the Strict plan and for any other plan.
+func TestExecModeSwitchAuditToStrictRollbackPendingTerminal(t *testing.T) {
+	for _, toStrict := range []bool{false, true} {
+		s := strictSetup(t)
+		key := bindingKey(s.b)
+		s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, rollbackPending: true, rollbackCause: "fence row busy"}}
+		terminal := &ExecBindingTerminalError{Err: errors.New("withdrawn")}
+		s.c.mu.Lock()
+		err := s.c.execSwitchOutcome(t.Context(), key, preparedExecBinding{toStrict: toStrict}, ExecSectionResult{}, terminal)
+		s.c.mu.Unlock()
+		var state *execModeSwitchState
+		if sw, ok := s.c.execSwitches[key]; !ok || !sw.rollbackPending || !errors.As(err, &state) || state.route != routeRollback {
+			t.Fatalf("toStrict %v: switch %+v (kept %v), outcome %v", toStrict, sw, ok, err)
+		}
+		if !strings.Contains(err.Error(), execSwitchRollbackTail) {
+			t.Fatalf("toStrict %v: %v, want the rollback wording", toStrict, err)
+		}
+	}
+}
