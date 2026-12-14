@@ -975,3 +975,18 @@ func TestGateHungListenerOpensOnFirstRound(t *testing.T) {
 	}
 	f.want("hung", GateFailingOpen, [3]Gate{1, 1, 0})
 }
+
+// A sampler that first runs after the round ends still counts the delay from
+// the round's start.
+func TestMeasureLagLateSampler(t *testing.T) {
+	startSampler = func(f func()) {
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			f()
+		}()
+	}
+	t.Cleanup(func() { startSampler = func(f func()) { go f() } })
+	if late := measureLag(lagTick)(); late < starvedLag {
+		t.Fatalf("lag %s, want at least %s", late, starvedLag)
+	}
+}

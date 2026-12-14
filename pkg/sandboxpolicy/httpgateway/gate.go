@@ -740,16 +740,21 @@ func (g *HealthGate) Run(ctx context.Context, prober Prober, report func(error))
 	}
 }
 
+// startSampler runs measureLag's sampler (tests delay it).
+var startSampler = func(f func()) { go f() }
+
 // measureLag starts measuring how late this process wakes up: the returned
 // function stops and returns the longest delay of a timer meant to fire every
 // tick.
 func measureLag(tick time.Duration) func() time.Duration {
 	stop, done := make(chan struct{}), make(chan time.Duration, 1)
-	go func() {
+	// Taken now: a sampler that first runs late, or after stop, still counts
+	// the delay from here.
+	want := time.Now().Add(tick)
+	startSampler(func() {
 		var worst time.Duration
-		timer := time.NewTimer(tick)
+		timer := time.NewTimer(time.Until(want))
 		defer timer.Stop()
-		want := time.Now().Add(tick)
 		for {
 			select {
 			case <-stop:
@@ -762,7 +767,7 @@ func measureLag(tick time.Duration) func() time.Duration {
 				timer.Reset(tick)
 			}
 		}
-	}()
+	})
 	return func() time.Duration {
 		close(stop)
 		return <-done
