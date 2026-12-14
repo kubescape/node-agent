@@ -2073,7 +2073,12 @@ switch after a hold does not judge them again (see
   unstamped census (IG's history cell belongs to another incarnation, as
   after a slot recycle) claims no lasting history and is unknown for its
   read only: it is never kept as the container's history, and a later
-  stamped clean census lets the switch run. Only a stamped census whose
+  stamped clean census lets the switch run. IG's own census at the publication
+  refuses an unstamped census too (`SharedClassChangeTaintedError` with
+  `Stamped` false): with nothing else counted, that refusal is
+  `ExecModeSwitching` ("the route's Audit history could not be read",
+  counted `failed`), retried at the next refresh like any refused switch,
+  never `ExecModeSwitchRestartRequired` and never a history claim. Only a stamped census whose
   counts agree with IG's verdict keeps the lasting history (read once,
   then claimed without its live counts). Any of them, or a census read
   error, keeps the last-good Audit

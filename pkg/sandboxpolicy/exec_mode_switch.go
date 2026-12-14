@@ -1457,7 +1457,20 @@ type ExecModeSwitchTaintedError struct {
 }
 
 func (e *ExecModeSwitchTaintedError) Error() string {
+	if e.Census.unreadOnly() {
+		return "exec mode switch to Strict refused: " + execHistoryUnreadCause + ": " + e.Err.Error()
+	}
 	return "exec mode switch to Strict refused: the container has Audit history (" + e.Census.String() + "): " + e.Err.Error()
+}
+
+// execHistoryUnreadCause: an unstamped census with nothing else counted.
+const execHistoryUnreadCause = "the route's Audit history could not be read (IG's history cell is not this route's), retried at the next refresh"
+
+// unreadOnly: the census refused only because it is unstamped (IG's
+// history cell belongs to another incarnation): no history is known, so
+// the switch is retried, never a restart asked for.
+func (c ExecStrictCensus) unreadOnly() bool {
+	return c.Unstamped && c.Tainted == 0 && c.Untracked == 0 && !c.Sticky && !c.KernelMoved
 }
 func (e *ExecModeSwitchTaintedError) Unwrap() error { return e.Err }
 
@@ -1738,14 +1751,24 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 	var draining *ExecModeSwitchDrainingError
 	switch {
 	case errors.As(backendErr, &tainted):
-		report("tainted")
 		census := tainted.Census
+		if census.unreadOnly() {
+			report("failed") // no Audit history known: not counted tainted
+		} else {
+			report("tainted")
+		}
 		// IG's census at the commit is newer than the read before the
 		// publish: ExecStrictEligible and the gauge count it (never an
 		// eligible read next to this refusal).
 		if read, ok := c.strictCensusReads[key]; ok {
 			read.census, read.err = &census, nil
 			c.strictCensusReads[key] = read
+		}
+		if census.unreadOnly() {
+			// Unstamped only: no Audit history known, no restart asked
+			// for; a refused switch like any other, retried.
+			state = &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, route: route, cause: execHistoryUnreadCause}
+			break
 		}
 		state = &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, census: &census, route: route}
 	case errors.As(backendErr, &draining):

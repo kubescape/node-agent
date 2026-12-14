@@ -1443,3 +1443,30 @@ func TestExecModeSwitchPendingRollbacksBeforeCensus(t *testing.T) {
 		}
 	}
 }
+
+// Round 20 follow-up: IG refuses the class change at its publication only
+// because its census is unstamped (its history cell is another
+// incarnation's). No Audit history is known: ExecModeSwitching, retried,
+// never RestartRequired, no history claimed, no restart asked for; the
+// route state is that of any refused switch (this refresh's strengthen
+// rolled back, the last-good Audit wording).
+func TestExecModeSwitchUnstampedRefusalRetried(t *testing.T) {
+	s := strictSetup(t)
+	s.routes.tainted = &ExecStrictCensus{Unstamped: true}
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	got := s.ready()
+	if got.Reason != ExecModeSwitching || got.Status == metav1.ConditionTrue {
+		t.Fatalf("Ready %+v, want ExecModeSwitching", got)
+	}
+	for _, claim := range []string{"has Audit history", "restart the container", "lasting Audit history"} {
+		if strings.Contains(got.Message, claim) || strings.Contains(s.writer.reports["exec"].Status.Error, claim) {
+			t.Fatalf("status claims %q: %+v / %q", claim, got, s.writer.reports["exec"].Status.Error)
+		}
+	}
+	if !strings.Contains(got.Message, "Audit history could not be read") || !strings.Contains(got.Message, "last-good Audit exec policy enforced") {
+		t.Fatalf("Ready %+v", got)
+	}
+	if s.fence.rollbacks != 1 || s.c.execSwitches[bindingKey(s.b)].rollbackPending {
+		t.Fatalf("rollbacks %d state %+v, want this refresh's strengthen rolled back", s.fence.rollbacks, s.c.execSwitches[bindingKey(s.b)])
+	}
+}
