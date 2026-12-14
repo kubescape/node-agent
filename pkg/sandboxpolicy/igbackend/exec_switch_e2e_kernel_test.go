@@ -91,9 +91,7 @@ func newSwitchE2E(t *testing.T, ctx context.Context) *switchE2E {
 	t.Cleanup(func() {
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Minute)
 		defer closeCancel()
-		t.Logf("backend close: %v", h.full.Close(closeCtx))
-		t.Logf("source close: %v", source.Close())
-		_ = rt.Close()
+		closeSwitchE2E(closeCtx, t.Errorf, h.full, h.engine, source, rt)
 	})
 	h.sections, err = sandboxpolicy.NewSectionBackend(h.full, nil, nil)
 	require.NoError(t, err)
@@ -235,11 +233,32 @@ func (h *switchE2E) done() {
 	require.Empty(h.t, h.failures)
 }
 
-func (h *switchE2E) ready(label, uid string, want metav1.ConditionStatus, reason string) {
+// closeSwitchE2E closes the backend, the source and the runtime, and reports
+// every failure with errorf. Every step runs after a failure. FullBackend.Close
+// skips the engine close when a stop fails, so the engine is then closed
+// here (SharedEngine.Close does nothing once the node is stopped).
+func closeSwitchE2E(ctx context.Context, errorf func(string, ...any), full, engine interface{ Close(context.Context) error }, source, rt interface{ Close() error }) {
+	if err := full.Close(ctx); err != nil {
+		errorf("backend close: %v", err)
+		if err := engine.Close(ctx); err != nil {
+			errorf("engine close: %v", err)
+		}
+	}
+	if err := source.Close(); err != nil {
+		errorf("source close: %v", err)
+	}
+	if err := rt.Close(); err != nil {
+		errorf("runtime close: %v", err)
+	}
+}
+
+// ready checks the policy's Ready condition, and that it was written for
+// generation: a stale condition of an earlier generation does not count.
+func (h *switchE2E) ready(label, uid string, want metav1.ConditionStatus, reason string, generation int64) {
 	c, ok := h.writer.ready(uid)
-	h.t.Logf("READY %s %s: %s %s %.300q", label, uid, c.Status, c.Reason, c.Message)
-	if !ok || c.Status != want || (reason != "" && c.Reason != reason) {
-		h.fail("%s: %s Ready %s/%s, want %s/%s", label, uid, c.Status, c.Reason, want, reason)
+	h.t.Logf("READY %s %s: %s %s gen %d %.300q", label, uid, c.Status, c.Reason, c.ObservedGeneration, c.Message)
+	if !ok || c.Status != want || (reason != "" && c.Reason != reason) || c.ObservedGeneration != generation {
+		h.fail("%s: %s Ready %s/%s gen %d, want %s/%s gen %d", label, uid, c.Status, c.Reason, c.ObservedGeneration, want, reason, generation)
 	}
 }
 
@@ -353,7 +372,7 @@ func TestExecSwitchDrainE2EKernel(t *testing.T) {
 	pod := h.createPod("drain-" + how)
 	h.create("drain", "uid-drain", api.ModeEnforce)
 	require.NoError(t, h.refresh("bind"))
-	h.ready("bind", "uid-drain", metav1.ConditionTrue, "")
+	h.ready("bind", "uid-drain", metav1.ConditionTrue, "", 1)
 	h.probe(pod, "bind", "enforce", "uid-drain", 1)
 	require.True(t, h.sections.ExecModeSwitchSupported(), "the product image must advertise the class change")
 
@@ -374,14 +393,14 @@ func TestExecSwitchDrainE2EKernel(t *testing.T) {
 		if !errors.As(err, &draining) || !errors.Is(err, fullruntime.ErrSharedRevisionDraining) {
 			h.fail("%s: refresh error %v, want ExecModeSwitchDraining wrapping ErrSharedRevisionDraining", label, err)
 		}
-		h.ready(label, "uid-drain", metav1.ConditionFalse, sandboxpolicy.ExecModeSwitchDraining)
+		h.ready(label, "uid-drain", metav1.ConditionFalse, sandboxpolicy.ExecModeSwitchDraining, 2)
 		h.probe(pod, label, "enforce", "uid-drain", 1)
 	}
 	require.NoError(t, release(), "release the held exec")
 	if err := h.refresh("released"); err != nil {
 		h.fail("released: %v", err)
 	}
-	h.ready("released", "uid-drain", metav1.ConditionTrue, "")
+	h.ready("released", "uid-drain", metav1.ConditionTrue, "", 2)
 	h.probe(pod, "released", "audit", "uid-drain", 2)
 	h.done()
 }
@@ -577,7 +596,7 @@ func TestExecSwitchForkAfterFlipE2EKernel(t *testing.T) {
 	pod := h.createPod("k2")
 	h.create("k2", "uid-k2", api.ModeEnforce)
 	require.NoError(t, h.refresh("bind"))
-	h.ready("bind", "uid-k2", metav1.ConditionTrue, "")
+	h.ready("bind", "uid-k2", metav1.ConditionTrue, "", 1)
 	h.probe(pod, "bind", "enforce", "uid-k2", 1)
 	require.True(t, h.sections.ExecModeSwitchSupported(), "the product image must advertise the class change")
 
@@ -595,7 +614,7 @@ func TestExecSwitchForkAfterFlipE2EKernel(t *testing.T) {
 	if err := h.refresh("switched"); err != nil {
 		h.fail("switched: %v", err)
 	}
-	h.ready("switched", "uid-k2", metav1.ConditionTrue, "")
+	h.ready("switched", "uid-k2", metav1.ConditionTrue, "", 2)
 	mark := h.verdicts.count()
 	cross0 := h.crossGeneration()
 	root := fmt.Sprintf("/proc/%d/root", pod.PID)
@@ -762,7 +781,7 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 		if err := h.bindRetry(fmt.Sprintf("cycle %d bind", cycle)); err != nil {
 			h.fail("cycle %d: bind: %v", cycle, err)
 		}
-		h.ready(fmt.Sprintf("cycle %d bind", cycle), uid, metav1.ConditionTrue, "")
+		h.ready(fmt.Sprintf("cycle %d bind", cycle), uid, metav1.ConditionTrue, "", 1)
 		if failClosed0 == nil {
 			health := h.engine.Health()
 			require.NoError(t, health.FailClosedErr, "fail-closed witness baseline")
@@ -792,7 +811,7 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 		if !switched {
 			h.fail("cycle %d: the switch did not commit", cycle)
 		}
-		h.ready(fmt.Sprintf("cycle %d switched", cycle), uid, metav1.ConditionTrue, "")
+		h.ready(fmt.Sprintf("cycle %d switched", cycle), uid, metav1.ConditionTrue, "", 2)
 		time.Sleep(phase) // the Audit phase
 		for _, pod := range pods {
 			require.NoError(t, e2eSend(ctx, pod.PID, "stop"))
@@ -956,7 +975,7 @@ func (h *switchE2E) capacityProbe(label string) {
 	if err := h.bindRetry(label + " capacity probe"); err != nil {
 		h.fail("%s: binding all %d slots after the withdraw: %v", label, h.profile.Bindings, err)
 	} else {
-		h.ready(label+" capacity probe", uid, metav1.ConditionTrue, "")
+		h.ready(label+" capacity probe", uid, metav1.ConditionTrue, "", 1)
 	}
 	for _, name := range names {
 		require.NoError(h.t, h.removePod(name))
