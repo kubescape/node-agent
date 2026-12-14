@@ -1730,9 +1730,6 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			// (retryHeldFence), not withdrawn again here.
 			if _, pending := c.withdrawals[key]; !pending {
 				backendErr = c.withdrawManagedFence(ctx, binding, old, false)
-				if backendErr == nil {
-					delete(c.supersededOff, key)
-				}
 			}
 		}
 		backendErr = errors.Join(backendErr, heldFenceErr)
@@ -2355,7 +2352,14 @@ func (c *Controller) withdraw(ctx context.Context, old installed) error {
 // exact receipt without first sealing it and confirming native withdrawal.
 // With sections, only the exec section is withdrawn: the binding's other
 // sections keep enforcing throughout, also when the following replace fails.
-func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, old installed, hasOld bool) error {
+func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, old installed, hasOld bool) (err error) {
+	defer func() {
+		if err == nil {
+			// The child is Off (or none is managed): a step skipped for a
+			// replacement (supersededOff) is done, whichever caller ran it.
+			delete(c.supersededOff, bindingKey(binding))
+		}
+	}()
 	needed, err := c.options.ExecFence.PrepareWithdrawal(ctx, binding)
 	if err != nil || !needed {
 		return err
