@@ -12,6 +12,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
+
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 )
 
@@ -144,6 +147,13 @@ type execSwitch struct {
 	// execRollbackEndedMaxDelay.
 	rollbackNext  time.Time
 	rollbackDelay time.Duration
+	// released: the rollback could never attest (rollbackUnbound or
+	// rollbackEnded) and the binding's plan is Audit or has no exec, so the
+	// fence released the Strict child (ReleaseStrictChild: Off, nothing
+	// denied). rollbackPending stays until a census shows the child
+	// republished in its class (StrictChildReleased): no Audit claimed
+	// before.
+	released bool
 }
 
 // mayBeAudit: the route may already be Audit (committed with the weaken
@@ -193,6 +203,9 @@ const (
 	// routeRollbackEnded is a pending rollback whose binding IG withdrew
 	// (execSwitch.rollbackEnded).
 	routeRollbackEnded = "rollback-ended"
+	// routeReleased is a pending rollback whose Strict child the fence
+	// released (execSwitch.released), its Audit republish pending.
+	routeReleased = "released"
 	// routeUnknown marks an Audit to Strict switch of unknown outcome that
 	// the next refresh resumes.
 	routeUnknown = "unknown"
@@ -480,6 +493,8 @@ func toStrictMessage(reason, route string, census *ExecStrictCensus) string {
 	switch route {
 	case routeRollbackEnded:
 		return execSwitchRollbackEndedMessage
+	case routeReleased:
+		return execSwitchReleasedMessage
 	case routeEndedUnknown:
 		return execSwitchToStrictUnknownMessage
 	case routeUnknown:
@@ -522,6 +537,9 @@ const (
 	execSwitchRollbackUnboundTail = "the exec restart fence holds this container Strict and unbound: every exec in it is denied now, until the switch's rollback step succeeds (retried at each refresh) or the container restarts; restart the container"
 	// execSwitchRollbackEndedMessage: IG withdrew the binding after the
 	// fence strengthened the child (execSwitch.rollbackEnded).
+	// execSwitchReleasedMessage: the fence released the Strict child
+	// (execSwitch.released); never Ready before the census republishes it.
+	execSwitchReleasedMessage      = "the exec restart fence released this container's Strict child, kept by a switch to Strict that did not commit, for its Audit exec policy: no exec in it is denied; released; Audit exec policy pending republish, confirmed at the next refresh"
 	execSwitchRollbackEndedMessage = "IG withdrew this exec binding after the exec restart fence made the container Strict for a switch to Strict: every exec in it is denied now, until the container restarts; restart the container"
 	// execSwitchToStrictUnknownMessage: an Audit to Strict switch whose
 	// outcome is unknown and never finalized (IG latched the binding).
@@ -706,7 +724,7 @@ func strictToAudit(strict bool, rootRole string, plan Plan) bool {
 // the capability the binding is marked switchUnsupported and nothing else
 // changes. Callers hold c.mu.
 func (c *Controller) markClassChange(ctx context.Context, key string, b preparedExecBinding) preparedExecBinding {
-	c.retryRollback(ctx, key)
+	c.retryRollback(ctx, key, b)
 	sw, has := c.execSwitches[key]
 	if has && sw.toStrict && sw.unknown && !sw.ended {
 		// An Audit to Strict switch of unknown outcome: the same Strict
@@ -816,6 +834,13 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 	}
 	if now, ok := c.execSwitches[key]; ok && now.rollbackPending {
 		rollback = now // strictwardOutcome may have ended it (rollbackEnded)
+	} else {
+		// strictwardOutcome dropped the switch (a known commit without the
+		// intent): the pending rollback is not its to drop, the child is
+		// still Strict. Kept, with whatever else is left of the switch.
+		now.rollbackPending, now.rollbackCause, now.rollbackUnbound, now.rollbackEnded = true, rollback.rollbackCause, rollback.rollbackUnbound, rollback.rollbackEnded
+		now.rollbackNext, now.rollbackDelay, now.released, now.toStrict = rollback.rollbackNext, rollback.rollbackDelay, rollback.released, true
+		c.execSwitches[key] = now
 	}
 	// markClassChange retried the rollback before this publication and it
 	// failed again: the fence keeps the child Strict (fail-closed). A
@@ -838,7 +863,7 @@ func switchState(err error, state *execModeSwitchState) error {
 		disownKeepsAudit(err)
 	}
 	switch state.route {
-	case routeRollback, routeRollbackUnbound, routeRollbackEnded:
+	case routeRollback, routeRollbackUnbound, routeRollbackEnded, routeReleased:
 		markKeepsAuditRollback(err)
 	}
 	return errors.Join(err, state)
@@ -878,7 +903,7 @@ func (sw execSwitch) rollbackState() *execModeSwitchState {
 
 // rollbackReason is the status reason of sw's pending rollback.
 func (sw execSwitch) rollbackReason() string {
-	if sw.rollbackEnded {
+	if sw.rollbackEnded && !sw.released {
 		return ExecModeSwitchRestartRequired
 	}
 	return ExecModeSwitching
@@ -886,6 +911,9 @@ func (sw execSwitch) rollbackReason() string {
 
 // rollbackRoute is the status route of sw's pending rollback.
 func (sw execSwitch) rollbackRoute() string {
+	if sw.released {
+		return routeReleased
+	}
 	if sw.rollbackEnded {
 		return routeRollbackEnded
 	}
@@ -899,32 +927,105 @@ func (sw execSwitch) rollbackRoute() string {
 // anything else is prepared for the binding, so the fence's census and this
 // refresh's publication see the child as it is: Audit again (cleared), or
 // still Strict (the cause updated). Callers hold c.mu.
-func (c *Controller) retryRollback(ctx context.Context, key string) {
+//
+// A rollback that can never attest (an unbound child, or a binding IG
+// withdrew) under an Audit plan, or a plan with no exec, releases the
+// Strict child instead (releaseStrict): b is the binding prepared in this
+// refresh.
+func (c *Controller) retryRollback(ctx context.Context, key string, b preparedExecBinding) {
 	sw, ok := c.execSwitches[key]
 	if !ok || !sw.rollbackPending {
 		return
 	}
-	if sw.rollbackEnded && c.now().Before(sw.rollbackNext) {
+	if sw.released {
+		if f, ok := c.options.ExecFence.(execStrictReleaseFence); ok && f.StrictChildReleased(ctx, c.bindings[key]) {
+			c.clearRollback(key, sw)
+		}
+		return // republish pending: still stated as such
+	}
+	release := c.strictReleasable(sw, b)
+	if sw.rollbackEnded && !release && c.now().Before(sw.rollbackNext) {
 		return // backing off: still pending, reported as such
 	}
-	if err := c.rollbackStrengthen(ctx, key, false); err != nil {
+	if !sw.rollbackEnded || !release {
+		// An ended rollback cannot attest the withdrawn route: released
+		// directly when it may be.
+		err := c.rollbackStrengthen(ctx, key, false)
+		if err == nil {
+			c.clearRollback(key, sw)
+			return
+		}
 		sw.rollbackCause = err.Error()
 		if unbound, read := rollbackChildUnbound(err); read {
 			sw.rollbackUnbound = unbound
 		}
-		if sw.rollbackEnded {
-			sw = sw.backOff(c.now())
+		if errors.Is(err, ErrExecFenceRouteGone) && !sw.rollbackEnded {
+			// No route left to attest: as a binding IG withdrew.
+			sw.rollbackEnded = true
 		}
-		c.execSwitches[key] = sw
-		return
+		release = c.strictReleasable(sw, b)
 	}
-	sw.rollbackPending, sw.rollbackCause, sw.rollbackUnbound, sw.rollbackEnded = false, "", false, false
+	if release {
+		f := c.options.ExecFence.(execStrictReleaseFence)
+		if err := f.ReleaseStrictChild(ctx, c.bindings[key]); err != nil {
+			// Fail-closed: the child stays Strict, stated as before.
+			sw.rollbackCause = strings.Join(slices.DeleteFunc([]string{sw.rollbackCause, "release: " + err.Error()}, func(s string) bool { return s == "" }), "; ")
+		} else {
+			sw.released = true
+			logger.L().Info("sandbox policy: exec restart fence released a Strict child whose switch rollback cannot attest, for its Audit plan", helpers.String("key", key))
+			c.execSwitches[key] = sw
+			return
+		}
+	}
+	if sw.rollbackEnded {
+		sw = sw.backOff(c.now())
+	}
+	c.execSwitches[key] = sw
+}
+
+// clearRollback ends sw's pending rollback (rolled back, or the released
+// child republished); the switch state goes with it when nothing else is
+// left.
+func (c *Controller) clearRollback(key string, sw execSwitch) {
+	sw.rollbackPending, sw.rollbackCause, sw.rollbackUnbound, sw.rollbackEnded, sw.released = false, "", false, false, false
 	sw.rollbackNext, sw.rollbackDelay = time.Time{}, 0
 	if sw == (execSwitch{toStrict: true}) {
 		delete(c.execSwitches, key)
 		return
 	}
 	c.execSwitches[key] = sw
+}
+
+// execStrictReleaseFence releases a Strict child that an Audit to Strict
+// switch strengthened and whose rollback can never attest (see
+// integration.ExecFenceManager.ReleaseStrictChild), and reports when a
+// census republished it.
+type execStrictReleaseFence interface {
+	ReleaseStrictChild(context.Context, Binding) error
+	StrictChildReleased(context.Context, Binding) bool
+}
+
+// strictReleasable reports whether sw's Strict child may be released: its
+// rollback can never attest (unbound, or the binding ended), no Audit to
+// Strict outcome is unknown (R1: the route may be Strict, so the child
+// stays Strict), and b's plan is Audit or has no exec, with every selected
+// policy read (a failed one may be Strict). Any doubt keeps it Strict.
+func (c *Controller) strictReleasable(sw execSwitch, b preparedExecBinding) bool {
+	if _, ok := c.options.ExecFence.(execStrictReleaseFence); !ok {
+		return false
+	}
+	if !sw.rollbackPending || sw.released || !(sw.rollbackUnbound || sw.rollbackEnded) || sw.unknown || b.err != nil {
+		return false
+	}
+	if exec := execPolicies(b.plan); len(exec) > 0 {
+		return ExecPlanAuditOnly(Plan{Policies: exec})
+	}
+	for _, p := range b.selected {
+		if p.hasExec() {
+			return false // exec taken out of the plan (a hold): its class is not Audit-only here
+		}
+	}
+	return true
 }
 
 // strictwardOutcome is execSwitchOutcome of a binding with no Audit to
@@ -1515,7 +1616,7 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 	default:
 		return backendErr
 	}
-	if sw.rollbackPending && (route == routeRollback || route == routeRollbackUnbound || route == routeRollbackEnded) {
+	if sw.rollbackPending && (route == routeRollback || route == routeRollbackUnbound || route == routeRollbackEnded || route == routeReleased) {
 		state.cause = strings.Join(slices.DeleteFunc([]string{state.cause, "rollback: " + sw.rollbackCause}, func(s string) bool { return s == "" || s == "rollback: " }), "; ")
 	}
 	return switchState(backendErr, state)

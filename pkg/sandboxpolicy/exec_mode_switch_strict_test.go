@@ -1021,7 +1021,7 @@ func TestExecModeSwitchRollbackRetryBudget(t *testing.T) {
 	s.c.mu.Lock()
 	s.c.resetStrictEligibility(false)
 	for _, k := range keys {
-		s.c.retryRollback(t.Context(), k)
+		s.c.retryRollback(t.Context(), k, preparedExecBinding{err: errors.New("test: no plan")})
 	}
 	s.c.mu.Unlock()
 	if took := time.Since(start); took > time.Second {
@@ -1054,7 +1054,7 @@ func TestExecModeSwitchRollbackEndedBackoff(t *testing.T) {
 		before := s.fence.rollbacks
 		s.c.mu.Lock()
 		s.c.resetStrictEligibility(false)
-		s.c.retryRollback(t.Context(), key)
+		s.c.retryRollback(t.Context(), key, preparedExecBinding{err: errors.New("test: no plan")})
 		s.c.mu.Unlock()
 		return s.fence.rollbacks - before
 	}
@@ -1106,7 +1106,7 @@ func TestExecModeSwitchRollbackUnboundKeptOnUnreadFailure(t *testing.T) {
 	s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, rollbackPending: true, rollbackUnbound: true, rollbackCause: "unbound"}}
 	s.c.mu.Lock()
 	s.c.strictCensusDeadline = time.Now().Add(-time.Second)
-	s.c.retryRollback(t.Context(), key)
+	s.c.retryRollback(t.Context(), key, preparedExecBinding{err: errors.New("test: no plan")})
 	s.c.mu.Unlock()
 	if sw := s.c.execSwitches[key]; !sw.rollbackUnbound || sw.rollbackCause != errSwitchBudget.Error() {
 		t.Fatalf("switch %+v: want the unbound state kept", sw)
@@ -1115,7 +1115,7 @@ func TestExecModeSwitchRollbackUnboundKeptOnUnreadFailure(t *testing.T) {
 	s.fence.rollbackFails, s.fence.rollbackErr = 1, fmt.Errorf("%w: attestation failed", ErrExecFenceChildBound)
 	s.c.mu.Lock()
 	s.c.strictCensusDeadline = time.Time{}
-	s.c.retryRollback(t.Context(), key)
+	s.c.retryRollback(t.Context(), key, preparedExecBinding{err: errors.New("test: no plan")})
 	s.c.mu.Unlock()
 	if sw := s.c.execSwitches[key]; sw.rollbackUnbound {
 		t.Fatalf("switch %+v: a read bound child not cleared", sw)
@@ -1134,10 +1134,14 @@ func TestExecModeSwitchAuditRevertDeniedChildNamesRestart(t *testing.T) {
 		s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, rollbackPending: true, rollbackUnbound: !ended, rollbackEnded: ended, rollbackNext: time.Now().Add(time.Hour), rollbackCause: "cannot attest"}}
 		s.fence.rollbackFails, s.fence.rollbackErr = 100, fmt.Errorf("%w: route not protected", ErrExecFenceChildUnbound)
 		updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
-		_ = s.c.Refresh(t.Context(), discover(s.b))
-		got := s.ready()
-		if got.Status == metav1.ConditionTrue || !strings.Contains(got.Message, "every exec in it is denied now") || !strings.Contains(got.Message, "restart the container") {
-			t.Fatalf("ended %v: Ready %+v", ended, got)
+		// Round 17: also at the next refresh (the Audit commit dropped the
+		// pending rollback, so the second refresh claimed nothing).
+		for refresh := range 2 {
+			_ = s.c.Refresh(t.Context(), discover(s.b))
+			got := s.ready()
+			if got.Status == metav1.ConditionTrue || !strings.Contains(got.Message, "every exec in it is denied now") || !strings.Contains(got.Message, "restart the container") {
+				t.Fatalf("ended %v refresh %d: Ready %+v", ended, refresh, got)
+			}
 		}
 	}
 }
@@ -1167,5 +1171,137 @@ func TestExecModeSwitchHeldAuditStrictBackPendingCapped(t *testing.T) {
 	got := writer.reports["exec-2"].Status.Conditions[0]
 	if got.Status == metav1.ConditionTrue || !strings.Contains(got.Message, execEndedMayBeAuditPhrase) {
 		t.Fatalf("past the cap: Ready %+v", got)
+	}
+}
+
+// releaseFence is a strictFence that can release a Strict child whose
+// rollback cannot attest (execStrictReleaseFence).
+type releaseFence struct {
+	*strictFence
+	releases   int
+	releaseErr error
+	released   map[string]bool
+}
+
+func (f *releaseFence) ReleaseStrictChild(_ context.Context, b Binding) error {
+	f.releases++
+	if f.releaseErr != nil {
+		return f.releaseErr
+	}
+	f.strict[bindingKey(b)] = false
+	f.released[bindingKey(b)] = true
+	return nil
+}
+
+func (f *releaseFence) StrictChildReleased(_ context.Context, b Binding) bool {
+	return f.released[bindingKey(b)]
+}
+
+// releaseSetup is strictSetup with a pending rollback that can never attest
+// (unbound, or ended) on a fence that can release the child.
+func releaseSetup(t *testing.T, ended bool) (*strictCase, *releaseFence, string) {
+	t.Helper()
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	f := &releaseFence{strictFence: s.fence, released: map[string]bool{}}
+	s.c.options.ExecFence = f
+	s.fence.strict[key] = true
+	s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, rollbackPending: true, rollbackUnbound: !ended, rollbackEnded: ended, rollbackNext: time.Now().Add(time.Hour), rollbackCause: "cannot attest"}}
+	s.fence.rollbackFails, s.fence.rollbackErr = 100, fmt.Errorf("%w: route not protected", ErrExecFenceChildUnbound)
+	return s, f, key
+}
+
+// Round 17 (option a): a Strict child whose rollback can never attest
+// (unbound, or its binding withdrawn) is released for an Audit revert: the
+// status says the republish is pending (never Ready, never Audit claimed),
+// then, once a census republished the child, the switch state ends and the
+// container's exec is allowed (no Strict child). Before, the child stayed
+// Strict (every exec denied) until the container restarted.
+func TestExecModeSwitchAuditRevertReleasesStrictChild(t *testing.T) {
+	for _, ended := range []bool{false, true} {
+		s, f, key := releaseSetup(t, ended)
+		updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		if f.releases != 1 || s.fence.strict[key] {
+			t.Fatalf("ended %v: releases %d strict %v, want released", ended, f.releases, s.fence.strict[key])
+		}
+		got := s.ready()
+		if got.Status == metav1.ConditionTrue || !strings.Contains(got.Message, "released; Audit exec policy pending republish") || !s.c.execSwitches[key].released {
+			t.Fatalf("ended %v: Ready after the release %+v state %+v", ended, got, s.c.execSwitches[key])
+		}
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		if sw, has := s.c.execSwitches[key]; has && sw.rollbackPending {
+			t.Fatalf("ended %v: switch %+v after the republish, want cleared", ended, sw)
+		}
+		if got := s.ready(); strings.Contains(got.Message, "denied") || strings.Contains(got.Message, "pending republish") {
+			t.Fatalf("ended %v: Ready after the republish %+v", ended, got)
+		}
+		if f.releases != 1 {
+			t.Fatalf("ended %v: releases %d, want 1", ended, f.releases)
+		}
+	}
+}
+
+// Round 17: the release is refused under any doubt: an Audit to Strict
+// outcome still unknown (the route may be Strict), a plan still Strict, or
+// a failed release (the deny-all wording stays).
+func TestExecModeSwitchStrictChildNotReleased(t *testing.T) {
+	t.Run("unknown toStrict outcome", func(t *testing.T) {
+		s, f, key := releaseSetup(t, false)
+		sw := s.c.execSwitches[key]
+		sw.unknown = true
+		s.c.execSwitches[key] = sw
+		updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		if f.releases != 0 || !s.fence.strict[key] {
+			t.Fatalf("releases %d strict %v, want kept Strict", f.releases, s.fence.strict[key])
+		}
+	})
+	t.Run("plan still Strict", func(t *testing.T) {
+		s, f, key := releaseSetup(t, false)
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		if f.releases != 0 || !s.fence.strict[key] {
+			t.Fatalf("releases %d strict %v, want kept Strict", f.releases, s.fence.strict[key])
+		}
+	})
+	for _, ended := range []bool{false, true} {
+		t.Run(fmt.Sprintf("release fails ended=%v", ended), func(t *testing.T) {
+			s, f, key := releaseSetup(t, ended)
+			f.releaseErr = errors.New("fence row busy")
+			updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+			_ = s.c.Refresh(t.Context(), discover(s.b))
+			if f.releases != 1 || !s.fence.strict[key] || s.c.execSwitches[key].released {
+				t.Fatalf("releases %d strict %v state %+v", f.releases, s.fence.strict[key], s.c.execSwitches[key])
+			}
+			got := s.ready()
+			if got.Status == metav1.ConditionTrue || !strings.Contains(got.Message, "every exec in it is denied now") || !strings.Contains(got.Message, "restart the container") {
+				t.Fatalf("Ready %+v", got)
+			}
+		})
+	}
+}
+
+// Round 17: the fence reports the route gone with the child strengthened
+// (ErrExecFenceRouteGone; before, its rollback returned nil and the state
+// was dropped with the child Strict). The rollback is ended, and an Audit
+// plan releases the child (stated, never Ready, until the republish).
+func TestExecModeSwitchRollbackRouteGone(t *testing.T) {
+	for _, audit := range []bool{true} {
+		s, f, key := releaseSetup(t, false)
+		sw := s.c.execSwitches[key]
+		sw.rollbackUnbound = false
+		s.c.execSwitches[key] = sw
+		s.fence.rollbackErr = fmt.Errorf("rollback: %w", ErrExecFenceRouteGone)
+		if audit {
+			updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+		}
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		sw = s.c.execSwitches[key]
+		if !sw.rollbackPending || !sw.rollbackEnded || sw.released != audit || f.releases != map[bool]int{false: 0, true: 1}[audit] {
+			t.Fatalf("audit %v: state %+v releases %d", audit, sw, f.releases)
+		}
+		if got := s.ready(); got.Status == metav1.ConditionTrue {
+			t.Fatalf("audit %v: Ready %+v", audit, got)
+		}
 	}
 }

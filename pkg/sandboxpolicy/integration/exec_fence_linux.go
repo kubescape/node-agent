@@ -143,6 +143,12 @@ type ExecFenceManager struct {
 	// RetainNativeBinding). Never a fence classification.
 	heldNative map[uint64]string
 	native     map[uint64]*nativeFenceReceipt
+	// strengthenedGone: bindings (container incarnations, fenceBindingID)
+	// whose native custody ended (the route is gone: IG withdrew it) while
+	// their child was still strengthened for an Audit to Strict switch:
+	// ReleaseStrictChild may still release that child. Pruned at each
+	// Prepare to its candidates.
+	strengthenedGone map[uint64]bool
 	// Native mutation guards advance even if a child is already fenced
 	// and the pinned row revision does not change.
 	nativeEpoch uint64
@@ -691,6 +697,15 @@ func (m *ExecFenceManager) Prepare(ctx context.Context, candidates []sandboxpoli
 	// native lifetimes retain exact teardown receipts across discovery loss.
 	m.bindings = map[uint64]fenceBinding{}
 	m.scope = map[uint64]bool{}
+	live := map[uint64]bool{}
+	for _, c := range candidates {
+		live[fenceBindingID(c.Binding)] = true
+	}
+	for key := range m.strengthenedGone {
+		if !live[key] {
+			delete(m.strengthenedGone, key)
+		}
+	}
 	held := map[types.UID]error{}
 	groups := map[uint64][]preparedFenceChild{}
 	for _, c := range candidates {
@@ -1412,10 +1427,24 @@ func (m *ExecFenceManager) RetainNativeBinding(_ context.Context, b sandboxpolic
 	return func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if m.native[key] == receipt {
-			delete(m.native, key)
-		}
+		m.endNativeCustody(key, receipt)
 	}, nil
+}
+
+// endNativeCustody drops receipt, the binding's native custody, when it is
+// still the current one. A child still strengthened for an Audit to Strict
+// switch stays releasable (strengthenedGone). Callers hold m.mu.
+func (m *ExecFenceManager) endNativeCustody(key uint64, receipt *nativeFenceReceipt) {
+	if m.native[key] != receipt {
+		return
+	}
+	delete(m.native, key)
+	if receipt.strengthened {
+		if m.strengthenedGone == nil {
+			m.strengthenedGone = map[uint64]bool{}
+		}
+		m.strengthenedGone[key] = true
+	}
 }
 
 func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Binding, revision string) error {
@@ -1596,6 +1625,12 @@ func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandbo
 	}
 	v, ok := m.bindings[key]
 	native := m.native[key]
+	if native == nil && m.strengthenedGone[key] {
+		// The route went with the child strengthened: never "nothing to
+		// roll back" (the child may be Strict, denying every exec).
+		m.mu.Unlock()
+		return fmt.Errorf("exec fence rollback of container %s: %w", b.ContainerID, sandboxpolicy.ErrExecFenceRouteGone)
+	}
 	if native == nil || native.class != rf.Audit || native.maybeAudit || !native.strengthened {
 		// No committed Audit route of this agent, or a child this agent
 		// did not strengthen (the publication never reached
@@ -1672,6 +1707,91 @@ func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandbo
 		r.strengthened = false
 	}
 	return nil
+}
+
+// ReleaseStrictChild takes a Strict child that this agent strengthened for
+// an Audit to Strict switch out of enforcement when its rollback can never
+// attest a committed Audit route (refenced with a broken route, or the
+// binding withdrawn) and the binding's plan is Audit again: refence, then
+// CommitPolicyWithdrawal (Off), so the next census republishes it Audit
+// (an Off child takes the census class). Until then the Off child enforces
+// nothing, which is what the Audit plan gives (Audit never blocks).
+//
+// This is not the general withdrawal, which needs an authoritative Off
+// classification: it is authorized only for the exact incarnation's child
+// that this agent strengthened (the receipt's strengthened, or
+// strengthenedGone once the route is gone; both keyed by fenceBindingID:
+// container ID, cgroup, PID), a census that classified it
+// Audit or without exec (desired), and a route that is Audit (custody class Audit, not
+// maybe-Audit pending) or gone. The controller calls it only with no Audit to Strict
+// outcome unknown (R1: the route may be Strict, so the child stays
+// Strict). Nil when the child is not Strict (already released). Any
+// failure leaves it as it is (fail-closed: Strict).
+func (m *ExecFenceManager) ReleaseStrictChild(_ context.Context, b sandboxpolicy.Binding) error {
+	key := fenceBindingID(b)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refusal != nil {
+		return m.refusal
+	}
+	v, ok := m.bindings[key]
+	native := m.native[key]
+	gone := m.strengthenedGone[key]
+	switch {
+	case !gone && (native == nil || !native.strengthened):
+		return errors.New("exec fence release: no child of this container incarnation that this agent strengthened")
+	case !gone && (native.class != rf.Audit || native.maybeAudit):
+		return errors.New("exec fence release: the container's exec route is not a committed Audit route")
+	case !ok || v.pod == 0 || (v.desired != rf.Audit && v.desired != rf.Off):
+		return errors.New("exec fence release: the last census did not classify the container Audit or without exec")
+	}
+	state, found, err := m.kernel.ReadPod(v.pod)
+	if err != nil {
+		return err
+	}
+	var child *rf.ChildState
+	for i := range state.Children {
+		if found && state.Children[i].ChildRef == v.child {
+			child = &state.Children[i]
+		}
+	}
+	if child == nil {
+		return errors.New("exec fence release: child not found")
+	}
+	released := func() {
+		if native != nil {
+			native.strengthened = false
+		}
+		delete(m.strengthenedGone, key)
+	}
+	if child.Mode != rf.Strict {
+		released()
+		return nil
+	}
+	// Refence clears the bound sections that CommitPolicyWithdrawal refuses.
+	ref, err := m.kernel.RefenceChild(m.pods[v.pod], v.child)
+	if err != nil {
+		return err
+	}
+	m.pods[v.pod] = ref
+	if ref, err = m.kernel.CommitPolicyWithdrawal(ref, v.child); err != nil {
+		return err
+	}
+	m.pods[v.pod] = ref
+	v.mode, v.strengthen = rf.Off, false
+	m.bindings[key] = v
+	released()
+	return nil
+}
+
+// StrictChildReleased reports whether the census republished a released
+// child Audit (ReleaseStrictChild): the binding's current classification
+// is Audit on a prepared pod.
+func (m *ExecFenceManager) StrictChildReleased(_ context.Context, b sandboxpolicy.Binding) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.bindings[fenceBindingID(b)]
+	return ok && v.pod != 0 && v.mode == rf.Audit
 }
 
 // commitClassWeaken is VerifyAndMove's step for a Strict to Audit switch,

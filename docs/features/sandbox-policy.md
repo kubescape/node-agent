@@ -2176,16 +2176,15 @@ switch after a hold does not judge them again (see
     owner).
   - A new root role, or two exec policies on the binding at once, needs a
     container restart, as for Strict to Audit.
-  - IG withdraws the binding (`ExecBindingTerminalError`) after the
+  - IG withdraws the binding (`ExecBindingTerminalError`), or the
+    route's native custody ends (`ErrExecFenceRouteGone`), after the
     switch strengthened the child: the withdrawn route cannot attest
-    Audit, so the rollback fails and the Strict child denies every exec
-    until the container restarts. The fence's withdrawal (child Off) needs
-    an Off classification, which a selected container never has, so the
-    switch state stays (`execSwitch.rollbackEnded`, retried with a
-    backoff that doubles from 10 s up to 5 minutes) and the
-    policy reports `ExecModeSwitchRestartRequired` ("every exec in it is
-    denied now ... restart the container"), also after an edit back to
-    Audit.
+    Audit, so the rollback fails and the Strict child denies every exec.
+    The switch state stays (`execSwitch.rollbackEnded`, retried with a
+    backoff that doubles from 10 s up to 5 minutes) and the policy
+    reports `ExecModeSwitchRestartRequired` ("every exec in it is denied
+    now ... restart the container") while the policy stays Strict. An
+    edit back to Audit releases the child (below).
   - An agent outage while a rollback is pending (the child Strict, bound
     to this agent's Audit route) denies every exec of the container until
     it restarts (fail-closed).
@@ -2193,17 +2192,34 @@ switch after a hold does not judge them again (see
     exec section whose route failed attestation) denies every exec of the
     container now, until the rollback's next attestation succeeds or the
     container restarts; the status says so and names the restart.
-  - Audit that blocks after a revert to Audit (fence follow-up): a Strict
-    child whose rollback cannot attest a committed Audit route (refenced
-    with a broken route, or its binding withdrawn) stays Strict also when
-    the policy goes back to Audit, so every exec is denied until the
-    container restarts. The pinned restartfence has no operation that sets
-    a child Audit without an attested generation (`CommitClassWeaken`
-    refuses generation 0); the only unattested exit from Strict is a
-    refence plus `CommitPolicyWithdrawal` (child Off), which this fence
-    allows only with an authoritative Off classification. Until a fence
-    follow-up, the status is Ready=False with "every exec in it is denied
-    now ... restart the container", also after the revert.
+  - **Release of a Strict child after a revert to Audit.** A Strict
+    child whose rollback can never attest a committed Audit route
+    (refenced, or its route gone) is released when the binding's plan is
+    Audit again, or has no exec. The pinned restartfence has no operation
+    that sets a child Audit without an attested generation
+    (`CommitClassWeaken` refuses generation 0), so
+    `ExecFenceManager.ReleaseStrictChild` refences the child and commits
+    it Off (`CommitPolicyWithdrawal`); the next census republishes it in
+    the plan's class (an Off child takes the census class). This is not
+    the general withdrawal, which still needs an authoritative Off
+    classification. It is authorized only when all of these hold:
+    - the child is one this agent strengthened, for this exact container
+      incarnation (`fenceBindingID`);
+    - the last census classified it Audit or without exec;
+    - the route is a committed Audit route, or gone;
+    - the controller found no Audit to Strict outcome unknown (R1: the
+      route may be Strict, so the child stays Strict);
+    - every selected policy was read.
+
+    Between the release and the republish the child is Off and enforces
+    nothing, which is what an Audit plan gives (Audit never blocks). Until
+    a census shows the child republished, the policy is Ready=False with
+    "released; Audit exec policy pending republish", and Audit is never
+    claimed before. A failed release keeps the child Strict and the
+    deny-all wording ("every exec in it is denied now ... restart the
+    container"), as does a plan that is still Strict.
+  - A pending rollback survives a known Audit commit without the intent
+    (the commit does not end it; the child is still Strict).
   - A pending rollback, or a switch that ended unknown, is stated on every
     path of the binding's refresh, also one that publishes nothing (a held
     withdrawal, the policy cap, a fence withdrawal error).

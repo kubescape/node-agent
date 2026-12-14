@@ -405,3 +405,79 @@ func TestExecFenceAuditToStrictCommittedNotStrengthened(t *testing.T) {
 		}
 	}
 }
+
+// Round 17 (option a): a Strict child that this agent strengthened, whose
+// rollback cannot attest (here refenced: unbound), is released for an Audit
+// census: refence, then CommitPolicyWithdrawal (Off); the next census
+// republishes it Audit, and only then StrictChildReleased. Refused for a
+// child this agent did not strengthen, a Strict classification, or a route
+// that may still be Strict. Also after the native custody ended (the route
+// gone: IG withdrew the binding).
+func TestExecFenceReleaseStrictChild(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		m, f, b, child := liveAuditSwitchFence(t)
+		key := fenceBindingID(b)
+		audit := func(rev string) sandboxpolicy.ExecFenceCandidate {
+			return sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeAudit, rev), Known: true, Scope: true}
+		}
+		if err := m.ReleaseStrictChild(t.Context(), b); err == nil {
+			t.Fatalf("gone %v: release of a child this agent never strengthened: want refused", gone)
+		}
+		strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: strictSwitchPlan("s1"), Known: true, Scope: true, MayStrict: true}
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.BeforeNativeClassChange(t.Context(), b, "s1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.ReleaseStrictChild(t.Context(), b); err == nil {
+			t.Fatalf("gone %v: release under a Strict census: want refused", gone)
+		}
+		// The rollback found the child refenced (unbound), the plan is
+		// Audit again: the census keeps the child Strict.
+		f.state.Children[0].Owner, f.state.Children[0].Generation = 0, 0
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit("a2")}); err != nil {
+			t.Fatal(err)
+		}
+		if f.members[0].Mode != rf.Strict {
+			t.Fatalf("gone %v: census %+v, want the child kept Strict", gone, f.members)
+		}
+		if gone {
+			// The native custody ends with the child strengthened.
+			if !m.native[key].strengthened {
+				t.Fatal("custody not marked strengthened")
+			}
+			m.endNativeCustody(key, m.native[key])
+			if m.native[key] != nil || !m.strengthenedGone[key] {
+				t.Fatalf("custody end: native %v gone %v", m.native[key], m.strengthenedGone[key])
+			}
+			// The rollback cannot attest: never "nothing to roll back".
+			if err := m.RollbackClassStrengthen(t.Context(), b); !errors.Is(err, sandboxpolicy.ErrExecFenceRouteGone) {
+				t.Fatalf("rollback with the route gone: %v, want ErrExecFenceRouteGone", err)
+			}
+		} else {
+			m.native[key].maybeAudit = true
+			if err := m.ReleaseStrictChild(t.Context(), b); err == nil {
+				t.Fatal("release while an Audit publication's outcome is unknown: want refused")
+			}
+			m.native[key].maybeAudit = false
+		}
+		f.sealed = nil
+		if err := m.ReleaseStrictChild(t.Context(), b); err != nil {
+			t.Fatalf("gone %v: release: %v", gone, err)
+		}
+		if len(f.sealed) != 1 || f.sealed[0] != child || m.bindings[key].mode != rf.Off || m.StrictChildReleased(t.Context(), b) {
+			t.Fatalf("gone %v: refenced %v binding %+v", gone, f.sealed, m.bindings[key])
+		}
+		f.state.Children[0].Mode = rf.Off // CommitPolicyWithdrawal
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit("a3")}); err != nil {
+			t.Fatal(err)
+		}
+		if f.members[0].Mode != rf.Audit || !m.StrictChildReleased(t.Context(), b) {
+			t.Fatalf("gone %v: republish %+v released %v", gone, f.members, m.StrictChildReleased(t.Context(), b))
+		}
+		if m.strengthenedGone[key] || (m.native[key] != nil && m.native[key].strengthened) {
+			t.Fatalf("gone %v: release authorization not consumed", gone)
+		}
+	}
+}

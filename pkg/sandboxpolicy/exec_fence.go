@@ -53,6 +53,12 @@ var ErrExecFenceChildUnbound = errors.New("the exec fence child is Strict and un
 // (a refusal, a held census, a budget): the last known state stands.
 var ErrExecFenceChildBound = errors.New("the exec fence child is Strict and bound")
 
+// ErrExecFenceRouteGone marks a failed rollback whose binding's exec route
+// is gone (its native custody ended, as when IG withdraws it) while the
+// child is still strengthened: no Audit route is left to attest, so the
+// rollback can never succeed (as execSwitch.rollbackEnded).
+var ErrExecFenceRouteGone = errors.New("the exec route is gone with the exec fence child strengthened: no Audit route to bind it back to")
+
 // rollbackChildUnbound reports what a failed rollback read of its child:
 // unbound, bound, or nothing (read false: keep the last known state).
 func rollbackChildUnbound(err error) (unbound, read bool) {

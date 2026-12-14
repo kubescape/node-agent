@@ -65,6 +65,12 @@ import (
 //     (ExecModeSwitchTaintedError), and RollbackClassStrengthen binds the
 //     child Audit again (CommitClassWeaken at the committed Audit
 //     generation); the denied path runs (Audit).
+//   - release: as rollback, but the binding ends first (the route is
+//     withdrawn, as when IG withdraws it): the rollback cannot attest an
+//     Audit route and the Strict child denies every exec. The plan goes
+//     back to Audit: ReleaseStrictChild refences the child and commits it
+//     Off, the next census republishes it Audit, and every exec in the
+//     container runs again with no restart.
 //   - strengthen-kill: as strengthen, but the process kills itself right
 //     after the guard strengthened the child, before IG's commit.
 //   - after-strengthen-kill: a new process adopts the fence: the child is
@@ -80,7 +86,7 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		t.Skip("set NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 on a disposable BPF LSM host")
 	}
 	phase, bin := os.Getenv("FENCE_SWITCH_PHASE"), os.Getenv("FENCE_PROVISION_BIN")
-	phases := []string{"clean", "kill", "after-kill", "strengthen", "rollback", "strengthen-kill", "after-strengthen-kill"}
+	phases := []string{"clean", "kill", "after-kill", "strengthen", "rollback", "release", "strengthen-kill", "after-strengthen-kill"}
 	if os.Geteuid() != 0 || bin == "" || !slices.Contains(phases, phase) {
 		t.Fatalf("needs root, FENCE_PROVISION_BIN and FENCE_SWITCH_PHASE (%s)", strings.Join(phases, " | "))
 	}
@@ -237,7 +243,7 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		}
 	}
 
-	if phase == "strengthen" || phase == "rollback" || phase == "strengthen-kill" {
+	if phase == "strengthen" || phase == "rollback" || phase == "release" || phase == "strengthen-kill" {
 		fenceStrengthenPhases(ctx, t, phase, m, full, b, self, podRow, publish)
 		if _, err := m.ArmAndVerify(); err != nil {
 			t.Logf("arm: %v", err)
@@ -329,7 +335,8 @@ func fenceStrengthenPhases(ctx context.Context, t *testing.T, phase string, m *E
 	if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=0") || !strings.Contains(out, "allow rc=0") {
 		t.Fatalf("Audit: %q", out)
 	}
-	if phase == "rollback" {
+	refused := phase == "rollback" || phase == "release"
+	if refused {
 		if out := fenceSwitchCommand(ctx, t, b.PID, "taint"); !strings.Contains(out, "taint rc=0") {
 			t.Fatalf("taint: %q", out)
 		}
@@ -337,8 +344,8 @@ func fenceStrengthenPhases(ctx context.Context, t *testing.T, phase string, m *E
 	}
 	census, err := full.ExecStrictEligibility(ctx, b)
 	t.Logf("CENSUS %+v eligible %v err %v", census, census.Eligible(), err)
-	if err != nil || census.Eligible() != (phase != "rollback") {
-		t.Fatalf("census %+v err %v, want eligible %v", census, err, phase != "rollback")
+	if err != nil || census.Eligible() != !refused {
+		t.Fatalf("census %+v err %v, want eligible %v", census, err, !refused)
 	}
 
 	plan := fenceSwitchPlan(api.ModeEnforce, "s1")
@@ -354,6 +361,10 @@ func fenceStrengthenPhases(ctx context.Context, t *testing.T, phase string, m *E
 		t.Fatalf("BeforeReplace: %v", err)
 	}
 	r, err := full.Replace(ctx, b, plan)
+	if phase == "release" {
+		fenceReleasePhase(ctx, t, m, full, b, self, podRow, r, err)
+		return
+	}
 	if phase == "rollback" {
 		var tainted *sandboxpolicy.ExecModeSwitchTaintedError
 		if r.Committed || !errors.As(err, &tainted) {
@@ -386,6 +397,54 @@ func fenceStrengthenPhases(ctx context.Context, t *testing.T, phase string, m *E
 	}
 	if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=126") || !strings.Contains(out, "allow rc=0") {
 		t.Fatalf("Strict after the switch: %q", out)
+	}
+}
+
+// fenceReleasePhase is the release phase after IG refused the tainted
+// switch (the child strengthened, Strict and bound).
+func fenceReleasePhase(ctx context.Context, t *testing.T, m *ExecFenceManager, full *igbackend.FullBackend, b sandboxpolicy.Binding, self uint64,
+	podRow func(string) rf.ChildState, r sandboxpolicy.ReplaceResult, err error) {
+	t.Helper()
+	if r.Committed || !errors.As(err, new(*sandboxpolicy.ExecModeSwitchTaintedError)) {
+		t.Fatalf("tainted switch: %+v %v, want IG's census refusal", r, err)
+	}
+	if row := podRow("refused"); row.Mode != rf.Strict || row.Owner != self {
+		t.Fatalf("child after the refusal %+v, want Strict and bound (strengthened)", row)
+	}
+	// The binding ends: its route is withdrawn with the child strengthened.
+	w, err := full.Withdraw(ctx, b)
+	t.Logf("WITHDRAW %+v %v", w, err)
+	if err != nil {
+		t.Fatalf("withdraw: %v", err)
+	}
+	if err := m.RollbackClassStrengthen(ctx, b); !errors.Is(err, sandboxpolicy.ErrExecFenceRouteGone) {
+		t.Fatalf("rollback with the route withdrawn: %v, want ErrExecFenceRouteGone", err)
+	}
+	audit := fenceSwitchPlan(api.ModeAudit, "a2")
+	if err := prepareAll(ctx, m, []sandboxpolicy.ExecFenceCandidate{{Binding: b, Plan: audit, Known: true, Scope: true}}); err != nil {
+		t.Fatalf("Audit census: %v", err)
+	}
+	if row := podRow("reverted to Audit"); row.Mode != rf.Strict {
+		t.Fatalf("child after the Audit census %+v, want kept Strict", row)
+	}
+	if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "allow rc=126") {
+		t.Fatalf("Strict child with the route gone: %q, want every exec denied", out)
+	}
+	if err := m.ReleaseStrictChild(ctx, b); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if row := podRow("released"); row.Mode != rf.Off || row.Owner != 0 {
+		t.Fatalf("child after the release %+v, want Off and unbound", row)
+	}
+	audit.Revision = "a3"
+	if err := prepareAll(ctx, m, []sandboxpolicy.ExecFenceCandidate{{Binding: b, Plan: audit, Known: true, Scope: true}}); err != nil {
+		t.Fatalf("republish census: %v", err)
+	}
+	if row := podRow("republished"); row.Mode != rf.Audit || !m.StrictChildReleased(ctx, b) {
+		t.Fatalf("child after the republish %+v released %v, want Audit", row, m.StrictChildReleased(ctx, b))
+	}
+	if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=0") || !strings.Contains(out, "allow rc=0") {
+		t.Fatalf("after the release: %q, want every exec allowed with no restart", out)
 	}
 }
 
