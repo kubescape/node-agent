@@ -60,7 +60,7 @@ import (
 //     moves the child to the Strict generation; the denied path is refused,
 //     the allowed one runs.
 //   - rollback: as strengthen, but a live process started by a would-deny
-//     exec under Audit ("hold") is Audit history: the backend's census
+//     exec under Audit ("taint") is Audit history: the backend's census
 //     reads it, IG refuses the class change at the commit
 //     (ExecModeSwitchTaintedError), and RollbackClassStrengthen binds the
 //     child Audit again (CommitClassWeaken at the committed Audit
@@ -328,10 +328,10 @@ func fenceStrengthenPhases(ctx context.Context, t *testing.T, phase string, m *E
 		t.Fatalf("Audit: %q", out)
 	}
 	if phase == "rollback" {
-		if out := fenceSwitchCommand(ctx, t, b.PID, "hold"); !strings.Contains(out, "hold rc=0") {
-			t.Fatalf("hold: %q", out)
+		if out := fenceSwitchCommand(ctx, t, b.PID, "taint"); !strings.Contains(out, "taint rc=0") {
+			t.Fatalf("taint: %q", out)
 		}
-		defer fenceSwitchCommand(ctx, t, b.PID, "release")
+		defer fenceSwitchCommand(ctx, t, b.PID, "untaint")
 	}
 	census, err := full.ExecStrictEligibility(ctx, b)
 	t.Logf("CENSUS %+v eligible %v err %v", census, census.Eligible(), err)

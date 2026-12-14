@@ -50,10 +50,10 @@ import (
 //     in place again (SUB-10616: no live Audit history), Ready and
 //     enforced.
 //   - switch-tainted (Strict only): as switch, but a live process started
-//     by a would-deny exec under Audit (pods.sh "hold") is Audit history:
+//     by a would-deny exec under Audit (pods.sh "taint") is Audit history:
 //     the edit back to Strict reports ExecModeSwitchRestartRequired with
 //     the counts at each refresh and the route stays Audit; once the
-//     process is killed ("release") the next refresh switches.
+//     process is killed ("untaint") the next refresh switches.
 //
 // Environment: IG_EXEC_E2E=1, IG_EXEC_E2E_HOLD_CASE (same | modechange |
 // expiry | switch | switch-tainted, the last two Strict only), IG_IMAGE_EVIDENCE_CONTAINER_ID, IG_EXEC_E2E_POD_NAME and
@@ -274,7 +274,7 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 			t.Logf("EXEC %s: %q", cmd, out)
 			return out
 		}
-		if out := send("hold"); !strings.Contains(out, "hold rc=0") {
+		if out := send("taint"); !strings.Contains(out, "taint rc=0") {
 			fail("hold: %q", out)
 		}
 		edit("uid-hold-1", api.ModeEnforce, 3)
@@ -288,7 +288,7 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 			probe(label, "audit", "")
 		}
 		// The held process ends: the next refresh switches in place.
-		if out := send("release"); !strings.Contains(out, "release rc=0") {
+		if out := send("untaint"); !strings.Contains(out, "untaint rc=0") {
 			fail("release: %q", out)
 		}
 		time.Sleep(time.Second)
