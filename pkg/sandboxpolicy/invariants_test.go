@@ -608,6 +608,9 @@ func TestInvariants(t *testing.T) {
 		{"to strict/refusal, rollback failed", toStrict(func(s *strictCase) {
 			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 1
 		}, 1)},
+		{"to strict/strengthened then terminal", toStrict(func(s *strictCase) {
+			s.routes.refuse, s.fence.rollbackFails = &ExecBindingTerminalError{Err: errors.New("route withdrawn")}, 100
+		}, 2)},
 		{"to strict/uncommitted, rollback failed", toStrict(func(s *strictCase) {
 			s.routes.uncommitted, s.fence.rollbackFails = true, 10
 		}, 2)},
@@ -772,6 +775,9 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		rollbackTail := execSwitchRollbackTail
 		if sw.rollbackUnbound {
 			rollbackTail = execSwitchRollbackUnboundTail
+		}
+		if sw.rollbackEnded {
+			rollbackTail = execSwitchRollbackEndedMessage
 		}
 		if sw.rollbackPending && (ready.Status == metav1.ConditionTrue || !strings.Contains(msg, rollbackTail)) {
 			t.Errorf("R7: %s rollback pending (child Strict) but the status does not say so: %s %q", uid, ready.Status, msg)

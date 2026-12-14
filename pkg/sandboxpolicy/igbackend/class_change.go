@@ -83,17 +83,33 @@ type sharedEligibilitySession interface {
 // strictEligibility is IG's advisory census of this binding's live Audit
 // route (DESIGN 3.4). Unknown (an error) unless the route is committed,
 // Audit, not latched and not pending.
+//
+// IG's census runs outside i.mu (the session serializes it itself): the
+// route is snapshot first and checked again after the read, so a read that
+// raced a publication is unknown (an error), never a census of another
+// route. A census with sticky history is kept (stickyCensus) and not read
+// again; its counts are those of that read.
 func (i *sharedInstance) strictEligibility(ctx context.Context) (sandboxpolicy.ExecStrictCensus, error) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	switch {
-	case i.removed || i.terminal != nil || i.generation == 0 || i.pending != 0:
-		return sandboxpolicy.ExecStrictCensus{}, errors.New("no committed exec route to census")
-	case !sandboxpolicy.ExecPlanAuditOnly(i.plan):
-		return sandboxpolicy.ExecStrictCensus{}, errors.New("the exec route is not Audit")
+	route := func() (uint64, error) {
+		switch {
+		case i.removed || i.terminal != nil || i.generation == 0 || i.pending != 0:
+			return 0, errors.New("no committed exec route to census")
+		case !sandboxpolicy.ExecPlanAuditOnly(i.plan):
+			return 0, errors.New("the exec route is not Audit")
+		}
+		return i.generation, nil
 	}
+	i.mu.Lock()
+	generation, err := route()
+	sticky := i.stickyCensus
 	session, ok := i.session.(sharedEligibilitySession)
-	if !ok {
+	i.mu.Unlock()
+	switch {
+	case err != nil:
+		return sandboxpolicy.ExecStrictCensus{}, err
+	case sticky != nil:
+		return *sticky, nil
+	case !ok:
 		return sandboxpolicy.ExecStrictCensus{}, errors.New("the exec session reads no class-change census")
 	}
 	report, err := session.ClassChangeEligibility(ctx)
@@ -104,6 +120,14 @@ func (i *sharedInstance) strictEligibility(ctx context.Context) (sandboxpolicy.E
 	if report.Eligible != census.Eligible() {
 		// IG's verdict and its counts disagree: never eligible on a doubt.
 		census.Unstamped = true
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if now, err := route(); err != nil || now != generation {
+		return sandboxpolicy.ExecStrictCensus{}, errors.Join(err, errors.New("the exec route changed during its class-change census"))
+	}
+	if census.Sticky {
+		i.stickyCensus = &census
 	}
 	return census, nil
 }
@@ -120,9 +144,12 @@ func (b *FullBackend) ExecStrictEligibility(ctx context.Context, binding sandbox
 	if r == nil {
 		return sandboxpolicy.ExecStrictCensus{}, errors.New("binding has no exec route")
 	}
-	defer b.unlockRecord(key(binding), r)
 	instance, ok := r.instance.(*sharedInstance)
-	if !ok || r.retiring || r.protocolFault || r.pending != 0 {
+	usable := ok && !r.retiring && !r.protocolFault && r.pending == 0
+	// The census runs outside the record lock: the instance checks its
+	// route again after the read.
+	b.unlockRecord(key(binding), r)
+	if !usable {
 		return sandboxpolicy.ExecStrictCensus{}, errors.New("binding has no committed shared exec route")
 	}
 	return instance.strictEligibility(ctx)

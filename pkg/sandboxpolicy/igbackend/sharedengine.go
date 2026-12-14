@@ -724,7 +724,11 @@ type sharedInstance struct {
 	// unknown (PublishCompiled failed other than stale): its route staging
 	// pendingRoute is kept, so events the kernel may already produce still
 	// decode, until Resume republishes it or AbortPending discards it.
-	pending        uint64
+	pending uint64
+	// stickyCensus: a census read with IG's sticky history, which lasts
+	// the route incarnation's life: it never becomes eligible, so it is
+	// not read again (strictEligibility). Under mu.
+	stickyCensus   *sandboxpolicy.ExecStrictCensus
 	pendingRoute   uint64
 	pendingPlan    sandboxpolicy.Plan
 	pendingProgram *fullpolicy.KernelProgram

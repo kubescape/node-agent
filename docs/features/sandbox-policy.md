@@ -704,7 +704,13 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   switch did not commit for another cause (a drain, a refusal). It is
   never True on a failed census. When IG's own census at the commit
   refuses the switch, its counts replace the read made before the
-  publication (False, counted by the gauge). A policy with no such binding (none
+  publication (False, counted by the gauge). A census with IG's sticky
+  history is read once per route incarnation and kept (it never becomes
+  eligible; its counts are those of that read). The reads run under the
+  controller lock, so all of one refresh share one budget of an IG
+  operation timeout (5 s); a read past it, or one IG does not answer in
+  time, is Unknown (`CensusUnavailable`, counted `unknown`) and read again
+  at the next refresh. A policy with no such binding (none
   moved toward Strict, the switch committed, the node cannot switch, or
   the binding ended) has no condition, so an earlier True is dropped at the
   next status write. Every status written without a census of its own
@@ -2156,6 +2162,15 @@ switch after a hold does not judge them again (see
     owner).
   - A new root role, or two exec policies on the binding at once, needs a
     container restart, as for Strict to Audit.
+  - IG withdraws the binding (`ExecBindingTerminalError`) after the
+    switch strengthened the child: the withdrawn route cannot attest
+    Audit, so the rollback fails and the Strict child denies every exec
+    until the container restarts. The fence's withdrawal (child Off) needs
+    an Off classification, which a selected container never has, so the
+    switch state stays (`execSwitch.rollbackEnded`, retried) and the
+    policy reports `ExecModeSwitchRestartRequired` ("every exec in it is
+    denied now ... restart the container"), also after an edit back to
+    Audit.
   - An agent outage while a rollback is pending (the child Strict, bound
     to this agent's Audit route) denies every exec of the container until
     it restarts (fail-closed).

@@ -146,3 +146,35 @@ func TestSharedAuditToStrictTaintedOnResume(t *testing.T) {
 		t.Fatalf("pending %d -> %d (instance %d), want the earlier publication kept", pending, rec.pending, rec.instance.PendingGeneration())
 	}
 }
+
+// Review round 13 #2(a): IG's sticky history lasts the route incarnation's
+// life, so a sticky census is read once and kept (never eligible again); a
+// census without it is read at each call.
+func TestSharedStrictEligibilityStickyMemo(t *testing.T) {
+	ctx := context.Background()
+	f, _ := switchFixture(t, true)
+	if r, err := f.backend.Replace(ctx, f.binding, auditPlan()); err != nil || !r.Committed {
+		t.Fatalf("Audit publication: %+v %v", r, err)
+	}
+	s := f.node.sessions[0]
+	s.eligibility = fullruntime.SharedClassChangeEligibility{Census: fullruntime.SharedClassChangeCensus{Stamped: true, Untracked: 1}}
+	for range 2 {
+		if _, err := f.backend.ExecStrictEligibility(ctx, f.binding); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.eligibilityReads != 2 {
+		t.Fatalf("non-sticky census read %d times, want 2", s.eligibilityReads)
+	}
+	s.eligibility = fullruntime.SharedClassChangeEligibility{Census: fullruntime.SharedClassChangeCensus{Stamped: true, Sticky: 1}}
+	s.eligibilityReads = 0
+	for i := range 3 {
+		c, err := f.backend.ExecStrictEligibility(ctx, f.binding)
+		if err != nil || c.Eligible() || !c.Sticky {
+			t.Fatalf("read %d: %+v %v", i, c, err)
+		}
+	}
+	if s.eligibilityReads != 1 {
+		t.Fatalf("sticky census read %d times over 3 refreshes, want 1", s.eligibilityReads)
+	}
+}

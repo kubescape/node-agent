@@ -247,7 +247,12 @@ type Controller struct {
 	// are reset at each reconcile and before every other status write
 	// (resetStrictEligibility). Guarded by mu.
 	strictCensusReads map[string]strictCensusRead
-	strictEligible    map[string]strictEligibility
+	// strictCensusDeadline ends this reconcile's census reads (set at the
+	// first one, reset with strictCensusReads); strictCensusBudget is its
+	// length (0: execStrictCensusBudget).
+	strictCensusDeadline time.Time
+	strictCensusBudget   time.Duration
+	strictEligible       map[string]strictEligibility
 	// nativeIDs holds, by binding key, the native policy ID of the
 	// binding's exec route (applyNativeID). Pruned with execHolds.
 	nativeIDs map[string]types.UID

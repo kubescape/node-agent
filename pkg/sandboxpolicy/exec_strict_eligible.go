@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -39,6 +40,14 @@ type strictEligibility struct {
 	cause  string            // why unknown
 }
 
+// execStrictCensusBudget bounds all census reads of one reconcile (they run
+// under c.mu): one IG operation timeout (igbackend.FullOperationTimeout).
+const execStrictCensusBudget = 5 * time.Second
+
+// errStrictCensusBudget: the reconcile's census budget was spent on earlier
+// reads; this binding's census is unknown until the next reconcile.
+var errStrictCensusBudget = errors.New("class-change census not read: this refresh's census time budget is spent, read at the next refresh")
+
 // strictCensusRead is one census read of this reconcile (strictCensus).
 type strictCensusRead struct {
 	policy types.UID
@@ -55,7 +64,7 @@ type strictCensusRead struct {
 // writes the new ones (a scrape in between never reads a false 0). Callers
 // hold c.mu.
 func (c *Controller) resetStrictEligibility(zeroGauge bool) {
-	c.strictCensusReads, c.strictEligible = nil, nil
+	c.strictCensusReads, c.strictEligible, c.strictCensusDeadline = nil, nil, time.Time{}
 	if !zeroGauge {
 		return
 	}
@@ -73,12 +82,28 @@ func (c *Controller) strictCensus(ctx context.Context, key string, policy types.
 		return read.census, read.err
 	}
 	read := strictCensusRead{policy: policy}
+	// The reads run under c.mu: one budget bounds them all per reconcile;
+	// a read past it is unknown (never eligible), retried next reconcile.
+	if c.strictCensusDeadline.IsZero() {
+		budget := c.strictCensusBudget
+		if budget <= 0 {
+			budget = execStrictCensusBudget
+		}
+		c.strictCensusDeadline = time.Now().Add(budget)
+	}
 	if reader, ok := c.backend.(ExecStrictEligibilityReader); !ok {
 		read.err = errors.New("the backend reads no class-change census")
-	} else if census, err := reader.ExecStrictEligibility(ctx, c.bindings[key]); err != nil {
-		read.err = err
+	} else if !time.Now().Before(c.strictCensusDeadline) {
+		read.err = errStrictCensusBudget
 	} else {
-		read.census = &census
+		readCtx, cancel := context.WithDeadline(ctx, c.strictCensusDeadline)
+		census, err := reader.ExecStrictEligibility(readCtx, c.bindings[key])
+		cancel()
+		if err != nil {
+			read.err = err
+		} else {
+			read.census = &census
+		}
 	}
 	if c.strictCensusReads == nil {
 		c.strictCensusReads = map[string]strictCensusRead{}

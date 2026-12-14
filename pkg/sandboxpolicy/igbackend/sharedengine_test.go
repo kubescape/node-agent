@@ -49,9 +49,12 @@ type fakeSharedSession struct {
 	// eligibility answers ClassChangeEligibility (eligibilityErr first).
 	eligibility    fullruntime.SharedClassChangeEligibility
 	eligibilityErr error
+	// eligibilityReads counts ClassChangeEligibility calls.
+	eligibilityReads int
 }
 
 func (s *fakeSharedSession) ClassChangeEligibility(context.Context) (fullruntime.SharedClassChangeEligibility, error) {
+	s.eligibilityReads++
 	return s.eligibility, s.eligibilityErr
 }
 

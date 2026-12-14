@@ -27,6 +27,9 @@ type strictRoutes struct {
 	census      ExecStrictCensus
 	censusErr   error
 	censusReads int
+	// censusHangs: the census read blocks until its context ends (at most
+	// 2s, the hung IG of the test).
+	censusHangs bool
 	tainted     *ExecStrictCensus
 	refuse      error
 	unknown     bool
@@ -39,8 +42,16 @@ type strictRoutes struct {
 	onStrengthen func(key string)
 }
 
-func (r *strictRoutes) ExecStrictEligibility(_ context.Context, b Binding) (ExecStrictCensus, error) {
+func (r *strictRoutes) ExecStrictEligibility(ctx context.Context, b Binding) (ExecStrictCensus, error) {
 	r.censusReads++
+	if r.censusHangs {
+		select {
+		case <-ctx.Done():
+			return ExecStrictCensus{}, ctx.Err()
+		case <-time.After(2 * time.Second):
+			return ExecStrictCensus{}, errors.New("hung census not bounded")
+		}
+	}
 	if r.class[bindingKey(b)] != "audit" {
 		return ExecStrictCensus{}, errors.New("the route is not Audit")
 	}
@@ -880,7 +891,8 @@ func TestExecModeSwitchAuditToStrictUncommittedRollbackFailed(t *testing.T) {
 
 // Review round 12 #2: the binding ends (IG withdrew it) while a rollback of
 // the strengthened child is pending: the rollback state stays and is
-// reported, for the Strict plan and for any other plan.
+// reported, for the Strict plan and for any other plan. Round 13: as ended
+// (the Strict child denies every exec until the restart).
 func TestExecModeSwitchAuditToStrictRollbackPendingTerminal(t *testing.T) {
 	for _, toStrict := range []bool{false, true} {
 		s := strictSetup(t)
@@ -891,11 +903,69 @@ func TestExecModeSwitchAuditToStrictRollbackPendingTerminal(t *testing.T) {
 		err := s.c.execSwitchOutcome(t.Context(), key, preparedExecBinding{toStrict: toStrict}, ExecSectionResult{}, terminal)
 		s.c.mu.Unlock()
 		var state *execModeSwitchState
-		if sw, ok := s.c.execSwitches[key]; !ok || !sw.rollbackPending || !errors.As(err, &state) || state.route != routeRollback {
+		if sw, ok := s.c.execSwitches[key]; !ok || !sw.rollbackPending || !errors.As(err, &state) || state.route != routeRollbackEnded || state.reason != ExecModeSwitchRestartRequired || !sw.rollbackEnded {
 			t.Fatalf("toStrict %v: switch %+v (kept %v), outcome %v", toStrict, sw, ok, err)
 		}
-		if !strings.Contains(err.Error(), execSwitchRollbackTail) {
-			t.Fatalf("toStrict %v: %v, want the rollback wording", toStrict, err)
+		if !strings.Contains(err.Error(), execSwitchRollbackEndedMessage) {
+			t.Fatalf("toStrict %v: %v, want the ended (deny-all) wording", toStrict, err)
 		}
+	}
+}
+
+// Review round 13 #1: the switch strengthened the child, then IG withdrew
+// the binding (terminal). The withdrawn route cannot attest Audit, so the
+// rollback fails and the Strict child denies every exec: the switch state
+// stays and says so (RestartRequired, deny-all), never silently deleted. A
+// later edit back to Audit keeps saying it.
+func TestExecModeSwitchAuditToStrictStrengthenedThenTerminal(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	s.routes.refuse = &ExecBindingTerminalError{Err: errors.New("route withdrawn")}
+	s.fence.rollbackFails = 100
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if s.fence.rollbacks == 0 {
+		t.Fatal("no rollback tried for the strengthened child")
+	}
+	sw, ok := s.c.execSwitches[key]
+	if !ok || !sw.rollbackPending || !sw.rollbackEnded {
+		t.Fatalf("switch %+v (kept %v), want the ended rollback state", sw, ok)
+	}
+	if got := s.ready(); got.Status == metav1.ConditionTrue || got.Reason != ExecModeSwitchRestartRequired || !strings.Contains(got.Message, execSwitchRollbackEndedMessage) {
+		t.Fatalf("Ready %+v", got)
+	}
+	updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if got := s.ready(); got.Status == metav1.ConditionTrue || !strings.Contains(got.Message, execSwitchRollbackEndedMessage) {
+		t.Fatalf("after the edit back to Audit: Ready %+v", got)
+	}
+}
+
+// Review round 13 #2(b): the census reads run under c.mu, so one budget
+// bounds them per reconcile: a hung IG census ends at the budget (unknown,
+// never eligible) instead of holding c.mu, and a read after the budget is
+// not tried.
+func TestExecStrictCensusBudget(t *testing.T) {
+	s := strictSetup(t)
+	s.c.strictCensusBudget = 50 * time.Millisecond
+	s.routes.censusHangs = true
+	start := time.Now()
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("refresh held c.mu %v with a hung census, budget 50ms", took)
+	}
+	if cond, ok := s.condition(ExecStrictEligible); !ok || cond.Status != metav1.ConditionUnknown {
+		t.Fatalf("ExecStrictEligible %+v, want Unknown", cond)
+	}
+	if s.routes.class[bindingKey(s.b)] != "audit" {
+		t.Fatal("switched on an unread census")
+	}
+	// Past the budget, no read is tried.
+	s.c.mu.Lock()
+	s.c.strictCensusReads, s.c.strictCensusDeadline = nil, time.Now().Add(-time.Second)
+	reads := s.routes.censusReads
+	_, err := s.c.strictCensus(t.Context(), bindingKey(s.b), "p")
+	s.c.mu.Unlock()
+	if !errors.Is(err, errStrictCensusBudget) || s.routes.censusReads != reads {
+		t.Fatalf("after the budget: %v, reads %d", err, s.routes.censusReads-reads)
 	}
 }
