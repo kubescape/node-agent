@@ -2069,12 +2069,14 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 		// Strict from its first publication. A move toward Audit, none, a
 		// change of another section (a gate-Strict network policy) or of a
 		// sibling container's exec policy starts. A classification that is
-		// Unknown now is refused as at admission (kubelet retries): the
-		// configuration may have moved to Strict.
+		// Unknown now (an informer miss, the deadline) is admitted and
+		// reported: an Audit exec binding never blocks a start (OD-4(b)),
+		// and if the configuration did move to Strict, the next refresh's
+		// live switch moves the container (when it is eligible).
 		now := p.classify(ctx, req, deadline)
 		switch {
 		case now.Class == sandboxpolicy.PodUnknown:
-			return fmt.Errorf("start gate: container %s after its Audit exec bind: %v", ctr.GetName(), p.unknown(pod, now))
+			p.report(fmt.Errorf("start gate: container %s of pod %s admitted on its Audit exec route: %w", ctr.GetName(), podName(pod), p.unknown(pod, now)))
 		case now.Class == sandboxpolicy.PodSelected && !c.ContainerExecStrict && now.ContainerExecStrict && now.ConfigDigest != c.ConfigDigest:
 			why := "the container's exec class moved to Strict after its exec route was published Audit; the start is refused and retried Strict"
 			p.setStatus(pod, now, StateFaulted, why)

@@ -736,12 +736,15 @@ func (c *Controller) markClassChange(ctx context.Context, key string, b prepared
 // pending after markClassChange's retry is reported.
 func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b preparedExecBinding, exec ExecSectionResult, backendErr error) error {
 	rollback := c.execSwitches[key]
+	if rollback.rollbackPending {
+		// The fence keeps the child Strict over the Audit route: whatever
+		// plan came (one the switch does not cover included: two exec
+		// policies, a new root role), the rollback state below states it,
+		// never a kept Audit route.
+		markKeepsAuditRollback(backendErr)
+	}
 	if b.strictRefused {
-		if rollback.rollbackPending {
-			// The fence keeps the child Strict over the Audit route: the
-			// rollback state below states it, never a kept Audit route.
-			markKeepsAuditRollback(backendErr)
-		} else {
+		if !rollback.rollbackPending {
 			markKeepsAuditHistory(backendErr, b.strictCensus)
 		}
 		if metrics := c.options.ExecModeSwitchMetrics; metrics != nil && b.strictCensus != nil {

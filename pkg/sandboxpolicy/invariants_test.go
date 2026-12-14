@@ -645,6 +645,20 @@ func TestInvariants(t *testing.T) {
 			refresh(t, w)
 			return w
 		}},
+		{"to strict/rollback failed, then a second Strict exec policy", func(t *testing.T) *invWorld {
+			// Review round 4: no markStrictward (two exec policies), the
+			// fence still refuses as keeps-Audit while the rollback is
+			// pending: no kept Audit claim.
+			w, s := invStrict(t)
+			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 10
+			refresh(t, w)
+			checkInvariants(t, w)
+			s.routes.refuse = nil
+			createPolicy(t, s.client, execPolicy("exec-2", api.ModeEnforce), "uid-exec-2")
+			w.uids = append(w.uids, "uid-exec-2")
+			refresh(t, w)
+			return w
+		}},
 		{"to strict/pending twice", toStrict(func(s *strictCase) {
 			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
 		}, 2)},
@@ -745,7 +759,9 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		}
 		// R3/R4, Audit side, toward Strict: a last-good Audit claim only for
 		// a confirmed Audit route the fence does not keep Strict (rollback).
-		if strings.Contains(msg, "last-good Audit exec policy enforced") || strings.Contains(msg, "keep their last-good Audit exec policy") {
+		// Every wording: "... enforced", "keeps its ...", "keep their ...
+		// policy" and "... policies".
+		if strings.Contains(msg, "last-good Audit exec polic") {
 			if w.routes.class[key] != "audit" || sw.unknown || sw.rollbackPending || unconfirmed {
 				t.Errorf("R4: %s claims the last-good Audit route with route %q, unknown %v, rollback pending %v, unconfirmed %v: %q", uid, w.routes.class[key], sw.unknown, sw.rollbackPending, unconfirmed, msg)
 			}

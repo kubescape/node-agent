@@ -2530,9 +2530,12 @@ Selected pod with exec rules, `StartContainer`:
    retries, and the new container starts Strict. A change of another
    section (an enforce network policy that makes the pod gate-Strict) or of
    a sibling container's exec policy does not refuse the start. A
-   classification that is Unknown at this point is refused as at admission
-   (the configuration may have moved to Strict). No class change runs in
-   the NRI handler.
+   classification that is Unknown at this point (an informer miss, the
+   deadline) admits the container on its Audit route with an alert and an
+   error report: an Audit exec binding never blocks a start (OD-4(b)). If
+   the configuration did move to Strict, the next refresh's live switch
+   moves the container when it is eligible. No class change runs in the
+   NRI handler.
 
 A container of the pod that no exec policy selects (for example an init
 container under `containers: ["*"]`, or a sidecar outside the policy's

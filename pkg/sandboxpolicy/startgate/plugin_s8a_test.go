@@ -3,6 +3,7 @@ package startgate
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -515,6 +516,7 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 		execAudit bool
 		refused   bool
 		reason    string
+		alert     string
 	}{
 		{name: "audit to strict", from: execAt(false, false, 1), to: execAt(true, true, 2), execAudit: true, refused: true},
 		{name: "no move", from: execAt(false, false, 1), to: execAt(false, false, 1), execAudit: true},
@@ -529,8 +531,9 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 		// admission (a sibling's enforce exec policy does not make it so:
 		// TestClassifyExecStrict): no move, the start goes on.
 		{name: "exec strict before and after", from: execAt(true, true, 1), to: execAt(true, true, 2), execAudit: true},
-		// Unknown after the Audit bind is refused as at admission.
-		{name: "unknown after the bind", from: execAt(false, false, 1), to: brokenCls, execAudit: true, refused: true, reason: "cannot be classified"},
+		// Review round 4: Unknown after the Audit bind is admitted (an
+		// Audit binding never blocks, OD-4(b)) and alerted.
+		{name: "unknown after the bind", from: execAt(false, false, 1), to: brokenCls, execAudit: true, alert: AlertBrokenPolicy},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := &fakeGate{classes: []sandboxpolicy.PodClassification{tc.from, tc.to}, marks: [][]sandboxpolicy.PodSectionResult{ok()}, confs: conf(sandboxpolicy.PodSectionConfirmed, tc.from.Strict), fenceActive: true, bind: ExecBindResult{Confirmed: true, ExecAudit: tc.execAudit}}
@@ -544,6 +547,9 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 			}
 			if refused := err != nil && strings.Contains(err.Error(), reason); refused != tc.refused || !tc.refused && err != nil {
 				t.Fatalf("err = %v, want refused %v", err, tc.refused)
+			}
+			if tc.alert != "" && !slices.ContainsFunc(alerts, func(a Alert) bool { return a.Kind == tc.alert }) {
+				t.Fatalf("alerts %+v, want %s", alerts, tc.alert)
 			}
 			if n := g.count("BindExec"); n != 1 {
 				t.Fatalf("BindExec called %d times: %v", n, g.calls)
