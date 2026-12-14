@@ -214,8 +214,10 @@ func TestHeldEscapeCapabilities(t *testing.T) {
 		"drop ALL, add CAP_BPF":          {sc([]corev1.Capability{"CAP_BPF"}, []corev1.Capability{"ALL"}), []string{"gw: BPF"}},
 		"drop ALL, add SYS_ADMIN":        {sc([]corev1.Capability{"SYS_ADMIN"}, []corev1.Capability{"ALL"}), []string{"gw: SYS_ADMIN"}},
 		"drop ALL, add NET_RAW":          {sc([]corev1.Capability{"NET_RAW"}, []corev1.Capability{"ALL"}), []string{"gw: NET_RAW"}},
-		"add ALL":                        {sc([]corev1.Capability{"ALL"}, []corev1.Capability{"ALL"}), []string{"gw: NET_RAW", "gw: BPF", "gw: SYS_ADMIN"}},
-		"privileged":                     {&corev1.SecurityContext{Privileged: &yes, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}}, []string{"gw: NET_RAW", "gw: BPF", "gw: SYS_ADMIN"}},
+		"drop ALL, add NET_ADMIN":        {sc([]corev1.Capability{"NET_ADMIN"}, []corev1.Capability{"ALL"}), []string{"gw: NET_ADMIN"}},
+		"drop ALL, add CHOWN, FOWNER":    {sc([]corev1.Capability{"CHOWN", "FOWNER"}, []corev1.Capability{"ALL"}), nil},
+		"add ALL":                        {sc([]corev1.Capability{"ALL"}, []corev1.Capability{"ALL"}), []string{"gw: NET_RAW", "gw: NET_ADMIN", "gw: BPF", "gw: SYS_ADMIN"}},
+		"privileged":                     {&corev1.SecurityContext{Privileged: &yes, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}}, []string{"gw: NET_RAW", "gw: NET_ADMIN", "gw: BPF", "gw: SYS_ADMIN"}},
 	} {
 		pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "gw", SecurityContext: tc.sc}}}}
 		if got := heldEscapeCapabilities(pod); !slices.Equal(got, tc.want) {
@@ -231,6 +233,17 @@ func TestHeldEscapeCapabilities(t *testing.T) {
 	}}
 	if got := heldEscapeCapabilities(pod); !slices.Equal(got, []string{"init: NET_RAW", "debug: NET_RAW"}) {
 		t.Errorf("init and ephemeral: %v", got)
+	}
+	// A privileged init container that has finished still counts: its netfilter rules or BPF attachments can outlive it.
+	pod = &corev1.Pod{
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "sysctl", SecurityContext: &corev1.SecurityContext{Privileged: &yes}}},
+			Containers:     []corev1.Container{{Name: "gw", SecurityContext: dropAll}},
+		},
+		Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: "sysctl", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Reason: "Completed"}}}}},
+	}
+	if got := heldEscapeCapabilities(pod); !slices.Equal(got, []string{"sysctl: NET_RAW", "sysctl: NET_ADMIN", "sysctl: BPF", "sysctl: SYS_ADMIN"}) {
+		t.Errorf("finished privileged init container: %v", got)
 	}
 }
 

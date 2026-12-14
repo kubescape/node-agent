@@ -81,6 +81,10 @@ func TestMain(m *testing.M) {
 		runClient(spec)
 		return
 	}
+	if spec := os.Getenv(openEnv); spec != "" {
+		runOpen(spec)
+		return
+	}
 	os.Exit(m.Run())
 }
 

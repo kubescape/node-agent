@@ -276,6 +276,8 @@ type SandboxPolicyGatewayConfig struct {
 	HealthPort int `mapstructure:"sandboxPolicyGatewayHealthPort"`
 	// LookupSocket is the unix socket node-agent serves workload lookups on.
 	LookupSocket string `mapstructure:"sandboxPolicyGatewayLookupSocket"`
+	// ProcessorGID is the gateway processor's group: it may read the conns and bindings pins and use the lookup socket (0: root only).
+	ProcessorGID int `mapstructure:"sandboxPolicyGatewayProcessorGID"`
 	// TrustNamespace is the namespace of the sandbox-gateway-trust ConfigMap
 	// (empty: node-agent's own namespace).
 	TrustNamespace string `mapstructure:"sandboxPolicyGatewayTrustNamespace"`
@@ -332,6 +334,9 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 	}
 	if g.NetnsUpstream && (!filepath.IsAbs(g.NetnsLinkDir) || filepath.Clean(g.NetnsLinkDir) != g.NetnsLinkDir || g.NetnsLinkDir == "/") {
 		return fmt.Errorf("sandboxPolicyGatewayNetnsLinkDir must be a clean absolute path other than /, got %q", g.NetnsLinkDir)
+	}
+	if g.ProcessorGID < 0 || g.ProcessorGID > math.MaxInt32 {
+		return fmt.Errorf("sandboxPolicyGatewayProcessorGID must be a group id from 0 to %d, got %d", math.MaxInt32, g.ProcessorGID)
 	}
 	if g.LookupSocket != "" && (!filepath.IsAbs(g.LookupSocket) || filepath.Clean(g.LookupSocket) != g.LookupSocket) {
 		return fmt.Errorf("sandboxPolicyGatewayLookupSocket must be a clean absolute path, got %q", g.LookupSocket)
@@ -423,6 +428,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayListenPort", 18443)
 	viper.SetDefault("sandboxPolicyGatewayHealthPort", 18444)
 	viper.SetDefault("sandboxPolicyGatewayLookupSocket", "/run/kubescape-sandbox/lookup.sock")
+	viper.SetDefault("sandboxPolicyGatewayProcessorGID", 0)
 	viper.SetDefault("sandboxPolicyGatewayTrustNamespace", "")
 	// Registered so that AutomaticEnv reads them when the file omits them.
 	viper.SetDefault("sandboxPolicyGatewayProxyDeniedCIDRs", []string{})

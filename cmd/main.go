@@ -893,7 +893,7 @@ func newPprofServer(addr string) *http.Server {
 // options.
 func sandboxGatewayOptions(g config.SandboxPolicyGatewayConfig, answers *sandboxdns.Hook) sandboxintegration.GatewayOptions {
 	out := sandboxintegration.GatewayOptions{
-		Enabled: g.Enabled, ListenPort: g.ListenPort, HealthPort: g.HealthPort, LookupSocket: g.LookupSocket, TrustNamespace: g.TrustNamespace,
+		Enabled: g.Enabled, ListenPort: g.ListenPort, HealthPort: g.HealthPort, LookupSocket: g.LookupSocket, ProcessorGID: g.ProcessorGID, TrustNamespace: g.TrustNamespace,
 		ProxyDeniedCIDRs: g.ProxyDeniedCIDRs, IPv6: g.IPv6, DNSAnswers: answers,
 		Gate: httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
 	}

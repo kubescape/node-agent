@@ -91,13 +91,16 @@ func limitable(pod *corev1.Pod) bool {
 }
 
 // escapeCapabilities could take a gateway pod around its limit: raw and packet
-// sockets skip the cgroup socket hooks, and BPF or SYS_ADMIN can detach them.
-var escapeCapabilities = []string{"NET_RAW", "BPF", "SYS_ADMIN"}
+// sockets skip the cgroup socket hooks, BPF or SYS_ADMIN can detach them, and
+// NET_ADMIN on the host network can rewrite a checked destination (a DNAT rule)
+// that outlives the container.
+var escapeCapabilities = []string{"NET_RAW", "NET_ADMIN", "BPF", "SYS_ADMIN"}
 
 // heldEscapeCapabilities returns "<container>: <capability>" for each escape
-// capability a container of the pod could hold. A privileged container holds
-// all. NET_RAW is in the runtime's default set, so it is held unless dropped
-// (by name or ALL); BPF and SYS_ADMIN are not, so they are held only when
+// capability a container of the pod could hold, init containers included: what
+// one did before the limit was attached can outlive it. A privileged container
+// holds all. NET_RAW is in the runtime's default set, so it is held unless
+// dropped (by name or ALL); the others are not, so they are held only when
 // added (by name or ALL). Names compare case-insensitively, with or without
 // the CAP_ prefix.
 func heldEscapeCapabilities(pod *corev1.Pod) []string {

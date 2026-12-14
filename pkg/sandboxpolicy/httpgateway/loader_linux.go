@@ -39,6 +39,8 @@ type Options struct {
 	// Gateway6 is the IPv6 listener's address, on Gateway's port. The zero
 	// value refuses real IPv6 so that clients fall back to IPv4.
 	Gateway6 netip.Addr
+	// ProcessorGID may search PinDir and read the ProcessorMaps pins (0: root only).
+	ProcessorGID int
 }
 
 // staleMaps are pins an earlier version left that nothing reads any more.
@@ -116,6 +118,11 @@ func Load(opts Options) (*Redirect, error) {
 		return nil, fmt.Errorf("httpgateway: load collection: %w", err)
 	}
 	r := &Redirect{coll: coll, proxyLinks: map[uint64][]link.Link{}, pinDir: opts.PinDir, cgroupRoot: opts.CgroupRoot}
+	// Pins are created 0600, so this runs after every load.
+	if err := grantProcessor(opts.PinDir, opts.ProcessorGID); err != nil {
+		r.Close()
+		return nil, err
+	}
 	// Not ready until this process has written the limit once: a pinned map may hold a partial write.
 	r.limitFailed.Store(true)
 	if err := r.SetGateway(opts.Gateway, opts.Gateway6); err != nil {
