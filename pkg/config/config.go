@@ -460,6 +460,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyFileWriteActivity::maxFilesPerDirectory", 20)
 	viper.SetDefault("sandboxPolicyFileWriteActivity::maxContainersPerHour", 250)
 	viper.SetDefault("fullPathTracingEnabled", true)
+	// 0 keeps the trace_open gadget default. A registered key also lets the
+	// OPENEVENTSBUFFERBYTES environment variable set it without a config.json entry.
+	viper.SetDefault("openEventsBufferBytes", 0)
 	viper.SetDefault("initialDelay", 2*time.Minute)
 	viper.SetDefault("nodeProfileInterval", 10*time.Minute)
 	viper.SetDefault("maxDelaySeconds", 30)
