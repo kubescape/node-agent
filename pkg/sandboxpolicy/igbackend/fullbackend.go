@@ -47,8 +47,13 @@ type fullRecord struct {
 	revision, pendingRevision string
 	pending                   uint64
 	retiring                  bool
-	protocolFault             bool
-	pendingPolicies           []types.UID
+	// retryAt, retryDelay: when RetryRetired may next retry the stop of a
+	// retiring record, and the backoff after its last failure. Guarded by
+	// b.mu.
+	retryAt         time.Time
+	retryDelay      time.Duration
+	protocolFault   bool
+	pendingPolicies []types.UID
 	// pendingAudit: the pending plan is Audit only (the exec class it
 	// commits on the route).
 	pendingAudit bool
@@ -179,6 +184,8 @@ type FullBackend struct {
 	sequence           uint64
 	closed             bool
 	operationTimeout   time.Duration
+	// now is RetryRetired's clock; nil: time.Now.
+	now func() time.Time
 }
 
 var _ sandboxpolicy.Backend = (*FullBackend)(nil)
@@ -726,9 +733,14 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 	}
 	return nil
 }
-func (b *FullBackend) stop(ctx context.Context, _ identity, r *fullRecord) error {
+func (b *FullBackend) stop(ctx context.Context, _ identity, r *fullRecord) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, b.operationTimeout)
 	defer cancel()
+	defer func() {
+		if err != nil {
+			b.backoffRetired(r)
+		}
+	}()
 	if r.instance != nil || r.lease != nil {
 		if err := b.beforeNativeChange(ctx, r); err != nil {
 			return err
@@ -886,6 +898,86 @@ func (b *FullBackend) Withdraw(ctx context.Context, binding sandboxpolicy.Bindin
 		return sandboxpolicy.WithdrawResult{Committed: r.instance != nil && r.instance.Detached(), ProtectionUnconfirmed: true}, err
 	}
 	return sandboxpolicy.WithdrawResult{Committed: true}, nil
+}
+
+// Backoff of RetryRetired: the first retry after a failed stop waits
+// retiredRetryMin, each further failure doubles it up to retiredRetryMax.
+const (
+	retiredRetryMin = 10 * time.Second
+	retiredRetryMax = 5 * time.Minute
+)
+
+// backoffRetired delays RetryRetired's next stop of r after a failed stop
+// (by any caller, so a Withdraw and RetryRetired do not both stop it in one
+// reconcile). Runs with r.mu held, never under b.mu.
+func (b *FullBackend) backoffRetired(r *fullRecord) {
+	now := time.Now
+	if b.now != nil {
+		now = b.now
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r.retryDelay = min(max(2*r.retryDelay, retiredRetryMin), retiredRetryMax)
+	r.retryAt = now().Add(r.retryDelay)
+}
+
+// RetryRetired retries the stop of every retiring record with no attached
+// route left that still holds something: a lease whose Close failed (after
+// the instance stopped, or after a failed Prepare or Start in a Replace
+// that never committed), or an instance that reports it is detached. Such
+// a record keeps its reservation (FullBackendMaxBindings) until the stop
+// succeeds. The backend owns these records: they are retried also after
+// the caller forgot the binding (its container exited), with backoff per
+// record after any failed stop (backoffRetired). A retirement whose
+// instance is still attached (the stop failed before the route detached)
+// is never stopped here: the route is still live and its caller keeps it
+// as last-good, also while exec is held, so only the caller's next call
+// retries it. A record locked by another operation is skipped (that
+// operation stops it), and so is one whose binding's exec is held (held,
+// the caller's census check): its stop runs the native change guard,
+// which refences. Failures go to onError. Each stop is bounded by the
+// operation timeout.
+func (b *FullBackend) RetryRetired(ctx context.Context, held func(sandboxpolicy.Binding) bool) {
+	now := time.Now
+	if b.now != nil {
+		now = b.now
+	}
+	type due struct {
+		k identity
+		r *fullRecord
+	}
+	var list []due
+	// retiring and instance are guarded by r.mu: checked once it is held.
+	b.mu.Lock()
+	if !b.closed {
+		at := now()
+		for k, r := range b.records {
+			if !at.Before(r.retryAt) {
+				list = append(list, due{k, r})
+			}
+		}
+	}
+	b.mu.Unlock()
+	for _, d := range list {
+		if !d.r.mu.TryLock() {
+			continue
+		}
+		b.mu.Lock()
+		current := !b.closed && b.records[d.k] == d.r
+		b.mu.Unlock()
+		// No attached route left: a lease only (the instance stopped, or
+		// never started), or an instance that reports it is detached.
+		attached := d.r.instance != nil && !d.r.instance.Detached()
+		if !current || !d.r.retiring || attached || (d.r.instance == nil && d.r.lease == nil) || (held != nil && held(d.r.binding)) {
+			d.r.mu.Unlock()
+			continue
+		}
+		err := b.stop(ctx, d.k, d.r)
+		b.unlockRecord(d.k, d.r)
+		if err != nil && b.onError != nil {
+			b.onError(fmt.Errorf("exec binding %s: stop of the withdrawn route: %w", d.r.binding.ContainerID, err))
+		}
+	}
 }
 
 func (b *FullBackend) Close(ctx context.Context) error {

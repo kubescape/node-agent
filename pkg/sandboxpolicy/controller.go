@@ -1755,6 +1755,18 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			c.holdCommitted(key, current, execOut)
 		}
 	}
+	// A pending exec cleanup of a WithdrawExec whose binding no caller
+	// replaces or withdraws again (an exec-only held withdrawal, a route
+	// with no plan left) has no other retry. After the binding calls, so
+	// a cleanup one of them finished is not reported as pending.
+	// A binding whose exec is held (the census, node-wide or of its pod,
+	// was not committed) gets no exec change from the sweep either.
+	if sections, ok := c.backend.(execSections); ok {
+		heldExec := func(b Binding) bool { return census != nil || held[b.PodUID] != nil }
+		if err := sections.RetryExecCleanups(ctx, heldExec); err != nil {
+			failures = append(failures, err)
+		}
+	}
 	c.failedBindings = failedBindings
 	c.plansComplete.Store(complete)
 	for key := range c.supersededOff {
@@ -2427,10 +2439,11 @@ func (c *Controller) withdrawHoldingExec(ctx context.Context, old installed, cen
 	if old.execWithdrawPending {
 		// The route went with the gate; its fence step did not: the
 		// tombstone retries it (withdrawSealed) once the census allows.
-		// Not fenceOnly: the gate's exec withdrawal may have left a
-		// cleanup error (WithdrawExec keeps none pending), and this hold
-		// never called exec, so the tombstone's backend Withdraw retries
-		// that cleanup, also after the container exits.
+		// Not fenceOnly: a cleanup error of the gate's exec withdrawal
+		// stays pending in the section backend (execCleanup), which
+		// refuses this held withdrawal while it is; the tombstone's
+		// backend Withdraw still retries any exec cleanup, also after the
+		// container exits.
 		old.fenceWithdrawPending, old.execWithdrawPending = true, false
 		err = errors.Join(err, errExecWithdrawPending)
 	}
@@ -2837,6 +2850,12 @@ func (c *Controller) withdrawDisabled(ctx context.Context) error {
 		}
 		retained.Revision = digest(retained.Policies)
 		failures = append(failures, c.replace(ctx, old.binding, retained, nil))
+	}
+	// After the binding calls, as in reconcile. This path takes no census:
+	// with the exec fence active every binding's exec counts as held.
+	if sections, ok := c.backend.(execSections); ok {
+		fenced := c.options.ExecFence != nil
+		failures = append(failures, sections.RetryExecCleanups(ctx, func(Binding) bool { return fenced }))
 	}
 	return errors.Join(failures...)
 }

@@ -839,6 +839,10 @@ func TestExecHoldRetriesUnconfirmedWithdrawal(t *testing.T) {
 	strict.Spec.Mode = api.ModeEnforce
 	updatePolicy(t, client, strict)
 	execBackend.withdrawUnconfirmed = true
+	// The pending cleanup (SUB-10632) is also retried by the binding's
+	// Replace (it keeps a network section): at least one withdrawal per
+	// refresh.
+	prev := 0
 	for i := 0; i < 2; i++ {
 		if err := c.Refresh(t.Context(), readBindings(b)); err == nil {
 			t.Fatalf("refresh %d: unconfirmed withdrawal not reported", i)
@@ -846,9 +850,10 @@ func TestExecHoldRetriesUnconfirmedWithdrawal(t *testing.T) {
 		if h := c.execHolds[key]; len(probe.removed) != 0 || !h.fencePending || !h.withdrawUnconfirmed {
 			t.Fatalf("refresh %d: fence set Off on an unconfirmed withdrawal, or not retried: removed %v, hold %+v", i, probe.removed, h)
 		}
-		if execBackend.withdrawals != i+1 {
+		if execBackend.withdrawals <= prev {
 			t.Fatalf("refresh %d: unconfirmed withdrawal not retried: exec withdrawals %d", i, execBackend.withdrawals)
 		}
+		prev = execBackend.withdrawals
 	}
 	execBackend.withdrawUnconfirmed = false
 	err := c.Refresh(t.Context(), readBindings(b))
@@ -859,10 +864,10 @@ func TestExecHoldRetriesUnconfirmedWithdrawal(t *testing.T) {
 	if h := c.execHolds[key]; !slices.Equal(probe.removed, []string{b.ContainerID}) || h.fencePending || h.withdrawUnconfirmed {
 		t.Fatalf("fence not set Off after a confirmed withdrawal: removed %v, hold %+v", probe.removed, h)
 	}
-	if execBackend.withdrawals != 3 || network.withdrawals != 0 {
-		t.Fatalf("exec withdrawals %d (want 3), network withdrawals %d", execBackend.withdrawals, network.withdrawals)
+	if execBackend.withdrawals != prev+1 || network.withdrawals != 0 {
+		t.Fatalf("exec withdrawals %d (want %d), network withdrawals %d", execBackend.withdrawals, prev+1, network.withdrawals)
 	}
-	if err := c.Refresh(t.Context(), readBindings(b)); !errors.As(err, &refused) || execBackend.withdrawals != 3 || len(probe.removed) != 1 {
+	if err := c.Refresh(t.Context(), readBindings(b)); !errors.As(err, &refused) || execBackend.withdrawals != prev+1 || len(probe.removed) != 1 {
 		t.Fatalf("settled hold retried again: %v, exec withdrawals %d, removed %v", err, execBackend.withdrawals, probe.removed)
 	}
 }
@@ -1004,5 +1009,111 @@ func TestExecHoldSourcesZeroRulesNoUnboundedHold(t *testing.T) {
 				t.Fatalf("hold still active after hours: %+v", h)
 			}
 		})
+	}
+}
+
+// An exec-only held withdrawal that commits with a cleanup error drops the
+// binding and sets the fence child Off (confirmed); the next reconcile
+// retries the cleanup (RetryExecCleanups), once, without a tombstone that
+// would retire the binding or stand in front of the fence (SUB-10632).
+func TestExecHoldExecOnlyCleanupErrorIsRetried(t *testing.T) {
+	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeAudit))
+	probe.requireOff, probe.inherited = true, true
+	c.options.ExecHoldGrace = time.Minute
+	b := binding()
+	key := bindingKey(b)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
+	execBackend.withdrawPostCommit = true
+	var refused *BindingRefusedError
+	if err := c.Refresh(t.Context(), discover(b)); !errors.As(err, &refused) || refused.Reason != ExecHoldModeChange {
+		t.Fatalf("held withdrawal: %v", err)
+	}
+	if _, owned := c.active[key]; owned || len(c.withdrawals) != 0 {
+		t.Fatalf("binding kept or tombstoned: %+v %+v", c.active[key], c.withdrawals)
+	}
+	if execBackend.withdrawals != 1 || !slices.Equal(probe.removed, []string{b.ContainerID}) {
+		t.Fatalf("exec withdrawals %d, fence Off %v", execBackend.withdrawals, probe.removed)
+	}
+	execBackend.withdrawPostCommit = false
+	for i, want := range []int{2, 2, 2} {
+		if err := c.Refresh(t.Context(), discover(b)); !errors.As(err, &refused) || refused.Reason != ExecHoldModeChange {
+			t.Fatalf("refresh %d: %v", i, err)
+		}
+		if execBackend.withdrawals != want || len(probe.removed) != 1 {
+			t.Fatalf("refresh %d: exec withdrawals %d (want %d), fence Off %v", i, execBackend.withdrawals, want, probe.removed)
+		}
+	}
+}
+
+// An exec-only held withdrawal whose cleanup keeps failing: the pending
+// cleanup is retried while the container runs, also once no policy selects
+// it (it leaves the snapshot, but its cgroup is live), kept but not
+// withdrawn when the snapshot cannot be read (no census: exec held), and
+// dropped only once its cgroup is proven gone
+// (SetExecCleanupGone, which needs no start gate), so it does not fail every
+// reconcile for the life of the node (SUB-10632 review rounds at e78ac356,
+// 47d64f2a and 9c9fcb7c).
+func TestExecHoldExecOnlyCleanupDroppedOnExit(t *testing.T) {
+	c, probe, execBackend, _, _, _, client := sectionFenceSetup(t, execPolicy("exec", api.ModeAudit))
+	probe.requireOff, probe.inherited = true, true
+	c.options.ExecHoldGrace = time.Minute
+	b := binding()
+	sections := c.backend.(*SectionBackend)
+	exited := false
+	sections.SetExecCleanupGone(func(gone Binding) bool { return exited && gone.CgroupID == b.CgroupID })
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	deletePolicy(t, client, "exec")
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	createPolicy(t, client, execPolicy("exec", api.ModeEnforce), "exec-2")
+	execBackend.withdrawPostCommit = true
+	_ = c.Refresh(t.Context(), discover(b))
+	_ = c.Refresh(t.Context(), discover(b))
+	err := c.Refresh(t.Context(), discover(b))
+	if err == nil || !strings.Contains(err.Error(), "container "+b.ContainerID+": cleanup of the withdrawn exec route") {
+		t.Fatalf("failing cleanup not reported with its container: %v", err)
+	}
+	if len(sections.execCleanups) != 1 {
+		t.Fatalf("cleanup not pending: %+v", sections.execCleanups)
+	}
+	// No policy selects the running container any more: it leaves the
+	// snapshot, but its cgroup is live, so the cleanup is still retried.
+	deletePolicy(t, client, "exec")
+	for i := 0; i < 2; i++ {
+		withdrawals := execBackend.withdrawals
+		if err := c.Refresh(t.Context(), discover()); err == nil || execBackend.withdrawals != withdrawals+1 || len(sections.execCleanups) != 1 {
+			t.Fatalf("unselected refresh %d: %v, %d -> %d exec withdrawals, cleanups %+v", i, err, withdrawals, execBackend.withdrawals, sections.execCleanups)
+		}
+	}
+	// The snapshot cannot be read (withdrawDisabled, which takes no fence
+	// census, so exec counts as held): nothing is dropped or withdrawn.
+	withdrawals := execBackend.withdrawals
+	if err := c.Refresh(t.Context(), func(context.Context, func(Binding) bool) ([]Binding, error) {
+		return nil, errors.New("bindings unavailable")
+	}); err == nil || !strings.Contains(err.Error(), "pending (exec held)") {
+		t.Fatalf("snapshot error: cleanup not reported held: %v", err)
+	}
+	if len(sections.execCleanups) != 1 || execBackend.withdrawals != withdrawals {
+		t.Fatalf("snapshot error: %d -> %d exec withdrawals, cleanups %+v", withdrawals, execBackend.withdrawals, sections.execCleanups)
+	}
+	exited = true
+	withdrawals = execBackend.withdrawals
+	for i := 0; i < 2; i++ {
+		if err := c.Refresh(t.Context(), discover()); err != nil {
+			t.Fatalf("refresh %d after exit: %v", i, err)
+		}
+	}
+	if len(sections.execCleanups) != 0 || len(sections.active) != 0 || execBackend.withdrawals != withdrawals {
+		t.Fatalf("gone container kept: cleanups %+v, active %+v, %d -> %d exec withdrawals", sections.execCleanups, sections.active, withdrawals, execBackend.withdrawals)
 	}
 }

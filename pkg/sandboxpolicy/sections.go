@@ -43,6 +43,17 @@ type SectionBackend struct {
 	exec     Backend
 	sections []*section
 	active   map[string]sectionPlans
+	// execCleanups: bindings whose WithdrawExec committed with a cleanup
+	// error. RetryExecCleanups retries each one whose entry in active still
+	// has the cleanup pending and no exec plan, and drops every other one:
+	// a later Replace or Withdraw of the binding retries it or runs a new
+	// plan.
+	execCleanups map[string]execCleanup
+	// cgroupGone proves a cgroup no longer exists (SetCgroupGone; nil: no
+	// proof); bindingGone proves a binding's container cgroup no longer
+	// exists (SetExecCleanupGone; nil: no proof). Guarded by mu.
+	cgroupGone  func(cgroup uint64) bool
+	bindingGone func(Binding) bool
 	// prepareMu guards section.prepared.
 	prepareMu sync.Mutex
 	// watermark is the cgroup-ID watermark (SetCgroupWatermark; 0: none).
@@ -57,6 +68,29 @@ func (s *SectionBackend) clock() time.Time {
 		return s.now()
 	}
 	return time.Now()
+}
+
+// execCleanup is a pending exec cleanup of a WithdrawExec. touched: a
+// Replace or Withdraw of the binding ran or was held since the last
+// RetryExecCleanups, which skips it once: a call that runs exec retries
+// the cleanup itself (or commits an exec plan, which drops the entry), and
+// a held call means exec must not change (only the exec fence's steps
+// withdraw it while the census is not Off).
+type execCleanup struct {
+	binding Binding
+	touched bool
+}
+
+// touchExecCleanup marks the binding's pending exec cleanup as owned by a
+// call for this refresh (see execCleanup). The entry stays until the sweep
+// sees the cleanup finished or an exec plan committed, so a call that does
+// not commit leaves it to the sweep once the binding gets no more calls.
+// Runs under mu.
+func (s *SectionBackend) touchExecCleanup(k string) {
+	if e, ok := s.execCleanups[k]; ok {
+		e.touched = true
+		s.execCleanups[k] = e
+	}
 }
 
 // section is one section backend next to exec.
@@ -574,12 +608,26 @@ func (s *SectionBackend) SetNRIDisconnected(epoch uint64) {
 
 // SetCgroupGone sets the cgroup-gone proof in every section with a pod gate
 // (PodGate.SetCgroupGone).
+// RetryExecCleanups uses it too: a pending exec cleanup of a container
+// whose cgroup is proven gone is dropped.
 func (s *SectionBackend) SetCgroupGone(gone func(cgroup uint64) bool) {
+	s.mu.Lock()
+	s.cgroupGone = gone
+	s.mu.Unlock()
 	for _, sec := range s.sections {
 		if gate, ok := sec.backend.(PodGate); ok {
 			gate.SetCgroupGone(gone)
 		}
 	}
+}
+
+// SetExecCleanupGone sets the proof, by binding, that a container's cgroup
+// no longer exists, for RetryExecCleanups only (not the pod gates). It
+// works without the start gate, which wires SetCgroupGone.
+func (s *SectionBackend) SetExecCleanupGone(gone func(Binding) bool) {
+	s.mu.Lock()
+	s.bindingGone = gone
+	s.mu.Unlock()
 }
 
 // UnmarkPod removes the pod's start gate binding from every available
@@ -915,6 +963,7 @@ func (s *SectionBackend) replace(ctx context.Context, binding Binding, plan Plan
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := bindingKey(binding)
+	s.touchExecCleanup(k) // every Replace runs exec or holds it
 	old := s.withFailing(k, s.normalize(s.active[k]))
 	want := s.split(plan)
 	// A partial commit (revision "") stays unconfirmed until a Replace
@@ -1115,6 +1164,7 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := bindingKey(binding)
+	s.touchExecCleanup(k) // an attempt, also when it does not commit
 	r, err := s.exec.Withdraw(ctx, binding)
 	if !r.Committed {
 		if err == nil {
@@ -1122,22 +1172,127 @@ func (s *SectionBackend) WithdrawExec(ctx context.Context, binding Binding) (Wit
 		}
 		return r, err
 	}
-	// shortcut: a cleanup error of this withdrawal is not kept pending
-	// (execCleanup). Only the controller's replaceExec gate retries it
-	// (execWithdrawPending, set by withdrawManagedFence). The exec hold
-	// (withdrawHeldExec) retries an unconfirmed withdrawal, not a cleanup
-	// error, and a caller that drops the binding retries nothing; a pending
-	// exec cleanup for every caller is SUB-10632.
-	if old, exists := s.active[k]; exists {
-		old = s.normalize(old)
-		if old.execOnly() {
-			delete(s.active, k)
-		} else {
-			old.exec, old.revision, old.execMappingsNotEnforceable = Plan{}, "", false
-			s.active[k] = old
+	// A cleanup error stays pending (execCleanup): the binding's next
+	// Replace or Withdraw retries it, Attest refuses until then, and
+	// RetryExecCleanups retries it when the caller drops the binding.
+	old, exists := s.active[k]
+	old = s.normalize(old)
+	switch {
+	case err != nil:
+		old.exec, old.revision, old.execMappingsNotEnforceable, old.execCleanup = Plan{}, "", false, true
+		s.active[k] = old
+		if s.execCleanups == nil {
+			s.execCleanups = map[string]execCleanup{}
 		}
+		s.execCleanups[k] = execCleanup{binding: binding, touched: true}
+	case !exists:
+	case old.execOnly():
+		delete(s.active, k)
+	default:
+		old.exec, old.revision, old.execMappingsNotEnforceable, old.execCleanup = Plan{}, "", false, false
+		s.active[k] = old
 	}
 	return r, err
+}
+
+// execCleanupGone: a proof says the binding's container cgroup is gone.
+// Runs under mu.
+func (s *SectionBackend) execCleanupGone(b Binding) bool {
+	if s.bindingGone != nil && s.bindingGone(b) {
+		return true
+	}
+	return s.cgroupGone != nil && b.CgroupID != 0 && s.cgroupGone(b.CgroupID)
+}
+
+// RetryExecCleanups retries the exec cleanup of each binding whose
+// WithdrawExec committed with a cleanup error and that still has it pending
+// with no exec plan. It never withdraws a binding that runs an exec plan:
+// that entry is dropped, as is one whose cleanup a Replace or Withdraw
+// finished. A binding that another call ran or held since the last
+// RetryExecCleanups is skipped once, reported as pending; one still
+// pending after a failed retry stays until its container's cgroup is
+// proven gone (SetExecCleanupGone or SetCgroupGone): then the entry is
+// dropped without a retry, as is an exec-only record, so a cleanup that
+// never succeeds does not fail every reconcile for the life of the node;
+// an exec backend that is a RetiredRetrier keeps retrying its own record
+// (RetryRetired, called at the end of every sweep). A container that is
+// only unselected (no policy, no hold) is not gone: it keeps being
+// retried. Without a proof nothing is dropped.
+//
+// held reports a binding whose exec must not change this reconcile (its
+// exec fence census was not committed; nil: none): its entry is reported
+// as pending and not retried, and the exec backend's own retry
+// (RetiredRetrier) skips its record too.
+func (s *SectionBackend) RetryExecCleanups(ctx context.Context, held func(Binding) bool) error {
+	if held == nil {
+		held = func(Binding) bool { return false }
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var errs []error
+	for k, pending := range s.execCleanups {
+		plans, ok := s.active[k]
+		if !ok || !plans.execCleanup || plans.exec.Revision != "" {
+			delete(s.execCleanups, k)
+			continue
+		}
+		if s.execCleanupGone(pending.binding) {
+			// The exec backend's record of the gone container is its own
+			// to retry (RetiredRetrier, below); one with other sections
+			// stays: the controller's Withdraw of the gone binding retries
+			// it.
+			delete(s.execCleanups, k)
+			if plans = s.normalize(plans); plans.execOnly() {
+				delete(s.active, k)
+			}
+			continue
+		}
+		if held(pending.binding) {
+			// The call this sweep follows was held too: it counts as the
+			// skip, so the first unheld sweep retries.
+			pending.touched = false
+			s.execCleanups[k] = pending
+			errs = append(errs, fmt.Errorf("exec section: container %s: cleanup of the withdrawn exec route is pending (exec held)", pending.binding.ContainerID))
+			continue
+		}
+		if pending.touched {
+			pending.touched = false
+			s.execCleanups[k] = pending
+			errs = append(errs, fmt.Errorf("exec section: container %s: cleanup of the withdrawn exec route is pending", pending.binding.ContainerID))
+			continue
+		}
+		r, err := s.exec.Withdraw(ctx, pending.binding)
+		if r.Committed && err == nil {
+			delete(s.execCleanups, k)
+			plans = s.normalize(plans)
+			plans.execCleanup = false
+			if plans.execOnly() {
+				delete(s.active, k)
+			} else {
+				s.active[k] = plans
+			}
+			continue
+		}
+		if err == nil {
+			err = fmt.Errorf("withdraw not committed")
+		}
+		errs = append(errs, fmt.Errorf("exec section: container %s: cleanup of the withdrawn exec route: %w", pending.binding.ContainerID, err))
+	}
+	if r, ok := s.exec.(RetiredRetrier); ok {
+		r.RetryRetired(ctx, held)
+	}
+	return errors.Join(errs...)
+}
+
+// RetiredRetrier is an exec backend that owns the retry of its withdrawn
+// records whose cleanup failed (igbackend.FullBackend: a record with no
+// attached route left, such as a lease whose Close failed, keeps its
+// reservation until its stop succeeds), also after the section
+// backend forgot the binding. RetryExecCleanups calls it once per sweep,
+// with the sweep's held check: a record of a held binding is not stopped.
+// It reports its own failures.
+type RetiredRetrier interface {
+	RetryRetired(ctx context.Context, held func(Binding) bool)
 }
 
 func (s *SectionBackend) Withdraw(ctx context.Context, binding Binding) (WithdrawResult, error) {
@@ -1158,6 +1313,7 @@ func (s *SectionBackend) withdraw(ctx context.Context, binding Binding, held err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := bindingKey(binding)
+	s.touchExecCleanup(k) // runs exec, holds it, or the binding has no exec state
 	old := s.withFailing(k, s.normalize(s.active[k]))
 	if old.execOnly() {
 		s.track(k, make([]bool, len(s.sections))) // no section is involved

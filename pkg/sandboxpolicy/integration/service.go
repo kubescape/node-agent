@@ -540,6 +540,9 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	if err != nil {
 		return nil, errors.Join(err, s.cleanupAfterProduct(ctx, full))
 	}
+	// A pending exec cleanup of an exited container is dropped, also with
+	// the start gate off (SetCgroupGone needs it).
+	sections.SetExecCleanupGone(execCleanupGone(filepath.Join(host.HostRoot, "sys/fs/cgroup"), fdStat, walkCgroupIDs))
 	s.backend = sections.WithNetwork(network, networkUnavailable).WithFile(file, fileUnavailable)
 	s.Controller, err = sandboxpolicy.NewController(options.Dynamic, s.backend, options.Sources, readinessWriter{inner: s.startGateWriter(engineStatusWriter(engine, statusWriter)), observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}, sandboxpolicy.Options{Node: api.NodeReference{Name: node.Name, UID: node.UID}, AgentNamespace: options.AgentNamespace, File: fileNode, EnforcementUnavailable: lsmUnavailable, KernelRuntime: igbackend.SectionKernelRuntime(canaries), HooksUnproven: igbackend.SectionHooksUnproven(canaries), HTTPStatus: s.httpStatus, ExecFence: controllerFence, ExecRestartFence: execFenceGate().Active, ExecHoldGrace: options.ExecHoldGrace, ExecModeSwitchMetrics: switchMetrics(options.Metrics)})
 	if err != nil {
