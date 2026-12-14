@@ -36,6 +36,10 @@ type invWorld struct {
 	// terminal: the binding ended; nothing is retried, so no switch reason
 	// or state may claim a retry (R7: the status claims nothing false).
 	terminal bool
+	// terminalUnknown: the binding ended while a switch's outcome was
+	// unknown: the route may run Audit, so the status says so and claims
+	// neither Ready nor a retained last-good binding (R3, R4).
+	terminalUnknown bool
 	// client: the policy store (cells that edit a policy mid-way).
 	client *fake.FakeDynamicClient
 }
@@ -382,6 +386,55 @@ func TestInvariants(t *testing.T) {
 			w.terminal = true
 			return w
 		}},
+		// IG #80: after an undecidable revise IG latches the session
+		// withdrawn, so the resume is terminal. The route may still run
+		// Audit (the fence's maybeAudit stays), whether the terminal
+		// binding's Check fails (the kernel moved) or passes (the route
+		// read back equals the last-good Strict tuple).
+		{"switch/unknown, then terminal", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			refresh(t, w)
+			s.routes.refuse, s.routes.refuseUnconfirmed = &ExecBindingTerminalError{Err: errors.New("shared binding withdrawn")}, true
+			refresh(t, w)
+			w.terminalUnknown = true
+			return w
+		}},
+		{"switch/unknown, then terminal, check passes", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			refresh(t, w)
+			s.routes.refuse = &ExecBindingTerminalError{Err: errors.New("shared binding withdrawn")}
+			refresh(t, w)
+			refresh(t, w)
+			w.terminalUnknown = true
+			return w
+		}},
+		// The latched unknown outcome is reported at once: IG publishes
+		// nothing more, so nothing is finalized at the next refresh.
+		{"switch/unknown, latched", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			// As FullBackend returns it: the engine's latched error and
+			// the record's pending publication.
+			s.routes.refuse = errors.Join(fmt.Errorf("revise: publication outcome unknown: %w", ErrPublicationLatched), &PublicationLatchedError{Generation: 2})
+			refresh(t, w)
+			w.terminalUnknown = true
+			return w
+		}},
+		// After the end, a Strict edit is refused by the fence (the route
+		// may be Audit): the binding stays ended, restart required.
+		{"switch/unknown, then terminal, then a Strict edit", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			refresh(t, w)
+			s.routes.refuse = &ExecBindingTerminalError{Err: errors.New("shared binding withdrawn")}
+			refresh(t, w)
+			updatePolicy(t, s.client, execPolicy("exec", api.ModeEnforce))
+			s.fence.replaceErrors = map[string]error{bindingKey(binding()): &ExecKeepsAuditError{}}
+			refresh(t, w)
+			w.terminalUnknown = true
+			return w
+		}},
 		{"switch/unknown, then a Strict edit", func(t *testing.T) *invWorld {
 			w, s := invSwitch(t)
 			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
@@ -598,13 +651,13 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		// R3.
 		if ready.Status == metav1.ConditionTrue && w.fence != nil {
 			move := w.fence.lastMove[key]
-			if (move != nil && !errors.As(move, new(*ExecFenceWeakenPendingError))) || sw.unknown || unconfirmed {
+			if (move != nil && !errors.As(move, new(*ExecFenceWeakenPendingError))) || sw.unknown || unconfirmed || w.mayBeAudit(key) && !sw.weakenPending {
 				t.Errorf("R3: %s Ready with last fence step %v, unknown %v, unconfirmed %v", uid, move, sw.unknown, unconfirmed)
 			}
 		}
 		// R4, every Strict claim (strictClaimPhrases, message and error):
 		// only for a confirmed Strict route of this agent.
-		confirmed := installed && w.routes.class[key] == "strict" && !held && !sw.mayBeAudit() && !unconfirmed &&
+		confirmed := installed && w.routes.class[key] == "strict" && !held && !sw.mayBeAudit() && !w.mayBeAudit(key) && !unconfirmed &&
 			(w.fence == nil || !w.fence.unknown && !w.fence.unowned)
 		for _, phrase := range strictClaimPhrases {
 			if !confirmed && (strings.Contains(msg, phrase) || strings.Contains(report.Status.Error, phrase)) {
@@ -633,6 +686,17 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		}
 		if w.terminalWeaken && (ready.Status == metav1.ConditionTrue || strings.Contains(msg, "exec policy is enforced") || !strings.Contains(msg, "before the exec restart fence weakened the child")) {
 			t.Errorf("R3/R7: %s binding ended with the weaken pending: %s %s %q", uid, ready.Status, ready.Reason, msg)
+		}
+		// R4: an ended binding whose route may be Audit says so, and never
+		// claims Ready or the retained last-good bindings.
+		if w.terminalUnknown && w.mayBeAudit(key) && (ready.Status == metav1.ConditionTrue || ready.Reason != ExecModeSwitchRestartRequired && ready.Reason != "ProtectionUnconfirmed" ||
+			!strings.Contains(msg, execEndedMayBeAuditPhrase) || strings.Contains(msg, "retaining existing last-good") || strings.Contains(msg, "retried at the next refresh") ||
+			strings.Contains(msg, "finalized at the next refresh") || strings.Contains(msg, "edit the policy back to Audit")) {
+			t.Errorf("R4: %s ended while the route may be Audit: %s %s %q", uid, ready.Status, ready.Reason, msg)
+		}
+		if w.terminalUnknown && (strings.Contains(report.Status.Error, "finalized at the next refresh") || strings.Contains(report.Status.Error, "requires finalization") ||
+			strings.Contains(report.Status.Error, "edit the policy back to Audit")) {
+			t.Errorf("R4: %s ended while the route may be Audit, but status.error promises finalization: %q", uid, report.Status.Error)
 		}
 		if w.terminal && (strings.HasPrefix(ready.Reason, "ExecModeSwitch") || strings.Contains(msg, "retried at the next refresh")) {
 			t.Errorf("R7: %s ended binding claims a retried switch: %s %q", uid, ready.Reason, msg)

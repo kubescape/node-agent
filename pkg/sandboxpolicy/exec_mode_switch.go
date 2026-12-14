@@ -105,9 +105,11 @@ type execSwitch struct {
 	// refresh retries the fence step.
 	weakenPending bool
 	// ended: the binding ended (ExecBindingTerminalError) with the weaken
-	// pending. The fence weaken attests the live route first, which IG
-	// withdrew, so the child stays Strict until the container restarts; the
-	// state stays (until the binding goes) and is reported, never "enforced".
+	// pending, or while unknown. The fence weaken attests the live route
+	// first, which IG withdrew, so the child stays Strict until the
+	// container restarts; an unknown outcome's route may run Audit until
+	// then. The state stays (until the binding goes) and is reported,
+	// never "enforced" or the last-good bindings.
 	ended bool
 	// weakenCounted: weaken_pending was counted (once per switch).
 	weakenCounted bool
@@ -146,6 +148,9 @@ const (
 	routeUnconfirmed = "unconfirmed"
 	// routeEnded marks a binding that ended with the weaken pending.
 	routeEnded = "ended"
+	// routeEndedUnknown marks a binding that ended while a switch's outcome
+	// was unknown: the route IG keeps may be Audit or Strict.
+	routeEndedUnknown = "ended-unknown"
 	// routeStrictEdit marks an unknown outcome under an edit back to Strict.
 	routeStrictEdit = "strict-edit"
 )
@@ -171,6 +176,10 @@ var strictClaimPhrases = []string{
 // harness checks it.
 const auditClaimPhrase = "the Audit exec policy is enforced"
 
+// execEndedMayBeAuditPhrase: the claim of a binding that ended while its
+// route may be Audit (the invariant harness checks it, R4).
+const execEndedMayBeAuditPhrase = "the exec route may be Audit and protection is unconfirmed until the container restarts"
+
 // switchRoutes orders the route variants of one reason in the message.
 var switchRouteOrder = []string{"", routeHeld, routeUnconfirmed}
 
@@ -193,6 +202,9 @@ func (e *execModeSwitchState) Error() string {
 	case ExecModeSwitchInterrupted:
 		return execSwitchInterruptedMessage
 	case ExecModeSwitchRestartRequired:
+		if e.route == routeEndedUnknown {
+			return execSwitchEndedUnknownMessage
+		}
 		return execSwitchEndedMessage
 	case ExecModeSwitchDraining:
 		return execSwitchMessages[ExecModeSwitchDraining][e.route]
@@ -213,6 +225,27 @@ func (e *execModeSwitchState) Error() string {
 // refresh (resumed, or aborted when superseded).
 var ErrPublicationPending = errors.New("publication outcome unknown, finalized at the next refresh")
 
+// ErrPublicationLatched marks a pending publication whose outcome is
+// unknown and that can never be finalized: the engine publishes nothing more
+// on the binding (IG latches its session after an undecidable revision), so
+// the next refresh ends the binding and only a container restart resolves
+// it. Joined with ErrPublicationPending.
+var ErrPublicationLatched = errors.New("the engine publishes nothing more on this binding; a container restart resolves the outcome")
+
+// PublicationLatchedError is the pending publication of a binding whose
+// outcome is unknown and never finalized (ErrPublicationLatched): it is
+// ErrPublicationPending for callers (errors.Is), without that error's
+// "finalized at the next refresh" text, which would contradict the status.
+type PublicationLatchedError struct{ Generation uint64 }
+
+func (e *PublicationLatchedError) Error() string {
+	return fmt.Sprintf("full publication %d: outcome unknown, never finalized: %v", e.Generation, ErrPublicationLatched)
+}
+
+func (e *PublicationLatchedError) Is(target error) bool {
+	return target == ErrPublicationPending || target == ErrPublicationLatched
+}
+
 const (
 	execSwitchInterruptedMessage            = "exec restart fence is still Strict for this container and this agent cannot change it; restart the container to apply Audit"
 	execSwitchDrainingMessage               = "switching exec from Strict to Audit: execs of the old revision were still in flight; last-good Strict exec policy enforced, retried at the next refresh"
@@ -220,6 +253,7 @@ const (
 	execSwitchUnsupportedUnconfirmedMessage = "this node's exec engine cannot switch a running container from Strict to Audit; no Strict exec policy of this agent is confirmed for it (see the refusal); restart the container to apply Audit"
 	execSwitchUnknownMessage                = "switching exec from Strict to Audit: the publication's outcome is unknown (the exec policy is Strict or Audit), finalized at the next refresh"
 	execSwitchEndedMessage                  = "the exec route ended (IG withdrew it) before the exec restart fence weakened the child after the switch to Audit: the child stays Strict until the container restarts, and an agent restart before then denies every exec in it; restart the container"
+	execSwitchEndedUnknownMessage           = "IG publishes nothing more on this exec binding after a switch to Audit whose outcome is unknown: " + execEndedMayBeAuditPhrase + "; restart the container"
 	execSwitchUnknownStrictEditMessage      = "switching exec from Strict to Audit: the publication's outcome is unknown (the exec policy is Strict or Audit); the edit back to Strict is not applied until it is resolved: edit the policy back to Audit to finalize the switch, or restart the container"
 	execSwitchingMessage                    = "switching exec from Strict to Audit did not commit; last-good Strict exec policy enforced, retried at the next refresh"
 	execSwitchHeldMessage                   = "switching exec from Strict to Audit did not commit; the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh"
@@ -336,8 +370,14 @@ func execSwitchParts(err error) (string, []statusPart) {
 		case ExecModeSwitchInterrupted:
 			parts = append(parts, statusPart{text: execSwitchInterruptedMessage})
 		case ExecModeSwitchRestartRequired:
-			// Only a binding that ended with the weaken pending.
-			parts = append(parts, statusPart{text: execSwitchEndedMessage})
+			// A binding that ended with the weaken pending, or while a
+			// switch's outcome was unknown.
+			if byRoute[r][routeEnded] {
+				parts = append(parts, statusPart{text: execSwitchEndedMessage})
+			}
+			if byRoute[r][routeEndedUnknown] {
+				parts = append(parts, statusPart{text: execSwitchEndedUnknownMessage})
+			}
 		}
 	}
 	return best, parts
@@ -582,6 +622,16 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 			c.execSwitches[key] = sw
 			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEnded})
 		}
+		if sw := c.execSwitches[key]; sw.unknown || errors.Is(backendErr, ErrPublicationLatched) {
+			// A switch of unknown outcome, then the binding ended (IG
+			// latches the session after an undecidable revise): the route
+			// IG keeps may be Audit until the container restarts, so the
+			// state stays (mayBeAudit: no Strict claim, no Ready) and is
+			// reported, never the last-good bindings.
+			sw.unknown, sw.ended = true, true
+			c.execSwitches[key] = sw
+			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown})
+		}
 		// The binding ended (IG withdrew it, an adoption refusal): nothing
 		// is retried, so the switch ends with no reason and no metric.
 		delete(c.execSwitches, key)
@@ -594,6 +644,13 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 			// an aborted unknown switch, an exec section removed): the
 			// route's class is known again, so no switch state outlives it.
 			delete(c.execSwitches, key)
+		} else if sw := c.execSwitches[key]; sw.ended && sw.unknown {
+			// The binding ended (or IG latched it) with the outcome
+			// unknown: a Strict edit is refused (the fence: the route may
+			// be Audit, so no last-good Audit claim either), and nothing
+			// but a restart resolves it.
+			disownKeepsAudit(backendErr)
+			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown})
 		} else if c.execSwitches[key].unknown {
 			// An edit back to Strict while a switch's outcome is unknown:
 			// the fence refuses it (the route may be Audit), and IG may
@@ -644,6 +701,15 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 		}
 		delete(c.execSwitches, key)
 		return backendErr
+	case sw.ended && sw.unknown, errors.Is(backendErr, ErrPublicationLatched):
+		// IG latched the binding with the switch's outcome unknown: it is
+		// never finalized, so the status asks for a restart at once.
+		if !sw.unknown {
+			report("unknown")
+		}
+		sw.unknown, sw.ended = true, true
+		c.execSwitches[key] = sw
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown})
 	case backendErr != nil && (errors.Is(backendErr, ErrPublicationPending) || sw.unknown):
 		// No Strict claim: IG may have committed the Audit route. The
 		// fence treats the route as possibly Audit until a commit. Before

@@ -33,7 +33,11 @@ type fakeSharedSession struct {
 	publishErrFor func(fullruntime.SharedBindingPolicy) error
 	// compileErr fails Compile (IG answers ErrSharedBindingWithdrawn there).
 	compileErr error
-	onPublish  func(fullruntime.SharedCompiled)
+	// withdrawn: like IG, an ErrSharedPublishUnknown answer latches the
+	// session withdrawn: Compile and PublishCompiled then answer
+	// ErrSharedBindingWithdrawn.
+	withdrawn bool
+	onPublish func(fullruntime.SharedCompiled)
 	// receiptScope overrides the scope PublishCompiled reports;
 	// receiptGeneration (nonzero) offsets the generation it reports.
 	receiptScope      *uint64
@@ -47,6 +51,9 @@ type fakeSharedSession struct {
 func (s *fakeSharedSession) Compile(p fullruntime.SharedBindingPolicy) (fullruntime.SharedCompiled, error) {
 	s.compiles++
 	s.inputs = append(s.inputs, p)
+	if s.withdrawn {
+		return fullruntime.SharedCompiled{}, fmt.Errorf("fake: %w", fullruntime.ErrSharedBindingWithdrawn)
+	}
 	if s.compileErr != nil {
 		return fullruntime.SharedCompiled{}, s.compileErr
 	}
@@ -78,7 +85,11 @@ func (s *fakeSharedSession) PublishCompiled(_ context.Context, c fullruntime.Sha
 		s.route++ // a concurrent commit moved the route
 		return fullruntime.SharedRouteState{}, fmt.Errorf("fake race: %w", fullruntime.ErrSharedCompiledStale)
 	}
+	if s.withdrawn {
+		return fullruntime.SharedRouteState{}, fmt.Errorf("fake: %w", fullruntime.ErrSharedBindingWithdrawn)
+	}
 	if s.publishErr != nil {
+		s.withdrawn = errors.As(s.publishErr, new(*fullruntime.ErrSharedPublishUnknown))
 		return fullruntime.SharedRouteState{}, s.publishErr
 	}
 	if s.publishErrFor != nil && len(s.inputs) > 0 {

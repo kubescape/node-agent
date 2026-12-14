@@ -735,13 +735,22 @@ type sharedInstance struct {
 	generations map[uint64]uint64
 	committed   uint64 // route generation of the committed publication
 	scope       uint64 // route scope, known before the first staging (0 before)
-	// unconfirmedScope is the scope IG minted for a first publication whose
-	// outcome is unknown (fullruntime.ErrSharedPublishUnknown): the latched
-	// route, if committed, carries it. Stop tombstones it; it is never
-	// registered, so deliver never attributes an event by it. One field
+	// unconfirmedScope is the scope of a publication whose outcome is
+	// unknown (fullruntime.ErrSharedPublishUnknown). A first publication's
+	// was minted by IG and is never registered, so deliver never attributes
+	// an event by it; a revision's is the live route's registered scope.
+	// The latched route, if committed, carries it. Stop tombstones it. One field
 	// suffices: IG makes the session terminal after an unknown outcome, so
 	// no second minted scope is possible.
 	unconfirmedScope uint64
+	// latchedRoute and latchedGeneration: the route generation, and the
+	// backend generation that decodes it, of a revision whose outcome IG
+	// could not decide (fullruntime.ErrSharedPublishUnknown). IG then
+	// latches the session, so the route may run that revision for the
+	// binding's life: its staging is never unstaged or aborted, so its
+	// verdicts are still attributed. Bounded: one per binding (IG publishes
+	// nothing after it), dropped with the instance.
+	latchedRoute, latchedGeneration uint64
 	// fault latches a commit-time protocol fault (a receipt at another
 	// generation than compiled, a zero or mismatched receipt scope). Check
 	// fails while it is set; only a later clean commit (the compiled
@@ -819,7 +828,7 @@ func (i *sharedInstance) stage(route, generation uint64) {
 	if len(i.generations) >= FullVerdictCatalogCapacity {
 		var oldest uint64
 		for g := range i.generations {
-			if g != i.committed && (oldest == 0 || g < oldest) {
+			if g != i.committed && g != i.latchedRoute && (oldest == 0 || g < oldest) {
 				oldest = g
 			}
 		}
@@ -831,7 +840,7 @@ func (i *sharedInstance) stage(route, generation uint64) {
 func (i *sharedInstance) unstage(route uint64) {
 	i.genMu.Lock()
 	defer i.genMu.Unlock()
-	if route != i.committed {
+	if route != i.committed && route != i.latchedRoute {
 		delete(i.generations, route)
 	}
 }
@@ -957,12 +966,15 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 // Publication table. One attempt's outcome:
 //   - committed: PublishCompiled succeeded.
 //   - definite: refused before any commit (a stale compilation, any
-//     ErrSharedRetryableRefusal, a drain included, the mapping gate's
-//     image-index refusal, a compile or admission error). IG discarded
-//     the staged object.
-//   - unknown: any other error (ErrSharedPublishUnknown, or a context that
-//     ended while IG ran an accepted command, after which IG's own record
-//     can be wrong).
+//     ErrSharedRetryableRefusal, a drain included, a revision IG proved not
+//     committed (ErrSharedRevisionNotCommitted: the route read back at the
+//     expected generation, or a command that never ran), the mapping
+//     gate's image-index refusal, a compile or admission error). IG
+//     discarded the staged object.
+//   - unknown: any other error (ErrSharedPublishUnknown: IG's read-back
+//     could not decide, and a revision's session is then terminal; or an
+//     error IG does not classify). A reply the program returned stands
+//     even after the context ended, so it is not unknown.
 //   - terminal: sharedTerminal; endLocked ends the binding.
 //
 // Context: first (no live route, i.generation 0, nothing pending), update
@@ -1023,12 +1035,20 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 //	unknown switch, then an    the fence refuses the Strict plan  maybeAudit stays; the pending
 //	edit back to Strict        (keeps-Audit, disowned): the       publication is not finalized:
 //	                           unknown status (no Audit and no    an edit back to Audit resumes
-//	                           Strict claim)                      it, a restart ends it
+//	                           Strict claim)                      it, a restart ends it (only an
+//	                                                              error IG does not classify; after
+//	                                                              ErrSharedPublishUnknown, latched:
+//	                                                              RestartRequired, restart only)
 //	terminal (update or        the binding ends; a switch whose   no weaken: the fence step
 //	resume), after a committed weaken was pending reports the end  attests the live route first,
 //	switch, weaken pending     (execSwitchEndedMessage, not Ready  which IG withdrew; the child
 //	                           or "enforced"); its state stays    stays Strict until the
 //	                           until the binding goes             container restarts
+//	terminal (update or        the binding ends; the switch state  the latched route may run the
+//	resume), after an unknown  stays (ended, mayBeAudit) and is    undecided revision for the
+//	switch                     ExecModeSwitchRestartRequired: the  binding's life: its staging and
+//	                           route may be Audit, protection      provenance stay (latchedRoute,
+//	                           unconfirmed until a restart         FullVerdictCatalog.Retain)
 //	terminal, otherwise        the switch state ends, no reason   unchanged
 //	                           or metric
 //	unknown, unconfirmed       the unknown status (no Strict       as above
@@ -1156,11 +1176,13 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
 		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))
 		gateRefused := input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable)
-		retryable := draining || errors.Is(err, fullruntime.ErrSharedRetryableRefusal)
+		// A revision IG proved not committed (the route read back at the
+		// expected generation, or a command that never ran) is definite.
+		retryable := draining || errors.Is(err, fullruntime.ErrSharedRetryableRefusal) || errors.Is(err, fullruntime.ErrSharedRevisionNotCommitted)
 		if retryable && !gateRefused && (i.generation != 0 || resuming) && !errors.As(err, &outcomeUnknown) {
-			// A definite retryable refusal before its commit (a drain past
-			// the timeout, no free policy object, a RETRY command result):
-			// IG discarded the staged object. An update leaves nothing
+			// A definite refusal before its commit (a drain past the
+			// timeout, no free policy object, a RETRY command result, a
+			// revision not committed): IG discarded the staged object. An update leaves nothing
 			// pending and the last-good route stays (a pending one would
 			// make the next Replace resume it); a resume keeps the earlier
 			// unknown outcome. A first publication (no live route, nothing
@@ -1194,7 +1216,9 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		}
 		if err != nil {
 			// The outcome may be unknown (the kernel may have committed):
-			// keep the staging pending until Resume or AbortPending.
+			// keep the staging pending until Resume or AbortPending. A
+			// revision's ErrSharedPublishUnknown also makes IG's session
+			// terminal (ErrSharedBindingWithdrawn at the next publish).
 			i.pending, i.pendingRoute, i.pendingPlan, i.pendingProgram = header.Generation, compiled.Generation, plan, program
 			var unknown *fullruntime.ErrSharedPublishUnknown
 			if errors.As(err, &unknown) && unknown.Scope != 0 {
@@ -1203,6 +1227,16 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 				i.genMu.Lock()
 				i.unconfirmedScope = unknown.Scope
 				i.genMu.Unlock()
+			}
+			if errors.As(err, &unknown) && i.generation != 0 {
+				// A revision IG could not decide: its session is latched,
+				// and the kernel may run this revision until the route is
+				// withdrawn. Its staging stays (see latchedRoute).
+				i.genMu.Lock()
+				i.latchedRoute, i.latchedGeneration = compiled.Generation, header.Generation
+				i.genMu.Unlock()
+				// Never finalized: the controller reports it at once.
+				err = fmt.Errorf("%w: %w", err, sandboxpolicy.ErrPublicationLatched)
 			}
 			return fullruntime.PublicationResult{}, err
 		}
@@ -1275,6 +1309,14 @@ func (i *sharedInstance) endLocked(route uint64, terminal error, plan sandboxpol
 
 // TerminalError reports whether the latched route can only audit and IG's
 // latched terminal refusal (nil: none).
+// LatchedGeneration is the backend generation of a revision IG could not
+// decide (latchedGeneration; 0 none): its provenance must stay decodable.
+func (i *sharedInstance) LatchedGeneration() uint64 {
+	i.genMu.Lock()
+	defer i.genMu.Unlock()
+	return i.latchedGeneration
+}
+
 func (i *sharedInstance) TerminalError() (audit bool, cause error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -1303,7 +1345,7 @@ func (i *sharedInstance) AbortPending(context.Context) error {
 		return nil
 	}
 	i.genMu.Lock()
-	if i.generations[i.pendingRoute] == i.pending && i.pendingRoute != i.committed {
+	if i.generations[i.pendingRoute] == i.pending && i.pendingRoute != i.committed && i.pendingRoute != i.latchedRoute {
 		delete(i.generations, i.pendingRoute)
 	}
 	i.genMu.Unlock()

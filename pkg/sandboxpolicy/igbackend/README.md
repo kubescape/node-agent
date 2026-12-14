@@ -56,9 +56,18 @@ binding's single policy through IG (multi-policy plans are refused, D3), check
 that IG's matched-rule mapping equals the backend's provenance, stage the route
 generation before `PublishCompiled`, and retry stale compilations a bounded
 number of times. The binding's route scope (its registration's scope cookie) is
-recorded before anything is staged. A publication whose outcome is unknown
+recorded before anything is staged. A revision IG proves not committed
+(`fullruntime.ErrSharedRevisionNotCommitted`: its route read back at the
+expected generation, or a command that never ran) is a definite refusal:
+nothing stays pending. A publication whose outcome is unknown
+(`fullruntime.ErrSharedPublishUnknown`, or an error IG does not classify)
 stays pending with its staging (Resume republishes it, AbortPending discards
-it). A refused root-task adoption (`fullruntime.ErrSharedAdoptionRefused`) or
+it); after a revision's `ErrSharedPublishUnknown` IG makes the session
+terminal, so the resume ends the binding (`ErrSharedBindingWithdrawn`) and
+IG reports the slot Degraded (`PublishUnconfirmed`) until it is withdrawn or
+recycled. The kernel may run that revision until then: its route staging
+(`latchedRoute`) and verdict provenance (`FullVerdictCatalog.Retain`, not
+Abort) stay with the binding, so its verdicts are still attributed. A refused root-task adoption (`fullruntime.ErrSharedAdoptionRefused`) or
 a withdrawn route (`fullruntime.ErrSharedBindingWithdrawn`) is terminal: the
 instance discards its pending publication, latches IG's refusal
 (`FullTerminalReporter`) and refuses every later publication without calling
@@ -74,7 +83,8 @@ cgroup ID never receives a retired binding's in-flight events. A first
 publication whose outcome is unknown (`fullruntime.ErrSharedPublishUnknown`)
 carries the scope IG minted for it; that scope is kept only so Stop tombstones
 it too (the latched route's late events are dropped, not reported as unbound),
-and never attributes an event. Unbound-cgroup reports are
+and never attributes an event. A revision's unknown outcome carries the live
+route's own scope, which Stop tombstones anyway. Unbound-cgroup reports are
 rate-limited. Shared events must carry a nonzero `load_epoch` (a missing or
 zero epoch is refused); consumers key an exec on `Verdict.LoadEpoch`,
 `TaskCookie` and `ExecID` together, since task cookies restart on every load.
