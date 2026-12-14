@@ -717,7 +717,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   revision and the policy are those it was read for; otherwise it is
   dropped. A reconcile under the lock never reads IG: a binding with no
   usable read is Unknown for that pass ("not read yet", no switch counted),
-  and the refresh then reads it and reconciles once more. A reconcile
+  and the refresh then reads only the bindings that missed and reconciles
+  once more, so a census is read once per binding per refresh. A reconcile
   between refreshes (a watch event) uses the read of the last refresh; IG
   checks the history again at the commit. A read past the budget, or one
   IG does not answer in time, is Unknown (`CensusUnavailable`, counted
@@ -1908,7 +1909,8 @@ in [Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-str
   `direction`: `strict_to_audit` or `to_strict`; `result`: `committed`,
   `weaken_pending`, `draining`, `failed`, `interrupted`, `unknown`,
   `unsupported`, and for `to_strict` also `tainted`) counts
-  outcomes; a refusal is counted at each refresh that refuses it, and
+  outcomes; a refusal is counted at each refresh that refuses it (once per
+  binding, also when the refresh reconciles twice after a census read), and
   `weaken_pending` once per switch, only when the fence weaken is the one
   step left (not for a failed check or attestation). A binding that ended
   (`ExecBindingTerminalError`) ends its switch with no result.
@@ -2287,7 +2289,10 @@ switch after a hold does not judge them again (see
     "released; Audit exec policy pending republish", and Audit is never
     claimed before. A failed release keeps the child Strict and the
     deny-all wording ("every exec in it is denied now ... restart the
-    container"), as does a plan that is still Strict.
+    container"), as does a plan that is still Strict. Its cause is the
+    last release error alone (never one more per refresh), and its retries
+    back off like an ended rollback's (doubling up to 5 minutes); a later
+    release drops that error from the status.
   - A released child that meets a plan other than Audit or no exec (the
     policy edited back to Strict before an Audit census republished it)
     is republished by the census in that class, with no exec route of

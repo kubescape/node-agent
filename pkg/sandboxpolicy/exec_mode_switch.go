@@ -156,6 +156,11 @@ type execRollback struct {
 	// execRollbackEndedMaxDelay.
 	rollbackNext  time.Time
 	rollbackDelay time.Duration
+	// releaseNext, releaseDelay: the same backoff for the retries of a
+	// failed ReleaseStrictChild (apart from the rollback's, so a plan that
+	// just turned Audit is released at once).
+	releaseNext  time.Time
+	releaseDelay time.Duration
 	// released: the rollback could never attest (rollbackUnbound or
 	// rollbackEnded) and the binding's plan is Audit or has no exec, so the
 	// fence released the Strict child (ReleaseStrictChild: Off, nothing
@@ -885,8 +890,8 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 		// Audit part next to it.
 		if !rollback.rollbackPending {
 			markKeepsAuditUnread(backendErr)
-			if metrics := c.options.ExecModeSwitchMetrics; metrics != nil && !b.strictNotRead {
-				metrics.ReportSandboxPolicyExecModeSwitch(execSwitchAuditToStrict, "failed")
+			if !b.strictNotRead {
+				c.reportSwitch(key, execSwitchAuditToStrict, "failed")
 			}
 			b.strictRefused, b.strictUnread = false, false
 			route := ""
@@ -902,16 +907,14 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 		if !rollback.rollbackPending && !b.strictUnread {
 			markKeepsAuditHistory(backendErr, b.strictCensus)
 		}
-		if metrics := c.options.ExecModeSwitchMetrics; metrics != nil {
-			switch {
-			case b.strictNotRead:
-			case b.strictUnread:
-				// No history read (also under a pending rollback, which
-				// skips the unread block above): failed, never tainted.
-				metrics.ReportSandboxPolicyExecModeSwitch(execSwitchAuditToStrict, "failed")
-			case b.strictCensus != nil:
-				metrics.ReportSandboxPolicyExecModeSwitch(execSwitchAuditToStrict, "tainted")
-			}
+		switch {
+		case b.strictNotRead:
+		case b.strictUnread:
+			// No history read (also under a pending rollback, which
+			// skips the unread block above): failed, never tainted.
+			c.reportSwitch(key, execSwitchAuditToStrict, "failed")
+		case b.strictCensus != nil:
+			c.reportSwitch(key, execSwitchAuditToStrict, "tainted")
 		}
 	}
 	if b.toStrict {
@@ -1116,7 +1119,12 @@ func (c *Controller) retryRollback(ctx context.Context, key string, b preparedEx
 	if sw.rollbackEnded && !release && c.now().Before(sw.rollbackNext) {
 		return // backing off: still pending, reported as such
 	}
+	if release && c.now().Before(sw.releaseNext) {
+		return // a failed release backing off: still pending, reported as such
+	}
+	attempted := false
 	if (!sw.rollbackEnded || !release) && !c.rollbackRetried[key] {
+		attempted = true
 		// An ended rollback cannot attest the withdrawn route: released
 		// directly when it may be. One attempt per reconcile: the
 		// retryPendingRollbacks pass may have run it already.
@@ -1129,10 +1137,22 @@ func (c *Controller) retryRollback(ctx context.Context, key string, b preparedEx
 	if release {
 		f := c.options.ExecFence.(execStrictReleaseFence)
 		if err := f.ReleaseStrictChild(ctx, c.bindings[key]); err != nil {
-			// Fail-closed: the child stays Strict, stated as before.
-			sw.rollbackCause = strings.Join(slices.DeleteFunc([]string{sw.rollbackCause, "release: " + err.Error()}, func(s string) bool { return s == "" }), "; ")
+			// Fail-closed: the child stays Strict, stated as before. The
+			// cause is this call's: the rollback's just tried, if any, then
+			// the release's (never an earlier refresh's release error).
+			cause := "release: " + err.Error()
+			if attempted && sw.rollbackCause != "" {
+				cause = sw.rollbackCause + "; " + cause
+			}
+			sw.rollbackCause = cause
+			sw.releaseDelay = min(max(2*sw.releaseDelay, execRollbackEndedMinDelay), execRollbackEndedMaxDelay)
+			sw.releaseNext = c.now().Add(sw.releaseDelay)
 		} else {
+			// A failed release of an earlier refresh is not this state.
 			sw.released = true
+			if strings.HasPrefix(sw.rollbackCause, "release: ") {
+				sw.rollbackCause = ""
+			}
 			logger.L().Info("sandbox policy: exec restart fence released a Strict child whose switch rollback cannot attest, for its Audit plan", helpers.String("key", key))
 			c.execSwitches[key] = sw
 			return
@@ -1243,15 +1263,34 @@ func execPlanAuditOrNone(b preparedExecBinding) bool {
 	return true
 }
 
+// reportSwitch counts one switch result of key. Within one Refresh (its
+// second reconcile after a census read outside c.mu included) a result is
+// counted once per binding and direction (switchReported), with its drain
+// time when given. Callers hold c.mu.
+func (c *Controller) reportSwitch(key, direction, result string, drain ...time.Duration) {
+	metrics := c.options.ExecModeSwitchMetrics
+	if metrics == nil {
+		return
+	}
+	if c.switchReported != nil {
+		id := key + "\x00" + direction + "\x00" + result
+		if c.switchReported[id] {
+			return
+		}
+		c.switchReported[id] = true
+	}
+	metrics.ReportSandboxPolicyExecModeSwitch(direction, result)
+	for _, d := range drain {
+		metrics.ReportSandboxPolicyExecModeSwitchDrain(d.Seconds())
+	}
+}
+
 // strictwardOutcome is execSwitchOutcome of a binding with no Audit to
 // Strict switch in this refresh (release A's Strict to Audit switch).
 func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec ExecSectionResult, backendErr error) error {
 	took := exec.Published
-	metrics := c.options.ExecModeSwitchMetrics
-	report := func(result string) {
-		if metrics != nil {
-			metrics.ReportSandboxPolicyExecModeSwitch(execSwitchStrictToAudit, result)
-		}
+	report := func(result string, drain ...time.Duration) {
+		c.reportSwitch(key, execSwitchStrictToAudit, result, drain...)
 	}
 	if b.switchUnsupported {
 		if backendErr == nil {
@@ -1357,10 +1396,7 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 	case exec.Committed:
 		if !sw.committed {
 			sw.committed = true
-			report("committed")
-			if metrics != nil {
-				metrics.ReportSandboxPolicyExecModeSwitchDrain(took.Seconds())
-			}
+			report("committed", took)
 		}
 		if exec.FencePending {
 			if exec.WeakenPending && !sw.weakenCounted {
@@ -1395,10 +1431,7 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 		c.execSwitches[key] = sw
 		return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitching, unknown: true})
 	case errors.As(backendErr, &draining):
-		report("draining")
-		if metrics != nil {
-			metrics.ReportSandboxPolicyExecModeSwitchDrain(took.Seconds())
-		}
+		report("draining", took)
 		c.execSwitches[key] = sw
 		return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchDraining, route: c.switchRoute(key, b, backendErr)})
 	case errors.As(backendErr, &keepsStrict) && !keepsStrict.owned && !keepsStrict.unknown:
@@ -1761,11 +1794,8 @@ func (c *Controller) rollbackStrengthen(ctx context.Context, key string) error {
 // ExecModeSwitchRestartRequired with its counts, a drain as
 // ExecModeSwitchDraining, anything else as ExecModeSwitching.
 func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b preparedExecBinding, exec ExecSectionResult, backendErr error) error {
-	metrics := c.options.ExecModeSwitchMetrics
-	report := func(result string) {
-		if metrics != nil {
-			metrics.ReportSandboxPolicyExecModeSwitch(execSwitchAuditToStrict, result)
-		}
+	report := func(result string, drain ...time.Duration) {
+		c.reportSwitch(key, execSwitchAuditToStrict, result, drain...)
 	}
 	sw := c.execSwitches[key]
 	sw.toStrict = true
@@ -1790,10 +1820,7 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		return switchState(backendErr, &execModeSwitchState{reason: sw.rollbackReason(), toStrict: true, route: sw.rollbackRoute(), cause: sw.rollbackCause})
 	}
 	if exec.Committed {
-		report("committed")
-		if metrics != nil {
-			metrics.ReportSandboxPolicyExecModeSwitchDrain(exec.Published.Seconds())
-		}
+		report("committed", exec.Published)
 		delete(c.execSwitches, key)
 		return backendErr
 	}
@@ -1906,10 +1933,7 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		}
 		state = &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, census: &census, route: route}
 	case errors.As(backendErr, &draining):
-		report("draining")
-		if metrics != nil {
-			metrics.ReportSandboxPolicyExecModeSwitchDrain(exec.Published.Seconds())
-		}
+		report("draining", exec.Published)
 		state = &execModeSwitchState{reason: ExecModeSwitchDraining, toStrict: true, route: route}
 	case backendErr != nil:
 		report("failed")

@@ -89,18 +89,28 @@ func (c *Controller) censusWantOf(key string, policy types.UID) censusWant {
 }
 
 // readWantedCensuses reads, outside c.mu, the censuses the reconciles
-// since the last round asked for, within one execSwitchBudget, and keeps
-// each read only if its binding is unchanged after it (identity, plan
-// revision): otherwise it is not used (unknown for the next pass). It
-// reports whether anything was read. Callers do not hold c.mu.
-func (c *Controller) readWantedCensuses(ctx context.Context) bool {
+// since the last round asked for (onlyMissed: only those they had no
+// usable read for, so a census is read once per binding per refresh),
+// within one execSwitchBudget, and keeps each read only if its binding is
+// unchanged after it (identity, plan revision): otherwise it is not used
+// (unknown for the next pass). It reports whether anything was read.
+// Callers do not hold c.mu.
+func (c *Controller) readWantedCensuses(ctx context.Context, onlyMissed bool) bool {
 	c.mu.Lock()
 	wants := c.censusWanted
+	if onlyMissed {
+		wants = map[string]censusWant{}
+		for key := range c.censusMissed {
+			if want, ok := c.censusWanted[key]; ok {
+				wants[key] = want
+			}
+		}
+	}
 	bindings := make(map[string]Binding, len(wants))
 	for key := range wants {
 		bindings[key] = c.bindings[key]
 	}
-	c.censusWanted, c.censusMissed = nil, false
+	c.censusWanted, c.censusMissed = nil, nil
 	for key := range c.censusCache {
 		if _, live := c.bindings[key]; !live {
 			delete(c.censusCache, key)
@@ -211,7 +221,11 @@ func (c *Controller) strictCensus(ctx context.Context, key string, policy types.
 		if entry, ok := c.censusCache[key]; ok && entry.want == want {
 			read.census, read.err = entry.census, entry.err
 		} else {
-			read.err, c.censusMissed = errCensusNotRead, true
+			read.err = errCensusNotRead
+			if c.censusMissed == nil {
+				c.censusMissed = map[string]bool{}
+			}
+			c.censusMissed[key] = true
 		}
 	}
 	if c.strictCensusReads == nil {

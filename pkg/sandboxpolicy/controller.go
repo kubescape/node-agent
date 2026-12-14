@@ -261,7 +261,10 @@ type Controller struct {
 	// each round. Guarded by mu.
 	censusCache  map[string]censusCacheEntry
 	censusWanted map[string]censusWant
-	censusMissed bool
+	censusMissed map[string]bool
+	// switchReported: the switch results counted in the current Refresh
+	// (reportSwitch; nil outside one: no suppression). Guarded by mu.
+	switchReported map[string]bool
 	// rollbackSpent is the rollback time of this reconcile under c.mu
 	// (rollbackStrengthen), capped at rollbackCap (0: execRollbackLockCap);
 	// reset with strictCensusReads.
@@ -2797,12 +2800,18 @@ func (c *Controller) Refresh(ctx context.Context, snapshot func(context.Context,
 	// reconciles first, then, when this pass asked for one it had no read
 	// for (a binding that just moved toward Strict), that read and one more
 	// reconcile.
-	c.readWantedCensuses(ctx)
+	// Both passes count each switch result once (switchReported).
+	c.readWantedCensuses(ctx, false)
 	err := c.refresh(ctx, snapshot)
 	c.mu.Lock()
-	missed := c.censusMissed
+	missed := len(c.censusMissed) > 0
 	c.mu.Unlock()
-	if !missed || !c.readWantedCensuses(ctx) {
+	defer func() {
+		c.mu.Lock()
+		c.switchReported = nil
+		c.mu.Unlock()
+	}()
+	if !missed || !c.readWantedCensuses(ctx, true) {
 		return err
 	}
 	c.mu.Lock()
@@ -2818,6 +2827,7 @@ func (c *Controller) Refresh(ctx context.Context, snapshot func(context.Context,
 func (c *Controller) refresh(ctx context.Context, snapshot func(context.Context, func(Binding) bool) ([]Binding, error)) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.switchReported = map[string]bool{}
 	configuration, err := c.loadConfiguration(ctx)
 	if err != nil {
 		c.configurationVersions.Store(nil)

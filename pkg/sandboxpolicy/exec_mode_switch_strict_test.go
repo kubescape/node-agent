@@ -27,6 +27,7 @@ type strictRoutes struct {
 	census      ExecStrictCensus
 	censusErr   error
 	censusReads int
+	readsOf     map[string]int // census reads by binding key
 	// censusHangs: the census read blocks until its context ends (at most
 	// 2s, the hung IG of the test).
 	censusHangs bool
@@ -50,6 +51,9 @@ type strictRoutes struct {
 
 func (r *strictRoutes) ExecStrictEligibility(ctx context.Context, b Binding) (ExecStrictCensus, error) {
 	r.censusReads++
+	if r.readsOf != nil {
+		r.readsOf[bindingKey(b)]++
+	}
 	if r.onCensus != nil {
 		r.onCensus()
 	}
@@ -170,7 +174,7 @@ type strictCase struct {
 
 // strictSetup runs an Audit exec policy on one running container, then edits
 // it to Strict, on a node that can switch it (capable engine and fence).
-func strictSetup(t *testing.T) *strictCase {
+func strictSetup(t *testing.T, extra ...Binding) *strictCase {
 	t.Helper()
 	c, routes, writer, client, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeAudit))
 	sr := &strictRoutes{switchRoutes: &switchRoutes{igRoutes: routes, supported: true}}
@@ -182,11 +186,13 @@ func strictSetup(t *testing.T) *strictCase {
 	metrics := &switchMetrics{}
 	c.options.ExecModeSwitchMetrics = metrics
 	b := binding()
-	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+	if err := c.Refresh(t.Context(), discover(append([]Binding{b}, extra...)...)); err != nil {
 		t.Fatal(err)
 	}
-	if routes.class[bindingKey(b)] != "audit" {
-		t.Fatal("Audit route not committed")
+	for _, x := range append([]Binding{b}, extra...) {
+		if routes.class[bindingKey(x)] != "audit" {
+			t.Fatal("Audit route not committed")
+		}
 	}
 	updatePolicy(t, client, execPolicy("exec", api.ModeEnforce))
 	return &strictCase{&switchCase{c, sr.switchRoutes, sf, writer, metrics, c.bindings[bindingKey(b)], client}, sr, fence}
@@ -1704,7 +1710,7 @@ func TestExecStrictCensusIdentityChanged(t *testing.T) {
 		s.c.bindings[key] = b
 		s.c.mu.Unlock()
 	}
-	if !s.c.readWantedCensuses(t.Context()) {
+	if !s.c.readWantedCensuses(t.Context(), false) {
 		t.Fatal("no census read")
 	}
 	if _, ok := s.c.censusCache[key]; ok {
@@ -1717,12 +1723,88 @@ func TestExecStrictCensusIdentityChanged(t *testing.T) {
 	s.c.strictCensusReads = nil
 	_, _ = s.c.strictCensus(t.Context(), key, "exec-uid")
 	s.c.mu.Unlock()
-	s.c.readWantedCensuses(t.Context())
+	s.c.readWantedCensuses(t.Context(), false)
 	s.c.mu.Lock()
 	s.c.strictCensusReads = nil
 	census, err := s.c.strictCensus(t.Context(), key, "exec-uid")
 	s.c.mu.Unlock()
 	if err != nil || census == nil {
 		t.Fatalf("unchanged identity: %v %v", census, err)
+	}
+}
+
+// Review round 23 #1: a failed release of an ended rollback's Strict child
+// sets its cause (never one more "release: ..." segment per refresh) and
+// backs off like the ended rollback. Before, every refresh retried the
+// release and joined its error onto the cause, for the container's life.
+func TestExecModeSwitchReleaseFailureBounded(t *testing.T) {
+	s, f, key := releaseSetup(t, true)
+	now := time.Now()
+	s.c.options.Now = func() time.Time { return now }
+	f.releaseErr = errors.New("fence row busy")
+	updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+	for range 3 {
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+	}
+	sw := s.c.execSwitches[key]
+	if f.releases != 1 {
+		t.Fatalf("releases %d in three refreshes, want 1 (backing off)", f.releases)
+	}
+	if got := strings.Count(sw.rollbackCause, "release: "); got != 1 || strings.Contains(sw.rollbackCause, "cannot attest") {
+		t.Fatalf("cause %q, want the last release error alone", sw.rollbackCause)
+	}
+	// Past the backoff the release is tried again; the cause is still one
+	// segment, and the next delay doubled.
+	delay := sw.releaseDelay
+	now = now.Add(delay)
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	sw = s.c.execSwitches[key]
+	if f.releases != 2 || strings.Count(sw.rollbackCause, "release: ") != 1 || sw.releaseDelay != 2*delay {
+		t.Fatalf("after the backoff: releases %d cause %q delay %v", f.releases, sw.rollbackCause, sw.releaseDelay)
+	}
+	// Then it succeeds: released, no stale release error kept as the state.
+	f.releaseErr = nil
+	now = now.Add(sw.releaseDelay)
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if !s.c.execSwitches[key].released || f.releases != 3 {
+		t.Fatalf("release: state %+v releases %d", s.c.execSwitches[key], f.releases)
+	}
+	if got := s.ready(); strings.Contains(got.Message, "fence row busy") || !strings.Contains(got.Message, "released") {
+		t.Fatalf("Ready after the release %+v: a stale release error, or no released wording", got)
+	}
+}
+
+// Review round 23 #2: when one binding missed its census, the refresh's
+// second read reads only that binding, and each binding's switch result
+// is counted once per refresh. Before, the second pass read every wanted
+// census again and counted the cached binding's tainted refusal twice.
+func TestExecStrictCensusSecondPassOnlyMissed(t *testing.T) {
+	other := binding()
+	other.ContainerID, other.ContainerName, other.CgroupID = "other", "other", 4242
+	s := strictSetup(t, other)
+	a, b := bindingKey(s.b), bindingKey(other)
+	s.routes.census = ExecStrictCensus{Tainted: 1}
+	bindings := discover(s.b, other)
+	_ = s.c.Refresh(t.Context(), bindings) // both read, both refused
+	// The next refresh: a's read is wanted (cached at its start), b's is
+	// not (as a binding that just moved toward Strict): b misses.
+	s.c.mu.Lock()
+	delete(s.c.censusWanted, b)
+	delete(s.c.censusCache, b)
+	s.c.mu.Unlock()
+	s.routes.readsOf = map[string]int{}
+	s.metrics.results = nil
+	_ = s.c.Refresh(t.Context(), bindings)
+	if s.routes.readsOf[a] != 1 || s.routes.readsOf[b] != 1 {
+		t.Fatalf("census reads %v, want one per binding", s.routes.readsOf)
+	}
+	tainted := 0
+	for _, r := range s.metrics.results {
+		if r == "to_strict/tainted" {
+			tainted++
+		}
+	}
+	if tainted != 2 {
+		t.Fatalf("results %v, want one tainted per binding", s.metrics.results)
 	}
 }
