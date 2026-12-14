@@ -14,7 +14,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a held Strict route whose policy comes back Audit switches in place, a held Audit route whose policy comes back Strict or an expired hold withdraws with no EPERM window; and the live exec mode switch (case `switch`) |
 | `TestExecSwitchDrainE2EKernel` | a Strict -> Audit switch while a task is blocked inside its exec (ptrace exec stop, or a held FUSE read): refused with `ExecModeSwitchDraining` (Ready False), last-good Strict still enforced; the next refresh after the release commits |
 | `TestExecSwitchForkAfterFlipE2EKernel` | K2: a child and a grandchild forked under Strict exec the denied path after the switch: allowed, would-deny verdicts of the new generation |
-| `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding or IG slot left per cycle |
+| `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding left and every IG binding slot bindable again after each cycle |
 | `TestExecRetryRetiredE2EKernel` | #1287 against the real shared engine: a retiring lease-only record whose lease Close fails once is skipped while held and before its backoff, then retried and released by `RetryExecCleanups` |
 | `TestExecCleanupGoneRealCgroupfs` (package `integration`) | #1287's exec cleanup gone proof on the host's cgroup v2 hierarchy: live, missing path with a live ID, removed, and path reused by a new cgroup ID |
 
@@ -264,11 +264,18 @@ re-creating the pods and the policy. Each cycle checks:
 
 - no allowed exec or fork fails;
 - deny verdicts of generation 1 and would-deny verdicts of generation 2;
-- no engine instance, backend record or IG slot is left.
+- no engine instance or backend record is left;
+- every IG binding slot can be bound again. IG exposes no slot occupancy,
+  so this is a bind of as many pods as the profile has slots: a slot left
+  reserved makes it fail with "shared binding capacity exhausted". With
+  `IG_EXEC_E2E_SOAK_PODS` equal to the profile's slots (the default), the
+  next cycle's bind is that probe; otherwise a probe runs after each
+  cycle. A last probe runs after the final cycle.
 
 At the end, the run checks that IG's fail-closed witness, root barrier and
-exec mapping counters did not move, that no verdict failed to decode, and
-the births rate. The profile has 4 policy objects, so a leak of one
+exec mapping counters did not move (a failed read of the witness, at the
+baseline or at the end, fails the test), that no verdict failed to decode,
+and the births rate. The profile has 4 policy objects, so a leak of one
 object per cycle stops the run within 4 cycles.
 
 ### Withdrawn record retry (`TestExecRetryRetiredE2EKernel`)

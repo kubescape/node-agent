@@ -718,8 +718,9 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 		}
 		h.ready(fmt.Sprintf("cycle %d bind", cycle), uid, metav1.ConditionTrue, "")
 		if failClosed0 == nil {
-			fc := h.engine.Health().FailClosed
-			failClosed0 = &fc
+			health := h.engine.Health()
+			require.NoError(t, health.FailClosedErr, "fail-closed witness baseline")
+			failClosed0 = &health.FailClosed
 		}
 		mark := h.verdicts.count()
 		start := time.Now()
@@ -793,10 +794,18 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 		if err := h.refresh(fmt.Sprintf("cycle %d removed", cycle)); err != nil {
 			h.fail("cycle %d: withdraw: %v", cycle, err)
 		}
-		h.mustBeEmpty(fmt.Sprintf("cycle %d", cycle), pods)
+		h.mustBeEmpty(fmt.Sprintf("cycle %d", cycle))
+		if podCount < int(h.profile.Bindings) {
+			// The next cycle's bind does not need every slot: probe them now.
+			h.capacityProbe(fmt.Sprintf("cycle-%d", cycle))
+		}
 	}
+	// Every cycle's bind needed the slots the previous cycle withdrew; the
+	// last cycle's slots are checked here.
+	h.capacityProbe("final")
 
 	health := h.engine.Health()
+	require.NoError(t, health.FailClosedErr, "fail-closed witness at the end")
 	for i := range health.FailClosed.Counters {
 		if d := health.FailClosed.Counters[i] - failClosed0.Counters[i]; d != 0 {
 			h.fail("fail-closed witness cell %d moved by %d", i, d)
@@ -822,7 +831,7 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 // mustBeEmpty checks that no binding is left after the pods were removed
 // and their policy deleted: no engine instance, no backend record, and none
 // of the pods' cgroups in IG's node status (waits up to 30 s).
-func (h *switchE2E) mustBeEmpty(label string, pods []sandboxpolicy.Binding) {
+func (h *switchE2E) mustBeEmpty(label string) {
 	h.engine.mu.Lock()
 	instances := len(h.engine.instances)
 	h.engine.mu.Unlock()
@@ -832,22 +841,40 @@ func (h *switchE2E) mustBeEmpty(label string, pods []sandboxpolicy.Binding) {
 	if instances != 0 || records != 0 {
 		h.fail("%s: %d engine instances, %d backend records left", label, instances, records)
 	}
-	status := ""
-	for range 300 {
-		s := &api.NodeStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled"}}}
-		ApplySharedNodeHealth(s, h.engine.Health(), 1, metav1.Now())
-		status = ""
-		for _, c := range s.Conditions {
-			status += fmt.Sprintf("%s=%s %s: %.400s; ", c.Type, c.Status, c.Reason, c.Message)
-		}
-		listed := false
-		for _, pod := range pods {
-			listed = listed || strings.Contains(status, fmt.Sprintf("cgroup %d ", pod.CgroupID))
-		}
-		if !listed {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
+}
+
+// capacityProbe binds as many pods as the profile has binding slots. IG
+// exposes no slot occupancy, so a slot that a withdraw left reserved (or a
+// recycle that never finished) shows here as a refused bind
+// ("shared binding capacity exhausted"). A recycle still contended right after
+// the withdraw is retried for 30 s.
+func (h *switchE2E) capacityProbe(label string) {
+	var names []string
+	for i := 1; i <= int(h.profile.Bindings); i++ {
+		name := fmt.Sprintf("probe-%s-%d", label, i)
+		names = append(names, name)
+		h.createPod(name)
 	}
-	h.fail("%s: a removed pod's cgroup is still in IG's status after 30 s: %s", label, status)
+	uid := "uid-probe-" + label
+	h.create("probe", uid, api.ModeEnforce)
+	var err error
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		if err = h.refresh(label + " capacity probe"); err == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if err != nil {
+		h.fail("%s: binding all %d slots after the withdraw: %v", label, h.profile.Bindings, err)
+	} else {
+		h.ready(label+" capacity probe", uid, metav1.ConditionTrue, "")
+	}
+	for _, name := range names {
+		require.NoError(h.t, h.removePod(name))
+	}
+	h.delete("probe")
+	if err := h.refresh(label + " capacity probe removed"); err != nil {
+		h.fail("%s: capacity probe withdraw: %v", label, err)
+	}
+	h.mustBeEmpty(label + " capacity probe")
 }
