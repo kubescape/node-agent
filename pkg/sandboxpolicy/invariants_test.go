@@ -382,6 +382,30 @@ func TestInvariants(t *testing.T) {
 			w.terminal = true
 			return w
 		}},
+		// IG #80: after an undecidable revise IG latches the session
+		// withdrawn, so the resume is terminal. The route may still run
+		// Audit (the fence's maybeAudit stays), whether the terminal
+		// binding's Check fails (the kernel moved) or passes (the route
+		// read back equals the last-good Strict tuple).
+		{"switch/unknown, then terminal", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			refresh(t, w)
+			s.routes.refuse, s.routes.refuseUnconfirmed = &ExecBindingTerminalError{Err: errors.New("shared binding withdrawn")}, true
+			refresh(t, w)
+			w.terminal = true
+			return w
+		}},
+		{"switch/unknown, then terminal, check passes", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			refresh(t, w)
+			s.routes.refuse = &ExecBindingTerminalError{Err: errors.New("shared binding withdrawn")}
+			refresh(t, w)
+			refresh(t, w)
+			w.terminal = true
+			return w
+		}},
 		{"switch/unknown, then a Strict edit", func(t *testing.T) *invWorld {
 			w, s := invSwitch(t)
 			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
@@ -598,13 +622,13 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		// R3.
 		if ready.Status == metav1.ConditionTrue && w.fence != nil {
 			move := w.fence.lastMove[key]
-			if (move != nil && !errors.As(move, new(*ExecFenceWeakenPendingError))) || sw.unknown || unconfirmed {
+			if (move != nil && !errors.As(move, new(*ExecFenceWeakenPendingError))) || sw.unknown || unconfirmed || w.mayBeAudit(key) && !sw.weakenPending {
 				t.Errorf("R3: %s Ready with last fence step %v, unknown %v, unconfirmed %v", uid, move, sw.unknown, unconfirmed)
 			}
 		}
 		// R4, every Strict claim (strictClaimPhrases, message and error):
 		// only for a confirmed Strict route of this agent.
-		confirmed := installed && w.routes.class[key] == "strict" && !held && !sw.mayBeAudit() && !unconfirmed &&
+		confirmed := installed && w.routes.class[key] == "strict" && !held && !sw.mayBeAudit() && !w.mayBeAudit(key) && !unconfirmed &&
 			(w.fence == nil || !w.fence.unknown && !w.fence.unowned)
 		for _, phrase := range strictClaimPhrases {
 			if !confirmed && (strings.Contains(msg, phrase) || strings.Contains(report.Status.Error, phrase)) {

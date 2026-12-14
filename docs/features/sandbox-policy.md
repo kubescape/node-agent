@@ -1692,7 +1692,13 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   refused as `ErrSharedBindingWithdrawn` and the binding ends
   (`ExecBindingTerminalError`, unconfirmed unless the route's frozen
   class and both plans are Audit); the fence keeps the route as possibly
-  Audit, so the child is not refenced. Otherwise the next refresh
+  Audit (its custody, and so its `maybeAudit`, lasts until the binding is
+  withdrawn), so the child is not refenced. The ended binding's Check
+  still runs: it fails while the kernel route differs from the last-good
+  one, and the policy is never Ready
+  (`TestSharedSwitchUndecidableRevisionEndsBinding`, `TestInvariants`
+  "switch/unknown, then terminal"). Otherwise, for an error IG does not
+  classify, the next refresh
   resumes it, or aborts it for a newer switch revision, through the
   class-change guard, so the child keeps its Strict handover. A resume refused
   before its commit does not resolve the earlier outcome: it stays unknown

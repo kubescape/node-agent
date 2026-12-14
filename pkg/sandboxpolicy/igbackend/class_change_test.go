@@ -546,10 +546,13 @@ func TestSharedFirstPublicationRetryableRefusalKeepsBinding(t *testing.T) {
 }
 
 // A switch publication whose outcome is unknown stays pending, and the
-// guard learns the route may run Audit (NativeOutcomeUnknown). The next
-// refresh resumes it, or aborts it for a newer switch revision, through the
-// class-change guard: no refence, which would deny every exec until the
-// weaken.
+// guard learns the route may run Audit (NativeOutcomeUnknown). This covers
+// an error IG does not classify (here a context error): IG's session stays
+// publishable, so the next refresh resumes it, or aborts it for a newer
+// switch revision, through the class-change guard: no refence, which would
+// deny every exec until the weaken. An undecidable revise
+// (ErrSharedPublishUnknown) latches IG's session instead:
+// TestSharedSwitchUndecidableRevisionEndsBinding.
 func TestSharedSwitchUnknownOutcomeKeepsHandover(t *testing.T) {
 	for _, superseded := range []bool{false, true} {
 		ctx := context.Background()
@@ -562,11 +565,11 @@ func TestSharedSwitchUnknownOutcomeKeepsHandover(t *testing.T) {
 			t.Fatalf("Strict publication: %+v %v", r, err)
 		}
 		s := f.node.sessions[0]
-		s.publishErr = fmt.Errorf("revise: %w", &fullruntime.ErrSharedPublishUnknown{Slot: 1, Err: errors.New("reply lost")})
+		s.publishErr = fmt.Errorf("revise: %w", context.DeadlineExceeded)
 		audit := intent(auditPlan())
 		r, err := f.backend.Replace(ctx, f.binding, audit)
-		if r.Committed || !errors.Is(err, sandboxpolicy.ErrPublicationPending) || guard.unknown != 1 {
-			t.Fatalf("unknown outcome: %+v %v, unknown reports %d", r, err, guard.unknown)
+		if r.Committed || !errors.Is(err, sandboxpolicy.ErrPublicationPending) || guard.unknown != 1 || s.withdrawn {
+			t.Fatalf("unknown outcome: %+v %v, unknown reports %d, session withdrawn %v", r, err, guard.unknown, s.withdrawn)
 		}
 		s.publishErr = nil
 		guard.calls = nil
@@ -585,6 +588,76 @@ func TestSharedSwitchUnknownOutcomeKeepsHandover(t *testing.T) {
 		if len(guard.calls) == 0 {
 			t.Fatalf("superseded %v: no class-change guard call", superseded)
 		}
+	}
+}
+
+// IG #80: a Strict to Audit switch revise whose read-back cannot decide
+// (ErrSharedPublishUnknown) latches IG's session withdrawn, so the next
+// refresh's resume is refused (ErrSharedBindingWithdrawn) and the binding
+// ends. The route may run either class until it is withdrawn, so:
+//   - R1: the guard is told the route may be Audit and never told a commit
+//     (NativeCommitted is the only call that clears the fence's
+//     maybeAudit), and no native change refences the child (only the
+//     class-change guard, which keeps the handover, is asked);
+//   - R4: the terminal binding is never Audit (IG froze the route Strict),
+//     so Check runs on every refresh: when the kernel route moved it fails
+//     and the binding is unconfirmed; when it still reads the last-good
+//     Strict tuple the Strict claim rests on that read, and the error
+//     still names the ended binding (the controller is never Ready:
+//     TestInvariants "switch/unknown, then terminal").
+func TestSharedSwitchUndecidableRevisionEndsBinding(t *testing.T) {
+	for _, moved := range []bool{true, false} {
+		t.Run(fmt.Sprintf("kernel route moved %v", moved), func(t *testing.T) {
+			ctx := context.Background()
+			f, _ := switchFixture(t, true)
+			guard := &recordingGuard{}
+			if err := f.backend.SetNativeChangeGuard(guard); err != nil {
+				t.Fatal(err)
+			}
+			if r, err := f.backend.Replace(ctx, f.binding, singlePlan()); err != nil || !r.Committed {
+				t.Fatalf("Strict publication: %+v %v", r, err)
+			}
+			s := f.node.sessions[0]
+			inspects := 0
+			s.status = func(st *fullruntime.SharedBindingStatus) {
+				inspects++
+				st.Attached = true
+				if moved {
+					st.Fault = errors.New("route slot 1 is not the last-good tuple")
+				}
+			}
+			s.publishErr = fmt.Errorf("revise: %w", &fullruntime.ErrSharedPublishUnknown{Slot: 1, Cgroup: 19, Scope: 0x5c09e, Err: errors.New("read-back failed")})
+			audit := intent(auditPlan())
+			r, err := f.backend.Replace(ctx, f.binding, audit)
+			if r.Committed || !errors.Is(err, sandboxpolicy.ErrPublicationPending) || guard.unknown != 1 || !s.withdrawn {
+				t.Fatalf("undecidable revise: %+v %v, unknown reports %d, session withdrawn %v", r, err, guard.unknown, s.withdrawn)
+			}
+			committed := len(guard.committed)
+			guard.calls = nil
+			for i := range 3 {
+				before := inspects
+				r, err := f.backend.Replace(ctx, f.binding, audit)
+				var terminal *sandboxpolicy.ExecBindingTerminalError
+				if !errors.As(err, &terminal) || terminal.Audit || !errors.Is(err, fullruntime.ErrSharedBindingWithdrawn) {
+					t.Fatalf("refresh %d: want a Strict terminal withdrawn binding, got %v", i, err)
+				}
+				if r.Committed || inspects == before || r.ProtectionUnconfirmed != moved {
+					t.Fatalf("refresh %d: %+v, Check ran %v (route moved %v)", i, r, inspects != before, moved)
+				}
+				rec := f.backend.records[key(f.binding)]
+				if rec.pending != 0 || rec.instance.PendingGeneration() != 0 {
+					t.Fatalf("refresh %d: pending %d/%d after the end", i, rec.pending, rec.instance.PendingGeneration())
+				}
+			}
+			if len(guard.committed) != committed {
+				t.Fatalf("NativeCommitted after the undecidable revise: %v (would clear the fence's maybeAudit)", guard.committed[committed:])
+			}
+			for _, call := range guard.calls {
+				if call != "class:"+audit.Revision {
+					t.Fatalf("native changes %v, want only class:%s (no refence)", guard.calls, audit.Revision)
+				}
+			}
+		})
 	}
 }
 
