@@ -241,6 +241,10 @@ type Controller struct {
 	// execSwitches: bindings with a Strict to Audit switch in progress
 	// (markClassChange), pruned with the binding. Guarded by mu.
 	execSwitches map[string]execSwitch
+	// strictEligible: IG's Audit to Strict census of each live Audit exec
+	// binding at the last reconcile (refreshStrictEligibility), rebuilt each
+	// time. Guarded by mu.
+	strictEligible map[string]strictEligibility
 	// nativeIDs holds, by binding key, the native policy ID of the
 	// binding's exec route (applyNativeID). Pruned with execHolds.
 	nativeIDs map[string]types.UID
@@ -1358,6 +1362,15 @@ type preparedExecBinding struct {
 	// switchUnsupported: a Strict to Audit switch of a live route that
 	// this node cannot do (no capability): today's refusal applies.
 	switchUnsupported bool
+	// toStrict: classChange is an Audit to Strict switch (SUB-10616): IG's
+	// census read eligible before the fence census.
+	toStrict bool
+	// strictRefused: an Audit to Strict edit of a live route that IG's
+	// census read as ineligible (strictCensus) or could not read (nil):
+	// no intent, the last-good Audit route is kept, and the keeps-Audit
+	// refusal names the history.
+	strictRefused bool
+	strictCensus  *ExecStrictCensus
 }
 
 // prepareBinding compiles the binding's plan from policies, with the network
@@ -1534,7 +1547,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		prepared = make(map[string]preparedExecBinding, len(c.bindings))
 		fenceCandidates = make([]ExecFenceCandidate, 0, len(c.bindings))
 		for key, binding := range c.bindings {
-			b := c.markClassChange(key, c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
+			b := c.markClassChange(ctx, key, c.applyNativeID(key, c.holdExec(ctx, key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
 			prepared[key] = b
 			fenceCandidates = append(fenceCandidates, holdCandidate(fenceCandidate(binding, b, c.execPlan(b.plan), policies), b))
 		}
@@ -1650,7 +1663,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		current, found := prepared[key]
 		if !found {
-			current = c.markClassChange(key, c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
+			current = c.markClassChange(ctx, key, c.applyNativeID(key, c.holdExec(ctx, key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
 		}
 		selected, old, hasOld, plan, candidateErr, failedHere := current.selected, current.old, current.hasOld, current.plan, current.err, current.failed
 		census := census
@@ -1715,7 +1728,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			}
 			if backendErr == nil {
 				backendErr = c.replaceExec(ctx, binding, plan, census, &execOut)
-				backendErr = c.execSwitchOutcome(key, current, execOut, backendErr)
+				backendErr = c.execSwitchOutcome(ctx, key, current, execOut, backendErr)
 			}
 		} else if hasOld && census != nil && !(errors.As(census, new(*execFencePodHold)) && c.options.ExecFence.NativeOnly(ctx, old.binding)) {
 			backendErr = c.withdrawHoldingExec(ctx, old, census)
@@ -1807,6 +1820,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 	}
 
+	c.refreshStrictEligibility(ctx)
 	if c.writer != nil {
 		for _, p := range policies {
 			if p.identity.UID == "" {

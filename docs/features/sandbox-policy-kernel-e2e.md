@@ -157,13 +157,15 @@ denied path runs, no refresh error), then:
 | --- | --- | --- |
 | `same` | re-create as `uid-hold-2`, same mode | IG accepts it, Ready True, enforced (Strict: EPERM; Audit: would-deny) with verdicts attributed to `uid-hold-2` |
 | `modechange` | re-create in the other mode | Audit held, Strict back: each refresh `ExecHoldModeChange`; no exec refused at any point. Strict held, Audit back: switched in place (live exec mode switch), Ready True, would-deny verdicts attributed to `uid-hold-2` |
-| `switch` (`enforce` only) | no delete: edit the bound policy to Audit, then back to Strict | Audit: Ready True, the denied path runs with a would-deny verdict (no exec refused). Strict again: each refresh `ExecModeSwitchRestartRequired`, the route stays Audit |
+| `switch` (`enforce` only) | no delete: edit the bound policy to Audit, then back to Strict | Audit: Ready True, the denied path runs with a would-deny verdict (no exec refused). Strict again (live Audit to Strict switch, the audited probes have exited): Ready True, the denied path is denied with a deny verdict attributed to `uid-hold-1`. Not run yet on a kernel guest for SUB-10616 |
 | `expiry` | wait past the 20 s grace, then re-create same mode | withdrawn at expiry; each refresh `ExecHoldExpired`; no exec refused |
 
 Measured on Debian 13 (6.12, containerd 1.7), both modes. With IG
 `4a2729b5` (live exec mode switch) every case, `switch` included, was run on
 AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3, runc 1.4); `modechange`
 in both modes, `same` in both modes, `expiry` Strict.
+The `switch` case's back-to-Strict step changed with the live Audit to
+Strict switch (SUB-10616); that run predates it.
 
 ### Live exec mode switch on the restart fence (`TestExecFenceSwitchKernel`)
 

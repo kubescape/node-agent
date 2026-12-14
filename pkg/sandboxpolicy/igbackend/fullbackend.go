@@ -57,6 +57,8 @@ type fullRecord struct {
 	// pendingAudit: the pending plan is Audit only (the exec class it
 	// commits on the route).
 	pendingAudit bool
+	// committedAudit: the committed plan (r.revision) is Audit only.
+	committedAudit bool
 	// pendingClassChange: the pending publication asked IG for the class
 	// change (AllowClassChange). A resume is guarded by it, not by the
 	// current plan's intent (R2).
@@ -322,6 +324,30 @@ func (b *FullBackend) attest(ctx context.Context, binding sandboxpolicy.Binding,
 		return instance.attestFenceGeneration(ctx)
 	}
 	return 0, r.instance.Check(ctx)
+}
+
+// AttestCommittedAuditGeneration attests the binding's committed exec route,
+// whatever its revision, and returns its native generation: only when that
+// route is Audit only and nothing is pending. The fence's rollback of a
+// refused Audit to Strict switch binds its strengthened child back to it
+// (restartfence CommitClassWeaken).
+func (b *FullBackend) AttestCommittedAuditGeneration(ctx context.Context, binding sandboxpolicy.Binding) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.operationTimeout)
+	defer cancel()
+	r, _, err := b.lockRecord(ctx, binding, false)
+	if err != nil {
+		return 0, err
+	}
+	if r == nil {
+		return 0, fmt.Errorf("binding has no attestable enforcement owner")
+	}
+	revision, audit := r.revision, r.committedAudit
+	b.unlockRecord(key(binding), r)
+	if revision == "" || !audit {
+		return 0, fmt.Errorf("binding's committed exec route is not Audit")
+	}
+	// attest checks the revision again under the record lock.
+	return b.attest(ctx, binding, revision, true)
 }
 
 // fullExecMapReporter is a FullInstance that reports whether its committed
@@ -735,7 +761,7 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 			}
 			return errors.Join(err, r.settleCatalog(true))
 		}
-		r.revision = r.pendingRevision
+		r.revision, r.committedAudit = r.pendingRevision, r.pendingAudit
 		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance})
 	}
 	if r.instance.PendingGeneration() == 0 {

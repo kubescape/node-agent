@@ -4,6 +4,7 @@
 package sandboxpolicy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -117,6 +118,16 @@ type execSwitch struct {
 	// Audit). Cleared only by a commit, as the fence's maybeAudit: an
 	// abort or a refusal does not tell whether that publication committed.
 	unknown bool
+	// toStrict: the switch is Audit to Strict (SUB-10616). Its unknown
+	// outcome may leave the route Strict or Audit; the child is Strict.
+	toStrict bool
+	// rollbackPending: an Audit to Strict switch did not commit after the
+	// fence strengthened the child, and binding it back to the Audit route
+	// (RollbackClassStrengthen) failed: the child stays Strict and bound
+	// (fail-closed: only an agent outage denies). Retried at each refresh
+	// whatever the selection says; rollbackCause names the failure.
+	rollbackPending bool
+	rollbackCause   string
 }
 
 // mayBeAudit: the route may already be Audit (committed with the weaken
@@ -135,6 +146,10 @@ type execModeSwitchState struct {
 	// unknown: the switch publication's outcome is unknown (IG may run
 	// Audit already), so the message claims no Strict route.
 	unknown bool
+	// toStrict: the switch is Audit to Strict; census is IG's refusal's
+	// census (ExecModeSwitchRestartRequired).
+	toStrict bool
+	census   *ExecStrictCensus
 	// route: what serves the binding while the switch waits, so the
 	// message claims Strict enforcement only for a confirmed Strict route
 	// (R4): "" the last-good Strict route, routeHeld the exec hold's
@@ -153,6 +168,9 @@ const (
 	routeEndedUnknown = "ended-unknown"
 	// routeStrictEdit marks an unknown outcome under an edit back to Strict.
 	routeStrictEdit = "strict-edit"
+	// routeRollback marks an Audit to Strict switch whose rollback is
+	// pending: the fence keeps the child Strict over the Audit route.
+	routeRollback = "rollback"
 )
 
 // strictClaimPhrases: every phrase by which a status claims this agent's
@@ -198,6 +216,9 @@ var execSwitchMessages = map[string]map[string]string{
 }
 
 func (e *execModeSwitchState) Error() string {
+	if e.toStrict {
+		return toStrictMessage(e.reason, e.route, e.census)
+	}
 	switch e.reason {
 	case ExecModeSwitchInterrupted:
 		return execSwitchInterruptedMessage
@@ -300,6 +321,8 @@ func execSwitchParts(err error) (string, []statusPart) {
 	byRoute := map[string]map[string]bool{}
 	causes := map[string][]string{}
 	unknown, unknownStrictEdit := false, false
+	strictParts := map[strictPartKey]strictPart{}
+	var strictOrder []strictPartKey
 	var walk func(error)
 	walk = func(e error) {
 		switch u := e.(type) {
@@ -307,6 +330,22 @@ func execSwitchParts(err error) (string, []statusPart) {
 			return
 		case *execModeSwitchState:
 			found[u.reason] = true
+			if u.toStrict {
+				k := strictPartKey{u.reason, u.route}
+				if _, ok := strictParts[k]; !ok {
+					strictOrder = append(strictOrder, k)
+				}
+				part := strictParts[k]
+				if u.census != nil {
+					part.census = part.census.add(*u.census)
+					part.counted = true
+				}
+				if u.cause != "" && !slices.Contains(part.causes, u.cause) {
+					part.causes = append(part.causes, u.cause)
+				}
+				strictParts[k] = part
+				return
+			}
 			if u.unknown {
 				if u.route == routeStrictEdit {
 					unknownStrictEdit = true
@@ -379,9 +418,70 @@ func execSwitchParts(err error) (string, []statusPart) {
 				parts = append(parts, statusPart{text: execSwitchEndedUnknownMessage})
 			}
 		}
+		// Audit to Strict parts of this reason, in a stable order.
+		keys := slices.DeleteFunc(slices.Clone(strictOrder), func(k strictPartKey) bool { return k.reason != r })
+		slices.SortFunc(keys, func(a, b strictPartKey) int { return strings.Compare(a.route, b.route) })
+		for _, k := range keys {
+			part := strictParts[k]
+			var census *ExecStrictCensus
+			if part.counted {
+				census = &part.census
+			}
+			slices.Sort(part.causes)
+			parts = append(parts, statusPart{text: toStrictMessage(k.reason, k.route, census), cause: strings.Join(part.causes, "; ")})
+		}
 	}
 	return best, parts
 }
+
+// strictPartKey and strictPart gather the Audit to Strict switch states of
+// a policy per reason and route variant, their censuses summed.
+type strictPartKey struct{ reason, route string }
+type strictPart struct {
+	census  ExecStrictCensus
+	counted bool
+	causes  []string
+}
+
+// toStrictMessage is the status text of an Audit to Strict switch that did
+// not apply (SUB-10616), per reason and what serves the binding meanwhile
+// (route): "" the last-good Audit route (claimed only when confirmed),
+// routeUnconfirmed, routeHeld, routeRollback (the fence keeps the child
+// Strict), routeEndedUnknown (the outcome is unknown and never finalized).
+func toStrictMessage(reason, route string, census *ExecStrictCensus) string {
+	if route == routeEndedUnknown {
+		return execSwitchToStrictUnknownMessage
+	}
+	head := "switching exec from Audit to Strict did not commit"
+	switch reason {
+	case ExecModeSwitchDraining:
+		head = "switching exec from Audit to Strict: execs of the old revision were still in flight"
+	case ExecModeSwitchRestartRequired:
+		head = "Audit to Strict not applied: the container's Audit history could not be read"
+		if census != nil {
+			head = "Audit to Strict not applied: the container has Audit history (" + census.String() + "); restart the container to apply Strict"
+		}
+	}
+	tail := "last-good Audit exec policy enforced, retried at the next refresh"
+	switch route {
+	case routeUnconfirmed:
+		tail = "this binding's exec protection is unconfirmed (no Audit exec route is confirmed), retried at the next refresh"
+	case routeHeld:
+		tail = "the held allow-all exec route stays (no exec policy is enforced while held), retried at the next refresh until the hold ends"
+	case routeRollback:
+		tail = execSwitchRollbackTail
+	}
+	return head + "; " + tail
+}
+
+const (
+	// execSwitchRollbackTail: the fence keeps the child Strict over the
+	// Audit route (fail-closed), no Audit coverage claimed.
+	execSwitchRollbackTail = "the exec restart fence keeps this container Strict until the switch's rollback step succeeds (an agent outage denies every exec in it), retried at each refresh"
+	// execSwitchToStrictUnknownMessage: an Audit to Strict switch whose
+	// outcome is unknown and never finalized (IG latched the binding).
+	execSwitchToStrictUnknownMessage = "IG publishes nothing more on this exec binding after a switch to Strict whose outcome is unknown: " + execEndedMayBeAuditPhrase + "; restart the container"
+)
 
 // statusPart is one part of a status message: its fixed text, and its
 // causes, cut to the part's share of the bound (composeStatusTail).
@@ -555,8 +655,13 @@ func strictToAudit(strict bool, rootRole string, plan Plan) bool {
 // fence weakens it). Without
 // the capability the binding is marked switchUnsupported and nothing else
 // changes. Callers hold c.mu.
-func (c *Controller) markClassChange(key string, b preparedExecBinding) preparedExecBinding {
+func (c *Controller) markClassChange(ctx context.Context, key string, b preparedExecBinding) preparedExecBinding {
 	sw, has := c.execSwitches[key]
+	if b.err == nil && b.hasOld && !b.holdWithdraw && !b.execTerminal && !sw.mayBeAudit() {
+		if oldExec := b.old.committedExec(); len(oldExec) == 1 && auditToStrict(ExecPlanAuditOnly(Plan{Policies: oldExec}), oldExec[0].RootRole, b.plan) {
+			return c.markStrictward(ctx, key, b)
+		}
+	}
 	_, toAudit := singleAuditExec(b.plan)
 	eligible := b.err == nil && toAudit && !b.holdWithdraw && !b.execTerminal
 	switching := false
@@ -577,7 +682,7 @@ func (c *Controller) markClassChange(key string, b preparedExecBinding) prepared
 		return b
 	}
 	if !switching && !(pending && eligible) {
-		if has && !pending {
+		if has && !pending && !sw.rollbackPending {
 			delete(c.execSwitches, key)
 		}
 		return b
@@ -597,8 +702,48 @@ func (c *Controller) markClassChange(key string, b preparedExecBinding) prepared
 // execSwitchOutcome records the outcome of a binding's replace: the switch
 // state, its metrics, and the switch reason joined to backendErr for the
 // policy status. exec is the exec section's own result (exec.Published: how
-// long its publication took).
-func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec ExecSectionResult, backendErr error) error {
+// long its publication took). An Audit to Strict switch (toStrict) has its
+// own outcome (strictSwitchOutcome); a pending rollback of an earlier one is
+// retried first, whatever this refresh publishes.
+func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b preparedExecBinding, exec ExecSectionResult, backendErr error) error {
+	if b.strictRefused {
+		markKeepsAuditHistory(backendErr, b.strictCensus)
+		if metrics := c.options.ExecModeSwitchMetrics; metrics != nil && b.strictCensus != nil {
+			metrics.ReportSandboxPolicyExecModeSwitch(execSwitchAuditToStrict, "tainted")
+		}
+	}
+	if b.toStrict {
+		return c.strictSwitchOutcome(ctx, key, b, exec, backendErr)
+	}
+	rollback := c.execSwitches[key]
+	if !rollback.rollbackPending {
+		return c.strictwardOutcome(key, b, exec, backendErr)
+	}
+	rbErr := c.rollbackStrengthen(ctx, key)
+	err := c.strictwardOutcome(key, b, exec, backendErr)
+	if rbErr == nil {
+		if sw, ok := c.execSwitches[key]; ok && sw.rollbackPending {
+			sw.rollbackPending, sw.rollbackCause = false, ""
+			if sw == (execSwitch{toStrict: true}) {
+				delete(c.execSwitches, key)
+			} else {
+				c.execSwitches[key] = sw
+			}
+		}
+		return err
+	}
+	sw := c.execSwitches[key]
+	sw.toStrict, sw.rollbackPending, sw.rollbackCause = true, true, rbErr.Error()
+	if c.execSwitches == nil {
+		c.execSwitches = map[string]execSwitch{}
+	}
+	c.execSwitches[key] = sw
+	return errors.Join(err, &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, route: routeRollback, cause: sw.rollbackCause})
+}
+
+// strictwardOutcome is execSwitchOutcome of a binding with no Audit to
+// Strict switch in this refresh (release A's Strict to Audit switch).
+func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec ExecSectionResult, backendErr error) error {
 	took := exec.Published
 	metrics := c.options.ExecModeSwitchMetrics
 	report := func(result string) {
@@ -630,7 +775,7 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 			// reported, never the last-good bindings.
 			sw.unknown, sw.ended = true, true
 			c.execSwitches[key] = sw
-			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown})
+			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown, toStrict: c.execSwitches[key].toStrict})
 		}
 		// The binding ended (IG withdrew it, an adoption refusal): nothing
 		// is retried, so the switch ends with no reason and no metric.
@@ -650,7 +795,7 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 			// be Audit, so no last-good Audit claim either), and nothing
 			// but a restart resolves it.
 			disownKeepsAudit(backendErr)
-			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown})
+			return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown, toStrict: c.execSwitches[key].toStrict})
 		} else if c.execSwitches[key].unknown {
 			// An edit back to Strict while a switch's outcome is unknown:
 			// the fence refuses it (the route may be Audit), and IG may
@@ -709,7 +854,7 @@ func (c *Controller) execSwitchOutcome(key string, b preparedExecBinding, exec E
 		}
 		sw.unknown, sw.ended = true, true
 		c.execSwitches[key] = sw
-		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown})
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown, toStrict: c.execSwitches[key].toStrict})
 	case backendErr != nil && (errors.Is(backendErr, ErrPublicationPending) || sw.unknown):
 		// No Strict claim: IG may have committed the Audit route. The
 		// fence treats the route as possibly Audit until a commit. Before
@@ -809,3 +954,264 @@ func execWeakenPart(n int, causes []string, claim bool) statusPart {
 // execWeakenCauseLength bounds the weaken causes in the status note, and
 // the switch causes in the switch message.
 const execWeakenCauseLength = 256
+
+// execSwitchAuditToStrict is the direction label of an Audit to Strict
+// switch (SUB-10616).
+const execSwitchAuditToStrict = "to_strict"
+
+// ExecStrictCensus is IG's class-change census of a live Audit exec route
+// (DESIGN 3.4): what keeps an Audit to Strict switch from being safe.
+type ExecStrictCensus struct {
+	// Tainted: live processes Audit let run unchecked or as would-deny
+	// (tainted, quarantined or unreadable TASKs).
+	Tainted uint32
+	// Untracked: live tasks with no TASK (a kubectl exec shell, an
+	// unevaluated birth).
+	Untracked uint32
+	// Sticky: a root or mount change (root barrier or mapping gate
+	// would-deny) under Audit since adoption: lasts the container's life.
+	Sticky bool
+	// Unstamped: IG could not read the route's taint cell as this route's
+	// (never eligible).
+	Unstamped bool
+}
+
+// Eligible: nothing in the census keeps the switch from being safe.
+func (c ExecStrictCensus) Eligible() bool {
+	return c.Tainted == 0 && c.Untracked == 0 && !c.Sticky && !c.Unstamped
+}
+
+func (c ExecStrictCensus) String() string {
+	mounts := "no"
+	if c.Sticky {
+		mounts = "yes"
+	}
+	s := fmt.Sprintf("%d live processes started by execs Audit let run unchecked or reported as would-deny; %d untracked tasks; root or mount changes under Audit: %s", c.Tainted, c.Untracked, mounts)
+	if c.Unstamped {
+		s += "; the route's Audit history could not be read"
+	}
+	return s
+}
+
+// add sums two censuses (a policy's status over its bindings).
+func (c ExecStrictCensus) add(o ExecStrictCensus) ExecStrictCensus {
+	return ExecStrictCensus{Tainted: c.Tainted + o.Tainted, Untracked: c.Untracked + o.Untracked, Sticky: c.Sticky || o.Sticky, Unstamped: c.Unstamped || o.Unstamped}
+}
+
+// ExecStrictEligibilityReader is a Backend that reads IG's class-change
+// census of a binding's live Audit exec route (read-only, advisory: IG runs
+// it again inside the publish). An error means unknown, never eligible.
+type ExecStrictEligibilityReader interface {
+	ExecStrictEligibility(context.Context, Binding) (ExecStrictCensus, error)
+}
+
+// ExecModeSwitchTaintedError is IG's refusal of an Audit to Strict class
+// change at its publication (ErrSharedClassChangeTainted: its own census, or
+// the kernel's taint token moved since): nothing was published, the
+// last-good Audit route stays. Retried at each refresh.
+type ExecModeSwitchTaintedError struct {
+	Census ExecStrictCensus
+	Err    error
+}
+
+func (e *ExecModeSwitchTaintedError) Error() string {
+	return "exec mode switch to Strict refused: the container has Audit history (" + e.Census.String() + "): " + e.Err.Error()
+}
+func (e *ExecModeSwitchTaintedError) Unwrap() error { return e.Err }
+
+// execStrictSwitchSupported reports whether a running container can switch
+// from Audit to Strict on this node (SUB-10616): the exec engine can change
+// the class of a live route and read IG's census, and the exec restart
+// fence, when there is one, can strengthen the child in place and roll it
+// back.
+func (c *Controller) execStrictSwitchSupported() bool {
+	switcher, ok := c.backend.(ExecModeSwitcher)
+	if !ok || !switcher.ExecModeSwitchSupported() {
+		return false
+	}
+	if _, ok := c.backend.(ExecStrictEligibilityReader); !ok {
+		return false
+	}
+	if c.options.ExecFence == nil {
+		return true
+	}
+	strengthen, ok := c.options.ExecFence.(execClassStrengthenFence)
+	_, rollback := c.options.ExecFence.(execClassRollbackFence)
+	return ok && rollback && strengthen.ClassStrengthenSupported()
+}
+
+// execClassStrengthenFence is an ExecFence that can strengthen a live Audit
+// child in place and weaken it back (restartfence StrengthenChild,
+// CommitClassWeaken).
+type execClassStrengthenFence interface {
+	ClassStrengthenSupported() bool
+}
+
+// execClassRollbackFence binds a child the fence strengthened for an Audit
+// to Strict switch that did not commit back to the committed Audit route.
+type execClassRollbackFence interface {
+	RollbackClassStrengthen(context.Context, Binding) error
+}
+
+// singleStrictExec reports whether plan has one exec policy and it is Strict.
+func singleStrictExec(plan Plan) (CompiledPolicy, bool) {
+	exec := execPolicies(plan)
+	if len(exec) != 1 || ExecPlanAuditOnly(Plan{Policies: exec}) {
+		return CompiledPolicy{}, false
+	}
+	return exec[0], true
+}
+
+// auditToStrict reports whether an Audit exec route (audit, root role
+// rootRole) can switch in place to plan: one Strict exec policy with the
+// same root role. A new root role, or two exec policies at once, still need
+// a restart (DESIGN Q7).
+func auditToStrict(audit bool, rootRole string, plan Plan) bool {
+	p, ok := singleStrictExec(plan)
+	return audit && ok && p.RootRole == rootRole
+}
+
+// strictCensus reads IG's census of the binding's live Audit route
+// (ExecStrictEligibilityReader); nil with an error when it cannot.
+func (c *Controller) strictCensus(ctx context.Context, key string) (*ExecStrictCensus, error) {
+	reader, ok := c.backend.(ExecStrictEligibilityReader)
+	if !ok {
+		return nil, errors.New("the backend reads no class-change census")
+	}
+	census, err := reader.ExecStrictEligibility(ctx, c.bindings[key])
+	if err != nil {
+		return nil, err
+	}
+	return &census, nil
+}
+
+// markStrictward decides an Audit to Strict edit of a live route (DESIGN
+// 4.4 step 1), before the fence census: eligible (IG's census reads no Audit
+// history), the plan carries the intent and the fence strengthens the child
+// right before the publication; otherwise no intent, the census keeps the
+// last-good Audit class (no strengthen, no refence) and the keeps-Audit
+// refusal names the history (strictRefused). Retried at each refresh, since
+// live history clears when its processes exit. Without the capability the
+// release A refusal applies unchanged.
+func (c *Controller) markStrictward(ctx context.Context, key string, b preparedExecBinding) preparedExecBinding {
+	if !c.execStrictSwitchSupported() {
+		return b
+	}
+	census, err := c.strictCensus(ctx, key)
+	if err != nil || !census.Eligible() {
+		b.strictRefused, b.strictCensus = true, census
+		if err != nil {
+			b.strictCensus = nil
+		}
+		return b
+	}
+	if c.execSwitches == nil {
+		c.execSwitches = map[string]execSwitch{}
+	}
+	sw := c.execSwitches[key]
+	sw.toStrict = true
+	c.execSwitches[key] = sw
+	b.plan.ExecClassChange, b.classChange, b.toStrict = true, true, true
+	return b
+}
+
+// rollbackStrengthen asks the fence to bind a child it strengthened for an
+// Audit to Strict switch back to the committed Audit route (nil: nothing to
+// do, or no fence).
+func (c *Controller) rollbackStrengthen(ctx context.Context, key string) error {
+	if c.options.ExecFence == nil {
+		return nil
+	}
+	rollback, ok := c.options.ExecFence.(execClassRollbackFence)
+	if !ok {
+		return errors.New("the exec restart fence cannot roll back a strengthened child")
+	}
+	return rollback.RollbackClassStrengthen(ctx, c.bindings[key])
+}
+
+// strictSwitchOutcome records the outcome of an Audit to Strict switch
+// (DESIGN 4.4, 6.3, 6.4). Committed: the fence moved the child to the
+// Strict generation (VerifyAndMove), the state ends. An unknown or latched
+// outcome: the route may be Audit or Strict and the child is Strict; no
+// rollback, no claim either way, restart required (as #1292). Any other
+// outcome left the route at its Audit generation: the fence's strengthened
+// child is rolled back (a failure keeps it Strict, fail-closed, retried at
+// each refresh), and the refusal is reported: IG's census refusal as
+// ExecModeSwitchRestartRequired with its counts, a drain as
+// ExecModeSwitchDraining, anything else as ExecModeSwitching.
+func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b preparedExecBinding, exec ExecSectionResult, backendErr error) error {
+	metrics := c.options.ExecModeSwitchMetrics
+	report := func(result string) {
+		if metrics != nil {
+			metrics.ReportSandboxPolicyExecModeSwitch(execSwitchAuditToStrict, result)
+		}
+	}
+	sw := c.execSwitches[key]
+	sw.toStrict = true
+	if exec.Committed {
+		report("committed")
+		if metrics != nil {
+			metrics.ReportSandboxPolicyExecModeSwitchDrain(exec.Published.Seconds())
+		}
+		delete(c.execSwitches, key)
+		return backendErr
+	}
+	if errors.Is(backendErr, ErrPublicationPending) || errors.Is(backendErr, ErrPublicationLatched) {
+		// IG may have committed Strict, or not: no rollback (the route may
+		// be Strict), and the status claims neither class. A revision's
+		// unknown outcome latches the binding, so only a restart ends it.
+		if !sw.unknown {
+			report("unknown")
+		}
+		sw.unknown, sw.ended = true, true
+		c.execSwitches[key] = sw
+		return errors.Join(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown})
+	}
+	if errors.As(backendErr, new(*ExecBindingTerminalError)) {
+		// IG withdrew the route: nothing to switch or roll back; the child
+		// stays Strict with no route (fail-closed) until the restart.
+		delete(c.execSwitches, key)
+		return backendErr
+	}
+	route := ""
+	if rbErr := c.rollbackStrengthen(ctx, key); rbErr != nil {
+		sw.rollbackPending, sw.rollbackCause = true, rbErr.Error()
+		route = routeRollback
+	} else {
+		sw.rollbackPending, sw.rollbackCause = false, ""
+	}
+	if route == "" && (b.held != nil) {
+		route = routeHeld
+	} else if route == "" && (errors.As(backendErr, new(*protectionError)) || b.hasOld && b.old.protectionUnconfirmed) {
+		route = routeUnconfirmed
+	}
+	if sw.rollbackPending {
+		c.execSwitches[key] = sw
+	} else {
+		delete(c.execSwitches, key)
+	}
+	var state *execModeSwitchState
+	var tainted *ExecModeSwitchTaintedError
+	var draining *ExecModeSwitchDrainingError
+	switch {
+	case errors.As(backendErr, &tainted):
+		report("tainted")
+		census := tainted.Census
+		state = &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, census: &census, route: route}
+	case errors.As(backendErr, &draining):
+		report("draining")
+		if metrics != nil {
+			metrics.ReportSandboxPolicyExecModeSwitchDrain(exec.Published.Seconds())
+		}
+		state = &execModeSwitchState{reason: ExecModeSwitchDraining, toStrict: true, route: route}
+	case backendErr != nil:
+		report("failed")
+		state = &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, cause: backendErr.Error(), route: route}
+	default:
+		return backendErr
+	}
+	if sw.rollbackPending && route == routeRollback {
+		state.cause = strings.Join(slices.DeleteFunc([]string{state.cause, "rollback: " + sw.rollbackCause}, func(s string) bool { return s == "" || s == "rollback: " }), "; ")
+	}
+	return errors.Join(backendErr, state)
+}

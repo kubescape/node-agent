@@ -55,6 +55,11 @@ var ErrExecKeepsAudit = errors.New("native publication refused: a running contai
 type ExecKeepsAuditError struct {
 	Err         error
 	unconfirmed bool
+	// history: the node can switch a running container to Strict, and the
+	// controller refused it before the census because IG's census found
+	// Audit history (SUB-10616), or could not be read (historyUnknown).
+	history        *ExecStrictCensus
+	historyUnknown bool
 }
 
 func (e *ExecKeepsAuditError) Error() string {
@@ -104,6 +109,86 @@ func countKeepsAudit(err error) (kept, unconfirmed int) {
 		}
 	}
 	return kept, unconfirmed
+}
+
+// keepsAuditStatus states a policy's keeps-Audit refusals in err: those of
+// a node that cannot switch a running container (keepsAuditStatusMessage),
+// and those refused for the container's Audit history, with the counts
+// summed over the policy's containers (SUB-10616).
+func keepsAuditStatus(err error) string {
+	seen := map[*ExecKeepsAuditError]bool{}
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecKeepsAuditError:
+			seen[u] = true
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+	kept, unconfirmed, tainted, unread := 0, 0, 0, 0
+	var history ExecStrictCensus
+	for e := range seen {
+		switch {
+		case e.unconfirmed:
+			unconfirmed++
+		case e.history != nil:
+			tainted++
+			history = history.add(*e.history)
+		case e.historyUnknown:
+			unread++
+		default:
+			kept++
+		}
+	}
+	parts := []string{}
+	if tainted > 0 {
+		parts = append(parts, fmt.Sprintf(keepsAuditHistoryMessage, tainted, history))
+	}
+	if unread > 0 {
+		parts = append(parts, fmt.Sprintf(keepsAuditHistoryUnknownMessage, unread))
+	}
+	if m := keepsAuditStatusMessage(kept, unconfirmed); m != "" {
+		parts = append(parts, m)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// keepsAuditHistoryMessage: Audit to Strict refused before the census for
+// the containers' Audit history (count, summed census).
+const keepsAuditHistoryMessage = "Audit to Strict not applied to %d running container(s) with Audit history (%s): they keep their last-good Audit exec policy and the switch is retried at each refresh; restart them to apply Strict"
+
+// keepsAuditHistoryUnknownMessage: the census could not be read.
+const keepsAuditHistoryUnknownMessage = "Audit to Strict not applied to %d running container(s) whose Audit history could not be read: they keep their last-good Audit exec policy and the switch is retried at each refresh"
+
+// markKeepsAuditHistory annotates every keeps-Audit refusal in err with the
+// census that refused the switch (nil census: it could not be read).
+func markKeepsAuditHistory(err error, census *ExecStrictCensus) {
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecKeepsAuditError:
+			u.history, u.historyUnknown = census, census == nil
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
 }
 
 // keepsAuditStatusMessage states a policy's keeps-Audit refusals.

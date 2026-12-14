@@ -102,3 +102,20 @@ fail-closed, fact and verdict-loss witnesses into node conditions (Degraded
 never makes Ready False, D2); a Ready product node keeps the controller's Ready
 condition. The integration status writer applies it to every node status when
 the shared engine is selected.
+
+### Live class change
+
+A revision with the switch intent (`Plan.ExecClassChange`) whose exec class
+differs from the class the instance froze asks IG for the class change
+(`AllowClassChange`) only when the product object supports it and the fence's
+class-change guard kept the handover, in both directions. Toward Strict,
+`FullBackend.ExecStrictEligibility` reads IG's census of the live Audit route
+(`BindingSession.ClassChangeEligibility`) as a `sandboxpolicy.ExecStrictCensus`:
+IG's tainted, quarantined and unreadable tasks are summed as live Audit
+history, with the untracked tasks, the sticky root or mount taint, and an
+unstamped census; a census that disagrees with IG's own verdict is reported
+unstamped (never eligible). IG's census refusal at the commit
+(`fullruntime.ErrSharedClassChangeTainted`) is a definite refusal:
+`sandboxpolicy.ExecModeSwitchTaintedError` with the counts, nothing pending, the
+last-good Audit route kept. `FullBackend.AttestCommittedAuditGeneration` attests
+the committed Audit route for the fence's rollback of a strengthened child.

@@ -179,7 +179,7 @@ func withHeld(key string, b preparedExecBinding, h execHold) preparedExecBinding
 // route without ever classifying or publishing that policy's exec
 // (holdWithdraw), and from then on exec is terminal for the binding
 // (execTerminal). Callers hold c.mu.
-func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) preparedExecBinding {
+func (c *Controller) holdExec(ctx context.Context, key string, b preparedExecBinding, now time.Time) preparedExecBinding {
 	h, has := c.execHolds[key]
 	newExec := execPolicies(b.plan)
 	if has && h.end != execHoldActive {
@@ -229,13 +229,37 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 				b.held, b.holdRestore = &h, true
 				return b
 			}
+			if now.Before(h.until) && auditToStrict(!h.strict, h.rootRole, b.plan) && c.execStrictSwitchSupported() {
+				// A held Audit route with a Strict policy back (DESIGN 6.2,
+				// Q12): switched in place when IG's census reads it
+				// eligible (markClassChange sets the intent); otherwise the
+				// allow-all Audit hold stays and the switch is retried at
+				// each refresh until the hold's deadline, then the
+				// ExecHoldExpired path.
+				census, err := c.strictCensus(ctx, key)
+				if b.err == nil && b.hasOld && err == nil && census.Eligible() {
+					b.held, b.holdRestore = &h, true
+					return b
+				}
+				b.plan = withoutExec(b.plan)
+				b = withHeld(key, b, h)
+				if b.err == nil && b.hasOld {
+					b.holdRefusal = &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, census: census, route: routeHeld}
+				} else {
+					b.holdRefusal = errExecHoldSwitchWaits(binding, h)
+				}
+				return b
+			}
 			h.end = execHoldExpired
-			if !ExecPlanAuditOnly(Plan{Policies: newExec}) != h.strict {
+			// A Strict policy back over a held Audit route that this node
+			// could switch ends at the deadline as expired (Q12): the class
+			// was not what stopped it.
+			if !ExecPlanAuditOnly(Plan{Policies: newExec}) != h.strict && !(auditToStrict(!h.strict, h.rootRole, b.plan) && c.execStrictSwitchSupported()) {
 				h.end = execHoldModeChanged
 			}
 			c.execHolds[key] = h
 			logger.L().Warning("sandbox policy: exec policy back after its hold ended or in the other class; withdrawing the held exec binding, exec coverage returns when the container restarts", helpers.String("pod", binding.Namespace+"/"+binding.PodName), helpers.String("container", binding.ContainerName), helpers.String("heldClass", h.class()))
-			return c.holdExec(key, b, now)
+			return c.holdExec(ctx, key, b, now)
 		}
 		if !now.Before(h.until) {
 			h.end = execHoldExpired

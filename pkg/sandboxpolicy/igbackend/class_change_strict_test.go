@@ -1,0 +1,118 @@
+package igbackend
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+)
+
+// An Audit to Strict revision of a live route with the intent, on a capable
+// product object, asks IG for the class change (SUB-10616) and commits; the
+// class IG froze becomes Strict, so a later Strict revision is an ordinary
+// one. Without the intent IG is not asked and the refusal keeps the
+// last-good Audit route (ExecKeepsAuditError). Fails on release A, which
+// never sent AllowClassChange strictward.
+func TestSharedAuditToStrictClassChange(t *testing.T) {
+	ctx := context.Background()
+	refusal := fmt.Errorf("revision of route slot 1 changes the execution class: %w", fullruntime.ErrSharedClassChange)
+	for _, withIntent := range []bool{false, true} {
+		f, fake := switchFixture(t, true)
+		if r, err := f.backend.Replace(ctx, f.binding, auditPlan()); err != nil || !r.Committed {
+			t.Fatalf("Audit publication: %+v %v", r, err)
+		}
+		s := f.node.sessions[0]
+		s.compileErr = refusal
+		next := singlePlan()
+		next.ExecClassChange = withIntent
+		r, err := f.backend.Replace(ctx, f.binding, next)
+		if !withIntent {
+			if !errors.As(err, new(*sandboxpolicy.ExecKeepsAuditError)) || fake.allowed != 0 {
+				t.Fatalf("no intent: %v (allowed %d), want the keeps-Audit refusal", err, fake.allowed)
+			}
+			continue
+		}
+		if err != nil || !r.Committed || fake.allowed != 1 || !s.inputs[len(s.inputs)-1].AllowClassChange {
+			t.Fatalf("switch to Strict: %+v %v allowed %d", r, err, fake.allowed)
+		}
+		inst := f.backend.records[key(f.binding)].instance.(*sharedInstance)
+		if sandboxpolicy.ExecPlanAuditOnly(inst.plan) {
+			t.Fatal("frozen class still Audit after the committed switch")
+		}
+		// The route is Strict now: the census is not read for it.
+		if _, err := f.backend.ExecStrictEligibility(ctx, f.binding); err == nil {
+			t.Fatal("eligibility read for a Strict route")
+		}
+	}
+}
+
+// IG's refusal of the switch for Audit history (its census, or the kernel's
+// taint token) is a definite refusal: ExecModeSwitchTaintedError with the
+// counts, nothing pending, the last-good Audit route kept, and the next
+// Replace publishes again (not a resume). Before, the error fell into the
+// "outcome unknown" branch and stayed pending.
+func TestSharedAuditToStrictTaintedRefusal(t *testing.T) {
+	ctx := context.Background()
+	for _, kernel := range []bool{false, true} {
+		f, _ := switchFixture(t, true)
+		if r, err := f.backend.Replace(ctx, f.binding, auditPlan()); err != nil || !r.Committed {
+			t.Fatalf("Audit publication: %+v %v", r, err)
+		}
+		s := f.node.sessions[0]
+		s.compileErr = fmt.Errorf("fake: %w", fullruntime.ErrSharedClassChange)
+		s.publishErr = &fullruntime.SharedClassChangeTaintedError{Slot: 1, Kernel: kernel, Census: fullruntime.SharedClassChangeCensus{
+			Stamped: true, Tainted: 2, Quarantined: 1, Untracked: 3, Sticky: 1,
+		}}
+		r, err := f.backend.Replace(ctx, f.binding, intent(singlePlan()))
+		var tainted *sandboxpolicy.ExecModeSwitchTaintedError
+		if r.Committed || r.ProtectionUnconfirmed || !errors.As(err, &tainted) || errors.Is(err, sandboxpolicy.ErrPublicationPending) {
+			t.Fatalf("kernel %v: %+v %v", kernel, r, err)
+		}
+		if want := (sandboxpolicy.ExecStrictCensus{Tainted: 3, Untracked: 3, Sticky: true}); tainted.Census != want {
+			t.Fatalf("census %+v, want %+v", tainted.Census, want)
+		}
+		rec := f.backend.records[key(f.binding)]
+		if rec.revision != auditPlan().Revision || rec.pending != 0 || rec.instance.PendingGeneration() != 0 {
+			t.Fatalf("refusal left a pending publication: %q %d", rec.revision, rec.pending)
+		}
+		s.publishErr = nil
+		if r, err := f.backend.Replace(ctx, f.binding, intent(singlePlan())); err != nil || !r.Committed {
+			t.Fatalf("retry after the taint cleared: %+v %v", r, err)
+		}
+	}
+}
+
+// The eligibility read is IG's census of a committed, Audit, unlatched
+// route; anything else is unknown (an error), never eligible.
+func TestSharedStrictEligibility(t *testing.T) {
+	ctx := context.Background()
+	f, _ := switchFixture(t, true)
+	if _, err := f.backend.ExecStrictEligibility(ctx, f.binding); err == nil {
+		t.Fatal("eligibility of a binding with no route")
+	}
+	if r, err := f.backend.Replace(ctx, f.binding, auditPlan()); err != nil || !r.Committed {
+		t.Fatalf("Audit publication: %+v %v", r, err)
+	}
+	s := f.node.sessions[0]
+	s.eligibility = fullruntime.SharedClassChangeEligibility{Eligible: true, Census: fullruntime.SharedClassChangeCensus{Stamped: true}}
+	if c, err := f.backend.ExecStrictEligibility(ctx, f.binding); err != nil || !c.Eligible() {
+		t.Fatalf("clean route: %+v %v", c, err)
+	}
+	s.eligibility = fullruntime.SharedClassChangeEligibility{Census: fullruntime.SharedClassChangeCensus{Stamped: true, Untracked: 1}}
+	if c, err := f.backend.ExecStrictEligibility(ctx, f.binding); err != nil || c.Eligible() || c.Untracked != 1 {
+		t.Fatalf("live untracked task: %+v %v", c, err)
+	}
+	// IG's verdict says eligible while its counts do not (or the reverse):
+	// never eligible on a doubt.
+	s.eligibility = fullruntime.SharedClassChangeEligibility{Eligible: true, Census: fullruntime.SharedClassChangeCensus{Stamped: true, Tainted: 1}}
+	if c, err := f.backend.ExecStrictEligibility(ctx, f.binding); err != nil || c.Eligible() {
+		t.Fatalf("disagreeing verdict: %+v %v", c, err)
+	}
+	s.eligibilityErr = fmt.Errorf("census: %w", fullruntime.ErrSharedRetryableRefusal)
+	if _, err := f.backend.ExecStrictEligibility(ctx, f.binding); err == nil {
+		t.Fatal("census error read as a census")
+	}
+}

@@ -57,6 +57,23 @@ type classWeakener interface {
 
 var _ classWeakener = (*rf.Fence)(nil)
 
+// classStrengthener is the restartfence operation of a live Audit to Strict
+// switch (DESIGN 4.3, 4.4 step 2): set an Audit child Strict in place,
+// keeping its handover, so the container sees no EPERM window while its
+// route switches. Found by type assertion like classWeakener.
+type classStrengthener interface {
+	StrengthenChild(rf.PodRef, rf.ChildRef) (rf.PodRef, error)
+}
+
+var _ classStrengthener = (*rf.Fence)(nil)
+
+// CommittedAuditAttester is a FenceGenerationAttester that attests the
+// binding's committed Audit route whatever its revision (FullBackend): the
+// rollback of a refused Audit to Strict switch binds the child back to it.
+type CommittedAuditAttester interface {
+	AttestCommittedAuditGeneration(context.Context, sandboxpolicy.Binding) (uint64, error)
+}
+
 type execFenceStartup interface {
 	execFenceKernel
 	Register() (uint64, error)
@@ -77,6 +94,14 @@ type fenceBinding struct {
 	// Audit): IG froze the route Audit, so beforeReplace refuses the
 	// publication (ExecKeepsAuditError) before any refence.
 	routeAudit bool
+	// strengthen: the census kept a live Audit child (or a Strict child
+	// left by a refused switch) of this agent's committed Audit route for a
+	// Strict plan with the switch intent, bound to this incarnation:
+	// BeforeNativeClassChange strengthens it in place (StrengthenChild,
+	// handover kept) before the class-change publication, VerifyAndMove
+	// moves it to the committed Strict generation, and a refused publication
+	// is rolled back (RollbackClassStrengthen).
+	strengthen bool
 }
 
 // Native custody outlives current-census publication authority. A zero pod
@@ -838,7 +863,7 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 			return err
 		}
 		mode := c.mode
-		switching, routeAudit := false, false
+		switching, routeAudit, strengthen := false, false, false
 		for _, old := range state.Children {
 			if old.ID != c.cgroups.ContainerID {
 				continue
@@ -851,6 +876,22 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 			case mode == 0:
 				// An unknown classification keeps the last-good one.
 				mode = old.Mode
+			case mode == rf.Strict && (old.Mode == rf.Audit || old.Mode == rf.Strict) && c.candidate.Plan.ExecClassChange && m.classStrengthenable(c.identity):
+				// Audit to Strict switch of this agent's committed Audit
+				// route (the controller read IG's census as eligible): the
+				// census keeps the child's class (Audit, or Strict after a
+				// refused switch whose rollback is pending) and its
+				// handover; BeforeNativeClassChange strengthens it in place
+				// right before the publication. Only a child bound to this
+				// incarnation: an unbound one has no handover to keep, so
+				// the publication is refused (keeps-Audit) and nothing is
+				// refenced. An unreadable incarnation holds the census.
+				bound, err := m.childBound(old)
+				if err != nil {
+					return err
+				}
+				mode, strengthen = old.Mode, bound
+				routeAudit = !bound && old.Mode == rf.Strict
 			case old.Mode == rf.Strict && mode == rf.Strict && m.routeAudit(c.identity):
 				// A Strict plan while a committed switch waits for its
 				// weaken (whatever stopped it: a failed weaken, a fence
@@ -905,7 +946,7 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 		members = append(members, rf.PodMember{Cgroup: c.cgroups.Container, Identity: c.identity, Mode: mode})
 		prepared[c.identity] = fenceBinding{
 			pod: id, child: rf.ChildRef{ID: c.cgroups.ContainerID, Identity: c.identity},
-			revision: c.candidate.Plan.Revision, mode: mode, desired: c.mode, switching: switching, routeAudit: routeAudit,
+			revision: c.candidate.Plan.Revision, mode: mode, desired: c.mode, switching: switching, routeAudit: routeAudit, strengthen: strengthen,
 		}
 	}
 	ref := state.PodRef
@@ -983,11 +1024,31 @@ func (m *ExecFenceManager) keepsAudit(key uint64) bool {
 	return native != nil && native.class == rf.Audit && !liveClassSwitchEligible(key)
 }
 
-// liveClassSwitchEligible is where the live Audit to Strict switch plugs in
-// (IG's eligibility census, SUB-10616). Release A switches only Strict to
-// Audit: the engine never asks IG for an Audit to Strict class change, which
-// is refused (ErrSharedClassChange), so it is never eligible.
+// liveClassSwitchEligible: a Strict plan without the switch intent is never
+// switched on a live Audit route. The intent (Plan.ExecClassChange) comes
+// from the controller only after IG's census read eligible (SUB-10616), and
+// preparePod handles it before keepsAudit (classStrengthenable).
 func liveClassSwitchEligible(uint64) bool { return false }
+
+// classStrengthenable reports whether the binding's live child can switch to
+// Strict: this agent's native engine holds its route, committed Audit (not
+// an Audit publication of unknown outcome), with a committed census child,
+// and the fence can strengthen it and weaken it back.
+func (m *ExecFenceManager) classStrengthenable(key uint64) bool {
+	native := m.native[key]
+	_, strengthener := m.kernel.(classStrengthener)
+	return native != nil && native.pod != 0 && native.class == rf.Audit && !native.maybeAudit && strengthener && m.classWeaker() != nil
+}
+
+// ClassStrengthenSupported reports whether this fence can switch a live
+// child from Audit to Strict and roll it back (the controller's capability
+// check).
+func (m *ExecFenceManager) ClassStrengthenSupported() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, strengthener := m.kernel.(classStrengthener)
+	return m.refusal == nil && strengthener && m.classWeaker() != nil
+}
 
 // classWeaker returns the fence's CommitClassWeaken, or nil (a test kernel).
 func (m *ExecFenceManager) classWeaker() classWeakener {
@@ -1142,6 +1203,13 @@ func (m *ExecFenceManager) BeforeNativeClassChange(ctx context.Context, b sandbo
 		m.mu.Unlock()
 		return false, err
 	}
+	if v.strengthen {
+		defer m.mu.Unlock()
+		if err := m.strengthenChild(fenceBindingID(b), v); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	if !v.switching {
 		m.mu.Unlock()
 		return false, m.BeforeNativeUpdate(ctx, b)
@@ -1185,6 +1253,10 @@ func (m *ExecFenceManager) beforeReplace(key uint64, revision string) (fenceBind
 	if v.routeAudit {
 		// preparePod kept the Strict child of an Audit route (routeAudit).
 		return fenceBinding{}, &sandboxpolicy.ExecKeepsAuditError{}
+	}
+	if v.strengthen {
+		// The census prepared an Audit to Strict switch (strengthen).
+		return v, nil
 	}
 	if v.mode != v.desired {
 		if v.mode == rf.Strict && v.desired == rf.Audit {
@@ -1371,11 +1443,135 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 	if v.switching {
 		return m.commitClassWeaken(key, v, expectedPod, generation)
 	}
+	if v.strengthen && v.mode != rf.Strict {
+		// A committed Strict route over a child the switch never
+		// strengthened (the census changed under it): the refence makes the
+		// child Strict, unbound (the route is Strict now: R1 allows it).
+		return errors.Join(errors.New("exec fence child not strengthened for the committed switch to Strict"), m.refence(b))
+	}
 	ref, err := m.kernel.MoveChild(expectedPod, v.child, generation)
 	if err != nil {
 		return errors.Join(err, m.refence(b))
 	}
 	m.pods[v.pod] = ref
+	if v.strengthen {
+		v.strengthen = false
+		m.bindings[key] = v
+	}
+	return nil
+}
+
+// strengthenChild is BeforeNativeClassChange's step for an Audit to Strict
+// switch, under m.mu (DESIGN 4.4 step 2): the child is set Strict in place,
+// its handover kept, so while this agent lives its Audit route still decides
+// (no EPERM window) and after an outage the fence denies. A child no longer
+// bound to this incarnation refuses the publication with nothing refenced.
+func (m *ExecFenceManager) strengthenChild(key uint64, v fenceBinding) error {
+	state, found, err := m.kernel.ReadPod(v.pod)
+	if err != nil {
+		return err
+	}
+	var child *rf.ChildState
+	for i := range state.Children {
+		if found && state.Children[i].ChildRef == v.child {
+			child = &state.Children[i]
+		}
+	}
+	if child == nil {
+		return errors.New("exec fence child of the switch to Strict not found")
+	}
+	if bound, err := m.childBound(*child); err != nil || !bound {
+		return errors.Join(err, errors.New("exec fence child is not bound to this agent's route: the switch to Strict is not published"))
+	}
+	strengthen, ok := m.kernel.(classStrengthener)
+	if !ok {
+		return errors.New("exec restart fence has no class strengthen operation")
+	}
+	if m.nativeEpoch == math.MaxUint64 {
+		return fmt.Errorf("native fence mutation epoch exhausted")
+	}
+	ref, err := strengthen.StrengthenChild(m.pods[v.pod], v.child)
+	if err != nil {
+		return err
+	}
+	m.pods[v.pod] = ref
+	m.nativeEpoch++
+	v.mode = rf.Strict
+	m.bindings[key] = v
+	return nil
+}
+
+// RollbackClassStrengthen binds a Strict child back to this agent's
+// committed Audit route (DESIGN 4.4 step 5): after an Audit to Strict
+// switch that did not commit (IG's census refusal, a drain timeout, any
+// definite refusal), or at a later refresh when that failed. The route is
+// attested Audit first (AttestCommittedAuditGeneration), then
+// CommitClassWeaken sets the child Audit at that generation in one row
+// update: no refence, no EPERM window. Nothing to do (nil) when the child is
+// not Strict and bound over a committed Audit route of this agent. On a
+// failure the child stays Strict and bound (fail-closed: only an agent
+// outage denies) and the caller retries at the next refresh.
+func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandboxpolicy.Binding) error {
+	key := fenceBindingID(b)
+	m.mu.Lock()
+	if m.refusal != nil {
+		m.mu.Unlock()
+		return m.refusal
+	}
+	v, ok := m.bindings[key]
+	native := m.native[key]
+	if !ok || v.pod == 0 || native == nil || native.class != rf.Audit || native.maybeAudit {
+		m.mu.Unlock()
+		return nil
+	}
+	strict, err := m.strictChildBound(v)
+	if err != nil || !strict {
+		m.mu.Unlock()
+		return err
+	}
+	attester, _ := m.attester.(CommittedAuditAttester)
+	expectedPod, nativeEpoch, validator := m.pods[v.pod], m.nativeEpoch, m.validator
+	m.mu.Unlock()
+	if attester == nil {
+		return errors.New("no committed Audit route attester: the exec fence child stays Strict")
+	}
+	// Backend mutation takes the native record lock before entering our
+	// guard: never call the attester under m.mu (as VerifyAndMove).
+	lease, err := validator.Acquire(ctx, b)
+	var generation uint64
+	if err == nil {
+		defer lease.Close()
+		generation, err = attester.AttestCommittedAuditGeneration(ctx, b)
+		if err == nil {
+			if generation == 0 {
+				err = errors.New("zero native generation")
+			} else {
+				err = lease.Check()
+			}
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if m.refusal != nil {
+		return m.refusal
+	}
+	if m.bindings[key] != v || m.pods[v.pod] != expectedPod || m.nativeEpoch != nativeEpoch {
+		return errors.New("exec fence changed during the rollback's attestation")
+	}
+	weaken := m.classWeaker()
+	if weaken == nil {
+		return errors.New("exec restart fence has no class weaken operation")
+	}
+	ref, err := weaken.CommitClassWeaken(expectedPod, v.child, generation)
+	if err != nil {
+		return err
+	}
+	m.pods[v.pod] = ref
+	v.mode, v.strengthen = rf.Audit, false
+	m.bindings[key] = v
 	return nil
 }
 

@@ -317,38 +317,6 @@ func TestSharedClassChangeRefusalMapping(t *testing.T) {
 	}
 }
 
-// Release A: on a capable node an Audit to Strict revision is never sent
-// with AllowClassChange, also when a plan carries the intent: it ends in the
-// Audit to Strict refusal (ExecKeepsAuditError, the controller's
-// ExecModeSwitchRestartRequired) with the live Audit route kept.
-// ErrSharedClassChangeTainted is unreachable (IG runs its census only for a
-// strictward class change it was asked for).
-func TestSharedAuditToStrictNeverAllowed(t *testing.T) {
-	ctx := context.Background()
-	refusal := fmt.Errorf("revision of route slot 1 changes the execution class: %w", fullruntime.ErrSharedClassChange)
-	for _, withIntent := range []bool{false, true} {
-		f := capableFixture(t)
-		if r, err := f.backend.Replace(ctx, f.binding, auditPlan()); err != nil || !r.Committed {
-			t.Fatalf("Audit publication: %+v %v", r, err)
-		}
-		s := f.node.sessions[0]
-		s.compileErr = refusal
-		next := singlePlan()
-		next.ExecClassChange = withIntent
-		if _, err := f.backend.Replace(ctx, f.binding, next); !errors.As(err, new(*sandboxpolicy.ExecKeepsAuditError)) {
-			t.Fatalf("intent %v: %v, want the Audit to Strict refusal", withIntent, err)
-		}
-		for _, in := range s.inputs {
-			if in.AllowClassChange {
-				t.Fatalf("intent %v: AllowClassChange sent", withIntent)
-			}
-		}
-		if rec := f.backend.records[key(f.binding)]; rec.revision != auditPlan().Revision {
-			t.Fatalf("last-good Audit not kept: %q", rec.revision)
-		}
-	}
-}
-
 // IG's drain wait for a busy route must end before FullBackend's operation
 // timeout does: otherwise the context ends it, and a Strict to Audit switch
 // that waits for an exec fails with the context error and a pending

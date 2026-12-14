@@ -210,6 +210,9 @@ type ExecBindResult struct {
 	// policy selection (sandboxpolicy.StartingResult.NotSelected), never
 	// from an error. Nothing is to bind; the container is admitted for exec.
 	NotSelected bool
+	// ExecAudit: the confirmed exec route is Audit only
+	// (sandboxpolicy.StartingResult.ExecAudit).
+	ExecAudit bool
 }
 
 // Alert kinds (owner decision D12: alerts for a broken policy and a section
@@ -2021,7 +2024,7 @@ func (p *Plugin) runtimeName() string {
 //   - Audit: never blocks (owner OD-4(b)): a refused bind (capacity, an IG
 //     terminal refusal, any error) is admitted as NotStartGated, reported,
 //     with the reason (and the sections' own state, if any) in the status.
-func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, sb Sandbox, c sandboxpolicy.PodClassification, deadline time.Time, state PodState, keep bool) error {
+func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Container, sb Sandbox, req sandboxpolicy.ClassifyRequest, c sandboxpolicy.PodClassification, deadline time.Time, state PodState, keep bool) error {
 	res, err := p.gate.BindExec(ctx, sb, ctr, p.runtimeName(), c, deadline)
 	if err != nil && sandboxpolicy.OnlyStale(err) {
 		// Nothing was published: the caller admits again on a fresh
@@ -2057,6 +2060,18 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 		}
 		p.setStatus(pod, c, StateNotStartGated, reason)
 		return nil
+	}
+	if err == nil && res.Confirmed && res.ExecAudit {
+		// The route was published Audit. A configuration that moved to a
+		// Strict classification since (DESIGN 5, Q8) refuses the start:
+		// nothing more is published here, no class change runs in the NRI
+		// handler, and kubelet's retry starts a new container Strict from
+		// its first publication. A move toward Audit, or none, starts.
+		if now := p.classify(ctx, req, deadline); now.Class == sandboxpolicy.PodSelected && now.Strict && now.ConfigDigest != c.ConfigDigest {
+			why := "the classification moved to Strict after the exec route was published Audit; the start is refused and retried Strict"
+			p.setStatus(pod, now, StateFaulted, why)
+			return fmt.Errorf("start gate: container %s of pod %s refused: %s", ctr.GetName(), podName(pod), why)
+		}
 	}
 	p.setExecFailure(sb.UID, ctr.GetName(), "")
 	switch {
@@ -2259,7 +2274,7 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 					if unbound {
 						return p.execUnbound(ctx, pod, ctr, sb, c, StateNotStartGated, nil, deadline)
 					}
-					if err := p.startExec(ctx, pod, ctr, sb, c, deadline, StateNotStartGated, true); err != errExecStale {
+					if err := p.startExec(ctx, pod, ctr, sb, req, c, deadline, StateNotStartGated, true); err != errExecStale {
 						return err
 					}
 					unbound = !retry
@@ -2277,7 +2292,7 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 				if unbound {
 					return p.execUnbound(ctx, pod, ctr, sb, c, "", nil, deadline)
 				}
-				if err := p.startExec(ctx, pod, ctr, sb, c, deadline, "", false); err != errExecStale {
+				if err := p.startExec(ctx, pod, ctr, sb, req, c, deadline, "", false); err != errExecStale {
 					return err
 				}
 				unbound = !retry
@@ -2313,7 +2328,7 @@ func (p *Plugin) admitContainer(ctx context.Context, pod *api.PodSandbox, ctr *a
 			if unbound {
 				return p.execUnbound(ctx, pod, ctr, sb, c, state, confs, deadline)
 			}
-			if err := p.startExec(ctx, pod, ctr, sb, c, deadline, state, false); err != errExecStale {
+			if err := p.startExec(ctx, pod, ctr, sb, req, c, deadline, state, false); err != errExecStale {
 				return err
 			}
 			unbound = !retry

@@ -584,12 +584,54 @@ func TestInvariants(t *testing.T) {
 		{"restart/exec only", func(t *testing.T) *invWorld { w := invRestart(t, false); refresh(t, w); return w }},
 		{"restart/exec and network", func(t *testing.T) *invWorld { w := invRestart(t, true); refresh(t, w); return w }},
 	}
+	// Toward Strict (SUB-10616): an Audit route edited to Strict.
+	toStrict := func(setup func(s *strictCase), refreshes int) func(t *testing.T) *invWorld {
+		return func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			setup(s)
+			for range refreshes {
+				refresh(t, w)
+			}
+			return w
+		}
+	}
+	cells = append(cells, []struct {
+		name string
+		run  func(t *testing.T) *invWorld
+	}{
+		{"to strict/committed", toStrict(func(*strictCase) {}, 1)},
+		{"to strict/ineligible", toStrict(func(s *strictCase) { s.routes.census = ExecStrictCensus{Tainted: 1} }, 1)},
+		{"to strict/census unreadable", toStrict(func(s *strictCase) { s.routes.censusErr = errors.New("census failed") }, 1)},
+		{"to strict/tainted at publish", toStrict(func(s *strictCase) { s.routes.tainted = &ExecStrictCensus{Untracked: 1} }, 1)},
+		{"to strict/drain", toStrict(func(s *strictCase) { s.routes.drains = 1 }, 1)},
+		{"to strict/definite refusal", toStrict(func(s *strictCase) { s.routes.refuse = errors.New("no free policy object") }, 1)},
+		{"to strict/refusal, rollback failed", toStrict(func(s *strictCase) {
+			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 1
+		}, 1)},
+		{"to strict/rollback failed then retried", toStrict(func(s *strictCase) {
+			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 1
+		}, 2)},
+		{"to strict/unknown", toStrict(func(s *strictCase) {
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+		}, 1)},
+		{"to strict/latched", toStrict(func(s *strictCase) { s.routes.unknown = true }, 2)},
+		{"to strict/unsupported fence", toStrict(func(s *strictCase) { s.fence.strengthen = false }, 1)},
+	}...)
 	for _, cell := range cells {
 		t.Run(cell.name, func(t *testing.T) {
 			w := cell.run(t)
 			checkInvariants(t, w)
 		})
 	}
+}
+
+// invStrict is strictSetup as an invWorld (one Audit exec policy, edited to
+// Strict, not refreshed yet).
+func invStrict(t *testing.T) (*invWorld, *strictCase) {
+	s := strictSetup(t)
+	w := &invWorld{c: s.c, routes: s.routes.igRoutes, sr: s.routes.switchRoutes, fence: s.fence.switchFence, writer: s.writer, uids: []string{"exec"}, client: s.client}
+	w.watchRefences()
+	return w, s
 }
 
 // invHeld deletes the Strict policy of a running container (the allow-all
@@ -668,6 +710,16 @@ func checkInvariants(t *testing.T, w *invWorld) {
 			if w.routes.class[key] != "strict" || held || sw.unknown || unconfirmed {
 				t.Errorf("R4: %s claims Strict with route %q, held %v, unknown %v, unconfirmed %v: %q", uid, w.routes.class[key], held, sw.unknown, unconfirmed, msg)
 			}
+		}
+		// R3/R4, Audit side, toward Strict: a last-good Audit claim only for
+		// a confirmed Audit route the fence does not keep Strict (rollback).
+		if strings.Contains(msg, "last-good Audit exec policy enforced") || strings.Contains(msg, "keep their last-good Audit exec policy") {
+			if w.routes.class[key] != "audit" || sw.unknown || sw.rollbackPending || unconfirmed {
+				t.Errorf("R4: %s claims the last-good Audit route with route %q, unknown %v, rollback pending %v, unconfirmed %v: %q", uid, w.routes.class[key], sw.unknown, sw.rollbackPending, unconfirmed, msg)
+			}
+		}
+		if sw.rollbackPending && (ready.Status == metav1.ConditionTrue || !strings.Contains(msg, execSwitchRollbackTail)) {
+			t.Errorf("R7: %s rollback pending (child Strict) but the status does not say so: %s %q", uid, ready.Status, msg)
 		}
 		// R4, Audit side: no last-good Audit claim while the outcome is
 		// unknown (IG may run Strict).

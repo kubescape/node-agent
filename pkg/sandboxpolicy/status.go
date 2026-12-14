@@ -353,7 +353,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		var refusals []string
 		if switchReason, switchParts := execSwitchParts(failure); switchReason != "" {
 			onlyKeepsStrict := !unconfirmedOther && !podFaulted && protectionKeepsStrictOnly(failure)
-			if slices.ContainsFunc(switchParts, func(part statusPart) bool { return part.text == execSwitchEndedUnknownMessage }) {
+			if slices.ContainsFunc(switchParts, func(part statusPart) bool {
+				return part.text == execSwitchEndedUnknownMessage || part.text == execSwitchToStrictUnknownMessage
+			}) {
 				// The last-good Strict route is not retained: IG's
 				// latched route may run Audit (the part says so). Only
 				// that clause is replaced, whatever reason a keeps-Audit
@@ -375,7 +377,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			weakenInMessage = true
 		}
 		if kept+lost > 0 {
-			refusals = append(refusals, keepsAuditStatusMessage(kept, lost))
+			refusals = append(refusals, keepsAuditStatus(failure))
 		}
 		// Strict to Audit refused: say, over every binding of the policy,
 		// whether the Strict route still enforces or, owned by no one, the
@@ -626,6 +628,14 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			status.HTTP = http
 			status.Truncated = status.Truncated || truncated
 		}
+	}
+
+	if cs, reason, message, ok := c.strictEligibleCondition(p.identity.UID); ok && p.spec.Mode != api.ModeOff && p.hasExec() {
+		// Informational, like ExecBindingHeld: never part of Ready. Only a
+		// policy with an Audit exec binding on this node has one.
+		summary, truncated := boundedText(message, api.MaxStatusDiagnosticLength)
+		status.Truncated = status.Truncated || truncated
+		status.Conditions = append(status.Conditions, metav1.Condition{Type: ExecStrictEligible, Status: metav1.ConditionStatus(cs), Reason: reason, Message: summary, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
 	}
 
 	var dropped bool
@@ -1095,7 +1105,7 @@ func degradedCondition(rep RateReport) *metav1.Condition {
 // later ones survives. Unlisted types go last.
 var conditionPriority = []string{"Ready", "Degraded", "StartGatePods", "StartGateUnavailable",
 	"NetworkNotEnforced", "FileNotEnforced", "IdentityNotEnforced", "ExecLoaderAllowed", "ExecMappingsNotEnforceable",
-	"AdoptedLastGood", "RestartSurvival", "ExecRootMismatch", "RuntimeHelperExemption", "ActiveRevision", "ExecBindingHeld"}
+	"AdoptedLastGood", "RestartSurvival", "ExecRootMismatch", "RuntimeHelperExemption", "ActiveRevision", "ExecBindingHeld", ExecStrictEligible}
 
 // capConditions keeps at most api.MaxStatusConditions conditions, by
 // conditionPriority, in their original order; dropped reports a cut.

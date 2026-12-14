@@ -123,10 +123,15 @@ type MetricsManager interface {
 	// connections the start gate lost.
 	ReportSandboxPolicyStartGateDisconnects(delta uint64)
 	// ReportSandboxPolicyExecModeSwitch counts one live exec mode switch
-	// outcome of a running container (direction strict_to_audit; result
+	// outcome of a running container (direction strict_to_audit: result
 	// committed, weaken_pending, draining, failed, interrupted, unknown,
-	// unsupported).
+	// unsupported; direction to_strict: committed, tainted, draining,
+	// failed, unknown).
 	ReportSandboxPolicyExecModeSwitch(direction, result string)
+	// ReportSandboxPolicyExecModeSwitchIneligible sets how many Audit exec
+	// bindings IG's census read with Audit history at the last reconcile
+	// (they cannot switch to Strict without a restart).
+	ReportSandboxPolicyExecModeSwitchIneligible(bindings int)
 	// ReportSandboxPolicyExecModeSwitchDrain records how long one switch
 	// publication took (committed, or refused as draining), in seconds.
 	ReportSandboxPolicyExecModeSwitchDrain(seconds float64)

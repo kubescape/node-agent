@@ -4,9 +4,12 @@
 package igbackend
 
 import (
+	"context"
 	"errors"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
+
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 )
 
 // sharedClassChange is the IG surface of a live exec class change
@@ -60,3 +63,69 @@ func (nodeClassChange) Draining(err error) bool {
 func (e *SharedEngine) ExecModeSwitchSupported() bool {
 	return e.mode != sharedQualification && e.unavailable == nil && e.classChange != nil && e.classChange.Supported()
 }
+
+// strictCensus is IG's census in the controller's terms.
+func strictCensus(c fullruntime.SharedClassChangeCensus) sandboxpolicy.ExecStrictCensus {
+	return sandboxpolicy.ExecStrictCensus{
+		Tainted:   c.Tainted + c.Quarantined + c.Unreadable,
+		Untracked: c.Untracked,
+		Sticky:    c.Sticky != 0,
+		Unstamped: !c.Stamped,
+	}
+}
+
+// sharedEligibilitySession is a session that reads IG's advisory
+// class-change census (fullruntime.BindingSession).
+type sharedEligibilitySession interface {
+	ClassChangeEligibility(context.Context) (fullruntime.SharedClassChangeEligibility, error)
+}
+
+// strictEligibility is IG's advisory census of this binding's live Audit
+// route (DESIGN 3.4). Unknown (an error) unless the route is committed,
+// Audit, not latched and not pending.
+func (i *sharedInstance) strictEligibility(ctx context.Context) (sandboxpolicy.ExecStrictCensus, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	switch {
+	case i.removed || i.terminal != nil || i.generation == 0 || i.pending != 0:
+		return sandboxpolicy.ExecStrictCensus{}, errors.New("no committed exec route to census")
+	case !sandboxpolicy.ExecPlanAuditOnly(i.plan):
+		return sandboxpolicy.ExecStrictCensus{}, errors.New("the exec route is not Audit")
+	}
+	session, ok := i.session.(sharedEligibilitySession)
+	if !ok {
+		return sandboxpolicy.ExecStrictCensus{}, errors.New("the exec session reads no class-change census")
+	}
+	report, err := session.ClassChangeEligibility(ctx)
+	if err != nil {
+		return sandboxpolicy.ExecStrictCensus{}, err
+	}
+	census := strictCensus(report.Census)
+	if report.Eligible != census.Eligible() {
+		// IG's verdict and its counts disagree: never eligible on a doubt.
+		census.Unstamped = true
+	}
+	return census, nil
+}
+
+// ExecStrictEligibility is IG's advisory census of the binding's live Audit
+// exec route (sandboxpolicy.ExecStrictEligibilityReader).
+func (b *FullBackend) ExecStrictEligibility(ctx context.Context, binding sandboxpolicy.Binding) (sandboxpolicy.ExecStrictCensus, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.operationTimeout)
+	defer cancel()
+	r, _, err := b.lockRecord(ctx, binding, false)
+	if err != nil {
+		return sandboxpolicy.ExecStrictCensus{}, err
+	}
+	if r == nil {
+		return sandboxpolicy.ExecStrictCensus{}, errors.New("binding has no exec route")
+	}
+	defer b.unlockRecord(key(binding), r)
+	instance, ok := r.instance.(*sharedInstance)
+	if !ok || r.retiring || r.protocolFault || r.pending != 0 {
+		return sandboxpolicy.ExecStrictCensus{}, errors.New("binding has no committed shared exec route")
+	}
+	return instance.strictEligibility(ctx)
+}
+
+var _ sharedEligibilitySession = (*fullruntime.BindingSession)(nil)

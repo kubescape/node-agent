@@ -46,8 +46,9 @@ import (
 //     re-created same-mode policy reports ExecHoldExpired at each refresh.
 //   - switch (Strict only): no hold. The bound policy is edited in place
 //     to Audit: the live route switches (Ready, would-deny verdicts, no
-//     refused exec at any probe), then an edit back to Strict is refused
-//     with ExecModeSwitchRestartRequired and the route stays Audit.
+//     refused exec at any probe), then an edit back to Strict switches it
+//     in place again (SUB-10616: no live Audit history), Ready and
+//     enforced.
 //
 // Environment: IG_EXEC_E2E=1, IG_EXEC_E2E_HOLD_CASE (same | modechange |
 // expiry | switch, the last Strict only), IG_IMAGE_EVIDENCE_CONTAINER_ID, IG_EXEC_E2E_POD_NAME and
@@ -255,14 +256,17 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 			ready(label, "uid-hold-1", metav1.ConditionTrue, "")
 			probe(label, "audit", "uid-hold-1")
 		}
+		// Back to Strict (SUB-10616): the audited probes have exited, so
+		// IG's census reads no live Audit history and the route switches in
+		// place.
 		edit("uid-hold-1", api.ModeEnforce, 3)
 		for i := 1; i <= 2; i++ {
 			label := fmt.Sprintf("back to Strict %d", i)
-			if err := refresh(label); !errors.Is(err, sandboxpolicy.ErrExecKeepsAudit) {
-				fail("%s: refresh error %v, want the Audit to Strict refusal", label, err)
+			if err := refresh(label); err != nil {
+				fail("%s: %v", label, err)
 			}
-			ready(label, "uid-hold-1", metav1.ConditionFalse, sandboxpolicy.ExecModeSwitchRestartRequired)
-			probe(label, "audit", "")
+			ready(label, "uid-hold-1", metav1.ConditionTrue, "")
+			probe(label, "enforce", "uid-hold-1")
 		}
 		require.Empty(t, failures)
 		return

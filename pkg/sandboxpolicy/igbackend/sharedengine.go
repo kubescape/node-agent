@@ -1098,16 +1098,16 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	// enforceable.
 	wantGate := imageOnlyExec(input.Source)
 	input.ExecMap = fullruntime.SharedExecMap{Judge: wantGate}
-	// A Strict to Audit switch of the live route (the controller's intent,
-	// a capable product object, and the class IG froze is Strict): IG is
-	// asked to accept the class change. Without the intent or the
-	// capability IG refuses it as before (ErrSharedClassChange).
+	// A switch of the live route's class (the controller's intent, a
+	// capable product object, and a plan of the other class than the one
+	// IG froze): IG is asked to accept the class change. Without the
+	// intent or the capability IG refuses it as before
+	// (ErrSharedClassChange). Toward Strict (SUB-10616) IG runs its census
+	// inside the publish and may refuse with ErrSharedClassChangeTainted.
 	classChange := i.engine.classChange
 	switching := plan.ExecClassChange && classChange != nil && classChange.Supported() &&
-		sandboxpolicy.ExecPlanAuditOnly(plan) && !sandboxpolicy.ExecPlanAuditOnly(i.plan)
+		sandboxpolicy.ExecPlanAuditOnly(plan) != sandboxpolicy.ExecPlanAuditOnly(i.plan)
 	if switching {
-		// Never strictward (plan Audit-only, frozen class Strict), so IG never
-		// runs its census and ErrSharedClassChangeTainted cannot arrive.
 		classChange.Allow(&input)
 	}
 	// A resume republishes an unknown outcome: an attempt refused before its
@@ -1172,6 +1172,15 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			// empty: nothing of this publication can commit later.
 			i.endLocked(compiled.Generation, err, plan)
 			return fullruntime.PublicationResult{}, terminalBindingError(err)
+		}
+		var tainted *fullruntime.SharedClassChangeTaintedError
+		if switching && errors.As(err, &tainted) {
+			// IG's census (or the kernel's taint token) refused the Audit to
+			// Strict switch before any commit: nothing is pending, the
+			// last-good Audit route stays. A resume keeps the earlier
+			// unknown outcome.
+			notCommitted(compiled.Generation)
+			return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchTaintedError{Census: strictCensus(tainted.Census), Err: err}
 		}
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
 		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))

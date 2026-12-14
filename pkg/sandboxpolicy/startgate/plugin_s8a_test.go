@@ -488,3 +488,43 @@ func TestS8bAuditUnboundCensus(t *testing.T) {
 		})
 	}
 }
+
+// TestS8aStartRefusedWhenMovedToStrict: the exec route was bound and
+// confirmed Audit, then the configuration moved the pod to Strict before the
+// reply (DESIGN 5, Q8): the start is refused (kubelet retries, the new
+// container starts Strict) and nothing else is published. A move toward
+// Audit, no move, or a Strict bind starts as before. Before, every confirmed
+// bind started.
+func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
+	digest := func(b byte) [32]byte { return [32]byte{b} }
+	at := func(c sandboxpolicy.PodClassification, d byte) sandboxpolicy.PodClassification {
+		c.ConfigDigest = digest(d)
+		return c
+	}
+	for _, tc := range []struct {
+		name      string
+		from, to  sandboxpolicy.PodClassification
+		execAudit bool
+		refused   bool
+	}{
+		{name: "audit to strict", from: at(withExec(sel(false)), 1), to: at(withExec(sel(true)), 2), execAudit: true, refused: true},
+		{name: "no move", from: at(withExec(sel(false)), 1), to: at(withExec(sel(false)), 1), execAudit: true},
+		{name: "same digest", from: at(withExec(sel(false)), 1), to: at(withExec(sel(true)), 1), execAudit: true},
+		{name: "strict bind", from: at(withExec(sel(true)), 1), to: at(withExec(sel(true)), 2)},
+		{name: "toward audit", from: at(withExec(sel(true)), 1), to: at(withExec(sel(false)), 2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &fakeGate{classes: []sandboxpolicy.PodClassification{tc.from, tc.to}, marks: [][]sandboxpolicy.PodSectionResult{ok()}, confs: conf(sandboxpolicy.PodSectionConfirmed, tc.from.Strict), fenceActive: true, bind: ExecBindResult{Confirmed: true, ExecAudit: tc.execAudit}}
+			var alerts []Alert
+			p := configured(t, g, &alerts)
+			err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app"))
+			noFatal(t, err)
+			if refused := err != nil && strings.Contains(err.Error(), "moved to Strict"); refused != tc.refused || !tc.refused && err != nil {
+				t.Fatalf("err = %v, want refused %v", err, tc.refused)
+			}
+			if n := g.count("BindExec"); n != 1 {
+				t.Fatalf("BindExec called %d times: %v", n, g.calls)
+			}
+		})
+	}
+}
