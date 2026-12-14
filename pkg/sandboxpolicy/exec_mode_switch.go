@@ -224,6 +224,10 @@ const (
 	// routeReleaseLost is a released child that met a non-Audit plan
 	// (execSwitch.releaseLost).
 	routeReleaseLost = "release-lost"
+	// routeAdopted: an Audit route of this agent committed over a previous
+	// agent's Strict child (ExecFenceAdoptedError) that the fence has not
+	// released yet: every exec is denied until it does.
+	routeAdopted = "adopted"
 	// routeUnknown marks an Audit to Strict switch of unknown outcome that
 	// the next refresh resumes.
 	routeUnknown = "unknown"
@@ -258,7 +262,7 @@ const auditClaimPhrase = "the Audit exec policy is enforced"
 const execEndedMayBeAuditPhrase = "the exec route may be Audit and protection is unconfirmed until the container restarts"
 
 // switchRoutes orders the route variants of one reason in the message.
-var switchRouteOrder = []string{"", routeHeld, routeUnconfirmed}
+var switchRouteOrder = []string{"", routeHeld, routeUnconfirmed, routeAdopted}
 
 // execSwitchMessages: the message of each waiting reason per route variant.
 var execSwitchMessages = map[string]map[string]string{
@@ -266,6 +270,7 @@ var execSwitchMessages = map[string]map[string]string{
 		"":               execSwitchingMessage,
 		routeHeld:        execSwitchHeldMessage,
 		routeUnconfirmed: execSwitchUnconfirmedMessage,
+		routeAdopted:     execSwitchAdoptedMessage,
 	},
 	ExecModeSwitchDraining: {
 		"":               execSwitchDrainingMessage,
@@ -327,6 +332,7 @@ func (e *PublicationLatchedError) Is(target error) bool {
 }
 
 const (
+	execSwitchAdoptedMessage                = "the exec restart fence keeps a previous agent's Strict child of this container under its Audit exec route: every exec in it is denied until the release after the Audit commit; retried at each refresh"
 	execSwitchInterruptedMessage            = "exec restart fence is still Strict for this container and this agent cannot change it; restart the container to apply Audit"
 	execSwitchDrainingMessage               = "switching exec from Strict to Audit: execs of the old revision were still in flight; last-good Strict exec policy enforced, retried at the next refresh"
 	execSwitchUnsupportedMessage            = "this node's exec engine cannot switch a running container from Strict to Audit; it keeps its Strict exec policy until it restarts"
@@ -650,14 +656,27 @@ const statusMoreMarker = "+%d more (see the status error)"
 // cause other than it and errProtectionUnconfirmed (wrappers aside): the
 // binding is unconfirmed only by the fence keeping its child Strict.
 func keepsStrictOnly(err error) bool {
+	return onlyCause(err, func(e error) bool { _, ok := e.(*keepsStrictError); return ok })
+}
+
+// adoptedOnly is keepsStrictOnly for an Audit route over a previous
+// agent's Strict child (ExecFenceAdoptedError): the fence keeps it Strict.
+func adoptedOnly(err error) bool {
+	return onlyCause(err, func(e error) bool { _, ok := e.(*ExecFenceAdoptedError); return ok })
+}
+
+// onlyCause reports whether err holds a cause that is, and no other cause
+// than such ones and errProtectionUnconfirmed (wrappers aside).
+func onlyCause(err error, is func(error) bool) bool {
 	found := false
 	var walk func(error) bool
 	walk = func(e error) bool {
+		if is(e) {
+			found = true
+			return true
+		}
 		switch u := e.(type) {
 		case nil:
-			return true
-		case *keepsStrictError:
-			found = true
 			return true
 		case interface{ Unwrap() []error }:
 			for _, inner := range u.Unwrap() {
@@ -683,6 +702,45 @@ func keepsStrictOnly(err error) bool {
 // binding is unconfirmed because the fence keeps it Strict over no route of
 // this agent.
 func protectionKeepsStrictOnly(err error) bool {
+	return protectionOnly(err, func(e error) bool { return errors.As(e, new(*keepsStrictError)) })
+}
+
+// fenceAdopted finds the ExecFenceAdoptedError in err, also inside a
+// protectionError (which errors.As does not open); nil when none.
+func fenceAdopted(err error) *ExecFenceAdoptedError {
+	var found *ExecFenceAdoptedError
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecFenceAdoptedError:
+			found = u
+			return
+		case *protectionError:
+			walk(u.error)
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+	return found
+}
+
+// protectionAdoptedOnly: every unconfirmed binding in err is an Audit route
+// over a previous agent's Strict child (ExecFenceAdoptedError), whose switch
+// state names it.
+func protectionAdoptedOnly(err error) bool {
+	return protectionOnly(err, func(e error) bool { return errors.As(e, new(*ExecFenceAdoptedError)) })
+}
+
+// protectionOnly: every protectionError in err has a cause that is.
+func protectionOnly(err error, is func(error) bool) bool {
 	ok := true
 	var walk func(error)
 	walk = func(e error) {
@@ -690,7 +748,7 @@ func protectionKeepsStrictOnly(err error) bool {
 		case nil:
 			return
 		case *protectionError:
-			ok = ok && errors.As(u.error, new(*keepsStrictError))
+			ok = ok && is(u.error)
 			return
 		case interface{ Unwrap() []error }:
 			for _, inner := range u.Unwrap() {
@@ -1227,6 +1285,22 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 	}
 	var keepsStrict *keepsStrictError
 	if !b.classChange {
+		if adopted := fenceAdopted(backendErr); adopted != nil {
+			// An Audit route over a previous agent's Strict child: never
+			// the Audit route claimed before the release republishes it.
+			if !adopted.Released {
+				return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitching, route: routeAdopted})
+			}
+			// Released: stated, then cleared once the census republished
+			// it (retryRollback's released branch, StrictChildReleased).
+			sw := execSwitch{toStrict: true, execRollback: execRollback{rollbackPending: true, released: true}}
+			if c.execSwitches == nil {
+				c.execSwitches = map[string]execSwitch{}
+			}
+			c.execSwitches[key] = sw
+			logger.L().Info("sandbox policy: exec restart fence released a previous agent's Strict child after its Audit route committed", helpers.String("key", key))
+			return switchState(backendErr, sw.rollbackState())
+		}
 		if exec.Committed {
 			// A known commit without the intent (a Strict revision after
 			// an aborted unknown switch, an exec section removed): the

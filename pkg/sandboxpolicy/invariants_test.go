@@ -48,6 +48,11 @@ type invWorld struct {
 	terminalUnknown bool
 	// client: the policy store (cells that edit a policy mid-way).
 	client *fake.FakeDynamicClient
+	// adopted, adoptedRoutes: an Audit route over a previous agent's Strict
+	// child (adoption-time release). R1: while its publication is pending,
+	// the fence step (attest, refence, release) never runs.
+	adopted       *adoptedFence
+	adoptedRoutes *pendingRoutes
 }
 
 // mayBeAudit: the route may be Audit over a Strict child (the fence's R1
@@ -654,6 +659,25 @@ func TestInvariants(t *testing.T) {
 		// Review round 21 #1: a pending rollback (unbound: deny-all), then a
 		// pre-publish census that reads no history (unstamped): the unread
 		// cause goes into the rollback state, never a last-good Audit part.
+		// Adoption-time release: a previous agent's Strict child under
+		// this agent's Audit publication of unknown outcome: no fence step
+		// (R1), no Audit route claimed, the release state never shown.
+		{"adopted/audit publication pending", func(t *testing.T) *invWorld {
+			c, routes, writer, client, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeAudit))
+			pr := &pendingRoutes{switchRoutes: &switchRoutes{igRoutes: routes, supported: true}, pending: fmt.Errorf("full publication 1 requires finalization: %w", ErrPublicationPending)}
+			c.backend = pr
+			probe := &reconcileFenceProbe{backend: routes.fakeBackend, moveError: &ExecFenceAdoptedError{Released: true}}
+			// The fence admits the Audit publication over the adopted child
+			// (beforeReplace) and refuses its refence (refusesRefence).
+			f := &adoptedFence{switchFence: &switchFence{reconcileFenceProbe: probe, weaken: true, strict: map[string]bool{}}}
+			c.options.ExecFence = f
+			f.adopted = map[string]bool{bindingKey(binding()): true}
+			w := &invWorld{c: c, routes: routes, sr: pr.switchRoutes, fence: f.switchFence, writer: writer, uids: []string{"exec"}, client: client, adopted: f, adoptedRoutes: pr}
+			f.refusesRefence = func(string) bool { return true }
+			_ = c.Refresh(t.Context(), discover(binding()))
+			_ = c.Refresh(t.Context(), discover(binding()))
+			return w
+		}},
 		{"to strict/rollback pending, then an unstamped census", func(t *testing.T) *invWorld {
 			w, s := invStrict(t)
 			key := bindingKey(s.b)
@@ -803,6 +827,19 @@ func checkInvariants(t *testing.T, w *invWorld) {
 	// R1: no weaken (a rollback) or release of the strengthened child
 	// while a switch to Strict has an unknown outcome (IG may commit
 	// Strict on the route).
+	if w.adopted != nil && w.adoptedRoutes.pending != nil && (len(w.adopted.lastMove) > 0 || w.adopted.releases > 0) {
+		t.Errorf("R1: the adopted child's fence step ran (moves %v, releases %d) while its Audit publication was pending", w.adopted.lastMove, w.adopted.releases)
+	}
+	if w.adopted != nil && w.adoptedRoutes.pending != nil {
+		// R7: the kept Strict child denies every exec: said, never Ready,
+		// never the Audit route claimed.
+		for _, uid := range w.uids {
+			ready := w.writer.reports[uid].Status.Conditions[0]
+			if ready.Status == metav1.ConditionTrue || !strings.Contains(ready.Message, "every exec in it is denied") || strings.Contains(ready.Message, "Audit exec policy enforced") {
+				t.Errorf("R7: %s keeps a previous agent's Strict child, status %s %q", uid, ready.Reason, ready.Message)
+			}
+		}
+	}
 	if w.strict != nil && w.strict.whileUnknown > 0 {
 		t.Errorf("R1: %d rollbacks or releases asked while a switch to Strict had an unknown outcome", w.strict.whileUnknown)
 	}

@@ -45,11 +45,8 @@ import (
 //     Audit publication committed and before VerifyAndMove.
 //   - after-kill: a new agent process adopts the fence. The child is still
 //     Strict and bound to the dead incarnation, so every exec in the
-//     container is refused, and the fence refuses an Audit publication for
-//     it (ErrExecFenceKeepsStrict, not this agent's route): the controller
-//     reports ExecModeSwitchInterrupted for it, because the product engine
-//     advertises the class change from its image before its node starts
-//     (asserted in every phase).
+//     container is refused until this agent's Audit route commits and the
+//     fence releases the child (fenceAdoptedReleasePhase, below).
 //
 // Audit to Strict (SUB-10616), each from an Audit route handed over to this
 // incarnation (child Audit, bound):
@@ -73,9 +70,13 @@ import (
 //     container runs again with no restart.
 //   - strengthen-kill: as strengthen, but the process kills itself right
 //     after the guard strengthened the child, before IG's commit.
-//   - after-strengthen-kill: a new process adopts the fence: the child is
-//     Strict, bound to the dead incarnation, so every exec in the container
-//     is refused (fail-closed, never an unchecked Audit).
+//   - after-strengthen-kill (and after-kill): a new process adopts the
+//     fence: the child is Strict, bound to the dead incarnation, so every
+//     exec in the container is refused (fail-closed). The policy is Audit:
+//     the census adopts the child, the Audit route commits over it (still
+//     refused), the fence releases it after IG attests the commit, and the
+//     next census republishes it Audit: every exec runs, no restart
+//     (fenceAdoptedReleasePhase).
 //
 // Environment: NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1, FENCE_PROVISION_BIN,
 // FENCE_SWITCH_PHASE, FENCE_SWITCH_CONTAINER_ID, FENCE_SWITCH_PID and FENCE_SWITCH_POD_UID (a
@@ -151,60 +152,13 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The capability comes from the image before any node starts: after a
-	// restart the fence refuses every publication of an interrupted switch,
-	// so no binding starts the node, and the controller needs it to report
-	// ExecModeSwitchInterrupted rather than ProtectionUnconfirmed.
+	// restart the fence refuses a Strict-kept child's publication under any
+	// plan but an adopted Audit one, so a binding may never start the node,
+	// and the controller needs it to report ExecModeSwitchInterrupted
+	// rather than ProtectionUnconfirmed.
 	if !engine.ExecModeSwitchSupported() {
 		t.Fatal("product engine does not advertise the class change before its node starts")
 	}
-	if phase == "after-strengthen-kill" {
-		// The policy reverted to Audit: the census keeps the child Strict
-		// (its last-good class), then the publication is refused.
-		audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: fenceSwitchPlan(api.ModeAudit, "a2"), Known: true, Scope: true}
-		if err := prepareAll(ctx, m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
-			t.Fatalf("census: %v", err)
-		}
-		row := podRow("after the strengthen kill")
-		if row.Mode != rf.Strict || row.Owner == 0 || row.Owner == self {
-			t.Fatalf("child after the kill: mode %v owner %d (this incarnation %d), want Strict bound to the dead one", row.Mode, row.Owner, self)
-		}
-		if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=126") || strings.Contains(out, "allow rc=0") {
-			t.Fatalf("exec in the container after the kill: %q, want every exec refused", out)
-		}
-		// Refused as keeps-Strict over no route of this agent (the
-		// controller's ExecModeSwitchInterrupted).
-		var kept *sandboxpolicy.ExecFenceKeepsStrictError
-		if err := m.BeforeReplace(ctx, b, "a2"); !errors.As(err, &kept) || kept.Bound {
-			t.Fatalf("Audit publication after the kill: %v, want keeps-Strict over no route of this agent", err)
-		}
-		if _, err := m.ArmAndVerify(); err != nil {
-			t.Logf("arm: %v", err)
-		}
-		_ = m.Close()
-		return
-	}
-	if phase == "after-kill" {
-		audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: fenceSwitchPlan(api.ModeAudit, "a1"), Known: true, Scope: true}
-		if err := prepareAll(ctx, m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
-			t.Fatalf("census: %v", err)
-		}
-		row := podRow("after kill")
-		if row.Mode != rf.Strict || row.Owner == 0 || row.Owner == self {
-			t.Fatalf("child after the kill: mode %v owner %d (this incarnation %d), want Strict bound to the dead one", row.Mode, row.Owner, self)
-		}
-		if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=126") || strings.Contains(out, "allow rc=0") {
-			t.Fatalf("exec in the container after the kill: %q, want every exec refused", out)
-		}
-		if err := m.BeforeReplace(ctx, b, "a1"); !errors.Is(err, sandboxpolicy.ErrExecFenceKeepsStrict) {
-			t.Fatalf("Audit publication after the kill: %v, want ErrExecFenceKeepsStrict", err)
-		}
-		if _, err := m.ArmAndVerify(); err != nil {
-			t.Logf("arm: %v", err)
-		}
-		_ = m.Close()
-		return
-	}
-
 	source, err := igbackend.NewContainerdFullSource("/run/containerd/containerd.sock", "/", "/proc", "/sys/fs/cgroup", igbackend.ImageIndexLimits{})
 	if err != nil {
 		t.Fatal(err)
@@ -243,6 +197,21 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		}
 	}
 
+	if phase == "after-kill" || phase == "after-strengthen-kill" {
+		fenceAdoptedReleasePhase(ctx, t, m, full, b, self, podRow)
+		if _, err := m.ArmAndVerify(); err != nil {
+			t.Logf("arm: %v", err)
+		}
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Minute)
+		defer closeCancel()
+		if err := full.Close(closeCtx); err != nil {
+			t.Logf("backend close: %v", err)
+		}
+		_ = source.Close()
+		_ = rt.Close()
+		_ = m.Close()
+		return
+	}
 	if phase == "strengthen" || phase == "rollback" || phase == "release" || phase == "strengthen-kill" {
 		fenceStrengthenPhases(ctx, t, phase, m, full, b, self, podRow, publish)
 		if _, err := m.ArmAndVerify(); err != nil {
@@ -304,6 +273,60 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		t.Fatalf("after the stop, Audit child: %q, want every exec allowed", out)
 	}
 	_ = m.Close()
+}
+
+// fenceAdoptedReleasePhase is after-kill and after-strengthen-kill: a new
+// agent finds the child Strict, bound to the dead incarnation (every exec
+// in the container refused), and the policy is Audit (reverted). Its
+// census adopts the child (kept Strict), its Audit publication commits
+// over it, and VerifyAndMove releases it once IG attests the committed
+// route Audit (ExecFenceAdoptedError, Released); the next census
+// republishes it Audit and every exec runs again, with no container
+// restart (review round 21 #4). Before, the Audit publication was refused
+// as keeps-Strict until the container restarted.
+func fenceAdoptedReleasePhase(ctx context.Context, t *testing.T, m *ExecFenceManager, full *igbackend.FullBackend, b sandboxpolicy.Binding, self uint64, podRow func(string) rf.ChildState) {
+	t.Helper()
+	plan := fenceSwitchPlan(api.ModeAudit, "a2")
+	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: plan, Known: true, Scope: true}
+	if err := prepareAll(ctx, m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatalf("census: %v", err)
+	}
+	row := podRow("after the kill")
+	if row.Mode != rf.Strict || row.Owner == 0 || row.Owner == self {
+		t.Fatalf("child after the kill: mode %v owner %d (this incarnation %d), want Strict bound to the dead one", row.Mode, row.Owner, self)
+	}
+	if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=126") || strings.Contains(out, "allow rc=0") {
+		t.Fatalf("exec in the container after the kill: %q, want every exec refused", out)
+	}
+	if !m.AdoptedStrictChild(ctx, b) {
+		t.Fatal("census did not adopt the dead incarnation's Strict child")
+	}
+	if err := m.BeforeReplace(ctx, b, plan.Revision); err != nil {
+		t.Fatalf("Audit publication over the adopted child: %v, want admitted", err)
+	}
+	r, err := full.Replace(ctx, b, plan)
+	if err != nil || !r.Committed {
+		t.Fatalf("Audit publication: %+v %v", r, err)
+	}
+	if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=126") || strings.Contains(out, "allow rc=0") {
+		t.Fatalf("exec after the Audit commit, before the release: %q, want every exec refused (child still Strict)", out)
+	}
+	var adopted *sandboxpolicy.ExecFenceAdoptedError
+	if err := m.VerifyAndMove(ctx, b, plan.Revision); !errors.As(err, &adopted) || !adopted.Released {
+		t.Fatalf("VerifyAndMove: %v, want the adopted child released", err)
+	}
+	if row := podRow("released"); row.Mode != rf.Off {
+		t.Fatalf("released child %+v, want Off", row)
+	}
+	if err := prepareAll(ctx, m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
+		t.Fatalf("republish census: %v", err)
+	}
+	if row := podRow("republished"); row.Mode != rf.Audit || !m.StrictChildReleased(ctx, b) {
+		t.Fatalf("republished child %+v, released %v, want Audit", row, m.StrictChildReleased(ctx, b))
+	}
+	if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=0") || !strings.Contains(out, "allow rc=0") {
+		t.Fatalf("exec after the release: %q, want every exec run (Audit), no container restart", out)
+	}
 }
 
 // killAfterStrengthen is the fence as the backend's guard, killing the

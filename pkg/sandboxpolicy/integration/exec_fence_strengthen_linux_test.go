@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
@@ -246,40 +247,163 @@ func TestExecFenceAuditToStrictAfterFailedRollback(t *testing.T) {
 }
 
 // An agent that crashed after the strengthen, before the commit or the
-// rollback (DESIGN 4.5 "A->S after step 2", accepted fail-closed): the next
-// agent finds the child Strict, bound to the dead incarnation, under a
-// Strict pod fallback, and holds no custody of its route. An Audit plan
-// (the policy reverted) is refused as keeps-Strict over no route of this
-// agent (Bound false), which the controller reports as
-// ExecModeSwitchInterrupted on a node that can switch
-// (TestExecModeSwitchInterruptedAfterRestart), never Ready; nothing is
-// weakened or refenced, and RollbackClassStrengthen does nothing (no
-// custody). The kernel phases strengthen-kill and after-strengthen-kill
-// show the same on a real fence.
-func TestExecFenceAuditToStrictCrashAfterStrengthen(t *testing.T) {
-	m, f, b := testFenceManager()
-	s := &strengthenFenceFake{weakenFenceFake: &weakenFenceFake{runtimeFenceFake: f}}
-	m.kernel = s
-	child := rf.ChildRef{ID: 11, Identity: fenceBindingID(b)}
-	f.state = rf.PodState{PodRef: rf.PodRef{ID: 10, UIDHash: fenceHash("pod"), Revision: 4}, Fallback: rf.Strict, Children: []rf.ChildState{{ChildRef: child, Mode: rf.Strict, Owner: 7, Generation: 5}}}
-	audit := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeAudit, "a1"), Known: true, Scope: true}
-	if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit}); err != nil {
-		t.Fatal(err)
+// rollback (DESIGN 4.5 "A->S after step 2"): the next agent finds the child
+// Strict, bound to the dead incarnation, and holds no custody of its route
+// (review round 21 #4, owner decision: adoption-time release). An Audit plan
+// (the policy reverted) publishes its Audit route over the kept Strict
+// child (fail-closed meanwhile); after the commit VerifyAndMove releases the
+// child (refence, CommitPolicyWithdrawal Off) once IG attests the committed
+// route Audit with nothing pending, never moves it; the next census
+// republishes it Audit. Before, the Audit publication was refused as
+// keeps-Strict until the container restarted. Kept Strict (keeps-Strict,
+// no refence): a Strict plan, a child of this process's own earlier census,
+// a disarmed fence, a pending Audit outcome, a failed attestation
+// (retried), and a plan without exec.
+func TestExecFenceAdoptedStrictChild(t *testing.T) {
+	setup := func(t *testing.T) (*ExecFenceManager, *strengthenFenceFake, sandboxpolicy.Binding, rf.ChildRef) {
+		m, f, b := testFenceManager()
+		s := &strengthenFenceFake{weakenFenceFake: &weakenFenceFake{runtimeFenceFake: f}}
+		m.kernel = s
+		child := rf.ChildRef{ID: 11, Identity: fenceBindingID(b)}
+		f.state = rf.PodState{PodRef: rf.PodRef{ID: 10, UIDHash: fenceHash("pod"), Revision: 4}, Fallback: rf.Strict, Children: []rf.ChildState{{ChildRef: child, Mode: rf.Strict, Owner: 7, Generation: 5}}}
+		return m, s, b, child
 	}
-	if len(f.members) != 1 || f.members[0].Mode != rf.Strict {
-		t.Fatalf("census members %+v, want the child kept Strict", f.members)
+	audit := func(b sandboxpolicy.Binding, rev string) sandboxpolicy.ExecFenceCandidate {
+		return sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeAudit, rev), Known: true, Scope: true}
 	}
-	var kept *sandboxpolicy.ExecFenceKeepsStrictError
-	if err := m.BeforeReplace(t.Context(), b, "a1"); !errors.As(err, &kept) || kept.Bound {
-		t.Fatalf("BeforeReplace: %v, want keeps-Strict over no route of this agent", err)
+	// publish runs an Audit publication: BeforeReplace, custody, commit.
+	publish := func(t *testing.T, m *ExecFenceManager, b sandboxpolicy.Binding, rev string) {
+		t.Helper()
+		if err := m.BeforeReplace(t.Context(), b, rev); err != nil {
+			t.Fatalf("BeforeReplace: %v, want the Audit publication admitted", err)
+		}
+		if _, err := m.RetainNativeBinding(t.Context(), b, rev); err != nil {
+			t.Fatal(err)
+		}
+		if m.native[fenceBindingID(b)].class != rf.Audit {
+			t.Fatalf("custody class %v, want the route's Audit", m.native[fenceBindingID(b)].class)
+		}
+		m.NativeCommitted(b, true)
 	}
-	m.SetAttester(&auditAttester{generation: 5})
-	if err := m.RollbackClassStrengthen(t.Context(), b); err != nil {
-		t.Fatalf("rollback without custody: %v", err)
+	t.Run("released after the attested Audit commit", func(t *testing.T) {
+		m, f, b, child := setup(t)
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit(b, "a1")}); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.members) != 1 || f.members[0].Mode != rf.Strict || len(f.sealed) != 0 {
+			t.Fatalf("census members %+v refenced %v, want the child kept Strict", f.members, f.sealed)
+		}
+		publish(t, m, b, "a1")
+		att := &auditAttester{generation: 9, moveGeneration: 9}
+		m.SetAttester(att)
+		var adopted *sandboxpolicy.ExecFenceAdoptedError
+		if err := m.VerifyAndMove(t.Context(), b, "a1"); !errors.As(err, &adopted) || !adopted.Released {
+			t.Fatalf("VerifyAndMove: %v, want released", err)
+		}
+		if att.calls != 1 || len(f.moved) != 0 || len(f.sealed) != 1 || f.sealed[0] != child || m.bindings[fenceBindingID(b)].mode != rf.Off {
+			t.Fatalf("attests %d moved %v refenced %v binding %+v", att.calls, f.moved, f.sealed, m.bindings[fenceBindingID(b)])
+		}
+		f.state.Children[0].Mode, f.state.Children[0].Owner, f.state.Children[0].Generation = rf.Off, 0, 0
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit(b, "a1")}); err != nil {
+			t.Fatal(err)
+		}
+		if f.members[0].Mode != rf.Audit || !m.StrictChildReleased(t.Context(), b) || m.adopted[fenceBindingID(b)] {
+			t.Fatalf("republish members %+v released %v", f.members, m.StrictChildReleased(t.Context(), b))
+		}
+	})
+	kept := func(t *testing.T, m *ExecFenceManager, f *strengthenFenceFake, b sandboxpolicy.Binding, rev string) {
+		t.Helper()
+		var refusal *sandboxpolicy.ExecFenceKeepsStrictError
+		if err := m.BeforeReplace(t.Context(), b, rev); !errors.As(err, &refusal) || refusal.Bound {
+			t.Fatalf("BeforeReplace: %v, want keeps-Strict over no route of this agent", err)
+		}
+		if len(f.sealed) != 0 || len(f.weakened) != 0 {
+			t.Fatalf("refenced %v weakened %v, want the child left Strict", f.sealed, f.weakened)
+		}
 	}
-	if len(s.weakened) != 0 || len(f.sealed) != 0 {
-		t.Fatalf("weakened %v refenced %v, want the child left Strict", s.weakened, f.sealed)
-	}
+	t.Run("own earlier census", func(t *testing.T) {
+		m, f, b, _ := setup(t)
+		m.censused = map[uint64]bool{fenceBindingID(b): true}
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit(b, "a1")}); err != nil {
+			t.Fatal(err)
+		}
+		kept(t, m, f, b, "a1")
+	})
+	t.Run("disarmed", func(t *testing.T) {
+		m, f, b, _ := setup(t)
+		f.snapshot.LiveIncarnation = 0
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit(b, "a1")}); err != nil {
+			t.Fatal(err)
+		}
+		kept(t, m, f, b, "a1")
+	})
+	t.Run("identity mismatch", func(t *testing.T) {
+		m, f, b, _ := setup(t)
+		f.state.Children[0].Identity++ // a reused cgroup ID of another incarnation
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit(b, "a1")}); err == nil {
+			t.Fatal("census of a reused child: want the pod held")
+		}
+		if err := m.BeforeReplace(t.Context(), b, "a1"); err == nil || len(f.sealed) != 0 {
+			t.Fatalf("BeforeReplace %v refenced %v, want refused, nothing refenced", err, f.sealed)
+		}
+	})
+	t.Run("strict plan, then audit", func(t *testing.T) {
+		m, f, b, _ := setup(t)
+		strict := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeEnforce, "s1"), Known: true, Scope: true, MayStrict: true}
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+			t.Fatal(err)
+		}
+		if m.bindings[fenceBindingID(b)].adopted || f.members[0].Mode != rf.Strict {
+			t.Fatalf("Strict plan: binding %+v members %+v, want a plain Strict child", m.bindings[fenceBindingID(b)], f.members)
+		}
+		// Still left behind (not handed over): a later Audit plan adopts it.
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit(b, "a1")}); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.BeforeReplace(t.Context(), b, "a1"); err != nil {
+			t.Fatalf("Audit after Strict: %v, want admitted", err)
+		}
+	})
+	t.Run("no exec plan", func(t *testing.T) {
+		m, f, b, _ := setup(t)
+		off := sandboxpolicy.ExecFenceCandidate{Binding: b, Plan: revisionPlan(api.ModeAudit, "o1"), Known: true, Scope: true, NoExec: true}
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{off}); err != nil {
+			t.Fatal(err)
+		}
+		if m.bindings[fenceBindingID(b)].adopted || f.members[0].Mode != rf.Strict || len(f.sealed) != 0 {
+			t.Fatalf("no exec: binding %+v members %+v refenced %v, want kept Strict", m.bindings[fenceBindingID(b)], f.members, f.sealed)
+		}
+	})
+	t.Run("pending or failed attestation kept, retried", func(t *testing.T) {
+		m, f, b, _ := setup(t)
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit(b, "a1")}); err != nil {
+			t.Fatal(err)
+		}
+		publish(t, m, b, "a1")
+		m.NativeOutcomeUnknown(b) // a later Audit publication of unknown outcome
+		if err := m.Refence(t.Context(), b); !errors.Is(err, errRefenceOverAudit) || len(f.sealed) != 0 {
+			t.Fatalf("Refence while the Audit outcome is unknown: %v refenced %v, want refused", err, f.sealed)
+		}
+		att := &auditAttester{generation: 9}
+		m.SetAttester(att)
+		var adopted *sandboxpolicy.ExecFenceAdoptedError
+		if err := m.VerifyAndMove(t.Context(), b, "a1"); !errors.As(err, &adopted) || adopted.Released || len(f.sealed) != 0 {
+			t.Fatalf("maybe-Audit: %v refenced %v, want kept", err, f.sealed)
+		}
+		m.NativeCommitted(b, true)
+		att.err = errors.New("binding's committed exec route is not Audit")
+		if err := m.VerifyAndMove(t.Context(), b, "a1"); !errors.As(err, &adopted) || adopted.Released || len(f.sealed) != 0 || !strings.Contains(err.Error(), "denied until the release") {
+			t.Fatalf("attest failure: %v refenced %v, want kept", err, f.sealed)
+		}
+		// Retried: the next census keeps it adopted, the next attest releases.
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{audit(b, "a1")}); err != nil {
+			t.Fatal(err)
+		}
+		att.err = nil
+		if err := m.VerifyAndMove(t.Context(), b, "a1"); !errors.As(err, &adopted) || !adopted.Released {
+			t.Fatalf("retry: %v, want released", err)
+		}
+	})
 }
 
 // Review round 3: a rollback that failed, then a census that holds the pod

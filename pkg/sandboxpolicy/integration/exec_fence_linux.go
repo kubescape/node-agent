@@ -94,6 +94,12 @@ type fenceBinding struct {
 	// Audit): IG froze the route Audit, so beforeReplace refuses the
 	// publication (ExecKeepsAuditError) before any refence.
 	routeAudit bool
+	// adopted: the census kept a Strict child that a previous agent
+	// incarnation left (ExecFenceManager.adopted) for an Audit plan:
+	// beforeReplace admits the Audit publication over it (the child stays
+	// Strict, fail-closed) and VerifyAndMove releases it once IG attests
+	// the committed route Audit (releaseAdopted), never moves it.
+	adopted bool
 	// strengthen: the census kept a live Audit child (or a Strict child
 	// left by a refused switch) of this agent's committed Audit route for a
 	// Strict plan with the switch intent, bound to this incarnation:
@@ -149,6 +155,14 @@ type ExecFenceManager struct {
 	// ReleaseStrictChild may still release that child. Pruned at each
 	// Prepare to its candidates.
 	strengthenedGone map[uint64]bool
+	// censused: bindings a committed census of this process classified;
+	// adopted: those whose child, at their first such census, was Strict
+	// and not bound to this incarnation, with no native custody or
+	// strengthen record of this agent (left by a previous incarnation),
+	// kept while the child stays so. Both pruned at each Prepare to its
+	// candidates.
+	censused map[uint64]bool
+	adopted  map[uint64]bool
 	// Native mutation guards advance even if a child is already fenced
 	// and the pinned row revision does not change.
 	nativeEpoch uint64
@@ -706,6 +720,12 @@ func (m *ExecFenceManager) Prepare(ctx context.Context, candidates []sandboxpoli
 			delete(m.strengthenedGone, key)
 		}
 	}
+	for key := range m.censused {
+		if !live[key] {
+			delete(m.censused, key)
+			delete(m.adopted, key)
+		}
+	}
 	held := map[types.UID]error{}
 	groups := map[uint64][]preparedFenceChild{}
 	for _, c := range candidates {
@@ -876,19 +896,25 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 	}
 	members := []rf.PodMember{}
 	prepared := map[uint64]fenceBinding{}
+	adopted := map[uint64]bool{}
 	var refence []rf.ChildRef
 	for _, c := range children {
 		if err := c.lease.Check(); err != nil {
 			return err
 		}
 		mode := c.mode
-		switching, routeAudit, strengthen := false, false, false
+		switching, routeAudit, strengthen, adopt := false, false, false, false
 		for _, old := range state.Children {
 			if old.ID != c.cgroups.ContainerID {
 				continue
 			}
 			if old.Identity != c.identity {
 				return rf.ErrStalePod
+			}
+			if left, err := m.leftByPrevious(c.identity, old); err != nil {
+				return err
+			} else if left {
+				adopted[c.identity] = true
 			}
 			switch {
 			case old.Mode == rf.Off:
@@ -951,6 +977,11 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 					return err
 				}
 				mode, switching = old.Mode, bound
+			case old.Mode == rf.Strict && mode == rf.Audit && adopted[c.identity]:
+				// A previous agent's Strict child under an Audit plan:
+				// kept Strict while this agent publishes the Audit route;
+				// VerifyAndMove releases it after IG attests the commit.
+				mode, adopt = old.Mode, true
 			case mode != old.Mode:
 				// Weakening (Strict to Audit) or Off keeps the last-good
 				// class until the container restarts or an explicit
@@ -965,7 +996,7 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 		members = append(members, rf.PodMember{Cgroup: c.cgroups.Container, Identity: c.identity, Mode: mode})
 		prepared[c.identity] = fenceBinding{
 			pod: id, child: rf.ChildRef{ID: c.cgroups.ContainerID, Identity: c.identity},
-			revision: c.candidate.Plan.Revision, mode: mode, desired: c.mode, switching: switching, routeAudit: routeAudit, strengthen: strengthen,
+			revision: c.candidate.Plan.Revision, mode: mode, desired: c.mode, switching: switching, routeAudit: routeAudit, strengthen: strengthen, adopted: adopt,
 		}
 	}
 	ref := state.PodRef
@@ -981,6 +1012,17 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 	}
 	m.pods[id] = ref
 	m.scope[id] = scope
+	if m.censused == nil {
+		m.censused, m.adopted = map[uint64]bool{}, map[uint64]bool{}
+	}
+	for _, c := range children {
+		m.censused[c.identity] = true
+		if adopted[c.identity] {
+			m.adopted[c.identity] = true
+		} else {
+			delete(m.adopted, c.identity)
+		}
+	}
 	for k, v := range prepared {
 		m.bindings[k] = v
 		if native := m.native[k]; native != nil {
@@ -988,6 +1030,31 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 		}
 	}
 	return nil
+}
+
+// leftByPrevious reports whether old, the binding's Strict child, was left
+// by a previous agent incarnation: marked at this process's first census
+// of the binding (or kept from it), not bound to this incarnation, and with
+// no strengthen record of this agent (its own release path covers those).
+// Callers hold m.mu.
+func (m *ExecFenceManager) leftByPrevious(key uint64, old rf.ChildState) (bool, error) {
+	if old.Mode != rf.Strict || m.strengthenedGone[key] {
+		return false, nil
+	}
+	native := m.native[key]
+	if native != nil && native.strengthened {
+		return false, nil
+	}
+	if !m.adopted[key] && (m.censused[key] || native != nil) {
+		return false, nil
+	}
+	// Not bound to this incarnation, under an armed fence (a disarmed one
+	// releases nothing).
+	s, err := m.kernel.Snapshot()
+	if err != nil {
+		return false, err
+	}
+	return s.LiveIncarnation != 0 && (old.Owner != s.LiveIncarnation || old.Generation == 0), nil
 }
 
 // keepsAudit reports whether a live Audit child of the binding must keep its
@@ -1279,8 +1346,9 @@ func (m *ExecFenceManager) beforeReplace(key uint64, revision string) (fenceBind
 	}
 	if v.mode != v.desired {
 		if v.mode == rf.Strict && v.desired == rf.Audit {
-			if v.switching {
-				// The census prepared a Strict to Audit switch.
+			if v.switching || v.adopted {
+				// The census prepared a Strict to Audit switch, or an
+				// Audit route over a previous agent's Strict child.
 				return v, nil
 			}
 			return fenceBinding{}, errExecFenceKeepsStrict
@@ -1423,6 +1491,9 @@ func (m *ExecFenceManager) RetainNativeBinding(_ context.Context, b sandboxpolic
 		m.native = map[uint64]*nativeFenceReceipt{}
 	}
 	receipt := &nativeFenceReceipt{pod: v.pod, child: v.child, class: v.mode}
+	if v.adopted {
+		receipt.class = v.desired // the route's class, not the kept child's
+	}
 	m.native[key] = receipt
 	return func() {
 		m.mu.Lock()
@@ -1454,6 +1525,10 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 	if prepareErr != nil || v.mode == rf.Off {
 		m.mu.Unlock()
 		return prepareErr
+	}
+	if v.adopted {
+		m.mu.Unlock()
+		return m.releaseAdopted(ctx, b, key, v)
 	}
 	if m.attester == nil {
 		err := errors.New("no native generation attester")
@@ -1540,6 +1615,84 @@ func (m *ExecFenceManager) VerifyAndMove(ctx context.Context, b sandboxpolicy.Bi
 		r.strengthened = false
 	}
 	return nil
+}
+
+// The controller's release interfaces (sandboxpolicy's execAdoptedFence
+// and execStrictReleaseFence).
+var _ interface {
+	AdoptedStrictChild(context.Context, sandboxpolicy.Binding) bool
+	ReleaseStrictChild(context.Context, sandboxpolicy.Binding) error
+	StrictChildReleased(context.Context, sandboxpolicy.Binding) bool
+} = (*ExecFenceManager)(nil)
+
+// AdoptedStrictChild reports whether the last census kept a previous
+// agent's Strict child of b for an Audit plan (fenceBinding.adopted), not
+// released yet (sandboxpolicy's execAdoptedFence).
+func (m *ExecFenceManager) AdoptedStrictChild(_ context.Context, b sandboxpolicy.Binding) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := fenceBindingID(b)
+	return m.adopted[key] && m.bindings[key].adopted
+}
+
+// releaseAdopted is VerifyAndMove's step for an Audit route committed over a
+// previous agent's Strict child (fenceBinding.adopted): never a move (that
+// would bind the Strict child to the Audit route). Once IG attests the
+// committed route Audit with nothing pending (AttestCommittedAuditGeneration
+// under the lease) and this agent's custody of it is a known Audit commit,
+// the child is released as by ReleaseStrictChild (refence, then
+// CommitPolicyWithdrawal Off); the next census republishes it Audit. Any
+// doubt or failure leaves it Strict (fail-closed), retried at each refresh.
+func (m *ExecFenceManager) releaseAdopted(ctx context.Context, b sandboxpolicy.Binding, key uint64, v fenceBinding) error {
+	kept := func(err error) error { return &sandboxpolicy.ExecFenceAdoptedError{Err: err} }
+	m.mu.Lock()
+	attester, _ := m.attester.(CommittedAuditAttester)
+	expectedPod, nativeEpoch, validator := m.pods[v.pod], m.nativeEpoch, m.validator
+	m.mu.Unlock()
+	if attester == nil {
+		return kept(errors.New("no committed Audit route attester"))
+	}
+	// Never call the attester under m.mu (as VerifyAndMove).
+	lease, err := validator.Acquire(ctx, b)
+	if err == nil {
+		defer lease.Close()
+		var generation uint64
+		if generation, err = attester.AttestCommittedAuditGeneration(ctx, b); err == nil {
+			if generation == 0 {
+				err = errors.New("zero native generation")
+			} else {
+				err = lease.Check()
+			}
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err != nil {
+		return kept(err)
+	}
+	if m.refusal != nil {
+		return kept(m.refusal)
+	}
+	if m.bindings[key] != v || m.pods[v.pod] != expectedPod || m.nativeEpoch != nativeEpoch || !m.adopted[key] {
+		return kept(errors.New("exec fence changed during the Audit route's attestation"))
+	}
+	if native := m.native[key]; native == nil || native.class != rf.Audit || native.maybeAudit || native.strengthened {
+		return kept(errors.New("this agent's custody of the exec route is not a known Audit commit"))
+	}
+	ref, err := m.kernel.RefenceChild(expectedPod, v.child)
+	if err != nil {
+		return kept(err)
+	}
+	m.pods[v.pod] = ref
+	if ref, err = m.kernel.CommitPolicyWithdrawal(ref, v.child); err != nil {
+		return kept(err)
+	}
+	m.pods[v.pod] = ref
+	m.nativeEpoch++
+	v.mode, v.adopted = rf.Off, false
+	m.bindings[key] = v
+	delete(m.adopted, key)
+	return &sandboxpolicy.ExecFenceAdoptedError{Released: true}
 }
 
 // strengthenCommitted sets a binding's Audit child Strict in place after its

@@ -59,6 +59,42 @@ var ErrExecFenceChildBound = errors.New("the exec fence child is Strict and boun
 // rollback can never succeed (as execSwitch.rollbackEnded).
 var ErrExecFenceRouteGone = errors.New("the exec route is gone with the exec fence child strengthened: no Audit route to bind it back to")
 
+// ExecFenceAdoptedError is the fence step after an Audit route committed
+// over a Strict child that a previous agent incarnation left (adopted at
+// this incarnation's census: not bound to it, no strengthen record or
+// earlier census of this agent). Released: IG attested the committed route
+// Audit (nothing pending) and the fence released the child (refence, then
+// CommitPolicyWithdrawal Off), so the next census republishes it Audit.
+// Otherwise the child stays Strict, denying every exec, and the step is
+// retried at each refresh.
+type ExecFenceAdoptedError struct {
+	Released bool
+	Err      error
+}
+
+func (e *ExecFenceAdoptedError) Error() string {
+	if e.Released {
+		return "exec restart fence released a previous agent's Strict child of this container after its Audit exec route committed; Audit pending republish"
+	}
+	s := "exec restart fence keeps a previous agent's Strict child of this container under its Audit exec route: every exec in it is denied until the release after the Audit commit; retried at each refresh"
+	if e.Err != nil {
+		s += ": " + e.Err.Error()
+	}
+	return s
+}
+func (e *ExecFenceAdoptedError) Unwrap() error { return e.Err }
+
+// execAdoptedFence: the fence's census kept a previous agent's Strict
+// child of the binding for an Audit plan (ExecFenceAdoptedError), not
+// released yet.
+type execAdoptedFence interface {
+	AdoptedStrictChild(context.Context, Binding) bool
+}
+
+// errAdoptedNotCommitted: the Audit publication over an adopted Strict
+// child did not commit (pending, refused): the fence step never ran.
+var errAdoptedNotCommitted = errors.New("this agent's Audit exec publication has not committed: nothing is attested or released")
+
 // rollbackChildUnbound reports what a failed rollback read of its child:
 // unbound, bound, or nothing (read false: keep the last known state).
 func rollbackChildUnbound(err error) (unbound, read bool) {

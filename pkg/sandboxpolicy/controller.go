@@ -105,6 +105,8 @@ type installed struct {
 	execKeepsAudit bool
 	// execKeepsStrict: the binding is unconfirmed only because the fence
 	// keeps its child Strict under a refused Audit plan (keepsStrictOnly),
+	// or under this agent's Audit route until it releases a previous
+	// agent's child (adoptedOnly),
 	// also when another section committed (a partial commit). Status
 	// excludes it from the other unconfirmed causes, so an interrupted
 	// switch still reports ExecModeSwitchInterrupted (R7).
@@ -2236,9 +2238,18 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			disownKeepsAudit(err)
 		}
 		if c.options.ExecFence != nil {
+			// A previous agent's Strict child under an Audit publication
+			// that did not commit: still Strict, every exec denied, said
+			// so; no refence (the fence refuses it, R1) and no release.
+			adoptedFence, _ := c.options.ExecFence.(execAdoptedFence)
+			adopted := !exec.Committed && (err != nil || exec.Unconfirmed) && adoptedFence != nil && adoptedFence.AdoptedStrictChild(ctx, binding)
+			if adopted {
+				err = errors.Join(err, &ExecFenceAdoptedError{Err: errAdoptedNotCommitted})
+			}
 			// The exec section's own outcome decides: another section's
 			// failure leaves a committed exec section handed over.
 			switch {
+			case adopted:
 			case exec.Unconfirmed:
 				// The fence refuses this refence while the route may be
 				// Audit over a Strict child (R1).
@@ -2282,7 +2293,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// The binding is unconfirmed only by its kept Audit route: no other
 	// section, cause or error.
 	keptAudit := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && keepsAuditOnly(err)
-	keptStrict := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && keepsStrictOnly(err)
+	keptStrict := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && (keepsStrictOnly(err) || adoptedOnly(err))
 	if result.ProtectionUnconfirmed {
 		err = &protectionError{errors.Join(err, errProtectionUnconfirmed)}
 	}

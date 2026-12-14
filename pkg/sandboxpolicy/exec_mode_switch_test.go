@@ -1093,3 +1093,90 @@ func TestExecModeSwitchWeakenCausesStableOrder(t *testing.T) {
 		}
 	}
 }
+
+// adoptedFence is switchFence with the release queries (StrictChildReleased).
+type adoptedFence struct {
+	*switchFence
+	released bool
+	releases int
+	// adopted: bindings whose census kept a previous agent's Strict child.
+	adopted map[string]bool
+}
+
+func (f *adoptedFence) AdoptedStrictChild(_ context.Context, b Binding) bool {
+	return f.adopted[bindingKey(b)]
+}
+
+func (f *adoptedFence) ReleaseStrictChild(context.Context, Binding) error { f.releases++; return nil }
+func (f *adoptedFence) StrictChildReleased(context.Context, Binding) bool { return f.released }
+
+// Review round 21 #4 (adoption-time release): an Audit route of this agent
+// committed over a previous agent's Strict child. Until the fence releases
+// it (ExecFenceAdoptedError), Ready is False and says every exec is denied
+// until the release, never the Audit route enforced; once released, the
+// release wording until the census republished the child, then Ready.
+// Before, the error was a plain unconfirmed protection with no such state.
+func TestExecModeSwitchAdoptedStrictChildReleased(t *testing.T) {
+	c, routes, writer, _, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeAudit))
+	c.backend = &switchRoutes{igRoutes: routes, supported: true}
+	probe := &reconcileFenceProbe{backend: routes.fakeBackend, moveError: &ExecFenceAdoptedError{Err: errors.New("binding has no attestable enforcement owner")}}
+	f := &adoptedFence{switchFence: &switchFence{reconcileFenceProbe: probe, weaken: true, strict: map[string]bool{}}}
+	c.options.ExecFence = f
+	ready := func() metav1.Condition { return writer.reports["exec"].Status.Conditions[0] }
+	_ = c.Refresh(t.Context(), discover(binding()))
+	got := ready()
+	if got.Status == metav1.ConditionTrue || got.Reason != ExecModeSwitching || !strings.Contains(got.Message, "denied until the release after the Audit commit") || strings.Contains(got.Message, "Audit exec policy enforced") || strings.Contains(got.Message, "restart the container") {
+		t.Fatalf("kept: Ready %+v", got)
+	}
+	probe.moveError = &ExecFenceAdoptedError{Released: true}
+	_ = c.Refresh(t.Context(), discover(binding()))
+	if got := ready(); got.Status == metav1.ConditionTrue || !strings.Contains(got.Message, "Audit exec policy pending republish") {
+		t.Fatalf("released: Ready %+v", got)
+	}
+	probe.moveError, f.released = nil, true
+	_ = c.Refresh(t.Context(), discover(binding()))
+	if got := ready(); got.Status != metav1.ConditionTrue || len(c.execSwitches) != 0 || f.releases != 0 {
+		t.Fatalf("republished: Ready %+v switches %+v releases %d", got, c.execSwitches, f.releases)
+	}
+}
+
+// pendingRoutes is switchRoutes whose Replace returns pending (outcome
+// unknown) while pending is set.
+type pendingRoutes struct {
+	*switchRoutes
+	pending error
+}
+
+func (r *pendingRoutes) Replace(ctx context.Context, b Binding, plan Plan) (ReplaceResult, error) {
+	if r.pending != nil {
+		return ReplaceResult{ProtectionUnconfirmed: true}, r.pending
+	}
+	return r.switchRoutes.Replace(ctx, b, plan)
+}
+
+// R1 for the adoption-time release: while the Audit publication over a
+// previous agent's Strict child is pending (outcome unknown), the fence
+// step never runs (no VerifyAndMove, so no attestation, refence or
+// release) and nothing releases the child; the Audit route is not claimed.
+func TestExecModeSwitchAdoptedNoReleaseWhilePending(t *testing.T) {
+	c, routes, writer, _, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeAudit))
+	pr := &pendingRoutes{switchRoutes: &switchRoutes{igRoutes: routes, supported: true}, pending: fmt.Errorf("full publication 1 requires finalization: %w", ErrPublicationPending)}
+	c.backend = pr
+	probe := &reconcileFenceProbe{backend: routes.fakeBackend, moveError: &ExecFenceAdoptedError{Released: true}}
+	// The fence's contract (refusesRefence): this agent's Audit custody
+	// over the kept Strict child refuses a refence (TestExecFenceAdoptedStrictChild).
+	f := &adoptedFence{switchFence: &switchFence{reconcileFenceProbe: probe, weaken: true, strict: map[string]bool{}, refusesRefence: func(string) bool { return true }}}
+	c.options.ExecFence = f
+	for range 2 {
+		_ = c.Refresh(t.Context(), discover(binding()))
+		got := writer.reports["exec"].Status.Conditions[0]
+		if len(f.lastMove) != 0 || f.releases != 0 || len(probe.refenced) != 0 || got.Status == metav1.ConditionTrue || strings.Contains(got.Message, "Audit exec policy enforced") || strings.Contains(got.Message, "released") {
+			t.Fatalf("pending: moves %v releases %d refenced %v Ready %+v", f.lastMove, f.releases, probe.refenced, got)
+		}
+	}
+	pr.pending = nil
+	_ = c.Refresh(t.Context(), discover(binding()))
+	if len(f.lastMove) != 1 || !strings.Contains(writer.reports["exec"].Status.Conditions[0].Message, "pending republish") {
+		t.Fatalf("committed: moves %v Ready %+v", f.lastMove, writer.reports["exec"].Status.Conditions[0])
+	}
+}

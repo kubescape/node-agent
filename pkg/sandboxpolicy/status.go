@@ -353,6 +353,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		var refusals []string
 		if switchReason, switchParts := execSwitchParts(failure); switchReason != "" {
 			onlyKeepsStrict := !unconfirmedOther && !podFaulted && protectionKeepsStrictOnly(failure)
+			onlyAdopted := !unconfirmedOther && !podFaulted && protectionAdoptedOnly(failure)
 			if _, toStrict := lastGoodNotRetained(failure); toStrict {
 				// An Audit to Strict state that keeps no confirmed
 				// last-good Audit route (the predicate switchState uses):
@@ -371,7 +372,8 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			switch {
 			case reason == "NotReady",
 				execSwitchRank(reason) > 0 && execSwitchRank(switchReason) > execSwitchRank(reason),
-				reason == "ProtectionUnconfirmed" && switchReason == ExecModeSwitchInterrupted && onlyKeepsStrict:
+				reason == "ProtectionUnconfirmed" && switchReason == ExecModeSwitchInterrupted && onlyKeepsStrict,
+				reason == "ProtectionUnconfirmed" && onlyAdopted:
 				reason = switchReason
 			}
 			tail = append(tail, switchParts...)
