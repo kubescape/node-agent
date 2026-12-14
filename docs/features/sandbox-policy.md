@@ -703,8 +703,9 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   read, or this node's exec engine or fence cannot switch; never True on
   an error. The condition is rebuilt at each refresh from that refresh's
   censuses only, so a True never outlives a failed census, a binding that
-  ended, or the agent process (a policy with no such binding has no
-  condition). The gauge
+  ended, or the agent process. A policy with no live Audit exec binding on
+  this node has no condition: when its last Audit binding ends (or switches
+  to Strict), the next status write drops an earlier True. The gauge
   `node_agent.sandbox_policy.exec_mode_switch.ineligible_bindings` counts
   the ineligible bindings of the node at the last refresh. The storage
   status has no per-binding field, so the condition is per policy.

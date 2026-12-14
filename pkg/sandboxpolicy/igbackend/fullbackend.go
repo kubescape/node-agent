@@ -140,9 +140,10 @@ type NativeUpdateGuard interface {
 }
 
 // NativeClassChangeGuard is a NativeChangeGuard that can admit a live exec
-// class change (Strict to Audit) without the refence BeforeNativeChange
-// does: the fence child keeps its Strict handover until the fence weakens
-// it after the commit (kept). For any other change it refences as
+// class change without the refence BeforeNativeChange does (kept): toward
+// Audit the fence child keeps its Strict handover until the fence weakens
+// it after the commit; toward Strict the fence strengthens the child in
+// place, handover kept. For any other change it refences as
 // BeforeNativeChange (kept false).
 type NativeClassChangeGuard interface {
 	BeforeNativeClassChange(ctx context.Context, binding sandboxpolicy.Binding, revision string) (kept bool, err error)

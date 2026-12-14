@@ -158,6 +158,7 @@ denied path runs, no refresh error), then:
 | `same` | re-create as `uid-hold-2`, same mode | IG accepts it, Ready True, enforced (Strict: EPERM; Audit: would-deny) with verdicts attributed to `uid-hold-2` |
 | `modechange` | re-create in the other mode | Audit held, Strict back: each refresh `ExecHoldModeChange`; no exec refused at any point. Strict held, Audit back: switched in place (live exec mode switch), Ready True, would-deny verdicts attributed to `uid-hold-2` |
 | `switch` (`enforce` only) | no delete: edit the bound policy to Audit, then back to Strict | Audit: Ready True, the denied path runs with a would-deny verdict (no exec refused). Strict again (live Audit to Strict switch, the audited probes have exited): Ready True, the denied path is denied with a deny verdict attributed to `uid-hold-1`. Not run yet on a kernel guest for SUB-10616 |
+| `switch-tainted` (`enforce` only) | as `switch`, with a live `/tmp/x/sleep` started under Audit (`pods.sh` `hold`) before the edit back to Strict, then killed (`release`) | Strict with the live process: each refresh `ExecModeSwitchRestartRequired` with the Audit history counts, the route stays Audit (would-deny). After `release`: switched, Ready True, enforced. Not run yet |
 | `expiry` | wait past the 20 s grace, then re-create same mode | withdrawn at expiry; each refresh `ExecHoldExpired`; no exec refused |
 
 Measured on Debian 13 (6.12, containerd 1.7), both modes. With IG
@@ -194,6 +195,12 @@ NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 FENCE_PROVISION_BIN=$PWD/fence-provision F
 | `clean` | Strict enforced, child Strict bound to this incarnation; the switch publishes Audit with no refence and `CommitClassWeaken` makes the child Audit, bound at the next generation; the denied path runs; after a graceful stop (arm, close) the Audit child allows every exec |
 | `kill` | as `clean` up to the committed Audit publication; the process then kills itself (SIGKILL, exit 137) before the weaken |
 | `after-kill` (same pod, right after `kill`) | a new process adopts the fence: the child is still Strict, bound to the dead incarnation; every exec in the container is refused; an Audit publication is refused with `ErrExecFenceKeepsStrict` (the controller's `ExecModeSwitchInterrupted`) |
+| `strengthen` (fresh pod) | Audit enforced and handed over (child Audit, bound); the backend's census reads eligible; the Strict plan with the intent keeps the child Audit and bound at the census, the guard strengthens it in place (`StrengthenChild`), IG commits, `VerifyAndMove` moves it to the Strict generation; the denied path is refused (rc 126), the allowed one runs |
+| `rollback` (fresh pod) | as `strengthen`, with a live `/tmp/x/sleep` started under Audit (`hold`): the census reads it ineligible, IG refuses the class change at the commit (`ExecModeSwitchTaintedError`), the child is Strict and bound; `RollbackClassStrengthen` binds it Audit at the committed Audit generation; the denied path runs |
+| `strengthen-kill` (fresh pod) | as `strengthen` up to the guard's strengthen; the process then kills itself (SIGKILL, exit 137) before IG's commit |
+| `after-strengthen-kill` (same pod, right after `strengthen-kill`) | a new process adopts the fence: the child is Strict, bound to the dead incarnation; every exec in the container is refused (fail-closed) |
+
+The four Audit to Strict phases (SUB-10616) are not run yet.
 
 Measured on AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3.7, runc 1.4.3),
 IG `4a2729b5`.

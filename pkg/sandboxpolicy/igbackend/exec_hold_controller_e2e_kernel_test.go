@@ -49,9 +49,14 @@ import (
 //     refused exec at any probe), then an edit back to Strict switches it
 //     in place again (SUB-10616: no live Audit history), Ready and
 //     enforced.
+//   - switch-tainted (Strict only): as switch, but a live process started
+//     by a would-deny exec under Audit (pods.sh "hold") is Audit history:
+//     the edit back to Strict reports ExecModeSwitchRestartRequired with
+//     the counts at each refresh and the route stays Audit; once the
+//     process is killed ("release") the next refresh switches.
 //
 // Environment: IG_EXEC_E2E=1, IG_EXEC_E2E_HOLD_CASE (same | modechange |
-// expiry | switch, the last Strict only), IG_IMAGE_EVIDENCE_CONTAINER_ID, IG_EXEC_E2E_POD_NAME and
+// expiry | switch | switch-tainted, the last two Strict only), IG_IMAGE_EVIDENCE_CONTAINER_ID, IG_EXEC_E2E_POD_NAME and
 // IG_EXEC_E2E_POD_UID (a serve pod and its CRI pod), IG_EXEC_E2E_MODE;
 // layout, image and digest as in TestExecRootContractE2EKernel.
 func TestExecHoldControllerE2EKernel(t *testing.T) {
@@ -59,7 +64,7 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 	if os.Getenv("IG_EXEC_E2E") != "1" || hold == "" {
 		t.Skip("explicit disposable containerd guest opt-in required")
 	}
-	require.Contains(t, []string{"same", "modechange", "expiry", "switch"}, hold)
+	require.Contains(t, []string{"same", "modechange", "expiry", "switch", "switch-tainted"}, hold)
 	id := os.Getenv("IG_IMAGE_EVIDENCE_CONTAINER_ID")
 	mode := api.PolicyMode(os.Getenv("IG_EXEC_E2E_MODE"))
 	require.True(t, fullContainerID(id))
@@ -128,7 +133,7 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 		p := &api.SandboxPolicy{TypeMeta: metav1.TypeMeta{APIVersion: api.SchemeGroupVersion.String(), Kind: "SandboxPolicy"},
 			ObjectMeta: metav1.ObjectMeta{Name: "hold", Namespace: "rc", UID: types.UID(uid), Generation: 1},
 			Spec: api.SandboxPolicySpec{PolicySpec: api.PolicySpec{Containers: []string{"*"}, Mode: m,
-				Exec: &api.ExecSection{Default: api.ActionAllow, Rules: []api.ExecRule{{Rule: api.Rule{Name: "deny-x", Action: api.ActionDeny}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/tmp/x/true"}}}}}}}}}
+				Exec: &api.ExecSection{Default: api.ActionAllow, Rules: []api.ExecRule{{Rule: api.Rule{Name: "deny-x", Action: api.ActionDeny}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/tmp/x/true", "/tmp/x/sleep"}}}}}}}}}
 		raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(p)
 		require.NoError(t, err)
 		return &unstructured.Unstructured{Object: raw}
@@ -244,6 +249,60 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 	ready("bind", "uid-hold-1", metav1.ConditionTrue, "")
 	probe("bind", class[mode], "uid-hold-1")
 
+	if hold == "switch-tainted" {
+		require.Equal(t, api.ModeEnforce, mode, "the switch case starts Strict")
+		require.True(t, sections.ExecModeSwitchSupported(), "the product image must advertise the class change")
+		edit("uid-hold-1", api.ModeAudit, 2)
+		if err := refresh("switched"); err != nil {
+			fail("switched: %v", err)
+		}
+		ready("switched", "uid-hold-1", metav1.ConditionTrue, "")
+		probe("switched", "audit", "uid-hold-1")
+		// A live process started by a would-deny exec under Audit: Audit
+		// history, so the edit back to Strict keeps the Audit route.
+		send := func(cmd string) string {
+			before, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/tmp/result", pod.PID))
+			require.NoError(t, e2eSend(ctx, pod.PID, cmd))
+			var out string
+			for range 100 {
+				data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/tmp/result", pod.PID))
+				if out = strings.TrimPrefix(string(data), string(before)); strings.Contains(out, "\n") {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			t.Logf("EXEC %s: %q", cmd, out)
+			return out
+		}
+		if out := send("hold"); !strings.Contains(out, "hold rc=0") {
+			fail("hold: %q", out)
+		}
+		edit("uid-hold-1", api.ModeEnforce, 3)
+		for i := 1; i <= 2; i++ {
+			label := fmt.Sprintf("tainted %d", i)
+			_ = refresh(label)
+			ready(label, "uid-hold-1", metav1.ConditionFalse, sandboxpolicy.ExecModeSwitchRestartRequired)
+			if c, _ := writer.ready("uid-hold-1"); !strings.Contains(c.Message, "Audit history") || !strings.Contains(c.Message, "last-good Audit exec policy") {
+				fail("%s: message %q, want the Audit history counts and the kept Audit route", label, c.Message)
+			}
+			probe(label, "audit", "")
+		}
+		// The held process ends: the next refresh switches in place.
+		if out := send("release"); !strings.Contains(out, "release rc=0") {
+			fail("release: %q", out)
+		}
+		time.Sleep(time.Second)
+		for i := 1; i <= 2; i++ {
+			label := fmt.Sprintf("released %d", i)
+			if err := refresh(label); err != nil {
+				fail("%s: %v", label, err)
+			}
+			ready(label, "uid-hold-1", metav1.ConditionTrue, "")
+			probe(label, "enforce", "uid-hold-1")
+		}
+		require.Empty(t, failures)
+		return
+	}
 	if hold == "switch" {
 		require.Equal(t, api.ModeEnforce, mode, "the switch case starts Strict")
 		require.True(t, sections.ExecModeSwitchSupported(), "the product image must advertise the class change")
