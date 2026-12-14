@@ -668,7 +668,8 @@ func TestExecModeSwitchHeldAuditStrictBackPendingResumed(t *testing.T) {
 		}
 		routes.refuse, routes.censusErr = nil, errors.New("no committed exec route to census")
 		if pastDeadline {
-			clock.now = clock.now.Add(2 * time.Minute)
+			// Past the deadline, within one more grace (round 16 #3).
+			clock.now = clock.now.Add(90 * time.Second)
 		}
 		if err := c.Refresh(t.Context(), discover(b)); err != nil {
 			t.Fatalf("past deadline %v: resume: %v", pastDeadline, err)
@@ -1118,5 +1119,53 @@ func TestExecModeSwitchRollbackUnboundKeptOnUnreadFailure(t *testing.T) {
 	s.c.mu.Unlock()
 	if sw := s.c.execSwitches[key]; sw.rollbackUnbound {
 		t.Fatalf("switch %+v: a read bound child not cleared", sw)
+	}
+}
+
+// Review round 16 #1 (interim, until the fence can weaken a child without an
+// attested Audit route): a Strict child the rollback cannot bind back
+// (unbound, or its binding withdrawn) denies every exec, also after the
+// policy is reverted to Audit. The status says so and names the restart,
+// never Ready.
+func TestExecModeSwitchAuditRevertDeniedChildNamesRestart(t *testing.T) {
+	for _, ended := range []bool{false, true} {
+		s := strictSetup(t)
+		key := bindingKey(s.b)
+		s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, rollbackPending: true, rollbackUnbound: !ended, rollbackEnded: ended, rollbackNext: time.Now().Add(time.Hour), rollbackCause: "cannot attest"}}
+		s.fence.rollbackFails, s.fence.rollbackErr = 100, fmt.Errorf("%w: route not protected", ErrExecFenceChildUnbound)
+		updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		got := s.ready()
+		if got.Status == metav1.ConditionTrue || !strings.Contains(got.Message, "every exec in it is denied now") || !strings.Contains(got.Message, "restart the container") {
+			t.Fatalf("ended %v: Ready %+v", ended, got)
+		}
+	}
+}
+
+// Review round 16 #3: the held unknown-outcome resume is bounded: still
+// unknown one grace past the hold's deadline, the switch ends unknown
+// (RestartRequired, the route may be Audit or Strict: no claim either way,
+// never Ready, never allow-all) and the hold is withdrawn.
+func TestExecModeSwitchHeldAuditStrictBackPendingCapped(t *testing.T) {
+	c, routes, _, writer, clock, b := heldAuditSetup(t)
+	key := bindingKey(b)
+	routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+	_ = c.Refresh(t.Context(), discover(b))
+	clock.now = clock.now.Add(90 * time.Second)
+	_ = c.Refresh(t.Context(), discover(b))
+	if sw := c.execSwitches[key]; !sw.unknown || sw.ended {
+		t.Fatalf("within the cap: switch %+v, want resumed, still unknown", sw)
+	}
+	clock.now = clock.now.Add(time.Minute)
+	_ = c.Refresh(t.Context(), discover(b))
+	if sw := c.execSwitches[key]; !sw.unknown || !sw.ended {
+		t.Fatalf("past the cap: switch %+v, want ended unknown", sw)
+	}
+	if h, held := c.execHolds[key]; held && h.end == execHoldActive {
+		t.Fatalf("past the cap: hold still active %+v", h)
+	}
+	got := writer.reports["exec-2"].Status.Conditions[0]
+	if got.Status == metav1.ConditionTrue || !strings.Contains(got.Message, execEndedMayBeAuditPhrase) {
+		t.Fatalf("past the cap: Ready %+v", got)
 	}
 }

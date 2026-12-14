@@ -209,10 +209,20 @@ func (c *Controller) holdExec(ctx context.Context, key string, b preparedExecBin
 			// The held Audit route's switch to Strict has an unknown
 			// outcome: resume it with the Strict plan (markClassChange),
 			// with no census (IG has no committed route to read while it
-			// is pending) and whatever the deadline (the publication is in
-			// flight; its outcome decides). The hold ends when it commits.
-			b.held, b.holdRestore = &h, true
-			return b
+			// is pending), also past the deadline (the publication is in
+			// flight; its outcome decides), for at most one more grace.
+			// The hold ends when it commits.
+			if now.Before(h.until.Add(c.options.ExecHoldGrace)) {
+				b.held, b.holdRestore = &h, true
+				return b
+			}
+			// Still unknown one grace past the deadline: the switch ends
+			// unknown (RestartRequired, no claim either way, never
+			// resumed), and the hold expires below and is withdrawn, as
+			// any other hold past its deadline.
+			sw.ended = true
+			c.execSwitches[key] = sw
+			logger.L().Warning("sandbox policy: exec switch to Strict of a held binding still has an unknown outcome one grace past the hold's deadline; ending it, exec coverage is confirmed again when the container restarts", helpers.String("pod", binding.Namespace+"/"+binding.PodName), helpers.String("container", binding.ContainerName))
 		}
 		if len(newExec) > 0 {
 			if !ExecPlanAuditOnly(Plan{Policies: newExec}) == h.strict && now.Before(h.until) {

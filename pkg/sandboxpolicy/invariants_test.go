@@ -608,6 +608,20 @@ func TestInvariants(t *testing.T) {
 		{"to strict/refusal, rollback failed", toStrict(func(s *strictCase) {
 			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 1
 		}, 1)},
+		// Review round 16 #2: a pending rollback, then the binding goes
+		// over the policy cap (no publication, no execSwitchOutcome): the
+		// rollback is still stated.
+		{"to strict/rollback pending then over the policy cap", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 100
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			for i := range MaxPoliciesPerBinding {
+				name := fmt.Sprintf("extra-%d", i)
+				createPolicy(t, s.client, execPolicy(name, api.ModeAudit), types.UID("uid-"+name))
+			}
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			return w
+		}},
 		{"to strict/unknown then keeps-Audit at the resume", func(t *testing.T) *invWorld {
 			w, s := invStrict(t)
 			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)

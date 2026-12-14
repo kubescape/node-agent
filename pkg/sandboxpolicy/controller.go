@@ -1705,6 +1705,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			heldFenceErr = c.retryHeldFence(ctx, key, binding)
 		}
 		var execOut ExecSectionResult
+		switchReported := false // execSwitchOutcome stated the switch
 		if current.holdWithdraw {
 			// Never publish the incoming policy over the held route:
 			// withdraw it first (a held pod census is retried at the next
@@ -1742,6 +1743,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			if backendErr == nil {
 				backendErr = c.replaceExec(ctx, binding, plan, census, &execOut)
 				backendErr = c.execSwitchOutcome(ctx, key, current, execOut, backendErr)
+				switchReported = true
 			}
 		} else if hasOld && census != nil && !(errors.As(census, new(*execFencePodHold)) && c.options.ExecFence.NativeOnly(ctx, old.binding)) {
 			backendErr = c.withdrawHoldingExec(ctx, old, census)
@@ -1759,6 +1761,14 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			}
 		}
 		backendErr = errors.Join(backendErr, heldFenceErr)
+		if state := c.execSwitches[key].unreportedState(); !switchReported && state != nil {
+			// A branch that never reaches execSwitchOutcome (a held
+			// withdrawal, the policy cap, a fence withdrawal error, no
+			// plan) still states a pending rollback (the fence keeps the
+			// child Strict, maybe denying every exec) or a switch that
+			// ended unknown.
+			backendErr = switchState(backendErr, state)
+		}
 		if backendErr != nil {
 			failures = append(failures, backendErr)
 			for _, p := range selected {

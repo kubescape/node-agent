@@ -2158,7 +2158,11 @@ switch after a hold does not judge them again (see
   place; an ineligible one keeps the allow-all hold until its deadline
   (`ExecHoldExpired`). A switch from a held route whose outcome is unknown
   is resumed with the Strict plan at the next refresh, with no census and
-  also past the deadline (the publication is in flight). The switch does
+  also past the deadline (the publication is in flight), for at most one
+  more grace (`ExecHoldGrace`). Still unknown then, the switch ends
+  unknown (`ExecModeSwitchRestartRequired`, the route may be Audit or
+  Strict: no claim either way) and the hold expires and is withdrawn,
+  never left allow-all. The switch does
   not judge again the execs that ran under the allow-all hold.
 - **Start gate.** See
   [The exec bind at StartContainer](#the-exec-bind-at-startcontainer): no
@@ -2187,8 +2191,22 @@ switch after a hold does not judge them again (see
     it restarts (fail-closed).
   - A strengthened child refenced while its rollback is pending (a held
     exec section whose route failed attestation) denies every exec of the
-    container now, until the rollback's next attestation succeeds; the
-    status says so.
+    container now, until the rollback's next attestation succeeds or the
+    container restarts; the status says so and names the restart.
+  - Audit that blocks after a revert to Audit (fence follow-up): a Strict
+    child whose rollback cannot attest a committed Audit route (refenced
+    with a broken route, or its binding withdrawn) stays Strict also when
+    the policy goes back to Audit, so every exec is denied until the
+    container restarts. The pinned restartfence has no operation that sets
+    a child Audit without an attested generation (`CommitClassWeaken`
+    refuses generation 0); the only unattested exit from Strict is a
+    refence plus `CommitPolicyWithdrawal` (child Off), which this fence
+    allows only with an authoritative Off classification. Until a fence
+    follow-up, the status is Ready=False with "every exec in it is denied
+    now ... restart the container", also after the revert.
+  - A pending rollback, or a switch that ended unknown, is stated on every
+    path of the binding's refresh, also one that publishes nothing (a held
+    withdrawal, the policy cap, a fence withdrawal error).
   - Crash window (owner decision, DESIGN 4.5 row "A->S after step 2",
     fail-closed like Q4): if the agent stops or crashes after the fence
     strengthened the child and before the commit or the rollback, the

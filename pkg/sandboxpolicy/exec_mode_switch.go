@@ -517,7 +517,9 @@ const (
 	execSwitchRollbackTail = "the exec restart fence keeps this container Strict until the switch's rollback step succeeds (an agent outage denies every exec in it), retried at each refresh"
 	// execSwitchRollbackUnboundTail: the child is Strict and unbound
 	// (refenced): the fence denies every exec now.
-	execSwitchRollbackUnboundTail = "the exec restart fence holds this container Strict and unbound: every exec in it is denied now, until the switch's rollback step succeeds, retried at each refresh"
+	// The rollback may never attest the Audit route (no fence operation
+	// sets the child Audit without one), so a restart is named too.
+	execSwitchRollbackUnboundTail = "the exec restart fence holds this container Strict and unbound: every exec in it is denied now, until the switch's rollback step succeeds (retried at each refresh) or the container restarts; restart the container"
 	// execSwitchRollbackEndedMessage: IG withdrew the binding after the
 	// fence strengthened the child (execSwitch.rollbackEnded).
 	execSwitchRollbackEndedMessage = "IG withdrew this exec binding after the exec restart fence made the container Strict for a switch to Strict: every exec in it is denied now, until the container restarts; restart the container"
@@ -854,6 +856,24 @@ func (sw execSwitch) backOff(now time.Time) execSwitch {
 	sw.rollbackDelay = min(max(2*sw.rollbackDelay, execRollbackEndedMinDelay), execRollbackEndedMaxDelay)
 	sw.rollbackNext = now.Add(sw.rollbackDelay)
 	return sw
+}
+
+// unreportedState is the switch state a binding states when its replace
+// never reached execSwitchOutcome (nil: none): a pending rollback, or a
+// switch to Strict that ended with an unknown outcome.
+func (sw execSwitch) unreportedState() *execModeSwitchState {
+	switch {
+	case sw.rollbackPending:
+		return sw.rollbackState()
+	case sw.toStrict && sw.unknown && sw.ended:
+		return &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, route: routeEndedUnknown}
+	}
+	return nil
+}
+
+// rollbackState is the status state of sw's pending rollback.
+func (sw execSwitch) rollbackState() *execModeSwitchState {
+	return &execModeSwitchState{reason: sw.rollbackReason(), toStrict: true, route: sw.rollbackRoute(), cause: sw.rollbackCause}
 }
 
 // rollbackReason is the status reason of sw's pending rollback.
