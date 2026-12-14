@@ -242,7 +242,7 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		message = "Desired revision rejected; no last-good enforcement exists"
 		if active > 0 {
 			// Stale only when installed bindings lag the desired generation.
-			message = "Desired revision rejected; retaining existing last-good bindings; new bindings may be unprotected"
+			message = "Desired revision rejected; " + retainingLastGoodClause + "; new bindings may be unprotected"
 			if !generationStale {
 				if failed := c.failedBindings[string(p.identity.UID)]; failed > 0 {
 					message = fmt.Sprintf("Desired revision applied in part: applied on %d binding(s), failed on %d; see error", active, failed)
@@ -353,10 +353,12 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		var refusals []string
 		if switchReason, switchParts := execSwitchParts(failure); switchReason != "" {
 			onlyKeepsStrict := !unconfirmedOther && !podFaulted && protectionKeepsStrictOnly(failure)
-			if reason == "NotReady" && slices.ContainsFunc(switchParts, func(part statusPart) bool { return part.text == execSwitchEndedUnknownMessage }) {
+			if slices.ContainsFunc(switchParts, func(part statusPart) bool { return part.text == execSwitchEndedUnknownMessage }) {
 				// The last-good Strict route is not retained: IG's
-				// latched route may run Audit (the part says so).
-				message = "Desired revision rejected"
+				// latched route may run Audit (the part says so). Only
+				// that clause is replaced, whatever reason a keeps-Audit
+				// refusal or a pending count set; the rest stays.
+				message = strings.Replace(message, retainingLastGoodClause, notAllRetainedClause, 1)
 			}
 			switch {
 			case reason == "NotReady",
@@ -734,6 +736,14 @@ func BoundCondition(c *metav1.Condition) bool {
 	c.Reason, c.Message = reason, message
 	return reasonCut || messageCut
 }
+
+// retainingLastGoodClause: the generic claim that a rejected revision keeps
+// the existing bindings; notAllRetainedClause replaces it when a binding
+// ended while its route may be Audit (execSwitchEndedUnknownMessage).
+const (
+	retainingLastGoodClause = "retaining existing last-good bindings"
+	notAllRetainedClause    = "not every last-good binding is retained (an exec route may be Audit, see below)"
+)
 
 const (
 	// StatusHeartbeat is the longest time a report goes unwritten: an

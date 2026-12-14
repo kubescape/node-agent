@@ -1698,8 +1698,10 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   one, and the policy is never Ready. The controller keeps the switch
   state (ended) and reports `ExecModeSwitchRestartRequired` (or
   `ProtectionUnconfirmed`) with "the exec route may be Audit and
-  protection is unconfirmed until the container restarts", never the
-  retained last-good bindings. The kernel may run the undecided revision
+  protection is unconfirmed until the container restarts". Its message
+  never claims the retained last-good bindings: only that clause is
+  replaced, so the other facts (applied in part, pending counts) stay
+  (`TestExecEndedUnknownReplacesOnlyRetainingClause`). The kernel may run the undecided revision
   until the container ends, so the engine keeps its route staging and the
   backend its verdict provenance (`FullVerdictCatalog.Retain`), also when
   a newer revision superseded it: its verdicts are still attributed

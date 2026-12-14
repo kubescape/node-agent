@@ -1310,3 +1310,48 @@ func TestStatusReportsExecRootMismatch(t *testing.T) {
 		}
 	}
 }
+
+// A binding that ended while its switch's outcome was unknown replaces only
+// the generic "retaining existing last-good bindings" claim (its route may
+// be Audit), whatever reason was chosen first, and keeps every other fact
+// of the message.
+//   - keeps-Audit: another binding's kept Audit route under a Strict edit
+//     sets ExecModeSwitchRestartRequired before the switch parts; the
+//     retaining claim must still go.
+//   - applied in part, pending counts: facts about other bindings, kept.
+func TestExecEndedUnknownReplacesOnlyRetainingClause(t *testing.T) {
+	ended := &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown}
+	terminal := &ExecBindingTerminalError{Err: errors.New("shared binding withdrawn")}
+	for _, tc := range []struct {
+		name    string
+		stale   bool
+		failed  int
+		failure error
+		reason  string
+		keep    string
+	}{
+		{"keeps-Audit refusal", true, 0, errors.Join(terminal, ended, &ExecKeepsAuditError{}), ExecModeSwitchRestartRequired, "Desired revision rejected; "},
+		{"stale, NotReady", true, 0, errors.Join(terminal, ended), ExecModeSwitchRestartRequired, "new bindings may be unprotected"},
+		{"applied in part", false, 1, errors.Join(terminal, ended), ExecModeSwitchRestartRequired, "Desired revision applied in part: applied on 1 binding(s), failed on 1"},
+		{"pending count", true, 0, errors.Join(terminal, ended, &BindingPendingError{Containers: 2}), ExecModeSwitchRestartRequired, "2 live container(s) selected by policies on this node are not yet bound"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, _, _ := setup(t)
+			p := parseTypedPolicy(t, policy("policy", "ns"))
+			generation := p.identity.Generation
+			if tc.stale {
+				generation--
+			}
+			b := binding()
+			c.active[bindingKey(b)] = installed{binding: b, plan: Plan{Policies: []CompiledPolicy{{Identity: PolicyIdentity{UID: p.identity.UID, Generation: generation}, Revision: "r"}}}}
+			if tc.failed > 0 {
+				c.failedBindings = map[string]int{string(p.identity.UID): tc.failed}
+			}
+			ready := c.report(p, tc.failure).Status.Conditions[0]
+			if ready.Status == metav1.ConditionTrue || ready.Reason != tc.reason || strings.Contains(ready.Message, retainingLastGoodClause) ||
+				!strings.Contains(ready.Message, execEndedMayBeAuditPhrase) || !strings.Contains(ready.Message, tc.keep) {
+				t.Fatalf("ready %s %s %q: want reason %s, no %q, keep %q and the may-be-Audit part", ready.Status, ready.Reason, ready.Message, tc.reason, retainingLastGoodClause, tc.keep)
+			}
+		})
+	}
+}
