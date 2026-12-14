@@ -88,7 +88,7 @@ type sharedEligibilitySession interface {
 // route is snapshot first and checked again after the read, so a read that
 // raced a publication is unknown (an error), never a census of another
 // route. A census with sticky history is kept (stickyCensus) and not read
-// again; its counts are those of that read.
+// again; later reads report it without live counts (CountsUnread).
 func (i *sharedInstance) strictEligibility(ctx context.Context) (sandboxpolicy.ExecStrictCensus, error) {
 	route := func() (uint64, error) {
 		switch {
@@ -127,7 +127,9 @@ func (i *sharedInstance) strictEligibility(ctx context.Context) (sandboxpolicy.E
 		return sandboxpolicy.ExecStrictCensus{}, errors.Join(err, errors.New("the exec route changed during its class-change census"))
 	}
 	if census.Sticky {
-		i.stickyCensus = &census
+		// Kept without its live counts, which change: only the lasting
+		// history is claimed on the next reads.
+		i.stickyCensus = &sandboxpolicy.ExecStrictCensus{Sticky: true, CountsUnread: true}
 	}
 	return census, nil
 }

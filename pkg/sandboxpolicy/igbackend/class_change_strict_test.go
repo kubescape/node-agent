@@ -170,7 +170,7 @@ func TestSharedStrictEligibilityStickyMemo(t *testing.T) {
 	s.eligibilityReads = 0
 	for i := range 3 {
 		c, err := f.backend.ExecStrictEligibility(ctx, f.binding)
-		if err != nil || c.Eligible() || !c.Sticky {
+		if err != nil || c.Eligible() || !c.Sticky || (i > 0) != c.CountsUnread {
 			t.Fatalf("read %d: %+v %v", i, c, err)
 		}
 	}

@@ -348,14 +348,20 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 				probe(label, "audit", "")
 			}
 		}
-		refusedUntil(source, 2)
 		if source == "untracked" {
+			// The first census names the live untracked task; with IG's
+			// sticky history it is kept per route incarnation and not read
+			// again, so later refusals name the lasting history only
+			// (live counts not read: never a stale count).
+			refusedUntil(source, 1)
+			want = "lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes; live process counts not read again"
+			refusedUntil(source+" kept", 1)
 			clear()
-			want = "0 untracked tasks; lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes"
 			refusedUntil(source+" exited, sticky", 2)
 			require.Empty(t, failures)
 			return
 		}
+		refusedUntil(source, 2)
 		if clear == nil {
 			// Sticky: the process that caused it has exited.
 			refusedUntil(source+", sticky", 2)

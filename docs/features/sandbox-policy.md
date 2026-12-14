@@ -706,7 +706,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   refuses the switch, its counts replace the read made before the
   publication (False, counted by the gauge). A census with IG's sticky
   history is read once per route incarnation and kept (it never becomes
-  eligible; its counts are those of that read). The reads run under the
+  eligible): later reads report the lasting history without live counts
+  ("live process counts not read again"), never a stale count. The reads run under the
   controller lock, so all of one refresh share one budget of an IG
   operation timeout (5 s); a read past it, or one IG does not answer in
   time, is Unknown (`CensusUnavailable`, counted `unknown`) and read again
