@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -177,6 +178,7 @@ type Config struct {
 	NetworkStreamingInterval       time.Duration                        `mapstructure:"networkStreamingInterval"`
 	NodeName                       string                               `mapstructure:"nodeName"`
 	NodeProfileInterval            time.Duration                        `mapstructure:"nodeProfileInterval"`
+	OpenEventsBufferBytes          int64                                `mapstructure:"openEventsBufferBytes"`
 	OrderedEventQueue              OrderedEventQueueConfig              `mapstructure:"orderedEventQueue"`
 	PodName                        string                               `mapstructure:"podName"`
 	ProcfsPidScanInterval          time.Duration                        `mapstructure:"procfsPidScanInterval"`
@@ -459,6 +461,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyFileWriteActivity::maxFilesPerDirectory", 20)
 	viper.SetDefault("sandboxPolicyFileWriteActivity::maxContainersPerHour", 250)
 	viper.SetDefault("fullPathTracingEnabled", true)
+	// 0 keeps the trace_open gadget default. A registered key also lets the
+	// OPENEVENTSBUFFERBYTES environment variable set it without a config.json entry.
+	viper.SetDefault("openEventsBufferBytes", 0)
 	viper.SetDefault("initialDelay", 2*time.Minute)
 	viper.SetDefault("nodeProfileInterval", 10*time.Minute)
 	viper.SetDefault("maxDelaySeconds", 30)
@@ -571,6 +576,10 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		}
 	}
 
+	if err := checkOpenEventsBufferBytesInteger(viper.Get("openEventsBufferBytes")); err != nil {
+		return Config{}, err
+	}
+
 	var config Config
 	if err := viper.Unmarshal(&config); err != nil {
 		return Config{}, err
@@ -638,6 +647,10 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 			}
 		}
 		config.DNSRuleForwarding.ExcludedSuffixes = normalized
+	}
+
+	if err := validateOpenEventsBufferBytes(config.OpenEventsBufferBytes); err != nil {
+		return Config{}, err
 	}
 
 	// Validate eventDedup slotsExponent range
@@ -819,4 +832,40 @@ func (c *Config) IsMetricsEnabled() bool {
 		os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" ||
 		os.Getenv("OTEL_METRICS_EXPORTER") != "" ||
 		os.Getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") != ""
+}
+
+// checkOpenEventsBufferBytesInteger refuses a number with a fraction for
+// openEventsBufferBytes. The decoder truncates it to an integer without an
+// error (-0.5 becomes 0, the gadget default), so it is checked on the raw
+// value, before decoding. A string from the environment that is not an
+// integer already fails in the decoder.
+func checkOpenEventsBufferBytesInteger(raw any) error {
+	var f float64
+	switch v := raw.(type) {
+	case float64:
+		f = v
+	case float32:
+		f = float64(v)
+	default:
+		return nil
+	}
+	if f != math.Trunc(f) {
+		return fmt.Errorf("openEventsBufferBytes must be an integer, got %v", raw)
+	}
+	return nil
+}
+
+// validateOpenEventsBufferBytes accepts 0 (the gadget default) or a BPF ring
+// buffer size: a power of two of at least one page. The kernel rejects other
+// sizes when the open gadget loads, which would stop open events.
+func validateOpenEventsBufferBytes(n int64) error {
+	if n == 0 {
+		return nil
+	}
+	// The gadget parameter is a __u32, so a bigger value must fail here
+	// instead of wrapping around.
+	if n < int64(os.Getpagesize()) || n > math.MaxUint32 || n&(n-1) != 0 {
+		return fmt.Errorf("openEventsBufferBytes must be 0 or a power of two from %d to 2147483648 bytes, got %d", os.Getpagesize(), n)
+	}
+	return nil
 }
