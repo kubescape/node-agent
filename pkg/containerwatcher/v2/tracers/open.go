@@ -69,10 +69,7 @@ func (ot *OpenTracer) Start(ctx context.Context) error {
 		gadgetcontext.WithOrasReadonlyTarget(ot.ociStore),
 	)
 	go func() {
-		params := map[string]string{
-			"operator.oci.ebpf.paths": strconv.FormatBool(ot.cfg.EnableFullPathTracing),
-		}
-		err := ot.runtime.RunGadget(ot.gadgetCtx, nil, params)
+		err := ot.runtime.RunGadget(ot.gadgetCtx, nil, openGadgetParams(ot.cfg))
 		if err != nil {
 			logger.L().Error("Error running gadget", helpers.String("gadget", ot.gadgetCtx.Name()), helpers.Error(err))
 		}
@@ -141,4 +138,17 @@ func (ot *OpenTracer) handleEvent(event utils.OpenEvent, syscalls []uint64) {
 
 		enrichEvent(ot.thirdPartyEnricher, event, syscalls, ot.eventCallback, containerID, processID)
 	}
+}
+
+// openGadgetParams returns the trace_open gadget parameters. A non-zero
+// OpenEventsBufferBytes sets the open event ring buffer size; 0 keeps the
+// gadget default (256 KiB).
+func openGadgetParams(cfg config.Config) map[string]string {
+	params := map[string]string{
+		"operator.oci.ebpf.paths": strconv.FormatBool(cfg.EnableFullPathTracing),
+	}
+	if cfg.OpenEventsBufferBytes != 0 {
+		params["operator.oci.ebpf.events_max_entries"] = strconv.FormatUint(uint64(cfg.OpenEventsBufferBytes), 10)
+	}
+	return params
 }

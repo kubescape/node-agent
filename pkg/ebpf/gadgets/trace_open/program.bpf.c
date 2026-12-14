@@ -60,11 +60,16 @@ struct {
 	__type(value, struct args_t);
 } start SEC(".maps");
 
-/* 8 MiB, about 5,800 open events. An event is about 1.4 KiB (exepath, fpath,
- * fname, ustack), so the earlier 256 KiB held about 180: a burst of process
- * starts filled it, and the kernel dropped every open of whole processes.
- * See docs/features/trace-open-ring-buffer.md. */
-GADGET_TRACER_MAP(events, 8 * 1024 * 1024);
+/* Ring buffer size in bytes; inspektor-gadget sets the events map size from
+ * this parameter when the gadget loads. 256 KiB holds about 180 open events
+ * (an event is about 1.4 KiB). A host with bursts of short processes, such
+ * as a CI runner, can fill it; the kernel then drops every open of whole
+ * processes. The openEventsBufferBytes config sets a bigger size. A value
+ * must be a power of two and at least one page. See docs/features/trace-open-ring-buffer.md. */
+const volatile __u32 events_max_entries = 256 * 1024;
+GADGET_PARAM(events_max_entries);
+
+GADGET_TRACER_MAP(events, 256 * 1024);
 
 GADGET_TRACER(open, events, event);
 

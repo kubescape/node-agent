@@ -177,6 +177,7 @@ type Config struct {
 	NetworkStreamingInterval       time.Duration                        `mapstructure:"networkStreamingInterval"`
 	NodeName                       string                               `mapstructure:"nodeName"`
 	NodeProfileInterval            time.Duration                        `mapstructure:"nodeProfileInterval"`
+	OpenEventsBufferBytes          uint32                               `mapstructure:"openEventsBufferBytes"`
 	OrderedEventQueue              OrderedEventQueueConfig              `mapstructure:"orderedEventQueue"`
 	PodName                        string                               `mapstructure:"podName"`
 	ProcfsPidScanInterval          time.Duration                        `mapstructure:"procfsPidScanInterval"`
@@ -640,6 +641,10 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		config.DNSRuleForwarding.ExcludedSuffixes = normalized
 	}
 
+	if err := validateOpenEventsBufferBytes(config.OpenEventsBufferBytes); err != nil {
+		return Config{}, err
+	}
+
 	// Validate eventDedup slotsExponent range
 	if config.EventDedup.Enabled && (config.EventDedup.SlotsExponent < 10 || config.EventDedup.SlotsExponent > 30) {
 		return Config{}, fmt.Errorf("invalid eventDedup.slotsExponent value: %d (must be between 10 and 30)",
@@ -819,4 +824,17 @@ func (c *Config) IsMetricsEnabled() bool {
 		os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" ||
 		os.Getenv("OTEL_METRICS_EXPORTER") != "" ||
 		os.Getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") != ""
+}
+
+// validateOpenEventsBufferBytes accepts 0 (the gadget default) or a BPF ring
+// buffer size: a power of two of at least one page. The kernel rejects other
+// sizes when the open gadget loads, which would stop open events.
+func validateOpenEventsBufferBytes(n uint32) error {
+	if n == 0 {
+		return nil
+	}
+	if n < uint32(os.Getpagesize()) || n&(n-1) != 0 {
+		return fmt.Errorf("openEventsBufferBytes must be 0 or a power of two of at least %d bytes, got %d", os.Getpagesize(), n)
+	}
+	return nil
 }

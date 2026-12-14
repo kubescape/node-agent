@@ -79,6 +79,10 @@ params:
       key: ig_build_id_max_entries
       defaultValue: ""
       description: 'TODO: Fill parameter description'
+    events_max_entries:
+      key: events_max_entries
+      defaultValue: "262144"
+      description: Size of the open event ring buffer in bytes (a power of two)
     paths:
       key: paths
       defaultValue: "false"
