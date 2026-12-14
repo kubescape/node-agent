@@ -1016,3 +1016,20 @@ func TestGateRunStarvedAdoptsOpenWindow(t *testing.T) {
 	f.step(10*time.Second, f.healthy())
 	f.want("first healthy round", GateFailingOpen, [3]Gate{1, 1, 0})
 }
+
+// A dial refused as the deadline passes is a refusal, though the transport
+// reports the deadline.
+func TestHTTPProberRefusalAtTheDeadline(t *testing.T) {
+	type deadlineKey struct{}
+	tr := ProbeTransport()
+	tr.DialContext = watchDials(func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-ctx.Value(deadlineKey{}).(<-chan struct{})
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	})
+	p := HTTPProber{Base: "http://gateway.invalid:18444", Client: &http.Client{Transport: tr}}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if h := p.Probe(context.WithValue(ctx, deadlineKey{}, ctx.Done())); h.Envoy || h.Processor || h.TimedOut {
+		t.Fatalf("health %+v: want a refusal, not TimedOut", h)
+	}
+}
