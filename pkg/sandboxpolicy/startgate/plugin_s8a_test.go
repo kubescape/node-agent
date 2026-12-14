@@ -516,6 +516,12 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 		c.StartRetried = false
 		return c
 	}
+	// relabeled: a pod or namespace label change (the policy config is
+	// unchanged): only LabelsDigest moves.
+	relabeled := func(c sandboxpolicy.PodClassification) sandboxpolicy.PodClassification {
+		c.LabelsDigest = [32]byte{0xaa}
+		return c
+	}
 	for _, tc := range []struct {
 		name      string
 		from, to  sandboxpolicy.PodClassification
@@ -523,10 +529,17 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 		refused   bool
 		reason    string
 		alert     string
+		// reported: the not-retried admission is reported (OnError).
+		reported bool
 	}{
 		{name: "audit to strict", from: execAt(false, false, 1), to: execAt(true, true, 2), execAudit: true, refused: true},
 		{name: "no move", from: execAt(false, false, 1), to: execAt(false, false, 1), execAudit: true},
-		{name: "same digest", from: execAt(false, false, 1), to: execAt(true, true, 1), execAudit: true},
+		// Review round 10: a label change flips the container's exec class
+		// to Strict with the same config digest: refused where kubelet
+		// retries, admitted and reported where it does not.
+		{name: "relabeled to strict", from: execAt(false, false, 1), to: relabeled(execAt(true, true, 1)), execAudit: true, refused: true},
+		{name: "relabeled to strict, start not retried", from: notRetried(execAt(false, false, 1)), to: notRetried(relabeled(execAt(true, true, 1))), execAudit: true, reported: true},
+		{name: "relabeled, no flip", from: execAt(false, false, 1), to: relabeled(execAt(false, false, 1)), execAudit: true},
 		{name: "strict bind", from: execAt(true, true, 1), to: execAt(true, true, 2)},
 		{name: "toward audit", from: execAt(true, true, 1), to: execAt(false, false, 2)},
 		// Review round 2: a gate-Strict pod (an enforce network policy)
@@ -539,7 +552,7 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 		{name: "exec strict before and after", from: execAt(true, true, 1), to: execAt(true, true, 2), execAudit: true},
 		// Review round 6: kubelet would not retry the start: admitted on
 		// the Audit route (reported), left to the live switch.
-		{name: "moved to strict, start not retried", from: notRetried(execAt(false, false, 1)), to: notRetried(execAt(true, true, 2)), execAudit: true},
+		{name: "moved to strict, start not retried", from: notRetried(execAt(false, false, 1)), to: notRetried(execAt(true, true, 2)), execAudit: true, reported: true},
 		// Review round 4: Unknown after the Audit bind is admitted (an
 		// Audit binding never blocks, OD-4(b)) and alerted.
 		{name: "unknown after the bind", from: execAt(false, false, 1), to: brokenCls, execAudit: true, alert: AlertBrokenPolicy},
@@ -548,8 +561,13 @@ func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
 			g := &fakeGate{classes: []sandboxpolicy.PodClassification{tc.from, tc.to}, marks: [][]sandboxpolicy.PodSectionResult{ok()}, confs: conf(sandboxpolicy.PodSectionConfirmed, tc.from.Strict), fenceActive: true, bind: ExecBindResult{Confirmed: true, ExecAudit: tc.execAudit}}
 			var alerts []Alert
 			p := configured(t, g, &alerts)
+			var reports []error
+			p.opts.OnError = func(err error) { reports = append(reports, err) }
 			err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app"))
 			noFatal(t, err)
+			if reported := slices.ContainsFunc(reports, func(e error) bool { return strings.Contains(e.Error(), "kubelet does not retry") }); reported != tc.reported {
+				t.Fatalf("reports %v, want the not-retried report %v", reports, tc.reported)
+			}
 			reason := tc.reason
 			if reason == "" {
 				reason = "moved to Strict"

@@ -2062,7 +2062,7 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 		return nil
 	}
 	if err == nil && res.Confirmed && res.ExecAudit {
-		// The route was published Audit. A configuration that moved this
+		// The route was published Audit. A policy edit or a label change that moved this
 		// container's exec class to Strict since (DESIGN 5, Q8) refuses the
 		// start where kubelet retries it (not an ephemeral container, not a
 		// restartPolicy Never pod: those are admitted and left to the live
@@ -2079,12 +2079,12 @@ func (p *Plugin) startExec(ctx context.Context, pod *api.PodSandbox, ctr *api.Co
 		switch {
 		case now.Class == sandboxpolicy.PodUnknown:
 			p.report(fmt.Errorf("start gate: container %s of pod %s admitted on its Audit exec route: %w", ctr.GetName(), podName(pod), p.unknown(pod, now)))
-		case now.Class == sandboxpolicy.PodSelected && !c.ContainerExecStrict && now.ContainerExecStrict && now.ConfigDigest != c.ConfigDigest && !now.StartRetried:
+		case now.Class == sandboxpolicy.PodSelected && !c.ContainerExecStrict && now.ContainerExecStrict && !now.StartRetried:
 			// kubelet would not retry the start (an ephemeral container, a
 			// restartPolicy Never pod): a refusal would fail it for good.
 			// Admitted on the Audit route, left to the live switch.
 			p.report(fmt.Errorf("start gate: container %s of pod %s admitted on its Audit exec route although its exec class moved to Strict: kubelet does not retry its start (ephemeral container or restartPolicy Never); the live switch applies Strict when it is eligible", ctr.GetName(), podName(pod)))
-		case now.Class == sandboxpolicy.PodSelected && !c.ContainerExecStrict && now.ContainerExecStrict && now.ConfigDigest != c.ConfigDigest:
+		case now.Class == sandboxpolicy.PodSelected && !c.ContainerExecStrict && now.ContainerExecStrict:
 			why := "the container's exec class moved to Strict after its exec route was published Audit; the start is refused and retried Strict"
 			// The container never starts: its Audit binding goes, as on
 			// a stale bind, so no refresh censuses, switches or reports

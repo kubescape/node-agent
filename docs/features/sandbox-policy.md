@@ -2557,10 +2557,11 @@ Selected pod with exec rules, `StartContainer`:
    exec section committed the plan and IG adopted the init), the handover
    and the attestation passed. A nil error alone is never confirmation.
 8. when the confirmed route is Audit (`ExecBindResult.ExecAudit`), classifies
-   the pod again: if the configuration moved this container's exec class
-   from Audit to Strict meanwhile (`PodClassification.ContainerExecStrict`:
+   the pod again: if a policy edit or a pod or namespace label change
+   moved this container's exec class from Audit to Strict meanwhile
+   (`PodClassification.ContainerExecStrict` false at admission, true now:
    an exec policy selecting the container in enforce mode, or with an exec
-   rule or default overridden to enforce; and a different `ConfigDigest`),
+   rule or default overridden to enforce),
    the start is refused, the container's exec binding is removed (it never
    starts, so no refresh switches or reports it) and the pod's gate state is
    faulted. The kubelet retries, and the new container starts Strict. Only
