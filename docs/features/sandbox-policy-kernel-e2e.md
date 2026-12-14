@@ -13,7 +13,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecFenceSwitchKernel` (package `integration`) | the live exec mode switch on the real exec restart fence: `CommitClassWeaken` after the Audit commit, and an agent killed between the commit and the weaken |
 | `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a held Strict route whose policy comes back Audit switches in place, a held Audit route whose policy comes back Strict or an expired hold withdraws with no EPERM window; and the live exec mode switch (case `switch`) |
 | `TestExecSwitchDrainE2EKernel` | a Strict -> Audit switch while a task is blocked inside its exec (ptrace exec stop, or a held FUSE read): refused with `ExecModeSwitchDraining` (Ready False), last-good Strict still enforced; the next refresh after the release commits |
-| `TestExecSwitchForkAfterFlipE2EKernel` | K2: a child and a grandchild forked under Strict exec the denied path after the switch: allowed, would-deny verdicts of the new generation |
+| `TestExecSwitchForkAfterFlipE2EKernel` | K2: a child and a grandchild forked under Strict exec the denied path in place after the switch: allowed, would-deny verdicts of the new generation, and IG's birth park counts both as cross-generation admissions |
 | `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding left and every IG binding slot bindable again after each cycle |
 | `TestExecRetryRetiredE2EKernel` | #1287 against the real shared engine: a retiring lease-only record whose lease Close fails once is skipped while held and before its backoff, then retried and released by `RetryExecCleanups` |
 | `TestExecCleanupGoneRealCgroupfs` (package `integration`) | #1287's exec cleanup gone proof on the host's cgroup v2 hierarchy: live, missing path with a live ID, removed, and path reused by a new cgroup ID |
@@ -231,10 +231,21 @@ generation 2.
 IG_EXEC_E2E_K2=1 ./igbackend.test -test.run '^TestExecSwitchForkAfterFlipE2EKernel$' -test.v -test.count=1
 ```
 
-The pod's `k2` command forks a child, and the child forks a grandchild.
-Neither execs before the switch. After the switch, both exec the denied
-path. Expected: `k2 deny rc=0`, `k2g deny rc=0`, and exactly two verdicts,
-both would-deny of the policy at generation 2.
+The pod's `k2` command forks a collector. The collector forks a child and
+a waiter, and the waiter forks a grandchild. All of them are forked before
+the switch, and none execs before it. After the switch, the child and the
+grandchild exec the denied path in place (`exec`), so each exec runs in a
+task born under Strict with a generation 1 birth receipt. Their parents
+record the exit codes. A command that the shell forks to run after the
+switch would get a generation 2 receipt and miss the K2 path.
+
+Expected:
+
+- `k2 deny rc=0` and `k2g deny rc=0`;
+- exactly two verdicts, both would-deny of the policy at generation 2;
+- IG's birth park witness `CrossGeneration` (receipts of an older
+  generation admitted across a class change, read with
+  `NodeEnforcer.BirthParkHealth`) grows by exactly 2.
 
 ### Switch soak (`TestExecSwitchSoakE2EKernel`)
 
@@ -275,8 +286,9 @@ re-creating the pods and the policy. Each cycle checks:
   next cycle's bind is that probe; otherwise a probe runs after each
   cycle. A last probe runs after the final cycle.
 
-At the end, the run checks that IG's fail-closed witness, root barrier and
-exec mapping counters did not move (a failed read of the witness, at the
+At the end, the run waits for a fail-closed sample IG took after the last
+births stopped (IG samples every few seconds), then checks that IG's
+fail-closed witness, root barrier and exec mapping counters did not move (a failed read of the witness, at the
 baseline or at the end, fails the test), that no verdict failed to decode,
 and the births rate. The profile has 4 policy objects, so a leak of one
 object per cycle stops the run within 4 cycles.

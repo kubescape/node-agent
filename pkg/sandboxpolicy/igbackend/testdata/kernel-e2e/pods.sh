@@ -27,9 +27,12 @@
 #                        container is in /tmp/hold.pid (ptrace drain test)
 #               "fuse"   a child runs /tmp/f/true (a FUSE mount the test
 #                        provides), then appends "fuse rc=N"
-#               "k2"     a child forks a grandchild; each waits on a FIFO
-#                        (/tmp/k2, /tmp/k2g) with no exec, then runs
-#                        /tmp/x/true: "k2 deny rc=N", "k2g deny rc=N"
+#               "k2"     a collector forks a child and a waiter that forks
+#                        a grandchild; the child and the grandchild wait on
+#                        a FIFO (/tmp/k2, /tmp/k2g) with no exec, then exec
+#                        /tmp/x/true in place (born before, exec after the
+#                        switch); their parents append "k2 deny rc=N",
+#                        "k2g deny rc=N"
 #               "births <loops> <sleep>"  starts <loops> background loops,
 #                        each forking /tmp/y/true then waiting <sleep> s
 #                        (read -t, no exec), and running /tmp/x/true every
@@ -65,7 +68,7 @@ chroot) o=\$(chroot /w/fake /bin/sh -c '/tmp/x/true; echo "chroot deny rc=\$?"' 
 race) $1;;
 hold) rm -f /tmp/hold && mkfifo /tmp/hold && { ( read x < /tmp/hold; exec /tmp/y/true ) & echo \$! > /tmp/hold.pid; };;
 fuse) ( /tmp/f/true; echo "fuse rc=\$?" >> /tmp/result ) &;;
-k2) rm -f /tmp/k2 /tmp/k2g && mkfifo /tmp/k2 /tmp/k2g && ( ( read x < /tmp/k2g; /tmp/x/true; echo "k2g deny rc=\$?" >> /tmp/result ) & read x < /tmp/k2; /tmp/x/true; echo "k2 deny rc=\$?" >> /tmp/result ) &;;
+k2) rm -f /tmp/k2 /tmp/k2g && mkfifo /tmp/k2 /tmp/k2g && ( ( ( read x < /tmp/k2g; exec /tmp/x/true ) & wait \$!; echo "k2g deny rc=\$?" >> /tmp/result ) & ( read x < /tmp/k2; exec /tmp/x/true ) & wait \$!; echo "k2 deny rc=\$?" >> /tmp/result; wait ) &;;
 births*) set -- \$c; rm -f /tmp/stop /tmp/births.*; [ -p /tmp/tick ] || mkfifo /tmp/tick; i=0; while [ \$i -lt \$2 ]; do i=\$((i+1)); ( n=0 f=0 d=0 a=0; while [ ! -e /tmp/stop ]; do /tmp/y/true || f=\$((f+1)); n=\$((n+1)); if [ \$((n % 100)) = 0 ]; then if /tmp/x/true 2>/dev/null; then a=\$((a+1)); else d=\$((d+1)); fi; echo "\$n \$f \$d \$a" > /tmp/births.\$i; fi; read -t \$3 x <> /tmp/tick; done; echo "\$n \$f \$d \$a done" > /tmp/births.\$i ) & done;;
 stop) : > /tmp/stop;;
 esac; done
@@ -151,7 +154,7 @@ for p in json.load(sys.stdin).get("items") or []:
 	esac
 	;;
 *)
-	sed -n '3,50p' "$0"
+	sed -n '3,53p' "$0"
 	exit 2
 	;;
 esac

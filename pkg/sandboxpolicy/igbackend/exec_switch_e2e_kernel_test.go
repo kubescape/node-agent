@@ -558,11 +558,13 @@ func TestExecSwitchForkAfterFlipE2EKernel(t *testing.T) {
 	h.probe(pod, "bind", "enforce", "uid-k2", 1)
 	require.True(t, h.sections.ExecModeSwitchSupported(), "the product image must advertise the class change")
 
-	// The init, the child and the grandchild: both forked under Strict.
+	// The init, the collector, the child, the grandchild's waiter and the
+	// grandchild: all forked under Strict. The child and the grandchild
+	// exec the denied path in place after the switch.
 	require.NoError(t, e2eSend(ctx, pod.PID, "k2"))
 	require.Eventually(t, func() bool {
 		n, err := cgroupProcs(pod.CgroupPath)
-		return err == nil && n == 3
+		return err == nil && n == 5
 	}, 10*time.Second, 20*time.Millisecond, "the k2 child and grandchild are forked")
 	t.Logf("K2: child and grandchild forked under Strict")
 
@@ -572,6 +574,7 @@ func TestExecSwitchForkAfterFlipE2EKernel(t *testing.T) {
 	}
 	h.ready("switched", "uid-k2", metav1.ConditionTrue, "")
 	mark := h.verdicts.count()
+	cross0 := h.crossGeneration()
 	root := fmt.Sprintf("/proc/%d/root", pod.PID)
 	require.NoError(t, e2eSendPath(ctx, root+"/tmp/k2g", "go"))
 	require.NoError(t, e2eSendPath(ctx, root+"/tmp/k2", "go"))
@@ -604,8 +607,25 @@ func TestExecSwitchForkAfterFlipE2EKernel(t *testing.T) {
 	if n := audited(); n != 2 || len(seen) != 2 {
 		h.fail("K2: %d verdicts on the denied path, %d would-deny of uid-k2/2; want 2 and 2", len(seen), n)
 	}
+	// IG's birth park witness: both execs took the cross-generation path
+	// (a receipt of generation 1 admitted after the class change).
+	cross := h.crossGeneration()
+	t.Logf("K2: birth park cross-generation %d -> %d", cross0, cross)
+	if cross-cross0 != 2 {
+		h.fail("K2: birth park cross-generation grew by %d, want 2", cross-cross0)
+	}
 	h.probe(pod, "after", "audit", "uid-k2", 2)
 	h.done()
+}
+
+// crossGeneration reads IG's birth park witness cell of receipts of an older
+// generation admitted across a class change (the K2 path).
+func (h *switchE2E) crossGeneration() uint64 {
+	node, ok := h.engine.startedNode().(*realSharedNode)
+	require.True(h.t, ok, "the shared engine runs a real node")
+	health, err := node.node.BirthParkHealth()
+	require.NoError(h.t, err, "birth park witness")
+	return health.CrossGeneration
 }
 
 // births is one pod's births loops' counters (pods.sh "births").
@@ -701,6 +721,7 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 	var totalBirths int
 	var birthTime time.Duration
 	var cycles, drainRetries int
+	var stopped time.Time
 	end := time.Now().Add(duration)
 	for cycle := 1; time.Now().Before(end); cycle++ {
 		cycles = cycle
@@ -766,6 +787,7 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 			sum.ran += b.ran
 		}
 		elapsed := time.Since(start)
+		stopped = time.Now()
 		totalBirths += sum.turns
 		birthTime += elapsed
 		if sum.failed != 0 {
@@ -823,7 +845,13 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 	// last cycle's slots are checked here.
 	h.capacityProbe("final")
 
-	health := h.engine.Health()
+	// Health holds IG's last periodic fail-closed sample: wait for one taken
+	// after the last births stopped.
+	var health SharedNodeHealth
+	require.Eventually(t, func() bool {
+		health = h.engine.Health()
+		return health.FailClosedErr != nil || health.FailClosed.LastSample.After(stopped)
+	}, time.Minute, 100*time.Millisecond, "a fail-closed sample after the last births")
 	require.NoError(t, health.FailClosedErr, "fail-closed witness at the end")
 	for i := range health.FailClosed.Counters {
 		if d := health.FailClosed.Counters[i] - failClosed0.Counters[i]; d != 0 {
