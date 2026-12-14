@@ -779,3 +779,46 @@ func TestServiceStartPanicLeavesCloseWorking(t *testing.T) {
 		t.Fatal("Close deadlocked after a panic in Start")
 	}
 }
+
+// An exec event during a refresh leaves Ready; a container add still holds it.
+func TestServiceExecEventsDoNotInvalidateInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		event     containercollection.EventType
+		wantReady bool
+	}{
+		{"exec", containercollection.EventTypeExecContainer, true},
+		{"add", containercollection.EventTypeAddContainer, false},
+		{"remove", containercollection.EventTypeRemoveContainer, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, b := testService(t)
+			capture := &readinessCapture{}
+			writer := readinessWriter{inner: capture, observed: &s.inputEpoch, snapshot: &s.snapshotEpoch}
+			controller, err := sandboxpolicy.NewController(s.options.Dynamic, b, nil, writer, sandboxpolicy.Options{Node: api.NodeReference{Name: "node", UID: "node-uid"}, AgentNamespace: "agent"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Controller = controller
+			host := &containercollection.Container{}
+			host.Runtime.ContainerID = "host"
+			s.snapshot = func(context.Context) ([]sandboxpolicy.Binding, error) {
+				for range 3 {
+					s.ContainerCallback(containercollection.PubSubEvent{Type: tc.event, Container: host})
+				}
+				return []sandboxpolicy.Binding{serviceBinding()}, nil
+			}
+			s.refresh(t.Context())
+			if len(capture.reports) == 0 {
+				t.Fatal("no report")
+			}
+			ready := capture.reports[len(capture.reports)-1].Status.Conditions[0]
+			if got := ready.Status == metav1.ConditionTrue; got != tc.wantReady {
+				t.Fatalf("Ready %s (%s), want ready=%v", ready.Status, ready.Reason, tc.wantReady)
+			}
+			if queued := len(s.wake) == 1; queued == tc.wantReady {
+				t.Fatalf("refresh queued=%v after %s events", queued, tc.name)
+			}
+		})
+	}
+}
