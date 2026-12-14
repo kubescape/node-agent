@@ -178,3 +178,25 @@ func TestSharedStrictEligibilityStickyMemo(t *testing.T) {
 		t.Fatalf("sticky census read %d times over 3 refreshes, want 1", s.eligibilityReads)
 	}
 }
+
+// Review round 20 #2: an unstamped census (IG's history cell of another
+// incarnation, after a slot recycle) is unknown for its read only: its
+// sticky bit is never kept as the container's lasting history. A later
+// stamped clean census makes the route eligible.
+func TestSharedStrictEligibilityUnstampedStickyNotKept(t *testing.T) {
+	ctx := context.Background()
+	f, _ := switchFixture(t, true)
+	if r, err := f.backend.Replace(ctx, f.binding, auditPlan()); err != nil || !r.Committed {
+		t.Fatalf("Audit publication: %+v %v", r, err)
+	}
+	s := f.node.sessions[0]
+	s.eligibility = fullruntime.SharedClassChangeEligibility{Census: fullruntime.SharedClassChangeCensus{Stamped: false, Sticky: 1}}
+	if c, err := f.backend.ExecStrictEligibility(ctx, f.binding); err != nil || c.Eligible() || !c.Unstamped || c.Sticky {
+		t.Fatalf("unstamped read: %+v %v, want unknown (not eligible, unstamped, no history claimed)", c, err)
+	}
+	s.eligibility = fullruntime.SharedClassChangeEligibility{Eligible: true, Census: fullruntime.SharedClassChangeCensus{Stamped: true}}
+	c, err := f.backend.ExecStrictEligibility(ctx, f.binding)
+	if err != nil || !c.Eligible() || c.Sticky || s.eligibilityReads != 2 {
+		t.Fatalf("stamped clean read: %+v %v (reads %d), want eligible", c, err, s.eligibilityReads)
+	}
+}

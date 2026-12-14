@@ -257,7 +257,10 @@ type Controller struct {
 	// rollback right after a refused publication) under c.mu: twice the
 	// switch budget in all, kept apart from it; reset with it.
 	ownRollbackDeadline time.Time
-	strictEligible      map[string]strictEligibility
+	// rollbackRetried: the pending rollbacks retried in this reconcile
+	// (attemptRollback), one attempt each; reset with the deadlines.
+	rollbackRetried map[string]bool
+	strictEligible  map[string]strictEligibility
 	// nativeIDs holds, by binding key, the native policy ID of the
 	// binding's exec route (applyNativeID). Pruned with execHolds.
 	nativeIDs map[string]types.UID
@@ -1561,6 +1564,8 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	// as above; every other pod's census committed.
 	held := map[types.UID]error{}
 	if c.options.ExecFence != nil {
+		// Every pending rollback first, before any census of the refresh.
+		c.retryPendingRollbacks(ctx)
 		prepared = make(map[string]preparedExecBinding, len(c.bindings))
 		fenceCandidates = make([]ExecFenceCandidate, 0, len(c.bindings))
 		for key, binding := range c.bindings {

@@ -69,7 +69,9 @@ func strictCensus(c fullruntime.SharedClassChangeCensus) sandboxpolicy.ExecStric
 	return sandboxpolicy.ExecStrictCensus{
 		Tainted:   c.Tainted + c.Quarantined + c.Unreadable,
 		Untracked: c.Untracked,
-		Sticky:    c.Sticky != 0,
+		// An unstamped cell is another incarnation's: its sticky bit is
+		// not this route's history (Unstamped says it was not read).
+		Sticky:    c.Stamped && c.Sticky != 0,
 		Unstamped: !c.Stamped,
 	}
 }
@@ -117,18 +119,22 @@ func (i *sharedInstance) strictEligibility(ctx context.Context) (sandboxpolicy.E
 		return sandboxpolicy.ExecStrictCensus{}, err
 	}
 	census := strictCensus(report.Census)
+	stamped := !census.Unstamped
 	if report.Eligible != census.Eligible() {
 		// IG's verdict and its counts disagree: never eligible on a doubt.
-		census.Unstamped = true
+		census.Unstamped, stamped = true, false
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if now, err := route(); err != nil || now != generation {
 		return sandboxpolicy.ExecStrictCensus{}, errors.Join(err, errors.New("the exec route changed during its class-change census"))
 	}
-	if census.Sticky {
+	if census.Sticky && stamped {
 		// Kept without its live counts, which change: only the lasting
-		// history is claimed on the next reads.
+		// history is claimed on the next reads. Only from a stamped read
+		// that IG's verdict agreed with: an unstamped one (IG's history
+		// cell of another incarnation, after a slot recycle) is unknown
+		// for this read only, never the container's lasting history.
 		i.stickyCensus = &sandboxpolicy.ExecStrictCensus{Sticky: true, CountsUnread: true}
 	}
 	return census, nil

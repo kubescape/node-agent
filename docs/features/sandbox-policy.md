@@ -2069,7 +2069,14 @@ switch after a hold does not judge them again (see
   quarantined and unreadable tasks), untracked tasks, and whether the route
   has lasting Audit history (IG's sticky history: a root or mount change, a
   mapping-gate would-deny or an unevaluated birth under Audit since
-  adoption, for the container's life), plus an unstamped census. Any of them, or a census read error, keeps the last-good Audit
+  adoption, for the container's life), plus an unstamped census. An
+  unstamped census (IG's history cell belongs to another incarnation, as
+  after a slot recycle) claims no lasting history and is unknown for its
+  read only: it is never kept as the container's history, and a later
+  stamped clean census lets the switch run. Only a stamped census whose
+  counts agree with IG's verdict keeps the lasting history (read once,
+  then claimed without its live counts). Any of them, or a census read
+  error, keeps the last-good Audit
   route: no intent, nothing strengthened, Ready False with reason
   `ExecModeSwitchRestartRequired` and the counts ("Audit to Strict not
   applied: the container has Audit history (...); restart the container to
@@ -2132,11 +2139,15 @@ switch after a hold does not judge them again (see
   `ExecBindingTerminalError`), nothing can resume or finalize it: the
   switch ends and the policy reports `ExecModeSwitchRestartRequired`, as
   for a latched outcome.
-- **Rollback retry.** A pending rollback is retried at the start of each
-  refresh, before the fence census, so the refresh publishes over the
-  child as it is. These retries run under the controller lock and share
-  the refresh's 5 s budget with the census reads: one past it is not
-  tried and stays pending (reported as such) until the next refresh. The
+- **Rollback retry.** Every pending rollback that can still attest (not
+  ended, not released, no switch outcome unknown) is retried once at the
+  start of each refresh, in one pass before any class-change census (a
+  held binding's included), so the refresh publishes over the child as it
+  is and a slow census never keeps a deny-all child for another refresh.
+  These retries run under the controller lock on the refresh's 5 s budget,
+  which the census reads then share: one past it is not tried and stays
+  pending (reported as such) until the next refresh. An ended rollback is
+  retried (with its backoff) or released when its binding is prepared. The
   rollback right after the refresh's own refused publication undoes that
   refresh's strengthen: it is not charged to that budget (the budget also
   spans the publications, IG's drain waits included), but the own

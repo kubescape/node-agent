@@ -1022,21 +1022,13 @@ func (c *Controller) retryRollback(ctx context.Context, key string, b preparedEx
 	if sw.rollbackEnded && !release && c.now().Before(sw.rollbackNext) {
 		return // backing off: still pending, reported as such
 	}
-	if !sw.rollbackEnded || !release {
+	if (!sw.rollbackEnded || !release) && !c.rollbackRetried[key] {
 		// An ended rollback cannot attest the withdrawn route: released
-		// directly when it may be.
-		err := c.rollbackStrengthen(ctx, key, false)
-		if err == nil {
-			c.clearRollback(key, sw)
+		// directly when it may be. One attempt per reconcile: the
+		// retryPendingRollbacks pass may have run it already.
+		var cleared bool
+		if sw, cleared = c.attemptRollback(ctx, key, sw); cleared {
 			return
-		}
-		sw.rollbackCause = err.Error()
-		if unbound, read := rollbackChildUnbound(err); read {
-			sw.rollbackUnbound = unbound
-		}
-		if errors.Is(err, ErrExecFenceRouteGone) && !sw.rollbackEnded {
-			// No route left to attest: as a binding IG withdrew.
-			sw.rollbackEnded = true
 		}
 		release = c.strictReleasable(sw, b)
 	}
@@ -1056,6 +1048,50 @@ func (c *Controller) retryRollback(ctx context.Context, key string, b preparedEx
 		sw = sw.backOff(c.now())
 	}
 	c.execSwitches[key] = sw
+}
+
+// attemptRollback runs one rollback of sw (pending for key), recording what
+// the failure read; true when it rolled back (the state cleared). Callers
+// hold c.mu.
+func (c *Controller) attemptRollback(ctx context.Context, key string, sw execSwitch) (execSwitch, bool) {
+	if c.rollbackRetried == nil {
+		c.rollbackRetried = map[string]bool{}
+	}
+	c.rollbackRetried[key] = true
+	err := c.rollbackStrengthen(ctx, key, false)
+	if err == nil {
+		c.clearRollback(key, sw)
+		return sw, true
+	}
+	sw.rollbackCause = err.Error()
+	if unbound, read := rollbackChildUnbound(err); read {
+		sw.rollbackUnbound = unbound
+	}
+	if errors.Is(err, ErrExecFenceRouteGone) && !sw.rollbackEnded {
+		// No route left to attest: as a binding IG withdrew.
+		sw.rollbackEnded = true
+	}
+	c.execSwitches[key] = sw
+	return sw, false
+}
+
+// retryPendingRollbacks retries, at the start of a reconcile and before any
+// class-change census (holdExec's, markClassChange's), every pending
+// rollback that can still attest: not ended (retried with its backoff, or
+// released, in markClassChange), not released, no switch outcome unknown
+// (R1). The shared switch budget is still unspent, so a slow census never
+// keeps a deny-all child for another refresh. markClassChange's
+// retryRollback then decides only the release. Callers hold c.mu.
+func (c *Controller) retryPendingRollbacks(ctx context.Context) {
+	for key, sw := range c.execSwitches {
+		if !sw.rollbackPending || sw.rollbackEnded || sw.released || sw.unknown || c.rollbackRetried[key] {
+			continue
+		}
+		if _, ok := c.bindings[key]; !ok {
+			continue
+		}
+		c.attemptRollback(ctx, key, sw)
+	}
 }
 
 // clearRollback ends sw's pending rollback (rolled back, or the released

@@ -1125,7 +1125,7 @@ func TestExecModeSwitchRollbackUnboundKeptOnUnreadFailure(t *testing.T) {
 	// A failure that read the child bound clears it.
 	s.fence.rollbackFails, s.fence.rollbackErr = 1, fmt.Errorf("%w: attestation failed", ErrExecFenceChildBound)
 	s.c.mu.Lock()
-	s.c.strictCensusDeadline = time.Time{}
+	s.c.strictCensusDeadline, s.c.rollbackRetried = time.Time{}, nil // the next reconcile
 	s.c.retryRollback(t.Context(), key, preparedExecBinding{err: errors.New("test: no plan")})
 	s.c.mu.Unlock()
 	if sw := s.c.execSwitches[key]; sw.rollbackUnbound {
@@ -1406,5 +1406,40 @@ func TestExecModeSwitchClearRollbackWhole(t *testing.T) {
 	s.c.clearRollback(key, execSwitch{toStrict: true, execRollback: execRollback{rollbackPending: true, rollbackUnbound: true, released: true, releaseLost: true, rollbackCause: "unbound"}})
 	if sw, has := s.c.execSwitches[key]; has {
 		t.Fatalf("switch %+v left after clearRollback", sw)
+	}
+}
+
+// Review round 20 #1: every pending rollback is retried at the start of the
+// refresh, before any class-change census: a held binding whose census
+// hangs past the switch budget does not keep the other bindings' Strict
+// children (here unbound: every exec denied) for another refresh. Before,
+// a rollback whose binding came after the held one in the loop found the
+// budget spent.
+func TestExecModeSwitchPendingRollbacksBeforeCensus(t *testing.T) {
+	c, routes, fence, _, _, b := heldAuditSetup(t)
+	c.strictCensusBudget = 30 * time.Millisecond
+	routes.censusHangs = true
+	bindings := []Binding{b}
+	for i := range 8 {
+		o := b
+		o.ContainerID, o.ContainerName, o.CgroupID = fmt.Sprintf("other-%d", i), fmt.Sprintf("other-%d", i), uint64(100+i)
+		bindings = append(bindings, o)
+	}
+	_ = c.Refresh(t.Context(), discover(bindings...))
+	if c.execSwitches == nil {
+		c.execSwitches = map[string]execSwitch{}
+	}
+	for _, o := range bindings[1:] {
+		c.execSwitches[bindingKey(o)] = execSwitch{toStrict: true, execRollback: execRollback{rollbackPending: true, rollbackUnbound: true, rollbackCause: "unbound"}}
+	}
+	fence.rollbacks, fence.rollbackFails = 0, 0
+	_ = c.Refresh(t.Context(), discover(bindings...))
+	if routes.censusReads == 0 {
+		t.Fatal("the held binding's census was not read: the test does not spend the budget")
+	}
+	for _, o := range bindings[1:] {
+		if sw := c.execSwitches[bindingKey(o)]; sw.rollbackPending {
+			t.Fatalf("%s: rollback still pending (%s) after the refresh, want rolled back before the census", o.ContainerID, sw.rollbackCause)
+		}
 	}
 }
