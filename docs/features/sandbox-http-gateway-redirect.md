@@ -602,17 +602,31 @@ stale links.
 
 **Capabilities.** The limit sits on the cgroup socket hooks. Raw and packet
 sockets skip them, with `CAP_BPF` or `CAP_SYS_ADMIN` a process can detach
-the links, and with `CAP_NET_ADMIN` on the host network a process can add a
-netfilter rule that sends a connection the hooks allowed somewhere else. Every
+the links, with `CAP_NET_ADMIN` on the host network a process can add a
+netfilter rule that sends a connection the hooks allowed somewhere else, and
+`CAP_SYS_MODULE` loads any kernel code. Every
 container of the gateway pod (init and ephemeral ones too) must therefore drop
 ALL capabilities and add none of these back. node-agent still attaches the
 limit to a pod that does not, but the gate counts the gateway as down while
 any container could hold one of them: a privileged container holds all;
 `NET_RAW` is in the runtime's default set, so it is held unless dropped (by
-name or `ALL`); `NET_ADMIN`, `BPF` and `SYS_ADMIN` are not, so they are held
-only when added (by name or `ALL`). An init container that has finished still
-counts: it ran in the pod's cgroup before the limit was attached, and a
-netfilter rule or a BPF attachment it made outlives it.
+name or `ALL`); `NET_ADMIN`, `BPF`, `SYS_ADMIN` and `SYS_MODULE` are not, so
+they are held only when added (by name or `ALL`). An init container that has
+finished still counts: it ran in the pod's cgroup before the limit was
+attached, and a netfilter rule or a BPF attachment it made outlives it.
+
+One exception: an added `BPF` is not held by a container that cannot raise it,
+one that is not privileged, runs as an explicit non-root user (its own
+`runAsUser` or the pod's) and sets `allowPrivilegeEscalation: false`. There the
+capability stays in the bounding set: runtimes set no ambient capabilities, and
+`no_new_privs` keeps setuid and file capabilities from raising it. The
+gateway's processor needs it there, because the runtime's default seccomp
+profile (containerd's and Docker's) allows `bpf(2)` only when `CAP_BPF` or
+`CAP_SYS_ADMIN` is in the bounding set. And any container that mounts the
+host bpffs (a hostPath of `/sys/fs/bpf`, a directory below it, or one above it
+such as `/`) must meet the same three conditions, or the gate counts the
+gateway as down: as uid 0 it owns the 0600 pins and could write the limit's
+maps or detach its links with no capability.
 
 So the gateway pod needs no privileged init container, node-agent sets
 `net.ipv4.tcp_migrate_req=1` in the node's network namespace each time the
@@ -718,13 +732,14 @@ the directory (root-owned, mode 0710) and read on `conns` and `bindings`
 (mode 0640); every other pin stays 0600, and with the group 0 the directory
 goes back to 0700 and the two maps to 0600. The gateway's processor mounts
 only this directory (the host bpffs root is 0700 under systemd) and opens the
-two maps read-only. Opening a pin checks the file mode (`BPF_OBJ_GET`
+two maps read-only, as uid 65532 with `CAP_BPF` in its bounding set only (for
+the seccomp profile; see "Capabilities"). Opening a pin checks the file mode (`BPF_OBJ_GET`
 asks for read, or read and write, as the flags say), so the group gets no
 writable descriptor, no other map and no link (a link opens only read-write),
 and without write on the directory it cannot add, remove or replace a pin.
 Since Linux 5.19, `kernel.unprivileged_bpf_disabled` refuses only map
-creation and program loading, so the processor needs no capability to open
-and read the maps.
+creation and program loading, so the kernel asks no capability to open and
+read the maps.
 
 ## Building the eBPF objects
 

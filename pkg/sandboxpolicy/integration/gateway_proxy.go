@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -91,10 +92,13 @@ func limitable(pod *corev1.Pod) bool {
 }
 
 // escapeCapabilities could take a gateway pod around its limit: raw and packet
-// sockets skip the cgroup socket hooks, BPF or SYS_ADMIN can detach them, and
+// sockets skip the cgroup socket hooks, BPF or SYS_ADMIN can detach them,
 // NET_ADMIN on the host network can rewrite a checked destination (a DNAT rule)
-// that outlives the container.
-var escapeCapabilities = []string{"NET_RAW", "NET_ADMIN", "BPF", "SYS_ADMIN"}
+// that outlives the container, and SYS_MODULE can load any kernel code.
+var escapeCapabilities = []string{"NET_RAW", "NET_ADMIN", "BPF", "SYS_ADMIN", "SYS_MODULE"}
+
+// hostBPFFS is where node-agent pins the limit's maps and links (root-owned).
+const hostBPFFS = "/sys/fs/bpf"
 
 // heldEscapeCapabilities returns "<container>: <capability>" for each escape
 // capability a container of the pod could hold, init containers included: what
@@ -102,10 +106,21 @@ var escapeCapabilities = []string{"NET_RAW", "NET_ADMIN", "BPF", "SYS_ADMIN"}
 // holds all. NET_RAW is in the runtime's default set, so it is held unless
 // dropped (by name or ALL); the others are not, so they are held only when
 // added (by name or ALL). Names compare case-insensitively, with or without
-// the CAP_ prefix.
+// the CAP_ prefix. An added BPF is not held by a container that cannot raise
+// it (boundOnly): the runtime's default seccomp profile allows bpf(2) only with
+// BPF or SYS_ADMIN in the bounding set, so a pod that reads node-agent's maps
+// adds it. A container that mounts the host bpffs and is not boundOnly gets
+// "<container>: host bpffs": as uid 0 it owns the 0600 pins, and could write the
+// limit's maps or detach its links with no capability at all.
 func heldEscapeCapabilities(pod *corev1.Pod) []string {
 	var out []string
-	check := func(name string, sc *corev1.SecurityContext) {
+	bpffs := map[string]bool{}
+	for _, v := range pod.Spec.Volumes {
+		if v.HostPath != nil && exposesHostBPFFS(v.HostPath.Path) {
+			bpffs[v.Name] = true
+		}
+	}
+	check := func(name string, sc *corev1.SecurityContext, mounts []corev1.VolumeMount) {
 		var add, drop []corev1.Capability
 		privileged := false
 		if sc != nil {
@@ -120,8 +135,9 @@ func heldEscapeCapabilities(pod *corev1.Pod) []string {
 				return n == "ALL" || n == c
 			})
 		}
+		inert := boundOnly(pod, sc)
 		for _, c := range escapeCapabilities {
-			held := privileged || has(add, c)
+			held := privileged || (has(add, c) && (c != "BPF" || !inert))
 			if c == "NET_RAW" && !has(drop, c) {
 				held = true
 			}
@@ -129,17 +145,41 @@ func heldEscapeCapabilities(pod *corev1.Pod) []string {
 				out = append(out, name+": "+c)
 			}
 		}
+		if !inert && slices.ContainsFunc(mounts, func(m corev1.VolumeMount) bool { return bpffs[m.Name] }) {
+			out = append(out, name+": host bpffs")
+		}
 	}
 	for _, c := range pod.Spec.InitContainers {
-		check(c.Name, c.SecurityContext)
+		check(c.Name, c.SecurityContext, c.VolumeMounts)
 	}
 	for _, c := range pod.Spec.Containers {
-		check(c.Name, c.SecurityContext)
+		check(c.Name, c.SecurityContext, c.VolumeMounts)
 	}
 	for _, c := range pod.Spec.EphemeralContainers {
-		check(c.Name, c.SecurityContext)
+		check(c.Name, c.SecurityContext, c.VolumeMounts)
 	}
 	return out
+}
+
+// boundOnly reports whether an added capability stays in the container's
+// bounding set: not privileged, an explicit non-root user, and
+// allowPrivilegeEscalation false (no_new_privs: no setuid or file capability
+// raises it; runtimes set no ambient capabilities).
+func boundOnly(pod *corev1.Pod, sc *corev1.SecurityContext) bool {
+	if sc == nil || (sc.Privileged != nil && *sc.Privileged) || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		return false
+	}
+	uid := sc.RunAsUser
+	if uid == nil && pod.Spec.SecurityContext != nil {
+		uid = pod.Spec.SecurityContext.RunAsUser
+	}
+	return uid != nil && *uid > 0
+}
+
+// exposesHostBPFFS reports whether a hostPath at path shows the host bpffs: it or a directory above or below it.
+func exposesHostBPFFS(path string) bool {
+	p := filepath.Clean("/" + path)
+	return p == "/" || p == hostBPFFS || strings.HasPrefix(p, hostBPFFS+"/") || strings.HasPrefix(hostBPFFS, p+"/")
 }
 
 func (g *gatewayProxy) listPods(ctx context.Context) ([]*corev1.Pod, error) {

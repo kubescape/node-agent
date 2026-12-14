@@ -316,25 +316,29 @@ func TestSetNetNSSysctl(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	name := fmt.Sprintf("nasysctl-%d", os.Getpid())
-	realNetNS(t, name)
+	// Two new namespaces: the value lands in the one named, not in the caller's (b stands in when the caller's is already 1).
+	prefix := fmt.Sprintf("nasysctl-%d-", os.Getpid())
+	realNetNS(t, prefix+"a")
+	realNetNS(t, prefix+"b")
 	own := read("cat", path)
-	if got := read("ip", "netns", "exec", name, "cat", path); got != "0" {
-		t.Fatalf("a new namespace starts with %s", got)
+	for _, ns := range []string{prefix + "a", prefix + "b"} {
+		if got := read("ip", "netns", "exec", ns, "cat", path); got != "0" {
+			t.Fatalf("a new namespace starts with %s", got)
+		}
 	}
-	want := "1"
-	if own == "1" {
-		t.Fatalf("this namespace already has %s=1: the test could not tell the namespaces apart", path)
-	}
-	if err := SetNetNSSysctl(filepath.Join("/var/run/netns", name), path, want); err != nil {
+	if err := SetNetNSSysctl(filepath.Join("/var/run/netns", prefix+"a"), path, "1"); err != nil {
 		t.Fatal(err)
 	}
-	if got := read("ip", "netns", "exec", name, "cat", path); got != want {
-		t.Fatalf("namespace %s has %s", name, got)
+	if got := read("ip", "netns", "exec", prefix+"a", "cat", path); got != "1" {
+		t.Fatalf("the namespace named has %s", got)
+	}
+	if got := read("ip", "netns", "exec", prefix+"b", "cat", path); got != "0" {
+		t.Fatalf("another namespace changed to %s", got)
 	}
 	if got := read("cat", path); got != own {
 		t.Fatalf("the caller's namespace changed from %s to %s", own, got)
 	}
+	name := prefix + "a"
 	if err := SetNetNSSysctl(filepath.Join("/var/run/netns", name), "/proc/sys/net/ipv4/no_such_sysctl", "1"); err == nil {
 		t.Fatal("a missing sysctl was not reported")
 	}
