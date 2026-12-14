@@ -106,11 +106,22 @@ type strictFence struct {
 	// rollbackHangs: the rollback blocks until its context ends (at most
 	// 2s, a hung attestation).
 	rollbackHangs bool
+	// c, whileUnknown: rollbacks and releases asked while the binding's
+	// switch to Strict had an unknown outcome (R1: never).
+	c            *Controller
+	whileUnknown int
+}
+
+func (f *strictFence) noteUnknown(b Binding) {
+	if f.c != nil && f.c.execSwitches[bindingKey(b)].unknown {
+		f.whileUnknown++
+	}
 }
 
 func (f *strictFence) ClassStrengthenSupported() bool { return f.strengthen }
 
 func (f *strictFence) RollbackClassStrengthen(ctx context.Context, b Binding) error {
+	f.noteUnknown(b)
 	f.rollbacks++
 	if f.rollbackHangs {
 		select {
@@ -145,7 +156,7 @@ func strictSetup(t *testing.T) *strictCase {
 	sr := &strictRoutes{switchRoutes: &switchRoutes{igRoutes: routes, supported: true}}
 	c.backend = sr
 	sf := &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend}, weaken: true, strict: map[string]bool{}}
-	fence := &strictFence{switchFence: sf, strengthen: true}
+	fence := &strictFence{switchFence: sf, strengthen: true, c: c}
 	sr.onStrengthen = func(key string) { sf.strict[key] = true }
 	c.options.ExecFence = fence
 	metrics := &switchMetrics{}
@@ -1184,6 +1195,7 @@ type releaseFence struct {
 }
 
 func (f *releaseFence) ReleaseStrictChild(_ context.Context, b Binding) error {
+	f.noteUnknown(b)
 	f.releases++
 	if f.releaseErr != nil {
 		return f.releaseErr
@@ -1346,5 +1358,39 @@ func TestExecModeSwitchOwnRollbackCap(t *testing.T) {
 	s.c.mu.Unlock()
 	if !ok {
 		t.Fatal("own rollbacks spent the switch budget")
+	}
+}
+
+// Review round 18 #1: a released child, then the policy goes back to Strict
+// before an Audit census republished it. The census makes the Off child
+// Strict with no route of this agent bound (every exec denied): the status
+// never says released or "no exec in it is denied" again, and a refused
+// switch's nil rollback (the fence no longer holds the strengthened child)
+// does not clear the state into a last-good Audit claim.
+func TestExecModeSwitchReleasedThenStrict(t *testing.T) {
+	s, f, key := releaseSetup(t, false)
+	updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if !s.c.execSwitches[key].released {
+		t.Fatalf("state %+v, want released", s.c.execSwitches[key])
+	}
+	// Back to Strict; IG refuses the switch, and the fence's rollback has
+	// nothing to roll back (nil).
+	updatePolicy(t, s.client, execPolicy("exec", api.ModeEnforce))
+	s.fence.rollbackFails = 0
+	s.routes.refuse = errors.New("revision refused")
+	for refresh := range 2 {
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		sw := s.c.execSwitches[key]
+		if !sw.rollbackPending || !sw.releaseLost {
+			t.Fatalf("refresh %d: state %+v, want the release lost, still pending", refresh, sw)
+		}
+		got := s.ready()
+		if got.Status == metav1.ConditionTrue || strings.Contains(got.Message, "no exec in it is denied") || strings.Contains(got.Message, "last-good Audit") || !strings.Contains(got.Message, "restart the container") {
+			t.Fatalf("refresh %d: Ready %+v", refresh, got)
+		}
+	}
+	if f.releases != 1 {
+		t.Fatalf("releases %d, want 1", f.releases)
 	}
 }

@@ -2223,6 +2223,22 @@ switch after a hold does not judge them again (see
     claimed before. A failed release keeps the child Strict and the
     deny-all wording ("every exec in it is denied now ... restart the
     container"), as does a plan that is still Strict.
+  - A released child that meets a plan other than Audit or no exec (the
+    policy edited back to Strict before an Audit census republished it)
+    is republished by the census in that class, with no exec route of
+    this agent bound, so every exec in the container may be denied. It is
+    never reported as released again (`execSwitch.releaseLost`):
+    Ready=False, `ExecModeSwitchRestartRequired`, "restart the
+    container". A released child is never rolled back: the fence no
+    longer holds the child it strengthened, so a rollback answering
+    "nothing to roll back" is not taken as rolled back. The state still
+    clears when a census shows the child in an Audit or no-exec plan's
+    class.
+  - No rollback (`CommitClassWeaken`) and no release while a switch to
+    Strict has an unknown outcome, also for a rollback pending from an
+    earlier attempt: IG may still commit Strict on the route (R1). The
+    rollback waits, stated with the unknown wording, and also when IG
+    withdraws the binding (ended unknown, restart required).
   - A pending rollback survives a known Audit commit without the intent
     (the commit does not end it; the child is still Strict).
   - Status head: an Audit to Strict state that keeps no confirmed

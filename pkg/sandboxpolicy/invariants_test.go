@@ -22,6 +22,9 @@ type invWorld struct {
 	routes *igRoutes
 	sr     *switchRoutes
 	fence  *switchFence // nil: no exec restart fence
+	// strict: the Audit to Strict fence fake (R1: no rollback or release
+	// while a switch to Strict is unknown); nil without one.
+	strict *strictFence
 	writer *fakeWriter
 	uids   []string
 	// denyAll: the fence keeps the child Strict over no route of this
@@ -611,6 +614,23 @@ func TestInvariants(t *testing.T) {
 		// Review round 16 #2: a pending rollback, then the binding goes
 		// over the policy cap (no publication, no execSwitchOutcome): the
 		// rollback is still stated.
+		// Review round 18 #2: a rollback pending, then a later switch to
+		// Strict of unknown outcome, then an edit back to Audit: no
+		// rollback (weaken) nor release while unknown.
+		{"to strict/rollback pending, unknown, then an Audit edit", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			key := bindingKey(s.b)
+			f := &releaseFence{strictFence: s.fence, released: map[string]bool{}}
+			s.c.options.ExecFence = f
+			s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, unknown: true, rollbackPending: true, rollbackUnbound: true, rollbackCause: "unbound"}}
+			s.fence.strict[key] = true
+			// IG's Strict publication is still in flight.
+			s.routes.lastUnknown, s.routes.refuse = true, fmt.Errorf("publication 3 pending: %w", ErrPublicationPending)
+			updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			return w
+		}},
 		{"to strict/rollback pending then over the policy cap", func(t *testing.T) *invWorld {
 			w, s := invStrict(t)
 			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 100
@@ -703,7 +723,7 @@ func TestInvariants(t *testing.T) {
 // Strict, not refreshed yet).
 func invStrict(t *testing.T) (*invWorld, *strictCase) {
 	s := strictSetup(t)
-	w := &invWorld{c: s.c, routes: s.routes.igRoutes, sr: s.routes.switchRoutes, fence: s.fence.switchFence, writer: s.writer, uids: []string{"exec"}, client: s.client}
+	w := &invWorld{c: s.c, routes: s.routes.igRoutes, sr: s.routes.switchRoutes, fence: s.fence.switchFence, writer: s.writer, uids: []string{"exec"}, client: s.client, strict: s.fence}
 	w.watchRefences()
 	return w, s
 }
@@ -737,6 +757,12 @@ func invHeld(t *testing.T, drain bool) *invWorld {
 }
 
 func checkInvariants(t *testing.T, w *invWorld) {
+	// R1: no weaken (a rollback) or release of the strengthened child
+	// while a switch to Strict has an unknown outcome (IG may commit
+	// Strict on the route).
+	if w.strict != nil && w.strict.whileUnknown > 0 {
+		t.Errorf("R1: %d rollbacks or releases asked while a switch to Strict had an unknown outcome", w.strict.whileUnknown)
+	}
 	t.Helper()
 	key := bindingKey(binding())
 	inst, installed := w.c.active[key]
@@ -809,6 +835,9 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		// never comes with the generic "retaining existing last-good" head.
 		if sw.toStrict && (sw.rollbackPending || sw.unknown) && strings.Contains(msg, retainingLastGoodClause) {
 			t.Errorf("R4: %s claims retained last-good bindings with rollback pending %v, unknown %v: %q", uid, sw.rollbackPending, sw.unknown, msg)
+		}
+		if sw.unknown {
+			rollbackTail = "outcome is unknown" // a pending rollback waits: stated with the unknown wording
 		}
 		if sw.rollbackPending && (ready.Status == metav1.ConditionTrue || !strings.Contains(msg, rollbackTail)) {
 			t.Errorf("R7: %s rollback pending (child Strict) but the status does not say so: %s %q", uid, ready.Status, msg)
