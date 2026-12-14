@@ -232,6 +232,20 @@ var ErrPublicationPending = errors.New("publication outcome unknown, finalized a
 // it. Joined with ErrPublicationPending.
 var ErrPublicationLatched = errors.New("the engine publishes nothing more on this binding; a container restart resolves the outcome")
 
+// PublicationLatchedError is the pending publication of a binding whose
+// outcome is unknown and never finalized (ErrPublicationLatched): it is
+// ErrPublicationPending for callers (errors.Is), without that error's
+// "finalized at the next refresh" text, which would contradict the status.
+type PublicationLatchedError struct{ Generation uint64 }
+
+func (e *PublicationLatchedError) Error() string {
+	return fmt.Sprintf("full publication %d: outcome unknown, never finalized: %v", e.Generation, ErrPublicationLatched)
+}
+
+func (e *PublicationLatchedError) Is(target error) bool {
+	return target == ErrPublicationPending || target == ErrPublicationLatched
+}
+
 const (
 	execSwitchInterruptedMessage            = "exec restart fence is still Strict for this container and this agent cannot change it; restart the container to apply Audit"
 	execSwitchDrainingMessage               = "switching exec from Strict to Audit: execs of the old revision were still in flight; last-good Strict exec policy enforced, retried at the next refresh"

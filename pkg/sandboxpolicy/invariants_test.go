@@ -414,7 +414,9 @@ func TestInvariants(t *testing.T) {
 		// nothing more, so nothing is finalized at the next refresh.
 		{"switch/unknown, latched", func(t *testing.T) *invWorld {
 			w, s := invSwitch(t)
-			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", errors.Join(ErrPublicationPending, ErrPublicationLatched))
+			// As FullBackend returns it: the engine's latched error and
+			// the record's pending publication.
+			s.routes.refuse = errors.Join(fmt.Errorf("revise: publication outcome unknown: %w", ErrPublicationLatched), &PublicationLatchedError{Generation: 2})
 			refresh(t, w)
 			w.terminalUnknown = true
 			return w
@@ -691,6 +693,10 @@ func checkInvariants(t *testing.T, w *invWorld) {
 			!strings.Contains(msg, execEndedMayBeAuditPhrase) || strings.Contains(msg, "retaining existing last-good") || strings.Contains(msg, "retried at the next refresh") ||
 			strings.Contains(msg, "finalized at the next refresh") || strings.Contains(msg, "edit the policy back to Audit")) {
 			t.Errorf("R4: %s ended while the route may be Audit: %s %s %q", uid, ready.Status, ready.Reason, msg)
+		}
+		if w.terminalUnknown && (strings.Contains(report.Status.Error, "finalized at the next refresh") || strings.Contains(report.Status.Error, "requires finalization") ||
+			strings.Contains(report.Status.Error, "edit the policy back to Audit")) {
+			t.Errorf("R4: %s ended while the route may be Audit, but status.error promises finalization: %q", uid, report.Status.Error)
 		}
 		if w.terminal && (strings.HasPrefix(ready.Reason, "ExecModeSwitch") || strings.Contains(msg, "retried at the next refresh")) {
 			t.Errorf("R7: %s ended binding claims a retried switch: %s %q", uid, ready.Reason, msg)

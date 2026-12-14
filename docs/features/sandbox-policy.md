@@ -1689,7 +1689,9 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   session terminal after `ErrSharedPublishUnknown`, so that outcome is
   never finalized: the engine marks it `ErrPublicationLatched`, and the
   policy reports `ExecModeSwitchRestartRequired` at once (below), never
-  "finalized at the next refresh" or "edit the policy back to Audit"
+  "finalized at the next refresh" or "edit the policy back to Audit", in
+  the message or in `status.error` (the backend's pending error is
+  `PublicationLatchedError`, still `ErrPublicationPending` to callers)
   (`TestInvariants` "switch/unknown, latched"). The next refresh's resume
   is refused as `ErrSharedBindingWithdrawn` and the binding ends
   (`ExecBindingTerminalError`, unconfirmed unless the route's frozen

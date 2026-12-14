@@ -662,6 +662,10 @@ func (r *fullRecord) dropPending() error {
 
 func pendingError(r *fullRecord) error {
 	if r.pending != 0 {
+		if l, ok := r.instance.(fullLatchedReporter); ok && l.LatchedGeneration() == r.pending {
+			// Never finalized: no "finalized at the next refresh" text.
+			return &sandboxpolicy.PublicationLatchedError{Generation: r.pending}
+		}
 		return fmt.Errorf("full publication %d requires finalization: %w", r.pending, sandboxpolicy.ErrPublicationPending)
 	}
 	return nil
