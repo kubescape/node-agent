@@ -2078,7 +2078,13 @@ switch after a hold does not judge them again (see
   `Stamped` false): with nothing else counted, that refusal is
   `ExecModeSwitching` ("the route's Audit history could not be read",
   counted `failed`), retried at the next refresh like any refused switch,
-  never `ExecModeSwitchRestartRequired` and never a history claim. Only a stamped census whose
+  never `ExecModeSwitchRestartRequired` and never a history claim. The
+  census read before the publication (`markStrictward`, and a held
+  binding's in `holdExec`) maps an unstamped census with nothing else
+  counted the same way: the plain binding keeps its last-good Audit route
+  ("could not be read", not counted as a restart), the held binding keeps
+  its allow-all hold (not eligible this refresh), both
+  `ExecModeSwitching`, retried at the next refresh. Only a stamped census whose
   counts agree with IG's verdict keeps the lasting history (read once,
   then claimed without its live counts). Any of them, or a census read
   error, keeps the last-good Audit

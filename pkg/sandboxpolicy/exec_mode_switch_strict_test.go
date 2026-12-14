@@ -1470,3 +1470,51 @@ func TestExecModeSwitchUnstampedRefusalRetried(t *testing.T) {
 		t.Fatalf("rollbacks %d state %+v, want this refresh's strengthen rolled back", s.fence.rollbacks, s.c.execSwitches[bindingKey(s.b)])
 	}
 }
+
+// The pre-publish census (markStrictward, holdExec) refused only for being
+// unstamped: no history read. The plain binding keeps its last-good Audit
+// route, stated as ExecModeSwitching with the could-not-be-read cause,
+// never a history claim or a restart; the held binding keeps its hold
+// (not eligible this refresh), likewise. A later stamped clean census
+// switches.
+func TestExecModeSwitchUnstampedCensusBeforePublish(t *testing.T) {
+	noClaims := func(t *testing.T, label string, got metav1.Condition, statusErr string) {
+		t.Helper()
+		for _, claim := range []string{"has Audit history", "with Audit history", "restart the container", "restart them", "lasting Audit history"} {
+			if strings.Contains(got.Message, claim) || strings.Contains(statusErr, claim) {
+				t.Fatalf("%s: status claims %q: %+v / %q", label, claim, got, statusErr)
+			}
+		}
+		if got.Status == metav1.ConditionTrue || got.Reason != ExecModeSwitching || !strings.Contains(got.Message, "Audit history could not be read") {
+			t.Fatalf("%s: Ready %+v", label, got)
+		}
+	}
+	t.Run("plain", func(t *testing.T) {
+		s := strictSetup(t)
+		s.routes.census = ExecStrictCensus{Unstamped: true}
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		got := s.ready()
+		noClaims(t, "unstamped", got, s.writer.reports["exec"].Status.Error)
+		if !strings.Contains(got.Message, "last-good Audit exec polic") || s.routes.class[bindingKey(s.b)] != "audit" {
+			t.Fatalf("Ready %+v, route %q: want the last-good Audit route kept", got, s.routes.class[bindingKey(s.b)])
+		}
+		s.routes.census = ExecStrictCensus{}
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		if s.routes.class[bindingKey(s.b)] != "strict" {
+			t.Fatalf("stamped clean census: route %q, want switched", s.routes.class[bindingKey(s.b)])
+		}
+	})
+	t.Run("held", func(t *testing.T) {
+		c, routes, _, writer, _, b := heldAuditSetup(t)
+		routes.census = ExecStrictCensus{Unstamped: true}
+		_ = c.Refresh(t.Context(), discover(b))
+		if h, held := c.execHolds[bindingKey(b)]; !held || h.end != execHoldActive {
+			t.Fatalf("hold %+v %v, want kept", h, held)
+		}
+		got := writer.reports["exec-2"].Status.Conditions[0]
+		noClaims(t, "held unstamped", got, writer.reports["exec-2"].Status.Error)
+		if !strings.Contains(got.Message, "held allow-all") {
+			t.Fatalf("Ready %+v, want the hold named", got)
+		}
+	})
+}

@@ -89,6 +89,9 @@ type ExecKeepsAuditError struct {
 	// Audit history (SUB-10616), or could not be read (historyUnknown).
 	history        *ExecStrictCensus
 	historyUnknown bool
+	// historyUnread: refused for an unstamped census only (no history
+	// read): stated as could not be read, not counted as a restart.
+	historyUnread bool
 	// rollback: an Audit to Strict rollback of this binding is pending
 	// (the fence keeps the child Strict over the Audit route): the
 	// switch's rollback state states it, and the refusal claims no kept
@@ -136,8 +139,8 @@ func countKeepsAudit(err error) (kept, unconfirmed int) {
 	}
 	walk(err)
 	for e := range seen {
-		if e.rollback {
-			continue
+		if e.rollback || e.historyUnread && !e.unconfirmed {
+			continue // the switch state (ExecModeSwitching) states it
 		}
 		if e.unconfirmed {
 			unconfirmed++
@@ -181,7 +184,7 @@ func keepsAuditStatus(err error) string {
 		case e.history != nil:
 			tainted++
 			history = history.add(*e.history)
-		case e.historyUnknown:
+		case e.historyUnknown, e.historyUnread:
 			unread++
 		default:
 			kept++
@@ -206,6 +209,28 @@ const keepsAuditHistoryMessage = "Audit to Strict not applied to %d running cont
 
 // keepsAuditHistoryUnknownMessage: the census could not be read.
 const keepsAuditHistoryUnknownMessage = "Audit to Strict not applied to %d running container(s) whose Audit history could not be read: they keep their last-good Audit exec policy and the switch is retried at each refresh"
+
+// markKeepsAuditUnread marks every keeps-Audit refusal in err as refused
+// for an unstamped census only (historyUnread).
+func markKeepsAuditUnread(err error) {
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecKeepsAuditError:
+			u.historyUnread = true
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+}
 
 // markKeepsAuditRollback marks every keeps-Audit refusal in err as covered
 // by the binding's pending rollback: no kept Audit route is claimed.

@@ -817,6 +817,17 @@ func (c *Controller) execSwitchOutcome(ctx context.Context, key string, b prepar
 		// never a kept Audit route.
 		markKeepsAuditRollback(backendErr)
 	}
+	if b.strictUnread {
+		// No history read: the keeps-Audit refusal keeps its claim (the
+		// last-good Audit route serves) with the "could not be read"
+		// cause, not counted as a restart; the switch is stated as
+		// ExecModeSwitching, retried at the next refresh.
+		if !rollback.rollbackPending {
+			markKeepsAuditUnread(backendErr)
+		}
+		b.strictRefused, b.strictUnread = false, false
+		return errors.Join(c.execSwitchOutcome(ctx, key, b, exec, backendErr), execHistoryUnreadState(""))
+	}
 	if b.strictRefused {
 		if !rollback.rollbackPending {
 			markKeepsAuditHistory(backendErr, b.strictCensus)
@@ -1463,6 +1474,12 @@ func (e *ExecModeSwitchTaintedError) Error() string {
 	return "exec mode switch to Strict refused: the container has Audit history (" + e.Census.String() + "): " + e.Err.Error()
 }
 
+// execHistoryUnreadState is the switch state of a census refused only for
+// being unstamped (unreadOnly), on route.
+func execHistoryUnreadState(route string) *execModeSwitchState {
+	return &execModeSwitchState{reason: ExecModeSwitching, toStrict: true, route: route, cause: execHistoryUnreadCause}
+}
+
 // execHistoryUnreadCause: an unstamped census with nothing else counted.
 const execHistoryUnreadCause = "the route's Audit history could not be read (IG's history cell is not this route's), retried at the next refresh"
 
@@ -1549,11 +1566,16 @@ func (c *Controller) markStrictward(ctx context.Context, key string, b preparedE
 			b.plan = withoutExec(b.plan)
 			b = withHeld(key, b, h)
 			b.holdRefusal = &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, census: census, route: routeHeld}
+			if err == nil && census.unreadOnly() {
+				b.holdRefusal = execHistoryUnreadState(routeHeld)
+			}
 			return b
 		}
 		b.strictRefused, b.strictCensus = true, census
 		if err != nil {
 			b.strictCensus = nil
+		} else if census.unreadOnly() {
+			b.strictUnread = true
 		}
 		return b
 	}

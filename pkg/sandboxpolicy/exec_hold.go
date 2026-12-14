@@ -262,7 +262,10 @@ func (c *Controller) holdExec(ctx context.Context, key string, b preparedExecBin
 				}
 				b.plan = withoutExec(b.plan)
 				b = withHeld(key, b, h)
-				if b.err == nil && b.hasOld {
+				if b.err == nil && b.hasOld && err == nil && census.unreadOnly() {
+					// No history read: not eligible this refresh only.
+					b.holdRefusal = execHistoryUnreadState(routeHeld)
+				} else if b.err == nil && b.hasOld {
 					b.holdRefusal = &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, census: census, route: routeHeld}
 				} else {
 					b.holdRefusal = errExecHoldSwitchWaits(binding, h)

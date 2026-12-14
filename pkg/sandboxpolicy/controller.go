@@ -1390,6 +1390,10 @@ type preparedExecBinding struct {
 	// refusal names the history.
 	strictRefused bool
 	strictCensus  *ExecStrictCensus
+	// strictUnread: strictRefused for an unstamped census and nothing else
+	// (ExecStrictCensus.unreadOnly): no history read, so no history
+	// claimed and no restart asked for; ExecModeSwitching, retried.
+	strictUnread bool
 }
 
 // prepareBinding compiles the binding's plan from policies, with the network
