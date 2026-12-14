@@ -329,8 +329,12 @@ version pinned at another cgroup (the cgroup root) are replaced: the new link
 is attached first, then the old one is detached, so there is no moment with
 neither. A connection made in the microseconds both run can lose its
 original destination and be reset by the gateway. A pinned map whose definition changed (the
-`cfg` and `stats` maps of an earlier version) is replaced by an empty one, and
-the `ai_dsts` and `exempt` pins of an earlier version are removed.
+`cfg` and `stats` maps of an earlier version) is replaced by an empty one, except
+`bindings`: its entries are copied into the new map and checked before any link
+gets the new programs, and the new map then replaces the pin in one rename, so a
+bound pod stays redirected while the first reconcile waits for the gateway. If
+the copy fails, the load fails and the old programs and map keep enforcing. The
+`ai_dsts` and `exempt` pins of an earlier version are removed.
 
 ### Node status
 
@@ -360,6 +364,8 @@ and gate values as they were. On start the manager adopts them:
 - a pod whose cgroup is already bound keeps its binding id, and the socket
   kill does not run for it again;
 - the first health probe goes out at once;
+- bindings pinned by an earlier version whose map definition changed are
+  copied into the new map before the links switch (see "How node-agent runs it");
 - until the gateway has answered with its root fingerprint, no pod is newly
   bound and no bound pod is unbound.
 
@@ -762,9 +768,9 @@ program writes it. A forged `conns` entry only changes the original
 destination the gateway reads for its own connections, which the gateway
 chooses anyway, and its outbound limit stays on `proxy_allow` and
 `proxy_deny`, which it cannot open. A pinned `bindings` without the flag (an
-older node-agent's) is replaced by an empty one at the next load and refilled;
-a running processor still holds the old map, so restart the gateway pods after
-that upgrade. Since Linux 5.19, `kernel.unprivileged_bpf_disabled` refuses only map
+older node-agent's) is replaced at the next load by a copy that has it (see
+"How node-agent runs it"); a running processor still holds the old map, so restart the gateway
+pods after that upgrade. Since Linux 5.19, `kernel.unprivileged_bpf_disabled` refuses only map
 creation and program loading, so the kernel asks no capability to open and
 read the maps.
 
