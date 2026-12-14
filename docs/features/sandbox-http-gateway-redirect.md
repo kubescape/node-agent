@@ -741,7 +741,7 @@ attachment at the pods cgroup, and one `link_proxy_<cgroup id>_<program>` pin pe
 gateway pod attachment. They are not part of the contract.
 
 **Access.** The kernel creates every pin root-owned, mode 0600. After each
-load, node-agent gives the group `sandboxPolicyGatewayProcessorGID` search on
+load, pins an earlier process left included, node-agent gives the group `sandboxPolicyGatewayProcessorGID` search on
 the directory (root-owned, mode 0710) and read on `conns` and `bindings`
 (mode 0640); every other pin stays 0600, and with the group 0 the directory
 goes back to 0700 and the two maps to 0600. The gateway's processor mounts
@@ -802,11 +802,16 @@ connections whose listener closed, and listeners of each family
 `TestReplaceKeys*` check the deny map replacement on a full map.
 `TestProcessorReadsOnlyItsMaps` runs a copy of the test binary as uid 65532
 with no capabilities, reaching the pin directory as a mount of it would: it
-opens `conns` and `bindings` read-only once the group is granted, and is
+opens `conns` and `bindings` read-only once the group is granted on the pins an
+earlier load left, and is
 refused before that, with another group, read-write, on the other maps and
 links, and to remove or add a pin. `TestLookupSocketProcessorGroup` does the
 same for the lookup socket, and checks that a symlink, a socket with a second
-link and another user's socket are refused; `TestLookupSocketRootOnlyUnderSetgidDir` checks
+link and another user's socket are refused; `TestGatewayOptionsFromConfigCarriesEveryKey` checks that every
+`sandboxPolicyGateway*` key reaches the service's options through
+`integration.GatewayOptionsFromConfig`, which every main that runs the service
+must use (a private build's own copy once dropped
+`sandboxPolicyGatewayProcessorGID`). `TestLookupSocketRootOnlyUnderSetgidDir` checks
 that group 0 is set under a setgid directory, and `TestLookupDirCreatedForProcessor`
 that a directory node-agent creates lets the processor's group reach the socket
 and an existing one is left alone. `TestProcessorProgramCannotWriteBindings`

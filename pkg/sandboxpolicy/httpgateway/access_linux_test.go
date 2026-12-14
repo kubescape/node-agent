@@ -384,6 +384,18 @@ func TestProcessorReadsOnlyItsMaps(t *testing.T) {
 	if got := try(processorGID, "ro:@/conns"); !denied(got) {
 		t.Fatalf("group 0: the processor's user opened conns: %s", got)
 	}
+	// The grant also lands on pins an earlier process left (root 0600 under a 0700 directory), as after an upgrade.
+	inode := func(name string) uint64 {
+		var st unix.Stat_t
+		if err := unix.Stat(filepath.Join(e.pinDir, name), &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Ino
+	}
+	before := map[string]uint64{}
+	for _, name := range ProcessorMaps {
+		before[name] = inode(name)
+	}
 	e.redirect.Close()
 	r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup), Gateway: gatewayAddr, ProcessorGID: processorGID})
 	if err != nil {
@@ -391,6 +403,9 @@ func TestProcessorReadsOnlyItsMaps(t *testing.T) {
 	}
 	e.redirect = r
 	for _, name := range ProcessorMaps {
+		if inode(name) != before[name] {
+			t.Errorf("%s was recreated, not reused", name)
+		}
 		if got := try(processorGID, "ro:@/"+name); got != "ok" {
 			t.Errorf("read-only %s: %s", name, got)
 		}
