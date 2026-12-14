@@ -1035,7 +1035,10 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 //	unknown switch, then an    the fence refuses the Strict plan  maybeAudit stays; the pending
 //	edit back to Strict        (keeps-Audit, disowned): the       publication is not finalized:
 //	                           unknown status (no Audit and no    an edit back to Audit resumes
-//	                           Strict claim)                      it, a restart ends it
+//	                           Strict claim)                      it, a restart ends it (only an
+//	                                                              error IG does not classify; after
+//	                                                              ErrSharedPublishUnknown, latched:
+//	                                                              RestartRequired, restart only)
 //	terminal (update or        the binding ends; a switch whose   no weaken: the fence step
 //	resume), after a committed weaken was pending reports the end  attests the live route first,
 //	switch, weaken pending     (execSwitchEndedMessage, not Ready  which IG withdrew; the child
@@ -1232,6 +1235,8 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 				i.genMu.Lock()
 				i.latchedRoute, i.latchedGeneration = compiled.Generation, header.Generation
 				i.genMu.Unlock()
+				// Never finalized: the controller reports it at once.
+				err = fmt.Errorf("%w: %w", err, sandboxpolicy.ErrPublicationLatched)
 			}
 			return fullruntime.PublicationResult{}, err
 		}

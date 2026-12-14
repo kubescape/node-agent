@@ -635,7 +635,7 @@ func TestSharedSwitchUndecidableRevisionEndsBinding(t *testing.T) {
 			audit := intent(auditPlan())
 			latched := s.route + 1 // the undecided revision's route generation
 			r, err := f.backend.Replace(ctx, f.binding, audit)
-			if r.Committed || !errors.Is(err, sandboxpolicy.ErrPublicationPending) || guard.unknown != 1 || !s.withdrawn {
+			if r.Committed || !errors.Is(err, sandboxpolicy.ErrPublicationPending) || !errors.Is(err, sandboxpolicy.ErrPublicationLatched) || guard.unknown != 1 || !s.withdrawn {
 				t.Fatalf("undecidable revise: %+v %v, unknown reports %d, session withdrawn %v", r, err, guard.unknown, s.withdrawn)
 			}
 			committed := len(guard.committed)

@@ -410,6 +410,29 @@ func TestInvariants(t *testing.T) {
 			w.terminalUnknown = true
 			return w
 		}},
+		// The latched unknown outcome is reported at once: IG publishes
+		// nothing more, so nothing is finalized at the next refresh.
+		{"switch/unknown, latched", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", errors.Join(ErrPublicationPending, ErrPublicationLatched))
+			refresh(t, w)
+			w.terminalUnknown = true
+			return w
+		}},
+		// After the end, a Strict edit is refused by the fence (the route
+		// may be Audit): the binding stays ended, restart required.
+		{"switch/unknown, then terminal, then a Strict edit", func(t *testing.T) *invWorld {
+			w, s := invSwitch(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			refresh(t, w)
+			s.routes.refuse = &ExecBindingTerminalError{Err: errors.New("shared binding withdrawn")}
+			refresh(t, w)
+			updatePolicy(t, s.client, execPolicy("exec", api.ModeEnforce))
+			s.fence.replaceErrors = map[string]error{bindingKey(binding()): &ExecKeepsAuditError{}}
+			refresh(t, w)
+			w.terminalUnknown = true
+			return w
+		}},
 		{"switch/unknown, then a Strict edit", func(t *testing.T) *invWorld {
 			w, s := invSwitch(t)
 			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
@@ -665,7 +688,8 @@ func checkInvariants(t *testing.T, w *invWorld) {
 		// R4: an ended binding whose route may be Audit says so, and never
 		// claims Ready or the retained last-good bindings.
 		if w.terminalUnknown && w.mayBeAudit(key) && (ready.Status == metav1.ConditionTrue || ready.Reason != ExecModeSwitchRestartRequired && ready.Reason != "ProtectionUnconfirmed" ||
-			!strings.Contains(msg, execEndedMayBeAuditPhrase) || strings.Contains(msg, "retaining existing last-good") || strings.Contains(msg, "retried at the next refresh")) {
+			!strings.Contains(msg, execEndedMayBeAuditPhrase) || strings.Contains(msg, "retaining existing last-good") || strings.Contains(msg, "retried at the next refresh") ||
+			strings.Contains(msg, "finalized at the next refresh") || strings.Contains(msg, "edit the policy back to Audit")) {
 			t.Errorf("R4: %s ended while the route may be Audit: %s %s %q", uid, ready.Status, ready.Reason, msg)
 		}
 		if w.terminal && (strings.HasPrefix(ready.Reason, "ExecModeSwitch") || strings.Contains(msg, "retried at the next refresh")) {
