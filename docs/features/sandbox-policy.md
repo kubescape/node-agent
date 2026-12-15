@@ -706,7 +706,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   never True on a failed census, nor for a container whose exec fence
   child is not bound to its Audit route: the agent binds it first
   (`ExecFenceManager.BindCommittedAudit`, after attesting the committed
-  Audit route) and reports Unknown with the cause while that fails. When IG's own census at the commit
+  Audit route; a previous agent's Strict child becomes Audit) and reports
+  Unknown with the cause while that fails. When IG's own census at the commit
   refuses the switch, its counts replace the read made before the
   publication (False, counted by the gauge), also for a reconcile between
   refreshes: until the next refresh reads IG again, none reports the older
@@ -1158,10 +1159,14 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   A container whose first censuses were held has a route and
   no child yet: over a committed Audit route its first child is Audit too
   (`ExecFenceManager.committedAudit`), so a Strict edit switches it, or is
-  refused for its Audit history, as for any live Audit child. If an Audit
-  publication on that route has an unknown outcome, the child is Strict and
-  bound to no route: the fence denies every exec until the container
-  restarts, and the status says so.
+  refused for its Audit history, as for any live Audit child. The same
+  holds for a child that was released (Off) and not republished yet. If an
+  Audit publication on that route has an unknown outcome, the child is
+  Strict and bound to no route: the fence denies every exec until the
+  container restarts, and the status says so. When IG accepts no exec
+  publication for the container any more (`ExecBindingTerminalError`) and
+  its child is Strict and unbound, the status says that too ("the exec
+  restart fence denies every exec in them until they restart").
   **Strict to Audit.** A live child is never weakened from Strict to Audit
   by the census. On a node that supports the live exec mode switch the
   running container is switched in place instead (see
@@ -2334,10 +2339,9 @@ switch after a hold does not judge them again (see
     back off like an ended rollback's (doubling up to 5 minutes); a later
     release drops that error from the status.
   - A released child that meets a plan other than Audit or no exec (the
-    policy edited back to Strict) while it is Off, or republished Audit
-    with this agent's Audit route gone, is republished by the census in
-    that class, with no exec route of this agent bound, so every exec in
-    the container may be denied. It is
+    policy edited back to Strict) with this agent's Audit route gone, is
+    republished by the census in that class, with no exec route of this
+    agent bound, so every exec in the container may be denied. It is
     never reported as released again (`execSwitch.releaseLost`):
     Ready=False, `ExecModeSwitchRestartRequired`, "restart the
     container". A child that a census already republished Audit, while
@@ -2401,7 +2405,11 @@ switch after a hold does not judge them again (see
     and is retried at each refresh. After the release the status is the
     release wording ("released; Audit exec policy pending republish") until
     the census republished the child. A Strict plan keeps the child (a
-    Strict publication hands it over as before), and a plan with no exec
+    Strict publication hands it over as before), unless this agent's known
+    Audit route already committed over it: then every exec stays denied
+    until that route attests, `BindCommittedAudit` binds the child to it as
+    Audit in one row update, and the container switches to Strict, or stays
+    Audit for its history (restart required). A plan with no exec
     withdraws it (Off). When IG refuses the container's exec binding for
     good (it withdrew the cgroup before), no Audit commit can release the
     child: Ready=False, "every exec in it is denied until the container
@@ -2412,7 +2420,7 @@ switch after a hold does not judge them again (see
     status says so. Each child state, plan and route, with the first census
     committed or held, is in `TestExecFenceReleaseTable`. Kernel evidence:
     `TestExecFenceSwitchKernel` phases `strengthen-kill`,
-    `after-strengthen-kill`, `kill` and `after-kill`
+    `after-strengthen-kill`, `adopted-edit`, `kill` and `after-kill`
     (`fenceAdoptedReleasePhase`: exec runs again with no container
     restart).
   - A `kubectl exec` (or `crictl exec`) into the container while it runs

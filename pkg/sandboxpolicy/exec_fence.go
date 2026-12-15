@@ -91,6 +91,12 @@ type execAdoptedFence interface {
 	AdoptedStrictChild(context.Context, Binding) bool
 }
 
+// execDenyingFence: the binding's fence child is Strict and bound to no
+// route of this agent, so every exec in the container is denied.
+type execDenyingFence interface {
+	DeniesExec(context.Context, Binding) bool
+}
+
 // errAdoptedNotCommitted: the Audit publication over an adopted Strict
 // child did not commit (pending, refused): the fence step never ran.
 var errAdoptedNotCommitted = errors.New("this agent's Audit exec publication has not committed: nothing is attested or released")
@@ -157,7 +163,7 @@ func (e *ExecKeepsAuditError) Unwrap() []error {
 const keepsAuditMessage = "Audit to Strict not applied to a running container: its live exec route cannot change class, so it keeps its last-good Audit exec policy until it restarts; restart it to apply Strict"
 
 // keepsAuditDeniedMessage: ExecKeepsAuditError.Denied (count).
-const keepsAuditDeniedMessage = "Audit to Strict not applied to %d running container(s) whose exec route is not known to be Audit: the exec restart fence denies every exec in them until they restart; restart them to apply Strict"
+const keepsAuditDeniedMessage = "Audit to Strict not applied to %d running container(s) whose Audit exec route is not confirmed: the exec restart fence denies every exec in them until that route is confirmed (retried at each refresh) or they restart"
 
 const keepsAuditUnconfirmedMessage = "Audit to Strict not applied to a running container whose Audit exec route is not confirmed (it failed its health check, or this agent never committed one): its exec protection is not confirmed until it restarts"
 

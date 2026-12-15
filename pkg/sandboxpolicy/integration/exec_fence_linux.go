@@ -990,13 +990,14 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 				mode = old.Mode
 			}
 		}
-		if mode == rf.Strict && !slices.ContainsFunc(state.Children, func(old rf.ChildState) bool { return old.ID == c.cgroups.ContainerID }) {
+		if mode == rf.Strict && !slices.ContainsFunc(state.Children, func(old rf.ChildState) bool { return old.ID == c.cgroups.ContainerID && old.Mode != rf.Off }) {
 			// The first fence child of a route published while the pod's
-			// censuses were held. Over a committed Audit route it is Audit,
-			// as a live child that keepsAudit keeps: a Strict one would be
-			// bound to no route and deny every exec. Over an outcome not
-			// known it is Strict (R1: the route is not proven Audit) and the
-			// publication refused, which says that every exec is denied.
+			// censuses were held, or one released (Off). Over a committed
+			// Audit route it is Audit, as a live child that keepsAudit
+			// keeps: a Strict one would be bound to no route and deny every
+			// exec. Over an outcome not known it is Strict (R1: the route is
+			// not proven Audit) and the publication refused, which says that
+			// every exec is denied.
 			if m.committedAudit(c.identity) {
 				mode = rf.Audit
 			} else {
@@ -1657,7 +1658,21 @@ var _ interface {
 	StrictChildReleased(context.Context, sandboxpolicy.Binding) bool
 	ReleasedChildKeepsAudit(context.Context, sandboxpolicy.Binding) bool
 	BindCommittedAudit(context.Context, sandboxpolicy.Binding) error
+	DeniesExec(context.Context, sandboxpolicy.Binding) bool
 } = (*ExecFenceManager)(nil)
+
+// DeniesExec reports whether b's fence child reads Strict and not bound to
+// this incarnation: it denies every exec. False when it cannot be read.
+func (m *ExecFenceManager) DeniesExec(_ context.Context, b sandboxpolicy.Binding) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.bindings[fenceBindingID(b)]
+	if !ok || v.pod == 0 {
+		return false
+	}
+	strict, unbound, err := m.rollbackChild(v)
+	return err == nil && strict && unbound
+}
 
 // AdoptedStrictChild reports whether the last census kept a previous
 // agent's Strict child of b for an Audit plan (fenceBinding.adopted), not
@@ -1902,13 +1917,16 @@ func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandbo
 	return nil
 }
 
-// BindCommittedAudit binds the binding's unbound Audit child (its route
-// failed an attestation, or a census just republished it) to this agent's
-// committed Audit route, attested first, as VerifyAndMove does for an Audit
-// plan: an Audit child never denies, and the known Audit custody excludes a
-// route that may be Strict (R1). Nil when the child is bound already. An
-// error means the fence would refuse the switch to Strict. The row is read
-// at the custody's child, so a held last census does not matter.
+// BindCommittedAudit binds the binding's unbound child to this agent's
+// committed Audit route, attested first, for a Strict plan. An Audit child
+// (its route failed an attestation, or a census just republished it) is
+// moved, as VerifyAndMove does for an Audit plan. A Strict one (a previous
+// agent's, not released before the plan became Strict) denies every exec and
+// is set Audit and bound in one row update (CommitClassWeaken, as the
+// rollback does), never one this agent strengthened (its rollback does that).
+// The known Audit custody excludes a route that may be Strict (R1). Nil when the child is bound to this incarnation
+// already. An error means the fence would refuse the switch to Strict. The
+// row is read at the custody's child, so a held last census does not matter.
 func (m *ExecFenceManager) BindCommittedAudit(ctx context.Context, b sandboxpolicy.Binding) error {
 	key := fenceBindingID(b)
 	m.mu.Lock()
@@ -1941,8 +1959,10 @@ func (m *ExecFenceManager) BindCommittedAudit(ctx context.Context, b sandboxpoli
 		return err
 	case bound:
 		return nil
-	case child == nil || child.Mode != rf.Audit:
-		return errors.New("the container's exec fence child is not Audit, so it cannot be bound to its Audit exec route")
+	case child == nil || child.Mode == rf.Off:
+		return errors.New("the container has no managed exec fence child to bind to its Audit exec route")
+	case child.Mode == rf.Strict && receipt.strengthened:
+		return errors.New("a switch to Strict strengthened the container's exec fence child: only its rollback binds it")
 	case attester == nil:
 		return errors.New("no committed Audit route attester")
 	}
@@ -1971,13 +1991,25 @@ func (m *ExecFenceManager) BindCommittedAudit(ctx context.Context, b sandboxpoli
 		return errors.New("exec fence changed during the Audit route's attestation")
 	}
 	// A row changed since the read refuses the move (its revision).
-	ref, err := m.kernel.MoveChild(state.PodRef, receipt.child, generation)
+	var ref rf.PodRef
+	if weaken := m.classWeaker(); child.Mode == rf.Audit {
+		ref, err = m.kernel.MoveChild(state.PodRef, receipt.child, generation)
+	} else if weaken != nil {
+		ref, err = weaken.CommitClassWeaken(state.PodRef, receipt.child, generation)
+	} else {
+		err = errors.New("exec restart fence has no class weaken operation")
+	}
 	if err != nil {
 		return err
 	}
 	if _, ok := m.pods[receipt.pod]; ok {
 		m.pods[receipt.pod] = ref
 	}
+	if v, ok := m.bindings[key]; ok {
+		v.mode, v.adopted = rf.Audit, false
+		m.bindings[key] = v
+	}
+	delete(m.adopted, key)
 	return nil
 }
 

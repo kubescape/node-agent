@@ -387,6 +387,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		if kept+lost > 0 {
 			refusals = append(refusals, keepsAuditStatus(failure))
 		}
+		if n := countTerminalDenied(failure); n > 0 {
+			refusals = append(refusals, fmt.Sprintf(execTerminalDeniedMessage, n))
+		}
 		// Strict to Audit refused: say, over every binding of the policy,
 		// whether the Strict route still enforces or, owned by no one, the
 		// fence denies every exec. It is added last, after every cause that

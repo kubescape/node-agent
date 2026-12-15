@@ -836,9 +836,15 @@ func (c *Controller) markClassChange(ctx context.Context, key string, b prepared
 		}
 		return b
 	}
+	var bindErr error
+	if exec := execPolicies(b.plan); b.err == nil && b.hasOld && !b.holdWithdraw && !b.execTerminal && len(exec) > 0 && !ExecPlanAuditOnly(Plan{Policies: exec}) && ExecPlanAuditOnly(Plan{Policies: b.old.committedExec()}) {
+		// Whatever the switch decides below: an unbound Strict child over
+		// the committed Audit route denies every exec.
+		bindErr = c.bindAuditChild(ctx, key)
+	}
 	if b.err == nil && b.hasOld && !b.holdWithdraw && !b.execTerminal && !sw.mayBeAudit() {
 		if oldExec := b.old.committedExec(); len(oldExec) == 1 && auditToStrict(ExecPlanAuditOnly(Plan{Policies: oldExec}), oldExec[0].RootRole, b.plan) {
-			return c.markStrictward(ctx, key, b)
+			return c.markStrictward(ctx, key, b, bindErr)
 		}
 	}
 	_, toAudit := singleAuditExec(b.plan)
@@ -1734,22 +1740,21 @@ func auditToStrict(audit bool, rootRole string, plan Plan) bool {
 // refusal names the history (strictRefused). Retried at each refresh, since
 // live history clears when its processes exit. Without the capability the
 // release A refusal applies unchanged.
-func (c *Controller) markStrictward(ctx context.Context, key string, b preparedExecBinding) preparedExecBinding {
+// bindErr: the child is not bound to that route (bindAuditChild).
+func (c *Controller) markStrictward(ctx context.Context, key string, b preparedExecBinding, bindErr error) preparedExecBinding {
 	if !c.execStrictSwitchSupported() {
 		return b
 	}
 	census, err := c.strictCensus(ctx, key, execPolicies(b.plan)[0].Identity.UID)
-	if err == nil && census.Eligible() {
-		if bindErr := c.bindAuditChild(ctx, key); bindErr != nil {
-			// The fence would refuse the switch: never reported eligible.
-			read := c.strictCensusReads[key]
-			read.census, read.err = nil, bindErr
-			c.strictCensusReads[key] = read
-			if b.held == nil {
-				return b // refused as without the switch (keeps-Audit), retried
-			}
-			err = bindErr
+	if err == nil && census.Eligible() && bindErr != nil {
+		// The fence would refuse the switch: never reported eligible.
+		read := c.strictCensusReads[key]
+		read.census, read.err = nil, bindErr
+		c.strictCensusReads[key] = read
+		if b.held == nil {
+			return b // refused as without the switch (keeps-Audit), retried
 		}
+		err = bindErr
 	}
 	if err != nil || !census.Eligible() {
 		if b.held != nil && b.holdRestore {
@@ -1784,15 +1789,15 @@ func (c *Controller) markStrictward(ctx context.Context, key string, b preparedE
 	return b
 }
 
-// execAuditBindFence binds a binding's unbound Audit child to this agent's
-// attested committed Audit route (nil when it is bound already): the fence
-// switches only a bound child to Strict.
+// execAuditBindFence binds a binding's unbound child, Audit afterwards, to
+// this agent's attested committed Audit route (nil when it is bound
+// already): the fence switches only a bound child to Strict.
 type execAuditBindFence interface {
 	BindCommittedAudit(context.Context, Binding) error
 }
 
-// bindAuditChild is BindCommittedAudit for key, before a switch to Strict
-// (nil with no fence). Callers hold c.mu.
+// bindAuditChild is BindCommittedAudit for key, under a Strict plan over its
+// committed Audit route (nil with no fence). Callers hold c.mu.
 func (c *Controller) bindAuditChild(ctx context.Context, key string) error {
 	f, ok := c.options.ExecFence.(execAuditBindFence)
 	if !ok {

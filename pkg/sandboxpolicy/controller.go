@@ -2294,7 +2294,12 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			case exec.Unconfirmed:
 				// The fence refuses this refence while the route may be
 				// Audit over a Strict child (R1).
-				err = errors.Join(err, c.options.ExecFence.Refence(ctx, binding))
+				refErr := c.options.ExecFence.Refence(ctx, binding)
+				var terminal *ExecBindingTerminalError
+				if f, ok := c.options.ExecFence.(execDenyingFence); ok && refErr == nil && errors.As(err, &terminal) {
+					terminal.denied = f.DeniesExec(ctx, binding)
+				}
+				err = errors.Join(err, refErr)
 				if exec.Committed {
 					// The fence step did not run: a switch keeps its
 					// intent (execSwitch.weakenPending) and retries it.

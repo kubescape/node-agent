@@ -97,6 +97,11 @@ import (
 //   - held-census: the first census is held (injected lease error), so the
 //     Audit route is published with no fence child; a Strict edit then
 //     creates the child Audit and switches the running container.
+//   - adopted-edit (same pod, right after strengthen-kill): the Audit route
+//     commits over the killed agent's Strict child and fails its
+//     attestation (injected), so the child is not released; after a Strict
+//     edit every exec stays denied until the route attests, then the child
+//     is bound Audit and the running container switches.
 //
 // Environment: NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1, FENCE_PROVISION_BIN,
 // FENCE_SWITCH_PHASE, FENCE_SWITCH_CONTAINER_ID, FENCE_SWITCH_PID and FENCE_SWITCH_POD_UID (a
@@ -107,7 +112,7 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		t.Skip("set NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 on a disposable BPF LSM host")
 	}
 	phase, bin := os.Getenv("FENCE_SWITCH_PHASE"), os.Getenv("FENCE_PROVISION_BIN")
-	phases := []string{"clean", "kill", "after-kill", "strengthen", "rollback", "release", "strengthen-kill", "after-strengthen-kill", "bind-audit", "withdrawn", "held-census"}
+	phases := []string{"clean", "kill", "after-kill", "strengthen", "rollback", "release", "strengthen-kill", "after-strengthen-kill", "bind-audit", "withdrawn", "held-census", "adopted-edit"}
 	if os.Geteuid() != 0 || bin == "" || !slices.Contains(phases, phase) {
 		t.Fatalf("needs root, FENCE_PROVISION_BIN and FENCE_SWITCH_PHASE (%s)", strings.Join(phases, " | "))
 	}
@@ -237,7 +242,7 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		_ = m.Close()
 		return
 	}
-	if phase == "bind-audit" || phase == "withdrawn" || phase == "held-census" {
+	if phase == "bind-audit" || phase == "withdrawn" || phase == "held-census" || phase == "adopted-edit" {
 		fenceControllerPhases(ctx, t, phase, m, full, attester, verdicts, b, self, podRow)
 	}
 	if phase == "strengthen" || phase == "rollback" || phase == "release" || phase == "strengthen-kill" {
@@ -651,6 +656,29 @@ func fenceControllerPhases(ctx context.Context, t *testing.T, phase string, m *E
 		held.held = false
 		edit(api.ModeEnforce, 2)
 		step("Strict edit", rf.Strict, true, "126", true, metav1.ConditionTrue)
+		return
+	}
+	if phase == "adopted-edit" {
+		// denied: the killed agent's Strict child denies every exec.
+		denied := func(label string) {
+			t.Helper()
+			refresh(label)
+			if row := podRow(label); row.Mode != rf.Strict || row.Owner == 0 || row.Owner == self {
+				t.Fatalf("%s: child %+v, want Strict bound to the dead incarnation", label, row)
+			}
+			if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc=126") || !strings.Contains(out, "allow rc=126") {
+				t.Fatalf("%s: %q, want every exec refused", label, out)
+			}
+			if r := condition("Ready"); r.Status != metav1.ConditionFalse || !saysDenied(r.Message) {
+				t.Fatalf("%s: Ready %s %q, want False and every exec said denied", label, r.Status, r.Message)
+			}
+		}
+		attester.fail = true
+		denied("audit committed, not attested")
+		edit(api.ModeEnforce, 2)
+		denied("Strict edit, attestation still failing")
+		attester.fail = false
+		step("healed", rf.Strict, true, "126", true, metav1.ConditionTrue)
 		return
 	}
 	step("audit", rf.Audit, true, "0", true, metav1.ConditionTrue)

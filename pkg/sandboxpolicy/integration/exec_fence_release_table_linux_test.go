@@ -161,10 +161,13 @@ type routeBackend struct {
 	// terminal: a publication on the live route got IG's withdrawal.
 	terminal, terminalAudit bool
 
-	refuse    error // IG refuses the next class change
-	unknown   bool  // IG cannot tell the outcome of the next Audit revision
-	attestErr error
-	census    sandboxpolicy.ExecStrictCensus
+	refuse  error // IG refuses the next class change
+	unknown bool  // IG cannot tell the outcome of the next Audit revision
+	// unknownFirst: the same for the first publication. FullBackend keeps
+	// the record, with no committed plan.
+	unknownFirst, latched bool
+	attestErr             error
+	census                sandboxpolicy.ExecStrictCensus
 }
 
 func (r *routeBackend) commit(plan sandboxpolicy.Plan, b sandboxpolicy.Binding) sandboxpolicy.ReplaceResult {
@@ -193,6 +196,9 @@ func (r *routeBackend) Replace(ctx context.Context, b sandboxpolicy.Binding, pla
 
 func (r *routeBackend) publish(ctx context.Context, b sandboxpolicy.Binding, plan sandboxpolicy.Plan) (sandboxpolicy.ReplaceResult, error) {
 	audit := sandboxpolicy.ExecPlanAuditOnly(plan)
+	if r.latched {
+		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, &sandboxpolicy.ExecBindingTerminalError{Audit: audit, Err: errWithdrawn}
+	}
 	if !r.live {
 		release, err := r.guard.RetainNativeBinding(ctx, b, plan.Revision)
 		if err != nil {
@@ -204,6 +210,11 @@ func (r *routeBackend) publish(ctx context.Context, b sandboxpolicy.Binding, pla
 			return sandboxpolicy.ReplaceResult{}, errors.Join(&sandboxpolicy.ExecBindingTerminalError{Err: errWithdrawn}, err)
 		}
 		r.release = release
+		if r.unknownFirst {
+			r.latched = true
+			r.guard.NativeOutcomeUnknown(b)
+			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errors.New("publication outcome unknown")
+		}
 		return r.commit(plan, b), nil
 	}
 	if r.terminal {
@@ -492,7 +503,31 @@ func refenced(g *releaseRig) {
 	g.refresh(1)
 }
 
+// adoptedUnreleased: this agent's Audit route committed over a previous
+// agent's Strict child, and the fence step did not release it.
+func adoptedUnreleased(notReleased func(*releaseRig)) func(*releaseRig) {
+	return func(g *releaseRig) {
+		g.refresh(1)
+		g.start()
+		g.edit(cellAudit)
+		notReleased(g)
+		if !g.routes.live || !g.routes.audit {
+			g.t.Fatal("setup left no committed Audit route")
+		}
+	}
+}
+
+func attestFails(g *releaseRig) { g.routes.attestErr = errors.New("route not attested"); g.refresh(1) }
+
 var releaseStates = []releaseState{
+	{name: "strict adopted, audit route not attested", want: "strict/dead", start: cellStrict, setup: adoptedUnreleased(attestFails)},
+	{name: "strict adopted, audit route before a census", want: "strict/dead", start: cellStrict, setup: adoptedUnreleased((*releaseRig).heldRefresh)},
+	// A new agent, whose custody knows no class for the route.
+	{name: "audit first outcome unknown", impossible: "IG latches the session, so nothing is published on it again", want: "none", start: cellAudit, setup: func(g *releaseRig) {
+		g.start()
+		g.routes.unknownFirst = true
+		g.heldRefresh()
+	}},
 	{name: "strict bound", want: "strict/us", start: cellStrict, setup: func(g *releaseRig) { g.refresh(1) }},
 	{name: "strengthened bound", want: "strict/us", start: cellAudit, setup: strengthen},
 	{name: "strengthened unbound", want: "strict/unbound", start: cellAudit, setup: refenced},
@@ -581,10 +616,10 @@ func saysDenied(message string) bool {
 // releaseCell is what a cell ends in: the child, what an exec meets
 // (releaseRig.outcome), Ready's status and reason, and how the status's
 // "denied" differs from the outcome:
-//   - vague: every exec is denied and the status does not say so: a Strict
-//     plan on a cgroup IG withdrew, or a Strict route lost, with no release
-//     by this agent; origin/main does the same (b4da1318), so these are
-//     pinned, not claimed right.
+//   - vague: every exec is denied and the status does not say so: this
+//     agent's Strict route withdrawn by IG under an unchanged plan;
+//     origin/main does the same (b4da1318), so it is pinned, not claimed
+//     right.
 //   - hedged: unchecked, and the status says denied or unchecked: the child
 //     is Strict and bound to a route IG withdrew.
 type releaseCell struct{ child, outcome, ready, note string }
@@ -593,6 +628,21 @@ type releaseCell struct{ child, outcome, ready, note string }
 // no live route has one cell per plan. The first census, ok or held once
 // or twice, never changes a cell.
 var releaseCells = map[string]map[string][]releaseCell{
+	"strict adopted, audit route not attested": {
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"strict/dead", "denied", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/dead", "denied", "False/ProtectionUnconfirmed", ""}},
+	},
+	"strict adopted, audit route before a census": {
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"strict/dead", "denied", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/dead", "denied", "False/ProtectionUnconfirmed", ""}},
+	},
+	"audit first outcome unknown": {
+		cellAudit:  {{"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
+	},
 	"strict bound": {
 		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
 		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
@@ -611,22 +661,22 @@ var releaseCells = map[string]map[string][]releaseCell{
 	"strict dead agent": {
 		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
 		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
-		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", "vague"}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
 	},
 	"off never exec": {
 		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
 		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
-		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", "vague"}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
 	},
 	"off released": {
 		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
 		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
-		cellStrict: {{"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
 	},
 	"off withdrawn": {
 		cellAudit:  {{"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
 		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}},
-		cellStrict: {{"strict/unbound", "denied", "False/ProtectionUnconfirmed", "vague"}},
+		cellStrict: {{"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
 	},
 	"audit released": {
 		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
@@ -651,12 +701,12 @@ var releaseCells = map[string]map[string][]releaseCell{
 	"audit withdrawn": {
 		cellAudit:  {{"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
 		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}},
-		cellStrict: {{"strict/unbound", "denied", "False/ProtectionUnconfirmed", "vague"}},
+		cellStrict: {{"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
 	},
 	"audit dead agent": {
 		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
 		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
-		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", "vague"}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
 	},
 	"audit no census yet": {
 		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
@@ -871,5 +921,64 @@ func TestExecFenceHeldCensusThenStrict(t *testing.T) {
 				t.Fatalf("child %s, status %s %s: %s", g.child(), r.Status, r.Reason, r.Message)
 			}
 		})
+	}
+}
+
+// A previous agent's Strict child over this agent's committed Audit route,
+// not released when the plan becomes Strict again: the child is bound to
+// that route, Audit, once it attests, and then switches, or stays Audit for
+// its history. Until then every exec is denied and the status says so.
+func TestExecFenceAdoptedThenStrict(t *testing.T) {
+	for name, notReleased := range map[string]func(*releaseRig){"not attested": attestFails, "before a census": (*releaseRig).heldRefresh} {
+		for _, failing := range []bool{false, true} {
+			for _, tainted := range []bool{false, true} {
+				for held := range 3 {
+					t.Run(fmt.Sprintf("%s/failing=%v/tainted=%v/held=%d", name, failing, tainted, held), func(t *testing.T) {
+						g := newReleaseRig(t, cellStrict)
+						adoptedUnreleased(notReleased)(g)
+						if tainted {
+							g.routes.census = sandboxpolicy.ExecStrictCensus{Tainted: 1}
+						}
+						g.edit(cellStrict)
+						g.routes.attestErr = nil
+						if failing {
+							g.routes.attestErr = errors.New("route not attested")
+							for range 3 {
+								g.refresh(1)
+								if r := g.ready(); g.child() != "strict/dead" || r.Status != metav1.ConditionFalse || !saysDenied(r.Message) {
+									t.Fatalf("not attested: child %s, Ready %s %s: %s", g.child(), r.Status, r.Reason, r.Message)
+								}
+							}
+							g.routes.attestErr = nil
+						}
+						for range held {
+							g.heldRefresh()
+						}
+						g.refresh(2)
+						r, e := g.ready(), g.condition(sandboxpolicy.ExecStrictEligible)
+						if !tainted {
+							if g.child() != "strict/us" || r.Status != metav1.ConditionTrue {
+								t.Fatalf("child %s, Ready %s %s: %s", g.child(), r.Status, r.Reason, r.Message)
+							}
+							return
+						}
+						if g.child() != "audit/us" || r.Status != metav1.ConditionFalse || saysDenied(r.Message) || !strings.Contains(r.Message, "restart them to apply Strict") || e.Status != metav1.ConditionFalse {
+							t.Fatalf("child %s, Ready %s %s, ExecStrictEligible %s: %s", g.child(), r.Status, r.Reason, e.Status, r.Message)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// A child this agent strengthened may be over a route IG switched to Strict
+// (R1), so BindCommittedAudit never weakens it, also when the route attests.
+func TestExecFenceBindNeverWeakensStrengthened(t *testing.T) {
+	g := newReleaseRig(t, cellAudit)
+	refenced(g)
+	g.routes.attestErr = nil
+	if err := g.fence.BindCommittedAudit(t.Context(), g.b); err == nil || g.child() != "strict/unbound" {
+		t.Fatalf("bind: %v, child %s, want refused and strict/unbound", err, g.child())
 	}
 }
