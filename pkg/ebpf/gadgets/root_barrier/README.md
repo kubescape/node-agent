@@ -14,10 +14,12 @@ binding that can enforce):
 | chroot | `path_chroot` |
 | pivot_root | `sb_pivotroot` |
 | a new user namespace (clone, clone3, unshare) | `userns_create` (added in Linux 6.1) |
-| clone and clone3 with `CLONE_NEWNS` | `task_alloc` |
-| unshare(`CLONE_NEWNS`); setns with type 0, `CLONE_NEWNS` or `CLONE_NEWUSER` | `capable` (`CAP_SYS_ADMIN`) |
+| clone and clone3 with `CLONE_NEWNS`; clone3 with `CLONE_EMPTY_MNTNS` (Linux 7.1) | `task_alloc` |
+| unshare with `CLONE_NEWNS` or `UNSHARE_EMPTY_MNTNS` (Linux 7.1); setns with type 0, `CLONE_NEWNS` or `CLONE_NEWUSER` | `capable` (`CAP_SYS_ADMIN`) |
 | mount, move_mount, umount | `sb_mount`, `move_mount`, `sb_umount` |
 | open_tree (clone), fsopen, fsconfig, fsmount, fspick, mount_setattr | `capable` (`CAP_SYS_ADMIN`) |
+| open_tree with `OPEN_TREE_NAMESPACE` (Linux 7.0) | `capable`, as any open_tree that clones |
+| fsmount with `FSMOUNT_NAMESPACE` (Linux 7.1) | `capable`, as any fsmount |
 | any `CAP_SYS_ADMIN` use of a 32-bit task | `capable` |
 
 Thread creation (glibc uses clone3) and setns into other namespace types stay
