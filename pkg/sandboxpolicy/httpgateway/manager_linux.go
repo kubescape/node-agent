@@ -34,6 +34,8 @@ type ManagerOptions struct {
 	Gate      GateConfig
 	// LookupSocket is the path of the workload lookup socket ("" serves none).
 	LookupSocket string
+	// ProcessorGID may read the conns and bindings pins and use the lookup socket (0: root only).
+	ProcessorGID int
 
 	// Pods returns the pods of the node that a policy with an http section
 	// selects. An error keeps the bindings as they are.
@@ -119,7 +121,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		if opts.HealthURL == "" {
 			return nil, errors.New("httpgateway: HealthURL or Prober is required")
 		}
-		opts.Prober = HTTPProber{Base: opts.HealthURL, Client: &http.Client{}}
+		opts.Prober = HTTPProber{Base: opts.HealthURL, Client: &http.Client{Transport: ProbeTransport()}}
 	}
 	if opts.Gate == (GateConfig{}) {
 		opts.Gate = DefaultGateConfig()
@@ -135,11 +137,11 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	var lookup net.Listener
 	if opts.LookupSocket != "" {
 		var err error
-		if lookup, err = ListenLookup(opts.LookupSocket); err != nil {
+		if lookup, err = ListenLookup(opts.LookupSocket, opts.ProcessorGID); err != nil {
 			return nil, err
 		}
 	}
-	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6})
+	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6, ProcessorGID: opts.ProcessorGID})
 	if err != nil {
 		if lookup != nil {
 			lookup.Close()

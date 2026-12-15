@@ -64,18 +64,31 @@ func LookupHandler(owner func(cgroup uint64) (Workload, bool)) http.Handler {
 // ServeLookup serves workload lookups on the unix socket at path until ctx
 // ends, then removes the socket. See ListenLookup for how the socket is made.
 func ServeLookup(ctx context.Context, path string, owner func(cgroup uint64) (Workload, bool)) error {
-	listener, err := ListenLookup(path)
+	listener, err := ListenLookup(path, 0)
 	if err != nil {
 		return err
 	}
 	return ServeLookupOn(ctx, listener, owner)
 }
 
+// setLookupDirAccess is lookupDirAccess; tests make it fail.
+var setLookupDirAccess = lookupDirAccess
+
 // ListenLookup creates the lookup socket at path. A socket file left by an
 // earlier process is replaced; anything else at path is an error. The socket's
-// mode is 0660, so the gateway reaches it through its group.
-func ListenLookup(path string) (net.Listener, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+// mode is 0660 and its group gid (0: node-agent's own), so the gateway's processor reaches it through that group. A
+// directory it creates is node-agent:gid 0710 (0700 for gid 0); one that exists is left alone (the chart's gateway owns it).
+func ListenLookup(path string, gid int) (net.Listener, error) {
+	dir := filepath.Dir(path)
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("httpgateway: lookup socket directory: %w", err)
+		}
+		if err := setLookupDirAccess(dir, gid); err != nil {
+			// Removed, so the retry creates it again and sets its access: an existing one is left alone.
+			return nil, errors.Join(fmt.Errorf("httpgateway: lookup socket directory access: %w", err), os.Remove(dir))
+		}
+	} else if err != nil {
 		return nil, fmt.Errorf("httpgateway: lookup socket directory: %w", err)
 	}
 	info, err := os.Lstat(path)
@@ -93,9 +106,9 @@ func ListenLookup(path string) (net.Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("httpgateway: listen on the lookup socket: %w", err)
 	}
-	if err := os.Chmod(path, 0o660); err != nil {
+	if err := socketAccess(path, gid); err != nil {
 		listener.Close()
-		return nil, fmt.Errorf("httpgateway: lookup socket mode: %w", err)
+		return nil, fmt.Errorf("httpgateway: lookup socket access: %w", err)
 	}
 	return listener, nil
 }

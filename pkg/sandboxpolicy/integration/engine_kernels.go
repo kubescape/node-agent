@@ -24,8 +24,8 @@ const sharedProductProfile = "g19pkg128"
 // Platforms), copied here so that a pin rotation in IG needs a reviewed
 // change here (TestCompiledInImageMatchesIGPin).
 var compiledProductManifests = map[string]string{
-	"amd64": "sha256:8184a292dcf02e227f3bbfe6ee17a447b7b6c99d1fb875edebfacdaf06dee7be",
-	"arm64": "sha256:3b749170aaf5c7157d58b39ba5b0f8adf669031d1f5f572425e56ab188d3d290",
+	"amd64": "sha256:909fd38064ca2a2d15636b470be8da481d9e93402c984c52598097342ff49fb3",
+	"arm64": "sha256:5f8c429b099fe7bfbb4eb53b8cb866b1ce24d847e301805c4c876e03483b4872",
 }
 
 // compiledProductImage is the one product image the shared engine runs, on
@@ -89,10 +89,11 @@ const (
 // configuration: a kernel IG's product kernel gate admits
 // (fullruntime.SharedProductKernel: the agent's own arch, amd64 or arm64;
 // readable BTF digest, release and build-id; on arm64 a release of 6.0 or
-// newer; bpf LSM active, ftrace enabled, no livepatch) selects the shared
+// newer; bpf LSM active, ftrace enabled, no livepatch; the functions the
+// product attaches to in the kernel BTF) selects the shared
 // engine and returns its identity. Every kernel is admitted the same way;
 // there is no kernel list. A refusal keeps the reason: the architecture, the
-// arm64 release floor or an identity check with
+// arm64 release floor, an identity check or a missing trace target with
 // igbackend.ErrKernelNotQualified, a failed control check (bpf LSM, ftrace,
 // livepatch) with that check's error.
 func selectKernelEngine() (kernelEngine, fullruntime.KernelIdentity, error) {
@@ -103,7 +104,7 @@ func selectKernelEngine() (kernelEngine, fullruntime.KernelIdentity, error) {
 	var check *fullruntime.KernelCheckError
 	if errors.As(err, &check) {
 		switch check.Check {
-		case fullruntime.KernelCheckArch, fullruntime.KernelCheckMinRelease, fullruntime.KernelCheckBTF, fullruntime.KernelCheckRelease, fullruntime.KernelCheckBuildID:
+		case fullruntime.KernelCheckArch, fullruntime.KernelCheckMinRelease, fullruntime.KernelCheckBTF, fullruntime.KernelCheckRelease, fullruntime.KernelCheckBuildID, fullruntime.KernelCheckTraceTarget:
 			return engineRefused, fullruntime.KernelIdentity{}, fmt.Errorf("%w: %s check: %w", igbackend.ErrKernelNotQualified, check.Check, err)
 		}
 	}

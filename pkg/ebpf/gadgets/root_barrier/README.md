@@ -13,7 +13,7 @@ binding that can enforce):
 |---|---|
 | chroot | `path_chroot` |
 | pivot_root | `sb_pivotroot` |
-| a new user namespace (clone, clone3, unshare) | `userns_create` (Linux 6.1+) |
+| a new user namespace (clone, clone3, unshare) | `userns_create` (added in Linux 6.1) |
 | clone and clone3 with `CLONE_NEWNS` | `task_alloc` |
 | unshare(`CLONE_NEWNS`); setns with type 0, `CLONE_NEWNS` or `CLONE_NEWUSER` | `capable` (`CAP_SYS_ADMIN`) |
 | mount, move_mount, umount | `sb_mount`, `move_mount`, `sb_umount` |
@@ -178,6 +178,7 @@ environment variables.
 `common/rootbarrier/kerneltest` is the fork's opt-in kernel test of the header
 and its Go attestation, copied unchanged (the fork drift check compares it):
 it compiles its own test programs, then checks `ProgramIDs` and `Attest` by
-program ID, the `task_alloc` composition and compat tasks. Run it as root on a
+program ID, the `task_alloc` composition, compat tasks and x86_64 syscall
+numbers with upper bits set. Run it as root on a
 disposable BPF LSM node with clang, bpftool and the libbpf headers, with
 `IG_ROOT_BARRIER_KERNEL_TEST=1`.

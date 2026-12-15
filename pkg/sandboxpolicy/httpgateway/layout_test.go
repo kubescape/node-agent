@@ -37,6 +37,11 @@ func TestLayoutMatchesObject(t *testing.T) {
 	if b.Type != want.Type || b.KeySize != want.KeySize || b.ValueSize != want.ValueSize || b.MaxEntries != want.MaxEntries || b.Flags != want.Flags {
 		t.Errorf("bypass map in the object %v, the writer's %v", b, want)
 	}
+	// No program may write bindings: the gateway's processor holds a read-only fd to it.
+	const bpfFRdonlyProg = 1 << 7 // BPF_F_RDONLY_PROG
+	if spec.Maps[MapBindings].Flags&bpfFRdonlyProg == 0 {
+		t.Errorf("map %s is writable by programs (flags %#x)", MapBindings, spec.Maps[MapBindings].Flags)
+	}
 	for _, name := range staleMaps {
 		if _, ok := spec.Maps[name]; ok {
 			t.Errorf("the object still declares %s", name)

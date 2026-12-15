@@ -4,6 +4,7 @@
 package httpgateway
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -39,10 +40,25 @@ type Options struct {
 	// Gateway6 is the IPv6 listener's address, on Gateway's port. The zero
 	// value refuses real IPv6 so that clients fall back to IPv4.
 	Gateway6 netip.Addr
+	// ProcessorGID may search PinDir and read the ProcessorMaps pins (0: root only).
+	ProcessorGID int
 }
 
 // staleMaps are pins an earlier version left that nothing reads any more.
 var staleMaps = []string{"ai_dsts", "exempt"}
+
+// carriedMaps keep their entries when their definition changes: an empty bindings map would let every bound pod go
+// direct until the first reconcile.
+var carriedMaps = []string{MapBindings}
+
+// carriedTmp are the pins replacePin renames from; a crash can leave one.
+var carriedTmp = []string{MapBindings + "_new"}
+
+// redirectSpec is the object Load loads; tests swap it for an earlier version's.
+var redirectSpec = loadRedirect
+
+// openPinnedMap opens a pin for carryOver; tests make it fail.
+var openPinnedMap = ebpf.LoadPinnedMap
 
 // attachments are the programs and where they attach, in attach order.
 var attachments = []struct {
@@ -80,7 +96,9 @@ func linkPin(dir, program string) string { return filepath.Join(dir, "link_"+pro
 // outlive the process: Close leaves the redirect running, and the next Load
 // reopens the same maps and swaps its own programs into the links that are
 // already attached, without a moment in which nothing is attached. A pinned
-// map whose definition changed is replaced by an empty one. A pinned link on
+// map whose definition changed is replaced by an empty one, except the
+// carriedMaps, whose entries are copied over before any link changes: if
+// that fails, Load fails and the old programs and map stay. A pinned link on
 // another cgroup (the cgroup root, before the attach moved) is replaced by one
 // at AttachCgroup, attached before the old one is detached.
 func Load(opts Options) (*Redirect, error) {
@@ -101,21 +119,41 @@ func Load(opts Options) (*Redirect, error) {
 	if err := os.MkdirAll(opts.PinDir, 0o700); err != nil {
 		return nil, fmt.Errorf("httpgateway: pin directory: %w", err)
 	}
-	spec, err := loadRedirect()
+	spec, err := redirectSpec()
 	if err != nil {
 		return nil, fmt.Errorf("httpgateway: load spec: %w", err)
 	}
 	for _, m := range spec.Maps {
 		m.Pinning = ebpf.PinByName
 	}
+	carried, err := carryOver(opts.PinDir, spec)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		for _, m := range carried {
+			_ = m.Close()
+		}
+	}()
 	if err := dropIncompatiblePins(opts.PinDir, spec); err != nil {
 		return nil, err
 	}
-	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: opts.PinDir}})
+	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: opts.PinDir}, MapReplacements: carried})
 	if err != nil {
 		return nil, fmt.Errorf("httpgateway: load collection: %w", err)
 	}
 	r := &Redirect{coll: coll, proxyLinks: map[uint64][]link.Link{}, pinDir: opts.PinDir, cgroupRoot: opts.CgroupRoot}
+	for name := range carried {
+		if err := replacePin(opts.PinDir, name, coll.Maps[name]); err != nil {
+			r.Close()
+			return nil, err
+		}
+	}
+	// Pins are created 0600, so this runs after every load.
+	if err := grantProcessor(opts.PinDir, opts.ProcessorGID); err != nil {
+		r.Close()
+		return nil, err
+	}
 	// Not ready until this process has written the limit once: a pinned map may hold a partial write.
 	r.limitFailed.Store(true)
 	if err := r.SetGateway(opts.Gateway, opts.Gateway6); err != nil {
@@ -260,11 +298,15 @@ func resolveUnder(root, rel string) (string, error) {
 }
 
 // dropIncompatiblePins removes pinned maps whose definition the object
-// changed, and pins nothing reads any more. Programs still attached keep
-// their own reference until their links get the new programs.
+// changed, except the carriedMaps, and pins nothing reads any more. Programs
+// still attached keep their own reference until their links get the new
+// programs.
 func dropIncompatiblePins(dir string, spec *ebpf.CollectionSpec) error {
 	var errs []error
 	for name, ms := range spec.Maps {
+		if slices.Contains(carriedMaps, name) {
+			continue // carryOver replaces it, or the load fails on it
+		}
 		path := filepath.Join(dir, name)
 		m, err := ebpf.LoadPinnedMap(path, nil)
 		if err != nil {
@@ -277,12 +319,115 @@ func dropIncompatiblePins(dir string, spec *ebpf.CollectionSpec) error {
 		}
 		_ = m.Close()
 	}
-	for _, name := range staleMaps {
+	for _, name := range append(slices.Clone(staleMaps), carriedTmp...) {
 		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("httpgateway: remove the old %s map: %w", name, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// carryOver returns, for each carried map whose pinned definition changed, a new unpinned map holding the old
+// one's entries. Nothing pinned or attached changes, so on an error the old map stays in use.
+func carryOver(dir string, spec *ebpf.CollectionSpec) (map[string]*ebpf.Map, error) {
+	out := map[string]*ebpf.Map{}
+	for _, name := range carriedMaps {
+		ms := spec.Maps[name]
+		old, err := openPinnedMap(filepath.Join(dir, name), nil)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			for _, c := range out {
+				_ = c.Close()
+			}
+			return nil, fmt.Errorf("httpgateway: open the pinned %s map, the old one stays in use: %w", name, err)
+		}
+		if ms.Compatible(old) == nil {
+			_ = old.Close()
+			continue
+		}
+		m, err := copyMap(old, ms)
+		_ = old.Close()
+		if err != nil {
+			for _, c := range out {
+				_ = c.Close()
+			}
+			return nil, fmt.Errorf("httpgateway: carry the %s map over, the old one stays in use: %w", name, err)
+		}
+		out[name] = m
+	}
+	return out, nil
+}
+
+// copyMap creates an unpinned map from ms, copies old's entries into it, and checks every one against old.
+func copyMap(old *ebpf.Map, ms *ebpf.MapSpec) (*ebpf.Map, error) {
+	if old.Type() != ms.Type || old.KeySize() != ms.KeySize || old.ValueSize() != ms.ValueSize {
+		return nil, fmt.Errorf("layout changed from %s %d/%d to %s %d/%d", old.Type(), old.KeySize(), old.ValueSize(), ms.Type, ms.KeySize, ms.ValueSize)
+	}
+	spec := ms.Copy()
+	spec.Pinning = ebpf.PinNone
+	m, err := ebpf.NewMap(spec)
+	if err != nil {
+		return nil, err
+	}
+	key, value, got := make([]byte, ms.KeySize), make([]byte, ms.ValueSize), make([]byte, ms.ValueSize)
+	it := old.Iterate()
+	for it.Next(key, value) {
+		if err := m.Put(key, value); err != nil {
+			_ = m.Close()
+			return nil, fmt.Errorf("copy an entry: %w", err)
+		}
+	}
+	if err := it.Err(); err != nil {
+		_ = m.Close()
+		return nil, err
+	}
+	if err := verifyCopy(old, m, key, value, got); err != nil {
+		_ = m.Close()
+		return nil, err
+	}
+	return m, nil
+}
+
+// verifyCopy checks that every entry of old has the same value in m, and that m holds no other.
+func verifyCopy(old, m *ebpf.Map, key, value, got []byte) error {
+	n := 0
+	it := old.Iterate()
+	for it.Next(key, value) {
+		if err := m.Lookup(key, got); err != nil || !bytes.Equal(got, value) {
+			return fmt.Errorf("entry %x not copied: %v", key, err)
+		}
+		n++
+	}
+	if err := it.Err(); err != nil {
+		return err
+	}
+	copied := 0
+	for it = m.Iterate(); it.Next(key, value); {
+		copied++
+	}
+	if err := it.Err(); err != nil {
+		return err
+	}
+	if copied != n {
+		return fmt.Errorf("%d entries copied, the old map holds %d", copied, n)
+	}
+	return nil
+}
+
+// replacePin pins m at dir/name in one rename, so the path never lacks a map.
+func replacePin(dir, name string, m *ebpf.Map) error {
+	path := filepath.Join(dir, name)
+	tmp := path + "_new" // bpffs refuses a dot in a name
+	if err := m.Pin(tmp); err != nil {
+		return fmt.Errorf("httpgateway: pin the new %s map: %w", name, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("httpgateway: replace the %s pin: %w", name, err)
+	}
+	return nil
 }
 
 // checkGateway refuses a gateway the programs cannot rewrite to. The zero values are valid.

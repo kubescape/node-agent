@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -429,5 +430,111 @@ func TestCompatTask(t *testing.T) {
 	}
 	if after[rootbarrier.OpUnshareNS] != before[rootbarrier.OpUnshareNS] {
 		t.Error("an ia32 unshare was judged with the x86_64 syscall numbers")
+	}
+}
+
+const syscallHelperEnv = "IG_ROOT_BARRIER_SYSCALL_HELPER"
+
+// syscallProbes are the calls the capable program judges by syscall number.
+// A setup failure panics: its errno must not read as the verdict of the call.
+var syscallProbes = map[string]struct {
+	op   rootbarrier.Op
+	call func(high uintptr) unix.Errno
+}{
+	"unshare": {rootbarrier.OpUnshareNS, func(high uintptr) unix.Errno {
+		_, _, errno := unix.RawSyscall(unix.SYS_UNSHARE|high, unix.CLONE_NEWNS, 0, 0)
+		return errno
+	}},
+	"setns": {rootbarrier.OpSetns, func(high uintptr) unix.Errno {
+		fd, err := unix.Open("/proc/thread-self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			panic(err)
+		}
+		// setns refuses a mount namespace for a thread that shares its
+		// fs_struct.
+		if err := unix.Unshare(unix.CLONE_FS); err != nil {
+			panic(err)
+		}
+		_, _, errno := unix.RawSyscall(unix.SYS_SETNS|high, uintptr(fd), unix.CLONE_NEWNS, 0)
+		return errno
+	}},
+	"fsopen": {rootbarrier.OpNewMount, func(high uintptr) unix.Errno {
+		name := []byte("tmpfs\x00")
+		_, _, errno := unix.RawSyscall(unix.SYS_FSOPEN|high, uintptr(unsafe.Pointer(&name[0])), 0, 0)
+		return errno
+	}},
+}
+
+// TestSyscallHelper is run by TestSyscallNumberHighBits, as a process in the
+// cgroup under test. It prints the errno of one probe.
+func TestSyscallHelper(t *testing.T) {
+	name, high, ok := strings.Cut(os.Getenv(syscallHelperEnv), ",")
+	if !ok {
+		t.Skip("helper process of TestSyscallNumberHighBits")
+	}
+	runtime.LockOSThread() // never unlocked: the thread ends with its namespaces
+	var bits uintptr
+	if high == "1" {
+		bits = 1 << 32
+	}
+	fmt.Printf("errno=%d\n", int(syscallProbes[name].call(bits)))
+}
+
+// The kernel ignores bits 32 to 63 of an x86_64 syscall number, so a call
+// with such a bit set gets the same verdict as the plain call: denied for a
+// covered task, and allowed and counted for an Audit fault.
+func TestSyscallNumberHighBits(t *testing.T) {
+	optIn(t)
+	if runtime.GOARCH != "amd64" {
+		t.Skip("only x86_64 keeps the upper half of the syscall number")
+	}
+	collection := load(t, compile(t, "testdata/barrier.bpf.c"))
+	attach(t, collection, programs(rootbarrier.Hooks)...)
+	cgroup := coverCgroup(t, collection)
+	var st unix.Stat_t
+	if err := unix.Stat(cgroup, &st); err != nil {
+		t.Fatal(err)
+	}
+	denials := func(op rootbarrier.Op) uint64 {
+		counts, err := rootbarrier.Denials(collection.Maps[rootbarrier.CountersMap])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return counts[op]
+	}
+	allowedFaults := func(rootbarrier.Op) uint64 {
+		counts, err := rootbarrier.Faults(collection.Maps[rootbarrier.FaultsMap])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return counts[rootbarrier.FaultAllowed]
+	}
+	for _, mode := range []struct {
+		name     string
+		coverage uint32
+		count    func(rootbarrier.Op) uint64
+		errno    unix.Errno
+	}{{"strict", 1, denials, unix.EPERM}, {"audit fault", 3, allowedFaults, 0}} {
+		if err := collection.Maps["covered_cgroups"].Put(st.Ino, mode.coverage); err != nil {
+			t.Fatal(err)
+		}
+		for name, probe := range syscallProbes {
+			for _, high := range []int{0, 1} {
+				t.Run(fmt.Sprintf("%s/%s/high=%d", mode.name, name, high), func(t *testing.T) {
+					before := mode.count(probe.op)
+					script := fmt.Sprintf("echo $$ > %s/cgroup.procs && exec env %s=%s,%d %s -test.run=^TestSyscallHelper$", cgroup, syscallHelperEnv, name, high, os.Args[0])
+					out, err := exec.Command("sh", "-c", script).CombinedOutput()
+					if err != nil {
+						t.Fatalf("helper: %v: %s", err, out)
+					}
+					if want := fmt.Sprintf("errno=%d\n", int(mode.errno)); !strings.Contains(string(out), want) {
+						t.Errorf("got %q, want %q", out, want)
+					}
+					if mode.count(probe.op) == before {
+						t.Error("the barrier did not count the call")
+					}
+				})
+			}
+		}
 	}
 }

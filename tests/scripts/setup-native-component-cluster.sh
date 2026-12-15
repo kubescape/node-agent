@@ -25,6 +25,8 @@ if sudo test -e /etc/kubernetes/admin.conf || sudo test -d /var/lib/minikube; th
   echo "Existing Kubernetes/minikube state found; refusing native setup." >&2
   exit 1
 fi
+kubernetes_version=v1.35.0
+minikube_home=/root/.minikube
 command -v containerd >/dev/null
 command -v docker >/dev/null
 timeout 15s sudo systemctl is-active containerd
@@ -37,7 +39,7 @@ cleanup() {
     echo "Native cluster setup failed; recent runtime/kubelet diagnostics:" >&2
     timeout --kill-after=1s 10s sudo journalctl -u containerd -u kubelet \
       --no-pager -n 80 >&2 || true
-    timeout --kill-after=1s 10s sudo /usr/local/bin/minikube status >&2 || true
+    timeout --kill-after=1s 10s sudo env MINIKUBE_HOME="$minikube_home" /usr/local/bin/minikube status >&2 || true
   fi
   if [[ -n "${fixture_id:-}" ]]; then
     timeout --kill-after=1s 10s docker rm --force "$fixture_id" >/dev/null 2>&1 || true
@@ -70,10 +72,14 @@ download https://github.com/containernetworking/plugins/releases/download/v1.8.0
   cni.tgz ab3bda535f9d90766cccc90d3dddb5482003dd744d7f22bcf98186bf8eea8be6
 download https://github.com/kubernetes-sigs/cri-tools/releases/download/v1.35.0/crictl-v1.35.0-linux-amd64.tar.gz \
   crictl.tgz 2e141e5b22cb189c40365a11807d69b76b9b3caced89fac2f4ec879408ce2177
-"${curl_get[@]}" https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl.sha256 -o "$work/kubectl.sha256"
-download https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl \
-  kubectl "$(cat "$work/kubectl.sha256")"
+kubectl_url="https://dl.k8s.io/release/$kubernetes_version/bin/linux/amd64/kubectl"
+"${curl_get[@]}" "$kubectl_url.sha256" -o "$work/kubectl.sha256"
+download "$kubectl_url" kubectl "$(cat "$work/kubectl.sha256")"
 sudo install -m 0755 "$work/minikube" "$work/kubectl" /usr/local/bin/
+# Minikube v1.38.1 also downloads kubectl for the control plane unless its
+# binary cache is populated. Reuse the same checksum-verified executable.
+# https://github.com/kubernetes/minikube/blob/v1.38.1/pkg/minikube/download/binary.go
+sudo install -D -m 0755 "$work/kubectl" "$minikube_home/cache/linux/amd64/$kubernetes_version/kubectl"
 sudo mkdir -p /opt/cni/bin
 sudo tar -xzf "$work/cni.tgz" -C /opt/cni/bin
 sudo tar -xzf "$work/crictl.tgz" -C /usr/local/bin crictl
@@ -89,8 +95,8 @@ timeout --kill-after=5s 30s sudo systemctl restart containerd
 
 # The none driver keeps other runtimes enabled. Minikube configures systemd
 # cgroups and bridge CNI; do not use the nested Docker driver here.
-timeout --kill-after=15s 10m sudo /usr/local/bin/minikube start \
-  --driver=none --container-runtime=containerd --kubernetes-version=v1.35.0 \
+timeout --kill-after=15s 10m sudo env MINIKUBE_HOME="$minikube_home" /usr/local/bin/minikube start \
+  --driver=none --container-runtime=containerd --kubernetes-version="$kubernetes_version" \
   --cri-socket=/run/containerd/containerd.sock --force-systemd \
   --wait=all --wait-timeout=5m
 export KUBECONFIG="$work/kubeconfig"

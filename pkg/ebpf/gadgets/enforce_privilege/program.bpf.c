@@ -206,7 +206,8 @@ static __always_inline long current_syscall_nr(void)
 #if defined(__TARGET_ARCH_arm64)
 	return BPF_CORE_READ(regs, syscallno);
 #elif defined(__TARGET_ARCH_x86)
-	return BPF_CORE_READ(regs, orig_ax);
+	// The kernel dispatches on the low 32 bits only (syscall_get_nr).
+	return (int)BPF_CORE_READ(regs, orig_ax);
 #else
 #error "unsupported architecture"
 #endif

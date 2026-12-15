@@ -145,6 +145,7 @@ struct {
 	__uint(max_entries, 16384);
 	__type(key, __u64);
 	__type(value, struct binding);
+	__uint(map_flags, BPF_F_RDONLY_PROG); // as in redirect.bpf.c
 } bindings SEC(".maps");
 
 struct {
