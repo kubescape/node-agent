@@ -539,6 +539,21 @@ var emptyMntnsProbes = map[string]struct {
 	}},
 }
 
+// kernelHas reports whether the running kernel is Linux major.minor or newer.
+func kernelHas(t *testing.T, major, minor int) bool {
+	t.Helper()
+	var uts unix.Utsname
+	if err := unix.Uname(&uts); err != nil {
+		t.Fatal(err)
+	}
+	release := unix.ByteSliceToString(uts.Release[:])
+	var maj, min int
+	if _, err := fmt.Sscanf(release, "%d.%d", &maj, &min); err != nil {
+		t.Fatalf("kernel release %q: %v", release, err)
+	}
+	return maj > major || maj == major && min >= minor
+}
+
 // TestSyscallHelper is run by TestSyscallNumberHighBits and TestEmptyMntns, as
 // a process in the cgroup under test. It prints the errno of one probe.
 func TestSyscallHelper(t *testing.T) {
@@ -619,7 +634,8 @@ func TestSyscallNumberHighBits(t *testing.T) {
 
 // An empty mount namespace (Linux 7.1) is a new mount namespace: denied for a
 // covered task, and allowed and counted for an Audit fault. An older kernel
-// refuses the flags before any hook runs, so the barrier counts nothing.
+// refuses the flags before any hook runs, so the barrier counts nothing. A
+// kernel whose release has a flag must accept it.
 func TestEmptyMntns(t *testing.T) {
 	optIn(t)
 	collection := load(t, compile(t, "testdata/barrier.bpf.c"))
@@ -668,7 +684,11 @@ func TestEmptyMntns(t *testing.T) {
 			t.Run(mode.name+"/"+name, func(t *testing.T) {
 				// The root cgroup is not covered: the kernel's own answer.
 				want := probe(t, "/sys/fs/cgroup", name)
-				if want != 0 && (want != unix.EINVAL || name == "clone-parent-settid") {
+				since := 1 // Linux 7.1
+				if name == "open-tree-namespace" {
+					since = 0
+				}
+				if want != 0 && (want != unix.EINVAL || name == "clone-parent-settid" || kernelHas(t, 7, since)) {
 					t.Fatalf("outside the covered cgroup: errno %d", want)
 				}
 				var wantDenied, wantAllowed uint64
