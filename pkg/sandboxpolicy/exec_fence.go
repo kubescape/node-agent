@@ -130,7 +130,10 @@ type ExecKeepsAuditError struct {
 	Err error
 	// Denied: the fence child is Strict and bound to no route, so the fence
 	// denies every exec in the container whatever its route is.
-	Denied      bool
+	Denied bool
+	// Unknown: the fence child could not be read, so the fence may deny
+	// every exec: no kept Audit route is claimed.
+	Unknown     bool
 	unconfirmed bool
 	// history: the node can switch a running container to Strict, and the
 	// controller refused it before the census because IG's census found
@@ -153,6 +156,12 @@ func (e *ExecKeepsAuditError) Error() string {
 	}
 	return ErrExecKeepsAudit.Error() + ": " + e.Err.Error()
 }
+
+// routeUnconfirmed: nothing establishes that the Audit route serves.
+func (e *ExecKeepsAuditError) routeUnconfirmed() bool {
+	return e.unconfirmed || e.Denied || e.Unknown
+}
+
 func (e *ExecKeepsAuditError) Unwrap() []error {
 	if e.Err == nil {
 		return []error{ErrExecKeepsAudit}
@@ -165,11 +174,14 @@ const keepsAuditMessage = "Audit to Strict not applied to a running container: i
 // keepsAuditDeniedMessage: ExecKeepsAuditError.Denied (count).
 const keepsAuditDeniedMessage = "Audit to Strict not applied to %d running container(s) whose Audit exec route is not confirmed: the exec restart fence denies every exec in them until that route is confirmed (retried at each refresh) or they restart"
 
+// keepsAuditChildUnknownMessage: ExecKeepsAuditError.Unknown (count).
+const keepsAuditChildUnknownMessage = "Audit to Strict not applied to %d running container(s) whose exec restart fence child could not be read: their exec protection is not confirmed (the fence may deny every exec in them), retried at each refresh"
+
 const keepsAuditUnconfirmedMessage = "Audit to Strict not applied to a running container whose Audit exec route is not confirmed (it failed its health check, or this agent never committed one): its exec protection is not confirmed until it restarts"
 
 // countKeepsAudit counts every distinct ExecKeepsAuditError in err (a
 // policy's failures joined over all its bindings): kept Audit routes, and
-// unconfirmed ones (disownKeepsAudit, or Denied).
+// unconfirmed ones (routeUnconfirmed).
 func countKeepsAudit(err error) (kept, unconfirmed int) {
 	seen := map[*ExecKeepsAuditError]bool{}
 	var walk func(error)
@@ -190,7 +202,7 @@ func countKeepsAudit(err error) (kept, unconfirmed int) {
 	}
 	walk(err)
 	for e := range seen {
-		unconfirmedRoute := e.unconfirmed || e.Denied
+		unconfirmedRoute := e.routeUnconfirmed()
 		if e.rollback || e.historyUnread && !unconfirmedRoute {
 			continue // the switch state (ExecModeSwitching) states it
 		}
@@ -226,13 +238,15 @@ func keepsAuditStatus(err error) string {
 		walk(errors.Unwrap(e))
 	}
 	walk(err)
-	kept, unconfirmed, tainted, unread, denied := 0, 0, 0, 0, 0
+	kept, unconfirmed, tainted, unread, denied, unknown := 0, 0, 0, 0, 0, 0
 	var history ExecStrictCensus
 	for e := range seen {
 		switch {
 		case e.rollback:
 		case e.Denied:
 			denied++
+		case e.Unknown:
+			unknown++
 		case e.unconfirmed:
 			unconfirmed++
 		case e.history != nil:
@@ -247,6 +261,9 @@ func keepsAuditStatus(err error) string {
 	parts := []string{}
 	if denied > 0 {
 		parts = append(parts, fmt.Sprintf(keepsAuditDeniedMessage, denied))
+	}
+	if unknown > 0 {
+		parts = append(parts, fmt.Sprintf(keepsAuditChildUnknownMessage, unknown))
 	}
 	if tainted > 0 {
 		parts = append(parts, fmt.Sprintf(keepsAuditHistoryMessage, tainted, history))
@@ -363,7 +380,7 @@ func keepsAuditOnly(err error) bool {
 		case nil:
 			return true
 		case *ExecKeepsAuditError:
-			kept := !u.unconfirmed && !u.Denied
+			kept := !u.routeUnconfirmed()
 			found = found || kept
 			return kept
 		case interface{ Unwrap() []error }:

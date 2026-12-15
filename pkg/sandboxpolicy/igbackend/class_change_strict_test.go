@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
@@ -226,4 +227,36 @@ func TestAttestCommittedAuditNamesWithdrawal(t *testing.T) {
 			t.Fatalf("census read %v: %v, want terminal %v", tc.read, err, tc.want)
 		}
 	}
+}
+
+// PR 1297 review: the withdrawal read after an attestation that ran into the
+// caller's deadline never waits for the instance, which a native update holds
+// for its whole publication.
+func TestAttestCommittedAuditWithdrawalReadBounded(t *testing.T) {
+	f, _ := switchFixture(t, true)
+	if r, err := f.backend.Replace(context.Background(), f.binding, auditPlan()); err != nil || !r.Committed {
+		t.Fatalf("Audit publication: %+v %v", r, err)
+	}
+	instance := f.backend.records[key(f.binding)].instance.(*sharedInstance)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.node.sessions[0].status = func(st *fullruntime.SharedBindingStatus) {
+		instance.mu.Lock() // the update, for longer than the deadline
+		cancel()
+		st.Fault = errors.New("route slot 1 is not last-good")
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.backend.AttestCommittedAuditGeneration(ctx, f.binding)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("attested a faulted route")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the withdrawal read waited for the instance past the deadline")
+	}
+	instance.mu.Unlock()
 }

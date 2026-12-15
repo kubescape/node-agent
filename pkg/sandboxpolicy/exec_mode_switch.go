@@ -1071,6 +1071,17 @@ func (sw execSwitch) unreportedState() *execModeSwitchState {
 	return nil
 }
 
+// holdRefusal is err, the refusal of a held binding's switch, or, while sw's
+// rollback is pending, the rollback's state alone: the Strict child (it may
+// deny every exec) serves the container, not the held allow-all route, and a
+// second part with the history would cut that from the status.
+func (sw execSwitch) holdRefusal(err error) error {
+	if state, ok := err.(*execModeSwitchState); ok && state.route == routeHeld && sw.rollbackPending {
+		return sw.rollbackState()
+	}
+	return err
+}
+
 // rollbackState is the status state of sw's pending rollback.
 func (sw execSwitch) rollbackState() *execModeSwitchState {
 	return &execModeSwitchState{reason: sw.rollbackReason(), toStrict: true, route: sw.rollbackRoute(), cause: sw.rollbackCause}
@@ -1275,7 +1286,9 @@ type execStrictReleaseFence interface {
 // rollback can never attest (unbound, or the binding ended), no Audit to
 // Strict outcome is unknown (R1: the route may be Strict, so the child
 // stays Strict), and b's plan is Audit or has no exec, with every selected
-// policy read (a failed one may be Strict). Any doubt keeps it Strict.
+// policy read (a failed one may be Strict) and none with exec that is not
+// Audit: an Audit hold's allow-all plan, while a Strict policy waits, is no
+// Audit request. Any doubt keeps it Strict.
 func (c *Controller) strictReleasable(sw execSwitch, b preparedExecBinding) bool {
 	if _, ok := c.options.ExecFence.(execStrictReleaseFence); !ok {
 		return false
@@ -1283,12 +1296,15 @@ func (c *Controller) strictReleasable(sw execSwitch, b preparedExecBinding) bool
 	if !sw.rollbackPending || sw.released || !(sw.rollbackUnbound || sw.rollbackEnded) || sw.unknown {
 		return false
 	}
-	return execPlanAuditOrNone(b)
+	return execPlanAuditOrNone(b) && !slices.ContainsFunc(b.selected, func(p desiredPolicy) bool {
+		return p.hasExec() && (p.err != nil || p.spec.Mode != api.ModeAudit)
+	})
 }
 
 // execPlanAuditOrNone reports whether b's exec plan is Audit only, or has
 // no exec with no selected exec policy, every selected policy read. Any
-// doubt is false.
+// doubt is false. It is the class the census republishes an Off child in (a
+// hold's plan included), not what the selected policies ask for.
 func execPlanAuditOrNone(b preparedExecBinding) bool {
 	if b.err != nil {
 		return false

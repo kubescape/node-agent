@@ -711,7 +711,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   an unknown outcome is Unknown too (gauge `unknown`), whatever was read
   before that switch. When IG's own census at the commit
   refuses the switch, its counts replace the read made before the
-  publication (False, counted by the gauge), also for a reconcile between
+  publication (False, counted by the gauge as ineligible; an unstamped
+  census with nothing else counted is Unknown, gauge `unknown`), also for a reconcile between
   refreshes: until the next refresh reads IG again, none reports the older
   clean read or tries the switch again. A census with IG's sticky
   history is read once per route incarnation and kept (it never becomes
@@ -1172,6 +1173,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   publication for the container any more (`ExecBindingTerminalError`) and
   its child is Strict and unbound, the status says that too ("the exec
   restart fence denies every exec in them until they restart").
+  When the child cannot be read at a refused Strict edit, the status claims
+  no kept Audit policy ("the fence may deny every exec in them").
   **Strict to Audit.** A live child is never weakened from Strict to Audit
   by the census. On a node that supports the live exec mode switch the
   running container is switched in place instead (see
@@ -2268,7 +2271,11 @@ switch after a hold does not judge them again (see
 - **Held bindings.** See [Exec binding hold](#exec-binding-hold): an
   eligible held Audit binding whose policy comes back Strict switches in
   place; an ineligible one keeps the allow-all hold until its deadline
-  (`ExecHoldExpired`). A switch from a held route whose outcome is unknown
+  (`ExecHoldExpired`). While the rollback of an earlier attempt is pending,
+  the fence's Strict child serves the container, not the allow-all route:
+  the status states the rollback (every exec denied now, when the child is
+  unbound) instead of the hold. At the deadline the hold's withdrawal sets
+  that child Off too, as for any ended hold. A switch from a held route whose outcome is unknown
   is resumed with the Strict plan at the next refresh, with no census and
   also past the deadline (the publication is in flight), for at most one
   more grace (`ExecHoldGrace`). Still unknown then, the switch ends
@@ -2315,7 +2322,9 @@ switch after a hold does not judge them again (see
   - **Release of a Strict child after a revert to Audit.** A Strict
     child whose rollback can never attest a committed Audit route
     (refenced, or its route gone) is released when the binding's plan is
-    Audit again, or has no exec. The pinned restartfence has no operation
+    Audit again, or has no exec, and every selected exec policy is Audit: a
+    Strict policy that waits over an Audit hold (the plan is the hold's
+    allow-all Audit one) never releases it. The pinned restartfence has no operation
     that sets a child Audit without an attested generation
     (`CommitClassWeaken` refuses generation 0), so
     `ExecFenceManager.ReleaseStrictChild` refences the child and commits

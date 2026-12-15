@@ -31,6 +31,8 @@ import (
 type rowKernel struct {
 	row  restartfence.PodState
 	live uint64
+	// snapshotErr fails the fence's reads of whether a child is bound.
+	snapshotErr error
 }
 
 func (k *rowKernel) child() *restartfence.ChildState {
@@ -141,6 +143,9 @@ func (k *rowKernel) DeactivateExecScope(restartfence.PodRef) (restartfence.PodRe
 
 func (k *rowKernel) Arm() error { k.live = 0; return nil }
 func (k *rowKernel) Snapshot() (restartfence.Snapshot, error) {
+	if k.snapshotErr != nil {
+		return restartfence.Snapshot{}, k.snapshotErr
+	}
 	return restartfence.Snapshot{LiveIncarnation: k.live, Owner: k.live}, nil
 }
 func (k *rowKernel) Close() error { return nil }
@@ -163,6 +168,9 @@ type routeBackend struct {
 
 	refuse  error // IG refuses the next class change
 	unknown bool  // IG cannot tell the outcome of the next Audit revision
+	// unknownPending: the same, but IG's session is not latched, so a later
+	// publication may commit.
+	unknownPending bool
 	// unknownFirst: the same for the first publication. FullBackend keeps
 	// the record, with no committed plan.
 	unknownFirst, latched bool
@@ -240,6 +248,10 @@ func (r *routeBackend) publish(ctx context.Context, b sandboxpolicy.Binding, pla
 		// Only IG's publish tells, after the guard ran; latched.
 		r.terminal, r.terminalAudit = true, r.audit && audit
 		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: dropped}, &sandboxpolicy.ExecBindingTerminalError{Audit: r.terminalAudit, Err: errWithdrawn}
+	}
+	if r.unknownPending && audit {
+		r.guard.NativeOutcomeUnknown(b)
+		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errors.New("publication outcome unknown")
 	}
 	if r.unknown && audit {
 		// IG latches the session: nothing is published on it again.
@@ -348,8 +360,24 @@ type releaseRig struct {
 	c      *sandboxpolicy.Controller
 	status *capturingStatusWriter
 	held   bool
+	unread bool          // rigFence
+	hold   time.Duration // Options.ExecHoldGrace (0: no exec binding hold)
 	now    time.Time
 	b      sandboxpolicy.Binding
+}
+
+// rigFence fails the read of the child's row in BeforeReplace (unread).
+type rigFence struct {
+	*ExecFenceManager
+	g *releaseRig
+}
+
+func (f rigFence) BeforeReplace(ctx context.Context, b sandboxpolicy.Binding, revision string) error {
+	if f.g.unread {
+		f.g.kernel.snapshotErr = errors.New("row not read")
+		defer func() { f.g.kernel.snapshotErr = nil }()
+	}
+	return f.ExecFenceManager.BeforeReplace(ctx, b, revision)
 }
 
 const (
@@ -360,7 +388,12 @@ const (
 
 func newReleaseRig(t *testing.T, plan string) *releaseRig {
 	t.Helper()
-	g := &releaseRig{t: t, kernel: &rowKernel{}, now: time.Unix(1_800_000_000, 0), b: serviceBinding()}
+	return newHoldRig(t, plan, 0)
+}
+
+func newHoldRig(t *testing.T, plan string, hold time.Duration) *releaseRig {
+	t.Helper()
+	g := &releaseRig{t: t, hold: hold, kernel: &rowKernel{}, now: time.Unix(1_800_000_000, 0), b: serviceBinding()}
 	g.b.CgroupID = 11
 	g.client = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{sandboxpolicy.PolicyGVR: "SandboxPolicyList", sandboxpolicy.ClusterPolicyGVR: "ClusterSandboxPolicyList", sandboxpolicy.ClassesGVR: "SandboxPolicyClassesList"})
 	if _, err := g.client.Resource(sandboxpolicy.PolicyGVR).Namespace("ns").Create(t.Context(), releasePolicy(plan), metav1.CreateOptions{}); err != nil {
@@ -401,7 +434,7 @@ func (g *releaseRig) start() {
 		g.t.Fatal(err)
 	}
 	g.fence, g.routes, g.status = m, routes, &capturingStatusWriter{}
-	g.c, err = sandboxpolicy.NewController(g.client, sections.WithNetwork(networkBackend{}, nil), nil, g.status, sandboxpolicy.Options{Node: api.NodeReference{Name: "node", UID: "node-uid"}, AgentNamespace: "agent", ExecFence: m, Now: func() time.Time { return g.now }})
+	g.c, err = sandboxpolicy.NewController(g.client, sections.WithNetwork(networkBackend{}, nil), nil, g.status, sandboxpolicy.Options{Node: api.NodeReference{Name: "node", UID: "node-uid"}, AgentNamespace: "agent", ExecFence: rigFence{m, g}, ExecHoldGrace: g.hold, Now: func() time.Time { return g.now }})
 	if err != nil {
 		g.t.Fatal(err)
 	}
@@ -483,7 +516,10 @@ type releaseState struct {
 	start    string // the policy at the first census
 	// impossible: why the state has no live route ("" it can).
 	impossible string
-	setup      func(*releaseRig)
+	// hold: the exec policy is removed first, so the setup and the plan
+	// meet an allow-all Audit hold, over a container with Audit history.
+	hold  bool
+	setup func(*releaseRig)
 }
 
 // strengthen fails an Audit to Strict switch after the fence strengthened
@@ -531,6 +567,12 @@ var releaseStates = []releaseState{
 	{name: "strict bound", want: "strict/us", start: cellStrict, setup: func(g *releaseRig) { g.refresh(1) }},
 	{name: "strengthened bound", want: "strict/us", start: cellAudit, setup: strengthen},
 	{name: "strengthened unbound", want: "strict/unbound", start: cellAudit, setup: refenced},
+	{name: "strengthened unbound, held", want: "strict/unbound", start: cellAudit, hold: true, setup: func(g *releaseRig) {
+		g.refresh(1)
+		g.edit(cellNone)
+		refenced(g)
+		g.routes.census = sandboxpolicy.ExecStrictCensus{Tainted: 1}
+	}},
 	{name: "strict dead agent", want: "strict/dead", start: cellStrict, restarts: true},
 	{name: "off never exec", want: "none", start: cellNone, setup: func(g *releaseRig) { g.refresh(1) }},
 	{name: "off released", want: "off/unbound", start: cellAudit, setup: func(g *releaseRig) {
@@ -590,6 +632,9 @@ var releaseStates = []releaseState{
 func (s releaseState) run(t *testing.T, plan string, gone bool, held int) (*releaseRig, string) {
 	t.Helper()
 	g := newReleaseRig(t, s.start)
+	if s.hold {
+		g = newHoldRig(t, s.start, 48*time.Hour)
+	}
 	if s.restarts {
 		g.refresh(2)
 		g.start()
@@ -665,6 +710,12 @@ var releaseCells = map[string]map[string][]releaseCell{
 		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
 		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
 		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
+	},
+	// No exec policy, or an ineligible Strict one: the allow-all hold.
+	"strengthened unbound, held": {
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellStrict: {{"audit/us", "judged", "False/ExecModeSwitchRestartRequired", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
 	},
 	"strict dead agent": {
 		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
@@ -769,6 +820,70 @@ func TestExecFenceReleaseTable(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// PR 1297 review: an Audit hold's allow-all plan is no Audit request. The
+// Strict policy is back and eligible, the fence strengthens the child, IG
+// refuses the publication and the rollback cannot attest; the container then
+// reads Audit history, so the hold stays. The child stays Strict while the
+// Strict policy is selected and the status says what it denies; an edit to
+// Audit releases it.
+func TestExecFenceHeldStrictNeverReleased(t *testing.T) {
+	for _, withdrawn := range []bool{false, true} {
+		for _, unbound := range []bool{false, true} {
+			t.Run(fmt.Sprintf("withdrawn=%v/unbound=%v", withdrawn, unbound), func(t *testing.T) {
+				g := newHoldRig(t, cellAudit, 48*time.Hour)
+				g.refresh(1)
+				g.edit(cellNone)
+				if unbound {
+					refenced(g)
+				} else {
+					strengthen(g)
+				}
+				g.routes.withdrawn = withdrawn
+				g.routes.census = sandboxpolicy.ExecStrictCensus{Tainted: 1}
+				for n := range 4 {
+					g.refresh(1)
+					r := g.ready()
+					if c := g.kernel.child(); c.Mode != restartfence.Strict || r.Status != metav1.ConditionFalse || strings.Contains(r.Message, "held allow-all") {
+						t.Fatalf("refresh %d: child %s, status %s %s: %s", n, g.child(), r.Status, r.Reason, r.Message)
+					}
+					if (withdrawn || unbound) && (!saysDenied(r.Message) || !strings.Contains(r.Message, "restart the container")) {
+						t.Fatalf("refresh %d: child %s, the status does not say what is denied: %s", n, g.child(), r.Message)
+					}
+				}
+				if !withdrawn && !unbound {
+					return // bound over a live route: only its rollback binds it Audit
+				}
+				g.edit(cellAudit)
+				g.refresh(2)
+				if c := g.kernel.child(); c.Mode != restartfence.Audit {
+					t.Fatalf("Audit edit: child %s, want released", g.child())
+				}
+			})
+		}
+	}
+}
+
+// PR 1297 review: a Strict edit over an unbound Strict child (every exec
+// denied) whose binding cannot be read: unknown, never a kept Audit policy.
+func TestExecFenceStrictEditChildUnread(t *testing.T) {
+	g := newReleaseRig(t, cellStrict)
+	adoptedUnreleased(attestFails)(g)
+	g.edit(cellStrict)
+	g.unread = true
+	for range 2 {
+		g.refresh(1)
+		r := g.ready()
+		if !g.denied() || r.Status != metav1.ConditionFalse || strings.Contains(r.Message, "keeps its last-good Audit") || strings.Contains(r.Message, "keep their last-good Audit") || strings.Contains(r.Message, "last-good Audit exec policy enforced") || !strings.Contains(r.Message, "the fence may deny every exec in them") {
+			t.Fatalf("child %s, status %s %s: %s", g.child(), r.Status, r.Reason, r.Message)
+		}
+	}
+	g.unread = false
+	g.refresh(1)
+	if r := g.ready(); !g.denied() || !strings.Contains(r.Message, "denies every exec in them") {
+		t.Fatalf("read again: child %s: %s", g.child(), r.Message)
 	}
 }
 
@@ -896,28 +1011,33 @@ func TestExecFenceHeldCensusThenStrict(t *testing.T) {
 		// An Audit revision of unknown outcome: the route is not proven
 		// Audit, so the child is Strict (R1) and the status says denied,
 		// also after an edit back to Audit.
-		t.Run(fmt.Sprintf("held=%d/unknown", held), func(t *testing.T) {
-			g := start(t)
-			revised := releasePolicy(cellAudit)
-			if err := unstructured.SetNestedField(revised.Object, "allow", "spec", "exec", "default"); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := g.client.Resource(sandboxpolicy.PolicyGVR).Namespace("ns").Update(t.Context(), revised, metav1.UpdateOptions{}); err != nil {
-				t.Fatal(err)
-			}
-			g.routes.unknown = true
-			g.heldRefresh()
-			if !g.fence.native[fenceBindingID(g.b)].maybeAudit {
-				t.Fatal("setup left no unknown outcome")
-			}
-			for _, plan := range []string{cellStrict, cellAudit} {
-				g.edit(plan)
-				for range 3 {
-					g.refresh(1)
-					deniedSaid(t, g)
+		for _, latched := range []bool{true, false} {
+			t.Run(fmt.Sprintf("held=%d/unknown/latched=%v", held, latched), func(t *testing.T) {
+				g := start(t)
+				revised := releasePolicy(cellAudit)
+				if err := unstructured.SetNestedField(revised.Object, "allow", "spec", "exec", "default"); err != nil {
+					t.Fatal(err)
 				}
-			}
-		})
+				if _, err := g.client.Resource(sandboxpolicy.PolicyGVR).Namespace("ns").Update(t.Context(), revised, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				g.routes.unknown, g.routes.unknownPending = latched, !latched
+				g.heldRefresh()
+				if !g.fence.native[fenceBindingID(g.b)].maybeAudit {
+					t.Fatal("setup left no unknown outcome")
+				}
+				// IG takes publications again when it latched nothing: the
+				// fence refuses them over the Strict child before they reach it.
+				g.routes.unknownPending = false
+				for _, plan := range []string{cellStrict, cellAudit} {
+					g.edit(plan)
+					for range 3 {
+						g.refresh(1)
+						deniedSaid(t, g)
+					}
+				}
+			})
+		}
 		// The container re-created in the same pod under a Strict policy:
 		// a new cgroup takes nothing from the old container's Audit custody.
 		t.Run(fmt.Sprintf("held=%d/recreated", held), func(t *testing.T) {

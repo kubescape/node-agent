@@ -1404,7 +1404,7 @@ func (m *ExecFenceManager) BeforeReplace(_ context.Context, b sandboxpolicy.Bind
 	var keepsAudit *sandboxpolicy.ExecKeepsAuditError
 	if v := m.bindings[key]; errors.As(err, &keepsAudit) && v.mode == rf.Strict {
 		bound, readErr := m.strictChildBound(v)
-		keepsAudit.Denied = readErr == nil && !bound
+		keepsAudit.Denied, keepsAudit.Unknown = readErr == nil && !bound, readErr != nil
 	}
 	return err
 }

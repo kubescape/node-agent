@@ -353,8 +353,15 @@ func (b *FullBackend) AttestCommittedAuditGeneration(ctx context.Context, bindin
 	// attest checks the revision again under the record lock.
 	generation, err := b.attest(ctx, binding, revision, true)
 	if err != nil && instance != nil {
-		if withdrawn := instance.withdrawn(ctx); withdrawn != nil {
-			err = errors.Join(err, terminalBindingError(withdrawn))
+		// Under the record lock, which waits no longer than ctx: a native
+		// update holds the instance's and the session's locks for its whole
+		// publication. Not locked in time: the next attempt reads it.
+		if r, _, lockErr := b.lockRecord(ctx, binding, false); lockErr == nil && r != nil {
+			withdrawn := instance.withdrawn(ctx)
+			b.unlockRecord(key(binding), r)
+			if withdrawn != nil {
+				err = errors.Join(err, terminalBindingError(withdrawn))
+			}
 		}
 	}
 	return generation, err

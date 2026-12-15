@@ -1744,6 +1744,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		if current.holdRefusal != nil {
 			// The policy's exec is not applied to this container until it
 			// restarts (its held route is withdrawn or being withdrawn).
+			current.holdRefusal = c.execSwitches[key].holdRefusal(current.holdRefusal)
 			failures = append(failures, current.holdRefusal)
 			for _, p := range selected {
 				if p.hasExec() {

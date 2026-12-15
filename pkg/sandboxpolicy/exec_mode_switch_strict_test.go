@@ -1359,6 +1359,24 @@ func TestExecModeSwitchStrictChildNotReleased(t *testing.T) {
 		}
 	})
 	for _, ended := range []bool{false, true} {
+		// PR 1297 review: an Audit hold's allow-all plan, with a Strict
+		// policy selected and waiting.
+		t.Run(fmt.Sprintf("Strict selected over an Audit hold ended=%v", ended), func(t *testing.T) {
+			c, routes, fence, _, _, b := heldAuditSetup(t)
+			key := bindingKey(b)
+			f := &releaseFence{strictFence: fence, off: map[string]bool{}, released: map[string]bool{}}
+			c.options.ExecFence = f
+			fence.strict[key] = true
+			fence.rollbackFails, fence.rollbackErr = 100, fmt.Errorf("%w: route not protected", ErrExecFenceChildUnbound)
+			c.execSwitches = map[string]execSwitch{key: {toStrict: true, rollbackPending: true, rollbackUnbound: !ended, rollbackEnded: ended, rollbackNext: time.Now().Add(time.Hour), rollbackCause: "cannot attest"}}
+			routes.census = ExecStrictCensus{Untracked: 1}
+			for range 3 {
+				_ = c.Refresh(t.Context(), discover(b))
+			}
+			if f.releases != 0 || !fence.strict[key] || !c.execSwitches[key].rollbackPending {
+				t.Fatalf("releases %d strict %v state %+v, want kept Strict", f.releases, fence.strict[key], c.execSwitches[key])
+			}
+		})
 		t.Run(fmt.Sprintf("release fails ended=%v", ended), func(t *testing.T) {
 			s, f, key := releaseSetup(t, ended)
 			f.releaseErr = errors.New("fence row busy")
