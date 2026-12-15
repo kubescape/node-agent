@@ -58,6 +58,7 @@ func TestLoadConfig(t *testing.T) {
 				},
 				HostSBOMRescanInterval:         24 * time.Hour,
 				HostSbomOffloadEnabled:         true,
+				NestedContainersEnabled:        true,
 				MaxSniffingTime:                24 * time.Hour,
 				UpdateDataPeriod:               10 * time.Minute,
 				NodeProfileInterval:            1 * time.Minute,
@@ -1158,8 +1159,8 @@ func TestLoadConfig_NestedContainersEnabled(t *testing.T) {
 		json string
 		want bool
 	}{
-		{"off by default", `{}`, false},
-		{"explicit", `{"nestedContainersEnabled":true}`, true},
+		{"on by default", `{}`, true},
+		{"turned off", `{"nestedContainersEnabled":false}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			viper.Reset()

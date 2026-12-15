@@ -521,7 +521,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("seccompProfileBackend", "storage") // "storage" or "crd"
 	viper.SetDefault("containerEolNotificationBuffer", 100)
 	viper.SetDefault("hostMonitoringEnabled", false)
-	viper.SetDefault("nestedContainersEnabled", false)
+	viper.SetDefault("nestedContainersEnabled", true)
 	// HostSBOMRescanInterval is how often the host's root-filesystem SBOM is
 	// regenerated. It is scoped exclusively to the host SBOM lifecycle (see
 	// pkg/sbommanager/v1/host_sbom.go): the container SBOM path stays one-shot

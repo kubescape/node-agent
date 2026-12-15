@@ -1,8 +1,8 @@
 # Nested containers
 
-With `nestedContainersEnabled: true`, node-agent keeps the events of containers
-that are started inside a monitored container, for example by a Docker daemon
-that runs in a pod (Docker-in-Docker). The default is `false`.
+node-agent keeps the events of containers that are started inside a monitored
+container, for example by a Docker daemon that runs in a pod (Docker-in-Docker).
+This is on by default. `nestedContainersEnabled: false` turns it off.
 
 ## What it does
 
