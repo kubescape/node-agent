@@ -1,3 +1,5 @@
+//go:build linux
+
 package sandboxpolicy
 
 import (
@@ -18,10 +20,6 @@ import (
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
 	"github.com/kubescape/node-agent/pkg/utils"
 )
-
-// FileWriteActivityAnnotation switches on file-write activity for the
-// containers a policy selects. Only the value "true" switches it on.
-const FileWriteActivityAnnotation = "kubescape.io/file-write-activity"
 
 // File-write activity operations. The open tracer sees opens only: a
 // successful O_CREAT|O_EXCL open always made a new file; every other write
