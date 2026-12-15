@@ -92,12 +92,12 @@ func TestSandboxGatewayDeprecatedKeyValidation(t *testing.T) {
 func TestSandboxGatewayKeys(t *testing.T) {
 	cfg, err := loadGatewayConfig(t, `{"kubernetesMode": true, "sandboxPolicyEnabled": true, "sandboxPolicyContainerdSocket": "/run/containerd/containerd.sock",
 		"sandboxPolicyGatewayEnabled": true, "sandboxPolicyGatewayListenPort": 28443, "sandboxPolicyGatewayHealthPort": 28444,
-		"sandboxPolicyGatewayLookupSocket": "/run/other/lookup.sock", "sandboxPolicyGatewayTrustNamespace": "kubescape",
+		"sandboxPolicyGatewayLookupSocket": "/run/other/lookup.sock", "sandboxPolicyGatewayProcessorGID": 65532, "sandboxPolicyGatewayTrustNamespace": "kubescape",
 		"sandboxPolicyGatewayProxyDeniedCIDRs": ["169.254.169.254", "100.64.0.0/10"], "sandboxPolicyGatewayIPv6": true,
 		"sandboxPolicyGatewayProbeInterval": "1s", "sandboxPolicyGatewayProbeTimeout": "800ms", "sandboxPolicyGatewayHealthyFor": "30s", "sandboxPolicyGatewayCertificateMargin": "10m"}`)
 	require.NoError(t, err)
 	assert.Equal(t, SandboxPolicyGatewayConfig{
-		Enabled: true, ListenPort: 28443, HealthPort: 28444, LookupSocket: "/run/other/lookup.sock", TrustNamespace: "kubescape",
+		Enabled: true, ListenPort: 28443, HealthPort: 28444, LookupSocket: "/run/other/lookup.sock", ProcessorGID: 65532, TrustNamespace: "kubescape",
 		ProxyDeniedCIDRs: []string{"169.254.169.254", "100.64.0.0/10"}, ExemptCIDRs: []string{}, IPv6: true,
 		ProbeInterval: time.Second, ProbeTimeout: 800 * time.Millisecond, HealthyFor: 30 * time.Second, CertificateMargin: 10 * time.Minute,
 		ProxyPodSelector: "app.kubernetes.io/component=sandbox-gateway", ProxyAllowedDestinations: []string{},
@@ -122,6 +122,8 @@ func TestSandboxGatewayRefusals(t *testing.T) {
 		"needs the sandbox policy feature": {`{"sandboxPolicyGatewayEnabled": true}`, "requires sandboxPolicyEnabled"},
 		"port":                             {`{` + base + `, "sandboxPolicyGatewayListenPort": 0}`, "sandboxPolicyGatewayListenPort"},
 		"socket path":                      {`{` + base + `, "sandboxPolicyGatewayLookupSocket": "run/lookup.sock"}`, "sandboxPolicyGatewayLookupSocket"},
+		"negative processor group":         {`{` + base + `, "sandboxPolicyGatewayProcessorGID": -1}`, "sandboxPolicyGatewayProcessorGID"},
+		"processor group too large":        {`{` + base + `, "sandboxPolicyGatewayProcessorGID": 2147483648}`, "sandboxPolicyGatewayProcessorGID"},
 		"timer":                            {`{` + base + `, "sandboxPolicyGatewayHealthyFor": "0s"}`, "sandboxPolicyGatewayHealthyFor"},
 		"exempt range":                     {`{` + base + `, "sandboxPolicyGatewayExemptCIDRs": ["10.0.0.0/33"]}`, "is not a CIDR"},
 		"proxy denied range":               {`{` + base + `, "sandboxPolicyGatewayProxyDeniedCIDRs": ["10.0.0.0/33"]}`, "sandboxPolicyGatewayProxyDeniedCIDRs"},

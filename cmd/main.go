@@ -67,7 +67,6 @@ import (
 	"github.com/kubescape/node-agent/pkg/rulemanager/ruleswatcher"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	sandboxdns "github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
-	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 	sandboxintegration "github.com/kubescape/node-agent/pkg/sandboxpolicy/integration"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/retirement"
@@ -84,7 +83,6 @@ import (
 	"github.com/kubescape/node-agent/pkg/watcher/seccompprofilewatcher"
 	goruntime "go.opentelemetry.io/contrib/instrumentation/runtime"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/rest"
 )
 
@@ -636,7 +634,7 @@ func main() {
 				ContainerdSocket:             cfg.SandboxPolicyContainerdSocket, ControlRoot: cfg.SandboxPolicyControlRoot, MaxOwners: cfg.SandboxPolicyMaxOwners,
 				Engine:        cfg.SandboxPolicyEngine,
 				ExecHoldGrace: cfg.SandboxPolicyExecHoldGrace,
-				Gateway:       sandboxGatewayOptions(cfg.SandboxPolicyGateway, dnsAnswers),
+				Gateway:       sandboxintegration.GatewayOptionsFromConfig(cfg.SandboxPolicyGateway, dnsAnswers),
 				FileWriteActivity: sandboxpolicy.FileWriteActivityLimits{
 					MaxPathsPerContainer: cfg.SandboxPolicyFileWriteActivity.MaxPathsPerContainerHour,
 					MaxFilesPerDirectory: cfg.SandboxPolicyFileWriteActivity.MaxFilesPerDirectory,
@@ -887,26 +885,4 @@ func newPprofServer(addr string) *http.Server {
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-}
-
-// sandboxGatewayOptions turns the validated gateway keys into the service's
-// options.
-func sandboxGatewayOptions(g config.SandboxPolicyGatewayConfig, answers *sandboxdns.Hook) sandboxintegration.GatewayOptions {
-	out := sandboxintegration.GatewayOptions{
-		Enabled: g.Enabled, ListenPort: g.ListenPort, HealthPort: g.HealthPort, LookupSocket: g.LookupSocket, TrustNamespace: g.TrustNamespace,
-		ProxyDeniedCIDRs: g.ProxyDeniedCIDRs, IPv6: g.IPv6, DNSAnswers: answers,
-		Gate: httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
-	}
-	out.ProxyNamespace = g.ProxyNamespace
-	out.NetNSUpstream, out.NetNSLinkDir = g.NetnsUpstream, g.NetnsLinkDir
-	// Validated at load; a selector that does not parse matches nothing.
-	if sel, err := labels.Parse(g.ProxyPodSelector); err == nil && !sel.Empty() {
-		out.ProxySelector = sel
-	}
-	for _, d := range g.ProxyAllowedDestinations {
-		if a, err := httpgateway.ParseProxyAllow(d); err == nil { // validated at load
-			out.ProxyAllow = append(out.ProxyAllow, a)
-		}
-	}
-	return out
 }

@@ -34,6 +34,8 @@ type GatewayOptions struct {
 	ListenPort, HealthPort int
 	// LookupSocket is the path of the workload lookup socket.
 	LookupSocket string
+	// ProcessorGID may read the conns and bindings pins and use the lookup socket (0: root only).
+	ProcessorGID int
 	// TrustNamespace holds the rotation ConfigMap ("": the agent's namespace).
 	TrustNamespace string
 	// ProxyDeniedCIDRs are added to the ranges the gateway's own pods may not reach.
@@ -57,6 +59,9 @@ const namedNetNSDir = "/var/run/netns"
 
 // gatewayPinDir is the directory of the redirect's pins under the pin root.
 const gatewayPinDir = "http"
+
+// migrateReqSysctl is net.ipv4.tcp_migrate_req below /proc.
+const migrateReqSysctl = "sys/net/ipv4/tcp_migrate_req"
 
 // gatewayContainer is a running container, as the gateway binding needs it.
 type gatewayContainer struct {
@@ -315,6 +320,10 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 			return err
 		}
 	}
+	// The gateway pod holds no capability to set it: queued connections move to the next Envoy on an upgrade.
+	if err := httpgateway.SetNetNSSysctl(filepath.Join(host.HostProcFs, "1", "ns", "net"), filepath.Join(host.HostProcFs, migrateReqSysctl), "1"); err != nil {
+		s.report(fmt.Errorf("sandbox gateway: net.ipv4.tcp_migrate_req=1 not set on the node (Linux 5.14 or later), so gateway upgrades reset queued connections: %w", err))
+	}
 	manager, err := httpgateway.StartManager(ctx, httpgateway.ManagerOptions{
 		PinDir:       filepath.Join(root, gatewayPinDir),
 		CgroupRoot:   filepath.Join(host.HostRoot, "sys/fs/cgroup"),
@@ -324,6 +333,7 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		HealthURL:    "http://" + netip.AddrPortFrom(addr, uint16(o.HealthPort)).String(),
 		Gate:         o.Gate,
 		LookupSocket: o.LookupSocket,
+		ProcessorGID: o.ProcessorGID,
 		Pods:         func(ctx context.Context) ([]httpgateway.Pod, error) { return s.gatewayPods(ctx, proxy) },
 		Proxy:        proxy.spec,
 		Skips:        s.meshProxyCgroups,

@@ -102,11 +102,14 @@ struct config {
 	__u32 gateway_ip6[4]; // network order; all 0: real IPv6 is refused
 };
 
+// Read-only to every program: the gateway's processor holds a read-only fd, and a program it could load (with
+// CAP_BPF, or unprivileged BPF on) could otherwise write through that fd. Only node-agent writes it, by syscall.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 16384);
 	__type(key, __u64);
 	__type(value, struct binding);
+	__uint(map_flags, BPF_F_RDONLY_PROG);
 } bindings SEC(".maps");
 
 struct {

@@ -287,9 +287,18 @@ objects that cover the pod, sorted by UID; the answer does not carry their
 rules. The answers come from the reconciler's last `Apply`, so a pod that a
 policy selects but that is not bound answers 404.
 
-`ServeLookup` creates the socket with mode 0660 and removes it on shutdown. A
+`ServeLookup` creates the socket with mode 0660 and removes it on shutdown.
+Its group is `sandboxPolicyGatewayProcessorGID` (the gateway processor's
+group; 0 is node-agent's own, set explicitly so that a setgid directory's
+group is not kept), set through a descriptor opened without
+following symlinks, and only on a socket node-agent owns with one link: the
+socket's directory belongs to the gateway, which could otherwise swap in a
+symlink or a hard link to another file. A
 socket file left by an earlier process is replaced; any other file at that
-path is an error and is left alone. The manager creates the socket before it
+path is an error and is left alone. A directory that exists is left alone
+(the chart's gateway owns it); one node-agent creates is node-agent's, with
+the same group and mode 0710 (0700 for group 0), so the processor's group can
+reach the socket. The manager creates the socket before it
 binds any pod, and does not start without it. While node-agent is down the socket does
 not answer, and the processor serves from its cache.
 
@@ -320,8 +329,12 @@ version pinned at another cgroup (the cgroup root) are replaced: the new link
 is attached first, then the old one is detached, so there is no moment with
 neither. A connection made in the microseconds both run can lose its
 original destination and be reset by the gateway. A pinned map whose definition changed (the
-`cfg` and `stats` maps of an earlier version) is replaced by an empty one, and
-the `ai_dsts` and `exempt` pins of an earlier version are removed.
+`cfg` and `stats` maps of an earlier version) is replaced by an empty one, except
+`bindings`: its entries are copied into the new map and checked before any link
+gets the new programs, and the new map then replaces the pin in one rename, so a
+bound pod stays redirected while the first reconcile waits for the gateway. If
+the copy fails, the load fails and the old programs and map keep enforcing. The
+`ai_dsts` and `exempt` pins of an earlier version are removed.
 
 ### Node status
 
@@ -351,6 +364,8 @@ and gate values as they were. On start the manager adopts them:
 - a pod whose cgroup is already bound keeps its binding id, and the socket
   kill does not run for it again;
 - the first health probe goes out at once;
+- bindings pinned by an earlier version whose map definition changed are
+  copied into the new map before the links switch (see "How node-agent runs it");
 - until the gateway has answered with its root fingerprint, no pod is newly
   bound and no bound pod is unbound.
 
@@ -596,14 +611,50 @@ cgroup is gone it is skipped, so it does not hold back the release of other
 stale links.
 
 **Capabilities.** The limit sits on the cgroup socket hooks. Raw and packet
-sockets skip them, and with `CAP_BPF` or `CAP_SYS_ADMIN` a process can detach
-the links. Every container of the gateway pod (init and ephemeral ones too)
-must therefore drop ALL capabilities and add none of these back. node-agent
-still attaches the limit to a pod that does not, but the gate counts the
-gateway as down while any container could hold one of them: a privileged
-container holds all; `NET_RAW` is in the runtime's default set, so it is held
-unless dropped (by name or `ALL`); `BPF` and `SYS_ADMIN` are not, so they are
-held only when added (by name or `ALL`).
+sockets skip them, with `CAP_BPF` or `CAP_SYS_ADMIN` a process can detach
+the links, with `CAP_NET_ADMIN` on the host network a process can add a
+netfilter rule that sends a connection the hooks allowed somewhere else, and
+`CAP_SYS_MODULE` loads any kernel code. Every
+container of the gateway pod (init and ephemeral ones too) must therefore drop
+ALL capabilities and add none of these back. node-agent still attaches the
+limit to a pod that does not, but the gate counts the gateway as down while
+any container could hold one of them: a privileged container holds all;
+`NET_RAW` is in the runtime's default set, so it is held unless dropped (by
+name or `ALL`); `NET_ADMIN`, `BPF`, `SYS_ADMIN` and `SYS_MODULE` are not, so
+they are held only when added (by name or `ALL`). An init container that has
+finished still counts: it ran in the pod's cgroup before the limit was
+attached, and a netfilter rule or a BPF attachment it made outlives it.
+
+One exception: an added `BPF` is not counted on a container that is not
+privileged, runs as an explicit non-root user (its own `runAsUser` or the
+pod's) and sets `allowPrivilegeEscalation: false`. The gateway's processor
+needs it in the bounding set, because the runtime's default seccomp profile
+(containerd's and Docker's) allows `bpf(2)` only when `CAP_BPF` or
+`CAP_SYS_ADMIN` is in the bounding set. Runtimes set no ambient capabilities,
+so a binary without file capabilities runs with none. A file capability
+(`setcap cap_bpf+ep`) does make it effective, even with `no_new_privs`:
+containerd puts an added capability in the permitted set too, and
+`no_new_privs` only caps what an exec gains at the permitted set it had
+(`cap_bprm_creds_from_file` in `security/commoncap.c`). Even then it reaches
+only what the next section grants the processor: read-only fds of `conns` and
+`bindings`, and `bindings` is read-only to programs as well. The other pins are
+0600 and `BPF_*_GET_FD_BY_ID` needs `CAP_SYS_ADMIN`, so it gets no other map
+and no link, and loading a cgroup socket program needs `CAP_NET_ADMIN`.
+And any container that mounts the host bpffs (a hostPath of `/sys/fs/bpf`, a
+directory below it, or one above it such as `/`) must meet the same three
+conditions, or the gate counts the gateway as down: as uid 0 it owns the 0600
+pins and could write the limit's maps or detach its links with no capability.
+A mount's fixed `subPath` is joined to the hostPath first, so `/` with
+`subPath: var/log` does not count and with `subPath: sys/fs/bpf` does; a
+`subPathExpr` is judged by the whole volume.
+
+So the gateway pod needs no privileged init container, node-agent sets
+`net.ipv4.tcp_migrate_req=1` in the node's network namespace each time the
+redirect starts (from a thread that entered `/proc/1/ns/net`, through the
+host's `/proc`): during a surge rollout, connections queued on the old Envoy's
+`SO_REUSEPORT` listeners move to the new one instead of being reset. A
+failure (a kernel before 5.14, a read-only host `/proc`) is reported and does
+not stop the redirect.
 
 The health gate counts the gateway as down while the last reconcile found a
 gateway pod on the node, including one that is still starting, with no limit
@@ -695,6 +746,36 @@ The directory also holds the loader's own maps (`pending`, `cfg`, `stats`, `pass
 attachment at the pods cgroup, and one `link_proxy_<cgroup id>_<program>` pin per
 gateway pod attachment. They are not part of the contract.
 
+**Access.** The kernel creates every pin root-owned, mode 0600. After each
+load, pins an earlier process left included, node-agent gives the group `sandboxPolicyGatewayProcessorGID` search on
+the directory (root-owned, mode 0710) and read on `conns` and `bindings`
+(mode 0640); every other pin stays 0600, and with the group 0 the directory
+goes back to 0700 and the two maps to 0600. The gateway's processor mounts
+only this directory (the host bpffs root is 0700 under systemd) and opens the
+two maps read-only, as uid 65532 with `CAP_BPF` in its bounding set only (for
+the seccomp profile; see "Capabilities"). Opening a pin checks the file mode (`BPF_OBJ_GET`
+asks for read, or read and write, as the flags say), so the group gets no
+writable descriptor, no other map and no link (a link opens only read-write),
+and without write on the directory it cannot add, remove or replace a pin.
+The fd's mode binds only the syscalls, though: a program that references the
+map can write it whatever mode its fd was opened with. A process that can load
+one (with `CAP_BPF` effective, see "Capabilities", or on a node with
+`kernel.unprivileged_bpf_disabled=0`) could otherwise write through the
+processor's fds. So `bindings` is created `BPF_F_RDONLY_PROG`: the verifier
+refuses any program that writes it, node-agent's own included (they only read
+it), and node-agent still writes it by syscall. `conns` cannot be: the sockops
+program writes it. A forged `conns` entry changes what the gateway reads for
+a connection: the original destination, and the cgroup and binding id, so the
+workload lookup can return another workload and its policies. Only a process
+in the gateway pod holds the fd, and the gateway already decides which policy
+it applies, so a forged entry gives it nothing it could not do anyway; its
+outbound limit stays on `proxy_allow` and `proxy_deny`, which it cannot open. A pinned `bindings` without the flag (an
+older node-agent's) is replaced at the next load by a copy that has it (see
+"How node-agent runs it"); a running processor still holds the old map, so restart the gateway
+pods after that upgrade. Since Linux 5.19, `kernel.unprivileged_bpf_disabled` refuses only map
+creation and program loading, so the kernel asks no capability to open and
+read the maps.
+
 ## Building the eBPF objects
 
 The compiled objects and their Go bindings are committed
@@ -726,7 +807,28 @@ the test's own bound cgroups' sockets, so other sockets in the namespace (a CI
 runner's) do not change the result. The kill tests include accepted
 connections whose listener closed, and listeners of each family
 (`TestKillListenerFamilies` drops the passive mark to test the listener pass).
-`TestReplaceKeys*` check the deny map replacement on a full map. The hook-order test also needs BPF
+`TestReplaceKeys*` check the deny map replacement on a full map.
+`TestProcessorReadsOnlyItsMaps` runs a copy of the test binary as uid 65532
+with no capabilities, reaching the pin directory as a mount of it would: it
+opens `conns` and `bindings` read-only once the group is granted on the pins an
+earlier load left, and is
+refused before that, with another group, read-write, on the other maps and
+links, and to remove or add a pin. `TestLookupSocketProcessorGroup` does the
+same for the lookup socket, and checks that a symlink, a socket with a second
+link and another user's socket are refused; `TestGatewayOptionsFromConfigCarriesEveryKey` checks that every
+`sandboxPolicyGateway*` key reaches the service's options through
+`integration.GatewayOptionsFromConfig`, which every main that runs the service
+must use (a private build's own copy once dropped
+`sandboxPolicyGatewayProcessorGID`). `TestLookupSocketRootOnlyUnderSetgidDir` checks
+that group 0 is set under a setgid directory, and `TestLookupDirCreatedForProcessor`
+that a directory node-agent creates lets the processor's group reach the socket
+and an existing one is left alone. `TestProcessorProgramCannotWriteBindings`
+gives that user `CAP_BPF`: a program writing `conns` through the read-only fd
+loads, one writing `bindings` is refused by the verifier.
+`TestGrantProcessor` checks the
+modes and that a symlink is never followed; and `TestSetNetNSSysctl`, run from
+a new namespace so both values start at 0, that the sysctl is set in
+the namespace named and not in the caller's. The hook-order test also needs BPF
 LSM to be active, and the kill tests need Linux 6.5.
 `TestProxyPassthroughThroughEnvoy` runs only when `HTTPGW_TEST_ENVOY` names an
 Envoy binary.

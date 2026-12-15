@@ -214,8 +214,10 @@ func TestHeldEscapeCapabilities(t *testing.T) {
 		"drop ALL, add CAP_BPF":          {sc([]corev1.Capability{"CAP_BPF"}, []corev1.Capability{"ALL"}), []string{"gw: BPF"}},
 		"drop ALL, add SYS_ADMIN":        {sc([]corev1.Capability{"SYS_ADMIN"}, []corev1.Capability{"ALL"}), []string{"gw: SYS_ADMIN"}},
 		"drop ALL, add NET_RAW":          {sc([]corev1.Capability{"NET_RAW"}, []corev1.Capability{"ALL"}), []string{"gw: NET_RAW"}},
-		"add ALL":                        {sc([]corev1.Capability{"ALL"}, []corev1.Capability{"ALL"}), []string{"gw: NET_RAW", "gw: BPF", "gw: SYS_ADMIN"}},
-		"privileged":                     {&corev1.SecurityContext{Privileged: &yes, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}}, []string{"gw: NET_RAW", "gw: BPF", "gw: SYS_ADMIN"}},
+		"drop ALL, add NET_ADMIN":        {sc([]corev1.Capability{"NET_ADMIN"}, []corev1.Capability{"ALL"}), []string{"gw: NET_ADMIN"}},
+		"drop ALL, add CHOWN, FOWNER":    {sc([]corev1.Capability{"CHOWN", "FOWNER"}, []corev1.Capability{"ALL"}), nil},
+		"add ALL":                        {sc([]corev1.Capability{"ALL"}, []corev1.Capability{"ALL"}), []string{"gw: NET_RAW", "gw: NET_ADMIN", "gw: BPF", "gw: SYS_ADMIN", "gw: SYS_MODULE"}},
+		"privileged":                     {&corev1.SecurityContext{Privileged: &yes, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}}, []string{"gw: NET_RAW", "gw: NET_ADMIN", "gw: BPF", "gw: SYS_ADMIN", "gw: SYS_MODULE"}},
 	} {
 		pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "gw", SecurityContext: tc.sc}}}}
 		if got := heldEscapeCapabilities(pod); !slices.Equal(got, tc.want) {
@@ -231,6 +233,103 @@ func TestHeldEscapeCapabilities(t *testing.T) {
 	}}
 	if got := heldEscapeCapabilities(pod); !slices.Equal(got, []string{"init: NET_RAW", "debug: NET_RAW"}) {
 		t.Errorf("init and ephemeral: %v", got)
+	}
+	// A privileged init container that has finished still counts: its netfilter rules or BPF attachments can outlive it.
+	pod = &corev1.Pod{
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "sysctl", SecurityContext: &corev1.SecurityContext{Privileged: &yes}}},
+			Containers:     []corev1.Container{{Name: "gw", SecurityContext: dropAll}},
+		},
+		Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: "sysctl", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Reason: "Completed"}}}}},
+	}
+	if got := heldEscapeCapabilities(pod); !slices.Equal(got, []string{"sysctl: NET_RAW", "sysctl: NET_ADMIN", "sysctl: BPF", "sysctl: SYS_ADMIN", "sysctl: SYS_MODULE"}) {
+		t.Errorf("finished privileged init container: %v", got)
+	}
+}
+
+// An added BPF that cannot be raised (explicit non-root user, no privilege escalation) is only in the
+// bounding set, where the runtime's seccomp profile wants it; the host bpffs is the pins' owner's alone.
+func TestHeldEscapeCapabilitiesBoundOnly(t *testing.T) {
+	yes, no := true, false
+	uid, root := int64(65532), int64(0)
+	sc := func(user *int64, escalate *bool, add ...corev1.Capability) *corev1.SecurityContext {
+		return &corev1.SecurityContext{RunAsUser: user, AllowPrivilegeEscalation: escalate, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}, Add: add}}
+	}
+	pins := corev1.Volume{Name: "bpf", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/fs/bpf/kubescape-sandbox/http"}}}
+	hostRoot := corev1.Volume{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}}}
+	logs := corev1.Volume{Name: "logs", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/log"}}}
+	bpffsRoot := corev1.Volume{Name: "bpffs", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/fs/bpf"}}}
+	mount := func(names ...string) []corev1.VolumeMount {
+		var out []corev1.VolumeMount
+		for _, n := range names {
+			out = append(out, corev1.VolumeMount{Name: n, MountPath: "/" + n})
+		}
+		return out
+	}
+	sub := func(volume, subPath, expr string) []corev1.VolumeMount {
+		return []corev1.VolumeMount{{Name: volume, MountPath: "/m", SubPath: subPath, SubPathExpr: expr}}
+	}
+	for name, tc := range map[string]struct {
+		sc     *corev1.SecurityContext
+		podUID *int64
+		mounts []corev1.VolumeMount
+		want   []string
+	}{
+		"BPF, non-root, no escalation":           {sc(&uid, &no, "BPF"), nil, mount("bpf"), nil},
+		"BPF, pod-level non-root, no escalation": {sc(nil, &no, "BPF"), &uid, mount("bpf"), nil},
+		"BPF, non-root, escalation allowed":      {sc(&uid, &yes, "BPF"), nil, nil, []string{"gw: BPF"}},
+		"BPF, escalation unset":                  {sc(&uid, nil, "BPF"), nil, nil, []string{"gw: BPF"}},
+		"BPF, user unset":                        {sc(nil, &no, "BPF"), nil, nil, []string{"gw: BPF"}},
+		"BPF, root":                              {sc(&root, &no, "BPF"), nil, nil, []string{"gw: BPF"}},
+		"SYS_ADMIN, non-root, no escalation":     {sc(&uid, &no, "SYS_ADMIN"), nil, nil, []string{"gw: SYS_ADMIN"}},
+		"pins, root, no capability":              {sc(&root, &no), nil, mount("bpf"), []string{"gw: host bpffs"}},
+		"pins, user unset":                       {sc(nil, &no), nil, mount("bpf"), []string{"gw: host bpffs"}},
+		"host root, root":                        {sc(&root, &no), nil, mount("host"), []string{"gw: host bpffs"}},
+		"other hostPath, root":                   {sc(&root, &no), nil, mount("logs"), nil},
+		"host root, subPath var/log":             {sc(&root, &no), nil, sub("host", "var/log", ""), nil},
+		"host root, subPath sys/fs/bpf":          {sc(&root, &no), nil, sub("host", "sys/fs/bpf", ""), []string{"gw: host bpffs"}},
+		"host root, subPath sys (above bpffs)":   {sc(&root, &no), nil, sub("host", "sys", ""), []string{"gw: host bpffs"}},
+		"host root, subPath of the pin dir":      {sc(&root, &no), nil, sub("host", "sys/fs/bpf/kubescape-sandbox/http/", ""), []string{"gw: host bpffs"}},
+		"bpffs root, subPath of the pin dir":     {sc(&root, &no), nil, sub("bpffs", "kubescape-sandbox/http", ""), []string{"gw: host bpffs"}},
+		"logs, subPath":                          {sc(&root, &no), nil, sub("logs", "pods", ""), nil},
+		"host root, subPathExpr":                 {sc(&root, &no), nil, sub("host", "", "$(POD_NAME)"), []string{"gw: host bpffs"}},
+		"logs, subPathExpr":                      {sc(&root, &no), nil, sub("logs", "", "$(POD_NAME)"), nil},
+		"host root, subPath with ..":             {sc(&root, &no), nil, sub("host", "var/../sys/fs/bpf", ""), []string{"gw: host bpffs"}},
+		"host root, subPath sys/fs/bpf, BPF ok":  {sc(&uid, &no, "BPF"), nil, sub("host", "sys/fs/bpf", ""), nil},
+		"pins, non-root, DAC_OVERRIDE":           {sc(&uid, &no, "DAC_OVERRIDE"), nil, mount("bpf"), []string{"gw: host bpffs"}},
+		"pins, non-root, BPF and FOWNER":         {sc(&uid, &no, "BPF", "cap_fowner"), nil, mount("bpf"), []string{"gw: host bpffs"}},
+		"pins, non-root, ALL added":              {sc(&uid, &no, "ALL"), nil, mount("bpf"), []string{"gw: NET_RAW", "gw: NET_ADMIN", "gw: SYS_ADMIN", "gw: SYS_MODULE", "gw: host bpffs"}},
+		"pins, non-root, default set kept":       {&corev1.SecurityContext{RunAsUser: &uid, AllowPrivilegeEscalation: &no}, nil, mount("bpf"), []string{"gw: NET_RAW", "gw: host bpffs"}},
+		"pins, non-root, only DAC_OVERRIDE kept": {&corev1.SecurityContext{RunAsUser: &uid, AllowPrivilegeEscalation: &no, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}}}, nil, mount("bpf"), []string{"gw: host bpffs"}},
+	} {
+		pod := &corev1.Pod{Spec: corev1.PodSpec{
+			Volumes:    []corev1.Volume{pins, hostRoot, logs, bpffsRoot},
+			Containers: []corev1.Container{{Name: "gw", SecurityContext: tc.sc, VolumeMounts: tc.mounts}},
+		}}
+		if tc.podUID != nil {
+			pod.Spec.SecurityContext = &corev1.PodSecurityContext{RunAsUser: tc.podUID}
+		}
+		if got := heldEscapeCapabilities(pod); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+	}
+	// The chart's gateway pod: nothing held.
+	gid := int64(65532)
+	envoyUID := int64(101)
+	pod := &corev1.Pod{Spec: corev1.PodSpec{
+		Volumes: []corev1.Volume{pins},
+		InitContainers: []corev1.Container{
+			{Name: "dirs", SecurityContext: &corev1.SecurityContext{RunAsUser: &root, AllowPrivilegeEscalation: &no, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}, Add: []corev1.Capability{"CHOWN", "FOWNER"}}}},
+			{Name: "drain-helper", SecurityContext: sc(&uid, &no)},
+		},
+		Containers: []corev1.Container{
+			{Name: "envoy", SecurityContext: sc(&envoyUID, &no)},
+			{Name: "node-controller", SecurityContext: sc(&uid, &no)},
+			{Name: "processor", SecurityContext: &corev1.SecurityContext{RunAsUser: &uid, RunAsGroup: &gid, AllowPrivilegeEscalation: &no, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}, Add: []corev1.Capability{"BPF"}}}, VolumeMounts: mount("bpf")},
+		},
+	}}
+	if got := heldEscapeCapabilities(pod); got != nil {
+		t.Errorf("the chart's gateway pod: %v", got)
 	}
 }
 
