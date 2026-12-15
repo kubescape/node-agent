@@ -24,9 +24,9 @@ Disabled by default:
 
 The exec engine runs the product image compiled into the agent (in
 `tracers.tar`, built from the pinned IG revision); configuration never selects
-an image. The G020 shared node engine runs on any amd64 (x86_64) or arm64
-kernel with the bpf LSM active, ftrace on, no livepatch and a readable identity, the same way on
-every kernel; see
+an image. IG's gate admits any amd64 (x86_64) or arm64
+kernel with the bpf LSM active, ftrace on, no livepatch, a readable identity and `proc_ns_file` in its BTF, the same way on
+every kernel; for the supported minimum see
 [Shared engine: supported kernels](#shared-engine-supported-kernels).
 `sandboxPolicyImage`, `sandboxPolicyControlRoot` and `sandboxPolicyMaxOwners`
 are legacy keys: they still load (so older configurations keep working) but
@@ -244,12 +244,13 @@ removed). A refusal
 node-agent makes itself, before IG binds (at Prepare or a lease Check), takes
 no slot.
 
-The slot sections (privilege, network, file) load on every kernel IG admits,
-the same way as the shared exec engine and with no kernel list. The root
+The slot sections (privilege, network, file) load with no kernel list, like
+the shared exec engine; the file section also refuses a kernel older than
+6.12, the supported minimum. The root
 barrier loads with the file section, so the file section's check gates it
 too. At start each section runs IG's kernel admission
-(`fullruntime.AdmitKernel`, the same checks as the shared exec engine's gate;
-see [Shared engine: supported kernels](#shared-engine-supported-kernels)):
+(`fullruntime.AdmitKernel`, the shared exec engine's gate without its
+`trace-target` check; see [Shared engine: supported kernels](#shared-engine-supported-kernels)):
 amd64 or arm64 (the agent's own architecture; on arm64 a release of 6.0 or
 newer), `bpf` in the active LSM list, `ftrace_enabled=1`, no livepatch and a readable identity (BTF sha256,
 release, GNU build-id). The section's own load
@@ -419,6 +420,16 @@ does not change meanwhile.
 
 ## Shared engine: supported kernels
 
+**Minimum for sandbox policies, all sections: Linux 6.12 or later, with `bpf`
+in the active LSM list.** Older kernels are not supported.
+
+The version is documented support, not a new check. IG's gate does not test
+it on amd64, and on arm64 it refuses only kernels before 6.0. Only the file
+section refuses a kernel older than 6.12. Another section, for example in a
+privilege-only policy, may still load on an older kernel; that is not
+supported. The kernel versions given elsewhere for a hook, a helper or a
+kernel change are technical facts, not supported versions.
+
 The G020 shared node engine runs one node-wide IG collection for every
 binding; it is the only exec engine. The agent selects the engine itself, at
 start, from the running kernel; configuration never selects it. The IG
@@ -431,8 +442,9 @@ Every kernel is admitted the same way, by IG's probes; there is no kernel
 list. At start the agent
 (`pkg/sandboxpolicy/integration/engine_kernels.go`, `selectKernelEngine`)
 runs IG's product kernel gate (`fullruntime.SharedProductKernel`): amd64 or arm64, a readable vmlinux BTF sha256,
-release and GNU build-id, `bpf` in the active LSM list, `ftrace_enabled=1`
-and no livepatch. It logs the admitted kernel's release at start. The
+release and GNU build-id, `bpf` in the active LSM list, `ftrace_enabled=1`,
+no livepatch, and `bool proc_ns_file(const struct file *)` in the kernel BTF
+(check `trace-target`: the exec object attaches a fexit to it). It logs the admitted kernel's release at start. The
 admitted architecture must be the agent's own (`GOARCH`); IG picks the
 product object of that architecture.
 
@@ -440,14 +452,20 @@ product object of that architecture.
 |---|---|---|
 | Any kernel IG's gate admits | shared engine on the compiled-in image | as below (`SharedNodeNotReady`, ...) |
 | A kernel failing bpf LSM, ftrace or livepatch | none | Ready False, `SharedEngineUnavailable` (the check) |
-| A kernel of another architecture, an arm64 kernel older than 6.0 (`min-release`), or one with an unreadable BTF digest, release or build-id | none | Ready False, `KernelNotQualified` (the failed check) |
+| A kernel of another architecture, an arm64 kernel older than 6.0 (`min-release`), one with an unreadable BTF digest, release or build-id, or one whose BTF has no `proc_ns_file` with that prototype (`trace-target`) | none | Ready False, `KernelNotQualified` (the failed check) |
 
-The arm64 6.0 floor is only IG's first cut (arm64 BPF trampolines, which
-BPF LSM needs, start at 6.0), not the product's real floor: the product also
+The arm64 6.0 check is only IG's first cut (arm64 BPF trampolines, which
+BPF LSM needs, start at 6.0), not the supported minimum: the exec object also
 needs the `userns_create` LSM hook (6.1) and the kfuncs `bpf_path_d_path`
 and `bpf_get_task_exe_file` (6.12). A 6.0 to 6.11 kernel, on either
 architecture, passes the gate and still fails when the engine loads its
 object.
+
+The `trace-target` check is for exec only. A node that fails it enforces no
+exec policy (the exec object cannot load there); the privilege, network and
+file sections do not use that function and run as before. An agent built
+before IG `85aeacac` did not need it. AL2023 6.12 and 6.18 have it, on
+x86_64 and aarch64.
 
 Nothing falls back to another engine or image. The shared engine runs IG's
 gate again when it is built (at agent start) and right before the node
@@ -459,11 +477,14 @@ The product object also carries IG's root barrier: seven `rb_*` LSM programs
 `move_mount` and `sb_umount`). At start, after the attach checks and before the
 canary, IG attests the barrier's links and runs its self-test
 (`rootbarrier.Verify`). A failure leaves the node NotReady
-(`SharedNodeNotReady`). The barrier has three preconditions that the gate
+(`SharedNodeNotReady`). The barrier has four preconditions that the gate
 above does not probe, so a kernel can pass the gate and still fail here:
 
-- the `userns_create` LSM hook (Linux 6.1+). Without it `rb_userns` cannot
+- the `userns_create` LSM hook (added in Linux 6.1). Without it `rb_userns` cannot
   attach, and the start fails with a start error, not `SharedEngineUnavailable`;
+- a `setns` that really calls `proc_ns_file`: a kernel built with LTO can
+  inline it although its BTF lists it. IG makes one setns at start and
+  refuses to start if the fexit did not see it;
 - user namespaces enabled (`user.max_user_namespaces` > 0), or the self-test fails;
 - the agent's `CAP_SYS_ADMIN` and `CAP_SYS_CHROOT`, and no AppArmor profile
   that denies `mount` (the chart runs the agent AppArmor unconfined). The
@@ -524,8 +545,8 @@ own architecture's:
 
 | Image (in `tracers.tar`) | Profile | Architecture | Manifest digest |
 |---|---|---|---|
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:8184a292dcf02e227f3bbfe6ee17a447b7b6c99d1fb875edebfacdaf06dee7be` |
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:3b749170aaf5c7157d58b39ba5b0f8adf669031d1f5f572425e56ab188d3d290` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:909fd38064ca2a2d15636b470be8da481d9e93402c984c52598097342ff49fb3` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:5f8c429b099fe7bfbb4eb53b8cb866b1ce24d847e301805c4c876e03483b4872` |
 
 - The name, the manifest digests (`compiledProductManifests`) and the profile
   (`SharedProfile`) are IG's `fullruntime.SharedProductImagePins()` entry for
@@ -754,7 +775,13 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   fail-closed Degraded window (`FailClosedDegraded`), a refused task without
   birth lineage in that window (`RuntimeEntry`), verdict event loss
   (`VerdictEventLoss`), the image ledger fault (`ImageLedger`), and a refused
-  adoption, a revision report or the overlay layout (`SharedNodeDegraded`).
+  adoption, a revision report, the overlay layout or a recursion miss of the
+  `proc_ns_file` fexit (`SharedNodeDegraded`). That last one needs a kernel
+  booted with `preempt=full` or `voluntary`. Any container can cause it,
+  with no privilege: `setns` calls `proc_ns_file` before it checks
+  capabilities, so a refused `setns` counts too. It shows on every policy
+  with exec rules on the node and stays until node-agent restarts. It affects only IG's Audit to Strict
+  switch, which node-agent never asks for; enforcement is unchanged.
 - A Ready node never raises Ready: the controller's own Ready condition (True
   only when every binding was confirmed) is kept.
 - This health applies only to the status of active (not Off) policies with exec rules (an exec section or profile sources); for those, an existing Degraded condition is kept and the shared engine's reasons are merged into it, and other policies' Ready and Degraded are untouched. Condition reasons are cut to 128 characters (whole reasons, then `More`) and messages to 512, with `truncated` set.
@@ -1608,7 +1635,7 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   change the class of a live route (IG's class-change capability) and an
   exec restart fence that can weaken a child after the commit (restartfence
   `CommitClassWeaken`). The compiled-in product image
-  (`enforce-exec-shared:g19pkg128`, built from IG `4a2729b5`) carries the
+  (`enforce-exec-shared:g19pkg128`, built from IG `85aeacac`) carries the
   image annotation `enforce-exec-shared-class-change: "1"`, and the engine
   asks the started node (`NodeEnforcer.SupportsClassChange`). Until the
   node starts, the engine answers with the annotation it read from the
@@ -1683,13 +1710,21 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   image-index refusal keeps its own retry.
 - **Not committed.** IG reads the route back after a lost reply, a
   failed undo or a cancelled context. A revision it proves not committed
-  (the route still at the expected generation, or a command that never
-  reached the kernel; `fullruntime.ErrSharedRevisionNotCommitted`) is a
+  (the route still at the expected generation, or a publish command that
+  never reached the kernel; `fullruntime.ErrSharedRevisionNotCommitted`) is a
   definite refusal: IG released the staged object, nothing stays pending,
   the last-good route stays, and the route is not treated as possibly
   Audit (`TestSharedRevisionNotCommittedIsDefinite`). A reply that the
   program returned stands even after the context ended, so it is never an
-  unknown outcome.
+  unknown outcome. Exception: IG does not mark a revision whose context
+  ends before the publish, while it waits for the slot's lock or for
+  another stage, or during its own stage. Nothing was published and the
+  kernel keeps the last-good route, but node-agent cannot tell, so it
+  treats the error as one IG does not classify (next item): the revision
+  stays pending, the policy stops claiming the last-good Strict route, and
+  an edit back to Strict is refused until an Audit plan commits or the
+  container restarts. It needs a slow or failing cleanup that holds a lock
+  for most of the publication's time limit.
 - **Unknown outcome.** A switch publication whose outcome IG could not
   decide (`fullruntime.ErrSharedPublishUnknown`: the read-back failed or
   matched neither case; or an error IG does not classify) stays

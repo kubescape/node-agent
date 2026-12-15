@@ -56,7 +56,8 @@ import (
 // node-agent's lease, which pins the init's mount namespace: expect
 // error:init mount namespace changed. A chroot
 // after the last lease Check is refused by IG (AdoptionRootNotNamespaceRoot):
-// expect refused:ExecContainerRootMoved. See
+// expect refused:ExecContainerRootMoved. After the execs, enforce also runs
+// barrierSyscallNumbers. See
 // docs/features/sandbox-policy-kernel-e2e.md for a guest run.
 func TestExecRootContractE2EKernel(t *testing.T) {
 	if os.Getenv("IG_EXEC_E2E") != "1" {
@@ -216,6 +217,7 @@ func TestExecRootContractE2EKernel(t *testing.T) {
 	}
 	root, _ = backend.ExecRootStatus("uid-e2e")
 	t.Logf("RESULT root status after exec %+v", root)
+	barrierSyscallNumbers(ctx, t, cg, mode)
 }
 
 type e2eReceiver struct {

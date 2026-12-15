@@ -13,7 +13,7 @@ binding that can enforce):
 |---|---|
 | chroot | `path_chroot` |
 | pivot_root | `sb_pivotroot` |
-| a new user namespace (clone, clone3, unshare) | `userns_create` (Linux 6.1+) |
+| a new user namespace (clone, clone3, unshare) | `userns_create` (added in Linux 6.1) |
 | clone and clone3 with `CLONE_NEWNS` | `task_alloc` |
 | unshare(`CLONE_NEWNS`); setns with type 0, `CLONE_NEWNS` or `CLONE_NEWUSER` | `capable` (`CAP_SYS_ADMIN`) |
 | mount, move_mount, umount | `sb_mount`, `move_mount`, `sb_umount` |

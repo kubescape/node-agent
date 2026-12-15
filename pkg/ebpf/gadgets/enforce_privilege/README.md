@@ -28,8 +28,9 @@ node:
 operator an owner drives with `runtime.WithConfig` and `runtime.GetBindings`.
 
 Requires cgroup v2, kernel BTF and BPF LSM enabled (`bpf` in
-`/sys/kernel/security/lsm`). Linux 6.1 or later (the `userns_create` hook;
-`io_uring_setup` reaches `inode_init_security_anon` from 5.16).
+`/sys/kernel/security/lsm`) and Linux 6.12 or later (the supported kernels;
+the owner does not check the version). The `userns_create` hook was added in
+6.1, and `io_uring_setup` reaches `inode_init_security_anon` from 5.16.
 Build the image with `make build` (it sets `IG_SOURCE_PATH`, see the library
 README).
 
@@ -316,7 +317,8 @@ policy:
   forces them to 0 as native constants, which the eBPF operator applies after
   the parameters and before the load; it also reads the loaded constants and
   refuses an instance with one set.
-- **Kernels older than 6.1** are not supported yet.
+- **Kernels older than 6.12** are not supported. The owner does not refuse
+  them: the gadget may load there.
 - **Leaving the bound cgroup.** A task that can write to a cgroup outside its
   binding's subtree (its `cgroup.procs`, or `clone3` with `CLONE_INTO_CGROUP`)
   runs there without this binding's policy. A child cgroup of a Strict binding

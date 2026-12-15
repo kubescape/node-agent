@@ -127,6 +127,7 @@ func TestDefaultEngineSelection(t *testing.T) {
 		{name: "unreadable BTF", btf: testOtherBTF, check: fullruntime.KernelCheckBTF, want: "KernelNotQualified", message: "btf check"},
 		{name: "unreadable release", btf: testOtherBTF, check: fullruntime.KernelCheckRelease, want: "KernelNotQualified", message: "release check"},
 		{name: "unreadable build-id", btf: testOtherBTF, check: fullruntime.KernelCheckBuildID, want: "KernelNotQualified", message: "build-id check"},
+		{name: "no proc_ns_file", btf: testOtherBTF, check: fullruntime.KernelCheckTraceTarget, want: "KernelNotQualified", message: "trace-target check"},
 		// A control check: SharedEngineUnavailable with the check.
 		{name: "no bpf LSM", btf: testOtherBTF, check: fullruntime.KernelCheckBPFLSM, want: "SharedEngineUnavailable", message: "fake bpf-lsm failure"},
 		{name: "ftrace off", btf: testBTF, check: fullruntime.KernelCheckFtrace, want: "SharedEngineUnavailable", message: "fake ftrace failure"},
@@ -212,7 +213,7 @@ func TestDefaultEngineConfigIgnored(t *testing.T) {
 				t.Fatalf("deprecated engine key not reported: %q", reported)
 			}
 			// Warnings stay off the error path; the refusal itself is an error.
-			if slices.ContainsFunc(errs, func(r string) bool { return strings.Contains(r, "ignored") }) || !slices.ContainsFunc(errs, func(r string) bool { return strings.Contains(r, "architecture or identity check") }) {
+			if slices.ContainsFunc(errs, func(r string) bool { return strings.Contains(r, "ignored") }) || !slices.ContainsFunc(errs, func(r string) bool { return strings.Contains(r, "architecture, identity or trace-target check") }) {
 				t.Fatalf("error path %q", errs)
 			}
 		})

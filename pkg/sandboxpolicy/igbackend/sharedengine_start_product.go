@@ -33,9 +33,10 @@ var ErrSharedManifestMismatch = errors.New("shared image manifest digest mismatc
 
 // ErrKernelNotQualified: the running kernel fails the architecture or an
 // identity check of IG's product kernel gate (another architecture, or an
-// unreadable BTF digest, release or GNU build-id). Health reports it with
+// unreadable BTF digest, release or GNU build-id), or its BTF lacks a function
+// the product attaches to (trace-target). Health reports it with
 // reason KernelNotQualified.
-var ErrKernelNotQualified = errors.New("running kernel fails the architecture or identity check of IG's product kernel gate")
+var ErrKernelNotQualified = errors.New("running kernel fails the architecture, identity or trace-target check of IG's product kernel gate")
 
 // SharedProductImage is the product image: the image reference in Store, the
 // profile it was built with (Profile when set, else the JSON at ProfileFile)

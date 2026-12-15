@@ -694,7 +694,9 @@ at most once per reconcile interval, and a new gateway pod is seen at the next
 reconcile (one runs on every pod change).
 
 The programs need Linux 5.7 (`cgroup/getsockopt` and cgroup links) and
-`openat2`; the gateway as a whole needs 6.5. On an older kernel the redirect
+`openat2`, and the socket kill needs 6.5. These are technical limits: sandbox
+policies are supported on Linux 6.12 or later (see
+[supported kernels](sandbox-policy.md#shared-engine-supported-kernels)). Before 5.7 the redirect
 does not load, the manager retries, and nothing is redirected. A pin left by
 an earlier version for a program this one lacks is removed at start.
 
