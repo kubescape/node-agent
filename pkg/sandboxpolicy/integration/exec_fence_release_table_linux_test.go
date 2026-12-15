@@ -813,6 +813,9 @@ func TestExecFenceReleaseTable(t *testing.T) {
 						if got != want {
 							t.Fatalf("got %+v, want %+v: %s", got, want, r.Message)
 						}
+						if e := g.status.got.Status.Error; got.outcome == "denied" && strings.Contains(e, "keeps its Audit exec route") {
+							t.Fatalf("every exec is denied, and the error says the Audit route serves: %s", e)
+						}
 						if e := g.condition(sandboxpolicy.ExecStrictEligible); e.Status == metav1.ConditionTrue {
 							t.Fatalf("not switched, and ExecStrictEligible is True: %s", e.Message)
 						}

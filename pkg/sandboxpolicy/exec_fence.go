@@ -39,8 +39,11 @@ func (e *ExecFenceKeepsStrictError) Unwrap() error { return ErrExecFenceKeepsStr
 const ExecModeSwitchRestartRequired = "ExecModeSwitchRestartRequired"
 
 // ErrExecKeepsAudit refuses a Strict exec publication for a running
-// container whose live exec route is Audit.
-var ErrExecKeepsAudit = errors.New("native publication refused: a running container keeps its Audit exec route until it restarts (Audit to Strict is not applied to a live exec route)")
+// container whose live exec route is Audit. Its text reaches status.Error
+// in every state of ExecKeepsAuditError, also when the fence denies every
+// exec or the switch is only retried: what serves the container, and
+// whether it must restart, is in the Ready message alone.
+var ErrExecKeepsAudit = errors.New("native publication refused: Audit to Strict is not applied to a running container's live exec route")
 
 // ErrExecFenceChildUnbound marks a failed rollback of an Audit to Strict
 // switch whose fence child is Strict and unbound (refenced): the fence

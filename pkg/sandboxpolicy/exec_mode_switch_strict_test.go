@@ -1576,7 +1576,7 @@ func TestExecModeSwitchUnstampedRefusalRetried(t *testing.T) {
 func TestExecModeSwitchUnstampedCensusBeforePublish(t *testing.T) {
 	noClaims := func(t *testing.T, label string, got metav1.Condition, statusErr string) {
 		t.Helper()
-		for _, claim := range []string{"has Audit history", "with Audit history", "restart the container", "restart them", "lasting Audit history"} {
+		for _, claim := range []string{"has Audit history", "with Audit history", "restart the container", "restart them", "until it restarts", "lasting Audit history"} {
 			if strings.Contains(got.Message, claim) || strings.Contains(statusErr, claim) {
 				t.Fatalf("%s: status claims %q: %+v / %q", label, claim, got, statusErr)
 			}
