@@ -267,7 +267,9 @@ policy:
   - The program needs `CONFIG_IO_URING` (its `uring_override_creds` hook).
 - **Syscalls without their own hook** (`unshare` without a user namespace,
   `setns`, `open_tree`, `fsopen`, `fsmount`, `fspick`, `mount_setattr`) are
-  judged at their `CAP_SYS_ADMIN` check by syscall number. For a 32-bit
+  judged at their `CAP_SYS_ADMIN` check by syscall number. The number is the
+  low 32 bits of the register, as in the kernel's own dispatch, so a call with
+  upper bits set is judged as the syscall that runs. For a 32-bit
   (compat) task the number is not mapped, so these checks fail closed: every
   candidate syscall rule applies. The same holds for `mknod`: for a compat
   task every `inode_mknod` call is judged as `mknod`, including a unix socket

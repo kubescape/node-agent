@@ -178,6 +178,7 @@ environment variables.
 `common/rootbarrier/kerneltest` is the fork's opt-in kernel test of the header
 and its Go attestation, copied unchanged (the fork drift check compares it):
 it compiles its own test programs, then checks `ProgramIDs` and `Attest` by
-program ID, the `task_alloc` composition and compat tasks. Run it as root on a
+program ID, the `task_alloc` composition, compat tasks and x86_64 syscall
+numbers with upper bits set. Run it as root on a
 disposable BPF LSM node with clang, bpftool and the libbpf headers, with
 `IG_ROOT_BARRIER_KERNEL_TEST=1`.
