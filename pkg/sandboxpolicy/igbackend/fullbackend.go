@@ -331,7 +331,9 @@ func (b *FullBackend) attest(ctx context.Context, binding sandboxpolicy.Binding,
 // whatever its revision, and returns its native generation: only when that
 // route is Audit only and nothing is pending. The fence's rollback of a
 // refused Audit to Strict switch binds its strengthened child back to it
-// (restartfence CommitClassWeaken).
+// (restartfence CommitClassWeaken). A failure on a route that IG withdrew
+// also carries ExecBindingTerminalError: IG's route inspection names no
+// withdrawal, so nothing else tells it can never attest again.
 func (b *FullBackend) AttestCommittedAuditGeneration(ctx context.Context, binding sandboxpolicy.Binding) (uint64, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.operationTimeout)
 	defer cancel()
@@ -343,12 +345,19 @@ func (b *FullBackend) AttestCommittedAuditGeneration(ctx context.Context, bindin
 		return 0, fmt.Errorf("binding has no attestable enforcement owner")
 	}
 	revision, audit := r.revision, r.committedAudit
+	instance, _ := r.instance.(*sharedInstance)
 	b.unlockRecord(key(binding), r)
 	if revision == "" || !audit {
 		return 0, fmt.Errorf("binding's committed exec route is not Audit")
 	}
 	// attest checks the revision again under the record lock.
-	return b.attest(ctx, binding, revision, true)
+	generation, err := b.attest(ctx, binding, revision, true)
+	if err != nil && instance != nil {
+		if withdrawn := instance.withdrawn(ctx); withdrawn != nil {
+			err = errors.Join(err, terminalBindingError(withdrawn))
+		}
+	}
+	return generation, err
 }
 
 // fullExecMapReporter is a FullInstance that reports whether its committed

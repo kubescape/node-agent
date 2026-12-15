@@ -200,3 +200,30 @@ func TestSharedStrictEligibilityUnstampedStickyNotKept(t *testing.T) {
 		t.Fatalf("stamped clean read: %+v %v (reads %d), want eligible", c, err, s.eligibilityReads)
 	}
 }
+
+// A failed attestation of the committed Audit route says whether IG withdrew
+// the binding (ExecBindingTerminalError): the fence's rollback then never
+// attests, and the controller releases the child or reports it ended.
+func TestAttestCommittedAuditNamesWithdrawal(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		read error
+		want bool
+	}{
+		{fmt.Errorf("fake: %w", fullruntime.ErrSharedBindingWithdrawn), true},
+		{errors.New("fake: map read"), false},
+		{nil, false},
+	} {
+		f, _ := switchFixture(t, true)
+		if r, err := f.backend.Replace(ctx, f.binding, auditPlan()); err != nil && !r.Committed {
+			t.Fatalf("Audit publication: %+v %v", r, err)
+		}
+		s := f.node.sessions[0]
+		s.eligibilityErr = tc.read
+		s.status = func(st *fullruntime.SharedBindingStatus) { st.Fault = errors.New("route slot 1 is not last-good") }
+		_, err := f.backend.AttestCommittedAuditGeneration(ctx, f.binding)
+		if err == nil || errors.As(err, new(*sandboxpolicy.ExecBindingTerminalError)) != tc.want {
+			t.Fatalf("census read %v: %v, want terminal %v", tc.read, err, tc.want)
+		}
+	}
+}

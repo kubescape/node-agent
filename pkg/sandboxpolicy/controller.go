@@ -2274,12 +2274,18 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 		}
 		if c.options.ExecFence != nil {
 			// A previous agent's Strict child under an Audit publication
-			// that did not commit: still Strict, every exec denied, said
-			// so; no refence (the fence refuses it, R1) and no release.
+			// that did not commit, or committed and failed its health
+			// check: still Strict, every exec denied, said so; no refence
+			// (the fence refuses it, R1) and no release.
 			adoptedFence, _ := c.options.ExecFence.(execAdoptedFence)
-			adopted := !exec.Committed && (err != nil || exec.Unconfirmed) && adoptedFence != nil && adoptedFence.AdoptedStrictChild(ctx, binding)
+			adopted := (!exec.Committed && err != nil || exec.Unconfirmed) && adoptedFence != nil && adoptedFence.AdoptedStrictChild(ctx, binding)
 			if adopted {
-				err = errors.Join(err, &ExecFenceAdoptedError{Err: errAdoptedNotCommitted})
+				why := errAdoptedNotCommitted
+				if exec.Committed {
+					why = errAdoptedUnhealthy
+					exec.FencePending = true
+				}
+				err = errors.Join(err, &ExecFenceAdoptedError{Err: why})
 			}
 			// The exec section's own outcome decides: another section's
 			// failure leaves a committed exec section handed over.

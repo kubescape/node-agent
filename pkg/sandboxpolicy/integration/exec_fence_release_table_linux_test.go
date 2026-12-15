@@ -145,6 +145,8 @@ func (k *rowKernel) Snapshot() (restartfence.Snapshot, error) {
 }
 func (k *rowKernel) Close() error { return nil }
 
+var errWithdrawn = errors.New("IG withdrew the cgroup")
+
 // routeBackend is one container's exec route with FullBackend's guard
 // calls in FullBackend's order. withdrawn: IG refuses the cgroup for the
 // container's life; it outlives an agent, the route does not.
@@ -156,6 +158,9 @@ type routeBackend struct {
 	release   func()
 	gen       uint64
 	withdrawn bool
+	// terminal: a publication on the live route got IG's withdrawal.
+	terminal, terminalAudit bool
+
 	refuse    error // IG refuses the next class change
 	attestErr error
 	census    sandboxpolicy.ExecStrictCensus
@@ -168,9 +173,25 @@ func (r *routeBackend) commit(plan sandboxpolicy.Plan, b sandboxpolicy.Binding) 
 	return sandboxpolicy.ReplaceResult{Committed: true, ActiveRevision: plan.Revision}
 }
 
+// Replace is FullBackend.Replace: its publication, then the health check of
+// the live route, skipped for an Audit-only plan over an Audit route that
+// IG ended.
 func (r *routeBackend) Replace(ctx context.Context, b sandboxpolicy.Binding, plan sandboxpolicy.Plan) (sandboxpolicy.ReplaceResult, error) {
+	result, err := r.publish(ctx, b, plan)
+	var terminal *sandboxpolicy.ExecBindingTerminalError
+	if errors.As(err, &terminal) && !r.live {
+		result.ProtectionUnconfirmed = true
+	}
+	if r.live && (terminal == nil || !terminal.Audit) {
+		_, health := r.attest()
+		result.ProtectionUnconfirmed = result.ProtectionUnconfirmed || health != nil
+		err = errors.Join(err, health)
+	}
+	return result, err
+}
+
+func (r *routeBackend) publish(ctx context.Context, b sandboxpolicy.Binding, plan sandboxpolicy.Plan) (sandboxpolicy.ReplaceResult, error) {
 	audit := sandboxpolicy.ExecPlanAuditOnly(plan)
-	terminal := &sandboxpolicy.ExecBindingTerminalError{Audit: r.live && r.audit && audit, Err: errors.New("IG withdrew the cgroup")}
 	if !r.live {
 		release, err := r.guard.RetainNativeBinding(ctx, b, plan.Revision)
 		if err != nil {
@@ -179,15 +200,17 @@ func (r *routeBackend) Replace(ctx context.Context, b sandboxpolicy.Binding, pla
 		if r.withdrawn {
 			err := r.guard.BeforeNativeChange(ctx, b)
 			release()
-			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errors.Join(terminal, err)
+			return sandboxpolicy.ReplaceResult{}, errors.Join(&sandboxpolicy.ExecBindingTerminalError{Err: errWithdrawn}, err)
 		}
 		r.release = release
 		return r.commit(plan, b), nil
 	}
-	if r.withdrawn {
-		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: !terminal.Audit}, terminal
+	if r.terminal {
+		return sandboxpolicy.ReplaceResult{}, &sandboxpolicy.ExecBindingTerminalError{Audit: r.terminalAudit && audit, Err: errWithdrawn}
 	}
 	if r.revision == plan.Revision {
+		// Nothing is published, so IG's withdrawal shows only as a health
+		// error.
 		return sandboxpolicy.ReplaceResult{Committed: true, ActiveRevision: plan.Revision}, nil
 	}
 	change := plan.ExecClassChange
@@ -200,6 +223,11 @@ func (r *routeBackend) Replace(ctx context.Context, b sandboxpolicy.Binding, pla
 		change, dropped = kept, !kept
 	} else if err := r.guard.BeforeNativeUpdate(ctx, b); err != nil {
 		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
+	}
+	if r.withdrawn {
+		// Only IG's publish tells, after the guard ran; latched.
+		r.terminal, r.terminalAudit = true, r.audit && audit
+		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: dropped}, &sandboxpolicy.ExecBindingTerminalError{Audit: r.terminalAudit, Err: errWithdrawn}
 	}
 	if audit != r.audit {
 		if !change {
@@ -230,8 +258,10 @@ func (r *routeBackend) Close(context.Context) error { return nil }
 
 func (r *routeBackend) attest() (uint64, error) {
 	switch {
-	case !r.live || r.withdrawn:
+	case !r.live:
 		return 0, errors.New("binding has no attestable enforcement owner")
+	case r.withdrawn:
+		return 0, errors.New("route slot is not last-good")
 	case r.attestErr != nil:
 		return 0, r.attestErr
 	}
@@ -254,10 +284,17 @@ func (r *routeBackend) AttestCommittedAuditGeneration(context.Context, sandboxpo
 	if !r.audit {
 		return 0, errors.New("binding's committed exec route is not Audit")
 	}
-	return r.attest()
+	generation, err := r.attest()
+	if r.live && r.withdrawn {
+		err = errors.Join(err, &sandboxpolicy.ExecBindingTerminalError{Err: errWithdrawn})
+	}
+	return generation, err
 }
 func (r *routeBackend) ExecModeSwitchSupported() bool { return true }
 func (r *routeBackend) ExecStrictEligibility(context.Context, sandboxpolicy.Binding) (sandboxpolicy.ExecStrictCensus, error) {
+	if r.withdrawn {
+		return sandboxpolicy.ExecStrictCensus{}, errWithdrawn
+	}
 	return r.census, nil
 }
 
@@ -395,14 +432,28 @@ func (g *releaseRig) denied() bool {
 	return c != nil && c.Mode == restartfence.Strict && c.Owner != g.kernel.live
 }
 
-func (g *releaseRig) ready() metav1.Condition {
+// outcome is what an exec in the container meets: denied by the fence,
+// judged by IG's live route, or unchecked.
+func (g *releaseRig) outcome() string {
+	switch {
+	case g.denied():
+		return "denied"
+	case g.routes.live && !g.routes.withdrawn:
+		return "judged"
+	}
+	return "unchecked"
+}
+
+func (g *releaseRig) condition(name string) metav1.Condition {
 	for _, c := range g.status.got.Status.Conditions {
-		if c.Type == "Ready" {
+		if c.Type == name {
 			return c
 		}
 	}
 	return metav1.Condition{}
 }
+
+func (g *releaseRig) ready() metav1.Condition { return g.condition("Ready") }
 
 // releaseState brings a container to a child state. want is the row right
 // before the table's plan. setup ends with the route live.
@@ -519,99 +570,96 @@ func saysDenied(message string) bool {
 	return strings.Contains(message, "denied") || strings.Contains(message, "denies")
 }
 
-// releaseCell is what a cell ends in. vague: every exec is denied and the
-// status does not say so: a Strict plan on a cgroup IG withdrew, or a
-// Strict route lost, with no release by this agent; origin/main does the
-// same (b4da1318), so these are pinned, not claimed right.
-//
-// hedged: not denied, and the status says denied or unchecked: the child is
-// Strict and bound to a route IG withdrew.
-type releaseCell struct {
-	child                 string
-	denied, vague, hedged bool
-}
+// releaseCell is what a cell ends in: the child, what an exec meets
+// (releaseRig.outcome), Ready's status and reason, and how the status's
+// "denied" differs from the outcome:
+//   - vague: every exec is denied and the status does not say so: a Strict
+//     plan on a cgroup IG withdrew, or a Strict route lost, with no release
+//     by this agent; origin/main does the same (b4da1318), so these are
+//     pinned, not claimed right.
+//   - hedged: unchecked, and the status says denied or unchecked: the child
+//     is Strict and bound to a route IG withdrew.
+type releaseCell struct{ child, outcome, ready, note string }
 
 // releaseCells by state, then plan, then route (live, gone). A state with
 // no live route has one cell per plan. The first census, ok or held once
 // or twice, never changes a cell.
 var releaseCells = map[string]map[string][]releaseCell{
 	"strict bound": {
-		cellAudit:  {{child: "audit/us"}, {child: "strict/unbound", denied: true}},
-		cellNone:   {{child: "none"}, {child: "none"}},
-		cellStrict: {{child: "strict/us"}, {child: "strict/unbound", denied: true, vague: true}},
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", "vague"}},
 	},
 	"strengthened bound": {
-		cellAudit:  {{child: "audit/us"}, {child: "strict/us"}},
-		cellNone:   {{child: "none"}, {child: "none"}},
-		cellStrict: {{child: "strict/us"}, {child: "strict/us", hedged: true}},
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/us", "unchecked", "False/ProtectionUnconfirmed", "hedged"}},
 	},
 	"strengthened unbound": {
-		cellAudit:  {{child: "audit/us"}, {child: "audit/unbound"}},
-		cellNone:   {{child: "none"}, {child: "none"}},
-		cellStrict: {{child: "strict/us"}, {child: "strict/unbound", denied: true}},
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
 	},
 	"strict dead agent": {
-		cellAudit:  {{child: "audit/us"}, {child: "strict/unbound", denied: true}},
-		cellNone:   {{child: "none"}, {child: "none"}},
-		cellStrict: {{child: "strict/us"}, {child: "strict/unbound", denied: true, vague: true}},
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", "vague"}},
 	},
 	"off never exec": {
-		cellAudit:  {{child: "audit/us"}, {child: "audit/unbound"}},
-		cellNone:   {{child: "none"}, {child: "none"}},
-		cellStrict: {{child: "strict/us"}, {child: "strict/unbound", denied: true, vague: true}},
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", "vague"}},
 	},
 	"off released": {
-		cellAudit:  {{child: "audit/us"}, {child: "audit/unbound"}},
-		cellNone:   {{child: "none"}, {child: "none"}},
-		cellStrict: {{child: "strict/unbound", denied: true}, {child: "strict/unbound", denied: true}},
-	},
-	"off released none": {
-		cellAudit:  {{child: "audit/unbound"}},
-		cellNone:   {{child: "none"}},
-		cellStrict: {{child: "strict/unbound", denied: true}},
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
 	},
 	"off withdrawn": {
-		cellAudit:  {{child: "audit/unbound"}},
-		cellNone:   {{child: "none"}},
-		cellStrict: {{child: "strict/unbound", denied: true, vague: true}},
+		cellAudit:  {{"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/unbound", "denied", "False/ProtectionUnconfirmed", "vague"}},
 	},
 	"audit released": {
-		cellAudit:  {{child: "audit/us"}, {child: "audit/unbound"}},
-		cellNone:   {{child: "none"}, {child: "none"}},
-		cellStrict: {{child: "audit/unbound"}, {child: "audit/unbound"}},
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
 	},
 	"audit released bound": {
-		cellAudit:  {{child: "audit/us"}, {child: "audit/us"}},
-		cellNone:   {{child: "none"}, {child: "none"}},
-		cellStrict: {{child: "strict/us"}, {child: "audit/unbound"}},
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/us", "unchecked", "False/ProtectionUnconfirmed", "hedged"}},
 	},
 	"audit released lost": {
-		cellAudit:  {{child: "audit/unbound"}},
-		cellNone:   {{child: "none"}},
-		cellStrict: {{child: "strict/unbound", denied: true}},
+		cellAudit:  {{"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
+	},
+	"off released none": {
+		cellAudit:  {{"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
 	},
 	"audit withdrawn": {
-		cellAudit:  {{child: "audit/unbound"}},
-		cellNone:   {{child: "none"}},
-		cellStrict: {{child: "strict/unbound", denied: true, vague: true}},
+		cellAudit:  {{"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/unbound", "denied", "False/ProtectionUnconfirmed", "vague"}},
 	},
 	"audit dead agent": {
-		cellAudit:  {{child: "audit/us"}, {child: "audit/unbound"}},
-		cellNone:   {{child: "none"}, {child: "none"}},
-		cellStrict: {{child: "strict/us"}, {child: "strict/unbound", denied: true, vague: true}},
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", "vague"}},
 	},
 	"audit bound": {
-		cellAudit:  {{child: "audit/us"}, {child: "audit/us"}},
-		cellNone:   {{child: "none"}, {child: "none"}},
-		cellStrict: {{child: "strict/us"}, {child: "audit/unbound"}},
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
 	},
 }
 
 // The release and adoption state machine (review round 26): each child
 // state, met by each plan, with its route live or withdrawn by IG, after a
-// first census that committed or was held. Asserts the child's final class
-// and owner, whether the container can run no exec at all, and that the
-// status says "denied" exactly then, and is never Ready then.
+// first census that committed or was held.
 func TestExecFenceReleaseTable(t *testing.T) {
 	for _, s := range releaseStates {
 		for _, plan := range []string{cellAudit, cellNone, cellStrict} {
@@ -628,11 +676,18 @@ func TestExecFenceReleaseTable(t *testing.T) {
 							t.Fatalf("setup left child %s, want %s", start, s.want)
 						}
 						r := g.ready()
-						if g.child() != want.child || g.denied() != want.denied {
-							t.Fatalf("child %s denied %v, want %+v (%s: %s)", g.child(), g.denied(), want, r.Reason, r.Message)
+						got := releaseCell{g.child(), g.outcome(), string(r.Status) + "/" + r.Reason, ""}
+						switch says := saysDenied(r.Message); {
+						case says && got.outcome != "denied":
+							got.note = "hedged"
+						case !says && got.outcome == "denied":
+							got.note = "vague"
 						}
-						if saysDenied(r.Message) != (want.hedged || want.denied && !want.vague) || (want.denied || want.hedged) && r.Status == metav1.ConditionTrue {
-							t.Fatalf("want %+v, status %s %s: %s", want, r.Status, r.Reason, r.Message)
+						if got != want {
+							t.Fatalf("got %+v, want %+v: %s", got, want, r.Message)
+						}
+						if e := g.condition(sandboxpolicy.ExecStrictEligible); e.Status == metav1.ConditionTrue {
+							t.Fatalf("not switched, and ExecStrictEligible is True: %s", e.Message)
 						}
 					})
 				}
@@ -653,9 +708,61 @@ func TestExecFenceReleaseHeldStrictThenAudit(t *testing.T) {
 			g.heldRefresh()
 		}
 		g.edit(cellAudit)
-		g.refresh(4)
-		if r := g.ready(); g.child() != "strict/unbound" || !saysDenied(r.Message) || r.Status == metav1.ConditionTrue {
-			t.Fatalf("held %d: child %s, status %s %s: %s", held, g.child(), r.Status, r.Reason, r.Message)
+		for n := range 4 {
+			g.refresh(1)
+			// Never adopted: this agent's route is Strict, so no Audit
+			// commit releases the child.
+			if r := g.ready(); g.child() != "strict/dead" || !saysDenied(r.Message) || strings.Contains(r.Message, "until the release after the Audit commit") || r.Status != metav1.ConditionFalse {
+				t.Fatalf("held %d, refresh %d: child %s, status %s %s: %s", held, n, g.child(), r.Status, r.Reason, r.Message)
+			}
 		}
+	}
+}
+
+// This agent's Audit route over a previous agent's Strict child commits and
+// fails its health check: every exec stays denied and the status says so,
+// until the route attests and the child is released.
+func TestExecFenceReleaseAdoptedUnhealthy(t *testing.T) {
+	g := newReleaseRig(t, cellStrict)
+	g.refresh(1)
+	g.start()
+	g.edit(cellAudit)
+	g.routes.attestErr = errors.New("route not attested")
+	for range 3 {
+		g.refresh(1)
+		if r := g.ready(); g.child() != "strict/dead" || !g.routes.live || !saysDenied(r.Message) || r.Status != metav1.ConditionFalse {
+			t.Fatalf("child %s, status %s %s: %s", g.child(), r.Status, r.Reason, r.Message)
+		}
+	}
+	g.routes.attestErr = nil
+	g.refresh(3)
+	if r := g.ready(); g.child() != "audit/us" || r.Status != metav1.ConditionTrue {
+		t.Fatalf("healed: child %s, status %s %s: %s", g.child(), r.Status, r.Reason, r.Message)
+	}
+}
+
+// A Strict edit over an Audit child that a failed attestation left unbound:
+// never reported eligible while the route does not attest, never denied,
+// and switched once it does.
+func TestExecFenceStrictEditOverUnboundAudit(t *testing.T) {
+	g := newReleaseRig(t, cellAudit)
+	g.refresh(1)
+	g.routes.attestErr = errors.New("route not attested")
+	g.refresh(1)
+	if g.child() != "audit/unbound" {
+		t.Fatalf("setup left child %s", g.child())
+	}
+	g.edit(cellStrict)
+	for range 3 {
+		g.refresh(1)
+		e := g.condition(sandboxpolicy.ExecStrictEligible)
+		if r := g.ready(); g.child() != "audit/unbound" || r.Status != metav1.ConditionFalse || e.Status != metav1.ConditionUnknown || !strings.Contains(e.Message, "route not attested") {
+			t.Fatalf("child %s, Ready %s, ExecStrictEligible %s: %s", g.child(), r.Status, e.Status, e.Message)
+		}
+	}
+	g.routes.attestErr = nil
+	g.refresh(1)
+	if r := g.ready(); g.child() != "strict/us" || r.Status != metav1.ConditionTrue {
+		t.Fatalf("healed: child %s, status %s %s: %s", g.child(), r.Status, r.Reason, r.Message)
 	}
 }

@@ -95,6 +95,9 @@ type execAdoptedFence interface {
 // child did not commit (pending, refused): the fence step never ran.
 var errAdoptedNotCommitted = errors.New("this agent's Audit exec publication has not committed: nothing is attested or released")
 
+// errAdoptedUnhealthy: it committed, and its route failed the health check.
+var errAdoptedUnhealthy = errors.New("this agent's Audit exec route failed its health check: nothing is released")
+
 // rollbackChildUnbound reports what a failed rollback read of its child:
 // unbound, bound, or nothing (read false: keep the last known state).
 func rollbackChildUnbound(err error) (unbound, read bool) {

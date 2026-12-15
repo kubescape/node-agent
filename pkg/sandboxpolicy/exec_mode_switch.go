@@ -1204,8 +1204,9 @@ func (c *Controller) attemptRollback(ctx context.Context, key string, sw execSwi
 	if unbound, read := rollbackChildUnbound(err); read {
 		sw.rollbackUnbound = unbound
 	}
-	if errors.Is(err, ErrExecFenceRouteGone) && !sw.rollbackEnded {
-		// No route left to attest: as a binding IG withdrew.
+	if errors.Is(err, ErrExecFenceRouteGone) || errors.As(err, new(*ExecBindingTerminalError)) {
+		// No route left to attest, or IG withdrew it. The publication may
+		// never say so: the fence or an unread census refuses it first.
 		sw.rollbackEnded = true
 	}
 	c.execSwitches[key] = sw
@@ -1738,6 +1739,18 @@ func (c *Controller) markStrictward(ctx context.Context, key string, b preparedE
 		return b
 	}
 	census, err := c.strictCensus(ctx, key, execPolicies(b.plan)[0].Identity.UID)
+	if err == nil && census.Eligible() {
+		if bindErr := c.bindAuditChild(ctx, key); bindErr != nil {
+			// The fence would refuse the switch: never reported eligible.
+			read := c.strictCensusReads[key]
+			read.census, read.err = nil, bindErr
+			c.strictCensusReads[key] = read
+			if b.held == nil {
+				return b // refused as without the switch (keeps-Audit), retried
+			}
+			err = bindErr
+		}
+	}
 	if err != nil || !census.Eligible() {
 		if b.held != nil && b.holdRestore {
 			// A held Audit route (holdExec read the same census, so this
@@ -1771,6 +1784,23 @@ func (c *Controller) markStrictward(ctx context.Context, key string, b preparedE
 	return b
 }
 
+// execAuditBindFence binds a binding's unbound Audit child to this agent's
+// attested committed Audit route (nil when it is bound already): the fence
+// switches only a bound child to Strict.
+type execAuditBindFence interface {
+	BindCommittedAudit(context.Context, Binding) error
+}
+
+// bindAuditChild is BindCommittedAudit for key, before a switch to Strict
+// (nil with no fence). Callers hold c.mu.
+func (c *Controller) bindAuditChild(ctx context.Context, key string) error {
+	f, ok := c.options.ExecFence.(execAuditBindFence)
+	if !ok {
+		return nil
+	}
+	return c.withRollbackBudget(ctx, func(ctx context.Context) error { return f.BindCommittedAudit(ctx, c.bindings[key]) })
+}
+
 // rollbackStrengthen asks the fence to bind a child it strengthened for an
 // Audit to Strict switch back to the committed Audit route (nil: nothing to
 // do, or no fence).
@@ -1782,6 +1812,12 @@ func (c *Controller) rollbackStrengthen(ctx context.Context, key string) error {
 	if !ok {
 		return errors.New("the exec restart fence cannot roll back a strengthened child")
 	}
+	return c.withRollbackBudget(ctx, func(ctx context.Context) error { return rollback.RollbackClassStrengthen(ctx, c.bindings[key]) })
+}
+
+// withRollbackBudget runs one fence step that attests a route, within the
+// reconcile's rollback cap. Callers hold c.mu.
+func (c *Controller) withRollbackBudget(ctx context.Context, step func(context.Context) error) error {
 	// Under c.mu, which BindStarting also takes within the start gate's
 	// work deadline (the NRI request timeout, 2 s by default, minus a 250 ms
 	// reply margin): every rollback of a reconcile (the retries of earlier
@@ -1802,7 +1838,7 @@ func (c *Controller) rollbackStrengthen(ctx context.Context, key string) error {
 	if left <= 0 {
 		spentCtx, cancelSpent := context.WithCancelCause(ctx)
 		cancelSpent(errSwitchBudget)
-		err := rollback.RollbackClassStrengthen(spentCtx, c.bindings[key])
+		err := step(spentCtx)
 		if err != nil {
 			err = fmt.Errorf("%w: %w", errSwitchBudget, err)
 		}
@@ -1812,7 +1848,7 @@ func (c *Controller) rollbackStrengthen(ctx context.Context, key string) error {
 	defer func() { c.rollbackSpent += time.Since(start) }()
 	budgetCtx, cancel := context.WithTimeout(ctx, left)
 	defer cancel()
-	return rollback.RollbackClassStrengthen(budgetCtx, c.bindings[key])
+	return step(budgetCtx)
 }
 
 // strictSwitchOutcome records the outcome of an Audit to Strict switch

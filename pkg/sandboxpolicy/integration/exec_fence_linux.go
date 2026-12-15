@@ -1042,7 +1042,8 @@ func (m *ExecFenceManager) leftByPrevious(key uint64, old rf.ChildState) (bool, 
 		return false, nil
 	}
 	native := m.native[key]
-	if native != nil && native.strengthened {
+	if native != nil && (native.strengthened || native.class == rf.Strict) {
+		// Over this agent's Strict route no Audit commit would release it.
 		return false, nil
 	}
 	// Native-only custody (pod 0) is of a route published while the pod's
@@ -1627,6 +1628,7 @@ var _ interface {
 	ReleaseStrictChild(context.Context, sandboxpolicy.Binding) error
 	StrictChildReleased(context.Context, sandboxpolicy.Binding) bool
 	ReleasedChildKeepsAudit(context.Context, sandboxpolicy.Binding) bool
+	BindCommittedAudit(context.Context, sandboxpolicy.Binding) error
 } = (*ExecFenceManager)(nil)
 
 // AdoptedStrictChild reports whether the last census kept a previous
@@ -1868,6 +1870,85 @@ func (m *ExecFenceManager) RollbackClassStrengthen(ctx context.Context, b sandbo
 	m.bindings[key] = v
 	if r := m.native[key]; r != nil {
 		r.strengthened = false
+	}
+	return nil
+}
+
+// BindCommittedAudit binds the binding's unbound Audit child (its route
+// failed an attestation, or a census just republished it) to this agent's
+// committed Audit route, attested first, as VerifyAndMove does for an Audit
+// plan: an Audit child never denies, and the known Audit custody excludes a
+// route that may be Strict (R1). Nil when the child is bound already. An
+// error means the fence would refuse the switch to Strict. The row is read
+// at the custody's child, so a held last census does not matter.
+func (m *ExecFenceManager) BindCommittedAudit(ctx context.Context, b sandboxpolicy.Binding) error {
+	key := fenceBindingID(b)
+	m.mu.Lock()
+	if m.refusal != nil {
+		m.mu.Unlock()
+		return m.refusal
+	}
+	native := m.native[key]
+	if native == nil || native.pod == 0 || native.class != rf.Audit || native.maybeAudit {
+		m.mu.Unlock()
+		return errors.New("no exec fence child of this agent's committed Audit route is known yet, retried at the next refresh")
+	}
+	receipt := *native
+	state, found, err := m.kernel.ReadPod(receipt.pod)
+	var child *rf.ChildState
+	for i := range state.Children {
+		if found && state.Children[i].ChildRef == receipt.child {
+			child = &state.Children[i]
+		}
+	}
+	bound := false
+	if err == nil && child != nil {
+		bound, err = m.childBound(*child)
+	}
+	attester, _ := m.attester.(CommittedAuditAttester)
+	nativeEpoch, validator := m.nativeEpoch, m.validator
+	m.mu.Unlock()
+	switch {
+	case err != nil:
+		return err
+	case bound:
+		return nil
+	case child == nil || child.Mode != rf.Audit:
+		return errors.New("the container's exec fence child is not Audit, so it cannot be bound to its Audit exec route")
+	case attester == nil:
+		return errors.New("no committed Audit route attester")
+	}
+	// Never call the attester under m.mu (as VerifyAndMove).
+	lease, err := validator.Acquire(ctx, b)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	generation, err := attester.AttestCommittedAuditGeneration(ctx, b)
+	if err == nil && generation == 0 {
+		err = errors.New("zero native generation")
+	}
+	if err == nil {
+		err = lease.Check()
+	}
+	if err != nil {
+		return fmt.Errorf("the container's Audit exec route is not attested: %w", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refusal != nil {
+		return m.refusal
+	}
+	if now := m.native[key]; now != native || *now != receipt || m.nativeEpoch != nativeEpoch {
+		return errors.New("exec fence changed during the Audit route's attestation")
+	}
+	// A row changed since the read refuses the move (its revision).
+	ref, err := m.kernel.MoveChild(state.PodRef, receipt.child, generation)
+	if err != nil {
+		return err
+	}
+	if _, ok := m.pods[receipt.pod]; ok {
+		m.pods[receipt.pod] = ref
 	}
 	return nil
 }

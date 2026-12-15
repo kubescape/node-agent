@@ -703,7 +703,10 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   read, or read no history (an unstamped census with nothing else
   counted; gauge `unknown`, never ineligible). True (`NoAuditHistory`): every census read no history, and the
   switch did not commit for another cause (a drain, a refusal). It is
-  never True on a failed census. When IG's own census at the commit
+  never True on a failed census, nor for a container whose exec fence
+  child is not bound to its Audit route: the agent binds it first
+  (`ExecFenceManager.BindCommittedAudit`, after attesting the committed
+  Audit route) and reports Unknown with the cause while that fails. When IG's own census at the commit
   refuses the switch, its counts replace the read made before the
   publication (False, counted by the gauge), also for a reconcile between
   refreshes: until the next refresh reads IG again, none reports the older
@@ -2277,11 +2280,10 @@ switch after a hold does not judge them again (see
     backoff that doubles from 10 s up to 5 minutes) and the policy
     reports `ExecModeSwitchRestartRequired` ("every exec in it is denied
     now, or none is checked ... restart the container") while the policy
-    stays Strict. An edit back to Audit releases the child (below), except
-    a bound one whose route IG withdrew before any refresh reported it:
-    the Audit edit is refused before IG is asked, so the child stays
-    Strict and bound, Ready=False, and an agent restart then denies every
-    exec.
+    stays Strict. An edit back to Audit releases the child (below). The
+    withdrawal is also read when the rollback's attestation fails
+    (`FullBackend.AttestCommittedAuditGeneration`), because the fence or an
+    unread census can refuse every publication that would report it.
   - An agent outage while a rollback is pending (the child Strict, bound
     to this agent's Audit route) denies every exec of the container until
     it restarts (fail-closed).
@@ -2383,7 +2385,8 @@ switch after a hold does not judge them again (see
     `ExecModeSwitching` ("every exec in it is denied until the release
     after the Audit commit; retried at each refresh"), also while the Audit
     publication is pending or refused (no attestation, refence or release
-    runs then, R1); a failed attestation or release keeps the child Strict
+    runs then, R1) or committed and failing its health check; a failed
+    attestation or release keeps the child Strict
     and is retried at each refresh. After the release the status is the
     release wording ("released; Audit exec policy pending republish") until
     the census republished the child. A Strict plan keeps the child (a
@@ -2392,8 +2395,9 @@ switch after a hold does not judge them again (see
     good (it withdrew the cgroup before), no Audit commit can release the
     child: Ready=False, "every exec in it is denied until the container
     restarts". A child met first by a held census under a Strict plan,
-    then edited to Audit before that route took it over, is not released
-    either: every exec is denied until the container restarts, and the
+    then edited to Audit before that route took it over, is not adopted or
+    released either (this agent's route is Strict, so no Audit commit
+    would release it): every exec is denied until the container restarts, and the
     status says so. Each child state, plan and route, with the first census
     committed or held, is in `TestExecFenceReleaseTable`. Kernel evidence:
     `TestExecFenceSwitchKernel` phases `strengthen-kill`,

@@ -143,6 +143,23 @@ func (i *sharedInstance) strictEligibility(ctx context.Context) (sandboxpolicy.E
 	return census, nil
 }
 
+// withdrawn is IG's terminal refusal of this binding: latched by a
+// publication, or read from the session (its class-change read refuses a
+// withdrawn binding before any kernel read); nil when neither says so.
+func (i *sharedInstance) withdrawn(ctx context.Context) error {
+	i.mu.Lock()
+	terminal := i.terminal
+	session, ok := i.session.(sharedEligibilitySession)
+	i.mu.Unlock()
+	if terminal != nil || !ok {
+		return terminal
+	}
+	if _, err := session.ClassChangeEligibility(ctx); errors.Is(err, fullruntime.ErrSharedBindingWithdrawn) {
+		return err
+	}
+	return nil
+}
+
 // ExecStrictEligibility is IG's advisory census of the binding's live Audit
 // exec route (sandboxpolicy.ExecStrictEligibilityReader).
 func (b *FullBackend) ExecStrictEligibility(ctx context.Context, binding sandboxpolicy.Binding) (sandboxpolicy.ExecStrictCensus, error) {
