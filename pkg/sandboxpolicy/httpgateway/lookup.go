@@ -27,14 +27,16 @@ const DefaultLookupSocket = "/run/kubescape-sandbox/lookup.sock"
 //	200 {"namespace","pod","container","controller":{"kind","name"},
 //	     "bindingId","policies":[{"uid","generation"}]}
 //	404 when the cgroup is not bound
+//	503 before the first reconcile after a start, when the owners are not known yet
 //
 // The cgroup id is the one in a conns entry. "container" is empty when that
 // cgroup is the pod's own. The answer says who the workload is and which
 // policy objects cover it; it does not carry their rules.
 const LookupPath = "/v1/workload"
 
-// LookupHandler answers workload lookups from owner (the reconciler's Owner).
-func LookupHandler(owner func(cgroup uint64) (Workload, bool)) http.Handler {
+// LookupHandler answers workload lookups from owner (the reconciler's Owner)
+// once ready (the reconciler's Ready; nil: always) says the owners are known.
+func LookupHandler(owner func(cgroup uint64) (Workload, bool), ready func() bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(LookupPath, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -45,6 +47,11 @@ func LookupHandler(owner func(cgroup uint64) (Workload, bool)) http.Handler {
 		cgroup, err := strconv.ParseUint(r.URL.Query().Get("cgroup"), 10, 64)
 		if err != nil || cgroup == 0 {
 			http.Error(w, "cgroup must be a cgroup id", http.StatusBadRequest)
+			return
+		}
+		if ready != nil && !ready() {
+			// Not 404: the kernel may still bind the cgroup from pins an earlier process left.
+			http.Error(w, "node-agent has not reconciled the bindings yet", http.StatusServiceUnavailable)
 			return
 		}
 		workload, ok := owner(cgroup)
@@ -68,7 +75,7 @@ func ServeLookup(ctx context.Context, path string, owner func(cgroup uint64) (Wo
 	if err != nil {
 		return err
 	}
-	return ServeLookupOn(ctx, listener, owner)
+	return ServeLookupOn(ctx, listener, owner, nil)
 }
 
 // setLookupDirAccess is lookupDirAccess; tests make it fail.
@@ -114,9 +121,9 @@ func ListenLookup(path string, gid int) (net.Listener, error) {
 }
 
 // ServeLookupOn serves workload lookups on listener until ctx ends, then
-// closes it (which removes a unix socket file).
-func ServeLookupOn(ctx context.Context, listener net.Listener, owner func(cgroup uint64) (Workload, bool)) error {
-	server := &http.Server{Handler: LookupHandler(owner), ReadHeaderTimeout: 5 * time.Second}
+// closes it (which removes a unix socket file). See LookupHandler for ready.
+func ServeLookupOn(ctx context.Context, listener net.Listener, owner func(cgroup uint64) (Workload, bool), ready func() bool) error {
+	server := &http.Server{Handler: LookupHandler(owner, ready), ReadHeaderTimeout: 5 * time.Second}
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)

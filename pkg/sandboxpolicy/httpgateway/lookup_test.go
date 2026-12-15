@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -174,7 +175,7 @@ func TestLookupRefusesToReplaceAFile(t *testing.T) {
 
 // An owner with no policies still answers with a list, not null.
 func TestLookupPoliciesNeverNull(t *testing.T) {
-	h := LookupHandler(func(uint64) (Workload, bool) { return Workload{Pod: "p"}, true })
+	h := LookupHandler(func(uint64) (Workload, bool) { return Workload{Pod: "p"}, true }, nil)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -189,5 +190,29 @@ func TestLookupPoliciesNeverNull(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(body), `"policies":[]`) {
 		t.Errorf("answer %s", body)
+	}
+}
+
+// A restarted node-agent adopts the pinned bindings, so the kernel keeps
+// redirecting the pod; until the first reconcile names the owners the socket
+// must not answer "not bound".
+func TestLookupNotReadyBeforeFirstApply(t *testing.T) {
+	maps := newFakeMaps()
+	maps.bindings[101] = Binding{ID: 1, Posture: PostureAllow} // left pinned by the earlier process
+	r := NewReconciler(maps)
+	h := LookupHandler(r.Owner, r.Ready)
+	get := func() int {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/workload?cgroup=101", nil))
+		return w.Code
+	}
+	if got := get(); got != http.StatusServiceUnavailable {
+		t.Fatalf("before the first reconcile: %d, want %d", got, http.StatusServiceUnavailable)
+	}
+	if _, err := r.Apply([]Pod{pod("a", rootA, 100, policy("uid-1", 3))}, "", Rotation{}, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(); got != http.StatusOK {
+		t.Fatalf("after the first reconcile: %d, want %d", got, http.StatusOK)
 	}
 }
