@@ -189,7 +189,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		m.wg.Add(1)
 		go func() {
 			defer m.wg.Done()
-			if err := ServeLookupOn(runCtx, lookup, m.rec.Owner); err != nil {
+			if err := ServeLookupOn(runCtx, lookup, m.rec.Owner, m.rec.Ready); err != nil {
 				m.report(fmt.Errorf("httpgateway: lookup socket: %w", err))
 			}
 		}()

@@ -307,13 +307,19 @@ GET /v1/workload?cgroup=<id>
 200 {"namespace","pod","container","controller":{"kind","name"},
      "bindingId","policies":[{"uid","generation"}]}
 404 when the cgroup is not bound
+503 before the first Apply after a start
 400 when the query is not a cgroup id
 ```
 
 `container` is empty when the cgroup is the pod's own. `policies` are the
 objects that cover the pod, sorted by UID; the answer does not carry their
 rules. The answers come from the reconciler's last `Apply`, so a pod that a
-policy selects but that is not bound answers 404.
+policy selects but that is not bound answers 404. Until the first `Apply` after a
+start the socket answers 503 instead: the redirect keeps running from the pins an
+earlier process left, so the kernel still binds cgroups the reconciler has not
+named yet, and a 404 then would have the processor reject a bound pod's request.
+The processor treats 503 as a socket that does not answer and serves its cached
+answer.
 
 `ServeLookup` creates the socket with mode 0660 and removes it on shutdown.
 Its group is `sandboxPolicyGatewayProcessorGID` (the gateway processor's
