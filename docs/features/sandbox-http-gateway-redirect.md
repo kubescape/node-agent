@@ -235,7 +235,8 @@ A refusal or reset read after the deadline is still a refusal: only a request
 that ran out of time is a timeout. Go's HTTP transport can report the deadline
 instead of a refusal or reset it read as the deadline passed, so the default
 prober records each dial's error, and each read or write error of the
-connection, against the request using it. It waits up to 100 ms for a dial
+connection, against the request using it, and checks them when the request
+or its 200 body ends at the deadline. It waits up to 100 ms for a dial
 still running. An EOF or a connection the transport closed itself is not
 recorded. The lag
 timer counts from the round's start, even when its goroutine first runs late.

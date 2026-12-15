@@ -1087,3 +1087,44 @@ func TestGateResetAtTheDeadlineOpens(t *testing.T) {
 	}
 	f.want("reset", GateFailingOpen, [3]Gate{1, 1, 0})
 }
+
+// A reset partway through a 200 body opens the gate on the first round, even
+// when node-agent reads it after the deadline and was starved (repro by
+// matthyx).
+func TestGateBodyResetAtTheDeadlineOpens(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\na"))
+		time.Sleep(20 * time.Millisecond)
+		_ = conn.(*net.TCPConn).SetLinger(0)
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+	var resets atomic.Int32
+	tr := ProbeTransport()
+	dial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return lateReset{c, &resets}, nil
+	}
+	f := newGateFixture(t)
+	f.gate.lag = func() func() time.Duration { return func() time.Duration { return 90 * time.Millisecond } }
+	h, starved := f.gate.round(context.Background(), HTTPProber{Base: srv.URL, Client: &http.Client{Transport: tr}})
+	if n := resets.Load(); n != 3 {
+		t.Fatalf("%d reset reads, want 3", n)
+	}
+	if h.TimedOut || starved {
+		t.Errorf("health %+v starved %v: want a reset, not a timeout", h, starved)
+	}
+	if err := f.gate.observeRound(context.Background(), h, starved); err != nil {
+		t.Fatal(err)
+	}
+	f.want("body reset", GateFailingOpen, [3]Gate{1, 1, 0})
+}

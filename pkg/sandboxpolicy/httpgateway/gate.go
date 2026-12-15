@@ -91,8 +91,9 @@ func (p HTTPProber) Probe(ctx context.Context) Health {
 		defer resp.Body.Close()
 		body, err = io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 		if err != nil {
-			// An error status is an answer, whatever its body does.
-			return nil, false, resp.StatusCode == http.StatusOK && timeout(err)
+			// An error status is an answer, whatever its body does; a reset
+			// mid-body can also surface as the deadline.
+			return nil, false, resp.StatusCode == http.StatusOK && timeout(err) && !watch.failed(dialGrace)
 		}
 		return body, resp.StatusCode == http.StatusOK, false
 	}
