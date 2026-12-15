@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -989,6 +990,19 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 				mode = old.Mode
 			}
 		}
+		if mode == rf.Strict && !slices.ContainsFunc(state.Children, func(old rf.ChildState) bool { return old.ID == c.cgroups.ContainerID }) {
+			// The first fence child of a route published while the pod's
+			// censuses were held. Over a committed Audit route it is Audit,
+			// as a live child that keepsAudit keeps: a Strict one would be
+			// bound to no route and deny every exec. Over an outcome not
+			// known it is Strict (R1: the route is not proven Audit) and the
+			// publication refused, which says that every exec is denied.
+			if m.committedAudit(c.identity) {
+				mode = rf.Audit
+			} else {
+				routeAudit = m.routeAudit(c.identity)
+			}
+		}
 		// Unknown new children remain under the pod fallback, not invented Off.
 		if mode == 0 {
 			continue
@@ -1107,6 +1121,14 @@ func (m *ExecFenceManager) NativeOutcomeUnknown(b sandboxpolicy.Binding) {
 	if native := m.native[fenceBindingID(b)]; native != nil && native.class != 0 {
 		native.maybeAudit = true
 	}
+}
+
+// committedAudit reports whether this agent's route of the binding is known
+// to run Audit: committed, with no Audit publication or switch to Strict of
+// unknown outcome.
+func (m *ExecFenceManager) committedAudit(key uint64) bool {
+	native := m.native[key]
+	return native != nil && native.class == rf.Audit && !native.maybeAudit && !native.strengthened
 }
 
 func (m *ExecFenceManager) keepsAudit(key uint64) bool {
@@ -1374,8 +1396,14 @@ func (m *ExecFenceManager) BeforeReplace(_ context.Context, b sandboxpolicy.Bind
 	if errors.Is(err, errExecFenceKeepsStrict) {
 		bound, readErr := m.strictChildBound(m.bindings[key])
 		// While the route may be Audit, a bound Strict child is not a
-		// confirmed Strict route (R4): unknown, never owned.
-		return &sandboxpolicy.ExecFenceKeepsStrictError{Bound: bound, Unknown: readErr != nil || m.routeAudit(key)}
+		// confirmed Strict route (R4): unknown, never owned. An unbound one
+		// denies every exec whatever the route is.
+		return &sandboxpolicy.ExecFenceKeepsStrictError{Bound: bound, Unknown: readErr != nil || bound && m.routeAudit(key)}
+	}
+	var keepsAudit *sandboxpolicy.ExecKeepsAuditError
+	if v := m.bindings[key]; errors.As(err, &keepsAudit) && v.mode == rf.Strict {
+		bound, readErr := m.strictChildBound(v)
+		keepsAudit.Denied = readErr == nil && !bound
 	}
 	return err
 }

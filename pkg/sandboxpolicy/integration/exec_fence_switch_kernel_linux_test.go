@@ -94,6 +94,9 @@ import (
 //     bound) and its rollback pending; IG's session then withdraws the
 //     route (injected: IG never does this to a committed route by itself).
 //     Every exec then runs unchecked; the Audit edit releases the child.
+//   - held-census: the first census is held (injected lease error), so the
+//     Audit route is published with no fence child; a Strict edit then
+//     creates the child Audit and switches the running container.
 //
 // Environment: NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1, FENCE_PROVISION_BIN,
 // FENCE_SWITCH_PHASE, FENCE_SWITCH_CONTAINER_ID, FENCE_SWITCH_PID and FENCE_SWITCH_POD_UID (a
@@ -104,7 +107,7 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		t.Skip("set NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 on a disposable BPF LSM host")
 	}
 	phase, bin := os.Getenv("FENCE_SWITCH_PHASE"), os.Getenv("FENCE_PROVISION_BIN")
-	phases := []string{"clean", "kill", "after-kill", "strengthen", "rollback", "release", "strengthen-kill", "after-strengthen-kill", "bind-audit", "withdrawn"}
+	phases := []string{"clean", "kill", "after-kill", "strengthen", "rollback", "release", "strengthen-kill", "after-strengthen-kill", "bind-audit", "withdrawn", "held-census"}
 	if os.Geteuid() != 0 || bin == "" || !slices.Contains(phases, phase) {
 		t.Fatalf("needs root, FENCE_PROVISION_BIN and FENCE_SWITCH_PHASE (%s)", strings.Join(phases, " | "))
 	}
@@ -234,7 +237,7 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		_ = m.Close()
 		return
 	}
-	if phase == "bind-audit" || phase == "withdrawn" {
+	if phase == "bind-audit" || phase == "withdrawn" || phase == "held-census" {
 		fenceControllerPhases(ctx, t, phase, m, full, attester, verdicts, b, self, podRow)
 	}
 	if phase == "strengthen" || phase == "rollback" || phase == "release" || phase == "strengthen-kill" {
@@ -557,7 +560,7 @@ func fenceIGSession(t *testing.T, full *igbackend.FullBackend) *fullruntime.Bind
 	return (*fullruntime.BindingSession)(session.UnsafePointer())
 }
 
-// fenceControllerPhases is bind-audit and withdrawn: policy edits and
+// fenceControllerPhases is bind-audit, withdrawn and held-census: policy edits and
 // refreshes of the real controller over the fence, the backend and IG.
 func fenceControllerPhases(ctx context.Context, t *testing.T, phase string, m *ExecFenceManager, full *igbackend.FullBackend, attester *failingAttester, verdicts *deniedPathVerdicts,
 	b sandboxpolicy.Binding, self uint64, podRow func(string) rf.ChildState) {
@@ -599,10 +602,8 @@ func fenceControllerPhases(ctx context.Context, t *testing.T, phase string, m *E
 		}
 		return metav1.Condition{}
 	}
-	// step refreshes once (a retry backoff later) and checks the child, the
-	// exec outcomes (the denied path's exit code; the allowed one runs),
-	// whether IG judged the denied path (a verdict), and Ready.
-	step := func(label string, mode rf.Mode, bound bool, deny string, judged bool, ready metav1.ConditionStatus) {
+	// refresh is one refresh, a retry backoff after the last.
+	refresh := func(label string) {
 		t.Helper()
 		now = now.Add(10 * time.Minute)
 		err := controller.Refresh(ctx, func(context.Context, func(sandboxpolicy.Binding) bool) ([]sandboxpolicy.Binding, error) {
@@ -610,9 +611,11 @@ func fenceControllerPhases(ctx context.Context, t *testing.T, phase string, m *E
 		})
 		r, e := condition("Ready"), condition(sandboxpolicy.ExecStrictEligible)
 		t.Logf("REFRESH %s: err %v\n  Ready %s/%s %s\n  ExecStrictEligible %s/%s %s", label, err, r.Status, r.Reason, r.Message, e.Status, e.Reason, e.Message)
-		if row := podRow(label); row.Mode != mode || (row.Owner == self) != bound {
-			t.Fatalf("%s: child %+v, want mode %v bound %v", label, row, mode, bound)
-		}
+	}
+	// probe checks the exec outcomes (the denied path's exit code; the
+	// allowed one runs) and whether IG judged the denied path (a verdict).
+	probe := func(label, deny string, judged bool) {
+		t.Helper()
 		before := verdicts.n.Load()
 		if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc="+deny+"\n") || !strings.Contains(out, "allow rc=0\n") {
 			t.Fatalf("%s: %q, want the denied path rc %s and the allowed one run", label, out, deny)
@@ -623,9 +626,32 @@ func fenceControllerPhases(ctx context.Context, t *testing.T, phase string, m *E
 		if got := verdicts.n.Load() > before; got != judged {
 			t.Fatalf("%s: IG verdict on the denied path %v, want %v", label, got, judged)
 		}
+	}
+	// step refreshes once and checks the child, the execs and Ready.
+	step := func(label string, mode rf.Mode, bound bool, deny string, judged bool, ready metav1.ConditionStatus) {
+		t.Helper()
+		refresh(label)
+		if row := podRow(label); row.Mode != mode || (row.Owner == self) != bound {
+			t.Fatalf("%s: child %+v, want mode %v bound %v", label, row, mode, bound)
+		}
+		probe(label, deny, judged)
+		r, e := condition("Ready"), condition(sandboxpolicy.ExecStrictEligible)
 		if r.Status != ready || e.Status == metav1.ConditionTrue {
 			t.Fatalf("%s: Ready %q, want %q; ExecStrictEligible %q, want not True", label, r.Status, ready, e.Status)
 		}
+	}
+	if phase == "held-census" {
+		held := &holdingValidator{Validator: m.validator, held: true}
+		m.validator = held
+		refresh("first census held")
+		if r := condition("Ready"); r.Status != metav1.ConditionFalse || !m.NativeOnly(ctx, b) {
+			t.Fatalf("held census: Ready %s, native-only %v, want False and no fence child", r.Status, m.NativeOnly(ctx, b))
+		}
+		probe("first census held", "0", true)
+		held.held = false
+		edit(api.ModeEnforce, 2)
+		step("Strict edit", rf.Strict, true, "126", true, metav1.ConditionTrue)
+		return
 	}
 	step("audit", rf.Audit, true, "0", true, metav1.ConditionTrue)
 	if phase == "bind-audit" {
@@ -658,6 +684,19 @@ func fenceControllerPhases(ctx context.Context, t *testing.T, phase string, m *E
 	// judged until it restarts, and Ready stays False.
 	step("Audit edit", rf.Strict, true, "0", false, metav1.ConditionFalse)
 	step("released", rf.Audit, false, "0", false, metav1.ConditionFalse)
+}
+
+// holdingValidator refuses every lease while held, which holds the census.
+type holdingValidator struct {
+	igbackend.Validator
+	held bool
+}
+
+func (v *holdingValidator) Acquire(ctx context.Context, b sandboxpolicy.Binding) (igbackend.Lease, error) {
+	if v.held {
+		return nil, errors.New("injected lease error")
+	}
+	return v.Validator.Acquire(ctx, b)
 }
 
 // deniedPathVerdicts counts IG's verdicts on the probe's denied path.

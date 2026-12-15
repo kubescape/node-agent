@@ -210,10 +210,11 @@ NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 FENCE_PROVISION_BIN=$PWD/fence-provision F
 | `after-strengthen-kill` (same pod, right after `strengthen-kill`) | a new process adopts the fence: the child is Strict, bound to the dead incarnation; every exec in the container is refused (fail-closed). The Audit publication (the policy reverted) commits and the child is released and republished Audit, as in `after-kill` |
 | `bind-audit` (fresh pod) | the real controller drives the edits: a failed attestation (injected) leaves the Audit child unbound; a Strict edit does not switch and `ExecStrictEligible` is Unknown with the cause while it fails; the first refresh after it heals binds the child (`BindCommittedAudit`) and switches the running container: the denied path is refused (rc 126) |
 | `withdrawn` (fresh pod) | the real controller; the container gets Audit history after the guard's strengthen, so IG refuses the switch, and the rollback cannot attest (injected). IG's session then withdraws the route (injected with IG's own withdrawal): with the child still Strict and bound, every exec runs with no verdict, and the status names the withdrawal. After the edit to Audit the child is released and republished Audit at the second refresh. IG refuses that cgroup for the container's life, so no exec is judged until it restarts and Ready stays False |
+| `held-census` (fresh pod) | the real controller; the first census is held (injected), so the Audit route is published and judges execs with no fence child (Ready False). The refresh after a Strict edit creates the child Audit, binds it and switches the running container: the denied path is refused (rc 126), Ready True |
 
 The four Audit to Strict phases (SUB-10616) passed on AL2023 6.12.113 and 6.18.56
 (x86), with every `TestExecHoldControllerE2EKernel` case of the table above.
-`bind-audit` and `withdrawn` passed on 6.18.56 only so far.
+`bind-audit`, `withdrawn` and `held-census` passed on 6.18.56 only so far.
 
 Measured on AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3.7, runc 1.4.3),
 IG `4a2729b5`.

@@ -2183,8 +2183,8 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// its Strict child is bound to this agent's live route (a failed
 			// Audit to Strict publication can leave an owned Audit route and
 			// a refenced Strict child that denies every exec: only when the
-			// fence did not know the route's class, native-only custody of a
-			// held pod; a known live Audit route keeps Audit, keepsAudit).
+			// fence did not know the route's class or the outcome of its
+			// last Audit publication; a known Audit route keeps Audit).
 			if !owned {
 				// No committed exec route of this agent (a first
 				// publication that is pending or that IG refused): there

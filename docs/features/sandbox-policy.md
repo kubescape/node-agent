@@ -1155,6 +1155,13 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   class change. The fence refences the child (denies it) first,
   republishes it Strict, and hands it over again once its Strict route is
   verified.
+  A container whose first censuses were held has a route and
+  no child yet: over a committed Audit route its first child is Audit too
+  (`ExecFenceManager.committedAudit`), so a Strict edit switches it, or is
+  refused for its Audit history, as for any live Audit child. If an Audit
+  publication on that route has an unknown outcome, the child is Strict and
+  bound to no route: the fence denies every exec until the container
+  restarts, and the status says so.
   **Strict to Audit.** A live child is never weakened from Strict to Audit
   by the census. On a node that supports the live exec mode switch the
   running container is switched in place instead (see
@@ -1174,8 +1181,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   Strict Known limits; after a
   failed Strict publication of a child the fence strengthened, it is
   refenced while this agent still runs its Audit route, which happens only
-  when the fence did not know the route's class: native-only custody of a
-  held pod) nothing hands it over, and the fence denies every
+  when the fence did not know the route's class or the outcome of its last
+  Audit publication) nothing hands it over, and the fence denies every
   exec in the container until the container restarts; the status message
   says so; a kept route that fails attestation in the same pass is refenced
   and reported as denying every exec. The message covers every binding of
@@ -2283,7 +2290,11 @@ switch after a hold does not judge them again (see
     stays Strict. An edit back to Audit releases the child (below). The
     withdrawal is also read when the rollback's attestation fails
     (`FullBackend.AttestCommittedAuditGeneration`), because the fence or an
-    unread census can refuse every publication that would report it.
+    unread census can refuse every publication that would report it. This
+    is defence in depth: with the pinned IG, no path found in its source
+    withdraws a committed route by itself while this agent runs (only this
+    agent's own removal does, or a refused first publication, whose child
+    was never bound).
   - An agent outage while a rollback is pending (the child Strict, bound
     to this agent's Audit route) denies every exec of the container until
     it restarts (fail-closed).

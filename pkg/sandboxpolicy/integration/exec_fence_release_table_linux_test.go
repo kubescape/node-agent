@@ -162,6 +162,7 @@ type routeBackend struct {
 	terminal, terminalAudit bool
 
 	refuse    error // IG refuses the next class change
+	unknown   bool  // IG cannot tell the outcome of the next Audit revision
 	attestErr error
 	census    sandboxpolicy.ExecStrictCensus
 }
@@ -228,6 +229,12 @@ func (r *routeBackend) publish(ctx context.Context, b sandboxpolicy.Binding, pla
 		// Only IG's publish tells, after the guard ran; latched.
 		r.terminal, r.terminalAudit = true, r.audit && audit
 		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: dropped}, &sandboxpolicy.ExecBindingTerminalError{Audit: r.terminalAudit, Err: errWithdrawn}
+	}
+	if r.unknown && audit {
+		// IG latches the session: nothing is published on it again.
+		r.guard.NativeOutcomeUnknown(b)
+		r.terminal = true
+		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errors.New("publication outcome unknown")
 	}
 	if audit != r.audit {
 		if !change {
@@ -531,6 +538,7 @@ var releaseStates = []releaseState{
 		g.refresh(1)
 	}},
 	{name: "audit dead agent", want: "audit/dead", start: cellAudit, restarts: true},
+	{name: "audit no census yet", want: "none", start: cellAudit, setup: (*releaseRig).heldRefresh},
 	{name: "audit bound", want: "audit/us", start: cellAudit, setup: func(g *releaseRig) { g.refresh(1) }},
 }
 
@@ -650,6 +658,11 @@ var releaseCells = map[string]map[string][]releaseCell{
 		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
 		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"strict/unbound", "denied", "False/ProtectionUnconfirmed", "vague"}},
 	},
+	"audit no census yet": {
+		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+	},
 	"audit bound": {
 		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
 		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
@@ -764,5 +777,99 @@ func TestExecFenceStrictEditOverUnboundAudit(t *testing.T) {
 	g.refresh(1)
 	if r := g.ready(); g.child() != "strict/us" || r.Status != metav1.ConditionTrue {
 		t.Fatalf("healed: child %s, status %s %s: %s", g.child(), r.Status, r.Reason, r.Message)
+	}
+}
+
+// An Audit container whose first censuses were held (its route published
+// native-only, no fence child), then a Strict edit: the first child is
+// Audit like the committed route, never Strict and unbound.
+func TestExecFenceHeldCensusThenStrict(t *testing.T) {
+	for held := 1; held <= 2; held++ {
+		start := func(t *testing.T) *releaseRig {
+			g := newReleaseRig(t, cellAudit)
+			for range held {
+				g.heldRefresh()
+			}
+			if g.child() != "none" || !g.routes.live {
+				t.Fatalf("setup left child %s, route live %v", g.child(), g.routes.live)
+			}
+			return g
+		}
+		// deniedSaid: every exec denied, Ready False, and the status says so.
+		deniedSaid := func(t *testing.T, g *releaseRig) {
+			t.Helper()
+			if r := g.ready(); g.child() != "strict/unbound" || r.Status != metav1.ConditionFalse || !saysDenied(r.Message) || strings.Contains(r.Message, "last-good Audit") {
+				t.Fatalf("child %s, status %s %s: %s", g.child(), r.Status, r.Reason, r.Message)
+			}
+			if e := g.condition(sandboxpolicy.ExecStrictEligible); e.Status == metav1.ConditionTrue {
+				t.Fatalf("denied, and ExecStrictEligible is True: %s", e.Message)
+			}
+		}
+		t.Run(fmt.Sprintf("held=%d/switches", held), func(t *testing.T) {
+			g := start(t)
+			g.edit(cellStrict)
+			g.refresh(1)
+			if g.denied() {
+				t.Fatalf("child %s: every exec denied", g.child())
+			}
+			g.refresh(1)
+			if r := g.ready(); g.child() != "strict/us" || r.Status != metav1.ConditionTrue {
+				t.Fatalf("child %s, status %s %s: %s", g.child(), r.Status, r.Reason, r.Message)
+			}
+		})
+		// Audit history: stays Audit and asks for a restart.
+		t.Run(fmt.Sprintf("held=%d/tainted", held), func(t *testing.T) {
+			g := start(t)
+			g.routes.census = sandboxpolicy.ExecStrictCensus{Tainted: 1}
+			g.edit(cellStrict)
+			for range 3 {
+				g.refresh(1)
+				r, e := g.ready(), g.condition(sandboxpolicy.ExecStrictEligible)
+				if !strings.HasPrefix(g.child(), "audit/") || r.Status != metav1.ConditionFalse || r.Reason != sandboxpolicy.ExecModeSwitchRestartRequired || !strings.Contains(r.Message, "restart them to apply Strict") || e.Status != metav1.ConditionFalse {
+					t.Fatalf("child %s, Ready %s %s, ExecStrictEligible %s: %s", g.child(), r.Status, r.Reason, e.Status, r.Message)
+				}
+			}
+		})
+		// An Audit revision of unknown outcome: the route is not proven
+		// Audit, so the child is Strict (R1) and the status says denied,
+		// also after an edit back to Audit.
+		t.Run(fmt.Sprintf("held=%d/unknown", held), func(t *testing.T) {
+			g := start(t)
+			revised := releasePolicy(cellAudit)
+			if err := unstructured.SetNestedField(revised.Object, "allow", "spec", "exec", "default"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := g.client.Resource(sandboxpolicy.PolicyGVR).Namespace("ns").Update(t.Context(), revised, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			g.routes.unknown = true
+			g.heldRefresh()
+			if !g.fence.native[fenceBindingID(g.b)].maybeAudit {
+				t.Fatal("setup left no unknown outcome")
+			}
+			for _, plan := range []string{cellStrict, cellAudit} {
+				g.edit(plan)
+				for range 3 {
+					g.refresh(1)
+					deniedSaid(t, g)
+				}
+			}
+		})
+		// The container re-created in the same pod under a Strict policy:
+		// a new cgroup takes nothing from the old container's Audit custody.
+		t.Run(fmt.Sprintf("held=%d/recreated", held), func(t *testing.T) {
+			g := start(t)
+			old := fenceBindingID(g.b)
+			g.b.ContainerID, g.b.CgroupID, g.b.PID = strings.Repeat("e", 64), 12, g.b.PID+1
+			g.routes.live = false // the old route's custody stays
+			g.edit(cellStrict)
+			g.refresh(1)
+			if fenceBindingID(g.b) == old || g.fence.native[old] == nil {
+				t.Fatal("setup: no old Audit custody next to a new container")
+			}
+			if r := g.ready(); g.child() != "strict/us" || r.Status != metav1.ConditionTrue {
+				t.Fatalf("child %s, status %s %s: %s", g.child(), r.Status, r.Reason, r.Message)
+			}
+		})
 	}
 }
