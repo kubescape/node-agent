@@ -111,15 +111,15 @@ jobs:
         run: make check-section-images
 
       # Compare the root barrier copy with the fork's gadgets/common at
-      # 7f7bccc6 (the merge of kubescape/inspektor-gadget#43). go.mod's replace
-      # now pins a later commit (c5f01340, the merge of
-      # kubescape/inspektor-gadget#64) whose gadgets/common is identical to
-      # 7f7bccc6's; move this commit with the pin when that changes.
+      # 85aeacac (the merge of kubescape/inspektor-gadget#83, which compares
+      # the low 32 bits of the x86_64 syscall number). go.mod's replace pins an
+      # earlier commit without that change; move this commit when the shared
+      # files change in the fork.
       - name: Check out the root barrier fork copy (kubescape/inspektor-gadget main)
         run: |
           dir="$RUNNER_TEMP/ig-root-barrier"
           git init -q "$dir"
-          git -C "$dir" fetch -q --depth 1 https://github.com/kubescape/inspektor-gadget.git 7f7bccc6c5d5473d3385fedaa14e440c6b8521b8
+          git -C "$dir" fetch -q --depth 1 https://github.com/kubescape/inspektor-gadget.git 85aeacacd9d4d852527aa415b28965f4a908b535
           git -C "$dir" checkout -q FETCH_HEAD
           git -C "$dir" log --oneline -1
           echo "ROOT_BARRIER_FORK_DIR=$dir" >> "$GITHUB_ENV"
