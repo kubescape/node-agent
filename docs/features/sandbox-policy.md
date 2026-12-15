@@ -2251,8 +2251,11 @@ switch after a hold does not judge them again (see
   `ExecModeSwitchDraining`, or `ExecModeSwitching` with the cause, each
   "last-good Audit exec policy enforced, retried at the next refresh". A
   rollback that fails keeps the child Strict over the Audit route
-  (fail-closed: only an agent outage denies) and is retried at each
-  refresh, also after a later edit, until it succeeds; meanwhile the
+  (fail-closed: while the child is bound only an agent outage denies, and
+  an unbound one denies every exec now) and is retried at each refresh,
+  also after a later edit, until it succeeds. One that can never succeed
+  (IG withdrew the route) is retried with a backoff, or the child is
+  released ("Rollback retry" below). Meanwhile the
   status says so ("the exec restart fence keeps this container Strict
   until the switch's rollback step succeeds") and claims no Audit
   coverage, and Ready is False.
@@ -2368,7 +2371,8 @@ switch after a hold does not judge them again (see
   - **Release of a Strict child after a revert to Audit.** A Strict
     child whose rollback can never attest a committed Audit route
     (refenced, or its route gone) is released when the binding's plan is
-    Audit again, or has no exec, and every selected exec policy is Audit: a
+    Audit again, or has no exec, and no selected policy has the exec class
+    Strict (enforce, or Audit with an exec rule overridden to enforce): a
     Strict policy that waits over an Audit hold (the plan is the hold's
     allow-all Audit one) never releases it. The pinned restartfence has no operation
     that sets a child Audit without an attested generation

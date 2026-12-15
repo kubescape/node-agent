@@ -1286,9 +1286,11 @@ type execStrictReleaseFence interface {
 // rollback can never attest (unbound, or the binding ended), no Audit to
 // Strict outcome is unknown (R1: the route may be Strict, so the child
 // stays Strict), and b's plan is Audit or has no exec, with every selected
-// policy read (a failed one may be Strict) and none with exec that is not
-// Audit: an Audit hold's allow-all plan, while a Strict policy waits, is no
-// Audit request. Any doubt keeps it Strict.
+// policy read (a failed one may be Strict) and none of exec class Strict:
+// an Audit hold's allow-all plan, while a Strict policy waits, is no Audit
+// request. The effective exec class counts (desiredPolicy.execStrict), not
+// the policy mode: an Audit policy with an enforce exec rule is Strict. Any
+// doubt keeps it Strict.
 func (c *Controller) strictReleasable(sw execSwitch, b preparedExecBinding) bool {
 	if _, ok := c.options.ExecFence.(execStrictReleaseFence); !ok {
 		return false
@@ -1296,9 +1298,7 @@ func (c *Controller) strictReleasable(sw execSwitch, b preparedExecBinding) bool
 	if !sw.rollbackPending || sw.released || !(sw.rollbackUnbound || sw.rollbackEnded) || sw.unknown {
 		return false
 	}
-	return execPlanAuditOrNone(b) && !slices.ContainsFunc(b.selected, func(p desiredPolicy) bool {
-		return p.hasExec() && (p.err != nil || p.spec.Mode != api.ModeAudit)
-	})
+	return execPlanAuditOrNone(b) && !slices.ContainsFunc(b.selected, desiredPolicy.execStrict)
 }
 
 // execPlanAuditOrNone reports whether b's exec plan is Audit only, or has

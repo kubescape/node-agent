@@ -119,8 +119,9 @@ history, with the untracked tasks, IG's sticky history (root or mount change, ma
 unstamped census; a census that disagrees with IG's own verdict is reported
 unstamped (never eligible). A history IG cannot read
 (`fullruntime.ErrSharedClassChangeUnstamped`) is an error of that read, and at
-the commit an `ExecModeSwitchTaintedError` with only `Unstamped` set when IG
-also proves the revision not committed. IG's census refusal at the commit
+the commit of a fresh publication an `ExecModeSwitchTaintedError` with only
+`Unstamped` set when IG also proves the revision not committed (on a resume the
+earlier publication stays pending, as below). IG's census refusal at the commit
 (`fullruntime.ErrSharedClassChangeTainted`) on a fresh publication is a
 definite refusal: `sandboxpolicy.ExecModeSwitchTaintedError` with the counts,
 nothing pending, the last-good Audit route kept. On a resume of a publication

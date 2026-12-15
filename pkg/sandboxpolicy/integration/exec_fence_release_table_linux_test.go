@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -384,6 +385,13 @@ const (
 	cellAudit  = "audit"
 	cellStrict = "strict"
 	cellNone   = "none"
+
+	// Audit policies with one enforce override: an exec rule makes the exec
+	// class Strict, another section does not, and an exec default (not
+	// supported by IG) does not compile.
+	cellRuleStrict    = "audit, exec rule enforce"
+	cellOtherStrict   = "audit, network enforce"
+	cellDefaultStrict = "audit, exec default enforce"
 )
 
 func newReleaseRig(t *testing.T, plan string) *releaseRig {
@@ -405,12 +413,21 @@ func newHoldRig(t *testing.T, plan string, hold time.Duration) *releaseRig {
 
 func releasePolicy(plan string) *unstructured.Unstructured {
 	mode := "enforce"
-	if plan == cellAudit {
+	switch plan {
+	case cellAudit, cellRuleStrict, cellOtherStrict, cellDefaultStrict:
 		mode = "audit"
 	}
 	spec := map[string]any{"selector": map[string]any{"podSelector": map[string]any{}}, "mode": mode, "containers": []any{"app"}, "network": map[string]any{"default": map[string]any{"egress": "deny", "listen": "allow"}}}
 	if plan != cellNone {
 		spec["exec"] = map[string]any{"default": "deny", "rules": []any{map[string]any{"name": "shell", "action": "allow", "target": map[string]any{"path": []any{"/bin/sh"}}}}}
+	}
+	switch plan {
+	case cellRuleStrict:
+		spec["exec"].(map[string]any)["rules"].([]any)[0].(map[string]any)["mode"] = "enforce"
+	case cellOtherStrict:
+		spec["network"].(map[string]any)["defaultMode"] = map[string]any{"egress": "enforce"}
+	case cellDefaultStrict:
+		spec["exec"].(map[string]any)["defaultMode"] = "enforce"
 	}
 	return &unstructured.Unstructured{Object: map[string]any{"apiVersion": api.SchemeGroupVersion.String(), "kind": "SandboxPolicy", "metadata": map[string]any{"name": "test", "namespace": "ns", "uid": "policy-uid", "generation": int64(1)}, "spec": spec}}
 }
@@ -786,16 +803,21 @@ var releaseCells = map[string]map[string][]releaseCell{
 
 // The release and adoption state machine (review round 26): each child
 // state, met by each plan, with its route live or withdrawn by IG, after a
-// first census that committed or was held.
+// first census that committed or was held. An Audit policy with an enforce
+// override has the cells of its exec class.
 func TestExecFenceReleaseTable(t *testing.T) {
+	class := map[string]string{cellRuleStrict: cellStrict, cellOtherStrict: cellAudit}
 	for _, s := range releaseStates {
-		for _, plan := range []string{cellAudit, cellNone, cellStrict} {
-			cells := releaseCells[s.name][plan]
+		for _, plan := range []string{cellAudit, cellNone, cellStrict, cellRuleStrict, cellOtherStrict} {
+			cells := releaseCells[s.name][cmp.Or(class[plan], plan)]
 			if want := 2; len(cells) != want && (s.impossible == "" || len(cells) != 1) {
 				t.Fatalf("%s, %s: %d cells", s.name, plan, len(cells))
 			}
 			for i, want := range cells {
 				gone := i == 1 || s.impossible != ""
+				if class[plan] != "" && want.note == "vague" {
+					want.note = "" // vague only under an unchanged plan: this one is an edit
+				}
 				for held := range 3 {
 					t.Run(fmt.Sprintf("%s/%s/gone=%v/held=%d", s.name, plan, gone, held), func(t *testing.T) {
 						g, start := s.run(t, plan, gone, held)
@@ -833,38 +855,41 @@ func TestExecFenceReleaseTable(t *testing.T) {
 // Strict policy is selected and the status says what it denies; an edit to
 // Audit releases it.
 func TestExecFenceHeldStrictNeverReleased(t *testing.T) {
-	for _, withdrawn := range []bool{false, true} {
-		for _, unbound := range []bool{false, true} {
-			t.Run(fmt.Sprintf("withdrawn=%v/unbound=%v", withdrawn, unbound), func(t *testing.T) {
-				g := newHoldRig(t, cellAudit, 48*time.Hour)
-				g.refresh(1)
-				g.edit(cellNone)
-				if unbound {
-					refenced(g)
-				} else {
-					strengthen(g)
-				}
-				g.routes.withdrawn = withdrawn
-				g.routes.census = sandboxpolicy.ExecStrictCensus{Tainted: 1}
-				for n := range 4 {
+	for _, plan := range []string{cellStrict, cellRuleStrict, cellDefaultStrict} {
+		for _, withdrawn := range []bool{false, true} {
+			for _, unbound := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/withdrawn=%v/unbound=%v", plan, withdrawn, unbound), func(t *testing.T) {
+					g := newHoldRig(t, cellAudit, 48*time.Hour)
 					g.refresh(1)
-					r := g.ready()
-					if c := g.kernel.child(); c.Mode != restartfence.Strict || r.Status != metav1.ConditionFalse || strings.Contains(r.Message, "held allow-all") {
-						t.Fatalf("refresh %d: child %s, status %s %s: %s", n, g.child(), r.Status, r.Reason, r.Message)
+					g.edit(cellNone)
+					if unbound {
+						refenced(g)
+					} else {
+						strengthen(g)
 					}
-					if (withdrawn || unbound) && (!saysDenied(r.Message) || !strings.Contains(r.Message, "restart the container")) {
-						t.Fatalf("refresh %d: child %s, the status does not say what is denied: %s", n, g.child(), r.Message)
+					g.edit(plan)
+					g.routes.withdrawn = withdrawn
+					g.routes.census = sandboxpolicy.ExecStrictCensus{Tainted: 1}
+					for n := range 4 {
+						g.refresh(1)
+						r := g.ready()
+						if c := g.kernel.child(); c.Mode != restartfence.Strict || r.Status != metav1.ConditionFalse || strings.Contains(r.Message, "held allow-all") {
+							t.Fatalf("refresh %d: child %s, status %s %s: %s", n, g.child(), r.Status, r.Reason, r.Message)
+						}
+						if (withdrawn || unbound) && (!saysDenied(r.Message) || !strings.Contains(r.Message, "restart the container")) {
+							t.Fatalf("refresh %d: child %s, the status does not say what is denied: %s", n, g.child(), r.Message)
+						}
 					}
-				}
-				if !withdrawn && !unbound {
-					return // bound over a live route: only its rollback binds it Audit
-				}
-				g.edit(cellAudit)
-				g.refresh(2)
-				if c := g.kernel.child(); c.Mode != restartfence.Audit {
-					t.Fatalf("Audit edit: child %s, want released", g.child())
-				}
-			})
+					if !withdrawn && !unbound {
+						return // bound over a live route: only its rollback binds it Audit
+					}
+					g.edit(cellAudit)
+					g.refresh(2)
+					if c := g.kernel.child(); c.Mode != restartfence.Audit {
+						t.Fatalf("Audit edit: child %s, want released", g.child())
+					}
+				})
+			}
 		}
 	}
 }
