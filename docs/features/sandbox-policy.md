@@ -1291,8 +1291,10 @@ policy on the node at `BindingPending` indefinitely, but does not block the
 binding of any other container.
 
 A refresh that sees an input change while it runs (a container added or
-removed, a pod or namespace label change, a policy change) reports Ready False
-with reason `InputsChanged` and `stale: true`, and the next refresh replays it.
+removed, a pod or namespace label change, a policy change) reports
+`stale: true`, and the next refresh replays it. If Ready would have been True,
+it reports Ready False with reason `InputsChanged` instead; a report that is
+already not Ready (for example `BindingPending`) keeps its reason.
 An execve inside a container (`EventTypeExecContainer`, the host
 pseudo-container included) is not an input change: it changes no container,
 label or policy, and busy nodes publish one every few hundred milliseconds,

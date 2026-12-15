@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,6 +42,10 @@ type Health struct {
 	RootFingerprint string
 	// ProxyUnlimited: a gateway pod on the node has no outbound limit attached yet.
 	ProxyUnlimited bool
+	// TimedOut: Envoy or the processor failed, and each that failed got no
+	// answer before the round's deadline (no refusal, reset or error status).
+	// A node-agent starved of CPU sees the same (Run tells them apart).
+	TimedOut bool
 }
 
 // Prober asks the gateway for its health. The context carries the timeout.
@@ -60,27 +66,46 @@ func (p HTTPProber) Probe(ctx context.Context) Health {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	get := func(path string) ([]byte, bool) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.Base+path, nil)
+	// get returns the body of a 200 answer, and late when the request failed
+	// with no answer because the deadline passed.
+	get := func(path string) (body []byte, ok, late bool) {
+		watch := &connWatch{}
+		reqCtx := httptrace.WithClientTrace(context.WithValue(ctx, connWatchKey{}, watch), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				// A pooled connection reports to the request now using it.
+				if c, ok := info.Conn.(*watchedConn); ok {
+					c.watch.Store(watch)
+				}
+			},
+		})
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, p.Base+path, nil)
 		if err != nil {
-			return nil, false
+			return nil, false, false
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return nil, false
+			// The transport can report the deadline instead of a refusal or
+			// reset it read.
+			return nil, false, timeout(err) && !watch.failed(dialGrace)
 		}
 		defer resp.Body.Close()
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-		return body, err == nil && resp.StatusCode == http.StatusOK
+		body, err = io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		if err != nil {
+			// An error status is an answer, whatever its body does; a reset
+			// mid-body can also surface as the deadline.
+			return nil, false, resp.StatusCode == http.StatusOK && timeout(err) && !watch.failed(dialGrace)
+		}
+		return body, resp.StatusCode == http.StatusOK, false
 	}
 	var h Health
+	var envoyLate, processorLate bool
 	var wg sync.WaitGroup
 	wg.Add(3)
-	go func() { defer wg.Done(); _, h.Envoy = get(HealthPathEnvoy) }()
-	go func() { defer wg.Done(); _, h.Processor = get(HealthPathProcessor) }()
+	go func() { defer wg.Done(); _, h.Envoy, envoyLate = get(HealthPathEnvoy) }()
+	go func() { defer wg.Done(); _, h.Processor, processorLate = get(HealthPathProcessor) }()
 	go func() {
 		defer wg.Done()
-		body, ok := get(HealthPathCerts)
+		body, ok, _ := get(HealthPathCerts)
 		if !ok {
 			return
 		}
@@ -96,7 +121,124 @@ func (p HTTPProber) Probe(ctx context.Context) Health {
 		h.DecryptValidUntil, h.RootFingerprint = certs.DecryptValidUntil, normalizeFingerprint(certs.RootFingerprint)
 	}()
 	wg.Wait()
+	h.TimedOut = (!h.Envoy || !h.Processor) && (h.Envoy || envoyLate) && (h.Processor || processorLate)
 	return h
+}
+
+// timeout reports an error of a request that ran out of time; a refusal or a
+// reset is not one, even when it is read after the deadline.
+func timeout(err error) bool {
+	var ne net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
+}
+
+// ProbeTransport is the HTTP transport of the default prober: it keeps up to
+// three idle connections to the health listener, one per concurrent probe,
+// and records refused dials and reset connections for Probe.
+func ProbeTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConnsPerHost = 3
+	t.DialContext = watchConns(t.DialContext)
+	return t
+}
+
+// dialGrace is how long Probe waits, after a timeout, for a dial still running.
+const dialGrace = 100 * time.Millisecond
+
+type connWatchKey struct{}
+
+// connWatch records the failures of one request: a refused dial, or a reset
+// of its connection (any error but a timeout, a cancel, EOF or a close), and
+// when no dial is running any more.
+type connWatch struct {
+	mu      sync.Mutex
+	running int
+	failure bool
+	idle    chan struct{}
+}
+
+func (w *connWatch) record(err error) {
+	if !gatewayFailure(err) {
+		return
+	}
+	w.mu.Lock()
+	w.failure = true
+	w.mu.Unlock()
+}
+
+// gatewayFailure reports an error the gateway caused, not the deadline or the
+// transport closing the connection.
+func gatewayFailure(err error) bool {
+	return err != nil && !timeout(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed)
+}
+
+// watchConns records each dial, and each read or write of the connection, in
+// the watch of the request using it, before the transport can replace the
+// error with the request's deadline.
+func watchConns(dial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		w, _ := ctx.Value(connWatchKey{}).(*connWatch)
+		if w == nil {
+			return dial(ctx, network, addr)
+		}
+		w.mu.Lock()
+		if w.running == 0 {
+			w.idle = make(chan struct{})
+		}
+		w.running++
+		w.mu.Unlock()
+		conn, err := dial(ctx, network, addr)
+		w.record(err)
+		w.mu.Lock()
+		if w.running--; w.running == 0 {
+			close(w.idle)
+		}
+		w.mu.Unlock()
+		if err != nil {
+			return conn, err
+		}
+		c := &watchedConn{Conn: conn}
+		c.watch.Store(w)
+		return c, nil
+	}
+}
+
+// watchedConn records its read and write errors in the watch of the request
+// using it.
+type watchedConn struct {
+	net.Conn
+	watch atomic.Pointer[connWatch]
+}
+
+func (c *watchedConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.watch.Load().record(err)
+	return n, err
+}
+
+func (c *watchedConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.watch.Load().record(err)
+	return n, err
+}
+
+// failed reports a refusal or reset, waiting up to grace for a dial still
+// running.
+func (w *connWatch) failed(grace time.Duration) bool {
+	w.mu.Lock()
+	idle, running := w.idle, w.running
+	w.mu.Unlock()
+	if running > 0 {
+		timer := time.NewTimer(grace)
+		select {
+		case <-idle:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.failure
 }
 
 // GateConfig holds the gate's timers.
@@ -109,11 +251,14 @@ type GateConfig struct {
 	// CertMargin: the gate applies the posture when the last known
 	// certificate expiry is closer than this.
 	CertMargin time.Duration
+	// StarvedFor caps how long timed-out rounds that node-agent itself was
+	// too starved to judge keep the gate redirecting (0: 5 s).
+	StarvedFor time.Duration
 }
 
 // DefaultGateConfig returns the default timers.
 func DefaultGateConfig() GateConfig {
-	return GateConfig{Interval: 500 * time.Millisecond, Timeout: 400 * time.Millisecond, HealthyFor: 10 * time.Second, CertMargin: 5 * time.Minute}
+	return GateConfig{Interval: 500 * time.Millisecond, Timeout: 400 * time.Millisecond, HealthyFor: 10 * time.Second, CertMargin: 5 * time.Minute, StarvedFor: defaultStarvedFor}
 }
 
 // GateMaps is what the gate needs from the pinned maps.
@@ -171,9 +316,11 @@ type GateStatus struct {
 //
 // It opens on the first round in which Envoy or the processor does not answer,
 // the gateway says it cannot decrypt, or the last known certificate expiry is
-// closer than the margin. Open means: bindings with posture allow get
-// GateFailingOpen, so their new connections keep their own route; bindings
-// with posture deny are left redirecting. A certificate probe that does not
+// closer than the margin. A round that only timed out while node-agent was
+// itself starved of CPU is not counted, for up to StarvedFor (Run). Open
+// means: bindings with posture allow get GateFailingOpen, so their new
+// connections keep their own route; bindings with posture deny are left
+// redirecting. A certificate probe that does not
 // answer changes nothing by itself: the last answer stands, and the node
 // controller is reported as degraded.
 //
@@ -239,6 +386,10 @@ type HealthGate struct {
 	bypass map[string]int64
 	// published is state, readable without the lock (InitialGate).
 	published atomic.Uint32
+	// starvedSince is when the current run of starved rounds began; lag
+	// measures node-agent's own wake-up delay.
+	starvedSince time.Time
+	lag          func() func() time.Duration
 }
 
 // NewHealthGate returns a gate. pods returns the bound pods of the last
@@ -247,7 +398,10 @@ func NewHealthGate(cfg GateConfig, maps GateMaps, kill Killer, pods func() []Pod
 	if now == nil {
 		now = time.Now
 	}
-	return &HealthGate{cfg: cfg, maps: maps, kill: kill, pods: pods, now: now, opened: map[uint32]bool{}, pendingKill: map[uint32]bool{},
+	if cfg.StarvedFor <= 0 {
+		cfg.StarvedFor = defaultStarvedFor
+	}
+	return &HealthGate{lag: func() func() time.Duration { return measureLag(lagTick) }, cfg: cfg, maps: maps, kill: kill, pods: pods, now: now, opened: map[uint32]bool{}, pendingKill: map[uint32]bool{},
 		killedRows: map[uint64]uint32{}, notReadySince: map[uint32]time.Time{}, notReadyRows: map[uint32][]uint64{}, bypass: map[string]int64{}, rows: &sync.Mutex{}}
 }
 
@@ -309,11 +463,16 @@ func (g *HealthGate) status() GateStatus {
 
 // Observe takes one round of probes through the state machine.
 func (g *HealthGate) Observe(ctx context.Context, h Health) error {
+	return g.observeRound(ctx, h, false)
+}
+
+// observeRound is Observe for a round that may be starved (round).
+func (g *HealthGate) observeRound(ctx context.Context, h Health, starved bool) error {
 	// Before the gate's lock: the reconciler's lock comes first.
 	pods := g.pods()
 	g.mu.Lock()
 	before := g.status()
-	err := g.observe(ctx, h, pods)
+	err := g.observe(ctx, h, starved, pods)
 	after := g.status()
 	g.mu.Unlock()
 	if g.OnChange != nil && (before.State != after.State || before.Unhealthy != after.Unhealthy ||
@@ -324,9 +483,15 @@ func (g *HealthGate) Observe(ctx context.Context, h Health) error {
 	return err
 }
 
-func (g *HealthGate) observe(ctx context.Context, h Health, pods []PodState) error {
+func (g *HealthGate) observe(ctx context.Context, h Health, starved bool, pods []PodState) error {
 	if err := g.start(); err != nil {
 		return err
+	}
+	// After start: a window the last process left open is never held.
+	if g.holdStarved(starved) {
+		// Only the timeouts are set aside: the rest of the round (the
+		// certificate signal, an adopted window) still counts.
+		h.Envoy, h.Processor, h.TimedOut = true, true, false
 	}
 	now := g.now()
 	if h.CertsAnswered {
@@ -482,6 +647,50 @@ func (g *HealthGate) observe(ctx context.Context, h Health, pods []PodState) err
 	return nil
 }
 
+// Starvation: a probe round that only timed out says nothing about the
+// gateway when node-agent itself woke up this late during it.
+const (
+	defaultStarvedFor = 5 * time.Second
+	starvedLag        = 50 * time.Millisecond
+	lagTick           = 20 * time.Millisecond
+)
+
+// round probes once. starved is true when the round only timed out and a
+// timer of this process fired starvedLag late or more meanwhile: node-agent,
+// not the gateway, was not running (a CPU limit throttling it).
+func (g *HealthGate) round(ctx context.Context, prober Prober) (h Health, starved bool) {
+	lag := g.lag()
+	probeCtx, cancel := context.WithTimeout(ctx, g.cfg.Timeout)
+	h = prober.Probe(probeCtx)
+	cancel()
+	late := lag()
+	return h, onlyTimedOut(h) && late >= min(starvedLag, g.cfg.Timeout/4)
+}
+
+// holdStarved reports whether a round is held: a starved round does not open
+// a redirecting gate, until starved rounds have lasted StarvedFor. Any other
+// round resets the count. Called under the gate's lock, after start.
+func (g *HealthGate) holdStarved(starved bool) bool {
+	if !starved {
+		g.starvedSince = time.Time{}
+		return false
+	}
+	if g.state != GateRedirecting {
+		return false
+	}
+	now := g.now()
+	if g.starvedSince.IsZero() {
+		g.starvedSince = now
+	}
+	return now.Sub(g.starvedSince) < g.cfg.StarvedFor
+}
+
+// onlyTimedOut reports a round whose only failure is a probe that timed out:
+// no answer that came says the gateway cannot serve.
+func onlyTimedOut(h Health) bool {
+	return h.TimedOut && !h.ProxyUnlimited && (!h.CertsAnswered || h.CanDecrypt)
+}
+
 // rowsByBinding returns the rows (cgroups) of each binding id now.
 func (g *HealthGate) rowsByBinding() (map[uint32][]uint64, error) {
 	g.rows.Lock()
@@ -626,17 +835,21 @@ func (g *HealthGate) Bound(ctx context.Context, states []PodState) error {
 
 // Run probes at once and then every Interval, until ctx ends. report receives
 // the errors of the state machine (map writes, kills); nil drops them.
+//
+// A round in which Envoy or the processor timed out while node-agent itself
+// was starved (round) does not open a redirecting gate: the gateway may have
+// answered in a millisecond and node-agent not read it. Such rounds open the
+// gate only once they have lasted StarvedFor. Every other round counts at
+// once, as before.
 func (g *HealthGate) Run(ctx context.Context, prober Prober, report func(error)) {
 	ticker := time.NewTicker(g.cfg.Interval)
 	defer ticker.Stop()
 	for {
-		probeCtx, cancel := context.WithTimeout(ctx, g.cfg.Timeout)
-		h := prober.Probe(probeCtx)
-		cancel()
+		h, starved := g.round(ctx, prober)
 		if ctx.Err() != nil {
 			return
 		}
-		if err := g.Observe(ctx, h); err != nil && report != nil {
+		if err := g.observeRound(ctx, h, starved); err != nil && report != nil {
 			report(err)
 		}
 		select {
@@ -644,5 +857,39 @@ func (g *HealthGate) Run(ctx context.Context, prober Prober, report func(error))
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+// startSampler runs measureLag's sampler (tests delay it).
+var startSampler = func(f func()) { go f() }
+
+// measureLag starts measuring how late this process wakes up: the returned
+// function stops and returns the longest delay of a timer meant to fire every
+// tick.
+func measureLag(tick time.Duration) func() time.Duration {
+	stop, done := make(chan struct{}), make(chan time.Duration, 1)
+	// Taken now: a sampler that first runs late, or after stop, still counts
+	// the delay from here.
+	want := time.Now().Add(tick)
+	startSampler(func() {
+		var worst time.Duration
+		timer := time.NewTimer(time.Until(want))
+		defer timer.Stop()
+		for {
+			select {
+			case <-stop:
+				// A wake-up that is late now counts too.
+				done <- max(worst, time.Since(want))
+				return
+			case <-timer.C:
+				worst = max(worst, time.Since(want))
+				want = time.Now().Add(tick)
+				timer.Reset(tick)
+			}
+		}
+	})
+	return func() time.Duration {
+		close(stop)
+		return <-done
 	}
 }

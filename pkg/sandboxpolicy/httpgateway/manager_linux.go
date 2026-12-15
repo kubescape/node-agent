@@ -121,7 +121,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		if opts.HealthURL == "" {
 			return nil, errors.New("httpgateway: HealthURL or Prober is required")
 		}
-		opts.Prober = HTTPProber{Base: opts.HealthURL, Client: &http.Client{}}
+		opts.Prober = HTTPProber{Base: opts.HealthURL, Client: &http.Client{Transport: ProbeTransport()}}
 	}
 	if opts.Gate == (GateConfig{}) {
 		opts.Gate = DefaultGateConfig()
