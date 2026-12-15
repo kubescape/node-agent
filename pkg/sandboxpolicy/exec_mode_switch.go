@@ -1720,6 +1720,7 @@ func (c *Controller) markStrictward(ctx context.Context, key string, b preparedE
 			if censusUnread(census, err) {
 				b.holdRefusal = execHistoryUnreadState(routeHeld)
 			}
+			c.reportCensusRefusal(key, census, err)
 			return b
 		}
 		b.strictRefused, b.strictCensus, b.strictUnread = true, census, censusUnread(census, err)
@@ -1921,10 +1922,7 @@ func (c *Controller) strictSwitchOutcome(ctx context.Context, key string, b prep
 		// IG's census at the commit is newer than the read before the
 		// publish: ExecStrictEligible and the gauge count it (never an
 		// eligible read next to this refusal).
-		if read, ok := c.strictCensusReads[key]; ok {
-			read.census, read.err = &census, nil
-			c.strictCensusReads[key] = read
-		}
+		c.recordCommitCensus(key, &census)
 		if census.unreadOnly() {
 			// Unstamped only: no Audit history known, no restart asked
 			// for; a refused switch like any other, retried.

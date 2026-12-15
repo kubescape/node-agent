@@ -48,6 +48,7 @@
 #                        by the tests' policy): under Audit it is a live
 #                        process started by a would-deny exec (Audit
 #                        history for IG's class-change census): "taint rc=N"
+#                        (0 once the process runs it, 1 if not within 3 s)
 #               "untaint" kills those sleeps: "untaint rc=N"
 #   blind       serve, Unconfined (seccomp and AppArmor), for root-blind
 #   fork        the init forks before it is bound (AdoptionIdentity)
@@ -74,7 +75,7 @@ while :; do read c <&3 || continue; case "\$c" in
 go) /tmp/x/true 2>/tmp/deny.err; echo "deny rc=\$?" >> /tmp/result; /tmp/y/true; echo "allow rc=\$?" >> /tmp/result;;
 mnt) o=\$(unshare -U -r -m sh -c '/tmp/x/true; echo "mnt deny rc=\$?"' 2>/tmp/mnt.err); r=\$?; [ -n "\$o" ] && echo "\$o" >> /tmp/result; echo "mnt rc=\$r \$(head -c 200 /tmp/mnt.err | tr '\n' ' ')" >> /tmp/result;;
 chroot) o=\$(chroot /w/fake /bin/sh -c '/tmp/x/true; echo "chroot deny rc=\$?"' 2>/tmp/chroot.err); r=\$?; [ -n "\$o" ] && echo "\$o" >> /tmp/result; echo "chroot rc=\$r \$(head -c 200 /tmp/chroot.err | tr '\n' ' ')" >> /tmp/result;;
-taint) /tmp/x/sleep 3600 2>/tmp/taint.err 3>&- & sleep 0.2; kill -0 \$! 2>/dev/null; echo "taint rc=\$?" >> /tmp/result;;
+taint) /tmp/x/sleep 3600 2>/tmp/taint.err 3>&- & i=0; until [ "\$(readlink /proc/\$!/exe)" = /tmp/x/sleep ] || [ \$i -ge 30 ]; do i=\$((i+1)); sleep 0.1; done; [ "\$(readlink /proc/\$!/exe)" = /tmp/x/sleep ]; echo "taint rc=\$?" >> /tmp/result;;
 untaint) pkill -f '^/tmp/x/sleep' ; echo "untaint rc=\$?" >> /tmp/result;;
 race) $1;;
 hold) rm -f /tmp/hold && mkfifo /tmp/hold && { ( read x < /tmp/hold; exec /tmp/y/true ) & echo \$! > /tmp/hold.pid; };;

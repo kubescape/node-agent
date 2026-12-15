@@ -262,6 +262,12 @@ type Controller struct {
 	censusCache  map[string]censusCacheEntry
 	censusWanted map[string]censusWant
 	censusMissed map[string]bool
+	// censusSeq orders census reads and commit refusals; censusTurn is, per
+	// binding, when it last had its full turn in a round (or was first
+	// wanted), so the next round starts with the one waiting longest.
+	// Pruned to c.bindings at each round. Guarded by mu.
+	censusSeq  uint64
+	censusTurn map[string]uint64
 	// switchReported: the switch results counted in the current Refresh
 	// (reportSwitch; nil outside one: no suppression). Guarded by mu.
 	switchReported map[string]bool

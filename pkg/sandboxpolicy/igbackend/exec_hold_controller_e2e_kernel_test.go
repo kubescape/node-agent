@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -272,10 +274,13 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 		send := func(cmd string) string {
 			before, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/tmp/result", pod.PID))
 			require.NoError(t, e2eSend(ctx, pod.PID, cmd))
+			// The command's own line is its last ("chroot deny rc=0" comes
+			// before "chroot rc=0").
+			done := regexp.MustCompile(`(?m)^` + cmd + ` rc=.*\n`)
 			var out string
-			for range 100 {
+			for range 200 {
 				data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/tmp/result", pod.PID))
-				if out = strings.TrimPrefix(string(data), string(before)); strings.Contains(out, "\n") {
+				if out = strings.TrimPrefix(string(data), string(before)); done.MatchString(out) {
 					break
 				}
 				time.Sleep(50 * time.Millisecond)
@@ -288,6 +293,11 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 		// the container's life).
 		var want string
 		var clear func()
+		// No history before the source runs: what the refusals below name
+		// comes from it.
+		if census, err := sections.ExecStrictEligibility(ctx, pod); err != nil || !census.Eligible() {
+			fail("census before %s: %v %v, want eligible", source, census, err)
+		}
 		switch source {
 		case "tainted":
 			// A live process started by a would-deny exec under Audit.
@@ -307,30 +317,33 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 			// stays refused after the shell exits (measured on 6.12 and
 			// 6.18; DESIGN Q6 expected it to clear).
 			want = "1 untracked tasks; lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes"
-			shell := exec.CommandContext(ctx, "crictl", "exec", "-i", id, "sh", "-c", "echo up; read x")
+			shellCtx, kill := context.WithCancel(ctx)
+			shell := exec.CommandContext(shellCtx, "crictl", "exec", "-i", id, "sh", "-c", "echo up; read x")
 			stdin, err := shell.StdinPipe()
 			require.NoError(t, err)
 			stdout, err := shell.StdoutPipe()
 			require.NoError(t, err)
 			require.NoError(t, shell.Start())
+			wait := sync.OnceValue(shell.Wait)
+			t.Cleanup(func() { kill(); _ = wait() })
 			line, err := bufio.NewReader(stdout).ReadString('\n')
 			t.Logf("EXEC crictl exec shell: %q %v", line, err)
 			require.Equal(t, "up\n", line)
 			clear = func() {
 				_ = stdin.Close()
-				t.Logf("EXEC crictl exec shell exited: %v", shell.Wait())
+				t.Logf("EXEC crictl exec shell exited: %v", wait())
 			}
 		case "chroot":
 			// A chroot under Audit: sticky, also after the process exits.
 			want = "lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes"
-			if out := send("chroot"); !strings.Contains(out, "chroot") {
+			if out := send("chroot"); !strings.Contains(out, "chroot deny rc=") || !strings.Contains(out, "chroot rc=0") {
 				fail("chroot: %q", out)
 			}
 		case "mnt":
 			// A user and mount namespace under Audit (an Unconfined pod,
 			// created with pods.sh kind blind): sticky.
 			want = "lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes"
-			if out := send("mnt"); !strings.Contains(out, "mnt") {
+			if out := send("mnt"); !strings.Contains(out, "mnt deny rc=") || !strings.Contains(out, "mnt rc=0") {
 				fail("mnt: %q", out)
 			}
 		default:

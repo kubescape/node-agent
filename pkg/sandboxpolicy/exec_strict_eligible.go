@@ -4,6 +4,7 @@
 package sandboxpolicy
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -79,6 +80,9 @@ type censusCacheEntry struct {
 	want   censusWant
 	census *ExecStrictCensus
 	err    error
+	// commit: the census IG refused the switch with at its commit
+	// (recordCommitCensus), at this censusSeq; 0: an advisory read.
+	commit uint64
 }
 
 // censusWantOf is the census want of key's binding for policy. Callers
@@ -93,8 +97,11 @@ func (c *Controller) censusWantOf(key string, policy types.UID) censusWant {
 // usable read for, so a census is read once per binding per refresh),
 // within one execSwitchBudget, and keeps each read only if its binding is
 // unchanged after it (identity, plan revision): otherwise it is not used
-// (unknown for the next pass). It reports whether anything was read.
-// Callers do not hold c.mu.
+// (unknown for the next pass). The round reads first the binding whose
+// last full turn is the oldest (censusTurn), so the first one a round
+// skipped or cut short starts the next round, whichever pass of a Refresh
+// that is: a hung read never keeps the others from being read. It reports
+// whether anything was read. Callers do not hold c.mu.
 func (c *Controller) readWantedCensuses(ctx context.Context, onlyMissed bool) bool {
 	c.mu.Lock()
 	wants := c.censusWanted
@@ -116,6 +123,23 @@ func (c *Controller) readWantedCensuses(ctx context.Context, onlyMissed bool) bo
 			delete(c.censusCache, key)
 		}
 	}
+	for key := range c.censusTurn {
+		if _, live := c.bindings[key]; !live {
+			delete(c.censusTurn, key)
+		}
+	}
+	if c.censusTurn == nil {
+		c.censusTurn = map[string]uint64{}
+	}
+	for key := range wants {
+		if _, seen := c.censusTurn[key]; !seen {
+			c.censusTurn[key] = c.censusSeq // after the keys already waiting
+		}
+	}
+	keys := slices.SortedFunc(maps.Keys(wants), func(a, b string) int {
+		return cmp.Or(cmp.Compare(c.censusTurn[a], c.censusTurn[b]), cmp.Compare(a, b))
+	})
+	started := c.censusSeq
 	reader, ok := c.backend.(ExecStrictEligibilityReader)
 	budget := c.strictCensusBudget
 	c.mu.Unlock()
@@ -127,9 +151,9 @@ func (c *Controller) readWantedCensuses(ctx context.Context, onlyMissed bool) bo
 	}
 	readCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	keys := slices.Sorted(maps.Keys(wants))
 	read := make(map[string]censusCacheEntry, len(keys))
-	for _, key := range keys {
+	var turns []string // in read order
+	for i, key := range keys {
 		entry := censusCacheEntry{want: wants[key]}
 		if readCtx.Err() != nil {
 			entry.err = errSwitchBudget // unknown, never eligible
@@ -138,6 +162,11 @@ func (c *Controller) readWantedCensuses(ctx context.Context, onlyMissed bool) bo
 		} else {
 			entry.census = &census
 		}
+		if i == 0 || readCtx.Err() == nil {
+			// The first one had the whole budget; a later one the budget
+			// ended on did not, and keeps its place.
+			turns = append(turns, key)
+		}
 		read[key] = entry
 	}
 	c.mu.Lock()
@@ -145,12 +174,60 @@ func (c *Controller) readWantedCensuses(ctx context.Context, onlyMissed bool) bo
 	if c.censusCache == nil {
 		c.censusCache = map[string]censusCacheEntry{}
 	}
+	for _, key := range turns {
+		c.censusSeq++
+		c.censusTurn[key] = c.censusSeq
+	}
 	for key, entry := range read {
+		if c.censusCache[key].commit > started {
+			continue // a reconcile during this round got IG's newer commit census
+		}
 		if _, live := c.bindings[key]; live && c.censusWantOf(key, entry.want.policy) == entry.want {
 			c.censusCache[key] = entry
 		}
 	}
 	return true
+}
+
+// recordCommitCensus records the census IG refused key's switch with at
+// its commit, newer than the read before the publication: for this
+// reconcile, and in place of the cached read, so no later reconcile finds
+// the older clean read again (it would report the binding eligible and try
+// the switch again) before the next round reads IG. A cached read of
+// another binding, revision or policy is dropped. Callers hold c.mu.
+func (c *Controller) recordCommitCensus(key string, census *ExecStrictCensus) {
+	read, ok := c.strictCensusReads[key]
+	if !ok {
+		delete(c.censusCache, key)
+		return
+	}
+	read.census, read.err = census, nil
+	c.strictCensusReads[key] = read
+	entry, cached := c.censusCache[key]
+	if !cached {
+		return
+	}
+	if entry.want != c.censusWantOf(key, read.policy) {
+		delete(c.censusCache, key)
+		return
+	}
+	c.censusSeq++
+	entry.census, entry.err, entry.commit = census, nil, c.censusSeq
+	c.censusCache[key] = entry
+}
+
+// reportCensusRefusal counts a switch to Strict refused for its census
+// (strictCensus): failed when no history was read, tainted otherwise, and
+// nothing while the read is still to come in this Refresh
+// (errCensusNotRead). Callers hold c.mu.
+func (c *Controller) reportCensusRefusal(key string, census *ExecStrictCensus, err error) {
+	switch {
+	case errors.Is(err, errCensusNotRead):
+	case censusUnread(census, err):
+		c.reportSwitch(key, execSwitchAuditToStrict, "failed")
+	default:
+		c.reportSwitch(key, execSwitchAuditToStrict, "tainted")
+	}
 }
 
 // strictCensusRead is one census read of this reconcile (strictCensus).

@@ -705,14 +705,19 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   switch did not commit for another cause (a drain, a refusal). It is
   never True on a failed census. When IG's own census at the commit
   refuses the switch, its counts replace the read made before the
-  publication (False, counted by the gauge). A census with IG's sticky
+  publication (False, counted by the gauge), also for a reconcile between
+  refreshes: until the next refresh reads IG again, none reports the older
+  clean read or tries the switch again. A census with IG's sticky
   history is read once per route incarnation and kept (it never becomes
   eligible): later reads report the lasting history without live counts
   ("live process counts not read again"), never a stale count. The reads run
   outside the controller lock (a start-gate bind takes it within its work
   deadline): at the start of each refresh, for the bindings the previous
   reconciles asked for, all within one budget of an IG operation timeout
-  (5 s). A read is used only while the binding's identity (runtime,
+  (5 s). The binding that has waited longest is read first: one that a
+  round skipped or cut short for the budget is ahead of those that had
+  their turn, so a census that hangs at every refresh delays the other
+  bindings but never keeps them from being read. A read is used only while the binding's identity (runtime,
   container ID, cgroup ID, mount namespace, PID, pod UID), its route's plan
   revision and the policy are those it was read for; otherwise it is
   dropped. A reconcile under the lock never reads IG: a binding with no
@@ -1608,10 +1613,14 @@ node-agent holds the route for a grace period instead of withdrawing it.
   Strict policy with the same root role, on a node that can switch it
   ([Audit to Strict](#live-exec-mode-switch-audit-to-strict)), is switched
   in place when IG's census reads it eligible; the hold ends once the
-  Strict publication commits. When it is ineligible (or the census cannot
-  be read) the allow-all Audit hold stays and the switch is retried at each
-  refresh (Ready False, `ExecModeSwitchRestartRequired` with the counts,
-  "held allow-all"); at the deadline the hold ends as `ExecHoldExpired`.
+  Strict publication commits. When the census reads Audit history the
+  allow-all Audit hold stays and the switch is retried at each refresh
+  (Ready False, `ExecModeSwitchRestartRequired` with the counts, "held
+  allow-all"). When the census reads no history (a timeout or another read
+  error, or an unstamped census with nothing else counted) the hold stays
+  and the switch is retried the same way, but the reason is
+  `ExecModeSwitching`, with no history claimed and no restart asked for.
+  At the deadline the hold ends as `ExecHoldExpired`.
   Without the capability it ends as below (`ExecHoldModeChange`).
   Like a same-class Strict restore, the switch to Strict does not judge the
   execs that ran under the allow-all hold (see "What runs during the
@@ -1910,7 +1919,8 @@ in [Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-str
   `weaken_pending`, `draining`, `failed`, `interrupted`, `unknown`,
   `unsupported`, and for `to_strict` also `tainted`) counts
   outcomes; a refusal is counted at each refresh that refuses it (once per
-  binding, also when the refresh reconciles twice after a census read), and
+  binding, also when the refresh reconciles twice after a census read, and
+  also for a held Audit binding whose Strict policy came back), and
   `weaken_pending` once per switch, only when the fence weaken is the one
   step left (not for a failed check or attestation). A binding that ended
   (`ExecBindingTerminalError`) ends its switch with no result.

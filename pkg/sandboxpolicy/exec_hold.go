@@ -262,6 +262,10 @@ func (c *Controller) holdExec(ctx context.Context, key string, b preparedExecBin
 				}
 				b.plan = withoutExec(b.plan)
 				b = withHeld(key, b, h)
+				if b.err == nil && b.hasOld {
+					// The hold's plan has no switch to count later.
+					c.reportCensusRefusal(key, census, err)
+				}
 				if b.err == nil && b.hasOld && censusUnread(census, err) {
 					// No history read: not eligible this refresh only.
 					b.holdRefusal = execHistoryUnreadState(routeHeld)

@@ -31,6 +31,11 @@ type strictRoutes struct {
 	// censusHangs: the census read blocks until its context ends (at most
 	// 2s, the hung IG of the test).
 	censusHangs bool
+	// slow: how long the census read of a binding key takes (until its
+	// context ends at most).
+	slow map[string]time.Duration
+	// censusOf replaces census for a binding key.
+	censusOf map[string]ExecStrictCensus
 	// censusStarted, when set, is closed by the first census read.
 	censusStarted chan struct{}
 	// onCensus runs at each census read (outside c.mu).
@@ -69,8 +74,16 @@ func (r *strictRoutes) ExecStrictEligibility(ctx context.Context, b Binding) (Ex
 			return ExecStrictCensus{}, errors.New("hung census not bounded")
 		}
 	}
+	select {
+	case <-ctx.Done():
+		return ExecStrictCensus{}, ctx.Err()
+	case <-time.After(r.slow[bindingKey(b)]):
+	}
 	if r.class[bindingKey(b)] != "audit" {
 		return ExecStrictCensus{}, errors.New("the route is not Audit")
+	}
+	if census, ok := r.censusOf[bindingKey(b)]; ok {
+		return census, r.censusErr
 	}
 	return r.census, r.censusErr
 }
@@ -1806,5 +1819,205 @@ func TestExecStrictCensusSecondPassOnlyMissed(t *testing.T) {
 	}
 	if tainted != 2 {
 		t.Fatalf("results %v, want one tainted per binding", s.metrics.results)
+	}
+}
+
+// extraBinding is another container of binding()'s pod; its key sorts by id.
+func extraBinding(id string, cgroup uint64) Binding {
+	b := binding()
+	b.ContainerID, b.ContainerName, b.CgroupID = id, id, cgroup
+	return b
+}
+
+// PR 1297 review: bindings whose census read uses up the shared budget at
+// each refresh do not keep a healthy one from being read: the next round
+// starts with the first one skipped, or cut short by the budget. Before,
+// every round started with the first key, so the healthy binding was never
+// read (or never to the end) and stayed Audit.
+func TestExecStrictCensusHungBindingsDoNotStarve(t *testing.T) {
+	const budget = 100 * time.Millisecond
+	for name, tc := range map[string]struct {
+		first []time.Duration // read times of the bindings before the healthy one
+		own   time.Duration
+	}{
+		"one hung":                 {first: []time.Duration{time.Hour}},
+		"two hung":                 {first: []time.Duration{time.Hour, time.Hour}},
+		"cut short by a slow read": {first: []time.Duration{budget * 3 / 4}, own: budget / 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bindings := []Binding{binding(), extraBinding("zz-1", 4242), extraBinding("zz-2", 4243)}[:len(tc.first)+1]
+			s := strictSetup(t, bindings[1:]...)
+			s.c.strictCensusBudget = budget
+			keys := make([]string, 0, len(bindings))
+			for _, b := range bindings {
+				keys = append(keys, bindingKey(b))
+			}
+			slices.Sort(keys)
+			healthy := keys[len(keys)-1]
+			s.routes.slow = map[string]time.Duration{healthy: tc.own}
+			s.routes.censusOf = map[string]ExecStrictCensus{}
+			for i, d := range tc.first {
+				s.routes.slow[keys[i]] = d
+				s.routes.censusOf[keys[i]] = ExecStrictCensus{Tainted: 1} // stays Audit, read at each refresh
+			}
+			s.routes.readsOf = map[string]int{}
+			for range 4 {
+				_ = s.c.Refresh(t.Context(), discover(bindings...))
+			}
+			if s.routes.class[healthy] != "strict" {
+				t.Fatalf("healthy binding still %q after 4 refreshes, census reads %v", s.routes.class[healthy], s.routes.readsOf)
+			}
+			for i := range tc.first {
+				if s.routes.class[keys[i]] != "audit" {
+					t.Fatalf("binding %d switched", i)
+				}
+			}
+		})
+	}
+}
+
+// The order of waiting bindings survives one of them going away, and its
+// state goes with the binding.
+func TestExecStrictCensusTurnPruned(t *testing.T) {
+	b1, b2 := extraBinding("zz-1", 4242), extraBinding("zz-2", 4243)
+	s := strictSetup(t, b1, b2)
+	s.c.strictCensusBudget = 20 * time.Millisecond
+	s.routes.slow = map[string]time.Duration{bindingKey(s.b): time.Hour, bindingKey(b1): time.Hour, bindingKey(b2): time.Hour}
+	_ = s.c.Refresh(t.Context(), discover(s.b, b1, b2))
+	// The next in turn goes away; the one after it is healthy.
+	var waiting []string
+	for key := range s.c.censusTurn {
+		if s.c.censusTurn[key] == 0 {
+			waiting = append(waiting, key)
+		}
+	}
+	slices.Sort(waiting)
+	if len(waiting) != 2 {
+		t.Fatalf("turns %v, want two bindings waiting", s.c.censusTurn)
+	}
+	gone, healthy := waiting[0], waiting[1]
+	delete(s.routes.slow, healthy)
+	left := slices.DeleteFunc([]Binding{s.b, b1, b2}, func(b Binding) bool { return bindingKey(b) == gone })
+	for range 3 {
+		_ = s.c.Refresh(t.Context(), discover(left...))
+	}
+	if s.routes.class[healthy] != "strict" {
+		t.Fatalf("healthy binding %q, turns %v", s.routes.class[healthy], s.c.censusTurn)
+	}
+	if _, kept := s.c.censusTurn[gone]; kept {
+		t.Fatal("turn of a gone binding kept")
+	}
+}
+
+// PR 1297 review: IG's census at a refused commit replaces the cached clean
+// read. Before, the next reconcile read the older clean census again: it
+// tried the switch again on a container known ineligible (strengthen,
+// refusal, rollback), and with another outcome (a drain timeout) reported
+// ExecStrictEligible True ("without a restart") and counted 0 ineligible.
+func TestExecStrictCommitCensusReplacesCachedRead(t *testing.T) {
+	for name, tc := range map[string]struct {
+		census ExecStrictCensus
+		status metav1.ConditionStatus
+		gauge  [2]int
+	}{
+		"sticky":      {ExecStrictCensus{Sticky: true}, metav1.ConditionFalse, [2]int{1, 0}},
+		"unread only": {ExecStrictCensus{Unstamped: true}, metav1.ConditionUnknown, [2]int{0, 1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := strictSetup(t)
+			metrics := &gaugeMetrics{switchMetrics: s.metrics}
+			s.c.options.ExecModeSwitchMetrics = metrics
+			s.routes.tainted = &tc.census
+			_ = s.c.Refresh(t.Context(), discover(s.b))
+			if s.routes.toStrict != 1 || s.fence.rollbacks != 1 {
+				t.Fatalf("refused commit: switches %d rollbacks %d", s.routes.toStrict, s.fence.rollbacks)
+			}
+			s.routes.tainted, s.routes.drains = nil, 1
+			_ = s.c.Reconcile(t.Context())
+			if s.routes.toStrict != 1 || s.fence.rollbacks != 1 {
+				t.Fatalf("reconcile after the refusal: switches %d rollbacks %d, want no new attempt", s.routes.toStrict, s.fence.rollbacks)
+			}
+			if cond, ok := s.condition(ExecStrictEligible); !ok || cond.Status != tc.status {
+				t.Fatalf("ExecStrictEligible %+v, want %s", cond, tc.status)
+			}
+			if metrics.last() != tc.gauge {
+				t.Fatalf("gauge %v, want %v", metrics.last(), tc.gauge)
+			}
+			// The next refresh reads IG again: clean now, so it switches.
+			s.routes.drains = 0
+			_ = s.c.Refresh(t.Context(), discover(s.b))
+			if s.routes.class[bindingKey(s.b)] != "strict" {
+				t.Fatalf("after a clean read: class %q", s.routes.class[bindingKey(s.b)])
+			}
+		})
+	}
+}
+
+// A commit census is kept only for the binding it was for, and an advisory
+// read that was running when it arrived (older) does not replace it.
+func TestExecStrictCommitCensusCacheMatch(t *testing.T) {
+	s := strictSetup(t)
+	key := bindingKey(s.b)
+	ask := func() *ExecStrictCensus {
+		s.c.mu.Lock()
+		defer s.c.mu.Unlock()
+		s.c.strictCensusReads = nil
+		census, _ := s.c.strictCensus(t.Context(), key, "exec-uid")
+		return census
+	}
+	ask()
+	s.c.readWantedCensuses(t.Context(), false)
+	if census := ask(); census == nil || !census.Eligible() {
+		t.Fatalf("clean read: %v", census)
+	}
+	sticky := &ExecStrictCensus{Sticky: true}
+	s.routes.onCensus = func() {
+		s.c.mu.Lock()
+		defer s.c.mu.Unlock()
+		s.c.recordCommitCensus(key, sticky)
+	}
+	s.c.readWantedCensuses(t.Context(), false)
+	if census := ask(); census == nil || !census.Sticky {
+		t.Fatalf("an older clean read replaced the commit census: %v", census)
+	}
+	// Another identity: dropped, never kept for the new one.
+	s.c.mu.Lock()
+	b := s.c.bindings[key]
+	b.PID++
+	s.c.bindings[key] = b
+	s.c.recordCommitCensus(key, sticky)
+	_, kept := s.c.censusCache[key]
+	s.c.mu.Unlock()
+	if kept {
+		t.Fatal("a cached read of another identity kept")
+	}
+}
+
+// PR 1297 review: a Strict policy back over a held Audit binding that the
+// census refuses counts like any other refused switch: once per refresh
+// (the not-read-yet pass does not count). Before, only the status said so.
+func TestExecModeSwitchHeldRefusalCounted(t *testing.T) {
+	for name, tc := range map[string]struct {
+		census ExecStrictCensus
+		err    error
+		want   string
+	}{
+		"history":    {census: ExecStrictCensus{Untracked: 1}, want: "to_strict/tainted"},
+		"read error": {err: errors.New("IG timeout"), want: "to_strict/failed"},
+		"unstamped":  {census: ExecStrictCensus{Unstamped: true}, want: "to_strict/failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, routes, _, _, _, b := heldAuditSetup(t)
+			metrics := &switchMetrics{}
+			c.options.ExecModeSwitchMetrics = metrics
+			routes.census, routes.censusErr = tc.census, tc.err
+			for range 2 {
+				metrics.results = nil
+				_ = c.Refresh(t.Context(), discover(b))
+				if !slices.Equal(metrics.results, []string{tc.want}) {
+					t.Fatalf("metrics %v, want one %s", metrics.results, tc.want)
+				}
+			}
+		})
 	}
 }
