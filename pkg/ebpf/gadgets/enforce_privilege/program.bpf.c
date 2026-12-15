@@ -57,6 +57,10 @@ GADGET_PARAM(cred_forget_fail);
 #define CLONE_NEWUSER 0x10000000ULL
 #define CLONE_NEWPID 0x20000000ULL
 #define CLONE_NEWNET 0x40000000ULL
+// unshare only (Linux 7.1): an empty mount namespace. In clone and clone3 this
+// value is CLONE_PARENT_SETTID; their CLONE_EMPTY_MNTNS reaches task_alloc as
+// CLONE_NEWNS.
+#define UNSHARE_EMPTY_MNTNS 0x00100000ULL
 #define CLONE_NS_MASK                                                   \
 	(CLONE_NEWTIME | CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | \
 	 CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET)
@@ -769,7 +773,11 @@ static __always_inline enum priv_syscall capable_syscall(__u64 *flags)
 	*flags = 0;
 	switch (sc) {
 	case PRIV_SC_UNSHARE:
-		*flags = current_syscall_arg(0) & CLONE_NS_MASK & ~CLONE_NEWUSER;
+		*flags = current_syscall_arg(0);
+		// The kernel adds CLONE_NEWNS only to its own copy of the flags.
+		if (*flags & UNSHARE_EMPTY_MNTNS)
+			*flags |= CLONE_NEWNS;
+		*flags &= CLONE_NS_MASK & ~CLONE_NEWUSER;
 		return sc;
 	case PRIV_SC_SETNS:
 		*flags = current_syscall_arg(1) & CLONE_NS_MASK;

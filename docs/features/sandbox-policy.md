@@ -4261,6 +4261,9 @@ are in `PrivilegeTarget`, `NetworkTarget` and `FileTarget`. None of them
 implements an observation interface: a denied connect is not a connection.
 
 - The gadgets report denies only (enforced, or audit with `WouldDeny`).
+- A privilege rule with the flag `CLONE_NEWNS`, deny or allow, also covers the
+  empty mount namespace of Linux 7.1: `UNSHARE_EMPTY_MNTNS` in `unshare` and
+  `CLONE_EMPTY_MNTNS` in `clone3`. The event shows `CLONE_NEWNS`.
 - One verdict is one kernel check, not one syscall. A syscall the kernel
   checks twice gives two identical verdicts: an audited `setns` into a mount
   namespace checks CAP_SYS_ADMIN twice. Neither the gadget nor the exporter
