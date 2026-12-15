@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -186,7 +187,7 @@ func TestGrantProcessor(t *testing.T) {
 		gid, mode := statOf(t, filepath.Join(dir, name))
 		wantGID := uint32(processorGID)
 		if want == 0o600 {
-			wantGID = 0
+			wantGID = uint32(os.Getegid()) // as created
 		}
 		if gid != wantGID || mode != want {
 			t.Errorf("%q: group %d mode %o, want %d %o", name, gid, mode, wantGID, want)
@@ -212,11 +213,12 @@ func TestGrantProcessor(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(dir, "conns")); err != nil {
 		t.Fatal(err)
 	}
+	outsideGID, outsideMode := statOf(t, outside)
 	if err := grantProcessor(dir, processorGID); err == nil {
 		t.Fatal("followed a symlink")
 	}
-	if gid, mode := statOf(t, outside); gid != 0 || mode != 0o600 {
-		t.Fatalf("symlink target changed: group %d mode %o", gid, mode)
+	if gid, mode := statOf(t, outside); gid != outsideGID || mode != outsideMode {
+		t.Fatalf("symlink target changed: group %d mode %o, was %d %o", gid, mode, outsideGID, outsideMode)
 	}
 	if err := os.Remove(filepath.Join(dir, "bindings")); err != nil {
 		t.Fatal(err)
@@ -268,11 +270,12 @@ func TestLookupSocketProcessorGroup(t *testing.T) {
 	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
 	}
+	outsideGID, outsideMode := statOf(t, outside)
 	if err := socketAccess(link, processorGID); err == nil {
 		t.Fatal("followed a symlink")
 	}
-	if gid, mode := statOf(t, outside); gid != 0 || mode != 0o600 {
-		t.Fatalf("symlink target changed: group %d mode %o", gid, mode)
+	if gid, mode := statOf(t, outside); gid != outsideGID || mode != outsideMode {
+		t.Fatalf("symlink target changed: group %d mode %o, was %d %o", gid, mode, outsideGID, outsideMode)
 	}
 	// Nor on a socket with a second link (another root socket linked in), or one another user made.
 	other, err := net.Listen("unix", filepath.Join(dir, "other.sock"))
@@ -304,6 +307,9 @@ func TestLookupSocketProcessorGroup(t *testing.T) {
 // Group 0 is set on the socket, so a setgid directory's group does not get it.
 func TestLookupSocketRootOnlyUnderSetgidDir(t *testing.T) {
 	requireNetNSRoot(t)
+	if os.Getegid() == processorGID {
+		t.Skip("the setgid group must differ from the effective group")
+	}
 	dir, err := os.MkdirTemp("/tmp", "gwsgid")
 	if err != nil {
 		t.Fatal(err)
@@ -318,8 +324,8 @@ func TestLookupSocketRootOnlyUnderSetgidDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = l.Close() }()
-	if gid, mode := statOf(t, path); gid != 0 || mode != 0o660 {
-		t.Fatalf("socket group %d mode %o, want 0 660", gid, mode)
+	if gid, mode := statOf(t, path); gid != uint32(os.Getegid()) || mode != 0o660 {
+		t.Fatalf("socket group %d mode %o, want %d 660", gid, mode, os.Getegid())
 	}
 	if got := asUser(t, processorUID, processorGID, "", "dial:"+path); !denied(got) {
 		t.Fatalf("the setgid directory's group connected: %s", got)
@@ -351,8 +357,12 @@ func TestLookupDirCreatedForProcessor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if gid, mode := statOf(t, dir); gid != uint32(c.gid) || mode != c.wantMode {
-			t.Errorf("gid %d: directory group %d mode %o, want %d %o", c.gid, gid, mode, c.gid, c.wantMode)
+		wantGID := c.gid
+		if wantGID == 0 {
+			wantGID = os.Getegid()
+		}
+		if gid, mode := statOf(t, dir); gid != uint32(wantGID) || mode != c.wantMode {
+			t.Errorf("gid %d: directory group %d mode %o, want %d %o", c.gid, gid, mode, wantGID, c.wantMode)
 		}
 		got := asUser(t, processorUID, processorGID, "", "dial:"+path)
 		if (c.dial == "ok") != (got == "ok") || (c.dial == "denied" && !denied(got)) {
@@ -365,13 +375,52 @@ func TestLookupDirCreatedForProcessor(t *testing.T) {
 	if err := os.Mkdir(dir, 0o750); err != nil {
 		t.Fatal(err)
 	}
+	beforeGID, beforeMode := statOf(t, dir)
 	l, err := ListenLookup(filepath.Join(dir, "lookup.sock"), processorGID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = l.Close()
-	if gid, mode := statOf(t, dir); gid != 0 || mode != 0o750 {
-		t.Errorf("an existing directory changed: group %d mode %o", gid, mode)
+	if gid, mode := statOf(t, dir); gid != beforeGID || mode != beforeMode {
+		t.Errorf("an existing directory changed: group %d mode %o, was %d %o", gid, mode, beforeGID, beforeMode)
+	}
+}
+
+// A directory whose access could not be set is removed, so the retry sets it.
+func TestLookupDirAccessRetried(t *testing.T) {
+	requireNetNSRoot(t)
+	parent, err := os.MkdirTemp("/tmp", "gwdir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(parent) })
+	if err := os.Chmod(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { setLookupDirAccess = lookupDirAccess })
+	setLookupDirAccess = func(string, int) error {
+		setLookupDirAccess = lookupDirAccess
+		return unix.EMFILE
+	}
+	dir := filepath.Join(parent, "run")
+	path := filepath.Join(dir, "lookup.sock")
+	if l, err := ListenLookup(path, processorGID); err == nil {
+		_ = l.Close()
+		t.Fatal("ListenLookup succeeded although the directory access failed")
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the directory is still there after the failure: %v", err)
+	}
+	l, err := ListenLookup(path, processorGID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	if gid, mode := statOf(t, dir); gid != processorGID || mode != 0o710 {
+		t.Errorf("after the retry: directory group %d mode %o, want %d 710", gid, mode, processorGID)
+	}
+	if got := asUser(t, processorUID, processorGID, "", "dial:"+path); got != "ok" {
+		t.Errorf("after the retry the processor dialed: %s", got)
 	}
 }
 

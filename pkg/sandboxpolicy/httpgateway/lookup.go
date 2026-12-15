@@ -71,6 +71,9 @@ func ServeLookup(ctx context.Context, path string, owner func(cgroup uint64) (Wo
 	return ServeLookupOn(ctx, listener, owner)
 }
 
+// setLookupDirAccess is lookupDirAccess; tests make it fail.
+var setLookupDirAccess = lookupDirAccess
+
 // ListenLookup creates the lookup socket at path. A socket file left by an
 // earlier process is replaced; anything else at path is an error. The socket's
 // mode is 0660 and its group gid (0: node-agent's own), so the gateway's processor reaches it through that group. A
@@ -81,8 +84,9 @@ func ListenLookup(path string, gid int) (net.Listener, error) {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("httpgateway: lookup socket directory: %w", err)
 		}
-		if err := lookupDirAccess(dir, gid); err != nil {
-			return nil, fmt.Errorf("httpgateway: lookup socket directory access: %w", err)
+		if err := setLookupDirAccess(dir, gid); err != nil {
+			// Removed, so the retry creates it again and sets its access: an existing one is left alone.
+			return nil, errors.Join(fmt.Errorf("httpgateway: lookup socket directory access: %w", err), os.Remove(dir))
 		}
 	} else if err != nil {
 		return nil, fmt.Errorf("httpgateway: lookup socket directory: %w", err)

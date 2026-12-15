@@ -296,6 +296,11 @@ func TestHeldEscapeCapabilitiesBoundOnly(t *testing.T) {
 		"logs, subPathExpr":                      {sc(&root, &no), nil, sub("logs", "", "$(POD_NAME)"), nil},
 		"host root, subPath with ..":             {sc(&root, &no), nil, sub("host", "var/../sys/fs/bpf", ""), []string{"gw: host bpffs"}},
 		"host root, subPath sys/fs/bpf, BPF ok":  {sc(&uid, &no, "BPF"), nil, sub("host", "sys/fs/bpf", ""), nil},
+		"pins, non-root, DAC_OVERRIDE":           {sc(&uid, &no, "DAC_OVERRIDE"), nil, mount("bpf"), []string{"gw: host bpffs"}},
+		"pins, non-root, BPF and FOWNER":         {sc(&uid, &no, "BPF", "cap_fowner"), nil, mount("bpf"), []string{"gw: host bpffs"}},
+		"pins, non-root, ALL added":              {sc(&uid, &no, "ALL"), nil, mount("bpf"), []string{"gw: NET_RAW", "gw: NET_ADMIN", "gw: SYS_ADMIN", "gw: SYS_MODULE", "gw: host bpffs"}},
+		"pins, non-root, default set kept":       {&corev1.SecurityContext{RunAsUser: &uid, AllowPrivilegeEscalation: &no}, nil, mount("bpf"), []string{"gw: NET_RAW", "gw: host bpffs"}},
+		"pins, non-root, only DAC_OVERRIDE kept": {&corev1.SecurityContext{RunAsUser: &uid, AllowPrivilegeEscalation: &no, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}}}, nil, mount("bpf"), []string{"gw: host bpffs"}},
 	} {
 		pod := &corev1.Pod{Spec: corev1.PodSpec{
 			Volumes:    []corev1.Volume{pins, hostRoot, logs, bpffsRoot},

@@ -764,10 +764,12 @@ one (with `CAP_BPF` effective, see "Capabilities", or on a node with
 processor's fds. So `bindings` is created `BPF_F_RDONLY_PROG`: the verifier
 refuses any program that writes it, node-agent's own included (they only read
 it), and node-agent still writes it by syscall. `conns` cannot be: the sockops
-program writes it. A forged `conns` entry only changes the original
-destination the gateway reads for its own connections, which the gateway
-chooses anyway, and its outbound limit stays on `proxy_allow` and
-`proxy_deny`, which it cannot open. A pinned `bindings` without the flag (an
+program writes it. A forged `conns` entry changes what the gateway reads for
+a connection: the original destination, and the cgroup and binding id, so the
+workload lookup can return another workload and its policies. Only a process
+in the gateway pod holds the fd, and the gateway already decides which policy
+it applies, so a forged entry gives it nothing it could not do anyway; its
+outbound limit stays on `proxy_allow` and `proxy_deny`, which it cannot open. A pinned `bindings` without the flag (an
 older node-agent's) is replaced at the next load by a copy that has it (see
 "How node-agent runs it"); a running processor still holds the old map, so restart the gateway
 pods after that upgrade. Since Linux 5.19, `kernel.unprivileged_bpf_disabled` refuses only map

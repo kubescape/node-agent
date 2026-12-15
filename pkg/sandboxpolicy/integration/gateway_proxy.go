@@ -109,9 +109,11 @@ const hostBPFFS = "/sys/fs/bpf"
 // the CAP_ prefix. An added BPF is not counted on a non-root container without
 // privilege escalation (boundOnly): the runtime's default seccomp profile allows
 // bpf(2) only with BPF or SYS_ADMIN in the bounding set, so a pod that reads
-// node-agent's maps adds it. A container that mounts the host bpffs and is not
-// boundOnly gets "<container>: host bpffs": as uid 0 it owns the 0600 pins, and
-// could write the limit's maps or detach its links with no capability at all.
+// node-agent's maps adds it. A container that mounts the host bpffs gets
+// "<container>: host bpffs" unless it is boundOnly, drops ALL and adds nothing
+// but BPF: as uid 0 it owns the 0600 pins, and a file capability can make any
+// other capability in its bounding set effective (DAC_OVERRIDE, FOWNER, CHOWN,
+// SETUID and the like get past the pins' owner and mode).
 func heldEscapeCapabilities(pod *corev1.Pod) []string {
 	var out []string
 	hostPaths := map[string]string{}
@@ -155,7 +157,12 @@ func heldEscapeCapabilities(pod *corev1.Pod) []string {
 				out = append(out, name+": "+c)
 			}
 		}
-		if !inert && slices.ContainsFunc(mounts, bpffs) {
+		onlyBPF := !slices.ContainsFunc(add, func(v corev1.Capability) bool {
+			return strings.TrimPrefix(strings.ToUpper(string(v)), "CAP_") != "BPF"
+		})
+		dropsAll := slices.ContainsFunc(drop, func(v corev1.Capability) bool { return strings.ToUpper(string(v)) == "ALL" })
+		pinsSafe := inert && dropsAll && onlyBPF // no capability that gets past the pins' owner and mode
+		if !pinsSafe && slices.ContainsFunc(mounts, bpffs) {
 			out = append(out, name+": host bpffs")
 		}
 	}
