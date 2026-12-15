@@ -129,6 +129,13 @@ type installed struct {
 	// not plan's exec policies. Read through committedExec.
 	execSplit    bool
 	execPolicies []CompiledPolicy
+	// execRoute is the incarnation of the committed exec route (0: none),
+	// new whenever exec commits another exec revision (execRevision), or
+	// the same one after a withdrawal; a commit of another section keeps
+	// it. A class-change census is used only for the route it read
+	// (censusWant).
+	execRoute    uint64
+	execRevision string
 	// execWithdrawPending: replaceExec's fence withdrawal of the binding's
 	// exec route (an empty exec plan where a route ran) failed; the next
 	// replace runs it again, and the binding stays unconfirmed until then.
@@ -262,6 +269,9 @@ type Controller struct {
 	censusCache  map[string]censusCacheEntry
 	censusWanted map[string]censusWant
 	censusMissed map[string]bool
+	// execRouteSeq numbers the exec routes (installed.execRoute). Guarded
+	// by mu.
+	execRouteSeq uint64
 	// censusSeq orders census reads and commit refusals; censusTurn is, per
 	// binding, when it last had its full turn in a round (or was first
 	// wanted), so the next round starts with the one waiting longest.
@@ -2327,10 +2337,20 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
 		next := installed{binding: binding, plan: plan, execWithdrawPending: withdrawPending, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execKeepsStrict: keptStrict, execWeakenPending: weakenPending, execWeakenCause: weakenCause}
-		if !exec.Committed {
+		prev := c.active[key]
+		next.execRoute, next.execRevision = prev.execRoute, prev.execRevision
+		if exec.Committed {
+			revision := c.execPlan(plan).Revision
+			switch {
+			case revision == "" || len(execPolicies(plan)) == 0:
+				next.execRoute, next.execRevision = 0, ""
+			case prev.execRoute == 0 || prev.execRevision != revision:
+				c.execRouteSeq++
+				next.execRoute, next.execRevision = c.execRouteSeq, revision
+			}
+		} else {
 			// Another section committed; exec keeps its last-good plan,
 			// and a pending weaken of that plan stays pending (R7).
-			prev := c.active[key]
 			next.execSplit, next.execPolicies = true, prev.committedExec()
 			next.execWeakenPending, next.execWeakenCause = prev.execWeakenPending, prev.execWeakenCause
 		}
@@ -2478,6 +2498,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 			old.protectionUnconfirmed = true
 			old.execKeepsAudit, old.execKeepsStrict = false, false
 			old.execMappingsNotEnforceable = false // no exec route: no gate to report
+			old.execRoute, old.execRevision = 0, ""
 			// The exec section no longer reports the route (OwnsExec): an
 			// unfinished withdrawal is retried by replaceExec's gate.
 			old.execWithdrawPending = old.execWithdrawPending || err != nil || fenceErr != nil

@@ -717,16 +717,28 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   (5 s). The binding that has waited longest is read first: one that a
   round skipped or cut short for the budget is ahead of those that had
   their turn, so a census that hangs at every refresh delays the other
-  bindings but never keeps them from being read. A read is used only while the binding's identity (runtime,
-  container ID, cgroup ID, mount namespace, PID, pod UID), its route's plan
-  revision and the policy are those it was read for; otherwise it is
-  dropped. A reconcile under the lock never reads IG: a binding with no
+  bindings but never keeps them from being read. While a binding only waits
+  for its turn (skipped or cut short, nothing else changed) its last read
+  stands when that read was not eligible: lasting history, which cannot
+  end, and also live-only history or a failed read. So its status, counter
+  and gauge do not change from one refresh to the next because another
+  binding's read hangs. Live history that ended meanwhile is therefore
+  still reported, with the counts of that last read, until the binding's
+  next turn (the switch waits for that read in any case). A last read that
+  was eligible is never kept: Unknown until the next turn. A read is used
+  only while the binding's identity (runtime, container ID, cgroup ID,
+  mount namespace, PID, pod UID), its committed exec route and the policy
+  are those it was read for; otherwise it is dropped. An exec edit, or a
+  withdrawal and republish of the same plan, is another route; a commit of
+  another section (network, for example) is not, so a policy with several
+  sections also switches in the refresh that sees the edit. A dropped read
+  uses up no turn, unless it spent the budget. A reconcile under the lock never reads IG: a binding with no
   usable read is Unknown for that pass ("not read yet", no switch counted),
   and the refresh then reads only the bindings that missed and reconciles
   once more, so a census is read once per binding per refresh. A reconcile
   between refreshes (a watch event) uses the read of the last refresh; IG
-  checks the history again at the commit. A read past the budget, or one
-  IG does not answer in time, is Unknown (`CensusUnavailable`, counted
+  checks the history again at the commit. A read past the budget (with no
+  last read to keep, above), or one IG does not answer in time, is Unknown (`CensusUnavailable`, counted
   `unknown`) and read again at the next refresh. A policy with no such binding (none
   moved toward Strict, the switch committed, the node cannot switch, or
   the binding ended) has no condition, so an earlier True is dropped at the
@@ -2309,7 +2321,11 @@ switch after a hold does not judge them again (see
     this agent bound, so every exec in the container may be denied. It is
     never reported as released again (`execSwitch.releaseLost`):
     Ready=False, `ExecModeSwitchRestartRequired`, "restart the
-    container". A released child is never rolled back: the fence no
+    container". A child that a census already republished Audit is not
+    released any more, also when the policy is Strict again before the
+    next refresh: it switches like any other Audit child, and is rolled
+    back like any other when IG refuses the commit. A released child is
+    never rolled back: the fence no
     longer holds the child it strengthened, so a rollback answering
     "nothing to roll back" is not taken as rolled back. The state still
     clears when a census shows the child in an Audit or no-exec plan's

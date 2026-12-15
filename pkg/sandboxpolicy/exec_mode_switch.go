@@ -169,7 +169,7 @@ type execRollback struct {
 	// before.
 	released bool
 	// releaseLost: a plan other than Audit or no exec met the released
-	// child (sticky): the census republishes it in that class (Strict: no
+	// child before a census republished it (sticky): the census republishes it in that class (Strict: no
 	// exec route of this agent bound, every exec denied), so it is never
 	// stated released again; still cleared by a census that shows it in
 	// an Audit or no-exec plan's class.
@@ -1099,19 +1099,21 @@ func (c *Controller) retryRollback(ctx context.Context, key string, b preparedEx
 		// Never rolled back again: the fence's child is no longer the one
 		// it strengthened (a rollback would answer "nothing to roll
 		// back"). Cleared only by a census that republished the child in
-		// an Audit or no-exec plan's class.
+		// an Audit or no-exec plan's class, whatever this refresh's plan
+		// is: a Strict one then switches that child like any other, with
+		// its own rollback.
+		if f, ok := c.options.ExecFence.(execStrictReleaseFence); ok && f.StrictChildReleased(ctx, c.bindings[key]) {
+			c.clearRollback(key, sw)
+			return
+		}
 		if !execPlanAuditOrNone(b) {
-			// Any other plan republishes the Off child in its class (a
+			// Any other plan republishes the child, still Off, in its class (a
 			// Strict one: no exec route of this agent bound, so every
 			// exec is denied): never stated as released again.
 			if !sw.releaseLost {
 				sw.releaseLost = true
 				c.execSwitches[key] = sw
 			}
-			return
-		}
-		if f, ok := c.options.ExecFence.(execStrictReleaseFence); ok && f.StrictChildReleased(ctx, c.bindings[key]) {
-			c.clearRollback(key, sw)
 		}
 		return // republish pending: still stated as such
 	}

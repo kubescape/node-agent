@@ -632,6 +632,27 @@ func TestExecFenceReleaseStrictChild(t *testing.T) {
 		if m.strengthenedGone[key] || (m.native[key] != nil && m.native[key].strengthened) {
 			t.Fatalf("gone %v: release authorization not consumed", gone)
 		}
+		if gone {
+			continue
+		}
+		// The republished child, bound again, switches and rolls back like
+		// any other (review round 25 #3).
+		f.state.Children[0].Mode, f.state.Children[0].Owner, f.state.Children[0].Generation = rf.Audit, 1, 5
+		f.strengthened, f.weakened = nil, nil
+		strict.Plan = strictSwitchPlan("s2")
+		if err := prepareAll(t.Context(), m, []sandboxpolicy.ExecFenceCandidate{strict}); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.BeforeReplace(t.Context(), b, "s2"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.BeforeNativeClassChange(t.Context(), b, "s2"); err != nil || len(f.strengthened) != 1 {
+			t.Fatalf("strengthen after the republish: %v %v", err, f.strengthened)
+		}
+		m.SetAttester(&auditAttester{generation: 5})
+		if err := m.RollbackClassStrengthen(t.Context(), b); err != nil || len(f.weakened) != 1 || m.bindings[key].mode != rf.Audit {
+			t.Fatalf("rollback after the republish: %v weakened %v binding %+v", err, f.weakened, m.bindings[key])
+		}
 	}
 }
 

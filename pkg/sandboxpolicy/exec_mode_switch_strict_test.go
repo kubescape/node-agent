@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -36,6 +38,8 @@ type strictRoutes struct {
 	slow map[string]time.Duration
 	// censusOf replaces census for a binding key.
 	censusOf map[string]ExecStrictCensus
+	// errOf: the census read of a binding key fails.
+	errOf map[string]error
 	// censusStarted, when set, is closed by the first census read.
 	censusStarted chan struct{}
 	// onCensus runs at each census read (outside c.mu).
@@ -81,6 +85,9 @@ func (r *strictRoutes) ExecStrictEligibility(ctx context.Context, b Binding) (Ex
 	}
 	if r.class[bindingKey(b)] != "audit" {
 		return ExecStrictCensus{}, errors.New("the route is not Audit")
+	}
+	if err := r.errOf[bindingKey(b)]; err != nil {
+		return ExecStrictCensus{}, err
 	}
 	if census, ok := r.censusOf[bindingKey(b)]; ok {
 		return census, r.censusErr
@@ -1241,7 +1248,25 @@ type releaseFence struct {
 	*strictFence
 	releases   int
 	releaseErr error
-	released   map[string]bool
+	off        map[string]bool // released, not republished yet
+	released   map[string]bool // republished by a census after the release
+}
+
+// Prepare republishes a released child in its candidate's class, as the
+// fence's census does for an Off child.
+func (f *releaseFence) Prepare(ctx context.Context, all []ExecFenceCandidate) (map[types.UID]error, error) {
+	held, err := f.strictFence.Prepare(ctx, all)
+	if err != nil {
+		return held, err
+	}
+	for _, c := range all {
+		if key := bindingKey(c.Binding); f.off[key] {
+			delete(f.off, key)
+			strict := len(execPolicies(c.Plan)) > 0 && !ExecPlanAuditOnly(Plan{Policies: execPolicies(c.Plan)})
+			f.released[key], f.strict[key] = !strict, strict
+		}
+	}
+	return held, nil
 }
 
 func (f *releaseFence) ReleaseStrictChild(_ context.Context, b Binding) error {
@@ -1251,7 +1276,7 @@ func (f *releaseFence) ReleaseStrictChild(_ context.Context, b Binding) error {
 		return f.releaseErr
 	}
 	f.strict[bindingKey(b)] = false
-	f.released[bindingKey(b)] = true
+	f.off[bindingKey(b)] = true
 	return nil
 }
 
@@ -1265,7 +1290,7 @@ func releaseSetup(t *testing.T, ended bool) (*strictCase, *releaseFence, string)
 	t.Helper()
 	s := strictSetup(t)
 	key := bindingKey(s.b)
-	f := &releaseFence{strictFence: s.fence, released: map[string]bool{}}
+	f := &releaseFence{strictFence: s.fence, off: map[string]bool{}, released: map[string]bool{}}
 	s.c.options.ExecFence = f
 	s.fence.strict[key] = true
 	s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, rollbackPending: true, rollbackUnbound: !ended, rollbackEnded: ended, rollbackNext: time.Now().Add(time.Hour), rollbackCause: "cannot attest"}}
@@ -1414,10 +1439,12 @@ func TestExecModeSwitchOwnRollbackCap(t *testing.T) {
 func TestExecModeSwitchReleasedThenStrict(t *testing.T) {
 	s, f, key := releaseSetup(t, false)
 	updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+	s.fence.prepareError = errors.New("census not committed") // no republish
 	_ = s.c.Refresh(t.Context(), discover(s.b))
-	if !s.c.execSwitches[key].released {
-		t.Fatalf("state %+v, want released", s.c.execSwitches[key])
+	if !s.c.execSwitches[key].released || !f.off[key] {
+		t.Fatalf("state %+v, want released, not republished", s.c.execSwitches[key])
 	}
+	s.fence.prepareError = nil
 	// Back to Strict; IG refuses the switch, and the fence's rollback has
 	// nothing to roll back (nil).
 	updatePolicy(t, s.client, execPolicy("exec", api.ModeEnforce))
@@ -2019,5 +2046,345 @@ func TestExecModeSwitchHeldRefusalCounted(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Review round 25 #3: a released child that a census already republished
+// Audit, then the policy goes back to Strict before the next refresh: the
+// release is over, and the switch is like any other. Before, it was marked
+// releaseLost (a false "every exec may be denied"), and a refused commit
+// never rolled the newly strengthened child back.
+func TestExecModeSwitchReleasedRepublishedThenStrict(t *testing.T) {
+	setup := func(t *testing.T) (*strictCase, *releaseFence, string) {
+		s, f, key := releaseSetup(t, false)
+		updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		if !s.c.execSwitches[key].released || !f.released[key] {
+			t.Fatalf("state %+v, want released and republished Audit", s.c.execSwitches[key])
+		}
+		s.fence.rollbacks, s.fence.rollbackFails = 0, 0
+		updatePolicy(t, s.client, execPolicy("exec", api.ModeEnforce))
+		return s, f, key
+	}
+	check := func(t *testing.T, s *strictCase, key string) {
+		t.Helper()
+		if sw := s.c.execSwitches[key]; sw.rollbackPending || sw.releaseLost {
+			t.Fatalf("state %+v, want no release or rollback left", sw)
+		}
+		got := s.ready()
+		if got.Reason != ExecModeSwitchRestartRequired || strings.Contains(got.Message, "denied") || !strings.Contains(got.Message, "last-good Audit") {
+			t.Fatalf("Ready %+v, want the Audit history and the kept Audit route", got)
+		}
+		if s.fence.strict[key] || s.routes.class[key] != "audit" {
+			t.Fatalf("child Strict %v over route %q", s.fence.strict[key], s.routes.class[key])
+		}
+	}
+	t.Run("ineligible census", func(t *testing.T) {
+		s, _, key := setup(t)
+		s.routes.census = ExecStrictCensus{Tainted: 1}
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		if s.routes.toStrict != 0 {
+			t.Fatalf("switches %d", s.routes.toStrict)
+		}
+		check(t, s, key)
+	})
+	t.Run("refused at commit", func(t *testing.T) {
+		s, _, key := setup(t)
+		s.routes.tainted = &ExecStrictCensus{Sticky: true}
+		_ = s.c.Refresh(t.Context(), discover(s.b))
+		if s.routes.toStrict != 1 || s.fence.rollbacks != 1 {
+			t.Fatalf("switches %d rollbacks %d, want the strengthened child rolled back", s.routes.toStrict, s.fence.rollbacks)
+		}
+		check(t, s, key)
+	})
+}
+
+// withNetwork is p with a network section.
+func withNetwork(p *api.SandboxPolicy) *api.SandboxPolicy {
+	p.Spec.Network = netSpec(api.ActionDeny).Network
+	return p
+}
+
+// useSections puts s's exec backend behind a SectionBackend with a network
+// section.
+func (s *strictCase) useSections(t *testing.T) {
+	t.Helper()
+	sections, err := NewSectionBackend(s.routes, &fakeBackend{plans: map[string]Plan{}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.c.backend = sections.WithNetwork(&fakeBackend{plans: map[string]Plan{}}, nil)
+}
+
+// Review round 25 #2: an Audit to Strict edit of a policy that also has a
+// network section switches in the refresh that saw it. Before, the first
+// pass committed the network section, which changed the plan's revision, so
+// the census read for the second pass was dropped ("not read yet").
+func TestExecModeSwitchToStrictWithNetworkFirstRefresh(t *testing.T) {
+	c, routes, writer, client, _ := holdSetup(t, time.Minute, withNetwork(execPolicy("exec", api.ModeAudit)))
+	sr := &strictRoutes{switchRoutes: &switchRoutes{igRoutes: routes, supported: true}}
+	fence := &strictFence{switchFence: &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend}, weaken: true, strict: map[string]bool{}}, strengthen: true, c: c}
+	c.options.ExecFence = fence
+	metrics := &switchMetrics{}
+	c.options.ExecModeSwitchMetrics = metrics
+	b := binding()
+	s := &strictCase{&switchCase{c: c, writer: writer, client: client, b: b}, sr, fence}
+	s.useSections(t)
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	updatePolicy(t, client, withNetwork(execPolicy("exec", api.ModeEnforce)))
+	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+		t.Fatal(err)
+	}
+	if routes.class[bindingKey(b)] != "strict" || s.ready().Status != metav1.ConditionTrue || !slices.Equal(metrics.results, []string{"to_strict/committed"}) {
+		t.Fatalf("class %q Ready %+v metrics %v", routes.class[bindingKey(b)], s.ready(), metrics.results)
+	}
+}
+
+// The exec route's incarnation (installed.execRoute, the census key): kept
+// by a commit of another section and by a re-attestation, new after an exec
+// edit and after a withdrawal and republish of the same plan.
+func TestExecRouteIncarnation(t *testing.T) {
+	for _, fenced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fence=%v", fenced), func(t *testing.T) {
+			c, probe, _, _, _, _, client := sectionFenceSetup(t, withNetwork(execPolicy("exec", api.ModeAudit)))
+			if !fenced {
+				c.options.ExecFence = nil
+			}
+			b := binding()
+			key := bindingKey(b)
+			refresh := func() uint64 {
+				t.Helper()
+				if err := c.Refresh(t.Context(), discover(b)); err != nil {
+					t.Fatal(err)
+				}
+				return c.active[key].execRoute
+			}
+			first := refresh()
+			if first == 0 || refresh() != first {
+				t.Fatalf("route %d, then %d after a re-attestation", first, c.active[key].execRoute)
+			}
+			c.mu.Lock()
+			plan := c.active[key].plan
+			network := plan
+			network.Policies = slices.Clone(plan.Policies)
+			network.Policies[0].Network = nil
+			network.Revision = "other-section"
+			// A held exec section: only the other section commits.
+			err := c.replace(t.Context(), b, network, errors.New("census held"))
+			held := c.active[key]
+			c.mu.Unlock()
+			if fenced && (held.execRoute != first || !held.execSplit) {
+				t.Fatalf("another section's commit: route %d split %v (%v), want %d", held.execRoute, held.execSplit, err, first)
+			}
+			if fenced {
+				probe.inherited = true
+				c.mu.Lock()
+				err := c.withdrawManagedFence(t.Context(), b, c.active[key], true)
+				gone := c.active[key].execRoute
+				c.mu.Unlock()
+				if err != nil || gone != 0 {
+					t.Fatalf("withdrawn exec: route %d %v", gone, err)
+				}
+			} else {
+				c.mu.Lock()
+				err := c.withdraw(t.Context(), c.active[key])
+				c.mu.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			again := refresh()
+			if again == 0 || again == first {
+				t.Fatalf("republished the same plan: route %d, first %d, want a new one", again, first)
+			}
+			edited := withNetwork(execPolicy("exec", api.ModeAudit))
+			edited.Spec.Exec.Rules = append(edited.Spec.Exec.Rules, edited.Spec.Exec.Rules[0])
+			edited.Spec.Exec.Rules[1].Name += "-2"
+			updatePolicy(t, client, edited)
+			if got := refresh(); got == again || got == 0 {
+				t.Fatalf("exec edit: route %d, want a new one after %d", got, again)
+			}
+		})
+	}
+}
+
+// A read dropped because its binding changed uses up no turn; one that
+// spent the whole budget does (else it would lead every round).
+func TestExecStrictCensusDroppedReadKeepsTurn(t *testing.T) {
+	for _, hung := range []bool{false, true} {
+		s := strictSetup(t)
+		s.c.strictCensusBudget = 20 * time.Millisecond
+		key := bindingKey(s.b)
+		s.c.mu.Lock()
+		_, _ = s.c.strictCensus(t.Context(), key, "exec-uid")
+		s.c.mu.Unlock()
+		if hung {
+			s.routes.slow = map[string]time.Duration{key: time.Hour}
+		}
+		s.routes.onCensus = func() {
+			s.c.mu.Lock()
+			old := s.c.active[key]
+			old.execRoute++
+			s.c.active[key] = old
+			s.c.mu.Unlock()
+		}
+		s.c.readWantedCensuses(t.Context(), false)
+		if _, cached := s.c.censusCache[key]; cached {
+			t.Fatal("read of another route kept")
+		}
+		if used := s.c.censusTurn[key] != 0; used != hung {
+			t.Fatalf("hung %v: turn used %v", hung, used)
+		}
+	}
+}
+
+// A skipped binding keeps a last read that is not eligible, never an
+// eligible one.
+func TestExecStrictCensusSkippedKeepsIneligible(t *testing.T) {
+	for name, tc := range map[string]struct {
+		census ExecStrictCensus
+		err    error
+		kept   bool
+	}{
+		"sticky":     {census: ExecStrictCensus{Sticky: true}, kept: true},
+		"live only":  {census: ExecStrictCensus{Tainted: 2}, kept: true},
+		"unread":     {census: ExecStrictCensus{Unstamped: true}, kept: true},
+		"read error": {err: errors.New("IG error"), kept: true},
+		"eligible":   {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hung := extraBinding("zz-1", 4242)
+			s := strictSetup(t, hung)
+			s.c.strictCensusBudget = 20 * time.Millisecond
+			key, hungKey := bindingKey(s.b), bindingKey(hung)
+			s.c.mu.Lock()
+			for _, k := range []string{key, hungKey} {
+				_, _ = s.c.strictCensus(t.Context(), k, "exec-uid")
+			}
+			last := censusCacheEntry{want: s.c.censusWantOf(key, "exec-uid"), err: tc.err}
+			if tc.err == nil {
+				last.census = &tc.census
+			}
+			s.c.censusCache = map[string]censusCacheEntry{key: last}
+			s.c.censusTurn = map[string]uint64{key: 2, hungKey: 1} // the hung one leads
+			s.c.censusSeq = 2
+			s.c.mu.Unlock()
+			s.routes.slow = map[string]time.Duration{hungKey: time.Hour}
+			s.c.readWantedCensuses(t.Context(), false)
+			got := s.c.censusCache[key]
+			if tc.kept && got != last {
+				t.Fatalf("entry %+v, want the last read kept", got)
+			}
+			if !tc.kept && !errors.Is(got.err, errSwitchBudget) {
+				t.Fatalf("entry %+v, want unknown", got)
+			}
+		})
+	}
+}
+
+// Review round 25 #1: nothing changes, so no status, counter or gauge
+// changes, whoever's turn it is: hung, slow, sticky, live-tainted,
+// unstamped and failing censuses next to a healthy binding, under one
+// policy or one each, exec only and exec with network. Before, a binding
+// skipped in a round that a hung one led went Unknown and back at each turn.
+func TestExecStrictCensusStableWhenNothingChanges(t *testing.T) {
+	const budget = 200 * time.Millisecond
+	for _, network := range []bool{false, true} {
+		for _, each := range []bool{false, true} {
+			t.Run(fmt.Sprintf("network=%v policyEach=%v", network, each), func(t *testing.T) {
+				t.Parallel()
+				kinds := []string{"error", "healthy", "hung-1", "hung-2", "slow", "sticky", "tainted", "unstamped"}
+				make1 := func(name, container string, mode api.PolicyMode) *api.SandboxPolicy {
+					p := execPolicy(name, mode)
+					if container != "" {
+						p.Spec.Containers = []string{container}
+					}
+					if network {
+						p = withNetwork(p)
+					}
+					return p
+				}
+				policies := func(mode api.PolicyMode) (out []*api.SandboxPolicy) {
+					if !each {
+						return []*api.SandboxPolicy{make1("exec", "", mode)}
+					}
+					for _, k := range kinds {
+						out = append(out, make1(k, k, mode))
+					}
+					return out
+				}
+				var objects []runtime.Object
+				for _, p := range policies(api.ModeAudit) {
+					objects = append(objects, p)
+				}
+				c, routes, writer, client, _ := holdSetup(t, time.Minute, objects...)
+				sr := &strictRoutes{switchRoutes: &switchRoutes{igRoutes: routes, supported: true}, slow: map[string]time.Duration{}, censusOf: map[string]ExecStrictCensus{}, errOf: map[string]error{}}
+				c.backend = sr
+				fence := &strictFence{switchFence: &switchFence{reconcileFenceProbe: &reconcileFenceProbe{backend: routes.fakeBackend}, weaken: true, strict: map[string]bool{}}, strengthen: true, c: c}
+				sr.onStrengthen = func(key string) { fence.strict[key] = true }
+				c.options.ExecFence = fence
+				metrics := &gaugeMetrics{switchMetrics: &switchMetrics{}}
+				c.options.ExecModeSwitchMetrics = metrics
+				c.strictCensusBudget = budget
+				if network {
+					(&strictCase{&switchCase{c: c}, sr, fence}).useSections(t)
+				}
+				var bindings []Binding
+				for i, k := range kinds {
+					b := extraBinding(k, uint64(5000+i))
+					bindings = append(bindings, b)
+					key := bindingKey(b)
+					switch k {
+					case "hung-1", "hung-2":
+						sr.slow[key] = time.Hour
+					case "slow":
+						sr.slow[key], sr.censusOf[key] = budget/4, ExecStrictCensus{Tainted: 1}
+					case "sticky":
+						sr.censusOf[key] = ExecStrictCensus{Sticky: true}
+					case "tainted":
+						sr.censusOf[key] = ExecStrictCensus{Tainted: 3}
+					case "unstamped":
+						sr.censusOf[key] = ExecStrictCensus{Unstamped: true}
+					case "error":
+						sr.errOf[key] = errors.New("IG read failed")
+					}
+				}
+				if err := c.Refresh(t.Context(), discover(bindings...)); err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range policies(api.ModeEnforce) {
+					updatePolicy(t, client, p)
+				}
+				snapshot := func() string {
+					metrics.results = nil
+					_ = c.Refresh(t.Context(), discover(bindings...))
+					slices.Sort(metrics.results)
+					out := fmt.Sprintf("metrics %v gauge %v\n", metrics.results, metrics.last())
+					for _, name := range slices.Sorted(maps.Keys(writer.reports)) {
+						for _, cond := range writer.reports[name].Status.Conditions {
+							out += fmt.Sprintf("%s %s=%s %s %s\n", name, cond.Type, cond.Status, cond.Reason, cond.Message)
+						}
+					}
+					return out
+				}
+				for range len(kinds) { // each has had its first turn
+					_ = snapshot()
+				}
+				want := snapshot()
+				for i := range 2 * len(kinds) {
+					if got := snapshot(); got != want {
+						t.Fatalf("refresh %d changed with nothing changed:\n%s\nwas:\n%s", i, got, want)
+					}
+				}
+				if routes.class[bindingKey(bindings[1])] != "strict" {
+					t.Fatal("healthy binding not switched")
+				}
+				if got := metrics.last(); got != [2]int{3, 4} {
+					t.Fatalf("gauge %v, want 3 ineligible, 4 unknown", got)
+				}
+			})
+		}
 	}
 }

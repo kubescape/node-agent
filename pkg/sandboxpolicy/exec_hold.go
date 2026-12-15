@@ -540,6 +540,7 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 	// pending in the SectionBackend, which retries it (RetryExecCleanups).
 	old.plan = withoutExec(old.plan)
 	old.execSplit, old.execPolicies = false, nil
+	old.execRoute, old.execRevision = 0, ""
 	if len(old.plan.Policies) == 0 {
 		delete(c.active, key)
 	} else {
