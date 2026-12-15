@@ -24,16 +24,16 @@ import (
 // when its gadget changes. An architecture without a pin is refused.
 var sectionManifests = map[string]map[string]string{
 	sandboxpolicy.SectionPrivilege: {
-		"amd64": "sha256:5d9e3bbbb70977b0ae23db32fa08231553180c2fb233cc0e496aa027968bbe4c",
-		"arm64": "sha256:1b4866be4a4b42c40b7f4cc7c5c037b83a140ab45f17e2e081859c8a0c36a56e",
+		"amd64": "sha256:18d53b990baa915adfabcbd0ac2a149cf22fa0a3fef06a097630836f4d6e9729",
+		"arm64": "sha256:0c49994ccde5d9e22b7b579c794401e49cd787e949932928f2e6b0d405e3fdfb",
 	},
 	sandboxpolicy.SectionNetwork: {
 		"amd64": "sha256:0104faebaa04f7ff8ecf5279c5119ccc8a731d5bd689596861bd937db91b15c2",
 		"arm64": "sha256:cb0e59a89ce473bbaab69368280efa10fbaa49cc85c861510fabf92e3f4873c6",
 	},
 	sandboxpolicy.SectionFile: {
-		"amd64": "sha256:a0c53900f30d1f1381515e3ecf137aa4436f1faa41e4ce5af665d2348d9ebfa7",
-		"arm64": "sha256:49474e463283789b219ab1d2792b9152c643d8075f37abd247ab615c480b1520",
+		"amd64": "sha256:bf1753056cb902b173616001bee5c9366abbb2519df2dec1bca755bf8f18732d",
+		"arm64": "sha256:e00368cae301e85b6e9bb036ffb60d2afb5ad6e6aa4232dc4b2935c0ffc524a9",
 	},
 }
 
@@ -43,9 +43,9 @@ var sectionManifests = map[string]map[string]string{
 // updated here, after a rebuild with make gadgets and make
 // check-section-images, which says which pins to rotate.
 var sectionSources = map[string]string{
-	sandboxpolicy.SectionPrivilege: "sha256:5c85c326d8774d2f5c9b477b222eaf1aff098f38761336d41a7de7ecb5da5ea5",
+	sandboxpolicy.SectionPrivilege: "sha256:ab0aaef3716a7eed14d4ceabd744af58dddf3e0308a400ffb76837293618666d",
 	sandboxpolicy.SectionNetwork:   "sha256:f9c01eed890deb1b09bfb4e1a037e68b428ae80cfea2d519e739facec31e9ae4",
-	sandboxpolicy.SectionFile:      "sha256:3d26efe0ccb8abd9b442374866684c849259c84c5587ade66ae9b8e5786ab8be",
+	sandboxpolicy.SectionFile:      "sha256:9e364919fafe603d5ec5a257e239eac4f8f30e10ed822fc1e68046206d25117b",
 }
 
 // VerifySectionImages checks the release archive with the same manifest
