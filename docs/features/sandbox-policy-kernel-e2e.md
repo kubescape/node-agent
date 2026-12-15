@@ -21,12 +21,10 @@ programs and create pods: use a throwaway VM, never a shared host.
 Measured on Debian 13 (6.12, containerd 1.7, runc 1.1) and Ubuntu 26.04
 (7.0, containerd 2.2, runc 1.4).
 
-With IG `85aeacac`, every test in the table except
-`TestExecCleanupGoneRealCgroupfs` and `TestExecRefusalControllerE2EKernel` was
-run on AL2023 6.12.113 and 6.18.56
-(x86): the soak for 2 minutes, one slot recycle round (Strict), and the
-`userns` and `chroot` refusals under Strict only. Not rerun:
-`userns-pre` and `chroot-pre`.
+With IG `85aeacac` and the live Audit to Strict switch (SUB-10616), every test
+in the table passed on AL2023 6.12.113 and 6.18.56 (x86): the root contract and
+controller refusal cases and three slot recycle rounds in both modes, and the
+soak for 10 minutes (Strict to Audit switches only).
 
 ## Guest
 
@@ -183,7 +181,7 @@ in both modes, `same` in both modes, `expiry` Strict.
 With the live Audit to Strict switch (SUB-10616) every case above (`same` and
 `modechange` in both modes, `switch`, `switch-tainted`, `switch-untracked`,
 `switch-chroot`, `switch-mnt`, `expiry` Strict) passed on AL2023 6.12.113 and
-6.18.56 (x86, IG pin `b795ff0e8`). Not run on a kernel: the quarantined
+6.18.56 (x86, IG pin `85aeacac`). Not run on a kernel: the quarantined
 task (an Audit engine fault, no injection seam), a mapping-gate would-deny
 (needs an image-only policy, which this case's allow probe does not fit) and
 births past the TASK quota.
@@ -230,7 +228,7 @@ The four Audit to Strict phases (SUB-10616) passed on AL2023 6.12.113 and 6.18.5
 `bind-audit`, `withdrawn`, `held-census` and `adopted-edit` passed on both kernels too.
 
 Measured on AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3.7, runc 1.4.3),
-IG `4a2729b5`.
+IG `85aeacac`.
 
 ## Live exec mode switch tests
 
