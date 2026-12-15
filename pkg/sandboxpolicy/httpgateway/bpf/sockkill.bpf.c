@@ -137,6 +137,7 @@ struct config {
 	__u16 gateway_port;
 	__u16 pad;
 	__u32 gateway_ip6[4];
+	__u64 lease_until;
 };
 
 // Shared with the redirect object: the loader passes its maps in.

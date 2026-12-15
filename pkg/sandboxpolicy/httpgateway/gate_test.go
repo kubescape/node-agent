@@ -1128,3 +1128,92 @@ func TestGateBodyResetAtTheDeadlineOpens(t *testing.T) {
 	}
 	f.want("body reset", GateFailingOpen, [3]Gate{1, 1, 0})
 }
+
+// A lease that ran out while no node-agent ran opens a window at the first
+// round: the allow pod is killed once the gateway has been healthy for
+// HealthyFor, the deny pod never. The rows stay redirecting, the renewed lease
+// redirects them again.
+func TestGateAdoptsALapsedLease(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.lapsed = true
+	f.step(0, f.healthy())
+	f.want("first round", GateFailingOpen, [3]Gate{0, 0, 0})
+	if got := f.gate.InitialGate(PostureAllow); got != GateFailingOpen {
+		t.Errorf("a binding created in the window gets gate %d", got)
+	}
+	f.step(9*time.Second+tick, f.healthy())
+	if len(f.kills) != 0 {
+		t.Fatalf("kills %v before the healthy time passed", f.kills)
+	}
+	f.step(tick, f.healthy())
+	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
+	if !reflect.DeepEqual(f.kills, []string{"allow"}) {
+		t.Errorf("kills %v, want the allow pod once", f.kills)
+	}
+	if f.maps.renewals != 3 {
+		t.Errorf("%d renewals, want one per round (3)", f.maps.renewals)
+	}
+}
+
+// The control: a lease that did not run out opens nothing.
+func TestGateFreshLeaseOpensNothing(t *testing.T) {
+	f := newGateFixture(t)
+	f.step(0, f.healthy())
+	f.step(20*time.Second, f.healthy())
+	f.want("fresh lease", GateRedirecting, [3]Gate{0, 0, 0})
+	if len(f.kills) != 0 {
+		t.Errorf("kills %v with a fresh lease", f.kills)
+	}
+}
+
+// A lease that runs out while the process runs (starved for LeaseLifetime)
+// opens a window too, also in the middle of a recovery: what that recovery
+// killed already counts for nothing.
+func TestGateLeaseLapsesWhileRunning(t *testing.T) {
+	f := newGateFixture(t)
+	f.step(0, f.healthy())
+	f.maps.lapsed = true
+	f.step(tick, f.healthy())
+	f.want("lapsed", GateFailingOpen, [3]Gate{0, 0, 0})
+	f.step(10*time.Second, f.healthy())
+	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
+	if !reflect.DeepEqual(f.kills, []string{"allow"}) {
+		t.Fatalf("kills %v, want the allow pod once", f.kills)
+	}
+
+	// A lapse while recovering (a kill failed) waits for the healthy time again, then kills again.
+	f.kills = nil
+	f.step(tick, Health{})
+	f.step(tick, f.healthy())
+	f.killErr = errors.New("boom")
+	f.clock = f.clock.Add(10 * time.Second)
+	if err := f.gate.Observe(context.Background(), f.healthy()); err == nil {
+		t.Fatal("a failed kill was not reported")
+	}
+	f.want("kill failed", GateRecovering, [3]Gate{2, 2, 0})
+	f.killErr = nil
+	f.maps.lapsed = true
+	f.step(tick, f.healthy())
+	f.want("lapsed while recovering", GateFailingOpen, [3]Gate{2, 2, 0})
+	f.step(9*time.Second, f.healthy())
+	if len(f.kills) != 1 {
+		t.Fatalf("kills %v before the healthy time passed", f.kills)
+	}
+	f.step(time.Second, f.healthy())
+	f.want("recovered again", GateRedirecting, [3]Gate{0, 0, 0})
+	if !reflect.DeepEqual(f.kills, []string{"allow", "allow"}) {
+		t.Errorf("kills %v, want the failed one and the one after the lapse", f.kills)
+	}
+}
+
+// A renewal that fails is reported, and the round still runs: an unhealthy
+// gateway still opens the allow rows.
+func TestGateRenewalFailureDoesNotStopTheRound(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.renewErr = errInjected
+	err := f.gate.Observe(context.Background(), Health{})
+	if !errors.Is(err, errInjected) {
+		t.Errorf("observe: %v, want the renewal error", err)
+	}
+	f.want("unhealthy with a failed renewal", GateFailingOpen, [3]Gate{1, 1, 0})
+}

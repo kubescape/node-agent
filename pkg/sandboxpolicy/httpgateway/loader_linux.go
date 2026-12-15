@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -84,6 +85,8 @@ type Redirect struct {
 	pinDir, cgroupRoot string
 	// limitFailed: the last ReplaceProxyLimit did not write everything.
 	limitFailed atomic.Bool
+	// cfgMu orders the read-modify-writes of cfg.
+	cfgMu sync.Mutex
 	// Adopted reports whether Load found the links of an earlier process and
 	// kept them attached.
 	Adopted bool
@@ -100,7 +103,9 @@ func linkPin(dir, program string) string { return filepath.Join(dir, "link_"+pro
 // carriedMaps, whose entries are copied over before any link changes: if
 // that fails, Load fails and the old programs and map stay. A pinned link on
 // another cgroup (the cgroup root, before the attach moved) is replaced by one
-// at AttachCgroup, attached before the old one is detached.
+// at AttachCgroup, attached before the old one is detached. The lease in cfg
+// is kept as pinned (fresh when there is none), so the gate sees a lapse that
+// happened while no process ran.
 func Load(opts Options) (*Redirect, error) {
 	if opts.PinDir == "" || opts.CgroupRoot == "" {
 		return nil, errors.New("httpgateway: PinDir and CgroupRoot are required")
@@ -135,6 +140,10 @@ func Load(opts Options) (*Redirect, error) {
 			_ = m.Close()
 		}
 	}()
+	lease, err := pinnedLease(opts.PinDir)
+	if err != nil {
+		return nil, err
+	}
 	if err := dropIncompatiblePins(opts.PinDir, spec); err != nil {
 		return nil, err
 	}
@@ -156,7 +165,7 @@ func Load(opts Options) (*Redirect, error) {
 	}
 	// Not ready until this process has written the limit once: a pinned map may hold a partial write.
 	r.limitFailed.Store(true)
-	if err := r.SetGateway(opts.Gateway, opts.Gateway6); err != nil {
+	if err := r.writeConfig(opts.Gateway, opts.Gateway6, &lease); err != nil {
 		r.Close()
 		return nil, err
 	}
@@ -445,12 +454,27 @@ func checkGateway(gw netip.AddrPort, gw6 netip.Addr) error {
 }
 
 // SetGateway sets the listeners connections are rewritten to. The zero gw
-// stops the rewrite for every binding; the zero gw6 refuses real IPv6.
+// stops the rewrite for every binding; the zero gw6 refuses real IPv6. The lease is kept.
 func (r *Redirect) SetGateway(gw netip.AddrPort, gw6 netip.Addr) error {
 	if err := checkGateway(gw, gw6); err != nil {
 		return err
 	}
+	return r.writeConfig(gw, gw6, nil)
+}
+
+// writeConfig writes cfg with lease, or with the lease it holds when lease is nil.
+func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, lease *uint64) error {
+	r.cfgMu.Lock()
+	defer r.cfgMu.Unlock()
 	var value [configSize]byte
+	if lease == nil {
+		if err := r.coll.Maps["cfg"].Lookup(uint32(0), &value); err != nil {
+			return fmt.Errorf("httpgateway: read the lease: %w", err)
+		}
+		held := binary.NativeEndian.Uint64(value[leaseOffset:])
+		lease = &held
+		value = [configSize]byte{}
+	}
 	if gw.IsValid() {
 		a := gw.Addr().Unmap().As4()
 		copy(value[0:4], a[:])
@@ -460,14 +484,92 @@ func (r *Redirect) SetGateway(gw netip.AddrPort, gw6 netip.Addr) error {
 			copy(value[8:24], a6[:])
 		}
 	}
+	binary.NativeEndian.PutUint64(value[leaseOffset:], *lease)
 	if err := r.coll.Maps["cfg"].Put(uint32(0), value); err != nil {
 		return fmt.Errorf("httpgateway: set gateway: %w", err)
 	}
 	return nil
 }
 
-// configSize is the cfg value: gateway_ip4, gateway_port, pad, gateway_ip6.
-const configSize = 24
+// configSize is the cfg value: gateway_ip4, gateway_port, pad, gateway_ip6, lease_until.
+const (
+	configSize  = 32
+	leaseOffset = 24
+)
+
+// LeaseLifetime is how long allow bindings keep redirecting after node-agent last renewed its lease.
+// Long enough that a CPU-starved node-agent does not flap.
+const LeaseLifetime = 30 * time.Second
+
+// monoNow reads CLOCK_MONOTONIC, the clock of bpf_ktime_get_ns.
+func monoNow() (uint64, error) {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return 0, fmt.Errorf("httpgateway: read the monotonic clock: %w", err)
+	}
+	return uint64(ts.Nano()), nil
+}
+
+// pinnedLease returns the lease Load starts with: the pinned cfg's, also from an older layout that has one.
+// With no pin, or a layout before the lease (whose gate never failed open for a missing node-agent), it is fresh.
+func pinnedLease(dir string) (uint64, error) {
+	fresh := func() (uint64, error) {
+		now, err := monoNow()
+		return now + uint64(LeaseLifetime), err
+	}
+	m, err := ebpf.LoadPinnedMap(filepath.Join(dir, "cfg"), nil)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fresh()
+	}
+	if err != nil {
+		return 0, fmt.Errorf("httpgateway: open the pinned cfg map: %w", err)
+	}
+	defer func() { _ = m.Close() }()
+	if m.Type() != ebpf.Array || m.KeySize() != 4 || m.ValueSize() < leaseOffset+8 {
+		return fresh()
+	}
+	value := make([]byte, m.ValueSize())
+	if err := m.Lookup(uint32(0), value); err != nil {
+		return 0, fmt.Errorf("httpgateway: read the pinned lease: %w", err)
+	}
+	return binary.NativeEndian.Uint64(value[leaseOffset:]), nil
+}
+
+// RenewLease moves the lease to LeaseLifetime from now. lapsed reports that the old one had run out by
+// then: allow bindings went direct meanwhile.
+func (r *Redirect) RenewLease() (lapsed bool, err error) {
+	r.cfgMu.Lock()
+	defer r.cfgMu.Unlock()
+	var value [configSize]byte
+	m := r.coll.Maps["cfg"]
+	if err := m.Lookup(uint32(0), &value); err != nil {
+		return false, fmt.Errorf("httpgateway: read the lease: %w", err)
+	}
+	old := binary.NativeEndian.Uint64(value[leaseOffset:])
+	now, err := monoNow()
+	if err != nil {
+		return false, err
+	}
+	binary.NativeEndian.PutUint64(value[leaseOffset:], now+uint64(LeaseLifetime))
+	if err := m.Put(uint32(0), value); err != nil {
+		return false, fmt.Errorf("httpgateway: renew the lease: %w", err)
+	}
+	// Measured after the write: a connect up to it saw the old lease.
+	after, err := monoNow()
+	if err != nil {
+		return true, nil
+	}
+	return after >= old, nil
+}
+
+// leaseUntil returns the lease (bpf_ktime_get_ns clock).
+func (r *Redirect) leaseUntil() (uint64, error) {
+	var value [configSize]byte
+	if err := r.coll.Maps["cfg"].Lookup(uint32(0), &value); err != nil {
+		return 0, err
+	}
+	return binary.NativeEndian.Uint64(value[leaseOffset:]), nil
+}
 
 // SetBinding binds a cgroup, or changes its binding.
 func (r *Redirect) SetBinding(cgroup uint64, b Binding) error {
@@ -566,13 +668,15 @@ type Stats struct {
 	QUICRefused, IPv6Refused, GateOpen   uint64
 	Bypassed, Skipped, UDPConnectRefused uint64
 	Redirected6                          uint64
+	// LeaseOpen counts allow connections left alone because node-agent's lease ran out.
+	LeaseOpen uint64
 }
 
 // Stats reads the counters.
 func (r *Redirect) Stats() (Stats, error) {
 	var out Stats
 	fields := []*uint64{&out.Redirected, &out.RecordedDirect, &out.Established, &out.Closed, &out.QUICRefused, &out.IPv6Refused, &out.GateOpen,
-		&out.Bypassed, &out.Skipped, &out.UDPConnectRefused, &out.Redirected6}
+		&out.Bypassed, &out.Skipped, &out.UDPConnectRefused, &out.Redirected6, &out.LeaseOpen}
 	for i, f := range fields {
 		var perCPU []uint64
 		if err := r.coll.Maps["stats"].Lookup(uint32(i), &perCPU); err != nil {

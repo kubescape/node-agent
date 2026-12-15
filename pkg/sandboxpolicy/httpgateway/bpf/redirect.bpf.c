@@ -21,8 +21,9 @@
 //
 // Checked in this order, each one leaving the call alone: loopback, unspecified
 // and link-local destinations (IPv4 and IPv6), a task whose own cgroup is in
-// `skip`, an unbound task, a binding whose gate is failing open, and a live
-// `bypass` entry of the binding. In-cluster destinations (pods, services,
+// `skip`, an unbound task, a binding whose gate is failing open, an allow
+// binding while node-agent's lease in `cfg` has run out, and a live `bypass`
+// entry of the binding. In-cluster destinations (pods, services,
 // nodes) are redirected like any other.
 //
 // The layout of `bindings`, `conns`, `skip` and `bypass` is a contract with
@@ -51,6 +52,8 @@ char LICENSE[] SEC("license") = "GPL";
 #define GATE_REDIRECTING 0
 #define GATE_FAILING_OPEN 1
 #define GATE_RECOVERING 2
+
+#define POSTURE_ALLOW 0
 
 // Prefix length of a full bypass key: binding, port and address.
 #define BYPASS_FULL_PREFIX (48 + 128)
@@ -100,6 +103,7 @@ struct config {
 	__u16 gateway_port; // network order
 	__u16 pad;
 	__u32 gateway_ip6[4]; // network order; all 0: real IPv6 is refused
+	__u64 lease_until; // bpf_ktime_get_ns clock; node-agent renews it every probe round
 };
 
 // Read-only to every program: the gateway's processor holds a read-only fd, and a program it could load (with
@@ -171,6 +175,7 @@ enum {
 	STAT_SKIPPED,
 	STAT_UDP_CONNECT_REFUSED, // connect; also address sorting in getaddrinfo
 	STAT_REDIRECTED6,
+	STAT_LEASE_OPEN,
 	STAT_MAX,
 };
 
@@ -245,6 +250,12 @@ static __always_inline int is_gateway(const struct config *c, const __u32 addr[4
 		return c->gateway_ip4 && addr[3] == c->gateway_ip4;
 	return has_gateway6(c) && addr[0] == c->gateway_ip6[0] && addr[1] == c->gateway_ip6[1] &&
 	       addr[2] == c->gateway_ip6[2] && addr[3] == c->gateway_ip6[3];
+}
+
+// lease_lapsed reports that node-agent has not renewed its lease in time (0: never renewed).
+static __always_inline int lease_lapsed(const struct config *c)
+{
+	return c && bpf_ktime_get_ns() >= c->lease_until;
 }
 
 // is_bypassed looks up {binding, port, addr}, then {binding, 0, addr}; an
@@ -322,6 +333,11 @@ static __always_inline enum verdict judge(struct bpf_sock_addr *ctx, const __u32
 	}
 	if (b->gate == GATE_FAILING_OPEN) {
 		bump(STAT_GATE_OPEN);
+		return PASS;
+	}
+	// No node-agent to run the gate: allow pods keep their own route, deny pods keep redirecting.
+	if (b->posture == POSTURE_ALLOW && lease_lapsed(c)) {
+		bump(STAT_LEASE_OPEN);
 		return PASS;
 	}
 	if (is_bypassed(b->id, addr, port)) {

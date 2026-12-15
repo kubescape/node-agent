@@ -265,6 +265,8 @@ func DefaultGateConfig() GateConfig {
 type GateMaps interface {
 	Bindings() (map[uint64]Binding, error)
 	SetBinding(cgroup uint64, b Binding) error
+	// RenewLease extends node-agent's lease; lapsed: the old one had run out, so allow pods went direct.
+	RenewLease() (lapsed bool, err error)
 }
 
 // Killer closes a pod's direct connections the redirect would now take. It returns
@@ -346,6 +348,12 @@ type GateStatus struct {
 // The window ends only when every allow row that is still open was present
 // when its pod's kill ran. A row written after that kill (a container that
 // started during recovery) sends the gate back for another kill.
+//
+// Every round also renews node-agent's lease. While it has run out (node-agent
+// down or starved for LeaseLifetime), the kernel lets allow pods go direct
+// whatever their gate value. A renewal that finds it ran out, the first one
+// after a start included, opens a window as above, so the recovery closes the
+// connections made meanwhile.
 type HealthGate struct {
 	cfg  GateConfig
 	maps GateMaps
@@ -390,6 +398,8 @@ type HealthGate struct {
 	// measures node-agent's own wake-up delay.
 	starvedSince time.Time
 	lag          func() func() time.Duration
+	// lapsed: a renewal found the lease had run out, and no window was opened for it yet.
+	lapsed bool
 }
 
 // NewHealthGate returns a gate. pods returns the bound pods of the last
@@ -483,10 +493,17 @@ func (g *HealthGate) observeRound(ctx context.Context, h Health, starved bool) e
 	return err
 }
 
+// observe renews the lease, then takes the round through the state machine: a
+// failed renewal does not stop the round.
 func (g *HealthGate) observe(ctx context.Context, h Health, starved bool, pods []PodState) error {
+	leaseErr := g.renewLease()
 	if err := g.start(); err != nil {
-		return err
+		return errors.Join(leaseErr, err)
 	}
+	return errors.Join(leaseErr, g.observeHealth(ctx, h, starved, pods))
+}
+
+func (g *HealthGate) observeHealth(ctx context.Context, h Health, starved bool, pods []PodState) error {
 	// After start: a window the last process left open is never held.
 	if g.holdStarved(starved) {
 		// Only the timeouts are set aside: the rest of the round (the
@@ -644,6 +661,36 @@ func (g *HealthGate) observe(ctx context.Context, h Health, starved bool, pods [
 	g.notReadySince = map[uint32]time.Time{}
 	g.notReadyRows = map[uint32][]uint64{}
 	g.setState(GateRedirecting)
+	return nil
+}
+
+// renewLease renews the lease, and opens a window when it had run out. A
+// window that could not be opened is tried again on the next round.
+func (g *HealthGate) renewLease() error {
+	lapsed, err := g.maps.RenewLease()
+	if err != nil {
+		return fmt.Errorf("httpgateway: renew the lease: %w", err)
+	}
+	g.lapsed = g.lapsed || lapsed
+	if !g.lapsed {
+		return nil
+	}
+	g.rows.Lock()
+	defer g.rows.Unlock()
+	bindings, err := g.maps.Bindings()
+	if err != nil {
+		return fmt.Errorf("httpgateway: read bindings: %w", err)
+	}
+	// Every allow pod may hold direct connections, also those an earlier kill of this window covered.
+	g.killedRows = map[uint64]uint32{}
+	g.healthySince = time.Time{}
+	g.setState(GateFailingOpen)
+	for _, b := range bindings {
+		if b.Posture == PostureAllow {
+			g.opened[b.ID] = true
+		}
+	}
+	g.lapsed = false
 	return nil
 }
 

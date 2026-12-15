@@ -32,6 +32,10 @@ type fakeMaps struct {
 	// onDelete, when set, runs before every DeleteBinding; failDelete fails it for a cgroup.
 	onDelete   func(cgroup uint64)
 	failDelete map[uint64]bool
+	// renewals counts RenewLease calls; lapsed is what the next one reports, renewErr fails them.
+	renewals int
+	lapsed   bool
+	renewErr error
 }
 
 func newFakeMaps() *fakeMaps {
@@ -63,6 +67,17 @@ func (f *fakeMaps) SetBinding(cgroup uint64, b Binding) error {
 	}
 	f.bindings[cgroup] = b
 	return nil
+}
+func (f *fakeMaps) RenewLease() (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.renewErr != nil {
+		return false, f.renewErr
+	}
+	f.renewals++
+	lapsed := f.lapsed
+	f.lapsed = false
+	return lapsed, nil
 }
 func (f *fakeMaps) DeleteBinding(cgroup uint64) error {
 	if f.onDelete != nil {
