@@ -436,6 +436,7 @@ func TestCompatTask(t *testing.T) {
 const syscallHelperEnv = "IG_ROOT_BARRIER_SYSCALL_HELPER"
 
 // syscallProbes are the calls the capable program judges by syscall number.
+// A setup failure panics: its errno must not read as the verdict of the call.
 var syscallProbes = map[string]struct {
 	op   rootbarrier.Op
 	call func(high uintptr) unix.Errno
@@ -447,12 +448,12 @@ var syscallProbes = map[string]struct {
 	"setns": {rootbarrier.OpSetns, func(high uintptr) unix.Errno {
 		fd, err := unix.Open("/proc/thread-self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
 		if err != nil {
-			return err.(unix.Errno)
+			panic(err)
 		}
 		// setns refuses a mount namespace for a thread that shares its
 		// fs_struct.
 		if err := unix.Unshare(unix.CLONE_FS); err != nil {
-			return err.(unix.Errno)
+			panic(err)
 		}
 		_, _, errno := unix.RawSyscall(unix.SYS_SETNS|high, uintptr(fd), unix.CLONE_NEWNS, 0)
 		return errno
