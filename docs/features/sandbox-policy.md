@@ -3,7 +3,7 @@
 The public service runs IG's shared CO-RE exec engine (the G020 shared node
 engine) on every kernel IG's probe-based admission accepts, with no path-only
 fallback and no other engine. The privilege, network and file sections use the
-same admission. Controller/watch/status behavior has client-backed regression
+same admission, without exec's `trace-target` check. Controller/watch/status behavior has client-backed regression
 tests. Admission is not a proof of hook ordering or verdict semantics on a
 kernel no suite ran on (see
 [What is and is not proved](#what-is-and-is-not-proved)). Private OTel export
@@ -856,8 +856,10 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   booted with `preempt=full` or `voluntary`. Any container can cause it,
   with no privilege: `setns` calls `proc_ns_file` before it checks
   capabilities, so a refused `setns` counts too. It shows on every policy
-  with exec rules on the node and stays until node-agent restarts. It affects only IG's Audit to Strict
-  switch, which node-agent never asks for; enforcement is unchanged.
+  with exec rules on the node and stays until node-agent restarts. Enforcement is
+  unchanged, but until then no running container on the node can switch
+  from Audit to Strict (see the known limits of
+  [that switch](#live-exec-mode-switch-audit-to-strict)).
 - A Ready node never raises Ready: the controller's own Ready condition (True
   only when every binding was confirmed) is kept.
 - This health applies only to the status of active (not Off) policies with exec rules (an exec section or profile sources); for those, an existing Degraded condition is kept and the shared engine's reasons are merged into it, and other policies' Ready and Degraded are untouched. Condition reasons are cut to 128 characters (whole reasons, then `More`) and messages to 512, with `truncated` set.
@@ -1142,7 +1144,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   separately after their committed generations are verified. A running
   container's exec class does not change while this agent runs its exec
   route, because IG freezes a route's class at its first publication
-  (`ErrSharedClassChange`).
+  (`ErrSharedClassChange`), unless the publication has a supported
+  class-change intent (the live exec mode switches).
   **Audit to Strict.** On a node whose engine and fence can switch, an
   eligible container switches in place
   ([Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-strict)).
@@ -1645,7 +1648,7 @@ node-agent holds the route for a grace period instead of withdrawing it.
   held policy is no policy's binding: no status counts it as protection.
   Every exec during the hold is allowed by the policy in force (allow-all):
   none is would-deny, so none taints the route. Under an Audit hold IG's
-  census still counts an `ENTRY` (`kubectl exec`), an unevaluated birth and
+  census still counts an `ENTRY` (`kubectl exec`) while it runs, an unevaluated birth and
   a root or mount operation.
   A restore or switch after the hold does not judge again what ran under
   it: a process started during the hold that the restored policy would
@@ -1840,15 +1843,20 @@ in [Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-str
   the last-good route stays, and the route is not treated as possibly
   Audit (`TestSharedRevisionNotCommittedIsDefinite`). A reply that the
   program returned stands even after the context ended, so it is never an
-  unknown outcome. Exception: IG does not mark a revision whose context
-  ends before the publish, while it waits for the slot's lock or for
-  another stage, or during its own stage. Nothing was published and the
+  unknown outcome. Exception: IG does not mark a revision that ends
+  while it waits for the slot's lock or for another stage, whose own stage
+  fails, or whose context ends while it waits for a drain. A drain timeout
+  is no exception: it is `ErrSharedRevisionDraining`, a definite refusal,
+  and comes first unless more than about 2 s of the publication's 5 s
+  (`FullOperationTimeout`) passed before the drain's 3 s
+  (`SharedRevisionDrainTimeout`) started. A context that ends after the
+  stage, before the publish command, is marked. In the exception, nothing was published and the
   kernel keeps the last-good route, but node-agent cannot tell, so it
   treats the error as one IG does not classify (next item): the revision
   stays pending, the policy stops claiming the last-good Strict route, and
   an edit back to Strict is refused until an Audit plan commits or the
-  container restarts. It needs a slow or failing cleanup that holds a lock
-  for most of the publication's time limit.
+  container restarts. A lock wait ends that way only when a slow or failing
+  cleanup holds the lock for most of the publication's time limit.
 - **Unknown outcome.** A switch publication whose outcome IG could not
   decide (`fullruntime.ErrSharedPublishUnknown`: the read-back failed or
   matched neither case; or an error IG does not classify) stays
@@ -2180,12 +2188,13 @@ switch after a hold does not judge them again (see
   has lasting Audit history (IG's sticky history: a root or mount change, a
   mapping-gate would-deny or an unevaluated birth under Audit since
   adoption, for the container's life), plus an unstamped census. An
-  unstamped census (IG's history cell belongs to another incarnation, as
-  after a slot recycle) claims no lasting history and is unknown for its
+  unstamped census (IG could not read the route's history:
+  `fullruntime.ErrSharedClassChangeUnstamped`, in practice a missed `setns`,
+  see the known limits) claims no lasting history and is unknown for its
   read only: it is never kept as the container's history, and a later
-  stamped clean census lets the switch run. IG's own census at the publication
-  refuses an unstamped census too (`SharedClassChangeTaintedError` with
-  `Stamped` false): with nothing else counted, that refusal is
+  clean census lets the switch run. IG's own census at the publication
+  returns the same error: when IG also proves the revision not committed,
+  that refusal is
   `ExecModeSwitching` ("the route's Audit history could not be read",
   counted `failed`), retried at the next refresh like any refused switch,
   never `ExecModeSwitchRestartRequired` and never a history claim. The
@@ -2474,23 +2483,30 @@ switch after a hold does not judge them again (see
     `after-strengthen-kill`, `adopted-edit`, `kill` and `after-kill`
     (`fenceAdoptedReleasePhase`: exec runs again with no container
     restart).
-  - A `kubectl exec` (or `crictl exec`) into the container while it runs
-    Audit leaves IG's sticky history, not only an untracked task: the
-    switch stays refused after the shell exits, until the container
-    restarts. Measured with the IG pin of this release
-    (`TestExecHoldControllerE2EKernel` case `switch-untracked`).
+  - A `kubectl exec` (or `crictl exec`) session in an Audit container
+    blocks the switch while it runs (one untracked task). With runc or crun
+    it leaves no lasting history, so the switch goes through after it exits
+    (`TestExecHoldControllerE2EKernel` case `switch-untracked`, runc).
+    Three kinds of entry still leave lasting history, and the switch is
+    then refused until the container restarts: an exec into a pod with
+    `hostUsers: false` (exec enforcement refuses such pods anyway), a tool
+    that joins the mount namespace through a pidfd (`nsenter --target` from
+    util-linux 2.40), and an exec that itself changes a root or mount.
+  - IG's census counts the tasks in the container's own cgroup. A task that
+    moved to a child or another cgroup under Audit, or was started in one,
+    is not counted: with no other history the switch commits, and that task
+    keeps running whatever Audit let it run.
+  - On a kernel booted with `preempt=full` or `voluntary`, IG can miss a
+    `setns`, and any container can cause that with no privilege. IG then
+    cannot vouch for any container's history: the node reports
+    `SharedNodeDegraded`, and every Audit to Strict switch on it is refused
+    (`ExecModeSwitching`, "could not be read") until node-agent restarts.
+    The containers keep their Audit route, so an edit to Strict does not
+    enforce on them meanwhile; a container that restarts gets Strict.
   - A switch or restore after an exec binding hold does not judge again the
     execs that ran under the allow-all hold: a process the Strict policy
     would deny, started during the hold, keeps running until the container
     restarts (by design, DESIGN 6.2; as for the same-class Strict restore).
-  - An error of IG's class-change census inside the publication (before
-    anything is staged) is not marked as not committed at the IG pin of
-    this release: the outcome is treated as unknown, fail-closed. The child
-    stays Strict, the status is `ExecModeSwitching` (outcome unknown, never
-    Ready), and the switch is resumed at the next refresh. This goes away
-    with the next IG pin (the census errors are wrapped as
-    `ErrSharedRevisionNotCommitted`, then a definite refusal that rolls
-    back).
   - Kernel side: attached tests on x86 only (AL2023 6.12 and 6.18).
 
 ## Node-agent restart (privilege, network and file sections)
@@ -2882,8 +2898,8 @@ Selected pod with exec rules, `StartContainer`:
    configuration did move to Strict, such a container stays Audit until a
    live switch to Strict succeeds: the next refresh's switch moves it
    when it is eligible. Audit history blocks that switch until the
-   container restarts, for example a `kubectl exec` into it while it runs
-   Audit, until kubescape/inspektor-gadget#83 lands (see the switch's known limits). No class
+   container restarts when it is lasting, for example a root or mount
+   change (see the switch's known limits). No class
    change runs in the NRI handler.
 
 A container of the pod that no exec policy selects (for example an init

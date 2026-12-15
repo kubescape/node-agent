@@ -1195,6 +1195,14 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			census.KernelMoved = tainted.Kernel
 			return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchTaintedError{Census: census, Err: err}
 		}
+		if switching && !resuming && errors.Is(err, fullruntime.ErrSharedClassChangeUnstamped) && errors.Is(err, fullruntime.ErrSharedRevisionNotCommitted) {
+			// IG's census could not read the route's Audit history (its
+			// setns stash missed a call): refused with nothing published
+			// and the Audit route still in force. No history is claimed.
+			// A resume keeps the earlier unknown outcome (below).
+			notCommitted(compiled.Generation)
+			return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchTaintedError{Census: sandboxpolicy.ExecStrictCensus{Unstamped: true}, Err: err}
+		}
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
 		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))
 		gateRefused := input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable)

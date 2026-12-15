@@ -148,6 +148,51 @@ func TestSharedAuditToStrictTaintedOnResume(t *testing.T) {
 	}
 }
 
+// IG's census could not read the route's history at the publication
+// (ErrSharedClassChangeUnstamped, not committed): a definite refusal with no
+// history claimed and nothing pending. Without IG's not-committed proof the
+// outcome stays unknown, and a resume keeps the earlier unknown publication.
+func TestSharedAuditToStrictUnstampedRefusal(t *testing.T) {
+	ctx := context.Background()
+	unstamped := fmt.Errorf("revise slot 1: class-change census: setns stash recursion misses 1: %w", fullruntime.ErrSharedClassChangeUnstamped)
+	notCommitted := fmt.Errorf("%w: %w", unstamped, fullruntime.ErrSharedRevisionNotCommitted)
+	for name, tc := range map[string]struct {
+		err              error
+		resume, definite bool
+	}{
+		"not committed": {err: notCommitted, definite: true},
+		"no proof":      {err: unstamped},
+		"resume":        {err: notCommitted, resume: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, _ := switchFixture(t, true)
+			if r, err := f.backend.Replace(ctx, f.binding, auditPlan()); err != nil || !r.Committed {
+				t.Fatalf("Audit publication: %+v %v", r, err)
+			}
+			s := f.node.sessions[0]
+			s.compileErr = fmt.Errorf("fake: %w", fullruntime.ErrSharedClassChange)
+			if tc.resume {
+				s.publishErr = errors.New("reply lost")
+				if _, err := f.backend.Replace(ctx, f.binding, intent(singlePlan())); !errors.Is(err, sandboxpolicy.ErrPublicationPending) {
+					t.Fatalf("unclassified error: %v, want pending", err)
+				}
+			}
+			s.publishErr = tc.err
+			r, err := f.backend.Replace(ctx, f.binding, intent(singlePlan()))
+			var refused *sandboxpolicy.ExecModeSwitchTaintedError
+			if r.Committed || !errors.Is(err, fullruntime.ErrSharedClassChangeUnstamped) || errors.As(err, &refused) != tc.definite {
+				t.Fatalf("refusal: %+v %v, want definite %v", r, err, tc.definite)
+			}
+			if tc.definite && refused.Census != (sandboxpolicy.ExecStrictCensus{Unstamped: true}) {
+				t.Fatalf("census %+v, want unstamped only", refused.Census)
+			}
+			if pending := f.backend.records[key(f.binding)].instance.PendingGeneration() != 0; pending == tc.definite {
+				t.Fatalf("pending %v, want %v", pending, !tc.definite)
+			}
+		})
+	}
+}
+
 // Review round 13 #2(a): IG's sticky history lasts the route incarnation's
 // life, so a sticky census is read once and kept (never eligible again); a
 // census without it is read at each call.

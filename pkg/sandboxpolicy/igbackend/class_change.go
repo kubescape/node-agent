@@ -65,15 +65,15 @@ func (e *SharedEngine) ExecModeSwitchSupported() bool {
 }
 
 // strictCensus is IG's census in the controller's terms.
-// TODO(IG bump past kubescape/inspektor-gadget#83): IG reports an unstamped
-// cell as fullruntime.ErrSharedClassChangeUnstamped instead; see
-// sandboxpolicy.censusUnread.
+// IG reports a history it cannot read as the error
+// fullruntime.ErrSharedClassChangeUnstamped, never as a census with Stamped
+// false; that field is still checked, so a census is never eligible on it.
 func strictCensus(c fullruntime.SharedClassChangeCensus) sandboxpolicy.ExecStrictCensus {
 	return sandboxpolicy.ExecStrictCensus{
 		Tainted:   c.Tainted + c.Quarantined + c.Unreadable,
 		Untracked: c.Untracked,
-		// An unstamped cell is another incarnation's: its sticky bit is
-		// not this route's history (Unstamped says it was not read).
+		// An unstamped census read no history of this route: its sticky
+		// bit is not this route's (Unstamped says it was not read).
 		Sticky:    c.Stamped && c.Sticky != 0,
 		Unstamped: !c.Stamped,
 	}
@@ -135,8 +135,8 @@ func (i *sharedInstance) strictEligibility(ctx context.Context) (sandboxpolicy.E
 	if census.Sticky && stamped {
 		// Kept without its live counts, which change: only the lasting
 		// history is claimed on the next reads. Only from a stamped read
-		// that IG's verdict agreed with: an unstamped one (IG's history
-		// cell of another incarnation, after a slot recycle) is unknown
+		// that IG's verdict agreed with: an unstamped one (a history IG
+		// could not read, or a verdict its counts contradict) is unknown
 		// for this read only, never the container's lasting history.
 		i.stickyCensus = &sandboxpolicy.ExecStrictCensus{Sticky: true, CountsUnread: true}
 	}

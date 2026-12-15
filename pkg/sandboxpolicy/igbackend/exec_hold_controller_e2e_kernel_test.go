@@ -61,8 +61,8 @@ import (
 //     process is killed ("untaint") the next refresh switches.
 //   - switch-untracked, switch-chroot, switch-mnt (Strict only): as
 //     switch-tainted with another source of Audit history: a crictl exec
-//     shell held open (an untracked task, plus IG's sticky history: still
-//     refused after it exits), a chroot
+//     shell held open (an untracked task, no lasting history: it switches
+//     after the shell exits), a chroot
 //     and a user and mount namespace under Audit (sticky: still refused
 //     after the process exits). switch-mnt needs an Unconfined pod
 //     (pods.sh kind blind).
@@ -288,6 +288,12 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 			t.Logf("EXEC %s: %q", cmd, out)
 			return out
 		}
+		census := func(label string) sandboxpolicy.ExecStrictCensus {
+			c, err := sections.ExecStrictEligibility(ctx, pod)
+			t.Logf("CENSUS %s: %+v err=%v", label, c, err)
+			require.NoError(t, err)
+			return c
+		}
 		// Each source of Audit history (DESIGN 4.4 step 1): the count the
 		// refusal must name, and how a live one clears (nil: sticky for
 		// the container's life).
@@ -312,11 +318,14 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 			}
 		case "untracked":
 			// A shell entered with crictl exec (ENTRY: no TASK), held open:
-			// 1 untracked task, and IG's sticky history too (runc's entry
-			// leaves an Audit event with no task mark), so the switch
-			// stays refused after the shell exits (measured on 6.12 and
-			// 6.18; DESIGN Q6 expected it to clear).
-			want = "1 untracked tasks; lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes"
+			// 1 untracked live task while it runs, and no lasting Audit
+			// history, so once it exits the switch commits (the shipped
+			// guarantee: a benign exec into an Audit container is not a
+			// sandbox input change; DESIGN Q6, measured on 6.12 and 6.18).
+			want = "1 untracked tasks; lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): no"
+			if c := census("before crictl exec"); c.Sticky || c.Untracked != 0 {
+				fail("before crictl exec: %+v", c)
+			}
 			shellCtx, kill := context.WithCancel(ctx)
 			shell := exec.CommandContext(shellCtx, "crictl", "exec", "-i", id, "sh", "-c", "echo up; read x")
 			stdin, err := shell.StdinPipe()
@@ -329,9 +338,15 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 			line, err := bufio.NewReader(stdout).ReadString('\n')
 			t.Logf("EXEC crictl exec shell: %q %v", line, err)
 			require.Equal(t, "up\n", line)
+			if c := census("crictl exec shell open"); c.Sticky || c.Untracked != 1 {
+				fail("crictl exec shell open: %+v", c)
+			}
 			clear = func() {
 				_ = stdin.Close()
 				t.Logf("EXEC crictl exec shell exited: %v", wait())
+				if c := census("crictl exec shell exited"); c.Sticky {
+					fail("crictl exec shell exited: %+v", c)
+				}
 			}
 		case "chroot":
 			// A chroot under Audit: sticky, also after the process exits.
@@ -360,19 +375,6 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 				}
 				probe(label, "audit", "")
 			}
-		}
-		if source == "untracked" {
-			// The first census names the live untracked task; with IG's
-			// sticky history it is kept per route incarnation and not read
-			// again, so later refusals name the lasting history only
-			// (live counts not read: never a stale count).
-			refusedUntil(source, 1)
-			want = "lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes; live process counts not read again"
-			refusedUntil(source+" kept", 1)
-			clear()
-			refusedUntil(source+" exited, sticky", 2)
-			require.Empty(t, failures)
-			return
 		}
 		refusedUntil(source, 2)
 		if clear == nil {

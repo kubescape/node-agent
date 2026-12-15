@@ -101,7 +101,7 @@ IG_IMAGE_EVIDENCE_CONTAINER_ID=$CID IG_EXEC_E2E_MODE=enforce IG_EXEC_E2E_EXPECT=
 `enforce` then moves a privileged helper into the pod's cgroup, as a runtime
 exec entry would be, and calls setns and unshare on a mount namespace, each
 with the plain x86-64 syscall number and with bit 32 set (the kernel ignores
-the upper half). Strict: all four fail with EPERM. Audit: all four succeed.
+the upper half; amd64 only: an arm64 run skips these four calls). Strict: all four fail with EPERM. Audit: all four succeed.
 
 `root-blind` binds the pod, then has a child leave the anchored root after
 adoption: `mnt` (unshare a user and mount namespace) and `chroot` (into
@@ -171,7 +171,7 @@ denied path runs, no refresh error), then:
 | `modechange` | re-create in the other mode | Audit held, Strict back: switched to Strict in place (live Audit to Strict switch, no live Audit history), Ready True, deny verdicts attributed to `uid-hold-2` (before SUB-10616: each refresh `ExecHoldModeChange`). Strict held, Audit back: switched in place (live exec mode switch), Ready True, would-deny verdicts attributed to `uid-hold-2` |
 | `switch` (`enforce` only) | no delete: edit the bound policy to Audit, then back to Strict | Audit: Ready True, the denied path runs with a would-deny verdict (no exec refused). Strict again (live Audit to Strict switch, the audited probes have exited): Ready True, the denied path is denied with a deny verdict attributed to `uid-hold-1`. |
 | `switch-tainted` (`enforce` only) | as `switch`, with a live `/tmp/x/sleep` started under Audit (`pods.sh` `taint`) before the edit back to Strict, then killed (`untaint`) | Strict with the live process: each refresh `ExecModeSwitchRestartRequired` with the Audit history counts, the route stays Audit (would-deny). After `untaint`: switched, Ready True, enforced |
-| `switch-untracked` (`enforce` only) | as `switch`, with a shell entered by `crictl exec` held open before the edit back to Strict, then closed | `ExecModeSwitchRestartRequired` with 1 untracked task and lasting Audit history (IG's sticky history: runc's entry leaves an Audit event with no task mark). Later refreshes, before and after the shell exits: still refused for the lasting history, with "live process counts not read again" (the live counts are not measured again); the route stays Audit |
+| `switch-untracked` (`enforce` only) | as `switch`, with a shell entered by `crictl exec` held open before the edit back to Strict, then closed | While the shell runs: `ExecModeSwitchRestartRequired` with 1 untracked task and no lasting Audit history, the route stays Audit. After it exits: switched, Ready True, enforced |
 | `switch-chroot` (`enforce` only) | as `switch`, with a `chroot` under Audit (`pods.sh` `chroot`, which must succeed) before the edit back to Strict | `ExecModeSwitchRestartRequired` with lasting Audit history, still refused at later refreshes after the chroot process exited |
 | `switch-mnt` (`enforce` only, kind `blind`: Unconfined) | as `switch-chroot`, with a user and mount namespace (`pods.sh` `mnt`, which must succeed) | as `switch-chroot` |
 | `expiry` | wait past the 20 s grace, then re-create same mode | withdrawn at expiry; each refresh `ExecHoldExpired`; no exec refused |

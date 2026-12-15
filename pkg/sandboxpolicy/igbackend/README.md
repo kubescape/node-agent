@@ -59,9 +59,10 @@ number of times. The binding's route scope (its registration's scope cookie) is
 recorded before anything is staged. A revision IG proves not committed
 (`fullruntime.ErrSharedRevisionNotCommitted`: its route read back at the
 expected generation, or a publish that never ran) is a definite refusal:
-nothing stays pending. IG does not mark a revision whose context ends before
-the publish (a wait for the slot or stage lock, or its own stage): that is an
-error IG does not classify. A publication whose outcome is unknown
+nothing stays pending. IG does not mark a revision that ends while it waits for
+the slot or stage lock, whose stage fails, or whose context ends while it waits
+for a drain: that is an error IG does not classify. A drain timeout is not one:
+`fullruntime.ErrSharedRevisionDraining` is a definite refusal. A publication whose outcome is unknown
 (`fullruntime.ErrSharedPublishUnknown`, or an error IG does not classify)
 stays pending with its staging (Resume republishes it, AbortPending discards
 it); after a revision's `ErrSharedPublishUnknown` IG makes the session
@@ -116,7 +117,10 @@ class-change guard kept the handover, in both directions. Toward Strict,
 IG's tainted, quarantined and unreadable tasks are summed as live Audit
 history, with the untracked tasks, IG's sticky history (root or mount change, mapping-gate would-deny, unevaluated birth), and an
 unstamped census; a census that disagrees with IG's own verdict is reported
-unstamped (never eligible). IG's census refusal at the commit
+unstamped (never eligible). A history IG cannot read
+(`fullruntime.ErrSharedClassChangeUnstamped`) is an error of that read, and at
+the commit an `ExecModeSwitchTaintedError` with only `Unstamped` set when IG
+also proves the revision not committed. IG's census refusal at the commit
 (`fullruntime.ErrSharedClassChangeTainted`) on a fresh publication is a
 definite refusal: `sandboxpolicy.ExecModeSwitchTaintedError` with the counts,
 nothing pending, the last-good Audit route kept. On a resume of a publication

@@ -1589,15 +1589,15 @@ type ExecStrictCensus struct {
 	// (tainted, quarantined or unreadable TASKs).
 	Tainted uint32
 	// Untracked: live tasks with no TASK (a kubectl exec shell, an
-	// unevaluated birth). Entering with kubectl exec also sets Sticky.
+	// unevaluated birth), while it lives.
 	Untracked uint32
 	// Sticky: IG's sticky history, an Audit event that left no task mark
 	// since adoption: a root barrier operation (root or mount change), a
-	// mapping-gate would-deny or an unevaluated birth (a kubectl exec
-	// leaves one). Lasts the container's life.
+	// mapping-gate would-deny or an unevaluated birth. A runc or crun exec
+	// that ended leaves none. Lasts the container's life.
 	Sticky bool
-	// Unstamped: IG could not read the route's taint cell as this route's
-	// (never eligible).
+	// Unstamped: IG could not read the route's Audit history (never
+	// eligible).
 	Unstamped bool
 	// KernelMoved: the kernel refused the switch at its commit (IG's K3
 	// taint token moved after its census, or the cell was stale): new
@@ -1675,28 +1675,22 @@ func execHistoryUnreadState(route string) *execModeSwitchState {
 }
 
 // execHistoryUnreadCause: an unstamped census with nothing else counted.
-const execHistoryUnreadCause = "the route's Audit history could not be read (a census read error, or IG's history cell is not this route's), retried at the next refresh"
+const execHistoryUnreadCause = "the route's Audit history could not be read (a census read error, or IG's history cell is not this route's, or IG missed a setns on this node, which lasts for as long as this node-agent runs), retried at the next refresh"
 
 // censusUnread: a class-change census that read no history: a read error
 // (an IG timeout, the switch budget, no committed route) or an unstamped
 // census with nothing else counted. Every census path maps it the same
 // way: ExecModeSwitching with execHistoryUnreadCause, retried, never a
 // restart or a history claim.
-//
-// TODO(IG bump past kubescape/inspektor-gadget#83): IG then refuses an
-// unstamped census with fullruntime.ErrSharedClassChangeUnstamped (not a
-// SharedClassChangeTaintedError with Stamped false) at the publication and
-// the advisory read; map errors.Is(err, ErrSharedClassChangeUnstamped) here
-// and in strictSwitchOutcome to execHistoryUnreadCause, and drop the
-// Stamped-false path once nothing sends it. A census INVARIANT error of an
-// Active route with an unstamped cell is a read error: censusUnread already
-// maps it (err != nil).
+// IG's fullruntime.ErrSharedClassChangeUnstamped is a read error in the
+// advisory read, and the engine maps it to an unstamped census at the
+// publication.
 func censusUnread(census *ExecStrictCensus, err error) bool {
 	return err != nil || census == nil || census.unreadOnly()
 }
 
-// unreadOnly: the census refused only because it is unstamped (IG's
-// history cell belongs to another incarnation): no history is known, so
+// unreadOnly: the census refused only because it is unstamped (IG could
+// not read the route's history): no history is known, so
 // the switch is retried, never a restart asked for.
 func (c ExecStrictCensus) unreadOnly() bool {
 	return c.Unstamped && c.Tainted == 0 && c.Untracked == 0 && !c.Sticky && !c.KernelMoved
