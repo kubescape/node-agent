@@ -10,11 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+	_ "unsafe" // go:linkname
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	rf "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
@@ -23,7 +26,12 @@ import (
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
 	"golang.org/x/sys/unix"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	orasoci "oras.land/oras-go/v2/content/oci"
 )
 
@@ -78,6 +86,15 @@ import (
 //     next census republishes it Audit: every exec runs, no restart
 //     (fenceAdoptedReleasePhase).
 //
+// With the real controller on top (fenceControllerPhases), a fresh pod each:
+//   - bind-audit: a failed attestation leaves the Audit child unbound; a
+//     Strict edit does not switch while it fails, and switches the running
+//     container at the first refresh after it heals (BindCommittedAudit).
+//   - withdrawn: a switch is refused with the child strengthened (Strict,
+//     bound) and its rollback pending; IG's session then withdraws the
+//     route (injected: IG never does this to a committed route by itself).
+//     Every exec then runs unchecked; the Audit edit releases the child.
+//
 // Environment: NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1, FENCE_PROVISION_BIN,
 // FENCE_SWITCH_PHASE, FENCE_SWITCH_CONTAINER_ID, FENCE_SWITCH_PID and FENCE_SWITCH_POD_UID (a
 // pods.sh serve pod created with POD_UID set), IG_EXEC_E2E_LAYOUT,
@@ -87,7 +104,7 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		t.Skip("set NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 on a disposable BPF LSM host")
 	}
 	phase, bin := os.Getenv("FENCE_SWITCH_PHASE"), os.Getenv("FENCE_PROVISION_BIN")
-	phases := []string{"clean", "kill", "after-kill", "strengthen", "rollback", "release", "strengthen-kill", "after-strengthen-kill"}
+	phases := []string{"clean", "kill", "after-kill", "strengthen", "rollback", "release", "strengthen-kill", "after-strengthen-kill", "bind-audit", "withdrawn"}
 	if os.Geteuid() != 0 || bin == "" || !slices.Contains(phases, phase) {
 		t.Fatalf("needs root, FENCE_PROVISION_BIN and FENCE_SWITCH_PHASE (%s)", strings.Join(phases, " | "))
 	}
@@ -163,14 +180,19 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	full, err := igbackend.NewFull(engine, source, discardVerdicts{}, func(err error) { t.Logf("backend report: %v", err) })
+	verdicts := &deniedPathVerdicts{}
+	full, err := igbackend.NewFull(engine, source, verdicts, func(err error) { t.Logf("backend report: %v", err) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.SetAttester(full)
+	attester := &failingAttester{FullBackend: full}
+	m.SetAttester(attester)
 	var guard igbackend.NativeChangeGuard = m
 	if phase == "strengthen-kill" {
 		guard = killAfterStrengthen{ExecFenceManager: m, row: func() rf.ChildState { return podRow("strengthened, before the commit") }}
+	}
+	if phase == "withdrawn" {
+		guard = taintAfterStrengthen{ExecFenceManager: m, taint: func() { fenceSwitchCommand(ctx, t, b.PID, "taint"); attester.fail = true }}
 	}
 	if err := full.SetNativeChangeGuard(guard); err != nil {
 		t.Fatal(err)
@@ -212,8 +234,13 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		_ = m.Close()
 		return
 	}
+	if phase == "bind-audit" || phase == "withdrawn" {
+		fenceControllerPhases(ctx, t, phase, m, full, attester, verdicts, b, self, podRow)
+	}
 	if phase == "strengthen" || phase == "rollback" || phase == "release" || phase == "strengthen-kill" {
 		fenceStrengthenPhases(ctx, t, phase, m, full, b, self, podRow, publish)
+	}
+	if phase != "clean" && phase != "kill" {
 		if _, err := m.ArmAndVerify(); err != nil {
 			t.Logf("arm: %v", err)
 		}
@@ -471,9 +498,177 @@ func fenceReleasePhase(ctx context.Context, t *testing.T, m *ExecFenceManager, f
 	}
 }
 
-type discardVerdicts struct{}
+// failingAttester is the backend as the fence's attester; every attestation
+// fails while fail is set.
+type failingAttester struct {
+	*igbackend.FullBackend
+	fail bool
+}
 
-func (discardVerdicts) ReportVerdict(context.Context, sandboxpolicy.Verdict) error { return nil }
+var errAttesterInjected = errors.New("injected attestation failure")
+
+func (a *failingAttester) AttestFenceGeneration(ctx context.Context, b sandboxpolicy.Binding, revision string) (uint64, error) {
+	if a.fail {
+		return 0, errAttesterInjected
+	}
+	return a.FullBackend.AttestFenceGeneration(ctx, b, revision)
+}
+
+func (a *failingAttester) AttestCommittedAuditGeneration(ctx context.Context, b sandboxpolicy.Binding) (uint64, error) {
+	if a.fail {
+		return 0, errAttesterInjected
+	}
+	return a.FullBackend.AttestCommittedAuditGeneration(ctx, b)
+}
+
+// taintAfterStrengthen gives the container Audit history right after the
+// guard strengthened the child, so IG's census at the commit refuses the
+// switch that the controller's own census read as eligible.
+type taintAfterStrengthen struct {
+	*ExecFenceManager
+	taint func()
+}
+
+func (g taintAfterStrengthen) BeforeNativeClassChange(ctx context.Context, b sandboxpolicy.Binding, revision string) (bool, error) {
+	kept, err := g.ExecFenceManager.BeforeNativeClassChange(ctx, b, revision)
+	g.taint()
+	return kept, err
+}
+
+// igWithdrawLiveRoute is IG's own route withdrawal (the kernel command and
+// the session's terminal latch) without ending the session.
+//
+//go:linkname igWithdrawLiveRoute github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime.(*BindingSession).withdrawLiveRoute
+func igWithdrawLiveRoute(*fullruntime.BindingSession, context.Context) error
+
+// fenceIGSession is the backend's only live IG session (unexported fields).
+func fenceIGSession(t *testing.T, full *igbackend.FullBackend) *fullruntime.BindingSession {
+	t.Helper()
+	records := reflect.ValueOf(full).Elem().FieldByName("records")
+	if records.Len() != 1 {
+		t.Fatalf("%d backend records, want 1", records.Len())
+	}
+	it := records.MapRange()
+	it.Next()
+	session := it.Value().Elem().FieldByName("instance").Elem().Elem().FieldByName("session").Elem()
+	if session.Type() != reflect.TypeFor[*fullruntime.BindingSession]() {
+		t.Fatalf("session is a %v", session.Type())
+	}
+	return (*fullruntime.BindingSession)(session.UnsafePointer())
+}
+
+// fenceControllerPhases is bind-audit and withdrawn: policy edits and
+// refreshes of the real controller over the fence, the backend and IG.
+func fenceControllerPhases(ctx context.Context, t *testing.T, phase string, m *ExecFenceManager, full *igbackend.FullBackend, attester *failingAttester, verdicts *deniedPathVerdicts,
+	b sandboxpolicy.Binding, self uint64, podRow func(string) rf.ChildState) {
+	t.Helper()
+	policy := func(mode api.PolicyMode, generation int64) *unstructured.Unstructured {
+		compiled := fenceSwitchPlan(mode, "").Policies[0]
+		raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&api.SandboxPolicy{TypeMeta: metav1.TypeMeta{APIVersion: api.SchemeGroupVersion.String(), Kind: "SandboxPolicy"},
+			ObjectMeta: metav1.ObjectMeta{Name: compiled.Identity.Name, Namespace: compiled.Identity.Namespace, UID: compiled.Identity.UID, Generation: generation},
+			Spec:       api.SandboxPolicySpec{PolicySpec: api.PolicySpec{Containers: []string{"*"}, Mode: mode, Exec: &compiled.Exec}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &unstructured.Unstructured{Object: raw}
+	}
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{sandboxpolicy.PolicyGVR: "SandboxPolicyList", sandboxpolicy.ClusterPolicyGVR: "ClusterSandboxPolicyList", sandboxpolicy.ClassesGVR: "SandboxPolicyClassesList"})
+	policies := client.Resource(sandboxpolicy.PolicyGVR).Namespace("rc")
+	if _, err := policies.Create(ctx, policy(api.ModeAudit, 1), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	sections, err := sandboxpolicy.NewSectionBackend(full, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, now := &capturingStatusWriter{}, time.Now()
+	controller, err := sandboxpolicy.NewController(client, sections, nil, status, sandboxpolicy.Options{Node: api.NodeReference{Name: "node", UID: "node-uid"}, AgentNamespace: "agent", ExecFence: m, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit := func(mode api.PolicyMode, generation int64) {
+		if _, err := policies.Update(ctx, policy(mode, generation), metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	condition := func(name string) metav1.Condition {
+		for _, c := range status.got.Status.Conditions {
+			if c.Type == name {
+				return c
+			}
+		}
+		return metav1.Condition{}
+	}
+	// step refreshes once (a retry backoff later) and checks the child, the
+	// exec outcomes (the denied path's exit code; the allowed one runs),
+	// whether IG judged the denied path (a verdict), and Ready.
+	step := func(label string, mode rf.Mode, bound bool, deny string, judged bool, ready metav1.ConditionStatus) {
+		t.Helper()
+		now = now.Add(10 * time.Minute)
+		err := controller.Refresh(ctx, func(context.Context, func(sandboxpolicy.Binding) bool) ([]sandboxpolicy.Binding, error) {
+			return []sandboxpolicy.Binding{b}, nil
+		})
+		r, e := condition("Ready"), condition(sandboxpolicy.ExecStrictEligible)
+		t.Logf("REFRESH %s: err %v\n  Ready %s/%s %s\n  ExecStrictEligible %s/%s %s", label, err, r.Status, r.Reason, r.Message, e.Status, e.Reason, e.Message)
+		if row := podRow(label); row.Mode != mode || (row.Owner == self) != bound {
+			t.Fatalf("%s: child %+v, want mode %v bound %v", label, row, mode, bound)
+		}
+		before := verdicts.n.Load()
+		if out := fenceSwitchProbe(ctx, t, b.PID); !strings.Contains(out, "deny rc="+deny+"\n") || !strings.Contains(out, "allow rc=0\n") {
+			t.Fatalf("%s: %q, want the denied path rc %s and the allowed one run", label, out, deny)
+		}
+		for deadline := time.Now().Add(3 * time.Second); verdicts.n.Load() == before && time.Now().Before(deadline); {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if got := verdicts.n.Load() > before; got != judged {
+			t.Fatalf("%s: IG verdict on the denied path %v, want %v", label, got, judged)
+		}
+		if r.Status != ready || e.Status == metav1.ConditionTrue {
+			t.Fatalf("%s: Ready %q, want %q; ExecStrictEligible %q, want not True", label, r.Status, ready, e.Status)
+		}
+	}
+	step("audit", rf.Audit, true, "0", true, metav1.ConditionTrue)
+	if phase == "bind-audit" {
+		attester.fail = true
+		step("attestation failed", rf.Audit, false, "0", true, metav1.ConditionFalse)
+		edit(api.ModeEnforce, 2)
+		step("Strict edit, attestation still failing", rf.Audit, false, "0", true, metav1.ConditionFalse)
+		if e := condition(sandboxpolicy.ExecStrictEligible); e.Status != metav1.ConditionUnknown || !strings.Contains(e.Message, errAttesterInjected.Error()) {
+			t.Fatalf("ExecStrictEligible %s %q, want Unknown with the cause", e.Status, e.Message)
+		}
+		attester.fail = false
+		step("healed", rf.Strict, true, "126", true, metav1.ConditionTrue)
+		return
+	}
+	defer fenceSwitchCommand(ctx, t, b.PID, "untaint")
+	edit(api.ModeEnforce, 2)
+	step("switch refused, rollback pending", rf.Strict, true, "0", true, metav1.ConditionFalse)
+	if err := igWithdrawLiveRoute(fenceIGSession(t, full), ctx); err != nil {
+		t.Fatalf("IG withdrawal: %v", err)
+	}
+	attester.fail = false
+	step("route withdrawn", rf.Strict, true, "0", false, metav1.ConditionFalse)
+	if r := condition("Ready"); !strings.Contains(r.Message, "IG withdrew this exec binding") {
+		t.Fatalf("Ready %q, want the withdrawal named", r.Message)
+	}
+	edit(api.ModeAudit, 3)
+	// The release needs a census that classified the container Audit, so it
+	// comes at the refresh after the edit's; the same refresh republishes
+	// the child. IG refuses the cgroup for the container's life: no exec is
+	// judged until it restarts, and Ready stays False.
+	step("Audit edit", rf.Strict, true, "0", false, metav1.ConditionFalse)
+	step("released", rf.Audit, false, "0", false, metav1.ConditionFalse)
+}
+
+// deniedPathVerdicts counts IG's verdicts on the probe's denied path.
+type deniedPathVerdicts struct{ n atomic.Int64 }
+
+func (d *deniedPathVerdicts) ReportVerdict(_ context.Context, v sandboxpolicy.Verdict) error {
+	if v.TargetPath == "/tmp/x/true" {
+		d.n.Add(1)
+	}
+	return nil
+}
 
 func fenceSwitchPlan(mode api.PolicyMode, revision string) sandboxpolicy.Plan {
 	return sandboxpolicy.Plan{Revision: revision, Policies: []sandboxpolicy.CompiledPolicy{{
