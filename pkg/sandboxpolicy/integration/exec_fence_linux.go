@@ -157,8 +157,8 @@ type ExecFenceManager struct {
 	strengthenedGone map[uint64]bool
 	// censused: bindings a committed census of this process classified;
 	// adopted: those whose child, at their first such census, was Strict
-	// and not bound to this incarnation, with no native custody or
-	// strengthen record of this agent (left by a previous incarnation),
+	// and not bound to this incarnation, with no native custody of a child
+	// or strengthen record of this agent (left by a previous incarnation),
 	// kept while the child stays so. Both pruned at each Prepare to its
 	// candidates.
 	censused map[uint64]bool
@@ -1045,7 +1045,10 @@ func (m *ExecFenceManager) leftByPrevious(key uint64, old rf.ChildState) (bool, 
 	if native != nil && native.strengthened {
 		return false, nil
 	}
-	if !m.adopted[key] && (m.censused[key] || native != nil) {
+	// Native-only custody (pod 0) is of a route published while the pod's
+	// census was held: it names no child, so it does not make the row's
+	// Strict child this agent's (a strengthen needs a pod's custody).
+	if !m.adopted[key] && (m.censused[key] || native != nil && native.pod != 0) {
 		return false, nil
 	}
 	// Not bound to this incarnation, under an armed fence (a disarmed one
@@ -1623,6 +1626,7 @@ var _ interface {
 	AdoptedStrictChild(context.Context, sandboxpolicy.Binding) bool
 	ReleaseStrictChild(context.Context, sandboxpolicy.Binding) error
 	StrictChildReleased(context.Context, sandboxpolicy.Binding) bool
+	ReleasedChildKeepsAudit(context.Context, sandboxpolicy.Binding) bool
 } = (*ExecFenceManager)(nil)
 
 // AdoptedStrictChild reports whether the last census kept a previous
@@ -1893,6 +1897,12 @@ func (m *ExecFenceManager) ReleaseStrictChild(_ context.Context, b sandboxpolicy
 	if m.refusal != nil {
 		return m.refusal
 	}
+	if _, unmarked := m.unmarked[key]; unmarked {
+		// The census proved the pod has no exec scope and no child: the
+		// withdrawal of the exec plan took the Strict child already.
+		m.clearStrengthened(key)
+		return nil
+	}
 	v, ok := m.bindings[key]
 	native := m.native[key]
 	gone := m.strengthenedGone[key]
@@ -1915,16 +1925,15 @@ func (m *ExecFenceManager) ReleaseStrictChild(_ context.Context, b sandboxpolicy
 		}
 	}
 	if child == nil {
+		if found && state.Inactive {
+			// Retired since the last census: every child was Off.
+			m.clearStrengthened(key)
+			return nil
+		}
 		return errors.New("exec fence release: child not found")
 	}
-	released := func() {
-		if native != nil {
-			native.strengthened = false
-		}
-		delete(m.strengthenedGone, key)
-	}
 	if child.Mode != rf.Strict {
-		released()
+		m.clearStrengthened(key)
 		return nil
 	}
 	// Refence clears the bound sections that CommitPolicyWithdrawal refuses.
@@ -1939,7 +1948,7 @@ func (m *ExecFenceManager) ReleaseStrictChild(_ context.Context, b sandboxpolicy
 	m.pods[v.pod] = ref
 	v.mode, v.strengthen = rf.Off, false
 	m.bindings[key] = v
-	released()
+	m.clearStrengthened(key)
 	return nil
 }
 
@@ -1955,6 +1964,19 @@ func (m *ExecFenceManager) StrictChildReleased(_ context.Context, b sandboxpolic
 	}
 	v, ok := m.bindings[key]
 	return ok && v.pod != 0 && v.mode == v.desired && (v.mode == rf.Audit || v.mode == rf.Off)
+}
+
+// ReleasedChildKeepsAudit reports whether a released child is republished
+// Audit and this agent's custody of its exec route is Audit. A Strict plan
+// then switches the child in place or keeps it Audit (preparePod:
+// classStrengthenable, keepsAudit). Otherwise (Off, or Audit with the route
+// gone) a Strict census makes it Strict with no route, denying every exec.
+func (m *ExecFenceManager) ReleasedChildKeepsAudit(_ context.Context, b sandboxpolicy.Binding) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := fenceBindingID(b)
+	v, ok := m.bindings[key]
+	return ok && v.pod != 0 && v.mode == rf.Audit && m.keepsAudit(key)
 }
 
 // commitClassWeaken is VerifyAndMove's step for a Strict to Audit switch,

@@ -1107,8 +1107,9 @@ func (f *adoptedFence) AdoptedStrictChild(_ context.Context, b Binding) bool {
 	return f.adopted[bindingKey(b)]
 }
 
-func (f *adoptedFence) ReleaseStrictChild(context.Context, Binding) error { f.releases++; return nil }
-func (f *adoptedFence) StrictChildReleased(context.Context, Binding) bool { return f.released }
+func (f *adoptedFence) ReleaseStrictChild(context.Context, Binding) error     { f.releases++; return nil }
+func (f *adoptedFence) StrictChildReleased(context.Context, Binding) bool     { return f.released }
+func (f *adoptedFence) ReleasedChildKeepsAudit(context.Context, Binding) bool { return f.released }
 
 // Review round 21 #4 (adoption-time release): an Audit route of this agent
 // committed over a previous agent's Strict child. Until the fence releases

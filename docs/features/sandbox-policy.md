@@ -2271,12 +2271,17 @@ switch after a hold does not judge them again (see
   - IG withdraws the binding (`ExecBindingTerminalError`), or the
     route's native custody ends (`ErrExecFenceRouteGone`), after the
     switch strengthened the child: the withdrawn route cannot attest
-    Audit, so the rollback fails and the Strict child denies every exec.
-    The switch state stays (`execSwitch.rollbackEnded`, retried with a
+    Audit, so the rollback fails. An unbound Strict child denies every
+    exec; for one still bound to this agent the fence defers to IG, whose
+    withdrawn route allows every exec unevaluated. The switch state stays (`execSwitch.rollbackEnded`, retried with a
     backoff that doubles from 10 s up to 5 minutes) and the policy
     reports `ExecModeSwitchRestartRequired` ("every exec in it is denied
-    now ... restart the container") while the policy stays Strict. An
-    edit back to Audit releases the child (below).
+    now, or none is checked ... restart the container") while the policy
+    stays Strict. An edit back to Audit releases the child (below), except
+    a bound one whose route IG withdrew before any refresh reported it:
+    the Audit edit is refused before IG is asked, so the child stays
+    Strict and bound, Ready=False, and an agent restart then denies every
+    exec.
   - An agent outage while a rollback is pending (the child Strict, bound
     to this agent's Audit route) denies every exec of the container until
     it restarts (fail-closed).
@@ -2316,15 +2321,19 @@ switch after a hold does not judge them again (see
     back off like an ended rollback's (doubling up to 5 minutes); a later
     release drops that error from the status.
   - A released child that meets a plan other than Audit or no exec (the
-    policy edited back to Strict before an Audit census republished it)
-    is republished by the census in that class, with no exec route of
-    this agent bound, so every exec in the container may be denied. It is
+    policy edited back to Strict) while it is Off, or republished Audit
+    with this agent's Audit route gone, is republished by the census in
+    that class, with no exec route of this agent bound, so every exec in
+    the container may be denied. It is
     never reported as released again (`execSwitch.releaseLost`):
     Ready=False, `ExecModeSwitchRestartRequired`, "restart the
-    container". A child that a census already republished Audit is not
-    released any more, also when the policy is Strict again before the
-    next refresh: it switches like any other Audit child, and is rolled
-    back like any other when IG refuses the commit. A released child is
+    container". A child that a census already republished Audit, while
+    this agent holds its committed Audit route
+    (`ExecFenceManager.ReleasedChildKeepsAudit`), is not released any
+    more, also when the policy is Strict again before the next refresh:
+    it switches like any other Audit child (or stays Audit when it is
+    unbound), and is rolled back like any other when IG refuses the
+    commit. A released child is
     never rolled back: the fence no
     longer holds the child it strengthened, so a rollback answering
     "nothing to roll back" is not taken as rolled back. The state still
@@ -2355,8 +2364,10 @@ switch after a hold does not judge them again (see
     agent's route or to none, and denies every exec. The rollback state is
     in memory only. A new agent adopts such a child at its first census of
     the binding (`ExecFenceManager.adopted`: Strict, not bound to the live
-    incarnation, under an armed fence, with no custody or strengthen
-    record of this agent; the census already matches the container
+    incarnation, under an armed fence, with no custody of a child or
+    strengthen record of this agent; a route published native-only while
+    the pod's first censuses were held names no child, so the child is
+    still adopted once a census commits; the census already matches the container
     incarnation, `fenceBindingID` and the child ID, and holds the pod on a
     mismatch). Under an Audit plan the fence admits the Audit publication
     over the kept Strict child (`beforeReplace`; still fail-closed: every
@@ -2376,9 +2387,15 @@ switch after a hold does not judge them again (see
     and is retried at each refresh. After the release the status is the
     release wording ("released; Audit exec policy pending republish") until
     the census republished the child. A Strict plan keeps the child (a
-    Strict publication hands it over as before); an adopted Strict child
-    under no exec policy needs a container restart (no route to attest:
-    `ExecModeSwitchInterrupted`). Kernel evidence:
+    Strict publication hands it over as before), and a plan with no exec
+    withdraws it (Off). When IG refuses the container's exec binding for
+    good (it withdrew the cgroup before), no Audit commit can release the
+    child: Ready=False, "every exec in it is denied until the container
+    restarts". A child met first by a held census under a Strict plan,
+    then edited to Audit before that route took it over, is not released
+    either: every exec is denied until the container restarts, and the
+    status says so. Each child state, plan and route, with the first census
+    committed or held, is in `TestExecFenceReleaseTable`. Kernel evidence:
     `TestExecFenceSwitchKernel` phases `strengthen-kill`,
     `after-strengthen-kill`, `kill` and `after-kill`
     (`fenceAdoptedReleasePhase`: exec runs again with no container

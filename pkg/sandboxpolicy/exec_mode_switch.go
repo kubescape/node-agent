@@ -145,8 +145,9 @@ type execRollback struct {
 	// unbound (refenced): every exec of the container is denied now.
 	rollbackUnbound bool
 	// rollbackEnded: IG withdrew the binding (ExecBindingTerminalError)
-	// with the child strengthened: the Strict child is bound to a route
-	// that no longer runs, so every exec is denied now; no withdrawal can
+	// with the child strengthened: every exec is denied now (the child
+	// unbound) or none is checked (still bound: the fence defers to the
+	// withdrawn route, which allows); no withdrawal can
 	// set it Off while a policy selects the container (the fence needs an
 	// Off classification), so only a restart ends it. Still retried.
 	rollbackEnded bool
@@ -169,10 +170,10 @@ type execRollback struct {
 	// before.
 	released bool
 	// releaseLost: a plan other than Audit or no exec met the released
-	// child before a census republished it (sticky): the census republishes it in that class (Strict: no
-	// exec route of this agent bound, every exec denied), so it is never
-	// stated released again; still cleared by a census that shows it in
-	// an Audit or no-exec plan's class.
+	// child while it was Off, or Audit with no Audit route of this agent
+	// (sticky): the census republishes it in that class (Strict: no exec
+	// route of this agent bound, every exec denied), so it is never stated
+	// released again; still cleared as released is (retryRollback).
 	releaseLost bool
 }
 
@@ -233,6 +234,9 @@ const (
 	// agent's Strict child (ExecFenceAdoptedError) that the fence has not
 	// released yet: every exec is denied until it does.
 	routeAdopted = "adopted"
+	// routeAdoptedEnded is routeAdopted when IG refuses the container's
+	// exec binding for good: no Audit commit, so no release.
+	routeAdoptedEnded = "adopted-ended"
 	// routeUnknown marks an Audit to Strict switch of unknown outcome that
 	// the next refresh resumes.
 	routeUnknown = "unknown"
@@ -295,6 +299,9 @@ func (e *execModeSwitchState) Error() string {
 		if e.route == routeEndedUnknown {
 			return execSwitchEndedUnknownMessage
 		}
+		if e.route == routeAdoptedEnded {
+			return execSwitchAdoptedEndedMessage
+		}
 		return execSwitchEndedMessage
 	case ExecModeSwitchDraining:
 		return execSwitchMessages[ExecModeSwitchDraining][e.route]
@@ -338,6 +345,7 @@ func (e *PublicationLatchedError) Is(target error) bool {
 
 const (
 	execSwitchAdoptedMessage                = "the exec restart fence keeps a previous agent's Strict child of this container under its Audit exec route: every exec in it is denied until the release after the Audit commit; retried at each refresh"
+	execSwitchAdoptedEndedMessage           = "the exec restart fence keeps a previous agent's Strict child of this container, and IG refuses this container's exec binding, so the Audit exec route that would release it cannot commit: every exec in it is denied until the container restarts; restart the container"
 	execSwitchInterruptedMessage            = "exec restart fence is still Strict for this container and this agent cannot change it; restart the container to apply Audit"
 	execSwitchDrainingMessage               = "switching exec from Strict to Audit: execs of the old revision were still in flight; last-good Strict exec policy enforced, retried at the next refresh"
 	execSwitchUnsupportedMessage            = "this node's exec engine cannot switch a running container from Strict to Audit; it keeps its Strict exec policy until it restarts"
@@ -487,6 +495,9 @@ func execSwitchParts(err error) (string, []statusPart) {
 			if byRoute[r][routeEndedUnknown] {
 				parts = append(parts, statusPart{text: execSwitchEndedUnknownMessage})
 			}
+			if byRoute[r][routeAdoptedEnded] {
+				parts = append(parts, statusPart{text: execSwitchAdoptedEndedMessage})
+			}
 		}
 		// Audit to Strict parts of this reason, in a stable order.
 		keys := slices.DeleteFunc(slices.Clone(strictOrder), func(k strictPartKey) bool { return k.reason != r })
@@ -566,14 +577,16 @@ const (
 	// The rollback may never attest the Audit route (no fence operation
 	// sets the child Audit without one), so a restart is named too.
 	execSwitchRollbackUnboundTail = "the exec restart fence holds this container Strict and unbound: every exec in it is denied now, until the switch's rollback step succeeds (retried at each refresh) or the container restarts; restart the container"
-	// execSwitchRollbackEndedMessage: IG withdrew the binding after the
-	// fence strengthened the child (execSwitch.rollbackEnded).
 	// execSwitchReleasedMessage: the fence released the Strict child
 	// (execSwitch.released); never Ready before the census republishes it.
 	execSwitchReleasedMessage = "the exec restart fence released this container's Strict child, kept by a switch to Strict that did not commit, for its Audit exec policy, or because no exec policy selects it now: no exec in it is denied; released; Audit exec policy pending republish, confirmed at the next refresh"
 	// execSwitchReleaseLostMessage: execSwitch.releaseLost.
-	execSwitchReleaseLostMessage   = "the exec restart fence released this container's Strict child for an Audit exec policy, and the policy is no longer Audit: the fence republishes the child in the new class with no exec route of this agent bound to it, so every exec in it may be denied now, until the container restarts; restart the container"
-	execSwitchRollbackEndedMessage = "IG withdrew this exec binding after the exec restart fence made the container Strict for a switch to Strict: every exec in it is denied now, until the container restarts; restart the container"
+	execSwitchReleaseLostMessage = "the exec restart fence released this container's Strict child for an Audit exec policy, and the policy is no longer Audit: the fence republishes the child in the new class with no exec route of this agent bound to it, so every exec in it may be denied now, until the container restarts; restart the container"
+	// execSwitchRollbackEndedMessage: IG withdrew the binding after the
+	// fence strengthened the child (execSwitch.rollbackEnded). An unbound
+	// child is denied every exec; for a bound one the fence defers to IG,
+	// whose withdrawn route allows every exec unevaluated.
+	execSwitchRollbackEndedMessage = "IG withdrew this exec binding after the exec restart fence made the container Strict for a switch to Strict: every exec in it is denied now, or none is checked, until the container restarts; restart the container"
 	// execSwitchToStrictUnknownMessage: an Audit to Strict switch whose
 	// outcome is unknown and never finalized (IG latched the binding).
 	execSwitchToStrictUnknownMessage = "IG publishes nothing more on this exec binding after a switch to Strict whose outcome is unknown: " + execEndedMayBeAuditPhrase + "; restart the container"
@@ -1099,17 +1112,25 @@ func (c *Controller) retryRollback(ctx context.Context, key string, b preparedEx
 		// Never rolled back again: the fence's child is no longer the one
 		// it strengthened (a rollback would answer "nothing to roll
 		// back"). Cleared only by a census that republished the child in
-		// an Audit or no-exec plan's class, whatever this refresh's plan
-		// is: a Strict one then switches that child like any other, with
-		// its own rollback.
-		if f, ok := c.options.ExecFence.(execStrictReleaseFence); ok && f.StrictChildReleased(ctx, c.bindings[key]) {
-			c.clearRollback(key, sw)
-			return
+		// its Audit or no-exec plan's class, or, when the plan is another
+		// one now, as Audit over this agent's Audit route: a Strict plan
+		// then switches that child, or keeps it Audit, like any other.
+		auditOrNone := execPlanAuditOrNone(b)
+		if f, ok := c.options.ExecFence.(execStrictReleaseFence); ok {
+			over := f.StrictChildReleased
+			if !auditOrNone {
+				over = f.ReleasedChildKeepsAudit
+			}
+			if over(ctx, c.bindings[key]) {
+				c.clearRollback(key, sw)
+				return
+			}
 		}
-		if !execPlanAuditOrNone(b) {
-			// Any other plan republishes the child, still Off, in its class (a
-			// Strict one: no exec route of this agent bound, so every
-			// exec is denied): never stated as released again.
+		if !auditOrNone {
+			// This refresh's census republishes the child (Off, or Audit
+			// with no route of this agent) in the new class. A Strict one
+			// is bound to no exec route, so every exec is denied: never
+			// stated as released again.
 			if !sw.releaseLost {
 				sw.releaseLost = true
 				c.execSwitches[key] = sw
@@ -1230,6 +1251,10 @@ func (c *Controller) clearRollback(key string, sw execSwitch) {
 type execStrictReleaseFence interface {
 	ReleaseStrictChild(context.Context, Binding) error
 	StrictChildReleased(context.Context, Binding) bool
+	// ReleasedChildKeepsAudit: the census republished the child Audit and
+	// this agent still holds its Audit route, so a Strict plan never leaves
+	// it Strict with no route.
+	ReleasedChildKeepsAudit(context.Context, Binding) bool
 }
 
 // strictReleasable reports whether sw's Strict child may be released: its
@@ -1319,6 +1344,10 @@ func (c *Controller) strictwardOutcome(key string, b preparedExecBinding, exec E
 			sw.unknown, sw.ended = true, true
 			c.execSwitches[key] = sw
 			return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeEndedUnknown, toStrict: c.execSwitches[key].toStrict})
+		}
+		if adopted := fenceAdopted(backendErr); adopted != nil && !adopted.Released {
+			delete(c.execSwitches, key)
+			return switchState(backendErr, &execModeSwitchState{reason: ExecModeSwitchRestartRequired, route: routeAdoptedEnded})
 		}
 		// The binding ended (IG withdrew it, an adoption refusal): nothing
 		// is retried, so the switch ends with no reason and no metric.

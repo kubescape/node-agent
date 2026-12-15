@@ -1250,6 +1250,7 @@ type releaseFence struct {
 	releaseErr error
 	off        map[string]bool // released, not republished yet
 	released   map[string]bool // republished by a census after the release
+	routeLost  bool            // the Audit route is gone
 }
 
 // Prepare republishes a released child in its candidate's class, as the
@@ -1282,6 +1283,12 @@ func (f *releaseFence) ReleaseStrictChild(_ context.Context, b Binding) error {
 
 func (f *releaseFence) StrictChildReleased(_ context.Context, b Binding) bool {
 	return f.released[bindingKey(b)]
+}
+
+// ReleasedChildKeepsAudit: republished Audit over an Audit route of this
+// agent (routeLost: its custody ended).
+func (f *releaseFence) ReleasedChildKeepsAudit(_ context.Context, b Binding) bool {
+	return f.released[bindingKey(b)] && !f.routeLost
 }
 
 // releaseSetup is strictSetup with a pending rollback that can never attest

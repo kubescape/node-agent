@@ -1,0 +1,661 @@
+//go:build linux
+
+package integration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+)
+
+// rowKernel is one pod's fence row with restartfence's own transition rules
+// (pod_linux.go: mergeCensus, refencePodChild, movePodChild,
+// withdrawPodChild, strengthenPodChild, weakenPodChild, DeactivateExecScope).
+// It outlives an agent: restart only changes live.
+type rowKernel struct {
+	row  restartfence.PodState
+	live uint64
+}
+
+func (k *rowKernel) child() *restartfence.ChildState {
+	if len(k.row.Children) == 0 {
+		return nil
+	}
+	return &k.row.Children[0]
+}
+
+func (k *rowKernel) ReadPod(uint64) (restartfence.PodState, bool, error) {
+	row := k.row
+	row.Children = append([]restartfence.ChildState(nil), k.row.Children...)
+	return row, row.Revision != 0, nil
+}
+
+func (k *rowKernel) PublishCensus(_ *os.File, uid, revision uint64, fallback restartfence.Mode, members []restartfence.PodMember) (restartfence.PodRef, error) {
+	if revision != k.row.Revision {
+		return restartfence.PodRef{}, restartfence.ErrStalePod
+	}
+	for _, m := range members {
+		c := k.child()
+		switch {
+		case c == nil:
+			k.row.Children = []restartfence.ChildState{{ChildRef: restartfence.ChildRef{ID: 11, Identity: m.Identity}, Mode: m.Mode}}
+		case c.Mode == m.Mode:
+		case c.Mode == restartfence.Off:
+			c.Mode = m.Mode
+		case c.Mode == restartfence.Audit && m.Mode == restartfence.Strict:
+			if fallback != restartfence.Strict || c.Owner != 0 {
+				return restartfence.PodRef{}, errors.New("strengthening requires a refenced child and a Strict fallback")
+			}
+			c.Mode = m.Mode
+		default:
+			return restartfence.PodRef{}, errors.New("classification must retain last-good mode until explicit committed withdrawal")
+		}
+	}
+	if c := k.child(); c != nil && c.Mode == restartfence.Strict && fallback == restartfence.Audit {
+		return restartfence.PodRef{}, errors.New("audit fallback would hide a retained Strict classification")
+	}
+	k.row.PodRef = restartfence.PodRef{ID: 10, UIDHash: uid, Revision: revision + 1}
+	k.row.Fallback, k.row.Inactive = fallback, false
+	return k.row.PodRef, nil
+}
+
+func (k *rowKernel) mutate(p restartfence.PodRef, f func(*restartfence.ChildState) error) (restartfence.PodRef, error) {
+	if p != k.row.PodRef || k.child() == nil {
+		return restartfence.PodRef{}, restartfence.ErrStalePod
+	}
+	if err := f(k.child()); err != nil {
+		return restartfence.PodRef{}, err
+	}
+	k.row.Revision++
+	return k.row.PodRef, nil
+}
+
+func (k *rowKernel) RefenceChild(p restartfence.PodRef, _ restartfence.ChildRef) (restartfence.PodRef, error) {
+	return k.mutate(p, func(c *restartfence.ChildState) error { c.Owner, c.Generation = 0, 0; return nil })
+}
+
+func (k *rowKernel) MoveChild(p restartfence.PodRef, _ restartfence.ChildRef, g uint64) (restartfence.PodRef, error) {
+	return k.mutate(p, func(c *restartfence.ChildState) error {
+		if c.Mode == restartfence.Off || g == 0 {
+			return errors.New("handover requires a managed child")
+		}
+		c.Owner, c.Generation = k.live, g
+		return nil
+	})
+}
+
+func (k *rowKernel) CommitPolicyWithdrawal(p restartfence.PodRef, _ restartfence.ChildRef) (restartfence.PodRef, error) {
+	return k.mutate(p, func(c *restartfence.ChildState) error {
+		if c.Owner != 0 {
+			return errors.New("publishing Off requires a refenced child")
+		}
+		c.Mode = restartfence.Off
+		return nil
+	})
+}
+
+func (k *rowKernel) StrengthenChild(p restartfence.PodRef, _ restartfence.ChildRef) (restartfence.PodRef, error) {
+	return k.mutate(p, func(c *restartfence.ChildState) error {
+		if c.Mode == restartfence.Off || k.row.Fallback != restartfence.Strict {
+			return errors.New("strengthening requires a managed Audit child and a Strict fallback")
+		}
+		c.Mode = restartfence.Strict
+		return nil
+	})
+}
+
+func (k *rowKernel) CommitClassWeaken(p restartfence.PodRef, _ restartfence.ChildRef, g uint64) (restartfence.PodRef, error) {
+	return k.mutate(p, func(c *restartfence.ChildState) error {
+		if c.Mode == restartfence.Off || g == 0 {
+			return errors.New("class weaken requires a managed child")
+		}
+		c.Mode, c.Owner, c.Generation = restartfence.Audit, k.live, g
+		return nil
+	})
+}
+
+func (k *rowKernel) DeactivateExecScope(restartfence.PodRef) (restartfence.PodRef, error) {
+	if c := k.child(); c != nil && c.Mode != restartfence.Off {
+		return restartfence.PodRef{}, errors.New("pod still contains a managed exec child")
+	}
+	k.row.Children, k.row.Inactive = nil, true
+	k.row.Revision++
+	return k.row.PodRef, nil
+}
+
+func (k *rowKernel) Arm() error { k.live = 0; return nil }
+func (k *rowKernel) Snapshot() (restartfence.Snapshot, error) {
+	return restartfence.Snapshot{LiveIncarnation: k.live, Owner: k.live}, nil
+}
+func (k *rowKernel) Close() error { return nil }
+
+// routeBackend is one container's exec route with FullBackend's guard
+// calls in FullBackend's order. withdrawn: IG refuses the cgroup for the
+// container's life; it outlives an agent, the route does not.
+type routeBackend struct {
+	guard     *ExecFenceManager
+	live      bool // a committed route (its custody held) of this agent
+	audit     bool
+	revision  string
+	release   func()
+	gen       uint64
+	withdrawn bool
+	refuse    error // IG refuses the next class change
+	attestErr error
+	census    sandboxpolicy.ExecStrictCensus
+}
+
+func (r *routeBackend) commit(plan sandboxpolicy.Plan, b sandboxpolicy.Binding) sandboxpolicy.ReplaceResult {
+	r.gen++
+	r.live, r.audit, r.revision = true, sandboxpolicy.ExecPlanAuditOnly(plan), plan.Revision
+	r.guard.NativeCommitted(b, r.audit)
+	return sandboxpolicy.ReplaceResult{Committed: true, ActiveRevision: plan.Revision}
+}
+
+func (r *routeBackend) Replace(ctx context.Context, b sandboxpolicy.Binding, plan sandboxpolicy.Plan) (sandboxpolicy.ReplaceResult, error) {
+	audit := sandboxpolicy.ExecPlanAuditOnly(plan)
+	terminal := &sandboxpolicy.ExecBindingTerminalError{Audit: r.live && r.audit && audit, Err: errors.New("IG withdrew the cgroup")}
+	if !r.live {
+		release, err := r.guard.RetainNativeBinding(ctx, b, plan.Revision)
+		if err != nil {
+			return sandboxpolicy.ReplaceResult{}, err
+		}
+		if r.withdrawn {
+			err := r.guard.BeforeNativeChange(ctx, b)
+			release()
+			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, errors.Join(terminal, err)
+		}
+		r.release = release
+		return r.commit(plan, b), nil
+	}
+	if r.withdrawn {
+		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: !terminal.Audit}, terminal
+	}
+	if r.revision == plan.Revision {
+		return sandboxpolicy.ReplaceResult{Committed: true, ActiveRevision: plan.Revision}, nil
+	}
+	change := plan.ExecClassChange
+	dropped := true
+	if change {
+		kept, err := r.guard.BeforeNativeClassChange(ctx, b, plan.Revision)
+		if err != nil {
+			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
+		}
+		change, dropped = kept, !kept
+	} else if err := r.guard.BeforeNativeUpdate(ctx, b); err != nil {
+		return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: true}, err
+	}
+	if audit != r.audit {
+		if !change {
+			return sandboxpolicy.ReplaceResult{ProtectionUnconfirmed: dropped}, errors.New("class change on a live route refused")
+		}
+		if r.refuse != nil {
+			// The route's health check breaks with the refusal, so the
+			// rollback cannot attest it either.
+			r.attestErr = errors.New("route not attested")
+			return sandboxpolicy.ReplaceResult{}, r.refuse
+		}
+	}
+	return r.commit(plan, b), nil
+}
+
+func (r *routeBackend) Withdraw(ctx context.Context, b sandboxpolicy.Binding) (sandboxpolicy.WithdrawResult, error) {
+	if !r.live {
+		return sandboxpolicy.WithdrawResult{Committed: true}, nil
+	}
+	if err := r.guard.BeforeNativeChange(ctx, b); err != nil {
+		return sandboxpolicy.WithdrawResult{ProtectionUnconfirmed: true}, err
+	}
+	r.release()
+	r.live, r.withdrawn = false, true
+	return sandboxpolicy.WithdrawResult{Committed: true}, nil
+}
+func (r *routeBackend) Close(context.Context) error { return nil }
+
+func (r *routeBackend) attest() (uint64, error) {
+	switch {
+	case !r.live || r.withdrawn:
+		return 0, errors.New("binding has no attestable enforcement owner")
+	case r.attestErr != nil:
+		return 0, r.attestErr
+	}
+	return r.gen, nil
+}
+
+func (r *routeBackend) Attest(context.Context, sandboxpolicy.Binding, string) error {
+	_, err := r.attest()
+	return err
+}
+
+func (r *routeBackend) AttestFenceGeneration(_ context.Context, _ sandboxpolicy.Binding, revision string) (uint64, error) {
+	if r.revision != revision {
+		return 0, errors.New("active revision does not match attestation")
+	}
+	return r.attest()
+}
+
+func (r *routeBackend) AttestCommittedAuditGeneration(context.Context, sandboxpolicy.Binding) (uint64, error) {
+	if !r.audit {
+		return 0, errors.New("binding's committed exec route is not Audit")
+	}
+	return r.attest()
+}
+func (r *routeBackend) ExecModeSwitchSupported() bool { return true }
+func (r *routeBackend) ExecStrictEligibility(context.Context, sandboxpolicy.Binding) (sandboxpolicy.ExecStrictCensus, error) {
+	return r.census, nil
+}
+
+// networkBackend is a section that always commits (the "no exec" plan's).
+type networkBackend struct{}
+
+func (networkBackend) Replace(_ context.Context, _ sandboxpolicy.Binding, p sandboxpolicy.Plan) (sandboxpolicy.ReplaceResult, error) {
+	return sandboxpolicy.ReplaceResult{Committed: true, ActiveRevision: p.Revision}, nil
+}
+func (networkBackend) Withdraw(context.Context, sandboxpolicy.Binding) (sandboxpolicy.WithdrawResult, error) {
+	return sandboxpolicy.WithdrawResult{Committed: true}, nil
+}
+func (networkBackend) Close(context.Context) error { return nil }
+
+// heldCensus holds the pod's census while held (a lease error).
+type heldCensus struct{ held *bool }
+
+func (v heldCensus) Acquire(context.Context, sandboxpolicy.Binding) (igbackend.Lease, error) {
+	if *v.held {
+		return nil, errors.New("transient lease error")
+	}
+	return fenceTestLease{}, nil
+}
+
+// releaseRig is one container under the real Controller and the real
+// ExecFenceManager, over rowKernel and routeBackend.
+type releaseRig struct {
+	t      *testing.T
+	client dynamic.Interface
+	kernel *rowKernel
+	routes *routeBackend
+	fence  *ExecFenceManager
+	c      *sandboxpolicy.Controller
+	status *capturingStatusWriter
+	held   bool
+	now    time.Time
+	b      sandboxpolicy.Binding
+}
+
+const (
+	cellAudit  = "audit"
+	cellStrict = "strict"
+	cellNone   = "none"
+)
+
+func newReleaseRig(t *testing.T, plan string) *releaseRig {
+	t.Helper()
+	g := &releaseRig{t: t, kernel: &rowKernel{}, now: time.Unix(1_800_000_000, 0), b: serviceBinding()}
+	g.b.CgroupID = 11
+	g.client = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{sandboxpolicy.PolicyGVR: "SandboxPolicyList", sandboxpolicy.ClusterPolicyGVR: "ClusterSandboxPolicyList", sandboxpolicy.ClassesGVR: "SandboxPolicyClassesList"})
+	if _, err := g.client.Resource(sandboxpolicy.PolicyGVR).Namespace("ns").Create(t.Context(), releasePolicy(plan), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	g.start()
+	return g
+}
+
+func releasePolicy(plan string) *unstructured.Unstructured {
+	mode := "enforce"
+	if plan == cellAudit {
+		mode = "audit"
+	}
+	spec := map[string]any{"selector": map[string]any{"podSelector": map[string]any{}}, "mode": mode, "containers": []any{"app"}, "network": map[string]any{"default": map[string]any{"egress": "deny", "listen": "allow"}}}
+	if plan != cellNone {
+		spec["exec"] = map[string]any{"default": "deny", "rules": []any{map[string]any{"name": "shell", "action": "allow", "target": map[string]any{"path": []any{"/bin/sh"}}}}}
+	}
+	return &unstructured.Unstructured{Object: map[string]any{"apiVersion": api.SchemeGroupVersion.String(), "kind": "SandboxPolicy", "metadata": map[string]any{"name": "test", "namespace": "ns", "uid": "policy-uid", "generation": int64(1)}, "spec": spec}}
+}
+
+// start is an agent start: a new fence incarnation, controller and native
+// engine over the same row and the same cgroup.
+func (g *releaseRig) start() {
+	g.t.Helper()
+	g.kernel.live += 100
+	m := &ExecFenceManager{kernel: g.kernel, validator: heldCensus{&g.held}, pods: map[uint64]restartfence.PodRef{}, bindings: map[uint64]fenceBinding{}, scope: map[uint64]bool{}}
+	m.open = func(b sandboxpolicy.Binding) (*FenceCgroups, error) {
+		return &FenceCgroups{PodID: 10, ContainerID: b.CgroupID}, nil
+	}
+	routes := &routeBackend{guard: m}
+	if g.routes != nil {
+		routes.gen, routes.withdrawn = g.routes.gen, g.routes.withdrawn
+	}
+	m.SetAttester(routes)
+	sections, err := sandboxpolicy.NewSectionBackend(routes, nil, nil)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	g.fence, g.routes, g.status = m, routes, &capturingStatusWriter{}
+	g.c, err = sandboxpolicy.NewController(g.client, sections.WithNetwork(networkBackend{}, nil), nil, g.status, sandboxpolicy.Options{Node: api.NodeReference{Name: "node", UID: "node-uid"}, AgentNamespace: "agent", ExecFence: m, Now: func() time.Time { return g.now }})
+	if err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+func (g *releaseRig) edit(plan string) {
+	g.t.Helper()
+	if _, err := g.client.Resource(sandboxpolicy.PolicyGVR).Namespace("ns").Update(g.t.Context(), releasePolicy(plan), metav1.UpdateOptions{}); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+// refresh runs n refreshes a retry backoff apart.
+func (g *releaseRig) refresh(n int) {
+	for range n {
+		g.now = g.now.Add(10 * time.Minute)
+		_ = g.c.Refresh(g.t.Context(), func(context.Context, func(sandboxpolicy.Binding) bool) ([]sandboxpolicy.Binding, error) {
+			return []sandboxpolicy.Binding{g.b}, nil
+		})
+	}
+}
+
+// heldRefresh is one refresh whose census holds the pod.
+func (g *releaseRig) heldRefresh() { g.held = true; g.refresh(1); g.held = false }
+
+// child is the row's child as "mode/owner": owner us, dead or none.
+func (g *releaseRig) child() string {
+	c := g.kernel.child()
+	if c == nil {
+		return "none"
+	}
+	owner := "unbound"
+	if c.Owner == g.kernel.live {
+		owner = "us"
+	} else if c.Owner != 0 {
+		owner = "dead"
+	}
+	return map[restartfence.Mode]string{restartfence.Off: "off", restartfence.Audit: "audit", restartfence.Strict: "strict"}[c.Mode] + "/" + owner
+}
+
+// denied: the container runs no exec at all: its child is Strict and not
+// bound to the live agent. For a bound one the fence defers to IG's route,
+// and a withdrawn route allows every exec unevaluated.
+func (g *releaseRig) denied() bool {
+	c := g.kernel.child()
+	return c != nil && c.Mode == restartfence.Strict && c.Owner != g.kernel.live
+}
+
+func (g *releaseRig) ready() metav1.Condition {
+	for _, c := range g.status.got.Status.Conditions {
+		if c.Type == "Ready" {
+			return c
+		}
+	}
+	return metav1.Condition{}
+}
+
+// releaseState brings a container to a child state. want is the row right
+// before the table's plan. setup ends with the route live.
+type releaseState struct {
+	name, want string
+	// restarts: the state is found by an agent start, so the first census is
+	// the one that meets the plan.
+	restarts bool
+	start    string // the policy at the first census
+	// impossible: why the state has no live route ("" it can).
+	impossible string
+	setup      func(*releaseRig)
+}
+
+// strengthen fails an Audit to Strict switch after the fence strengthened
+// the child, with a rollback that cannot attest.
+func strengthen(g *releaseRig) {
+	g.refresh(1)
+	g.routes.refuse = errors.New("IG refused the publication")
+	g.edit(cellStrict)
+	g.refresh(1)
+}
+
+func refenced(g *releaseRig) {
+	strengthen(g)
+	if _, err := g.kernel.RefenceChild(g.kernel.row.PodRef, restartfence.ChildRef{}); err != nil {
+		g.t.Fatal(err)
+	}
+	g.refresh(1)
+}
+
+var releaseStates = []releaseState{
+	{name: "strict bound", want: "strict/us", start: cellStrict, setup: func(g *releaseRig) { g.refresh(1) }},
+	{name: "strengthened bound", want: "strict/us", start: cellAudit, setup: strengthen},
+	{name: "strengthened unbound", want: "strict/unbound", start: cellAudit, setup: refenced},
+	{name: "strict dead agent", want: "strict/dead", start: cellStrict, restarts: true},
+	{name: "off never exec", want: "none", start: cellNone, setup: func(g *releaseRig) { g.refresh(1) }},
+	{name: "off released", want: "off/unbound", start: cellAudit, setup: func(g *releaseRig) {
+		refenced(g)
+		g.edit(cellAudit)
+		g.refresh(1)
+		g.heldRefresh()
+	}},
+	{name: "off withdrawn", impossible: "IG withdraws the cgroup with the exec plan and refuses it for the container's life", want: "none", start: cellAudit, setup: func(g *releaseRig) { g.refresh(1); g.edit(cellNone); g.refresh(2) }},
+	{name: "audit released", want: "audit/unbound", start: cellAudit, setup: func(g *releaseRig) {
+		refenced(g)
+		g.edit(cellAudit)
+		g.refresh(2)
+	}},
+	{name: "audit released bound", want: "audit/us", start: cellAudit, setup: func(g *releaseRig) {
+		refenced(g)
+		g.edit(cellAudit)
+		g.refresh(2)
+		g.routes.refuse, g.routes.attestErr = nil, nil
+		g.refresh(1)
+	}},
+	{name: "audit released lost", impossible: "its route is gone by definition", want: "audit/unbound", start: cellAudit, setup: func(g *releaseRig) {
+		refenced(g)
+		g.edit(cellAudit)
+		g.refresh(2)
+		// The engine retired the route's record: its custody ends too.
+		g.routes.release()
+		g.routes.live, g.routes.withdrawn = false, true
+	}},
+	{name: "off released none", impossible: "as off withdrawn", want: "none", start: cellAudit, setup: func(g *releaseRig) {
+		refenced(g)
+		g.edit(cellNone)
+		g.refresh(2)
+	}},
+	{name: "audit withdrawn", impossible: "as off withdrawn", want: "audit/unbound", start: cellAudit, setup: func(g *releaseRig) {
+		g.refresh(1)
+		g.edit(cellNone)
+		g.refresh(2)
+		g.edit(cellAudit)
+		g.refresh(1)
+	}},
+	{name: "audit dead agent", want: "audit/dead", start: cellAudit, restarts: true},
+	{name: "audit bound", want: "audit/us", start: cellAudit, setup: func(g *releaseRig) { g.refresh(1) }},
+}
+
+// run brings the container to s, withdraws its route (gone), applies plan
+// and settles. held: how many times the agent's first census is held.
+func (s releaseState) run(t *testing.T, plan string, gone bool, held int) (*releaseRig, string) {
+	t.Helper()
+	g := newReleaseRig(t, s.start)
+	if s.restarts {
+		g.refresh(2)
+		g.start()
+	} else {
+		for range held {
+			g.heldRefresh()
+		}
+		s.setup(g)
+	}
+	start := g.child()
+	g.routes.refuse, g.routes.attestErr = nil, nil
+	if gone {
+		g.routes.withdrawn = true
+	}
+	g.edit(plan)
+	for range held {
+		if s.restarts {
+			g.heldRefresh()
+		}
+	}
+	g.refresh(5)
+	return g, start
+}
+
+// saysDenied: the status says that execs are denied now, not that none is,
+// or that a later outage or agent restart would deny them.
+func saysDenied(message string) bool {
+	message = strings.NewReplacer("no exec in it is denied", "", "(an agent outage denies every exec in it)", "", "an agent restart before then denies every exec in it", "").Replace(message)
+	return strings.Contains(message, "denied") || strings.Contains(message, "denies")
+}
+
+// releaseCell is what a cell ends in. vague: every exec is denied and the
+// status does not say so: a Strict plan on a cgroup IG withdrew, or a
+// Strict route lost, with no release by this agent; origin/main does the
+// same (b4da1318), so these are pinned, not claimed right.
+//
+// hedged: not denied, and the status says denied or unchecked: the child is
+// Strict and bound to a route IG withdrew.
+type releaseCell struct {
+	child                 string
+	denied, vague, hedged bool
+}
+
+// releaseCells by state, then plan, then route (live, gone). A state with
+// no live route has one cell per plan. The first census, ok or held once
+// or twice, never changes a cell.
+var releaseCells = map[string]map[string][]releaseCell{
+	"strict bound": {
+		cellAudit:  {{child: "audit/us"}, {child: "strict/unbound", denied: true}},
+		cellNone:   {{child: "none"}, {child: "none"}},
+		cellStrict: {{child: "strict/us"}, {child: "strict/unbound", denied: true, vague: true}},
+	},
+	"strengthened bound": {
+		cellAudit:  {{child: "audit/us"}, {child: "strict/us"}},
+		cellNone:   {{child: "none"}, {child: "none"}},
+		cellStrict: {{child: "strict/us"}, {child: "strict/us", hedged: true}},
+	},
+	"strengthened unbound": {
+		cellAudit:  {{child: "audit/us"}, {child: "audit/unbound"}},
+		cellNone:   {{child: "none"}, {child: "none"}},
+		cellStrict: {{child: "strict/us"}, {child: "strict/unbound", denied: true}},
+	},
+	"strict dead agent": {
+		cellAudit:  {{child: "audit/us"}, {child: "strict/unbound", denied: true}},
+		cellNone:   {{child: "none"}, {child: "none"}},
+		cellStrict: {{child: "strict/us"}, {child: "strict/unbound", denied: true, vague: true}},
+	},
+	"off never exec": {
+		cellAudit:  {{child: "audit/us"}, {child: "audit/unbound"}},
+		cellNone:   {{child: "none"}, {child: "none"}},
+		cellStrict: {{child: "strict/us"}, {child: "strict/unbound", denied: true, vague: true}},
+	},
+	"off released": {
+		cellAudit:  {{child: "audit/us"}, {child: "audit/unbound"}},
+		cellNone:   {{child: "none"}, {child: "none"}},
+		cellStrict: {{child: "strict/unbound", denied: true}, {child: "strict/unbound", denied: true}},
+	},
+	"off released none": {
+		cellAudit:  {{child: "audit/unbound"}},
+		cellNone:   {{child: "none"}},
+		cellStrict: {{child: "strict/unbound", denied: true}},
+	},
+	"off withdrawn": {
+		cellAudit:  {{child: "audit/unbound"}},
+		cellNone:   {{child: "none"}},
+		cellStrict: {{child: "strict/unbound", denied: true, vague: true}},
+	},
+	"audit released": {
+		cellAudit:  {{child: "audit/us"}, {child: "audit/unbound"}},
+		cellNone:   {{child: "none"}, {child: "none"}},
+		cellStrict: {{child: "audit/unbound"}, {child: "audit/unbound"}},
+	},
+	"audit released bound": {
+		cellAudit:  {{child: "audit/us"}, {child: "audit/us"}},
+		cellNone:   {{child: "none"}, {child: "none"}},
+		cellStrict: {{child: "strict/us"}, {child: "audit/unbound"}},
+	},
+	"audit released lost": {
+		cellAudit:  {{child: "audit/unbound"}},
+		cellNone:   {{child: "none"}},
+		cellStrict: {{child: "strict/unbound", denied: true}},
+	},
+	"audit withdrawn": {
+		cellAudit:  {{child: "audit/unbound"}},
+		cellNone:   {{child: "none"}},
+		cellStrict: {{child: "strict/unbound", denied: true, vague: true}},
+	},
+	"audit dead agent": {
+		cellAudit:  {{child: "audit/us"}, {child: "audit/unbound"}},
+		cellNone:   {{child: "none"}, {child: "none"}},
+		cellStrict: {{child: "strict/us"}, {child: "strict/unbound", denied: true, vague: true}},
+	},
+	"audit bound": {
+		cellAudit:  {{child: "audit/us"}, {child: "audit/us"}},
+		cellNone:   {{child: "none"}, {child: "none"}},
+		cellStrict: {{child: "strict/us"}, {child: "audit/unbound"}},
+	},
+}
+
+// The release and adoption state machine (review round 26): each child
+// state, met by each plan, with its route live or withdrawn by IG, after a
+// first census that committed or was held. Asserts the child's final class
+// and owner, whether the container can run no exec at all, and that the
+// status says "denied" exactly then, and is never Ready then.
+func TestExecFenceReleaseTable(t *testing.T) {
+	for _, s := range releaseStates {
+		for _, plan := range []string{cellAudit, cellNone, cellStrict} {
+			cells := releaseCells[s.name][plan]
+			if want := 2; len(cells) != want && (s.impossible == "" || len(cells) != 1) {
+				t.Fatalf("%s, %s: %d cells", s.name, plan, len(cells))
+			}
+			for i, want := range cells {
+				gone := i == 1 || s.impossible != ""
+				for held := range 3 {
+					t.Run(fmt.Sprintf("%s/%s/gone=%v/held=%d", s.name, plan, gone, held), func(t *testing.T) {
+						g, start := s.run(t, plan, gone, held)
+						if start != s.want {
+							t.Fatalf("setup left child %s, want %s", start, s.want)
+						}
+						r := g.ready()
+						if g.child() != want.child || g.denied() != want.denied {
+							t.Fatalf("child %s denied %v, want %+v (%s: %s)", g.child(), g.denied(), want, r.Reason, r.Message)
+						}
+						if saysDenied(r.Message) != (want.hedged || want.denied && !want.vague) || (want.denied || want.hedged) && r.Status == metav1.ConditionTrue {
+							t.Fatalf("want %+v, status %s %s: %s", want, r.Status, r.Reason, r.Message)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// A previous agent's Strict child met first by a held census under a Strict
+// plan (its route published native-only), then by an edit to Audit: a known
+// limit, denied until the container restarts, and the status says so.
+func TestExecFenceReleaseHeldStrictThenAudit(t *testing.T) {
+	for held := 1; held <= 2; held++ {
+		g := newReleaseRig(t, cellStrict)
+		g.refresh(1)
+		g.start()
+		for range held {
+			g.heldRefresh()
+		}
+		g.edit(cellAudit)
+		g.refresh(4)
+		if r := g.ready(); g.child() != "strict/unbound" || !saysDenied(r.Message) || r.Status == metav1.ConditionTrue {
+			t.Fatalf("held %d: child %s, status %s %s: %s", held, g.child(), r.Status, r.Reason, r.Message)
+		}
+	}
+}
