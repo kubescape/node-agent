@@ -215,7 +215,7 @@ NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 FENCE_PROVISION_BIN=$PWD/fence-provision F
 
 The four Audit to Strict phases (SUB-10616) passed on AL2023 6.12.113 and 6.18.56
 (x86), with every `TestExecHoldControllerE2EKernel` case of the table above.
-`bind-audit`, `withdrawn`, `held-census` and `adopted-edit` passed on 6.18.56 only so far.
+`bind-audit`, `withdrawn`, `held-census` and `adopted-edit` passed on both kernels too.
 
 Measured on AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3.7, runc 1.4.3),
 IG `4a2729b5`.
