@@ -58,8 +58,10 @@ generation before `PublishCompiled`, and retry stale compilations a bounded
 number of times. The binding's route scope (its registration's scope cookie) is
 recorded before anything is staged. A revision IG proves not committed
 (`fullruntime.ErrSharedRevisionNotCommitted`: its route read back at the
-expected generation, or a command that never ran) is a definite refusal:
-nothing stays pending. A publication whose outcome is unknown
+expected generation, or a publish that never ran) is a definite refusal:
+nothing stays pending. IG does not mark a revision whose context ends before
+the publish (a wait for the slot or stage lock, or its own stage): that is an
+error IG does not classify. A publication whose outcome is unknown
 (`fullruntime.ErrSharedPublishUnknown`, or an error IG does not classify)
 stays pending with its staging (Resume republishes it, AbortPending discards
 it); after a revision's `ErrSharedPublishUnknown` IG makes the session

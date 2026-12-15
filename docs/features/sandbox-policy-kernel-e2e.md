@@ -21,6 +21,13 @@ programs and create pods: use a throwaway VM, never a shared host.
 Measured on Debian 13 (6.12, containerd 1.7, runc 1.1) and Ubuntu 26.04
 (7.0, containerd 2.2, runc 1.4).
 
+With IG `85aeacac`, every test in the table except
+`TestExecCleanupGoneRealCgroupfs` and `TestExecRefusalControllerE2EKernel` was
+run on AL2023 6.12.113 and 6.18.56
+(x86): the soak for 2 minutes, one slot recycle round (Strict), and the
+`userns` and `chroot` refusals under Strict only. Not rerun:
+`userns-pre` and `chroot-pre`.
+
 ## Guest
 
 1. A VM (4 vCPU, 8 GB) with `bpf` in `/sys/kernel/security/lsm`. If missing,
@@ -58,13 +65,13 @@ Copy the three to the guest. Common environment:
 ```sh
 export IG_EXEC_E2E=1 IG_EXEC_E2E_LAYOUT=/root/product-layout \
   IG_EXEC_E2E_IMAGE=enforce-exec-shared:g19pkg128 \
-  IG_EXEC_E2E_DIGEST=sha256:8184a292dcf02e227f3bbfe6ee17a447b7b6c99d1fb875edebfacdaf06dee7be \
+  IG_EXEC_E2E_DIGEST=sha256:909fd38064ca2a2d15636b470be8da481d9e93402c984c52598097342ff49fb3 \
   IG_EXEC_E2E_PODS=/root/pods.sh
 ```
 
 `IG_EXEC_E2E_DIGEST` is the product image's manifest for the guest's
 architecture: the amd64 one above, or on an arm64 guest
-`sha256:3b749170aaf5c7157d58b39ba5b0f8adf669031d1f5f572425e56ab188d3d290`.
+`sha256:5f8c429b099fe7bfbb4eb53b8cb866b1ce24d847e301805c4c876e03483b4872`.
 
 The digest is the image's row in the product image table of
 [sandbox-policy.md](sandbox-policy.md); the tests fail if it is not IG's pin.
@@ -90,6 +97,11 @@ IG_IMAGE_EVIDENCE_CONTAINER_ID=$CID IG_EXEC_E2E_MODE=enforce IG_EXEC_E2E_EXPECT=
 | `userns` | 2 | `refused:ExecUserNamespaceNotHost` (IG's adoption) |
 | `chroot` | 2 | `refused:ExecContainerRootMoved` (IG's adoption) |
 | `blind` | | `root-blind` |
+
+`enforce` then moves a privileged helper into the pod's cgroup, as a runtime
+exec entry would be, and calls setns and unshare on a mount namespace, each
+with the plain x86-64 syscall number and with bit 32 set (the kernel ignores
+the upper half). Strict: all four fail with EPERM. Audit: all four succeed.
 
 `root-blind` binds the pod, then has a child leave the anchored root after
 adoption: `mnt` (unshare a user and mount namespace) and `chroot` (into

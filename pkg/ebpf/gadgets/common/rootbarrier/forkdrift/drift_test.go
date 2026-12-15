@@ -42,16 +42,11 @@ var files = []string{
 }
 
 // forkCommon returns the fork's gadgets/common folder: ROOT_BARRIER_FORK_DIR
-// (a fork checkout), else the fork version this module pins. CI must set
-// ROOT_BARRIER_FORK_DIR: the CI workflow checks out the fork's main at the
-// merge of kubescape/inspektor-gadget#26 there, because the pinned fork
-// version has no copy yet. A CI run without it fails, so CI never passes with no comparison.
+// (a fork checkout, for a change that is not pinned yet), else the fork
+// version this module pins, which is what CI compares with.
 func forkCommon(t *testing.T) string {
 	if dir := os.Getenv("ROOT_BARRIER_FORK_DIR"); dir != "" {
 		return filepath.Join(dir, "gadgets/common")
-	}
-	if os.Getenv("CI") != "" {
-		t.Fatal("ROOT_BARRIER_FORK_DIR is not set: CI must compare with a fork checkout")
 	}
 	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", forkModule).Output()
 	if err != nil {
@@ -82,8 +77,6 @@ func normalize(t *testing.T, name string, data []byte, rewrite bool) []byte {
 func TestForkCopyMatches(t *testing.T) {
 	fork := forkCommon(t)
 	if _, err := os.Stat(filepath.Join(fork, "root_barrier.h")); errors.Is(err, fs.ErrNotExist) {
-		// Locally, until go.mod pins a fork version with the copy
-		// (inspektor-gadget #26). In CI, a fork without the copy fails.
 		skipOrFail(t, "the fork at %s has no root barrier copy", fork)
 	}
 	for _, name := range files {
