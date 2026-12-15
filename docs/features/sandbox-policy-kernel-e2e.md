@@ -11,7 +11,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecRefusalControllerE2EKernel` | a refused container through the controller: Ready reason across refreshes, `status.error`, its slot |
 | `TestExecSlotRecycleE2EKernel` | refused adoptions (`fork`: `AdoptionIdentity`, `userns`: `AdoptionUserNamespaceNotHost`) free their slot once removed |
 | `TestExecFenceSwitchKernel` (package `integration`) | the live exec mode switch on the real exec restart fence: `CommitClassWeaken` after the Audit commit, and an agent killed between the commit and the weaken |
-| `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a held Strict route whose policy comes back Audit switches in place, a held Audit route whose policy comes back Strict or an expired hold withdraws with no EPERM window; and the live exec mode switch (case `switch`) |
+| `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a held route whose policy comes back in the other class switches in place (Strict to Audit, and Audit to Strict with no live Audit history), an expired hold withdraws with no EPERM window; and the live exec mode switch (cases `switch` and `switch-<source>`, one per source of Audit history) |
 | `TestExecSwitchDrainE2EKernel` | a Strict -> Audit switch while a task is blocked inside its exec (ptrace exec stop, or a held FUSE read): refused with `ExecModeSwitchDraining` (Ready False), last-good Strict still enforced; the next refresh after the release commits |
 | `TestExecSwitchForkAfterFlipE2EKernel` | K2: a child and a grandchild forked under Strict exec the denied path in place after the switch: allowed, would-deny verdicts of the new generation, and IG's birth park counts both as cross-generation admissions |
 | `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding left and every IG binding slot bindable again after each cycle |
@@ -21,12 +21,10 @@ programs and create pods: use a throwaway VM, never a shared host.
 Measured on Debian 13 (6.12, containerd 1.7, runc 1.1) and Ubuntu 26.04
 (7.0, containerd 2.2, runc 1.4).
 
-With IG `85aeacac`, every test in the table except
-`TestExecCleanupGoneRealCgroupfs` and `TestExecRefusalControllerE2EKernel` was
-run on AL2023 6.12.113 and 6.18.56
-(x86): the soak for 2 minutes, one slot recycle round (Strict), and the
-`userns` and `chroot` refusals under Strict only. Not rerun:
-`userns-pre` and `chroot-pre`.
+With IG `85aeacac` and the live Audit to Strict switch (SUB-10616), every test
+in the table passed on AL2023 6.12.113 and 6.18.56 (x86): the root contract and
+controller refusal cases and three slot recycle rounds in both modes, and the
+soak for 10 minutes (Strict to Audit switches only).
 
 ## Guest
 
@@ -101,7 +99,7 @@ IG_IMAGE_EVIDENCE_CONTAINER_ID=$CID IG_EXEC_E2E_MODE=enforce IG_EXEC_E2E_EXPECT=
 `enforce` then moves a privileged helper into the pod's cgroup, as a runtime
 exec entry would be, and calls setns and unshare on a mount namespace, each
 with the plain x86-64 syscall number and with bit 32 set (the kernel ignores
-the upper half). Strict: all four fail with EPERM. Audit: all four succeed.
+the upper half; amd64 only: an arm64 run skips these four calls). Strict: all four fail with EPERM. Audit: all four succeed.
 
 `root-blind` binds the pod, then has a child leave the anchored root after
 adoption: `mnt` (unshare a user and mount namespace) and `chroot` (into
@@ -168,14 +166,25 @@ denied path runs, no refresh error), then:
 | `IG_EXEC_E2E_HOLD_CASE` | Then | Expected |
 | --- | --- | --- |
 | `same` | re-create as `uid-hold-2`, same mode | IG accepts it, Ready True, enforced (Strict: EPERM; Audit: would-deny) with verdicts attributed to `uid-hold-2` |
-| `modechange` | re-create in the other mode | Audit held, Strict back: each refresh `ExecHoldModeChange`; no exec refused at any point. Strict held, Audit back: switched in place (live exec mode switch), Ready True, would-deny verdicts attributed to `uid-hold-2` |
-| `switch` (`enforce` only) | no delete: edit the bound policy to Audit, then back to Strict | Audit: Ready True, the denied path runs with a would-deny verdict (no exec refused). Strict again: each refresh `ExecModeSwitchRestartRequired`, the route stays Audit |
+| `modechange` | re-create in the other mode | Audit held, Strict back: switched to Strict in place (live Audit to Strict switch, no live Audit history), Ready True, deny verdicts attributed to `uid-hold-2` (before SUB-10616: each refresh `ExecHoldModeChange`). Strict held, Audit back: switched in place (live exec mode switch), Ready True, would-deny verdicts attributed to `uid-hold-2` |
+| `switch` (`enforce` only) | no delete: edit the bound policy to Audit, then back to Strict | Audit: Ready True, the denied path runs with a would-deny verdict (no exec refused). Strict again (live Audit to Strict switch, the audited probes have exited): Ready True, the denied path is denied with a deny verdict attributed to `uid-hold-1`. |
+| `switch-tainted` (`enforce` only) | as `switch`, with a live `/tmp/x/sleep` started under Audit (`pods.sh` `taint`) before the edit back to Strict, then killed (`untaint`) | Strict with the live process: each refresh `ExecModeSwitchRestartRequired` with the Audit history counts, the route stays Audit (would-deny). After `untaint`: switched, Ready True, enforced |
+| `switch-untracked` (`enforce` only) | as `switch`, with a shell entered by `crictl exec` held open before the edit back to Strict, then closed | While the shell runs: `ExecModeSwitchRestartRequired` with 1 untracked task and no lasting Audit history, the route stays Audit. After it exits: switched, Ready True, enforced |
+| `switch-chroot` (`enforce` only) | as `switch`, with a `chroot` under Audit (`pods.sh` `chroot`, which must succeed) before the edit back to Strict | `ExecModeSwitchRestartRequired` with lasting Audit history, still refused at later refreshes after the chroot process exited |
+| `switch-mnt` (`enforce` only, kind `blind`: Unconfined) | as `switch-chroot`, with a user and mount namespace (`pods.sh` `mnt`, which must succeed) | as `switch-chroot` |
 | `expiry` | wait past the 20 s grace, then re-create same mode | withdrawn at expiry; each refresh `ExecHoldExpired`; no exec refused |
 
 Measured on Debian 13 (6.12, containerd 1.7), both modes. With IG
 `4a2729b5` (live exec mode switch) every case, `switch` included, was run on
 AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3, runc 1.4); `modechange`
 in both modes, `same` in both modes, `expiry` Strict.
+With the live Audit to Strict switch (SUB-10616) every case above (`same` and
+`modechange` in both modes, `switch`, `switch-tainted`, `switch-untracked`,
+`switch-chroot`, `switch-mnt`, `expiry` Strict) passed on AL2023 6.12.113 and
+6.18.56 (x86, IG pin `85aeacac`). Not run on a kernel: the quarantined
+task (an Audit engine fault, no injection seam), a mapping-gate would-deny
+(needs an image-only policy, which this case's allow probe does not fit) and
+births past the TASK quota.
 
 ### Live exec mode switch on the restart fence (`TestExecFenceSwitchKernel`)
 
@@ -203,10 +212,23 @@ NODE_AGENT_FENCE_SWITCH_KERNEL_TEST=1 FENCE_PROVISION_BIN=$PWD/fence-provision F
 | --- | --- |
 | `clean` | Strict enforced, child Strict bound to this incarnation; the switch publishes Audit with no refence and `CommitClassWeaken` makes the child Audit, bound at the next generation; the denied path runs; after a graceful stop (arm, close) the Audit child allows every exec |
 | `kill` | as `clean` up to the committed Audit publication; the process then kills itself (SIGKILL, exit 137) before the weaken |
-| `after-kill` (same pod, right after `kill`) | a new process adopts the fence: the child is still Strict, bound to the dead incarnation; every exec in the container is refused; an Audit publication is refused with `ErrExecFenceKeepsStrict` (the controller's `ExecModeSwitchInterrupted`) |
+| `after-kill` (same pod, right after `kill`) | a new process adopts the fence: the child is still Strict, bound to the dead incarnation; every exec in the container is refused. The Audit publication is admitted and commits, with every exec still refused; `VerifyAndMove` then releases the child (Off, `ExecFenceAdoptedError` with `Released`), the next census republishes it Audit, and both probes run with no container restart |
+| `strengthen` (fresh pod) | Audit enforced and handed over (child Audit, bound); the backend's census reads eligible; the Strict plan with the intent keeps the child Audit and bound at the census, the guard strengthens it in place (`StrengthenChild`), IG commits, `VerifyAndMove` moves it to the Strict generation; the denied path is refused (rc 126), the allowed one runs |
+| `rollback` (fresh pod) | as `strengthen`, with a live `/tmp/x/sleep` started under Audit (`taint`): the census reads it ineligible, IG refuses the class change at the commit (`ExecModeSwitchTaintedError`), the child is Strict and bound; `RollbackClassStrengthen` binds it Audit at the committed Audit generation; the denied path runs |
+| `release` (fresh pod) | as `rollback` up to the refusal; the route is then withdrawn with the child strengthened, so `RollbackClassStrengthen` fails with `ErrExecFenceRouteGone`; an Audit census keeps the child Strict and every exec in the container is refused (rc 126); `ReleaseStrictChild` refences it and commits it Off, the next Audit census republishes it Audit (`StrictChildReleased`), and every exec runs again with no restart |
+| `strengthen-kill` (fresh pod) | as `strengthen` up to the guard's strengthen; the process then kills itself (SIGKILL, exit 137) before IG's commit |
+| `after-strengthen-kill` (same pod, right after `strengthen-kill`) | a new process adopts the fence: the child is Strict, bound to the dead incarnation; every exec in the container is refused (fail-closed). The Audit publication (the policy reverted) commits and the child is released and republished Audit, as in `after-kill` |
+| `bind-audit` (fresh pod) | the real controller drives the edits: a failed attestation (injected) leaves the Audit child unbound; a Strict edit does not switch and `ExecStrictEligible` is Unknown with the cause while it fails; the first refresh after it heals binds the child (`BindCommittedAudit`) and switches the running container: the denied path is refused (rc 126) |
+| `withdrawn` (fresh pod) | the real controller; the container gets Audit history after the guard's strengthen, so IG refuses the switch, and the rollback cannot attest (injected). IG's session then withdraws the route (injected with IG's own withdrawal): with the child still Strict and bound, every exec runs with no verdict, and the status names the withdrawal. After the edit to Audit the child is released and republished Audit at the second refresh. IG refuses that cgroup for the container's life, so no exec is judged until it restarts and Ready stays False |
+| `held-census` (fresh pod) | the real controller; the first census is held (injected), so the Audit route is published and judges execs with no fence child (Ready False). The refresh after a Strict edit creates the child Audit, binds it and switches the running container: the denied path is refused (rc 126), Ready True |
+| `adopted-edit` (same pod, right after `strengthen-kill`) | the real controller in a new process; the Audit route commits over the killed agent's Strict child and fails its attestation (injected), so the child is not released and every exec is refused; the status says so, also after a Strict edit. The first refresh after it heals binds the child Audit (`BindCommittedAudit`) and switches the running container: the denied path is refused (rc 126), the allowed one runs, Ready True |
+
+The four Audit to Strict phases (SUB-10616) passed on AL2023 6.12.113 and 6.18.56
+(x86), with every `TestExecHoldControllerE2EKernel` case of the table above.
+`bind-audit`, `withdrawn`, `held-census` and `adopted-edit` passed on both kernels too.
 
 Measured on AL2023 6.12.113 and 6.18.56 (x86, containerd 2.3.7, runc 1.4.3),
-IG `4a2729b5`.
+IG `85aeacac`.
 
 ## Live exec mode switch tests
 

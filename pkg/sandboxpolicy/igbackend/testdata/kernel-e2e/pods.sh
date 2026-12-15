@@ -44,6 +44,12 @@
 #                        failures> <denied path refused> <denied path ran>"
 #                        to /tmp/births.<i>, with " done" once stopped
 #               "stop"   stops the births loops
+#               "taint"  starts /tmp/x/sleep 3600 in the background (denied
+#                        by the tests' policy): under Audit it is a live
+#                        process started by a would-deny exec (Audit
+#                        history for IG's class-change census): "taint rc=N"
+#                        (0 once the process runs it, 1 if not within 3 s)
+#               "untaint" kills those sleeps: "untaint rc=N"
 #   blind       serve, Unconfined (seccomp and AppArmor), for root-blind
 #   fork        the init forks before it is bound (AdoptionIdentity)
 #   userns      serve; "race" enters a new user namespace (unshare -U)
@@ -64,11 +70,13 @@ IMG=${IMG:-docker.io/library/busybox:1.36}
 # restart.
 serve() { # race command
 	cat <<S
-mkdir -p /tmp/x /tmp/y /w/fake/tmp/x && cp /bin/busybox /tmp/x/true && cp /bin/busybox /tmp/y/true && for d in bin lib lib64 usr; do [ -e /\$d ] && cp -a /\$d /w/fake/; done; cp /bin/busybox /w/fake/tmp/x/true && rm -f /tmp/ctl && mkfifo -m 666 /tmp/ctl && exec 3<> /tmp/ctl || exit 1
+mkdir -p /tmp/x /tmp/y /w/fake/tmp/x && cp /bin/busybox /tmp/x/true && cp /bin/busybox /tmp/x/sleep && cp /bin/busybox /tmp/y/true && for d in bin lib lib64 usr; do [ -e /\$d ] && cp -a /\$d /w/fake/; done; cp /bin/busybox /w/fake/tmp/x/true && rm -f /tmp/ctl && mkfifo -m 666 /tmp/ctl && exec 3<> /tmp/ctl || exit 1
 while :; do read c <&3 || continue; case "\$c" in
 go) /tmp/x/true 2>/tmp/deny.err; echo "deny rc=\$?" >> /tmp/result; /tmp/y/true; echo "allow rc=\$?" >> /tmp/result;;
 mnt) o=\$(unshare -U -r -m sh -c '/tmp/x/true; echo "mnt deny rc=\$?"' 2>/tmp/mnt.err); r=\$?; [ -n "\$o" ] && echo "\$o" >> /tmp/result; echo "mnt rc=\$r \$(head -c 200 /tmp/mnt.err | tr '\n' ' ')" >> /tmp/result;;
 chroot) o=\$(chroot /w/fake /bin/sh -c '/tmp/x/true; echo "chroot deny rc=\$?"' 2>/tmp/chroot.err); r=\$?; [ -n "\$o" ] && echo "\$o" >> /tmp/result; echo "chroot rc=\$r \$(head -c 200 /tmp/chroot.err | tr '\n' ' ')" >> /tmp/result;;
+taint) /tmp/x/sleep 3600 2>/tmp/taint.err 3>&- & i=0; until [ "\$(readlink /proc/\$!/exe)" = /tmp/x/sleep ] || [ \$i -ge 30 ]; do i=\$((i+1)); sleep 0.1; done; [ "\$(readlink /proc/\$!/exe)" = /tmp/x/sleep ]; echo "taint rc=\$?" >> /tmp/result;;
+untaint) pkill -f '^/tmp/x/sleep' ; echo "untaint rc=\$?" >> /tmp/result;;
 race) $1;;
 hold) rm -f /tmp/hold && mkfifo /tmp/hold && { ( read x < /tmp/hold; exec /tmp/y/true ) & echo \$! > /tmp/hold.pid; };;
 fuse) ( /tmp/f/true; echo "fuse rc=\$?" >> /tmp/result ) &;;
@@ -171,7 +179,7 @@ for p in json.load(sys.stdin).get("items") or []:
 	esac
 	;;
 *)
-	sed -n '3,57p' "$0"
+	sed -n '3,62p' "$0"
 	exit 2
 	;;
 esac

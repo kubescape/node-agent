@@ -57,6 +57,8 @@ type fullRecord struct {
 	// pendingAudit: the pending plan is Audit only (the exec class it
 	// commits on the route).
 	pendingAudit bool
+	// committedAudit: the committed plan (r.revision) is Audit only.
+	committedAudit bool
 	// pendingClassChange: the pending publication asked IG for the class
 	// change (AllowClassChange). A resume is guarded by it, not by the
 	// current plan's intent (R2).
@@ -138,9 +140,10 @@ type NativeUpdateGuard interface {
 }
 
 // NativeClassChangeGuard is a NativeChangeGuard that can admit a live exec
-// class change (Strict to Audit) without the refence BeforeNativeChange
-// does: the fence child keeps its Strict handover until the fence weakens
-// it after the commit (kept). For any other change it refences as
+// class change without the refence BeforeNativeChange does (kept): toward
+// Audit the fence child keeps its Strict handover until the fence weakens
+// it after the commit; toward Strict the fence strengthens the child in
+// place, handover kept. For any other change it refences as
 // BeforeNativeChange (kept false).
 type NativeClassChangeGuard interface {
 	BeforeNativeClassChange(ctx context.Context, binding sandboxpolicy.Binding, revision string) (kept bool, err error)
@@ -322,6 +325,46 @@ func (b *FullBackend) attest(ctx context.Context, binding sandboxpolicy.Binding,
 		return instance.attestFenceGeneration(ctx)
 	}
 	return 0, r.instance.Check(ctx)
+}
+
+// AttestCommittedAuditGeneration attests the binding's committed exec route,
+// whatever its revision, and returns its native generation: only when that
+// route is Audit only and nothing is pending. The fence's rollback of a
+// refused Audit to Strict switch binds its strengthened child back to it
+// (restartfence CommitClassWeaken). A failure on a route that IG withdrew
+// also carries ExecBindingTerminalError: IG's route inspection names no
+// withdrawal, so nothing else tells it can never attest again.
+func (b *FullBackend) AttestCommittedAuditGeneration(ctx context.Context, binding sandboxpolicy.Binding) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.operationTimeout)
+	defer cancel()
+	r, _, err := b.lockRecord(ctx, binding, false)
+	if err != nil {
+		return 0, err
+	}
+	if r == nil {
+		return 0, fmt.Errorf("binding has no attestable enforcement owner")
+	}
+	revision, audit := r.revision, r.committedAudit
+	instance, _ := r.instance.(*sharedInstance)
+	b.unlockRecord(key(binding), r)
+	if revision == "" || !audit {
+		return 0, fmt.Errorf("binding's committed exec route is not Audit")
+	}
+	// attest checks the revision again under the record lock.
+	generation, err := b.attest(ctx, binding, revision, true)
+	if err != nil && instance != nil {
+		// Under the record lock, which waits no longer than ctx: a native
+		// update holds the instance's and the session's locks for its whole
+		// publication. Not locked in time: the next attempt reads it.
+		if r, _, lockErr := b.lockRecord(ctx, binding, false); lockErr == nil && r != nil {
+			withdrawn := instance.withdrawn(ctx)
+			b.unlockRecord(key(binding), r)
+			if withdrawn != nil {
+				err = errors.Join(err, terminalBindingError(withdrawn))
+			}
+		}
+	}
+	return generation, err
 }
 
 // fullExecMapReporter is a FullInstance that reports whether its committed
@@ -735,7 +778,7 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 			}
 			return errors.Join(err, r.settleCatalog(true))
 		}
-		r.revision = r.pendingRevision
+		r.revision, r.committedAudit = r.pendingRevision, r.pendingAudit
 		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance})
 	}
 	if r.instance.PendingGeneration() == 0 {

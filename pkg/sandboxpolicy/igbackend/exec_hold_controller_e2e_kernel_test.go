@@ -1,11 +1,15 @@
 package igbackend
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,8 +41,9 @@ import (
 //     policy is Ready, and the denied path is enforced again with verdicts
 //     attributed to uid-hold-2.
 //   - modechange: re-creates it in the other mode. Held Audit, Strict back:
-//     each refresh reports ExecHoldModeChange; the held route is withdrawn
-//     and no exec is refused (no EPERM window) at any point. Held Strict,
+//     the census reads no live Audit history, so the held route switches
+//     to Strict in place (Ready, enforced, deny verdicts attributed to
+//     uid-hold-2), SUB-10616. Held Strict,
 //     Audit back: the product image supports the live switch, so the held
 //     route is switched to Audit in place (Ready, would-deny verdicts
 //     attributed to uid-hold-2), SUB-10615.
@@ -46,11 +51,25 @@ import (
 //     re-created same-mode policy reports ExecHoldExpired at each refresh.
 //   - switch (Strict only): no hold. The bound policy is edited in place
 //     to Audit: the live route switches (Ready, would-deny verdicts, no
-//     refused exec at any probe), then an edit back to Strict is refused
-//     with ExecModeSwitchRestartRequired and the route stays Audit.
+//     refused exec at any probe), then an edit back to Strict switches it
+//     in place again (SUB-10616: no live Audit history), Ready and
+//     enforced.
+//   - switch-tainted (Strict only): as switch, but a live process started
+//     by a would-deny exec under Audit (pods.sh "taint") is Audit history:
+//     the edit back to Strict reports ExecModeSwitchRestartRequired with
+//     the counts at each refresh and the route stays Audit; once the
+//     process is killed ("untaint") the next refresh switches.
+//   - switch-untracked, switch-chroot, switch-mnt (Strict only): as
+//     switch-tainted with another source of Audit history: a crictl exec
+//     shell held open (an untracked task, no lasting history: it switches
+//     after the shell exits), a chroot
+//     and a user and mount namespace under Audit (sticky: still refused
+//     after the process exits). switch-mnt needs an Unconfined pod
+//     (pods.sh kind blind).
 //
 // Environment: IG_EXEC_E2E=1, IG_EXEC_E2E_HOLD_CASE (same | modechange |
-// expiry | switch, the last Strict only), IG_IMAGE_EVIDENCE_CONTAINER_ID, IG_EXEC_E2E_POD_NAME and
+// expiry | switch | switch-<tainted|untracked|chroot|mnt>, the switch cases
+// Strict only), IG_IMAGE_EVIDENCE_CONTAINER_ID, IG_EXEC_E2E_POD_NAME and
 // IG_EXEC_E2E_POD_UID (a serve pod and its CRI pod), IG_EXEC_E2E_MODE;
 // layout, image and digest as in TestExecRootContractE2EKernel.
 func TestExecHoldControllerE2EKernel(t *testing.T) {
@@ -58,7 +77,7 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 	if os.Getenv("IG_EXEC_E2E") != "1" || hold == "" {
 		t.Skip("explicit disposable containerd guest opt-in required")
 	}
-	require.Contains(t, []string{"same", "modechange", "expiry", "switch"}, hold)
+	require.Contains(t, []string{"same", "modechange", "expiry", "switch", "switch-tainted", "switch-untracked", "switch-chroot", "switch-mnt"}, hold)
 	id := os.Getenv("IG_IMAGE_EVIDENCE_CONTAINER_ID")
 	mode := api.PolicyMode(os.Getenv("IG_EXEC_E2E_MODE"))
 	require.True(t, fullContainerID(id))
@@ -127,7 +146,7 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 		p := &api.SandboxPolicy{TypeMeta: metav1.TypeMeta{APIVersion: api.SchemeGroupVersion.String(), Kind: "SandboxPolicy"},
 			ObjectMeta: metav1.ObjectMeta{Name: "hold", Namespace: "rc", UID: types.UID(uid), Generation: 1},
 			Spec: api.SandboxPolicySpec{PolicySpec: api.PolicySpec{Containers: []string{"*"}, Mode: m,
-				Exec: &api.ExecSection{Default: api.ActionAllow, Rules: []api.ExecRule{{Rule: api.Rule{Name: "deny-x", Action: api.ActionDeny}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/tmp/x/true"}}}}}}}}}
+				Exec: &api.ExecSection{Default: api.ActionAllow, Rules: []api.ExecRule{{Rule: api.Rule{Name: "deny-x", Action: api.ActionDeny}, Target: api.ExecTarget{PathTarget: api.PathTarget{Path: []string{"/tmp/x/true", "/tmp/x/sleep"}}}}}}}}}
 		raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(p)
 		require.NoError(t, err)
 		return &unstructured.Unstructured{Object: raw}
@@ -170,7 +189,7 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 	}
 	ready := func(label, uid string, want metav1.ConditionStatus, reason string) {
 		c, ok := writer.ready(uid)
-		t.Logf("READY %s %s: %s %s %.300q", label, uid, c.Status, c.Reason, c.Message)
+		t.Logf("READY %s %s: %s %s %q", label, uid, c.Status, c.Reason, c.Message)
 		if !ok || c.Status != want || (reason != "" && c.Reason != reason) {
 			fail("%s: %s Ready %s/%s, want %s/%s", label, uid, c.Status, c.Reason, want, reason)
 		}
@@ -243,6 +262,154 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 	ready("bind", "uid-hold-1", metav1.ConditionTrue, "")
 	probe("bind", class[mode], "uid-hold-1")
 
+	if source, ok := strings.CutPrefix(hold, "switch-"); ok {
+		require.Equal(t, api.ModeEnforce, mode, "the switch cases start Strict")
+		require.True(t, sections.ExecModeSwitchSupported(), "the product image must advertise the class change")
+		edit("uid-hold-1", api.ModeAudit, 2)
+		if err := refresh("switched"); err != nil {
+			fail("switched: %v", err)
+		}
+		ready("switched", "uid-hold-1", metav1.ConditionTrue, "")
+		probe("switched", "audit", "uid-hold-1")
+		send := func(cmd string) string {
+			before, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/tmp/result", pod.PID))
+			require.NoError(t, e2eSend(ctx, pod.PID, cmd))
+			// The command's own line is its last ("chroot deny rc=0" comes
+			// before "chroot rc=0").
+			done := regexp.MustCompile(`(?m)^` + cmd + ` rc=.*\n`)
+			var out string
+			for range 200 {
+				data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/tmp/result", pod.PID))
+				if out = strings.TrimPrefix(string(data), string(before)); done.MatchString(out) {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			t.Logf("EXEC %s: %q", cmd, out)
+			return out
+		}
+		census := func(label string) sandboxpolicy.ExecStrictCensus {
+			c, err := sections.ExecStrictEligibility(ctx, pod)
+			t.Logf("CENSUS %s: %+v err=%v", label, c, err)
+			require.NoError(t, err)
+			return c
+		}
+		// Each source of Audit history (DESIGN 4.4 step 1): the count the
+		// refusal must name, and how a live one clears (nil: sticky for
+		// the container's life).
+		var want string
+		var clear func()
+		// No history before the source runs: what the refusals below name
+		// comes from it.
+		if census, err := sections.ExecStrictEligibility(ctx, pod); err != nil || !census.Eligible() {
+			fail("census before %s: %v %v, want eligible", source, census, err)
+		}
+		switch source {
+		case "tainted":
+			// A live process started by a would-deny exec under Audit.
+			want = "1 live processes"
+			if out := send("taint"); !strings.Contains(out, "taint rc=0") {
+				fail("taint: %q", out)
+			}
+			clear = func() {
+				if out := send("untaint"); !strings.Contains(out, "untaint rc=0") {
+					fail("untaint: %q", out)
+				}
+			}
+		case "untracked":
+			// A shell entered with crictl exec (ENTRY: no TASK), held open:
+			// 1 untracked live task while it runs, and no lasting Audit
+			// history, so once it exits the switch commits (the shipped
+			// guarantee: a benign exec into an Audit container is not a
+			// sandbox input change; DESIGN Q6, measured on 6.12 and 6.18).
+			want = "1 untracked tasks; lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): no"
+			if c := census("before crictl exec"); c.Sticky || c.Untracked != 0 {
+				fail("before crictl exec: %+v", c)
+			}
+			shellCtx, kill := context.WithCancel(ctx)
+			shell := exec.CommandContext(shellCtx, "crictl", "exec", "-i", id, "sh", "-c", "echo up; read x")
+			stdin, err := shell.StdinPipe()
+			require.NoError(t, err)
+			stdout, err := shell.StdoutPipe()
+			require.NoError(t, err)
+			require.NoError(t, shell.Start())
+			wait := sync.OnceValue(shell.Wait)
+			t.Cleanup(func() { kill(); _ = wait() })
+			line, err := bufio.NewReader(stdout).ReadString('\n')
+			t.Logf("EXEC crictl exec shell: %q %v", line, err)
+			require.Equal(t, "up\n", line)
+			if c := census("crictl exec shell open"); c.Sticky || c.Untracked != 1 {
+				fail("crictl exec shell open: %+v", c)
+			}
+			clear = func() {
+				_ = stdin.Close()
+				t.Logf("EXEC crictl exec shell exited: %v", wait())
+				if c := census("crictl exec shell exited"); c.Sticky {
+					fail("crictl exec shell exited: %+v", c)
+				}
+			}
+		case "chroot":
+			// A chroot under Audit: sticky, also after the process exits.
+			want = "lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes"
+			if out := send("chroot"); !strings.Contains(out, "chroot deny rc=") || !strings.Contains(out, "chroot rc=0") {
+				fail("chroot: %q", out)
+			}
+		case "mnt":
+			// A user and mount namespace under Audit (an Unconfined pod,
+			// created with pods.sh kind blind): sticky.
+			want = "lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes"
+			if out := send("mnt"); !strings.Contains(out, "mnt deny rc=") || !strings.Contains(out, "mnt rc=0") {
+				fail("mnt: %q", out)
+			}
+		default:
+			t.Fatalf("unknown switch source %q", source)
+		}
+		edit("uid-hold-1", api.ModeEnforce, 3)
+		refusedUntil := func(prefix string, n int) {
+			for i := 1; i <= n; i++ {
+				label := fmt.Sprintf("%s %d", prefix, i)
+				_ = refresh(label)
+				ready(label, "uid-hold-1", metav1.ConditionFalse, sandboxpolicy.ExecModeSwitchRestartRequired)
+				if c, _ := writer.ready("uid-hold-1"); !strings.Contains(c.Message, "Audit history") || !strings.Contains(c.Message, want) || !strings.Contains(c.Message, "last-good Audit exec policy") {
+					fail("%s: message %q, want the Audit history with %q and the kept Audit route", label, c.Message, want)
+				}
+				probe(label, "audit", "")
+			}
+		}
+		refusedUntil(source, 2)
+		if clear == nil {
+			// Sticky: the process that caused it has exited.
+			refusedUntil(source+", sticky", 2)
+			require.Empty(t, failures)
+			return
+		}
+		clear()
+		// The live source is gone: a refresh switches in place once IG's
+		// census no longer sees it (bounded wait, no fixed sleep).
+		switched := false
+		for i := 1; i <= 20 && !switched; i++ {
+			label := fmt.Sprintf("cleared %d", i)
+			err := refresh(label)
+			c, _ := writer.ready("uid-hold-1")
+			switched = err == nil && c.Status == metav1.ConditionTrue
+			if !switched {
+				time.Sleep(250 * time.Millisecond)
+			}
+		}
+		if !switched {
+			fail("cleared: never switched")
+		}
+		for i := 1; i <= 2; i++ {
+			label := fmt.Sprintf("cleared, switched %d", i)
+			if err := refresh(label); err != nil {
+				fail("%s: %v", label, err)
+			}
+			ready(label, "uid-hold-1", metav1.ConditionTrue, "")
+			probe(label, "enforce", "uid-hold-1")
+		}
+		require.Empty(t, failures)
+		return
+	}
 	if hold == "switch" {
 		require.Equal(t, api.ModeEnforce, mode, "the switch case starts Strict")
 		require.True(t, sections.ExecModeSwitchSupported(), "the product image must advertise the class change")
@@ -255,14 +422,17 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 			ready(label, "uid-hold-1", metav1.ConditionTrue, "")
 			probe(label, "audit", "uid-hold-1")
 		}
+		// Back to Strict (SUB-10616): the audited probes have exited, so
+		// IG's census reads no live Audit history and the route switches in
+		// place.
 		edit("uid-hold-1", api.ModeEnforce, 3)
 		for i := 1; i <= 2; i++ {
 			label := fmt.Sprintf("back to Strict %d", i)
-			if err := refresh(label); !errors.Is(err, sandboxpolicy.ErrExecKeepsAudit) {
-				fail("%s: refresh error %v, want the Audit to Strict refusal", label, err)
+			if err := refresh(label); err != nil {
+				fail("%s: %v", label, err)
 			}
-			ready(label, "uid-hold-1", metav1.ConditionFalse, sandboxpolicy.ExecModeSwitchRestartRequired)
-			probe(label, "audit", "")
+			ready(label, "uid-hold-1", metav1.ConditionTrue, "")
+			probe(label, "enforce", "uid-hold-1")
 		}
 		require.Empty(t, failures)
 		return
@@ -303,11 +473,16 @@ func TestExecHoldControllerE2EKernel(t *testing.T) {
 			}
 			break
 		}
-		for i := 1; i <= 3; i++ {
-			label := fmt.Sprintf("other class %d", i)
-			refused(label, refresh(label), sandboxpolicy.ExecHoldModeChange)
-			ready(label, "uid-hold-2", metav1.ConditionFalse, sandboxpolicy.ExecHoldModeChange)
-			probe(label, "none", "")
+		// Held Audit, Strict back: IG's census reads no live Audit history
+		// (the audited probes exited), so the held route is switched to
+		// Strict in place (SUB-10616, Q12).
+		for i := 1; i <= 2; i++ {
+			label := fmt.Sprintf("switched to Strict %d", i)
+			if err := refresh(label); err != nil {
+				fail("%s: %v", label, err)
+			}
+			ready(label, "uid-hold-2", metav1.ConditionTrue, "")
+			probe(label, "enforce", "uid-hold-2")
 		}
 	case "expiry":
 		time.Sleep(grace + time.Second)

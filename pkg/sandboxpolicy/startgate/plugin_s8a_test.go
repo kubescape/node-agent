@@ -3,6 +3,7 @@ package startgate
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -484,6 +485,111 @@ func TestS8bAuditUnboundCensus(t *testing.T) {
 			note := "census row was not written, so the pod's fence fallback may deny its exec until it is bound after start: fence refused"
 			if len(g.unbound) != 1 || st.State != StateNotStartGated || !strings.Contains(st.Reason, note) || len(reported) != 1 || !strings.Contains(reported[0].Error(), note) {
 				t.Fatalf("census %v, status %+v, reported %v", g.unbound, st, reported)
+			}
+		})
+	}
+}
+
+// TestS8aStartRefusedWhenMovedToStrict: the exec route was bound and
+// confirmed Audit, then the configuration moved the pod to Strict before the
+// reply (DESIGN 5, Q8): the start is refused (kubelet retries, the new
+// container starts Strict) and nothing else is published. A move toward
+// Audit, no move, or a Strict bind starts as before. Before, every confirmed
+// bind started.
+func TestS8aStartRefusedWhenMovedToStrict(t *testing.T) {
+	digest := func(b byte) [32]byte { return [32]byte{b} }
+	at := func(c sandboxpolicy.PodClassification, d byte) sandboxpolicy.PodClassification {
+		c.ConfigDigest = digest(d)
+		return c
+	}
+	// execAt: a pod with exec rules whose container's exec class is execStrict and
+	// whose pod-wide gate class is gate (another section, a network
+	// policy, may make it gate-Strict).
+	execAt := func(gate, execStrict bool, d byte) sandboxpolicy.PodClassification {
+		c := at(withExec(sel(gate)), d)
+		c.ContainerExecStrict, c.StartRetried = execStrict, true
+		return c
+	}
+	// notRetried: kubelet does not retry the container's start (an
+	// ephemeral container, a restartPolicy Never pod).
+	notRetried := func(c sandboxpolicy.PodClassification) sandboxpolicy.PodClassification {
+		c.StartRetried = false
+		return c
+	}
+	// relabeled: a pod or namespace label change (the policy config is
+	// unchanged): only LabelsDigest moves.
+	relabeled := func(c sandboxpolicy.PodClassification) sandboxpolicy.PodClassification {
+		c.LabelsDigest = [32]byte{0xaa}
+		return c
+	}
+	for _, tc := range []struct {
+		name      string
+		from, to  sandboxpolicy.PodClassification
+		execAudit bool
+		refused   bool
+		reason    string
+		alert     string
+		// reported: the not-retried admission is reported (OnError).
+		reported bool
+	}{
+		{name: "audit to strict", from: execAt(false, false, 1), to: execAt(true, true, 2), execAudit: true, refused: true},
+		{name: "no move", from: execAt(false, false, 1), to: execAt(false, false, 1), execAudit: true},
+		// Review round 10: a label change flips the container's exec class
+		// to Strict with the same config digest: refused where kubelet
+		// retries, admitted and reported where it does not.
+		{name: "relabeled to strict", from: execAt(false, false, 1), to: relabeled(execAt(true, true, 1)), execAudit: true, refused: true},
+		{name: "relabeled to strict, start not retried", from: notRetried(execAt(false, false, 1)), to: notRetried(relabeled(execAt(true, true, 1))), execAudit: true, reported: true},
+		{name: "relabeled, no flip", from: execAt(false, false, 1), to: relabeled(execAt(false, false, 1)), execAudit: true},
+		{name: "strict bind", from: execAt(true, true, 1), to: execAt(true, true, 2)},
+		{name: "toward audit", from: execAt(true, true, 1), to: execAt(false, false, 2)},
+		// Review round 2: a gate-Strict pod (an enforce network policy)
+		// with an Audit exec plan; another edit moves the digest only.
+		{name: "gate strict, exec audit, digest moved", from: execAt(true, false, 1), to: execAt(true, false, 2), execAudit: true},
+		{name: "gate strict, exec moved to strict", from: execAt(true, false, 1), to: execAt(true, true, 2), execAudit: true, refused: true},
+		// Review round 3: the container's exec class was already Strict at
+		// admission (a sibling's enforce exec policy does not make it so:
+		// TestClassifyExecStrict): no move, the start goes on.
+		{name: "exec strict before and after", from: execAt(true, true, 1), to: execAt(true, true, 2), execAudit: true},
+		// Review round 6: kubelet would not retry the start: admitted on
+		// the Audit route (reported), left to the live switch.
+		{name: "moved to strict, start not retried", from: notRetried(execAt(false, false, 1)), to: notRetried(execAt(true, true, 2)), execAudit: true, reported: true},
+		// Review round 4: Unknown after the Audit bind is admitted (an
+		// Audit binding never blocks, OD-4(b)) and alerted.
+		{name: "unknown after the bind", from: execAt(false, false, 1), to: brokenCls, execAudit: true, alert: AlertBrokenPolicy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &fakeGate{classes: []sandboxpolicy.PodClassification{tc.from, tc.to}, marks: [][]sandboxpolicy.PodSectionResult{ok()}, confs: conf(sandboxpolicy.PodSectionConfirmed, tc.from.Strict), fenceActive: true, bind: ExecBindResult{Confirmed: true, ExecAudit: tc.execAudit}}
+			var alerts []Alert
+			p := configured(t, g, &alerts)
+			var reports []error
+			p.opts.OnError = func(err error) { reports = append(reports, err) }
+			err := p.StartContainer(t.Context(), testPod("sb7"), testContainer("app"))
+			noFatal(t, err)
+			if reported := slices.ContainsFunc(reports, func(e error) bool { return strings.Contains(e.Error(), "kubelet does not retry") }); reported != tc.reported {
+				t.Fatalf("reports %v, want the not-retried report %v", reports, tc.reported)
+			}
+			reason := tc.reason
+			if reason == "" {
+				reason = "moved to Strict"
+			}
+			if refused := err != nil && strings.Contains(err.Error(), reason); refused != tc.refused || !tc.refused && err != nil {
+				t.Fatalf("err = %v, want refused %v", err, tc.refused)
+			}
+			if tc.alert != "" && !slices.ContainsFunc(alerts, func(a Alert) bool { return a.Kind == tc.alert }) {
+				t.Fatalf("alerts %+v, want %s", alerts, tc.alert)
+			}
+			// Review round 19: the admission on doubt is reported, not only
+			// alerted (the agent's diagnostic log names it).
+			if tc.alert != "" && !slices.ContainsFunc(reports, func(e error) bool { return strings.Contains(e.Error(), "admitted on its Audit exec route") }) {
+				t.Fatalf("reports %v, want the Audit admission on doubt reported", reports)
+			}
+			// Review round 5: a refused start removes the binding its bind
+			// registered; an admitted one keeps it.
+			if removed := g.count("RemoveContainer"); tc.refused != (removed == 1) || removed > 1 {
+				t.Fatalf("RemoveContainer called %d times, refused %v: %v", removed, tc.refused, g.calls)
+			}
+			if n := g.count("BindExec"); n != 1 {
+				t.Fatalf("BindExec called %d times: %v", n, g.calls)
 			}
 		})
 	}

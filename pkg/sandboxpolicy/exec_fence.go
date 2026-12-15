@@ -39,8 +39,85 @@ func (e *ExecFenceKeepsStrictError) Unwrap() error { return ErrExecFenceKeepsStr
 const ExecModeSwitchRestartRequired = "ExecModeSwitchRestartRequired"
 
 // ErrExecKeepsAudit refuses a Strict exec publication for a running
-// container whose live exec route is Audit.
-var ErrExecKeepsAudit = errors.New("native publication refused: a running container keeps its Audit exec route until it restarts (Audit to Strict is not applied to a live exec route)")
+// container whose live exec route is Audit. Its text reaches status.Error
+// in every state of ExecKeepsAuditError, also when the fence denies every
+// exec or the switch is only retried: what serves the container, and
+// whether it must restart, is in the Ready message alone.
+var ErrExecKeepsAudit = errors.New("native publication refused: Audit to Strict is not applied to a running container's live exec route")
+
+// ErrExecFenceChildUnbound marks a failed rollback of an Audit to Strict
+// switch whose fence child is Strict and unbound (refenced): the fence
+// denies every exec of the container now, not only after an agent outage.
+var ErrExecFenceChildUnbound = errors.New("the exec fence child is Strict and unbound: every exec of the container is denied")
+
+// ErrExecFenceChildBound marks a failed rollback that read the fence child
+// Strict and bound (to this agent's route, or another owner's). A failure
+// with neither this nor ErrExecFenceChildUnbound did not read the child
+// (a refusal, a held census, a budget): the last known state stands.
+var ErrExecFenceChildBound = errors.New("the exec fence child is Strict and bound")
+
+// ErrExecFenceRouteGone marks a failed rollback whose binding's exec route
+// is gone (its native custody ended, as when IG withdraws it) while the
+// child is still strengthened: no Audit route is left to attest, so the
+// rollback can never succeed (as execSwitch.rollbackEnded).
+var ErrExecFenceRouteGone = errors.New("the exec route is gone with the exec fence child strengthened: no Audit route to bind it back to")
+
+// ExecFenceAdoptedError is the fence step after an Audit route committed
+// over a Strict child that a previous agent incarnation left (adopted at
+// this incarnation's census: not bound to it, no strengthen record or
+// earlier census of this agent). Released: IG attested the committed route
+// Audit (nothing pending) and the fence released the child (refence, then
+// CommitPolicyWithdrawal Off), so the next census republishes it Audit.
+// Otherwise the child stays Strict, denying every exec, and the step is
+// retried at each refresh.
+type ExecFenceAdoptedError struct {
+	Released bool
+	Err      error
+}
+
+func (e *ExecFenceAdoptedError) Error() string {
+	if e.Released {
+		return "exec restart fence released a previous agent's Strict child of this container after its Audit exec route committed; Audit pending republish"
+	}
+	s := "exec restart fence keeps a previous agent's Strict child of this container under its Audit exec route: every exec in it is denied until the release after the Audit commit; retried at each refresh"
+	if e.Err != nil {
+		s += ": " + e.Err.Error()
+	}
+	return s
+}
+func (e *ExecFenceAdoptedError) Unwrap() error { return e.Err }
+
+// execAdoptedFence: the fence's census kept a previous agent's Strict
+// child of the binding for an Audit plan (ExecFenceAdoptedError), not
+// released yet.
+type execAdoptedFence interface {
+	AdoptedStrictChild(context.Context, Binding) bool
+}
+
+// execDenyingFence: the binding's fence child is Strict and bound to no
+// route of this agent, so every exec in the container is denied.
+type execDenyingFence interface {
+	DeniesExec(context.Context, Binding) bool
+}
+
+// errAdoptedNotCommitted: the Audit publication over an adopted Strict
+// child did not commit (pending, refused): the fence step never ran.
+var errAdoptedNotCommitted = errors.New("this agent's Audit exec publication has not committed: nothing is attested or released")
+
+// errAdoptedUnhealthy: it committed, and its route failed the health check.
+var errAdoptedUnhealthy = errors.New("this agent's Audit exec route failed its health check: nothing is released")
+
+// rollbackChildUnbound reports what a failed rollback read of its child:
+// unbound, bound, or nothing (read false: keep the last known state).
+func rollbackChildUnbound(err error) (unbound, read bool) {
+	switch {
+	case errors.Is(err, ErrExecFenceChildUnbound):
+		return true, true
+	case errors.Is(err, ErrExecFenceChildBound):
+		return false, true
+	}
+	return false, false
+}
 
 // ExecKeepsAuditError is an ErrExecKeepsAudit refusal: from the exec fence,
 // which kept the child's last-good Audit class before the census, or from
@@ -53,8 +130,27 @@ var ErrExecKeepsAudit = errors.New("native publication refused: a running contai
 // publication that is pending or that IG refused): then nothing establishes
 // that an Audit route serves, and the status claims no Audit coverage.
 type ExecKeepsAuditError struct {
-	Err         error
+	Err error
+	// Denied: the fence child is Strict and bound to no route, so the fence
+	// denies every exec in the container whatever its route is.
+	Denied bool
+	// Unknown: the fence child could not be read, so the fence may deny
+	// every exec: no kept Audit route is claimed.
+	Unknown     bool
 	unconfirmed bool
+	// history: the node can switch a running container to Strict, and the
+	// controller refused it before the census because IG's census found
+	// Audit history (SUB-10616), or could not be read (historyUnknown).
+	history        *ExecStrictCensus
+	historyUnknown bool
+	// historyUnread: refused for an unstamped census only (no history
+	// read): stated as could not be read, not counted as a restart.
+	historyUnread bool
+	// rollback: an Audit to Strict rollback of this binding is pending
+	// (the fence keeps the child Strict over the Audit route): the
+	// switch's rollback state states it, and the refusal claims no kept
+	// Audit route (markKeepsAuditRollback).
+	rollback bool
 }
 
 func (e *ExecKeepsAuditError) Error() string {
@@ -63,6 +159,12 @@ func (e *ExecKeepsAuditError) Error() string {
 	}
 	return ErrExecKeepsAudit.Error() + ": " + e.Err.Error()
 }
+
+// routeUnconfirmed: nothing establishes that the Audit route serves.
+func (e *ExecKeepsAuditError) routeUnconfirmed() bool {
+	return e.unconfirmed || e.Denied || e.Unknown
+}
+
 func (e *ExecKeepsAuditError) Unwrap() []error {
 	if e.Err == nil {
 		return []error{ErrExecKeepsAudit}
@@ -72,11 +174,17 @@ func (e *ExecKeepsAuditError) Unwrap() []error {
 
 const keepsAuditMessage = "Audit to Strict not applied to a running container: its live exec route cannot change class, so it keeps its last-good Audit exec policy until it restarts; restart it to apply Strict"
 
+// keepsAuditDeniedMessage: ExecKeepsAuditError.Denied (count).
+const keepsAuditDeniedMessage = "Audit to Strict not applied to %d running container(s) whose Audit exec route is not confirmed: the exec restart fence denies every exec in them until that route is confirmed (retried at each refresh) or they restart"
+
+// keepsAuditChildUnknownMessage: ExecKeepsAuditError.Unknown (count).
+const keepsAuditChildUnknownMessage = "Audit to Strict not applied to %d running container(s) whose exec restart fence child could not be read: their exec protection is not confirmed (the fence may deny every exec in them), retried at each refresh"
+
 const keepsAuditUnconfirmedMessage = "Audit to Strict not applied to a running container whose Audit exec route is not confirmed (it failed its health check, or this agent never committed one): its exec protection is not confirmed until it restarts"
 
 // countKeepsAudit counts every distinct ExecKeepsAuditError in err (a
 // policy's failures joined over all its bindings): kept Audit routes, and
-// unconfirmed ones (disownKeepsAudit).
+// unconfirmed ones (routeUnconfirmed).
 func countKeepsAudit(err error) (kept, unconfirmed int) {
 	seen := map[*ExecKeepsAuditError]bool{}
 	var walk func(error)
@@ -97,13 +205,152 @@ func countKeepsAudit(err error) (kept, unconfirmed int) {
 	}
 	walk(err)
 	for e := range seen {
-		if e.unconfirmed {
+		unconfirmedRoute := e.routeUnconfirmed()
+		if e.rollback || e.historyUnread && !unconfirmedRoute {
+			continue // the switch state (ExecModeSwitching) states it
+		}
+		if unconfirmedRoute {
 			unconfirmed++
 		} else {
 			kept++
 		}
 	}
 	return kept, unconfirmed
+}
+
+// keepsAuditStatus states a policy's keeps-Audit refusals in err: those of
+// a node that cannot switch a running container (keepsAuditStatusMessage),
+// and those refused for the container's Audit history, with the counts
+// summed over the policy's containers (SUB-10616).
+func keepsAuditStatus(err error) string {
+	seen := map[*ExecKeepsAuditError]bool{}
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecKeepsAuditError:
+			seen[u] = true
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+	kept, unconfirmed, tainted, unread, denied, unknown := 0, 0, 0, 0, 0, 0
+	var history ExecStrictCensus
+	for e := range seen {
+		switch {
+		case e.rollback:
+		case e.Denied:
+			denied++
+		case e.Unknown:
+			unknown++
+		case e.unconfirmed:
+			unconfirmed++
+		case e.history != nil:
+			tainted++
+			history = history.add(*e.history)
+		case e.historyUnknown, e.historyUnread:
+			unread++
+		default:
+			kept++
+		}
+	}
+	parts := []string{}
+	if denied > 0 {
+		parts = append(parts, fmt.Sprintf(keepsAuditDeniedMessage, denied))
+	}
+	if unknown > 0 {
+		parts = append(parts, fmt.Sprintf(keepsAuditChildUnknownMessage, unknown))
+	}
+	if tainted > 0 {
+		parts = append(parts, fmt.Sprintf(keepsAuditHistoryMessage, tainted, history))
+	}
+	if unread > 0 {
+		parts = append(parts, fmt.Sprintf(keepsAuditHistoryUnknownMessage, unread))
+	}
+	if m := keepsAuditStatusMessage(kept, unconfirmed); m != "" {
+		parts = append(parts, m)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// keepsAuditHistoryMessage: Audit to Strict refused before the census for
+// the containers' Audit history (count, summed census).
+const keepsAuditHistoryMessage = "Audit to Strict not applied to %d running container(s) with Audit history (%s): they keep their last-good Audit exec policy and the switch is retried at each refresh; restart them to apply Strict"
+
+// keepsAuditHistoryUnknownMessage: the census could not be read.
+const keepsAuditHistoryUnknownMessage = "Audit to Strict not applied to %d running container(s) whose Audit history could not be read: they keep their last-good Audit exec policy and the switch is retried at each refresh"
+
+// markKeepsAuditUnread marks every keeps-Audit refusal in err as refused
+// for an unstamped census only (historyUnread).
+func markKeepsAuditUnread(err error) {
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecKeepsAuditError:
+			u.historyUnread = true
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+}
+
+// markKeepsAuditRollback marks every keeps-Audit refusal in err as covered
+// by the binding's pending rollback: no kept Audit route is claimed.
+func markKeepsAuditRollback(err error) {
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecKeepsAuditError:
+			u.rollback = true
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+}
+
+// markKeepsAuditHistory annotates every keeps-Audit refusal in err with the
+// census that refused the switch (nil census: it could not be read).
+func markKeepsAuditHistory(err error, census *ExecStrictCensus) {
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecKeepsAuditError:
+			u.history, u.historyUnknown = census, census == nil
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
 }
 
 // keepsAuditStatusMessage states a policy's keeps-Audit refusals.
@@ -136,8 +383,9 @@ func keepsAuditOnly(err error) bool {
 		case nil:
 			return true
 		case *ExecKeepsAuditError:
-			found = found || !u.unconfirmed
-			return !u.unconfirmed
+			kept := !u.routeUnconfirmed()
+			found = found || kept
+			return kept
 		case interface{ Unwrap() []error }:
 			for _, inner := range u.Unwrap() {
 				if !walk(inner) {
@@ -348,6 +596,10 @@ type ExecFenceCandidate struct {
 	// an earlier plan is withdrawn through the fence (withdrawManagedFence),
 	// and it is not marked for exec outage enforcement.
 	NoExec bool
+	// ExecWithdrawn: IG is known to have withdrawn the binding's exec route
+	// before its Strict child was released: under a Strict plan the child is
+	// republished Strict (every exec denied), never Audit over that route.
+	ExecWithdrawn bool
 }
 
 // ExecFence coordinates v2 pod marking with exact native publication. It

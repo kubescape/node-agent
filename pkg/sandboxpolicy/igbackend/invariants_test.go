@@ -157,8 +157,25 @@ func TestPublicationInvariants(t *testing.T) {
 		// Owner decision: a first publication still stale after every
 		// attempt stays pending like a retryable refusal.
 		cell{"first", false, "stale after SharedPublishAttempts", nil, true, nil, false, false, true})
+	// Every switch cell again toward Strict (SUB-10616): an Audit route
+	// switched to Strict, plus IG's census refusal (a definite refusal).
+	type dirCell struct {
+		cell
+		toStrict bool
+	}
+	var all []dirCell
 	for _, c := range cells {
-		t.Run(fmt.Sprintf("%s/switch=%v/%s", c.context, c.switching, c.outcome), func(t *testing.T) {
+		all = append(all, dirCell{c, false})
+		if c.switching {
+			all = append(all, dirCell{c, true})
+		}
+	}
+	tainted := &fullruntime.SharedClassChangeTaintedError{Slot: 1, Census: fullruntime.SharedClassChangeCensus{Stamped: true, Tainted: 1}}
+	for _, ctxName := range []string{"update", "resume", "abort"} {
+		all = append(all, dirCell{cell{ctxName, true, "tainted", tainted, true, nil, false, false, false}, true})
+	}
+	for _, c := range all {
+		t.Run(fmt.Sprintf("%s/switch=%v/to_strict=%v/%s", c.context, c.switching, c.toStrict, c.outcome), func(t *testing.T) {
 			ctx := context.Background()
 			f, _ := switchFixture(t, true)
 			g := &invGuard{keep: true, inputs: func() int {
@@ -170,7 +187,10 @@ func TestPublicationInvariants(t *testing.T) {
 			if err := f.backend.SetNativeChangeGuard(g); err != nil {
 				t.Fatal(err)
 			}
-			plan := singlePlan()
+			plan, base := singlePlan(), singlePlan()
+			if c.toStrict {
+				base = auditPlan()
+			}
 			if c.context == "first" {
 				attach := f.node.onBind
 				f.node.onBind = func(s *fakeSharedSession) {
@@ -181,11 +201,16 @@ func TestPublicationInvariants(t *testing.T) {
 					}
 				}
 			} else {
-				if r, err := f.backend.Replace(ctx, f.binding, plan); err != nil || !r.Committed {
-					t.Fatalf("Strict publication: %+v %v", r, err)
+				if r, err := f.backend.Replace(ctx, f.binding, base); err != nil || !r.Committed {
+					t.Fatalf("first publication: %+v %v", r, err)
 				}
+				plan = base
 				plan.Revision += "-next"
-				if c.switching {
+				switch {
+				case c.switching && c.toStrict:
+					plan = intent(singlePlan())
+					plan.Revision = base.Revision + "-strict"
+				case c.switching:
 					plan = intent(auditPlan())
 				}
 				if c.context == "resume" || c.context == "abort" {
@@ -258,6 +283,20 @@ func TestPublicationInvariants(t *testing.T) {
 				// the record stays, also after a later refresh.
 				if again := f.backend.records[key(f.binding)]; c.context == "first" && (again == nil || again.instance == nil || again.retiring) {
 					t.Errorf("R6: first publication committed in IG, then the record was stopped (IG withdraws the route)")
+				}
+			}
+			// Toward Strict: a clean update asks IG for the class change and
+			// commits; IG's census refusal is definite, never pending.
+			if c.toStrict && c.context == "update" && c.keep && c.classErr == nil {
+				switch c.outcome {
+				case "committed":
+					if !r.Committed || len(s.inputs) == startInputs || !s.inputs[len(s.inputs)-1].AllowClassChange {
+						t.Errorf("to Strict: committed %v err %v, want a committed class change", r.Committed, err)
+					}
+				case "tainted":
+					if !errors.As(err, new(*sandboxpolicy.ExecModeSwitchTaintedError)) || errors.Is(err, sandboxpolicy.ErrPublicationPending) {
+						t.Errorf("to Strict census refusal: %v, want a definite tainted refusal", err)
+					}
 				}
 			}
 			// R1 (the guard model records violations).

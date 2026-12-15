@@ -46,6 +46,16 @@ type fakeSharedSession struct {
 	removeErr         error
 	// status amends what Inspect reports (product receipts, faults).
 	status func(*fullruntime.SharedBindingStatus)
+	// eligibility answers ClassChangeEligibility (eligibilityErr first).
+	eligibility    fullruntime.SharedClassChangeEligibility
+	eligibilityErr error
+	// eligibilityReads counts ClassChangeEligibility calls.
+	eligibilityReads int
+}
+
+func (s *fakeSharedSession) ClassChangeEligibility(context.Context) (fullruntime.SharedClassChangeEligibility, error) {
+	s.eligibilityReads++
+	return s.eligibility, s.eligibilityErr
 }
 
 func (s *fakeSharedSession) Compile(p fullruntime.SharedBindingPolicy) (fullruntime.SharedCompiled, error) {

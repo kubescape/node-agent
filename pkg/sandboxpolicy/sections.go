@@ -1504,3 +1504,12 @@ func (s *SectionBackend) RestartSurvival() []SectionRestart {
 // errExecNotPinned: exec enforcement is not pinned, so a node-agent restart
 // stops it until the new node-agent binds again.
 var errExecNotPinned = errors.New("exec enforcement is not pinned: it stops during a node-agent restart until the new node-agent binds")
+
+// ExecStrictEligibility is the exec backend's (ExecStrictEligibilityReader).
+func (s *SectionBackend) ExecStrictEligibility(ctx context.Context, b Binding) (ExecStrictCensus, error) {
+	reader, ok := s.exec.(ExecStrictEligibilityReader)
+	if !ok {
+		return ExecStrictCensus{}, errors.New("the exec backend reads no class-change census")
+	}
+	return reader.ExecStrictEligibility(ctx, b)
+}

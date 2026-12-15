@@ -105,6 +105,8 @@ type installed struct {
 	execKeepsAudit bool
 	// execKeepsStrict: the binding is unconfirmed only because the fence
 	// keeps its child Strict under a refused Audit plan (keepsStrictOnly),
+	// or under this agent's Audit route until it releases a previous
+	// agent's child (adoptedOnly),
 	// also when another section committed (a partial commit). Status
 	// excludes it from the other unconfirmed causes, so an interrupted
 	// switch still reports ExecModeSwitchInterrupted (R7).
@@ -127,6 +129,13 @@ type installed struct {
 	// not plan's exec policies. Read through committedExec.
 	execSplit    bool
 	execPolicies []CompiledPolicy
+	// execRoute is the incarnation of the committed exec route (0: none),
+	// new whenever exec commits another exec revision (execRevision), or
+	// the same one after a withdrawal; a commit of another section keeps
+	// it. A class-change census is used only for the route it read
+	// (censusWant).
+	execRoute    uint64
+	execRevision string
 	// execWithdrawPending: replaceExec's fence withdrawal of the binding's
 	// exec route (an empty exec plan where a route ran) failed; the next
 	// replace runs it again, and the binding stays unconfirmed until then.
@@ -241,6 +250,50 @@ type Controller struct {
 	// execSwitches: bindings with a Strict to Audit switch in progress
 	// (markClassChange), pruned with the binding. Guarded by mu.
 	execSwitches map[string]execSwitch
+	// strictCensusReads: IG's Audit to Strict census of each binding whose
+	// policy moved toward Strict, read once per reconcile (strictCensus);
+	// strictEligible is built from them (refreshStrictEligibility). Both
+	// are reset at each reconcile and before every other status write
+	// (resetStrictEligibility). Guarded by mu.
+	strictCensusReads map[string]strictCensusRead
+	// strictCensusBudget bounds one round of census reads outside c.mu
+	// (readWantedCensuses; 0: execSwitchBudget).
+	strictCensusBudget time.Duration
+	// censusCache: the last census read outside c.mu per binding, used by
+	// strictCensus only for the same identity, plan revision and policy;
+	// censusWanted: the reads strictCensus asked for since the last round
+	// (each use asks again, so a read is never older than one round);
+	// censusMissed: one of them had no usable read (a new Strict edit),
+	// so Refresh reads and reconciles once more. Pruned to c.bindings at
+	// each round. Guarded by mu.
+	censusCache  map[string]censusCacheEntry
+	censusWanted map[string]censusWant
+	censusMissed map[string]bool
+	// execRouteSeq numbers the exec routes (installed.execRoute). Guarded
+	// by mu.
+	execRouteSeq uint64
+	// censusSeq orders census reads and commit refusals; censusTurn is, per
+	// binding, when it last had its full turn in a round (or was first
+	// wanted), so the next round starts with the one waiting longest.
+	// Pruned to c.bindings at each round. Guarded by mu.
+	censusSeq  uint64
+	censusTurn map[string]uint64
+	// switchReported: the switch results counted in the current Refresh
+	// (reportSwitch; nil outside one: no suppression). Guarded by mu.
+	switchReported map[string]bool
+	// rollbackSpent is the rollback time of this reconcile under c.mu
+	// (rollbackStrengthen), capped at rollbackCap (0: execRollbackLockCap);
+	// reset with strictCensusReads.
+	rollbackSpent time.Duration
+	rollbackCap   time.Duration
+	// strictCounted: the bindings the last refreshStrictEligibility counted
+	// in the gauge (kept through resets: a configuration or discovery
+	// failure reports those still live as unknown, gaugeUnknown).
+	strictCounted map[string]bool
+	// rollbackRetried: the pending rollbacks retried in this reconcile
+	// (attemptRollback), one attempt each; reset with the deadlines.
+	rollbackRetried map[string]bool
+	strictEligible  map[string]strictEligibility
 	// nativeIDs holds, by binding key, the native policy ID of the
 	// binding's exec route (applyNativeID). Pruned with execHolds.
 	nativeIDs map[string]types.UID
@@ -1078,6 +1131,8 @@ func (c *Controller) RewriteExecStatuses(ctx context.Context) error {
 			report = c.report(p, errExecStatusNotReported)
 		} else {
 			report = report.DeepCopy()
+			// The census behind it is not current.
+			report.Status.Conditions = slices.DeleteFunc(report.Status.Conditions, func(c metav1.Condition) bool { return c.Type == ExecStrictEligible })
 		}
 		if err := c.writer.WriteStatus(WithPolicyGate(WithPolicyExec(ctx, true), p.gateClass()), report); err != nil {
 			errs = append(errs, fmt.Errorf("write node status %s: %w", report.Name, err))
@@ -1168,6 +1223,7 @@ func (c *Controller) stopReporting(ctx context.Context, reason, message string) 
 }
 
 func (c *Controller) reportStopping(ctx context.Context, reason, message string) error {
+	c.resetStrictEligibility(gaugeStop)
 	if c.writer == nil {
 		return nil
 	}
@@ -1358,6 +1414,23 @@ type preparedExecBinding struct {
 	// switchUnsupported: a Strict to Audit switch of a live route that
 	// this node cannot do (no capability): today's refusal applies.
 	switchUnsupported bool
+	// toStrict: classChange is an Audit to Strict switch (SUB-10616): IG's
+	// census read eligible before the fence census.
+	toStrict bool
+	// strictRefused: an Audit to Strict edit of a live route that IG's
+	// census read as ineligible (strictCensus) or could not read (nil):
+	// no intent, the last-good Audit route is kept, and the keeps-Audit
+	// refusal names the history.
+	strictRefused bool
+	strictCensus  *ExecStrictCensus
+	// strictUnread: strictRefused for an unstamped census and nothing else
+	// (ExecStrictCensus.unreadOnly): no history read, so no history
+	// claimed and no restart asked for; ExecModeSwitching, retried.
+	strictUnread bool
+	// strictNotRead: strictUnread only because no census was read outside
+	// c.mu yet (errCensusNotRead): Refresh reads it and reconciles again,
+	// so this pass counts no switch result.
+	strictNotRead bool
 }
 
 // prepareBinding compiles the binding's plan from policies, with the network
@@ -1504,6 +1577,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	var built *configBuild
 	defer func() { c.publishClassifySnap(built) }()
 	c.plansComplete.Store(false)
+	c.resetStrictEligibility(gaugeKeep)
 	if c.configError != nil {
 		return c.reportConfigFailure(ctx)
 	}
@@ -1531,12 +1605,17 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	// as above; every other pod's census committed.
 	held := map[types.UID]error{}
 	if c.options.ExecFence != nil {
+		// Every pending rollback first, before any census of the refresh.
+		c.retryPendingRollbacks(ctx)
 		prepared = make(map[string]preparedExecBinding, len(c.bindings))
 		fenceCandidates = make([]ExecFenceCandidate, 0, len(c.bindings))
 		for key, binding := range c.bindings {
-			b := c.markClassChange(key, c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
+			b := c.markClassChange(ctx, key, c.applyNativeID(key, c.holdExec(ctx, key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
 			prepared[key] = b
-			fenceCandidates = append(fenceCandidates, holdCandidate(fenceCandidate(binding, b, c.execPlan(b.plan), policies), b))
+			candidate := holdCandidate(fenceCandidate(binding, b, c.execPlan(b.plan), policies), b)
+			sw := c.execSwitches[key]
+			candidate.ExecWithdrawn = sw.released && sw.rollbackEnded
+			fenceCandidates = append(fenceCandidates, candidate)
 		}
 		podHolds, err := c.options.ExecFence.Prepare(ctx, fenceCandidates)
 		if err != nil {
@@ -1650,7 +1729,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 		current, found := prepared[key]
 		if !found {
-			current = c.markClassChange(key, c.applyNativeID(key, c.holdExec(key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
+			current = c.markClassChange(ctx, key, c.applyNativeID(key, c.holdExec(ctx, key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
 		}
 		selected, old, hasOld, plan, candidateErr, failedHere := current.selected, current.old, current.hasOld, current.plan, current.err, current.failed
 		census := census
@@ -1665,6 +1744,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		if current.holdRefusal != nil {
 			// The policy's exec is not applied to this container until it
 			// restarts (its held route is withdrawn or being withdrawn).
+			current.holdRefusal = c.execSwitches[key].holdRefusal(current.holdRefusal)
 			failures = append(failures, current.holdRefusal)
 			for _, p := range selected {
 				if p.hasExec() {
@@ -1679,6 +1759,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			heldFenceErr = c.retryHeldFence(ctx, key, binding)
 		}
 		var execOut ExecSectionResult
+		switchReported := false // execSwitchOutcome stated the switch
 		if current.holdWithdraw {
 			// Never publish the incoming policy over the held route:
 			// withdraw it first (a held pod census is retried at the next
@@ -1715,7 +1796,8 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			}
 			if backendErr == nil {
 				backendErr = c.replaceExec(ctx, binding, plan, census, &execOut)
-				backendErr = c.execSwitchOutcome(key, current, execOut, backendErr)
+				backendErr = c.execSwitchOutcome(ctx, key, current, execOut, backendErr)
+				switchReported = true
 			}
 		} else if hasOld && census != nil && !(errors.As(census, new(*execFencePodHold)) && c.options.ExecFence.NativeOnly(ctx, old.binding)) {
 			backendErr = c.withdrawHoldingExec(ctx, old, census)
@@ -1733,6 +1815,14 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			}
 		}
 		backendErr = errors.Join(backendErr, heldFenceErr)
+		if state := c.execSwitches[key].unreportedState(); !switchReported && state != nil {
+			// A branch that never reaches execSwitchOutcome (a held
+			// withdrawal, the policy cap, a fence withdrawal error, no
+			// plan) still states a pending rollback (the fence keeps the
+			// child Strict, maybe denying every exec) or a switch that
+			// ended unknown.
+			backendErr = switchState(backendErr, state)
+		}
 		if backendErr != nil {
 			failures = append(failures, backendErr)
 			for _, p := range selected {
@@ -1807,6 +1897,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 	}
 
+	c.refreshStrictEligibility()
 	if c.writer != nil {
 		for _, p := range policies {
 			if p.identity.UID == "" {
@@ -1940,6 +2031,7 @@ func (c *Controller) rejectBindings(ctx context.Context, failure error) error {
 }
 
 func (c *Controller) reportBindingFailure(ctx context.Context, failure error) error {
+	c.resetStrictEligibility(gaugeUnknown)
 	// No binding was applied from this snapshot: there is no count to report.
 	c.failedBindings = nil
 	var statusErrors []error
@@ -2095,8 +2187,8 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			// its Strict child is bound to this agent's live route (a failed
 			// Audit to Strict publication can leave an owned Audit route and
 			// a refenced Strict child that denies every exec: only when the
-			// fence did not know the route's class, native-only custody of a
-			// held pod; a known live Audit route keeps Audit, keepsAudit).
+			// fence did not know the route's class or the outcome of its
+			// last Audit publication; a known Audit route keeps Audit).
 			if !owned {
 				// No committed exec route of this agent (a first
 				// publication that is pending or that IG refused): there
@@ -2133,6 +2225,9 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	}
 	if census != nil {
 		if !hasSections {
+			// Exec is held: the backend is not called (the switch outcome
+			// reads it: nothing published or strengthened).
+			exec.Held = true
 			if old, found := c.active[key]; found {
 				old.protectionUnconfirmed = true
 				old.execKeepsAudit, old.execKeepsStrict = false, false
@@ -2182,13 +2277,33 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			disownKeepsAudit(err)
 		}
 		if c.options.ExecFence != nil {
+			// A previous agent's Strict child under an Audit publication
+			// that did not commit, or committed and failed its health
+			// check: still Strict, every exec denied, said so; no refence
+			// (the fence refuses it, R1) and no release.
+			adoptedFence, _ := c.options.ExecFence.(execAdoptedFence)
+			adopted := (!exec.Committed && err != nil || exec.Unconfirmed) && adoptedFence != nil && adoptedFence.AdoptedStrictChild(ctx, binding)
+			if adopted {
+				why := errAdoptedNotCommitted
+				if exec.Committed {
+					why = errAdoptedUnhealthy
+					exec.FencePending = true
+				}
+				err = errors.Join(err, &ExecFenceAdoptedError{Err: why})
+			}
 			// The exec section's own outcome decides: another section's
 			// failure leaves a committed exec section handed over.
 			switch {
+			case adopted:
 			case exec.Unconfirmed:
 				// The fence refuses this refence while the route may be
 				// Audit over a Strict child (R1).
-				err = errors.Join(err, c.options.ExecFence.Refence(ctx, binding))
+				refErr := c.options.ExecFence.Refence(ctx, binding)
+				var terminal *ExecBindingTerminalError
+				if f, ok := c.options.ExecFence.(execDenyingFence); ok && refErr == nil && errors.As(err, &terminal) {
+					terminal.denied = f.DeniesExec(ctx, binding)
+				}
+				err = errors.Join(err, refErr)
 				if exec.Committed {
 					// The fence step did not run: a switch keeps its
 					// intent (execSwitch.weakenPending) and retries it.
@@ -2228,7 +2343,7 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 	// The binding is unconfirmed only by its kept Audit route: no other
 	// section, cause or error.
 	keptAudit := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && keepsAuditOnly(err)
-	keptStrict := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && keepsStrictOnly(err)
+	keptStrict := result.ProtectionUnconfirmed && !result.OtherSectionsUnconfirmed && (keepsStrictOnly(err) || adoptedOnly(err))
 	if result.ProtectionUnconfirmed {
 		err = &protectionError{errors.Join(err, errProtectionUnconfirmed)}
 	}
@@ -2237,10 +2352,20 @@ func (c *Controller) replaceExec(ctx context.Context, binding Binding, plan Plan
 			return errors.Join(err, fmt.Errorf("backend committed an unexpected revision %q", result.ActiveRevision))
 		}
 		next := installed{binding: binding, plan: plan, execWithdrawPending: withdrawPending, cleanupPending: err != nil && !result.ProtectionUnconfirmed, protectionUnconfirmed: result.ProtectionUnconfirmed, ioUringHeld: result.IoUringHeld, execMappingsNotEnforceable: result.ExecMappingsNotEnforceable, execKeepsAudit: keptAudit, execKeepsStrict: keptStrict, execWeakenPending: weakenPending, execWeakenCause: weakenCause}
-		if !exec.Committed {
+		prev := c.active[key]
+		next.execRoute, next.execRevision = prev.execRoute, prev.execRevision
+		if exec.Committed {
+			revision := c.execPlan(plan).Revision
+			switch {
+			case revision == "" || len(execPolicies(plan)) == 0:
+				next.execRoute, next.execRevision = 0, ""
+			case prev.execRoute == 0 || prev.execRevision != revision:
+				c.execRouteSeq++
+				next.execRoute, next.execRevision = c.execRouteSeq, revision
+			}
+		} else {
 			// Another section committed; exec keeps its last-good plan,
 			// and a pending weaken of that plan stays pending (R7).
-			prev := c.active[key]
 			next.execSplit, next.execPolicies = true, prev.committedExec()
 			next.execWeakenPending, next.execWeakenCause = prev.execWeakenPending, prev.execWeakenCause
 		}
@@ -2388,6 +2513,7 @@ func (c *Controller) withdrawManagedFence(ctx context.Context, binding Binding, 
 			old.protectionUnconfirmed = true
 			old.execKeepsAudit, old.execKeepsStrict = false, false
 			old.execMappingsNotEnforceable = false // no exec route: no gate to report
+			old.execRoute, old.execRevision = 0, ""
 			// The exec section no longer reports the route (OwnsExec): an
 			// unfinished withdrawal is retried by replaceExec's gate.
 			old.execWithdrawPending = old.execWithdrawPending || err != nil || fenceErr != nil
@@ -2534,6 +2660,7 @@ func (e *withdrawalCleanupError) Unwrap() error { return e.error }
 // bindings during API loss rather than use an incomplete config snapshot to
 // authorize state transitions. Backend.Close remains the shutdown cleanup path.
 func (c *Controller) reportConfigFailure(ctx context.Context) error {
+	c.resetStrictEligibility(gaugeUnknown)
 	// No backend call is safe here: Replace may resume a pending publication.
 	// Retain ownership without claiming protection until a fresh attestation.
 	for key, old := range c.active {
@@ -2710,8 +2837,39 @@ func (c *Controller) AdoptedWithoutPolicy() (counts map[string]int, ok bool) {
 // NotReady reports, while last-good binding state is preserved. Valid explicit
 // off/deletion may withdraw previously owned policies; no new plan is installed.
 func (c *Controller) Refresh(ctx context.Context, snapshot func(context.Context, func(Binding) bool) ([]Binding, error)) error {
+	// IG census reads run outside c.mu (BindStarting takes it within the
+	// start gate's work deadline): the round asked for by the last
+	// reconciles first, then, when this pass asked for one it had no read
+	// for (a binding that just moved toward Strict), that read and one more
+	// reconcile.
+	// Both passes count each switch result once (switchReported).
+	c.readWantedCensuses(ctx, false)
+	err := c.refresh(ctx, snapshot)
+	c.mu.Lock()
+	missed := len(c.censusMissed) > 0
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.switchReported = nil
+		c.mu.Unlock()
+	}()
+	if !missed || !c.readWantedCensuses(ctx, true) {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.configError != nil {
+		return err // the pass above reported it; nothing to reconcile
+	}
+	c.lastError = c.reconcile(ctx)
+	return c.lastError
+}
+
+// refresh is Refresh's pass under c.mu: lists, bindings, reconcile.
+func (c *Controller) refresh(ctx context.Context, snapshot func(context.Context, func(Binding) bool) ([]Binding, error)) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.switchReported = map[string]bool{}
 	configuration, err := c.loadConfiguration(ctx)
 	if err != nil {
 		c.configurationVersions.Store(nil)

@@ -602,12 +602,20 @@ func (s *Service) newNRIGate(syncer nriSyncer, procRoot string) *nriGate {
 // podFacts is the classification's view of a pod: init, regular and
 // ephemeral containers, by kind.
 func podFacts(pod *corev1.Pod, namespaceLabels map[string]string) sandboxpolicy.PodFacts {
-	f := sandboxpolicy.PodFacts{UID: pod.UID, Labels: pod.Labels, Annotations: pod.Annotations, NamespaceLabels: namespaceLabels}
+	f := sandboxpolicy.PodFacts{UID: pod.UID, Labels: pod.Labels, Annotations: pod.Annotations, NamespaceLabels: namespaceLabels, RestartNever: pod.Spec.RestartPolicy == corev1.RestartPolicyNever}
+	// A container's own restartPolicy overrides the pod's (a sidecar init
+	// container: Always).
+	restart := func(c corev1.Container) string {
+		if c.RestartPolicy == nil {
+			return ""
+		}
+		return string(*c.RestartPolicy)
+	}
 	for _, c := range pod.Spec.InitContainers {
-		f.Containers = append(f.Containers, sandboxpolicy.PodContainer{Name: c.Name, Kind: "init"})
+		f.Containers = append(f.Containers, sandboxpolicy.PodContainer{Name: c.Name, Kind: "init", RestartPolicy: restart(c)})
 	}
 	for _, c := range pod.Spec.Containers {
-		f.Containers = append(f.Containers, sandboxpolicy.PodContainer{Name: c.Name, Kind: "regular"})
+		f.Containers = append(f.Containers, sandboxpolicy.PodContainer{Name: c.Name, Kind: "regular", RestartPolicy: restart(c)})
 	}
 	for _, c := range pod.Spec.EphemeralContainers {
 		f.Containers = append(f.Containers, sandboxpolicy.PodContainer{Name: c.Name, Kind: "ephemeral"})

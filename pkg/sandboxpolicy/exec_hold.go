@@ -179,7 +179,7 @@ func withHeld(key string, b preparedExecBinding, h execHold) preparedExecBinding
 // route without ever classifying or publishing that policy's exec
 // (holdWithdraw), and from then on exec is terminal for the binding
 // (execTerminal). Callers hold c.mu.
-func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) preparedExecBinding {
+func (c *Controller) holdExec(ctx context.Context, key string, b preparedExecBinding, now time.Time) preparedExecBinding {
 	h, has := c.execHolds[key]
 	newExec := execPolicies(b.plan)
 	if has && h.end != execHoldActive {
@@ -205,6 +205,25 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 	}
 	binding := c.bindings[key]
 	if has {
+		if sw := c.execSwitches[key]; len(newExec) > 0 && sw.toStrict && sw.unknown && !sw.ended && auditToStrict(!h.strict, h.rootRole, b.plan) {
+			// The held Audit route's switch to Strict has an unknown
+			// outcome: resume it with the Strict plan (markClassChange),
+			// with no census (IG has no committed route to read while it
+			// is pending), also past the deadline (the publication is in
+			// flight; its outcome decides), for at most one more grace.
+			// The hold ends when it commits.
+			if now.Before(h.until.Add(c.options.ExecHoldGrace)) {
+				b.held, b.holdRestore = &h, true
+				return b
+			}
+			// Still unknown one grace past the deadline: the switch ends
+			// unknown (RestartRequired, no claim either way, never
+			// resumed), and the hold expires below and is withdrawn, as
+			// any other hold past its deadline.
+			sw.ended = true
+			c.execSwitches[key] = sw
+			logger.L().Warning("sandbox policy: exec switch to Strict of a held binding still has an unknown outcome one grace past the hold's deadline; ending it, exec coverage is confirmed again when the container restarts", helpers.String("pod", binding.Namespace+"/"+binding.PodName), helpers.String("container", binding.ContainerName))
+		}
 		if len(newExec) > 0 {
 			if !ExecPlanAuditOnly(Plan{Policies: newExec}) == h.strict && now.Before(h.until) {
 				// Published on the live route; the hold ends when it commits.
@@ -229,13 +248,44 @@ func (c *Controller) holdExec(key string, b preparedExecBinding, now time.Time) 
 				b.held, b.holdRestore = &h, true
 				return b
 			}
+			if now.Before(h.until) && auditToStrict(!h.strict, h.rootRole, b.plan) && c.execStrictSwitchSupported() {
+				// A held Audit route with a Strict policy back (DESIGN 6.2,
+				// Q12): switched in place when IG's census reads it
+				// eligible (markClassChange sets the intent); otherwise the
+				// allow-all Audit hold stays and the switch is retried at
+				// each refresh until the hold's deadline, then the
+				// ExecHoldExpired path.
+				census, err := c.strictCensus(ctx, key, newExec[0].Identity.UID)
+				if b.err == nil && b.hasOld && err == nil && census.Eligible() {
+					b.held, b.holdRestore = &h, true
+					return b
+				}
+				b.plan = withoutExec(b.plan)
+				b = withHeld(key, b, h)
+				if b.err == nil && b.hasOld {
+					// The hold's plan has no switch to count later.
+					c.reportCensusRefusal(key, census, err)
+				}
+				if b.err == nil && b.hasOld && censusUnread(census, err) {
+					// No history read: not eligible this refresh only.
+					b.holdRefusal = execHistoryUnreadState(routeHeld)
+				} else if b.err == nil && b.hasOld {
+					b.holdRefusal = &execModeSwitchState{reason: ExecModeSwitchRestartRequired, toStrict: true, census: census, route: routeHeld}
+				} else {
+					b.holdRefusal = errExecHoldSwitchWaits(binding, h)
+				}
+				return b
+			}
 			h.end = execHoldExpired
-			if !ExecPlanAuditOnly(Plan{Policies: newExec}) != h.strict {
+			// A Strict policy back over a held Audit route that this node
+			// could switch ends at the deadline as expired (Q12): the class
+			// was not what stopped it.
+			if !ExecPlanAuditOnly(Plan{Policies: newExec}) != h.strict && !(auditToStrict(!h.strict, h.rootRole, b.plan) && c.execStrictSwitchSupported()) {
 				h.end = execHoldModeChanged
 			}
 			c.execHolds[key] = h
 			logger.L().Warning("sandbox policy: exec policy back after its hold ended or in the other class; withdrawing the held exec binding, exec coverage returns when the container restarts", helpers.String("pod", binding.Namespace+"/"+binding.PodName), helpers.String("container", binding.ContainerName), helpers.String("heldClass", h.class()))
-			return c.holdExec(key, b, now)
+			return c.holdExec(ctx, key, b, now)
 		}
 		if !now.Before(h.until) {
 			h.end = execHoldExpired
@@ -490,6 +540,7 @@ func (c *Controller) withdrawHeldExec(ctx context.Context, key string, old insta
 	// pending in the SectionBackend, which retries it (RetryExecCleanups).
 	old.plan = withoutExec(old.plan)
 	old.execSplit, old.execPolicies = false, nil
+	old.execRoute, old.execRevision = 0, ""
 	if len(old.plan.Policies) == 0 {
 		delete(c.active, key)
 	} else {

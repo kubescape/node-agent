@@ -22,8 +22,14 @@ type invWorld struct {
 	routes *igRoutes
 	sr     *switchRoutes
 	fence  *switchFence // nil: no exec restart fence
-	writer *fakeWriter
-	uids   []string
+	// strict: the Audit to Strict fence fake (R1: no rollback or release
+	// while a switch to Strict is unknown); nil without one.
+	strict *strictFence
+	// releaseLost: the world set a lost release (execSwitch.releaseLost):
+	// until its rollback state clears, the status never says released.
+	releaseLost bool
+	writer      *fakeWriter
+	uids        []string
 	// denyAll: the fence keeps the child Strict over no route of this
 	// agent, so it denies every exec (R7: the most serious claim).
 	denyAll bool
@@ -42,6 +48,11 @@ type invWorld struct {
 	terminalUnknown bool
 	// client: the policy store (cells that edit a policy mid-way).
 	client *fake.FakeDynamicClient
+	// adopted, adoptedRoutes: an Audit route over a previous agent's Strict
+	// child (adoption-time release). R1: while its publication is pending,
+	// the fence step (attest, refence, release) never runs.
+	adopted       *adoptedFence
+	adoptedRoutes *pendingRoutes
 }
 
 // mayBeAudit: the route may be Audit over a Strict child (the fence's R1
@@ -584,12 +595,194 @@ func TestInvariants(t *testing.T) {
 		{"restart/exec only", func(t *testing.T) *invWorld { w := invRestart(t, false); refresh(t, w); return w }},
 		{"restart/exec and network", func(t *testing.T) *invWorld { w := invRestart(t, true); refresh(t, w); return w }},
 	}
+	// Toward Strict (SUB-10616): an Audit route edited to Strict.
+	toStrict := func(setup func(s *strictCase), refreshes int) func(t *testing.T) *invWorld {
+		return func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			setup(s)
+			for range refreshes {
+				refresh(t, w)
+			}
+			return w
+		}
+	}
+	cells = append(cells, []struct {
+		name string
+		run  func(t *testing.T) *invWorld
+	}{
+		{"to strict/committed", toStrict(func(*strictCase) {}, 1)},
+		{"to strict/ineligible", toStrict(func(s *strictCase) { s.routes.census = ExecStrictCensus{Tainted: 1} }, 1)},
+		{"to strict/census unreadable", toStrict(func(s *strictCase) { s.routes.censusErr = errors.New("census failed") }, 1)},
+		{"to strict/tainted at publish", toStrict(func(s *strictCase) { s.routes.tainted = &ExecStrictCensus{Untracked: 1} }, 1)},
+		{"to strict/drain", toStrict(func(s *strictCase) { s.routes.drains = 1 }, 1)},
+		{"to strict/definite refusal", toStrict(func(s *strictCase) { s.routes.refuse = errors.New("no free policy object") }, 1)},
+		{"to strict/refusal, rollback failed", toStrict(func(s *strictCase) {
+			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 1
+		}, 1)},
+		// Review round 16 #2: a pending rollback, then the binding goes
+		// over the policy cap (no publication, no execSwitchOutcome): the
+		// rollback is still stated.
+		// Review round 18 #2: a rollback pending, then a later switch to
+		// Strict of unknown outcome, then an edit back to Audit: no
+		// rollback (weaken) nor release while unknown.
+		{"to strict/rollback pending, unknown, then an Audit edit", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			key := bindingKey(s.b)
+			f := &releaseFence{strictFence: s.fence, released: map[string]bool{}}
+			s.c.options.ExecFence = f
+			s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, unknown: true, rollbackPending: true, rollbackUnbound: true, rollbackCause: "unbound"}}
+			s.fence.strict[key] = true
+			// IG's Strict publication is still in flight.
+			s.routes.lastUnknown, s.routes.refuse = true, fmt.Errorf("publication 3 pending: %w", ErrPublicationPending)
+			updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			return w
+		}},
+		// Review round 19 #2: a lost release, then the plan is Audit again
+		// and its publication commits without the intent (strictwardOutcome
+		// drops the switch): the restored rollback keeps the lost release.
+		{"to strict/release lost, then an Audit commit", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			key := bindingKey(s.b)
+			s.c.options.ExecFence = &releaseFence{strictFence: s.fence, released: map[string]bool{}}
+			s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, execRollback: execRollback{rollbackPending: true, rollbackUnbound: true, released: true, releaseLost: true, rollbackCause: "unbound"}}}
+			// The fake fence lets the Audit publication commit (no
+			// keeps-Strict refusal), so strictwardOutcome drops the switch.
+			s.fence.strict[key] = false
+			w.releaseLost = true
+			updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			return w
+		}},
+		// Review round 21 #1: a pending rollback (unbound: deny-all), then a
+		// pre-publish census that reads no history (unstamped): the unread
+		// cause goes into the rollback state, never a last-good Audit part.
+		// Adoption-time release: a previous agent's Strict child under
+		// this agent's Audit publication of unknown outcome: no fence step
+		// (R1), no Audit route claimed, the release state never shown.
+		{"adopted/audit publication pending", func(t *testing.T) *invWorld {
+			c, routes, writer, client, _ := holdSetup(t, time.Minute, execPolicy("exec", api.ModeAudit))
+			pr := &pendingRoutes{switchRoutes: &switchRoutes{igRoutes: routes, supported: true}, pending: fmt.Errorf("full publication 1 requires finalization: %w", ErrPublicationPending)}
+			c.backend = pr
+			probe := &reconcileFenceProbe{backend: routes.fakeBackend, moveError: &ExecFenceAdoptedError{Released: true}}
+			// The fence admits the Audit publication over the adopted child
+			// (beforeReplace) and refuses its refence (refusesRefence).
+			f := &adoptedFence{switchFence: &switchFence{reconcileFenceProbe: probe, weaken: true, strict: map[string]bool{}}}
+			c.options.ExecFence = f
+			f.adopted = map[string]bool{bindingKey(binding()): true}
+			w := &invWorld{c: c, routes: routes, sr: pr.switchRoutes, fence: f.switchFence, writer: writer, uids: []string{"exec"}, client: client, adopted: f, adoptedRoutes: pr}
+			f.refusesRefence = func(string) bool { return true }
+			_ = c.Refresh(t.Context(), discover(binding()))
+			_ = c.Refresh(t.Context(), discover(binding()))
+			return w
+		}},
+		{"to strict/rollback pending, then an unstamped census", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			key := bindingKey(s.b)
+			s.c.execSwitches = map[string]execSwitch{key: {toStrict: true, execRollback: execRollback{rollbackPending: true, rollbackUnbound: true, rollbackCause: "unbound"}}}
+			s.fence.strict[key] = true
+			s.fence.rollbackFails, s.fence.rollbackErr = 100, fmt.Errorf("%w: route not protected", ErrExecFenceChildUnbound)
+			s.routes.census = ExecStrictCensus{Unstamped: true}
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			return w
+		}},
+		{"to strict/rollback pending then over the policy cap", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 100
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			for i := range MaxPoliciesPerBinding {
+				name := fmt.Sprintf("extra-%d", i)
+				createPolicy(t, s.client, execPolicy(name, api.ModeAudit), types.UID("uid-"+name))
+			}
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			return w
+		}},
+		{"to strict/unknown then keeps-Audit at the resume", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			s.routes.refuse = &ExecKeepsAuditError{Err: errors.New("child refenced")}
+			_ = w.c.Refresh(t.Context(), discover(binding()))
+			return w
+		}},
+		{"to strict/strengthened then terminal", toStrict(func(s *strictCase) {
+			s.routes.refuse, s.fence.rollbackFails = &ExecBindingTerminalError{Err: errors.New("route withdrawn")}, 100
+		}, 2)},
+		{"to strict/uncommitted, rollback failed", toStrict(func(s *strictCase) {
+			s.routes.uncommitted, s.fence.rollbackFails = true, 10
+		}, 2)},
+		{"to strict/rollback failed then retried", toStrict(func(s *strictCase) {
+			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 1
+		}, 2)},
+		{"to strict/unknown", toStrict(func(s *strictCase) {
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+		}, 1)},
+		{"to strict/latched", toStrict(func(s *strictCase) { s.routes.unknown = true }, 2)},
+		{"to strict/unsupported fence", toStrict(func(s *strictCase) { s.fence.strengthen = false }, 1)},
+		{"to strict/pending, then resumed", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			refresh(t, w)
+			checkInvariants(t, w)
+			s.routes.refuse = nil
+			refresh(t, w)
+			return w
+		}},
+		{"to strict/pending, then edited back to Audit", func(t *testing.T) *invWorld {
+			w, s := invStrict(t)
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+			refresh(t, w)
+			updatePolicy(t, s.client, execPolicy("exec", api.ModeAudit))
+			refresh(t, w)
+			return w
+		}},
+		{"to strict/rollback failed, then ineligible", func(t *testing.T) *invWorld {
+			// Review round 3: the census reads Audit history while the
+			// rollback is still pending (the child Strict over the Audit
+			// route): no claim of a kept last-good Audit route.
+			w, s := invStrict(t)
+			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 10
+			refresh(t, w)
+			checkInvariants(t, w)
+			s.routes.refuse, s.routes.census = nil, ExecStrictCensus{Tainted: 1}
+			refresh(t, w)
+			return w
+		}},
+		{"to strict/rollback failed, then a second Strict exec policy", func(t *testing.T) *invWorld {
+			// Review round 4: no markStrictward (two exec policies), the
+			// fence still refuses as keeps-Audit while the rollback is
+			// pending: no kept Audit claim.
+			w, s := invStrict(t)
+			s.routes.refuse, s.fence.rollbackFails = errors.New("no free policy object"), 10
+			refresh(t, w)
+			checkInvariants(t, w)
+			s.routes.refuse = nil
+			createPolicy(t, s.client, execPolicy("exec-2", api.ModeEnforce), "uid-exec-2")
+			w.uids = append(w.uids, "uid-exec-2")
+			refresh(t, w)
+			return w
+		}},
+		{"to strict/pending twice", toStrict(func(s *strictCase) {
+			s.routes.refuse = fmt.Errorf("publication 2 pending: %w", ErrPublicationPending)
+		}, 2)},
+	}...)
 	for _, cell := range cells {
 		t.Run(cell.name, func(t *testing.T) {
 			w := cell.run(t)
 			checkInvariants(t, w)
 		})
 	}
+}
+
+// invStrict is strictSetup as an invWorld (one Audit exec policy, edited to
+// Strict, not refreshed yet).
+func invStrict(t *testing.T) (*invWorld, *strictCase) {
+	s := strictSetup(t)
+	w := &invWorld{c: s.c, routes: s.routes.igRoutes, sr: s.routes.switchRoutes, fence: s.fence.switchFence, writer: s.writer, uids: []string{"exec"}, client: s.client, strict: s.fence}
+	w.watchRefences()
+	return w, s
 }
 
 // invHeld deletes the Strict policy of a running container (the allow-all
@@ -621,6 +814,35 @@ func invHeld(t *testing.T, drain bool) *invWorld {
 }
 
 func checkInvariants(t *testing.T, w *invWorld) {
+	// Review round 21 #1: never a last-good Audit claim next to the
+	// deny-all wording.
+	for _, uid := range w.uids {
+		if r := w.writer.reports[uid]; r != nil && len(r.Status.Conditions) > 0 {
+			msg := r.Status.Conditions[0].Message + " " + r.Status.Error // a cut part is in the error
+			if strings.Contains(msg, "last-good Audit exec policy enforced") && strings.Contains(msg, "every exec in it is denied now") {
+				t.Errorf("R4: %s claims the last-good Audit route next to every exec denied: %q", uid, msg)
+			}
+		}
+	}
+	// R1: no weaken (a rollback) or release of the strengthened child
+	// while a switch to Strict has an unknown outcome (IG may commit
+	// Strict on the route).
+	if w.adopted != nil && w.adoptedRoutes.pending != nil && (len(w.adopted.lastMove) > 0 || w.adopted.releases > 0) {
+		t.Errorf("R1: the adopted child's fence step ran (moves %v, releases %d) while its Audit publication was pending", w.adopted.lastMove, w.adopted.releases)
+	}
+	if w.adopted != nil && w.adoptedRoutes.pending != nil {
+		// R7: the kept Strict child denies every exec: said, never Ready,
+		// never the Audit route claimed.
+		for _, uid := range w.uids {
+			ready := w.writer.reports[uid].Status.Conditions[0]
+			if ready.Status == metav1.ConditionTrue || !strings.Contains(ready.Message, "every exec in it is denied") || strings.Contains(ready.Message, "Audit exec policy enforced") {
+				t.Errorf("R7: %s keeps a previous agent's Strict child, status %s %q", uid, ready.Reason, ready.Message)
+			}
+		}
+	}
+	if w.strict != nil && w.strict.whileUnknown > 0 {
+		t.Errorf("R1: %d rollbacks or releases asked while a switch to Strict had an unknown outcome", w.strict.whileUnknown)
+	}
 	t.Helper()
 	key := bindingKey(binding())
 	inst, installed := w.c.active[key]
@@ -669,6 +891,45 @@ func checkInvariants(t *testing.T, w *invWorld) {
 				t.Errorf("R4: %s claims Strict with route %q, held %v, unknown %v, unconfirmed %v: %q", uid, w.routes.class[key], held, sw.unknown, unconfirmed, msg)
 			}
 		}
+		// R3/R4, Audit side, toward Strict: a last-good Audit claim only for
+		// a confirmed Audit route the fence does not keep Strict (rollback).
+		// Every wording: "... enforced", "keeps its ...", "keep their ...
+		// policy" and "... policies".
+		if strings.Contains(msg, "last-good Audit exec polic") {
+			if w.routes.class[key] != "audit" || sw.unknown || sw.rollbackPending || unconfirmed {
+				t.Errorf("R4: %s claims the last-good Audit route with route %q, unknown %v, rollback pending %v, unconfirmed %v: %q", uid, w.routes.class[key], sw.unknown, sw.rollbackPending, unconfirmed, msg)
+			}
+		}
+		rollbackTail := execSwitchRollbackTail
+		if sw.rollbackUnbound {
+			rollbackTail = execSwitchRollbackUnboundTail
+		}
+		if sw.rollbackEnded {
+			rollbackTail = execSwitchRollbackEndedMessage
+		}
+		if sw.released {
+			rollbackTail = "pending republish"
+		}
+		if sw.releaseLost {
+			rollbackTail = "no longer Audit"
+		}
+		// Review round 17 #3: an Audit to Strict state with no confirmed
+		// last-good Audit route (a pending rollback, an unknown outcome)
+		// never comes with the generic "retaining existing last-good" head.
+		if sw.toStrict && (sw.rollbackPending || sw.unknown) && strings.Contains(msg, retainingLastGoodClause) {
+			t.Errorf("R4: %s claims retained last-good bindings with rollback pending %v, unknown %v: %q", uid, sw.rollbackPending, sw.unknown, msg)
+		}
+		if sw.unknown {
+			rollbackTail = "outcome is unknown" // a pending rollback waits: stated with the unknown wording
+		}
+		// Review round 19 #2: a lost release is never stated as released
+		// (no exec denied) again until the rollback state clears.
+		if (sw.releaseLost || w.releaseLost && sw.rollbackPending) && (strings.Contains(msg, "no exec in it is denied") || !strings.Contains(msg, "no longer Audit")) {
+			t.Errorf("R7: %s release lost (the child may deny every exec) but the status says otherwise: %q", uid, msg)
+		}
+		if sw.rollbackPending && (ready.Status == metav1.ConditionTrue || !strings.Contains(msg, rollbackTail)) {
+			t.Errorf("R7: %s rollback pending (child Strict) but the status does not say so: %s %q", uid, ready.Status, msg)
+		}
 		// R4, Audit side: no last-good Audit claim while the outcome is
 		// unknown (IG may run Strict).
 		if sw.unknown && strings.Contains(msg, "keeps its last-good Audit exec policy") {
@@ -709,7 +970,7 @@ func checkInvariants(t *testing.T, w *invWorld) {
 	// State: a route that runs Audit while the fence keeps the child Strict
 	// stays driven by the switch (its weaken is retried), and the switch
 	// claims an unknown outcome only while the engine's last outcome is.
-	if w.fence != nil && w.routes.class[key] == "audit" && w.fence.strict[key] && !sw.mayBeAudit() {
+	if w.fence != nil && w.routes.class[key] == "audit" && w.fence.strict[key] && !sw.mayBeAudit() && !sw.rollbackPending {
 		t.Errorf("state: route Audit, fence child Strict, no switch state left to weaken it")
 	}
 	if _, has := w.c.execSwitches[key]; has && w.terminal {

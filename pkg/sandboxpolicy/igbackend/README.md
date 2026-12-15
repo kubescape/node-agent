@@ -59,9 +59,10 @@ number of times. The binding's route scope (its registration's scope cookie) is
 recorded before anything is staged. A revision IG proves not committed
 (`fullruntime.ErrSharedRevisionNotCommitted`: its route read back at the
 expected generation, or a publish that never ran) is a definite refusal:
-nothing stays pending. IG does not mark a revision whose context ends before
-the publish (a wait for the slot or stage lock, or its own stage): that is an
-error IG does not classify. A publication whose outcome is unknown
+nothing stays pending. IG does not mark a revision that ends while it waits for
+the slot or stage lock, whose stage fails, or whose context ends while it waits
+for a drain: that is an error IG does not classify. A drain timeout is not one:
+`fullruntime.ErrSharedRevisionDraining` is a definite refusal. A publication whose outcome is unknown
 (`fullruntime.ErrSharedPublishUnknown`, or an error IG does not classify)
 stays pending with its staging (Resume republishes it, AbortPending discards
 it); after a revision's `ErrSharedPublishUnknown` IG makes the session
@@ -104,3 +105,28 @@ fail-closed, fact and verdict-loss witnesses into node conditions (Degraded
 never makes Ready False, D2); a Ready product node keeps the controller's Ready
 condition. The integration status writer applies it to every node status when
 the shared engine is selected.
+
+### Live class change
+
+A revision with the switch intent (`Plan.ExecClassChange`) whose exec class
+differs from the class the instance froze asks IG for the class change
+(`AllowClassChange`) only when the product object supports it and the fence's
+class-change guard kept the handover, in both directions. Toward Strict,
+`FullBackend.ExecStrictEligibility` reads IG's census of the live Audit route
+(`BindingSession.ClassChangeEligibility`) as a `sandboxpolicy.ExecStrictCensus`:
+IG's tainted, quarantined and unreadable tasks are summed as live Audit
+history, with the untracked tasks, IG's sticky history (root or mount change, mapping-gate would-deny, unevaluated birth), and an
+unstamped census; a census that disagrees with IG's own verdict is reported
+unstamped (never eligible). A history IG cannot read
+(`fullruntime.ErrSharedClassChangeUnstamped`) is an error of that read, and at
+the commit of a fresh publication an `ExecModeSwitchTaintedError` with only
+`Unstamped` set when IG also proves the revision not committed (on a resume the
+earlier publication stays pending, as below). IG's census refusal at the commit
+(`fullruntime.ErrSharedClassChangeTainted`) on a fresh publication is a
+definite refusal: `sandboxpolicy.ExecModeSwitchTaintedError` with the counts,
+nothing pending, the last-good Audit route kept. On a resume of a publication
+whose outcome is unknown it keeps that publication pending and is reported as
+`sandboxpolicy.ErrPublicationPending`. A kernel refusal (`Kernel` set: the
+taint token moved after the census) sets `ExecStrictCensus.KernelMoved`, since
+its counts are the census that passed. `FullBackend.AttestCommittedAuditGeneration` attests
+the committed Audit route for the fence's rollback of a strengthened child.

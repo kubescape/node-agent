@@ -64,6 +64,12 @@ func classifyOne(t *testing.T, c *Controller, pod NRIPod, facts PodFacts) PodCla
 	return c.ClassifyPod(context.Background(), ClassifyRequest{Pod: pod}, pods.source())
 }
 
+func classifyContainer(t *testing.T, c *Controller, pod NRIPod, facts PodFacts, container string) PodClassification {
+	t.Helper()
+	pods := newFakePods(map[string]PodFacts{pod.Namespace + "/" + pod.Name: facts})
+	return c.ClassifyPod(context.Background(), ClassifyRequest{Pod: pod, Container: container}, pods.source())
+}
+
 func syncedController(t *testing.T, objects ...runtime.Object) *Controller {
 	t.Helper()
 	c, _, _, _ := setup(t, objects...)
@@ -904,6 +910,71 @@ func TestClassifyAuditPolicyWithEnforceOverrideIsStrict(t *testing.T) {
 	got := classifyOne(t, syncedController(t, audit("a", auditRule), audit("b", privAudit)), pod, facts)
 	if got.Class != PodSelected || got.Strict || got.Sections[SectionPrivilege].Strict {
 		t.Fatalf("audit overrides: %+v", got)
+	}
+}
+
+// ExecStrict is the exec class only: another section's enforce (a network
+// policy, an enforce override of privilege) leaves an Audit exec plan
+// Audit, while the pod-wide Strict follows it (SUB-10616 review round 2).
+func TestClassifyExecStrict(t *testing.T) {
+	pod, facts := testPod("ns", "pod")
+	mode := func(name string, m api.PolicyMode, spec api.PolicySpec) *api.SandboxPolicy {
+		p := policy(name, "ns")
+		p.Spec.PolicySpec = spec
+		p.Spec.Mode = m
+		return p
+	}
+	execRule := execSpec()
+	execRule.Exec.Rules[0].Action, execRule.Exec.Rules[0].Mode = api.ActionDeny, api.RuleEnforce
+	priv := api.PolicySpec{Containers: []string{"*"}, Privilege: privilegeSection(api.ActionAllow)}
+	priv.Privilege.Rules[0].Mode = api.RuleEnforce
+	facts.Containers = append(facts.Containers, PodContainer{Name: "side", Kind: "regular"})
+	sideSpec := execSpec()
+	sideSpec.Containers = []string{"side"}
+	sibling := mode("s", api.ModeEnforce, sideSpec)
+	for _, tc := range []struct {
+		name               string
+		policies           []runtime.Object
+		strict, execStrict bool
+	}{
+		{"audit exec", []runtime.Object{mode("e", api.ModeAudit, execSpec())}, false, false},
+		{"enforce exec", []runtime.Object{mode("e", api.ModeEnforce, execSpec())}, true, true},
+		{"audit exec, enforce exec rule", []runtime.Object{mode("e", api.ModeAudit, execRule)}, true, true},
+		{"audit exec, enforce network", []runtime.Object{mode("e", api.ModeAudit, execSpec()), mode("n", api.ModeEnforce, netSpec(api.ActionDeny))}, true, false},
+		{"audit exec, enforce privilege override", []runtime.Object{mode("e", api.ModeAudit, execSpec()), mode("p", api.ModeAudit, priv)}, true, false},
+		{"enforce network, no exec", []runtime.Object{mode("n", api.ModeEnforce, netSpec(api.ActionDeny))}, true, false},
+		// Round 3: a sibling container's enforce exec policy is not this
+		// container's exec class.
+		{"audit exec, sibling enforce exec", []runtime.Object{mode("e", api.ModeAudit, execSpec()), sibling}, true, false},
+	} {
+		got := classifyContainer(t, syncedController(t, tc.policies...), pod, facts, "app")
+		if got.Class != PodSelected || got.Strict != tc.strict || got.ContainerExecStrict != tc.execStrict {
+			t.Errorf("%s: Strict %v ContainerExecStrict %v, want %v %v: %+v", tc.name, got.Strict, got.ContainerExecStrict, tc.strict, tc.execStrict, got)
+		}
+	}
+}
+
+// StartRetried: kubelet retries a refused start of the request's container
+// unless it is ephemeral or the pod's restartPolicy is Never (a sidecar init
+// container is restarted anyway). Review round 6.
+func TestClassifyStartRetried(t *testing.T) {
+	pod, facts := testPod("ns", "pod")
+	facts.Containers = append(facts.Containers, PodContainer{Name: "debug", Kind: "ephemeral"}, PodContainer{Name: "init", Kind: "init"}, PodContainer{Name: "side", Kind: "init", RestartPolicy: "Always"},
+		// Review round 12: a container's own restartPolicy overrides the pod's.
+		PodContainer{Name: "app-never", Kind: "regular", RestartPolicy: "Never"}, PodContainer{Name: "app-onfailure", Kind: "regular", RestartPolicy: "OnFailure"}, PodContainer{Name: "app-always", Kind: "regular", RestartPolicy: "Always"}, PodContainer{Name: "init-never", Kind: "init", RestartPolicy: "Never"})
+	c := syncedController(t, policy("p", "ns"))
+	for _, tc := range []struct {
+		container string
+		never     bool
+		want      bool
+	}{
+		{"app", false, true}, {"app", true, false}, {"debug", false, false}, {"init", false, true}, {"init", true, false}, {"side", true, true},
+		{"app-never", false, false}, {"app-onfailure", true, true}, {"app-always", true, true}, {"init-never", false, false},
+	} {
+		facts.RestartNever = tc.never
+		if got := classifyContainer(t, c, pod, facts, tc.container); got.Class != PodSelected || got.StartRetried != tc.want {
+			t.Errorf("%s, restartPolicy Never %v: StartRetried %v, want %v (%+v)", tc.container, tc.never, got.StartRetried, tc.want, got)
+		}
 	}
 }
 

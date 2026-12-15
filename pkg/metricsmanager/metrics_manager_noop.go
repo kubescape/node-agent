@@ -68,3 +68,4 @@ func (m *MetricsNoop) SetSandboxPolicyStartGateState(_ string, _ bool)          
 func (m *MetricsNoop) ReportSandboxPolicyStartGateDisconnects(_ uint64)                   {}
 func (m *MetricsNoop) ReportSandboxPolicyExecModeSwitch(_, _ string)                      {}
 func (m *MetricsNoop) ReportSandboxPolicyExecModeSwitchDrain(_ float64)                   {}
+func (m *MetricsNoop) ReportSandboxPolicyExecModeSwitchIneligible(_, _ int)               {}

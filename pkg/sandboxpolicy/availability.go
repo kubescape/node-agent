@@ -124,7 +124,13 @@ const execCoverageEndedMessage = "exec coverage ended for this container; it ret
 type ExecBindingTerminalError struct {
 	Audit bool
 	Err   error
+	// denied: the exec fence left the container's child Strict and bound to
+	// no route (replaceExec refenced it), so it denies every exec.
+	denied bool
 }
+
+// execTerminalDeniedMessage: ExecBindingTerminalError.denied (count).
+const execTerminalDeniedMessage = "IG no longer accepts an exec policy for %d running container(s): the exec restart fence denies every exec in them until they restart"
 
 func (e *ExecBindingTerminalError) Error() string {
 	if e.Audit {
@@ -173,4 +179,30 @@ func unavailableReason(err error) (string, string, bool) {
 		return ExecBindingTerminal, execCoverageEndedMessage, true
 	}
 	return "", "", false
+}
+
+// countTerminalDenied counts the distinct denied ExecBindingTerminalErrors
+// in err (a policy's failures joined over all its bindings).
+func countTerminalDenied(err error) int {
+	seen := map[*ExecBindingTerminalError]bool{}
+	var walk func(error)
+	walk = func(e error) {
+		switch u := e.(type) {
+		case nil:
+			return
+		case *ExecBindingTerminalError:
+			if u.denied {
+				seen[u] = true
+			}
+			return
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				walk(inner)
+			}
+			return
+		}
+		walk(errors.Unwrap(e))
+	}
+	walk(err)
+	return len(seen)
 }

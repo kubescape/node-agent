@@ -184,6 +184,19 @@ type PodClassification struct {
 	Sections map[string]SectionPlan
 	// Exec: a selecting policy has exec rules (an exec section or sources).
 	Exec bool
+	// ContainerExecStrict: a policy with exec rules that selects the
+	// request's container (ClassifyRequest.Container) is Strict for exec
+	// (enforce mode, or an exec rule or default overridden to enforce), as
+	// ExecPlanAuditOnly classes the exec plan. Unlike Strict it ignores the
+	// other sections and the pod's other containers: the start gate's
+	// Audit to Strict check reads it. False with no request container.
+	ContainerExecStrict bool
+	// StartRetried: kubelet retries a refused start of the request's
+	// container: it is not ephemeral, and its restartPolicy is not Never
+	// (the container's own policy when set, else the pod's; a
+	// container-level Never counts even with restartPolicyRules). False
+	// with no request container.
+	StartRetried bool
 	// Strict: a selecting policy is gate-Strict (gateStrict): an enforce
 	// policy other than an http-only one, or an Audit policy that overrides
 	// a rule or default of a section other than http to enforce.
@@ -234,6 +247,10 @@ type NRIPod struct {
 type PodContainer struct {
 	Name string
 	Kind string
+	// RestartPolicy: the container's own restartPolicy (Always, OnFailure
+	// or Never; empty when unset), which overrides the pod's. Always on an
+	// init container makes it a sidecar.
+	RestartPolicy string
 }
 
 // PodFacts is the API view of a pod and its namespace.
@@ -243,6 +260,9 @@ type PodFacts struct {
 	Annotations     map[string]string
 	Containers      []PodContainer
 	NamespaceLabels map[string]string
+	// RestartNever: the pod's restartPolicy is Never (kubelet does not
+	// retry a failed container start).
+	RestartNever bool
 }
 
 // PodSource gives ClassifyPod its inputs besides the snapshot.
@@ -490,6 +510,18 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 		return unknown("container %s is not in the pod spec", req.Container)
 	}
 	out := PodClassification{Class: PodSelected, Seq: seq, LabelsDigest: LabelsDigest(facts.Labels, facts.NamespaceLabels)}
+	for _, pc := range facts.Containers {
+		if req.Container != "" && pc.Name == req.Container {
+			// The container's policy overrides the pod's. A container-level
+			// Never is not retried even with restartPolicyRules: a refused
+			// start has no exit code a rule is sure to match.
+			never := facts.RestartNever
+			if pc.RestartPolicy != "" {
+				never = pc.RestartPolicy == "Never"
+			}
+			out.StartRetried = pc.Kind != "ephemeral" && !never
+		}
+	}
 	selecting := map[types.UID]PolicyIdentity{}
 	// specs holds the spec of each policy selecting a container.
 	specs := map[types.UID]api.PolicySpec{}
@@ -522,6 +554,9 @@ func classify(snap *classifySnap, req ClassifyRequest, facts PodFacts, seq Seq) 
 			specs[p.identity.UID] = p.spec
 			out.Strict = out.Strict || p.gateStrict()
 			out.Exec = out.Exec || p.hasExec()
+			if pc.Name == req.Container && p.execStrict() {
+				out.ContainerExecStrict = true
+			}
 			// Before sources: a source must not hide a known class error.
 			if err := policyClassError(p, snap.classErrors); err != nil {
 				return unknown("policy %s/%s: class error: %v", p.identity.Namespace, p.identity.Name, err)
@@ -721,6 +756,17 @@ func (p desiredPolicy) gateStrict() bool {
 		})
 	}
 	return false
+}
+
+// execStrict reports whether p makes its containers' exec class Strict:
+// it has exec rules and is enforce, or Audit with an exec rule or default
+// overridden to enforce. A policy that failed to decode is Strict
+// (fail-closed, as hasExec).
+func (p desiredPolicy) execStrict() bool {
+	if !p.hasExec() {
+		return false
+	}
+	return p.err != nil || p.spec.Mode == api.ModeEnforce || enforceOverride(p.spec, sectionExec)
 }
 
 // gateClass is p's start-gate class for status writers (WithPolicyGate). A

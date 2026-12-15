@@ -724,7 +724,11 @@ type sharedInstance struct {
 	// unknown (PublishCompiled failed other than stale): its route staging
 	// pendingRoute is kept, so events the kernel may already produce still
 	// decode, until Resume republishes it or AbortPending discards it.
-	pending        uint64
+	pending uint64
+	// stickyCensus: a census read with IG's sticky history, which lasts
+	// the route incarnation's life: it never becomes eligible, so it is
+	// not read again (strictEligibility). Under mu.
+	stickyCensus   *sandboxpolicy.ExecStrictCensus
 	pendingRoute   uint64
 	pendingPlan    sandboxpolicy.Plan
 	pendingProgram *fullpolicy.KernelProgram
@@ -1098,16 +1102,16 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 	// enforceable.
 	wantGate := imageOnlyExec(input.Source)
 	input.ExecMap = fullruntime.SharedExecMap{Judge: wantGate}
-	// A Strict to Audit switch of the live route (the controller's intent,
-	// a capable product object, and the class IG froze is Strict): IG is
-	// asked to accept the class change. Without the intent or the
-	// capability IG refuses it as before (ErrSharedClassChange).
+	// A switch of the live route's class (the controller's intent, a
+	// capable product object, and a plan of the other class than the one
+	// IG froze): IG is asked to accept the class change. Without the
+	// intent or the capability IG refuses it as before
+	// (ErrSharedClassChange). Toward Strict (SUB-10616) IG runs its census
+	// inside the publish and may refuse with ErrSharedClassChangeTainted.
 	classChange := i.engine.classChange
 	switching := plan.ExecClassChange && classChange != nil && classChange.Supported() &&
-		sandboxpolicy.ExecPlanAuditOnly(plan) && !sandboxpolicy.ExecPlanAuditOnly(i.plan)
+		sandboxpolicy.ExecPlanAuditOnly(plan) != sandboxpolicy.ExecPlanAuditOnly(i.plan)
 	if switching {
-		// Never strictward (plan Audit-only, frozen class Strict), so IG never
-		// runs its census and ErrSharedClassChangeTainted cannot arrive.
 		classChange.Allow(&input)
 	}
 	// A resume republishes an unknown outcome: an attempt refused before its
@@ -1172,6 +1176,32 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 			// empty: nothing of this publication can commit later.
 			i.endLocked(compiled.Generation, err, plan)
 			return fullruntime.PublicationResult{}, terminalBindingError(err)
+		}
+		var tainted *fullruntime.SharedClassChangeTaintedError
+		if switching && errors.As(err, &tainted) {
+			// IG's census (or the kernel's taint token) refused the Audit to
+			// Strict switch before any commit of this attempt. A fresh
+			// publication: definite, nothing is pending, the last-good
+			// Audit route stays. A resume keeps the earlier unknown outcome
+			// (that publication may have committed Strict): the refusal is
+			// reported pending (ErrPublicationPending), never definite.
+			notCommitted(compiled.Generation)
+			if resuming {
+				return fullruntime.PublicationResult{}, fmt.Errorf("publication %d stays pending (its outcome is unknown) after the resume's class-change census refusal: %w: %w", priorPending, sandboxpolicy.ErrPublicationPending, err)
+			}
+			census := strictCensus(tainted.Census)
+			// The kernel's refusal carries the census that passed: the new
+			// Audit activity is the token's move, not in the counts.
+			census.KernelMoved = tainted.Kernel
+			return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchTaintedError{Census: census, Err: err}
+		}
+		if switching && !resuming && errors.Is(err, fullruntime.ErrSharedClassChangeUnstamped) && errors.Is(err, fullruntime.ErrSharedRevisionNotCommitted) {
+			// IG's census could not read the route's Audit history (its
+			// setns stash missed a call): refused with nothing published
+			// and the Audit route still in force. No history is claimed.
+			// A resume keeps the earlier unknown outcome (below).
+			notCommitted(compiled.Generation)
+			return fullruntime.PublicationResult{}, &sandboxpolicy.ExecModeSwitchTaintedError{Census: sandboxpolicy.ExecStrictCensus{Unstamped: true}, Err: err}
 		}
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
 		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))

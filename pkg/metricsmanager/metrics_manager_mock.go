@@ -178,6 +178,11 @@ func (m *MetricsMock) ReportSandboxPolicyExecModeSwitch(direction, result string
 	m.SandboxPolicyCounter.Set(key, m.SandboxPolicyCounter.Get(key)+1)
 }
 
+func (m *MetricsMock) ReportSandboxPolicyExecModeSwitchIneligible(ineligible, unknown int) {
+	m.SandboxPolicyCounter.Set("exec_mode_switch_ineligible", uint64(ineligible))
+	m.SandboxPolicyCounter.Set("exec_mode_switch_ineligible_unknown", uint64(unknown))
+}
+
 func (m *MetricsMock) ReportSandboxPolicyExecModeSwitchDrain(float64) {
 	m.SandboxPolicyCounter.Set("exec_mode_switch_drain", m.SandboxPolicyCounter.Get("exec_mode_switch_drain")+1)
 }

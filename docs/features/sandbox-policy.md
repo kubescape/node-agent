@@ -3,7 +3,7 @@
 The public service runs IG's shared CO-RE exec engine (the G020 shared node
 engine) on every kernel IG's probe-based admission accepts, with no path-only
 fallback and no other engine. The privilege, network and file sections use the
-same admission. Controller/watch/status behavior has client-backed regression
+same admission, without exec's `trace-target` check. Controller/watch/status behavior has client-backed regression
 tests. Admission is not a proof of hook ordering or verdict semantics on a
 kernel no suite ran on (see
 [What is and is not proved](#what-is-and-is-not-proved)). Private OTel export
@@ -680,7 +680,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   Under an Audit-only plan whose route IG latched as Audit it keeps the specific reason,
   `ExecContainerRootMoved` or `ExecUserNamespaceNotHost`, at the refusal and
   at every later refresh (in place of `ExecBindingTerminal`). An Audit to
-  Strict edit does not change the class of a route this agent published
+  Strict edit that the [live switch](#live-exec-mode-switch-audit-to-strict)
+  does not apply does not change the class of a route this agent published
   Audit: the fence child stays Audit (see the restart fence paragraph under
   [Operational facts](#operational-facts-and-what-is-unproven)), so after an
   Audit to Strict to Audit edit the binding keeps its Audit reason. While
@@ -709,6 +710,81 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   `ExecBindingCapacityExhausted` (the safe direction). Coverage returns when
   the container restarts (a new cgroup binds afresh); the binding is removed
   when the container ends.
+- **`ExecStrictEligible` (informational).** A policy (not `off`) edited
+  from Audit to Strict whose running containers on this node still run
+  their Audit route after the refresh gets this condition; it does not
+  change Ready, like `ExecBindingHeld`. It comes from IG's census of each
+  such binding ([Audit to Strict](#live-exec-mode-switch-audit-to-strict)),
+  read once per binding per refresh, and only for a binding whose policy
+  moved toward Strict: nothing is read for a policy that does not move.
+  False (`AuditHistory`): at least one binding has Audit history; the
+  message counts the bindings and sums the live tainted processes, the
+  untracked tasks and whether the route has lasting Audit history (IG's
+  sticky history), within 512 runes. Unknown (`CensusUnavailable`): a census could not be
+  read, or read no history (an unstamped census with nothing else
+  counted; gauge `unknown`, never ineligible). True (`NoAuditHistory`): every census read no history, and the
+  switch did not commit for another cause (a drain, a refusal). It is
+  never True on a failed census, nor for a container whose exec fence
+  child is not bound to its Audit route: the agent binds it first
+  (`ExecFenceManager.BindCommittedAudit`, after attesting the committed
+  Audit route; a previous agent's Strict child becomes Audit) and reports
+  Unknown with the cause while that fails. A binding whose last switch has
+  an unknown outcome is Unknown too (gauge `unknown`), whatever was read
+  before that switch. When IG's own census at the commit
+  refuses the switch, its counts replace the read made before the
+  publication (False, counted by the gauge as ineligible; an unstamped
+  census with nothing else counted is Unknown, gauge `unknown`), also for a reconcile between
+  refreshes: until the next refresh reads IG again, none reports the older
+  clean read or tries the switch again. A census with IG's sticky
+  history is read once per route incarnation and kept (it never becomes
+  eligible): later reads report the lasting history without live counts
+  ("live process counts not read again"), never a stale count. The reads run
+  outside the controller lock (a start-gate bind takes it within its work
+  deadline): at the start of each refresh, for the bindings the previous
+  reconciles asked for, all within one budget of an IG operation timeout
+  (5 s). The binding that has waited longest is read first: one that a
+  round skipped or cut short for the budget is ahead of those that had
+  their turn, so a census that hangs at every refresh delays the other
+  bindings but never keeps them from being read. While a binding only waits
+  for its turn (skipped or cut short, nothing else changed) its last read
+  stands when that read was not eligible: lasting history, which cannot
+  end, and also live-only history or a failed read. So its status, counter
+  and gauge do not change from one refresh to the next because another
+  binding's read hangs. Live history that ended meanwhile is therefore
+  still reported, with the counts of that last read, until the binding's
+  next turn (the switch waits for that read in any case). A last read that
+  was eligible is never kept: Unknown until the next turn. A read is used
+  only while the binding's identity (runtime, container ID, cgroup ID,
+  mount namespace, PID, pod UID), its committed exec route and the policy
+  are those it was read for; otherwise it is dropped. An exec edit, or a
+  withdrawal and republish of the same plan, is another route; a commit of
+  another section (network, for example) is not, so a policy with several
+  sections also switches in the refresh that sees the edit. A dropped read
+  uses up no turn, unless it spent the budget. A reconcile under the lock never reads IG: a binding with no
+  usable read is Unknown for that pass ("not read yet", no switch counted),
+  and the refresh then reads only the bindings that missed and reconciles
+  once more, so a census is read once per binding per refresh. A reconcile
+  between refreshes (a watch event) uses the read of the last refresh; IG
+  checks the history again at the commit. A read past the budget (with no
+  last read to keep, above), or one IG does not answer in time, is Unknown (`CensusUnavailable`, counted
+  `unknown`) and read again at the next refresh. A policy with no such binding (none
+  moved toward Strict, the switch committed, the node cannot switch, or
+  the binding ended) has no condition, so an earlier True is dropped at the
+  next status write. Every status written without a census of its own
+  (a configuration or binding discovery failure, the agent stopping, a
+  status rewrite, a new agent process) drops it too. The gauge
+  `node_agent.sandbox_policy.exec_mode_switch.ineligible_bindings` has the
+  label `census`: `ineligible` counts the bindings whose census read
+  history at the last refresh, `unknown` those whose census could not be
+  read (never counted as zero). Both keep their last counts through a
+  refresh until it writes the new ones (a scrape in between never reads a
+  false 0). A configuration or binding discovery failure reads no census:
+  every binding the last refresh counted that is still live is reported
+  `unknown` (`ineligible` 0), never a 0 over history that may remain. The
+  agent stopping writes nothing (an OTel gauge has no delete; the series
+  ends with the agent's exporter).
+  The storage status has no per-binding field, so the condition is per
+  policy.
 - **Strict containers that ran before node-agent stopped.** Once node-agent
   has stopped (killed, or its DaemonSet deleted without an authorized fence
   retirement), the next node-agent run does not rebind a Strict container
@@ -780,8 +856,10 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   booted with `preempt=full` or `voluntary`. Any container can cause it,
   with no privilege: `setns` calls `proc_ns_file` before it checks
   capabilities, so a refused `setns` counts too. It shows on every policy
-  with exec rules on the node and stays until node-agent restarts. It affects only IG's Audit to Strict
-  switch, which node-agent never asks for; enforcement is unchanged.
+  with exec rules on the node and stays until node-agent restarts. Enforcement is
+  unchanged, but until then no running container on the node can switch
+  from Audit to Strict (see the known limits of
+  [that switch](#live-exec-mode-switch-audit-to-strict)).
 - A Ready node never raises Ready: the controller's own Ready condition (True
   only when every binding was confirmed) is kept.
 - This health applies only to the status of active (not Off) policies with exec rules (an exec section or profile sources); for those, an existing Degraded condition is kept and the shared engine's reasons are merged into it, and other policies' Ready and Degraded are untouched. Condition reasons are cut to 128 characters (whole reasons, then `More`) and messages to 512, with `truncated` set.
@@ -1066,8 +1144,12 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   separately after their committed generations are verified. A running
   container's exec class does not change while this agent runs its exec
   route, because IG freezes a route's class at its first publication
-  (`ErrSharedClassChange`).
-  **Audit to Strict.** If this agent's exec engine holds the binding's live
+  (`ErrSharedClassChange`), unless the publication has a supported
+  class-change intent (the live exec mode switches).
+  **Audit to Strict.** On a node whose engine and fence can switch, an
+  eligible container switches in place
+  ([Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-strict)).
+  Otherwise, if this agent's exec engine holds the binding's live
   Audit route, the fence keeps the child's last-good Audit class. The child
   is not refenced and not strengthened. The census still gets the Strict
   fallback that the Strict plan asks for: new children that are not yet
@@ -1107,6 +1189,22 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   class change. The fence refences the child (denies it) first,
   republishes it Strict, and hands it over again once its Strict route is
   verified.
+  A container whose first censuses were held has a route and
+  no child yet: over a committed Audit route its first child is Audit too
+  (`ExecFenceManager.committedAudit`), so a Strict edit switches it, or is
+  refused for its Audit history, as for any live Audit child. The same
+  holds for a child that was released (Off) and not republished yet, unless
+  the agent knew before the release that IG withdrew the route
+  (`ExecFenceCandidate.ExecWithdrawn`): that child is Strict again, every
+  exec is denied and the status says so. If an
+  Audit publication on that route has an unknown outcome, the child is
+  Strict and bound to no route: the fence denies every exec until the
+  container restarts, and the status says so. When IG accepts no exec
+  publication for the container any more (`ExecBindingTerminalError`) and
+  its child is Strict and unbound, the status says that too ("the exec
+  restart fence denies every exec in them until they restart").
+  When the child cannot be read at a refused Strict edit, the status claims
+  no kept Audit policy ("the fence may deny every exec in them").
   **Strict to Audit.** A live child is never weakened from Strict to Audit
   by the census. On a node that supports the live exec mode switch the
   running container is switched in place instead (see
@@ -1120,11 +1218,14 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   binding's exec route and the fence attests the Strict child bound to a
   route of this agent's live incarnation, that route stays (message `Strict
   policy kept`; it is refenced if it fails attestation). Otherwise (after an
-  agent restart the child is bound to the previous agent's route; after a
+  agent restart the child is bound to the previous agent's route, which
+  the new agent releases under an Audit plan once its own Audit route
+  committed and attested, see the adoption-time release in the Audit to
+  Strict Known limits; after a
   failed Strict publication of a child the fence strengthened, it is
   refenced while this agent still runs its Audit route, which happens only
-  when the fence did not know the route's class: native-only custody of a
-  held pod) nothing hands it over, and the fence denies every
+  when the fence did not know the route's class or the outcome of its last
+  Audit publication) nothing hands it over, and the fence denies every
   exec in the container until the container restarts; the status message
   says so; a kept route that fails attestation in the same pass is refenced
   and reported as denying every exec. The message covers every binding of
@@ -1545,6 +1646,13 @@ node-agent holds the route for a grace period instead of withdrawing it.
   held plan, so the fence child keeps its class and is not deactivated. The
   other sections of the binding follow the remaining policies as usual. The
   held policy is no policy's binding: no status counts it as protection.
+  Every exec during the hold is allowed by the policy in force (allow-all):
+  none is would-deny, so none taints the route. Under an Audit hold IG's
+  census still counts an `ENTRY` (`kubectl exec`) while it runs, an unevaluated birth and
+  a root or mount operation.
+  A restore or switch after the hold does not judge again what ran under
+  it: a process started during the hold that the restored policy would
+  deny keeps running until the container restarts.
 - **Costs.** A Strict hold still fails closed: an exec it cannot evaluate (a
   fault, a missing fact) gets `EPERM`, also in a pod that no longer has a
   policy. The held route keeps its binding slot on the shared node (see
@@ -1568,8 +1676,22 @@ node-agent holds the route for a grace period instead of withdrawing it.
   report the wait in `status.error`, and the switch happens once every
   selected policy is valid, if that is before the deadline; otherwise the
   hold ends as below. Without the capability it ends as below
-  (`ExecHoldModeChange`). A held Audit route whose policy comes back Strict
-  always ends as below.
+  (`ExecHoldModeChange`). A held Audit route whose policy comes back as one
+  Strict policy with the same root role, on a node that can switch it
+  ([Audit to Strict](#live-exec-mode-switch-audit-to-strict)), is switched
+  in place when IG's census reads it eligible; the hold ends once the
+  Strict publication commits. When the census reads Audit history the
+  allow-all Audit hold stays and the switch is retried at each refresh
+  (Ready False, `ExecModeSwitchRestartRequired` with the counts, "held
+  allow-all"). When the census reads no history (a timeout or another read
+  error, or an unstamped census with nothing else counted) the hold stays
+  and the switch is retried the same way, but the reason is
+  `ExecModeSwitching`, with no history claimed and no restart asked for.
+  At the deadline the hold ends as `ExecHoldExpired`.
+  Without the capability it ends as below (`ExecHoldModeChange`).
+  Like a same-class Strict restore, the switch to Strict does not judge the
+  execs that ran under the allow-all hold (see "What runs during the
+  hold").
 - **Hold ended with an exec policy present.** A policy back in the other
   class (IG refuses a class change on a live route, except the switch
   above), or one back after the deadline, is never classified or published on the route. The census
@@ -1620,6 +1742,11 @@ node-agent holds the route for a grace period instead of withdrawing it.
   not decided: a held route stays held (the held policy is not a deleted
   policy), also past its deadline, until a snapshot succeeds; the next
   refresh with bindings ends it as above.
+  A restore in place after a hold (same class, or Audit to Strict) does
+  not judge the execs that ran under the allow-all hold again: processes
+  they started keep running, also when the restored policy would deny
+  them, until the container restarts (by design, as for the same-class
+  Strict restore; DESIGN 6.2).
 
 ### Live exec mode switch (Strict to Audit)
 
@@ -1627,9 +1754,8 @@ A running container's exec route keeps the class of its first publication
 (IG freezes it). With the live exec mode switch, an edit that moves a
 running container from Strict to Audit is applied in place, without a
 restart and without a gap: everything that already ran was checked under
-Strict, and Audit only removes denials. Audit to Strict is not covered here
-(it keeps `ExecModeSwitchRestartRequired`, see the restart fence paragraph
-under [Operational facts](#operational-facts-and-what-is-unproven)).
+Strict, and Audit only removes denials. Audit to Strict has its own rules,
+in [Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-strict).
 
 - **Availability.** The switch needs a product object whose exec engine can
   change the class of a live route (IG's class-change capability) and an
@@ -1640,8 +1766,9 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   asks the started node (`NodeEnforcer.SupportsClassChange`). Until the
   node starts, the engine answers with the annotation it read from the
   image's config at agent start: after an agent restart the fence refuses
-  every publication of an interrupted switch, so no binding starts the
-  node, and the status still reports `ExecModeSwitchInterrupted`. A node whose
+  the publication of an interrupted switch under any plan but an adopted
+  Audit one, so a binding may never start the node, and the status still
+  reports `ExecModeSwitchInterrupted`. A node whose
   product engine does not start, a qualification engine, or an adopted
   fence that cannot weaken a child has no switch: every Strict to Audit
   edit of a running container is refused as before and reports
@@ -1674,7 +1801,7 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   exec plan revision covers the policy and rule modes), then weakens the
   child to Audit bound to it (`CommitClassWeaken`) instead of `MoveChild`.
   The class the exec engine froze becomes Audit, so a later Strict edit is
-  the Audit to Strict refusal.
+  an Audit to Strict switch (below).
 - **Draining.** IG refuses a class change while execs of the old revision
   are still in flight past its drain timeout. Nothing is published, the
   last-good Strict route stays, and the policy reports Ready False with
@@ -1716,15 +1843,20 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   the last-good route stays, and the route is not treated as possibly
   Audit (`TestSharedRevisionNotCommittedIsDefinite`). A reply that the
   program returned stands even after the context ended, so it is never an
-  unknown outcome. Exception: IG does not mark a revision whose context
-  ends before the publish, while it waits for the slot's lock or for
-  another stage, or during its own stage. Nothing was published and the
+  unknown outcome. Exception: IG does not mark a revision that ends
+  while it waits for the slot's lock or for another stage, whose own stage
+  fails, or whose context ends while it waits for a drain. A drain timeout
+  is no exception: it is `ErrSharedRevisionDraining`, a definite refusal,
+  and comes first unless more than about 2 s of the publication's 5 s
+  (`FullOperationTimeout`) passed before the drain's 3 s
+  (`SharedRevisionDrainTimeout`) started. A context that ends after the
+  stage, before the publish command, is marked. In the exception, nothing was published and the
   kernel keeps the last-good route, but node-agent cannot tell, so it
   treats the error as one IG does not classify (next item): the revision
   stays pending, the policy stops claiming the last-good Strict route, and
   an edit back to Strict is refused until an Audit plan commits or the
-  container restarts. It needs a slow or failing cleanup that holds a lock
-  for most of the publication's time limit.
+  container restarts. A lock wait ends that way only when a slow or failing
+  cleanup holds the lock for most of the publication's time limit.
 - **Unknown outcome.** A switch publication whose outcome IG could not
   decide (`fullruntime.ErrSharedPublishUnknown`: the read-back failed or
   matched neither case; or an error IG does not classify) stays
@@ -1832,9 +1964,14 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   holds also when the policy's other sections committed in the same
   refresh (the binding is unconfirmed only by the kept Strict child). An agent
   restart before the weaken leaves the fence Strict with no route of this
-  agent: the fence denies every exec in the container until it restarts. On
-  a node that supports the switch, a policy that is now Audit for such a
-  container reports `ExecModeSwitchInterrupted` ("exec restart fence is
+  agent: the fence denies every exec in the container. A policy that is
+  now Audit for such a container no longer needs a container restart: the
+  new agent adopts the child and releases it after its own Audit route
+  commits and IG attests it (the adoption-time release in the Audit to
+  Strict Known limits; `ExecModeSwitching` until the release, the release
+  wording until the republish). On a node that supports the switch, a
+  policy with no exec section for such a container reports
+  `ExecModeSwitchInterrupted` ("exec restart fence is
   still Strict for this container and this agent cannot change it; restart
   the container to apply Audit"). The agent cannot tell an interrupted
   switch from an edit made while it was down, and the message claims
@@ -1852,13 +1989,18 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   retried at each refresh). A switch reason replaces
   the generic `NotReady` and a lower switch reason.
   `ExecModeSwitchInterrupted` also replaces `ProtectionUnconfirmed` when
-  every unconfirmed binding of the policy is one the fence keeps Strict. A
+  every unconfirmed binding of the policy is one the fence keeps Strict,
+  and so does `ExecModeSwitching` when each is an Audit route over an
+  adopted Strict child (`ExecFenceAdoptedError`). A
   node-wide cause, a refused section, the kernel runtime check, an
   unreadable witness and any other unconfirmed binding keep their reason.
 - **Metrics.** `node_agent.sandbox_policy.exec_mode_switch.total` (labels
-  `direction`: `strict_to_audit`; `result`: `committed`, `weaken_pending`,
-  `draining`, `failed`, `interrupted`, `unknown`, `unsupported`) counts
-  outcomes; a refusal is counted at each refresh that refuses it, and
+  `direction`: `strict_to_audit` or `to_strict`; `result`: `committed`,
+  `weaken_pending`, `draining`, `failed`, `interrupted`, `unknown`,
+  `unsupported`, and for `to_strict` also `tainted`) counts
+  outcomes; a refusal is counted at each refresh that refuses it (once per
+  binding, also when the refresh reconciles twice after a census read, and
+  also for a held Audit binding whose Strict policy came back), and
   `weaken_pending` once per switch, only when the fence weaken is the one
   step left (not for a failed check or attestation). A binding that ended
   (`ExecBindingTerminalError`) ends its switch with no result.
@@ -1872,8 +2014,8 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
   past the drain timeout, or a retiring record still held) is
   `ExecModeSwitchDraining`. Any other `ErrSharedRetryableRefusal` is
   `ExecModeSwitching` (counted `failed`). Both keep the last-good Strict
-  route. node-agent never asks IG for an Audit to Strict class change, so
-  IG's taint census (`ErrSharedClassChangeTainted`) never runs.
+  route. IG's taint census refusal (`ErrSharedClassChangeTainted`) comes
+  only from an Audit to Strict switch (below).
 - **Known limits.**
   - Drain liveness: an exec that never finishes (blocked on FUSE, stopped
     under ptrace) keeps the route busy, so that container never switches.
@@ -1883,10 +2025,7 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
     container's cgroup during the exec) froze the Strict class without
     holding the route. The switch does not wait for it, and its later
     interpreter passes are denied after the flip (fail-closed, one exec).
-  - Audit to Strict is refused (`ExecModeSwitchRestartRequired`) in this
-    release. When it comes, IG's census will leave one window: a task
-    moved into an Audit container between the census and the commit is not
-    seen (the IG owner accepted it as a known limit).
+  - Audit to Strict: see its own known limits below.
   - The kernel side is tested with attached tests on x86 only (AL2023 6.12
     and 6.18 kernels). There are no arm64 attached tests yet.
   - Agent outage while a weaken is pending (owner decision, DESIGN Q4,
@@ -1894,7 +2033,9 @@ under [Operational facts](#operational-facts-and-what-is-unproven)).
     child is Strict and bound to this agent's Audit route (R3's one
     exception). If the agent stops or crashes in that state, or between
     the commit and the weaken, the fence denies every exec of the
-    container until it restarts (`ExecModeSwitchInterrupted` above).
+    container until a new agent releases the child under the Audit plan
+    (the adoption-time release below; `ExecModeSwitchInterrupted` above
+    for a plan without exec).
   - Drain wait under the controller lock (owner decision): a refresh
     holds the controller's lock while it publishes, so each container
     whose old revision does not drain adds up to 3 s
@@ -2013,6 +2154,364 @@ weaken was pending cannot be weakened, because the fence step attests the
 live route first. The policy reports it ("before the exec restart fence
 weakened the child"), never Ready or "enforced", until the container
 restarts; an agent restart before then denies every exec in it.
+
+### Live exec mode switch (Audit to Strict)
+
+An edit that moves a running Audit container to Strict is applied in place
+when nothing that ran under Audit can still act in it: IG's census of the
+route reads no Audit history. Strict adds denials, so an exec that an Audit
+policy let run unchecked (or reported as would-deny) must not keep running
+under a Strict claim; such a container keeps its Audit route and needs a
+restart. Execs that ran under an exec binding hold are not of this kind:
+the hold is allow-all, they were allowed by the policy in force, and a
+switch after a hold does not judge them again (see
+[Exec binding hold](#exec-binding-hold), Known limits).
+
+- **Availability.** The same product object as Strict to Audit (IG's
+  class-change capability), a backend that reads IG's census
+  (`ExecStrictEligibilityReader`, `BindingSession.ClassChangeEligibility`),
+  and, with an adopted exec restart fence, a fence that can strengthen a
+  live child in place and roll it back (restartfence `StrengthenChild` and
+  `CommitClassWeaken`). Without any of them the edit keeps the refusal
+  under [Operational facts](#operational-facts-and-what-is-unproven)
+  (`ExecModeSwitchRestartRequired`, "cannot change class"), and no census
+  is read.
+- **When.** The same selection as Strict to Audit, mirrored: the committed
+  exec plan is one Audit policy, the new one is one Strict policy with the
+  same root role, no switch state of unknown outcome, and no pending
+  rollback. A new root role, or two exec policies at once, still needs a
+  restart.
+- **Eligibility first.** Before the fence census the controller reads IG's
+  census of the route (`markStrictward`). The counts: live processes that
+  Audit let run unchecked or reported as would-deny (IG's tainted,
+  quarantined and unreadable tasks), untracked tasks, and whether the route
+  has lasting Audit history (IG's sticky history: a root or mount change, a
+  mapping-gate would-deny or an unevaluated birth under Audit since
+  adoption, for the container's life), plus an unstamped census. An
+  unstamped census (IG could not read the route's history:
+  `fullruntime.ErrSharedClassChangeUnstamped`, in practice a missed `setns`,
+  see the known limits) claims no lasting history and is unknown for its
+  read only: it is never kept as the container's history, and a later
+  clean census lets the switch run. IG's own census at the publication
+  returns the same error: when IG also proves the revision not committed,
+  that refusal is
+  `ExecModeSwitching` ("the route's Audit history could not be read",
+  counted `failed`), retried at the next refresh like any refused switch,
+  never `ExecModeSwitchRestartRequired` and never a history claim. The
+  census read before the publication (`markStrictward`, and a held
+  binding's in `holdExec`) maps an unstamped census with nothing else
+  counted the same way: the plain binding keeps its last-good Audit route
+  ("could not be read", not counted as a restart), the held binding keeps
+  its allow-all hold (not eligible this refresh), both
+  `ExecModeSwitching`, retried at the next refresh. A census read error
+  (an IG timeout, the spent switch budget, no committed route to census)
+  is mapped the same way on every path (`censusUnread`): the plain
+  binding, the held binding in `holdExec` and `markStrictward`, and a
+  binding with a pending rollback, whose rollback state carries the
+  "could not be read" cause instead of a second, last-good Audit part. The
+  could-not-be-read state names the route the binding has (the held
+  allow-all hold, an unconfirmed route, or the last-good Audit route).
+  Only a stamped census whose
+  counts agree with IG's verdict keeps the lasting history (read once,
+  then claimed without its live counts). Any of them keeps the last-good Audit
+  route: no intent, nothing strengthened, Ready False with reason
+  `ExecModeSwitchRestartRequired` and the counts ("Audit to Strict not
+  applied: the container has Audit history (...); restart the container to
+  apply Strict"), retried at each refresh (`to_strict`/`tainted`). The
+  binding keeps its last-good Audit route, so its other claims are those of
+  the keeps-Audit refusal.
+- **Order.** Eligible: the plan carries the intent (`Plan.ExecClassChange`).
+  The fence census keeps the child's Audit class and its handover (no
+  refence, no `EPERM` window). Right before the publication the
+  class-change guard (`BeforeNativeClassChange`) strengthens the child to
+  Strict in place (`StrengthenChild`, handover kept). The exec engine asks
+  IG for the class change; IG runs its census again at the commit. After
+  the commit `VerifyAndMove` attests the Strict revision and moves the
+  child to its generation (`MoveChild`). A child not bound to this agent's
+  route is not strengthened: the publication is refused as keeps-Audit.
+- **Refused after the strengthen.** IG's census refusal at the commit
+  (`ErrSharedClassChangeTainted`, on a fresh publication a definite
+  refusal: `ExecModeSwitchTaintedError`, nothing pending), a drain
+  refusal, or any other definite refusal leaves the Audit route. On a
+  resume of a publication whose outcome is unknown, the same refusal
+  leaves that earlier publication pending (it may have committed Strict):
+  it is reported pending (`ErrPublicationPending`) and handled as an
+  unknown outcome below (no rollback, no `tainted` count). Any refusal
+  of a later publication while an earlier outcome is unknown (FullBackend
+  aborted the superseded one, which may have committed Strict) keeps the
+  outcome unknown the same way. The kernel's refusal (IG's taint token
+  moved after its census, or the cell was stale) carries the census that
+  passed: it is marked (`ExecStrictCensus.KernelMoved`), counted
+  ineligible, and the status says the kernel saw new Audit activity
+  during the switch instead of listing zero counts. The controller rolls the
+  child back (`RollbackClassStrengthen`): the fence attests the committed
+  Audit generation (`AttestCommittedAuditGeneration`, outside its lock)
+  and binds the child Audit to it (`CommitClassWeaken`). The status is
+  `ExecModeSwitchRestartRequired` with IG's counts (tainted),
+  `ExecModeSwitchDraining`, or `ExecModeSwitching` with the cause, each
+  "last-good Audit exec policy enforced, retried at the next refresh". A
+  rollback that fails keeps the child Strict over the Audit route
+  (fail-closed: while the child is bound only an agent outage denies, and
+  an unbound one denies every exec now) and is retried at each refresh,
+  also after a later edit, until it succeeds. One that can never succeed
+  (IG withdrew the route) is retried with a backoff, or the child is
+  released ("Rollback retry" below). Meanwhile the
+  status says so ("the exec restart fence keeps this container Strict
+  until the switch's rollback step succeeds") and claims no Audit
+  coverage, and Ready is False.
+- **Unknown outcome.** A publication IG could not decide is not rolled
+  back (the route may run Strict, and the child is Strict), and the status
+  claims neither class (`to_strict`/`unknown`, counted once). A latched
+  outcome (`ErrPublicationLatched`: IG made the session terminal) is never
+  finalized: the policy reports `ExecModeSwitchRestartRequired` with "the
+  exec route may be Audit and protection is unconfirmed until the
+  container restarts". Any other pending outcome (`ErrPublicationPending`)
+  keeps the switch intent: the policy reports `ExecModeSwitching` ("the
+  publication's outcome is unknown ..., resumed at the next refresh"), and
+  the next refresh with the same Strict plan resumes it through the
+  class-change guard (the child stays Strict and bound, no refence, no new
+  census). A plan that is no longer that Strict policy (an edit back to
+  Audit) carries no intent: the fence keeps the strengthened child Strict
+  and refuses it, and the policy reports `ExecModeSwitching` ("the edit is
+  not applied until it is resolved: edit the policy back to Strict to
+  finalize the switch, or restart the container"), never Ready. If IG
+  latched or withdrew the binding meanwhile (`ErrPublicationLatched`,
+  `ExecBindingTerminalError`), nothing can resume or finalize it: the
+  switch ends and the policy reports `ExecModeSwitchRestartRequired`, as
+  for a latched outcome.
+- **Rollback retry.** Every pending rollback that can still attest (not
+  ended, not released, no switch outcome unknown) is retried once at the
+  start of each refresh, in one pass before any class-change census (a
+  held binding's included), so the refresh publishes over the child as it
+  is and a slow census never keeps a deny-all child for another refresh.
+  An ended rollback is retried (with its backoff) or released when its
+  binding is prepared. The rollback right after the refresh's own refused
+  publication undoes that refresh's strengthen. Rollbacks run under the
+  controller lock, which a start-gate bind takes within its work deadline
+  (the NRI request timeout, 2 s by default, minus a 250 ms reply margin):
+  all rollbacks of one reconcile, the retries and the own ones, share a
+  cap of 500 ms of rollback time (`execRollbackLockCap`; their summed
+  durations, not the wall clock of the publications between them), each
+  at most 250 ms, so a reconcile's rollbacks never hold the lock past the
+  bind's deadline (the census reads no longer run under it). Past the cap
+  the fence is still asked, with a
+  context already ended: a child it never strengthened (the publication
+  was refused before `BeforeNativeClassChange`) needs no rollback and
+  keeps its kept-Audit claim; a strengthened one stays pending, reported
+  with the rollback wording, and the next refresh's retry runs it first,
+  before any census. The fence's mark that it strengthened a child goes
+  with the strengthen: a rollback that reads the child no longer Strict, a
+  committed switch whose move failed (refenced, its route Strict) and a
+  committed Strict to Audit weaken all clear it, so an ended custody of
+  such a route is not `ErrExecFenceRouteGone`.
+  Whether the child is unbound (every exec denied now) changes only when
+  the fence read the child (`ErrExecFenceChildUnbound`,
+  `ErrExecFenceChildBound`); a failure that did not read it keeps the
+  last known state. Only a child this agent strengthened is rolled back: a
+  publication that never reached the strengthen (exec held by the fence
+  census in that refresh) asks no rollback and counts no switch outcome.
+  The rollback stays pending, and the status keeps the rollback wording,
+  while the census held the pod (no prepared binding to read) and while
+  the child is Strict and bound to another owner. A strengthened child
+  that was refenced since (Strict and unbound: every exec of the container
+  is denied now) is rolled back too: after the Audit route's attestation,
+  `CommitClassWeaken` binds and weakens it in one row update; until that
+  succeeds the status says every exec is denied now.
+- **Held bindings.** See [Exec binding hold](#exec-binding-hold): an
+  eligible held Audit binding whose policy comes back Strict switches in
+  place; an ineligible one keeps the allow-all hold until its deadline
+  (`ExecHoldExpired`). While the rollback of an earlier attempt is pending,
+  the fence's Strict child serves the container, not the allow-all route:
+  the status states the rollback (every exec denied now, when the child is
+  unbound) instead of the hold. At the deadline the hold's withdrawal sets
+  that child Off too, as for any ended hold. A switch from a held route whose outcome is unknown
+  is resumed with the Strict plan at the next refresh, with no census and
+  also past the deadline (the publication is in flight), for at most one
+  more grace (`ExecHoldGrace`). Still unknown then, the switch ends
+  unknown (`ExecModeSwitchRestartRequired`, the route may be Audit or
+  Strict: no claim either way) and the hold expires and is withdrawn,
+  never left allow-all. The switch does
+  not judge again the execs that ran under the allow-all hold.
+- **Start gate.** See
+  [The exec bind at StartContainer](#the-exec-bind-at-startcontainer): no
+  class change runs in the NRI handler.
+- **Status precedence** is the Strict to Audit one. The status never claims
+  Strict while the route may be Audit, and never claims Audit coverage that
+  the route or the fence does not give (`TestInvariants` "to strict/...").
+- **Known limits.**
+  - IG's census has one window: a task moved into an Audit container
+    between the census and the commit is not seen (accepted by the IG
+    owner).
+  - A new root role, or two exec policies on the binding at once, needs a
+    container restart, as for Strict to Audit.
+  - IG withdraws the binding (`ExecBindingTerminalError`), or the
+    route's native custody ends (`ErrExecFenceRouteGone`), after the
+    switch strengthened the child: the withdrawn route cannot attest
+    Audit, so the rollback fails. An unbound Strict child denies every
+    exec; for one still bound to this agent the fence defers to IG, whose
+    withdrawn route allows every exec unevaluated. The switch state stays (`execSwitch.rollbackEnded`, retried with a
+    backoff that doubles from 10 s up to 5 minutes) and the policy
+    reports `ExecModeSwitchRestartRequired` ("every exec in it is denied
+    now, or none is checked ... restart the container") while the policy
+    stays Strict. An edit back to Audit releases the child (below). The
+    withdrawal is also read when the rollback's attestation fails
+    (`FullBackend.AttestCommittedAuditGeneration`), because the fence or an
+    unread census can refuse every publication that would report it. This
+    is defence in depth: with the pinned IG, no path found in its source
+    withdraws a committed route by itself while this agent runs (only this
+    agent's own removal does, or a refused first publication, whose child
+    was never bound).
+  - An agent outage while a rollback is pending (the child Strict, bound
+    to this agent's Audit route) denies every exec of the container until
+    it restarts (fail-closed).
+  - A strengthened child refenced while its rollback is pending (a held
+    exec section whose route failed attestation) denies every exec of the
+    container now, until the rollback's next attestation succeeds or the
+    container restarts; the status says so and names the restart.
+  - **Release of a Strict child after a revert to Audit.** A Strict
+    child whose rollback can never attest a committed Audit route
+    (refenced, or its route gone) is released when the binding's plan is
+    Audit again, or has no exec, and no selected policy has the exec class
+    Strict (enforce, or Audit with an exec rule overridden to enforce): a
+    Strict policy that waits over an Audit hold (the plan is the hold's
+    allow-all Audit one) never releases it. The pinned restartfence has no operation
+    that sets a child Audit without an attested generation
+    (`CommitClassWeaken` refuses generation 0), so
+    `ExecFenceManager.ReleaseStrictChild` refences the child and commits
+    it Off (`CommitPolicyWithdrawal`); the next census republishes it in
+    the plan's class (an Off child takes the census class). This is not
+    the general withdrawal, which still needs an authoritative Off
+    classification. It is authorized only when all of these hold:
+    - the child is one this agent strengthened, for this exact container
+      incarnation (`fenceBindingID`);
+    - the last census classified it Audit or without exec;
+    - the route is a committed Audit route, or gone;
+    - the controller found no Audit to Strict outcome unknown (R1: the
+      route may be Strict, so the child stays Strict);
+    - every selected policy was read.
+
+    Between the release and the republish the child is Off and enforces
+    nothing, which is what an Audit plan gives (Audit never blocks). The
+    child counts as republished when a census shows it in its class: Audit
+    for an Audit plan, Off for a plan with no exec. Until then the policy
+    is Ready=False with
+    "released; Audit exec policy pending republish", and Audit is never
+    claimed before. A failed release keeps the child Strict and the
+    deny-all wording ("every exec in it is denied now ... restart the
+    container"), as does a plan that is still Strict. Its cause is the
+    last release error alone (never one more per refresh), and its retries
+    back off like an ended rollback's (doubling up to 5 minutes); a later
+    release drops that error from the status.
+  - A released child that meets a plan other than Audit or no exec (the
+    policy edited back to Strict) with this agent's Audit route gone, is
+    republished by the census in that class, with no exec route of this
+    agent bound, so every exec in the container may be denied. It is
+    never reported as released again (`execSwitch.releaseLost`):
+    Ready=False, `ExecModeSwitchRestartRequired`, "restart the
+    container". A child that a census already republished Audit, while
+    this agent holds its committed Audit route
+    (`ExecFenceManager.ReleasedChildKeepsAudit`), is not released any
+    more, also when the policy is Strict again before the next refresh:
+    it switches like any other Audit child (or stays Audit when it is
+    unbound), and is rolled back like any other when IG refuses the
+    commit. A released child is
+    never rolled back: the fence no
+    longer holds the child it strengthened, so a rollback answering
+    "nothing to roll back" is not taken as rolled back. The state still
+    clears when a census shows the child in an Audit or no-exec plan's
+    class.
+  - No rollback (`CommitClassWeaken`) and no release while a switch to
+    Strict has an unknown outcome, also for a rollback pending from an
+    earlier attempt: IG may still commit Strict on the route (R1). The
+    rollback waits, stated with the unknown wording, and also when IG
+    withdraws the binding (ended unknown, restart required).
+  - A pending rollback survives a known Audit commit without the intent
+    (the commit does not end it; the child is still Strict).
+  - Status head: an Audit to Strict state that keeps no confirmed
+    last-good Audit route (a pending or ended rollback, a released child,
+    an unknown outcome) replaces "retaining existing last-good bindings"
+    with "not every last-good binding is retained (an exec route may be
+    Strict, Audit or withdrawn, see below)". The predicate is the one
+    that disowns kept-route refusals (`keepsNoLastGood`).
+  - A pending rollback, or a switch that ended unknown, is stated on every
+    path of the binding's refresh, also one that publishes nothing (a held
+    withdrawal, the policy cap, a fence withdrawal error).
+  - Agent restart with a Strict child left behind (owner decision,
+    adoption-time release). If the agent stops or crashes while the fence
+    keeps a child Strict that the new agent cannot attribute to a
+    strengthen of its own (after the strengthen and before the commit or
+    the rollback, a rollback that failed, or a Strict to Audit switch
+    killed before its weaken), the child stays Strict, bound to the dead
+    agent's route or to none, and denies every exec. The rollback state is
+    in memory only. A new agent adopts such a child at its first census of
+    the binding (`ExecFenceManager.adopted`: Strict, not bound to the live
+    incarnation, under an armed fence, with no custody of a child or
+    strengthen record of this agent; a route published native-only while
+    the pod's first censuses were held names no child, so the child is
+    still adopted once a census commits; the census already matches the container
+    incarnation, `fenceBindingID` and the child ID, and holds the pod on a
+    mismatch). Under an Audit plan the fence admits the Audit publication
+    over the kept Strict child (`beforeReplace`; still fail-closed: every
+    exec refused), and after the commit `VerifyAndMove` releases it, never
+    moves it, once IG attests the committed route Audit with nothing
+    pending (`AttestCommittedAuditGeneration` under the lease) and this
+    agent's custody of the route is a known Audit commit (not maybe-Audit):
+    refence, then `CommitPolicyWithdrawal` Off, and the next census
+    republishes it Audit. The fence does not know whether the child was
+    Strict for a switch or for an earlier Strict policy, and need not: with
+    the plan Audit and IG's committed route attested Audit, a Strict child
+    is wrong either way. Until the release the status is Ready False,
+    `ExecModeSwitching` ("every exec in it is denied until the release
+    after the Audit commit; retried at each refresh"), also while the Audit
+    publication is pending or refused (no attestation, refence or release
+    runs then, R1) or committed and failing its health check; a failed
+    attestation or release keeps the child Strict
+    and is retried at each refresh. After the release the status is the
+    release wording ("released; Audit exec policy pending republish") until
+    the census republished the child. A Strict plan keeps the child (a
+    Strict publication hands it over as before), unless this agent's known
+    Audit route already committed over it: then every exec stays denied
+    until that route attests, `BindCommittedAudit` binds the child to it as
+    Audit in one row update, and the container switches to Strict, or stays
+    Audit for its history (restart required). A plan with no exec
+    withdraws it (Off). When IG refuses the container's exec binding for
+    good (it withdrew the cgroup before), no Audit commit can release the
+    child: Ready=False, "every exec in it is denied until the container
+    restarts". A child met first by a held census under a Strict plan,
+    then edited to Audit before that route took it over, is not adopted or
+    released either (this agent's route is Strict, so no Audit commit
+    would release it): every exec is denied until the container restarts, and the
+    status says so. Each child state, plan and route, with the first census
+    committed or held, is in `TestExecFenceReleaseTable`. Kernel evidence:
+    `TestExecFenceSwitchKernel` phases `strengthen-kill`,
+    `after-strengthen-kill`, `adopted-edit`, `kill` and `after-kill`
+    (`fenceAdoptedReleasePhase`: exec runs again with no container
+    restart).
+  - A `kubectl exec` (or `crictl exec`) session in an Audit container
+    blocks the switch while it runs (one untracked task). With runc or crun
+    it leaves no lasting history, so the switch goes through after it exits
+    (`TestExecHoldControllerE2EKernel` case `switch-untracked`, runc).
+    Three kinds of entry still leave lasting history, and the switch is
+    then refused until the container restarts: an exec into a pod with
+    `hostUsers: false` (exec enforcement refuses such pods anyway), a tool
+    that joins the mount namespace through a pidfd (`nsenter --target` from
+    util-linux 2.40), and an exec that itself changes a root or mount.
+  - IG's census counts the tasks in the container's own cgroup. A task that
+    moved to a child or another cgroup under Audit, or was started in one,
+    is not counted: with no other history the switch commits, and that task
+    keeps running whatever Audit let it run.
+  - On a kernel booted with `preempt=full` or `voluntary`, IG can miss a
+    `setns`, and any container can cause that with no privilege. IG then
+    cannot vouch for any container's history: the node reports
+    `SharedNodeDegraded`, and every Audit to Strict switch on it is refused
+    (`ExecModeSwitching`, "could not be read") until node-agent restarts.
+    The containers keep their Audit route, so an edit to Strict does not
+    enforce on them meanwhile; a container that restarts gets Strict.
+  - A switch or restore after an exec binding hold does not judge again the
+    execs that ran under the allow-all hold: a process the Strict policy
+    would deny, started during the hold, keeps running until the container
+    restarts (by design, DESIGN 6.2; as for the same-class Strict restore).
+  - Kernel side: attached tests on x86 only (AL2023 6.12 and 6.18).
 
 ## Node-agent restart (privilege, network and file sections)
 
@@ -2376,6 +2875,36 @@ Selected pod with exec rules, `StartContainer`:
 7. replies only after all of that: Activate committed the exec route (the
    exec section committed the plan and IG adopted the init), the handover
    and the attestation passed. A nil error alone is never confirmation.
+8. when the confirmed route is Audit (`ExecBindResult.ExecAudit`), classifies
+   the pod again: if a policy edit or a pod or namespace label change
+   moved this container's exec class from Audit to Strict meanwhile
+   (`PodClassification.ContainerExecStrict` false at admission, true now:
+   an exec policy selecting the container in enforce mode, or with an exec
+   rule or default overridden to enforce),
+   the start is refused, the container's exec binding is removed (it never
+   starts, so no refresh switches or reports it) and the pod's gate state is
+   faulted. The kubelet retries, and the new container starts Strict. Only
+   where kubelet retries the start: an ephemeral container (`kubectl
+   debug`) or a container whose restart policy is `Never` (its own
+   `restartPolicy` when set, which overrides the pod's, else the pod's; a
+   sidecar init container is `Always`; a container-level `Never` counts
+   even with `restartPolicyRules`, since a refused start has no exit code
+   a rule is sure to match) would fail for good, so it is admitted on its Audit
+   route with an error report and left to the live switch
+   (`PodClassification.StartRetried`). A change of another
+   section (an enforce network policy that makes the pod gate-Strict) or of
+   a sibling container's exec policy does not refuse the start. A
+   classification that is Unknown at this point (an informer miss, the
+   deadline) admits the container on its Audit route with an alert and an
+   error report: an Audit exec binding never blocks a start (OD-4(b)). The
+   alert is `UnknownPod` (or `BrokenPolicy`), and the error report ("admitted
+   on its Audit exec route") goes to the agent's diagnostic log. If the
+   configuration did move to Strict, such a container stays Audit until a
+   live switch to Strict succeeds: the next refresh's switch moves it
+   when it is eligible. Audit history blocks that switch until the
+   container restarts when it is lasting, for example a root or mount
+   change (see the switch's known limits). No class
+   change runs in the NRI handler.
 
 A container of the pod that no exec policy selects (for example an init
 container under `containers: ["*"]`, or a sidecar outside the policy's

@@ -273,5 +273,5 @@ func (n *nriGate) BindExec(ctx context.Context, sb startgate.Sandbox, ctr *api.C
 	if after, err := x.startTicks(b.PID); err != nil || after != ticks {
 		return startgate.ExecBindResult{}, fmt.Errorf("init %d changed during the bind (PID reused): %v", b.PID, err)
 	}
-	return startgate.ExecBindResult{Confirmed: true}, nil
+	return startgate.ExecBindResult{Confirmed: true, ExecAudit: o.res.ExecAudit}, nil
 }
