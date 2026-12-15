@@ -249,6 +249,10 @@ func (c *Controller) reportCensusRefusal(key string, census *ExecStrictCensus, e
 	}
 }
 
+// errSwitchOutcomeUnknown: no census is read for a binding whose switch to
+// Strict has an unknown outcome.
+var errSwitchOutcomeUnknown = errors.New("the outcome of the last switch is unknown")
+
 // strictCensusRead is one census read of this reconcile (strictCensus).
 type strictCensusRead struct {
 	policy types.UID
@@ -354,6 +358,10 @@ func (c *Controller) refreshStrictEligibility() {
 		}
 		entry := strictEligibility{policy: read.policy, census: read.census}
 		switch {
+		case c.execSwitches[key].unknown:
+			// The switch ran after the read: IG may run Strict already.
+			entry.census, entry.cause = nil, errSwitchOutcomeUnknown.Error()
+			unknown++
 		case read.err != nil:
 			entry.cause = read.err.Error()
 			unknown++

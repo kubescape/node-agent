@@ -576,6 +576,10 @@ type ExecFenceCandidate struct {
 	// an earlier plan is withdrawn through the fence (withdrawManagedFence),
 	// and it is not marked for exec outage enforcement.
 	NoExec bool
+	// ExecWithdrawn: IG is known to have withdrawn the binding's exec route
+	// before its Strict child was released: under a Strict plan the child is
+	// republished Strict (every exec denied), never Audit over that route.
+	ExecWithdrawn bool
 }
 
 // ExecFence coordinates v2 pod marking with exact native publication. It

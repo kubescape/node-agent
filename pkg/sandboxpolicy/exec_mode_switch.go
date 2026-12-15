@@ -824,6 +824,13 @@ func strictToAudit(strict bool, rootRole string, plan Plan) bool {
 func (c *Controller) markClassChange(ctx context.Context, key string, b preparedExecBinding) preparedExecBinding {
 	c.retryRollback(ctx, key, b)
 	sw, has := c.execSwitches[key]
+	if exec := execPolicies(b.plan); sw.toStrict && sw.unknown && b.err == nil && len(exec) == 1 && !ExecPlanAuditOnly(Plan{Policies: exec}) {
+		// No census is read for it, so ExecStrictEligible says why.
+		if c.strictCensusReads == nil {
+			c.strictCensusReads = map[string]strictCensusRead{}
+		}
+		c.strictCensusReads[key] = strictCensusRead{policy: exec[0].Identity.UID, err: errSwitchOutcomeUnknown}
+	}
 	if has && sw.toStrict && sw.unknown && !sw.ended {
 		// An Audit to Strict switch of unknown outcome: the same Strict
 		// plan resumes it with the intent (no new census: IG's census runs

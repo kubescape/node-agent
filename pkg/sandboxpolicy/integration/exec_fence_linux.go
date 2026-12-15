@@ -997,8 +997,8 @@ func (m *ExecFenceManager) preparePod(id uint64, children []preparedFenceChild) 
 			// keeps: a Strict one would be bound to no route and deny every
 			// exec. Over an outcome not known it is Strict (R1: the route is
 			// not proven Audit) and the publication refused, which says that
-			// every exec is denied.
-			if m.committedAudit(c.identity) {
+			// every exec is denied; the same over a route known withdrawn.
+			if m.committedAudit(c.identity) && !c.candidate.ExecWithdrawn {
 				mode = rf.Audit
 			} else {
 				routeAudit = m.routeAudit(c.identity)

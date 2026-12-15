@@ -707,7 +707,9 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   child is not bound to its Audit route: the agent binds it first
   (`ExecFenceManager.BindCommittedAudit`, after attesting the committed
   Audit route; a previous agent's Strict child becomes Audit) and reports
-  Unknown with the cause while that fails. When IG's own census at the commit
+  Unknown with the cause while that fails. A binding whose last switch has
+  an unknown outcome is Unknown too (gauge `unknown`), whatever was read
+  before that switch. When IG's own census at the commit
   refuses the switch, its counts replace the read made before the
   publication (False, counted by the gauge), also for a reconcile between
   refreshes: until the next refresh reads IG again, none reports the older
@@ -1160,7 +1162,10 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   no child yet: over a committed Audit route its first child is Audit too
   (`ExecFenceManager.committedAudit`), so a Strict edit switches it, or is
   refused for its Audit history, as for any live Audit child. The same
-  holds for a child that was released (Off) and not republished yet. If an
+  holds for a child that was released (Off) and not republished yet, unless
+  the agent knew before the release that IG withdrew the route
+  (`ExecFenceCandidate.ExecWithdrawn`): that child is Strict again, every
+  exec is denied and the status says so. If an
   Audit publication on that route has an unknown outcome, the child is
   Strict and bound to no route: the fence denies every exec until the
   container restarts, and the status says so. When IG accepts no exec

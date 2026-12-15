@@ -2395,3 +2395,29 @@ func TestExecStrictCensusStableWhenNothingChanges(t *testing.T) {
 		}
 	}
 }
+
+// Review round 29 #1: a switch of unknown outcome is never eligible from the
+// clean census read before it, in its refresh and in the next one.
+func TestExecStrictEligibleUnknownOutcome(t *testing.T) {
+	for name, refusal := range map[string]error{
+		"pending": fmt.Errorf("publication 2 pending: %w", ErrPublicationPending),
+		"latched": errors.Join(fmt.Errorf("revise: publication outcome unknown: %w", ErrPublicationLatched), &PublicationLatchedError{Generation: 2}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := strictSetup(t)
+			metrics := &gaugeMetrics{switchMetrics: s.metrics}
+			s.c.options.ExecModeSwitchMetrics = metrics
+			s.routes.refuse = refusal
+			for _, label := range []string{"the switch", "the refresh after"} {
+				_ = s.c.Refresh(t.Context(), discover(s.b))
+				if sw := s.c.execSwitches[bindingKey(s.b)]; !sw.unknown {
+					t.Fatalf("%s: the outcome is not unknown: %+v", label, sw)
+				}
+				cond, ok := s.condition(ExecStrictEligible)
+				if !ok || cond.Status != metav1.ConditionUnknown || !strings.Contains(cond.Message, errSwitchOutcomeUnknown.Error()) || metrics.last() != [2]int{0, 1} {
+					t.Fatalf("%s: ExecStrictEligible %+v (ok %v), gauge %v, want Unknown and [0 1]", label, cond, ok, metrics.last())
+				}
+			}
+		})
+	}
+}

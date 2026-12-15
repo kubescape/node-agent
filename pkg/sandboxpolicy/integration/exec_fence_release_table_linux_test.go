@@ -539,6 +539,14 @@ var releaseStates = []releaseState{
 		g.refresh(1)
 		g.heldRefresh()
 	}},
+	{name: "off released, known withdrawn", impossible: "IG withdrew it before the release", want: "off/unbound", start: cellAudit, setup: func(g *releaseRig) {
+		refenced(g)
+		g.routes.withdrawn = true
+		g.refresh(1) // the rollback reads the withdrawal
+		g.edit(cellAudit)
+		g.refresh(1)
+		g.heldRefresh()
+	}},
 	{name: "off withdrawn", impossible: "IG withdraws the cgroup with the exec plan and refuses it for the container's life", want: "none", start: cellAudit, setup: func(g *releaseRig) { g.refresh(1); g.edit(cellNone); g.refresh(2) }},
 	{name: "audit released", want: "audit/unbound", start: cellAudit, setup: func(g *releaseRig) {
 		refenced(g)
@@ -672,6 +680,11 @@ var releaseCells = map[string]map[string][]releaseCell{
 		cellAudit:  {{"audit/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
 		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}, {"none", "unchecked", "True/Reconciled", ""}},
 		cellStrict: {{"strict/us", "judged", "True/Reconciled", ""}, {"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+	},
+	"off released, known withdrawn": {
+		cellAudit:  {{"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
+		cellNone:   {{"none", "unchecked", "True/Reconciled", ""}},
+		cellStrict: {{"strict/unbound", "denied", "False/ProtectionUnconfirmed", ""}},
 	},
 	"off withdrawn": {
 		cellAudit:  {{"audit/unbound", "unchecked", "False/ProtectionUnconfirmed", ""}},
@@ -980,5 +993,95 @@ func TestExecFenceBindNeverWeakensStrengthened(t *testing.T) {
 	g.routes.attestErr = nil
 	if err := g.fence.BindCommittedAudit(t.Context(), g.b); err == nil || g.child() != "strict/unbound" {
 		t.Fatalf("bind: %v, child %s, want refused and strict/unbound", err, g.child())
+	}
+}
+
+// changingAttester runs change while the fence waits for the attestation.
+type changingAttester struct {
+	*routeBackend
+	change func()
+}
+
+func (a changingAttester) AttestCommittedAuditGeneration(ctx context.Context, b sandboxpolicy.Binding) (uint64, error) {
+	generation, err := a.routeBackend.AttestCommittedAuditGeneration(ctx, b)
+	a.change()
+	return generation, err
+}
+
+// BindCommittedAudit attests outside the fence's lock: custody or an epoch
+// that changed meanwhile (the route may be Strict now, R1) refuses the bind,
+// for an Audit child (a move) and a Strict one (a weaken).
+func TestExecFenceBindRefusedWhenChangedDuringAttestation(t *testing.T) {
+	children := map[string]func(*testing.T) *releaseRig{
+		"audit/unbound": func(t *testing.T) *releaseRig {
+			g := newReleaseRig(t, cellAudit)
+			g.refresh(1)
+			attestFails(g)
+			return g
+		},
+		"strict/dead": func(t *testing.T) *releaseRig {
+			g := newReleaseRig(t, cellStrict)
+			adoptedUnreleased(attestFails)(g)
+			return g
+		},
+	}
+	changes := map[string]func(*ExecFenceManager, uint64){
+		"none":             func(*ExecFenceManager, uint64) {},
+		"epoch":            func(m *ExecFenceManager, _ uint64) { m.nativeEpoch++ },
+		"receipt":          func(m *ExecFenceManager, key uint64) { m.native[key].maybeAudit = true },
+		"receipt replaced": func(m *ExecFenceManager, key uint64) { r := *m.native[key]; m.native[key] = &r },
+		"receipt gone":     func(m *ExecFenceManager, key uint64) { delete(m.native, key) },
+	}
+	for child, setup := range children {
+		for name, change := range changes {
+			t.Run(child+"/"+name, func(t *testing.T) {
+				g := setup(t)
+				if g.child() != child {
+					t.Fatalf("setup left child %s", g.child())
+				}
+				g.routes.attestErr = nil
+				before, ran := *g.kernel.child(), false
+				g.fence.SetAttester(changingAttester{g.routes, func() {
+					ran = true
+					g.fence.mu.Lock()
+					defer g.fence.mu.Unlock()
+					change(g.fence, fenceBindingID(g.b))
+				}})
+				err := g.fence.BindCommittedAudit(t.Context(), g.b)
+				if !ran {
+					t.Fatalf("the route was not attested: %v", err)
+				}
+				if name == "none" {
+					if err != nil || g.child() != "audit/us" {
+						t.Fatalf("unchanged: %v, child %s, want bound", err, g.child())
+					}
+					return
+				}
+				if err == nil || *g.kernel.child() != before {
+					t.Fatalf("bind %v, child %+v, want refused and unchanged %+v", err, *g.kernel.child(), before)
+				}
+			})
+		}
+	}
+}
+
+// DeniesExec is true only for a Strict child bound to no route: for a bound
+// one IG's route decides.
+func TestExecFenceDeniesExec(t *testing.T) {
+	g := newReleaseRig(t, cellStrict)
+	g.refresh(1)
+	if g.child() != "strict/us" || g.fence.DeniesExec(t.Context(), g.b) {
+		t.Fatalf("child %s: denies, want not for a bound Strict child", g.child())
+	}
+	if _, err := g.kernel.RefenceChild(g.kernel.row.PodRef, restartfence.ChildRef{}); err != nil {
+		t.Fatal(err)
+	}
+	if g.child() != "strict/unbound" || !g.fence.DeniesExec(t.Context(), g.b) {
+		t.Fatalf("child %s: does not deny, want an unbound Strict child to", g.child())
+	}
+	a := newReleaseRig(t, cellAudit)
+	a.refresh(1)
+	if a.child() != "audit/us" || a.fence.DeniesExec(t.Context(), a.b) {
+		t.Fatalf("child %s: denies, want not for Audit", a.child())
 	}
 }

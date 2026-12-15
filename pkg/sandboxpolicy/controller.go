@@ -1612,7 +1612,10 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		for key, binding := range c.bindings {
 			b := c.markClassChange(ctx, key, c.applyNativeID(key, c.holdExec(ctx, key, c.prepareBinding(ctx, key, binding, policies, classes, classErrors, policyErrors, networkPlans, filePlans), now)))
 			prepared[key] = b
-			fenceCandidates = append(fenceCandidates, holdCandidate(fenceCandidate(binding, b, c.execPlan(b.plan), policies), b))
+			candidate := holdCandidate(fenceCandidate(binding, b, c.execPlan(b.plan), policies), b)
+			sw := c.execSwitches[key]
+			candidate.ExecWithdrawn = sw.released && sw.rollbackEnded
+			fenceCandidates = append(fenceCandidates, candidate)
 		}
 		podHolds, err := c.options.ExecFence.Prepare(ctx, fenceCandidates)
 		if err != nil {
