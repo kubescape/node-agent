@@ -24,8 +24,8 @@ const sharedProductProfile = "g19pkg128"
 // Platforms), copied here so that a pin rotation in IG needs a reviewed
 // change here (TestCompiledInImageMatchesIGPin).
 var compiledProductManifests = map[string]string{
-	"amd64": "sha256:909fd38064ca2a2d15636b470be8da481d9e93402c984c52598097342ff49fb3",
-	"arm64": "sha256:5f8c429b099fe7bfbb4eb53b8cb866b1ce24d847e301805c4c876e03483b4872",
+	"amd64": "sha256:df0f092d05fcf6c53ed8eb9d0cd6be00eda77a350ff16e375e2e3155c0466b4f",
+	"arm64": "sha256:c1246e013cea1d89a9d6475bc78c9e18bbb48ff07b9908fb8992934c4ceb6a0b",
 }
 
 // compiledProductImage is the one product image the shared engine runs, on

@@ -449,7 +449,16 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 				result.ProtectionUnconfirmed = result.ProtectionUnconfirmed || r.protocolFault
 				return
 			}
-			health := r.instance.Check(ctx)
+			checkCtx := ctx
+			if r.pending == 0 && errors.Is(resultErr, fullruntime.ErrSharedRevisionNotCommitted) {
+				// The end of ctx may be what stopped the revision: a check
+				// on it would fail without looking at the previous route,
+				// which IG proved still in force.
+				var cancel context.CancelFunc
+				checkCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), b.operationTimeout)
+				defer cancel()
+			}
+			health := r.instance.Check(checkCtx)
 			result.ProtectionUnconfirmed = result.ProtectionUnconfirmed || r.protocolFault || health != nil
 			resultErr = errors.Join(resultErr, health)
 		} else if terminal != nil {

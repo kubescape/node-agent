@@ -350,7 +350,10 @@ func switchE2EEnabled() bool {
 //   - fuse: a child execs a file on a FUSE mount (holdFS) whose program
 //     header read is held.
 //
-// Expected while it is held: each refresh is refused with
+// Expected while it is held: a refresh whose publication time ends before the
+// drain timeout is refused as ExecModeSwitching, proven not committed
+// (ErrSharedRevisionNotCommitted) with nothing pending; each later one is
+// refused with
 // ExecModeSwitchDraining (wrapping IG's ErrSharedRevisionDraining), Ready
 // False with that reason, and the last-good Strict route still enforced
 // (EPERM, deny verdict of generation 1). Once released (and the exec
@@ -384,6 +387,17 @@ func TestExecSwitchDrainE2EKernel(t *testing.T) {
 		release = holdByFUSE(t, ctx, pod)
 	}
 	h.edit("drain", "uid-drain", api.ModeAudit, 2)
+	// The publication's time ends inside IG's drain wait: IG proves the
+	// revision not committed, so nothing stays pending.
+	timeout := h.full.operationTimeout
+	h.full.operationTimeout = SharedRevisionDrainTimeout / 3
+	err := h.refresh("cut short")
+	h.full.operationTimeout = timeout
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, fullruntime.ErrSharedRevisionNotCommitted) || errors.Is(err, sandboxpolicy.ErrPublicationPending) {
+		h.fail("cut short: refresh error %v, want the deadline, not committed and nothing pending", err)
+	}
+	h.ready("cut short", "uid-drain", metav1.ConditionFalse, sandboxpolicy.ExecModeSwitching, 2)
+	h.probe(pod, "cut short", "enforce", "uid-drain", 1)
 	for i := 1; i <= 2; i++ {
 		label := fmt.Sprintf("held %d", i)
 		start := time.Now()

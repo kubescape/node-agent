@@ -63,13 +63,13 @@ Copy the three to the guest. Common environment:
 ```sh
 export IG_EXEC_E2E=1 IG_EXEC_E2E_LAYOUT=/root/product-layout \
   IG_EXEC_E2E_IMAGE=enforce-exec-shared:g19pkg128 \
-  IG_EXEC_E2E_DIGEST=sha256:909fd38064ca2a2d15636b470be8da481d9e93402c984c52598097342ff49fb3 \
+  IG_EXEC_E2E_DIGEST=sha256:df0f092d05fcf6c53ed8eb9d0cd6be00eda77a350ff16e375e2e3155c0466b4f \
   IG_EXEC_E2E_PODS=/root/pods.sh
 ```
 
 `IG_EXEC_E2E_DIGEST` is the product image's manifest for the guest's
 architecture: the amd64 one above, or on an arm64 guest
-`sha256:5f8c429b099fe7bfbb4eb53b8cb866b1ce24d847e301805c4c876e03483b4872`.
+`sha256:c1246e013cea1d89a9d6475bc78c9e18bbb48ff07b9908fb8992934c4ceb6a0b`.
 
 The digest is the image's row in the product image table of
 [sandbox-policy.md](sandbox-policy.md); the tests fail if it is not IG's pin.
@@ -268,8 +268,10 @@ end of `bprm_execve`:
   `/tmp/f` in the pod's mount namespace. A child execs `/tmp/f/true`, and
   the read of its program headers is held. Needs `/dev/fuse`.
 
-Expected while the task is held: two refreshes, each refused with
-`ExecModeSwitchDraining` (wrapping IG's `ErrSharedRevisionDraining`, after
+Expected while the task is held: first a refresh whose publication time (1 s)
+ends inside IG's drain wait. It is refused as `ExecModeSwitching` with
+`ErrSharedRevisionNotCommitted` and nothing pending. Then two refreshes, each
+refused with `ExecModeSwitchDraining` (wrapping IG's `ErrSharedRevisionDraining`, after
 the drain timeout). Ready is False with that reason, and the denied path
 still gets EPERM with a deny verdict of generation 1. After the release,
 the next refresh commits: Ready True, with would-deny verdicts of

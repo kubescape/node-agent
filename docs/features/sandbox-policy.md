@@ -545,8 +545,8 @@ own architecture's:
 
 | Image (in `tracers.tar`) | Profile | Architecture | Manifest digest |
 |---|---|---|---|
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:909fd38064ca2a2d15636b470be8da481d9e93402c984c52598097342ff49fb3` |
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:5f8c429b099fe7bfbb4eb53b8cb866b1ce24d847e301805c4c876e03483b4872` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:df0f092d05fcf6c53ed8eb9d0cd6be00eda77a350ff16e375e2e3155c0466b4f` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:c1246e013cea1d89a9d6475bc78c9e18bbb48ff07b9908fb8992934c4ceb6a0b` |
 
 - The name, the manifest digests (`compiledProductManifests`) and the profile
   (`SharedProfile`) are IG's `fullruntime.SharedProductImagePins()` entry for
@@ -1761,7 +1761,7 @@ in [Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-str
   change the class of a live route (IG's class-change capability) and an
   exec restart fence that can weaken a child after the commit (restartfence
   `CommitClassWeaken`). The compiled-in product image
-  (`enforce-exec-shared:g19pkg128`, built from IG `85aeacac`) carries the
+  (`enforce-exec-shared:g19pkg128`, built from IG `6cd74946`) carries the
   image annotation `enforce-exec-shared-class-change: "1"`, and the engine
   asks the started node (`NodeEnforcer.SupportsClassChange`). Until the
   node starts, the engine answers with the annotation it read from the
@@ -1837,26 +1837,24 @@ in [Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-str
   image-index refusal keeps its own retry.
 - **Not committed.** IG reads the route back after a lost reply, a
   failed undo or a cancelled context. A revision it proves not committed
-  (the route still at the expected generation, or a publish command that
-  never reached the kernel; `fullruntime.ErrSharedRevisionNotCommitted`) is a
+  (the route reads back as the previous one, or a publish command never
+  reached the kernel; `fullruntime.ErrSharedRevisionNotCommitted`) is a
   definite refusal: IG released the staged object, nothing stays pending,
   the last-good route stays, and the route is not treated as possibly
   Audit (`TestSharedRevisionNotCommittedIsDefinite`). A reply that the
   program returned stands even after the context ended, so it is never an
-  unknown outcome. Exception: IG does not mark a revision that ends
-  while it waits for the slot's lock or for another stage, whose own stage
-  fails, or whose context ends while it waits for a drain. A drain timeout
-  is no exception: it is `ErrSharedRevisionDraining`, a definite refusal,
-  and comes first unless more than about 2 s of the publication's 5 s
-  (`FullOperationTimeout`) passed before the drain's 3 s
-  (`SharedRevisionDrainTimeout`) started. A context that ends after the
-  stage, before the publish command, is marked. In the exception, nothing was published and the
-  kernel keeps the last-good route, but node-agent cannot tell, so it
-  treats the error as one IG does not classify (next item): the revision
-  stays pending, the policy stops claiming the last-good Strict route, and
-  an edit back to Strict is refused until an Audit plan commits or the
-  container restarts. A lock wait ends that way only when a slow or failing
-  cleanup holds the lock for most of the publication's time limit.
+  unknown outcome. This includes a revision stopped by the end of its
+  context before the publish (while it waits for the slot's lock or for
+  another stage, or during its own stage), or while it waits for a drain,
+  if IG then reads the route back as the previous one. The backend's check of
+  the route then gets its own time limit, so the binding stays confirmed
+  (`TestSharedRevisionEndedByTimeoutKeepsLastGood`, and the refresh cut short
+  in `TestExecSwitchDrainE2EKernel`). IG does not mark
+  a stage that fails for another reason, a route it cannot read back, or a
+  slot whose earlier revision is still undecided: node-agent treats such an
+  error as one IG does not classify (next item), so the policy stops claiming
+  the last-good Strict route although the kernel may still enforce it. A
+  drain timeout is `ErrSharedRevisionDraining`, also a definite refusal.
 - **Unknown outcome.** A switch publication whose outcome IG could not
   decide (`fullruntime.ErrSharedPublishUnknown`: the read-back failed or
   matched neither case; or an error IG does not classify) stays

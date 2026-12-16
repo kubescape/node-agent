@@ -971,8 +971,8 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 //   - committed: PublishCompiled succeeded.
 //   - definite: refused before any commit (a stale compilation, any
 //     ErrSharedRetryableRefusal, a drain included, a revision IG proved not
-//     committed (ErrSharedRevisionNotCommitted: the route read back at the
-//     expected generation, or a command that never ran), the mapping
+//     committed (ErrSharedRevisionNotCommitted: the route read back as the
+//     previous one, or a command that never ran), the mapping
 //     gate's image-index refusal, a compile or admission error). IG
 //     discarded the staged object.
 //   - unknown: any other error (ErrSharedPublishUnknown: IG's read-back
@@ -1206,8 +1206,9 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
 		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))
 		gateRefused := input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable)
-		// A revision IG proved not committed (the route read back at the
-		// expected generation, or a command that never ran) is definite.
+		// A revision IG proved not committed (the route read back as the
+		// previous one, or a command that never ran) is definite, also one
+		// that the end of ctx stopped.
 		retryable := draining || errors.Is(err, fullruntime.ErrSharedRetryableRefusal) || errors.Is(err, fullruntime.ErrSharedRevisionNotCommitted)
 		if retryable && !gateRefused && (i.generation != 0 || resuming) && !errors.As(err, &outcomeUnknown) {
 			// A definite refusal before its commit (a drain past the

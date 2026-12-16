@@ -718,6 +718,53 @@ func testImageStoreConfig(t *testing.T, ref string, config []byte) (*memory.Stor
 	return store, m.Digest.String()
 }
 
+// The end of the publication's time stopped the revision: the binding's check
+// must not fail on that same ended context. IG proved the revision not
+// committed, so the check looks at the route: the last-good Strict one is
+// confirmed, another generation is not. An error without that proof, or a
+// resume whose earlier outcome is unknown, stays unconfirmed.
+func TestSharedRevisionEndedByTimeoutKeepsLastGood(t *testing.T) {
+	notCommitted := fmt.Errorf("revise slot 1: %w: %w", context.DeadlineExceeded, fullruntime.ErrSharedRevisionNotCommitted)
+	for name, tc := range map[string]struct {
+		err                          error
+		moved, unconfirmed, unproven bool
+		resume                       bool
+	}{
+		"not committed":              {err: notCommitted},
+		"not committed, route moved": {err: notCommitted, moved: true, unconfirmed: true},
+		"not committed, on a resume": {err: notCommitted, resume: true, unconfirmed: true, unproven: true},
+		"no proof":                   {err: context.DeadlineExceeded, unconfirmed: true, unproven: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f, _ := switchFixture(t, true)
+			if r, err := f.backend.Replace(ctx, f.binding, singlePlan()); err != nil || !r.Committed {
+				t.Fatalf("Strict publication: %+v %v", r, err)
+			}
+			s := f.node.sessions[0]
+			if tc.resume {
+				s.publishErr = errors.New("reply lost")
+				if _, err := f.backend.Replace(ctx, f.binding, intent(auditPlan())); !errors.Is(err, sandboxpolicy.ErrPublicationPending) {
+					t.Fatalf("unclassified error: %v, want pending", err)
+				}
+				s.publishErr = nil
+			}
+			f.backend.operationTimeout = 20 * time.Millisecond
+			s.publishErrFor = func(fullruntime.SharedBindingPolicy) error {
+				time.Sleep(2 * f.backend.operationTimeout) // past the publication's end
+				if tc.moved {
+					s.route++
+				}
+				return tc.err
+			}
+			r, err := f.backend.Replace(ctx, f.binding, intent(auditPlan()))
+			if r.Committed || r.ProtectionUnconfirmed != tc.unconfirmed || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sandboxpolicy.ErrPublicationPending) != tc.unproven {
+				t.Fatalf("%+v %v, want unconfirmed %v, pending %v", r, err, tc.unconfirmed, tc.unproven)
+			}
+		})
+	}
+}
+
 // A revision IG proved not committed (IG #80: the route read back at the
 // expected generation after a lost reply, or a command that never ran) is
 // definite: nothing stays pending, the guard is not told the route may be
@@ -728,6 +775,8 @@ func TestSharedRevisionNotCommittedIsDefinite(t *testing.T) {
 	for name, refusal := range map[string]error{
 		"lost reply": fmt.Errorf("revise: revise slot 1: reply lost: %w", fullruntime.ErrSharedRevisionNotCommitted),
 		"not run":    fmt.Errorf("revise: revise slot 1: command not run: context canceled: %w", fullruntime.ErrSharedRevisionNotCommitted),
+		// IG #86: the end of the context before the publish, or after a refused one.
+		"context ended": fmt.Errorf("revise slot 1: %w: %w", context.DeadlineExceeded, fullruntime.ErrSharedRevisionNotCommitted),
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
