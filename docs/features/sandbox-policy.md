@@ -1848,10 +1848,15 @@ in [Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-str
   unknown outcome. This includes a revision stopped by the end of its
   context before the publish (while it waits for the slot's lock or for
   another stage, or during its own stage), or while it waits for a drain,
-  if IG then reads the route back as the previous one. The backend's check of
-  the route then gets its own time limit, so the binding stays confirmed
-  (`TestSharedRevisionEndedByTimeoutKeepsLastGood`, and the refresh cut short
-  in `TestExecSwitchDrainE2EKernel`). IG does not mark
+  if IG then reads the route back as the previous one. After a timeout the
+  backend's check of the route gets its own time limit, so the binding stays
+  confirmed (`TestSharedRevisionEndedByTimeoutKeepsLastGood`, and the refresh
+  cut short in `TestExecSwitchDrainE2EKernel`). It is unconfirmed when that
+  check ends after its limit, when a withdrawal or the backend's close starts
+  before the check ends, or when the caller cancelled the refresh before the
+  check (`TestSharedLastGoodCheckEnds`). IG's route inspection takes no context, so
+  a check that already runs is not cut short: a withdrawal waits for it, and
+  its late result is refused. IG does not mark
   a stage that fails for another reason, a route it cannot read back, or a
   slot whose earlier revision is still undecided: node-agent treats such an
   error as one IG does not classify (next item), so the policy stops claiming

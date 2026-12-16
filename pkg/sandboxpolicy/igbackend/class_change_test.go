@@ -10,6 +10,7 @@ import (
 	goruntime "runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
@@ -763,6 +764,109 @@ func TestSharedRevisionEndedByTimeoutKeepsLastGood(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The renewed check of the last-good route (the test above) still ends: one
+// that outlives its own deadline confirms nothing, and neither does one for a
+// binding that Withdraw or Close drains, or for a caller that gave up. The
+// clock is synctest's, so every case is exact.
+func TestSharedLastGoodCheckEnds(t *testing.T) {
+	type env struct {
+		backend *FullBackend
+		cancel  context.CancelFunc // the caller's context
+		drain   func(withdraw bool)
+	}
+	expire := func(e env) { time.Sleep(2 * e.backend.operationTimeout) }
+	for name, tc := range map[string]struct {
+		revision, check func(env) // run during the revision, and during the check after it
+		confirmed       bool
+	}{
+		"in time":                              {revision: expire, confirmed: true},
+		"slow inspection":                      {revision: expire, check: expire},
+		"withdraw during the revision":         {revision: func(e env) { e.drain(true) }},
+		"withdraw after the revision's time":   {revision: func(e env) { expire(e); e.drain(true) }},
+		"withdraw during the check":            {revision: expire, check: func(e env) { e.drain(true) }},
+		"close during the check":               {revision: expire, check: func(e env) { e.drain(false) }},
+		"caller cancelled during the revision": {revision: func(e env) { e.cancel() }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f, _ := switchFixture(t, true)
+				if r, err := f.backend.Replace(t.Context(), f.binding, singlePlan()); err != nil || !r.Committed {
+					t.Fatalf("Strict publication: %+v %v", r, err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var drained chan error
+				e := env{backend: f.backend, cancel: cancel, drain: func(withdraw bool) {
+					drained = make(chan error, 1)
+					go func() {
+						if !withdraw {
+							drained <- f.backend.Close(context.Background())
+							return
+						}
+						r, err := f.backend.Withdraw(context.Background(), f.binding)
+						if err == nil && !r.Committed {
+							err = errors.New("withdrawal not committed")
+						}
+						drained <- err
+					}()
+					synctest.Wait() // it drains the record and waits for its lock
+				}}
+				s := f.node.sessions[0]
+				checks := 0
+				s.publishErrFor = func(fullruntime.SharedBindingPolicy) error {
+					tc.revision(e)
+					healthy := s.status
+					s.status = func(st *fullruntime.SharedBindingStatus) {
+						s.status = healthy // the check's inspection only, not the withdrawal's
+						healthy(st)
+						checks++
+						if tc.check != nil {
+							tc.check(e)
+						}
+					}
+					return fmt.Errorf("revise slot 1: context ended: %w", fullruntime.ErrSharedRevisionNotCommitted)
+				}
+				r, err := f.backend.Replace(ctx, f.binding, intent(auditPlan()))
+				if r.Committed || r.ProtectionUnconfirmed == tc.confirmed || !errors.Is(err, fullruntime.ErrSharedRevisionNotCommitted) {
+					t.Errorf("%+v %v, want confirmed %v", r, err, tc.confirmed)
+				}
+				if tc.check != nil && checks != 1 {
+					t.Errorf("%d inspections by the check, want 1", checks)
+				}
+				if drained != nil {
+					if err := <-drained; err != nil {
+						t.Errorf("drain: %v", err)
+					}
+				}
+			})
+		})
+	}
+}
+
+// A fence attestation whose reading ends after its deadline returns no
+// generation.
+func TestSharedFenceAttestationEndsLate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, _ := switchFixture(t, true)
+		plan := singlePlan()
+		if r, err := f.backend.Replace(t.Context(), f.binding, plan); err != nil || !r.Committed {
+			t.Fatalf("Strict publication: %+v %v", r, err)
+		}
+		if g, err := f.backend.AttestFenceGeneration(t.Context(), f.binding, plan.Revision); err != nil || g == 0 {
+			t.Fatalf("attestation in time: %d %v", g, err)
+		}
+		s := f.node.sessions[0]
+		healthy := s.status
+		s.status = func(st *fullruntime.SharedBindingStatus) {
+			healthy(st)
+			time.Sleep(2 * f.backend.operationTimeout)
+		}
+		if g, err := f.backend.AttestFenceGeneration(t.Context(), f.binding, plan.Revision); g != 0 || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("late attestation: %d %v", g, err)
+		}
+	})
 }
 
 // A revision IG proved not committed (IG #80: the route read back at the

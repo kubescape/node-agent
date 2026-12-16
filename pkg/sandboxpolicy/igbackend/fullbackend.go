@@ -450,13 +450,22 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 				return
 			}
 			checkCtx := ctx
-			if r.pending == 0 && errors.Is(resultErr, fullruntime.ErrSharedRevisionNotCommitted) {
-				// The end of ctx may be what stopped the revision: a check
-				// on it would fail without looking at the previous route,
-				// which IG proved still in force.
+			if r.pending == 0 && !errors.Is(ctx.Err(), context.Canceled) && errors.Is(resultErr, fullruntime.ErrSharedRevisionNotCommitted) {
+				// The deadline of ctx may be what stopped the revision: a
+				// check on it would fail without looking at the previous
+				// route, which IG proved still in force. A cancelled ctx
+				// (the caller, Withdraw or Close) gets no new time.
 				var cancel context.CancelFunc
 				checkCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), b.operationTimeout)
 				defer cancel()
+				// Withdraw and Close end this check too, also one that
+				// drained the record after ctx's deadline.
+				b.mu.Lock()
+				r.cancel = cancel
+				if r.draining {
+					cancel()
+				}
+				b.mu.Unlock()
 			}
 			health := r.instance.Check(checkCtx)
 			result.ProtectionUnconfirmed = result.ProtectionUnconfirmed || r.protocolFault || health != nil

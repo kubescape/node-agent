@@ -1436,6 +1436,11 @@ func (i *sharedInstance) attestFenceGeneration(ctx context.Context) (uint64, err
 	if err := errors.Join(i.engine.nodeReady(), fault, status.Protected(committed)); err != nil {
 		return 0, err
 	}
+	// IG's Inspect and Ready take no context: a reading that ended after ctx
+	// confirms nothing.
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	return committed, nil
 }
 
