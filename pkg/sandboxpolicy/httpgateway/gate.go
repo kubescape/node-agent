@@ -649,8 +649,9 @@ func (g *HealthGate) observeHealth(ctx context.Context, h Health, starved bool, 
 	if len(g.opened) > 0 {
 		return nil
 	}
-	// A lapse not adopted yet (its bindings could not be read) is not covered by this window's kills.
-	if g.lapsed {
+	// A lapse not adopted yet (its bindings could not be read), or a recovery flag not read yet (no renewal
+	// succeeded), is not covered by this window's kills.
+	if g.lapsed || !g.renewed {
 		return nil
 	}
 	var werrs []error

@@ -1289,3 +1289,32 @@ func TestGateUnadoptedLapseKeepsRecoveryPending(t *testing.T) {
 		t.Errorf("kills %v, flag %v: want both pods killed and the flag cleared", f.kills, f.maps.pending)
 	}
 }
+
+// A process whose renewals all fail does not know yet whether a recovery is
+// pending: an adopted window (an open row) must not close and clear the flag
+// before a renewal read it. The deny pod, with no open row, is killed once one does.
+func TestGateUnreadFlagKeepsRecoveryPending(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.bindings[100] = Binding{ID: 1, Gate: GateFailingOpen}
+	f.maps.bindings[101] = Binding{ID: 1, Gate: GateFailingOpen}
+	f.maps.pending = true
+	f.maps.renewErr = errInjected
+	for range 21 {
+		if err := f.gate.Observe(context.Background(), f.healthy()); !errors.Is(err, errInjected) {
+			t.Fatalf("observe: %v, want the failed renewal", err)
+		}
+		f.clock = f.clock.Add(tick)
+	}
+	if !f.maps.pending || f.gate.Status().State == GateRedirecting {
+		t.Fatalf("flag %v, state %d: the window closed before a renewal read the flag", f.maps.pending, f.gate.Status().State)
+	}
+	// The adopted row's kill may already have run; the flag's window kills both pods again.
+	f.kills = nil
+	f.maps.renewErr = nil
+	f.step(0, f.healthy())
+	f.step(10*time.Second, f.healthy())
+	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
+	if f.maps.pending || !reflect.DeepEqual(f.kills, []string{"allow", "deny"}) {
+		t.Errorf("flag %v, kills %v: want both pods killed and the flag cleared", f.maps.pending, f.kills)
+	}
+}
