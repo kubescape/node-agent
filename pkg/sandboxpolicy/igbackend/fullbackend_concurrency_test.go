@@ -3,6 +3,7 @@ package igbackend
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,15 +158,16 @@ func TestFullBackendEngineCloseRetainsOwnershipUntilSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.instance.failStop = true
-	if err := b.Close(ctx); err == nil || e.closes != 0 || lease.closed != 0 {
-		t.Fatal("engine/source released before failed binding cleanup", err)
+	// The engine close is attempted after a failed stop; the engine refuses it.
+	if err := b.Close(ctx); err == nil || !strings.Contains(err.Error(), "drain\n") || !strings.Contains(err.Error(), "engine closed before instance drained") || e.closes != 1 || lease.closed != 0 {
+		t.Fatalf("close after a failed stop: %v, engine closes %d, lease closed %d", err, e.closes, lease.closed)
 	}
 	if _, err := b.Replace(ctx, binding, verdictPlan()); err == nil {
 		t.Fatal("closed backend admitted binding")
 	}
 	e.instance.failStop = false
 	e.closeErr = errors.New("shared collection drain")
-	if err := b.Close(ctx); err == nil || e.closes != 1 || lease.closed != 1 {
+	if err := b.Close(ctx); !errors.Is(err, e.closeErr) || e.closes != 2 || lease.closed != 1 {
 		t.Fatal("failed engine cleanup lost ownership", err)
 	}
 	if _, err := b.Replace(ctx, binding, verdictPlan()); err == nil {
@@ -178,7 +180,7 @@ func TestFullBackendEngineCloseRetainsOwnershipUntilSuccess(t *testing.T) {
 	if err := b.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if e.closes != 2 || e.instance.stops != 2 || lease.closed != 1 {
+	if e.closes != 3 || e.instance.stops != 2 || lease.closed != 1 {
 		t.Fatalf("duplicate successful cleanup: engine=%d stop=%d lease=%d", e.closes, e.instance.stops, lease.closed)
 	}
 }

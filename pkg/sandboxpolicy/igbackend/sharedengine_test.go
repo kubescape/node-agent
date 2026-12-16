@@ -377,6 +377,110 @@ func TestSharedEngineBackendLifecycle(t *testing.T) {
 	}
 }
 
+// A failed stop leaves its route bound: Close stops the other binding, and
+// the engine refuses to stop the node until a retry removed the route.
+func TestSharedEngineCloseKeepsNodeWhileRouteBound(t *testing.T) {
+	f := newProductFixture(t)
+	ctx := context.Background()
+	other := f.binding
+	other.ContainerID, other.CgroupID = "other", f.binding.CgroupID+1
+	for _, b := range []sandboxpolicy.Binding{f.binding, other} {
+		f.source.lease = &fullTestLease{}
+		if r, err := f.backend.Replace(ctx, b, singlePlan()); err != nil || !r.Committed {
+			t.Fatalf("replace %+v %v", r, err)
+		}
+	}
+	stuck := f.node.sessions[0]
+	stuck.removeErr = errors.New("withdraw refused")
+	err := f.backend.Close(ctx)
+	if !errors.Is(err, stuck.removeErr) || !strings.Contains(err.Error(), "still owns 1 bindings") {
+		t.Fatalf("close: %v", err)
+	}
+	if f.node.stops != 0 || f.engine.startedNode() == nil || len(f.node.sessions[1].removedAt) != 1 {
+		t.Fatalf("node stops %d, other binding removed at %v", f.node.stops, f.node.sessions[1].removedAt)
+	}
+	stuck.removeErr = nil
+	for range 2 { // the second Close repeats nothing
+		if err := f.backend.Close(ctx); err != nil || f.node.stops != 1 {
+			t.Fatalf("retried close %v, node stops %d", err, f.node.stops)
+		}
+	}
+}
+
+// A failed stop that leaves no route (only a node-agent lease whose Close
+// fails) does not keep the node open.
+func TestSharedEngineClosesNodeAfterFailedLeaseClose(t *testing.T) {
+	f := newProductFixture(t)
+	ctx := context.Background()
+	if err := f.engine.StartNode(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.source.prepareErr, f.source.lease.failClose = errors.New("prepare"), true
+	if _, err := f.backend.Replace(ctx, f.binding, singlePlan()); !errors.Is(err, f.source.prepareErr) {
+		t.Fatalf("replace %v", err)
+	}
+	if err := f.backend.Close(ctx); err == nil || !strings.Contains(err.Error(), "lease close") || f.node.stops != 1 {
+		t.Fatalf("close %v, node stops %d", err, f.node.stops)
+	}
+	f.source.lease.failClose = false
+	if err := f.backend.Close(ctx); err != nil || f.node.stops != 1 || f.source.lease.closed != 1 {
+		t.Fatalf("retried close %v, node stops %d, lease closed %d", err, f.node.stops, f.source.lease.closed)
+	}
+}
+
+// A Replace inside a node start that ignores its cancellation holds its
+// record lock and the engine's start lock: Close ends with its context,
+// reports the engine close that did not run, and a later Close finishes.
+func TestSharedEngineCloseDuringNodeStartEndsWithContext(t *testing.T) {
+	f := newProductFixture(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.engine.start = func(context.Context) (sharedNode, error) {
+		close(entered)
+		<-release
+		return f.node, nil
+	}
+	replaced := make(chan error, 1)
+	go func() {
+		_, err := f.backend.Replace(context.Background(), f.binding, singlePlan())
+		replaced <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-replaced:
+		t.Fatalf("Replace ended before the node start: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Replace did not reach the node start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	closed := make(chan error, 1)
+	go func() { closed <- f.backend.Close(ctx) }()
+	var err error
+	select {
+	case err = <-closed:
+	case <-time.After(10 * time.Second):
+		t.Error("Close waited for the node start past its context")
+	}
+	close(release)
+	select {
+	case replaceErr := <-replaced:
+		if replaceErr == nil {
+			t.Error("Replace committed on a closing backend")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Replace did not end after the node start")
+	}
+	if t.Failed() {
+		return
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "close exec engine") {
+		t.Fatalf("close during a node start: %v", err)
+	}
+	if err := f.backend.Close(context.Background()); err != nil || f.node.stops != 1 {
+		t.Fatalf("retried close %v, node stops %d", err, f.node.stops)
+	}
+}
+
 func TestSharedEngineStaleRetryIsBounded(t *testing.T) {
 	f := newSharedFixture(t)
 	f.node.route0 = 0

@@ -677,9 +677,12 @@ func (e *SharedEngine) unregister(i *sharedInstance, scopes ...uint64) {
 
 // Close stops the node after every instance was stopped. An error retains
 // the node for a retried Close; no binding is admitted after Close found
-// none (a Start that reserved its cgroup first makes Close refuse).
+// none (a Start that reserved its cgroup first makes Close refuse). A node
+// start in progress is waited for only until ctx ends.
 func (e *SharedEngine) Close(ctx context.Context) error {
-	e.startMu.Lock()
+	if err := lockFullMutex(ctx, &e.startMu); err != nil {
+		return err
+	}
 	defer e.startMu.Unlock()
 	e.mu.Lock()
 	live := max(len(e.instances), len(e.cgroups))
