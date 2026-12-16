@@ -439,12 +439,18 @@ func TestSharedEngineCloseDuringNodeStartEndsWithContext(t *testing.T) {
 		<-release
 		return f.node, nil
 	}
-	replaced := make(chan struct{})
+	replaced := make(chan error, 1)
 	go func() {
-		defer close(replaced)
-		_, _ = f.backend.Replace(context.Background(), f.binding, singlePlan())
+		_, err := f.backend.Replace(context.Background(), f.binding, singlePlan())
+		replaced <- err
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-replaced:
+		t.Fatalf("Replace ended before the node start: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Replace did not reach the node start")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	closed := make(chan error, 1)
@@ -456,7 +462,14 @@ func TestSharedEngineCloseDuringNodeStartEndsWithContext(t *testing.T) {
 		t.Error("Close waited for the node start past its context")
 	}
 	close(release)
-	<-replaced
+	select {
+	case replaceErr := <-replaced:
+		if replaceErr == nil {
+			t.Error("Replace committed on a closing backend")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Replace did not end after the node start")
+	}
 	if t.Failed() {
 		return
 	}
