@@ -24,6 +24,30 @@ func ConvertEvent(eventType utils.EventType, event utils.K8sEvent) (ProcessEvent
 	}
 }
 
+// IsThreadEvent reports whether a fork or exit event describes one thread of a
+// process and not the process itself.
+//
+// The kernel raises sched_process_fork for every new thread and
+// sched_process_exit for every thread that ends, and both events carry the
+// process id (tgid). The tree is keyed by process id, so it must not read a
+// thread exit as the death of the process, nor a thread start as a new process
+// under the same id.
+//
+// The main thread has a thread id equal to the process id. A zero thread id
+// means the event does not carry one (the /proc exit fallback), and such an
+// event is taken as a process event.
+func IsThreadEvent(eventType utils.EventType, event utils.K8sEvent) bool {
+	if eventType != utils.ForkEventType && eventType != utils.ExitEventType {
+		return false
+	}
+	e, ok := event.(utils.EnrichEvent)
+	if !ok {
+		return false
+	}
+	tid := uint32(e.GetPID64())
+	return tid != 0 && tid != e.GetPID()
+}
+
 // convertExecEvent converts an ExecEvent to ProcessEvent
 func convertExecEvent(execEvent utils.ExecEvent) ProcessEvent {
 	event := ProcessEvent{
