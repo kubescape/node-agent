@@ -39,6 +39,8 @@ type fakeMaps struct {
 	renewErr error
 	pending  bool
 	clears   int
+	// failBindings fails that many Bindings reads.
+	failBindings int
 }
 
 func newFakeMaps() *fakeMaps {
@@ -56,6 +58,10 @@ func (f *fakeMaps) Bindings() (map[uint64]Binding, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failBindings > 0 {
+		f.failBindings--
+		return nil, errInjected
+	}
 	out := map[uint64]Binding{}
 	for k, v := range f.bindings {
 		out[k] = v

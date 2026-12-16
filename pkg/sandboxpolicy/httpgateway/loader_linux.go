@@ -572,24 +572,34 @@ func (r *Redirect) RenewLease() (lapsed, pending bool, err error) {
 	if err != nil {
 		return false, false, err
 	}
-	old := st.until
+	old, wasPending := st.until, st.pending
 	lapsed = now >= old
-	st.until, st.pending = now+uint64(LeaseLifetime), st.pending || lapsed
+	// The flag is set provisionally: the old lease may run out before this write lands.
+	st.until, st.pending = now+uint64(LeaseLifetime), true
 	encodeLease(value[:], st)
 	if err := m.Put(uint32(0), value); err != nil {
 		return false, false, fmt.Errorf("httpgateway: renew the lease: %w", err)
 	}
+	betweenLeaseWrites()
 	// Measured after the write: a connect up to it saw the old lease.
-	if after, err := monoNow(); !lapsed && (err != nil || after >= old) {
-		st.pending = true
-		encodeLease(value[:], st)
-		if err := m.Put(uint32(0), value); err != nil {
-			return false, false, fmt.Errorf("httpgateway: record the lapse: %w", err)
-		}
-		lapsed = true
+	after, err := monoNow()
+	if lapsed || err != nil || after >= old {
+		return true, true, nil
 	}
-	return lapsed, st.pending, nil
+	if wasPending {
+		return false, true, nil
+	}
+	st.pending = false
+	encodeLease(value[:], st)
+	if err := m.Put(uint32(0), value); err != nil {
+		// The flag stays set: at worst one needless recovery.
+		return false, true, fmt.Errorf("httpgateway: clear the provisional recovery flag: %w", err)
+	}
+	return false, false, nil
 }
+
+// betweenLeaseWrites runs after RenewLease's first write (tests).
+var betweenLeaseWrites = func() {}
 
 // ClearRecoveryPending clears the recovery flag once a window's direct connections are closed.
 func (r *Redirect) ClearRecoveryPending() error {

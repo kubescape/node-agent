@@ -323,9 +323,12 @@ included, opens a fail-open window: the gate reports `failing_open`, every
 binding is on the list to kill (also a `deny` one: it may have been `allow`
 during the lapse, and the kill only closes direct connections), and the
 recovery above runs once the gateway has been healthy for 10 seconds,
-resetting the direct connections opened during the lapse. The same map write
-that renews the lease sets `recovery_pending` in `cfg`, and the recovery
-clears it once its kills ran: a node-agent that stops in between leaves the
+resetting the direct connections opened during the lapse. The map write that
+renews the lease sets `recovery_pending` in `cfg`; a second write clears it
+again only when the clock read after the first shows the old lease was still
+running and no recovery was pending. The recovery clears it once its kills
+ran, and not while a lapse it has not adopted yet (its bindings could not be
+read) is outstanding: a node-agent that stops in between leaves the
 recovery to the next one, whose first renewal adopts the flag. The renewal itself sends the `allow` pods' new
 connections to the gateway again at once; a pod bound during the window
 follows the window, as above. The lease survives a restart in the pinned `cfg`; a `cfg` from before the

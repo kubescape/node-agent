@@ -31,6 +31,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -2072,5 +2073,47 @@ func TestGateAdoptsLapsedLease(t *testing.T) {
 	}
 	if st, err := g.redirect.leaseNow(); err != nil || st.pending {
 		t.Errorf("lease after the recovery: %+v %v, want the flag cleared", st, err)
+	}
+}
+
+// TestRenewLeaseWritesLapseProvisionally: the write that replaces the old
+// deadline already carries the recovery flag, so a process that stops before
+// the clock is read again loses no lapse. The flag is cleared after only when
+// the old lease was still running and no recovery was pending; a lease that
+// runs out between the two clock reads is a lapse.
+func TestRenewLeaseWritesLapseProvisionally(t *testing.T) {
+	e := newEnv(t)
+	t.Cleanup(func() { betweenLeaseWrites = func() {} })
+	var seen leaseState
+	betweenLeaseWrites = func() {
+		var err error
+		if seen, err = e.redirect.leaseNow(); err != nil {
+			t.Error(err)
+		}
+	}
+	e.setLease(monotonicNow(t) + uint64(time.Minute))
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || lapsed || pending {
+		t.Errorf("renewal of a running lease: lapsed %v pending %v %v, want neither", lapsed, pending, err)
+	}
+	if !seen.pending {
+		t.Errorf("between the writes: %+v, want the flag set provisionally", seen)
+	}
+	if st, err := e.redirect.leaseNow(); err != nil || st.pending {
+		t.Errorf("after the renewal: %+v %v, want the flag cleared", st, err)
+	}
+
+	// The old lease runs out between the write and the second clock read.
+	old := monotonicNow(t) + uint64(20*time.Millisecond)
+	e.setLease(old)
+	betweenLeaseWrites = func() {
+		for monotonicNow(t) <= old {
+			runtime.Gosched()
+		}
+	}
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || !lapsed || !pending {
+		t.Errorf("renewal of a lease that ran out meanwhile: lapsed %v pending %v %v, want both", lapsed, pending, err)
+	}
+	if st, err := e.redirect.leaseNow(); err != nil || !st.pending {
+		t.Errorf("after that renewal: %+v %v, want the flag kept", st, err)
 	}
 }

@@ -1259,3 +1259,33 @@ func TestGateLapseKillsBindingTurnedDeny(t *testing.T) {
 		t.Errorf("kills %v, want the pod that turned deny", f.kills)
 	}
 }
+
+// A lapse whose bindings could not be read is not adopted yet: the older
+// window it falls into must not close, or it would clear the pinned flag. A
+// process that restarts then still adopts the lapse and cleans up a pod the
+// older window never covered (deny at its start, maybe allow during the lapse).
+func TestGateUnadoptedLapseKeepsRecoveryPending(t *testing.T) {
+	f := newGateFixture(t)
+	f.step(0, f.healthy())
+	f.step(tick, Health{})
+	f.step(tick, f.healthy())
+	f.maps.lapsed = true
+	f.maps.failBindings = 1
+	f.clock = f.clock.Add(10 * time.Second)
+	if err := f.gate.Observe(context.Background(), f.healthy()); !errors.Is(err, errInjected) {
+		t.Fatalf("observe: %v, want the failed read", err)
+	}
+	if !f.maps.pending || f.gate.Status().State == GateRedirecting {
+		t.Fatalf("flag %v, state %d: the older window closed over a lapse not adopted yet", f.maps.pending, f.gate.Status().State)
+	}
+
+	// The next process.
+	f.kills = nil
+	f.gate = NewHealthGate(DefaultGateConfig(), f.maps, f, func() []PodState { return f.pods }, func() time.Time { return f.clock })
+	f.step(0, f.healthy())
+	f.step(10*time.Second, f.healthy())
+	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
+	if !reflect.DeepEqual(f.kills, []string{"allow", "deny"}) || f.maps.pending {
+		t.Errorf("kills %v, flag %v: want both pods killed and the flag cleared", f.kills, f.maps.pending)
+	}
+}

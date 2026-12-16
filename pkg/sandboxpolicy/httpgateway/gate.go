@@ -649,6 +649,10 @@ func (g *HealthGate) observeHealth(ctx context.Context, h Health, starved bool, 
 	if len(g.opened) > 0 {
 		return nil
 	}
+	// A lapse not adopted yet (its bindings could not be read) is not covered by this window's kills.
+	if g.lapsed {
+		return nil
+	}
 	var werrs []error
 	for cgroup, b := range bindings {
 		if b.Gate == GateRedirecting {
