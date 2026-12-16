@@ -1582,9 +1582,11 @@ func (e *SharedEngine) bindingFaults() error {
 // ours with the Unknown reason and message added to the message. A healthy
 // node never turns it into Healthy. Ours reports a fail-closed Degraded
 // window, a refused task without birth lineage in that window
-// (RuntimeEntry), verdict event loss, the image ledger fault, any other Degraded
-// condition of a product node (SharedNodeDegraded), a binding's latched
-// protocol fault (BindingProtocolFault) and unavailable witnesses.
+// (RuntimeEntry), verdict event loss, the image ledger fault, a missed setns
+// stash (SetnsStashMissed: Audit to Strict is refused on the node), any other
+// Degraded condition of a product node (SharedNodeDegraded: also a stash miss
+// count that IG cannot read), a binding's latched protocol fault
+// (BindingProtocolFault) and unavailable witnesses.
 func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedGeneration int64, now metav1.Time) {
 	ready := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "QualificationOnly", ObservedGeneration: observedGeneration, LastTransitionTime: now}
 	degraded := metav1.Condition{Type: "Degraded", Status: metav1.ConditionFalse, Reason: "Healthy", ObservedGeneration: observedGeneration, LastTransitionTime: now}
@@ -1648,7 +1650,10 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 			if errors.Is(h.Degraded, fullruntime.ErrSharedImageLedger) {
 				reasons["ImageLedger"] = struct{}{}
 			}
-			if !errors.Is(h.Degraded, fullruntime.ErrSharedFailClosedDegraded) && !errors.Is(h.Degraded, fullruntime.ErrSharedVerdictEventLoss) && !errors.Is(h.Degraded, fullruntime.ErrSharedImageLedger) {
+			if errors.Is(h.Degraded, fullruntime.ErrSharedSetnsStashMissed) {
+				reasons["SetnsStashMissed"] = struct{}{}
+			}
+			if otherNodeDegraded(h.Degraded) {
 				reasons["SharedNodeDegraded"] = struct{}{}
 			}
 			details = append(details, "node degraded: "+h.Degraded.Error())
@@ -1719,6 +1724,21 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		}
 	}
 	status.Conditions = conditions
+}
+
+// otherNodeDegraded reports whether err (NodeEnforcer.Degraded, which joins
+// one error per condition) has a condition without a reason of its own. Each
+// is judged alone: a missed setns stash lasts until node-agent restarts, and
+// must not hide a later one, such as a refused adoption.
+func otherNodeDegraded(err error) bool {
+	conditions := []error{err}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		conditions = joined.Unwrap()
+	}
+	return slices.ContainsFunc(conditions, func(c error) bool {
+		return !errors.Is(c, fullruntime.ErrSharedFailClosedDegraded) && !errors.Is(c, fullruntime.ErrSharedVerdictEventLoss) &&
+			!errors.Is(c, fullruntime.ErrSharedImageLedger) && !errors.Is(c, fullruntime.ErrSharedSetnsStashMissed)
+	})
 }
 
 // mergeDegraded keeps an existing Degraded True or Unknown condition (another

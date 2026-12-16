@@ -850,9 +850,11 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
 - Degraded (`NodeEnforcer.Degraded`, never NotReady on its own, D2): a
   fail-closed Degraded window (`FailClosedDegraded`), a refused task without
   birth lineage in that window (`RuntimeEntry`), verdict event loss
-  (`VerdictEventLoss`), the image ledger fault (`ImageLedger`), and a refused
-  adoption, a revision report, the overlay layout or a recursion miss of the
-  `proc_ns_file` fexit (`SharedNodeDegraded`). That last one needs a kernel
+  (`VerdictEventLoss`), the image ledger fault (`ImageLedger`), a recursion
+  miss of the `proc_ns_file` fexit (`SetnsStashMissed`), and a refused
+  adoption, a revision report, the overlay layout or a miss count that IG
+  cannot read (`SharedNodeDegraded`). Each condition is judged on its own, so
+  one never hides another. `SetnsStashMissed` needs a kernel
   booted with `preempt=full` or `voluntary`. Any container can cause it,
   with no privilege: `setns` calls `proc_ns_file` before it checks
   capabilities, so a refused `setns` counts too. It shows on every policy
@@ -2501,7 +2503,7 @@ switch after a hold does not judge them again (see
   - On a kernel booted with `preempt=full` or `voluntary`, IG can miss a
     `setns`, and any container can cause that with no privilege. IG then
     cannot vouch for any container's history: the node reports
-    `SharedNodeDegraded`, and every Audit to Strict switch on it is refused
+    `SetnsStashMissed`, and every Audit to Strict switch on it is refused
     (`ExecModeSwitching`, "could not be read") until node-agent restarts.
     The containers keep their Audit route, so an edit to Strict does not
     enforce on them meanwhile; a container that restarts gets Strict.
