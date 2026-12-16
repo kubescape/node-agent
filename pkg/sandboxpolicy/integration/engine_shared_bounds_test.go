@@ -38,6 +38,7 @@ func TestSharedHealthStatusFitsSchema(t *testing.T) {
 		fmt.Errorf("window: %w", fullruntime.ErrSharedFailClosedDegraded),
 		fmt.Errorf("lost: %w", fullruntime.ErrSharedVerdictEventLoss),
 		fmt.Errorf("ledger: %w", fullruntime.ErrSharedImageLedger),
+		fmt.Errorf("misses: %w", fullruntime.ErrSharedSetnsStashMissed),
 		fmt.Errorf("degraded: adoption refused: %w", igError),
 	)
 	base := igbackend.SharedNodeHealth{

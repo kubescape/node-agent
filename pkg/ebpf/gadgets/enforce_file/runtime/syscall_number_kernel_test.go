@@ -20,7 +20,8 @@ import (
 // TestBarrierSyscallNumberHighBits: the kernel ignores bits 32 to 63 of an
 // x86_64 syscall number, so the root barrier of a Strict file section denies
 // and reports a call with such a bit set as it does the plain call. An Audit
-// section has no barrier. The bound container needs perl, CAP_SYS_ADMIN and
+// section has no barrier. "unshare empty" is UNSHARE_EMPTY_MNTNS (Linux 7.1),
+// judged as CLONE_NEWNS. The bound container needs perl, CAP_SYS_ADMIN and
 // no seccomp filter.
 func TestBarrierSyscallNumberHighBits(t *testing.T) {
 	if goruntime.GOARCH != "amd64" {
@@ -32,6 +33,7 @@ func TestBarrierSyscallNumberHighBits(t *testing.T) {
 		body string
 	}{
 		{"unshare", rootbarrier.OpUnshareNS, `$r = syscall(272|$h, 0x20000);`},
+		{"unshare empty", rootbarrier.OpUnshareNS, `$r = syscall(272|$h, 0x100000);`},
 		{"setns", rootbarrier.OpSetns, `open(my $f, "<", "/proc/self/ns/mnt") or die; $r = syscall(308|$h, fileno($f), 0);`},
 		{"fsopen", rootbarrier.OpNewMount, `my $fs = "tmpfs"; $r = syscall(430|$h, $fs, 0);`},
 		{"open_tree", rootbarrier.OpNewMount, `my $p = "/"; $r = syscall(428|$h, -100, $p, 1);`},
@@ -72,6 +74,15 @@ func TestBarrierSyscallNumberHighBits(t *testing.T) {
 						want := "errno=0\n"
 						if mode == "enforce" {
 							want = "errno=1\n"
+						}
+						if c.name == "unshare empty" && string(out) == "errno=22\n" {
+							// Before Linux 7.1 the kernel refuses the flag before
+							// any hook: no verdict.
+							time.Sleep(500 * time.Millisecond)
+							if reports(c.op) != before {
+								t.Error("a call that the kernel refused was reported")
+							}
+							return
 						}
 						if string(out) != want {
 							t.Errorf("got %q, want %q", out, want)

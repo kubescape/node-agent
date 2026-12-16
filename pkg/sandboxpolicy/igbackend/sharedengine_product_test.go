@@ -141,6 +141,16 @@ func TestApplySharedNodeHealthProduct(t *testing.T) {
 	loss.Degraded = errors.Join(fmt.Errorf("lost=3: %w", fullruntime.ErrSharedVerdictEventLoss), fmt.Errorf("window: %w", fullruntime.ErrSharedFailClosedDegraded))
 	adoption := healthy
 	adoption.Degraded = errors.New("degraded: slot 1 cgroup 2 init 3 adoption refused")
+	// As fullruntime.NodeEnforcer.Degraded joins them.
+	missedErr := fmt.Errorf("live Audit to Strict switch refused on this node until the agent restarts: 1 times: %w", fullruntime.ErrSharedSetnsStashMissed)
+	missed := healthy
+	missed.Degraded = errors.Join(nil, missedErr)
+	missUnread := healthy
+	missUnread.Degraded = errors.Join(errors.New("live Audit to Strict switch refused on this node: recursion misses: permission denied"))
+	missedAdoption := healthy
+	missedAdoption.Degraded = errors.Join(adoption.Degraded, missedErr)
+	missedLedger := healthy
+	missedLedger.Degraded = errors.Join(ledger.Degraded, missedErr)
 	notReady := healthy
 	notReady.Ready = fmt.Errorf("%w: reaper stopped", fullruntime.ErrSharedNodeNotReady)
 	notReady.Degraded = adoption.Degraded
@@ -166,6 +176,10 @@ func TestApplySharedNodeHealthProduct(t *testing.T) {
 		{"image ledger is Degraded only", ledger, []metav1.Condition{controllerReady}, "True", "Reconciled", "ImageLedger"},
 		{"loss and fail-closed Degraded", loss, []metav1.Condition{controllerReady}, "True", "Reconciled", "FailClosedDegraded,VerdictEventLoss"},
 		{"other Degraded", adoption, []metav1.Condition{controllerReady}, "True", "Reconciled", "SharedNodeDegraded"},
+		{"missed setns stash", missed, []metav1.Condition{controllerReady}, "True", "Reconciled", "SetnsStashMissed"},
+		{"unread setns stash misses", missUnread, []metav1.Condition{controllerReady}, "True", "Reconciled", "SharedNodeDegraded"},
+		{"missed setns stash and a refused adoption", missedAdoption, []metav1.Condition{controllerReady}, "True", "Reconciled", "SetnsStashMissed,SharedNodeDegraded"},
+		{"missed setns stash and image ledger", missedLedger, []metav1.Condition{controllerReady}, "True", "Reconciled", "ImageLedger,SetnsStashMissed"},
 		{"node NotReady", notReady, []metav1.Condition{controllerReady}, "False", "SharedNodeNotReady", "SharedNodeDegraded"},
 		{"fail-closed witness NotReady", witness, []metav1.Condition{controllerReady}, "False", "SharedNodeNotReady", ""},
 	} {

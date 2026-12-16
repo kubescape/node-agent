@@ -971,8 +971,8 @@ func (i *sharedInstance) UpdatePlan(ctx context.Context, plan sandboxpolicy.Plan
 //   - committed: PublishCompiled succeeded.
 //   - definite: refused before any commit (a stale compilation, any
 //     ErrSharedRetryableRefusal, a drain included, a revision IG proved not
-//     committed (ErrSharedRevisionNotCommitted: the route read back at the
-//     expected generation, or a command that never ran), the mapping
+//     committed (ErrSharedRevisionNotCommitted: the route read back as the
+//     previous one, or a command that never ran), the mapping
 //     gate's image-index refusal, a compile or admission error). IG
 //     discarded the staged object.
 //   - unknown: any other error (ErrSharedPublishUnknown: IG's read-back
@@ -1206,8 +1206,9 @@ func (i *sharedInstance) publishLocked(ctx context.Context, plan sandboxpolicy.P
 		var outcomeUnknown *fullruntime.ErrSharedPublishUnknown
 		draining := err != nil && (errors.Is(err, fullruntime.ErrSharedRevisionDraining) || switching && classChange.Draining(err))
 		gateRefused := input.ExecMap.Judge && errors.Is(err, fullruntime.ErrSharedImageIndexUnavailable)
-		// A revision IG proved not committed (the route read back at the
-		// expected generation, or a command that never ran) is definite.
+		// A revision IG proved not committed (the route read back as the
+		// previous one, or a command that never ran) is definite, also one
+		// that the end of ctx stopped.
 		retryable := draining || errors.Is(err, fullruntime.ErrSharedRetryableRefusal) || errors.Is(err, fullruntime.ErrSharedRevisionNotCommitted)
 		if retryable && !gateRefused && (i.generation != 0 || resuming) && !errors.As(err, &outcomeUnknown) {
 			// A definite refusal before its commit (a drain past the
@@ -1435,6 +1436,11 @@ func (i *sharedInstance) attestFenceGeneration(ctx context.Context) (uint64, err
 	if err := errors.Join(i.engine.nodeReady(), fault, status.Protected(committed)); err != nil {
 		return 0, err
 	}
+	// IG's Inspect and Ready take no context: a reading that ended after ctx
+	// confirms nothing.
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	return committed, nil
 }
 
@@ -1581,9 +1587,11 @@ func (e *SharedEngine) bindingFaults() error {
 // ours with the Unknown reason and message added to the message. A healthy
 // node never turns it into Healthy. Ours reports a fail-closed Degraded
 // window, a refused task without birth lineage in that window
-// (RuntimeEntry), verdict event loss, the image ledger fault, any other Degraded
-// condition of a product node (SharedNodeDegraded), a binding's latched
-// protocol fault (BindingProtocolFault) and unavailable witnesses.
+// (RuntimeEntry), verdict event loss, the image ledger fault, a missed setns
+// stash (SetnsStashMissed: Audit to Strict is refused on the node), any other
+// Degraded condition of a product node (SharedNodeDegraded: also a stash miss
+// count that IG cannot read), a binding's latched protocol fault
+// (BindingProtocolFault) and unavailable witnesses.
 func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedGeneration int64, now metav1.Time) {
 	ready := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "QualificationOnly", ObservedGeneration: observedGeneration, LastTransitionTime: now}
 	degraded := metav1.Condition{Type: "Degraded", Status: metav1.ConditionFalse, Reason: "Healthy", ObservedGeneration: observedGeneration, LastTransitionTime: now}
@@ -1647,7 +1655,10 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 			if errors.Is(h.Degraded, fullruntime.ErrSharedImageLedger) {
 				reasons["ImageLedger"] = struct{}{}
 			}
-			if !errors.Is(h.Degraded, fullruntime.ErrSharedFailClosedDegraded) && !errors.Is(h.Degraded, fullruntime.ErrSharedVerdictEventLoss) && !errors.Is(h.Degraded, fullruntime.ErrSharedImageLedger) {
+			if errors.Is(h.Degraded, fullruntime.ErrSharedSetnsStashMissed) {
+				reasons["SetnsStashMissed"] = struct{}{}
+			}
+			if otherNodeDegraded(h.Degraded) {
 				reasons["SharedNodeDegraded"] = struct{}{}
 			}
 			details = append(details, "node degraded: "+h.Degraded.Error())
@@ -1718,6 +1729,21 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		}
 	}
 	status.Conditions = conditions
+}
+
+// otherNodeDegraded reports whether err (NodeEnforcer.Degraded, which joins
+// one error per condition) has a condition without a reason of its own. Each
+// is judged alone: a missed setns stash lasts until node-agent restarts, and
+// must not hide a later one, such as a refused adoption.
+func otherNodeDegraded(err error) bool {
+	conditions := []error{err}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		conditions = joined.Unwrap()
+	}
+	return slices.ContainsFunc(conditions, func(c error) bool {
+		return !errors.Is(c, fullruntime.ErrSharedFailClosedDegraded) && !errors.Is(c, fullruntime.ErrSharedVerdictEventLoss) &&
+			!errors.Is(c, fullruntime.ErrSharedImageLedger) && !errors.Is(c, fullruntime.ErrSharedSetnsStashMissed)
+	})
 }
 
 // mergeDegraded keeps an existing Degraded True or Unknown condition (another

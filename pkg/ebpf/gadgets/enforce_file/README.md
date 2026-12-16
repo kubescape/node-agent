@@ -282,7 +282,8 @@ its mount tree. The gadget includes the shared root barrier
 (`../common/root_barrier.h`): every armed task of a **Strict** binding (its
 slot has at least one enforce deny, `file_slot.mode` 2), in the bound cgroup or
 outside its exact scope, cannot `chroot`, `pivot_root`, create a user
-namespace, create or join a mount namespace, or change the mount tree. Those
+namespace, create or join a mount namespace (an empty one of Linux 7.1
+included), or change the mount tree. Those
 calls fail with `-EPERM`, are counted in `root_barrier_counters`, and each
 sends a file verdict: hook `root_barrier`, rule `root-barrier`, reason
 `root_barrier`, the operation in `access`. A Strict file section denies these

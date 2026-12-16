@@ -57,12 +57,13 @@ that IG's matched-rule mapping equals the backend's provenance, stage the route
 generation before `PublishCompiled`, and retry stale compilations a bounded
 number of times. The binding's route scope (its registration's scope cookie) is
 recorded before anything is staged. A revision IG proves not committed
-(`fullruntime.ErrSharedRevisionNotCommitted`: its route read back at the
-expected generation, or a publish that never ran) is a definite refusal:
-nothing stays pending. IG does not mark a revision that ends while it waits for
-the slot or stage lock, whose stage fails, or whose context ends while it waits
-for a drain: that is an error IG does not classify. A drain timeout is not one:
-`fullruntime.ErrSharedRevisionDraining` is a definite refusal. A publication whose outcome is unknown
+(`fullruntime.ErrSharedRevisionNotCommitted`: its route read back as the
+previous one, or a publish that never ran) is a definite refusal: nothing stays
+pending. That includes a revision that the end of its context stopped while it
+waited for the slot or stage lock, ran a stage command or waited for a drain,
+when IG can read the route back. A stage that fails for another reason, or a
+route IG cannot read back, is an error IG does not classify. A drain timeout is
+`fullruntime.ErrSharedRevisionDraining`, a definite refusal. A publication whose outcome is unknown
 (`fullruntime.ErrSharedPublishUnknown`, or an error IG does not classify)
 stays pending with its staging (Resume republishes it, AbortPending discards
 it); after a revision's `ErrSharedPublishUnknown` IG makes the session

@@ -63,6 +63,10 @@ policy:
   `unshare`, `setns`, `clone`, `clone3`; required for `clone` and `clone3`,
   because a plain fork is never judged), `capability` (short names such as
   `SYS_ADMIN`) or `mountFsType`.
+- In `unshare`, `CLONE_NEWNS` also covers `UNSHARE_EMPTY_MNTNS` (Linux 7.1, a
+  new empty mount namespace): a deny, an allow and the default apply to it as to
+  `CLONE_NEWNS`, and its event shows `CLONE_NEWNS`. In `clone3`, `CLONE_NEWNS`
+  covers `CLONE_EMPTY_MNTNS`. An older kernel refuses both flags.
 - Resolution: an explicit deny beats an allow, an allow beats the default,
   independent of rule order. Each rule has its own mode. Each namespace flag of
   a call resolves on its own.

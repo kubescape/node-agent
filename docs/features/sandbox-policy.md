@@ -545,8 +545,8 @@ own architecture's:
 
 | Image (in `tracers.tar`) | Profile | Architecture | Manifest digest |
 |---|---|---|---|
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:909fd38064ca2a2d15636b470be8da481d9e93402c984c52598097342ff49fb3` |
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:5f8c429b099fe7bfbb4eb53b8cb866b1ce24d847e301805c4c876e03483b4872` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:df0f092d05fcf6c53ed8eb9d0cd6be00eda77a350ff16e375e2e3155c0466b4f` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:c1246e013cea1d89a9d6475bc78c9e18bbb48ff07b9908fb8992934c4ceb6a0b` |
 
 - The name, the manifest digests (`compiledProductManifests`) and the profile
   (`SharedProfile`) are IG's `fullruntime.SharedProductImagePins()` entry for
@@ -850,9 +850,11 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
 - Degraded (`NodeEnforcer.Degraded`, never NotReady on its own, D2): a
   fail-closed Degraded window (`FailClosedDegraded`), a refused task without
   birth lineage in that window (`RuntimeEntry`), verdict event loss
-  (`VerdictEventLoss`), the image ledger fault (`ImageLedger`), and a refused
-  adoption, a revision report, the overlay layout or a recursion miss of the
-  `proc_ns_file` fexit (`SharedNodeDegraded`). That last one needs a kernel
+  (`VerdictEventLoss`), the image ledger fault (`ImageLedger`), a recursion
+  miss of the `proc_ns_file` fexit (`SetnsStashMissed`), and a refused
+  adoption, a revision report, the overlay layout or a miss count that IG
+  cannot read (`SharedNodeDegraded`). Each condition is judged on its own, so
+  one never hides another. `SetnsStashMissed` needs a kernel
   booted with `preempt=full` or `voluntary`. Any container can cause it,
   with no privilege: `setns` calls `proc_ns_file` before it checks
   capabilities, so a refused `setns` counts too. It shows on every policy
@@ -1761,7 +1763,7 @@ in [Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-str
   change the class of a live route (IG's class-change capability) and an
   exec restart fence that can weaken a child after the commit (restartfence
   `CommitClassWeaken`). The compiled-in product image
-  (`enforce-exec-shared:g19pkg128`, built from IG `85aeacac`) carries the
+  (`enforce-exec-shared:g19pkg128`, built from IG `6cd74946`) carries the
   image annotation `enforce-exec-shared-class-change: "1"`, and the engine
   asks the started node (`NodeEnforcer.SupportsClassChange`). Until the
   node starts, the engine answers with the annotation it read from the
@@ -1837,26 +1839,29 @@ in [Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-str
   image-index refusal keeps its own retry.
 - **Not committed.** IG reads the route back after a lost reply, a
   failed undo or a cancelled context. A revision it proves not committed
-  (the route still at the expected generation, or a publish command that
-  never reached the kernel; `fullruntime.ErrSharedRevisionNotCommitted`) is a
+  (the route reads back as the previous one, or a publish command never
+  reached the kernel; `fullruntime.ErrSharedRevisionNotCommitted`) is a
   definite refusal: IG released the staged object, nothing stays pending,
   the last-good route stays, and the route is not treated as possibly
   Audit (`TestSharedRevisionNotCommittedIsDefinite`). A reply that the
   program returned stands even after the context ended, so it is never an
-  unknown outcome. Exception: IG does not mark a revision that ends
-  while it waits for the slot's lock or for another stage, whose own stage
-  fails, or whose context ends while it waits for a drain. A drain timeout
-  is no exception: it is `ErrSharedRevisionDraining`, a definite refusal,
-  and comes first unless more than about 2 s of the publication's 5 s
-  (`FullOperationTimeout`) passed before the drain's 3 s
-  (`SharedRevisionDrainTimeout`) started. A context that ends after the
-  stage, before the publish command, is marked. In the exception, nothing was published and the
-  kernel keeps the last-good route, but node-agent cannot tell, so it
-  treats the error as one IG does not classify (next item): the revision
-  stays pending, the policy stops claiming the last-good Strict route, and
-  an edit back to Strict is refused until an Audit plan commits or the
-  container restarts. A lock wait ends that way only when a slow or failing
-  cleanup holds the lock for most of the publication's time limit.
+  unknown outcome. This includes a revision stopped by the end of its
+  context before the publish (while it waits for the slot's lock or for
+  another stage, or during its own stage), or while it waits for a drain,
+  if IG then reads the route back as the previous one. After a timeout the
+  backend's check of the route gets its own time limit, so the binding stays
+  confirmed (`TestSharedRevisionEndedByTimeoutKeepsLastGood`, and the refresh
+  cut short in `TestExecSwitchDrainE2EKernel`). It is unconfirmed when that
+  check ends after its limit, or when a withdrawal, the backend's close, or the
+  caller's cancel or deadline comes before the check ends
+  (`TestSharedLastGoodCheckEnds`). IG's route inspection takes no context, so
+  a check that already runs is not cut short: a withdrawal waits for it, and
+  its late result is refused. IG does not mark
+  a stage that fails for another reason, a route it cannot read back, or a
+  slot whose earlier revision is still undecided: node-agent treats such an
+  error as one IG does not classify (next item), so the policy stops claiming
+  the last-good Strict route although the kernel may still enforce it. A
+  drain timeout is `ErrSharedRevisionDraining`, also a definite refusal.
 - **Unknown outcome.** A switch publication whose outcome IG could not
   decide (`fullruntime.ErrSharedPublishUnknown`: the read-back failed or
   matched neither case; or an error IG does not classify) stays
@@ -2503,7 +2508,7 @@ switch after a hold does not judge them again (see
   - On a kernel booted with `preempt=full` or `voluntary`, IG can miss a
     `setns`, and any container can cause that with no privilege. IG then
     cannot vouch for any container's history: the node reports
-    `SharedNodeDegraded`, and every Audit to Strict switch on it is refused
+    `SetnsStashMissed`, and every Audit to Strict switch on it is refused
     (`ExecModeSwitching`, "could not be read") until node-agent restarts.
     The containers keep their Audit route, so an edit to Strict does not
     enforce on them meanwhile; a container that restarts gets Strict.
@@ -4261,6 +4266,9 @@ are in `PrivilegeTarget`, `NetworkTarget` and `FileTarget`. None of them
 implements an observation interface: a denied connect is not a connection.
 
 - The gadgets report denies only (enforced, or audit with `WouldDeny`).
+- A privilege rule with the flag `CLONE_NEWNS`, deny or allow, also covers the
+  empty mount namespace of Linux 7.1: `UNSHARE_EMPTY_MNTNS` in `unshare` and
+  `CLONE_EMPTY_MNTNS` in `clone3`. The event shows `CLONE_NEWNS`.
 - One verdict is one kernel check, not one syscall. A syscall the kernel
   checks twice gives two identical verdicts: an audited `setns` into a mount
   namespace checks CAP_SYS_ADMIN twice. Neither the gadget nor the exporter

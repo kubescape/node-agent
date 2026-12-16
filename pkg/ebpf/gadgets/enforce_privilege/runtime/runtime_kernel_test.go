@@ -143,7 +143,7 @@ func (f *kernelFixture) startConfig(t *testing.T, name string, config Config, ex
 		}
 		ds := gc.GetDataSources()["verdict"]
 		fields := map[string]datasource.FieldAccessor{}
-		for _, name := range []string{"hook", "syscall", "capability", "mode", "comm"} {
+		for _, name := range []string{"hook", "syscall", "capability", "mode", "flags", "comm"} {
 			fields[name] = ds.GetField(name)
 		}
 		return ds.Subscribe(func(_ datasource.DataSource, data datasource.Data) error {
@@ -151,9 +151,10 @@ func (f *kernelFixture) startConfig(t *testing.T, name string, config Config, ex
 			syscall, _ := fields["syscall"].String(data)
 			capability, _ := fields["capability"].Int32(data)
 			mode, _ := fields["mode"].Uint32(data)
+			flags, _ := fields["flags"].Uint64(data)
 			comm, _ := fields["comm"].String(data)
 			f.mu.Lock()
-			f.events = append(f.events, fmt.Sprintf("%s %s cap=%d mode=%d %s", hook, syscall, capability, mode, comm))
+			f.events = append(f.events, fmt.Sprintf("%s %s cap=%d mode=%d flags=%#x %s", hook, syscall, capability, mode, flags, comm))
 			f.mu.Unlock()
 			f.verdicts.Add(1)
 			return nil
