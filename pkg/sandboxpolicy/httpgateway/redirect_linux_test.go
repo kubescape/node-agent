@@ -1834,15 +1834,15 @@ func TestKillListenerFamilies(t *testing.T) {
 // setLease writes the lease, keeping the gateway.
 func (e *env) setLease(until uint64) {
 	e.t.Helper()
-	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, &until); err != nil {
+	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, &leaseState{until: until}); err != nil {
 		e.t.Fatal(err)
 	}
 }
 
 // TestLeaseFailsAllowOpen: while node-agent's lease has run out, an allow
 // binding's connections keep their own route, whatever its gate value, and a
-// deny binding keeps redirecting. A renewal reports the lapse and redirects
-// the allow binding again.
+// deny binding keeps redirecting. A renewal reports the lapse, sets the
+// recovery flag in the same write and redirects the allow binding again.
 func TestLeaseFailsAllowOpen(t *testing.T) {
 	e := newEnv(t)
 	allowDir, allowID := e.mkcgroup("allow/ctr")
@@ -1853,8 +1853,8 @@ func TestLeaseFailsAllowOpen(t *testing.T) {
 	if err := e.redirect.SetBinding(denyID, Binding{ID: 8, Posture: PostureDeny}); err != nil {
 		t.Fatal(err)
 	}
-	if lease, err := e.redirect.leaseUntil(); err != nil || lease <= monotonicNow(t)+uint64(LeaseLifetime-5*time.Second) {
-		t.Fatalf("lease after the first Load: %d %v, want about LeaseLifetime from now", lease, err)
+	if st, err := e.redirect.leaseNow(); err != nil || st.until <= monotonicNow(t)+uint64(LeaseLifetime-5*time.Second) || st.pending {
+		t.Fatalf("lease after the first Load: %+v %v, want about LeaseLifetime from now, no recovery pending", st, err)
 	}
 	ext := netip.AddrPortFrom(extHost, 443)
 	e.expectReply("fresh lease, allow", e.reply(allowDir, allowID, "tcp4", ext), "gateway")
@@ -1873,13 +1873,19 @@ func TestLeaseFailsAllowOpen(t *testing.T) {
 	e.setLease(0)
 	e.expectReply("never renewed, allow", e.reply(allowDir, allowID, "tcp4", ext), "direct")
 
-	lapsed, err := e.redirect.RenewLease()
-	if err != nil || !lapsed {
-		t.Errorf("renewal after the lapse: lapsed %v %v, want true", lapsed, err)
+	lapsed, pending, err := e.redirect.RenewLease()
+	if err != nil || !lapsed || !pending {
+		t.Errorf("renewal after the lapse: lapsed %v pending %v %v, want both", lapsed, pending, err)
 	}
 	e.expectReply("renewed, allow", e.reply(allowDir, allowID, "tcp4", ext), "gateway")
-	if lapsed, err := e.redirect.RenewLease(); err != nil || lapsed {
-		t.Errorf("renewal of a fresh lease: lapsed %v %v, want false", lapsed, err)
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || lapsed || !pending {
+		t.Errorf("renewal of a fresh lease: lapsed %v pending %v %v, want only the flag, kept", lapsed, pending, err)
+	}
+	if err := e.redirect.ClearRecoveryPending(); err != nil {
+		t.Fatal(err)
+	}
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || lapsed || pending {
+		t.Errorf("renewal after the clear: lapsed %v pending %v %v, want neither", lapsed, pending, err)
 	}
 	stats, err := e.redirect.Stats()
 	if err != nil {
@@ -1890,15 +1896,18 @@ func TestLeaseFailsAllowOpen(t *testing.T) {
 	}
 }
 
-// TestSetGatewayKeepsLease: a gateway change does not renew or clear the lease.
+// TestSetGatewayKeepsLease: a gateway change does not renew or clear the lease or the recovery flag.
 func TestSetGatewayKeepsLease(t *testing.T) {
 	e := newEnv(t)
-	e.setLease(12345)
+	want := leaseState{until: 12345, pending: true}
+	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, &want); err != nil {
+		t.Fatal(err)
+	}
 	if err := e.redirect.SetGateway(netip.AddrPortFrom(gatewayAddr.Addr(), gatewayAddr.Port()+1), netip.Addr{}); err != nil {
 		t.Fatal(err)
 	}
-	if lease, err := e.redirect.leaseUntil(); err != nil || lease != 12345 {
-		t.Errorf("lease after SetGateway: %d %v, want 12345", lease, err)
+	if st, err := e.redirect.leaseNow(); err != nil || st != want {
+		t.Errorf("lease after SetGateway: %+v %v, want %+v", st, err, want)
 	}
 }
 
@@ -1923,8 +1932,9 @@ func (e *env) pinCfg(valueSize uint32, value []byte) {
 }
 
 // TestLoadKeepsLease: a restart keeps a lapsed lease, so the gate finds the
-// lapse; a cfg from before the lease (24 bytes) starts with a fresh one; a
-// later layout that has the lease at the same offset carries it.
+// lapse, and the recovery flag a renewal set; a cfg from before the lease (24
+// bytes) starts with a fresh one; a layout with the lease and no flag carries
+// the lease, and a later one carries both.
 func TestLoadKeepsLease(t *testing.T) {
 	e := newEnv(t)
 	dir, id := e.mkcgroup("allow/ctr")
@@ -1945,12 +1955,17 @@ func TestLoadKeepsLease(t *testing.T) {
 
 	e.setLease(1)
 	restart(func() {})
-	if lease, err := e.redirect.leaseUntil(); err != nil || lease != 1 {
-		t.Errorf("lease after a restart: %d %v, want the lapsed one kept", lease, err)
+	if st, err := e.redirect.leaseNow(); err != nil || st.until != 1 {
+		t.Errorf("lease after a restart: %+v %v, want the lapsed one kept", st, err)
 	}
 	e.expectReply("lapsed across a restart", e.reply(dir, id, "tcp4", ext), "direct")
-	if lapsed, err := e.redirect.RenewLease(); err != nil || !lapsed {
-		t.Errorf("first renewal after the restart: lapsed %v %v, want true", lapsed, err)
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || !lapsed || !pending {
+		t.Errorf("first renewal after the restart: lapsed %v pending %v %v, want both", lapsed, pending, err)
+	}
+	// A process that stops right after that renewal leaves the recovery to the next one.
+	restart(func() {})
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || lapsed || !pending {
+		t.Errorf("first renewal of the next process: lapsed %v pending %v %v, want the flag kept", lapsed, pending, err)
 	}
 
 	gw := gatewayAddr.Addr().As4()
@@ -1959,20 +1974,28 @@ func TestLoadKeepsLease(t *testing.T) {
 	binary.BigEndian.PutUint16(legacy[4:], gatewayAddr.Port())
 	before := monotonicNow(t)
 	restart(func() { e.pinCfg(24, legacy) })
-	if lease, err := e.redirect.leaseUntil(); err != nil || lease < before+uint64(LeaseLifetime) {
-		t.Errorf("lease after an upgrade from a cfg without one: %d %v, want fresh", lease, err)
+	if st, err := e.redirect.leaseNow(); err != nil || st.until < before+uint64(LeaseLifetime) || st.pending {
+		t.Errorf("lease after an upgrade from a cfg without one: %+v %v, want fresh, no recovery", st, err)
 	}
 	e.expectReply("upgraded from a cfg without a lease", e.reply(dir, id, "tcp4", ext), "gateway")
-	if lapsed, err := e.redirect.RenewLease(); err != nil || lapsed {
-		t.Errorf("first renewal after the upgrade: lapsed %v %v, want false", lapsed, err)
+	if lapsed, pending, err := e.redirect.RenewLease(); err != nil || lapsed || pending {
+		t.Errorf("first renewal after the upgrade: lapsed %v pending %v %v, want neither", lapsed, pending, err)
 	}
 
-	later := make([]byte, 40)
-	copy(later, legacy)
-	binary.NativeEndian.PutUint64(later[24:], 1)
-	restart(func() { e.pinCfg(40, later) })
-	if lease, err := e.redirect.leaseUntil(); err != nil || lease != 1 {
-		t.Errorf("lease after a layout change that kept it: %d %v, want it carried", lease, err)
+	leaseOnly := make([]byte, 32)
+	copy(leaseOnly, legacy)
+	binary.NativeEndian.PutUint64(leaseOnly[24:], 1)
+	restart(func() { e.pinCfg(32, leaseOnly) })
+	if st, err := e.redirect.leaseNow(); err != nil || st != (leaseState{until: 1}) {
+		t.Errorf("lease after a layout with no flag: %+v %v, want the lease carried", st, err)
+	}
+
+	later := make([]byte, 48)
+	copy(later, leaseOnly)
+	binary.NativeEndian.PutUint32(later[32:], 1)
+	restart(func() { e.pinCfg(48, later) })
+	if st, err := e.redirect.leaseNow(); err != nil || st != (leaseState{until: 1, pending: true}) {
+		t.Errorf("lease after a later layout: %+v %v, want the lease and the flag carried", st, err)
 	}
 	m, err := ebpf.LoadPinnedMap(filepath.Join(e.pinDir, "cfg"), nil)
 	if err != nil {
@@ -1987,8 +2010,9 @@ func TestLoadKeepsLease(t *testing.T) {
 
 // TestGateAdoptsLapsedLease: node-agent goes away, its lease runs out and an
 // allow pod opens a direct connection while a deny pod keeps redirecting. The
-// next process's gate finds the lapse at its first round: new connections are
-// redirected again at once, and the one opened meanwhile is reset once the
+// next process's gate finds the lapse at its first round and redirects new
+// connections at once, then stops before the recovery. The process after it
+// adopts the recovery from the pinned flag and resets the connection once the
 // gateway has been healthy for HealthyFor.
 func TestGateAdoptsLapsedLease(t *testing.T) {
 	g := newGateEnv(t)
@@ -2017,25 +2041,27 @@ func TestGateAdoptsLapsedLease(t *testing.T) {
 		t.Fatalf("lapsed: deny pod replies %v errors %v, want the gateway", res.Replies, res.Errors)
 	}
 
-	// The next process.
-	g.rec = NewReconciler(g.redirect)
-	g.gate = NewHealthGate(DefaultGateConfig(), g.redirect, g, g.rec.States, func() time.Time { return g.clock })
-	g.gate.SetRowLock(g.rec.Rows)
-	g.rec.InitialGate = g.gate.InitialGate
-	if _, err := g.rec.Apply([]Pod{allow, deny}, "aa11", Rotation{}, g.clock); err != nil {
-		t.Fatal(err)
-	}
-	g.duringKill = nil
-	g.observe(500*time.Millisecond, true)
-	if got := g.gate.Status().State; got != GateFailingOpen {
-		t.Fatalf("state %d after the first round, want the lapse adopted as an open window", got)
-	}
-	res = g.client(allowDir, allowID, "tcp4", target, 1)()
-	if res.Replies["gateway"] != 1 {
-		t.Errorf("after the renewal: allow pod replies %v errors %v, want the gateway", res.Replies, res.Errors)
-	}
-	if got := inLapse(); got != "still open" {
-		t.Fatalf("the connection opened in the lapse: %q before the recovery", got)
+	// The next process, twice: the first stops after its first round.
+	for i := range 2 {
+		g.rec = NewReconciler(g.redirect)
+		g.gate = NewHealthGate(DefaultGateConfig(), g.redirect, g, g.rec.States, func() time.Time { return g.clock })
+		g.gate.SetRowLock(g.rec.Rows)
+		g.rec.InitialGate = g.gate.InitialGate
+		if _, err := g.rec.Apply([]Pod{allow, deny}, "aa11", Rotation{}, g.clock); err != nil {
+			t.Fatal(err)
+		}
+		g.duringKill = nil
+		g.observe(500*time.Millisecond, true)
+		if got := g.gate.Status().State; got != GateFailingOpen {
+			t.Fatalf("process %d: state %d after the first round, want the lapse adopted as an open window", i, got)
+		}
+		res = g.client(allowDir, allowID, "tcp4", target, 1)()
+		if res.Replies["gateway"] != 1 {
+			t.Errorf("process %d: after the renewal: allow pod replies %v errors %v, want the gateway", i, res.Replies, res.Errors)
+		}
+		if got := inLapse(); got != "still open" {
+			t.Fatalf("process %d: the connection opened in the lapse: %q before the recovery", i, got)
+		}
 	}
 	g.observe(10*time.Second, true)
 	if got := g.gate.Status().State; got != GateRedirecting {
@@ -2043,5 +2069,8 @@ func TestGateAdoptsLapsedLease(t *testing.T) {
 	}
 	if got := inLapse(); got != resetReply {
 		t.Errorf("the connection opened in the lapse: %q, want a reset", got)
+	}
+	if st, err := g.redirect.leaseNow(); err != nil || st.pending {
+		t.Errorf("lease after the recovery: %+v %v, want the flag cleared", st, err)
 	}
 }

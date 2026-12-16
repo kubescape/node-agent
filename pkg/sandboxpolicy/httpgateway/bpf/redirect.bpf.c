@@ -104,6 +104,8 @@ struct config {
 	__u16 pad;
 	__u32 gateway_ip6[4]; // network order; all 0: real IPv6 is refused
 	__u64 lease_until; // bpf_ktime_get_ns clock; node-agent renews it every probe round
+	__u32 recovery_pending; // node-agent only: a lapse whose direct connections are not closed yet
+	__u32 pad2;
 };
 
 // Read-only to every program: the gateway's processor holds a read-only fd, and a program it could load (with

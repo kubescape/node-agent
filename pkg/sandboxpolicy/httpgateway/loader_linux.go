@@ -462,17 +462,36 @@ func (r *Redirect) SetGateway(gw netip.AddrPort, gw6 netip.Addr) error {
 	return r.writeConfig(gw, gw6, nil)
 }
 
-// writeConfig writes cfg with lease, or with the lease it holds when lease is nil.
-func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, lease *uint64) error {
+// leaseState is the lease part of cfg: its end, and whether a lapse still waits for its recovery.
+type leaseState struct {
+	until   uint64
+	pending bool
+}
+
+func decodeLease(value []byte) leaseState {
+	return leaseState{until: binary.NativeEndian.Uint64(value[leaseOffset:]), pending: binary.NativeEndian.Uint32(value[pendingOffset:]) != 0}
+}
+
+func encodeLease(value []byte, st leaseState) {
+	binary.NativeEndian.PutUint64(value[leaseOffset:], st.until)
+	var pending uint32
+	if st.pending {
+		pending = 1
+	}
+	binary.NativeEndian.PutUint32(value[pendingOffset:], pending)
+}
+
+// writeConfig writes cfg with st, or with the lease state it holds when st is nil.
+func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, st *leaseState) error {
 	r.cfgMu.Lock()
 	defer r.cfgMu.Unlock()
 	var value [configSize]byte
-	if lease == nil {
+	if st == nil {
 		if err := r.coll.Maps["cfg"].Lookup(uint32(0), &value); err != nil {
 			return fmt.Errorf("httpgateway: read the lease: %w", err)
 		}
-		held := binary.NativeEndian.Uint64(value[leaseOffset:])
-		lease = &held
+		held := decodeLease(value[:])
+		st = &held
 		value = [configSize]byte{}
 	}
 	if gw.IsValid() {
@@ -484,17 +503,18 @@ func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, lease *uint64)
 			copy(value[8:24], a6[:])
 		}
 	}
-	binary.NativeEndian.PutUint64(value[leaseOffset:], *lease)
+	encodeLease(value[:], *st)
 	if err := r.coll.Maps["cfg"].Put(uint32(0), value); err != nil {
 		return fmt.Errorf("httpgateway: set gateway: %w", err)
 	}
 	return nil
 }
 
-// configSize is the cfg value: gateway_ip4, gateway_port, pad, gateway_ip6, lease_until.
+// configSize is the cfg value: gateway_ip4, gateway_port, pad, gateway_ip6, lease_until, recovery_pending, pad.
 const (
-	configSize  = 32
-	leaseOffset = 24
+	configSize    = 40
+	leaseOffset   = 24
+	pendingOffset = 32
 )
 
 // LeaseLifetime is how long allow bindings keep redirecting after node-agent last renewed its lease.
@@ -510,65 +530,95 @@ func monoNow() (uint64, error) {
 	return uint64(ts.Nano()), nil
 }
 
-// pinnedLease returns the lease Load starts with: the pinned cfg's, also from an older layout that has one.
+// pinnedLease returns the lease state Load starts with: the pinned cfg's, also from an older layout that has it.
 // With no pin, or a layout before the lease (whose gate never failed open for a missing node-agent), it is fresh.
-func pinnedLease(dir string) (uint64, error) {
-	fresh := func() (uint64, error) {
+func pinnedLease(dir string) (leaseState, error) {
+	fresh := func() (leaseState, error) {
 		now, err := monoNow()
-		return now + uint64(LeaseLifetime), err
+		return leaseState{until: now + uint64(LeaseLifetime)}, err
 	}
 	m, err := ebpf.LoadPinnedMap(filepath.Join(dir, "cfg"), nil)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fresh()
 	}
 	if err != nil {
-		return 0, fmt.Errorf("httpgateway: open the pinned cfg map: %w", err)
+		return leaseState{}, fmt.Errorf("httpgateway: open the pinned cfg map: %w", err)
 	}
 	defer func() { _ = m.Close() }()
 	if m.Type() != ebpf.Array || m.KeySize() != 4 || m.ValueSize() < leaseOffset+8 {
 		return fresh()
 	}
-	value := make([]byte, m.ValueSize())
-	if err := m.Lookup(uint32(0), value); err != nil {
-		return 0, fmt.Errorf("httpgateway: read the pinned lease: %w", err)
+	value := make([]byte, max(m.ValueSize(), configSize))
+	if err := m.Lookup(uint32(0), value[:m.ValueSize()]); err != nil {
+		return leaseState{}, fmt.Errorf("httpgateway: read the pinned lease: %w", err)
 	}
-	return binary.NativeEndian.Uint64(value[leaseOffset:]), nil
+	// A layout with the lease and without the flag reads it as 0 (the bytes past its value).
+	return decodeLease(value), nil
 }
 
 // RenewLease moves the lease to LeaseLifetime from now. lapsed reports that the old one had run out by
-// then: allow bindings went direct meanwhile.
-func (r *Redirect) RenewLease() (lapsed bool, err error) {
+// then: allow bindings went direct meanwhile. A lapse sets the recovery flag in the same write, so a
+// process that stops before the recovery leaves it to the next one; pending reports the flag.
+func (r *Redirect) RenewLease() (lapsed, pending bool, err error) {
 	r.cfgMu.Lock()
 	defer r.cfgMu.Unlock()
 	var value [configSize]byte
 	m := r.coll.Maps["cfg"]
 	if err := m.Lookup(uint32(0), &value); err != nil {
-		return false, fmt.Errorf("httpgateway: read the lease: %w", err)
+		return false, false, fmt.Errorf("httpgateway: read the lease: %w", err)
 	}
-	old := binary.NativeEndian.Uint64(value[leaseOffset:])
+	st := decodeLease(value[:])
 	now, err := monoNow()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	binary.NativeEndian.PutUint64(value[leaseOffset:], now+uint64(LeaseLifetime))
+	old := st.until
+	lapsed = now >= old
+	st.until, st.pending = now+uint64(LeaseLifetime), st.pending || lapsed
+	encodeLease(value[:], st)
 	if err := m.Put(uint32(0), value); err != nil {
-		return false, fmt.Errorf("httpgateway: renew the lease: %w", err)
+		return false, false, fmt.Errorf("httpgateway: renew the lease: %w", err)
 	}
 	// Measured after the write: a connect up to it saw the old lease.
-	after, err := monoNow()
-	if err != nil {
-		return true, nil
+	if after, err := monoNow(); !lapsed && (err != nil || after >= old) {
+		st.pending = true
+		encodeLease(value[:], st)
+		if err := m.Put(uint32(0), value); err != nil {
+			return false, false, fmt.Errorf("httpgateway: record the lapse: %w", err)
+		}
+		lapsed = true
 	}
-	return after >= old, nil
+	return lapsed, st.pending, nil
 }
 
-// leaseUntil returns the lease (bpf_ktime_get_ns clock).
-func (r *Redirect) leaseUntil() (uint64, error) {
+// ClearRecoveryPending clears the recovery flag once a window's direct connections are closed.
+func (r *Redirect) ClearRecoveryPending() error {
+	r.cfgMu.Lock()
+	defer r.cfgMu.Unlock()
+	var value [configSize]byte
+	m := r.coll.Maps["cfg"]
+	if err := m.Lookup(uint32(0), &value); err != nil {
+		return fmt.Errorf("httpgateway: read the lease: %w", err)
+	}
+	st := decodeLease(value[:])
+	if !st.pending {
+		return nil
+	}
+	st.pending = false
+	encodeLease(value[:], st)
+	if err := m.Put(uint32(0), value); err != nil {
+		return fmt.Errorf("httpgateway: clear the recovery flag: %w", err)
+	}
+	return nil
+}
+
+// leaseNow returns the lease state.
+func (r *Redirect) leaseNow() (leaseState, error) {
 	var value [configSize]byte
 	if err := r.coll.Maps["cfg"].Lookup(uint32(0), &value); err != nil {
-		return 0, err
+		return leaseState{}, err
 	}
-	return binary.NativeEndian.Uint64(value[leaseOffset:]), nil
+	return decodeLease(value[:]), nil
 }
 
 // SetBinding binds a cgroup, or changes its binding.

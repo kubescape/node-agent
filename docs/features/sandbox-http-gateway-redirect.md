@@ -320,13 +320,17 @@ handled as below.
 
 A renewal that finds the lease had run out, the first one of a new process
 included, opens a fail-open window: the gate reports `failing_open`, every
-`allow` binding is on the list to kill, and the recovery above runs once the
-gateway has been healthy for 10 seconds, resetting the direct connections
-opened during the lapse. The renewal itself sends the `allow` pods' new
+binding is on the list to kill (also a `deny` one: it may have been `allow`
+during the lapse, and the kill only closes direct connections), and the
+recovery above runs once the gateway has been healthy for 10 seconds,
+resetting the direct connections opened during the lapse. The same map write
+that renews the lease sets `recovery_pending` in `cfg`, and the recovery
+clears it once its kills ran: a node-agent that stops in between leaves the
+recovery to the next one, whose first renewal adopts the flag. The renewal itself sends the `allow` pods' new
 connections to the gateway again at once; a pod bound during the window
 follows the window, as above. The lease survives a restart in the pinned `cfg`; a `cfg` from before the
 lease starts with a fresh one (that version never failed open for a missing
-node-agent). A failed renewal is reported and the round goes on.
+node-agent), and a later layout carries the lease and the flag. A failed renewal is reported and the round goes on.
 
 ## Workload lookup socket
 
@@ -881,10 +885,11 @@ connections whose listener closed, and listeners of each family
 `TestReplaceKeys*` check the deny map replacement on a full map.
 `TestLeaseFailsAllowOpen` checks that a lapsed lease sends an `allow` binding
 direct (any gate value) and keeps a `deny` one redirecting, and that a renewal
-reports the lapse; `TestLoadKeepsLease` that a restart keeps the lease, a `cfg`
-without one starts fresh and a later layout carries it; `TestGateAdoptsLapsedLease`
-that the next process's first round adopts the lapse and its recovery resets the
-connection opened meanwhile.
+reports the lapse and sets the recovery flag; `TestLoadKeepsLease` that a
+restart keeps the lease and the flag, a `cfg` without a lease starts fresh and
+later layouts carry them; `TestGateAdoptsLapsedLease` that a process stopping
+right after it renewed a lapsed lease leaves the recovery to the next one, which
+resets the connection opened meanwhile.
 `TestProcessorReadsOnlyItsMaps` runs a copy of the test binary as uid 65532
 with no capabilities, reaching the pin directory as a mount of it would: it
 opens `conns` and `bindings` read-only once the group is granted on the pins an

@@ -1147,8 +1147,12 @@ func TestGateAdoptsALapsedLease(t *testing.T) {
 	}
 	f.step(tick, f.healthy())
 	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
-	if !reflect.DeepEqual(f.kills, []string{"allow"}) {
-		t.Errorf("kills %v, want the allow pod once", f.kills)
+	// The deny pod too: it may have been allow during the lapse. Its kill only closes direct connections.
+	if !reflect.DeepEqual(f.kills, []string{"allow", "deny"}) {
+		t.Errorf("kills %v, want each pod once", f.kills)
+	}
+	if f.maps.pending || f.maps.clears != 1 {
+		t.Errorf("recovery flag %v after %d clears, want cleared once", f.maps.pending, f.maps.clears)
 	}
 	if f.maps.renewals != 3 {
 		t.Errorf("%d renewals, want one per round (3)", f.maps.renewals)
@@ -1177,8 +1181,8 @@ func TestGateLeaseLapsesWhileRunning(t *testing.T) {
 	f.want("lapsed", GateFailingOpen, [3]Gate{0, 0, 0})
 	f.step(10*time.Second, f.healthy())
 	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
-	if !reflect.DeepEqual(f.kills, []string{"allow"}) {
-		t.Fatalf("kills %v, want the allow pod once", f.kills)
+	if !reflect.DeepEqual(f.kills, []string{"allow", "deny"}) {
+		t.Fatalf("kills %v, want each pod once", f.kills)
 	}
 
 	// A lapse while recovering (a kill failed) waits for the healthy time again, then kills again.
@@ -1201,8 +1205,8 @@ func TestGateLeaseLapsesWhileRunning(t *testing.T) {
 	}
 	f.step(time.Second, f.healthy())
 	f.want("recovered again", GateRedirecting, [3]Gate{0, 0, 0})
-	if !reflect.DeepEqual(f.kills, []string{"allow", "allow"}) {
-		t.Errorf("kills %v, want the failed one and the one after the lapse", f.kills)
+	if !reflect.DeepEqual(f.kills, []string{"allow", "allow", "deny"}) {
+		t.Errorf("kills %v, want the failed one and both pods after the lapse", f.kills)
 	}
 }
 
@@ -1216,4 +1220,42 @@ func TestGateRenewalFailureDoesNotStopTheRound(t *testing.T) {
 		t.Errorf("observe: %v, want the renewal error", err)
 	}
 	f.want("unhealthy with a failed renewal", GateFailingOpen, [3]Gate{1, 1, 0})
+}
+
+// A recovery the last process left pending (it renewed the lease, then
+// stopped before the kill) is adopted at the first renewal, and its flag is
+// cleared once the kill ran. Later renewals, the flag still set until then,
+// do not open the window again.
+func TestGateAdoptsPendingRecovery(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.pending = true
+	f.step(0, f.healthy())
+	f.want("first round", GateFailingOpen, [3]Gate{0, 0, 0})
+	f.step(9*time.Second+tick, f.healthy())
+	if len(f.kills) != 0 || !f.maps.pending {
+		t.Fatalf("kills %v, flag %v before the healthy time passed", f.kills, f.maps.pending)
+	}
+	f.step(tick, f.healthy())
+	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
+	if !reflect.DeepEqual(f.kills, []string{"allow", "deny"}) || f.maps.pending {
+		t.Errorf("kills %v, flag %v: want each pod killed and the flag cleared", f.kills, f.maps.pending)
+	}
+}
+
+// A pod that was allow during the lapse and is deny by the first renewal is
+// still killed: its direct connections were made while it was allow.
+func TestGateLapseKillsBindingTurnedDeny(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.bindings[100] = Binding{ID: 1, Posture: PostureDeny}
+	f.maps.bindings[101] = Binding{ID: 1, Posture: PostureDeny}
+	f.pods[0].Decision.Posture = PostureDeny
+	f.pods = f.pods[:1]
+	delete(f.maps.bindings, 200)
+	f.maps.lapsed = true
+	f.step(0, f.healthy())
+	f.step(10*time.Second, f.healthy())
+	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
+	if !reflect.DeepEqual(f.kills, []string{"allow"}) {
+		t.Errorf("kills %v, want the pod that turned deny", f.kills)
+	}
 }
