@@ -1128,3 +1128,193 @@ func TestGateBodyResetAtTheDeadlineOpens(t *testing.T) {
 	}
 	f.want("body reset", GateFailingOpen, [3]Gate{1, 1, 0})
 }
+
+// A lease that ran out while no node-agent ran opens a window at the first
+// round: the allow pod is killed once the gateway has been healthy for
+// HealthyFor, the deny pod never. The rows stay redirecting, the renewed lease
+// redirects them again.
+func TestGateAdoptsALapsedLease(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.lapsed = true
+	f.step(0, f.healthy())
+	f.want("first round", GateFailingOpen, [3]Gate{0, 0, 0})
+	if got := f.gate.InitialGate(PostureAllow); got != GateFailingOpen {
+		t.Errorf("a binding created in the window gets gate %d", got)
+	}
+	f.step(9*time.Second+tick, f.healthy())
+	if len(f.kills) != 0 {
+		t.Fatalf("kills %v before the healthy time passed", f.kills)
+	}
+	f.step(tick, f.healthy())
+	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
+	// The deny pod too: it may have been allow during the lapse. Its kill only closes direct connections.
+	if !reflect.DeepEqual(f.kills, []string{"allow", "deny"}) {
+		t.Errorf("kills %v, want each pod once", f.kills)
+	}
+	if f.maps.pending || f.maps.clears != 1 {
+		t.Errorf("recovery flag %v after %d clears, want cleared once", f.maps.pending, f.maps.clears)
+	}
+	if f.maps.renewals != 3 {
+		t.Errorf("%d renewals, want one per round (3)", f.maps.renewals)
+	}
+}
+
+// The control: a lease that did not run out opens nothing.
+func TestGateFreshLeaseOpensNothing(t *testing.T) {
+	f := newGateFixture(t)
+	f.step(0, f.healthy())
+	f.step(20*time.Second, f.healthy())
+	f.want("fresh lease", GateRedirecting, [3]Gate{0, 0, 0})
+	if len(f.kills) != 0 {
+		t.Errorf("kills %v with a fresh lease", f.kills)
+	}
+}
+
+// A lease that runs out while the process runs (starved for LeaseLifetime)
+// opens a window too, also in the middle of a recovery: what that recovery
+// killed already counts for nothing.
+func TestGateLeaseLapsesWhileRunning(t *testing.T) {
+	f := newGateFixture(t)
+	f.step(0, f.healthy())
+	f.maps.lapsed = true
+	f.step(tick, f.healthy())
+	f.want("lapsed", GateFailingOpen, [3]Gate{0, 0, 0})
+	f.step(10*time.Second, f.healthy())
+	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
+	if !reflect.DeepEqual(f.kills, []string{"allow", "deny"}) {
+		t.Fatalf("kills %v, want each pod once", f.kills)
+	}
+
+	// A lapse while recovering (a kill failed) waits for the healthy time again, then kills again.
+	f.kills = nil
+	f.step(tick, Health{})
+	f.step(tick, f.healthy())
+	f.killErr = errors.New("boom")
+	f.clock = f.clock.Add(10 * time.Second)
+	if err := f.gate.Observe(context.Background(), f.healthy()); err == nil {
+		t.Fatal("a failed kill was not reported")
+	}
+	f.want("kill failed", GateRecovering, [3]Gate{2, 2, 0})
+	f.killErr = nil
+	f.maps.lapsed = true
+	f.step(tick, f.healthy())
+	f.want("lapsed while recovering", GateFailingOpen, [3]Gate{2, 2, 0})
+	f.step(9*time.Second, f.healthy())
+	if len(f.kills) != 1 {
+		t.Fatalf("kills %v before the healthy time passed", f.kills)
+	}
+	f.step(time.Second, f.healthy())
+	f.want("recovered again", GateRedirecting, [3]Gate{0, 0, 0})
+	if !reflect.DeepEqual(f.kills, []string{"allow", "allow", "deny"}) {
+		t.Errorf("kills %v, want the failed one and both pods after the lapse", f.kills)
+	}
+}
+
+// A renewal that fails is reported, and the round still runs: an unhealthy
+// gateway still opens the allow rows.
+func TestGateRenewalFailureDoesNotStopTheRound(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.renewErr = errInjected
+	err := f.gate.Observe(context.Background(), Health{})
+	if !errors.Is(err, errInjected) {
+		t.Errorf("observe: %v, want the renewal error", err)
+	}
+	f.want("unhealthy with a failed renewal", GateFailingOpen, [3]Gate{1, 1, 0})
+}
+
+// A recovery the last process left pending (it renewed the lease, then
+// stopped before the kill) is adopted at the first renewal, and its flag is
+// cleared once the kill ran. Later renewals, the flag still set until then,
+// do not open the window again.
+func TestGateAdoptsPendingRecovery(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.pending = true
+	f.step(0, f.healthy())
+	f.want("first round", GateFailingOpen, [3]Gate{0, 0, 0})
+	f.step(9*time.Second+tick, f.healthy())
+	if len(f.kills) != 0 || !f.maps.pending {
+		t.Fatalf("kills %v, flag %v before the healthy time passed", f.kills, f.maps.pending)
+	}
+	f.step(tick, f.healthy())
+	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
+	if !reflect.DeepEqual(f.kills, []string{"allow", "deny"}) || f.maps.pending {
+		t.Errorf("kills %v, flag %v: want each pod killed and the flag cleared", f.kills, f.maps.pending)
+	}
+}
+
+// A pod that was allow during the lapse and is deny by the first renewal is
+// still killed: its direct connections were made while it was allow.
+func TestGateLapseKillsBindingTurnedDeny(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.bindings[100] = Binding{ID: 1, Posture: PostureDeny}
+	f.maps.bindings[101] = Binding{ID: 1, Posture: PostureDeny}
+	f.pods[0].Decision.Posture = PostureDeny
+	f.pods = f.pods[:1]
+	delete(f.maps.bindings, 200)
+	f.maps.lapsed = true
+	f.step(0, f.healthy())
+	f.step(10*time.Second, f.healthy())
+	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
+	if !reflect.DeepEqual(f.kills, []string{"allow"}) {
+		t.Errorf("kills %v, want the pod that turned deny", f.kills)
+	}
+}
+
+// A lapse whose bindings could not be read is not adopted yet: the older
+// window it falls into must not close, or it would clear the pinned flag. A
+// process that restarts then still adopts the lapse and cleans up a pod the
+// older window never covered (deny at its start, maybe allow during the lapse).
+func TestGateUnadoptedLapseKeepsRecoveryPending(t *testing.T) {
+	f := newGateFixture(t)
+	f.step(0, f.healthy())
+	f.step(tick, Health{})
+	f.step(tick, f.healthy())
+	f.maps.lapsed = true
+	f.maps.failBindings = 1
+	f.clock = f.clock.Add(10 * time.Second)
+	if err := f.gate.Observe(context.Background(), f.healthy()); !errors.Is(err, errInjected) {
+		t.Fatalf("observe: %v, want the failed read", err)
+	}
+	if !f.maps.pending || f.gate.Status().State == GateRedirecting {
+		t.Fatalf("flag %v, state %d: the older window closed over a lapse not adopted yet", f.maps.pending, f.gate.Status().State)
+	}
+
+	// The next process.
+	f.kills = nil
+	f.gate = NewHealthGate(DefaultGateConfig(), f.maps, f, func() []PodState { return f.pods }, func() time.Time { return f.clock })
+	f.step(0, f.healthy())
+	f.step(10*time.Second, f.healthy())
+	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
+	if !reflect.DeepEqual(f.kills, []string{"allow", "deny"}) || f.maps.pending {
+		t.Errorf("kills %v, flag %v: want both pods killed and the flag cleared", f.kills, f.maps.pending)
+	}
+}
+
+// A process whose renewals all fail does not know yet whether a recovery is
+// pending: an adopted window (an open row) must not close and clear the flag
+// before a renewal read it. The deny pod, with no open row, is killed once one does.
+func TestGateUnreadFlagKeepsRecoveryPending(t *testing.T) {
+	f := newGateFixture(t)
+	f.maps.bindings[100] = Binding{ID: 1, Gate: GateFailingOpen}
+	f.maps.bindings[101] = Binding{ID: 1, Gate: GateFailingOpen}
+	f.maps.pending = true
+	f.maps.renewErr = errInjected
+	for range 21 {
+		if err := f.gate.Observe(context.Background(), f.healthy()); !errors.Is(err, errInjected) {
+			t.Fatalf("observe: %v, want the failed renewal", err)
+		}
+		f.clock = f.clock.Add(tick)
+	}
+	if !f.maps.pending || f.gate.Status().State == GateRedirecting {
+		t.Fatalf("flag %v, state %d: the window closed before a renewal read the flag", f.maps.pending, f.gate.Status().State)
+	}
+	// The adopted row's kill may already have run; the flag's window kills both pods again.
+	f.kills = nil
+	f.maps.renewErr = nil
+	f.step(0, f.healthy())
+	f.step(10*time.Second, f.healthy())
+	f.want("recovered", GateRedirecting, [3]Gate{0, 0, 0})
+	if f.maps.pending || !reflect.DeepEqual(f.kills, []string{"allow", "deny"}) {
+		t.Errorf("flag %v, kills %v: want both pods killed and the flag cleared", f.maps.pending, f.kills)
+	}
+}

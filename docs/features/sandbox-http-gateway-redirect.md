@@ -42,7 +42,9 @@ each leaves the call alone:
 4. a connection straight to the gateway listener: it is recorded, with no
    rewrite;
 5. a binding whose gate is failing open;
-6. a destination in the binding's `bypass` entries: the entry on the port,
+6. a binding with posture `allow` while node-agent's lease has run out (see
+   "Node-agent lease");
+7. a destination in the binding's `bypass` entries: the entry on the port,
    then the one on every port, while its expiry is 0 or in the future (see
    `docs/features/sandbox-gateway-bypass.md`).
 
@@ -65,7 +67,7 @@ Then:
   the original destination. It is deleted when the socket closes.
 
 With no gateway configured nothing is redirected. A binding that is failing
-open lifts the UDP and IPv6 refusals too.
+open, or an `allow` binding with a lapsed lease, lifts the UDP and IPv6 refusals too.
 
 A BPF LSM `socket_connect` program, such as the one the `network` section
 uses, runs before the rewrite. It sees the destination the pod asked for, and
@@ -87,7 +89,8 @@ operator-configured one. What goes direct is only:
 - the destinations in the pod's bypass annotation, the only per-pod exception
   (`docs/features/sandbox-gateway-bypass.md`);
 - the mesh proxy containers' own connections (see "Mesh proxies");
-- every connection of a binding whose gate is failing open.
+- every connection of a binding whose gate is failing open, and of an `allow`
+  binding while node-agent's lease has run out.
 
 Because the gateway forwards redirected in-cluster traffic, its own pods may
 reach pod, service and node addresses (see "The gateway pod's own cgroup").
@@ -286,7 +289,7 @@ on every reconcile until it succeeds.
 
 After a restart the gate reads the gate values the last process left. A window
 that was open or half closed is still open, and its recovery still runs the
-kill. While node-agent is down nothing moves the gate.
+kill.
 
 The kill cannot run on a kernel before 6.5, for a pod on the host network (the
 iterator walks a whole network namespace, which that pod shares with every
@@ -294,6 +297,43 @@ other host-network workload), or for a pod whose network namespace is not
 known. Each such case is counted per pod (`PreAttachBypass` in `Status`): the
 pod may still hold direct connections that the redirect would now send to the
 gateway.
+
+### Node-agent lease
+
+The gate values are written by node-agent, so on their own they would stay
+as they were while node-agent is down. That is not safe for `allow` pods: a
+gateway pod that restarts meanwhile has no `proxy_getsockopt` program (node-agent
+attaches it per gateway pod cgroup), so netfilter answers `SO_ORIGINAL_DST` with
+the listener itself, Envoy forwards to itself, and every redirected request
+fails with 503 until node-agent is back (96 s on dev; a chart upgrade that rolls
+node-agent and the gateway together does the same).
+
+So every probe round also renews a lease in `cfg` (`lease_until`, on the
+`bpf_ktime_get_ns` clock): 30 s (`LeaseLifetime`) from now. Once it has run out,
+the connect programs treat every binding with posture `allow` as failing
+open, whatever its gate value: its connections keep their own route, and the
+gateway's audit of them is lost while the traffic flows. Bindings with posture
+`deny` keep redirecting and fail closed, as before. 30 s is long enough that a
+node-agent throttled by its CPU limit (see the starved rounds above) still
+renews in time; one starved for longer flaps the same way, and each lapse is
+handled as below.
+
+A renewal that finds the lease had run out, the first one of a new process
+included, opens a fail-open window: the gate reports `failing_open`, every
+binding is on the list to kill (also a `deny` one: it may have been `allow`
+during the lapse, and the kill only closes direct connections), and the
+recovery above runs once the gateway has been healthy for 10 seconds,
+resetting the direct connections opened during the lapse. The map write that
+renews the lease sets `recovery_pending` in `cfg`; a second write clears it
+again only when the clock read after the first shows the old lease was still
+running and no recovery was pending. The recovery clears it once its kills
+ran, and not while a lapse it has not adopted yet (its bindings could not be
+read) is outstanding, nor before a renewal of this process has read the flag: a node-agent that stops in between leaves the
+recovery to the next one, whose first renewal adopts the flag. The renewal itself sends the `allow` pods' new
+connections to the gateway again at once; a pod bound during the window
+follows the window, as above. The lease survives a restart in the pinned `cfg`; a `cfg` from before the
+lease starts with a fresh one (that version never failed open for a missing
+node-agent), and a later layout carries the lease and the flag. A failed renewal is reported and the round goes on.
 
 ## Workload lookup socket
 
@@ -393,11 +433,13 @@ On a node that does not run the redirect no `http` block is written.
 ### Restart, upgrade, uninstall
 
 The pins keep the redirect running while node-agent is down, with the bindings
-and gate values as they were. On start the manager adopts them:
+and gate values as they were, until the lease runs out: then `allow` pods go
+direct (see "Node-agent lease"). On start the manager adopts them:
 
 - a pod whose cgroup is already bound keeps its binding id, and the socket
   kill does not run for it again;
-- the first health probe goes out at once;
+- the first health probe goes out at once, and renews the lease; a lease that
+  ran out opens a fail-open window, so its direct connections are reset;
 - bindings pinned by an earlier version whose map definition changed are
   copied into the new map before the links switch (see "How node-agent runs it");
 - until the gateway has answered with its root fingerprint, no pod is newly
@@ -752,7 +794,7 @@ redirect itself still works.
 Maps and links are pinned under one bpffs directory
 (`kubescape-sandbox/http` on the host bpffs), so the redirect keeps running
 while node-agent is down: connections still go to the gateway and `conns`
-keeps filling. On the next start the loader reopens the maps with their
+keeps filling (for `allow` pods, until the lease runs out). On the next start the loader reopens the maps with their
 content and swaps its programs into the links that are already attached.
 `Remove` detaches everything and deletes the pins.
 
@@ -844,6 +886,13 @@ runner's) do not change the result. The kill tests include accepted
 connections whose listener closed, and listeners of each family
 (`TestKillListenerFamilies` drops the passive mark to test the listener pass).
 `TestReplaceKeys*` check the deny map replacement on a full map.
+`TestLeaseFailsAllowOpen` checks that a lapsed lease sends an `allow` binding
+direct (any gate value) and keeps a `deny` one redirecting, and that a renewal
+reports the lapse and sets the recovery flag; `TestLoadKeepsLease` that a
+restart keeps the lease and the flag, a `cfg` without a lease starts fresh and
+later layouts carry them; `TestGateAdoptsLapsedLease` that a process stopping
+right after it renewed a lapsed lease leaves the recovery to the next one, which
+resets the connection opened meanwhile.
 `TestProcessorReadsOnlyItsMaps` runs a copy of the test binary as uid 65532
 with no capabilities, reaching the pin directory as a mount of it would: it
 opens `conns` and `bindings` read-only once the group is granted on the pins an
