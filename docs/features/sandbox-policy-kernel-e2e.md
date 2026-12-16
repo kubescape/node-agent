@@ -26,6 +26,12 @@ in the table passed on AL2023 6.12.113 and 6.18.56 (x86): the root contract and
 controller refusal cases and three slot recycle rounds in both modes, and the
 soak for 10 minutes (Strict to Audit switches only).
 
+With IG `6cd74946` these passed on the same two kernels: both
+`TestExecSwitchDrainE2EKernel` cases with the refresh cut short, the root
+contract, hold controller, fork after flip, retired retry and
+`TestExecFenceSwitchKernel` cases, one slot recycle round (Strict) and the
+soak for 2 minutes. `TestExecRefusalControllerE2EKernel` was not run again.
+
 ## Guest
 
 1. A VM (4 vCPU, 8 GB) with `bpf` in `/sys/kernel/security/lsm`. If missing,
