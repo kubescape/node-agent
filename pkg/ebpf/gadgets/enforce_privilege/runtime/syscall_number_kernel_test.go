@@ -16,6 +16,7 @@ import (
 
 	"github.com/kubescape/node-agent/pkg/ebpf/gadgets/common/enforcement"
 	privpolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_privilege/policy"
+	"golang.org/x/sys/unix"
 )
 
 // syscallNumberCalls are perl bodies that make one call whose rule, or whose
@@ -60,8 +61,8 @@ func vmCall(nr int) string {
 }
 
 func clone3Call(flags string) string {
-	return fmt.Sprintf(`my $a = pack("Q8", %s, 0, 0, 0, 17, 0, 0, 0); $r = syscall(435|$h, $a, 64); syscall(60, 0) if $r == 0; `+
-		`my $e = $!+0; waitpid($r, 0) if $r > 0; $! = $e;`, flags)
+	return fmt.Sprintf(`my $a = pack("Q8", %s, 0, 0, 0, 17, 0, 0, 0); $r = syscall(%d|$h, $a, 64); syscall(%d, 0) if $r == 0; `+
+		`my $e = $!+0; waitpid($r, 0) if $r > 0; $! = $e;`, flags, unix.SYS_CLONE3, unix.SYS_EXIT)
 }
 
 // perl runs one call in the container and returns its errno.
@@ -166,10 +167,7 @@ func TestSyscallNumberHighBits(t *testing.T) {
 // flag. In clone and clone3 the same value is CLONE_PARENT_SETTID, which no rule
 // judges. An older kernel refuses the flag (EINVAL) before any hook: no verdict.
 func TestUnshareEmptyMntns(t *testing.T) {
-	if goruntime.GOARCH != "amd64" {
-		t.Skip("the probes use x86_64 syscall numbers")
-	}
-	unshare := func(flags string) string { return fmt.Sprintf(`$r = syscall(272, %s);`, flags) }
+	unshare := func(flags string) string { return fmt.Sprintf(`$r = syscall(%d, %s);`, unix.SYS_UNSHARE, flags) }
 	calls := []struct {
 		name, body string
 		empty      bool   // needs Linux 7.1
@@ -179,7 +177,7 @@ func TestUnshareEmptyMntns(t *testing.T) {
 		{"empty+uts", unshare("0x100000 | 0x4000000"), true, "0x4020000"},
 		{"empty+user", unshare("0x100000 | 0x10000000"), true, "0x20000"},
 		{"uts", unshare("0x4000000"), false, "0x4000000"},
-		{"clone PARENT_SETTID", `$r = syscall(56, 0x100000 | 17, 0, 0, 0, 0); syscall(60, 0) if $r == 0; waitpid($r, 0) if $r > 0;`, false, ""},
+		{"clone PARENT_SETTID", fmt.Sprintf(`$r = syscall(%d, 0x100000 | 17, 0, 0, 0, 0); syscall(%d, 0) if $r == 0; waitpid($r, 0) if $r > 0;`, unix.SYS_CLONE, unix.SYS_EXIT), false, ""},
 		{"clone3 PARENT_SETTID", clone3Call("0x100000"), false, ""},
 	}
 	rule := func(action, flag string) []privpolicy.Rule {
