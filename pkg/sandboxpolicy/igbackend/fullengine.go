@@ -40,8 +40,11 @@ type sharedAuditFaultEngine interface {
 }
 
 // FullEngineCloser optionally owns node-wide resources shared by instances.
-// The backend calls Close only after every instance and untransferred lease has
-// drained. An error retains ownership for retry; success is called only once.
+// The backend calls Close after it tried to stop every instance, also when a
+// stop failed or a record's lock was not taken in time: Close must refuse, and
+// change nothing, while it owns an instance (a Strict route may still be
+// bound), and must not wait for a start past ctx. An error retains ownership
+// for retry; success is called only once.
 // Close must not release the borrowed runtime or binding source: their caller
 // closes those only after backend Close succeeds. Legacy engines need no Close.
 type FullEngineCloser interface {

@@ -91,7 +91,7 @@ func newSwitchE2E(t *testing.T, ctx context.Context) *switchE2E {
 	t.Cleanup(func() {
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Minute)
 		defer closeCancel()
-		closeSwitchE2E(closeCtx, t.Errorf, h.full, h.engine, source, rt)
+		closeSwitchE2E(closeCtx, t.Errorf, h.full, source, rt)
 	})
 	h.sections, err = sandboxpolicy.NewSectionBackend(h.full, nil, nil)
 	require.NoError(t, err)
@@ -235,14 +235,10 @@ func (h *switchE2E) done() {
 
 // closeSwitchE2E closes the backend, the source and the runtime, and reports
 // every failure with errorf. Every step runs after a failure. FullBackend.Close
-// skips the engine close when a stop fails, so the engine is then closed
-// here (SharedEngine.Close does nothing once the node is stopped).
-func closeSwitchE2E(ctx context.Context, errorf func(string, ...any), full, engine interface{ Close(context.Context) error }, source, rt interface{ Close() error }) {
+// closes the engine too, or reports why it did not.
+func closeSwitchE2E(ctx context.Context, errorf func(string, ...any), full interface{ Close(context.Context) error }, source, rt interface{ Close() error }) {
 	if err := full.Close(ctx); err != nil {
 		errorf("backend close: %v", err)
-		if err := engine.Close(ctx); err != nil {
-			errorf("engine close: %v", err)
-		}
 	}
 	if err := source.Close(); err != nil {
 		errorf("source close: %v", err)

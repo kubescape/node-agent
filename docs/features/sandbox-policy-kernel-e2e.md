@@ -253,10 +253,10 @@ policy generation the step expects: 1 at bind, 2 after the edit to Audit
 (also while the switch drains). A condition left from generation 1 does not
 pass for generation 2. At the end the backend, the source and the runtime are
 closed, and each failure is a test error; every step runs after a failure.
-`FullBackend.Close` skips the engine close when stopping a binding fails, so
-the test then closes the engine itself. Unit tests that need no guest pin
-both checks (`TestSwitchE2EReadyNeedsGeneration`,
-`TestCloseSwitchE2EReportsEveryStep`).
+`FullBackend.Close` attempts the engine close also when stopping a binding
+failed; the engine refuses while it still owns a binding, and the error says
+so. Unit tests that need no guest pin both checks
+(`TestSwitchE2EReadyNeedsGeneration`, `TestCloseSwitchE2EReportsEveryStep`).
 
 ### Blocked-exec drain (`TestExecSwitchDrainE2EKernel`)
 

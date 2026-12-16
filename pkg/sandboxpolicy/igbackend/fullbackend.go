@@ -1089,18 +1089,20 @@ func (b *FullBackend) Close(ctx context.Context) error {
 		errs = append(errs, b.stop(ctx, k, r))
 		b.unlockRecord(k, r)
 	}
-	if err := errors.Join(errs...); err != nil {
-		return err
-	}
 	if !b.engineClosed {
+		var err error
+		// Also after a failed stop: the engine itself refuses to close while
+		// it owns a binding, so a route that may still be bound stays enforced.
 		if closer, ok := b.engine.(FullEngineCloser); ok {
-			if err := closer.Close(ctx); err != nil {
-				return err
-			}
+			err = closer.Close(ctx)
 		}
-		b.engineClosed = true
+		if err != nil {
+			errs = append(errs, fmt.Errorf("close exec engine: %w", err))
+		} else {
+			b.engineClosed = true
+		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func addKernelCounters(total *KernelEventTotals, counters fullruntime.KernelEventCounters) {
