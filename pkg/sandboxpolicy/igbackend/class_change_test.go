@@ -768,8 +768,9 @@ func TestSharedRevisionEndedByTimeoutKeepsLastGood(t *testing.T) {
 
 // The renewed check of the last-good route (the test above) still ends: one
 // that outlives its own deadline confirms nothing, and neither does one for a
-// binding that Withdraw or Close drains, or for a caller that gave up. The
-// clock is synctest's, so every case is exact.
+// binding that Withdraw or Close drains, or for a caller that cancelled or
+// whose own deadline passed, also after the internal timeout. The clock is
+// synctest's, so every case is exact.
 func TestSharedLastGoodCheckEnds(t *testing.T) {
 	type env struct {
 		backend *FullBackend
@@ -777,17 +778,26 @@ func TestSharedLastGoodCheckEnds(t *testing.T) {
 		drain   func(withdraw bool)
 	}
 	expire := func(e env) { time.Sleep(2 * e.backend.operationTimeout) }
+	// The revision that expires ends at 2 timeouts, a half check at 2.5.
+	half := func(e env) { time.Sleep(e.backend.operationTimeout / 2) }
 	for name, tc := range map[string]struct {
-		revision, check func(env) // run during the revision, and during the check after it
+		revision, check func(env)     // run during the revision, and during the check after it
+		deadline        time.Duration // the caller's own (0: none)
 		confirmed       bool
 	}{
-		"in time":                              {revision: expire, confirmed: true},
-		"slow inspection":                      {revision: expire, check: expire},
-		"withdraw during the revision":         {revision: func(e env) { e.drain(true) }},
-		"withdraw after the revision's time":   {revision: func(e env) { expire(e); e.drain(true) }},
-		"withdraw during the check":            {revision: expire, check: func(e env) { e.drain(true) }},
-		"close during the check":               {revision: expire, check: func(e env) { e.drain(false) }},
-		"caller cancelled during the revision": {revision: func(e env) { e.cancel() }},
+		"in time":                                 {revision: expire, check: half, confirmed: true},
+		"in time, caller's deadline later":        {revision: expire, check: half, deadline: 3 * FullOperationTimeout, confirmed: true},
+		"slow inspection":                         {revision: expire, check: expire},
+		"withdraw during the revision":            {revision: func(e env) { e.drain(true) }},
+		"withdraw after the revision's time":      {revision: func(e env) { expire(e); e.drain(true) }},
+		"withdraw during the check":               {revision: expire, check: func(e env) { e.drain(true) }},
+		"close during the revision":               {revision: func(e env) { e.drain(false) }},
+		"close during the check":                  {revision: expire, check: func(e env) { e.drain(false) }},
+		"caller cancelled during the revision":    {revision: func(e env) { e.cancel() }},
+		"caller cancelled after internal timeout": {revision: func(e env) { expire(e); e.cancel() }},
+		"caller cancelled during the check":       {revision: expire, check: func(e env) { e.cancel() }},
+		"caller's deadline before the check":      {revision: expire, deadline: FullOperationTimeout * 3 / 2},
+		"caller's deadline during the check":      {revision: expire, check: half, deadline: FullOperationTimeout * 9 / 4},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -797,6 +807,11 @@ func TestSharedLastGoodCheckEnds(t *testing.T) {
 				}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
+				if tc.deadline != 0 {
+					var end context.CancelFunc
+					ctx, end = context.WithTimeout(ctx, tc.deadline)
+					defer end()
+				}
 				var drained chan error
 				e := env{backend: f.backend, cancel: cancel, drain: func(withdraw bool) {
 					drained = make(chan error, 1)

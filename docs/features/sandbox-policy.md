@@ -1852,9 +1852,9 @@ in [Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-str
   backend's check of the route gets its own time limit, so the binding stays
   confirmed (`TestSharedRevisionEndedByTimeoutKeepsLastGood`, and the refresh
   cut short in `TestExecSwitchDrainE2EKernel`). It is unconfirmed when that
-  check ends after its limit, when a withdrawal or the backend's close starts
-  before the check ends, or when the caller cancelled the refresh before the
-  check (`TestSharedLastGoodCheckEnds`). IG's route inspection takes no context, so
+  check ends after its limit, or when a withdrawal, the backend's close, or the
+  caller's cancel or deadline comes before the check ends
+  (`TestSharedLastGoodCheckEnds`). IG's route inspection takes no context, so
   a check that already runs is not cut short: a withdrawal waits for it, and
   its late result is refused. IG does not mark
   a stage that fails for another reason, a route it cannot read back, or a

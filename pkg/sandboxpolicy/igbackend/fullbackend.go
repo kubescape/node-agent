@@ -375,6 +375,7 @@ type fullExecMapReporter interface {
 
 func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding, plan sandboxpolicy.Plan) (result sandboxpolicy.ReplaceResult, resultErr error) {
 	k := key(binding)
+	caller := ctx // without the bounds below
 	// The startup bound also bounds queueing; established owners get the shorter
 	// native-operation bound after acquiring their own record.
 	ctx, cancel := context.WithTimeout(ctx, FullStartupTimeout)
@@ -450,16 +451,17 @@ func (b *FullBackend) Replace(ctx context.Context, binding sandboxpolicy.Binding
 				return
 			}
 			checkCtx := ctx
-			if r.pending == 0 && !errors.Is(ctx.Err(), context.Canceled) && errors.Is(resultErr, fullruntime.ErrSharedRevisionNotCommitted) {
-				// The deadline of ctx may be what stopped the revision: a
-				// check on it would fail without looking at the previous
-				// route, which IG proved still in force. A cancelled ctx
-				// (the caller, Withdraw or Close) gets no new time.
+			if r.pending == 0 && errors.Is(resultErr, fullruntime.ErrSharedRevisionNotCommitted) {
+				// The backend's own bound on ctx may be what stopped the
+				// revision: a check on it would fail without looking at the
+				// previous route, which IG proved still in force. Only that
+				// bound is renewed: the caller's cancel and deadline still
+				// end the check.
 				var cancel context.CancelFunc
-				checkCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), b.operationTimeout)
+				checkCtx, cancel = context.WithTimeout(caller, b.operationTimeout)
 				defer cancel()
-				// Withdraw and Close end this check too, also one that
-				// drained the record after ctx's deadline.
+				// So do Withdraw and Close, also one that drained the
+				// record before this check.
 				b.mu.Lock()
 				r.cancel = cancel
 				if r.draining {
