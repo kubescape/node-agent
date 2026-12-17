@@ -22,7 +22,7 @@ import (
 
 // RunSubscriberLoadGadget runs an actual gadget and its production subscriber
 // in the isolated benchmark guest. The fixture replaces Kubernetes metadata.
-func RunSubscriberLoadGadget(ctx context.Context, rt *local.Runtime, store *orasoci.ReadOnlyStore, kind utils.EventType, queue EventQueueInterface, handoff *SubscriberHandoff, observe func(time.Duration)) error {
+func RunSubscriberLoadGadget(ctx context.Context, rt *local.Runtime, store *orasoci.ReadOnlyStore, kind utils.EventType, queue EventQueueInterface, handoff *SubscriberHandoff, observe func(time.Duration), marker func()) error {
 	callback := (&TracerFactory{orderedEventQueue: queue}).createEventCallback(kind)
 	ops := []operators.DataOperator{ocihandler.OciHandler}
 	var image, name, comm string
@@ -43,7 +43,7 @@ func RunSubscriberLoadGadget(ctx context.Context, rt *local.Runtime, store *oras
 	default:
 		return fmt.Errorf("unsupported load gadget %q", kind)
 	}
-	ops = append(ops, loadFixture(comm, observe))
+	ops = append(ops, loadFixture(comm, observe, marker))
 	g := gadgetcontext.New(ctx, image, gadgetcontext.WithName(name),
 		gadgetcontext.WithDataOperators(ops...), gadgetcontext.WithOrasReadonlyTarget(store))
 	defer g.Cancel()
@@ -56,7 +56,7 @@ func RunSubscriberLoadGadget(ctx context.Context, rt *local.Runtime, store *oras
 
 // Each gadget reads one ring buffer serially. Bracket the subscriber with
 // adjacent priorities so metadata setup and argument decoding are untimed.
-func loadFixture(comm string, observe func(time.Duration)) operators.DataOperator {
+func loadFixture(comm string, observe func(time.Duration), marker func()) operators.DataOperator {
 	return simple.New("load-fixture", simple.WithPriority(opPriority-1), simple.OnInit(func(ctx operators.GadgetContext) error {
 		for _, ds := range ctx.GetDataSources() {
 			id, err := ds.AddField("runtime.containerId", api.Kind_String)
@@ -74,6 +74,9 @@ func loadFixture(comm string, observe func(time.Duration)) operators.DataOperato
 					return err
 				}
 				if name != comm {
+					if name == "loadmarker" {
+						marker()
+					}
 					return datasource.ErrDiscard
 				}
 				if err := id.PutString(data, "load"); err != nil {

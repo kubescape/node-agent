@@ -20,7 +20,9 @@ vary the open ring size and include a slow enrichment service.
 
 ## Loss and resource use
 
-Each run offered either 50,000 or 200,000 opens per second plus 100 execs
+The [original 18 trials](https://github.com/kubescape/node-agent/commit/b5aaf80eb7689549ef1afa6388e27e9c78147402)
+predate the explicit warmup markers described below. Each run offered
+either 50,000 or 200,000 opens per second plus 100 execs
 per second for 12 seconds. The loss percentage uses all offered events as
 the denominator. Values are medians of three trials per cell. The range
 shows the lowest and highest loss in those trials. Memory is in MiB.
@@ -87,8 +89,12 @@ that reached the corresponding stage.
 - A single worker receives and releases copies from a 65,536-entry channel.
   The process tree is a mock. The test excludes Kubernetes resolution,
   third-party enrichment, profile building, rule evaluation and exporting.
-- Warmup must deliver both streams and drain. The test takes a baseline of
-  the gadget loss counter and reconciles it again after gadget shutdown.
+- After the warmup producers exit, the current runner executes
+  `/loadmarker`, which opens `/dev/null`. The two readers discard these
+  markers before timing the subscribers. Measurement starts once both
+  readers have seen their marker and the worker has drained warmup events.
+  The test records the gadget loss counter before the measured workload
+  and reconciles it again after gadget shutdown.
   Every offered event must appear as a kernel loss or a callback. Every
   callback must lead to a delivery or a reported subscriber, ordered queue
   or worker channel drop. The guest runs no unrelated workloads.
@@ -108,8 +114,10 @@ grep '^LOAD_RESULT ' subscriber-load.log
 ```
 
 The [runner](../../benchmark/subscriber-load/run.sh) defaults to one round.
-Set `KERNEL` to override `/boot/vmlinuz-$(uname -r)`. Rates are multiples
-of 1,000. The VM has no network interface, host mounts or attached disks.
+Set `KERNEL` to override `/boot/vmlinuz-$(uname -r)`. The runner checks
+all rates and the duration before building the guest. Use multiples of
+1,000 from 1,000 to 1,000,000 opens/s and durations of 1 to 300 seconds.
+The VM has no network interface, host mounts or attached disks.
 The test requires the guest boot marker. It runs only with the
 `subscriber_load` build tag. Each successful trial prints one JSON record
 and a `LOAD_OK` marker. The [individual measurements](ebpf-subscriber-load.csv)

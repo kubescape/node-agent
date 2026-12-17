@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -18,8 +19,20 @@ static void check(int ok, const char *what) {
 
 static void join(pid_t child) {
     int status;
-    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
-          WEXITSTATUS(status) == 0, "wait for producer");
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    check(waited == child, "waitpid");
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        return;
+    if (WIFEXITED(status))
+        fprintf(stderr, "child %ld exited with status %d\n", (long)child, WEXITSTATUS(status));
+    else if (WIFSIGNALED(status))
+        fprintf(stderr, "child %ld terminated by signal %d\n", (long)child, WTERMSIG(status));
+    else
+        fprintf(stderr, "child %ld returned unexpected wait status %d\n", (long)child, status);
+    exit(1);
 }
 
 static void pace(struct timespec start, int ms) {
@@ -33,12 +46,21 @@ static void pace(struct timespec start, int ms) {
     do {
         err = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &start, NULL);
     } while (err == EINTR);
-    check(err == 0, "pace");
+    if (err != 0) {
+        fprintf(stderr, "clock_nanosleep failed with %s\n", strerror(err));
+        exit(1);
+    }
 }
 
 int main(int argc, char **argv) {
     if (argc == 1)
         return 0;
+    // Executing /loadmarker puts one marker in each gadget's ring.
+    if (argc == 2 && strcmp(argv[1], "--marker") == 0) {
+        int fd = open("/dev/null", O_RDONLY);
+        check(fd >= 0 && close(fd) == 0, "warmup marker");
+        return 0;
+    }
     if (argc != 4)
         return 1;
     int seconds = atoi(argv[1]), opens = atoi(argv[2]), execs = atoi(argv[3]);
@@ -53,7 +75,8 @@ int main(int argc, char **argv) {
             check(pid >= 0, "fork exec");
             if (pid == 0) {
                 execl("/execprobe", "execprobe", (char *)NULL);
-                _exit(1);
+                perror("exec /execprobe");
+                _exit(127);
             }
             join(pid);
         }

@@ -23,6 +23,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
 	"github.com/kubescape/node-agent/pkg/processtree"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 	orasoci "oras.land/oras-go/v2/content/oci"
@@ -151,7 +152,7 @@ func TestSubscriberLoad(t *testing.T) {
 		}
 	}
 	defer stop()
-	startGadget := func(kind utils.EventType, samples *loadHistogram, warm *atomic.Uint64) {
+	startGadget := func(kind utils.EventType, samples *loadHistogram, warm *atomic.Uint64, marker *atomic.Bool) {
 		pending++
 		go func() {
 			done <- tracers.RunSubscriberLoadGadget(ctx, rt, store, kind, cw.orderedEventQueue, h, func(d time.Duration) {
@@ -160,7 +161,7 @@ func TestSubscriberLoad(t *testing.T) {
 				} else {
 					warm.Add(1)
 				}
-			})
+			}, func() { marker.Store(true) })
 		}()
 		for range 10 {
 			runTraffic(t, 1, 1000, 20)
@@ -176,9 +177,20 @@ func TestSubscriberLoad(t *testing.T) {
 		}
 		t.Fatalf("no live %s events", kind)
 	}
-	startGadget(utils.OpenEventType, &openCalls, &warmOpen)
-	startGadget(utils.ExecveEventType, &execCalls, &warmExec)
-	require.Eventually(t, func() bool { return warmDelivered.Load() == warmOpen.Load()+warmExec.Load() }, 3*time.Second, 10*time.Millisecond)
+	var openMarker, execMarker atomic.Bool
+	startGadget(utils.OpenEventType, &openCalls, &warmOpen, &openMarker)
+	startGadget(utils.ExecveEventType, &execCalls, &warmExec, &execMarker)
+	// All producers have exited. Each ring's marker follows its last warmup
+	// event, so the callback counts are final once both markers arrive.
+	markerCtx, cancelMarker := context.WithTimeout(t.Context(), 5*time.Second)
+	markerOut, err := exec.CommandContext(markerCtx, "/loadmarker", "--marker").CombinedOutput()
+	cancelMarker()
+	require.NoError(t, err, "%s", markerOut)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.True(c, openMarker.Load(), "missing open warmup marker")
+		assert.True(c, execMarker.Load(), "missing exec warmup marker")
+		assert.Equal(c, warmOpen.Load()+warmExec.Load(), warmDelivered.Load(), "pending warmup deliveries")
+	}, 3*time.Second, 10*time.Millisecond)
 	require.Zero(t, cw.orderedEventQueue.DroppedTotal())
 	require.Zero(t, cw.ebpfDropped.Load())
 
@@ -194,9 +206,11 @@ func TestSubscriberLoad(t *testing.T) {
 	require.Less(t, elapsed, time.Duration(seconds)*1050*time.Millisecond, "producer missed the target rate")
 	// Wait through a loss poll and check for a completed drain. The final
 	// kernel poll runs when both gadgets close.
-	require.Eventually(t, func() bool {
-		return openCalls.count.Load()+execCalls.count.Load()+datasource.LostDataTotal()-before >= uint64(seconds*(opens+execs))
-	}, 5*time.Second, 20*time.Millisecond, "missing inputs, open=%d exec=%d lost=%d", openCalls.count.Load(), execCalls.count.Load(), datasource.LostDataTotal()-before)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		openCount, execCount, lost := openCalls.count.Load(), execCalls.count.Load(), datasource.LostDataTotal()-before
+		assert.GreaterOrEqual(c, openCount+execCount+lost, uint64(seconds*(opens+execs)),
+			"missing inputs, open=%d exec=%d lost=%d", openCount, execCount, lost)
+	}, 5*time.Second, 20*time.Millisecond)
 	seen := openCalls.count.Load() + execCalls.count.Load()
 	require.Positive(t, openCalls.count.Load())
 	require.Positive(t, execCalls.count.Load())
