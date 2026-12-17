@@ -341,8 +341,10 @@ Each cycle goes through these steps:
 4. With `IG_EXEC_E2E_SOAK_STRICT=1`, switch the policy back to Strict in place
    with the births still running. A denied-path process that is alive at the
    census, or starts during the commit, refuses the switch: the refresh is
-   retried up to 20 times and counted by Ready reason. Lasting Audit history
-   fails the cycle at once.
+   retried up to 20 times and counted by Ready reason. Only live Audit
+   activity, a drain or unread Audit history, reported for the new generation
+   by that refresh, is retried. Any other refusal or error, lasting Audit
+   history included, fails the cycle at once.
 5. Stop the loops, then remove the pods and the policy.
 
 Each cycle checks:
@@ -415,7 +417,7 @@ IG `b795ff0e`.
 
 ## Reading the logs
 
-Lines prefixed `RESULT`, `RACE`, `READY`, `SLOT`, `FRESH`, `BLIND`, `REFRESH`, `EXEC`, `HOLD`, `DRAIN`, `K2`, `SOAK` and `RETRY` carry the
+Lines prefixed `RESULT`, `RACE`, `READY`, `SLOT`, `FRESH`, `BLIND`, `REFRESH`, `EXEC`, `HOLD`, `DRAIN`, `K2`, `SOAK`, `SWITCH` and `RETRY` carry the
 outcome; `engine report` lines are IG's own reports. Clean up with
 `crictl pods -q | xargs -r -n1 crictl stopp` and `... crictl rmp`, or discard
 the VM.

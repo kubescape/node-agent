@@ -723,7 +723,7 @@ func readBirths(pod sandboxpolicy.Binding, loops int) (births, error) {
 // back to Strict in place (SUB-10616) and runs a second Strict phase before
 // the loops stop: the births keep running, so a denied-path process that is
 // alive at the census, or starts during the commit, refuses the switch. Such
-// a refusal is retried and counted; lasting Audit history fails the cycle.
+// a refusal is retried and counted; any other refusal fails the cycle.
 //
 // Asserted: every bind and switch commits (a Draining refresh is retried,
 // up to 5 times, and counted); no allowed exec or fork is refused (the
@@ -950,26 +950,59 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 }
 
 // switchToStrict refreshes until the policy's edit to Strict is Ready at
-// generation, up to 20 times. A refusal with live Audit activity, a drain or
-// an unread census is counted in retries by its Ready reason; lasting Audit
-// history can never clear, so it fails at once.
+// generation (awaitStrict); any other outcome fails the run.
 func (h *switchE2E) switchToStrict(label, uid string, generation int64, retries map[string]int) {
-	const lasting = "an unchecked birth): yes"
-	for attempt := 1; attempt <= 20; attempt++ {
+	err := awaitStrict(h.writer, uid, generation, retries, func(attempt int) error {
 		err := h.refresh(fmt.Sprintf("%s %d", label, attempt))
 		c, _ := h.writer.ready(uid)
-		if err == nil && c.Status == metav1.ConditionTrue && c.ObservedGeneration == generation {
-			return
+		h.t.Logf("SWITCH %s %d: %s %s gen %d %.400q", label, attempt, c.Status, c.Reason, c.ObservedGeneration, c.Message)
+		return err
+	})
+	if err != nil {
+		h.fail("%s: %v", label, err)
+	}
+}
+
+// awaitStrict calls refresh until uid is Ready True at generation, up to 20
+// times. Only a refusal that can clear (strictRefusalClears) is retried, and
+// counted in retries by its Ready reason. The report is dropped before each
+// refresh, so a refresh that fails before it writes status is never judged by
+// an earlier report.
+func awaitStrict(w *e2eStatusWriter, uid string, generation int64, retries map[string]int, refresh func(attempt int) error) error {
+	for attempt := 1; attempt <= 20; attempt++ {
+		w.forget(uid)
+		err := refresh(attempt)
+		c, ok := w.ready(uid)
+		if err == nil && ok && c.Status == metav1.ConditionTrue && c.ObservedGeneration == generation {
+			return nil
 		}
-		h.t.Logf("REFUSED %s %d: %s %.400q", label, attempt, c.Reason, c.Message)
+		if !ok || c.Status != metav1.ConditionFalse || c.ObservedGeneration != generation || !strictRefusalClears(c) {
+			return fmt.Errorf("unexpected refusal of the switch to Strict: refresh error %v, Ready written %v: %s %s gen %d %q", err, ok, c.Status, c.Reason, c.ObservedGeneration, c.Message)
+		}
 		retries[c.Reason]++
-		if strings.Contains(c.Message, lasting) {
-			h.fail("%s: lasting Audit history: %s", label, c.Message)
-			return
-		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	h.fail("%s: the switch to Strict did not commit", label)
+	return errors.New("the switch to Strict did not commit")
+}
+
+// strictRefusalClears reports whether a refused switch to Strict can clear at
+// a later refresh: live Audit activity, a drain, or Audit history that could
+// not be read. Lasting Audit history and any other cause do not.
+func strictRefusalClears(c metav1.Condition) bool {
+	has := func(s string) bool { return strings.Contains(c.Message, s) }
+	unread := has("Audit history could not be read")
+	if has("an unchecked birth): yes") || has("did not commit") && !unread {
+		return false
+	}
+	switch c.Reason {
+	case sandboxpolicy.ExecModeSwitchRestartRequired:
+		return unread || has("an unchecked birth): no") || has("new Audit activity during the switch")
+	case sandboxpolicy.ExecModeSwitchDraining:
+		return true
+	case sandboxpolicy.ExecModeSwitching:
+		return unread
+	}
+	return false
 }
 
 // mustBeEmpty checks that no binding is left after the pods were removed
