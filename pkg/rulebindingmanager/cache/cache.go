@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	stdmaps "maps"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/resourceversion"
 )
 
 var _ rulebindingmanager.RuleBindingCache = (*RBCache)(nil)
@@ -36,13 +38,22 @@ type pendingNotification struct {
 	events    []rulebindingmanager.RuleBindingNotify
 }
 
+// podState is the newest state of a pod that the cache has seen, in an event or in the
+// listing of a rule binding.
+type podState struct {
+	uid             types.UID
+	resourceVersion string
+	namespace       string
+	labels          map[string]string
+}
+
 type RBCache struct {
 	config            config.Config
 	nodeName          string
 	k8sClient         k8sclient.K8sClientInterface
-	allPods           mapset.Set[string]                                    // set of all pods (also pods without rules)
+	allPods           mapset.Set[string]                                    // pods whose recorded state was checked against all bindings (also pods without rules)
 	podToRBNames      maps.SafeMap[string, mapset.Set[string]]              // podID -> []rule binding names
-	podToUID          maps.SafeMap[string, types.UID]                       // podID -> UID of the pod that allPods and podToRBNames describe
+	podToState        maps.SafeMap[string, podState]                        // podID -> state that the memberships of the pod are derived from
 	rbNameToRB        maps.SafeMap[string, typesv1.RuntimeAlertRuleBinding] // rule binding name -> rule binding
 	rbNameToRules     maps.SafeMap[string, []rulemanagertypesv1.Rule]       // rule binding name -> []created rules
 	rbNameToPods      maps.SafeMap[string, mapset.Set[string]]              // rule binding name -> podIDs
@@ -231,7 +242,9 @@ func (c *RBCache) DeleteHandler(_ context.Context, obj runtime.Object) {
 		if c.config.IgnoreRuleBindings {
 			return
 		}
-		c.deletePod(uniqueName(pod))
+		if !c.isOutdated(pod) {
+			c.deletePod(uniqueName(pod))
+		}
 	} else if un, ok := obj.(*unstructured.Unstructured); ok {
 		rbs = c.deleteRuleBinding(uniqueName(un))
 	}
@@ -329,7 +342,7 @@ func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) [
 
 		for _, pod := range pods.Items {
 			podName := uniqueName(&pod)
-			c.claimPod(podName, pod.GetUID())
+			c.recordPod(&pod) // a listing returns the current state, so it is never outdated
 			if rbNames, ok := c.podToRBNames.Load(podName); !ok {
 				c.podToRBNames.Set(podName, mapset.NewSet[string](rbName))
 			} else {
@@ -338,6 +351,9 @@ func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) [
 
 			c.rbNameToPods.Get(rbName).Add(podName)
 			c.rulesForPod.Remove(podName)
+			if !c.allPods.Contains(podName) {
+				rbs = append(rbs, c.evaluatePod(context.Background(), &pod)...)
+			}
 
 			if len(c.notifiers) == 0 {
 				continue
@@ -346,6 +362,15 @@ func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) [
 			rbs = append(rbs, n)
 
 			logger.L().Debug("RBCache - ruleBinding attached to pod", helpers.String("ruleBinding", rbName), helpers.String("pod", podName))
+		}
+	}
+
+	// A pod that its recorded labels select, but that was not listed, has changed since.
+	// Its next event must be evaluated, even if the labels are the recorded ones again.
+	for _, podName := range c.podToState.Keys() {
+		state := c.podToState.Get(podName)
+		if !c.rbNameToPods.Get(rbName).Contains(podName) && podSelector.Matches(labels.Set(state.labels)) && namespaceListHasName(namespaces, state.namespace) {
+			c.allPods.Remove(podName)
 		}
 	}
 
@@ -412,15 +437,25 @@ func (c *RBCache) modifiedRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBindi
 // ----------------- Pod manager methods -----------------
 
 func (c *RBCache) addPod(ctx context.Context, pod *corev1.Pod) []rulebindingmanager.RuleBindingNotify {
-	var rbs []rulebindingmanager.RuleBindingNotify
-	podName := uniqueName(pod)
-	c.claimPod(podName, pod.GetUID())
-
-	// if pod is already in the cache, ignore. Bindings alone do not prove that: a pod
-	// that addRuleBinding found by listing has only been checked against one binding.
-	if c.allPods.Contains(podName) && c.podToRBNames.Has(podName) {
-		return rbs
+	if c.isOutdated(pod) {
+		return nil
 	}
+	c.recordPod(pod)
+
+	// if pod is already in the cache, and its labels have not changed, ignore
+	podName := uniqueName(pod)
+	if c.allPods.Contains(podName) && c.podToRBNames.Has(podName) {
+		return nil
+	}
+	return c.evaluatePod(ctx, pod)
+}
+
+// evaluatePod makes the memberships of a pod match its labels: it attaches the rule
+// bindings that select the pod, and detaches the others.
+func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindingmanager.RuleBindingNotify {
+	var rbs []rulebindingmanager.RuleBindingNotify
+	var excluded []string
+	podName := uniqueName(pod)
 
 	// add the pods to list of all pods only after the pod is processed
 	defer func() {
@@ -434,9 +469,8 @@ func (c *RBCache) addPod(ctx context.Context, pod *corev1.Pod) []rulebindingmana
 		// 	continue
 		// }
 		rbName := uniqueName(&rb)
-		if rbNames, ok := c.podToRBNames.Load(podName); ok && rbNames.Contains(rbName) {
-			continue
-		}
+		rbNames, ok := c.podToRBNames.Load(podName)
+		attached := ok && rbNames.Contains(rbName)
 
 		// check pod selectors
 		podSelector, err := metav1.LabelSelectorAsSelector(&rb.Spec.PodSelector)
@@ -446,7 +480,13 @@ func (c *RBCache) addPod(ctx context.Context, pod *corev1.Pod) []rulebindingmana
 		}
 		if !podSelector.Matches(labels.Set(pod.GetLabels())) {
 			// pod selectors doesnt match
+			if attached {
+				excluded = append(excluded, rbName)
+			}
 			continue
+		}
+		if attached {
+			continue // only the labels can have changed, not the namespace
 		}
 
 		// check namespace selectors
@@ -486,25 +526,60 @@ func (c *RBCache) addPod(ctx context.Context, pod *corev1.Pod) []rulebindingmana
 		n := rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Added, *pod)
 		rbs = append(rbs, n)
 	}
+
+	for _, rbName := range excluded {
+		rbNames := c.podToRBNames.Get(podName)
+		rbNames.Remove(rbName)
+		c.rbNameToPods.Get(rbName).Remove(podName)
+		if rbNames.Cardinality() == 0 {
+			c.podToRBNames.Delete(podName)
+			rbs = append(rbs, rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, *pod))
+		}
+	}
 	return rbs
 }
 
-// claimPod makes sure that the state stored under podName describes the pod with this
-// UID. The watch queue keeps only the last event per name, so a pod can be replaced by
-// another one with the same name without a deletion in between.
+// isOutdated tells whether the cache has already seen a newer state under the name of
+// this pod. Events wait in a queue, while a rule binding lists the current pods, so a
+// listing can be newer than an event that is handled after it. The event of the newer
+// state is still to come then.
 //
-// Deletions are not checked against the UID: the last event per name is always the
-// final state, also when the deleted pod is a replacement that was never seen here.
-func (c *RBCache) claimPod(podName string, uid types.UID) {
-	if known, ok := c.podToUID.Load(podName); ok && known != uid {
-		c.deletePod(podName)
+// Versions of one resource type can be compared, also between a pod and the one that
+// replaced it, and a deletion carries the version at which it happened. An event with a
+// version that is not comparable counts as current: the last one per pod always is.
+func (c *RBCache) isOutdated(pod *corev1.Pod) bool {
+	known, ok := c.podToState.Load(uniqueName(pod))
+	if !ok {
+		return false
 	}
-	c.podToUID.Set(podName, uid)
+	order, err := resourceversion.CompareResourceVersion(pod.GetResourceVersion(), known.resourceVersion)
+	return err == nil && order < 0
+}
+
+// recordPod stores the state that the memberships of a pod must match from now on. The
+// pod leaves allPods, and must be evaluated, if its labels differ from the recorded
+// ones. The recorded state can also belong to a deleted pod with the same name, because
+// the watch queue keeps only the last event per name. Its memberships are dropped.
+func (c *RBCache) recordPod(pod *corev1.Pod) {
+	podName := uniqueName(pod)
+	if known, ok := c.podToState.Load(podName); ok {
+		if known.uid != pod.GetUID() {
+			c.deletePod(podName)
+		} else if !stdmaps.Equal(known.labels, pod.GetLabels()) {
+			c.allPods.Remove(podName)
+		}
+	}
+	c.podToState.Set(podName, podState{
+		uid:             pod.GetUID(),
+		resourceVersion: pod.GetResourceVersion(),
+		namespace:       pod.GetNamespace(),
+		labels:          pod.GetLabels(),
+	})
 }
 
 func (c *RBCache) deletePod(uniqueName string) {
 	c.allPods.Remove(uniqueName)
-	c.podToUID.Delete(uniqueName)
+	c.podToState.Delete(uniqueName)
 
 	// selectors match, add the rule binding to the pod
 	if rbNames, ok := c.podToRBNames.Load(uniqueName); ok {
