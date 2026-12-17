@@ -36,6 +36,11 @@ the consumer releases the removed copies after the producers finish.
 The replay keeps the next batch queued. **No queue drops occurred in these
 runs.**
 
+Each producer emits increasing timestamps. With one producer, insertion
+never needs to move an event up the heap. With four, arrivals can interleave
+out of timestamp order. Real streams can also have timestamp inversions
+within a producer, adding work under the same lock.
+
 All times in the table are in microseconds. Peak is the median of the
 slowest callback in each round. Overlap is the percentage of rounds where
 a measured callback interval intersected the drain interval. Rate counts
@@ -86,7 +91,7 @@ and peaks. Rates, overlap, mean drain time and drops cover all timed rounds.
 ```sh
 pkg=./pkg/containerwatcher/v2/tracers
 go test -race -run '^TestSubscriberQueueReplay$' -cpu=1,8 -count=20 "$pkg"
-KS_LOGGER_NAME=pretty go test -run '^$' -bench '^BenchmarkSubscriberQueue$' \
+go test -run '^$' -bench '^BenchmarkSubscriberQueue$' \
   -benchtime=1s -count=3 -cpu=8 "$pkg"
 
 # Keep profiling separate from the timing runs.

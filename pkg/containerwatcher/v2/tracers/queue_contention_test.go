@@ -58,8 +58,10 @@ func newReplaySource(t testing.TB, queue tracers.EventQueueInterface, id int) *r
 		require.NoError(t, err)
 		return f
 	}
-	// DatasourceEvent caches accessors by event type. Keep a single layout
-	// across producers and runs, with one variable payload for the owned copy.
+	// DatasourceEvent caches offsets by event type for the entire test
+	// binary. All exec/open replays must share this layout. Isolate any
+	// future tests decoding real gadget packets in a separate process or
+	// switch those getters to per-datasource accessors first.
 	s := &replaySource{DataSource: ds, timestamp: field("timestamp_raw", api.Kind_Uint64)}
 	container := field("runtime.containerId", api.Kind_String)
 	pid := field("proc.pid", api.Kind_Uint32)
@@ -172,6 +174,8 @@ func (r *queueReplay) round(t testing.TB, base int, samples []time.Duration) tim
 				if id == 0 && i == n/4 {
 					close(pop)
 				}
+				// Increasing within each producer. Different producers can
+				// arrive out of timestamp order and sift up in the heap.
 				ts := base + i*len(r.sources) + id + 1
 				begin, elapsed, err := s.emit(uint64(ts), r.epoch)
 				if err != nil {
@@ -212,6 +216,11 @@ func (r *queueReplay) round(t testing.TB, base int, samples []time.Duration) tim
 // visible in a separate run without printing thousands of warnings to CI.
 func overflowLogging(t testing.TB, warnings bool) {
 	t.Helper()
+	previous := logger.L().LoggerName()
+	if previous != prettylogger.LoggerName {
+		logger.InitLogger(prettylogger.LoggerName)
+		t.Cleanup(func() { logger.InitLogger(previous) })
+	}
 	log := logger.L()
 	level, writer := log.GetLevel(), log.GetWriter()
 	var out *os.File
@@ -226,7 +235,6 @@ func overflowLogging(t testing.TB, warnings bool) {
 		require.NoError(t, log.SetLevel("error"))
 		return
 	}
-	require.Equal(t, prettylogger.LoggerName, log.LoggerName(), "set KS_LOGGER_NAME=pretty to compare the cost of overflow warnings")
 	var err error
 	out, err = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	require.NoError(t, err)
