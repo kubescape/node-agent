@@ -519,6 +519,23 @@ var CelFields = map[string]*celtypes.FieldType{
 			return celtypes.Bool(x.Raw.GetPupperLayer()), nil
 		}),
 	},
+	"srcIp": {
+		Type: celtypes.StringType,
+		IsSet: ref.FieldTester(func(target any) bool {
+			x := target.(*xcel.Object[CelEvent])
+			return x.Raw != nil && x.Raw.GetEventType() == SSHEventType && x.Raw.GetSrcIP() != ""
+		}),
+		GetFrom: ref.FieldGetter(func(target any) (any, error) {
+			x := target.(*xcel.Object[CelEvent])
+			if x.Raw == nil {
+				return nil, errCelObjectNil
+			}
+			if x.Raw.GetEventType() != SSHEventType {
+				return celtypes.String(""), nil
+			}
+			return celtypes.String(x.Raw.GetSrcIP()), nil
+		}),
+	},
 	"srcPort": {
 		Type:  celtypes.IntType,
 		IsSet: isSet,

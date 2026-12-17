@@ -1,11 +1,13 @@
-# Detection windows, sharded engine and open-event replay
+# Detection windows, sharded engine and CEL snapshots
 
 Local measurements on 2026-12-17, based on node-agent `092876a0`. The
 [detection package](../../pkg/detection) is standalone. The
 [open replay](../../pkg/containerwatcher/v2/detection_replay_test.go) compares
 the windows directly with a [compiled plan](../../pkg/detection/plan) that
 includes the engine. Separate benchmarks isolate locking and admission.
-Production event routing, subscription callbacks and CEL evaluation are unchanged.
+The [CEL experiment](../../pkg/rulemanager/cel/detection.go) binds detection
+results to a single rule and event. Production routing and subscription
+callbacks are unchanged.
 
 ## Semantics
 
@@ -100,7 +102,62 @@ from multiple cloud CLIs. SSH still needs connection attribution and
 retransmission handling before it can count attempts. The CLI and argument
 sets match independently. A matching argument may occur as an option value.
 The YAML here is an internal compiler input. Production rule delivery and
-CEL accessors are separate integration steps.
+worker dispatch still need integration.
+
+## Reading a snapshot from CEL
+
+At rule load, `CEL.ApplyDetectionRule` compiles the predicates, message and
+unique ID against the declarations before replacing any active generation.
+Changing only a predicate, message or unique ID also requires a new
+generation. The engine rejects reuse of an old generation for changed text.
+The two CEL accessors require a literal, declared name. They resolve to
+private typed variables in this rule's programs. Identical expression text
+can refer to different declarations in another rule, so these programs
+stay outside the shared expression cache.
+
+For example, declare a threshold named `opens` and a distinct path counter
+named `paths`, grouped by the same PID. A rule can check for repeated opens
+concentrated on a small number of paths.
+
+```cel
+detection.triggered("opens") &&
+detection.cappedCount("paths") > 0 &&
+detection.cappedCount("paths") < 5
+```
+
+1. Call `DetectionRule.Observe` once for an eligible event with its validated
+   event timestamp and already-open scope handles. It does no CEL work.
+   The snapshot holds the results by value and borrows the event until
+   evaluation finishes. Finish before releasing the event.
+2. Use `snapshot.Triggered()` to check for any crossing without building a
+   CEL activation. A skipped or rejected update contributes false and zero.
+   Report observation errors separately, since another detector in the same
+   rule can still cross.
+3. Call `snapshot.Evaluate()` to check this event type's predicates and,
+   on a match, render the message and unique ID from the same activation.
+   Evaluation never advances a window. Errors and false predicates leave
+   the observations in place. The caller still owns ID hashing and cooldown.
+
+For SSH, `event.srcIp` is available in CEL for messages and unique IDs.
+The [snapshot tests](../../pkg/rulemanager/cel/detection_test.go) cover
+concurrent evaluation, rule isolation, validation before replacement and
+later observations arriving before an earlier event is rendered.
+
+### Snapshot costs
+
+The benchmark uses a synthetic open and two declarations for the same PID.
+Observation updates both windows. The evaluation runs reuse one previously
+captured snapshot each and include CEL context creation. The matching case
+renders both strings. These are isolated costs per operation.
+
+| Operation | ns/op | Bytes/op | Allocations/op |
+|---|---:|---:|---:|
+| Observe two declarations | 253 | 0 | 0 |
+| Evaluate a false predicate | 725 | 528 | 7 |
+| Evaluate and render an alert | 1,543 | 624 | 14 |
+
+Two results fit inline. More declarations can allocate additional result
+storage. The measurements exclude rule selection, queueing and alert export.
 
 ## Reproduce
 
@@ -109,7 +166,8 @@ on Linux amd64, Ryzen 9 7900, Go 1.27.5. Use the same CPU allocation and
 input mix for comparisons.
 
 ```sh
-go test -race ./pkg/detection/... ./pkg/dedupcache ./pkg/utils ./pkg/containerwatcher/v2
+go test -race ./pkg/detection/... ./pkg/dedupcache ./pkg/utils ./pkg/containerwatcher/v2 ./pkg/rulemanager/cel
+go test ./pkg/rulemanager/cel -run '^$' -bench '^BenchmarkDetectionSnapshot$' -benchmem -cpu=1 -count=3 -benchtime=250ms
 go test ./pkg/detection -run '^$' -fuzz '^FuzzWindow$' -parallel=4 -fuzztime=25s
 go test ./pkg/detection -bench '^BenchmarkWindow$' -cpu=1 -count=3 -benchtime=200ms
 go test ./pkg/detection -run '^$' -bench '^BenchmarkEngine' -benchmem -cpu=1,8 -count=3 -benchtime=250ms
