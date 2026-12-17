@@ -210,6 +210,8 @@ type watchedConn struct {
 	watch atomic.Pointer[connWatch]
 }
 
+// Read and Write pass through to the connection and record the error in the
+// current watch.
 func (c *watchedConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	c.watch.Load().record(err)
