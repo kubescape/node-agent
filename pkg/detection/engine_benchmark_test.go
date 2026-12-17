@@ -24,7 +24,7 @@ func BenchmarkEngine(b *testing.B) {
 				l.Shards = shards
 				e := testEngine(b, l)
 				s := testScope(b, e, "container")
-				d := testRule(b, e, "r", 1, Definition{"a", tc.kind, 100, time.Minute}).Detector("a")
+				d := testRule(b, e, "r", 1, Definition{Name: "a", Kind: tc.kind, Threshold: 100, Window: time.Minute}).Detector("a")
 				// Pre-fill all windows. All workers share a scope, but start
 				// at different offsets and generate disjoint member IDs.
 				for g := range tc.groups {
@@ -72,7 +72,7 @@ func BenchmarkRetainedHeap(b *testing.B) {
 					before := heap()
 					e := testEngine(b, l)
 					s := testScope(b, e, "container")
-					d := testRule(b, e, "rule", 1, Definition{"detector", kind, n, time.Minute}).Detector("detector")
+					d := testRule(b, e, "rule", 1, Definition{Name: "detector", Kind: kind, Threshold: n, Window: time.Minute}).Detector("detector")
 					for i := range keys {
 						if _, err := d.Observe(s, IntGroup(int64(i)), Observation{}); err != nil {
 							b.Fatal(err)

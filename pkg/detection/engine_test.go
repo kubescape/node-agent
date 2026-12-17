@@ -47,7 +47,7 @@ func testRule(t testing.TB, e *Engine, id string, gen uint64, defs ...Definition
 
 func testDetector(t testing.TB, e *Engine, id string) *Detector {
 	t.Helper()
-	return testRule(t, e, id, 1, Definition{"a", CountEvents, 2, time.Minute}).Detector("a")
+	return testRule(t, e, id, 1, Definition{Name: "a", Kind: CountEvents, Threshold: 2, Window: time.Minute}).Detector("a")
 }
 
 func observe(t testing.TB, d *Detector, s *Scope, g Group, obs Observation) Result {
@@ -80,7 +80,7 @@ func TestEngineValidation(t *testing.T) {
 	l := testLimits()
 	l.MaxKeyBytes = 4
 	e := testEngine(t, l)
-	def := Definition{"a", CountEvents, 2, time.Minute}
+	def := Definition{Name: "a", Kind: CountEvents, Threshold: 2, Window: time.Minute}
 	for _, tc := range []struct {
 		id   string
 		defs []Definition
@@ -89,11 +89,11 @@ func TestEngineValidation(t *testing.T) {
 		{"abcd", []Definition{def}},
 		{"x", nil},
 		{"x", []Definition{def, def}},
-		{"x", []Definition{{"", CountEvents, 1, time.Second}}},
-		{"x", []Definition{{"a", "unknown", 1, time.Second}}},
-		{"x", []Definition{{"a", CountDistinct, 0, time.Second}}},
-		{"x", []Definition{{"a", CountDistinct, l.MaxThreshold + 1, time.Second}}},
-		{"x", []Definition{{"a", CountEvents, 1, l.MaxWindow + 1}}},
+		{"x", []Definition{{Name: "", Kind: CountEvents, Threshold: 1, Window: time.Second}}},
+		{"x", []Definition{{Name: "a", Kind: "unknown", Threshold: 1, Window: time.Second}}},
+		{"x", []Definition{{Name: "a", Kind: CountDistinct, Threshold: 0, Window: time.Second}}},
+		{"x", []Definition{{Name: "a", Kind: CountDistinct, Threshold: l.MaxThreshold + 1, Window: time.Second}}},
+		{"x", []Definition{{Name: "a", Kind: CountEvents, Threshold: 1, Window: l.MaxWindow + 1}}},
 	} {
 		if _, err := e.ApplyRule(tc.id, 0, tc.defs); err == nil {
 			t.Errorf("accepted %+v", tc)
@@ -140,8 +140,8 @@ func TestKeyIdentityAndRetirement(t *testing.T) {
 	e := testEngine(t, testLimits())
 	s := testScope(t, e, "s")
 	other := testScope(t, e, "other")
-	a := Definition{"a", CountEvents, 2, time.Minute}
-	b := Definition{"b", CountDistinct, 2, time.Minute}
+	a := Definition{Name: "a", Kind: CountEvents, Threshold: 2, Window: time.Minute}
+	b := Definition{Name: "b", Kind: CountDistinct, Threshold: 2, Window: time.Minute}
 	r := testRule(t, e, "r", 3, a, b)
 	d := r.Detector("a")
 	if testScope(t, e, "s") != s || r.Detector("absent") != nil {
@@ -171,7 +171,7 @@ func TestKeyIdentityAndRetirement(t *testing.T) {
 	}{
 		{2, []Definition{a, b}, ErrGeneration},
 		{3, []Definition{b}, ErrGeneration},
-		{3, []Definition{a, {"b", CountEvents, 2, time.Minute}}, ErrGeneration},
+		{3, []Definition{a, {Name: "b", Kind: CountEvents, Threshold: 2, Window: time.Minute}}, ErrGeneration},
 		{4, []Definition{a, {}}, ErrInvalidKey},
 	} {
 		if _, err := e.ApplyRule("r", tc.gen, tc.defs); !errors.Is(err, tc.want) {
@@ -262,7 +262,7 @@ func TestConcurrentCrossings(t *testing.T) {
 	const n = 64
 	e := testEngine(t, testLimits())
 	s := testScope(t, e, "s")
-	r := testRule(t, e, "r", 1, Definition{"a", CountEvents, n, time.Minute}, Definition{"b", CountDistinct, n, time.Minute})
+	r := testRule(t, e, "r", 1, Definition{Name: "a", Kind: CountEvents, Threshold: n, Window: time.Minute}, Definition{Name: "b", Kind: CountDistinct, Threshold: n, Window: time.Minute})
 	for _, tc := range []struct {
 		name    string
 		repeats bool
@@ -313,7 +313,7 @@ func TestEngineSteadyAllocs(t *testing.T) {
 	s := testScope(t, e, "s")
 	g := StringGroup(strings.Repeat("x", 100))
 	for _, kind := range []Kind{CountEvents, CountDistinct} {
-		d := testRule(t, e, string(kind), 1, Definition{"a", kind, 100, time.Minute}).Detector("a")
+		d := testRule(t, e, string(kind), 1, Definition{Name: "a", Kind: kind, Threshold: 100, Window: time.Minute}).Detector("a")
 		var obs Observation
 		if allocs := testing.AllocsPerRun(1000, func() {
 			obs.Timestamp++

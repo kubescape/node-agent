@@ -38,6 +38,9 @@ type Definition struct {
 	Kind      Kind
 	Threshold int
 	Window    time.Duration
+	// PlanFingerprint participates in the same-generation equality check.
+	// Direct window users without an observation plan leave it zero.
+	PlanFingerprint [32]byte
 }
 
 // Group preserves type as well as value. The zero value is invalid.

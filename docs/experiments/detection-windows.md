@@ -2,8 +2,9 @@
 
 Local measurements on 2026-12-17, based on node-agent `092876a0`. The
 [detection package](../../pkg/detection) is standalone. The
-[open replay](../../pkg/containerwatcher/v2/detection_replay_test.go) uses the
-windows directly. Separate engine benchmarks include locking and admission.
+[open replay](../../pkg/containerwatcher/v2/detection_replay_test.go) compares
+the windows directly with a [compiled plan](../../pkg/detection/plan) that
+includes the engine. Separate benchmarks isolate locking and admission.
 Production event routing, subscription callbacks and CEL evaluation are unchanged.
 
 ## Semantics
@@ -67,6 +68,40 @@ the threshold array plus fixed charge and 21 key bytes originally budgeted
 count, Go map capacity after churn, live rule and scope registries, garbage
 collection and the allocator. Size those separately before rollout.
 
+## Compiled declarations
+
+`plan.ApplyRule` resolves every field and condition before installing a rule.
+The loader owns the generation number. Advance it for changes to filters,
+key paths, event types or scopes even if N and the window stay the same.
+The engine compares a per-declaration fingerprint of these inputs on
+refresh. Changing the ordered conditions or their literal lists without a
+generation change rejects the replacement and preserves the previous plan.
+Workers use the original scope handle and supply validated event time in
+nanoseconds. Each detector checks the event type and tests conditions in order
+before reading keys or taking a shard lock.
+
+| Event | Common scalar fields | Additional scalar fields | List fields |
+|---|---|---|---|
+| open | pid, comm, containerId | path | flags |
+| exec | pid, comm, containerId | tty, hasTty | args |
+| ssh | pid, comm, containerId | srcIp, dstPort | |
+
+Use literal paths such as `event.pid`. Scalars support `==`, `!=` and `in`.
+String fields also support `prefix`. A list supports only `in` and qualifies
+once on the first exact, case-sensitive match. Open flag literals must
+name modes or flags supported by the agent's decoder. Missing fields fail even
+for `!=`. These adapters treat empty identity strings and PID zero as missing.
+Group strings compare exactly. Distinct strings use process-local 64-bit
+fingerprints, so collisions can undercount.
+
+The [test declarations](../../pkg/detection/plan/plan_test.go) exercise
+SSH banner observations, distinct paths opened for writing and token commands
+from multiple cloud CLIs. SSH still needs connection attribution and
+retransmission handling before it can count attempts. The CLI and argument
+sets match independently. A matching argument may occur as an option value.
+The YAML here is an internal compiler input. Production rule delivery and
+CEL accessors are separate integration steps.
+
 ## Reproduce
 
 Run from the module root. The measurements below are medians of three runs
@@ -74,11 +109,12 @@ on Linux amd64, Ryzen 9 7900, Go 1.27.5. Use the same CPU allocation and
 input mix for comparisons.
 
 ```sh
-go test -race ./pkg/detection ./pkg/dedupcache ./pkg/containerwatcher/v2
+go test -race ./pkg/detection/... ./pkg/dedupcache ./pkg/utils ./pkg/containerwatcher/v2
 go test ./pkg/detection -run '^$' -fuzz '^FuzzWindow$' -parallel=4 -fuzztime=25s
 go test ./pkg/detection -bench '^BenchmarkWindow$' -cpu=1 -count=3 -benchtime=200ms
 go test ./pkg/detection -run '^$' -bench '^BenchmarkEngine' -benchmem -cpu=1,8 -count=3 -benchtime=250ms
 go test ./pkg/detection -run '^$' -bench '^BenchmarkRetainedHeap$' -cpu=1 -count=3 -benchtime=1x
+go test ./pkg/utils -run '^$' -bench '^Benchmark(ExecArg|OpenFlag)Match$' -benchmem -cpu=1 -count=3 -benchtime=200ms
 go test ./pkg/containerwatcher/v2 -run '^TestOpenReplay' \
   -bench '^BenchmarkOpen(Replay|Queue)$' -cpu=1 -count=3 -benchtime=250ms
 ```
@@ -144,27 +180,49 @@ is visible in the late workload. The distinct slice scans backward for a
 member and updates the newest one in place. Its worst case grows linearly
 with N. Include that cost when setting limits and measuring contention.
 
+## List matching cost in ns per event
+
+These runs use synthetic Inspektor Gadget packets. Compare decoding via
+`GetArgs` or `GetFlags` followed by a list scan with matching a compiled
+set against the encoded argument boundaries or raw flag bits. The compiled
+checks reported zero allocations per operation. The exec comparison uses
+three literals. Unmatched arguments are eight bytes long.
+
+| Field | Workload | Getter and scan | Compiled |
+|---|---|---:|---:|
+| flags | Read-only with O_CLOEXEC | 72.5 | 24.8 |
+| flags | Read-write with O_CLOEXEC | 55.3 | 23.5 |
+| args | 4 elements, first hit | 120.4 | 33.1 |
+| args | 4 elements, last hit | 120.1 | 69.7 |
+| args | 4 elements, miss | 119.0 | 70.5 |
+| args | 128 elements, first hit | 3,023 | 34.5 |
+| args | 128 elements, last hit | 3,256 | 1,708 |
+| args | 128 elements, miss | 3,282 | 1,715 |
+
 ## Open replay cost in ns per input event
 
 Replay 2,048 synthetic opens from one process per batch at 1 ms event-time
 intervals. Advance the clock by two minutes between batch starts. Reads cycle
 through 256 paths. Repeated writes cycle through eight paths. Unique writes
-use a new path for every open within a batch. Both detectors use N = 100
+use a new path for every open within a batch. All detectors use N = 100
 and a one-minute window.
 
-| Trace | Dedup enabled | Baseline | Threshold | Distinct |
-|---|---|---:|---:|---:|
-| reads | false | 0.6 | 2.0 | 2.0 |
-| reads | true | 53.2 | 53.9 | 54.4 |
-| repeats | false | 0.6 | 4.5 | 38.3 |
-| repeats | true | 53.5 | 55.0 | 91.2 |
-| writes | false | 0.6 | 4.4 | 73.7 |
-| writes | true | 58.0 | 61.9 | 137.7 |
+| Trace | Dedup enabled | Baseline | Threshold | Distinct | Compiled distinct |
+|---|---|---:|---:|---:|---:|
+| reads | false | 0.6 | 2.0 | 2.0 | 14.9 |
+| reads | true | 53.7 | 54.8 | 55.2 | 67.1 |
+| repeats | false | 0.6 | 4.5 | 37.6 | 125.8 |
+| repeats | true | 52.3 | 55.7 | 92.1 | 183.3 |
+| writes | false | 0.6 | 4.4 | 60.6 | 151.1 |
+| writes | true | 58.1 | 62.7 | 123.4 | 216.7 |
 
 With dedup enabled the baseline runs the existing watcher's open-key
 function and cache. With it disabled the baseline measures loop overhead
-alone. Both detector runs check the raw write access mode on each event,
-including duplicates. Distinct also reads and hashes the path. Benchmark
+alone. Standalone windows check the raw write access mode on every event,
+including duplicates. Distinct also reads and hashes the path. The compiled
+plan checks decoded flags on a `StructEvent`, groups by PID and hashes the
+path before updating the sharded engine. The packet benchmarks above
+measure the separate datasource decoding cost. Benchmark
 output includes input, duplicates, updates and crossings per second. One Go
 benchmark operation here covers a full batch. Use the custom `ns/event`
 column for individual events.

@@ -401,6 +401,17 @@ func (e *DatasourceEvent) GetDstIP() string {
 	return ""
 }
 
+// LookupSSHDstPort checks presence and reads the value against the same
+// datasource layout. A missing or unreadable port must fail even a != filter.
+func (e *DatasourceEvent) LookupSSHDstPort() (uint16, bool) {
+	field := e.localFieldAccessor("dst.port")
+	if field == nil {
+		return 0, false
+	}
+	port, err := field.Uint16(e.Data)
+	return port, err == nil
+}
+
 func (e *DatasourceEvent) GetDstPort() uint16 {
 	switch e.EventType {
 	case NetworkEventType:
