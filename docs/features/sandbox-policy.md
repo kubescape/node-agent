@@ -1052,16 +1052,19 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   reports Ready False, reason `BindingPending`) only while it keeps a
   binding, so a mirror-less static pod that no policy selected does not make
   any policy NotReady. A container whose IG labels select a policy, or whose
-  selection cannot be evaluated, is pending as usual. Only a pending or
-  unclaimed container of exactly the same runtime identity (runtime,
-  container ID, cgroup ID and path, PID, mount namespace) keeps a binding,
-  so no Kubernetes metadata, forged or not, can keep or deny another
-  container's binding. A kept binding also keeps correlating verdicts
-  (logs and exports). The binding goes when the runtime reports the
-  container gone, or when a re-created mirror pod correlates it again (the
-  old binding then retires first, as above). While any container is pending,
-  unclaimed or missing from runtime discovery, the binding snapshot is not complete, so
-  restart survival does not settle anywhere on the node: no adopted pin of
+  selection cannot be evaluated, is pending as usual. A pending or
+  unclaimed container keeps only a binding of exactly its own runtime
+  identity (runtime, container ID, cgroup ID and path, PID, mount
+  namespace), so its Kubernetes metadata, forged or not, can neither keep
+  nor deny another container's binding. That binding goes when the runtime
+  reports the container gone, or when a re-created mirror pod correlates it
+  again (the old binding then retires first, as above). A container missing
+  from runtime discovery (see Reconciliation and failure behavior) has no
+  runtime identity to compare: it keeps its existing binding on the API's
+  word (runtime, container ID and runtime pod UID) until the API stops
+  reporting it Running. A kept binding also keeps correlating verdicts (logs
+  and exports). While any container is pending, unclaimed or missing, the
+  binding snapshot is not complete, so restart survival does not settle anywhere on the node: no adopted pin of
   any section or container is dropped by settling, also while every policy
   is Ready (an unclaimed container that keeps no binding). The one exception
   is the settle deadline: past it, an adopted binding whose policies are all
