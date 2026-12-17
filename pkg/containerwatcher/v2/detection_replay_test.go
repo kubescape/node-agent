@@ -9,6 +9,7 @@ import (
 	"github.com/cespare/xxhash/v2"
 	"github.com/kubescape/node-agent/pkg/dedupcache"
 	"github.com/kubescape/node-agent/pkg/detection"
+	"github.com/kubescape/node-agent/pkg/detection/plan"
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
 	"github.com/kubescape/node-agent/pkg/utils"
 )
@@ -21,13 +22,26 @@ type replayOpen struct {
 }
 
 func openTrace(paths int, flags uint32) []replayOpen {
+	// StructEvent stores the raw and decoded forms independently.
+	var decoded []string
+	switch flags & utils.O_ACCMODE {
+	case utils.O_RDONLY:
+		decoded = append(decoded, "O_RDONLY")
+	case utils.O_WRONLY:
+		decoded = append(decoded, "O_WRONLY")
+	case utils.O_RDWR:
+		decoded = append(decoded, "O_RDWR")
+	}
+	if flags&utils.O_CLOEXEC != 0 {
+		decoded = append(decoded, "O_CLOEXEC")
+	}
 	trace := make([]replayOpen, 2048)
 	for i := range trace {
 		at := time.Duration(i) * time.Millisecond
 		trace[i] = replayOpen{
 			event: &utils.StructEvent{
 				EventType: utils.OpenEventType, Timestamp: int64(at), Pid: 42,
-				Path: fmt.Sprintf("/workspace/file-%04d", i%paths), FlagsRaw: flags,
+				Path: fmt.Sprintf("/workspace/file-%04d", i%paths), FlagsRaw: flags, Flags: decoded,
 			},
 			arrival: at,
 		}
@@ -41,13 +55,42 @@ type replayStats struct {
 
 type openObserver func(*utils.StructEvent, int64) (updated, crossed bool)
 
-// Model one process and one container. The fixed write filter and path hash
-// stand in for the future compiled plan. No shared store or CEL is involved.
+// Model one process and one container. Compare standalone windows with
+// the compiled write filter, typed keys and sharded engine.
 func writableOpens(t testing.TB, mode string, n int, width time.Duration) openObserver {
 	t.Helper()
 	switch mode {
 	case "baseline":
 		return nil
+	case "compiled":
+		engine, err := detection.NewEngine(detection.Limits{
+			Shards: 64, MaxThreshold: n, MaxWindow: width, MaxKeyBytes: 256,
+			MaxKeysPerScope: 1, MaxKeysPerRule: 1, MaxBytes: 1 << 20,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scope, err := engine.OpenScope("container:replay")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rule, err := plan.ApplyRule(engine, "replay", 1, []plan.Declaration{{
+			Name: "paths", Type: detection.CountDistinct, EventType: utils.OpenEventType,
+			Scope: "container", GroupBy: "event.pid", DistinctBy: "event.path",
+			When:      []plan.Condition{{Field: "event.flags", Op: "in", Value: []string{"O_WRONLY", "O_RDWR"}}},
+			Threshold: n, Window: width,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := rule.Detector("paths")
+		return func(e *utils.StructEvent, ts int64) (bool, bool) {
+			r, err := d.Observe(scope, e, ts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r.CappedCount > 0, r.Triggered
+		}
 	case "threshold":
 		counter, err := detection.NewThreshold(n, width)
 		if err != nil {
@@ -123,7 +166,7 @@ func TestOpenReplayDistinctRefresh(t *testing.T) {
 	// Deliver all three together to simulate a backlog.
 	open := func(path string, at time.Duration) replayOpen {
 		return replayOpen{
-			event:   &utils.StructEvent{EventType: utils.OpenEventType, Pid: 42, Path: path, FlagsRaw: utils.O_RDWR, Timestamp: int64(at)},
+			event:   &utils.StructEvent{EventType: utils.OpenEventType, Pid: 42, Path: path, FlagsRaw: utils.O_RDWR, Flags: []string{"O_RDWR"}, Timestamp: int64(at)},
 			arrival: 12 * time.Second,
 		}
 	}
@@ -135,7 +178,7 @@ func TestOpenReplayDistinctRefresh(t *testing.T) {
 			cache = dedupcache.NewDedupCache(18)
 			want.duplicates = 1
 		}
-		got := replayOpens(trace, 0, cache, writableOpens(t, "distinct", 2, 10*time.Second))
+		got := replayOpens(trace, 0, cache, writableOpens(t, "compiled", 2, 10*time.Second))
 		if got != want {
 			t.Fatalf("dedup=%t got %+v, want %+v", enabled, got, want)
 		}
@@ -143,7 +186,7 @@ func TestOpenReplayDistinctRefresh(t *testing.T) {
 	// Without the refresh the kernel window excludes A, even though both
 	// events reached userspace in the same bucket.
 	trace = slices.Delete(trace, 1, 2)
-	got := replayOpens(trace, 0, nil, writableOpens(t, "distinct", 2, 10*time.Second))
+	got := replayOpens(trace, 0, nil, writableOpens(t, "compiled", 2, 10*time.Second))
 	if got.crossings != 0 {
 		t.Fatalf("crossed using arrival time: %+v", got)
 	}
@@ -159,6 +202,9 @@ func TestOpenReplayBurst(t *testing.T) {
 		{"distinct", utils.O_WRONLY, 99, 2048, 0},
 		{"distinct", utils.O_RDWR | utils.O_CLOEXEC, 100, 2048, 1},
 		{"threshold", utils.O_WRONLY, 1, 2048, 1},
+		{"compiled", utils.O_RDONLY, 256, 0, 0},
+		{"compiled", utils.O_WRONLY, 99, 2048, 0},
+		{"compiled", utils.O_RDWR | utils.O_CLOEXEC, 100, 2048, 1},
 	} {
 		got := replayOpens(openTrace(tc.paths, tc.flags), 0, dedupcache.NewDedupCache(18), writableOpens(t, tc.mode, 100, time.Minute))
 		if got.updates != tc.updates || got.crossings != tc.crossings || got.duplicates == 0 {
@@ -216,7 +262,7 @@ func BenchmarkOpenReplay(b *testing.B) {
 	} {
 		trace := openTrace(workload.paths, workload.flags)
 		for _, dedup := range []bool{false, true} {
-			for _, mode := range []string{"baseline", "threshold", "distinct"} {
+			for _, mode := range []string{"baseline", "threshold", "distinct", "compiled"} {
 				b.Run(fmt.Sprintf("%s/dedup=%t/%s", workload.name, dedup, mode), func(b *testing.B) {
 					benchmarkReplay(b, trace, dedup, writableOpens(b, mode, 100, time.Minute))
 				})
