@@ -45,6 +45,7 @@ type podState struct {
 	resourceVersion string
 	namespace       string
 	labels          map[string]string
+	eventPending    bool // only a listing has shown this state so far, its event is still to come
 }
 
 type RBCache struct {
@@ -342,7 +343,7 @@ func (c *RBCache) addRuleBinding(ruleBinding *typesv1.RuntimeAlertRuleBinding) [
 
 		for _, pod := range pods.Items {
 			podName := uniqueName(&pod)
-			c.recordPod(&pod) // a listing returns the current state, so it is never outdated
+			c.recordPod(&pod, true) // a listing returns the current state, so it is never outdated
 			if rbNames, ok := c.podToRBNames.Load(podName); !ok {
 				c.podToRBNames.Set(podName, mapset.NewSet[string](rbName))
 			} else {
@@ -440,7 +441,7 @@ func (c *RBCache) addPod(ctx context.Context, pod *corev1.Pod) []rulebindingmana
 	if c.isOutdated(pod) {
 		return nil
 	}
-	c.recordPod(pod)
+	c.recordPod(pod, false)
 
 	// if pod is already in the cache, and its labels have not changed, ignore
 	podName := uniqueName(pod)
@@ -544,12 +545,17 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 // listing can be newer than an event that is handled after it. The event of the newer
 // state is still to come then.
 //
+// Only a listing can be ahead like that. The watch delivers the states of a pod in
+// order, so an event after the event of the known state is current whatever its version
+// is. Versions go back when etcd is restored from a backup, and a watch that starts
+// again then sends the restored pods, which may have no other event for a long time.
+//
 // Versions of one resource type can be compared, also between a pod and the one that
 // replaced it, and a deletion carries the version at which it happened. An event with a
 // version that is not comparable counts as current: the last one per pod always is.
 func (c *RBCache) isOutdated(pod *corev1.Pod) bool {
 	known, ok := c.podToState.Load(uniqueName(pod))
-	if !ok {
+	if !ok || !known.eventPending {
 		return false
 	}
 	order, err := resourceversion.CompareResourceVersion(pod.GetResourceVersion(), known.resourceVersion)
@@ -560,9 +566,12 @@ func (c *RBCache) isOutdated(pod *corev1.Pod) bool {
 // pod leaves allPods, and must be evaluated, if its labels differ from the recorded
 // ones. The recorded state can also belong to a deleted pod with the same name, because
 // the watch queue keeps only the last event per name. Its memberships are dropped.
-func (c *RBCache) recordPod(pod *corev1.Pod) {
+func (c *RBCache) recordPod(pod *corev1.Pod, listed bool) {
 	podName := uniqueName(pod)
 	if known, ok := c.podToState.Load(podName); ok {
+		if known.resourceVersion == pod.GetResourceVersion() {
+			listed = listed && known.eventPending // the event may have been handled before
+		}
 		if known.uid != pod.GetUID() {
 			c.deletePod(podName)
 		} else if !stdmaps.Equal(known.labels, pod.GetLabels()) {
@@ -574,6 +583,7 @@ func (c *RBCache) recordPod(pod *corev1.Pod) {
 		resourceVersion: pod.GetResourceVersion(),
 		namespace:       pod.GetNamespace(),
 		labels:          pod.GetLabels(),
+		eventPending:    listed,
 	})
 }
 

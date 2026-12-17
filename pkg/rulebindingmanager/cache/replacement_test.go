@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"strconv"
 	"sync"
@@ -341,6 +342,7 @@ func TestPodEventOlderThanListing(t *testing.T) {
 	for name, bindings := range map[string][]runtime.Object{
 		"blue listed first": {blue, red},
 		"blue listed last":  {red, blue},
+		"blue listed twice": {blue, blue, red},
 	} {
 		t.Run(name, func(t *testing.T) {
 			newest := podVersion("A", "blue", "10")
@@ -400,6 +402,69 @@ func TestPodMissingInListing(t *testing.T) {
 	c.ModifyHandler(t.Context(), podVersion("A", "red", "3"))
 
 	assertBindings(t, c, "web", "all", "red")
+}
+
+// The binding does not select the current state of the pod, so its listing says nothing
+// about the pod, and an older event that matches still attaches the binding. The event
+// of the current state corrects that, without any request to the API server.
+func TestPodEventOlderThanListingWithoutPod(t *testing.T) {
+	red, blue := testBinding("red", "1", "red"), testBinding("blue", "2", "blue")
+	for name, known := range map[string]bool{"unknown pod": false, "known pod": true} {
+		t.Run(name, func(t *testing.T) {
+			c := testCache(podVersion("A", "blue", "2"))
+			if known {
+				c.AddHandler(t.Context(), podVersion("A", "red", "1"))
+			}
+			c.AddHandler(t.Context(), red)
+			assertMemberships(t, c, "web")
+
+			c.AddHandler(t.Context(), podVersion("A", "red", "1"))
+			assertBindings(t, c, "web", "red")
+			api := c.k8sClient.GetKubernetesClient().(*k8sfake.Clientset)
+			api.ClearActions()
+			c.ModifyHandler(t.Context(), podVersion("A", "blue", "2"))
+			assertMemberships(t, c, "web")
+			assert.Empty(t, api.Actions())
+
+			c.AddHandler(t.Context(), blue)
+			assertBindings(t, c, "web", "blue")
+		})
+	}
+}
+
+// Restoring etcd from a backup takes the versions back. A watch that starts again after
+// it sends the restored pods with versions below the known ones, and nothing more until
+// they change again.
+func TestRestoredPodVersions(t *testing.T) {
+	for name, tt := range map[string]struct {
+		known    *corev1.Pod
+		restored *corev1.Pod
+		want     []string
+	}{
+		"pod without bindings": {podVersion("A", "none", "900"), podVersion("A", "red", "600"), []string{"red"}},
+		"pod with a binding":   {podVersion("A", "blue", "900"), podVersion("A", "red", "600"), []string{"red"}},
+		"replaced pod":         {podVersion("B", "blue", "900"), podVersion("A", "red", "600"), []string{"red"}},
+		"no binding anymore":   {podVersion("A", "blue", "900"), podVersion("A", "none", "600"), nil},
+	} {
+		for _, listed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, listed after its event: %t", name, listed), func(t *testing.T) {
+				c := testCache(tt.known)
+				c.AddHandler(t.Context(), testBinding("red", "1", "red"))
+				c.AddHandler(t.Context(), testBinding("blue", "2", "blue"))
+				c.AddHandler(t.Context(), tt.known)
+				if listed {
+					c.AddHandler(t.Context(), testBinding("blue", "2", "blue"))
+				}
+
+				c.AddHandler(t.Context(), tt.restored)
+				assertBindings(t, c, "web", tt.want...)
+
+				c.DeleteHandler(t.Context(), podVersion(string(tt.restored.UID), "red", "601"))
+				assertMemberships(t, c, "web")
+				assert.False(t, c.podToState.Has("default/web"))
+			})
+		}
+	}
 }
 
 func TestChangedPodLabels(t *testing.T) {
