@@ -57,7 +57,7 @@ func TestByteBudget(t *testing.T) {
 	s := testScope(t, e, "s")
 	observe(t, a, s, IntGroup(1), Observation{})
 	observe(t, a, s, IntGroup(2), Observation{})
-	b := testRule(t, e, "b", 1, Definition{"d", CountDistinct, 2, time.Minute}).Detector("d")
+	b := testRule(t, e, "b", 1, Definition{Name: "d", Kind: CountDistinct, Threshold: 2, Window: time.Minute}).Detector("d")
 	other := testScope(t, e, "x")
 	for _, tc := range []struct {
 		d *Detector
@@ -105,8 +105,8 @@ func TestEvictionPrefersWeakThenOld(t *testing.T) {
 		l.MaxKeysPerScope = 3
 		e := testEngine(t, l)
 		s := testScope(t, e, "s")
-		a := testRule(t, e, "a", 1, Definition{"a", CountEvents, 3, time.Minute}).Detector("a")
-		b := testRule(t, e, "b", 1, Definition{"b", CountEvents, 10, time.Minute}).Detector("b")
+		a := testRule(t, e, "a", 1, Definition{Name: "a", Kind: CountEvents, Threshold: 3, Window: time.Minute}).Detector("a")
+		b := testRule(t, e, "b", 1, Definition{Name: "b", Kind: CountEvents, Threshold: 10, Window: time.Minute}).Detector("b")
 		for _, k := range []key{{a, s, IntGroup(1)}, {b, s, IntGroup(2)}, {b, s, IntGroup(3)}} {
 			observe(t, k.detector, s, k.group, Observation{})
 			observe(t, k.detector, s, k.group, Observation{})
@@ -242,7 +242,7 @@ func TestConcurrentPressureAndRetirement(t *testing.T) {
 		e.Sweep()
 	}
 	scopes[0].Close()
-	next := testRule(t, e, "a", 2, Definition{"a", CountDistinct, 2, time.Minute})
+	next := testRule(t, e, "a", 2, Definition{Name: "a", Kind: CountDistinct, Threshold: 2, Window: time.Minute})
 	// Reopen the retired identity. Workers still target the old handle.
 	// The two remaining scopes can consume at most 40 of the 44 slots
 	// that fit in the byte budget.
@@ -273,7 +273,7 @@ func TestReuseAfterEviction(t *testing.T) {
 		l.MaxKeysPerScope = 1
 		e := testEngine(t, l)
 		s := testScope(t, e, "s")
-		d := testRule(t, e, "r", 1, Definition{"a", kind, 2, time.Minute}).Detector("a")
+		d := testRule(t, e, "r", 1, Definition{Name: "a", Kind: kind, Threshold: 2, Window: time.Minute}).Detector("a")
 		for i := range 10 {
 			// A new group starts earlier than the previous group's cutoff.
 			g := IntGroup(int64(i))

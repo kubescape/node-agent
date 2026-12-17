@@ -383,3 +383,52 @@ func TestMissingFieldsDoNotCompare(t *testing.T) {
 	// A declared SSH port with an explicit zero still participates.
 	check(t, r.Detector("ssh_burst"), s, &utils.StructEvent{EventType: utils.SSHEventType, DstPort: 0}, 0, 1, false)
 }
+
+func TestPlanDriftRequiresNewGeneration(t *testing.T) {
+	def := declarations(t)[1]
+	engine, rule, scope := setup(t, def)
+	d := rule.Detector(def.Name)
+	e := &utils.StructEvent{EventType: def.EventType, Pid: 1, Path: "/a", Flags: []string{"O_RDWR"}}
+	check(t, d, scope, e, 0, 1, false)
+	for _, edit := range []func(*Declaration){
+		func(d *Declaration) { d.Scope = "node" },
+		func(d *Declaration) { d.When = nil },
+		func(d *Declaration) { d.When = []Condition{{"event.flags", "in", []string{"O_RDONLY"}}} },
+		func(d *Declaration) { d.GroupBy = "event.comm" },
+		func(d *Declaration) { d.DistinctBy = "event.comm" },
+	} {
+		changed := def
+		edit(&changed)
+		if _, err := ApplyRule(engine, "test", 1, []Declaration{changed}); !errors.Is(err, detection.ErrGeneration) {
+			t.Errorf("same generation accepted %+v: %v", changed, err)
+		}
+	}
+	// The same decoded literals can arrive in a typed or untyped slice.
+	def.When = []Condition{{"event.flags", "in", []string{"O_WRONLY", "O_RDWR"}}}
+	refreshed, err := ApplyRule(engine, "test", 1, []Declaration{def})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Path = "/b"
+	check(t, refreshed.Detector(def.Name), scope, e, 1, 2, false)
+	def.When = nil
+	def.DistinctBy = "event.comm"
+	if _, err := ApplyRule(engine, "test", 2, []Declaration{def}); err != nil {
+		t.Fatal(err)
+	}
+	def.EventType = utils.ExecveEventType
+	if _, err := ApplyRule(engine, "test", 2, []Declaration{def}); !errors.Is(err, detection.ErrGeneration) {
+		t.Fatalf("changed event type: %v", err)
+	}
+}
+
+func TestRejectUnknownOpenFlag(t *testing.T) {
+	def := declarations(t)[1]
+	engine, _, _ := setup(t, def)
+	for _, typo := range []string{"O_WRITE", "o_rdwr"} {
+		def.When = []Condition{{"event.flags", "in", []string{"O_RDWR", typo}}}
+		if _, err := ApplyRule(engine, "test", 2, []Declaration{def}); err == nil || !strings.Contains(err.Error(), typo) {
+			t.Errorf("unknown open flag %q: %v", typo, err)
+		}
+	}
+}

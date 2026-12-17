@@ -2,6 +2,7 @@ package utils
 
 import (
 	"fmt"
+	"math/bits"
 	"slices"
 	"testing"
 
@@ -56,12 +57,14 @@ func TestExecArgMatch(t *testing.T) {
 
 func TestOpenFlagMatch(t *testing.T) {
 	e, f := listPacket(t, OpenEventType, "flags_raw", api.Kind_Int32)
-	values := []string{"O_RDONLY", "O_WRONLY", "O_RDWR", "O_UNKNOWN", "o_append"}
+	values := []string{"O_RDONLY", "O_WRONLY", "O_RDWR"}
 	for _, flag := range flagMap {
+		require.Equal(t, 1, bits.OnesCount32(uint32(flag.val)), flag.name)
 		values = append(values, flag.name)
 	}
 	for _, target := range values {
-		match := CompileOpenFlagMatch([]string{target})
+		match, err := CompileOpenFlagMatch([]string{target})
+		require.NoError(t, err)
 		for mode := range int32(4) {
 			for _, bit := range flagMap {
 				flags := mode | bit.val
@@ -77,7 +80,9 @@ func TestOpenFlagMatch(t *testing.T) {
 func TestMissingListFields(t *testing.T) {
 	open, _ := listPacket(t, OpenEventType, "other", api.Kind_String)
 	exec, _ := listPacket(t, ExecveEventType, "other", api.Kind_String)
-	if CompileOpenFlagMatch([]string{"O_RDONLY"})(open) || CompileExecArgMatch([]string{""})(exec) {
+	match, err := CompileOpenFlagMatch([]string{"O_RDONLY"})
+	require.NoError(t, err)
+	if match(open) || CompileExecArgMatch([]string{""})(exec) {
 		t.Fatal("missing field matched")
 	}
 }
@@ -119,7 +124,8 @@ func BenchmarkExecArgMatch(b *testing.B) {
 func BenchmarkOpenFlagMatch(b *testing.B) {
 	e, f := listPacket(b, OpenEventType, "flags_raw", api.Kind_Int32)
 	names := []string{"O_WRONLY", "O_RDWR"}
-	match := CompileOpenFlagMatch(names)
+	match, err := CompileOpenFlagMatch(names)
+	require.NoError(b, err)
 	for _, mode := range []int32{O_RDONLY, O_RDWR} {
 		require.NoError(b, f.PutInt32(e.Data, mode|O_CLOEXEC))
 		for _, compiled := range []bool{false, true} {
@@ -146,7 +152,8 @@ func TestListMatchSteadyAllocs(t *testing.T) {
 	exec, args := listPacket(t, ExecveEventType, "args", api.Kind_String)
 	require.NoError(t, flags.PutInt32(open.Data, O_RDWR|O_CLOEXEC))
 	require.NoError(t, args.PutString(exec.Data, JoinExecArgs([]string{"aws", "sts", "get-session-token"})))
-	write := CompileOpenFlagMatch([]string{"O_WRONLY", "O_RDWR"})
+	write, err := CompileOpenFlagMatch([]string{"O_WRONLY", "O_RDWR"})
+	require.NoError(t, err)
 	token := CompileExecArgMatch([]string{"get-session-token", "print-access-token", "get-access-token"})
 	allocs := testing.AllocsPerRun(1000, func() {
 		if !write(open) || !token(exec) {
@@ -156,4 +163,26 @@ func TestListMatchSteadyAllocs(t *testing.T) {
 	if allocs != 0 {
 		t.Errorf("list checks allocated %v times per run", allocs)
 	}
+}
+
+func TestLookupSSHDstPortUsesLocalLayout(t *testing.T) {
+	first, a := listPacket(t, SSHEventType, "dst.port", api.Kind_Uint16)
+	require.NoError(t, a.PutUint16(first.Data, 22))
+	// Populate the old event-type cache with a different layout.
+	require.Equal(t, uint16(22), first.GetDstPort())
+	ds, err := datasource.New(datasource.TypeSingle, "ssh")
+	require.NoError(t, err)
+	padding, err := ds.AddField("padding", api.Kind_Uint16)
+	require.NoError(t, err)
+	b, err := ds.AddField("dst.port", api.Kind_Uint16)
+	require.NoError(t, err)
+	data, err := ds.NewPacketSingle()
+	require.NoError(t, err)
+	t.Cleanup(func() { accessorCaches.Delete(ds); ds.Release(data) })
+	require.NoError(t, padding.PutUint16(data, 80))
+	require.NoError(t, b.PutUint16(data, 2222))
+	second := &DatasourceEvent{Data: data, Datasource: ds, EventType: SSHEventType}
+	port, ok := second.LookupSSHDstPort()
+	require.True(t, ok)
+	require.Equal(t, uint16(2222), port)
 }

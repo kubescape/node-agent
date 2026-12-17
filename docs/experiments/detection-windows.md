@@ -73,6 +73,9 @@ collection and the allocator. Size those separately before rollout.
 `plan.ApplyRule` resolves every field and condition before installing a rule.
 The loader owns the generation number. Advance it for changes to filters,
 key paths, event types or scopes even if N and the window stay the same.
+The engine compares a per-declaration fingerprint of these inputs on
+refresh. Changing the ordered conditions or their literal lists without a
+generation change rejects the replacement and preserves the previous plan.
 Workers use the original scope handle and supply validated event time in
 nanoseconds. Each detector checks the event type and tests conditions in order
 before reading keys or taking a shard lock.
@@ -85,7 +88,8 @@ before reading keys or taking a shard lock.
 
 Use literal paths such as `event.pid`. Scalars support `==`, `!=` and `in`.
 String fields also support `prefix`. A list supports only `in` and qualifies
-once on the first exact, case-sensitive match. Missing fields fail even
+once on the first exact, case-sensitive match. Open flag literals must
+name modes or flags supported by the agent's decoder. Missing fields fail even
 for `!=`. These adapters treat empty identity strings and PID zero as missing.
 Group strings compare exactly. Distinct strings use process-local 64-bit
 fingerprints, so collisions can undercount.

@@ -3,6 +3,8 @@
 package plan
 
 import (
+	"crypto/sha256"
+	"encoding/json/v2"
 	"fmt"
 	"time"
 
@@ -65,7 +67,21 @@ func ApplyRule(engine *detection.Engine, id string, generation uint64, declarati
 		if err != nil {
 			return nil, fmt.Errorf("detection %q: %w", decl.Name, err)
 		}
-		defs[i] = detection.Definition{Name: decl.Name, Kind: decl.Type, Threshold: decl.Threshold, Window: decl.Window}
+		// The engine already compares name, kind, threshold and window.
+		// Bind the remaining observation inputs to the same generation,
+		// independently of the order of declarations within a rule.
+		inputs, err := json.Marshal(struct {
+			EventType                  utils.EventType
+			Scope, GroupBy, DistinctBy string
+			When                       []Condition `json:",omitempty"`
+		}{decl.EventType, decl.Scope, decl.GroupBy, decl.DistinctBy, decl.When})
+		if err != nil {
+			return nil, fmt.Errorf("detection %q: fingerprint: %w", decl.Name, err)
+		}
+		defs[i] = detection.Definition{
+			Name: decl.Name, Kind: decl.Type, Threshold: decl.Threshold, Window: decl.Window,
+			PlanFingerprint: sha256.Sum256(inputs),
+		}
 		detectors[decl.Name] = d
 	}
 	state, err := engine.ApplyRule(id, generation, defs)

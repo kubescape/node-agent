@@ -45,24 +45,33 @@ var registry = map[utils.EventType]map[string]field{
 		"event.comm":        comm,
 		"event.containerId": containerID,
 		"event.path":        text(event.GetPath),
-		"event.flags": stringList(func(names []string) predicate {
-			match := utils.CompileOpenFlagMatch(names)
-			return func(e event) bool { return match(e) }
+		"event.flags": stringList(func(names []string) (predicate, error) {
+			match, err := utils.CompileOpenFlagMatch(names)
+			if err != nil {
+				return nil, err
+			}
+			return func(e event) bool { return match(e) }, nil
 		}),
 	},
 	utils.ExecveEventType: {
 		"event.pid":         pid,
 		"event.comm":        comm,
 		"event.containerId": containerID,
-		"event.args": stringList(func(names []string) predicate {
+		"event.args": stringList(func(names []string) (predicate, error) {
 			match := utils.CompileExecArgMatch(names)
-			return func(e event) bool { return match(e) }
+			return func(e event) bool { return match(e) }, nil
 		}),
 		"event.tty": scalar(func(e event) (int32, bool) {
-			return e.GetTTY(), e.FieldPresent("tty")
+			if !e.FieldPresent("tty") {
+				return 0, false
+			}
+			return e.GetTTY(), true
 		}, func(v int32) detection.Group { return detection.IntGroup(int64(v)) }, func(v int32) uint64 { return uint64(v) }),
 		"event.hasTty": scalar(func(e event) (bool, bool) {
-			return e.GetHasTTY(), e.FieldPresent("tty_major") || e.FieldPresent("tty")
+			if !e.FieldPresent("tty_major") && !e.FieldPresent("tty") {
+				return false, false
+			}
+			return e.GetHasTTY(), true
 		}, detection.BoolGroup, func(v bool) uint64 {
 			if v {
 				return 1
@@ -76,8 +85,8 @@ var registry = map[utils.EventType]map[string]field{
 		"event.containerId": containerID,
 		"event.srcIp":       text(event.GetSrcIP),
 		"event.dstPort": unsigned(func(e event) (uint16, bool) {
-			if ds, ok := e.(*utils.DatasourceEvent); ok && !ds.FieldPresent("dst.port") {
-				return 0, false
+			if ds, ok := e.(*utils.DatasourceEvent); ok {
+				return ds.LookupSSHDstPort()
 			}
 			return e.GetDstPort(), true
 		}),

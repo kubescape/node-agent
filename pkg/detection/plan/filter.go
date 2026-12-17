@@ -131,7 +131,7 @@ func scalar[T comparable](read func(event) (T, bool), group func(T) detection.Gr
 	}
 }
 
-func stringList(build func([]string) predicate) field {
+func stringList(build func([]string) (predicate, error)) field {
 	return field{compile: func(c Condition) (predicate, error) {
 		if c.Op != "in" {
 			return nil, fmt.Errorf("list fields only support in")
@@ -140,6 +140,6 @@ func stringList(build func([]string) predicate) field {
 		if err != nil {
 			return nil, err
 		}
-		return build(values), nil
+		return build(values)
 	}}
 }

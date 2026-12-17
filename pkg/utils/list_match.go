@@ -2,6 +2,8 @@ package utils
 
 import (
 	"bytes"
+	"fmt"
+	"slices"
 
 	igconsts "github.com/inspektor-gadget/inspektor-gadget/gadgets/trace_exec/consts"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
@@ -45,17 +47,28 @@ func CompileExecArgMatch(values []string) func(ExecEvent) bool {
 
 // CompileOpenFlagMatch follows decodeOpenFlags without allocating its slice.
 // An absent flags_raw must not be interpreted as the zero mode O_RDONLY.
-func CompileOpenFlagMatch(values []string) func(OpenEvent) bool {
+func CompileOpenFlagMatch(values []string) (func(OpenEvent) bool, error) {
 	names := stringSet(values)
 	var modes [4]bool
-	for i, name := range [...]string{"O_RDONLY", "O_WRONLY", "O_RDWR"} {
-		_, modes[i] = names[name]
-	}
+	access := []string{"O_RDONLY", "O_WRONLY", "O_RDWR"}
 	var mask int32
-	for _, flag := range flagMap {
-		if _, ok := names[flag.name]; ok {
-			mask |= flag.val
+	for _, name := range values {
+		if i := slices.Index(access, name); i >= 0 {
+			modes[i] = true
+			continue
 		}
+		var bit int32
+		for _, flag := range flagMap {
+			if name == flag.name {
+				bit = flag.val
+				break
+			}
+		}
+		if bit == 0 {
+			return nil, fmt.Errorf("unknown open flag %q", name)
+		}
+		// All flagMap values are single bits, checked by TestOpenFlagMatch.
+		mask |= bit
 	}
 	return func(e OpenEvent) bool {
 		ds, ok := e.(*DatasourceEvent)
@@ -68,7 +81,7 @@ func CompileOpenFlagMatch(values []string) func(OpenEvent) bool {
 		}
 		flags, err := field.Int32(ds.Data)
 		return err == nil && (modes[flags&O_ACCMODE] || flags&mask != 0)
-	}
+	}, nil
 }
 
 type stringLookup map[string]struct{}
