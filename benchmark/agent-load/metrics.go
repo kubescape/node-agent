@@ -69,10 +69,12 @@ func parseMetrics(r io.Reader) (counters, error) {
 		processed   = "node_agent_rule_processed_total"
 		evaluations = "node_agent_rule_evaluation_duration_seconds"
 		reasons     = "node_agent_ebpf_events_dropped_total"
+		alerts      = "node_agent_alert_total"
 	)
-	for _, name := range []string{lost, drops, events, processed, evaluations, reasons} {
+	for _, name := range []string{lost, drops, events, processed, evaluations, reasons, alerts} {
 		mf := families[name]
-		if mf == nil && name != reasons {
+		// The exporter omits drop and alert series until the first occurrence.
+		if mf == nil && name != reasons && name != alerts {
 			return counters{}, fmt.Errorf("missing metric %s", name)
 		}
 		for _, m := range mf.GetMetric() {
@@ -96,6 +98,11 @@ func parseMetrics(r io.Reader) (counters, error) {
 				c.Kernel += n
 			case drops:
 				c.TotalDropped += n
+			case alerts:
+				// Each trial starts a fresh agent. Warmup must also be alert-free.
+				if n != 0 {
+					return counters{}, fmt.Errorf("rule %s fired %d unexpected alerts", rule, n)
+				}
 			case events:
 				switch event {
 				case "open":

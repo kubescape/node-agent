@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -113,9 +114,10 @@ func checkRings(pid, want int) error {
 	largest := 0
 	for _, info := range infos {
 		data, err := os.ReadFile(path + info.Name())
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
+			// A transient fd closed during enumeration.
 			continue
-		} // a transient fd closed during enumeration
+		}
 		if err != nil {
 			return err
 		}
@@ -160,12 +162,16 @@ func warmup(ctx context.Context, pid, ring int) (counters, error) {
 			}
 			time.Sleep(time.Second)
 			base, err := scrape()
+			last = err
 			if err == nil && base == c {
 				return base, nil
 			}
 		}
 	}
-	return counters{}, fmt.Errorf("rules never ready or counters still changing (last scrape: %v)", last)
+	if last != nil {
+		return counters{}, fmt.Errorf("warmup: last metrics scrape failed: %w", last)
+	}
+	return counters{}, errors.New("warmup: rules never ready or counters still changing")
 }
 
 type trial struct {

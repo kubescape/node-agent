@@ -68,6 +68,18 @@ func TestTrialAccounting(t *testing.T) {
 	}
 }
 
+func TestRejectUnexpectedAlerts(t *testing.T) {
+	const metrics = sample + `# TYPE node_agent_alert_total counter
+node_agent_alert_total{rule_id="L0001"} 0
+node_agent_alert_total{rule_id="L0002"} `
+	if _, err := parseMetrics(strings.NewReader(metrics + "0\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseMetrics(strings.NewReader(metrics + "1\n")); err == nil || !strings.Contains(err.Error(), "L0002") {
+		t.Fatalf("expected an alert error identifying L0002, got %v", err)
+	}
+}
+
 func TestRejectInvalidMetrics(t *testing.T) {
 	for _, bad := range []string{
 		"",

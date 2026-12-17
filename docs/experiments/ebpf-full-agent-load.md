@@ -89,8 +89,10 @@ rings in this guest are 256 KiB. Two unchanged scrapes one second apart
 establish the baseline after warmup. During the timed interval the runner
 avoids opening files in the monitored namespace.
 
-The generator may overrun its target duration by at most 5%. The runner
-then polls every 100 ms for up to 15 seconds. It requires the following
+The runner rejects any alert, including during warmup, because exporting
+alerts would change the workload. The generator may overrun its target
+duration by at most 5%. After it finishes, the runner polls every 100 ms
+for up to 15 seconds. It requires the following
 [counter deltas](../../benchmark/agent-load/metrics.go) to agree before
 accepting a trial.
 
