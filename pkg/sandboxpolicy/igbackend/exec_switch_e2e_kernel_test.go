@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -976,7 +977,7 @@ func awaitStrict(w *e2eStatusWriter, uid string, generation int64, retries map[s
 		if err == nil && ok && c.Status == metav1.ConditionTrue && c.ObservedGeneration == generation {
 			return nil
 		}
-		if !ok || c.Status != metav1.ConditionFalse || c.ObservedGeneration != generation || !strictRefusalClears(c) {
+		if !ok || c.Status != metav1.ConditionFalse || c.ObservedGeneration != generation || !strictRefusalClears(c, err) {
 			return fmt.Errorf("unexpected refusal of the switch to Strict: refresh error %v, Ready written %v: %s %s gen %d %q", err, ok, c.Status, c.Reason, c.ObservedGeneration, c.Message)
 		}
 		retries[c.Reason]++
@@ -986,23 +987,44 @@ func awaitStrict(w *e2eStatusWriter, uid string, generation int64, retries map[s
 }
 
 // strictRefusalClears reports whether a refused switch to Strict can clear at
-// a later refresh: live Audit activity, a drain, or Audit history that could
-// not be read. Lasting Audit history and any other cause do not.
-func strictRefusalClears(c metav1.Condition) bool {
-	has := func(s string) bool { return strings.Contains(c.Message, s) }
-	unread := has("Audit history could not be read")
-	if has("an unchecked birth): yes") || has("did not commit") && !unread {
+// a later refresh: every cause in err is live Audit activity, a drain, or
+// Audit history that could not be read. The status alone can't tell: it joins
+// the causes of all pods in one message.
+func strictRefusalClears(c metav1.Condition, err error) bool {
+	switch c.Reason {
+	case sandboxpolicy.ExecModeSwitchRestartRequired, sandboxpolicy.ExecModeSwitchDraining, sandboxpolicy.ExecModeSwitching:
+	default:
 		return false
 	}
-	switch c.Reason {
-	case sandboxpolicy.ExecModeSwitchRestartRequired:
-		return unread || has("an unchecked birth): no") || has("new Audit activity during the switch")
-	case sandboxpolicy.ExecModeSwitchDraining:
-		return true
-	case sandboxpolicy.ExecModeSwitching:
-		return unread
+	// ExecKeepsAuditError does not export its census: the status says when
+	// the history is lasting, or when the node can't switch at all.
+	if strings.Contains(c.Message, "an unchecked birth): yes") || strings.Contains(c.Message, "cannot change class") {
+		return false
 	}
-	return false
+	return everyCauseClears(err)
+}
+
+// everyCauseClears walks err, the controller's joined refresh error. A cause
+// of any other type does not clear.
+func everyCauseClears(err error) bool {
+	switch e := err.(type) {
+	case nil:
+		return false
+	case *sandboxpolicy.ExecModeSwitchTaintedError:
+		return !e.Census.Sticky
+	case *sandboxpolicy.ExecModeSwitchDrainingError:
+		return true
+	case *sandboxpolicy.ExecKeepsAuditError:
+		return !e.Denied && !e.Unknown
+	case interface{ Unwrap() []error }:
+		causes := e.Unwrap()
+		return len(causes) > 0 && !slices.ContainsFunc(causes, func(cause error) bool { return !everyCauseClears(cause) })
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return everyCauseClears(cause)
+	}
+	// The switch state the controller joins next to the cause it describes.
+	return strings.HasSuffix(err.Error(), "; last-good Audit exec policy enforced, retried at the next refresh")
 }
 
 // mustBeEmpty checks that no binding is left after the pods were removed

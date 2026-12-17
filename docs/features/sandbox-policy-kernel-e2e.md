@@ -343,8 +343,9 @@ Each cycle goes through these steps:
    census, or starts during the commit, refuses the switch: the refresh is
    retried up to 20 times and counted by Ready reason. Only live Audit
    activity, a drain or unread Audit history, reported for the new generation
-   by that refresh, is retried. Any other refusal or error, lasting Audit
-   history included, fails the cycle at once.
+   by that refresh, is retried, and only if that holds for every pod's cause.
+   Any other refusal or error, lasting Audit history included, fails the
+   cycle at once.
 5. Stop the loops, then remove the pods and the policy.
 
 Each cycle checks:
