@@ -124,14 +124,7 @@ func (c *CEL) registerExpression(expression string) error {
 		return fmt.Errorf("failed to compile expression: %s", issues.Err())
 	}
 
-	optAst, optIssues := c.staticOptimizer.Optimize(c.env, ast)
-	if optIssues != nil && optIssues.Err() != nil {
-		logger.L().Warning("CEL static optimization failed, falling back to unoptimized AST", helpers.String("expression", expression), helpers.Error(optIssues.Err()))
-	} else {
-		ast = optAst
-	}
-
-	program, err := c.env.Program(ast, cel.EvalOptions(cel.OptOptimize))
+	program, err := c.buildProgram(c.env, ast, expression)
 	if err != nil {
 		// Cache nil to prevent repeated program creation attempts
 		c.programCache[expression] = nil
@@ -141,6 +134,16 @@ func (c *CEL) registerExpression(expression string) error {
 
 	c.programCache[expression] = program
 	return nil
+}
+
+func (c *CEL) buildProgram(env *cel.Env, ast *cel.Ast, expression string) (cel.Program, error) {
+	optAst, optIssues := c.staticOptimizer.Optimize(env, ast)
+	if optIssues != nil && optIssues.Err() != nil {
+		logger.L().Warning("CEL static optimization failed, falling back to unoptimized AST", helpers.String("expression", expression), helpers.Error(optIssues.Err()))
+	} else {
+		ast = optAst
+	}
+	return env.Program(ast, cel.EvalOptions(cel.OptOptimize))
 }
 
 func (c *CEL) getOrCreateProgram(expression string) (cel.Program, error) {
