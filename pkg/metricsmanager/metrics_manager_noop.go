@@ -57,6 +57,7 @@ func (m *MetricsNoop) ObserveSBOMScanDuration(_, _ string, _ time.Duration)     
 func (m *MetricsNoop) ReportSBOMScannerRestart()                                          {}
 func (m *MetricsNoop) SetSBOMScannerReady(_ bool)                                         {}
 func (m *MetricsNoop) ReportAlertSuppressed(_, _ string)                                  {}
+func (m *MetricsNoop) ReportDetectionOutcome(_ string, _ uint64)                          {}
 func (m *MetricsNoop) ReportSandboxPolicyExporterEvents(_ string, _ uint64)               {}
 func (m *MetricsNoop) ReportSandboxPolicyKernelEvents(_ string, _ uint64)                 {}
 func (m *MetricsNoop) ReportSandboxPolicySectionExporterEvents(_ string, _ uint64)        {}

@@ -79,6 +79,7 @@ type OTELMetricsManager struct {
 
 	// Alert suppression funnel
 	alertSuppressedTotal metric.Int64Counter
+	detectionOutcomes    metric.Int64Counter
 
 	// SandboxPolicy verdict telemetry
 	sandboxExporterEventsTotal      metric.Int64Counter
@@ -268,6 +269,8 @@ func NewOTELMetricsManager(ownContainerID, ownPodUID string, hostCgroupMounted b
 
 	m.alertSuppressedTotal = mustCounter("node_agent.alert.suppressed.total",
 		"Total alerts suppressed before delivery, labeled by rule_id and reason")
+	m.detectionOutcomes = mustCounter("node_agent.detection.outcomes.total",
+		"Detection window outcomes by type (late, invalid_time, rejected, expired, evicted)")
 
 	m.sandboxExporterEventsTotal = mustCounter("node_agent.sandbox_policy.exporter.events.total",
 		"SandboxPolicy verdict exporter events by result (enqueued/delivered/dropped/receiver_error/enrichment_error)")
@@ -622,6 +625,12 @@ func (m *OTELMetricsManager) suppressedOption(ruleID, reason string) metric.Meas
 
 func (m *OTELMetricsManager) ReportAlertSuppressed(ruleID, reason string) {
 	m.alertSuppressedTotal.Add(context.Background(), 1, m.suppressedOption(ruleID, reason))
+}
+
+func (m *OTELMetricsManager) ReportDetectionOutcome(outcome string, delta uint64) {
+	if delta != 0 {
+		m.detectionOutcomes.Add(context.Background(), int64(min(delta, math.MaxInt64)), metric.WithAttributes(attribute.String("outcome", outcome)))
+	}
 }
 
 // sandboxDelta converts a lifetime-counter delta for an Int64Counter.

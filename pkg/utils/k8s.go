@@ -18,7 +18,7 @@ func CreateK8sContainerID(namespaceName string, podName string, containerId stri
 }
 
 func CreateK8sPodID(namespaceName string, podName string) string {
-	return strings.Join([]string{namespaceName, podName}, "/")
+	return namespaceName + "/" + podName
 }
 
 // EscapeJSONPointerElement escapes a JSON pointer element

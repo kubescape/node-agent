@@ -16,6 +16,7 @@ import (
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	servicediscoveryv3 "github.com/kubescape/backend/pkg/servicediscovery/v3"
 	"github.com/kubescape/go-logger"
+	"github.com/kubescape/node-agent/pkg/detection"
 	"github.com/kubescape/node-agent/pkg/exporters"
 	"github.com/kubescape/node-agent/pkg/gvisor"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor/v1"
@@ -93,7 +94,16 @@ func NormalizeDNSSuffix(s string) string {
 	return "." + s + "."
 }
 
+// DetectionWindowsConfig is opt-in. The replay and rollout gates will
+// determine production budgets. An enabled engine requires explicit limits.
+type DetectionWindowsConfig struct {
+	Enabled       bool             `mapstructure:"enabled"`
+	Limits        detection.Limits `mapstructure:"limits"`
+	SweepInterval time.Duration    `mapstructure:"sweepInterval"`
+}
+
 type Config struct {
+	DetectionWindows               DetectionWindowsConfig               `mapstructure:"detectionWindows"`
 	GVisorStart                    gvisor.IntegrationConfig             `mapstructure:"gVisorStart"`
 	BlockEvents                    bool                                 `mapstructure:"blockEvents"`
 	CelConfigCache                 cache.FunctionCacheConfig            `mapstructure:"celConfigCache"`

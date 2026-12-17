@@ -64,6 +64,7 @@ type RuleManager struct {
 	enricher             types.Enricher
 	processManager       processtree.ProcessTreeManager
 	celEvaluator         cel.RuleEvaluator
+	detections           *detectionDispatch
 	ruleCooldown         *rulecooldown.RuleCooldown
 	adapterFactory       *ruleadapters.EventRuleAdapterFactory
 	ruleFailureCreator   ruleadapters.RuleFailureCreatorInterface
@@ -116,7 +117,24 @@ func CreateRuleManager(
 		alertLogDedup:       expirable.NewLRU[string, struct{}](1000, nil, 60*time.Second),
 	}
 
+	// SafeMap.Load checks for nil before locking. Initialize its backing
+	// store before event workers can race the first workload registration.
+	r.podToWorkload.Copy(maps.StdMap[string, *podWorkloadBinding]{})
 	r.ruleFailureCreator = ruleadapters.NewRuleFailureCreator(enricher, dnsManager, adapterFactory, armotypes.AlertSourcePlatformK8sAgent, agentVersion, &r.containerIdToPid)
+
+	if cfg.DetectionWindows.Enabled {
+		dispatch, err := newDetectionDispatch(cfg.DetectionWindows, celEvaluator)
+		if err != nil {
+			return nil, fmt.Errorf("initialize detection windows: %w", err)
+		}
+		r.detections = dispatch
+		ruleBindingCache.GetRuleCreator().SetDetectionCompiler(dispatch.compile)
+		if len(dispatch.active.Load().rules) != 0 {
+			// Bindings created before the manager lack generation stamps.
+			ruleBindingCache.RefreshRuleBindingsRules()
+		}
+		go dispatch.run(ctx, cfg.DetectionWindows.SweepInterval, metrics)
+	}
 
 	// Compile the initial projection spec and start a goroutine that
 	// recompiles whenever rule bindings change.
@@ -258,6 +276,9 @@ func (rm *RuleManager) startRuleManager(container *containercollection.Container
 	}
 
 	podID := utils.CreateK8sPodID(container.K8s.Namespace, container.K8s.PodName)
+	if rm.detections != nil {
+		rm.detections.register(container.Runtime.ContainerID, sharedData.PodUID, done)
+	}
 	if !rm.bindPodWorkload(podID, sharedData) {
 		logger.L().Debug("RuleManager - failed to get workload identifier", helpers.String("k8s workload", container.K8s.PodName))
 	}
@@ -317,7 +338,11 @@ func setWorkloadLabels(ruleFailure types.RuleFailure, binding *podWorkloadBindin
 }
 
 func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) {
-	if enrichedEvent.Duplicate {
+	var index *detectionIndex
+	if rm.detections != nil {
+		index = rm.detections.active.Load()
+	}
+	if enrichedEvent.Duplicate && (index == nil || len(index.events) == 0 || !index.events[enrichedEvent.Event.GetEventType()]) {
 		return
 	}
 	rm.enrichEventWithContext(enrichedEvent)
@@ -363,7 +388,9 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 	}
 
 	if len(rules) == 0 {
-		rm.metrics.ReportAlertSuppressed("", "no_rules_for_pod")
+		if !enrichedEvent.Duplicate {
+			rm.metrics.ReportAlertSuppressed("", "no_rules_for_pod")
+		}
 		return
 	}
 
@@ -371,7 +398,11 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 	// the tracer event type only for forwarded DNS queries ("dnsQuery").
 	eventType := utils.RuleEventType(enrichedEvent.Event)
 
-	if !isSupportedEventType(rules, eventType) {
+	if enrichedEvent.Duplicate {
+		if !index.interested(rules, eventType) {
+			return
+		}
+	} else if !isSupportedEventType(rules, eventType) {
 		return
 	}
 
@@ -385,10 +416,23 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 
 	var eventFields prefilter.EventFields
 	var evalContext map[string]any
+	observations := detectionEvent{observed: make(map[*compiledDetection]bool)}
 
-	for _, rule := range rules {
-		if !rule.Enabled {
+	for i := range rules {
+		// Avoid copying every ordinary rule on high-volume repeats.
+		if !rules[i].Enabled || (enrichedEvent.Duplicate && len(rules[i].Detections) == 0) {
 			continue
+		}
+		rule := rules[i]
+		var entry *compiledDetection
+		if len(rule.Detections) != 0 {
+			if index == nil {
+				continue
+			}
+			entry = index.rules[rule.ID]
+			if entry == nil || entry.generation != rule.DetectionGeneration || observations.observed[entry] || !entry.matches(eventType, enrichedEvent.Duplicate) {
+				continue
+			}
 		}
 
 		if !RuleAppliesToContext(&rule, enrichedEvent.SourceContext) {
@@ -399,9 +443,12 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 			continue
 		}
 
-		ruleExpressions := rm.getRuleExpressions(rule, eventType)
-		if len(ruleExpressions) == 0 {
-			continue
+		var ruleExpressions []typesv1.RuleExpression
+		if entry == nil {
+			ruleExpressions = rm.getRuleExpressions(rule, eventType)
+			if len(ruleExpressions) == 0 {
+				continue
+			}
 		}
 
 		// Pre-filter: skip CEL evaluation if parsed parameters exclude this event.
@@ -420,12 +467,25 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 			continue
 		}
 
-		if evalContext == nil {
+		var snapshot cel.DetectionSnapshot
+		if entry != nil {
+			var evaluate bool
+			snapshot, evaluate = rm.detections.observe(&observations, entry, enrichedEvent)
+			if !evaluate {
+				continue
+			}
+		} else if evalContext == nil {
 			evalContext = rm.celEvaluator.CreateEvalContext(enrichedEvent)
 		}
 
+		var alert cel.DetectionAlert
+		var shouldAlert bool
 		startTime := time.Now()
-		shouldAlert, err := rm.celEvaluator.EvaluateRuleWithContext(evalContext, eventType, ruleExpressions)
+		if entry != nil {
+			alert, shouldAlert, err = snapshot.Evaluate()
+		} else {
+			shouldAlert, err = rm.celEvaluator.EvaluateRuleWithContext(evalContext, eventType, ruleExpressions)
+		}
 		evaluationTime := time.Since(startTime)
 		// Slow-path tracing: only emit a span when evaluation exceeded the threshold.
 		// This protects the hot path from unconditional tracing overhead on millions of events/sec.
@@ -463,10 +523,15 @@ func (rm *RuleManager) ReportEnrichedEvent(enrichedEvent *events.EnrichedEvent) 
 				state = rm.evaluateHTTPPayloadState(rule.State, enrichedEvent)
 			}
 			rm.metrics.ReportRuleAlert(rule.ID)
-			message, uniqueID, err := rm.getUniqueIdAndMessage(enrichedEvent, rule)
-			if err != nil {
-				logger.L().Error("RuleManager - failed to get unique ID and message", helpers.Error(err))
-				continue
+			var message, uniqueID string
+			if entry != nil {
+				message, uniqueID = alert.Message, hashStringToMD5(alert.UniqueID)
+			} else {
+				message, uniqueID, err = rm.getUniqueIdAndMessage(enrichedEvent, rule)
+				if err != nil {
+					logger.L().Error("RuleManager - failed to get unique ID and message", helpers.Error(err))
+					continue
+				}
 			}
 
 			if shouldCooldown, _ := rm.ruleCooldown.ShouldCooldown(uniqueID, enrichedEvent.ContainerID, rule.ID); shouldCooldown {
@@ -603,7 +668,8 @@ func (rm *RuleManager) EvaluatePolicyRulesForEvent(eventType utils.EventType, ev
 	var evalContext map[string]any
 
 	for _, rule := range rules {
-		if !rule.SupportPolicy {
+		// The separate policy pass has no observation or event snapshot.
+		if !rule.SupportPolicy || len(rule.Detections) != 0 {
 			continue
 		}
 

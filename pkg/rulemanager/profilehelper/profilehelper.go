@@ -8,16 +8,21 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
+var (
+	errNoProfileCache = errors.New("no container profile cache available")
+	errNoProfile      = errors.New("no profile available")
+)
+
 // GetProjectedContainerProfile returns the ProjectedContainerProfile for a containerID plus its
 // SyncChecksum annotation value.
 func GetProjectedContainerProfile(objectCache objectcache.ObjectCache, containerID string) (*objectcache.ProjectedContainerProfile, string, error) {
 	cpc := objectCache.ContainerProfileCache()
 	if cpc == nil {
-		return nil, "", errors.New("no container profile cache available")
+		return nil, "", errNoProfileCache
 	}
 	pcp := cpc.GetProjectedContainerProfile(containerID)
 	if pcp == nil {
-		return nil, "", errors.New("no profile available")
+		return nil, "", errNoProfile
 	}
 	return pcp, pcp.SyncChecksum, nil
 }

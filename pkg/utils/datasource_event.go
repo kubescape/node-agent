@@ -989,6 +989,20 @@ func (e *DatasourceEvent) getTid() uint64 {
 	}
 }
 
+// KernelTimestamp returns the same wall-clock conversion as GetTimestamp,
+// without falling back to processing time for missing or zero boot time.
+func (e *DatasourceEvent) KernelTimestamp() int64 {
+	field := e.localFieldAccessor("timestamp_raw")
+	if field == nil {
+		return 0
+	}
+	raw, err := field.Uint64(e.Data)
+	if err != nil || int64(raw) <= 0 {
+		return 0
+	}
+	return int64(gadgets.WallTimeFromBootTime(raw))
+}
+
 func (e *DatasourceEvent) GetTimestamp() types.Time {
 	switch e.EventType {
 	case SyscallEventType:

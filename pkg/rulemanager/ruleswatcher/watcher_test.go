@@ -135,3 +135,28 @@ func TestUnstructuredToRules_DefaultRulesYAML(t *testing.T) {
 	assert.True(t, r0001.ProfileDataRequired.Execs.All)
 }
 
+func TestUnstructuredToRules_Detections(t *testing.T) {
+	raw := map[string]any{
+		"name": "writes", "type": "distinct", "eventType": "open", "scope": "container",
+		"groupBy": "event.pid", "distinctBy": "event.path", "threshold": int64(100), "window": "1m",
+		"when": []any{
+			map[string]any{"field": "event.flags", "op": "in", "value": []any{"O_WRONLY", "O_RDWR"}},
+			map[string]any{"field": "event.pid", "op": "!=", "value": int64(1)},
+		},
+	}
+	obj := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{
+		"rules": []any{map[string]any{"id": "test", "detections": []any{raw}, "detectionGeneration": int64(5)}},
+	}}}
+	rules, err := unstructuredToRules(obj)
+	require.NoError(t, err)
+	r := rules.Spec.Rules[0]
+	require.Zero(t, r.DetectionGeneration)
+	require.Len(t, r.Detections, 1)
+	d := r.Detections[0]
+	require.Equal(t, "event.pid", d.GroupBy)
+	require.Equal(t, "event.path", d.DistinctBy)
+	require.Equal(t, 100, d.Threshold)
+	require.Equal(t, "1m", d.Window)
+	require.Equal(t, []any{"O_WRONLY", "O_RDWR"}, d.When[0].Value)
+	require.Equal(t, int64(1), d.When[1].Value)
+}

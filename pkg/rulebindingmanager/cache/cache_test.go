@@ -12,6 +12,7 @@ import (
 	"github.com/kubescape/node-agent/mocks"
 	"github.com/kubescape/node-agent/pkg/rulebindingmanager"
 	typesv1 "github.com/kubescape/node-agent/pkg/rulebindingmanager/types/v1"
+	"github.com/kubescape/node-agent/pkg/rulemanager/rulecreator"
 	rulemanagertypesv1 "github.com/kubescape/node-agent/pkg/rulemanager/types/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1047,4 +1048,16 @@ func TestCreateRulePrefilter(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDetectionRefreshInvalidatesCachedBindings(t *testing.T) {
+	c := NewCacheMock("")
+	c.config.DetectionWindows.Enabled = true
+	c.config.IgnoreRuleBindings = true
+	c.ruleCreator = rulecreator.NewRuleCreator()
+	c.ruleCreator.SyncRules([]rulemanagertypesv1.Rule{{ID: "burst", DetectionGeneration: 1}})
+	require.Equal(t, uint64(1), c.ListRulesForPod("ns", "pod")[0].DetectionGeneration)
+	c.ruleCreator.SyncRules([]rulemanagertypesv1.Rule{{ID: "burst", DetectionGeneration: 2}})
+	c.RefreshRuleBindingsRules()
+	require.Equal(t, uint64(2), c.ListRulesForPod("ns", "pod")[0].DetectionGeneration)
 }

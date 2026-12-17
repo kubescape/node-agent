@@ -2,6 +2,8 @@ package types
 
 import (
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/node-agent/pkg/detection"
+	"github.com/kubescape/node-agent/pkg/detection/plan"
 	"github.com/kubescape/node-agent/pkg/rulemanager/prefilter"
 	"github.com/kubescape/node-agent/pkg/utils"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -24,6 +26,8 @@ type Rule struct {
 	Name                    string                      `json:"name" yaml:"name"`
 	Description             string                      `json:"description" yaml:"description"`
 	Expressions             RuleExpressions             `json:"expressions" yaml:"expressions"`
+	Detections              []Detection                 `json:"detections,omitempty" yaml:"detections,omitempty"`
+	DetectionGeneration     uint64                      `json:"-" yaml:"-"`
 	ProfileDependency       armotypes.ProfileDependency `json:"profileDependency" yaml:"profileDependency"`
 	ProfileDataRequired     *ProfileDataRequired        `json:"profileDataRequired,omitempty" yaml:"profileDataRequired,omitempty"`
 	Severity                int                         `json:"severity" yaml:"severity"`
@@ -35,6 +39,20 @@ type Rule struct {
 	MitreTactic             string                      `json:"mitreTactic" yaml:"mitreTactic"`
 	MitreTechnique          string                      `json:"mitreTechnique" yaml:"mitreTechnique"`
 	Prefilter               *prefilter.Params           `json:"-" yaml:"-"`
+}
+
+// Detection retains the wire duration until rule load, so a bad window
+// rejects only its own rule and the Kubernetes converter preserves integers.
+type Detection struct {
+	Name       string           `json:"name" yaml:"name"`
+	Type       detection.Kind   `json:"type" yaml:"type"`
+	EventType  utils.EventType  `json:"eventType" yaml:"eventType"`
+	Scope      string           `json:"scope" yaml:"scope"`
+	When       []plan.Condition `json:"when,omitempty" yaml:"when,omitempty"`
+	GroupBy    string           `json:"groupBy" yaml:"groupBy"`
+	DistinctBy string           `json:"distinctBy,omitempty" yaml:"distinctBy,omitempty"`
+	Threshold  int              `json:"threshold" yaml:"threshold"`
+	Window     string           `json:"window" yaml:"window"`
 }
 
 type RuleExpressions struct {

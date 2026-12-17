@@ -13,8 +13,11 @@ import (
 var _ RuleCreator = (*RuleCreatorImpl)(nil)
 
 type RuleCreatorImpl struct {
-	mutex sync.RWMutex
-	Rules []typesv1.Rule
+	// Serialize writers separately so compilation never blocks event readers.
+	writeMu sync.Mutex
+	compile func([]typesv1.Rule)
+	mutex   sync.RWMutex
+	Rules   []typesv1.Rule
 }
 
 func NewRuleCreator() *RuleCreatorImpl {
@@ -22,6 +25,8 @@ func NewRuleCreator() *RuleCreatorImpl {
 }
 
 func (r *RuleCreatorImpl) CreateRulesByTags(tags []string) []typesv1.Rule {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
 	var rules []typesv1.Rule
 	for _, rule := range r.Rules {
 		for _, tag := range tags {
@@ -35,6 +40,8 @@ func (r *RuleCreatorImpl) CreateRulesByTags(tags []string) []typesv1.Rule {
 }
 
 func (r *RuleCreatorImpl) CreateRuleByID(id string) typesv1.Rule {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
 	for _, rule := range r.Rules {
 		if rule.ID == id {
 			return rule
@@ -44,6 +51,8 @@ func (r *RuleCreatorImpl) CreateRuleByID(id string) typesv1.Rule {
 }
 
 func (r *RuleCreatorImpl) CreateRuleByName(name string) typesv1.Rule {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
 	for _, rule := range r.Rules {
 		if rule.Name == name {
 			return rule
@@ -53,10 +62,14 @@ func (r *RuleCreatorImpl) CreateRuleByName(name string) typesv1.Rule {
 }
 
 func (r *RuleCreatorImpl) RegisterRule(rule typesv1.Rule) {
-	r.Rules = append(r.Rules, rule)
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	r.publish(append(r.snapshot(), rule))
 }
 
 func (r *RuleCreatorImpl) CreateRulesByEventType(eventType utils.EventType) []typesv1.Rule {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
 	var rules []typesv1.Rule
 	for _, rule := range r.Rules {
 		for _, expression := range rule.Expressions.RuleExpression {
@@ -125,11 +138,36 @@ func (r *RuleCreatorImpl) CreateRulesForContext(ctx contextdetection.EventSource
 	return rules
 }
 
+// SetDetectionCompiler stamps the initial snapshot and future rule sets
+// before any binding can copy them. Binding notifications can be dropped.
+func (r *RuleCreatorImpl) SetDetectionCompiler(compile func([]typesv1.Rule)) {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	r.compile = compile
+	r.publish(r.snapshot())
+}
+
+func (r *RuleCreatorImpl) snapshot() []typesv1.Rule {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	return slices.Clone(r.Rules)
+}
+
+// The caller holds writeMu and owns the outer slice.
+func (r *RuleCreatorImpl) publish(rules []typesv1.Rule) {
+	if r.compile != nil {
+		r.compile(rules)
+	}
+	r.mutex.Lock()
+	r.Rules = rules
+	r.mutex.Unlock()
+}
+
 // SyncRules replaces the current rules with the new set of rules
 // It removes rules that are no longer present and adds/updates existing ones
 func (r *RuleCreatorImpl) SyncRules(newRules []typesv1.Rule) {
-	r.mutex.Lock()
-	defer r.mutex.Unlock()
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 
 	// Create a map of new rules by ID for quick lookup
 	newRuleMap := make(map[string]typesv1.Rule)
@@ -139,7 +177,7 @@ func (r *RuleCreatorImpl) SyncRules(newRules []typesv1.Rule) {
 
 	// Remove rules that are no longer present
 	var updatedRules []typesv1.Rule
-	for _, existingRule := range r.Rules {
+	for _, existingRule := range r.snapshot() {
 		if newRule, exists := newRuleMap[existingRule.ID]; exists {
 			// Rule still exists, use the new version
 			updatedRules = append(updatedRules, newRule)
@@ -153,18 +191,18 @@ func (r *RuleCreatorImpl) SyncRules(newRules []typesv1.Rule) {
 		updatedRules = append(updatedRules, newRule)
 	}
 
-	r.Rules = updatedRules
+	r.publish(updatedRules)
 }
 
 // RemoveRuleByID removes a rule with the given ID and returns true if found
 func (r *RuleCreatorImpl) RemoveRuleByID(id string) bool {
-	r.mutex.Lock()
-	defer r.mutex.Unlock()
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 
-	for i, rule := range r.Rules {
+	rules := r.snapshot()
+	for i, rule := range rules {
 		if rule.ID == id {
-			// Remove the rule by slicing
-			r.Rules = append(r.Rules[:i], r.Rules[i+1:]...)
+			r.publish(slices.Delete(rules, i, i+1))
 			return true
 		}
 	}
@@ -173,18 +211,20 @@ func (r *RuleCreatorImpl) RemoveRuleByID(id string) bool {
 
 // UpdateRule updates an existing rule or adds it if it doesn't exist
 func (r *RuleCreatorImpl) UpdateRule(rule typesv1.Rule) bool {
-	r.mutex.Lock()
-	defer r.mutex.Unlock()
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 
-	for i, existingRule := range r.Rules {
+	rules := r.snapshot()
+	for i, existingRule := range rules {
 		if existingRule.ID == rule.ID {
-			r.Rules[i] = rule
+			rules[i] = rule
+			r.publish(rules)
 			return true
 		}
 	}
 
 	// Rule not found, add it
-	r.Rules = append(r.Rules, rule)
+	r.publish(append(rules, rule))
 	return false
 }
 

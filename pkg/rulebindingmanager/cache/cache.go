@@ -48,6 +48,7 @@ type RBCache struct {
 	watchResources    []watcher.WatchResource
 	notifiers         []*chan rulebindingmanager.RuleBindingNotify
 	mutex             sync.RWMutex
+	refreshMu         sync.RWMutex
 	rulesForPod       *expirable.LRU[string, []rulemanagertypesv1.Rule]
 	notificationQueue chan pendingNotification
 }
@@ -101,17 +102,6 @@ func (c *RBCache) WatchResources() []watcher.WatchResource {
 // ------------------ rulebindingmanager.RuleBindingCache methods -----------------------
 
 func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.Rule {
-	if c.config.IgnoreRuleBindings {
-		podID := utils.CreateK8sPodID(namespace, name)
-		rules, ok := c.rulesForPod.Get(podID)
-		if ok {
-			return rules
-		}
-		rules = c.getRules()
-		c.rulesForPod.Add(podID, rules)
-		return rules
-	}
-
 	podID := utils.CreateK8sPodID(namespace, name)
 
 	var rulesSlice []rulemanagertypesv1.Rule
@@ -119,6 +109,18 @@ func (c *RBCache) ListRulesForPod(namespace, name string) []rulemanagertypesv1.R
 	rulesSlice, ok := c.rulesForPod.Get(podID)
 	if ok {
 		return rulesSlice
+	}
+
+	// Serialize cache fills with rule refresh only. Cache hits never wait
+	// for a binding update or the Kubernetes API.
+	if c.config.DetectionWindows.Enabled {
+		c.refreshMu.RLock()
+		defer c.refreshMu.RUnlock()
+	}
+	if c.config.IgnoreRuleBindings {
+		rules := c.getRules()
+		c.rulesForPod.Add(podID, rules)
+		return rules
 	}
 
 	if !c.podToRBNames.Has(podID) {
@@ -248,6 +250,11 @@ func (c *RBCache) DeleteHandler(_ context.Context, obj runtime.Object) {
 func (c *RBCache) RefreshRuleBindingsRules() {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	if c.config.DetectionWindows.Enabled {
+		c.refreshMu.Lock()
+		defer c.refreshMu.Unlock()
+		defer c.rulesForPod.Purge()
+	}
 
 	// When rule bindings are ignored, ListRulesForPod resolves rules directly from
 	// the rule creator (CreateAllRules), so there are no per-binding rules to rebuild.

@@ -28,9 +28,9 @@ type Declaration struct {
 
 // Condition compares one registered field with a scalar or a list of literals.
 type Condition struct {
-	Field string `yaml:"field"`
-	Op    string `yaml:"op"`
-	Value any    `yaml:"value"`
+	Field string `json:"field" yaml:"field"`
+	Op    string `json:"op" yaml:"op"`
+	Value any    `json:"value" yaml:"value"`
 }
 
 // Rule holds the bound detectors of a single immutable rule generation.
