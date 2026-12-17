@@ -93,18 +93,24 @@ func TestServiceSettleHoldByPendingContainersIsLogged(t *testing.T) {
 	s.refresh(t.Context())
 	want = append(want, settleHoldRecord{false, settleHoldNoAdopted, map[string]any{"pendingContainers": 1, "unclaimedContainers": 0, "missingContainers": 0}})
 	check("pending again", 1)
-	// A container missing from runtime discovery alone holds it too, and the
-	// verdicts of its kept binding still correlate.
+	// A container missing from runtime discovery alone holds it too. The
+	// verdicts of its kept binding still correlate, by container ID and by
+	// cgroup, with the pod's current labels and the same runtime identity.
 	s.snapshot = func(context.Context) ([]sandboxpolicy.Binding, error) {
-		return []sandboxpolicy.Binding{}, &sandboxpolicy.BindingPendingError{Missing: []sandboxpolicy.Binding{{Runtime: bound.Runtime, ContainerID: bound.ContainerID, PodUID: bound.PodUID}}}
+		return []sandboxpolicy.Binding{}, &sandboxpolicy.BindingPendingError{Missing: []sandboxpolicy.Binding{{Runtime: bound.Runtime, ContainerID: bound.ContainerID, PodUID: bound.PodUID, PodLabels: map[string]string{"app": "changed"}, NamespaceLabels: map[string]string{"team": "changed"}}}}
 	}
 	s.refresh(t.Context())
 	want = append(want, settleHoldRecord{false, settleHoldNoAdopted, map[string]any{"pendingContainers": 0, "unclaimedContainers": 0, "missingContainers": 1}})
 	check("missing", 1)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.cgroups[bound.CgroupID]; !ok {
-		t.Fatal("the kept binding of a missing container no longer correlates")
+	kept := bound
+	kept.PreExisting = s.bindings[bound.ContainerID].PreExisting
+	kept.PodLabels, kept.NamespaceLabels = map[string]string{"app": "changed"}, map[string]string{"team": "changed"}
+	for index, got := range map[string]sandboxpolicy.Binding{"container ID": s.bindings[bound.ContainerID], "cgroup": s.cgroups[bound.CgroupID]} {
+		if !reflect.DeepEqual(got, kept) {
+			t.Fatalf("missing container by %s: %+v, want %+v", index, got, kept)
+		}
 	}
 }
 

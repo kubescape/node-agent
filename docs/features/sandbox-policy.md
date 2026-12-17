@@ -1062,9 +1062,10 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   from runtime discovery (see Reconciliation and failure behavior) has no
   runtime identity to compare: it keeps its existing binding on the API's
   word (runtime, container ID and runtime pod UID) until the API stops
-  reporting it Running. A kept binding also keeps correlating verdicts (logs
-  and exports). While any container is pending, unclaimed or missing, the
-  binding snapshot is not complete, so restart survival does not settle anywhere on the node: no adopted pin of
+  reporting it Running, with the pod's current labels. A kept binding also
+  keeps correlating verdicts (logs and exports). While any container is
+  pending, unclaimed or missing, the binding snapshot is not complete, so
+  restart survival does not settle anywhere on the node: no adopted pin of
   any section or container is dropped by settling, also while every policy
   is Ready (an unclaimed container that keeps no binding). The one exception
   is the settle deadline: past it, an adopted binding whose policies are all

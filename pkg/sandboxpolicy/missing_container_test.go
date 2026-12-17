@@ -109,15 +109,16 @@ func TestMissingContainerConcernsOnlyItsOwnPolicies(t *testing.T) {
 // A re-created mirror object gives the same static pod container a new API pod
 // UID and keeps the kubelet's: its binding is still kept.
 func TestMissingContainerMatchesRuntimePodUID(t *testing.T) {
+	keeps := func(e *BindingPendingError, b Binding) bool { _, keep := e.Keep(b); return keep }
 	old := binding()
 	old.KubeletPodUID = "kubelet"
 	missing := old
 	missing.PodUID = "recreated"
-	if e := (&BindingPendingError{Missing: []Binding{missing}}); !e.Keeps(old) {
+	if e := (&BindingPendingError{Missing: []Binding{missing}}); !keeps(e, old) {
 		t.Fatal("re-created mirror pod lost its binding")
 	}
 	missing.KubeletPodUID = "other"
-	if e := (&BindingPendingError{Missing: []Binding{missing}}); e.Keeps(old) {
+	if e := (&BindingPendingError{Missing: []Binding{missing}}); keeps(e, old) {
 		t.Fatal("another static pod kept the binding")
 	}
 }

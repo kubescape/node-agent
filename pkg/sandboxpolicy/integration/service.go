@@ -1219,7 +1219,10 @@ func (s *Service) refresh(ctx context.Context) {
 			// The controller keeps the binding of a pending, unclaimed or
 			// missing container: keep correlating its verdicts too.
 			for id, b := range s.bindings {
-				if _, ok := next[id]; !ok && pending.Keeps(b) {
+				if _, ok := next[id]; ok {
+					continue
+				}
+				if b, keep := pending.Keep(b); keep {
 					next[id] = b
 				}
 			}

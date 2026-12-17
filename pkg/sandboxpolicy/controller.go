@@ -2950,14 +2950,14 @@ func (c *Controller) refresh(ctx context.Context, snapshot func(context.Context,
 		// bindings itself, and the status gets a copy that carries them.
 		kept := 0
 		for key, old := range c.bindings {
-			if _, ok := next[key]; !ok && pendingErr.Keeps(old) {
-				if m, missing := pendingErr.missing(old); missing {
-					// Selection reads the pod's current labels.
-					old.PodLabels, old.NamespaceLabels = cloneLabels(m.PodLabels), cloneLabels(m.NamespaceLabels)
-				} else if !sameRuntimeIdentity(pendingErr.Live, old) {
+			if _, ok := next[key]; ok {
+				continue
+			}
+			if b, keep := pendingErr.Keep(old); keep {
+				next[key] = b
+				if sameRuntimeIdentity(pendingErr.Unclaimed, old) && !sameRuntimeIdentity(pendingErr.Live, old) {
 					kept++
 				}
-				next[key] = old
 			}
 		}
 		switch {

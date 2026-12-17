@@ -108,24 +108,20 @@ type BindingPendingError struct {
 	Missing []Binding
 }
 
-// Keeps reports whether an existing binding b is kept: its exact runtime
-// identity is a pending or an unclaimed live container, or its container is
-// missing from runtime discovery.
-func (e *BindingPendingError) Keeps(b Binding) bool {
-	_, missing := e.missing(b)
-	return missing || sameRuntimeIdentity(e.Live, b) || sameRuntimeIdentity(e.Unclaimed, b)
-}
-
-// missing returns the Missing entry of b's container, if any. The API knows
-// no cgroup or PID, so the container ID and the runtime pod UID (which a
-// re-created mirror object does not change) identify it.
-func (e *BindingPendingError) missing(b Binding) (Binding, bool) {
+// Keep returns an existing binding b as it is kept, and whether it is: its
+// exact runtime identity is a pending or an unclaimed live container, or its
+// container is missing from runtime discovery. The binding of a missing
+// container gets the pod's current labels; its runtime identity never changes.
+func (e *BindingPendingError) Keep(b Binding) (Binding, bool) {
 	for _, m := range e.Missing {
+		// The API knows no cgroup or PID, so the container ID and the runtime
+		// pod UID (which a re-created mirror object does not change) match.
 		if m.Runtime == b.Runtime && m.ContainerID == b.ContainerID && m.RuntimePodUID() == b.RuntimePodUID() {
-			return m, true
+			b.PodLabels, b.NamespaceLabels = cloneLabels(m.PodLabels), cloneLabels(m.NamespaceLabels)
+			return b, true
 		}
 	}
-	return Binding{}, false
+	return b, sameRuntimeIdentity(e.Live, b) || sameRuntimeIdentity(e.Unclaimed, b)
 }
 
 // replacePending returns err, which wraps old, with old replaced by next and
