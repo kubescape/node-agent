@@ -1616,6 +1616,16 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		ready.Reason, ready.Message = "SharedNodeStartFailed", h.StartErr.Error()
 	case !h.Started:
 		ready.Reason, ready.Message = "SharedNodeNotStarted", "shared node not started"
+		// A node that holds nothing of the policy (no selected running
+		// container, nothing installed or adopted) has nothing to start
+		// the shared node for: it keeps the controller's Ready=True
+		// (SUB-10719). The node starts on the first exec binding. A
+		// qualification node is never Ready.
+		if c, ok := idleReady(status); ok && !h.Qualification {
+			ready.Reason, ready.Message = c.Reason, c.Message+"; shared node not started (it starts on the first exec binding)"
+			ready.Status = metav1.ConditionTrue
+			break
+		}
 		// The node starts on the first binding. Any controller Ready=False
 		// reason (a binding refused before that, such as ExecPolicyTooLarge
 		// or a compile error, but also NotReady or CleanupPending) is more
@@ -1732,6 +1742,30 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		}
 	}
 	status.Conditions = conditions
+}
+
+// idleReady returns the controller's Ready condition when it reports a policy
+// that this node holds nothing of: Ready=True, reason Reconciled (no failure),
+// and no ActiveRevision or AdoptedLastGood condition (no binding installed or
+// adopted). A truncated report may have lost those conditions to the
+// condition cap, so it is never idle.
+func idleReady(status *api.NodeStatus) (metav1.Condition, bool) {
+	if status.Truncated {
+		return metav1.Condition{}, false
+	}
+	var ready *metav1.Condition
+	for i, c := range status.Conditions {
+		switch c.Type {
+		case "Ready":
+			ready = &status.Conditions[i]
+		case "ActiveRevision", "AdoptedLastGood":
+			return metav1.Condition{}, false
+		}
+	}
+	if ready == nil || ready.Status != metav1.ConditionTrue || ready.Reason != "Reconciled" {
+		return metav1.Condition{}, false
+	}
+	return *ready, true
 }
 
 // otherNodeDegraded reports whether err (NodeEnforcer.Degraded, which joins
