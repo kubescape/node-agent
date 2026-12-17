@@ -117,10 +117,11 @@ func (e *BindingPendingError) Keeps(b Binding) bool {
 }
 
 // missing returns the Missing entry of b's container, if any. The API knows
-// no cgroup or PID, so the container ID and the pod UID identify it.
+// no cgroup or PID, so the container ID and the runtime pod UID (which a
+// re-created mirror object does not change) identify it.
 func (e *BindingPendingError) missing(b Binding) (Binding, bool) {
 	for _, m := range e.Missing {
-		if m.Runtime == b.Runtime && m.ContainerID == b.ContainerID && m.PodUID == b.PodUID {
+		if m.Runtime == b.Runtime && m.ContainerID == b.ContainerID && m.RuntimePodUID() == b.RuntimePodUID() {
 			return m, true
 		}
 	}

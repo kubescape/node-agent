@@ -1393,11 +1393,14 @@ policies that select the missing container report Ready False, normally with
 reason `BindingPending` and the message `1 container(s) selected by this policy
 are reported running by Kubernetes but missing from runtime discovery; other
 selected containers are bound`; the other policies on the node keep their
-status. An existing binding of the container (same runtime, container ID and
-pod UID) is kept, not withdrawn, and a missing container never gets a new one.
+status (one exec exception below). An existing binding of the container (same
+runtime, container ID and runtime pod UID) is kept, not withdrawn, and a missing container never gets a new one.
 Refreshing the kept binding of a container that is really gone can fail; that
 failure's reason then applies to the same policies (for example
-`ProtectionUnconfirmed`). There is no grace period: the state lasts until the
+`ProtectionUnconfirmed`). With the exec fence active, such a kept container
+holds the exec of its whole pod: every exec policy that selects the pod is not
+Ready, also for a sibling container, and the pod's exec changes wait. Other
+pods are not affected. There is no grace period: the state lasts until the
 API stops reporting the container Running, or discovery lists it. While a
 container is missing the snapshot is not complete, so restart survival does not
 settle and no exec fence is deactivated on the node. A selected container whose
