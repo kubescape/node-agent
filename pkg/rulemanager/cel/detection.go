@@ -1,6 +1,8 @@
 package cel
 
 import (
+	"crypto/sha256"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 
@@ -57,6 +59,27 @@ func detectionAccessor(method string, variables map[string]string) cel.Macro {
 // ApplyDetectionRule validates all expressions before installing a new plan.
 // The loader must advance generation when any part of the rule changes.
 func (c *CEL) ApplyDetectionRule(engine *detection.Engine, id string, generation uint64, declarations []plan.Declaration, expressions typesv1.RuleExpressions) (*DetectionRule, error) {
+	r, err := c.compileDetectionRule(declarations, expressions)
+	if err != nil {
+		return nil, err
+	}
+	source, err := json.Marshal(expressions)
+	if err != nil {
+		return nil, fmt.Errorf("fingerprint rule expressions: %w", err)
+	}
+	r.plan, err = plan.ApplyRuleWithFingerprint(engine, id, generation, declarations, sha256.Sum256(source))
+	if err != nil {
+		return nil, err
+	}
+	for i, decl := range declarations {
+		r.bindings[i].detector = r.plan.Detector(decl.Name)
+	}
+	return r, nil
+}
+
+func (c *CEL) compileDetectionRule(declarations []plan.Declaration, expressions typesv1.RuleExpressions) (*DetectionRule, error) {
+	c.typeMutex.RLock()
+	defer c.typeMutex.RUnlock()
 	if len(declarations) == 0 || len(expressions.RuleExpression) == 0 {
 		return nil, errors.New("detection rule requires declarations and a predicate")
 	}
@@ -108,13 +131,6 @@ func (c *CEL) ApplyDetectionRule(engine *detection.Engine, id string, generation
 			return nil, fmt.Errorf("uniqueId: %w", err)
 		}
 	}
-	r.plan, err = plan.ApplyRule(engine, id, generation, declarations)
-	if err != nil {
-		return nil, err
-	}
-	for i, decl := range declarations {
-		r.bindings[i].detector = r.plan.Detector(decl.Name)
-	}
 	return r, nil
 }
 
@@ -156,7 +172,7 @@ func (r *DetectionRule) Observe(event *events.EnrichedEvent, timestamp int64, sc
 		s.triggered = s.triggered || result.Triggered
 		if i < len(s.inline) {
 			s.inline[i] = result
-		} else if result.CappedCount != 0 {
+		} else if result != (detection.Result{}) {
 			if s.rest == nil {
 				s.rest = make([]detection.Result, len(r.bindings)-len(s.inline))
 			}

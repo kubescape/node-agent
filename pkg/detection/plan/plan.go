@@ -60,6 +60,12 @@ func (d *Detector) Scope() string              { return d.scope }
 // Engine.ApplyRule, the loader must advance generation when any input changes,
 // including filters, field paths and scopes.
 func ApplyRule(engine *detection.Engine, id string, generation uint64, declarations []Declaration) (*Rule, error) {
+	return ApplyRuleWithFingerprint(engine, id, generation, declarations, [32]byte{})
+}
+
+// ApplyRuleWithFingerprint includes the caller's expression fingerprint in
+// the same generation check as the observation inputs.
+func ApplyRuleWithFingerprint(engine *detection.Engine, id string, generation uint64, declarations []Declaration, expressions [32]byte) (*Rule, error) {
 	defs := make([]detection.Definition, len(declarations))
 	detectors := make(map[string]*Detector, len(declarations))
 	for i, decl := range declarations {
@@ -74,7 +80,8 @@ func ApplyRule(engine *detection.Engine, id string, generation uint64, declarati
 			EventType                  utils.EventType
 			Scope, GroupBy, DistinctBy string
 			When                       []Condition `json:",omitempty"`
-		}{decl.EventType, decl.Scope, decl.GroupBy, decl.DistinctBy, decl.When})
+			Expressions                [32]byte
+		}{decl.EventType, decl.Scope, decl.GroupBy, decl.DistinctBy, decl.When, expressions})
 		if err != nil {
 			return nil, fmt.Errorf("detection %q: fingerprint: %w", decl.Name, err)
 		}

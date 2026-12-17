@@ -108,6 +108,8 @@ worker dispatch still need integration.
 
 At rule load, `CEL.ApplyDetectionRule` compiles the predicates, message and
 unique ID against the declarations before replacing any active generation.
+Changing only a predicate, message or unique ID also requires a new
+generation. The engine rejects reuse of an old generation for changed text.
 The two CEL accessors require a literal, declared name. They resolve to
 private typed variables in this rule's programs. Identical expression text
 can refer to different declarations in another rule, so these programs

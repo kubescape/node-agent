@@ -108,6 +108,10 @@ func NewCEL(objectCache objectcache.ObjectCache, cfg config.Config, mm ...metric
 }
 
 func (c *CEL) registerExpression(expression string) error {
+	// Match RegisterCustomType's lock order. Cached evaluations need
+	// only cacheMutex and never acquire the environment lock.
+	c.typeMutex.RLock()
+	defer c.typeMutex.RUnlock()
 	c.cacheMutex.Lock()
 	defer c.cacheMutex.Unlock()
 
@@ -276,6 +280,8 @@ func (c *CEL) EvaluateExpression(event *events.EnrichedEvent, expression string)
 }
 
 func (c *CEL) RegisterHelper(function cel.EnvOption) error {
+	c.typeMutex.Lock()
+	defer c.typeMutex.Unlock()
 	extendedEnv, err := c.env.Extend(function)
 	if err != nil {
 		return err

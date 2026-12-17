@@ -305,7 +305,6 @@ func TestDetectionObserveAllocs(t *testing.T) {
 	r, err := c.ApplyDetectionRule(e, "r", 1, openDeclarations(), openExpressions(`detection.triggered("opens")`))
 	require.NoError(t, err)
 	event := openEvent("/a")
-	event.Duplicate = true
 	allocs := testing.AllocsPerRun(1000, func() {
 		if _, err := r.Observe(event, 1, scopes); err != nil {
 			t.Fatal(err)
@@ -350,4 +349,37 @@ func BenchmarkDetectionSnapshot(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestDetectionExpressionGeneration(t *testing.T) {
+	c, e, scopes := detectionSetup(t)
+	decls := openDeclarations()
+	expr := openExpressions(`detection.triggered("opens")`)
+	r, err := c.ApplyDetectionRule(e, "r", 1, decls, expr)
+	require.NoError(t, err)
+	_, err = r.Observe(openEvent("/a"), 1, scopes)
+	require.NoError(t, err)
+	for _, change := range []func(*typesv1.RuleExpressions){
+		func(x *typesv1.RuleExpressions) { *x = openExpressions(`detection.triggered("paths")`) },
+		func(x *typesv1.RuleExpressions) { x.Message = `"changed"` },
+		func(x *typesv1.RuleExpressions) { x.UniqueID = "event.path" },
+	} {
+		changed := expr
+		change(&changed)
+		_, err = c.ApplyDetectionRule(e, "r", 1, decls, changed)
+		require.ErrorIs(t, err, detection.ErrGeneration)
+	}
+	same, err := c.ApplyDetectionRule(e, "r", 1, decls, expr)
+	require.NoError(t, err)
+	for i := range 2 {
+		s, err := same.Observe(openEvent("/b"), int64(i+2), scopes)
+		require.NoError(t, err)
+		require.Equal(t, i == 1, s.Triggered())
+	}
+	expr.Message = `"changed"`
+	next, err := c.ApplyDetectionRule(e, "r", 2, decls, expr)
+	require.NoError(t, err)
+	s, err := next.Observe(openEvent("/a"), 4, scopes)
+	require.NoError(t, err)
+	require.False(t, s.Triggered())
 }
