@@ -192,10 +192,10 @@ the lowest peaks and a roughly 10% lower rate than direct delivery at 256
 events. The stalled direct control rejected 15,000 events per round at
 4.123 million calls/s after moving warnings off the reader.
 
-Keep the handoff opt-in. Before selecting a mode or sizing a deployment,
-measure kernel loss, subscriber and downstream drops, CPU, retained memory
-and end-to-end delay at a fixed offered load on a busy node. Include a
-skewed mix with one saturated tracer and a slow enrichment service.
+The [live eBPF follow-up](ebpf-subscriber-load.md) measures kernel loss,
+subscriber and downstream drops, CPU, retained memory and time to worker
+delivery under fixed offered load. Keep the handoff opt-in pending a
+full-agent comparison that includes slow enrichment and rule evaluation.
 
 ```sh
 pkg=./pkg/containerwatcher/v2/tracers
