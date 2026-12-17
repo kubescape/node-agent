@@ -86,6 +86,8 @@ type MetricsManager interface {
 
 	// Alert suppression funnel — counts how many alerts were dropped and why.
 	ReportAlertSuppressed(ruleID, reason string)
+	// ReportDetectionOutcome records batched window outcomes without key labels.
+	ReportDetectionOutcome(outcome string, delta uint64)
 
 	// SandboxPolicy verdict telemetry (observability only; enforcement never
 	// reads it). Deltas of the service's lifetime counters.

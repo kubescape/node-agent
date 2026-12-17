@@ -1,13 +1,14 @@
-# Detection windows, sharded engine and CEL snapshots
+# Detection windows and rule dispatch
 
 Local measurements on 2026-12-17, based on node-agent `092876a0`. The
 [detection package](../../pkg/detection) is standalone. The
 [open replay](../../pkg/containerwatcher/v2/detection_replay_test.go) compares
 the windows directly with a [compiled plan](../../pkg/detection/plan) that
 includes the engine. Separate benchmarks isolate locking and admission.
-The [CEL experiment](../../pkg/rulemanager/cel/detection.go) binds detection
-results to a single rule and event. Production routing and subscription
-callbacks are unchanged.
+The [CEL accessors](../../pkg/rulemanager/cel/detection.go) bind results to
+a single rule and event. The [rule manager](../../pkg/rulemanager/detection.go)
+can now run these windows on workers. The feature defaults off. The eBPF
+subscription callbacks and the general deduplication cache are unchanged.
 
 ## Semantics
 
@@ -101,8 +102,8 @@ SSH banner observations, distinct paths opened for writing and token commands
 from multiple cloud CLIs. SSH still needs connection attribution and
 retransmission handling before it can count attempts. The CLI and argument
 sets match independently. A matching argument may occur as an option value.
-The YAML here is an internal compiler input. Production rule delivery and
-worker dispatch still need integration.
+The agent can decode declarations on a rule. The shared rule schema, CRD
+and managed rule delivery still need to preserve them end to end.
 
 ## Reading a snapshot from CEL
 
@@ -159,6 +160,112 @@ renders both strings. These are isolated costs per operation.
 Two results fit inline. More declarations can allocate additional result
 storage. The measurements exclude rule selection, queueing and alert export.
 
+## Worker dispatch
+
+The agent requires runtime detection and explicit budgets. This example
+uses the local test limits. Production settings still need a busy-node replay.
+
+```json
+{
+  "detectionWindows": {
+    "enabled": true,
+    "sweepInterval": "1s",
+    "limits": {
+      "shards": 8, "maxThreshold": 128, "maxWindow": "1h",
+      "maxKeyBytes": 256, "maxKeysPerRule": 100,
+      "maxKeysPerScope": 100, "maxBytes": 1048576, "idleGrace": "0s"
+    }
+  }
+}
+```
+
+For example, the following rule counts distinct writable paths for each PID.
+The integer `profileDependency` value 2 permits evaluation without a profile.
+
+```yaml
+id: example-writes
+enabled: true
+profileDependency: 2
+detections:
+  - name: paths
+    type: distinct
+    eventType: open
+    scope: container
+    when:
+      - {field: event.flags, op: in, value: [O_WRONLY, O_RDWR]}
+    groupBy: event.pid
+    distinctBy: event.path
+    threshold: 100
+    window: 1m
+expressions:
+  ruleExpression:
+    - eventType: open
+      expression: 'detection.triggered("paths")'
+  message: '"At least 100 distinct paths opened for writing in one minute"'
+  uniqueId: 'string(event.pid)'
+```
+
+The creator compiles the enabled rules before publishing them to bindings.
+Identical refreshes preserve the windows. A changed rule gets a new
+generation. The manager retires rules removed from the active set, including
+invalid replacements, and skips stale bindings. A rule with declarations
+cannot fall back to ordinary CEL if compilation fails or the feature is off.
+Each declaration needs a predicate for its event type.
+
+Container scopes use runtime IDs. Containers share a pod scope by UID until
+the last registration leaves. Host and standalone registrations have no
+pod scope. The node scope belongs to one manager and is available to
+eligible events while the container waits for metadata. A missing scope
+yields a zero result and admitted events still reach CEL. No event opens
+a scope. Predicate-only event types need no clock for that rule.
+Gadget observations use the kernel boot timestamp converted to wall time.
+Missing or nonpositive timestamps and timestamps over one second ahead of
+the worker clock yield zero results. The one-second tolerance is provisional.
+
+The watcher already forwards duplicate open and SSH events to the manager.
+An active detection still has to pass binding, context, profile, prefilter
+and policy checks. Several eligible bindings of the same rule contribute
+one observation per declaration. Only a crossing can dispatch a duplicate
+to CEL. A normally admitted event evaluates its predicate even when every
+filter misses. Matching alerts reuse the existing ID hash and cooldown.
+The separate policy learning pass skips rules with declarations.
+
+For active detection rules, the profile, prefilter and policy gates also
+see matching event types on duplicates. Their suppression and prefilter
+counters can grow with the raw event rate even when CEL evaluations stay flat.
+
+The sweep publishes deltas to `node_agent.detection.outcomes.total` with
+fixed `outcome` values. `late`, `expired` and `evicted` count engine outcomes.
+`invalid_time` counts events. `rejected` counts failed registrations and
+rule observations with at least one error. A successful sibling can still
+trigger. See the [dispatch tests](../../pkg/rulemanager/detection_test.go).
+
+### Dispatch costs
+
+These are local medians for `ReportEnrichedEvent` on a synthetic open with
+one PID, one absolute path, short pod identifiers, in-memory bindings, a
+missing optional profile and no-op metrics. Repeats use the same event time
+and measure steady state. The mixed case binds a rule with both windows
+followed by 100 ordinary rules. The admitted cases use one ordinary false
+predicate. Both comparisons use the same binary.
+
+| Event | ns/op | Bytes/op | Allocations/op |
+|---|---:|---:|---:|
+| Duplicate, feature off | 1.4 | 0 | 0 |
+| Duplicate, empty index | 1.6 | 0 | 0 |
+| Duplicate, unrelated type | 11.8 | 0 | 0 |
+| Duplicate, filter miss | 158 | 0 | 0 |
+| Duplicate, threshold | 252 | 0 | 0 |
+| Duplicate, distinct refresh | 263 | 0 | 0 |
+| Duplicate, mixed rules | 422 | 0 | 0 |
+| Admitted, feature off | 919 | 1,160 | 14 |
+| Admitted, empty index | 905 | 1,160 | 14 |
+
+These figures exclude the watcher, queue, real cache lookup, concurrent
+ingestion and sustained alert export. Longer identifiers, path normalization
+and larger rule sets may allocate. Measure those under representative load
+with event deduplication on and off before enabling the feature by default.
+
 ## Reproduce
 
 Run from the module root. The measurements below are medians of three runs
@@ -166,7 +273,8 @@ on Linux amd64, Ryzen 9 7900, Go 1.27.5. Use the same CPU allocation and
 input mix for comparisons.
 
 ```sh
-go test -race ./pkg/detection/... ./pkg/dedupcache ./pkg/utils ./pkg/containerwatcher/v2 ./pkg/rulemanager/cel
+go test -race ./pkg/detection/... ./pkg/dedupcache ./pkg/utils ./pkg/containerwatcher/v2 ./pkg/rulemanager/... ./pkg/rulebindingmanager/... ./pkg/metricsmanager/... ./pkg/config
+go test ./pkg/rulemanager -run '^$' -bench '^BenchmarkDetectionDispatch$' -benchmem -cpu=1 -count=3 -benchtime=250ms
 go test ./pkg/rulemanager/cel -run '^$' -bench '^BenchmarkDetectionSnapshot$' -benchmem -cpu=1 -count=3 -benchtime=250ms
 go test ./pkg/detection -run '^$' -fuzz '^FuzzWindow$' -parallel=4 -fuzztime=25s
 go test ./pkg/detection -bench '^BenchmarkWindow$' -cpu=1 -count=3 -benchtime=200ms
@@ -307,4 +415,4 @@ The queue and open replay measurements use synthetic events. They exclude the
 eBPF reader, data copy, enrichment, deployed filters, cross-key budgeting,
 locks between workers and CEL dispatch. Measure callback latency under
 contention, kernel and userspace drops, heap retention and end-to-end
-throughput on a busy node when the detectors are wired into the agent.
+throughput on a busy node before rollout.

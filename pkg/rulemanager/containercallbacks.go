@@ -103,6 +103,9 @@ func (rm *RuleManager) ContainerCallback(notif containercollection.PubSubEvent) 
 		}
 		done := make(chan struct{})
 		rm.trackedContainerDone.Set(k8sContainerID, done)
+		if rm.detections != nil && (utils.IsHostContainer(notif.Container) || !utils.HasKubernetesPodIdentity(notif.Container)) {
+			rm.detections.register(notif.Container.Runtime.ContainerID, "", done)
+		}
 		shim, err := utils.GetProcessStat(int(notif.Container.ContainerPid()))
 		if err != nil {
 			logger.L().Warning("RuleManager - failed to get shim process", helpers.Error(err))
@@ -125,6 +128,9 @@ func (rm *RuleManager) ContainerCallback(notif containercollection.PubSubEvent) 
 		if done, ok := rm.trackedContainerDone.Load(k8sContainerID); ok {
 			close(done)
 			rm.trackedContainerDone.Delete(k8sContainerID)
+		}
+		if rm.detections != nil {
+			rm.detections.remove(notif.Container.Runtime.ContainerID)
 		}
 		namespace := notif.Container.K8s.Namespace
 		podName := notif.Container.K8s.PodName

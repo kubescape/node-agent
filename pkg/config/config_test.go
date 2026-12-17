@@ -1151,3 +1151,23 @@ func TestSandboxPolicyStartGateExemptionAnnotation(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfig_DetectionWindows(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	dir := t.TempDir()
+	cfg := `{"detectionWindows":{"enabled":true,"sweepInterval":"2s","limits":{
+		"shards":8,"maxThreshold":100,"maxWindow":"5m","maxKeyBytes":256,
+		"maxKeysPerRule":1000,"maxKeysPerScope":50,"maxBytes":1048576,"idleGrace":"10s"
+	}}}`
+	require.NoError(t, os.WriteFile(dir+"/config.json", []byte(cfg), 0o600))
+	conf, err := LoadConfigOptional(dir, false)
+	require.NoError(t, err)
+	w := conf.DetectionWindows
+	require.True(t, w.Enabled)
+	require.Equal(t, 2*time.Second, w.SweepInterval)
+	require.Equal(t, 5*time.Minute, w.Limits.MaxWindow)
+	require.Equal(t, 10*time.Second, w.Limits.IdleGrace)
+	require.Equal(t, int64(1048576), w.Limits.MaxBytes)
+	require.Equal(t, int64(50), w.Limits.MaxKeysPerScope)
+}

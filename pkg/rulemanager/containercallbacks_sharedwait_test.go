@@ -24,7 +24,7 @@ func podContainer(namespace, podName, containerID string) *containercollection.C
 
 func newSharedDataCache() *objectcachev1.RuleObjectCacheMock {
 	return &objectcachev1.RuleObjectCacheMock{
-		ContainerIDToSharedData: maps.NewSafeMap[string, *objectcache.WatchedContainerData](),
+		ContainerIDToSharedData: maps.NewSafeMap(map[string]*objectcache.WatchedContainerData{}),
 	}
 }
 
@@ -59,6 +59,7 @@ func TestStartRuleManager_StopsWaitingWhenContainerRemoved(t *testing.T) {
 func TestStartRuleManager_BindsWorkloadOnceSharedDataArrives(t *testing.T) {
 	cache := newSharedDataCache()
 	rm := newTestRuleManager(t.Context())
+	rm.podToWorkload.Copy(maps.StdMap[string, *podWorkloadBinding]{})
 	rm.objectCache = cache
 
 	container := podContainer("ns", "pod-a", "running")

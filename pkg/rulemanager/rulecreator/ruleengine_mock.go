@@ -9,7 +9,8 @@ import (
 var _ RuleCreator = (*RuleCreatorMock)(nil)
 
 type RuleCreatorMock struct {
-	Rules []typesv1.Rule
+	Rules   []typesv1.Rule
+	compile func([]typesv1.Rule)
 }
 
 func (r *RuleCreatorMock) CreateRulesByTags(tags []string) []typesv1.Rule {
@@ -68,8 +69,18 @@ func (r *RuleCreatorMock) GetAllRuleIDs() []string {
 	return ids
 }
 
+func (r *RuleCreatorMock) SetDetectionCompiler(compile func([]typesv1.Rule)) {
+	r.compile = compile
+	if compile != nil {
+		compile(r.Rules)
+	}
+}
+
 // Dynamic rule management methods for CRD sync
 func (r *RuleCreatorMock) SyncRules(newRules []typesv1.Rule) {
+	if r.compile != nil {
+		r.compile(newRules)
+	}
 	r.Rules = newRules
 }
 

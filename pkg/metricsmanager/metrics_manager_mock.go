@@ -123,6 +123,7 @@ func (m *MetricsMock) ObserveSBOMScanDuration(_, _ string, _ time.Duration) {}
 func (m *MetricsMock) ReportSBOMScannerRestart()                            {}
 func (m *MetricsMock) SetSBOMScannerReady(_ bool)                           {}
 func (m *MetricsMock) ReportAlertSuppressed(_, _ string)                    {}
+func (m *MetricsMock) ReportDetectionOutcome(_ string, _ uint64)            {}
 func (m *MetricsMock) ReportSandboxPolicyExporterEvents(result string, delta uint64) {
 	m.SandboxPolicyCounter.Set("exporter/"+result, m.SandboxPolicyCounter.Get("exporter/"+result)+delta)
 }

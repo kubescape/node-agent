@@ -30,6 +30,7 @@ type RuleCreator interface {
 	GetAllRuleIDs() []string
 
 	// Dynamic rule management methods for CRD sync
+	SetDetectionCompiler(compile func([]typesv1.Rule))
 	SyncRules(newRules []typesv1.Rule)
 	RemoveRuleByID(id string) bool
 	UpdateRule(rule typesv1.Rule) bool
