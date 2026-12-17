@@ -397,8 +397,8 @@ func GetExecArgsFromEvent(event ExecEvent) []string {
 	return []string{}
 }
 
-// protoNumToString converts a protocol number to its string representation
-func protoNumToString(protoNum uint16) string {
+// ProtoNumToString converts a protocol number to its string representation
+func ProtoNumToString(protoNum uint16) string {
 	switch protoNum {
 	case 6:
 		return "TCP"

@@ -1,4 +1,4 @@
-package utils
+package datasourceevent
 
 import (
 	"os"
@@ -7,6 +7,7 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	"github.com/kubescape/go-logger"
+	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -67,7 +68,7 @@ func newExecEvent(t *testing.T, f ttyFields) *DatasourceEvent {
 	return &DatasourceEvent{
 		Data:       data,
 		Datasource: ds,
-		EventType:  ExecveEventType,
+		EventType:  utils.ExecveEventType,
 	}
 }
 
@@ -99,7 +100,7 @@ func TestDatasourceEventFieldPresent(t *testing.T) {
 	require.False(t, none.FieldPresent("tty_major"))
 
 	// Defensive: a nil datasource must not panic.
-	empty := &DatasourceEvent{EventType: ExecveEventType}
+	empty := &DatasourceEvent{EventType: utils.ExecveEventType}
 	require.False(t, empty.FieldPresent("tty"))
 
 	// Defensive: a nil receiver must not panic either.
@@ -108,12 +109,12 @@ func TestDatasourceEventFieldPresent(t *testing.T) {
 }
 
 func TestStructEventFieldPresent(t *testing.T) {
-	set := &StructEvent{EventType: ExecveEventType, TTY: i32(3), TTYMajor: u32(136), TTYMinor: u32(3)}
+	set := &utils.StructEvent{EventType: utils.ExecveEventType, TTY: i32(3), TTYMajor: u32(136), TTYMinor: u32(3)}
 	require.True(t, set.FieldPresent("tty"))
 	require.True(t, set.FieldPresent("tty_major"))
 	require.True(t, set.FieldPresent("tty_minor"))
 
-	unset := &StructEvent{EventType: ExecveEventType}
+	unset := &utils.StructEvent{EventType: utils.ExecveEventType}
 	require.False(t, unset.FieldPresent("tty"))
 	require.False(t, unset.FieldPresent("tty_major"))
 	require.False(t, unset.FieldPresent("tty_minor"))
@@ -177,21 +178,21 @@ func TestDatasourceEventTTYGetters(t *testing.T) {
 }
 
 func TestStructEventTTYGetters(t *testing.T) {
-	phase1 := &StructEvent{EventType: ExecveEventType, TTY: i32(3)}
+	phase1 := &utils.StructEvent{EventType: utils.ExecveEventType, TTY: i32(3)}
 	require.Equal(t, int32(3), phase1.GetTTY())
 	require.True(t, phase1.GetHasTTY())
 
-	phase1Zero := &StructEvent{EventType: ExecveEventType, TTY: i32(0)}
+	phase1Zero := &utils.StructEvent{EventType: utils.ExecveEventType, TTY: i32(0)}
 	require.False(t, phase1Zero.GetHasTTY())
 
-	phase2 := &StructEvent{EventType: ExecveEventType, TTY: i32(0), TTYMajor: u32(136), TTYMinor: u32(0)}
+	phase2 := &utils.StructEvent{EventType: utils.ExecveEventType, TTY: i32(0), TTYMajor: u32(136), TTYMinor: u32(0)}
 	require.Equal(t, uint32(136), phase2.GetTTYMajor())
 	require.True(t, phase2.GetHasTTY())
 
-	majorZeroWins := &StructEvent{EventType: ExecveEventType, TTY: i32(5), TTYMajor: u32(0), TTYMinor: u32(0)}
+	majorZeroWins := &utils.StructEvent{EventType: utils.ExecveEventType, TTY: i32(5), TTYMajor: u32(0), TTYMinor: u32(0)}
 	require.False(t, majorZeroWins.GetHasTTY(), "TTYMajor present and 0 must win over a nonzero TTY index")
 
-	unset := &StructEvent{EventType: ExecveEventType}
+	unset := &utils.StructEvent{EventType: utils.ExecveEventType}
 	require.Equal(t, int32(0), unset.GetTTY())
 	require.False(t, unset.GetHasTTY())
 }
@@ -309,7 +310,7 @@ func TestTTYGettersUseTheirOwnDatasource(t *testing.T) {
 		require.NoError(t, ttyAcc.PutInt32(data, tty))
 
 		// Same EventType for both, which is what makes them share fieldCaches.
-		return &DatasourceEvent{Data: data, Datasource: ds, EventType: ExecveEventType}
+		return &DatasourceEvent{Data: data, Datasource: ds, EventType: utils.ExecveEventType}
 	}
 
 	wide := newAt(t, "exec-wide", 3, 7)

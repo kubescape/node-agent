@@ -16,13 +16,13 @@ import (
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	servicediscoveryv3 "github.com/kubescape/backend/pkg/servicediscovery/v3"
 	"github.com/kubescape/go-logger"
-	"github.com/kubescape/node-agent/pkg/exporters"
+	"github.com/kubescape/node-agent/pkg/exporters/exporterconfig"
 	"github.com/kubescape/node-agent/pkg/gvisor"
-	"github.com/kubescape/node-agent/pkg/hostfimsensor/v1"
+	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	processtreecreator "github.com/kubescape/node-agent/pkg/processtree/config"
 	"github.com/kubescape/node-agent/pkg/rulemanager/cel/libraries/cache"
 	"github.com/kubescape/node-agent/pkg/rulemanager/rulecooldown"
-	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway/proxyallow"
 	"github.com/spf13/viper"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
@@ -161,7 +161,7 @@ type Config struct {
 	ExcludeLabels                  map[string][]string                  `mapstructure:"excludeLabels"`
 	ExcludeNamespaces              []string                             `mapstructure:"excludeNamespaces"`
 	ExitCleanup                    processtreecreator.ExitCleanupConfig `mapstructure:"exitCleanup"`
-	Exporters                      exporters.ExportersConfig            `mapstructure:"exporters"`
+	Exporters                      exporterconfig.ExportersConfig       `mapstructure:"exporters"`
 	FIM                            FIMConfig                            `mapstructure:"fim"`
 	IgnoreRuleBindings             bool                                 `mapstructure:"ignoreRuleBindings"`
 	IncludeNamespaces              []string                             `mapstructure:"includeNamespaces"`
@@ -233,11 +233,11 @@ type FIMDirectoryConfig struct {
 
 // FIMExportersConfig defines which exporters to use for FIM events
 type FIMExportersConfig struct {
-	StdoutExporter           *bool                         `mapstructure:"stdoutExporter"`
-	HTTPExporterConfig       *exporters.HTTPExporterConfig `mapstructure:"httpExporterConfig"`
-	SyslogExporter           string                        `mapstructure:"syslogExporterURL"`
-	CsvFimExporterPath       string                        `mapstructure:"CsvFimExporterPath"`
-	AlertManagerExporterUrls []string                      `mapstructure:"alertManagerExporterUrls"`
+	StdoutExporter           *bool                              `mapstructure:"stdoutExporter"`
+	HTTPExporterConfig       *exporterconfig.HTTPExporterConfig `mapstructure:"httpExporterConfig"`
+	SyslogExporter           string                             `mapstructure:"syslogExporterURL"`
+	CsvFimExporterPath       string                             `mapstructure:"CsvFimExporterPath"`
+	AlertManagerExporterUrls []string                           `mapstructure:"alertManagerExporterUrls"`
 }
 
 // SandboxPolicyEngineConfig holds the sandbox policy engine keys. The
@@ -365,7 +365,7 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 		return fmt.Errorf("sandboxPolicyGatewayProxyPodSelector must be a label selector with a key=value or key in (...) term, got %q", g.ProxyPodSelector)
 	}
 	for _, d := range g.ProxyAllowedDestinations {
-		if _, err := httpgateway.ParseProxyAllow(d); err != nil {
+		if _, err := proxyallow.ParseProxyAllow(d); err != nil {
 			return fmt.Errorf("sandboxPolicyGatewayProxyAllowedDestinations: %w", err)
 		}
 	}
@@ -822,8 +822,8 @@ func (c *FIMConfig) GetFIMPathConfigs() []hostfimsensor.HostFimPathConfig {
 }
 
 // GetFIMExportersConfig returns the exporters configuration for FIM
-func (c *FIMConfig) GetFIMExportersConfig() exporters.ExportersConfig {
-	return exporters.ExportersConfig{
+func (c *FIMConfig) GetFIMExportersConfig() exporterconfig.ExportersConfig {
+	return exporterconfig.ExportersConfig{
 		StdoutExporter:           c.Exporters.StdoutExporter,
 		HTTPExporterConfig:       c.Exporters.HTTPExporterConfig,
 		SyslogExporter:           c.Exporters.SyslogExporter,

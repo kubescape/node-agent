@@ -16,6 +16,7 @@ import (
 	orasoci "oras.land/oras-go/v2/content/oci"
 
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 )
 
 const (
@@ -104,7 +105,7 @@ func (bt *BpfTracer) eventOperator() operators.DataOperator {
 		simple.OnInit(func(gadgetCtx operators.GadgetContext) error {
 			for _, d := range gadgetCtx.GetDataSources() {
 				err := d.Subscribe(func(source datasource.DataSource, data datasource.Data) error {
-					bt.callback(&utils.DatasourceEvent{Datasource: d, Data: source.DeepCopy(data), EventType: utils.BpfEventType})
+					bt.callback(&datasourceevent.DatasourceEvent{Datasource: d, Data: source.DeepCopy(data), EventType: utils.BpfEventType})
 					return nil
 				}, opPriority)
 				if err != nil {

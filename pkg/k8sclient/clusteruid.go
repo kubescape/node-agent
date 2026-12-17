@@ -1,4 +1,4 @@
-package utils
+package k8sclient
 
 import (
 	"context"

@@ -1,4 +1,4 @@
-package otelsetup
+package otelapi
 
 import (
 	"context"

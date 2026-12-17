@@ -17,6 +17,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/dns/dnsmessage"
@@ -73,7 +74,7 @@ func newDNSPacket(t *testing.T) *dnsPacket {
 	return p
 }
 
-func (p *dnsPacket) set(t *testing.T, response bool, name string, num int32, addrs string, ttl uint32) *utils.DatasourceEvent {
+func (p *dnsPacket) set(t *testing.T, response bool, name string, num int32, addrs string, ttl uint32) *datasourceevent.DatasourceEvent {
 	t.Helper()
 	require.NoError(t, p.qr.PutBool(p.data, response))
 	require.NoError(t, p.name.PutString(p.data, name))
@@ -95,7 +96,7 @@ func (p *dnsPacket) set(t *testing.T, response bool, name string, num int32, add
 	require.NoError(t, p.netns.PutUint64(p.data, 4026532001))
 	require.NoError(t, p.nsv.PutUint8(p.data, 4))
 	require.NoError(t, p.nsv4.PutUint32(p.data, 0x0a00600a)) // 10.96.0.10, as the gadget stores it
-	return &utils.DatasourceEvent{Datasource: p.ds, Data: p.data, EventType: utils.DnsEventType}
+	return &datasourceevent.DatasourceEvent{Datasource: p.ds, Data: p.data, EventType: utils.DnsEventType}
 }
 
 func TestDNSAnswerHook(t *testing.T) {
@@ -140,7 +141,7 @@ func TestDNSAnswerHookIgnoresTheSharedAccessorCache(t *testing.T) {
 	defer other.Release(od)
 	require.NoError(t, otherName.PutString(od, "other.example."))
 	for _, et := range []utils.EventType{utils.DnsEventType, utils.DnsGatewayEventType} {
-		_ = (&utils.DatasourceEvent{Datasource: other, Data: od, EventType: et}).GetDNSName()
+		_ = (&datasourceevent.DatasourceEvent{Datasource: other, Data: od, EventType: et}).GetDNSName()
 	}
 
 	p := newDNSPacket(t)

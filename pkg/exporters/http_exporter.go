@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kubescape/node-agent/pkg/exporters/exporterconfig"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	"github.com/kubescape/node-agent/pkg/malwaremanager"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
@@ -24,9 +25,8 @@ import (
 )
 
 const (
-	defaultTimeout         = 5 * time.Second
-	defaultMaxAlertsPerMin = 100
-	defaultMethod          = "POST"
+	defaultTimeout         = exporterconfig.DefaultTimeout
+	defaultMaxAlertsPerMin = exporterconfig.DefaultMaxAlertsPerMinute
 	alertsEndpoint         = "/v1/runtimealerts"
 	malwareRuleID          = "R3000"
 	apiVersion             = "kubescape.io/v1"
@@ -39,33 +39,11 @@ const (
 	AlertTypeLimitReached AlertType = "AlertLimitReached"
 )
 
-type HTTPKeyValues struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
-}
+// HTTPKeyValues is exporterconfig.HTTPKeyValues.
+type HTTPKeyValues = exporterconfig.HTTPKeyValues
 
-type HTTPExporterConfig struct {
-	URL         string          `json:"url"`
-	Path        *string         `json:"path,omitempty"`
-	QueryParams []HTTPKeyValues `json:"queryParams,omitempty"`
-	Headers     []HTTPKeyValues `json:"headers"`
-	// TokenFile is a projected service-account token. When set, it is sent as a
-	// bearer token to the exporter URL host on every synchronizer-bound post:
-	// runtime alerts, node profiles and network streams.
-	TokenFile          string `json:"tokenFile"`
-	TimeoutSeconds     int    `json:"timeoutSeconds"`
-	Method             string `json:"method"`
-	MaxAlertsPerMinute int    `json:"maxAlertsPerMinute"`
-	// Alert bulking configuration
-	EnableAlertBulking bool `json:"enableAlertBulking"`
-	BulkMaxAlerts      int  `json:"bulkMaxAlerts"`
-	BulkTimeoutSeconds int  `json:"bulkTimeoutSeconds"`
-	// Send queue configuration
-	BulkSendQueueSize    int `json:"bulkSendQueueSize"`    // Default: 1000
-	BulkMaxRetries       int `json:"bulkMaxRetries"`       // Default: 3
-	BulkRetryBaseDelayMs int `json:"bulkRetryBaseDelayMs"` // Default: 1000ms
-	BulkRetryMaxDelayMs  int `json:"bulkRetryMaxDelayMs"`  // Default: 30000ms
-}
+// HTTPExporterConfig is exporterconfig.HTTPExporterConfig.
+type HTTPExporterConfig = exporterconfig.HTTPExporterConfig
 
 type HTTPExporter struct {
 	config              HTTPExporterConfig
@@ -154,36 +132,6 @@ func NewHTTPExporter(config HTTPExporterConfig, clusterName, nodeName string, cl
 		exporter.ruleRetries = newRuleAlertRetryQueue(exporter)
 	}
 	return exporter, nil
-}
-
-func (config *HTTPExporterConfig) Validate() error {
-	if config.URL == "" {
-		return fmt.Errorf("URL is required")
-	}
-
-	if config.Method == "" {
-		config.Method = defaultMethod
-	} else if config.Method != "POST" && config.Method != "PUT" {
-		return fmt.Errorf("method must be POST or PUT")
-	}
-
-	if config.TimeoutSeconds == 0 {
-		config.TimeoutSeconds = int(defaultTimeout.Seconds())
-	}
-
-	if config.MaxAlertsPerMinute == 0 {
-		config.MaxAlertsPerMinute = defaultMaxAlertsPerMin
-	}
-
-	if config.Headers == nil {
-		config.Headers = []HTTPKeyValues{}
-	}
-
-	if config.QueryParams == nil {
-		config.QueryParams = []HTTPKeyValues{}
-	}
-
-	return nil
 }
 
 // SendRuleAlert implements the Exporter interface

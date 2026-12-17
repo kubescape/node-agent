@@ -10,6 +10,7 @@ import (
 
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/syscalls"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	"github.com/stretchr/testify/require"
 )
 
@@ -53,7 +54,7 @@ func TestSyscallTracerConcurrentBatchReproduction(t *testing.T) {
 			reports <- batch{container, slices.Clone(names)}
 		},
 		eventCallback: func(event utils.K8sEvent, container string, _ uint32) {
-			copied := event.(*utils.DatasourceEvent)
+			copied := event.(*datasourceevent.DatasourceEvent)
 			defer copied.Release()
 			mu.Lock()
 			defer mu.Unlock()
@@ -104,7 +105,7 @@ func TestSyscallTracerConcurrentBatchReproduction(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, fields.containerIDAcc.PutString(data, container))
 				require.NoError(t, fields.syscallsAcc.PutBytes(data, bitmap))
-				event := &utils.DatasourceEvent{Data: data, Datasource: fields.ds, EventType: utils.SyscallEventType}
+				event := &datasourceevent.DatasourceEvent{Data: data, Datasource: fields.ds, EventType: utils.SyscallEventType}
 				callbacks.Add(1)
 				go func() {
 					defer callbacks.Done()

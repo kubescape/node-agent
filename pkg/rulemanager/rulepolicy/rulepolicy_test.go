@@ -1,4 +1,4 @@
-package rulemanager
+package rulepolicy
 
 import (
 	"testing"

@@ -3,6 +3,8 @@ package exporters
 import (
 	"os"
 
+	"github.com/kubescape/node-agent/pkg/exporters/exporterconfig"
+
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	"github.com/kubescape/node-agent/pkg/malwaremanager"
@@ -13,15 +15,8 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 )
 
-type ExportersConfig struct {
-	StdoutExporter           *bool               `mapstructure:"stdoutExporter"`
-	HTTPExporterConfig       *HTTPExporterConfig `mapstructure:"httpExporterConfig"`
-	SyslogExporter           string              `mapstructure:"syslogExporterURL"`
-	CsvRuleExporterPath      string              `mapstructure:"CsvRuleExporterPath"`
-	CsvMalwareExporterPath   string              `mapstructure:"CsvMalwareExporterPath"`
-	CsvFimExporterPath       string              `mapstructure:"CsvFimExporterPath"`
-	AlertManagerExporterUrls []string            `mapstructure:"alertManagerExporterUrls"`
-}
+// ExportersConfig is exporterconfig.ExportersConfig.
+type ExportersConfig = exporterconfig.ExportersConfig
 
 // This file will contain the single point of contact for all exporters,
 // it will be used by the engine to send alerts to all exporters.

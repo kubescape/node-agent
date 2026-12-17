@@ -11,6 +11,7 @@ import (
 	"time"
 
 	eventtypes "github.com/inspektor-gadget/inspektor-gadget/pkg/types"
+	"github.com/kubescape/node-agent/pkg/containerwatcher/v2/tracers/httphelpers"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/consts"
 )
@@ -32,13 +33,8 @@ func putBufioReader(br *bufio.Reader) {
 	bufioReaderPool.Put(br)
 }
 
-var ConsistentHeaders = []string{
-	"Accept-Encoding",
-	"Accept-Language",
-	"Connection",
-	"Host",
-	"Upgrade-Insecure-Requests",
-}
+// ConsistentHeaders is httphelpers.ConsistentHeaders.
+var ConsistentHeaders = httphelpers.ConsistentHeaders
 
 func CreateEventFromRequest(bpfEvent utils.HttpRawEvent) (utils.HttpEvent, error) {
 	request, err := ParseHttpRequest(GetValidBuf(bpfEvent))
@@ -54,21 +50,9 @@ func CreateEventFromRequest(bpfEvent utils.HttpRawEvent) (utils.HttpEvent, error
 	return bpfEvent.MakeHttpEvent(request, direction), nil
 }
 
+// ExtractConsistentHeaders forwards to httphelpers.ExtractConsistentHeaders.
 func ExtractConsistentHeaders(headers http.Header) map[string][]string {
-	result := make(map[string][]string)
-	for _, header := range ConsistentHeaders {
-		if value, ok := headers[header]; ok {
-			switch typedValue := any(value).(type) {
-			case []string:
-				result[header] = typedValue
-			case string:
-				result[header] = []string{typedValue}
-			default:
-				result[header] = []string{fmt.Sprint(typedValue)}
-			}
-		}
-	}
-	return result
+	return httphelpers.ExtractConsistentHeaders(headers)
 }
 
 func GetPacketDirection(syscall string) (consts.NetworkDirection, error) {
@@ -181,12 +165,9 @@ func FromCString(in []byte) []byte {
 
 // GetValidBuf returns only the valid portion of the BPF event buffer.
 // It uses buf_len set by the gadget to determine the actual data length.
+// GetValidBuf forwards to httphelpers.GetValidBuf.
 func GetValidBuf(event utils.HttpRawEvent) []byte {
-	buf := event.GetBuf()
-	if n := event.GetBufLen(); n > 0 && int(n) <= len(buf) {
-		return buf[:n]
-	}
-	return buf
+	return httphelpers.GetValidBuf(event)
 }
 
 func ToTime(t eventtypes.Time) time.Time {
