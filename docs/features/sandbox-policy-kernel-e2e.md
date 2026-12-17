@@ -32,6 +32,13 @@ contract, hold controller, fork after flip, retired retry and
 `TestExecFenceSwitchKernel` cases, one slot recycle round (Strict) and the
 soak for 2 minutes. `TestExecRefusalControllerE2EKernel` was not run again.
 
+With the same IG on four EKS AL2023 nodes (6.12.120 and 6.18.65, amd64 and
+arm64), three rounds of the tests above and a 2 minute soak with
+`IG_EXEC_E2E_SOAK_STRICT=1` passed on every node. The 1 hour soak passed on
+both arm64 nodes. On amd64 it passed on 6.12.113 and 6.18.56 in a local 4 vCPU
+VM, one run each, after the soak stopped keeping every cycle's verdicts; it was
+not run again on EKS amd64.
+
 ## Guest
 
 1. A VM (4 vCPU, 8 GB) with `bpf` in `/sys/kernel/security/lsm`. If missing,

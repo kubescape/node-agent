@@ -805,7 +805,7 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 			require.NoError(t, health.FailClosedErr, "fail-closed witness baseline")
 			failClosed0 = &health.FailClosed
 		}
-		mark := h.verdicts.count()
+		h.verdicts.reset()
 		start := time.Now()
 		for _, pod := range pods {
 			require.NoError(t, e2eSend(ctx, pod.PID, fmt.Sprintf("births %d %s", loops, sleep)))
@@ -843,10 +843,14 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 		perPod := make([]births, len(pods))
 		for i, pod := range pods {
 			var b births
-			require.Eventually(t, func() bool {
+			if !waitFor(10*time.Second, func() bool {
 				b, err = readBirths(pod, loops)
 				return err == nil && b.stopped == loops
-			}, 10*time.Second, 50*time.Millisecond, "cycle %d: births loops stop", cycle)
+			}) {
+				// A refused fork ends the loop's shell: name the refusal class.
+				health := h.engine.Health()
+				t.Fatalf("cycle %d pod %d: births loops did not stop (%+v, %v); fail-closed %+v (err %v)", cycle, i+1, b, err, health.FailClosed, health.FailClosedErr)
+			}
 			perPod[i] = b
 			sum.turns += b.turns
 			sum.failed += b.failed
@@ -871,7 +875,7 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 			var d1, w2, d3, other int
 			ok := waitFor(10*time.Second, func() bool {
 				d1, w2, d3, other = 0, 0, 0, 0
-				for _, v := range h.verdicts.since(mark) {
+				for _, v := range h.verdicts.since(0) {
 					if v.TargetPath != "/tmp/x/true" || v.CgroupID != pod.CgroupID {
 						continue
 					}
