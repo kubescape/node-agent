@@ -21,7 +21,7 @@ const (
 // observable counters, read at each collection:
 //
 //   - node_agent.ebpf.drop_count.total: the count EbpfEventsDroppedAsOf returns
-//     (kernel buffer loss, ordered_queue_full, worker_channel_full and samples
+//     (kernel buffer loss, subscriber queue drops, ordered_queue_full, worker_channel_full and samples
 //     carried on events), the number the CI job drop rule compares;
 //   - node_agent.ebpf.lost_samples.total: the kernel buffer loss alone.
 //
@@ -30,7 +30,7 @@ const (
 // registration when the watcher stops.
 func (cw *ContainerWatcher) registerDropCountMetrics(meter metric.Meter) (metric.Registration, error) {
 	dropCount, err := meter.Int64ObservableCounter(dropCountMetricName,
-		metric.WithDescription("Node-wide eBPF events lost since the agent started: kernel ring and perf buffer loss, ordered_queue_full, worker_channel_full and samples carried on events (EbpfEventsDroppedAsOf)"),
+		metric.WithDescription("Node-wide eBPF events lost since the agent started: kernel ring and perf buffer loss, subscriber queue drops, ordered_queue_full, worker_channel_full and samples carried on events (EbpfEventsDroppedAsOf)"),
 	)
 	if err != nil {
 		return nil, err

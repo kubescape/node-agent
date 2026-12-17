@@ -4,11 +4,9 @@ import (
 	"context"
 	"strconv"
 
-	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	gadgetcontext "github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-context"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
 	ocihandler "github.com/inspektor-gadget/inspektor-gadget/pkg/operators/oci-handler"
-	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/simple"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -27,6 +25,7 @@ var _ containerwatcher.TracerInterface = (*OpenTracer)(nil)
 
 // OpenTracer implements TracerInterface for open events
 type OpenTracer struct {
+	handoff            *SubscriberHandoff
 	cfg                config.Config
 	eventCallback      containerwatcher.ResultCallback
 	gadgetCtx          *gadgetcontext.GadgetContext
@@ -105,20 +104,9 @@ func (ot *OpenTracer) IsEnabled(cfg config.Config) bool {
 }
 
 func (ot *OpenTracer) eventOperator() operators.DataOperator {
-	return simple.New(string(utils.OpenEventType),
-		simple.OnInit(func(gadgetCtx operators.GadgetContext) error {
-			for _, d := range gadgetCtx.GetDataSources() {
-				err := d.Subscribe(func(source datasource.DataSource, data datasource.Data) error {
-					ot.callback(&utils.DatasourceEvent{Datasource: d, Data: source.DeepCopy(data), EventType: utils.OpenEventType, FullPathTracing: ot.cfg.EnableFullPathTracing})
-					return nil
-				}, opPriority)
-				if err != nil {
-					return err
-				}
-			}
-			return nil
-		}), simple.WithPriority(opPriority),
-	)
+	return subscriberOperator(ot.handoff, utils.OpenEventType, ot.cfg.EnableFullPathTracing, func(event *utils.DatasourceEvent) {
+		ot.callback(event)
+	})
 }
 
 // callback handles open events from the tracer
@@ -127,17 +115,21 @@ func (ot *OpenTracer) callback(event utils.OpenEvent) {
 	if errorRaw > -1 {
 		// Handle the event with syscall enrichment
 		ot.handleEvent(event, []uint64{SYS_OPEN, SYS_OPENAT})
+		return
 	}
+	event.Release()
 }
 
 // handleEvent processes the event with syscall enrichment
 func (ot *OpenTracer) handleEvent(event utils.OpenEvent, syscalls []uint64) {
-	if ot.eventCallback != nil {
-		containerID := event.GetContainerID()
-		processID := event.GetPID()
-
-		enrichEvent(ot.thirdPartyEnricher, event, syscalls, ot.eventCallback, containerID, processID)
+	if ot.eventCallback == nil {
+		event.Release()
+		return
 	}
+	containerID := event.GetContainerID()
+	processID := event.GetPID()
+
+	enrichEvent(ot.thirdPartyEnricher, event, syscalls, ot.eventCallback, containerID, processID)
 }
 
 // openGadgetParams returns the trace_open gadget parameters. A non-zero
