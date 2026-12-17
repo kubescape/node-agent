@@ -5,8 +5,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/kubescape/go-logger"
-	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/utils"
 )
 
@@ -19,17 +17,19 @@ type EventEntry struct {
 }
 
 // DroppedEvents is the number of events of one type dropped for one container
-// because the queue was full. ContainerID may be empty for events that cannot
+// at one queue stage. ContainerID may be empty for events that cannot
 // be attributed to a container.
 type DroppedEvents struct {
 	EventType   utils.EventType
 	ContainerID string
 	Count       int64
+	Reason      string
 }
 
 type droppedKey struct {
 	eventType   utils.EventType
 	containerID string
+	reason      string
 }
 
 type OrderedEventQueue struct {
@@ -37,14 +37,15 @@ type OrderedEventQueue struct {
 	eventQueue     []EventEntry
 	mutex          sync.Mutex
 	fullQueueAlert chan struct{}
-	// dropped is guarded by mutex. It is bounded by the number of distinct
-	// (event type, container) pairs seen between two DrainDropped calls.
+	// A subscriber rejecting a copy must never queue behind PopBatch.
+	dropMu sync.Mutex
+	// One counter per (event type, container, reason) between drains.
 	dropped map[droppedKey]int64
-	// droppedTotal counts every overflow drop at the moment it happens. Unlike
+	// droppedTotal counts every queue drop at the moment it happens. Unlike
 	// dropped, it is never drained, so a read right after an overflow sees it.
 	droppedTotal atomic.Uint64
 	// carriedLostTotal counts the samples lost before the events handed to
-	// AddEventDirect (profile_drop, see lostSamples), at the moment the event
+	// either queue (profile_drop, see lostSamples), at the moment the event
 	// arrives, before it can be queued, dropped or filtered.
 	carriedLostTotal atomic.Uint64
 }
@@ -70,28 +71,14 @@ func (oeq *OrderedEventQueue) AddEventDirect(eventType utils.EventType, event ut
 	}
 	oeq.mutex.Lock()
 	if len(oeq.eventQueue) >= oeq.maxBufferSize {
-		queueSize := len(oeq.eventQueue)
-		// Only record the drop here; metrics and profile updates are applied
-		// from the processing loop via DrainDropped so this callback never
-		// waits on per-container locks.
-		if oeq.dropped == nil {
-			oeq.dropped = make(map[droppedKey]int64)
-		}
-		oeq.dropped[droppedKey{eventType: eventType, containerID: containerID}]++
-		oeq.droppedTotal.Add(1)
 		oeq.mutex.Unlock()
-
-		logger.L().Warning("Ordered event queue - Event queue full, dropping event to prevent OOM",
-			helpers.String("eventType", string(eventType)),
-			helpers.String("containerID", containerID),
-			helpers.Int("queueSize", queueSize),
-			helpers.Int("maxBufferSize", oeq.maxBufferSize))
-
+		oeq.recordDrop(eventType, containerID, "ordered_queue_full")
+		// Only draining a full heap can relieve this pressure. Subscriber
+		// drops are accounted on the normal ticker and at shutdown.
 		select {
 		case oeq.fullQueueAlert <- struct{}{}:
 		default:
 		}
-
 		event.Release()
 		return
 	}
@@ -110,19 +97,38 @@ func (oeq *OrderedEventQueue) AddEventDirect(eventType utils.EventType, event ut
 	oeq.mutex.Unlock()
 }
 
-// DroppedTotal returns the number of events dropped on overflow since the queue
-// was created. It is updated by AddEventDirect itself, so it does not wait for
-// DrainDropped, and DrainDropped does not reset it. Each dropped event counts
-// once; the samples it reports lost before it are in CarriedLostTotal.
+// RecordSubscriberDrop accounts for a copy that will never reach
+// AddEventDirect. The subscriber still owns the copy. Read its own
+// datasource directly so missing container metadata never logs a warning.
+func (oeq *OrderedEventQueue) RecordSubscriberDrop(event *utils.DatasourceEvent, reason string) {
+	if lost := event.LostSampleCount(); lost > 0 {
+		oeq.carriedLostTotal.Add(lost)
+	}
+	var containerID string
+	if field := event.Datasource.GetField("runtime.containerId"); field != nil {
+		containerID, _ = field.String(event.Data)
+	}
+	oeq.recordDrop(event.EventType, containerID, reason)
+}
+
+func (oeq *OrderedEventQueue) recordDrop(kind utils.EventType, containerID, reason string) {
+	oeq.droppedTotal.Add(1)
+	oeq.dropMu.Lock()
+	if oeq.dropped == nil {
+		oeq.dropped = make(map[droppedKey]int64)
+	}
+	oeq.dropped[droppedKey{eventType: kind, containerID: containerID, reason: reason}]++
+	oeq.dropMu.Unlock()
+}
+
+// DroppedTotal counts rejected copies at either queue before DrainDropped.
+// Each copy counts once. Samples reported lost before it are in CarriedLostTotal.
 func (oeq *OrderedEventQueue) DroppedTotal() uint64 {
 	return oeq.droppedTotal.Load()
 }
 
-// CarriedLostTotal returns the number of samples the events handed to
-// AddEventDirect reported lost before them (see lostSamples), since the queue
-// was created. They are counted when AddEventDirect receives the event,
-// whether the event is then queued, dropped on overflow, dropped by the
-// worker channel or filtered out by ProcessEvent.
+// CarriedLostTotal counts samples reported lost before events received by
+// AddEventDirect or rejected at the subscriber (see lostSamples).
 func (oeq *OrderedEventQueue) CarriedLostTotal() uint64 {
 	return oeq.carriedLostTotal.Load()
 }
@@ -130,13 +136,14 @@ func (oeq *OrderedEventQueue) CarriedLostTotal() uint64 {
 // DrainDropped appends the drops recorded since the previous call to dst[:0]
 // and resets the counters.
 func (oeq *OrderedEventQueue) DrainDropped(dst []DroppedEvents) []DroppedEvents {
-	oeq.mutex.Lock()
-	defer oeq.mutex.Unlock()
+	oeq.dropMu.Lock()
+	dropped := oeq.dropped
+	oeq.dropped = nil
+	oeq.dropMu.Unlock()
 
 	dst = dst[:0]
-	for key, count := range oeq.dropped {
-		dst = append(dst, DroppedEvents{EventType: key.eventType, ContainerID: key.containerID, Count: count})
-		delete(oeq.dropped, key)
+	for key, count := range dropped {
+		dst = append(dst, DroppedEvents{EventType: key.eventType, ContainerID: key.containerID, Reason: key.reason, Count: count})
 	}
 	return dst
 }

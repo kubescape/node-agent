@@ -80,6 +80,7 @@ type ContainerWatcher struct {
 
 	// New components
 	orderedEventQueue   *OrderedEventQueue
+	subscriberHandoff   *tracers.SubscriberHandoff
 	batchBuf            []EventEntry
 	droppedBuf          []DroppedEvents
 	eventHandlerFactory *EventHandlerFactory
@@ -397,6 +398,7 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	defer awaitCollectionReady(collectionReadyDone, collectionReadyDeadline)
 
 	if err := startTracing(ctx, collectionReadyDone, collectionReadyDeadline); err != nil {
+		cw.cancel()
 		return err
 	}
 
@@ -417,7 +419,10 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 // startTracingPipeline starts the event processing and the tracers; the eBPF
 // tracers wait for collectionReady until deadline (see OnCollectionReady).
 func (cw *ContainerWatcher) startTracingPipeline(ctx context.Context, collectionReady <-chan struct{}, deadline time.Time) error {
-	// Start ordered event queue BEFORE tracers
+	handoff, err := tracers.NewSubscriberHandoff(cw.ctx, cw.cfg.SubscriberQueue, cw.orderedEventQueue.RecordSubscriberDrop)
+	if err != nil {
+		return err
+	}
 
 	// Start event processing loop
 	cw.processingDone = make(chan struct{})
@@ -428,6 +433,7 @@ func (cw *ContainerWatcher) startTracingPipeline(ctx context.Context, collection
 
 	cw.gadgetRuntime = local.New()
 	if err := cw.gadgetRuntime.Init(nil); err != nil {
+		handoff.Close()
 		return fmt.Errorf("initializing gadget runtime: %w", err)
 	}
 
@@ -447,15 +453,18 @@ func (cw *ContainerWatcher) startTracingPipeline(ctx context.Context, collection
 		cw.gadgetRuntime,
 	)
 	tracerFactory.DNSAnswers = cw.dnsAnswers
+	tracerFactory.Handoff = handoff
 
 	// Initialize tracer manager
 	tracerManagerV2 := NewTracerManager(cw.cfg, tracerFactory)
 	tracerManagerV2.beforeEBPFTracers = collectionReady
 	tracerManagerV2.beforeEBPFTracersDeadline = deadline
 	if err := tracerManagerV2.StartAllTracers(ctx); err != nil {
+		handoff.Close()
 		return fmt.Errorf("starting tracer manager: %w", err)
 	}
 	cw.tracerManagerV2 = tracerManagerV2
+	cw.subscriberHandoff = handoff
 	return nil
 }
 
@@ -491,6 +500,7 @@ func (cw *ContainerWatcher) Stop() {
 	if cw.tracerManagerV2 != nil {
 		cw.tracerManagerV2.StopAllTracers()
 	}
+	cw.subscriberHandoff.Close()
 
 	// The processing loop has been cancelled and the tracers were asked to stop: apply
 	// whatever drops are pending. Tracer.Stop only cancels the gadget context and does not
@@ -674,10 +684,9 @@ func (cw *ContainerWatcher) workerPoolLoop() {
 //
 // The number adds up: samples the kernel ring or perf buffer lost (reported by
 // inspektor-gadget through ReportLostData into datasource.LostDataTotal),
-// ordered-queue overflow, worker-channel overflow and lost samples carried on
-// events (profile_drop). The last three are counted when the loss reaches
-// node-agent: profile_drop samples when the tracer hands the event to the
-// ordered queue, before it waits there or is dropped or filtered. asOf does not
+// subscriber and ordered queue drops, worker-channel overflow and samples
+// carried on events (profile_drop). Carried losses are recorded when the
+// ordered queue receives the event or the subscriber rejects it. asOf does not
 // cover profile_drop: an event that carries a loss from before asOf can still
 // be unread or on its way to the queue. Today no event carries one (the pinned
 // inspektor-gadget fork returns 0 from every Data.LostSampleCount, see
@@ -709,9 +718,8 @@ func (cw *ContainerWatcher) EbpfEventsDroppedAsOf() (uint64, time.Time) {
 	return n, asOf
 }
 
-// accountQueueDrops applies the drops recorded by the ordered queue's
-// producer-side overflow path: it updates the dropped-events metric and marks
-// each affected container's profile as partial.
+// accountQueueDrops exports subscriber and ordered queue drops and marks
+// each affected container's profile as partial once per drain.
 func (cw *ContainerWatcher) accountQueueDrops() {
 	cw.droppedBuf = cw.orderedEventQueue.DrainDropped(cw.droppedBuf)
 	if len(cw.droppedBuf) == 0 {
@@ -723,7 +731,7 @@ func (cw *ContainerWatcher) accountQueueDrops() {
 			d.Count,
 			metric.WithAttributes(
 				attribute.String("event_type", string(d.EventType)),
-				attribute.String("reason", "ordered_queue_full"),
+				attribute.String("reason", d.Reason),
 			),
 		)
 		if d.ContainerID == "" {

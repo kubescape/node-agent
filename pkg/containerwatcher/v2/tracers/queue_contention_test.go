@@ -2,7 +2,6 @@ package tracers_test
 
 import (
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,8 +13,8 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
-	"github.com/kubescape/go-logger"
-	"github.com/kubescape/go-logger/prettylogger"
+	"github.com/kubescape/node-agent/pkg/config"
+	watcher "github.com/kubescape/node-agent/pkg/containerwatcher"
 	containerwatcher "github.com/kubescape/node-agent/pkg/containerwatcher/v2"
 	"github.com/kubescape/node-agent/pkg/containerwatcher/v2/tracers"
 	"github.com/kubescape/node-agent/pkg/utils"
@@ -45,12 +44,8 @@ func (c replayContext) GetDataSources() map[string]datasource.DataSource {
 	return map[string]datasource.DataSource{"events": c.source}
 }
 
-func newReplaySource(t testing.TB, queue tracers.EventQueueInterface, id int) *replaySource {
+func newReplaySource(t testing.TB, queue tracers.EventQueueInterface, id int, kind utils.EventType, handoff *tracers.SubscriberHandoff, enricher watcher.TaskBasedEnricher) *replaySource {
 	t.Helper()
-	kind := utils.ExecveEventType
-	if id%2 != 0 {
-		kind = utils.OpenEventType
-	}
 	ds, err := datasource.New(datasource.TypeSingle, string(kind))
 	require.NoError(t, err)
 	field := func(name string, typ api.Kind) datasource.FieldAccessor {
@@ -76,7 +71,7 @@ func newReplaySource(t testing.TB, queue tracers.EventQueueInterface, id int) *r
 	require.NoError(t, comm.PutString(s.packet, "replay"))
 	require.NoError(t, ret.PutInt32(s.packet, 0))
 	require.NoError(t, payload.PutString(s.packet, strings.Repeat("x", 256)))
-	op := tracers.DirectOperatorForTest(kind, queue)
+	op := tracers.SubscriberOperatorForTest(kind, queue, handoff, enricher)
 	ctx := replayContext{source: s}
 	instance, err := op.InstantiateDataOperator(ctx, nil)
 	require.NoError(t, err)
@@ -103,6 +98,7 @@ const (
 )
 
 type queueReplay struct {
+	handoff  *tracers.SubscriberHandoff
 	queue    *containerwatcher.OrderedEventQueue
 	sources  []*replaySource
 	batch    []containerwatcher.EventEntry
@@ -115,7 +111,7 @@ type queueReplay struct {
 // Start each round with one full batch of older events. Both active modes
 // offer exactly one more batch and pop the same number of entries. A stalled
 // consumer starts at capacity and never drains during the timed replay.
-func newQueueReplay(t testing.TB, producers, batch int, mode drainMode) *queueReplay {
+func newQueueReplay(t testing.TB, producers, batch int, mode drainMode, transport string) *queueReplay {
 	t.Helper()
 	require.Zero(t, batch%producers)
 	require.Positive(t, batch)
@@ -131,10 +127,19 @@ func newQueueReplay(t testing.TB, producers, batch int, mode drainMode) *queueRe
 		epoch:   time.Now(),
 		starts:  make([]time.Duration, batch),
 	}
+	if transport != "direct" {
+		cfg := config.SubscriberQueueConfig{Mode: transport, Slots: 3 * batch, MaxBytes: 96 << 20}
+		var err error
+		r.handoff, err = tracers.NewSubscriberHandoff(t.Context(), cfg, r.queue.RecordSubscriberDrop)
+		require.NoError(t, err)
+		t.Cleanup(r.handoff.Close)
+	}
 	for i := range r.sources {
-		r.sources[i] = newReplaySource(t, r.queue, i)
+		kind := []utils.EventType{utils.ExecveEventType, utils.OpenEventType}[i%2]
+		r.sources[i] = newReplaySource(t, r.queue, i, kind, r.handoff, nil)
 	}
 	t.Cleanup(func() {
+		r.handoff.Close()
 		r.release()
 		for !r.queue.Empty() {
 			r.drain()
@@ -145,6 +150,7 @@ func newQueueReplay(t testing.TB, producers, batch int, mode drainMode) *queueRe
 		_, _, err := r.sources[i%producers].emit(uint64(i+1), r.epoch)
 		require.NoError(t, err)
 	}
+	r.handoff.FlushForTest(t)
 	require.Equal(t, batch, r.queue.Size())
 	return r
 }
@@ -192,6 +198,7 @@ func (r *queueReplay) round(t testing.TB, base int, samples []time.Duration) tim
 		begin, end = r.drain()
 	}
 	workers.Wait()
+	r.handoff.FlushForTest(t)
 	if r.mode == afterBurst {
 		begin, end = r.drain()
 	}
@@ -210,36 +217,6 @@ func (r *queueReplay) round(t testing.TB, base int, samples []time.Duration) tim
 	}
 	r.release()
 	return end - begin
-}
-
-// A full queue logs a warning on the subscriber goroutine. Keep that cost
-// visible in a separate run without printing thousands of warnings to CI.
-func overflowLogging(t testing.TB, warnings bool) {
-	t.Helper()
-	previous := logger.L().LoggerName()
-	if previous != prettylogger.LoggerName {
-		logger.InitLogger(prettylogger.LoggerName)
-		t.Cleanup(func() { logger.InitLogger(previous) })
-	}
-	log := logger.L()
-	level, writer := log.GetLevel(), log.GetWriter()
-	var out *os.File
-	t.Cleanup(func() {
-		log.SetWriter(writer)
-		if out != nil {
-			require.NoError(t, out.Close())
-		}
-		require.NoError(t, log.SetLevel(level))
-	})
-	if !warnings {
-		require.NoError(t, log.SetLevel("error"))
-		return
-	}
-	var err error
-	out, err = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	require.NoError(t, err)
-	log.SetWriter(out)
-	require.NoError(t, log.SetLevel("warning"))
 }
 
 func (r *queueReplay) check(t testing.TB, offered int) {
@@ -271,41 +248,40 @@ func (s *countedSource) Release(item any) {
 func TestSubscriberQueueReplay(t *testing.T) {
 	const batch = 64
 	for _, mode := range []drainMode{afterBurst, duringBurst, stalled} {
-		t.Run(string(mode), func(t *testing.T) {
-			if mode == stalled {
-				overflowLogging(t, false)
-			}
-			r := newQueueReplay(t, 4, batch, mode)
-			for _, source := range r.sources {
-				source.DataSource = &countedSource{DataSource: source.DataSource}
-			}
-			for i := range 3 {
-				r.round(t, (i+1)*batch, make([]time.Duration, batch))
-			}
-			r.check(t, 3*batch)
-			r.drain()
-			require.Len(t, r.batch, batch)
-			for i, event := range r.batch {
-				require.Equal(t, "container-"+strconv.Itoa(i%4), event.ContainerID)
-				require.Equal(t, uint32(i%4+1), event.ProcessID)
-				require.Equal(t, []utils.EventType{utils.ExecveEventType, utils.OpenEventType}[i%2], event.EventType)
-				if i > 0 {
-					require.True(t, event.Timestamp.After(r.batch[i-1].Timestamp))
+		for _, transport := range []string{"direct", "shared", "perTracer"} {
+			t.Run(string(mode)+"/"+transport, func(t *testing.T) {
+				r := newQueueReplay(t, 4, batch, mode, transport)
+				for _, source := range r.sources {
+					source.DataSource = &countedSource{DataSource: source.DataSource}
 				}
-				raw := event.Event.(*utils.DatasourceEvent)
-				ts, err := r.sources[i%4].timestamp.Uint64(raw.Data)
-				require.NoError(t, err)
-				want := i + 1
-				if mode != stalled {
-					want += 3 * batch
+				for i := range 3 {
+					r.round(t, (i+1)*batch, make([]time.Duration, batch))
 				}
-				require.Equal(t, uint64(want), ts, "a queued copy must survive input reuse")
-			}
-			r.release()
-			for _, source := range r.sources {
-				require.Equal(t, int64(4*batch/len(r.sources)), source.DataSource.(*countedSource).released.Load())
-			}
-		})
+				r.check(t, 3*batch)
+				r.drain()
+				require.Len(t, r.batch, batch)
+				for i, event := range r.batch {
+					require.Equal(t, "container-"+strconv.Itoa(i%4), event.ContainerID)
+					require.Equal(t, uint32(i%4+1), event.ProcessID)
+					require.Equal(t, []utils.EventType{utils.ExecveEventType, utils.OpenEventType}[i%2], event.EventType)
+					if i > 0 {
+						require.True(t, event.Timestamp.After(r.batch[i-1].Timestamp))
+					}
+					raw := event.Event.(*utils.DatasourceEvent)
+					ts, err := r.sources[i%4].timestamp.Uint64(raw.Data)
+					require.NoError(t, err)
+					want := i + 1
+					if mode != stalled {
+						want += 3 * batch
+					}
+					require.Equal(t, uint64(want), ts, "a queued copy must survive input reuse")
+				}
+				r.release()
+				for _, source := range r.sources {
+					require.Equal(t, int64(4*batch/len(r.sources)), source.DataSource.(*countedSource).released.Load())
+				}
+			})
+		}
 	}
 }
 
@@ -314,21 +290,28 @@ func BenchmarkSubscriberQueue(b *testing.B) {
 		for _, producers := range []int{1, 4} {
 			for _, mode := range []drainMode{afterBurst, duringBurst} {
 				b.Run(fmt.Sprintf("%s/producers=%d/batch=%d", mode, producers, batch), func(b *testing.B) {
-					benchmarkSubscriberQueue(b, producers, batch, mode)
+					benchmarkSubscriberQueue(b, producers, batch, mode, "direct")
 				})
 			}
 		}
 	}
-	for _, warnings := range []bool{false, true} {
-		b.Run(fmt.Sprintf("stalled/producers=4/batch=15000/warnings=%t", warnings), func(b *testing.B) {
-			overflowLogging(b, warnings)
-			benchmarkSubscriberQueue(b, 4, 15000, stalled)
-		})
+	b.Run("stalled/producers=4/batch=15000", func(b *testing.B) {
+		benchmarkSubscriberQueue(b, 4, 15000, stalled, "direct")
+	})
+}
+
+func BenchmarkSubscriberHandoff(b *testing.B) {
+	for _, batch := range []int{256, 15000} {
+		for _, transport := range []string{"direct", "shared", "perTracer"} {
+			b.Run(fmt.Sprintf("batch=%d/%s", batch, transport), func(b *testing.B) {
+				benchmarkSubscriberQueue(b, 4, batch, duringBurst, transport)
+			})
+		}
 	}
 }
 
-func benchmarkSubscriberQueue(b *testing.B, producers, batch int, mode drainMode) {
-	r := newQueueReplay(b, producers, batch, mode)
+func benchmarkSubscriberQueue(b *testing.B, producers, batch int, mode drainMode, transport string) {
+	r := newQueueReplay(b, producers, batch, mode, transport)
 	// Retain whole rounds. Keep the slowest callback from each so a
 	// single long wait per 15,000 events cannot disappear below p99.9.
 	const limit = 1 << 20

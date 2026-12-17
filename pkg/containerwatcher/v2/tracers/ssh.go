@@ -3,11 +3,9 @@ package tracers
 import (
 	"context"
 
-	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	gadgetcontext "github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-context"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
 	ocihandler "github.com/inspektor-gadget/inspektor-gadget/pkg/operators/oci-handler"
-	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/simple"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/socketenricher"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime"
 	"github.com/kubescape/go-logger"
@@ -27,6 +25,7 @@ var _ containerwatcher.TracerInterface = (*SSHTracer)(nil)
 
 // SSHTracer implements TracerInterface for events
 type SSHTracer struct {
+	handoff          *SubscriberHandoff
 	eventCallback    containerwatcher.ResultCallback
 	gadgetCtx        *gadgetcontext.GadgetContext
 	kubeManager      operators.DataOperator
@@ -104,29 +103,20 @@ func (st *SSHTracer) IsEnabled(cfg config.Config) bool {
 }
 
 func (st *SSHTracer) eventOperator() operators.DataOperator {
-	return simple.New(string(utils.SSHEventType),
-		simple.OnInit(func(gadgetCtx operators.GadgetContext) error {
-			for _, d := range gadgetCtx.GetDataSources() {
-				err := d.Subscribe(func(source datasource.DataSource, data datasource.Data) error {
-					st.callback(&utils.DatasourceEvent{Datasource: d, Data: source.DeepCopy(data), EventType: utils.SSHEventType})
-					return nil
-				}, opPriority)
-				if err != nil {
-					return err
-				}
-			}
-			return nil
-		}), simple.WithPriority(opPriority),
-	)
+	return subscriberOperator(st.handoff, utils.SSHEventType, false, func(event *utils.DatasourceEvent) {
+		st.callback(event)
+	})
 }
 
 // callback handles events from the tracer
 func (st *SSHTracer) callback(event utils.SshEvent) {
-	if st.eventCallback != nil {
-		// Extract container ID and process ID from the SSH event
-		containerID := event.GetContainerID()
-		processID := event.GetPID()
-
-		st.eventCallback(event, containerID, processID)
+	if st.eventCallback == nil {
+		event.Release()
+		return
 	}
+	// Extract container ID and process ID from the SSH event
+	containerID := event.GetContainerID()
+	processID := event.GetPID()
+
+	st.eventCallback(event, containerID, processID)
 }

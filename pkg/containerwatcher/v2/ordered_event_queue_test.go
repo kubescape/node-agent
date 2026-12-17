@@ -247,9 +247,9 @@ func TestOrderedEventQueue_DrainDropped(t *testing.T) {
 
 	got := queue.DrainDropped(nil)
 	assert.ElementsMatch(t, []DroppedEvents{
-		{EventType: utils.ExecveEventType, ContainerID: "c1", Count: 3},
-		{EventType: utils.OpenEventType, ContainerID: "c1", Count: 1},
-		{EventType: utils.ExecveEventType, ContainerID: "", Count: 1},
+		{EventType: utils.ExecveEventType, ContainerID: "c1", Reason: "ordered_queue_full", Count: 3},
+		{EventType: utils.OpenEventType, ContainerID: "c1", Reason: "ordered_queue_full", Count: 1},
+		{EventType: utils.ExecveEventType, ContainerID: "", Reason: "ordered_queue_full", Count: 1},
 	}, got)
 
 	// Drain resets the counters, so drops are never reported twice.

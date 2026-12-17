@@ -179,6 +179,7 @@ type Config struct {
 	NodeName                       string                               `mapstructure:"nodeName"`
 	NodeProfileInterval            time.Duration                        `mapstructure:"nodeProfileInterval"`
 	OpenEventsBufferBytes          int64                                `mapstructure:"openEventsBufferBytes"`
+	SubscriberQueue                SubscriberQueueConfig                `mapstructure:"subscriberQueue"`
 	OrderedEventQueue              OrderedEventQueueConfig              `mapstructure:"orderedEventQueue"`
 	PodName                        string                               `mapstructure:"podName"`
 	ProcfsPidScanInterval          time.Duration                        `mapstructure:"procfsPidScanInterval"`
@@ -794,6 +795,14 @@ func LoadServiceURLs(apiURL string) (schema.IBackendServices, error) {
 	case <-time.After(serviceDiscoveryTimeout):
 		return nil, fmt.Errorf("service discovery timed out after %s", serviceDiscoveryTimeout)
 	}
+}
+
+// SubscriberQueueConfig controls the experimental exec, open and SSH handoff.
+// The zero value keeps the direct path. Both limits are totals across tracers.
+type SubscriberQueueConfig struct {
+	Mode     string `mapstructure:"mode"`
+	Slots    int    `mapstructure:"slots"`
+	MaxBytes int64  `mapstructure:"maxBytes"`
 }
 
 type OrderedEventQueueConfig struct {

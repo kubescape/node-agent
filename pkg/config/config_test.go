@@ -1151,3 +1151,14 @@ func TestSandboxPolicyStartGateExemptionAnnotation(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfig_SubscriberQueue(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	dir := t.TempDir()
+	data := `{"subscriberQueue":{"mode":"perTracer","slots":60,"maxBytes":16777216}}`
+	require.NoError(t, os.WriteFile(dir+"/config.json", []byte(data), 0o600))
+	cfg, err := LoadConfigOptional(dir, false)
+	require.NoError(t, err)
+	require.Equal(t, SubscriberQueueConfig{Mode: "perTracer", Slots: 60, MaxBytes: 16777216}, cfg.SubscriberQueue)
+}

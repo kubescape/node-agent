@@ -3,11 +3,9 @@ package tracers
 import (
 	"context"
 
-	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	gadgetcontext "github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-context"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
 	ocihandler "github.com/inspektor-gadget/inspektor-gadget/pkg/operators/oci-handler"
-	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/simple"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -26,6 +24,7 @@ var _ containerwatcher.TracerInterface = (*ExecTracer)(nil)
 
 // ExecTracer implements TracerInterface for events
 type ExecTracer struct {
+	handoff            *SubscriberHandoff
 	eventCallback      containerwatcher.ResultCallback
 	gadgetCtx          *gadgetcontext.GadgetContext
 	kubeManager        operators.DataOperator
@@ -106,20 +105,9 @@ func (et *ExecTracer) IsEnabled(cfg config.Config) bool {
 }
 
 func (et *ExecTracer) eventOperator() operators.DataOperator {
-	return simple.New(string(utils.ExecveEventType),
-		simple.OnInit(func(gadgetCtx operators.GadgetContext) error {
-			for _, d := range gadgetCtx.GetDataSources() {
-				err := d.Subscribe(func(source datasource.DataSource, data datasource.Data) error {
-					et.callback(&utils.DatasourceEvent{Datasource: d, Data: source.DeepCopy(data), EventType: utils.ExecveEventType})
-					return nil
-				}, opPriority)
-				if err != nil {
-					return err
-				}
-			}
-			return nil
-		}), simple.WithPriority(opPriority),
-	)
+	return subscriberOperator(et.handoff, utils.ExecveEventType, false, func(event *utils.DatasourceEvent) {
+		et.callback(event)
+	})
 }
 
 // callback handles events from the tracer
@@ -128,15 +116,19 @@ func (et *ExecTracer) callback(event utils.ExecEvent) {
 	if retVal > -1 && event.GetComm() != "" {
 		// Handle the event with syscall enrichment
 		et.handleEvent(event, []uint64{SYS_FORK})
+		return
 	}
+	event.Release()
 }
 
 // handleEvent processes the event with syscall enrichment
 func (et *ExecTracer) handleEvent(event utils.ExecEvent, syscalls []uint64) {
-	if et.eventCallback != nil {
-		containerID := event.GetContainerID()
-		processID := event.GetPID()
-
-		enrichEvent(et.thirdPartyEnricher, event, syscalls, et.eventCallback, containerID, processID)
+	if et.eventCallback == nil {
+		event.Release()
+		return
 	}
+	containerID := event.GetContainerID()
+	processID := event.GetPID()
+
+	enrichEvent(et.thirdPartyEnricher, event, syscalls, et.eventCallback, containerID, processID)
 }

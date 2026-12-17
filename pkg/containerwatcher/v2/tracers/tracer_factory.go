@@ -53,6 +53,7 @@ type TracerFactory struct {
 	tracerCollection        *tracercollection.TracerCollection
 	// DNSAnswers gets DNS answers from the DNS tracer when the sandbox gateway is on (nil: none).
 	DNSAnswers *dnscache.Hook
+	Handoff    *SubscriberHandoff
 }
 
 // NewTracerFactory creates a new tracer factory
@@ -142,6 +143,7 @@ func (tf *TracerFactory) CreateAllTracers(manager containerwatcher.TracerRegistr
 		tf.createEventCallback(utils.ExecveEventType),
 		tf.thirdPartyEnricher,
 	)
+	execTracer.handoff = tf.Handoff
 	manager.RegisterTracer(execTracer)
 
 	// Create exit tracer
@@ -170,6 +172,7 @@ func (tf *TracerFactory) CreateAllTracers(manager containerwatcher.TracerRegistr
 		tf.createEventCallback(utils.OpenEventType),
 		tf.thirdPartyEnricher,
 	)
+	openTracer.handoff = tf.Handoff
 	manager.RegisterTracer(openTracer)
 
 	// Create capabilities tracer
@@ -220,6 +223,7 @@ func (tf *TracerFactory) CreateAllTracers(manager containerwatcher.TracerRegistr
 		tf.createEventCallback(utils.SSHEventType),
 		tf.socketEnricher,
 	)
+	sshTracer.handoff = tf.Handoff
 	manager.RegisterTracer(sshTracer)
 
 	// Create HTTP tracer

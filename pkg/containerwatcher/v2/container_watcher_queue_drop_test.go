@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
 	"github.com/kubescape/node-agent/pkg/processtree"
@@ -310,4 +311,64 @@ func TestOrderedEventQueue_CarriedLostTotalConcurrent(t *testing.T) {
 	wg.Wait()
 	require.Equal(t, uint64(8*100*3), q.CarriedLostTotal())
 	require.Equal(t, uint64(8*100-5), q.DroppedTotal())
+}
+
+type packetWithLoss struct {
+	datasource.PacketSingle
+}
+
+func (packetWithLoss) LostSampleCount() uint64 { return 3 }
+
+func TestSubscriberDropAccountingWithoutHeapLock(t *testing.T) {
+	cw, spy, reader := newDropAccountingWatcher(t, 1)
+	q := cw.orderedEventQueue
+	base := droppedCount(cw)
+	ds, err := datasource.New(datasource.TypeSingle, "exec")
+	require.NoError(t, err)
+	id, err := ds.AddField("runtime.containerId", api.Kind_String)
+	require.NoError(t, err)
+	raw, err := ds.NewPacketSingle()
+	require.NoError(t, err)
+	defer ds.Release(raw)
+	require.NoError(t, id.PutString(raw, "c1"))
+	event := &utils.DatasourceEvent{Data: packetWithLoss{raw}, Datasource: ds, EventType: utils.ExecveEventType}
+
+	// Simulate PopBatch holding the heap lock through a large drain.
+	q.mutex.Lock()
+	done := make(chan struct{})
+	go func() {
+		q.RecordSubscriberDrop(event, "subscriber_queue_full")
+		q.RecordSubscriberDrop(event, "subscriber_queue_shutdown")
+		close(done)
+	}()
+	select {
+	case <-done:
+		q.mutex.Unlock()
+	case <-time.After(5 * time.Second):
+		q.mutex.Unlock()
+		<-done
+		t.Fatal("drop reporting waited on the heap")
+	}
+	require.Empty(t, q.GetFullQueueAlertChannel(), "upstream rejection cannot be relieved by draining the heap")
+	require.Equal(t, base+8, droppedCount(cw))
+	require.Equal(t, uint64(6), q.CarriedLostTotal())
+	cw.accountQueueDrops()
+	cw.accountQueueDrops()
+	require.Equal(t, []string{"c1"}, spy.dropped)
+	require.Equal(t, map[string]int64{
+		string(utils.ExecveEventType) + "/subscriber_queue_full":     1,
+		string(utils.ExecveEventType) + "/subscriber_queue_shutdown": 1,
+	}, droppedByReason(t, reader))
+	require.Equal(t, base+8, droppedCount(cw))
+}
+
+func TestOrderedQueueOverflowStillWakesConsumer(t *testing.T) {
+	q := NewOrderedEventQueue(time.Second, 1)
+	q.AddEventDirect(utils.OpenEventType, &utils.StructEvent{Timestamp: 1}, "c1", 1)
+	require.Empty(t, q.GetFullQueueAlertChannel())
+	for range 3 {
+		q.AddEventDirect(utils.OpenEventType, &utils.StructEvent{Timestamp: 2}, "c1", 1)
+	}
+	require.Len(t, q.GetFullQueueAlertChannel(), 1)
+	require.Equal(t, uint64(3), q.DroppedTotal())
 }
