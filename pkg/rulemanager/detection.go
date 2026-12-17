@@ -32,9 +32,9 @@ type detectionDispatch struct {
 	active     atomic.Pointer[detectionIndex]
 
 	mu          sync.Mutex
-	node        *detection.Scope
-	containers  sync.Map       // runtime ID -> *detectionRegistration
-	pods        map[string]int // pod UID -> live containers
+	nodeOnly    map[string]*detection.Scope // immutable, available before container registration
+	containers  sync.Map                    // runtime ID -> *detectionRegistration
+	pods        map[string]int              // pod UID -> live containers
 	invalidTime atomic.Uint64
 	rejected    atomic.Uint64
 }
@@ -74,7 +74,10 @@ func newDetectionDispatch(cfg config.DetectionWindowsConfig, evaluator cel.RuleE
 	if err != nil {
 		return nil, err
 	}
-	return &detectionDispatch{engine: engine, compiler: compiler, node: node, pods: make(map[string]int)}, nil
+	return &detectionDispatch{
+		engine: engine, compiler: compiler,
+		nodeOnly: map[string]*detection.Scope{"node": node}, pods: make(map[string]int),
+	}, nil
 }
 
 func (d *detectionDispatch) compile(rules []typesv1.Rule) {
@@ -175,11 +178,16 @@ type detectionEvent struct {
 }
 
 func (d *detectionDispatch) observe(e *detectionEvent, entry *compiledDetection, event *events.EnrichedEvent) (cel.DetectionSnapshot, bool) {
-	if len(e.observed) == 0 {
+	// A predicate-only rule can run first. Wait for the first actual
+	// declaration of this type before validating the clock and scopes.
+	if e.scopes == nil && entry.events[event.Event.GetEventType()] {
 		e.timestamp = detectionTimestamp(event.Event)
 		if e.timestamp < 0 {
 			d.invalidTime.Add(1)
 		}
+		// A sibling can bind the pod while this container is still waiting
+		// for metadata. Node observations require no container registration.
+		e.scopes = d.nodeOnly
 		if reg, ok := d.containers.Load(event.ContainerID); ok {
 			e.scopes = reg.(*detectionRegistration).scopes
 		}
@@ -261,7 +269,7 @@ func (d *detectionDispatch) register(containerID, podUID string, done <-chan str
 		d.rejected.Add(1)
 		return
 	}
-	scopes := map[string]*detection.Scope{"container": container, "node": d.node}
+	scopes := map[string]*detection.Scope{"container": container, "node": d.nodeOnly["node"]}
 	if podUID != "" {
 		pod, err := d.engine.OpenScope("pod:" + podUID)
 		if err == nil {

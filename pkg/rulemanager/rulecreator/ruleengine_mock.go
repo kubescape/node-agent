@@ -71,7 +71,9 @@ func (r *RuleCreatorMock) GetAllRuleIDs() []string {
 
 func (r *RuleCreatorMock) SetDetectionCompiler(compile func([]typesv1.Rule)) {
 	r.compile = compile
-	compile(r.Rules)
+	if compile != nil {
+		compile(r.Rules)
+	}
 }
 
 // Dynamic rule management methods for CRD sync

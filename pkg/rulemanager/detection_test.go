@@ -440,8 +440,7 @@ func TestDetectionSweeper(t *testing.T) {
 		f.rm.ReportEnrichedEvent(dispatchOpen("/A", 10, true))
 		f.rm.ReportEnrichedEvent(dispatchOpen("/A", 0, true))
 		f.rm.ReportEnrichedEvent(dispatchOpen("/A", -100, true))
-		time.Sleep(12 * time.Second)
-		synctest.Wait()
+		synctest.Sleep(12 * time.Second)
 		require.Zero(t, d.engine.Stats().Bytes)
 		for _, label := range []string{"late", "invalid_time", "expired"} {
 			require.Equal(t, uint64(1), metrics.totals[label], label)
@@ -515,4 +514,69 @@ func TestDetectionPartialRejection(t *testing.T) {
 	}
 	require.Equal(t, uint64(2), d.rejected.Load())
 	require.Equal(t, 1, f.exporter.alerts)
+}
+
+func TestDetectionPredicateOnlyClock(t *testing.T) {
+	rule := openRule()
+	rule.Expressions.RuleExpression = append(rule.Expressions.RuleExpression, typesv1.RuleExpression{
+		EventType: utils.ExecveEventType, Expression: `detection.cappedCount("opens") == 0`,
+	})
+	f := newDispatchFixture(t, rule)
+	exec := dispatchOpen("/A", 0, false)
+	raw := exec.Event.(*utils.StructEvent)
+	raw.EventType, raw.Timestamp = utils.ExecveEventType, 0
+	f.rm.ReportEnrichedEvent(exec)
+	require.Equal(t, 1, f.exporter.alerts)
+	require.Zero(t, f.rm.detections.invalidTime.Load(), "a predicate alone does not need a clock")
+
+	// The first bound rule has no exec observation. A later rule still
+	// needs the correct clock and scope for its own observation.
+	second := openRule()
+	second.ID = "exec"
+	second.Expressions.RuleExpression[0].EventType = utils.ExecveEventType
+	second.Detections[0].EventType = utils.ExecveEventType
+	second.Detections[0].When = nil
+	f.load(rule, second)
+	f.rm.ReportEnrichedEvent(exec)
+	require.Equal(t, uint64(1), f.rm.detections.invalidTime.Load())
+	raw.Timestamp = int64(time.Second)
+	f.rm.ReportEnrichedEvent(exec)
+	require.Positive(t, f.rm.detections.engine.Stats().Bytes)
+	require.Zero(t, f.rm.detections.rejected.Load())
+}
+
+func TestDetectionNodeBeforeContainerRegistration(t *testing.T) {
+	rule := openRule()
+	rule.Detections[0].Scope = "node"
+	f := newDispatchFixture(t, rule)
+	// c1 has bound the workload. c2 is waiting for shared metadata.
+	pending := dispatchOpen("/A", 0, true)
+	pending.ContainerID = "c2"
+	pending.Event.(*utils.StructEvent).ContainerID = "c2"
+	f.rm.ReportEnrichedEvent(pending)
+	f.rm.ReportEnrichedEvent(dispatchOpen("/A", 1, true))
+	require.Equal(t, 1, f.exporter.alerts)
+	require.Zero(t, f.rm.detections.rejected.Load())
+	_, registered := f.rm.detections.containers.Load("c2")
+	require.False(t, registered)
+}
+
+func TestDetectionAdmittedWithoutPodScope(t *testing.T) {
+	rule := openRule()
+	rule.Tags = []string{"context:host"}
+	rule.Detections[0].Scope = "pod"
+	rule.Expressions.RuleExpression[0].Expression = `!detection.triggered("opens") && detection.cappedCount("opens") == 0`
+	f := newDispatchFixture(t, rule)
+	f.rm.cfg.HostMonitoringEnabled = true
+	d := f.rm.detections
+	d.remove("c1")
+	d.register("c1", "", nil)
+	event := dispatchOpen("/A", 0, false)
+	event.SourceContext = profileGateContext(contextdetection.Host)
+	f.rm.ReportEnrichedEvent(event)
+	require.Equal(t, 1, f.exporter.alerts)
+	event.Duplicate = true
+	f.rm.ReportEnrichedEvent(event)
+	require.Equal(t, []string{rule.ID}, f.metrics.evaluations)
+	require.Zero(t, d.engine.Stats().Bytes)
 }

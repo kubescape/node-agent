@@ -214,7 +214,10 @@ Each declaration needs a predicate for its event type.
 
 Container scopes use runtime IDs. Containers share a pod scope by UID until
 the last registration leaves. Host and standalone registrations have no
-pod scope. The node scope belongs to one manager. No event opens a scope.
+pod scope. The node scope belongs to one manager and is available to
+eligible events while the container waits for metadata. A missing scope
+yields a zero result and admitted events still reach CEL. No event opens
+a scope. Predicate-only event types need no clock for that rule.
 Gadget observations use the kernel boot timestamp converted to wall time.
 Missing or nonpositive timestamps and timestamps over one second ahead of
 the worker clock yield zero results. The one-second tolerance is provisional.
@@ -226,6 +229,10 @@ one observation per declaration. Only a crossing can dispatch a duplicate
 to CEL. A normally admitted event evaluates its predicate even when every
 filter misses. Matching alerts reuse the existing ID hash and cooldown.
 The separate policy learning pass skips rules with declarations.
+
+For active detection rules, the profile, prefilter and policy gates also
+see matching event types on duplicates. Their suppression and prefilter
+counters can grow with the raw event rate even when CEL evaluations stay flat.
 
 The sweep publishes deltas to `node_agent.detection.outcomes.total` with
 fixed `outcome` values. `late`, `expired` and `evicted` count engine outcomes.
