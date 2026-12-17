@@ -11,8 +11,6 @@ This is on by default. `nestedContainersEnabled: false` turns it off.
   ID, pod and workload, and their own mount namespace ID.
 - Profile learning and rule evaluation get these events as events of the outer
   container, with no other change.
-- Sandbox policy enforcement gadgets use the same filter, so a policy on a
-  container also applies to the containers started inside it.
 - The procfs scan gives a process of a nested container the ID of the outer
   container (`LookupContainerByNestedMntns` in `pkg/containerwatcher/v2/tracers/procfs.go`).
 
@@ -26,7 +24,9 @@ of every gadget accepts them.
 node-agent builds its own gadget managers, so `ContainerWatcher.Start` starts
 the tracker itself, before the first gadget, and `Stop` stops it. If the
 tracker cannot start, node-agent logs one warning and runs as without the
-option.
+option. The tracker is process-wide and reference counted: a `Start` that
+fails after the tracker started gives its reference back, so a later `Start`
+and `Stop` leave none behind.
 
 ## Network events
 
@@ -39,6 +39,19 @@ the event buffer is reused.
 
 ## Limits
 
+- Sandbox policy enforcement is not covered. The `enforce_*` gadgets do not
+  use the container filter, and no test applies a policy to a nested
+  container. Do not rely on a policy of the outer container to restrict the
+  containers started inside it.
+- In a pod where several containers share the network namespace (a sidecar),
+  a packet without a socket record cannot be attributed to one container: the
+  enrichment by network namespace names only the pod. The event has no
+  container ID and is dropped, counted as `missing_container_id` in
+  `node_agent.ebpf.events_dropped.total`. So the `network` and `ssh` events of
+  a nested container on a bridge network are kept only when the outer
+  container is the only container of its pod. A nested container that uses
+  the network namespace of the pod has sockets there, and its events are
+  attributed as usual.
 - A nested container with its own network namespace, inside a container that
   uses the host network, has no network events.
 - The gadget images must be built with the headers of the pinned fork commit,
