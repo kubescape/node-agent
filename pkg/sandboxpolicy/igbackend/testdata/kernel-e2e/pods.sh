@@ -59,7 +59,9 @@
 # blind, userns and userns-pre run Unconfined: RuntimeDefault refuses
 # unshare(CLONE_NEWUSER) without CAP_SYS_ADMIN. POD_UID (canonical) sets the
 # pod UID and a kubelet pod cgroup parent (exec restart fence tests).
-# SECCOMP overrides the seccomp
+# CGROUP_DRIVER=systemd (containerd with SystemdCgroup, as on an EKS node)
+# uses the kubelet's slice names; stop the kubelet first, it removes pods it
+# does not know. SECCOMP overrides the seccomp
 # profile of the other kinds (CRI JSON, default RuntimeDefault).
 set -uo pipefail
 IMG=${IMG:-docker.io/library/busybox:1.36}
@@ -129,12 +131,18 @@ create)
 	trap 'rm -rf "$dir"; [ -n "$pod" ] && { crictl stopp "$pod" >/dev/null; crictl rmp "$pod" >/dev/null; }' EXIT
 	mkdir -p "/tmp/rc-logs/$name"
 	# POD_UID (a canonical UID) places the pod under a kubelet pod cgroup
-	# (/kubepods/besteffort/pod<uid>, cgroupfs driver), as the exec restart
-	# fence requires.
+	# (/kubepods/besteffort/pod<uid>, or its slice with the systemd driver), as
+	# the exec restart fence requires. runc's systemd driver needs a slice for
+	# every pod.
 	uid="uid-slot-$name" parent=""
 	if [ -n "${POD_UID:-}" ]; then
-		uid=$POD_UID parent=",\"cgroup_parent\":\"/kubepods/besteffort/pod$POD_UID\""
+		uid=$POD_UID parent=/kubepods/besteffort/pod$POD_UID
 	fi
+	if [ "${CGROUP_DRIVER:-}" = systemd ]; then
+		parent=/kubepods.slice/kubepods-besteffort.slice
+		[ -n "${POD_UID:-}" ] && parent=$parent/kubepods-besteffort-pod${POD_UID//-/_}.slice
+	fi
+	[ -n "$parent" ] && parent=",\"cgroup_parent\":\"$parent\""
 	cat > "$dir/pod.json" <<J
 {"metadata":{"name":"slot-$name","namespace":"rc","uid":"$uid","attempt":0},"log_directory":"/tmp/rc-logs/$name","linux":{"security_context":{"namespace_options":{$ns}}$parent}}
 J

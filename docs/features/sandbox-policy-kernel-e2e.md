@@ -14,7 +14,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecHoldControllerE2EKernel` | the exec binding hold through the controller: a same-class re-create publishes in place under the route's native ID, a held route whose policy comes back in the other class switches in place (Strict to Audit, and Audit to Strict with no live Audit history), an expired hold withdraws with no EPERM window; and the live exec mode switch (cases `switch` and `switch-<source>`, one per source of Audit history) |
 | `TestExecSwitchDrainE2EKernel` | a Strict -> Audit switch while a task is blocked inside its exec (ptrace exec stop, or a held FUSE read): refused with `ExecModeSwitchDraining` (Ready False), last-good Strict still enforced; the next refresh after the release commits |
 | `TestExecSwitchForkAfterFlipE2EKernel` | K2: a child and a grandchild forked under Strict exec the denied path in place after the switch: allowed, would-deny verdicts of the new generation, and IG's birth park counts both as cross-generation admissions |
-| `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding left and every IG binding slot bindable again after each cycle |
+| `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches, and with `IG_EXEC_E2E_SOAK_STRICT=1` back to Strict in place: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding left and every IG binding slot bindable again after each cycle |
 | `TestExecRetryRetiredE2EKernel` | #1287 against the real shared engine: a retiring lease-only record whose lease Close fails once is skipped while held and before its backoff, then retried and released by `RetryExecCleanups` |
 | `TestExecCleanupGoneRealCgroupfs` (package `integration`) | #1287's exec cleanup gone proof on the host's cgroup v2 hierarchy: live, missing path with a live ID, removed, and path reused by a new cgroup ID |
 
@@ -48,6 +48,10 @@ soak for 2 minutes. `TestExecRefusalControllerE2EKernel` was not run again.
    ```
 
    `pods.sh` needs `python3`; its pods use host networking (no CNI).
+
+On a Kubernetes node with containerd's systemd cgroup driver (an EKS AL2023
+node), stop the kubelet while the tests run (it removes pods it does not know)
+and set `CGROUP_DRIVER=systemd` for `pods.sh`.
 
 ## Inputs (built on the workstation)
 
@@ -319,6 +323,7 @@ IG_EXEC_E2E_SOAK=10m ./igbackend.test -test.run '^TestExecSwitchSoakE2EKernel$' 
 | `IG_EXEC_E2E_SOAK_SLEEP` | 0.004 | seconds between turns |
 | `IG_EXEC_E2E_SOAK_RATE` | 400 | births/s the run must reach (90%) |
 | `IG_EXEC_E2E_SOAK_PHASE` | 3s | time in each mode |
+| `IG_EXEC_E2E_SOAK_STRICT` | off | `1`: each cycle also switches the running pods back to Strict in place, then runs a second Strict phase |
 
 Each cycle goes through these steps:
 
@@ -326,15 +331,20 @@ Each cycle goes through these steps:
 2. Start the births loops (`pods.sh` `births`).
 3. Switch the policy to Audit in place. A Draining refresh is retried up to
    5 times and counted.
-4. Stop the loops, then remove the pods and the policy.
+4. With `IG_EXEC_E2E_SOAK_STRICT=1`, switch the policy back to Strict in place
+   with the births still running. A denied-path process that is alive at the
+   census, or starts during the commit, refuses the switch: the refresh is
+   retried up to 20 times and counted by Ready reason. Lasting Audit history
+   fails the cycle at once.
+5. Stop the loops, then remove the pods and the policy.
 
-Release A switches only toward Audit, so each cycle returns to Strict by
-re-creating the pods and the policy. Each cycle checks:
+Each cycle checks:
 
 - no allowed exec or fork fails;
 - per pod, every refusal of the denied path is a Strict deny of
-  generation 1 and every run of it is a would-deny of generation 2 (both
-  counts above 0, no other verdict on that path): a pod left Strict after
+  generation 1 (or 3, after the switch back) and every run of it is a
+  would-deny of generation 2 (each generation's count above 0, no other
+  verdict on that path): a pod left Strict after
   the switch, or an Audit route that still blocks, fails the cycle;
 - no engine instance or backend record is left;
 - every IG binding slot can be bound again. IG exposes no slot occupancy,
