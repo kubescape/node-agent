@@ -15,8 +15,10 @@ round.
 All 21,600 execs reached the worker. Missing opens matched the kernel loss
 counter in every trial. There were zero subscriber, ordered queue or worker
 channel drops. Three trials on a shared host leave substantial uncertainty.
-Before selecting a default, repeat with the full agent on a dedicated node,
-vary the open ring size and include a slow enrichment service.
+The [full-agent follow-up](ebpf-full-agent-load.md) varied the open ring
+size and ran the process tree and CEL rules. Direct delivery had lower
+median loss at both ring sizes in that test. A dedicated node and slow
+external enrichment remain untested.
 
 ## Loss and resource use
 
