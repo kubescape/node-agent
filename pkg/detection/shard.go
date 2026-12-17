@@ -73,10 +73,6 @@ func (d *Detector) Observe(scope *Scope, group Group, obs Observation) (Result, 
 
 	now := time.Now()
 	v := s.entries[k]
-	if v != nil && v.idle(now, e.limits.IdleGrace) {
-		s.expire(e, v)
-		v = nil
-	}
 	if v == nil {
 		keyBytes := int64(len(scope.id) + len(group.text))
 		if keyBytes > e.limits.MaxBytes-d.baseCharge {
@@ -89,6 +85,11 @@ func (d *Detector) Observe(scope *Scope, group Group, obs Observation) (Result, 
 			e.rejections.Add(1)
 			return Result{}, err
 		}
+	} else if v.idle(now, e.limits.IdleGrace) {
+		// The same key already owns the exact reservation. Keep it
+		// throughout the reset so another shard cannot take its slot.
+		v.window.reset()
+		e.expirations.Add(1)
 	}
 	result := v.window.Observe(obs)
 	if result.CappedCount == 0 {
@@ -187,11 +188,28 @@ func (s *shard) makeRoom(e *Engine, k key, charge int64, now time.Time) (*entry,
 	if err == nil {
 		return nil, nil
 	}
-	victim, freed := s.sample(e, k, charge, now)
-	if freed {
-		err = e.reserve(k, charge, nil)
+	// Reclaim the whole sample before testing eligibility. A later
+	// expiry may make an earlier live entry large enough to pay for k.
+	var live [sampleSize]*entry
+	n := min(sampleSize, len(s.entries))
+	count := 0
+	for range n {
+		v := s.hand
+		s.hand = v.next
+		if v.idle(now, e.limits.IdleGrace) {
+			s.expire(e, v)
+			continue
+		}
+		live[count] = v
+		count++
 	}
-	if err == nil || victim == nil {
+	if count < n {
+		if err = e.reserve(k, charge, nil); err == nil {
+			return nil, nil
+		}
+	}
+	victim := e.chooseVictim(k, charge, live[:count])
+	if victim == nil {
 		return nil, err
 	}
 	if err := e.reserve(k, charge, victim); err != nil {
@@ -238,18 +256,10 @@ func (s *shard) expire(e *Engine, v *entry) {
 
 // Prefer the smallest fraction of evidence toward a crossing, then the
 // longest idle time. Never evict a live entry that cannot pay for admission.
-func (s *shard) sample(e *Engine, k key, charge int64, now time.Time) (*entry, bool) {
+func (e *Engine) chooseVictim(k key, charge int64, live []*entry) *entry {
 	var best *entry
 	score := math.Inf(1)
-	freed := false
-	for range min(sampleSize, len(s.entries)) {
-		v := s.hand
-		s.hand = v.next
-		if v.idle(now, e.limits.IdleGrace) {
-			s.expire(e, v)
-			freed = true
-			continue
-		}
+	for _, v := range live {
 		if k.detector.rule != v.key.detector.rule && k.detector.rule.keys.Load() >= e.limits.MaxKeysPerRule {
 			continue
 		}
@@ -264,7 +274,7 @@ func (s *shard) sample(e *Engine, k key, charge int64, now time.Time) (*entry, b
 			score, best = progress, v
 		}
 	}
-	return best, freed
+	return best
 }
 
 // Sweep advances each shard's cursor by at most sweepSize entries.
