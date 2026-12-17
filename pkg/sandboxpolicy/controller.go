@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -217,7 +216,8 @@ type Controller struct {
 	// (publishClassifySnap). Nil until the first reconcile.
 	classify atomic.Pointer[classifySnap]
 	// bindingPending is a non-fatal *BindingPendingError from the last snapshot:
-	// its bindings were applied, but every policy stays Ready False.
+	// its bindings were applied, but the policies it concerns stay Ready False
+	// (pendingFor).
 	bindingPending error
 	// failedBindings counts, per policy UID, the bindings of the last
 	// reconcile that selected the policy and failed to apply it.
@@ -1903,12 +1903,12 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			if p.identity.UID == "" {
 				continue
 			}
-			failure := policyErrors[string(p.identity.UID)]
+			failure, pending := policyErrors[string(p.identity.UID)], c.pendingFor(p)
 			if failure == nil {
 				// Unjoined, so report can tell pending-only from other failures.
-				failure = c.bindingPending
-			} else if c.bindingPending != nil {
-				failure = errors.Join(failure, c.bindingPending)
+				failure = pending
+			} else if pending != nil {
+				failure = errors.Join(failure, pending)
 			}
 			report := c.report(p, failure)
 			if err := c.writeStatus(ctx, p, report); err != nil {
@@ -1917,6 +1917,29 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		}
 	}
 	return errors.Join(append(failures, c.bindingPending)...)
+}
+
+// pendingFor is the part of bindingPending that p reports: pending and kept
+// containers concern every policy on the node, a container missing from
+// runtime discovery only the policies that select it.
+func (c *Controller) pendingFor(p desiredPolicy) error {
+	var pending *BindingPendingError
+	if !errors.As(c.bindingPending, &pending) || len(pending.Missing) == 0 {
+		return c.bindingPending
+	}
+	own := *pending
+	own.Missing = nil
+	if p.err == nil && p.spec.Mode != api.ModeOff {
+		for _, m := range pending.Missing {
+			if p.matches(m) {
+				own.Missing = append(own.Missing, m)
+			}
+		}
+	}
+	if own.Containers == 0 && own.Kept == 0 && len(own.Missing) == 0 {
+		return nil
+	}
+	return replacePending(c.bindingPending, pending, &own)
 }
 
 // configBuild is what a reconcile derives from the configuration objects and
@@ -2927,25 +2950,23 @@ func (c *Controller) refresh(ctx context.Context, snapshot func(context.Context,
 		// bindings itself, and the status gets a copy that carries them.
 		kept := 0
 		for key, old := range c.bindings {
-			if _, ok := next[key]; !ok && pendingErr.Keeps(old) {
-				next[key] = old
-				if !sameRuntimeIdentity(pendingErr.Live, old) {
+			if _, ok := next[key]; ok {
+				continue
+			}
+			if b, keep := pendingErr.Keep(old); keep {
+				next[key] = b
+				if sameRuntimeIdentity(pendingErr.Unclaimed, old) && !sameRuntimeIdentity(pendingErr.Live, old) {
 					kept++
 				}
 			}
 		}
 		switch {
-		case pendingErr.Containers == 0 && kept == 0:
+		case pendingErr.Containers == 0 && kept == 0 && len(pendingErr.Missing) == 0:
 			pending = nil
 		case pendingErr.Kept != kept:
 			reported := *pendingErr
 			reported.Kept = kept
-			// Keep the message prefix the snapshot wrapped it in.
-			if prefix, ok := strings.CutSuffix(pending.Error(), pendingErr.Error()); ok && prefix != "" {
-				pending = fmt.Errorf("%s%w", prefix, &reported)
-			} else {
-				pending = &reported
-			}
+			pending = replacePending(pending, pendingErr, &reported)
 		}
 	}
 	c.objects = configuration
