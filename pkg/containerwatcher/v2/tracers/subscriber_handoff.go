@@ -110,11 +110,14 @@ func (h *SubscriberHandoff) reject(event *utils.DatasourceEvent, reason string) 
 
 // bind resolves the lane once at subscription time. Never wait for a worker,
 // the heap lock, an enrichment task or a free slot on the reader goroutine.
-func (h *SubscriberHandoff) bind(kind utils.EventType, dispatch func(*utils.DatasourceEvent)) func(*utils.DatasourceEvent) {
+func (h *SubscriberHandoff) bind(kind utils.EventType, dispatch func(*utils.DatasourceEvent)) (func(*utils.DatasourceEvent), error) {
 	if h == nil {
-		return dispatch
+		return dispatch, nil
 	}
 	lane := h.lanes[kind]
+	if lane == nil {
+		return nil, fmt.Errorf("no subscriber queue configured for event type %q", kind)
+	}
 	return func(event *utils.DatasourceEvent) {
 		if !h.sendMu.TryRLock() {
 			h.reject(event, "subscriber_queue_shutdown")
@@ -130,7 +133,7 @@ func (h *SubscriberHandoff) bind(kind utils.EventType, dispatch func(*utils.Data
 		if !accepted {
 			h.reject(event, "subscriber_queue_full")
 		}
-	}
+	}, nil
 }
 
 func (l *subscriberLane) offer(event *utils.DatasourceEvent, dispatch func(*utils.DatasourceEvent)) bool {
@@ -181,10 +184,16 @@ func subscriberBytes(data datasource.Data) (int64, bool) {
 // Only single-packet subscriptions use this operator. All accesses to the
 // reader's packet finish before returning to Inspektor Gadget.
 func subscriberOperator(h *SubscriberHandoff, kind utils.EventType, fullPath bool, dispatch func(*utils.DatasourceEvent)) operators.DataOperator {
-	submit := h.bind(kind, dispatch)
 	return simple.New(string(kind),
 		simple.OnInit(func(ctx operators.GadgetContext) error {
+			submit, err := h.bind(kind, dispatch)
+			if err != nil {
+				return err
+			}
 			for _, ds := range ctx.GetDataSources() {
+				if h != nil && ds.Type() != datasource.TypeSingle {
+					return fmt.Errorf("subscriber queue for %q requires a single-packet datasource", kind)
+				}
 				err := ds.Subscribe(func(source datasource.DataSource, data datasource.Data) error {
 					submit(&utils.DatasourceEvent{Datasource: ds, Data: source.DeepCopy(data), EventType: kind, FullPathTracing: fullPath})
 					return nil

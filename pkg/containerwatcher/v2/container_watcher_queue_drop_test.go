@@ -349,6 +349,7 @@ func TestSubscriberDropAccountingWithoutHeapLock(t *testing.T) {
 		<-done
 		t.Fatal("drop reporting waited on the heap")
 	}
+	require.Empty(t, q.GetFullQueueAlertChannel(), "upstream rejection cannot be relieved by draining the heap")
 	require.Equal(t, base+8, droppedCount(cw))
 	require.Equal(t, uint64(6), q.CarriedLostTotal())
 	cw.accountQueueDrops()
@@ -359,4 +360,15 @@ func TestSubscriberDropAccountingWithoutHeapLock(t *testing.T) {
 		string(utils.ExecveEventType) + "/subscriber_queue_shutdown": 1,
 	}, droppedByReason(t, reader))
 	require.Equal(t, base+8, droppedCount(cw))
+}
+
+func TestOrderedQueueOverflowStillWakesConsumer(t *testing.T) {
+	q := NewOrderedEventQueue(time.Second, 1)
+	q.AddEventDirect(utils.OpenEventType, &utils.StructEvent{Timestamp: 1}, "c1", 1)
+	require.Empty(t, q.GetFullQueueAlertChannel())
+	for range 3 {
+		q.AddEventDirect(utils.OpenEventType, &utils.StructEvent{Timestamp: 2}, "c1", 1)
+	}
+	require.Len(t, q.GetFullQueueAlertChannel(), 1)
+	require.Equal(t, uint64(3), q.DroppedTotal())
 }

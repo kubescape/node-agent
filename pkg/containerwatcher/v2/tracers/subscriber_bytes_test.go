@@ -16,6 +16,11 @@ func TestSubscriberHandoffValidation(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, h)
 	h.Close()
+	h, err = NewSubscriberHandoff(t.Context(), config.SubscriberQueueConfig{Mode: "shared", Slots: 1, MaxBytes: 4096}, drop)
+	require.NoError(t, err)
+	defer h.Close()
+	_, err = h.bind(utils.ExitEventType, nil)
+	require.ErrorContains(t, err, "no subscriber queue configured")
 	for _, cfg := range []config.SubscriberQueueConfig{
 		{Mode: "invalid", Slots: 3, MaxBytes: 1 << 20},
 		{Mode: "shared", Slots: 0, MaxBytes: 1 << 20},

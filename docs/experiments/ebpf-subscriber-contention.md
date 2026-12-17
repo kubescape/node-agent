@@ -121,8 +121,9 @@ choosing queue sizes or a rollout threshold.
 The experimental `subscriberQueue` setting moves filtering, enrichment
 submission and heap insertion off the exec, open and SSH readers. Omit
 the setting or leave `mode` empty to keep direct delivery. Other tracers
-keep their existing paths. In all modes, the processing loop handles the
-coalesced queue warning and reports drops by container and event type.
+keep their existing paths. Only ordered queue overflow wakes the processing
+loop for an early drain and coalesced warning. Subscriber drops are reported
+by container and event type on the next drain or during shutdown.
 
 For example, the large-batch experiment used the following total limits.
 

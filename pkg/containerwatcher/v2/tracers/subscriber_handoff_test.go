@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	v2 "github.com/kubescape/node-agent/pkg/containerwatcher/v2"
@@ -155,4 +156,20 @@ func TestSubscriberHandoffConcurrentClose(t *testing.T) {
 	for _, counter := range counters {
 		require.Equal(t, int64(events), counter.released.Load())
 	}
+}
+
+func TestSubscriberHandoffRejectsArrayAtInitialization(t *testing.T) {
+	q := v2.NewOrderedEventQueue(time.Second, 1)
+	h, err := tracers.NewSubscriberHandoff(t.Context(), config.SubscriberQueueConfig{Mode: "shared", Slots: 1, MaxBytes: 4096}, q.RecordSubscriberDrop)
+	require.NoError(t, err)
+	defer h.Close()
+	ds, err := datasource.New(datasource.TypeArray, "array")
+	require.NoError(t, err)
+	source := &replaySource{DataSource: ds}
+	ctx := replayContext{source: source}
+	op := tracers.SubscriberOperatorForTest(utils.OpenEventType, q, h, nil)
+	_, err = op.InstantiateDataOperator(ctx, nil)
+	require.ErrorContains(t, err, "requires a single-packet datasource")
+	require.Nil(t, source.callback)
+	require.Zero(t, q.DroppedTotal())
 }

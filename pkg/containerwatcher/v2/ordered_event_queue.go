@@ -73,6 +73,12 @@ func (oeq *OrderedEventQueue) AddEventDirect(eventType utils.EventType, event ut
 	if len(oeq.eventQueue) >= oeq.maxBufferSize {
 		oeq.mutex.Unlock()
 		oeq.recordDrop(eventType, containerID, "ordered_queue_full")
+		// Only draining a full heap can relieve this pressure. Subscriber
+		// drops are accounted on the normal ticker and at shutdown.
+		select {
+		case oeq.fullQueueAlert <- struct{}{}:
+		default:
+		}
 		event.Release()
 		return
 	}
@@ -95,7 +101,9 @@ func (oeq *OrderedEventQueue) AddEventDirect(eventType utils.EventType, event ut
 // AddEventDirect. The subscriber still owns the copy. Read its own
 // datasource directly so missing container metadata never logs a warning.
 func (oeq *OrderedEventQueue) RecordSubscriberDrop(event *utils.DatasourceEvent, reason string) {
-	oeq.carriedLostTotal.Add(event.LostSampleCount())
+	if lost := event.LostSampleCount(); lost > 0 {
+		oeq.carriedLostTotal.Add(lost)
+	}
 	var containerID string
 	if field := event.Datasource.GetField("runtime.containerId"); field != nil {
 		containerID, _ = field.String(event.Data)
@@ -111,10 +119,6 @@ func (oeq *OrderedEventQueue) recordDrop(kind utils.EventType, containerID, reas
 	}
 	oeq.dropped[droppedKey{eventType: kind, containerID: containerID, reason: reason}]++
 	oeq.dropMu.Unlock()
-	select {
-	case oeq.fullQueueAlert <- struct{}{}:
-	default:
-	}
 }
 
 // DroppedTotal counts rejected copies at either queue before DrainDropped.
