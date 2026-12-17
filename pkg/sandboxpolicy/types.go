@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -60,10 +61,11 @@ func (b Binding) RuntimePodUID() types.UID {
 // it is non-fatal: Refresh binds those as usual, and every policy reports
 // Ready False with reason BindingPending while the snapshot has a pending
 // container (Containers) or the controller keeps an existing binding for an
-// unclaimed one (Kept). A snapshot whose only live uncorrelated containers
-// are unclaimed and keep no binding leaves every policy Ready; it is still
-// not a complete snapshot, so restart survival does not settle. Returned
-// without bindings, it is an ordinary failed snapshot.
+// unclaimed one (Kept). A container missing from runtime discovery (Missing)
+// does so only for the policies that select it. A snapshot whose only live
+// uncorrelated containers are unclaimed and keep no binding leaves every policy
+// Ready; it is still not a complete snapshot, so restart survival does not
+// settle. Returned without bindings, it is an ordinary failed snapshot.
 type BindingPendingError struct {
 	// Containers counts the selected, uncorrelated live containers on the node.
 	Containers int
@@ -98,12 +100,40 @@ type BindingPendingError struct {
 	// attest), is counted in Containers, so no policy reports Ready, and
 	// stays in the prestart registry; the rest of the snapshot applies.
 	Mismatched []Binding
+	// Missing holds the API identity (no cgroup, PID or mount namespace) of
+	// each selected container that the API reports Running and that runtime
+	// discovery does not list, typically one of a pod being deleted. It is
+	// not counted in Containers: only the policies that select it report it.
+	// The controller keeps an existing binding of it and never creates one.
+	Missing []Binding
 }
 
-// Keeps reports whether b's exact runtime identity is a pending or an
-// unclaimed live container: an existing binding of it is kept.
+// Keeps reports whether an existing binding b is kept: its exact runtime
+// identity is a pending or an unclaimed live container, or its container is
+// missing from runtime discovery.
 func (e *BindingPendingError) Keeps(b Binding) bool {
-	return sameRuntimeIdentity(e.Live, b) || sameRuntimeIdentity(e.Unclaimed, b)
+	_, missing := e.missing(b)
+	return missing || sameRuntimeIdentity(e.Live, b) || sameRuntimeIdentity(e.Unclaimed, b)
+}
+
+// missing returns the Missing entry of b's container, if any. The API knows
+// no cgroup or PID, so the container ID and the pod UID identify it.
+func (e *BindingPendingError) missing(b Binding) (Binding, bool) {
+	for _, m := range e.Missing {
+		if m.Runtime == b.Runtime && m.ContainerID == b.ContainerID && m.PodUID == b.PodUID {
+			return m, true
+		}
+	}
+	return Binding{}, false
+}
+
+// replacePending returns err, which wraps old, with old replaced by next and
+// the message prefix old was wrapped in kept.
+func replacePending(err error, old, next *BindingPendingError) error {
+	if prefix, ok := strings.CutSuffix(err.Error(), old.Error()); ok && prefix != "" {
+		return fmt.Errorf("%s%w", prefix, next)
+	}
+	return next
 }
 
 // sameRuntimeIdentity reports whether one of live has b's exact runtime identity.
@@ -126,6 +156,9 @@ func (e *BindingPendingError) Error() string {
 	}
 	for _, b := range e.Mismatched {
 		message += fmt.Sprintf("; container %s://%s (%s/%s %s) contradicts the identity the start gate registered for it (not reported protected)", b.Runtime, b.ContainerID, b.Namespace, b.PodName, b.ContainerName)
+	}
+	for _, b := range e.Missing {
+		message += fmt.Sprintf("; running Kubernetes container %s://%s (%s/%s %s) missing from runtime discovery", b.Runtime, b.ContainerID, b.Namespace, b.PodName, b.ContainerName)
 	}
 	return message
 }

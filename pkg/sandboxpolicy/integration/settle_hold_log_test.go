@@ -43,8 +43,8 @@ type adoptingTestBackend struct {
 func (b adoptingTestBackend) Adopted() []sandboxpolicy.AdoptedSlot { return b.adopted }
 
 const (
-	settleHoldNoAdopted = "sandbox binding snapshot incomplete (live containers not yet bound or claimed by no pod); no adopted kernel binding waits for restart survival to settle"
-	settleHoldAdopted   = "sandbox restart survival: not settling while the binding snapshot is incomplete (live containers not yet bound or claimed by no pod); adopted kernel bindings of sections not yet settled are kept"
+	settleHoldNoAdopted = "sandbox binding snapshot incomplete (containers not yet bound, claimed by no pod or missing from runtime discovery); no adopted kernel binding waits for restart survival to settle"
+	settleHoldAdopted   = "sandbox restart survival: not settling while the binding snapshot is incomplete (containers not yet bound, claimed by no pod or missing from runtime discovery); adopted kernel bindings of sections not yet settled are kept"
 )
 
 // A settle held back by pending containers alone (selected, not yet
@@ -75,11 +75,11 @@ func TestServiceSettleHoldByPendingContainersIsLogged(t *testing.T) {
 	s.snapshot = pendingSnapshot(1)
 	s.refresh(t.Context())
 	s.refresh(t.Context())
-	want = append(want, settleHoldRecord{false, settleHoldNoAdopted, map[string]any{"pendingContainers": 1, "unclaimedContainers": 0}})
+	want = append(want, settleHoldRecord{false, settleHoldNoAdopted, map[string]any{"pendingContainers": 1, "unclaimedContainers": 0, "missingContainers": 0}})
 	check("one pending", 0)
 	s.snapshot = pendingSnapshot(2)
 	s.refresh(t.Context())
-	want = append(want, settleHoldRecord{false, settleHoldNoAdopted, map[string]any{"pendingContainers": 2, "unclaimedContainers": 0}})
+	want = append(want, settleHoldRecord{false, settleHoldNoAdopted, map[string]any{"pendingContainers": 2, "unclaimedContainers": 0, "missingContainers": 0}})
 	check("two pending", 0)
 	s.snapshot = func(context.Context) ([]sandboxpolicy.Binding, error) { return nil, errors.New("API unavailable") }
 	s.refresh(t.Context())
@@ -91,8 +91,21 @@ func TestServiceSettleHoldByPendingContainersIsLogged(t *testing.T) {
 	check("complete", 1)
 	s.snapshot = pendingSnapshot(1)
 	s.refresh(t.Context())
-	want = append(want, settleHoldRecord{false, settleHoldNoAdopted, map[string]any{"pendingContainers": 1, "unclaimedContainers": 0}})
+	want = append(want, settleHoldRecord{false, settleHoldNoAdopted, map[string]any{"pendingContainers": 1, "unclaimedContainers": 0, "missingContainers": 0}})
 	check("pending again", 1)
+	// A container missing from runtime discovery alone holds it too, and the
+	// verdicts of its kept binding still correlate.
+	s.snapshot = func(context.Context) ([]sandboxpolicy.Binding, error) {
+		return []sandboxpolicy.Binding{}, &sandboxpolicy.BindingPendingError{Missing: []sandboxpolicy.Binding{{Runtime: bound.Runtime, ContainerID: bound.ContainerID, PodUID: bound.PodUID}}}
+	}
+	s.refresh(t.Context())
+	want = append(want, settleHoldRecord{false, settleHoldNoAdopted, map[string]any{"pendingContainers": 0, "unclaimedContainers": 0, "missingContainers": 1}})
+	check("missing", 1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.cgroups[bound.CgroupID]; !ok {
+		t.Fatal("the kept binding of a missing container no longer correlates")
+	}
 }
 
 // A settle held back by an unclaimed container is a warning. Its message
@@ -110,9 +123,9 @@ func TestServiceSettleHoldWarningFollowsAdoption(t *testing.T) {
 		adopted []sandboxpolicy.AdoptedSlot
 		want    settleHoldRecord
 	}{
-		{"no adoption reporter", nil, settleHoldRecord{true, settleHoldNoAdopted, map[string]any{"pendingContainers": 0, "unclaimedContainers": 1}}},
-		{"nothing adopted", []sandboxpolicy.AdoptedSlot{}, settleHoldRecord{true, settleHoldNoAdopted, map[string]any{"pendingContainers": 0, "unclaimedContainers": 1}}},
-		{"two adopted slots", []sandboxpolicy.AdoptedSlot{{Section: sandboxpolicy.SectionNetwork, Slot: 1}, {Section: sandboxpolicy.SectionFile, Slot: 2}}, settleHoldRecord{true, settleHoldAdopted, map[string]any{"pendingContainers": 0, "unclaimedContainers": 1, "adoptedSlots": 2}}},
+		{"no adoption reporter", nil, settleHoldRecord{true, settleHoldNoAdopted, map[string]any{"pendingContainers": 0, "unclaimedContainers": 1, "missingContainers": 0}}},
+		{"nothing adopted", []sandboxpolicy.AdoptedSlot{}, settleHoldRecord{true, settleHoldNoAdopted, map[string]any{"pendingContainers": 0, "unclaimedContainers": 1, "missingContainers": 0}}},
+		{"two adopted slots", []sandboxpolicy.AdoptedSlot{{Section: sandboxpolicy.SectionNetwork, Slot: 1}, {Section: sandboxpolicy.SectionFile, Slot: 2}}, settleHoldRecord{true, settleHoldAdopted, map[string]any{"pendingContainers": 0, "unclaimedContainers": 1, "missingContainers": 0, "adoptedSlots": 2}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, b := testService(t)

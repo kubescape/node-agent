@@ -1059,17 +1059,17 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   container's binding. A kept binding also keeps correlating verdicts
   (logs and exports). The binding goes when the runtime reports the
   container gone, or when a re-created mirror pod correlates it again (the
-  old binding then retires first, as above). While any pending or
-  unclaimed container is live, the binding snapshot is not complete, so
+  old binding then retires first, as above). While any container is pending,
+  unclaimed or missing from runtime discovery, the binding snapshot is not complete, so
   restart survival does not settle anywhere on the node: no adopted pin of
   any section or container is dropped by settling, also while every policy
   is Ready (an unclaimed container that keeps no binding). The one exception
   is the settle deadline: past it, an adopted binding whose policies are all
   gone from a complete policy listing is still dropped. The agent logs the
-  hold with the number of pending and of unclaimed containers when it starts
+  hold with the number of pending, unclaimed and missing containers when it starts
   or a number changes (not again when a refresh error flaps): a warning when
-  an unclaimed container holds it, an info line when only pending containers
-  do (usual on each container start). It says that adopted kernel bindings
+  an unclaimed container holds it, an info line when only pending or missing
+  containers do (usual on each container start and pod deletion). It says that adopted kernel bindings
   are kept, and names the adopted slots, only while a section has adopted
   slots not yet settled; otherwise it says that no adopted binding waits for
   the settle.
@@ -1381,8 +1381,28 @@ relist succeeds. They do not authorize new bindings or removal of retained
 last-good plans. Failed runtime snapshots also retain the previous authoritative
 snapshot, report NotReady and are not interpreted as an empty container list. Discovery requirements are
 policy-aware: an unselected, observer-filtered container does not block unrelated
-bindings. An explicitly selected filtered container with unavailable identity is
-NotReady; it is not exempted.
+bindings. An explicitly selected filtered container that discovery does not list
+is missing (below), so the policies that select it are not Ready; it is not
+exempted.
+
+When a pod is deleted, the API can still report its container Running for a
+moment after the runtime removed it. A selected container that the API reports
+Running and runtime discovery does not list is missing. It does not fail the
+snapshot: every other container is bound and updated in the same pass. Only the
+policies that select the missing container report Ready False, normally with
+reason `BindingPending` and the message `1 container(s) selected by this policy
+are reported running by Kubernetes but missing from runtime discovery; other
+selected containers are bound`; the other policies on the node keep their
+status. An existing binding of the container (same runtime, container ID and
+pod UID) is kept, not withdrawn, and a missing container never gets a new one.
+Refreshing the kept binding of a container that is really gone can fail; that
+failure's reason then applies to the same policies (for example
+`ProtectionUnconfirmed`). There is no grace period: the state lasts until the
+API stops reporting the container Running, or discovery lists it. While a
+container is missing the snapshot is not complete, so restart survival does not
+settle and no exec fence is deactivated on the node. A selected container whose
+discovered identity is incomplete or contradicts the API still fails the whole
+snapshot.
 
 A live container can appear in runtime discovery before kubelet reports it
 Running (the usual order when a container starts). Each refresh runs the policy
