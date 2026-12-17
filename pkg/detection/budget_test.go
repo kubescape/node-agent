@@ -291,3 +291,52 @@ func TestReuseAfterEviction(t *testing.T) {
 		}
 	}
 }
+
+func TestIdleKeyKeepsReservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := testLimits()
+		l.MaxKeysPerRule, l.MaxKeysPerScope = 1, 1
+		e := testEngine(t, l)
+		d := testDetector(t, e, "r")
+		s := testScope(t, e, "s")
+		k := key{d, s, StringGroup("group")}
+		observe(t, d, s, k.group, Observation{Timestamp: int64(time.Hour)})
+		slot := e.shardFor(k).entries[k]
+		before := e.Stats()
+		synctest.Sleep(time.Minute + l.IdleGrace)
+		// The first observation after idle expiry can have an earlier clock.
+		if got := observe(t, d, s, k.group, Observation{}); got != (Result{1, false}) {
+			t.Fatalf("idle key retained old evidence: %+v", got)
+		}
+		if e.shardFor(k).entries[k] != slot {
+			t.Fatal("idle lookup replaced an already reserved slot")
+		}
+		before.Expirations++
+		if e.Stats() != before || d.rule.Keys() != 1 || s.Keys() != 1 || !observe(t, d, s, k.group, Observation{}).Triggered {
+			t.Fatalf("unexpected state after idle reset: %+v", e.Stats())
+		}
+	})
+}
+
+func TestSampleCombinesExpiryAndEviction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := testLimits()
+		const small = entryOverhead + 2*10 + 3
+		l.MaxBytes = 2 * small
+		e := testEngine(t, l)
+		d := testDetector(t, e, "r")
+		s := testScope(t, e, "s")
+		// The sample visits the live entry first. Neither entry alone
+		// frees enough bytes for a group with a string key.
+		observe(t, d, s, IntGroup(1), Observation{})
+		observe(t, d, s, IntGroup(2), Observation{})
+		synctest.Sleep(time.Minute)
+		observe(t, d, s, IntGroup(1), Observation{})
+		synctest.Sleep(l.IdleGrace)
+		observe(t, d, s, StringGroup("new"), Observation{})
+		want := Stats{Bytes: small + 3, Expirations: 1, Evictions: 1}
+		if e.Stats() != want || d.rule.Keys() != 1 || s.Keys() != 1 {
+			t.Fatalf("after mixed sample: %+v, want %+v", e.Stats(), want)
+		}
+	})
+}
