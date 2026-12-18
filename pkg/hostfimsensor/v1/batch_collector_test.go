@@ -59,3 +59,32 @@ func TestBatchCollectorStopWaitsForInFlightExport(t *testing.T) {
 		t.Fatal("batch collector did not stop after the exporter call finished")
 	}
 }
+
+func TestBatchCollectorStopBoundsExportWait(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	allowExportToFinish := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(allowExportToFinish)
+
+	exporter := &blockingFimExporter{entered: make(chan struct{}), release: release}
+	collector := newBatchCollector(exporter, 1, time.Hour)
+	collector.shutdownTimeout = 50 * time.Millisecond
+	collector.start()
+	collector.addEvent(&fimtypes.FimEventImpl{Path: "/etc/test", EventType: fimtypes.FimEventTypeCreate})
+	select {
+	case <-exporter.entered:
+	case <-time.After(time.Second):
+		t.Fatal("batch collector did not start the exporter call")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		collector.stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("batch collector shutdown exceeded its export wait timeout")
+	}
+}
