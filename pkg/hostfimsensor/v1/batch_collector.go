@@ -10,23 +10,22 @@ import (
 	fimtypes "github.com/kubescape/node-agent/pkg/hostfimsensor"
 )
 
-const exportShutdownTimeout = 5 * time.Second
-
 // batchCollector handles batching of FIM events
 type batchCollector struct {
-	mu              sync.Mutex
-	currentBatch    []fimtypes.FimEvent
-	exporter        exporters.Exporter
-	maxBatchSize    int
-	batchTimeout    time.Duration
-	timer           *time.Timer
-	stopChan        chan struct{}
-	stopOnce        sync.Once
-	wg              sync.WaitGroup
-	inFlightSends   int
-	sendsDone       chan struct{}
-	shutdownTimeout time.Duration
-	stopping        bool
+	mu                  sync.Mutex
+	currentBatch        []fimtypes.FimEvent
+	exporter            exporters.Exporter
+	maxBatchSize        int
+	batchTimeout        time.Duration
+	timer               *time.Timer
+	stopChan            chan struct{}
+	stopOnce            sync.Once
+	wg                  sync.WaitGroup
+	inFlightSends       int
+	sendsDone           chan struct{}
+	stopWaitStarted     chan struct{}
+	stopWaitStartedOnce sync.Once
+	stopping            bool
 }
 
 // newBatchCollector creates a new batch collector
@@ -40,7 +39,7 @@ func newBatchCollector(exporter exporters.Exporter, maxBatchSize int, batchTimeo
 		batchTimeout:    batchTimeout,
 		stopChan:        make(chan struct{}),
 		sendsDone:       sendsDone,
-		shutdownTimeout: exportShutdownTimeout,
+		stopWaitStarted: make(chan struct{}),
 	}
 }
 
@@ -63,14 +62,8 @@ func (bc *batchCollector) stop() {
 	bc.mu.Lock()
 	sendsDone := bc.sendsDone
 	bc.mu.Unlock()
-	timer := time.NewTimer(bc.shutdownTimeout)
-	defer timer.Stop()
-	select {
-	case <-sendsDone:
-	case <-timer.C:
-		logger.L().Warning("timed out waiting for in-flight FIM exports during shutdown",
-			helpers.Int("timeout_seconds", int(bc.shutdownTimeout/time.Second)))
-	}
+	bc.stopWaitStartedOnce.Do(func() { close(bc.stopWaitStarted) })
+	<-sendsDone
 }
 
 // run is the main loop for the batch collector
