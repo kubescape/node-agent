@@ -47,7 +47,7 @@ func (l *processLibrary) Declarations() map[string][]cel.FunctionOpt {
 					wrapperFunc := func(args ...ref.Val) ref.Val {
 						return l.getProcessEnv(args[0])
 					}
-					cachedFunc := l.functionCache.WithCache(wrapperFunc, "process.get_process_env")
+					cachedFunc := l.functionCache.WithCache(wrapperFunc, "process.get_process_env", processStartKey)
 					return processEnvOrEmpty(cachedFunc(values[0]))
 				}),
 			),
@@ -62,7 +62,7 @@ func (l *processLibrary) Declarations() map[string][]cel.FunctionOpt {
 					wrapperFunc := func(args ...ref.Val) ref.Val {
 						return l.getLdHookVar(args[0])
 					}
-					cachedFunc := l.functionCache.WithCache(wrapperFunc, "process.get_ld_hook_var")
+					cachedFunc := l.functionCache.WithCache(wrapperFunc, "process.get_ld_hook_var", processStartKey)
 					return cachedFunc(values[0])
 				}),
 			),
