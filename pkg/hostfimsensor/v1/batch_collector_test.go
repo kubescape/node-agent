@@ -84,6 +84,11 @@ func TestBatchCollectorStopBoundsExportWait(t *testing.T) {
 	}()
 	select {
 	case <-stopped:
+		t.Fatal("batch collector returned before waiting for the in-flight export")
+	case <-time.After(10 * time.Millisecond):
+	}
+	select {
+	case <-stopped:
 	case <-time.After(time.Second):
 		t.Fatal("batch collector shutdown exceeded its export wait timeout")
 	}
