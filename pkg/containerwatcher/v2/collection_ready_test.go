@@ -2,9 +2,11 @@ package containerwatcher
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
+	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
@@ -203,15 +205,37 @@ func TestStartFailureClosesHookChannel(t *testing.T) {
 func TestContainerEOLHandlerStopsWithWatcherContext(t *testing.T) {
 	parentCtx, cancelParent := context.WithCancel(context.Background())
 	defer cancelParent()
+	handlerEntered, releaseHandler := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseHandler) }) }
+	defer release()
 
-	cw := &ContainerWatcher{containerProfileManager: containerprofilemanager.CreateContainerProfileManagerMock()}
-	cw.startCollection = func(context.Context) error { return nil }
+	cw := &ContainerWatcher{
+		containerProfileManager:         containerprofilemanager.CreateContainerProfileManagerMock(),
+		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
+		unregisterContainerFn: func(*containercollection.Container) {
+			close(handlerEntered)
+			<-releaseHandler
+		},
+	}
+	// StartContainerCollection assigns cw.ctx after Start launches the EOL
+	// handler. The handler must retain the derived context captured by Start.
+	cw.startCollection = func(context.Context) error { cw.ctx = context.Background(); return nil }
 	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error { return nil }
 	require.NoError(t, cw.Start(parentCtx))
-	require.NotNil(t, cw.containerEolHandlerDone)
+	cw.containerEolNotificationChannel <- &containercollection.Container{}
+	waitClosed(t, handlerEntered, "container EOL handler callback entry")
 
-	cw.cancel()
-	waitClosed(t, cw.containerEolHandlerDone, "container EOL handler after watcher cancellation")
+	stopped := make(chan struct{})
+	go func() { cw.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned before the in-flight EOL handler finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	waitClosed(t, stopped, "ContainerWatcher.Stop after the EOL handler finished")
+	assert.False(t, cw.Ready())
 	assert.NoError(t, parentCtx.Err(), "the parent context was canceled with the watcher")
 }
 

@@ -140,8 +140,10 @@ func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error 
 
 // StopContainerCollection stops the container collection
 func (cw *ContainerWatcher) StopContainerCollection() {
-	if cw.containerCollection != nil {
+	if cw.tracerCollection != nil {
 		cw.tracerCollection.Close()
+	}
+	if cw.containerCollection != nil {
 		cw.containerCollection.Close()
 	}
 }

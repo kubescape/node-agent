@@ -61,6 +61,7 @@ type ContainerWatcher struct {
 	// processingDone is closed when eventProcessingLoop returns. droppedBuf is
 	// owned by that loop, so Stop waits on this before the final drop drain.
 	processingDone chan struct{}
+	workerPoolDone chan struct{}
 
 	// Clients
 	containerProfileManager containerprofilemanager.ContainerProfileManagerClient
@@ -130,6 +131,7 @@ type ContainerWatcher struct {
 	mutex                           sync.RWMutex
 	containerEolNotificationChannel chan *containercollection.Container
 	containerEolHandlerDone         chan struct{}
+	unregisterContainerFn           func(*containercollection.Container)
 
 	// Container callbacks
 	callbacks      []containercollection.FuncNotify
@@ -347,27 +349,56 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	// (eventProcessingLoop) and consumer (workerPoolLoop) goroutines, which both
 	// select on cw.ctx.Done(). The parent ctx is honored too.
 	cw.ctx, cw.cancel = context.WithCancel(ctx)
+	watcherCtx := cw.ctx
 	startSucceeded := false
 	defer func() {
 		if !startSucceeded {
 			cw.cancel()
 			<-cw.containerEolHandlerDone
+			if cw.processingDone != nil {
+				<-cw.processingDone
+			}
+			if cw.workerPoolDone != nil {
+				<-cw.workerPoolDone
+			}
+			if cw.tracerManagerV2 != nil {
+				cw.tracerManagerV2.StopAllTracers()
+			}
+			cw.StopContainerCollection()
+			cw.finishQueueAccounting()
+			if cw.gadgetRuntime != nil {
+				cw.gadgetRuntime.Close()
+				cw.gadgetRuntime = nil
+			}
+			if cw.workerPool != nil {
+				cw.workerPool.Release()
+				cw.workerPool = nil
+			}
+			if cw.socketEnricher != nil {
+				cw.socketEnricher.Close()
+				cw.socketEnricher = nil
+			}
 		}
 	}()
 
 	cw.containerEolHandlerDone = make(chan struct{})
+	eolDone := cw.containerEolHandlerDone
+	unregisterContainer := cw.unregisterContainer
+	if cw.unregisterContainerFn != nil {
+		unregisterContainer = cw.unregisterContainerFn
+	}
 	go func() {
-		defer close(cw.containerEolHandlerDone)
+		defer close(eolDone)
 		// Read from the container EOL notification channel and call unregisterContainer
 		for {
 			select {
 			case container := <-cw.containerEolNotificationChannel:
 				if container != nil {
 					logger.L().Debug("Container EOL notification received", helpers.String("containerID", container.Runtime.ContainerID))
-					cw.unregisterContainer(container)
+					unregisterContainer(container)
 				}
-			case <-cw.ctx.Done():
-				logger.L().Ctx(cw.ctx).Info("Stopping container EOL notification handler")
+			case <-watcherCtx.Done():
+				logger.L().Ctx(watcherCtx).Info("Stopping container EOL notification handler")
 				return
 			}
 		}
@@ -435,7 +466,12 @@ func (cw *ContainerWatcher) startTracingPipeline(ctx context.Context, collection
 	go cw.eventProcessingLoop(cw.processingDone)
 
 	// Start worker pool goroutine
-	go cw.workerPoolLoop()
+	workerPoolDone := make(chan struct{})
+	cw.workerPoolDone = workerPoolDone
+	go func() {
+		defer close(workerPoolDone)
+		cw.workerPoolLoop()
+	}()
 
 	cw.gadgetRuntime = local.New()
 	if err := cw.gadgetRuntime.Init(nil); err != nil {
@@ -492,6 +528,9 @@ func (cw *ContainerWatcher) Stop() {
 	if cw.containerEolHandlerDone != nil {
 		<-cw.containerEolHandlerDone
 	}
+	if cw.workerPoolDone != nil {
+		<-cw.workerPoolDone
+	}
 
 	// Finish reload/reconciliation before closing the container collection.
 	if cw.namespaceFilterDone != nil {
@@ -511,7 +550,9 @@ func (cw *ContainerWatcher) Stop() {
 	// wait for in-flight callbacks, so a drop recorded after this drain is not accounted.
 	cw.finishQueueAccounting()
 
-	cw.gadgetRuntime.Close()
+	if cw.gadgetRuntime != nil {
+		cw.gadgetRuntime.Close()
+	}
 
 	// workerChan is intentionally not closed: the consumer (workerPoolLoop) and
 	// producer (eventProcessingLoop -> enrichAndProcess) already exit on
@@ -727,6 +768,9 @@ func (cw *ContainerWatcher) EbpfEventsDroppedAsOf() (uint64, time.Time) {
 // producer-side overflow path: it updates the dropped-events metric and marks
 // each affected container's profile as partial.
 func (cw *ContainerWatcher) accountQueueDrops() {
+	if cw.orderedEventQueue == nil {
+		return
+	}
 	cw.droppedBuf = cw.orderedEventQueue.DrainDropped(cw.droppedBuf)
 	if len(cw.droppedBuf) == 0 {
 		return
