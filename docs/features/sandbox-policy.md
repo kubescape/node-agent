@@ -805,7 +805,12 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   ftrace off or livepatch. Any of these makes every policy's Ready False with
   reason `SharedNodeNotReady`. Ready may be nil with zero bindings, but the node
   starts on the first binding; before that Ready is False
-  (`SharedNodeNotStarted`). A policy with any controller Ready=False reason
+  (`SharedNodeNotStarted`). A node that holds nothing of the policy (no
+  selected running container, no installed or adopted binding: the controller
+  reports Ready=True `Reconciled` with no `ActiveRevision` or
+  `AdoptedLastGood` condition) keeps that Ready=True on a product node, with
+  "; shared node not started (it starts on the first exec binding)" added to
+  the message. Such a node has nothing to enforce yet. A policy with any controller Ready=False reason
   keeps that reason, with "; shared node not started" added to the message. An
   example is a binding refused before the node started (`ExecPolicyTooLarge`).
   A controller Ready=Unknown (`WitnessUnknown`) is not kept. A failed start

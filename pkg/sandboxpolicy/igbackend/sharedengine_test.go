@@ -990,6 +990,60 @@ func TestApplySharedNodeHealthNotStartedKeepsRefusal(t *testing.T) {
 	}
 }
 
+// SUB-10719: a node that holds nothing of the policy (the controller reports
+// Ready=True, Reconciled, with no installed or adopted binding) keeps that
+// Ready while the shared node is not started: it starts on the first exec
+// binding. Every node fault, a qualification node, a controller Ready=False
+// and an installed or adopted binding still report the node state.
+func TestApplySharedNodeHealthIdleNodeKeepsReady(t *testing.T) {
+	now := metav1.Now()
+	idle := metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled", Message: "No selected running containers"}
+	off := metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled", Message: "Policy is off"}
+	installed := metav1.Condition{Type: "ActiveRevision", Status: metav1.ConditionTrue, Reason: "Installed", Message: "generation=1 scope=exact"}
+	adopted := metav1.Condition{Type: "AdoptedLastGood", Status: metav1.ConditionTrue, Reason: "RestartAdopted"}
+	pending := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "BindingPending", Message: "1 live container(s) selected by policies on this node are not yet bound"}
+	terminal := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: sandboxpolicy.ExecBindingTerminal, Message: "exec coverage ended for this container"}
+	notQualified := SharedNodeHealth{Unavailable: fmt.Errorf("btf: %w", ErrKernelNotQualified)}
+	for _, tc := range []struct {
+		name     string
+		health   SharedNodeHealth
+		existing []metav1.Condition
+		status   metav1.ConditionStatus
+		reason   string
+		message  string
+	}{
+		{"idle node", SharedNodeHealth{}, []metav1.Condition{idle}, metav1.ConditionTrue, "Reconciled", "No selected running containers; shared node not started (it starts on the first exec binding)"},
+		{"policy off", SharedNodeHealth{}, []metav1.Condition{off}, metav1.ConditionTrue, "Reconciled", "Policy is off; shared node not started (it starts on the first exec binding)"},
+		{"installed binding", SharedNodeHealth{}, []metav1.Condition{idle, installed}, metav1.ConditionFalse, "SharedNodeNotStarted", "shared node not started"},
+		{"adopted binding", SharedNodeHealth{}, []metav1.Condition{idle, adopted}, metav1.ConditionFalse, "SharedNodeNotStarted", "shared node not started"},
+		{"pending binding", SharedNodeHealth{}, []metav1.Condition{pending}, metav1.ConditionFalse, "BindingPending", pending.Message + "; shared node not started"},
+		{"terminal exec binding", SharedNodeHealth{}, []metav1.Condition{terminal}, metav1.ConditionFalse, sandboxpolicy.ExecBindingTerminal, terminal.Message + "; shared node not started"},
+		{"qualification node", SharedNodeHealth{Qualification: true}, []metav1.Condition{idle}, metav1.ConditionFalse, "SharedNodeNotStarted", "shared node not started"},
+		{"kernel not qualified", notQualified, []metav1.Condition{idle}, metav1.ConditionFalse, "KernelNotQualified", notQualified.Unavailable.Error()},
+		{"start failed", SharedNodeHealth{StartErr: errors.New("start boom")}, []metav1.Condition{idle}, metav1.ConditionFalse, "SharedNodeStartFailed", "start boom"},
+		{"attach refused", SharedNodeHealth{AttachRefusal: errors.New("attach full")}, []metav1.Condition{idle}, metav1.ConditionFalse, "SharedNodeAttachCapacity", "native attach refused, start retrying: attach full"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := &api.NodeStatus{Conditions: tc.existing}
+			ApplySharedNodeHealth(status, tc.health, 1, now)
+			ready := status.Conditions[0]
+			if ready.Type != "Ready" || ready.Status != tc.status || ready.Reason != tc.reason || ready.Message != tc.message {
+				t.Fatalf("ready %+v, want %s %s %q", ready, tc.status, tc.reason, tc.message)
+			}
+			if ready.ObservedGeneration != 1 || status.AppliedGeneration != 0 {
+				t.Fatalf("ready %+v, applied %d", ready, status.AppliedGeneration)
+			}
+		})
+	}
+	// A truncated report may have lost ActiveRevision to the condition cap:
+	// never idle.
+	status := &api.NodeStatus{Conditions: []metav1.Condition{idle}, Truncated: true}
+	ApplySharedNodeHealth(status, SharedNodeHealth{}, 1, now)
+	if ready := status.Conditions[0]; ready.Status != metav1.ConditionFalse || ready.Reason != "SharedNodeNotStarted" {
+		t.Fatalf("truncated report: ready %+v", ready)
+	}
+}
+
 func TestSharedEngineHealthReadsNode(t *testing.T) {
 	node := &fakeSharedNode{ready: fullruntime.ErrSharedNativeUnavailable, counters: fullruntime.KernelEventCounters{Submitted: 2}}
 	e := newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) { return node, nil }, nil)
