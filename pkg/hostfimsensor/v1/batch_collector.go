@@ -10,29 +10,37 @@ import (
 	fimtypes "github.com/kubescape/node-agent/pkg/hostfimsensor"
 )
 
+const exportShutdownTimeout = 5 * time.Second
+
 // batchCollector handles batching of FIM events
 type batchCollector struct {
-	mu           sync.Mutex
-	currentBatch []fimtypes.FimEvent
-	exporter     exporters.Exporter
-	maxBatchSize int
-	batchTimeout time.Duration
-	timer        *time.Timer
-	stopChan     chan struct{}
-	stopOnce     sync.Once
-	wg           sync.WaitGroup
-	sendWG       sync.WaitGroup
-	stopping     bool
+	mu              sync.Mutex
+	currentBatch    []fimtypes.FimEvent
+	exporter        exporters.Exporter
+	maxBatchSize    int
+	batchTimeout    time.Duration
+	timer           *time.Timer
+	stopChan        chan struct{}
+	stopOnce        sync.Once
+	wg              sync.WaitGroup
+	inFlightSends   int
+	sendsDone       chan struct{}
+	shutdownTimeout time.Duration
+	stopping        bool
 }
 
 // newBatchCollector creates a new batch collector
 func newBatchCollector(exporter exporters.Exporter, maxBatchSize int, batchTimeout time.Duration) *batchCollector {
+	sendsDone := make(chan struct{})
+	close(sendsDone)
 	return &batchCollector{
-		currentBatch: make([]fimtypes.FimEvent, 0, maxBatchSize),
-		exporter:     exporter,
-		maxBatchSize: maxBatchSize,
-		batchTimeout: batchTimeout,
-		stopChan:     make(chan struct{}),
+		currentBatch:    make([]fimtypes.FimEvent, 0, maxBatchSize),
+		exporter:        exporter,
+		maxBatchSize:    maxBatchSize,
+		batchTimeout:    batchTimeout,
+		stopChan:        make(chan struct{}),
+		sendsDone:       sendsDone,
+		shutdownTimeout: exportShutdownTimeout,
 	}
 }
 
@@ -51,7 +59,18 @@ func (bc *batchCollector) stop() {
 		close(bc.stopChan)
 	})
 	bc.wg.Wait()
-	bc.sendWG.Wait()
+
+	bc.mu.Lock()
+	sendsDone := bc.sendsDone
+	bc.mu.Unlock()
+	timer := time.NewTimer(bc.shutdownTimeout)
+	defer timer.Stop()
+	select {
+	case <-sendsDone:
+	case <-timer.C:
+		logger.L().Warning("timed out waiting for in-flight FIM exports during shutdown",
+			helpers.Int("timeout_seconds", int(bc.shutdownTimeout/time.Second)))
+	}
 }
 
 // run is the main loop for the batch collector
@@ -113,10 +132,22 @@ func (bc *batchCollector) sendBatchLocked() {
 	bc.currentBatch = bc.currentBatch[:0]
 
 	// Send the batch in a goroutine to avoid blocking
-	bc.sendWG.Add(1)
+	if bc.inFlightSends == 0 {
+		bc.sendsDone = make(chan struct{})
+	}
+	bc.inFlightSends++
 	go func() {
-		defer bc.sendWG.Done()
+		defer bc.completeSend()
 		bc.exporter.SendFimAlerts(batch)
 		logger.L().Debug("FIM batch sent", helpers.Int("events", len(batch)))
 	}()
+}
+
+func (bc *batchCollector) completeSend() {
+	bc.mu.Lock()
+	defer bc.mu.Unlock()
+	bc.inFlightSends--
+	if bc.inFlightSends == 0 {
+		close(bc.sendsDone)
+	}
 }
