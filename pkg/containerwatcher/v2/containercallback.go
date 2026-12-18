@@ -144,9 +144,17 @@ func (cw *ContainerWatcher) containerCallbackAsync(notif containercollection.Pub
 func (cw *ContainerWatcher) setSharedWatchedContainerData(container *containercollection.Container) {
 	// don't start monitoring until we have the instanceID - need to retry until the Pod is updated
 	var sharedWatchedContainerData *objectcache.WatchedContainerData
+	// Metadata must follow the collection's lifecycle, not cw.ctx: after a
+	// tracing failure a FIM-only fallback keeps the collection alive while
+	// cw.ctx is already canceled. Tests that construct a ContainerWatcher
+	// without Start only set cw.ctx, so keep that as the fallback.
+	lifecycleCtx := cw.collectionCtx
+	if lifecycleCtx == nil {
+		lifecycleCtx = cw.ctx
+	}
 	err := backoff.Retry(func() error {
 		if cw.cfg.NamespaceFilterFile != "" &&
-			(cw.ctx.Err() != nil || cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container ||
+			((lifecycleCtx != nil && lifecycleCtx.Err() != nil) || cw.containerCollection.GetContainer(container.Runtime.ContainerID) != container ||
 				cw.cfg.IgnoreContainer(container.K8s.Namespace, container.K8s.PodName, container.K8s.PodLabels)) {
 			return backoff.Permanent(fmt.Errorf("container no longer monitored"))
 		}

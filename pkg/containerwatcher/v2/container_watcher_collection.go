@@ -22,8 +22,6 @@ import (
 
 // StartContainerCollection starts the container collection
 func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error {
-	cw.ctx = ctx
-
 	// This is needed when not running as gadget.
 	// https://github.com/inspektor-gadget/inspektor-gadget/blob/9a797dc046f8bc1f45e85f15db7e99dd4e5cb6e5/cmd/ig/containers/containers.go#L45-L46
 	if err := host.Init(host.Config{AutoMountFilesystems: true}); err != nil {
@@ -94,21 +92,26 @@ func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error 
 		// Get containers created with container runtimes
 		containercollection.WithContainerRuntimeEnrichment(cw.runtime),
 
-		// Get containers created with ebpf (works also if hostPid=false)
+		// WithProcEnrichment enables the enrichment of events with process information
+		containercollection.WithProcEnrichment(),
+
+		// Keep resource-owning options that can fail before WithTracerCollection,
+		// which starts a cleanup goroutine. No option after it may fail, so a
+		// failed initialization can roll back its registered resources safely.
+		// Get containers created with eBPF (works also if hostPid=false)
 		containercollection.WithContainerFanotifyEbpf(),
 
 		// WithTracerCollection enables the interation between the TracerCollection and ContainerCollection packages.
 		containercollection.WithTracerCollection(cw.tracerCollection),
-
-		// WithProcEnrichment enables the enrichment of events with process information
-		containercollection.WithProcEnrichment(),
 	}
 
 	// Initialize the container collection
 	logger.L().Info("ContainerManager - initializing container collection with options", helpers.Int("optionCount", len(opts)))
+	cw.containerCollectionInitAttempted = true
 	if err := cw.containerCollection.Initialize(opts...); err != nil {
 		return fmt.Errorf("initializing container collection: %w", err)
 	}
+	cw.containerCollectionInitialized = true
 	logger.L().Info("ContainerManager - container collection initialized successfully")
 
 	// Create virtual host container if host monitoring enabled
@@ -133,23 +136,65 @@ func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error 
 	}
 
 	// Start monitoring for rule bindings notifications
-	go cw.startRunningContainers()
+	cw.collectionDone = make(chan struct{})
+	go func() {
+		defer close(cw.collectionDone)
+		cw.startRunningContainers(ctx)
+	}()
 
 	return nil
 }
 
+// rollbackFailedContainerCollectionInitialization releases resources registered
+// by successful options before a later initialization option failed. The pinned
+// Inspektor Gadget Close method requires initialized=true; a no-option Initialize
+// lets Close run those registered cleanup functions without starting discovery.
+func (cw *ContainerWatcher) rollbackFailedContainerCollectionInitialization() {
+	if cw.containerCollection == nil {
+		return
+	}
+	// WithContainerRuntimeEnrichment may have staged running containers before a
+	// later option failed. Initialize consumes those staged entries, so detach
+	// the startup callback first; otherwise rollback publishes adds that never
+	// receive matching removals when Close clears the partial collection.
+	suppressFailedCollectionAddCallbacks(cw.containerCollection)
+	if err := cw.containerCollection.Initialize(); err != nil {
+		logger.L().Error("failed to prepare container collection rollback", helpers.Error(err))
+		return
+	}
+	cw.containerCollection.Close()
+}
+
+func suppressFailedCollectionAddCallbacks(collection *containercollection.ContainerCollection) {
+	collection.Unsubscribe("WithPubSub/0")
+}
+
 // StopContainerCollection stops the container collection
 func (cw *ContainerWatcher) StopContainerCollection() {
-	if cw.containerCollection != nil {
+	if cw.tracerCollection != nil {
 		cw.tracerCollection.Close()
+	}
+	if cw.containerCollectionInitialized && cw.containerCollection != nil {
 		cw.containerCollection.Close()
+		cw.containerCollectionInitialized = false
 	}
 }
 
 // startRunningContainers monitors for rule binding notifications
-func (cw *ContainerWatcher) startRunningContainers() {
-	for n := range *cw.ruleBindingPodNotify {
-		cw.addRunningContainers(&n)
+func (cw *ContainerWatcher) startRunningContainers(ctx context.Context) {
+	if cw.ruleBindingPodNotify == nil || *cw.ruleBindingPodNotify == nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case n, ok := <-*cw.ruleBindingPodNotify:
+			if !ok {
+				return
+			}
+			cw.addRunningContainers(&n)
+		}
 	}
 }
 
