@@ -15,8 +15,8 @@ import (
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	"github.com/kubescape/node-agent/pkg/malwaremanager"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
-	"github.com/kubescape/node-agent/pkg/otelsetup"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
+	"go.opentelemetry.io/otel"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -130,7 +130,7 @@ func NewHTTPExporter(config HTTPExporterConfig, clusterName, nodeName string, cl
 		cloudMetadata:       cloudMetadata,
 		alertSourcePlatform: alertSourcePlatform,
 		metrics:             metrics,
-		deliveryMetrics:     newDeliveryMetrics(otelsetup.Meter()),
+		deliveryMetrics:     newDeliveryMetrics(otel.GetMeterProvider().Meter("node-agent")),
 	}
 
 	// Initialize bulk manager if bulking is enabled
