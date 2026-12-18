@@ -45,6 +45,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
+const workerPoolShutdownTimeout = 5 * time.Second
+
 // ContainerWatcher represents the new container watcher implementation
 type ContainerWatcher struct {
 	running bool
@@ -368,9 +370,7 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 			}
 			// Release wakes workerPoolLoop if it is blocked in Invoke because all
 			// workers are busy. Join the loop only after unblocking submission.
-			if cw.workerPool != nil {
-				cw.workerPool.Release()
-			}
+			cw.releaseWorkerPool()
 			if cw.workerPoolDone != nil {
 				<-cw.workerPoolDone
 			}
@@ -543,11 +543,8 @@ func (cw *ContainerWatcher) Stop() {
 
 	logger.L().Info("Stopping ContainerWatcher...")
 
-	// Cancel cw.ctx first so the producer (eventProcessingLoop) and consumer
-	// (workerPoolLoop) goroutines return before we tear down the resources they
-	// use (worker pool, channels). Without this, Stop() is only safe because its
-	// sole caller runs immediately before process exit; called mid-process it
-	// would leak both goroutines and silently drop events on the released pool.
+	// Cancel the loops first. A consumer already blocked in Pool.Invoke needs
+	// ReleaseTimeout below to wake it before we join workerPoolLoop.
 	if cw.cancel != nil {
 		cw.cancel()
 	}
@@ -559,7 +556,7 @@ func (cw *ContainerWatcher) Stop() {
 		cw.tracerManagerV2 = nil
 	}
 	if cw.workerPool != nil {
-		cw.workerPool.Release()
+		cw.releaseWorkerPool()
 	}
 	if cw.containerEolHandlerDone != nil {
 		if cw.containerEolCancel != nil {
@@ -616,6 +613,16 @@ func (cw *ContainerWatcher) Stop() {
 	cw.running = false
 	cw.fallbackCollectionActive = false
 	logger.L().Info("ContainerWatcher stopped successfully")
+}
+
+func (cw *ContainerWatcher) releaseWorkerPool() {
+	if cw.workerPool == nil {
+		return
+	}
+	if err := cw.workerPool.ReleaseTimeout(workerPoolShutdownTimeout); err != nil && err != ants.ErrPoolClosed {
+		logger.L().Warning("worker pool did not shut down cleanly",
+			helpers.String("timeout", workerPoolShutdownTimeout.String()), helpers.Error(err))
+	}
 }
 
 // Ready returns true if the container watcher is ready to process events

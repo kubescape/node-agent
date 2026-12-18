@@ -114,10 +114,18 @@ func TestStopReleasesSaturatedWorkerPoolBeforeJoiningLoop(t *testing.T) {
 		cw.Stop()
 		close(stopped)
 	}()
+	releaseDeadline := time.Now().Add(time.Second)
+	for !pool.IsClosed() && time.Now().Before(releaseDeadline) {
+		runtime.Gosched()
+	}
+	if !pool.IsClosed() {
+		t.Fatal("Stop did not release the saturated pool before joining its worker loop")
+	}
+	releaseOnce.Do(func() { close(releaseWorker) })
 	select {
 	case <-stopped:
 	case <-time.After(time.Second):
-		t.Fatal("Stop waited for the worker loop before releasing the saturated pool")
+		t.Fatal("Stop did not finish after the saturated pool was released")
 	}
 }
 
