@@ -109,6 +109,18 @@ either against the side map would be meaningless rather than merely imprecise.
 `pendingExit.StartTimeNs` in particular is **not a process start time** at all; it
 is the exit event's timestamp.
 
+**Outside Linux** there is no `/proc` start time and no `CLOCK_BOOTTIME`. The
+creation time the operating system records for a process there is a wall-clock
+value, so `readBootTimeNs` stamps the arrival with the wall clock, in nanoseconds
+since the Unix epoch. A caller that feeds a start time with a scan event
+(`ProcessEvent.StartTimeNs` on a `ProcfsEvent`) must supply the process creation
+time in that unit. Both sides are then in one clock domain again, and the rule
+above still holds: the two wall-clock fields of `pendingExit` are not used. The
+clock must not report zero there, because zero means unknown and switches this
+layer off. A wall clock can be stepped: a backward step larger than the gap
+between the exit and the creation of the successor makes the guard delete, which
+is the behaviour without the guard.
+
 Two populations are deliberately **not** covered:
 
 - **Nodes with no recorded start time.** There is nothing to compare, so the guard

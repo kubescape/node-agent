@@ -2,9 +2,19 @@
 
 package processtreecreator
 
-// readBootTimeNs has no CLOCK_BOOTTIME source outside Linux. It returns 0,
-// which every consumer treats as "unknown" (see boottime_linux.go), so the
-// delayed-deletion guard falls through to unconditional deletion.
+// readBootTimeNs returns the current wall-clock time in nanoseconds since the
+// Unix epoch.
+//
+// Outside Linux there is no /proc start time and no CLOCK_BOOTTIME. The
+// creation time an operating system records for a process there (on Windows,
+// the FILETIME that GetProcessTimes returns) is a wall-clock value, so the wall
+// clock is the clock domain of process creation on these platforms. A caller
+// that feeds ProcessEvent.StartTimeNs for a procfs-style scan must supply the
+// process creation time in the same unit: nanoseconds since the Unix epoch.
+//
+// Returning 0 here would mean "unknown" to the delayed-deletion guard in
+// exitByPid and switch it off for every exit, so a delayed exit of an earlier
+// process could delete the node of a live process that reuses its pid.
 func readBootTimeNs() uint64 {
-	return 0
+	return wallClockNs()
 }
