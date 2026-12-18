@@ -22,7 +22,6 @@ import (
 	igconfig "github.com/inspektor-gadget/inspektor-gadget/pkg/config"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	containerhook "github.com/inspektor-gadget/inspektor-gadget/pkg/container-hook"
-	iglogger "github.com/inspektor-gadget/inspektor-gadget/pkg/logger"
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	beUtils "github.com/kubescape/backend/pkg/utils"
 	"github.com/kubescape/go-logger"
@@ -41,6 +40,8 @@ import (
 	"github.com/kubescape/node-agent/pkg/fimmanager"
 	"github.com/kubescape/node-agent/pkg/healthmanager"
 	"github.com/kubescape/node-agent/pkg/hostsensormanager"
+	"github.com/kubescape/node-agent/pkg/iglogbridge"
+	"github.com/kubescape/node-agent/pkg/igmetricsbridge"
 	"github.com/kubescape/node-agent/pkg/k8sclient"
 	"github.com/kubescape/node-agent/pkg/malwaremanager"
 	malwaremanagerv1 "github.com/kubescape/node-agent/pkg/malwaremanager/v1"
@@ -159,7 +160,10 @@ func main() {
 	})
 	if err != nil {
 		logger.L().Warning("OTEL init failed, running without telemetry", helpers.Error(err))
+	} else if berr := igmetricsbridge.Install(); berr != nil {
+		logger.L().Warning("igmetricsbridge: failed to register OTEL meter provider", helpers.Error(berr))
 	}
+	iglogbridge.Install(logger.L())
 	otelLogsReady := err == nil && (os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") != "")
 	flushOTEL := func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -496,11 +500,6 @@ func main() {
 	// Create the IG k8sClient
 	if err := igconfig.Config.ReadInConfig(); err != nil {
 		logger.L().Warning("reading IG config", helpers.Error(err))
-	}
-	if logger.L().GetLevel() == "debug" {
-		iglogger.DefaultLogger().SetLevel(iglogger.DebugLevel)
-	} else {
-		iglogger.DefaultLogger().SetLevel(iglogger.ErrorLevel)
 	}
 	igK8sClient, err := containercollection.NewK8sClient(cfg.NodeName, "", "")
 	if err != nil {

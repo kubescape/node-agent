@@ -264,6 +264,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			if pending.Kept > 0 {
 				parts = append(parts, fmt.Sprintf("%d live container(s) on this node claimed by no pod keep their existing binding (not newly bound)", pending.Kept))
 			}
+			if m := len(pending.Missing); m > 0 {
+				parts = append(parts, fmt.Sprintf("%d container(s) selected by this policy are reported running by Kubernetes but missing from runtime discovery", m))
+			}
 			pendingMessage := strings.Join(parts, "; ")
 			if _, joined := failure.(interface{ Unwrap() []error }); joined {
 				// Another failure also applies: keep its reason, add the count.

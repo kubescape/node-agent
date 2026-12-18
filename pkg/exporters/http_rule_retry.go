@@ -53,9 +53,10 @@ func (r *httpRejection) delay(backoff time.Duration, now time.Time) time.Duratio
 }
 
 type ruleAlertRetry struct {
-	body    []byte
-	expires time.Time
-	backoff time.Duration
+	body       []byte
+	kindCounts map[string]int
+	expires    time.Time
+	backoff    time.Duration
 }
 
 // A FIFO queue shares an endpoint cooldown across pending and new rule alerts.
@@ -86,8 +87,12 @@ func newRuleAlertRetryQueue(e *HTTPExporter) *ruleAlertRetryQueue {
 // send preserves immediate healthy delivery. During cooldown, backlog, or an
 // in-flight send, admission is nonblocking and the worker delivers in FIFO order.
 func (q *ruleAlertRetryQueue) send(ctx context.Context, body []byte) error {
+	return q.sendWithCounts(ctx, body, nil)
+}
+
+func (q *ruleAlertRetryQueue) sendWithCounts(ctx context.Context, body []byte, kindCounts map[string]int) error {
 	if !q.sendMu.TryLock() {
-		return q.enqueue(body, nil)
+		return q.enqueueWithCounts(body, nil, kindCounts)
 	}
 	defer q.sendMu.Unlock()
 	q.mu.Lock()
@@ -95,30 +100,31 @@ func (q *ruleAlertRetryQueue) send(ctx context.Context, body []byte) error {
 	closed := q.ctx.Err() != nil
 	if closed {
 		q.mu.Unlock()
+		q.exporter.deliveryMetrics.recordDiscardedCounts(kindCounts, "closed")
 		return fmt.Errorf("rule alert retry queue closed")
 	}
 	if deferred {
 		q.mu.Unlock()
-		return q.enqueue(body, nil)
+		return q.enqueueWithCounts(body, nil, kindCounts)
 	}
-	if err := q.admitLocked(body); err != nil {
+	if reason, err := q.admitLocked(body); err != nil {
 		q.mu.Unlock()
+		q.exporter.deliveryMetrics.recordDiscardedCounts(kindCounts, reason)
 		return err
 	}
-	item := &ruleAlertRetry{body: body, expires: time.Now().Add(ruleRetryRetention), backoff: time.Second}
+	item := &ruleAlertRetry{body: body, kindCounts: kindCounts, expires: time.Now().Add(ruleRetryRetention), backoff: time.Second}
 	q.initial = item
 	q.bytes += len(body)
 	q.mu.Unlock()
 	sendCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(q.ctx, cancel)
-	err := q.exporter.sendHTTPBody(sendCtx, body)
+	err := q.exporter.sendHTTPBodyWithCounts(sendCtx, body, kindCounts)
 	stop()
 	cancel()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.initial = nil
-	var rejection *httpRejection
-	if errors.As(err, &rejection) && rejection.retryable() && q.ctx.Err() == nil {
+	if rejection, ok := errors.AsType[*httpRejection](err); ok && rejection.retryable() && q.ctx.Err() == nil {
 		now := time.Now()
 		q.notBefore = maxTime(q.notBefore, now.Add(rejection.delay(time.Second, now)))
 		// Keep the reserved capacity and restore this older alert ahead of arrivals.
@@ -128,6 +134,9 @@ func (q *ruleAlertRetryQueue) send(ctx context.Context, body []byte) error {
 		return nil
 	}
 	q.bytes -= len(body)
+	if err != nil {
+		q.exporter.deliveryMetrics.recordDiscardedCounts(kindCounts, "direct_send_failed")
+	}
 	return err
 }
 
@@ -139,16 +148,21 @@ func (e *HTTPExporter) enqueueRuleAlertRetry(body []byte, rejection *httpRejecti
 }
 
 func (q *ruleAlertRetryQueue) enqueue(body []byte, rejection *httpRejection) error {
+	return q.enqueueWithCounts(body, rejection, nil)
+}
+
+func (q *ruleAlertRetryQueue) enqueueWithCounts(body []byte, rejection *httpRejection, kindCounts map[string]int) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	now := time.Now()
 	if rejection != nil {
 		q.notBefore = maxTime(q.notBefore, now.Add(rejection.delay(time.Second, now)))
 	}
-	if err := q.admitLocked(body); err != nil {
+	if reason, err := q.admitLocked(body); err != nil {
+		q.exporter.deliveryMetrics.recordDiscardedCounts(kindCounts, reason)
 		return err
 	}
-	q.items.PushBack(&ruleAlertRetry{body: body, expires: now.Add(ruleRetryRetention), backoff: time.Second})
+	q.items.PushBack(&ruleAlertRetry{body: body, kindCounts: kindCounts, expires: now.Add(ruleRetryRetention), backoff: time.Second})
 	q.bytes += len(body)
 	logger.L().Debug("HTTPExporter - queued rule alert for retry", helpers.Int("queuedAlerts", q.items.Len()), helpers.Int("queuedBytes", q.bytes))
 	q.startWorkerLocked()
@@ -156,7 +170,7 @@ func (q *ruleAlertRetryQueue) enqueue(body []byte, rejection *httpRejection) err
 }
 
 // admitLocked includes the initial request's reserved slot and payload bytes.
-func (q *ruleAlertRetryQueue) admitLocked(body []byte) error {
+func (q *ruleAlertRetryQueue) admitLocked(body []byte) (string, error) {
 	initial := 0
 	if q.initial != nil {
 		initial = 1
@@ -172,9 +186,9 @@ func (q *ruleAlertRetryQueue) admitLocked(body []byte) error {
 	}
 	if reason != "" {
 		logger.L().Warning("HTTPExporter - dropping rule alert", helpers.String("reason", reason), helpers.Int("queuedAlerts", q.items.Len()+initial), helpers.Int("queuedBytes", q.bytes))
-		return fmt.Errorf("rule alert retry queue admission failed: %s", reason)
+		return reason, fmt.Errorf("rule alert retry queue admission failed: %s", reason)
 	}
-	return nil
+	return "", nil
 }
 
 func (q *ruleAlertRetryQueue) startWorkerLocked() {
@@ -208,17 +222,23 @@ func (q *ruleAlertRetryQueue) close() {
 	defer q.mu.Unlock()
 	if q.items.Len() > 0 {
 		logger.L().Warning("HTTPExporter - dropping pending rule alerts", helpers.String("reason", "shutdown"), helpers.Int("alertCount", q.items.Len()), helpers.Int("queuedBytes", q.bytes))
+		for el := q.items.Front(); el != nil; el = el.Next() {
+			item := el.Value.(*ruleAlertRetry)
+			q.exporter.deliveryMetrics.recordDiscardedCounts(item.kindCounts, "shutdown")
+		}
 	}
 	q.items.Init()
 	q.bytes = 0
 }
 
-func (q *ruleAlertRetryQueue) removeHead(err error) {
+func (q *ruleAlertRetryQueue) removeHead(reason string, err error) {
 	head := q.items.Front()
-	q.bytes -= len(head.Value.(*ruleAlertRetry).body)
+	item := head.Value.(*ruleAlertRetry)
+	q.bytes -= len(item.body)
 	q.items.Remove(head)
 	head.Value = nil
 	if err != nil {
+		q.exporter.deliveryMetrics.recordDiscardedCounts(item.kindCounts, reason)
 		logger.L().Warning("HTTPExporter - dropping rule alert after retry", helpers.Error(err))
 	} else {
 		logger.L().Debug("HTTPExporter - delivered queued rule alert")
@@ -237,7 +257,7 @@ func (q *ruleAlertRetryQueue) run() {
 		item := q.items.Front().Value.(*ruleAlertRetry)
 		now := time.Now()
 		if !now.Before(item.expires) {
-			q.removeHead(fmt.Errorf("rule alert retry retention expired"))
+			q.removeHead("retention_expired", fmt.Errorf("rule alert retry retention expired"))
 			q.mu.Unlock()
 			continue
 		}
@@ -275,7 +295,7 @@ func (q *ruleAlertRetryQueue) run() {
 		}
 		q.mu.Unlock()
 		ctx, cancel := context.WithDeadline(q.ctx, item.expires)
-		err := q.exporter.sendHTTPBody(ctx, item.body)
+		err := q.exporter.sendHTTPBodyWithCounts(ctx, item.body, item.kindCounts)
 		cancel()
 		q.mu.Lock()
 		now = time.Now()
@@ -284,16 +304,15 @@ func (q *ruleAlertRetryQueue) run() {
 			rate = defaultMaxAlertsPerMin
 		}
 		q.nextSend = now.Add(max(time.Millisecond, time.Minute/time.Duration(rate)))
-		var rejection *httpRejection
-		if errors.As(err, &rejection) && rejection.retryable() {
+		if rejection, ok := errors.AsType[*httpRejection](err); ok && rejection.retryable() {
 			item.backoff = min(item.backoff*2, ruleRetryMaxDelay)
 			q.notBefore = maxTime(q.notBefore, now.Add(rejection.delay(item.backoff, now)))
 			if !now.Before(item.expires) {
-				q.removeHead(fmt.Errorf("rule alert retry retention expired: %w", err))
+				q.removeHead("retention_expired", fmt.Errorf("rule alert retry retention expired: %w", err))
 			}
 			logger.L().Debug("HTTPExporter - rule alert retry deferred", helpers.Error(err), helpers.String("retryAt", q.notBefore.Format(time.RFC3339)))
 		} else {
-			q.removeHead(err)
+			q.removeHead("retry_failed", err)
 		}
 		q.mu.Unlock()
 		q.sendMu.Unlock()
