@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 type HealthManager struct {
 	containerWatcher containerwatcher.ContainerWatcher
 	port             int
+	listener         net.Listener
 
 	checksMu       sync.RWMutex
 	livenessChecks []livenessCheck
@@ -45,8 +47,17 @@ func (h *HealthManager) Start(ctx context.Context) <-chan struct{} {
 		defer close(done)
 		srv := h.newServer()
 		logger.L().Info("starting health manager", helpers.Int("port", h.port))
+		listener := h.listener
+		if listener == nil {
+			var err error
+			listener, err = net.Listen("tcp", srv.Addr)
+			if err != nil {
+				logger.L().Ctx(ctx).Fatal("HealthManager - failed to start", helpers.Error(err), helpers.Int("port", h.port))
+				return
+			}
+		}
 		serveErr := make(chan error, 1)
-		go func() { serveErr <- srv.ListenAndServe() }()
+		go func() { serveErr <- srv.Serve(listener) }()
 		select {
 		case err := <-serveErr:
 			if err != nil && !errors.Is(err, http.ErrServerClosed) {

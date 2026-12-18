@@ -235,7 +235,12 @@ func main() {
 	// watcher is stuck: the node keeps working, but containers are no longer
 	// detected until node-agent restarts.
 	healthManager.AddLivenessCheck("container-hook", containerhook.Health)
-	healthManager.Start(ctx)
+	healthCtx, stopHealth := context.WithCancel(ctx)
+	healthStopped := healthManager.Start(healthCtx)
+	defer func() {
+		stopHealth()
+		<-healthStopped
+	}()
 
 	// Create clients
 	logger.L().Info("Kubernetes mode is true")
@@ -780,6 +785,8 @@ func main() {
 	default:
 		logger.L().Info("Received unknown signal")
 	}
+	stopHealth()
+	<-healthStopped
 	// The sandbox first: on an uninstall it removes its pinned sets, which
 	// must not wait behind the other shutdown steps (the grace period ends
 	// in a SIGKILL). The deferred call is then a no-op.

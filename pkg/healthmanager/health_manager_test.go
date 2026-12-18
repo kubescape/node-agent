@@ -129,18 +129,14 @@ func TestStartStopsServerWhenContextIsCanceled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
 
 	hm := NewHealthManager()
-	hm.port = port
+	hm.listener = listener // keep the selected port reserved through Serve startup
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := hm.Start(ctx)
 	client := &http.Client{Timeout: time.Second}
-	url := fmt.Sprintf("http://127.0.0.1:%d/livez", port)
+	url := fmt.Sprintf("http://%s/livez", listener.Addr().String())
 	assert.Eventually(t, func() bool {
 		resp, err := client.Get(url)
 		if err != nil {
