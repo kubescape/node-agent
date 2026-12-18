@@ -7,25 +7,21 @@ import (
 	"github.com/google/cel-go/common/types/ref"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/rulemanager/cel/libraries"
-	"github.com/kubescape/node-agent/pkg/rulemanager/cel/libraries/cache"
 )
 
+// New returns the process library. Its helpers read /proc on every call and
+// cache nothing: a cache keyed by PID returns another process's environment
+// after PID reuse, and one keyed by PID and start time returns the old
+// environment after execve, which keeps both (SUB-10635).
 func New(config config.Config) libraries.Library {
-	return &processLibrary{
-		functionCache: cache.NewFunctionCache(cache.FunctionCacheConfig{
-			MaxSize: config.CelConfigCache.MaxSize,
-			TTL:     config.CelConfigCache.TTL,
-		}),
-	}
+	return &processLibrary{}
 }
 
 func Process(config config.Config) cel.EnvOption {
 	return cel.Lib(New(config))
 }
 
-type processLibrary struct {
-	functionCache *cache.FunctionCache
-}
+type processLibrary struct{}
 
 func (l *processLibrary) LibraryName() string {
 	return "process"
@@ -44,11 +40,7 @@ func (l *processLibrary) Declarations() map[string][]cel.FunctionOpt {
 					if len(values) != 1 {
 						return types.NewErr("expected 1 argument, got %d", len(values))
 					}
-					wrapperFunc := func(args ...ref.Val) ref.Val {
-						return l.getProcessEnv(args[0])
-					}
-					cachedFunc := l.functionCache.WithCache(wrapperFunc, "process.get_process_env", processStartKey)
-					return processEnvOrEmpty(cachedFunc(values[0]))
+					return processEnvOrEmpty(l.getProcessEnv(values[0]))
 				}),
 			),
 		},
@@ -59,11 +51,7 @@ func (l *processLibrary) Declarations() map[string][]cel.FunctionOpt {
 					if len(values) != 1 {
 						return types.NewErr("expected 1 argument, got %d", len(values))
 					}
-					wrapperFunc := func(args ...ref.Val) ref.Val {
-						return l.getLdHookVar(args[0])
-					}
-					cachedFunc := l.functionCache.WithCache(wrapperFunc, "process.get_ld_hook_var", processStartKey)
-					return cachedFunc(values[0])
+					return l.getLdHookVar(values[0])
 				}),
 			),
 		},

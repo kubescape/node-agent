@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 
 	"github.com/google/cel-go/common/types"
@@ -13,35 +12,6 @@ import (
 )
 
 var errProcessExited = errors.New("process exited before environment lookup")
-
-// readStartTime returns /proc/<pid>/stat field 22 (start time in clock ticks
-// since boot), or "" when the process cannot be read. A variable so tests can
-// simulate PID reuse.
-var readStartTime = func(pid int) string {
-	proc, err := procfs.NewProc(pid)
-	if err != nil {
-		return ""
-	}
-	stat, err := proc.Stat()
-	if err != nil {
-		return ""
-	}
-	return strconv.FormatUint(stat.Starttime, 10)
-}
-
-// processStartKey adds the process start time to the function cache key, so a
-// PID reused by a new process within the cache TTL does not get the cached
-// result of the process that held the PID before (SUB-10635). An exited PID
-// gets an empty start time, which no live process shares.
-func processStartKey(values []ref.Val) string {
-	switch pid := values[0].Value().(type) {
-	case int64:
-		return readStartTime(int(pid))
-	case uint64:
-		return readStartTime(int(pid))
-	}
-	return ""
-}
 
 // LD_PRELOAD_ENV_VARS contains the environment variables that can be used for LD_PRELOAD
 var LD_PRELOAD_ENV_VARS = []string{
@@ -95,8 +65,7 @@ func (l *processLibrary) getProcessEnv(pid ref.Val) ref.Val {
 	return types.NewDynamicMap(types.DefaultTypeAdapter, result)
 }
 
-// processEnvOrEmpty converts an exited process to an empty environment after
-// caching, so a missing process does not cache an empty map for a reused PID.
+// processEnvOrEmpty converts an exited process to an empty environment.
 // This avoids expected evaluation errors; it cannot recover the exited process's
 // environment, so environment-based rules may miss short-lived commands.
 func processEnvOrEmpty(result ref.Val) ref.Val {
@@ -130,7 +99,6 @@ func (l *processLibrary) getLdHookVar(pid ref.Val) ref.Val {
 // GetProcessEnv reads a process's live /proc/<pid>/environ at call time, not at
 // exec-event capture time. Short-lived processes can exit before the read;
 // their environment cannot be recovered from the exec event by this helper.
-// The CEL helpers cache its result per PID and start time (processStartKey).
 func GetProcessEnv(pid int) (map[string]string, error) {
 	fs, err := procfs.NewFS("/proc")
 	if err != nil {
