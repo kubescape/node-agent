@@ -197,6 +197,24 @@ func TestStartFailureClosesHookChannel(t *testing.T) {
 	assert.True(t, cw.Ready())
 }
 
+// TestContainerEOLHandlerStopsWithWatcherContext verifies that the EOL
+// notification goroutine exits when the watcher is canceled, even while its
+// parent context remains active.
+func TestContainerEOLHandlerStopsWithWatcherContext(t *testing.T) {
+	parentCtx, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+
+	cw := &ContainerWatcher{containerProfileManager: containerprofilemanager.CreateContainerProfileManagerMock()}
+	cw.startCollection = func(context.Context) error { return nil }
+	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error { return nil }
+	require.NoError(t, cw.Start(parentCtx))
+	require.NotNil(t, cw.containerEolHandlerDone)
+
+	cw.cancel()
+	waitClosed(t, cw.containerEolHandlerDone, "container EOL handler after watcher cancellation")
+	assert.NoError(t, parentCtx.Err(), "the parent context was canceled with the watcher")
+}
+
 // TestStartBoundsWaitForHungHook drives the real Start with the collection
 // and the tracing pipeline stubbed: a hook that never returns delays Start
 // only up to maxTracerDelay, after which Start returns, releases its lock and

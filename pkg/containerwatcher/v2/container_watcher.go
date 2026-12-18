@@ -129,6 +129,7 @@ type ContainerWatcher struct {
 	gadgetRuntime                   runtime.Runtime
 	mutex                           sync.RWMutex
 	containerEolNotificationChannel chan *containercollection.Container
+	containerEolHandlerDone         chan struct{}
 
 	// Container callbacks
 	callbacks      []containercollection.FuncNotify
@@ -346,8 +347,17 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	// (eventProcessingLoop) and consumer (workerPoolLoop) goroutines, which both
 	// select on cw.ctx.Done(). The parent ctx is honored too.
 	cw.ctx, cw.cancel = context.WithCancel(ctx)
+	startSucceeded := false
+	defer func() {
+		if !startSucceeded {
+			cw.cancel()
+			<-cw.containerEolHandlerDone
+		}
+	}()
 
+	cw.containerEolHandlerDone = make(chan struct{})
 	go func() {
+		defer close(cw.containerEolHandlerDone)
 		// Read from the container EOL notification channel and call unregisterContainer
 		for {
 			select {
@@ -356,8 +366,8 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 					logger.L().Debug("Container EOL notification received", helpers.String("containerID", container.Runtime.ContainerID))
 					cw.unregisterContainer(container)
 				}
-			case <-ctx.Done():
-				logger.L().Ctx(ctx).Info("Stopping container EOL notification handler")
+			case <-cw.ctx.Done():
+				logger.L().Ctx(cw.ctx).Info("Stopping container EOL notification handler")
 				return
 			}
 		}
@@ -401,6 +411,7 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	}
 
 	cw.running = true
+	startSucceeded = true
 	if cw.cfg.NamespaceFilterFile != "" {
 		cw.namespaceFilterDone = make(chan struct{})
 		go func() {
@@ -477,6 +488,9 @@ func (cw *ContainerWatcher) Stop() {
 	// would leak both goroutines and silently drop events on the released pool.
 	if cw.cancel != nil {
 		cw.cancel()
+	}
+	if cw.containerEolHandlerDone != nil {
+		<-cw.containerEolHandlerDone
 	}
 
 	// Finish reload/reconciliation before closing the container collection.
