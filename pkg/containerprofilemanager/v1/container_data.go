@@ -7,12 +7,11 @@ import (
 
 	"github.com/DmitriyVTitov/size"
 	mapset "github.com/deckarep/golang-set/v2"
-	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/common"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
-	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
 	"github.com/kubescape/node-agent/pkg/dnsmanager"
-	"github.com/kubescape/node-agent/pkg/k8sclient"
 	"github.com/kubescape/node-agent/pkg/objectcache"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
@@ -242,7 +241,7 @@ func isPrivateIP(ipStr string) bool {
 // resolveEndpoint resolves unknown peers from inventory, then the pod cache, excluding host-network pods.
 func resolveEndpoint(
 	event *NetworkEvent,
-	k8sInventory common.K8sInventoryCache,
+	k8sInventory containerprofilemanager.K8sInventory,
 	k8sObjectCache objectcache.K8sObjectCache,
 ) {
 	if event.Destination.Kind == EndpointKindPod || event.Destination.Kind == EndpointKindService {
@@ -254,14 +253,14 @@ func resolveEndpoint(
 	}
 
 	if k8sInventory != nil {
-		if pod := k8sInventory.GetPodByIp(ip); pod != nil && !pod.Spec.HostNetwork {
+		if pod, ok := k8sInventory.PodByIP(ip); ok && !pod.HostNetwork {
 			event.Destination.Kind = EndpointKindPod
 			event.Destination.Name = pod.Name
 			event.Destination.Namespace = pod.Namespace
 			event.SetDestinationPodLabels(pod.Labels)
 			return
 		}
-		if svc := k8sInventory.GetSvcByIp(ip); svc != nil {
+		if svc, ok := k8sInventory.ServiceByIP(ip); ok {
 			event.Destination.Kind = EndpointKindService
 			event.Destination.Name = svc.Name
 			event.Destination.Namespace = svc.Namespace
@@ -294,9 +293,10 @@ func (cd *containerData) networkEventsForFlush(forceSend bool) mapset.Set[Networ
 func (cd *containerData) getIngressNetworkNeighbors(
 	containerID string,
 	namespace string,
-	k8sClient k8sclient.K8sClientInterface,
+	k8sClient containerprofilemanager.WorkloadGetter,
+	endpointSlices containerprofilemanager.EndpointSliceLister,
 	dnsResolverClient dnsmanager.DNSResolver,
-	k8sInventory common.K8sInventoryCache,
+	k8sInventory containerprofilemanager.K8sInventory,
 	k8sObjectCache objectcache.K8sObjectCache,
 	forceSend bool,
 ) []v1beta1.NetworkNeighbor {
@@ -309,7 +309,7 @@ func (cd *containerData) getIngressNetworkNeighbors(
 	seen := make(map[string]networkNeighborIndex)
 	for _, event := range networks.ToSlice() {
 		if event.PktType == utils.HostPktType {
-			neighbor := cd.createNetworkNeighbor(containerID, event, namespace, k8sClient, dnsResolverClient, k8sInventory, k8sObjectCache, forceSend)
+			neighbor := cd.createNetworkNeighbor(containerID, event, namespace, k8sClient, endpointSlices, dnsResolverClient, k8sInventory, k8sObjectCache, forceSend)
 			if neighbor == nil {
 				continue
 			}
@@ -324,9 +324,10 @@ func (cd *containerData) getIngressNetworkNeighbors(
 func (cd *containerData) getEgressNetworkNeighbors(
 	containerID string,
 	namespace string,
-	k8sClient k8sclient.K8sClientInterface,
+	k8sClient containerprofilemanager.WorkloadGetter,
+	endpointSlices containerprofilemanager.EndpointSliceLister,
 	dnsResolverClient dnsmanager.DNSResolver,
-	k8sInventory common.K8sInventoryCache,
+	k8sInventory containerprofilemanager.K8sInventory,
 	k8sObjectCache objectcache.K8sObjectCache,
 	forceSend bool,
 ) []v1beta1.NetworkNeighbor {
@@ -339,7 +340,7 @@ func (cd *containerData) getEgressNetworkNeighbors(
 	seen := make(map[string]networkNeighborIndex)
 	for _, event := range networks.ToSlice() {
 		if event.PktType != utils.HostPktType {
-			neighbor := cd.createNetworkNeighbor(containerID, event, namespace, k8sClient, dnsResolverClient, k8sInventory, k8sObjectCache, forceSend)
+			neighbor := cd.createNetworkNeighbor(containerID, event, namespace, k8sClient, endpointSlices, dnsResolverClient, k8sInventory, k8sObjectCache, forceSend)
 			if neighbor == nil {
 				continue
 			}
@@ -428,9 +429,10 @@ func (cd *containerData) createNetworkNeighbor(
 	containerID string,
 	networkEvent NetworkEvent,
 	namespace string,
-	k8sClient k8sclient.K8sClientInterface,
+	k8sClient containerprofilemanager.WorkloadGetter,
+	endpointSlices containerprofilemanager.EndpointSliceLister,
 	dnsResolverClient dnsmanager.DNSResolver,
-	k8sInventory common.K8sInventoryCache,
+	k8sInventory containerprofilemanager.K8sInventory,
 	k8sObjectCache objectcache.K8sObjectCache,
 	forceSend bool,
 ) *v1beta1.NetworkNeighbor {
@@ -440,7 +442,7 @@ func (cd *containerData) createNetworkNeighbor(
 	var neighborEntry v1beta1.NetworkNeighbor
 
 	enforcementPorts := []uint16{networkEvent.Port}
-	var serviceWorkload k8sinterface.IWorkload
+	var serviceWorkload workloadinterface.IWorkload
 
 	if networkEvent.Destination.Kind == EndpointKindPod {
 		// For Pods, we need to remove the default labels
@@ -528,6 +530,7 @@ func (cd *containerData) createNetworkNeighbor(
 		if networkEvent.Destination.Kind == EndpointKindService && serviceWorkload != nil && k8sClient != nil {
 			enforcementPorts = resolveServiceEnforcementPorts(
 				k8sClient,
+				endpointSlices,
 				networkEvent.Destination.Namespace,
 				networkEvent.Destination.Name,
 				serviceWorkload,

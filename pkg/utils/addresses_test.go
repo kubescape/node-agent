@@ -40,9 +40,9 @@ func TestRawIPv4ToString(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := rawIPv4ToString(tt.ipInt)
+			got := RawIPv4ToString(tt.ipInt)
 			if got != tt.expected {
-				t.Errorf("rawIPv4ToString(%#x) = %q, want %q", tt.ipInt, got, tt.expected)
+				t.Errorf("RawIPv4ToString(%#x) = %q, want %q", tt.ipInt, got, tt.expected)
 			}
 		})
 	}
@@ -78,9 +78,9 @@ func TestRawIPv6ToString(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := rawIPv6ToString(tt.ipBytes)
+			got := RawIPv6ToString(tt.ipBytes)
 			if got != tt.expected {
-				t.Errorf("rawIPv6ToString(%v) = %q, want %q", tt.ipBytes, got, tt.expected)
+				t.Errorf("RawIPv6ToString(%v) = %q, want %q", tt.ipBytes, got, tt.expected)
 			}
 		})
 	}

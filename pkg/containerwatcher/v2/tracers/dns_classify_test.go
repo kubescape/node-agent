@@ -7,6 +7,7 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -109,13 +110,13 @@ func TestClassifyDNS_DatasourceEvent(t *testing.T) {
 	require.NoError(t, rcodeAcc.PutString(data, "NameError"))
 	require.NoError(t, qtypeAcc.PutString(data, "A"))
 
-	view := &utils.DatasourceEvent{Datasource: ds, Data: data, EventType: utils.DnsEventType}
+	view := &datasourceevent.DatasourceEvent{Datasource: ds, Data: data, EventType: utils.DnsEventType}
 	forward, ruleOnly, outcome := classifyDNS(view, newDNSForwarding(nil))
 	assert.True(t, forward)
 	assert.True(t, ruleOnly)
 	assert.Equal(t, dnsOutcomeErrorResponse, outcome)
 
-	copied := &utils.DatasourceEvent{Datasource: ds, Data: ds.DeepCopy(data), EventType: utils.DnsEventType, RuleOnly: ruleOnly}
+	copied := &datasourceevent.DatasourceEvent{Datasource: ds, Data: ds.DeepCopy(data), EventType: utils.DnsEventType, RuleOnly: ruleOnly}
 	assert.True(t, utils.IsRuleOnlyEvent(copied))
 	assert.Equal(t, utils.DnsQueryRuleEventType, utils.RuleEventType(copied))
 	assert.Equal(t, "NameError", copied.GetRcode())

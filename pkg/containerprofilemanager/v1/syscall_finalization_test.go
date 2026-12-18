@@ -31,7 +31,7 @@ func TestSyscallFinalizationWaitsForDelivery(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Setenv("QUEUE_DIR", t.TempDir())
 				sink := &storage.StorageHttpClientMock{}
-				cpm, err := NewContainerProfileManager(context.Background(), config.Config{MaxTsProfileSize: 10 << 20}, nil, nil,
+				cpm, err := NewContainerProfileManager(context.Background(), config.Config{MaxTsProfileSize: 10 << 20}, nil, nil, nil, nil,
 					sink, nil, &seccompmanager.SeccompManagerMock{}, nil, nil, nil)
 				require.NoError(t, err)
 				t.Cleanup(cpm.Close)

@@ -10,6 +10,7 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/syscalls"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,8 +28,8 @@ func syscallFlushHarness(t *testing.T, report func(string, []string)) (*SyscallT
 	triggers := make(chan struct{}, 100)
 	st := &SyscallTracer{triggerFetch: func() { triggers <- struct{}{} }, reportSyscalls: report,
 		eventCallback: func(event utils.K8sEvent, _ string, _ uint32) {
-			defer event.(*utils.DatasourceEvent).Release()
-			if got := event.(*utils.DatasourceEvent).GetContainerID(); got != "container" {
+			defer event.(*datasourceevent.DatasourceEvent).Release()
+			if got := event.(*datasourceevent.DatasourceEvent).GetContainerID(); got != "container" {
 				t.Errorf("array callback ran before enrichment: %q", got)
 			}
 		}}

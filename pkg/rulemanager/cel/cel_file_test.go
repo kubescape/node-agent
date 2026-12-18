@@ -6,12 +6,13 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	"github.com/stretchr/testify/require"
 )
 
 // newDatasourceFileExecEvent builds a synthetic "exec" datasource with comm and
 // exepath and, when withFile is set, the "file" field trace_exec v0.57 emits.
-func newDatasourceFileExecEvent(t *testing.T, exepath, file string, withFile bool) *utils.DatasourceEvent {
+func newDatasourceFileExecEvent(t *testing.T, exepath, file string, withFile bool) *datasourceevent.DatasourceEvent {
 	t.Helper()
 
 	ds, err := datasource.New(datasource.TypeSingle, "exec")
@@ -37,7 +38,7 @@ func newDatasourceFileExecEvent(t *testing.T, exepath, file string, withFile boo
 		require.NoError(t, fileAcc.PutString(data, file))
 	}
 
-	return &utils.DatasourceEvent{
+	return &datasourceevent.DatasourceEvent{
 		Data:       data,
 		Datasource: ds,
 		EventType:  utils.ExecveEventType,

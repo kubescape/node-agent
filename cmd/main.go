@@ -30,6 +30,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/cloudmetadata"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
+	"github.com/kubescape/node-agent/pkg/containerprofilemanager/iginventory"
 	containerprofilemanagerv1 "github.com/kubescape/node-agent/pkg/containerprofilemanager/v1"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	containerwatcherv2 "github.com/kubescape/node-agent/pkg/containerwatcher/v2"
@@ -41,6 +42,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/hostsensormanager"
 	"github.com/kubescape/node-agent/pkg/iglogbridge"
 	"github.com/kubescape/node-agent/pkg/igmetricsbridge"
+	"github.com/kubescape/node-agent/pkg/k8sclient"
 	"github.com/kubescape/node-agent/pkg/malwaremanager"
 	malwaremanagerv1 "github.com/kubescape/node-agent/pkg/malwaremanager/v1"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
@@ -243,7 +245,7 @@ func main() {
 	rulemanager.InitServicePeerLabelResolver(k8sClient)
 
 	// Fetch cluster UID from kube-system namespace
-	clusterUID := utils.GetClusterUID(k8sClient.GetKubernetesClient())
+	clusterUID := k8sclient.GetClusterUID(k8sClient.GetKubernetesClient())
 
 	storageClient, err := storage.NewStorage(clusterData.Namespace)
 	if err != nil {
@@ -365,7 +367,11 @@ func main() {
 	}
 
 	if cfg.EnableApplicationProfile {
-		containerProfileManager, err = containerprofilemanagerv1.NewContainerProfileManager(ctx, cfg, k8sClient, k8sObjectCache, storageClient, dnsResolver, seccompManager, nil, ruleBindingCache, cloudMetadata)
+		var k8sInventory containerprofilemanager.K8sInventory
+		if cfg.KubernetesMode {
+			k8sInventory = iginventory.Default()
+		}
+		containerProfileManager, err = containerprofilemanagerv1.NewContainerProfileManager(ctx, cfg, k8sClient, k8sclient.NewEndpointSliceLister(k8sClient), k8sInventory, k8sObjectCache, storageClient, dnsResolver, seccompManager, nil, ruleBindingCache, cloudMetadata)
 		if err != nil {
 			logger.L().Ctx(ctx).Fatal("error creating the container profile manager", helpers.Error(err))
 		}
