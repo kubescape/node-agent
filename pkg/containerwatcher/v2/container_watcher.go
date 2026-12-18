@@ -62,13 +62,14 @@ type ContainerWatcher struct {
 
 	// processingDone is closed when eventProcessingLoop returns. droppedBuf is
 	// owned by that loop, so Stop waits on this before the final drop drain.
-	processingDone                 chan struct{}
-	workerPoolDone                 chan struct{}
-	containerEolCancel             context.CancelFunc
-	collectionCancel               context.CancelFunc
-	collectionDone                 chan struct{}
-	containerCollectionInitialized bool
-	fallbackCollectionActive       bool
+	processingDone                   chan struct{}
+	workerPoolDone                   chan struct{}
+	containerEolCancel               context.CancelFunc
+	collectionCancel                 context.CancelFunc
+	collectionDone                   chan struct{}
+	containerCollectionInitAttempted bool
+	containerCollectionInitialized   bool
+	fallbackCollectionActive         bool
 
 	// Clients
 	containerProfileManager containerprofilemanager.ContainerProfileManagerClient
@@ -348,8 +349,8 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	// A hook not launched by the time Start returns never runs.
 	defer cw.dropCollectionReady()
 
-	if cw.running || cw.fallbackCollectionActive {
-		return fmt.Errorf("container watcher is already running or awaiting fallback shutdown")
+	if cw.running || cw.fallbackCollectionActive || (cw.containerCollectionInitAttempted && !cw.containerCollectionInitialized) {
+		return fmt.Errorf("container watcher cannot start in its current lifecycle state")
 	}
 
 	// Derive a cancelable context so Stop() can actually terminate the producer
@@ -403,6 +404,9 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 				cw.containerEolCancel()
 			}
 			<-cw.containerEolHandlerDone
+			if cw.containerCollectionInitAttempted && !cw.containerCollectionInitialized {
+				cw.rollbackFailedContainerCollectionInitialization()
+			}
 			cw.StopContainerCollection()
 		}
 	}()

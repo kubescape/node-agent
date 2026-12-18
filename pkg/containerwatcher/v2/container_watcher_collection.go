@@ -92,18 +92,22 @@ func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error 
 		// Get containers created with container runtimes
 		containercollection.WithContainerRuntimeEnrichment(cw.runtime),
 
-		// Get containers created with ebpf (works also if hostPid=false)
+		// WithProcEnrichment enables the enrichment of events with process information
+		containercollection.WithProcEnrichment(),
+
+		// Keep resource-owning options that can fail before WithTracerCollection,
+		// which starts a cleanup goroutine. No option after it may fail, so a
+		// failed initialization can roll back its registered resources safely.
+		// Get containers created with eBPF (works also if hostPid=false)
 		containercollection.WithContainerFanotifyEbpf(),
 
 		// WithTracerCollection enables the interation between the TracerCollection and ContainerCollection packages.
 		containercollection.WithTracerCollection(cw.tracerCollection),
-
-		// WithProcEnrichment enables the enrichment of events with process information
-		containercollection.WithProcEnrichment(),
 	}
 
 	// Initialize the container collection
 	logger.L().Info("ContainerManager - initializing container collection with options", helpers.Int("optionCount", len(opts)))
+	cw.containerCollectionInitAttempted = true
 	if err := cw.containerCollection.Initialize(opts...); err != nil {
 		return fmt.Errorf("initializing container collection: %w", err)
 	}
@@ -139,6 +143,21 @@ func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error 
 	}()
 
 	return nil
+}
+
+// rollbackFailedContainerCollectionInitialization releases resources registered
+// by successful options before a later initialization option failed. The pinned
+// Inspektor Gadget Close method requires initialized=true; a no-option Initialize
+// lets Close run those registered cleanup functions without starting discovery.
+func (cw *ContainerWatcher) rollbackFailedContainerCollectionInitialization() {
+	if cw.containerCollection == nil {
+		return
+	}
+	if err := cw.containerCollection.Initialize(); err != nil {
+		logger.L().Error("failed to prepare container collection rollback", helpers.Error(err))
+		return
+	}
+	cw.containerCollection.Close()
 }
 
 // StopContainerCollection stops the container collection

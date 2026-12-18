@@ -34,6 +34,21 @@ func TestStartFailureDoesNotCloseUninitializedContainerCollection(t *testing.T) 
 	waitClosed(t, cw.containerEolHandlerDone, "EOL handler after failed collection initialization")
 }
 
+func TestStartFailureRollsBackFailedContainerCollectionInitialization(t *testing.T) {
+	cw := &ContainerWatcher{
+		containerProfileManager:         containerprofilemanager.CreateContainerProfileManagerMock(),
+		containerCollection:             &containercollection.ContainerCollection{},
+		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
+	}
+	cw.startCollection = func(context.Context) error {
+		cw.containerCollectionInitAttempted = true
+		return errors.New("later initialization option failed")
+	}
+
+	require.Error(t, cw.Start(context.Background()))
+	assert.Panics(t, func() { _ = cw.containerCollection.Initialize() }, "rollback should leave the failed collection closed")
+}
+
 func TestStartTracingFailureKeepsCollectionForFallbackEOLCleanup(t *testing.T) {
 	ctx := context.Background()
 	eolHandled := make(chan struct{})
