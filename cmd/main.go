@@ -171,11 +171,26 @@ func main() {
 		}
 	}
 	var fimManager *fimmanager.FIMManager
-	// FIM waits for every in-flight export. Register its drain before the
-	// telemetry defer so host sensor cleanup and telemetry flushing run first.
+	var fimStopOnce sync.Once
+	var fimStopDone chan struct{}
+	stopFIM := func() {
+		if fimManager == nil {
+			return
+		}
+		fimStopOnce.Do(func() {
+			fimStopDone = make(chan struct{})
+			go func() {
+				defer close(fimStopDone)
+				fimManager.Stop()
+			}()
+		})
+	}
+	// Stop FIM producers when shutdown starts, but join their export drain after
+	// host cleanup and telemetry flush have had their own termination time.
 	defer func() {
-		if fimManager != nil {
-			fimManager.Stop()
+		stopFIM()
+		if fimStopDone != nil {
+			<-fimStopDone
 		}
 	}()
 	defer flushOTEL()
@@ -786,6 +801,7 @@ func main() {
 	default:
 		logger.L().Info("Received unknown signal")
 	}
+	stopFIM()
 	// The sandbox first: on an uninstall it removes its pinned sets, which
 	// must not wait behind the other shutdown steps (the grace period ends
 	// in a SIGKILL). The deferred call is then a no-op.
