@@ -61,7 +61,7 @@ func TestGetMountedVolumesRelativeLayersScanLifecycle(t *testing.T) {
 				pb.RegisterSBOMScannerServer(server, sbomscanner.NewScannerServer())
 				go server.Serve(listener)
 				t.Cleanup(server.Stop)
-				manager.scannerClient, err = sbomscanner.NewSBOMScannerClient(socket)
+				manager.scannerClient, err = sbomscanner.NewSBOMScannerClient(t.Context(), socket, sbomscanner.DefaultReadinessTimeout)
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, manager.scannerClient.Close()) })
 			}
