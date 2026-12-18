@@ -23,6 +23,7 @@ type HostFimSensorPeriodic struct {
 	dedupCache     *dedupCache
 	stopChan       chan struct{}
 	stopOnce       sync.Once
+	scanDone       chan struct{}
 
 	// Periodic scanning components - now per-directory
 	directorySnapshots map[string]*filetree.SnapshotManager
@@ -99,7 +100,11 @@ func (h *HostFimSensorPeriodic) Start() error {
 	h.scanTicker = time.NewTicker(h.config.PeriodicConfig.ScanInterval)
 	h.running = true
 
-	go h.scanPeriodically()
+	h.scanDone = make(chan struct{})
+	go func() {
+		defer close(h.scanDone)
+		h.scanPeriodically()
+	}()
 
 	logger.L().Info("Periodic FIM sensor started successfully",
 		helpers.String("scan_interval", h.config.PeriodicConfig.ScanInterval.String()),
@@ -118,6 +123,9 @@ func (h *HostFimSensorPeriodic) Stop() {
 		}
 
 		close(h.stopChan)
+		if h.scanDone != nil {
+			<-h.scanDone
+		}
 
 		if h.batchCollector != nil {
 			h.batchCollector.stop()
@@ -180,6 +188,11 @@ func (h *HostFimSensorPeriodic) scanPeriodically() {
 	for {
 		select {
 		case <-h.scanTicker.C:
+			select {
+			case <-h.stopChan:
+				return
+			default:
+			}
 			if err := h.performScan(); err != nil {
 				logger.L().Error("Periodic scan failed, will retry next cycle",
 					helpers.Error(err),
