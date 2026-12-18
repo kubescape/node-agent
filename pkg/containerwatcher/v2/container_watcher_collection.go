@@ -153,11 +153,20 @@ func (cw *ContainerWatcher) rollbackFailedContainerCollectionInitialization() {
 	if cw.containerCollection == nil {
 		return
 	}
+	// WithContainerRuntimeEnrichment may have staged running containers before a
+	// later option failed. Initialize consumes those staged entries, so detach
+	// the startup callback first; otherwise rollback publishes adds that never
+	// receive matching removals when Close clears the partial collection.
+	suppressFailedCollectionAddCallbacks(cw.containerCollection)
 	if err := cw.containerCollection.Initialize(); err != nil {
 		logger.L().Error("failed to prepare container collection rollback", helpers.Error(err))
 		return
 	}
 	cw.containerCollection.Close()
+}
+
+func suppressFailedCollectionAddCallbacks(collection *containercollection.ContainerCollection) {
+	collection.Unsubscribe("WithPubSub/0")
 }
 
 // StopContainerCollection stops the container collection

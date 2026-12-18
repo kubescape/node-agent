@@ -9,6 +9,7 @@ import (
 	"time"
 
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	eventtypes "github.com/inspektor-gadget/inspektor-gadget/pkg/types"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
@@ -32,6 +33,15 @@ func TestStartFailureDoesNotCloseUninitializedContainerCollection(t *testing.T) 
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "collection initialization failed")
 	waitClosed(t, cw.containerEolHandlerDone, "EOL handler after failed collection initialization")
+
+	cw.startCollection = func(context.Context) error { return nil }
+	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error {
+		return cw.workerPool.Invoke(&events.EnrichedEvent{})
+	}
+	var retryErr error
+	assert.NotPanics(t, func() { retryErr = cw.Start(context.Background()) })
+	require.Error(t, retryErr)
+	assert.ErrorContains(t, retryErr, "current lifecycle state")
 }
 
 func TestStartFailureRollsBackFailedContainerCollectionInitialization(t *testing.T) {
@@ -42,11 +52,31 @@ func TestStartFailureRollsBackFailedContainerCollectionInitialization(t *testing
 	}
 	cw.startCollection = func(context.Context) error {
 		cw.containerCollectionInitAttempted = true
-		return errors.New("later initialization option failed")
+		return cw.containerCollection.Initialize(
+			containercollection.WithPubSub(func(containercollection.PubSubEvent) {}),
+			func(*containercollection.ContainerCollection) error {
+				return errors.New("later initialization option failed")
+			},
+		)
 	}
 
 	require.Error(t, cw.Start(context.Background()))
 	assert.Panics(t, func() { _ = cw.containerCollection.Initialize() }, "rollback should leave the failed collection closed")
+}
+
+func TestSuppressFailedCollectionAddCallbacks(t *testing.T) {
+	var notifications int
+	collection := &containercollection.ContainerCollection{}
+	require.NoError(t, collection.Initialize(containercollection.WithPubSub(func(containercollection.PubSubEvent) {
+		notifications++
+	})))
+
+	suppressFailedCollectionAddCallbacks(collection)
+	collection.AddContainer(&containercollection.Container{
+		Runtime: containercollection.RuntimeMetadata{BasicRuntimeMetadata: eventtypes.BasicRuntimeMetadata{ContainerID: "staged-container"}},
+	})
+	assert.Zero(t, notifications, "rollback must not publish staged container adds")
+	collection.Close()
 }
 
 func TestStartTracingFailureKeepsCollectionForFallbackEOLCleanup(t *testing.T) {

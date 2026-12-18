@@ -69,6 +69,7 @@ type ContainerWatcher struct {
 	collectionDone                   chan struct{}
 	containerCollectionInitAttempted bool
 	containerCollectionInitialized   bool
+	startAttempted                   bool
 	fallbackCollectionActive         bool
 
 	// Clients
@@ -349,9 +350,10 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	// A hook not launched by the time Start returns never runs.
 	defer cw.dropCollectionReady()
 
-	if cw.running || cw.fallbackCollectionActive || (cw.containerCollectionInitAttempted && !cw.containerCollectionInitialized) {
+	if cw.startAttempted || cw.running || cw.fallbackCollectionActive || (cw.containerCollectionInitAttempted && !cw.containerCollectionInitialized) {
 		return fmt.Errorf("container watcher cannot start in its current lifecycle state")
 	}
+	cw.startAttempted = true
 
 	// Derive a cancelable context so Stop() can actually terminate the producer
 	// (eventProcessingLoop) and consumer (workerPoolLoop) goroutines, which both
