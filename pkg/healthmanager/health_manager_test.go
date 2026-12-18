@@ -3,10 +3,13 @@ package healthmanager
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	_ "net/http/pprof"
 	"testing"
+	"time"
 
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	"github.com/stretchr/testify/assert"
@@ -119,6 +122,46 @@ func TestNewServer_ServesOnlyProbes(t *testing.T) {
 		srv.Handler.ServeHTTP(w, req)
 		assert.Equal(t, want, w.Code, path)
 	}
+}
+
+func TestStartStopsServerWhenContextIsCanceled(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	hm := NewHealthManager()
+	hm.port = port
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := hm.Start(ctx)
+	client := &http.Client{Timeout: time.Second}
+	url := fmt.Sprintf("http://127.0.0.1:%d/livez", port)
+	assert.Eventually(t, func() bool {
+		resp, err := client.Get(url)
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 3*time.Second, 10*time.Millisecond, "health server did not start")
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("health server did not stop after its context was canceled")
+	}
+
+	resp, err := client.Get(url)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	assert.Error(t, err, "health server still accepts requests after shutdown")
 }
 
 func TestLivenessProbe_Checks(t *testing.T) {
