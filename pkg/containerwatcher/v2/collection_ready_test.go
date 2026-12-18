@@ -3,6 +3,7 @@ package containerwatcher
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -11,7 +12,9 @@ import (
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
+	"github.com/kubescape/node-agent/pkg/ebpf/events"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -61,6 +64,61 @@ func TestStartTracingFailureKeepsCollectionForFallbackEOLCleanup(t *testing.T) {
 	cw.Stop()
 	assert.False(t, cw.fallbackCollectionActive)
 	assert.False(t, cw.containerCollectionInitialized)
+}
+
+func TestStopReleasesSaturatedWorkerPoolBeforeJoiningLoop(t *testing.T) {
+	workerStarted := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	var releaseOnce sync.Once
+	pool, err := ants.NewPoolWithFunc(1, func(any) {
+		close(workerStarted)
+		<-releaseWorker
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseWorker) })
+		pool.Release()
+	})
+	require.NoError(t, pool.Invoke(&events.EnrichedEvent{}))
+	waitClosed(t, workerStarted, "saturated pool worker")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cw := &ContainerWatcher{
+		running:    true,
+		ctx:        ctx,
+		cancel:     cancel,
+		workerPool: pool,
+		workerChan: make(chan *events.EnrichedEvent, 1),
+	}
+	workerDone := make(chan struct{})
+	cw.workerPoolDone = workerDone
+	go func() {
+		defer close(workerDone)
+		cw.workerPoolLoop()
+	}()
+	cw.workerChan <- &events.EnrichedEvent{}
+
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	for pool.Waiting() == 0 {
+		select {
+		case <-deadline.C:
+			t.Fatal("worker loop never blocked submitting to the saturated pool")
+		default:
+			runtime.Gosched()
+		}
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		cw.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("Stop waited for the worker loop before releasing the saturated pool")
+	}
 }
 
 type startRecordingTracer struct {

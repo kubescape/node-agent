@@ -370,11 +370,11 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 			// workers are busy. Join the loop only after unblocking submission.
 			if cw.workerPool != nil {
 				cw.workerPool.Release()
-				cw.workerPool = nil
 			}
 			if cw.workerPoolDone != nil {
 				<-cw.workerPoolDone
 			}
+			cw.workerPool = nil
 			if cw.processingDone != nil {
 				<-cw.processingDone
 			}
@@ -560,7 +560,6 @@ func (cw *ContainerWatcher) Stop() {
 	}
 	if cw.workerPool != nil {
 		cw.workerPool.Release()
-		cw.workerPool = nil
 	}
 	if cw.containerEolHandlerDone != nil {
 		if cw.containerEolCancel != nil {
@@ -574,6 +573,7 @@ func (cw *ContainerWatcher) Stop() {
 	if cw.workerPoolDone != nil {
 		<-cw.workerPoolDone
 	}
+	cw.workerPool = nil
 
 	// Finish reload/reconciliation before closing the container collection.
 	if cw.namespaceFilterDone != nil {
