@@ -69,7 +69,7 @@ func (bc *batchCollector) stop() {
 	dropped := bc.droppedAfterStop
 	bc.mu.Unlock()
 	if dropped > 0 {
-		logger.L().Warning("dropped FIM events after batch collector stopped", helpers.Int(int(dropped)))
+		logger.L().Warning("dropped FIM events after batch collector stopped", helpers.Int("events", int(dropped)))
 	}
 }
 
