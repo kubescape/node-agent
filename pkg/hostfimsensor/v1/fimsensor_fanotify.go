@@ -31,6 +31,7 @@ type HostFimSensorFanotify struct {
 	dedupCache     *dedupCache
 	stopChan       chan struct{}
 	stopOnce       sync.Once
+	watchDone      chan struct{}
 }
 
 // NewHostFimSensorFanotify creates a new fanotify-based FIM sensor
@@ -114,7 +115,11 @@ func (h *HostFimSensorFanotify) Start() error {
 	}
 
 	// Start watching
-	go h.watch()
+	h.watchDone = make(chan struct{})
+	go func() {
+		defer close(h.watchDone)
+		h.watch()
+	}()
 
 	h.running = true
 	return nil
@@ -284,17 +289,24 @@ func (h *HostFimSensorFanotify) convertFanotifyEventToFimEvent(event fanotify.Ev
 }
 
 func (h *HostFimSensorFanotify) watch() {
+	var readers sync.WaitGroup
+	defer readers.Wait()
 	// Create a channel to receive events from all listeners
 	eventChan := make(chan fanotify.Event, 1000)
 
 	// Start goroutines to read from each listener
 	for _, listener := range h.listeners {
+		readers.Add(1)
 		go func(l *fanotify.Listener) {
+			defer readers.Done()
 			for {
 				select {
 				case <-h.stopChan:
 					return
-				case event := <-l.Events:
+				case event, ok := <-l.Events:
+					if !ok {
+						return
+					}
 					select {
 					case eventChan <- event:
 					case <-h.stopChan:
@@ -312,6 +324,11 @@ func (h *HostFimSensorFanotify) watch() {
 			logger.L().Debug("FIM fanotify watcher stopping")
 			return
 		case event := <-eventChan:
+			select {
+			case <-h.stopChan:
+				return
+			default:
+			}
 			// Convert fanotify event to FIM event
 			fimEvent := h.convertFanotifyEventToFimEvent(event)
 			if fimEvent == nil {
@@ -352,6 +369,9 @@ func (h *HostFimSensorFanotify) Stop() {
 	})
 
 	h.cleanupListeners()
+	if h.watchDone != nil {
+		<-h.watchDone
+	}
 
 	if h.batchCollector != nil {
 		h.batchCollector.stop()

@@ -26,6 +26,7 @@ type batchCollector struct {
 	stopWaitStarted     chan struct{}
 	stopWaitStartedOnce sync.Once
 	stopping            bool
+	droppedAfterStop    uint64
 }
 
 // newBatchCollector creates a new batch collector
@@ -64,6 +65,12 @@ func (bc *batchCollector) stop() {
 	bc.mu.Unlock()
 	bc.stopWaitStartedOnce.Do(func() { close(bc.stopWaitStarted) })
 	<-sendsDone
+	bc.mu.Lock()
+	dropped := bc.droppedAfterStop
+	bc.mu.Unlock()
+	if dropped > 0 {
+		logger.L().Warning("dropped FIM events after batch collector stopped", helpers.Int(int(dropped)))
+	}
 }
 
 // run is the main loop for the batch collector
@@ -91,8 +98,7 @@ func (bc *batchCollector) addEvent(event fimtypes.FimEvent) {
 	bc.mu.Lock()
 	defer bc.mu.Unlock()
 	if bc.stopping {
-		logger.L().Warning("dropping FIM event after batch collector stopped",
-			helpers.String("path", event.GetPath()), helpers.String("operation", string(event.GetEventType())))
+		bc.droppedAfterStop++
 		return
 	}
 

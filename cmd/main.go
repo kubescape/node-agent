@@ -185,15 +185,15 @@ func main() {
 			}()
 		})
 	}
-	// Stop FIM producers when shutdown starts, but join their export drain after
-	// host cleanup and telemetry flush have had their own termination time.
+	// Flush telemetry after the FIM drain so final exporter diagnostics are
+	// included. The drain starts at the shutdown signal and overlaps cleanup.
+	defer flushOTEL()
 	defer func() {
 		stopFIM()
 		if fimStopDone != nil {
 			<-fimStopDone
 		}
 	}()
-	defer flushOTEL()
 
 	// Emit Go runtime metrics only when metrics collection is configured;
 	// avoids ~2–3 KB/hr of metric volume for deployments without telemetry.
