@@ -74,17 +74,23 @@ func TestProcessEnvFollowsExec(t *testing.T) {
 	owner := fmt.Sprintf("process.get_process_env(%d)['OWNER']", pid)
 	ldHook := fmt.Sprintf("process.get_ld_hook_var(%du)", pid)
 
+	waitForOwner(t, pid, "old")
 	require.Equal(t, types.String("old"), eval(owner))
 	require.Equal(t, types.String(""), eval(ldHook))
 
 	_, err = stdin.Write([]byte("\n"))
 	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		// Not /proc/<pid>/comm: execve sets it before the new environ is readable.
-		env, err := GetProcessEnv(pid)
-		return err == nil && env["OWNER"] == "new"
-	}, 10*time.Second, 10*time.Millisecond)
+	waitForOwner(t, pid, "new")
 
 	require.Equal(t, types.String("new"), eval(owner))
 	require.Equal(t, types.String("LD_BIND_NOW"), eval(ldHook))
+}
+
+// waitForOwner waits until an execve in pid has made its new environment
+// readable. cmd.Start returns, and /proc/<pid>/comm changes, before it is.
+func waitForOwner(t *testing.T, pid int, owner string) {
+	require.Eventually(t, func() bool {
+		env, err := GetProcessEnv(pid)
+		return err == nil && env["OWNER"] == owner
+	}, 10*time.Second, 10*time.Millisecond)
 }
