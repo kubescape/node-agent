@@ -786,11 +786,11 @@ func main() {
 		logger.L().Info("Received unknown signal")
 	}
 	stopHealth()
-	<-healthStopped
 	// The sandbox first: on an uninstall it removes its pinned sets, which
-	// must not wait behind the other shutdown steps (the grace period ends
-	// in a SIGKILL). The deferred call is then a no-op.
+	// must not wait behind the health server's drain (the grace period ends
+	// in a SIGKILL). The server is asked to stop above and joined after cleanup.
 	closeSandbox()
+	<-healthStopped
 	// Return normally so deferred OTEL shutdown flushes traces/metrics/logs.
 }
 
