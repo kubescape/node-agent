@@ -3,7 +3,6 @@ package importboundary
 import (
 	"go/build"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -18,7 +17,10 @@ const module = "github.com/kubescape/node-agent"
 // import that leaves the module. It does not walk into other modules: a
 // dependency that another module brings in (for example client-go through
 // Inspektor Gadget's container-collection) is that module's to cut. So each
-// rule says "no node-agent package on this path imports X".
+// rule says "no node-agent package on this path imports X". Known chains
+// through other modules today: client-go through IG container-collection and
+// (util/jsonpath only) k8s-interface workloadinterface -> armometadata ->
+// Cilium; the OTel SDK through go-logger -> uptrace.
 type boundary struct {
 	root string
 	// notModule are node-agent packages that must not be reachable.
@@ -123,13 +125,16 @@ var boundaries = []boundary{
 	{root: m("pkg/hostfimsensor"), stdlibOnly: true},
 }
 
+// repoRoot is the module root. go test runs a test in its package directory,
+// so it is two levels up. runtime.Caller is not used: under -trimpath it
+// returns a module-relative path.
 func repoRoot(t *testing.T) string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot locate the test file")
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolving the module root: %v", err)
 	}
-	return filepath.Join(filepath.Dir(file), "..", "..")
+	return root
 }
 
 func buildContext() build.Context {
