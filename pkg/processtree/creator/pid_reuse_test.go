@@ -300,31 +300,44 @@ func TestPidReuse_DelayedExit_WallClockDeletesSameGeneration(t *testing.T) {
 // guard must not keep the dead node then: the clock reports unknown after a
 // backward step and the exit is deleted unconditionally.
 func TestPidReuse_DelayedExit_WallClockRollbackDeletesSameGeneration(t *testing.T) {
-	pt := newReuseTestCreator(t)
-	clock, advance, step := fakeWallClock()
-	pt.nowBootNs = clock.nowNs
+	tests := []struct {
+		name      string
+		stepBack  time.Duration
+		exitAfter time.Duration
+	}{
+		{name: "set back by 50s, exit 10s later", stepBack: 50 * time.Second, exitAfter: 10 * time.Second},
+		// The exit arrives 400ms before the recorded creation time.
+		{name: "set back by 500ms, exit 100ms later", stepBack: 500 * time.Millisecond, exitAfter: 100 * time.Millisecond},
+	}
 
-	advance(time.Minute)
-	startNs := clock.nowNs()
-	require.NotZero(t, startNs)
-	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ProcfsEvent, PID: 100, PPID: 1, Comm: "old",
-		StartTimeNs: startNs})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pt := newReuseTestCreator(t)
+			clock, advance, step := fakeWallClock()
+			pt.nowBootNs = clock.nowNs
 
-	// The clock is set back by 50s, and the process exits 10s later.
-	step(-50 * time.Second)
-	advance(10 * time.Second)
-	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ExitEvent, PID: 100, Comm: "exit", Timestamp: time.Now()})
+			advance(time.Minute)
+			startNs := clock.nowNs()
+			require.NotZero(t, startNs)
+			pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ProcfsEvent, PID: 100, PPID: 1, Comm: "old",
+				StartTimeNs: startNs})
 
-	flushPendingExits(pt)
+			step(-tt.stepBack)
+			advance(tt.exitAfter)
+			pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ExitEvent, PID: 100, Comm: "exit", Timestamp: time.Now()})
 
-	node, err := pt.GetProcessNode(100)
-	require.NoError(t, err)
-	assert.Nil(t, node, "a dead process must be removed even when the clock was set back before its exit")
+			flushPendingExits(pt)
 
-	pt.mutex.RLock()
-	_, stillPending := pt.pendingExits[100]
-	pt.mutex.RUnlock()
-	assert.False(t, stillPending)
+			node, err := pt.GetProcessNode(100)
+			require.NoError(t, err)
+			assert.Nil(t, node, "a dead process must be removed even when the clock was set back before its exit")
+
+			pt.mutex.RLock()
+			_, stillPending := pt.pendingExits[100]
+			pt.mutex.RUnlock()
+			assert.False(t, stillPending)
+		})
+	}
 }
 
 // Layer 1 applies to exec, not only fork. An exec proves a live process holds the

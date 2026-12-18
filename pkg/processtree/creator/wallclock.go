@@ -13,11 +13,21 @@ import (
 // A wall clock can be set backward. A process created before such a step would
 // then carry a creation time later than the arrival of its own exit, and the
 // delayed-deletion guard in exitByPid would keep a dead node. Retaining stale
-// state is the harmful direction, so the clock compares the wall clock with the
-// monotonic clock on every read, and once it has seen the wall clock go
-// backward it reports 0 ("unknown") from then on. That switches the guard off
-// and exits are deleted unconditionally, as they are without a clock. A forward
-// step keeps the order of creation and exit and needs no handling.
+// state is the harmful direction, so the clock checks every read against the
+// previous one, and once it has seen the wall clock go backward it reports 0
+// ("unknown") from then on. That switches the guard off and exits are deleted
+// unconditionally, as they are without a clock. A forward step keeps the order
+// of creation and exit and needs no handling.
+//
+// Two things count as going backward:
+//   - the wall clock reads earlier than at the previous read, whatever the size
+//     of the difference;
+//   - the wall clock advanced less than the monotonic clock by more than
+//     wallClockStepTolerance plus the slew allowance. This catches a step that
+//     the time between two reads hides from the first check.
+//
+// A step smaller than that tolerance, taken between two reads that are further
+// apart than the step, is not detected.
 //
 // It is kept in a file without a build constraint so that its tests run on
 // every platform.
@@ -31,10 +41,17 @@ type wallClock struct {
 	steppedBack bool
 }
 
-// wallClockStepTolerance is the difference between the wall and the monotonic
-// clock that is not treated as a step, plus one thousandth of the time since
-// the previous read, which covers the rate at which a wall clock is slewed.
-const wallClockStepTolerance = time.Second
+// wallClockStepTolerance is how far the wall clock may fall behind the
+// monotonic clock between two reads without it being treated as a step. It
+// covers the granularity of the two readings (a clock tick each, up to 15.6ms
+// on Windows). A false detection only switches the guard off, so it is kept
+// small.
+const wallClockStepTolerance = 50 * time.Millisecond
+
+// wallClockSlewDivisor is the slew allowance as a fraction of the time since
+// the previous read: one thousandth, twice the 500 ppm at which a wall clock is
+// normally slewed. Slewing never makes the wall clock go backward.
+const wallClockSlewDivisor = 1000
 
 func newWallClock() *wallClock {
 	base := time.Now()
@@ -58,7 +75,7 @@ func (c *wallClock) nowNs() uint64 {
 	wallDelta := wallNs - c.lastWallNs
 	c.lastWallNs, c.lastMonoNs = wallNs, monoNs
 
-	if wallDelta < monoDelta-int64(wallClockStepTolerance)-monoDelta/1000 {
+	if wallDelta < 0 || wallDelta < monoDelta-int64(wallClockStepTolerance)-monoDelta/wallClockSlewDivisor {
 		c.steppedBack = true
 	}
 	if c.steppedBack || wallNs <= 0 {

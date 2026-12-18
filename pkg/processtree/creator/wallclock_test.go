@@ -59,3 +59,30 @@ func TestWallClock_ForwardStepAndSlewKeepItOn(t *testing.T) {
 	step(-43200 * time.Millisecond)
 	assert.NotZero(t, c.nowNs(), "slewing is not a step")
 }
+
+// A reversal smaller than any tolerance is still a reversal: the wall clock
+// reads earlier than at the previous read.
+func TestWallClock_SubSecondReversalSwitchesItOff(t *testing.T) {
+	c, advance, step := fakeWallClock()
+
+	advance(time.Minute)
+	require.NotZero(t, c.nowNs())
+
+	step(-500 * time.Millisecond)
+	advance(100 * time.Millisecond)
+	assert.Zero(t, c.nowNs(), "the wall clock went backward between two reads")
+}
+
+// A sub-second step that the time between two reads hides from the sign of the
+// wall delta is caught by the comparison with the monotonic clock.
+func TestWallClock_SubSecondStepBetweenDistantReadsSwitchesItOff(t *testing.T) {
+	c, advance, step := fakeWallClock()
+
+	advance(time.Minute)
+	require.NotZero(t, c.nowNs())
+
+	advance(10 * time.Second)
+	step(-500 * time.Millisecond)
+	advance(100 * time.Millisecond)
+	assert.Zero(t, c.nowNs(), "the wall clock fell 500ms behind the monotonic clock in 10s")
+}
