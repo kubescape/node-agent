@@ -21,6 +21,8 @@ type batchCollector struct {
 	stopChan     chan struct{}
 	stopOnce     sync.Once
 	wg           sync.WaitGroup
+	sendWG       sync.WaitGroup
+	stopping     bool
 }
 
 // newBatchCollector creates a new batch collector
@@ -43,9 +45,13 @@ func (bc *batchCollector) start() {
 // stop stops the batch collector and waits for it to finish
 func (bc *batchCollector) stop() {
 	bc.stopOnce.Do(func() {
+		bc.mu.Lock()
+		bc.stopping = true
+		bc.mu.Unlock()
 		close(bc.stopChan)
 	})
 	bc.wg.Wait()
+	bc.sendWG.Wait()
 }
 
 // run is the main loop for the batch collector
@@ -72,6 +78,11 @@ func (bc *batchCollector) run() {
 func (bc *batchCollector) addEvent(event fimtypes.FimEvent) {
 	bc.mu.Lock()
 	defer bc.mu.Unlock()
+	if bc.stopping {
+		logger.L().Warning("dropping FIM event after batch collector stopped",
+			helpers.String("path", event.GetPath()), helpers.String("operation", string(event.GetEventType())))
+		return
+	}
 
 	bc.currentBatch = append(bc.currentBatch, event)
 
@@ -102,7 +113,9 @@ func (bc *batchCollector) sendBatchLocked() {
 	bc.currentBatch = bc.currentBatch[:0]
 
 	// Send the batch in a goroutine to avoid blocking
+	bc.sendWG.Add(1)
 	go func() {
+		defer bc.sendWG.Done()
 		bc.exporter.SendFimAlerts(batch)
 		logger.L().Debug("FIM batch sent", helpers.Int("events", len(batch)))
 	}()
