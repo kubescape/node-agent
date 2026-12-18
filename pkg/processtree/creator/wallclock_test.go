@@ -68,8 +68,9 @@ func TestWallClock_SubSecondReversalSwitchesItOff(t *testing.T) {
 	advance(time.Minute)
 	require.NotZero(t, c.nowNs())
 
-	step(-500 * time.Millisecond)
-	advance(100 * time.Millisecond)
+	// Inside wallClockStepTolerance, so only the sign of the wall delta catches it.
+	step(-20 * time.Millisecond)
+	advance(5 * time.Millisecond)
 	assert.Zero(t, c.nowNs(), "the wall clock went backward between two reads")
 }
 
