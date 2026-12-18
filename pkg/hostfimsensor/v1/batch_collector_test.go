@@ -13,15 +13,17 @@ import (
 )
 
 type blockingFimExporter struct {
-	entered chan struct{}
-	release <-chan struct{}
+	entered   chan struct{}
+	completed chan struct{}
+	release   <-chan struct{}
 }
 
 func (e *blockingFimExporter) SendRuleAlert(types.RuleFailure)               {}
 func (e *blockingFimExporter) SendMalwareAlert(malwaremanager.MalwareResult) {}
 func (e *blockingFimExporter) SendFimAlerts([]fimtypes.FimEvent) {
-	close(e.entered)
+	e.entered <- struct{}{}
 	<-e.release
+	e.completed <- struct{}{}
 }
 
 func TestBatchCollectorStopWaitsForInFlightExport(t *testing.T) {
@@ -30,7 +32,7 @@ func TestBatchCollectorStopWaitsForInFlightExport(t *testing.T) {
 	allowExportToFinish := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(allowExportToFinish)
 
-	exporter := &blockingFimExporter{entered: make(chan struct{}), release: release}
+	exporter := &blockingFimExporter{entered: make(chan struct{}, 1), completed: make(chan struct{}, 1), release: release}
 	collector := newBatchCollector(exporter, 1, time.Hour)
 	collector.start()
 	collector.addEvent(&fimtypes.FimEventImpl{Path: "/etc/test", EventType: fimtypes.FimEventTypeCreate})
@@ -47,9 +49,14 @@ func TestBatchCollectorStopWaitsForInFlightExport(t *testing.T) {
 		close(stopped)
 	}()
 	select {
+	case <-collector.stopWaitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("batch collector did not begin waiting for its exporter call")
+	}
+	select {
 	case <-stopped:
 		t.Fatal("batch collector returned from Stop before the exporter call finished")
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 
 	allowExportToFinish()
@@ -60,21 +67,23 @@ func TestBatchCollectorStopWaitsForInFlightExport(t *testing.T) {
 	}
 }
 
-func TestBatchCollectorStopBoundsExportWait(t *testing.T) {
+func TestBatchCollectorStopWaitsForAllInFlightExports(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	allowExportToFinish := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(allowExportToFinish)
 
-	exporter := &blockingFimExporter{entered: make(chan struct{}), release: release}
+	exporter := &blockingFimExporter{entered: make(chan struct{}, 2), completed: make(chan struct{}, 2), release: release}
 	collector := newBatchCollector(exporter, 1, time.Hour)
-	collector.shutdownTimeout = 50 * time.Millisecond
 	collector.start()
 	collector.addEvent(&fimtypes.FimEventImpl{Path: "/etc/test", EventType: fimtypes.FimEventTypeCreate})
-	select {
-	case <-exporter.entered:
-	case <-time.After(time.Second):
-		t.Fatal("batch collector did not start the exporter call")
+	collector.addEvent(&fimtypes.FimEventImpl{Path: "/etc/another", EventType: fimtypes.FimEventTypeCreate})
+	for range 2 {
+		select {
+		case <-exporter.entered:
+		case <-time.After(time.Second):
+			t.Fatal("batch collector did not start both exporter calls")
+		}
 	}
 
 	stopped := make(chan struct{})
@@ -83,13 +92,26 @@ func TestBatchCollectorStopBoundsExportWait(t *testing.T) {
 		close(stopped)
 	}()
 	select {
+	case <-collector.stopWaitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("batch collector did not begin waiting for its exporter calls")
+	}
+	select {
 	case <-stopped:
-		t.Fatal("batch collector returned before waiting for the in-flight export")
-	case <-time.After(10 * time.Millisecond):
+		t.Fatal("batch collector returned before the in-flight exports finished")
+	default:
+	}
+	allowExportToFinish()
+	for range 2 {
+		select {
+		case <-exporter.completed:
+		case <-time.After(time.Second):
+			t.Fatal("an exporter call did not finish after release")
+		}
 	}
 	select {
 	case <-stopped:
 	case <-time.After(time.Second):
-		t.Fatal("batch collector shutdown exceeded its export wait timeout")
+		t.Fatal("batch collector did not stop after all exporter calls finished")
 	}
 }

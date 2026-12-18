@@ -170,6 +170,14 @@ func main() {
 			_ = otelShutdown(shutdownCtx)
 		}
 	}
+	var fimManager *fimmanager.FIMManager
+	// FIM waits for every in-flight export. Register its drain before the
+	// telemetry defer so host sensor cleanup and telemetry flushing run first.
+	defer func() {
+		if fimManager != nil {
+			fimManager.Stop()
+		}
+	}()
 	defer flushOTEL()
 
 	// Emit Go runtime metrics only when metrics collection is configured;
@@ -531,7 +539,6 @@ func main() {
 	}
 
 	// Create the FIM manager
-	var fimManager *fimmanager.FIMManager
 	if cfg.EnableFIM {
 		// Initialize FIM-specific exporters
 		fimExportersConfig := cfg.FIM.GetFIMExportersConfig()
@@ -582,7 +589,6 @@ func main() {
 		if err != nil {
 			logger.L().Ctx(ctx).Fatal("error starting FIM manager", helpers.Error(err))
 		}
-		defer fimManager.Stop()
 	}
 
 	// The sandbox policy service starts as soon as the container collection
