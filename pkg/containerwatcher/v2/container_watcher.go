@@ -65,6 +65,7 @@ type ContainerWatcher struct {
 	processingDone                   chan struct{}
 	workerPoolDone                   chan struct{}
 	containerEolCancel               context.CancelFunc
+	collectionCtx                    context.Context
 	collectionCancel                 context.CancelFunc
 	collectionDone                   chan struct{}
 	containerCollectionInitAttempted bool
@@ -359,8 +360,7 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	// (eventProcessingLoop) and consumer (workerPoolLoop) goroutines, which both
 	// select on cw.ctx.Done(). The parent ctx is honored too.
 	cw.ctx, cw.cancel = context.WithCancel(ctx)
-	collectionCtx, cancelCollection := context.WithCancel(ctx)
-	cw.collectionCancel = cancelCollection
+	cw.collectionCtx, cw.collectionCancel = context.WithCancel(ctx)
 	eolCtx, cancelEol := context.WithCancel(ctx)
 	cw.containerEolCancel = cancelEol
 	startSucceeded := false
@@ -448,7 +448,7 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	}
 	var containerCollectionErr error
 	logger.L().TimedWrapper("StartContainerCollection", 5*time.Second, func() {
-		if err := startCollection(collectionCtx); err != nil {
+		if err := startCollection(cw.collectionCtx); err != nil {
 			containerCollectionErr = err
 			logger.L().Error("error starting container collection", helpers.Error(err))
 		}

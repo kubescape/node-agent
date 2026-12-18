@@ -3,6 +3,8 @@ package containerwatcher
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"testing"
@@ -10,14 +12,21 @@ import (
 
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	eventtypes "github.com/inspektor-gadget/inspektor-gadget/pkg/types"
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
+	"github.com/kubescape/node-agent/pkg/metricsmanager"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestStartFailureDoesNotCloseUninitializedContainerCollection(t *testing.T) {
@@ -109,6 +118,91 @@ func TestStartTracingFailureKeepsCollectionForFallbackEOLCleanup(t *testing.T) {
 	cw.Stop()
 	assert.False(t, cw.fallbackCollectionActive)
 	assert.False(t, cw.containerCollectionInitialized)
+}
+
+func TestStartTracingFailureFallbackKeepsContainerMetadataMonitoring(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "filter.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"includeNamespaces":[],"excludeNamespaces":["payments"]}`), 0600))
+	cfg := config.Config{EnableFIM: true, NamespaceFilterFile: path}
+	require.NoError(t, cfg.InitializeNamespaceFilter())
+
+	pod := &corev1.Pod{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "same-name", UID: "pod-uid"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "test:1"}}},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "app", ContainerID: "containerd://original-container"}}},
+	}
+	scheme := k8sruntime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	client := dynamicfake.NewSimpleDynamicClient(scheme, pod)
+	missingAttempted := make(chan struct{}, 1)
+	client.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		if action.(k8stesting.GetAction).GetName() == "missing-pod" {
+			select {
+			case missingAttempted <- struct{}{}:
+			default:
+			}
+			return true, nil, errors.New("pod not found")
+		}
+		return false, nil, nil
+	})
+	k8sCache := &countingK8sObjectCache{}
+	cw := &ContainerWatcher{
+		cfg:                             cfg,
+		containerProfileManager:         containerprofilemanager.CreateContainerProfileManagerMock(),
+		containerCollection:             &containercollection.ContainerCollection{},
+		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
+		objectCache:                     &countingObjectCache{k8sCache: k8sCache},
+		k8sClient:                       &k8sinterface.KubernetesApi{Context: t.Context(), DynamicClient: client},
+		metrics:                         metricsmanager.NewMetricsMock(),
+		clusterName:                     "test",
+	}
+	cw.startCollection = func(context.Context) error {
+		if err := cw.containerCollection.Initialize(); err != nil {
+			return err
+		}
+		cw.containerCollectionInitialized = true
+		return nil
+	}
+	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error {
+		return errors.New("tracing startup failed")
+	}
+
+	require.Error(t, cw.Start(context.Background()))
+	require.True(t, cw.fallbackCollectionActive)
+	require.Error(t, cw.ctx.Err(), "tracing failure must cancel the tracing context")
+
+	container := &containercollection.Container{}
+	container.Runtime.ContainerID = "original-container"
+	container.K8s.Namespace, container.K8s.PodName, container.K8s.ContainerName = "test", "same-name", "app"
+	container.K8s.PodUID = "pod-uid"
+	cw.containerCollection.AddContainer(container)
+	cw.containerCallbackAsync(containercollection.PubSubEvent{Type: containercollection.EventTypeAddContainer, Container: container})
+
+	data := k8sCache.GetSharedContainerData("original-container")
+	require.NotNil(t, data, "fallback collection must still acquire metadata for newly discovered containers")
+	require.Equal(t, "pod-uid", data.PodUID)
+
+	// Cancellation through Stop must still end metadata retries.
+	retryContainer := &containercollection.Container{}
+	retryContainer.Runtime.ContainerID = "retry-container"
+	retryContainer.K8s.Namespace, retryContainer.K8s.PodName, retryContainer.K8s.ContainerName = "test", "missing-pod", "app"
+	cw.containerCollection.AddContainer(retryContainer)
+	retryDone := make(chan struct{})
+	go func() {
+		defer close(retryDone)
+		cw.setSharedWatchedContainerData(retryContainer)
+	}()
+	waitClosed(t, missingAttempted, "first metadata lookup for the backoff retry")
+	select {
+	case <-retryDone:
+		t.Fatal("metadata retry returned before shutdown canceled the collection")
+	default:
+	}
+	cw.Stop()
+	waitClosed(t, retryDone, "metadata retry after Stop")
+	require.Error(t, cw.collectionCtx.Err())
+	assert.False(t, cw.fallbackCollectionActive)
 }
 
 func TestStopReleasesSaturatedWorkerPoolBeforeJoiningLoop(t *testing.T) {
