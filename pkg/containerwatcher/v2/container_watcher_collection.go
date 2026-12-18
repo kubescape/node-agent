@@ -22,8 +22,6 @@ import (
 
 // StartContainerCollection starts the container collection
 func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error {
-	cw.ctx = ctx
-
 	// This is needed when not running as gadget.
 	// https://github.com/inspektor-gadget/inspektor-gadget/blob/9a797dc046f8bc1f45e85f15db7e99dd4e5cb6e5/cmd/ig/containers/containers.go#L45-L46
 	if err := host.Init(host.Config{AutoMountFilesystems: true}); err != nil {
@@ -109,6 +107,7 @@ func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error 
 	if err := cw.containerCollection.Initialize(opts...); err != nil {
 		return fmt.Errorf("initializing container collection: %w", err)
 	}
+	cw.containerCollectionInitialized = true
 	logger.L().Info("ContainerManager - container collection initialized successfully")
 
 	// Create virtual host container if host monitoring enabled
@@ -133,7 +132,11 @@ func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error 
 	}
 
 	// Start monitoring for rule bindings notifications
-	go cw.startRunningContainers()
+	cw.collectionDone = make(chan struct{})
+	go func() {
+		defer close(cw.collectionDone)
+		cw.startRunningContainers(ctx)
+	}()
 
 	return nil
 }
@@ -143,15 +146,27 @@ func (cw *ContainerWatcher) StopContainerCollection() {
 	if cw.tracerCollection != nil {
 		cw.tracerCollection.Close()
 	}
-	if cw.containerCollection != nil {
+	if cw.containerCollectionInitialized && cw.containerCollection != nil {
 		cw.containerCollection.Close()
+		cw.containerCollectionInitialized = false
 	}
 }
 
 // startRunningContainers monitors for rule binding notifications
-func (cw *ContainerWatcher) startRunningContainers() {
-	for n := range *cw.ruleBindingPodNotify {
-		cw.addRunningContainers(&n)
+unc (cw *ContainerWatcher) startRunningContainers(ctx context.Context) {
+	if cw.ruleBindingPodNotify == nil || *cw.ruleBindingPodNotify == nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case n, ok := <-*cw.ruleBindingPodNotify:
+			if !ok {
+				return
+			}
+			cw.addRunningContainers(&n)
+		}
 	}
 }
 

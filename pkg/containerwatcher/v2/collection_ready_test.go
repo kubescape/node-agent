@@ -2,6 +2,7 @@ package containerwatcher
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,53 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStartFailureDoesNotCloseUninitializedContainerCollection(t *testing.T) {
+	cw := &ContainerWatcher{
+		cfg:                             config.Config{EnableFIM: true},
+		containerProfileManager:         containerprofilemanager.CreateContainerProfileManagerMock(),
+		containerCollection:             &containercollection.ContainerCollection{},
+		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
+	}
+	cw.startCollection = func(context.Context) error { return errors.New("collection initialization failed") }
+
+	err := cw.Start(context.Background())
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "collection initialization failed")
+	waitClosed(t, cw.containerEolHandlerDone, "EOL handler after failed collection initialization")
+}
+
+func TestStartTracingFailureKeepsCollectionForFallbackEOLCleanup(t *testing.T) {
+	ctx := context.Background()
+	eolHandled := make(chan struct{})
+	cw := &ContainerWatcher{
+		cfg:                             config.Config{EnableFIM: true},
+		containerProfileManager:         containerprofilemanager.CreateContainerProfileManagerMock(),
+		containerCollection:             &containercollection.ContainerCollection{},
+		containerEolNotificationChannel: make(chan *containercollection.Container, 1),
+		unregisterContainerFn:           func(*containercollection.Container) { close(eolHandled) },
+	}
+	cw.startCollection = func(context.Context) error {
+		if err := cw.containerCollection.Initialize(); err != nil {
+			return err
+		}
+		cw.containerCollectionInitialized = true
+		return nil
+	}
+	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error {
+		return errors.New("tracing startup failed")
+	}
+
+	err := cw.Start(ctx)
+	require.Error(t, err)
+	assert.True(t, cw.fallbackCollectionActive)
+	cw.containerEolNotificationChannel <- &containercollection.Container{}
+	waitClosed(t, eolHandled, "EOL cleanup during FIM-only fallback")
+
+	cw.Stop()
+	assert.False(t, cw.fallbackCollectionActive)
+	assert.False(t, cw.containerCollectionInitialized)
+}
 
 type startRecordingTracer struct {
 	eventType utils.EventType
@@ -199,10 +247,9 @@ func TestStartFailureClosesHookChannel(t *testing.T) {
 	assert.True(t, cw.Ready())
 }
 
-// TestContainerEOLHandlerStopsWithWatcherContext verifies that the EOL
-// notification goroutine exits when the watcher is canceled, even while its
-// parent context remains active.
-func TestContainerEOLHandlerStopsWithWatcherContext(t *testing.T) {
+// TestContainerEOLHandlerStopsWithWatcherLifecycle verifies that Stop joins
+// the EOL handler even while its parent context remains active.
+func TestContainerEOLHandlerStopsWithWatcherLifecycle(t *testing.T) {
 	parentCtx, cancelParent := context.WithCancel(context.Background())
 	defer cancelParent()
 	handlerEntered, releaseHandler := make(chan struct{}), make(chan struct{})
@@ -218,9 +265,7 @@ func TestContainerEOLHandlerStopsWithWatcherContext(t *testing.T) {
 			<-releaseHandler
 		},
 	}
-	// StartContainerCollection assigns cw.ctx after Start launches the EOL
-	// handler. The handler must retain the derived context captured by Start.
-	cw.startCollection = func(context.Context) error { cw.ctx = context.Background(); return nil }
+	cw.startCollection = func(context.Context) error { return nil }
 	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error { return nil }
 	require.NoError(t, cw.Start(parentCtx))
 	cw.containerEolNotificationChannel <- &containercollection.Container{}
