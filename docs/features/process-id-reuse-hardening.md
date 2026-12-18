@@ -115,11 +115,23 @@ value, so `readBootTimeNs` stamps the arrival with the wall clock, in nanosecond
 since the Unix epoch. A caller that feeds a start time with a scan event
 (`ProcessEvent.StartTimeNs` on a `ProcfsEvent`) must supply the process creation
 time in that unit. Both sides are then in one clock domain again, and the rule
-above still holds: the two wall-clock fields of `pendingExit` are not used. The
-clock must not report zero there, because zero means unknown and switches this
-layer off. A wall clock can be stepped: a backward step larger than the gap
-between the exit and the creation of the successor makes the guard delete, which
-is the behaviour without the guard.
+above still holds: the two wall-clock fields of `pendingExit` are not used. Zero
+still means unknown and switches this layer off, so the clock reports it only in
+the case below.
+
+A wall clock can be set backward, and that breaks the comparison in both
+directions: a live successor can look older than the exit (the guard deletes it,
+as it would without the guard), and a process created before the step can look
+newer than its own exit (the guard would keep a dead node, the harmful
+direction). The clock therefore compares the wall clock with the monotonic clock
+on every read (`wallClock`), and once it has seen the wall clock go backward it
+reports zero from then on, so exits are deleted unconditionally. A forward step
+keeps the order of creation and exit and changes nothing.
+
+`GetProcessBootTimeNs` returns whatever start time the side map holds. Outside
+Linux that is the Unix-epoch value the caller supplied, not nanoseconds since
+boot. A consumer that needs a boot-relative identity (the network stream process
+reference) must not be wired to it there.
 
 Two populations are deliberately **not** covered:
 

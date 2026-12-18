@@ -15,6 +15,11 @@ package processtreecreator
 // Returning 0 here would mean "unknown" to the delayed-deletion guard in
 // exitByPid and switch it off for every exit, so a delayed exit of an earlier
 // process could delete the node of a live process that reuses its pid.
+//
+// The clock reports 0 once it has seen the wall clock go backward; see
+// wallClock for why.
 func readBootTimeNs() uint64 {
-	return wallClockNs()
+	return defaultWallClock.nowNs()
 }
+
+var defaultWallClock = newWallClock()

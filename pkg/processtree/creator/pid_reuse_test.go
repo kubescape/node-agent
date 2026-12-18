@@ -248,7 +248,7 @@ func TestPidReuse_DelayedExit_LayerTwoKeepsNewerNodeWithoutRebuild(t *testing.T)
 // is switched off and the delayed exit deletes the live successor.
 func TestPidReuse_DelayedExit_WallClockKeepsNewerNode(t *testing.T) {
 	pt := newReuseTestCreator(t)
-	pt.nowBootNs = wallClockNs
+	pt.nowBootNs = newWallClock().nowNs
 
 	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ForkEvent, PID: 100, PPID: 1, Comm: "old"})
 	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ExitEvent, PID: 100, Comm: "exit", Timestamp: time.Now()})
@@ -281,9 +281,9 @@ func TestPidReuse_DelayedExit_WallClockKeepsNewerNode(t *testing.T) {
 // wall clock: the guard must keep only a node it can prove is newer.
 func TestPidReuse_DelayedExit_WallClockDeletesSameGeneration(t *testing.T) {
 	pt := newReuseTestCreator(t)
-	pt.nowBootNs = wallClockNs
+	pt.nowBootNs = newWallClock().nowNs
 
-	startNs := wallClockNs() - uint64(time.Minute)
+	startNs := uint64(time.Now().Add(-time.Minute).UnixNano())
 	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ProcfsEvent, PID: 100, PPID: 1, Comm: "old",
 		StartTimeNs: startNs})
 	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ExitEvent, PID: 100, Comm: "exit", Timestamp: time.Now()})
@@ -293,6 +293,38 @@ func TestPidReuse_DelayedExit_WallClockDeletesSameGeneration(t *testing.T) {
 	node, err := pt.GetProcessNode(100)
 	require.NoError(t, err)
 	assert.Nil(t, node, "an exited process must still be removed")
+}
+
+// A backward step of the wall clock between the creation of a process and the
+// arrival of its own exit makes the creation time look later than the exit. The
+// guard must not keep the dead node then: the clock reports unknown after a
+// backward step and the exit is deleted unconditionally.
+func TestPidReuse_DelayedExit_WallClockRollbackDeletesSameGeneration(t *testing.T) {
+	pt := newReuseTestCreator(t)
+	clock, advance, step := fakeWallClock()
+	pt.nowBootNs = clock.nowNs
+
+	advance(time.Minute)
+	startNs := clock.nowNs()
+	require.NotZero(t, startNs)
+	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ProcfsEvent, PID: 100, PPID: 1, Comm: "old",
+		StartTimeNs: startNs})
+
+	// The clock is set back by 50s, and the process exits 10s later.
+	step(-50 * time.Second)
+	advance(10 * time.Second)
+	pt.FeedEvent(conversion.ProcessEvent{Type: conversion.ExitEvent, PID: 100, Comm: "exit", Timestamp: time.Now()})
+
+	flushPendingExits(pt)
+
+	node, err := pt.GetProcessNode(100)
+	require.NoError(t, err)
+	assert.Nil(t, node, "a dead process must be removed even when the clock was set back before its exit")
+
+	pt.mutex.RLock()
+	_, stillPending := pt.pendingExits[100]
+	pt.mutex.RUnlock()
+	assert.False(t, stillPending)
 }
 
 // Layer 1 applies to exec, not only fork. An exec proves a live process holds the
