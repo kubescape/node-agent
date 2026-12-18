@@ -153,7 +153,7 @@ func (cw *ContainerWatcher) StopContainerCollection() {
 }
 
 // startRunningContainers monitors for rule binding notifications
-unc (cw *ContainerWatcher) startRunningContainers(ctx context.Context) {
+func (cw *ContainerWatcher) startRunningContainers(ctx context.Context) {
 	if cw.ruleBindingPodNotify == nil || *cw.ruleBindingPodNotify == nil {
 		return
 	}
