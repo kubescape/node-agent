@@ -1,6 +1,7 @@
 package igmetricsbridge
 
 import (
+	"context"
 	"testing"
 
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/metrics"
@@ -17,8 +18,8 @@ func TestInstallForwardsIGCountersToGlobalMeterProvider(t *testing.T) {
 	otel.SetMeterProvider(provider)
 	t.Cleanup(func() {
 		otel.SetMeterProvider(prev)
-		_ = metrics.RegisterProvider(prev)
-		_ = provider.Shutdown(t.Context())
+		metrics.UnregisterProvider(provider)
+		_ = provider.Shutdown(context.Background())
 	})
 
 	require.NoError(t, Install())

@@ -12,6 +12,8 @@ package iglogbridge
 
 import (
 	"io"
+	"maps"
+	"slices"
 
 	"github.com/kubescape/go-logger/helpers"
 	log "github.com/sirupsen/logrus"
@@ -36,25 +38,52 @@ func (*sink) Levels() []log.Level {
 	return log.AllLevels
 }
 
+func entryDetails(data log.Fields) []helpers.IDetails {
+	if len(data) == 0 {
+		return nil
+	}
+	details := make([]helpers.IDetails, 0, len(data))
+	for _, k := range slices.Sorted(maps.Keys(data)) {
+		v := data[k]
+		if k == log.ErrorKey {
+			if err, ok := v.(error); ok {
+				details = append(details, helpers.Error(err))
+				continue
+			}
+		}
+		switch val := v.(type) {
+		case string:
+			details = append(details, helpers.String(k, val))
+		case int:
+			details = append(details, helpers.Int(k, val))
+		case error:
+			details = append(details, helpers.String(k, val.Error()))
+		default:
+			details = append(details, helpers.Interface(k, val))
+		}
+	}
+	return details
+}
+
 func (s *sink) Fire(entry *log.Entry) error {
 	if entry.Level > s.baseline {
 		return nil
 	}
+	details := entryDetails(entry.Data)
 	switch entry.Level {
-	case log.PanicLevel:
-		// Hooks run before logrus's trailing panic(entry); logging at Fatal
-		// would os.Exit(1) and pre-empt a recoverable Go panic.
-		s.l.Error(entry.Message)
-	case log.FatalLevel:
-		s.l.Fatal(entry.Message)
+	case log.PanicLevel, log.FatalLevel:
+		// Hooks run before logrus's trailing panic(entry) or Exit(1); calling
+		// s.l.Fatal would os.Exit(1) before logrus runs exit handlers / ExitFunc
+		// or raises the panic.
+		s.l.Error(entry.Message, details...)
 	case log.ErrorLevel:
-		s.l.Error(entry.Message)
+		s.l.Error(entry.Message, details...)
 	case log.WarnLevel:
-		s.l.Warning(entry.Message)
+		s.l.Warning(entry.Message, details...)
 	case log.InfoLevel:
-		s.l.Info(entry.Message)
+		s.l.Info(entry.Message, details...)
 	default: // DebugLevel, TraceLevel
-		s.l.Debug(entry.Message)
+		s.l.Debug(entry.Message, details...)
 	}
 	return nil
 }

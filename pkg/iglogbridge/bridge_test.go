@@ -2,6 +2,7 @@ package iglogbridge
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -34,27 +35,35 @@ func TestLevel(t *testing.T) {
 }
 
 type fakeLogger struct {
-	level string
-	calls []string
+	level   string
+	calls   []string
+	details [][]helpers.IDetails
 }
 
 var _ helpers.ILogger = (*fakeLogger)(nil)
 
-func (f *fakeLogger) Fatal(msg string, _ ...helpers.IDetails) {
-	f.calls = append(f.calls, "fatal:"+msg)
+func (f *fakeLogger) record(level, msg string, details ...helpers.IDetails) {
+	f.calls = append(f.calls, level+":"+msg)
+	f.details = append(f.details, details)
 }
-func (f *fakeLogger) Error(msg string, _ ...helpers.IDetails) {
-	f.calls = append(f.calls, "error:"+msg)
+
+func (f *fakeLogger) Fatal(msg string, d ...helpers.IDetails) {
+	f.record("fatal", msg, d...)
 }
-func (f *fakeLogger) Success(msg string, _ ...helpers.IDetails) {
-	f.calls = append(f.calls, "success:"+msg)
+func (f *fakeLogger) Error(msg string, d ...helpers.IDetails) {
+	f.record("error", msg, d...)
 }
-func (f *fakeLogger) Warning(msg string, _ ...helpers.IDetails) {
-	f.calls = append(f.calls, "warning:"+msg)
+func (f *fakeLogger) Success(msg string, d ...helpers.IDetails) {
+	f.record("success", msg, d...)
 }
-func (f *fakeLogger) Info(msg string, _ ...helpers.IDetails) { f.calls = append(f.calls, "info:"+msg) }
-func (f *fakeLogger) Debug(msg string, _ ...helpers.IDetails) {
-	f.calls = append(f.calls, "debug:"+msg)
+func (f *fakeLogger) Warning(msg string, d ...helpers.IDetails) {
+	f.record("warning", msg, d...)
+}
+func (f *fakeLogger) Info(msg string, d ...helpers.IDetails) {
+	f.record("info", msg, d...)
+}
+func (f *fakeLogger) Debug(msg string, d ...helpers.IDetails) {
+	f.record("debug", msg, d...)
 }
 func (f *fakeLogger) Start(string, ...helpers.IDetails)                   {}
 func (f *fakeLogger) StopSuccess(string, ...helpers.IDetails)             {}
@@ -128,6 +137,62 @@ func TestInstall(t *testing.T) {
 		assert.NotNil(t, recovered)
 		assert.Contains(t, f.calls, "error:boom")
 		assert.NotContains(t, f.calls, "fatal:boom")
+	})
+
+	t.Run("WithError and WithField forward entry.Data as go-logger details", func(t *testing.T) {
+		t.Cleanup(resetLogrus)
+		std.ReplaceHooks(log.LevelHooks{})
+
+		f := &fakeLogger{level: "info"}
+		Install(f)
+
+		connErr := errors.New("permission denied")
+		log.WithError(connErr).WithField("container-client", "containerd").Error("failed to connect")
+
+		require.Equal(t, []string{"error:failed to connect"}, f.calls)
+		require.Len(t, f.details, 1)
+
+		got := make(map[string]any, len(f.details[0]))
+		for _, d := range f.details[0] {
+			got[d.Key()] = d.Value()
+		}
+		assert.Equal(t, "containerd", got["container-client"])
+		assert.Equal(t, connErr, got["error"])
+	})
+
+	t.Run("Fatal entries log at error so Logrus exit handlers and ExitFunc run", func(t *testing.T) {
+		t.Cleanup(resetLogrus)
+		std.ReplaceHooks(log.LevelHooks{})
+
+		prevExitFunc := std.ExitFunc
+		t.Cleanup(func() { std.ExitFunc = prevExitFunc })
+
+		var exitCode int
+		var exitCalled bool
+		std.ExitFunc = func(code int) {
+			exitCalled = true
+			exitCode = code
+		}
+
+		active := true
+		handlerRan := false
+		t.Cleanup(func() { active = false })
+		log.RegisterExitHandler(func() {
+			if active {
+				handlerRan = true
+			}
+		})
+
+		f := &fakeLogger{level: "info"}
+		Install(f)
+
+		log.WithField("component", "test").Fatal("fatal boom")
+
+		assert.True(t, handlerRan, "expected Logrus exit handler to run")
+		assert.True(t, exitCalled, "expected Logrus ExitFunc to run")
+		assert.Equal(t, 1, exitCode)
+		assert.Contains(t, f.calls, "error:fatal boom")
+		assert.NotContains(t, f.calls, "fatal:fatal boom")
 	})
 }
 
