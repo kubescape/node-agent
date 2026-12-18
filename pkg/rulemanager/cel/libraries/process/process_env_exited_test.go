@@ -80,8 +80,9 @@ func TestProcessEnvFollowsExec(t *testing.T) {
 	_, err = stdin.Write([]byte("\n"))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
-		return err == nil && string(comm) == "sleep\n"
+		// Not /proc/<pid>/comm: execve sets it before the new environ is readable.
+		env, err := GetProcessEnv(pid)
+		return err == nil && env["OWNER"] == "new"
 	}, 10*time.Second, 10*time.Millisecond)
 
 	require.Equal(t, types.String("new"), eval(owner))
