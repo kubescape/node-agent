@@ -42,7 +42,7 @@ func TestStartReleasesNestedTrackerWhenCollectionFails(t *testing.T) {
 	cw := newNestedTestWatcher(refs)
 	cw.startCollection = func(context.Context) error { return errors.New("no runtime") }
 
-	require.Error(t, cw.Start(context.Background()))
+	require.Error(t, cw.Start(t.Context()))
 	assert.Equal(t, 0, refs.refs, "the failed Start kept a tracker reference")
 	assert.False(t, cw.nestedStarted)
 
@@ -55,7 +55,7 @@ func TestStartReleasesNestedTrackerWhenTracingFails(t *testing.T) {
 	cw := newNestedTestWatcher(refs)
 	cw.startTracing = func(context.Context, <-chan struct{}, time.Time) error { return errors.New("no tracers") }
 
-	require.Error(t, cw.Start(context.Background()))
+	require.Error(t, cw.Start(t.Context()))
 	assert.Equal(t, 0, refs.refs, "the failed Start kept a tracker reference")
 	assert.False(t, cw.nestedStarted)
 }
@@ -72,9 +72,9 @@ func TestFailedStartRetryAndStopLeaveNoNestedTrackerReference(t *testing.T) {
 		return nil
 	}
 
-	require.Error(t, cw.Start(context.Background()))
+	require.Error(t, cw.Start(t.Context()))
 	fail = false
-	require.NoError(t, cw.Start(context.Background()))
+	require.NoError(t, cw.Start(t.Context()))
 	assert.Equal(t, 1, refs.refs, "a running watcher holds one reference")
 
 	cw.Stop()
@@ -88,7 +88,7 @@ func TestStartLeavesNestedTrackerAloneWhenDisabled(t *testing.T) {
 	cw := newNestedTestWatcher(refs)
 	cw.cfg.NestedContainersEnabled = false
 
-	require.NoError(t, cw.Start(context.Background()))
+	require.NoError(t, cw.Start(t.Context()))
 	assert.Equal(t, 0, refs.refs)
 	cw.Stop()
 	assert.Equal(t, 0, refs.refs)
