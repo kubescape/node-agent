@@ -167,6 +167,49 @@ func TestCsvExporter(t *testing.T) {
 	}
 }
 
+func TestCsvExporterLogsWriteFailures(t *testing.T) {
+	if _, err := os.Stat("/dev/full"); err != nil {
+		t.Skip("/dev/full is only available on Linux")
+	}
+
+	ruleAlert := &types.GenericRuleFailure{
+		BaseRuntimeAlert: armotypes.BaseRuntimeAlert{
+			AlertName: "testrule", FixSuggestions: "Check the profile",
+			Timestamp: time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+		},
+		RuntimeProcessDetails: armotypes.ProcessTree{ProcessTree: armotypes.Process{PID: 10, PPID: 3, Comm: "test-process"}},
+		RuntimeAlertK8sDetails: armotypes.RuntimeAlertK8sDetails{
+			ContainerID: "testcontainerid", ContainerName: "testcontainer",
+			Namespace: "testnamespace", PodName: "testpodname",
+		},
+		RuleAlert: armotypes.RuleAlert{RuleDescription: "test rule"},
+	}
+	malwareAlert := &mmtypes.GenericMalwareResult{
+		BasicRuntimeAlert: armotypes.BaseRuntimeAlert{
+			AlertName: "testmalware", Size: "2MiB", MD5Hash: "testmd5",
+			SHA1Hash: "testsha1", SHA256Hash: "testsha256",
+		},
+		RuntimeProcessDetails: armotypes.ProcessTree{ProcessTree: armotypes.Process{Cmdline: "test --malware"}},
+		TriggerEvent: &utils.StructEvent{
+			ContainerID: "testmalwarecontainerid", Container: "testmalwarecontainer",
+			ContainerImage: "testmalwareimage", ContainerImageDigest: "testmalwaredigest",
+			Namespace: "testnamespace", Pod: "testpod",
+		},
+		MalwareRuntimeAlert: armotypes.MalwareAlert{MalwareDescription: "test malware"},
+	}
+
+	logs := captureCsvExporterLogs(t)
+	exporter := &CsvExporter{CsvRulePath: "/dev/full", CsvMalwarePath: "/dev/full"}
+	exporter.SendRuleAlert(ruleAlert)
+	exporter.SendMalwareAlert(malwareAlert)
+
+	entries := logs.AllEntries()
+	require.Len(t, entries, 2)
+	require.Equal(t, logrus.ErrorLevel, entries[0].Level)
+	require.Contains(t, entries[0].Message, "failed to write rule alert to csv")
+	require.Contains(t, entries[1].Message, "failed to write malware alert to csv")
+}
+
 func TestCsvExporterSkipsUnsetDestinations(t *testing.T) {
 	logs := captureCsvExporterLogs(t)
 	exporter := &CsvExporter{}
