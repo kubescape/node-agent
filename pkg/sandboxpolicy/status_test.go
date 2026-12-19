@@ -1481,3 +1481,59 @@ func TestExecEndedUnknownReplacesOnlyRetainingClause(t *testing.T) {
 		})
 	}
 }
+
+type execRootRateBackend struct {
+	execRootBackend
+	rates RateReport
+}
+
+func (r *execRootRateBackend) SampleRates(time.Time) {}
+func (r *execRootRateBackend) PolicyRates(types.UID, time.Time) (RateReport, bool) {
+	return r.rates, true
+}
+
+// A Strict own-limit next to another True Degraded cause keeps both reasons:
+// a consumer filtering on ExecTaskLimit still finds it.
+func TestStatusExecLimitReasonBesideOtherDegraded(t *testing.T) {
+	c, _, _, _ := setup(t)
+	p := parseTypedPolicy(t, policy("policy", "ns"))
+	c.backend = &execRootRateBackend{
+		execRootBackend: execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}, ok: true,
+			report: ExecRootReport{Bindings: 1, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Lead: "ns/p/c"}}},
+		rates: RateReport{Suppressed: 2, SuppressedNote: "privilege 2"},
+	}
+	var deg *metav1.Condition
+	for _, cond := range c.report(p, nil).Status.Conditions {
+		if cond.Type == "Degraded" {
+			deg = &cond
+		}
+	}
+	if deg == nil || deg.Status != metav1.ConditionTrue {
+		t.Fatalf("Degraded %+v, want True", deg)
+	}
+	reasons := strings.Split(deg.Reason, ",")
+	if !slices.Contains(reasons, "VerdictsSuppressed") || !slices.Contains(reasons, "ExecTaskLimit") {
+		t.Fatalf("Degraded reason %q, want both VerdictsSuppressed and ExecTaskLimit", deg.Reason)
+	}
+	if !strings.Contains(deg.Message, "privilege 2") || !strings.Contains(deg.Message, "TASK own-limit") {
+		t.Fatalf("Degraded message %q, want both causes", deg.Message)
+	}
+}
+
+// With several bindings at the limit, the usage names the binding it belongs
+// to and the unreaped count is the total across them, not the lead's share.
+func TestStatusExecLimitUnreapedAcrossBindings(t *testing.T) {
+	note := execLimitStrictNote(ExecRootReport{Bindings: 2, TaskStrict: ExecLimitAgg{Count: 2, Used: 0, Limit: 128, Unreaped: 6, Lead: "ns/a/c", More: 1}})
+	for _, want := range []string{"ns/a/c uses 0 of 128", "6 used slots across these 2 bindings"} {
+		if !strings.Contains(note, want) {
+			t.Fatalf("note %q, want %q", note, want)
+		}
+	}
+	if strings.Contains(note, "6 of the used slots") {
+		t.Fatalf("note %q reads the total as the lead's share", note)
+	}
+	one := execLimitStrictNote(ExecRootReport{Bindings: 1, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Unreaped: 3, Lead: "ns/p/c"}})
+	if !strings.Contains(one, "(128 of 128) on ns/p/c") || !strings.Contains(one, "3 of the used slots") {
+		t.Fatalf("single-binding note %q changed", one)
+	}
+}

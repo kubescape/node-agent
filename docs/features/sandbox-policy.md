@@ -4563,16 +4563,19 @@ that binding is **Ready `False`** with reason `ExecTaskLimit` or `ExecWorkLimit`
 and the message "new processes and threads run without being checked"; a plan
 with any Strict policy refuses the exec (fail closed), so the binding stays
 **Ready `True`** and reports the full share in the existing `Degraded` condition
-with the same reason. Known limit (Audit): Ready returns to `True` 60 s after the
+with the same reason (added to the reason list when `Degraded` is already
+`True` for another cause, for example `VerdictsSuppressed,ExecTaskLimit`). Known limit (Audit): Ready returns to `True` 60 s after the
 last refusal, also while processes that started over the share still run
 unchecked. A Strict process refused at its container's own limit stays refused
 until it exits, and its later refusals keep the reason active, also after the
 share has emptied (the use can then read "0 of 32"). The text names the lead container (namespace/pod/container)
-and "and N more", and the current use and share ("90 of 128" — the use may be
-below the share during the window). When the TASK share is full and some of the
-used slots are exited processes the container's own parent did not reap, the text
-adds "N of the used slots belong to exited processes that the container's own
-parent did not reap".
+and its current use and share ("90 of 128" — the use may be below the share
+during the window); with several bindings at the limit, the use is labelled as
+the lead's ("ns/p/c uses 90 of 128, and N more"). When the TASK share is full and
+some of the used slots are exited processes the container's own parent did not
+reap, the text adds "N of the used slots belong to exited processes that the
+container's own parent did not reap", or with several bindings "N used slots
+across these M bindings belong to ...", the total across them.
 When IG cannot read the refusal count (the scope's anchor is unreadable), no
 own-limit is asserted: only the existing root-anchor text is reported. A policy
 with no binding at a limit is unaffected: a healthy neighbour stays Ready.

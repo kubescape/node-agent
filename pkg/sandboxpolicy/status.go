@@ -570,6 +570,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		case degraded.Status == metav1.ConditionUnknown:
 			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: execLimitReason(execRoot, false), Message: note + "; " + degraded.Message}
 		default:
+			// Keep the limit in the reason list too: a consumer filtering
+			// on ExecTaskLimit/ExecWorkLimit must still find it.
+			degraded.Reason, _ = BoundConditionReason(degraded.Reason + "," + execLimitReason(execRoot, false))
 			degraded.Message += "; " + note
 		}
 	}
@@ -1176,12 +1179,25 @@ func execLeadSuffix(a ExecLimitAgg) string {
 }
 
 // execLimitPart renders one own-limit aggregate: "<n> exec binding(s) at the
-// <resource> own-limit (<used> of <limit>) on <lead> and <m> more", with the
-// unreaped clause (TASK only) from the aggregate's own class.
+// <resource> own-limit (<used> of <limit>) on <lead>" for one binding, or
+// "(<lead> uses <used> of <limit>, and <m> more)" for several, with the
+// unreaped clause (TASK only): the total across the aggregate's bindings.
 func execLimitPart(resource string, a ExecLimitAgg) string {
-	s := fmt.Sprintf("%d exec binding(s) at the %s own-limit (%d of %d)%s", a.Count, resource, a.Used, a.Limit, execLeadSuffix(a))
+	if a.Count <= 1 {
+		s := fmt.Sprintf("%d exec binding(s) at the %s own-limit (%d of %d)%s", a.Count, resource, a.Used, a.Limit, execLeadSuffix(a))
+		if resource == "TASK" && a.Unreaped > 0 {
+			s += fmt.Sprintf("; %d of the used slots belong to exited processes that the container's own parent did not reap", a.Unreaped)
+		}
+		return s
+	}
+	// Several bindings: Used/Limit are the lead's alone, Unreaped is the total.
+	lead := a.Lead
+	if lead == "" {
+		lead = "the first"
+	}
+	s := fmt.Sprintf("%d exec binding(s) at the %s own-limit (%s uses %d of %d, and %d more)", a.Count, resource, lead, a.Used, a.Limit, a.More)
 	if resource == "TASK" && a.Unreaped > 0 {
-		s += fmt.Sprintf("; %d of the used slots belong to exited processes that the container's own parent did not reap", a.Unreaped)
+		s += fmt.Sprintf("; %d used slots across these %d bindings belong to exited processes that their containers' own parents did not reap", a.Unreaped, a.Count)
 	}
 	return s
 }
