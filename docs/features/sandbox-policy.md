@@ -735,10 +735,18 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   publication (False, counted by the gauge as ineligible; an unstamped
   census with nothing else counted is Unknown, gauge `unknown`), also for a reconcile between
   refreshes: until the next refresh reads IG again, none reports the older
-  clean read or tries the switch again. A census with IG's sticky
-  history is read once per route incarnation and kept (it never becomes
-  eligible): later reads report the lasting history without live counts
-  ("live process counts not read again"), never a stale count. The reads run
+  clean read or tries the switch again. Sticky history is read again at
+  every turn, like the live counts: IG counts the private procfs that runc or
+  crun mounts for an exec as sticky and takes that count back a moment later,
+  so a read in between says lasting history for that read only. Known limit:
+  IG takes that count back with an optional fentry on `mount_too_revealing`.
+  On a kernel where it cannot load, IG starts without it and logs one warning
+  at start; the node stays Ready and no status names the missing program. The
+  count then stays, so an Audit container that a runtime exec entry has
+  entered with a private procfs cannot switch live to Strict until it
+  restarts: each switch is refused, and the policy reports the refusal
+  (reason `ExecModeSwitchRestartRequired` when nothing else is wrong).
+  Nothing more is allowed. The reads run
   outside the controller lock (a start-gate bind takes it within its work
   deadline): at the start of each refresh, for the bindings the previous
   reconciles asked for, all within one budget of an IG operation timeout
@@ -747,8 +755,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   their turn, so a census that hangs at every refresh delays the other
   bindings but never keeps them from being read. While a binding only waits
   for its turn (skipped or cut short, nothing else changed) its last read
-  stands when that read was not eligible: lasting history, which cannot
-  end, and also live-only history or a failed read. So its status, counter
+  stands when that read was not eligible: lasting or live-only history, or a
+  failed read. So its status, counter
   and gauge do not change from one refresh to the next because another
   binding's read hangs. Live history that ended meanwhile is therefore
   still reported, with the counts of that last read, until the binding's
@@ -819,6 +827,20 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   is status only: enforcement is unchanged. A failed node start is Ready False
   (`SharedNodeStartFailed`, with the error) and is retried after a backoff
   of 1 s doubling up to 1 min, not on every reconcile.
+- **Strict lockout while the node is not Ready.** With the exec restart
+  fence active, a node Ready failure (any reason above, a fail-closed
+  NotReady window included) leaves no Strict container's protection
+  confirmed. The controller refences each one (`ExecFence.Refence` on an
+  unconfirmed exec route), and the fence's Strict fallback refuses every exec
+  in it with `EPERM`, allowed paths included. New Strict pods on the node are
+  refused the same way. The policies report Ready False
+  (`SharedNodeNotReady`). Audit containers are never refenced and keep
+  running. When the node is Ready again, the next reconcile hands each Strict
+  container back to its policy. A fail-closed window ends 5 minutes after the
+  last failure, so on a node with few execs one or two failures lock every
+  Strict container on the node for about 5 minutes. A container that reaches
+  its own limit (`QUOTA`, reason `ExecOwnLimit`) is not a node fault and does
+  not do this.
 - An exec or fork of a task without birth lineage (a runtime entry such as
   `kubectl exec`) is IG's ENTRY class: it is not an engine fault, so it never
   moves the fail-closed rate (SUB-10297, needs the IG pin that carries the
@@ -2244,8 +2266,7 @@ switch after a hold does not judge them again (see
   could-not-be-read state names the route the binding has (the held
   allow-all hold, an unconfirmed route, or the last-good Audit route).
   Only a stamped census whose
-  counts agree with IG's verdict keeps the lasting history (read once,
-  then claimed without its live counts). Any of them keeps the last-good Audit
+  counts agree with IG's verdict claims lasting history. Any of them keeps the last-good Audit
   route: no intent, nothing strengthened, Ready False with reason
   `ExecModeSwitchRestartRequired` and the counts ("Audit to Strict not
   applied: the container has Audit history (...); restart the container to
@@ -2522,7 +2543,11 @@ switch after a hold does not judge them again (see
   - A `kubectl exec` (or `crictl exec`) session in an Audit container
     blocks the switch while it runs (one untracked task). With runc or crun
     it leaves no lasting history, so the switch goes through after it exits
-    (`TestExecHoldControllerE2EKernel` case `switch-untracked`, runc).
+    (`TestExecHoldControllerE2EKernel` case `switch-untracked`, runc). The
+    runtime's own private procfs mount is the one exception to look for: if
+    IG's census at the commit falls between the mount and the moment IG takes
+    its count back, that attempt is refused; the Audit route stays and the
+    next refresh tries again.
     Three kinds of entry still leave lasting history, and the switch is
     then refused until the container restarts: an exec into a pod with
     `hostUsers: false` (exec enforcement refuses such pods anyway), a tool
@@ -4527,6 +4552,50 @@ A revision update of a bound container does not re-check the lease, so the
 policy's later revisions keep publishing to that binding, and its passes
 outside the anchored root stay reported as uncertain in `ExecRootMismatch`. In
 Strict the barrier denies these calls.
+
+### Exec own-limit and account-leak reports
+
+Each exec binding has its own per-container TASK and WORK share (QUOTA). When a
+binding is at a full share now (IG reports the refusal as active within a 60 s
+window), the policy reports it per the binding's committed exec class, not the
+policy's own mode: a plan where every policy is Audit runs the exec unchecked, so
+that binding is **Ready `False`** with reason `ExecTaskLimit` or `ExecWorkLimit`
+and the message "new processes and threads run without being checked"; a plan
+with any Strict policy refuses the exec (fail closed), so the binding stays
+**Ready `True`** and reports the full share in the existing `Degraded` condition
+with the same reason. Known limit (Audit): Ready returns to `True` 60 s after the
+last refusal, also while processes that started over the share still run
+unchecked. A Strict process refused at its container's own limit stays refused
+until it exits, and its later refusals keep the reason active, also after the
+share has emptied (the use can then read "0 of 32"). The text names the lead container (namespace/pod/container)
+and "and N more", and the current use and share ("90 of 128" — the use may be
+below the share during the window). When the TASK share is full and some of the
+used slots are exited processes the container's own parent did not reap, the text
+adds "N of the used slots belong to exited processes that the container's own
+parent did not reap".
+When IG cannot read the refusal count (the scope's anchor is unreadable), no
+own-limit is asserted: only the existing root-anchor text is reported. A policy
+with no binding at a limit is unaffected: a healthy neighbour stays Ready.
+
+A binding whose account leak check found a TASK or WORK charge with no live owner
+is **Ready `False`** (reason `ExecSlotLeak`) in both classes, with "N exec
+account charge(s) have no live owner on <container>"; a due check that could not
+read reports the same reason with "could not be checked on <container>". A leak
+wins over a full share. These reasons
+set only the Ready and the Degraded condition; the fence, the start gate and a
+protection fault already decide Ready before them and are never masked.
+
+At the node, QUOTA (a container's own share is full or contended) and
+UNSUPPORTED (a fork IG does not support) refusals are taken out of the
+fail-closed rate, so like a task
+without birth lineage they make the node **Degraded, never NotReady**, for the
+60 s window. The node also reports every held account (IG
+`NodeEnforcer.HeldLeaks`) as Degraded, a gone container's withdrawn route
+included: a charge with no live owner or an unreadable check is `ExecSlotLeak`,
+while exited-but-unreaped slots are reported apart under `ExecTaskLimit` (not a
+leak). The container is named while its binding is live and the name is
+remembered until the slot is recycled, otherwise the line names the slot; a
+failed read of the held accounts keeps the known names and says so.
 
 [Exec root contract: kernel e2e](sandbox-policy-kernel-e2e.md) runs these
 cases on real CRI pods on a disposable guest.

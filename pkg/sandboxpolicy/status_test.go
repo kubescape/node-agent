@@ -1265,9 +1265,17 @@ type execRootBackend struct {
 	fakeBackend
 	report ExecRootReport
 	ok     bool
+	// byUID, when non-nil, reports per policy (an absent UID has no bindings).
+	byUID map[types.UID]ExecRootReport
 }
 
-func (r *execRootBackend) ExecRootStatus(types.UID) (ExecRootReport, bool) { return r.report, r.ok }
+func (r *execRootBackend) ExecRootStatus(uid types.UID) (ExecRootReport, bool) {
+	if r.byUID != nil {
+		rep, ok := r.byUID[uid]
+		return rep, ok
+	}
+	return r.report, r.ok
+}
 
 // The exec root anchor is reported in its own condition, never as a fault:
 // Ready and Degraded are unchanged.
@@ -1308,6 +1316,124 @@ func TestStatusReportsExecRootMismatch(t *testing.T) {
 		case tc.reason == "RootMismatch" && !strings.Contains(got.Message, "3 exec pass(es)"):
 			t.Errorf("%s: message %q", name, got.Message)
 		}
+	}
+}
+
+// The own-limit and account-leak reports drive the per-policy Ready and
+// Degraded: a Strict-class limit stays Ready with an ExecTaskLimit/ExecWorkLimit
+// Degraded reason, an Audit-class limit is Ready False with the same reason, a
+// leak is Ready False (ExecSlotLeak) in either class, and a leak wins over a
+// limit. The class is the binding's (the report), not the policy's mode.
+func TestStatusExecOwnLimitAndLeak(t *testing.T) {
+	find := func(conds []metav1.Condition, typ string) *metav1.Condition {
+		for i := range conds {
+			if conds[i].Type == typ {
+				return &conds[i]
+			}
+		}
+		return nil
+	}
+	for _, tc := range []struct {
+		name         string
+		report       ExecRootReport
+		wantReady    metav1.ConditionStatus
+		wantReadyWhy string
+		readyMsg     string
+		degradedWhy  string // "" means no True Degraded condition expected
+		degradedMsg  string
+	}{
+		{"strict task", ExecRootReport{Bindings: 1, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Lead: "ns/p/c"}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecTaskLimit", "TASK own-limit (128 of 128) on ns/p/c"},
+		{"strict task unreaped", ExecRootReport{Bindings: 1, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Unreaped: 3}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecTaskLimit", "3 of the used slots belong to exited processes that the container's own parent did not reap"},
+		{"strict work", ExecRootReport{Bindings: 1, WorkStrict: ExecLimitAgg{Count: 1, Used: 64, Limit: 64}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecWorkLimit", "WORK own-limit (64 of 64)"},
+		{"audit task", ExecRootReport{Bindings: 1, TaskAudit: ExecLimitAgg{Count: 1, Used: 90, Limit: 128}},
+			metav1.ConditionFalse, "ExecTaskLimit", "new processes and threads run without being checked", "", ""},
+		{"audit work", ExecRootReport{Bindings: 1, WorkAudit: ExecLimitAgg{Count: 1, Used: 64, Limit: 64}},
+			metav1.ConditionFalse, "ExecWorkLimit", "WORK own-limit (64 of 64)", "", ""},
+		{"slot leak", ExecRootReport{Bindings: 1, SuspectedCharges: 2, SuspectedLeak: ExecLimitAgg{Count: 1, Lead: "ns/p/c"}},
+			metav1.ConditionFalse, "ExecSlotLeak", "2 exec account charge(s) have no live owner on ns/p/c", "", ""},
+		{"leak unreadable", ExecRootReport{Bindings: 1, UnreadableLeak: ExecLimitAgg{Count: 1, Lead: "ns/p/c"}},
+			metav1.ConditionFalse, "ExecSlotLeak", "could not be checked on ns/p/c", "", ""},
+		{"leak wins over audit limit", ExecRootReport{Bindings: 1, TaskAudit: ExecLimitAgg{Count: 1, Used: 1, Limit: 128}, SuspectedCharges: 1, SuspectedLeak: ExecLimitAgg{Count: 1, Lead: "ns/p/c"}},
+			metav1.ConditionFalse, "ExecSlotLeak", "no live owner", "", ""},
+		{"mixed strict task and audit work", ExecRootReport{Bindings: 2, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128}, WorkAudit: ExecLimitAgg{Count: 1, Used: 64, Limit: 64}},
+			metav1.ConditionFalse, "ExecWorkLimit", "", "ExecTaskLimit", "TASK own-limit"},
+		{"clean", ExecRootReport{Bindings: 1}, metav1.ConditionTrue, "Reconciled", "", "", ""},
+	} {
+		c, _, _, _ := setup(t)
+		p := parseTypedPolicy(t, policy("policy", "ns"))
+		c.backend = &execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}, report: tc.report, ok: true}
+		conds := c.report(p, nil).Status.Conditions
+		ready := conds[0]
+		if ready.Status != tc.wantReady || ready.Reason != tc.wantReadyWhy {
+			t.Fatalf("%s: Ready %s/%s, want %s/%s", tc.name, ready.Status, ready.Reason, tc.wantReady, tc.wantReadyWhy)
+		}
+		if tc.readyMsg != "" && !strings.Contains(ready.Message, tc.readyMsg) {
+			t.Fatalf("%s: Ready message %q, want %q", tc.name, ready.Message, tc.readyMsg)
+		}
+		deg := find(conds, "Degraded")
+		switch {
+		case tc.degradedWhy == "":
+			if deg != nil && deg.Status == metav1.ConditionTrue {
+				t.Fatalf("%s: unexpected Degraded %+v", tc.name, *deg)
+			}
+		default:
+			if deg == nil || deg.Status != metav1.ConditionTrue || deg.Reason != tc.degradedWhy {
+				t.Fatalf("%s: Degraded %+v, want reason %s", tc.name, deg, tc.degradedWhy)
+			}
+			if tc.degradedMsg != "" && !strings.Contains(deg.Message, tc.degradedMsg) {
+				t.Fatalf("%s: Degraded message %q, want %q", tc.name, deg.Message, tc.degradedMsg)
+			}
+		}
+		// No own-limit/leak case ever adds a legacy new condition type.
+		for _, typ := range []string{"ExecTaskLimit", "ExecWorkLimit", "ExecSlotLeak", "TaskOwnLimit", "WorkOwnLimit"} {
+			if find(conds, typ) != nil {
+				t.Fatalf("%s: own-limit must not add a %q condition type (reason only)", tc.name, typ)
+			}
+		}
+	}
+
+	// Non-interference: a protection failure (Ready not True) is never masked by
+	// a leak report; the fence, start gate and a Fault reach the Ready decision
+	// the same way (all set Ready != True before the override). A leak report
+	// must also leave every other condition (what those subsystems produce)
+	// exactly as it is: it only ever changes Ready and the Degraded condition.
+	c, _, _, _ := setup(t)
+	p := parseTypedPolicy(t, policy("policy", "ns"))
+	back := &execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}}
+	c.backend = back
+	failure := &protectionError{errors.Join(ErrWitnessUnknown, errProtectionUnconfirmed)}
+	back.report, back.ok = ExecRootReport{}, false
+	without := c.report(p, failure).Status.Conditions
+	back.report, back.ok = ExecRootReport{Bindings: 1, SuspectedCharges: 5, SuspectedLeak: ExecLimitAgg{Count: 1}}, true
+	with := c.report(p, failure).Status.Conditions
+	ready := with[0]
+	if ready.Status == metav1.ConditionTrue || ready.Reason == "ExecSlotLeak" {
+		t.Fatalf("a leak must not override a non-Ready protection status: %s/%s", ready.Status, ready.Reason)
+	}
+	withOther, withoutOther := without[1:], with[1:]
+	if len(withOther) != len(withoutOther) {
+		t.Fatalf("a leak report changed the other conditions: %d vs %d", len(withoutOther), len(withOther))
+	}
+	for i := range withOther {
+		if withOther[i].Type != withoutOther[i].Type || withOther[i].Reason != withoutOther[i].Reason || withOther[i].Message != withoutOther[i].Message {
+			t.Fatalf("a leak report changed condition %q", withOther[i].Type)
+		}
+	}
+
+	// A second policy with no bindings of its own stays Ready while the first
+	// has a leak (the report is read per policy UID).
+	c2, _, _, _ := setup(t)
+	pA := parseTypedPolicy(t, policy("a", "ns"))
+	pB := parseTypedPolicy(t, policy("b", "ns"))
+	c2.backend = &execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}, byUID: map[types.UID]ExecRootReport{pA.identity.UID: {Bindings: 1, SuspectedCharges: 1, SuspectedLeak: ExecLimitAgg{Count: 1}}}}
+	if ra := c2.report(pA, nil).Status.Conditions[0]; ra.Status != metav1.ConditionFalse || ra.Reason != "ExecSlotLeak" {
+		t.Fatalf("policy A should be ExecSlotLeak: %s/%s", ra.Status, ra.Reason)
+	}
+	if rb := c2.report(pB, nil).Status.Conditions[0]; rb.Status != metav1.ConditionTrue {
+		t.Fatalf("policy B should stay Ready: %s/%s", rb.Status, rb.Reason)
 	}
 }
 
