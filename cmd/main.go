@@ -235,12 +235,8 @@ func main() {
 	// watcher is stuck: the node keeps working, but containers are no longer
 	// detected until node-agent restarts.
 	healthManager.AddLivenessCheck("container-hook", containerhook.Health)
-	healthCtx, stopHealth := context.WithCancel(ctx)
-	healthStopped := healthManager.Start(healthCtx)
-	defer func() {
-		stopHealth()
-		<-healthStopped
-	}()
+	stopHealth, finishHealth := startHealthShutdown(ctx, healthManager.Start)
+	defer finishHealth()
 
 	// Create clients
 	logger.L().Info("Kubernetes mode is true")
@@ -797,6 +793,21 @@ func main() {
 // watcher's Start wait for the sandbox policy service's start: its node start
 // (FullStartupTimeout) plus a margin.
 const sandboxTracerDelayBound = igbackend.FullStartupTimeout + 30*time.Second
+
+// startHealthShutdown starts the health server on a cancelable child context.
+// stopHealth cancels it without waiting for in-flight HTTP requests to drain,
+// so the shutdown path can start sandbox cleanup immediately. finishHealth
+// cancels the server if still running and waits for it to stop; main defers it
+// before registering the remaining cleanup defers so they run while the health
+// server drains, and the join still completes before exit.
+func startHealthShutdown(ctx context.Context, start func(context.Context) <-chan struct{}) (stopHealth, finishHealth func()) {
+	healthCtx, cancel := context.WithCancel(ctx)
+	stopped := start(healthCtx)
+	return cancel, func() {
+		cancel()
+		<-stopped
+	}
+}
 
 // waitInBackground runs wait in a goroutine and delivers its result.
 func waitInBackground(wait func() error) <-chan error {
