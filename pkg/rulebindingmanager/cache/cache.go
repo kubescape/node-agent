@@ -441,14 +441,20 @@ func (c *RBCache) addPod(ctx context.Context, pod *corev1.Pod) []rulebindingmana
 	if c.isOutdated(pod) {
 		return nil
 	}
+	// recordPod drops a replaced pod's memberships before evaluating its
+	// successor. The container watcher tracks bindings by name across UIDs.
+	podName := uniqueName(pod)
+	wasBound := c.podToRBNames.Has(podName)
 	c.recordPod(pod, false)
 
-	// if pod is already in the cache, and its labels have not changed, ignore
-	podName := uniqueName(pod)
 	if c.allPods.Contains(podName) && c.podToRBNames.Has(podName) {
 		return nil
 	}
-	return c.evaluatePod(ctx, pod)
+	events := c.evaluatePod(ctx, pod)
+	if wasBound && !c.podToRBNames.Has(podName) {
+		events = append(events, rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, *pod))
+	}
+	return events
 }
 
 // evaluatePod makes the memberships of a pod match its labels: it attaches the rule
@@ -458,11 +464,7 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 	var excluded []string
 	podName := uniqueName(pod)
 
-	// add the pods to list of all pods only after the pod is processed
-	defer func() {
-		c.allPods.Add(podName)
-		c.rulesForPod.Remove(podName)
-	}()
+	complete := true
 
 	for _, rb := range c.rbNameToRB.Values() {
 		// if rb.GetNamespace() != "" && rb.GetNamespace() != pod.GetNamespace() {
@@ -476,6 +478,7 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 		// check pod selectors
 		podSelector, err := metav1.LabelSelectorAsSelector(&rb.Spec.PodSelector)
 		if err != nil {
+			complete = false
 			logger.L().Warning("RBCache - failed to parse pod selector", helpers.String("ruleBiding", uniqueName(&rb)), helpers.Error(err))
 			continue
 		}
@@ -493,6 +496,7 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 		// check namespace selectors
 		nsSelector, err := metav1.LabelSelectorAsSelector(&rb.Spec.NamespaceSelector)
 		if err != nil {
+			complete = false
 			logger.L().Warning("RBCache - failed to parse ns selector", helpers.String("ruleBiding", uniqueName(&rb)), helpers.Error(err))
 			continue
 		}
@@ -501,6 +505,7 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 			// get related namespaces
 			namespaces, err := c.k8sClient.GetKubernetesClient().CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: nsSelectorStr})
 			if err != nil {
+				complete = false
 				logger.L().Warning("RBCache - failed to list namespaces", helpers.String("ruleBiding", uniqueName(&rb)), helpers.String("nsSelector", nsSelectorStr), helpers.Error(err))
 				continue
 			}
@@ -534,8 +539,16 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 		c.rbNameToPods.Get(rbName).Remove(podName)
 		if rbNames.Cardinality() == 0 {
 			c.podToRBNames.Delete(podName)
-			rbs = append(rbs, rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, *pod))
 		}
+	}
+
+	// Even a partial evaluation can change the rules. Retry incomplete
+	// checks on the next event, even if the pod's labels stay the same.
+	c.rulesForPod.Remove(podName)
+	if complete {
+		c.allPods.Add(podName)
+	} else {
+		c.allPods.Remove(podName)
 	}
 	return rbs
 }
