@@ -144,9 +144,49 @@ func TestReplacedPodWithoutBindings(t *testing.T) {
 	c.AddHandler(t.Context(), testPod("web", "A", "old"))
 	assertBindings(t, c, "web", "old")
 
-	c.AddHandler(t.Context(), testPod("web", "B", "new"))
-
+	replacement := testPod("web", "B", "new")
+	events := c.addPod(t.Context(), replacement)
 	assertBindings(t, c, "web")
+	require.Len(t, events, 1)
+	assert.Equal(t, rulebindingmanager.Removed, events[0].Action)
+	assert.Equal(t, *replacement, events[0].Pod)
+	assert.Empty(t, c.addPod(t.Context(), replacement), "a replay must not remove the pod twice")
+}
+
+func TestRetryFailedNamespaceCheck(t *testing.T) {
+	for _, replacement := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replacement=%t", replacement), func(t *testing.T) {
+			c := testCache()
+			c.AddHandler(t.Context(), testBinding("all", "1", ""))
+			selected := testBinding("selected", "2", "")
+			selected.Object["spec"].(map[string]any)["namespaceSelector"] = withoutLabel("excluded")
+			c.AddHandler(t.Context(), selected)
+			if replacement {
+				c.AddHandler(t.Context(), testPod("web", "A", "app"))
+				assertBindings(t, c, "web", "all", "selected")
+			}
+
+			api := c.k8sClient.GetKubernetesClient().(*k8sfake.Clientset)
+			lists := 0
+			api.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+				lists++
+				if lists == 1 {
+					return true, nil, k8serrors.NewServiceUnavailable("temporary failure")
+				}
+				return false, nil, nil
+			})
+			pod := testPod("web", "B", "app")
+			c.AddHandler(t.Context(), pod)
+			assertBindings(t, c, "web", "all")
+			assert.False(t, c.allPods.Contains("default/web"))
+
+			c.ModifyHandler(t.Context(), pod)
+			assertBindings(t, c, "web", "all", "selected")
+			assert.True(t, c.allPods.Contains("default/web"))
+			c.ModifyHandler(t.Context(), pod)
+			assert.Equal(t, 2, lists, "stop retrying after a successful check")
+		})
+	}
 }
 
 // A binding event lists pods from the API server, so it can meet the replacement
