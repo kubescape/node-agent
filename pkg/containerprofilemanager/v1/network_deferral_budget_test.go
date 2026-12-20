@@ -8,6 +8,8 @@ import (
 	"github.com/DmitriyVTitov/size"
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/common"
+	"github.com/kubescape/node-agent/pkg/containerprofilemanager/iginventory"
+	"github.com/kubescape/node-agent/pkg/k8sclient"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +38,7 @@ func TestNetworkDeferralBudgetEmitsOverflow(t *testing.T) {
 					if kind == EndpointKindService {
 						cd.servicePorts[current] = []uint16{8080, 9090}
 					}
-					for _, neighbor := range cd.getEgressNetworkNeighbors("", "default", client, nil, nil, nil, false) {
+					for _, neighbor := range cd.getEgressNetworkNeighbors("", "default", client, k8sclient.NewEndpointSliceLister(client), nil, nil, nil, false) {
 						require.Equal(t, current.Destination.IPAddress, neighbor.IPAddress)
 						emitted = append(emitted, networkPortValues(neighbor.Ports)...)
 					}
@@ -63,7 +65,7 @@ func TestNetworkDeferralBudgetEmitsOverflow(t *testing.T) {
 						cd.networkDeferredUntil[event] = time.Now().Add(-time.Second)
 					}
 				}
-				for _, neighbor := range cd.getEgressNetworkNeighbors("", "default", client, nil, nil, nil, final == "forced") {
+				for _, neighbor := range cd.getEgressNetworkNeighbors("", "default", client, k8sclient.NewEndpointSliceLister(client), nil, nil, nil, final == "forced") {
 					emitted = append(emitted, networkPortValues(neighbor.Ports)...)
 				}
 				cd.emptyEvents()
@@ -90,12 +92,12 @@ func TestNetworkDeferralBudgetReclaimsResolvedEntries(t *testing.T) {
 	cost := int64(size.Of(first) + networkNeighborIncrement(cd, first))
 	cd.networkDeferredSizeLimit = 2 * cost
 	inv := newMockK8sInventory()
-	require.Empty(t, cd.getEgressNetworkNeighbors("", "default", nil, nil, inv, nil, false))
+	require.Empty(t, cd.getEgressNetworkNeighbors("", "default", nil, nil, nil, iginventory.New(inv), nil, false))
 	cd.emptyEvents()
 	require.Equal(t, 2*cost, cd.networkDeferredSize)
 	deadline := cd.networkDeferredUntil[second]
 	inv.podsByIP[first.Destination.IPAddress] = &common.SlimPod{SlimObjectMeta: common.SlimObjectMeta{Name: "api", Namespace: "default", Labels: map[string]string{"app": "api"}}, Status: common.SlimPodStatus{PodIP: first.Destination.IPAddress}}
-	require.Len(t, cd.getEgressNetworkNeighbors("", "default", nil, nil, inv, nil, false), 1)
+	require.Len(t, cd.getEgressNetworkNeighbors("", "default", nil, nil, nil, iginventory.New(inv), nil, false), 1)
 	cd.emptyEvents()
 	require.Equal(t, cost, cd.networkDeferredSize)
 	require.Equal(t, map[NetworkEvent]int64{second: cost}, cd.networkDeferredSizes)
@@ -105,7 +107,7 @@ func TestNetworkDeferralBudgetReclaimsResolvedEntries(t *testing.T) {
 	cd.networks.Add(third)
 	cd.activeNetworks = mapset.NewSet(third)
 	cd.networkFlushForSize = true
-	require.Empty(t, cd.getEgressNetworkNeighbors("", "default", nil, nil, inv, nil, false), "released capacity must admit the new peer")
+	require.Empty(t, cd.getEgressNetworkNeighbors("", "default", nil, nil, nil, iginventory.New(inv), nil, false), "released capacity must admit the new peer")
 	cd.emptyEvents()
 	require.Equal(t, 2*cost, cd.networkDeferredSize)
 	require.Equal(t, 2, cd.networks.Cardinality())

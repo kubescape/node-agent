@@ -45,7 +45,7 @@ func TestNamespaceFilterRapidProfileReadmission(t *testing.T) {
 	}
 	cache.SetSharedContainerData("running", shared())
 	store := &storage.StorageHttpClientMock{}
-	manager, err := NewContainerProfileManager(t.Context(), cfg, &k8sclient.K8sClientMock{}, cache, store, &dnsmanager.DNSManagerMock{}, &seccompmanager.SeccompManagerMock{}, nil, nil, nil)
+	manager, err := NewContainerProfileManager(t.Context(), cfg, &k8sclient.K8sClientMock{}, k8sclient.NewEndpointSliceLister(&k8sclient.K8sClientMock{}), nil, cache, store, &dnsmanager.DNSManagerMock{}, &seccompmanager.SeccompManagerMock{}, nil, nil, nil)
 	require.NoError(t, err)
 	defer manager.Close()
 	container := &containercollection.Container{}

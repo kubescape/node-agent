@@ -13,7 +13,7 @@ import (
 	igtypes "github.com/inspektor-gadget/inspektor-gadget/pkg/types"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
-	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 )
 
 const (
@@ -326,7 +326,7 @@ func (r *peerRepair) lookupWithExpected(ip, expectedNamespace, expectedName stri
 	return peerIdentity{}, false
 }
 
-func (r *peerRepair) repair(d datasource.DataSource, data datasource.Data, ev *utils.DatasourceEvent) bool {
+func (r *peerRepair) repair(d datasource.DataSource, data datasource.Data, ev *datasourceevent.DatasourceEvent) bool {
 	if r.isStopped() {
 		return false
 	}

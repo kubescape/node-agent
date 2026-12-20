@@ -40,8 +40,8 @@ require (
 	github.com/joncrlsn/dque v0.0.0-20241024143830-7723fd131a64
 	github.com/kubescape/backend v0.0.39
 	github.com/kubescape/go-logger v0.0.35
-	github.com/kubescape/k8s-interface v0.0.214
-	github.com/kubescape/storage v0.0.426-0.20261209145311-d16b448c9117
+	github.com/kubescape/k8s-interface v0.0.240
+	github.com/kubescape/storage v0.0.451
 	github.com/kubescape/storage/pkg/apiauth v0.1.0
 	github.com/kubescape/workerpool v0.0.0-20250526074519-0e4a4e7f44cf
 	github.com/moby/sys/mountinfo v0.7.2
@@ -72,7 +72,7 @@ require (
 	go.opentelemetry.io/proto/otlp v1.11.1
 	go.uber.org/goleak v1.3.0
 	go.uber.org/multierr v1.11.0
-	golang.org/x/net v0.62.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/tools v0.52.0
@@ -124,7 +124,6 @@ require (
 	github.com/OneOfOne/xxhash v1.2.8 // indirect
 	github.com/ProtonMail/go-crypto v1.4.1 // indirect
 	github.com/STARRY-S/zip v0.2.3 // indirect
-	github.com/SergJa/jsonhash v0.0.0-20210531165746-fc45f346aa74 // indirect
 	github.com/VividCortex/ewma v1.2.0 // indirect
 	github.com/acarl005/stripansi v0.0.0-20180116102854-5a71ef0e047d // indirect
 	github.com/acobaugh/osrelease v0.1.0 // indirect
@@ -353,7 +352,6 @@ require (
 	github.com/muesli/termenv v0.16.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
-	github.com/ncw/directio v1.0.5 // indirect
 	github.com/nix-community/go-nix v0.0.0-20250101154619-4bdde671e0a1 // indirect
 	github.com/notaryproject/notation-core-go v1.3.0 // indirect
 	github.com/notaryproject/notation-go v1.3.2 // indirect
@@ -387,7 +385,6 @@ require (
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/common v0.72.0 // indirect
 	github.com/prometheus/otlptranslator v1.0.0 // indirect
-	github.com/puzpuzpuz/xsync/v2 v2.4.1 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/rust-secure-code/go-rustaudit v0.0.0-20250226111315-e20ec32e963c // indirect
@@ -472,7 +469,7 @@ require (
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	go4.org v0.0.0-20230225012048-214862532bf5 // indirect
 	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba // indirect
 	golang.org/x/image v0.45.0 // indirect
 	golang.org/x/mod v0.42.0 // indirect
@@ -511,7 +508,6 @@ require (
 	sigs.k8s.io/kustomize/kyaml v0.21.1 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
-	zombiezen.com/go/sqlite v1.4.0 // indirect
 )
 
 // Pinned to the merge commit of kubescape/inspektor-gadget#90 (61309edb: BPF and the product objects and images rotated: a container's own share limit is counted apart from node faults (QUOTA, UNSUPPORTED); a refused adoption counts ADOPTION; the private procfs that a runtime exec entry mounts is live history (an optional fentry on mount_too_revealing); per-binding unreaped and account-leak reports), on top of the merge commit of #86 (6cd74946: Go only, no BPF or product object change: a revision that the end of its context stopped before its publish, or after a refused one, is ErrSharedRevisionNotCommitted once its route reads back unchanged; ErrSharedSetnsStashMissed, the node's counted setns stash misses, which node-agent reports as Degraded SetnsStashMissed), on top of the merge commit of #85 (c0e07f72: BPF and all product objects and images rotated: the root barrier judges unshare(UNSHARE_EMPTY_MNTNS), Linux 7.1, as CLONE_NEWNS), on top of the merge commit of #83 (85aeacac: BPF and all product objects and images rotated: the root barrier compares the low 32 bits of the x86_64 syscall number; a runtime exec entry, runc or crun, into an Audit container is live history, not sticky, for a later Audit to Strict switch; a new fexit on proc_ns_file, which the exec product kernel gate requires (KernelCheckTraceTarget); ErrSharedClassChangeUnstamped, the Audit history IG cannot read, which node-agent retries as unread), on top of the merge commit of #84 (image facts test fixture only) and the merge commit of #82 (Go only: a cancelled or failed stage releases its policy object, and one that cannot be released is retried and counted, PolicyObjectsOrphaned), on top of the merge commit of #80 (b795ff0e: Go only, no BPF or product object change: productCommander.revise reads the route back after a lost reply, a cancelled context or an invariant code and decides committed, not committed (ErrSharedRevisionNotCommitted, object released) or undecidable (ErrSharedPublishUnknown with From/To, object kept pending, PublishUnconfirmed Degraded report); a command that never ran is not committed; recycle and a first publication clear the slot's revision reports); main there also has #81 (a0b94ce6: nestedcontainers drops socket-less packets in the host netns; node-agent enables nested containers by default, docs/features/nested-containers.md); on top of the merge commit of #78 (4a2729b5: product pins rotated for the live exec class change; the compiled-in image advertises enforce-exec-shared-class-change), on top of the merge commit of #77 (304e7c5a: live class change Go API: NodeEnforcer.SupportsClassChange, SharedBindingPolicy.AllowClassChange, ErrSharedRevisionDraining, ErrSharedClassChangeTainted), on top of the merge commit of #76 (a54b0204: live class change BPF, drain-then-flip and taint census), on top of the merge commit of #75 (a02348be: restartfence StrengthenChild and CommitClassWeaken), on top of #72 (2c5d8a10: nested container events); main there includes #74 and #73 (container-hook tests only) and #70 (303bbcaf: the container hook records execve args with a kprobe) down to #66.
