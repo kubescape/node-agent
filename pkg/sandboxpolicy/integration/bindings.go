@@ -43,8 +43,8 @@ func SnapshotBindingsFromContainers(ctx context.Context, client kubernetes.Inter
 
 // SnapshotSelectedBindings requires runtime identities only for authoritatively
 // selected Kubernetes workloads. It does not inherit observer namespace/agent
-// exemptions: an explicitly selected but observer-ignored container still fails
-// if discovery cannot provide its exact identity.
+// exemptions: an explicitly selected but observer-ignored container is reported
+// missing if discovery does not list it.
 func SnapshotSelectedBindings(ctx context.Context, client kubernetes.Interface, collection *containercollection.ContainerCollection, nodeName string, selector func(sandboxpolicy.Binding) bool) ([]sandboxpolicy.Binding, error) {
 	if collection == nil {
 		return nil, fmt.Errorf("container collection is unavailable")
@@ -56,10 +56,11 @@ func SnapshotSelectedBindings(ctx context.Context, client kubernetes.Interface, 
 
 // SnapshotSelectedBindingsFromContainers is the selected-only snapshot variant
 // for explicit runtime collections. Unmatched entries authorize no binding and
-// may be ignored. Missing or contradictory selected identities reject the whole
-// snapshot, never silently reducing protection. A selected live container that
-// is not yet correlated returns the correlated bindings together with a
-// *sandboxpolicy.BindingPendingError: the caller binds those and reports pending.
+// may be ignored. Contradictory selected identities reject the whole snapshot,
+// never silently reducing protection. A selected container that is live but not
+// yet correlated, or Running in the API but not discovered, returns the
+// correlated bindings together with a *sandboxpolicy.BindingPendingError: the
+// caller binds those and reports pending.
 func SnapshotSelectedBindingsFromContainers(ctx context.Context, client kubernetes.Interface, containers []*containercollection.Container, nodeName string, selector func(sandboxpolicy.Binding) bool) ([]sandboxpolicy.Binding, error) {
 	if selector == nil {
 		return nil, fmt.Errorf("selected snapshot requires a policy selector")
@@ -519,6 +520,9 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 		}
 		result = append(result, binding)
 	}
+	// missing: selected containers the API reports Running that discovery does
+	// not list. Only they wait; the rest of the snapshot applies.
+	var missing []sandboxpolicy.Binding
 	for key, binding := range expected {
 		if seen[key] {
 			continue
@@ -553,16 +557,21 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 			result = append(result, pb)
 			continue
 		}
-		if selector == nil || selector(binding) {
+		if selector == nil {
 			return nil, fmt.Errorf("running Kubernetes container %s missing from runtime discovery", key)
 		}
-	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].Runtime != result[j].Runtime {
-			return result[i].Runtime < result[j].Runtime
+		if selector(binding) {
+			missing = append(missing, binding)
 		}
-		return result[i].ContainerID < result[j].ContainerID
-	})
+	}
+	for _, list := range [][]sandboxpolicy.Binding{result, missing} {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].Runtime != list[j].Runtime {
+				return list[i].Runtime < list[j].Runtime
+			}
+			return list[i].ContainerID < list[j].ContainerID
+		})
+	}
 	if prestart != nil {
 		for _, key := range settling {
 			if _, kept := mismatched[key]; !kept && !unsettled[key] {
@@ -579,12 +588,14 @@ func snapshotBindings(ctx context.Context, client kubernetes.Interface, containe
 	for _, key := range slices.Sorted(maps.Keys(mismatched)) {
 		contradicted = append(contradicted, mismatched[key])
 	}
-	if pending > 0 || len(unclaimed) > 0 || len(contradicted) > 0 {
+	if pending > 0 || len(unclaimed) > 0 || len(contradicted) > 0 || len(missing) > 0 {
 		// Non-fatal: the correlated set is complete and still bound; only the
 		// pending containers wait (and keep every policy Ready False). An
 		// unclaimed container only keeps an existing binding of its own. A
-		// contradicted prestart binding stays bound and counts as pending.
-		return result, &sandboxpolicy.BindingPendingError{Containers: pending + len(contradicted), Live: live, Unclaimed: unclaimed, Mismatched: contradicted}
+		// contradicted prestart binding stays bound and counts as pending. A
+		// missing container keeps its existing binding and concerns only the
+		// policies that select it.
+		return result, &sandboxpolicy.BindingPendingError{Containers: pending + len(contradicted), Live: live, Unclaimed: unclaimed, Mismatched: contradicted, Missing: missing}
 	}
 	return result, nil
 }

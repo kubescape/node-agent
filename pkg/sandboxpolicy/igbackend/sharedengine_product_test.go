@@ -154,6 +154,26 @@ func TestApplySharedNodeHealthProduct(t *testing.T) {
 	notReady := healthy
 	notReady.Ready = fmt.Errorf("%w: reaper stopped", fullruntime.ErrSharedNodeNotReady)
 	notReady.Degraded = adoption.Degraded
+	quota := healthy
+	quota.FailClosed.State = fullruntime.SharedFailClosedDegraded
+	quota.FailClosedErr = fmt.Errorf("window: %w", fullruntime.ErrSharedFailClosedDegraded) // as IG returns it
+	quota.Degraded = quota.FailClosedErr
+	quota.FailClosed.Recent.Quota = 2
+	quota.FailClosed.RecentSpan = 60 * time.Second
+	unsupported := healthy
+	unsupported.FailClosed.State = fullruntime.SharedFailClosedDegraded
+	unsupported.FailClosedErr = fmt.Errorf("window: %w", fullruntime.ErrSharedFailClosedDegraded) // as IG returns it
+	unsupported.Degraded = unsupported.FailClosedErr
+	unsupported.FailClosed.Recent.Unsupported = 3
+	unsupported.FailClosed.RecentSpan = 60 * time.Second
+	degradedAndUnknown := quota
+	degradedAndUnknown.FailClosedErr = errors.Join(quota.FailClosedErr, fullruntime.ErrSharedFailClosedUnknown)
+	degradedAndNotReady := quota
+	degradedAndNotReady.FailClosedErr = errors.Join(quota.FailClosedErr, fullruntime.ErrSharedFailClosedNotReady)
+	heldLeak := healthy
+	heldLeak.HeldLeakDetails = []string{"exec slot leak on ns/p/c (container gone): 2 account charge(s) with no live owner"}
+	heldUnreaped := healthy
+	heldUnreaped.HeldUnreapedDetails = []string{"3 exited process(es) on ns/p/c were not reaped by the container's own parent and keep their exec slots"}
 	witness := healthy
 	witness.FailClosed.State = fullruntime.SharedFailClosedNotReady
 	unavailable := SharedNodeHealth{Unavailable: fmt.Errorf("shared product engine unavailable: no image entry: %w", fullruntime.ErrSharedNativeUnavailable)}
@@ -182,6 +202,12 @@ func TestApplySharedNodeHealthProduct(t *testing.T) {
 		{"missed setns stash and image ledger", missedLedger, []metav1.Condition{controllerReady}, "True", "Reconciled", "ImageLedger,SetnsStashMissed"},
 		{"node NotReady", notReady, []metav1.Condition{controllerReady}, "False", "SharedNodeNotReady", "SharedNodeDegraded"},
 		{"fail-closed witness NotReady", witness, []metav1.Condition{controllerReady}, "False", "SharedNodeNotReady", ""},
+		{"exec own-limit QUOTA (cell 14)", quota, []metav1.Condition{controllerReady}, "True", "Reconciled", "ExecOwnLimit,FailClosedDegraded"},
+		{"exec unsupported fork UNSUPPORTED (cell 15)", unsupported, []metav1.Condition{controllerReady}, "True", "Reconciled", "ExecUnsupportedFork,FailClosedDegraded"},
+		{"Degraded window and an unknown witness", degradedAndUnknown, []metav1.Condition{controllerReady}, "False", "SharedNodeNotReady", "FailClosedDegraded"},
+		{"Degraded window and a NotReady rate", degradedAndNotReady, []metav1.Condition{controllerReady}, "False", "SharedNodeNotReady", "FailClosedDegraded"},
+		{"held account leak (gone container)", heldLeak, []metav1.Condition{controllerReady}, "True", "Reconciled", "ExecSlotLeak"},
+		{"held unreaped slots (not a leak)", heldUnreaped, []metav1.Condition{controllerReady}, "True", "Reconciled", "ExecTaskLimit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := apply(tc.health, tc.controller...)
@@ -196,6 +222,15 @@ func TestApplySharedNodeHealthProduct(t *testing.T) {
 	}
 	if c := apply(unavailable); !strings.Contains(c["Ready"].Message, "no image entry") {
 		t.Fatalf("unavailable reason not reported: %+v", c["Ready"])
+	}
+	if c := apply(quota, controllerReady); !strings.Contains(c["Degraded"].Message, "a container's own share is full or contended") {
+		t.Fatalf("QUOTA text not reported: %+v", c["Degraded"])
+	}
+	if c := apply(unsupported, controllerReady); !strings.Contains(c["Degraded"].Message, "a fork that IG does not support") {
+		t.Fatalf("UNSUPPORTED text not reported: %+v", c["Degraded"])
+	}
+	if c := apply(heldLeak, controllerReady); !strings.Contains(c["Degraded"].Message, "no live owner") || c["Ready"].Status != metav1.ConditionTrue {
+		t.Fatalf("held leak must be Degraded, never NotReady: %+v / %+v", c["Degraded"], c["Ready"])
 	}
 	if c := apply(notReady, controllerReady); !strings.Contains(c["Ready"].Message, "reaper stopped") {
 		t.Fatalf("NotReady reason not reported: %+v", c["Ready"])

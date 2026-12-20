@@ -253,6 +253,16 @@ func (r *e2eReceiver) since(from int) []sandboxpolicy.Verdict {
 	defer r.mu.Unlock()
 	return append([]sandboxpolicy.Verdict(nil), r.verdicts[from:]...)
 }
+
+// reset drops the collected verdicts. A long soak needs it: growing a list of
+// hundreds of MB froze the whole test process for about a second on amd64, and
+// allowed forks were refused meanwhile.
+func (r *e2eReceiver) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.verdicts = nil
+}
+
 func (r *e2eReceiver) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -58,6 +58,7 @@ func TestLoadConfig(t *testing.T) {
 				},
 				HostSBOMRescanInterval:         24 * time.Hour,
 				HostSbomOffloadEnabled:         true,
+				NestedContainersEnabled:        true,
 				MaxSniffingTime:                24 * time.Hour,
 				UpdateDataPeriod:               10 * time.Minute,
 				NodeProfileInterval:            1 * time.Minute,
@@ -1148,6 +1149,26 @@ func TestSandboxPolicyStartGateExemptionAnnotation(t *testing.T) {
 			cfg, err := LoadConfigOptional(dir, false)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, cfg.SandboxPolicyGateExemptionKey)
+		})
+	}
+}
+
+func TestLoadConfig_NestedContainersEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		json string
+		want bool
+	}{
+		{"on by default", `{}`, true},
+		{"turned off", `{"nestedContainersEnabled":false}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(dir+"/config.json", []byte(tc.json), 0o600))
+			cfg, err := LoadConfigOptional(dir, false)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.NestedContainersEnabled)
 		})
 	}
 }

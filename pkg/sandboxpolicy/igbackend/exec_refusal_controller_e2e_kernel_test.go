@@ -316,6 +316,13 @@ func (w *e2eStatusWriter) WriteStatus(_ context.Context, r *api.SandboxPolicyNod
 	return nil
 }
 
+// forget drops uid's report, so the next one read was written after it.
+func (w *e2eStatusWriter) forget(uid string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.reports, uid)
+}
+
 func (w *e2eStatusWriter) ready(uid string) (metav1.Condition, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()

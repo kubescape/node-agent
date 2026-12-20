@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
@@ -60,10 +61,11 @@ func (b Binding) RuntimePodUID() types.UID {
 // it is non-fatal: Refresh binds those as usual, and every policy reports
 // Ready False with reason BindingPending while the snapshot has a pending
 // container (Containers) or the controller keeps an existing binding for an
-// unclaimed one (Kept). A snapshot whose only live uncorrelated containers
-// are unclaimed and keep no binding leaves every policy Ready; it is still
-// not a complete snapshot, so restart survival does not settle. Returned
-// without bindings, it is an ordinary failed snapshot.
+// unclaimed one (Kept). A container missing from runtime discovery (Missing)
+// does so only for the policies that select it. A snapshot whose only live
+// uncorrelated containers are unclaimed and keep no binding leaves every policy
+// Ready; it is still not a complete snapshot, so restart survival does not
+// settle. Returned without bindings, it is an ordinary failed snapshot.
 type BindingPendingError struct {
 	// Containers counts the selected, uncorrelated live containers on the node.
 	Containers int
@@ -98,12 +100,37 @@ type BindingPendingError struct {
 	// attest), is counted in Containers, so no policy reports Ready, and
 	// stays in the prestart registry; the rest of the snapshot applies.
 	Mismatched []Binding
+	// Missing holds the API identity (no cgroup, PID or mount namespace) of
+	// each selected container that the API reports Running and that runtime
+	// discovery does not list, typically one of a pod being deleted. It is
+	// not counted in Containers: only the policies that select it report it.
+	// The controller keeps an existing binding of it and never creates one.
+	Missing []Binding
 }
 
-// Keeps reports whether b's exact runtime identity is a pending or an
-// unclaimed live container: an existing binding of it is kept.
-func (e *BindingPendingError) Keeps(b Binding) bool {
-	return sameRuntimeIdentity(e.Live, b) || sameRuntimeIdentity(e.Unclaimed, b)
+// Keep returns an existing binding b as it is kept, and whether it is: its
+// exact runtime identity is a pending or an unclaimed live container, or its
+// container is missing from runtime discovery. The binding of a missing
+// container gets the pod's current labels; its runtime identity never changes.
+func (e *BindingPendingError) Keep(b Binding) (Binding, bool) {
+	for _, m := range e.Missing {
+		// The API knows no cgroup or PID, so the container ID and the runtime
+		// pod UID (which a re-created mirror object does not change) match.
+		if m.Runtime == b.Runtime && m.ContainerID == b.ContainerID && m.RuntimePodUID() == b.RuntimePodUID() {
+			b.PodLabels, b.NamespaceLabels = cloneLabels(m.PodLabels), cloneLabels(m.NamespaceLabels)
+			return b, true
+		}
+	}
+	return b, sameRuntimeIdentity(e.Live, b) || sameRuntimeIdentity(e.Unclaimed, b)
+}
+
+// replacePending returns err, which wraps old, with old replaced by next and
+// the message prefix old was wrapped in kept.
+func replacePending(err error, old, next *BindingPendingError) error {
+	if prefix, ok := strings.CutSuffix(err.Error(), old.Error()); ok && prefix != "" {
+		return fmt.Errorf("%s%w", prefix, next)
+	}
+	return next
 }
 
 // sameRuntimeIdentity reports whether one of live has b's exact runtime identity.
@@ -126,6 +153,9 @@ func (e *BindingPendingError) Error() string {
 	}
 	for _, b := range e.Mismatched {
 		message += fmt.Sprintf("; container %s://%s (%s/%s %s) contradicts the identity the start gate registered for it (not reported protected)", b.Runtime, b.ContainerID, b.Namespace, b.PodName, b.ContainerName)
+	}
+	for _, b := range e.Missing {
+		message += fmt.Sprintf("; running Kubernetes container %s://%s (%s/%s %s) missing from runtime discovery", b.Runtime, b.ContainerID, b.Namespace, b.PodName, b.ContainerName)
 	}
 	return message
 }
@@ -736,10 +766,9 @@ type RateReport struct {
 	SuppressedUnknown string
 }
 
-// ExecRootReport is the root anchor state of a policy's exec bindings on
-// this node (IG SharedBindingStatus.RootAnchored and RootMismatches). It is a
-// report, never a fault: a Strict binding fails closed on a root mismatch,
-// an Audit binding reports those execs uncertain.
+// ExecRootReport is the root anchor, own-limit and account-leak state of a
+// policy's exec bindings on this node (IG SharedBindingStatus). Every field is
+// a report, never a fault.
 type ExecRootReport struct {
 	// Bindings counts the policy's committed exec bindings; Unanchored those
 	// whose kernel root anchor is not recorded (yet).
@@ -749,6 +778,57 @@ type ExecRootReport struct {
 	// were UNKNOWN. Root changes (seqcount) also count, and a pass is not an
 	// exec: the count is evidence, not an exec count.
 	RootMismatches uint64
+	// TaskAudit/TaskStrict and WorkAudit/WorkStrict count the bindings at their
+	// own per-container TASK / WORK limit (QUOTA) now, split by the binding's
+	// committed exec class: a plan where every policy is Audit runs the exec
+	// unchecked (Audit), any Strict policy makes the whole plan refuse (Strict).
+	// A per-container limit, never a node fault.
+	TaskAudit, TaskStrict ExecLimitAgg
+	WorkAudit, WorkStrict ExecLimitAgg
+	// SuspectedCharges is the summed count of TASK/WORK charges with no live
+	// owner the publisher's leak check agreed on; SuspectedLeak names the
+	// bindings that hold them. UnreadableLeak names the bindings whose due leak
+	// check could not read (unknown, not zero). Both are per-binding account
+	// leaks, reported Ready False in either class (ExecSlotLeak).
+	SuspectedCharges uint64
+	SuspectedLeak    ExecLimitAgg
+	UnreadableLeak   ExecLimitAgg
+}
+
+// ExecLimitAgg aggregates a policy's exec bindings of one kind (one own-limit
+// class, or one leak kind). Used/Limit and Lead name the first binding (Used
+// may be below Limit during the refusal window); More is how many others;
+// Unreaped sums the exited-but-unreaped TASK slots of the bindings in it (own
+// TASK limit only).
+type ExecLimitAgg struct {
+	Count       int
+	Used, Limit uint64
+	Unreaped    uint64
+	Lead        string
+	More        int
+}
+
+func (a *ExecLimitAgg) Add(used, limit, unreaped uint64, name string) {
+	if a.Count == 0 {
+		a.Used, a.Limit, a.Lead = used, limit, name
+	} else {
+		a.More++
+	}
+	a.Unreaped += unreaped
+	a.Count++
+}
+
+// ExecLimitLeak is one exec binding's own-limit and account-leak state read
+// from IG SharedBindingStatus, a report only. TaskLimited / WorkLimited are set
+// only when the refusal count is readable and moved within the IG refusal
+// window; LeakUnreadable only when a due leak check could not read.
+type ExecLimitLeak struct {
+	TaskLimited, WorkLimited bool
+	TaskUsed, WorkUsed       uint64
+	TaskLimit, WorkLimit     uint64
+	Unreaped                 uint64
+	SuspectedLeaks           uint64
+	LeakUnreadable           bool
 }
 
 // ExecRootReporter optionally reports ExecRootReport per policy (ok false:

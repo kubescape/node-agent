@@ -13,6 +13,7 @@ import (
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	containerutilsTypes "github.com/inspektor-gadget/inspektor-gadget/pkg/container-utils/types"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/nestedcontainers"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/socketenricher"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/runtime/local"
@@ -77,6 +78,9 @@ type ContainerWatcher struct {
 	containerCollection *containercollection.ContainerCollection
 	tracerCollection    *tracercollection.TracerCollection
 	socketEnricher      *socketenricher.SocketEnricher
+	// nestedStarted is set when Start started the tracker of nested containers,
+	// so Stop stops it.
+	nestedStarted bool
 
 	// New components
 	orderedEventQueue   *OrderedEventQueue
@@ -146,6 +150,12 @@ type ContainerWatcher struct {
 	// startTracingPipeline in tests (nil: the real ones).
 	startCollection func(context.Context) error
 	startTracing    func(ctx context.Context, collectionReady <-chan struct{}, deadline time.Time) error
+	// startNested and stopNested replace nestedcontainers.Start and Stop in
+	// tests (nil: the real ones).
+	startNested func() error
+	stopNested  func()
+	// prepareHost replaces prepareHostFilesystems in tests (nil: the real one).
+	prepareHost func() error
 }
 
 var _ containerwatcher.ContainerWatcher = (*ContainerWatcher)(nil)
@@ -347,6 +357,32 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	// select on cw.ctx.Done(). The parent ctx is honored too.
 	cw.ctx, cw.cancel = context.WithCancel(ctx)
 
+	// The tracker attaches syscall tracepoints, which need tracefs. On a node
+	// where it is not mounted yet the host preparation mounts it, so that runs
+	// first. Without it no gadget can run either, so a failure ends Start as
+	// it did when the collection ran the preparation.
+	prepareHost := prepareHostFilesystems
+	if cw.prepareHost != nil {
+		prepareHost = cw.prepareHost
+	}
+	if err := prepareHost(); err != nil {
+		return fmt.Errorf("%w: %w", containerwatcher.ErrContainerCollection, err)
+	}
+
+	// The tracker is process-wide and every gadget reads it when it starts, so
+	// it starts before the first gadget. The agent builds its own gadget
+	// managers, so it starts the tracker itself. A tracker that cannot start
+	// must not stop the agent: the gadgets then filter as without the option.
+	// Stop does nothing for a watcher that never ran, so a Start that fails
+	// gives the reference back itself.
+	cw.startNestedTracker(ctx)
+	started := false
+	defer func() {
+		if !started {
+			cw.stopNestedTracker()
+		}
+	}()
+
 	go func() {
 		// Read from the container EOL notification channel and call unregisterContainer
 		for {
@@ -401,6 +437,7 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	}
 
 	cw.running = true
+	started = true
 	if cw.cfg.NamespaceFilterFile != "" {
 		cw.namespaceFilterDone = make(chan struct{})
 		go func() {
@@ -412,6 +449,37 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	}
 	logger.L().Info("ContainerWatcher started successfully")
 	return nil
+}
+
+// startNestedTracker takes a reference on the process-wide tracker of nested
+// containers when the option is on. Callers hold cw.mutex.
+func (cw *ContainerWatcher) startNestedTracker(ctx context.Context) {
+	if !cw.cfg.NestedContainersEnabled || cw.nestedStarted {
+		return
+	}
+	start := nestedcontainers.Start
+	if cw.startNested != nil {
+		start = cw.startNested
+	}
+	if err := start(); err != nil {
+		logger.L().Ctx(ctx).Warning("nested containers: the tracker did not start, events of nested containers are not kept", helpers.Error(err))
+		return
+	}
+	cw.nestedStarted = true
+}
+
+// stopNestedTracker gives back the reference startNestedTracker took, if any.
+// Callers hold cw.mutex.
+func (cw *ContainerWatcher) stopNestedTracker() {
+	if !cw.nestedStarted {
+		return
+	}
+	stop := nestedcontainers.Stop
+	if cw.stopNested != nil {
+		stop = cw.stopNested
+	}
+	stop()
+	cw.nestedStarted = false
 }
 
 // startTracingPipeline starts the event processing and the tracers; the eBPF
@@ -498,6 +566,8 @@ func (cw *ContainerWatcher) Stop() {
 	cw.finishQueueAccounting()
 
 	cw.gadgetRuntime.Close()
+
+	cw.stopNestedTracker()
 
 	// workerChan is intentionally not closed: the consumer (workerPoolLoop) and
 	// producer (eventProcessingLoop -> enrichAndProcess) already exit on

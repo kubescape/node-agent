@@ -41,7 +41,10 @@ static void check(int version, int direction, int proto, int port, int flags, in
   assert(captured.endpoint.port == port);
   assert(!memcmp(&captured.endpoint.addr_raw, expected, version == 4 ? 4 : 16));
   assert(captured.egress == (direction == PACKET_OUTGOING));
-  assert(captured.proc.pid == 42 && captured.netns_id == 99 && captured.timestamp_raw == 123);
+  // A packet without a socket record must not keep the process of the
+  // previous event: tmp_events is reused.
+  assert(captured.proc.pid == (socket_available ? 42 : 0));
+  assert(captured.netns_id == 99 && captured.timestamp_raw == 123);
  }
  // Every truncated prefix must be rejected, without reading stale bytes.
  for (unsigned n=0; n<off+size; n++) {

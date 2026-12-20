@@ -27,6 +27,11 @@ import (
 const (
 	kubescapeCustomResourceGroup = "spdx.softwarecomposition.kubescape.io"
 	kubescapeCRDGroup            = "kubescape.io"
+
+	// healthyWatchAge is how long a watch must stay open for the next reconnect to
+	// start from the initial delay again. The value is the interval after which
+	// client-go's reflector resets its backoff (defaultBackoffReset).
+	healthyWatchAge = 2 * time.Minute
 )
 
 // resourceVersionGetter is an interface used to get resource version from events.
@@ -204,6 +209,7 @@ func (wh *WatchHandler) chooseWatcher(res schema.GroupVersionResource, opts meta
 
 func (wh *WatchHandler) watchRetry(_ context.Context, res schema.GroupVersionResource, watchOpts metav1.ListOptions, eventQueue *cooldownqueue.CooldownQueue[watch.Event]) {
 	exitFatal := true
+	b := newBackOff()
 	if err := backoff.RetryNotify(func() error {
 		w, err := wh.chooseWatcher(res, watchOpts)
 		if err != nil {
@@ -215,6 +221,16 @@ func (wh *WatchHandler) watchRetry(_ context.Context, res schema.GroupVersionRes
 			return fmt.Errorf("client resource: %w", err)
 		}
 		logger.L().Debug("WatchHandler - starting watch", helpers.String("resource", res.Resource))
+		// The API server closes every watch after a while, which ends this attempt with
+		// an error, and RetryNotify resets the backoff only before the first attempt.
+		// Without a reset here, routine closes add up to the maximum delay. A watch
+		// that ends sooner does not count, so a failing one still backs off.
+		opened := time.Now()
+		defer func() {
+			if time.Since(opened) >= healthyWatchAge {
+				b.Reset()
+			}
+		}()
 		for {
 			event, chanActive := <-w.ResultChan()
 			resumeFrom(&watchOpts, event)
@@ -239,7 +255,7 @@ func (wh *WatchHandler) watchRetry(_ context.Context, res schema.GroupVersionRes
 			}
 			eventQueue.Enqueue(event, watcher.MakeEventKey(event))
 		}
-	}, newBackOff(), func(err error, d time.Duration) {
+	}, b, func(err error, d time.Duration) {
 		if !errors.Is(err, errWatchClosed) {
 			logger.L().Debug("WatchHandler - watch", helpers.Error(err),
 				helpers.String("resource", res.Resource),

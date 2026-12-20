@@ -264,6 +264,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			if pending.Kept > 0 {
 				parts = append(parts, fmt.Sprintf("%d live container(s) on this node claimed by no pod keep their existing binding (not newly bound)", pending.Kept))
 			}
+			if m := len(pending.Missing); m > 0 {
+				parts = append(parts, fmt.Sprintf("%d container(s) selected by this policy are reported running by Kubernetes but missing from runtime discovery", m))
+			}
 			pendingMessage := strings.Join(parts, "; ")
 			if _, joined := failure.(interface{ Unwrap() []error }); joined {
 				// Another failure also applies: keep its reason, add the count.
@@ -431,6 +434,13 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		message = "A pinned link of the previous node-agent run no longer runs its program: " + adoption.linkErr.Error()
 		weakenInMessage = false
 	}
+	// Exec root anchor, own-limit (QUOTA) and account-leak reports, read once
+	// for the overrides, the Degraded merge and the ExecRootMismatch condition.
+	var execRoot ExecRootReport
+	execRootOK := false
+	if rr, ok := c.backend.(ExecRootReporter); ok && p.spec.Mode != api.ModeOff {
+		execRoot, execRootOK = rr.ExecRootStatus(p.identity.UID)
+	}
 	// A known rate breach wins over an unreadable witness. Keep other
 	// readiness reasons and report recent activity separately in Degraded.
 	var degraded *metav1.Condition
@@ -446,6 +456,23 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 				message = "Enforcement counters cannot be read; protection is unknown: " + rep.Unknown.Error()
 				weakenInMessage = false
 			}
+		}
+	}
+	// Exec own-limit and account-leak readiness overrides. The class is the
+	// binding's, not p.spec.Mode: a leak (a charge with no live owner) is
+	// NotReady for the policy in either class; a full own-limit is NotReady
+	// only for an Audit-class binding (its plan runs the exec unchecked), while
+	// a Strict-class one refuses and stays Ready (Degraded, below). Each fires
+	// only while Ready is still True, so a Fault, an unknown witness, the fence
+	// and the start gate (already not True) are never masked.
+	if execRootOK {
+		switch {
+		case (execRoot.SuspectedLeak.Count > 0 || execRoot.UnreadableLeak.Count > 0) && ready == metav1.ConditionTrue:
+			ready, reason, message = metav1.ConditionFalse, "ExecSlotLeak", execSlotLeakMessage(execRoot)
+			weakenInMessage = false
+		case (execRoot.TaskAudit.Count > 0 || execRoot.WorkAudit.Count > 0) && ready == metav1.ConditionTrue:
+			ready, reason, message = metav1.ConditionFalse, execLimitReason(execRoot, true), execLimitAuditMessage(execRoot)
+			weakenInMessage = false
 		}
 	}
 	if weakenPending > 0 && !weakenInMessage {
@@ -532,6 +559,23 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			degraded.Message += "; " + note
 		}
 	}
+	if execRootOK && (execRoot.TaskStrict.Count > 0 || execRoot.WorkStrict.Count > 0) {
+		// A Strict-class binding at its own per-container TASK/WORK limit
+		// refuses (fail closed): the policy stays Ready and reports the full
+		// share here, with ExecTaskLimit/ExecWorkLimit as the Degraded reason.
+		note := execLimitStrictNote(execRoot)
+		switch {
+		case degraded == nil || degraded.Status == metav1.ConditionFalse:
+			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: execLimitReason(execRoot, false), Message: note}
+		case degraded.Status == metav1.ConditionUnknown:
+			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: execLimitReason(execRoot, false), Message: note + "; " + degraded.Message}
+		default:
+			// Keep the limit in the reason list too: a consumer filtering
+			// on ExecTaskLimit/ExecWorkLimit must still find it.
+			degraded.Reason, _ = BoundConditionReason(degraded.Reason + "," + execLimitReason(execRoot, false))
+			degraded.Message += "; " + note
+		}
+	}
 	if degraded != nil {
 		degraded.ObservedGeneration, degraded.LastTransitionTime = p.identity.Generation, now
 		status.Conditions = append(status.Conditions, *degraded)
@@ -569,15 +613,13 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		status.Truncated = status.Truncated || truncated
 		status.Conditions = append(status.Conditions, metav1.Condition{Type: "IdentityNotEnforced", Status: metav1.ConditionTrue, Reason: "NotExpressible", Message: summary, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
 	}
-	if rr, ok := c.backend.(ExecRootReporter); ok && p.spec.Mode != api.ModeOff {
-		if rep, ok := rr.ExecRootStatus(p.identity.UID); ok && (rep.RootMismatches > 0 || rep.Unanchored > 0) {
-			reason := "RootMismatch"
-			if rep.RootMismatches == 0 {
-				reason = "RootNotAnchored"
-			}
-			message := fmt.Sprintf("%d of %d exec binding(s) have no recorded root anchor; %d exec pass(es) had UNKNOWN path facts: they ran outside a binding's anchored root (chroot or another mount namespace) or raced a root or cwd change of a task sharing their fs_struct (Strict denies, Audit reports uncertain)", rep.Unanchored, rep.Bindings, rep.RootMismatches)
-			status.Conditions = append(status.Conditions, metav1.Condition{Type: "ExecRootMismatch", Status: metav1.ConditionTrue, Reason: reason, Message: message, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
+	if execRootOK && (execRoot.RootMismatches > 0 || execRoot.Unanchored > 0) {
+		reason := "RootMismatch"
+		if execRoot.RootMismatches == 0 {
+			reason = "RootNotAnchored"
 		}
+		message := fmt.Sprintf("%d of %d exec binding(s) have no recorded root anchor; %d exec pass(es) had UNKNOWN path facts: they ran outside a binding's anchored root (chroot or another mount namespace) or raced a root or cwd change of a task sharing their fs_struct (Strict denies, Audit reports uncertain)", execRoot.Unanchored, execRoot.Bindings, execRoot.RootMismatches)
+		status.Conditions = append(status.Conditions, metav1.Condition{Type: "ExecRootMismatch", Status: metav1.ConditionTrue, Reason: reason, Message: message, ObservedGeneration: p.identity.Generation, LastTransitionTime: now})
 	}
 	if loaderNote != "" && p.spec.Mode != api.ModeOff {
 		summary, truncated := boundedText(loaderNote, api.MaxStatusDiagnosticLength)
@@ -1107,6 +1149,98 @@ func degradedCondition(rep RateReport) *metav1.Condition {
 	default:
 		return &metav1.Condition{Type: "Degraded", Status: metav1.ConditionFalse, Reason: "NoRecentFailures", Message: rep.Message}
 	}
+}
+
+// execLimitReason is ExecTaskLimit when a TASK own-limit is reported, else
+// ExecWorkLimit. audit picks the Audit-class counts (the Ready override), !audit
+// the Strict-class ones (the Degraded reason).
+func execLimitReason(rep ExecRootReport, audit bool) string {
+	task := rep.TaskStrict.Count
+	if audit {
+		task = rep.TaskAudit.Count
+	}
+	if task > 0 {
+		return "ExecTaskLimit"
+	}
+	return "ExecWorkLimit"
+}
+
+// execLeadSuffix names the lead container of an aggregate and how many others:
+// " on <lead>[ and <m> more]" (empty when the lead has no name, as a host does).
+func execLeadSuffix(a ExecLimitAgg) string {
+	s := ""
+	if a.Lead != "" {
+		s += " on " + a.Lead
+	}
+	if a.More > 0 {
+		s += fmt.Sprintf(" and %d more", a.More)
+	}
+	return s
+}
+
+// execLimitPart renders one own-limit aggregate: "<n> exec binding(s) at the
+// <resource> own-limit (<used> of <limit>) on <lead>" for one binding, or
+// "(<lead> uses <used> of <limit>, and <m> more)" for several, with the
+// unreaped clause (TASK only): the total across the aggregate's bindings.
+func execLimitPart(resource string, a ExecLimitAgg) string {
+	if a.Count <= 1 {
+		s := fmt.Sprintf("%d exec binding(s) at the %s own-limit (%d of %d)%s", a.Count, resource, a.Used, a.Limit, execLeadSuffix(a))
+		if resource == "TASK" && a.Unreaped > 0 {
+			s += fmt.Sprintf("; %d of the used slots belong to exited processes that the container's own parent did not reap", a.Unreaped)
+		}
+		return s
+	}
+	// Several bindings: Used/Limit are the lead's alone, Unreaped is the total.
+	lead := a.Lead
+	if lead == "" {
+		lead = "the first"
+	}
+	s := fmt.Sprintf("%d exec binding(s) at the %s own-limit (%s uses %d of %d, and %d more)", a.Count, resource, lead, a.Used, a.Limit, a.More)
+	if resource == "TASK" && a.Unreaped > 0 {
+		s += fmt.Sprintf("; %d used slots across these %d bindings belong to exited processes that their containers' own parents did not reap", a.Unreaped, a.Count)
+	}
+	return s
+}
+
+// execLimitAuditMessage is the Ready=False message of an Audit-class own-limit:
+// the plan runs the exec unchecked.
+func execLimitAuditMessage(rep ExecRootReport) string {
+	var parts []string
+	if rep.TaskAudit.Count > 0 {
+		parts = append(parts, execLimitPart("TASK", rep.TaskAudit))
+	}
+	if rep.WorkAudit.Count > 0 {
+		parts = append(parts, execLimitPart("WORK", rep.WorkAudit))
+	}
+	return strings.Join(parts, "; ") + "; new processes and threads run without being checked"
+}
+
+// execLimitStrictNote is the Degraded note of a Strict-class own-limit: the
+// container is refused further exec slots (fail closed), a per-container limit,
+// never a node fault.
+func execLimitStrictNote(rep ExecRootReport) string {
+	var parts []string
+	if rep.TaskStrict.Count > 0 {
+		parts = append(parts, execLimitPart("TASK", rep.TaskStrict))
+	}
+	if rep.WorkStrict.Count > 0 {
+		parts = append(parts, execLimitPart("WORK", rep.WorkStrict))
+	}
+	return strings.Join(parts, "; ") + "; a container's own share is full or contended, not a node fault (the container is refused further exec slots; a process refused at this limit stays refused until it exits)"
+}
+
+// execSlotLeakMessage is the Ready=False message of an exec account leak: a
+// TASK/WORK charge with no live owner, or a due leak check that could not read.
+// Both name the container (ExecLimitAgg Lead/More).
+func execSlotLeakMessage(rep ExecRootReport) string {
+	var parts []string
+	if rep.SuspectedLeak.Count > 0 {
+		parts = append(parts, fmt.Sprintf("%d exec account charge(s) have no live owner%s", rep.SuspectedCharges, execLeadSuffix(rep.SuspectedLeak)))
+	}
+	if rep.UnreadableLeak.Count > 0 {
+		parts = append(parts, fmt.Sprintf("%d exec binding(s) whose account leak could not be checked%s", rep.UnreadableLeak.Count, execLeadSuffix(rep.UnreadableLeak)))
+	}
+	return "exec slot leak: " + strings.Join(parts, "; ")
 }
 
 // conditionPriority orders the condition types kept when a report has more
