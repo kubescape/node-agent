@@ -634,7 +634,8 @@ unchanged.
 
 In the chart, `nodeAgent.config.sandboxPolicy.sharedImages` (default empty)
 is only for agents below the image floor; this agent ignores it. The chart
-refuses a leftover `sharedQualification` value, and the agent refuses
+refuses a leftover `sharedQualification` key, whatever its value (also
+`false`, `{}` or `""`), and the agent refuses
 `sandboxPolicySharedProfileFile` whatever the engine, so such a configuration
 fails start visibly instead of running another profile. A refused
 kernel, a missing image, a manifest mismatch or a bad profile does not stop
