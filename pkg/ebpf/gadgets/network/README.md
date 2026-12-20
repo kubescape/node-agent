@@ -23,22 +23,17 @@ Requires Inspektor Gadget CLI (`ig`) and Docker/Podman.
 
 The program uses `gadget_should_discard_packet`, which is in the headers of the
 inspektor-gadget fork that `go.mod` pins and not in the ones of the upstream
-builder image. `make gadgets` in the repository root builds it against those
-headers. A build in this folder with the plain `ig image build` command below
-only compiles when the folder is inside a checkout of the fork and
-`IG_SOURCE_PATH` names that checkout (the `build` target of the `Makefile`
-here, with `IG_HEADERS_SOURCE`).
+builder image, so a plain `ig image build` in this folder does not compile.
+Build it from the repository root, which checks out the pinned fork commit,
+copies the gadgets into it and builds them against its headers:
 
 ```bash
-cd pkg/ebpf/gadgets/network
-sudo ig image build -t network:latest .
+make gadgets SKIP_PRODUCT_IMAGES=1
 ```
 
-To build with updated gadget metadata:
-
-```bash
-sudo ig image build -t network:latest . --update-metadata
-```
+The `build` and `build-with-metadata` targets of the `Makefile` here are what
+that runs; on their own they need `IG_HEADERS_SOURCE=<fork checkout>` and the
+folder inside that checkout.
 
 ### Run
 
