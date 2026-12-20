@@ -408,7 +408,7 @@ func (cpm *ContainerProfileManager) ReportNetworkEvent(containerID string, event
 			svc, err := cpm.k8sClient.GetWorkload(networkEvent.Destination.Namespace, "Service", networkEvent.Destination.Name)
 			// Failed lookups leave no snapshot so flush-time resolution can retry.
 			if err == nil && svc != nil {
-				ports := resolveServiceEnforcementPorts(cpm.k8sClient, networkEvent.Destination.Namespace,
+				ports := resolveServiceEnforcementPorts(cpm.k8sClient, cpm.endpointSlices, networkEvent.Destination.Namespace,
 					networkEvent.Destination.Name, svc, networkEvent.Port, networkEvent.Protocol)
 				if data.servicePorts == nil {
 					data.servicePorts = make(map[NetworkEvent][]uint16)

@@ -1,4 +1,4 @@
-package utils
+package datasourceevent
 
 import (
 	"os"
@@ -7,6 +7,7 @@ import (
 
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
+	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,9 +29,9 @@ func newOpenEvent(t *testing.T, f openFields) *DatasourceEvent {
 
 	// Clear package-level fieldCaches so synthetic datasources with different
 	// schema definitions do not bleed accessors.
-	fieldCaches.Delete(OpenEventType)
+	fieldCaches.Delete(utils.OpenEventType)
 	t.Cleanup(func() {
-		fieldCaches.Delete(OpenEventType)
+		fieldCaches.Delete(utils.OpenEventType)
 	})
 
 	ds, err := datasource.New(datasource.TypeSingle, "open")
@@ -102,7 +103,7 @@ func newOpenEvent(t *testing.T, f openFields) *DatasourceEvent {
 	return &DatasourceEvent{
 		Data:       data,
 		Datasource: ds,
-		EventType:  OpenEventType,
+		EventType:  utils.OpenEventType,
 	}
 }
 
@@ -240,7 +241,7 @@ func TestDatasourceEventGetFullPath_ErrorRawForwarding(t *testing.T) {
 	t.Run("failure error_raw!=0 ignores fd and resolves relative via base", func(t *testing.T) {
 		fdVal := uint32(tmp.Fd())
 		errVal := int32(-2) // failed openat, so fd is not the opened target
-		dfdVal := AT_FDCWD
+		dfdVal := utils.AT_FDCWD
 		event := newOpenEvent(t, openFields{
 			fpath:      str(""),
 			fname:      str("relative/arg"),

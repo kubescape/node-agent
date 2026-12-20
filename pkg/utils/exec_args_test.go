@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	igconsts "github.com/inspektor-gadget/inspektor-gadget/gadgets/trace_exec/consts"
-	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -72,22 +71,3 @@ func TestExecArgsEncoding(t *testing.T) {
 
 // TestDatasourceEventGetArgsKeepsSeparator checks the path rules use:
 // DatasourceEvent.GetArgs() (CEL event.args) on a field built by JoinExecArgs.
-func TestDatasourceEventGetArgsKeepsSeparator(t *testing.T) {
-	clear := func() {
-		fieldCaches.Range(func(key, _ any) bool {
-			fieldCaches.Delete(key)
-			return true
-		})
-	}
-	clear()
-	t.Cleanup(clear)
-
-	argv := []string{"/bin/dash", "-c", "x" + nbsp + "y", `C:\path`}
-	e := &DatasourceEvent{
-		EventType: ExecveEventType,
-		Datasource: &mockDataSource{fields: map[string]datasource.FieldAccessor{
-			"args": &mockStringFieldAccessor{val: JoinExecArgs(argv)},
-		}},
-	}
-	assert.Equal(t, argv, e.GetArgs())
-}

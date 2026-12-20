@@ -6,6 +6,8 @@ import (
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v2"
+	"github.com/kubescape/node-agent/pkg/containerprofilemanager/iginventory"
+	"github.com/kubescape/node-agent/pkg/k8sclient"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/utils/ptr"
@@ -152,7 +154,7 @@ func TestCreateNetworkNeighbor_RawPodIP_ResolvedViaK8sInventory(t *testing.T) {
 		},
 	}
 
-	neighbor := cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, inv, nil, false)
+	neighbor := cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, nil, iginventory.New(inv), nil, false)
 	require.NotNil(t, neighbor)
 	assert.Equal(t, InternalTrafficType, string(neighbor.Type))
 	assert.Empty(t, neighbor.IPAddress, "pod neighbor must not have raw ipAddress set")
@@ -194,7 +196,7 @@ func TestCreateNetworkNeighbor_RawPodIP_CrossNamespace(t *testing.T) {
 		},
 	}
 
-	neighbor := cd.createNetworkNeighbor("", rawEvent, "server-ns", nil, nil, inv, nil, false)
+	neighbor := cd.createNetworkNeighbor("", rawEvent, "server-ns", nil, nil, nil, iginventory.New(inv), nil, false)
 	require.NotNil(t, neighbor)
 	assert.Equal(t, InternalTrafficType, string(neighbor.Type))
 	require.NotNil(t, neighbor.PodSelector)
@@ -234,7 +236,7 @@ func TestCreateNetworkNeighbor_RawPodIP_ResolvedViaK8sObjectCache(t *testing.T) 
 		},
 	}
 
-	neighbor := cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, nil, mockCache, false)
+	neighbor := cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, nil, nil, mockCache, false)
 	require.NotNil(t, neighbor)
 	assert.Equal(t, InternalTrafficType, string(neighbor.Type))
 	require.NotNil(t, neighbor.PodSelector)
@@ -274,7 +276,7 @@ func TestCreateNetworkNeighbor_RawServiceIP_ResolvedViaK8sInventory(t *testing.T
 		},
 	}
 
-	neighbor := cd.createNetworkNeighbor("", rawEvent, "default", client, nil, inv, nil, false)
+	neighbor := cd.createNetworkNeighbor("", rawEvent, "default", client, k8sclient.NewEndpointSliceLister(client), nil, iginventory.New(inv), nil, false)
 	require.NotNil(t, neighbor)
 	assert.Equal(t, InternalTrafficType, string(neighbor.Type))
 	require.NotNil(t, neighbor.PodSelector)
@@ -296,7 +298,7 @@ func TestCreateNetworkNeighbor_RawPrivateIP_DeferredOnIntermediateFlush(t *testi
 
 	// 1. First flush: IP is private (10.244.0.14) and inventory does not have it yet.
 	// Intermediate flush (forceSend = false).
-	neighbor := cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, nil, nil, false)
+	neighbor := cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, nil, nil, nil, false)
 	assert.Nil(t, neighbor, "raw private IP should be deferred on first intermediate flush")
 	require.NotNil(t, cd.deferredNetworks)
 	assert.True(t, cd.deferredNetworks.Contains(rawEvent))
@@ -320,7 +322,7 @@ func TestCreateNetworkNeighbor_RawPrivateIP_DeferredOnIntermediateFlush(t *testi
 		Status: common.SlimPodStatus{PodIP: "10.244.0.14"},
 	}
 
-	neighbor = cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, inv, nil, false)
+	neighbor = cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, nil, iginventory.New(inv), nil, false)
 	require.NotNil(t, neighbor, "re-resolved to pod on second flush")
 	assert.Equal(t, InternalTrafficType, string(neighbor.Type))
 	assert.Equal(t, map[string]string{"app": "wikijs"}, neighbor.PodSelector.MatchLabels)
@@ -340,14 +342,14 @@ func TestCreateNetworkNeighbor_RawPrivateIP_EmittedExternalIfNeverResolves(t *te
 	}
 
 	// Flush 1: deferred
-	neighbor := cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, nil, nil, false)
+	neighbor := cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, nil, nil, nil, false)
 	assert.Nil(t, neighbor)
 
 	// emptyEvents moves it to prevDeferredNetworks
 	cd.emptyEvents()
 
 	// Flush 2: already deferred once, now emitted as external
-	neighbor = cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, nil, nil, false)
+	neighbor = cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, nil, nil, nil, false)
 	require.NotNil(t, neighbor)
 	assert.Equal(t, ExternalTrafficType, string(neighbor.Type))
 	assert.Equal(t, "10.50.1.20", neighbor.IPAddress)
@@ -366,7 +368,7 @@ func TestCreateNetworkNeighbor_PublicIP_EmittedExternalImmediately(t *testing.T)
 		},
 	}
 
-	neighbor := cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, nil, nil, false)
+	neighbor := cd.createNetworkNeighbor("", rawEvent, "default", nil, nil, nil, nil, nil, false)
 	require.NotNil(t, neighbor)
 	assert.Equal(t, ExternalTrafficType, string(neighbor.Type))
 	assert.Equal(t, "93.184.216.34", neighbor.IPAddress)
@@ -385,7 +387,7 @@ func TestReportNetworkEvent_ImmediateResolutionWhenAvailableInInventory(t *testi
 		},
 		Status: common.SlimPodStatus{PodIP: "10.244.0.14"},
 	}
-	cpm.SetK8sInventory(inv)
+	cpm.SetK8sInventory(iginventory.New(inv))
 
 	event := &utils.StructEvent{
 		DstEndpoint: types.L3Endpoint{
@@ -411,7 +413,7 @@ func TestReportNetworkEvent_ImmediateResolutionWhenAvailableInInventory(t *testi
 func TestMonitoring_ReResolutionAtProfileFlush(t *testing.T) {
 	cpm, entry := newTestManager(t, "container1")
 	inv := newMockK8sInventory()
-	cpm.SetK8sInventory(inv)
+	cpm.SetK8sInventory(iginventory.New(inv))
 
 	// Step 1: Network event arrived when pod was NOT yet in inventory
 	event := &utils.StructEvent{
@@ -441,7 +443,7 @@ func TestMonitoring_ReResolutionAtProfileFlush(t *testing.T) {
 	}
 
 	// Step 3: Profile generation resolves raw peer via k8sInventory
-	ingress := entry.data.getIngressNetworkNeighbors("mariadb", "default", nil, nil, cpm.k8sInventory, cpm.k8sObjectCache, false)
+	ingress := entry.data.getIngressNetworkNeighbors("mariadb", "default", nil, nil, nil, cpm.k8sInventory, cpm.k8sObjectCache, false)
 	require.Len(t, ingress, 1)
 	assert.Equal(t, InternalTrafficType, string(ingress[0].Type))
 	assert.Empty(t, ingress[0].IPAddress)
@@ -462,7 +464,7 @@ func TestNetworkNeighbors_MergeDistinctPortsAfterResolution(t *testing.T) {
 				Destination: Destination{Kind: EndpointKindRaw, IPAddress: "10.244.0.14"}}
 			cd.networks.Add(raw)
 			resolved := raw
-			resolveEndpoint(&resolved, inv, nil)
+			resolveEndpoint(&resolved, iginventory.New(inv), nil)
 			cd.networks.Add(resolved) // Same peer and port from a later, resolved observation.
 			resolved.Port = 443
 			cd.networks.Add(resolved)
@@ -471,9 +473,9 @@ func TestNetworkNeighbors_MergeDistinctPortsAfterResolution(t *testing.T) {
 			cd.networks.Add(resolved)
 			var neighbors []v1beta1.NetworkNeighbor
 			if direction == utils.HostPktType {
-				neighbors = cd.getIngressNetworkNeighbors("", "default", nil, nil, inv, nil, false)
+				neighbors = cd.getIngressNetworkNeighbors("", "default", nil, nil, nil, iginventory.New(inv), nil, false)
 			} else {
-				neighbors = cd.getEgressNetworkNeighbors("", "default", nil, nil, inv, nil, false)
+				neighbors = cd.getEgressNetworkNeighbors("", "default", nil, nil, nil, iginventory.New(inv), nil, false)
 			}
 			require.Len(t, neighbors, 1)
 			names := make([]string, 0, len(neighbors[0].Ports))
@@ -497,7 +499,7 @@ func TestCreateNetworkNeighbor_PreservesSnapshotEqualToObservedPort(t *testing.T
 		})),
 	}
 	cd := &containerData{servicePorts: map[NetworkEvent][]uint16{event: {80}}}
-	neighbor := cd.createNetworkNeighbor("", event, "default", client, nil, nil, nil, false)
+	neighbor := cd.createNetworkNeighbor("", event, "default", client, k8sclient.NewEndpointSliceLister(client), nil, nil, nil, false)
 	require.NotNil(t, neighbor)
 	require.Equal(t, []int32{80}, networkPortValues(neighbor.Ports))
 	require.Empty(t, client.kubeClient.Actions(), "cached snapshots must not query changed EndpointSlices")
@@ -521,16 +523,16 @@ func TestCreateNetworkNeighbor_ServicePromotionPreservesRawFallback(t *testing.T
 				event := NetworkEvent{Port: 80, Protocol: "tcp", PktType: utils.OutgoingPktType,
 					Destination: Destination{Kind: kind, IPAddress: "10.96.0.42", Namespace: "default", Name: "api"}}
 				cd := &containerData{}
-				require.Nil(t, cd.createNetworkNeighbor("", event, "default", client, nil, inv, nil, false))
+				require.Nil(t, cd.createNetworkNeighbor("", event, "default", client, k8sclient.NewEndpointSliceLister(client), nil, iginventory.New(inv), nil, false))
 				require.NotNil(t, cd.deferredNetworks, "failed promotion must retain the observation")
 				require.True(t, cd.deferredNetworks.Contains(event))
 				cd.emptyEvents()
-				neighbor := cd.createNetworkNeighbor("", event, "default", client, nil, inv, nil, false)
+				neighbor := cd.createNetworkNeighbor("", event, "default", client, k8sclient.NewEndpointSliceLister(client), nil, iginventory.New(inv), nil, false)
 				require.NotNil(t, neighbor, "retry is bounded to one flush")
 				require.Equal(t, ExternalTrafficType, string(neighbor.Type))
 				require.Equal(t, "10.96.0.42", neighbor.IPAddress)
 				require.Equal(t, []int32{80}, networkPortValues(neighbor.Ports))
-				final := (&containerData{}).createNetworkNeighbor("", event, "default", client, nil, inv, nil, true)
+				final := (&containerData{}).createNetworkNeighbor("", event, "default", client, k8sclient.NewEndpointSliceLister(client), nil, iginventory.New(inv), nil, true)
 				require.NotNil(t, final, "forced final flush must preserve raw IP")
 				require.Equal(t, "10.96.0.42", final.IPAddress)
 			}
@@ -545,7 +547,7 @@ func TestEmptyEvents_RetainsDeferredServicePortSnapshot(t *testing.T) {
 	discarded := serviceNetworkEvent(443, "tcp")
 	cd := &containerData{servicePorts: map[NetworkEvent][]uint16{event: {8080, 9090}, discarded: {8443}}}
 	client := &servicePortTestClient{getErr: errors.New("transient lookup failure")}
-	require.Nil(t, cd.createNetworkNeighbor("", event, "default", client, nil, nil, nil, false))
+	require.Nil(t, cd.createNetworkNeighbor("", event, "default", client, k8sclient.NewEndpointSliceLister(client), nil, nil, nil, false))
 	cd.emptyEvents()
 	require.Equal(t, map[NetworkEvent][]uint16{event: {8080, 9090}}, cd.servicePorts)
 	require.Zero(t, cd.size.Load(), "retained peers must not consume the next active batch budget")
@@ -558,7 +560,7 @@ func TestEmptyEvents_RetainsDeferredServicePortSnapshot(t *testing.T) {
 	client.kubeClient = fake.NewClientset(newEndpointSlice("api-new", "api", discoveryv1.EndpointPort{
 		Name: ptr.To("web"), Port: ptr.To(int32(10000)), Protocol: ptr.To(corev1.ProtocolTCP),
 	}))
-	neighbor := cd.createNetworkNeighbor("", event, "default", client, nil, nil, nil, false)
+	neighbor := cd.createNetworkNeighbor("", event, "default", client, k8sclient.NewEndpointSliceLister(client), nil, nil, nil, false)
 	require.NotNil(t, neighbor)
 	require.Equal(t, []int32{8080, 9090}, networkPortValues(neighbor.Ports))
 	require.Empty(t, client.kubeClient.Actions())
@@ -575,7 +577,7 @@ func BenchmarkNetworkNeighborsPortScan(b *testing.B) {
 	}
 	b.ResetTimer()
 	for b.Loop() {
-		neighbors := cd.getEgressNetworkNeighbors("", "default", nil, nil, nil, nil, false)
+		neighbors := cd.getEgressNetworkNeighbors("", "default", nil, nil, nil, nil, nil, false)
 		if len(neighbors) != 1 || len(neighbors[0].Ports) != 4000 {
 			b.Fatal("port-scan observations were lost")
 		}
@@ -590,7 +592,7 @@ func TestReportNetworkEventRetriesFailedServiceLookup(t *testing.T) {
 			cpm, entry := newTestManager(t, "container1")
 			inv := newMockK8sInventory()
 			inv.svcsByIP["10.96.0.42"] = &common.SlimService{SlimObjectMeta: common.SlimObjectMeta{Name: "api", Namespace: "default"}}
-			cpm.SetK8sInventory(inv)
+			cpm.SetK8sInventory(iginventory.New(inv))
 			client := &servicePortTestClient{service: newServiceWorkload("api", map[string]any{"app": "api"})}
 			switch scenario {
 			case "lookup error":
@@ -599,6 +601,7 @@ func TestReportNetworkEventRetriesFailedServiceLookup(t *testing.T) {
 				client.service = nil
 			}
 			cpm.k8sClient = client
+			cpm.endpointSlices = k8sclient.NewEndpointSliceLister(client)
 			cpm.ReportNetworkEvent("container1", &utils.StructEvent{
 				DstEndpoint: types.L3Endpoint{Addr: "10.96.0.42", Kind: types.EndpointKindRaw},
 				DstPort:     80, Proto: "tcp", PktType: utils.OutgoingPktType,
@@ -613,7 +616,7 @@ func TestReportNetworkEventRetriesFailedServiceLookup(t *testing.T) {
 			client.service = newServiceWorkload("api", map[string]any{"app": "api"}, map[string]any{
 				"name": "web", "port": 80, "targetPort": 8080, "protocol": "TCP",
 			})
-			neighbors := entry.data.getEgressNetworkNeighbors("", "default", client, nil, inv, nil, false)
+			neighbors := entry.data.getEgressNetworkNeighbors("", "default", client, k8sclient.NewEndpointSliceLister(client), nil, iginventory.New(inv), nil, false)
 			require.Len(t, neighbors, 1)
 			want := int32(8080)
 			if scenario == "successful observed-port fallback" {
@@ -639,11 +642,11 @@ func TestNetworkDeferralSurvivesRapidFlushes(t *testing.T) {
 				cd := &containerData{networks: mapset.NewSet(event), networkDeferralDuration: time.Minute,
 					networkDeferredUntil: map[NetworkEvent]time.Time{discarded: time.Now().Add(time.Minute)},
 					servicePorts:         map[NetworkEvent][]uint16{event: {8080}, discarded: {8443}}}
-				require.Empty(t, cd.getEgressNetworkNeighbors("", "default", client, nil, inv, nil, false))
+				require.Empty(t, cd.getEgressNetworkNeighbors("", "default", client, k8sclient.NewEndpointSliceLister(client), nil, iginventory.New(inv), nil, false))
 				cd.emptyEvents()
 				deadline := cd.networkDeferredUntil[event]
 				for range 3 {
-					require.Empty(t, cd.getEgressNetworkNeighbors("", "default", client, nil, inv, nil, false), "rapid saves must keep waiting for inventory")
+					require.Empty(t, cd.getEgressNetworkNeighbors("", "default", client, k8sclient.NewEndpointSliceLister(client), nil, iginventory.New(inv), nil, false), "rapid saves must keep waiting for inventory")
 					cd.emptyEvents()
 					require.True(t, cd.networks.Contains(event))
 					require.Equal(t, map[NetworkEvent]time.Time{event: deadline}, cd.networkDeferredUntil, "retain only pending deadlines without extending them")
@@ -661,7 +664,7 @@ func TestNetworkDeferralSurvivesRapidFlushes(t *testing.T) {
 						inv.podsByIP[event.Destination.IPAddress] = &common.SlimPod{SlimObjectMeta: common.SlimObjectMeta{Name: "api", Namespace: "default", Labels: map[string]string{"app": "api"}}, Status: common.SlimPodStatus{PodIP: event.Destination.IPAddress}}
 					}
 				}
-				neighbors := cd.getEgressNetworkNeighbors("", "default", client, nil, inv, nil, forceSend)
+				neighbors := cd.getEgressNetworkNeighbors("", "default", client, k8sclient.NewEndpointSliceLister(client), nil, iginventory.New(inv), nil, forceSend)
 				require.Len(t, neighbors, 1)
 				if finish == "resolved" {
 					require.NotNil(t, neighbors[0].PodSelector)

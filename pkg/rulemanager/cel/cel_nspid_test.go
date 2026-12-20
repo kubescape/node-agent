@@ -6,6 +6,7 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -16,7 +17,7 @@ const ownProcExpr = `event.nsPid > 0u && event.path.startsWith('/proc/' + string
 
 // newDatasourceOpenEvent builds a synthetic "open" datasource with fname and,
 // when nsPid is not nil, the trace_open nspid field.
-func newDatasourceOpenEvent(t *testing.T, path string, nsPid *uint32) *utils.DatasourceEvent {
+func newDatasourceOpenEvent(t *testing.T, path string, nsPid *uint32) *datasourceevent.DatasourceEvent {
 	t.Helper()
 
 	ds, err := datasource.New(datasource.TypeSingle, "open")
@@ -40,7 +41,7 @@ func newDatasourceOpenEvent(t *testing.T, path string, nsPid *uint32) *utils.Dat
 		require.NoError(t, nsPidAcc.PutUint32(data, *nsPid))
 	}
 
-	return &utils.DatasourceEvent{Datasource: ds, Data: data, EventType: utils.OpenEventType}
+	return &datasourceevent.DatasourceEvent{Datasource: ds, Data: data, EventType: utils.OpenEventType}
 }
 
 func TestCELNsPid(t *testing.T) {

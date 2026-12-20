@@ -15,6 +15,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	orasoci "oras.land/oras-go/v2/content/oci"
 )
 
@@ -101,7 +102,7 @@ func (rt *RandomXTracer) eventOperator() operators.DataOperator {
 		simple.OnInit(func(gadgetCtx operators.GadgetContext) error {
 			for _, d := range gadgetCtx.GetDataSources() {
 				err := d.Subscribe(func(source datasource.DataSource, data datasource.Data) error {
-					rt.callback(&utils.DatasourceEvent{Datasource: d, Data: source.DeepCopy(data), EventType: utils.RandomXEventType})
+					rt.callback(&datasourceevent.DatasourceEvent{Datasource: d, Data: source.DeepCopy(data), EventType: utils.RandomXEventType})
 					return nil
 				}, opPriority)
 				if err != nil {

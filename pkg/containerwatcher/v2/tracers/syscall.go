@@ -19,6 +19,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	orasoci "oras.land/oras-go/v2/content/oci"
 )
 
@@ -198,7 +199,7 @@ func (st *SyscallTracer) handleArray(source datasource.DataSource, data datasour
 	st.flushMu.Unlock()
 	var batches []<-chan struct{}
 	for i := 0; i < data.Len(); i++ {
-		if delivered := st.callback(&utils.DatasourceEvent{Datasource: source, Data: source.DeepCopy(data.Get(i)), EventType: utils.SyscallEventType}); delivered != nil {
+		if delivered := st.callback(&datasourceevent.DatasourceEvent{Datasource: source, Data: source.DeepCopy(data.Get(i)), EventType: utils.SyscallEventType}); delivered != nil {
 			batches = append(batches, delivered)
 		}
 	}
@@ -322,7 +323,7 @@ func (st *SyscallTracer) eventOperator() operators.DataOperator {
 // containerID could not be resolved is controlled by emitUnresolvedContainerEvents (see
 // NewSyscallTracer and the comment above the eventCallback loop below); reportSyscalls is
 // always skipped for those events regardless.
-func (st *SyscallTracer) callback(event *utils.DatasourceEvent) <-chan struct{} {
+func (st *SyscallTracer) callback(event *datasourceevent.DatasourceEvent) <-chan struct{} {
 	var delivered chan struct{}
 	containerID := event.GetContainerID()
 	processID := event.GetPID()
@@ -360,7 +361,7 @@ func (st *SyscallTracer) callback(event *utils.DatasourceEvent) <-chan struct{} 
 	// wiring does not.
 	if containerID != "" || st.emitUnresolvedContainerEvents {
 		for _, syscall := range syscallList {
-			st.eventCallback(&utils.DatasourceEvent{
+			st.eventCallback(&datasourceevent.DatasourceEvent{
 				Data:       event.Datasource.DeepCopy(event.Data),
 				Datasource: event.Datasource,
 				EventType:  event.EventType,

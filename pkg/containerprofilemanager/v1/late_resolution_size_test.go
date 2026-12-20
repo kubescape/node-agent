@@ -12,7 +12,9 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/common"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/node-agent/pkg/config"
+	"github.com/kubescape/node-agent/pkg/containerprofilemanager/iginventory"
 	"github.com/kubescape/node-agent/pkg/hostidentity"
+	"github.com/kubescape/node-agent/pkg/k8sclient"
 	"github.com/kubescape/node-agent/pkg/seccompmanager"
 	"github.com/kubescape/node-agent/pkg/storage"
 	"github.com/kubescape/node-agent/pkg/utils"
@@ -36,14 +38,14 @@ func TestSaveContainerProfile_LateResolutionSizeBudget(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("QUEUE_DIR", t.TempDir())
 			sink := &storage.StorageHttpClientMock{}
-			manager, err := NewContainerProfileManager(context.Background(), config.Config{}, nil, nil, sink, nil, &seccompmanager.SeccompManagerMock{}, nil, nil, nil)
+			manager, err := NewContainerProfileManager(context.Background(), config.Config{}, nil, nil, nil, nil, sink, nil, &seccompmanager.SeccompManagerMock{}, nil, nil, nil)
 			require.NoError(t, err)
 			t.Cleanup(manager.Close)
 			watched := hostidentity.BuildHostWatchedContainerData("node-1")
 			container := hostContainerWithIdentity(newHostPseudoContainer(), watched, "kubescape")
 			data := &containerData{watchedContainerData: watched, networks: mapset.NewSet[NetworkEvent]()}
 			inventory := newMockK8sInventory()
-			manager.k8sInventory = inventory
+			manager.k8sInventory = iginventory.New(inventory)
 			labels := map[string]string{}
 			serviceLabels := map[string]any{}
 			for i := range 40 {
@@ -53,6 +55,7 @@ func TestSaveContainerProfile_LateResolutionSizeBudget(t *testing.T) {
 			}
 			if tc.peerKind == EndpointKindService {
 				manager.k8sClient = &servicePortTestClient{service: newServiceWorkload("api", serviceLabels, map[string]any{"name": "web", "port": 80, "targetPort": "http", "protocol": "TCP"}), kubeClient: fake.NewClientset()}
+				manager.endpointSlices = k8sclient.NewEndpointSliceLister(manager.k8sClient.(*servicePortTestClient))
 			}
 			for i := range 2 {
 				ip := fmt.Sprintf("10.0.0.%d", i+1)
@@ -84,7 +87,7 @@ func TestSaveContainerProfile_LateResolutionSizeBudget(t *testing.T) {
 				}
 			}
 			// Each materialized peer fits, but their combined selectors exceed the estimate.
-			neighbors := data.getEgressNetworkNeighbors(watched.ContainerID, container.K8s.Namespace, manager.k8sClient, nil, inventory, nil, false)
+			neighbors := data.getEgressNetworkNeighbors(watched.ContainerID, container.K8s.Namespace, manager.k8sClient, manager.endpointSlices, nil, iginventory.New(inventory), nil, false)
 			require.Len(t, neighbors, 2)
 			manager.cfg.MaxTsProfileSize = int64(size.Of(neighbors[0])*3/2 + 1000)
 			require.Less(t, data.size.Load(), manager.cfg.MaxTsProfileSize)

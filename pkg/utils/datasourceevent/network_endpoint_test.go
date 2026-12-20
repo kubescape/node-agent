@@ -1,4 +1,4 @@
-package utils
+package datasourceevent
 
 import (
 	"encoding/binary"
@@ -8,6 +8,7 @@ import (
 	celtypes "github.com/google/cel-go/common/types"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
+	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/picatz/xcel"
 	"github.com/stretchr/testify/require"
 )
@@ -15,11 +16,11 @@ import (
 func TestNetworkEndpointAddressFamilies(t *testing.T) {
 	// Accessors are cached per event type in production. Isolate the synthetic
 	// schema from other tests using network data sources.
-	cached, existed := fieldCaches.LoadAndDelete(NetworkEventType)
+	cached, existed := fieldCaches.LoadAndDelete(utils.NetworkEventType)
 	t.Cleanup(func() {
-		fieldCaches.Delete(NetworkEventType)
+		fieldCaches.Delete(utils.NetworkEventType)
 		if existed {
-			fieldCaches.Store(NetworkEventType, cached)
+			fieldCaches.Store(utils.NetworkEventType, cached)
 		}
 	})
 	ds, err := datasource.New(datasource.TypeSingle, "network")
@@ -51,14 +52,14 @@ func TestNetworkEndpointAddressFamilies(t *testing.T) {
 			require.NoError(t, fields["endpoint.version"].PutUint8(data, version))
 			require.NoError(t, fields["endpoint.port"].PutUint16(data, 10250))
 			require.NoError(t, fields["endpoint.proto_raw"].PutUint16(data, 6))
-			ev := &DatasourceEvent{Datasource: ds, Data: data, EventType: NetworkEventType}
+			ev := &DatasourceEvent{Datasource: ds, Data: data, EventType: utils.NetworkEventType}
 			endpoint := ev.GetDstEndpoint()
 			require.Equal(t, ip, endpoint.Addr)
 			require.Equal(t, version, endpoint.Version)
 			require.Equal(t, uint16(10250), endpoint.Port)
 			require.Equal(t, uint16(6), endpoint.Proto)
-			wrapped, _ := xcel.NewObject[CelEvent](ev)
-			addr, err := CelFields["dstAddr"].GetFrom(wrapped)
+			wrapped, _ := xcel.NewObject[utils.CelEvent](ev)
+			addr, err := utils.CelFields["dstAddr"].GetFrom(wrapped)
 			require.NoError(t, err)
 			require.Equal(t, celtypes.String(ip), addr)
 		})

@@ -16,7 +16,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
-	"github.com/kubescape/node-agent/pkg/storage"
+	"github.com/kubescape/node-agent/pkg/storage/profileclient"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 )
 
@@ -143,7 +143,7 @@ type ErrorCallback interface {
 type QueueData struct {
 	queue         *dque.DQue
 	ctx           context.Context
-	creator       storage.ProfileCreator
+	creator       profileclient.ProfileCreator
 	errorCallback ErrorCallback
 	maxQueueSize  int
 	maxAttempts   int
@@ -199,7 +199,7 @@ type QueueConfig struct {
 }
 
 // NewQueueData creates a new QueueData instance with simple LRU behavior
-func NewQueueData(ctx context.Context, creator storage.ProfileCreator, config QueueConfig) (*QueueData, error) {
+func NewQueueData(ctx context.Context, creator profileclient.ProfileCreator, config QueueConfig) (*QueueData, error) {
 	// Set defaults
 	if config.QueueName == "" {
 		config.QueueName = DefaultQueueName

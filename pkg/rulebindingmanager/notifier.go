@@ -1,12 +1,6 @@
 package rulebindingmanager
 
 import (
-	"context"
-
-	"github.com/kubescape/node-agent/pkg/k8sclient"
-
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -28,16 +22,10 @@ func NewRuleBindingNotifierImpl(action Actions, pod corev1.Pod) RuleBindingNotif
 		Action: action,
 	}
 }
-func RuleBindingNotifierImplWithK8s(k8sClient k8sclient.K8sClientInterface, action Actions, namespace, name string) (RuleBindingNotify, error) {
-	pod, err := k8sClient.GetKubernetesClient().CoreV1().Pods(namespace).Get(context.Background(), name, metav1.GetOptions{})
-	if err != nil {
-		return RuleBindingNotify{}, err
-	}
-	return RuleBindingNotify{
-		Pod:    *pod,
-		Action: action,
-	}, nil
-}
+
+// RuleBindingNotifierImplWithK8s, which fetches the pod through the K8s
+// client, is in package rulebindingmanager/cache, so this interface package
+// does not import the K8s client.
 
 func (r *RuleBindingNotify) GetPod() *corev1.Pod {
 	return &r.Pod

@@ -25,6 +25,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	orasoci "oras.land/oras-go/v2/content/oci"
 )
 
@@ -159,7 +160,7 @@ func (dt *DNSGatewayTracer) eventOperator() operators.DataOperator {
 			for _, d := range gadgetCtx.GetDataSources() {
 				f := lookupDNSFields(d)
 				if err := d.Subscribe(func(_ datasource.DataSource, data datasource.Data) error {
-					dt.deliverAnswer(&utils.DatasourceEvent{Datasource: d, Data: data, EventType: utils.DnsGatewayEventType}, f)
+					dt.deliverAnswer(&datasourceevent.DatasourceEvent{Datasource: d, Data: data, EventType: utils.DnsGatewayEventType}, f)
 					return nil
 				}, opPriority); err != nil {
 					return err
@@ -171,7 +172,7 @@ func (dt *DNSGatewayTracer) eventOperator() operators.DataOperator {
 }
 
 // deliverAnswer hands a query or a response with addresses to the hook.
-func (dt *DNSGatewayTracer) deliverAnswer(view *utils.DatasourceEvent, f dnsFields) {
+func (dt *DNSGatewayTracer) deliverAnswer(view *datasourceevent.DatasourceEvent, f dnsFields) {
 	if !dt.answers.Active() {
 		return
 	}
@@ -191,7 +192,7 @@ func gatewayNeedsDNS(cfg config.Config) bool {
 }
 
 // dnsFields are the accessors the answer hook reads; a nil one reads as unknown.
-// The hook reads its own accessors: the shared accessor cache of utils.DatasourceEvent is keyed
+// The hook reads its own accessors: the shared accessor cache of datasourceevent.DatasourceEvent is keyed
 // by event type, so another datasource's layout could be read through it.
 type dnsFields struct {
 	name, qr, numAnswers, addresses                                  datasource.FieldAccessor
@@ -209,7 +210,7 @@ func lookupDNSFields(d datasource.DataSource) dnsFields {
 const pktTypeHost = 0
 
 // dnsAnswer reads a query, or a response with A or AAAA records, and where it was seen.
-func dnsAnswer(e *utils.DatasourceEvent, f dnsFields) (dnscache.Answer, bool) {
+func dnsAnswer(e *datasourceevent.DatasourceEvent, f dnsFields) (dnscache.Answer, bool) {
 	if f.name == nil || f.qr == nil {
 		return dnscache.Answer{}, false
 	}

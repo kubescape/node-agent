@@ -13,6 +13,7 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators/common"
 	igtypes "github.com/inspektor-gadget/inspektor-gadget/pkg/types"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	"github.com/stretchr/testify/require"
 )
 
@@ -229,7 +230,7 @@ var networkTestDatasource = sync.OnceValue(func() networkTestDatasourceFields {
 	}
 })
 
-func newNetworkTestEvent(t *testing.T, ipStr, kind, namespace, name, labels string) (datasource.DataSource, datasource.Data, *utils.DatasourceEvent) {
+func newNetworkTestEvent(t *testing.T, ipStr, kind, namespace, name, labels string) (datasource.DataSource, datasource.Data, *datasourceevent.DatasourceEvent) {
 	t.Helper()
 	fields := networkTestDatasource()
 
@@ -246,7 +247,7 @@ func newNetworkTestEvent(t *testing.T, ipStr, kind, namespace, name, labels stri
 	require.NoError(t, fields.nsAcc.PutString(data, namespace))
 	require.NoError(t, fields.labelsAcc.PutString(data, labels))
 
-	ev := &utils.DatasourceEvent{
+	ev := &datasourceevent.DatasourceEvent{
 		Datasource: fields.ds,
 		Data:       data,
 		EventType:  utils.NetworkEventType,
