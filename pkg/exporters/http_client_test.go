@@ -124,7 +124,7 @@ func TestNewHTTPClient_RedirectPolicyWithToken(t *testing.T) {
 	}))
 	defer tlsSrv.Close()
 
-	client, err := newHTTPClient(&HTTPExporterConfig{URL: "https://" + syncHost, TokenFile: tokenFile},
+	client, err := NewHTTPClientWithTransport(&HTTPExporterConfig{URL: "https://" + syncHost, TokenFile: tokenFile},
 		5*time.Second, routedTransport(t, tlsSrv, plainSrv))
 	require.NoError(t, err)
 
@@ -164,3 +164,21 @@ func TestNewHTTPClient_NoTokenKeepsDefaultRedirects(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, client.CheckRedirect)
 }
+
+func TestNewHTTPClientWithTransport_CustomRoundTripperWithoutToken(t *testing.T) {
+	called := false
+	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		called = true
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: req}, nil
+	})
+	client, err := NewHTTPClientWithTransport(&HTTPExporterConfig{URL: "http://" + syncHost}, 5*time.Second, rt)
+	require.NoError(t, err)
+	resp, err := client.Get("http://" + syncHost + "/ping")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.True(t, called)
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

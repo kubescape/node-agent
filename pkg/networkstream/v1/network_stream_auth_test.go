@@ -75,3 +75,41 @@ func TestNewNetworkStream_RejectsTokenFileWithoutURLHost(t *testing.T) {
 	}, nil, stubResolver{}, testNodeName, nil, true, nil)
 	assert.Error(t, err)
 }
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNewNetworkStream_WithHTTPTransport(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("tok"), 0o600))
+
+	var gotPath, gotAuth string
+	rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+	})
+
+	ns, err := NewNetworkStream(t.Context(), config.Config{
+		Exporters: exporters.ExportersConfig{
+			HTTPExporterConfig: &exporters.HTTPExporterConfig{
+				URL:       "http://sync.local:8089",
+				Method:    http.MethodPost,
+				TokenFile: tokenFile,
+			},
+		},
+	}, nil, stubResolver{}, testNodeName, nil, true, nil, WithHTTPTransport(rt))
+	require.NoError(t, err)
+	ns.cfg.KubernetesMode = true
+
+	stream := &armotypes.NetworkStream{Entities: map[string]armotypes.NetworkStreamEntity{
+		testNodeName: {
+			Kind:     armotypes.NetworkStreamEntityKindHost,
+			Outbound: map[string]armotypes.NetworkStreamEvent{"1.2.3.4/443/TCP": {}},
+		},
+	}}
+	require.NoError(t, ns.sendNetworkEvent(stream))
+	assert.Equal(t, "/v1/networkstreams", gotPath)
+	assert.Equal(t, "Bearer tok", gotAuth)
+}

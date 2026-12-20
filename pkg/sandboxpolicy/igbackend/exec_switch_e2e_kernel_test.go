@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -717,15 +718,20 @@ func readBirths(pod sandboxpolicy.Binding, loops int) (births, error) {
 // UID), binds them, starts the births loops (pods.sh "births": each loop
 // forks /tmp/y/true and runs /tmp/x/true every 100th turn), switches the
 // policy to Audit in place, then stops the loops, removes the pods and
-// deletes the policy. Release A switches only toward Audit, so each cycle
-// goes back to Strict by re-creating the pods and the policy. Each mode
-// runs IG_EXEC_E2E_SOAK_PHASE (default 3 s).
+// deletes the policy. Each mode runs IG_EXEC_E2E_SOAK_PHASE (default 3 s).
+//
+// With IG_EXEC_E2E_SOAK_STRICT=1 each cycle also switches the running pods
+// back to Strict in place (SUB-10616) and runs a second Strict phase before
+// the loops stop: the births keep running, so a denied-path process that is
+// alive at the census, or starts during the commit, refuses the switch. Such
+// a refusal is retried and counted; any other refusal fails the cycle.
 //
 // Asserted: every bind and switch commits (a Draining refresh is retried,
 // up to 5 times, and counted); no allowed exec or fork is refused (the
 // loops' failures); IG's fail-closed witness does not move (a refusal Strict
 // does not explain); every verdict decodes, and each cycle has deny
-// verdicts of generation 1 and would-deny verdicts of generation 2; no
+// verdicts of generation 1 (and 3, back in Strict) and would-deny verdicts of
+// generation 2; no
 // binding is left (engine instances, backend records, IG slots in the node
 // status) after each cycle. The births rate is logged per cycle and the
 // whole run must reach 90% of IG_EXEC_E2E_SOAK_RATE (default 400/s).
@@ -733,8 +739,9 @@ func readBirths(pod sandboxpolicy.Binding, loops int) (births, error) {
 // Environment: IG_EXEC_E2E=1, IG_EXEC_E2E_PODS, IG_EXEC_E2E_SOAK (the
 // duration, e.g. 10m), IG_EXEC_E2E_SOAK_PODS, IG_EXEC_E2E_SOAK_LOOPS (per
 // pod, default 1), IG_EXEC_E2E_SOAK_SLEEP (seconds between turns, default
-// 0.004), IG_EXEC_E2E_SOAK_RATE, IG_EXEC_E2E_SOAK_PHASE; layout, image and
-// digest as in TestExecRootContractE2EKernel.
+// 0.004), IG_EXEC_E2E_SOAK_RATE, IG_EXEC_E2E_SOAK_PHASE,
+// IG_EXEC_E2E_SOAK_STRICT; layout, image and digest as in
+// TestExecRootContractE2EKernel.
 func TestExecSwitchSoakE2EKernel(t *testing.T) {
 	soak := os.Getenv("IG_EXEC_E2E_SOAK")
 	if !switchE2EEnabled() || soak == "" {
@@ -764,15 +771,17 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 		phase, err = time.ParseDuration(v)
 		require.NoError(t, err)
 	}
+	back := os.Getenv("IG_EXEC_E2E_SOAK_STRICT") == "1"
 	ctx, cancel := context.WithTimeout(context.Background(), duration+10*time.Minute)
 	defer cancel()
 	h := newSwitchE2E(t, ctx)
-	t.Logf("SOAK %s, %d pods x %d loops, sleep %s, phase %s, profile bindings %d policy slots %v", duration, podCount, loops, sleep, phase, h.profile.Bindings, h.profile.PolicySlots)
+	t.Logf("SOAK %s, %d pods x %d loops, sleep %s, phase %s, back to Strict %v, profile bindings %d policy slots %v", duration, podCount, loops, sleep, phase, back, h.profile.Bindings, h.profile.PolicySlots)
 
 	var failClosed0 *fullruntime.SharedFailClosedHealth
 	var totalBirths int
 	var birthTime time.Duration
 	var cycles, drainRetries int
+	strictRetries := map[string]int{} // refused switches back to Strict, by Ready reason
 	var stopped time.Time
 	end := time.Now().Add(duration)
 	for cycle := 1; time.Now().Before(end); cycle++ {
@@ -797,7 +806,7 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 			require.NoError(t, health.FailClosedErr, "fail-closed witness baseline")
 			failClosed0 = &health.FailClosed
 		}
-		mark := h.verdicts.count()
+		h.verdicts.reset()
 		start := time.Now()
 		for _, pod := range pods {
 			require.NoError(t, e2eSend(ctx, pod.PID, fmt.Sprintf("births %d %s", loops, sleep)))
@@ -823,6 +832,11 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 		}
 		h.ready(fmt.Sprintf("cycle %d switched", cycle), uid, metav1.ConditionTrue, "", 2)
 		time.Sleep(phase) // the Audit phase
+		if back {
+			h.edit("soak", uid, api.ModeEnforce, 3)
+			h.switchToStrict(fmt.Sprintf("cycle %d back", cycle), uid, 3, strictRetries)
+			time.Sleep(phase) // the second Strict phase
+		}
 		for _, pod := range pods {
 			require.NoError(t, e2eSend(ctx, pod.PID, "stop"))
 		}
@@ -830,10 +844,14 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 		perPod := make([]births, len(pods))
 		for i, pod := range pods {
 			var b births
-			require.Eventually(t, func() bool {
+			if !waitFor(10*time.Second, func() bool {
 				b, err = readBirths(pod, loops)
 				return err == nil && b.stopped == loops
-			}, 10*time.Second, 50*time.Millisecond, "cycle %d: births loops stop", cycle)
+			}) {
+				// A refused fork ends the loop's shell: name the refusal class.
+				health := h.engine.Health()
+				t.Fatalf("cycle %d pod %d: births loops did not stop (%+v, %v); fail-closed %+v (err %v)", cycle, i+1, b, err, health.FailClosed, health.FailClosedErr)
+			}
 			perPod[i] = b
 			sum.turns += b.turns
 			sum.failed += b.failed
@@ -848,16 +866,17 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 			h.fail("cycle %d: %d allowed execs or forks refused", cycle, sum.failed)
 		}
 		// Per pod, every refusal of the denied path is a Strict deny of
-		// generation 1 and every run is a would-deny of generation 2: an
+		// generation 1 (or 3, back in Strict) and every run is a would-deny
+		// of generation 2: an
 		// Audit route that still blocks, or a pod left Strict after the
 		// switch, breaks one of the equalities. Verdicts arrive
 		// asynchronously, so the counts may catch up for 10 s.
 		var deny, wouldDeny int
 		for i, pod := range pods {
-			var d1, w2, other int
+			var d1, w2, d3, other int
 			ok := waitFor(10*time.Second, func() bool {
-				d1, w2, other = 0, 0, 0
-				for _, v := range h.verdicts.since(mark) {
+				d1, w2, d3, other = 0, 0, 0, 0
+				for _, v := range h.verdicts.since(0) {
 					if v.TargetPath != "/tmp/x/true" || v.CgroupID != pod.CgroupID {
 						continue
 					}
@@ -866,17 +885,19 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 						d1++
 					case string(v.Policy.UID) == uid && v.WouldDeny && v.Policy.Generation == 2:
 						w2++
+					case back && string(v.Policy.UID) == uid && !v.WouldDeny && v.Verdict == api.ActionDeny && v.Policy.Generation == 3:
+						d3++
 					default:
 						other++
 					}
 				}
-				return d1 == perPod[i].refused && w2 == perPod[i].ran && other == 0
+				return d1+d3 == perPod[i].refused && w2 == perPod[i].ran && other == 0
 			})
-			if !ok || d1 == 0 || w2 == 0 {
-				h.fail("cycle %d pod %d (cgroup %d): refused %d ran %d, verdicts deny gen 1 %d, would-deny gen 2 %d, other %d; want refused == deny > 0, ran == would-deny > 0, other 0",
-					cycle, i+1, pod.CgroupID, perPod[i].refused, perPod[i].ran, d1, w2, other)
+			if !ok || d1 == 0 || w2 == 0 || (back && d3 == 0) {
+				h.fail("cycle %d pod %d (cgroup %d): refused %d ran %d, verdicts deny gen 1 %d, would-deny gen 2 %d, deny gen 3 %d, other %d; want refused == deny, ran == would-deny, each generation > 0, other 0",
+					cycle, i+1, pod.CgroupID, perPod[i].refused, perPod[i].ran, d1, w2, d3, other)
 			}
-			deny += d1
+			deny += d1 + d3
 			wouldDeny += w2
 		}
 		t.Logf("SOAK cycle %d: %d births in %s (%.0f/s), denied path refused %d ran %d, verdicts deny %d would-deny %d",
@@ -922,11 +943,88 @@ func TestExecSwitchSoakE2EKernel(t *testing.T) {
 		h.fail("%d verdicts failed to decode", n)
 	}
 	rate := float64(totalBirths) / birthTime.Seconds()
-	t.Logf("SOAK RESULT %d cycles, %d births at %.0f/s, %d draining refreshes retried, fail-closed %v", cycles, totalBirths, rate, drainRetries, health.FailClosed.State)
+	t.Logf("SOAK RESULT %d cycles, %d births at %.0f/s, %d draining refreshes retried, refused switches back to Strict retried %v, fail-closed %v", cycles, totalBirths, rate, drainRetries, strictRetries, health.FailClosed.State)
 	if rate < 0.9*float64(target) {
 		h.fail("births rate %.0f/s, below 90%% of %d/s", rate, target)
 	}
 	h.done()
+}
+
+// switchToStrict refreshes until the policy's edit to Strict is Ready at
+// generation (awaitStrict); any other outcome fails the run.
+func (h *switchE2E) switchToStrict(label, uid string, generation int64, retries map[string]int) {
+	err := awaitStrict(h.writer, uid, generation, retries, func(attempt int) error {
+		err := h.refresh(fmt.Sprintf("%s %d", label, attempt))
+		c, _ := h.writer.ready(uid)
+		h.t.Logf("SWITCH %s %d: %s %s gen %d %.400q", label, attempt, c.Status, c.Reason, c.ObservedGeneration, c.Message)
+		return err
+	})
+	if err != nil {
+		h.fail("%s: %v", label, err)
+	}
+}
+
+// awaitStrict calls refresh until uid is Ready True at generation, up to 20
+// times. Only a refusal that can clear (strictRefusalClears) is retried, and
+// counted in retries by its Ready reason. The report is dropped before each
+// refresh, so a refresh that fails before it writes status is never judged by
+// an earlier report.
+func awaitStrict(w *e2eStatusWriter, uid string, generation int64, retries map[string]int, refresh func(attempt int) error) error {
+	for attempt := 1; attempt <= 20; attempt++ {
+		w.forget(uid)
+		err := refresh(attempt)
+		c, ok := w.ready(uid)
+		if err == nil && ok && c.Status == metav1.ConditionTrue && c.ObservedGeneration == generation {
+			return nil
+		}
+		if !ok || c.Status != metav1.ConditionFalse || c.ObservedGeneration != generation || !strictRefusalClears(c, err) {
+			return fmt.Errorf("unexpected refusal of the switch to Strict: refresh error %v, Ready written %v: %s %s gen %d %q", err, ok, c.Status, c.Reason, c.ObservedGeneration, c.Message)
+		}
+		retries[c.Reason]++
+		time.Sleep(50 * time.Millisecond)
+	}
+	return errors.New("the switch to Strict did not commit")
+}
+
+// strictRefusalClears reports whether a refused switch to Strict can clear at
+// a later refresh: every cause in err is live Audit activity, a drain, or
+// Audit history that could not be read. The status alone can't tell: it joins
+// the causes of all pods in one message.
+func strictRefusalClears(c metav1.Condition, err error) bool {
+	switch c.Reason {
+	case sandboxpolicy.ExecModeSwitchRestartRequired, sandboxpolicy.ExecModeSwitchDraining, sandboxpolicy.ExecModeSwitching:
+	default:
+		return false
+	}
+	// ExecKeepsAuditError does not export its census: the status says when
+	// the history is lasting, or when the node can't switch at all.
+	if strings.Contains(c.Message, "an unchecked birth): yes") || strings.Contains(c.Message, "cannot change class") {
+		return false
+	}
+	return everyCauseClears(err)
+}
+
+// everyCauseClears walks err, the controller's joined refresh error. A cause
+// of any other type does not clear.
+func everyCauseClears(err error) bool {
+	switch e := err.(type) {
+	case nil:
+		return false
+	case *sandboxpolicy.ExecModeSwitchTaintedError:
+		return !e.Census.Sticky
+	case *sandboxpolicy.ExecModeSwitchDrainingError:
+		return true
+	case *sandboxpolicy.ExecKeepsAuditError:
+		return !e.Denied && !e.Unknown
+	case interface{ Unwrap() []error }:
+		causes := e.Unwrap()
+		return len(causes) > 0 && !slices.ContainsFunc(causes, func(cause error) bool { return !everyCauseClears(cause) })
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return everyCauseClears(cause)
+	}
+	// The switch state the controller joins next to the cause it describes.
+	return strings.HasSuffix(err.Error(), "; last-good Audit exec policy enforced, retried at the next refresh")
 }
 
 // mustBeEmpty checks that no binding is left after the pods were removed

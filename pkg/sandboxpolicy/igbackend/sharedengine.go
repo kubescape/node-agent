@@ -194,6 +194,9 @@ type sharedNode interface {
 	KernelEventCounters() (fullruntime.KernelEventCounters, error)
 	FailClosedHealth() (fullruntime.SharedFailClosedHealth, error)
 	FactHealth() (fullruntime.SharedFactHealth, error)
+	// HeldLeaks lists the exec accounts with a suspected leak or unreaped
+	// processes, those of gone containers included.
+	HeldLeaks() ([]fullruntime.SharedHeldLeak, error)
 }
 
 type sharedSession interface {
@@ -260,6 +263,12 @@ type SharedEngine struct {
 	// attributed to a later binding of a reused cgroup ID. Bounded FIFO.
 	retired      map[retiredScope]struct{}
 	retiredOrder []retiredScope
+	// leakMu guards leakNames: the pod/container name of each scope the node's
+	// held account leaks name. It lets a gone container's withdrawn-route leak
+	// still be named after its binding is removed. Bounded by the held scopes
+	// (a name is dropped as soon as its scope is no longer held).
+	leakMu    sync.Mutex
+	leakNames map[uint64]string
 	// Unbound-cgroup reports: at most one per sharedUnboundReportInterval,
 	// carrying the count suppressed since the last one.
 	now               func() time.Time
@@ -727,11 +736,7 @@ type sharedInstance struct {
 	// unknown (PublishCompiled failed other than stale): its route staging
 	// pendingRoute is kept, so events the kernel may already produce still
 	// decode, until Resume republishes it or AbortPending discards it.
-	pending uint64
-	// stickyCensus: a census read with IG's sticky history, which lasts
-	// the route incarnation's life: it never becomes eligible, so it is
-	// not read again (strictEligibility). Under mu.
-	stickyCensus   *sandboxpolicy.ExecStrictCensus
+	pending        uint64
 	pendingRoute   uint64
 	pendingPlan    sandboxpolicy.Plan
 	pendingProgram *fullpolicy.KernelProgram
@@ -1454,6 +1459,33 @@ func (i *sharedInstance) RootStatus() (uint64, bool) {
 	return status.RootMismatches, status.RootAnchored
 }
 
+// ExecLimitLeak reports this binding's own-limit (QUOTA) and account-leak
+// state from IG SharedBindingStatus. TaskLimited / WorkLimited are set only
+// when the refusal count is readable (RefusalsKnown) and moved within IG's
+// refusal window; Unreaped is meaningful only with the TASK share full. A
+// report only, never a Fault.
+func (i *sharedInstance) ExecLimitLeak() sandboxpolicy.ExecLimitLeak {
+	status := i.session.Inspect()
+	out := sandboxpolicy.ExecLimitLeak{
+		TaskUsed: status.TaskUsed, WorkUsed: status.WorkUsed,
+		TaskLimit: status.TaskLimit, WorkLimit: status.WorkLimit,
+	}
+	if status.RefusalsKnown {
+		out.TaskLimited = status.RefusedTaskActive
+		out.WorkLimited = status.RefusedWorkActive
+	}
+	if out.TaskLimited {
+		out.Unreaped = status.Unreaped
+	}
+	switch status.LeakState {
+	case fullruntime.SharedLeakChecked:
+		out.SuspectedLeaks = status.SuspectedLeaks
+	case fullruntime.SharedLeakUnreadable:
+		out.LeakUnreadable = true
+	}
+	return out
+}
+
 // protocolFault is the latched commit-time protocol fault (nil: none).
 func (i *sharedInstance) protocolFault() error {
 	i.genMu.Lock()
@@ -1529,6 +1561,12 @@ type SharedNodeHealth struct {
 	FailClosed  fullruntime.SharedFailClosedHealth
 	Facts       fullruntime.SharedFactHealth
 	Counters    fullruntime.KernelEventCounters
+	// HeldLeakDetails are the node-level account-leak Degraded lines (reason
+	// ExecSlotLeak), HeldUnreapedDetails the exited-but-unreaped slots (reason
+	// ExecTaskLimit, not a leak), one per held exec binding (a gone container's
+	// withdrawn route included), named where the name is known. Never NotReady.
+	HeldLeakDetails     []string
+	HeldUnreapedDetails []string
 }
 
 // Health reads the node's witnesses without starting it and never waits on a
@@ -1548,7 +1586,86 @@ func (e *SharedEngine) Health() SharedNodeHealth {
 	h.FailClosed, h.FailClosedErr = node.FailClosedHealth()
 	h.Facts, h.FactsErr = node.FactHealth()
 	h.Counters, h.CountersErr = node.KernelEventCounters()
+	if !qualification {
+		h.HeldLeakDetails, h.HeldUnreapedDetails = e.heldLeakDetails(node)
+	}
 	return h
+}
+
+// heldLeakDetails resolves the node's held exec accounts to node Degraded
+// lines, named per binding. leak lines (ExecSlotLeak) carry a suspected or
+// unreadable account; unreaped lines (ExecTaskLimit) carry exited processes the
+// container's own parent did not reap (not a leak). A name is remembered from a
+// read where the binding was still live (e.leakNames, bounded by the held
+// scopes), so a gone container's withdrawn-route account is still named; a
+// scope never seen live is "exec binding slot N". A report only, never NotReady.
+//
+// On a read error the remembered names are kept (one failed read must not lose
+// a gone container's name) and the single line says the slots could not be
+// read; names are dropped only after a successful read in which a scope is no
+// longer held.
+func (e *SharedEngine) heldLeakDetails(node sharedNode) (leak, unreaped []string) {
+	leaks, err := node.HeldLeaks()
+	e.leakMu.Lock()
+	defer e.leakMu.Unlock()
+	if err != nil {
+		return []string{"held exec slots could not be read: " + err.Error()}, nil
+	}
+	if len(leaks) == 0 {
+		e.leakNames = nil // nothing held: forget every name
+		return nil, nil
+	}
+	// Names of the scopes held now, from the live bindings.
+	e.mu.Lock()
+	live := make(map[uint64]string, len(e.instances))
+	for i := range e.instances {
+		if name := bindingDisplayName(i.binding); name != "" {
+			live[i.routeScope()] = name
+		}
+	}
+	e.mu.Unlock()
+	remembered := make(map[uint64]string, len(leaks))
+	for _, l := range leaks {
+		name := live[l.Scope]
+		if name == "" {
+			name = e.leakNames[l.Scope] // a gone container, named when live
+		}
+		if name != "" {
+			remembered[l.Scope] = name
+		} else {
+			name = fmt.Sprintf("exec binding slot %d", l.Slot)
+		}
+		if line := sharedHeldLeakLine(l, name); line != "" {
+			leak = append(leak, line)
+		}
+		if l.Unreaped > 0 {
+			unreaped = append(unreaped, fmt.Sprintf("%d exited process(es) on %s were not reaped by the container's own parent and keep their exec slots", l.Unreaped, name))
+		}
+	}
+	e.leakNames = remembered // drop every scope no longer held
+	return leak, unreaped
+}
+
+// sharedHeldLeakLine is one account-leak Degraded line (ExecSlotLeak): a
+// suspected charge with no live owner, or a leak check that could not read,
+// naming the binding and whether its container is gone (a withdrawn route).
+// Empty when the held entry carries neither (unreaped only, reported apart).
+func sharedHeldLeakLine(l fullruntime.SharedHeldLeak, name string) string {
+	gone := ""
+	if l.Withdrawn {
+		gone = " (container gone)"
+	}
+	var parts []string
+	if l.Suspected > 0 {
+		parts = append(parts, fmt.Sprintf("%d account charge(s) with no live owner", l.Suspected))
+	}
+	if l.State == fullruntime.SharedLeakUnreadable {
+		parts = append(parts, "the account leak check could not read")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("exec slot leak on %s%s: %s", name, gone, strings.Join(parts, "; "))
 }
 
 // bindingFaults joins the latched protocol faults of the live bindings.
@@ -1600,6 +1717,11 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 	degraded := metav1.Condition{Type: "Degraded", Status: metav1.ConditionFalse, Reason: "Healthy", ObservedGeneration: observedGeneration, LastTransitionTime: now}
 	var notReady, details []string
 	reasons := map[string]struct{}{}
+	// IG returns an error for a Degraded window too. The witness was read and
+	// the window is a warning, so it is the Degraded state, not a failure.
+	if errors.Is(h.FailClosedErr, fullruntime.ErrSharedFailClosedDegraded) && !errors.Is(h.FailClosedErr, fullruntime.ErrSharedFailClosedNotReady) && !errors.Is(h.FailClosedErr, fullruntime.ErrSharedFailClosedUnknown) {
+		h.FailClosedErr, h.FailClosed.State = nil, fullruntime.SharedFailClosedDegraded
+	}
 	// An engine that is unavailable or not started enforces nothing,
 	// whatever the controller last committed.
 	if h.Unavailable != nil || !h.Started {
@@ -1653,6 +1775,31 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		if h.FailClosedErr == nil && h.FailClosed.Recent.Entry > 0 {
 			reasons["RuntimeEntry"] = struct{}{}
 			details = append(details, fmt.Sprintf("tasks without birth lineage refused (ENTRY, outside the fail-closed rate): %d in %s", h.FailClosed.Recent.Entry, h.FailClosed.RecentSpan))
+		}
+		// QUOTA (cell 14) and UNSUPPORTED (cell 15) are taken out of the
+		// fail-closed rate, so like ENTRY they never make the node NotReady;
+		// the node is Degraded while they happen (the IG live node reports
+		// either as Degraded). A per-container own-share refusal is not a node
+		// fault, and a fork IG does not support is counted apart.
+		if h.FailClosedErr == nil && h.FailClosed.Recent.Quota > 0 {
+			reasons["ExecOwnLimit"] = struct{}{}
+			details = append(details, fmt.Sprintf("exec own-limit refusals (QUOTA, a container's own share is full or contended, not a node fault): %d in %s", h.FailClosed.Recent.Quota, h.FailClosed.RecentSpan))
+		}
+		if h.FailClosedErr == nil && h.FailClosed.Recent.Unsupported > 0 {
+			reasons["ExecUnsupportedFork"] = struct{}{}
+			details = append(details, fmt.Sprintf("exec refusals of a fork that IG does not support (UNSUPPORTED, counted apart from the fail-closed rate): %d in %s", h.FailClosed.Recent.Unsupported, h.FailClosed.RecentSpan))
+		}
+		// Node-level account leaks, a gone container's withdrawn
+		// route included. Degraded, never NotReady: a per-policy ExecSlotLeak
+		// covers a live binding's own policy, this is the node's view. Unreaped
+		// slots are not a leak: their own reason (ExecTaskLimit).
+		if len(h.HeldLeakDetails) > 0 {
+			reasons["ExecSlotLeak"] = struct{}{}
+			details = append(details, h.HeldLeakDetails...)
+		}
+		if len(h.HeldUnreapedDetails) > 0 {
+			reasons["ExecTaskLimit"] = struct{}{}
+			details = append(details, h.HeldUnreapedDetails...)
 		}
 		if h.Degraded != nil {
 			if errors.Is(h.Degraded, fullruntime.ErrSharedImageLedger) {
@@ -1835,4 +1982,8 @@ func (n *realSharedNode) FailClosedHealth() (fullruntime.SharedFailClosedHealth,
 
 func (n *realSharedNode) FactHealth() (fullruntime.SharedFactHealth, error) {
 	return n.node.FactHealth()
+}
+
+func (n *realSharedNode) HeldLeaks() ([]fullruntime.SharedHeldLeak, error) {
+	return n.node.HeldLeaks()
 }

@@ -194,11 +194,23 @@ func TestSelectedSnapshotDoesNotRequireUnselectedAgentDiscovery(t *testing.T) {
 		t.Fatalf("unselected missing agent blocked workload: %+v %v", got, err)
 	}
 	selectAgent := func(b sandboxpolicy.Binding) bool { return b.PodName == "node-agent-own" }
-	if got, err := SnapshotSelectedBindingsFromContainers(context.Background(), client, containers, "node", selectAgent); err == nil || got != nil {
-		t.Fatal("explicitly selected ignored agent silently exempted")
+	if got, err := SnapshotSelectedBindingsFromContainers(context.Background(), client, containers, "node", selectAgent); len(got) != 0 {
+		t.Fatalf("undiscovered container bound: %+v", got)
+	} else {
+		requireMissing(t, err, "node-agent-own")
 	}
 	if _, err := SnapshotBindingsFromContainers(context.Background(), client, containers, "node"); err == nil {
 		t.Fatal("strict-all API unexpectedly weakened")
+	}
+}
+
+// requireMissing checks that err reports exactly one container, of pod, as
+// missing from runtime discovery and no other pending one.
+func requireMissing(t *testing.T, err error, pod string) {
+	t.Helper()
+	var pending *sandboxpolicy.BindingPendingError
+	if !errors.As(err, &pending) || pending.Containers != 0 || len(pending.Live) != 0 || len(pending.Missing) != 1 || pending.Missing[0].PodName != pod || pending.Missing[0].ContainerID == "" {
+		t.Fatalf("want one missing container of %s: %v (%+v)", pod, err, pending)
 	}
 }
 
@@ -435,9 +447,11 @@ func TestSelectedFenceCensusMissingObserverContainerIsNotGlobalBarrier(t *testin
 			t.Fatalf("lost authoritative sibling identity: %+v", b)
 		}
 	}
-	if census, err := SnapshotSelectedFenceBindingsFromContainers(t.Context(), client, containers, "node", func(sandboxpolicy.Binding) bool { return true }); err == nil || len(census.Members) != 0 {
-		t.Fatalf("explicitly selected ignored agent silently exempted: %+v %v", census, err)
+	census, err = SnapshotSelectedFenceBindingsFromContainers(t.Context(), client, containers, "node", func(sandboxpolicy.Binding) bool { return true })
+	if len(census.Members) != 3 {
+		t.Fatalf("a missing container held back the correlated ones: %+v %v", census, err)
 	}
+	requireMissing(t, err, "node-agent")
 	// Deleting/offlining policies still yields exact existing identities, which
 	// let the manager perform authorized withdrawal rather than retain forever.
 	census, err = SnapshotSelectedFenceBindingsFromContainers(t.Context(), client, containers, "node", func(sandboxpolicy.Binding) bool { return false })

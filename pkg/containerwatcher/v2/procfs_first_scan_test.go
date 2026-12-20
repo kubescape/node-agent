@@ -59,7 +59,7 @@ func TestStartAllTracersFirstScanSafetyTimeout(t *testing.T) {
 
 // TestStartAllTracersFirstScanCancel: cancel during the wait returns at once.
 func TestStartAllTracersFirstScanCancel(t *testing.T) {
-	procfs := &firstScanTracer{newStartRecordingTracer(utils.ProcfsEventType), make(chan struct{})}
+	procfs := &firstScanTracer{newStopRecordingTracer(utils.ProcfsEventType), make(chan struct{})}
 	exec := newStartRecordingTracer(utils.ExecveEventType)
 	tm := NewTracerManager(config.Config{ProcfsScanInterval: time.Hour}, staticTracerFactory{procfs, exec})
 
@@ -75,4 +75,5 @@ func TestStartAllTracersFirstScanCancel(t *testing.T) {
 		t.Fatal("cancel did not end the first-scan wait")
 	}
 	assert.False(t, exec.wasStarted())
+	waitClosed(t, procfs.stopped, "procfs tracer cleanup after first-scan cancellation")
 }

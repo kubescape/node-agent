@@ -138,6 +138,127 @@ func (s *fakeSharedSession) Remove(_ context.Context, generation uint64) error {
 	return s.removeErr
 }
 
+// heldLeakDetails names a live binding's leak, remembers a gone container's
+// name for its withdrawn-route leak, falls back to the slot for an unseen
+// scope, and forgets every name once a scope is no longer held.
+func TestSharedEngineHeldLeakDetails(t *testing.T) {
+	node := &fakeSharedNode{}
+	e := &SharedEngine{node: node, instances: map[*sharedInstance]struct{}{}}
+	live := &sharedInstance{binding: sandboxpolicy.Binding{Namespace: "ns", PodName: "p", ContainerName: "c"}, scope: 7}
+	e.instances[live] = struct{}{}
+
+	// Read 1: a live binding's leak (named) and an unseen scope (slot fallback).
+	// Scope 7 also has unreaped slots: an own ExecTaskLimit line, not a leak.
+	node.held = []fullruntime.SharedHeldLeak{
+		{Slot: 1, Scope: 7, Suspected: 2, Unreaped: 4},
+		{Slot: 3, Scope: 9, State: fullruntime.SharedLeakUnreadable},
+	}
+	leak, unreaped := e.heldLeakDetails(node)
+	if len(leak) != 2 || !strings.Contains(leak[0], "ns/p/c") || !strings.Contains(leak[0], "no live owner") {
+		t.Fatalf("read1 leak lines: %v", leak)
+	}
+	if !strings.Contains(leak[1], "exec binding slot 3") || !strings.Contains(leak[1], "could not read") {
+		t.Fatalf("read1 unseen slot fallback: %v", leak)
+	}
+	if len(unreaped) != 1 || !strings.Contains(unreaped[0], "ns/p/c") || !strings.Contains(unreaped[0], "were not reaped") || strings.Contains(unreaped[0], "leak") {
+		t.Fatalf("read1 unreaped line (not a leak): %v", unreaped)
+	}
+	e.leakMu.Lock()
+	_, remembered9 := e.leakNames[9]
+	e.leakMu.Unlock()
+	if remembered9 {
+		t.Fatal("an unnamed scope must not be remembered")
+	}
+
+	// Read 2 (error): the names from read 1 must survive, one line says so.
+	node.heldErr = errors.New("map read failed")
+	leak, unreaped = e.heldLeakDetails(node)
+	if len(leak) != 1 || !strings.Contains(leak[0], "could not be read") || unreaped != nil {
+		t.Fatalf("read2 error line: %v / %v", leak, unreaped)
+	}
+	e.leakMu.Lock()
+	kept7 := e.leakNames[7]
+	e.leakMu.Unlock()
+	if kept7 != "ns/p/c" {
+		t.Fatalf("a failed read must keep the gone container's name, got %q", kept7)
+	}
+	node.heldErr = nil
+
+	// Read 3: the scope-7 container is gone (binding removed) but still held
+	// and withdrawn; its name is remembered from read 1, no unreaped now.
+	delete(e.instances, live)
+	node.held = []fullruntime.SharedHeldLeak{{Slot: 1, Scope: 7, Suspected: 2, Withdrawn: true}}
+	leak, unreaped = e.heldLeakDetails(node)
+	if len(leak) != 1 || !strings.Contains(leak[0], "ns/p/c") || !strings.Contains(leak[0], "container gone") || unreaped != nil {
+		t.Fatalf("read3 remembered gone name: %v / %v", leak, unreaped)
+	}
+
+	// Read 4: an entry with only unreaped slots is not a leak (no leak line).
+	node.held = []fullruntime.SharedHeldLeak{{Slot: 1, Scope: 7, Unreaped: 2, Withdrawn: true}}
+	leak, unreaped = e.heldLeakDetails(node)
+	if len(leak) != 0 || len(unreaped) != 1 {
+		t.Fatalf("read4 unreaped-only must not be a leak: %v / %v", leak, unreaped)
+	}
+
+	// Read 5: nothing held (slot recycled); every name forgotten, no detail.
+	node.held = nil
+	if leak, unreaped := e.heldLeakDetails(node); leak != nil || unreaped != nil {
+		t.Fatalf("read5 cleared: %v / %v", leak, unreaped)
+	}
+	e.leakMu.Lock()
+	n := len(e.leakNames)
+	e.leakMu.Unlock()
+	if n != 0 {
+		t.Fatalf("names not cleared after recycle: %d", n)
+	}
+}
+
+// ExecLimitLeak maps SharedBindingStatus to the report: a limit only when the
+// refusal count is readable, Unreaped only with the TASK share full, and the
+// leak only when a check completed (not NotDue) or was unreadable.
+func TestSharedInstanceExecLimitLeak(t *testing.T) {
+	leak := func(mut func(*fullruntime.SharedBindingStatus)) sandboxpolicy.ExecLimitLeak {
+		return (&sharedInstance{session: &fakeSharedSession{route: 1, status: mut}}).ExecLimitLeak()
+	}
+	// RefusalsKnown false: no limit asserted, but used/limit still carried.
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.RefusedTaskActive, s.RefusedWorkActive = true, true
+		s.TaskUsed, s.TaskLimit = 90, 128
+	}); got.TaskLimited || got.WorkLimited || got.TaskUsed != 90 || got.TaskLimit != 128 {
+		t.Fatalf("refusals unknown must not assert a limit: %+v", got)
+	}
+	// TASK active with the share full: TaskLimited and Unreaped; WORK inactive.
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.RefusalsKnown, s.RefusedTaskActive = true, true
+		s.TaskUsed, s.TaskLimit, s.Unreaped = 128, 128, 5
+	}); !got.TaskLimited || got.WorkLimited || got.Unreaped != 5 {
+		t.Fatalf("task-limited mapping: %+v", got)
+	}
+	// Unreaped is meaningful only with the TASK share full (WORK only here).
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.RefusalsKnown, s.RefusedWorkActive, s.Unreaped = true, true, 7
+	}); got.TaskLimited || !got.WorkLimited || got.Unreaped != 0 {
+		t.Fatalf("unreaped only with task full: %+v", got)
+	}
+	// LeakState Checked reports SuspectedLeaks; NotDue reports nothing.
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.LeakState, s.SuspectedLeaks = fullruntime.SharedLeakChecked, 3
+	}); got.SuspectedLeaks != 3 || got.LeakUnreadable {
+		t.Fatalf("checked leak: %+v", got)
+	}
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.LeakState, s.SuspectedLeaks = fullruntime.SharedLeakNotDue, 9
+	}); got.SuspectedLeaks != 0 || got.LeakUnreadable {
+		t.Fatalf("not-due leak must report nothing: %+v", got)
+	}
+	// Unreadable sets the flag, no count.
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.LeakState = fullruntime.SharedLeakUnreadable
+	}); !got.LeakUnreadable || got.SuspectedLeaks != 0 {
+		t.Fatalf("unreadable leak: %+v", got)
+	}
+}
+
 type fakeSharedNode struct {
 	mu         sync.Mutex
 	sessions   []*fakeSharedSession
@@ -153,6 +274,12 @@ type fakeSharedNode struct {
 	onBind     func(*fakeSharedSession)
 	bindErr    error // Bind refuses, closing the lease if it acquired one
 	preAcquire bool  // bindErr refuses before Acquire (IG's capacity check)
+	held       []fullruntime.SharedHeldLeak
+	heldErr    error
+}
+
+func (n *fakeSharedNode) HeldLeaks() ([]fullruntime.SharedHeldLeak, error) {
+	return n.held, n.heldErr
 }
 
 func (n *fakeSharedNode) Bind(ctx context.Context, c fullruntime.SharedBindingConfig) (sharedSession, error) {

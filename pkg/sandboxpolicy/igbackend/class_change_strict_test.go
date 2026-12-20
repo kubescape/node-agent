@@ -193,35 +193,25 @@ func TestSharedAuditToStrictUnstampedRefusal(t *testing.T) {
 	}
 }
 
-// Review round 13 #2(a): IG's sticky history lasts the route incarnation's
-// life, so a sticky census is read once and kept (never eligible again); a
-// census without it is read at each call.
-func TestSharedStrictEligibilityStickyMemo(t *testing.T) {
-	ctx := context.Background()
+// IG counts the private procfs mount of a runc exec as sticky history and
+// takes the count back a moment later: a census that reads the
+// count in between says so for its read only. Every refresh reads again.
+func TestSharedStrictEligibilityStickySettles(t *testing.T) {
+	ctx := t.Context()
 	f, _ := switchFixture(t, true)
 	if r, err := f.backend.Replace(ctx, f.binding, auditPlan()); err != nil || !r.Committed {
 		t.Fatalf("Audit publication: %+v %v", r, err)
 	}
 	s := f.node.sessions[0]
-	s.eligibility = fullruntime.SharedClassChangeEligibility{Census: fullruntime.SharedClassChangeCensus{Stamped: true, Untracked: 1}}
+	s.eligibility = fullruntime.SharedClassChangeEligibility{Census: fullruntime.SharedClassChangeCensus{Stamped: true, Sticky: 1, Untracked: 1}}
 	for range 2 {
-		if _, err := f.backend.ExecStrictEligibility(ctx, f.binding); err != nil {
-			t.Fatal(err)
+		if c, err := f.backend.ExecStrictEligibility(ctx, f.binding); err != nil || c.Eligible() || !c.Sticky || c.Untracked != 1 {
+			t.Fatalf("sticky read: %+v %v, want refused with its live counts", c, err)
 		}
 	}
-	if s.eligibilityReads != 2 {
-		t.Fatalf("non-sticky census read %d times, want 2", s.eligibilityReads)
-	}
-	s.eligibility = fullruntime.SharedClassChangeEligibility{Census: fullruntime.SharedClassChangeCensus{Stamped: true, Sticky: 1}}
-	s.eligibilityReads = 0
-	for i := range 3 {
-		c, err := f.backend.ExecStrictEligibility(ctx, f.binding)
-		if err != nil || c.Eligible() || !c.Sticky || (i > 0) != c.CountsUnread {
-			t.Fatalf("read %d: %+v %v", i, c, err)
-		}
-	}
-	if s.eligibilityReads != 1 {
-		t.Fatalf("sticky census read %d times over 3 refreshes, want 1", s.eligibilityReads)
+	s.eligibility = fullruntime.SharedClassChangeEligibility{Eligible: true, Census: fullruntime.SharedClassChangeCensus{Stamped: true}}
+	if c, err := f.backend.ExecStrictEligibility(ctx, f.binding); err != nil || !c.Eligible() || s.eligibilityReads != 3 {
+		t.Fatalf("settled read: %+v %v (reads %d), want eligible", c, err, s.eligibilityReads)
 	}
 }
 

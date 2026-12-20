@@ -58,7 +58,29 @@ type NetworkStream struct {
 	unannouncedEntities map[string]struct{}
 }
 
-func NewNetworkStream(ctx context.Context, cfg config.Config, k8sObjectCache objectcache.K8sObjectCache, dnsResolver dnsmanager.DNSResolver, nodeName string, eventsNotificationChannel chan armotypes.NetworkStream, dnsSupport bool, processTreeManager processtree.ProcessTreeManager) (*NetworkStream, error) {
+type networkStreamOptions struct {
+	httpTransport http.RoundTripper
+}
+
+// NetworkStreamOption configures optional dependencies on NewNetworkStream.
+type NetworkStreamOption func(*networkStreamOptions)
+
+// WithHTTPTransport overrides the base http.RoundTripper used for outgoing
+// network-stream HTTP requests (preserving token-file auth when configured).
+func WithHTTPTransport(base http.RoundTripper) NetworkStreamOption {
+	return func(o *networkStreamOptions) {
+		o.httpTransport = base
+	}
+}
+
+func NewNetworkStream(ctx context.Context, cfg config.Config, k8sObjectCache objectcache.K8sObjectCache, dnsResolver dnsmanager.DNSResolver, nodeName string, eventsNotificationChannel chan armotypes.NetworkStream, dnsSupport bool, processTreeManager processtree.ProcessTreeManager, opts ...NetworkStreamOption) (*NetworkStream, error) {
+	var options networkStreamOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+
 	var k8sInventory common.K8sInventoryCache
 
 	if cfg.KubernetesMode {
@@ -70,7 +92,7 @@ func NewNetworkStream(ctx context.Context, cfg config.Config, k8sObjectCache obj
 		k8sInventory.Start() // We do not stop it here, as we need it to be running for the whole lifetime of the NetworkStream.
 	}
 
-	httpClient, err := exporters.NewHTTPClient(cfg.Exporters.HTTPExporterConfig, timeoutDefaultSeconds*time.Second)
+	httpClient, err := exporters.NewHTTPClientWithTransport(cfg.Exporters.HTTPExporterConfig, timeoutDefaultSeconds*time.Second, options.httpTransport)
 	if err != nil {
 		return nil, fmt.Errorf("creating http client: %w", err)
 	}

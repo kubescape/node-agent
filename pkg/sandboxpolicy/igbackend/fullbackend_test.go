@@ -78,6 +78,7 @@ type fullTestInstance struct {
 	// after a successful Stop).
 	removed                 bool
 	rootMismatches          uint64
+	limitLeak               sandboxpolicy.ExecLimitLeak
 	updates, stops, resumes int
 	lease                   fullruntime.BindingLease
 	emit                    func(RawFullVerdict)
@@ -288,9 +289,12 @@ type rootReportingInstance struct {
 	FullInstance
 	mismatches uint64
 	anchored   bool
+	limitLeak  sandboxpolicy.ExecLimitLeak
 }
 
 func (i rootReportingInstance) RootStatus() (uint64, bool) { return i.mismatches, i.anchored }
+
+func (i rootReportingInstance) ExecLimitLeak() sandboxpolicy.ExecLimitLeak { return i.limitLeak }
 
 // ExecRootStatus sums the committed bindings of one policy; uncommitted
 // records and other policies do not count.
@@ -316,9 +320,52 @@ func TestFullBackendExecRootStatus(t *testing.T) {
 	}
 }
 
+// ExecRootStatus splits the own-limit bindings by committed class, names the
+// lead container deterministically, and sums unreaped and suspected leaks.
+func TestFullBackendExecRootStatusOwnLimit(t *testing.T) {
+	b := &FullBackend{records: map[identity]*fullRecord{}}
+	add := func(cgroup uint64, audit bool, binding sandboxpolicy.Binding, ll sandboxpolicy.ExecLimitLeak) {
+		r := &fullRecord{binding: binding}
+		r.committed.Store(&fullCommitted{policies: []types.UID{"a"}, instance: rootReportingInstance{anchored: true, limitLeak: ll}, audit: audit})
+		b.records[identity{cgroup: cgroup}] = r
+	}
+	// Two Strict-class TASK-limited (one with unreaped) and one Audit-class
+	// WORK-limited that also reports a suspected leak.
+	add(1, false, sandboxpolicy.Binding{Namespace: "ns", PodName: "p1", ContainerName: "c1"},
+		sandboxpolicy.ExecLimitLeak{TaskLimited: true, TaskUsed: 90, TaskLimit: 128, Unreaped: 4})
+	add(3, false, sandboxpolicy.Binding{Namespace: "ns", PodName: "p3", ContainerName: "c3"},
+		sandboxpolicy.ExecLimitLeak{TaskLimited: true, TaskUsed: 128, TaskLimit: 128})
+	add(2, true, sandboxpolicy.Binding{Namespace: "ns", PodName: "p2", ContainerName: "c2"},
+		sandboxpolicy.ExecLimitLeak{WorkLimited: true, WorkUsed: 64, WorkLimit: 64, SuspectedLeaks: 2})
+	rep, ok := b.ExecRootStatus("a")
+	if !ok {
+		t.Fatal("ok")
+	}
+	if rep.TaskStrict.Count != 2 || rep.TaskStrict.More != 1 {
+		t.Fatalf("task strict count/more: %+v", rep.TaskStrict)
+	}
+	if rep.TaskStrict.Lead != "ns/p1/c1" || rep.TaskStrict.Used != 90 || rep.TaskStrict.Limit != 128 {
+		t.Fatalf("task strict lead (deterministic by name): %+v", rep.TaskStrict)
+	}
+	if rep.TaskAudit.Count != 0 {
+		t.Fatalf("no audit-class task limit: %+v", rep.TaskAudit)
+	}
+	if rep.WorkAudit.Count != 1 || rep.WorkAudit.Lead != "ns/p2/c2" {
+		t.Fatalf("work audit: %+v", rep.WorkAudit)
+	}
+	if rep.TaskStrict.Unreaped != 4 {
+		t.Fatalf("unreaped belongs to the strict TASK class: %+v", rep.TaskStrict)
+	}
+	if rep.SuspectedCharges != 2 || rep.SuspectedLeak.Count != 1 || rep.SuspectedLeak.Lead != "ns/p2/c2" {
+		t.Fatalf("suspected charges %d / leak agg %+v", rep.SuspectedCharges, rep.SuspectedLeak)
+	}
+}
+
 // RootStatus reports rootMismatches; the zero value reports nothing to the
 // status (anchored, no mismatches).
 func (i *fullTestInstance) RootStatus() (uint64, bool) { return i.rootMismatches, true }
+
+func (i *fullTestInstance) ExecLimitLeak() sandboxpolicy.ExecLimitLeak { return i.limitLeak }
 
 // A stopped instance, or a record that starts a new instance, reports no
 // stale root state.
