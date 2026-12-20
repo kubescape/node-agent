@@ -1360,6 +1360,12 @@ func TestStatusExecOwnLimitAndLeak(t *testing.T) {
 			metav1.ConditionFalse, "ExecSlotLeak", "no live owner", "", ""},
 		{"mixed strict task and audit work", ExecRootReport{Bindings: 2, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128}, WorkAudit: ExecLimitAgg{Count: 1, Used: 64, Limit: 64}},
 			metav1.ConditionFalse, "ExecWorkLimit", "", "ExecTaskLimit", "TASK own-limit"},
+		{"strict stalled", ExecRootReport{Bindings: 1, StalledStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Lead: "ns/p/c"}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecReaperStalled", "exec slot reaper was stalled on ns/p/c: the stall may be the cause, so this is not reported as the container's own limit"},
+		{"audit stalled", ExecRootReport{Bindings: 1, StalledAudit: ExecLimitAgg{Count: 1, Lead: "ns/p/c"}},
+			metav1.ConditionFalse, "ExecReaperStalled", "not reported as the container's own limit; new processes and threads run without being checked", "", ""},
+		{"strict stalled next to a strict own limit", ExecRootReport{Bindings: 2, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128}, StalledStrict: ExecLimitAgg{Count: 1}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecTaskLimit,ExecReaperStalled", "the stall may be the cause"},
 		{"clean", ExecRootReport{Bindings: 1}, metav1.ConditionTrue, "Reconciled", "", "", ""},
 	} {
 		c, _, _, _ := setup(t)
@@ -1392,6 +1398,27 @@ func TestStatusExecOwnLimitAndLeak(t *testing.T) {
 			if find(conds, typ) != nil {
 				t.Fatalf("%s: own-limit must not add a %q condition type (reason only)", tc.name, typ)
 			}
+		}
+	}
+
+	// A Strict binding refused during a stall, with free slots again inside
+	// the 60 s window (the reaper resumed): the note reports the past
+	// refusals and the processes refused then, never an ongoing block.
+	{
+		c, _, _, _ := setup(t)
+		p := parseTypedPolicy(t, policy("policy", "ns"))
+		c.backend = &execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}, report: ExecRootReport{Bindings: 1, StalledStrict: ExecLimitAgg{Count: 1, Used: 3, Limit: 128, Lead: "ns/p/c"}}, ok: true}
+		deg := find(c.report(p, nil).Status.Conditions, "Degraded")
+		if deg == nil || deg.Reason != "ExecReaperStalled" {
+			t.Fatalf("recovered stall: Degraded %+v, want ExecReaperStalled", deg)
+		}
+		for _, claim := range []string{"until the reaper resumes", "refused further", "is refused"} {
+			if strings.Contains(deg.Message, claim) {
+				t.Fatalf("recovered stall: Degraded message %q claims an ongoing block (%q)", deg.Message, claim)
+			}
+		}
+		if !strings.Contains(deg.Message, "within the last 60 s") || !strings.Contains(deg.Message, "a process refused then stays refused until it exits") {
+			t.Fatalf("recovered stall: Degraded message %q, want the past refusals and the processes refused then", deg.Message)
 		}
 	}
 

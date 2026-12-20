@@ -785,6 +785,11 @@ type ExecRootReport struct {
 	// A per-container limit, never a node fault.
 	TaskAudit, TaskStrict ExecLimitAgg
 	WorkAudit, WorkStrict ExecLimitAgg
+	// StalledAudit/StalledStrict count the bindings refused new processes
+	// while the node's exec slot reaper was stalled (IG judges each refusal
+	// in BPF): the stall may be the cause, so such a binding is counted here
+	// and not in Task*/Work*. Split by class as those are.
+	StalledAudit, StalledStrict ExecLimitAgg
 	// SuspectedCharges is the summed count of TASK/WORK charges with no live
 	// owner the publisher's leak check agreed on; SuspectedLeak names the
 	// bindings that hold them. UnreadableLeak names the bindings whose due leak
@@ -824,11 +829,14 @@ func (a *ExecLimitAgg) Add(used, limit, unreaped uint64, name string) {
 // window; LeakUnreadable only when a due leak check could not read.
 type ExecLimitLeak struct {
 	TaskLimited, WorkLimited bool
-	TaskUsed, WorkUsed       uint64
-	TaskLimit, WorkLimit     uint64
-	Unreaped                 uint64
-	SuspectedLeaks           uint64
-	LeakUnreadable           bool
+	// Stalled: refusals of this binding within the IG refusal window were
+	// made while the node reaper was stalled (the stall may be the cause).
+	Stalled              bool
+	TaskUsed, WorkUsed   uint64
+	TaskLimit, WorkLimit uint64
+	Unreaped             uint64
+	SuspectedLeaks       uint64
+	LeakUnreadable       bool
 }
 
 // ExecRootReporter optionally reports ExecRootReport per policy (ok false:
