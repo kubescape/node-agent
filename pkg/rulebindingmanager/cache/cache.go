@@ -46,6 +46,8 @@ type podState struct {
 	namespace       string
 	labels          map[string]string
 	eventPending    bool // only a listing has shown this state so far, its event is still to come
+	incomplete      bool // at least one selector could not be evaluated
+	pendingRemoval  bool // listeners last saw a binding, but the current empty result is incomplete
 }
 
 type RBCache struct {
@@ -411,6 +413,13 @@ func (c *RBCache) detachRuleBinding(rbName string, keep mapset.Set[string]) []ru
 			continue
 		}
 		c.podToRBNames.Delete(podName)
+		if state, ok := c.podToState.Load(podName); ok {
+			state.pendingRemoval = state.incomplete
+			c.podToState.Set(podName, state)
+			if state.incomplete {
+				continue
+			}
+		}
 
 		if len(c.notifiers) == 0 {
 			continue
@@ -444,14 +453,20 @@ func (c *RBCache) addPod(ctx context.Context, pod *corev1.Pod) []rulebindingmana
 	// recordPod drops a replaced pod's memberships before evaluating its
 	// successor. The container watcher tracks bindings by name across UIDs.
 	podName := uniqueName(pod)
-	wasBound := c.podToRBNames.Has(podName)
+	wasBound := c.podToRBNames.Has(podName) || c.podToState.Get(podName).pendingRemoval
 	c.recordPod(pod, false)
 
 	if c.allPods.Contains(podName) && c.podToRBNames.Has(podName) {
 		return nil
 	}
 	events := c.evaluatePod(ctx, pod)
-	if wasBound && !c.podToRBNames.Has(podName) {
+	state := c.podToState.Get(podName)
+	lostBindings := wasBound && !c.podToRBNames.Has(podName)
+	// Keep the listener's last known membership while a selector is unresolved.
+	// Never retain the old pod's rules, which belong to its previous UID.
+	state.pendingRemoval = lostBindings && state.incomplete
+	c.podToState.Set(podName, state)
+	if lostBindings && !state.incomplete {
 		events = append(events, rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, *pod))
 	}
 	return events
@@ -545,6 +560,10 @@ func (c *RBCache) evaluatePod(ctx context.Context, pod *corev1.Pod) []rulebindin
 	// Even a partial evaluation can change the rules. Retry incomplete
 	// checks on the next event, even if the pod's labels stay the same.
 	c.rulesForPod.Remove(podName)
+	if state, ok := c.podToState.Load(podName); ok {
+		state.incomplete = !complete
+		c.podToState.Set(podName, state)
+	}
 	if complete {
 		c.allPods.Add(podName)
 	} else {
@@ -581,7 +600,8 @@ func (c *RBCache) isOutdated(pod *corev1.Pod) bool {
 // the watch queue keeps only the last event per name. Its memberships are dropped.
 func (c *RBCache) recordPod(pod *corev1.Pod, listed bool) {
 	podName := uniqueName(pod)
-	if known, ok := c.podToState.Load(podName); ok {
+	known, ok := c.podToState.Load(podName)
+	if ok {
 		if known.resourceVersion == pod.GetResourceVersion() {
 			listed = listed && known.eventPending // the event may have been handled before
 		}
@@ -597,6 +617,8 @@ func (c *RBCache) recordPod(pod *corev1.Pod, listed bool) {
 		namespace:       pod.GetNamespace(),
 		labels:          pod.GetLabels(),
 		eventPending:    listed,
+		incomplete:      known.incomplete && known.uid == pod.GetUID(),
+		pendingRemoval:  known.pendingRemoval,
 	})
 }
 

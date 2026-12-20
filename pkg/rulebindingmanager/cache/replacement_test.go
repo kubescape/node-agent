@@ -823,3 +823,39 @@ func TestReplacementAcrossReconnect(t *testing.T) {
 		})
 	}
 }
+
+func TestDetachLastKnownBindingDuringIncompleteCheck(t *testing.T) {
+	c := testCache()
+	known := testBinding("known", "1", "")
+	unknown := testBinding("namespace", "2", "")
+	unknown.Object["spec"].(map[string]any)["namespaceSelector"] = withoutLabel("excluded")
+	c.AddHandler(t.Context(), known)
+	c.AddHandler(t.Context(), unknown)
+	c.AddHandler(t.Context(), testPod("web", "A", "app"))
+	assertBindings(t, c, "web", "known", "namespace")
+
+	api := c.k8sClient.GetKubernetesClient().(*k8sfake.Clientset)
+	replacement := testPod("web", "B", "app")
+	_, err := api.CoreV1().Pods("default").Create(t.Context(), replacement, metav1.CreateOptions{})
+	require.NoError(t, err)
+	lists := 0
+	api.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+		lists++
+		if lists == 1 {
+			return true, nil, k8serrors.NewServiceUnavailable("temporary test error")
+		}
+		return true, &corev1.NamespaceList{}, nil
+	})
+	notifications := make(chan rulebindingmanager.RuleBindingNotify, 1)
+	c.AddNotifier(&notifications)
+	events := c.addPod(t.Context(), replacement)
+	require.Len(t, events, 1)
+	assert.Equal(t, rulebindingmanager.Added, events[0].Action, "the confirmed binding is still announced")
+	assertBindings(t, c, "web", "known")
+
+	assert.Empty(t, c.deleteRuleBinding(uniqueName(known)), "the remaining selector is still unknown")
+	events = c.addPod(t.Context(), replacement)
+	require.Len(t, events, 1)
+	assert.Equal(t, rulebindingmanager.Removed, events[0].Action, "the completed retry is unbound")
+	assert.Empty(t, c.addPod(t.Context(), replacement))
+}
