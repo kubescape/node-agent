@@ -840,8 +840,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   last failure, so on a node with few execs one or two failures lock every
   Strict container on the node for about 5 minutes. A container that reaches
   its own limit (`QUOTA`, reason `ExecOwnLimit`) does not do this, nor does a
-  refusal while the exec slot reaper is stalled (`ExecReaperStalled`, or
-  `ExecShareRefusals` once the stalled binding is gone, below).
+  refusal while the exec slot reaper is stalled (`ExecReaperStalled`; the node
+  count is then `ExecShareRefusals`, below).
 - An exec or fork of a task without birth lineage (a runtime entry such as
   `kubectl exec`) is IG's ENTRY class: it is not an engine fault, so it never
   moves the fail-closed rate (SUB-10297, needs the IG pin that carries the
@@ -4615,22 +4615,26 @@ At the node, QUOTA (a container's own share is full or contended) and
 UNSUPPORTED (a fork IG does not support) refusals are taken out of the
 fail-closed rate, so like a task
 without birth lineage they make the node **Degraded, never NotReady**, for the
-60 s window. While a live binding reports refusals made with the reaper
-stalled, the node reason is `ExecReaperStalled` instead of `ExecOwnLimit`. The
-line names those bindings, and the QUOTA count is not called the containers'
-own limit. A binding instance reported stalled that then goes, turns
-unreadable, clears its own 60 s flag, or is replaced by a restarted container
-of the same name (instances are told apart by their scope, not their name)
-may still have refusals in the node's QUOTA window, but the node cannot tell
-them from later ones. Until the window, as of its last sample, starts after
-the moment the instance was found gone, the QUOTA count gets the neutral reason
-`ExecShareRefusals` ("the window may include refusals made while the exec
-slot reaper was stalled earlier, so they are reported neither as the
-containers' own limit nor as the stall"), unless a live binding is stalled
-(`ExecReaperStalled`). A sample taken at or after that moment with no QUOTA
-refusal ends it at once; an older sample does not, since node and binding
-counters are read apart. Without a sample, it is kept. The same refusals are
-so never relabelled `ExecOwnLimit`. The node also reports every held account (IG
+60 s window. The node QUOTA count and the binding counts are read in
+different polls, so the count never carries a stall claim: it is reported as
+"N in 60s" with one of two reasons. It is `ExecOwnLimit` only when the
+attribution is certain: no live binding is stalled, no earlier stall is held
+(below), and every live binding's refusal counts are readable. Otherwise it is
+the neutral `ExecShareRefusals` ("not attributed: a container's own limit or an
+exec slot reaper stall"). While a live binding reports refusals made with the
+reaper stalled, the node also reports `ExecReaperStalled`; that line names
+those bindings and says nothing about the count. An earlier stall is held
+from the moment a status read finds that a binding instance reported stalled
+went, turned unreadable, cleared its own 60 s flag or was replaced by a
+restarted container of the same name (instances are told apart by their
+scope, not their name), or that a binding's stalled refusal count rose since
+the previous read (or is nonzero on an instance not read before), also while
+its stall flag, which IG reports from a cache apart from the counts, is
+still clear. It ends when the node's QUOTA window, as of its last sample,
+starts after that moment, or when a sample taken at or after it holds no QUOTA
+refusal; an older empty sample does not end it. Without a sample, it is kept.
+The node keeps one stalled count per live binding instance and drops it when
+the binding goes. The node also reports every held account (IG
 `NodeEnforcer.HeldLeaks`) as Degraded, a gone container's withdrawn route
 included: a charge with no live owner or an unreadable check is `ExecSlotLeak`,
 while exited-but-unreaped slots are reported apart under `ExecTaskLimit` (not a
