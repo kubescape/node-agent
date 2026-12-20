@@ -544,8 +544,8 @@ own architecture's:
 
 | Image (in `tracers.tar`) | Profile | Architecture | Manifest digest |
 |---|---|---|---|
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:11549f49966abce9a999d7bfd068e46a2480ccb3bcd06d271cc19a6fcc800e46` |
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:8025ecb8670009adebfff56ba51dad4bb23b6591e2904d7a644f5841c916c8f0` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:ece5e835a93ca31924e1bbaeaa4f49cdf3d2fc58476b6ed907b523bd4a85e1db` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:9fcdb506f1db228bf18af0e6b90f323202bed6f893106cce668d0fb4ce961f3d` |
 
 - The name, the manifest digests (`compiledProductManifests`) and the profile
   (`SharedProfile`) are IG's `fullruntime.SharedProductImagePins()` entry for
@@ -634,7 +634,8 @@ unchanged.
 
 In the chart, `nodeAgent.config.sandboxPolicy.sharedImages` (default empty)
 is only for agents below the image floor; this agent ignores it. The chart
-refuses a leftover `sharedQualification` value, and the agent refuses
+refuses a leftover `sharedQualification` key, whatever its value (also
+`false`, `{}` or `""`), and the agent refuses
 `sandboxPolicySharedProfileFile` whatever the engine, so such a configuration
 fails start visibly instead of running another profile. A refused
 kernel, a missing image, a manifest mismatch or a bad profile does not stop

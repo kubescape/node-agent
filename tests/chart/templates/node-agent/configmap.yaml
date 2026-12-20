@@ -50,7 +50,7 @@ data:
         "sandboxPolicyContainerdSocket": {{ .containerdSocket | default "" | toJson }},
         "sandboxPolicyControlRoot": {{ .controlRoot | default "" | toJson }},
         "sandboxPolicyMaxOwners": {{ if hasKey . "maxOwners" }}{{ .maxOwners | toJson }}{{ else }}2{{ end }},
-        {{- if .sharedQualification }}
+        {{- if hasKey . "sharedQualification" }}
         {{- fail "nodeAgent.config.sandboxPolicy.sharedQualification is no longer supported: remove it (the agent runs its compiled-in shared image)" }}
         {{- end }}
         {{- if .sharedImages }}
