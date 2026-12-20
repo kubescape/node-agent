@@ -544,8 +544,8 @@ own architecture's:
 
 | Image (in `tracers.tar`) | Profile | Architecture | Manifest digest |
 |---|---|---|---|
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:df0f092d05fcf6c53ed8eb9d0cd6be00eda77a350ff16e375e2e3155c0466b4f` |
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:c1246e013cea1d89a9d6475bc78c9e18bbb48ff07b9908fb8992934c4ceb6a0b` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:11549f49966abce9a999d7bfd068e46a2480ccb3bcd06d271cc19a6fcc800e46` |
+| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:8025ecb8670009adebfff56ba51dad4bb23b6591e2904d7a644f5841c916c8f0` |
 
 - The name, the manifest digests (`compiledProductManifests`) and the profile
   (`SharedProfile`) are IG's `fullruntime.SharedProductImagePins()` entry for
@@ -555,8 +555,8 @@ own architecture's:
 - The image is never pulled from a registry. `make gadgets` (target
   `product-images`) checks out the IG commit that `go.mod` pins, runs its
   `make enforce-exec-product-images` there (the pinned clang container, then
-  `cmd/productimages`, which builds IG's 4 pinned images, one per profile,
-  and fails unless every manifest and index digest equals IG's pins; it runs
+  `cmd/productimages`, which builds IG's pinned image, one per product
+  profile, and fails unless every manifest and index digest equals IG's pins; it runs
   in the IG checkout because the digests depend on IG's own module
   versions), imports the layout into ig's local store and exports
   `enforce-exec-shared:g19pkg128` into `tracers.tar` next to the other
