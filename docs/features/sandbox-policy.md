@@ -4630,7 +4630,11 @@ restarted container of the same name (instances are told apart by their
 scope, not their name), or that a binding's stalled refusal count rose since
 the previous read (or is nonzero on an instance not read before), also while
 its stall flag, which IG reports from a cache apart from the counts, is
-still clear. It ends when the node's QUOTA window, as of its last sample,
+still clear. It is also held from every binding's departure: once its
+route is removed its final counts cannot be read, and a read before the
+removal can miss a later refusal. Known cost: after any container with an exec
+binding goes, `ExecOwnLimit` stays off for up to one 60 s window, and the count
+is `ExecShareRefusals`. It ends when the node's QUOTA window, as of its last sample,
 starts after that moment, or when a sample taken at or after it holds no QUOTA
 refusal; an older empty sample does not end it. Without a sample, it is kept.
 The node keeps one stalled count per live binding instance and drops it when

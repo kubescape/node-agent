@@ -279,15 +279,15 @@ func TestSharedEngineHealthStalledBindings(t *testing.T) {
 // stalled refusal no live binding flags that may be in the window: a binding
 // instance reported stalled that has since gone, turned unreadable, cleared
 // its own 60 s flag or been replaced by a restarted container of the same
-// name, or a stalled count that rose since the last Health while
-// StalledActive is still false):
+// name, a stalled count that rose since the last Health while StalledActive
+// is still false, or any binding departure, whose final counts are unknown):
 //
 //	live stalled | held | unreadable | QUOTA > 0 | reasons                               | subtest
 //	yes          | any  | any        | yes       | ExecReaperStalled + ExecShareRefusals | every first step, "live and held", "node polled first" at 0.3 s
 //	yes          | any  | any        | no        | ExecReaperStalled                     | "old empty sample" at 0.3 s
-//	no           | yes  | any        | yes       | ExecShareRefusals                     | gone/clear/restarted, window clock, no sample, "old empty sample" at 1 s, "unrelated own limit", "binding polled first" at 0.6 s
+//	no           | yes  | any        | yes       | ExecShareRefusals                     | gone/clear/restarted, window clock, no sample, "old empty sample" at 1 s, "unrelated own limit", "binding polled first" at 0.6 s, "unreadable departs", "stalled then departs"
 //	no           | no   | yes        | yes       | ExecShareRefusals                     | "unreadable" past the leave, "unreadable binding"
-//	no           | no   | no         | yes       | ExecOwnLimit                          | gone/clear/restarted past the leave, window clock at 60.3 s, "empty sample after leave", "unrelated own limit" at 126 s, "node polled first" at 0, "binding polled first" at 62 s
+//	no           | no   | no         | yes       | ExecOwnLimit                          | gone/clear/restarted past the leave, window clock at 60.3 s, "empty sample after leave", "unrelated own limit" at 126 s, "node polled first" at 0, "binding polled first" at 62 s, "unreadable departs" at 62 s, "stalled then departs" at 0
 //	no           | any  | any        | no        | none of the three                     | "old empty sample" at 0.7 s, "empty sample after leave" at 1 s, "binding polled first" at 0
 //
 // The hold ends when the window as of its last sample starts after the
@@ -336,11 +336,8 @@ func TestSharedEngineHealthKeepsStallAttribution(t *testing.T) {
 		return f
 	}
 	stalled := binding{known: true, stalled: true, count: 1}
-	remove := func(f *fixture, i *sharedInstance) {
-		f.e.mu.Lock()
-		delete(f.e.instances, i)
-		f.e.mu.Unlock()
-	}
+	// remove unregisters i at the time of the last Health, as Stop does.
+	remove := func(f *fixture, i *sharedInstance) { f.e.unregister(i) }
 	// reason runs one Health at time at, with the node window's last sample
 	// at sample (noSample: none), and keeps the Degraded message in f.msg.
 	reason := func(f *fixture, at, sample time.Duration, noSample bool) string {
@@ -522,6 +519,32 @@ func TestSharedEngineHealthKeepsStallAttribution(t *testing.T) {
 		neutralWant(t, "stalled count rose, flag not set yet", reason(f, 600*time.Millisecond, 500*time.Millisecond, false))
 		noClaim(t, "stalled count rose", f)
 		ownWant(t, "window past the rise", reason(f, 62*time.Second, 61*time.Second, false))
+	})
+	// A binding whose counts were unreadable departs: its refusals may stay
+	// in the window, so the same node sample a second later is still not
+	// the containers' own limit.
+	t.Run("unreadable departs", func(t *testing.T) {
+		f := setup(t)
+		f.node.fail.Recent.Quota = 1
+		f.add(7, binding{known: true})
+		i := f.add(9, binding{})
+		neutralWant(t, "scope 9 unreadable", reason(f, 0, 0, false))
+		remove(f, i)
+		neutralWant(t, "scope 9 gone, same sample", reason(f, time.Second, 0, false))
+		ownWant(t, "window past the departure", reason(f, 62*time.Second, 61*time.Second, false))
+	})
+	// A binding read at zero gets a stalled refusal and departs before the
+	// next Health: its final counts were never read.
+	t.Run("stalled then departs", func(t *testing.T) {
+		f := setup(t)
+		f.node.fail.Recent.Quota = 1
+		f.add(7, binding{known: true})
+		i := f.add(9, binding{known: true})
+		ownWant(t, "both read at zero", reason(f, 0, 0, false))
+		f.state[i].count = 1
+		remove(f, i)
+		f.node.fail.Recent.Quota = 2
+		neutralWant(t, "scope 9 refused stalled and departed", reason(f, time.Second, time.Second, false))
 	})
 	// A live binding whose counts cannot be read: its refusals cannot be
 	// attributed.

@@ -247,9 +247,10 @@ type SharedEngine struct {
 	// counts at the last Health, rebuilt at each one, so a gone instance is
 	// dropped. stallMark is the last Health that found a stalled instance
 	// gone, unreadable or clear, or a stalled count risen (or nonzero on an
-	// instance not seen readable before): a stalled refusal can be in the
-	// node QUOTA window until it starts after stallMark, so until then the
-	// count is never called the containers' own limit.
+	// instance not seen readable before), or the last unregister of any
+	// binding (its final counts are unknown): a refusal not attributed can
+	// be in the node QUOTA window until it starts after stallMark, so until
+	// then the count is never called the containers' own limit.
 	stallMu   sync.Mutex
 	stallPrev map[uint64]struct{}
 	stallSeen map[uint64]uint64
@@ -679,6 +680,11 @@ func (e *SharedEngine) route(raw RawFullVerdict) {
 // unregister forgets i and tombstones its (cgroup, scope) pairs (zero
 // scopes skipped).
 func (e *SharedEngine) unregister(i *sharedInstance, scopes ...uint64) {
+	// A departing binding's last counts cannot be read: once its route is
+	// removed they are unknown, and a read before the removal can miss a
+	// refusal made after it. Its refusals may be in the node QUOTA window,
+	// so the stall hold starts at every departure.
+	e.markStall(e.now())
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.instances, i)
@@ -1633,7 +1639,8 @@ func (e *SharedEngine) Health() SharedNodeHealth {
 // the node window, which ends at its last sample, still holds the refusals),
 // and when the stalled count of a live readable instance rose since the last
 // Health, or is nonzero on one not seen readable before (the flag comes from
-// a report cached apart from the counts). Instances are told apart by
+// a report cached apart from the counts). unregister marks every departure
+// too (markStall), since a departed binding's final counts are unknown. Instances are told apart by
 // ScopeCookie, so a restarted container with the same name is another one.
 // The mark holds while the node window, as of its last sample, still reaches
 // back to it. Without a sample, or with an unreadable window, it is kept. An
@@ -1648,7 +1655,7 @@ func (e *SharedEngine) stallEarlierHeld(stalled []uint64, counts map[uint64]uint
 	for scope := range e.stallPrev {
 		if !slices.Contains(stalled, scope) {
 			// Found at this Health, so it left at or before now.
-			e.stallMark = now
+			e.markStallLocked(now)
 		}
 	}
 	e.stallPrev = make(map[uint64]struct{}, len(stalled))
@@ -1657,7 +1664,7 @@ func (e *SharedEngine) stallEarlierHeld(stalled []uint64, counts map[uint64]uint
 	}
 	for scope, n := range counts {
 		if prev, seen := e.stallSeen[scope]; n > prev || !seen && n > 0 {
-			e.stallMark = now
+			e.markStallLocked(now)
 		}
 	}
 	e.stallSeen = counts
@@ -1672,6 +1679,21 @@ func (e *SharedEngine) stallEarlierHeld(stalled []uint64, counts map[uint64]uint
 		return false
 	}
 	return true
+}
+
+// markStall starts or extends the stall hold at t (stallEarlierHeld).
+func (e *SharedEngine) markStall(t time.Time) {
+	e.stallMu.Lock()
+	defer e.stallMu.Unlock()
+	e.markStallLocked(t)
+}
+
+// markStallLocked moves stallMark to t, never back: a concurrent Health
+// and unregister can mark out of order. Holds stallMu.
+func (e *SharedEngine) markStallLocked(t time.Time) {
+	if t.After(e.stallMark) {
+		e.stallMark = t
+	}
 }
 
 // failClosedDegradedOnly reports a fail-closed health error that is only the
@@ -1911,8 +1933,9 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		// as is. ExecReaperStalled names the live stalled bindings only.
 		// ExecOwnLimit needs a certain attribution: no live stalled
 		// binding, no earlier stall held (StalledEarlier: a stalled binding
-		// left, or a stalled count rose, within the window), and every live
-		// binding readable. Otherwise the count is ExecShareRefusals.
+		// left, a stalled count rose, or any binding departed with its final
+		// counts unknown, within the window), and every live binding
+		// readable. Otherwise the count is ExecShareRefusals.
 		//
 		//	live stalled | earlier held | unreadable | QUOTA > 0 | reasons
 		//	yes          | any          | any        | yes       | ExecReaperStalled, ExecShareRefusals
