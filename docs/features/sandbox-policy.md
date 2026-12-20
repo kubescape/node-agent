@@ -839,8 +839,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   container back to its policy. A fail-closed window ends 5 minutes after the
   last failure, so on a node with few execs one or two failures lock every
   Strict container on the node for about 5 minutes. A container that reaches
-  its own limit (`QUOTA`, reason `ExecOwnLimit`) is not a node fault and does
-  not do this.
+  its own limit (`QUOTA`, reason `ExecOwnLimit`) does not do this, nor does a
+  refusal while the exec slot reaper is stalled (`ExecReaperStalled`, below).
 - An exec or fork of a task without birth lineage (a runtime entry such as
   `kubectl exec`) is IG's ENTRY class: it is not an engine fault, so it never
   moves the fail-closed rate (SUB-10297, needs the IG pin that carries the
@@ -4580,6 +4580,24 @@ When IG cannot read the refusal count (the scope's anchor is unreadable), no
 own-limit is asserted: only the existing root-anchor text is reported. A policy
 with no binding at a limit is unaffected: a healthy neighbour stays Ready.
 
+The kernel returns a dead process's TASK slot at its exit, so a container's
+share does not fill while node-agent is paused or starved (a container forking
+190 processes a second sees no refused fork while node-agent is stopped for
+3 s). The node-agent reaper remains the recovery path for the slots the kernel
+could not return at once. The reaper records a heartbeat, and IG checks it at
+each refusal: a refusal made while the reaper had not run for 200 ms is counted
+as stalled, also when all of node-agent was stopped and is counted only once it
+resumes. A binding with such refusals within the 60 s window is never reported
+as its own limit, because the stall may be the cause: reason
+`ExecReaperStalled`, with "N exec binding(s) refused new processes while the
+node agent's exec slot reaper was stalled on <container>: the stall may be the
+cause, so this is not reported as the container's own limit". The
+classes are as for an own limit: Strict stays **Ready `True`** with it in
+`Degraded`, and Audit is **Ready `False`**. Known limit: while the reaper is
+stalled, every refusal is counted as stalled, also one whose share was really
+full of live processes: such a binding is reported as `ExecReaperStalled`, not
+as `ExecTaskLimit`, until 60 s after its last stalled refusal.
+
 A binding whose account leak check found a TASK or WORK charge with no live owner
 is **Ready `False`** (reason `ExecSlotLeak`) in both classes, with "N exec
 account charge(s) have no live owner on <container>"; a due check that could not
@@ -4592,7 +4610,10 @@ At the node, QUOTA (a container's own share is full or contended) and
 UNSUPPORTED (a fork IG does not support) refusals are taken out of the
 fail-closed rate, so like a task
 without birth lineage they make the node **Degraded, never NotReady**, for the
-60 s window. The node also reports every held account (IG
+60 s window. While a live binding reports refusals made with the reaper
+stalled, the node reason is `ExecReaperStalled` instead of `ExecOwnLimit`. The
+line names those bindings, and the QUOTA count is not called the containers'
+own limit. The node also reports every held account (IG
 `NodeEnforcer.HeldLeaks`) as Degraded, a gone container's withdrawn route
 included: a charge with no live owner or an unreadable check is `ExecSlotLeak`,
 while exited-but-unreaped slots are reported apart under `ExecTaskLimit` (not a

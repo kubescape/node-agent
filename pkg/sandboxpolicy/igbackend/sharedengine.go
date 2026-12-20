@@ -1473,6 +1473,7 @@ func (i *sharedInstance) ExecLimitLeak() sandboxpolicy.ExecLimitLeak {
 	if status.RefusalsKnown {
 		out.TaskLimited = status.RefusedTaskActive
 		out.WorkLimited = status.RefusedWorkActive
+		out.Stalled = status.StalledActive
 	}
 	if out.TaskLimited {
 		out.Unreaped = status.Unreaped
@@ -1567,6 +1568,11 @@ type SharedNodeHealth struct {
 	// withdrawn route included), named where the name is known. Never NotReady.
 	HeldLeakDetails     []string
 	HeldUnreapedDetails []string
+	// StalledBindings names the live bindings refused within the IG refusal
+	// window while the node reaper was stalled (SharedBindingStatus
+	// StalledActive): the stall may be the cause (ExecReaperStalled), so the
+	// node QUOTA count is then not called the containers' own limit.
+	StalledBindings []string
 }
 
 // Health reads the node's witnesses without starting it and never waits on a
@@ -1588,8 +1594,32 @@ func (e *SharedEngine) Health() SharedNodeHealth {
 	h.Counters, h.CountersErr = node.KernelEventCounters()
 	if !qualification {
 		h.HeldLeakDetails, h.HeldUnreapedDetails = e.heldLeakDetails(node)
+		h.StalledBindings = e.stalledBindings()
 	}
 	return h
+}
+
+// stalledBindings names the live bindings whose refusals within the IG
+// refusal window were made while the node reaper was stalled.
+func (e *SharedEngine) stalledBindings() []string {
+	e.mu.Lock()
+	instances := make([]*sharedInstance, 0, len(e.instances))
+	for i := range e.instances {
+		instances = append(instances, i)
+	}
+	e.mu.Unlock()
+	var out []string
+	for _, i := range instances {
+		if s := i.session.Inspect(); s.RefusalsKnown && s.StalledActive {
+			name := bindingDisplayName(i.binding)
+			if name == "" {
+				name = fmt.Sprintf("exec binding slot %d", s.RouteSlot)
+			}
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // heldLeakDetails resolves the node's held exec accounts to node Degraded
@@ -1781,7 +1811,18 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		// the node is Degraded while they happen (the IG live node reports
 		// either as Degraded). A per-container own-share refusal is not a node
 		// fault, and a fork IG does not support is counted apart.
-		if h.FailClosedErr == nil && h.FailClosed.Recent.Quota > 0 {
+		// A refusal made while the node reaper was stalled is counted in
+		// QUOTA too: the stall may be the cause (ExecReaperStalled), so the
+		// count is not called the containers' own limit.
+		if len(h.StalledBindings) > 0 {
+			reasons["ExecReaperStalled"] = struct{}{}
+			details = append(details, "exec refusals while the node agent's exec slot reaper was stalled (the stall may be the cause; not reported as the containers' own limit) on "+strings.Join(h.StalledBindings, ", "))
+		}
+		switch {
+		case h.FailClosedErr != nil || h.FailClosed.Recent.Quota == 0:
+		case len(h.StalledBindings) > 0:
+			details = append(details, fmt.Sprintf("exec share refusals (QUOTA, some or all while the reaper was stalled): %d in %s", h.FailClosed.Recent.Quota, h.FailClosed.RecentSpan))
+		default:
 			reasons["ExecOwnLimit"] = struct{}{}
 			details = append(details, fmt.Sprintf("exec own-limit refusals (QUOTA, a container's own share is full or contended, not a node fault): %d in %s", h.FailClosed.Recent.Quota, h.FailClosed.RecentSpan))
 		}

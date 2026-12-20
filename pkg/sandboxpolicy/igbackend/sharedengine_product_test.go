@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -170,6 +171,8 @@ func TestApplySharedNodeHealthProduct(t *testing.T) {
 	degradedAndUnknown.FailClosedErr = errors.Join(quota.FailClosedErr, fullruntime.ErrSharedFailClosedUnknown)
 	degradedAndNotReady := quota
 	degradedAndNotReady.FailClosedErr = errors.Join(quota.FailClosedErr, fullruntime.ErrSharedFailClosedNotReady)
+	stalled := quota
+	stalled.StalledBindings = []string{"ns/p/c"}
 	heldLeak := healthy
 	heldLeak.HeldLeakDetails = []string{"exec slot leak on ns/p/c (container gone): 2 account charge(s) with no live owner"}
 	heldUnreaped := healthy
@@ -203,6 +206,7 @@ func TestApplySharedNodeHealthProduct(t *testing.T) {
 		{"node NotReady", notReady, []metav1.Condition{controllerReady}, "False", "SharedNodeNotReady", "SharedNodeDegraded"},
 		{"fail-closed witness NotReady", witness, []metav1.Condition{controllerReady}, "False", "SharedNodeNotReady", ""},
 		{"exec own-limit QUOTA (cell 14)", quota, []metav1.Condition{controllerReady}, "True", "Reconciled", "ExecOwnLimit,FailClosedDegraded"},
+		{"exec refusals while the reaper was stalled", stalled, []metav1.Condition{controllerReady}, "True", "Reconciled", "ExecReaperStalled,FailClosedDegraded"},
 		{"exec unsupported fork UNSUPPORTED (cell 15)", unsupported, []metav1.Condition{controllerReady}, "True", "Reconciled", "ExecUnsupportedFork,FailClosedDegraded"},
 		{"Degraded window and an unknown witness", degradedAndUnknown, []metav1.Condition{controllerReady}, "False", "SharedNodeNotReady", "FailClosedDegraded"},
 		{"Degraded window and a NotReady rate", degradedAndNotReady, []metav1.Condition{controllerReady}, "False", "SharedNodeNotReady", "FailClosedDegraded"},
@@ -226,6 +230,12 @@ func TestApplySharedNodeHealthProduct(t *testing.T) {
 	if c := apply(quota, controllerReady); !strings.Contains(c["Degraded"].Message, "a container's own share is full or contended") {
 		t.Fatalf("QUOTA text not reported: %+v", c["Degraded"])
 	}
+	// Refusals made while the node reaper was stalled may be caused by the
+	// stall: the QUOTA count is not called the containers' own limit.
+	if c := apply(stalled, controllerReady); !strings.Contains(c["Degraded"].Message, "reaper was stalled (the stall may be the cause; not reported as the containers' own limit) on ns/p/c") ||
+		strings.Contains(c["Degraded"].Message, "own share is full") || strings.Contains(c["Degraded"].Message, "own-limit refusals") {
+		t.Fatalf("stalled text: %+v", c["Degraded"])
+	}
 	if c := apply(unsupported, controllerReady); !strings.Contains(c["Degraded"].Message, "a fork that IG does not support") {
 		t.Fatalf("UNSUPPORTED text not reported: %+v", c["Degraded"])
 	}
@@ -234,6 +244,31 @@ func TestApplySharedNodeHealthProduct(t *testing.T) {
 	}
 	if c := apply(notReady, controllerReady); !strings.Contains(c["Ready"].Message, "reaper stopped") {
 		t.Fatalf("NotReady reason not reported: %+v", c["Ready"])
+	}
+}
+
+// Health names the live bindings IG reports as refused while the node reaper
+// was stalled, and only those whose refusal counts are readable.
+func TestSharedEngineHealthStalledBindings(t *testing.T) {
+	node := &fakeSharedNode{}
+	e := newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) { return node, nil }, nil)
+	if _, err := e.ensureNode(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	add := func(name string, known, stalled bool) {
+		i := &sharedInstance{binding: sandboxpolicy.Binding{Namespace: "ns", PodName: name, ContainerName: "c"}, session: &fakeSharedSession{route: 1, status: func(s *fullruntime.SharedBindingStatus) {
+			s.RefusalsKnown, s.StalledActive = known, stalled
+		}}}
+		e.mu.Lock()
+		e.instances[i] = struct{}{}
+		e.mu.Unlock()
+	}
+	add("b", true, true)
+	add("a", true, true)
+	add("own", true, false)
+	add("unknown", false, true)
+	if got := e.Health().StalledBindings; !slices.Equal(got, []string{"ns/a/c", "ns/b/c"}) {
+		t.Fatalf("stalled bindings %q, want ns/a/c, ns/b/c", got)
 	}
 }
 

@@ -470,6 +470,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		case (execRoot.SuspectedLeak.Count > 0 || execRoot.UnreadableLeak.Count > 0) && ready == metav1.ConditionTrue:
 			ready, reason, message = metav1.ConditionFalse, "ExecSlotLeak", execSlotLeakMessage(execRoot)
 			weakenInMessage = false
+		case execRoot.StalledAudit.Count > 0 && ready == metav1.ConditionTrue:
+			ready, reason, message = metav1.ConditionFalse, "ExecReaperStalled", execStalledMessage(execRoot.StalledAudit)+"; new processes and threads run without being checked"
+			weakenInMessage = false
 		case (execRoot.TaskAudit.Count > 0 || execRoot.WorkAudit.Count > 0) && ready == metav1.ConditionTrue:
 			ready, reason, message = metav1.ConditionFalse, execLimitReason(execRoot, true), execLimitAuditMessage(execRoot)
 			weakenInMessage = false
@@ -573,6 +576,20 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			// Keep the limit in the reason list too: a consumer filtering
 			// on ExecTaskLimit/ExecWorkLimit must still find it.
 			degraded.Reason, _ = BoundConditionReason(degraded.Reason + "," + execLimitReason(execRoot, false))
+			degraded.Message += "; " + note
+		}
+	}
+	if execRootOK && execRoot.StalledStrict.Count > 0 {
+		// A Strict-class binding refused while the node reaper was stalled:
+		// the policy stays Ready (fail closed) and the stall is reported.
+		note := execStalledMessage(execRoot.StalledStrict) + " (the container is refused further exec slots until the reaper resumes; a process refused meanwhile stays refused until it exits)"
+		switch {
+		case degraded == nil || degraded.Status == metav1.ConditionFalse:
+			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: "ExecReaperStalled", Message: note}
+		case degraded.Status == metav1.ConditionUnknown:
+			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: "ExecReaperStalled", Message: note + "; " + degraded.Message}
+		default:
+			degraded.Reason, _ = BoundConditionReason(degraded.Reason + ",ExecReaperStalled")
 			degraded.Message += "; " + note
 		}
 	}
@@ -1227,6 +1244,13 @@ func execLimitStrictNote(rep ExecRootReport) string {
 		parts = append(parts, execLimitPart("WORK", rep.WorkStrict))
 	}
 	return strings.Join(parts, "; ") + "; a container's own share is full or contended, not a node fault (the container is refused further exec slots; a process refused at this limit stays refused until it exits)"
+}
+
+// execStalledMessage names the bindings refused while the node's exec slot
+// reaper was stalled (ExecReaperStalled): the stall may be the cause, so it is
+// not reported as the container's own limit.
+func execStalledMessage(a ExecLimitAgg) string {
+	return fmt.Sprintf("%d exec binding(s) refused new processes while the node agent's exec slot reaper was stalled%s: the stall may be the cause, so this is not reported as the container's own limit", a.Count, execLeadSuffix(a))
 }
 
 // execSlotLeakMessage is the Ready=False message of an exec account leak: a

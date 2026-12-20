@@ -240,6 +240,17 @@ func TestSharedInstanceExecLimitLeak(t *testing.T) {
 	}); got.TaskLimited || !got.WorkLimited || got.Unreaped != 0 {
 		t.Fatalf("unreaped only with task full: %+v", got)
 	}
+	// StalledActive is carried only with readable refusal counts.
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.RefusalsKnown, s.RefusedTaskActive, s.StalledActive = true, true, true
+	}); !got.Stalled || !got.TaskLimited {
+		t.Fatalf("stalled mapping: %+v", got)
+	}
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.RefusedTaskActive, s.StalledActive = true, true
+	}); got.Stalled {
+		t.Fatalf("refusals unknown must not assert a stall: %+v", got)
+	}
 	// LeakState Checked reports SuspectedLeaks; NotDue reports nothing.
 	if got := leak(func(s *fullruntime.SharedBindingStatus) {
 		s.LeakState, s.SuspectedLeaks = fullruntime.SharedLeakChecked, 3

@@ -1360,6 +1360,12 @@ func TestStatusExecOwnLimitAndLeak(t *testing.T) {
 			metav1.ConditionFalse, "ExecSlotLeak", "no live owner", "", ""},
 		{"mixed strict task and audit work", ExecRootReport{Bindings: 2, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128}, WorkAudit: ExecLimitAgg{Count: 1, Used: 64, Limit: 64}},
 			metav1.ConditionFalse, "ExecWorkLimit", "", "ExecTaskLimit", "TASK own-limit"},
+		{"strict stalled", ExecRootReport{Bindings: 1, StalledStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Lead: "ns/p/c"}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecReaperStalled", "exec slot reaper was stalled on ns/p/c: the stall may be the cause, so this is not reported as the container's own limit"},
+		{"audit stalled", ExecRootReport{Bindings: 1, StalledAudit: ExecLimitAgg{Count: 1, Lead: "ns/p/c"}},
+			metav1.ConditionFalse, "ExecReaperStalled", "not reported as the container's own limit; new processes and threads run without being checked", "", ""},
+		{"strict stalled next to a strict own limit", ExecRootReport{Bindings: 2, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128}, StalledStrict: ExecLimitAgg{Count: 1}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecTaskLimit,ExecReaperStalled", "the stall may be the cause"},
 		{"clean", ExecRootReport{Bindings: 1}, metav1.ConditionTrue, "Reconciled", "", "", ""},
 	} {
 		c, _, _, _ := setup(t)
