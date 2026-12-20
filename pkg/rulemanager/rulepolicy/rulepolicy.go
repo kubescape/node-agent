@@ -12,16 +12,21 @@ import (
 	typesv1 "github.com/kubescape/node-agent/pkg/rulemanager/types/v1"
 )
 
+// RulePolicyValidator checks an event against the rule policies in a
+// container profile.
 type RulePolicyValidator struct {
 	objectCache objectcache.ObjectCache
 }
 
+// NewRulePolicyValidator returns a validator over objectCache.
 func NewRulePolicyValidator(objectCache objectcache.ObjectCache) *RulePolicyValidator {
 	return &RulePolicyValidator{
 		objectCache: objectCache,
 	}
 }
 
+// Validate reports whether the profile's policy for ruleId allows the
+// container or process. A nil profile or a rule with no policy is not allowed.
 func (v *RulePolicyValidator) Validate(ruleId string, process string, pcp *objectcache.ProjectedContainerProfile) (bool, error) {
 	if pcp == nil {
 		return false, nil
@@ -36,6 +41,8 @@ func (v *RulePolicyValidator) Validate(ruleId string, process string, pcp *objec
 	return false, nil
 }
 
+// RuleAppliesToContext reports whether rule applies to the event's source
+// context; a nil contextInfo counts as Kubernetes.
 func RuleAppliesToContext(rule *typesv1.Rule, contextInfo contextdetection.ContextInfo) bool {
 	var currentContext contextdetection.EventSourceContext
 	if contextInfo == nil {

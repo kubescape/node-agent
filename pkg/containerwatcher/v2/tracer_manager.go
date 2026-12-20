@@ -26,6 +26,7 @@ type TracerManager struct {
 	tracers           map[utils.EventType]containerwatcher.TracerInterface
 	tracerFactory     containerwatcher.TracerFactoryInterface
 	thirdPartyTracers []containerwatcher.TracerInterface
+	startedTracers    []containerwatcher.TracerInterface
 	// beforeEBPFTracers, when set, must be closed before the first eBPF
 	// tracer starts: an OnCollectionReady hook that loads BPF (the sandbox
 	// policy engine) then never loads concurrently with a tracer.
@@ -73,10 +74,26 @@ func (tm *TracerManager) GetAllTracers() map[utils.EventType]containerwatcher.Tr
 // Delay value must exceed eBPF initialization time (~250-500ms per tracer).
 // Current value of 2s ensures no overlap; 1s would also work per testing.
 // 0ms or time.After(0) provides no benefit (equivalent to tight loop).
-func (tm *TracerManager) StartAllTracers(ctx context.Context) error {
+func (tm *TracerManager) StartAllTracers(ctx context.Context) (startErr error) {
 	tm.tracerFactory.CreateAllTracers(tm)
+	started := make([]containerwatcher.TracerInterface, 0, len(tm.tracers))
+	defer func() {
+		if startErr == nil {
+			return
+		}
+		for i := len(started) - 1; i >= 0; i-- {
+			if err := started[i].Stop(); err != nil {
+				logger.L().Error("error stopping tracer after startup failed",
+					helpers.String("tracer", started[i].GetName()), helpers.Error(err))
+			}
+		}
+	}()
 
-	if err := tm.startProcfsTracer(ctx); err != nil {
+	procfsTracer, err := tm.startProcfsTracer(ctx)
+	if procfsTracer != nil {
+		started = append(started, procfsTracer)
+	}
+	if err != nil {
 		return err
 	}
 
@@ -113,6 +130,7 @@ func (tm *TracerManager) StartAllTracers(ctx context.Context) error {
 				logger.L().Error("error starting tracer", helpers.String("tracer", tracer.GetName()), helpers.Error(err))
 				continue
 			}
+			started = append(started, tracer)
 			tracerCount++
 			logger.L().Info("Started tracer", helpers.String("tracer", tracer.GetName()), helpers.Int("count", tracerCount))
 		}
@@ -141,6 +159,7 @@ func (tm *TracerManager) StartAllTracers(ctx context.Context) error {
 		}
 	}
 
+	tm.startedTracers = started
 	return nil
 }
 
@@ -148,8 +167,10 @@ func (tm *TracerManager) StopAllTracers() error {
 	tm.stopThirdPartyTracers()
 
 	var lastErr error
-	for _, tracer := range tm.tracers {
-		if err := tracer.Stop(); err != nil {
+	started := tm.startedTracers
+	tm.startedTracers = nil
+	for i := len(started) - 1; i >= 0; i-- {
+		if err := started[i].Stop(); err != nil {
 			lastErr = err
 		}
 	}
@@ -165,15 +186,17 @@ func (tm *TracerManager) StopAllTracers() error {
 //
 // The wait ends when the tracer signals the end of its first scan (when it
 // has one), with the scan interval kept as the safety limit.
-func (tm *TracerManager) startProcfsTracer(ctx context.Context) error {
+func (tm *TracerManager) startProcfsTracer(ctx context.Context) (containerwatcher.TracerInterface, error) {
 	var firstScanDone <-chan struct{} // nil: no signal, wait the full limit
+	var procfsTracer containerwatcher.TracerInterface
 	if tracer, exists := tm.GetTracer(utils.ProcfsEventType); exists {
 		delete(tm.tracers, utils.ProcfsEventType)
 		if tracer.IsEnabled(tm.cfg) {
 			logger.L().Info("Starting procfs tracer before other tracers")
 			if err := tracer.Start(ctx); err != nil {
-				return fmt.Errorf("starting procfs tracer: %w", err)
+				return nil, fmt.Errorf("starting procfs tracer: %w", err)
 			}
+			procfsTracer = tracer
 			if s, ok := tracer.(interface{ FirstScanDone() <-chan struct{} }); ok {
 				firstScanDone = s.FirstScanDone()
 			}
@@ -195,10 +218,10 @@ func (tm *TracerManager) startProcfsTracer(ctx context.Context) error {
 				helpers.String("limit", tm.cfg.ProcfsScanInterval.String()))
 		}
 	case <-ctx.Done():
-		return ctx.Err()
+		return procfsTracer, ctx.Err()
 	}
 
-	return nil
+	return procfsTracer, nil
 }
 
 // stopThirdPartyTracers stops all registered third-party tracers

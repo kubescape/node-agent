@@ -473,6 +473,7 @@ func (e *DatasourceEvent) GetError() int64 {
 	return int64(errVal)
 }
 
+// GetEventType returns the event type the tracer set.
 func (e *DatasourceEvent) GetEventType() utils.EventType {
 	return e.EventType
 }
@@ -986,6 +987,7 @@ func (e *DatasourceEvent) GetTimestamp() types.Time {
 	}
 }
 
+// GetType returns the HTTP event's data type (request or response).
 func (e *DatasourceEvent) GetType() utils.HTTPDataType {
 	t, _ := e.getFieldAccessor("type").Uint8(e.Data)
 	return utils.HTTPDataType(t)
@@ -1023,6 +1025,8 @@ func (e *DatasourceEvent) IsDir() bool {
 	return fileMode.IsDir()
 }
 
+// MakeHttpEvent returns a copy of the event, with its own copy of the data,
+// carrying the parsed request and direction.
 func (e *DatasourceEvent) MakeHttpEvent(request *http.Request, direction consts.NetworkDirection) utils.HttpEvent {
 	return &DatasourceEvent{
 		Data:       e.Datasource.DeepCopy(e.Data),

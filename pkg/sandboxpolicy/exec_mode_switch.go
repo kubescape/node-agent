@@ -1604,9 +1604,6 @@ type ExecStrictCensus struct {
 	// Audit activity during the switch, which the counts (IG's census
 	// that passed) do not show. Never eligible.
 	KernelMoved bool
-	// CountsUnread: a kept sticky census (IG's lasting history is not read
-	// again for the route): the live counts are not read, never claimed.
-	CountsUnread bool
 }
 
 // Eligible: nothing in the census keeps the switch from being safe.
@@ -1618,13 +1615,6 @@ func (c ExecStrictCensus) String() string {
 	const kernel = "the kernel saw new Audit activity during the switch"
 	if c.KernelMoved && c.Tainted == 0 && c.Untracked == 0 && !c.Sticky && !c.Unstamped {
 		return kernel
-	}
-	if c.CountsUnread {
-		s := "lasting Audit history (a root or mount change, a mapping-gate would-deny or an unchecked birth): yes; live process counts not read again (the lasting history keeps the switch refused until the container restarts)"
-		if c.KernelMoved {
-			s += "; " + kernel
-		}
-		return s
 	}
 	sticky := "no"
 	if c.Sticky {
@@ -1642,7 +1632,7 @@ func (c ExecStrictCensus) String() string {
 
 // add sums two censuses (a policy's status over its bindings).
 func (c ExecStrictCensus) add(o ExecStrictCensus) ExecStrictCensus {
-	return ExecStrictCensus{Tainted: c.Tainted + o.Tainted, Untracked: c.Untracked + o.Untracked, Sticky: c.Sticky || o.Sticky, Unstamped: c.Unstamped || o.Unstamped, KernelMoved: c.KernelMoved || o.KernelMoved, CountsUnread: c.CountsUnread || o.CountsUnread}
+	return ExecStrictCensus{Tainted: c.Tainted + o.Tainted, Untracked: c.Untracked + o.Untracked, Sticky: c.Sticky || o.Sticky, Unstamped: c.Unstamped || o.Unstamped, KernelMoved: c.KernelMoved || o.KernelMoved}
 }
 
 // ExecStrictEligibilityReader is a Backend that reads IG's class-change
