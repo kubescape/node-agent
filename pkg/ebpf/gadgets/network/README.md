@@ -31,9 +31,9 @@ copies the gadgets into it and builds them against its headers:
 make gadgets SKIP_PRODUCT_IMAGES=1
 ```
 
-The `build` and `build-with-metadata` targets of the `Makefile` here are what
-that runs; on their own they need `IG_HEADERS_SOURCE=<fork checkout>` and the
-folder inside that checkout.
+That runs the `build` target of the `Makefile` here. On their own, `build` and
+`build-with-metadata` need `IG_HEADERS_SOURCE=<fork checkout>` and the folder
+inside that checkout.
 
 ### Run
 
