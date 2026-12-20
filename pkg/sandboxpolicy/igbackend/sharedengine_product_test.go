@@ -274,12 +274,22 @@ func TestSharedEngineHealthStalledBindings(t *testing.T) {
 
 // TestSharedEngineHealthKeepsStallAttribution: the node QUOTA count covers
 // its window, which ends at its last sample, but only live bindings with
-// readable counts report a stall. A binding instance reported stalled that
-// goes, turns unreadable, clears its own 60 s flag, or is replaced by a
-// restarted container of the same name must not turn the same QUOTA
-// refusals into ExecOwnLimit: ExecReaperStalled stays until the node window,
-// as of its last sample, starts after the instance left. A missing sample
-// never ages the memory out.
+// readable counts report a stall. The node reason, per Health (the table in
+// ApplySharedNodeHealth; "held" is a binding instance reported stalled that
+// has since gone, turned unreadable, cleared its own 60 s flag, or been
+// replaced by a restarted container of the same name):
+//
+//	live stalled | held | QUOTA > 0 | reason                       | subtest
+//	yes          | any  | yes       | ExecReaperStalled            | every first step, "live and held"
+//	yes          | any  | no        | ExecReaperStalled            | "old empty sample" at 0.3 s
+//	no           | yes  | yes       | ExecShareRefusals (neutral)  | gone/unreadable/clear/restarted, "unrelated own limit"
+//	no           | no   | yes       | ExecOwnLimit                 | each "window past the leave", "empty sample after leave"
+//	no           | any  | no        | none of the three            | "old empty sample" at 0.7 s
+//
+// The hold ends when the window as of its last sample starts after the
+// leave was found, or when a sample at or after that moment holds no QUOTA
+// refusal ("empty sample after leave"); an older empty sample keeps it ("old
+// empty sample"), and so does a missing one ("no sample").
 func TestSharedEngineHealthKeepsStallAttribution(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
 	type fixture struct {
@@ -288,6 +298,7 @@ func TestSharedEngineHealthKeepsStallAttribution(t *testing.T) {
 		at    *time.Time
 		add   func(scope uint64, known, stalled bool) *sharedInstance
 		state map[*sharedInstance]*[2]bool
+		msg   string
 	}
 	setup := func(t *testing.T) *fixture {
 		node := &fakeSharedNode{
@@ -320,7 +331,7 @@ func TestSharedEngineHealthKeepsStallAttribution(t *testing.T) {
 		f.e.mu.Unlock()
 	}
 	// reason runs one Health at time at, with the node window's last sample
-	// at sample (zero: no sample).
+	// at sample (noSample: none), and keeps the Degraded message in f.msg.
 	reason := func(f *fixture, at, sample time.Duration, noSample bool) string {
 		*f.at = t0.Add(at)
 		f.node.fail.LastSample = t0.Add(sample)
@@ -331,21 +342,32 @@ func TestSharedEngineHealthKeepsStallAttribution(t *testing.T) {
 		ApplySharedNodeHealth(status, f.e.Health(), 1, metav1.Now())
 		for _, c := range status.Conditions {
 			if c.Type == "Degraded" {
+				f.msg = c.Message
 				return c.Reason
 			}
 		}
+		f.msg = ""
 		return ""
 	}
-	stalledWant := func(t *testing.T, what, r string) {
+	all := []string{"ExecReaperStalled", "ExecShareRefusals", "ExecOwnLimit"}
+	want := func(t *testing.T, what, r, w string) {
 		t.Helper()
-		if !strings.Contains(r, "ExecReaperStalled") || strings.Contains(r, "ExecOwnLimit") {
-			t.Fatalf("%s: Degraded reason %q, want ExecReaperStalled, never ExecOwnLimit", what, r)
+		for _, x := range all {
+			if strings.Contains(r, x) != (x == w) {
+				t.Fatalf("%s: Degraded reason %q, want %q and no other of %v", what, r, w, all)
+			}
 		}
 	}
-	ownWant := func(t *testing.T, what, r string) {
+	stalledWant := func(t *testing.T, what, r string) { t.Helper(); want(t, what, r, "ExecReaperStalled") }
+	neutralWant := func(t *testing.T, what, r string) { t.Helper(); want(t, what, r, "ExecShareRefusals") }
+	ownWant := func(t *testing.T, what, r string) { t.Helper(); want(t, what, r, "ExecOwnLimit") }
+	// noClaim: the message claims no refusal of an earlier binding.
+	noClaim := func(t *testing.T, what string, f *fixture) {
 		t.Helper()
-		if !strings.Contains(r, "ExecOwnLimit") || strings.Contains(r, "ExecReaperStalled") {
-			t.Fatalf("%s: Degraded reason %q, want ExecOwnLimit", what, r)
+		for _, x := range []string{"stalled earlier whose", "still in this window", "some or all"} {
+			if strings.Contains(f.msg, x) {
+				t.Fatalf("%s: message %q claims refusals of an earlier binding (%q)", what, f.msg, x)
+			}
 		}
 	}
 	for _, leave := range []string{"gone", "unreadable", "clear", "restarted"} {
@@ -367,7 +389,8 @@ func TestSharedEngineHealthKeepsStallAttribution(t *testing.T) {
 				f.add(8, true, false)
 			}
 			// Left at 1 s; the window still starts before it.
-			stalledWant(t, "binding "+leave+", same QUOTA window", reason(f, time.Second, time.Second, false))
+			neutralWant(t, "binding "+leave+", same QUOTA window", reason(f, time.Second, time.Second, false))
+			noClaim(t, "binding "+leave, f)
 			// The window as of its last sample starts after the leave: what
 			// QUOTA holds now came after it.
 			ownWant(t, "binding "+leave+", window past the leave", reason(f, 62*time.Second, 61500*time.Millisecond, false))
@@ -375,14 +398,14 @@ func TestSharedEngineHealthKeepsStallAttribution(t *testing.T) {
 	}
 	// The window ends at its last sample, not at the Health call: a refusal
 	// at 0, the leave found at 0.1 s, a last sample at 59.9 s (window from
-	// -0.1 s) and Health at 60.2 s keep the attribution.
+	// -0.1 s) and Health at 60.2 s keep the hold.
 	t.Run("window clock", func(t *testing.T) {
 		f := setup(t)
 		i := f.add(7, true, true)
 		stalledWant(t, "stalled binding", reason(f, 0, 0, false))
 		remove(f, i)
-		stalledWant(t, "leave found", reason(f, 100*time.Millisecond, 0, false))
-		stalledWant(t, "Health at 60.2 s, last sample 59.9 s", reason(f, 60200*time.Millisecond, 59900*time.Millisecond, false))
+		neutralWant(t, "leave found", reason(f, 100*time.Millisecond, 0, false))
+		neutralWant(t, "Health at 60.2 s, last sample 59.9 s", reason(f, 60200*time.Millisecond, 59900*time.Millisecond, false))
 		ownWant(t, "last sample 60.2 s", reason(f, 60300*time.Millisecond, 60200*time.Millisecond, false))
 	})
 	// No sample: the window cannot age the memory out.
@@ -391,8 +414,64 @@ func TestSharedEngineHealthKeepsStallAttribution(t *testing.T) {
 		i := f.add(7, true, true)
 		stalledWant(t, "stalled binding", reason(f, 0, 0, false))
 		remove(f, i)
-		stalledWant(t, "leave found", reason(f, time.Second, time.Second, false))
-		stalledWant(t, "no sample, long after", reason(f, time.Hour, 0, true))
+		neutralWant(t, "leave found", reason(f, time.Second, time.Second, false))
+		neutralWant(t, "no sample, long after", reason(f, time.Hour, 0, true))
+	})
+	// Node and binding counters are polled apart: the node sampled QUOTA 0 at
+	// 0, Health sees the stalled binding at 0.3 s and finds it gone at 0.7 s
+	// with the same sample. That sample predates the leave, so it does not
+	// end the hold: the first sample after it (1 s, QUOTA 2) is not the
+	// containers' own limit.
+	t.Run("old empty sample", func(t *testing.T) {
+		f := setup(t)
+		f.node.fail.Recent.Quota = 0
+		i := f.add(7, true, true)
+		stalledWant(t, "stalled binding, QUOTA 0 sampled at 0", reason(f, 300*time.Millisecond, 0, false))
+		remove(f, i)
+		want(t, "gone at 0.7 s, same sample", reason(f, 700*time.Millisecond, 0, false), "")
+		f.node.fail.Recent.Quota = 2
+		neutralWant(t, "first sample after the leave", reason(f, time.Second, time.Second, false))
+		noClaim(t, "first sample after the leave", f)
+	})
+	// An empty sample taken at or after the leave was found ends the hold.
+	t.Run("empty sample after leave", func(t *testing.T) {
+		f := setup(t)
+		i := f.add(7, true, true)
+		stalledWant(t, "stalled binding", reason(f, 0, 0, false))
+		remove(f, i)
+		f.node.fail.Recent.Quota = 0
+		want(t, "leave found with an empty sample", reason(f, time.Second, time.Second, false), "")
+		f.node.fail.Recent.Quota = 2
+		ownWant(t, "refusals after the empty sample", reason(f, 2*time.Second, 2*time.Second, false))
+	})
+	// The stall at 0 clears at 65 s; another container hits its own limit at
+	// 50 s. At 100 s the window (40-100 s) holds only that refusal, but the
+	// hold cannot tell: the reason is neutral and the message claims nothing
+	// of the earlier binding. Past 125 s (window after the leave) it is the
+	// own limit. QUOTA stays nonzero throughout.
+	t.Run("unrelated own limit", func(t *testing.T) {
+		f := setup(t)
+		i := f.add(7, true, true)
+		stalledWant(t, "stalled binding", reason(f, 0, 0, false))
+		f.state[i][1] = false
+		neutralWant(t, "cleared at 65 s", reason(f, 65*time.Second, 65*time.Second, false))
+		f.node.fail.Recent.Quota = 1
+		neutralWant(t, "only the unrelated refusal at 100 s", reason(f, 100*time.Second, 100*time.Second, false))
+		noClaim(t, "only the unrelated refusal at 100 s", f)
+		ownWant(t, "window past the leave", reason(f, 126*time.Second, 126*time.Second, false))
+	})
+	// A live stalled binding and a held one: the stall is reported on the
+	// live binding only.
+	t.Run("live and held", func(t *testing.T) {
+		f := setup(t)
+		i := f.add(7, true, true)
+		f.add(9, true, true)
+		stalledWant(t, "two stalled bindings", reason(f, 0, 0, false))
+		remove(f, i)
+		stalledWant(t, "one left", reason(f, time.Second, time.Second, false))
+		if strings.Contains(f.msg, "earlier") {
+			t.Fatalf("one left: message %q claims refusals of the earlier binding", f.msg)
+		}
 	})
 }
 

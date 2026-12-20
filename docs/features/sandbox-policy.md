@@ -840,7 +840,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   last failure, so on a node with few execs one or two failures lock every
   Strict container on the node for about 5 minutes. A container that reaches
   its own limit (`QUOTA`, reason `ExecOwnLimit`) does not do this, nor does a
-  refusal while the exec slot reaper is stalled (`ExecReaperStalled`, below).
+  refusal while the exec slot reaper is stalled (`ExecReaperStalled`, or
+  `ExecShareRefusals` once the stalled binding is gone, below).
 - An exec or fork of a task without birth lineage (a runtime entry such as
   `kubectl exec`) is IG's ENTRY class: it is not an engine fault, so it never
   moves the fail-closed rate (SUB-10297, needs the IG pin that carries the
@@ -4620,10 +4621,16 @@ line names those bindings, and the QUOTA count is not called the containers'
 own limit. A binding instance reported stalled that then goes, turns
 unreadable, clears its own 60 s flag, or is replaced by a restarted container
 of the same name (instances are told apart by their scope, not their name)
-keeps that attribution ("a binding reported stalled earlier whose refusals are
-still in this window") until the node's QUOTA window, as of its last sample,
-starts after the moment it left. The same refusals are so never relabelled
-`ExecOwnLimit`. Without a sample, the attribution is kept. The node also reports every held account (IG
+may still have refusals in the node's QUOTA window, but the node cannot tell
+them from later ones. Until the window, as of its last sample, starts after
+the moment the instance was found gone, the QUOTA count gets the neutral reason
+`ExecShareRefusals` ("the window may include refusals made while the exec
+slot reaper was stalled earlier, so they are reported neither as the
+containers' own limit nor as the stall"), unless a live binding is stalled
+(`ExecReaperStalled`). A sample taken at or after that moment with no QUOTA
+refusal ends it at once; an older sample does not, since node and binding
+counters are read apart. Without a sample, it is kept. The same refusals are
+so never relabelled `ExecOwnLimit`. The node also reports every held account (IG
 `NodeEnforcer.HeldLeaks`) as Degraded, a gone container's withdrawn route
 included: a charge with no live owner or an unreadable check is `ExecSlotLeak`,
 while exited-but-unreaped slots are reported apart under `ExecTaskLimit` (not a
