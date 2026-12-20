@@ -359,6 +359,20 @@ func TestFullBackendExecRootStatusOwnLimit(t *testing.T) {
 	if rep.SuspectedCharges != 2 || rep.SuspectedLeak.Count != 1 || rep.SuspectedLeak.Lead != "ns/p2/c2" {
 		t.Fatalf("suspected charges %d / leak agg %+v", rep.SuspectedCharges, rep.SuspectedLeak)
 	}
+
+	// A binding refused while the node reaper was stalled is reported as
+	// stalled, in its class, and never as its own limit.
+	add(4, false, sandboxpolicy.Binding{Namespace: "ns", PodName: "p4", ContainerName: "c4"},
+		sandboxpolicy.ExecLimitLeak{TaskLimited: true, Stalled: true, TaskUsed: 128, TaskLimit: 128})
+	add(5, true, sandboxpolicy.Binding{Namespace: "ns", PodName: "p5", ContainerName: "c5"},
+		sandboxpolicy.ExecLimitLeak{WorkLimited: true, Stalled: true, TaskUsed: 7, TaskLimit: 128})
+	rep, _ = b.ExecRootStatus("a")
+	if rep.StalledStrict.Count != 1 || rep.StalledStrict.Lead != "ns/p4/c4" || rep.StalledAudit.Count != 1 || rep.StalledAudit.Lead != "ns/p5/c5" {
+		t.Fatalf("stalled strict %+v audit %+v", rep.StalledStrict, rep.StalledAudit)
+	}
+	if rep.TaskStrict.Count != 2 || rep.WorkAudit.Count != 1 {
+		t.Fatalf("a stalled binding counted as its own limit: task strict %+v work audit %+v", rep.TaskStrict, rep.WorkAudit)
+	}
 }
 
 // RootStatus reports rootMismatches; the zero value reports nothing to the
