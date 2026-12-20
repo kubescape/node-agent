@@ -6,6 +6,7 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -17,7 +18,7 @@ const knownProgramExpr = `event.exepath == '/app/MyService'`
 
 // newDatasourceOpenExepathEvent builds a synthetic "open" datasource with
 // fname and comm and, when exepath is not nil, the trace_open exepath field.
-func newDatasourceOpenExepathEvent(t *testing.T, comm string, exepath *string) *utils.DatasourceEvent {
+func newDatasourceOpenExepathEvent(t *testing.T, comm string, exepath *string) *datasourceevent.DatasourceEvent {
 	t.Helper()
 
 	ds, err := datasource.New(datasource.TypeSingle, "open")
@@ -44,7 +45,7 @@ func newDatasourceOpenExepathEvent(t *testing.T, comm string, exepath *string) *
 		require.NoError(t, exepathAcc.PutString(data, *exepath))
 	}
 
-	return &utils.DatasourceEvent{Datasource: ds, Data: data, EventType: utils.OpenEventType}
+	return &datasourceevent.DatasourceEvent{Datasource: ds, Data: data, EventType: utils.OpenEventType}
 }
 
 func TestCELOpenExepath(t *testing.T) {

@@ -14,7 +14,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
 	"github.com/kubescape/node-agent/pkg/storage"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
-	"github.com/kubescape/storage/pkg/registry/file"
+	"github.com/kubescape/storage/pkg/registry/file/profileutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -79,21 +79,21 @@ func TestClassifyFailure(t *testing.T) {
 			// Pins the §5.1 reordering: an authoritative sentinel always wins over a bare
 			// status code, even when that status code happens to be 413.
 			name:         "413 that relays ObjectTooLargeError is terminal, not split",
-			err:          relayedStatusErrorWithCode(http.StatusRequestEntityTooLarge, file.ObjectTooLargeError.Error()),
+			err:          relayedStatusErrorWithCode(http.StatusRequestEntityTooLarge, profileutil.ErrObjectTooLarge.Error()),
 			wantKind:     failureTerminal,
-			wantSentinel: file.ObjectTooLargeError,
+			wantSentinel: profileutil.ErrObjectTooLarge,
 		},
 		{
 			name:         "wrapped ObjectTooLargeError is terminal",
-			err:          fmt.Errorf("saving profile: %w", file.ObjectTooLargeError),
+			err:          fmt.Errorf("saving profile: %w", profileutil.ErrObjectTooLarge),
 			wantKind:     failureTerminal,
-			wantSentinel: file.ObjectTooLargeError,
+			wantSentinel: profileutil.ErrObjectTooLarge,
 		},
 		{
 			name:         "bare ObjectTooLargeError relayed by the apiserver is terminal",
-			err:          relayedStatusError(file.ObjectTooLargeError.Error()),
+			err:          relayedStatusError(profileutil.ErrObjectTooLarge.Error()),
 			wantKind:     failureTerminal,
-			wantSentinel: file.ObjectTooLargeError,
+			wantSentinel: profileutil.ErrObjectTooLarge,
 		},
 		{
 			// storage prefixes the sentinel with the limit on the application-profile and
@@ -101,19 +101,19 @@ func TestClassifyFailure(t *testing.T) {
 			name:         "prefixed ObjectTooLargeError relayed by the apiserver is terminal",
 			err:          relayedStatusError("application profile size exceeds the limit of 40000: object is too large"),
 			wantKind:     failureTerminal,
-			wantSentinel: file.ObjectTooLargeError,
+			wantSentinel: profileutil.ErrObjectTooLarge,
 		},
 		{
 			name:         "bare ObjectCompletedError relayed by the apiserver is terminal",
-			err:          relayedStatusError(file.ObjectCompletedError.Error()),
+			err:          relayedStatusError(profileutil.ErrObjectCompleted.Error()),
 			wantKind:     failureTerminal,
-			wantSentinel: file.ObjectCompletedError,
+			wantSentinel: profileutil.ErrObjectCompleted,
 		},
 		{
 			name:         "wrapped ObjectCompletedError is terminal",
-			err:          fmt.Errorf("saving profile: %w", file.ObjectCompletedError),
+			err:          fmt.Errorf("saving profile: %w", profileutil.ErrObjectCompleted),
 			wantKind:     failureTerminal,
-			wantSentinel: file.ObjectCompletedError,
+			wantSentinel: profileutil.ErrObjectCompleted,
 		},
 		{
 			// This is precisely the input whose classification changed from terminal to
@@ -172,8 +172,8 @@ func TestClassifyFailure_413IsSplitNotTerminal(t *testing.T) {
 
 	// Establish that the old exact-equality check really does miss this error, so the
 	// test fails loudly if someone reintroduces it.
-	assert.NotEqual(t, file.ObjectTooLargeError.Error(), err.Error())
-	assert.NotEqual(t, file.ObjectCompletedError.Error(), err.Error())
+	assert.NotEqual(t, profileutil.ErrObjectTooLarge.Error(), err.Error())
+	assert.NotEqual(t, profileutil.ErrObjectCompleted.Error(), err.Error())
 
 	kind, reported := classifyFailure(err)
 	assert.Equal(t, failureSplit, kind)
@@ -370,7 +370,7 @@ func TestQueueSplitsProfileOnHTTP413(t *testing.T) {
 	accepted := creator.acceptedProfiles()
 	require.NotEmpty(t, accepted)
 
-	baseName, _ := file.SplitProfileName(profile.Name)
+	baseName, _ := profileutil.SplitProfileName(profile.Name)
 	seen := map[string]bool{}
 	var union []string
 	var rows []tsRow
@@ -382,7 +382,7 @@ func TestQueueSplitsProfileOnHTTP413(t *testing.T) {
 			union = append(union, c)
 		}
 
-		name, _ := file.SplitProfileName(p.Name)
+		name, _ := profileutil.SplitProfileName(p.Name)
 		assert.Equal(t, baseName, name, "every accepted chunk must share the original's aggregate base name")
 
 		rows = append(rows, rowOf(p))
@@ -925,8 +925,8 @@ func TestClassifyPermanentProfileRejection(t *testing.T) {
 		{name: "wrapped permanent", err: fmt.Errorf("send: %w", backoff.Permanent(errors.New("invalid request: missing host identity"))), kind: failureTerminal},
 		{name: "transient", err: errors.New("temporary rejection"), kind: failureRetryable},
 		{name: "unknown", err: errors.New("unknown rejection"), kind: failureRetryable},
-		{name: "completion precedence", err: backoff.Permanent(file.ObjectCompletedError), kind: failureTerminal, want: file.ObjectCompletedError},
-		{name: "size precedence", err: backoff.Permanent(file.ObjectTooLargeError), kind: failureTerminal, want: file.ObjectTooLargeError},
+		{name: "completion precedence", err: backoff.Permanent(profileutil.ErrObjectCompleted), kind: failureTerminal, want: profileutil.ErrObjectCompleted},
+		{name: "size precedence", err: backoff.Permanent(profileutil.ErrObjectTooLarge), kind: failureTerminal, want: profileutil.ErrObjectTooLarge},
 		{name: "transport size precedence", err: backoff.Permanent(genericStatusError(http.StatusRequestEntityTooLarge)), kind: failureSplit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

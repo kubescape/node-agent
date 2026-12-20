@@ -11,8 +11,8 @@ import (
 	"time"
 
 	eventtypes "github.com/inspektor-gadget/inspektor-gadget/pkg/types"
+	"github.com/kubescape/node-agent/pkg/containerwatcher/v2/tracers/httphelpers"
 	"github.com/kubescape/node-agent/pkg/utils"
-	"github.com/kubescape/node-agent/pkg/utils/httpbuf"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/consts"
 )
 
@@ -33,8 +33,8 @@ func putBufioReader(br *bufio.Reader) {
 	bufioReaderPool.Put(br)
 }
 
-// ConsistentHeaders is the list in httpbuf (same backing array).
-var ConsistentHeaders = httpbuf.ConsistentHeaders
+// ConsistentHeaders is httphelpers.ConsistentHeaders.
+var ConsistentHeaders = httphelpers.ConsistentHeaders
 
 func CreateEventFromRequest(bpfEvent utils.HttpRawEvent) (utils.HttpEvent, error) {
 	request, err := ParseHttpRequest(GetValidBuf(bpfEvent))
@@ -50,9 +50,9 @@ func CreateEventFromRequest(bpfEvent utils.HttpRawEvent) (utils.HttpEvent, error
 	return bpfEvent.MakeHttpEvent(request, direction), nil
 }
 
-// ExtractConsistentHeaders calls httpbuf.ExtractConsistentHeaders.
+// ExtractConsistentHeaders forwards to httphelpers.ExtractConsistentHeaders.
 func ExtractConsistentHeaders(headers http.Header) map[string][]string {
-	return httpbuf.ExtractConsistentHeaders(headers)
+	return httphelpers.ExtractConsistentHeaders(headers)
 }
 
 func GetPacketDirection(syscall string) (consts.NetworkDirection, error) {
@@ -163,9 +163,11 @@ func FromCString(in []byte) []byte {
 	return in
 }
 
-// GetValidBuf calls httpbuf.GetValidBuf.
+// GetValidBuf returns only the valid portion of the BPF event buffer.
+// It uses buf_len set by the gadget to determine the actual data length.
+// GetValidBuf forwards to httphelpers.GetValidBuf.
 func GetValidBuf(event utils.HttpRawEvent) []byte {
-	return httpbuf.GetValidBuf(event)
+	return httphelpers.GetValidBuf(event)
 }
 
 func ToTime(t eventtypes.Time) time.Time {

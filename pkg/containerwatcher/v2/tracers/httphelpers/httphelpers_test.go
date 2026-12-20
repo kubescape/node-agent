@@ -1,4 +1,4 @@
-package httpbuf
+package httphelpers
 
 import (
 	"net/http"

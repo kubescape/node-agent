@@ -1,4 +1,8 @@
-package utils
+// Package datasourceevent holds DatasourceEvent, the event type the tracers
+// build from an Inspektor Gadget datasource record. It is not in package utils,
+// so utils does not import the Inspektor Gadget datasource, gadgets and
+// gadget-service packages.
+package datasourceevent
 
 import (
 	"errors"
@@ -17,14 +21,8 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/syscalls"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/consts"
-)
-
-type DNSPktType string
-
-const (
-	DNSPktTypeQuery    DNSPktType = "Q"
-	DNSPktTypeResponse DNSPktType = "R"
 )
 
 var (
@@ -70,7 +68,7 @@ type DatasourceEvent struct {
 	Data            datasource.Data
 	Datasource      datasource.DataSource
 	Direction       consts.NetworkDirection
-	EventType       EventType
+	EventType       utils.EventType
 	FullPathTracing bool
 	Internal        bool
 	// RuleOnly marks an event that only the rule manager may consume; see
@@ -83,22 +81,22 @@ type DatasourceEvent struct {
 	extra    any
 }
 
-var _ BpfEvent = (*DatasourceEvent)(nil)
-var _ CapabilitiesEvent = (*DatasourceEvent)(nil)
-var _ DNSEvent = (*DatasourceEvent)(nil)
-var _ ExecEvent = (*DatasourceEvent)(nil)
-var _ ExitEvent = (*DatasourceEvent)(nil)
-var _ ForkEvent = (*DatasourceEvent)(nil)
-var _ HttpEvent = (*DatasourceEvent)(nil)
-var _ HttpRawEvent = (*DatasourceEvent)(nil)
-var _ IOUring = (*DatasourceEvent)(nil)
-var _ KmodEvent = (*DatasourceEvent)(nil)
-var _ LinkEvent = (*DatasourceEvent)(nil)
-var _ NetworkEvent = (*DatasourceEvent)(nil)
-var _ OpenEvent = (*DatasourceEvent)(nil)
-var _ SshEvent = (*DatasourceEvent)(nil)
-var _ SyscallEvent = (*DatasourceEvent)(nil)
-var _ UnshareEvent = (*DatasourceEvent)(nil)
+var _ utils.BpfEvent = (*DatasourceEvent)(nil)
+var _ utils.CapabilitiesEvent = (*DatasourceEvent)(nil)
+var _ utils.DNSEvent = (*DatasourceEvent)(nil)
+var _ utils.ExecEvent = (*DatasourceEvent)(nil)
+var _ utils.ExitEvent = (*DatasourceEvent)(nil)
+var _ utils.ForkEvent = (*DatasourceEvent)(nil)
+var _ utils.HttpEvent = (*DatasourceEvent)(nil)
+var _ utils.HttpRawEvent = (*DatasourceEvent)(nil)
+var _ utils.IOUring = (*DatasourceEvent)(nil)
+var _ utils.KmodEvent = (*DatasourceEvent)(nil)
+var _ utils.LinkEvent = (*DatasourceEvent)(nil)
+var _ utils.NetworkEvent = (*DatasourceEvent)(nil)
+var _ utils.OpenEvent = (*DatasourceEvent)(nil)
+var _ utils.SshEvent = (*DatasourceEvent)(nil)
+var _ utils.SyscallEvent = (*DatasourceEvent)(nil)
+var _ utils.UnshareEvent = (*DatasourceEvent)(nil)
 
 var errFieldNotFound = errors.New("field not found")
 
@@ -280,7 +278,7 @@ func (e *DatasourceEvent) GetAddresses() []string {
 
 func (e *DatasourceEvent) GetArgs() []string {
 	args, _ := e.getFieldAccessor("args").String(e.Data)
-	return SplitExecArgs(args)
+	return utils.SplitExecArgs(args)
 }
 
 func (e *DatasourceEvent) GetAttrSize() uint32 {
@@ -313,7 +311,7 @@ func (e *DatasourceEvent) GetCmd() uint32 {
 
 func (e *DatasourceEvent) GetComm() string {
 	switch e.EventType {
-	case SyscallEventType:
+	case utils.SyscallEventType:
 		// FIXME this is a temporary workaround until the gadget has proc enrichment
 		container := e.GetContainer()
 		return container
@@ -349,8 +347,8 @@ func (e *DatasourceEvent) GetCwd() string {
 }
 
 func (e *DatasourceEvent) GetDirection() consts.NetworkDirection {
-	if e.Direction == "" && e.EventType == NetworkEventType {
-		return DirectionFromPktType(e.GetPktType())
+	if e.Direction == "" && e.EventType == utils.NetworkEventType {
+		return utils.DirectionFromPktType(e.GetPktType())
 	}
 	return e.Direction
 }
@@ -369,10 +367,10 @@ func (e *DatasourceEvent) GetDstEndpoint() types.L4Endpoint {
 	var addr string
 	if version == 6 {
 		raw, _ := e.getFieldAccessor("endpoint.addr_raw.v6").Bytes(e.Data)
-		addr = rawIPv6ToString(raw)
+		addr = utils.RawIPv6ToString(raw)
 	} else {
 		raw, _ := e.getFieldAccessor("endpoint.addr_raw.v4").Uint32(e.Data)
-		addr = rawIPv4ToString(raw)
+		addr = utils.RawIPv4ToString(raw)
 	}
 	port, _ := e.getFieldAccessor("endpoint.port").Uint16(e.Data)
 	proto, _ := e.getFieldAccessor("endpoint.proto_raw").Uint16(e.Data)
@@ -382,7 +380,7 @@ func (e *DatasourceEvent) GetDstEndpoint() types.L4Endpoint {
 		Namespace: namespace,
 		Name:      name,
 		Kind:      types.EndpointKind(kind),
-		PodLabels: parseStringToMap(podLabels),
+		PodLabels: utils.ParseStringToMap(podLabels),
 		Port:      port,
 		Proto:     proto,
 	}
@@ -393,20 +391,20 @@ func (e *DatasourceEvent) GetDstIP() string {
 	switch version {
 	case 4:
 		daddr, _ := e.getFieldAccessor("dst.addr_raw.v4").Uint32(e.Data)
-		return rawIPv4ToString(daddr)
+		return utils.RawIPv4ToString(daddr)
 	case 6:
 		daddr, _ := e.getFieldAccessor("dst.addr_raw.v6").Bytes(e.Data)
-		return rawIPv6ToString(daddr)
+		return utils.RawIPv6ToString(daddr)
 	}
 	return ""
 }
 
 func (e *DatasourceEvent) GetDstPort() uint16 {
 	switch e.EventType {
-	case NetworkEventType:
+	case utils.NetworkEventType:
 		port, _ := e.getFieldAccessor("endpoint.port").Uint16(e.Data)
 		return port
-	case DnsEventType, HTTPEventType, SSHEventType:
+	case utils.DnsEventType, utils.HTTPEventType, utils.SSHEventType:
 		port, _ := e.getFieldAccessor("dst.port").Uint16(e.Data)
 		return port
 	default:
@@ -475,12 +473,13 @@ func (e *DatasourceEvent) GetError() int64 {
 	return int64(errVal)
 }
 
-func (e *DatasourceEvent) GetEventType() EventType {
+// GetEventType returns the event type the tracer set.
+func (e *DatasourceEvent) GetEventType() utils.EventType {
 	return e.EventType
 }
 
 func (e *DatasourceEvent) GetExePath() string {
-	if e.EventType == OpenEventType {
+	if e.EventType == utils.OpenEventType {
 		// trace_open images built before the field existed lack it: report
 		// "" (unknown) without logging, like GetNsPID.
 		acc := e.localFieldAccessor("exepath")
@@ -488,22 +487,22 @@ func (e *DatasourceEvent) GetExePath() string {
 			return ""
 		}
 		exepath, _ := acc.String(e.Data)
-		return NormalizePath(exepath)
+		return utils.NormalizePath(exepath)
 	}
 	exepath, _ := e.getFieldAccessor("exepath").String(e.Data)
-	return NormalizePath(exepath)
+	return utils.NormalizePath(exepath)
 }
 
 // GetFile returns the file the kernel executed (d_path of bprm->file): the
 // symlink-resolved path of the binary or, for a shebang script, the script.
 func (e *DatasourceEvent) GetFile() string {
 	file, _ := e.getFieldAccessor("file").String(e.Data)
-	return NormalizePath(file)
+	return utils.NormalizePath(file)
 }
 
 func (e *DatasourceEvent) GetParentExePath() string {
 	exepath, _ := e.getFieldAccessor("parent_exepath").String(e.Data)
-	return NormalizePath(exepath)
+	return utils.NormalizePath(exepath)
 }
 
 func (e *DatasourceEvent) GetExitCode() uint32 {
@@ -517,7 +516,7 @@ func (e *DatasourceEvent) GetExtra() any {
 
 func (e *DatasourceEvent) GetFlags() []string {
 	switch e.EventType {
-	case IoUringEventType:
+	case utils.IoUringEventType:
 		flags, _ := e.getFieldAccessor("flags").Uint32(e.Data)
 		if flags == 0 {
 			return nil
@@ -525,13 +524,13 @@ func (e *DatasourceEvent) GetFlags() []string {
 		return []string{strconv.FormatUint(uint64(flags), 10)}
 	default:
 		flags, _ := e.getFieldAccessor("flags_raw").Int32(e.Data)
-		return decodeOpenFlags(flags)
+		return utils.DecodeOpenFlags(flags)
 	}
 }
 
 func (e *DatasourceEvent) GetFlagsRaw() uint32 {
 	switch e.EventType {
-	case IoUringEventType:
+	case utils.IoUringEventType:
 		flags, _ := e.getFieldAccessor("flags").Uint32(e.Data)
 		return flags
 	default:
@@ -544,13 +543,13 @@ func (e *DatasourceEvent) GetFullPath() string {
 	fpath, _ := e.getFieldAccessor("fpath").String(e.Data)
 	// For successful opens (GetError() == 0), the gadget-resolved fpath is post-resolution
 	// (following symlinks to their canonical targets). Prefer it whenever it is a valid full path.
-	if IsResolvedFullPath(fpath) && e.GetError() == 0 {
-		return NormalizePath(fpath)
+	if utils.IsResolvedFullPath(fpath) && e.GetError() == 0 {
+		return utils.NormalizePath(fpath)
 	}
 
 	raw, _ := e.getFieldAccessor("fname").String(e.Data)
-	if IsResolvedFullPath(raw) || e.EventType != OpenEventType {
-		return NormalizePath(raw)
+	if utils.IsResolvedFullPath(raw) || e.EventType != utils.OpenEventType {
+		return utils.NormalizePath(raw)
 	}
 
 	// Relative/empty open the gadget could not walk (failed openat has no fd
@@ -564,7 +563,7 @@ func (e *DatasourceEvent) GetFullPath() string {
 		tid = e.GetPID()
 	}
 	fd, _ := e.getFieldAccessor("fd").Uint32(e.Data)
-	dirfd := AT_FDCWD
+	dirfd := utils.AT_FDCWD
 	if acc := e.localFieldAccessor("dfd"); acc != nil {
 		if d, err := acc.Int32(e.Data); err == nil {
 			dirfd = d
@@ -574,20 +573,20 @@ func (e *DatasourceEvent) GetFullPath() string {
 			dirfd = d
 		}
 	}
-	if resolved := ResolveOpenPathProc(tid, fd, e.GetError() == 0, raw, dirfd); resolved != "" {
-		return NormalizePath(resolved)
+	if resolved := utils.ResolveOpenPathProc(tid, fd, e.GetError() == 0, raw, dirfd); resolved != "" {
+		return utils.NormalizePath(resolved)
 	}
 	// When dirfd is AT_FDCWD, cwd is guaranteed to be a directory; if procfs resolution
 	// was unavailable (e.g. short-lived process exited), a gadget-resolved absolute fpath is safe.
-	if dirfd == AT_FDCWD && IsResolvedFullPath(fpath) {
-		return NormalizePath(fpath)
+	if dirfd == utils.AT_FDCWD && utils.IsResolvedFullPath(fpath) {
+		return utils.NormalizePath(fpath)
 	}
-	return NormalizePath(raw)
+	return utils.NormalizePath(raw)
 }
 
 func (e *DatasourceEvent) GetGid() *uint32 {
 	switch e.EventType {
-	case SyscallEventType:
+	case utils.SyscallEventType:
 		// FIXME this is a temporary workaround until the gadget has proc enrichment
 		return nil
 	default:
@@ -639,7 +638,7 @@ func (e *DatasourceEvent) GetModule() string {
 
 func (e *DatasourceEvent) GetMountNsID() uint64 {
 	switch e.EventType {
-	case SyscallEventType:
+	case utils.SyscallEventType:
 		// FIXME this is a temporary workaround until the gadget has proc enrichment
 		return 0
 	default:
@@ -655,7 +654,7 @@ func (e *DatasourceEvent) GetNamespace() string {
 
 func (e *DatasourceEvent) GetNewPath() string {
 	newPath, _ := e.getFieldAccessor("newpath").String(e.Data)
-	return NormalizePath(newPath)
+	return utils.NormalizePath(newPath)
 }
 
 func (e *DatasourceEvent) GetNumAnswers() int {
@@ -665,14 +664,14 @@ func (e *DatasourceEvent) GetNumAnswers() int {
 
 func (e *DatasourceEvent) GetOldPath() string {
 	oldPath, _ := e.getFieldAccessor("oldpath").String(e.Data)
-	return NormalizePath(oldPath)
+	return utils.NormalizePath(oldPath)
 }
 
 // GetNsPID returns the namespaced thread group ID that trace_open records at
 // event time. It is 0 for other event types and for a gadget image without
 // the field, so a rule never mistakes missing data for the process's own PID.
 func (e *DatasourceEvent) GetNsPID() uint32 {
-	if e.EventType != OpenEventType {
+	if e.EventType != utils.OpenEventType {
 		return 0
 	}
 	acc := e.localFieldAccessor("nspid")
@@ -690,7 +689,7 @@ func (e *DatasourceEvent) GetOpcode() int {
 
 func (e *DatasourceEvent) GetOtherIp() string {
 	switch e.EventType {
-	case HTTPEventType:
+	case utils.HTTPEventType:
 		if e.Direction == consts.Inbound {
 			return e.GetSrcIP()
 		}
@@ -706,12 +705,12 @@ func (e *DatasourceEvent) GetPath() string {
 		return e.GetFullPath()
 	}
 	path, _ := e.getFieldAccessor("fname").String(e.Data)
-	return NormalizePath(path)
+	return utils.NormalizePath(path)
 }
 
 func (e *DatasourceEvent) GetPcomm() string {
 	switch e.EventType {
-	case SyscallEventType:
+	case utils.SyscallEventType:
 		// FIXME this is a temporary workaround until the gadget has proc enrichment
 		return ""
 	default:
@@ -722,13 +721,13 @@ func (e *DatasourceEvent) GetPcomm() string {
 
 func (e *DatasourceEvent) GetPID() uint32 {
 	switch e.EventType {
-	case ForkEventType:
+	case utils.ForkEventType:
 		childPid, _ := e.getFieldAccessor("child_pid").Uint32(e.Data)
 		return childPid
-	case ExitEventType:
+	case utils.ExitEventType:
 		exitPid, _ := e.getFieldAccessor("exit_pid").Uint32(e.Data)
 		return exitPid
-	case SyscallEventType:
+	case utils.SyscallEventType:
 		// FIXME this is a temporary workaround until the gadget has proc enrichment
 		return 0
 	default:
@@ -740,9 +739,9 @@ func (e *DatasourceEvent) GetPID() uint32 {
 // GetPID64 is a special implementation for stack trace events.
 func (e *DatasourceEvent) GetPID64() uint64 {
 	switch e.EventType {
-	case ExecveEventType:
+	case utils.ExecveEventType:
 		return (uint64(e.GetPpid()) << 32) | e.getPtid()
-	case OpenEventType, ExitEventType, ForkEventType, HardlinkEventType, SymlinkEventType:
+	case utils.OpenEventType, utils.ExitEventType, utils.ForkEventType, utils.HardlinkEventType, utils.SymlinkEventType:
 		return (uint64(e.GetPID()) << 32) | e.getTid()
 	default:
 		logger.L().Warning("GetPID64 not implemented for event type", helpers.String("eventType", string(e.EventType)))
@@ -752,7 +751,7 @@ func (e *DatasourceEvent) GetPID64() uint64 {
 
 func (e *DatasourceEvent) getPtid() uint64 {
 	switch e.EventType {
-	case SyscallEventType:
+	case utils.SyscallEventType:
 		// FIXME this is a temporary workaround until the gadget has proc enrichment
 		return 0
 	default:
@@ -764,9 +763,9 @@ func (e *DatasourceEvent) getPtid() uint64 {
 func (e *DatasourceEvent) GetPktType() string {
 	egress, _ := e.getFieldAccessor("egress").Uint8(e.Data)
 	if egress == 1 {
-		return OutgoingPktType
+		return utils.OutgoingPktType
 	}
-	return HostPktType
+	return utils.HostPktType
 }
 
 func (e *DatasourceEvent) GetPod() string {
@@ -781,18 +780,18 @@ func (e *DatasourceEvent) GetPodHostIP() string {
 
 func (e *DatasourceEvent) GetPodLabels() map[string]string {
 	podLabels, _ := e.getFieldAccessor("k8s.podLabels").String(e.Data)
-	return parseStringToMap(podLabels)
+	return utils.ParseStringToMap(podLabels)
 }
 
 func (e *DatasourceEvent) GetPpid() uint32 {
 	switch e.EventType {
-	case ForkEventType:
+	case utils.ForkEventType:
 		parentPid, _ := e.getFieldAccessor("parent_pid").Uint32(e.Data)
 		return parentPid
-	case ExitEventType:
+	case utils.ExitEventType:
 		exitPpid, _ := e.getFieldAccessor("exit_ppid").Uint32(e.Data)
 		return exitPpid
-	case SyscallEventType:
+	case utils.SyscallEventType:
 		// FIXME this is a temporary workaround until the gadget has proc enrichment
 		return 0
 	default:
@@ -803,12 +802,12 @@ func (e *DatasourceEvent) GetPpid() uint32 {
 
 func (e *DatasourceEvent) GetProto() string {
 	switch e.EventType {
-	case DnsEventType:
+	case utils.DnsEventType:
 		protoNum, _ := e.getFieldAccessor("dst.proto_raw").Uint16(e.Data)
-		return protoNumToString(protoNum)
-	case NetworkEventType:
+		return utils.ProtoNumToString(protoNum)
+	case utils.NetworkEventType:
 		protoNum, _ := e.getFieldAccessor("endpoint.proto_raw").Uint16(e.Data)
-		return protoNumToString(protoNum)
+		return utils.ProtoNumToString(protoNum)
 	default:
 		logger.L().Warning("GetProto not implemented for event type", helpers.String("eventType", string(e.EventType)))
 		return ""
@@ -823,22 +822,22 @@ func (e *DatasourceEvent) GetPupperLayer() bool {
 // GetQr returns Q or R for a DNS event and "" for any other event type, so a
 // rule that reads event.qr on a non-DNS event gets the documented empty value
 // instead of a spurious Q.
-func (e *DatasourceEvent) GetQr() DNSPktType {
-	if e.EventType != DnsEventType {
+func (e *DatasourceEvent) GetQr() utils.DNSPktType {
+	if e.EventType != utils.DnsEventType {
 		return ""
 	}
 	isResponse, _ := e.getFieldAccessor("qr_raw").Bool(e.Data)
 	if isResponse {
-		return DNSPktTypeResponse
+		return utils.DNSPktTypeResponse
 	}
-	return DNSPktTypeQuery
+	return utils.DNSPktTypeQuery
 }
 
 // GetQtype returns the DNS question type name. Non-DNS events return "" without
 // touching the datasource, so a rule that reads event.qtype on another event
 // type does not log a missing-field warning.
 func (e *DatasourceEvent) GetQtype() string {
-	if e.EventType != DnsEventType {
+	if e.EventType != utils.DnsEventType {
 		return ""
 	}
 	qtype, _ := e.getFieldAccessor("qtype").String(e.Data)
@@ -849,7 +848,7 @@ func (e *DatasourceEvent) GetQtype() string {
 // query. The gadget operator only writes rcode on responses, and packet buffers
 // are pooled, so the field must not be read on a query.
 func (e *DatasourceEvent) GetRcode() string {
-	if e.EventType != DnsEventType || e.GetQr() != DNSPktTypeResponse {
+	if e.EventType != utils.DnsEventType || e.GetQr() != utils.DNSPktTypeResponse {
 		return ""
 	}
 	rcode, _ := e.getFieldAccessor("rcode").String(e.Data)
@@ -889,10 +888,10 @@ func (e *DatasourceEvent) GetSrcIP() string {
 	switch version {
 	case 4:
 		addr, _ := e.getFieldAccessor("src.addr_raw.v4").Uint32(e.Data)
-		return rawIPv4ToString(addr)
+		return utils.RawIPv4ToString(addr)
 	case 6:
 		addr, _ := e.getFieldAccessor("src.addr_raw.v6").Bytes(e.Data)
-		return rawIPv6ToString(addr)
+		return utils.RawIPv6ToString(addr)
 	}
 	return ""
 }
@@ -904,15 +903,15 @@ func (e *DatasourceEvent) GetSrcPort() uint16 {
 
 func (e *DatasourceEvent) GetSyscall() string {
 	switch e.EventType {
-	case CapabilitiesEventType:
+	case utils.CapabilitiesEventType:
 		syscallRaw, _ := e.getFieldAccessor("syscall_raw").Uint16(e.Data)
 		return syscalls.SyscallGetName(syscallRaw)
-	case HTTPEventType:
+	case utils.HTTPEventType:
 		syscall, _ := e.getFieldAccessor("syscall").Bytes(e.Data)
 		return gadgets.FromCString(syscall)
-	case SyscallEventType:
+	case utils.SyscallEventType:
 		return e.Syscall
-	case KmodEventType:
+	case utils.KmodEventType:
 		syscall, _ := e.getFieldAccessor("syscall").String(e.Data)
 		return syscall
 	default:
@@ -966,10 +965,10 @@ func (e *DatasourceEvent) GetTTYMinor() uint32 {
 
 func (e *DatasourceEvent) getTid() uint64 {
 	switch e.EventType {
-	case ExitEventType:
+	case utils.ExitEventType:
 		tid, _ := e.getFieldAccessor("exit_tid").Uint32(e.Data)
 		return uint64(tid)
-	case SyscallEventType:
+	case utils.SyscallEventType:
 		// FIXME this is a temporary workaround until the gadget has proc enrichment
 		return 0
 	default:
@@ -980,7 +979,7 @@ func (e *DatasourceEvent) getTid() uint64 {
 
 func (e *DatasourceEvent) GetTimestamp() types.Time {
 	switch e.EventType {
-	case SyscallEventType:
+	case utils.SyscallEventType:
 		return types.Time(time.Now().UnixNano())
 	default:
 		timeStampRaw, _ := e.getFieldAccessor("timestamp_raw").Uint64(e.Data)
@@ -988,14 +987,15 @@ func (e *DatasourceEvent) GetTimestamp() types.Time {
 	}
 }
 
-func (e *DatasourceEvent) GetType() HTTPDataType {
+// GetType returns the HTTP event's data type (request or response).
+func (e *DatasourceEvent) GetType() utils.HTTPDataType {
 	t, _ := e.getFieldAccessor("type").Uint8(e.Data)
-	return HTTPDataType(t)
+	return utils.HTTPDataType(t)
 }
 
 func (e *DatasourceEvent) GetUid() *uint32 {
 	switch e.EventType {
-	case SyscallEventType:
+	case utils.SyscallEventType:
 		// FIXME this is a temporary workaround until the gadget has proc enrichment
 		return nil
 	default:
@@ -1025,7 +1025,9 @@ func (e *DatasourceEvent) IsDir() bool {
 	return fileMode.IsDir()
 }
 
-func (e *DatasourceEvent) MakeHttpEvent(request *http.Request, direction consts.NetworkDirection) HttpEvent {
+// MakeHttpEvent returns a copy of the event, with its own copy of the data,
+// carrying the parsed request and direction.
+func (e *DatasourceEvent) MakeHttpEvent(request *http.Request, direction consts.NetworkDirection) utils.HttpEvent {
 	return &DatasourceEvent{
 		Data:       e.Datasource.DeepCopy(e.Data),
 		Datasource: e.Datasource,

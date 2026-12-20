@@ -11,7 +11,7 @@ import (
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/names"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
-	"github.com/kubescape/storage/pkg/registry/file"
+	"github.com/kubescape/storage/pkg/registry/file/profileutil"
 )
 
 // DefaultMaxSplitDepth bounds how many times a single original chunk may be halved.
@@ -370,11 +370,11 @@ func serializedSize(p *v1beta1.ContainerProfile) int {
 
 // freshOneTimeSlug replaces the trailing one-time UUID suffix of name with a newly
 // generated one, mirroring InstanceID.GetOneTimeSlug. The base name is recovered with
-// storage's own file.SplitProfileName - the same function the server uses to key the
+// storage's own profileutil.SplitProfileName - the same function the server uses to key the
 // aggregate - so agreement with the aggregation key is true by construction rather than by
 // a reimplemented heuristic.
 func freshOneTimeSlug(name string) string {
-	base, _ := file.SplitProfileName(name)
+	base, _ := profileutil.SplitProfileName(name)
 
 	u := uuid.New()
 	suffix := "-" + hex.EncodeToString(u[:])

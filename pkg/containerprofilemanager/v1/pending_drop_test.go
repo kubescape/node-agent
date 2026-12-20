@@ -278,7 +278,7 @@ func TestReportDroppedEvent_NoOverflowLeavesRegistrationComplete(t *testing.T) {
 // next registration, whose profile is then saved as Partial.
 func TestReportDroppedEvent_EntryInsertedThenAbandonedBetweenLookups(t *testing.T) {
 	t.Setenv("QUEUE_DIR", t.TempDir())
-	cpm, err := NewContainerProfileManager(context.Background(), config.Config{}, nil, nil,
+	cpm, err := NewContainerProfileManager(context.Background(), config.Config{}, nil, nil, nil, nil,
 		&storage.StorageHttpClientMock{}, nil, &seccompmanager.SeccompManagerMock{}, nil, nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(cpm.Close)

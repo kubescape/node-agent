@@ -1,6 +1,7 @@
-// Package httpbuf holds the HTTP capture helpers that do not depend on the
-// eBPF tracers, so that packages built on every platform can use them.
-package httpbuf
+// Package httphelpers holds the HTTP tracer helpers that the profile recorder
+// and the rule adapters use, without the tracers package (and the gadgets it
+// imports). Package tracers re-exports each name.
+package httphelpers
 
 import (
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/utils"
 )
 
+// ConsistentHeaders are the request headers kept in a recorded HTTP endpoint.
 var ConsistentHeaders = []string{
 	"Accept-Encoding",
 	"Accept-Language",
@@ -17,6 +19,7 @@ var ConsistentHeaders = []string{
 	"Upgrade-Insecure-Requests",
 }
 
+// ExtractConsistentHeaders returns the ConsistentHeaders present in headers.
 func ExtractConsistentHeaders(headers http.Header) map[string][]string {
 	result := make(map[string][]string)
 	for _, header := range ConsistentHeaders {
@@ -34,8 +37,9 @@ func ExtractConsistentHeaders(headers http.Header) map[string][]string {
 	return result
 }
 
-// GetValidBuf returns only the valid portion of the BPF event buffer.
-// It uses buf_len set by the gadget to determine the actual data length.
+// GetValidBuf returns the captured bytes of an HTTP event: the buffer cut to
+// its recorded length when that length is set and in range, else the whole
+// buffer.
 func GetValidBuf(event utils.HttpRawEvent) []byte {
 	buf := event.GetBuf()
 	if n := event.GetBufLen(); n > 0 && int(n) <= len(buf) {

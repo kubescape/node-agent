@@ -20,6 +20,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	"github.com/kubescape/node-agent/pkg/otelsetup"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	orasoci "oras.land/oras-go/v2/content/oci"
@@ -305,13 +306,13 @@ func (dt *DNSTracer) eventOperator() operators.DataOperator {
 					// forwarded. Reads inside the subscribe callback are valid
 					// without a copy, and most packets are dropped, so this
 					// removes a DeepCopy per dropped packet.
-					view := &utils.DatasourceEvent{Datasource: d, Data: data, EventType: utils.DnsEventType}
+					view := &datasourceevent.DatasourceEvent{Datasource: d, Data: data, EventType: utils.DnsEventType}
 					forward, ruleOnly, outcome := classifyDNS(view, dt.forwarding)
 					dt.forwarding.count(outcome)
 					if !forward {
 						return nil
 					}
-					dt.callback(&utils.DatasourceEvent{Datasource: d, Data: source.DeepCopy(data), EventType: utils.DnsEventType, RuleOnly: ruleOnly})
+					dt.callback(&datasourceevent.DatasourceEvent{Datasource: d, Data: source.DeepCopy(data), EventType: utils.DnsEventType, RuleOnly: ruleOnly})
 					return nil
 				}, opPriority)
 				if err != nil {

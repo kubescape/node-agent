@@ -6,6 +6,7 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
@@ -50,7 +51,7 @@ func TestReportFileOpenUnresolvedPath(t *testing.T) {
 			require.NoError(t, errno.PutInt32(data, tc.errno))
 			require.NoError(t, dfd.PutInt32(data, utils.AT_FDCWD))
 			require.NoError(t, flags.PutInt32(data, unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_RDONLY))
-			event := &utils.DatasourceEvent{Datasource: ds, Data: data, EventType: utils.OpenEventType, FullPathTracing: true}
+			event := &datasourceevent.DatasourceEvent{Datasource: ds, Data: data, EventType: utils.OpenEventType, FullPathTracing: true}
 			require.Equal(t, tc.wantPath, event.GetPath())
 			require.Equal(t, int64(tc.errno), event.GetError(), "open error_raw carries positive errno, not a negative syscall return")
 

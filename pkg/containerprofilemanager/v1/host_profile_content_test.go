@@ -77,6 +77,8 @@ func TestHostContainerProfile_ContentPopulated(t *testing.T) {
 		context.Background(),
 		cfg,
 		&k8sclient.K8sClientMock{},
+		k8sclient.NewEndpointSliceLister(&k8sclient.K8sClientMock{}),
+		nil,
 		k8sObjectCacheMock,
 		storageClient,
 		&dnsmanager.DNSManagerMock{},

@@ -16,8 +16,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/node-agent/pkg/containerwatcher/v2/tracers/httphelpers"
 	"github.com/kubescape/node-agent/pkg/utils"
-	"github.com/kubescape/node-agent/pkg/utils/httpbuf"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 )
 
@@ -55,7 +55,7 @@ func createUUID() string {
 }
 
 func GetNewEndpoint(event utils.HttpEvent, identifier string) (*v1beta1.HTTPEndpoint, error) {
-	headers := httpbuf.ExtractConsistentHeaders(event.GetRequest().Header)
+	headers := httphelpers.ExtractConsistentHeaders(event.GetRequest().Header)
 	headers["Host"] = []string{event.GetRequest().Host}
 	rawJSON, err := json.Marshal(headers)
 	if err != nil {
