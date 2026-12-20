@@ -7,7 +7,7 @@ TAG?=latest
 IG_HEADERS_SOURCE?=
 
 build:
-	sudo TMPDIR=$$TMPDIR IG_SOURCE_PATH=$(IG_HEADERS_SOURCE) ig image build -t $(IMAGE):$(TAG) .
+	sudo TMPDIR=$$TMPDIR IG_SOURCE_PATH="$(IG_HEADERS_SOURCE)" ig image build -t $(IMAGE):$(TAG) .
 
 build-with-metadata:
 	sudo ig image build -t $(IMAGE):$(TAG) . --update-metadata

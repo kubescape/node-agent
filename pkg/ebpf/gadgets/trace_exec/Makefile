@@ -8,7 +8,7 @@ BUILDER_IMAGE?=ghcr.io/inspektor-gadget/gadget-builder@sha256:1586c58ae4731fb8fb
 IG_HEADERS_SOURCE?=
 
 build:
-	sudo TMPDIR=$$TMPDIR IG_SOURCE_PATH=$(IG_HEADERS_SOURCE) ig image build -t $(IMAGE):$(TAG) . --update-metadata --builder-image $(BUILDER_IMAGE)
+	sudo TMPDIR=$$TMPDIR IG_SOURCE_PATH="$(IG_HEADERS_SOURCE)" ig image build -t $(IMAGE):$(TAG) . --update-metadata --builder-image $(BUILDER_IMAGE)
 
 run:
 	sudo ig run $(IMAGE):$(TAG) --verify-image=false -o jsonpretty

@@ -42,8 +42,9 @@ endif
 PRODUCT_IMAGES_DIR?=$(HOME)/.cache/node-agent/product-images
 PRODUCT_IMAGES_TAR=$(PRODUCT_IMAGES_DIR)/$(IG_PRODUCT_COMMIT).tar
 # The inspektor-gadget checkout at IG_PRODUCT_COMMIT (make ig-checkout). The
-# gadgets are also built in it, see the gadgets target.
-IG_CHECKOUT=$(PRODUCT_IMAGES_DIR)/inspektor-gadget
+# gadgets are also built in it, see the gadgets target. Absolute, because the
+# gadget builds change directory and ig compares it with its working directory.
+IG_CHECKOUT=$(abspath $(PRODUCT_IMAGES_DIR)/inspektor-gadget)
 IG_GADGET_STAGE=$(IG_CHECKOUT)/node-agent-gadgets
 # The v0.57.0 gadget builder, as in the trace_exec and trace_open Makefiles.
 IG_BUILDER_IMAGE?=ghcr.io/inspektor-gadget/gadget-builder@sha256:1586c58ae4731fb8fb12546c031a352db34c0ce334709b9b54e6c648edae76ad
