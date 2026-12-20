@@ -43,8 +43,7 @@ type SandboxSharedProduct struct {
 }
 
 // SandboxSharedProductFrom validates the product keys LoadConfig decoded into
-// Config.SandboxPolicyEngine. Like SandboxSharedQualificationFrom it never
-// re-reads the global viper (main loads clusterData.json through it after
+// Config.SandboxPolicyEngine. It never re-reads the global viper (main loads clusterData.json through it after
 // LoadConfig). Selecting the engine and its image is not configuration: it
 // happens at agent start from the running kernel, on the compiled-in image.
 // Older configurations keep loading: sandboxPolicyEngine "", "full" or
@@ -54,9 +53,9 @@ type SandboxSharedProduct struct {
 func SandboxSharedProductFrom(e SandboxPolicyEngineConfig) (SandboxSharedProduct, error) {
 	c := SandboxSharedProduct{Engine: e.Engine, Images: e.SharedImages, ImageProcRoot: e.SharedImageProcRoot, ImageHostRoot: e.SharedImageHostRoot}
 	if e.SharedProfileFile != "" {
-		// Whatever the engine: a qualification configuration never runs
-		// silently as another engine in a default build.
-		return c, fmt.Errorf("sandboxPolicySharedProfileFile is qualification-only; the product shared engine runs its compiled-in image and profile")
+		// Whatever the engine: a configuration that names its own profile
+		// never runs silently on another profile.
+		return c, fmt.Errorf("sandboxPolicySharedProfileFile is not supported; the product shared engine runs its compiled-in image and profile")
 	}
 	switch c.Engine {
 	case "", SandboxPolicyEngineFull, SandboxPolicyEngineShared:

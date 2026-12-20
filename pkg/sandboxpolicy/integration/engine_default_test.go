@@ -1,5 +1,3 @@
-//go:build !sandbox_shared_qualification
-
 package integration
 
 import (
@@ -288,10 +286,10 @@ func TestDefaultEngineSelectionEdges(t *testing.T) {
 func TestDefaultEngineConfigRefused(t *testing.T) {
 	fakeKernel(t, testBTF, "")
 	for name, engine := range map[string]config.SandboxPolicyEngineConfig{
-		"unknown engine":                   {Engine: "legacy"},
-		"qualification profile":            {Engine: "shared", SharedProfileFile: "/etc/config/sandbox-shared-profile.json"},
-		"qualification profile, no engine": {SharedProfileFile: "/etc/config/sandbox-shared-profile.json"},
-		"relative image host root":         {SharedImageHostRoot: "host"},
+		"unknown engine":           {Engine: "legacy"},
+		"profile file":             {Engine: "shared", SharedProfileFile: "/etc/config/sandbox-shared-profile.json"},
+		"profile file, no engine":  {SharedProfileFile: "/etc/config/sandbox-shared-profile.json"},
+		"relative image host root": {SharedImageHostRoot: "host"},
 	} {
 		if _, err := newFullEngine(context.Background(), nil, nil, nil, ServiceOptions{Engine: engine}, nil); err == nil || strings.Contains(err.Error(), "runtime and trusted") {
 			t.Fatalf("%s: %v", name, err)

@@ -1,5 +1,3 @@
-//go:build !sandbox_shared_qualification
-
 package integration
 
 import (

@@ -5,15 +5,11 @@ package igbackend
 // the binding's single policy through IG and publish it into that slot, Stop
 // removes the binding and Close stops the node.
 //
-// Two starts share this engine:
-//   - the product start (sharedengine_start_product.go, default build):
-//     fullruntime.WithSharedNodeHost, only on a kernel IG's admission
-//     accepts, with the one compiled-in product image. A binding is protected only when
-//     the node is Ready and IG reports the binding protected at the committed
-//     route generation (sharedInstance.Check);
-//   - the qualification start (sharedengine_start_qualification.go, tag
-//     sandbox_shared_qualification): the IG qualification seam. It never
-//     reports Ready: Check always fails with errSharedQualificationOnly.
+// The node starts through the product start (sharedengine_start_product.go):
+// fullruntime.WithSharedNodeHost, only on a kernel IG's admission accepts,
+// with the one compiled-in product image. A binding is protected only when
+// the node is Ready and IG reports the binding protected at the committed
+// route generation (sharedInstance.Check).
 
 import (
 	"bytes"
@@ -94,18 +90,6 @@ func startSharedNodeRetrying(ctx context.Context, config fullruntime.SharedNodeC
 	})
 }
 
-// sharedEngineMode is how the engine's node starts and whether it can ever
-// report a binding protected.
-type sharedEngineMode int
-
-const (
-	// sharedProduct: fullruntime.WithSharedNodeHost; Check requires node
-	// Ready and the binding Protected.
-	sharedProduct sharedEngineMode = iota + 1
-	// sharedQualification: the IG qualification seam; never Ready.
-	sharedQualification
-)
-
 // sharedRetiredScopes bounds the tombstones of retired (cgroup, scope)
 // pairs; sharedUnboundReportInterval rate-limits unbound-cgroup reports.
 // sharedAttachReportInterval rate-limits reports of a node start's
@@ -115,9 +99,6 @@ const (
 	sharedUnboundReportInterval = 10 * time.Second
 	sharedAttachReportInterval  = 10 * time.Second
 )
-
-// errSharedQualificationOnly fails every Check of a qualification engine.
-var errSharedQualificationOnly = fmt.Errorf("shared node engine is qualification-only and never Ready: %w", fullruntime.ErrSharedNativeUnavailable)
 
 // SharedEngineConfig is administrator configuration, never policy input.
 type SharedEngineConfig struct {
@@ -214,7 +195,6 @@ type SharedEngine struct {
 	closed  bool       // under startMu
 	start   func(context.Context) (sharedNode, error)
 	onError func(error)
-	mode    sharedEngineMode
 	profile *fullruntime.SharedProfile // selected image geometry, nil for an unavailable engine
 
 	// nodeMu guards the started node and the start-failure record; it is
@@ -286,8 +266,8 @@ var _ sharedAuditFaultEngine = (*SharedEngine)(nil)
 // Audit fault (deny 1, mode 1, error 1: a would-deny operational error).
 func (e *SharedEngine) decodesSharedAuditFaults() bool { return true }
 
-func newSharedEngine(mode sharedEngineMode, start func(context.Context) (sharedNode, error), onError func(error)) *SharedEngine {
-	e := &SharedEngine{mode: mode, start: start, onError: onError, instances: map[*sharedInstance]struct{}{}, cgroups: map[uint64]*sharedInstance{}, retired: map[retiredScope]struct{}{}, now: time.Now}
+func newSharedEngine(start func(context.Context) (sharedNode, error), onError func(error)) *SharedEngine {
+	e := &SharedEngine{start: start, onError: onError, instances: map[*sharedInstance]struct{}{}, cgroups: map[uint64]*sharedInstance{}, retired: map[retiredScope]struct{}{}, now: time.Now}
 	e.classChange = nodeClassChange{engine: e}
 	return e
 }
@@ -299,9 +279,8 @@ func (e *SharedEngine) report(err error) {
 }
 
 // startNode runs the shared image once through manager, with the verdict
-// datasource subscribed by this engine's router. host selects the IG start:
-// it returns ctx carrying either the product host (WithSharedNodeHost) or
-// the qualification seam for run.
+// datasource subscribed by this engine's router. host returns ctx carrying
+// the product host (WithSharedNodeHost) for run.
 func (e *SharedEngine) startNode(ctx context.Context, manager *instancemanager.Manager, config SharedEngineConfig, host func(context.Context, func(context.Context, gadgetcontext.Option) (func(context.Context) error, <-chan error, error)) context.Context) (sharedNode, error) {
 	handler := ocihandler.New()
 	params := apihelpers.ToParamDescs(handler.GlobalParams()).ToParams()
@@ -1414,8 +1393,7 @@ func (i *sharedInstance) Epochs() map[string]uint64 {
 	return out
 }
 
-// Check confirms the binding's protection. A qualification engine always
-// fails (never Ready before sign-off). A product binding is protected only
+// Check confirms the binding's protection. A binding is protected only
 // if the node is Ready and IG reports the binding protected at the route
 // generation this instance committed (fullruntime.SharedBindingStatus.Protected:
 // attached, published, not WithdrawPending, that generation, no refused
@@ -1437,9 +1415,6 @@ func (i *sharedInstance) attestFenceGeneration(ctx context.Context) (uint64, err
 	i.genMu.Unlock()
 	if fault != nil {
 		fault = fmt.Errorf("shared binding protocol fault: %w", fault)
-	}
-	if i.engine.mode == sharedQualification {
-		return 0, errors.Join(errSharedQualificationOnly, status.Fault, fault)
 	}
 	if err := errors.Join(i.engine.nodeReady(), fault, status.Protected(committed)); err != nil {
 		return 0, err
@@ -1539,8 +1514,6 @@ func (i *sharedInstance) Stop(ctx context.Context) error {
 
 // SharedNodeHealth is one reading of the node's health witnesses.
 type SharedNodeHealth struct {
-	// Qualification: the qualification engine (never Ready).
-	Qualification bool
 	// Unavailable is the product engine's refusal at agent start (wraps
 	// fullruntime.ErrSharedNativeUnavailable); nothing was started.
 	Unavailable error
@@ -1555,7 +1528,7 @@ type SharedNodeHealth struct {
 	BindingFaults                  error
 	Started                        bool
 	Ready, FailClosedErr, FactsErr error
-	// Degraded is the node's Degraded conditions (product only).
+	// Degraded is the node's Degraded conditions.
 	Degraded    error
 	CountersErr error
 	FailClosed  fullruntime.SharedFailClosedHealth
@@ -1572,23 +1545,17 @@ type SharedNodeHealth struct {
 // Health reads the node's witnesses without starting it and never waits on a
 // start in progress.
 func (e *SharedEngine) Health() SharedNodeHealth {
-	qualification := e.mode == sharedQualification
 	e.nodeMu.Lock()
 	node, startErr, attachErr := e.node, e.startErr, e.attachErr
 	e.nodeMu.Unlock()
 	if node == nil {
-		return SharedNodeHealth{Qualification: qualification, Unavailable: e.unavailable, StartErr: startErr, AttachRefusal: attachErr}
+		return SharedNodeHealth{Unavailable: e.unavailable, StartErr: startErr, AttachRefusal: attachErr}
 	}
-	h := SharedNodeHealth{Qualification: qualification, Started: true, Ready: node.Ready(), BindingFaults: e.bindingFaults()}
-	if !qualification {
-		h.Degraded = node.Degraded()
-	}
+	h := SharedNodeHealth{Started: true, Ready: node.Ready(), BindingFaults: e.bindingFaults(), Degraded: node.Degraded()}
 	h.FailClosed, h.FailClosedErr = node.FailClosedHealth()
 	h.Facts, h.FactsErr = node.FactHealth()
 	h.Counters, h.CountersErr = node.KernelEventCounters()
-	if !qualification {
-		h.HeldLeakDetails, h.HeldUnreapedDetails = e.heldLeakDetails(node)
-	}
+	h.HeldLeakDetails, h.HeldUnreapedDetails = e.heldLeakDetails(node)
 	return h
 }
 
@@ -1696,8 +1663,7 @@ func (e *SharedEngine) bindingFaults() error {
 // (SharedNodeNotStarted, or any controller Ready=False reason, such as a
 // binding refused before the node started)
 // and a node whose Ready fails, or whose fail-closed witness is NotReady or
-// unknown, is False (SharedNodeNotReady). A qualification node is otherwise
-// False (QualificationOnly). A Ready product node never raises Ready: the
+// unknown, is False (SharedNodeNotReady). A Ready node never raises Ready: the
 // controller's Ready condition (True only when every binding's Check passed)
 // is kept, and absent one Ready is False (ReadyUnreported).
 //
@@ -1713,7 +1679,7 @@ func (e *SharedEngine) bindingFaults() error {
 // count that IG cannot read), a binding's latched protocol fault
 // (BindingProtocolFault) and unavailable witnesses.
 func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedGeneration int64, now metav1.Time) {
-	ready := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "QualificationOnly", ObservedGeneration: observedGeneration, LastTransitionTime: now}
+	ready := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "ReadyUnreported", ObservedGeneration: observedGeneration, LastTransitionTime: now}
 	degraded := metav1.Condition{Type: "Degraded", Status: metav1.ConditionFalse, Reason: "Healthy", ObservedGeneration: observedGeneration, LastTransitionTime: now}
 	var notReady, details []string
 	reasons := map[string]struct{}{}
@@ -1748,7 +1714,7 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 			}
 		}
 	default:
-		if !h.Qualification && h.Ready != nil {
+		if h.Ready != nil {
 			notReady = append(notReady, "node: "+h.Ready.Error())
 		}
 		if h.FailClosedErr != nil {
@@ -1756,10 +1722,6 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		} else if h.FailClosed.State == fullruntime.SharedFailClosedUnknown || h.FailClosed.State == fullruntime.SharedFailClosedNotReady {
 			notReady = append(notReady, "fail-closed rate "+h.FailClosed.State.String())
 		}
-		if h.Qualification && errors.Is(h.Ready, fullruntime.ErrSharedFailClosedNotReady) {
-			notReady = append(notReady, "node fail-closed NotReady")
-		}
-		// A qualification node reports its Degraded inputs through Ready.
 		conditions := errors.Join(h.Ready, h.Degraded)
 		if h.FailClosedErr == nil && h.FailClosed.State == fullruntime.SharedFailClosedDegraded || errors.Is(conditions, fullruntime.ErrSharedFailClosedDegraded) {
 			reasons["FailClosedDegraded"] = struct{}{}
@@ -1840,7 +1802,7 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		switch {
 		case len(notReady) != 0:
 			ready.Reason = "SharedNodeNotReady"
-		case !h.Qualification:
+		default:
 			ready.Reason, ready.Message = "ReadyUnreported", "no binding readiness reported"
 			for _, c := range status.Conditions {
 				if c.Type == "Ready" {
@@ -1848,9 +1810,7 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 				}
 			}
 		}
-		if h.Qualification {
-			ready.Message = strings.Join(append(append([]string{errSharedQualificationOnly.Error()}, notReady...), details...), "; ")
-		} else if len(notReady) != 0 {
+		if len(notReady) != 0 {
 			ready.Message = strings.Join(append(notReady, details...), "; ")
 		}
 		if len(reasons) != 0 {

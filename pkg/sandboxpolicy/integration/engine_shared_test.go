@@ -51,14 +51,9 @@ func TestEngineStatusWriterAppliesSharedHealth(t *testing.T) {
 		}
 		return conditions, report
 	}
-	// Qualification: Ready stays False; loss is Degraded.
-	conditions, _ := write(igbackend.SharedNodeHealth{Qualification: true, Started: true, Ready: fmt.Errorf("loss: %w", fullruntime.ErrSharedVerdictEventLoss), FailClosed: fullruntime.SharedFailClosedHealth{State: fullruntime.SharedFailClosedHealthy}})
-	if ready, degraded := conditions["Ready"], conditions["Degraded"]; ready.Status != metav1.ConditionFalse || ready.ObservedGeneration != 4 || degraded.Status != metav1.ConditionTrue || degraded.Reason != "VerdictEventLoss" {
-		t.Fatalf("qualification conditions %+v", conditions)
-	}
-	// Product: a Ready node keeps the controller's Ready; loss is Degraded only.
+	// A Ready node keeps the controller's Ready; loss is Degraded only.
 	product := igbackend.SharedNodeHealth{Started: true, Degraded: fmt.Errorf("loss: %w", fullruntime.ErrSharedVerdictEventLoss), FailClosed: fullruntime.SharedFailClosedHealth{State: fullruntime.SharedFailClosedHealthy}}
-	conditions, _ = write(product)
+	conditions, _ := write(product)
 	if ready, degraded := conditions["Ready"], conditions["Degraded"]; ready.Status != metav1.ConditionTrue || ready.Reason != "Reconciled" || degraded.Status != metav1.ConditionTrue || degraded.Reason != "VerdictEventLoss" {
 		t.Fatalf("product conditions %+v", conditions)
 	}
