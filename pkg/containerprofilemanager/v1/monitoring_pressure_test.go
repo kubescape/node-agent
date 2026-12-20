@@ -11,7 +11,9 @@ import (
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/types"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/node-agent/pkg/config"
+	"github.com/kubescape/node-agent/pkg/containerprofilemanager/iginventory"
 	"github.com/kubescape/node-agent/pkg/hostidentity"
+	"github.com/kubescape/node-agent/pkg/k8sclient"
 	"github.com/kubescape/node-agent/pkg/objectcache"
 	"github.com/kubescape/node-agent/pkg/seccompmanager"
 	"github.com/kubescape/node-agent/pkg/storage"
@@ -38,15 +40,16 @@ func (i *pressureInventory) GetPodByIp(ip string) *common.SlimPod {
 func TestPressureFlushDoesNotReprocessDeferredBacklog(t *testing.T) {
 	t.Setenv("QUEUE_DIR", t.TempDir())
 	sink := &storage.StorageHttpClientMock{}
-	cpm, err := NewContainerProfileManager(context.Background(), config.Config{UpdateDataPeriod: time.Hour, MaxTsProfileSize: 10 * 1024 * 1024}, nil, nil,
+	cpm, err := NewContainerProfileManager(context.Background(), config.Config{UpdateDataPeriod: time.Hour, MaxTsProfileSize: 10 * 1024 * 1024}, nil, nil, nil, nil,
 		sink, nil, &seccompmanager.SeccompManagerMock{}, nil, nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(cpm.Close)
 	inventory := &pressureInventory{mockK8sInventory: newMockK8sInventory()}
-	cpm.k8sInventory = inventory
+	cpm.k8sInventory = iginventory.New(inventory)
 	client := &servicePortTestClient{service: newServiceWorkload("api", nil,
 		map[string]any{"port": 443, "targetPort": 8080, "protocol": "TCP"}), kubeClient: fake.NewClientset()}
 	cpm.k8sClient = client
+	cpm.endpointSlices = k8sclient.NewEndpointSliceLister(client)
 	inventory.svcsByIP["10.60.3.1"] = &common.SlimService{SlimObjectMeta: common.SlimObjectMeta{Name: "api", Namespace: "peer"}}
 	watched := hostidentity.BuildHostWatchedContainerData("node-1")
 	watched.SyncChannel = make(chan error, 8)

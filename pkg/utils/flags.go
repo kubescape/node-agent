@@ -51,7 +51,9 @@ var flagMap = []struct {
 	{O_CLOEXEC, "O_CLOEXEC"},
 }
 
-func decodeOpenFlags(flags int32) []string {
+// DecodeOpenFlags returns the names of the open(2) flags set in flags, the
+// access mode first.
+func DecodeOpenFlags(flags int32) []string {
 	// Pre-allocate a slice with a reasonable capacity to avoid reallocations.
 	// The number of set bits gives an exact count.
 	capacity := bits.OnesCount32(uint32(flags))

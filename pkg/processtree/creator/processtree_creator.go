@@ -514,7 +514,10 @@ func (pt *processTreeCreatorImpl) handleProcfsEvent(event conversion.ProcessEven
 	if event.Comm != "" {
 		proc.Comm = event.Comm
 	}
-	if event.Pcomm != "" {
+	// The scan's Pcomm names the parent it read. Apply it only when that
+	// parent was kept, as the exec path does: UpdatePPID refuses a parent
+	// outside the container, and the node must not then name it.
+	if event.Pcomm != "" && (event.PPID == 0 || event.PPID == proc.PPID) {
 		proc.Pcomm = event.Pcomm
 	}
 	if event.Cmdline != "" {

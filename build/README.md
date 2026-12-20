@@ -132,6 +132,13 @@ make -C ./pkg/ebpf/gadgets/exec build IMAGE=exec TAG=latest
 
 The gadgets are packaged into `tracers.tar` and loaded at runtime.
 
+`make gadgets` builds the gadgets with the headers of the IG commit pinned in
+`go.mod`: it checks that commit out under `PRODUCT_IMAGES_DIR` (target
+`ig-checkout`, needs git) and builds the gadgets inside the checkout. A gadget
+built on its own with `make -C ./pkg/ebpf/gadgets/<name> build` gets the
+headers of the builder image instead, which is fine for a compile check only.
+See `docs/features/inspektor-gadget-fork.md`.
+
 `make gadgets` also rebuilds the enforce_exec shared product images from the
 IG commit pinned in `go.mod` (target `product-images`: a git checkout under
 `PRODUCT_IMAGES_DIR`, default `~/.cache/node-agent/product-images`, built in

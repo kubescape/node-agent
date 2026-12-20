@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/cenkalti/backoff/v5"
-	"github.com/kubescape/storage/pkg/registry/file"
+	"github.com/kubescape/storage/pkg/registry/file/profileutil"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
@@ -23,7 +23,7 @@ const (
 	failureSplit
 )
 
-// classifyFailure maps an error returned by storage.ProfileCreator onto the queue's reaction.
+// classifyFailure maps an error returned by profileclient.ProfileCreator onto the queue's reaction.
 //
 // For failureTerminal it returns a sentinel or the permanent rejection to ErrorCallback, so that
 // ContainerProfileManager.handleSaveProfileError can end learning with the right status.
@@ -49,12 +49,12 @@ func classifyFailure(err error) (failureKind, error) {
 		return failureRetryable, nil
 	}
 
-	if matchesSentinel(err, file.ObjectTooLargeError) {
-		return failureTerminal, file.ObjectTooLargeError
+	if matchesSentinel(err, profileutil.ErrObjectTooLarge) {
+		return failureTerminal, profileutil.ErrObjectTooLarge
 	}
 
-	if matchesSentinel(err, file.ObjectCompletedError) {
-		return failureTerminal, file.ObjectCompletedError
+	if matchesSentinel(err, profileutil.ErrObjectCompleted) {
+		return failureTerminal, profileutil.ErrObjectCompleted
 	}
 
 	// A bare 413 is a transport rejection of one delta, not a verdict on the aggregate, so

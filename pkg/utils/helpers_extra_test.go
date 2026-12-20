@@ -44,16 +44,16 @@ func TestDecodeOpenFlags(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, decodeOpenFlags(tt.flags))
+			assert.Equal(t, tt.want, DecodeOpenFlags(tt.flags))
 		})
 	}
 }
 
 func TestParseStringToMap(t *testing.T) {
-	assert.Empty(t, parseStringToMap(""))
-	assert.Empty(t, parseStringToMap("   ,  , "))
+	assert.Empty(t, ParseStringToMap(""))
+	assert.Empty(t, ParseStringToMap("   ,  , "))
 
-	got := parseStringToMap("app=nginx, env = prod , mal-formed, key=val=extra, ")
+	got := ParseStringToMap("app=nginx, env = prod , mal-formed, key=val=extra, ")
 	assert.Equal(t, map[string]string{
 		"app": "nginx",
 		"env": "prod",

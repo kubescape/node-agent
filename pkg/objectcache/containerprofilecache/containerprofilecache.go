@@ -19,7 +19,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/objectcache"
 	"github.com/kubescape/node-agent/pkg/objectcache/callstackcache"
 	"github.com/kubescape/node-agent/pkg/resourcelocks"
-	"github.com/kubescape/node-agent/pkg/storage"
+	"github.com/kubescape/node-agent/pkg/storage/profileclient"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	corev1 "k8s.io/api/core/v1"
@@ -128,7 +128,7 @@ type ContainerProfileCacheImpl struct {
 	pending        maps.SafeMap[string, *pendingContainer]
 	containerLocks *resourcelocks.ResourceLocks
 	pendingAdds    utils.PendingAdds
-	storageClient  storage.ProfileClient
+	storageClient  profileclient.ProfileClient
 	k8sObjectCache objectcache.K8sObjectCache
 	metricsManager metricsmanager.MetricsManager
 
@@ -169,7 +169,7 @@ type ContainerProfileCacheImpl struct {
 // NewContainerProfileCache creates a new ContainerProfileCacheImpl.
 // metricsManager may be nil; internally we substitute a no-op so call sites
 // don't need nil checks.
-func NewContainerProfileCache(cfg config.Config, storageClient storage.ProfileClient, k8sObjectCache objectcache.K8sObjectCache, metricsManager metricsmanager.MetricsManager) *ContainerProfileCacheImpl {
+func NewContainerProfileCache(cfg config.Config, storageClient profileclient.ProfileClient, k8sObjectCache objectcache.K8sObjectCache, metricsManager metricsmanager.MetricsManager) *ContainerProfileCacheImpl {
 	reconcileEvery := utils.AddJitter(cfg.ProfilesCacheRefreshRate, 10)
 	if cfg.ProfilesCacheRefreshRate <= 0 {
 		reconcileEvery = defaultReconcileInterval

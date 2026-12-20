@@ -7,7 +7,8 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 )
 
-func parseStringToMap(s string) map[string]string {
+// ParseStringToMap parses "k1=v1,k2=v2" into a map, skipping malformed pairs.
+func ParseStringToMap(s string) map[string]string {
 	pairs := strings.Split(s, ",")
 	result := make(map[string]string, len(pairs)/2)
 

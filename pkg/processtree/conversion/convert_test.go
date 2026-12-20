@@ -71,3 +71,29 @@ func TestConvertEvent_ExecForkExitAndUnsupported(t *testing.T) {
 	_, err = ConvertEvent(utils.OpenEventType, ev)
 	assert.Error(t, err)
 }
+
+func TestIsThreadEvent(t *testing.T) {
+	const pid, tid = uint32(100), uint32(107)
+	pack := func(pid, tid uint32) uint64 { return uint64(pid)<<32 | uint64(tid) }
+	tests := []struct {
+		name      string
+		eventType utils.EventType
+		pid64     uint64
+		want      bool
+	}{
+		{"exit of a secondary thread", utils.ExitEventType, pack(pid, tid), true},
+		{"exit of the main thread", utils.ExitEventType, pack(pid, pid), false},
+		{"exit without a thread id", utils.ExitEventType, 0, false},
+		{"start of a thread", utils.ForkEventType, pack(pid, tid), true},
+		{"start of a process", utils.ForkEventType, pack(pid, pid), false},
+		{"exec is never a thread event", utils.ExecveEventType, pack(pid, tid), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			event := &utils.StructEvent{EventType: tt.eventType, Pid: pid, PID64: tt.pid64}
+			if got := IsThreadEvent(tt.eventType, event); got != tt.want {
+				t.Errorf("IsThreadEvent() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

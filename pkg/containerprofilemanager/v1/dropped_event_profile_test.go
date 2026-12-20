@@ -20,7 +20,7 @@ import (
 func TestReportDroppedEvent_MarksOnlyAffectedProfilePartial(t *testing.T) {
 	t.Setenv("QUEUE_DIR", t.TempDir())
 	sink := &storage.StorageHttpClientMock{}
-	cpm, err := NewContainerProfileManager(context.Background(), config.Config{}, nil, nil,
+	cpm, err := NewContainerProfileManager(context.Background(), config.Config{}, nil, nil, nil, nil,
 		sink, nil, &seccompmanager.SeccompManagerMock{}, nil, nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(cpm.Close)
