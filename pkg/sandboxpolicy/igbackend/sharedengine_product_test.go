@@ -36,7 +36,7 @@ const testKernelBTF = "111111111111111111111111111111111111111111111111111111111
 // newProductFixture is a product engine whose fake receipts are attached.
 func newProductFixture(t *testing.T) *sharedFixture {
 	t.Helper()
-	f := newEngineFixture(t, sharedProduct)
+	f := newEngineFixture(t)
 	f.node.onBind = func(s *fakeSharedSession) {
 		s.status = func(st *fullruntime.SharedBindingStatus) { st.Attached = true }
 	}
@@ -114,7 +114,7 @@ func TestSharedProductCheckContract(t *testing.T) {
 }
 
 func TestSharedProductCheckRequiresStartedNode(t *testing.T) {
-	e := newSharedEngine(sharedProduct, nil, nil)
+	e := newSharedEngine(nil, nil)
 	if err := e.nodeReady(); !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) {
 		t.Fatalf("unstarted node ready: %v", err)
 	}
@@ -251,7 +251,7 @@ func TestApplySharedNodeHealthProduct(t *testing.T) {
 // was stalled, and only those whose refusal counts are readable.
 func TestSharedEngineHealthStalledBindings(t *testing.T) {
 	node := &fakeSharedNode{}
-	e := newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) { return node, nil }, nil)
+	e := newSharedEngine(func(context.Context) (sharedNode, error) { return node, nil }, nil)
 	if _, err := e.ensureNode(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +316,7 @@ func TestSharedEngineHealthKeepsStallAttribution(t *testing.T) {
 		}
 		f := &fixture{node: node, at: new(time.Time), state: map[*sharedInstance]*binding{}}
 		*f.at = t0
-		f.e = newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) { return node, nil }, nil)
+		f.e = newSharedEngine(func(context.Context) (sharedNode, error) { return node, nil }, nil)
 		f.e.now = func() time.Time { return *f.at }
 		if _, err := f.e.ensureNode(context.Background()); err != nil {
 			t.Fatal(err)
@@ -559,19 +559,12 @@ func TestSharedEngineHealthKeepsStallAttribution(t *testing.T) {
 func TestSharedEngineHealthReadsProductDegraded(t *testing.T) {
 	node := &fakeSharedNode{degraded: fullruntime.ErrSharedImageLedger}
 	start := func(context.Context) (sharedNode, error) { return node, nil }
-	e := newSharedEngine(sharedProduct, start, nil)
+	e := newSharedEngine(start, nil)
 	if _, err := e.ensureNode(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if h := e.Health(); h.Qualification || h.Ready != nil || !errors.Is(h.Degraded, fullruntime.ErrSharedImageLedger) {
+	if h := e.Health(); h.Ready != nil || !errors.Is(h.Degraded, fullruntime.ErrSharedImageLedger) {
 		t.Fatalf("health %+v", h)
-	}
-	e = newSharedEngine(sharedQualification, start, nil)
-	if _, err := e.ensureNode(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if h := e.Health(); !h.Qualification || h.Degraded != nil {
-		t.Fatalf("qualification health %+v", h)
 	}
 }
 
@@ -873,7 +866,7 @@ func TestSharedProductEngineSelection(t *testing.T) {
 				t.Fatal(err)
 			}
 			h := e.Health()
-			if h.Started || h.Qualification || !errors.Is(h.Unavailable, fullruntime.ErrSharedNativeUnavailable) || !strings.Contains(h.Unavailable.Error(), tc.want) {
+			if h.Started || !errors.Is(h.Unavailable, fullruntime.ErrSharedNativeUnavailable) || !strings.Contains(h.Unavailable.Error(), tc.want) {
 				t.Fatalf("health %+v", h)
 			}
 			if tc.name == "manifest digest mismatch" && !errors.Is(h.Unavailable, ErrSharedManifestMismatch) {
@@ -893,7 +886,7 @@ func TestSharedProductEngineSelection(t *testing.T) {
 		})
 	}
 	e, err := NewSharedProductEngine(ctx, local.New(), config, nil)
-	if err != nil || e.unavailable != nil || e.start == nil || e.mode != sharedProduct {
+	if err != nil || e.unavailable != nil || e.start == nil {
 		t.Fatalf("selected engine %+v %v", e, err)
 	}
 	// The start runs IG's gate again: a kernel refused (or malformed) after
@@ -934,7 +927,7 @@ func TestNewUnavailableSharedEngine(t *testing.T) {
 			var reported []error
 			e := NewUnavailableSharedEngine(tc.reason, func(err error) { reported = append(reported, err) })
 			h := e.Health()
-			if h.Started || h.Qualification || !errors.Is(h.Unavailable, fullruntime.ErrSharedNativeUnavailable) || !errors.Is(h.Unavailable, tc.reason) || len(reported) != 1 {
+			if h.Started || !errors.Is(h.Unavailable, fullruntime.ErrSharedNativeUnavailable) || !errors.Is(h.Unavailable, tc.reason) || len(reported) != 1 {
 				t.Fatalf("health %+v reported %v", h, reported)
 			}
 			if _, err := e.ensureNode(context.Background()); !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) {
@@ -1039,7 +1032,7 @@ func TestSharedProductLatchesCommitFaults(t *testing.T) {
 func TestSharedEngineHealthDuringStart(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	node := &fakeSharedNode{}
-	e := newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) {
+	e := newSharedEngine(func(context.Context) (sharedNode, error) {
 		close(entered)
 		<-release
 		return node, nil
@@ -1078,7 +1071,7 @@ func TestSharedEngineStartFailureBackoff(t *testing.T) {
 	clock := time.Unix(1000, 0)
 	starts, startErr := 0, errors.New("collection refused")
 	node := &fakeSharedNode{}
-	e := newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) {
+	e := newSharedEngine(func(context.Context) (sharedNode, error) {
 		starts++
 		if startErr != nil {
 			return nil, startErr

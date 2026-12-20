@@ -1,4 +1,4 @@
-//go:build linux && privilege_kernel && enforce_exec_shared_qualification
+//go:build linux && privilege_kernel && exec_coexist_kernel
 
 // Copyright 2026 The Kubescape Authors
 // SPDX-License-Identifier: Apache-2.0
@@ -6,17 +6,18 @@
 package runtime
 
 // TestTaskAllocWithSharedExec runs this gadget next to enforce_exec's real
-// shared node (IG's product object, started through IG's qualification seam)
-// on one cgroup. Both own task_alloc: the shared node allocates TASK state
+// shared node (IG's product image, started through IG's product start,
+// fullruntime.WithSharedNodeHost) on one cgroup. Both own task_alloc: the shared node allocates TASK state
 // for a child (its birth park), and the kernel calls task_free when a later
 // task_alloc program refuses the fork. Requires root and a kernel IG's
 // admission accepts (fullruntime.AdmitKernel: amd64, BPF LSM, ftrace, no
-// livepatch); the node starts through IG's probed-kernel admission
-// (fullruntime.SharedProbedKernelEnv, set by the test):
+// livepatch); StartNode runs IG's product kernel gate
+// (fullruntime.SharedProductKernel) again:
 //
 //	PRIVILEGE_KERNEL_TEST=1, PRIVILEGE_IMAGE_ARCHIVE, PRIVILEGE_IMAGE  as in runtime_kernel_test.go
-//	PRIVILEGE_EXEC_OBJECT       IG's CO-RE product object (g19pkg128.bpf.o, from
-//	                            `make enforce-exec-product-objects` at the pinned IG commit)
+//	PRIVILEGE_EXEC_OBJECTS      the output directory of IG's
+//	                            `make enforce-exec-product-objects` at the pinned IG commit
+//	                            (amd64/ and arm64/, each with the pinned g19pkg128.bpf.o)
 //	PRIVILEGE_EXEC_CGROUP_ROOT  an empty parent cgroup under /sys/fs/cgroup, one level deep;
 //	                            the test creates and removes its children
 //
@@ -58,14 +59,8 @@ import (
 	privpolicy "github.com/kubescape/node-agent/pkg/ebpf/gadgets/enforce_privilege/policy"
 )
 
-// execProfile is the geometry of the product object g19pkg128 (q(128,32)).
-var execProfile = fullruntime.SharedProfile{
-	Version: 1, CandidateBytes: 1 << 20, Bindings: 2, PolicySlots: [4]uint64{4, 0, 0, 0},
-	Tasks: 256, Scratch: 64, InodeFacts: 2, AcceptedUIDs: 8, Images: 256,
-	CompileBytes: 8 << 20, CompileConcurrency: 2, TelemetryBytes: 4096, RolloutBytes: 4096, PossibleCPUs: 64,
-	PerBinding:     fullruntime.SharedQuota{Tasks: 128, Scratch: 32, InodeFacts: 1, AcceptedUIDs: 4, Images: 128},
-	ExitTombstones: 8192,
-}
+// execProduct is the pinned product image profile the test builds.
+const execProduct = "g19pkg128"
 
 // cloneHelper forks once with raw clone(2), with CLONE_NEWNS when its
 // argument is "newns". It exits with the clone errno, 0 when the child ran.
@@ -115,9 +110,9 @@ func TestTaskAllocWithSharedExec(t *testing.T) {
 	if os.Getenv("PRIVILEGE_KERNEL_TEST") != "1" {
 		t.Skip("explicit disposable kernel fixture opt-in required")
 	}
-	object, root := os.Getenv("PRIVILEGE_EXEC_OBJECT"), os.Getenv("PRIVILEGE_EXEC_CGROUP_ROOT")
-	if object == "" || root == "" {
-		t.Skip("set PRIVILEGE_EXEC_OBJECT and PRIVILEGE_EXEC_CGROUP_ROOT")
+	objects, root := os.Getenv("PRIVILEGE_EXEC_OBJECTS"), os.Getenv("PRIVILEGE_EXEC_CGROUP_ROOT")
+	if objects == "" || root == "" {
+		t.Skip("set PRIVILEGE_EXEC_OBJECTS and PRIVILEGE_EXEC_CGROUP_ROOT")
 	}
 	if _, err := fullruntime.AdmitKernel(); err != nil {
 		t.Skipf("kernel refused by IG's admission: %v", err)
@@ -145,7 +140,7 @@ func TestTaskAllocWithSharedExec(t *testing.T) {
 					}
 					leaf++
 					t.Run(name, func(t *testing.T) {
-						c := coexistCase{object: object, cgroup: filepath.Join(root, fmt.Sprintf("leaf-%d", leaf)), helper: helper,
+						c := coexistCase{objects: objects, cgroup: filepath.Join(root, fmt.Sprintf("leaf-%d", leaf)), helper: helper,
 							execMode: execMode, privMode: privMode, privilegeFirst: privilegeFirst}
 						ran[privilegeFirst] = c.run(t)
 					})
@@ -171,10 +166,10 @@ func TestTaskAllocWithSharedExec(t *testing.T) {
 }
 
 type coexistCase struct {
-	object, cgroup, helper string
-	execMode               fullpolicy.Mode
-	privMode               string
-	privilegeFirst         bool
+	objects, cgroup, helper string
+	execMode                fullpolicy.Mode
+	privMode                string
+	privilegeFirst          bool
 }
 
 // run returns whether the shared node parked and built a TASK for the
@@ -210,7 +205,7 @@ func (c coexistCase) run(t *testing.T) bool {
 	if c.privilegeFirst {
 		startPrivilege()
 	}
-	n := startSharedExec(t, ctx, c.object)
+	n := startSharedExec(t, ctx, c.objects)
 	init := startPipeInit(t, c.cgroup)
 	session, err := n.node.Bind(ctx, fullruntime.SharedBindingConfig{CgroupID: st.Ino, InitHostPID: uint32(init.cmd.Process.Pid), Acquire: init.acquire})
 	if err != nil {
@@ -329,19 +324,25 @@ type sharedExec struct {
 	gc   operators.GadgetContext
 }
 
-// startSharedExec starts the shared node from the product object, as IG's
-// qualification start does (fullruntime.BuildSharedCandidateImage).
-func startSharedExec(t *testing.T, ctx context.Context, object string) *sharedExec {
+// startSharedExec builds the pinned product image from the product objects
+// (fullruntime.BuildSharedProductImage) and starts the shared node from it
+// through IG's product start, as the agent does.
+func startSharedExec(t *testing.T, ctx context.Context, objects string) *sharedExec {
 	t.Helper()
-	elf, err := os.ReadFile(object)
-	if err != nil {
-		t.Fatal(err)
+	elfs := map[string][]byte{}
+	for _, arch := range []string{"amd64", "arm64"} {
+		elf, err := os.ReadFile(filepath.Join(objects, arch, execProduct+".bpf.o"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		elfs[arch] = elf
 	}
 	store := memory.New()
-	image, err := fullruntime.BuildSharedCandidateImage(ctx, store, elf, fullruntime.KernelMatrixEntry{Profile: execProfile})
+	pin, err := fullruntime.BuildSharedProductImage(ctx, store, elfs, execProduct)
 	if err != nil {
 		t.Fatal(err)
 	}
+	image := pin.Image
 	rt := local.New()
 	if err := rt.Init(nil); err != nil {
 		t.Fatal(err)
@@ -381,8 +382,8 @@ func startSharedExec(t *testing.T, ctx context.Context, object string) *sharedEx
 		}
 		return stop, done, err
 	}
-	node, err := fullruntime.StartNode(fullruntime.WithSharedNodeQualification(ctx, fullruntime.SharedNodeQualification{Run: run}),
-		fullruntime.SharedNodeConfig{Profile: execProfile, ABI3Development: true, Image: image, FailClosedPollInterval: 200 * time.Millisecond})
+	node, err := fullruntime.StartNode(fullruntime.WithSharedNodeHost(ctx, fullruntime.SharedNodeHost{Run: run}),
+		fullruntime.SharedNodeConfig{Profile: pin.SharedProfile, ABI3Development: true, Image: image, FailClosedPollInterval: 200 * time.Millisecond})
 	if err != nil {
 		t.Fatalf("StartNode: %v", err)
 	}
@@ -556,9 +557,9 @@ func TestExecRefusalWithSharedExec(t *testing.T) {
 	if os.Getenv("PRIVILEGE_KERNEL_TEST") != "1" {
 		t.Skip("explicit disposable kernel fixture opt-in required")
 	}
-	object, root := os.Getenv("PRIVILEGE_EXEC_OBJECT"), os.Getenv("PRIVILEGE_EXEC_CGROUP_ROOT")
-	if object == "" || root == "" {
-		t.Skip("set PRIVILEGE_EXEC_OBJECT and PRIVILEGE_EXEC_CGROUP_ROOT")
+	objects, root := os.Getenv("PRIVILEGE_EXEC_OBJECTS"), os.Getenv("PRIVILEGE_EXEC_CGROUP_ROOT")
+	if objects == "" || root == "" {
+		t.Skip("set PRIVILEGE_EXEC_OBJECTS and PRIVILEGE_EXEC_CGROUP_ROOT")
 	}
 	if _, err := fullruntime.AdmitKernel(); err != nil {
 		t.Skipf("kernel refused by IG's admission: %v", err)
@@ -586,12 +587,12 @@ func TestExecRefusalWithSharedExec(t *testing.T) {
 			name = "privilege attached first"
 		}
 		t.Run(name, func(t *testing.T) {
-			execRefusalRound(t, object, filepath.Join(root, fmt.Sprintf("exec-refusal-%d", i)), helper, privilegeFirst)
+			execRefusalRound(t, objects, filepath.Join(root, fmt.Sprintf("exec-refusal-%d", i)), helper, privilegeFirst)
 		})
 	}
 }
 
-func execRefusalRound(t *testing.T, object, cgroup, helper string, privilegeFirst bool) {
+func execRefusalRound(t *testing.T, objects, cgroup, helper string, privilegeFirst bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	t.Cleanup(cancel)
 	cleanPins(t)
@@ -616,7 +617,7 @@ func execRefusalRound(t *testing.T, object, cgroup, helper string, privilegeFirs
 	if privilegeFirst {
 		f.start(t, "privilege-exec-refusal", compiled, map[string]string{"arming-fail-exec-marks": "1"})
 	}
-	n := startSharedExec(t, ctx, object)
+	n := startSharedExec(t, ctx, objects)
 	// The init starts before the privilege binding: its own exec needs a
 	// mark, which this gadget would refuse.
 	init := startPipeInit(t, cgroup)
