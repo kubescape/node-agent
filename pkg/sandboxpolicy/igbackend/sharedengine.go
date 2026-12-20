@@ -238,13 +238,14 @@ type SharedEngine struct {
 	attachSuppressed uint64
 
 	// stallMu guards the node's stall attribution memory (Health):
-	// stallPrev names the bindings reported stalled at the last Health, and
-	// stallLost is when one of them was last found gone or unreadable. Its
-	// stalled refusals stay in the node QUOTA window until the window starts
-	// after stallLost, so the node keeps ExecReaperStalled until then.
+	// stallPrev holds the binding instances (ScopeCookie, one per container
+	// lifetime) reported stalled at the last Health, and stallLeft is when one
+	// of them was last found no longer stalled (gone, unreadable, or clear).
+	// Its stalled refusals stay in the node QUOTA window until the window
+	// starts after stallLeft, so the node keeps ExecReaperStalled until then.
 	stallMu   sync.Mutex
-	stallPrev map[string]struct{}
-	stallLost time.Time
+	stallPrev map[uint64]struct{}
+	stallLeft time.Time
 
 	// classChange is IG's live class-change surface (sharedClassChange);
 	// set at construction.
@@ -1582,10 +1583,11 @@ type SharedNodeHealth struct {
 	// StalledActive): the stall may be the cause (ExecReaperStalled), so the
 	// node QUOTA count is then not called the containers' own limit.
 	StalledBindings []string
-	// StalledLost: a binding reported stalled has since gone or its counts
-	// became unreadable, and its refusals may still be in the node QUOTA
-	// window: the count is still not called the containers' own limit.
-	StalledLost bool
+	// StalledEarlier: a binding reported stalled has since gone, turned
+	// unreadable or cleared, and its stalled refusals may still be in the
+	// node QUOTA window: the count is still not called the containers' own
+	// limit.
+	StalledEarlier bool
 }
 
 // Health reads the node's witnesses without starting it and never waits on a
@@ -1607,42 +1609,42 @@ func (e *SharedEngine) Health() SharedNodeHealth {
 	h.Counters, h.CountersErr = node.KernelEventCounters()
 	if !qualification {
 		h.HeldLeakDetails, h.HeldUnreapedDetails = e.heldLeakDetails(node)
-		var clear []string
-		h.StalledBindings, clear = e.stalledBindings()
-		h.StalledLost = e.stallLostHeld(h.StalledBindings, clear, h.FailClosed, h.FailClosedErr)
+		var scopes []uint64
+		h.StalledBindings, scopes = e.stalledBindings()
+		h.StalledEarlier = e.stallEarlierHeld(scopes, h.FailClosed, h.FailClosedErr)
 	}
 	return h
 }
 
-// stallLostHeld remembers the stall attribution of a binding that was
-// reported stalled and is now neither stalled nor readable and clear (gone,
-// or its counts unreadable): its stalled refusals stay in the node QUOTA
-// window until the window starts after the moment it was found lost. It
-// reports whether that memory still covers the window. A binding found
-// readable and no longer stalled needs no memory: its stalled refusals are
-// out of the 60 s refusal window. The memory is one time and the previous
-// stalled names, bounded by the live bindings.
-func (e *SharedEngine) stallLostHeld(stalled, clear []string, fc fullruntime.SharedFailClosedHealth, fcErr error) bool {
+// stallEarlierHeld remembers the stall attribution of a binding instance
+// that was reported stalled and is no longer: gone, unreadable, or readable
+// and clear (its own 60 s flag can clear while the node window, which ends at
+// its last sample, still holds the refusals). Instances are told apart by
+// ScopeCookie, so a restarted container with the same name is another one.
+// It reports whether the node QUOTA window, as of its last sample, still
+// reaches back to when one left. Without a sample, or with an unreadable
+// window, the memory is kept. Bounded: one time and the stalled instances.
+func (e *SharedEngine) stallEarlierHeld(stalled []uint64, fc fullruntime.SharedFailClosedHealth, fcErr error) bool {
 	now := e.now()
 	e.stallMu.Lock()
 	defer e.stallMu.Unlock()
-	for name := range e.stallPrev {
-		if !slices.Contains(stalled, name) && !slices.Contains(clear, name) {
-			e.stallLost = now
+	for scope := range e.stallPrev {
+		if !slices.Contains(stalled, scope) {
+			// Found at this Health, so it left at or before now.
+			e.stallLeft = now
 		}
 	}
-	e.stallPrev = make(map[string]struct{}, len(stalled))
-	for _, name := range stalled {
-		e.stallPrev[name] = struct{}{}
+	e.stallPrev = make(map[uint64]struct{}, len(stalled))
+	for _, scope := range stalled {
+		e.stallPrev[scope] = struct{}{}
 	}
-	// An unreadable window cannot age the memory out: keep it.
-	if e.stallLost.IsZero() || fcErr != nil && !failClosedDegradedOnly(fcErr) {
-		return !e.stallLost.IsZero()
+	if e.stallLeft.IsZero() || fc.LastSample.IsZero() || fcErr != nil && !failClosedDegradedOnly(fcErr) {
+		return !e.stallLeft.IsZero()
 	}
-	// The window (its first sample on) no longer reaches back to the loss,
-	// or holds no QUOTA refusal at all: nothing left to attribute.
-	if fc.Recent.Quota == 0 || now.Add(-fc.RecentSpan).After(e.stallLost) {
-		e.stallLost = time.Time{}
+	// The window (from its first sample to LastSample) no longer reaches
+	// back to the leave, or holds no QUOTA refusal at all.
+	if fc.Recent.Quota == 0 || fc.LastSample.Add(-fc.RecentSpan).After(e.stallLeft) {
+		e.stallLeft = time.Time{}
 		return false
 	}
 	return true
@@ -1656,9 +1658,9 @@ func failClosedDegradedOnly(err error) bool {
 }
 
 // stalledBindings names the live bindings whose refusals within the IG
-// refusal window were made while the node reaper was stalled, and the live
-// bindings with readable counts that were not.
-func (e *SharedEngine) stalledBindings() (stalled, clear []string) {
+// refusal window were made while the node reaper was stalled (sorted, for
+// the status line), with their instances (ScopeCookie) for the memory.
+func (e *SharedEngine) stalledBindings() (names []string, scopes []uint64) {
 	e.mu.Lock()
 	instances := make([]*sharedInstance, 0, len(e.instances))
 	for i := range e.instances {
@@ -1667,21 +1669,18 @@ func (e *SharedEngine) stalledBindings() (stalled, clear []string) {
 	e.mu.Unlock()
 	for _, i := range instances {
 		s := i.session.Inspect()
-		if !s.RefusalsKnown {
+		if !s.RefusalsKnown || !s.StalledActive {
 			continue
 		}
 		name := bindingDisplayName(i.binding)
 		if name == "" {
 			name = fmt.Sprintf("exec binding slot %d", s.RouteSlot)
 		}
-		if s.StalledActive {
-			stalled = append(stalled, name)
-		} else {
-			clear = append(clear, name)
-		}
+		names = append(names, name)
+		scopes = append(scopes, s.ScopeCookie)
 	}
-	slices.Sort(stalled)
-	return stalled, clear
+	slices.Sort(names)
+	return names, scopes
 }
 
 // heldLeakDetails resolves the node's held exec accounts to node Degraded
@@ -1876,19 +1875,20 @@ func ApplySharedNodeHealth(status *api.NodeStatus, h SharedNodeHealth, observedG
 		// A refusal made while the node reaper was stalled is counted in
 		// QUOTA too: the stall may be the cause (ExecReaperStalled), so the
 		// count is not called the containers' own limit.
-		// A stalled binding that has gone or turned unreadable keeps the
-		// attribution while its refusals can still be in the QUOTA window.
-		if len(h.StalledBindings) > 0 || h.StalledLost {
+		// A binding reported stalled that has since gone, turned unreadable
+		// or cleared keeps the attribution while its refusals can still be in
+		// the QUOTA window.
+		if len(h.StalledBindings) > 0 || h.StalledEarlier {
 			reasons["ExecReaperStalled"] = struct{}{}
 			on := strings.Join(h.StalledBindings, ", ")
-			if h.StalledLost {
-				on = strings.TrimPrefix(on+", a binding that has since gone or whose counts are unreadable", ", ")
+			if h.StalledEarlier {
+				on = strings.TrimPrefix(on+", a binding reported stalled earlier whose refusals are still in this window", ", ")
 			}
 			details = append(details, "exec refusals while the node agent's exec slot reaper was stalled (the stall may be the cause; not reported as the containers' own limit) on "+on)
 		}
 		switch {
 		case h.FailClosedErr != nil || h.FailClosed.Recent.Quota == 0:
-		case len(h.StalledBindings) > 0 || h.StalledLost:
+		case len(h.StalledBindings) > 0 || h.StalledEarlier:
 			details = append(details, fmt.Sprintf("exec share refusals (QUOTA, some or all while the reaper was stalled): %d in %s", h.FailClosed.Recent.Quota, h.FailClosed.RecentSpan))
 		default:
 			reasons["ExecOwnLimit"] = struct{}{}

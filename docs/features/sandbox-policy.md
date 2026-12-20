@@ -4617,12 +4617,13 @@ without birth lineage they make the node **Degraded, never NotReady**, for the
 60 s window. While a live binding reports refusals made with the reaper
 stalled, the node reason is `ExecReaperStalled` instead of `ExecOwnLimit`. The
 line names those bindings, and the QUOTA count is not called the containers'
-own limit. A binding reported stalled that then goes, or whose counts become
-unreadable, keeps that attribution ("a binding that has since gone or whose
-counts are unreadable") until the node's QUOTA window starts after the moment
-it was found lost, so the same refusals are never relabelled `ExecOwnLimit`. A
-binding found readable and no longer stalled needs no such memory: its stalled
-refusals are out of its own 60 s window. The node also reports every held account (IG
+own limit. A binding instance reported stalled that then goes, turns
+unreadable, clears its own 60 s flag, or is replaced by a restarted container
+of the same name (instances are told apart by their scope, not their name)
+keeps that attribution ("a binding reported stalled earlier whose refusals are
+still in this window") until the node's QUOTA window, as of its last sample,
+starts after the moment it left. The same refusals are so never relabelled
+`ExecOwnLimit`. Without a sample, the attribution is kept. The node also reports every held account (IG
 `NodeEnforcer.HeldLeaks`) as Degraded, a gone container's withdrawn route
 included: a charge with no live owner or an unreadable check is `ExecSlotLeak`,
 while exited-but-unreaped slots are reported apart under `ExecTaskLimit` (not a

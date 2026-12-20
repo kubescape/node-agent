@@ -272,75 +272,128 @@ func TestSharedEngineHealthStalledBindings(t *testing.T) {
 	}
 }
 
-// TestSharedEngineHealthKeepsLostStallAttribution: the node QUOTA count
-// covers its 60 s window, but only live bindings with readable counts report
-// a stall. When the only stalled binding goes, or its counts turn unreadable,
-// with no new refusal, the same refusals must not be relabelled the
-// containers' own limit: ExecReaperStalled stays until the window starts
-// after the loss. A binding found readable and no longer stalled needs no
-// memory.
-func TestSharedEngineHealthKeepsLostStallAttribution(t *testing.T) {
-	for _, lose := range []string{"gone", "unreadable", "readable and clear"} {
-		t.Run(lose, func(t *testing.T) {
-			node := &fakeSharedNode{
-				fail:    fullruntime.SharedFailClosedHealth{State: fullruntime.SharedFailClosedDegraded, Recent: fullruntime.FailClosedRateVerdict{Quota: 2}, RecentSpan: 60 * time.Second},
-				failErr: fmt.Errorf("window: %w", fullruntime.ErrSharedFailClosedDegraded), // as IG returns it
-			}
-			e := newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) { return node, nil }, nil)
-			at := time.Unix(1_000_000, 0)
-			e.now = func() time.Time { return at }
-			if _, err := e.ensureNode(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			known, stalled := true, true
+// TestSharedEngineHealthKeepsStallAttribution: the node QUOTA count covers
+// its window, which ends at its last sample, but only live bindings with
+// readable counts report a stall. A binding instance reported stalled that
+// goes, turns unreadable, clears its own 60 s flag, or is replaced by a
+// restarted container of the same name must not turn the same QUOTA
+// refusals into ExecOwnLimit: ExecReaperStalled stays until the node window,
+// as of its last sample, starts after the instance left. A missing sample
+// never ages the memory out.
+func TestSharedEngineHealthKeepsStallAttribution(t *testing.T) {
+	t0 := time.Unix(1_000_000, 0)
+	type fixture struct {
+		e     *SharedEngine
+		node  *fakeSharedNode
+		at    *time.Time
+		add   func(scope uint64, known, stalled bool) *sharedInstance
+		state map[*sharedInstance]*[2]bool
+	}
+	setup := func(t *testing.T) *fixture {
+		node := &fakeSharedNode{
+			fail:    fullruntime.SharedFailClosedHealth{State: fullruntime.SharedFailClosedDegraded, Recent: fullruntime.FailClosedRateVerdict{Quota: 2}, RecentSpan: 60 * time.Second},
+			failErr: fmt.Errorf("window: %w", fullruntime.ErrSharedFailClosedDegraded), // as IG returns it
+		}
+		f := &fixture{node: node, at: new(time.Time), state: map[*sharedInstance]*[2]bool{}}
+		*f.at = t0
+		f.e = newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) { return node, nil }, nil)
+		f.e.now = func() time.Time { return *f.at }
+		if _, err := f.e.ensureNode(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		f.add = func(scope uint64, known, stalled bool) *sharedInstance {
+			st := &[2]bool{known, stalled}
 			i := &sharedInstance{binding: sandboxpolicy.Binding{Namespace: "ns", PodName: "p", ContainerName: "c"}, session: &fakeSharedSession{route: 1, status: func(s *fullruntime.SharedBindingStatus) {
-				s.RefusalsKnown, s.StalledActive = known, stalled
+				s.ScopeCookie, s.RefusalsKnown, s.StalledActive = scope, st[0], st[1]
 			}}}
-			e.mu.Lock()
-			e.instances[i] = struct{}{}
-			e.mu.Unlock()
-			reason := func() string {
-				status := &api.NodeStatus{}
-				ApplySharedNodeHealth(status, e.Health(), 1, metav1.Now())
-				for _, c := range status.Conditions {
-					if c.Type == "Degraded" {
-						return c.Reason
-					}
-				}
-				return ""
+			f.state[i] = st
+			f.e.mu.Lock()
+			f.e.instances[i] = struct{}{}
+			f.e.mu.Unlock()
+			return i
+		}
+		return f
+	}
+	remove := func(f *fixture, i *sharedInstance) {
+		f.e.mu.Lock()
+		delete(f.e.instances, i)
+		f.e.mu.Unlock()
+	}
+	// reason runs one Health at time at, with the node window's last sample
+	// at sample (zero: no sample).
+	reason := func(f *fixture, at, sample time.Duration, noSample bool) string {
+		*f.at = t0.Add(at)
+		f.node.fail.LastSample = t0.Add(sample)
+		if noSample {
+			f.node.fail.LastSample = time.Time{}
+		}
+		status := &api.NodeStatus{}
+		ApplySharedNodeHealth(status, f.e.Health(), 1, metav1.Now())
+		for _, c := range status.Conditions {
+			if c.Type == "Degraded" {
+				return c.Reason
 			}
-			if r := reason(); !strings.Contains(r, "ExecReaperStalled") || strings.Contains(r, "ExecOwnLimit") {
-				t.Fatalf("stalled binding: Degraded reason %q, want ExecReaperStalled", r)
-			}
-			at = at.Add(time.Second)
-			switch lose {
+		}
+		return ""
+	}
+	stalledWant := func(t *testing.T, what, r string) {
+		t.Helper()
+		if !strings.Contains(r, "ExecReaperStalled") || strings.Contains(r, "ExecOwnLimit") {
+			t.Fatalf("%s: Degraded reason %q, want ExecReaperStalled, never ExecOwnLimit", what, r)
+		}
+	}
+	ownWant := func(t *testing.T, what, r string) {
+		t.Helper()
+		if !strings.Contains(r, "ExecOwnLimit") || strings.Contains(r, "ExecReaperStalled") {
+			t.Fatalf("%s: Degraded reason %q, want ExecOwnLimit", what, r)
+		}
+	}
+	for _, leave := range []string{"gone", "unreadable", "clear", "restarted"} {
+		t.Run(leave, func(t *testing.T) {
+			f := setup(t)
+			i := f.add(7, true, true)
+			stalledWant(t, "stalled binding", reason(f, 0, 0, false))
+			switch leave {
 			case "gone":
-				e.mu.Lock()
-				delete(e.instances, i)
-				e.mu.Unlock()
+				remove(f, i)
 			case "unreadable":
-				known = false
+				f.state[i][0] = false
+			case "clear":
+				f.state[i][1] = false
 			default:
-				stalled = false
+				// The container restarts between two Health calls: a new
+				// instance (scope) with the same display name, clear.
+				remove(f, i)
+				f.add(8, true, false)
 			}
-			r := reason()
-			if lose == "readable and clear" {
-				if !strings.Contains(r, "ExecOwnLimit") || strings.Contains(r, "ExecReaperStalled") {
-					t.Fatalf("clear binding: Degraded reason %q, want ExecOwnLimit", r)
-				}
-				return
-			}
-			if !strings.Contains(r, "ExecReaperStalled") || strings.Contains(r, "ExecOwnLimit") {
-				t.Fatalf("binding %s, same QUOTA window: Degraded reason %q, want ExecReaperStalled, never ExecOwnLimit", lose, r)
-			}
-			// The window has moved past the loss: what QUOTA holds now came
-			// after it.
-			at = at.Add(61 * time.Second)
-			if r := reason(); !strings.Contains(r, "ExecOwnLimit") || strings.Contains(r, "ExecReaperStalled") {
-				t.Fatalf("binding %s, window past the loss: Degraded reason %q, want ExecOwnLimit", lose, r)
-			}
+			// Left at 1 s; the window still starts before it.
+			stalledWant(t, "binding "+leave+", same QUOTA window", reason(f, time.Second, time.Second, false))
+			// The window as of its last sample starts after the leave: what
+			// QUOTA holds now came after it.
+			ownWant(t, "binding "+leave+", window past the leave", reason(f, 62*time.Second, 61500*time.Millisecond, false))
 		})
 	}
+	// The window ends at its last sample, not at the Health call: a refusal
+	// at 0, the leave found at 0.1 s, a last sample at 59.9 s (window from
+	// -0.1 s) and Health at 60.2 s keep the attribution.
+	t.Run("window clock", func(t *testing.T) {
+		f := setup(t)
+		i := f.add(7, true, true)
+		stalledWant(t, "stalled binding", reason(f, 0, 0, false))
+		remove(f, i)
+		stalledWant(t, "leave found", reason(f, 100*time.Millisecond, 0, false))
+		stalledWant(t, "Health at 60.2 s, last sample 59.9 s", reason(f, 60200*time.Millisecond, 59900*time.Millisecond, false))
+		ownWant(t, "last sample 60.2 s", reason(f, 60300*time.Millisecond, 60200*time.Millisecond, false))
+	})
+	// No sample: the window cannot age the memory out.
+	t.Run("no sample", func(t *testing.T) {
+		f := setup(t)
+		i := f.add(7, true, true)
+		stalledWant(t, "stalled binding", reason(f, 0, 0, false))
+		remove(f, i)
+		stalledWant(t, "leave found", reason(f, time.Second, time.Second, false))
+		stalledWant(t, "no sample, long after", reason(f, time.Hour, 0, true))
+	})
 }
 
 func TestSharedEngineHealthReadsProductDegraded(t *testing.T) {
