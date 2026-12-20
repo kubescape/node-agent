@@ -582,7 +582,10 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	if execRootOK && execRoot.StalledStrict.Count > 0 {
 		// A Strict-class binding refused while the node reaper was stalled:
 		// the policy stays Ready (fail closed) and the stall is reported.
-		note := execStalledMessage(execRoot.StalledStrict) + " (the container is refused further exec slots until the reaper resumes; a process refused meanwhile stays refused until it exits)"
+		// StalledActive covers the last 60 s: the reaper may have resumed and
+		// the kernel returns slots during a stall too, so the note reports the
+		// past refusals only, never an ongoing block.
+		note := execStalledMessage(execRoot.StalledStrict) + " (refusals within the last 60 s; the reaper may have resumed since, and a process refused then stays refused until it exits)"
 		switch {
 		case degraded == nil || degraded.Status == metav1.ConditionFalse:
 			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: "ExecReaperStalled", Message: note}

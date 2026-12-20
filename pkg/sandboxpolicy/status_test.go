@@ -1401,6 +1401,27 @@ func TestStatusExecOwnLimitAndLeak(t *testing.T) {
 		}
 	}
 
+	// A Strict binding refused during a stall, with free slots again inside
+	// the 60 s window (the reaper resumed): the note reports the past
+	// refusals and the processes refused then, never an ongoing block.
+	{
+		c, _, _, _ := setup(t)
+		p := parseTypedPolicy(t, policy("policy", "ns"))
+		c.backend = &execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}, report: ExecRootReport{Bindings: 1, StalledStrict: ExecLimitAgg{Count: 1, Used: 3, Limit: 128, Lead: "ns/p/c"}}, ok: true}
+		deg := find(c.report(p, nil).Status.Conditions, "Degraded")
+		if deg == nil || deg.Reason != "ExecReaperStalled" {
+			t.Fatalf("recovered stall: Degraded %+v, want ExecReaperStalled", deg)
+		}
+		for _, claim := range []string{"until the reaper resumes", "refused further", "is refused"} {
+			if strings.Contains(deg.Message, claim) {
+				t.Fatalf("recovered stall: Degraded message %q claims an ongoing block (%q)", deg.Message, claim)
+			}
+		}
+		if !strings.Contains(deg.Message, "within the last 60 s") || !strings.Contains(deg.Message, "a process refused then stays refused until it exits") {
+			t.Fatalf("recovered stall: Degraded message %q, want the past refusals and the processes refused then", deg.Message)
+		}
+	}
+
 	// Non-interference: a protection failure (Ready not True) is never masked by
 	// a leak report; the fence, start gate and a Fault reach the Ready decision
 	// the same way (all set Ready != True before the override). A leak report

@@ -4593,7 +4593,11 @@ as its own limit, because the stall may be the cause: reason
 node agent's exec slot reaper was stalled on <container>: the stall may be the
 cause, so this is not reported as the container's own limit". The
 classes are as for an own limit: Strict stays **Ready `True`** with it in
-`Degraded`, and Audit is **Ready `False`**. Known limit: while the reaper is
+`Degraded`, and Audit is **Ready `False`**. The reason reports refusals within
+the last 60 s, not an ongoing block: the reaper may have resumed since, and the
+kernel returns slots during a stall too. The Strict message says so ("refusals
+within the last 60 s; the reaper may have resumed since, and a process refused
+then stays refused until it exits"). Known limit: while the reaper is
 stalled, every refusal is counted as stalled, also one whose share was really
 full of live processes: such a binding is reported as `ExecReaperStalled`, not
 as `ExecTaskLimit`, until 60 s after its last stalled refusal.
@@ -4613,7 +4617,12 @@ without birth lineage they make the node **Degraded, never NotReady**, for the
 60 s window. While a live binding reports refusals made with the reaper
 stalled, the node reason is `ExecReaperStalled` instead of `ExecOwnLimit`. The
 line names those bindings, and the QUOTA count is not called the containers'
-own limit. The node also reports every held account (IG
+own limit. A binding reported stalled that then goes, or whose counts become
+unreadable, keeps that attribution ("a binding that has since gone or whose
+counts are unreadable") until the node's QUOTA window starts after the moment
+it was found lost, so the same refusals are never relabelled `ExecOwnLimit`. A
+binding found readable and no longer stalled needs no such memory: its stalled
+refusals are out of its own 60 s window. The node also reports every held account (IG
 `NodeEnforcer.HeldLeaks`) as Degraded, a gone container's withdrawn route
 included: a charge with no live owner or an unreadable check is `ExecSlotLeak`,
 while exited-but-unreaped slots are reported apart under `ExecTaskLimit` (not a

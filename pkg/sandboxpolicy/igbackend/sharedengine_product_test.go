@@ -272,6 +272,77 @@ func TestSharedEngineHealthStalledBindings(t *testing.T) {
 	}
 }
 
+// TestSharedEngineHealthKeepsLostStallAttribution: the node QUOTA count
+// covers its 60 s window, but only live bindings with readable counts report
+// a stall. When the only stalled binding goes, or its counts turn unreadable,
+// with no new refusal, the same refusals must not be relabelled the
+// containers' own limit: ExecReaperStalled stays until the window starts
+// after the loss. A binding found readable and no longer stalled needs no
+// memory.
+func TestSharedEngineHealthKeepsLostStallAttribution(t *testing.T) {
+	for _, lose := range []string{"gone", "unreadable", "readable and clear"} {
+		t.Run(lose, func(t *testing.T) {
+			node := &fakeSharedNode{
+				fail:    fullruntime.SharedFailClosedHealth{State: fullruntime.SharedFailClosedDegraded, Recent: fullruntime.FailClosedRateVerdict{Quota: 2}, RecentSpan: 60 * time.Second},
+				failErr: fmt.Errorf("window: %w", fullruntime.ErrSharedFailClosedDegraded), // as IG returns it
+			}
+			e := newSharedEngine(sharedProduct, func(context.Context) (sharedNode, error) { return node, nil }, nil)
+			at := time.Unix(1_000_000, 0)
+			e.now = func() time.Time { return at }
+			if _, err := e.ensureNode(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			known, stalled := true, true
+			i := &sharedInstance{binding: sandboxpolicy.Binding{Namespace: "ns", PodName: "p", ContainerName: "c"}, session: &fakeSharedSession{route: 1, status: func(s *fullruntime.SharedBindingStatus) {
+				s.RefusalsKnown, s.StalledActive = known, stalled
+			}}}
+			e.mu.Lock()
+			e.instances[i] = struct{}{}
+			e.mu.Unlock()
+			reason := func() string {
+				status := &api.NodeStatus{}
+				ApplySharedNodeHealth(status, e.Health(), 1, metav1.Now())
+				for _, c := range status.Conditions {
+					if c.Type == "Degraded" {
+						return c.Reason
+					}
+				}
+				return ""
+			}
+			if r := reason(); !strings.Contains(r, "ExecReaperStalled") || strings.Contains(r, "ExecOwnLimit") {
+				t.Fatalf("stalled binding: Degraded reason %q, want ExecReaperStalled", r)
+			}
+			at = at.Add(time.Second)
+			switch lose {
+			case "gone":
+				e.mu.Lock()
+				delete(e.instances, i)
+				e.mu.Unlock()
+			case "unreadable":
+				known = false
+			default:
+				stalled = false
+			}
+			r := reason()
+			if lose == "readable and clear" {
+				if !strings.Contains(r, "ExecOwnLimit") || strings.Contains(r, "ExecReaperStalled") {
+					t.Fatalf("clear binding: Degraded reason %q, want ExecOwnLimit", r)
+				}
+				return
+			}
+			if !strings.Contains(r, "ExecReaperStalled") || strings.Contains(r, "ExecOwnLimit") {
+				t.Fatalf("binding %s, same QUOTA window: Degraded reason %q, want ExecReaperStalled, never ExecOwnLimit", lose, r)
+			}
+			// The window has moved past the loss: what QUOTA holds now came
+			// after it.
+			at = at.Add(61 * time.Second)
+			if r := reason(); !strings.Contains(r, "ExecOwnLimit") || strings.Contains(r, "ExecReaperStalled") {
+				t.Fatalf("binding %s, window past the loss: Degraded reason %q, want ExecOwnLimit", lose, r)
+			}
+		})
+	}
+}
+
 func TestSharedEngineHealthReadsProductDegraded(t *testing.T) {
 	node := &fakeSharedNode{degraded: fullruntime.ErrSharedImageLedger}
 	start := func(context.Context) (sharedNode, error) { return node, nil }
