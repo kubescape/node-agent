@@ -22,7 +22,10 @@ namespaces that are created inside a container, and the mount namespace filter
 of every gadget accepts them.
 
 node-agent builds its own gadget managers, so `ContainerWatcher.Start` starts
-the tracker itself, before the first gadget, and `Stop` stops it. If the
+the tracker itself, before the first gadget, and `Stop` stops it. The tracker
+attaches syscall tracepoints, which need tracefs, so `Start` first mounts
+bpffs, debugfs and tracefs when they are not mounted
+(`prepareHostFilesystems`). If the
 tracker cannot start, node-agent logs one warning and runs as without the
 option. The tracker is process-wide and reference counted: a `Start` that
 fails after the tracker started gives its reference back, so a later `Start`

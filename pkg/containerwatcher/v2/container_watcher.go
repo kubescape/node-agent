@@ -154,6 +154,8 @@ type ContainerWatcher struct {
 	// tests (nil: the real ones).
 	startNested func() error
 	stopNested  func()
+	// prepareHost replaces prepareHostFilesystems in tests (nil: the real one).
+	prepareHost func() error
 }
 
 var _ containerwatcher.ContainerWatcher = (*ContainerWatcher)(nil)
@@ -354,6 +356,18 @@ func (cw *ContainerWatcher) Start(ctx context.Context) error {
 	// (eventProcessingLoop) and consumer (workerPoolLoop) goroutines, which both
 	// select on cw.ctx.Done(). The parent ctx is honored too.
 	cw.ctx, cw.cancel = context.WithCancel(ctx)
+
+	// The tracker attaches syscall tracepoints, which need tracefs. On a node
+	// where it is not mounted yet the host preparation mounts it, so that runs
+	// first. Without it no gadget can run either, so a failure ends Start as
+	// it did when the collection ran the preparation.
+	prepareHost := prepareHostFilesystems
+	if cw.prepareHost != nil {
+		prepareHost = cw.prepareHost
+	}
+	if err := prepareHost(); err != nil {
+		return fmt.Errorf("%w: %w", containerwatcher.ErrContainerCollection, err)
+	}
 
 	// The tracker is process-wide and every gadget reads it when it starts, so
 	// it starts before the first gadget. The agent builds its own gadget
