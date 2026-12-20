@@ -4,7 +4,8 @@ BINARY_NAME=node-agent
 # Release images are built for linux/amd64 and linux/arm64 by
 # .github/workflows/pr-merged.yaml when a PR labeled "release" merges.
 IMAGE?=quay.io/kubescape/$(BINARY_NAME)
-# GADGETS are pulled unmodified from upstream IG. trace_open and trace_exec are
+# GADGETS are built from the sources of the inspektor-gadget commit go.mod pins
+# (see the gadgets target). trace_open and trace_exec are
 # intentionally NOT here: they are vendored and built from source (see
 # BUILT_GADGETS). trace_open so the fpath resolver can resolve relative opens
 # against their dirfd/cwd; both so their syscall enter side is a kprobe, not a
@@ -40,6 +41,15 @@ endif
 # directories needs sudo; the archives are the cache (CI caches them).
 PRODUCT_IMAGES_DIR?=$(HOME)/.cache/node-agent/product-images
 PRODUCT_IMAGES_TAR=$(PRODUCT_IMAGES_DIR)/$(IG_PRODUCT_COMMIT).tar
+# The inspektor-gadget checkout at IG_PRODUCT_COMMIT (make ig-checkout). The
+# gadgets are also built in it, see the gadgets target. Absolute, because the
+# gadget builds change directory and ig compares it with its working directory.
+IG_CHECKOUT=$(abspath $(PRODUCT_IMAGES_DIR)/inspektor-gadget)
+IG_GADGET_STAGE=$(IG_CHECKOUT)/node-agent-gadgets
+# The v0.57.0 gadget builder, as in the trace_exec and trace_open Makefiles.
+IG_BUILDER_IMAGE?=ghcr.io/inspektor-gadget/gadget-builder@sha256:1586c58ae4731fb8fb12546c031a352db34c0ce334709b9b54e6c648edae76ad
+IN_PLACE_GADGETS=$(filter enforce_%,$(KUBESCAPE_GADGETS))
+FORK_HEADER_GADGETS=$(filter-out enforce_%,$(KUBESCAPE_GADGETS))
 # SKIP_PRODUCT_IMAGES=1 builds tracers.tar without the product images, for
 # jobs that only run tests. No agent image may be built from such an archive.
 SKIP_PRODUCT_IMAGES?=
@@ -96,17 +106,21 @@ docker-build: gadgets
 docker-push: docker-build
 	docker push $(IMAGE):$(TAG)
 
+# Check out the inspektor-gadget commit go.mod pins. Needs git. The clone
+# fetches every branch head, so the commit is found wherever it was merged.
+.PHONY: ig-checkout
+ig-checkout:
+	@test -n "$(IG_PRODUCT_COMMIT)" || { echo "ig-checkout: no inspektor-gadget replace commit in go.mod" >&2; exit 1; }
+	test -d $(IG_CHECKOUT)/.git || git clone --filter=blob:none --no-checkout $(IG_PRODUCT_REPO) $(IG_CHECKOUT)
+	git -C $(IG_CHECKOUT) cat-file -e $(IG_PRODUCT_COMMIT)^{commit} 2>/dev/null || git -C $(IG_CHECKOUT) fetch --filter=blob:none origin '+refs/heads/*:refs/remotes/origin/*'
+	git -C $(IG_CHECKOUT) -c advice.detachedHead=false checkout --force $(IG_PRODUCT_COMMIT)
+
 # Build the product images once per IG commit, in the IG checkout go.mod pins
 # (pinned clang container, then IG's cmd/productimages, which fails unless
 # every manifest and index digest equals fullruntime.SharedProductImagePins),
-# into the archive $(PRODUCT_IMAGES_TAR). Needs git, docker and go. The clone
-# fetches every branch head, so the commit is found wherever it was merged.
-$(PRODUCT_IMAGES_TAR):
-	@test -n "$(IG_PRODUCT_COMMIT)" || { echo "product-images: no inspektor-gadget replace commit in go.mod" >&2; exit 1; }
-	test -d $(PRODUCT_IMAGES_DIR)/inspektor-gadget/.git || git clone --filter=blob:none --no-checkout $(IG_PRODUCT_REPO) $(PRODUCT_IMAGES_DIR)/inspektor-gadget
-	git -C $(PRODUCT_IMAGES_DIR)/inspektor-gadget cat-file -e $(IG_PRODUCT_COMMIT)^{commit} 2>/dev/null || git -C $(PRODUCT_IMAGES_DIR)/inspektor-gadget fetch --filter=blob:none origin '+refs/heads/*:refs/remotes/origin/*'
-	git -C $(PRODUCT_IMAGES_DIR)/inspektor-gadget -c advice.detachedHead=false checkout --force $(IG_PRODUCT_COMMIT)
-	$(IG_PRODUCT_MAKE) -C $(PRODUCT_IMAGES_DIR)/inspektor-gadget enforce-exec-product-images ENFORCE_EXEC_PRODUCT_OUT=$(PRODUCT_IMAGES_DIR)/$(IG_PRODUCT_COMMIT)
+# into the archive $(PRODUCT_IMAGES_TAR). Needs docker and go.
+$(PRODUCT_IMAGES_TAR): | ig-checkout
+	$(IG_PRODUCT_MAKE) -C $(IG_CHECKOUT) enforce-exec-product-images ENFORCE_EXEC_PRODUCT_OUT=$(PRODUCT_IMAGES_DIR)/$(IG_PRODUCT_COMMIT)
 	tar -C $(PRODUCT_IMAGES_DIR)/$(IG_PRODUCT_COMMIT)/layout -cf $@.tmp oci-layout index.json blobs
 	mv $@.tmp $@
 
@@ -137,8 +151,21 @@ check-product-images:
 check-section-images:
 	GOWORK=off GOFLAGS= CGO_ENABLED=0 go run ./cmd/check-product-images -sections tracers.tar
 
-gadgets: $(if $(SKIP_PRODUCT_IMAGES),,product-images)
-	$(foreach img,$(KUBESCAPE_GADGETS),$(MAKE) -C ./pkg/ebpf/gadgets/$(img) build IMAGE=$(img) TAG=latest || exit 1;)
-	$(foreach img,$(BUILT_GADGETS),$(MAKE) -C ./pkg/ebpf/gadgets/$(img) build IMAGE=ghcr.io/inspektor-gadget/gadget/$(img) TAG=$(VERSION) || exit 1;)
-	$(foreach img,$(GADGETS),sudo ig image pull ghcr.io/inspektor-gadget/gadget/$(img):$(VERSION);)
+# Every gadget that filters by container is built with the headers of the
+# inspektor-gadget commit go.mod pins, not with the ones of the builder image:
+# the filter is in those headers (include/gadget), and it must match the Go
+# side (docs/features/inspektor-gadget-fork.md). `ig image build` takes the
+# headers of IG_SOURCE_PATH only for a gadget inside that tree, so node-agent's
+# gadgets are copied into the checkout for the build, and GADGETS are built
+# from the checkout's own sources. The enforce_* gadgets do not use the
+# container filter and are pinned by digest: they are built in place.
+gadgets: ig-checkout $(if $(SKIP_PRODUCT_IMAGES),,product-images)
+	sudo rm -rf $(IG_GADGET_STAGE)
+	mkdir -p $(IG_GADGET_STAGE)
+	$(foreach img,$(FORK_HEADER_GADGETS) $(BUILT_GADGETS),cp -r ./pkg/ebpf/gadgets/$(img) $(IG_GADGET_STAGE)/$(img) || exit 1;)
+	$(foreach img,$(FORK_HEADER_GADGETS),$(MAKE) -C $(IG_GADGET_STAGE)/$(img) build IMAGE=$(img) TAG=latest IG_HEADERS_SOURCE=$(IG_CHECKOUT) || exit 1;)
+	$(foreach img,$(IN_PLACE_GADGETS),$(MAKE) -C ./pkg/ebpf/gadgets/$(img) build IMAGE=$(img) TAG=latest || exit 1;)
+	$(foreach img,$(BUILT_GADGETS),$(MAKE) -C $(IG_GADGET_STAGE)/$(img) build IMAGE=ghcr.io/inspektor-gadget/gadget/$(img) TAG=$(VERSION) IG_HEADERS_SOURCE=$(IG_CHECKOUT) || exit 1;)
+	$(foreach img,$(GADGETS),cd $(IG_CHECKOUT)/gadgets/$(img) && sudo TMPDIR=$$TMPDIR IG_SOURCE_PATH=$(IG_CHECKOUT) ig image build -t ghcr.io/inspektor-gadget/gadget/$(img):$(VERSION) . --builder-image $(IG_BUILDER_IMAGE) || exit 1;)
+	sudo rm -rf $(IG_GADGET_STAGE)
 	sudo ig image export $(foreach img,$(GADGETS) $(BUILT_GADGETS),ghcr.io/inspektor-gadget/gadget/$(img):$(VERSION)) $(foreach img,$(KUBESCAPE_GADGETS),$(img):latest) $(if $(SKIP_PRODUCT_IMAGES),,$(PRODUCT_IMAGES)) tracers.tar
