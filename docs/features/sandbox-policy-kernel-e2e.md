@@ -80,13 +80,13 @@ Copy the three to the guest. Common environment:
 ```sh
 export IG_EXEC_E2E=1 IG_EXEC_E2E_LAYOUT=/root/product-layout \
   IG_EXEC_E2E_IMAGE=enforce-exec-shared:g19pkg128 \
-  IG_EXEC_E2E_DIGEST=sha256:11549f49966abce9a999d7bfd068e46a2480ccb3bcd06d271cc19a6fcc800e46 \
+  IG_EXEC_E2E_DIGEST=sha256:ece5e835a93ca31924e1bbaeaa4f49cdf3d2fc58476b6ed907b523bd4a85e1db \
   IG_EXEC_E2E_PODS=/root/pods.sh
 ```
 
 `IG_EXEC_E2E_DIGEST` is the product image's manifest for the guest's
 architecture: the amd64 one above, or on an arm64 guest
-`sha256:8025ecb8670009adebfff56ba51dad4bb23b6591e2904d7a644f5841c916c8f0`.
+`sha256:9fcdb506f1db228bf18af0e6b90f323202bed6f893106cce668d0fb4ce961f3d`.
 
 The digest is the image's row in the product image table of
 [sandbox-policy.md](sandbox-policy.md); the tests fail if it is not IG's pin.
