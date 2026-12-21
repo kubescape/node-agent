@@ -1,5 +1,3 @@
-//go:build !sandbox_shared_qualification
-
 package integration
 
 import (
@@ -24,8 +22,8 @@ const sharedProductProfile = "g19pkg128"
 // Platforms), copied here so that a pin rotation in IG needs a reviewed
 // change here (TestCompiledInImageMatchesIGPin).
 var compiledProductManifests = map[string]string{
-	"amd64": "sha256:2dda530d5f687801591e24da39ef6474373969b124ba12ad9e2500d7667b6ba3",
-	"arm64": "sha256:532d8f9d514132bde717ae2f9ecfa47203d8807693a27117c4d46c81acd2a69e",
+	"amd64": "sha256:ece5e835a93ca31924e1bbaeaa4f49cdf3d2fc58476b6ed907b523bd4a85e1db",
+	"arm64": "sha256:9fcdb506f1db228bf18af0e6b90f323202bed6f893106cce668d0fb4ce961f3d",
 }
 
 // compiledProductImage is the one product image the shared engine runs, on

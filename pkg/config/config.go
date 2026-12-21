@@ -241,12 +241,10 @@ type FIMExportersConfig struct {
 	AlertManagerExporterUrls []string                           `mapstructure:"alertManagerExporterUrls"`
 }
 
-// SandboxPolicyEngineConfig holds the sandbox policy engine keys. The
-// default build selects its engine from the running kernel and only reads
-// the image roots (SandboxSharedProductFrom; Engine and SharedImages are
-// deprecated and ignored there);
-// sandbox_shared_qualification builds select the qualification engine from
-// Engine and SharedProfileFile (SandboxSharedQualificationFrom).
+// SandboxPolicyEngineConfig holds the sandbox policy engine keys. The agent
+// selects its engine from the running kernel and only reads the image roots
+// (SandboxSharedProductFrom; Engine and SharedImages are deprecated and
+// ignored, a set SharedProfileFile is refused).
 type SandboxPolicyEngineConfig struct {
 	Engine              string `mapstructure:"sandboxPolicyEngine"`
 	SharedProfileFile   string `mapstructure:"sandboxPolicySharedProfileFile"`

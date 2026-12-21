@@ -125,6 +125,16 @@ func (b *FullBackend) ExecRootStatus(uid types.UID) (sandboxpolicy.ExecRootRepor
 		}
 		ll := reporter.ExecLimitLeak()
 		name := bindingDisplayName(r.binding)
+		if ll.Stalled && (ll.TaskLimited || ll.WorkLimited) {
+			// Refused while the node reaper was stalled: the stall may be the
+			// cause, so never reported as the container's own limit.
+			agg := &report.StalledStrict
+			if c.audit {
+				agg = &report.StalledAudit
+			}
+			agg.Add(ll.TaskUsed, ll.TaskLimit, 0, name)
+			ll.TaskLimited, ll.WorkLimited = false, false
+		}
 		if ll.TaskLimited {
 			agg := &report.TaskStrict
 			if c.audit {

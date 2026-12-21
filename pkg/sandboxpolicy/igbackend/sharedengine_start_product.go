@@ -79,7 +79,7 @@ func NewSharedProductEngine(ctx context.Context, rt runtime.Runtime, c SharedPro
 	if err != nil {
 		return nil, err
 	}
-	e := newSharedEngine(sharedProduct, nil, onError)
+	e := newSharedEngine(nil, onError)
 	config, err := selectSharedProduct(ctx, c)
 	if err != nil {
 		e.refuse(err)
@@ -108,7 +108,7 @@ func NewSharedProductEngine(ctx context.Context, rt runtime.Runtime, c SharedPro
 // Start fails and Health reports the reason, wrapping
 // fullruntime.ErrSharedNativeUnavailable. The reason is reported once.
 func NewUnavailableSharedEngine(reason error, onError func(error)) *SharedEngine {
-	e := newSharedEngine(sharedProduct, nil, onError)
+	e := newSharedEngine(nil, onError)
 	e.refuse(reason)
 	return e
 }

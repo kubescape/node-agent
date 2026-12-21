@@ -48,9 +48,9 @@ import (
 )
 
 // ServiceOptions deliberately has no inferred host/runtime-helper exemptions.
-// Callers must explicitly enable this service. ImageName is read only by
-// sandbox_shared_qualification builds (the shared candidate image); default
-// builds run the compiled-in product image and ignore it. ControlRoot and
+// Callers must explicitly enable this service. ImageName is a legacy input:
+// the agent runs the compiled-in product image and only reports a set
+// ImageName as ignored (OnWarning). ControlRoot and
 // MaxOwners are legacy inputs that nothing reads (a set ControlRoot or a
 // non-default MaxOwners is reported once on OnWarning).
 type ServiceOptions struct {
@@ -355,7 +355,6 @@ func NewService(ctx context.Context, options ServiceOptions) (*Service, error) {
 	if err = r.Init(nil); err != nil {
 		return nil, fmt.Errorf("sandbox native runtime: %w", err)
 	}
-	options.Receivers = withVerdictLog(options.Receivers)
 	s := &Service{options: options, bindings: map[string]sandboxpolicy.Binding{}, closeRuntime: r.Close, done: make(chan struct{}), wake: make(chan struct{}, 1), nodeUID: node.UID, nodeRuntime: node.Status.NodeInfo.ContainerRuntimeVersion, nodeStartGateLabel: node.Labels[StartGateNodeLabel]}
 	cgroupRoot := filepath.Join(host.HostRoot, "sys/fs/cgroup")
 	s.podCgroupID = func(path string) (uint64, error) { return cgroupID(cgroupRoot, path) }

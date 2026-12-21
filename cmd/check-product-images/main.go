@@ -1,5 +1,3 @@
-//go:build !sandbox_shared_qualification
-
 // Command check-product-images checks the exec and section product images
 // in a built tracers.tar against the agent's compiled-in pins
 // (integration.VerifyCompiledInImages): each must resolve in the archive to its

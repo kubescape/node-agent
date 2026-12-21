@@ -42,16 +42,16 @@ data:
         {{- /* sandboxPolicyStartGateEnabled: the NRI start gate, opt-in; needs
                enabled. Agents before S9 ignore it. */}}
         "sandboxPolicyStartGateEnabled": {{ .startGateEnabled | default false | toJson }},
-        {{- /* sandboxPolicyImage: the qualification build's candidate image; ignored by
-               current default builds. sandboxPolicyControlRoot and
+        {{- /* sandboxPolicyImage: a legacy key current agents ignore (warning once
+               at start if set). sandboxPolicyControlRoot and
                sandboxPolicyMaxOwners: legacy keys current agents ignore (warning
                once at start if set); still rendered for older agents. */}}
         "sandboxPolicyImage": {{ .image | default "" | toJson }},
         "sandboxPolicyContainerdSocket": {{ .containerdSocket | default "" | toJson }},
         "sandboxPolicyControlRoot": {{ .controlRoot | default "" | toJson }},
         "sandboxPolicyMaxOwners": {{ if hasKey . "maxOwners" }}{{ .maxOwners | toJson }}{{ else }}2{{ end }},
-        {{- if and .sharedQualification .sharedImages }}
-        {{- fail "nodeAgent.config.sandboxPolicy: set sharedImages (product) or sharedQualification (qualification build), not both" }}
+        {{- if hasKey . "sharedQualification" }}
+        {{- fail "nodeAgent.config.sandboxPolicy.sharedQualification is no longer supported: remove it (the agent runs its compiled-in shared image)" }}
         {{- end }}
         {{- if .sharedImages }}
         "sandboxPolicyEngine": "shared",
@@ -62,12 +62,6 @@ data:
         {{- with .imageHostRoot }}
         "sandboxPolicySharedImageHostRoot": {{ . | toJson }},
         {{- end }}
-        {{- end }}
-        {{- with .sharedQualification }}
-        "sandboxPolicyEngine": {{ required "nodeAgent.config.sandboxPolicy.sharedQualification.engine is required" .engine | toJson }},
-        "sandboxPolicySharedProfileFile": {{ include "nodeAgent.sandboxSharedProfile.path" $ | toJson }},
-        "sandboxPolicySharedImageProcRoot": {{ .imageProcRoot | default "" | toJson }},
-        "sandboxPolicySharedImageHostRoot": {{ .imageHostRoot | default "" | toJson }},
         {{- end }}
         {{- end }}
         "profileProjection": {{- .Values.nodeAgent.config.profileProjection | toJson }}

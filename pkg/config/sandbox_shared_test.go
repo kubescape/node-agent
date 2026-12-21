@@ -76,9 +76,9 @@ func TestSandboxSharedProductFrom(t *testing.T) {
 		{"undigested image entry", SandboxPolicyEngineConfig{SharedImages: with(func(i *SandboxSharedImage) { i.ManifestDigest = "" })}, ""},
 		{"malformed image entry", SandboxPolicyEngineConfig{Engine: "shared", SharedImages: map[string]SandboxSharedImage{"not-a-btf": {Image: " x", ProfileFile: "p.json", ManifestDigest: "sha512:" + strings.Repeat("ab", 64)}}}, ""},
 		{"unclean root without engine", SandboxPolicyEngineConfig{SharedImageProcRoot: "proc"}, "absolute clean"},
-		{"qualification profile", SandboxPolicyEngineConfig{Engine: "shared", SharedProfileFile: "/p.json"}, "qualification-only"},
-		{"qualification profile, default engine", SandboxPolicyEngineConfig{SharedProfileFile: "/p.json"}, "qualification-only"},
-		{"qualification profile, full engine", SandboxPolicyEngineConfig{Engine: "full", SharedProfileFile: "/p.json"}, "qualification-only"},
+		{"profile file", SandboxPolicyEngineConfig{Engine: "shared", SharedProfileFile: "/p.json"}, "is not supported"},
+		{"profile file, default engine", SandboxPolicyEngineConfig{SharedProfileFile: "/p.json"}, "is not supported"},
+		{"profile file, full engine", SandboxPolicyEngineConfig{Engine: "full", SharedProfileFile: "/p.json"}, "is not supported"},
 		{"unclean root", SandboxPolicyEngineConfig{Engine: "shared", SharedImageHostRoot: "/host/"}, "absolute clean"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
