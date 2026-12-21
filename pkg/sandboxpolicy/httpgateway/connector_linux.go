@@ -77,6 +77,10 @@ func (r *Redirect) ReplaceConnectorCgroups(paths []string) error {
 		}
 		if _, err := r.attachSet(p, set); err != nil {
 			errs = append(errs, err)
+			// No link holds the cgroup: drop its owner entry, the map is small.
+			if len(set.links[id]) == 0 {
+				_ = owners.Delete(id)
+			}
 			continue
 		}
 		want[id] = true

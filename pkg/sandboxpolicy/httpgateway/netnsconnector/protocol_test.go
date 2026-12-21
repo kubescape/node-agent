@@ -85,11 +85,28 @@ func TestLimiter(t *testing.T) {
 
 func TestLimiterBoundsItsKeys(t *testing.T) {
 	now := time.Unix(1000, 0)
-	l := newLimiter(DefaultLimits)
-	for i := range 3 * maxBuckets {
-		l.allow(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), 1), now)
+	l := newLimiter(Limits{PodRate: 0, PodBurst: 1 << 30, ConnRate: 0, ConnBurst: 2})
+	a := netip.MustParseAddrPort("10.0.0.5:1")
+	l.allow(a, now)
+	l.allow(a, now)
+	for i := range maxBuckets {
+		l.allow(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 1, byte(i >> 8), byte(i)}), 1), now)
 	}
 	if len(l.pods) > maxBuckets || len(l.conns) > maxBuckets {
 		t.Errorf("%d pod and %d connection buckets, cap %d", len(l.pods), len(l.conns), maxBuckets)
+	}
+	// Past the cap no budget is reset: a's spent budget is kept, and a new key is refused.
+	if l.allow(a, now) {
+		t.Error("a spent connection got a token back")
+	}
+	if l.allow(netip.MustParseAddrPort("10.2.0.1:1"), now) {
+		t.Error("a new key was let in past the cap")
+	}
+	// Refilled buckets make room.
+	l2 := newLimiter(Limits{PodRate: 1000, PodBurst: 10, ConnRate: 1000, ConnBurst: 10})
+	for i := range 2 * maxBuckets {
+		if !l2.allow(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 3, byte(i >> 8), byte(i)}), 1), now.Add(time.Duration(i)*time.Second)) {
+			t.Fatalf("key %d refused although older buckets have refilled", i)
+		}
 	}
 }

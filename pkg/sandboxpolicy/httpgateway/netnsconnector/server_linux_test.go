@@ -680,3 +680,40 @@ var (
 	sharedPath string
 	sharedErr  error
 )
+
+func TestCheckSocketDir(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	sticky, err := os.MkdirTemp("/tmp", "sockdir") // /tmp is sticky
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sticky) })
+	ok := filepath.Join(sticky, "ok")
+	open := filepath.Join(sticky, "open")
+	under := filepath.Join(open, "sock")
+	for _, d := range []string{ok, open, under} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(os.Chmod(sticky, 0o755), os.Chmod(open, 0o777)); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkSocketDir(ok); err != nil {
+		t.Errorf("root-owned path: %v", err)
+	}
+	if err := checkSocketDir(open); err == nil {
+		t.Error("a world-writable directory was accepted")
+	}
+	if err := checkSocketDir(under); err == nil {
+		t.Error("a directory below a world-writable one was accepted")
+	}
+	if err := os.Chmod(open, os.ModeSticky|0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkSocketDir(under); err != nil {
+		t.Errorf("below a sticky directory: %v", err)
+	}
+}

@@ -760,9 +760,9 @@ int proxy_sockopt(struct bpf_sockopt *ctx)
 	__s32 level = ctx->level;
 	__s32 optname = ctx->optname;
 
-	// Pass-through: the kernel keeps a buffer over a page.
+	// Pass-through: 0 keeps the caller's buffer over a page (-1 would skip the kernel's handler).
 	if (ctx->optlen > PAGE_SIZE)
-		ctx->optlen = -1;
+		ctx->optlen = 0;
 	if (source_routing(level, optname)) {
 		pbump(PSTAT_SOCKOPT_REFUSED);
 		return 0;
@@ -854,7 +854,7 @@ int guard_sockopt(struct bpf_sockopt *ctx)
 	__s32 optname = ctx->optname;
 
 	if (ctx->optlen > PAGE_SIZE)
-		ctx->optlen = -1;
+		ctx->optlen = 0;
 	if (connector_task() || envoy_option(level, optname))
 		return 1;
 	return guard_refused();

@@ -3,6 +3,8 @@ package integration
 import (
 	"context"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -385,7 +387,7 @@ func TestGatewayProxySpecConnector(t *testing.T) {
 		t.Errorf("connector without the netns upstream: %v %v", spec.ConnectorWanted, spec.Connector)
 	}
 	running := []string{"/kubepods/burstable/podna/cri-containerd-c1.scope"}
-	g.connector = func() []string { return running }
+	g.connector = func(context.Context) ([]string, error) { return running, nil }
 	if spec, err = g.spec(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -398,5 +400,30 @@ func TestGatewayProxySpecConnector(t *testing.T) {
 	}
 	if !spec.ConnectorWanted || len(spec.Connector) != 0 {
 		t.Errorf("no running connector: %v %v", spec.ConnectorWanted, spec.Connector)
+	}
+}
+
+func TestConnectorCgroupPaths(t *testing.T) {
+	root := t.TempDir()
+	podPath := "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podna.slice"
+	for _, d := range []string{"cri-containerd-aaaa1111.scope", "cri-containerd-bbbb2222.scope"} {
+		if err := os.MkdirAll(filepath.Join(root, podPath, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pod := &corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{
+		{Name: "node-agent", ContainerID: "containerd://aaaa1111", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+		{Name: "netns-connector", ContainerID: "containerd://bbbb2222", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	}}}
+	got, err := connectorCgroupPaths(root, pod, "netns-connector", podPath)
+	if err != nil || !slices.Equal(got, []string{podPath + "/cri-containerd-bbbb2222.scope"}) {
+		t.Errorf("running connector: %v, %v", got, err)
+	}
+	pod.Status.ContainerStatuses[1].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}}
+	if got, err := connectorCgroupPaths(root, pod, "netns-connector", podPath); err != nil || got != nil {
+		t.Errorf("waiting connector: %v, %v", got, err)
+	}
+	if got, err := connectorCgroupPaths(root, pod, "other", podPath); err != nil || got != nil {
+		t.Errorf("no such container: %v, %v", got, err)
 	}
 }

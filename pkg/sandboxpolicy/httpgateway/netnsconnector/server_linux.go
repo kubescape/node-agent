@@ -120,7 +120,9 @@ func (s *Server) checkCgroup() error {
 	return nil
 }
 
-// checkSocketDir refuses a directory another user could swap the socket in.
+// checkSocketDir refuses a directory another user could swap the socket in: it, and every directory
+// above it, must be root-owned and writable only by root (or sticky, where only an entry's owner may
+// rename it).
 func checkSocketDir(dir string) error {
 	var st unix.Stat_t
 	if err := unix.Lstat(dir, &st); err != nil {
@@ -129,7 +131,17 @@ func checkSocketDir(dir string) error {
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != 0 || st.Mode&0o022 != 0 {
 		return fmt.Errorf("socket directory %s must be a root-owned directory only root can write", dir)
 	}
-	return nil
+	for d := filepath.Dir(filepath.Clean(dir)); ; d = filepath.Dir(d) {
+		if err := unix.Lstat(d, &st); err != nil {
+			return fmt.Errorf("socket directory: %w", err)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != 0 || (st.Mode&0o022 != 0 && st.Mode&unix.S_ISVTX == 0) {
+			return fmt.Errorf("socket directory %s: %s above it could let another user replace it", dir, d)
+		}
+		if d == "/" {
+			return nil
+		}
+	}
 }
 
 // Close releases the server's own cgroup handle.

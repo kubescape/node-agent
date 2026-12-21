@@ -6,13 +6,14 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/host"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,7 +38,7 @@ type gatewayProxy struct {
 	// podCgroup returns a pod's cgroup path below the cgroup root, or false while it is not known.
 	podCgroup func(*corev1.Pod) (string, bool)
 	// connector returns the cgroup paths of the netns connector's running container (nil: not wanted).
-	connector func() []string
+	connector func(context.Context) ([]string, error)
 	report    func(error)
 }
 
@@ -67,20 +68,53 @@ func (s *Service) newGatewayProxy() *gatewayProxy {
 }
 
 // connectorCgroups finds the netns connector in node-agent's own pod (nil without the netns upstream).
-func (s *Service) connectorCgroups() func() []string {
+// The container collection leaves node-agent's own pod out, so the container is found from the pod's
+// status and its cgroup below the pod's cgroup.
+func (s *Service) connectorCgroups() func(context.Context) ([]string, error) {
 	o := s.options.Gateway
-	if !o.NetNSUpstream || s.options.Containers == nil {
+	if !o.NetNSUpstream {
 		return nil
 	}
-	return func() []string {
-		var out []string
-		s.options.Containers.ContainerRange(func(c *containercollection.Container) {
-			if c != nil && c.CgroupV2 != "" && c.K8s.Namespace == s.options.AgentNamespace && c.K8s.PodName == s.options.PodName && c.K8s.ContainerName == o.NetNSConnectorContainer {
-				out = append(out, c.CgroupV2)
-			}
-		})
-		return out
+	root := filepath.Join(host.HostRoot, "sys/fs/cgroup")
+	return func(ctx context.Context) ([]string, error) {
+		pod, err := s.options.Kubernetes.CoreV1().Pods(s.options.AgentNamespace).Get(ctx, s.options.PodName, metav1.GetOptions{ResourceVersion: "0"})
+		if err != nil {
+			return nil, fmt.Errorf("node-agent's own pod: %w", err)
+		}
+		layout, known, _, _, _ := s.podCgroupLayout()
+		if !known {
+			return nil, nil
+		}
+		return connectorCgroupPaths(root, pod, o.NetNSConnectorContainer, layout.path(pod.UID, pod.Status.QOSClass))
 	}
+}
+
+// connectorCgroupPaths returns the cgroup (below root) of the running container name of pod, whose
+// cgroup sits below podPath with the container id in its name; none while it does not run.
+func connectorCgroupPaths(root string, pod *corev1.Pod, name, podPath string) ([]string, error) {
+	var id string
+	for _, st := range pod.Status.ContainerStatuses {
+		if st.Name == name && st.State.Running != nil {
+			_, id, _ = strings.Cut(st.ContainerID, "://")
+		}
+	}
+	if id == "" || podPath == "" {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(filepath.Join(root, podPath))
+	if err != nil {
+		return nil, fmt.Errorf("pod cgroup of the netns connector: %w", err)
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() && strings.Contains(e.Name(), id) {
+			out = append(out, path.Join(podPath, e.Name()))
+		}
+	}
+	if len(out) > 1 {
+		return nil, fmt.Errorf("%d cgroups below %s name the netns connector's container %s", len(out), podPath, id)
+	}
+	return out, nil
 }
 
 // watch starts the informer of the gateway pods and waits for it. Cancel ctx to stop it.
@@ -277,7 +311,12 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 		out.NotReady = append(out.NotReady, fmt.Sprintf("gateway deny list has entries that do not parse: %v", bad))
 	}
 	if g.connector != nil {
-		out.ConnectorWanted, out.Connector = true, g.connector()
+		paths, err := g.connector(ctx)
+		if err != nil {
+			// Not found counts as not running: the gateway counts as down.
+			g.report(fmt.Errorf("netns connector: %w", err))
+		}
+		out.ConnectorWanted, out.Connector = true, paths
 	}
 	out.Deny = deny
 	out.Allow = slices.Clone(g.allow)

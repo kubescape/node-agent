@@ -578,7 +578,9 @@ have made there.
   pod's redirect sent to this node's gateway. Its cgroup must still be bound
   with the same binding id, else `EPERM`;
 - the rate limits: 200 sockets a second (burst 400) per pod address, 20 a
-  second (burst 64) per redirected connection, else `EPERM`; at most 64
+  second (burst 64) per redirected connection, else `EPERM`. Past 8192
+  remembered sources only refilled budgets are forgotten; a new source is
+  refused rather than resetting a spent one; at most 64
   requests at once, else `EAGAIN`;
 - the link of the pod address opens a network namespace, and it is the
   namespace of the process that made the connection (`conns.pid`), else
@@ -591,7 +593,8 @@ have made there.
 
 At start it refuses to run in a cgroup with child cgroups or without a
 `memory.max`, or with a socket directory that is not root-owned or is
-writable by others. `netns-connector -check` exits 0 only when the guard is
+writable by others, or below a directory another user could rename it in
+(not root-owned, or writable by others without the sticky bit). `netns-connector -check` exits 0 only when the guard is
 attached (a readiness probe).
 
 **The guard.** A socket keeps the cgroup of the task that created it, and the
@@ -611,8 +614,12 @@ container cgroup:
 
 The connector's cgroup id is written to `connector_cgroups` before the
 programs are attached, so the connector's own connect is never refused by
-them. The cgroup is found from the container collection: the container named
-`sandboxPolicyGatewayNetnsConnectorContainer` in node-agent's own pod. The
+them. The cgroup is found from node-agent's own pod (the container collection
+leaves that pod out): the running container named
+`sandboxPolicyGatewayNetnsConnectorContainer` in the pod's status, and the
+directory below the pod's cgroup whose name holds its container id. A
+connector cgroup whose attach fails, with no link left on it, loses its
+`connector_cgroups` entry again (the map holds 64). The
 gate counts the gateway as down while none runs, or while its guard is not
 fully attached (checked on every probe, like the gateway pods' limit).
 
