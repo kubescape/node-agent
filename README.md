@@ -571,6 +571,12 @@ We welcome contributions! Please see our [Contributing Guide](https://github.com
 - [Security Policy](https://github.com/kubescape/project-governance/blob/main/SECURITY.md)
 - [Maintainers](https://github.com/kubescape/project-governance/blob/main/MAINTAINERS.md)
 
+### Contributors
+
+<a href="https://github.com/kubescape/node-agent/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=kubescape/node-agent" alt="Contributors" />
+</a>
+
 ## 📄 License
 
 NodeAgent is licensed under the [Apache License 2.0](LICENSE).
