@@ -38,8 +38,10 @@ collection, started lazily on the first binding, through the product start
 `NewSharedProductEngine` runs IG's product kernel gate
 (`fullruntime.SharedProductKernel`) at agent start, loads the one
 compiled-in image's profile and requires the trusted store to resolve the
-image to the pinned manifest digest; it runs the gate and binds the digest
-again before `StartNode`. It starts through `fullruntime.WithSharedNodeHost`.
+image to the manifest digest recorded in the agent binary; it runs the gate
+and binds the digest again before `StartNode`, and passes the manifest's eBPF
+layer digest to IG as the only object it may load
+(`SharedNodeConfig.ProductObjectSHA256`). It starts through `fullruntime.WithSharedNodeHost`.
 Any refusal, a malformed gate result included, leaves an engine that never
 starts and reports the reason (`SharedEngineUnavailable`).
 `NewUnavailableSharedEngine` builds such an engine for a refusal made at

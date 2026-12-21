@@ -147,8 +147,13 @@ one (`enforce-exec-shared:g19pkg128`, the same on every kernel) into
 `tracers.tar`. The build runs once per IG commit: its result is
 cached as `PRODUCT_IMAGES_DIR/<commit>.tar` and later runs only import it (the
 per-commit build directories are root-owned; remove them with sudo).
-`make check-product-images` checks the image in the built archive;
-`make docker-build` runs it. `SKIP_PRODUCT_IMAGES=1` leaves the product images
+`make check-product-images` checks the image in the built archive and prints
+the linker flags that record its manifest digests in the agent binary;
+`make docker-build` passes them to `build/Dockerfile` as `PRODUCT_LDFLAGS`, and
+the builder stage checks the archive against the binary again. A
+`docker build` without `PRODUCT_LDFLAGS` fails that check;
+`--build-arg PRODUCT_IMAGES=none` skips it for a `tracers.tar` without the
+product images, and that image's exec engine refuses at start. `SKIP_PRODUCT_IMAGES=1` leaves the product images
 out of `tracers.tar` for test-only jobs; `docker-build`, `docker-build-only`
 and `docker-push` refuse to run with it set. See
 [docs/features/sandbox-policy.md](../docs/features/sandbox-policy.md).

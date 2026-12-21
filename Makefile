@@ -21,14 +21,15 @@ KUBESCAPE_GADGETS=bpf enforce_file enforce_network enforce_privilege exit fork h
 BUILT_GADGETS=trace_exec trace_open
 TAG?=test
 # TAG?=v0.0.1
-# PRODUCT_IMAGES is the enforce_exec shared product image compiled into the
-# agent (pkg/sandboxpolicy/integration/engine_kernels.go,
-# compiledProductImage). IG pins one image per profile, kernel-neutral: the
-# same image runs on every kernel IG's gate admits. It is never pulled from a
-# registry: product-images rebuilds IG's 4 pinned images in the IG checkout
-# that go.mod pins (the digests depend on IG's own module versions, so never
-# from this module) and checks every digest against IG's pins; only this one
-# is exported to tracers.tar.
+# PRODUCT_IMAGES is the enforce_exec shared product image the agent runs
+# (pkg/sandboxpolicy/integration/engine_kernels.go, compiledProductImage).
+# IG builds one image per profile, kernel-neutral: the same image runs on
+# every kernel IG's gate admits. It is never pulled from a registry:
+# product-images rebuilds it in the IG checkout that go.mod pins (the digests
+# depend on IG's own module versions, so never from this module), and it is
+# exported to tracers.tar. The agent image build records its manifest digests
+# from that tracers.tar in the agent binary (PRODUCT_LDFLAGS); no digest is
+# kept in this repository.
 PRODUCT_IMAGES=enforce-exec-shared:g19pkg128
 IG_PRODUCT_REPO?=https://github.com/kubescape/inspektor-gadget.git
 # The commit of the inspektor-gadget replace pseudo-version in go.mod.
@@ -96,12 +97,16 @@ check-ig-pin:
 check-startgate-release: binary
 	./scripts/check-startgate-release.sh --tags fence_retirement_helper $(BINARY_NAME)
 
-docker-build-only: check-product-images
-	docker buildx build --platform $(DOCKER_PLATFORM) -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
+# The image build records the product manifest digests of tracers.tar in the
+# agent binary (PRODUCT_LDFLAGS, read from the archive by check-product-images
+# -ldflags) and checks the archive against them before the image is
+# assembled (build/Dockerfile).
+docker-build-only:
+	flags=$$($(PRODUCT_LDFLAGS_CMD)) && \
+	docker buildx build --platform $(DOCKER_PLATFORM) -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --build-arg PRODUCT_LDFLAGS="$$flags" --load .
 
 docker-build: gadgets
-	$(MAKE) check-product-images
-	docker buildx build --platform $(DOCKER_PLATFORM) -t $(IMAGE):$(TAG) -f $(DOCKERFILE_PATH) --load .
+	$(MAKE) docker-build-only
 
 docker-push: docker-build
 	docker push $(IMAGE):$(TAG)
@@ -134,13 +139,16 @@ product-images: $(PRODUCT_IMAGES_TAR)
 ig-product-commit:
 	@echo $(IG_PRODUCT_COMMIT)
 
-# Check the exec, privilege, network and file images with the agent's start check
-# against the compiled-in table (each must resolve to its pinned manifest for
-# every architecture, amd64 and arm64). docker-build and the release workflow
-# run it.
+# Read tracers.tar as an agent image build does: the section images must
+# resolve to their pinned manifests, and the exec product image to exactly one
+# manifest per architecture (amd64 and arm64) with its blobs; it prints the
+# linker flags that record those manifests in the agent binary.
+# docker-build-only and the release workflow pass them to build/Dockerfile,
+# which checks the archive against them again with the agent's start check.
+PRODUCT_LDFLAGS_CMD=GOWORK=off GOFLAGS= CGO_ENABLED=0 go run ./cmd/check-product-images -ldflags tracers.tar
 .PHONY: check-product-images
 check-product-images:
-	GOWORK=off GOFLAGS= CGO_ENABLED=0 go run ./cmd/check-product-images tracers.tar
+	@$(PRODUCT_LDFLAGS_CMD)
 
 # Check the privilege, network and file section images only. It needs no
 # product images, so it also runs on the tracers.tar of
