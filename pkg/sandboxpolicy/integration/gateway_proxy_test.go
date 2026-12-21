@@ -372,3 +372,31 @@ func TestGatewayProxySpecTerminating(t *testing.T) {
 		t.Errorf("cgroups %v terminating %v", spec.Cgroups, spec.Terminating)
 	}
 }
+
+func TestGatewayProxySpecConnector(t *testing.T) {
+	client := fake.NewSimpleClientset(proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning))
+	var reported []error
+	g := testGatewayProxy(client, &reported)
+	spec, err := g.spec(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.ConnectorWanted || spec.Connector != nil {
+		t.Errorf("connector without the netns upstream: %v %v", spec.ConnectorWanted, spec.Connector)
+	}
+	running := []string{"/kubepods/burstable/podna/cri-containerd-c1.scope"}
+	g.connector = func() []string { return running }
+	if spec, err = g.spec(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !spec.ConnectorWanted || !slices.Equal(spec.Connector, running) {
+		t.Errorf("connector %v %v, want %v", spec.ConnectorWanted, spec.Connector, running)
+	}
+	running = nil
+	if spec, err = g.spec(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !spec.ConnectorWanted || len(spec.Connector) != 0 {
+		t.Errorf("no running connector: %v %v", spec.ConnectorWanted, spec.Connector)
+	}
+}

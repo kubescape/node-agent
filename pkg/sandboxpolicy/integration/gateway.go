@@ -52,6 +52,9 @@ type GatewayOptions struct {
 	// NetNSUpstream keeps a link per bound pod IP in NetNSLinkDir naming the pod's network namespace, for the gateway's upstream connections.
 	NetNSUpstream bool
 	NetNSLinkDir  string
+	// NetNSConnectorContainer runs the netns connector in node-agent's own pod; with NetNSUpstream
+	// its cgroup gets the guard, and the gateway counts as down while it has none.
+	NetNSConnectorContainer string
 }
 
 // namedNetNSDir is where the runtimes keep named network namespaces, as the host and the gateway see it.

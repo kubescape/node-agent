@@ -19,7 +19,7 @@ func GatewayOptionsFromConfig(g config.SandboxPolicyGatewayConfig, answers *dnsc
 		Gate: httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
 	}
 	out.ProxyNamespace = g.ProxyNamespace
-	out.NetNSUpstream, out.NetNSLinkDir = g.NetnsUpstream, g.NetnsLinkDir
+	out.NetNSUpstream, out.NetNSLinkDir, out.NetNSConnectorContainer = g.NetnsUpstream, g.NetnsLinkDir, g.NetnsConnectorContainer
 	// Validated at load; a selector that does not parse matches nothing.
 	if sel, err := labels.Parse(g.ProxyPodSelector); err == nil && !sel.Empty() {
 		out.ProxySelector = sel

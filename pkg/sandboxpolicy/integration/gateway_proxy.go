@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -35,6 +36,8 @@ type gatewayProxy struct {
 	pods corelisters.PodLister
 	// podCgroup returns a pod's cgroup path below the cgroup root, or false while it is not known.
 	podCgroup func(*corev1.Pod) (string, bool)
+	// connector returns the cgroup paths of the netns connector's running container (nil: not wanted).
+	connector func() []string
 	report    func(error)
 }
 
@@ -58,7 +61,25 @@ func (s *Service) newGatewayProxy() *gatewayProxy {
 			path := layout.path(pod.UID, pod.Status.QOSClass)
 			return path, path != ""
 		},
-		report: func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
+		connector: s.connectorCgroups(),
+		report:    func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
+	}
+}
+
+// connectorCgroups finds the netns connector in node-agent's own pod (nil without the netns upstream).
+func (s *Service) connectorCgroups() func() []string {
+	o := s.options.Gateway
+	if !o.NetNSUpstream || s.options.Containers == nil {
+		return nil
+	}
+	return func() []string {
+		var out []string
+		s.options.Containers.ContainerRange(func(c *containercollection.Container) {
+			if c != nil && c.CgroupV2 != "" && c.K8s.Namespace == s.options.AgentNamespace && c.K8s.PodName == s.options.PodName && c.K8s.ContainerName == o.NetNSConnectorContainer {
+				out = append(out, c.CgroupV2)
+			}
+		})
+		return out
 	}
 }
 
@@ -254,6 +275,9 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 		g.report(fmt.Errorf("gateway pod limit: denied ranges that do not parse: %v", bad))
 		// A deny entry that is not in the kernel is lost protection: the gateway counts as down.
 		out.NotReady = append(out.NotReady, fmt.Sprintf("gateway deny list has entries that do not parse: %v", bad))
+	}
+	if g.connector != nil {
+		out.ConnectorWanted, out.Connector = true, g.connector()
 	}
 	out.Deny = deny
 	out.Allow = slices.Clone(g.allow)

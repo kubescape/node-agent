@@ -405,7 +405,7 @@ func (p *proxyEnv) putConn(src netip.AddrPort, orig netip.AddrPort) {
 	}
 	copy(value[16:32], a[:])
 	binary.NativeEndian.PutUint16(value[32:], orig.Port())
-	if err := p.redirect.coll.Maps[MapConns].Put(encodeConnKey(ConnKey{Addr: src.Addr(), Port: src.Port()}), value); err != nil {
+	if err := p.redirect.coll.Maps[MapConns].Put(EncodeConnKey(ConnKey{Addr: src.Addr(), Port: src.Port()}), value); err != nil {
 		p.t.Fatal(err)
 	}
 }

@@ -462,7 +462,7 @@ func (e *env) gatewayConn(c net.Conn) {
 
 // check compares the conns entry of a connection with the client that made it.
 func (e *env) check(pid int, k ConnKey) {
-	key := encodeConnKey(k)
+	key := EncodeConnKey(k)
 	var value [ConnValueSize]byte
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -472,7 +472,7 @@ func (e *env) check(pid int, k ConnKey) {
 		return
 	}
 	err := e.redirect.coll.Maps[MapConns].Lookup(key, &value)
-	conn, decodeErr := decodeConn(value[:])
+	conn, decodeErr := DecodeConn(value[:])
 	switch {
 	case err != nil || decodeErr != nil:
 		e.missed++

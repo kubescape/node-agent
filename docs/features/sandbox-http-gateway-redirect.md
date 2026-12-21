@@ -94,10 +94,11 @@ operator-configured one. What goes direct is only:
 
 Because the gateway forwards redirected in-cluster traffic, its own pods may
 reach pod, service and node addresses (see "The gateway pod's own cgroup").
-The gateway forwards with its own source address: the destination sees the
-gateway's node, not the pod, so a NetworkPolicy that admits a client by pod
-selector does not admit it through the gateway. Preserving the pod's identity
-at the destination is not built yet.
+By default the gateway forwards with its own source address: the destination
+sees the gateway's node, not the pod, so a NetworkPolicy that admits a client
+by pod selector does not admit it through the gateway. With
+`sandboxPolicyGatewayNetnsUpstream` the gateway's upstream connections leave
+from the pod's own network namespace instead (see "Netns connector").
 
 ## Mesh proxies
 
@@ -454,12 +455,10 @@ redirect's own pins at the next start.
 
 With `sandboxPolicyGatewayNetnsUpstream` (off by default), node-agent keeps a
 directory, `sandboxPolicyGatewayNetnsLinkDir` (`/run/kubescape-sandbox/netns`),
-that tells the gateway in which network namespace to open each upstream
-connection: `<dir>/<pod IP>` names the network namespace of the bound pod with
-that IP. The gateway's Envoy builds the path from
-`%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%`, so the upstream connection leaves
-from the source pod itself and the pod's own network policies and identity
-apply to it.
+that tells the netns connector in which network namespace to open each
+upstream connection: `<dir>/<pod IP>` names the network namespace of the bound
+pod with that IP. The upstream connection then leaves from the source pod
+itself, and the pod's own network policies and identity apply to it.
 
 **Security rule.** A wrong entry gives one pod another's network identity.
 So:
@@ -499,7 +498,7 @@ So:
   (a read-only link directory) it stays. The binding is not held back in
   either case: an unbound pod's connections would go direct, past the policy.
 
-**Threat model.** Envoy picks the namespace by the connection's source IP. On
+**Threat model.** The namespace is picked by the connection's source IP. On
 CNIs without source-IP anti-spoofing (bridge or flannel-style L2), a bound pod
 with `CAP_NET_RAW` could send packets with a neighbour's IP to the gateway
 listener and have its upstream connection opened in that neighbour's
@@ -543,10 +542,99 @@ while node-agent is down, like the bindings.
 
 **Mounts the chart must give.** node-agent reads `/var/run/netns` through the
 host root. The chart must mount the link directory in node-agent with
-`mountPropagation: Bidirectional`, and in the gateway with `HostToContainer`:
-otherwise a bind-mount entry does not reach the gateway, which then sees an
-empty file and fails closed. The gateway mounts `/var/run/netns` read-only at
-the same path, with `HostToContainer`.
+`mountPropagation: Bidirectional`, and in the connector with `HostToContainer`:
+otherwise a bind-mount entry does not reach the connector, which then sees an
+empty file and fails closed. The connector mounts `/var/run/netns` read-only at
+the same path, with `HostToContainer`. The gateway mounts neither.
+
+## Netns connector
+
+Opening a socket in another network namespace needs `CAP_SYS_ADMIN` (`setns`),
+and a gateway holding it could detach its own outbound limit (see
+"Capabilities"). So the gateway's Envoy holds no capability, and a small root
+process does that one step for it: `netns-connector`
+(`cmd/netns-connector`, `pkg/sandboxpolicy/httpgateway/netnsconnector`), a
+container of node-agent's own DaemonSet, shipped in node-agent's image.
+
+**Protocol.** One request per connection on a unix socket
+(`/run/kubescape-sandbox-connector/connector.sock`):
+`socket <pod ip:port>\n`, the pod address as Envoy prints
+`%DOWNSTREAM_REMOTE_ADDRESS%`. The answer is `ok <destination>\n` with the
+socket in `SCM_RIGHTS`, or `err <errno>\n`. The socket is a non-blocking TCP
+socket created in the pod's namespace, already connecting to the connection's
+original destination: the gateway never chooses where it goes. The gateway's
+shim (in sandbox-gateway) hands it to Envoy in place of the socket Envoy would
+have made there.
+
+**What it checks, per request,** failing closed with an errno:
+
+- the peer (`SO_PEERCRED`) is the gateway Envoy's uid, in a cgroup below a
+  gateway pod's cgroup (one that carries node-agent's limit pins,
+  `link_proxy_<cgroup id>_*`), else `EACCES`;
+- the request parses, else `EINVAL`;
+- node-agent's guard is attached to the connector's own cgroup (queried with
+  `BPF_PROG_QUERY` and checked by program name), else `ENOLINK`;
+- `conns` has an entry for the pod address and port: a live connection the
+  pod's redirect sent to this node's gateway. Its cgroup must still be bound
+  with the same binding id, else `EPERM`;
+- the rate limits: 200 sockets a second (burst 400) per pod address, 20 a
+  second (burst 64) per redirected connection, else `EPERM`; at most 64
+  requests at once, else `EAGAIN`;
+- the link of the pod address opens a network namespace, and it is the
+  namespace of the process that made the connection (`conns.pid`), else
+  `EPERM`. A connection whose process has exited fails closed;
+- the socket is created with `setfsuid` to the gateway's uid (its `sk_uid`, so
+  rules that match root's sockets do not apply), and its owner is checked with
+  `fstat`, else `EPERM`;
+- the connect itself runs under the guard and the limit: a denied destination
+  is `EPERM`.
+
+At start it refuses to run in a cgroup with child cgroups or without a
+`memory.max`, or with a socket directory that is not root-owned or is
+writable by others. `netns-connector -check` exits 0 only when the guard is
+attached (a readiness probe).
+
+**The guard.** A socket keeps the cgroup of the task that created it, and the
+cgroup socket hooks run the programs of the socket's cgroup, not the calling
+task's. So a socket the connector hands out is outside the gateway pod's
+limit: without more, the gateway could disconnect it (`connect(AF_UNSPEC)`)
+and connect it anywhere. node-agent therefore attaches to the connector's
+container cgroup:
+
+| Program | Hook | Rule |
+|---|---|---|
+| `guard_connect4`, `guard_connect6` | `cgroup/connect4`, `connect6` | only a task of a `connector_cgroups` cgroup may connect, and then only where the gateway pods' limit permits (`proxy_deny`, `proxy_allow`) |
+| `proxy_sendmsg4`, `proxy_sendmsg6` | `cgroup/sendmsg4`, `sendmsg6` | the gateway pods' limit |
+| `guard_bind4`, `guard_bind6` | `cgroup/bind4`, `bind6` | another task may bind only the wildcard address with port 0 |
+| `guard_sockopt` | `cgroup/setsockopt` | another task may set only what Envoy sets on an upstream socket (`SO_KEEPALIVE`, `TCP_NODELAY`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `IP_BIND_ADDRESS_NO_PORT`, `IPV6_V6ONLY`): no device binding, no IP options or routing headers (source routing past the checked destination), no `SO_RESERVE_MEM` |
+| `guard_ingress` | `cgroup_skb/ingress` | every packet to a listening socket of the cgroup is dropped: `listen()` has no cgroup hook, so a handed-out socket could otherwise accept connections inside a pod's namespace |
+
+The connector's cgroup id is written to `connector_cgroups` before the
+programs are attached, so the connector's own connect is never refused by
+them. The cgroup is found from the container collection: the container named
+`sandboxPolicyGatewayNetnsConnectorContainer` in node-agent's own pod. The
+gate counts the gateway as down while none runs, or while its guard is not
+fully attached (checked on every probe, like the gateway pods' limit).
+
+**The guard outlives the container.** A socket keeps its cgroup, and that
+cgroup's programs, after the connector's container is replaced. An explicit
+detach would still remove them, so the links of a connector cgroup that is no
+longer running are kept pinned (`link_connector_<cgroup id>_<program>`) until
+the kernel has released that cgroup: a released cgroup's link reports cgroup
+id 0, which happens only after its last socket was freed. A restart adopts the
+pins.
+
+**Memory.** Every upstream socket's buffers are charged to the connector's
+memory cgroup, not the gateway's. The chart sizes its limit for the gateway's
+concurrent upstream connections; past it the kernel shrinks socket buffers
+and, in the worst case, restarts the connector, after which only new
+connections fail until it is back.
+
+**Attribution.** Tools keyed on a socket's cgroup or on the task that
+connects now see the connector, not Envoy, for upstream connections.
+node-agent ignores its own pod for profiles and alerts. The packets still
+leave the pod's interface, so captures by network namespace see them as the
+pod's.
 
 ## Configuration and permissions
 
@@ -610,7 +698,8 @@ The SNI is never used.
 
 **Outbound limit.** `cgroup/connect4`, `connect6`, `sendmsg4` and `sendmsg6`
 programs refuse (EPERM) a destination in `proxy_deny` unless `proxy_allow` has
-it. The default deny set is loopback, `0.0.0.0/8`, `169.254.0.0/16` (cloud
+it. A `cgroup/setsockopt` program refuses IP options and IPv6 routing headers,
+which would route a connection past the destination the connect hook checked. The default deny set is loopback, `0.0.0.0/8`, `169.254.0.0/16` (cloud
 metadata), `::1`, `::`, `fe80::/10`, and the clouds' metadata and host
 services (`fd00:ec2::/32` on AWS, `fd20:ce::254` on GCP over IPv6,
 `100.100.100.200` on Alibaba Cloud, `168.63.129.16` on Azure, `192.0.0.192` on
@@ -820,9 +909,11 @@ the lookup the connect programs make are in
 same map, so both open one pin.
 
 The directory also holds the loader's own maps (`pending`, `cfg`, `stats`, `passive`,
-`proxy_deny`, `proxy_allow`, `proxy_stats`), one `link_<program>` pin per
-attachment at the pods cgroup, and one `link_proxy_<cgroup id>_<program>` pin per
-gateway pod attachment. They are not part of the contract.
+`proxy_deny`, `proxy_allow`, `proxy_stats`, `connector_cgroups`), one `link_<program>` pin per
+attachment at the pods cgroup, one `link_proxy_<cgroup id>_<program>` pin per
+gateway pod attachment and one `link_connector_<cgroup id>_<program>` pin per
+connector attachment. They are not part of the contract, except that the
+connector reads the gateway pods' cgroup ids from the `link_proxy_` names.
 
 **Access.** The kernel creates every pin root-owned, mode 0600. After each
 load, pins an earlier process left included, node-agent gives the group `sandboxPolicyGatewayProcessorGID` search on
@@ -918,9 +1009,28 @@ LSM to be active, and the kill tests need Linux 6.5.
 `TestProxyPassthroughThroughEnvoy` runs only when `HTTPGW_TEST_ENVOY` names an
 Envoy binary.
 
+The guard tests (`connector_linux_test.go`) run a stand-in connector in its own
+cgroup and a stand-in gateway as uid 65532 with no capability:
+`TestPassedSocketSkipsTheGatewayLimit` is the negative control (a handed-out
+socket ignores the limit on the gateway's cgroup); `TestGuardOnTheConnectorsCgroup`
+checks connect, reconnect after `AF_UNSPEC`, bind, the option allowlist and
+device binding, over IPv4 and IPv6; `TestGuardDropsListeners` that a listening
+socket gets no connection (and does without the guard); `TestGuardOutlivesTheConnector`
+that a replaced connector's cgroup keeps its guard across a restart until its
+last socket closes, and `TestGuardDetachedEarlyIsABypass` what an early detach
+would allow. `TestGatewayRefusesSourceRouting` covers the gateway pods' own
+setsockopt rule and `TestConnectorReadiness` the gate.
+
+The connector's tests (`netnsconnector`, the same needs plus the host's cgroup
+namespace: `--cgroupns=host`) build a pod and a destination namespace on veth
+pairs: `TestConnectorKeepsThePodsAddress` (the destination sees the pod's IPv4
+and IPv6 address, and the socket is owned by the gateway's uid),
+`TestConnectorRefuses` (each refusal next to an accepted request) and
+`TestConnectorNeedsAMemoryLimit`.
+
 One way to run them on a Linux host or VM, one container at a time:
 
 ```
-docker run --rm --privileged --pid=host -v /sys/fs/bpf:/sys/fs/bpf \
+docker run --rm --privileged --pid=host --cgroupns=host -v /sys/fs/bpf:/sys/fs/bpf \
   -v $PWD:/src -w /src/pkg/sandboxpolicy/httpgateway <golang image with iproute2> go test .
 ```
