@@ -100,8 +100,19 @@ var boundaries = []boundary{
 		notExternal: []string{clientGo, k8sInterface},
 	},
 	{
-		// The profile client interfaces without the generated clientset.
+		// The profile client interfaces and the conditional-fetch names
+		// (ErrProfileUnchanged, the known-checksum context) without the
+		// generated clientset.
 		root:        m("pkg/storage/profileclient"),
+		notModule:   []string{m("pkg/storage")},
+		notExternal: []string{clientGo, storageClientset},
+	},
+	{
+		// The container profile cache: profileclient, not package storage
+		// (whose StorageClient imports the generated clientset and
+		// client-go's scheme).
+		root:        m("pkg/objectcache/containerprofilecache"),
+		notModule:   []string{m("pkg/storage"), m("pkg/k8sclient")},
 		notExternal: []string{clientGo, storageClientset},
 	},
 	{
