@@ -7,8 +7,8 @@ package netnsconnector
 // namespace, a bpffs at /sys/fs/bpf, the host pid namespace and the ip command; skipped otherwise.
 // In a container: --privileged --pid=host --cgroupns=host -v /sys/fs/bpf:/sys/fs/bpf.
 //
-// A pod namespace (10.99.0.2, fd00:99::2) and a destination namespace (10.99.1.2, 10.99.1.3,
-// fd00:99:1::2) hang off this namespace, which stands in for the node. A client in a bound cgroup
+// A pod namespace (10.99.0.2, fd00:99::2) hangs off this namespace, which stands in for the node
+// and holds the destinations (10.99.1.2, 10.99.1.3, fd00:99:1::2) on a dummy interface. A client in a bound cgroup
 // and the pod namespace connects out and is redirected to a listener here; the connector (this
 // binary, in its own cgroup with node-agent's guard) answers the gateway (this binary, uid 101 with
 // no capability, in a gateway pod cgroup with node-agent's limit), and the destination answers with
@@ -170,8 +170,8 @@ func askConnector(sock, src string) string {
 	var st unix.Stat_t
 	_ = unix.Fstat(fd, &st)
 	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
-	if _, err := unix.Poll(pfd, 3000); err != nil {
-		return "poll: " + err.Error()
+	if n, err := unix.Poll(pfd, 3000); err != nil || n == 0 {
+		return fmt.Sprintf("connect: not established in 3 s (%v)", err)
 	}
 	if soErr, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR); soErr != 0 {
 		return "connect: " + syscall.Errno(soErr).Error()
@@ -244,32 +244,28 @@ func newWorldWith(t *testing.T, goGateway bool) *world {
 		_ = httpgateway.Remove(w.pinDir)
 		removeCgroups(w.parent)
 	})
-	for _, ns := range []string{"ncpod", "ncdst", "ncother"} {
+	for _, ns := range []string{"ncpod", "ncother"} {
 		_ = exec.Command("ip", "netns", "del", ns).Run()
 		run(t, "ip", "netns", "add", ns)
 		t.Cleanup(func() { _ = exec.Command("ip", "netns", "del", ns).Run() })
 	}
 	run(t, "ip", "link", "add", "ncvpod", "type", "veth", "peer", "name", "eth0", "netns", "ncpod")
-	run(t, "ip", "link", "add", "ncvdst", "type", "veth", "peer", "name", "eth0", "netns", "ncdst")
+	// The destinations are local addresses here, so nothing is forwarded (a CI host's FORWARD policy may drop it).
+	run(t, "ip", "link", "add", "ncdst0", "type", "dummy")
 	t.Cleanup(func() {
 		_ = exec.Command("ip", "link", "del", "ncvpod").Run()
-		_ = exec.Command("ip", "link", "del", "ncvdst").Run()
+		_ = exec.Command("ip", "link", "del", "ncdst0").Run()
 	})
 	for _, c := range [][]string{
 		{"addr", "add", "10.99.0.1/24", "dev", "ncvpod"}, {"-6", "addr", "add", "fd00:99::1/64", "dev", "ncvpod", "nodad"}, {"link", "set", "ncvpod", "up"},
-		{"addr", "add", "10.99.1.1/24", "dev", "ncvdst"}, {"-6", "addr", "add", "fd00:99:1::1/64", "dev", "ncvdst", "nodad"}, {"link", "set", "ncvdst", "up"},
+		{"addr", "add", "10.99.1.2/32", "dev", "ncdst0"}, {"addr", "add", "10.99.1.3/32", "dev", "ncdst0"},
+		{"-6", "addr", "add", "fd00:99:1::2/128", "dev", "ncdst0", "nodad"}, {"link", "set", "ncdst0", "up"},
 		{"-n", "ncpod", "addr", "add", "10.99.0.2/24", "dev", "eth0"}, {"-n", "ncpod", "-6", "addr", "add", "fd00:99::2/64", "dev", "eth0", "nodad"},
 		{"-n", "ncpod", "link", "set", "eth0", "up"}, {"-n", "ncpod", "link", "set", "lo", "up"},
 		{"-n", "ncpod", "route", "add", "default", "via", "10.99.0.1"}, {"-n", "ncpod", "-6", "route", "add", "default", "via", "fd00:99::1"},
-		{"-n", "ncdst", "addr", "add", "10.99.1.2/24", "dev", "eth0"}, {"-n", "ncdst", "addr", "add", "10.99.1.3/24", "dev", "eth0"},
-		{"-n", "ncdst", "-6", "addr", "add", "fd00:99:1::2/64", "dev", "eth0", "nodad"},
-		{"-n", "ncdst", "link", "set", "eth0", "up"}, {"-n", "ncdst", "link", "set", "lo", "up"},
-		{"-n", "ncdst", "route", "add", "default", "via", "10.99.1.1"}, {"-n", "ncdst", "-6", "route", "add", "default", "via", "fd00:99:1::1"},
 	} {
 		run(t, "ip", c...)
 	}
-	run(t, "sysctl", "-qw", "net.ipv4.ip_forward=1")
-	run(t, "sysctl", "-qw", "net.ipv6.conf.all.forwarding=1")
 
 	// Cgroups: the bound pod, a gateway pod and its container, a sibling, node-agent's pod and its connector.
 	mk := func(rel string) (string, uint64) {
@@ -337,7 +333,7 @@ func newWorldWith(t *testing.T, goGateway bool) *world {
 			}
 		}()
 	}
-	w.startIn("ncdst", "", "server,"+strings.Join([]string{dstOK.String(), dstDenied.String(), dstOK6.String()}, ","), true)
+	w.startIn("", "", "server,"+strings.Join([]string{dstOK.String(), dstDenied.String(), dstOK6.String()}, ","), true)
 
 	// node-agent's links, and the socket directory (root-owned 0755).
 	w.linkDir = t.TempDir()
