@@ -623,7 +623,8 @@ func sharedBinary(t *testing.T) string {
 			return
 		}
 		_, err = io.Copy(dst, self)
-		sharedErr = errors.Join(err, dst.Close(), os.Chmod(dir, 0o755))
+		sharedDir = dir
+		sharedErr = errors.Join(err, dst.Close(), os.Chmod(sharedPath, 0o755), os.Chmod(dir, 0o755))
 	})
 	if sharedErr != nil {
 		t.Fatal(sharedErr)
@@ -635,4 +636,6 @@ var (
 	sharedOnce sync.Once
 	sharedPath string
 	sharedErr  error
+	// sharedDir is removed when the package's tests end.
+	sharedDir string
 )

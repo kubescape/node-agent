@@ -56,7 +56,11 @@ func TestMain(m *testing.M) {
 		runRole(role)
 		return
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	if sharedDir != "" {
+		_ = os.RemoveAll(sharedDir)
+	}
+	os.Exit(code)
 }
 
 func runRole(role string) {
@@ -582,7 +586,7 @@ func TestConnectorThroughEnvoy(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := filepath.Join(dir, "envoy.yaml")
-	if err := os.WriteFile(cfg, []byte(envoyConfig), 0o644); err != nil {
+	if err := errors.Join(os.WriteFile(cfg, []byte(envoyConfig), 0o644), os.Chmod(cfg, 0o644)); err != nil {
 		t.Fatal(err)
 	}
 	cg, err := os.Open(w.gwCtr)
@@ -636,7 +640,11 @@ func TestConnectorThroughEnvoy(t *testing.T) {
 	}
 	expectPrefix(t, "ipv4 through envoy", dial(dstOK), fmt.Sprintf("peer=%s:", podIP))
 	expectPrefix(t, "ipv6 through envoy", dial(dstOK6), fmt.Sprintf("peer=[%s]:", podIP6))
-	expectPrefix(t, "denied destination through envoy", dial(dstDenied), "reply: ")
+	denied := dial(dstDenied)
+	expectPrefix(t, "denied destination through envoy", denied, "reply: ")
+	if strings.Contains(denied, "timeout") {
+		t.Errorf("denied destination through envoy: %q, want the connection closed, not a hang", denied)
+	}
 	expectPrefix(t, "again after a refusal", dial(dstOK), fmt.Sprintf("peer=%s:", podIP))
 }
 
@@ -663,7 +671,8 @@ func sharedBinary(t *testing.T) string {
 			return
 		}
 		_, err = io.Copy(dst, self)
-		sharedErr = errors.Join(err, dst.Close(), os.Chmod(dir, 0o755))
+		sharedDir = dir
+		sharedErr = errors.Join(err, dst.Close(), os.Chmod(sharedPath, 0o755), os.Chmod(dir, 0o755))
 	})
 	if sharedErr != nil {
 		t.Fatal(sharedErr)
@@ -675,6 +684,8 @@ var (
 	sharedOnce sync.Once
 	sharedPath string
 	sharedErr  error
+	// sharedDir is removed when the package's tests end.
+	sharedDir string
 )
 
 func TestCheckSocketDir(t *testing.T) {

@@ -70,6 +70,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.SocketUID <= 0 {
 		return nil, errors.New("the sockets' owner must not be root")
 	}
+	if !filepath.IsAbs(cfg.Socket) {
+		return nil, fmt.Errorf("the socket path %q must be absolute", cfg.Socket)
+	}
 	if cfg.MaxInflight <= 0 || cfg.Timeout <= 0 {
 		return nil, errors.New("MaxInflight and Timeout must be positive")
 	}

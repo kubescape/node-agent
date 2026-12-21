@@ -87,7 +87,11 @@ func TestMain(m *testing.M) {
 		runOpen(spec)
 		return
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	if sharedDir != "" {
+		_ = os.RemoveAll(sharedDir)
+	}
+	os.Exit(code)
 }
 
 // runClient makes count connections to target, one at a time. spec is
