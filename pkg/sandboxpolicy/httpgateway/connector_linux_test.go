@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -307,7 +308,7 @@ func (g *guardEnv) guardCmd(dir, role string, cred *syscall.Credential) *exec.Cm
 		g.t.Fatal(err)
 	}
 	g.t.Cleanup(func() { _ = cg.Close() })
-	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd := exec.Command(sharedBinary(g.t), "-test.run=^$")
 	cmd.Env = append(os.Environ(), guardRoleEnv+"="+role)
 	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(cg.Fd()), Credential: cred}
 	return cmd
@@ -598,3 +599,40 @@ func TestConnectorReadiness(t *testing.T) {
 		t.Error("healthy with no connector")
 	}
 }
+
+// sharedBinary is a copy of this test binary that other users can run: the go test build
+// directory is private to the user that ran go test.
+func sharedBinary(t *testing.T) string {
+	t.Helper()
+	sharedOnce.Do(func() {
+		dir, err := os.MkdirTemp("/tmp", "sharedtest")
+		if err != nil {
+			sharedErr = err
+			return
+		}
+		self, err := os.Open(os.Args[0])
+		if err != nil {
+			sharedErr = err
+			return
+		}
+		defer func() { _ = self.Close() }()
+		sharedPath = filepath.Join(dir, "test")
+		dst, err := os.OpenFile(sharedPath, os.O_CREATE|os.O_WRONLY, 0o755)
+		if err != nil {
+			sharedErr = err
+			return
+		}
+		_, err = io.Copy(dst, self)
+		sharedErr = errors.Join(err, dst.Close(), os.Chmod(dir, 0o755))
+	})
+	if sharedErr != nil {
+		t.Fatal(sharedErr)
+	}
+	return sharedPath
+}
+
+var (
+	sharedOnce sync.Once
+	sharedPath string
+	sharedErr  error
+)

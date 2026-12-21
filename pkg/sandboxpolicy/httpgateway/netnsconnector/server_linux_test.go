@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -27,6 +28,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -380,7 +382,7 @@ func (w *world) relink(a netip.Addr, ns string) {
 // wait it waits for the first line, else returns it. The process lives until the test ends.
 func (w *world) startIn(ns, dir, role string, wait bool) (first string, stdin io.WriteCloser) {
 	w.t.Helper()
-	args := []string{os.Args[0], "-test.run=^$"}
+	args := []string{sharedBinary(w.t), "-test.run=^$"}
 	if ns != "" {
 		args = append([]string{"ip", "netns", "exec", ns}, args...)
 	}
@@ -449,7 +451,7 @@ func (w *world) ask(dir string, uid int, src string) string {
 		w.t.Fatal(err)
 	}
 	defer func() { _ = cg.Close() }()
-	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd := exec.Command(sharedBinary(w.t), "-test.run=^$")
 	cmd.Env = append(os.Environ(), roleEnv+"=gateway,"+w.sock+","+src)
 	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(cg.Fd()), Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gatewayUID), Groups: []uint32{}}}
 	out, err := cmd.CombinedOutput()
@@ -641,3 +643,40 @@ func TestConnectorThroughEnvoy(t *testing.T) {
 	expectPrefix(t, "denied destination through envoy", dial(dstDenied), "reply: ")
 	expectPrefix(t, "again after a refusal", dial(dstOK), fmt.Sprintf("peer=%s:", podIP))
 }
+
+// sharedBinary is a copy of this test binary that other users can run: the go test build
+// directory is private to the user that ran go test.
+func sharedBinary(t *testing.T) string {
+	t.Helper()
+	sharedOnce.Do(func() {
+		dir, err := os.MkdirTemp("/tmp", "sharedtest")
+		if err != nil {
+			sharedErr = err
+			return
+		}
+		self, err := os.Open(os.Args[0])
+		if err != nil {
+			sharedErr = err
+			return
+		}
+		defer func() { _ = self.Close() }()
+		sharedPath = filepath.Join(dir, "test")
+		dst, err := os.OpenFile(sharedPath, os.O_CREATE|os.O_WRONLY, 0o755)
+		if err != nil {
+			sharedErr = err
+			return
+		}
+		_, err = io.Copy(dst, self)
+		sharedErr = errors.Join(err, dst.Close(), os.Chmod(dir, 0o755))
+	})
+	if sharedErr != nil {
+		t.Fatal(sharedErr)
+	}
+	return sharedPath
+}
+
+var (
+	sharedOnce sync.Once
+	sharedPath string
+	sharedErr  error
+)
