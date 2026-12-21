@@ -31,6 +31,11 @@ type ManagerOptions struct {
 	// "http://192.168.1.10:18444". Prober replaces it when set.
 	HealthURL string
 	Prober    Prober
+	// Handoff runs the blue/green upgrade between two gateway pods (zero: off, one pod on Gateway's port).
+	// With it the health ports come from its pairs, on Gateway's address, and HealthURL and Prober are unused.
+	Handoff Handoff
+	// OnHandoff is told when the redirect moved to a new gateway pod (nil: not told).
+	OnHandoff func(from, to uint16, started time.Time)
 	Gate      GateConfig
 	// LookupSocket is the path of the workload lookup socket ("" serves none).
 	LookupSocket string
@@ -117,7 +122,8 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	if opts.Pods == nil {
 		return nil, errors.New("httpgateway: Pods is required")
 	}
-	if opts.Prober == nil {
+	handoff := opts.Handoff.Enabled()
+	if opts.Prober == nil && !handoff {
 		if opts.HealthURL == "" {
 			return nil, errors.New("httpgateway: HealthURL or Prober is required")
 		}
@@ -140,6 +146,17 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		if lookup, err = ListenLookup(opts.LookupSocket, opts.ProcessorGID); err != nil {
 			return nil, err
 		}
+	}
+	if handoff {
+		// A restart keeps the pod the last run redirected to.
+		port, err := PinnedGatewayPort(opts.PinDir)
+		if err != nil && opts.Report != nil {
+			opts.Report(err)
+		}
+		if _, ok := opts.Handoff.pair(port); !ok {
+			port = opts.Handoff.A.Listener
+		}
+		opts.Gateway = netip.AddrPortFrom(opts.Gateway.Addr(), port)
 	}
 	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6, ProcessorGID: opts.ProcessorGID})
 	if err != nil {
@@ -198,8 +215,11 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	go func() {
 		defer m.wg.Done()
 		prober := opts.Prober
+		if handoff {
+			prober = m.handoffProber(runCtx)
+		}
 		if opts.Proxy != nil {
-			prober = limitedProber{Prober: opts.Prober, m: m}
+			prober = limitedProber{Prober: prober, m: m}
 		}
 		m.gate.Run(runCtx, prober, m.report)
 	}()
@@ -220,6 +240,25 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		}
 	}()
 	return m, nil
+}
+
+// handoffProber probes both gateway pairs and moves the redirect between them.
+func (m *Manager) handoffProber(ctx context.Context) *handoffProber {
+	o := m.opts
+	client := &http.Client{Transport: ProbeTransport()}
+	probers := map[PortPair]Prober{}
+	for _, p := range []PortPair{o.Handoff.A, o.Handoff.B} {
+		probers[p] = HTTPProber{Base: "http://" + netip.AddrPortFrom(o.Gateway.Addr(), p.Health).String(), Client: client}
+	}
+	return &handoffProber{
+		h: o.Handoff, probe: func(p PortPair) Prober { return probers[p] },
+		set: func(port uint16) error {
+			return m.redirect.SetGateway(netip.AddrPortFrom(o.Gateway.Addr(), port), o.Gateway6)
+		},
+		limited:    func() bool { return o.Proxy == nil || m.proxyReady(ctx) },
+		healthyFor: o.Gate.HealthyFor, certMargin: o.Gate.CertMargin, now: o.Now,
+		report: m.report, onFlip: o.OnHandoff, active: o.Gateway.Port(),
+	}
 }
 
 func (m *Manager) report(err error) {

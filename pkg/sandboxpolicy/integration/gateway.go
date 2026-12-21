@@ -15,6 +15,8 @@ import (
 	securejoin "github.com/cyphar/filepath-securejoin"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/host"
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
@@ -32,6 +34,8 @@ type GatewayOptions struct {
 	Enabled bool
 	// ListenPort and HealthPort are the gateway's listeners on the node address.
 	ListenPort, HealthPort int
+	// HandoffPort and HandoffHealthPort are the second pair of the blue/green upgrade (0: off, one shared pair).
+	HandoffPort, HandoffHealthPort int
 	// LookupSocket is the path of the workload lookup socket.
 	LookupSocket string
 	// ProcessorGID may read the conns and bindings pins and use the lookup socket (0: root only).
@@ -235,6 +239,13 @@ func (s *Service) startGateway(ctx context.Context) {
 			s.report(fmt.Errorf("sandbox gateway netns links are off; removing them: %w", err))
 		}
 	}
+	if o := s.options.Gateway; (!o.Enabled || !s.handoff().Enabled()) && o.LookupSocket != "" {
+		// Gateway pods that read it would wait for a handoff nobody runs.
+		f := filepath.Join(filepath.Dir(o.LookupSocket), httpgateway.ActivePortFile)
+		if err := httpgateway.RemoveActivePort(f); err != nil {
+			s.report(fmt.Errorf("sandbox gateway handoff is off; removing %s: %w", f, err))
+		}
+	}
 	if !s.options.Gateway.Enabled {
 		if root != "" {
 			if err := httpgateway.Remove(filepath.Join(root, gatewayPinDir)); err != nil {
@@ -320,9 +331,13 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 			return err
 		}
 	}
-	// The gateway pod holds no capability to set it: queued connections move to the next Envoy on an upgrade.
-	if err := httpgateway.SetNetNSSysctl(filepath.Join(host.HostProcFs, "1", "ns", "net"), filepath.Join(host.HostProcFs, migrateReqSysctl), "1"); err != nil {
-		s.report(fmt.Errorf("sandbox gateway: net.ipv4.tcp_migrate_req=1 not set on the node (Linux 5.14 or later), so gateway upgrades reset queued connections: %w", err))
+	handoff := s.handoff()
+	// Without the handoff both gateway pods share the port: queued connections must move to the next Envoy on an
+	// upgrade, and the gateway pod holds no capability to set it.
+	if !handoff.Enabled() {
+		if err := httpgateway.SetNetNSSysctl(filepath.Join(host.HostProcFs, "1", "ns", "net"), filepath.Join(host.HostProcFs, migrateReqSysctl), "1"); err != nil {
+			s.report(fmt.Errorf("sandbox gateway: net.ipv4.tcp_migrate_req=1 not set on the node (Linux 5.14 or later), so gateway upgrades reset queued connections: %w", err))
+		}
 	}
 	manager, err := httpgateway.StartManager(ctx, httpgateway.ManagerOptions{
 		PinDir:       filepath.Join(root, gatewayPinDir),
@@ -331,6 +346,10 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		Gateway:      netip.AddrPortFrom(addr, uint16(o.ListenPort)),
 		Gateway6:     addr6,
 		HealthURL:    "http://" + netip.AddrPortFrom(addr, uint16(o.HealthPort)).String(),
+		Handoff:      handoff,
+		OnHandoff: func(from, to uint16, started time.Time) {
+			logger.L().Info("sandbox gateway handoff: the redirect moved to the new gateway pod", helpers.Int("from", int(from)), helpers.Int("to", int(to)), helpers.String("podStartedAt", started.Format(time.RFC3339)))
+		},
 		Gate:         o.Gate,
 		LookupSocket: o.LookupSocket,
 		ProcessorGID: o.ProcessorGID,
@@ -353,6 +372,19 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	s.gateway.Store(manager)
 	context.AfterFunc(ctx, stopWatch) // the caches live as long as the service
 	return nil
+}
+
+// handoff is the blue/green upgrade the options configure (zero ports or no lookup socket directory: off).
+func (s *Service) handoff() httpgateway.Handoff {
+	o := s.options.Gateway
+	if (o.HandoffPort == 0 && o.HandoffHealthPort == 0) || o.LookupSocket == "" {
+		return httpgateway.Handoff{}
+	}
+	return httpgateway.Handoff{
+		A:          httpgateway.PortPair{Listener: uint16(o.ListenPort), Health: uint16(o.HealthPort)},
+		B:          httpgateway.PortPair{Listener: uint16(o.HandoffPort), Health: uint16(o.HandoffHealthPort)},
+		ActiveFile: filepath.Join(filepath.Dir(o.LookupSocket), httpgateway.ActivePortFile),
+	}
 }
 
 // newNetNSLinks reads the named namespaces through the host root and never links the node's own namespace.

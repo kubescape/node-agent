@@ -273,6 +273,9 @@ type SandboxPolicyGatewayConfig struct {
 	// health listener on the node address.
 	ListenPort int `mapstructure:"sandboxPolicyGatewayListenPort"`
 	HealthPort int `mapstructure:"sandboxPolicyGatewayHealthPort"`
+	// HandoffPort and HandoffHealthPort are the second pair of the blue/green gateway upgrade (both 0: off).
+	HandoffPort       int `mapstructure:"sandboxPolicyGatewayHandoffPort"`
+	HandoffHealthPort int `mapstructure:"sandboxPolicyGatewayHandoffHealthPort"`
 	// LookupSocket is the unix socket node-agent serves workload lookups on.
 	LookupSocket string `mapstructure:"sandboxPolicyGatewayLookupSocket"`
 	// ProcessorGID is the gateway processor's group: it may read the conns and bindings pins and use the lookup socket (0: root only).
@@ -329,6 +332,24 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 	for name, port := range map[string]int{"sandboxPolicyGatewayListenPort": g.ListenPort, "sandboxPolicyGatewayHealthPort": g.HealthPort} {
 		if port < 1 || port > 65535 {
 			return fmt.Errorf("%s must be a port number, got %d", name, port)
+		}
+	}
+	if g.HandoffPort != 0 || g.HandoffHealthPort != 0 {
+		ports := map[int]string{}
+		for _, p := range []struct {
+			name string
+			port int
+		}{{"sandboxPolicyGatewayListenPort", g.ListenPort}, {"sandboxPolicyGatewayHealthPort", g.HealthPort}, {"sandboxPolicyGatewayHandoffPort", g.HandoffPort}, {"sandboxPolicyGatewayHandoffHealthPort", g.HandoffHealthPort}} {
+			if p.port < 1 || p.port > 65535 {
+				return fmt.Errorf("%s must be a port number when the handoff is on, got %d", p.name, p.port)
+			}
+			if other, dup := ports[p.port]; dup {
+				return fmt.Errorf("%s and %s are both %d", other, p.name, p.port)
+			}
+			ports[p.port] = p.name
+		}
+		if g.LookupSocket == "" {
+			return fmt.Errorf("the gateway handoff needs sandboxPolicyGatewayLookupSocket: the active port is written beside it")
 		}
 	}
 	if g.NetnsUpstream && (!filepath.IsAbs(g.NetnsLinkDir) || filepath.Clean(g.NetnsLinkDir) != g.NetnsLinkDir || g.NetnsLinkDir == "/") {
@@ -426,6 +447,8 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayEnabled", false)
 	viper.SetDefault("sandboxPolicyGatewayListenPort", 18443)
 	viper.SetDefault("sandboxPolicyGatewayHealthPort", 18444)
+	viper.SetDefault("sandboxPolicyGatewayHandoffPort", 0)
+	viper.SetDefault("sandboxPolicyGatewayHandoffHealthPort", 0)
 	viper.SetDefault("sandboxPolicyGatewayLookupSocket", "/run/kubescape-sandbox/lookup.sock")
 	viper.SetDefault("sandboxPolicyGatewayProcessorGID", 0)
 	viper.SetDefault("sandboxPolicyGatewayTrustNamespace", "")

@@ -553,6 +553,8 @@ Redirects every TCP connection of a bound pod, in-cluster destinations included,
 | `sandboxPolicyGatewayEnabled` | bool | `false` | Start the redirect. Turning it off removes its pinned programs and maps |
 | `sandboxPolicyGatewayListenPort` | int | `18443` | The gateway's redirect listener on the node address |
 | `sandboxPolicyGatewayHealthPort` | int | `18444` | The gateway's health listener on the node address |
+| `sandboxPolicyGatewayHandoffPort` | int | `0` | Listener port of the gateway's second port pair, for the blue/green upgrade (0 with the health port 0: off) |
+| `sandboxPolicyGatewayHandoffHealthPort` | int | `0` | Health port of that pair |
 | `sandboxPolicyGatewayLookupSocket` | string | `/run/kubescape-sandbox/lookup.sock` | Unix socket for workload lookups; empty serves none |
 | `sandboxPolicyGatewayProcessorGID` | int | `0` | Group of the gateway's processor (65532 in the kubescape-operator chart). It gets search on the redirect's pin directory, read on the `conns` and `bindings` pins, and the lookup socket; every other pin stays root's. 0: root only, so the processor cannot open the maps |
 | `sandboxPolicyGatewayTrustNamespace` | string | node-agent's namespace | Namespace of the `sandbox-gateway-trust` ConfigMap |

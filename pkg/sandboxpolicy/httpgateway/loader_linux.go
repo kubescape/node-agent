@@ -530,6 +530,26 @@ func monoNow() (uint64, error) {
 	return uint64(ts.Nano()), nil
 }
 
+// PinnedGatewayPort returns the redirect listener port an earlier run left in the pinned cfg (0: none).
+func PinnedGatewayPort(dir string) (uint16, error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(dir, "cfg"), nil)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("httpgateway: open the pinned cfg map: %w", err)
+	}
+	defer func() { _ = m.Close() }()
+	if m.Type() != ebpf.Array || m.KeySize() != 4 || m.ValueSize() < 6 {
+		return 0, nil
+	}
+	value := make([]byte, m.ValueSize())
+	if err := m.Lookup(uint32(0), value); err != nil {
+		return 0, fmt.Errorf("httpgateway: read the pinned cfg: %w", err)
+	}
+	return binary.BigEndian.Uint16(value[4:6]), nil
+}
+
 // pinnedLease returns the lease state Load starts with: the pinned cfg's, also from an older layout that has it.
 // With no pin, or a layout before the lease (whose gate never failed open for a missing node-agent), it is fresh.
 func pinnedLease(dir string) (leaseState, error) {

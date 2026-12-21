@@ -298,6 +298,27 @@ known. Each such case is counted per pod (`PreAttachBypass` in `Status`): the
 pod may still hold direct connections that the redirect would now send to the
 gateway.
 
+### Gateway upgrades
+
+With `sandboxPolicyGatewayHandoffPort` and `sandboxPolicyGatewayHandoffHealthPort`
+set, a gateway upgrade is a blue/green handoff between two port pairs: A
+(`sandboxPolicyGatewayListenPort`, `sandboxPolicyGatewayHealthPort`) and B (the
+handoff ports). The redirect's `cfg` map holds the listener port in use; a
+restart keeps the one the pinned map holds. node-agent writes that port to
+`active-port`, beside the lookup socket, for the gateway pods: a new pod takes
+the other pair, and is Ready only once `active-port` names its listener.
+
+Every probe round asks both health ports. The gate sees only the pair in use.
+node-agent moves the redirect to the other pair when its pod has been healthy
+(Envoy, processor, certificates, as for the gate) for `HealthyFor` with one
+`startedAt`, every gateway pod has its outbound limit, and that pod is newer
+than the one in use (`startedAt` on `/healthz/certs`) or the one in use is
+down. It writes the port into `cfg`, keeping the lease, then `active-port`.
+New connections go to the new pod; open ones stay on the old one, which
+drains after the DaemonSet controller stops it. The redirect never moves back
+to the older pod while the newer one serves. With the handoff off, node-agent
+removes `active-port`, so gateway pods take pair A and share it.
+
 ### Node-agent lease
 
 The gate values are written by node-agent, so on their own they would stay
@@ -724,7 +745,8 @@ A mount's fixed `subPath` is joined to the hostPath first, so `/` with
 `subPath: var/log` does not count and with `subPath: sys/fs/bpf` does; a
 `subPathExpr` is judged by the whole volume.
 
-So the gateway pod needs no privileged init container, node-agent sets
+Without the blue/green handoff (see "Gateway upgrades"), so the gateway pod
+needs no privileged init container, node-agent sets
 `net.ipv4.tcp_migrate_req=1` in the node's network namespace each time the
 redirect starts (from a thread that entered `/proc/1/ns/net`, through the
 host's `/proc`): during a surge rollout, connections queued on the old Envoy's

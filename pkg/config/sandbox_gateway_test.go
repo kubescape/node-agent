@@ -140,6 +140,9 @@ func TestSandboxGatewayRefusals(t *testing.T) {
 		"relative netns link dir":          {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "run/netns"}`, "sandboxPolicyGatewayNetnsLinkDir"},
 		"root netns link dir":              {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "/"}`, "sandboxPolicyGatewayNetnsLinkDir"},
 		"unclean netns link dir":           {`{` + base + `, "sandboxPolicyGatewayNetnsUpstream": true, "sandboxPolicyGatewayNetnsLinkDir": "/run/../netns"}`, "sandboxPolicyGatewayNetnsLinkDir"},
+		"half a handoff pair":              {`{` + base + `, "sandboxPolicyGatewayHandoffPort": 18445}`, "sandboxPolicyGatewayHandoffHealthPort"},
+		"handoff port reused":              {`{` + base + `, "sandboxPolicyGatewayHandoffPort": 18443, "sandboxPolicyGatewayHandoffHealthPort": 18446}`, "both 18443"},
+		"handoff without lookup socket":    {`{` + base + `, "sandboxPolicyGatewayHandoffPort": 18445, "sandboxPolicyGatewayHandoffHealthPort": 18446, "sandboxPolicyGatewayLookupSocket": ""}`, "sandboxPolicyGatewayLookupSocket"},
 	} {
 		_, err := loadGatewayConfig(t, tc.json)
 		if assert.Error(t, err, name) {
@@ -149,4 +152,12 @@ func TestSandboxGatewayRefusals(t *testing.T) {
 	// A disabled gateway is not validated: its keys are not in use.
 	_, err := loadGatewayConfig(t, `{"sandboxPolicyGatewayListenPort": 0}`)
 	assert.NoError(t, err)
+}
+
+func TestSandboxGatewayHandoffKeys(t *testing.T) {
+	cfg, err := loadGatewayConfig(t, `{"kubernetesMode": true, "sandboxPolicyEnabled": true, "sandboxPolicyContainerdSocket": "/run/containerd/containerd.sock",
+		"sandboxPolicyGatewayEnabled": true, "sandboxPolicyGatewayHandoffPort": 18445, "sandboxPolicyGatewayHandoffHealthPort": 18446}`)
+	require.NoError(t, err)
+	assert.Equal(t, 18445, cfg.SandboxPolicyGateway.HandoffPort)
+	assert.Equal(t, 18446, cfg.SandboxPolicyGateway.HandoffHealthPort)
 }
