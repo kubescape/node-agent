@@ -93,6 +93,22 @@ func runRole(role string) {
 		}
 		fmt.Println(c.LocalAddr())
 		_, _ = io.Copy(io.Discard, os.Stdin)
+	case "dial":
+		// Connect, send a line, print the reply.
+		c, err := net.DialTimeout("tcp", arg, 3*time.Second)
+		if err != nil {
+			fmt.Println("dial:", err)
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = fmt.Fprintln(c, "hello")
+		reply, err := bufio.NewReader(c).ReadString('\n')
+		if err != nil {
+			fmt.Println("reply:", err)
+			return
+		}
+		fmt.Println(strings.TrimSpace(reply))
 	case "connector":
 		var cfg Config
 		if err := json.Unmarshal([]byte(arg), &cfg); err != nil {
@@ -191,7 +207,10 @@ func run(t *testing.T, name string, args ...string) {
 	}
 }
 
-func newWorld(t *testing.T) *world {
+func newWorld(t *testing.T) *world { return newWorldWith(t, true) }
+
+// newWorldWith builds the world; without goGateway nothing listens on the gateway address.
+func newWorldWith(t *testing.T, goGateway bool) *world {
 	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
@@ -298,6 +317,9 @@ func newWorld(t *testing.T) *world {
 
 	// The gateway listener: accepts redirected connections and holds them.
 	for _, a := range []string{gw4.String(), netip.AddrPortFrom(gw6, gw4.Port()).String()} {
+		if !goGateway {
+			break
+		}
 		l, err := net.Listen("tcp", a)
 		if err != nil {
 			t.Fatal(err)
@@ -502,4 +524,120 @@ func TestConnectorNeedsAMemoryLimit(t *testing.T) {
 	cfg, _ := json.Marshal(Config{Socket: w.sock, SocketUID: gatewayUID, GatewayUID: uint32(gatewayUID), PinDir: w.pinDir, LinkDir: w.linkDir, CgroupRoot: "/sys/fs/cgroup", ProcRoot: "/proc", MaxInflight: 1, Timeout: time.Second})
 	line, _ := w.startIn("", w.connector, "connector,"+string(cfg), false)
 	expectPrefix(t, "no memory.max", line, "new: the connector's container needs a memory limit")
+}
+
+// envoyConfig is the gateway's netns upstream shape: original destination, filter state naming
+// <prefix>/<pod ip:port>, per-downstream pools, the filter state address selector.
+const envoyConfig = `
+node: { id: test, cluster: test }
+static_resources:
+  listeners:
+  - name: l4
+    address: { socket_address: { address: "::", port_value: 18500, ipv4_compat: true } }
+    listener_filters:
+    - name: envoy.filters.listener.original_dst
+      typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst }
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.set_filter_state
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.set_filter_state.v3.Config
+          on_new_connection:
+          - object_key: envoy.network.upstream_bind_override.network_namespace
+            factory_key: envoy.hashable_string
+            format_string: { text_format_source: { inline_string: "/run/kubescape-sandbox/netns/%DOWNSTREAM_REMOTE_ADDRESS%" } }
+            shared_with_upstream: ONCE
+      - name: envoy.filters.network.tcp_proxy
+        typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy, stat_prefix: l4, cluster: orig_dst_netns }
+  clusters:
+  - name: orig_dst_netns
+    type: ORIGINAL_DST
+    lb_policy: CLUSTER_PROVIDED
+    connect_timeout: 5s
+    connection_pool_per_downstream_connection: true
+    upstream_connection_options: { tcp_keepalive: { keepalive_time: 10, keepalive_interval: 5, keepalive_probes: 2 } }
+    upstream_bind_config:
+      source_address: { address: 0.0.0.0, port_value: 0 }
+      extra_source_addresses: [{ address: { address: "::", port_value: 0 } }]
+      local_address_selector:
+        name: envoy.upstream.local_address_selector.filter_state_override
+        typed_config: { "@type": type.googleapis.com/envoy.extensions.local_address_selectors.filter_state_override.v3.Config }
+`
+
+// TestConnectorThroughEnvoy runs stock Envoy as uid 101 with no capability and the gateway's
+// LD_PRELOAD shim, against the real connector and guard: the destination sees the pod. It runs
+// only when NETNSCONN_TEST_ENVOY names an Envoy binary and NETNSCONN_TEST_SHIM the shim.
+func TestConnectorThroughEnvoy(t *testing.T) {
+	envoy, shim := os.Getenv("NETNSCONN_TEST_ENVOY"), os.Getenv("NETNSCONN_TEST_SHIM")
+	if envoy == "" || shim == "" {
+		t.Skip("NETNSCONN_TEST_ENVOY and NETNSCONN_TEST_SHIM are not set")
+	}
+	w := newWorldWith(t, false)
+	w.startConnector(DefaultLimits)
+	w.guard()
+	dir, err := os.MkdirTemp("/tmp", "netnsenvoy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "envoy.yaml")
+	if err := os.WriteFile(cfg, []byte(envoyConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cg, err := os.Open(w.gwCtr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cg.Close() }()
+	logFile, err := os.Create(filepath.Join(dir, "envoy.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(envoy, "-c", cfg, "--disable-hot-restart", "-l", "warn", "--base-id", "7")
+	cmd.Env = []string{"LD_PRELOAD=" + shim, "NETNS_SHIM_PREFIX=/run/kubescape-sandbox/netns", "NETNS_SHIM_CONNECTOR=" + w.sock}
+	cmd.Stdout, cmd.Stderr = logFile, logFile
+	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(cg.Fd()), Credential: &syscall.Credential{Uid: uint32(gatewayUID), Gid: uint32(gatewayUID), Groups: []uint32{}}}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if t.Failed() {
+			out, _ := os.ReadFile(logFile.Name())
+			t.Logf("envoy log:\n%s", out)
+		}
+	})
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		c, err := net.DialTimeout("tcp", gw4.String(), time.Second)
+		if err == nil {
+			_ = c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("envoy did not listen: %v", err)
+		}
+	}
+	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", cmd.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(string(status), "\n") {
+		if strings.HasPrefix(l, "CapEff:") || strings.HasPrefix(l, "CapPrm:") || strings.HasPrefix(l, "CapAmb:") {
+			if !strings.HasSuffix(l, "0000000000000000") {
+				t.Errorf("envoy holds a capability: %s", l)
+			}
+		}
+	}
+	dial := func(dst netip.AddrPort) string {
+		line, _ := w.startIn("ncpod", w.pod, "dial,"+dst.String(), false)
+		return line
+	}
+	expectPrefix(t, "ipv4 through envoy", dial(dstOK), fmt.Sprintf("peer=%s:", podIP))
+	expectPrefix(t, "ipv6 through envoy", dial(dstOK6), fmt.Sprintf("peer=[%s]:", podIP6))
+	expectPrefix(t, "denied destination through envoy", dial(dstDenied), "reply: ")
+	expectPrefix(t, "again after a refusal", dial(dstOK), fmt.Sprintf("peer=%s:", podIP))
 }

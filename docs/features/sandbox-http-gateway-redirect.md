@@ -1026,7 +1026,10 @@ namespace: `--cgroupns=host`) build a pod and a destination namespace on veth
 pairs: `TestConnectorKeepsThePodsAddress` (the destination sees the pod's IPv4
 and IPv6 address, and the socket is owned by the gateway's uid),
 `TestConnectorRefuses` (each refusal next to an accepted request) and
-`TestConnectorNeedsAMemoryLimit`.
+`TestConnectorNeedsAMemoryLimit`. `TestConnectorThroughEnvoy` runs stock Envoy as
+uid 101 with no capability and sandbox-gateway's shim against the real
+connector and guard; it runs only when `NETNSCONN_TEST_ENVOY` names an Envoy
+binary and `NETNSCONN_TEST_SHIM` the shim.
 
 One way to run them on a Linux host or VM, one container at a time:
 
