@@ -5,16 +5,19 @@ This directory contains the Docker build configuration for NodeAgent.
 ## Quick Start
 
 ```bash
-# Build tracers.tar, then the Docker image (or run `make docker-build`)
-make gadgets
-docker buildx build -t node-agent -f build/Dockerfile \
-  --build-arg PRODUCT_LDFLAGS="$(make -s check-product-images)" --load .
+# Build tracers.tar, then the Docker image
+make docker-build IMAGE=node-agent TAG=latest
+
+# The same by hand: each step runs only if the one before it passed
+make gadgets && flags=$(make -s check-product-images) && \
+  docker buildx build -t node-agent -f build/Dockerfile \
+  --build-arg PRODUCT_LDFLAGS="$flags" --load .
 ```
 
-Every `docker buildx build` below runs after `make gadgets` and passes the
-product manifest digests of that `tracers.tar` as `PRODUCT_LDFLAGS` (see
-[Building Gadgets](#building-gadgets)); without them the build fails its archive
-check.
+Every `docker buildx build` below runs only after `make gadgets` has passed
+(chain it with `&&`), and passes the product manifest digests of that
+`tracers.tar` as `PRODUCT_LDFLAGS` (see [Building Gadgets](#building-gadgets));
+without them the build fails its archive check.
 
 ## Build Options
 
@@ -172,7 +175,9 @@ unless the product image in `tracers.tar` has the manifests of the archive it
 built for its own pin (`check-product-images -same-product`): this catches a
 mixed `tracers.tar`, it does not prevent one, so run such builds one after
 the other.
-`make check-product-images` checks the image in the built archive and prints
+`make check-product-images` first runs the same `-same-product` comparison
+(it fails when the per-commit archive is missing or `tracers.tar` has another
+product image), then checks the image in the built archive and prints
 the linker flags that record its manifest digests in the agent binary;
 `make docker-build` passes them to `build/Dockerfile` as `PRODUCT_LDFLAGS`, and
 the builder stage checks the archive against the binary again. A

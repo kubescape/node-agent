@@ -554,7 +554,10 @@ in the agent binary.
   depend on IG's own module versions), imports the layout into ig's local
   store and exports `enforce-exec-shared:g19pkg128` into `tracers.tar` next
   to the other gadgets. It needs git, docker, go and `sudo ig`.
-- `make check-product-images` opens the built `tracers.tar`, checks the
+- `make check-product-images` first fails unless the exec product image in
+  `tracers.tar` has the manifests of the archive built for the pinned IG
+  commit (`-same-product`, also when that archive is missing), then opens
+  the built `tracers.tar`, checks the
   privilege, network and file images against their pinned manifests, and
   reads the exec product image's manifest for amd64 and for arm64 (one
   `tracers.tar` serves both agent images): exactly one manifest per

@@ -169,7 +169,9 @@ ig-product-commit:
 # linker flags that record those manifests in the agent binary.
 # docker-build-only and the release workflow pass them to build/Dockerfile,
 # which checks the archive against them again with the agent's start check.
-PRODUCT_LDFLAGS_CMD=GOWORK=off GOFLAGS= CGO_ENABLED=0 go run ./cmd/check-product-images -ldflags tracers.tar
+# The flags are printed only after CHECK_SAME_PRODUCT passes, which fails when
+# $(PRODUCT_IMAGES_TAR) is missing or tracers.tar has another product image.
+PRODUCT_LDFLAGS_CMD=$(CHECK_SAME_PRODUCT) >&2 && GOWORK=off GOFLAGS= CGO_ENABLED=0 go run ./cmd/check-product-images -ldflags tracers.tar
 .PHONY: check-product-images
 check-product-images:
 	@$(PRODUCT_LDFLAGS_CMD)

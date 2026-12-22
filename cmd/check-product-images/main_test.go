@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,7 +33,11 @@ func writeProductArchive(t *testing.T, object string) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, err := oras.PackManifest(ctx, store, oras.PackManifestVersion1_1, "application/vnd.gadget.config.v1+yaml", oras.PackManifestOptions{Layers: []ocispec.Descriptor{layer}})
+		m, err := oras.PackManifest(ctx, store, oras.PackManifestVersion1_1, "application/vnd.gadget.config.v1+yaml", oras.PackManifestOptions{
+			Layers: []ocispec.Descriptor{layer},
+			// Fixed, so archives written in different seconds are the same.
+			ManifestAnnotations: map[string]string{ocispec.AnnotationCreated: "2020-01-01T00:00:00Z"},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -79,5 +84,24 @@ func TestSameProduct(t *testing.T) {
 	err := runArchives(ctx, "-same-product", writeProductArchive(t, "other-elf"), built)
 	if err == nil || !strings.Contains(err.Error(), "differ from the built ones") {
 		t.Fatalf("another product image: %v", err)
+	}
+	if err := runArchives(ctx, "-same-product", built, filepath.Join(t.TempDir(), "missing.tar")); err == nil {
+		t.Fatal("a missing built archive passed")
+	}
+}
+
+// TestCheckProductImagesComparesFirst: make check-product-images prints the
+// linker flags only after the -same-product comparison against the archive
+// built for the pinned commit has passed.
+func TestCheckProductImagesComparesFirst(t *testing.T) {
+	out, err := exec.Command("make", "-n", "-s", "-C", "../..", "check-product-images", "PRODUCT_IMAGES_DIR=/built", "IG_PRODUCT_COMMIT=abc").CombinedOutput()
+	if err != nil {
+		t.Fatalf("make -n check-product-images: %v\n%s", err, out)
+	}
+	recipe := string(out)
+	same := strings.Index(recipe, "-same-product /built/abc.tar tracers.tar >&2 &&")
+	flags := strings.Index(recipe, "-ldflags tracers.tar")
+	if same < 0 || flags < same {
+		t.Fatalf("check-product-images does not compare with the built archive before it prints the flags:\n%s", recipe)
 	}
 }

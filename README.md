@@ -142,10 +142,12 @@ sudo ./node-agent
 ### Docker
 
 ```bash
-# Build tracers.tar, then the image (or run `make docker-build IMAGE=node-agent TAG=latest`)
-make gadgets
-docker buildx build -t node-agent -f build/Dockerfile \
-  --build-arg PRODUCT_LDFLAGS="$(make -s check-product-images)" --load .
+# Build tracers.tar, then the image
+make docker-build IMAGE=node-agent TAG=latest
+# The same by hand: each step runs only if the one before it passed
+# make gadgets && flags=$(make -s check-product-images) && \
+#   docker buildx build -t node-agent -f build/Dockerfile \
+#   --build-arg PRODUCT_LDFLAGS="$flags" --load .
 
 # Run (requires privileged mode for eBPF)
 docker run --privileged --pid=host --network=host \
