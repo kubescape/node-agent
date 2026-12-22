@@ -135,8 +135,29 @@ func runRole(role string) {
 		_ = s.Serve(context.Background(), l)
 	case "gateway":
 		sock, src, _ := strings.Cut(arg, ",")
+		if src == "check" {
+			fmt.Println(checkConnector(sock))
+			return
+		}
 		fmt.Println(askConnector(sock, src))
 	}
+}
+
+// checkConnector sends a check request and returns the reply line.
+func checkConnector(sock string) string {
+	c, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sock, Net: "unix"})
+	if err != nil {
+		return "dial: " + err.Error()
+	}
+	defer func() { _ = c.Close() }()
+	if _, err := fmt.Fprint(c, "check\n"); err != nil {
+		return "write: " + err.Error()
+	}
+	line, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		return "read: " + err.Error()
+	}
+	return strings.TrimSpace(line)
 }
 
 // askConnector requests a socket for src and, on success, reports the destination, the socket's
@@ -245,8 +266,13 @@ func newWorldWith(t *testing.T, goGateway bool) *world {
 		if w.redirect != nil {
 			w.redirect.Close()
 		}
-		_ = httpgateway.Remove(w.pinDir)
+		// Cgroups first: Remove keeps the connector's guard until the kernel releases its cgroup.
 		removeCgroups(w.parent)
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			if _ = httpgateway.Remove(w.pinDir); !exists(w.pinDir) {
+				break
+			}
+		}
 	})
 	for _, ns := range []string{"ncpod", "ncother"} {
 		_ = exec.Command("ip", "netns", "del", ns).Run()
@@ -301,11 +327,8 @@ func newWorldWith(t *testing.T, goGateway bool) *world {
 		t.Fatal(err)
 	}
 
-	r, err := httpgateway.Load(httpgateway.Options{PinDir: w.pinDir, CgroupRoot: "/sys/fs/cgroup", AttachCgroup: rel(w.parent), Gateway: gw4, Gateway6: gw6})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w.redirect = r
+	w.load()
+	r := w.redirect
 	if err := r.SetBinding(w.podID, httpgateway.Binding{ID: 9, Posture: httpgateway.PostureDeny}); err != nil {
 		t.Fatal(err)
 	}
@@ -358,6 +381,24 @@ func newWorldWith(t *testing.T, goGateway bool) *world {
 }
 
 func rel(dir string) string { return strings.TrimPrefix(dir, "/sys/fs/cgroup") }
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// load starts node-agent's redirect, or restarts it.
+func (w *world) load() {
+	w.t.Helper()
+	if w.redirect != nil {
+		w.redirect.Close()
+	}
+	r, err := httpgateway.Load(httpgateway.Options{PinDir: w.pinDir, CgroupRoot: "/sys/fs/cgroup", AttachCgroup: rel(w.parent), Gateway: gw4, Gateway6: gw6})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	w.redirect = r
+}
 
 func removeCgroups(dir string) {
 	entries, _ := os.ReadDir(dir)
@@ -491,8 +532,15 @@ func TestConnectorRefuses(t *testing.T) {
 
 	// Before node-agent attaches the guard, nothing is served.
 	expectPrefix(t, "unguarded", w.ask(w.gwCtr, gatewayUID, src.String()), errno(unix.ENOLINK))
+	expectPrefix(t, "check unguarded", w.ask(w.gwCtr, gatewayUID, "check"), errno(unix.ENOLINK))
 	w.guard()
 	expectPrefix(t, "guarded", w.ask(w.gwCtr, gatewayUID, src.String()), ok)
+	expectPrefix(t, "check guarded", w.ask(w.gwCtr, gatewayUID, "check"), "ok")
+	expectPrefix(t, "check from outside a gateway pod", w.ask(w.outsider, gatewayUID, "check"), errno(unix.EACCES))
+
+	// A connection straight to the gateway listener is recorded, not redirected: never forwarded.
+	direct := w.client(gw4)
+	expectPrefix(t, "straight to the gateway", w.ask(w.gwCtr, gatewayUID, direct.String()), errno(unix.EPERM))
 
 	expectPrefix(t, "another uid", w.ask(w.gwCtr, 65532, src.String()), errno(unix.EACCES))
 	expectPrefix(t, "not a gateway pod", w.ask(w.outsider, gatewayUID, src.String()), errno(unix.EACCES))
@@ -515,6 +563,43 @@ func TestConnectorRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectPrefix(t, "unbound pod", w.ask(w.gwCtr, gatewayUID, other.String()), errno(unix.EPERM))
+}
+
+// TestConnectorServesOnlyAPinnedGuard: a guard attached but not pinned (node-agent's pin failed) is
+// not enough, nor after node-agent restarts without retrying it; once pinned, the connector serves.
+func TestConnectorServesOnlyAPinnedGuard(t *testing.T) {
+	w := newWorld(t)
+	w.startConnector(DefaultLimits)
+	src := w.client(dstOK)
+	var st unix.Stat_t
+	if err := unix.Stat(w.connector, &st); err != nil {
+		t.Fatal(err)
+	}
+	// A symlink where one pin goes makes that pin fail; the link stays attached through node-agent's handle.
+	blocker := filepath.Join(w.pinDir, fmt.Sprintf("link_connector_%d_guard_ingress", st.Ino))
+	if err := os.Symlink("blocked", blocker); err != nil {
+		t.Fatal(err)
+	}
+	connector := []string{rel(w.connector)}
+	if err := w.redirect.ReplaceConnectorCgroups(connector); err == nil {
+		t.Fatal("a failed pin is not reported")
+	}
+	expectPrefix(t, "attached, not pinned", w.ask(w.gwCtr, gatewayUID, src.String()), "err "+strconv.Itoa(int(unix.ENOLINK)))
+	expectPrefix(t, "check, not pinned", w.ask(w.gwCtr, gatewayUID, "check"), "err "+strconv.Itoa(int(unix.ENOLINK)))
+
+	// node-agent restarts before the retry: the unpinned link is gone with it.
+	w.load()
+	if w.redirect.ConnectorAttached(connector) {
+		t.Fatal("the guard is complete after the restart")
+	}
+	expectPrefix(t, "after the restart", w.ask(w.gwCtr, gatewayUID, src.String()), "err "+strconv.Itoa(int(unix.ENOLINK)))
+
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	w.guard()
+	expectPrefix(t, "pinned", w.ask(w.gwCtr, gatewayUID, src.String()), fmt.Sprintf("ok %s", dstOK))
+	expectPrefix(t, "check, pinned", w.ask(w.gwCtr, gatewayUID, "check"), "ok")
 }
 
 // TestConnectorNeedsAMemoryLimit: without memory.max on its cgroup the connector does not start.
@@ -658,6 +743,7 @@ func sharedBinary(t *testing.T) string {
 			sharedErr = err
 			return
 		}
+		sharedDir = dir
 		self, err := os.Open(os.Args[0])
 		if err != nil {
 			sharedErr = err
@@ -671,7 +757,6 @@ func sharedBinary(t *testing.T) string {
 			return
 		}
 		_, err = io.Copy(dst, self)
-		sharedDir = dir
 		sharedErr = errors.Join(err, dst.Close(), os.Chmod(sharedPath, 0o755), os.Chmod(dir, 0o755))
 	})
 	if sharedErr != nil {

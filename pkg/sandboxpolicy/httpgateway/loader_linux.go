@@ -83,8 +83,10 @@ type Redirect struct {
 	proxyLinks    map[uint64][]link.Link
 	proxyUnpinned map[uint64]map[string]link.Link
 	// connectorLinks and connectorUnpinned are the same for the netns connector's guard.
-	connectorLinks     map[uint64][]link.Link
-	connectorUnpinned  map[uint64]map[string]link.Link
+	connectorLinks    map[uint64][]link.Link
+	connectorUnpinned map[uint64]map[string]link.Link
+	// connectorGuardedAt is when the connector was last seen guarded, or Load ran (unix ns).
+	connectorGuardedAt atomic.Int64
 	pinDir, cgroupRoot string
 	// limitFailed: the last ReplaceProxyLimit did not write everything.
 	limitFailed atomic.Bool
@@ -155,6 +157,7 @@ func Load(opts Options) (*Redirect, error) {
 		return nil, fmt.Errorf("httpgateway: load collection: %w", err)
 	}
 	r := &Redirect{coll: coll, proxyLinks: map[uint64][]link.Link{}, pinDir: opts.PinDir, cgroupRoot: opts.CgroupRoot}
+	r.connectorGuardedAt.Store(time.Now().UnixNano())
 	for name := range carried {
 		if err := replacePin(opts.PinDir, name, coll.Maps[name]); err != nil {
 			r.Close()
@@ -221,7 +224,9 @@ func (r *Redirect) Close() {
 }
 
 // Remove detaches the redirect and removes every pin under dir. A directory
-// that does not exist is not an error.
+// that does not exist is not an error. The netns connector's guard links of a
+// cgroup the kernel has not released stay pinned, with connector_cgroups: a
+// socket the connector handed out may still live, and needs its guard.
 func Remove(dir string) error {
 	var errs []error
 	for _, a := range attachments {
@@ -246,11 +251,34 @@ func Remove(dir string) error {
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
+	live := map[string]bool{}
 	for _, e := range entries {
+		if _, _, ok := parseCgroupLinkPin(e.Name(), connectorPinPrefix); ok && liveConnectorPin(filepath.Join(dir, e.Name())) {
+			live[e.Name()] = true
+		}
+	}
+	kept := len(live) > 0
+	for _, e := range entries {
+		if live[e.Name()] || kept && e.Name() == MapConnectorCgroups {
+			continue
+		}
 		errs = append(errs, os.Remove(filepath.Join(dir, e.Name())))
 	}
-	errs = append(errs, os.Remove(dir))
+	if !kept {
+		errs = append(errs, os.Remove(dir))
+	}
 	return errors.Join(errs...)
+}
+
+// liveConnectorPin reports whether a connector guard link pin may still guard a socket: its cgroup is
+// not released, or the link cannot be read (kept, to be safe).
+func liveConnectorPin(pin string) bool {
+	l, err := link.LoadPinnedLink(pin, nil)
+	if err != nil {
+		return true
+	}
+	defer func() { _ = l.Close() }()
+	return !cgroupsReleased([]link.Link{l})
 }
 
 // attachOne returns the program's link at the target cgroup (inode ino). A

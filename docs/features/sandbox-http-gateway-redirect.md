@@ -564,7 +564,10 @@ socket in `SCM_RIGHTS`, or `err <errno>\n`. The socket is a non-blocking TCP
 socket created in the pod's namespace, already connecting to the connection's
 original destination: the gateway never chooses where it goes. The gateway's
 shim (in sandbox-gateway) hands it to Envoy in place of the socket Envoy would
-have made there.
+have made there. `check\n` answers `ok\n` when a `socket` request would get
+past the peer and guard checks, else `err <errno>\n`: the gateway pod runs it
+before its Envoy starts, so a new gateway takes connections only once its
+node's connector serves.
 
 **What it checks, per request,** failing closed with an errno:
 
@@ -573,10 +576,15 @@ have made there.
   `link_proxy_<cgroup id>_*`), else `EACCES`;
 - the request parses, else `EINVAL`;
 - node-agent's guard is attached to the connector's own cgroup (queried with
-  `BPF_PROG_QUERY` and checked by program name), else `ENOLINK`;
+  `BPF_PROG_QUERY` and checked by program name), and node-agent has pinned
+  every link of it (its `connector_cgroups` entry is 2, written only after the
+  last pin), else `ENOLINK`. A link attached but not pinned would go with
+  node-agent's process while the gateway still holds the socket;
 - `conns` has an entry for the pod address and port: a live connection the
   pod's redirect sent to this node's gateway. Its cgroup must still be bound
-  with the same binding id, else `EPERM`;
+  with the same binding id, and its destination must not be the gateway
+  listener itself (a connection made straight to the listener is recorded for
+  attribution, never forwarded), else `EPERM`;
 - the rate limits: 200 sockets a second (burst 400) per pod address, 20 a
   second (burst 64) per redirected connection, else `EPERM`. Past 8192
   remembered sources only refilled budgets are forgotten; a new source is
@@ -584,7 +592,9 @@ have made there.
   requests at once, else `EAGAIN`;
 - the link of the pod address opens a network namespace, and it is the
   namespace of the process that made the connection (`conns.pid`), else
-  `EPERM`. A connection whose process has exited fails closed;
+  `EPERM`. A connection whose process has exited fails closed, even if another
+  process of the pod still holds the socket: upstream connections opened after
+  that are refused (the direct path never had this limit);
 - the socket is created with `setfsuid` to the gateway's uid (its `sk_uid`, so
   rules that match root's sockets do not apply), and its owner is checked with
   `fstat`, else `EPERM`;
@@ -595,7 +605,7 @@ At start it refuses to run in a cgroup with child cgroups or without a
 `memory.max`, or with a socket directory that is not root-owned or is
 writable by others, or below a directory another user could rename it in
 (not root-owned, or writable by others without the sticky bit). `netns-connector -check` exits 0 only when the guard is
-attached (a readiness probe).
+attached and pinned (a readiness probe).
 
 **The guard.** A socket keeps the cgroup of the task that created it, and the
 cgroup socket hooks run the programs of the socket's cgroup, not the calling
@@ -614,14 +624,23 @@ container cgroup:
 
 The connector's cgroup id is written to `connector_cgroups` before the
 programs are attached, so the connector's own connect is never refused by
-them. The cgroup is found from node-agent's own pod (the container collection
-leaves that pod out): the running container named
-`sandboxPolicyGatewayNetnsConnectorContainer` in the pod's status, and the
-directory below the pod's cgroup whose name holds its container id. A
-connector cgroup whose attach fails, with no link left on it, loses its
-`connector_cgroups` entry again (the map holds 64). The
-gate counts the gateway as down while none runs, or while its guard is not
-fully attached (checked on every probe, like the gateway pods' limit).
+them; the entry becomes 2 once every link is pinned. The cgroup is found from
+node-agent's own pod (the container collection leaves that pod out): the
+running container named `sandboxPolicyGatewayNetnsConnectorContainer` in the
+pod's status, and the directory below the pod's cgroup whose name holds its
+container id. An entry no link of the running node-agent holds is deleted on
+every refresh: a cgroup whose attach failed, or one a node-agent that stopped
+between writing the entry and pinning (or between unpinning and deleting)
+left (the map holds 64, so an orphan would otherwise keep a later connector
+from its guard).
+
+The gate counts the gateway as down once the connector has been missing, or
+its guard not fully attached and pinned (checked on every probe, like the
+gateway pods' limit), for 2 minutes. Within that grace, as when node-agent's
+pod is replaced and the connector restarts with it, the connector refuses every
+request, so the gateway's new netns connections fail closed: nothing goes
+direct and nothing comes from the node's address. Past the grace the
+policy's `onUnavailable` applies as for any gateway outage.
 
 **The guard outlives the container.** A socket keeps its cgroup, and that
 cgroup's programs, after the connector's container is replaced. An explicit
@@ -629,7 +648,9 @@ detach would still remove them, so the links of a connector cgroup that is no
 longer running are kept pinned (`link_connector_<cgroup id>_<program>`) until
 the kernel has released that cgroup: a released cgroup's link reports cgroup
 id 0, which happens only after its last socket was freed. A restart adopts the
-pins.
+pins. A node-agent that starts with the gateway turned off removes the
+redirect's pins but keeps these (and `connector_cgroups`) while their cgroup
+lives; each later start removes the ones whose cgroup has been released.
 
 **Memory.** Every upstream socket's buffers are charged to the connector's
 memory cgroup, not the gateway's. The chart sizes its limit for the gateway's
@@ -1024,16 +1045,20 @@ checks connect, reconnect after `AF_UNSPEC`, bind, the option allowlist and
 device binding, over IPv4 and IPv6; `TestGuardDropsListeners` that a listening
 socket gets no connection (and does without the guard); `TestGuardOutlivesTheConnector`
 that a replaced connector's cgroup keeps its guard across a restart until its
-last socket closes, and `TestGuardDetachedEarlyIsABypass` what an early detach
-would allow. `TestGatewayRefusesSourceRouting` covers the gateway pods' own
-setsockopt rule and `TestConnectorReadiness` the gate.
+last socket closes, `TestRemoveKeepsALiveConnectorGuard` the same when node-agent
+starts with the gateway off, and `TestGuardDetachedEarlyIsABypass` what an early detach
+would allow. `TestConnectorOwnerEntries` covers the pinned mark (a failed pin,
+then a restart) and orphan entries. `TestGatewayRefusesSourceRouting` covers the gateway pods' own
+setsockopt rule, and `TestConnectorReadiness` and `TestConnectorGrace` the gate.
 
 The connector's tests (`netnsconnector`, the same needs plus the host's cgroup
 namespace: `--cgroupns=host`) build a pod and a destination namespace on veth
 pairs: `TestConnectorKeepsThePodsAddress` (the destination sees the pod's IPv4
 and IPv6 address, and the socket is owned by the gateway's uid),
-`TestConnectorRefuses` (each refusal next to an accepted request) and
-`TestConnectorNeedsAMemoryLimit`. `TestConnectorThroughEnvoy` runs stock Envoy as
+`TestConnectorRefuses` (each refusal next to an accepted request, the check
+request, a connection straight to the listener),
+`TestConnectorServesOnlyAPinnedGuard` (a link attached but not pinned, then a
+node-agent restart) and `TestConnectorNeedsAMemoryLimit`. `TestConnectorThroughEnvoy` runs stock Envoy as
 uid 101 with no capability and sandbox-gateway's shim against the real
 connector and guard; it runs only when `NETNSCONN_TEST_ENVOY` names an Envoy
 binary and `NETNSCONN_TEST_SHIM` the shim.

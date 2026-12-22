@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net"
 	"net/netip"
@@ -330,10 +331,11 @@ func newEnv(t *testing.T) *env {
 		if e.redirect != nil {
 			e.redirect.Close()
 		}
-		if err := Remove(e.pinDir); err != nil {
+		// Cgroups first: Remove keeps a connector guard until the kernel releases its cgroup.
+		removeCgroups(e.cgroup)
+		if err := removePinsEventually(e.pinDir); err != nil {
 			t.Errorf("remove pins: %v", err)
 		}
-		removeCgroups(e.cgroup)
 	})
 	e.load()
 	e.serve(netip.AddrPortFrom(extHost, 443), "direct")
@@ -369,6 +371,18 @@ func (e *env) addresses() {
 	for _, a := range []netip.Addr{ext6Host, gateway6} {
 		// IPv6 tests skip when the address cannot be used.
 		_ = exec.Command("ip", "-6", "addr", "add", a.String()+"/128", "dev", dev, "nodad").Run()
+	}
+}
+
+// removePinsEventually runs Remove until dir is gone: a released cgroup's guard goes a moment later.
+func removePinsEventually(dir string) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := Remove(dir)
+		if _, serr := os.Stat(dir); err != nil || errors.Is(serr, fs.ErrNotExist) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

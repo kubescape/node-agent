@@ -55,6 +55,7 @@ type Server struct {
 	cfg      Config
 	ownPath  string
 	own      *os.File // the connector's own cgroup
+	ownID    uint64
 	lim      *limiter
 	inflight chan struct{}
 	logEvery *rateLog
@@ -86,11 +87,11 @@ func New(cfg Config) (*Server, error) {
 	if own == "/" {
 		return nil, errors.New("the connector runs in the root cgroup; it needs a container of its own")
 	}
-	dir, _, err := openCgroup(cfg.CgroupRoot, own)
+	dir, ownID, err := openCgroup(cfg.CgroupRoot, own)
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, ownPath: own, own: dir, lim: newLimiter(cfg.Limits), inflight: make(chan struct{}, cfg.MaxInflight), logEvery: &rateLog{}, names: map[ebpf.ProgramID]string{}}
+	s := &Server{cfg: cfg, ownPath: own, own: dir, ownID: ownID, lim: newLimiter(cfg.Limits), inflight: make(chan struct{}, cfg.MaxInflight), logEvery: &rateLog{}, names: map[ebpf.ProgramID]string{}}
 	if err := s.checkCgroup(); err != nil {
 		_ = dir.Close()
 		return nil, err
@@ -150,7 +151,8 @@ func checkSocketDir(dir string) error {
 // Close releases the server's own cgroup handle.
 func (s *Server) Close() error { return s.own.Close() }
 
-// Guarded returns an error until every guard program is attached to the connector's own cgroup.
+// Guarded returns an error until every guard program is attached to the connector's own cgroup and
+// node-agent has pinned their links, so the guard outlives node-agent with the sockets handed out.
 func (s *Server) Guarded() error {
 	for _, p := range httpgateway.ConnectorPrograms() {
 		res, err := link.QueryPrograms(link.QueryOptions{Target: int(s.own.Fd()), Attach: p.Attach})
@@ -167,6 +169,13 @@ func (s *Server) Guarded() error {
 		if !found {
 			return fmt.Errorf("%s is not attached to the connector's cgroup %s", p.Name, s.ownPath)
 		}
+	}
+	pinned, err := httpgateway.ConnectorGuardPinned(s.cfg.PinDir, s.ownID)
+	if err != nil {
+		return fmt.Errorf("read connector cgroups: %w", err)
+	}
+	if !pinned {
+		return fmt.Errorf("node-agent has not pinned the guard of the connector's cgroup %s", s.ownPath)
 	}
 	return nil
 }
@@ -267,6 +276,10 @@ func (s *Server) handle(c *net.UnixConn) {
 	defer func() { _ = c.Close() }()
 	_ = c.SetDeadline(time.Now().Add(s.cfg.Timeout))
 	src, dst, fd, err := s.serve(c)
+	if err == nil && fd < 0 {
+		_, _ = c.Write(FormatCheckOK())
+		return
+	}
 	if err != nil {
 		errno := unix.EPERM
 		var r *refusal
@@ -288,7 +301,8 @@ func (s *Server) handle(c *net.UnixConn) {
 	}
 }
 
-// serve checks the peer and the request and returns a socket in the pod's namespace connecting to dst.
+// serve checks the peer and the request and returns a socket in the pod's namespace connecting to dst,
+// or for a check request no socket (fd -1) and no error.
 func (s *Server) serve(c *net.UnixConn) (src, dst netip.AddrPort, fd int, err error) {
 	if err := s.peerAllowed(c); err != nil {
 		return src, dst, -1, refuse(unix.EACCES, "peer: %v", err)
@@ -296,6 +310,12 @@ func (s *Server) serve(c *net.UnixConn) (src, dst netip.AddrPort, fd int, err er
 	line, err := readLine(c)
 	if err != nil {
 		return src, dst, -1, refuse(unix.EINVAL, "request: %v", err)
+	}
+	if IsCheck(line) {
+		if err := s.Guarded(); err != nil {
+			return src, dst, -1, refuse(unix.ENOLINK, "not guarded: %v", err)
+		}
+		return src, dst, -1, nil
 	}
 	if src, err = ParseRequest(line); err != nil {
 		return src, dst, -1, refuse(unix.EINVAL, "request %q: %v", line, err)
@@ -395,6 +415,16 @@ func (s *Server) liveConn(src netip.AddrPort) (httpgateway.Conn, error) {
 	}
 	if !conn.OrigDst.IsValid() || conn.OrigDst.Port() == 0 || conn.OrigDst.Addr().IsUnspecified() {
 		return none, refuse(unix.EPERM, "conns entry of %s has no destination", src)
+	}
+	// A connection made straight to the gateway listener is recorded too, but never forwarded.
+	listeners, err := httpgateway.GatewayListeners(s.cfg.PinDir)
+	if err != nil {
+		return none, refuse(unix.EPERM, "cfg: %v", err)
+	}
+	for _, l := range listeners {
+		if conn.OrigDst == l {
+			return none, refuse(unix.EPERM, "%s connected straight to the gateway listener", src)
+		}
 	}
 	return conn, nil
 }

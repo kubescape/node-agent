@@ -574,7 +574,7 @@ func (r *Redirect) ProxyAttached(paths []string) bool {
 type proxyState struct {
 	cgroups []string
 	ready   bool
-	// connector are the connector cgroups that must stay guarded (nil: none wanted).
+	// connector are the connector cgroups that must stay guarded (nil: none wanted), past ConnectorGrace.
 	connector []string
 }
 
@@ -593,20 +593,24 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 	if err := m.redirect.ReplaceProxyCgroupsTerminating(spec.Cgroups, spec.Terminating); err != nil {
 		return err
 	}
-	if err := m.redirect.ReplaceConnectorCgroups(spec.Connector); err != nil {
-		return err
-	}
+	connErr := m.redirect.ReplaceConnectorCgroups(spec.Connector)
 	if spec.ConnectorWanted {
-		if len(spec.Connector) == 0 {
-			return errors.New("httpgateway: the gateway counts as down: the netns connector is not running")
+		// Checked on every probe; within the grace a missing guard only fails netns connections closed.
+		state.connector = append([]string{}, spec.Connector...)
+		if connErr == nil && len(spec.Connector) == 0 {
+			connErr = errors.New("httpgateway: the netns connector is not running")
 		}
-		state.connector = spec.Connector
+		if connErr != nil && !m.redirect.connectorInGrace() {
+			return fmt.Errorf("httpgateway: the gateway counts as down: %w", connErr)
+		}
+	} else if connErr != nil {
+		return connErr
 	}
 	if len(spec.NotReady) > 0 {
 		return fmt.Errorf("httpgateway: the gateway counts as down: %s", strings.Join(spec.NotReady, "; "))
 	}
 	state.ready = true
-	return nil
+	return connErr
 }
 
 // proxyReady reports whether the last refresh found every gateway pod limited,
@@ -614,7 +618,7 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 func (m *Manager) proxyReady(context.Context) bool {
 	state := m.proxyState.Load()
 	return state != nil && state.ready && !m.redirect.LimitFailed() && m.redirect.ProxyAttached(state.cgroups) &&
-		(state.connector == nil || m.redirect.ConnectorAttached(state.connector))
+		(state.connector == nil || m.redirect.ConnectorAttached(state.connector) || m.redirect.connectorInGrace())
 }
 
 // kickForProxy asks for a refresh at most once per RefreshInterval.

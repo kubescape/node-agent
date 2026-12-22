@@ -4,10 +4,13 @@
 package httpgateway
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -53,6 +56,34 @@ func (r *Redirect) connectorSet() linkSet {
 	return linkSet{connectorPinPrefix, connectorAttachments, r.connectorLinks, r.connectorUnpinned}
 }
 
+// Values of connector_cgroups. The guard lets a listed cgroup's own tasks connect either way; the
+// connector serves only once node-agent marks every link of its guard pinned, so the guard outlives
+// node-agent for as long as a socket it hands out does.
+const (
+	connectorOwner       uint8 = 1
+	connectorOwnerPinned uint8 = 2
+)
+
+// MapConnectorCgroups is the pinned map of the connector cgroups and whether their guard is pinned.
+const MapConnectorCgroups = "connector_cgroups"
+
+// ConnectorGuardPinned reports whether node-agent has pinned every link of the guard on cgroup id.
+func ConnectorGuardPinned(pinDir string, id uint64) (bool, error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, MapConnectorCgroups), &ebpf.LoadPinOptions{ReadOnly: true})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = m.Close() }()
+	var v uint8
+	if err := m.Lookup(id, &v); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return v == connectorOwnerPinned, nil
+}
+
 // ReplaceConnectorCgroups attaches the guard to each path (below the cgroup root). The guard of a
 // cgroup no longer listed is released only once the kernel has released that cgroup: the sockets the
 // connector handed out keep its cgroup, and so need its guard, for as long as they live.
@@ -60,7 +91,7 @@ func (r *Redirect) ReplaceConnectorCgroups(paths []string) error {
 	r.proxyMu.Lock()
 	defer r.proxyMu.Unlock()
 	set := r.connectorSet()
-	owners := r.coll.Maps["connector_cgroups"]
+	owners := r.coll.Maps[MapConnectorCgroups]
 	var errs []error
 	want := map[uint64]bool{}
 	for _, p := range paths {
@@ -70,17 +101,24 @@ func (r *Redirect) ReplaceConnectorCgroups(paths []string) error {
 			continue
 		}
 		_ = f.Close()
-		// Owner first: a guard without it refuses the connector's own connect.
-		if err := owners.Put(id, uint8(1)); err != nil {
+		// Owner first: a guard without it refuses the connector's own connect. An entry keeps its value.
+		if err := owners.Update(id, connectorOwner, ebpf.UpdateNoExist); err != nil && !errors.Is(err, ebpf.ErrKeyExist) {
 			errs = append(errs, fmt.Errorf("httpgateway: write connector cgroup %d: %w", id, err))
 			continue
 		}
-		if _, err := r.attachSet(p, set); err != nil {
-			errs = append(errs, err)
+		_, attachErr := r.attachSet(p, set)
+		value := connectorOwnerPinned
+		if attachErr != nil || len(set.unpinned[id]) > 0 || len(set.links[id]) != len(set.attachments) {
+			value = connectorOwner // attached at most, not pinned: the connector does not serve
+		}
+		if len(set.links[id]) == 0 {
 			// No link holds the cgroup: drop its owner entry, the map is small.
-			if len(set.links[id]) == 0 {
-				_ = owners.Delete(id)
-			}
+			_ = owners.Delete(id)
+		} else if err := owners.Put(id, value); err != nil {
+			errs = append(errs, fmt.Errorf("httpgateway: write connector cgroup %d: %w", id, err))
+		}
+		if attachErr != nil {
+			errs = append(errs, attachErr)
 			continue
 		}
 		want[id] = true
@@ -104,6 +142,28 @@ func (r *Redirect) ReplaceConnectorCgroups(paths []string) error {
 			continue
 		}
 		delete(set.links, id)
+		if err := owners.Delete(id); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(append(errs, dropOrphanOwners(owners, set.links))...)
+}
+
+// dropOrphanOwners deletes the owner entries of cgroups no link of this process holds: left by a
+// node-agent that stopped between writing an entry and pinning, or between unpinning and deleting.
+// Such a cgroup has no guard program left to read its entry.
+func dropOrphanOwners(owners *ebpf.Map, links map[uint64][]link.Link) error {
+	var orphans []uint64
+	var id uint64
+	var v uint8
+	it := owners.Iterate()
+	for it.Next(&id, &v) {
+		if _, ok := links[id]; !ok {
+			orphans = append(orphans, id)
+		}
+	}
+	errs := []error{it.Err()}
+	for _, id := range orphans {
 		if err := owners.Delete(id); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			errs = append(errs, err)
 		}
@@ -138,7 +198,7 @@ func (r *Redirect) ConnectorCgroups() []uint64 {
 	return out
 }
 
-// ConnectorAttached reports whether every path has the full guard, and there is at least one.
+// ConnectorAttached reports whether every path has the full guard, all pinned, and there is at least one.
 func (r *Redirect) ConnectorAttached(paths []string) bool {
 	if len(paths) == 0 {
 		return false
@@ -151,11 +211,22 @@ func (r *Redirect) ConnectorAttached(paths []string) bool {
 			return false
 		}
 		_ = f.Close()
-		if len(r.connectorLinks[id]) != len(connectorAttachments) {
+		if len(r.connectorLinks[id]) != len(connectorAttachments) || len(r.connectorUnpinned[id]) > 0 {
 			return false
 		}
 	}
+	r.connectorGuardedAt.Store(time.Now().UnixNano())
 	return true
+}
+
+// ConnectorGrace is how long the gateway still counts as up while the netns connector is missing
+// or unguarded, as when node-agent's pod is replaced: the connector refuses meanwhile, so new netns
+// connections fail closed instead of going direct.
+var ConnectorGrace = 2 * time.Minute
+
+// connectorInGrace reports whether the connector was last guarded (or this process started) within ConnectorGrace.
+func (r *Redirect) connectorInGrace() bool {
+	return time.Since(time.Unix(0, r.connectorGuardedAt.Load())) < ConnectorGrace
 }
 
 // adoptConnectorLinks swaps this process's programs into the pinned guard links. A pin that cannot
@@ -181,4 +252,30 @@ func (r *Redirect) adoptConnectorLinks() error {
 		set.links[cgroup] = append(set.links[cgroup], l)
 	}
 	return nil
+}
+
+// GatewayListeners returns the gateway listener addresses in the pinned cfg map (none: no gateway).
+func GatewayListeners(pinDir string) ([]netip.AddrPort, error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, "cfg"), &ebpf.LoadPinOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = m.Close() }()
+	if m.ValueSize() < 24 {
+		return nil, fmt.Errorf("httpgateway: cfg value is %d bytes", m.ValueSize())
+	}
+	value := make([]byte, m.ValueSize())
+	if err := m.Lookup(uint32(0), value); err != nil {
+		return nil, err
+	}
+	port := binary.BigEndian.Uint16(value[4:])
+	ip4 := netip.AddrFrom4([4]byte(value[0:4]))
+	if ip4.IsUnspecified() {
+		return nil, nil
+	}
+	out := []netip.AddrPort{netip.AddrPortFrom(ip4, port)}
+	if ip6 := netip.AddrFrom16([16]byte(value[8:24])); !ip6.IsUnspecified() {
+		out = append(out, netip.AddrPortFrom(ip6, port))
+	}
+	return out, nil
 }

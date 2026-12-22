@@ -509,6 +509,105 @@ func TestGuardOutlivesTheConnector(t *testing.T) {
 	}
 }
 
+// TestRemoveKeepsALiveConnectorGuard: node-agent starting with the gateway off removes the redirect,
+// but a connector cgroup's guard stays pinned while a socket it handed out lives, and goes after.
+func TestRemoveKeepsALiveConnectorGuard(t *testing.T) {
+	g := newGuardEnv(t)
+	g.guard()
+	_, oldID := g.mkcgroup("agent/connector")
+	gw := g.gateway()
+	allowed := netip.AddrPortFrom(publicHost, 443)
+	gw.expect("get via "+allowed.String(), "ok")
+	g.stopConnector()
+	if err := unix.Rmdir(g.connector); err != nil {
+		t.Fatal(err)
+	}
+	pins := func() int {
+		got, _ := filepath.Glob(filepath.Join(g.pinDir, connectorPinPrefix+strconv.FormatUint(oldID, 10)+"_*"))
+		return len(got)
+	}
+
+	// node-agent restarts with the gateway disabled.
+	g.redirect.Close()
+	g.redirect = nil
+	if err := Remove(g.pinDir); err != nil {
+		t.Fatal(err)
+	}
+	if pins() != len(connectorAttachments) {
+		t.Fatalf("Remove took the guard of a cgroup whose socket lives: %d pins left", pins())
+	}
+	gw.expect("disconnect", "ok")
+	gw.expect("connect "+allowed.String(), errPerm)
+
+	gw.expect("close", "ok")
+	if err := removePinsEventually(g.pinDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(g.pinDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("pins left after the last socket closed: %v", err)
+	}
+}
+
+// TestConnectorOwnerEntries: the connector's entry says pinned only once every link is; an entry no
+// link holds (node-agent stopped between writing and pinning) is dropped, also after a restart.
+func TestConnectorOwnerEntries(t *testing.T) {
+	g := newGuardEnv(t)
+	owners := g.redirect.coll.Maps[MapConnectorCgroups]
+	const orphan = uint64(1) << 40
+	if err := owners.Put(orphan, connectorOwner); err != nil {
+		t.Fatal(err)
+	}
+	_, id := g.mkcgroup("agent/connector")
+	// A symlink where one pin goes makes that pin fail: the link is held by this process only.
+	blocker := filepath.Join(g.pinDir, connectorPinPrefix+strconv.FormatUint(id, 10)+"_guard_ingress")
+	if err := os.Symlink("blocked", blocker); err != nil {
+		t.Fatal(err)
+	}
+	value := func(id uint64) string {
+		var v uint8
+		if err := owners.Lookup(id, &v); err != nil {
+			return "none"
+		}
+		return strconv.Itoa(int(v))
+	}
+	if err := g.redirect.ReplaceConnectorCgroups([]string{rel(g.connector)}); err == nil {
+		t.Fatal("a failed pin is not reported")
+	}
+	if got := value(id); got != "1" {
+		t.Errorf("with a link not pinned the entry is %s, want 1", got)
+	}
+	if g.redirect.ConnectorAttached([]string{rel(g.connector)}) {
+		t.Error("ready with a link not pinned")
+	}
+	if ok, err := ConnectorGuardPinned(g.pinDir, id); err != nil || ok {
+		t.Errorf("ConnectorGuardPinned = %v, %v with a link not pinned", ok, err)
+	}
+	if got := value(orphan); got != "none" {
+		t.Errorf("orphan entry is %s, want none", got)
+	}
+
+	// node-agent restarts before the pin is retried: the unpinned link goes with it; then it pins.
+	if err := owners.Put(orphan, connectorOwnerPinned); err != nil {
+		t.Fatal(err)
+	}
+	g.redirect.Close()
+	g.load()
+	owners = g.redirect.coll.Maps[MapConnectorCgroups]
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	g.guard()
+	if got := value(id); got != "2" {
+		t.Errorf("guarded and pinned, the entry is %s, want 2", got)
+	}
+	if ok, err := ConnectorGuardPinned(g.pinDir, id); err != nil || !ok {
+		t.Errorf("ConnectorGuardPinned = %v, %v once pinned", ok, err)
+	}
+	if got := value(orphan); got != "none" {
+		t.Errorf("orphan entry after a restart is %s, want none", got)
+	}
+}
+
 // TestGuardDetachedEarlyIsABypass is the negative control of the test above: detaching the old
 // cgroup's guard while its socket lives lets the gateway reconnect it anywhere.
 func TestGuardDetachedEarlyIsABypass(t *testing.T) {
@@ -562,6 +661,9 @@ func TestGatewayRefusesSourceRouting(t *testing.T) {
 // TestConnectorReadiness: with the netns upstream wanted, the gateway counts as down until the
 // connector's cgroup is guarded, while no connector runs, and once its guard goes.
 func TestConnectorReadiness(t *testing.T) {
+	grace := ConnectorGrace
+	ConnectorGrace = 0
+	t.Cleanup(func() { ConnectorGrace = grace })
 	g := newGuardEnv(t)
 	deny, _ := ProxyDenySet(nil)
 	connector := []string{rel(g.connector)}
@@ -600,6 +702,40 @@ func TestConnectorReadiness(t *testing.T) {
 	}
 }
 
+// TestConnectorGrace: a connector missing for less than ConnectorGrace (node-agent's pod replaced)
+// leaves the gateway up, its netns connections failing closed; past the grace it counts as down.
+func TestConnectorGrace(t *testing.T) {
+	g := newGuardEnv(t)
+	deny, _ := ProxyDenySet(nil)
+	var connector []string
+	m := &Manager{redirect: g.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
+		return ProxySpec{Cgroups: []string{rel(g.proxy)}, Deny: deny, Connector: connector, ConnectorWanted: true}, nil
+	}}}
+	probe := limitedProber{Prober: proberFunc(func(context.Context) Health { return Health{Envoy: true, Processor: true} }), m: m}
+	if err := m.refreshProxy(context.Background()); err == nil {
+		t.Error("a missing connector is not reported")
+	}
+	if h := probe.Probe(context.Background()); h.ProxyUnlimited {
+		t.Error("down within the grace")
+	}
+	connector = []string{rel(g.connector)}
+	if err := m.refreshProxy(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if h := probe.Probe(context.Background()); h.ProxyUnlimited {
+		t.Error("down with the connector guarded")
+	}
+	// The connector goes and the grace runs out.
+	connector = nil
+	g.redirect.connectorGuardedAt.Store(time.Now().Add(-ConnectorGrace - time.Second).UnixNano())
+	if err := m.refreshProxy(context.Background()); err == nil || !strings.Contains(err.Error(), "counts as down") {
+		t.Errorf("refresh past the grace: %v", err)
+	}
+	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
+		t.Error("healthy past the grace")
+	}
+}
+
 // sharedBinary is a copy of this test binary that other users can run: the go test build
 // directory is private to the user that ran go test.
 func sharedBinary(t *testing.T) string {
@@ -610,6 +746,7 @@ func sharedBinary(t *testing.T) string {
 			sharedErr = err
 			return
 		}
+		sharedDir = dir
 		self, err := os.Open(os.Args[0])
 		if err != nil {
 			sharedErr = err
@@ -623,7 +760,6 @@ func sharedBinary(t *testing.T) string {
 			return
 		}
 		_, err = io.Copy(dst, self)
-		sharedDir = dir
 		sharedErr = errors.Join(err, dst.Close(), os.Chmod(sharedPath, 0o755), os.Chmod(dir, 0o755))
 	})
 	if sharedErr != nil {

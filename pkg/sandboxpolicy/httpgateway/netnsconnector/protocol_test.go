@@ -39,6 +39,17 @@ func TestParseRequest(t *testing.T) {
 	}
 }
 
+func TestIsCheck(t *testing.T) {
+	for line, want := range map[string]bool{"check\n": true, "check": false, "check \n": false, "socket 10.0.0.5:1\n": false, "checkx\n": false} {
+		if got := IsCheck([]byte(line)); got != want {
+			t.Errorf("IsCheck(%q) = %v, want %v", line, got, want)
+		}
+	}
+	if _, err := ParseRequest([]byte("check\n")); err == nil {
+		t.Error("a check request parses as a socket request")
+	}
+}
+
 func TestReplies(t *testing.T) {
 	for _, dst := range []string{"10.96.0.10:443", "[fd00::10]:8080"} {
 		a := netip.MustParseAddrPort(dst)

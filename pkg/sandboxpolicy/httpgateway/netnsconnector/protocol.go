@@ -7,6 +7,9 @@
 // connection on a unix socket only the gateway's Envoy may use:
 //
 //	socket <pod ip:port>\n   ->  ok <original destination>\n + the socket (SCM_RIGHTS), or err <errno>\n
+//	check\n                  ->  ok\n once node-agent's guard is attached and pinned, or err <errno>\n
+//
+// A gateway pod runs check before its Envoy starts, so it takes connections only once the connector serves.
 //
 // The pod address and port must be a live redirected connection in node-agent's conns map. The
 // socket is created in that pod's namespace and already connecting to the connection's original
@@ -44,6 +47,12 @@ func ParseRequest(line []byte) (netip.AddrPort, error) {
 	}
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
 }
+
+// IsCheck reports a check request.
+func IsCheck(line []byte) bool { return bytes.Equal(line, []byte("check\n")) }
+
+// FormatCheckOK is the reply to a check request when the connector serves.
+func FormatCheckOK() []byte { return []byte("ok\n") }
 
 // FormatOK is the success reply naming the destination the socket connects to.
 func FormatOK(dst netip.AddrPort) []byte {
