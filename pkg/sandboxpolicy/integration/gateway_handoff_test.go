@@ -86,17 +86,25 @@ func TestRemoveActivePortSparesTheLookupSocket(t *testing.T) {
 func TestGatewayOffRetriesTheActivePortRemoval(t *testing.T) {
 	dir, pins := t.TempDir(), t.TempDir()
 	f := filepath.Join(dir, httpgateway.ActivePortFile)
-	if err := os.Mkdir(f, 0o755); err != nil { // not a regular file: refused
+	if err := os.Mkdir(f, 0o755); err != nil { // not a regular file: the first removal fails
 		t.Fatal(err)
 	}
-	reports := make(chan error, 16)
-	s := &Service{options: ServiceOptions{OnError: func(err error) { reports <- err },
-		Gateway: GatewayOptions{LookupSocket: filepath.Join(dir, "lookup.sock")}},
+	reports := make(chan error, 1)
+	s := &Service{options: ServiceOptions{OnError: func(err error) {
+		select {
+		case reports <- err:
+		default:
+		}
+	}, Gateway: GatewayOptions{LookupSocket: filepath.Join(dir, "lookup.sock")}},
 		gatewayPins: &gatewayPins{root: func() string { return pins }, remove: func(string) error { return nil }}}
 	old := gatewayRetryFirst
 	gatewayRetryFirst = 10 * time.Millisecond
-	t.Cleanup(func() { gatewayRetryFirst = old })
 	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		s.gatewayWG.Wait()
+		gatewayRetryFirst = old
+	})
 	s.startGateway(ctx)
 	select {
 	case err := <-reports:
@@ -106,9 +114,21 @@ func TestGatewayOffRetriesTheActivePortRemoval(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no retry reported")
 	}
-	if err := os.Remove(f); err != nil { // the next try removes nothing, and stops
+	// The marker becomes a regular file: a later try removes it.
+	if err := os.Remove(f); err != nil {
 		t.Fatal(err)
 	}
-	cancel()
-	s.gatewayWG.Wait()
+	if err := os.WriteFile(f, []byte("18445\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Lstat(f); os.IsNotExist(err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the active port was not removed by a retry")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
