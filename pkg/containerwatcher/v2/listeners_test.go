@@ -2,10 +2,12 @@ package containerwatcher
 
 import (
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -26,6 +28,22 @@ func TestParseListeningPorts(t *testing.T) {
 	parseListeningPorts(strings.NewReader(procNetTCP6), ports)
 	parseListeningPorts(strings.NewReader(procNetTCP), ports)
 	require.Equal(t, map[uint16]struct{}{8443: {}, 2019: {}, 9008: {}}, ports, "LISTEN sockets only, v4 and v6 alike; established connections on the same port are not listeners")
+}
+
+// The kernel builds every row a read returns, so on a container with many
+// connections the rows after the listeners are most of the cost of a read.
+func TestParseListeningPorts_StopsAfterTheListeners(t *testing.T) {
+	const established = "   2: 0100007F:C350 0100007F:2330 01 00000000:00000000 00:00000000 00000000     0        0 700002 1 0000000000000000 20 4 30 10 -1\n"
+	readOn := errors.New("read past the first row that is not a listener")
+
+	ports := map[uint16]struct{}{}
+	err := parseListeningPorts(io.MultiReader(strings.NewReader(procNetTCP+established), iotest.ErrReader(readOn)), ports)
+	require.NoError(t, err)
+	require.Equal(t, map[uint16]struct{}{2019: {}, 9008: {}}, ports)
+
+	// With listeners only, the table is read to its end and an error counts.
+	err = parseListeningPorts(io.MultiReader(strings.NewReader(procNetTCP), iotest.ErrReader(readOn)), map[uint16]struct{}{})
+	require.ErrorIs(t, err, readOn)
 }
 
 func TestListenerCache_TTLAndUnknown(t *testing.T) {
