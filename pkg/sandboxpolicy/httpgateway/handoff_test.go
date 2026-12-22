@@ -498,3 +498,41 @@ func TestHandoffKeepsAReplacedActivePodWithoutItsAnswer(t *testing.T) {
 		t.Fatalf("moved to an older standby on the start time of the pod before: %v", f.sets)
 	}
 }
+
+// A return: A's pod is replaced by another (no start time, a new UID) shortly before the healthy period ends. The new
+// pod waits its own healthy period.
+func TestHandoffReturnRestartsTheHealthyPeriodForANewUID(t *testing.T) {
+	f := returningFixture(t)
+	*f.b = servingHealth(f.now, f.now)
+	*f.a = servingHealth(time.Time{}, f.now)
+	f.a.PodUID = "a1"
+	f.probe(0)
+	f.probe(8 * time.Second)
+	f.a.PodUID = "a2" // A1 replaced by A2
+	f.probe(time.Second)
+	f.probe(2 * time.Second) // 11 s after A1 turned healthy, 3 s after A2 did
+	if len(f.sets) != 0 {
+		t.Fatalf("A2 got the redirect on A1's healthy period: %v", f.sets)
+	}
+	f.probe(8 * time.Second)
+	if len(f.sets) != 1 || f.sets[0] != pairA.Listener {
+		t.Fatalf("sets %v", f.sets)
+	}
+}
+
+// A directory that failed its check gets no active port; a written one is 0644.
+func TestHandoffPublishOnlyToACheckedDirectory(t *testing.T) {
+	f := newHandoffFixture(t)
+	*f.a = servingHealth(f.now, f.now)
+	f.p.noPublish = true
+	f.probe(0)
+	if _, err := os.Lstat(f.p.h.ActiveFile); !os.IsNotExist(err) {
+		t.Fatalf("active port written to an unchecked directory: %v", err)
+	}
+	f.p.noPublish = false
+	f.probe(time.Second)
+	fi, err := os.Stat(f.p.h.ActiveFile)
+	if err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("active port %v, %v; want mode 0644", fi, err)
+	}
+}

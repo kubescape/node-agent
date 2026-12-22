@@ -83,9 +83,11 @@ type Manager struct {
 	opts ManagerOptions
 	// returning: started with the handoff off while the redirect used the other pair (Returning).
 	returning bool
-	redirect  *Redirect
-	rec       *Reconciler
-	gate      *HealthGate
+	// markerUnsafe: the active port's directory failed its check, so the handoff writes no active port.
+	markerUnsafe bool
+	redirect     *Redirect
+	rec          *Reconciler
+	gate         *HealthGate
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -152,7 +154,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		}
 	}
 	var drain, health uint16
-	returning := false
+	returning, markerUnsafe := false, false
 	if opts.Handoff.A.Listener != 0 && opts.Handoff.ActiveFile != "" {
 		// A restart keeps the pod the last run redirected to.
 		port, pinnedHealth, pinnedDrain, err := PinnedGatewayPorts(opts.PinDir)
@@ -181,8 +183,12 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			drain = pinnedDrain
 		}
 		if handoff || returning {
-			if err := secureMarkerDir(filepath.Dir(opts.Handoff.ActiveFile), opts.ProcessorGID, opts.Handoff.OwnDir); err != nil && opts.Report != nil {
-				opts.Report(err)
+			if err := secureMarkerDir(filepath.Dir(opts.Handoff.ActiveFile), opts.ProcessorGID, opts.Handoff.OwnDir); err != nil {
+				// No active port is written there: the new gateway pod stays unready and the old one serves.
+				markerUnsafe = true
+				if opts.Report != nil {
+					opts.Report(fmt.Errorf("%w; the active port is not written", err))
+				}
 			}
 		}
 	}
@@ -193,7 +199,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 		}
 		return nil, err
 	}
-	m := &Manager{opts: opts, redirect: redirect, kick: make(chan struct{}, 1), annotations: map[string]parsedBypass{}, returning: returning}
+	m := &Manager{opts: opts, redirect: redirect, kick: make(chan struct{}, 1), annotations: map[string]parsedBypass{}, returning: returning, markerUnsafe: markerUnsafe}
 	m.rec = NewReconciler(redirect)
 	m.gate = NewHealthGate(opts.Gate, redirect, NetNSKiller{Redirect: redirect}, m.rec.States, opts.Now)
 	m.gate.SetRowLock(m.rec.Rows)
@@ -285,6 +291,7 @@ func (m *Manager) handoffProber(ctx context.Context) *handoffProber {
 		},
 		limited:    func(standby Health) bool { return o.Proxy == nil || m.proxyLimitsPod(ctx, standby.PodUID) },
 		returning:  m.returning,
+		noPublish:  m.markerUnsafe,
 		healthyFor: o.Gate.HealthyFor, certMargin: o.Gate.CertMargin, now: o.Now,
 		report: m.report, onFlip: o.OnHandoff, active: o.Gateway.Port(),
 	}

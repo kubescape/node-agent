@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -86,7 +87,7 @@ func TestRemoveActivePortSparesTheLookupSocket(t *testing.T) {
 func TestGatewayOffRetriesTheActivePortRemoval(t *testing.T) {
 	dir, pins := t.TempDir(), t.TempDir()
 	f := filepath.Join(dir, httpgateway.ActivePortFile)
-	if err := os.Mkdir(f, 0o755); err != nil { // not a regular file: the first removal fails
+	if err := syscall.Mkfifo(f, 0o644); err != nil { // not a regular file: the removal fails
 		t.Fatal(err)
 	}
 	reports := make(chan error, 1)
@@ -114,11 +115,12 @@ func TestGatewayOffRetriesTheActivePortRemoval(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no retry reported")
 	}
-	// The marker becomes a regular file: a later try removes it.
-	if err := os.Remove(f); err != nil {
+	// The marker becomes a regular file in one rename, so a retry never sees it missing; a later try removes it.
+	tmp := filepath.Join(dir, ".marker")
+	if err := os.WriteFile(tmp, []byte("18445\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(f, []byte("18445\n"), 0o644); err != nil {
+	if err := os.Rename(tmp, f); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)

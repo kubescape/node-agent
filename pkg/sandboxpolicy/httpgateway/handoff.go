@@ -91,8 +91,12 @@ type handoffProber struct {
 
 	mu     sync.Mutex
 	active uint16
-	// standbyStart is the standby pod's startedAt and standbySince when it was first seen healthy with it.
+	// standbyStart and standbyUID are the standby pod's startedAt and UID, and standbySince when it was first seen
+	// healthy with them: the shared-port pod of a return has no start time, so its UID tells a replacement apart.
 	standbyStart, standbySince time.Time
+	standbyUID                 string
+	// noPublish: the active port's directory failed its check (secureMarkerDir), so nothing is written there.
+	noPublish bool
 	// certs is the active pod's last certificate answer, which the gate keeps too (haveCerts: one came since the
 	// last move).
 	certs     Health
@@ -141,8 +145,8 @@ func (p *handoffProber) shouldFlip(active, standby Health) bool {
 		p.standbyStart, p.standbySince = time.Time{}, time.Time{}
 		return false
 	}
-	if p.standbySince.IsZero() || !standby.StartedAt.Equal(p.standbyStart) {
-		p.standbyStart, p.standbySince = standby.StartedAt, now
+	if p.standbySince.IsZero() || !standby.StartedAt.Equal(p.standbyStart) || standby.PodUID != p.standbyUID {
+		p.standbyStart, p.standbyUID, p.standbySince = standby.StartedAt, standby.PodUID, now
 	}
 	if now.Sub(p.standbySince) < p.healthyFor {
 		return false
@@ -170,6 +174,9 @@ func (p *handoffProber) healthy(h Health, now time.Time) bool {
 // publish writes the active listener port to ActiveFile when the file does not hold it: after a failed write, and
 // over a file someone else changed or removed.
 func (p *handoffProber) publish() {
+	if p.noPublish {
+		return
+	}
 	if port, err := readActivePort(p.h.ActiveFile); err == nil && port == p.active {
 		return
 	}
@@ -225,10 +232,12 @@ func writeActivePort(path string, port uint16) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	// Through the descriptor: a name in the directory could be swapped for a link before a chmod by name.
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
+	if err := tmp.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)

@@ -341,7 +341,7 @@ default and the chart's) root's and writable by root alone, keeping search for
 the processor's group (an older chart gave the directory to the gateway). Any
 other lookup-socket directory is checked, never changed: one that is not
 root's or is writable by others is reported, since a gateway process could
-replace the file there. A failed write leaves the new pod unready,
+replace the file there, and node-agent then writes no active port at all (the new gateway pod stays unready, the old one serves). The file is written to a temporary name, its mode set through the open descriptor, then renamed into place. A failed write leaves the new pod unready,
 so the rollout waits with the old pod still running; the next round retries.
 The lookup socket may not be named `active-port`, with or without the handoff,
 and only a regular file at that name is ever removed.
