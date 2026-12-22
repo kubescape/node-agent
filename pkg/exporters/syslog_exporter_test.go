@@ -163,6 +163,13 @@ func TestInitSyslogExporter_Address(t *testing.T) {
 	}
 }
 
+func TestParseSyslogAddress_UnsupportedScheme(t *testing.T) {
+	for _, address := range []string{"unix:///dev/log", "unixgram:///dev/log", "://127.0.0.1:514", "http://127.0.0.1:514"} {
+		_, _, err := parseSyslogAddress(address, "udp")
+		assert.Error(t, err, address)
+	}
+}
+
 func TestSyslogExporter_SendFimAlerts(t *testing.T) {
 	channel := make(syslog.LogPartsChannel, 10)
 	handler := syslog.NewChannelHandler(channel)
