@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -36,7 +39,11 @@ type AlertManagerExporter struct {
 
 func InitAlertManagerExporter(alertManagerURL string) *AlertManagerExporter {
 	// Create a new alertManager client
-	cfg := client.DefaultTransportConfig().WithHost(alertManagerURL)
+	cfg, err := alertManagerTransportConfig(alertManagerURL)
+	if err != nil {
+		logger.L().Error("InitAlertManagerExporter - alertmanager exporter disabled", helpers.Error(err))
+		return nil
+	}
 	amClient := client.NewHTTPClientWithConfig(nil, cfg)
 	hostName, err := os.Hostname()
 	if err != nil {
@@ -48,6 +55,28 @@ func InitAlertManagerExporter(alertManagerURL string) *AlertManagerExporter {
 		Host:     hostName,
 		NodeName: os.Getenv("NODE_NAME"),
 	}
+}
+
+// alertManagerTransportConfig accepts "host:port" and "http(s)://host:port[/prefix]".
+// The client takes the host, the path and the scheme separately.
+func alertManagerTransportConfig(alertManagerURL string) (*client.TransportConfig, error) {
+	if !strings.Contains(alertManagerURL, "://") {
+		alertManagerURL = "http://" + alertManagerURL
+	}
+	u, err := url.Parse(alertManagerURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid alertmanager URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("alertmanager URL scheme must be http or https, got %q", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("alertmanager URL must contain a host")
+	}
+	return client.DefaultTransportConfig().
+		WithHost(u.Host).
+		WithBasePath(path.Join("/", u.Path, client.DefaultBasePath)).
+		WithSchemes([]string{u.Scheme}), nil
 }
 
 func (ame *AlertManagerExporter) SendRuleAlert(failedRule types.RuleFailure) {
