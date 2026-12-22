@@ -51,6 +51,13 @@ PRODUCT_IMAGES_TAR=$(PRODUCT_IMAGES_DIR)/$(IG_PRODUCT_COMMIT).tar
 # compares it with its working directory.
 IG_CLONE=$(abspath $(PRODUCT_IMAGES_DIR)/inspektor-gadget)
 IG_CHECKOUT=$(abspath $(PRODUCT_IMAGES_DIR)/ig-$(IG_PRODUCT_COMMIT))
+# Fails unless the exec product image in tracers.tar has the manifests of the
+# one built for IG_PRODUCT_COMMIT ($(PRODUCT_IMAGES_TAR)). ig's local store is
+# shared by every build on the host and the image name does not carry the
+# commit, so a concurrent make gadgets for another pin can replace the image
+# between the import and the export: this catches a mixed tracers.tar, it does
+# not prevent one.
+CHECK_SAME_PRODUCT=GOWORK=off GOFLAGS= CGO_ENABLED=0 go run ./cmd/check-product-images -same-product $(PRODUCT_IMAGES_TAR) tracers.tar
 # Fails unless IG_CHECKOUT is at IG_PRODUCT_COMMIT with no tracked change.
 IG_CHECKOUT_VERIFY=./scripts/check-ig-checkout.sh $(IG_CHECKOUT) $(IG_PRODUCT_COMMIT)
 IG_GADGET_STAGE=$(IG_CHECKOUT)/node-agent-gadgets
@@ -195,3 +202,4 @@ gadgets: ig-checkout $(if $(SKIP_PRODUCT_IMAGES),,product-images)
 	sudo rm -rf $(IG_GADGET_STAGE)
 	$(IG_CHECKOUT_VERIFY)
 	sudo ig image export $(foreach img,$(GADGETS) $(BUILT_GADGETS),ghcr.io/inspektor-gadget/gadget/$(img):$(VERSION)) $(foreach img,$(KUBESCAPE_GADGETS),$(img):latest) $(if $(SKIP_PRODUCT_IMAGES),,$(PRODUCT_IMAGES)) tracers.tar
+	$(if $(SKIP_PRODUCT_IMAGES),,$(CHECK_SAME_PRODUCT))

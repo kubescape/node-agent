@@ -77,6 +77,27 @@ func ProductManifestFlags(ctx context.Context, store oras.ReadOnlyTarget) (strin
 	return strings.Join(flags, " "), nil
 }
 
+// SameProductManifests fails unless the exec product image in shipped (the
+// exported tracers.tar) has the manifests of the one in built (the product
+// images archive built for the pinned IG commit), each read as
+// ProductManifestFlags reads it. make gadgets runs it after the export: the
+// shared ig store can hand the export another build's product image under
+// the same name.
+func SameProductManifests(ctx context.Context, built, shipped oras.ReadOnlyTarget) error {
+	want, err := ProductManifestFlags(ctx, built)
+	if err != nil {
+		return fmt.Errorf("built product images: %w", err)
+	}
+	got, err := ProductManifestFlags(ctx, shipped)
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("product image manifests differ from the built ones: %q, built %q", got, want)
+	}
+	return nil
+}
+
 // productManifestPackage is this package's import path, the -X prefix.
 const productManifestPackage = "github.com/kubescape/node-agent/pkg/sandboxpolicy/integration"
 

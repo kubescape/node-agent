@@ -164,7 +164,14 @@ cached as `PRODUCT_IMAGES_DIR/<commit>.tar` and later runs only import it (the
 per-commit build directories are root-owned; remove them with sudo, then run
 `git -C PRODUCT_IMAGES_DIR/inspektor-gadget worktree prune`). The archive is
 written, and `tracers.tar` exported, only while the checkout is still at its
-commit with no tracked change (`scripts/check-ig-checkout.sh`).
+commit with no tracked change (`scripts/check-ig-checkout.sh`). Concurrent
+`make gadgets` runs for different pins on one host share ig's local image
+store, where the product image has the same name for every pin, so one run
+can export another's product image. After the export, `make gadgets` fails
+unless the product image in `tracers.tar` has the manifests of the archive it
+built for its own pin (`check-product-images -same-product`): this catches a
+mixed `tracers.tar`, it does not prevent one, so run such builds one after
+the other.
 `make check-product-images` checks the image in the built archive and prints
 the linker flags that record its manifest digests in the agent binary;
 `make docker-build` passes them to `build/Dockerfile` as `PRODUCT_LDFLAGS`, and

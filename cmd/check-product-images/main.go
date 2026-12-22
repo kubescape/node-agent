@@ -19,7 +19,13 @@
 // With -sections it checks the section images only, for an archive built
 // without the product images (make gadgets SKIP_PRODUCT_IMAGES=1).
 //
-// Usage: check-product-images [-ldflags|-sections] [TRACERS_TAR]   (default tracers.tar)
+// With -same-product BUILT_TAR it reads the exec product image of both
+// archives as -ldflags does and fails unless their manifests are the same:
+// make gadgets runs it after the export, with the product images archive it
+// built for the pinned IG commit, so a tracers.tar that took another build's
+// product image from the shared ig store fails.
+//
+// Usage: check-product-images [-ldflags|-sections|-same-product BUILT_TAR] [TRACERS_TAR]   (default tracers.tar)
 package main
 
 import (
@@ -38,16 +44,18 @@ import (
 func main() {
 	archive := "tracers.tar"
 	args := os.Args[1:]
-	mode := ""
+	mode, built := "", ""
 	if len(args) > 0 && (args[0] == "-sections" || args[0] == "-ldflags") {
 		mode, args = args[0], args[1:]
+	} else if len(args) > 1 && args[0] == "-same-product" {
+		mode, built, args = args[0], args[1], args[2:]
 	}
 	switch len(args) {
 	case 0:
 	case 1:
 		archive = args[0]
 	default:
-		fmt.Fprintln(os.Stderr, "usage: check-product-images [-ldflags|-sections] [TRACERS_TAR]")
+		fmt.Fprintln(os.Stderr, "usage: check-product-images [-ldflags|-sections|-same-product BUILT_TAR] [TRACERS_TAR]")
 		os.Exit(2)
 	}
 	ctx := context.Background()
@@ -55,14 +63,31 @@ func main() {
 		fmt.Fprintf(os.Stderr, "check-product-images: %s does not exist; run `make gadgets` first\n", archive)
 		os.Exit(1)
 	}
-	store, err := orasoci.NewFromTar(ctx, archive)
-	if err == nil {
-		err = run(ctx, mode, archive, store)
-	}
+	err := runArchives(ctx, mode, archive, built)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "check-product-images: %s: %v\n", archive, err)
 		os.Exit(1)
 	}
+}
+
+// runArchives opens archive (and, with -same-product, built) and runs mode.
+func runArchives(ctx context.Context, mode, archive, built string) error {
+	store, err := orasoci.NewFromTar(ctx, archive)
+	if err != nil {
+		return err
+	}
+	if mode == "-same-product" {
+		other, err := orasoci.NewFromTar(ctx, built)
+		if err != nil {
+			return fmt.Errorf("%s: %w", built, err)
+		}
+		if err := integration.SameProductManifests(ctx, other, store); err != nil {
+			return fmt.Errorf("against %s: %w", built, err)
+		}
+		fmt.Printf("check-product-images: %s: the exec product image is the one of %s\n", archive, built)
+		return nil
+	}
+	return run(ctx, mode, archive, store)
 }
 
 func run(ctx context.Context, mode, archive string, store oras.ReadOnlyTarget) error {

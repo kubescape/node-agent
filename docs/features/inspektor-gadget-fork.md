@@ -61,6 +61,11 @@ does not have, for example, the filter for nested containers
   archive is cached and before `tracers.tar` is exported, the checkout must
   still be at the commit with no tracked change
   (`scripts/check-ig-checkout.sh`, tested by `scripts/test-ig-checkout.sh`).
+  The checkout is per commit, but ig's local image store is not: after the
+  export, the product image in `tracers.tar` must have the manifests of the
+  archive built for the pinned commit (`check-product-images -same-product`).
+  That catches a `tracers.tar` mixed by a concurrent build for another pin; it
+  does not prevent one.
 - The gadgets under `pkg/ebpf/gadgets` are copied into that checkout and built
   there with `IG_SOURCE_PATH`, because `ig image build` takes the headers of a
   source tree only for a gadget inside it. The copy is removed after the build.
