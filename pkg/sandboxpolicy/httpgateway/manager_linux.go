@@ -155,7 +155,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	returning := false
 	if opts.Handoff.A.Listener != 0 && opts.Handoff.ActiveFile != "" {
 		// A restart keeps the pod the last run redirected to.
-		port, pinnedHealth, err := PinnedGatewayPorts(opts.PinDir)
+		port, pinnedHealth, pinnedDrain, err := PinnedGatewayPorts(opts.PinDir)
 		if err != nil && opts.Report != nil {
 			opts.Report(err)
 		}
@@ -176,8 +176,12 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			opts.Handoff.B, returning = PortPair{Listener: port, Health: pinnedHealth}, true
 			opts.Gateway, health = netip.AddrPortFrom(opts.Gateway.Addr(), port), pinnedHealth
 		}
+		if !handoff && pinnedDrain != 0 && pinnedDrain != opts.Gateway.Port() {
+			// A restart during or after a return: the pod the redirect left may still drain.
+			drain = pinnedDrain
+		}
 		if handoff || returning {
-			if err := secureMarkerDir(filepath.Dir(opts.Handoff.ActiveFile), opts.ProcessorGID); err != nil && opts.Report != nil {
+			if err := secureMarkerDir(filepath.Dir(opts.Handoff.ActiveFile), opts.ProcessorGID, opts.Handoff.OwnDir); err != nil && opts.Report != nil {
 				opts.Report(err)
 			}
 		}
@@ -279,10 +283,7 @@ func (m *Manager) handoffProber(ctx context.Context) *handoffProber {
 		set: func(port, health, drain uint16) error {
 			return m.redirect.SetGatewayDraining(netip.AddrPortFrom(o.Gateway.Addr(), port), o.Gateway6, health, drain)
 		},
-		limited: func(standby Health, since time.Time) bool {
-			// The shared-port gateway a return goes to reports no UID: a refresh after it turned healthy stands in.
-			return o.Proxy == nil || m.proxyLimitsPod(ctx, standby.PodUID, since, !m.returning)
-		},
+		limited:    func(standby Health) bool { return o.Proxy == nil || m.proxyLimitsPod(ctx, standby.PodUID) },
 		returning:  m.returning,
 		healthyFor: o.Gate.HealthyFor, certMargin: o.Gate.CertMargin, now: o.Now,
 		report: m.report, onFlip: o.OnHandoff, active: o.Gateway.Port(),
@@ -293,9 +294,11 @@ func (m *Manager) handoffProber(ctx context.Context) *handoffProber {
 // to pair A, and the active port is published until then.
 func (m *Manager) Returning() bool { return m.returning }
 
-// secureMarkerDir makes the active port's directory root's and writable by root alone, so no gateway process can
-// replace the file the gateway pods' readiness reads. A gateway that once owned it (an older chart) loses it here.
-func secureMarkerDir(dir string, gid int) error {
+// secureMarkerDir checks that no gateway process can replace the active port file the gateway pods' readiness reads:
+// its directory is root's and writable by root alone. node-agent's own directory (own) is made so: a gateway that
+// once owned it (an older chart) loses it, and the processor's group keeps search on it. Any other directory is left
+// as it is and an unsafe one is an error.
+func secureMarkerDir(dir string, gid int, own bool) error {
 	var st unix.Stat_t
 	if err := unix.Lstat(dir, &st); err != nil {
 		return fmt.Errorf("httpgateway: active port directory %s: %w", dir, err)
@@ -303,13 +306,24 @@ func secureMarkerDir(dir string, gid int) error {
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return fmt.Errorf("httpgateway: active port directory %s is not a directory", dir)
 	}
-	if st.Uid != 0 {
+	mode := uint32(st.Mode & 0o7777)
+	if !own {
+		if st.Uid != 0 || mode&0o022 != 0 {
+			return fmt.Errorf("httpgateway: active port directory %s is not root's or is writable by others (mode %#o): a gateway process could replace the active port; put sandboxPolicyGatewayLookupSocket in a directory of its own, such as /run/kubescape-sandbox", dir, mode)
+		}
+		return nil
+	}
+	if st.Uid != 0 || (gid != 0 && int(st.Gid) != gid) {
 		if err := unix.Lchown(dir, 0, gid); err != nil {
 			return fmt.Errorf("httpgateway: active port directory %s: %w", dir, err)
 		}
 	}
-	if mode := st.Mode & 0o7777; mode&0o022 != 0 {
-		if err := unix.Chmod(dir, mode&^0o022); err != nil {
+	want := mode &^ 0o022
+	if gid != 0 {
+		want |= 0o010 // the processor's group reaches the lookup socket and the active port
+	}
+	if want != mode {
+		if err := unix.Chmod(dir, want); err != nil {
 			return fmt.Errorf("httpgateway: active port directory %s: %w", dir, err)
 		}
 	}

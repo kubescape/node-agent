@@ -32,6 +32,9 @@ type Handoff struct {
 	A, B PortPair
 	// ActiveFile is where the listener port the redirect uses is written, for the gateway pods.
 	ActiveFile string
+	// OwnDir: ActiveFile's directory is node-agent's own (the chart's), which node-agent takes back from a gateway
+	// that owned it. Any other directory must already be root's and writable by root alone.
+	OwnDir bool
 }
 
 // Enabled reports two distinct, complete pairs and a file to publish the active one in.
@@ -75,8 +78,8 @@ type handoffProber struct {
 	// connections still get their original destination.
 	set func(listener, health, drain uint16) error
 	// limited reports that every gateway pod has its outbound limit in a refresh, the standby pod (by its pod UID)
-	// among them, or, for a standby without one, a refresh after since (nil: always).
-	limited func(standby Health, since time.Time) bool
+	// among them (nil: always).
+	limited func(standby Health) bool
 	// returning: the handoff is off and the redirect still uses the pair it left (B). It moves back to A once A is
 	// healthy and limited, whatever its start time, and never away from A.
 	returning  bool
@@ -128,7 +131,7 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 
 // shouldFlip: the standby pod has been healthy for healthyFor with one start time, it is newer than the active pod or
 // that pod is down, and every gateway pod, the standby among them, is limited. Returning, only the move back to A, and
-// with no start time needed: the gateway of the shared-port upgrade reports none.
+// with no start time needed: the gateway of the shared-port upgrade reports none (its UID it does report).
 func (p *handoffProber) shouldFlip(active, standby Health) bool {
 	now := p.now()
 	if p.returning && p.active == p.h.A.Listener {
@@ -146,11 +149,12 @@ func (p *handoffProber) shouldFlip(active, standby Health) bool {
 	}
 	if !p.returning && !p.down(active, now) {
 		// Without a certificate answer since the last move the active pod's start time is not known: it stays.
-		if !p.haveCerts || !standby.StartedAt.After(p.certs.StartedAt) {
+		// This round's answer: a pod replaced on the same pair keeps no start time of the one before.
+		if !active.CertsAnswered || !p.haveCerts || !standby.StartedAt.After(p.certs.StartedAt) {
 			return false // the older pod, or the same one: never back to it while the active pod serves
 		}
 	}
-	return p.limited == nil || p.limited(standby, p.standbySince)
+	return p.limited == nil || p.limited(standby)
 }
 
 // down reports an active pod the gate counts unhealthy: Envoy or the processor does not answer, or its last

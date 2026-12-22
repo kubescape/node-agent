@@ -244,16 +244,16 @@ func (s *Service) startGateway(ctx context.Context) {
 		}
 	}
 	if !s.options.Gateway.Enabled {
-		if root != "" {
-			if err := removePins(filepath.Join(root, gatewayPinDir)); err != nil {
-				// The redirect may still run on the port the file names: it stays.
-				s.report(fmt.Errorf("sandbox gateway redirect is off; removing its pins: %w", err))
-				return
-			}
+		if root == "" {
+			// No host bpffs to see: pins an earlier run left may still redirect to the port the file names.
+			return
 		}
-		if err := s.removeActivePort(); err != nil {
-			s.report(err)
+		if err := removePins(filepath.Join(root, gatewayPinDir)); err != nil {
+			// The redirect may still run on the port the file names: it stays.
+			s.report(fmt.Errorf("sandbox gateway redirect is off; removing its pins: %w", err))
+			return
 		}
+		s.removeActivePortRetrying(ctx)
 		return
 	}
 	if root == "" {
@@ -374,27 +374,34 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	s.gateway.Store(manager)
 	context.AfterFunc(ctx, stopWatch) // the caches live as long as the service
 	if !handoff.Enabled() && !manager.Returning() {
-		// Only now does cfg hold the shared port. A failed removal is retried. While the redirect returns from the other
-		// pair the manager publishes the port itself.
-		if err := s.removeActivePort(); err != nil {
-			s.gatewayWG.Add(1)
-			go func() {
-				defer s.gatewayWG.Done()
-				for wait := gatewayRetryFirst; ; wait = min(2*wait, gatewayRetryMax) {
-					s.report(fmt.Errorf("%w; retrying in %s", err, wait))
-					select {
-					case <-ctx.Done():
-						return
-					case <-time.After(wait):
-					}
-					if err = s.removeActivePort(); err == nil {
-						return
-					}
-				}
-			}()
-		}
+		// Only now does cfg hold the shared port. While the redirect returns from the other pair the manager
+		// publishes the port itself.
+		s.removeActivePortRetrying(ctx)
 	}
 	return nil
+}
+
+// removeActivePortRetrying removes the active port, retrying a failed removal until it succeeds or ctx ends.
+func (s *Service) removeActivePortRetrying(ctx context.Context) {
+	err := s.removeActivePort()
+	if err == nil {
+		return
+	}
+	s.gatewayWG.Add(1)
+	go func() {
+		defer s.gatewayWG.Done()
+		for wait := gatewayRetryFirst; ; wait = min(2*wait, gatewayRetryMax) {
+			s.report(fmt.Errorf("%w; retrying in %s", err, wait))
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			if err = s.removeActivePort(); err == nil {
+				return
+			}
+		}
+	}()
 }
 
 // removeActivePort removes the active port an earlier run with the handoff wrote: gateway pods that read it would
@@ -421,15 +428,21 @@ func (s *Service) handoff() httpgateway.Handoff {
 	if o.LookupSocket == "" {
 		return httpgateway.Handoff{}
 	}
+	dir := filepath.Dir(o.LookupSocket)
 	h := httpgateway.Handoff{
 		A:          httpgateway.PortPair{Listener: uint16(o.ListenPort), Health: uint16(o.HealthPort)},
-		ActiveFile: filepath.Join(filepath.Dir(o.LookupSocket), httpgateway.ActivePortFile),
+		ActiveFile: filepath.Join(dir, httpgateway.ActivePortFile),
+		// Only the chart's directory is node-agent's to take back; another one is checked, not changed.
+		OwnDir: dir == gatewayRunDir,
 	}
 	if o.HandoffPort != 0 || o.HandoffHealthPort != 0 {
 		h.B = httpgateway.PortPair{Listener: uint16(o.HandoffPort), Health: uint16(o.HandoffHealthPort)}
 	}
 	return h
 }
+
+// gatewayRunDir is node-agent's own directory for the lookup socket and the active port (the default and the chart's).
+const gatewayRunDir = "/run/kubescape-sandbox"
 
 // gatewayPins resolves and removes the redirect's pin directory; tests replace both.
 type gatewayPins struct {

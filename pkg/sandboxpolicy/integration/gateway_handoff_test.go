@@ -8,7 +8,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 )
@@ -18,11 +20,13 @@ import (
 func TestGatewayOffRemovesTheActivePort(t *testing.T) {
 	for _, c := range []struct {
 		name     string
+		noBPFFS  bool
 		removeOK bool
 		kept     bool
 	}{
-		{"pins removed", true, false},
-		{"pin removal fails", false, true},
+		{"pins removed", false, true, false},
+		{"pin removal fails", false, false, true},
+		{"no host bpffs to see the pins", true, true, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir, pins := t.TempDir(), t.TempDir()
@@ -34,7 +38,12 @@ func TestGatewayOffRemovesTheActivePort(t *testing.T) {
 			var errs []error
 			s := &Service{options: ServiceOptions{OnError: func(err error) { errs = append(errs, err) },
 				Gateway: GatewayOptions{LookupSocket: filepath.Join(dir, "lookup.sock"), HandoffPort: 18445, HandoffHealthPort: 18446}},
-				gatewayPins: &gatewayPins{root: func() string { return pins }, remove: func(p string) error {
+				gatewayPins: &gatewayPins{root: func() string {
+					if c.noBPFFS {
+						return ""
+					}
+					return pins
+				}, remove: func(p string) error {
 					removed = append(removed, p)
 					if !c.removeOK {
 						return errors.New("unpin failed")
@@ -42,7 +51,11 @@ func TestGatewayOffRemovesTheActivePort(t *testing.T) {
 					return nil
 				}}}
 			s.startGateway(context.Background())
-			if len(removed) != 1 || removed[0] != filepath.Join(pins, gatewayPinDir) {
+			if c.noBPFFS {
+				if len(removed) != 0 {
+					t.Fatalf("pins removed without a bpffs: %v", removed)
+				}
+			} else if len(removed) != 1 || removed[0] != filepath.Join(pins, gatewayPinDir) {
 				t.Fatalf("pin removal asked for %v", removed)
 			}
 			_, err := os.Stat(f)
@@ -67,4 +80,35 @@ func TestRemoveActivePortSparesTheLookupSocket(t *testing.T) {
 	if _, err := os.Stat(sock); err != nil {
 		t.Fatalf("the lookup socket's path was removed: %v", err)
 	}
+}
+
+// A removal that fails with the redirect off is retried until it succeeds or the service stops.
+func TestGatewayOffRetriesTheActivePortRemoval(t *testing.T) {
+	dir, pins := t.TempDir(), t.TempDir()
+	f := filepath.Join(dir, httpgateway.ActivePortFile)
+	if err := os.Mkdir(f, 0o755); err != nil { // not a regular file: refused
+		t.Fatal(err)
+	}
+	reports := make(chan error, 16)
+	s := &Service{options: ServiceOptions{OnError: func(err error) { reports <- err },
+		Gateway: GatewayOptions{LookupSocket: filepath.Join(dir, "lookup.sock")}},
+		gatewayPins: &gatewayPins{root: func() string { return pins }, remove: func(string) error { return nil }}}
+	old := gatewayRetryFirst
+	gatewayRetryFirst = 10 * time.Millisecond
+	t.Cleanup(func() { gatewayRetryFirst = old })
+	ctx, cancel := context.WithCancel(context.Background())
+	s.startGateway(ctx)
+	select {
+	case err := <-reports:
+		if !strings.Contains(err.Error(), "retrying in") {
+			t.Fatalf("first report %v, want a retry", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no retry reported")
+	}
+	if err := os.Remove(f); err != nil { // the next try removes nothing, and stops
+		t.Fatal(err)
+	}
+	cancel()
+	s.gatewayWG.Wait()
 }

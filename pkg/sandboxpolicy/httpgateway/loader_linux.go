@@ -563,32 +563,35 @@ func monoNow() (uint64, error) {
 
 // PinnedGatewayPort returns the redirect listener port an earlier run left in the pinned cfg (0: none).
 func PinnedGatewayPort(dir string) (uint16, error) {
-	p, _, err := PinnedGatewayPorts(dir)
+	p, _, _, err := PinnedGatewayPorts(dir)
 	return p, err
 }
 
-// PinnedGatewayPorts returns the listener port and its pod's health port an earlier run left in the pinned cfg
-// (0: none; the health port is 0 from a run that did not keep it).
-func PinnedGatewayPorts(dir string) (listener, health uint16, err error) {
+// PinnedGatewayPorts returns the listener port, its pod's health port and the draining listener an earlier run left
+// in the pinned cfg (0: none; the health port is 0 from a run that did not keep it).
+func PinnedGatewayPorts(dir string) (listener, health, drain uint16, err error) {
 	m, err := ebpf.LoadPinnedMap(filepath.Join(dir, "cfg"), nil)
 	if errors.Is(err, fs.ErrNotExist) {
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	}
 	if err != nil {
-		return 0, 0, fmt.Errorf("httpgateway: open the pinned cfg map: %w", err)
+		return 0, 0, 0, fmt.Errorf("httpgateway: open the pinned cfg map: %w", err)
 	}
 	defer func() { _ = m.Close() }()
 	if m.Type() != ebpf.Array || m.KeySize() != 4 || m.ValueSize() < 6 {
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	}
 	value := make([]byte, m.ValueSize())
 	if err := m.Lookup(uint32(0), value); err != nil {
-		return 0, 0, fmt.Errorf("httpgateway: read the pinned cfg: %w", err)
+		return 0, 0, 0, fmt.Errorf("httpgateway: read the pinned cfg: %w", err)
 	}
 	if len(value) >= healthOffset+2 {
 		health = binary.BigEndian.Uint16(value[healthOffset:])
 	}
-	return binary.BigEndian.Uint16(value[4:6]), health, nil
+	if len(value) >= drainOffset+2 {
+		drain = binary.BigEndian.Uint16(value[drainOffset:])
+	}
+	return binary.BigEndian.Uint16(value[4:6]), health, drain, nil
 }
 
 // pinnedLease returns the lease state Load starts with: the pinned cfg's, also from an older layout that has it.

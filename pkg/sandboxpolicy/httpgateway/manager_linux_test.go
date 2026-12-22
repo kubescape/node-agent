@@ -381,14 +381,15 @@ func TestManagerReturnsToPairA(t *testing.T) {
 			active := filepath.Join(t.TempDir(), ActivePortFile)
 			gate := DefaultGateConfig()
 			gate.Interval, gate.HealthyFor = 20*time.Millisecond, 200*time.Millisecond
-			m, err := StartManager(context.Background(), ManagerOptions{
+			opts := ManagerOptions{
 				PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup),
 				Gateway: netip.AddrPortFrom(addr, a.Listener), HealthURL: "http://" + netip.AddrPortFrom(addr, a.Health).String(),
-				Handoff: Handoff{A: a, ActiveFile: active}, Gate: gate, LookupSocket: e.socket, RefreshInterval: 50 * time.Millisecond,
+				Handoff: Handoff{A: a, ActiveFile: active, OwnDir: true}, Gate: gate, LookupSocket: e.socket, RefreshInterval: 50 * time.Millisecond,
 				Pods:     func(context.Context) ([]Pod, error) { return nil, nil },
 				Rotation: func(context.Context) (Rotation, error) { return Rotation{CurrentRoot: "aa11"}, nil },
 				Report:   func(err error) { t.Logf("manager: %v", err) },
-			})
+			}
+			m, err := StartManager(context.Background(), opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -413,41 +414,87 @@ func TestManagerReturnsToPairA(t *testing.T) {
 				t.Fatalf("drain port %d, want B %d", drain, b.Listener)
 			}
 			e.eventually("active-port names A", func() bool { return read() == "18443" })
+			// A restart while B drains, still with the handoff off: the redirect stays on A and B keeps draining.
+			e.stop()
+			m, err = StartManager(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.m = m
+			if l, drain := cfgPortsNow(t, m); l != a.Listener || drain != b.Listener {
+				t.Fatalf("after a restart: cfg %d, drain %d; want %d draining %d", l, drain, a.Listener, b.Listener)
+			}
 		})
 	}
 }
 
-// The active port's directory is taken back from a gateway that owned it: root's, writable by root alone.
+// The active port's directory: node-agent's own is taken back from a gateway that owned it (root's, writable by root
+// alone, the processor's group keeping search); any other is checked, never changed.
 func TestSecureMarkerDir(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
-	dir := filepath.Join(t.TempDir(), "run")
-	if err := os.Mkdir(dir, 0o777); err != nil {
-		t.Fatal(err)
+	mk := func(mode os.FileMode, uid int) string {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "run")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(dir, uid, uid); err != nil {
+			t.Fatal(err)
+		}
+		return dir
 	}
-	if err := os.Chmod(dir, 0o777); err != nil {
-		t.Fatal(err)
+	state := func(dir string) (uint32, uint32, os.FileMode) {
+		t.Helper()
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := fi.Sys().(*syscall.Stat_t)
+		return st.Uid, st.Gid, fi.Mode() & (os.ModePerm | os.ModeSticky)
 	}
-	if err := os.Chown(dir, 65532, 65532); err != nil {
-		t.Fatal(err)
-	}
-	if err := secureMarkerDir(dir, 65532); err != nil {
-		t.Fatal(err)
-	}
-	fi, err := os.Stat(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st := fi.Sys().(*syscall.Stat_t)
-	if st.Uid != 0 || st.Gid != 65532 || fi.Mode().Perm() != 0o755 {
-		t.Fatalf("owner %d:%d mode %v, want 0:65532 0755", st.Uid, st.Gid, fi.Mode().Perm())
+	for _, c := range []struct {
+		name     string
+		mode     os.FileMode
+		uid, gid int
+		own      bool
+		err      bool
+		wantUID  uint32
+		wantGID  uint32
+		wantMode os.FileMode
+	}{
+		{"own, gateway's, open to all", 0o777, 65532, 65532, true, false, 0, 65532, 0o755},
+		{"own, gateway's, owner only", 0o700, 65532, 65532, true, false, 0, 65532, 0o710},
+		{"own, root's already", 0o750, 0, 65532, true, false, 0, 65532, 0o750},
+		{"shared temporary directory", 0o777 | os.ModeSticky, 0, 65532, false, true, 0, 0, 0o777 | os.ModeSticky},
+		{"another directory, a gateway's", 0o755, 65532, 65532, false, true, 65532, 65532, 0o755},
+		{"another directory, root's and closed", 0o755, 0, 65532, false, false, 0, 0, 0o755},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := mk(c.mode, c.uid)
+			err := secureMarkerDir(dir, c.gid, c.own)
+			if (err != nil) != c.err {
+				t.Fatalf("err %v, want error %v", err, c.err)
+			}
+			uid, gid, mode := state(dir)
+			wantGID := c.wantGID
+			if !c.own {
+				wantGID = uint32(c.uid) // left as it was
+			}
+			if uid != c.wantUID || gid != wantGID || mode != c.wantMode {
+				t.Fatalf("owner %d:%d mode %v, want %d:%d %v", uid, gid, mode, c.wantUID, wantGID, c.wantMode)
+			}
+		})
 	}
 	link := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(dir, link); err != nil {
+	if err := os.Symlink(mk(0o755, 0), link); err != nil {
 		t.Fatal(err)
 	}
-	if err := secureMarkerDir(link, 0); err == nil {
+	if err := secureMarkerDir(link, 0, true); err == nil {
 		t.Fatal("a symlink was accepted as the directory")
 	}
 }

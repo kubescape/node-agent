@@ -62,7 +62,7 @@ func newHandoffFixture(t *testing.T) *handoffFixture {
 			f.sets, f.drains, f.healths = append(f.sets, port), append(f.drains, drain), append(f.healths, health)
 			return nil
 		},
-		limited:    func(standby Health, _ time.Time) bool { f.limitedFor = standby; return f.limited },
+		limited:    func(standby Health) bool { f.limitedFor = standby; return f.limited },
 		healthyFor: 10 * time.Second, certMargin: 5 * time.Minute,
 		now:    func() time.Time { return f.now },
 		report: func(err error) { f.errs = append(f.errs, err) },
@@ -478,4 +478,23 @@ func shortTempDirFor(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(d) })
 	return d
+}
+
+// The active pod is replaced on its pair by one that gives no certificate answer: the start time kept from the pod
+// before is not the new pod's, so an older standby does not take the redirect.
+func TestHandoffKeepsAReplacedActivePodWithoutItsAnswer(t *testing.T) {
+	f := newHandoffFixture(t)
+	t1 := f.now.Add(-2 * time.Hour)
+	*f.a = servingHealth(t1, f.now)
+	*f.b = servingHealth(f.now.Add(-time.Hour), f.now) // newer than the first pod, older than its replacement
+	f.p.healthyFor = time.Hour                         // the standby waits while the active pod is replaced
+	f.probe(0)
+	*f.a = Health{Envoy: true, Processor: true} // the replacement, started after B, answers no certificates yet
+	f.p.healthyFor = 10 * time.Second
+	for range 30 {
+		f.probe(time.Second)
+	}
+	if len(f.sets) != 0 {
+		t.Fatalf("moved to an older standby on the start time of the pod before: %v", f.sets)
+	}
 }

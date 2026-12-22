@@ -335,9 +335,13 @@ moves back to the older pod while the newer one serves. A restart keeps
 the port in use (a failed write, or a file someone changed or removed). The read
 takes only a small regular file, without following a link or blocking (a FIFO,
 a device or a large file is refused and the file is written again), so the
-probe round and the lease renewal after it never wait on it. node-agent makes
-the directory root's and writable by root alone when the handoff starts (an
-older chart gave it to the gateway). A failed write leaves the new pod unready,
+probe round and the lease renewal after it never wait on it. When the handoff
+starts, node-agent makes its own directory (`/run/kubescape-sandbox`, the
+default and the chart's) root's and writable by root alone, keeping search for
+the processor's group (an older chart gave the directory to the gateway). Any
+other lookup-socket directory is checked, never changed: one that is not
+root's or is writable by others is reported, since a gateway process could
+replace the file there. A failed write leaves the new pod unready,
 so the rollout waits with the old pod still running; the next round retries.
 The lookup socket may not be named `active-port`, with or without the handoff,
 and only a regular file at that name is ever removed.
@@ -347,8 +351,9 @@ uses. When node-agent starts with the handoff off and the pinned `cfg` still
 redirects to another pair, it does not move the redirect to the shared port at
 once: it keeps the pinned port, probes that pod on the kept health port, writes
 `active-port`, and moves the redirect to the shared port once its pod is healthy
-for `HealthyFor` and a gateway-pod refresh after that found every pod limited
-(the shared-port gateway reports no start time or UID). It never moves away
+for `HealthyFor` and a refresh lists that pod, by the UID it reports, with its
+outbound limit attached (the shared-port gateway reports its UID but no start
+time). It never moves away
 from the shared port again. The chart's shared-port pod is not Ready while
 `active-port` names another port, so either rollout order works: a gateway that
 rolls first waits for node-agent, and a node-agent that restarts first stays on
@@ -356,7 +361,9 @@ the old pod until the new one serves. Otherwise, with the handoff off,
 node-agent removes `active-port` once `cfg` holds the shared port (a failed
 removal is retried), so gateway pods take pair A and share it. With the
 redirect off, it is removed after the pins are, and kept when they cannot be
-removed.
+removed or no host bpffs is visible; a failed removal is retried. A restart
+keeps a pinned draining listener that is not the one in use, so the pod the
+redirect left keeps its lookups while it drains.
 
 ### Node-agent lease
 

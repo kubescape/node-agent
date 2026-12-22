@@ -1011,7 +1011,7 @@ func TestProxyLimitsTheStandbyPod(t *testing.T) {
 	if err := m.refreshProxy(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !m.proxyReady(ctx) || !m.proxyLimitsPod(ctx, "active-uid", time.Time{}, true) {
+	if !m.proxyReady(ctx) || !m.proxyLimitsPod(ctx, "active-uid") {
 		t.Fatal("the refreshed pod is not limited")
 	}
 	// The standby started after the last refresh: every pod that refresh saw is limited, but not this one.
@@ -1019,7 +1019,7 @@ func TestProxyLimitsTheStandbyPod(t *testing.T) {
 	if !m.proxyReady(ctx) {
 		t.Fatal("the stale snapshot is not ready: the case is not reached")
 	}
-	if m.proxyLimitsPod(ctx, "standby-uid", time.Time{}, true) {
+	if m.proxyLimitsPod(ctx, "standby-uid") {
 		t.Error("a pod the last refresh did not see counts as limited")
 	}
 	select {
@@ -1027,34 +1027,32 @@ func TestProxyLimitsTheStandbyPod(t *testing.T) {
 	default:
 		t.Error("an unseen standby did not ask for a refresh")
 	}
-	if m.proxyLimitsPod(ctx, "", time.Time{}, true) {
+	if m.proxyLimitsPod(ctx, "") {
 		t.Error("a standby without a pod UID counts as limited")
 	}
 	if err := m.refreshProxy(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !m.proxyLimitsPod(ctx, "standby-uid", time.Time{}, true) {
+	if !m.proxyLimitsPod(ctx, "standby-uid") {
 		t.Error("the standby is not limited after a refresh attached it")
 	}
-	// The shared-port gateway a return goes to has no UID: it counts once a refresh listed after it turned healthy.
-	since := time.Now()
-	if m.proxyLimitsPod(ctx, "", since, false) {
-		t.Error("a pod without a UID counts on a refresh from before it turned healthy")
-	}
+	// A later refresh that still lists only the pods before (the informer has not seen the standby) does not count it.
+	delete(pods, "standby-uid")
 	if err := m.refreshProxy(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !m.proxyLimitsPod(ctx, "", since, false) {
-		t.Error("a pod without a UID does not count after a later refresh")
+	if m.proxyLimitsPod(ctx, "standby-uid") {
+		t.Error("the standby counts after a refresh that does not list it")
 	}
-	if m.proxyLimitsPod(ctx, "", since, true) {
-		t.Error("a pod without a UID counts where the UID is needed")
+	pods["standby-uid"] = rel(standby)
+	if err := m.refreshProxy(ctx); err != nil {
+		t.Fatal(err)
 	}
 	// Its link goes: seen without a refresh.
 	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {
 		t.Fatal(err)
 	}
-	if m.proxyLimitsPod(ctx, "standby-uid", time.Time{}, true) {
+	if m.proxyLimitsPod(ctx, "standby-uid") {
 		t.Error("the standby counts as limited after its limit was detached")
 	}
 }

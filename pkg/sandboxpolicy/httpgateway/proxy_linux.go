@@ -534,16 +534,11 @@ type proxyState struct {
 	cgroups []string
 	pods    map[string]string
 	ready   bool
-	// at is when the refresh listed the gateway pods.
-	at time.Time
 }
 
 // refreshProxy writes the limit, then attaches it; an error from Proxy keeps everything as it is.
 func (m *Manager) refreshProxy(ctx context.Context) error {
-	state := &proxyState{at: time.Now()}
-	if m.opts.Now != nil {
-		state.at = m.opts.Now()
-	}
+	state := &proxyState{}
 	defer m.proxyState.Store(state)
 	spec, err := m.opts.Proxy(ctx)
 	if err != nil {
@@ -570,21 +565,13 @@ func (m *Manager) proxyReady(context.Context) bool {
 	return state != nil && state.ready && !m.redirect.LimitFailed() && m.redirect.ProxyAttached(state.cgroups)
 }
 
-// proxyLimitsPod is proxyReady for a gateway pod that must be among those the last refresh limited; one that is not
-// asks for a refresh. Without needUID, a pod with no UID counts once a refresh listed after since.
-func (m *Manager) proxyLimitsPod(_ context.Context, uid string, since time.Time, needUID bool) bool {
+// proxyLimitsPod is proxyReady for a gateway pod that must be among those the last refresh limited, by its UID; one
+// that is not asks for a refresh.
+func (m *Manager) proxyLimitsPod(_ context.Context, uid string) bool {
 	// One snapshot for readiness and the standby: a refresh between two loads could mix them.
 	state := m.proxyState.Load()
 	if state == nil || !state.ready || m.redirect.LimitFailed() || !m.redirect.ProxyAttached(state.cgroups) {
 		return false
-	}
-	if uid == "" && !needUID {
-		// No UID to find the pod by: a refresh listed after the pod turned healthy has it.
-		if !state.at.After(since) {
-			m.kickForProxy()
-			return false
-		}
-		return true
 	}
 	if path, ok := state.pods[uid]; uid == "" || !ok || !m.redirect.ProxyAttached([]string{path}) {
 		m.kickForProxy()
