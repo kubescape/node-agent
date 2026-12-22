@@ -98,24 +98,25 @@ func TestCompiledInImageWithoutRecordedDigestsRefuses(t *testing.T) {
 	}
 }
 
-// productManifestMarker gives the test this package's import path.
-type productManifestMarker struct{}
-
-// TestProductManifestFlagsNameLinkedVariables: the image build reads the
-// archive's manifest of each architecture and records it with -X flags on
-// this package's variables. The linker ignores -X for a name that does not
-// exist, so each flag must name a string variable of this package.
-func TestProductManifestFlagsNameLinkedVariables(t *testing.T) {
+// productTestStore holds the product image with one manifest per product
+// architecture, each with the given eBPF object layers; it returns the
+// manifest digests.
+func productTestStore(t *testing.T, objects ...string) (*memory.Store, map[string]string) {
+	t.Helper()
 	ctx := context.Background()
 	store := memory.New()
 	digests := map[string]string{}
 	var manifests []ocispec.Descriptor
 	for _, arch := range []string{"amd64", "arm64"} {
-		layer, err := oras.PushBytes(ctx, store, "application/vnd.gadget.ebpf.program.v1+binary", []byte("elf-"+arch))
-		if err != nil {
-			t.Fatal(err)
+		var layers []ocispec.Descriptor
+		for _, object := range objects {
+			layer, err := oras.PushBytes(ctx, store, "application/vnd.gadget.ebpf.program.v1+binary", []byte(object+"-"+arch))
+			if err != nil {
+				t.Fatal(err)
+			}
+			layers = append(layers, layer)
 		}
-		m, err := oras.PackManifest(ctx, store, oras.PackManifestVersion1_1, "application/vnd.gadget.config.v1+yaml", oras.PackManifestOptions{Layers: []ocispec.Descriptor{layer}})
+		m, err := oras.PackManifest(ctx, store, oras.PackManifestVersion1_1, "application/vnd.gadget.config.v1+yaml", oras.PackManifestOptions{Layers: layers})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -134,6 +135,33 @@ func TestProductManifestFlagsNameLinkedVariables(t *testing.T) {
 	if err := store.Tag(ctx, index, "ghcr.io/inspektor-gadget/gadget/"+compiledProductImage.Image); err != nil {
 		t.Fatal(err)
 	}
+	return store, digests
+}
+
+// TestVerifyCompiledInImagesRefusesTwoObjectLayers: the image build's archive
+// check refuses a product manifest with two eBPF object layers even when its
+// digest is the recorded one, as the agent's start check does.
+func TestVerifyCompiledInImagesRefusesTwoObjectLayers(t *testing.T) {
+	store, digests := productTestStore(t, "elf", "other-elf")
+	old := maps.Clone(compiledProductManifests)
+	t.Cleanup(func() { maps.Copy(compiledProductManifests, old) })
+	maps.Copy(compiledProductManifests, digests)
+	err := VerifyCompiledInImages(context.Background(), store)
+	if err == nil || !strings.Contains(err.Error(), "2 eBPF object layers, want 1") {
+		t.Fatalf("archive check of a two-layer manifest: %v", err)
+	}
+}
+
+// productManifestMarker gives the test this package's import path.
+type productManifestMarker struct{}
+
+// TestProductManifestFlagsNameLinkedVariables: the image build reads the
+// archive's manifest of each architecture and records it with -X flags on
+// this package's variables. The linker ignores -X for a name that does not
+// exist, so each flag must name a string variable of this package.
+func TestProductManifestFlagsNameLinkedVariables(t *testing.T) {
+	ctx := context.Background()
+	store, digests := productTestStore(t, "elf")
 	flags, err := ProductManifestFlags(ctx, store)
 	if err != nil {
 		t.Fatal(err)

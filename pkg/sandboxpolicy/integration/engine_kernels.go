@@ -82,14 +82,19 @@ const productManifestPackage = "github.com/kubescape/node-agent/pkg/sandboxpolic
 // VerifyCompiledInImages checks the exec and section product images in store (the
 // agent's tracers.tar) with the agent's own start check, for every product
 // architecture: each name resolves to an index with exactly one manifest of
-// that architecture, whose digest is the recorded one, and every blob that
-// manifest references is present and digest-verified. The agent image build
+// that architecture, whose digest is the recorded one, with exactly one eBPF
+// object layer, and every blob that manifest references is present and
+// digest-verified. The agent image build
 // runs it (cmd/check-product-images, linked with the same flags as the
 // agent) on the archive it ships, so an agent image cannot ship a binary and
 // an archive that disagree. A build that recorded no digest fails here.
 func VerifyCompiledInImages(ctx context.Context, store oras.ReadOnlyTarget) error {
 	for _, arch := range slices.Sorted(maps.Keys(compiledProductManifests)) {
 		if err := igbackend.VerifySharedImage(ctx, store, compiledProductImage.Image, compiledProductManifests[arch], arch); err != nil {
+			return fmt.Errorf("product image %s (%s): %w", compiledProductImage.Image, arch, err)
+		}
+		// The start check also needs exactly one eBPF object layer.
+		if _, err := igbackend.SharedImageManifest(ctx, store, compiledProductImage.Image, arch); err != nil {
 			return fmt.Errorf("product image %s (%s): %w", compiledProductImage.Image, arch, err)
 		}
 	}

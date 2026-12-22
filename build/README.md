@@ -5,9 +5,16 @@ This directory contains the Docker build configuration for NodeAgent.
 ## Quick Start
 
 ```bash
-# Build the Docker image
-docker buildx build -t node-agent -f build/Dockerfile --load .
+# Build tracers.tar, then the Docker image (or run `make docker-build`)
+make gadgets
+docker buildx build -t node-agent -f build/Dockerfile \
+  --build-arg PRODUCT_LDFLAGS="$(make -s check-product-images)" --load .
 ```
+
+Every `docker buildx build` below runs after `make gadgets` and passes the
+product manifest digests of that `tracers.tar` as `PRODUCT_LDFLAGS` (see
+[Building Gadgets](#building-gadgets)); without them the build fails its archive
+check.
 
 ## Build Options
 
@@ -16,7 +23,8 @@ docker buildx build -t node-agent -f build/Dockerfile --load .
 Build for your local architecture:
 
 ```bash
-docker buildx build -t node-agent:latest -f build/Dockerfile --load .
+docker buildx build -t node-agent:latest -f build/Dockerfile \
+  --build-arg PRODUCT_LDFLAGS="$(make -s check-product-images)" --load .
 ```
 
 ### Multi-Architecture Build
@@ -26,6 +34,7 @@ Build for multiple platforms (requires Docker buildx):
 ```bash
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
+  --build-arg PRODUCT_LDFLAGS="$(make -s check-product-images)" \
   -t node-agent:latest \
   -f build/Dockerfile \
   --push .
@@ -56,13 +65,15 @@ node-agent's cgroup). See `docs/features/liveness-checks.md`.
 Build with debug symbols and tools:
 
 ```bash
-docker buildx build -t node-agent:debug -f build/Dockerfile.debug --load .
+docker buildx build -t node-agent:debug -f build/Dockerfile.debug \
+  --build-arg PRODUCT_LDFLAGS="$(make -s check-product-images)" --load .
 ```
 
 ### Build with Custom Tag
 
 ```bash
-docker buildx build -t quay.io/kubescape/node-agent:v1.0.0 -f build/Dockerfile --load .
+docker buildx build -t quay.io/kubescape/node-agent:v1.0.0 -f build/Dockerfile \
+  --build-arg PRODUCT_LDFLAGS="$(make -s check-product-images)" --load .
 ```
 
 ## Using the Makefile
@@ -101,11 +112,14 @@ The Dockerfile supports the following build arguments:
 |----------|---------|-------------|
 | `TARGETOS` | `linux` | Target operating system |
 | `TARGETARCH` | `amd64` | Target architecture (amd64, arm64) |
+| `PRODUCT_LDFLAGS` | empty | Linker flags that record the product manifest digests of `tracers.tar` (`make -s check-product-images`); required unless `PRODUCT_IMAGES=none` |
+| `PRODUCT_IMAGES` | empty | `none` for a `tracers.tar` without the product images: no archive check, and the exec engine refuses at start |
 
 Example:
 ```bash
 docker buildx build \
   --build-arg TARGETARCH=arm64 \
+  --build-arg PRODUCT_LDFLAGS="$(make -s check-product-images)" \
   -t node-agent:arm64 \
   -f build/Dockerfile \
   --load .
