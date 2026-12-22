@@ -11,12 +11,14 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"golang.org/x/sys/unix"
 )
 
 // ManagerOptions configure the node-agent side of the gateway.
@@ -78,10 +80,12 @@ type ManagerOptions struct {
 // bindings equal to the binding decisions, runs the health gate and serves
 // the lookup socket.
 type Manager struct {
-	opts     ManagerOptions
-	redirect *Redirect
-	rec      *Reconciler
-	gate     *HealthGate
+	opts ManagerOptions
+	// returning: started with the handoff off while the redirect used the other pair (Returning).
+	returning bool
+	redirect  *Redirect
+	rec       *Reconciler
+	gate      *HealthGate
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -147,28 +151,45 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			return nil, err
 		}
 	}
-	var drain uint16
-	if handoff {
+	var drain, health uint16
+	returning := false
+	if opts.Handoff.A.Listener != 0 && opts.Handoff.ActiveFile != "" {
 		// A restart keeps the pod the last run redirected to.
-		port, err := PinnedGatewayPort(opts.PinDir)
+		port, pinnedHealth, err := PinnedGatewayPorts(opts.PinDir)
 		if err != nil && opts.Report != nil {
 			opts.Report(err)
 		}
-		if _, ok := opts.Handoff.pair(port); !ok {
-			port = opts.Handoff.A.Listener
+		health = opts.Handoff.A.Health
+		switch {
+		case handoff:
+			p, ok := opts.Handoff.pair(port)
+			if !ok {
+				p = opts.Handoff.A
+			}
+			opts.Gateway = netip.AddrPortFrom(opts.Gateway.Addr(), p.Listener)
+			// The other pod may still drain connections it accepted before a restart.
+			drain, health = opts.Handoff.other(p.Listener).Listener, p.Health
+		case port != 0 && pinnedHealth != 0 && port != opts.Handoff.A.Listener && port != opts.Handoff.A.Health &&
+			pinnedHealth != opts.Handoff.A.Listener && pinnedHealth != opts.Handoff.A.Health:
+			// The handoff was turned off while the redirect used the other pair: it stays there until pair A's pod is
+			// healthy and limited, then moves back.
+			opts.Handoff.B, returning = PortPair{Listener: port, Health: pinnedHealth}, true
+			opts.Gateway, health = netip.AddrPortFrom(opts.Gateway.Addr(), port), pinnedHealth
 		}
-		opts.Gateway = netip.AddrPortFrom(opts.Gateway.Addr(), port)
-		// The other pod may still drain connections it accepted before a restart.
-		drain = opts.Handoff.other(port).Listener
+		if handoff || returning {
+			if err := secureMarkerDir(filepath.Dir(opts.Handoff.ActiveFile), opts.ProcessorGID); err != nil && opts.Report != nil {
+				opts.Report(err)
+			}
+		}
 	}
-	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6, DrainPort: drain, ProcessorGID: opts.ProcessorGID})
+	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6, DrainPort: drain, HealthPort: health, ProcessorGID: opts.ProcessorGID})
 	if err != nil {
 		if lookup != nil {
 			lookup.Close()
 		}
 		return nil, err
 	}
-	m := &Manager{opts: opts, redirect: redirect, kick: make(chan struct{}, 1), annotations: map[string]parsedBypass{}}
+	m := &Manager{opts: opts, redirect: redirect, kick: make(chan struct{}, 1), annotations: map[string]parsedBypass{}, returning: returning}
 	m.rec = NewReconciler(redirect)
 	m.gate = NewHealthGate(opts.Gate, redirect, NetNSKiller{Redirect: redirect}, m.rec.States, opts.Now)
 	m.gate.SetRowLock(m.rec.Rows)
@@ -218,7 +239,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 	go func() {
 		defer m.wg.Done()
 		prober := opts.Prober
-		if handoff {
+		if handoff || returning {
 			prober = m.handoffProber(runCtx)
 		}
 		if opts.Proxy != nil {
@@ -255,13 +276,44 @@ func (m *Manager) handoffProber(ctx context.Context) *handoffProber {
 	}
 	return &handoffProber{
 		h: o.Handoff, probe: func(p PortPair) Prober { return probers[p] },
-		set: func(port, drain uint16) error {
-			return m.redirect.SetGatewayDraining(netip.AddrPortFrom(o.Gateway.Addr(), port), o.Gateway6, drain)
+		set: func(port, health, drain uint16) error {
+			return m.redirect.SetGatewayDraining(netip.AddrPortFrom(o.Gateway.Addr(), port), o.Gateway6, health, drain)
 		},
-		limited:    func(standby Health) bool { return o.Proxy == nil || m.proxyLimitsPod(ctx, standby.PodUID) },
+		limited: func(standby Health, since time.Time) bool {
+			// The shared-port gateway a return goes to reports no UID: a refresh after it turned healthy stands in.
+			return o.Proxy == nil || m.proxyLimitsPod(ctx, standby.PodUID, since, !m.returning)
+		},
+		returning:  m.returning,
 		healthyFor: o.Gate.HealthyFor, certMargin: o.Gate.CertMargin, now: o.Now,
 		report: m.report, onFlip: o.OnHandoff, active: o.Gateway.Port(),
 	}
+}
+
+// Returning reports a start with the handoff off while the redirect still used the other pair: the redirect moves back
+// to pair A, and the active port is published until then.
+func (m *Manager) Returning() bool { return m.returning }
+
+// secureMarkerDir makes the active port's directory root's and writable by root alone, so no gateway process can
+// replace the file the gateway pods' readiness reads. A gateway that once owned it (an older chart) loses it here.
+func secureMarkerDir(dir string, gid int) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
+		return fmt.Errorf("httpgateway: active port directory %s: %w", dir, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fmt.Errorf("httpgateway: active port directory %s is not a directory", dir)
+	}
+	if st.Uid != 0 {
+		if err := unix.Lchown(dir, 0, gid); err != nil {
+			return fmt.Errorf("httpgateway: active port directory %s: %w", dir, err)
+		}
+	}
+	if mode := st.Mode & 0o7777; mode&0o022 != 0 {
+		if err := unix.Chmod(dir, mode&^0o022); err != nil {
+			return fmt.Errorf("httpgateway: active port directory %s: %w", dir, err)
+		}
+	}
+	return nil
 }
 
 func (m *Manager) report(err error) {

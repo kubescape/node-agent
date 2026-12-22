@@ -121,11 +121,13 @@ type serviceBackend interface {
 }
 
 type Service struct {
-	Controller    *sandboxpolicy.Controller
-	backend       serviceBackend
-	exporter      *sandboxpolicy.VerdictExporter
-	closeRuntime  func() error
-	options       ServiceOptions
+	Controller   *sandboxpolicy.Controller
+	backend      serviceBackend
+	exporter     *sandboxpolicy.VerdictExporter
+	closeRuntime func() error
+	options      ServiceOptions
+	// gatewayPins replaces the redirect's pin root and removal (tests); nil: the host's.
+	gatewayPins   *gatewayPins
 	mu            sync.RWMutex
 	bindings      map[string]sandboxpolicy.Binding
 	snapshot      func(context.Context) ([]sandboxpolicy.Binding, error)

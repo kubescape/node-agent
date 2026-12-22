@@ -1011,7 +1011,7 @@ func TestProxyLimitsTheStandbyPod(t *testing.T) {
 	if err := m.refreshProxy(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !m.proxyReady(ctx) || !m.proxyLimitsPod(ctx, "active-uid") {
+	if !m.proxyReady(ctx) || !m.proxyLimitsPod(ctx, "active-uid", time.Time{}, true) {
 		t.Fatal("the refreshed pod is not limited")
 	}
 	// The standby started after the last refresh: every pod that refresh saw is limited, but not this one.
@@ -1019,7 +1019,7 @@ func TestProxyLimitsTheStandbyPod(t *testing.T) {
 	if !m.proxyReady(ctx) {
 		t.Fatal("the stale snapshot is not ready: the case is not reached")
 	}
-	if m.proxyLimitsPod(ctx, "standby-uid") {
+	if m.proxyLimitsPod(ctx, "standby-uid", time.Time{}, true) {
 		t.Error("a pod the last refresh did not see counts as limited")
 	}
 	select {
@@ -1027,20 +1027,34 @@ func TestProxyLimitsTheStandbyPod(t *testing.T) {
 	default:
 		t.Error("an unseen standby did not ask for a refresh")
 	}
-	if m.proxyLimitsPod(ctx, "") {
+	if m.proxyLimitsPod(ctx, "", time.Time{}, true) {
 		t.Error("a standby without a pod UID counts as limited")
 	}
 	if err := m.refreshProxy(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !m.proxyLimitsPod(ctx, "standby-uid") {
+	if !m.proxyLimitsPod(ctx, "standby-uid", time.Time{}, true) {
 		t.Error("the standby is not limited after a refresh attached it")
+	}
+	// The shared-port gateway a return goes to has no UID: it counts once a refresh listed after it turned healthy.
+	since := time.Now()
+	if m.proxyLimitsPod(ctx, "", since, false) {
+		t.Error("a pod without a UID counts on a refresh from before it turned healthy")
+	}
+	if err := m.refreshProxy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !m.proxyLimitsPod(ctx, "", since, false) {
+		t.Error("a pod without a UID does not count after a later refresh")
+	}
+	if m.proxyLimitsPod(ctx, "", since, true) {
+		t.Error("a pod without a UID counts where the UID is needed")
 	}
 	// Its link goes: seen without a refresh.
 	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {
 		t.Fatal(err)
 	}
-	if m.proxyLimitsPod(ctx, "standby-uid") {
+	if m.proxyLimitsPod(ctx, "standby-uid", time.Time{}, true) {
 		t.Error("the standby counts as limited after its limit was detached")
 	}
 }
@@ -1302,7 +1316,7 @@ func TestProxyOrigDstDrainingListener(t *testing.T) {
 		line, _ := bufio.NewReader(c).ReadString('\n')
 		return strings.TrimSpace(line)
 	}
-	moveDraining := func() error { return p.redirect.SetGatewayDraining(proxyOther, netip.Addr{}, proxyListen.Port()) }
+	moveDraining := func() error { return p.redirect.SetGatewayDraining(proxyOther, netip.Addr{}, 0, proxyListen.Port()) }
 	if got := accept(proxyListen, moveDraining); got != "reached "+pub.String() {
 		t.Errorf("accepted on the old listener, asked after the move: %q, want reached", got)
 	}
@@ -1315,13 +1329,13 @@ func TestProxyOrigDstDrainingListener(t *testing.T) {
 		t.Errorf("after SetGateway: %q, want the draining port kept", got)
 	}
 	// Without a draining port, the old listener is refused, as before the move existed.
-	moveOnly := func() error { return p.redirect.SetGatewayDraining(proxyOther, netip.Addr{}, 0) }
+	moveOnly := func() error { return p.redirect.SetGatewayDraining(proxyOther, netip.Addr{}, 0, 0) }
 	if got := accept(proxyListen, moveOnly); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
 		t.Errorf("no draining port: %q, want SO_ORIGINAL_DST refused", got)
 	}
 	// A destination that is the draining listener itself would loop: refused.
 	p.putConn(netip.MustParseAddrPort("127.0.0.1:40025"), proxyListen)
-	if err := p.redirect.SetGatewayDraining(proxyOther, netip.Addr{}, proxyListen.Port()); err != nil {
+	if err := p.redirect.SetGatewayDraining(proxyOther, netip.Addr{}, 0, proxyListen.Port()); err != nil {
 		t.Fatal(err)
 	}
 	if got := p.role(p.sibling, "dial,127.0.0.1:40025,"+proxyOther.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {

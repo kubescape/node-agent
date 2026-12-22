@@ -315,10 +315,12 @@ node-agent moves the redirect to the other pair when its pod has been healthy
 `/healthz/certs`; a pod the last refresh did not see asks for a refresh and
 waits) and every other gateway pod's is too, and that pod is newer than the one
 in use (`startedAt` on `/healthz/certs`) or the one in use is down. Down means
-what the gate counts unhealthy on that pod's own answers: Envoy or the
-processor does not answer, or it answered that its certificates cannot serve.
-A missing certificate answer alone is not down, and without it the start time
-of the pod in use is unknown, so the redirect stays.
+what the gate counts unhealthy: Envoy or the processor does not answer, or the
+last certificate answer of the pod in use (kept while the endpoint is silent,
+as the gate keeps it, and reset on a move) cannot serve now: it cannot decrypt,
+or its validity is inside the margin. Silence alone does not move the redirect
+until that last answer runs into the margin, and with no answer since the last
+move the start time of the pod in use is unknown, so the redirect stays.
 
 The move writes the new port into `cfg`, keeping the lease, and the old one as
 `drain_port`: the old pod's listener still gets `SO_ORIGINAL_DST` answers (the
@@ -330,14 +332,31 @@ moves back to the older pod while the newer one serves. A restart keeps
 `drain_port` as the other pair's listener.
 
 `active-port` is read back every round and written again when it does not hold
-the port in use (a failed write, or a file someone changed or removed). A
-failed write leaves the new pod unready, so the rollout waits with the old pod
-still running; the next round retries. The lookup socket may not be named
-`active-port`.
+the port in use (a failed write, or a file someone changed or removed). The read
+takes only a small regular file, without following a link or blocking (a FIFO,
+a device or a large file is refused and the file is written again), so the
+probe round and the lease renewal after it never wait on it. node-agent makes
+the directory root's and writable by root alone when the handoff starts (an
+older chart gave it to the gateway). A failed write leaves the new pod unready,
+so the rollout waits with the old pod still running; the next round retries.
+The lookup socket may not be named `active-port`, with or without the handoff,
+and only a regular file at that name is ever removed.
 
-With the handoff off, node-agent removes `active-port` only once `cfg` holds
-the shared port (a failed removal is retried), so gateway pods take pair A and
-share it. With the redirect off, it is removed after the pins are.
+`cfg` also keeps, for node-agent alone, the health port of the pod the redirect
+uses. When node-agent starts with the handoff off and the pinned `cfg` still
+redirects to another pair, it does not move the redirect to the shared port at
+once: it keeps the pinned port, probes that pod on the kept health port, writes
+`active-port`, and moves the redirect to the shared port once its pod is healthy
+for `HealthyFor` and a gateway-pod refresh after that found every pod limited
+(the shared-port gateway reports no start time or UID). It never moves away
+from the shared port again. The chart's shared-port pod is not Ready while
+`active-port` names another port, so either rollout order works: a gateway that
+rolls first waits for node-agent, and a node-agent that restarts first stays on
+the old pod until the new one serves. Otherwise, with the handoff off,
+node-agent removes `active-port` once `cfg` holds the shared port (a failed
+removal is retried), so gateway pods take pair A and share it. With the
+redirect off, it is removed after the pins are, and kept when they cannot be
+removed.
 
 ### Node-agent lease
 
@@ -407,11 +426,13 @@ Its group is `sandboxPolicyGatewayProcessorGID` (the gateway processor's
 group; 0 is node-agent's own, set explicitly so that a setgid directory's
 group is not kept), set through a descriptor opened without
 following symlinks, and only on a socket node-agent owns with one link: the
-socket's directory belongs to the gateway, which could otherwise swap in a
-symlink or a hard link to another file. A
+socket's directory may belong to the gateway (an older chart gave it to the
+gateway; with the handoff node-agent takes it back, see "Gateway upgrades"),
+which could otherwise swap in a symlink or a hard link to another file. A
 socket file left by an earlier process is replaced; any other file at that
 path is an error and is left alone. A directory that exists is left alone
-(the chart's gateway owns it); one node-agent creates is node-agent's, with
+(an older chart's gateway owns it; with the handoff node-agent makes it
+root's and writable by root alone); one node-agent creates is node-agent's, with
 the same group and mode 0710 (0700 for group 0), so the processor's group can
 reach the socket. The manager creates the socket before it
 binds any pod, and does not start without it. While node-agent is down the socket does

@@ -6,11 +6,13 @@ package httpgateway
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -69,12 +71,15 @@ func (h Handoff) other(active uint16) PortPair {
 type handoffProber struct {
 	h     Handoff
 	probe func(PortPair) Prober
-	// set moves the redirect to listener; drain is the listener it leaves, whose accepted connections still
-	// get their original destination.
-	set func(listener, drain uint16) error
-	// limited reports that every gateway pod has its outbound limit, the standby pod (by its pod UID) among them
-	// (nil: always).
-	limited    func(standby Health) bool
+	// set moves the redirect to listener (health: its health port); drain is the listener it leaves, whose accepted
+	// connections still get their original destination.
+	set func(listener, health, drain uint16) error
+	// limited reports that every gateway pod has its outbound limit in a refresh, the standby pod (by its pod UID)
+	// among them, or, for a standby without one, a refresh after since (nil: always).
+	limited func(standby Health, since time.Time) bool
+	// returning: the handoff is off and the redirect still uses the pair it left (B). It moves back to A once A is
+	// healthy and limited, whatever its start time, and never away from A.
+	returning  bool
 	healthyFor time.Duration
 	certMargin time.Duration
 	now        func() time.Time
@@ -85,6 +90,10 @@ type handoffProber struct {
 	active uint16
 	// standbyStart is the standby pod's startedAt and standbySince when it was first seen healthy with it.
 	standbyStart, standbySince time.Time
+	// certs is the active pod's last certificate answer, which the gate keeps too (haveCerts: one came since the
+	// last move).
+	certs     Health
+	haveCerts bool
 }
 
 func (p *handoffProber) Probe(ctx context.Context) Health {
@@ -98,14 +107,18 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 	go func() { defer wg.Done(); active = p.probe(cur).Probe(ctx) }()
 	go func() { defer wg.Done(); standby = p.probe(next).Probe(ctx) }()
 	wg.Wait()
+	if active.CertsAnswered {
+		p.certs, p.haveCerts = active, true
+	}
 	if p.shouldFlip(active, standby) {
-		if err := p.set(next.Listener, cur.Listener); err != nil {
+		if err := p.set(next.Listener, next.Health, cur.Listener); err != nil {
 			p.reportf("gateway handoff to port %d: %w", next.Listener, err)
 		} else {
 			if p.onFlip != nil {
 				p.onFlip(cur.Listener, next.Listener, standby.StartedAt)
 			}
 			p.active, p.standbyStart, p.standbySince = next.Listener, time.Time{}, time.Time{}
+			p.certs, p.haveCerts = standby, standby.CertsAnswered
 			active = standby
 		}
 	}
@@ -114,10 +127,14 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 }
 
 // shouldFlip: the standby pod has been healthy for healthyFor with one start time, it is newer than the active pod or
-// that pod is down, and every gateway pod, the standby among them, is limited.
+// that pod is down, and every gateway pod, the standby among them, is limited. Returning, only the move back to A, and
+// with no start time needed: the gateway of the shared-port upgrade reports none.
 func (p *handoffProber) shouldFlip(active, standby Health) bool {
 	now := p.now()
-	if !p.healthy(standby, now) || standby.StartedAt.IsZero() {
+	if p.returning && p.active == p.h.A.Listener {
+		return false
+	}
+	if !p.healthy(standby, now) || (!p.returning && standby.StartedAt.IsZero()) {
 		p.standbyStart, p.standbySince = time.Time{}, time.Time{}
 		return false
 	}
@@ -127,19 +144,19 @@ func (p *handoffProber) shouldFlip(active, standby Health) bool {
 	if now.Sub(p.standbySince) < p.healthyFor {
 		return false
 	}
-	if !p.down(active, now) {
-		// Without a certificate answer the active pod's start time is not known: it stays.
-		if !active.CertsAnswered || !standby.StartedAt.After(active.StartedAt) {
+	if !p.returning && !p.down(active, now) {
+		// Without a certificate answer since the last move the active pod's start time is not known: it stays.
+		if !p.haveCerts || !standby.StartedAt.After(p.certs.StartedAt) {
 			return false // the older pod, or the same one: never back to it while the active pod serves
 		}
 	}
-	return p.limited == nil || p.limited(standby)
+	return p.limited == nil || p.limited(standby, p.standbySince)
 }
 
-// down reports an active pod the gate would count unhealthy on its own answers: Envoy or the processor does not
-// answer, or its certificates cannot serve. A missing certificate answer alone is not down: the gate keeps the last one.
+// down reports an active pod the gate counts unhealthy: Envoy or the processor does not answer, or its last
+// certificate answer (kept, as the gate keeps it, while the endpoint is silent) cannot serve now.
 func (p *handoffProber) down(h Health, now time.Time) bool {
-	return !h.Envoy || !h.Processor || (h.CertsAnswered && (!h.CanDecrypt || h.DecryptValidUntil.Sub(now) < p.certMargin))
+	return !h.Envoy || !h.Processor || (p.haveCerts && (!p.certs.CanDecrypt || p.certs.DecryptValidUntil.Sub(now) < p.certMargin))
 }
 
 func (p *handoffProber) healthy(h Health, now time.Time) bool {
@@ -157,11 +174,31 @@ func (p *handoffProber) publish() {
 	}
 }
 
-// readActivePort reads the port in path.
+// maxActivePortSize bounds the active-port file: a port and a newline.
+const maxActivePortSize = 16
+
+// readActivePort reads the port in path, only from a small regular file, without following a link or blocking on
+// a FIFO or device: the health round waits for it, and the lease is renewed after the round.
 func readActivePort(path string) (uint16, error) {
-	b, err := os.ReadFile(path)
+	if fi, err := os.Lstat(path); err != nil {
+		return 0, err
+	} else if !fi.Mode().IsRegular() || fi.Size() > maxActivePortSize {
+		return 0, fmt.Errorf("%s is not a small regular file", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return 0, fmt.Errorf("%s is not a regular file", path)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxActivePortSize+1))
+	if err != nil {
+		return 0, err
+	}
+	if len(b) > maxActivePortSize {
+		return 0, fmt.Errorf("%s is too large", path)
 	}
 	n, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 16)
 	return uint16(n), err
@@ -193,8 +230,19 @@ func writeActivePort(path string, port uint16) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// RemoveActivePort removes the file a run with the handoff left: without it, gateway pods take pair A and serve.
+// RemoveActivePort removes the file a run with the handoff left: without it, gateway pods take pair A and serve. Only
+// a regular file is removed: anything else at that name (a socket) is left alone and reported.
 func RemoveActivePort(path string) error {
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file: left alone", path)
+	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}

@@ -6,9 +6,11 @@ package httpgateway
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -28,6 +30,7 @@ type handoffFixture struct {
 	now     time.Time
 	sets    []uint16
 	drains  []uint16
+	healths []uint16
 	setErr  error
 	limited bool
 	// limitedFor is the standby the last limited call was asked about.
@@ -52,14 +55,14 @@ func newHandoffFixture(t *testing.T) *handoffFixture {
 			}
 			return fixedProber{f.b}
 		},
-		set: func(port, drain uint16) error {
+		set: func(port, health, drain uint16) error {
 			if f.setErr != nil {
 				return f.setErr
 			}
-			f.sets, f.drains = append(f.sets, port), append(f.drains, drain)
+			f.sets, f.drains, f.healths = append(f.sets, port), append(f.drains, drain), append(f.healths, health)
 			return nil
 		},
-		limited:    func(standby Health) bool { f.limitedFor = standby; return f.limited },
+		limited:    func(standby Health, _ time.Time) bool { f.limitedFor = standby; return f.limited },
 		healthyFor: 10 * time.Second, certMargin: 5 * time.Minute,
 		now:    func() time.Time { return f.now },
 		report: func(err error) { f.errs = append(f.errs, err) },
@@ -97,7 +100,7 @@ func TestHandoffMovesToTheNewerPodOnceHealthyLongEnough(t *testing.T) {
 		t.Fatalf("moved before the healthy period: %v", f.sets)
 	}
 	h := f.probe(time.Millisecond)
-	if len(f.sets) != 1 || f.sets[0] != pairB.Listener || f.drains[0] != pairA.Listener || f.flips != 1 {
+	if len(f.sets) != 1 || f.sets[0] != pairB.Listener || f.drains[0] != pairA.Listener || f.healths[0] != pairB.Health || f.flips != 1 {
 		t.Fatalf("sets %v, drains %v, flips %d", f.sets, f.drains, f.flips)
 	}
 	if f.limitedFor.PodUID != f.b.PodUID {
@@ -308,4 +311,171 @@ func TestHandoffEnabled(t *testing.T) {
 			t.Errorf("%s: enabled", name)
 		}
 	}
+}
+
+// The certificate endpoint goes silent while Envoy and the processor answer: as for the gate, the last answer stands,
+// so the redirect stays until that answer's validity is inside the margin, then moves to a healthy older standby.
+func TestHandoffCertificateSilenceUsesTheLastAnswer(t *testing.T) {
+	f := newHandoffFixture(t)
+	*f.b = servingHealth(f.now.Add(-time.Hour), f.now) // older than the active pod
+	*f.a = servingHealth(f.now, f.now)
+	f.a.DecryptValidUntil = f.now.Add(6 * time.Minute)
+	f.probe(0)
+	*f.a = Health{Envoy: true, Processor: true} // the certificate endpoint is silent from here on
+	f.probe(30 * time.Second)
+	f.probe(29 * time.Second) // 59 s: the last answer is still valid for more than the 5 min margin
+	if len(f.sets) != 0 {
+		t.Fatalf("moved on silence alone: %v", f.sets)
+	}
+	f.probe(2 * time.Second) // 61 s: inside the margin, the gate counts the pod unhealthy
+	if len(f.sets) != 1 || f.sets[0] != pairB.Listener {
+		t.Fatalf("stayed on a pod whose last certificate answer is inside the margin: %v", f.sets)
+	}
+	// After the move the new pod's own answers count, not the old pod's.
+	if !f.p.haveCerts || !f.p.certs.StartedAt.Equal(f.b.StartedAt) {
+		t.Fatalf("certificate state not reset on the move: %+v", f.p.certs)
+	}
+}
+
+// returningFixture is a start with the handoff off while the redirect used pair B.
+func returningFixture(t *testing.T) *handoffFixture {
+	f := newHandoffFixture(t)
+	f.p.returning, f.p.active = true, pairB.Listener
+	return f
+}
+
+// Rollback, the gateway first: only pair B's pod serves when node-agent starts with the handoff off. The redirect
+// stays on B, then moves to A once A's pod (which reports no start time) is healthy and limited, and never back.
+func TestHandoffReturnWaitsForPairA(t *testing.T) {
+	f := returningFixture(t)
+	*f.b = servingHealth(f.now, f.now)
+	if f.probe(0); f.activeFile(t) != "18445" {
+		t.Fatalf("file %s, want B while it serves", f.activeFile(t))
+	}
+	for range 20 {
+		f.probe(time.Second)
+	}
+	if len(f.sets) != 0 {
+		t.Fatalf("moved to an empty pair A: %v", f.sets)
+	}
+	*f.a = servingHealth(time.Time{}, f.now) // the shared-port gateway: no start time
+	f.limited = false
+	f.probe(0)
+	f.probe(20 * time.Second)
+	if len(f.sets) != 0 {
+		t.Fatalf("moved to an unlimited pod: %v", f.sets)
+	}
+	f.limited = true
+	f.probe(time.Second)
+	if len(f.sets) != 1 || f.sets[0] != pairA.Listener || f.drains[0] != pairB.Listener || f.activeFile(t) != "18443" {
+		t.Fatalf("sets %v drains %v file %s", f.sets, f.drains, f.activeFile(t))
+	}
+	*f.b = servingHealth(f.now.Add(time.Hour), f.now) // even a newer pod on B
+	for range 30 {
+		f.probe(time.Second)
+	}
+	if len(f.sets) != 1 {
+		t.Fatalf("moved away from A while returning: %v", f.sets)
+	}
+}
+
+// Rollback, node-agent first: A's pod already serves when node-agent starts with the handoff off; the redirect moves
+// to it after the healthy period, though B still serves too.
+func TestHandoffReturnWithPairAAlreadyServing(t *testing.T) {
+	f := returningFixture(t)
+	*f.b = servingHealth(f.now, f.now)
+	*f.a = servingHealth(time.Time{}, f.now)
+	f.probe(0)
+	f.probe(10*time.Second - time.Millisecond)
+	if len(f.sets) != 0 {
+		t.Fatalf("moved before the healthy period: %v", f.sets)
+	}
+	f.probe(time.Millisecond)
+	if len(f.sets) != 1 || f.sets[0] != pairA.Listener {
+		t.Fatalf("sets %v", f.sets)
+	}
+}
+
+// The active port is read only from a small regular file, without blocking: a FIFO, a link, a directory or a large
+// file is an error, and the round goes on (the file is written again).
+func TestReadActivePortRefusesOddFiles(t *testing.T) {
+	dir := t.TempDir()
+	cases := map[string]func(path string) error{
+		"fifo":      func(p string) error { return syscall.Mkfifo(p, 0o644) },
+		"symlink":   func(p string) error { return os.Symlink(filepath.Join(dir, "elsewhere"), p) },
+		"directory": func(p string) error { return os.Mkdir(p, 0o755) },
+		"large":     func(p string) error { return os.WriteFile(p, []byte(strings.Repeat("1", 4096)), 0o644) },
+		"garbage":   func(p string) error { return os.WriteFile(p, []byte("x\n"), 0o644) },
+	}
+	for name, mk := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(dir, name)
+			if err := mk(p); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { _, err := readActivePort(p); done <- err }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("no error")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("blocked")
+			}
+		})
+	}
+	ok := filepath.Join(dir, "ok")
+	if err := os.WriteFile(ok, []byte("18445\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if port, err := readActivePort(ok); err != nil || port != 18445 {
+		t.Fatalf("port %d, %v", port, err)
+	}
+}
+
+// A FIFO at the active port's name does not stall the probe round, which then writes the file again.
+func TestHandoffProbeDoesNotBlockOnAFIFO(t *testing.T) {
+	f := newHandoffFixture(t)
+	*f.a = servingHealth(f.now, f.now)
+	if err := syscall.Mkfifo(f.p.h.ActiveFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { f.probe(0); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the probe round blocked on a FIFO")
+	}
+	if got := f.activeFile(t); got != "18443" {
+		t.Fatalf("file %q", got)
+	}
+}
+
+// Only a regular file is removed: a socket at the name (a lookup socket) is left alone.
+func TestRemoveActivePortLeavesASocket(t *testing.T) {
+	p := filepath.Join(shortTempDirFor(t), ActivePortFile)
+	l, err := net.Listen("unix", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	if err := RemoveActivePort(p); err == nil {
+		t.Fatal("removing a socket did not report")
+	}
+	if _, err := os.Lstat(p); err != nil {
+		t.Fatalf("socket removed: %v", err)
+	}
+}
+
+// shortTempDirFor is a directory whose path fits a unix socket name.
+func shortTempDirFor(t *testing.T) string {
+	t.Helper()
+	d, err := os.MkdirTemp("/tmp", "ap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(d) })
+	return d
 }

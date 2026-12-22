@@ -232,7 +232,11 @@ var (
 // has to outlive node-agent. A start that fails is retried with backoff until
 // it succeeds or ctx ends; Close waits for the retries to stop.
 func (s *Service) startGateway(ctx context.Context) {
-	root := RestartPinRoot()
+	pinRoot, removePins := RestartPinRoot, httpgateway.Remove
+	if s.gatewayPins != nil {
+		pinRoot, removePins = s.gatewayPins.root, s.gatewayPins.remove
+	}
+	root := pinRoot()
 	if o := s.options.Gateway; (!o.Enabled || !o.NetNSUpstream) && filepath.IsAbs(o.NetNSLinkDir) && filepath.Clean(o.NetNSLinkDir) == o.NetNSLinkDir && o.NetNSLinkDir != "/" {
 		// Mounts an earlier run left would pin namespaces of pods long gone.
 		if err := httpgateway.RemoveNetNSLinks(httpgateway.SystemNetNS{}, o.NetNSLinkDir); err != nil {
@@ -241,7 +245,7 @@ func (s *Service) startGateway(ctx context.Context) {
 	}
 	if !s.options.Gateway.Enabled {
 		if root != "" {
-			if err := httpgateway.Remove(filepath.Join(root, gatewayPinDir)); err != nil {
+			if err := removePins(filepath.Join(root, gatewayPinDir)); err != nil {
 				// The redirect may still run on the port the file names: it stays.
 				s.report(fmt.Errorf("sandbox gateway redirect is off; removing its pins: %w", err))
 				return
@@ -369,8 +373,9 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	}
 	s.gateway.Store(manager)
 	context.AfterFunc(ctx, stopWatch) // the caches live as long as the service
-	if !handoff.Enabled() {
-		// Only now does cfg hold the shared port. A failed removal is retried.
+	if !handoff.Enabled() && !manager.Returning() {
+		// Only now does cfg hold the shared port. A failed removal is retried. While the redirect returns from the other
+		// pair the manager publishes the port itself.
 		if err := s.removeActivePort(); err != nil {
 			s.gatewayWG.Add(1)
 			go func() {
@@ -400,23 +405,36 @@ func (s *Service) removeActivePort() error {
 		return nil
 	}
 	f := filepath.Join(filepath.Dir(o.LookupSocket), httpgateway.ActivePortFile)
+	if filepath.Clean(f) == filepath.Clean(o.LookupSocket) {
+		return nil // never the lookup socket (the configuration refuses that name)
+	}
 	if err := httpgateway.RemoveActivePort(f); err != nil {
 		return fmt.Errorf("sandbox gateway handoff is off; removing %s: %w", f, err)
 	}
 	return nil
 }
 
-// handoff is the blue/green upgrade the options configure (zero ports or no lookup socket directory: off).
+// handoff is the blue/green upgrade the options configure. Pair A and the active port file are always set (with a
+// lookup socket), so a start with the handoff off can return the redirect from pair B; B is zero when it is off.
 func (s *Service) handoff() httpgateway.Handoff {
 	o := s.options.Gateway
-	if (o.HandoffPort == 0 && o.HandoffHealthPort == 0) || o.LookupSocket == "" {
+	if o.LookupSocket == "" {
 		return httpgateway.Handoff{}
 	}
-	return httpgateway.Handoff{
+	h := httpgateway.Handoff{
 		A:          httpgateway.PortPair{Listener: uint16(o.ListenPort), Health: uint16(o.HealthPort)},
-		B:          httpgateway.PortPair{Listener: uint16(o.HandoffPort), Health: uint16(o.HandoffHealthPort)},
 		ActiveFile: filepath.Join(filepath.Dir(o.LookupSocket), httpgateway.ActivePortFile),
 	}
+	if o.HandoffPort != 0 || o.HandoffHealthPort != 0 {
+		h.B = httpgateway.PortPair{Listener: uint16(o.HandoffPort), Health: uint16(o.HandoffHealthPort)}
+	}
+	return h
+}
+
+// gatewayPins resolves and removes the redirect's pin directory; tests replace both.
+type gatewayPins struct {
+	root   func() string
+	remove func(string) error
 }
 
 // newNetNSLinks reads the named namespaces through the host root and never links the node's own namespace.
