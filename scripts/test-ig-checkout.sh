@@ -5,6 +5,8 @@
 # ig-checkout-verify, the check the product image and gadget builds run before
 # their result is cached or exported.
 set -euo pipefail
+# The fixture never touches the caller's repository.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -34,4 +36,23 @@ git -C "$dir/ig-$a" checkout -q "$a"
 echo x >"$dir/ig-$b/f"
 if mk ig-checkout-verify IG_PRODUCT_COMMIT="$b" 2>"$tmp/err"; then fail "verify passed with a tracked change"; fi
 grep -q "tracked changes" "$tmp/err" || fail "unexpected refusal: $(cat "$tmp/err")"
+
+# An inherited git environment that names another, clean repository does not
+# change the verdict.
+git init -q "$tmp/other"
+git -C "$tmp/other" -c user.name=t -c user.email=t@t commit -q --allow-empty -m other
+if GIT_DIR=$tmp/other/.git GIT_WORK_TREE=$tmp/other mk ig-checkout-verify IG_PRODUCT_COMMIT="$b" 2>"$tmp/err"; then fail "verify passed with GIT_DIR set to another repository"; fi
+grep -q "tracked changes" "$tmp/err" || fail "unexpected refusal with GIT_DIR set: $(cat "$tmp/err")"
+git -C "$dir/ig-$b" checkout -q -- f
+
+# A change hidden by assume-unchanged or skip-worktree fails.
+for flag in --assume-unchanged --skip-worktree; do
+	git -C "$dir/ig-$b" update-index "$flag" f
+	echo x >"$dir/ig-$b/f"
+	if mk ig-checkout-verify IG_PRODUCT_COMMIT="$b" 2>"$tmp/err"; then fail "verify passed with a $flag edit"; fi
+	grep -q "index flags" "$tmp/err" || fail "unexpected refusal with $flag: $(cat "$tmp/err")"
+	git -C "$dir/ig-$b" update-index "--no-${flag#--}" f
+	git -C "$dir/ig-$b" checkout -q -- f
+done
+mk ig-checkout-verify IG_PRODUCT_COMMIT="$b" >/dev/null || fail "verify of the restored checkout"
 echo "test-ig-checkout: ok"
