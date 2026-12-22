@@ -105,6 +105,9 @@ type handoffProber struct {
 	// last move).
 	certs     Health
 	haveCerts bool
+	// haveStart: certs' start time and UID still name the pod on the active pair. A round with Envoy or the processor
+	// down drops them (the pod may be replaced); the certificate validity stays, as the gate keeps it.
+	haveStart bool
 }
 
 func (p *handoffProber) Probe(ctx context.Context) Health {
@@ -123,10 +126,10 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 	wg.Wait()
 	switch {
 	case active.CertsAnswered:
-		p.certs, p.haveCerts = active, true
+		p.certs, p.haveCerts, p.haveStart = active, true, true
 	case !active.Envoy || !active.Processor:
 		// A pod on the pair is gone or failing: the start time kept from it may not be the next one's.
-		p.haveCerts = false
+		p.haveStart = false
 	}
 	if p.shouldFlip(active, standby) {
 		if err := p.set(next.Listener, next.Health, cur.Listener); err != nil {
@@ -136,7 +139,7 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 				p.onFlip(cur.Listener, next.Listener, standby.StartedAt)
 			}
 			p.active, p.standbyStart, p.standbySince = next.Listener, time.Time{}, time.Time{}
-			p.certs, p.haveCerts = standby, standby.CertsAnswered
+			p.certs, p.haveCerts, p.haveStart = standby, standby.CertsAnswered, standby.CertsAnswered
 			active = standby
 		}
 	}
@@ -169,11 +172,11 @@ func (p *handoffProber) shouldFlip(active, standby Health) bool {
 	}
 	if !p.returning && !down {
 		// Without a certificate answer since the pod on the pair last answered, its start time is not known: it stays.
-		if !p.haveCerts || !standby.StartedAt.After(p.certs.StartedAt) {
+		if !p.haveStart || !standby.StartedAt.After(p.certs.StartedAt) {
 			return false // the older pod, or the same one: never back to it while the active pod serves
 		}
 	}
-	if standby.PodUID != "" && p.haveCerts && standby.PodUID == p.certs.PodUID {
+	if standby.PodUID != "" && p.haveStart && standby.PodUID == p.certs.PodUID {
 		return false // the standby pair answers with the active pod's own UID: not another gateway pod
 	}
 	if p.limited != nil && !p.limited(standby) {

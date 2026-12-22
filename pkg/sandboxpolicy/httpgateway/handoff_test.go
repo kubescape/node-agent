@@ -484,20 +484,28 @@ func shortTempDirFor(t *testing.T) string {
 // before is not the new pod's, so an older standby does not take the redirect.
 func TestHandoffKeepsAReplacedActivePodWithoutItsAnswer(t *testing.T) {
 	f := newHandoffFixture(t)
+	start := f.now
 	t1 := f.now.Add(-2 * time.Hour)
 	*f.a = servingHealth(t1, f.now)
+	f.a.DecryptValidUntil = f.now.Add(6 * time.Minute)   // the last certificate answer: six minutes left
 	older := servingHealth(f.now.Add(-time.Hour), f.now) // newer than the first pod, older than its replacement
-	*f.b = older
 	f.probe(0)
-	// The first pod goes (a round with Envoy down), while B is briefly unhealthy too, so nothing moves.
+	// The first pod goes (a round with Envoy down and no certificate answer), while B is unavailable, so nothing moves.
 	*f.a, *f.b = Health{Processor: true}, Health{}
 	f.probe(time.Second)
-	*f.a, *f.b = Health{Envoy: true, Processor: true}, older // the replacement answers no certificates yet
-	for range 30 {
+	*f.a, *f.b = Health{Envoy: true, Processor: true}, older // the replacement answers no certificates
+	for f.now.Sub(start) < 59*time.Second {
 		f.probe(time.Second)
 	}
 	if len(f.sets) != 0 {
 		t.Fatalf("moved to an older standby on the start time of the pod before: %v", f.sets)
+	}
+	// The kept validity crosses the margin, as the gate sees it: the older healthy standby takes over.
+	for f.now.Sub(start) < 62*time.Second {
+		f.probe(time.Second)
+	}
+	if len(f.sets) != 1 || f.sets[0] != pairB.Listener {
+		t.Fatalf("stayed on a pod whose last certificate answer is inside the margin: %v", f.sets)
 	}
 }
 
