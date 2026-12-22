@@ -111,6 +111,10 @@ type SharedEngineConfig struct {
 	// also binds its manifest digest).
 	Image string
 	Store oras.ReadOnlyTarget
+	// ProductObjectSHA256 is the hex sha256 of the product eBPF object: the
+	// program layer of the manifest the product start verified
+	// (sharedProductObject). IG admits only that object; empty refuses.
+	ProductObjectSHA256 string
 	// ContainerdAddress is the containerd socket as seen by the agent (empty:
 	// no image index, FromImage policies are refused by IG). ImageProcRoot and
 	// ImageHostRoot default to SharedDefaultImageProcRoot/HostRoot.
@@ -131,7 +135,7 @@ type SharedEngineConfig struct {
 const SharedRevisionDrainTimeout = 3 * time.Second
 
 func (c SharedEngineConfig) nodeConfig() fullruntime.SharedNodeConfig {
-	n := fullruntime.SharedNodeConfig{Profile: c.Profile, ABI3Development: true, Image: c.Image, FailClosedPollInterval: c.FailClosedPollInterval, RevisionDrainTimeout: c.RevisionDrainTimeout, ContainerdAddress: c.ContainerdAddress, ImageProcRoot: c.ImageProcRoot, ImageHostRoot: c.ImageHostRoot}
+	n := fullruntime.SharedNodeConfig{Profile: c.Profile, ABI3Development: true, Image: c.Image, ProductObjectSHA256: c.ProductObjectSHA256, FailClosedPollInterval: c.FailClosedPollInterval, RevisionDrainTimeout: c.RevisionDrainTimeout, ContainerdAddress: c.ContainerdAddress, ImageProcRoot: c.ImageProcRoot, ImageHostRoot: c.ImageHostRoot}
 	if n.RevisionDrainTimeout == 0 {
 		n.RevisionDrainTimeout = SharedRevisionDrainTimeout
 	}

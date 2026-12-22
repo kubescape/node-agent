@@ -1264,7 +1264,7 @@ func TestApplySharedNodeHealthProductAppliedGeneration(t *testing.T) {
 
 func TestProductLoaderPolicyCellCapacity(t *testing.T) {
 	f := newProductFixture(t)
-	profile := fullruntime.SharedProductImagePins()[0].SharedProfile
+	profile := fullruntime.SharedProductImages()[0].SharedProfile
 	f.engine.profile = &profile
 	rule := execRule("allow-tool", api.ActionAllow, "/bin/tool")
 	rule.Actor = &api.Actor{UID: []int64{0}}
