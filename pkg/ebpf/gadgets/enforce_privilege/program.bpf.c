@@ -149,10 +149,7 @@ struct event {
 	enum priv_fault_kind fault_raw;
 };
 
-struct {
-	__uint(type, BPF_MAP_TYPE_RINGBUF);
-	__uint(max_entries, 4096);
-} events SEC(".maps");
+VERDICT_RING(events, struct event, 128 * 1024);
 GADGET_TRACER(verdict, events, event);
 
 // priv_fault_report exports an operational fault as a privilege verdict (hook

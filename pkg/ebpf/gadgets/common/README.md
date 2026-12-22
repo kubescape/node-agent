@@ -32,6 +32,87 @@ and keeps its path rules in an array that `policy.h` does not describe.
 Section-specific parts (the policy key layout, hooks, compiler) stay in each
 gadget.
 
+## Verdict ring buffers
+
+One running instance of each section uses **768 KiB of ring data per node**
+(512 + 128 + 128 KiB, previously 264 KiB). This excludes map metadata,
+other maps and any old instances still attached during replacement. Ordinary
+allow decisions return before reserving an event. A full ring loses the
+individual audit record and leaves the enforcement decision unchanged.
+
+### Measurements
+
+We tested the amd64 gadget objects on two four-vCPU AL2023 guests,
+`6.12.113-138.209` and `6.18.56-125.164`. Each run exercised one hook
+with a deny default. Four workers, one per CPU, each made 1,000 calls
+every 100 ms for two seconds. We left the ring unread to model a stalled
+consumer. Both kernels gave the same counts.
+
+Each section saw 80,000 denials (about 40,000/s). The existing limit of 100
+reports per CPU per second suppressed 79,200 before reservation. The remaining
+800 reached the ring (about 400/s). Drops below are out of those 800.
+
+| Section and call | Bytes per record | Old ring | Old drops (average over 2 s) | New ring | New drops |
+|---|---:|---:|---:|---:|---:|
+| File open for read | 592 | 256 KiB | 358 (179/s) | 512 KiB | 0 |
+| Network UDP connect | 104 | 4 KiB | 761 (380.5/s) | 128 KiB | 0 |
+| Privilege setuid | 112 | 4 KiB | 764 (382/s) | 128 KiB | 0 |
+
+We budget for two full report windows on four CPUs. A short stall across a
+second boundary can see both bursts. Each record includes the 8-byte ring
+header and rounds up to 8 bytes. Choose the smallest power of two strictly
+larger than `800 × record bytes`, since a reservation cannot occupy the
+entire ring. `VERDICT_RING` checks the fit at build time. More busy CPUs or
+longer stalls can still fill a ring. The byte budget stays fixed per node.
+
+The `counters` map records full-ring losses as `dropped` separately from
+`rate_limited`. The owner can read both via `Bindings.VerdictCounters`.
+`DrainVerdictSummaries` groups lost rule denials by cause and rule context.
+
+### Reproduce
+
+Use IG v0.57.0 and Docker. From the repository root, build the test binary
+and the same section objects used by the images. This example targets amd64.
+
+```bash
+root=$PWD
+out=$(mktemp -d)
+CGO_ENABLED=0 go test -c -tags verdict_kernel -o "$out/rings.test" ./pkg/ebpf/gadgets/common/enforcement
+for section in file network privilege
+do
+    mkdir "$out/$section"
+    (
+        cd "$root/pkg/ebpf/gadgets/enforce_$section" || exit 1
+        SOURCE_DATE_EPOCH=0 IG_SOURCE_PATH="$root" ig image build -o "$out/$section" -t "enforce_$section:latest" .
+    ) || exit 1
+    cp "$out/$section/amd64.bpf.o" "$out/$section.o"
+done
+```
+
+Copy `rings.test` and the three `.o` files into one directory on a
+disposable VM with BPF LSM, cgroup v2 and CPUs 0–3 available. Run in that
+directory as root with Bash. The test binds only its own cgroup, attaches
+one hook at a time and uses private maps.
+
+```bash
+cg=$(mktemp -d /sys/fs/cgroup/verdict.XXXXXXXX) || exit 1
+(
+    echo "$BASHPID" > "$cg/cgroup.procs" || exit 1
+    export VERDICT_OBJECT_DIR="$PWD"
+    exec ./rings.test -test.v -test.run '^TestVerdictRing' -test.timeout 2m
+)
+result=$?
+rmdir "$cg"
+test "$result" -eq 0
+```
+
+`TestVerdictRingLoad` measures the workload above with the normal limiter.
+`TestVerdictRing` isolates capacity by resetting the test's report window
+between bursts of 100. It requires 800 submissions without loss, then fills
+the ring with another 800 attempts. Every call must still return `EPERM`.
+The drop counter must increase, rate limiting must stay at zero and the
+summary must account for the drops.
+
 ## Build
 
 `ig image build` mounts only the gadget folder, so `#include "../common/..."`

@@ -352,7 +352,9 @@ again), the loss cannot be counted: `Degraded` is `Unknown`
 zero loss. On a node with the shared exec engine, its status writer keeps an
 `Unknown` `Degraded` condition of the sections; a degraded shared node makes it
 `True` and the `Unknown` reason moves to the message. The `node_agent.sandbox_policy.section_kernel.events.total` metric (`rate_limited`,
-`dropped`) has the same counts. A Strict slot fault also keeps the binding
+`dropped`) has the same counts. See the [verdict ring measurements and
+per-node budget](../../pkg/ebpf/gadgets/common/README.md#verdict-ring-buffers).
+A Strict slot fault also keeps the binding
 `ProtectionUnconfirmed` until a heal arms its tasks again; a reload alone does
 not clear it. A policy edit (a new policy combination) starts a new window, so
 the policy reads `Ready=Unknown` (`WitnessUnknown`, "less than 1m0s of counter
