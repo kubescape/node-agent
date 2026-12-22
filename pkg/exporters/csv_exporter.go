@@ -12,6 +12,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
 
 	"github.com/sirupsen/logrus"
+	"k8s.io/utils/ptr"
 )
 
 // TODO: Add missing fields.
@@ -97,8 +98,8 @@ func (ce *CsvExporter) SendRuleAlert(failedRule types.RuleFailure) {
 		failedRule.GetRuntimeAlertK8sDetails().ContainerID,
 		fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.PID),
 		failedRule.GetRuntimeProcessDetails().ProcessTree.Comm,
-		fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.Uid),
-		fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.Gid),
+		fmt.Sprintf("%d", ptr.Deref(failedRule.GetRuntimeProcessDetails().ProcessTree.Uid, 0)),
+		fmt.Sprintf("%d", ptr.Deref(failedRule.GetRuntimeProcessDetails().ProcessTree.Gid, 0)),
 		fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.PPID),
 		failedRule.GetBaseRuntimeAlert().Timestamp.String(),
 	})

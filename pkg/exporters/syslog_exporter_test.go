@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/mcuadros/go-syslog.v2"
+	"k8s.io/utils/ptr"
 )
 
 func setupServer() *syslog.Server {
@@ -530,4 +531,35 @@ func TestSyslogExporter_NonUTF8Path(t *testing.T) {
 
 	assert.Contains(t, received[2], `path="/etc/passwd"`)
 	assert.Contains(t, received[2], `path_encoding="utf-8"`)
+}
+
+func TestSyslogExporter_RuleAlertIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		uid, gid         *uint32
+		wantUID, wantGID string
+	}{
+		{name: "values", uid: ptr.To(uint32(1000)), gid: ptr.To(uint32(3000)), wantUID: `uid="1000"`, wantGID: `gid="3000"`},
+		{name: "missing", wantUID: `uid="0"`, wantGID: `gid="0"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			receiver, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer receiver.Close()
+			t.Setenv("SYSLOG_PROTOCOL", "udp")
+			exporter := InitSyslogExporter(receiver.LocalAddr().String())
+			require.NotNil(t, exporter)
+
+			exporter.SendRuleAlert(&types.GenericRuleFailure{
+				RuntimeProcessDetails: armotypes.ProcessTree{ProcessTree: armotypes.Process{Uid: tc.uid, Gid: tc.gid}},
+			})
+
+			require.NoError(t, receiver.SetReadDeadline(time.Now().Add(2*time.Second)))
+			buf := make([]byte, 64*1024)
+			n, _, err := receiver.ReadFrom(buf)
+			require.NoError(t, err)
+			assert.Contains(t, string(buf[:n]), " "+tc.wantUID)
+			assert.Contains(t, string(buf[:n]), " "+tc.wantGID)
+		})
+	}
 }
