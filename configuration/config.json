@@ -18,7 +18,7 @@
       "hostMonitoringEnabled": false,
       "standaloneMonitoringEnabled": false,
       "exporters": {
-        "syslogExporterURL": "http://syslog.kubescape.svc.cluster.local:514",
+        "syslogExporterURL": "udp://syslog.kubescape.svc.cluster.local:514",
         "stdoutExporter": "false",
         "alertManagerExporterUrls": [
           "http://alertmanager.kubescape.svc.cluster.local:9093",

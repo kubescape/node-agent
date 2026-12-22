@@ -57,6 +57,12 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 		os.Setenv("SYSLOG_PROTOCOL", protocol)
 	}
 
+	// A scheme in the address selects the protocol and wins over SYSLOG_PROTOCOL
+	if scheme, address, found := strings.Cut(syslogHost, "://"); found {
+		protocol = strings.ToLower(scheme)
+		syslogHost = strings.TrimSuffix(address, "/")
+	}
+
 	writer, err := syslog.Dial(protocol, syslogHost, syslog.LOG_ERR, "kubecop")
 	if err != nil {
 		logger.L().Fatal("InitSyslogExporter - failed to initialize syslog exporter", helpers.Error(err))

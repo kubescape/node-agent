@@ -123,6 +123,46 @@ func TestSyslogExporter(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 }
 
+func TestInitSyslogExporter_Address(t *testing.T) {
+	tcpListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer tcpListener.Close()
+	udpListener, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer udpListener.Close()
+	tcpAddr := tcpListener.Addr().String()
+	udpAddr := udpListener.LocalAddr().String()
+
+	tests := []struct {
+		name         string
+		address      string
+		envProtocol  string
+		wantProtocol string
+		wantHost     string
+	}{
+		{name: "tcp URL", address: "tcp://" + tcpAddr, wantProtocol: "tcp", wantHost: tcpAddr},
+		{name: "udp URL", address: "udp://" + udpAddr, wantProtocol: "udp", wantHost: udpAddr},
+		{name: "scheme wins over SYSLOG_PROTOCOL", address: "tcp://" + tcpAddr, envProtocol: "udp", wantProtocol: "tcp", wantHost: tcpAddr},
+		{name: "scheme case and trailing slash", address: "TCP://" + tcpAddr + "/", wantProtocol: "tcp", wantHost: tcpAddr},
+		{name: "host and port", address: udpAddr, wantProtocol: "udp", wantHost: udpAddr},
+		{name: "host and port with SYSLOG_PROTOCOL", address: tcpAddr, envProtocol: "tcp", wantProtocol: "tcp", wantHost: tcpAddr},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("SYSLOG_PROTOCOL", tt.envProtocol)
+
+			exporter := InitSyslogExporter(tt.address)
+			require.NotNil(t, exporter)
+			defer exporter.writer.Close()
+			require.NotNil(t, exporter.conn)
+			defer exporter.conn.Close()
+
+			assert.Equal(t, tt.wantProtocol, exporter.protocol)
+			assert.Equal(t, tt.wantHost, exporter.host)
+		})
+	}
+}
+
 func TestSyslogExporter_SendFimAlerts(t *testing.T) {
 	channel := make(syslog.LogPartsChannel, 10)
 	handler := syslog.NewChannelHandler(channel)

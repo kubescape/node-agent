@@ -425,6 +425,8 @@ change does not configure other Kubescape components or modify the Helm chart.
 }
 ```
 
+The scheme is `tcp` or `udp`. Without a scheme (`syslog.example.com:514`), the `SYSLOG_PROTOCOL` environment variable selects the protocol, `udp` by default.
+
 #### Stdout Exporter
 
 ```json
