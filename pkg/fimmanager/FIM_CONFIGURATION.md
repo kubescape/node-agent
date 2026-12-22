@@ -211,7 +211,7 @@ Configure which exporters to use for FIM events:
 #### Exporter Configuration Options
 
 - **`stdoutExporter`** (boolean): Enable stdout exporter for debugging
-- **`syslogExporterURL`** (string): Syslog server for FIM events, as `host:port` without a scheme. The host must resolve when node-agent starts
+- **`syslogExporterURL`** (string): Syslog server for FIM events, as `udp://host:port` or `tcp://host:port`. Without a scheme, `SYSLOG_PROTOCOL` selects the protocol. The host must resolve when node-agent starts
 - **`alertManagerExporterUrls`** (array): Array of AlertManager URLs
 - **`httpExporterConfig`** (object): HTTP exporter configuration
 

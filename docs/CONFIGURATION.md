@@ -437,7 +437,7 @@ The exporter collapses repeated slashes and resolves `.` and `..` in the prefix 
 }
 ```
 
-The address is `host:port` without a scheme. UDP is used, or the protocol in the `SYSLOG_PROTOCOL` environment variable (`udp` or `tcp`). If the address has a scheme or the host cannot be resolved, node-agent stops at the start.
+The scheme is `tcp` or `udp`. Without a scheme (`syslog.example.com:514`), the `SYSLOG_PROTOCOL` environment variable selects the protocol, `udp` by default. If the address has another scheme or the host cannot be resolved, node-agent stops at the start.
 
 #### Stdout Exporter
 
