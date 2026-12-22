@@ -351,6 +351,9 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 		if g.LookupSocket == "" {
 			return fmt.Errorf("the gateway handoff needs sandboxPolicyGatewayLookupSocket: the active port is written beside it")
 		}
+		if filepath.Base(g.LookupSocket) == "active-port" {
+			return fmt.Errorf("sandboxPolicyGatewayLookupSocket must not be named active-port: the gateway handoff writes that file beside it")
+		}
 	}
 	if g.NetnsUpstream && (!filepath.IsAbs(g.NetnsLinkDir) || filepath.Clean(g.NetnsLinkDir) != g.NetnsLinkDir || g.NetnsLinkDir == "/") {
 		return fmt.Errorf("sandboxPolicyGatewayNetnsLinkDir must be a clean absolute path other than /, got %q", g.NetnsLinkDir)

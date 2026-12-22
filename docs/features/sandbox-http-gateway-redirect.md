@@ -311,13 +311,33 @@ the other pair, and is Ready only once `active-port` names its listener.
 Every probe round asks both health ports. The gate sees only the pair in use.
 node-agent moves the redirect to the other pair when its pod has been healthy
 (Envoy, processor, certificates, as for the gate) for `HealthyFor` with one
-`startedAt`, every gateway pod has its outbound limit, and that pod is newer
-than the one in use (`startedAt` on `/healthz/certs`) or the one in use is
-down. It writes the port into `cfg`, keeping the lease, then `active-port`.
-New connections go to the new pod; open ones stay on the old one, which
-drains after the DaemonSet controller stops it. The redirect never moves back
-to the older pod while the newer one serves. With the handoff off, node-agent
-removes `active-port`, so gateway pods take pair A and share it.
+`startedAt`, its outbound limit is attached (by the `podUID` it reports on
+`/healthz/certs`; a pod the last refresh did not see asks for a refresh and
+waits) and every other gateway pod's is too, and that pod is newer than the one
+in use (`startedAt` on `/healthz/certs`) or the one in use is down. Down means
+what the gate counts unhealthy on that pod's own answers: Envoy or the
+processor does not answer, or it answered that its certificates cannot serve.
+A missing certificate answer alone is not down, and without it the start time
+of the pod in use is unknown, so the redirect stays.
+
+The move writes the new port into `cfg`, keeping the lease, and the old one as
+`drain_port`: the old pod's listener still gets `SO_ORIGINAL_DST` answers (the
+same address and `conns` checks) for connections it accepted before the move,
+and the kill on recovery leaves connections to it alone. Then it writes
+`active-port`. New connections go to the new pod; open ones stay on the old
+one, which drains after the DaemonSet controller stops it. The redirect never
+moves back to the older pod while the newer one serves. A restart keeps
+`drain_port` as the other pair's listener.
+
+`active-port` is read back every round and written again when it does not hold
+the port in use (a failed write, or a file someone changed or removed). A
+failed write leaves the new pod unready, so the rollout waits with the old pod
+still running; the next round retries. The lookup socket may not be named
+`active-port`.
+
+With the handoff off, node-agent removes `active-port` only once `cfg` holds
+the shared port (a failed removal is retried), so gateway pods take pair A and
+share it. With the redirect off, it is removed after the pins are.
 
 ### Node-agent lease
 
@@ -616,7 +636,8 @@ Envoy's `original_dst` listener filter, which calls
 `getsockopt(SO_ORIGINAL_DST)` on the accepted socket. The redirect rewrote the
 destination before netfilter saw it, so the kernel has no answer. A
 `cgroup/getsockopt` program answers instead: on a socket whose local port is
-the gateway port, it looks up the socket's peer address and port in `conns`
+the gateway port (or `drain_port`, the listener a blue/green handoff left, see
+"Gateway upgrades"), it looks up the socket's peer address and port in `conns`
 (the peer of the accepted socket is the pod socket, which is the `conns` key;
 a dual-stack listener sees an IPv4 peer in its mapped form) and returns the
 original destination. It answers only a socket accepted on the gateway's own
@@ -624,7 +645,7 @@ address (`gateway_ip4`, the IPv6 gateway address, or the mapped IPv4 one on a
 dual-stack listener), as defence in depth. At `SOL_IP` it answers a `sockaddr_in` for an IPv4
 destination; at `SOL_IPV6` (`IP6T_SO_ORIGINAL_DST`) a `sockaddr_in6`, with an
 IPv4 destination in its mapped form. With no entry, an entry whose
-destination is the gateway listener itself, an IPv6 destination asked at
+destination is a gateway listener itself, an IPv6 destination asked at
 `SOL_IP`, or any other `SO_ORIGINAL_DST` call, it fails the call with EPERM,
 also when netfilter would have had an answer. Envoy then has no destination and resets the connection.
 The SNI is never used.

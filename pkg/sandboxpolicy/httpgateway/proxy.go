@@ -32,6 +32,8 @@ func ParseProxyAllow(s string) (ProxyAllow, error) { return proxyallow.ParseProx
 // ProxySpec is the gateway pods' cgroups (relative to the cgroup root) and their outbound limit.
 type ProxySpec struct {
 	Cgroups []string
+	// Pods maps the pod UID of each of Cgroups to it.
+	Pods map[string]string
 	// Terminating are the cgroups of gateway pods being deleted: limited while they exist, skipped once gone.
 	Terminating []string
 	// Deny holds the fixed ranges and the configured ranges. Pod, service and

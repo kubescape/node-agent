@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -66,10 +67,14 @@ func (h Handoff) other(active uint16) PortPair {
 // handoffProber probes both pairs, answers with the active one's health, and moves the redirect to the other pair
 // when it should. The gate sees one gateway, whichever pod the redirect uses.
 type handoffProber struct {
-	h          Handoff
-	probe      func(PortPair) Prober
-	set        func(listener uint16) error // moves the redirect
-	limited    func() bool                 // every gateway pod has its outbound limit (nil: always)
+	h     Handoff
+	probe func(PortPair) Prober
+	// set moves the redirect to listener; drain is the listener it leaves, whose accepted connections still
+	// get their original destination.
+	set func(listener, drain uint16) error
+	// limited reports that every gateway pod has its outbound limit, the standby pod (by its pod UID) among them
+	// (nil: always).
+	limited    func(standby Health) bool
 	healthyFor time.Duration
 	certMargin time.Duration
 	now        func() time.Time
@@ -80,8 +85,6 @@ type handoffProber struct {
 	active uint16
 	// standbyStart is the standby pod's startedAt and standbySince when it was first seen healthy with it.
 	standbyStart, standbySince time.Time
-	// written is the port ActiveFile holds (0: not written yet, or the write failed).
-	written uint16
 }
 
 func (p *handoffProber) Probe(ctx context.Context) Health {
@@ -96,7 +99,7 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 	go func() { defer wg.Done(); standby = p.probe(next).Probe(ctx) }()
 	wg.Wait()
 	if p.shouldFlip(active, standby) {
-		if err := p.set(next.Listener); err != nil {
+		if err := p.set(next.Listener, cur.Listener); err != nil {
 			p.reportf("gateway handoff to port %d: %w", next.Listener, err)
 		} else {
 			if p.onFlip != nil {
@@ -111,7 +114,7 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 }
 
 // shouldFlip: the standby pod has been healthy for healthyFor with one start time, it is newer than the active pod or
-// that pod is down, and every gateway pod is limited.
+// that pod is down, and every gateway pod, the standby among them, is limited.
 func (p *handoffProber) shouldFlip(active, standby Health) bool {
 	now := p.now()
 	if !p.healthy(standby, now) || standby.StartedAt.IsZero() {
@@ -124,27 +127,44 @@ func (p *handoffProber) shouldFlip(active, standby Health) bool {
 	if now.Sub(p.standbySince) < p.healthyFor {
 		return false
 	}
-	down := !active.Envoy || !active.Processor || !active.CertsAnswered
-	if !down && !standby.StartedAt.After(active.StartedAt) {
-		return false // the older pod, or the same one: never back to it while the active pod serves
+	if !p.down(active, now) {
+		// Without a certificate answer the active pod's start time is not known: it stays.
+		if !active.CertsAnswered || !standby.StartedAt.After(active.StartedAt) {
+			return false // the older pod, or the same one: never back to it while the active pod serves
+		}
 	}
-	return p.limited == nil || p.limited()
+	return p.limited == nil || p.limited(standby)
+}
+
+// down reports an active pod the gate would count unhealthy on its own answers: Envoy or the processor does not
+// answer, or its certificates cannot serve. A missing certificate answer alone is not down: the gate keeps the last one.
+func (p *handoffProber) down(h Health, now time.Time) bool {
+	return !h.Envoy || !h.Processor || (h.CertsAnswered && (!h.CanDecrypt || h.DecryptValidUntil.Sub(now) < p.certMargin))
 }
 
 func (p *handoffProber) healthy(h Health, now time.Time) bool {
 	return h.Envoy && h.Processor && h.CertsAnswered && h.CanDecrypt && !h.TimedOut && h.DecryptValidUntil.Sub(now) >= p.certMargin
 }
 
-// publish writes the active listener port to ActiveFile, again after a failed write.
+// publish writes the active listener port to ActiveFile when the file does not hold it: after a failed write, and
+// over a file someone else changed or removed.
 func (p *handoffProber) publish() {
-	if p.written == p.active {
+	if port, err := readActivePort(p.h.ActiveFile); err == nil && port == p.active {
 		return
 	}
 	if err := writeActivePort(p.h.ActiveFile, p.active); err != nil {
 		p.reportf("gateway handoff: publish the active port: %w", err)
-		return
 	}
-	p.written = p.active
+}
+
+// readActivePort reads the port in path.
+func readActivePort(path string) (uint16, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 16)
+	return uint16(n), err
 }
 
 func (p *handoffProber) reportf(format string, args ...any) {

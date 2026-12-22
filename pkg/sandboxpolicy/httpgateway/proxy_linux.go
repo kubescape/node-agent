@@ -532,6 +532,7 @@ func (r *Redirect) ProxyAttached(paths []string) bool {
 // and whether the limit was written and attached with nothing not ready.
 type proxyState struct {
 	cgroups []string
+	pods    map[string]string
 	ready   bool
 }
 
@@ -543,7 +544,7 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("httpgateway: gateway pods (their limit stays as it is): %w", err)
 	}
-	state.cgroups = spec.Cgroups
+	state.cgroups, state.pods = spec.Cgroups, spec.Pods
 	if err := m.redirect.ReplaceProxyLimit(spec); err != nil {
 		return err // a limit not fully written is not attached to new cgroups
 	}
@@ -562,6 +563,19 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 func (m *Manager) proxyReady(context.Context) bool {
 	state := m.proxyState.Load()
 	return state != nil && state.ready && !m.redirect.LimitFailed() && m.redirect.ProxyAttached(state.cgroups)
+}
+
+// proxyLimitsPod is proxyReady for a gateway pod that must be among those the last refresh limited; one that is not
+// asks for a refresh.
+func (m *Manager) proxyLimitsPod(ctx context.Context, uid string) bool {
+	if !m.proxyReady(ctx) {
+		return false
+	}
+	if path, ok := m.proxyState.Load().pods[uid]; uid == "" || !ok || !m.redirect.ProxyAttached([]string{path}) {
+		m.kickForProxy()
+		return false
+	}
+	return true
 }
 
 // kickForProxy asks for a refresh at most once per RefreshInterval.

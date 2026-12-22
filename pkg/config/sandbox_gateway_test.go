@@ -143,6 +143,7 @@ func TestSandboxGatewayRefusals(t *testing.T) {
 		"half a handoff pair":              {`{` + base + `, "sandboxPolicyGatewayHandoffPort": 18445}`, "sandboxPolicyGatewayHandoffHealthPort"},
 		"handoff port reused":              {`{` + base + `, "sandboxPolicyGatewayHandoffPort": 18443, "sandboxPolicyGatewayHandoffHealthPort": 18446}`, "both 18443"},
 		"handoff without lookup socket":    {`{` + base + `, "sandboxPolicyGatewayHandoffPort": 18445, "sandboxPolicyGatewayHandoffHealthPort": 18446, "sandboxPolicyGatewayLookupSocket": ""}`, "sandboxPolicyGatewayLookupSocket"},
+		"lookup socket named active-port":  {`{` + base + `, "sandboxPolicyGatewayHandoffPort": 18445, "sandboxPolicyGatewayHandoffHealthPort": 18446, "sandboxPolicyGatewayLookupSocket": "/run/x/active-port"}`, "must not be named active-port"},
 	} {
 		_, err := loadGatewayConfig(t, tc.json)
 		if assert.Error(t, err, name) {

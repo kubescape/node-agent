@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -60,7 +61,8 @@ func init() {
 
 // runProxyRole runs one role:
 //
-//	passthrough[,<addr>...]  listen (default proxyListen, proxyOther); ask SO_ORIGINAL_DST and splice to it
+//	passthrough[,6][,lazy][,<addr>...]  listen (default proxyListen, proxyOther); ask SO_ORIGINAL_DST and splice to it
+//	                         (lazy: only after the client's first line)
 //	dial,<src>,<dst>         connect (from src unless "-"), send a line, print the reply
 //	dial6,<dst>              the same from an AF_INET6 socket (dst may be IPv4-mapped)
 //	udp,<dst>                send one unconnected datagram, print "sent" or the error
@@ -73,6 +75,10 @@ func runProxyRole(role string) {
 		addrs := []string{proxyListen.String(), proxyOther.String()}
 		v6 := len(parts) > 1 && parts[1] == "6"
 		if v6 {
+			parts = parts[1:]
+		}
+		lazy := len(parts) > 1 && parts[1] == "lazy"
+		if lazy {
 			parts = parts[1:]
 		}
 		if len(parts) > 1 {
@@ -90,7 +96,7 @@ func runProxyRole(role string) {
 					if err != nil {
 						return
 					}
-					go passthrough(c.(*net.TCPConn), v6)
+					go passthrough(c.(*net.TCPConn), v6, lazy)
 				}
 			}()
 		}
@@ -128,8 +134,16 @@ func runProxyRole(role string) {
 // passthrough is what Envoy's original_dst filter, tcp_proxy and ORIGINAL_DST
 // cluster do, without looking at the bytes: the destination is only the
 // answer to SO_ORIGINAL_DST.
-func passthrough(c *net.TCPConn, v6 bool) {
+func passthrough(c *net.TCPConn, v6, lazy bool) {
 	defer func() { _ = c.Close() }()
+	in := bufio.NewReader(c)
+	var first string
+	if lazy {
+		var err error
+		if first, err = in.ReadString('\n'); err != nil {
+			return
+		}
+	}
 	dst, err := originalDst(c, v6)
 	if err != nil {
 		_, _ = fmt.Fprintf(c, "origdst: %v\n", err)
@@ -141,7 +155,10 @@ func passthrough(c *net.TCPConn, v6 bool) {
 		return
 	}
 	defer func() { _ = up.Close() }()
-	go func() { _, _ = io.Copy(up, c) }()
+	if _, err := io.WriteString(up, first); err != nil {
+		return
+	}
+	go func() { _, _ = io.Copy(up, in) }()
 	_, _ = io.Copy(c, up)
 }
 
@@ -980,6 +997,54 @@ func TestProxyReadiness(t *testing.T) {
 	}
 }
 
+// TestProxyLimitsTheStandbyPod: a gateway pod counts as limited for the handoff only once a refresh has seen it and
+// its limit is attached; a snapshot from before it started does not count.
+func TestProxyLimitsTheStandbyPod(t *testing.T) {
+	p := newProxyEnv(t)
+	deny, _ := ProxyDenySet(nil)
+	standby, _ := p.mkcgroup("proxy-standby")
+	pods := map[string]string{"active-uid": rel(p.proxy)}
+	m := &Manager{redirect: p.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
+		return ProxySpec{Cgroups: slices.Sorted(maps.Values(pods)), Pods: maps.Clone(pods), Deny: deny}, nil
+	}}}
+	ctx := context.Background()
+	if err := m.refreshProxy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !m.proxyReady(ctx) || !m.proxyLimitsPod(ctx, "active-uid") {
+		t.Fatal("the refreshed pod is not limited")
+	}
+	// The standby started after the last refresh: every pod that refresh saw is limited, but not this one.
+	pods["standby-uid"] = rel(standby)
+	if !m.proxyReady(ctx) {
+		t.Fatal("the stale snapshot is not ready: the case is not reached")
+	}
+	if m.proxyLimitsPod(ctx, "standby-uid") {
+		t.Error("a pod the last refresh did not see counts as limited")
+	}
+	select {
+	case <-m.kick:
+	default:
+		t.Error("an unseen standby did not ask for a refresh")
+	}
+	if m.proxyLimitsPod(ctx, "") {
+		t.Error("a standby without a pod UID counts as limited")
+	}
+	if err := m.refreshProxy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !m.proxyLimitsPod(ctx, "standby-uid") {
+		t.Error("the standby is not limited after a refresh attached it")
+	}
+	// Its link goes: seen without a refresh.
+	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {
+		t.Fatal(err)
+	}
+	if m.proxyLimitsPod(ctx, "standby-uid") {
+		t.Error("the standby counts as limited after its limit was detached")
+	}
+}
+
 // TestProxyConfiguredDeny: a configured range (an EKS VPC) is denied, and an allowed private endpoint in it is reached.
 func TestProxyConfiguredDeny(t *testing.T) {
 	p := newProxyEnv(t)
@@ -1204,6 +1269,63 @@ func TestProxyOrigDstOnlyOnTheGatewayAddress(t *testing.T) {
 	p.putConn(other, pub)
 	if got := p.role(p.sibling, "dial,"+other.String()+",127.0.0.1:18455"); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
 		t.Errorf("on another local address: %q, want SO_ORIGINAL_DST refused", got)
+	}
+}
+
+// TestProxyOrigDstDrainingListener: a connection the old listener accepted before the redirect moved, whose
+// SO_ORIGINAL_DST query comes after the move, is still answered while that listener drains.
+func TestProxyOrigDstDrainingListener(t *testing.T) {
+	p := newProxyEnv(t)
+	if err := p.redirect.SetGateway(proxyListen, netip.Addr{}); err != nil {
+		t.Fatal(err)
+	}
+	p.limit()
+	p.startPassthrough("lazy", proxyListen.String(), proxyOther.String())
+	pub := netip.AddrPortFrom(publicHost, 443)
+	// accept dials listener, then runs move, then sends the line that makes the gateway ask.
+	accept := func(listener netip.AddrPort, move func() error) string {
+		t.Helper()
+		d := net.Dialer{Timeout: 3 * time.Second, LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}}
+		c, err := d.Dial("tcp", listener.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		p.putConn(c.LocalAddr().(*net.TCPAddr).AddrPort(), pub)
+		if err := move(); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := fmt.Fprintln(c, "x"); err != nil {
+			t.Fatal(err)
+		}
+		line, _ := bufio.NewReader(c).ReadString('\n')
+		return strings.TrimSpace(line)
+	}
+	moveDraining := func() error { return p.redirect.SetGatewayDraining(proxyOther, netip.Addr{}, proxyListen.Port()) }
+	if got := accept(proxyListen, moveDraining); got != "reached "+pub.String() {
+		t.Errorf("accepted on the old listener, asked after the move: %q, want reached", got)
+	}
+	if got := accept(proxyOther, func() error { return nil }); got != "reached "+pub.String() {
+		t.Errorf("on the new listener: %q, want reached", got)
+	}
+	// SetGateway keeps the draining port.
+	keep := func() error { return p.redirect.SetGateway(proxyOther, netip.Addr{}) }
+	if got := accept(proxyListen, keep); got != "reached "+pub.String() {
+		t.Errorf("after SetGateway: %q, want the draining port kept", got)
+	}
+	// Without a draining port, the old listener is refused, as before the move existed.
+	moveOnly := func() error { return p.redirect.SetGatewayDraining(proxyOther, netip.Addr{}, 0) }
+	if got := accept(proxyListen, moveOnly); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
+		t.Errorf("no draining port: %q, want SO_ORIGINAL_DST refused", got)
+	}
+	// A destination that is the draining listener itself would loop: refused.
+	p.putConn(netip.MustParseAddrPort("127.0.0.1:40025"), proxyListen)
+	if err := p.redirect.SetGatewayDraining(proxyOther, netip.Addr{}, proxyListen.Port()); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.role(p.sibling, "dial,127.0.0.1:40025,"+proxyOther.String()); !strings.HasPrefix(got, "origdst: ") || !strings.Contains(got, eperm) {
+		t.Errorf("destination is the draining listener: %q, want SO_ORIGINAL_DST refused", got)
 	}
 }
 

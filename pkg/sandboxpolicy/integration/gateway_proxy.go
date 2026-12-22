@@ -248,6 +248,10 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 			continue
 		}
 		out.Cgroups = append(out.Cgroups, path)
+		if out.Pods == nil {
+			out.Pods = map[string]string{}
+		}
+		out.Pods[string(pod.UID)] = path
 	}
 	deny, bad := httpgateway.ProxyDenySet(g.extraDeny)
 	if len(bad) > 0 {

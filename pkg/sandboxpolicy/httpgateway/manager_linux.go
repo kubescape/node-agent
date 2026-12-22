@@ -147,6 +147,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			return nil, err
 		}
 	}
+	var drain uint16
 	if handoff {
 		// A restart keeps the pod the last run redirected to.
 		port, err := PinnedGatewayPort(opts.PinDir)
@@ -157,8 +158,10 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			port = opts.Handoff.A.Listener
 		}
 		opts.Gateway = netip.AddrPortFrom(opts.Gateway.Addr(), port)
+		// The other pod may still drain connections it accepted before a restart.
+		drain = opts.Handoff.other(port).Listener
 	}
-	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6, ProcessorGID: opts.ProcessorGID})
+	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6, DrainPort: drain, ProcessorGID: opts.ProcessorGID})
 	if err != nil {
 		if lookup != nil {
 			lookup.Close()
@@ -252,10 +255,10 @@ func (m *Manager) handoffProber(ctx context.Context) *handoffProber {
 	}
 	return &handoffProber{
 		h: o.Handoff, probe: func(p PortPair) Prober { return probers[p] },
-		set: func(port uint16) error {
-			return m.redirect.SetGateway(netip.AddrPortFrom(o.Gateway.Addr(), port), o.Gateway6)
+		set: func(port, drain uint16) error {
+			return m.redirect.SetGatewayDraining(netip.AddrPortFrom(o.Gateway.Addr(), port), o.Gateway6, drain)
 		},
-		limited:    func() bool { return o.Proxy == nil || m.proxyReady(ctx) },
+		limited:    func(standby Health) bool { return o.Proxy == nil || m.proxyLimitsPod(ctx, standby.PodUID) },
 		healthyFor: o.Gate.HealthyFor, certMargin: o.Gate.CertMargin, now: o.Now,
 		report: m.report, onFlip: o.OnHandoff, active: o.Gateway.Port(),
 	}

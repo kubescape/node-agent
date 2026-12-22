@@ -239,18 +239,16 @@ func (s *Service) startGateway(ctx context.Context) {
 			s.report(fmt.Errorf("sandbox gateway netns links are off; removing them: %w", err))
 		}
 	}
-	if o := s.options.Gateway; (!o.Enabled || !s.handoff().Enabled()) && o.LookupSocket != "" {
-		// Gateway pods that read it would wait for a handoff nobody runs.
-		f := filepath.Join(filepath.Dir(o.LookupSocket), httpgateway.ActivePortFile)
-		if err := httpgateway.RemoveActivePort(f); err != nil {
-			s.report(fmt.Errorf("sandbox gateway handoff is off; removing %s: %w", f, err))
-		}
-	}
 	if !s.options.Gateway.Enabled {
 		if root != "" {
 			if err := httpgateway.Remove(filepath.Join(root, gatewayPinDir)); err != nil {
+				// The redirect may still run on the port the file names: it stays.
 				s.report(fmt.Errorf("sandbox gateway redirect is off; removing its pins: %w", err))
+				return
 			}
+		}
+		if err := s.removeActivePort(); err != nil {
+			s.report(err)
 		}
 		return
 	}
@@ -371,6 +369,40 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	}
 	s.gateway.Store(manager)
 	context.AfterFunc(ctx, stopWatch) // the caches live as long as the service
+	if !handoff.Enabled() {
+		// Only now does cfg hold the shared port. A failed removal is retried.
+		if err := s.removeActivePort(); err != nil {
+			s.gatewayWG.Add(1)
+			go func() {
+				defer s.gatewayWG.Done()
+				for wait := gatewayRetryFirst; ; wait = min(2*wait, gatewayRetryMax) {
+					s.report(fmt.Errorf("%w; retrying in %s", err, wait))
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(wait):
+					}
+					if err = s.removeActivePort(); err == nil {
+						return
+					}
+				}
+			}()
+		}
+	}
+	return nil
+}
+
+// removeActivePort removes the active port an earlier run with the handoff wrote: gateway pods that read it would
+// wait for a handoff nobody runs.
+func (s *Service) removeActivePort() error {
+	o := s.options.Gateway
+	if o.LookupSocket == "" {
+		return nil
+	}
+	f := filepath.Join(filepath.Dir(o.LookupSocket), httpgateway.ActivePortFile)
+	if err := httpgateway.RemoveActivePort(f); err != nil {
+		return fmt.Errorf("sandbox gateway handoff is off; removing %s: %w", f, err)
+	}
 	return nil
 }
 

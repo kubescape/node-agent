@@ -41,6 +41,9 @@ type Options struct {
 	// Gateway6 is the IPv6 listener's address, on Gateway's port. The zero
 	// value refuses real IPv6 so that clients fall back to IPv4.
 	Gateway6 netip.Addr
+	// DrainPort is a second listener port on Gateway's address whose accepted connections still get their original
+	// destination: the gateway pod the redirect moved away from, while it drains (0: none).
+	DrainPort uint16
 	// ProcessorGID may search PinDir and read the ProcessorMaps pins (0: root only).
 	ProcessorGID int
 }
@@ -165,7 +168,7 @@ func Load(opts Options) (*Redirect, error) {
 	}
 	// Not ready until this process has written the limit once: a pinned map may hold a partial write.
 	r.limitFailed.Store(true)
-	if err := r.writeConfig(opts.Gateway, opts.Gateway6, &lease); err != nil {
+	if err := r.writeConfig(opts.Gateway, opts.Gateway6, &opts.DrainPort, &lease); err != nil {
 		r.Close()
 		return nil, err
 	}
@@ -459,7 +462,16 @@ func (r *Redirect) SetGateway(gw netip.AddrPort, gw6 netip.Addr) error {
 	if err := checkGateway(gw, gw6); err != nil {
 		return err
 	}
-	return r.writeConfig(gw, gw6, nil)
+	return r.writeConfig(gw, gw6, nil, nil)
+}
+
+// SetGatewayDraining is SetGateway that also names drain, the listener port the redirect leaves: the connections
+// it accepted still get their original destination while that gateway pod drains (0: none).
+func (r *Redirect) SetGatewayDraining(gw netip.AddrPort, gw6 netip.Addr, drain uint16) error {
+	if err := checkGateway(gw, gw6); err != nil {
+		return err
+	}
+	return r.writeConfig(gw, gw6, &drain, nil)
 }
 
 // leaseState is the lease part of cfg: its end, and whether a lapse still waits for its recovery.
@@ -481,23 +493,30 @@ func encodeLease(value []byte, st leaseState) {
 	binary.NativeEndian.PutUint32(value[pendingOffset:], pending)
 }
 
-// writeConfig writes cfg with st, or with the lease state it holds when st is nil.
-func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, st *leaseState) error {
+// writeConfig writes cfg with st and drain, or with the lease state and drain port it holds when they are nil.
+func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, drain *uint16, st *leaseState) error {
 	r.cfgMu.Lock()
 	defer r.cfgMu.Unlock()
 	var value [configSize]byte
-	if st == nil {
+	if st == nil || drain == nil {
 		if err := r.coll.Maps["cfg"].Lookup(uint32(0), &value); err != nil {
 			return fmt.Errorf("httpgateway: read the lease: %w", err)
 		}
-		held := decodeLease(value[:])
-		st = &held
+		if st == nil {
+			held := decodeLease(value[:])
+			st = &held
+		}
+		if drain == nil {
+			held := binary.BigEndian.Uint16(value[drainOffset:])
+			drain = &held
+		}
 		value = [configSize]byte{}
 	}
 	if gw.IsValid() {
 		a := gw.Addr().Unmap().As4()
 		copy(value[0:4], a[:])
 		binary.BigEndian.PutUint16(value[4:], gw.Port())
+		binary.BigEndian.PutUint16(value[drainOffset:], *drain)
 		if gw6.IsValid() {
 			a6 := gw6.As16()
 			copy(value[8:24], a6[:])
@@ -510,9 +529,10 @@ func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, st *leaseState
 	return nil
 }
 
-// configSize is the cfg value: gateway_ip4, gateway_port, pad, gateway_ip6, lease_until, recovery_pending, pad.
+// configSize is the cfg value: gateway_ip4, gateway_port, drain_port, gateway_ip6, lease_until, recovery_pending, pad.
 const (
 	configSize    = 40
+	drainOffset   = 6
 	leaseOffset   = 24
 	pendingOffset = 32
 )
