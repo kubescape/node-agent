@@ -304,8 +304,9 @@ func sharedIndexManifest(ctx context.Context, store oras.ReadOnlyTarget, image, 
 // SharedImageManifest is the build-time read of a product image in the
 // archive an agent image will ship: the digest of its one manifest of arch,
 // after the same checks as VerifySharedImage with that digest (every blob
-// present and digest-verified) and a manifest with exactly one eBPF object
-// layer. The image build records the result in the agent binary.
+// present and digest-verified), a manifest with exactly one eBPF object
+// layer, and a config whose class-change annotation the start check accepts.
+// The image build records the result in the agent binary.
 func SharedImageManifest(ctx context.Context, store oras.ReadOnlyTarget, image, arch string) (string, error) {
 	selected, err := sharedIndexManifest(ctx, store, image, arch)
 	if err != nil {
@@ -316,6 +317,10 @@ func SharedImageManifest(ctx context.Context, store oras.ReadOnlyTarget, image, 
 		return "", err
 	}
 	if _, err := sharedProductObject(manifest); err != nil {
+		return "", fmt.Errorf("shared image %q (%s): %w", image, arch, err)
+	}
+	// The start check also reads the class-change annotation of the config.
+	if _, err := sharedImageClassChange(ctx, store, manifest); err != nil {
 		return "", fmt.Errorf("shared image %q (%s): %w", image, arch, err)
 	}
 	return selected.Digest.String(), nil

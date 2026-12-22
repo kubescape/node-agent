@@ -59,3 +59,32 @@ func TestSharedProductObjectFromManifest(t *testing.T) {
 		t.Fatalf("object %q %v", got, err)
 	}
 }
+
+// TestSharedImageManifestReadsClassChange: the build-time read refuses a
+// config whose class-change annotation the start check refuses, so the image
+// build cannot record such an archive.
+func TestSharedImageManifestReadsClassChange(t *testing.T) {
+	const ref = "ghcr.io/inspektor-gadget/gadget/shared:abi3-development"
+	for _, tc := range []struct {
+		name, config string
+		refused      bool
+	}{
+		{"advertised", "annotations:\n  " + fullruntime.SharedClassChangeAnnotation + ": \"1\"\n", false},
+		{"not advertised", "annotations:\n  other: x\n", false},
+		{"malformed", "annotations:\n  " + fullruntime.SharedClassChangeAnnotation + ": \"2\"\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, manifest := testImageStoreConfig(t, ref, []byte(tc.config))
+			got, err := SharedImageManifest(context.Background(), store, ref, goruntime.GOARCH)
+			if tc.refused {
+				if err == nil || !strings.Contains(err.Error(), fullruntime.SharedClassChangeAnnotation) {
+					t.Fatalf("malformed annotation: %q %v", got, err)
+				}
+				return
+			}
+			if err != nil || got != manifest {
+				t.Fatalf("%q %v, want %s", got, err, manifest)
+			}
+		})
+	}
+}

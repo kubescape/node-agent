@@ -110,15 +110,15 @@ The Dockerfile supports the following build arguments:
 
 | Argument | Default | Description |
 |----------|---------|-------------|
-| `TARGETOS` | `linux` | Target operating system |
-| `TARGETARCH` | `amd64` | Target architecture (amd64, arm64) |
+| `TARGETOS` | `linux` | Target operating system; buildx sets it from `--platform` |
+| `TARGETARCH` | `amd64` | Target architecture (amd64, arm64); buildx sets it from `--platform`, which also selects the base image of the final stage |
 | `PRODUCT_LDFLAGS` | empty | Linker flags that record the product manifest digests of `tracers.tar` (`make -s check-product-images`); required unless `PRODUCT_IMAGES=none` |
 | `PRODUCT_IMAGES` | empty | `none` for a `tracers.tar` without the product images: no archive check, and the exec engine refuses at start |
 
 Example:
 ```bash
 docker buildx build \
-  --build-arg TARGETARCH=arm64 \
+  --platform linux/arm64 \
   --build-arg PRODUCT_LDFLAGS="$(make -s check-product-images)" \
   -t node-agent:arm64 \
   -f build/Dockerfile \

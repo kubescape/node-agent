@@ -558,7 +558,8 @@ in the agent binary.
   privilege, network and file images against their pinned manifests, and
   reads the exec product image's manifest for amd64 and for arm64 (one
   `tracers.tar` serves both agent images): exactly one manifest per
-  architecture, with exactly one eBPF object layer, its digest and every blob
+  architecture, with exactly one eBPF object layer and a config whose
+  class-change annotation the start check accepts, its digest and every blob
   it references verified (`igbackend.SharedImageManifest`). It prints the
   linker flags that set `productManifestAmd64` and `productManifestArm64`
   (`integration.ProductManifestFlags`).
