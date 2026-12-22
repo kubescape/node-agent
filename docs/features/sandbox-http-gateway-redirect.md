@@ -635,7 +635,8 @@ node-agent's own pod (the container collection leaves that pod out): the
 running container named `sandboxPolicyGatewayNetnsConnectorContainer` in the
 pod's status, and the directory below the pod's cgroup whose name holds its
 container id (or its `container` child, where crun with the systemd driver
-runs the process). A failed lookup (the API server away) keeps the last one
+runs the process; CRI-O's `crio-conmon-<id>` scope beside it, with
+`conmon_cgroup = "pod"`, is not the container's). A failed lookup (the API server away) keeps the last one
 found. An entry no link of the running node-agent holds is deleted on
 every refresh: a cgroup whose attach failed, or one a node-agent that stopped
 between writing the entry and pinning (or between unpinning and deleting)
@@ -650,7 +651,10 @@ connector refuses every request, so the gateway's new netns connections fail
 closed, never from the node's address. The grace carries over a node-agent
 restart only from a connector that was guarded and pinned before it (its
 `connector_cgroups` entry at 2); a connector never guarded gets none, so a
-connector that stays broken counts the gateway as down at every start. While
+connector that stays broken counts the gateway as down at every start. An
+older connector cgroup keeps its entry at 2 while one of its sockets lives, so
+with a long-lived upstream connection a new connector that stays broken still
+gets the grace at each start (its new netns connections fail closed meanwhile). While
 node-agent itself is away, its 30 s lease still applies: `deny` bindings keep
 redirecting, `allow` bindings go direct once the lease lapses, as for any
 node-agent outage. Past the grace the policy's `onUnavailable` applies as for

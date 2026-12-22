@@ -110,7 +110,8 @@ func connectorCgroupPaths(root string, pod *corev1.Pod, name, podPath string) ([
 	}
 	var out []string
 	for _, e := range entries {
-		if e.IsDir() && strings.Contains(e.Name(), id) {
+		// CRI-O can put the container's monitor (conmon) in the pod's cgroup, with the same id in its name.
+		if e.IsDir() && !strings.HasPrefix(e.Name(), "crio-conmon-") && strings.Contains(e.Name(), id) {
 			p := path.Join(podPath, e.Name())
 			// crun with the systemd driver runs the process in a "container" child of the scope.
 			if st, err := os.Stat(filepath.Join(root, p, "container")); err == nil && st.IsDir() {

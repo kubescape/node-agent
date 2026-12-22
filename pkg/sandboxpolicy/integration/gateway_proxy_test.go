@@ -447,4 +447,23 @@ func TestConnectorCgroupPaths(t *testing.T) {
 	if got, err := connectorCgroupPaths(root, pod, "netns-connector", podPath); err != nil || !slices.Equal(got, []string{podPath + "/cri-containerd-bbbb2222.scope/container"}) {
 		t.Errorf("crun's container child: %v, %v", got, err)
 	}
+	// CRI-O with conmon_cgroup = "pod": the monitor's scope sits next to the container's.
+	crioPod := "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podnb.slice"
+	for _, d := range []string{"crio-cccc3333.scope", "crio-conmon-cccc3333.scope"} {
+		if err := os.MkdirAll(filepath.Join(root, crioPod, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pod.Status.ContainerStatuses[1].ContainerID = "cri-o://cccc3333"
+	if got, err := connectorCgroupPaths(root, pod, "netns-connector", crioPod); err != nil || !slices.Equal(got, []string{crioPod + "/crio-cccc3333.scope"}) {
+		t.Errorf("CRI-O with conmon in the pod's cgroup: %v, %v", got, err)
+	}
+	// CRI-O with conmon elsewhere: only the container's scope.
+	crioPod2 := "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podnc.slice"
+	if err := os.MkdirAll(filepath.Join(root, crioPod2, "crio-cccc3333.scope"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := connectorCgroupPaths(root, pod, "netns-connector", crioPod2); err != nil || !slices.Equal(got, []string{crioPod2 + "/crio-cccc3333.scope"}) {
+		t.Errorf("CRI-O with conmon outside the pod's cgroup: %v, %v", got, err)
+	}
 }
