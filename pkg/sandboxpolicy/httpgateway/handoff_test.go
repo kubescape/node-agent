@@ -486,16 +486,110 @@ func TestHandoffKeepsAReplacedActivePodWithoutItsAnswer(t *testing.T) {
 	f := newHandoffFixture(t)
 	t1 := f.now.Add(-2 * time.Hour)
 	*f.a = servingHealth(t1, f.now)
-	*f.b = servingHealth(f.now.Add(-time.Hour), f.now) // newer than the first pod, older than its replacement
-	f.p.healthyFor = time.Hour                         // the standby waits while the active pod is replaced
+	older := servingHealth(f.now.Add(-time.Hour), f.now) // newer than the first pod, older than its replacement
+	*f.b = older
 	f.probe(0)
-	*f.a = Health{Envoy: true, Processor: true} // the replacement, started after B, answers no certificates yet
-	f.p.healthyFor = 10 * time.Second
+	// The first pod goes (a round with Envoy down), while B is briefly unhealthy too, so nothing moves.
+	*f.a, *f.b = Health{Processor: true}, Health{}
+	f.probe(time.Second)
+	*f.a, *f.b = Health{Envoy: true, Processor: true}, older // the replacement answers no certificates yet
 	for range 30 {
 		f.probe(time.Second)
 	}
 	if len(f.sets) != 0 {
 		t.Fatalf("moved to an older standby on the start time of the pod before: %v", f.sets)
+	}
+}
+
+// The active pod answered its certificates once, then its node controller hangs while Envoy and the processor answer:
+// a newer healthy standby still gets the redirect after its healthy period, on the kept start time.
+func TestHandoffMovesForwardWhileTheActiveCertificatesAreSilent(t *testing.T) {
+	f := newHandoffFixture(t)
+	*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+	f.probe(0)
+	*f.a = Health{Envoy: true, Processor: true}
+	*f.b = servingHealth(f.now, f.now)
+	f.probe(time.Second)
+	f.probe(10 * time.Second)
+	if len(f.sets) != 1 || f.sets[0] != pairB.Listener {
+		t.Fatalf("a newer standby waited for the silent active pod: %v", f.sets)
+	}
+}
+
+// With the active pod down, a healthy limited standby gets the redirect on its first healthy round: the gate waits its
+// own healthy period after the move.
+func TestHandoffMovesAtOnceFromADownPod(t *testing.T) {
+	f := newHandoffFixture(t)
+	*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+	f.probe(0)
+	*f.a = Health{} // the active pod is gone
+	*f.b = servingHealth(f.now, f.now)
+	f.probe(time.Second)
+	if len(f.sets) != 1 || f.sets[0] != pairB.Listener {
+		t.Fatalf("waited a healthy period with the active pod down: %v", f.sets)
+	}
+}
+
+// A process on the free pair that answers with the active pod's own UID is not another gateway pod.
+func TestHandoffRefusesAStandbyWithTheActiveUID(t *testing.T) {
+	f := newHandoffFixture(t)
+	*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+	*f.b = servingHealth(f.now, f.now)
+	f.b.PodUID = f.a.PodUID
+	f.probe(0)
+	for range 20 {
+		f.probe(time.Second)
+	}
+	if len(f.sets) != 0 {
+		t.Fatalf("moved to a standby that answers with the active pod's UID: %v", f.sets)
+	}
+}
+
+// A healthy standby whose limit cannot be confirmed (no UID, or none a refresh lists) is reported once, and waits.
+func TestHandoffReportsAnUnconfirmedStandbyOnce(t *testing.T) {
+	f := newHandoffFixture(t)
+	f.limited = false
+	*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+	*f.b = servingHealth(f.now, f.now)
+	f.b.PodUID = ""
+	f.probe(0)
+	for range 30 {
+		f.probe(time.Second)
+	}
+	n := 0
+	for _, err := range f.errs {
+		if strings.Contains(err.Error(), "outbound limit is not confirmed") {
+			n++
+		}
+	}
+	if n != 1 || len(f.sets) != 0 {
+		t.Fatalf("%d reports, sets %v; want one report and no move", n, f.sets)
+	}
+}
+
+// While the active port's directory fails its check nothing is written and the redirect does not move; once the check
+// passes again, both resume.
+func TestHandoffWaitsForACheckedDirectory(t *testing.T) {
+	f := newHandoffFixture(t)
+	*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+	*f.b = servingHealth(f.now, f.now)
+	bad := true
+	f.p.noPublish = true
+	f.p.recheck = func() error {
+		if bad {
+			return errors.New("unsafe")
+		}
+		return nil
+	}
+	f.probe(0)
+	f.probe(20 * time.Second)
+	if _, err := os.Lstat(f.p.h.ActiveFile); !os.IsNotExist(err) || len(f.sets) != 0 {
+		t.Fatalf("file %v, sets %v: want nothing written and no move", err, f.sets)
+	}
+	bad = false
+	f.probe(time.Second)
+	if len(f.sets) != 1 || f.activeFile(t) != "18445" {
+		t.Fatalf("after the check passed: sets %v, file %s", f.sets, f.activeFile(t))
 	}
 }
 

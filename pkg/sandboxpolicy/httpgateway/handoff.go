@@ -95,8 +95,12 @@ type handoffProber struct {
 	// healthy with them: the shared-port pod of a return has no start time, so its UID tells a replacement apart.
 	standbyStart, standbySince time.Time
 	standbyUID                 string
-	// noPublish: the active port's directory failed its check (secureMarkerDir), so nothing is written there.
+	// noPublish: the active port's directory failed its check (secureMarkerDir), so nothing is written there and the
+	// redirect does not move; recheck runs the check again every round (nil: never).
 	noPublish bool
+	recheck   func() error
+	// reported is the standby the unconfirmed-limit report was made for, once per pod.
+	reported string
 	// certs is the active pod's last certificate answer, which the gate keeps too (haveCerts: one came since the
 	// last move).
 	certs     Health
@@ -106,6 +110,9 @@ type handoffProber struct {
 func (p *handoffProber) Probe(ctx context.Context) Health {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.noPublish && p.recheck != nil && p.recheck() == nil {
+		p.noPublish = false
+	}
 	cur, _ := p.h.pair(p.active)
 	next := p.h.other(p.active)
 	var active, standby Health
@@ -114,8 +121,12 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 	go func() { defer wg.Done(); active = p.probe(cur).Probe(ctx) }()
 	go func() { defer wg.Done(); standby = p.probe(next).Probe(ctx) }()
 	wg.Wait()
-	if active.CertsAnswered {
+	switch {
+	case active.CertsAnswered:
 		p.certs, p.haveCerts = active, true
+	case !active.Envoy || !active.Processor:
+		// A pod on the pair is gone or failing: the start time kept from it may not be the next one's.
+		p.haveCerts = false
 	}
 	if p.shouldFlip(active, standby) {
 		if err := p.set(next.Listener, next.Health, cur.Listener); err != nil {
@@ -148,17 +159,31 @@ func (p *handoffProber) shouldFlip(active, standby Health) bool {
 	if p.standbySince.IsZero() || !standby.StartedAt.Equal(p.standbyStart) || standby.PodUID != p.standbyUID {
 		p.standbyStart, p.standbyUID, p.standbySince = standby.StartedAt, standby.PodUID, now
 	}
-	if now.Sub(p.standbySince) < p.healthyFor {
+	if p.noPublish {
+		return false // no move the active port cannot tell the gateway pods about (the healthy period still counts)
+	}
+	down := p.down(active, now)
+	// The active pod down: the first healthy round moves, since the gate waits its own healthy period after the move.
+	if !down && now.Sub(p.standbySince) < p.healthyFor {
 		return false
 	}
-	if !p.returning && !p.down(active, now) {
-		// Without a certificate answer since the last move the active pod's start time is not known: it stays.
-		// This round's answer: a pod replaced on the same pair keeps no start time of the one before.
-		if !active.CertsAnswered || !p.haveCerts || !standby.StartedAt.After(p.certs.StartedAt) {
+	if !p.returning && !down {
+		// Without a certificate answer since the pod on the pair last answered, its start time is not known: it stays.
+		if !p.haveCerts || !standby.StartedAt.After(p.certs.StartedAt) {
 			return false // the older pod, or the same one: never back to it while the active pod serves
 		}
 	}
-	return p.limited == nil || p.limited(standby)
+	if standby.PodUID != "" && p.haveCerts && standby.PodUID == p.certs.PodUID {
+		return false // the standby pair answers with the active pod's own UID: not another gateway pod
+	}
+	if p.limited != nil && !p.limited(standby) {
+		if id := standby.PodUID + "@" + standby.StartedAt.String(); now.Sub(p.standbySince) >= p.healthyFor && p.reported != id {
+			p.reported = id
+			p.reportf("gateway handoff: the pod on port %d has been healthy for %s, but its outbound limit is not confirmed (pod UID %q: none means a node controller without the handoff; else no refresh lists it attached), so the redirect stays on port %d", p.h.other(p.active).Listener, p.healthyFor, standby.PodUID, p.active)
+		}
+		return false
+	}
+	return true
 }
 
 // down reports an active pod the gate counts unhealthy: Envoy or the processor does not answer, or its last

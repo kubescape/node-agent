@@ -278,6 +278,9 @@ type SandboxPolicyGatewayConfig struct {
 	HandoffHealthPort int `mapstructure:"sandboxPolicyGatewayHandoffHealthPort"`
 	// LookupSocket is the unix socket node-agent serves workload lookups on.
 	LookupSocket string `mapstructure:"sandboxPolicyGatewayLookupSocket"`
+	// ActivePortFile is where the blue/green handoff publishes the listener port in use, for the gateway pods'
+	// readiness; its directory holds no gateway socket, so node-agent alone writes there.
+	ActivePortFile string `mapstructure:"sandboxPolicyGatewayActivePortFile"`
 	// ProcessorGID is the gateway processor's group: it may read the conns and bindings pins and use the lookup socket (0: root only).
 	ProcessorGID int `mapstructure:"sandboxPolicyGatewayProcessorGID"`
 	// TrustNamespace is the namespace of the sandbox-gateway-trust ConfigMap
@@ -348,12 +351,14 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 			}
 			ports[p.port] = p.name
 		}
-		if g.LookupSocket == "" {
-			return fmt.Errorf("the gateway handoff needs sandboxPolicyGatewayLookupSocket: the active port is written beside it")
-		}
 	}
-	if filepath.Base(g.LookupSocket) == "active-port" {
-		return fmt.Errorf("sandboxPolicyGatewayLookupSocket must not be named active-port: node-agent keeps that file beside it")
+	if g.ActivePortFile != "" && (!filepath.IsAbs(g.ActivePortFile) || filepath.Clean(g.ActivePortFile) != g.ActivePortFile ||
+		filepath.Dir(g.ActivePortFile) == "/" || g.ActivePortFile == g.LookupSocket ||
+		(g.LookupSocket != "" && filepath.Dir(g.ActivePortFile) == filepath.Dir(g.LookupSocket))) {
+		return fmt.Errorf("sandboxPolicyGatewayActivePortFile must be a clean absolute path in a directory of its own (not the lookup socket's, which gateway pods share), got %q", g.ActivePortFile)
+	}
+	if (g.HandoffPort != 0 || g.HandoffHealthPort != 0) && g.ActivePortFile == "" {
+		return fmt.Errorf("the gateway handoff needs sandboxPolicyGatewayActivePortFile")
 	}
 	if g.NetnsUpstream && (!filepath.IsAbs(g.NetnsLinkDir) || filepath.Clean(g.NetnsLinkDir) != g.NetnsLinkDir || g.NetnsLinkDir == "/") {
 		return fmt.Errorf("sandboxPolicyGatewayNetnsLinkDir must be a clean absolute path other than /, got %q", g.NetnsLinkDir)
@@ -453,6 +458,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayHandoffPort", 0)
 	viper.SetDefault("sandboxPolicyGatewayHandoffHealthPort", 0)
 	viper.SetDefault("sandboxPolicyGatewayLookupSocket", "/run/kubescape-sandbox/lookup.sock")
+	viper.SetDefault("sandboxPolicyGatewayActivePortFile", "/run/kubescape-sandbox-handoff/active-port")
 	viper.SetDefault("sandboxPolicyGatewayProcessorGID", 0)
 	viper.SetDefault("sandboxPolicyGatewayTrustNamespace", "")
 	// Registered so that AutomaticEnv reads them when the file omits them.

@@ -38,7 +38,7 @@ func TestGatewayOffRemovesTheActivePort(t *testing.T) {
 			var removed []string
 			var errs []error
 			s := &Service{options: ServiceOptions{OnError: func(err error) { errs = append(errs, err) },
-				Gateway: GatewayOptions{LookupSocket: filepath.Join(dir, "lookup.sock"), HandoffPort: 18445, HandoffHealthPort: 18446}},
+				Gateway: GatewayOptions{LookupSocket: filepath.Join(dir, "lookup.sock"), ActivePortFile: f, HandoffPort: 18445, HandoffHealthPort: 18446}},
 				gatewayPins: &gatewayPins{root: func() string {
 					if c.noBPFFS {
 						return ""
@@ -74,7 +74,7 @@ func TestRemoveActivePortSparesTheLookupSocket(t *testing.T) {
 	if err := os.WriteFile(sock, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s := &Service{options: ServiceOptions{Gateway: GatewayOptions{LookupSocket: sock}}}
+	s := &Service{options: ServiceOptions{Gateway: GatewayOptions{LookupSocket: sock, ActivePortFile: sock}}}
 	if err := s.removeActivePort(); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestGatewayOffRetriesTheActivePortRemoval(t *testing.T) {
 		case reports <- err:
 		default:
 		}
-	}, Gateway: GatewayOptions{LookupSocket: filepath.Join(dir, "lookup.sock")}},
+	}, Gateway: GatewayOptions{LookupSocket: filepath.Join(dir, "lookup.sock"), ActivePortFile: f}},
 		gatewayPins: &gatewayPins{root: func() string { return pins }, remove: func(string) error { return nil }}}
 	old := gatewayRetryFirst
 	gatewayRetryFirst = 10 * time.Millisecond

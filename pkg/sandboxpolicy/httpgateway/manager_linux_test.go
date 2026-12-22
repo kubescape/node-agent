@@ -328,6 +328,11 @@ func TestManagerSkipAfterClose(t *testing.T) {
 // serveGatewayHealth answers the three health paths on addr:port as a serving gateway pod with no start time (the
 // shared-port gateway), until the returned stop.
 func serveGatewayHealth(t *testing.T, addr netip.Addr, port uint16) (stop func()) {
+	return serveGatewayPod(t, addr, port, "", time.Time{})
+}
+
+// serveGatewayPod is serveGatewayHealth for a pod that reports its UID and start time (zero: none).
+func serveGatewayPod(t *testing.T, addr netip.Addr, port uint16, uid string, started time.Time) (stop func()) {
 	t.Helper()
 	l, err := net.Listen("tcp", netip.AddrPortFrom(addr, port).String())
 	if err != nil {
@@ -338,7 +343,14 @@ func serveGatewayHealth(t *testing.T, addr netip.Addr, port uint16) (stop func()
 	mux.HandleFunc(HealthPathEnvoy, ok)
 	mux.HandleFunc(HealthPathProcessor, ok)
 	mux.HandleFunc(HealthPathCerts, func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"canDecrypt": true, "decryptValidUntil": time.Now().Add(time.Hour), "rootFingerprint": "aa11"})
+		body := map[string]any{"canDecrypt": true, "decryptValidUntil": time.Now().Add(time.Hour), "rootFingerprint": "aa11"}
+		if uid != "" {
+			body["podUID"] = uid
+		}
+		if !started.IsZero() {
+			body["startedAt"] = started
+		}
+		_ = json.NewEncoder(w).Encode(body)
 	})
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(l) }()
@@ -378,7 +390,15 @@ func TestManagerReturnsToPairA(t *testing.T) {
 			if aFirst {
 				serveGatewayHealth(t, addr, a.Health)
 			}
-			active := filepath.Join(t.TempDir(), ActivePortFile)
+			active := filepath.Join(t.TempDir(), "handoff", ActivePortFile)
+			// The shared-port gateway's own socket directory, which node-agent must leave alone.
+			lookupDir := filepath.Dir(e.socket)
+			if err := os.Chown(lookupDir, 65532, 101); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(lookupDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
 			gate := DefaultGateConfig()
 			gate.Interval, gate.HealthyFor = 20*time.Millisecond, 200*time.Millisecond
 			opts := ManagerOptions{
@@ -396,6 +416,9 @@ func TestManagerReturnsToPairA(t *testing.T) {
 			e.m = m
 			if !m.Returning() {
 				t.Fatal("not returning")
+			}
+			if fi, err := os.Stat(lookupDir); err != nil || fi.Mode().Perm() != 0o750 || fi.Sys().(*syscall.Stat_t).Uid != 65532 || fi.Sys().(*syscall.Stat_t).Gid != 101 {
+				t.Fatalf("the lookup socket's directory was changed: %v %v", fi.Mode(), err)
 			}
 			if l, _ := cfgPortsNow(t, m); l != b.Listener {
 				t.Fatalf("the start moved the redirect to %d, want it kept on B %d", l, b.Listener)
@@ -428,8 +451,8 @@ func TestManagerReturnsToPairA(t *testing.T) {
 	}
 }
 
-// The active port's directory: node-agent's own is taken back from a gateway that owned it (root's, writable by root
-// alone, the processor's group keeping search); any other is checked, never changed.
+// The active port's directory: node-agent's own (the default, which no gateway pod keeps sockets in) is created and
+// made root's 0755; any other is checked, never changed.
 func TestSecureMarkerDir(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
@@ -448,45 +471,41 @@ func TestSecureMarkerDir(t *testing.T) {
 		}
 		return dir
 	}
-	state := func(dir string) (uint32, uint32, os.FileMode) {
+	state := func(dir string) (uint32, os.FileMode) {
 		t.Helper()
 		fi, err := os.Stat(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		st := fi.Sys().(*syscall.Stat_t)
-		return st.Uid, st.Gid, fi.Mode() & (os.ModePerm | os.ModeSticky)
+		return fi.Sys().(*syscall.Stat_t).Uid, fi.Mode() & (os.ModePerm | os.ModeSticky)
+	}
+	missing := filepath.Join(t.TempDir(), "handoff")
+	if err := secureMarkerDir(missing, true); err != nil {
+		t.Fatal(err)
+	}
+	if uid, mode := state(missing); uid != 0 || mode != 0o755 {
+		t.Fatalf("created %d %v, want root 0755", uid, mode)
 	}
 	for _, c := range []struct {
 		name     string
 		mode     os.FileMode
-		uid, gid int
-		own      bool
-		err      bool
+		uid      int
+		own, err bool
 		wantUID  uint32
-		wantGID  uint32
 		wantMode os.FileMode
 	}{
-		{"own, gateway's, open to all", 0o777, 65532, 65532, true, false, 0, 65532, 0o755},
-		{"own, gateway's, owner only", 0o700, 65532, 65532, true, false, 0, 65532, 0o710},
-		{"own, root's already", 0o750, 0, 65532, true, false, 0, 65532, 0o750},
-		{"shared temporary directory", 0o777 | os.ModeSticky, 0, 65532, false, true, 0, 0, 0o777 | os.ModeSticky},
-		{"another directory, a gateway's", 0o755, 65532, 65532, false, true, 65532, 65532, 0o755},
-		{"another directory, root's and closed", 0o755, 0, 65532, false, false, 0, 0, 0o755},
+		{"own, someone else's", 0o777, 65532, true, false, 0, 0o755},
+		{"shared temporary directory", 0o777 | os.ModeSticky, 0, false, true, 0, 0o777 | os.ModeSticky},
+		{"another directory, a gateway's", 0o750, 65532, false, true, 65532, 0o750},
+		{"another directory, root's and closed", 0o755, 0, false, false, 0, 0o755},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := mk(c.mode, c.uid)
-			err := secureMarkerDir(dir, c.gid, c.own)
-			if (err != nil) != c.err {
+			if err := secureMarkerDir(dir, c.own); (err != nil) != c.err {
 				t.Fatalf("err %v, want error %v", err, c.err)
 			}
-			uid, gid, mode := state(dir)
-			wantGID := c.wantGID
-			if !c.own {
-				wantGID = uint32(c.uid) // left as it was
-			}
-			if uid != c.wantUID || gid != wantGID || mode != c.wantMode {
-				t.Fatalf("owner %d:%d mode %v, want %d:%d %v", uid, gid, mode, c.wantUID, wantGID, c.wantMode)
+			if uid, mode := state(dir); uid != c.wantUID || mode != c.wantMode {
+				t.Fatalf("owner %d mode %v, want %d %v", uid, mode, c.wantUID, c.wantMode)
 			}
 		})
 	}
@@ -494,7 +513,62 @@ func TestSecureMarkerDir(t *testing.T) {
 	if err := os.Symlink(mk(0o755, 0), link); err != nil {
 		t.Fatal(err)
 	}
-	if err := secureMarkerDir(link, 0, true); err == nil {
+	if err := secureMarkerDir(link, false); err == nil {
 		t.Fatal("a symlink was accepted as the directory")
 	}
+}
+
+// The handoff with the outbound limit on: a start on pair B (the pinned port) runs the limited handoff prober, serves
+// B, and moves to a newer pod on A only once a refresh lists that pod's UID with its limit attached.
+func TestManagerHandoffWithTheLimit(t *testing.T) {
+	e := newManagerEnv(t)
+	addr := gatewayAddr.Addr()
+	a := PortPair{Listener: gatewayAddr.Port(), Health: 18474}
+	b := PortPair{Listener: 18475, Health: 18476}
+	r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup),
+		Gateway: netip.AddrPortFrom(addr, b.Listener), DrainPort: a.Listener, HealthPort: b.Health})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	cgB, _ := e.mkcgroup("gw-b")
+	cgA, _ := e.mkcgroup("gw-a")
+	serveGatewayPod(t, addr, b.Health, "uid-b", time.Now().Add(-time.Hour))
+	var mu sync.Mutex
+	pods := map[string]string{"uid-b": rel(cgB)}
+	deny, _ := ProxyDenySet(nil)
+	active := filepath.Join(t.TempDir(), "handoff", ActivePortFile)
+	gate := DefaultGateConfig()
+	gate.Interval, gate.HealthyFor = 20*time.Millisecond, 200*time.Millisecond
+	m, err := StartManager(context.Background(), ManagerOptions{
+		PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup),
+		Gateway: netip.AddrPortFrom(addr, a.Listener), Handoff: Handoff{A: a, B: b, ActiveFile: active, OwnDir: true},
+		Gate: gate, LookupSocket: e.socket, RefreshInterval: 50 * time.Millisecond,
+		Pods:     func(context.Context) ([]Pod, error) { return nil, nil },
+		Rotation: func(context.Context) (Rotation, error) { return Rotation{CurrentRoot: "aa11"}, nil },
+		Proxy: func(context.Context) (ProxySpec, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return ProxySpec{Cgroups: slices.Sorted(maps.Values(pods)), Pods: maps.Clone(pods), Deny: deny}, nil
+		},
+		Report: func(err error) { t.Logf("manager: %v", err) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.m = m
+	read := func() string { b, _ := os.ReadFile(active); return strings.TrimSpace(string(b)) }
+	e.eventually("the gate redirecting on B", func() bool {
+		return m.GateStatus().State == GateRedirecting && read() == "18475"
+	})
+	// A newer pod on A that the refresh does not list yet: it waits.
+	serveGatewayPod(t, addr, a.Health, "uid-a", time.Now())
+	time.Sleep(600 * time.Millisecond)
+	if l, _ := cfgPortsNow(t, m); l != b.Listener {
+		t.Fatalf("moved to %d before a refresh listed the new pod", l)
+	}
+	mu.Lock()
+	pods["uid-a"] = rel(cgA)
+	mu.Unlock()
+	e.eventually("the redirect on A", func() bool { l, _ := cfgPortsNow(t, m); return l == a.Listener && read() == "18443" })
 }

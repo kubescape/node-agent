@@ -38,6 +38,8 @@ type GatewayOptions struct {
 	HandoffPort, HandoffHealthPort int
 	// LookupSocket is the path of the workload lookup socket.
 	LookupSocket string
+	// ActivePortFile is where the handoff publishes the listener port in use ("": no handoff).
+	ActivePortFile string
 	// ProcessorGID may read the conns and bindings pins and use the lookup socket (0: root only).
 	ProcessorGID int
 	// TrustNamespace holds the rotation ConfigMap ("": the agent's namespace).
@@ -408,12 +410,9 @@ func (s *Service) removeActivePortRetrying(ctx context.Context) {
 // wait for a handoff nobody runs.
 func (s *Service) removeActivePort() error {
 	o := s.options.Gateway
-	if o.LookupSocket == "" {
-		return nil
-	}
-	f := filepath.Join(filepath.Dir(o.LookupSocket), httpgateway.ActivePortFile)
-	if filepath.Clean(f) == filepath.Clean(o.LookupSocket) {
-		return nil // never the lookup socket (the configuration refuses that name)
+	f := o.ActivePortFile
+	if f == "" || filepath.Clean(f) == filepath.Clean(o.LookupSocket) {
+		return nil // never the lookup socket (the configuration refuses that path)
 	}
 	if err := httpgateway.RemoveActivePort(f); err != nil {
 		return fmt.Errorf("sandbox gateway handoff is off; removing %s: %w", f, err)
@@ -421,19 +420,18 @@ func (s *Service) removeActivePort() error {
 	return nil
 }
 
-// handoff is the blue/green upgrade the options configure. Pair A and the active port file are always set (with a
-// lookup socket), so a start with the handoff off can return the redirect from pair B; B is zero when it is off.
+// handoff is the blue/green upgrade the options configure. Pair A and the active port file are always set, so a start
+// with the handoff off can return the redirect from pair B; B is zero when it is off.
 func (s *Service) handoff() httpgateway.Handoff {
 	o := s.options.Gateway
-	if o.LookupSocket == "" {
+	if o.ActivePortFile == "" {
 		return httpgateway.Handoff{}
 	}
-	dir := filepath.Dir(o.LookupSocket)
 	h := httpgateway.Handoff{
 		A:          httpgateway.PortPair{Listener: uint16(o.ListenPort), Health: uint16(o.HealthPort)},
-		ActiveFile: filepath.Join(dir, httpgateway.ActivePortFile),
-		// Only the chart's directory is node-agent's to take back; another one is checked, not changed.
-		OwnDir: dir == gatewayRunDir,
+		ActiveFile: o.ActivePortFile,
+		// The default directory is node-agent's alone (no gateway socket in it); another one is checked, not changed.
+		OwnDir: filepath.Dir(o.ActivePortFile) == gatewayHandoffDir,
 	}
 	if o.HandoffPort != 0 || o.HandoffHealthPort != 0 {
 		h.B = httpgateway.PortPair{Listener: uint16(o.HandoffPort), Health: uint16(o.HandoffHealthPort)}
@@ -441,8 +439,9 @@ func (s *Service) handoff() httpgateway.Handoff {
 	return h
 }
 
-// gatewayRunDir is node-agent's own directory for the lookup socket and the active port (the default and the chart's).
-const gatewayRunDir = "/run/kubescape-sandbox"
+// gatewayHandoffDir is node-agent's own directory for the active port (the default and the chart's). No gateway pod
+// keeps sockets there, unlike /run/kubescape-sandbox, which the shared-port gateway uses for its own.
+const gatewayHandoffDir = "/run/kubescape-sandbox-handoff"
 
 // gatewayPins resolves and removes the redirect's pin directory; tests replace both.
 type gatewayPins struct {

@@ -305,22 +305,30 @@ set, a gateway upgrade is a blue/green handoff between two port pairs: A
 (`sandboxPolicyGatewayListenPort`, `sandboxPolicyGatewayHealthPort`) and B (the
 handoff ports). The redirect's `cfg` map holds the listener port in use; a
 restart keeps the one the pinned map holds. node-agent writes that port to
-`active-port`, beside the lookup socket, for the gateway pods: a new pod takes
+`sandboxPolicyGatewayActivePortFile` (default
+`/run/kubescape-sandbox-handoff/active-port`, a directory no gateway pod keeps
+sockets in, unlike the lookup socket's) for the gateway pods: a new pod takes
 the other pair, and is Ready only once `active-port` names its listener.
 
 Every probe round asks both health ports. The gate sees only the pair in use.
 node-agent moves the redirect to the other pair when its pod has been healthy
 (Envoy, processor, certificates, as for the gate) for `HealthyFor` with one
-`startedAt`, its outbound limit is attached (by the `podUID` it reports on
+`startedAt` and UID, its outbound limit is attached (by the `podUID` it reports on
 `/healthz/certs`; a pod the last refresh did not see asks for a refresh and
 waits) and every other gateway pod's is too, and that pod is newer than the one
-in use (`startedAt` on `/healthz/certs`) or the one in use is down. Down means
+in use (`startedAt` on `/healthz/certs`) or the one in use is down; with the
+pod in use down, the first healthy round moves (the gate waits its own healthy
+period after the move). A standby that answers with the active pod's own UID is
+refused, and one healthy for `HealthyFor` whose limit is not confirmed (no UID,
+or none a refresh lists) is reported once and waits. Down means
 what the gate counts unhealthy: Envoy or the processor does not answer, or the
 last certificate answer of the pod in use (kept while the endpoint is silent,
 as the gate keeps it, and reset on a move) cannot serve now: it cannot decrypt,
 or its validity is inside the margin. Silence alone does not move the redirect
-until that last answer runs into the margin, and with no answer since the last
-move the start time of the pod in use is unknown, so the redirect stays.
+back to an older pod until that last answer runs into the margin; a newer pod
+still moves in on the kept start time. A round with Envoy or the processor down
+drops the kept start time (the pod on the pair may be replaced), and until the
+next answer the redirect stays.
 
 The move writes the new port into `cfg`, keeping the lease, and the old one as
 `drain_port`: the old pod's listener still gets `SO_ORIGINAL_DST` answers (the
@@ -336,15 +344,17 @@ the port in use (a failed write, or a file someone changed or removed). The read
 takes only a small regular file, without following a link or blocking (a FIFO,
 a device or a large file is refused and the file is written again), so the
 probe round and the lease renewal after it never wait on it. When the handoff
-starts, node-agent makes its own directory (`/run/kubescape-sandbox`, the
-default and the chart's) root's and writable by root alone, keeping search for
-the processor's group (an older chart gave the directory to the gateway). Any
-other lookup-socket directory is checked, never changed: one that is not
-root's or is writable by others is reported, since a gateway process could
-replace the file there, and node-agent then writes no active port at all (the new gateway pod stays unready, the old one serves). The file is written to a temporary name, its mode set through the open descriptor, then renamed into place. A failed write leaves the new pod unready,
+starts, node-agent creates its own directory (`/run/kubescape-sandbox-handoff`,
+the default and the chart's) as root's 0755; it never changes the lookup
+socket's directory, which a shared-port gateway uses for its own sockets. Any
+other active-port directory is checked, never changed: one that is not root's
+or is writable by others is reported, since a gateway process could replace the
+file there, and while the check fails (it runs again every round) node-agent
+writes no active port and does not move the redirect: the new gateway pod stays
+unready and the old one serves. The file is written to a temporary name, its mode set through the open descriptor, then renamed into place. A failed write leaves the new pod unready,
 so the rollout waits with the old pod still running; the next round retries.
-The lookup socket may not be named `active-port`, with or without the handoff,
-and only a regular file at that name is ever removed.
+The active port file may not be in the lookup socket's directory, and only a
+regular file at its name is ever removed.
 
 `cfg` also keeps, for node-agent alone, the health port of the pod the redirect
 uses. When node-agent starts with the handoff off and the pinned `cfg` still

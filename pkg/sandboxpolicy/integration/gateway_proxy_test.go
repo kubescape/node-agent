@@ -84,6 +84,9 @@ func TestGatewayProxySpec(t *testing.T) {
 	if !slices.Equal(spec.Cgroups, []string{"/kubepods/burstable/poduid-gw-a"}) {
 		t.Errorf("cgroups %v, want only the running host-network DaemonSet gateway pod of this node", spec.Cgroups)
 	}
+	if len(spec.Pods) != 1 || spec.Pods["uid-gw-a"] != "/kubepods/burstable/poduid-gw-a" {
+		t.Errorf("pods %v, want the gateway pod's UID mapped to its cgroup", spec.Pods)
+	}
 	if len(spec.NotReady) != 2 {
 		t.Errorf("not ready %v, want the two pods that match but are not host-network DaemonSet pods", spec.NotReady)
 	}

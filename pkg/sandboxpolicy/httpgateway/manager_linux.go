@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -183,7 +184,7 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			drain = pinnedDrain
 		}
 		if handoff || returning {
-			if err := secureMarkerDir(filepath.Dir(opts.Handoff.ActiveFile), opts.ProcessorGID, opts.Handoff.OwnDir); err != nil {
+			if err := secureMarkerDir(filepath.Dir(opts.Handoff.ActiveFile), opts.Handoff.OwnDir); err != nil {
 				// No active port is written there: the new gateway pod stays unready and the old one serves.
 				markerUnsafe = true
 				if opts.Report != nil {
@@ -292,6 +293,7 @@ func (m *Manager) handoffProber(ctx context.Context) *handoffProber {
 		limited:    func(standby Health) bool { return o.Proxy == nil || m.proxyLimitsPod(ctx, standby.PodUID) },
 		returning:  m.returning,
 		noPublish:  m.markerUnsafe,
+		recheck:    func() error { return secureMarkerDir(filepath.Dir(o.Handoff.ActiveFile), o.Handoff.OwnDir) },
 		healthyFor: o.Gate.HealthyFor, certMargin: o.Gate.CertMargin, now: o.Now,
 		report: m.report, onFlip: o.OnHandoff, active: o.Gateway.Port(),
 	}
@@ -302,10 +304,15 @@ func (m *Manager) handoffProber(ctx context.Context) *handoffProber {
 func (m *Manager) Returning() bool { return m.returning }
 
 // secureMarkerDir checks that no gateway process can replace the active port file the gateway pods' readiness reads:
-// its directory is root's and writable by root alone. node-agent's own directory (own) is made so: a gateway that
-// once owned it (an older chart) loses it, and the processor's group keeps search on it. Any other directory is left
-// as it is and an unsafe one is an error.
-func secureMarkerDir(dir string, gid int, own bool) error {
+// its directory is root's and writable by root alone. node-agent's own directory (own: the default, which no gateway
+// pod keeps sockets in) is created and made root's 0755. Any other directory is left as it is, and an unsafe one is
+// an error.
+func secureMarkerDir(dir string, own bool) error {
+	if own {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("httpgateway: active port directory %s: %w", dir, err)
+		}
+	}
 	var st unix.Stat_t
 	if err := unix.Lstat(dir, &st); err != nil {
 		return fmt.Errorf("httpgateway: active port directory %s: %w", dir, err)
@@ -316,21 +323,17 @@ func secureMarkerDir(dir string, gid int, own bool) error {
 	mode := uint32(st.Mode & 0o7777)
 	if !own {
 		if st.Uid != 0 || mode&0o022 != 0 {
-			return fmt.Errorf("httpgateway: active port directory %s is not root's or is writable by others (mode %#o): a gateway process could replace the active port; put sandboxPolicyGatewayLookupSocket in a directory of its own, such as /run/kubescape-sandbox", dir, mode)
+			return fmt.Errorf("httpgateway: active port directory %s is not root's or is writable by others (mode %#o): a gateway process could replace the active port; set sandboxPolicyGatewayActivePortFile in a directory of its own, such as /run/kubescape-sandbox-handoff", dir, mode)
 		}
 		return nil
 	}
-	if st.Uid != 0 || (gid != 0 && int(st.Gid) != gid) {
-		if err := unix.Lchown(dir, 0, gid); err != nil {
+	if st.Uid != 0 || st.Gid != 0 {
+		if err := unix.Lchown(dir, 0, 0); err != nil {
 			return fmt.Errorf("httpgateway: active port directory %s: %w", dir, err)
 		}
 	}
-	want := mode &^ 0o022
-	if gid != 0 {
-		want |= 0o010 // the processor's group reaches the lookup socket and the active port
-	}
-	if want != mode {
-		if err := unix.Chmod(dir, want); err != nil {
+	if mode != 0o755 {
+		if err := unix.Chmod(dir, 0o755); err != nil {
 			return fmt.Errorf("httpgateway: active port directory %s: %w", dir, err)
 		}
 	}

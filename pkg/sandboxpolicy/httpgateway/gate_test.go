@@ -314,8 +314,8 @@ func TestHTTPProber(t *testing.T) {
 	if got := p.Probe(context.Background()); !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)
 	}
-	certs = `{"canDecrypt": true, "decryptValidUntil": "2026-11-24T13:00:00Z", "rootFingerprint": "AA11", "startedAt": "2026-11-24T12:00:00Z"}`
-	want.StartedAt = time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	certs = `{"canDecrypt": true, "decryptValidUntil": "2026-11-24T13:00:00Z", "rootFingerprint": "AA11", "startedAt": "2026-11-24T12:00:00Z", "podUID": "uid-1"}`
+	want.StartedAt, want.PodUID = time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC), "uid-1"
 	if got := p.Probe(context.Background()); !reflect.DeepEqual(got, want) {
 		t.Errorf("with startedAt: got %+v, want %+v", got, want)
 	}
