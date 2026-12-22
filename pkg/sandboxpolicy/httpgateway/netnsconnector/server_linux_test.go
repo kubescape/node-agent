@@ -168,6 +168,11 @@ func askConnector(sock, src string) string {
 		return "dial: " + err.Error()
 	}
 	defer func() { _ = c.Close() }()
+	// "slow:" waits before writing, as a client scheduled late does: the answer must still come.
+	if rest, ok := strings.CutPrefix(src, "slow:"); ok {
+		src = rest
+		time.Sleep(300 * time.Millisecond)
+	}
 	if _, err := fmt.Fprintf(c, "socket %s\n", src); err != nil {
 		return "write: " + err.Error()
 	}
@@ -544,6 +549,7 @@ func TestConnectorRefuses(t *testing.T) {
 
 	expectPrefix(t, "another uid", w.ask(w.gwCtr, 65532, src.String()), errno(unix.EACCES))
 	expectPrefix(t, "not a gateway pod", w.ask(w.outsider, gatewayUID, src.String()), errno(unix.EACCES))
+	expectPrefix(t, "not a gateway pod, writing late", w.ask(w.outsider, gatewayUID, "slow:"+src.String()), errno(unix.EACCES))
 	expectPrefix(t, "no conns entry", w.ask(w.gwCtr, gatewayUID, netip.AddrPortFrom(podIP, 1).String()), errno(unix.EPERM))
 	expectPrefix(t, "bad request", w.ask(w.gwCtr, gatewayUID, "10.99.0.2"), errno(unix.EINVAL))
 

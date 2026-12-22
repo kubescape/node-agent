@@ -304,12 +304,14 @@ func (s *Server) handle(c *net.UnixConn) {
 // serve checks the peer and the request and returns a socket in the pod's namespace connecting to dst,
 // or for a check request no socket (fd -1) and no error.
 func (s *Server) serve(c *net.UnixConn) (src, dst netip.AddrPort, fd int, err error) {
+	// The request is read first (at most MaxRequest bytes, under the deadline), so a refused peer
+	// gets its answer instead of a closed socket under its write.
+	line, readErr := readLine(c)
 	if err := s.peerAllowed(c); err != nil {
 		return src, dst, -1, refuse(unix.EACCES, "peer: %v", err)
 	}
-	line, err := readLine(c)
-	if err != nil {
-		return src, dst, -1, refuse(unix.EINVAL, "request: %v", err)
+	if readErr != nil {
+		return src, dst, -1, refuse(unix.EINVAL, "request: %v", readErr)
 	}
 	if IsCheck(line) {
 		if err := s.Guarded(); err != nil {

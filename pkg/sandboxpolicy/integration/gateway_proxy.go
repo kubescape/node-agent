@@ -39,7 +39,10 @@ type gatewayProxy struct {
 	podCgroup func(*corev1.Pod) (string, bool)
 	// connector returns the cgroup paths of the netns connector's running container (nil: not wanted).
 	connector func(context.Context) ([]string, error)
-	report    func(error)
+	// lastConnector is the last connector lookup that succeeded: a failed one (the API server away)
+	// keeps it, as the other inputs keep their last state; the kernel checks its guard on every probe.
+	lastConnector []string
+	report        func(error)
 }
 
 func (s *Service) newGatewayProxy() *gatewayProxy {
@@ -108,7 +111,12 @@ func connectorCgroupPaths(root string, pod *corev1.Pod, name, podPath string) ([
 	var out []string
 	for _, e := range entries {
 		if e.IsDir() && strings.Contains(e.Name(), id) {
-			out = append(out, path.Join(podPath, e.Name()))
+			p := path.Join(podPath, e.Name())
+			// crun with the systemd driver runs the process in a "container" child of the scope.
+			if st, err := os.Stat(filepath.Join(root, p, "container")); err == nil && st.IsDir() {
+				p = path.Join(p, "container")
+			}
+			out = append(out, p)
 		}
 	}
 	if len(out) > 1 {
@@ -313,10 +321,12 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 	if g.connector != nil {
 		paths, err := g.connector(ctx)
 		if err != nil {
-			// Not found counts as not running: the gateway counts as down.
-			g.report(fmt.Errorf("netns connector: %w", err))
+			g.report(fmt.Errorf("netns connector (the last one found stays): %w", err))
+			paths = g.lastConnector
+		} else {
+			g.lastConnector = paths
 		}
-		out.ConnectorWanted, out.Connector = true, paths
+		out.ConnectorWanted, out.Connector = true, slices.Clone(paths)
 	}
 	out.Deny = deny
 	out.Allow = slices.Clone(g.allow)

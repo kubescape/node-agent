@@ -551,10 +551,16 @@ the same path, with `HostToContainer`. The gateway mounts neither.
 
 Opening a socket in another network namespace needs `CAP_SYS_ADMIN` (`setns`),
 and a gateway holding it could detach its own outbound limit (see
-"Capabilities"). So the gateway's Envoy holds no capability, and a small root
+"Capabilities"). So the gateway's Envoy holds no capability, and a root
 process does that one step for it: `netns-connector`
 (`cmd/netns-connector`, `pkg/sandboxpolicy/httpgateway/netnsconnector`), a
 container of node-agent's own DaemonSet, shipped in node-agent's image.
+
+The trade: a compromised Envoy now reaches only what the connector's checks
+allow (below), while the connector runs as root with `SYS_ADMIN` and
+`SYS_PTRACE` in node-agent's host-PID pod, so whoever takes the connector over
+has the node, as with node-agent itself. Its input is one short line per
+connection from the gateway's uid; it parses no traffic.
 
 **Protocol.** One request per connection on a unix socket
 (`/run/kubescape-sandbox-connector/connector.sock`):
@@ -628,19 +634,27 @@ them; the entry becomes 2 once every link is pinned. The cgroup is found from
 node-agent's own pod (the container collection leaves that pod out): the
 running container named `sandboxPolicyGatewayNetnsConnectorContainer` in the
 pod's status, and the directory below the pod's cgroup whose name holds its
-container id. An entry no link of the running node-agent holds is deleted on
+container id (or its `container` child, where crun with the systemd driver
+runs the process). A failed lookup (the API server away) keeps the last one
+found. An entry no link of the running node-agent holds is deleted on
 every refresh: a cgroup whose attach failed, or one a node-agent that stopped
 between writing the entry and pinning (or between unpinning and deleting)
 left (the map holds 64, so an orphan would otherwise keep a later connector
 from its guard).
 
 The gate counts the gateway as down once the connector has been missing, or
-its guard not fully attached and pinned (checked on every probe, like the
-gateway pods' limit), for 2 minutes. Within that grace, as when node-agent's
-pod is replaced and the connector restarts with it, the connector refuses every
-request, so the gateway's new netns connections fail closed: nothing goes
-direct and nothing comes from the node's address. Past the grace the
-policy's `onUnavailable` applies as for any gateway outage.
+its guard not fully attached and pinned with its entry at 2 (checked on every
+probe, like the gateway pods' limit), for 2 minutes since it was last seen so.
+Within that grace, as when the connector restarts with node-agent's pod, the
+connector refuses every request, so the gateway's new netns connections fail
+closed, never from the node's address. The grace carries over a node-agent
+restart only from a connector that was guarded and pinned before it (its
+`connector_cgroups` entry at 2); a connector never guarded gets none, so a
+connector that stays broken counts the gateway as down at every start. While
+node-agent itself is away, its 30 s lease still applies: `deny` bindings keep
+redirecting, `allow` bindings go direct once the lease lapses, as for any
+node-agent outage. Past the grace the policy's `onUnavailable` applies as for
+any gateway outage.
 
 **The guard outlives the container.** A socket keeps its cgroup, and that
 cgroup's programs, after the connector's container is replaced. An explicit
@@ -648,9 +662,21 @@ detach would still remove them, so the links of a connector cgroup that is no
 longer running are kept pinned (`link_connector_<cgroup id>_<program>`) until
 the kernel has released that cgroup: a released cgroup's link reports cgroup
 id 0, which happens only after its last socket was freed. A restart adopts the
-pins. A node-agent that starts with the gateway turned off removes the
-redirect's pins but keeps these (and `connector_cgroups`) while their cgroup
-lives; each later start removes the ones whose cgroup has been released.
+pins. Every cleanup keeps these (and `connector_cgroups`) while their cgroup
+lives: a node-agent that starts with the gateway off, or with the sandbox
+policy feature off, and the uninstall all remove the redirect's other pins,
+and the full cleanups remove everything else under the pin root, but the
+gateway's directory goes only through the same removal; each later cleanup
+removes the guards whose cgroup has been released.
+
+**32-bit system calls.** The kernel runs `cgroup/setsockopt` programs only for
+native calls: a 64-bit x86 process that enters `setsockopt` through the 32-bit
+compat path (`int 0x80`) skips `guard_sockopt` and the gateway pods'
+`proxy_sockopt`. The connect, bind and ingress hooks are not affected. A
+compromised Envoy could so set `IP_OPTIONS`, a routing header or
+`SO_RESERVE_MEM` on a socket it holds. The chart's `RuntimeDefault` seccomp
+profile allows the compat path on amd64; closing it needs a profile that
+allows only the native architecture.
 
 **Memory.** Every upstream socket's buffers are charged to the connector's
 memory cgroup, not the gateway's. The chart sizes its limit for the gateway's

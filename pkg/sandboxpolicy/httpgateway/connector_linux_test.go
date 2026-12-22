@@ -702,21 +702,27 @@ func TestConnectorReadiness(t *testing.T) {
 	}
 }
 
-// TestConnectorGrace: a connector missing for less than ConnectorGrace (node-agent's pod replaced)
-// leaves the gateway up, its netns connections failing closed; past the grace it counts as down.
+// TestConnectorGrace: a connector missing for less than ConnectorGrace after it was last seen guarded
+// (node-agent's pod replaced) leaves the gateway up, its netns connections failing closed; past the
+// grace, or before any connector was guarded, it counts as down. The grace renews only while the
+// connector can serve (its entry at 2), and carries over a restart only from a pinned guard.
 func TestConnectorGrace(t *testing.T) {
 	g := newGuardEnv(t)
 	deny, _ := ProxyDenySet(nil)
 	var connector []string
-	m := &Manager{redirect: g.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
-		return ProxySpec{Cgroups: []string{rel(g.proxy)}, Deny: deny, Connector: connector, ConnectorWanted: true}, nil
-	}}}
-	probe := limitedProber{Prober: proberFunc(func(context.Context) Health { return Health{Envoy: true, Processor: true} }), m: m}
-	if err := m.refreshProxy(context.Background()); err == nil {
-		t.Error("a missing connector is not reported")
+	newManager := func() (*Manager, limitedProber) {
+		m := &Manager{redirect: g.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
+			return ProxySpec{Cgroups: []string{rel(g.proxy)}, Deny: deny, Connector: connector, ConnectorWanted: true}, nil
+		}}}
+		return m, limitedProber{Prober: proberFunc(func(context.Context) Health { return Health{Envoy: true, Processor: true} }), m: m}
 	}
-	if h := probe.Probe(context.Background()); h.ProxyUnlimited {
-		t.Error("down within the grace")
+	m, probe := newManager()
+	// Never guarded yet: no grace.
+	if err := m.refreshProxy(context.Background()); err == nil || !strings.Contains(err.Error(), "counts as down") {
+		t.Errorf("no connector ever guarded: %v", err)
+	}
+	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
+		t.Error("healthy before any connector was guarded")
 	}
 	connector = []string{rel(g.connector)}
 	if err := m.refreshProxy(context.Background()); err != nil {
@@ -724,6 +730,46 @@ func TestConnectorGrace(t *testing.T) {
 	}
 	if h := probe.Probe(context.Background()); h.ProxyUnlimited {
 		t.Error("down with the connector guarded")
+	}
+	// The connector goes: within the grace the gateway stays up.
+	connector = nil
+	if err := m.refreshProxy(context.Background()); err == nil {
+		t.Error("a missing connector is not reported")
+	}
+	if h := probe.Probe(context.Background()); h.ProxyUnlimited {
+		t.Error("down within the grace")
+	}
+	// node-agent restarts: the pinned guard carries the grace over.
+	g.redirect.Close()
+	g.load()
+	m, probe = newManager()
+	if err := m.refreshProxy(context.Background()); err == nil {
+		t.Error("a missing connector is not reported after a restart")
+	}
+	if h := probe.Probe(context.Background()); h.ProxyUnlimited {
+		t.Error("down within the grace after a restart")
+	}
+	connector = []string{rel(g.connector)}
+	if err := m.refreshProxy(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Every link pinned but the entry stuck at 1 (its last write failed): the connector refuses, so
+	// probes must not renew the grace.
+	ids := g.redirect.ConnectorCgroups()
+	if err := g.redirect.coll.Maps[MapConnectorCgroups].Put(ids[0], connectorOwner); err != nil {
+		t.Fatal(err)
+	}
+	g.redirect.connectorGuardedAt.Store(time.Now().Add(-ConnectorGrace - time.Second).UnixNano())
+	for i := 0; i < 3; i++ {
+		if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
+			t.Errorf("probe %d: healthy with the entry at 1 past the grace", i)
+		}
+	}
+	if err := g.redirect.coll.Maps[MapConnectorCgroups].Put(ids[0], connectorOwnerPinned); err != nil {
+		t.Fatal(err)
+	}
+	if h := probe.Probe(context.Background()); h.ProxyUnlimited {
+		t.Error("down with the entry back at 2")
 	}
 	// The connector goes and the grace runs out.
 	connector = nil

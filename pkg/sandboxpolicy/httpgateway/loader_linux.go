@@ -85,7 +85,7 @@ type Redirect struct {
 	// connectorLinks and connectorUnpinned are the same for the netns connector's guard.
 	connectorLinks    map[uint64][]link.Link
 	connectorUnpinned map[uint64]map[string]link.Link
-	// connectorGuardedAt is when the connector was last seen guarded, or Load ran (unix ns).
+	// connectorGuardedAt is when the connector was last seen guarded (unix ns; Load, if one was before it).
 	connectorGuardedAt atomic.Int64
 	pinDir, cgroupRoot string
 	// limitFailed: the last ReplaceProxyLimit did not write everything.
@@ -157,7 +157,10 @@ func Load(opts Options) (*Redirect, error) {
 		return nil, fmt.Errorf("httpgateway: load collection: %w", err)
 	}
 	r := &Redirect{coll: coll, proxyLinks: map[uint64][]link.Link{}, pinDir: opts.PinDir, cgroupRoot: opts.CgroupRoot}
-	r.connectorGuardedAt.Store(time.Now().UnixNano())
+	// The grace carries over a restart only from a connector that was guarded and pinned before it.
+	if r.connectorWasPinned() {
+		r.connectorGuardedAt.Store(time.Now().UnixNano())
+	}
 	for name := range carried {
 		if err := replacePin(opts.PinDir, name, coll.Maps[name]); err != nil {
 			r.Close()

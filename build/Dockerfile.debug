@@ -13,7 +13,8 @@ RUN --mount=target=. \
     GOOS=$TARGETOS GOARCH=$TARGETARCH GOEXPERIMENT=greenteagc go build -tags fence_retirement_helper,fence_retirement_provisioner \
       -o /out/fence-provision github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/restartfence/cmd/fence-provision; \
     GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/ig-container-hook-gatekeeper \
-      github.com/inspektor-gadget/inspektor-gadget/cmd/container-hook-gatekeeper
+      github.com/inspektor-gadget/inspektor-gadget/cmd/container-hook-gatekeeper; \
+    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/netns-connector ./cmd/netns-connector
 
 # Release gate: refuse an image whose binaries do not match the NRI start
 # gate's build constant or carry a test-only tag
@@ -30,6 +31,8 @@ COPY --from=builder /out/fence-provision /usr/bin/fence-provision
 # The container hook's fanotify gatekeeper, from the same IG module version;
 # the hook looks for it here first (else it re-executes node-agent).
 COPY --from=builder /out/ig-container-hook-gatekeeper /usr/bin/ig-container-hook-gatekeeper
+# The sandbox gateway's netns connector: its own container of the DaemonSet runs it.
+COPY --from=builder /out/netns-connector /usr/bin/netns-connector
 COPY tracers.tar /root/tracers.tar
 COPY configuration/ig-config.yaml /root/.ig/config.yaml
 

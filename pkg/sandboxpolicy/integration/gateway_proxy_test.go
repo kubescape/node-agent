@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -401,6 +402,18 @@ func TestGatewayProxySpecConnector(t *testing.T) {
 	if !spec.ConnectorWanted || len(spec.Connector) != 0 {
 		t.Errorf("no running connector: %v %v", spec.ConnectorWanted, spec.Connector)
 	}
+	// A failed lookup (the API server away) keeps the last one found, not "no connector".
+	running = []string{"/kubepods/burstable/podna/cri-containerd-c2.scope"}
+	if spec, err = g.spec(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	g.connector = func(context.Context) ([]string, error) { return nil, errors.New("connection refused") }
+	if spec, err = g.spec(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !spec.ConnectorWanted || !slices.Equal(spec.Connector, running) {
+		t.Errorf("after a failed lookup: %v %v, want the last one %v", spec.ConnectorWanted, spec.Connector, running)
+	}
 }
 
 func TestConnectorCgroupPaths(t *testing.T) {
@@ -425,5 +438,13 @@ func TestConnectorCgroupPaths(t *testing.T) {
 	}
 	if got, err := connectorCgroupPaths(root, pod, "other", podPath); err != nil || got != nil {
 		t.Errorf("no such container: %v, %v", got, err)
+	}
+	// crun (systemd driver) runs the process in a "container" child of the scope.
+	pod.Status.ContainerStatuses[1].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	if err := os.MkdirAll(filepath.Join(root, podPath, "cri-containerd-bbbb2222.scope", "container"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := connectorCgroupPaths(root, pod, "netns-connector", podPath); err != nil || !slices.Equal(got, []string{podPath + "/cri-containerd-bbbb2222.scope/container"}) {
+		t.Errorf("crun's container child: %v, %v", got, err)
 	}
 }

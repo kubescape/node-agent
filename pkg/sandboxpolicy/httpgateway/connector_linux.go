@@ -198,7 +198,8 @@ func (r *Redirect) ConnectorCgroups() []uint64 {
 	return out
 }
 
-// ConnectorAttached reports whether every path has the full guard, all pinned, and there is at least one.
+// ConnectorAttached reports whether every path has the full guard, all pinned and marked so (what the
+// connector needs to serve), and there is at least one.
 func (r *Redirect) ConnectorAttached(paths []string) bool {
 	if len(paths) == 0 {
 		return false
@@ -214,6 +215,11 @@ func (r *Redirect) ConnectorAttached(paths []string) bool {
 		if len(r.connectorLinks[id]) != len(connectorAttachments) || len(r.connectorUnpinned[id]) > 0 {
 			return false
 		}
+		// What the connector checks: only then can it serve, and only then does the grace renew.
+		var v uint8
+		if err := r.coll.Maps[MapConnectorCgroups].Lookup(id, &v); err != nil || v != connectorOwnerPinned {
+			return false
+		}
 	}
 	r.connectorGuardedAt.Store(time.Now().UnixNano())
 	return true
@@ -221,10 +227,25 @@ func (r *Redirect) ConnectorAttached(paths []string) bool {
 
 // ConnectorGrace is how long the gateway still counts as up while the netns connector is missing
 // or unguarded, as when node-agent's pod is replaced: the connector refuses meanwhile, so new netns
-// connections fail closed instead of going direct.
+// connections fail closed (node-agent's 30 s lease still governs allow bindings while it is away). It starts when the connector was last seen
+// guarded, also by the node-agent before a restart; never for a connector not yet guarded.
 var ConnectorGrace = 2 * time.Minute
 
-// connectorInGrace reports whether the connector was last guarded (or this process started) within ConnectorGrace.
+// connectorWasPinned reports whether the pinned connector_cgroups holds a cgroup whose guard was
+// complete and pinned: a connector that served before this process started.
+func (r *Redirect) connectorWasPinned() bool {
+	var id uint64
+	var v uint8
+	it := r.coll.Maps[MapConnectorCgroups].Iterate()
+	for it.Next(&id, &v) {
+		if v == connectorOwnerPinned {
+			return true
+		}
+	}
+	return false
+}
+
+// connectorInGrace reports whether the connector was last seen guarded within ConnectorGrace.
 func (r *Redirect) connectorInGrace() bool {
 	return time.Since(time.Unix(0, r.connectorGuardedAt.Load())) < ConnectorGrace
 }
