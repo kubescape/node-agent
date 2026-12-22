@@ -67,9 +67,9 @@ func writeProductArchive(t *testing.T, object string) string {
 }
 
 // TestSameProduct: make gadgets checks the exported tracers.tar against the
-// product images archive it built. The same product image passes; a
-// tracers.tar whose product image is another one (another build's, from the
-// shared ig store) fails.
+// product images archive it built. Both archives carry the same tag. The same
+// product image passes; a tracers.tar whose product image under that tag has
+// other manifests (another build's, from the shared ig store) fails.
 func TestSameProduct(t *testing.T) {
 	ctx := context.Background()
 	built := writeProductArchive(t, "elf")
