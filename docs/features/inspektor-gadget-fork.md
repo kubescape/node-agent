@@ -54,8 +54,13 @@ does not have, for example, the filter for nested containers
 `make gadgets` does this:
 
 - `make ig-checkout` checks out the pinned commit in
-  `$(PRODUCT_IMAGES_DIR)/inspektor-gadget`, the checkout the enforce_exec
-  product images are also built in.
+  `$(PRODUCT_IMAGES_DIR)/ig-<commit>`, a git worktree of the shared clone
+  `$(PRODUCT_IMAGES_DIR)/inspektor-gadget` that only this commit uses (a
+  node-agent worktree with another pin gets its own), and the checkout the
+  enforce_exec product images are also built in. Before the product image
+  archive is cached and before `tracers.tar` is exported, the checkout must
+  still be at the commit with no tracked change
+  (`scripts/check-ig-checkout.sh`, tested by `scripts/test-ig-checkout.sh`).
 - The gadgets under `pkg/ebpf/gadgets` are copied into that checkout and built
   there with `IG_SOURCE_PATH`, because `ig image build` takes the headers of a
   source tree only for a gadget inside it. The copy is removed after the build.

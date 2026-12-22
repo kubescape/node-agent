@@ -148,7 +148,8 @@ The gadgets are packaged into `tracers.tar` and loaded at runtime.
 
 `make gadgets` builds the gadgets with the headers of the IG commit pinned in
 `go.mod`: it checks that commit out under `PRODUCT_IMAGES_DIR` (target
-`ig-checkout`, needs git) and builds the gadgets inside the checkout. A gadget
+`ig-checkout`, needs git; one worktree per commit, `ig-<commit>`, of the shared
+clone `inspektor-gadget`) and builds the gadgets inside the checkout. A gadget
 built on its own with `make -C ./pkg/ebpf/gadgets/<name> build` gets the
 headers of the builder image instead, which is fine for a compile check only.
 See `docs/features/inspektor-gadget-fork.md`.
@@ -160,7 +161,10 @@ IG's pinned clang container, so it needs docker) and exports the compiled-in
 one (`enforce-exec-shared:g19pkg128`, the same on every kernel) into
 `tracers.tar`. The build runs once per IG commit: its result is
 cached as `PRODUCT_IMAGES_DIR/<commit>.tar` and later runs only import it (the
-per-commit build directories are root-owned; remove them with sudo).
+per-commit build directories are root-owned; remove them with sudo, then run
+`git -C PRODUCT_IMAGES_DIR/inspektor-gadget worktree prune`). The archive is
+written, and `tracers.tar` exported, only while the checkout is still at its
+commit with no tracked change (`scripts/check-ig-checkout.sh`).
 `make check-product-images` checks the image in the built archive and prints
 the linker flags that record its manifest digests in the agent binary;
 `make docker-build` passes them to `build/Dockerfile` as `PRODUCT_LDFLAGS`, and
