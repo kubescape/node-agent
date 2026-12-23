@@ -206,19 +206,10 @@ func (tc *TreeComparator) compareNodes(oldNode, newNode *FileNode, pathComponent
 	// Both nodes exist, compare them
 	if tc.nodesAreDifferent(oldNode, newNode) {
 		currentPath := buildPathFromComponents(pathComponents)
-		// Check if this is a CHMOD (permission change only) - check this first
+		// Check if this is a CHMOD (permission or owner change only) - check this first
 		if tc.isChmodChange(oldNode, newNode) {
 			changes = append(changes, &FileChange{
 				Type:      ChangeTypeChmod,
-				Path:      currentPath,
-				OldNode:   oldNode,
-				NewNode:   newNode,
-				Timestamp: time.Now(),
-			})
-		} else if tc.isMoveOperation(oldNode, newNode) {
-			// Check if this might be a move operation
-			changes = append(changes, &FileChange{
-				Type:      ChangeTypeMove,
 				Path:      currentPath,
 				OldNode:   oldNode,
 				NewNode:   newNode,
@@ -302,65 +293,36 @@ func (tc *TreeComparator) nodesAreDifferent(oldNode, newNode *FileNode) bool {
 		}
 	}
 
-	return false
+	// For directories, compare the permissions and the owner only: the rest changes
+	// with the entries, which are compared one by one.
+	return attributesAreDifferent(oldNode, newNode)
 }
 
-// isMoveOperation checks if a change might be a move operation
-func (tc *TreeComparator) isMoveOperation(oldNode, newNode *FileNode) bool {
-	// This is a simplified heuristic - in practice, you might want more sophisticated logic
-	// For now, we'll consider it a move if the nodes have the same size and similar modification times
-	if oldNode.IsDir != newNode.IsDir {
-		return false
-	}
-
-	if !oldNode.IsDir {
-		// For files, check if size and mtime are very similar (within 1 second)
-		if oldNode.Size != newNode.Size {
-			return false
-		}
-		timeDiff := oldNode.Mtime.Sub(newNode.Mtime)
-		if timeDiff < -time.Second || timeDiff > time.Second {
-			return false
-		}
-	}
-
-	return true
+// attributesAreDifferent checks if the permissions or the owner differ
+func attributesAreDifferent(oldNode, newNode *FileNode) bool {
+	return oldNode.Mode != newNode.Mode || oldNode.Uid != newNode.Uid || oldNode.Gid != newNode.Gid
 }
 
-// isChmodChange checks if a change is a CHMOD (permission) change only
+// isChmodChange checks if only the permissions or the owner changed. The fanotify
+// backend reports both as chmod too.
 func (tc *TreeComparator) isChmodChange(oldNode, newNode *FileNode) bool {
-	// For files, check if only the mode (permissions) has changed
 	if oldNode.IsDir != newNode.IsDir {
 		return false
 	}
-
+	if oldNode.Inode != newNode.Inode || oldNode.Device != newNode.Device {
+		return false
+	}
 	if !oldNode.IsDir {
-		// Check if only mode is different, everything else is the same
 		if oldNode.Size != newNode.Size {
 			return false
 		}
-		if oldNode.Inode != newNode.Inode {
-			return false
-		}
-		if oldNode.Device != newNode.Device {
-			return false
-		}
-		// Allow small time differences for CHMOD (os.Chmod updates mtime)
+		// Allow small time differences
 		timeDiff := oldNode.Mtime.Sub(newNode.Mtime)
 		if timeDiff < -time.Second || timeDiff > time.Second {
 			return false
 		}
-		if oldNode.Uid != newNode.Uid {
-			return false
-		}
-		if oldNode.Gid != newNode.Gid {
-			return false
-		}
-		// If we get here, only mode is different
-		return oldNode.Mode != newNode.Mode
 	}
-
-	return false
+	return attributesAreDifferent(oldNode, newNode)
 }
 
 // ConvertToFimEvents converts file changes to FIM events

@@ -121,7 +121,8 @@ defer sensor.Stop()
 The periodic scanner detects the following types of changes:
 
 - **Create**: New files or directories
-- **Modify**: Changes to file content, permissions, or metadata
+- **Modify**: Changes to file content
+- **Chmod**: Changes to the permissions, the owner or the group of a file or directory
 - **Delete**: Removed files or directories
 - **Move**: Files that appear to have been moved (based on size and timestamp heuristics)
 
