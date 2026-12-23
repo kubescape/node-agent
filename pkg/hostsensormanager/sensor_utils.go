@@ -17,7 +17,9 @@ import (
 )
 
 const (
-	procDirName = "/proc"
+	procDirName    = "/proc"
+	passwdFileName = "/etc/passwd"
+	groupFileName  = "/etc/group"
 	// maxSensedFileSize bounds a file whose path can come from the command line or the environment of a process.
 	maxSensedFileSize = 1 << 20
 )
@@ -101,6 +103,25 @@ func readRegularFile(filePath string, limit int64) ([]byte, error) {
 	return content, nil
 }
 
+// hostIDName returns the name that a user or group ID has in the passwd or group file of the host.
+// An ID without a name there is returned as a number, except 0, which is always root.
+func hostIDName(dbFile string, id int64) string {
+	number := strconv.FormatInt(id, 10)
+	// without a readable file, only the ID is known
+	content, _ := readRegularFile(hostPath(dbFile), maxSensedFileSize)
+	for line := range strings.Lines(string(content)) {
+		// name:password:ID:...
+		fields := strings.Split(strings.TrimSpace(line), ":")
+		if len(fields) > 2 && fields[2] == number && fields[0] != "" && !strings.ContainsAny(fields[0][:1], "#+-") {
+			return fields[0]
+		}
+	}
+	if id == 0 {
+		return "root"
+	}
+	return number
+}
+
 // MakeFileInfo returns a FileInfo object for given path
 func MakeFileInfo(filePath string, readContent bool) (*FileInfo, error) {
 	ret := FileInfo{Path: filePath}
@@ -121,9 +142,8 @@ func MakeFileInfo(filePath string, readContent bool) (*FileInfo, error) {
 			UID: int64(asUnix.Uid),
 			GID: int64(asUnix.Gid),
 		}
-		// Simplified username/groupname - just stringify IDs for now
-		ret.Ownership.Username = strconv.FormatInt(ret.Ownership.UID, 10)
-		ret.Ownership.Groupname = strconv.FormatInt(ret.Ownership.GID, 10)
+		ret.Ownership.Username = hostIDName(passwdFileName, ret.Ownership.UID)
+		ret.Ownership.Groupname = hostIDName(groupFileName, ret.Ownership.GID)
 	}
 
 	// Content
