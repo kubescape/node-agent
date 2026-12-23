@@ -32,8 +32,9 @@ int main(void) {
 		return 2;
 	}
 	memset(opt, IPOPT_NOOP, 4);
+	// Unbuffered: the child leaves with _exit.
+	setvbuf(stdout, NULL, _IONBF, 0);
 	printf("uid %d\n", getuid());
-	fflush(stdout);
 	pid_t pid = fork();
 	if (pid == 0) {
 		long ret = compat_setsockopt(fd, IPPROTO_IP, IP_OPTIONS, opt, 4);
