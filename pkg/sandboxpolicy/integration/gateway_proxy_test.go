@@ -467,3 +467,125 @@ func TestConnectorCgroupPaths(t *testing.T) {
 		t.Errorf("CRI-O with conmon outside the pod's cgroup: %v, %v", got, err)
 	}
 }
+
+func TestCompatSyscallContainers(t *testing.T) {
+	localhost := func(path string) *corev1.SeccompProfile {
+		return &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeLocalhost, LocalhostProfile: &path}
+	}
+	runtimeDefault := &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
+	sc := func(p *corev1.SeccompProfile) *corev1.SecurityContext {
+		return &corev1.SecurityContext{SeccompProfile: p}
+	}
+	for _, tt := range []struct {
+		name       string
+		podProfile *corev1.SeccompProfile
+		envoy      *corev1.SecurityContext
+		processor  *corev1.SecurityContext
+		init       *corev1.SecurityContext
+		ephemeral  *corev1.SecurityContext
+		want       []string
+	}{
+		{name: "pod profile covers all", podProfile: localhost(httpgateway.SeccompProfile)},
+		{name: "processor on the bpf profile", podProfile: localhost(httpgateway.SeccompProfile), processor: sc(localhost(httpgateway.SeccompProfileBPF))},
+		{name: "no profile", want: []string{"dirs", "envoy", "processor", "debug"}},
+		{name: "runtime default", podProfile: runtimeDefault, want: []string{"dirs", "envoy", "processor", "debug"}},
+		{name: "container overrides to runtime default", podProfile: localhost(httpgateway.SeccompProfile), envoy: sc(runtimeDefault), want: []string{"envoy"}},
+		{name: "container overrides to unconfined", podProfile: localhost(httpgateway.SeccompProfile), init: sc(&corev1.SeccompProfile{Type: corev1.SeccompProfileTypeUnconfined}), want: []string{"dirs"}},
+		{name: "another localhost profile", podProfile: localhost("kubescape.io/other.json"), processor: sc(localhost(httpgateway.SeccompProfileBPF)), want: []string{"dirs", "envoy", "debug"}},
+		{name: "ephemeral container overrides", podProfile: localhost(httpgateway.SeccompProfile), ephemeral: sc(runtimeDefault), want: []string{"debug"}},
+		{name: "container sets it without a pod profile", envoy: sc(localhost(httpgateway.SeccompProfile)), want: []string{"dirs", "processor", "debug"}},
+		{name: "security context without a profile keeps the pod's", podProfile: localhost(httpgateway.SeccompProfile), envoy: &corev1.SecurityContext{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning)
+			if tt.podProfile != nil {
+				pod.Spec.SecurityContext = &corev1.PodSecurityContext{SeccompProfile: tt.podProfile}
+			}
+			pod.Spec.InitContainers = []corev1.Container{{Name: "dirs", SecurityContext: tt.init}}
+			pod.Spec.Containers = []corev1.Container{{Name: "envoy", SecurityContext: tt.envoy}, {Name: "processor", SecurityContext: tt.processor}}
+			pod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug", SecurityContext: tt.ephemeral}}}
+			if got := compatSyscallContainers(pod); !slices.Equal(got, tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestUsesNetNSConnector(t *testing.T) {
+	hostPath := func(name, path string) corev1.Volume {
+		return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: path}}}
+	}
+	mount := func(name, subPath string) []corev1.VolumeMount {
+		return []corev1.VolumeMount{{Name: name, MountPath: "/x", SubPath: subPath}}
+	}
+	for _, tt := range []struct {
+		name      string
+		volume    corev1.Volume
+		init      []corev1.VolumeMount
+		envoy     []corev1.VolumeMount
+		ephemeral []corev1.VolumeMount
+		want      bool
+	}{
+		{name: "the chart's mount", volume: hostPath("c", netnsConnectorDir), envoy: mount("c", ""), want: true},
+		{name: "host root", volume: hostPath("c", "/"), envoy: mount("c", ""), want: true},
+		{name: "a directory above", volume: hostPath("c", "/run"), envoy: mount("c", ""), want: true},
+		{name: "subPath to it", volume: hostPath("c", "/run"), envoy: mount("c", "kubescape-sandbox-connector"), want: true},
+		{name: "subPath elsewhere", volume: hostPath("c", "/run"), envoy: mount("c", "kubescape-sandbox"), want: false},
+		{name: "another host path", volume: hostPath("c", "/run/kubescape-sandbox"), envoy: mount("c", ""), want: false},
+		{name: "declared, not mounted", volume: hostPath("c", netnsConnectorDir), want: false},
+		{name: "not a host path", volume: corev1.Volume{Name: "c", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}, envoy: mount("c", ""), want: false},
+		{name: "init container", volume: hostPath("c", netnsConnectorDir), init: mount("c", ""), want: true},
+		{name: "ephemeral container", volume: hostPath("c", netnsConnectorDir), ephemeral: mount("c", ""), want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning)
+			pod.Spec.Volumes = []corev1.Volume{tt.volume}
+			pod.Spec.InitContainers = []corev1.Container{{Name: "dirs", VolumeMounts: tt.init}}
+			pod.Spec.Containers = []corev1.Container{{Name: "envoy", VolumeMounts: tt.envoy}}
+			pod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug", VolumeMounts: tt.ephemeral}}}
+			if got := usesNetNSConnector(pod); got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// With the netns upstream, a gateway pod that uses the connector and may make 32-bit system calls counts
+// the gateway down; one from before the netns upstream (no connector mount) does not.
+func TestGatewayProxySpecNativeOnly(t *testing.T) {
+	pod := proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning)
+	dropAll := &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}}
+	pod.Spec.Containers = []corev1.Container{{Name: "envoy", SecurityContext: dropAll}}
+	pod.Spec.SecurityContext = &corev1.PodSecurityContext{SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}
+	client := fake.NewSimpleClientset(pod, proxyTestNode("node-a", "10.244.0.0/24", "10.0.1.10"), serviceCIDR("10.96.0.0/12"))
+	var reported []error
+	g := testGatewayProxy(client, &reported)
+	if spec, err := g.spec(context.Background()); err != nil || len(spec.NotReady) != 0 {
+		t.Fatalf("without the netns upstream: not ready %v, err %v", spec.NotReady, err)
+	}
+	g.nativeOnly = true
+	if spec, err := g.spec(context.Background()); err != nil || len(spec.NotReady) != 0 {
+		t.Fatalf("a pod without the connector mount: not ready %v, err %v", spec.NotReady, err)
+	}
+	pod.Spec.Volumes = []corev1.Volume{{Name: "netns-connector", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: netnsConnectorDir}}}}
+	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "netns-connector", MountPath: netnsConnectorDir, ReadOnly: true}}
+	if _, err := client.CoreV1().Pods("kubescape").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	spec, err := g.spec(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.Cgroups) != 1 || len(spec.NotReady) != 1 || !strings.Contains(spec.NotReady[0], "envoy may make 32-bit system calls") ||
+		!strings.Contains(spec.NotReady[0], httpgateway.SeccompProfile+" ("+httpgateway.SeccompProfileBPF+" for the processor") {
+		t.Errorf("cgroups %v not ready %v", spec.Cgroups, spec.NotReady)
+	}
+	path := httpgateway.SeccompProfile
+	pod.Spec.SecurityContext.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeLocalhost, LocalhostProfile: &path}
+	if _, err := client.CoreV1().Pods("kubescape").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if spec, _ := g.spec(context.Background()); len(spec.NotReady) != 0 {
+		t.Errorf("native-only profile: not ready %v", spec.NotReady)
+	}
+}

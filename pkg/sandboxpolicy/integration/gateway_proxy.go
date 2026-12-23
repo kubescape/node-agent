@@ -42,7 +42,10 @@ type gatewayProxy struct {
 	// lastConnector is the last connector lookup that succeeded: a failed one (the API server away)
 	// keeps it, as the other inputs keep their last state; the kernel checks its guard on every probe.
 	lastConnector []string
-	report        func(error)
+	// nativeOnly counts the gateway down while a container of a gateway pod that uses the netns
+	// connector may make 32-bit system calls.
+	nativeOnly bool
+	report     func(error)
 }
 
 func (s *Service) newGatewayProxy() *gatewayProxy {
@@ -65,8 +68,9 @@ func (s *Service) newGatewayProxy() *gatewayProxy {
 			path := layout.path(pod.UID, pod.Status.QOSClass)
 			return path, path != ""
 		},
-		connector: s.connectorCgroups(),
-		report:    func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
+		connector:  s.connectorCgroups(),
+		nativeOnly: o.NetNSUpstream,
+		report:     func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
 	}
 }
 
@@ -242,6 +246,37 @@ func heldEscapeCapabilities(pod *corev1.Pod) []string {
 	return out
 }
 
+// compatSyscallContainers returns the containers of pod, init and ephemeral ones included, whose
+// seccomp profile is not one node-agent writes for the gateway (each allows only the native
+// architecture). A container's own profile wins over the pod's.
+func compatSyscallContainers(pod *corev1.Pod) []string {
+	var podProfile *corev1.SeccompProfile
+	if pod.Spec.SecurityContext != nil {
+		podProfile = pod.Spec.SecurityContext.SeccompProfile
+	}
+	var out []string
+	check := func(name string, sc *corev1.SecurityContext) {
+		p := podProfile
+		if sc != nil && sc.SeccompProfile != nil {
+			p = sc.SeccompProfile
+		}
+		if p == nil || p.Type != corev1.SeccompProfileTypeLocalhost || p.LocalhostProfile == nil ||
+			(*p.LocalhostProfile != httpgateway.SeccompProfile && *p.LocalhostProfile != httpgateway.SeccompProfileBPF) {
+			out = append(out, name)
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		check(c.Name, c.SecurityContext)
+	}
+	for _, c := range pod.Spec.Containers {
+		check(c.Name, c.SecurityContext)
+	}
+	for _, c := range pod.Spec.EphemeralContainers {
+		check(c.Name, c.SecurityContext)
+	}
+	return out
+}
+
 // boundOnly reports whether a container is not privileged, runs as an explicit
 // non-root user and sets allowPrivilegeEscalation false. An added BPF is then
 // in its bounding set, and effective only through a file capability (the
@@ -261,8 +296,45 @@ func boundOnly(pod *corev1.Pod, sc *corev1.SecurityContext) bool {
 
 // exposesHostBPFFS reports whether the host path shows the host bpffs: it or a directory above or below it.
 func exposesHostBPFFS(path string) bool {
+	return exposesHostDir(path, hostBPFFS)
+}
+
+// exposesHostDir reports whether the host path shows dir: it or a directory above or below it.
+func exposesHostDir(path, dir string) bool {
 	p := filepath.Clean("/" + path)
-	return p == "/" || p == hostBPFFS || strings.HasPrefix(p, hostBPFFS+"/") || strings.HasPrefix(hostBPFFS, p+"/")
+	return p == "/" || p == dir || strings.HasPrefix(p, dir+"/") || strings.HasPrefix(dir, p+"/")
+}
+
+// netnsConnectorDir is the netns connector's socket directory on the host.
+const netnsConnectorDir = "/run/kubescape-sandbox-connector"
+
+// usesNetNSConnector reports whether a container of pod (init and ephemeral ones too) mounts a host
+// path that shows the connector's socket directory: only such a pod is run for the netns upstream.
+func usesNetNSConnector(pod *corev1.Pod) bool {
+	hostPaths := map[string]string{}
+	for _, v := range pod.Spec.Volumes {
+		if v.HostPath != nil {
+			hostPaths[v.Name] = v.HostPath.Path
+		}
+	}
+	shows := func(mounts []corev1.VolumeMount) bool {
+		return slices.ContainsFunc(mounts, func(m corev1.VolumeMount) bool {
+			path, ok := hostPaths[m.Name]
+			if !ok {
+				return false
+			}
+			if m.SubPathExpr != "" {
+				return exposesHostDir(path, netnsConnectorDir)
+			}
+			return exposesHostDir(filepath.Join(path, m.SubPath), netnsConnectorDir)
+		})
+	}
+	for _, c := range slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers) {
+		if shows(c.VolumeMounts) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(pod.Spec.EphemeralContainers, func(c corev1.EphemeralContainer) bool { return shows(c.VolumeMounts) })
 }
 
 func (g *gatewayProxy) listPods(ctx context.Context) ([]*corev1.Pod, error) {
@@ -301,6 +373,12 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 		if held := heldEscapeCapabilities(pod); len(held) > 0 {
 			// Still limited, but the limit can be gone around: the gateway counts as down.
 			out.NotReady = append(out.NotReady, fmt.Sprintf("gateway pod %s/%s could hold capabilities that bypass its limit (%s); drop ALL", pod.Namespace, pod.Name, strings.Join(held, ", ")))
+		}
+		// A pod from before the netns upstream (no connector mount) keeps its old profile until it is replaced.
+		if g.nativeOnly && usesNetNSConnector(pod) {
+			if open := compatSyscallContainers(pod); len(open) > 0 {
+				out.NotReady = append(out.NotReady, fmt.Sprintf("gateway pod %s/%s: %s may make 32-bit system calls, which skip the setsockopt guard; use the Localhost seccomp profile %s (%s for the processor, which needs bpf(2))", pod.Namespace, pod.Name, strings.Join(open, ", "), httpgateway.SeccompProfile, httpgateway.SeccompProfileBPF))
+			}
 		}
 		path, ok := g.podCgroup(pod)
 		if !ok {
