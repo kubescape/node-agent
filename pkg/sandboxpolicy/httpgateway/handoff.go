@@ -166,10 +166,11 @@ func (p *handoffProber) shouldFlip(active, standby Health) bool {
 	if p.noPublish {
 		return false // no move the active port cannot tell the gateway pods about (the healthy period still counts)
 	}
-	down := p.down(active, now)
+	certsBad := p.certsBad(now)
+	down := !active.Envoy || !active.Processor || certsBad
 	// The active pod down: the first healthy round moves, since the gate waits its own healthy period after the move. A
-	// round that only timed out (a slow answer, or node-agent starved) keeps the normal wait.
-	if (!down || active.TimedOut) && now.Sub(p.standbySince) < p.healthyFor {
+	// round that only timed out (a slow answer, or node-agent starved) keeps the normal wait; a bad certificate does not.
+	if (!down || active.TimedOut && !certsBad) && now.Sub(p.standbySince) < p.healthyFor {
 		return false
 	}
 	if !p.returning && !down {
@@ -191,10 +192,10 @@ func (p *handoffProber) shouldFlip(active, standby Health) bool {
 	return true
 }
 
-// down reports an active pod the gate counts unhealthy: Envoy or the processor does not answer, or its last
-// certificate answer (kept, as the gate keeps it, while the endpoint is silent) cannot serve now.
-func (p *handoffProber) down(h Health, now time.Time) bool {
-	return !h.Envoy || !h.Processor || (p.haveCerts && (!p.certs.CanDecrypt || p.certs.DecryptValidUntil.Sub(now) < p.certMargin))
+// certsBad: the active pod's last certificate answer (kept, as the gate keeps it, while the endpoint is silent)
+// cannot serve now.
+func (p *handoffProber) certsBad(now time.Time) bool {
+	return p.haveCerts && (!p.certs.CanDecrypt || p.certs.DecryptValidUntil.Sub(now) < p.certMargin)
 }
 
 func (p *handoffProber) healthy(h Health, now time.Time) bool {

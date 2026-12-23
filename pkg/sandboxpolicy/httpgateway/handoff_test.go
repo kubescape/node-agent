@@ -649,6 +649,32 @@ func TestHandoffPublishOnlyToACheckedDirectory(t *testing.T) {
 
 // Right after a move the old pod is still healthy: one slow round from the new pod (a timeout) does not send the
 // redirect back, while a refusal does at once.
+func TestHandoffTimeoutDoesNotMaskABadCertificate(t *testing.T) {
+	for name, c := range map[string]struct {
+		canDecrypt bool
+		validFor   time.Duration
+		move       bool
+	}{
+		"timeout alone keeps the wait": {true, time.Hour, false},
+		"cannot decrypt moves":         {false, time.Hour, true},
+		"validity inside the margin":   {true, time.Minute, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+			f.probe(0)
+			a := servingHealth(f.a.StartedAt, f.now)
+			a.Envoy, a.TimedOut, a.CanDecrypt, a.DecryptValidUntil = false, true, c.canDecrypt, f.now.Add(c.validFor)
+			*f.a = a
+			*f.b = servingHealth(f.now, f.now)
+			f.probe(time.Second)
+			if moved := len(f.sets) == 1 && f.sets[0] == pairB.Listener; moved != c.move {
+				t.Fatalf("moved %v, want %v: %v", moved, c.move, f.sets)
+			}
+		})
+	}
+}
+
 func TestHandoffWaitsOnATimeoutButNotOnARefusal(t *testing.T) {
 	f := newHandoffFixture(t)
 	*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
