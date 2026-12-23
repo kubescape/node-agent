@@ -69,10 +69,7 @@ struct event {
 	struct gadget_l4endpoint_t dst;
 };
 
-struct {
-	__uint(type, BPF_MAP_TYPE_RINGBUF);
-	__uint(max_entries, 4096);
-} events SEC(".maps");
+VERDICT_RING(events, struct event, 128 * 1024);
 GADGET_TRACER(verdict, events, event);
 
 struct net_dst {

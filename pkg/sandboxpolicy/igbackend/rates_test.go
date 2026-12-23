@@ -124,8 +124,13 @@ func TestPolicyRatesSuppressedVerdicts(t *testing.T) {
 	if r, ok := b.PolicyRates("p1", now); !ok || r.Suppressed != 0 || r.SuppressedNote != "" {
 		t.Fatalf("no loss: %+v %v", r, ok)
 	}
-	verdicts.RateLimited += 500
+	// A full ring alone must reach status even below the report limit.
 	verdicts.Dropped += 7
+	tick(5 * time.Second)
+	if r, ok := b.PolicyRates("p1", now); !ok || r.Suppressed != 7 || r.SuppressedNote != "privilege 7" || r.NotReady {
+		t.Fatalf("ring buffer drops: %+v", r)
+	}
+	verdicts.RateLimited += 500
 	tick(5 * time.Second)
 	if r, _ := b.PolicyRates("p1", now); r.Suppressed != 507 || r.SuppressedNote != "privilege 507" || r.Degraded || r.SummaryOverflow != 0 {
 		t.Fatalf("lost verdicts in the last 60 s: %+v", r)
