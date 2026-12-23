@@ -528,7 +528,8 @@ func TestGatewayProxySpecNativeOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(spec.Cgroups) != 1 || len(spec.NotReady) != 1 || !strings.Contains(spec.NotReady[0], "envoy may make 32-bit system calls") {
+	if len(spec.Cgroups) != 1 || len(spec.NotReady) != 1 || !strings.Contains(spec.NotReady[0], "envoy may make 32-bit system calls") ||
+		!strings.Contains(spec.NotReady[0], httpgateway.SeccompProfile+" ("+httpgateway.SeccompProfileBPF+" for the processor") {
 		t.Errorf("cgroups %v not ready %v", spec.Cgroups, spec.NotReady)
 	}
 	path := httpgateway.SeccompProfile

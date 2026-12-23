@@ -13,8 +13,12 @@ image=${ENVOY_IMAGE:-envoyproxy/envoy:v1.40.2}
 # Below the repository, so a Docker VM that shares only the home directory sees it.
 work=$(mktemp -d "$PWD/.seccomp-compat.XXXXXX")
 k() { kubectl --context "kind-$cluster" "$@"; }
+created=
 cleanup() {
-	[ "${KEEP:-}" = 1 ] || kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
+	# Only a cluster this run created, and not with KEEP=1.
+	if [ -n "$created" ] && [ "${KEEP:-}" != 1 ]; then
+		kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
+	fi
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -31,6 +35,7 @@ fi
 ls "$work/seccomp/kubescape.io"
 
 kind create cluster --name "$cluster" --wait 120s
+created=1
 node="$cluster-control-plane"
 docker exec "$node" uname -srm
 arch=$(docker exec "$node" uname -m)

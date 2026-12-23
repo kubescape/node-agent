@@ -338,7 +338,7 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 		}
 		if g.nativeOnly {
 			if open := compatSyscallContainers(pod); len(open) > 0 {
-				out.NotReady = append(out.NotReady, fmt.Sprintf("gateway pod %s/%s: %s may make 32-bit system calls, which skip the setsockopt guard; use the Localhost seccomp profile %s", pod.Namespace, pod.Name, strings.Join(open, ", "), httpgateway.SeccompProfile))
+				out.NotReady = append(out.NotReady, fmt.Sprintf("gateway pod %s/%s: %s may make 32-bit system calls, which skip the setsockopt guard; use the Localhost seccomp profile %s (%s for the processor, which needs bpf(2))", pod.Namespace, pod.Name, strings.Join(open, ", "), httpgateway.SeccompProfile, httpgateway.SeccompProfileBPF))
 			}
 		}
 		path, ok := g.podCgroup(pod)
