@@ -306,6 +306,8 @@ type SandboxPolicyGatewayConfig struct {
 	// NetnsUpstream keeps a link per bound pod IP in NetnsLinkDir naming the pod's network namespace, for the gateway's upstream connections.
 	NetnsUpstream bool   `mapstructure:"sandboxPolicyGatewayNetnsUpstream"`
 	NetnsLinkDir  string `mapstructure:"sandboxPolicyGatewayNetnsLinkDir"`
+	// NetnsConnectorContainer is the container of node-agent's own pod that runs the netns connector.
+	NetnsConnectorContainer string `mapstructure:"sandboxPolicyGatewayNetnsConnectorContainer"`
 	// deniedKey is the key ProxyDeniedCIDRs was read from ("": its own).
 	deniedKey string
 }
@@ -362,6 +364,9 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 	}
 	if g.NetnsUpstream && (!filepath.IsAbs(g.NetnsLinkDir) || filepath.Clean(g.NetnsLinkDir) != g.NetnsLinkDir || g.NetnsLinkDir == "/") {
 		return fmt.Errorf("sandboxPolicyGatewayNetnsLinkDir must be a clean absolute path other than /, got %q", g.NetnsLinkDir)
+	}
+	if g.NetnsUpstream && g.NetnsConnectorContainer == "" {
+		return errors.New("sandboxPolicyGatewayNetnsConnectorContainer must name the netns connector's container")
 	}
 	if g.ProcessorGID < 0 || g.ProcessorGID > math.MaxInt32 {
 		return fmt.Errorf("sandboxPolicyGatewayProcessorGID must be a group id from 0 to %d, got %d", math.MaxInt32, g.ProcessorGID)
@@ -474,6 +479,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayProxyAllowedDestinations", []string{})
 	viper.SetDefault("sandboxPolicyGatewayNetnsUpstream", false)
 	viper.SetDefault("sandboxPolicyGatewayNetnsLinkDir", "/run/kubescape-sandbox/netns")
+	viper.SetDefault("sandboxPolicyGatewayNetnsConnectorContainer", "netns-connector")
 	viper.SetDefault("sandboxPolicyDebugExport", false)
 	viper.SetDefault("sandboxPolicyImage", "")
 	viper.SetDefault("sandboxPolicyPrivilegeImage", "")

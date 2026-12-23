@@ -72,21 +72,21 @@ func TestLayoutKnownBytes(t *testing.T) {
 	if want := cat(u32(7), []byte{1, 2, 0, 0}); !bytes.Equal(binding[:], want) {
 		t.Errorf("binding value % x, want % x", binding, want)
 	}
-	if got, err := decodeBinding(binding[:]); err != nil || got != (Binding{ID: 7, Posture: PostureDeny, Gate: GateRecovering}) {
+	if got, err := DecodeBinding(binding[:]); err != nil || got != (Binding{ID: 7, Posture: PostureDeny, Gate: GateRecovering}) {
 		t.Errorf("decode binding: %+v %v", got, err)
 	}
 	for _, bad := range [][]byte{cat(u32(1), []byte{2, 0, 0, 0}), cat(u32(1), []byte{0, 3, 0, 0}), {1, 2, 3}} {
-		if _, err := decodeBinding(bad); err == nil {
+		if _, err := DecodeBinding(bad); err == nil {
 			t.Errorf("decode binding % x: no error", bad)
 		}
 	}
 
-	key := encodeConnKey(ConnKey{Addr: netip.MustParseAddr("10.1.2.3"), Port: 40000})
+	key := EncodeConnKey(ConnKey{Addr: netip.MustParseAddr("10.1.2.3"), Port: 40000})
 	if want := cat(mapped(10, 1, 2, 3), u16(40000)); !bytes.Equal(key[:], want) {
 		t.Errorf("conns key % x, want % x", key, want)
 	}
 	// The same key whether the address is written plain or mapped.
-	if again := encodeConnKey(ConnKey{Addr: netip.MustParseAddr("::ffff:10.1.2.3"), Port: 40000}); again != key {
+	if again := EncodeConnKey(ConnKey{Addr: netip.MustParseAddr("::ffff:10.1.2.3"), Port: 40000}); again != key {
 		t.Errorf("conns key of the mapped form % x differs from % x", again, key)
 	}
 	if got, err := decodeConnKey(key[:]); err != nil || got != (ConnKey{Addr: netip.MustParseAddr("10.1.2.3"), Port: 40000}) {
@@ -95,10 +95,10 @@ func TestLayoutKnownBytes(t *testing.T) {
 
 	value := cat(u64(0x1122334455), u32(4242), u32(7), mapped(203, 0, 113, 9), u16(443), make([]byte, 6))
 	want := Conn{CgroupID: 0x1122334455, PID: 4242, BindingID: 7, OrigDst: netip.MustParseAddrPort("203.0.113.9:443")}
-	if got, err := decodeConn(value); err != nil || got != want {
+	if got, err := DecodeConn(value); err != nil || got != want {
 		t.Errorf("decode conns value: %+v %v, want %+v", got, err, want)
 	}
-	if _, err := decodeConn(value[:34]); err == nil {
+	if _, err := DecodeConn(value[:34]); err == nil {
 		t.Error("decode a 34-byte conns value: no error")
 	}
 

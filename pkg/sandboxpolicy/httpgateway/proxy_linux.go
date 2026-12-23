@@ -21,27 +21,55 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// proxyAttachments are attached to each gateway pod cgroup, after the limit maps are written.
-var proxyAttachments = []struct {
+// cgroupAttachment is a program and where it attaches on a cgroup.
+type cgroupAttachment struct {
 	program string
 	attach  ebpf.AttachType
-}{
+}
+
+// proxyAttachments are attached to each gateway pod cgroup, after the limit maps are written.
+var proxyAttachments = []cgroupAttachment{
 	{"proxy_getsockopt", ebpf.AttachCGroupGetsockopt},
 	{"proxy_connect4", ebpf.AttachCGroupInet4Connect},
 	{"proxy_connect6", ebpf.AttachCGroupInet6Connect},
 	{"proxy_sendmsg4", ebpf.AttachCGroupUDP4Sendmsg},
 	{"proxy_sendmsg6", ebpf.AttachCGroupUDP6Sendmsg},
+	{"proxy_sockopt", ebpf.AttachCGroupSetsockopt},
 }
 
 const proxyPinPrefix = "link_proxy_"
 
 func proxyLinkPin(dir string, cgroup uint64, program string) string {
-	return filepath.Join(dir, proxyPinPrefix+strconv.FormatUint(cgroup, 10)+"_"+program)
+	return cgroupLinkPin(dir, proxyPinPrefix, cgroup, program)
+}
+
+func cgroupLinkPin(dir, prefix string, cgroup uint64, program string) string {
+	return filepath.Join(dir, prefix+strconv.FormatUint(cgroup, 10)+"_"+program)
 }
 
 // parseProxyLinkPin returns the cgroup id and program of a proxy link pin name.
 func parseProxyLinkPin(name string) (uint64, string, bool) {
-	rest, ok := strings.CutPrefix(name, proxyPinPrefix)
+	return parseCgroupLinkPin(name, proxyPinPrefix)
+}
+
+// GatewayCgroups returns the ids of the cgroups the gateway pod limit is pinned on in pinDir.
+func GatewayCgroups(pinDir string) (map[uint64]bool, error) {
+	entries, err := os.ReadDir(pinDir)
+	if err != nil {
+		return nil, err
+	}
+	out := map[uint64]bool{}
+	for _, e := range entries {
+		if id, _, ok := parseProxyLinkPin(e.Name()); ok {
+			out[id] = true
+		}
+	}
+	return out, nil
+}
+
+// parseCgroupLinkPin returns the cgroup id and program of a link pin name with prefix.
+func parseCgroupLinkPin(name, prefix string) (uint64, string, bool) {
+	rest, ok := strings.CutPrefix(name, prefix)
 	if !ok {
 		return 0, "", false
 	}
@@ -423,38 +451,51 @@ func (r *Redirect) openProxyCgroup(rel string) (*os.File, uint64, error) {
 
 // attachProxy attaches every gateway pod program to one cgroup unless already attached, and returns its id.
 func (r *Redirect) attachProxy(rel string) (uint64, error) {
-	f, id, err := r.openProxyCgroup(rel)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = f.Close() }()
 	if r.proxyLinks == nil {
 		r.proxyLinks = map[uint64][]link.Link{}
 	}
 	if r.proxyUnpinned == nil {
 		r.proxyUnpinned = map[uint64]map[string]link.Link{}
 	}
-	if len(r.proxyLinks[id]) == len(proxyAttachments) {
-		// Attached; a pin that failed earlier is tried again, so the limit outlives the process.
+	return r.attachSet(rel, linkSet{proxyPinPrefix, proxyAttachments, r.proxyLinks, r.proxyUnpinned})
+}
+
+// linkSet is a set of programs attached to cgroups, pinned as <prefix><cgroup id>_<program>.
+type linkSet struct {
+	prefix      string
+	attachments []cgroupAttachment
+	links       map[uint64][]link.Link
+	unpinned    map[uint64]map[string]link.Link
+}
+
+// attachSet attaches every program of set to one cgroup unless already attached, and returns its id.
+func (r *Redirect) attachSet(rel string, set linkSet) (uint64, error) {
+	f, id, err := r.openProxyCgroup(rel)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+	if len(set.links[id]) == len(set.attachments) {
+		// Attached; a pin that failed earlier is tried again, so the programs outlive the process.
 		var errs []error
-		for program, l := range r.proxyUnpinned[id] {
-			if err := l.Pin(proxyLinkPin(r.pinDir, id, program)); err != nil {
+		for program, l := range set.unpinned[id] {
+			if err := l.Pin(cgroupLinkPin(r.pinDir, set.prefix, id, program)); err != nil {
 				errs = append(errs, fmt.Errorf("httpgateway: pin link of %s on %s: %w", program, rel, err))
 				continue
 			}
-			delete(r.proxyUnpinned[id], program)
+			delete(set.unpinned[id], program)
 		}
 		return id, errors.Join(errs...)
 	}
 	// A partial set from a failed attempt is replaced as a whole, the new set
-	// attached before the old one goes, so the pod is never unlimited.
+	// attached before the old one goes, so the cgroup is never without it.
 	var links []link.Link
 	undo := func() {
 		for _, l := range links {
 			_ = l.Close()
 		}
 	}
-	for _, a := range proxyAttachments {
+	for _, a := range set.attachments {
 		prog := r.coll.Programs[a.program]
 		if prog == nil {
 			undo()
@@ -467,36 +508,36 @@ func (r *Redirect) attachProxy(rel string) (uint64, error) {
 		}
 		links = append(links, l)
 	}
-	for _, l := range r.proxyLinks[id] {
+	for _, l := range set.links[id] {
 		_ = l.Unpin()
 		_ = l.Close()
 	}
-	delete(r.proxyLinks, id)
-	delete(r.proxyUnpinned, id)
+	delete(set.links, id)
+	delete(set.unpinned, id)
 	var errs []error
-	for i, a := range proxyAttachments {
-		if err := links[i].Pin(proxyLinkPin(r.pinDir, id, a.program)); err != nil {
+	for i, a := range set.attachments {
+		if err := links[i].Pin(cgroupLinkPin(r.pinDir, set.prefix, id, a.program)); err != nil {
 			// Still attached through this process's handle; the next refresh pins it again.
 			errs = append(errs, fmt.Errorf("httpgateway: pin link of %s on %s: %w", a.program, rel, err))
-			if r.proxyUnpinned[id] == nil {
-				r.proxyUnpinned[id] = map[string]link.Link{}
+			if set.unpinned[id] == nil {
+				set.unpinned[id] = map[string]link.Link{}
 			}
-			r.proxyUnpinned[id][a.program] = links[i]
+			set.unpinned[id][a.program] = links[i]
 		}
 	}
-	r.proxyLinks[id] = links
+	set.links[id] = links
 	return id, errors.Join(errs...)
 }
 
-// ProxyStats are the gateway pod programs' counters since the maps were created.
+// ProxyStats are the gateway pod and connector programs' counters since the maps were created.
 type ProxyStats struct {
-	OrigDstAnswered, OrigDstRefused, ConnectRefused uint64
+	OrigDstAnswered, OrigDstRefused, ConnectRefused, GuardRefused, SockoptRefused uint64
 }
 
 // ProxyStats reads the counters.
 func (r *Redirect) ProxyStats() (ProxyStats, error) {
 	var out ProxyStats
-	for i, f := range []*uint64{&out.OrigDstAnswered, &out.OrigDstRefused, &out.ConnectRefused} {
+	for i, f := range []*uint64{&out.OrigDstAnswered, &out.OrigDstRefused, &out.ConnectRefused, &out.GuardRefused, &out.SockoptRefused} {
 		var perCPU []uint64
 		if err := r.coll.Maps["proxy_stats"].Lookup(uint32(i), &perCPU); err != nil {
 			return ProxyStats{}, fmt.Errorf("httpgateway: read proxy counter %d: %w", i, err)
@@ -534,6 +575,8 @@ type proxyState struct {
 	cgroups []string
 	pods    map[string]string
 	ready   bool
+	// connector are the connector cgroups that must stay guarded (nil: none wanted), past ConnectorGrace.
+	connector []string
 }
 
 // refreshProxy writes the limit, then attaches it; an error from Proxy keeps everything as it is.
@@ -551,18 +594,32 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 	if err := m.redirect.ReplaceProxyCgroupsTerminating(spec.Cgroups, spec.Terminating); err != nil {
 		return err
 	}
+	connErr := m.redirect.ReplaceConnectorCgroups(spec.Connector)
+	if spec.ConnectorWanted {
+		// Checked on every probe; within the grace a missing guard only fails netns connections closed.
+		state.connector = append([]string{}, spec.Connector...)
+		if connErr == nil && len(spec.Connector) == 0 {
+			connErr = errors.New("httpgateway: the netns connector is not running")
+		}
+		if connErr != nil && !m.redirect.connectorInGrace() {
+			return fmt.Errorf("httpgateway: the gateway counts as down: %w", connErr)
+		}
+	} else if connErr != nil {
+		return connErr
+	}
 	if len(spec.NotReady) > 0 {
 		return fmt.Errorf("httpgateway: the gateway counts as down: %s", strings.Join(spec.NotReady, "; "))
 	}
 	state.ready = true
-	return nil
+	return connErr
 }
 
 // proxyReady reports whether the last refresh found every gateway pod limited,
 // and the limit is still attached. It lists nothing: it runs on every probe.
 func (m *Manager) proxyReady(context.Context) bool {
 	state := m.proxyState.Load()
-	return state != nil && state.ready && !m.redirect.LimitFailed() && m.redirect.ProxyAttached(state.cgroups)
+	return state != nil && state.ready && !m.redirect.LimitFailed() && m.redirect.ProxyAttached(state.cgroups) &&
+		(state.connector == nil || m.redirect.ConnectorAttached(state.connector) || m.redirect.connectorInGrace())
 }
 
 // proxyLimitsPod is proxyReady for a gateway pod that must be among those the last refresh limited, by its UID; one

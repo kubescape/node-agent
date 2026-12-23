@@ -98,7 +98,8 @@ func encodeBinding(b Binding) [BindingValueSize]byte {
 	return out
 }
 
-func decodeBinding(b []byte) (Binding, error) {
+// DecodeBinding decodes a bindings value.
+func DecodeBinding(b []byte) (Binding, error) {
 	if len(b) != BindingValueSize {
 		return Binding{}, fmt.Errorf("bindings value is %d bytes, want %d", len(b), BindingValueSize)
 	}
@@ -112,7 +113,8 @@ func decodeBinding(b []byte) (Binding, error) {
 	return out, nil
 }
 
-func encodeConnKey(k ConnKey) [ConnKeySize]byte {
+// EncodeConnKey is the conns key of a pod socket's address and port.
+func EncodeConnKey(k ConnKey) [ConnKeySize]byte {
 	var out [ConnKeySize]byte
 	a := k.Addr.As16()
 	copy(out[:16], a[:])
@@ -127,7 +129,8 @@ func decodeConnKey(b []byte) (ConnKey, error) {
 	return ConnKey{Addr: netip.AddrFrom16([16]byte(b[:16])).Unmap(), Port: binary.NativeEndian.Uint16(b[16:])}, nil
 }
 
-func decodeConn(b []byte) (Conn, error) {
+// DecodeConn decodes a conns value.
+func DecodeConn(b []byte) (Conn, error) {
 	if len(b) != ConnValueSize {
 		return Conn{}, fmt.Errorf("conns value is %d bytes, want %d", len(b), ConnValueSize)
 	}

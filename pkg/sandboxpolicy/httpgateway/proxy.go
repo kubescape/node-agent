@@ -42,6 +42,10 @@ type ProxySpec struct {
 	Allow []ProxyAllow
 	// NotReady lists why the gateway must not count as healthy (an unlimited gateway pod).
 	NotReady []string
+	// Connector are the netns connector's cgroups. With ConnectorWanted (the gateway opens its
+	// upstream connections through the connector) the gateway counts as down until they are guarded.
+	Connector       []string
+	ConnectorWanted bool
 }
 
 // ProxyDenySet is the fixed ranges and extra, sorted and without duplicates; bad holds what did not parse.
