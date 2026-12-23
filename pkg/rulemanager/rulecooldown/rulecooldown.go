@@ -1,6 +1,7 @@
 package rulecooldown
 
 import (
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -22,7 +23,7 @@ type RuleCooldownConfig struct {
 
 type RuleCooldown struct {
 	cooldownConfig RuleCooldownConfig
-	cooldownMap    *expirable.LRU[string, int]
+	cooldownMap    *expirable.LRU[string, *atomic.Int64]
 }
 
 func NewRuleCooldown(config RuleCooldownConfig) *RuleCooldown {
@@ -30,7 +31,7 @@ func NewRuleCooldown(config RuleCooldownConfig) *RuleCooldown {
 		logger.L().Fatal("MaxSize must be greater than 0")
 	}
 
-	cache := expirable.NewLRU[string, int](config.MaxSize, nil, config.CooldownDuration)
+	cache := expirable.NewLRU[string, *atomic.Int64](config.MaxSize, nil, config.CooldownDuration)
 
 	return &RuleCooldown{
 		cooldownConfig: config,
@@ -47,12 +48,14 @@ func (rc *RuleCooldown) ShouldCooldown(uniqueID string, containerID string, rule
 		return false, 1
 	}
 
-	count, exists := rc.cooldownMap.Get(key)
+	// Add renews the expiry of an entry, so call it only for the first event:
+	// otherwise a rule that keeps firing would never leave its cooldown.
+	counter, exists := rc.cooldownMap.Get(key)
 	if !exists {
-		rc.cooldownMap.Add(key, 1)
+		counter = &atomic.Int64{}
+		rc.cooldownMap.Add(key, counter)
 	}
 
-	count++
-	rc.cooldownMap.Add(key, count)
+	count := int(counter.Add(1))
 	return count > rc.cooldownConfig.CooldownAfterCount, count
 }
