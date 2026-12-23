@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -628,6 +629,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	if err := viper.Unmarshal(&config); err != nil {
 		return Config{}, err
 	}
+	if err := config.restoreExcludeLabelKeys(viper.ConfigFileUsed()); err != nil {
+		return Config{}, err
+	}
 
 	if config.SandboxPolicyGateway.Enabled && !config.EnableSandboxPolicy {
 		return Config{}, fmt.Errorf("sandboxPolicyGatewayEnabled requires sandboxPolicyEnabled")
@@ -707,6 +711,36 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		return Config{}, err
 	}
 	return config, nil
+}
+
+// restoreExcludeLabelKeys puts the label keys of excludeLabels back as written
+// in the config file. Viper lowercases map keys, but Kubernetes label keys are
+// case-sensitive, so a key with an uppercase letter would match no pod.
+func (c *Config) restoreExcludeLabelKeys(path string) error {
+	if len(c.ExcludeLabels) == 0 || path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read excludeLabels: %w", err)
+	}
+	var file struct {
+		ExcludeLabels map[string]json.RawMessage `json:"excludeLabels"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		return fmt.Errorf("parse excludeLabels: %w", err)
+	}
+	labels := make(map[string][]string, len(file.ExcludeLabels))
+	for key, raw := range file.ExcludeLabels {
+		var values []string
+		if err := json.Unmarshal(raw, &values); err != nil {
+			// Not a list of strings: keep what viper converted it to.
+			values = c.ExcludeLabels[strings.ToLower(key)]
+		}
+		labels[key] = values
+	}
+	c.ExcludeLabels = labels
+	return nil
 }
 
 func (c *Config) IgnoreContainer(ns, podName string, labels map[string]string) bool {
