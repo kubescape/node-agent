@@ -1366,6 +1366,14 @@ func TestStatusExecOwnLimitAndLeak(t *testing.T) {
 			metav1.ConditionFalse, "ExecReaperStalled", "not reported as the container's own limit; new processes and threads run without being checked", "", ""},
 		{"strict stalled next to a strict own limit", ExecRootReport{Bindings: 2, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128}, StalledStrict: ExecLimitAgg{Count: 1}},
 			metav1.ConditionTrue, "Reconciled", "", "ExecTaskLimit,ExecReaperStalled", "the stall may be the cause"},
+		{"audit task held, count known", ExecRootReport{Bindings: 1, TaskAudit: ExecLimitAgg{Count: 1, Used: 40, Limit: 128, Held: 1, Running: 13}},
+			metav1.ConditionFalse, "ExecTaskLimit", "TASK own-limit (40 of 128); 13 processes running unchecked (started over the limit or by a runtime exec); new processes", "", ""},
+		{"audit task held, count unknown", ExecRootReport{Bindings: 1, TaskAudit: ExecLimitAgg{Count: 1, Used: 40, Limit: 128, Held: 1, RunningUnknown: 1}},
+			metav1.ConditionFalse, "ExecTaskLimit", "; processes running unchecked (count unknown); new processes", "", ""},
+		{"audit task held, count partly unknown", ExecRootReport{Bindings: 2, TaskAudit: ExecLimitAgg{Count: 2, More: 1, Held: 2, Running: 5, RunningUnknown: 1}},
+			metav1.ConditionFalse, "ExecTaskLimit", "at least 5 processes running unchecked (started over the limit or by a runtime exec; count unknown on 1 binding(s))", "", ""},
+		{"strict task with held fields unchanged", ExecRootReport{Bindings: 1, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Held: 1, Running: 13, RunningUnknown: 1}},
+			metav1.ConditionTrue, "Reconciled", "", "ExecTaskLimit", "TASK own-limit (128 of 128); a container's own share is full"},
 		{"clean", ExecRootReport{Bindings: 1}, metav1.ConditionTrue, "Reconciled", "", "", ""},
 	} {
 		c, _, _, _ := setup(t)
@@ -1392,6 +1400,11 @@ func TestStatusExecOwnLimitAndLeak(t *testing.T) {
 			if tc.degradedMsg != "" && !strings.Contains(deg.Message, tc.degradedMsg) {
 				t.Fatalf("%s: Degraded message %q, want %q", tc.name, deg.Message, tc.degradedMsg)
 			}
+		}
+		// An unknown count is never shown as 0, and Strict never names the
+		// processes running unchecked.
+		if strings.Contains(ready.Message, " 0 processes") || (deg != nil && strings.Contains(deg.Message, "running unchecked")) {
+			t.Fatalf("%s: Ready %q Degraded %+v", tc.name, ready.Message, deg)
 		}
 		// No own-limit/leak case ever adds a legacy new condition type.
 		for _, typ := range []string{"ExecTaskLimit", "ExecWorkLimit", "ExecSlotLeak", "TaskOwnLimit", "WorkOwnLimit"} {

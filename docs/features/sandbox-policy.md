@@ -4584,9 +4584,18 @@ and the message "new processes and threads run without being checked"; a plan
 with any Strict policy refuses the exec (fail closed), so the binding stays
 **Ready `True`** and reports the full share in the existing `Degraded` condition
 with the same reason (added to the reason list when `Degraded` is already
-`True` for another cause, for example `VerdictsSuppressed,ExecTaskLimit`). Known limit (Audit): Ready returns to `True` 60 s after the
-last refusal, also while processes that started over the share still run
-unchecked. A Strict process refused at its container's own limit stays refused
+`True` for another cause, for example `VerdictsSuppressed,ExecTaskLimit`). An
+Audit binding with a TASK refusal stays **Ready `False`** with `ExecTaskLimit`
+past the 60 s window while processes that started over the share, or by a
+runtime exec, still run unchecked (IG `SharedBindingStatus.OverLimitHeld`, also
+when the refusal count is unreadable; carried as `ExecLimitLeak.OverLimitHeld`).
+The message then adds "N processes running unchecked (started over the limit or
+by a runtime exec)" (`OverLimitRunning`, summed over the held bindings), or
+"processes running unchecked (count unknown)" when IG could not count them
+(`OverLimitKnown` false); an unknown count is never shown as 0, and with some
+counts unknown it reads "at least N ...; count unknown on M binding(s)". Ready
+returns to `True` once IG reads none of them running after the window. Strict
+is unchanged: IG holds no Strict binding. A Strict process refused at its container's own limit stays refused
 until it exits, and its later refusals keep the reason active, also after the
 share has emptied (the use can then read "0 of 32"). The text names the lead container (namespace/pod/container)
 and its current use and share ("90 of 128" — the use may be below the share

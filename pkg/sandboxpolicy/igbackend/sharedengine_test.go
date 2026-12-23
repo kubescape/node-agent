@@ -251,6 +251,20 @@ func TestSharedInstanceExecLimitLeak(t *testing.T) {
 	}); got.Stalled {
 		t.Fatalf("refusals unknown must not assert a stall: %+v", got)
 	}
+	// An Audit binding held past its TASK limit stays TaskLimited also with
+	// unreadable refusal counts, and carries the running count and whether it
+	// is known.
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.OverLimitHeld, s.OverLimitRunning, s.OverLimitKnown = true, 13, true
+		s.TaskUsed, s.TaskLimit, s.Unreaped = 128, 128, 2
+	}); !got.TaskLimited || !got.OverLimitHeld || got.OverLimitRunning != 13 || !got.OverLimitKnown || got.Unreaped != 2 || got.Stalled {
+		t.Fatalf("over-limit hold with refusals unknown: %+v", got)
+	}
+	if got := leak(func(s *fullruntime.SharedBindingStatus) {
+		s.OverLimitHeld = true
+	}); !got.TaskLimited || !got.OverLimitHeld || got.OverLimitKnown {
+		t.Fatalf("over-limit hold with an unknown count: %+v", got)
+	}
 	// LeakState Checked reports SuspectedLeaks; NotDue reports nothing.
 	if got := leak(func(s *fullruntime.SharedBindingStatus) {
 		s.LeakState, s.SuspectedLeaks = fullruntime.SharedLeakChecked, 3

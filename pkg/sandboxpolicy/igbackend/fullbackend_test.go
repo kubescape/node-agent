@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -372,6 +373,33 @@ func TestFullBackendExecRootStatusOwnLimit(t *testing.T) {
 	}
 	if rep.TaskStrict.Count != 2 || rep.WorkAudit.Count != 1 {
 		t.Fatalf("a stalled binding counted as its own limit: task strict %+v work audit %+v", rep.TaskStrict, rep.WorkAudit)
+	}
+}
+
+// The Audit bindings held past their TASK limit are summed into TaskAudit: the
+// known counts add up, an unknown count is counted apart and never as 0. The
+// mapping runs through the shared instance, so a hold with unreadable refusal
+// counts still reaches the report.
+func TestFullBackendExecRootStatusOverLimit(t *testing.T) {
+	b := &FullBackend{records: map[identity]*fullRecord{}}
+	add := func(cgroup uint64, mut func(*fullruntime.SharedBindingStatus)) {
+		r := &fullRecord{binding: sandboxpolicy.Binding{Namespace: "ns", PodName: "p" + strconv.FormatUint(cgroup, 10), ContainerName: "c"}}
+		inst := &sharedInstance{session: &fakeSharedSession{route: 1, status: mut}}
+		r.committed.Store(&fullCommitted{policies: []types.UID{"a"}, instance: inst, audit: true})
+		b.records[identity{cgroup: cgroup}] = r
+	}
+	add(1, func(s *fullruntime.SharedBindingStatus) {
+		s.OverLimitHeld, s.OverLimitRunning, s.OverLimitKnown = true, 13, true
+		s.TaskUsed, s.TaskLimit = 40, 128
+	})
+	add(2, func(s *fullruntime.SharedBindingStatus) { s.OverLimitHeld, s.OverLimitRunning = true, 99 })
+	add(3, func(s *fullruntime.SharedBindingStatus) { s.RefusalsKnown, s.RefusedTaskActive = true, true })
+	rep, ok := b.ExecRootStatus("a")
+	if !ok {
+		t.Fatal("ok")
+	}
+	if rep.TaskAudit.Count != 3 || rep.TaskAudit.Held != 2 || rep.TaskAudit.Running != 13 || rep.TaskAudit.RunningUnknown != 1 {
+		t.Fatalf("task audit over-limit: %+v", rep.TaskAudit)
 	}
 }
 

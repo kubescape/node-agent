@@ -141,6 +141,14 @@ func (b *FullBackend) ExecRootStatus(uid types.UID) (sandboxpolicy.ExecRootRepor
 				agg = &report.TaskAudit
 			}
 			agg.Add(ll.TaskUsed, ll.TaskLimit, ll.Unreaped, name)
+			if ll.OverLimitHeld {
+				agg.Held++
+				if ll.OverLimitKnown {
+					agg.Running += ll.OverLimitRunning
+				} else {
+					agg.RunningUnknown++
+				}
+			}
 		}
 		if ll.WorkLimited {
 			agg := &report.WorkStrict
