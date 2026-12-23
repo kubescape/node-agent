@@ -85,10 +85,17 @@ type Redirect struct {
 	links []link.Link
 	// proxyLinks are the links on the gateway pod cgroups, by cgroup id, and
 	// proxyUnpinned those whose pin failed, by program, under proxyMu.
-	proxyMu            sync.Mutex
-	proxyLinks         map[uint64][]link.Link
-	proxyUnpinned      map[uint64]map[string]link.Link
-	pinDir, cgroupRoot string
+	proxyMu       sync.Mutex
+	proxyLinks    map[uint64][]link.Link
+	proxyUnpinned map[uint64]map[string]link.Link
+	// connectorLinks and connectorUnpinned are the same for the netns connector's guard.
+	connectorLinks    map[uint64][]link.Link
+	connectorUnpinned map[uint64]map[string]link.Link
+	// connectorGuardedAt is when the connector was last seen guarded (CLOCK_MONOTONIC ns, 0: never),
+	// also by an earlier process (the pinned mark); connectorSeenPinned: the mark is current.
+	connectorGuardedAt  atomic.Int64
+	connectorSeenPinned atomic.Bool
+	pinDir, cgroupRoot  string
 	// limitFailed: the last ReplaceProxyLimit did not write everything.
 	limitFailed atomic.Bool
 	// cfgMu orders the read-modify-writes of cfg.
@@ -158,6 +165,8 @@ func Load(opts Options) (*Redirect, error) {
 		return nil, fmt.Errorf("httpgateway: load collection: %w", err)
 	}
 	r := &Redirect{coll: coll, proxyLinks: map[uint64][]link.Link{}, pinDir: opts.PinDir, cgroupRoot: opts.CgroupRoot}
+	// The grace ends when it would have ended had this process not restarted.
+	r.connectorGuardedAt.Store(readConnectorSeen(opts.PinDir))
 	for name := range carried {
 		if err := replacePin(opts.PinDir, name, coll.Maps[name]); err != nil {
 			r.Close()
@@ -193,6 +202,10 @@ func Load(opts Options) (*Redirect, error) {
 		r.Close()
 		return nil, fmt.Errorf("httpgateway: adopt gateway pod links: %w", err)
 	}
+	if err := r.adoptConnectorLinks(); err != nil {
+		r.Close()
+		return nil, fmt.Errorf("httpgateway: adopt connector guard links: %w", err)
+	}
 	return r, nil
 }
 
@@ -204,12 +217,14 @@ func (r *Redirect) Close() {
 	}
 	r.links = nil
 	r.proxyMu.Lock()
-	for _, links := range r.proxyLinks {
-		for _, l := range links {
-			_ = l.Close()
+	for _, set := range []map[uint64][]link.Link{r.proxyLinks, r.connectorLinks} {
+		for _, links := range set {
+			for _, l := range links {
+				_ = l.Close()
+			}
 		}
 	}
-	r.proxyLinks, r.proxyUnpinned = nil, nil
+	r.proxyLinks, r.proxyUnpinned, r.connectorLinks, r.connectorUnpinned = nil, nil, nil, nil
 	r.proxyMu.Unlock()
 	if r.coll != nil {
 		r.coll.Close()
@@ -218,7 +233,9 @@ func (r *Redirect) Close() {
 }
 
 // Remove detaches the redirect and removes every pin under dir. A directory
-// that does not exist is not an error.
+// that does not exist is not an error. The netns connector's guard links of a
+// cgroup the kernel has not released stay pinned, with connector_cgroups: a
+// socket the connector handed out may still live, and needs its guard.
 func Remove(dir string) error {
 	var errs []error
 	for _, a := range attachments {
@@ -243,11 +260,34 @@ func Remove(dir string) error {
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
+	live := map[string]bool{}
 	for _, e := range entries {
+		if _, _, ok := parseCgroupLinkPin(e.Name(), connectorPinPrefix); ok && liveConnectorPin(filepath.Join(dir, e.Name())) {
+			live[e.Name()] = true
+		}
+	}
+	kept := len(live) > 0
+	for _, e := range entries {
+		if live[e.Name()] || kept && e.Name() == MapConnectorCgroups {
+			continue
+		}
 		errs = append(errs, os.Remove(filepath.Join(dir, e.Name())))
 	}
-	errs = append(errs, os.Remove(dir))
+	if !kept {
+		errs = append(errs, os.Remove(dir))
+	}
 	return errors.Join(errs...)
+}
+
+// liveConnectorPin reports whether a connector guard link pin may still guard a socket: its cgroup is
+// not released, or the link cannot be read (kept, to be safe).
+func liveConnectorPin(pin string) bool {
+	l, err := link.LoadPinnedLink(pin, nil)
+	if err != nil {
+		return true
+	}
+	defer func() { _ = l.Close() }()
+	return !cgroupsReleased([]link.Link{l})
 }
 
 // attachOne returns the program's link at the target cgroup (inode ino). A
@@ -709,7 +749,7 @@ func (r *Redirect) Binding(cgroup uint64) (Binding, bool, error) {
 		}
 		return Binding{}, false, err
 	}
-	b, err := decodeBinding(value[:])
+	b, err := DecodeBinding(value[:])
 	return b, err == nil, err
 }
 
@@ -755,7 +795,7 @@ func (r *Redirect) Bindings() (map[uint64]Binding, error) {
 	var value [BindingValueSize]byte
 	it := r.coll.Maps[MapBindings].Iterate()
 	for it.Next(&cgroup, &value) {
-		b, err := decodeBinding(value[:])
+		b, err := DecodeBinding(value[:])
 		if err != nil {
 			return nil, err
 		}
@@ -775,7 +815,7 @@ func (r *Redirect) Conns() (map[ConnKey]Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		c, err := decodeConn(value[:])
+		c, err := DecodeConn(value[:])
 		if err != nil {
 			return nil, err
 		}

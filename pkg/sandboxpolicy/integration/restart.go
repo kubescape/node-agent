@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/host"
@@ -42,11 +44,35 @@ func RestartPinRoot() string {
 // RemoveRestartPins removes every pinned enforcement set. Call it when the
 // sandbox policy feature is off, so a previous run's sets do not stay.
 func RemoveRestartPins() error {
-	root := RestartPinRoot()
+	root := restartPinRoot()
 	if root == "" {
 		return nil
 	}
-	return igbackend.RemoveRestartPins(root)
+	return removePinRoot(root)
+}
+
+// restartPinRoot is RestartPinRoot (replaced in tests).
+var restartPinRoot = RestartPinRoot
+
+// removePinRoot removes what is pinned under root: the sections' sets and state
+// map pins, the gateway redirect's pins through removeGatewayPins (which keeps a
+// netns connector guard while a socket it protects may live), and anything else.
+// root itself goes once empty.
+func removePinRoot(root string) error {
+	errs := []error{removeGatewayPins(root), removeSectionPins(root, liftedSections...)}
+	entries, err := os.ReadDir(root)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		errs = append(errs, err)
+	}
+	for _, e := range entries {
+		if e.Name() != gatewayPinDir {
+			errs = append(errs, os.RemoveAll(filepath.Join(root, e.Name())))
+		}
+	}
+	if err := os.Remove(root); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // removeRestartPins is RemoveRestartPins (replaced in tests).

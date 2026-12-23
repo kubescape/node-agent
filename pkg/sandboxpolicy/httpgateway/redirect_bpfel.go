@@ -19,6 +19,7 @@ const (
 	redirectMapBindings         = "bindings"
 	redirectMapBypass           = "bypass"
 	redirectMapCfg              = "cfg"
+	redirectMapConnectorCgroups = "connector_cgroups"
 	redirectMapConns            = "conns"
 	redirectMapPassive          = "passive"
 	redirectMapPending          = "pending"
@@ -27,6 +28,12 @@ const (
 	redirectMapProxyStats       = "proxy_stats"
 	redirectMapSkip             = "skip"
 	redirectMapStats            = "stats"
+	redirectProgGuardBind4      = "guard_bind4"
+	redirectProgGuardBind6      = "guard_bind6"
+	redirectProgGuardConnect4   = "guard_connect4"
+	redirectProgGuardConnect6   = "guard_connect6"
+	redirectProgGuardIngress    = "guard_ingress"
+	redirectProgGuardSockopt    = "guard_sockopt"
 	redirectProgGwConnect4      = "gw_connect4"
 	redirectProgGwConnect6      = "gw_connect6"
 	redirectProgGwSendmsg4      = "gw_sendmsg4"
@@ -37,6 +44,7 @@ const (
 	redirectProgProxyGetsockopt = "proxy_getsockopt"
 	redirectProgProxySendmsg4   = "proxy_sendmsg4"
 	redirectProgProxySendmsg6   = "proxy_sendmsg6"
+	redirectProgProxySockopt    = "proxy_sockopt"
 )
 
 // loadRedirect returns the embedded CollectionSpec for redirect.
@@ -81,6 +89,12 @@ type redirectSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type redirectProgramSpecs struct {
+	GuardBind4      *ebpf.ProgramSpec `ebpf:"guard_bind4"`
+	GuardBind6      *ebpf.ProgramSpec `ebpf:"guard_bind6"`
+	GuardConnect4   *ebpf.ProgramSpec `ebpf:"guard_connect4"`
+	GuardConnect6   *ebpf.ProgramSpec `ebpf:"guard_connect6"`
+	GuardIngress    *ebpf.ProgramSpec `ebpf:"guard_ingress"`
+	GuardSockopt    *ebpf.ProgramSpec `ebpf:"guard_sockopt"`
 	GwConnect4      *ebpf.ProgramSpec `ebpf:"gw_connect4"`
 	GwConnect6      *ebpf.ProgramSpec `ebpf:"gw_connect6"`
 	GwSendmsg4      *ebpf.ProgramSpec `ebpf:"gw_sendmsg4"`
@@ -91,23 +105,25 @@ type redirectProgramSpecs struct {
 	ProxyGetsockopt *ebpf.ProgramSpec `ebpf:"proxy_getsockopt"`
 	ProxySendmsg4   *ebpf.ProgramSpec `ebpf:"proxy_sendmsg4"`
 	ProxySendmsg6   *ebpf.ProgramSpec `ebpf:"proxy_sendmsg6"`
+	ProxySockopt    *ebpf.ProgramSpec `ebpf:"proxy_sockopt"`
 }
 
 // redirectMapSpecs contains maps before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type redirectMapSpecs struct {
-	Bindings   *ebpf.MapSpec `ebpf:"bindings"`
-	Bypass     *ebpf.MapSpec `ebpf:"bypass"`
-	Cfg        *ebpf.MapSpec `ebpf:"cfg"`
-	Conns      *ebpf.MapSpec `ebpf:"conns"`
-	Passive    *ebpf.MapSpec `ebpf:"passive"`
-	Pending    *ebpf.MapSpec `ebpf:"pending"`
-	ProxyAllow *ebpf.MapSpec `ebpf:"proxy_allow"`
-	ProxyDeny  *ebpf.MapSpec `ebpf:"proxy_deny"`
-	ProxyStats *ebpf.MapSpec `ebpf:"proxy_stats"`
-	Skip       *ebpf.MapSpec `ebpf:"skip"`
-	Stats      *ebpf.MapSpec `ebpf:"stats"`
+	Bindings         *ebpf.MapSpec `ebpf:"bindings"`
+	Bypass           *ebpf.MapSpec `ebpf:"bypass"`
+	Cfg              *ebpf.MapSpec `ebpf:"cfg"`
+	ConnectorCgroups *ebpf.MapSpec `ebpf:"connector_cgroups"`
+	Conns            *ebpf.MapSpec `ebpf:"conns"`
+	Passive          *ebpf.MapSpec `ebpf:"passive"`
+	Pending          *ebpf.MapSpec `ebpf:"pending"`
+	ProxyAllow       *ebpf.MapSpec `ebpf:"proxy_allow"`
+	ProxyDeny        *ebpf.MapSpec `ebpf:"proxy_deny"`
+	ProxyStats       *ebpf.MapSpec `ebpf:"proxy_stats"`
+	Skip             *ebpf.MapSpec `ebpf:"skip"`
+	Stats            *ebpf.MapSpec `ebpf:"stats"`
 }
 
 // redirectVariableSpecs contains global variables before they are loaded into the kernel.
@@ -136,17 +152,18 @@ func (o *redirectObjects) Close() error {
 //
 // It can be passed to loadRedirectObjects or ebpf.CollectionSpec.LoadAndAssign.
 type redirectMaps struct {
-	Bindings   *ebpf.Map `ebpf:"bindings"`
-	Bypass     *ebpf.Map `ebpf:"bypass"`
-	Cfg        *ebpf.Map `ebpf:"cfg"`
-	Conns      *ebpf.Map `ebpf:"conns"`
-	Passive    *ebpf.Map `ebpf:"passive"`
-	Pending    *ebpf.Map `ebpf:"pending"`
-	ProxyAllow *ebpf.Map `ebpf:"proxy_allow"`
-	ProxyDeny  *ebpf.Map `ebpf:"proxy_deny"`
-	ProxyStats *ebpf.Map `ebpf:"proxy_stats"`
-	Skip       *ebpf.Map `ebpf:"skip"`
-	Stats      *ebpf.Map `ebpf:"stats"`
+	Bindings         *ebpf.Map `ebpf:"bindings"`
+	Bypass           *ebpf.Map `ebpf:"bypass"`
+	Cfg              *ebpf.Map `ebpf:"cfg"`
+	ConnectorCgroups *ebpf.Map `ebpf:"connector_cgroups"`
+	Conns            *ebpf.Map `ebpf:"conns"`
+	Passive          *ebpf.Map `ebpf:"passive"`
+	Pending          *ebpf.Map `ebpf:"pending"`
+	ProxyAllow       *ebpf.Map `ebpf:"proxy_allow"`
+	ProxyDeny        *ebpf.Map `ebpf:"proxy_deny"`
+	ProxyStats       *ebpf.Map `ebpf:"proxy_stats"`
+	Skip             *ebpf.Map `ebpf:"skip"`
+	Stats            *ebpf.Map `ebpf:"stats"`
 }
 
 func (m *redirectMaps) Close() error {
@@ -154,6 +171,7 @@ func (m *redirectMaps) Close() error {
 		m.Bindings,
 		m.Bypass,
 		m.Cfg,
+		m.ConnectorCgroups,
 		m.Conns,
 		m.Passive,
 		m.Pending,
@@ -175,6 +193,12 @@ type redirectVariables struct {
 //
 // It can be passed to loadRedirectObjects or ebpf.CollectionSpec.LoadAndAssign.
 type redirectPrograms struct {
+	GuardBind4      *ebpf.Program `ebpf:"guard_bind4"`
+	GuardBind6      *ebpf.Program `ebpf:"guard_bind6"`
+	GuardConnect4   *ebpf.Program `ebpf:"guard_connect4"`
+	GuardConnect6   *ebpf.Program `ebpf:"guard_connect6"`
+	GuardIngress    *ebpf.Program `ebpf:"guard_ingress"`
+	GuardSockopt    *ebpf.Program `ebpf:"guard_sockopt"`
 	GwConnect4      *ebpf.Program `ebpf:"gw_connect4"`
 	GwConnect6      *ebpf.Program `ebpf:"gw_connect6"`
 	GwSendmsg4      *ebpf.Program `ebpf:"gw_sendmsg4"`
@@ -185,10 +209,17 @@ type redirectPrograms struct {
 	ProxyGetsockopt *ebpf.Program `ebpf:"proxy_getsockopt"`
 	ProxySendmsg4   *ebpf.Program `ebpf:"proxy_sendmsg4"`
 	ProxySendmsg6   *ebpf.Program `ebpf:"proxy_sendmsg6"`
+	ProxySockopt    *ebpf.Program `ebpf:"proxy_sockopt"`
 }
 
 func (p *redirectPrograms) Close() error {
 	return _RedirectClose(
+		p.GuardBind4,
+		p.GuardBind6,
+		p.GuardConnect4,
+		p.GuardConnect6,
+		p.GuardIngress,
+		p.GuardSockopt,
 		p.GwConnect4,
 		p.GwConnect6,
 		p.GwSendmsg4,
@@ -199,6 +230,7 @@ func (p *redirectPrograms) Close() error {
 		p.ProxyGetsockopt,
 		p.ProxySendmsg4,
 		p.ProxySendmsg6,
+		p.ProxySockopt,
 	)
 }
 

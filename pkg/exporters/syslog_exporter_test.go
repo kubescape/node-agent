@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/mcuadros/go-syslog.v2"
+	"k8s.io/utils/ptr"
 )
 
 func setupServer() *syslog.Server {
@@ -242,6 +243,59 @@ func serveSyslogFrames(t *testing.T, ln net.Listener, out chan<- string) func() 
 	}
 	t.Cleanup(stop)
 	return stop
+}
+
+func TestSyslogExporter_NamesThatAreNoValidAppName(t *testing.T) {
+	receiver, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer receiver.Close()
+	t.Setenv("SYSLOG_PROTOCOL", "udp")
+	exporter := InitSyslogExporter(receiver.LocalAddr().String())
+	require.NotNil(t, exporter)
+
+	// Kubernetes allows 63 characters in a container name, APP-NAME only 48.
+	longName := strings.Repeat("a", 63)
+	for _, tc := range []struct {
+		name string
+		send func()
+		want []string
+	}{
+		{
+			name: "rule alert, long container name",
+			send: func() {
+				exporter.SendRuleAlert(&types.GenericRuleFailure{
+					RuntimeAlertK8sDetails: armotypes.RuntimeAlertK8sDetails{ContainerName: longName},
+				})
+			},
+			want: []string{" " + longName[:48] + " ", `container_name="` + longName + `"`},
+		},
+		{
+			name: "malware alert, long container name",
+			send: func() {
+				exporter.SendMalwareAlert(&mmtypes.GenericMalwareResult{TriggerEvent: &utils.StructEvent{Container: longName}})
+			},
+			want: []string{" " + longName[:48] + " ", `container_name="` + longName + `"`},
+		},
+		{
+			name: "file alert, space in the process name",
+			send: func() {
+				exporter.SendFimAlerts([]hostfimsensor.FimEvent{&hostfimsensor.FimEventImpl{Path: "/etc/passwd", ProcessName: "tmux: server"}})
+			},
+			want: []string{" tmux:_server ", `process_name="tmux: server"`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.send()
+
+			require.NoError(t, receiver.SetReadDeadline(time.Now().Add(2*time.Second)))
+			buf := make([]byte, 64*1024)
+			n, _, err := receiver.ReadFrom(buf)
+			require.NoError(t, err, "alert was not sent")
+			for _, want := range tc.want {
+				assert.Contains(t, string(buf[:n]), want)
+			}
+		})
+	}
 }
 
 func TestSyslogExporter_ReconnectsTCP(t *testing.T) {
@@ -530,4 +584,35 @@ func TestSyslogExporter_NonUTF8Path(t *testing.T) {
 
 	assert.Contains(t, received[2], `path="/etc/passwd"`)
 	assert.Contains(t, received[2], `path_encoding="utf-8"`)
+}
+
+func TestSyslogExporter_RuleAlertIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		uid, gid         *uint32
+		wantUID, wantGID string
+	}{
+		{name: "values", uid: ptr.To(uint32(1000)), gid: ptr.To(uint32(3000)), wantUID: `uid="1000"`, wantGID: `gid="3000"`},
+		{name: "missing", wantUID: `uid="0"`, wantGID: `gid="0"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			receiver, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer receiver.Close()
+			t.Setenv("SYSLOG_PROTOCOL", "udp")
+			exporter := InitSyslogExporter(receiver.LocalAddr().String())
+			require.NotNil(t, exporter)
+
+			exporter.SendRuleAlert(&types.GenericRuleFailure{
+				RuntimeProcessDetails: armotypes.ProcessTree{ProcessTree: armotypes.Process{Uid: tc.uid, Gid: tc.gid}},
+			})
+
+			require.NoError(t, receiver.SetReadDeadline(time.Now().Add(2*time.Second)))
+			buf := make([]byte, 64*1024)
+			n, _, err := receiver.ReadFrom(buf)
+			require.NoError(t, err)
+			assert.Contains(t, string(buf[:n]), " "+tc.wantUID)
+			assert.Contains(t, string(buf[:n]), " "+tc.wantGID)
+		})
+	}
 }
