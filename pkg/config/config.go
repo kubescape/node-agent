@@ -437,6 +437,43 @@ func positiveSelector(s string) bool {
 	return false
 }
 
+// envOnlyKeys are the options without a default. viper does not know them when the
+// file omits them, and Unmarshal then skips their environment variable.
+var envOnlyKeys = []string{
+	"applicationProfileServiceEnabled",
+	"dBpf",
+	"dCapSys",
+	"dDns",
+	"dExec",
+	"dExit",
+	"dFork",
+	"dHardlink",
+	"dHttp",
+	"dIouring",
+	"dKmod",
+	"dNetwork",
+	"dOpen",
+	"dPtrace",
+	"dRandomx",
+	"dSeccomp",
+	"dSsh",
+	"dSymlink",
+	"dTop",
+	"dUnshare",
+	"excludeJsonPaths",
+	"excludeNamespaces",
+	"httpDetectionEnabled",
+	"includeNamespaces",
+	"malwareDetectionEnabled",
+	"networkServiceEnabled",
+	"nodeProfileServiceEnabled",
+	"prometheusExporterEnabled",
+	"runtimeDetectionEnabled",
+	"sbomGenerationEnabled",
+	"seccompServiceEnabled",
+	"storageRPCBudget",
+}
+
 // LoadConfig reads configuration from file or environment variables.
 func LoadConfig(path string) (Config, error) {
 	return LoadConfigOptional(path, true)
@@ -612,6 +649,11 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("hostSensorExcludedSensors", []string{})
 
 	viper.AutomaticEnv()
+	for _, key := range envOnlyKeys {
+		if err := viper.BindEnv(key); err != nil {
+			return Config{}, fmt.Errorf("binding %s to the environment: %w", key, err)
+		}
+	}
 
 	if err := viper.ReadInConfig(); err != nil {
 		var notFound viper.ConfigFileNotFoundError
