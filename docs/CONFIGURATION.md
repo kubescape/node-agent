@@ -462,7 +462,7 @@ Prevents alert fatigue by limiting how often the same rule fires:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `fim::backendConfig::backendType` | string | `fanotify` | FIM backend type |
+| `fim::backendConfig::backendType` | string | `fanotify` | FIM backend type: `fanotify` or `periodic`. When fanotify cannot be used, the periodic backend is used instead |
 | `fim::batchConfig::maxBatchSize` | int | `1000` | Max events per batch |
 | `fim::batchConfig::batchTimeout` | duration | `1m` | Batch flush timeout |
 | `fim::dedupConfig::dedupEnabled` | bool | `true` | Enable deduplication |

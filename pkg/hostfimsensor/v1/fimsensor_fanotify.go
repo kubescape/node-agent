@@ -64,10 +64,15 @@ func NewHostFimSensorFanotifyWithConfig(hostPath string, pathConfigs []HostFimPa
 	}
 }
 
-func (h *HostFimSensorFanotify) Start() error {
+func (h *HostFimSensorFanotify) Start() (err error) {
 	if h.running {
 		return fmt.Errorf("host FIM sensor is already running")
 	}
+	defer func() {
+		if err != nil && h.batchCollector != nil {
+			h.batchCollector.stop()
+		}
+	}()
 
 	// Initialize batch collector
 	h.batchCollector = newBatchCollector(h.exporter, h.batchConfig.MaxBatchSize, h.batchConfig.BatchTimeout)
