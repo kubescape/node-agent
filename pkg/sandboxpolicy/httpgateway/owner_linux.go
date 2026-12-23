@@ -4,26 +4,33 @@
 package httpgateway
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 // tcpListeners lists the TCP sockets listening in the calling thread's network namespace, each with the cgroup of
-// the task that made it.
-func tcpListeners() ([]listener, error) {
+// the task that made it. ctx's deadline bounds the dumps.
+func tcpListeners(ctx context.Context) ([]listener, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_SOCK_DIAG)
 	if err != nil {
 		return nil, fmt.Errorf("httpgateway: socket diagnostics: %w", err)
 	}
 	defer func() { _ = unix.Close(fd) }()
-	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 2}); err != nil {
-		return nil, fmt.Errorf("httpgateway: socket diagnostics: %w", err)
+	recv := func(buf []byte, timeout time.Duration) (int, error) {
+		tv := unix.NsecToTimeval(max(timeout, time.Microsecond).Nanoseconds()) // a zero timeout would block forever
+		if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+			return 0, err
+		}
+		n, _, err := unix.Recvfrom(fd, buf, 0)
+		return n, err
 	}
 	var out []listener
 	for i, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
@@ -39,28 +46,13 @@ func tcpListeners() ([]listener, error) {
 		if err := unix.Sendto(fd, req, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
 			return nil, fmt.Errorf("httpgateway: socket diagnostics: %w", err)
 		}
-		got, err := readDiagDump(fd, seq)
+		got, err := readDiagDump(ctx, recv, seq)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, got...)
 	}
 	return out, nil
-}
-
-func readDiagDump(fd int, seq uint32) ([]listener, error) {
-	buf := make([]byte, 1<<16)
-	var out []listener
-	for {
-		n, _, err := unix.Recvfrom(fd, buf, 0)
-		if err != nil {
-			return nil, fmt.Errorf("httpgateway: socket diagnostics: %w", err)
-		}
-		var done bool
-		if out, done, err = parseDiagBatch(buf[:n], seq, out); err != nil || done {
-			return out, err
-		}
-	}
 }
 
 // cgroupTree returns the id of the cgroup at rel (under the cgroup root) and of every cgroup below it.
@@ -99,8 +91,8 @@ func (r *Redirect) cgroupTree(rel string) (map[uint64]bool, error) {
 
 // podOwnsPair checks that the pair's sockets were made in the cgroup of gateway pod uid, as the last refresh listed
 // it: a host-network process that took the free pair cannot claim a pod's UID. Another listed gateway pod may share a
-// port (the shared-port upgrade).
-func (m *Manager) podOwnsPair(p PortPair, uid string) error {
+// port (the shared-port upgrade), and so may a terminating one still limited. ctx bounds the check.
+func (m *Manager) podOwnsPair(ctx context.Context, p PortPair, uid string) error {
 	state := m.proxyState.Load()
 	if state == nil {
 		return errors.New("no refresh has listed the gateway pods yet")
@@ -114,9 +106,9 @@ func (m *Manager) podOwnsPair(p PortPair, uid string) error {
 		return err
 	}
 	gateways := map[uint64]bool{}
-	for _, other := range state.pods {
-		if other == path {
-			continue
+	for _, other := range gatewayPeers(state.pods, state.terminating, path) {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		tree, err := m.redirect.cgroupTree(other)
 		if err != nil {
@@ -126,9 +118,9 @@ func (m *Manager) podOwnsPair(p PortPair, uid string) error {
 	}
 	var all []listener
 	if m.opts.HostNetNS != "" {
-		all, err = inNetNS(m.opts.HostNetNS, tcpListeners)
+		all, err = inNetNS(m.opts.HostNetNS, func() ([]listener, error) { return tcpListeners(ctx) })
 	} else {
-		all, err = tcpListeners()
+		all, err = tcpListeners(ctx)
 	}
 	if err != nil {
 		return err

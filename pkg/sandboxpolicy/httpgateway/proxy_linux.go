@@ -531,9 +531,10 @@ func (r *Redirect) ProxyAttached(paths []string) bool {
 // proxyState is what the last refreshProxy found: the gateway pods' cgroups,
 // and whether the limit was written and attached with nothing not ready.
 type proxyState struct {
-	cgroups []string
-	pods    map[string]string
-	ready   bool
+	cgroups     []string
+	pods        map[string]string
+	terminating []string
+	ready       bool
 }
 
 // refreshProxy writes the limit, then attaches it; an error from Proxy keeps everything as it is.
@@ -544,7 +545,7 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("httpgateway: gateway pods (their limit stays as it is): %w", err)
 	}
-	state.cgroups, state.pods = spec.Cgroups, spec.Pods
+	state.cgroups, state.pods, state.terminating = spec.Cgroups, spec.Pods, spec.Terminating
 	if err := m.redirect.ReplaceProxyLimit(spec); err != nil {
 		return err // a limit not fully written is not attached to new cgroups
 	}

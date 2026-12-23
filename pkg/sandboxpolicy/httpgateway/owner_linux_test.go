@@ -5,6 +5,7 @@ package httpgateway
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -128,38 +129,44 @@ func testCgroups(t *testing.T, rels ...string) map[string]string {
 // The standby pair is bound to the pod it claims: every socket listening on its two ports must come from that pod's
 // cgroup or one below it. A process in another cgroup answering on the pair, claiming the pod's UID, is refused.
 func TestPodOwnsPair(t *testing.T) {
-	cg := testCgroups(t, "pod", "pod/ctr", "other", "other/ctr", "rogue")
+	cg := testCgroups(t, "pod", "pod/ctr", "other", "other/ctr", "old", "old/ctr", "rogue")
 	m := &Manager{redirect: &Redirect{cgroupRoot: testCgroupRoot}}
-	m.proxyState.Store(&proxyState{ready: true, pods: map[string]string{"uid-pod": rel(cg["pod"]), "uid-gw": rel(cg["other"])}})
+	m.proxyState.Store(&proxyState{ready: true, pods: map[string]string{"uid-pod": rel(cg["pod"]), "uid-gw": rel(cg["other"])}, terminating: []string{rel(cg["old"])}})
 	lo, lo2 := netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")
 	pair := PortPair{Listener: 18481, Health: 18482}
 	health := netip.AddrPortFrom(lo, pair.Health).String()
 	listener := netip.AddrPortFrom(lo, pair.Listener)
 
-	if err := m.podOwnsPair(pair, "uid-pod"); err == nil || !strings.Contains(err.Error(), "no socket of the pod listens") {
+	if err := m.podOwnsPair(context.Background(), pair, "uid-pod"); err == nil || !strings.Contains(err.Error(), "no socket of the pod listens") {
 		t.Fatalf("an empty pair: %v", err)
 	}
 	stop := startGatewayPod(t, cg["rogue"], listener, health, "uid-pod")
-	if err := m.podOwnsPair(pair, "uid-pod"); err == nil || !strings.Contains(err.Error(), "outside the gateway pods") {
+	if err := m.podOwnsPair(context.Background(), pair, "uid-pod"); err == nil || !strings.Contains(err.Error(), "outside the gateway pods") {
 		t.Fatalf("a process in another cgroup claiming the pod: %v", err)
 	}
 	stop()
 	startGatewayPod(t, cg["pod/ctr"], listener, health, "uid-pod")
-	if err := m.podOwnsPair(pair, "uid-pod"); err != nil {
+	if err := m.podOwnsPair(context.Background(), pair, "uid-pod"); err != nil {
 		t.Fatalf("the pod's own container: %v", err)
 	}
-	if err := m.podOwnsPair(pair, "uid-unknown"); err == nil {
+	if err := m.podOwnsPair(context.Background(), pair, "uid-unknown"); err == nil {
 		t.Fatal("a UID no refresh lists was accepted")
 	}
 	// Another listed gateway pod on the same port (the shared-port upgrade) is not a stranger.
 	stopOther := startGatewayPod(t, cg["other/ctr"], netip.AddrPortFrom(lo2, pair.Listener), "-", "")
-	if err := m.podOwnsPair(pair, "uid-pod"); err != nil {
+	if err := m.podOwnsPair(context.Background(), pair, "uid-pod"); err != nil {
 		t.Fatalf("another gateway pod on the port: %v", err)
 	}
 	stopOther()
+	// A terminating gateway pod, still limited, draining on the port.
+	stopOld := startGatewayPod(t, cg["old/ctr"], netip.AddrPortFrom(lo2, pair.Listener), "-", "")
+	if err := m.podOwnsPair(context.Background(), pair, "uid-pod"); err != nil {
+		t.Fatalf("a terminating gateway pod on the port: %v", err)
+	}
+	stopOld()
 	// A second listener on the port, on another address, from outside the pod.
 	startGatewayPod(t, cg["rogue"], netip.AddrPortFrom(lo2, pair.Listener), "-", "")
-	if err := m.podOwnsPair(pair, "uid-pod"); err == nil || !strings.Contains(err.Error(), "outside the gateway pods") {
+	if err := m.podOwnsPair(context.Background(), pair, "uid-pod"); err == nil || !strings.Contains(err.Error(), "outside the gateway pods") {
 		t.Fatalf("another listener on the pair's port: %v", err)
 	}
 }

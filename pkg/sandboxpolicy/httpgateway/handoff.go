@@ -81,7 +81,7 @@ type handoffProber struct {
 	// among them (nil: always).
 	limited func(standby Health) bool
 	// owns checks that the sockets on the standby pair are the claimed pod's (nil: not checked).
-	owns func(standby PortPair, podUID string) error
+	owns func(ctx context.Context, standby PortPair, podUID string) error
 	// returning: the handoff is off and the redirect still uses the pair it left (B). It moves back to A once A is
 	// healthy and limited, whatever its start time, and never away from A.
 	returning  bool
@@ -136,7 +136,7 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 		// may not be the next one's. The certificate validity stays.
 		p.haveStart = false
 	}
-	if p.shouldFlip(active, standby) {
+	if p.shouldFlip(ctx, active, standby) {
 		if err := p.set(next.Listener, next.Health, cur.Listener); err != nil {
 			p.reportf("gateway handoff to port %d: %w", next.Listener, err)
 		} else {
@@ -156,7 +156,7 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 // that pod is down, every gateway pod, the standby among them, is limited, and the standby pair's sockets are its own.
 // Returning, only the move back to A, and with no start time needed: the gateway of the shared-port upgrade reports
 // none (its UID it does report).
-func (p *handoffProber) shouldFlip(active, standby Health) bool {
+func (p *handoffProber) shouldFlip(ctx context.Context, active, standby Health) bool {
 	now := p.now()
 	if p.returning && p.active == p.h.A.Listener {
 		return false
@@ -196,7 +196,7 @@ func (p *handoffProber) shouldFlip(active, standby Health) bool {
 	}
 	if p.owns != nil {
 		next := p.h.other(p.active)
-		if err := p.owns(next, standby.PodUID); err != nil {
+		if err := p.owns(ctx, next, standby.PodUID); err != nil {
 			// Once per claimed UID while the refusal lasts: a new start time on each round is the same claim.
 			if !p.refusing || p.refused != standby.PodUID {
 				p.refusing, p.refused = true, standby.PodUID
@@ -213,6 +213,22 @@ func (p *handoffProber) shouldFlip(active, standby Health) bool {
 type listener struct {
 	port   uint16
 	cgroup uint64
+}
+
+// gatewayPeers lists the other gateway pods' cgroups, terminating ones included, that may share the pair's ports.
+func gatewayPeers(pods map[string]string, terminating []string, own string) []string {
+	var out []string
+	for _, p := range pods {
+		if p != own {
+			out = append(out, p)
+		}
+	}
+	for _, p := range terminating {
+		if p != own {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // checkListeners requires a listener of pod on each of ports, and every listener on them in pod or in another gateway

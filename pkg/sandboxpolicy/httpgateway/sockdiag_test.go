@@ -4,12 +4,14 @@
 package httpgateway
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // nlmsg is one netlink message: header then data, padded to 4 bytes.
@@ -39,6 +41,12 @@ func diagMsg(port uint16, cgroup uint64) []byte {
 	return b
 }
 
+// intr sets NLM_F_DUMP_INTR on msg.
+func intr(msg []byte) []byte {
+	binary.NativeEndian.PutUint16(msg[6:], nlmFDumpIntr)
+	return msg
+}
+
 func errno(e syscall.Errno) []byte { return binary.NativeEndian.AppendUint32(nil, uint32(-int32(e))) }
 
 func TestParseDiagBatch(t *testing.T) {
@@ -60,6 +68,10 @@ func TestParseDiagBatch(t *testing.T) {
 		{"NLMSG_ERROR", nlmsg(nlmsgError, 7, errno(syscall.EPERM)), nil, false, syscall.EPERM, "unavailable"},
 		{"no cgroup attribute", nlmsg(sockDiagByFamily, 7, diagMsg(18445, 0)), nil, false, 0, "does not report a socket's cgroup"},
 		{"a truncated message", nlmsg(sockDiagByFamily, 7, diagMsg(18445, 41))[:40], nil, false, 0, "byte message"},
+		// The table changed during the dump: the listeners may be partial, even with a zero-status NLMSG_DONE.
+		{"an interrupted dump", slices.Concat(listeners, intr(nlmsg(nlmsgDone, 7, errno(0)))), nil, false, 0, "interrupted"},
+		{"an interrupted listener", slices.Concat(intr(nlmsg(sockDiagByFamily, 7, diagMsg(18445, 41))), nlmsg(nlmsgDone, 7, errno(0))), nil, false, 0, "interrupted"},
+		{"a short trailing fragment", slices.Concat(listeners, make([]byte, 8)), nil, false, 0, "8 trailing bytes"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got, done, err := parseDiagBatch(c.b, 7, nil)
@@ -73,5 +85,45 @@ func TestParseDiagBatch(t *testing.T) {
 				t.Fatalf("got %v done %v err %v, want %v done %v", got, done, err, c.want, c.done)
 			}
 		})
+	}
+}
+
+// The round's deadline bounds the whole dump, not one receive: a dump that keeps going stops at the deadline, and no
+// receive waits past it.
+func TestReadDiagDumpDeadline(t *testing.T) {
+	batch := nlmsg(sockDiagByFamily, 1, diagMsg(18445, 41))
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	calls := 0
+	_, err := readDiagDump(ctx, func(buf []byte, timeout time.Duration) (int, error) {
+		if calls++; calls > 100 {
+			return 0, errors.New("the dump ran past the deadline")
+		}
+		if time.Now().Add(timeout).After(deadline.Add(time.Millisecond)) {
+			t.Errorf("a receive may wait %v, past the deadline", timeout)
+		}
+		time.Sleep(10 * time.Millisecond)
+		return copy(buf, batch), nil
+	}, 1)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err %v, want the deadline", err)
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	cancel()
+	if _, err := readDiagDump(ctx, func([]byte, time.Duration) (int, error) { return 0, errors.New("received") }, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled round: %v", err)
+	}
+}
+
+// Without a deadline a receive waits at most maxDiagRecv.
+func TestReadDiagDumpNoDeadline(t *testing.T) {
+	done := nlmsg(nlmsgDone, 1, errno(0))
+	var got time.Duration
+	if _, err := readDiagDump(context.Background(), func(buf []byte, timeout time.Duration) (int, error) {
+		got = timeout
+		return copy(buf, done), nil
+	}, 1); err != nil || got != maxDiagRecv {
+		t.Fatalf("err %v, timeout %v", err, got)
 	}
 }

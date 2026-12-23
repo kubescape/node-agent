@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -250,7 +251,7 @@ func TestHandoffRefusesAStandbyNotBoundToItsPod(t *testing.T) {
 			f := newHandoffFixture(t)
 			var asked []string
 			if checked {
-				f.p.owns = func(p PortPair, uid string) error {
+				f.p.owns = func(_ context.Context, p PortPair, uid string) error {
 					asked = append(asked, fmt.Sprintf("%d/%d %s", p.Listener, p.Health, uid))
 					return errors.New("a socket listening on port 18445 belongs to cgroup 7, outside the gateway pods")
 				}
@@ -781,5 +782,37 @@ func TestHandoffWaitsOnATimeoutButNotOnARefusal(t *testing.T) {
 	f.probe(time.Second)
 	if len(f.sets) != 2 || f.sets[1] != pairA.Listener {
 		t.Fatalf("a refusing pod kept the redirect: %v", f.sets)
+	}
+}
+
+// A terminating gateway pod still limited may share the pair's ports (the shared-port upgrade); the pod itself is not
+// its own peer.
+func TestGatewayPeers(t *testing.T) {
+	got := gatewayPeers(map[string]string{"uid-a": "pods/a", "uid-b": "pods/b"}, []string{"pods/old", "pods/a"}, "pods/a")
+	slices.Sort(got)
+	if want := []string{"pods/b", "pods/old"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+// The ownership check gets the round's context, so the round's deadline bounds it.
+func TestHandoffOwnershipCheckGetsTheRoundDeadline(t *testing.T) {
+	f := newHandoffFixture(t)
+	var deadlines []time.Time
+	f.p.owns = func(ctx context.Context, _ PortPair, _ string) error {
+		d, _ := ctx.Deadline()
+		deadlines = append(deadlines, d)
+		return errors.New("refused")
+	}
+	*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+	*f.b = servingHealth(f.now, f.now)
+	f.probe(0)
+	f.now = f.now.Add(30 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	want, _ := ctx.Deadline()
+	f.p.Probe(ctx)
+	if len(deadlines) == 0 || !deadlines[len(deadlines)-1].Equal(want) {
+		t.Fatalf("deadlines %v, want %v", deadlines, want)
 	}
 }

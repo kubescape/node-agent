@@ -288,7 +288,7 @@ func (m *Manager) handoffProber(ctx context.Context) *handoffProber {
 	for _, p := range []PortPair{o.Handoff.A, o.Handoff.B} {
 		probers[p] = HTTPProber{Base: "http://" + netip.AddrPortFrom(o.Gateway.Addr(), p.Health).String(), Client: client}
 	}
-	var owns func(PortPair, string) error
+	var owns func(context.Context, PortPair, string) error
 	if o.Proxy != nil {
 		owns = m.podOwnsPair
 	}
