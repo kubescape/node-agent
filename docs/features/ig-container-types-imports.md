@@ -6,6 +6,8 @@ scope: repo
 related_code:
   - pkg/importboundary/linkdeps/linkdeps_test.go
   - pkg/importboundary/importboundary_test.go
+  - pkg/importboundary/ownerref/typesonly/typesonly_test.go
+  - pkg/importboundary/ownerref/withcollection/withcollection_test.go
   - .github/workflows/go-basic-tests.yaml
 ---
 
@@ -32,13 +34,54 @@ clients and `container-hook`. Through them, any package that imports it links
 package that only reads a `Container` or handles a `PubSubEvent` does not need
 any of that. The types live in `containertypes`, and `container-collection`
 keeps aliases to them, so both import paths name the same types and values of
-one can be passed where the other is expected.
+one can be passed where the other is expected. The one runtime difference is
+the owner reference lookup, below.
 
 The node-agent binary still links the collection through the container
 watcher, so this rule does not shrink the agent. It keeps the packages that
 other binaries reuse (the profile manager, the object caches, the context
 detectors, the DNS and malware managers, the per-container process tree and
 `pkg/utils`) free of the Kubernetes clientset.
+
+## Owner reference lookup in programs that reuse these packages
+
+IG's `Container.GetOwnerReference` returns the cached owner reference when
+there is one. Otherwise it calls a lookup that queries the Kubernetes API. That
+lookup lives in `pkg/container-collection`, which registers it in an `init`
+function (Linux only). `containertypes` alone does not register it.
+
+Before this rule, importing any of the packages listed under "Check" below
+linked `pkg/container-collection`, so the lookup was always registered. Now a
+program that imports these node-agent packages but nothing that links
+`pkg/container-collection` gets this error from an uncached
+`GetOwnerReference`:
+
+```
+owner reference lookup unavailable: pkg/container-collection is not linked in
+```
+
+- **Who it affects:** only programs that reuse node-agent's packages without
+  the container watcher or another importer of the collection, and that call
+  `GetOwnerReference` on a container whose owner reference is not cached.
+  node-agent's own code does not call `GetOwnerReference`.
+- **node-agent's own binaries:** unchanged. They still link
+  `pkg/container-collection` through the container watcher, so the lookup is
+  registered.
+- **Migration:** a program that needs the lookup blank-imports the collection:
+
+  ```go
+  import _ "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+  ```
+
+  That links the collection's dependencies (client-go and the rest listed
+  above) again, so only do it when the lookup is needed.
+
+Two tests pin both cases, each in its own test package so that the link set
+differs: `pkg/importboundary/ownerref/typesonly` links `pkg/utils` and
+`containertypes` only and expects the error above;
+`pkg/importboundary/ownerref/withcollection` (linux) adds the blank import and
+expects the registered lookup to run (it fails on a kubeconfig path that does
+not exist, before any API call).
 
 ## Check
 
