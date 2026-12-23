@@ -55,6 +55,9 @@ type GatewayOptions struct {
 	// NetNSConnectorContainer runs the netns connector in node-agent's own pod; with NetNSUpstream
 	// its cgroup gets the guard, and the gateway counts as down while it has none.
 	NetNSConnectorContainer string
+	// SeccompProfilesDir is the kubelet's seccomp directory; with NetNSUpstream the gateway pod's
+	// native-only profiles are written there.
+	SeccompProfilesDir string
 }
 
 // namedNetNSDir is where the runtimes keep named network namespaces, as the host and the gateway see it.
@@ -318,6 +321,15 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	s.gatewayMeshPods.Store(mesh)
 	var links *httpgateway.NetNSLinks
 	if o.NetNSUpstream {
+		// The gateway pod's containers start only once these exist.
+		if o.SeccompProfilesDir == "" {
+			stopWatch()
+			return errors.New("the kubelet's seccomp directory is not known")
+		}
+		if err := httpgateway.WriteSeccompProfiles(o.SeccompProfilesDir); err != nil {
+			stopWatch()
+			return err
+		}
 		if links, err = newNetNSLinks(o.NetNSLinkDir); err != nil {
 			stopWatch()
 			return err

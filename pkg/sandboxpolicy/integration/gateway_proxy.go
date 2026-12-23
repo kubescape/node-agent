@@ -42,7 +42,9 @@ type gatewayProxy struct {
 	// lastConnector is the last connector lookup that succeeded: a failed one (the API server away)
 	// keeps it, as the other inputs keep their last state; the kernel checks its guard on every probe.
 	lastConnector []string
-	report        func(error)
+	// nativeOnly counts the gateway down while a gateway pod container may make 32-bit system calls.
+	nativeOnly bool
+	report     func(error)
 }
 
 func (s *Service) newGatewayProxy() *gatewayProxy {
@@ -65,8 +67,9 @@ func (s *Service) newGatewayProxy() *gatewayProxy {
 			path := layout.path(pod.UID, pod.Status.QOSClass)
 			return path, path != ""
 		},
-		connector: s.connectorCgroups(),
-		report:    func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
+		connector:  s.connectorCgroups(),
+		nativeOnly: o.NetNSUpstream,
+		report:     func(err error) { s.report(fmt.Errorf("sandbox gateway redirect: %w", err)) },
 	}
 }
 
@@ -242,6 +245,37 @@ func heldEscapeCapabilities(pod *corev1.Pod) []string {
 	return out
 }
 
+// compatSyscallContainers returns the containers of pod, init and ephemeral ones included, whose
+// seccomp profile is not one node-agent writes for the gateway (each allows only the native
+// architecture). A container's own profile wins over the pod's.
+func compatSyscallContainers(pod *corev1.Pod) []string {
+	var podProfile *corev1.SeccompProfile
+	if pod.Spec.SecurityContext != nil {
+		podProfile = pod.Spec.SecurityContext.SeccompProfile
+	}
+	var out []string
+	check := func(name string, sc *corev1.SecurityContext) {
+		p := podProfile
+		if sc != nil && sc.SeccompProfile != nil {
+			p = sc.SeccompProfile
+		}
+		if p == nil || p.Type != corev1.SeccompProfileTypeLocalhost || p.LocalhostProfile == nil ||
+			(*p.LocalhostProfile != httpgateway.SeccompProfile && *p.LocalhostProfile != httpgateway.SeccompProfileBPF) {
+			out = append(out, name)
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		check(c.Name, c.SecurityContext)
+	}
+	for _, c := range pod.Spec.Containers {
+		check(c.Name, c.SecurityContext)
+	}
+	for _, c := range pod.Spec.EphemeralContainers {
+		check(c.Name, c.SecurityContext)
+	}
+	return out
+}
+
 // boundOnly reports whether a container is not privileged, runs as an explicit
 // non-root user and sets allowPrivilegeEscalation false. An added BPF is then
 // in its bounding set, and effective only through a file capability (the
@@ -301,6 +335,11 @@ func (g *gatewayProxy) spec(ctx context.Context) (httpgateway.ProxySpec, error) 
 		if held := heldEscapeCapabilities(pod); len(held) > 0 {
 			// Still limited, but the limit can be gone around: the gateway counts as down.
 			out.NotReady = append(out.NotReady, fmt.Sprintf("gateway pod %s/%s could hold capabilities that bypass its limit (%s); drop ALL", pod.Namespace, pod.Name, strings.Join(held, ", ")))
+		}
+		if g.nativeOnly {
+			if open := compatSyscallContainers(pod); len(open) > 0 {
+				out.NotReady = append(out.NotReady, fmt.Sprintf("gateway pod %s/%s: %s may make 32-bit system calls, which skip the setsockopt guard; use the Localhost seccomp profile %s", pod.Namespace, pod.Name, strings.Join(open, ", "), httpgateway.SeccompProfile))
+			}
 		}
 		path, ok := g.podCgroup(pod)
 		if !ok {

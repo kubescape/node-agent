@@ -674,12 +674,28 @@ removes the guards whose cgroup has been released.
 
 **32-bit system calls.** The kernel runs `cgroup/setsockopt` programs only for
 native calls: a 64-bit x86 process that enters `setsockopt` through the 32-bit
-compat path (`int 0x80`) skips `guard_sockopt` and the gateway pods'
-`proxy_sockopt`. The connect, bind and ingress hooks are not affected. A
-compromised Envoy could so set `IP_OPTIONS`, a routing header or
-`SO_RESERVE_MEM` on a socket it holds. The chart's `RuntimeDefault` seccomp
-profile allows the compat path on amd64; closing it needs a profile that
-allows only the native architecture.
+compat path (`int 0x80`) would skip `guard_sockopt` and the gateway pods'
+`proxy_sockopt` (the connect, bind and ingress hooks are not affected).
+`RuntimeDefault` does not stop it: containerd's default profile lists
+`SCMP_ARCH_X86` and `SCMP_ARCH_X32` on amd64 and `SCMP_ARCH_ARM` on arm64. So,
+with the netns upstream, node-agent writes two seccomp profiles to the kubelet's
+seccomp directory (`$KUBELET_ROOT/seccomp`) each time the redirect starts:
+`kubescape.io/sandbox-gateway.json` and, for the processor,
+`kubescape.io/sandbox-gateway-bpf.json`. Each is containerd's default profile
+for that container's bounding set (none, and `CAP_BPF`), generated on the node
+by containerd's own code, with only the native architecture
+(`SCMP_ARCH_X86_64` or `SCMP_ARCH_AARCH64`): any 32-bit system call is refused
+(runc kills the calling thread with `SIGSYS`). A failed write is retried like
+any other start failure; the chart's gateway pod uses the profiles as
+`Localhost`, so the kubelet does not start its containers until the files
+exist. The gate counts the gateway as down while a container of a gateway pod
+(init and ephemeral ones too) runs with any other profile (its own or the
+pod's). `kubescape.io` is not a namespace name, so the SeccompProfile manager,
+which writes one directory per namespace, never writes there.
+`pkg/sandboxpolicy/httpgateway/testdata/seccomp-compat/run.sh` checks the
+profiles on kind (the `Gateway Seccomp` workflow): Envoy serves under them,
+and on amd64 an `int 0x80` `setsockopt(IP_OPTIONS)` is refused while the same
+pod on `RuntimeDefault` sets it.
 
 **Memory.** Every upstream socket's buffers are charged to the connector's
 memory cgroup, not the gateway's. The chart sizes its limit for the gateway's
@@ -881,7 +897,8 @@ not stop the redirect.
 The health gate counts the gateway as down while the last reconcile found a
 gateway pod on the node, including one that is still starting, with no limit
 attached, found no gateway pod with one, or found a gateway pod that is not
-limitable or could hold an escape capability. Each
+limitable or could hold an escape capability (or, with the netns upstream,
+could make 32-bit system calls). Each
 probe uses that result and only checks that the links are still attached; it
 lists nothing. A probe that finds the gateway unlimited asks for a reconcile,
 at most once per reconcile interval, and a new gateway pod is seen at the next

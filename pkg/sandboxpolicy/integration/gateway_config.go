@@ -7,6 +7,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
+	seccompmanagerv1 "github.com/kubescape/node-agent/pkg/seccompmanager/v1"
 	"k8s.io/apimachinery/pkg/labels"
 )
 
@@ -20,6 +21,7 @@ func GatewayOptionsFromConfig(g config.SandboxPolicyGatewayConfig, answers *dnsc
 	}
 	out.ProxyNamespace = g.ProxyNamespace
 	out.NetNSUpstream, out.NetNSLinkDir, out.NetNSConnectorContainer = g.NetnsUpstream, g.NetnsLinkDir, g.NetnsConnectorContainer
+	out.SeccompProfilesDir, _ = seccompmanagerv1.ProfilesDir() // "": the start reports it
 	// Validated at load; a selector that does not parse matches nothing.
 	if sel, err := labels.Parse(g.ProxyPodSelector); err == nil && !sel.Empty() {
 		out.ProxySelector = sel

@@ -1,0 +1,51 @@
+name: Gateway Seccomp
+
+# The sandbox gateway pod's native-only seccomp profiles on kind: Envoy serves under them, and on
+# amd64 a 32-bit (int 0x80) setsockopt is refused while RuntimeDefault allows it.
+
+on:
+  pull_request:
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "pkg/sandboxpolicy/httpgateway/seccomp*.go"
+      - "pkg/sandboxpolicy/httpgateway/testdata/seccomp-compat/**"
+      - ".github/workflows/gateway-seccomp.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kind:
+    name: gateway-seccomp (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        name: Setup Go
+        with:
+          go-version: "1.27.4"
+
+      - name: kind and kubectl
+        run: |
+          mkdir -p "$HOME/bin" && echo "$HOME/bin" >> "$GITHUB_PATH"
+          command -v kind || GOBIN="$HOME/bin" go install sigs.k8s.io/kind@v0.29.0
+          command -v kubectl || { curl -fsSLo "$HOME/bin/kubectl" "https://dl.k8s.io/release/v1.33.1/bin/linux/${{ matrix.arch }}/kubectl" && chmod +x "$HOME/bin/kubectl"; }
+
+      - name: Kernel
+        run: uname -srm
+
+      - name: Profiles on kind
+        run: pkg/sandboxpolicy/httpgateway/testdata/seccomp-compat/run.sh
