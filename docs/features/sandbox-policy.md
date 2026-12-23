@@ -536,44 +536,52 @@ be one of IG's product objects, on every kernel alike.
 
 ### Compiled-in enforcement images
 
-The agent pins one exec product image and ships it inside the agent image's
-`tracers.tar`. A product image is kernel-neutral (one CO-RE object per
-profile and architecture), so the same image runs on every admitted kernel.
-Its index has one manifest per architecture; the agent pins both and uses its
-own architecture's:
+The agent runs one exec product image, `enforce-exec-shared:g19pkg128`
+(profile `g19pkg128`), and ships it inside the agent image's `tracers.tar`.
+A product image is kernel-neutral (one CO-RE object per profile and
+architecture), so the same image runs on every admitted kernel. Its index has
+one manifest per architecture. No digest of it is kept in this repository or
+in IG: the agent image build records the manifests of the archive it ships
+in the agent binary.
 
-| Image (in `tracers.tar`) | Profile | Architecture | Manifest digest |
-|---|---|---|---|
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:ece5e835a93ca31924e1bbaeaa4f49cdf3d2fc58476b6ed907b523bd4a85e1db` |
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:9fcdb506f1db228bf18af0e6b90f323202bed6f893106cce668d0fb4ce961f3d` |
-
-- The name, the manifest digests (`compiledProductManifests`) and the profile
-  (`SharedProfile`) are IG's `fullruntime.SharedProductImagePins()` entry for
-  `g19pkg128` (its `Platforms`); `TestCompiledInImageMatchesIGPin` fails when
-  an IG bump rotates a pin until the agent is updated. An architecture
-  without a pin is refused.
+- The name and the profile (`SharedProfile`) are IG's
+  `fullruntime.SharedProductImages()` entry for `g19pkg128`.
 - The image is never pulled from a registry. `make gadgets` (target
   `product-images`) checks out the IG commit that `go.mod` pins, runs its
   `make enforce-exec-product-images` there (the pinned clang container, then
-  `cmd/productimages`, which builds IG's pinned image, one per product
-  profile, and fails unless every manifest and index digest equals IG's pins; it runs
-  in the IG checkout because the digests depend on IG's own module
-  versions), imports the layout into ig's local store and exports
-  `enforce-exec-shared:g19pkg128` into `tracers.tar` next to the other
-  gadgets. It needs git, docker, go and `sudo ig`.
-- `make check-product-images` opens the built `tracers.tar` and runs the
-  agent's manifest selection on the exec, privilege, network and file
-  images, for amd64 and for arm64 (one `tracers.tar` serves both agent
-  images). It verifies the digest of each selected manifest and every blob
-  that manifest references (`igbackend.VerifySharedImage`).
-  `make docker-build` and the release workflow run it before building the
-  agent image, so an agent image cannot ship with a missing or different
-  product image.
+  `cmd/productimages`, which builds the image twice and fails unless both
+  builds are identical; it runs in the IG checkout because the digests
+  depend on IG's own module versions), imports the layout into ig's local
+  store and exports `enforce-exec-shared:g19pkg128` into `tracers.tar` next
+  to the other gadgets. It needs git, docker, go and `sudo ig`.
+- `make check-product-images` first fails unless the exec product image in
+  `tracers.tar` has the manifests of the archive built for the pinned IG
+  commit (`-same-product`, also when that archive is missing), then opens
+  the built `tracers.tar`, checks the
+  privilege, network and file images against their pinned manifests, and
+  reads the exec product image's manifest for amd64 and for arm64 (one
+  `tracers.tar` serves both agent images): exactly one manifest per
+  architecture, with exactly one eBPF object layer and a config whose
+  class-change annotation the start check accepts, its digest and every blob
+  it references verified (`igbackend.SharedImageManifest`). It prints the
+  linker flags that set `productManifestAmd64` and `productManifestArm64`
+  (`integration.ProductManifestFlags`).
+- `make docker-build` and the release workflow pass those flags to
+  `build/Dockerfile` (`PRODUCT_LDFLAGS`). The builder stage links node-agent
+  with them, then runs `check-product-images` linked with the same flags on
+  the `tracers.tar` the image ships (the agent's start check, both
+  architectures), so the agent binary and the archive in one image agree.
+- A binary built without the flags (`go build`, tests, an image built with
+  `PRODUCT_IMAGES=none`) records no manifest: its exec engine refuses at
+  start ("no recorded manifest").
 - At start, and again before the node starts, the agent resolves the image
   in `tracers.tar` the way IG does and refuses an image whose manifest for
-  its own architecture differs from the pin, or an index with more than one
-  manifest of that architecture or a manifest without a platform. The manifest content-addresses the config
-  and the eBPF layer.
+  its own architecture differs from the recorded one, or an index with more
+  than one manifest of that architecture or a manifest without a platform.
+  The manifest content-addresses the config and the eBPF layer. The agent
+  passes the eBPF layer's digest to IG as the expected object
+  (`SharedNodeConfig.ProductObjectSHA256`), and IG refuses to load any other
+  object.
 - `sandboxPolicySharedImageProcRoot` and `sandboxPolicySharedImageHostRoot`
   (default `/host/proc` and `/host`) locate the host procfs and root; the
   chart takes them as `sandboxPolicy.imageProcRoot` and `imageHostRoot`.
@@ -4516,7 +4524,7 @@ Why the root contract holds without a specific seccomp profile:
   `fulllease_linux.go` references `fullruntime.AdoptionRootRefused`, which
   only IG builds with the rule have, so an older IG pin does not compile.
   `go.mod` pins the kubescape/inspektor-gadget#47 merge commit (after #56), and the
-  compiled-in product image digest is that commit's product pin. Without the rule,
+  product image is built from that commit. Without the rule,
   an init that chroots
   between the last lease check and adoption makes IG record the chrooted
   root, and every Strict path rule is then judged against attacker-chosen

@@ -20,14 +20,16 @@ A narrower optional interface discovered by type assertion was considered and re
 
 ## The exported vocabulary
 
-All four symbols live in `pkg/storage/checksum.go`, next to the interface they extend. That package imports no client library of any kind, which is what keeps `pkg/objectcache` free of transport dependencies.
+All four symbols live in `pkg/storage/profileclient/checksum.go`, next to the `ProfileClient` interface they extend. Package `profileclient` does not import client-go or storage's generated clientset; `pkg/importboundary` pins that, and pins `pkg/objectcache/containerprofilecache` to import `profileclient` and not package `storage` (whose `StorageClient` imports the generated clientset).
 
 | Symbol | Type | Value / signature |
 |---|---|---|
-| `storage.ContainerProfileChecksumAnnotationKey` | `const string` | `"backend.kubescape.io/container-profile-checksum"` |
-| `storage.ErrProfileUnchanged` | `var error` | `errors.New("container profile unchanged")` |
-| `storage.WithKnownChecksum` | `func` | `(ctx context.Context, checksum string) context.Context` |
-| `storage.KnownChecksumFromContext` | `func` | `(ctx context.Context) string` |
+| `profileclient.ContainerProfileChecksumAnnotationKey` | `const string` | `"backend.kubescape.io/container-profile-checksum"` |
+| `profileclient.ErrProfileUnchanged` | `var error` | `errors.New("container profile unchanged")` |
+| `profileclient.WithKnownChecksum` | `func` | `(ctx context.Context, checksum string) context.Context` |
+| `profileclient.KnownChecksumFromContext` | `func` | `(ctx context.Context) string` |
+
+Package `storage` keeps the old names (`pkg/storage/checksum.go`) for existing callers. They are the same values: `storage.ErrProfileUnchanged` is the same error, so `errors.Is` matches either name, and `storage.WithKnownChecksum` and `storage.KnownChecksumFromContext` call the `profileclient` functions, so a checksum attached through one package is read through the other.
 
 The context key is an unexported `knownChecksumKey struct{}`, so no other package can collide with it or forge a value.
 
@@ -55,7 +57,7 @@ The key is namespaced under `backend.kubescape.io` specifically so it cannot col
 
 The annotation key is a **string contract between repositories**, and it fails silently rather than loudly if the two sides disagree — nothing errors, the cache simply never observes a checksum and every fetch stays unconditional.
 
-The remote implementer today is `armosec/private-node-agent`'s backend adapter (`pkg/backend/storage.go`), which wraps `kubescape/backend`'s `StorageClient`. That client stamps its own constant, `backendv1.ContainerProfileChecksumAnnotationKey`, whose value is the identical string `"backend.kubescape.io/container-profile-checksum"`. The adapter is responsible for translating the backend's vocabulary onto node-agent's — re-keying the annotation if the two ever diverge, and mapping the backend's own unchanged-sentinel onto `storage.ErrProfileUnchanged` so `errors.Is` matches here.
+The remote implementer today is `armosec/private-node-agent`'s backend adapter (`pkg/backend/storage.go`), which wraps `kubescape/backend`'s `StorageClient`. That client stamps its own constant, `backendv1.ContainerProfileChecksumAnnotationKey`, whose value is the identical string `"backend.kubescape.io/container-profile-checksum"`. The adapter is responsible for translating the backend's vocabulary onto node-agent's — re-keying the annotation if the two ever diverge, and mapping the backend's own unchanged-sentinel onto `profileclient.ErrProfileUnchanged` (or its alias `storage.ErrProfileUnchanged`) so `errors.Is` matches here.
 
 Treat the value as frozen. Changing it on one side only is not a compile error.
 
@@ -103,7 +105,7 @@ The spec hash has two snapshots with deliberately different roles. `preFetchSpec
 
 ## Handling the sentinel
 
-`refreshOneEntry` checks `errors.Is(cpErr, storage.ErrProfileUnchanged)` before `apierrors.IsNotFound`, but accepts it only when `validatorOffered` is true for that exact request. A valid response keeps the same cache-entry pointer, leaves its projected data, RV, and checksum unchanged, increments the consecutive-unchanged count, and records the `unchanged` outcome. An unsolicited response records `protocol_error` and follows the transient-failure policy without advancing or resetting that count.
+`refreshOneEntry` checks `errors.Is(cpErr, profileclient.ErrProfileUnchanged)` before `apierrors.IsNotFound`, but accepts it only when `validatorOffered` is true for that exact request. A valid response keeps the same cache-entry pointer, leaves its projected data, RV, and checksum unchanged, increments the consecutive-unchanged count, and records the `unchanged` outcome. An unsolicited response records `protocol_error` and follows the transient-failure policy without advancing or resetting that count.
 
 The explicit branch is load-bearing, not cosmetic. Without it, a sentinel that also carries a not-found shape would fall into the not-found path, which sets `cp = nil`, finds no authored CP either, and **evicts the entry**. A sentinel that does not carry a not-found shape would instead land in the generic transient-error path — which happens to keep the entry, but logs it as a fetch failure, making a successful optimization indistinguishable from a broken connection.
 

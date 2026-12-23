@@ -80,10 +80,10 @@ func TestExecRootContractE2EKernel(t *testing.T) {
 	store, err := orasoci.New(os.Getenv("IG_EXEC_E2E_LAYOUT"))
 	require.NoError(t, err)
 	var profile *fullruntime.SharedProfile
-	for _, pin := range fullruntime.SharedProductImagePins() {
+	for _, pin := range fullruntime.SharedProductImages() {
 		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
 			profile = &pin.SharedProfile
-			require.Equal(t, productPinManifest(pin), os.Getenv("IG_EXEC_E2E_DIGEST"), "image digest is not IG's pin")
+			require.Equal(t, productLayoutManifest(t, store, pin.Image), os.Getenv("IG_EXEC_E2E_DIGEST"), "image digest is not the layout manifest")
 		}
 	}
 	require.NotNil(t, profile, "IG pins no such image")

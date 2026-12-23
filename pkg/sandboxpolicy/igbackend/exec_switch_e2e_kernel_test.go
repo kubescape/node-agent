@@ -64,10 +64,10 @@ func newSwitchE2E(t *testing.T, ctx context.Context) *switchE2E {
 	h := &switchE2E{t: t, ctx: ctx, verdicts: &e2eReceiver{}, podsScript: os.Getenv("IG_EXEC_E2E_PODS"), pods: map[string]sandboxpolicy.Binding{}, ids: map[string]string{}}
 	store, err := orasoci.New(os.Getenv("IG_EXEC_E2E_LAYOUT"))
 	require.NoError(t, err)
-	for _, pin := range fullruntime.SharedProductImagePins() {
+	for _, pin := range fullruntime.SharedProductImages() {
 		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
 			h.profile = &pin.SharedProfile
-			require.Equal(t, productPinManifest(pin), os.Getenv("IG_EXEC_E2E_DIGEST"))
+			require.Equal(t, productLayoutManifest(t, store, pin.Image), os.Getenv("IG_EXEC_E2E_DIGEST"))
 		}
 	}
 	require.NotNil(t, h.profile)

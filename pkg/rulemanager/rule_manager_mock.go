@@ -2,7 +2,6 @@ package rulemanager
 
 import (
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
-	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	"github.com/kubescape/node-agent/pkg/ebpf/events"
 	"github.com/kubescape/node-agent/pkg/utils"
 	corev1 "k8s.io/api/core/v1"
@@ -12,7 +11,6 @@ type RuleManagerMock struct {
 }
 
 var _ RuleManagerClient = (*RuleManagerMock)(nil)
-var _ containerwatcher.EnrichedEventReceiver = (*RuleManagerMock)(nil)
 
 func CreateRuleManagerMock() RuleManagerClient {
 	return &RuleManagerMock{}

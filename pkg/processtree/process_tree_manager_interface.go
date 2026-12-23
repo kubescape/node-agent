@@ -21,5 +21,9 @@ type ProcessTreeManager interface {
 	// armotypes.Process.StartTime carried on tree nodes is display-only and
 	// inherits btime's whole-second skew, so it must never be compared for
 	// identity.
+	//
+	// Outside Linux there is no /proc: the value is the start time the caller
+	// supplied with a scan event, in nanoseconds since the Unix epoch, and not
+	// boot-relative. See docs/features/process-id-reuse-hardening.md.
 	GetProcessBootTimeNs(pid uint32) uint64
 }

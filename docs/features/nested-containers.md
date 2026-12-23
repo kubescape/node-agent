@@ -40,6 +40,18 @@ keeps such a packet when the gadget does not run in the host network
 namespace. These events have no process fields: the gadgets clear them, because
 the event buffer is reused.
 
+The filter cannot tell whether a pod has nested containers, so it keeps such
+packets of every pod with its own network namespace. For an incoming TCP SYN,
+`unsolicitedIngress` then reads the listening ports of the container from
+`/proc/<pid>/net/tcp` and `tcp6`, and drops the event when the port is closed.
+A closed port that keeps getting SYNs causes up to two reads a second for each
+container. The read stops after the listening sockets, which the kernel lists
+first (`parseListeningPorts` in `pkg/containerwatcher/v2/listeners.go`), so its
+cost does not grow with the number of connections of the container. A read still
+has a fixed cost when a file has no row after the listeners, for example `tcp6`
+in a container with IPv4 connections only: the kernel then searches the
+connection table of the whole node.
+
 ## Limits
 
 - Sandbox policy enforcement is not covered. The `enforce_*` gadgets do not
