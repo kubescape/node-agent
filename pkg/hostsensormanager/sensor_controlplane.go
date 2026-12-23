@@ -13,7 +13,6 @@ const (
 	controllerManagerExe = "/kube-controller-manager"
 	schedulerExe         = "/kube-scheduler"
 	etcdExe              = "/etcd"
-	auditPolicyFileArg   = "--audit-policy-file"
 
 	apiServerSpecsPath         = "/etc/kubernetes/manifests/kube-apiserver.yaml"
 	controllerManagerSpecsPath = "/etc/kubernetes/manifests/kube-controller-manager.yaml"
@@ -55,9 +54,10 @@ func (s *ControlPlaneInfoSensor) Sense() (any, error) {
 	// API Server
 	if proc, err := LocateProcessByExecSuffix(apiServerExe); err == nil {
 		ret.APIServerInfo = &ApiServerInfo{
-			CmdLine:         proc.RawCmd(),
-			SpecsFile:       makeHostFileInfoVerbose(ctx, apiServerSpecsPath, false),
-			AuditPolicyFile: makeContaineredFileInfoVerbose(ctx, proc, auditPolicyFileArg, false),
+			CmdLine:                      proc.RawCmd(),
+			SpecsFile:                    makeHostFileInfoVerbose(ctx, apiServerSpecsPath, false),
+			AuditPolicyFile:              apiServerFile(ctx, proc, auditPolicyFileArg, auditPolicyContent),
+			EncryptionProviderConfigFile: apiServerFile(ctx, proc, encryptionProviderConfigArg, encryptionConfigContent),
 		}
 	}
 
