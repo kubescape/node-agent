@@ -118,18 +118,17 @@ if [ "$arch" != x86_64 ]; then
 	exit 0
 fi
 "${CC:-gcc}" -static -O2 -o "$work/compat_setsockopt" "$here/compat_setsockopt.c"
-# run POD: runs the binary in Envoy's container, as Envoy's uid, and prints its exit code.
+# run POD: runs the binary in Envoy's container, as Envoy's uid. Prints its RESULT= line; anything else
+# (upload, chmod or exec failed, the probe errored) fails the check.
 run() {
-	local rc=0
-	k exec -i "$1" -c envoy -- sh -c 'cat > /tmp/compat_setsockopt && chmod 0755 /tmp/compat_setsockopt && /tmp/compat_setsockopt' <"$work/compat_setsockopt" || rc=$?
-	echo "exit $rc"
+	local out
+	out=$(k exec -i "$1" -c envoy -- sh -c 'cat > /tmp/compat_setsockopt && chmod 0755 /tmp/compat_setsockopt && /tmp/compat_setsockopt' <"$work/compat_setsockopt") ||
+		{ echo "$out" >&2; echo "FAIL: the probe did not run to completion in $1" >&2; exit 1; }
+	echo "$out" >&2
+	echo "$out" | grep -x 'RESULT=[a-z]*' || { echo "FAIL: no result from the probe in $1" >&2; exit 1; }
 }
 echo "== native-only profile"
-out=$(run native-only)
-echo "$out"
-echo "$out" | grep -qx 'exit 1' || { echo "FAIL: the 32-bit setsockopt was not refused under the native-only profile"; exit 1; }
+[ "$(run native-only)" = RESULT=blocked ] || { echo "FAIL: the 32-bit setsockopt was not refused under the native-only profile"; exit 1; }
 echo "== RuntimeDefault (negative control)"
-out=$(run runtime-default)
-echo "$out"
-echo "$out" | grep -qx 'exit 0' || { echo "FAIL: the negative control did not set the option through int 0x80"; exit 1; }
+[ "$(run runtime-default)" = RESULT=allowed ] || { echo "FAIL: the negative control did not set the option through int 0x80"; exit 1; }
 echo "PASS: int 0x80 setsockopt refused under the native-only profile, allowed under RuntimeDefault"

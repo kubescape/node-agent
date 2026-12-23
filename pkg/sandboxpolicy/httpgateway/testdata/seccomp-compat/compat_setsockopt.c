@@ -1,5 +1,6 @@
 // Sets IP_OPTIONS on a TCP socket through the 32-bit entry (int 0x80), then natively.
-// Exit 0: the 32-bit call worked; 1: it was refused (EPERM, ENOSYS or SIGSYS); 2: anything else.
+// Last line RESULT=allowed (the 32-bit call worked) or RESULT=blocked (EPERM, ENOSYS or SIGSYS), exit 0;
+// anything else is an error (exit 2).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <netinet/in.h>
@@ -43,13 +44,13 @@ int main(void) {
 			socklen_t len = sizeof(got);
 			if (getsockopt(fd, IPPROTO_IP, IP_OPTIONS, got, &len) == 0 && len == 4) {
 				printf("int 0x80 setsockopt(IP_OPTIONS): ok, the socket holds 4 option bytes\n");
-				_exit(0);
+				_exit(10);
 			}
 			printf("int 0x80 setsockopt(IP_OPTIONS): returned 0 but the socket holds %u option bytes\n", len);
 			_exit(2);
 		}
 		printf("int 0x80 setsockopt(IP_OPTIONS): %s\n", strerror((int)-ret));
-		_exit(ret == -EPERM || ret == -ENOSYS ? 1 : 2);
+		_exit(ret == -EPERM || ret == -ENOSYS ? 11 : 2);
 	}
 	int status;
 	if (pid < 0 || waitpid(pid, &status, 0) < 0) {
@@ -58,7 +59,10 @@ int main(void) {
 	}
 	if (WIFSIGNALED(status)) {
 		printf("int 0x80 setsockopt(IP_OPTIONS): killed by signal %d (%s)\n", WTERMSIG(status), strsignal(WTERMSIG(status)));
-		return WTERMSIG(status) == SIGSYS ? 1 : 2;
+		if (WTERMSIG(status) != SIGSYS)
+			return 2;
+	} else if (!WIFEXITED(status) || (WEXITSTATUS(status) != 10 && WEXITSTATUS(status) != 11)) {
+		return 2;
 	}
 	// The native call must work either way.
 	int tos = 0x10;
@@ -67,5 +71,6 @@ int main(void) {
 		return 2;
 	}
 	printf("native setsockopt(IP_TOS): ok\n");
-	return WEXITSTATUS(status);
+	printf("RESULT=%s\n", WIFEXITED(status) && WEXITSTATUS(status) == 10 ? "allowed" : "blocked");
+	return 0;
 }
