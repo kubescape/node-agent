@@ -122,11 +122,13 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 	}
 	cur, _ := p.h.pair(p.active)
 	next := p.h.other(p.active)
+	probeCtx, cancel := probeContext(ctx)
+	defer cancel()
 	var active, standby Health
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); active = p.probe(cur).Probe(ctx) }()
-	go func() { defer wg.Done(); standby = p.probe(next).Probe(ctx) }()
+	go func() { defer wg.Done(); active = p.probe(cur).Probe(probeCtx) }()
+	go func() { defer wg.Done(); standby = p.probe(next).Probe(probeCtx) }()
 	wg.Wait()
 	if active.CertsAnswered {
 		p.certs, p.haveCerts, p.haveStart = active, true, true
@@ -150,6 +152,18 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 	}
 	p.publish()
 	return active
+}
+
+// probeShare is the part of the round the health probes may use; the rest stays for the ownership check.
+const probeShare = 0.6
+
+// probeContext ends the probes early, so a hanging endpoint cannot leave the ownership check an expired context.
+func probeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	d, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, time.Now().Add(time.Duration(float64(time.Until(d))*probeShare)))
 }
 
 // shouldFlip: the standby pod has been healthy for healthyFor with one start time, it is newer than the active pod or

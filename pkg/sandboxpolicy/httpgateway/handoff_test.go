@@ -816,3 +816,59 @@ func TestHandoffOwnershipCheckGetsTheRoundDeadline(t *testing.T) {
 		t.Fatalf("deadlines %v, want %v", deadlines, want)
 	}
 }
+
+// hangProber answers only when the context ends, like an endpoint that accepts and never responds.
+type hangProber struct{}
+
+func (hangProber) Probe(ctx context.Context) Health {
+	<-ctx.Done()
+	return Health{TimedOut: true}
+}
+
+// A hanging active endpoint leaves the ownership check a live context, so a healthy standby still takes over.
+func TestHandoffOwnershipKeepsTimeWhenTheActivePodHangs(t *testing.T) {
+	f := newHandoffFixture(t)
+	*f.b = servingHealth(f.now, f.now)
+	f.p.probe = func(p PortPair) Prober {
+		if p == pairA {
+			return hangProber{}
+		}
+		return fixedProber{f.b}
+	}
+	var ownErrs []error
+	f.p.owns = func(ctx context.Context, _ PortPair, _ string) error {
+		ownErrs = append(ownErrs, ctx.Err())
+		return ctx.Err()
+	}
+	for i := 0; i < 4 && len(f.sets) == 0; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		f.p.Probe(ctx)
+		cancel()
+		f.now = f.now.Add(f.p.healthyFor)
+	}
+	if len(f.sets) != 1 || f.sets[0] != pairB.Listener {
+		t.Fatalf("moves %v, want one to %d; ownership context errors %v", f.sets, pairB.Listener, ownErrs)
+	}
+	for _, err := range ownErrs {
+		if err != nil {
+			t.Fatalf("the ownership check got an ended context: %v", ownErrs)
+		}
+	}
+}
+
+func TestProbeContextLeavesTimeForOwnership(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	round, _ := ctx.Deadline()
+	pctx, pcancel := probeContext(ctx)
+	defer pcancel()
+	d, ok := pctx.Deadline()
+	if !ok || !d.Before(round.Add(-300*time.Millisecond)) {
+		t.Fatalf("probe deadline %v, round deadline %v: want the probes to end well before the round", d, round)
+	}
+	nctx, ncancel := probeContext(context.Background())
+	defer ncancel()
+	if _, ok := nctx.Deadline(); ok {
+		t.Fatal("a round with no deadline gave the probes one")
+	}
+}

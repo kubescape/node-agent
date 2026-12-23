@@ -335,8 +335,10 @@ the shared-port upgrade). A host-network
 process that took the free pair and claims a new pod's UID is refused, reported
 once per claimed UID while the refusal lasts, and waits. The check runs inside
 the probe round's deadline, so it never delays the lease renewal past one
-round; a dump that runs out of time, or that the kernel marks interrupted, is a
-refusal and the next round checks again. Down means
+round; the health probes get the first 60% of the round, so an endpoint that
+accepts and never answers still leaves the check time. A dump that runs out of
+time, or that the kernel marks interrupted, is a refusal and the next round
+checks again. Down means
 what the gate counts unhealthy: Envoy or the processor does not answer, or the
 last certificate answer of the pod in use (kept while the endpoint is silent,
 as the gate keeps it, and reset on a move) cannot serve now: it cannot decrypt,
