@@ -85,6 +85,7 @@ func TestLoadConfig(t *testing.T) {
 					CsvMalwareExporterPath: "/malware",
 					HTTPExporterConfig: &exporters.HTTPExporterConfig{
 						URL:                  "http://synchronizer.kubescape.svc.cluster.local:8089/apis/v1/kubescape.io",
+						Method:               "POST",
 						BulkMaxAlerts:        50,
 						BulkTimeoutSeconds:   10,
 						BulkSendQueueSize:    1000,
