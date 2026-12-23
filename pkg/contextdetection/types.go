@@ -1,7 +1,7 @@
 package contextdetection
 
 import (
-	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection/containertypes"
 )
 
 type EventSourceContext string
