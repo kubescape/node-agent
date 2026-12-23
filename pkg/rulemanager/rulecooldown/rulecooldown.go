@@ -1,6 +1,7 @@
 package rulecooldown
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +24,7 @@ type RuleCooldownConfig struct {
 
 type RuleCooldown struct {
 	cooldownConfig RuleCooldownConfig
+	mu             sync.Mutex // makes the lookup and creation of a counter one step
 	cooldownMap    *expirable.LRU[string, *atomic.Int64]
 }
 
@@ -50,11 +52,13 @@ func (rc *RuleCooldown) ShouldCooldown(uniqueID string, containerID string, rule
 
 	// Add renews the expiry of an entry, so call it only for the first event:
 	// otherwise a rule that keeps firing would never leave its cooldown.
+	rc.mu.Lock()
 	counter, exists := rc.cooldownMap.Get(key)
 	if !exists {
 		counter = &atomic.Int64{}
 		rc.cooldownMap.Add(key, counter)
 	}
+	rc.mu.Unlock()
 
 	count := int(counter.Add(1))
 	return count > rc.cooldownConfig.CooldownAfterCount, count
