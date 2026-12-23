@@ -88,7 +88,7 @@ type CachedContainerProfile struct {
 	UserCPRV string // user-defined ContainerProfile (label-referenced) RV at last load, "" if not used
 
 	// Checksum is the content checksum of the learned CP at last load, read
-	// from storage.ContainerProfileChecksumAnnotationKey. Best-effort: empty
+	// from profileclient.ContainerProfileChecksumAnnotationKey. Best-effort: empty
 	// when the source supplies none, which is always the case for the
 	// in-cluster CRD-backed client. The reconciler offers it back to the source
 	// as a conditional-fetch validator; an empty value simply means every fetch

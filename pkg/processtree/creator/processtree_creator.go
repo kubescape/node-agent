@@ -59,8 +59,10 @@ type processTreeCreatorImpl struct {
 
 	// nowBootNs reads CLOCK_BOOTTIME in nanoseconds, the same clock domain as
 	// pidStartTimeNs, so an exit's arrival can be compared against a node's
-	// recorded creation time. Injectable for tests; read through pt.bootTimeNs(),
-	// which tolerates a nil hook by returning 0 ("unknown").
+	// recorded creation time. Outside Linux it reads the wall clock, the domain
+	// of the process creation time there (see boottime_other.go). Injectable for
+	// tests; read through pt.bootTimeNs(), which tolerates a nil hook by
+	// returning 0 ("unknown").
 	nowBootNs func() uint64
 
 	// readParent fetches a pid's CURRENT parent and boot-relative start time

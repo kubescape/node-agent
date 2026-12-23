@@ -71,9 +71,11 @@ jobs:
             echo "BEFORE_IMAGE=quay.io/kubescape/node-agent:${LATEST_TAG}" >> "$GITHUB_OUTPUT"
           fi
 
-      # Product images are built once per pinned IG commit (make product-images);
-      # check-product-images verifies the exported archive, so a cached archive
-      # with other bytes cannot reach the agent image.
+      # Product images are built once per pinned IG commit (make product-images)
+      # and cached. No digest is kept in the repository: the agent image records
+      # the manifests of the archive it ships, so a cached archive is trusted as
+      # if this job had built it. check-product-images checks its structure and
+      # blobs, not its origin.
       - name: Product images cache key
         id: product-images
         if: ${{ !inputs.after_image }}

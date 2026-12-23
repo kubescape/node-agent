@@ -41,6 +41,12 @@ type Options struct {
 	// Gateway6 is the IPv6 listener's address, on Gateway's port. The zero
 	// value refuses real IPv6 so that clients fall back to IPv4.
 	Gateway6 netip.Addr
+	// DrainPort is a second listener port on Gateway's address whose accepted connections still get their original
+	// destination: the gateway pod the redirect moved away from, while it drains (0: none).
+	DrainPort uint16
+	// HealthPort is the health port of Gateway's gateway pod, kept in cfg for node-agent alone: a run with the handoff
+	// off reads it to probe the pod an earlier run redirected to (0: none).
+	HealthPort uint16
 	// ProcessorGID may search PinDir and read the ProcessorMaps pins (0: root only).
 	ProcessorGID int
 }
@@ -174,7 +180,7 @@ func Load(opts Options) (*Redirect, error) {
 	}
 	// Not ready until this process has written the limit once: a pinned map may hold a partial write.
 	r.limitFailed.Store(true)
-	if err := r.writeConfig(opts.Gateway, opts.Gateway6, &lease); err != nil {
+	if err := r.writeConfig(opts.Gateway, opts.Gateway6, &cfgPorts{drain: opts.DrainPort, health: opts.HealthPort}, &lease); err != nil {
 		r.Close()
 		return nil, err
 	}
@@ -499,7 +505,22 @@ func (r *Redirect) SetGateway(gw netip.AddrPort, gw6 netip.Addr) error {
 	if err := checkGateway(gw, gw6); err != nil {
 		return err
 	}
-	return r.writeConfig(gw, gw6, nil)
+	return r.writeConfig(gw, gw6, nil, nil)
+}
+
+// SetGatewayDraining is SetGateway that also names drain, the listener port the redirect leaves: the connections
+// it accepted still get their original destination while that gateway pod drains (0: none). health is gw's pod's
+// health port.
+func (r *Redirect) SetGatewayDraining(gw netip.AddrPort, gw6 netip.Addr, health, drain uint16) error {
+	if err := checkGateway(gw, gw6); err != nil {
+		return err
+	}
+	return r.writeConfig(gw, gw6, &cfgPorts{drain: drain, health: health}, nil)
+}
+
+// cfgPorts are the ports of cfg besides the gateway's: the draining listener and, for node-agent, the health port.
+type cfgPorts struct {
+	drain, health uint16
 }
 
 // leaseState is the lease part of cfg: its end, and whether a lapse still waits for its recovery.
@@ -521,23 +542,30 @@ func encodeLease(value []byte, st leaseState) {
 	binary.NativeEndian.PutUint32(value[pendingOffset:], pending)
 }
 
-// writeConfig writes cfg with st, or with the lease state it holds when st is nil.
-func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, st *leaseState) error {
+// writeConfig writes cfg with st and ports, or with the lease state and ports it holds when they are nil.
+func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, ports *cfgPorts, st *leaseState) error {
 	r.cfgMu.Lock()
 	defer r.cfgMu.Unlock()
 	var value [configSize]byte
-	if st == nil {
+	if st == nil || ports == nil {
 		if err := r.coll.Maps["cfg"].Lookup(uint32(0), &value); err != nil {
 			return fmt.Errorf("httpgateway: read the lease: %w", err)
 		}
-		held := decodeLease(value[:])
-		st = &held
+		if st == nil {
+			held := decodeLease(value[:])
+			st = &held
+		}
+		if ports == nil {
+			ports = &cfgPorts{drain: binary.BigEndian.Uint16(value[drainOffset:]), health: binary.BigEndian.Uint16(value[healthOffset:])}
+		}
 		value = [configSize]byte{}
 	}
 	if gw.IsValid() {
 		a := gw.Addr().Unmap().As4()
 		copy(value[0:4], a[:])
 		binary.BigEndian.PutUint16(value[4:], gw.Port())
+		binary.BigEndian.PutUint16(value[drainOffset:], ports.drain)
+		binary.BigEndian.PutUint16(value[healthOffset:], ports.health)
 		if gw6.IsValid() {
 			a6 := gw6.As16()
 			copy(value[8:24], a6[:])
@@ -550,9 +578,12 @@ func (r *Redirect) writeConfig(gw netip.AddrPort, gw6 netip.Addr, st *leaseState
 	return nil
 }
 
-// configSize is the cfg value: gateway_ip4, gateway_port, pad, gateway_ip6, lease_until, recovery_pending, pad.
+// configSize is the cfg value: gateway_ip4, gateway_port, drain_port, gateway_ip6, lease_until, recovery_pending, pad.
+// node-agent alone keeps the gateway pod's health port in the pad (no program reads it).
 const (
 	configSize    = 40
+	drainOffset   = 6
+	healthOffset  = 36
 	leaseOffset   = 24
 	pendingOffset = 32
 )
@@ -568,6 +599,39 @@ func monoNow() (uint64, error) {
 		return 0, fmt.Errorf("httpgateway: read the monotonic clock: %w", err)
 	}
 	return uint64(ts.Nano()), nil
+}
+
+// PinnedGatewayPort returns the redirect listener port an earlier run left in the pinned cfg (0: none).
+func PinnedGatewayPort(dir string) (uint16, error) {
+	p, _, _, err := PinnedGatewayPorts(dir)
+	return p, err
+}
+
+// PinnedGatewayPorts returns the listener port, its pod's health port and the draining listener an earlier run left
+// in the pinned cfg (0: none; the health port is 0 from a run that did not keep it).
+func PinnedGatewayPorts(dir string) (listener, health, drain uint16, err error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(dir, "cfg"), nil)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("httpgateway: open the pinned cfg map: %w", err)
+	}
+	defer func() { _ = m.Close() }()
+	if m.Type() != ebpf.Array || m.KeySize() != 4 || m.ValueSize() < 6 {
+		return 0, 0, 0, nil
+	}
+	value := make([]byte, m.ValueSize())
+	if err := m.Lookup(uint32(0), value); err != nil {
+		return 0, 0, 0, fmt.Errorf("httpgateway: read the pinned cfg: %w", err)
+	}
+	if len(value) >= healthOffset+2 {
+		health = binary.BigEndian.Uint16(value[healthOffset:])
+	}
+	if len(value) >= drainOffset+2 {
+		drain = binary.BigEndian.Uint16(value[drainOffset:])
+	}
+	return binary.BigEndian.Uint16(value[4:6]), health, drain, nil
 }
 
 // pinnedLease returns the lease state Load starts with: the pinned cfg's, also from an older layout that has it.

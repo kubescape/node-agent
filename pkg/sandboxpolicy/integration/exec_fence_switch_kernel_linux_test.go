@@ -160,7 +160,7 @@ func TestExecFenceSwitchKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	var profile *fullruntime.SharedProfile
-	for _, pin := range fullruntime.SharedProductImagePins() {
+	for _, pin := range fullruntime.SharedProductImages() {
 		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
 			profile = &pin.SharedProfile
 		}

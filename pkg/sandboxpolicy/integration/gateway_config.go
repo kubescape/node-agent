@@ -15,7 +15,7 @@ import (
 // service uses it, so a new key cannot be dropped by one of them.
 func GatewayOptionsFromConfig(g config.SandboxPolicyGatewayConfig, answers *dnscache.Hook) GatewayOptions {
 	out := GatewayOptions{
-		Enabled: g.Enabled, ListenPort: g.ListenPort, HealthPort: g.HealthPort, LookupSocket: g.LookupSocket, ProcessorGID: g.ProcessorGID, TrustNamespace: g.TrustNamespace,
+		Enabled: g.Enabled, ListenPort: g.ListenPort, HealthPort: g.HealthPort, HandoffPort: g.HandoffPort, HandoffHealthPort: g.HandoffHealthPort, LookupSocket: g.LookupSocket, ActivePortFile: g.ActivePortFile, ProcessorGID: g.ProcessorGID, TrustNamespace: g.TrustNamespace,
 		ProxyDeniedCIDRs: g.ProxyDeniedCIDRs, IPv6: g.IPv6, DNSAnswers: answers,
 		Gate: httpgateway.GateConfig{Interval: g.ProbeInterval, Timeout: g.ProbeTimeout, HealthyFor: g.HealthyFor, CertMargin: g.CertificateMargin},
 	}
