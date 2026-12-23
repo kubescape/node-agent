@@ -22,6 +22,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 
 	"github.com/crewjam/rfc5424"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -112,11 +113,11 @@ func (se *SyslogExporter) SendRuleAlert(failedRule types.RuleFailure) {
 					},
 					{
 						Name:  "uid",
-						Value: fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.Uid),
+						Value: fmt.Sprintf("%d", ptr.Deref(failedRule.GetRuntimeProcessDetails().ProcessTree.Uid, 0)),
 					},
 					{
 						Name:  "gid",
-						Value: fmt.Sprintf("%d", failedRule.GetRuntimeProcessDetails().ProcessTree.Gid),
+						Value: fmt.Sprintf("%d", ptr.Deref(failedRule.GetRuntimeProcessDetails().ProcessTree.Gid, 0)),
 					},
 					{
 						Name:  "namespace",
