@@ -4605,6 +4605,11 @@ some of the used slots are exited processes the container's own parent did not
 reap, the text adds "N of the used slots belong to exited processes that the
 container's own parent did not reap", or with several bindings "N used slots
 across these M bindings belong to ...", the total across them.
+The count includes exited processes past the binding's share of the kernel's
+exit records: the kernel cannot return their slots at exit, so they keep them
+until their parent reaps them. IG counts them on every 5 s leak tick
+(`SharedBindingStatus.Unreaped`, and the node's held accounts below) and keeps
+the leak check due while any are held.
 When IG cannot read the refusal count (the scope's anchor is unreadable), no
 own-limit is asserted: only the existing root-anchor text is reported. A policy
 with no binding at a limit is unaffected: a healthy neighbour stays Ready.
@@ -4634,7 +4639,12 @@ as `ExecTaskLimit`, until 60 s after its last stalled refusal.
 A binding whose account leak check found a TASK or WORK charge with no live owner
 is **Ready `False`** (reason `ExecSlotLeak`) in both classes, with "N exec
 account charge(s) have no live owner on <container>"; a due check that could not
-read reports the same reason with "could not be checked on <container>". A leak
+read reports the same reason with "could not be checked on <container>". IG
+also reports a check that could not read once three polls in a row cannot count
+the exited processes that keep their slots (above); one failed read keeps the
+last count, and an unknown count is never shown as 0. This applies also to a
+shared image without the class-change capability, where the account leak check
+does not run otherwise: such an image reaches `ExecSlotLeak` only this way. A leak
 wins over a full share. These reasons
 set only the Ready and the Degraded condition; the fence, the start gate and a
 protection fault already decide Ready before them and are never masked.
