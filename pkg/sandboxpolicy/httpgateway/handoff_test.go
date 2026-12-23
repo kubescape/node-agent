@@ -6,6 +6,7 @@ package httpgateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -238,6 +239,71 @@ func TestHandoffWaitsForTheGatewayPodsLimit(t *testing.T) {
 	f.probe(time.Second)
 	if len(f.sets) != 1 {
 		t.Fatalf("sets %v", f.sets)
+	}
+}
+
+// A standby whose sockets are not the pod it claims (a host-network process on the free pair) is refused and reported
+// once; the same answers without the check move the redirect.
+func TestHandoffRefusesAStandbyNotBoundToItsPod(t *testing.T) {
+	for _, checked := range []bool{true, false} {
+		t.Run(fmt.Sprintf("checked %v", checked), func(t *testing.T) {
+			f := newHandoffFixture(t)
+			var asked []string
+			if checked {
+				f.p.owns = func(p PortPair, uid string) error {
+					asked = append(asked, fmt.Sprintf("%d/%d %s", p.Listener, p.Health, uid))
+					return errors.New("a socket listening on port 18445 belongs to cgroup 7, outside the gateway pods")
+				}
+			}
+			*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+			*f.b = servingHealth(f.now, f.now)
+			f.probe(0)
+			for range 30 {
+				f.probe(time.Second)
+			}
+			if !checked {
+				if len(f.sets) != 1 {
+					t.Fatalf("without the check: sets %v, want one move", f.sets)
+				}
+				return
+			}
+			n := 0
+			for _, err := range f.errs {
+				if strings.Contains(err.Error(), "outside the gateway pods") {
+					n++
+				}
+			}
+			if len(f.sets) != 0 || n != 1 {
+				t.Fatalf("sets %v, %d reports; want no move and one report", f.sets, n)
+			}
+			if want := "18445/18446 " + f.b.PodUID; len(asked) == 0 || asked[0] != want {
+				t.Fatalf("asked %v, want %s", asked, want)
+			}
+		})
+	}
+}
+
+func TestCheckListeners(t *testing.T) {
+	pod, gateways := map[uint64]bool{10: true, 11: true}, map[uint64]bool{20: true}
+	ports := []uint16{18445, 18446}
+	for _, c := range []struct {
+		name string
+		all  []listener
+		err  string
+	}{
+		{"the pod's", []listener{{18445, 10}, {18446, 11}, {80, 99}}, ""},
+		{"shared with another gateway pod", []listener{{18445, 10}, {18445, 20}, {18446, 11}}, ""},
+		{"nothing on the health port", []listener{{18445, 10}}, "no socket of the pod listens on port 18446"},
+		{"only another gateway pod", []listener{{18445, 20}, {18446, 11}}, "no socket of the pod listens on port 18445"},
+		{"another cgroup", []listener{{18445, 99}, {18446, 11}}, "outside the gateway pods"},
+		{"another cgroup beside the pod's", []listener{{18445, 10}, {18445, 99}, {18446, 11}}, "outside the gateway pods"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := checkListeners(c.all, ports, pod, gateways)
+			if (c.err == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.err)) {
+				t.Fatalf("err %v, want %q", err, c.err)
+			}
+		})
 	}
 }
 

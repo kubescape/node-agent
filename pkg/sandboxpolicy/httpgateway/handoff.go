@@ -80,6 +80,8 @@ type handoffProber struct {
 	// limited reports that every gateway pod has its outbound limit in a refresh, the standby pod (by its pod UID)
 	// among them (nil: always).
 	limited func(standby Health) bool
+	// owns checks that the sockets on the standby pair are the claimed pod's (nil: not checked).
+	owns func(standby PortPair, podUID string) error
 	// returning: the handoff is off and the redirect still uses the pair it left (B). It moves back to A once A is
 	// healthy and limited, whatever its start time, and never away from A.
 	returning  bool
@@ -99,8 +101,8 @@ type handoffProber struct {
 	// redirect does not move; recheck runs the check again every round (nil: never).
 	noPublish bool
 	recheck   func() error
-	// reported is the standby the unconfirmed-limit report was made for, once per pod.
-	reported string
+	// reported and refused are the standbys the unconfirmed-limit and not-the-pod's reports were made for, once per pod.
+	reported, refused string
 	// certs is the active pod's last certificate answer, which the gate keeps too (haveCerts: one came since the
 	// last move).
 	certs     Health
@@ -149,7 +151,7 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 }
 
 // shouldFlip: the standby pod has been healthy for healthyFor with one start time, it is newer than the active pod or
-// that pod is down, and every gateway pod, the standby among them, is limited. Returning, only the move back to A, and
+// that pod is down, every gateway pod, the standby among them, is limited, and the standby pair's sockets are its own. Returning, only the move back to A, and
 // with no start time needed: the gateway of the shared-port upgrade reports none (its UID it does report).
 func (p *handoffProber) shouldFlip(active, standby Health) bool {
 	now := p.now()
@@ -187,7 +189,44 @@ func (p *handoffProber) shouldFlip(active, standby Health) bool {
 		}
 		return false
 	}
+	if p.owns != nil {
+		next := p.h.other(p.active)
+		if err := p.owns(next, standby.PodUID); err != nil {
+			if id := standby.PodUID + "@" + standby.StartedAt.String(); p.refused != id {
+				p.refused = id
+				p.reportf("gateway handoff: the pod on port %d claims pod UID %q, but %w, so the redirect stays on port %d", next.Listener, standby.PodUID, err, p.active)
+			}
+			return false
+		}
+	}
 	return true
+}
+
+// listener is a TCP listening socket: its port and the cgroup of the task that made it.
+type listener struct {
+	port   uint16
+	cgroup uint64
+}
+
+// checkListeners requires a listener of pod on each of ports, and every listener on them in pod or in another gateway
+// pod (sets of cgroup ids: each pod's cgroup and those below it).
+func checkListeners(all []listener, ports []uint16, pod, gateways map[uint64]bool) error {
+	for _, port := range ports {
+		found := false
+		for _, l := range all {
+			if l.port != port {
+				continue
+			}
+			if !pod[l.cgroup] && !gateways[l.cgroup] {
+				return fmt.Errorf("a socket listening on port %d belongs to cgroup %d, outside the gateway pods", port, l.cgroup)
+			}
+			found = found || pod[l.cgroup]
+		}
+		if !found {
+			return fmt.Errorf("no socket of the pod listens on port %d", port)
+		}
+	}
+	return nil
 }
 
 // down reports an active pod the gate counts unhealthy: Envoy or the processor does not answer, or its last

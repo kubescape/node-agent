@@ -519,11 +519,13 @@ func TestSecureMarkerDir(t *testing.T) {
 }
 
 // The handoff with the outbound limit on: a start on pair B (the pinned port) runs the limited handoff prober, serves
-// B, and moves to a newer pod on A only once a refresh lists that pod's UID with its limit attached.
+// B, and moves to a newer pod on A only once a refresh lists that pod's UID with its limit attached, and the sockets on
+// A are that pod's: a process in another cgroup answering on A with the pod's UID is refused.
 func TestManagerHandoffWithTheLimit(t *testing.T) {
 	e := newManagerEnv(t)
 	addr := gatewayAddr.Addr()
-	a := PortPair{Listener: gatewayAddr.Port(), Health: 18474}
+	// Not the env's gateway port, which the test process itself listens on.
+	a := PortPair{Listener: 18473, Health: 18474}
 	b := PortPair{Listener: 18475, Health: 18476}
 	r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup),
 		Gateway: netip.AddrPortFrom(addr, b.Listener), DrainPort: a.Listener, HealthPort: b.Health})
@@ -533,8 +535,10 @@ func TestManagerHandoffWithTheLimit(t *testing.T) {
 	r.Close()
 	cgB, _ := e.mkcgroup("gw-b")
 	cgA, _ := e.mkcgroup("gw-a")
+	rogue, _ := e.mkcgroup("rogue")
 	serveGatewayPod(t, addr, b.Health, "uid-b", time.Now().Add(-time.Hour))
 	var mu sync.Mutex
+	var refused atomic.Bool
 	pods := map[string]string{"uid-b": rel(cgB)}
 	deny, _ := ProxyDenySet(nil)
 	active := filepath.Join(t.TempDir(), "handoff", ActivePortFile)
@@ -551,7 +555,12 @@ func TestManagerHandoffWithTheLimit(t *testing.T) {
 			defer mu.Unlock()
 			return ProxySpec{Cgroups: slices.Sorted(maps.Values(pods)), Pods: maps.Clone(pods), Deny: deny}, nil
 		},
-		Report: func(err error) { t.Logf("manager: %v", err) },
+		Report: func(err error) {
+			t.Logf("manager: %v", err)
+			if strings.Contains(err.Error(), "outside the gateway pods") {
+				refused.Store(true)
+			}
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -561,14 +570,23 @@ func TestManagerHandoffWithTheLimit(t *testing.T) {
 	e.eventually("the gate redirecting on B", func() bool {
 		return m.GateStatus().State == GateRedirecting && read() == "18475"
 	})
-	// A newer pod on A that the refresh does not list yet: it waits.
-	serveGatewayPod(t, addr, a.Health, "uid-a", time.Now())
+	listenerA, healthA := netip.AddrPortFrom(addr, a.Listener), netip.AddrPortFrom(addr, a.Health).String()
+	// A process outside the pod took pair A and claims the new pod's UID, which the refresh does not list yet: it waits.
+	stopRogue := startGatewayPod(t, rogue, listenerA, healthA, "uid-a")
 	time.Sleep(600 * time.Millisecond)
 	if l, _ := cfgPortsNow(t, m); l != b.Listener {
 		t.Fatalf("moved to %d before a refresh listed the new pod", l)
 	}
+	// Listed now, with its limit attached: the sockets on A are still not the pod's.
 	mu.Lock()
 	pods["uid-a"] = rel(cgA)
 	mu.Unlock()
-	e.eventually("the redirect on A", func() bool { l, _ := cfgPortsNow(t, m); return l == a.Listener && read() == "18443" })
+	e.eventually("the rogue listener refused", refused.Load)
+	time.Sleep(600 * time.Millisecond)
+	if l, _ := cfgPortsNow(t, m); l != b.Listener {
+		t.Fatalf("moved to %d, whose sockets are not the pod's", l)
+	}
+	stopRogue()
+	startGatewayPod(t, cgA, listenerA, healthA, "uid-a")
+	e.eventually("the redirect on A", func() bool { l, _ := cfgPortsNow(t, m); return l == a.Listener && read() == "18473" })
 }

@@ -320,7 +320,13 @@ in use (`startedAt` on `/healthz/certs`) or the one in use is down; with the
 pod in use down, the first healthy round moves (the gate waits its own healthy
 period after the move). A standby that answers with the active pod's own UID is
 refused, and one healthy for `HealthyFor` whose limit is not confirmed (no UID,
-or none a refresh lists) is reported once and waits. Down means
+or none a refresh lists) is reported once and waits. The UID alone is not
+trusted: before the move, node-agent lists the TCP sockets listening in the
+node's network namespace (socket diagnostics, which report the cgroup of the
+task that made each socket; Linux 5.7 or later) and requires a listener on
+both ports of the pair, every one of them made in that pod's cgroup or one
+below it. A host-network process that took the free pair and claims a new
+pod's UID is refused, reported once per claimed pod, and waits. Down means
 what the gate counts unhealthy: Envoy or the processor does not answer, or the
 last certificate answer of the pod in use (kept while the endpoint is silent,
 as the gate keeps it, and reset on a move) cannot serve now: it cannot decrypt,
