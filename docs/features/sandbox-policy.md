@@ -245,7 +245,7 @@ no slot.
 
 The slot sections (privilege, network, file) load with no kernel list, like
 the shared exec engine; the file section also refuses a kernel older than
-6.12, the supported minimum. The root
+6.12. The root
 barrier loads with the file section, so the file section's check gates it
 too. At start each section runs IG's kernel admission
 (`fullruntime.AdmitKernel`, the shared exec engine's gate without its
