@@ -130,6 +130,14 @@ func TestAlertManagerTransportConfigErrorHidesPassword(t *testing.T) {
 	}
 }
 
+func TestAlertManagerTransportConfigIPv6Zone(t *testing.T) {
+	for _, address := range []string{"[fe80::1%eth0]:9093", "[fe80::1%25eth0]:9093", "http://[fe80::1%25eth0]:9093"} {
+		cfg, err := alertManagerTransportConfig(address)
+		require.NoError(t, err, address)
+		assert.Equal(t, "[fe80::1%eth0]:9093", cfg.Host, address)
+	}
+}
+
 func TestSendAlert(t *testing.T) {
 	// Set up a mock Alertmanager server
 	receivedData := make(chan []byte, 1)

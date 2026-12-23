@@ -61,6 +61,10 @@ func InitAlertManagerExporter(alertManagerURL string) *AlertManagerExporter {
 // The client takes the host, the path and the scheme separately.
 func alertManagerTransportConfig(alertManagerURL string) (*client.TransportConfig, error) {
 	if !strings.Contains(alertManagerURL, "://") {
+		if strings.HasPrefix(alertManagerURL, "[") && !strings.Contains(alertManagerURL, "%25") {
+			// host:port can hold a raw IPv6 zone, "[fe80::1%eth0]:9093", which a URL must escape.
+			alertManagerURL = strings.Replace(alertManagerURL, "%", "%25", 1)
+		}
 		alertManagerURL = "http://" + alertManagerURL
 	}
 	u, err := url.Parse(alertManagerURL)
