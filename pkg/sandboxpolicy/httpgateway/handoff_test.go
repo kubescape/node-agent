@@ -873,15 +873,14 @@ func TestProbeContextLeavesTimeForOwnership(t *testing.T) {
 	}
 }
 
-// deadlineProber records the deadline its context carries.
+// deadlineProber records the deadline its context carries; each prober has its own slot (they run concurrently).
 type deadlineProber struct {
 	h    *Health
-	seen *[]time.Time
+	seen *time.Time
 }
 
 func (p deadlineProber) Probe(ctx context.Context) Health {
-	d, _ := ctx.Deadline()
-	*p.seen = append(*p.seen, d)
+	*p.seen, _ = ctx.Deadline()
 	return *p.h
 }
 
@@ -901,19 +900,19 @@ func TestHandoffProbesKeepTheRoundWhenOwnershipCannotRun(t *testing.T) {
 			f := newHandoffFixture(t)
 			*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
 			*f.b = servingHealth(f.now, f.now)
-			var seen []time.Time
+			var seen [2]time.Time
 			f.p.probe = func(p PortPair) Prober {
 				if p == pairA {
-					return deadlineProber{f.a, &seen}
+					return deadlineProber{f.a, &seen[0]}
 				}
-				return deadlineProber{f.b, &seen}
+				return deadlineProber{f.b, &seen[1]}
 			}
 			tc.set(f)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			want, _ := ctx.Deadline()
 			f.p.Probe(ctx)
-			if len(seen) != 2 || !seen[0].Equal(want) || !seen[1].Equal(want) {
+			if !seen[0].Equal(want) || !seen[1].Equal(want) {
 				t.Fatalf("probe deadlines %v, want both %v", seen, want)
 			}
 		})
