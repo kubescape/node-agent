@@ -142,10 +142,10 @@ const (
 // (fullruntime.SharedProductKernel: the agent's own arch, amd64 or arm64;
 // readable BTF digest, release and build-id; on arm64 a release of 6.0 or
 // newer; bpf LSM active, ftrace enabled, no livepatch; the functions the
-// product attaches to in the kernel BTF) selects the shared
+// product attaches to and the kfuncs it calls, in the kernel BTF) selects the shared
 // engine and returns its identity. Every kernel is admitted the same way;
 // there is no kernel list. A refusal keeps the reason: the architecture, the
-// arm64 release floor, an identity check or a missing trace target with
+// arm64 release floor, an identity check or a missing trace target or kfunc (check trace-target) with
 // igbackend.ErrKernelNotQualified, a failed control check (bpf LSM, ftrace,
 // livepatch) with that check's error.
 func selectKernelEngine() (kernelEngine, fullruntime.KernelIdentity, error) {

@@ -930,8 +930,14 @@ func TestNewUnavailableSharedEngine(t *testing.T) {
 			if h.Started || !errors.Is(h.Unavailable, fullruntime.ErrSharedNativeUnavailable) || !errors.Is(h.Unavailable, tc.reason) || len(reported) != 1 {
 				t.Fatalf("health %+v reported %v", h, reported)
 			}
-			if _, err := e.ensureNode(context.Background()); !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) {
-				t.Fatalf("unavailable engine started: %v", err)
+			// Every start fails at once with the refusal: no backoff, no retry.
+			for range 3 {
+				if _, err := e.ensureNode(context.Background()); !errors.Is(err, fullruntime.ErrSharedNativeUnavailable) || strings.Contains(err.Error(), "retry in") {
+					t.Fatalf("unavailable engine start: %v", err)
+				}
+			}
+			if h := e.Health(); h.StartErr != nil || e.startBackoff != 0 {
+				t.Fatalf("unavailable engine retries its start: StartErr %v, backoff %s", h.StartErr, e.startBackoff)
 			}
 			status := &api.NodeStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}}
 			ApplySharedNodeHealth(status, h, 1, metav1.Now())

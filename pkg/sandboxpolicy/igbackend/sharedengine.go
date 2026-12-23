@@ -249,8 +249,10 @@ type SharedEngine struct {
 	imageClassChange bool
 
 	// unavailable is the product start's refusal at agent start (kernel or
-	// image selection, manifest binding, profile): nothing ever starts and
-	// health reports it. Set only at construction.
+	// image selection, manifest binding, profile): nothing ever starts, and
+	// health reports it. Set only by refuse, in NewSharedProductEngine and
+	// NewUnavailableSharedEngine, before the engine is returned, and never
+	// changed after that. So it is read without a lock (ensureNode, Health).
 	unavailable error
 
 	mu sync.Mutex // instances, cgroups and closing; never held across IG calls
@@ -403,6 +405,10 @@ func (e *SharedEngine) ensureNode(ctx context.Context) (sharedNode, error) {
 	defer e.startMu.Unlock()
 	if e.closed {
 		return nil, fmt.Errorf("shared engine closed")
+	}
+	// Refused at agent start: never started, so no backoff and no retry.
+	if e.unavailable != nil {
+		return nil, fmt.Errorf("start shared node: %w", e.unavailable)
 	}
 	e.nodeMu.Lock()
 	node, startErr, retryAt := e.node, e.startErr, e.retryAt
