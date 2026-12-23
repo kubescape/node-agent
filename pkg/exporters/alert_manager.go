@@ -74,9 +74,13 @@ func alertManagerTransportConfig(alertManagerURL string) (*client.TransportConfi
 	if u.Hostname() == "" {
 		return nil, errors.New("alertmanager URL must contain a host")
 	}
-	if strings.Contains(u.Path, "%") {
-		// The client decodes the path a second time, so every request would fail.
-		return nil, errors.New("alertmanager URL path must not contain a percent sign")
+	if u.User != nil {
+		// The client would drop it, so every request would arrive without credentials.
+		return nil, errors.New("alertmanager URL must not contain a user or a password")
+	}
+	if strings.ContainsAny(u.Path, "%?#") {
+		// The client parses the decoded path a second time, so requests would fail or go to another path.
+		return nil, errors.New("alertmanager URL path must not contain an encoded %, ? or #")
 	}
 	return client.DefaultTransportConfig().
 		WithHost(u.Host).

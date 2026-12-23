@@ -116,13 +116,14 @@ func TestAlertManagerExporterURL(t *testing.T) {
 }
 
 func TestAlertManagerExporterInvalidURL(t *testing.T) {
-	for _, url := range []string{"", "http://", "tcp://alertmanager:9093", "http://alertmanager:port", "http://alertmanager:9093/team%25ops"} {
+	for _, url := range []string{"", "http://", "tcp://alertmanager:9093", "http://alertmanager:port", "http://alertmanager:9093/team%25ops",
+		"http://alertmanager:9093/team%3Fops", "http://alertmanager:9093/team%23ops", "http://user:s3cret@alertmanager:9093"} {
 		assert.Nil(t, InitAlertManagerExporter(url), "url %q", url)
 	}
 }
 
 func TestAlertManagerTransportConfigErrorHidesPassword(t *testing.T) {
-	for _, url := range []string{"http://user:s3cret@alertmanager:port", "http://user:s3cret/x@alertmanager:9093"} {
+	for _, url := range []string{"http://user:s3cret@alertmanager:port", "http://user:s3cret/x@alertmanager:9093", "http://user:s3cret@alertmanager:9093"} {
 		_, err := alertManagerTransportConfig(url)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "s3cret")
