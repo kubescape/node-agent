@@ -124,11 +124,12 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 	go func() { defer wg.Done(); active = p.probe(cur).Probe(ctx) }()
 	go func() { defer wg.Done(); standby = p.probe(next).Probe(ctx) }()
 	wg.Wait()
-	switch {
-	case active.CertsAnswered:
+	if active.CertsAnswered {
 		p.certs, p.haveCerts, p.haveStart = active, true, true
-	case !active.Envoy || !active.Processor:
-		// A pod on the pair is gone or failing: the start time kept from it may not be the next one's.
+	}
+	if !active.Envoy || !active.Processor {
+		// A pod on the pair is gone or failing, whatever its node controller answered: the start time kept from it
+		// may not be the next one's. The certificate validity stays.
 		p.haveStart = false
 	}
 	if p.shouldFlip(active, standby) {
