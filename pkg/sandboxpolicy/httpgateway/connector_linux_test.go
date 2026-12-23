@@ -705,7 +705,7 @@ func TestConnectorReadiness(t *testing.T) {
 // TestConnectorGrace: a connector missing for less than ConnectorGrace after it was last seen guarded
 // (node-agent's pod replaced) leaves the gateway up, its netns connections failing closed; past the
 // grace, or before any connector was guarded, it counts as down. The grace renews only while the
-// connector can serve (its entry at 2), and carries over a restart only from a pinned guard.
+// connector can serve (its entry at 2), and a restart keeps its original end (the pinned mark).
 func TestConnectorGrace(t *testing.T) {
 	g := newGuardEnv(t)
 	deny, _ := ProxyDenySet(nil)
@@ -739,7 +739,7 @@ func TestConnectorGrace(t *testing.T) {
 	if h := probe.Probe(context.Background()); h.ProxyUnlimited {
 		t.Error("down within the grace")
 	}
-	// node-agent restarts: the pinned guard carries the grace over.
+	// node-agent restarts within the grace: the pinned mark keeps its end.
 	g.redirect.Close()
 	g.load()
 	m, probe = newManager()
@@ -759,7 +759,7 @@ func TestConnectorGrace(t *testing.T) {
 	if err := g.redirect.coll.Maps[MapConnectorCgroups].Put(ids[0], connectorOwner); err != nil {
 		t.Fatal(err)
 	}
-	g.redirect.connectorGuardedAt.Store(time.Now().Add(-ConnectorGrace - time.Second).UnixNano())
+	g.redirect.connectorGuardedAt.Store(int64(pastGrace(t)))
 	for i := 0; i < 3; i++ {
 		if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
 			t.Errorf("probe %d: healthy with the entry at 1 past the grace", i)
@@ -773,13 +773,36 @@ func TestConnectorGrace(t *testing.T) {
 	}
 	// The connector goes and the grace runs out.
 	connector = nil
-	g.redirect.connectorGuardedAt.Store(time.Now().Add(-ConnectorGrace - time.Second).UnixNano())
+	g.redirect.connectorGuardedAt.Store(int64(pastGrace(t)))
 	if err := m.refreshProxy(context.Background()); err == nil || !strings.Contains(err.Error(), "counts as down") {
 		t.Errorf("refresh past the grace: %v", err)
 	}
 	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
 		t.Error("healthy past the grace")
 	}
+	// node-agent restarts after the grace ran out: the restart does not start it again.
+	if err := writeConnectorSeen(g.pinDir, pastGrace(t)); err != nil {
+		t.Fatal(err)
+	}
+	g.redirect.Close()
+	g.load()
+	m, probe = newManager()
+	if err := m.refreshProxy(context.Background()); err == nil || !strings.Contains(err.Error(), "counts as down") {
+		t.Errorf("refresh after a restart past the grace: %v", err)
+	}
+	if h := probe.Probe(context.Background()); !h.ProxyUnlimited {
+		t.Error("a restart past the grace started it again")
+	}
+}
+
+// pastGrace is a CLOCK_MONOTONIC time just over ConnectorGrace ago.
+func pastGrace(t *testing.T) uint64 {
+	t.Helper()
+	now, err := monoNow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return now - uint64(ConnectorGrace) - uint64(time.Second)
 }
 
 // sharedBinary is a copy of this test binary that other users can run: the go test build

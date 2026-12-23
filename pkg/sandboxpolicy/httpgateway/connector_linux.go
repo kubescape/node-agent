@@ -7,9 +7,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -221,7 +224,7 @@ func (r *Redirect) ConnectorAttached(paths []string) bool {
 			return false
 		}
 	}
-	r.connectorGuardedAt.Store(time.Now().UnixNano())
+	r.connectorSeen()
 	return true
 }
 
@@ -231,23 +234,63 @@ func (r *Redirect) ConnectorAttached(paths []string) bool {
 // guarded, also by the node-agent before a restart; never for a connector not yet guarded.
 var ConnectorGrace = 2 * time.Minute
 
-// connectorWasPinned reports whether the pinned connector_cgroups holds a cgroup whose guard was
-// complete and pinned: a connector that served before this process started.
-func (r *Redirect) connectorWasPinned() bool {
-	var id uint64
-	var v uint8
-	it := r.coll.Maps[MapConnectorCgroups].Iterate()
-	for it.Next(&id, &v) {
-		if v == connectorOwnerPinned {
-			return true
+// connectorSeenPrefix names an empty directory in the pin directory whose suffix is when the
+// connector was last seen guarded (CLOCK_MONOTONIC ns): a restart keeps the grace's original end.
+const connectorSeenPrefix = "connector_seen_"
+
+// connectorSeenEvery bounds how often the mark is rewritten; it may lag the last sighting by this much.
+const connectorSeenEvery = 10 * time.Second
+
+// connectorSeen records that the connector is guarded now, in memory and, at most every
+// connectorSeenEvery, in the pin directory.
+func (r *Redirect) connectorSeen() {
+	now, err := monoNow()
+	if err != nil {
+		return
+	}
+	prev := r.connectorGuardedAt.Swap(int64(now))
+	if prev != 0 && now-uint64(prev) < uint64(connectorSeenEvery) && r.connectorSeenPinned.Load() {
+		r.connectorGuardedAt.Store(prev)
+		return
+	}
+	r.connectorSeenPinned.Store(writeConnectorSeen(r.pinDir, now) == nil)
+}
+
+// writeConnectorSeen replaces the mark with one for at.
+func writeConnectorSeen(dir string, at uint64) error {
+	name := filepath.Join(dir, connectorSeenPrefix+strconv.FormatUint(at, 10))
+	if err := os.Mkdir(name, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), connectorSeenPrefix) && filepath.Join(dir, e.Name()) != name {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}
-	return false
+	return nil
+}
+
+// readConnectorSeen returns the latest mark in dir (0: none).
+func readConnectorSeen(dir string) uint64 {
+	entries, _ := os.ReadDir(dir)
+	var last uint64
+	for _, e := range entries {
+		if v, err := strconv.ParseUint(strings.TrimPrefix(e.Name(), connectorSeenPrefix), 10, 64); err == nil && strings.HasPrefix(e.Name(), connectorSeenPrefix) && v > last {
+			last = v
+		}
+	}
+	return last
 }
 
 // connectorInGrace reports whether the connector was last seen guarded within ConnectorGrace.
 func (r *Redirect) connectorInGrace() bool {
-	return time.Since(time.Unix(0, r.connectorGuardedAt.Load())) < ConnectorGrace
+	at := r.connectorGuardedAt.Load()
+	now, err := monoNow()
+	return at != 0 && err == nil && now-uint64(at) < uint64(ConnectorGrace)
 }
 
 // adoptConnectorLinks swaps this process's programs into the pinned guard links. A pin that cannot

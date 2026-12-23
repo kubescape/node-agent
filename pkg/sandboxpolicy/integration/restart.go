@@ -59,7 +59,7 @@ var restartPinRoot = RestartPinRoot
 // netns connector guard while a socket it protects may live), and anything else.
 // root itself goes once empty.
 func removePinRoot(root string) error {
-	errs := []error{removeGatewayPins(root), igbackend.RemoveRestartPins(root, liftedSections...)}
+	errs := []error{removeGatewayPins(root), removeSectionPins(root, liftedSections...)}
 	entries, err := os.ReadDir(root)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		errs = append(errs, err)

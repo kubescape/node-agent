@@ -648,13 +648,12 @@ its guard not fully attached and pinned with its entry at 2 (checked on every
 probe, like the gateway pods' limit), for 2 minutes since it was last seen so.
 Within that grace, as when the connector restarts with node-agent's pod, the
 connector refuses every request, so the gateway's new netns connections fail
-closed, never from the node's address. The grace carries over a node-agent
-restart only from a connector that was guarded and pinned before it (its
-`connector_cgroups` entry at 2); a connector never guarded gets none, so a
-connector that stays broken counts the gateway as down at every start. An
-older connector cgroup keeps its entry at 2 while one of its sockets lives, so
-with a long-lived upstream connection a new connector that stays broken still
-gets the grace at each start (its new netns connections fail closed meanwhile). While
+closed, never from the node's address. A node-agent restart keeps the grace's
+original end: when the connector was last seen guarded is kept in the pin
+directory (an empty `connector_seen_<CLOCK_MONOTONIC ns>` directory, rewritten
+at most every 10 s), so a restart neither starts nor extends it, and a
+connector never seen guarded gets none: one that stays broken counts the
+gateway as down at every start. While
 node-agent itself is away, its 30 s lease still applies: `deny` bindings keep
 redirecting, `allow` bindings go direct once the lease lapses, as for any
 node-agent outage. Past the grace the policy's `onUnavailable` applies as for
@@ -970,7 +969,8 @@ The directory also holds the loader's own maps (`pending`, `cfg`, `stats`, `pass
 `proxy_deny`, `proxy_allow`, `proxy_stats`, `connector_cgroups`), one `link_<program>` pin per
 attachment at the pods cgroup, one `link_proxy_<cgroup id>_<program>` pin per
 gateway pod attachment and one `link_connector_<cgroup id>_<program>` pin per
-connector attachment. They are not part of the contract, except that the
+connector attachment, and the empty `connector_seen_<ns>` directory (when the
+connector was last seen guarded). They are not part of the contract, except that the
 connector reads the gateway pods' cgroup ids from the `link_proxy_` names.
 
 **Access.** The kernel creates every pin root-owned, mode 0600. After each

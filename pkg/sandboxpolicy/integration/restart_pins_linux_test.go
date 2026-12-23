@@ -45,14 +45,39 @@ func pinRoot(t *testing.T) (root string, gatewayCalls *int) {
 	restartPinRoot = func() string { return root }
 	removeRestartPins = RemoveRestartPins
 	t.Cleanup(func() { removeGatewayPins, restartPinRoot, removeRestartPins = savedGW, savedRoot, savedPins })
+	fixtureSectionPins(t)
 	return root, &calls
 }
+
+// fixtureSectionPins stands in for removeSectionPins: only the fixture's section directories go,
+// never the host's section state maps under /sys/fs/bpf.
+func fixtureSectionPins(t *testing.T) {
+	t.Helper()
+	saved := removeSectionPins
+	fixtureSectionCalls = 0
+	removeSectionPins = func(root string, sections ...string) error {
+		fixtureSectionCalls++
+		for _, s := range sections {
+			if err := os.RemoveAll(filepath.Join(root, s)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	t.Cleanup(func() { removeSectionPins = saved })
+}
+
+// fixtureSectionCalls counts the cleanups that went through removeSectionPins.
+var fixtureSectionCalls int
 
 // checkPinRoot: everything is gone but what the gateway remover kept.
 func checkPinRoot(t *testing.T, root string, gatewayCalls int) {
 	t.Helper()
 	if gatewayCalls != 1 {
 		t.Errorf("the gateway's pins went through its remover %d times, want 1", gatewayCalls)
+	}
+	if fixtureSectionCalls != 1 {
+		t.Errorf("the sections' pins went through removeSectionPins %d times, want 1", fixtureSectionCalls)
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil || len(entries) != 1 || entries[0].Name() != gatewayPinDir {
@@ -188,6 +213,7 @@ func TestCleanupKeepsALiveConnectorGuard(t *testing.T) {
 			removeRestartPins = RemoveRestartPins
 			t.Cleanup(func() { restartPinRoot, removeRestartPins = savedRoot, savedPins })
 			liftGate(t, false)
+			fixtureSectionPins(t)
 			cleanup := func() {
 				if uninstall {
 					s, _ := testService(t)
