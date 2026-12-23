@@ -33,8 +33,6 @@ on:
     secrets:
       SNYK_TOKEN:
         required: false
-      GITGUARDIAN_API_KEY:
-        required: false
 
 # Keep reusable defaults within the caller's permission ceiling.
 permissions:
@@ -46,16 +44,13 @@ jobs:
     name: check if secrets are set
     runs-on: ubuntu-latest
     outputs:
-      run-gitgardian: ${{ steps.check-secret-set.outputs.is-gitgardian-set }}
       run-snyk: ${{ steps.check-secret-set.outputs.is-snyk-set }}
     steps:
       - name: Check whether unity activation requests should be done
         id: check-secret-set
         env:
-          GITGUARDIAN_API_KEY: ${{ secrets.GITGUARDIAN_API_KEY }}
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: |
-          echo "is-gitgardian-set=${{ env.GITGUARDIAN_API_KEY != '' }}" >> $GITHUB_OUTPUT
           echo "is-snyk-set=${{ env.SNYK_TOKEN != '' }}" >> $GITHUB_OUTPUT
 
   # Setup-Environment:
@@ -119,11 +114,11 @@ jobs:
       # image carries (build/Dockerfile); without it the fence is not compiled.
       - name: Test race conditions
         if: ${{ env.CGO_ENABLED == 1 }}
-        run: go test -exec "sudo --preserve-env=CI" -v -race -tags fence_retirement_helper $(go list -tags fence_retirement_helper ${{ inputs.UNIT_TESTS_PATH }} | grep -v /e2e | grep -v /forkdrift)
+        run: go test -exec "sudo --preserve-env=CI" -v -race -tags fence_retirement_helper $(go list -tags fence_retirement_helper ${{ inputs.UNIT_TESTS_PATH }} | grep -v /e2e | grep -v /forkdrift | grep -v /importboundary/linkdeps)
 
       - name: Test without race conditions
         if: ${{ env.CGO_ENABLED != 1 }}
-        run: go test -exec "sudo --preserve-env=CI" -v -tags fence_retirement_helper $(go list -tags fence_retirement_helper ${{ inputs.UNIT_TESTS_PATH }} | grep -v /e2e | grep -v /forkdrift)
+        run: go test -exec "sudo --preserve-env=CI" -v -tags fence_retirement_helper $(go list -tags fence_retirement_helper ${{ inputs.UNIT_TESTS_PATH }} | grep -v /e2e | grep -v /forkdrift | grep -v /importboundary/linkdeps)
 
       # Compares the root barrier copy with the inspektor-gadget version go.mod
       # pins. Without sudo, so it finds the runner's module cache. With CI set
@@ -131,6 +126,14 @@ jobs:
       - name: Root barrier fork drift
         if: ${{ !cancelled() }}
         run: go test -v -count=1 ./pkg/ebpf/gadgets/common/rootbarrier/forkdrift/
+
+      # go list -deps on the packages that use IG's container types: none may
+      # link IG's container collection, client-go's clientset or the ECS SDK.
+      # Without sudo, so it finds the runner's module cache. With CI set it
+      # fails when it cannot run go list.
+      - name: Container types link boundary
+        if: ${{ !cancelled() }}
+        run: go test -v -count=1 ./pkg/importboundary/linkdeps/
 
       - name: Initialize CodeQL
         continue-on-error: true

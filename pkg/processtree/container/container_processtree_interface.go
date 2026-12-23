@@ -3,7 +3,7 @@ package containerprocesstree
 import (
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/goradd/maps"
-	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection/containertypes"
 )
 
 type ContainerProcessTree interface {

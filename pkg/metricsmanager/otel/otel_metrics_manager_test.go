@@ -61,6 +61,7 @@ func TestSandboxPolicyVerdictTelemetryMetrics(t *testing.T) {
 	for _, result := range kernelResults {
 		manager.ReportSandboxPolicyKernelEvents(result, 1)
 	}
+	manager.ReportSandboxPolicySectionKernelEvents("file", "dropped", 7)
 	manager.ReportSandboxPolicyDecodeErrors(3)
 	manager.SetSandboxPolicyKernelStatsComplete(false)
 
@@ -74,6 +75,16 @@ func TestSandboxPolicyVerdictTelemetryMetrics(t *testing.T) {
 	for _, scopeMetrics := range resourceMetrics.ScopeMetrics {
 		for _, exportedMetric := range scopeMetrics.Metrics {
 			switch exportedMetric.Name {
+			case "node_agent.sandbox_policy.section_kernel.events.total":
+				sum, ok := exportedMetric.Data.(metricdata.Sum[int64])
+				require.True(t, ok)
+				require.Len(t, sum.DataPoints, 1)
+				point := sum.DataPoints[0]
+				assert.Equal(t, int64(7), point.Value)
+				assert.ElementsMatch(t, []attribute.KeyValue{
+					attribute.String("section", "file"), attribute.String("result", "dropped"),
+				}, point.Attributes.ToSlice())
+				found[exportedMetric.Name] = true
 			case "node_agent.sandbox_policy.decode_errors.total":
 				sum, ok := exportedMetric.Data.(metricdata.Sum[int64])
 				require.True(t, ok)
@@ -89,7 +100,7 @@ func TestSandboxPolicyVerdictTelemetryMetrics(t *testing.T) {
 			}
 		}
 	}
-	assert.Len(t, found, 2)
+	assert.Len(t, found, 3)
 }
 
 func assertCounterAttributeValues(

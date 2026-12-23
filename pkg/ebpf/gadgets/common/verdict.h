@@ -65,6 +65,19 @@ static __always_inline void verdict_count(__u32 key)
 
 #define VERDICT_REPORTS_PER_SECOND 100
 
+// Budget two report windows on four CPUs (measurements in README.md).
+// Each record has an 8-byte header and rounds up to 8 bytes. A reservation
+// must leave space in the ring, so an exact fit is too small.
+#define VERDICT_RING_RECORDS (4 * 2 * VERDICT_REPORTS_PER_SECOND)
+#define VERDICT_RING(name, record, bytes)                                     \
+	_Static_assert((bytes) > VERDICT_RING_RECORDS *                       \
+			      ((sizeof(record) + 8 + 7) & ~7UL),              \
+		       "verdict ring too small for two report windows");      \
+	struct {                                                              \
+		__uint(type, BPF_MAP_TYPE_RINGBUF);                           \
+		__uint(max_entries, bytes);                                   \
+	} name SEC(".maps")
+
 struct report_window {
 	__u64 second;
 	__u32 attempts;
