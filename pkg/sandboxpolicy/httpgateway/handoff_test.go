@@ -646,3 +646,30 @@ func TestHandoffPublishOnlyToACheckedDirectory(t *testing.T) {
 		t.Fatalf("active port %v, %v; want mode 0644", fi, err)
 	}
 }
+
+// Right after a move the old pod is still healthy: one slow round from the new pod (a timeout) does not send the
+// redirect back, while a refusal does at once.
+func TestHandoffWaitsOnATimeoutButNotOnARefusal(t *testing.T) {
+	f := newHandoffFixture(t)
+	*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+	*f.b = servingHealth(f.now, f.now)
+	f.probe(0)
+	f.probe(10 * time.Second)
+	if len(f.sets) != 1 || f.sets[0] != pairB.Listener {
+		t.Fatalf("no move to the new pod: %v", f.sets)
+	}
+	slow := servingHealth(f.b.StartedAt, f.now)
+	slow.Envoy, slow.TimedOut = false, true
+	*f.b = slow
+	f.probe(time.Second)
+	if len(f.sets) != 1 {
+		t.Fatalf("one slow answer sent the redirect back: %v", f.sets)
+	}
+	refused := servingHealth(f.b.StartedAt, f.now)
+	refused.Envoy = false
+	*f.b = refused
+	f.probe(time.Second)
+	if len(f.sets) != 2 || f.sets[1] != pairA.Listener {
+		t.Fatalf("a refusing pod kept the redirect: %v", f.sets)
+	}
+}

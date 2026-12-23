@@ -167,8 +167,9 @@ func (p *handoffProber) shouldFlip(active, standby Health) bool {
 		return false // no move the active port cannot tell the gateway pods about (the healthy period still counts)
 	}
 	down := p.down(active, now)
-	// The active pod down: the first healthy round moves, since the gate waits its own healthy period after the move.
-	if !down && now.Sub(p.standbySince) < p.healthyFor {
+	// The active pod down: the first healthy round moves, since the gate waits its own healthy period after the move. A
+	// round that only timed out (a slow answer, or node-agent starved) keeps the normal wait.
+	if (!down || active.TimedOut) && now.Sub(p.standbySince) < p.healthyFor {
 		return false
 	}
 	if !p.returning && !down {
