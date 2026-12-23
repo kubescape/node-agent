@@ -93,7 +93,7 @@ func parseSyslogAddress(address, defaultProtocol string) (string, string, error)
 	}
 	protocol := strings.ToLower(scheme)
 	if protocol != "tcp" && protocol != "udp" {
-		return "", "", fmt.Errorf("unsupported scheme %q in %q, want tcp or udp", scheme, address)
+		return "", "", fmt.Errorf("unsupported scheme %q, want tcp or udp", scheme)
 	}
 	return protocol, strings.TrimSuffix(host, "/"), nil
 }

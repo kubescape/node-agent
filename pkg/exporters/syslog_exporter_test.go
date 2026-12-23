@@ -164,9 +164,10 @@ func TestInitSyslogExporter_Address(t *testing.T) {
 }
 
 func TestParseSyslogAddress_UnsupportedScheme(t *testing.T) {
-	for _, address := range []string{"unix:///dev/log", "unixgram:///dev/log", "://127.0.0.1:514", "http://127.0.0.1:514"} {
+	for _, address := range []string{"unix:///dev/log", "unixgram:///dev/log", "://127.0.0.1:514", "http://127.0.0.1:514", "https://user:s3cret@127.0.0.1:514"} {
 		_, _, err := parseSyslogAddress(address, "udp")
-		assert.Error(t, err, address)
+		require.Error(t, err, address)
+		assert.NotContains(t, err.Error(), "s3cret")
 	}
 }
 
