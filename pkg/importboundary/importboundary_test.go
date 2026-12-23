@@ -18,9 +18,11 @@ const module = "github.com/kubescape/node-agent"
 // dependency that another module brings in (for example client-go through
 // Inspektor Gadget's container-collection) is that module's to cut. So each
 // rule says "no node-agent package on this path imports X". Known chains
-// through other modules today: client-go through IG container-collection and
-// (util/jsonpath only) k8s-interface workloadinterface -> armometadata ->
-// Cilium; the OTel SDK through go-logger -> uptrace.
+// through other modules today: (util/jsonpath only) k8s-interface
+// workloadinterface -> armometadata -> Cilium; the OTel SDK through go-logger
+// -> uptrace. The test in pkg/importboundary/linkdeps follows the whole build
+// graph to check that the packages using IG's container types link neither
+// IG container-collection nor client-go's clientset.
 type boundary struct {
 	root string
 	// notModule are node-agent packages that must not be reachable.

@@ -2,7 +2,7 @@ package utils
 
 import (
 	"github.com/armosec/armoapi-go/armotypes"
-	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
+	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection/containertypes"
 )
 
 // IsHostContainer reports whether container is the virtual host
