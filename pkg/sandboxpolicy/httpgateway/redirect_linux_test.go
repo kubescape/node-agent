@@ -1835,7 +1835,7 @@ func TestKillListenerFamilies(t *testing.T) {
 // setLease writes the lease, keeping the gateway.
 func (e *env) setLease(until uint64) {
 	e.t.Helper()
-	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, &leaseState{until: until}); err != nil {
+	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, nil, &leaseState{until: until}); err != nil {
 		e.t.Fatal(err)
 	}
 }
@@ -1901,7 +1901,7 @@ func TestLeaseFailsAllowOpen(t *testing.T) {
 func TestSetGatewayKeepsLease(t *testing.T) {
 	e := newEnv(t)
 	want := leaseState{until: 12345, pending: true}
-	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, &want); err != nil {
+	if err := e.redirect.writeConfig(gatewayAddr, netip.Addr{}, nil, &want); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.redirect.SetGateway(netip.AddrPortFrom(gatewayAddr.Addr(), gatewayAddr.Port()+1), netip.Addr{}); err != nil {

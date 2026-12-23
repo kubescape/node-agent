@@ -40,6 +40,10 @@ type Health struct {
 	DecryptValidUntil time.Time
 	// RootFingerprint is the root CA the node's intermediate chains to.
 	RootFingerprint string
+	// StartedAt is when the gateway pod took its port pair (zero: an image without the blue/green handoff).
+	StartedAt time.Time
+	// PodUID is the gateway pod's UID ("": an image without the blue/green handoff).
+	PodUID string
 	// ProxyUnlimited: a gateway pod on the node has no outbound limit attached yet.
 	ProxyUnlimited bool
 	// TimedOut: Envoy or the processor failed, and each that failed got no
@@ -113,12 +117,15 @@ func (p HTTPProber) Probe(ctx context.Context) Health {
 			CanDecrypt        bool      `json:"canDecrypt"`
 			DecryptValidUntil time.Time `json:"decryptValidUntil"`
 			RootFingerprint   string    `json:"rootFingerprint"`
+			StartedAt         time.Time `json:"startedAt"`
+			PodUID            string    `json:"podUID"`
 		}
 		if json.Unmarshal(body, &certs) != nil {
 			return
 		}
 		h.CertsAnswered, h.CanDecrypt = true, certs.CanDecrypt
 		h.DecryptValidUntil, h.RootFingerprint = certs.DecryptValidUntil, normalizeFingerprint(certs.RootFingerprint)
+		h.StartedAt, h.PodUID = certs.StartedAt, certs.PodUID
 	}()
 	wg.Wait()
 	h.TimedOut = (!h.Envoy || !h.Processor) && (h.Envoy || envoyLate) && (h.Processor || processorLate)

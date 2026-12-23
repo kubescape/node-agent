@@ -298,6 +298,85 @@ known. Each such case is counted per pod (`PreAttachBypass` in `Status`): the
 pod may still hold direct connections that the redirect would now send to the
 gateway.
 
+### Gateway upgrades
+
+With `sandboxPolicyGatewayHandoffPort` and `sandboxPolicyGatewayHandoffHealthPort`
+set, a gateway upgrade is a blue/green handoff between two port pairs: A
+(`sandboxPolicyGatewayListenPort`, `sandboxPolicyGatewayHealthPort`) and B (the
+handoff ports). The redirect's `cfg` map holds the listener port in use; a
+restart keeps the one the pinned map holds. node-agent writes that port to
+`sandboxPolicyGatewayActivePortFile` (default
+`/run/kubescape-sandbox-handoff/active-port`, a directory no gateway pod keeps
+sockets in, unlike the lookup socket's) for the gateway pods: a new pod takes
+the other pair, and is Ready only once `active-port` names its listener.
+
+Every probe round asks both health ports. The gate sees only the pair in use.
+node-agent moves the redirect to the other pair when its pod has been healthy
+(Envoy, processor, certificates, as for the gate) for `HealthyFor` with one
+`startedAt` and UID, its outbound limit is attached (by the `podUID` it reports on
+`/healthz/certs`; a pod the last refresh did not see asks for a refresh and
+waits) and every other gateway pod's is too, and that pod is newer than the one
+in use (`startedAt` on `/healthz/certs`) or the one in use is down; with the
+pod in use down (a refusal, an error answer or certificates it cannot serve
+with), the first healthy round moves (the gate waits its own healthy period
+after the move); a round that only timed out keeps the normal wait, unless the last
+certificate answer cannot serve (cannot decrypt, or inside the margin). A standby that answers with the active pod's own UID is
+refused, and one healthy for `HealthyFor` whose limit is not confirmed (no UID,
+or none a refresh lists) is reported once and waits. Down means
+what the gate counts unhealthy: Envoy or the processor does not answer, or the
+last certificate answer of the pod in use (kept while the endpoint is silent,
+as the gate keeps it, and reset on a move) cannot serve now: it cannot decrypt,
+or its validity is inside the margin. Silence alone does not move the redirect
+back to an older pod until that last answer runs into the margin; a newer pod
+still moves in on the kept start time. A round with Envoy or the processor down
+drops the kept start time (the pod on the pair may be replaced), and until the
+next answer the redirect stays.
+
+The move writes the new port into `cfg`, keeping the lease, and the old one as
+`drain_port`: the old pod's listener still gets `SO_ORIGINAL_DST` answers (the
+same address and `conns` checks) for connections it accepted before the move,
+and the kill on recovery leaves connections to it alone. Then it writes
+`active-port`. New connections go to the new pod; open ones stay on the old
+one, which drains after the DaemonSet controller stops it. The redirect never
+moves back to the older pod while the newer one serves. A restart keeps
+`drain_port` as the other pair's listener.
+
+`active-port` is read back every round and written again when it does not hold
+the port in use (a failed write, or a file someone changed or removed). The read
+takes only a small regular file, without following a link or blocking (a FIFO,
+a device or a large file is refused and the file is written again), so the
+probe round and the lease renewal after it never wait on it. When the handoff
+starts, node-agent creates its own directory (`/run/kubescape-sandbox-handoff`,
+the default and the chart's) as root's 0755; it never changes the lookup
+socket's directory, which a shared-port gateway uses for its own sockets. Any
+other active-port directory is checked, never changed: one that is not root's
+or is writable by others is reported, since a gateway process could replace the
+file there, and while the check fails (it runs again every round) node-agent
+writes no active port and does not move the redirect: the new gateway pod stays
+unready and the old one serves. The file is written to a temporary name, its mode set through the open descriptor, then renamed into place. A failed write leaves the new pod unready,
+so the rollout waits with the old pod still running; the next round retries.
+The active port file may not be in the lookup socket's directory, and only a
+regular file at its name is ever removed.
+
+`cfg` also keeps, for node-agent alone, the health port of the pod the redirect
+uses. When node-agent starts with the handoff off and the pinned `cfg` still
+redirects to another pair, it does not move the redirect to the shared port at
+once: it keeps the pinned port, probes that pod on the kept health port, writes
+`active-port`, and moves the redirect to the shared port once its pod is healthy
+for `HealthyFor` and a refresh lists that pod, by the UID it reports, with its
+outbound limit attached (the shared-port gateway reports its UID but no start
+time). It never moves away
+from the shared port again. The chart's shared-port pod is not Ready while
+`active-port` names another port, so either rollout order works: a gateway that
+rolls first waits for node-agent, and a node-agent that restarts first stays on
+the old pod until the new one serves. Otherwise, with the handoff off,
+node-agent removes `active-port` once `cfg` holds the shared port (a failed
+removal is retried), so gateway pods take pair A and share it. With the
+redirect off, it is removed after the pins are, and kept when they cannot be
+removed or no host bpffs is visible; a failed removal is retried. A restart
+keeps a pinned draining listener that is not the one in use, so the pod the
+redirect left keeps its lookups while it drains.
+
 ### Node-agent lease
 
 The gate values are written by node-agent, so on their own they would stay
@@ -366,11 +445,13 @@ Its group is `sandboxPolicyGatewayProcessorGID` (the gateway processor's
 group; 0 is node-agent's own, set explicitly so that a setgid directory's
 group is not kept), set through a descriptor opened without
 following symlinks, and only on a socket node-agent owns with one link: the
-socket's directory belongs to the gateway, which could otherwise swap in a
-symlink or a hard link to another file. A
+socket's directory may belong to the gateway (an older chart gave it to the
+gateway; with the handoff node-agent takes it back, see "Gateway upgrades"),
+which could otherwise swap in a symlink or a hard link to another file. A
 socket file left by an earlier process is replaced; any other file at that
 path is an error and is left alone. A directory that exists is left alone
-(the chart's gateway owns it); one node-agent creates is node-agent's, with
+(an older chart's gateway owns it; with the handoff node-agent makes it
+root's and writable by root alone); one node-agent creates is node-agent's, with
 the same group and mode 0710 (0700 for group 0), so the processor's group can
 reach the socket. The manager creates the socket before it
 binds any pod, and does not start without it. While node-agent is down the socket does
@@ -595,7 +676,8 @@ Envoy's `original_dst` listener filter, which calls
 `getsockopt(SO_ORIGINAL_DST)` on the accepted socket. The redirect rewrote the
 destination before netfilter saw it, so the kernel has no answer. A
 `cgroup/getsockopt` program answers instead: on a socket whose local port is
-the gateway port, it looks up the socket's peer address and port in `conns`
+the gateway port (or `drain_port`, the listener a blue/green handoff left, see
+"Gateway upgrades"), it looks up the socket's peer address and port in `conns`
 (the peer of the accepted socket is the pod socket, which is the `conns` key;
 a dual-stack listener sees an IPv4 peer in its mapped form) and returns the
 original destination. It answers only a socket accepted on the gateway's own
@@ -603,7 +685,7 @@ address (`gateway_ip4`, the IPv6 gateway address, or the mapped IPv4 one on a
 dual-stack listener), as defence in depth. At `SOL_IP` it answers a `sockaddr_in` for an IPv4
 destination; at `SOL_IPV6` (`IP6T_SO_ORIGINAL_DST`) a `sockaddr_in6`, with an
 IPv4 destination in its mapped form. With no entry, an entry whose
-destination is the gateway listener itself, an IPv6 destination asked at
+destination is a gateway listener itself, an IPv6 destination asked at
 `SOL_IP`, or any other `SO_ORIGINAL_DST` call, it fails the call with EPERM,
 also when netfilter would have had an answer. Envoy then has no destination and resets the connection.
 The SNI is never used.
@@ -724,7 +806,8 @@ A mount's fixed `subPath` is joined to the hostPath first, so `/` with
 `subPath: var/log` does not count and with `subPath: sys/fs/bpf` does; a
 `subPathExpr` is judged by the whole volume.
 
-So the gateway pod needs no privileged init container, node-agent sets
+Without the blue/green handoff (see "Gateway upgrades"), so the gateway pod
+needs no privileged init container, node-agent sets
 `net.ipv4.tcp_migrate_req=1` in the node's network namespace each time the
 redirect starts (from a thread that entered `/proc/1/ns/net`, through the
 host's `/proc`): during a surge rollout, connections queued on the old Envoy's

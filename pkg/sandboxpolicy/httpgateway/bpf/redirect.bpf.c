@@ -101,7 +101,7 @@ struct bypass_value {
 struct config {
 	__u32 gateway_ip4; // network order; 0: no gateway, nothing is redirected
 	__u16 gateway_port; // network order
-	__u16 pad;
+	__u16 drain_port; // network order; 0: none. The listener the redirect left, still answered while it drains
 	__u32 gateway_ip6[4]; // network order; all 0: real IPv6 is refused
 	__u64 lease_until; // bpf_ktime_get_ns clock; node-agent renews it every probe round
 	__u32 recovery_pending; // node-agent only: a lapse whose direct connections are not closed yet
@@ -243,15 +243,25 @@ static __always_inline int has_gateway6(const struct config *c)
 	return c->gateway_ip6[0] | c->gateway_ip6[1] | c->gateway_ip6[2] | c->gateway_ip6[3];
 }
 
-// is_gateway reports a destination that is the gateway listener itself.
-static __always_inline int is_gateway(const struct config *c, const __u32 addr[4], __u16 port_net)
+// is_gateway_addr reports the gateway's own address.
+static __always_inline int is_gateway_addr(const struct config *c, const __u32 addr[4])
 {
-	if (!c || port_net != c->gateway_port)
-		return 0;
 	if (is_mapped(addr))
 		return c->gateway_ip4 && addr[3] == c->gateway_ip4;
 	return has_gateway6(c) && addr[0] == c->gateway_ip6[0] && addr[1] == c->gateway_ip6[1] &&
 	       addr[2] == c->gateway_ip6[2] && addr[3] == c->gateway_ip6[3];
+}
+
+// is_gateway reports a destination that is the gateway listener itself.
+static __always_inline int is_gateway(const struct config *c, const __u32 addr[4], __u16 port_net)
+{
+	return c && port_net == c->gateway_port && is_gateway_addr(c, addr);
+}
+
+// is_listener reports a gateway listener port: the one in use, or the one draining.
+static __always_inline int is_listener(const struct config *c, __u16 port_net)
+{
+	return port_net == c->gateway_port || (c->drain_port && port_net == c->drain_port);
 }
 
 // lease_lapsed reports that node-agent has not renewed its lease in time (0: never renewed).
@@ -604,7 +614,8 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 	l2 = sk->src_ip6[2];
 	l3 = sk->src_ip6[3];
 	asm volatile("" : "+r"(s4), "+r"(l0), "+r"(l1), "+r"(l2), "+r"(l3));
-	if (local_port != bpf_ntohs(c->gateway_port))
+	// The draining listener's connections were accepted before the redirect moved: still answered.
+	if (!is_listener(c, bpf_htons(local_port)))
 		return orig_dst_refused(ctx);
 	if (family == AF_INET) {
 		peer[3] = d4;
@@ -623,7 +634,7 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 		return orig_dst_refused(ctx);
 	}
 	// Only a connection accepted on the gateway's own address is answered.
-	if (!is_gateway(c, local, c->gateway_port))
+	if (!is_gateway_addr(c, local))
 		return orig_dst_refused(ctx);
 	__builtin_memcpy(k.addr, peer, sizeof(k.addr));
 	k.port = bpf_ntohs(peer_port);
@@ -632,7 +643,7 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 		return orig_dst_refused(ctx);
 	__builtin_memcpy(dst, v->addr, sizeof(dst));
 	// A connection made straight to the gateway would loop back into it.
-	if (is_gateway(c, dst, bpf_htons(v->port)))
+	if (is_gateway_addr(c, dst) && is_listener(c, bpf_htons(v->port)))
 		return orig_dst_refused(ctx);
 
 	if (level == SOL_IP) {

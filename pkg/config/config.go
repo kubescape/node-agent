@@ -273,8 +273,14 @@ type SandboxPolicyGatewayConfig struct {
 	// health listener on the node address.
 	ListenPort int `mapstructure:"sandboxPolicyGatewayListenPort"`
 	HealthPort int `mapstructure:"sandboxPolicyGatewayHealthPort"`
+	// HandoffPort and HandoffHealthPort are the second pair of the blue/green gateway upgrade (both 0: off).
+	HandoffPort       int `mapstructure:"sandboxPolicyGatewayHandoffPort"`
+	HandoffHealthPort int `mapstructure:"sandboxPolicyGatewayHandoffHealthPort"`
 	// LookupSocket is the unix socket node-agent serves workload lookups on.
 	LookupSocket string `mapstructure:"sandboxPolicyGatewayLookupSocket"`
+	// ActivePortFile is where the blue/green handoff publishes the listener port in use, for the gateway pods'
+	// readiness; its directory holds no gateway socket, so node-agent alone writes there.
+	ActivePortFile string `mapstructure:"sandboxPolicyGatewayActivePortFile"`
 	// ProcessorGID is the gateway processor's group: it may read the conns and bindings pins and use the lookup socket (0: root only).
 	ProcessorGID int `mapstructure:"sandboxPolicyGatewayProcessorGID"`
 	// TrustNamespace is the namespace of the sandbox-gateway-trust ConfigMap
@@ -330,6 +336,29 @@ func (g SandboxPolicyGatewayConfig) Validate() error {
 		if port < 1 || port > 65535 {
 			return fmt.Errorf("%s must be a port number, got %d", name, port)
 		}
+	}
+	if g.HandoffPort != 0 || g.HandoffHealthPort != 0 {
+		ports := map[int]string{}
+		for _, p := range []struct {
+			name string
+			port int
+		}{{"sandboxPolicyGatewayListenPort", g.ListenPort}, {"sandboxPolicyGatewayHealthPort", g.HealthPort}, {"sandboxPolicyGatewayHandoffPort", g.HandoffPort}, {"sandboxPolicyGatewayHandoffHealthPort", g.HandoffHealthPort}} {
+			if p.port < 1 || p.port > 65535 {
+				return fmt.Errorf("%s must be a port number when the handoff is on, got %d", p.name, p.port)
+			}
+			if other, dup := ports[p.port]; dup {
+				return fmt.Errorf("%s and %s are both %d", other, p.name, p.port)
+			}
+			ports[p.port] = p.name
+		}
+	}
+	if g.ActivePortFile != "" && (!filepath.IsAbs(g.ActivePortFile) || filepath.Clean(g.ActivePortFile) != g.ActivePortFile ||
+		filepath.Dir(g.ActivePortFile) == "/" || g.ActivePortFile == g.LookupSocket ||
+		(g.LookupSocket != "" && filepath.Dir(g.ActivePortFile) == filepath.Dir(g.LookupSocket))) {
+		return fmt.Errorf("sandboxPolicyGatewayActivePortFile must be a clean absolute path in a directory of its own (not the lookup socket's, which gateway pods share), got %q", g.ActivePortFile)
+	}
+	if (g.HandoffPort != 0 || g.HandoffHealthPort != 0) && g.ActivePortFile == "" {
+		return fmt.Errorf("the gateway handoff needs sandboxPolicyGatewayActivePortFile")
 	}
 	if g.NetnsUpstream && (!filepath.IsAbs(g.NetnsLinkDir) || filepath.Clean(g.NetnsLinkDir) != g.NetnsLinkDir || g.NetnsLinkDir == "/") {
 		return fmt.Errorf("sandboxPolicyGatewayNetnsLinkDir must be a clean absolute path other than /, got %q", g.NetnsLinkDir)
@@ -426,7 +455,10 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	viper.SetDefault("sandboxPolicyGatewayEnabled", false)
 	viper.SetDefault("sandboxPolicyGatewayListenPort", 18443)
 	viper.SetDefault("sandboxPolicyGatewayHealthPort", 18444)
+	viper.SetDefault("sandboxPolicyGatewayHandoffPort", 0)
+	viper.SetDefault("sandboxPolicyGatewayHandoffHealthPort", 0)
 	viper.SetDefault("sandboxPolicyGatewayLookupSocket", "/run/kubescape-sandbox/lookup.sock")
+	viper.SetDefault("sandboxPolicyGatewayActivePortFile", "/run/kubescape-sandbox-handoff/active-port")
 	viper.SetDefault("sandboxPolicyGatewayProcessorGID", 0)
 	viper.SetDefault("sandboxPolicyGatewayTrustNamespace", "")
 	// Registered so that AutomaticEnv reads them when the file omits them.
