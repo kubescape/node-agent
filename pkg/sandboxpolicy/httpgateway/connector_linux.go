@@ -275,11 +275,11 @@ func writeConnectorSeen(dir string, at uint64) error {
 }
 
 // readConnectorSeen returns the latest mark in dir (0: none).
-func readConnectorSeen(dir string) uint64 {
+func readConnectorSeen(dir string) int64 {
 	entries, _ := os.ReadDir(dir)
-	var last uint64
+	var last int64
 	for _, e := range entries {
-		if v, err := strconv.ParseUint(strings.TrimPrefix(e.Name(), connectorSeenPrefix), 10, 64); err == nil && strings.HasPrefix(e.Name(), connectorSeenPrefix) && v > last {
+		if v, err := strconv.ParseInt(strings.TrimPrefix(e.Name(), connectorSeenPrefix), 10, 64); err == nil && strings.HasPrefix(e.Name(), connectorSeenPrefix) && v > last {
 			last = v
 		}
 	}

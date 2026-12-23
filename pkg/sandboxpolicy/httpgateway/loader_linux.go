@@ -160,7 +160,7 @@ func Load(opts Options) (*Redirect, error) {
 	}
 	r := &Redirect{coll: coll, proxyLinks: map[uint64][]link.Link{}, pinDir: opts.PinDir, cgroupRoot: opts.CgroupRoot}
 	// The grace ends when it would have ended had this process not restarted.
-	r.connectorGuardedAt.Store(int64(readConnectorSeen(opts.PinDir)))
+	r.connectorGuardedAt.Store(readConnectorSeen(opts.PinDir))
 	for name := range carried {
 		if err := replacePin(opts.PinDir, name, coll.Maps[name]); err != nil {
 			r.Close()
