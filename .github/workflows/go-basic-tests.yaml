@@ -33,8 +33,6 @@ on:
     secrets:
       SNYK_TOKEN:
         required: false
-      GITGUARDIAN_API_KEY:
-        required: false
 
 # Keep reusable defaults within the caller's permission ceiling.
 permissions:
@@ -46,16 +44,13 @@ jobs:
     name: check if secrets are set
     runs-on: ubuntu-latest
     outputs:
-      run-gitgardian: ${{ steps.check-secret-set.outputs.is-gitgardian-set }}
       run-snyk: ${{ steps.check-secret-set.outputs.is-snyk-set }}
     steps:
       - name: Check whether unity activation requests should be done
         id: check-secret-set
         env:
-          GITGUARDIAN_API_KEY: ${{ secrets.GITGUARDIAN_API_KEY }}
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: |
-          echo "is-gitgardian-set=${{ env.GITGUARDIAN_API_KEY != '' }}" >> $GITHUB_OUTPUT
           echo "is-snyk-set=${{ env.SNYK_TOKEN != '' }}" >> $GITHUB_OUTPUT
 
   # Setup-Environment:
