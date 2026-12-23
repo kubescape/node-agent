@@ -211,8 +211,9 @@ func listeningTCPPorts(pid uint32) (map[uint16]struct{}, error) {
 // parseListeningPorts adds the ports of the sockets in state LISTEN (0A) to
 // ports. The kernel lists all of them before the sockets in any other state
 // (tcp_seq_start in net/ipv4/tcp_ipv4.c), so it stops at the first row in
-// another state. The kernel builds the rows as they are read: the rest of the
-// table, one row per connection, then costs nothing.
+// another state. The kernel builds the rows as they are read, so the cost does
+// not grow with the number of connections. Without a row in another state, the
+// kernel still searches the connection table of the whole node.
 func parseListeningPorts(r io.Reader, ports map[uint16]struct{}) error {
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {

@@ -47,7 +47,10 @@ packets of every pod with its own network namespace. For an incoming TCP SYN,
 A closed port that keeps getting SYNs causes up to two reads a second for each
 container. The read stops after the listening sockets, which the kernel lists
 first (`parseListeningPorts` in `pkg/containerwatcher/v2/listeners.go`), so its
-cost hardly depends on the number of connections of the container.
+cost does not grow with the number of connections of the container. A read still
+has a fixed cost when a file has no row after the listeners, for example `tcp6`
+in a container with IPv4 connections only: the kernel then searches the
+connection table of the whole node.
 
 ## Limits
 
