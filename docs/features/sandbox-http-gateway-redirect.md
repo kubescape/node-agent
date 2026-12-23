@@ -325,10 +325,12 @@ refused, and one healthy for `HealthyFor` whose limit is not confirmed (no UID,
 or none a refresh lists) is reported once and waits. The UID alone is not
 trusted: before the move, node-agent lists the TCP sockets listening in the
 node's network namespace (socket diagnostics, which report the cgroup of the
-task that made each socket; Linux 5.7 or later) and requires a listener on
-both ports of the pair, every one of them made in that pod's cgroup or one
-below it. A host-network process that took the free pair and claims a new
-pod's UID is refused, reported once per claimed pod, and waits. Down means
+task that made each socket; Linux 5.7 or later) and requires two things: the
+claimed pod (its cgroup or one below it) listens on both ports of the pair, and
+any other listener on those ports belongs to a gateway pod the last refresh
+listed (two pods share a port during the shared-port upgrade). A host-network
+process that took the free pair and claims a new pod's UID is refused, reported
+once per claimed UID while the refusal lasts, and waits. Down means
 what the gate counts unhealthy: Envoy or the processor does not answer, or the
 last certificate answer of the pod in use (kept while the endpoint is silent,
 as the gate keeps it, and reset on a move) cannot serve now: it cannot decrypt,

@@ -279,6 +279,24 @@ func TestHandoffRefusesAStandbyNotBoundToItsPod(t *testing.T) {
 			if want := "18445/18446 " + f.b.PodUID; len(asked) == 0 || asked[0] != want {
 				t.Fatalf("asked %v, want %s", asked, want)
 			}
+			// The active pod down: every healthy round reaches the check, and the same claimed UID with a new start
+			// time each round is still one report.
+			*f.a = Health{}
+			uid := f.b.PodUID
+			for i := range 5 {
+				*f.b = servingHealth(f.now.Add(time.Duration(i+1)*time.Second), f.now)
+				f.b.PodUID = uid
+				f.probe(time.Second)
+			}
+			n = 0
+			for _, err := range f.errs {
+				if strings.Contains(err.Error(), "outside the gateway pods") {
+					n++
+				}
+			}
+			if len(f.sets) != 0 || n != 1 {
+				t.Fatalf("active pod down: sets %v, %d reports; want no move and one report", f.sets, n)
+			}
 		})
 	}
 }
