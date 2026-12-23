@@ -42,3 +42,16 @@ func TestLoadConfig_ExcludeLabelsOtherValueForms(t *testing.T) {
 
 	assert.Equal(t, map[string][]string{"jobName": {"a", "b"}, "shardIndex": {"1", "2"}}, cfg.ExcludeLabels)
 }
+
+func TestLoadConfig_ExcludeLabelsScalarsOfKeysThatDifferInCase(t *testing.T) {
+	cfg := loadExcludeLabels(t, `{"jobName": "a", "jobname": "b"}`)
+
+	assert.Equal(t, map[string][]string{"jobName": {"a"}, "jobname": {"b"}}, cfg.ExcludeLabels)
+}
+
+func TestLoadConfig_ExcludeLabelsEnvironmentOverride(t *testing.T) {
+	t.Setenv("EXCLUDELABELS::JOBNAME", "env")
+	cfg := loadExcludeLabels(t, `{"jobName": ["file"], "app": ["debug-pod"]}`)
+
+	assert.Equal(t, map[string][]string{"jobName": {"env"}, "app": {"debug-pod"}}, cfg.ExcludeLabels)
+}

@@ -725,17 +725,21 @@ func (c *Config) restoreExcludeLabelKeys(path string) error {
 		return fmt.Errorf("read excludeLabels: %w", err)
 	}
 	var file struct {
-		ExcludeLabels map[string]json.RawMessage `json:"excludeLabels"`
+		ExcludeLabels map[string]any `json:"excludeLabels"`
 	}
 	if err := json.Unmarshal(data, &file); err != nil {
 		return fmt.Errorf("parse excludeLabels: %w", err)
 	}
+	// Read each key on its own, so that keys that differ only in case keep their
+	// values. An environment variable still wins over the file.
+	v := viper.NewWithOptions(viper.KeyDelimiter("::"))
+	v.AutomaticEnv()
 	labels := make(map[string][]string, len(file.ExcludeLabels))
-	for key, raw := range file.ExcludeLabels {
+	for key, value := range file.ExcludeLabels {
+		v.SetDefault("excludeLabels::"+key, value)
 		var values []string
-		if err := json.Unmarshal(raw, &values); err != nil {
-			// Not a list of strings: keep what viper converted it to.
-			values = c.ExcludeLabels[strings.ToLower(key)]
+		if err := v.UnmarshalKey("excludeLabels::"+key, &values); err != nil {
+			return fmt.Errorf("parse excludeLabels %q: %w", key, err)
 		}
 		labels[key] = values
 	}
