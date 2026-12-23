@@ -317,8 +317,10 @@ node-agent moves the redirect to the other pair when its pod has been healthy
 `/healthz/certs`; a pod the last refresh did not see asks for a refresh and
 waits) and every other gateway pod's is too, and that pod is newer than the one
 in use (`startedAt` on `/healthz/certs`) or the one in use is down; with the
-pod in use down, the first healthy round moves (the gate waits its own healthy
-period after the move). A standby that answers with the active pod's own UID is
+pod in use down (a refusal, an error answer or certificates it cannot serve
+with), the first healthy round moves (the gate waits its own healthy period
+after the move); a round that only timed out keeps the normal wait, unless the last
+certificate answer cannot serve (cannot decrypt, or inside the margin). A standby that answers with the active pod's own UID is
 refused, and one healthy for `HealthyFor` whose limit is not confirmed (no UID,
 or none a refresh lists) is reported once and waits. The UID alone is not
 trusted: before the move, node-agent lists the TCP sockets listening in the
