@@ -65,13 +65,18 @@ func alertManagerTransportConfig(alertManagerURL string) (*client.TransportConfi
 	}
 	u, err := url.Parse(alertManagerURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid alertmanager URL: %w", err)
+		// The parse error repeats the value, which can hold a password.
+		return nil, errors.New("alertmanager URL must be host:port or http(s)://host:port[/prefix]")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("alertmanager URL scheme must be http or https, got %q", u.Scheme)
 	}
 	if u.Hostname() == "" {
 		return nil, errors.New("alertmanager URL must contain a host")
+	}
+	if strings.Contains(u.Path, "%") {
+		// The client decodes the path a second time, so every request would fail.
+		return nil, errors.New("alertmanager URL path must not contain a percent sign")
 	}
 	return client.DefaultTransportConfig().
 		WithHost(u.Host).
