@@ -319,13 +319,14 @@ func (s *Server) serve(c *net.UnixConn) (src, dst netip.AddrPort, fd int, err er
 		}
 		return src, dst, -1, nil
 	}
-	if src, err = ParseRequest(line); err != nil {
+	var listener uint16
+	if src, listener, err = ParseRequest(line); err != nil {
 		return src, dst, -1, refuse(unix.EINVAL, "request %q: %v", line, err)
 	}
 	if err := s.Guarded(); err != nil {
 		return src, dst, -1, refuse(unix.ENOLINK, "not guarded: %v", err)
 	}
-	conn, err := s.liveConn(src)
+	conn, err := s.liveConn(src, listener)
 	if err != nil {
 		return src, dst, -1, err
 	}
@@ -386,8 +387,9 @@ func (s *Server) peerAllowed(c *net.UnixConn) error {
 	return fmt.Errorf("pid %d (%s) is not in a gateway pod", cred.Pid, p)
 }
 
-// liveConn returns the conns entry of src, refusing one whose binding is gone or changed.
-func (s *Server) liveConn(src netip.AddrPort) (httpgateway.Conn, error) {
+// liveConn returns the conns entry of src on listener (0: the only gateway listener with one), refusing one whose
+// binding is gone or changed.
+func (s *Server) liveConn(src netip.AddrPort, listener uint16) (httpgateway.Conn, error) {
 	var none httpgateway.Conn
 	// Opened per request: node-agent may replace a pin.
 	conns, err := ebpf.LoadPinnedMap(filepath.Join(s.cfg.PinDir, httpgateway.MapConns), &ebpf.LoadPinOptions{ReadOnly: true})
@@ -395,9 +397,26 @@ func (s *Server) liveConn(src netip.AddrPort) (httpgateway.Conn, error) {
 		return none, refuse(unix.EPERM, "conns: %v", err)
 	}
 	defer func() { _ = conns.Close() }()
+	ports := []uint16{listener}
+	if listener == 0 {
+		if ports, err = httpgateway.GatewayListenerPorts(s.cfg.PinDir); err != nil {
+			return none, refuse(unix.EPERM, "cfg: %v", err)
+		}
+	}
 	var value [httpgateway.ConnValueSize]byte
-	if err := conns.Lookup(httpgateway.EncodeConnKey(httpgateway.ConnKey{Addr: src.Addr(), Port: src.Port()}), &value); err != nil {
+	found := 0
+	for _, p := range ports {
+		var v [httpgateway.ConnValueSize]byte
+		if conns.Lookup(httpgateway.EncodeConnKey(httpgateway.ConnKey{Addr: src.Addr(), Port: src.Port(), Listener: p}), &v) == nil {
+			value, found = v, found+1
+		}
+	}
+	if found == 0 {
 		return none, refuse(unix.EPERM, "no live redirected connection from %s", src)
+	}
+	// The same pod socket on two listeners: two connections, and the request names neither.
+	if found > 1 {
+		return none, refuse(unix.EPERM, "%s has a live connection on more than one gateway listener", src)
 	}
 	conn, err := httpgateway.DecodeConn(value[:])
 	if err != nil {

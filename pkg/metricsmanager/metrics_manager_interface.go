@@ -137,4 +137,7 @@ type MetricsManager interface {
 	// ReportSandboxPolicyExecModeSwitchDrain records how long one switch
 	// publication took (committed, or refused as draining), in seconds.
 	ReportSandboxPolicyExecModeSwitchDrain(seconds float64)
+	// ReportSandboxPolicyGatewayPinDropped counts one pinned gateway map that node-agent replaced by an empty one
+	// because its layout changed (an upgrade); a dropped conns map makes the live redirected connections reconnect.
+	ReportSandboxPolicyGatewayPinDropped(name string)
 }

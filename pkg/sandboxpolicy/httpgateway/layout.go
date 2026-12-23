@@ -24,7 +24,7 @@ import (
 //
 //	bindings key    cgroup:u64                                          8 bytes
 //	bindings value  binding:u32 posture:u8 gate:u8                      6 bytes, padded to 8
-//	conns key       addr[16] port:u16                                  18 bytes
+//	conns key       addr[16] port:u16 listener:u16                     20 bytes
 //	conns value     cgroup:u64 pid:u32 binding:u32 addr[16] port:u16   34 bytes, padded to 40
 //	skip key        cgroup:u64                                          8 bytes
 //	skip value      u8                                                  1 byte
@@ -34,7 +34,7 @@ import (
 const (
 	BindingKeySize   = 8
 	BindingValueSize = 8
-	ConnKeySize      = 18
+	ConnKeySize      = 20
 	ConnValueSize    = 40
 	SkipKeySize      = 8
 	SkipValueSize    = 1
@@ -84,10 +84,11 @@ type Conn struct {
 	OrigDst   netip.AddrPort
 }
 
-// ConnKey is the pod socket's own address and port.
+// ConnKey is the pod socket's own address and port, and the gateway listener port it connected to.
 type ConnKey struct {
-	Addr netip.Addr
-	Port uint16
+	Addr     netip.Addr
+	Port     uint16
+	Listener uint16
 }
 
 func encodeBinding(b Binding) [BindingValueSize]byte {
@@ -113,12 +114,13 @@ func DecodeBinding(b []byte) (Binding, error) {
 	return out, nil
 }
 
-// EncodeConnKey is the conns key of a pod socket's address and port.
+// EncodeConnKey is the conns key of a pod socket's address and port and its gateway listener port.
 func EncodeConnKey(k ConnKey) [ConnKeySize]byte {
 	var out [ConnKeySize]byte
 	a := k.Addr.As16()
 	copy(out[:16], a[:])
 	binary.NativeEndian.PutUint16(out[16:], k.Port)
+	binary.NativeEndian.PutUint16(out[18:], k.Listener)
 	return out
 }
 
@@ -126,7 +128,7 @@ func decodeConnKey(b []byte) (ConnKey, error) {
 	if len(b) != ConnKeySize {
 		return ConnKey{}, fmt.Errorf("conns key is %d bytes, want %d", len(b), ConnKeySize)
 	}
-	return ConnKey{Addr: netip.AddrFrom16([16]byte(b[:16])).Unmap(), Port: binary.NativeEndian.Uint16(b[16:])}, nil
+	return ConnKey{Addr: netip.AddrFrom16([16]byte(b[:16])).Unmap(), Port: binary.NativeEndian.Uint16(b[16:]), Listener: binary.NativeEndian.Uint16(b[18:])}, nil
 }
 
 // DecodeConn decodes a conns value.

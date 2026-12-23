@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/rlimit"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	"golang.org/x/sys/unix"
@@ -230,6 +231,7 @@ type world struct {
 	podID                                   uint64
 	pinDir, linkDir, sockDir                string
 	sock                                    string
+	drain                                   uint16 // the draining listener port in cfg (0: none)
 }
 
 func run(t *testing.T, name string, args ...string) {
@@ -398,7 +400,7 @@ func (w *world) load() {
 	if w.redirect != nil {
 		w.redirect.Close()
 	}
-	r, err := httpgateway.Load(httpgateway.Options{PinDir: w.pinDir, CgroupRoot: "/sys/fs/cgroup", AttachCgroup: rel(w.parent), Gateway: gw4, Gateway6: gw6})
+	r, err := httpgateway.Load(httpgateway.Options{PinDir: w.pinDir, CgroupRoot: "/sys/fs/cgroup", AttachCgroup: rel(w.parent), Gateway: gw4, Gateway6: gw6, DrainPort: w.drain})
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -569,6 +571,41 @@ func TestConnectorRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectPrefix(t, "unbound pod", w.ask(w.gwCtr, gatewayUID, other.String()), errno(unix.EPERM))
+}
+
+// TestConnectorPicksTheListener: the request's listener port selects the conns entry; without one, the pod socket
+// must have an entry on exactly one of the gateway and draining listeners.
+func TestConnectorPicksTheListener(t *testing.T) {
+	w := newWorld(t)
+	w.drain = gw4.Port() + 1
+	w.load()
+	w.startConnector(Limits{PodRate: 100, PodBurst: 100, ConnRate: 100, ConnBurst: 100})
+	w.guard()
+	src := w.client(dstOK)
+	ok := fmt.Sprintf("ok %s", dstOK)
+	eperm := "err " + strconv.Itoa(int(unix.EPERM))
+	on := func(port uint16) string { return fmt.Sprintf("%s %d", src, port) }
+
+	expectPrefix(t, "no listener, one entry", w.ask(w.gwCtr, gatewayUID, src.String()), ok)
+	expectPrefix(t, "its listener", w.ask(w.gwCtr, gatewayUID, on(gw4.Port())), ok)
+	expectPrefix(t, "the draining listener", w.ask(w.gwCtr, gatewayUID, on(w.drain)), eperm)
+
+	// The same pod socket on the draining listener too.
+	conns, err := ebpf.LoadPinnedMap(filepath.Join(w.pinDir, httpgateway.MapConns), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conns.Close() }()
+	var value [httpgateway.ConnValueSize]byte
+	if err := conns.Lookup(httpgateway.EncodeConnKey(httpgateway.ConnKey{Addr: src.Addr(), Port: src.Port(), Listener: gw4.Port()}), &value); err != nil {
+		t.Fatal(err)
+	}
+	if err := conns.Put(httpgateway.EncodeConnKey(httpgateway.ConnKey{Addr: src.Addr(), Port: src.Port(), Listener: w.drain}), value); err != nil {
+		t.Fatal(err)
+	}
+	expectPrefix(t, "no listener, two entries", w.ask(w.gwCtr, gatewayUID, src.String()), eperm)
+	expectPrefix(t, "its listener, two entries", w.ask(w.gwCtr, gatewayUID, on(gw4.Port())), ok)
+	expectPrefix(t, "the draining listener, two entries", w.ask(w.gwCtr, gatewayUID, on(w.drain)), ok)
 }
 
 // TestConnectorServesOnlyAPinnedGuard: a guard attached but not pinned (node-agent's pin failed) is

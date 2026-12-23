@@ -39,7 +39,9 @@ type ManagerOptions struct {
 	Handoff Handoff
 	// OnHandoff is told when the redirect moved to a new gateway pod (nil: not told).
 	OnHandoff func(from, to uint16, started time.Time)
-	Gate      GateConfig
+	// OnPinDropped is the loader's (Options).
+	OnPinDropped func(name string)
+	Gate         GateConfig
 	// LookupSocket is the path of the workload lookup socket ("" serves none).
 	LookupSocket string
 	// ProcessorGID may read the conns and bindings pins and use the lookup socket (0: root only).
@@ -193,7 +195,8 @@ func StartManager(ctx context.Context, opts ManagerOptions) (*Manager, error) {
 			}
 		}
 	}
-	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6, DrainPort: drain, HealthPort: health, ProcessorGID: opts.ProcessorGID})
+	redirect, err := Load(Options{PinDir: opts.PinDir, CgroupRoot: opts.CgroupRoot, AttachCgroup: opts.AttachCgroup, Gateway: opts.Gateway, Gateway6: opts.Gateway6, DrainPort: drain, HealthPort: health, ProcessorGID: opts.ProcessorGID,
+		OnPinDropped: opts.OnPinDropped})
 	if err != nil {
 		if lookup != nil {
 			lookup.Close()
