@@ -13,8 +13,8 @@ The original implementation used the `fsnotify` package, which has limitations w
 
 Fanotify provides several advantages:
 
-1. **Automatic Subdirectory Monitoring**: When monitoring a mount point, fanotify automatically monitors all subdirectories
-2. **Better Performance**: Single listener per mount point vs multiple fsnotify watchers
+1. **Directory Monitoring**: One listener per configured directory reports the files directly in it. Configure a subdirectory as its own path, or use the `periodic` backend, which scans recursively
+2. **Better Performance**: No scan of the file system
 3. **Kernel-level Events**: More efficient event delivery
 4. **Rich Event Information**: Additional metadata about file operations
 
@@ -138,7 +138,7 @@ sensor := hostfimsensor.NewHostFimSensorWithConfig(
 To use the fanotify implementation, the following requirements must be met:
 
 1. **Linux Kernel**: 5.1 or later for full feature support
-2. **Capabilities**: CAP_SYS_ADMIN capability
+2. **Capabilities**: CAP_SYS_ADMIN and CAP_DAC_READ_SEARCH
 3. **Filesystem**: Supported filesystem (ext4, xfs, etc.)
 
 #### Fallback Behavior

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -89,8 +90,15 @@ func (h *HostFimSensorFanotify) Start() error {
 			continue
 		}
 
-		// Create a new listener for this path
-		listener, err := fanotify.NewListener(fullPath, true, fanotify.PermissionNone)
+		eventTypes := h.getFanotifyEventTypes(pathConfig)
+		if eventTypes == 0 {
+			logger.L().Warning("FIM path has no event type enabled, skipping", helpers.String("path", fullPath))
+			continue
+		}
+
+		// Create a listener for this directory. A listener for the entire mount refuses AddWatch,
+		// and the kernel does not report created, deleted or moved files for a mount.
+		listener, err := fanotify.NewListener(fullPath, false, fanotify.PermissionNone)
 		if err != nil {
 			// Clean up any existing listeners
 			h.cleanupListeners()
@@ -98,7 +106,6 @@ func (h *HostFimSensorFanotify) Start() error {
 		}
 
 		// Add watch for the specific event types
-		eventTypes := h.getFanotifyEventTypes(pathConfig)
 		err = listener.AddWatch(fullPath, eventTypes)
 		if err != nil {
 			listener.Stop()
@@ -106,14 +113,15 @@ func (h *HostFimSensorFanotify) Start() error {
 			return fmt.Errorf("failed to add watch for path %s: %w", fullPath, err)
 		}
 
-		// Start the listener
-		listener.Start()
-
 		h.listeners = append(h.listeners, listener)
 		logger.L().Debug("FIM path marked for monitoring", helpers.String("path", fullPath))
 	}
 
-	// Start watching
+	// Start watching. The listeners start only after every path is marked, so that the
+	// error paths above never stop a listener that is running.
+	for _, listener := range h.listeners {
+		go listener.Start() // blocks
+	}
 	go h.watch()
 
 	h.running = true
@@ -144,9 +152,6 @@ func (h *HostFimSensorFanotify) getFanotifyEventTypes(config HostFimPathConfig) 
 		eventTypes = eventTypes.Or(fanotify.FileMovedFrom)
 		eventTypes = eventTypes.Or(fanotify.FileMovedTo)
 	}
-
-	// Always include file access for tracking
-	eventTypes = eventTypes.Or(fanotify.FileAccessed)
 
 	return eventTypes
 }
@@ -189,25 +194,26 @@ func (h *HostFimSensorFanotify) getFileMetadata(filePath string) (size int64, in
 	return
 }
 
-// getProcessInfo retrieves information about the current process
-func (h *HostFimSensorFanotify) getProcessInfo() (pid uint32, name string, args []string) {
-	pid = uint32(os.Getpid())
+// getProcessInfo returns the pid, name and arguments of the process that caused
+// an event. node-agent runs in the host pid namespace, so the pid that fanotify
+// reports is the one in /proc. The name and the arguments stay empty when the
+// process has already exited.
+func (h *HostFimSensorFanotify) getProcessInfo(eventPid int) (pid uint32, name string, args []string) {
+	if eventPid <= 0 {
+		return 0, "", nil
+	}
 
-	// Get process name from /proc/self/comm
-	if comm, err := os.ReadFile("/proc/self/comm"); err == nil {
+	procDir := filepath.Join("/proc", strconv.Itoa(eventPid))
+	if comm, err := os.ReadFile(filepath.Join(procDir, "comm")); err == nil {
 		name = strings.TrimSpace(string(comm))
-	} else {
-		name = "unknown"
+	}
+	if cmdline, err := os.ReadFile(filepath.Join(procDir, "cmdline")); err == nil {
+		if trimmed := strings.Trim(string(cmdline), "\x00"); trimmed != "" {
+			args = strings.Split(trimmed, "\x00")
+		}
 	}
 
-	// Get process args from /proc/self/cmdline
-	if cmdline, err := os.ReadFile("/proc/self/cmdline"); err == nil {
-		args = strings.Split(strings.Trim(string(cmdline), "\x00"), "\x00")
-	} else {
-		args = []string{name}
-	}
-
-	return
+	return uint32(eventPid), name, args
 }
 
 // getHostInfo retrieves basic host information
@@ -249,8 +255,8 @@ func (h *HostFimSensorFanotify) convertFanotifyEventToFimEvent(event fanotify.Ev
 	fimEvent.Gid = gid
 	fimEvent.Mode = mode
 
-	// Get process information
-	processPid, processName, processArgs := h.getProcessInfo()
+	// Get information about the process that caused the event
+	processPid, processName, processArgs := h.getProcessInfo(event.Pid)
 	fimEvent.ProcessPid = processPid
 	fimEvent.ProcessName = processName
 	fimEvent.ProcessArgs = processArgs
@@ -314,6 +320,8 @@ func (h *HostFimSensorFanotify) watch() {
 		case event := <-eventChan:
 			// Convert fanotify event to FIM event
 			fimEvent := h.convertFanotifyEventToFimEvent(event)
+			// The receiver of an event owns its file descriptor
+			_ = syscall.Close(event.Fd)
 			if fimEvent == nil {
 				continue
 			}
@@ -332,6 +340,7 @@ func (h *HostFimSensorFanotify) watch() {
 	}
 }
 
+// cleanupListeners closes listeners that are not running yet
 func (h *HostFimSensorFanotify) cleanupListeners() {
 	for _, listener := range h.listeners {
 		listener.Stop()
@@ -351,7 +360,14 @@ func (h *HostFimSensorFanotify) Stop() {
 		close(h.stopChan)
 	})
 
-	h.cleanupListeners()
+	// Listener.Stop closes the channel that a running listener can still send to, which
+	// panics. Without marks the kernel sends no more events, and the exit of node-agent
+	// closes the rest.
+	for _, listener := range h.listeners {
+		if err := listener.ClearWatch(); err != nil {
+			logger.L().Warning("failed to remove the FIM watches", helpers.Error(err))
+		}
+	}
 
 	if h.batchCollector != nil {
 		h.batchCollector.stop()
