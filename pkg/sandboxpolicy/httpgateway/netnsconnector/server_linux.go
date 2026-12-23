@@ -326,11 +326,11 @@ func (s *Server) serve(c *net.UnixConn) (src, dst netip.AddrPort, fd int, err er
 	if err := s.Guarded(); err != nil {
 		return src, dst, -1, refuse(unix.ENOLINK, "not guarded: %v", err)
 	}
-	conn, err := s.liveConn(src, listener)
+	conn, listener, err := s.liveConn(src, listener)
 	if err != nil {
 		return src, dst, -1, err
 	}
-	if !s.lim.allow(src, time.Now()) {
+	if !s.lim.allow(src, listener, time.Now()) {
 		return src, dst, -1, refuse(unix.EPERM, "rate limited")
 	}
 	ns, err := s.podNetns(src.Addr(), conn.PID)
@@ -387,67 +387,62 @@ func (s *Server) peerAllowed(c *net.UnixConn) error {
 	return fmt.Errorf("pid %d (%s) is not in a gateway pod", cred.Pid, p)
 }
 
-// liveConn returns the conns entry of src on listener (0: the only gateway listener with one), refusing one whose
-// binding is gone or changed.
-func (s *Server) liveConn(src netip.AddrPort, listener uint16) (httpgateway.Conn, error) {
+// liveConn returns the conns entry of src on listener (0: the only gateway listener with one) and that listener,
+// refusing one whose binding is gone or changed.
+func (s *Server) liveConn(src netip.AddrPort, listener uint16) (httpgateway.Conn, uint16, error) {
 	var none httpgateway.Conn
 	// Opened per request: node-agent may replace a pin.
 	conns, err := ebpf.LoadPinnedMap(filepath.Join(s.cfg.PinDir, httpgateway.MapConns), &ebpf.LoadPinOptions{ReadOnly: true})
 	if err != nil {
-		return none, refuse(unix.EPERM, "conns: %v", err)
+		return none, 0, refuse(unix.EPERM, "conns: %v", err)
 	}
 	defer func() { _ = conns.Close() }()
 	ports := []uint16{listener}
 	if listener == 0 {
 		if ports, err = httpgateway.GatewayListenerPorts(s.cfg.PinDir); err != nil {
-			return none, refuse(unix.EPERM, "cfg: %v", err)
+			return none, 0, refuse(unix.EPERM, "cfg: %v", err)
 		}
 	}
-	var value [httpgateway.ConnValueSize]byte
-	found := 0
-	for _, p := range ports {
-		var v [httpgateway.ConnValueSize]byte
-		if conns.Lookup(httpgateway.EncodeConnKey(httpgateway.ConnKey{Addr: src.Addr(), Port: src.Port(), Listener: p}), &v) == nil {
-			value, found = v, found+1
+	value, lis, err := pickConn(ports, func(p uint16, v *connValue) (bool, error) {
+		err := conns.Lookup(httpgateway.EncodeConnKey(httpgateway.ConnKey{Addr: src.Addr(), Port: src.Port(), Listener: p}), v)
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
 		}
-	}
-	if found == 0 {
-		return none, refuse(unix.EPERM, "no live redirected connection from %s", src)
-	}
-	// The same pod socket on two listeners: two connections, and the request names neither.
-	if found > 1 {
-		return none, refuse(unix.EPERM, "%s has a live connection on more than one gateway listener", src)
+		return err == nil, err
+	})
+	if err != nil {
+		return none, 0, refuse(unix.EPERM, "conns of %s: %v", src, err)
 	}
 	conn, err := httpgateway.DecodeConn(value[:])
 	if err != nil {
-		return none, refuse(unix.EPERM, "conns: %v", err)
+		return none, 0, refuse(unix.EPERM, "conns: %v", err)
 	}
 	bindings, err := ebpf.LoadPinnedMap(filepath.Join(s.cfg.PinDir, httpgateway.MapBindings), &ebpf.LoadPinOptions{ReadOnly: true})
 	if err != nil {
-		return none, refuse(unix.EPERM, "bindings: %v", err)
+		return none, 0, refuse(unix.EPERM, "bindings: %v", err)
 	}
 	defer func() { _ = bindings.Close() }()
 	var bv [httpgateway.BindingValueSize]byte
 	if err := bindings.Lookup(conn.CgroupID, &bv); err != nil {
-		return none, refuse(unix.EPERM, "cgroup %d of %s is not bound", conn.CgroupID, src)
+		return none, 0, refuse(unix.EPERM, "cgroup %d of %s is not bound", conn.CgroupID, src)
 	}
 	if b, err := httpgateway.DecodeBinding(bv[:]); err != nil || b.ID != conn.BindingID {
-		return none, refuse(unix.EPERM, "binding of %s changed", src)
+		return none, 0, refuse(unix.EPERM, "binding of %s changed", src)
 	}
 	if !conn.OrigDst.IsValid() || conn.OrigDst.Port() == 0 || conn.OrigDst.Addr().IsUnspecified() {
-		return none, refuse(unix.EPERM, "conns entry of %s has no destination", src)
+		return none, 0, refuse(unix.EPERM, "conns entry of %s has no destination", src)
 	}
 	// A connection made straight to the gateway listener is recorded too, but never forwarded.
 	listeners, err := httpgateway.GatewayListeners(s.cfg.PinDir)
 	if err != nil {
-		return none, refuse(unix.EPERM, "cfg: %v", err)
+		return none, 0, refuse(unix.EPERM, "cfg: %v", err)
 	}
 	for _, l := range listeners {
 		if conn.OrigDst == l {
-			return none, refuse(unix.EPERM, "%s connected straight to the gateway listener", src)
+			return none, 0, refuse(unix.EPERM, "%s connected straight to the gateway listener", src)
 		}
 	}
-	return conn, nil
+	return conn, lis, nil
 }
 
 // podNetns opens node-agent's link for addr and checks it is the namespace of the process that made the connection.

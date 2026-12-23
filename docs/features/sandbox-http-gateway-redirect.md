@@ -673,13 +673,15 @@ node's connector serves.
 - `conns` has an entry for the pod address and port on the listener port the
   request names; a request without one takes the gateway port and the
   draining port from `cfg`, and the pod socket must have an entry on exactly
-  one of them (two are two connections, and the request does not say which).
+  one of them (two are two connections, and the request does not say which);
+  any lookup that fails for another reason than a missing key refuses the request.
   The entry is a live connection the pod's redirect sent to this node's gateway. Its cgroup must still be bound
   with the same binding id, and its destination must not be the gateway
   listener itself (a connection made straight to the listener is recorded for
   attribution, never forwarded), else `EPERM`;
 - the rate limits: 200 sockets a second (burst 400) per pod address, 20 a
-  second (burst 64) per redirected connection, else `EPERM`. Past 8192
+  second (burst 64) per redirected connection (the pod address and port and
+  its gateway listener), else `EPERM`. Past 8192
   remembered sources only refilled budgets are forgotten; a new source is
   refused rather than resetting a spent one; at most 64
   requests at once, else `EAGAIN`;
