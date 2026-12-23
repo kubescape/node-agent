@@ -10,18 +10,8 @@ import (
 	"io/fs"
 	"maps"
 	"path/filepath"
-	"syscall"
 
 	"golang.org/x/sys/unix"
-)
-
-// Socket diagnostics (linux/inet_diag.h).
-const (
-	sizeofInetDiagReqV2 = 56
-	sizeofInetDiagMsg   = 72
-	inetDiagCgroupID    = 21 // INET_DIAG_CGROUP_ID, Linux 5.7
-	nlaTypeMask         = 0x3fff
-	tcpListenState      = 10
 )
 
 // tcpListeners lists the TCP sockets listening in the calling thread's network namespace, each with the cgroup of
@@ -66,53 +56,11 @@ func readDiagDump(fd int, seq uint32) ([]listener, error) {
 		if err != nil {
 			return nil, fmt.Errorf("httpgateway: socket diagnostics: %w", err)
 		}
-		msgs, err := syscall.ParseNetlinkMessage(buf[:n])
-		if err != nil {
-			return nil, fmt.Errorf("httpgateway: socket diagnostics: %w", err)
-		}
-		for _, m := range msgs {
-			if m.Header.Seq != seq {
-				continue
-			}
-			switch m.Header.Type {
-			case unix.NLMSG_DONE:
-				return out, nil
-			case unix.NLMSG_ERROR:
-				if len(m.Data) >= 4 {
-					if e := int32(binary.NativeEndian.Uint32(m.Data)); e != 0 {
-						return nil, fmt.Errorf("httpgateway: socket diagnostics: %w", unix.Errno(-e))
-					}
-				}
-				return out, nil
-			case unix.SOCK_DIAG_BY_FAMILY:
-				l, err := parseDiagMsg(m.Data)
-				if err != nil {
-					return nil, err
-				}
-				out = append(out, l)
-			}
+		var done bool
+		if out, done, err = parseDiagBatch(buf[:n], seq, out); err != nil || done {
+			return out, err
 		}
 	}
-}
-
-// parseDiagMsg reads the local port and the cgroup attribute of one inet_diag_msg.
-func parseDiagMsg(b []byte) (listener, error) {
-	if len(b) < sizeofInetDiagMsg {
-		return listener{}, fmt.Errorf("httpgateway: socket diagnostics: a %d-byte message", len(b))
-	}
-	l := listener{port: binary.BigEndian.Uint16(b[4:])}
-	for attrs := b[sizeofInetDiagMsg:]; len(attrs) >= unix.SizeofNlAttr; {
-		n := int(binary.NativeEndian.Uint16(attrs[0:]))
-		if n < unix.SizeofNlAttr || n > len(attrs) {
-			break
-		}
-		if binary.NativeEndian.Uint16(attrs[2:])&nlaTypeMask == inetDiagCgroupID && n >= unix.SizeofNlAttr+8 {
-			l.cgroup = binary.NativeEndian.Uint64(attrs[unix.SizeofNlAttr:])
-			return l, nil
-		}
-		attrs = attrs[min((n+unix.NLA_ALIGNTO-1)&^(unix.NLA_ALIGNTO-1), len(attrs)):]
-	}
-	return listener{}, errors.New("httpgateway: the kernel does not report a socket's cgroup (Linux 5.7 or later)")
 }
 
 // cgroupTree returns the id of the cgroup at rel (under the cgroup root) and of every cgroup below it.
