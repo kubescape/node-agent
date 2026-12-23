@@ -689,8 +689,11 @@ by containerd's own code, with only the native architecture
 any other start failure; the chart's gateway pod uses the profiles as
 `Localhost`, so the kubelet does not start its containers until the files
 exist. The gate counts the gateway as down while a container of a gateway pod
-(init and ephemeral ones too) runs with any other profile (its own or the
-pod's). `kubescape.io` is not a namespace name, so the SeccompProfile manager,
+that uses the connector (one of its containers, init and ephemeral ones too,
+mounts a host path showing `/run/kubescape-sandbox-connector`) runs with any
+other profile (its own or the pod's). A gateway pod from before the netns
+upstream was turned on has no such mount and keeps its old profile until the
+rollout replaces it, so turning it on does not count the gateway down meanwhile. `kubescape.io` is not a namespace name, so the SeccompProfile manager,
 which writes one directory per namespace, never writes there.
 `pkg/sandboxpolicy/httpgateway/testdata/seccomp-compat/run.sh` checks the
 profiles on kind (the `Gateway Seccomp` workflow): Envoy serves under them,

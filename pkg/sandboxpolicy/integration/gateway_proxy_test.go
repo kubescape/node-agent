@@ -511,7 +511,47 @@ func TestCompatSyscallContainers(t *testing.T) {
 	}
 }
 
-// With the netns upstream, a gateway pod that may make 32-bit system calls counts the gateway down.
+func TestUsesNetNSConnector(t *testing.T) {
+	hostPath := func(name, path string) corev1.Volume {
+		return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: path}}}
+	}
+	mount := func(name, subPath string) []corev1.VolumeMount {
+		return []corev1.VolumeMount{{Name: name, MountPath: "/x", SubPath: subPath}}
+	}
+	for _, tt := range []struct {
+		name      string
+		volume    corev1.Volume
+		init      []corev1.VolumeMount
+		envoy     []corev1.VolumeMount
+		ephemeral []corev1.VolumeMount
+		want      bool
+	}{
+		{name: "the chart's mount", volume: hostPath("c", netnsConnectorDir), envoy: mount("c", ""), want: true},
+		{name: "host root", volume: hostPath("c", "/"), envoy: mount("c", ""), want: true},
+		{name: "a directory above", volume: hostPath("c", "/run"), envoy: mount("c", ""), want: true},
+		{name: "subPath to it", volume: hostPath("c", "/run"), envoy: mount("c", "kubescape-sandbox-connector"), want: true},
+		{name: "subPath elsewhere", volume: hostPath("c", "/run"), envoy: mount("c", "kubescape-sandbox"), want: false},
+		{name: "another host path", volume: hostPath("c", "/run/kubescape-sandbox"), envoy: mount("c", ""), want: false},
+		{name: "declared, not mounted", volume: hostPath("c", netnsConnectorDir), want: false},
+		{name: "not a host path", volume: corev1.Volume{Name: "c", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}, envoy: mount("c", ""), want: false},
+		{name: "init container", volume: hostPath("c", netnsConnectorDir), init: mount("c", ""), want: true},
+		{name: "ephemeral container", volume: hostPath("c", netnsConnectorDir), ephemeral: mount("c", ""), want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning)
+			pod.Spec.Volumes = []corev1.Volume{tt.volume}
+			pod.Spec.InitContainers = []corev1.Container{{Name: "dirs", VolumeMounts: tt.init}}
+			pod.Spec.Containers = []corev1.Container{{Name: "envoy", VolumeMounts: tt.envoy}}
+			pod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug", VolumeMounts: tt.ephemeral}}}
+			if got := usesNetNSConnector(pod); got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// With the netns upstream, a gateway pod that uses the connector and may make 32-bit system calls counts
+// the gateway down; one from before the netns upstream (no connector mount) does not.
 func TestGatewayProxySpecNativeOnly(t *testing.T) {
 	pod := proxyTestPod("gw-a", "kubescape", "node-a", gatewayLabels, corev1.PodRunning)
 	dropAll := &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}}
@@ -524,6 +564,14 @@ func TestGatewayProxySpecNativeOnly(t *testing.T) {
 		t.Fatalf("without the netns upstream: not ready %v, err %v", spec.NotReady, err)
 	}
 	g.nativeOnly = true
+	if spec, err := g.spec(context.Background()); err != nil || len(spec.NotReady) != 0 {
+		t.Fatalf("a pod without the connector mount: not ready %v, err %v", spec.NotReady, err)
+	}
+	pod.Spec.Volumes = []corev1.Volume{{Name: "netns-connector", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: netnsConnectorDir}}}}
+	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "netns-connector", MountPath: netnsConnectorDir, ReadOnly: true}}
+	if _, err := client.CoreV1().Pods("kubescape").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	spec, err := g.spec(context.Background())
 	if err != nil {
 		t.Fatal(err)
