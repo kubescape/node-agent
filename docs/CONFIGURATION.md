@@ -48,7 +48,7 @@ data:
   config.json: |
     {
       "applicationProfileServiceEnabled": true,
-      "runtimeDetectionEnabled": true,
+      "runtimeDetectionEnabled": true
     }
 ```
 
@@ -384,10 +384,10 @@ change does not configure other Kubescape components or modify the Helm chart.
 {
   "exporters": {
     "httpExporterConfig": {
-      "url": "https://api.example.com/v1/runtimealerts",
-      "headers": {
-        "Authorization": "Bearer <token>"
-      },
+      "url": "https://api.example.com",
+      "headers": [
+        {"key": "Authorization", "value": "Bearer <token>"}
+      ],
       "timeoutSeconds": 5,
       "method": "POST"
     }
@@ -397,8 +397,9 @@ change does not configure other Kubescape components or modify the Helm chart.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `exporters::httpExporterConfig::url` | string | - | HTTP endpoint URL |
-| `exporters::httpExporterConfig::headers` | map | `{}` | HTTP headers |
+| `exporters::httpExporterConfig::url` | string | - | Base URL of the endpoint |
+| `exporters::httpExporterConfig::path` | string | `/v1/runtimealerts` | Path that is added to `url` for alerts |
+| `exporters::httpExporterConfig::headers` | list | `[]` | HTTP headers, each with a `key` and a `value` |
 | `exporters::httpExporterConfig::timeoutSeconds` | int | `5` | Request timeout |
 | `exporters::httpExporterConfig::method` | string | `POST` | HTTP method |
 | `exporters::httpExporterConfig::tokenFile` | string | - | Path to a projected service-account token. When set, it is sent as `Authorization: Bearer <token>` to the `url` host on every synchronizer-bound post: runtime alerts, node profiles and network streams. The file is re-read when its mtime changes. While it is set, redirects from `https` to `http` are refused |
@@ -681,7 +682,7 @@ These flags disable specific tracers (useful for debugging):
   "networkServiceEnabled": true,
   "exporters": {
     "httpExporterConfig": {
-      "url": "https://kubescape-backend.example.com/v1/runtimealerts"
+      "url": "https://kubescape-backend.example.com"
     }
   }
 }
@@ -710,7 +711,7 @@ These flags disable specific tracers (useful for debugging):
   },
   "exporters": {
     "httpExporterConfig": {
-      "url": "https://api.example.com/v1/runtimealerts",
+      "url": "https://api.example.com",
       "enableAlertBulking": true,
       "bulkMaxAlerts": 100,
       "bulkTimeoutSeconds": 5
@@ -760,7 +761,7 @@ These flags disable specific tracers (useful for debugging):
   },
   "exporters": {
     "httpExporterConfig": {
-      "url": "https://api.example.com/v1/runtimealerts",
+      "url": "https://api.example.com",
       "enableAlertBulking": true,
       "bulkMaxAlerts": 200,
       "bulkTimeoutSeconds": 3,

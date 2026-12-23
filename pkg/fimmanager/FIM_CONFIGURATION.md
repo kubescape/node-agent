@@ -8,12 +8,12 @@ The FIM system monitors file system changes and can detect unauthorized modifica
 
 ## Configuration Structure
 
-The FIM configuration is defined in the `fim` section of the main configuration file (`config.json`):
+FIM is enabled with `fimEnabled` and configured in the `fim` section of the main configuration file (`config.json`):
 
 ```json
 {
+  "fimEnabled": true,
   "fim": {
-    "enabled": true,
     "directories": [...],
     "batchConfig": {...},
     "dedupConfig": {...},
@@ -28,13 +28,11 @@ The FIM configuration is defined in the `fim` section of the main configuration 
 
 ```json
 {
-  "fim": {
-    "enabled": true
-  }
+  "fimEnabled": true
 }
 ```
 
-- **`enabled`** (boolean): Set to `true` to enable FIM monitoring, `false` to disable it.
+- **`fimEnabled`** (boolean): Set to `true` to enable FIM monitoring, `false` to disable it.
 
 ### 2. Directory Monitoring
 
@@ -166,8 +164,8 @@ Here's a complete example configuration:
       "url": "http://synchronizer.kubescape.svc.cluster.local:8089/apis/v1/kubescape.io"
     }
   },
+  "fimEnabled": true,
   "fim": {
-    "enabled": true,
     "directories": [
       {
         "path": "/etc",
@@ -280,7 +278,7 @@ Enable debug logging to troubleshoot issues:
 
 ```bash
 # Set log level to debug
-export LOG_LEVEL=debug
+export KS_LOGGER_LEVEL=debug
 
 # Run node-agent with debug output
 ./node-agent
@@ -357,7 +355,7 @@ Send FIM events to syslog for centralized logging:
 
 If upgrading from a version without FIM support:
 
-1. Add the `fim` section to your configuration
+1. Set `fimEnabled` to `true` and add the `fim` section to your configuration
 2. Start with conservative settings
 3. Monitor performance and adjust as needed
 4. Gradually expand monitoring scope
