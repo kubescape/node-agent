@@ -131,10 +131,17 @@ func TestAlertManagerTransportConfigErrorHidesPassword(t *testing.T) {
 }
 
 func TestAlertManagerTransportConfigIPv6Zone(t *testing.T) {
-	for _, address := range []string{"[fe80::1%eth0]:9093", "[fe80::1%25eth0]:9093", "http://[fe80::1%25eth0]:9093"} {
+	for address, host := range map[string]string{
+		"[fe80::1%eth0]:9093":          "[fe80::1%eth0]:9093",
+		"[fe80::1%25]:9093":            "[fe80::1%25]:9093", // the zone is interface index 25
+		"[fe80::1%251]:9093":           "[fe80::1%251]:9093",
+		"http://[fe80::1%25eth0]:9093": "[fe80::1%eth0]:9093",
+		"http://[fe80::1%2525]:9093":   "[fe80::1%25]:9093",
+	} {
 		cfg, err := alertManagerTransportConfig(address)
-		require.NoError(t, err, address)
-		assert.Equal(t, "[fe80::1%eth0]:9093", cfg.Host, address)
+		if assert.NoError(t, err, address) {
+			assert.Equal(t, host, cfg.Host, address)
+		}
 	}
 }
 
