@@ -34,6 +34,8 @@ func TestFIMReportsChangesWithTheDefaultBackend(t *testing.T) {
 	hostRoot := t.TempDir()
 	t.Setenv("HOST_ROOT", hostRoot)
 	require.NoError(t, os.Mkdir(filepath.Join(hostRoot, "etc"), 0o755))
+	shadow := filepath.Join(hostRoot, "etc", "shadow")
+	require.NoError(t, os.WriteFile(shadow, []byte("a"), 0o600))
 
 	viper.Reset()
 	t.Cleanup(viper.Reset)
@@ -57,11 +59,23 @@ func TestFIMReportsChangesWithTheDefaultBackend(t *testing.T) {
 	defer manager.Stop()
 	assert.True(t, manager.IsRunning())
 
-	require.NoError(t, os.WriteFile(filepath.Join(hostRoot, "etc", "passwd"), []byte("x"), 0o644))
-	select {
-	case event := <-exporter.events:
-		assert.Equal(t, "create /etc/passwd", event)
-	case <-time.After(10 * time.Second):
-		t.Fatal("no FIM event")
+	next := func() string {
+		select {
+		case event := <-exporter.events:
+			return event
+		case <-time.After(10 * time.Second):
+			t.Fatal("no FIM event")
+			return ""
+		}
 	}
+	// a write in the same second that keeps the size is a change, not a move
+	file, err := os.OpenFile(shadow, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = file.Write([]byte("b"))
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	assert.Equal(t, "change /etc/shadow", next())
+
+	require.NoError(t, os.Mkdir(filepath.Join(hostRoot, "etc", "cron.d"), 0o755))
+	assert.Equal(t, "create /etc/cron.d", next())
 }
