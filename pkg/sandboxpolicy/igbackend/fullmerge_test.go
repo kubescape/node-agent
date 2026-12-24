@@ -1,0 +1,401 @@
+package igbackend
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"slices"
+	"testing"
+
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
+	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
+	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+// TestMergeFullMatchesMultiPolicyEvaluator is the merge's proof: for random
+// sets of 2-4 exec policies (random modes, defaults and up to three rules over
+// three paths, plus the generated loader denies), IG's reference evaluator
+// judges every path both with the policies as IG's multi-policy merge
+// (fullpolicy.Compile of every policy: merge contract rules 1-5) and with the
+// one merged policy the shared engine binds (mergeFull). The merged policy
+//   - never blocks an exec that the multi-policy merge blocks;
+//   - blocks one the multi-policy merge allows only when ExecMerge.OverBlock
+//     names a policy, and every such report is reached by some exec;
+//   - decides every exec exactly as the multi-policy merge (action, mode,
+//     block) unless the merge reports DropAudit, OverBlock or Shadows;
+//   - has the route class of the plan (ExecPlanAuditOnly).
+//
+// The seed is fixed, so the case set is deterministic.
+func TestMergeFullMatchesMultiPolicyEvaluator(t *testing.T) {
+	rng := rand.New(rand.NewSource(10872))
+	paths := []string{"/bin/sh", "/bin/tool", "/app/run"}
+	facts := append(slices.Clone(paths), "/bin/other", "/lib/ld-linux-x86-64.so.2")
+	modes := []api.PolicyMode{api.ModeAudit, api.ModeEnforce}
+	defaults := []api.Action{"", api.ActionAllow, api.ActionDeny}
+	ruleModes := []api.RuleMode{"", api.RuleAudit, api.RuleEnforce}
+	actions := []api.Action{api.ActionAllow, api.ActionDeny}
+	yes := true
+	var checked, inexact, underBlocks, overBlocks, flaggedOver, reachedOver int
+	for iter := 0; iter < 20000; iter++ {
+		var policies []sandboxpolicy.CompiledPolicy
+		for i, n := 0, 2+rng.Intn(3); i < n; i++ {
+			var rules []api.ExecRule
+			for j := rng.Intn(4); j > 0; j-- {
+				rules = append(rules, rule5Rule(fmt.Sprintf("r%d", j), actions[rng.Intn(2)], ruleModes[rng.Intn(3)], paths[rng.Intn(3)]))
+			}
+			policies = append(policies, rule5Policy(fmt.Sprintf("uid-%d", i), modes[rng.Intn(2)], defaults[rng.Intn(3)], nil, rules...))
+		}
+		plan := sandboxpolicy.Plan{Revision: "combined", Policies: policies}
+		merged, report, err := mergeFull(plan)
+		if err != nil {
+			t.Fatalf("iter %d: %v", iter, err)
+		}
+		multi := make([]fullpolicy.Policy, 0, len(report.merge.Policies))
+		for _, p := range report.merge.Policies {
+			fp, err := fullPolicy(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			multi = append(multi, fp)
+		}
+		multiProg, err := fullpolicy.Compile(multi)
+		if err != nil {
+			t.Fatalf("iter %d: multi: %v", iter, err)
+		}
+		mergedProg, err := fullpolicy.Compile([]fullpolicy.Policy{merged})
+		if err != nil {
+			t.Fatalf("iter %d: merged: %v; %+v", iter, err, merged)
+		}
+		// The route class: Strict exactly when the plan is not audit only.
+		object, err := fullpolicy.CompileSharedPolicy(merged)
+		if err != nil {
+			t.Fatalf("iter %d: shared: %v", iter, err)
+		}
+		if class, err := object.ExecutionClass(); err != nil || (class == 2) == sandboxpolicy.ExecPlanAuditOnly(plan) {
+			t.Fatalf("iter %d: class %d, audit only %v: %+v", iter, class, sandboxpolicy.ExecPlanAuditOnly(plan), policies)
+		}
+		flagged := slices.Contains(report.merge.OverBlock, true)
+		exact := !flagged && !slices.Contains(report.merge.DropAudit, true) && !slices.Contains(report.merge.Shadows, true)
+		if flagged {
+			flaggedOver++
+		}
+		if !exact {
+			inexact++
+		}
+		over := false
+		for _, path := range facts {
+			f := fullpolicy.Facts{TargetPath: path, TargetFromImage: &yes, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"}
+			want, err := multiProg.Evaluate(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := mergedProg.Evaluate(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checked++
+			switch {
+			case want.Block && !got.Block:
+				underBlocks++
+				t.Errorf("iter %d %s: the merged policy allows an exec the multi-policy merge blocks: %+v", iter, path, policies)
+			case got.Block && !want.Block:
+				overBlocks++
+				over = true
+				if !flagged {
+					t.Errorf("iter %d %s: the merged policy blocks more, unreported: %+v", iter, path, policies)
+				}
+			}
+			if exact && (want.Action != got.Action || want.Mode != got.Mode || want.Block != got.Block) {
+				t.Errorf("iter %d %s: exact merge decided %s/%s/%v, multi-policy %s/%s/%v: %+v", iter, path, got.Action, got.Mode, got.Block, want.Action, want.Mode, want.Block, policies)
+			}
+		}
+		if flagged && over {
+			reachedOver++
+		}
+	}
+	if underBlocks != 0 || checked == 0 || inexact == 0 || overBlocks == 0 || flaggedOver == 0 || reachedOver == 0 {
+		t.Fatalf("checked %d, inexact plans %d, under-blocks %d, over-blocks %d (%d flagged plans, %d reached)", checked, inexact, underBlocks, overBlocks, flaggedOver, reachedOver)
+	}
+	t.Logf("checked %d decisions, %d inexact plans, %d over-blocks in %d of %d flagged plans", checked, inexact, overBlocks, reachedOver, flaggedOver)
+}
+
+// An over-block report needs every enforce default-deny policy (two or more)
+// to have audit rules: the exact case, with the exec it blocks.
+func TestMergeFullOverBlockCase(t *testing.T) {
+	a := rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil, rule5Rule("trial", "allow", "audit", "/bin/tool"))
+	b := rule5Policy("uid-b", api.ModeEnforce, api.ActionDeny, nil, rule5Rule("trial", "allow", "audit", "/bin/tool"))
+	m, err := sandboxpolicy.PlanExecMerge([]sandboxpolicy.CompiledPolicy{a, b})
+	if err != nil || !m.OverBlock[0] || !m.OverBlock[1] {
+		t.Fatalf("%+v %v", m, err)
+	}
+	// One of them without audit rules: the other's audit rules are left out
+	// (reports only), and nothing blocks more.
+	b.Exec.Rules = nil
+	m, err = sandboxpolicy.PlanExecMerge([]sandboxpolicy.CompiledPolicy{a, b})
+	if err != nil || m.OverBlock[0] || m.OverBlock[1] || !m.DropAudit[0] {
+		t.Fatalf("%+v %v", m, err)
+	}
+}
+
+// DW1 and DW3 on the shared engine: two exec policies on one container bind
+// as one merged policy, both enforced as written; removing one republishes the
+// other on the same route (same session, same policy ID), and its verdicts
+// never name the removed policy; a policy added later is attributed.
+func TestSharedEngineBindsMergedExecPolicies(t *testing.T) {
+	f := newSharedFixture(t)
+	a := rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil, rule5Rule("allow-a", "allow", "", "/bin/a"))
+	b := rule5Policy("uid-b", api.ModeEnforce, api.ActionDeny, nil, rule5Rule("allow-b", "allow", "", "/bin/b"), rule5Rule("no-shell", "deny", "", "/bin/sh"))
+	c := rule5Policy("uid-c", api.ModeEnforce, api.ActionAllow, nil, rule5Rule("no-tool", "deny", "", "/bin/tool"))
+	both := sandboxpolicy.Plan{Revision: "ab", Policies: []sandboxpolicy.CompiledPolicy{b, a}}
+	if result, err := f.backend.Replace(context.Background(), f.binding, both); err != nil || !result.Committed {
+		t.Fatalf("two exec policies: %+v %v", result, err)
+	}
+	if len(f.node.sessions) != 1 {
+		t.Fatalf("sessions %d", len(f.node.sessions))
+	}
+	session := f.node.sessions[0]
+	source := session.inputs[len(session.inputs)-1].Source
+	if source.ID != "uid-a" {
+		t.Fatalf("route policy ID %q, want the smallest UID", source.ID)
+	}
+	blocks := func(source *fullpolicy.Policy, path string) bool {
+		t.Helper()
+		prog, err := fullpolicy.Compile([]fullpolicy.Policy{*source})
+		if err != nil {
+			t.Fatal(err)
+		}
+		yes := true
+		d, err := prog.Evaluate(fullpolicy.Facts{TargetPath: path, TargetFromImage: &yes, ActorPath: "/bin/x", ActorFromImage: &yes, RoleBootstrap: true, Container: "app"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.Block
+	}
+	for path, want := range map[string]bool{"/bin/a": false, "/bin/b": false, "/bin/sh": true, "/bin/other": true} {
+		if blocks(source, path) != want {
+			t.Fatalf("merged %s: block %v", path, !want)
+		}
+	}
+	decode := func(plan sandboxpolicy.Plan, rule string) sandboxpolicy.Verdict {
+		t.Helper()
+		d := verdictDecoder(t, plan)
+		k, err := CompileFull(sandboxpolicy.Binding{CgroupID: 19, ContainerName: "app"}, plan, 7, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var bits [4]uint64
+		deny, mode := uint32(0), uint32(2)
+		for i, r := range k.Rules {
+			if r.Name == rule {
+				bits[i/64] |= 1 << uint(i%64)
+				if d.rules[i].Action == api.ActionDeny {
+					deny = 1
+				}
+			}
+		}
+		v, err := d.Decode(RawFullVerdict{RawVerdict: RawVerdict{Generation: 7, Cgroup: 19, Deny: deny, Mode: mode}, MatchedRules: bits})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if v := decode(both, "no-shell"); v.Policy.UID != "uid-b" || v.Rule != "no-shell" || len(v.Matches) != 1 || v.Matches[0].Revision != "r-uid-b" {
+		t.Fatalf("DW2: %+v", v)
+	}
+	// Remove uid-a, whose UID is the route ID: the controller keeps the ID
+	// (applyNativeID); the route republishes in place.
+	b.NativeID = "uid-a"
+	only := sandboxpolicy.Plan{Revision: "b", Policies: []sandboxpolicy.CompiledPolicy{b}}
+	if result, err := f.backend.Replace(context.Background(), f.binding, only); err != nil || !result.Committed {
+		t.Fatalf("remove uid-a: %+v %v", result, err)
+	}
+	if len(f.node.sessions) != 1 {
+		t.Fatalf("removal re-bound: %d sessions", len(f.node.sessions))
+	}
+	source = session.inputs[len(session.inputs)-1].Source
+	if source.ID != "uid-a" || !blocks(source, "/bin/a") || blocks(source, "/bin/b") || !blocks(source, "/bin/sh") {
+		t.Fatalf("after removal: %+v", source)
+	}
+	if v := decode(only, "no-shell"); v.Policy.UID != "uid-b" || v.Rule != "no-shell" {
+		t.Fatalf("after removal the verdict names %+v", v)
+	}
+	if v := decode(only, "allow-b"); v.Policy.UID != "uid-b" || slices.ContainsFunc(v.PolicySet, func(r sandboxpolicy.PolicyRevision) bool { return r.Policy.UID == "uid-a" }) {
+		t.Fatalf("after removal the verdict names %+v", v)
+	}
+	// Add uid-c later: merged again under the kept route ID.
+	c.NativeID = "uid-a"
+	later := sandboxpolicy.Plan{Revision: "bc", Policies: []sandboxpolicy.CompiledPolicy{b, c}}
+	if result, err := f.backend.Replace(context.Background(), f.binding, later); err != nil || !result.Committed || len(f.node.sessions) != 1 {
+		t.Fatalf("add uid-c: %+v %v", result, err)
+	}
+	source = session.inputs[len(session.inputs)-1].Source
+	if source.ID != "uid-a" || !blocks(source, "/bin/tool") || blocks(source, "/bin/b") {
+		t.Fatalf("after adding uid-c: %+v", source)
+	}
+	if v := decode(later, "no-tool"); v.Policy.UID != "uid-c" || v.Rule != "no-tool" {
+		t.Fatalf("added policy attribution %+v", v)
+	}
+	for _, r := range verdictDecoder(t, later).rules {
+		if r.Policy.UID == "uid-a" {
+			t.Fatalf("a rule names the removed policy: %+v", r)
+		}
+	}
+}
+
+// A merge that would judge roles differently is refused before Bind with
+// ExecPolicyMergeUnsupported, before Bind (no route slot taken).
+func TestSharedEngineRefusesRoleMerges(t *testing.T) {
+	roleRule := rule5Rule("worker", "allow", "", "/bin/a")
+	roleRule.Target.SetRole = "worker"
+	for name, plan := range map[string][]sandboxpolicy.CompiledPolicy{
+		"root roles": {rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil), func() sandboxpolicy.CompiledPolicy {
+			p := rule5Policy("uid-b", api.ModeEnforce, api.ActionDeny, nil)
+			p.RootRole = "other"
+			return p
+		}()},
+		"two role users":   {rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil, roleRule), rule5Policy("uid-b", api.ModeEnforce, api.ActionDeny, nil, roleRule)},
+		"dropped set-role": {rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil), rule5Policy("uid-b", api.ModeAudit, api.ActionDeny, nil, roleRule)},
+	} {
+		f := newSharedFixture(t)
+		_, err := f.backend.Replace(context.Background(), f.binding, sandboxpolicy.Plan{Revision: "x", Policies: plan})
+		var refused *sandboxpolicy.BindingRefusedError
+		if !errors.As(err, &refused) || refused.Reason != sandboxpolicy.ExecPolicyMergeUnsupported {
+			t.Fatalf("%s: %v", name, err)
+		}
+		// Refused at compile, before the lease is taken.
+		if len(f.node.sessions) != 0 || len(f.backend.records) != 0 {
+			t.Fatalf("%s bound %d sessions, records %d", name, len(f.node.sessions), len(f.backend.records))
+		}
+	}
+}
+
+// A plan of one policy compiles exactly as before the merge existed, so an
+// upgrade republishes no single-policy route. The digests are of CompileFull
+// at the merge's parent commit (origin/main aa346237).
+func TestCompileFullSinglePolicyUnchanged(t *testing.T) {
+	for name, want := range singlePolicyGolden {
+		plan := singlePolicyFixtures()[name]
+		k, err := CompileFull(sandboxpolicy.Binding{ContainerName: "app"}, plan, 7, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := programDigest(t, k); got != want {
+			t.Errorf("%s: program digest %s, want %s", name, got, want)
+		}
+	}
+	if len(singlePolicyGolden) != len(singlePolicyFixtures()) {
+		t.Fatalf("%d golden digests for %d fixtures", len(singlePolicyGolden), len(singlePolicyFixtures()))
+	}
+}
+
+func programDigest(t *testing.T, k *fullpolicy.KernelProgram) string {
+	t.Helper()
+	data, err := json.Marshal(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// singlePolicyFixtures are the single-policy plans of this package's tests,
+// and every single-policy shape of the merge's differential generator.
+func singlePolicyFixtures() map[string]sandboxpolicy.Plan {
+	out := map[string]sandboxpolicy.Plan{"singlePlan": singlePlan()}
+	first := fullPlan()
+	first.Policies = first.Policies[:1]
+	out["fullPlan[0]"] = first
+	second := fullPlan()
+	second.Policies = second.Policies[1:]
+	second.Policies[0].RootRole = "other-root"
+	out["fullPlan[1]"] = second
+	native := singlePlan()
+	native.Policies[0].NativeID = types.UID("route-id")
+	out["native"] = native
+	for _, mode := range []api.PolicyMode{api.ModeAudit, api.ModeEnforce} {
+		for _, def := range []api.Action{"", api.ActionAllow, api.ActionDeny} {
+			for _, ruleMode := range []api.RuleMode{"", api.RuleAudit, api.RuleEnforce} {
+				for _, action := range []api.Action{api.ActionAllow, api.ActionDeny} {
+					p := rule5Policy("uid-x", mode, def, nil, rule5Rule("r", action, ruleMode, "/bin/tool"))
+					out[fmt.Sprintf("%s/%s/%s/%s", mode, def, ruleMode, action)] = sandboxpolicy.Plan{Revision: "single", Policies: []sandboxpolicy.CompiledPolicy{p}}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// singlePolicyGolden: CompileFull digests of singlePolicyFixtures at origin/main
+// aa346237, before the merge (TestCompileFullSinglePolicyUnchanged).
+var singlePolicyGolden = map[string]string{
+	"audit///allow":               "3c2b512c0b8b9f5466d9fdd20691d4c6d2b541cf9e876289af789c9ba88679bf",
+	"audit///deny":                "d3dac1e170037ae0d5896903c53272cbaa61567be55bd706abe78aef666ca527",
+	"audit//audit/allow":          "3c2b512c0b8b9f5466d9fdd20691d4c6d2b541cf9e876289af789c9ba88679bf",
+	"audit//audit/deny":           "d3dac1e170037ae0d5896903c53272cbaa61567be55bd706abe78aef666ca527",
+	"audit//enforce/allow":        "33ac0002e67e627806cccb1ee731f3774a88d5539c7ebf10b071777b371f305d",
+	"audit//enforce/deny":         "ce1c9243cedf1b71a13b5a19df955cbdf007cafcfb4ef29311874c499d35be30",
+	"audit/allow//allow":          "77b03ef802fd0abcbec53d09c8b755588d160b6eeb06506bc4d18d5edd552716",
+	"audit/allow//deny":           "cc8527eaed0318c7677d05da08bcb6529f5b989713ccfb82764e64cae2598ca6",
+	"audit/allow/audit/allow":     "77b03ef802fd0abcbec53d09c8b755588d160b6eeb06506bc4d18d5edd552716",
+	"audit/allow/audit/deny":      "cc8527eaed0318c7677d05da08bcb6529f5b989713ccfb82764e64cae2598ca6",
+	"audit/allow/enforce/allow":   "5a5e2cf8f06fbdd45fdcf87434d7bd3116527533e433518c524171ca9b5ef9b3",
+	"audit/allow/enforce/deny":    "112f6a04ae7115dc652017a97c9b965df39af662aee4eec97466870b36bed863",
+	"audit/deny//allow":           "ec3764347843330d6dd0f7745be607e6b346783f4d2f14e43dfbf083d7df1578",
+	"audit/deny//deny":            "fa1fae6bb855f48fc61ffd157a112ae87190e09a1ef771e2da49eb58d6b89f1f",
+	"audit/deny/audit/allow":      "ec3764347843330d6dd0f7745be607e6b346783f4d2f14e43dfbf083d7df1578",
+	"audit/deny/audit/deny":       "fa1fae6bb855f48fc61ffd157a112ae87190e09a1ef771e2da49eb58d6b89f1f",
+	"audit/deny/enforce/allow":    "49980b85ca29f41531b8cce702e07652aa3b2738cd671a5d6024ea7c87aa1aab",
+	"audit/deny/enforce/deny":     "60b5f7d982c3b2042448cc25072a5dbdc5347a9d67205c08cd1df6bb2f8747bb",
+	"enforce///allow":             "4d56dd4a45a7e5199b77658fe41fda0d18325566cb33023b53fd7375f48c9614",
+	"enforce///deny":              "f9ad5c6c3accd9ab4fc6321ddb8bdd1911837579f9a4dff966edea19f7433d83",
+	"enforce//audit/allow":        "e605e78222f6748afd793e5d81b7a2d6789560546f287c3342f0927aea9eafdb",
+	"enforce//audit/deny":         "aa781f439b9e91556dbe3cd598c015e64f92f61708c39420e35847512d70f7fa",
+	"enforce//enforce/allow":      "4d56dd4a45a7e5199b77658fe41fda0d18325566cb33023b53fd7375f48c9614",
+	"enforce//enforce/deny":       "f9ad5c6c3accd9ab4fc6321ddb8bdd1911837579f9a4dff966edea19f7433d83",
+	"enforce/allow//allow":        "bdf8dea09d03bf700ff9fca330f5c81eadb70e3bc5ec28e8d4d7ad2d5d729080",
+	"enforce/allow//deny":         "8b3a2af155801b34de46daa2c60e34a03682d8314d964f0f6291d4a53933d602",
+	"enforce/allow/audit/allow":   "ce6d255c3eea9fd2afe89d74a2a7e5fa45905814ff500d562e2d84a9a20e8a00",
+	"enforce/allow/audit/deny":    "406932635a961bb36f6fa286709de375db167100bb3cd34d875d93cc2c5a916f",
+	"enforce/allow/enforce/allow": "bdf8dea09d03bf700ff9fca330f5c81eadb70e3bc5ec28e8d4d7ad2d5d729080",
+	"enforce/allow/enforce/deny":  "8b3a2af155801b34de46daa2c60e34a03682d8314d964f0f6291d4a53933d602",
+	"enforce/deny//allow":         "d729685e0ee83b7b10b593e9fed70807b2b7d86209dc9431977ad6fa35f292e1",
+	"enforce/deny//deny":          "40c758802e7380e89cf2e7f22c32ffda459635c5ecef0dfc5f57bd8dcfcdf271",
+	"enforce/deny/audit/allow":    "5933e8dfcaf6f533de81914e90ef5729f999d5ae48146f997fce596a4cb0f1ca",
+	"enforce/deny/audit/deny":     "ead504eb01783665aa5f6cac519d94d86fa3bbf0961fd3a99e2658375406a22c",
+	"enforce/deny/enforce/allow":  "d729685e0ee83b7b10b593e9fed70807b2b7d86209dc9431977ad6fa35f292e1",
+	"enforce/deny/enforce/deny":   "40c758802e7380e89cf2e7f22c32ffda459635c5ecef0dfc5f57bd8dcfcdf271",
+	"fullPlan[0]":                 "6e6c9fbaaed7a0fa5b36e5638a4b647b0e0087f41f46d641300378f07f9d0a18",
+	"fullPlan[1]":                 "1a0253509481361f8ca84fb093634574d3c09023f217af7bfd19415ded0a74da",
+	"native":                      "5a3c6b6862454532f574c499168c3c226d38be4e964be285a589d3d1f65e9adc",
+	"singlePlan":                  "a2c7af4a7cf3019365270f3f85c8688ce3d72ff8f7cce0d2e56f83b234bd2aa1",
+}
+
+// The mapping gate follows the merged policy: on when every policy is
+// image-only (the merge's class rule does not turn it off), off when one
+// allows a file not from the image, and the status then says so.
+func TestMergeFullMappingGate(t *testing.T) {
+	yes := true
+	imageRule := rule5Rule("image", "allow", "", "/**")
+	imageRule.Target.FromImage = &yes
+	image := rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil, imageRule)
+	// An enforce policy with only an audit rule and no default: the merged
+	// default is uid-b's audit deny, so the merge adds its class rule.
+	auditImage := rule5Policy("uid-b", api.ModeAudit, api.ActionDeny, nil, imageRule)
+	trial := rule5Policy("uid-c", api.ModeEnforce, "", nil, rule5Rule("trial", "deny", "audit", "/bin/sh"))
+	merged, report, err := mergeFull(sandboxpolicy.Plan{Revision: "x", Policies: []sandboxpolicy.CompiledPolicy{auditImage, trial}})
+	if err != nil || !slices.ContainsFunc(merged.Rules, func(r fullpolicy.Rule) bool { return r.Origin == mergeOrigin }) || report == nil {
+		t.Fatalf("class rule: %+v %v", merged, err)
+	}
+	if !imageOnlyExec(&merged) {
+		t.Fatalf("the class rule turned the mapping gate off: %+v", merged.Rules)
+	}
+	merged, _, err = mergeFull(sandboxpolicy.Plan{Revision: "x", Policies: []sandboxpolicy.CompiledPolicy{image, rule5Policy("uid-d", api.ModeEnforce, api.ActionDeny, nil, rule5Rule("tool", "allow", "", "/bin/tool"))}})
+	if err != nil || imageOnlyExec(&merged) {
+		t.Fatalf("gate on with a non-image allow: %v", err)
+	}
+}

@@ -299,9 +299,7 @@ func (c *Controller) holdExec(ctx context.Context, key string, b preparedExecBin
 		return b
 	}
 	oldExec := b.old.committedExec()
-	if len(oldExec) != 1 {
-		// The shared engine binds one exec policy; a route with several
-		// has no single native ID to keep.
+	if len(oldExec) == 0 {
 		return b
 	}
 	h = execHold{strict: !ExecPlanAuditOnly(Plan{Policies: oldExec}), rootRole: oldExec[0].RootRole, since: now, until: now.Add(c.options.ExecHoldGrace)}
@@ -313,15 +311,16 @@ func (c *Controller) holdExec(ctx context.Context, key string, b preparedExecBin
 	return withHeld(key, b, h)
 }
 
-// applyNativeID gives the single exec policy of b's plan the native ID of
-// the binding's route: the ID of the first exec policy published on it,
-// kept for the binding's life. Plans with several exec policies keep their
-// UIDs (the shared engine refuses them anyway).
+// applyNativeID gives the exec policies of b's plan the native ID of the
+// binding's route: the ID of the first exec publication on it
+// (ExecRouteID), kept for the binding's life. A merged route publishes
+// under it too (igbackend mergeFull), also after the policy whose UID it is
+// is removed.
 func (c *Controller) applyNativeID(key string, b preparedExecBinding) preparedExecBinding {
 	id, known := c.nativeIDs[key]
 	if !known && b.hasOld {
-		if oldExec := b.old.committedExec(); len(oldExec) == 1 {
-			id, known = nativeOf(oldExec[0]), true
+		if oldExec := b.old.committedExec(); len(oldExec) > 0 {
+			id, known = ExecRouteID(oldExec), true
 			if c.nativeIDs == nil {
 				c.nativeIDs = map[string]types.UID{}
 			}
@@ -331,20 +330,19 @@ func (c *Controller) applyNativeID(key string, b preparedExecBinding) preparedEx
 	if !known {
 		return b
 	}
-	idx := -1
+	var policies []CompiledPolicy
 	for i, p := range b.plan.Policies {
-		if p.carriesExec() {
-			if idx >= 0 {
-				return b
-			}
-			idx = i
+		if !p.carriesExec() || nativeOf(p) == id && (p.NativeID != "" || len(execPolicies(b.plan)) == 1) {
+			continue
 		}
+		if policies == nil {
+			policies = append([]CompiledPolicy(nil), b.plan.Policies...)
+		}
+		policies[i].NativeID = id
 	}
-	if idx < 0 || b.plan.Policies[idx].NativeID == id || (b.plan.Policies[idx].Identity.UID == id && b.plan.Policies[idx].NativeID == "") {
+	if policies == nil {
 		return b
 	}
-	policies := append([]CompiledPolicy(nil), b.plan.Policies...)
-	policies[idx].NativeID = id
 	b.plan = Plan{Revision: b.plan.Revision, Policies: policies, GateStrict: b.plan.GateStrict, Absent: b.plan.Absent}
 	return b
 }
@@ -461,7 +459,7 @@ func (c *Controller) holdKeeper() func(Binding) bool {
 	}
 	if c.options.ExecHoldGrace > 0 {
 		for key, old := range c.active {
-			if !old.protectionUnconfirmed && !old.cleanupPending && len(old.committedExec()) == 1 {
+			if !old.protectionUnconfirmed && !old.cleanupPending && len(old.committedExec()) > 0 {
 				add(key, old.binding)
 			}
 		}

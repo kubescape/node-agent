@@ -908,7 +908,7 @@ the agent: it is reported as above, with the reason (it wraps
 - A Ready node never raises Ready: the controller's own Ready condition (True
   only when every binding was confirmed) is kept.
 - This health applies only to the status of active (not Off) policies with exec rules (an exec section or profile sources); for those, an existing Degraded condition is kept and the shared engine's reasons are merged into it, and other policies' Ready and Degraded are untouched. Condition reasons are cut to 128 characters (whole reasons, then `More`) and messages to 512, with `truncated` set.
-- An active policy without exec rules (for example http only, or no section) never reaches the shared engine: `SectionBackend.split` gives exec only the policies with an exec section or profile sources (`CompiledPolicy.carriesExec`), so such a policy publishes no exec policy, takes no exec route slot, and does not make a second policy on a binding it shares with an exec policy (the engine refuses multi-policy plans, D3). It skips the node Degraded overlay, and its Ready requires the node to be Ready only through the bindings it shares with an exec policy. When a Replace removes the binding's exec route and the exec cleanup fails, the section backend keeps the cleanup pending, and the binding is not confirmed until it succeeds. The cleanup is retried by the next Withdraw, or by the stop that the exec backend's Replace runs first on a retiring record (`FullBackend.Replace`); that Replace does not commit while the stop fails. A withdrawal of only the exec section (`SectionBackend.WithdrawExec`) that commits with a cleanup error is kept pending the same way; the controller's fence gate (`execWithdrawPending`, below; it also covers a binding left with no exec policy) and the exec hold's retry of an unconfirmed withdrawal still run too. See [Exec-only withdrawal states](#exec-only-withdrawal-states). With the exec restart fence active, when an invalid policy keeps a last-good plan without exec on a binding whose exec policy is gone, the exec route is withdrawn only through the exec fence's withdrawal steps, which refuse while the fence census is not Off: the route stays until the policy is valid again, and the binding's other sections still move. A failed or refused fence withdrawal keeps the binding unconfirmed, also through a replace that commits nothing, an exec plan that comes back but is held, and a heartbeat attestation. It is retried at the next replace, and clears once an exec plan commits (the fence hands the child over). When the binding is withdrawn instead, its withdrawal tombstone retries the fence's Off step, unless the container is gone from the census, which leaves no fence row to set Off: a tombstone drops its fence step once its container is gone, also one written while the container was live. A running container with a pending fence step (a pending gate step, or a tombstone's step) stays in discovery although no policy selects it any more (`holdKeeper`), until the step completes, so removing its last policy does not drop the step. While the census classifies the live container for an exec plan again (a replacement policy), a retry skips the step: the replacement's own fence handover decides the child once the tombstone clears, and the replacement then publishes. The step stays on the tombstone until it clears, so a replacement removed before it publishes leaves the step to the next retry. Once the tombstone has cleared, the step is kept for the container (`supersededOff`) until the replacement's exec plan commits: when a failed census or backend keeps the replacement from committing and it then goes away, the running container stays in discovery, its child is set Off, and its pod is not deactivated before that. The step is done once any managed fence withdrawal of the container succeeds, also the one before a replace of a binding left with no exec policy (an HTTP-only policy still selects it), and the pod is then deactivated as usual. A container whose policies only fail (an invalid policy, a profile read error) keeps the step. A tombstone whose backend withdrawal committed cleanly (no error, and confirmed) retries only the fence step, never a second backend withdrawal of the key. A tombstone written while the census held exec (`withdrawHoldingExec`) for a binding with a pending fence gate step is not such a tombstone, since the gate's exec withdrawal may have left a cleanup error: it retries the backend withdrawal, also after its container is gone, until the exec cleanup is clean; the retry also repeats the exec withdrawal, so the binding is confirmed only after a clean withdrawal. When the gate's exec withdrawal left a cleanup error, the section backend keeps it pending and refuses that held withdrawal, so the binding stays active and unconfirmed until a withdrawal made while the census no longer holds exec retries the cleanup. Every replace path takes this gate (`replaceExec`), the binding-error path (`withdrawDisabled`) included. Without the fence (the default), `SectionBackend.replace` withdraws the route at once. Behaviour change on upgrade: a policy with profile sources and no exec section now reaches exec, also when it has a privilege, network or file section (before, its imported execs were dropped). While its profiles resolve no exec rule (a profile with no exec entry yet), it publishes one placeholder rule (`sourcePlaceholderRule`: allow `/.kubescape-no-source-exec`, a path nothing runs, named `source-none`, or `source-none-<n>` when an authored rule of another section already has that name, since rule names are unique across the policy): the shared engine refuses a policy with no rule, and such a policy has no default action, so the rule changes no exec decision. The policy keeps its exec route in its own class (Strict for `enforce`, Audit for `audit`) while its rule count changes: a profile regeneration is an in-place edit, never an exec hold or a withdrawal. Next to another exec policy on the same container, the exec plan then holds two policies and the engine refuses it (D3): the other policy's exec rules, published alone before, are no longer enforced on that container, and the binding reports the refusal.
+- An active policy without exec rules (for example http only, or no section) never reaches the shared engine: `SectionBackend.split` gives exec only the policies with an exec section or profile sources (`CompiledPolicy.carriesExec`), so such a policy publishes no exec policy, takes no exec route slot, and is not merged into the exec policy of a binding it shares with an exec policy (see [Several exec policies on one container](#several-exec-policies-on-one-container)). It skips the node Degraded overlay, and its Ready requires the node to be Ready only through the bindings it shares with an exec policy. When a Replace removes the binding's exec route and the exec cleanup fails, the section backend keeps the cleanup pending, and the binding is not confirmed until it succeeds. The cleanup is retried by the next Withdraw, or by the stop that the exec backend's Replace runs first on a retiring record (`FullBackend.Replace`); that Replace does not commit while the stop fails. A withdrawal of only the exec section (`SectionBackend.WithdrawExec`) that commits with a cleanup error is kept pending the same way; the controller's fence gate (`execWithdrawPending`, below; it also covers a binding left with no exec policy) and the exec hold's retry of an unconfirmed withdrawal still run too. See [Exec-only withdrawal states](#exec-only-withdrawal-states). With the exec restart fence active, when an invalid policy keeps a last-good plan without exec on a binding whose exec policy is gone, the exec route is withdrawn only through the exec fence's withdrawal steps, which refuse while the fence census is not Off: the route stays until the policy is valid again, and the binding's other sections still move. A failed or refused fence withdrawal keeps the binding unconfirmed, also through a replace that commits nothing, an exec plan that comes back but is held, and a heartbeat attestation. It is retried at the next replace, and clears once an exec plan commits (the fence hands the child over). When the binding is withdrawn instead, its withdrawal tombstone retries the fence's Off step, unless the container is gone from the census, which leaves no fence row to set Off: a tombstone drops its fence step once its container is gone, also one written while the container was live. A running container with a pending fence step (a pending gate step, or a tombstone's step) stays in discovery although no policy selects it any more (`holdKeeper`), until the step completes, so removing its last policy does not drop the step. While the census classifies the live container for an exec plan again (a replacement policy), a retry skips the step: the replacement's own fence handover decides the child once the tombstone clears, and the replacement then publishes. The step stays on the tombstone until it clears, so a replacement removed before it publishes leaves the step to the next retry. Once the tombstone has cleared, the step is kept for the container (`supersededOff`) until the replacement's exec plan commits: when a failed census or backend keeps the replacement from committing and it then goes away, the running container stays in discovery, its child is set Off, and its pod is not deactivated before that. The step is done once any managed fence withdrawal of the container succeeds, also the one before a replace of a binding left with no exec policy (an HTTP-only policy still selects it), and the pod is then deactivated as usual. A container whose policies only fail (an invalid policy, a profile read error) keeps the step. A tombstone whose backend withdrawal committed cleanly (no error, and confirmed) retries only the fence step, never a second backend withdrawal of the key. A tombstone written while the census held exec (`withdrawHoldingExec`) for a binding with a pending fence gate step is not such a tombstone, since the gate's exec withdrawal may have left a cleanup error: it retries the backend withdrawal, also after its container is gone, until the exec cleanup is clean; the retry also repeats the exec withdrawal, so the binding is confirmed only after a clean withdrawal. When the gate's exec withdrawal left a cleanup error, the section backend keeps it pending and refuses that held withdrawal, so the binding stays active and unconfirmed until a withdrawal made while the census no longer holds exec retries the cleanup. Every replace path takes this gate (`replaceExec`), the binding-error path (`withdrawDisabled`) included. Without the fence (the default), `SectionBackend.replace` withdraws the route at once. Behaviour change on upgrade: a policy with profile sources and no exec section now reaches exec, also when it has a privilege, network or file section (before, its imported execs were dropped). While its profiles resolve no exec rule (a profile with no exec entry yet), it publishes one placeholder rule (`sourcePlaceholderRule`: allow `/.kubescape-no-source-exec`, a path nothing runs, named `source-none`, or `source-none-<n>` when an authored rule of another section already has that name, since rule names are unique across the policy): the shared engine refuses a policy with no rule, and such a policy has no default action, so the rule changes no exec decision. The policy keeps its exec route in its own class (Strict for `enforce`, Audit for `audit`) while its rule count changes: a profile regeneration is an in-place edit, never an exec hold or a withdrawal. Next to another exec policy on the same container, the two merge into the one exec policy the binding publishes (see [Several exec policies on one container](#several-exec-policies-on-one-container)); its placeholder rule is merged too and still changes no decision.
 - `AgentStopping`: after the agent arms and attests the exec fence, it
   writes Ready False before withdrawing product routes. The fence is not
   an attestation of the product generation. Without positive fencing
@@ -1357,10 +1357,12 @@ the agent: it is reported as above, with the reason (it wraps
   proved). Taints other than livepatch (out-of-tree or unsigned modules) are
   allowed. The default build has no fact counters.
 - Argv predicates are refused (D1). The AT_EXECVE_CHECK and RETIRING residuals
-  (D3/D4) and the migration-out residual apply (see the IG README). One policy
-  per binding: multi-policy plans are refused (D3). The agent refuses three
-  things before it binds: an argv predicate (D1), a multi-policy plan (D3) and
-  an invalid program. So such a container never takes one of the node's two
+  (D3/D4) and the migration-out residual apply (see the IG README). IG binds one
+  policy per binding: node-agent merges several exec policies of one container
+  into one (see [Several exec policies on one container](#several-exec-policies-on-one-container)).
+  The agent refuses three things before it binds: an argv predicate (D1), exec
+  policies it cannot merge (`ExecPolicyMergeUnsupported`) and an invalid
+  program. So such a container never takes one of the node's two
   exec route slots: IG keeps a removed binding's slot until node teardown when
   it never published. Other failures between the bind and the first publish
   (for example an IG compile error, or a node that is not live) still keep the
@@ -1555,6 +1557,79 @@ the exec verdict has reason `section_default` and names that policy if exactly o
 default decided it; the audit rules stay in its matches. The IG fork evaluator
 applies the same rules since kubescape/inspektor-gadget#57, which the IG pin
 includes.
+
+#### Several exec policies on one container
+
+IG's shared engine binds one exec policy per container. node-agent merges the
+exec policies that select one container into one policy before it publishes
+(`sandboxpolicy.PlanExecMerge`, `igbackend.mergeFull`). A plan of one policy is
+published unchanged.
+
+- Rules: the union of every policy's rules, each in its effective mode (its own
+  mode, else its policy's mode). On one exec a deny beats an allow (rule 2). Each
+  policy keeps its own `node-agent-loader-deny`. Every rule field is copied.
+- Allow lists are a union, not an intersection: when policy A allows only X and
+  policy B allows only Y, both X and Y run, because an enforced allow beats
+  another policy's default deny (rule 4).
+- Default: `deny` if any policy's default is `deny`, else `allow` if any is
+  `allow`, else none. Its mode is the strictest mode of the policies with that
+  default.
+- Class: the route is Strict when any policy is `enforce` or has an `enforce`
+  rule, as for one policy. When no merged rule and no default carries that
+  mode, the merge adds one enforce allow on `/.kubescape-no-merge-exec` (a path
+  nothing runs, origin `node-agent/merge`), so the route still denies when it
+  cannot decide. It changes no decision.
+- Rules 4 and 5 across policies (an audit rule never lifts another policy's
+  default deny) cannot be written in one policy. To keep them enforced, the audit
+  rules of a policy (authored, imported and its audit loader deny) are left out
+  when another policy has an `enforce` default deny. An exec that only those
+  rules match is then decided by that default deny, as before. Only their
+  reports are lost: those matches and would-denies are not recorded.
+- The merged policy never blocks an exec that the multi-policy rules allow,
+  with one exception: when two or more policies have an `enforce` default deny
+  and each of them has audit rules, an exec that only audit rules of every one of
+  them match is denied (the multi-policy rules allow it). It fails closed. A
+  differential test (`TestMergeFullMatchesMultiPolicyEvaluator`) checks the
+  merged policy against IG's multi-policy evaluator on random policy sets.
+- An audit allow rule kept next to another policy's `audit` default deny is
+  reported allowed, where the multi-policy rules report that default's
+  would-deny. Reports only.
+- Verdicts name the policy and rule that decided them: the merged rule names
+  are made unique (`name~N`), and the verdict decoder maps each one back to its
+  policy and authored name. A verdict decided by the merged default names the
+  policy whose default it is when exactly one policy's default has the
+  verdict's mode.
+- Route ID: the merged policy is published under the binding's route ID, the
+  ID of its first exec publication (the smallest UID of a first merged
+  publication), kept for the binding's life. Removing the policy whose UID it is
+  keeps the ID; verdicts are attributed by policy identity, never by route ID.
+- Adding or removing a policy republishes the merged policy in place, a new
+  revision of the same route: there is no withdrawal, so the remaining policy is
+  enforced with no gap. Removing the last exec policy holds the route as for one
+  policy (exec hold).
+- Class changes go through the live switch and the exec fence as for one
+  policy, and the live switch takes only one policy to one policy. So on a
+  running container: an Audit and a Strict policy merge into a Strict route;
+  removing the Strict one leaves an Audit plan, which is not switched in place:
+  the route and its fence child keep the last-good merged Strict revision (both
+  policies' rules) until the container restarts, and the Audit policy reports
+  the refusal (not Ready). Adding a Strict policy next to a running Audit
+  route is an Audit to Strict change of two policies: it is refused the same
+  way and the Audit route stays (restart required).
+- Status: a policy whose exec section is merged exactly stays Ready. A policy
+  whose audit rules are left out, or whose reports change, is Degraded with
+  reason `ExecPolicyMerged`; the message names the policy and rules, and
+  `status.degraded` has one entry per policy (`namespace/name/rule,...`, at most
+  16 names, `effective: notReported`). The fail-closed case above says "blocks
+  more than written" and names the policies and their audit rules.
+- Refused (`ExecPolicyMergeUnsupported`, not Ready, the container runs without
+  exec enforcement from these policies): different root roles, more than one
+  policy that uses roles (the engine keeps one role state per binding), or an
+  audit rule that sets a role and would be left out. A merged policy larger than
+  the largest shared policy object is refused with `ExecPolicyTooLarge`.
+- The executable-mapping gate is on when the merged policy is image-only (its
+  default is `deny` and every allow rule of every policy is `fromImage`). An
+  image-only policy merged with one that allows other files has no gate.
 
 When an exec section denies by path (a deny rule with paths, or `default: deny`),
 the compiler adds the deny rule `node-agent-loader-deny` (origin `node-agent/loader`,

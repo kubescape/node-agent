@@ -25,49 +25,198 @@ func CompileFull(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan, generat
 }
 
 // fullPolicies converts a resolved plan into the IG policy vocabulary that
-// CompileFull compiles, refusing inputs the native ABI cannot express.
+// CompileFull compiles, refusing inputs the native ABI cannot express. A
+// plan with several exec policies becomes one merged policy (mergeFull):
+// the shared engine binds one policy per route.
 func fullPolicies(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan) ([]fullpolicy.Policy, error) {
+	policies, _, err := fullPoliciesMerged(binding, plan)
+	return policies, err
+}
+
+// fullMerge is the attribution of a merged exec policy: the source of each
+// of its rules, by merged rule name, and the policy whose default decides
+// when no rule matches (-1 when none or several do).
+type fullMerge struct {
+	merge        sandboxpolicy.ExecMerge
+	rules        map[string]mergedRuleSource
+	defaultOwner int
+	// defaultOwners are the policies whose default the merged default is
+	// (same action, the merged default's mode).
+	defaultOwners []int
+}
+
+// mergedRuleSource is the policy (index into ExecMerge.Policies) and the
+// rule name of one merged rule.
+type mergedRuleSource struct {
+	policy int
+	name   string
+}
+
+// fullPoliciesMerged is fullPolicies with the merge's attribution (nil for
+// a plan with one policy, which converts unchanged).
+func fullPoliciesMerged(binding sandboxpolicy.Binding, plan sandboxpolicy.Plan) ([]fullpolicy.Policy, *fullMerge, error) {
 	if plan.Revision == "" || binding.ContainerName == "" {
-		return nil, fmt.Errorf("full exec requires plan revision and exact container name")
+		return nil, nil, fmt.Errorf("full exec requires plan revision and exact container name")
 	}
-	policies := make([]fullpolicy.Policy, 0, len(plan.Policies))
-	for _, p := range plan.Policies {
-		if p.Identity.UID == "" || p.Revision == "" {
-			return nil, fmt.Errorf("full exec requires immutable policy UID and revision")
-		}
-		if p.Exec.DefaultMode != "" {
-			return nil, fmt.Errorf("exec defaultMode requires native IG ABI support")
-		}
-		id := p.Identity.UID
-		if p.NativeID != "" {
-			id = p.NativeID // the route's fixed policy ID (CompiledPolicy.NativeID)
-		}
-		policy := fullpolicy.Policy{ID: string(id), Revision: p.Revision, Mode: fullpolicy.Mode(p.Mode), RootRole: p.RootRole, Default: fullpolicy.Action(p.Exec.Default)}
-		for _, r := range p.Exec.Rules {
-			if r.Except != nil {
-				return nil, fmt.Errorf("rule %q exceptions require native IG ABI support", r.Name)
+	if len(plan.Policies) < 2 {
+		policies := make([]fullpolicy.Policy, 0, len(plan.Policies))
+		for _, p := range plan.Policies {
+			policy, err := fullPolicy(p)
+			if err != nil {
+				return nil, nil, err
 			}
-			if len(r.Target.PathClass) != 0 {
-				return nil, fmt.Errorf("rule %q has unresolved path classes", r.Name)
-			}
-			rule := fullpolicy.Rule{Name: r.Name, Origin: originValue(r.Origin), Action: fullpolicy.Action(r.Action), Mode: fullpolicy.Mode(r.Mode), Target: fullpolicy.Target{Path: r.Target.Path, FromImage: r.Target.FromImage, FSType: r.Target.FSType, SetRole: r.Target.SetRole}}
-			if a := r.Actor; a != nil {
-				rule.Actor = fullpolicy.Actor{Path: a.Path, FromImage: a.FromImage, Role: a.Role, UID: a.UID, Container: a.Container}
-				if a.Ancestor != nil {
-					rule.Actor.Ancestor = &fullpolicy.Ancestor{Path: a.Ancestor.Path, Depth: a.Ancestor.Depth}
-				}
-			}
-			if a := r.Target.Argv; a != nil {
-				rule.Target.Argv = &fullpolicy.Argv{Contains: a.Contains, Prefix: a.Prefix, StdinIsPipe: a.StdinIsPipe}
-			}
-			policy.Rules = append(policy.Rules, rule)
+			policies = append(policies, policy)
 		}
-		if mode, ok := loaderDenyMode(p.Mode, p.Exec); ok {
-			policy.Rules = append(policy.Rules, loaderDenyRule(policy.Rules, mode))
-		}
-		policies = append(policies, policy)
+		return policies, nil, nil
 	}
-	return policies, nil
+	policy, merge, err := mergeFull(plan)
+	if err != nil {
+		return nil, nil, err
+	}
+	return []fullpolicy.Policy{policy}, merge, nil
+}
+
+// mergeClassPath is the target of the rule a merge adds to keep the route
+// Strict (mergeFull): a path nothing runs, as sourcePlaceholderRule's.
+const mergeClassPath = "/.kubescape-no-merge-exec"
+
+// mergeOrigin is the origin of the rule a merge adds.
+const mergeOrigin = "node-agent/merge"
+
+// mergeFull merges the exec policies of one binding into one policy
+// (sandboxpolicy.ExecMerge has the semantics). Each rule is written in its
+// effective mode, under a name unique in the merged policy; the merged
+// policy has the route's ID (sandboxpolicy.ExecRouteID), so adding or
+// removing a policy republishes the same route.
+func mergeFull(plan sandboxpolicy.Plan) (fullpolicy.Policy, *fullMerge, error) {
+	merge, err := sandboxpolicy.PlanExecMerge(plan.Policies)
+	if err != nil {
+		return fullpolicy.Policy{}, nil, err
+	}
+	out := &fullMerge{merge: merge, rules: map[string]mergedRuleSource{}, defaultOwner: -1}
+	revisions := make([]sandboxpolicy.PolicyRevision, 0, len(merge.Policies))
+	merged := fullpolicy.Policy{ID: string(sandboxpolicy.ExecRouteID(merge.Policies)), RootRole: merge.Policies[0].RootRole}
+	sources := make([]fullpolicy.Policy, len(merge.Policies))
+	enforceClass, strictPolicy := false, -1
+	for i, p := range merge.Policies {
+		revisions = append(revisions, sandboxpolicy.PolicyRevision{Policy: p.Identity, Revision: p.Revision})
+		source, err := fullPolicy(p)
+		if err != nil {
+			return fullpolicy.Policy{}, nil, err
+		}
+		if source.Mode != fullpolicy.Enforce && source.Mode != fullpolicy.Audit {
+			return fullpolicy.Policy{}, nil, fmt.Errorf("policy %s: invalid exec mode %q", p.Identity.UID, p.Mode)
+		}
+		if i > 0 && p.Identity.UID == merge.Policies[i-1].Identity.UID {
+			return fullpolicy.Policy{}, nil, fmt.Errorf("exec policy UID %s is not unique", p.Identity.UID)
+		}
+		sources[i] = source
+		if source.Mode == fullpolicy.Enforce && strictPolicy < 0 {
+			strictPolicy = i
+		}
+		for _, r := range source.Rules {
+			if r.Mode == "" {
+				r.Mode = source.Mode
+			}
+			if merge.DropAudit[i] && r.Mode == fullpolicy.Audit {
+				continue
+			}
+			enforceClass = enforceClass || r.Mode == fullpolicy.Enforce
+			name := uniqueRuleName(out.rules, r.Name)
+			out.rules[name] = mergedRuleSource{policy: i, name: r.Name}
+			r.Name = name
+			merged.Rules = append(merged.Rules, r)
+		}
+	}
+	merged.Revision = sandboxpolicy.RevisionDigest(revisions)
+	for _, action := range []fullpolicy.Action{fullpolicy.Deny, fullpolicy.Allow} {
+		for _, s := range sources {
+			if s.Default == action {
+				merged.Default = action
+			}
+		}
+		if merged.Default != "" {
+			break
+		}
+	}
+	// The merged default's mode is the strictest of the policies with that
+	// default; with no default, the route is Strict if any policy is.
+	merged.Mode = fullpolicy.Audit
+	for _, s := range sources {
+		if s.Mode == fullpolicy.Enforce && (merged.Default == "" || s.Default == merged.Default) {
+			merged.Mode = fullpolicy.Enforce
+		}
+	}
+	for i, s := range sources {
+		if merged.Default != "" && s.Default == merged.Default && s.Mode == merged.Mode {
+			out.defaultOwners = append(out.defaultOwners, i)
+		}
+	}
+	if len(out.defaultOwners) == 1 {
+		out.defaultOwner = out.defaultOwners[0]
+	}
+	// The engine's class is the strongest mode of the policy and its rules.
+	// An enforce policy whose rules are all audit (or left out) and whose
+	// default is not the merged one would leave the route Audit: one
+	// enforce allow on a path nothing runs keeps it Strict, so the route
+	// still denies when it cannot decide. It changes no decision.
+	if strictPolicy >= 0 && merged.Mode != fullpolicy.Enforce && !enforceClass {
+		name := uniqueRuleName(out.rules, "node-agent-merge-class")
+		out.rules[name] = mergedRuleSource{policy: strictPolicy, name: name}
+		// fromImage: the rule never turns the mapping gate off (imageOnlyExec).
+		fromImage := true
+		merged.Rules = append(merged.Rules, fullpolicy.Rule{Name: name, Origin: mergeOrigin, OriginPresent: true, Action: fullpolicy.Allow, Mode: fullpolicy.Enforce, Target: fullpolicy.Target{Path: []string{mergeClassPath}, FromImage: &fromImage}})
+	}
+	return merged, out, nil
+}
+
+// uniqueRuleName is name, or name~N when the merged policy already has it.
+func uniqueRuleName(used map[string]mergedRuleSource, name string) string {
+	candidate := name
+	for i := 1; ; i++ {
+		if _, ok := used[candidate]; !ok {
+			return candidate
+		}
+		candidate = fmt.Sprintf("%s~%d", name, i)
+	}
+}
+
+// fullPolicy converts one compiled policy, with its generated loader deny.
+func fullPolicy(p sandboxpolicy.CompiledPolicy) (fullpolicy.Policy, error) {
+	if p.Identity.UID == "" || p.Revision == "" {
+		return fullpolicy.Policy{}, fmt.Errorf("full exec requires immutable policy UID and revision")
+	}
+	if p.Exec.DefaultMode != "" {
+		return fullpolicy.Policy{}, fmt.Errorf("exec defaultMode requires native IG ABI support")
+	}
+	id := p.Identity.UID
+	if p.NativeID != "" {
+		id = p.NativeID // the route's fixed policy ID (CompiledPolicy.NativeID)
+	}
+	policy := fullpolicy.Policy{ID: string(id), Revision: p.Revision, Mode: fullpolicy.Mode(p.Mode), RootRole: p.RootRole, Default: fullpolicy.Action(p.Exec.Default)}
+	for _, r := range p.Exec.Rules {
+		if r.Except != nil {
+			return fullpolicy.Policy{}, fmt.Errorf("rule %q exceptions require native IG ABI support", r.Name)
+		}
+		if len(r.Target.PathClass) != 0 {
+			return fullpolicy.Policy{}, fmt.Errorf("rule %q has unresolved path classes", r.Name)
+		}
+		rule := fullpolicy.Rule{Name: r.Name, Origin: originValue(r.Origin), Action: fullpolicy.Action(r.Action), Mode: fullpolicy.Mode(r.Mode), Target: fullpolicy.Target{Path: r.Target.Path, FromImage: r.Target.FromImage, FSType: r.Target.FSType, SetRole: r.Target.SetRole}}
+		if a := r.Actor; a != nil {
+			rule.Actor = fullpolicy.Actor{Path: a.Path, FromImage: a.FromImage, Role: a.Role, UID: a.UID, Container: a.Container}
+			if a.Ancestor != nil {
+				rule.Actor.Ancestor = &fullpolicy.Ancestor{Path: a.Ancestor.Path, Depth: a.Ancestor.Depth}
+			}
+		}
+		if a := r.Target.Argv; a != nil {
+			rule.Target.Argv = &fullpolicy.Argv{Contains: a.Contains, Prefix: a.Prefix, StdinIsPipe: a.StdinIsPipe}
+		}
+		policy.Rules = append(policy.Rules, rule)
+	}
+	if mode, ok := loaderDenyMode(p.Mode, p.Exec); ok {
+		policy.Rules = append(policy.Rules, loaderDenyRule(policy.Rules, mode))
+	}
+	return policy, nil
 }
 
 // loaderOrigin is the origin of the exec deny rule that node-agent adds for the
@@ -100,13 +249,7 @@ func loaderDenyMode(policyMode api.PolicyMode, exec api.ExecSection) (fullpolicy
 	if !sandboxpolicy.NeedsLoaderDeny(exec) {
 		return "", false
 	}
-	enforce := exec.Default == api.ActionDeny && policyMode == api.ModeEnforce
-	for _, r := range exec.Rules {
-		if r.Action == api.ActionDeny && len(r.Target.Path) != 0 {
-			enforce = enforce || r.Mode == api.RuleEnforce || (r.Mode == "" && policyMode == api.ModeEnforce)
-		}
-	}
-	if enforce {
+	if sandboxpolicy.LoaderDenyEnforced(policyMode, exec) {
 		return fullpolicy.Enforce, true
 	}
 	return fullpolicy.Audit, true

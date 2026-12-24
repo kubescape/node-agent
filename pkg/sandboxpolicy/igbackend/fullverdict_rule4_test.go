@@ -8,11 +8,11 @@ import (
 )
 
 // Merge contract rule 4: only an enforced allow lifts another policy's default
-// deny. An audit allow only reports (it stays in the matches), so an
-// audit default deny stays a would-deny. The decoder accepts the IG evaluator's
-// {deny, mode} (kubescape/inspektor-gadget#57) and refuses every other
-// {deny, mode}, including the older outcome where the audit allow lifted the
-// default deny.
+// deny. The policies merge into one (mergeFull): an audit rule next to another
+// policy's enforce default deny is left out, so that default still decides
+// (no match is reported); an audit allow next to an audit default deny is
+// kept and reported allowed (ExecMerge.Shadows: reports only). The decoder
+// accepts exactly the merged policy's {deny, mode}.
 func TestFullVerdictRule4Cases(t *testing.T) {
 	type outcome struct {
 		deny, mode     uint32
@@ -28,7 +28,7 @@ func TestFullVerdictRule4Cases(t *testing.T) {
 		{"audit allow keeps foreign enforced default", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("grant", "allow", "", "/bin/tool")),
-		}, [][2]string{{"uid-b", "grant"}}, outcome{1, 2, "section_default", "uid-a", ""}},
+		}, nil, outcome{1, 2, "section_default", "uid-a", ""}},
 		{"enforced allow lifts foreign default", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil),
 			rule5Policy("uid-b", api.ModeEnforce, "", nil, rule5Rule("grant", "allow", "", "/bin/tool")),
@@ -37,25 +37,25 @@ func TestFullVerdictRule4Cases(t *testing.T) {
 			rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("grant", "allow", "enforce", "/bin/tool")),
 		}, [][2]string{{"uid-b", "grant"}}, outcome{0, 2, "matching_rule", "uid-b", "grant"}},
-		{"audit allow keeps foreign audit default as would-deny", []sandboxpolicy.CompiledPolicy{
+		{"audit allow next to foreign audit default is reported allowed", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeAudit, api.ActionDeny, nil),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("grant", "allow", "", "/bin/tool")),
-		}, [][2]string{{"uid-b", "grant"}}, outcome{1, 1, "section_default", "uid-a", ""}},
-		{"audit allow keeps two foreign audit defaults", []sandboxpolicy.CompiledPolicy{
+		}, [][2]string{{"uid-b", "grant"}}, outcome{0, 1, "matching_rule", "uid-b", "grant"}},
+		{"audit allow next to two foreign audit defaults is reported allowed", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeAudit, api.ActionDeny, nil),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("grant", "allow", "", "/bin/tool")),
 			rule5Policy("uid-c", api.ModeAudit, api.ActionDeny, nil),
-		}, [][2]string{{"uid-b", "grant"}}, outcome{1, 1, "section_default", "", ""}},
+		}, [][2]string{{"uid-b", "grant"}}, outcome{0, 1, "matching_rule", "uid-b", "grant"}},
 		{"audit allow keeps every foreign default", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeAudit, api.ActionDeny, nil),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("grant", "allow", "", "/bin/tool")),
 			rule5Policy("uid-c", api.ModeEnforce, api.ActionDeny, nil),
-		}, [][2]string{{"uid-b", "grant"}}, outcome{1, 2, "section_default", "uid-c", ""}},
+		}, nil, outcome{1, 2, "section_default", "uid-c", ""}},
 		{"audit deny and audit allow keep foreign enforced default", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil),
 			rule5Policy("uid-b", api.ModeAudit, "", nil, rule5Rule("flag", "deny", "", "/bin/tool")),
 			rule5Policy("uid-c", api.ModeAudit, "", nil, rule5Rule("grant", "allow", "", "/bin/tool")),
-		}, [][2]string{{"uid-b", "flag"}, {"uid-c", "grant"}}, outcome{1, 2, "section_default", "uid-a", ""}},
+		}, nil, outcome{1, 2, "section_default", "uid-a", ""}},
 		{"own audit allow replaces own enforced default", []sandboxpolicy.CompiledPolicy{
 			rule5Policy("uid-a", api.ModeEnforce, api.ActionDeny, nil, rule5Rule("grant", "allow", "audit", "/bin/tool")),
 			rule5Policy("uid-b", api.ModeAudit, api.ActionAllow, nil),

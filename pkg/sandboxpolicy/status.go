@@ -85,6 +85,11 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 	// now (its handover may be gone): the note keeps its cause but not the
 	// Audit claim (auditClaimPhrase).
 	weakenUnconfirmed := false
+	// mergeNotes: how this policy's exec section, merged with another
+	// policy's on a container, is not enforced or reported as written
+	// (execMergeStatus); mergeDegraded lists its left-out audit rules.
+	var mergeNotes []string
+	var mergeDegraded []api.DegradedRule
 	for _, installed := range c.active {
 		onExecRoute := slices.ContainsFunc(installed.committedExec(), func(compiled CompiledPolicy) bool {
 			return compiled.Identity.UID == p.identity.UID
@@ -100,6 +105,11 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		}
 		if installed.execMappingsNotEnforceable && onExecRoute {
 			mappingsUnjudged++
+		}
+		if onExecRoute && !installed.protectionUnconfirmed {
+			if note, entries := execMergeStatus(installed.committedExec(), p.identity.UID); note != "" && !slices.Contains(mergeNotes, note) {
+				mergeNotes, mergeDegraded = append(mergeNotes, note), append(mergeDegraded, entries...)
+			}
 		}
 		for _, compiled := range installed.plan.Policies {
 			if compiled.Identity.UID != p.identity.UID {
@@ -562,6 +572,19 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			degraded.Message += "; " + note
 		}
 	}
+	if len(mergeNotes) > 0 && p.spec.Mode != api.ModeOff {
+		slices.Sort(mergeNotes) // c.active is a map
+		note := strings.Join(mergeNotes, "; ")
+		switch {
+		case degraded == nil || degraded.Status == metav1.ConditionFalse:
+			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: ExecPolicyMerged, Message: note}
+		case degraded.Status == metav1.ConditionUnknown:
+			degraded = &metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: ExecPolicyMerged, Message: note + "; " + degraded.Message}
+		default:
+			degraded.Reason, _ = BoundConditionReason(degraded.Reason + "," + ExecPolicyMerged)
+			degraded.Message += "; " + note
+		}
+	}
 	if execRootOK && (execRoot.TaskStrict.Count > 0 || execRoot.WorkStrict.Count > 0) {
 		// A Strict-class binding at its own per-container TASK/WORK limit
 		// refuses (fail closed): the policy stays Ready and reports the full
@@ -600,9 +623,9 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 		degraded.ObservedGeneration, degraded.LastTransitionTime = p.identity.Generation, now
 		status.Conditions = append(status.Conditions, *degraded)
 	}
-	if network != nil || file != nil || len(p.identityStatus.Degraded) > 0 {
+	if network != nil || file != nil || len(p.identityStatus.Degraded) > 0 || len(mergeDegraded) > 0 {
 		status.Compiled = &api.CompiledStatus{}
-		degraded := append([]api.DegradedRule(nil), p.identityStatus.Degraded...)
+		degraded := append(slices.Clone(p.identityStatus.Degraded), mergeDegraded...)
 		for _, section := range []struct {
 			report    *NetworkReport
 			condition string
