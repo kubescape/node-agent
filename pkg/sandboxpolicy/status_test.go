@@ -1367,17 +1367,17 @@ func TestStatusExecOwnLimitAndLeak(t *testing.T) {
 		{"strict stalled next to a strict own limit", ExecRootReport{Bindings: 2, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128}, StalledStrict: ExecLimitAgg{Count: 1}},
 			metav1.ConditionTrue, "Reconciled", "", "ExecTaskLimit,ExecReaperStalled", "the stall may be the cause"},
 		{"audit task held, count known", ExecRootReport{Bindings: 1, TaskAudit: ExecLimitAgg{Count: 1, Used: 40, Limit: 128, Held: 1, Running: 13}},
-			metav1.ConditionFalse, "ExecTaskLimit", "TASK own-limit (40 of 128); 13 tasks still running whose exec checks could not be verified (each thread counts); new processes", "", ""},
+			metav1.ConditionFalse, "ExecTaskLimit", "13 tasks still running whose exec checks could not be verified (each thread counts); 1 exec binding(s) at the TASK own-limit (40 of 128); new processes", "", ""},
 		{"audit task held, count unknown", ExecRootReport{Bindings: 1, TaskAudit: ExecLimitAgg{Count: 1, Used: 40, Limit: 128, Held: 1, RunningUnknown: 1}},
-			metav1.ConditionFalse, "ExecTaskLimit", "; tasks still running whose exec checks could not be verified (count unknown); new processes", "", ""},
+			metav1.ConditionFalse, "ExecTaskLimit", "tasks still running whose exec checks could not be verified (count unknown); 1 exec binding(s) at the TASK own-limit", "", ""},
 		{"audit task held, count partly unknown", ExecRootReport{Bindings: 2, TaskAudit: ExecLimitAgg{Count: 2, More: 1, Held: 2, Running: 5, RunningUnknown: 1}},
 			metav1.ConditionFalse, "ExecTaskLimit", "at least 5 tasks still running whose exec checks could not be verified (each thread counts; count unknown on 1 binding(s))", "", ""},
 		{"audit stalled and held on the same binding", ExecRootReport{Bindings: 1, StalledAudit: ExecLimitAgg{Count: 1, Lead: "ns/p/c", Held: 1, Running: 7}},
-			metav1.ConditionFalse, "ExecReaperStalled", "not reported as the container's own limit; 7 tasks still running whose exec checks could not be verified (each thread counts); new processes", "", ""},
+			metav1.ConditionFalse, "ExecReaperStalled", "7 tasks still running whose exec checks could not be verified (each thread counts); 1 exec binding(s) refused new processes", "", ""},
 		{"audit stalled and held, count unknown", ExecRootReport{Bindings: 1, StalledAudit: ExecLimitAgg{Count: 1, Held: 1, RunningUnknown: 1}},
-			metav1.ConditionFalse, "ExecReaperStalled", "; tasks still running whose exec checks could not be verified (count unknown); new processes", "", ""},
+			metav1.ConditionFalse, "ExecReaperStalled", "tasks still running whose exec checks could not be verified (count unknown); 1 exec binding(s) refused new processes", "", ""},
 		{"audit stalled next to another held binding", ExecRootReport{Bindings: 2, StalledAudit: ExecLimitAgg{Count: 1, Lead: "ns/a/c"}, TaskAudit: ExecLimitAgg{Count: 1, Used: 40, Limit: 128, Lead: "ns/b/c", Held: 1, Running: 4}},
-			metav1.ConditionFalse, "ExecReaperStalled", "; 4 tasks still running whose exec checks could not be verified (each thread counts); new processes", "", ""},
+			metav1.ConditionFalse, "ExecReaperStalled", "4 tasks still running whose exec checks could not be verified (each thread counts); 1 exec binding(s) refused new processes", "", ""},
 		{"audit stalled next to a held binding, count unknown", ExecRootReport{Bindings: 2, StalledAudit: ExecLimitAgg{Count: 1, Held: 1, Running: 2}, TaskAudit: ExecLimitAgg{Count: 1, Held: 1, RunningUnknown: 1}},
 			metav1.ConditionFalse, "ExecReaperStalled", "at least 2 tasks still running whose exec checks could not be verified (each thread counts; count unknown on 1 binding(s))", "", ""},
 		{"strict task with held fields unchanged", ExecRootReport{Bindings: 1, TaskStrict: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Held: 1, Running: 13, RunningUnknown: 1}},
@@ -1482,6 +1482,33 @@ func TestStatusExecOwnLimitAndLeak(t *testing.T) {
 	}
 	if rb := c2.report(pB, nil).Status.Conditions[0]; rb.Status != metav1.ConditionTrue {
 		t.Fatalf("policy B should stay Ready: %s/%s", rb.Status, rb.Reason)
+	}
+}
+
+// The held count survives the stored message bound (BoundCondition, as the
+// status writer applies it) with the longest Kubernetes names in the lead
+// container (namespace 63, pod 253, container 63 characters).
+func TestStatusExecHeldCountSurvivesBound(t *testing.T) {
+	lead := strings.Repeat("n", 63) + "/" + strings.Repeat("p", 253) + "/" + strings.Repeat("c", 63)
+	for _, tc := range []struct {
+		name, reason, want string
+		report             ExecRootReport
+	}{
+		{"stalled and held", "ExecReaperStalled", "7 tasks still running whose exec checks could not be verified (each thread counts)",
+			ExecRootReport{Bindings: 1, StalledAudit: ExecLimitAgg{Count: 1, Used: 128, Limit: 128, Lead: lead, Held: 1, Running: 7}}},
+		{"own limit held, partly unknown, with unreaped and WORK", "ExecTaskLimit", "at least 7 tasks still running whose exec checks could not be verified (each thread counts; count unknown on 1 binding(s))",
+			ExecRootReport{Bindings: 3,
+				TaskAudit: ExecLimitAgg{Count: 2, More: 1, Used: 40, Limit: 128, Unreaped: 9, Lead: lead, Held: 2, Running: 7, RunningUnknown: 1},
+				WorkAudit: ExecLimitAgg{Count: 1, Used: 64, Limit: 64, Lead: lead}}},
+	} {
+		c, _, _, _ := setup(t)
+		p := parseTypedPolicy(t, policy("policy", "ns"))
+		c.backend = &execRootBackend{fakeBackend: fakeBackend{plans: map[string]Plan{}}, report: tc.report, ok: true}
+		ready := c.report(p, nil).Status.Conditions[0]
+		BoundCondition(&ready)
+		if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason || !strings.Contains(ready.Message, tc.want) {
+			t.Fatalf("%s: stored Ready %s/%s %q, want %q", tc.name, ready.Status, ready.Reason, ready.Message, tc.want)
+		}
 	}
 }
 

@@ -471,16 +471,18 @@ func (c *Controller) report(p desiredPolicy, failure error) *api.SandboxPolicyNo
 			ready, reason, message = metav1.ConditionFalse, "ExecSlotLeak", execSlotLeakMessage(execRoot)
 			weakenInMessage = false
 		case execRoot.StalledAudit.Count > 0 && ready == metav1.ConditionTrue:
-			message = execStalledMessage(execRoot.StalledAudit)
 			// The held count of any Audit binding, stalled or not, stays in
-			// the message: the stall reason wins, the count is not lost.
+			// the message: the stall reason wins, the count is not lost. It
+			// comes first, before the container names, so the message bound
+			// (BoundCondition) never cuts it.
 			held := ExecLimitAgg{
 				Held:           execRoot.StalledAudit.Held + execRoot.TaskAudit.Held,
 				Running:        execRoot.StalledAudit.Running + execRoot.TaskAudit.Running,
 				RunningUnknown: execRoot.StalledAudit.RunningUnknown + execRoot.TaskAudit.RunningUnknown,
 			}
+			message = execStalledMessage(execRoot.StalledAudit)
 			if s := execOverLimitPart(held); s != "" {
-				message += "; " + s
+				message = s + "; " + message
 			}
 			ready, reason, message = metav1.ConditionFalse, "ExecReaperStalled", message+"; new processes and threads run without being checked"
 			weakenInMessage = false
@@ -1238,10 +1240,12 @@ func execLimitPart(resource string, a ExecLimitAgg) string {
 func execLimitAuditMessage(rep ExecRootReport) string {
 	var parts []string
 	if rep.TaskAudit.Count > 0 {
-		parts = append(parts, execLimitPart("TASK", rep.TaskAudit))
+		// The held count first, before the container names, so the message
+		// bound (BoundCondition) never cuts it.
 		if s := execOverLimitPart(rep.TaskAudit); s != "" {
 			parts = append(parts, s)
 		}
+		parts = append(parts, execLimitPart("TASK", rep.TaskAudit))
 	}
 	if rep.WorkAudit.Count > 0 {
 		parts = append(parts, execLimitPart("WORK", rep.WorkAudit))

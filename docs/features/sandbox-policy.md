@@ -4589,13 +4589,15 @@ Audit binding with a TASK refusal stays **Ready `False`** with `ExecTaskLimit`
 past the 60 s window while tasks whose exec checks could not be verified (started
 over the share or by a runtime exec) still run (IG `SharedBindingStatus.OverLimitHeld`, also
 when the refusal count is unreadable; carried as `ExecLimitLeak.OverLimitHeld`).
-The message then adds "N tasks still running whose exec checks could not be
+The message then starts with "N tasks still running whose exec checks could not be
 verified (each thread counts)" (`OverLimitRunning`, summed over the held
 bindings), or "tasks still running whose exec checks could not be verified
 (count unknown)" when IG could not count them (`OverLimitKnown` false); an
 unknown count is never shown as 0, and with some counts unknown it reads "at
 least N tasks still running whose exec checks could not be verified (each
-thread counts; count unknown on M binding(s))". N counts tasks, not processes:
+thread counts; count unknown on M binding(s))". The count comes before the
+container names, so the 512-character message bound never cuts it, also with
+the longest names. N counts tasks, not processes:
 IG counts each thread of the container's cgroup once, so one process with 3
 such threads counts 3, and it also counts the tasks it cannot attribute to a
 check, for example a task that moved into the cgroup from another bound
@@ -4637,7 +4639,7 @@ as its own limit, because the stall may be the cause: reason
 node agent's exec slot reaper was stalled on <container>: the stall may be the
 cause, so this is not reported as the container's own limit". When an Audit
 binding of the policy is held past its TASK limit (the stalled one or another),
-the Audit message keeps its count after that text, in the same three forms as
+the Audit message starts with its count, before that text, in the same three forms as
 for `ExecTaskLimit` ("N tasks still running whose exec checks could not be
 verified (each thread counts)", "... (count unknown)" or "at least N ...").
 The
