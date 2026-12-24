@@ -237,6 +237,10 @@ func parseListeningPorts(r io.Reader, ports map[uint16]struct{}) error {
 	return sc.Err()
 }
 
+// unsolicitedIngress reports an incoming TCP packet without a process (a packet
+// without a socket record) to a port the container does not listen on. The
+// gadgets send such packets only from a network namespace that holds a nested
+// container (docs/features/nested-containers.md).
 func (ehf *EventHandlerFactory) unsolicitedIngress(enrichedEvent *events.EnrichedEvent, container *containercollection.Container) bool {
 	if ehf.listeners == nil || enrichedEvent.Event.GetEventType() != utils.NetworkEventType {
 		return false
