@@ -198,11 +198,15 @@ func TestFanotifySensorFailsForOnePath(t *testing.T) {
 	hostPath := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(hostPath, "etc"), 0o755))
 	require.NoError(t, os.Symlink("loop", filepath.Join(hostPath, "loop")))
-	before := openFiles(t)
-	sensor := NewHostFimSensorFanotifyWithConfig(hostPath, []HostFimPathConfig{{Path: "/etc", OnCreate: true}, {Path: "/loop", OnCreate: true}},
-		&exporters.ExporterMock{}, HostFimBatchConfig{MaxBatchSize: 1, BatchTimeout: time.Second}, HostFimDedupConfig{})
-	require.ErrorContains(t, sensor.Start(), "/loop")
+	before, goroutines := openFiles(t), runtime.NumGoroutine()
+	for range 20 {
+		sensor := NewHostFimSensorFanotifyWithConfig(hostPath, []HostFimPathConfig{{Path: "/etc", OnCreate: true}, {Path: "/loop", OnCreate: true}},
+			&exporters.ExporterMock{}, HostFimBatchConfig{MaxBatchSize: 1, BatchTimeout: time.Second},
+			HostFimDedupConfig{DedupEnabled: true, DedupTimeWindow: time.Minute, MaxCacheSize: 10})
+		require.ErrorContains(t, sensor.Start(), "/loop")
+	}
 	assert.Equal(t, before, openFiles(t))
+	assert.Less(t, runtime.NumGoroutine(), goroutines+10)
 }
 
 func openFiles(t *testing.T) int {

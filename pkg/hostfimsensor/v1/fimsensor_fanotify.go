@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -17,6 +16,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/exporters"
 	fimtypes "github.com/kubescape/node-agent/pkg/hostfimsensor"
 	"github.com/opcoder0/fanotify"
+	"golang.org/x/sys/unix"
 )
 
 // HostFimSensorFanotify implements HostFimSensor using fanotify for subdirectory monitoring
@@ -67,23 +67,12 @@ func (h *HostFimSensorFanotify) Start() error {
 		return fmt.Errorf("host FIM sensor is already running")
 	}
 
-	// Initialize batch collector
-	h.batchCollector = newBatchCollector(h.exporter, h.batchConfig.MaxBatchSize, h.batchConfig.BatchTimeout)
-	h.batchCollector.start()
-
-	// Initialize de-duplication cache if enabled
-	if h.dedupConfig.DedupEnabled {
-		h.dedupCache = newDedupCache(h.dedupConfig.DedupTimeWindow, h.dedupConfig.MaxCacheSize)
-		h.dedupCache.start()
-	}
-
 	// Create listeners for each path configuration
 	for _, pathConfig := range h.pathConfigs {
 		fullPath := filepath.Join(h.hostPath, pathConfig.Path)
 
 		// Check if path exists
-		info, err := os.Stat(fullPath)
-		if os.IsNotExist(err) {
+		if _, err := os.Stat(fullPath); os.IsNotExist(err) {
 			logger.L().Warning("FIM path does not exist, skipping", helpers.String("path", fullPath))
 			continue
 		}
@@ -94,14 +83,9 @@ func (h *HostFimSensorFanotify) Start() error {
 			continue
 		}
 
-		if err != nil {
-			h.closeListeners()
-			return fmt.Errorf("failed to read FIM path %s: %w", fullPath, err)
-		}
-
 		// A listener for the directory, because the kernel does not report created, deleted or
 		// moved files for a mount.
-		listener, err := newFanotifyListener(fullPath, info.IsDir(), eventTypes)
+		listener, err := newFanotifyListener(fullPath, eventTypes)
 		if err != nil {
 			h.closeListeners()
 			return fmt.Errorf("failed to create fanotify listener for path %s: %w", fullPath, err)
@@ -109,6 +93,16 @@ func (h *HostFimSensorFanotify) Start() error {
 
 		h.listeners = append(h.listeners, listener)
 		logger.L().Debug("FIM path marked for monitoring", helpers.String("path", fullPath))
+	}
+
+	// Initialize batch collector
+	h.batchCollector = newBatchCollector(h.exporter, h.batchConfig.MaxBatchSize, h.batchConfig.BatchTimeout)
+	h.batchCollector.start()
+
+	// Initialize de-duplication cache if enabled
+	if h.dedupConfig.DedupEnabled {
+		h.dedupCache = newDedupCache(h.dedupConfig.DedupTimeWindow, h.dedupConfig.MaxCacheSize)
+		h.dedupCache.start()
 	}
 
 	for _, listener := range h.listeners {
@@ -161,28 +155,14 @@ func (h *HostFimSensorFanotify) stripHostPath(fullPath string) string {
 	return fullPath
 }
 
-// getFileMetadata retrieves detailed file metadata
-func (h *HostFimSensorFanotify) getFileMetadata(filePath string) (size int64, inode uint64, device uint64, mtime, ctime time.Time, uid, gid uint32, mode uint32) {
-	// Get the full path including host prefix
-	fullPath := filepath.Join(h.hostPath, filePath)
-
-	// Get file info
-	if info, err := os.Stat(fullPath); err == nil {
-		size = info.Size()
-		mtime = info.ModTime()
-
-		// Get detailed stat info for inode, device, etc.
-		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-			inode = stat.Ino
-			device = uint64(stat.Dev)
-			uid = stat.Uid
-			gid = stat.Gid
-			mode = uint32(stat.Mode)
-			ctime = time.Unix(stat.Ctim.Sec, stat.Ctim.Nsec)
-		}
+// getFileMetadata retrieves detailed file metadata. The file is looked up in the watched directory
+// and not by its path, because another directory can be at that path now.
+func (h *HostFimSensorFanotify) getFileMetadata(event fanotify.Event) (size int64, inode uint64, device uint64, mtime, ctime time.Time, uid, gid uint32, mode uint32) {
+	var stat unix.Stat_t
+	if event.Fd <= 0 || unix.Fstatat(event.Fd, event.FileName, &stat, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW) != nil {
+		return
 	}
-
-	return
+	return stat.Size, stat.Ino, uint64(stat.Dev), time.Unix(stat.Mtim.Unix()), time.Unix(stat.Ctim.Unix()), stat.Uid, stat.Gid, stat.Mode
 }
 
 // getProcessInfo returns the pid, name and arguments of the process that caused
@@ -236,7 +216,7 @@ func (h *HostFimSensorFanotify) convertFanotifyEventToFimEvent(event fanotify.Ev
 	fimEvent.Path = hostPath
 
 	// Get enhanced file metadata
-	fileSize, fileInode, fileDevice, fileMtime, fileCtime, uid, gid, mode := h.getFileMetadata(hostPath)
+	fileSize, fileInode, fileDevice, fileMtime, fileCtime, uid, gid, mode := h.getFileMetadata(event)
 	fimEvent.FileSize = fileSize
 	fimEvent.FileInode = fileInode
 	fimEvent.FileDevice = fileDevice
@@ -304,6 +284,9 @@ func (h *HostFimSensorFanotify) closeListeners() {
 		listener.close()
 	}
 	h.readers.Wait()
+	for _, listener := range h.listeners {
+		listener.release()
+	}
 	h.listeners = nil
 }
 

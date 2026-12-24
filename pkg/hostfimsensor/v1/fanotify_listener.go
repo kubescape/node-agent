@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -21,21 +22,63 @@ const fanotifyInitFlags = unix.FAN_CLASS_NOTIF | unix.FAN_CLOEXEC | unix.FAN_NON
 // fanotifyListener reads the events of one path. The listener of the fanotify library loses
 // events that arrive together, and it cannot be closed while it reads.
 type fanotifyListener struct {
-	file  *os.File
-	path  string
-	isDir bool
+	file    *os.File
+	path    string      // the configured path
+	watched *os.File    // the directory or file that is marked, also after a rename
+	info    os.FileInfo // of watched
+	moved   bool
 }
 
-func newFanotifyListener(path string, isDir bool, eventTypes fanotify.EventType) (*fanotifyListener, error) {
+func newFanotifyListener(path string, eventTypes fanotify.EventType) (_ *fanotifyListener, err error) {
+	watchedFd, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open: %w", err)
+	}
+	watched := os.NewFile(uintptr(watchedFd), path)
+	defer func() {
+		if err != nil {
+			_ = watched.Close()
+		}
+	}()
+	info, err := watched.Stat()
+	if err != nil {
+		return nil, err
+	}
+
 	fd, err := unix.FanotifyInit(fanotifyInitFlags, unix.O_RDONLY|unix.O_LARGEFILE|unix.O_CLOEXEC)
 	if err != nil {
 		return nil, fmt.Errorf("fanotify_init: %w", err)
 	}
-	if err := unix.FanotifyMark(fd, unix.FAN_MARK_ADD, uint64(eventTypes)|unix.FAN_EVENT_ON_CHILD, unix.AT_FDCWD, path); err != nil {
+	if err := unix.FanotifyMark(fd, unix.FAN_MARK_ADD, uint64(eventTypes)|unix.FAN_EVENT_ON_CHILD, unix.AT_FDCWD, procFdPath(watchedFd)); err != nil {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("fanotify_mark: %w", err)
 	}
-	return &fanotifyListener{file: os.NewFile(uintptr(fd), "fanotify"), path: path, isDir: isDir}, nil
+	return &fanotifyListener{file: os.NewFile(uintptr(fd), "fanotify"), path: path, watched: watched, info: info}, nil
+}
+
+func procFdPath(fd int) string {
+	return fmt.Sprintf("/proc/self/fd/%d", fd)
+}
+
+// location returns where the watched directory or file is now. This is the configured path, also if
+// that is a symlink, unless the directory was renamed or something else is at the path.
+func (l *fanotifyListener) location() string {
+	if info, err := os.Stat(l.path); err == nil && os.SameFile(info, l.info) {
+		return l.path
+	}
+	current, err := os.Readlink(procFdPath(int(l.watched.Fd())))
+	if err != nil {
+		current = l.path
+	} else if info, err := os.Lstat(current); err != nil || !os.SameFile(info, l.info) {
+		// The kernel adds this to the last path of a deleted file
+		current = strings.TrimSuffix(current, " (deleted)")
+	}
+	if !l.moved {
+		l.moved = true
+		logger.L().Warning("FIM path was renamed, replaced or deleted. What is at the path now is not monitored until node-agent restarts",
+			helpers.String("path", l.path), helpers.String("watched", current))
+	}
+	return current
 }
 
 // run calls handle for every event until the listener is closed.
@@ -58,6 +101,11 @@ func (l *fanotifyListener) close() {
 	_ = l.file.Close()
 }
 
+// release closes the watched directory or file. Call it after run has returned.
+func (l *fanotifyListener) release() {
+	_ = l.watched.Close()
+}
+
 // parse splits the result of one read, which holds one or more events.
 func (l *fanotifyListener) parse(buf []byte, handle func(fanotify.Event)) {
 	for len(buf) >= unix.FAN_EVENT_METADATA_LEN {
@@ -77,8 +125,8 @@ func (l *fanotifyListener) parse(buf []byte, handle func(fanotify.Event)) {
 			logger.L().Warning("too many FIM events, the kernel dropped some", helpers.String("path", l.path))
 			continue
 		}
-		event := fanotify.Event{Fd: unix.FAN_NOFD, Path: l.path, EventTypes: fanotify.EventType(metadata.Mask), Pid: int(metadata.Pid)}
-		if l.isDir {
+		event := fanotify.Event{Fd: int(l.watched.Fd()), Path: l.location(), EventTypes: fanotify.EventType(metadata.Mask), Pid: int(metadata.Pid)}
+		if l.info.IsDir() {
 			event.FileName = fanotifyFileName(info)
 		}
 		handle(event)

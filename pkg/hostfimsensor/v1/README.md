@@ -13,7 +13,7 @@ The original implementation used the `fsnotify` package, which has limitations w
 
 Fanotify provides several advantages:
 
-1. **Directory Monitoring**: One listener per configured directory reports the files directly in it. Configure a subdirectory as its own path, or use the `periodic` backend, which scans recursively
+1. **Directory Monitoring**: One listener per configured directory reports the files directly in it, but not its subdirectories when they are created, changed or deleted. Configure a subdirectory as its own path, or use the `periodic` backend, which scans recursively
 2. **Better Performance**: No scan of the file system
 3. **Kernel-level Events**: More efficient event delivery
 4. **Rich Event Information**: Additional metadata about file operations
@@ -140,6 +140,12 @@ To use the fanotify implementation, the following requirements must be met:
 1. **Linux Kernel**: 5.9 or later
 2. **Capabilities**: CAP_SYS_ADMIN
 3. **Filesystem**: Supported filesystem (ext4, xfs, etc.)
+
+#### Renamed and Replaced Paths
+
+Fanotify watches the directory that is at a configured path when node-agent starts. If that directory is renamed, its events have the new path. If another directory or file is put at the configured path, node-agent logs a warning at the next event of the old one, and does not monitor the new one until it restarts. Many programs replace a file instead of writing to it, so configure the directory of a file and not the file.
+
+node-agent keeps each configured path open. If a filesystem is mounted at such a path, and `/host` is mounted with `HostToContainer`, the host cannot unmount that filesystem while FIM runs.
 
 #### Fallback Behavior
 
