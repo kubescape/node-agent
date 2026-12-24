@@ -1,21 +1,20 @@
 package hostsensormanager
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
+	"slices"
 	"strings"
 
 	securejoin "github.com/cyphar/filepath-securejoin"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
-	yamlv3 "gopkg.in/yaml.v3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	auditv1 "k8s.io/apiserver/pkg/apis/audit/v1"
 	"sigs.k8s.io/yaml"
 )
 
@@ -23,6 +22,8 @@ const (
 	auditPolicyFileArg          = "--audit-policy-file"
 	encryptionProviderConfigArg = "--encryption-provider-config"
 )
+
+var encryptionProviders = []string{"aescbc", "aesgcm", "identity", "kms", "secretbox"}
 
 // apiServerFile describes the file that a flag of the API server names, with the content that filter keeps.
 // It is nil when the flag is not set or the file cannot be read.
@@ -71,26 +72,16 @@ func processFile(proc *ProcessDetails, filePath string) (hostFile, absPath strin
 	return hostFile, filePath, err
 }
 
-// auditPolicyContent returns the content if it is an audit policy. Other content is left out.
+// auditPolicyContent returns the fields of an audit policy. Comments, unknown fields, the metadata
+// and more documents in the file are left out, because they can hold anything.
 func auditPolicyContent(content []byte) ([]byte, error) {
-	var policy metav1.TypeMeta
+	var policy auditv1.Policy
+	// the error of the parser can quote the file
 	if err := yaml.Unmarshal(content, &policy); err != nil || policy.Kind != "Policy" || !strings.HasPrefix(policy.APIVersion, "audit.k8s.io/") {
 		return nil, errors.New("not an audit policy")
 	}
-	// only the first document was checked, more documents must be empty
-	documents := yamlv3.NewDecoder(bytes.NewReader(content))
-	for i := 0; ; i++ {
-		// a node, because the API server accepts a policy with a repeated key
-		var document yamlv3.Node
-		err := documents.Decode(&document)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil || (i > 0 && document.Content[0].ShortTag() != "!!null") {
-			return nil, errors.New("more than an audit policy in the file")
-		}
-	}
-	return content, nil
+	policy.ObjectMeta = metav1.ObjectMeta{}
+	return json.Marshal(policy)
 }
 
 // encryptionConfigContent returns the resources and the names of their providers of an encryption configuration.
@@ -115,7 +106,10 @@ func encryptionConfigContent(content []byte) ([]byte, error) {
 	for _, resource := range config.Resources {
 		for _, provider := range resource.Providers {
 			for name, settings := range provider {
-				if name != "kms" || settings == nil {
+				switch {
+				case !slices.Contains(encryptionProviders, name):
+					delete(provider, name)
+				case name != "kms" || settings == nil:
 					provider[name] = &kmsProvider{}
 				}
 			}

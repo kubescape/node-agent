@@ -1,6 +1,7 @@
 package hostsensormanager
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,6 +55,19 @@ func senseAPIServer(t *testing.T, args []string, files map[string]string) *ApiSe
 	return info
 }
 
+// auditPolicy returns the collected policy without the empty metadata of the type.
+func auditPolicy(t *testing.T, info *ApiServerInfo) string {
+	t.Helper()
+	require.NotNil(t, info.AuditPolicyFile)
+	var policy map[string]any
+	require.NoError(t, json.Unmarshal(info.AuditPolicyFile.Content, &policy))
+	require.Empty(t, policy["metadata"])
+	delete(policy, "metadata")
+	content, err := json.Marshal(policy)
+	require.NoError(t, err)
+	return string(content)
+}
+
 func TestAPIServerFilesAreCollected(t *testing.T) {
 	info := senseAPIServer(t,
 		[]string{"--audit-policy-file=/etc/kubernetes/audit.yaml", "--encryption-provider-config", "/etc/kubernetes/enc.yaml"},
@@ -62,7 +76,7 @@ func TestAPIServerFilesAreCollected(t *testing.T) {
 	require.NotNil(t, info.AuditPolicyFile)
 	require.Equal(t, "/etc/kubernetes/audit.yaml", info.AuditPolicyFile.Path)
 	require.Equal(t, 0o600, info.AuditPolicyFile.Permissions)
-	require.Equal(t, testAuditPolicy, string(info.AuditPolicyFile.Content))
+	require.YAMLEq(t, testAuditPolicy, auditPolicy(t, info))
 
 	require.NotNil(t, info.EncryptionProviderConfigFile)
 	require.Equal(t, "/etc/kubernetes/enc.yaml", info.EncryptionProviderConfigFile.Path)
@@ -98,7 +112,7 @@ func TestAPIServerFilesAreFoundAsTheAPIServerDoes(t *testing.T) {
 			info := senseAPIServer(t, tt.args, tt.files)
 			require.NotNil(t, info.AuditPolicyFile)
 			require.Equal(t, tt.path, info.AuditPolicyFile.Path)
-			require.Equal(t, testAuditPolicy, string(info.AuditPolicyFile.Content))
+			require.YAMLEq(t, testAuditPolicy, auditPolicy(t, info))
 		})
 	}
 }
@@ -127,25 +141,55 @@ func TestAPIServerFilesOfAnotherKindAreNotCopied(t *testing.T) {
 	}
 }
 
-func TestAuditPolicyWithMoreDocuments(t *testing.T) {
-	const secret = "---\napiVersion: v1\nkind: Secret\nstringData:\n  password: marker\n"
-	for _, tt := range []struct {
-		name, content string
-		collected     bool
-	}{
-		{"empty document at the end", testAuditPolicy + "---\n", true},
-		{"repeated key", testAuditPolicy + "omitStages: []\nomitStages: []\n", true},
-		{"another object", testAuditPolicy + secret, false},
-		{"another object after an empty document", testAuditPolicy + "---\n" + secret, false},
+// Every field that the API server reads is kept, nothing else is.
+func TestAuditPolicyHasOnlyTheFieldsOfAPolicy(t *testing.T) {
+	const fields = `apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: ["RequestReceived"]
+omitManagedFields: true
+rules:
+- level: Metadata
+  users: ["system:kube-proxy"]
+  userGroups: ["system:nodes"]
+  verbs: ["get"]
+  resources:
+  - group: ""
+    resources: ["secrets"]
+    resourceNames: ["a"]
+  namespaces: ["kube-system"]
+  omitStages: ["ResponseStarted"]
+  omitManagedFields: false
+- level: None
+  nonResourceURLs: ["/healthz*"]
+`
+	const expected = `{"apiVersion":"audit.k8s.io/v1","kind":"Policy","omitStages":["RequestReceived"],"omitManagedFields":true,"rules":[
+		{"level":"Metadata","users":["system:kube-proxy"],"userGroups":["system:nodes"],"verbs":["get"],
+		 "resources":[{"resources":["secrets"],"resourceNames":["a"]}],"namespaces":["kube-system"],
+		 "omitStages":["ResponseStarted"],"omitManagedFields":false},
+		{"level":"None","nonResourceURLs":["/healthz*"]}]}`
+	for name, content := range map[string]string{
+		"only the fields":     fields,
+		"comments":            "# DO-NOT-COPY\n" + strings.Replace(fields, "- level: None", "# DO-NOT-COPY\n- level: None # DO-NOT-COPY", 1),
+		"unknown field":       fields + "note: DO-NOT-COPY\n",
+		"unknown rule field":  strings.Replace(fields, "- level: None", "- level: None\n  note: DO-NOT-COPY", 1),
+		"metadata":            fields + "metadata:\n  name: DO-NOT-COPY\n  annotations: {note: DO-NOT-COPY}\n",
+		"another object":      fields + "---\napiVersion: v1\nkind: Secret\nstringData:\n  note: DO-NOT-COPY\n",
+		"empty last document": fields + "---\n",
+		"repeated key":        fields + "omitManagedFields: true\n",
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			info := senseAPIServer(t, []string{"--audit-policy-file=/audit.yaml"}, map[string]string{"/audit.yaml": tt.content})
-			require.NotNil(t, info.AuditPolicyFile)
-			if tt.collected {
-				require.Equal(t, tt.content, string(info.AuditPolicyFile.Content))
-			} else {
-				require.Empty(t, info.AuditPolicyFile.Content)
-			}
+		t.Run(name, func(t *testing.T) {
+			info := senseAPIServer(t, []string{"--audit-policy-file=/audit.yaml"}, map[string]string{"/audit.yaml": content})
+			require.JSONEq(t, expected, auditPolicy(t, info))
+			// the report has the content in base64, so look at the bytes
+			require.NotContains(t, string(info.AuditPolicyFile.Content), "DO-NOT-COPY")
 		})
 	}
+}
+
+func TestEncryptionConfigurationWithAnUnknownProvider(t *testing.T) {
+	content := strings.Replace(testEncryptionConfig, "  - identity: {}", "  - DO-NOT-COPY: {}\n  - identity: {}", 1)
+	info := senseAPIServer(t, []string{"--encryption-provider-config=/enc.yaml"}, map[string]string{"/enc.yaml": content})
+	require.NotNil(t, info.EncryptionProviderConfigFile)
+	require.NotContains(t, string(info.EncryptionProviderConfigFile.Content), "DO-NOT-COPY")
+	require.Contains(t, string(info.EncryptionProviderConfigFile.Content), `{},{"identity":{}}`)
 }
