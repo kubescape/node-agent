@@ -4420,11 +4420,34 @@ A missing `file` or `network` section is added with an allow default, which does
 not change the merged result. The paths of identity allow rules are subtracted
 from the classes of identity deny rules, as `except` entries, so a provisioned
 service-account token in `credentialStore` stays readable under every path alias.
-Explicit deny paths are not subtracted (deny wins). A `deny` default and `false`
-targets are reported in the `IdentityNotEnforced` condition. A `deny` default in
-enforce mode runs in audit: it is listed under `degraded` (reason
-`not-enforceable`) and the policy is not ready (`NotEnforceable`), as for an
-enforce deny in the file and network sections.
+Explicit deny paths are not subtracted (deny wins). `false` targets are
+reported in the `IdentityNotEnforced` condition.
+
+A `deny` default becomes deny rules in the file and network sections, at the
+default's mode (`defaultMode`, else the policy mode) and origin
+(`defaultOrigin`). The file and network section defaults stay as written:
+- `default/identity-paths`: a read deny on the identity classes
+  `credentialStore`, `sshKeys` and `cloudConfig` (`identityPathClasses`; the
+  class catalog has no category marking, so a new identity class is added
+  there), with their shared and policy additions. The paths of the identity
+  allow rules are subtracted as `except` entries, as for class denies. The
+  container's service account token
+  (`/var/run/secrets/kubernetes.io/serviceaccount/token`, in
+  `credentialStore`) is always subtracted too, with the aliases of an except
+  entry (`/run/...` and the atomic-writer `..<timestamp>` path). An explicit
+  identity deny of the token still denies it.
+- `default/identity-imds`: an egress deny on `imds`, unless an identity
+  `imds: true` allow rule exists.
+- `default/identity-envread`: the envRead deny (all four ways, see above),
+  unless an identity `envRead: true` allow rule exists.
+
+A name that is taken gets a `~N` suffix. The policy's readiness comes from
+those rules alone: an enforce deny default is Ready when the file and network
+translators can enforce its rules (a class that does not resolve is
+`ClassUnresolved`; a node that cannot judge memory reads is degraded with
+reason `envread-memory-unavailable`), and an audit one runs in audit with no
+degraded entry. A policy with only an identity deny default now has file and
+network sections, so it starts the file and network gadgets.
 
 A file `write` also covers a change of a file's access or modification time
 (`touch`, `utimensat`, `futimens`) and of its extended attributes, set or

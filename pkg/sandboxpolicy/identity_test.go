@@ -75,7 +75,7 @@ func readDenied(t *testing.T, r *filepolicy.Rule, path string) bool {
 func TestExpandIdentityCRDExample(t *testing.T) {
 	spec := crdIdentityExample()
 	out, report := expand(t, spec)
-	if len(report.Degraded) != 0 || len(report.Notes) != 0 {
+	if len(report.Notes) != 0 {
 		t.Fatalf("report %+v", report)
 	}
 	if out.File == nil || out.File.Default != api.ActionAllow || out.Network == nil || out.Network.Default.Egress != api.ActionAllow || out.Network.Default.Listen != api.ActionAllow {
@@ -203,20 +203,8 @@ func TestExpandIdentityUnresolvedAndNotExpressible(t *testing.T) {
 	spec := api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce,
 		Identity: &api.IdentitySection{Default: api.ActionDeny, Rules: []api.IdentityRule{deny, allow, imdsOff, imds}}}
 	out, report := expand(t, spec)
-	if !reflect.DeepEqual(report.Degraded, []api.DegradedRule{{Rule: "default/identity", Requested: api.RuleEnforce, Effective: "audit", Reason: "not-enforceable"}}) {
-		t.Fatalf("degraded %+v", report.Degraded)
-	}
-	// An enforce default deny that runs in audit makes the policy not ready.
-	if report.NotReady != "NotEnforceable" {
-		t.Fatalf("not ready %q", report.NotReady)
-	}
-	audit := spec
-	audit.Identity = &api.IdentitySection{Default: api.ActionDeny, DefaultMode: api.RuleAudit, Rules: spec.Identity.Rules}
-	if _, r := expand(t, audit); r.NotReady != "" || len(r.Degraded) != 0 {
-		t.Fatalf("audit default deny: %+v", r)
-	}
 	got := strings.Join(report.Notes, ";")
-	for _, want := range []string{"default deny", "rule creds: except 0 is disabled", "rule imds-off: imds false selects nothing", "rule imds: except 0 is disabled"} {
+	for _, want := range []string{"rule creds: except 0 is disabled", "rule imds-off: imds false selects nothing", "rule imds: except 0 is disabled"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("notes %q lack %q", got, want)
 		}
@@ -362,7 +350,7 @@ func TestExpandIdentityEnvRead(t *testing.T) {
 		File:     &api.FileSection{DefaultByAccess: writesConfined()},
 		Identity: &api.IdentitySection{Default: api.ActionAllow, Rules: []api.IdentityRule{deny, lifted, allow}}}
 	out, report := expand(t, spec)
-	if len(report.Degraded) != 0 || len(report.Notes) != 0 || len(report.OtherProcess) != 3 {
+	if len(report.Notes) != 0 || len(report.OtherProcess) != 3 {
 		t.Fatalf("report %+v", report)
 	}
 	plan, err := TranslateFile(out, nil, FileNode{}, IdentityFileRules{OtherProcess: report.OtherProcess, Provisioned: report.Provisioned})
@@ -415,5 +403,121 @@ func TestExpandIdentityEnvRead(t *testing.T) {
 		if r.ProcessMemory && !r.OtherProcess {
 			t.Errorf("rule %s processMemory without otherProcess", r.Name)
 		}
+	}
+}
+
+// An identity deny default becomes deny rules at its mode and origin: reads
+// of the identity classes (except the identity path allows and the service
+// account token), egress to imds and envRead, each unless an allow rule
+// allows its whole target. Nothing is degraded and the policy is ready.
+func TestExpandIdentityDenyDefault(t *testing.T) {
+	yes := true
+	origin := "catalog/D1"
+	deploy := identityRule("deploy-key", api.ActionAllow, api.IdentityTarget{Path: []string{"/root/.ssh/id_deploy"}})
+	taken := identityRule("default/identity-paths", api.ActionDeny, api.IdentityTarget{Path: []string{"/etc/creds"}})
+	spec := api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce,
+		Identity: &api.IdentitySection{Default: api.ActionDeny, DefaultOrigin: &origin, Rules: []api.IdentityRule{deploy, taken}}}
+	out, report := expand(t, spec)
+	if len(report.Notes) != 0 {
+		t.Fatalf("report %+v", report)
+	}
+	plan, err := TranslateFile(out, nil, FileNode{}, IdentityFileRules{OtherProcess: report.OtherProcess, Provisioned: report.Provisioned})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Report.NotReady != "" || len(plan.Report.Degraded) != 0 {
+		t.Fatalf("file report %+v", plan.Report)
+	}
+	paths := fileRuleByName(plan, "default/identity-paths~1") // the name is taken
+	if paths == nil || paths.Action != "deny" || paths.Mode != "" || paths.Origin == nil || *paths.Origin != origin {
+		t.Fatalf("paths rule %+v", paths)
+	}
+	for _, p := range []string{"/root/.ssh/id_rsa", "/home/bob/.ssh/id_ed25519", "/root/.aws/credentials", "/app/.env",
+		"/root/.config/gcloud/credentials.db", "/root/.azure/token"} {
+		if !readDenied(t, paths, p) {
+			t.Errorf("%s is not denied", p)
+		}
+	}
+	token := "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	for _, p := range []string{token, "/run/secrets/kubernetes.io/serviceaccount/token",
+		"/run/secrets/kubernetes.io/serviceaccount/..2026_12_24_10_00_00.1/token", "/root/.ssh/id_deploy", "/etc/passwd", "/root/.bashrc"} {
+		if readDenied(t, paths, p) {
+			t.Errorf("%s is denied", p)
+		}
+	}
+	env := fileRuleByName(plan, "default/identity-envread")
+	if env == nil || !env.OtherProcess || !env.ProcessMemory || !readDenied(t, env, "/proc/1/environ") || *env.Origin != origin {
+		t.Fatalf("envRead rule %+v", env)
+	}
+	if out.Network == nil || len(out.Network.Rules) != 1 || out.Network.Rules[0].Name != "default/identity-imds" ||
+		out.Network.Rules[0].Action != api.ActionDeny || !reflect.DeepEqual(out.Network.Rules[0].Target.DestClass, []string{"imds"}) {
+		t.Fatalf("network %+v", out.Network)
+	}
+
+	// An explicit deny of the token still denies it.
+	tokenDeny := identityRule("no-token", api.ActionDeny, api.IdentityTarget{Path: []string{token}})
+	spec.Identity.Rules = []api.IdentityRule{tokenDeny}
+	out, report = expand(t, spec)
+	plan, err = TranslateFile(out, nil, FileNode{}, IdentityFileRules{OtherProcess: report.OtherProcess, Provisioned: report.Provisioned})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := fileRuleByName(plan, "no-token"); r == nil || !readDenied(t, r, token) || !readDenied(t, r, "/run/secrets/kubernetes.io/serviceaccount/token") {
+		t.Fatalf("token deny %+v", r)
+	}
+	if readDenied(t, fileRuleByName(plan, "default/identity-paths"), token) {
+		t.Fatal("the default denies the token")
+	}
+
+	// An imds or envRead allow suppresses its part; an audit default gives
+	// audit rules and no degraded entry.
+	spec.Identity = &api.IdentitySection{Default: api.ActionDeny, DefaultMode: api.RuleAudit, Rules: []api.IdentityRule{
+		identityRule("imds-ok", api.ActionAllow, api.IdentityTarget{IMDS: &yes}),
+		identityRule("env-ok", api.ActionAllow, api.IdentityTarget{EnvRead: &yes})}}
+	out, report = expand(t, spec)
+	plan, err = TranslateFile(out, nil, FileNode{}, IdentityFileRules{OtherProcess: report.OtherProcess, Provisioned: report.Provisioned})
+	if err != nil || len(plan.Report.Degraded) != 0 || plan.Report.NotReady != "" {
+		t.Fatalf("audit file report %+v %v", plan.Report, err)
+	}
+	for _, r := range out.File.Rules {
+		if r.Name == "default/identity-envread" {
+			t.Errorf("envRead default next to an envRead allow: %+v", r)
+		}
+		if r.Name == "default/identity-paths" && r.Mode != api.RuleAudit {
+			t.Errorf("paths default mode %q", r.Mode)
+		}
+	}
+	for _, r := range out.Network.Rules {
+		if r.Name == "default/identity-imds" {
+			t.Errorf("imds default next to an imds allow: %+v", r)
+		}
+	}
+}
+
+// DW1: an enforce identity deny default with no other section reaches the
+// backend as file and network denies, and the policy is Ready with nothing
+// degraded.
+func TestControllerIdentityDenyDefaultIsReady(t *testing.T) {
+	ctx := context.Background()
+	c, backend, w, _ := setup(t)
+	spec := api.PolicySpec{Containers: []string{"*"}, Mode: api.ModeEnforce, Identity: &api.IdentitySection{Default: api.ActionDeny}}
+	obj := identityPolicyObject("deny-default", spec)
+	c.objects[objectKey(obj)] = obj
+	if err := c.SetBindings(ctx, []Binding{binding()}); err != nil {
+		t.Fatal(err)
+	}
+	plan := backend.plans[bindingKey(binding())]
+	if len(plan.Policies) != 1 || plan.Policies[0].File == nil || plan.Policies[0].Network == nil {
+		t.Fatalf("plan %+v", plan)
+	}
+	for _, name := range []string{"default/identity-paths", "default/identity-envread"} {
+		// An empty mode is the policy mode (enforce).
+		if r := fileRuleByName(plan.Policies[0].File, name); r == nil || r.Action != "deny" || r.Mode != "" {
+			t.Fatalf("%s: %+v", name, r)
+		}
+	}
+	report := w.reports["uid-deny-default"]
+	if report.Status.Conditions[0].Status != metav1.ConditionTrue || len(report.Status.Degraded) != 0 {
+		t.Fatalf("status %+v", report.Status)
 	}
 }

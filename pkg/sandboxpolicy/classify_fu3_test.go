@@ -303,9 +303,10 @@ func TestPodPlansAtSharesNothing(t *testing.T) {
 
 // R1 (owner batch 18): an enforce policy with an identity section is
 // gate-Strict, alone or next to http, although expandIdentity removed the
-// section before classification. When the identity expands to nothing (a
-// deny default, imds false), no section is left for a pod mark: a Strict pod with
-// no section, which the gate refuses (D1).
+// section before classification. When the identity expands to nothing (imds
+// false), no section is left for a pod mark: a Strict pod with no section,
+// which the gate refuses (D1). A deny default expands to file and network
+// deny rules.
 func TestClassifyEnforceIdentityIsGateStrict(t *testing.T) {
 	pod, facts := testPod("ns", "pod")
 	no := false
@@ -315,12 +316,12 @@ func TestClassifyEnforceIdentityIsGateStrict(t *testing.T) {
 		http     bool
 		sections int
 	}{
-		"identity only, expands to nothing":     {id: api.IdentitySection{Default: api.ActionDeny}},
-		"identity and http, expands to nothing": {id: api.IdentitySection{Default: api.ActionDeny}, http: true},
-		"identity only, imds false":             {id: api.IdentitySection{Default: api.ActionAllow, Rules: []api.IdentityRule{{Rule: api.Rule{Name: "imds", Action: api.ActionDeny}, Target: api.IdentityTarget{IMDS: &no}}}}},
-		"identity and http, imds false":         {id: api.IdentitySection{Default: api.ActionAllow, Rules: []api.IdentityRule{{Rule: api.Rule{Name: "imds", Action: api.ActionDeny}, Target: api.IdentityTarget{IMDS: &no}}}}, http: true},
-		"identity only, a path deny":            {id: api.IdentitySection{Default: api.ActionAllow, Rules: []api.IdentityRule{creds}}, sections: 1},
-		"identity and http, a path deny":        {id: api.IdentitySection{Default: api.ActionAllow, Rules: []api.IdentityRule{creds}}, http: true, sections: 1},
+		"identity only, a deny default":     {id: api.IdentitySection{Default: api.ActionDeny}, sections: 2},
+		"identity and http, a deny default": {id: api.IdentitySection{Default: api.ActionDeny}, http: true, sections: 2},
+		"identity only, imds false":         {id: api.IdentitySection{Default: api.ActionAllow, Rules: []api.IdentityRule{{Rule: api.Rule{Name: "imds", Action: api.ActionDeny}, Target: api.IdentityTarget{IMDS: &no}}}}},
+		"identity and http, imds false":     {id: api.IdentitySection{Default: api.ActionAllow, Rules: []api.IdentityRule{{Rule: api.Rule{Name: "imds", Action: api.ActionDeny}, Target: api.IdentityTarget{IMDS: &no}}}}, http: true},
+		"identity only, a path deny":        {id: api.IdentitySection{Default: api.ActionAllow, Rules: []api.IdentityRule{creds}}, sections: 1},
+		"identity and http, a path deny":    {id: api.IdentitySection{Default: api.ActionAllow, Rules: []api.IdentityRule{creds}}, http: true, sections: 1},
 	} {
 		p := policy("id", "ns")
 		p.Spec.Exec = nil

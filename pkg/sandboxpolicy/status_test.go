@@ -1117,13 +1117,13 @@ func TestDynamicStatusWriterOmitsZeroAppliedGeneration(t *testing.T) {
 	}
 }
 
-func TestNotReadyNamesIdentityDefaultDeny(t *testing.T) {
-	reason, message := notReady(nil, nil, "NotEnforceable")
-	if reason != "NotEnforceable" || !strings.Contains(message, "identity enforce default deny") {
+// The identity section has no not-ready reason of its own: its deny default
+// becomes file and network rules, whose reports decide.
+func TestNotReadyFromSectionsOnly(t *testing.T) {
+	if reason, message := notReady(nil, nil); reason != "" || message != "" {
 		t.Fatalf("reason %q message %q", reason, message)
 	}
-	// A section reason comes first.
-	if reason, _ := notReady(nil, &NetworkReport{NotReady: "ClassUnresolved"}, "NotEnforceable"); reason != "ClassUnresolved" {
+	if reason, _ := notReady(nil, &NetworkReport{NotReady: "ClassUnresolved"}); reason != "ClassUnresolved" {
 		t.Fatalf("reason %q", reason)
 	}
 }

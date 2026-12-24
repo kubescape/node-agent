@@ -504,10 +504,12 @@ func TestInvariants(t *testing.T) {
 			w, s := invSwitch(t)
 			s.fence.weakenFails = 10
 			w.weakenCause = "fence row busy"
-			// The Audit edit also carries an identity enforce default deny,
-			// which nothing enforces: Ready is False (NotEnforceable).
+			// The Audit edit also carries an enforce file deny on fsType,
+			// which the gadget cannot judge: Ready is False (NotEnforceable).
 			audit := execPolicy("exec", api.ModeAudit)
-			audit.Spec.Identity = &api.IdentitySection{Default: api.ActionDeny, DefaultMode: api.RuleEnforce}
+			audit.Spec.File = &api.FileSection{Default: api.ActionAllow, Rules: []api.FileRule{{
+				Rule:   api.Rule{Name: "tmp", Action: api.ActionDeny, Mode: api.RuleEnforce},
+				Target: api.FileTarget{PathTarget: api.PathTarget{Path: []string{"/tmp/x"}, FSType: []string{"tmpfs"}}}}}}
 			updatePolicy(t, s.client, audit)
 			refresh(t, w)
 			if r := w.writer.reports["exec"].Status.Conditions[0]; r.Reason != "NotEnforceable" || !w.c.active[bindingKey(binding())].execWeakenPending {
