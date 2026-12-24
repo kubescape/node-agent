@@ -365,8 +365,11 @@ func (r *Redirect) ReplaceProxyCgroupsTerminating(paths, terminating []string) e
 	for i, p := range append(slices.Clone(paths), terminating...) {
 		id, err := r.attachProxy(p)
 		if err != nil {
-			if i >= len(paths) && errors.Is(err, fs.ErrNotExist) {
-				continue
+			if errors.Is(err, fs.ErrNotExist) {
+				if i >= len(paths) {
+					continue
+				}
+				err = &CgroupMissingError{Path: p, Err: err}
 			}
 			errs = append(errs, err)
 			continue
@@ -592,7 +595,11 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 	if err := m.redirect.ReplaceProxyLimit(spec); err != nil {
 		return err // a limit not fully written is not attached to new cgroups
 	}
-	if err := m.redirect.ReplaceProxyCgroupsTerminating(spec.Cgroups, spec.Terminating); err != nil {
+	now := time.Now()
+	if m.opts.Now != nil {
+		now = m.opts.Now()
+	}
+	if err := m.missingCgroups.classify(m.redirect.ReplaceProxyCgroupsTerminating(spec.Cgroups, spec.Terminating), now); err != nil {
 		return err
 	}
 	connErr := m.redirect.ReplaceConnectorCgroups(spec.Connector)
