@@ -13,6 +13,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// The variables of the shell must not change the results of the tests.
+func TestMain(m *testing.M) {
+	configType := reflect.TypeFor[Config]()
+	for i := range configType.NumField() {
+		_ = os.Unsetenv(strings.ToUpper(configType.Field(i).Tag.Get("mapstructure")))
+	}
+	os.Exit(m.Run())
+}
+
 func loadWithEnv(t *testing.T, file string, env map[string]string) Config {
 	t.Helper()
 	viper.Reset()
@@ -83,25 +92,28 @@ func TestNamespaceListsWithSpacesInTheFile(t *testing.T) {
 
 // A new option without a default must work from the environment too.
 func TestEveryOptionCanBeSetFromTheEnvironment(t *testing.T) {
-	values := map[reflect.Type]struct {
+	type value struct {
 		env      string
 		expected any
-	}{
-		reflect.TypeFor[bool]():          {"true", true},
-		reflect.TypeFor[[]string]():      {"a,b", []string{"a", "b"}},
-		reflect.TypeFor[time.Duration](): {"7s", 7 * time.Second},
+	}
+	values := map[reflect.Type][]value{
+		// both values, because one of them is the default
+		reflect.TypeFor[bool]():          {{"true", true}, {"false", false}},
+		reflect.TypeFor[[]string]():      {{"a,b", []string{"a", "b"}}},
+		reflect.TypeFor[time.Duration](): {{"7s", 7 * time.Second}},
 	}
 	configType := reflect.TypeFor[Config]()
 	for i := range configType.NumField() {
 		field := configType.Field(i)
 		key := field.Tag.Get("mapstructure")
-		value, ok := values[field.Type]
-		if !ok || strings.HasPrefix(key, "sandboxPolicy") {
+		if strings.HasPrefix(key, "sandboxPolicy") {
 			continue // the sandbox policy options depend on each other
 		}
-		t.Run(key, func(t *testing.T) {
-			cfg := loadWithEnv(t, `{}`, map[string]string{strings.ToUpper(key): value.env})
-			assert.Equal(t, value.expected, reflect.ValueOf(cfg).Field(i).Interface())
-		})
+		for _, value := range values[field.Type] {
+			t.Run(key+"="+value.env, func(t *testing.T) {
+				cfg := loadWithEnv(t, `{}`, map[string]string{strings.ToUpper(key): value.env})
+				assert.Equal(t, value.expected, reflect.ValueOf(cfg).Field(i).Interface())
+			})
+		}
 	}
 }
