@@ -1030,6 +1030,22 @@ func TestProxyStartingPodCgroupNotYetMade(t *testing.T) {
 	if !strings.Contains(p.role(dir, "dial,-,"+netip.AddrPortFrom(linkLocalHost, 443).String()), eperm) {
 		t.Error("a process in the appeared cgroup reaches a denied range")
 	}
+	// The only gateway pod starting (the active pair down): once its cgroup appears it counts as limited for the
+	// handoff too, with no refresh in between.
+	only := rel(p.cgroup) + "/proxy-only"
+	solo := &Manager{redirect: p.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
+		return ProxySpec{Cgroups: []string{only}, Pods: map[string]string{"only-uid": only}, Starting: []string{only}, Deny: deny}, nil
+	}}}
+	if err := solo.refreshProxy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if solo.proxyLimitsPod(ctx, "only-uid") {
+		t.Error("the only pod counts as limited before its cgroup exists")
+	}
+	p.mkcgroup("proxy-only")
+	if !solo.proxyLimitsPod(ctx, "only-uid") {
+		t.Error("the only pod is not limited for the handoff after its cgroup appeared")
+	}
 	// The cgroup goes again, so the negative control below finds it missing.
 	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {
 		t.Fatal(err)

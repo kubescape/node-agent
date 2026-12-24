@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -372,7 +371,7 @@ func (r *Redirect) replaceProxyCgroups(paths, starting, terminating []string) (w
 	for i, p := range append(slices.Clone(paths), terminating...) {
 		id, err := r.attachProxy(p)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) && (i >= len(paths) || slices.Contains(starting, p)) {
+			if errors.Is(err, errCgroupMissing) && (i >= len(paths) || slices.Contains(starting, p)) {
 				if i < len(paths) {
 					waiting = append(waiting, p)
 				}
@@ -422,6 +421,9 @@ func (r *Redirect) ProxyCgroups() []uint64 {
 	return out
 }
 
+// errCgroupMissing is openProxyCgroup's error for a cgroup that does not exist (not a failed attach or pin).
+var errCgroupMissing = errors.New("no such cgroup")
+
 // openProxyCgroup opens a cgroup strictly below the root, without following symlinks.
 func (r *Redirect) openProxyCgroup(rel string) (*os.File, uint64, error) {
 	clean := path.Clean("/" + rel)
@@ -438,6 +440,9 @@ func (r *Redirect) openProxyCgroup(rel string) (*os.File, uint64, error) {
 		return nil, 0, fmt.Errorf("httpgateway: stat cgroup root: %w", err)
 	}
 	fd, err := unix.Openat2(int(root.Fd()), strings.TrimPrefix(rel, "/"), &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS})
+	if errors.Is(err, unix.ENOENT) {
+		return nil, 0, fmt.Errorf("httpgateway: open gateway pod cgroup %s: %w: %w", rel, errCgroupMissing, err)
+	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("httpgateway: open gateway pod cgroup %s: %w", rel, err)
 	}
@@ -565,7 +570,7 @@ func (r *Redirect) attachAppeared(paths []string) ([]string, error) {
 	defer r.proxyMu.Unlock()
 	var out []string
 	for _, p := range paths {
-		if _, err := r.attachProxy(p); errors.Is(err, fs.ErrNotExist) {
+		if _, err := r.attachProxy(p); errors.Is(err, errCgroupMissing) {
 			continue
 		} else if err != nil {
 			return nil, err
@@ -652,6 +657,13 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 // soon as it appears, so a new gateway pod never counts the gateway as down.
 func (m *Manager) proxyReady(context.Context) bool {
 	state := m.proxyState.Load()
+	return m.proxyAttached(state) &&
+		(state.connector == nil || m.redirect.ConnectorAttached(state.connector) || m.redirect.connectorInGrace())
+}
+
+// proxyAttached reports whether state is a ready refresh whose gateway pods, and the starting ones whose cgroup
+// appeared since (attached now), all have the limit.
+func (m *Manager) proxyAttached(state *proxyState) bool {
 	if state == nil || !state.ready || m.redirect.LimitFailed() {
 		return false
 	}
@@ -659,8 +671,7 @@ func (m *Manager) proxyReady(context.Context) bool {
 	if err != nil {
 		return false
 	}
-	return m.redirect.ProxyAttached(append(slices.Clone(state.cgroups), appeared...)) &&
-		(state.connector == nil || m.redirect.ConnectorAttached(state.connector) || m.redirect.connectorInGrace())
+	return m.redirect.ProxyAttached(append(slices.Clone(state.cgroups), appeared...))
 }
 
 // proxyLimitsPod is proxyReady for a gateway pod that must be among those the last refresh limited, by its UID; one
@@ -668,7 +679,7 @@ func (m *Manager) proxyReady(context.Context) bool {
 func (m *Manager) proxyLimitsPod(_ context.Context, uid string) bool {
 	// One snapshot for readiness and the standby: a refresh between two loads could mix them.
 	state := m.proxyState.Load()
-	if state == nil || !state.ready || m.redirect.LimitFailed() || !m.redirect.ProxyAttached(state.cgroups) {
+	if !m.proxyAttached(state) {
 		return false
 	}
 	if path, ok := state.pods[uid]; uid == "" || !ok || !m.redirect.ProxyAttached([]string{path}) {
