@@ -4584,9 +4584,18 @@ and the message "new processes and threads run without being checked"; a plan
 with any Strict policy refuses the exec (fail closed), so the binding stays
 **Ready `True`** and reports the full share in the existing `Degraded` condition
 with the same reason (added to the reason list when `Degraded` is already
-`True` for another cause, for example `VerdictsSuppressed,ExecTaskLimit`). Known limit (Audit): Ready returns to `True` 60 s after the
-last refusal, also while processes that started over the share still run
-unchecked. A Strict process refused at its container's own limit stays refused
+`True` for another cause, for example `VerdictsSuppressed,ExecTaskLimit`). An
+Audit binding with a TASK refusal stays **Ready `False`** with `ExecTaskLimit`
+past the 60 s window while processes that started over the share, or by a
+runtime exec, still run unchecked (IG `SharedBindingStatus.OverLimitHeld`, also
+when the refusal count is unreadable; carried as `ExecLimitLeak.OverLimitHeld`).
+The message then adds "N processes running unchecked (started over the limit or
+by a runtime exec)" (`OverLimitRunning`, summed over the held bindings), or
+"processes running unchecked (count unknown)" when IG could not count them
+(`OverLimitKnown` false); an unknown count is never shown as 0, and with some
+counts unknown it reads "at least N ...; count unknown on M binding(s)". Ready
+returns to `True` once IG reads none of them running after the window. Strict
+is unchanged: IG holds no Strict binding. A Strict process refused at its container's own limit stays refused
 until it exits, and its later refusals keep the reason active, also after the
 share has emptied (the use can then read "0 of 32"). The text names the lead container (namespace/pod/container)
 and its current use and share ("90 of 128" — the use may be below the share
@@ -4596,6 +4605,11 @@ some of the used slots are exited processes the container's own parent did not
 reap, the text adds "N of the used slots belong to exited processes that the
 container's own parent did not reap", or with several bindings "N used slots
 across these M bindings belong to ...", the total across them.
+The count includes exited processes past the binding's share of the kernel's
+exit records: the kernel cannot return their slots at exit, so they keep them
+until their parent reaps them. IG counts them on every 5 s leak tick
+(`SharedBindingStatus.Unreaped`, and the node's held accounts below) and keeps
+the leak check due while any are held.
 When IG cannot read the refusal count (the scope's anchor is unreadable), no
 own-limit is asserted: only the existing root-anchor text is reported. A policy
 with no binding at a limit is unaffected: a healthy neighbour stays Ready.
@@ -4625,7 +4639,12 @@ as `ExecTaskLimit`, until 60 s after its last stalled refusal.
 A binding whose account leak check found a TASK or WORK charge with no live owner
 is **Ready `False`** (reason `ExecSlotLeak`) in both classes, with "N exec
 account charge(s) have no live owner on <container>"; a due check that could not
-read reports the same reason with "could not be checked on <container>". A leak
+read reports the same reason with "could not be checked on <container>". IG
+also reports a check that could not read once three polls in a row cannot count
+the exited processes that keep their slots (above); one failed read keeps the
+last count, and an unknown count is never shown as 0. This applies also to a
+shared image without the class-change capability, where the account leak check
+does not run otherwise: such an image reaches `ExecSlotLeak` only this way. A leak
 wins over a full share. These reasons
 set only the Ready and the Degraded condition; the fence, the start gate and a
 protection fault already decide Ready before them and are never masked.

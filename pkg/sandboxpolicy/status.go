@@ -1228,11 +1228,32 @@ func execLimitAuditMessage(rep ExecRootReport) string {
 	var parts []string
 	if rep.TaskAudit.Count > 0 {
 		parts = append(parts, execLimitPart("TASK", rep.TaskAudit))
+		if s := execOverLimitPart(rep.TaskAudit); s != "" {
+			parts = append(parts, s)
+		}
 	}
 	if rep.WorkAudit.Count > 0 {
 		parts = append(parts, execLimitPart("WORK", rep.WorkAudit))
 	}
 	return strings.Join(parts, "; ") + "; new processes and threads run without being checked"
+}
+
+// execOverLimitPart renders the processes still running unchecked on the Audit
+// bindings held past their TASK limit. An unreadable count is "count unknown",
+// never 0; a known 0 adds nothing.
+func execOverLimitPart(a ExecLimitAgg) string {
+	switch {
+	case a.Held == 0:
+		return ""
+	case a.RunningUnknown == 0 && a.Running == 0:
+		return ""
+	case a.RunningUnknown == 0:
+		return fmt.Sprintf("%d processes running unchecked (started over the limit or by a runtime exec)", a.Running)
+	case a.Running == 0:
+		return "processes running unchecked (count unknown)"
+	default:
+		return fmt.Sprintf("at least %d processes running unchecked (started over the limit or by a runtime exec; count unknown on %d binding(s))", a.Running, a.RunningUnknown)
+	}
 }
 
 // execLimitStrictNote is the Degraded note of a Strict-class own-limit: the
