@@ -103,9 +103,9 @@ The `periodic` backend compares two scans, and gives each difference one event t
 | A new file or directory | create |
 | A removed file or directory | remove |
 | A file with another size, or with a modification time that differs by more than 1 second. New permissions or a new owner do not matter | change |
-| A file with new permissions, but the same inode and device, the same size, the same owner and a modification time that differs by at most 1 second. The content can be new too | chmod |
+| A file with new permissions, but the same inode and device, the same size, the same owner and group, and a modification time that differs by at most 1 second. The content can be new too | chmod |
 | Any other difference of a file with the same size and a modification time that differs by at most 1 second: new content, a new owner, or a replaced file | move |
-| A file with another name in the same directory. It must have the same inode and device, the same size, and a modification time that differs by at most 1 second, or it is a remove and a create | rename |
+| A file with another name in the same directory. It must have the same inode and device, the same size, and a modification time that differs by at most 1 second, or it is a remove and a create. If the new name had a file before, it is a remove, and the event of this table for the difference in that file | rename |
 | The same in another directory below the same `path` | move |
 | A removed directory and a new directory in one interval, also if they have nothing in common | rename in the same parent directory, move in another one |
 | A file in the place of a directory, or a directory in the place of a file | change |
