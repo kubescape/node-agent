@@ -510,21 +510,23 @@ func (tc *TreeComparator) couldBeMoveOrRename(oldNode, newNode *FileNode) bool {
 		return false
 	}
 
-	// A moved file or directory keeps its inode, size and modification time. For a
-	// directory the inode alone is not enough: some filesystems give the inode of a
-	// deleted directory to the next one that is created.
+	// A moved file or directory keeps its inode
 	if oldNode.Inode != newNode.Inode {
 		return false
 	}
 	if oldNode.Device != newNode.Device {
 		return false
 	}
+
+	if oldNode.IsDir {
+		// The size and the modification time change with the entries. A deleted directory can give
+		// its inode to the next one that is created, but not its birth time.
+		return oldNode.BirthTime.IsZero() || newNode.BirthTime.IsZero() || oldNode.BirthTime.Equal(newNode.BirthTime)
+	}
+
+	// For files, check if content is the same
 	if oldNode.Size != newNode.Size {
 		return false
-	}
-	// A move does not change the modification time of the directory itself
-	if oldNode.IsDir {
-		return oldNode.Mtime.Equal(newNode.Mtime)
 	}
 	// Allow small time differences for move/rename operations
 	timeDiff := oldNode.Mtime.Sub(newNode.Mtime)
