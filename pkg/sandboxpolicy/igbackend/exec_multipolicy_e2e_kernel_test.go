@@ -27,7 +27,10 @@ import (
 //     decided it (a/a-deny-y, b/b-deny-x). b audit: a Strict policy joins a
 //     running Audit route, the live Audit to Strict switch of the merged
 //     plan (refusals that can clear are retried, as awaitStrict).
-//  2. a is removed while births loops run /tmp/x/true every 100th turn.
+//  2. a is removed while births loops run /tmp/y/true each turn and
+//     /tmp/x/true every 100th turn. Each failed /tmp/y/true birth must be a
+//     deny verdict of a/a-deny-y (a still bound), each /tmp/x/true birth a
+//     verdict of b/b-deny-x, with exactly matching counts.
 //     b enforce: the route republishes b alone in place; no birth of the
 //     denied path ever runs (no gap), b stays Ready, and /tmp/y/true runs.
 //     b audit: b alone is a Strict to Audit change of the merged route,
@@ -139,6 +142,7 @@ func TestExecMultiPolicyE2EKernel(t *testing.T) {
 	probe("a+b", want{xOutcome, "uid-b", "b-deny-x"}, want{"enforce", "uid-a", "a-deny-y"})
 
 	const loops = 2
+	birthMark := h.verdicts.count()
 	require.NoError(t, e2eSend(ctx, pod.PID, fmt.Sprintf("births %d 0.004", loops)))
 	time.Sleep(2 * time.Second)
 	h.delete("a")
@@ -157,6 +161,36 @@ func TestExecMultiPolicyE2EKernel(t *testing.T) {
 	}
 	if bMode == api.ModeEnforce && b.ran != 0 {
 		h.fail("births: the denied path ran %d time(s) across the removal (gap)", b.ran)
+	}
+	// Every failed /tmp/y/true birth is a deny of a's rule while a was
+	// bound (never a setup error), and every /tmp/x/true birth has b's
+	// verdict: deny (refused) or would-deny (ran). The counts must match
+	// exactly; a verdict of another policy or rule fails.
+	var yDenied, xDecided int
+	other := map[string]int{}
+	waitFor(5*time.Second, func() bool {
+		yDenied, xDecided, other = 0, 0, map[string]int{}
+		for _, v := range h.verdicts.since(birthMark) {
+			if v.CgroupID != pod.CgroupID || (v.Verdict != api.ActionDeny && !v.WouldDeny) {
+				continue
+			}
+			switch who := string(v.Policy.UID) + "/" + v.Rule; {
+			case v.TargetPath == "/tmp/y/true" && who == "uid-a/a-deny-y" && v.Verdict == api.ActionDeny && !v.WouldDeny:
+				yDenied++
+			case v.TargetPath == "/tmp/x/true" && who == "uid-b/b-deny-x":
+				xDecided++
+			default:
+				other[v.TargetPath+" "+who]++
+			}
+		}
+		return yDenied >= b.failed && xDecided >= b.refused+b.ran
+	})
+	t.Logf("BIRTHS verdicts: y denied by a %d (failed %d), x decided by b %d (refused+ran %d), other %v", yDenied, b.failed, xDecided, b.refused+b.ran, other)
+	if b.failed == 0 || yDenied != b.failed || xDecided != b.refused+b.ran || len(other) != 0 {
+		h.fail("births: verdicts do not match the counts: y denied %d, failed %d; x decided %d, refused+ran %d; other %v", yDenied, b.failed, xDecided, b.refused+b.ran, other)
+	}
+	if bMode == api.ModeEnforce && b.failed >= b.turns {
+		h.fail("births: /tmp/y/true never ran after a was removed: %+v", b)
 	}
 	if bMode == api.ModeEnforce {
 		require.NoError(t, removeErr)

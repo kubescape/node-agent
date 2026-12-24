@@ -145,8 +145,13 @@ Results on 6.12.113 (containerd, product image of IG `b41c5a4a7e9d`), both pass:
 
 | Mode | Adding a to b | Removing a (births across it) | Adding c |
 | --- | --- | --- | --- |
-| `enforce` | in place, both Ready; x denied by b/b-deny-x, y by a/a-deny-y | b republished in place, Ready; 0 denied-path births ran (16 refused) | both Ready; y denied by c/c-deny-y |
-| `audit` | live Audit to Strict switch on the first refresh, both Ready; x would-deny by b, y denied by a | refused (Strict to Audit of a merged route), b not Ready; last-good route still denies y as a | both Ready; y denied by c/c-deny-y |
+| `enforce` | in place, both Ready; x denied by b/b-deny-x, y by a/a-deny-y | b republished in place, Ready; 1689 births: 0 x births ran (16 refused, 16 deny verdicts of b); 892 y births failed, each a deny verdict of a/a-deny-y before the removal committed (892 verdicts), the rest ran | both Ready; y denied by c/c-deny-y |
+| `audit` | live Audit to Strict switch on the first refresh, both Ready; x would-deny by b, y denied by a | refused (Strict to Audit of a merged route), b not Ready; the last-good route still denies y as a: all 1733 y births failed, 1733 deny verdicts of a/a-deny-y; 16 x births ran, 16 would-deny verdicts of b | both Ready; y denied by c/c-deny-y |
+
+The births counts are asserted: each failed y birth (`births` "allowed path
+failures") must be a deny verdict of a/a-deny-y and each x birth a verdict of
+b/b-deny-x, with equal counts and no verdict of another policy or rule; in
+enforce mode y must run again after the removal.
 
 ### Controller refusal (`TestExecRefusalControllerE2EKernel`)
 
