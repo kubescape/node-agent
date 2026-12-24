@@ -24,6 +24,8 @@ func TestChangesOfAPathThatStays(t *testing.T) {
 		{"owner and content of a file, same size", "shadow", func(_ *testing.T, n *FileNode) { n.Uid++; n.Mtime = n.Mtime.Add(500 * time.Millisecond) }, []ChangeType{ChangeTypeModify, ChangeTypeChmod}},
 		{"mode and content of a file, same size", "shadow", func(_ *testing.T, n *FileNode) { n.Mode ^= 0o022; n.Mtime = n.Mtime.Add(500 * time.Millisecond) }, []ChangeType{ChangeTypeModify, ChangeTypeChmod}},
 		{"content of a file, same size", "shadow", func(_ *testing.T, n *FileNode) { n.Mtime = n.Mtime.Add(500 * time.Millisecond) }, []ChangeType{ChangeTypeModify}},
+		{"same size and modification time, other status change time", "shadow", func(_ *testing.T, n *FileNode) { n.Ctime = n.Ctime.Add(time.Second) }, []ChangeType{ChangeTypeModify}},
+		{"mode and status change time", "shadow", func(_ *testing.T, n *FileNode) { n.Mode ^= 0o022; n.Ctime = n.Ctime.Add(time.Second) }, []ChangeType{ChangeTypeChmod}},
 		{"set-user-ID bit of a file", "shadow", func(_ *testing.T, n *FileNode) { n.Mode |= uint32(os.ModeSetuid) }, []ChangeType{ChangeTypeChmod}},
 		{"file replaced by one of the same size and time", "shadow", func(_ *testing.T, n *FileNode) { n.Inode++ }, []ChangeType{ChangeTypeModify}},
 		{"file replaced by one with another mode", "shadow", func(_ *testing.T, n *FileNode) { n.Inode++; n.Mode ^= 0o022 }, []ChangeType{ChangeTypeModify, ChangeTypeChmod}},
@@ -80,4 +82,33 @@ func TestAttributesChangeTogetherWithTheName(t *testing.T) {
 	}
 	t.Logf("%q", got)
 	assert.ElementsMatch(t, []string{"move tool", "chmod tool", "rename same.old"}, got)
+}
+
+// No field of a file may change without an event, alone or together with another one.
+func TestEveryFieldOfAFileIsCompared(t *testing.T) {
+	fields := map[string]func(*FileNode){
+		"IsDir":  func(n *FileNode) { n.IsDir = true; n.Mode |= uint32(os.ModeDir) },
+		"Size":   func(n *FileNode) { n.Size++ },
+		"Mode":   func(n *FileNode) { n.Mode ^= 0o022 },
+		"Uid":    func(n *FileNode) { n.Uid++ },
+		"Gid":    func(n *FileNode) { n.Gid++ },
+		"Mtime":  func(n *FileNode) { n.Mtime = n.Mtime.Add(time.Millisecond) },
+		"Ctime":  func(n *FileNode) { n.Ctime = n.Ctime.Add(time.Millisecond) },
+		"Inode":  func(n *FileNode) { n.Inode++ },
+		"Device": func(n *FileNode) { n.Device++ },
+	}
+	now := time.Now()
+	node := func() *FileNode {
+		return &FileNode{Name: "/", Path: "/f", Size: 1, Mode: 0o600, Inode: 7, Device: 1, Mtime: now, Ctime: now}
+	}
+	for first, changeFirst := range fields {
+		for second, changeSecond := range fields {
+			changed := node()
+			changeFirst(changed)
+			if first != second {
+				changeSecond(changed)
+			}
+			assert.NotEmpty(t, NewTreeComparator().compareNodes(node(), changed, nil, 0), "%s and %s", first, second)
+		}
+	}
 }

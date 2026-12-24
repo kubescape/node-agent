@@ -271,8 +271,15 @@ func contentIsDifferent(oldNode, newNode *FileNode) bool {
 	if !isSameFile(oldNode, newNode) {
 		return true
 	}
-	// The size and the time of a directory change with its entries, which are compared one by one.
-	return !newNode.IsDir && (oldNode.Size != newNode.Size || !oldNode.Mtime.Equal(newNode.Mtime))
+	if newNode.IsDir {
+		// The size and the times change with the entries, which are compared one by one.
+		return false
+	}
+	if oldNode.Size != newNode.Size || !oldNode.Mtime.Equal(newNode.Mtime) {
+		return true
+	}
+	// Other attributes also change the status change time. Without them it is another change.
+	return !oldNode.Ctime.Equal(newNode.Ctime) && !attributesAreDifferent(oldNode, newNode)
 }
 
 // attributesAreDifferent checks if the permissions or the owner differ. The fanotify backend
