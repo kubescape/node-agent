@@ -76,6 +76,6 @@ func TestFIMReportsChangesWithTheDefaultBackend(t *testing.T) {
 	require.NoError(t, file.Close())
 	assert.Equal(t, "change /etc/shadow", next())
 
-	require.NoError(t, os.Mkdir(filepath.Join(hostRoot, "etc", "cron.d"), 0o755))
-	assert.Equal(t, "create /etc/cron.d", next())
+	require.NoError(t, os.WriteFile(filepath.Join(hostRoot, "etc", "passwd"), nil, 0o644))
+	assert.Equal(t, "create /etc/passwd", next())
 }
