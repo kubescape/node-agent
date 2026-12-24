@@ -270,9 +270,13 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 		}
 		checkReady(fmt.Sprintf("refused+2 fresh %d", i), err)
 	}
-	// Two slots per node: a refused container that keeps its slot leaves
-	// one for the two fresh pods.
-	wantAlive := map[bool]int{false: 2, true: 1}[igRefusal]
+	// A refused container keeps its slot: the two fresh pods get what the
+	// other slots allow (both at the product's 32, one at 2).
+	free := int(profile.Bindings)
+	if igRefusal {
+		free--
+	}
+	wantAlive := min(2, free)
 	if n := protected("alive"); n != wantAlive {
 		fail("%d/2 fresh pods protected while the refused container runs, want %d", n, wantAlive)
 	}

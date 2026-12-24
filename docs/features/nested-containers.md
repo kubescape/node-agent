@@ -36,12 +36,16 @@ and `Stop` leave none behind.
 A nested container on a bridge network has no socket in the network namespace
 of the outer container, so its packets arrive without a socket record. The
 `network` and `ssh` gadgets filter with `gadget_should_discard_packet`, which
-keeps such a packet when the gadget does not run in the host network
-namespace. These events have no process fields: the gadgets clear them, because
-the event buffer is reused.
+keeps such a packet only in a network namespace that holds a nested container
+(IG's `gadget_nested_netns_map`, which the nested container tracker fills and
+IG's local manager passes to the gadget). In any other network namespace,
+the host's included, it is dropped, so a node without nested containers gets
+no more network events than without the option. These events have no process
+fields: the gadgets clear them, because the event buffer is reused.
 
-The filter cannot tell whether a pod has nested containers, so it keeps such
-packets of every pod with its own network namespace. For an incoming TCP SYN,
+Within such a network namespace the filter keeps every packet without a socket
+record, not only those of the nested containers. The network namespace stays
+in the map while the outer container runs. For an incoming TCP SYN,
 `unsolicitedIngress` then reads the listening ports of the container from
 `/proc/<pid>/net/tcp` and `tcp6`, and drops the event when the port is closed.
 A closed port that keeps getting SYNs causes up to two reads a second for each

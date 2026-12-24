@@ -222,9 +222,11 @@ its bind is then refused (`IoUringHeld`) and its old binding stays enforced but
 its rings open, until it restarts without them). An Audit binding with rings binds; the policy reports
 `Degraded=True` with reason `IoUringHeld`, and the agent logs a warning.
 
-The shared exec engine has 2 binding slots per node (IG product objects), so at
-most two containers per node are exec-enforced. A third exec binding is refused
-(IG `ErrSharedBindingCapacity`): the container runs without exec enforcement,
+The shared exec engine has 32 binding slots per node (IG product objects), so at
+most 32 containers per node are exec-enforced. Its maps lock about 55 MiB of
+kernel memory per node, whatever the number of bound containers. The 33rd exec
+binding is refused (IG `ErrSharedBindingCapacity`): the container runs without
+exec enforcement,
 and each refresh retries the binding. A policy with only exec rules reports
 `Ready=False` with reason `ExecBindingCapacityExhausted`. A policy that also has
 other sections binds those, and reports `ProtectionUnconfirmed`. A slot frees
@@ -237,9 +239,9 @@ container's cgroup is empty; under Audit it is withdrawn at once, but the slot
 is recycled only after the container's adopted tasks are gone. In practice a
 refused container keeps its slot until it is removed, in either mode: it costs
 the one slot a normal binding of it would, never more (measured on Debian 13
-and Ubuntu 26.04: of two fresh pods only one binds while the refused
-container runs, the other is refused for capacity, and both bind once it is
-removed). A refusal
+and Ubuntu 26.04 with the earlier 2-slot product objects: of two fresh pods
+only one bound while the refused container ran, the other was refused for
+capacity, and both bound once it was removed). A refusal
 node-agent makes itself, before IG binds (at Prepare or a lease Check), takes
 no slot.
 
