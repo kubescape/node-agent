@@ -28,10 +28,13 @@ type ExporterBus struct {
 // InitExporters initializes all exporters.
 func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName string, cloudMetadata *armotypes.CloudMetadata, clusterUID string, alertSourcePlatform armotypes.AlertSourcePlatform, metrics metricsmanager.MetricsManager) *ExporterBus {
 	var exporters []Exporter
+	alertManagerRefused := false
 	for _, url := range exportersConfig.AlertManagerExporterUrls {
 		alertMan := InitAlertManagerExporter(url)
 		if alertMan != nil {
 			exporters = append(exporters, alertMan)
+		} else {
+			alertManagerRefused = true
 		}
 	}
 	stdoutExp := InitStdoutExporter(exportersConfig.StdoutExporter, cloudMetadata)
@@ -61,10 +64,16 @@ func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName
 		}
 	}
 
-	if len(exporters) == 0 {
+	switch {
+	case len(exporters) > 0:
+		logger.L().Info("exporters initialized")
+	case alertManagerRefused:
+		// Runtime detection and FIM have a bus each. A wrong address in one of them
+		// must not end the process, and with it the monitoring of the other.
+		logger.L().Error("InitExporters - no usable exporter, the alerts of this configuration are not sent")
+	default:
 		logger.L().Fatal("InitExporters - no exporters were initialized")
 	}
-	logger.L().Info("exporters initialized")
 
 	return &ExporterBus{exporters: exporters}
 }

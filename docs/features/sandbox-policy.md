@@ -245,7 +245,7 @@ no slot.
 
 The slot sections (privilege, network, file) load with no kernel list, like
 the shared exec engine; the file section also refuses a kernel older than
-6.12, the supported minimum. The root
+6.12. The root
 barrier loads with the file section, so the file section's check gates it
 too. At start each section runs IG's kernel admission
 (`fullruntime.AdmitKernel`, the shared exec engine's gate without its
@@ -421,12 +421,20 @@ does not change meanwhile.
 
 ## Shared engine: supported kernels
 
-**Minimum for sandbox policies, all sections: Linux 6.12 or later, with `bpf`
-in the active LSM list.** Older kernels are not supported.
+**Minimum for sandbox policies, all sections, with `bpf` in the active LSM
+list: amd64 Linux 6.12, arm64 Linux 6.18.** Older kernels are not supported.
 
-The version is documented support, not a new check. IG's gate does not test
-it on amd64, and on arm64 it refuses only kernels before 6.0. Only the file
-section refuses a kernel older than 6.12. Another section, for example in a
+These are the kernels IG's CI loads the exec object on (job
+`test-enforce-exec-product-load`): amd64 6.12 and 6.18, and arm64 6.18 only,
+the tested arm64 baseline. IG's gate has no release list for exec. It
+requires every kfunc the exec object calls in the kernel BTF (check
+`trace-target`), on both architectures. On mainline the last of these
+kfuncs are in 6.12, so the gate refuses an older kernel. CI checks the
+refusal on amd64 6.1 and 6.11. An arm64 kernel without these kfuncs is
+refused the same way, and the gate also refuses arm64 kernels before 6.0.
+The file section checks the release itself: `checkRelease` in
+`pkg/ebpf/gadgets/enforce_file/runtime/runtime.go` refuses a kernel older
+than 6.12, on either architecture. Another section, for example in a
 privilege-only policy, may still load on an older kernel; that is not
 supported. The kernel versions given elsewhere for a hook, a helper or a
 kernel change are technical facts, not supported versions.
@@ -444,8 +452,9 @@ list. At start the agent
 (`pkg/sandboxpolicy/integration/engine_kernels.go`, `selectKernelEngine`)
 runs IG's product kernel gate (`fullruntime.SharedProductKernel`): amd64 or arm64, a readable vmlinux BTF sha256,
 release and GNU build-id, `bpf` in the active LSM list, `ftrace_enabled=1`,
-no livepatch, and `bool proc_ns_file(const struct file *)` in the kernel BTF
-(check `trace-target`: the exec object attaches a fexit to it). It logs the admitted kernel's release at start. The
+no livepatch, and, in the kernel BTF, `bool proc_ns_file(const struct file *)`
+(the exec object attaches a fexit to it) and every kfunc the exec object
+calls (both check `trace-target`; the refusal names each missing kfunc). It logs the admitted kernel's release at start. The
 admitted architecture must be the agent's own (`GOARCH`); IG picks the
 product object of that architecture.
 
@@ -453,18 +462,25 @@ product object of that architecture.
 |---|---|---|
 | Any kernel IG's gate admits | shared engine on the compiled-in image | as below (`SharedNodeNotReady`, ...) |
 | A kernel failing bpf LSM, ftrace or livepatch | none | Ready False, `SharedEngineUnavailable` (the check) |
-| A kernel of another architecture, an arm64 kernel older than 6.0 (`min-release`), one with an unreadable BTF digest, release or build-id, or one whose BTF has no `proc_ns_file` with that prototype (`trace-target`) | none | Ready False, `KernelNotQualified` (the failed check) |
+| A kernel of another architecture, an arm64 kernel older than 6.0 (`min-release`), one with an unreadable BTF digest, release or build-id, or one whose BTF has no `proc_ns_file` with that prototype or lacks a kfunc of the exec object (`trace-target`) | none | Ready False, `KernelNotQualified` (the failed check); never started, never retried |
 
 The arm64 6.0 check is only IG's first cut (arm64 BPF trampolines, which
-BPF LSM needs, start at 6.0), not the supported minimum: the exec object also
-needs the `userns_create` LSM hook (6.1) and the kfuncs `bpf_path_d_path`
-and `bpf_get_task_exe_file` (6.12). A 6.0 to 6.11 kernel, on either
-architecture, passes the gate and still fails when the engine loads its
-object.
+BPF LSM needs, start at 6.0). The kfunc part of `trace-target` refuses a
+kernel without `bpf_path_d_path`, `bpf_get_task_exe_file` or `bpf_put_file`
+(6.12 on mainline), on either architecture, so such a kernel no longer
+passes the gate and then fails at load. A kernel that has these kfuncs but
+lacks another verifier feature the exec object needs (a backport, for
+example) still passes the gate; its node start fails
+(`SharedNodeStartFailed`).
+
+An engine refused at agent start (`KernelNotQualified` or
+`SharedEngineUnavailable`) never starts: every start returns the refusal at
+once (`SharedEngine.ensureNode`), with no backoff and no retry.
 
 The `trace-target` check is for exec only. A node that fails it enforces no
 exec policy (the exec object cannot load there); the privilege, network and
-file sections do not use that function and run as before. An agent built
+file sections do not use that check and run as before (the file section
+still applies its own 6.12 release check). An agent built
 before IG `85aeacac` did not need it. AL2023 6.12 and 6.18 have it, on
 x86_64 and aarch64.
 
