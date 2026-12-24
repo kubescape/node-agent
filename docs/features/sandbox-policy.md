@@ -4586,15 +4586,23 @@ with any Strict policy refuses the exec (fail closed), so the binding stays
 with the same reason (added to the reason list when `Degraded` is already
 `True` for another cause, for example `VerdictsSuppressed,ExecTaskLimit`). An
 Audit binding with a TASK refusal stays **Ready `False`** with `ExecTaskLimit`
-past the 60 s window while processes that started over the share, or by a
-runtime exec, still run unchecked (IG `SharedBindingStatus.OverLimitHeld`, also
+past the 60 s window while tasks whose exec checks could not be verified (started
+over the share or by a runtime exec) still run (IG `SharedBindingStatus.OverLimitHeld`, also
 when the refusal count is unreadable; carried as `ExecLimitLeak.OverLimitHeld`).
-The message then adds "N processes running unchecked (started over the limit or
-by a runtime exec)" (`OverLimitRunning`, summed over the held bindings), or
-"processes running unchecked (count unknown)" when IG could not count them
-(`OverLimitKnown` false); an unknown count is never shown as 0, and with some
-counts unknown it reads "at least N ...; count unknown on M binding(s)". Ready
-returns to `True` once IG reads none of them running after the window. Strict
+The message then adds "N tasks still running whose exec checks could not be
+verified (each thread counts)" (`OverLimitRunning`, summed over the held
+bindings), or "tasks still running whose exec checks could not be verified
+(count unknown)" when IG could not count them (`OverLimitKnown` false); an
+unknown count is never shown as 0, and with some counts unknown it reads "at
+least N tasks still running whose exec checks could not be verified (each
+thread counts; count unknown on M binding(s))". N counts tasks, not processes:
+IG counts each thread of the container's cgroup once, so one process with 3
+such threads counts 3, and it also counts the tasks it cannot attribute to a
+check, for example a task that moved into the cgroup from another bound
+container. The hold clears, and Ready returns to `True`, only on an IG poll
+that reads all three at once: the count is 0, the refusal count is readable,
+and its 60 s window has run out. A 0 count with an unreadable refusal count,
+or inside the window, keeps the hold. Strict
 is unchanged: IG holds no Strict binding. A Strict process refused at its container's own limit stays refused
 until it exits, and its later refusals keep the reason active, also after the
 share has emptied (the use can then read "0 of 32"). The text names the lead container (namespace/pod/container)
@@ -4610,8 +4618,10 @@ exit records: the kernel cannot return their slots at exit, so they keep them
 until their parent reaps them. IG counts them on every 5 s leak tick
 (`SharedBindingStatus.Unreaped`, and the node's held accounts below) and keeps
 the leak check due while any are held.
-When IG cannot read the refusal count (the scope's anchor is unreadable), no
-own-limit is asserted: only the existing root-anchor text is reported. A policy
+When IG cannot read the refusal count (the scope's anchor is unreadable), no new
+own-limit is asserted: only the existing root-anchor text is reported, except
+that an Audit binding already held past its TASK limit keeps `ExecTaskLimit`
+and its count (the hold is not cleared by an unreadable refusal count). A policy
 with no binding at a limit is unaffected: a healthy neighbour stays Ready.
 
 The kernel returns a dead process's TASK slot at its exit, so a container's
@@ -4625,7 +4635,12 @@ resumes. A binding with such refusals within the 60 s window is never reported
 as its own limit, because the stall may be the cause: reason
 `ExecReaperStalled`, with "N exec binding(s) refused new processes while the
 node agent's exec slot reaper was stalled on <container>: the stall may be the
-cause, so this is not reported as the container's own limit". The
+cause, so this is not reported as the container's own limit". When an Audit
+binding of the policy is held past its TASK limit (the stalled one or another),
+the Audit message keeps its count after that text, in the same three forms as
+for `ExecTaskLimit` ("N tasks still running whose exec checks could not be
+verified (each thread counts)", "... (count unknown)" or "at least N ...").
+The
 classes are as for an own limit: Strict stays **Ready `True`** with it in
 `Degraded`, and Audit is **Ready `False`**. The reason reports refusals within
 the last 60 s, not an ongoing block: the reaper may have resumed since, and the
