@@ -23,15 +23,14 @@ import (
 type HostFimSensorFanotify struct {
 	hostPath       string
 	running        bool
-	listeners      []*fanotify.Listener
+	listeners      []*fanotifyListener
+	readers        sync.WaitGroup
 	pathConfigs    []HostFimPathConfig
 	batchConfig    HostFimBatchConfig
 	dedupConfig    HostFimDedupConfig
 	exporter       exporters.Exporter
 	batchCollector *batchCollector
 	dedupCache     *dedupCache
-	stopChan       chan struct{}
-	stopOnce       sync.Once
 }
 
 // NewHostFimSensorFanotify creates a new fanotify-based FIM sensor
@@ -56,12 +55,10 @@ func NewHostFimSensorFanotifyWithConfig(hostPath string, pathConfigs []HostFimPa
 	return &HostFimSensorFanotify{
 		hostPath:    hostPath,
 		running:     false,
-		listeners:   make([]*fanotify.Listener, 0),
 		pathConfigs: pathConfigs,
 		batchConfig: batchConfig,
 		dedupConfig: dedupConfig,
 		exporter:    exporter,
-		stopChan:    make(chan struct{}),
 	}
 }
 
@@ -85,7 +82,8 @@ func (h *HostFimSensorFanotify) Start() error {
 		fullPath := filepath.Join(h.hostPath, pathConfig.Path)
 
 		// Check if path exists
-		if _, err := os.Stat(fullPath); os.IsNotExist(err) {
+		info, err := os.Stat(fullPath)
+		if os.IsNotExist(err) {
 			logger.L().Warning("FIM path does not exist, skipping", helpers.String("path", fullPath))
 			continue
 		}
@@ -96,33 +94,26 @@ func (h *HostFimSensorFanotify) Start() error {
 			continue
 		}
 
-		// Create a listener for this directory. A listener for the entire mount refuses AddWatch,
-		// and the kernel does not report created, deleted or moved files for a mount.
-		listener, err := fanotify.NewListener(fullPath, false, fanotify.PermissionNone)
 		if err != nil {
-			// Clean up any existing listeners
-			h.cleanupListeners()
-			return fmt.Errorf("failed to create fanotify listener for path %s: %w", fullPath, err)
+			h.closeListeners()
+			return fmt.Errorf("failed to read FIM path %s: %w", fullPath, err)
 		}
 
-		// Add watch for the specific event types
-		err = listener.AddWatch(fullPath, eventTypes)
+		// A listener for the directory, because the kernel does not report created, deleted or
+		// moved files for a mount.
+		listener, err := newFanotifyListener(fullPath, info.IsDir(), eventTypes)
 		if err != nil {
-			listener.Stop()
-			h.cleanupListeners()
-			return fmt.Errorf("failed to add watch for path %s: %w", fullPath, err)
+			h.closeListeners()
+			return fmt.Errorf("failed to create fanotify listener for path %s: %w", fullPath, err)
 		}
 
 		h.listeners = append(h.listeners, listener)
 		logger.L().Debug("FIM path marked for monitoring", helpers.String("path", fullPath))
 	}
 
-	// Start watching. The listeners start only after every path is marked, so that the
-	// error paths above never stop a listener that is running.
 	for _, listener := range h.listeners {
-		go listener.Start() // blocks
+		h.readers.Go(func() { listener.run(h.handleEvent) })
 	}
-	go h.watch()
 
 	h.running = true
 	return nil
@@ -289,63 +280,31 @@ func (h *HostFimSensorFanotify) convertFanotifyEventToFimEvent(event fanotify.Ev
 	return fimEvent
 }
 
-func (h *HostFimSensorFanotify) watch() {
-	// Create a channel to receive events from all listeners
-	eventChan := make(chan fanotify.Event, 1000)
-
-	// Start goroutines to read from each listener
-	for _, listener := range h.listeners {
-		go func(l *fanotify.Listener) {
-			for {
-				select {
-				case <-h.stopChan:
-					return
-				case event := <-l.Events:
-					select {
-					case eventChan <- event:
-					case <-h.stopChan:
-						return
-					}
-				}
-			}
-		}(listener)
+// handleEvent adds an event to the batch, unless it is a duplicate
+func (h *HostFimSensorFanotify) handleEvent(event fanotify.Event) {
+	fimEvent := h.convertFanotifyEventToFimEvent(event)
+	if fimEvent == nil {
+		return
 	}
 
-	// Process events from all listeners
-	for {
-		select {
-		case <-h.stopChan:
-			logger.L().Debug("FIM fanotify watcher stopping")
-			return
-		case event := <-eventChan:
-			// Convert fanotify event to FIM event
-			fimEvent := h.convertFanotifyEventToFimEvent(event)
-			// The receiver of an event owns its file descriptor
-			_ = syscall.Close(event.Fd)
-			if fimEvent == nil {
-				continue
-			}
-
-			// Check for duplicates before adding to batch
-			if h.dedupCache.isDuplicate(fimEvent.GetPath(), fimEvent.GetEventType()) {
-				logger.L().Debug("FIM event duplicate detected, skipping",
-					helpers.String("path", fimEvent.GetPath()),
-					helpers.String("operation", string(fimEvent.GetEventType())))
-				continue
-			}
-
-			// Add event to batch collector
-			h.batchCollector.addEvent(fimEvent)
-		}
+	// Check for duplicates before adding to batch
+	if h.dedupCache.isDuplicate(fimEvent.GetPath(), fimEvent.GetEventType()) {
+		logger.L().Debug("FIM event duplicate detected, skipping",
+			helpers.String("path", fimEvent.GetPath()),
+			helpers.String("operation", string(fimEvent.GetEventType())))
+		return
 	}
+
+	h.batchCollector.addEvent(fimEvent)
 }
 
-// cleanupListeners closes listeners that are not running yet
-func (h *HostFimSensorFanotify) cleanupListeners() {
+// closeListeners closes the listeners and waits until they no longer read
+func (h *HostFimSensorFanotify) closeListeners() {
 	for _, listener := range h.listeners {
-		listener.Stop()
+		listener.close()
 	}
-	h.listeners = h.listeners[:0]
+	h.readers.Wait()
+	h.listeners = nil
 }
 
 func (h *HostFimSensorFanotify) Stop() {
@@ -355,19 +314,7 @@ func (h *HostFimSensorFanotify) Stop() {
 
 	h.running = false
 
-	// Use sync.Once to ensure the channel is only closed once
-	h.stopOnce.Do(func() {
-		close(h.stopChan)
-	})
-
-	// Listener.Stop closes the channel that a running listener can still send to, which
-	// panics. Without marks the kernel sends no more events, and the exit of node-agent
-	// closes the rest.
-	for _, listener := range h.listeners {
-		if err := listener.ClearWatch(); err != nil {
-			logger.L().Warning("failed to remove the FIM watches", helpers.Error(err))
-		}
-	}
+	h.closeListeners()
 
 	if h.batchCollector != nil {
 		h.batchCollector.stop()

@@ -137,8 +137,8 @@ sensor := hostfimsensor.NewHostFimSensorWithConfig(
 
 To use the fanotify implementation, the following requirements must be met:
 
-1. **Linux Kernel**: 5.1 or later for full feature support
-2. **Capabilities**: CAP_SYS_ADMIN and CAP_DAC_READ_SEARCH
+1. **Linux Kernel**: 5.9 or later
+2. **Capabilities**: CAP_SYS_ADMIN
 3. **Filesystem**: Supported filesystem (ext4, xfs, etc.)
 
 #### Fallback Behavior

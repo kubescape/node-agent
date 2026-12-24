@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"github.com/kubescape/node-agent/pkg/exporters"
-	"github.com/opcoder0/fanotify"
 	"golang.org/x/sys/unix"
 )
 
@@ -19,7 +18,7 @@ func NewHostFimSensorWithBackend(
 	switch config.BackendConfig.BackendType {
 	case FimBackendFanotify:
 		if !canUseFanotify() {
-			return nil, fmt.Errorf("fanotify backend requested but not available (it needs CAP_SYS_ADMIN and CAP_DAC_READ_SEARCH)")
+			return nil, fmt.Errorf("fanotify backend requested but not available (it needs CAP_SYS_ADMIN and Linux 5.9)")
 		}
 		return NewHostFimSensorFanotifyWithConfig(hostPath, config.PathConfigs, exporter, config.BatchConfig, config.DedupConfig), nil
 
@@ -36,25 +35,12 @@ func NewHostFimSensorWithBackend(
 
 // canUseFanotify checks if fanotify is available without actually starting a sensor
 func canUseFanotify() bool {
-	// Without this capability the listener cannot open the directory that an event names,
-	// and it drops every event silently.
-	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
-	var data [2]unix.CapUserData
-	if err := unix.Capget(&header, &data[0]); err != nil || data[0].Effective&(1<<unix.CAP_DAC_READ_SEARCH) == 0 {
-		return false
-	}
-
-	// Try to create a temporary fanotify listener to test capability
-	// Use a temporary directory that we know exists
-	tempDir := "/tmp"
-
-	// Try to create a fanotify listener
-	listener, err := fanotify.NewListener(tempDir, true, fanotify.PermissionNone)
+	// Without CAP_SYS_ADMIN the kernel can still create a listener, but it hides the process
+	// that caused an event. It refuses the unlimited queue, which is requested only here.
+	fd, err := unix.FanotifyInit(fanotifyInitFlags|unix.FAN_UNLIMITED_QUEUE, unix.O_RDONLY)
 	if err != nil {
 		return false
 	}
-
-	// If we can create it, we can use fanotify
-	listener.Stop()
+	_ = unix.Close(fd)
 	return true
 }
