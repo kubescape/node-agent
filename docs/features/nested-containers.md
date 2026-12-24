@@ -36,12 +36,16 @@ and `Stop` leave none behind.
 A nested container on a bridge network has no socket in the network namespace
 of the outer container, so its packets arrive without a socket record. The
 `network` and `ssh` gadgets filter with `gadget_should_discard_packet`, which
-keeps such a packet when the gadget does not run in the host network
-namespace. These events have no process fields: the gadgets clear them, because
+keeps such a packet only in a network namespace that holds a nested container
+(the tracker keeps the list, the map `gadget_nested_netns_map`), and never in
+the host network namespace. These events have no process fields: the gadgets clear them, because
 the event buffer is reused.
 
-The filter cannot tell whether a pod has nested containers, so it keeps such
-packets of every pod with its own network namespace. For an incoming TCP SYN,
+A pod without nested containers so sends no such packet to node-agent. In a
+benchmark on a node without nested containers the option costs under 1% of the
+agent's CPU; when the filter kept these packets in every pod it cost about 10%.
+
+In a pod that has a nested container, for an incoming TCP SYN,
 `unsolicitedIngress` then reads the listening ports of the container from
 `/proc/<pid>/net/tcp` and `tcp6`, and drops the event when the port is closed.
 A closed port that keeps getting SYNs causes up to two reads a second for each
@@ -69,6 +73,12 @@ connection table of the whole node.
   attributed as usual.
 - A nested container with its own network namespace, inside a container that
   uses the host network, has no network events.
+- The network namespace of a pod is added when a nested mount namespace is
+  created by a task that is in it, as Docker does. A runtime that joins a
+  prepared network namespace first and creates the mount namespace after
+  (Podman, containerd with CNI) is only seen by the periodic sync of the
+  tracker, up to about a minute later. Until then the packets without a socket
+  record of the first nested container of that pod are dropped.
 - The gadget images must be built with the headers of the pinned fork commit,
   as `make gadgets` does ([inspektor-gadget-fork.md](inspektor-gadget-fork.md)).
   An image built with other headers ignores the option.
