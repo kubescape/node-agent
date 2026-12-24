@@ -61,8 +61,9 @@ func (h *hostScannerSpy) ScanHostFilesystem(_ context.Context, _ sbomscanner.Hos
 	}, nil
 }
 
-func (h *hostScannerSpy) Ready() bool  { return h.ready }
-func (h *hostScannerSpy) Close() error { return nil }
+func (h *hostScannerSpy) Ready() bool     { return h.ready }
+func (h *hostScannerSpy) SeenReady() bool { return h.ready }
+func (h *hostScannerSpy) Close() error    { return nil }
 
 // newOffloadManager wires a host manager with a sidecar and an instant busy
 // backoff, so the 22-retry ceiling is exercised without waiting out

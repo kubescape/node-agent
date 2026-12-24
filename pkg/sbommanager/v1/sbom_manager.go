@@ -140,13 +140,6 @@ type SbomManager struct {
 	pendingMu       sync.Mutex
 	failureReporter sbommanager.SbomFailureReporter
 	metrics         metricsmanager.MetricsManager
-	// scannerSeenReady is set the first time the sidecar reports ready. Until
-	// then a not-ready sidecar is an initial unavailability (it never came up,
-	// or came up after NewSBOMScannerClient stopped waiting), and container
-	// scans run in-process instead of queueing in pendingScans, which only
-	// drains once the sidecar is ready. After it, a not-ready sidecar has
-	// failed after scanning started, and scans queue for it as before.
-	scannerSeenReady atomic.Bool
 	// waitCancels holds the cancel func for each in-flight shared-data wait, keyed by container
 	// ID, so a container-remove event cancels the wait immediately instead of leaking a goroutine
 	// (retaining notif/mounts/imageStatus) until the timeout (#850).
@@ -657,7 +650,7 @@ func (s *SbomManager) processContainerWithMetadata(notif containercollection.Pub
 	var syftDoc v1beta1.SyftDocument
 	scanStart := time.Now()
 
-	if s.scannerReady() {
+	if s.scannerClient != nil && s.scannerClient.Ready() {
 		s.metrics.SetSBOMScannerReady(true)
 		// sidecar path: delegate SBOM creation to the scanner sidecar
 		imageStatusBytes, marshalErr := json.Marshal(imageStatus)
@@ -747,7 +740,7 @@ func (s *SbomManager) processContainerWithMetadata(notif containercollection.Pub
 		s.metrics.ReportSBOMScan("success", metricsmanager.ScanPathSidecar)
 		s.metrics.ObserveSBOMScanDuration("success", metricsmanager.ScanPathSidecar, time.Since(scanStart))
 		syftDoc = result.SyftDocument
-	} else if s.scannerClient != nil && s.scannerSeenReady.Load() {
+	} else if s.scannerClient != nil && s.scannerClient.SeenReady() {
 		s.metrics.SetSBOMScannerReady(false)
 		// sidecar was ready before and is not now — queue for retry when it becomes ready
 		logger.L().Debug("SbomManager - scanner sidecar not ready, queuing scan for retry",
@@ -773,7 +766,8 @@ func (s *SbomManager) processContainerWithMetadata(notif containercollection.Pub
 		s.pendingMu.Unlock()
 		return
 	} else {
-		// in-process: no sidecar configured, or one that has not been ready yet
+		// in-process: no sidecar configured, or one that has not been ready yet.
+		// The latter may never come up, and pendingScans only drains once it does.
 		if s.scannerClient != nil {
 			s.metrics.SetSBOMScannerReady(false)
 			logger.L().Debug("SbomManager - scanner sidecar not ready yet, scanning in-process",
@@ -1003,16 +997,6 @@ func (s *SbomManager) scheduleBusyRetry(sbomName string, retry func()) bool {
 			}
 		}
 	}()
-	return true
-}
-
-// scannerReady reports whether the sidecar is configured and ready now, and
-// records the first time it is (see scannerSeenReady).
-func (s *SbomManager) scannerReady() bool {
-	if s.scannerClient == nil || !s.scannerClient.Ready() {
-		return false
-	}
-	s.scannerSeenReady.Store(true)
 	return true
 }
 

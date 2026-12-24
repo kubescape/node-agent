@@ -84,6 +84,7 @@ func TestNewSBOMScannerClient_SidecarReadyAfterDeadlineIsUsed(t *testing.T) {
 	require.NotNil(t, client)
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
 	require.False(t, client.Ready())
+	require.False(t, client.SeenReady())
 
 	// The sidecar only starts after the deadline has passed.
 	listener, err := net.Listen("unix", socketPath)
@@ -94,6 +95,10 @@ func TestNewSBOMScannerClient_SidecarReadyAfterDeadlineIsUsed(t *testing.T) {
 	go server.Serve(listener)
 
 	require.Eventually(t, client.Ready, 20*time.Second, 100*time.Millisecond)
+
+	server.Stop()
+	require.False(t, client.Ready())
+	require.True(t, client.SeenReady(), "an outage must not clear the readiness history")
 }
 
 func TestNewSBOMScannerClient_ReadinessWaitEndsWithCtx(t *testing.T) {

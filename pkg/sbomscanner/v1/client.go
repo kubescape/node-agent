@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cenkalti/backoff/v5"
@@ -33,8 +34,9 @@ const (
 )
 
 type sbomScannerClient struct {
-	conn   *grpc.ClientConn
-	client pb.SBOMScannerClient
+	conn      *grpc.ClientConn
+	client    pb.SBOMScannerClient
+	seenReady atomic.Bool
 }
 
 // NewSBOMScannerClient connects to the scanner sidecar over its Unix socket and
@@ -97,6 +99,7 @@ func NewSBOMScannerClient(ctx context.Context, socketPath string, readinessTimeo
 		return c, nil
 	}
 
+	c.seenReady.Store(true)
 	logger.L().Info("SBOM scanner sidecar connected")
 	return c, nil
 }
@@ -215,7 +218,14 @@ func (c *sbomScannerClient) Ready() bool {
 	if err != nil {
 		return false
 	}
+	if resp.Ready {
+		c.seenReady.Store(true)
+	}
 	return resp.Ready
+}
+
+func (c *sbomScannerClient) SeenReady() bool {
+	return c.seenReady.Load()
 }
 
 func (c *sbomScannerClient) Close() error {

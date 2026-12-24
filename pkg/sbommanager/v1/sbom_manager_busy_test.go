@@ -43,8 +43,9 @@ func (b *busyScannerClient) CreateSBOM(_ context.Context, _ sbomscanner.ScanRequ
 func (b *busyScannerClient) ScanHostFilesystem(_ context.Context, _ sbomscanner.HostScanRequest) (*sbomscanner.HostScanResult, error) {
 	return nil, errors.New("host path not exercised by these tests")
 }
-func (b *busyScannerClient) Ready() bool  { return true }
-func (b *busyScannerClient) Close() error { return nil }
+func (b *busyScannerClient) Ready() bool     { return true }
+func (b *busyScannerClient) SeenReady() bool { return true }
+func (b *busyScannerClient) Close() error    { return nil }
 
 func newBusyTestManager(t *testing.T, fake *fakeSbomClient, client sbomscanner.SBOMScannerClient, reporter *recordingFailureReporter) *SbomManager {
 	t.Helper()
