@@ -46,11 +46,13 @@ event buffer is reused.
 A network namespace is in the map when a process in a container created a
 mount namespace there: for a nested container, but also for a sandbox or a
 plain `unshare` of the mount namespace, with no nested container. It stays in
-the map while a task whose mount namespace was created that way still runs,
-and IG's cleanup (`syncNetns`) removes it the second time in a row it finds
-none, so a namespace can stay in the map for a while after its last nested
-container exits. Within a namespace in the map, the filter keeps every packet
-without a socket record, not only those of nested containers.
+the map while a task in any tracked mount namespace, including the outer
+container's original one, still runs there, and IG's cleanup (`syncNetns`)
+removes it the second time in a row it finds none. So the outer container
+alone keeps its network namespace in the map for as long as it runs, also
+after its last nested container exits. Within a namespace in the map, the
+filter keeps every packet without a socket record, not only those of nested
+containers.
 
 A network namespace that is not in the map sends no such packet to
 node-agent. On a node where no container ever created a mount namespace the
