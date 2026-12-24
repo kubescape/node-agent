@@ -17,13 +17,18 @@ import (
 // returns "type path" for each event that this scan adds to the batch.
 func periodicScans(t *testing.T, hostPath string, paths ...HostFimPathConfig) func() []string {
 	t.Helper()
+	return periodicScansWithCache(t, hostPath, 1000, paths...)
+}
+
+func periodicScansWithCache(t *testing.T, hostPath string, cacheSize int, paths ...HostFimPathConfig) func() []string {
+	t.Helper()
 	periodicConfig := DefaultPeriodicConfig()
 	periodicConfig.ScanInterval = time.Hour
 	sensor := NewHostFimSensorPeriodic(hostPath, HostFimConfig{
 		BackendConfig:  HostFimBackendConfig{BackendType: FimBackendPeriodic},
 		PathConfigs:    paths,
 		BatchConfig:    HostFimBatchConfig{MaxBatchSize: 1000, BatchTimeout: time.Hour},
-		DedupConfig:    HostFimDedupConfig{DedupEnabled: true, DedupTimeWindow: time.Hour, MaxCacheSize: 1000},
+		DedupConfig:    HostFimDedupConfig{DedupEnabled: true, DedupTimeWindow: time.Hour, MaxCacheSize: cacheSize},
 		PeriodicConfig: &periodicConfig,
 	}, &exporters.ExporterMock{}).(*HostFimSensorPeriodic)
 	require.NoError(t, sensor.Start())
@@ -94,19 +99,29 @@ func TestPeriodicDeduplicationKeepsDifferentChanges(t *testing.T) {
 		require.NoError(t, os.Chtimes(shadow+".new", written.ModTime(), written.ModTime()))
 		require.NoError(t, os.Rename(shadow+".new", shadow))
 	}
+	owner := []string{"chmod /etc/shadow"}
+	if os.Geteuid() != 0 {
+		owner = []string{} // a new owner needs root
+	}
 	for _, step := range []struct {
 		name   string
 		change func()
 		want   []string
 	}{
 		{"mode", func() { require.NoError(t, os.Chmod(shadow, 0o666)) }, []string{"chmod /etc/shadow"}},
-		{"owner", func() { chownOrSkip(t, shadow) }, []string{"chmod /etc/shadow"}},
+		{"owner", func() {
+			if os.Geteuid() == 0 {
+				require.NoError(t, os.Chown(shadow, 1234, 1234))
+			}
+		}, owner},
 		{"mode back", func() { require.NoError(t, os.Chmod(shadow, 0o600)) }, []string{"chmod /etc/shadow"}},
 		{"the first mode again", func() { require.NoError(t, os.Chmod(shadow, 0o666)) }, []string{"chmod /etc/shadow"}},
 		{"nothing", func() {}, []string{}},
 		{"write", func() { write("bb") }, []string{"change /etc/shadow"}},
 		{"second write in the time window", func() { write("ccc") }, []string{}},
 		{"replaced after a write, same size and time", replace, []string{"change /etc/shadow", "chmod /etc/shadow"}},
+		{"write to the new file", func() { write("dddd") }, []string{"change /etc/shadow"}},
+		{"second write to the new file", func() { write("eeeee") }, []string{}},
 		{"replaced again", replace, []string{"change /etc/shadow"}},
 	} {
 		step.change()
@@ -116,10 +131,22 @@ func TestPeriodicDeduplicationKeepsDifferentChanges(t *testing.T) {
 	}
 }
 
-func chownOrSkip(t *testing.T, path string) {
-	t.Helper()
-	if os.Geteuid() != 0 {
-		t.Skip("a new owner needs root")
+// Many other changes in the time window must not remove a write from the de-duplication cache.
+func TestPeriodicDeduplicationOfWritesWithASmallCache(t *testing.T) {
+	hostPath := t.TempDir()
+	written, other := filepath.Join(hostPath, "written"), filepath.Join(hostPath, "other")
+	require.NoError(t, os.WriteFile(written, []byte("a"), 0o600))
+	require.NoError(t, os.WriteFile(other, nil, 0o600))
+	scan := periodicScansWithCache(t, hostPath, 2, HostFimPathConfig{Path: "/", OnChange: true, OnChmod: true})
+
+	require.NoError(t, os.WriteFile(written, []byte("bb"), 0o600))
+	assert.Equal(t, []string{"change /written"}, scan())
+	for _, mode := range []os.FileMode{0o601, 0o602, 0o603} {
+		require.NoError(t, os.Chmod(other, mode))
+		assert.Equal(t, []string{"chmod /other"}, scan())
 	}
-	require.NoError(t, os.Chown(path, 1234, 1234))
+	require.NoError(t, os.WriteFile(written, []byte("ccc"), 0o600))
+	got := scan()
+	t.Logf("second write after three other changes, cache size 2: %q", got)
+	assert.Empty(t, got)
 }
