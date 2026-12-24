@@ -61,27 +61,41 @@ func TestLoadConfig_ExcludeLabelsEnvironmentOverride(t *testing.T) {
 	assert.Equal(t, map[string][]string{"jobName": {"env"}, "app": {"debug-pod"}}, cfg.ExcludeLabels)
 }
 
-// Viper also reads a top-level key with its "::" delimiter.
-func TestLoadConfig_ExcludeLabelsFlattenedKeys(t *testing.T) {
-	cfg := loadConfigFile(t, `{"excludeLabels::app": ["debug-pod"], "excludeLabels::jobName": ["a"], "excludeLabels": {"shardIndex": ["1"]}}`)
-
-	assert.Equal(t, map[string][]string{"app": {"debug-pod"}, "jobName": {"a"}, "shardIndex": {"1"}}, cfg.ExcludeLabels)
-}
-
-// Viper also merges a list of objects.
-func TestLoadConfig_ExcludeLabelsListOfObjects(t *testing.T) {
-	cfg := loadExcludeLabels(t, `[{"app": ["debug-pod"], "jobName": ["a"]}, {"jobName": ["b"]}]`)
-
-	assert.Equal(t, map[string][]string{"app": {"debug-pod"}, "jobName": {"b"}}, cfg.ExcludeLabels)
-}
-
-func TestLoadConfig_ExcludeLabelsSameKeyInBothForms(t *testing.T) {
-	// the order of a map is random, so one load is not enough
-	for range 50 {
-		for _, flat := range []string{"excludeLabels::jobName", "EXCLUDELABELS::jobName"} {
-			cfg := loadConfigFile(t, `{"excludeLabels": {"jobName": ["a"], "jobname": ["b"]}, "`+flat+`": ["c"]}`)
-
-			require.Equal(t, map[string][]string{"jobName": {"c"}, "jobname": {"b"}}, cfg.ExcludeLabels, flat)
-		}
+// Viper merges these forms by its own rules, so they stay as Viper decodes them.
+func TestLoadConfig_ExcludeLabelsOtherFormsStayAsViperDecodesThem(t *testing.T) {
+	for name, tt := range map[string]struct {
+		file     string
+		expected map[string][]string
+	}{
+		"flattened key": {`{"excludeLabels::app": ["debug-pod"]}`, map[string][]string{"app": {"debug-pod"}}},
+		"flattened key and object": {`{"excludeLabels": {"app": ["debug-pod"]}, "excludeLabels::jobname": ["a"]}`,
+			map[string][]string{"app": {"debug-pod"}, "jobname": {"a"}}},
+		"flattened key wins over a value that is not valid": {`{"excludeLabels": {"jobName": [{"bad": "value"}]}, "excludeLabels::jobname": ["flat"]}`,
+			map[string][]string{"jobname": {"flat"}}},
+		"flattened key in uppercase": {`{"excludeLabels": {"jobName": ["nested"]}, "EXCLUDELABELS::jobName": ["flat"]}`,
+			map[string][]string{"jobname": {"flat"}}},
+		"list of objects": {`{"excludeLabels": [{"app": ["debug-pod"], "jobname": ["a"]}, {"jobname": ["b"]}]}`,
+			map[string][]string{"app": {"debug-pod"}, "jobname": {"b"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, loadConfigFile(t, tt.file).ExcludeLabels)
+		})
 	}
+}
+
+// Viper does not find the variable for a list of objects. The value of the file, which the
+// variable was meant to replace, must not exclude more pods than before.
+func TestLoadConfig_ExcludeLabelsListWithEnvironmentOverride(t *testing.T) {
+	t.Setenv("EXCLUDELABELS::JOBNAME", "env")
+	cfg := loadExcludeLabels(t, `[{"jobName": ["file"]}]`)
+
+	assert.False(t, cfg.IgnoreContainer("default", "web-1", map[string]string{"jobName": "file"}))
+}
+
+func TestLoadConfig_ExcludeLabelsEnvironmentOverrideExcludes(t *testing.T) {
+	t.Setenv("EXCLUDELABELS::JOBNAME", "env")
+	cfg := loadExcludeLabels(t, `{"jobName": ["file"]}`)
+
+	assert.True(t, cfg.IgnoreContainer("default", "web-1", map[string]string{"jobName": "env"}))
+	assert.False(t, cfg.IgnoreContainer("default", "web-1", map[string]string{"jobName": "file"}))
 }

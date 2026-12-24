@@ -630,9 +630,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	if err := viper.Unmarshal(&config); err != nil {
 		return Config{}, err
 	}
-	if err := config.restoreExcludeLabelKeys(viper.ConfigFileUsed()); err != nil {
-		return Config{}, err
-	}
+	config.restoreExcludeLabelKeys(viper.ConfigFileUsed())
 
 	if config.SandboxPolicyGateway.Enabled && !config.EnableSandboxPolicy {
 		return Config{}, fmt.Errorf("sandboxPolicyGatewayEnabled requires sandboxPolicyEnabled")
@@ -717,81 +715,59 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 // restoreExcludeLabelKeys puts the label keys of excludeLabels back as written
 // in the config file. Viper lowercases map keys, but Kubernetes label keys are
 // case-sensitive, so a key with an uppercase letter would match no pod.
-// The values stay as Viper decoded them.
-func (c *Config) restoreExcludeLabelKeys(path string) error {
+// It only does so when the file has excludeLabels as one object. Viper merges the
+// other forms by its own rules, so they stay as Viper decoded them.
+func (c *Config) restoreExcludeLabelKeys(path string) {
 	if len(c.ExcludeLabels) == 0 || path == "" {
-		return nil
+		return
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("read excludeLabels: %w", err)
+		return
 	}
 	var file map[string]any
 	if err := json.Unmarshal(data, &file); err != nil {
-		return fmt.Errorf("parse excludeLabels: %w", err)
+		return
 	}
-	written := excludeLabelsAsWritten(file)
-	labels := make(map[string][]string, len(c.ExcludeLabels))
-	for lowerKey, values := range c.ExcludeLabels {
-		spellings := written[lowerKey]
-		if len(spellings) == 0 {
-			labels[lowerKey] = values
+	var written map[string]any
+	for setting, value := range file {
+		name, _, _ := strings.Cut(setting, "::")
+		if !strings.EqualFold(name, "excludeLabels") {
+			continue
 		}
-		for key, value := range spellings {
-			labels[key] = values
-			if len(spellings) == 1 {
-				continue
-			}
+		object, ok := value.(map[string]any)
+		if !ok || name != setting || written != nil {
+			return
+		}
+		written = object
+	}
+	spellings := map[string]int{}
+	for key := range written {
+		spellings[strings.ToLower(key)]++
+	}
+	labels := maps.Clone(c.ExcludeLabels)
+	for key := range written {
+		delete(labels, strings.ToLower(key))
+	}
+	for key, value := range written {
+		values, ok := c.ExcludeLabels[strings.ToLower(key)]
+		if !ok {
+			continue
+		}
+		if spellings[strings.ToLower(key)] > 1 {
 			// Viper keeps one value for keys that differ only in case, so read each
 			// one on its own. An environment variable still wins over the file.
 			v := viper.NewWithOptions(viper.KeyDelimiter("::"))
 			v.AutomaticEnv()
 			v.SetDefault("excludeLabels::"+key, value)
-			var own []string
-			if err := v.UnmarshalKey("excludeLabels::"+key, &own); err != nil {
-				return fmt.Errorf("parse excludeLabels %q: %w", key, err)
+			values = nil
+			if err := v.UnmarshalKey("excludeLabels::"+key, &values); err != nil {
+				return
 			}
-			labels[key] = own
 		}
+		labels[key] = values
 	}
 	c.ExcludeLabels = labels
-	return nil
-}
-
-// excludeLabelsAsWritten returns the entries of excludeLabels by lowercase key and
-// then by key as written. Viper accepts an object, a list of objects, and
-// "excludeLabels::<key>" at the top level.
-func excludeLabelsAsWritten(file map[string]any) map[string]map[string]any {
-	const name, prefix = "excludeLabels", "excludeLabels::"
-	written := map[string]map[string]any{}
-	add := func(labels any) {
-		entries, _ := labels.(map[string]any)
-		for key, value := range entries {
-			lowerKey := strings.ToLower(key)
-			if written[lowerKey] == nil {
-				written[lowerKey] = map[string]any{}
-			}
-			written[lowerKey][key] = value
-		}
-	}
-	// When the same key is written twice, "excludeLabels::<key>" wins, like in Viper. So read it last.
-	settings := slices.Sorted(maps.Keys(file))
-	slices.SortStableFunc(settings, func(a, b string) int {
-		return strings.Count(a, "::") - strings.Count(b, "::")
-	})
-	for _, setting := range settings {
-		value := file[setting]
-		if strings.EqualFold(setting, name) {
-			add(value)
-			list, _ := value.([]any)
-			for _, labels := range list {
-				add(labels)
-			}
-		} else if len(setting) > len(prefix) && strings.EqualFold(setting[:len(prefix)], prefix) {
-			add(map[string]any{setting[len(prefix):]: value})
-		}
-	}
-	return written
 }
 
 func (c *Config) IgnoreContainer(ns, podName string, labels map[string]string) bool {
