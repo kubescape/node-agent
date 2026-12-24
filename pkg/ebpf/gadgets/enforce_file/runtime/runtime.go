@@ -48,6 +48,7 @@ var Hooks = map[string]int{
 	"path_symlink": 3, "path_unlink": 2, "path_rmdir": 2, "path_link": 3,
 	"path_rename": 5, "task_alloc": 2, "bprm_check_security": 1,
 	"cred_prepare": 3, "cred_alloc_blank": 2, "uring_override_creds": 1,
+	"ptrace_access_check": 2,
 }
 
 // Programs maps each LSM program of the gadget to its hook: the programs of
@@ -78,6 +79,7 @@ var Programs = map[string]string{
 	"ig_file_cred_prepare":     "cred_prepare",
 	"ig_file_cred_alloc_blank": "cred_alloc_blank",
 	"ig_file_uring_creds":      "uring_override_creds",
+	"ig_file_ptrace":           "ptrace_access_check",
 	"ig_file_cred_free":        "cred_free",
 	"rb_chroot":                "path_chroot",
 	"rb_pivotroot":             "sb_pivotroot",

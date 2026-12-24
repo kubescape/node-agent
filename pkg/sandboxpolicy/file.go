@@ -490,9 +490,14 @@ func TranslateFile(spec api.PolicySpec, shared map[string][]string, node FileNod
 		case !hasPaths && !fromImage:
 			paths = []string{"/**"} // an empty target matches every file
 		}
+		// envRead also judges reading another process's memory (/proc/<pid>/mem,
+		// process_vm_readv, ptrace attach). Each except of an envRead rule lifts
+		// its whole target (expandIdentity), so a lifted rule judges neither.
+		otherProcess := identity.OtherProcess[r.Name]
 		plan.Doc.Policy.File.Rules = append(plan.Doc.Policy.File.Rules, filepolicy.Rule{
 			Name: r.Name, Action: string(r.Action), Mode: mode, Origin: r.Origin, Access: access,
-			Paths: sortedUnique(paths), FromImage: fromImage, OtherProcess: identity.OtherProcess[r.Name], Except: sortedUnique(excepts)})
+			Paths: sortedUnique(paths), FromImage: fromImage, OtherProcess: otherProcess,
+			ProcessMemory: otherProcess && len(excepts) == 0, Except: sortedUnique(excepts)})
 	}
 	for _, devices := range runtimeDevices {
 		devices.Name = freeName(devices.Name, names)

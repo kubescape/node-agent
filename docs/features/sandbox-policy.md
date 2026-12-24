@@ -4379,10 +4379,24 @@ rule's own name, action, mode and origin:
 - `path` / `pathClass` becomes a file rule with `access: [read]`;
 - `imds: true` becomes an egress rule on the `imds` destination class;
 - `envRead: true` becomes a file read rule on `/**/environ` with the file
-  gadget's `otherProcess` flag: an open of another process's procfs `environ`
-  file under any proc mount is judged, and a process can still read its own.
-  Other ways to read another process's memory (`/proc/<pid>/mem`,
-  `process_vm_readv`, ptrace) are not part of envRead.
+  gadget's `otherProcess` and `processMemory` flags. The rule judges all four
+  ways to read another process's environment:
+  - an open of another process's procfs `environ` file, under any proc mount;
+  - an open of `/proc/<pid>/mem`;
+  - `process_vm_readv` (and `process_vm_writev`);
+  - ptrace attach and seize (and `pidfd_getfd`).
+
+  The last three are judged at the kernel's ptrace access check in an attach
+  mode (`ptrace_access_check`, every supported kernel, 6.12 and later). A
+  process can still read its own environ and memory. It can also read the
+  memory of a process it started (a descendant through `real_parent`), so a
+  debugger or tracer that starts its program keeps working, while attaching
+  to an unrelated process is judged. The environ of a child is still judged.
+  Reads in read mode only (`ps`, `top`, `/proc/<pid>/stat`, `cmdline`) are
+  not judged. An `except` of an envRead rule lifts its whole target, the
+  memory reads included. Audit records each way as a verdict
+  (hook `file_open` or `ptrace`, the latter with the target's host pid in
+  `TargetPID`) and blocks none.
 
 A missing `file` or `network` section is added with an allow default, which does
 not change the merged result. The paths of identity allow rules are subtracted

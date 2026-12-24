@@ -125,6 +125,9 @@ enum file_hook : __u32 {
 	FILE_HOOK_INODE_SETATTR,
 	FILE_HOOK_INODE_REMOVEXATTR,
 	FILE_HOOK_INODE_REMOVE_ACL,
+	// An attach-mode ptrace access check of another process (its memory:
+	// /proc/<pid>/mem, process_vm_readv, ptrace attach).
+	FILE_HOOK_PTRACE,
 };
 
 enum file_fault_kind : __u32 {
@@ -153,6 +156,9 @@ struct event {
 	// The path that decided, as the container sees it; cut at
 	// FILE_EVENT_PATH - 1 bytes; empty when it could not be resolved.
 	char path[FILE_EVENT_PATH];
+	// FILE_HOOK_PTRACE: the thread group (host pid) whose memory was asked
+	// for; 0 for the other hooks.
+	__u32 target_tgid;
 };
 
 VERDICT_RING(events, struct event, 512 * 1024);
@@ -247,6 +253,8 @@ struct file_eval {
 	// lookup of the call. Last, so the fields above keep their offsets (the
 	// verifier's state pruning of the large hooks depends on them).
 	__u32 storage;
+	// FILE_HOOK_PTRACE: the target thread group.
+	__u32 target_tgid;
 };
 
 /* Scope */
@@ -702,6 +710,7 @@ static __always_inline int file_verdict(enum file_hook hook,
 		ev->hook_raw = hook;
 		ev->access_raw = e->access;
 		ev->from_image = e->from_image;
+		ev->target_tgid = e->target_tgid;
 		bpf_probe_read_kernel_str(ev->path, sizeof(ev->path),
 					  e->x->evpath);
 		// Another task on this CPU wrote its own path meanwhile: the
@@ -780,6 +789,80 @@ int BPF_PROG(ig_file_open, struct file *file, int ret)
 	FILE_JUDGE(&e, file_resolve_path(&file->f_path, e.x, &_start), mask,
 		   props);
 	return file_verdict(FILE_HOOK_FILE_OPEN, &e);
+}
+
+#define FILE_PTRACE_MODE_ATTACH 0x02
+// Parents walked to find the caller among the target's ancestors.
+#define FILE_ANCESTOR_DEPTH 64
+
+struct file_ancestor_ctx {
+	struct task_struct *t;
+	__u32 me;
+	bool found;
+};
+
+static long file_ancestor_step(__u32 i, void *ctx)
+{
+	struct file_ancestor_ctx *c = ctx;
+	// A plain local: BPF_CORE_READ(c->t, ...) would relocate c->t too.
+	struct task_struct *t = c->t;
+	struct task_struct *p = BPF_CORE_READ(t, real_parent);
+
+	if (!p || p == t)
+		return 1;
+	if (BPF_CORE_READ(p, tgid) == c->me) {
+		c->found = true;
+		return 1;
+	}
+	c->t = p;
+	return 0;
+}
+
+// file_descends is true when child descends from the thread group me (its
+// real parent chain, so a tracer is not an ancestor). A chain longer than
+// FILE_ANCESTOR_DEPTH, or a read that fails, is not a descendant: judged.
+static __always_inline bool file_descends(struct task_struct *child, __u32 me)
+{
+	struct file_ancestor_ctx c = { .t = child, .me = me };
+
+	bpf_loop(FILE_ANCESTOR_DEPTH, file_ancestor_step, &c, 0);
+	return c.found;
+}
+
+// The kernel's ptrace access check: an attach mode (PTRACE_MODE_ATTACH) is
+// asked for by an open of /proc/<pid>/mem, by process_vm_readv and
+// process_vm_writev, by ptrace attach and seize, and by pidfd_getfd. The
+// read mode (ps, top, /proc/<pid>/stat, and the environ open, judged at
+// file_open) is not judged here. The kernel never calls the hook for the
+// caller's own thread group; a process the caller started (its descendants,
+// for example strace or gdb running a program) is not judged either. Every
+// other target is judged with the slot's FILE_RULE_PROCESS_MEMORY rules
+// (file_slot.memory), as a read of another process.
+SEC("lsm/ptrace_access_check")
+int BPF_PROG(ig_file_ptrace, struct task_struct *child, unsigned int mode,
+	     int ret)
+{
+	struct file_eval e = {};
+	__u32 me;
+
+	FILE_KEEP_DENY(ret);
+	if (!(mode & FILE_PTRACE_MODE_ATTACH))
+		return 0;
+	if (!file_bound(&e))
+		return file_no_scope(&e);
+	if (!file_armed(&e))
+		return file_no_scope(&e);
+	if (!e.s->memory.rank)
+		return 0;
+	me = e.me >> 32;
+	e.target_tgid = BPF_CORE_READ(child, tgid);
+	if (e.target_tgid == me || file_descends(child, me))
+		return 0;
+	policy_take(&e.m, &e.s->memory, false);
+	e.access = FILE_ACCESS_READ;
+	e.x->evowner = e.me;
+	e.x->evpath[0] = 0;
+	return file_verdict(FILE_HOOK_PTRACE, &e);
 }
 
 SEC("lsm/path_truncate")

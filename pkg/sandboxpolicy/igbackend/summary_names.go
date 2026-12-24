@@ -23,7 +23,7 @@ var (
 		"io_uring_setup", "mknod", "setuid", "setgid", "capset"}
 	fileHookNames = []string{"file_open", "path_truncate", "path_mknod", "path_mkdir", "path_symlink", "path_link",
 		"path_unlink", "path_rmdir", "path_rename", "path_chmod", "path_chown", "inode_setxattr", "inode_set_acl",
-		"root_barrier", "fault", "inode_setattr", "inode_removexattr", "inode_remove_acl"}
+		"root_barrier", "fault", "inode_setattr", "inode_removexattr", "inode_remove_acl", "ptrace"}
 	fileAccessNames = []string{"read", "write", "create", "delete", "rename", "chmod", "move_source", "new_name"}
 	netHookNames    = []string{"socket_connect", "socket_sendmsg", "fault"}
 	capabilityNames = func() map[uint32]string {

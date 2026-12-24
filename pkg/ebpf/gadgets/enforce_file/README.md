@@ -47,6 +47,7 @@ library README).
 | delete | `path_unlink`, `path_rmdir`, `path_rename` (new name that replaces a file; both names of `RENAME_EXCHANGE`) | `bpf_d_path(dir)` + name |
 | rename | `path_rename` (both names), `path_link` (old name) | `bpf_d_path(dir)` + name; link old name: dentry walk |
 | chmod | `path_chmod`, `path_chown`, `inode_setxattr` and `inode_removexattr` (`security.capability`), `inode_set_acl` and `inode_remove_acl` (POSIX ACLs) | `bpf_d_path`; inode hooks: dentry walk |
+| read (`processMemory` rules only) | `ptrace_access_check` in an attach mode (another process's memory, see `processMemory` below) | none: the target process |
 
 - A read-write open judges both kinds; the most limiting verdict wins. A new
   name that replaces a file by rename is judged as rename, write and delete.
@@ -82,7 +83,9 @@ library README).
   `inode_setxattr` hooks, so `inode_setxattr` returns 0 when it allows.
 - A deny of another BPF LSM program on the same hook stays a deny: the
   kernel runs the newest program first and no later program after a nonzero
-  return (kernel test `TestGadgetEarlierBPFDeny`, 6.8 and 6.12). Each `int`
+  return (kernel tests `TestGadgetEarlierBPFDeny`, 6.8 and 6.12, and
+  `TestGadgetProcessMemoryEarlierBPFDeny` for `ptrace_access_check`, 6.12
+  and 6.18). Each `int`
   hook also returns a negative `ret` (the earlier verdict) before it judges.
 - A create is denied at `path_mknod`, before the file exists: a deny at
   `file_open` would leave an empty file. `bpf_d_path` is not allowed in
@@ -195,6 +198,28 @@ another process's environment under any proc mount point (tested on 6.8 and
 6.17). The check runs after the binding lookup, so unbound tasks do not pay
 for it. Such a rule needs no guard, and its rank applies to an unresolved
 path only when the file belongs to another process (`unresolved_other`).
+
+`processMemory: true` (with `otherProcess`, `access: [read]` and no
+`except`) also judges reading another process's memory under the rule, at
+`ptrace_access_check`: the kernel's ptrace access check, which every way to
+read or write another process's memory asks for in an attach mode
+(`PTRACE_MODE_ATTACH`): an open of `/proc/<pid>/mem`, `process_vm_readv` and
+`process_vm_writev`, ptrace attach and seize, and `pidfd_getfd`. The slot
+keeps the most limiting such rule (`file_slot.memory`); the rule's paths and
+the file defaults do not apply to it. Not judged: a check in read mode only
+(`/proc/<pid>/stat`, `cmdline`, `status` and `ls -l /proc/<pid>/fd`, so `ps`
+and `top` work), the caller's own thread group (the kernel allows it before
+the hook), and a target that descends from the caller through `real_parent`
+(at most 64 levels), so a debugger or tracer that starts its program
+(`gdb ./app`, `strace cmd`) keeps working. A process that was reparented, for
+example to a subreaper, is no longer a descendant and is judged.
+`PTRACE_TRACEME` asks the `ptrace_traceme` hook, which this gadget does not
+use. The environ of a child is still another process's file and is judged at
+`file_open` with no descendant exemption. A verdict event has hook `ptrace`,
+access `read`, an empty path and the target's host `target_tgid`. An open of
+`/proc/<pid>/mem` that the gadget denies fails with `EACCES` (procfs maps the
+error), the other ways with `EPERM`. Kernel tests `TestGadgetProcessMemory`
+and `TestGadgetProcessMemoryEarlierBPFDeny` (6.12 and 6.18).
 
 ## Patterns
 

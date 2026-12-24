@@ -27,7 +27,7 @@ const (
 	KernelPathMax     = 4096
 	KernelNameMax     = 255
 
-	KernelSlotSize         = 8704
+	KernelSlotSize         = 8728
 	KernelLiteralKeySize   = 16
 	KernelLiteralValueSize = 32
 
@@ -39,11 +39,12 @@ const (
 	KernelModeAudit   = 1
 	KernelModeEnforce = 2
 
-	RuleFromImage    = 1
-	RuleAnyPath      = 2
-	RuleGuard        = 4
-	RuleNewNameGuard = 8
-	RuleOtherProcess = 16
+	RuleFromImage     = 1
+	RuleAnyPath       = 2
+	RuleGuard         = 4
+	RuleNewNameGuard  = 8
+	RuleOtherProcess  = 16
+	RuleProcessMemory = 32
 
 	// SlotFromImage is set by the owner, not the compiler, when the
 	// kernel's overlay inode layout is the one the program reads.
@@ -152,6 +153,8 @@ type SlotValue struct {
 	Accept   Bits
 	Init     Bits
 	Defaults [KernelAccessKinds]PolicyValue
+	// Memory: the most limiting processMemory rule (rank 0: none).
+	Memory PolicyValue
 	// Bit i: policy i of the slot has an enforce default deny.
 	DenyEnforceDocs [KernelAccessKinds]uint32
 	// Rank for an unresolved path, per access kind and guard.
@@ -494,6 +497,9 @@ func (c *compiler) slot(slot uint32, docs []Document) error {
 			}
 			value.Rules[n] = e
 			n++
+			if e.Flags&RuleProcessMemory != 0 && e.Rank > value.Memory.Rank {
+				value.Memory = PolicyValue{Rank: e.Rank, RuleID: e.RuleID, OriginID: e.OriginID}
+			}
 			anyPath := uint8(0)
 			if e.Flags&RuleAnyPath != 0 {
 				anyPath = 1
@@ -587,7 +593,7 @@ func allowKey(r Rule) (string, error) {
 		norm[i] = p.String()
 	}
 	sort.Strings(norm)
-	return fmt.Sprintf("%d|%v|%v|%q", accessMask(r.Access), r.FromImage, r.OtherProcess, norm), nil
+	return fmt.Sprintf("%d|%v|%v|%v|%q", accessMask(r.Access), r.FromImage, r.OtherProcess, r.ProcessMemory, norm), nil
 }
 
 func (c *compiler) rule(doc int, d Document, r Rule, seg *segments) (RuleEntry, error) {
@@ -607,6 +613,9 @@ func (c *compiler) rule(doc int, d Document, r Rule, seg *segments) (RuleEntry, 
 	}
 	if r.OtherProcess {
 		e.Flags |= RuleOtherProcess
+	}
+	if r.ProcessMemory {
+		e.Flags |= RuleProcessMemory
 	}
 	paths, err := parseAll(r.Paths)
 	if err != nil {
