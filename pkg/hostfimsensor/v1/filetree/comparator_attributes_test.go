@@ -21,9 +21,11 @@ func TestChangesOfAPathThatStays(t *testing.T) {
 		{"group of a file", "shadow", func(_ *testing.T, n *FileNode) { n.Gid++ }, []ChangeType{ChangeTypeChmod}},
 		{"owner and mode of a file", "shadow", func(_ *testing.T, n *FileNode) { n.Uid++; n.Mode ^= 0o022 }, []ChangeType{ChangeTypeChmod}},
 		{"owner and content of a file", "shadow", func(_ *testing.T, n *FileNode) { n.Uid++; n.Size++ }, []ChangeType{ChangeTypeModify}},
+		{"owner and content of a file, same size", "shadow", func(_ *testing.T, n *FileNode) { n.Uid++; n.Mtime = n.Mtime.Add(500 * time.Millisecond) }, []ChangeType{ChangeTypeModify}},
 		{"file replaced by one of the same size and time", "shadow", func(_ *testing.T, n *FileNode) { n.Inode++ }, []ChangeType{ChangeTypeModify}},
 		{"mode of a directory", "cron.d", func(_ *testing.T, n *FileNode) { n.Mode ^= 0o022 }, []ChangeType{ChangeTypeChmod}},
 		{"owner of a directory", "cron.d", func(_ *testing.T, n *FileNode) { n.Uid++ }, []ChangeType{ChangeTypeChmod}},
+		{"directory replaced by one with the same mode and owner", "cron.d", func(_ *testing.T, n *FileNode) { n.Inode++ }, []ChangeType{ChangeTypeModify}},
 		{"time and size of a directory", "cron.d", func(_ *testing.T, n *FileNode) { n.Mtime = n.Mtime.Add(time.Hour); n.Size++ }, nil},
 	}
 	for _, tt := range tests {

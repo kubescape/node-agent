@@ -293,8 +293,12 @@ func (tc *TreeComparator) nodesAreDifferent(oldNode, newNode *FileNode) bool {
 		}
 	}
 
-	// For directories, compare the permissions and the owner only: the rest changes
-	// with the entries, which are compared one by one.
+	// A directory can be replaced by another one with the same name.
+	if oldNode.Inode != newNode.Inode || oldNode.Device != newNode.Device {
+		return true
+	}
+	// Apart from that, compare the permissions and the owner of a directory only: the rest
+	// changes with the entries, which are compared one by one.
 	return attributesAreDifferent(oldNode, newNode)
 }
 
@@ -316,9 +320,8 @@ func (tc *TreeComparator) isChmodChange(oldNode, newNode *FileNode) bool {
 		if oldNode.Size != newNode.Size {
 			return false
 		}
-		// Allow small time differences
-		timeDiff := oldNode.Mtime.Sub(newNode.Mtime)
-		if timeDiff < -time.Second || timeDiff > time.Second {
+		// chmod and chown do not change the modification time, a write does
+		if !oldNode.Mtime.Equal(newNode.Mtime) {
 			return false
 		}
 	}
