@@ -12,10 +12,15 @@ import (
 
 func loadExcludeLabels(t *testing.T, excludeLabels string) Config {
 	t.Helper()
+	return loadConfigFile(t, `{"excludeLabels": `+excludeLabels+`}`)
+}
+
+func loadConfigFile(t *testing.T, content string) Config {
+	t.Helper()
 	viper.Reset()
 	t.Cleanup(viper.Reset)
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"excludeLabels": `+excludeLabels+`}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(content), 0o600))
 	cfg, err := LoadConfig(dir)
 	require.NoError(t, err)
 	return cfg
@@ -54,4 +59,18 @@ func TestLoadConfig_ExcludeLabelsEnvironmentOverride(t *testing.T) {
 	cfg := loadExcludeLabels(t, `{"jobName": ["file"], "app": ["debug-pod"]}`)
 
 	assert.Equal(t, map[string][]string{"jobName": {"env"}, "app": {"debug-pod"}}, cfg.ExcludeLabels)
+}
+
+// Viper also reads a top-level key with its "::" delimiter.
+func TestLoadConfig_ExcludeLabelsFlattenedKeys(t *testing.T) {
+	cfg := loadConfigFile(t, `{"excludeLabels::app": ["debug-pod"], "excludeLabels::jobName": ["a"], "excludeLabels": {"shardIndex": ["1"]}}`)
+
+	assert.Equal(t, map[string][]string{"app": {"debug-pod"}, "jobName": {"a"}, "shardIndex": {"1"}}, cfg.ExcludeLabels)
+}
+
+// Viper also merges a list of objects.
+func TestLoadConfig_ExcludeLabelsListOfObjects(t *testing.T) {
+	cfg := loadExcludeLabels(t, `[{"app": ["debug-pod"], "jobName": ["a"]}, {"jobName": ["b"]}]`)
+
+	assert.Equal(t, map[string][]string{"app": {"debug-pod"}, "jobName": {"b"}}, cfg.ExcludeLabels)
 }
