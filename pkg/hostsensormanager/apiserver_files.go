@@ -77,14 +77,17 @@ func auditPolicyContent(content []byte) ([]byte, error) {
 	if err := yaml.Unmarshal(content, &policy); err != nil || policy.Kind != "Policy" || !strings.HasPrefix(policy.APIVersion, "audit.k8s.io/") {
 		return nil, errors.New("not an audit policy")
 	}
-	// only the first document was checked
+	// only the first document was checked, more documents must be empty
 	documents := yamlv3.NewDecoder(bytes.NewReader(content))
-	var document yamlv3.Node
-	if err := documents.Decode(&document); err != nil {
-		return nil, errors.New("not an audit policy")
-	}
-	if err := documents.Decode(&document); !errors.Is(err, io.EOF) {
-		return nil, errors.New("more than one document in the audit policy file")
+	for i := 0; ; i++ {
+		var document any
+		err := documents.Decode(&document)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil || (i > 0 && document != nil) {
+			return nil, errors.New("more than an audit policy in the file")
+		}
 	}
 	return content, nil
 }

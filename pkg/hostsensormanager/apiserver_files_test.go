@@ -127,9 +127,24 @@ func TestAPIServerFilesOfAnotherKindAreNotCopied(t *testing.T) {
 	}
 }
 
-func TestAuditPolicyWithAnotherDocumentIsLeftOut(t *testing.T) {
-	info := senseAPIServer(t, []string{"--audit-policy-file=/audit.yaml"},
-		map[string]string{"/audit.yaml": testAuditPolicy + "---\napiVersion: v1\nkind: Secret\nstringData:\n  password: marker\n"})
-	require.NotNil(t, info.AuditPolicyFile)
-	require.Empty(t, info.AuditPolicyFile.Content)
+func TestAuditPolicyWithMoreDocuments(t *testing.T) {
+	const secret = "---\napiVersion: v1\nkind: Secret\nstringData:\n  password: marker\n"
+	for _, tt := range []struct {
+		name, content string
+		collected     bool
+	}{
+		{"empty document at the end", testAuditPolicy + "---\n", true},
+		{"another object", testAuditPolicy + secret, false},
+		{"another object after an empty document", testAuditPolicy + "---\n" + secret, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			info := senseAPIServer(t, []string{"--audit-policy-file=/audit.yaml"}, map[string]string{"/audit.yaml": tt.content})
+			require.NotNil(t, info.AuditPolicyFile)
+			if tt.collected {
+				require.Equal(t, tt.content, string(info.AuditPolicyFile.Content))
+			} else {
+				require.Empty(t, info.AuditPolicyFile.Content)
+			}
+		})
+	}
 }
