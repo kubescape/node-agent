@@ -336,7 +336,7 @@ the shared-port upgrade). A host-network
 process that took the free pair and claims a new pod's UID is refused, reported
 once per claimed UID while the refusal lasts, and waits. The check runs inside
 the probe round's deadline, so it never delays the lease renewal past one
-round; when a move is possible the health probes get the first 60% of the round, so an endpoint that
+round; when a move is possible (a healthy standby seen, its directory checked) the health probes get the first 60% of the round, so an endpoint that
 accepts and never answers still leaves the check time. A dump that runs out of
 time, or that the kernel marks interrupted, is a refusal and the next round
 checks again. Down means

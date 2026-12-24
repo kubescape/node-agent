@@ -123,7 +123,7 @@ func (p *handoffProber) Probe(ctx context.Context) Health {
 	cur, _ := p.h.pair(p.active)
 	next := p.h.other(p.active)
 	probeCtx, cancel := ctx, context.CancelFunc(func() {})
-	if p.owns != nil && !(p.returning && p.active == p.h.A.Listener) {
+	if p.owns != nil && !p.noPublish && !p.standbySince.IsZero() && !(p.returning && p.active == p.h.A.Listener) {
 		probeCtx, cancel = probeContext(ctx) // the ownership check may run this round
 	}
 	defer cancel()

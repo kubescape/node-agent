@@ -97,6 +97,9 @@ func (m *Manager) podOwnsPair(ctx context.Context, p PortPair, uid string) error
 	if state == nil {
 		return errors.New("no refresh has listed the gateway pods yet")
 	}
+	if !state.ready {
+		return errors.New("the last refresh did not attach every gateway pod's limit") // a refresh between the checks
+	}
 	path, ok := state.pods[uid]
 	if uid == "" || !ok {
 		return errors.New("no refresh lists that pod")

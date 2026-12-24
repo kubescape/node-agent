@@ -114,6 +114,15 @@ func TestReadDiagDumpDeadline(t *testing.T) {
 	if _, err := readDiagDump(ctx, func([]byte, time.Duration) (int, error) { return 0, errors.New("received") }, 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a cancelled round: %v", err)
 	}
+	// The round ends during the last receive: a complete dump is still refused.
+	ctx, cancel = context.WithCancel(context.Background())
+	done := nlmsg(nlmsgDone, 1, errno(0))
+	if _, err := readDiagDump(ctx, func(buf []byte, _ time.Duration) (int, error) {
+		cancel()
+		return copy(buf, done), nil
+	}, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled during the final receive: %v", err)
+	}
 }
 
 // Without a deadline a receive waits at most maxDiagRecv.

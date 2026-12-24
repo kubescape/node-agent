@@ -90,8 +90,14 @@ func readDiagDump(ctx context.Context, recv func(buf []byte, timeout time.Durati
 			return nil, fmt.Errorf("httpgateway: socket diagnostics: %w", err)
 		}
 		var done bool
-		if out, done, err = parseDiagBatch(buf[:n], seq, out); err != nil || done {
+		if out, done, err = parseDiagBatch(buf[:n], seq, out); err != nil {
 			return out, err
+		}
+		if done {
+			if err := ctx.Err(); err != nil { // the round ended during the last receive
+				return nil, fmt.Errorf("httpgateway: socket diagnostics: %w", err)
+			}
+			return out, nil
 		}
 	}
 }

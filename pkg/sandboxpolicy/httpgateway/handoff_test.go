@@ -895,6 +895,13 @@ func TestHandoffProbesKeepTheRoundWhenOwnershipCannotRun(t *testing.T) {
 			f.p.owns = func(context.Context, PortPair, string) error { return nil }
 			f.p.returning, f.p.active = true, pairA.Listener
 		}},
+		{"directory not checked", func(f *handoffFixture) {
+			f.p.owns = func(context.Context, PortPair, string) error { return nil }
+			f.p.noPublish, f.p.standbySince = true, f.now
+		}},
+		{"no healthy standby yet", func(f *handoffFixture) {
+			f.p.owns = func(context.Context, PortPair, string) error { return nil }
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newHandoffFixture(t)
