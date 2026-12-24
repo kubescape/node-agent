@@ -126,3 +126,10 @@ func TestAPIServerFilesOfAnotherKindAreNotCopied(t *testing.T) {
 		})
 	}
 }
+
+func TestAuditPolicyWithAnotherDocumentIsLeftOut(t *testing.T) {
+	info := senseAPIServer(t, []string{"--audit-policy-file=/audit.yaml"},
+		map[string]string{"/audit.yaml": testAuditPolicy + "---\napiVersion: v1\nkind: Secret\nstringData:\n  password: marker\n"})
+	require.NotNil(t, info.AuditPolicyFile)
+	require.Empty(t, info.AuditPolicyFile.Content)
+}

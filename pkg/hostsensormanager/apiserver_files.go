@@ -1,10 +1,12 @@
 package hostsensormanager
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	securejoin "github.com/cyphar/filepath-securejoin"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	yamlv3 "gopkg.in/yaml.v3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 )
@@ -73,6 +76,15 @@ func auditPolicyContent(content []byte) ([]byte, error) {
 	var policy metav1.TypeMeta
 	if err := yaml.Unmarshal(content, &policy); err != nil || policy.Kind != "Policy" || !strings.HasPrefix(policy.APIVersion, "audit.k8s.io/") {
 		return nil, errors.New("not an audit policy")
+	}
+	// only the first document was checked
+	documents := yamlv3.NewDecoder(bytes.NewReader(content))
+	var document yamlv3.Node
+	if err := documents.Decode(&document); err != nil {
+		return nil, errors.New("not an audit policy")
+	}
+	if err := documents.Decode(&document); !errors.Is(err, io.EOF) {
+		return nil, errors.New("more than one document in the audit policy file")
 	}
 	return content, nil
 }
