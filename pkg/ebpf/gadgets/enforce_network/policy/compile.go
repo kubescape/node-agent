@@ -25,7 +25,7 @@ const (
 	// Policies per slot: a bit mask in struct net_slot.
 	KernelMaxDocs = 32
 
-	KernelSlotSize      = 32
+	KernelSlotSize      = 64
 	KernelPrefixKeySize = 24
 	KernelListSize      = 8 + KernelListLen*16
 
@@ -40,21 +40,34 @@ const (
 	ProtoAny = 0
 	ProtoTCP = 1
 	ProtoUDP = 2
+
+	// KeyListen is the PrefixKey.Slot bit of a listen rule (NET_KEY_LISTEN).
+	KeyListen = 0x80000000
 )
 
 var protos = map[string]uint8{"": ProtoAny, "any": ProtoAny, "tcp": ProtoTCP, "udp": ProtoUDP}
 
 // SlotValue matches struct net_slot.
 type SlotValue struct {
+	// The merged egress default; Mode 0 means the slot is not judged.
 	Rank       uint8
 	_          [3]uint8
 	RuleID     uint32
 	OriginID   uint32
 	Mode       uint32
 	Generation uint64
-	// Bit i: policy i of the slot has an enforce default deny.
+	// Bit i: policy i of the slot has an enforce egress default deny.
 	DenyEnforceDocs uint32
 	_               uint32
+	// The merged listen default (its mode and generation are unused).
+	ListenRank            uint8
+	_                     [3]uint8
+	ListenRuleID          uint32
+	ListenOriginID        uint32
+	_                     uint32
+	_                     uint64
+	ListenDenyEnforceDocs uint32
+	_                     uint32
 }
 
 // PrefixKey matches struct net_prefix_key.
@@ -101,10 +114,12 @@ type Compiled struct {
 	RuleNames []string
 	Origins   []string
 	// DefaultOrigins holds, per slot, the sorted distinct origins of the
-	// documents whose default equals the slot's merged default (a document
-	// without a default origin adds nothing). Events of the default (rule
-	// "default") take their origins from here.
+	// documents whose egress default equals the slot's merged egress
+	// default (a document without a default origin adds nothing). Events of
+	// the egress default (rule "default") take their origins from here.
 	DefaultOrigins [][]string
+	// ListenDefaultOrigins is DefaultOrigins for the listen default.
+	ListenDefaultOrigins [][]string
 }
 
 func rank(action, mode string) uint8 {
@@ -162,7 +177,7 @@ func CompileSlots(slots [][]Document, generation uint64) (Compiled, error) {
 	// find the pool full (buffers in quarantine); it then keeps last-good.
 	perSlot := map[[2]uint32]bool{}
 	for _, e := range c.out.Prefixes {
-		perSlot[[2]uint32{e.Key.Slot, e.List}] = true
+		perSlot[[2]uint32{e.Key.Slot &^ KeyListen, e.List}] = true
 	}
 	if len(perSlot) > KernelMaxLists {
 		return Compiled{}, fmt.Errorf("policies expand to %d rule lists over their slots (max %d)", len(perSlot), KernelMaxLists)
@@ -214,7 +229,7 @@ func (c *compiler) slot(slot uint32, docs []Document) error {
 	if len(docs) == 0 {
 		return fmt.Errorf("no policy")
 	}
-	value := SlotValue{Generation: c.out.Generation, RuleID: 1}
+	value := SlotValue{Generation: c.out.Generation, RuleID: 1, ListenRuleID: 1}
 	var active []Document
 	for _, d := range docs {
 		if err := d.Validate(); err != nil {
@@ -230,56 +245,92 @@ func (c *compiler) slot(slot uint32, docs []Document) error {
 	c.out.Slots = append(c.out.Slots, value)
 	if len(active) == 0 {
 		c.out.DefaultOrigins = append(c.out.DefaultOrigins, nil)
+		c.out.ListenDefaultOrigins = append(c.out.ListenDefaultOrigins, nil)
 		return nil // mode off: the slot is not judged
 	}
+	egress, err := c.direction(slot, active, func(d Document) Section { return d.Policy.Egress })
+	if err != nil {
+		return err
+	}
+	listen, err := c.direction(slot|KeyListen, active, func(d Document) Section {
+		if d.Policy.Listen.Default == "" {
+			return Section{Default: "allow"} // absent: allows, no rules
+		}
+		return d.Policy.Listen
+	})
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	value.Rank, value.DenyEnforceDocs = egress.rank, egress.denyEnforceDocs
+	value.ListenRank, value.ListenDenyEnforceDocs = listen.rank, listen.denyEnforceDocs
+	c.out.DefaultOrigins = append(c.out.DefaultOrigins, egress.origins)
+	c.out.ListenDefaultOrigins = append(c.out.ListenDefaultOrigins, listen.origins)
+	value.Mode = KernelModeAudit
+	if egress.enforce || listen.enforce {
+		value.Mode = KernelModeEnforce
+	}
+	c.out.Slots[slot] = value
+	return nil
+}
 
+// directionResult is the merged default and mode of one direction of a slot.
+type directionResult struct {
+	rank            uint8
+	denyEnforceDocs uint32
+	origins         []string
+	// enforce: the default or a rule of this direction enforces.
+	enforce bool
+}
+
+// direction merges the default of the section sec selects and compiles its
+// rules into prefixes keyed by keySlot (the slot, with KeyListen for listen).
+func (c *compiler) direction(keySlot uint32, active []Document, sec func(Document) Section) (directionResult, error) {
+	var out directionResult
 	defaultMode := func(d Document) string {
-		if d.Policy.Egress.DefaultMode != "" {
-			return d.Policy.Egress.DefaultMode
+		if sec(d).DefaultMode != "" {
+			return sec(d).DefaultMode
 		}
 		return d.Policy.Mode
 	}
 	merged, mode := "allow", "audit"
 	for _, d := range active {
-		if d.Policy.Egress.Default == "deny" {
+		if sec(d).Default == "deny" {
 			merged = "deny"
 		}
 	}
 	for i, d := range active {
-		if d.Policy.Egress.Default != merged {
+		if sec(d).Default != merged {
 			continue
 		}
 		if defaultMode(d) == "enforce" {
 			mode = "enforce"
 			if merged == "deny" {
-				value.DenyEnforceDocs |= 1 << i
+				out.denyEnforceDocs |= 1 << i
 			}
 		}
 	}
-	value.Rank = rank(merged, mode)
+	out.rank = rank(merged, mode)
 	// The documents that agree with the merged default contribute their
 	// default origin; an explicit "" is kept, a missing one adds nothing.
 	origins := map[string]bool{}
 	for _, d := range active {
-		if d.Policy.Egress.Default == merged && d.Policy.Egress.DefaultOrigin != nil {
-			origins[*d.Policy.Egress.DefaultOrigin] = true
+		if sec(d).Default == merged && sec(d).DefaultOrigin != nil {
+			origins[*sec(d).DefaultOrigin] = true
 		}
 	}
-	var slotOrigins []string
 	for o := range origins {
-		slotOrigins = append(slotOrigins, o)
+		out.origins = append(out.origins, o)
 	}
-	sort.Strings(slotOrigins)
-	c.out.DefaultOrigins = append(c.out.DefaultOrigins, slotOrigins)
+	sort.Strings(out.origins)
 
 	var rules []compiledRule
 	set := map[prefix]bool{}
 	needRoot := false
 	for i, d := range active {
-		for _, r := range d.Policy.Egress.Rules {
+		for _, r := range sec(d).Rules {
 			cr, err := c.rule(i, d, r)
 			if err != nil {
-				return fmt.Errorf("rule %q: %w", r.Name, err)
+				return out, fmt.Errorf("rule %q: %w", r.Name, err)
 			}
 			for _, p := range append(append([]prefix(nil), cr.cidrs...), cr.excepts...) {
 				set[p] = true
@@ -289,7 +340,7 @@ func (c *compiler) slot(slot uint32, docs []Document) error {
 		}
 	}
 	// An IPv6 prefix that spans ::ffff:0:0/96 must not reach IPv4
-	// destinations: the IPv4 root entry holds the IPv4 rules only.
+	// addresses: the IPv4 root entry holds the IPv4 rules only.
 	if needRoot {
 		set[mappedRoot] = true
 	}
@@ -311,7 +362,7 @@ func (c *compiler) slot(slot uint32, docs []Document) error {
 				continue
 			}
 			if int(list.Len)+len(r.entries) > KernelListLen {
-				return fmt.Errorf("prefix %s is covered by more than %d rule entries (one per rule and port range)", p, KernelListLen)
+				return out, fmt.Errorf("prefix %s is covered by more than %d rule entries (one per rule and port range)", p, KernelListLen)
 			}
 			copy(list.Rules[list.Len:], r.entries)
 			list.Len += uint32(len(r.entries))
@@ -327,14 +378,10 @@ func (c *compiler) slot(slot uint32, docs []Document) error {
 			c.listIDs[list] = id
 			c.out.Lists = append(c.out.Lists, list)
 		}
-		c.out.Prefixes = append(c.out.Prefixes, PrefixEntry{Key: PrefixKey{PrefixLen: 32 + uint32(p.bits), Slot: slot, Addr: p.addr}, List: id})
+		c.out.Prefixes = append(c.out.Prefixes, PrefixEntry{Key: PrefixKey{PrefixLen: 32 + uint32(p.bits), Slot: keySlot, Addr: p.addr}, List: id})
 	}
-	value.Mode = KernelModeAudit
-	if mode == "enforce" {
-		value.Mode = KernelModeEnforce
-	}
-	c.out.Slots[slot] = value
-	return nil
+	out.enforce = mode == "enforce"
+	return out, nil
 }
 
 func (c *compiler) rule(doc int, d Document, r Rule) (compiledRule, error) {

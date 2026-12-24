@@ -27,7 +27,7 @@ import (
 const (
 	// MapPrefix is SANDBOX_SECTION of ../program.bpf.c: the prefix of the
 	// section's pinned maps.
-	MapPrefix    = "sbx1_net_"
+	MapPrefix    = "sbx2_net_"
 	operatorName = "enforce-network"
 	annotation   = "annotations.enforce-network"
 	configKey    = "enforce-network/config"
@@ -35,11 +35,14 @@ const (
 )
 
 // Programs maps each LSM program of ../program.bpf.c to its hook: the
-// expected live links (both hooks; one alone is never Ready) and the hook an
+// expected live links (every hook; a subset is never Ready) and the hook an
 // attach error names.
 var Programs = map[string]string{
 	"ig_net_connect": "socket_connect",
 	"ig_net_sendmsg": "socket_sendmsg",
+	"ig_net_bind":    "socket_bind",
+	"ig_net_listen":  "socket_listen",
+	"ig_net_accept":  "socket_accept",
 }
 
 type ContainerIdentity = enforcement.ContainerIdentity
@@ -47,7 +50,7 @@ type ContainerIdentity = enforcement.ContainerIdentity
 // Hooks lists the int LSM hooks of the gadget with their argument count
 // (without `ret`). Each program reads the previous verdict, `ret`, right after
 // them, so the counts must match the running kernel.
-var Hooks = map[string]int{"socket_connect": 3, "socket_sendmsg": 3}
+var Hooks = map[string]int{"socket_connect": 3, "socket_sendmsg": 3, "socket_bind": 3, "socket_listen": 2, "socket_accept": 2}
 
 // checkKernel refuses a kernel whose hook signatures differ from Hooks
 // (replaced in tests).
@@ -107,7 +110,7 @@ func validateConfig(config Config) error {
 		}
 	}
 	for _, e := range p.Prefixes {
-		if int(e.Key.Slot) >= len(p.Slots) || int(e.List) >= len(p.Lists) || e.Key.PrefixLen < 32 || e.Key.PrefixLen > 32+128 {
+		if int(e.Key.Slot&^netpolicy.KeyListen) >= len(p.Slots) || int(e.List) >= len(p.Lists) || e.Key.PrefixLen < 32 || e.Key.PrefixLen > 32+128 {
 			return fmt.Errorf("invalid prefix entry for slot %d", e.Key.Slot)
 		}
 	}
@@ -147,7 +150,8 @@ func splitSlots(p netpolicy.Compiled) []slotPolicy {
 		local[i] = map[uint32]uint32{}
 	}
 	for _, e := range p.Prefixes {
-		sp, ids := &out[e.Key.Slot], local[e.Key.Slot]
+		slot := e.Key.Slot &^ netpolicy.KeyListen
+		sp, ids := &out[slot], local[slot]
 		id, ok := ids[e.List]
 		if !ok {
 			id = uint32(len(sp.lists))
@@ -256,7 +260,7 @@ func storagePrefixes(maps map[string]enforcement.Map, storage uint32) ([]netpoli
 	)
 	it := m.Iterate()
 	for it.Next(&key, &list) {
-		if key.Slot != storage {
+		if key.Slot&^netpolicy.KeyListen != storage {
 			continue
 		}
 		keys = append(keys, key)
@@ -303,10 +307,11 @@ func (i *instance) occupied(maps map[string]enforcement.Map) (map[uint32]bool, e
 	)
 	pit := prefixes.Iterate()
 	for pit.Next(&key, &list) {
-		out[key.Slot] = true
-		if !seen[[2]uint32{key.Slot, list}] {
-			seen[[2]uint32{key.Slot, list}] = true
-			lists[key.Slot] = append(lists[key.Slot], list)
+		storage := key.Slot &^ netpolicy.KeyListen
+		out[storage] = true
+		if !seen[[2]uint32{storage, list}] {
+			seen[[2]uint32{storage, list}] = true
+			lists[storage] = append(lists[storage], list)
 		}
 	}
 	if err := pit.Err(); err != nil {
@@ -382,7 +387,7 @@ func (i *instance) publication(slot uint32, policy slotPolicy) enforcement.Publi
 			}
 			for _, e := range sp.prefixes {
 				key := e.Key
-				key.Slot = storage
+				key.Slot = storage | e.Key.Slot&netpolicy.KeyListen
 				if err := prefixes.Put(key, ids[e.List]); err != nil {
 					return fmt.Errorf("writing prefix: %w", err)
 				}
@@ -400,7 +405,7 @@ func (i *instance) publication(slot uint32, policy slotPolicy) enforcement.Publi
 			errs := []error{maps["net_slots"].Put(storage, netpolicy.SlotValue{})}
 			for _, e := range sp.prefixes {
 				key := e.Key
-				key.Slot = storage
+				key.Slot = storage | e.Key.Slot&netpolicy.KeyListen
 				if err := maps["net_prefix"].Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 					errs = append(errs, err)
 				}

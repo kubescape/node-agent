@@ -286,7 +286,7 @@ statistics, runs a child, and requires the run count of each program to rise.
 The child is node-agent itself
 (`/proc/self/exe __sandbox-section-canary <hooks> <dir>`), which exits in
 `init` after one harmless call per hook (`igbackend/canary_child_linux.go`):
-AF_UNIX `connect` and `sendmsg`; file calls in a temporary directory that
+AF_UNIX `connect`, `sendmsg`, and `bind`, `listen` and a non-blocking `accept` on an abstract socket; file calls in a temporary directory that
 node-agent makes and removes; the root barrier's no-op mount probes; its own
 keyring, IDs and capabilities; an exec of a missing path. Only the run counts
 decide. One exception: a hook that did not run, and whose every call was
@@ -2595,7 +2595,7 @@ switch after a hold does not judge them again (see
 The node gadgets of the privilege, network and file sections keep enforcing when
 node-agent exits (clean shutdown, SIGKILL or OOM). Each section runs one
 long-lived instance per node on one shared state: its maps are pinned by name
-with a versioned prefix (`sbx1_priv_`, `sbx1_net_`, `sbx1_file_`). node-agent's
+with a versioned prefix (`sbx1_priv_`, `sbx2_net_`, `sbx1_file_`). node-agent's
 `/sys/fs/bpf` is private to its container, so each node owner also pins the
 state maps and the program links of its run under the host bpffs
 (`/sys/fs/bpf/kubescape-sandbox/<section>/<run>/`, reached through the host root
@@ -2745,7 +2745,8 @@ only over-enforces; fix the policy to let them go.
   hook). A new instance refused with `E2BIG` is a typed `AttachCapacity`
   NotReady with backoff; it never drops the adopted state.
 - **Cleanup.** With the feature off, or a section image unset, node-agent
-  removes the pinned sets (and the section's `sbx1_*` state map pins) at
+  removes the pinned sets (and the section's `sbx1_priv_*`, `sbx2_net_*` or
+  `sbx1_file_*` state map pins) at
   start. A section whose image is set but which is unavailable (a failed host
   check) keeps its pinned sets: their links may still enforce, and its status
   says they are kept. At shutdown, node-agent removes them when its DaemonSet
@@ -2826,7 +2827,7 @@ only over-enforces; fix the policy to let them go.
     node-agent runs on the node, remove them as root on the node:
     `rm -r /sys/fs/bpf/kubescape-sandbox/privilege
     /sys/fs/bpf/kubescape-sandbox/network /sys/fs/bpf/kubescape-sandbox/file`,
-    and any `sbx1_priv_*`, `sbx1_net_*` or `sbx1_file_*` pins in
+    and any `sbx1_priv_*`, `sbx1_net_*`, `sbx2_net_*` or `sbx1_file_*` pins in
     `/sys/fs/bpf` (break-glass step 5). Remove whole directories: removing
     only some pins leaves links attached.
   - **Registration.** The start gate registers with NRI only while
@@ -3988,7 +3989,8 @@ None of the following turns enforcement off:
   pinned until a reboot; a dormant agent proves it retired and reports
   `ExecFenceRetired` with `Ready` kept, not `ExecFenceOrphaned`.
 - **Starting node-agent with `sandboxPolicy` disabled.** It removes
-  `kubescape-sandbox` and its `sbx1_*` state map pins (with the start gate
+  `kubescape-sandbox` and its `sbx1_priv_*`, `sbx2_net_*` and `sbx1_file_*`
+  state map pins (with the start gate
   built, only the gateway redirect's pins; the section sets stay), but never
   the fence under `/sys/fs/bpf/kubescape/`.
 - **Removing only some pins, or renaming a pin directory.** The links stay
@@ -4085,7 +4087,7 @@ node-agent kept off:
    (`ExecFenceUnavailable`) until a reboot. Do not remove that marker to get
    around it.
 5. Remove the section sets with `rm -r /sys/fs/bpf/kubescape-sandbox`. Also
-   remove any `sbx1_*` pins if present: node-agent creates them in its own
+   remove any `sbx1_*` and `sbx2_*` pins if present: node-agent creates them in its own
    container's `/sys/fs/bpf`, which is the host bpffs only when that is what
    is mounted there.
 6. Delete this node's status objects (below). This step is mandatory.
@@ -4338,6 +4340,15 @@ are in `PrivilegeTarget`, `NetworkTarget` and `FileTarget`. None of them
 implements an observation interface: a denied connect is not a connection.
 
 - The gadgets report denies only (enforced, or audit with `WouldDeny`).
+- The network section judges egress (`socket_connect`, `socket_sendmsg`: the
+  destination) and listen (`socket_bind` for UDP on a chosen port,
+  `socket_listen`, and `socket_accept` on the listening socket: the local
+  address and port, never the peer). A CRD rule with `direction: listen` and
+  the `listen` default are enforced in enforce mode and recorded in audit
+  mode, so they make the policy neither NotReady nor NotEnforced. In a
+  network verdict of a listen hook, `NetworkTarget.Addr` and `Port` are the
+  local address and port. The limits are in the network gadget's README
+  (`pkg/ebpf/gadgets/enforce_network/README.md`, Known limits).
 - A privilege rule with the flag `CLONE_NEWNS`, deny or allow, also covers the
   empty mount namespace of Linux 7.1: `UNSHARE_EMPTY_MNTNS` in `unshare` and
   `CLONE_EMPTY_MNTNS` in `clone3`. The event shows `CLONE_NEWNS`.

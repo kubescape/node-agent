@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright 2026 The Kubescape Authors
 
-// enforce_network: enforce an egress network policy (CIDRs, ports, protocol)
-// for a set of containers with BPF LSM programs (socket_connect and
-// socket_sendmsg). The decision and the maps are in network_policy.h.
+// enforce_network: enforce a network policy (CIDRs, ports, protocol) for a set
+// of containers with BPF LSM programs: egress at socket_connect and
+// socket_sendmsg (the destination), listen at socket_listen, socket_accept
+// (TCP and other stream sockets) and socket_bind (UDP, an explicit port), on
+// the local address. The decision and the maps are in network_policy.h.
 //
 // Notes:
 // - Every task in a bound cgroup is judged; there is no arming. Container
@@ -12,7 +14,10 @@
 // - The address is parsed by its sa_family, not by the socket family: an
 //   AF_INET6 UDP socket accepts a sockaddr_in, and an AF_INET socket sends to
 //   a sockaddr_in whose family is AF_UNSPEC.
-// - A deny returns -EPERM before the connect or send happens.
+// - A deny returns -EPERM before the connect, send, bind, listen or accept
+//   happens.
+// - Listen judges the local address and port, never the peer: the peer of an
+//   accept is not known when socket_accept runs.
 
 #include <vmlinux.h>
 #include <bpf/bpf_core_read.h>
@@ -28,7 +33,7 @@
 #define BINDINGS_CGROUP_DEPTH 32
 
 // Prefix of the section's pinned maps (../common/pin.h).
-#define SANDBOX_SECTION sbx1_net_
+#define SANDBOX_SECTION sbx2_net_
 
 #include "../common/bindings.h"
 #include "../common/verdict.h"
@@ -51,6 +56,10 @@ enum net_hook : __u32 {
 	// An operational fault: a bound slot with no policy, or a task outside
 	// a Strict exact scope (dst is empty).
 	NET_HOOK_FAULT,
+	// Listen: dst is the local address and port.
+	NET_HOOK_SOCKET_BIND,
+	NET_HOOK_SOCKET_LISTEN,
+	NET_HOOK_SOCKET_ACCEPT,
 };
 
 struct event {
@@ -65,7 +74,9 @@ struct event {
 	__u32 slot;
 	char comm[16];
 	enum net_hook hook_raw;
-	// Destination; an IPv4-mapped IPv6 address is reported as IPv4.
+	// The judged address: the destination of an egress hook, the local
+	// address of a listen hook. An IPv4-mapped IPv6 address is reported as
+	// IPv4.
 	struct gadget_l4endpoint_t dst;
 };
 
@@ -306,9 +317,98 @@ static __always_inline int net_judge(enum net_hook hook, struct socket *sock,
 	if (parsed == 0)
 		return 0;
 	if (parsed > 0)
-		net_decide(storage, s, d.addr, d.port, net_proto_of(ipproto), &m);
+		net_decide(storage, s, NET_DIR_EGRESS, d.addr, d.port,
+			   net_proto_of(ipproto), &m);
 	else
 		policy_take(&m, &s->def, true);
+	return net_verdict(hook, s, cgid, slot, ipproto, &d, &m);
+}
+
+// net_local reads the local address and port of sk into d. Returns 1 when d
+// holds them, -1 when a read fails. An unbound socket is the unspecified
+// address with port 0.
+static __always_inline int net_local(struct sock *sk, __u16 skfam,
+				     struct net_dst *d)
+{
+	__u32 v4 = 0;
+
+	if (skfam == AF_INET) {
+		if (BPF_CORE_READ_INTO(&v4, sk, __sk_common.skc_rcv_saddr))
+			return -1;
+		__builtin_memcpy(d->addr + 12, &v4, 4);
+		d->addr[10] = 0xff;
+		d->addr[11] = 0xff;
+	} else if (BPF_CORE_READ_INTO(&d->addr, sk,
+				      __sk_common.skc_v6_rcv_saddr)) {
+		return -1;
+	}
+	if (BPF_CORE_READ_INTO(&d->port, sk, __sk_common.skc_num))
+		return -1;
+	return 1;
+}
+
+// net_judge_listen is the common body of the listen hooks. sa is the kernel
+// copy of the bind address (socket_bind), or NULL to judge the socket's local
+// address (socket_listen and socket_accept).
+static __always_inline int net_judge_listen(enum net_hook hook,
+					    struct socket *sock,
+					    const void *sa, int len)
+{
+	struct policy_match m = {};
+	const struct net_slot *s;
+	struct net_dst d = {};
+	__u64 cgid = 0;
+	__u32 slot = 0, storage = 0;
+	struct sock *sk;
+	__u16 skfam, ipproto;
+	bool fault;
+	int parsed = -1;
+
+	sk = BPF_CORE_READ(sock, sk);
+	skfam = BPF_CORE_READ(sk, __sk_common.skc_family);
+	if (skfam != AF_INET && skfam != AF_INET6)
+		return 0;
+	ipproto = BPF_CORE_READ(sk, sk_protocol);
+	if (sa) {
+		// A bind serves only UDP, and only on a chosen port: TCP serves
+		// at listen, and a bind to port 0 (a client's ephemeral port) is
+		// not judged. An AF_INET socket binds AF_UNSPEC as AF_INET
+		// (inet_bind, with the any address); an AF_INET6 socket refuses
+		// it (inet6_bind), so it is not judged.
+		if (net_proto_of(ipproto) != NET_PROTO_UDP)
+			return 0;
+		parsed = net_parse(sa, len, skfam, true, false, &d);
+		if (parsed == 0 || (parsed > 0 && d.port == 0))
+			return 0;
+	}
+	s = net_bound(&cgid, &slot, &storage, &fault);
+	if (!s) {
+		volatile int result = 0;
+
+		if (fault)
+			result = -EPERM;
+		return result;
+	}
+	if (!sa && net_local(sk, skfam, &d) < 0) {
+		// The local address cannot be read: not decided. A Strict slot
+		// (enforce) denies, an Audit slot allows; both report a fault.
+		bool strict = s->def.mode == POLICY_MODE_ENFORCE;
+
+		verdict_count(VERDICT_COUNT_SECTION_ERROR);
+		if (strict)
+			net_slot_fault(slot);
+		else
+			net_slot_unevaluated(slot);
+		net_fault_report(cgid, slot, s->def.generation, strict);
+		return strict ? -EPERM : 0;
+	}
+	if (!sa)
+		parsed = 1;
+	if (parsed > 0)
+		net_decide(storage, s, NET_DIR_LISTEN, d.addr, d.port,
+			   net_proto_of(ipproto), &m);
+	else
+		policy_take(&m, &s->listen, true);
 	return net_verdict(hook, s, cgid, slot, ipproto, &d, &m);
 }
 
@@ -316,8 +416,9 @@ static __always_inline int net_judge(enum net_hook hook, struct socket *sock,
 // nonzero verdict is returned as is, so this program never replaces a deny.
 // (The kernel trampoline already skips the next programs after a nonzero
 // verdict; the check does not depend on that.) ret is read by position:
-// socket_connect and socket_sendmsg have had the same three arguments since
-// BPF LSM was added in Linux 5.7.
+// socket_connect, socket_sendmsg and socket_bind have had three arguments,
+// socket_listen and socket_accept two, since BPF LSM was added in Linux 5.7
+// (runtime.Hooks; the loader checks the counts against the kernel BTF).
 SEC("lsm/socket_connect")
 int BPF_PROG(ig_net_connect, struct socket *sock, struct sockaddr *address,
 	     int addrlen, int ret)
@@ -339,4 +440,29 @@ int BPF_PROG(ig_net_sendmsg, struct socket *sock, struct msghdr *msg, int size,
 			 BPF_CORE_READ(msg, msg_name),
 			 BPF_CORE_READ(msg, msg_namelen), true,
 			 BPF_CORE_READ(msg, msg_flags));
+}
+
+SEC("lsm/socket_bind")
+int BPF_PROG(ig_net_bind, struct socket *sock, struct sockaddr *address,
+	     int addrlen, int ret)
+{
+	if (ret) return ret;
+	return net_judge_listen(NET_HOOK_SOCKET_BIND, sock, address, addrlen);
+}
+
+SEC("lsm/socket_listen")
+int BPF_PROG(ig_net_listen, struct socket *sock, int backlog, int ret)
+{
+	if (ret) return ret;
+	return net_judge_listen(NET_HOOK_SOCKET_LISTEN, sock, NULL, 0);
+}
+
+// Judges the listening socket before each accept, so a listener made before
+// the policy (or before a change to deny) stops accepting.
+SEC("lsm/socket_accept")
+int BPF_PROG(ig_net_accept, struct socket *sock, struct socket *newsock,
+	     int ret)
+{
+	if (ret) return ret;
+	return net_judge_listen(NET_HOOK_SOCKET_ACCEPT, sock, NULL, 0);
 }
