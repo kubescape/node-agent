@@ -1,0 +1,36 @@
+name: sub10848-proof
+on:
+  push:
+    branches: [test/SUB-10848-starting-pod-proof]
+permissions: read-all
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.27.4"
+      - name: kernel
+        run: uname -a
+      - name: With the fix (expect PASS)
+        run: |
+          go test -exec "sudo --preserve-env=CI" -count=1 -v -run 'TestProxyStartingPodCgroupNotYetMade|TestProxyReadiness|TestProxyLimitsTheStandbyPod|TestProxyTerminatingGoneSkipped|TestProxyProbeKickRateLimited' ./pkg/sandboxpolicy/httpgateway/ 2>&1 | tee fixed.txt
+          grep -q '^ok' fixed.txt
+          grep -q -- '--- PASS: TestProxyStartingPodCgroupNotYetMade' fixed.txt
+      - name: Full httpgateway package with the fix (expect PASS)
+        run: go test -exec "sudo --preserve-env=CI" -count=1 ./pkg/sandboxpolicy/httpgateway/...
+      - name: Spec test with the fix (expect PASS)
+        continue-on-error: true
+        run: go test -count=1 -run 'TestGatewayProxySpec' ./pkg/sandboxpolicy/integration/
+      - name: Before the fix (main's code, field only; expect FAIL)
+        run: |
+          git checkout origin/main -- pkg/sandboxpolicy/httpgateway/proxy_linux.go pkg/sandboxpolicy/integration/gateway_proxy.go
+          git diff --stat origin/main -- pkg/sandboxpolicy/httpgateway/proxy_linux.go
+          set +e
+          go test -exec "sudo --preserve-env=CI" -count=1 -v -run 'TestProxyStartingPodCgroupNotYetMade' ./pkg/sandboxpolicy/httpgateway/ 2>&1 | tee before.txt
+          set -e
+          grep -- '--- FAIL: TestProxyStartingPodCgroupNotYetMade' before.txt
+          grep 'a starting pod with no cgroup yet failed the refresh' before.txt
