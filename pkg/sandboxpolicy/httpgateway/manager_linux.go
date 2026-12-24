@@ -63,6 +63,9 @@ type ManagerOptions struct {
 	DNSAnswers *dnscache.Hook
 	// Proxy returns the gateway pods' cgroups and limit (nil: none); the gate is unhealthy until they are attached.
 	Proxy func(context.Context) (ProxySpec, error)
+	// HostNetNS is the network namespace the gateway pods listen in ("": node-agent's own). With Proxy, the handoff
+	// checks there that the standby pair's sockets are the claimed pod's.
+	HostNetNS string
 	// NetNSLinks keeps the gateway's per-pod-IP netns links (nil: off): written before a pod is bound, removed after it is unbound.
 	NetNSLinks *NetNSLinks
 	// RefreshInterval is the longest time between two reconciles (0: 5 s).
@@ -285,12 +288,17 @@ func (m *Manager) handoffProber(ctx context.Context) *handoffProber {
 	for _, p := range []PortPair{o.Handoff.A, o.Handoff.B} {
 		probers[p] = HTTPProber{Base: "http://" + netip.AddrPortFrom(o.Gateway.Addr(), p.Health).String(), Client: client}
 	}
+	var owns func(context.Context, PortPair, string) error
+	if o.Proxy != nil {
+		owns = m.podOwnsPair
+	}
 	return &handoffProber{
 		h: o.Handoff, probe: func(p PortPair) Prober { return probers[p] },
 		set: func(port, health, drain uint16) error {
 			return m.redirect.SetGatewayDraining(netip.AddrPortFrom(o.Gateway.Addr(), port), o.Gateway6, health, drain)
 		},
 		limited:    func(standby Health) bool { return o.Proxy == nil || m.proxyLimitsPod(ctx, standby.PodUID) },
+		owns:       owns,
 		returning:  m.returning,
 		noPublish:  m.markerUnsafe,
 		recheck:    func() error { return secureMarkerDir(filepath.Dir(o.Handoff.ActiveFile), o.Handoff.OwnDir) },
