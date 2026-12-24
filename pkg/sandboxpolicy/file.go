@@ -182,6 +182,10 @@ type FileNode struct {
 	// FromImageUnavailable says why the file gadget cannot judge fromImage
 	// on this node's kernel; empty when it can.
 	FromImageUnavailable string
+	// ProcessMemoryUnavailable says why the file gadget cannot judge the
+	// memory reads of an envRead rule (processMemory) on this node's kernel;
+	// empty when it can.
+	ProcessMemoryUnavailable string
 }
 
 // aliasKind selects the aliases pathAliases adds to a rule's globs.
@@ -475,6 +479,15 @@ func TranslateFile(spec api.PolicySpec, shared map[string][]string, node FileNod
 				continue
 			}
 			excepts = append(excepts, lifted...)
+		}
+		// The memory reads of an envRead rule need the gadget's
+		// ptrace_access_check program; the environ opens are judged anyway.
+		if identity.OtherProcess[r.Name] && len(excepts) == 0 && node.ProcessMemoryUnavailable != "" {
+			notEnforced("envRead memory access (/proc/<pid>/mem, process_vm_readv, ptrace attach) is not judged on this node: " + node.ProcessMemoryUnavailable)
+			if enforceDeny {
+				reasons = append(reasons, "envread-memory-unavailable")
+				notEnforceableDeny()
+			}
 		}
 		if len(reasons) > 0 {
 			report.Degraded = append(report.Degraded, api.DegradedRule{Rule: r.Name, Requested: requested, Effective: effective, Reason: strings.Join(sortedUnique(reasons), ",")})

@@ -379,6 +379,34 @@ func TestExpandIdentityEnvRead(t *testing.T) {
 	if r := fileRuleByName(plan, "env-allow"); r == nil || r.Action != "allow" || !r.OtherProcess || !r.ProcessMemory {
 		t.Fatalf("allow %+v", r)
 	}
+	if plan.Report.NotReady != "" || len(plan.Report.Degraded) != 0 {
+		t.Fatalf("report on a node that judges memory reads: %+v", plan.Report)
+	}
+	// A node whose kernel cannot judge the memory reads: the enforce deny is
+	// degraded and not ready, an audit deny and an allow only noted; the
+	// lifted rule judges no memory read, so it reports nothing.
+	auditDeny := identityRule("env-audit", api.ActionDeny, api.IdentityTarget{EnvRead: &yes})
+	auditDeny.Mode = api.RuleAudit
+	spec.Identity.Rules = append(spec.Identity.Rules, auditDeny)
+	out, report = expand(t, spec)
+	gap, err := TranslateFile(out, nil, FileNode{ProcessMemoryUnavailable: "LSM hook ptrace_access_check has 3 arguments"},
+		IdentityFileRules{OtherProcess: report.OtherProcess, Provisioned: report.Provisioned})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gap.Report.NotReady != "NotEnforceable" || len(gap.Report.Degraded) != 1 || gap.Report.Degraded[0].Rule != "env" ||
+		gap.Report.Degraded[0].Reason != "envread-memory-unavailable" || gap.Report.Degraded[0].Effective != "enforce" {
+		t.Fatalf("report on a node that cannot judge memory reads: %+v", gap.Report)
+	}
+	var noted []string
+	for _, n := range gap.Report.NotEnforced {
+		if strings.Contains(n, "envRead memory access") && strings.Contains(n, "ptrace_access_check has 3 arguments") {
+			noted = append(noted, strings.Fields(n)[1])
+		}
+	}
+	if !reflect.DeepEqual(noted, []string{"env:", "env-allow:", "env-audit:"}) {
+		t.Fatalf("not enforced %q", gap.Report.NotEnforced)
+	}
 	// The flag stays on the envRead rules only.
 	for _, r := range plan.Doc.Policy.File.Rules {
 		if r.OtherProcess != report.OtherProcess[r.Name] {

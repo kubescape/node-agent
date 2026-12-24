@@ -4384,19 +4384,26 @@ rule's own name, action, mode and origin:
   - an open of another process's procfs `environ` file, under any proc mount;
   - an open of `/proc/<pid>/mem`;
   - `process_vm_readv` (and `process_vm_writev`);
-  - ptrace attach and seize (and `pidfd_getfd`).
+  - ptrace attach and seize.
 
-  The last three are judged at the kernel's ptrace access check in an attach
-  mode (`ptrace_access_check`, every supported kernel, 6.12 and later). A
-  process can still read its own environ and memory. It can also read the
-  memory of a process it started (a descendant through `real_parent`), so a
-  debugger or tracer that starts its program keeps working, while attaching
-  to an unrelated process is judged. The environ of a child is still judged.
-  Reads in read mode only (`ps`, `top`, `/proc/<pid>/stat`, `cmdline`) are
-  not judged. An `except` of an envRead rule lifts its whole target, the
-  memory reads included. Audit records each way as a verdict
-  (hook `file_open` or `ptrace`, the latter with the target's host pid in
-  `TargetPID`) and blocks none.
+  `pidfd_getfd` is judged under the same rule. The last three ways and
+  `pidfd_getfd` are judged at the kernel's ptrace access check in an attach
+  mode (`ptrace_access_check`). A process can still read its own environ and
+  memory. Every other process is judged, a child too: under an enforce
+  envRead deny, tracing a child (`strace cmd`, `gdb ./prog`) is denied like
+  attaching to a running process (`gdb -p`). To trace there, use a policy
+  without that deny, or audit mode. Reads in read mode only (`ps`, `top`,
+  `/proc/<pid>/stat`, `cmdline`) are not judged. An `except` of an envRead
+  rule lifts its whole target, the memory reads included. Audit records each
+  way as a verdict (hook `file_open` or `ptrace`, the latter with the
+  target's host pid in `TargetPID`) and blocks none. On a kernel whose
+  `ptrace_access_check` hook the gadget cannot use, the file gadget starts
+  without that program and keeps enforcing everything else, the environ
+  opens included. Each envRead rule then gets a `FileNotEnforced` note that
+  names envRead memory access. An enforce envRead deny is also degraded
+  (reason `envread-memory-unavailable`), and the policy is not ready
+  (`NotEnforceable`). An audit envRead rule keeps recording the environ
+  opens.
 
 A missing `file` or `network` section is added with an allow default, which does
 not change the merged result. The paths of identity allow rules are subtracted

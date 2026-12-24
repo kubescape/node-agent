@@ -84,8 +84,8 @@ type Rule struct {
 	// ProcessMemory also judges reading another process's memory with the
 	// rule: the kernel's ptrace access check in an attach mode, which an
 	// open of /proc/<pid>/mem, process_vm_readv/writev, ptrace attach and
-	// pidfd_getfd ask for. The caller's own process and the processes it
-	// started are not judged. Needs otherProcess, read access only and no
+	// pidfd_getfd ask for. Only the caller's own process is not judged (a
+	// child is another process). Needs otherProcess, read access only and no
 	// except: the paths do not apply to it.
 	ProcessMemory bool `yaml:"processMemory,omitempty" json:"processMemory,omitempty"`
 	// Except lifts this deny rule for the paths it lists. The other rules

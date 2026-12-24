@@ -323,3 +323,21 @@ func TestCheckRelease(t *testing.T) {
 		}
 	}
 }
+
+// The memory hook is the only optional one: its mismatch never refuses the
+// gadget, and without it its program is not an expected live link.
+func TestMemoryHookOptional(t *testing.T) {
+	required := requiredHooks()
+	if _, ok := required[memoryHook]; ok || len(required) != len(allHooks())-1 {
+		t.Fatalf("required hooks %v", required)
+	}
+	if Programs[memoryProgram] != memoryHook {
+		t.Fatalf("%s attaches to %q", memoryProgram, Programs[memoryProgram])
+	}
+	if p := attachedPrograms(true); len(p) != len(Programs) {
+		t.Fatalf("attached with the memory hook: %v", p)
+	}
+	if p := attachedPrograms(false); len(p) != len(Programs)-1 || p[memoryProgram] != "" {
+		t.Fatalf("attached without the memory hook: %v", p)
+	}
+}

@@ -32,8 +32,8 @@ var sectionManifests = map[string]map[string]string{
 		"arm64": "sha256:3deda43311988bb5e8d7752c63a0067baa65af1afc4513400cc82ee6d7c6c484",
 	},
 	sandboxpolicy.SectionFile: {
-		"amd64": "sha256:15487df7ecf289b001bc033fcc45b5961b64105e7e4261de3fafc750c30414df",
-		"arm64": "sha256:d5a948f6f068417fa31a3cfd351d3622770468f03a2075a018256f3532bd0af3",
+		"amd64": "sha256:dee740deb3b28351affbfadc1a8a7193401c6cb6b6563f53cd01a513da2d0f54",
+		"arm64": "sha256:7721e129775a6f9f247cc0895b5428a8bd562de229f62cd9981d4fd825da83e3",
 	},
 }
 
@@ -45,7 +45,7 @@ var sectionManifests = map[string]map[string]string{
 var sectionSources = map[string]string{
 	sandboxpolicy.SectionPrivilege: "sha256:3c7194d6db922f05f314456b3c320e6fe49cbb94af1774862135d8eba7755406",
 	sandboxpolicy.SectionNetwork:   "sha256:e6e25d78a64ffdc118d819ed94a6a1449c4fcfc7cca9d6729cc162cbb0867f16",
-	sandboxpolicy.SectionFile:      "sha256:11b18459600650767a3b2e579405b675553b244f4f4e4e732f527ff5b5f26e9b",
+	sandboxpolicy.SectionFile:      "sha256:0f18e1534c7d64a8cbc609f1c31fde55a82055516e79748d4b75f4dc717c31b6",
 }
 
 // VerifySectionImages checks the release archive with the same manifest

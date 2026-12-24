@@ -206,19 +206,28 @@ read or write another process's memory asks for in an attach mode
 (`PTRACE_MODE_ATTACH`): an open of `/proc/<pid>/mem`, `process_vm_readv` and
 `process_vm_writev`, ptrace attach and seize, and `pidfd_getfd`. The slot
 keeps the most limiting such rule (`file_slot.memory`); the rule's paths and
-the file defaults do not apply to it. Not judged: a check in read mode only
-(`/proc/<pid>/stat`, `cmdline`, `status` and `ls -l /proc/<pid>/fd`, so `ps`
-and `top` work), the caller's own thread group (the kernel allows it before
-the hook), and a target that descends from the caller through `real_parent`
-(at most 64 levels), so a debugger or tracer that starts its program
-(`gdb ./app`, `strace cmd`) keeps working. A process that was reparented, for
-example to a subreaper, is no longer a descendant and is judged.
-`PTRACE_TRACEME` asks the `ptrace_traceme` hook, which this gadget does not
-use. The environ of a child is still another process's file and is judged at
-`file_open` with no descendant exemption. A verdict event has hook `ptrace`,
-access `read`, an empty path and the target's host `target_tgid`. An open of
-`/proc/<pid>/mem` that the gadget denies fails with `EACCES` (procfs maps the
-error), the other ways with `EPERM`. Kernel tests `TestGadgetProcessMemory`
+the file defaults do not apply to it. Another process is any other thread
+group, as for `otherProcess` at `file_open`: a child too, so under an
+enforce deny `strace cmd` and `gdb ./prog` are denied like `gdb -p`. To trace
+there, use a policy without that deny, or audit mode. Not judged: a check in
+read mode only (`/proc/<pid>/stat`, `cmdline`, `status` and
+`ls -l /proc/<pid>/fd`, so `ps` and `top` work) and the caller's own thread
+group (the kernel allows it before the hook). `PTRACE_TRACEME` asks the
+`ptrace_traceme` hook, which this gadget does not use. A verdict event has
+hook `ptrace`, access `read`, an empty path and the target's host
+`target_tgid`. An open of `/proc/<pid>/mem` that the gadget denies fails with
+`EACCES` (procfs maps the error), the other ways with `EPERM`. A Strict
+structural fault (no policy in the slot, a task outside the scope) denies,
+as at every hook. The hook is optional: on a kernel whose
+`ptrace_access_check` does not have the two arguments the program handles,
+the gadget starts without attaching `ig_file_ptrace` (Inspektor Gadget's
+`gadget_program_disabled`), every other hook keeps enforcing, and
+`runtime.ProcessMemoryUnavailable` says why, so the owner reports the
+processMemory rules as not enforced. The hook is in every kernel the gadget
+accepts (6.12 and later); a kernel without `bpf_lsm_ptrace_access_check`, or
+one where it has fewer arguments, would refuse the program at load, so the
+gadget would not start there. Kernel tests `TestGadgetProcessMemory`,
+`TestGadgetProcessMemoryStrictFault`, `TestGadgetProcessMemoryHookUnavailable`
 and `TestGadgetProcessMemoryEarlierBPFDeny` (6.12 and 6.18).
 
 ## Patterns

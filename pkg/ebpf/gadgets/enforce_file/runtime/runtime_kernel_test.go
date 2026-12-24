@@ -19,7 +19,7 @@ package runtime
 //	FILE_CGROUP_PATH         its cgroup v2 path, for example /system.slice/docker-<id>.scope
 //	FILE_OTHER_CONTAINER_ID  a container that is never bound
 //
-// TestGadgetProcessMemory and TestGadgetProcessMemoryEarlierBPFDeny need
+// The TestGadgetProcessMemory* tests need
 // FILE_MEMORY_HELPER, testdata/memread.c built static on the host (they copy
 // it into the bound container), and a bound container that may read another
 // process's memory without the gadget: CAP_SYS_PTRACE (docker run --cap-add
@@ -45,6 +45,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1355,63 +1356,92 @@ func memoryFixture(t *testing.T, f *kernelFixture) (filepolicy.Compiled, string,
 	}
 	// Without the gadget every read of the init process is allowed: the
 	// denials below are the gadget's.
-	f.ok(t, f.id, "/memread mem 1 && /memread vm 1 && /memread seize 1 && /memread env 1 && /memread self && /memread child")
+	f.ok(t, f.id, "for t in 1 child; do for op in mem vm seize env; do /memread $op $t || exit 1; done; done && /memread self")
 	return compiled, "/memread", uint32(init)
+}
+
+// hookSince is true when a verdict after from came from hook (the enum name).
+func (f *kernelFixture) hookSince(from int, hook string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, h := range f.hooks[from:] {
+		if h == hook {
+			return true
+		}
+	}
+	return false
+}
+
+// memoryReads are the reads of another process's memory the helper makes,
+// on the container's init (1) and on a child it starts, and the environ open
+// (judged at file_open). Each is judged: a child is another process.
+var memoryReads = []struct{ op, target, path string }{
+	{"mem", "1", ""}, {"vm", "1", ""}, {"seize", "1", ""}, {"env", "1", "/proc/1/environ"},
+	{"mem", "child", ""}, {"vm", "child", ""}, {"seize", "child", ""}, {"env", "child", ""},
 }
 
 // TestGadgetProcessMemory checks the processMemory rule flag (envRead): an
 // enforce rule denies another process's environ, /proc/<pid>/mem,
-// process_vm_readv and ptrace attach; an audit rule allows them and reports
-// each; the process's own memory and the memory of a process it started are
+// process_vm_readv and ptrace attach, on a child too; an audit rule allows
+// them and reports each; the process's own memory and read-mode reads are
 // never judged, and an unbound container is not judged.
 func TestGadgetProcessMemory(t *testing.T) {
 	f := newKernelFixture(t)
 	compiled, helper, init := memoryFixture(t, f)
 	f.start(t, compiled)
-	reads := []struct{ cmd, path string }{{"mem", ""}, {"vm", ""}, {"seize", ""}, {"env", "/proc/1/environ"}}
+	want := func(r struct{ op, target, path string }, mode uint32) verdict {
+		v := verdict{rule: "identity/env", deny: 1, mode: mode, access: accessRead, path: r.path}
+		if r.op != "env" && r.target == "1" {
+			v.target = init
+		}
+		return v
+	}
+	checkHook := func(t *testing.T, from int, op string) {
+		t.Helper()
+		hook := "FILE_HOOK_PTRACE"
+		if op == "env" {
+			hook = "FILE_HOOK_FILE_OPEN"
+		}
+		if !f.hookSince(from, hook) {
+			t.Errorf("%s: no verdict of %s", op, hook)
+		}
+	}
 
 	t.Run("audit", func(t *testing.T) {
 		if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: 1}); err != nil {
 			t.Fatal(err)
 		}
-		for _, r := range reads {
+		for _, r := range memoryReads {
 			from := f.mark()
-			f.ok(t, f.id, helper+" "+r.cmd+" 1")
-			want := verdict{rule: "identity/env", deny: 1, mode: 1, access: accessRead, path: r.path}
-			if r.path == "" {
-				want.target = init
-			}
-			f.waitVerdictSince(t, from, want)
+			f.ok(t, f.id, helper+" "+r.op+" "+r.target)
+			f.waitVerdictSince(t, from, want(r, 1))
+			checkHook(t, from, r.op)
 		}
 	})
 	t.Run("enforce", func(t *testing.T) {
 		if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: 0}); err != nil {
 			t.Fatal(err)
 		}
-		for _, r := range reads {
+		for _, r := range memoryReads {
 			from := f.mark()
 			// /proc/<pid>/mem gives EACCES (mm_access); the others EPERM.
-			code, out := f.sh(t, f.id, helper+" "+r.cmd+" 1")
-			t.Logf("%s %s 1 -> rc %d %s", helper, r.cmd, code, out)
+			code, out := f.sh(t, f.id, helper+" "+r.op+" "+r.target)
+			t.Logf("%s %s %s -> rc %d %s", helper, r.op, r.target, code, out)
 			if code != 1 || (!strings.Contains(out, "Operation not permitted") && !strings.Contains(out, "Permission denied")) {
-				t.Errorf("%s: want a denial, got rc %d: %s", r.cmd, code, out)
+				t.Errorf("%s %s: want a denial, got rc %d: %s", r.op, r.target, code, out)
 			}
-			want := verdict{rule: "identity/env", deny: 1, mode: 2, access: accessRead, path: r.path}
-			if r.path == "" {
-				want.target = init
-			}
-			f.waitVerdictSince(t, from, want)
+			f.waitVerdictSince(t, from, want(r, 2))
+			checkHook(t, from, r.op)
 		}
-		// The process's own memory, and a child it started, stay readable
-		// with no verdict.
+		// The process's own environ and memory, and read-mode reads (ps
+		// reads /proc/<pid>/stat), stay allowed with no verdict.
 		from := f.mark()
-		f.ok(t, f.id, helper+" self && "+helper+" child")
-		// ps reads /proc/<pid>/stat (read mode): not judged.
-		f.ok(t, f.id, "cat /proc/1/stat >/dev/null && cat /proc/1/cmdline >/dev/null")
+		f.ok(t, f.id, helper+" self")
+		f.ok(t, f.id, "cat /proc/1/stat >/dev/null && cat /proc/1/cmdline >/dev/null && ls -l /proc/1/fd >/dev/null 2>&1; true")
 		time.Sleep(300 * time.Millisecond)
 		f.mu.Lock()
 		if n := len(f.verdicts) - from; n != 0 {
-			t.Errorf("%d verdicts for the process's own memory or its child: %+v", n, f.verdicts[from:])
+			t.Errorf("%d verdicts for the process's own memory or read-mode reads: %+v", n, f.verdicts[from:])
 		}
 		f.mu.Unlock()
 	})
@@ -1419,8 +1449,84 @@ func TestGadgetProcessMemory(t *testing.T) {
 		if err := f.bindings.Unbind(f.container); err != nil {
 			t.Fatal(err)
 		}
-		f.ok(t, f.id, helper+" mem 1 && "+helper+" vm 1 && "+helper+" seize 1 && "+helper+" env 1")
+		for _, r := range memoryReads {
+			f.ok(t, f.id, helper+" "+r.op+" "+r.target)
+		}
 	})
+}
+
+// TestGadgetProcessMemoryStrictFault checks the hook's structural fault: a
+// Strict binding to a slot with no policy (PendingSlot) denies a ptrace
+// attach and reports a Strict fault; an Audit one allows it and reports an
+// Audit fault. The helper is started first and opens no file after its
+// signal, so the denial is the ptrace hook's.
+func TestGadgetProcessMemoryStrictFault(t *testing.T) {
+	f := newKernelFixture(t)
+	compiled, helper, _ := memoryFixture(t, f)
+	f.start(t, compiled)
+	t.Cleanup(func() { f.bindings.Unbind(f.container) })
+	for _, tc := range []struct {
+		name   string
+		strict bool
+		want   string
+		mode   uint32
+	}{
+		{"strict", true, "seize 1: Operation not permitted", 2},
+		{"audit", false, "ok", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.bindings.Unbind(f.container) // the helper starts unbound; an error is "not bound"
+			cmd := exec.CommandContext(f.ctx, "docker", "exec", "-i", f.id, helper, "wait", "seize", "1")
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, 64)
+			n, err := stdout.Read(buf)
+			if err != nil || !strings.HasPrefix(string(buf[:n]), "ready") {
+				t.Fatalf("helper start: %q %v", buf[:n], err)
+			}
+			if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: enforcement.PendingSlot, Strict: tc.strict}); err != nil {
+				t.Fatal(err)
+			}
+			from := f.mark()
+			if _, err := stdin.Write([]byte("go\n")); err != nil {
+				t.Fatal(err)
+			}
+			rest, _ := io.ReadAll(stdout)
+			cmd.Wait()
+			if got := strings.TrimSpace(string(rest)); got != tc.want {
+				t.Errorf("seize under a %s pending binding: %q, want %q", tc.name, got, tc.want)
+			}
+			f.waitFaultSince(t, from, tc.mode)
+		})
+	}
+}
+
+// TestGadgetProcessMemoryHookUnavailable: on a kernel whose
+// ptrace_access_check does not match (forced here), the gadget starts
+// without its memory program; file rules keep enforcing (another process's
+// environ is denied) and memory reads are not judged.
+func TestGadgetProcessMemoryHookUnavailable(t *testing.T) {
+	f := newKernelFixture(t)
+	check := memoryCheck
+	memoryCheck, memoryOnce = func() string { return "forced by the test" }, sync.Once{}
+	t.Cleanup(func() { memoryCheck, memoryOnce = check, sync.Once{} })
+	compiled, helper, _ := memoryFixture(t, f)
+	f.start(t, compiled)
+	if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: 0}); err != nil {
+		t.Fatal(err)
+	}
+	defer f.bindings.Unbind(f.container)
+	f.denied(t, f.id, "cat /proc/1/environ")
+	f.ok(t, f.id, helper+" mem 1 && "+helper+" vm 1 && "+helper+" seize 1 && "+helper+" seize child")
 }
 
 // attachPtrace adds a BPF LSM program on ptrace_access_check that refuses
@@ -1489,7 +1595,7 @@ func TestGadgetProcessMemoryEarlierBPFDeny(t *testing.T) {
 		}
 		f.errno(t, helper+" seize 1", eacces)
 		f.errno(t, helper+" vm 1", eperm) // process_vm_readv turns EACCES into EPERM
-		f.ok(t, f.id, helper+" child")
+		f.ok(t, f.id, helper+" seize child")
 		if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: 0}); err != nil {
 			t.Fatal(err)
 		}
@@ -1504,14 +1610,14 @@ func TestGadgetProcessMemoryEarlierBPFDeny(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.errno(t, helper+" seize 1", eacces)
-		f.ok(t, f.id, helper+" child && "+helper+" self")
+		f.ok(t, f.id, helper+" seize child && "+helper+" self")
 	})
 	t.Run("unbound", func(t *testing.T) {
 		if err := f.bindings.Unbind(f.container); err != nil {
 			t.Fatal(err)
 		}
 		f.errno(t, helper+" seize 1", eacces)
-		f.ok(t, f.id, helper+" child")
+		f.ok(t, f.id, helper+" seize child")
 	})
 }
 

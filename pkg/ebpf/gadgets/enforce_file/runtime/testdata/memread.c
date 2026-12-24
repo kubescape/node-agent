@@ -1,18 +1,20 @@
 // Copyright 2026 The Kubescape Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// memread: the helper of TestGadgetProcessMemory. Each command prints "ok"
-// and exits 0 when the kernel allowed the access, or prints the error and
-// exits 1. Build it static: gcc -static -O2 -o memread memread.c
+// memread: the helper of the TestGadgetProcessMemory* kernel tests. Each
+// command prints "ok" and exits 0 when the kernel allowed the access, or
+// prints the error and exits 1. Build it static: gcc -static -O2 -o memread memread.c
 //
-//   memread mem PID     open /proc/PID/mem for reading
-//   memread vm PID      process_vm_readv from PID (an unmapped address: the
-//                       permission check comes first, so EFAULT is allowed)
-//   memread seize PID   ptrace(PTRACE_SEIZE) PID (released at exit)
-//   memread env PID     open /proc/PID/environ
-//   memread self        mem, vm and env on the process itself
-//   memread child       mem, vm and seize on a child it started (its environ
-//                       is another process's: the otherProcess rule judges it)
+//   memread OP PID        OP on the process PID
+//   memread OP child      OP on a child it starts (and kills after)
+//   memread wait OP PID   OP on PID after a line on stdin; it opens no file
+//                         after the line (ptrace seize only)
+//   memread self          mem, vm and env on the process itself
+//
+// OP: mem (open /proc/PID/mem for reading), vm (process_vm_readv; at an
+// unmapped address of another process, where the permission check comes
+// first, so EFAULT is allowed), seize (ptrace(PTRACE_SEIZE), released at
+// exit), env (open /proc/PID/environ).
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -25,6 +27,8 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+static char mark = 'm';
 
 static int fail(const char *what, int pid)
 {
@@ -45,9 +49,10 @@ static int open_proc(const char *file, int pid)
 	return 0;
 }
 
-static int vm_read(int pid, void *remote)
+static int vm_read(int pid)
 {
 	char buf[1];
+	void *remote = pid == getpid() ? (void *)&mark : (void *)0x1000;
 	struct iovec local = { buf, 1 }, rem = { remote, 1 };
 
 	if (process_vm_readv(pid, &local, 1, &rem, 1, 0) < 0 && errno != EFAULT)
@@ -55,39 +60,38 @@ static int vm_read(int pid, void *remote)
 	return 0;
 }
 
-static int seize(int pid)
+static int run(const char *op, int pid)
 {
-	if (ptrace(PTRACE_SEIZE, pid, 0, 0) < 0)
-		return fail("seize", pid);
-	return 0;
-}
-
-// all reads pid's memory three ways (ptrace attach only for a child), and
-// the process's own environ; remote is a readable address there.
-static int all(int pid, void *remote)
-{
-	if (pid == getpid())
-		return open_proc("mem", pid) | vm_read(pid, remote) | open_proc("environ", pid);
-	return open_proc("mem", pid) | vm_read(pid, remote) | seize(pid);
+	if (!strcmp(op, "mem"))
+		return open_proc("mem", pid);
+	if (!strcmp(op, "vm"))
+		return vm_read(pid);
+	if (!strcmp(op, "env"))
+		return open_proc("environ", pid);
+	if (!strcmp(op, "seize")) {
+		if (ptrace(PTRACE_SEIZE, pid, 0, 0) < 0)
+			return fail("seize", pid);
+		return 0;
+	}
+	fprintf(stderr, "unknown op %s\n", op);
+	return 2;
 }
 
 int main(int argc, char **argv)
 {
-	static char mark = 'm';
-	void *unmapped = (void *)0x1000;
+	char line[16];
 	int pid, rc;
 
-	if (argc == 3 && !strcmp(argv[1], "mem"))
-		rc = open_proc("mem", atoi(argv[2]));
-	else if (argc == 3 && !strcmp(argv[1], "vm"))
-		rc = vm_read(atoi(argv[2]), unmapped);
-	else if (argc == 3 && !strcmp(argv[1], "seize"))
-		rc = seize(atoi(argv[2]));
-	else if (argc == 3 && !strcmp(argv[1], "env"))
-		rc = open_proc("environ", atoi(argv[2]));
-	else if (argc == 2 && !strcmp(argv[1], "self"))
-		rc = all(getpid(), &mark);
-	else if (argc == 2 && !strcmp(argv[1], "child")) {
+	if (argc == 2 && !strcmp(argv[1], "self")) {
+		pid = getpid();
+		rc = run("mem", pid) | run("vm", pid) | run("env", pid);
+	} else if (argc == 4 && !strcmp(argv[1], "wait")) {
+		setvbuf(stdout, NULL, _IONBF, 0);
+		printf("ready\n");
+		if (!fgets(line, sizeof(line), stdin))
+			return 2;
+		rc = run(argv[2], atoi(argv[3]));
+	} else if (argc == 3 && !strcmp(argv[2], "child")) {
 		pid = fork();
 		if (pid < 0)
 			return fail("fork", 0);
@@ -95,11 +99,13 @@ int main(int argc, char **argv)
 			pause();
 			_exit(0);
 		}
-		rc = all(pid, &mark);
+		rc = run(argv[1], pid);
 		kill(pid, SIGKILL);
 		waitpid(pid, NULL, 0);
+	} else if (argc == 3) {
+		rc = run(argv[1], atoi(argv[2]));
 	} else {
-		fprintf(stderr, "usage: memread mem|vm|seize|env PID | self | child\n");
+		fprintf(stderr, "usage: memread OP PID|child | wait OP PID | self\n");
 		return 2;
 	}
 	if (!rc)
