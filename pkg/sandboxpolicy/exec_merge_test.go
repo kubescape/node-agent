@@ -169,22 +169,112 @@ func TestExecMergeStatusMappingGate(t *testing.T) {
 	}
 }
 
-// Adding a Strict policy next to a running Audit route is an Audit to
-// Strict change to two policies, which the live switch does not take: it
-// is refused, and the Audit route stays (restart required).
-func TestMergedAuditRouteRefusesStrictAddition(t *testing.T) {
-	c, routes, _, client, _ := holdSetup(t, time.Minute, execPolicy("b", api.ModeAudit))
-	b := binding()
-	key := bindingKey(b)
-	if err := c.Refresh(t.Context(), discover(b)); err != nil {
+// mergedStrictSetup runs the Audit exec policy "exec" on one container, on a
+// node that can switch it live (strictAuditRunning), then adds the Strict exec
+// policy "add": the next refresh plans the two merged, a Strict plan over
+// the running Audit route.
+func mergedStrictSetup(t *testing.T) *strictCase {
+	t.Helper()
+	s := strictAuditRunning(t)
+	createPolicy(t, s.client, execPolicy("add", api.ModeEnforce), "add")
+	return s
+}
+
+func reportReady(t *testing.T, s *strictCase, name string) metav1.Condition {
+	t.Helper()
+	r := s.writer.reports[name]
+	if r == nil || len(r.Status.Conditions) == 0 {
+		t.Fatalf("no status for %s", name)
+	}
+	return r.Status.Conditions[0]
+}
+
+// A Strict policy that joins a running Audit route takes the live Audit to
+// Strict switch: the merged plan carries the intent, the route commits
+// Strict in place (no withdrawal), and both policies are Ready. Before the
+// change the merged plan was refused (errRouteClassChange) and the Strict
+// policy was never enforced.
+func TestMergedAuditRouteSwitchesOnStrictAddition(t *testing.T) {
+	s := mergedStrictSetup(t)
+	key := bindingKey(s.b)
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil {
 		t.Fatal(err)
 	}
-	auditClass := routes.class[key]
-	createPolicy(t, client, execPolicy("a", api.ModeEnforce), "a")
-	if err := c.Refresh(t.Context(), discover(b)); !errors.Is(err, errRouteClassChange) {
-		t.Fatalf("Audit to Strict on a running route: %v", err)
+	if s.routes.class[key] != "strict" || s.routes.toStrict != 1 || s.fence.rollbacks != 0 || s.routes.withdrawals != 0 {
+		t.Fatalf("class %q switches %d rollbacks %d withdrawals %d", s.routes.class[key], s.routes.toStrict, s.fence.rollbacks, s.routes.withdrawals)
 	}
-	if got := execPolicies(routes.plans[key]); routes.class[key] != auditClass || len(got) != 1 || got[0].Identity.UID != "b" {
-		t.Fatalf("Audit route not kept: %q %+v", routes.class[key], got)
+	if got := execPolicies(s.routes.plans[key]); len(got) != 2 {
+		t.Fatalf("merged plan not published: %+v", got)
+	}
+	for _, name := range []string{"exec", "add"} {
+		if got := reportReady(t, s, name); got.Status != metav1.ConditionTrue {
+			t.Fatalf("%s Ready %+v", name, got)
+		}
+	}
+	if _, kept := s.c.execSwitches[key]; kept {
+		t.Fatal("switch state kept after the commit")
+	}
+}
+
+// A tainted census refuses the merged switch before the publication: the
+// Audit route stays, the Strict policy is not Ready with the restart
+// reason and the counts, the Audit policy keeps its own Ready status (its
+// route still runs). Once the taint clears the next refresh switches.
+func TestMergedAuditRouteStrictAdditionTainted(t *testing.T) {
+	s := mergedStrictSetup(t)
+	key := bindingKey(s.b)
+	s.routes.census = ExecStrictCensus{Untracked: 1, Tainted: 2}
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if s.routes.toStrict != 0 || s.routes.class[key] != "audit" {
+		t.Fatalf("switches %d class %q", s.routes.toStrict, s.routes.class[key])
+	}
+	if got := reportReady(t, s, "add"); got.Status != metav1.ConditionFalse || got.Reason != ExecModeSwitchRestartRequired || !strings.Contains(got.Message, "2 live processes") {
+		t.Fatalf("Strict policy Ready %+v", got)
+	}
+	if got := reportReady(t, s, "exec"); got.Status != metav1.ConditionTrue {
+		t.Fatalf("Audit policy Ready %+v", got)
+	}
+	s.routes.census = ExecStrictCensus{}
+	if err := s.c.Refresh(t.Context(), discover(s.b)); err != nil {
+		t.Fatal(err)
+	}
+	if s.routes.class[key] != "strict" || reportReady(t, s, "add").Status != metav1.ConditionTrue {
+		t.Fatalf("after the taint cleared: class %q Ready %+v", s.routes.class[key], reportReady(t, s, "add"))
+	}
+}
+
+// IG's census refuses at the publication: the fence's strengthened child
+// is rolled back, the Audit route stays, and the Strict policy says restart
+// required; the Audit policy keeps its own status.
+func TestMergedAuditRouteStrictAdditionRestartRequired(t *testing.T) {
+	s := mergedStrictSetup(t)
+	key := bindingKey(s.b)
+	s.routes.tainted = &ExecStrictCensus{Sticky: true}
+	_ = s.c.Refresh(t.Context(), discover(s.b))
+	if s.fence.rollbacks != 1 || s.routes.class[key] != "audit" {
+		t.Fatalf("rollbacks %d class %q", s.fence.rollbacks, s.routes.class[key])
+	}
+	if got := reportReady(t, s, "add"); got.Status != metav1.ConditionFalse || got.Reason != ExecModeSwitchRestartRequired {
+		t.Fatalf("Strict policy Ready %+v", got)
+	}
+	if got := reportReady(t, s, "exec"); got.Status != metav1.ConditionTrue {
+		t.Fatalf("Audit policy Ready %+v", got)
+	}
+}
+
+// Strict to Audit stays one policy to one policy: a merged Strict route
+// whose Strict policy goes away keeps the last-good Strict route under the
+// fence (TestMergedStrictRouteKeepsLastGoodOnStrictRemoval), never a live
+// weaken of the merged plan.
+func TestStrictToAuditStaysSingle(t *testing.T) {
+	two := Plan{Policies: []CompiledPolicy{
+		{Identity: PolicyIdentity{UID: "a"}, Mode: api.ModeAudit, Exec: api.ExecSection{Default: api.ActionDeny}},
+		{Identity: PolicyIdentity{UID: "b"}, Mode: api.ModeAudit, Exec: api.ExecSection{Default: api.ActionDeny}},
+	}}
+	if strictToAudit(true, "", two) {
+		t.Fatal("a merged Audit plan takes the live weaken")
+	}
+	if !auditToStrict(true, "", Plan{Policies: []CompiledPolicy{two.Policies[0], {Identity: PolicyIdentity{UID: "c"}, Mode: api.ModeEnforce, Exec: api.ExecSection{Default: api.ActionDeny}}}}) {
+		t.Fatal("a merged Strict plan does not take the live raise")
 	}
 }

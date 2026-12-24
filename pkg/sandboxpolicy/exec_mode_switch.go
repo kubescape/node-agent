@@ -824,12 +824,12 @@ func strictToAudit(strict bool, rootRole string, plan Plan) bool {
 func (c *Controller) markClassChange(ctx context.Context, key string, b preparedExecBinding) preparedExecBinding {
 	c.retryRollback(ctx, key, b)
 	sw, has := c.execSwitches[key]
-	if exec := execPolicies(b.plan); sw.toStrict && sw.unknown && b.err == nil && len(exec) == 1 && !ExecPlanAuditOnly(Plan{Policies: exec}) {
+	if target, ok := strictExecTarget(b.plan); sw.toStrict && sw.unknown && b.err == nil && ok {
 		// No census is read for it, so ExecStrictEligible says why.
 		if c.strictCensusReads == nil {
 			c.strictCensusReads = map[string]strictCensusRead{}
 		}
-		c.strictCensusReads[key] = strictCensusRead{policy: exec[0].Identity.UID, err: errSwitchOutcomeUnknown}
+		c.strictCensusReads[key] = strictCensusRead{policy: target.Identity.UID, err: errSwitchOutcomeUnknown}
 	}
 	if has && sw.toStrict && sw.unknown && !sw.ended {
 		// An Audit to Strict switch of unknown outcome: the same Strict
@@ -837,7 +837,7 @@ func (c *Controller) markClassChange(ctx context.Context, key string, b prepared
 		// at the commit); any other plan carries no intent, so it never
 		// asks IG for a class change.
 		if b.err == nil && b.hasOld && !b.holdWithdraw && !b.execTerminal {
-			if oldExec := b.old.committedExec(); len(oldExec) == 1 && auditToStrict(ExecPlanAuditOnly(Plan{Policies: oldExec}), oldExec[0].RootRole, b.plan) {
+			if oldExec := b.old.committedExec(); len(oldExec) > 0 && auditToStrict(ExecPlanAuditOnly(Plan{Policies: oldExec}), oldExec[0].RootRole, b.plan) {
 				b.plan.ExecClassChange, b.classChange, b.toStrict = true, true, true
 			}
 		}
@@ -850,7 +850,7 @@ func (c *Controller) markClassChange(ctx context.Context, key string, b prepared
 		bindErr = c.bindAuditChild(ctx, key)
 	}
 	if b.err == nil && b.hasOld && !b.holdWithdraw && !b.execTerminal && !sw.mayBeAudit() {
-		if oldExec := b.old.committedExec(); len(oldExec) == 1 && auditToStrict(ExecPlanAuditOnly(Plan{Policies: oldExec}), oldExec[0].RootRole, b.plan) {
+		if oldExec := b.old.committedExec(); len(oldExec) > 0 && auditToStrict(ExecPlanAuditOnly(Plan{Policies: oldExec}), oldExec[0].RootRole, b.plan) {
 			return c.markStrictward(ctx, key, b, bindErr)
 		}
 	}
@@ -1721,21 +1721,36 @@ type execClassRollbackFence interface {
 	RollbackClassStrengthen(context.Context, Binding) error
 }
 
-// singleStrictExec reports whether plan has one exec policy and it is Strict.
-func singleStrictExec(plan Plan) (CompiledPolicy, bool) {
+// strictExecTarget reports whether plan is a Strict exec plan the live
+// Audit to Strict switch can take: one Strict exec policy, or several that
+// the exec backend merges into one Strict route (igbackend mergeFull, same
+// root role). It returns the Strict policy the binding moves to (the first
+// Strict one): the census read and ExecStrictEligible name it.
+func strictExecTarget(plan Plan) (CompiledPolicy, bool) {
 	exec := execPolicies(plan)
-	if len(exec) != 1 || ExecPlanAuditOnly(Plan{Policies: exec}) {
+	if len(exec) == 0 || ExecPlanAuditOnly(Plan{Policies: exec}) {
 		return CompiledPolicy{}, false
 	}
-	return exec[0], true
+	target := -1
+	for i, p := range exec {
+		if p.RootRole != exec[0].RootRole {
+			return CompiledPolicy{}, false
+		}
+		if target < 0 && !ExecPlanAuditOnly(Plan{Policies: exec[i : i+1]}) {
+			target = i
+		}
+	}
+	return exec[target], true
 }
 
 // auditToStrict reports whether an Audit exec route (audit, root role
-// rootRole) can switch in place to plan: one Strict exec policy with the
-// same root role. A new root role, or two exec policies at once, still need
-// a restart (DESIGN Q7).
+// rootRole) can switch in place to plan: a Strict exec plan
+// (strictExecTarget) with the same root role. Strengthening is the safe
+// direction, so a Strict policy that joins an Audit route (a merged plan)
+// takes the switch too; the other direction stays one policy to one policy
+// (strictToAudit). A new root role still needs a restart (DESIGN Q7).
 func auditToStrict(audit bool, rootRole string, plan Plan) bool {
-	p, ok := singleStrictExec(plan)
+	p, ok := strictExecTarget(plan)
 	return audit && ok && p.RootRole == rootRole
 }
 
@@ -1752,7 +1767,8 @@ func (c *Controller) markStrictward(ctx context.Context, key string, b preparedE
 	if !c.execStrictSwitchSupported() {
 		return b
 	}
-	census, err := c.strictCensus(ctx, key, execPolicies(b.plan)[0].Identity.UID)
+	target, _ := strictExecTarget(b.plan)
+	census, err := c.strictCensus(ctx, key, target.Identity.UID)
 	if err == nil && census.Eligible() && bindErr != nil {
 		// The fence would refuse the switch: never reported eligible.
 		read := c.strictCensusReads[key]

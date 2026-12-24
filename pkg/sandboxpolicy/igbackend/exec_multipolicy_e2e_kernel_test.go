@@ -21,10 +21,12 @@ import (
 // through the production controller on the shared product engine
 // (SUB-10872), on a disposable containerd guest:
 //
-//  1. a (enforce: deny /tmp/y/true) and b (IG_EXEC_E2E_MODE: deny
-//     /tmp/x/true) select one pod: both bind as one merged route and both
-//     are Ready; each path's verdict names the policy and rule that decided
-//     it (a/a-deny-y, b/b-deny-x).
+//  0. b (IG_EXEC_E2E_MODE: deny /tmp/x/true) binds alone; /tmp/y/true runs.
+//  1. a (enforce: deny /tmp/y/true) is added: both run as one merged route
+//     and both are Ready; each path's verdict names the policy and rule that
+//     decided it (a/a-deny-y, b/b-deny-x). b audit: a Strict policy joins a
+//     running Audit route, the live Audit to Strict switch of the merged
+//     plan (refusals that can clear are retried, as awaitStrict).
 //  2. a is removed while births loops run /tmp/x/true every 100th turn.
 //     b enforce: the route republishes b alone in place; no birth of the
 //     denied path ever runs (no gap), b stays Ready, and /tmp/y/true runs.
@@ -119,9 +121,19 @@ func TestExecMultiPolicyE2EKernel(t *testing.T) {
 		xOutcome = "audit"
 	}
 
-	create("a", api.ModeEnforce, "a-deny-y", "/tmp/y/true")
 	create("b", bMode, "b-deny-x", "/tmp/x/true")
-	require.NoError(t, h.refresh("bind a+b"))
+	require.NoError(t, h.refresh("bind b"))
+	h.ready("bind b", "uid-b", metav1.ConditionTrue, "", 1)
+	probe("b first", want{xOutcome, "uid-b", "b-deny-x"}, want{"run", "", ""})
+
+	create("a", api.ModeEnforce, "a-deny-y", "/tmp/y/true")
+	if bMode == api.ModeAudit {
+		retries := map[string]int{}
+		h.switchToStrict("add a", "uid-a", 1, retries)
+		t.Logf("SWITCH add a: refusals retried %v", retries)
+	} else {
+		require.NoError(t, h.refresh("bind a+b"))
+	}
 	h.ready("bind a+b", "uid-a", metav1.ConditionTrue, "", 1)
 	h.ready("bind a+b", "uid-b", metav1.ConditionTrue, "", 1)
 	probe("a+b", want{xOutcome, "uid-b", "b-deny-x"}, want{"enforce", "uid-a", "a-deny-y"})

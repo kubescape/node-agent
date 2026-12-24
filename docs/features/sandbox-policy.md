@@ -1608,14 +1608,23 @@ published unchanged.
   enforced with no gap. Removing the last exec policy holds the route as for one
   policy (exec hold).
 - Class changes go through the live switch and the exec fence as for one
-  policy, and the live switch takes only one policy to one policy. So on a
-  running container: an Audit and a Strict policy merge into a Strict route;
-  removing the Strict one leaves an Audit plan, which is not switched in place:
-  the route and its fence child keep the last-good merged Strict revision (both
-  policies' rules) until the container restarts, and the Audit policy reports
-  the refusal (not Ready). Adding a Strict policy next to a running Audit
-  route is an Audit to Strict change of two policies: it is refused the same
-  way and the Audit route stays (restart required).
+  policy. The raise takes merged plans: adding a Strict policy next to a
+  running Audit route (one or more Audit policies, same root role) is the live
+  Audit to Strict switch of the merged plan (`auditToStrict`,
+  `strictExecTarget`), with its census, fence strengthen and rollback. It
+  commits a Strict route in place and both policies are Ready. While it waits
+  or is refused (Audit history in the census, a drain, IG's census at the
+  commit), the Audit route stays: the Strict policy is not Ready with the
+  switch reason (`ExecModeSwitchRestartRequired`, `ExecModeSwitchDraining`,
+  `ExecModeSwitching`), and each Audit policy that the kept route runs at its
+  current generation keeps its own status (`keptAuditPolicies`). A pending
+  rollback (the fence child Strict), an unknown outcome or any other failure
+  fails every policy of the binding, as for one policy. The weaken stays one
+  policy to one policy (`strictToAudit`): an Audit and a Strict policy merge
+  into a Strict route, and removing the Strict one leaves an Audit plan, which
+  is not switched in place: the route and its fence child keep the last-good
+  merged Strict revision (both policies' rules) until the container restarts,
+  and the Audit policy reports the refusal (not Ready).
 - Status: a policy whose exec section is merged exactly stays Ready. A policy
   whose audit rules are left out, or whose reports change, is Degraded with
   reason `ExecPolicyMerged`; the message names the policy and rules, and
@@ -2326,10 +2335,12 @@ switch after a hold does not judge them again (see
   (`ExecModeSwitchRestartRequired`, "cannot change class"), and no census
   is read.
 - **When.** The same selection as Strict to Audit, mirrored: the committed
-  exec plan is one Audit policy, the new one is one Strict policy with the
-  same root role, no switch state of unknown outcome, and no pending
-  rollback. A new root role, or two exec policies at once, still needs a
-  restart.
+  exec plan is Audit, the new one is Strict with the same root role, no
+  switch state of unknown outcome, and no pending rollback. Unlike Strict to
+  Audit, either plan can be several merged exec policies (a Strict policy
+  added next to a running Audit one; see
+  [Several exec policies on one container](#several-exec-policies-on-one-container)).
+  A new root role still needs a restart.
 - **Eligibility first.** Before the fence census the controller reads IG's
   census of the route (`markStrictward`). The counts: live processes that
   Audit let run unchecked or reported as would-deny (IG's tainted,
@@ -2490,8 +2501,7 @@ switch after a hold does not judge them again (see
   - IG's census has one window: a task moved into an Audit container
     between the census and the commit is not seen (accepted by the IG
     owner).
-  - A new root role, or two exec policies on the binding at once, needs a
-    container restart, as for Strict to Audit.
+  - A new root role needs a container restart, as for Strict to Audit.
   - IG withdraws the binding (`ExecBindingTerminalError`), or the
     route's native custody ends (`ErrExecFenceRouteGone`), after the
     switch strengthened the child: the withdrawn route cannot attest

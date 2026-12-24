@@ -15,7 +15,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecSwitchDrainE2EKernel` | a Strict -> Audit switch while a task is blocked inside its exec (ptrace exec stop, or a held FUSE read): refused with `ExecModeSwitchDraining` (Ready False), last-good Strict still enforced; the next refresh after the release commits |
 | `TestExecSwitchForkAfterFlipE2EKernel` | K2: a child and a grandchild forked under Strict exec the denied path in place after the switch: allowed, would-deny verdicts of the new generation, and IG's birth park counts both as cross-generation admissions |
 | `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches, and with `IG_EXEC_E2E_SOAK_STRICT=1` back to Strict in place: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding left and every IG binding slot bindable again after each cycle |
-| `TestExecMultiPolicyE2EKernel` | SUB-10872: two exec policies on one container bind as one merged route, both enforced, verdicts name the deciding policy and rule; removing one republishes the other in place with no gap (births loops); with `IG_EXEC_E2E_MODE=audit` for the second policy the removal of the Strict one is refused and the last-good merged route stays; a third policy merges under the route's ID. Not run yet |
+| `TestExecMultiPolicyE2EKernel` | SUB-10872: one exec policy binds alone, then a second one (Strict) is added: both bind as one merged route, both enforced, verdicts name the deciding policy and rule; with `IG_EXEC_E2E_MODE=audit` for the first policy, adding the Strict one is the live Audit to Strict switch of the merged plan. Removing the Strict one republishes the other in place with no gap (births loops); in audit mode that removal is refused and the last-good merged route stays. A third policy merges under the route's ID. Passed in both modes on 6.12.113 (containerd, product image of IG `b41c5a4a7e9d`) |
 | `TestExecRetryRetiredE2EKernel` | #1287 against the real shared engine: a retiring lease-only record whose lease Close fails once is skipped while held and before its backoff, then retried and released by `RetryExecCleanups` |
 | `TestExecCleanupGoneRealCgroupfs` (package `integration`) | #1287's exec cleanup gone proof on the host's cgroup v2 hierarchy: live, missing path with a live ID, removed, and path reused by a new cgroup ID |
 
@@ -138,7 +138,15 @@ IG_EXEC_E2E_MODE=audit   ./igbackend.test -test.run '^TestExecMultiPolicyE2EKern
 ```
 
 The test creates and removes its pod (`slot-multi`). `IG_EXEC_E2E_MODE` is the mode of
-policy b; policies a and c are `enforce`.
+policy b, which binds first; policies a and c are `enforce`. In audit mode, adding a
+is retried as `switchToStrict` while the census refusal can clear.
+
+Results on 6.12.113 (containerd, product image of IG `b41c5a4a7e9d`), both pass:
+
+| Mode | Adding a to b | Removing a (births across it) | Adding c |
+| --- | --- | --- | --- |
+| `enforce` | in place, both Ready; x denied by b/b-deny-x, y by a/a-deny-y | b republished in place, Ready; 0 denied-path births ran (16 refused) | both Ready; y denied by c/c-deny-y |
+| `audit` | live Audit to Strict switch on the first refresh, both Ready; x would-deny by b, y denied by a | refused (Strict to Audit of a merged route), b not Ready; last-good route still denies y as a | both Ready; y denied by c/c-deny-y |
 
 ### Controller refusal (`TestExecRefusalControllerE2EKernel`)
 

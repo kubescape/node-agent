@@ -248,3 +248,55 @@ func imageOnlyAllows(exec api.ExecSection) bool {
 	}
 	return true
 }
+
+// keptAuditPolicies names the policies a refused Audit to Strict switch of a
+// merged plan leaves enforced as written: a Strict policy joined a running
+// Audit route, the switch waits or was refused, and the last-good Audit
+// route still runs. Each exec policy of that route, at the identity
+// (generation) it runs, keeps its own status; the Strict policy (not on the
+// route) carries the refusal. Only when backendErr is nothing but the
+// switch's refusal with the Audit route kept (keptAuditOnly): any other
+// failure, a pending rollback (the child Strict) or an unknown outcome
+// fails every policy as before.
+func keptAuditPolicies(old installed, hasOld bool, backendErr error) map[PolicyIdentity]bool {
+	exec := old.committedExec()
+	if !hasOld || len(exec) == 0 || !ExecPlanAuditOnly(Plan{Policies: exec}) || !keptAuditOnly(backendErr) {
+		return nil
+	}
+	kept := make(map[PolicyIdentity]bool, len(exec))
+	for _, p := range exec {
+		kept[p.Identity] = true
+	}
+	return kept
+}
+
+// keptAuditOnly reports whether err is only an Audit to Strict refusal that
+// keeps the last-good Audit route: keeps-Audit refusals that claim it, IG's
+// census or drain refusals, and switch states that keep a last-good route.
+func keptAuditOnly(err error) bool {
+	found := false
+	var walk func(error) bool
+	walk = func(e error) bool {
+		switch u := e.(type) {
+		case nil:
+			return true
+		case *ExecKeepsAuditError:
+			found = true
+			return !u.Denied && !u.Unknown && !u.unconfirmed && !u.rollback
+		case *ExecModeSwitchTaintedError, *ExecModeSwitchDrainingError:
+			return true
+		case *execModeSwitchState:
+			found = true
+			return u.toStrict && !u.keepsNoLastGood()
+		case interface{ Unwrap() []error }:
+			for _, inner := range u.Unwrap() {
+				if !walk(inner) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	return walk(err) && found
+}
