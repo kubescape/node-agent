@@ -601,7 +601,18 @@ func TestConnectorListenerAndErrnos(t *testing.T) {
 	if err := conns.Update(key, value, ebpf.UpdateExist); err != nil {
 		t.Fatal(err)
 	}
-	expectPrefix(t, "upstream EINVAL", w.ask(w.gwCtr, gatewayUID, src6.String()+" "+strconv.Itoa(int(gw4.Port()))), errno(unix.EHOSTUNREACH))
+	req := src6.String() + " " + strconv.Itoa(int(gw4.Port()))
+	// fe80::/10 is in the fixed deny list: the guard refuses the connect.
+	expectPrefix(t, "denied link-local", w.ask(w.gwCtr, gatewayUID, req), errno(unix.EPERM))
+	allow, err := httpgateway.ParseProxyAllow("[fe80::1]:" + strconv.Itoa(int(dstOK6.Port())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deny, _ := httpgateway.ProxyDenySet([]string{dstDenied.Addr().String()})
+	if err := w.redirect.ReplaceProxyLimit(httpgateway.ProxySpec{Deny: deny, Allow: []httpgateway.ProxyAllow{allow}}); err != nil {
+		t.Fatal(err)
+	}
+	expectPrefix(t, "upstream EINVAL", w.ask(w.gwCtr, gatewayUID, req), errno(unix.EHOSTUNREACH))
 }
 
 // TestConnectorServesOnlyAPinnedGuard: a guard attached but not pinned (node-agent's pin failed) is
