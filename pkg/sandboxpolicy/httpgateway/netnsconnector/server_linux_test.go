@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/rlimit"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
 	"golang.org/x/sys/unix"
@@ -569,6 +570,49 @@ func TestConnectorRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectPrefix(t, "unbound pod", w.ask(w.gwCtr, gatewayUID, other.String()), errno(unix.EPERM))
+}
+
+// TestConnectorListenerAndErrnos: the listener field is accepted, and EINVAL means only a request not understood,
+// even when the upstream connect itself fails with EINVAL (an IPv6 link-local destination without a scope).
+func TestConnectorListenerAndErrnos(t *testing.T) {
+	w := newWorld(t)
+	w.startConnector(DefaultLimits)
+	w.guard()
+	errno := func(e syscall.Errno) string { return "err " + strconv.Itoa(int(e)) }
+	src := w.client(dstOK)
+	expectPrefix(t, "with the listener", w.ask(w.gwCtr, gatewayUID, src.String()+" "+strconv.Itoa(int(gw4.Port()))), fmt.Sprintf("ok %s", dstOK))
+	expectPrefix(t, "without the listener", w.ask(w.gwCtr, gatewayUID, src.String()), fmt.Sprintf("ok %s", dstOK))
+	expectPrefix(t, "a malformed listener", w.ask(w.gwCtr, gatewayUID, src.String()+" 0"+strconv.Itoa(int(gw4.Port()))), errno(unix.EINVAL))
+
+	src6 := w.client(dstOK6)
+	expectPrefix(t, "before the rewrite", w.ask(w.gwCtr, gatewayUID, src6.String()), fmt.Sprintf("ok %s", dstOK6))
+	conns, err := ebpf.LoadPinnedMap(filepath.Join(w.pinDir, httpgateway.MapConns), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conns.Close() }()
+	key := httpgateway.EncodeConnKey(httpgateway.ConnKey{Addr: src6.Addr(), Port: src6.Port()})
+	var value [httpgateway.ConnValueSize]byte
+	if err := conns.Lookup(key, &value); err != nil {
+		t.Fatal(err)
+	}
+	ll := netip.MustParseAddr("fe80::1").As16()
+	copy(value[16:32], ll[:])
+	if err := conns.Update(key, value, ebpf.UpdateExist); err != nil {
+		t.Fatal(err)
+	}
+	req := src6.String() + " " + strconv.Itoa(int(gw4.Port()))
+	// fe80::/10 is in the fixed deny list: the guard refuses the connect.
+	expectPrefix(t, "denied link-local", w.ask(w.gwCtr, gatewayUID, req), errno(unix.EPERM))
+	allow, err := httpgateway.ParseProxyAllow("[fe80::1]:" + strconv.Itoa(int(dstOK6.Port())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deny, _ := httpgateway.ProxyDenySet([]string{dstDenied.Addr().String()})
+	if err := w.redirect.ReplaceProxyLimit(httpgateway.ProxySpec{Deny: deny, Allow: []httpgateway.ProxyAllow{allow}}); err != nil {
+		t.Fatal(err)
+	}
+	expectPrefix(t, "upstream EINVAL", w.ask(w.gwCtr, gatewayUID, req), errno(unix.EHOSTUNREACH))
 }
 
 // TestConnectorServesOnlyAPinnedGuard: a guard attached but not pinned (node-agent's pin failed) is

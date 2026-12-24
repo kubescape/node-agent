@@ -6,9 +6,11 @@ package httpgateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -238,6 +240,89 @@ func TestHandoffWaitsForTheGatewayPodsLimit(t *testing.T) {
 	f.probe(time.Second)
 	if len(f.sets) != 1 {
 		t.Fatalf("sets %v", f.sets)
+	}
+}
+
+// A standby whose sockets are not the pod it claims (a host-network process on the free pair) is refused and reported
+// once; the same answers without the check move the redirect.
+func TestHandoffRefusesAStandbyNotBoundToItsPod(t *testing.T) {
+	for _, checked := range []bool{true, false} {
+		t.Run(fmt.Sprintf("checked %v", checked), func(t *testing.T) {
+			f := newHandoffFixture(t)
+			var asked []string
+			if checked {
+				f.p.owns = func(_ context.Context, p PortPair, uid string) error {
+					asked = append(asked, fmt.Sprintf("%d/%d %s", p.Listener, p.Health, uid))
+					return errors.New("a socket listening on port 18445 belongs to cgroup 7, outside the gateway pods")
+				}
+			}
+			*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+			*f.b = servingHealth(f.now, f.now)
+			f.probe(0)
+			for range 30 {
+				f.probe(time.Second)
+			}
+			if !checked {
+				if len(f.sets) != 1 {
+					t.Fatalf("without the check: sets %v, want one move", f.sets)
+				}
+				return
+			}
+			n := 0
+			for _, err := range f.errs {
+				if strings.Contains(err.Error(), "outside the gateway pods") {
+					n++
+				}
+			}
+			if len(f.sets) != 0 || n != 1 {
+				t.Fatalf("sets %v, %d reports; want no move and one report", f.sets, n)
+			}
+			if want := "18445/18446 " + f.b.PodUID; len(asked) == 0 || asked[0] != want {
+				t.Fatalf("asked %v, want %s", asked, want)
+			}
+			// The active pod down: every healthy round reaches the check, and the same claimed UID with a new start
+			// time each round is still one report.
+			*f.a = Health{}
+			uid := f.b.PodUID
+			for i := range 5 {
+				*f.b = servingHealth(f.now.Add(time.Duration(i+1)*time.Second), f.now)
+				f.b.PodUID = uid
+				f.probe(time.Second)
+			}
+			n = 0
+			for _, err := range f.errs {
+				if strings.Contains(err.Error(), "outside the gateway pods") {
+					n++
+				}
+			}
+			if len(f.sets) != 0 || n != 1 {
+				t.Fatalf("active pod down: sets %v, %d reports; want no move and one report", f.sets, n)
+			}
+		})
+	}
+}
+
+func TestCheckListeners(t *testing.T) {
+	pod, gateways := map[uint64]bool{10: true, 11: true}, map[uint64]bool{20: true}
+	ports := []uint16{18445, 18446}
+	for _, c := range []struct {
+		name string
+		all  []listener
+		err  string
+	}{
+		{"the pod's", []listener{{18445, 10}, {18446, 11}, {80, 99}}, ""},
+		{"shared with another gateway pod", []listener{{18445, 10}, {18445, 20}, {18446, 11}}, ""},
+		{"nothing on the health port", []listener{{18445, 10}}, "no socket of the pod listens on port 18446"},
+		{"only another gateway pod", []listener{{18445, 20}, {18446, 11}}, "no socket of the pod listens on port 18445"},
+		{"another cgroup", []listener{{18445, 99}, {18446, 11}}, "outside the gateway pods"},
+		{"another cgroup beside the pod's", []listener{{18445, 10}, {18445, 99}, {18446, 11}}, "outside the gateway pods"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := checkListeners(c.all, ports, pod, gateways)
+			if (c.err == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.err)) {
+				t.Fatalf("err %v, want %q", err, c.err)
+			}
+		})
 	}
 }
 
@@ -697,5 +782,146 @@ func TestHandoffWaitsOnATimeoutButNotOnARefusal(t *testing.T) {
 	f.probe(time.Second)
 	if len(f.sets) != 2 || f.sets[1] != pairA.Listener {
 		t.Fatalf("a refusing pod kept the redirect: %v", f.sets)
+	}
+}
+
+// A terminating gateway pod still limited may share the pair's ports (the shared-port upgrade); the pod itself is not
+// its own peer.
+func TestGatewayPeers(t *testing.T) {
+	got := gatewayPeers(map[string]string{"uid-a": "pods/a", "uid-b": "pods/b"}, []string{"pods/old", "pods/a"}, "pods/a")
+	slices.Sort(got)
+	if want := []string{"pods/b", "pods/old"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+// The ownership check gets the round's context, so the round's deadline bounds it.
+func TestHandoffOwnershipCheckGetsTheRoundDeadline(t *testing.T) {
+	f := newHandoffFixture(t)
+	var deadlines []time.Time
+	f.p.owns = func(ctx context.Context, _ PortPair, _ string) error {
+		d, _ := ctx.Deadline()
+		deadlines = append(deadlines, d)
+		return errors.New("refused")
+	}
+	*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+	*f.b = servingHealth(f.now, f.now)
+	f.probe(0)
+	f.now = f.now.Add(30 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	want, _ := ctx.Deadline()
+	f.p.Probe(ctx)
+	if len(deadlines) == 0 || !deadlines[len(deadlines)-1].Equal(want) {
+		t.Fatalf("deadlines %v, want %v", deadlines, want)
+	}
+}
+
+// hangProber answers only when the context ends, like an endpoint that accepts and never responds.
+type hangProber struct{}
+
+func (hangProber) Probe(ctx context.Context) Health {
+	<-ctx.Done()
+	return Health{TimedOut: true}
+}
+
+// A hanging active endpoint leaves the ownership check a live context, so a healthy standby still takes over.
+func TestHandoffOwnershipKeepsTimeWhenTheActivePodHangs(t *testing.T) {
+	f := newHandoffFixture(t)
+	*f.b = servingHealth(f.now, f.now)
+	f.p.probe = func(p PortPair) Prober {
+		if p == pairA {
+			return hangProber{}
+		}
+		return fixedProber{f.b}
+	}
+	var ownErrs []error
+	f.p.owns = func(ctx context.Context, _ PortPair, _ string) error {
+		ownErrs = append(ownErrs, ctx.Err())
+		return ctx.Err()
+	}
+	for i := 0; i < 4 && len(f.sets) == 0; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		f.p.Probe(ctx)
+		cancel()
+		f.now = f.now.Add(f.p.healthyFor)
+	}
+	if len(f.sets) != 1 || f.sets[0] != pairB.Listener {
+		t.Fatalf("moves %v, want one to %d; ownership context errors %v", f.sets, pairB.Listener, ownErrs)
+	}
+	for _, err := range ownErrs {
+		if err != nil {
+			t.Fatalf("the ownership check got an ended context: %v", ownErrs)
+		}
+	}
+}
+
+func TestProbeContextLeavesTimeForOwnership(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	round, _ := ctx.Deadline()
+	pctx, pcancel := probeContext(ctx)
+	defer pcancel()
+	d, ok := pctx.Deadline()
+	if !ok || !d.Before(round.Add(-300*time.Millisecond)) {
+		t.Fatalf("probe deadline %v, round deadline %v: want the probes to end well before the round", d, round)
+	}
+	nctx, ncancel := probeContext(context.Background())
+	defer ncancel()
+	if _, ok := nctx.Deadline(); ok {
+		t.Fatal("a round with no deadline gave the probes one")
+	}
+}
+
+// deadlineProber records the deadline its context carries; each prober has its own slot (they run concurrently).
+type deadlineProber struct {
+	h    *Health
+	seen *time.Time
+}
+
+func (p deadlineProber) Probe(ctx context.Context) Health {
+	*p.seen, _ = ctx.Deadline()
+	return *p.h
+}
+
+// Without a possible ownership check the probes keep the whole round: no owns hook, or a finished return to A.
+func TestHandoffProbesKeepTheRoundWhenOwnershipCannotRun(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(f *handoffFixture)
+	}{
+		{"no owns hook", func(f *handoffFixture) { f.p.owns = nil }},
+		{"return to A done", func(f *handoffFixture) {
+			f.p.owns = func(context.Context, PortPair, string) error { return nil }
+			f.p.returning, f.p.active = true, pairA.Listener
+		}},
+		{"directory not checked", func(f *handoffFixture) {
+			f.p.owns = func(context.Context, PortPair, string) error { return nil }
+			f.p.noPublish, f.p.standbySince = true, f.now
+		}},
+		{"no healthy standby yet", func(f *handoffFixture) {
+			f.p.owns = func(context.Context, PortPair, string) error { return nil }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHandoffFixture(t)
+			*f.a = servingHealth(f.now.Add(-time.Hour), f.now)
+			*f.b = servingHealth(f.now, f.now)
+			var seen [2]time.Time
+			f.p.probe = func(p PortPair) Prober {
+				if p == pairA {
+					return deadlineProber{f.a, &seen[0]}
+				}
+				return deadlineProber{f.b, &seen[1]}
+			}
+			tc.set(f)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			want, _ := ctx.Deadline()
+			f.p.Probe(ctx)
+			if !seen[0].Equal(want) || !seen[1].Equal(want) {
+				t.Fatalf("probe deadlines %v, want both %v", seen, want)
+			}
+		})
 	}
 }

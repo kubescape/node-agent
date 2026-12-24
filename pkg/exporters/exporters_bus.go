@@ -49,10 +49,17 @@ func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName
 	if csvExp != nil {
 		exporters = append(exporters, csvExp)
 	}
-	if exportersConfig.HTTPExporterConfig == nil {
+	// LoadConfig always sets HTTPExporterConfig, because it has default bulk
+	// values, so an empty URL also means that no endpoint is configured.
+	if exportersConfig.HTTPExporterConfig == nil || exportersConfig.HTTPExporterConfig.URL == "" {
 		if httpURL := os.Getenv("HTTP_ENDPOINT_URL"); httpURL != "" {
-			exportersConfig.HTTPExporterConfig = &HTTPExporterConfig{}
-			exportersConfig.HTTPExporterConfig.URL = httpURL
+			// Copy it: the caller's configuration is shared with other senders.
+			httpConfig := HTTPExporterConfig{}
+			if exportersConfig.HTTPExporterConfig != nil {
+				httpConfig = *exportersConfig.HTTPExporterConfig
+			}
+			httpConfig.URL = httpURL
+			exportersConfig.HTTPExporterConfig = &httpConfig
 		}
 	}
 	if exportersConfig.HTTPExporterConfig != nil {
