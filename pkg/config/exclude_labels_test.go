@@ -74,3 +74,12 @@ func TestLoadConfig_ExcludeLabelsListOfObjects(t *testing.T) {
 
 	assert.Equal(t, map[string][]string{"app": {"debug-pod"}, "jobName": {"b"}}, cfg.ExcludeLabels)
 }
+
+func TestLoadConfig_ExcludeLabelsSameKeyInBothForms(t *testing.T) {
+	// the order of a map is random, so one load is not enough
+	for range 50 {
+		cfg := loadConfigFile(t, `{"excludeLabels": {"jobName": ["a"], "jobname": ["b"]}, "excludeLabels::jobName": ["c"]}`)
+
+		require.Equal(t, map[string][]string{"jobName": {"c"}, "jobname": {"b"}}, cfg.ExcludeLabels)
+	}
+}

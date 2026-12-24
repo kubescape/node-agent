@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/netip"
 	"os"
@@ -773,7 +774,9 @@ func excludeLabelsAsWritten(file map[string]any) map[string]map[string]any {
 			written[lowerKey][key] = value
 		}
 	}
-	for setting, value := range file {
+	// The order decides when the same key is written twice: like in Viper, "excludeLabels::<key>" wins.
+	for _, setting := range slices.Sorted(maps.Keys(file)) {
+		value := file[setting]
 		if strings.EqualFold(setting, name) {
 			add(value)
 			list, _ := value.([]any)
