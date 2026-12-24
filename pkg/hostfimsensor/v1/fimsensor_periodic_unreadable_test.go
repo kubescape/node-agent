@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kubescape/node-agent/pkg/exporters"
+	"github.com/kubescape/node-agent/pkg/hostfimsensor/v1/filetree"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -151,4 +152,39 @@ func TestPeriodicKeepsTheSnapshotAtTheNodeLimit(t *testing.T) {
 	got := newEvents(t, sensor)
 	t.Logf("after the limit: %q", got)
 	assert.Equal(t, []string{"remove /etc/ssl/keys/a"}, got)
+}
+
+// checkParents checks that each node of the last snapshot has a parent in this snapshot.
+func checkParents(t *testing.T, sensor *HostFimSensorPeriodic) {
+	t.Helper()
+	require.NoError(t, sensor.directorySnapshots["/etc"].GetCurrentSnapshot().Walk(func(node *filetree.FileNode) error {
+		for _, child := range node.GetChildren() {
+			assert.Same(t, node, child.Parent, child.Path)
+		}
+		return nil
+	}))
+}
+
+// A scan that is not used must not leave its nodes in the last snapshot.
+func TestPeriodicNodeLimitWithAnUnreadablePath(t *testing.T) {
+	hostPath, etc := unreadableTestTree(t)
+	sensor := unreadableTestSensor(hostPath, 8)
+	require.NoError(t, sensor.Start())
+	defer sensor.Stop()
+	last := sensor.directorySnapshots["/etc"].GetCurrentSnapshot()
+
+	require.NoError(t, os.Chmod(filepath.Join(etc, "ssl", "keys"), 0o700))
+	for _, name := range []string{"z1", "z2", "z3", "z4", "z5"} {
+		require.NoError(t, os.WriteFile(filepath.Join(etc, name), nil, 0o644))
+	}
+	withoutRootAccess(t, func() { assert.Empty(t, newEvents(t, sensor)) })
+	require.Same(t, last, sensor.directorySnapshots["/etc"].GetCurrentSnapshot(), "above the node limit")
+	checkParents(t, sensor)
+
+	for _, name := range []string{"z1", "z2", "z3", "z4", "z5"} {
+		require.NoError(t, os.Remove(filepath.Join(etc, name)))
+	}
+	withoutRootAccess(t, func() { assert.Empty(t, newEvents(t, sensor)) })
+	require.NotSame(t, last, sensor.directorySnapshots["/etc"].GetCurrentSnapshot())
+	checkParents(t, sensor)
 }

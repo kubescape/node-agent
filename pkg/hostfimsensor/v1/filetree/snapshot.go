@@ -23,6 +23,8 @@ type SnapshotManager struct {
 
 	unreadPaths int   // paths that the running scan could not read
 	unreadError error // the first error of these paths
+
+	keptNodes map[*FileNode]*FileNode // nodes of the last snapshot in the running scan, with their new parent
 }
 
 // SnapshotConfig holds configuration for snapshot creation
@@ -48,6 +50,8 @@ func NewSnapshotManager(maxNodes int, config SnapshotConfig) *SnapshotManager {
 func (sm *SnapshotManager) CreateSnapshot(rootPath string) (*FileTree, error) {
 	tree := NewFileTree()
 	sm.unreadPaths, sm.unreadError = 0, nil
+	sm.keptNodes = make(map[*FileNode]*FileNode)
+	defer func() { sm.keptNodes = nil }()
 	var lastRoot *FileNode
 	if sm.currentSnapshot != nil {
 		lastRoot = sm.currentSnapshot.GetRoot()
@@ -80,6 +84,11 @@ func (sm *SnapshotManager) CreateSnapshot(rootPath string) (*FileTree, error) {
 			helpers.String("path", rootPath))
 
 		return nil, fmt.Errorf("snapshot node count %d exceeds limit %d", tree.GetNodeCount(), sm.maxNodes)
+	}
+
+	// The scan is accepted, so the kept nodes now belong to its tree
+	for node, parent := range sm.keptNodes {
+		parent.AddChild(node)
 	}
 
 	// Rotate snapshots
@@ -218,7 +227,9 @@ func (sm *SnapshotManager) keepLast(err error, tree *FileTree, parentNode *FileN
 		if parentNode == nil {
 			tree.SetRoot(last)
 		} else {
-			parentNode.AddChild(last)
+			// The parent of last is set later, because the last snapshot stays if this scan fails
+			parentNode.Children[last.Name] = last
+			sm.keptNodes[last] = parentNode
 			tree.IncrementNodeCount()
 		}
 		countDescendants(tree, last)
