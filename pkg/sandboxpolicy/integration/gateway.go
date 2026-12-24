@@ -369,6 +369,12 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		OnHandoff: func(from, to uint16, started time.Time) {
 			logger.L().Info("sandbox gateway handoff: the redirect moved to the new gateway pod", helpers.Int("from", int(from)), helpers.Int("to", int(to)), helpers.String("podStartedAt", started.Format(time.RFC3339)))
 		},
+		OnPinDropped: func(name string) {
+			logger.L().Warning("sandbox gateway redirect: the pinned map's layout changed on upgrade, replaced by an empty one; for conns, live redirected connections are refused once and reconnect", helpers.String("map", name))
+			if s.options.Metrics != nil {
+				s.options.Metrics.ReportSandboxPolicyGatewayPinDropped(name)
+			}
+		},
 		Gate:         o.Gate,
 		LookupSocket: o.LookupSocket,
 		ProcessorGID: o.ProcessorGID,

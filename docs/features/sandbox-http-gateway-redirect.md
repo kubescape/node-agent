@@ -63,7 +63,9 @@ Then:
   otherwise, so the client falls back to IPv4.
 - Once the connection is established, a sockops program writes its entry to
   `conns`, keyed by the socket's own address and port (real IPv6 or
-  IPv4-mapped). The entry holds the bound cgroup, the pid, the binding id and
+  IPv4-mapped) and the gateway listener port it connected to. During a
+  handoff one pod address and port can hold a connection to each listener at
+  once, so the listener keeps their entries apart. The entry holds the bound cgroup, the pid, the binding id and
   the original destination. It is deleted when the socket closes.
 
 With no gateway configured nothing is redirected. A binding that is failing
@@ -501,8 +503,8 @@ version pinned at another cgroup (the cgroup root) are replaced: the new link
 is attached first, then the old one is detached, so there is no moment with
 neither. A connection made in the microseconds both run can lose its
 original destination and be reset by the gateway. A pinned map whose definition changed (the
-`cfg` and `stats` maps of an earlier version) is replaced by an empty one, except
-`bindings`: its entries are copied into the new map and checked before any link
+`cfg` and `stats` maps of an earlier version, or the 18-byte `conns`) is replaced
+by an empty one, logged and counted (see "Pinned maps"), except `bindings`: its entries are copied into the new map and checked before any link
 gets the new programs, and the new map then replaces the pin in one rename, so a
 bound pod stays redirected while the first reconcile waits for the gateway. If
 the copy fails, the load fails and the old programs and map keep enforcing. The
@@ -661,8 +663,9 @@ connection from the gateway's uid; it parses no traffic.
 
 **Protocol.** One request per connection on a unix socket
 (`/run/kubescape-sandbox-connector/connector.sock`):
-`socket <pod ip:port>\n`, the pod address as Envoy prints
-`%DOWNSTREAM_REMOTE_ADDRESS%`. The answer is `ok <destination>\n` with the
+`socket <pod ip:port>[ <listener port>]\n`, the pod address as Envoy prints
+`%DOWNSTREAM_REMOTE_ADDRESS%` and, optionally, the gateway listener port the
+connection came in on. The answer is `ok <destination>\n` with the
 socket in `SCM_RIGHTS`, or `err <errno>\n`. The socket is a non-blocking TCP
 socket created in the pod's namespace, already connecting to the connection's
 original destination: the gateway never chooses where it goes. The gateway's
@@ -683,13 +686,18 @@ node's connector serves.
   every link of it (its `connector_cgroups` entry is 2, written only after the
   last pin), else `ENOLINK`. A link attached but not pinned would go with
   node-agent's process while the gateway still holds the socket;
-- `conns` has an entry for the pod address and port: a live connection the
-  pod's redirect sent to this node's gateway. Its cgroup must still be bound
+- `conns` has an entry for the pod address and port on the listener port the
+  request names; a request without one takes the gateway port and the
+  draining port from `cfg`, and the pod socket must have an entry on exactly
+  one of them (two are two connections, and the request does not say which);
+  any lookup that fails for another reason than a missing key refuses the request.
+  The entry is a live connection the pod's redirect sent to this node's gateway. Its cgroup must still be bound
   with the same binding id, and its destination must not be the gateway
   listener itself (a connection made straight to the listener is recorded for
   attribution, never forwarded), else `EPERM`;
 - the rate limits: 200 sockets a second (burst 400) per pod address, 20 a
-  second (burst 64) per redirected connection, else `EPERM`. Past 8192
+  second (burst 64) per redirected connection (the pod address and port and
+  its gateway listener), else `EPERM`. Past 8192
   remembered sources only refilled budgets are forgotten; a new source is
   refused rather than resetting a spent one; at most 64
   requests at once, else `EAGAIN`;
@@ -857,9 +865,10 @@ Envoy's `original_dst` listener filter, which calls
 destination before netfilter saw it, so the kernel has no answer. A
 `cgroup/getsockopt` program answers instead: on a socket whose local port is
 the gateway port (or `drain_port`, the listener a blue/green handoff left, see
-"Gateway upgrades"), it looks up the socket's peer address and port in `conns`
-(the peer of the accepted socket is the pod socket, which is the `conns` key;
-a dual-stack listener sees an IPv4 peer in its mapped form) and returns the
+"Gateway upgrades"), it looks up the socket's peer address and port and its own
+local port (the listener that accepted it) in `conns` (the peer of the accepted
+socket is the pod socket, which is the `conns` key with the listener; a
+dual-stack listener sees an IPv4 peer in its mapped form) and returns the
 original destination. It answers only a socket accepted on the gateway's own
 address (`gateway_ip4`, the IPv6 gateway address, or the mapped IPv4 one on a
 dual-stack listener), as defence in depth. At `SOL_IP` it answers a `sockaddr_in` for an IPv4
@@ -1070,13 +1079,27 @@ compiled object and the constants disagree.
 | Map | Key | Value |
 |---|---|---|
 | `bindings` | cgroup id, u64 (8 bytes) | binding id u32, posture u8 (0 allow, 1 deny), gate u8 (0 redirecting, 1 failing open, 2 recovering), padded to 8 bytes |
-| `conns` | the pod socket's address 16 bytes, port u16 (18 bytes) | cgroup id u64, pid u32, binding id u32, original destination address 16 bytes and port u16, padded to 40 bytes |
+| `conns` | the pod socket's address 16 bytes, port u16, the gateway listener port it connected to u16 (20 bytes) | cgroup id u64, pid u32, binding id u32, original destination address 16 bytes and port u16, padded to 40 bytes |
 | `skip` | cgroup id, u64 (8 bytes) | u8 |
 
 Integers are in host byte order, ports included. Addresses are in network
 order, IPv4 in its IPv6-mapped form (`::ffff:a.b.c.d`). `conns.cgroup` is the cgroup whose binding
 matched, so it is always a key of `bindings`. `conns.pid` is the thread group
-id as the initial pid namespace sees it. `conns` is an LRU hash.
+id as the initial pid namespace sees it. `conns` is an LRU hash. The listener
+is the gateway listener port (the one in use, or the draining one during a
+handoff), the pod socket's remote port after the redirect.
+
+**The 20-byte `conns` key (upgrade).** Earlier versions keyed `conns` by the
+pod socket alone (18 bytes). The gateway's processor reads both layouts, by
+the pinned map's key size, and follows a re-pinned map, from sandbox-gateway
+#65 on: deploy that release on every cluster before this node-agent. An older
+processor refuses a 20-byte map, so every redirected connection would fail
+closed until its gateway pod restarts. At this upgrade node-agent replaces the
+pinned 18-byte `conns` by an empty 20-byte one (entries are not carried over):
+redirected connections that are open then lose their entry, the gateway
+refuses them once (fail closed) and the clients reconnect. node-agent logs
+each map it replaces this way and counts it in
+`node_agent.sandbox_policy.gateway.pin_dropped.total` (attribute `map`).
 
 The directory also holds the `bypass` map, which node-agent fills from each
 bound pod's `sandbox.kubescape.io/gateway-bypass` annotation; its layout and
@@ -1154,6 +1177,12 @@ runner's) do not change the result. The kill tests include accepted
 connections whose listener closed, and listeners of each family
 (`TestKillListenerFamilies` drops the passive mark to test the listener pass).
 `TestReplaceKeys*` check the deny map replacement on a full map.
+`TestSamePodPortOnBothListeners` binds one pod address and port to a connection on
+each gateway listener during a handoff and checks both `conns` entries keep their
+own original destination (with the listener out of the key the second overwrites
+the first); `TestProxyOrigDstDrainingListener` checks `SO_ORIGINAL_DST` answers
+each listener from its own entry; `TestUpgradeDropsOldConns` that an 18-byte
+pinned `conns` is replaced and reported once.
 `TestLeaseFailsAllowOpen` checks that a lapsed lease sends an `allow` binding
 direct (any gate value) and keeps a `deny` one redirecting, and that a renewal
 reports the lapse and sets the recovery flag; `TestLoadKeepsLease` that a
@@ -1207,7 +1236,9 @@ and IPv6 address, and the socket is owned by the gateway's uid),
 `TestConnectorRefuses` (each refusal next to an accepted request, the check
 request, a connection straight to the listener),
 `TestConnectorServesOnlyAPinnedGuard` (a link attached but not pinned, then a
-node-agent restart) and `TestConnectorNeedsAMemoryLimit`. `TestConnectorThroughEnvoy` runs stock Envoy as
+node-agent restart), `TestConnectorPicksTheListener` (the request's listener
+selects the entry; without one, a pod socket with an entry on both the gateway
+and the draining listener is refused) and `TestConnectorNeedsAMemoryLimit`. `TestConnectorThroughEnvoy` runs stock Envoy as
 uid 101 with no capability and sandbox-gateway's shim against the real
 connector and guard; it runs only when `NETNSCONN_TEST_ENVOY` names an Envoy
 binary and `NETNSCONN_TEST_SHIM` the shim.

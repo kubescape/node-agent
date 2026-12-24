@@ -6,12 +6,13 @@
 // capability. It runs as root in its own container of node-agent's pod, and answers one request per
 // connection on a unix socket only the gateway's Envoy may use:
 //
-//	socket <pod ip:port>\n   ->  ok <original destination>\n + the socket (SCM_RIGHTS), or err <errno>\n
-//	check\n                  ->  ok\n once node-agent's guard is attached and pinned, or err <errno>\n
+//	socket <pod ip:port>[ <listener port>]\n  ->  ok <original destination>\n + the socket (SCM_RIGHTS), or err <errno>\n
+//	check\n                                   ->  ok\n once node-agent's guard is attached and pinned, or err <errno>\n
 //
 // A gateway pod runs check before its Envoy starts, so it takes connections only once the connector serves.
 //
-// The pod address and port must be a live redirected connection in node-agent's conns map. The
+// The pod address and port must be a live redirected connection in node-agent's conns map, on the
+// gateway listener port given, or else on the only gateway listener that has one. The
 // socket is created in that pod's namespace and already connecting to the connection's original
 // destination; node-agent's guard on this container's cgroup keeps the gateway from connecting,
 // binding or listening with it anywhere else.
@@ -22,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -31,21 +33,32 @@ const MaxRequest = 128
 
 var errBadRequest = errors.New("not a socket request")
 
-// ParseRequest returns the pod address and port of a request line.
-func ParseRequest(line []byte) (netip.AddrPort, error) {
+// ParseRequest returns the pod address and port of a request line, and its listener port (0: not given).
+func ParseRequest(line []byte) (netip.AddrPort, uint16, error) {
 	rest, ok := bytes.CutPrefix(line, []byte("socket "))
 	if !ok || len(line) > MaxRequest {
-		return netip.AddrPort{}, errBadRequest
+		return netip.AddrPort{}, 0, errBadRequest
 	}
 	rest, ok = bytes.CutSuffix(rest, []byte("\n"))
-	if !ok || bytes.ContainsAny(rest, " \n\x00%") {
-		return netip.AddrPort{}, errBadRequest
+	if !ok || bytes.ContainsAny(rest, "\n\x00%") {
+		return netip.AddrPort{}, 0, errBadRequest
 	}
-	ap, err := netip.ParseAddrPort(string(rest))
+	src, lis, hasListener := bytes.Cut(rest, []byte(" "))
+	ap, err := netip.ParseAddrPort(string(src))
 	if err != nil || ap.Port() == 0 || ap.Addr().Zone() != "" {
-		return netip.AddrPort{}, errBadRequest
+		return netip.AddrPort{}, 0, errBadRequest
 	}
-	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
+	var listener uint64
+	if hasListener {
+		// Decimal, no leading zero.
+		if len(lis) == 0 || lis[0] == '0' {
+			return netip.AddrPort{}, 0, errBadRequest
+		}
+		if listener, err = strconv.ParseUint(string(lis), 10, 16); err != nil {
+			return netip.AddrPort{}, 0, errBadRequest
+		}
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), uint16(listener), nil
 }
 
 // IsCheck reports a check request.

@@ -93,6 +93,7 @@ type OTELMetricsManager struct {
 	sandboxExecModeSwitchTotal      metric.Int64Counter
 	sandboxExecModeSwitchDrain      metric.Float64Histogram
 	sandboxExecModeSwitchIneligible metric.Float64Gauge
+	sandboxGatewayPinDropped        metric.Int64Counter
 
 	// Live container count — incremented on start, decremented on stop.
 	// Exposed as node_agent.container.count observable gauge.
@@ -292,6 +293,9 @@ func NewOTELMetricsManager(ownContainerID, ownPodUID string, hostCgroupMounted b
 	m.sandboxExecModeSwitchDrain = mustHistogram("node_agent.sandbox_policy.exec_mode_switch.drain_seconds",
 		"Duration of a live exec mode switch's exec backend call (committed, or refused while in-flight execs drained); other sections' work is not included", "s",
 		[]float64{0.01, 0.05, 0.1, 0.5, 1, 2.5, 5, 10, 15, 30})
+
+	m.sandboxGatewayPinDropped = mustCounter("node_agent.sandbox_policy.gateway.pin_dropped.total",
+		"Pinned gateway maps replaced by an empty one because their layout changed, by map")
 
 	m.sandboxExecModeSwitchIneligible = mustGauge("node_agent.sandbox_policy.exec_mode_switch.ineligible_bindings",
 		"Audit exec bindings whose policy moved toward Strict at the last reconcile, by census: ineligible (IG's class-change census read Audit history, a restart is needed) or unknown (the census could not be read)")
@@ -665,6 +669,10 @@ func (m *OTELMetricsManager) SetSandboxPolicyStartGateState(state string, curren
 
 func (m *OTELMetricsManager) ReportSandboxPolicyStartGateDisconnects(delta uint64) {
 	m.sandboxStartGateDisconnects.Add(context.Background(), sandboxDelta(delta))
+}
+
+func (m *OTELMetricsManager) ReportSandboxPolicyGatewayPinDropped(name string) {
+	m.sandboxGatewayPinDropped.Add(context.Background(), 1, metric.WithAttributes(attribute.String("map", name)))
 }
 
 func (m *OTELMetricsManager) ReportSandboxPolicyExecModeSwitch(direction, result string) {

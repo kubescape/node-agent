@@ -320,16 +320,8 @@ func (r *Redirect) adoptConnectorLinks() error {
 
 // GatewayListeners returns the gateway listener addresses in the pinned cfg map (none: no gateway).
 func GatewayListeners(pinDir string) ([]netip.AddrPort, error) {
-	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, "cfg"), &ebpf.LoadPinOptions{ReadOnly: true})
+	value, err := pinnedCfg(pinDir)
 	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = m.Close() }()
-	if m.ValueSize() < 24 {
-		return nil, fmt.Errorf("httpgateway: cfg value is %d bytes", m.ValueSize())
-	}
-	value := make([]byte, m.ValueSize())
-	if err := m.Lookup(uint32(0), value); err != nil {
 		return nil, err
 	}
 	port := binary.BigEndian.Uint16(value[4:])
@@ -342,4 +334,38 @@ func GatewayListeners(pinDir string) ([]netip.AddrPort, error) {
 		out = append(out, netip.AddrPortFrom(ip6, port))
 	}
 	return out, nil
+}
+
+// GatewayListenerPorts returns the ports whose accepted connections have conns entries: the gateway's and the
+// draining one's (none: no gateway).
+func GatewayListenerPorts(pinDir string) ([]uint16, error) {
+	value, err := pinnedCfg(pinDir)
+	if err != nil {
+		return nil, err
+	}
+	if netip.AddrFrom4([4]byte(value[0:4])).IsUnspecified() {
+		return nil, nil
+	}
+	out := []uint16{binary.BigEndian.Uint16(value[4:])}
+	if drain := binary.BigEndian.Uint16(value[drainOffset:]); drain != 0 && drain != out[0] {
+		out = append(out, drain)
+	}
+	return out, nil
+}
+
+// pinnedCfg returns the pinned cfg value, at least 24 bytes.
+func pinnedCfg(pinDir string) ([]byte, error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, "cfg"), &ebpf.LoadPinOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = m.Close() }()
+	if m.ValueSize() < 24 {
+		return nil, fmt.Errorf("httpgateway: cfg value is %d bytes", m.ValueSize())
+	}
+	value := make([]byte, m.ValueSize())
+	if err := m.Lookup(uint32(0), value); err != nil {
+		return nil, err
+	}
+	return value, nil
 }

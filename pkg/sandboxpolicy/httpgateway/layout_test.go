@@ -81,16 +81,24 @@ func TestLayoutKnownBytes(t *testing.T) {
 		}
 	}
 
-	key := EncodeConnKey(ConnKey{Addr: netip.MustParseAddr("10.1.2.3"), Port: 40000})
-	if want := cat(mapped(10, 1, 2, 3), u16(40000)); !bytes.Equal(key[:], want) {
+	ck := ConnKey{Addr: netip.MustParseAddr("10.1.2.3"), Port: 40000, Listener: 18445}
+	key := EncodeConnKey(ck)
+	if want := cat(mapped(10, 1, 2, 3), u16(40000), u16(18445)); !bytes.Equal(key[:], want) {
 		t.Errorf("conns key % x, want % x", key, want)
 	}
 	// The same key whether the address is written plain or mapped.
-	if again := EncodeConnKey(ConnKey{Addr: netip.MustParseAddr("::ffff:10.1.2.3"), Port: 40000}); again != key {
+	if again := EncodeConnKey(ConnKey{Addr: netip.MustParseAddr("::ffff:10.1.2.3"), Port: 40000, Listener: 18445}); again != key {
 		t.Errorf("conns key of the mapped form % x differs from % x", again, key)
 	}
-	if got, err := decodeConnKey(key[:]); err != nil || got != (ConnKey{Addr: netip.MustParseAddr("10.1.2.3"), Port: 40000}) {
+	// The same pod socket on the other listener is another key.
+	if other := EncodeConnKey(ConnKey{Addr: ck.Addr, Port: ck.Port, Listener: 18443}); other == key {
+		t.Errorf("conns keys of two listeners are both % x", key)
+	}
+	if got, err := decodeConnKey(key[:]); err != nil || got != ck {
 		t.Errorf("decode conns key: %+v %v", got, err)
+	}
+	if _, err := decodeConnKey(key[:18]); err == nil {
+		t.Error("decode an 18-byte conns key: no error")
 	}
 
 	value := cat(u64(0x1122334455), u32(4242), u32(7), mapped(203, 0, 113, 9), u16(443), make([]byte, 6))

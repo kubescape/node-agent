@@ -49,6 +49,9 @@ type Options struct {
 	HealthPort uint16
 	// ProcessorGID may search PinDir and read the ProcessorMaps pins (0: root only).
 	ProcessorGID int
+	// OnPinDropped is told the name of each pinned map Load replaced by an empty one because its definition changed
+	// (nil: not told).
+	OnPinDropped func(name string)
 }
 
 // staleMaps are pins an earlier version left that nothing reads any more.
@@ -157,7 +160,7 @@ func Load(opts Options) (*Redirect, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := dropIncompatiblePins(opts.PinDir, spec); err != nil {
+	if err := dropIncompatiblePins(opts.PinDir, spec, opts.OnPinDropped); err != nil {
 		return nil, err
 	}
 	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: opts.PinDir}, MapReplacements: carried})
@@ -355,8 +358,8 @@ func resolveUnder(root, rel string) (string, error) {
 // dropIncompatiblePins removes pinned maps whose definition the object
 // changed, except the carriedMaps, and pins nothing reads any more. Programs
 // still attached keep their own reference until their links get the new
-// programs.
-func dropIncompatiblePins(dir string, spec *ebpf.CollectionSpec) error {
+// programs. dropped (nil: none) is told each incompatible map removed.
+func dropIncompatiblePins(dir string, spec *ebpf.CollectionSpec, dropped func(name string)) error {
 	var errs []error
 	for name, ms := range spec.Maps {
 		if slices.Contains(carriedMaps, name) {
@@ -370,6 +373,8 @@ func dropIncompatiblePins(dir string, spec *ebpf.CollectionSpec) error {
 		if ms.Compatible(m) != nil {
 			if err := os.Remove(path); err != nil {
 				errs = append(errs, fmt.Errorf("httpgateway: remove the old %s map: %w", name, err))
+			} else if dropped != nil {
+				dropped(name)
 			}
 		}
 		_ = m.Close()

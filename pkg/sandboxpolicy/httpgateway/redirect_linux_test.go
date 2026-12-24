@@ -448,11 +448,14 @@ func (e *env) serve(addr netip.AddrPort, reply string) {
 // serveGateway stands in for the gateway listener: it looks each connection up
 // in conns by its remote address, as the processor does, and checks the entry
 // against the pid the client sent.
-func (e *env) serveGateway() {
+func (e *env) serveGateway() { e.serveGatewayOn(gatewayAddr) }
+
+// serveGatewayOn is serveGateway on another listener address.
+func (e *env) serveGatewayOn(addr netip.AddrPort) {
 	e.t.Helper()
-	l, err := net.Listen("tcp4", gatewayAddr.String())
+	l, err := net.Listen("tcp4", addr.String())
 	if err != nil {
-		e.t.Fatalf("listen %s: %v", gatewayAddr, err)
+		e.t.Fatalf("listen %s: %v", addr, err)
 	}
 	e.t.Cleanup(func() { l.Close() })
 	go func() {
@@ -472,7 +475,7 @@ func (e *env) gatewayConn(c net.Conn) {
 	line, _ := r.ReadString('\n')
 	pid, _ := strconv.Atoi(strings.TrimSpace(line))
 	remote := c.RemoteAddr().(*net.TCPAddr).AddrPort()
-	e.check(pid, ConnKey{Addr: remote.Addr().Unmap(), Port: remote.Port()})
+	e.check(pid, ConnKey{Addr: remote.Addr().Unmap(), Port: remote.Port(), Listener: c.LocalAddr().(*net.TCPAddr).AddrPort().Port()})
 	_, _ = c.Write([]byte("gateway\n"))
 	// Keep the connection for as long as the client does.
 	_, _ = r.ReadString('\n')
@@ -647,6 +650,42 @@ func (e *env) expectReply(name, got, want string) {
 	e.t.Helper()
 	if got != want && (want != "error" || !strings.HasPrefix(got, "error") || !strings.Contains(got, "operation not permitted")) {
 		e.t.Errorf("%s: %q, want %q", name, got, want)
+	}
+}
+
+// TestSamePodPortOnBothListeners: during a handoff one pod address and port can hold a connection to each gateway
+// listener at once; each keeps its own conns entry and original destination.
+func TestSamePodPortOnBothListeners(t *testing.T) {
+	e := newEnv(t)
+	next := netip.AddrPortFrom(gatewayAddr.Addr(), gatewayAddr.Port()+2)
+	e.serveGatewayOn(next)
+	dir, id := e.mkcgroup("pod")
+	if err := e.redirect.SetBinding(id, Binding{ID: 1, Posture: PostureDeny}); err != nil {
+		t.Fatal(err)
+	}
+	src := netip.AddrPortFrom(otherHost, 18481)
+	toOld, toNew := netip.AddrPortFrom(extHost, 443), netip.AddrPortFrom(extHost, 8080)
+	e.holdFrom(dir, id, src, toOld, "gateway")
+	if err := e.redirect.SetGatewayDraining(next, netip.Addr{}, 0, gatewayAddr.Port()); err != nil {
+		t.Fatal(err)
+	}
+	e.holdFrom(dir, id, src, toNew, "gateway")
+
+	conns, err := e.redirect.Conns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[uint16]netip.AddrPort{}
+	for k, c := range conns {
+		if k.Addr == src.Addr() && k.Port == src.Port() {
+			got[k.Listener] = c.OrigDst
+		}
+	}
+	if want := map[uint16]netip.AddrPort{gatewayAddr.Port(): toOld, next.Port(): toNew}; !maps.Equal(got, want) {
+		t.Errorf("conns entries of %s by listener: %v, want %v", src, got, want)
+	}
+	if matched, missed, wrong := e.counts(); matched != 2 || missed != 0 || wrong != 0 {
+		t.Errorf("gateway lookups: %d matched, %d missed, %d wrong; want 2 matched", matched, missed, wrong)
 	}
 }
 
@@ -953,6 +992,58 @@ func TestRestartKeepsRedirecting(t *testing.T) {
 		t.Errorf("after restart: replies %v, %d matched %d missed %d wrong", res.Replies, matched-before, missed, wrong)
 	}
 	e.expectReply("failing open after the upgrade", e.reply(openDir, openID, "tcp4", target), "direct")
+}
+
+// TestUpgradeDropsOldConns: a pinned conns map with the earlier 18-byte key is replaced by an empty one, and the
+// loader reports the drop; the next Load drops nothing.
+func TestUpgradeDropsOldConns(t *testing.T) {
+	e := newEnv(t)
+	e.mu.Lock()
+	e.redirect.Close()
+	e.redirect = nil
+	e.mu.Unlock()
+	path := filepath.Join(e.pinDir, MapConns)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	old, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.LRUHash, KeySize: 18, ValueSize: ConnValueSize, MaxEntries: 65536})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	if err := old.Pin(path); err != nil {
+		t.Fatal(err)
+	}
+	load := func() []string {
+		t.Helper()
+		var dropped []string
+		r, err := Load(Options{PinDir: e.pinDir, CgroupRoot: testCgroupRoot, AttachCgroup: filepath.Base(e.cgroup), Gateway: gatewayAddr,
+			OnPinDropped: func(name string) { dropped = append(dropped, name) }})
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		e.mu.Lock()
+		if e.redirect != nil {
+			e.redirect.Close()
+		}
+		e.redirect = r
+		e.mu.Unlock()
+		return dropped
+	}
+	if got := load(); !reflect.DeepEqual(got, []string{MapConns}) {
+		t.Errorf("dropped %v, want [%s]", got, MapConns)
+	}
+	m, err := ebpf.LoadPinnedMap(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.KeySize() != ConnKeySize {
+		t.Errorf("pinned conns key is %d bytes, want %d", m.KeySize(), ConnKeySize)
+	}
+	_ = m.Close()
+	if got := load(); len(got) != 0 {
+		t.Errorf("second load dropped %v, want nothing", got)
+	}
 }
 
 // TestCarryOverOpenErrorKeepsOldPin: an error other than a missing pin when
@@ -1289,7 +1380,7 @@ func (e *env) serve6(addr netip.AddrPort, reply string) {
 				if reply == "gateway6" {
 					pid, _ := strconv.Atoi(strings.TrimSpace(line))
 					remote := c.RemoteAddr().(*net.TCPAddr).AddrPort()
-					e.check(pid, ConnKey{Addr: remote.Addr().Unmap(), Port: remote.Port()})
+					e.check(pid, ConnKey{Addr: remote.Addr().Unmap(), Port: remote.Port(), Listener: c.LocalAddr().(*net.TCPAddr).AddrPort().Port()})
 				}
 				_, _ = c.Write([]byte(reply + "\n"))
 				_, _ = r.ReadString('\n')

@@ -15,8 +15,9 @@
 //       refused when there is none.
 //   cgroup/sendmsg4, sendmsg6  the same refusal for unconnected UDP.
 //   sockops                    when the connection is established the record
-//       moves to `conns`, keyed by the socket's local address and port; it is
-//       deleted when the socket closes. Every accepted socket below the attach
+//       moves to `conns`, keyed by the socket's local address and port and
+//       the gateway listener port it connected to; it is deleted when the
+//       socket closes. Every accepted socket below the attach
 //       point, bound or not, is marked in `passive`.
 //
 // Checked in this order, each one leaving the call alone: loopback, unspecified
@@ -68,6 +69,7 @@ struct binding {
 struct conn_key {
 	__u8 addr[16];
 	__u16 port; // host order
+	__u16 listener; // host order, the gateway listener port the pod connected to
 };
 
 struct conn {
@@ -453,6 +455,7 @@ int gw_sockops(struct bpf_sock_ops *skops)
 	__u32 w2 = skops->local_ip6[2];
 	__u32 w3 = skops->local_ip6[3];
 	__u32 port = skops->local_port; // host order
+	__u32 remote = skops->remote_port; // network order, in the upper 16 bits on little endian
 	__u32 state = skops->args[1];
 	struct bpf_sock *sk = skops->sk;
 	__u32 addr[4] = { 0, 0, V4_MAPPED, 0 };
@@ -482,6 +485,7 @@ int gw_sockops(struct bpf_sock_ops *skops)
 	}
 	__builtin_memcpy(k.addr, addr, sizeof(k.addr));
 	k.port = port;
+	k.listener = bpf_ntohl(remote);
 
 	if (op == BPF_SOCK_OPS_STATE_CB) {
 		bpf_map_delete_elem(&conns, &k);
@@ -500,7 +504,7 @@ int gw_sockops(struct bpf_sock_ops *skops)
 }
 
 // Gateway pod cgroup programs (Linux 5.7+, the gateway's floor is 6.5), never attached at the root.
-// getsockopt answers SO_ORIGINAL_DST from `conns` by the accepted socket's peer; a miss fails with EPERM.
+// getsockopt answers SO_ORIGINAL_DST from `conns` by the accepted socket's peer and listener port; a miss fails with EPERM.
 // connect4/6 and sendmsg4/6 refuse a `proxy_deny` destination unless `proxy_allow` has it.
 // setsockopt refuses source routing (IP_OPTIONS, IPv6 routing headers).
 //
@@ -660,6 +664,7 @@ int proxy_getsockopt(struct bpf_sockopt *ctx)
 		return orig_dst_refused(ctx);
 	__builtin_memcpy(k.addr, peer, sizeof(k.addr));
 	k.port = bpf_ntohs(peer_port);
+	k.listener = local_port;
 	v = bpf_map_lookup_elem(&conns, &k);
 	if (!v)
 		return orig_dst_refused(ctx);

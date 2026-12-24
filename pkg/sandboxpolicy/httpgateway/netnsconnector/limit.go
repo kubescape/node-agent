@@ -29,24 +29,30 @@ type bucket struct {
 	used time.Time
 }
 
-// limiter holds one token bucket per pod address and per pod address and port.
+// connID is one redirected connection: the pod socket and the gateway listener it connected to.
+type connID struct {
+	src      netip.AddrPort
+	listener uint16
+}
+
+// limiter holds one token bucket per pod address and per redirected connection.
 type limiter struct {
 	mu    sync.Mutex
 	cfg   Limits
 	pods  map[netip.Addr]*bucket
-	conns map[netip.AddrPort]*bucket
+	conns map[connID]*bucket
 }
 
 func newLimiter(cfg Limits) *limiter {
-	return &limiter{cfg: cfg, pods: map[netip.Addr]*bucket{}, conns: map[netip.AddrPort]*bucket{}}
+	return &limiter{cfg: cfg, pods: map[netip.Addr]*bucket{}, conns: map[connID]*bucket{}}
 }
 
-// allow takes one token for src's pod and one for src itself.
-func (l *limiter) allow(src netip.AddrPort, now time.Time) bool {
+// allow takes one token for src's pod and one for src's connection on listener.
+func (l *limiter) allow(src netip.AddrPort, listener uint16, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	pod := take(l.pods, src.Addr(), l.cfg.PodRate, l.cfg.PodBurst, now)
-	conn := take(l.conns, src, l.cfg.ConnRate, l.cfg.ConnBurst, now)
+	conn := take(l.conns, connID{src, listener}, l.cfg.ConnRate, l.cfg.ConnBurst, now)
 	if pod == nil || conn == nil {
 		return false
 	}
