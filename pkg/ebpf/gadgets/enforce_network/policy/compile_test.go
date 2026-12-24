@@ -376,6 +376,14 @@ policy:
 		{true, "0.0.0.0", 8080, ProtoTCP, RankDenyEnforce, "default"},
 		{true, "::", 8080, ProtoTCP, RankDenyEnforce, "default"},
 		{true, "0.0.0.0", 9090, ProtoTCP, RankAllow, "serve/metrics"},
+		// An IPv4-mapped address is matched as IPv4.
+		{true, "::ffff:127.0.0.1", 8080, ProtoTCP, RankAllow, "serve/loopback"},
+		{true, "::ffff:0.0.0.0", 8080, ProtoTCP, RankDenyEnforce, "default"},
+		// The any address matches only a CIDR that covers it: 0.0.0.0/0
+		// (metrics, IPv4 only) does not cover ::, which a dual-stack
+		// listener binds.
+		{true, "::", 9090, ProtoTCP, RankDenyEnforce, "default"},
+		{true, "::ffff:0.0.0.0", 9090, ProtoTCP, RankAllow, "serve/metrics"},
 		{true, "0.0.0.0", 9090, ProtoUDP, RankDenyEnforce, "default"},
 		// The egress deny does not reach listen, the listen allow not egress.
 		{true, "192.0.2.1", 80, ProtoTCP, RankDenyEnforce, "default"},

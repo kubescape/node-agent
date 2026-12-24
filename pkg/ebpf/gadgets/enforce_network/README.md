@@ -143,15 +143,31 @@ policy:
   default.
 - **Listen.** A listen rule matches the local address and port that the
   socket serves on, never the peer: the peer of an accept is not known when
-  `socket_accept` runs. `listen` (TCP, MPTCP and other stream sockets) is
-  judged on the bound address and port; a socket that was not bound is judged
-  as the any address with port 0 (the kernel picks the port after the hook).
-  `accept` is judged again on the listening socket, so a listener made before
-  the binding, or before a change to a deny, stops accepting. `bind` is judged
-  only for UDP, and only on a chosen port: a TCP bind is judged at `listen`,
-  and a bind to port 0 (a client's port) is not judged. A socket bound to the
-  any address (`0.0.0.0` or `::`) is judged as that address, so a rule that
-  allows `127.0.0.0/8` does not allow serving on every interface.
+  `socket_accept` runs. The verdict carries them in `local`; `dst` stays
+  empty (it is the destination of an egress verdict only).
+  - `listen` on a stream or seqpacket socket (TCP, MPTCP, SCTP or any other
+    protocol) is judged on the bound address and port; a socket that was not
+    bound is judged as the any address with port 0 (the kernel picks the port
+    after the hook).
+  - `accept` is judged again on the listening socket, so a listener made
+    before the binding, or before a change to a deny, stops accepting.
+  - `bind` is judged for every other socket type (UDP, UDP-Lite, raw, ping or
+    any other protocol), on an explicit port only: a stream bind is judged at
+    `listen`, and a bind to port 0 is not judged. UDP: a bind to an explicit
+    port is judged; receive itself is not (see Known limits).
+  - Families and protocols follow the egress hooks: only AF_INET and AF_INET6
+    sockets are judged (AF_UNIX, AF_VSOCK, netlink and packet sockets are not,
+    as an AF_UNIX `connect` is not), and a protocol other than TCP or UDP
+    matches only `any` rules and the default, so it is never allowed because
+    it is not recognised.
+  - The any address: a socket bound to `0.0.0.0` or `::` serves every address
+    and is judged as that address. Only a CIDR that covers it matches
+    (`0.0.0.0/0`, `::/0`, `0.0.0.0/32`), never `127.0.0.0/8`. A dual-stack
+    AF_INET6 listener on `::` (`IPV6_V6ONLY` 0, the Linux default) also
+    serves IPv4 but is judged as `::`, so an IPv4 rule such as `0.0.0.0/0`
+    does not allow it.
+  - An IPv4-mapped address (`::ffff:a.b.c.d`) is judged as IPv4, as on
+    egress.
 - **Deny** fails the connect, send, bind, listen or accept with `EPERM`
   before it happens. Audit allows and reports.
 - The decision (`network_policy.h`) takes only a slot, a direction, an address
@@ -166,12 +182,17 @@ policy:
   policy `Ready=False` with reason `NotEnforceable`; the part that can enforce
   still enforces. An allow on such a part never weakens enforcement and keeps
   Ready.
-- Listen: a UDP socket that was bound before its container was bound, or
-  before a deny applied to it, keeps receiving (UDP has no listen or accept to
-  judge again). A listening socket passed in from outside the container is
-  judged at each accept. An AF_INET6 socket bound to `::` also serves IPv4
-  unless `IPV6_V6ONLY` is set; it is judged as `::`, so a listen deny on an
-  IPv4 range alone does not cover it.
+- Listen, UDP and other datagram sockets: only a bind to an explicit port is
+  judged. These receive under an enforce listen deny:
+  - a socket bound to port 0, or never bound (the kernel gives it an
+    ephemeral port at its first send), which receives on that port;
+  - a socket bound before its container was bound, or before a deny applied
+    to it (UDP has no listen or accept to judge again);
+  - a socket passed in from outside the container.
+  A listening stream socket passed in is judged at each accept.
+- An AF_INET6 socket bound to `::` with `IPV6_V6ONLY` 0 also serves IPv4; it
+  is judged as `::`, so a listen deny on an IPv4 range alone does not cover
+  it (a deny on `::/0` or the default does).
 - A task is judged by its cgroup at the time of the call.
 - A socket that connected before its container was bound, or before a deny
   applied to it, keeps sending: a send without an address is not judged. A

@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,8 @@ func listenDeny(mode string) netpolicy.Document {
 		Listen: netpolicy.Section{Default: "deny", Rules: []netpolicy.Rule{
 			{Name: "loopback", Action: "allow", CIDRs: []string{"127.0.0.0/8", "::1/128"}},
 			{Name: "metrics", Action: "allow", CIDRs: []string{"0.0.0.0/0", "::/0"}, Ports: []netpolicy.PortRange{{From: 9090}}, Proto: "tcp"},
+			// IPv4 only: a dual-stack :: listener is judged as ::.
+			{Name: "any-v4", Action: "allow", CIDRs: []string{"0.0.0.0/0"}, Ports: []netpolicy.PortRange{{From: 18200}}, Proto: "tcp"},
 		}}}}
 }
 
@@ -101,6 +104,19 @@ func TestListenKernel(t *testing.T) {
 		{probeCase{"tcp6-listen", "::1", 18080}, "OK"},
 		{probeCase{"tcp4-listen", "0.0.0.0", 9090}, "OK"},
 		{probeCase{"tcp6-listen", "::", 9090}, "OK"},
+		// IPv4-mapped binds are judged as IPv4.
+		{probeCase{"tcp6-listen", "::ffff:127.0.0.1", 18080}, "OK"},
+		{probeCase{"tcp6-listen", "::ffff:0.0.0.0", 18080}, "EPERM"},
+		{probeCase{"tcp6-listen", "::ffff:0.0.0.0", 18200}, "OK"},
+		// A dual-stack :: listener (v6only 0) serves IPv4 too, but is
+		// judged as ::, which 0.0.0.0/0 does not cover.
+		{probeCase{"tcp4-listen", "0.0.0.0", 18200}, "OK"},
+		{probeCase{"tcp6-listen", "::", 18200}, "EPERM"},
+		// Another datagram protocol is judged at bind like UDP.
+		{probeCase{"raw4-bind", "0.0.0.0", 7}, "EPERM"},
+		{probeCase{"raw4-bind", "127.0.0.1", 7}, "OK"},
+		// Other families are not judged (as on egress).
+		{probeCase{"unix-listen", "test", 1}, "OK"},
 		// An unbound socket is judged as the any address, port 0.
 		{probeCase{"tcp4-listen-unbound", "0.0.0.0", 0}, "EPERM"},
 		// UDP serves at bind; the metrics rule is TCP only.
@@ -126,6 +142,19 @@ func TestListenKernel(t *testing.T) {
 	f.waitHook(t, 3)
 	f.waitHook(t, 4)
 	f.waitHook(t, 5)
+	// A listen verdict carries the local address, never a destination.
+	f.mu.Lock()
+	for _, h := range []uint32{3, 4, 5} {
+		for _, p := range f.ports[h] {
+			if p[0] != 0 {
+				t.Errorf("hook %d verdict has destination port %d", h, p[0])
+			}
+		}
+	}
+	if !slices.Contains(f.ports[4], [2]uint16{0, 18080}) || !slices.Contains(f.ports[3], [2]uint16{0, 9090}) {
+		t.Errorf("listen verdict ports %v, want local 18080 (listen) and 9090 (bind)", f.ports)
+	}
+	f.mu.Unlock()
 
 	// Audit: recorded, never denied.
 	if err := f.bindings.Bind(enforcement.Binding{Container: f.container, Slot: 1}); err != nil {
