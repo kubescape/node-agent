@@ -167,7 +167,8 @@ func (p ProcessDetails) RawCmd() string {
 // GetArg returns the value of a flag. The last one wins if the flag is repeated, as in the
 // flag parsers of Kubernetes and etcd.
 func (p ProcessDetails) GetArg(argName string) (value string, found bool) {
-	for idx, arg := range p.CmdLine {
+	for idx := 0; idx < len(p.CmdLine); idx++ {
+		arg := p.CmdLine[idx]
 		if !strings.HasPrefix(arg, argName) {
 			continue
 		}
@@ -179,7 +180,8 @@ func (p ProcessDetails) GetArg(argName string) (value string, found bool) {
 			continue
 		}
 		if idx+1 < len(p.CmdLine) {
-			value, found = p.CmdLine[idx+1], true
+			idx++ // the value can look like the flag
+			value, found = p.CmdLine[idx], true
 		} else {
 			value, found = "", true
 		}

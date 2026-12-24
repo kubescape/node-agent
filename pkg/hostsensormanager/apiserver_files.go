@@ -61,7 +61,8 @@ func processFile(proc *ProcessDetails, filePath string) (hostFile, absPath strin
 		if err != nil {
 			return "", filePath, err
 		}
-		filePath = path.Join(cwd, filePath)
+		// path.Join would remove "link/.." before the symlink is resolved
+		filePath = strings.TrimSuffix(cwd, "/") + "/" + filePath
 	}
 	hostFile, err = securejoin.SecureJoin(proc.RootDir(), filePath)
 	return hostFile, filePath, err

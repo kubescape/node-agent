@@ -89,6 +89,8 @@ func TestAPIServerFilesAreFoundAsTheAPIServerDoes(t *testing.T) {
 			map[string]string{"/work/audit.yaml": testAuditPolicy, "/audit.yaml": other}},
 		{"absolute symlink", []string{"--audit-policy-file=/etc/audit.yaml"}, "/etc/audit.yaml",
 			map[string]string{"/etc/audit.yaml": "symlink to /run/node-agent-test/audit.yaml", "/run/node-agent-test/audit.yaml": testAuditPolicy}},
+		{"parent of a symlink", []string{"--audit-policy-file=link/../audit.yaml"}, "/work/link/../audit.yaml",
+			map[string]string{"/opt/a/b/f": "", "/work/link": "symlink to /opt/a/b", "/opt/a/audit.yaml": testAuditPolicy, "/work/audit.yaml": other}},
 		{"repeated flag", []string{"--audit-policy-file=/old.yaml", "--audit-policy-file", "/new.yaml"}, "/new.yaml",
 			map[string]string{"/old.yaml": other, "/new.yaml": testAuditPolicy}},
 	} {
