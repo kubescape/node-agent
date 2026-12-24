@@ -433,12 +433,13 @@ func (tc *TreeComparator) populateEventMetadata(event *fimtypes.FimEventImpl, no
 
 	// Only a regular file has content to hash. Opening a pipe can block the scan.
 	if os.FileMode(node.Mode).IsRegular() {
-		event.FileHash = tc.calculateFileHash(node.Path)
+		event.FileHash = tc.calculateFileHash(node)
 	}
 }
 
 // calculateFileHash calculates SHA256 hash of a file
-func (tc *TreeComparator) calculateFileHash(filePath string) string {
+func (tc *TreeComparator) calculateFileHash(node *FileNode) string {
+	filePath := node.Path
 	// the file can have become a pipe after the scan
 	file, err := os.OpenFile(filePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -448,7 +449,12 @@ func (tc *TreeComparator) calculateFileHash(filePath string) string {
 		return ""
 	}
 	defer file.Close()
-	if info, err := file.Stat(); err != nil || !info.Mode().IsRegular() {
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	// or a symlink, or another file
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok && (stat.Ino != node.Inode || uint64(stat.Dev) != node.Device) {
 		return ""
 	}
 
