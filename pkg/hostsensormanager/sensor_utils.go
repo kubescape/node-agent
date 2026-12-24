@@ -105,8 +105,12 @@ func readRegularFile(filePath string, limit int64) ([]byte, error) {
 }
 
 // hostIDName returns the name that a user or group ID has in the passwd or group file of the host.
-// An ID without a name there is returned as a number, except 0, which is always root.
+// Only ID 0 is root, also when the file has another name for it or gives the name root to another ID.
+// An ID without a name is returned as a number.
 func hostIDName(dbFile string, id int64) string {
+	if id == 0 {
+		return "root"
+	}
 	number := strconv.FormatInt(id, 10)
 	var content []byte
 	// the file can be an absolute symlink, which must stay in the filesystem of the host
@@ -117,12 +121,9 @@ func hostIDName(dbFile string, id int64) string {
 	for line := range strings.Lines(string(content)) {
 		// name:password:ID:...
 		fields := strings.Split(strings.TrimSpace(line), ":")
-		if len(fields) > 2 && fields[2] == number && fields[0] != "" && !strings.ContainsAny(fields[0][:1], "#+-") {
+		if len(fields) > 2 && fields[2] == number && fields[0] != "" && fields[0] != "root" && !strings.ContainsAny(fields[0][:1], "#+-") {
 			return fields[0]
 		}
-	}
-	if id == 0 {
-		return "root"
 	}
 	return number
 }
