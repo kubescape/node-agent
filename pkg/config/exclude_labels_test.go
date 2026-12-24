@@ -78,8 +78,10 @@ func TestLoadConfig_ExcludeLabelsListOfObjects(t *testing.T) {
 func TestLoadConfig_ExcludeLabelsSameKeyInBothForms(t *testing.T) {
 	// the order of a map is random, so one load is not enough
 	for range 50 {
-		cfg := loadConfigFile(t, `{"excludeLabels": {"jobName": ["a"], "jobname": ["b"]}, "excludeLabels::jobName": ["c"]}`)
+		for _, flat := range []string{"excludeLabels::jobName", "EXCLUDELABELS::jobName"} {
+			cfg := loadConfigFile(t, `{"excludeLabels": {"jobName": ["a"], "jobname": ["b"]}, "`+flat+`": ["c"]}`)
 
-		require.Equal(t, map[string][]string{"jobName": {"c"}, "jobname": {"b"}}, cfg.ExcludeLabels)
+			require.Equal(t, map[string][]string{"jobName": {"c"}, "jobname": {"b"}}, cfg.ExcludeLabels, flat)
+		}
 	}
 }

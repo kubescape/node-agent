@@ -774,8 +774,12 @@ func excludeLabelsAsWritten(file map[string]any) map[string]map[string]any {
 			written[lowerKey][key] = value
 		}
 	}
-	// The order decides when the same key is written twice: like in Viper, "excludeLabels::<key>" wins.
-	for _, setting := range slices.Sorted(maps.Keys(file)) {
+	// When the same key is written twice, "excludeLabels::<key>" wins, like in Viper. So read it last.
+	settings := slices.Sorted(maps.Keys(file))
+	slices.SortStableFunc(settings, func(a, b string) int {
+		return strings.Count(a, "::") - strings.Count(b, "::")
+	})
+	for _, setting := range settings {
 		value := file[setting]
 		if strings.EqualFold(setting, name) {
 			add(value)
