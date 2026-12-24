@@ -170,3 +170,13 @@ func TestPodOwnsPair(t *testing.T) {
 		t.Fatalf("another listener on the pair's port: %v", err)
 	}
 }
+
+// A refresh that did not attach every gateway pod's limit refuses the pair before any cgroup or socket check.
+func TestPodOwnsPairNotReady(t *testing.T) {
+	m := &Manager{redirect: &Redirect{cgroupRoot: filepath.Join(t.TempDir(), "missing")}}
+	m.proxyState.Store(&proxyState{ready: false, pods: map[string]string{"uid-pod": "kubepods/pod"}})
+	err := m.podOwnsPair(context.Background(), PortPair{Listener: 18481, Health: 18482}, "uid-pod")
+	if err == nil || !strings.Contains(err.Error(), "did not attach every gateway pod's limit") {
+		t.Fatalf("a refresh not ready: %v", err)
+	}
+}
