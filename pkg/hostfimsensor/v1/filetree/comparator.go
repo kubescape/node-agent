@@ -522,6 +522,10 @@ func (tc *TreeComparator) couldBeMoveOrRename(oldNode, newNode *FileNode) bool {
 	if oldNode.Size != newNode.Size {
 		return false
 	}
+	// A move does not change the modification time of the directory itself
+	if oldNode.IsDir {
+		return oldNode.Mtime.Equal(newNode.Mtime)
+	}
 	// Allow small time differences for move/rename operations
 	timeDiff := oldNode.Mtime.Sub(newNode.Mtime)
 	return timeDiff >= -time.Second && timeDiff <= time.Second

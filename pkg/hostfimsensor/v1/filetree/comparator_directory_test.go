@@ -56,6 +56,16 @@ func TestDeletedAndCreatedDirectoriesAreNotAMove(t *testing.T) {
 	assert.ElementsMatch(t, []string{"delete sudoers.d -> -", "create - -> myapp"}, got)
 }
 
+// A new directory can have the inode and the size of a deleted one that was changed just before.
+func TestDirectoryWithAReusedInodeIsNotAMove(t *testing.T) {
+	now := time.Now()
+	old := &FileNode{Path: "/etc/sudoers.d", IsDir: true, Inode: 7, Device: 1, Size: 4096, Mtime: now}
+	created := &FileNode{Path: "/etc/myapp", IsDir: true, Inode: 7, Device: 1, Size: 4096, Mtime: now.Add(500 * time.Millisecond)}
+	assert.False(t, NewTreeComparator().couldBeMoveOrRename(old, created))
+	created.Mtime = now
+	assert.True(t, NewTreeComparator().couldBeMoveOrRename(old, created))
+}
+
 func TestMovedAndRenamedDirectories(t *testing.T) {
 	root := t.TempDir()
 	oldDirectory(t, filepath.Join(root, "conf"))
