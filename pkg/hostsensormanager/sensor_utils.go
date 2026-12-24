@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	securejoin "github.com/cyphar/filepath-securejoin"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 )
@@ -107,8 +108,12 @@ func readRegularFile(filePath string, limit int64) ([]byte, error) {
 // An ID without a name there is returned as a number, except 0, which is always root.
 func hostIDName(dbFile string, id int64) string {
 	number := strconv.FormatInt(id, 10)
-	// without a readable file, only the ID is known
-	content, _ := readRegularFile(hostPath(dbFile), maxSensedFileSize)
+	var content []byte
+	// the file can be an absolute symlink, which must stay in the filesystem of the host
+	if hostFile, err := securejoin.SecureJoin(HostFSPrefix(), dbFile); err == nil {
+		// without a readable file, only the ID is known
+		content, _ = readRegularFile(hostFile, maxSensedFileSize)
+	}
 	for line := range strings.Lines(string(content)) {
 		// name:password:ID:...
 		fields := strings.Split(strings.TrimSpace(line), ":")
