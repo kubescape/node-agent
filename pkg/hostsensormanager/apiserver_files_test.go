@@ -134,6 +134,7 @@ func TestAuditPolicyWithMoreDocuments(t *testing.T) {
 		collected     bool
 	}{
 		{"empty document at the end", testAuditPolicy + "---\n", true},
+		{"repeated key", testAuditPolicy + "omitStages: []\nomitStages: []\n", true},
 		{"another object", testAuditPolicy + secret, false},
 		{"another object after an empty document", testAuditPolicy + "---\n" + secret, false},
 	} {

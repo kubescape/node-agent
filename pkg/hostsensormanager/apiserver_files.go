@@ -80,12 +80,13 @@ func auditPolicyContent(content []byte) ([]byte, error) {
 	// only the first document was checked, more documents must be empty
 	documents := yamlv3.NewDecoder(bytes.NewReader(content))
 	for i := 0; ; i++ {
-		var document any
+		// a node, because the API server accepts a policy with a repeated key
+		var document yamlv3.Node
 		err := documents.Decode(&document)
 		if errors.Is(err, io.EOF) {
 			break
 		}
-		if err != nil || (i > 0 && document != nil) {
+		if err != nil || (i > 0 && document.Content[0].ShortTag() != "!!null") {
 			return nil, errors.New("more than an audit policy in the file")
 		}
 	}
