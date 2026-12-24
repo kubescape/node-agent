@@ -585,6 +585,9 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	// container scans keep using the sidecar.
 	viper.SetDefault("hostSbomOffloadEnabled", true)
 	viper.SetDefault("standaloneMonitoringEnabled", false)
+	// Node profiles and network streams read the method from here, not from
+	// the copy that the HTTP exporter validates.
+	viper.SetDefault("exporters::httpExporterConfig::method", exporterconfig.DefaultMethod)
 	// HTTP Exporter Alert Bulking defaults
 	viper.SetDefault("exporters::httpExporterConfig::bulkMaxAlerts", 50)
 	viper.SetDefault("exporters::httpExporterConfig::bulkTimeoutSeconds", 10)
