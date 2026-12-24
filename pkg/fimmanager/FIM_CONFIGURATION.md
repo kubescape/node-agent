@@ -14,6 +14,7 @@ FIM is enabled with `fimEnabled` and configured in the `fim` section of the main
 {
   "fimEnabled": true,
   "fim": {
+    "backendConfig": {...},
     "directories": [...],
     "batchConfig": {...},
     "dedupConfig": {...},
@@ -28,11 +29,28 @@ FIM is enabled with `fimEnabled` and configured in the `fim` section of the main
 
 ```json
 {
-  "fimEnabled": true
+  "fimEnabled": true,
+  "fim": {
+    "backendConfig": {
+      "backendType": "periodic"
+    },
+    "directories": [
+      {
+        "path": "/etc",
+        "onCreate": true,
+        "onChange": true,
+        "onRemove": true
+      }
+    ],
+    "exporters": {
+      "stdoutExporter": true
+    }
+  }
 }
 ```
 
-- **`fimEnabled`** (boolean): Set to `true` to enable FIM monitoring, `false` to disable it.
+- **`fimEnabled`** (boolean): Set to `true` to enable FIM monitoring, `false` to disable it. It needs at least one directory and one exporter, or node-agent stops at the start.
+- **`backendConfig.backendType`** (string): `fanotify` (default) or `periodic`. The `fanotify` backend does not start at present, and node-agent then stops with "error starting FIM manager", so set `periodic`. It scans the directories every 5 minutes, or at the interval in `periodicConfig.scanInterval`.
 
 ### 2. Directory Monitoring
 
@@ -126,7 +144,7 @@ Configure which exporters to use for FIM events:
   "fim": {
     "exporters": {
       "stdoutExporter": true,
-      "syslogExporterURL": "udp://syslog:514",
+      "syslogExporterURL": "syslog:514",
       "alertManagerExporterUrls": ["http://alertmanager:9093"],
       "httpExporterConfig": {
         "url": "http://synchronizer:8089/apis/v1/kubescape.io/fim"
@@ -139,7 +157,7 @@ Configure which exporters to use for FIM events:
 #### Exporter Configuration Options
 
 - **`stdoutExporter`** (boolean): Enable stdout exporter for debugging
-- **`syslogExporterURL`** (string): Syslog server URL for FIM events
+- **`syslogExporterURL`** (string): Syslog server for FIM events, as `host:port` without a scheme. The host must resolve when node-agent starts
 - **`alertManagerExporterUrls`** (array): Array of AlertManager URLs
 - **`httpExporterConfig`** (object): HTTP exporter configuration
 
@@ -154,7 +172,7 @@ Here's a complete example configuration:
   "fullPathTracingEnabled": true,
   "networkServiceEnabled": true,
   "exporters": {
-    "syslogExporterURL": "http://syslog.kubescape.svc.cluster.local:514",
+    "syslogExporterURL": "syslog.kubescape.svc.cluster.local:514",
     "stdoutExporter": false,
     "alertManagerExporterUrls": [
       "http://alertmanager.kubescape.svc.cluster.local:9093",
@@ -166,6 +184,9 @@ Here's a complete example configuration:
   },
   "fimEnabled": true,
   "fim": {
+    "backendConfig": {
+      "backendType": "periodic"
+    },
     "directories": [
       {
         "path": "/etc",
@@ -206,7 +227,7 @@ Here's a complete example configuration:
     },
     "exporters": {
       "stdoutExporter": true,
-      "syslogExporterURL": "http://syslog.kubescape.svc.cluster.local:514",
+      "syslogExporterURL": "syslog.kubescape.svc.cluster.local:514",
       "alertManagerExporterUrls": ["http://alertmanager.kubescape.svc.cluster.local:9093"],
       "httpExporterConfig": {
         "url": "http://synchronizer.kubescape.svc.cluster.local:8089/apis/v1/kubescape.io/fim"
@@ -345,7 +366,7 @@ Send FIM events to syslog for centralized logging:
 {
   "fim": {
     "exporters": {
-      "syslogExporterURL": "udp://syslog-server:514"
+      "syslogExporterURL": "syslog-server:514"
     }
   }
 }
@@ -355,7 +376,7 @@ Send FIM events to syslog for centralized logging:
 
 If upgrading from a version without FIM support:
 
-1. Set `fimEnabled` to `true` and add the `fim` section to your configuration
+1. Set `fimEnabled` to `true` and add the `fim` section with the `periodic` backend to your configuration
 2. Start with conservative settings
 3. Monitor performance and adjust as needed
 4. Gradually expand monitoring scope

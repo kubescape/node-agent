@@ -423,10 +423,12 @@ Each entry is `host:port` or a URL with the scheme `http` or `https` and an opti
 ```json
 {
   "exporters": {
-    "syslogExporterURL": "tcp://syslog.example.com:514"
+    "syslogExporterURL": "syslog.example.com:514"
   }
 }
 ```
+
+The address is `host:port` without a scheme. UDP is used, or the protocol in the `SYSLOG_PROTOCOL` environment variable (`udp` or `tcp`). If the address has a scheme or the host cannot be resolved, node-agent stops at the start.
 
 #### Stdout Exporter
 
@@ -476,6 +478,8 @@ Prevents alert fatigue by limiting how often the same rule fires:
 | `fim::periodicConfig::includeHidden` | bool | `false` | Include hidden files |
 | `fim::periodicConfig::followSymlinks` | bool | `false` | Follow symlinks |
 
+`fimEnabled` also needs at least one entry in `fim::directories` and one exporter in `fim::exporters`. The default backend `fanotify` does not start at present, and node-agent then stops with "error starting FIM manager". Set the backend to `periodic`, as in the examples.
+
 **Example FIM configuration:**
 ```json
 {
@@ -498,7 +502,7 @@ Prevents alert fatigue by limiting how often the same rule fires:
       }
     ],
     "backendConfig": {
-      "backendType": "fanotify"
+      "backendType": "periodic"
     },
     "batchConfig": {
       "maxBatchSize": 500,
@@ -720,6 +724,22 @@ These flags disable specific tracers (useful for debugging):
       "alertmanager.monitoring.svc.cluster.local:9093"
     ],
     "stdoutExporter": true
+  },
+  "fim": {
+    "backendConfig": {
+      "backendType": "periodic"
+    },
+    "directories": [
+      {
+        "path": "/etc",
+        "onCreate": true,
+        "onChange": true,
+        "onRemove": true
+      }
+    ],
+    "exporters": {
+      "stdoutExporter": true
+    }
   }
 }
 ```
