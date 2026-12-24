@@ -453,8 +453,11 @@ func (tc *TreeComparator) calculateFileHash(node *FileNode) string {
 	if err != nil || !info.Mode().IsRegular() {
 		return ""
 	}
-	// or a symlink, or another file
+	// or a symlink, or another file. A new file can have the inode of the deleted one.
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok && (stat.Ino != node.Inode || uint64(stat.Dev) != node.Device) {
+		return ""
+	}
+	if info.Size() != node.Size || !info.ModTime().Equal(node.Mtime) {
 		return ""
 	}
 
