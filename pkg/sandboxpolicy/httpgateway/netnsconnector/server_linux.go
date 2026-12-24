@@ -319,7 +319,8 @@ func (s *Server) serve(c *net.UnixConn) (src, dst netip.AddrPort, fd int, err er
 		}
 		return src, dst, -1, nil
 	}
-	if src, err = ParseRequest(line); err != nil {
+	// The listener port is accepted and not needed yet: this conns key has none.
+	if src, _, err = ParseRequest(line); err != nil {
 		return src, dst, -1, refuse(unix.EINVAL, "request %q: %v", line, err)
 	}
 	if err := s.Guarded(); err != nil {
@@ -348,7 +349,7 @@ func (s *Server) serve(c *net.UnixConn) (src, dst netip.AddrPort, fd int, err er
 	}
 	if err := unix.Connect(fd, sockaddr(dst)); err != nil && !errors.Is(err, unix.EINPROGRESS) {
 		_ = unix.Close(fd)
-		return src, dst, -1, err
+		return src, dst, -1, refuse(ConnectErrno(err), "connect %s: %v", dst, err)
 	}
 	return src, dst, fd, nil
 }

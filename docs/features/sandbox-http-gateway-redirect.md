@@ -661,8 +661,11 @@ connection from the gateway's uid; it parses no traffic.
 
 **Protocol.** One request per connection on a unix socket
 (`/run/kubescape-sandbox-connector/connector.sock`):
-`socket <pod ip:port>\n`, the pod address as Envoy prints
-`%DOWNSTREAM_REMOTE_ADDRESS%`. The answer is `ok <destination>\n` with the
+`socket <pod ip:port>[ <listener port>]\n`, the pod address as Envoy prints
+`%DOWNSTREAM_REMOTE_ADDRESS%`, then optionally the gateway listener port the
+connection came in on (decimal, no leading zero). Today's `conns` key has no
+listener, so the port is checked and then ignored; the gateway's shim always
+sends it, so every node-agent release with the connector must accept it. The answer is `ok <destination>\n` with the
 socket in `SCM_RIGHTS`, or `err <errno>\n`. The socket is a non-blocking TCP
 socket created in the pod's namespace, already connecting to the connection's
 original destination: the gateway never chooses where it goes. The gateway's
@@ -677,7 +680,8 @@ node's connector serves.
 - the peer (`SO_PEERCRED`) is the gateway Envoy's uid, in a cgroup below a
   gateway pod's cgroup (one that carries node-agent's limit pins,
   `link_proxy_<cgroup id>_*`), else `EACCES`;
-- the request parses, else `EINVAL`;
+- the request parses, else `EINVAL`. `EINVAL` means only this: no later
+  check, nor a failed connect, answers it;
 - node-agent's guard is attached to the connector's own cgroup (queried with
   `BPF_PROG_QUERY` and checked by program name), and node-agent has pinned
   every link of it (its `connector_cgroups` entry is 2, written only after the
@@ -702,7 +706,9 @@ node's connector serves.
   rules that match root's sockets do not apply), and its owner is checked with
   `fstat`, else `EPERM`;
 - the connect itself runs under the guard and the limit: a denied destination
-  is `EPERM`.
+  is `EPERM`. Any other failed connect (no route, a link-local address with no
+  scope, ...) is `EHOSTUNREACH`, with the kernel's errno in the log line. The
+  gateway fails the connection closed either way.
 
 At start it refuses to run in a cgroup with child cgroups or without a
 `memory.max`, or with a socket directory that is not root-owned or is

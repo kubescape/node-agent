@@ -4,6 +4,7 @@
 package netnsconnector
 
 import (
+	"fmt"
 	"net/netip"
 	"strings"
 	"syscall"
@@ -13,28 +14,36 @@ import (
 
 func TestParseRequest(t *testing.T) {
 	for line, want := range map[string]string{
-		"socket 10.0.0.5:40001\n":                          "10.0.0.5:40001",
-		"socket [fd00::5]:40001\n":                         "[fd00::5]:40001",
-		"socket [::ffff:10.0.0.5]:40001\n":                 "10.0.0.5:40001",
+		"socket 10.0.0.5:40001\n":                          "10.0.0.5:40001 0",
+		"socket [fd00::5]:40001\n":                         "[fd00::5]:40001 0",
+		"socket [::ffff:10.0.0.5]:40001\n":                 "10.0.0.5:40001 0",
+		"socket 10.0.0.5:40001 18445\n":                    "10.0.0.5:40001 18445",
+		"socket [fd00::5]:40001 18443\n":                   "[fd00::5]:40001 18443",
 		"socket 10.0.0.5:40001":                            "",
 		"socket 10.0.0.5:0\n":                              "",
 		"socket 10.0.0.5\n":                                "",
 		"socket  10.0.0.5:1\n":                             "",
 		"socket 10.0.0.5:1 x\n":                            "",
+		"socket 10.0.0.5:1 \n":                             "",
+		"socket 10.0.0.5:1 0\n":                            "",
+		"socket 10.0.0.5:1 018443\n":                       "",
+		"socket 10.0.0.5:1 +18443\n":                       "",
+		"socket 10.0.0.5:1 65536\n":                        "",
+		"socket 10.0.0.5:1 18443 1\n":                      "",
 		"socket [fe80::1%eth0]:40001\n":                    "",
 		"connect 10.0.0.5:40001\n":                         "",
 		"socket 10.0.0.5:1\nsocket 1.2.3.4:5\n":            "",
 		"socket " + strings.Repeat("1", MaxRequest) + "\n": "",
 	} {
-		got, err := ParseRequest([]byte(line))
+		got, listener, err := ParseRequest([]byte(line))
 		if want == "" {
 			if err == nil {
-				t.Errorf("%q: parsed as %s, want an error", line, got)
+				t.Errorf("%q: parsed as %s %d, want an error", line, got, listener)
 			}
 			continue
 		}
-		if err != nil || got.String() != want {
-			t.Errorf("%q: %s, %v; want %s", line, got, err, want)
+		if err != nil || fmt.Sprintf("%s %d", got, listener) != want {
+			t.Errorf("%q: %s %d, %v; want %s", line, got, listener, err, want)
 		}
 	}
 }
@@ -45,7 +54,7 @@ func TestIsCheck(t *testing.T) {
 			t.Errorf("IsCheck(%q) = %v, want %v", line, got, want)
 		}
 	}
-	if _, err := ParseRequest([]byte("check\n")); err == nil {
+	if _, _, err := ParseRequest([]byte("check\n")); err == nil {
 		t.Error("a check request parses as a socket request")
 	}
 }
@@ -64,6 +73,22 @@ func TestReplies(t *testing.T) {
 	for _, bad := range []string{"", "err 0\n", "err x\n", "okay\n"} {
 		if _, err := ParseReply(bad); err == nil {
 			t.Errorf("%q: no error", bad)
+		}
+	}
+}
+
+// TestConnectErrno: a failed connect is never answered EINVAL, the reply kept for a request not understood.
+func TestConnectErrno(t *testing.T) {
+	for err, want := range map[error]syscall.Errno{
+		syscall.EINVAL:                           syscall.EHOSTUNREACH,
+		syscall.ENETUNREACH:                      syscall.EHOSTUNREACH,
+		syscall.ECONNREFUSED:                     syscall.EHOSTUNREACH,
+		syscall.EACCES:                           syscall.EHOSTUNREACH,
+		syscall.EPERM:                            syscall.EPERM,
+		fmt.Errorf("wrapped: %w", syscall.EPERM): syscall.EPERM,
+	} {
+		if got := ConnectErrno(err); got != want {
+			t.Errorf("ConnectErrno(%v) = %v, want %v", err, got, want)
 		}
 	}
 }
