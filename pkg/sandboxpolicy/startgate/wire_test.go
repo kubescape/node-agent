@@ -157,7 +157,7 @@ func TestS5WireRegistrationRefusalOverrunReconnect(t *testing.T) {
 	waitFor(t, "the close of epoch 1", 3*time.Second, func() bool { return slices.Contains(g.disconnectsNow(), 1) })
 	g.slow.Store(false)
 	closed := time.Now()
-	waitFor(t, "reconnect and sync of epoch 2", 5*time.Second, func() bool { return g.syncedN() == 2 })
+	registered(t, r, g, 2, 5*time.Second)
 	if took := time.Since(closed); took > reconnectMin+time.Second {
 		t.Fatalf("reconnect took %v: the backoff did not reset", took)
 	}
