@@ -15,6 +15,7 @@ programs and create pods: use a throwaway VM, never a shared host.
 | `TestExecSwitchDrainE2EKernel` | a Strict -> Audit switch while a task is blocked inside its exec (ptrace exec stop, or a held FUSE read): refused with `ExecModeSwitchDraining` (Ready False), last-good Strict still enforced; the next refresh after the release commits |
 | `TestExecSwitchForkAfterFlipE2EKernel` | K2: a child and a grandchild forked under Strict exec the denied path in place after the switch: allowed, would-deny verdicts of the new generation, and IG's birth park counts both as cross-generation admissions |
 | `TestExecSwitchSoakE2EKernel` | steady births (400/s) across repeated Strict -> Audit switches, and with `IG_EXEC_E2E_SOAK_STRICT=1` back to Strict in place: no unexplained refusal, no fail-closed witness movement, both generations' verdicts decode, no binding left and every IG binding slot bindable again after each cycle |
+| `TestExecMultiPolicyE2EKernel` | SUB-10872: two exec policies on one container bind as one merged route, both enforced, verdicts name the deciding policy and rule; removing one republishes the other in place with no gap (births loops); with `IG_EXEC_E2E_MODE=audit` for the second policy the removal of the Strict one is refused and the last-good merged route stays; a third policy merges under the route's ID. Not run yet |
 | `TestExecRetryRetiredE2EKernel` | #1287 against the real shared engine: a retiring lease-only record whose lease Close fails once is skipped while held and before its backoff, then retried and released by `RetryExecCleanups` |
 | `TestExecCleanupGoneRealCgroupfs` (package `integration`) | #1287's exec cleanup gone proof on the host's cgroup v2 hierarchy: live, missing path with a live ID, removed, and path reused by a new cgroup ID |
 
@@ -128,6 +129,16 @@ Audit: the child gets in, its execs are reported uncertain
 `IG_EXEC_E2E_RACE_AT` is the lease Check after which the init is sent `race`:
 the last one before IG's adoption (2 per bind on both guests; the controller
 `baseline` run below logs it as `lease_checks`).
+
+### Several exec policies (`TestExecMultiPolicyE2EKernel`)
+
+```sh
+IG_EXEC_E2E_MODE=enforce ./igbackend.test -test.run '^TestExecMultiPolicyE2EKernel$' -test.v -test.count=1
+IG_EXEC_E2E_MODE=audit   ./igbackend.test -test.run '^TestExecMultiPolicyE2EKernel$' -test.v -test.count=1
+```
+
+The test creates and removes its pod (`slot-multi`). `IG_EXEC_E2E_MODE` is the mode of
+policy b; policies a and c are `enforce`.
 
 ### Controller refusal (`TestExecRefusalControllerE2EKernel`)
 
