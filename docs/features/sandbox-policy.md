@@ -1402,7 +1402,11 @@ IG judges argv in two steps (IG `gadgets/enforce_exec/fullruntime/README.md`,
   kernel's copy that the program receives. This runs only when the decision
   used argv. When they differ, or the copy cannot be read, Strict sends
   SIGKILL to the task, which takes effect before the task returns to user
-  mode, and Audit only reports it. The verdict has reason `argv_changed` or
+  mode, so no instruction of the new program runs, and Audit only reports
+  it. This was tested on amd64 Linux 6.12.113 and 6.18.56 (IG
+  `TestSharedProductArgvAttached`, a static binary whose first instruction
+  writes a marker, 2000 raced execs per kernel, no killed exec wrote it);
+  arm64 was load-tested only (6.18.54). The verdict has reason `argv_changed` or
   `argv_unverified`. The parent sees the child killed by SIGKILL, not an
   `EPERM` from `execve`.
 - A script started by path (`#!`, binfmt_misc) runs a second, interpreter
