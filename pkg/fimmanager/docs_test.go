@@ -67,8 +67,10 @@ func TestDocumentedFIMExamplesStart(t *testing.T) {
 			hostRoot := t.TempDir()
 			t.Setenv("HOST_ROOT", hostRoot)
 			for _, directory := range cfg.FIM.Directories {
-				// the periodic backend can report a modification as a move
-				assert.Equal(t, directory.OnChange, directory.OnMove, directory.Path)
+				// the periodic backend can report a modification as a chmod or a move,
+				// and a new file as a rename or a move
+				assert.Equal(t, directory.OnChange, directory.OnChmod, directory.Path)
+				assert.True(t, directory.OnRename && directory.OnMove, directory.Path)
 				require.NoError(t, os.MkdirAll(filepath.Join(hostRoot, directory.Path), 0o755))
 			}
 			manager, err := NewFIMManager(cfg, "test-cluster", &exporters.ExporterMock{}, nil)

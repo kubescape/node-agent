@@ -478,7 +478,7 @@ Prevents alert fatigue by limiting how often the same rule fires:
 | `fim::periodicConfig::includeHidden` | bool | `false` | Include hidden files |
 | `fim::periodicConfig::followSymlinks` | bool | `false` | Follow symlinks |
 
-`fimEnabled` also needs at least one entry in `fim::directories` and one exporter in `fim::exporters`. The default backend `fanotify` does not start at present, and node-agent then stops with "error starting FIM manager". Set the backend to `periodic`, as in the examples. It reports a changed file as a move if the size stays the same and the modification time differs by at most 1 second, so set `onMove` together with `onChange`.
+`fimEnabled` also needs at least one entry in `fim::directories` and one exporter in `fim::exporters`. The default backend `fanotify` does not start at present, and node-agent then stops with "error starting FIM manager". Set the backend to `periodic`, as in the examples. It can report a changed file as a chmod or a move, and a new file as a rename or a move, so set all these options to lose no event. The [FIM guide](../pkg/fimmanager/FIM_CONFIGURATION.md#directory-configuration-options) shows which difference gives which event.
 
 **Example FIM configuration:**
 ```json
@@ -499,6 +499,8 @@ Prevents alert fatigue by limiting how often the same rule fires:
         "path": "/usr/bin",
         "onChange": true,
         "onCreate": true,
+        "onRename": true,
+        "onChmod": true,
         "onMove": true
       }
     ],
@@ -736,6 +738,8 @@ These flags disable specific tracers (useful for debugging):
         "onCreate": true,
         "onChange": true,
         "onRemove": true,
+        "onRename": true,
+        "onChmod": true,
         "onMove": true
       }
     ],

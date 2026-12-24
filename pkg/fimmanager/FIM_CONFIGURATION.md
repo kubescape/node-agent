@@ -40,6 +40,8 @@ FIM is enabled with `fimEnabled` and configured in the `fim` section of the main
         "onCreate": true,
         "onChange": true,
         "onRemove": true,
+        "onRename": true,
+        "onChmod": true,
         "onMove": true
       }
     ],
@@ -75,8 +77,8 @@ Configure which directories to monitor and what events to track:
         "onCreate": true,
         "onChange": true,
         "onRemove": true,
-        "onRename": false,
-        "onChmod": false,
+        "onRename": true,
+        "onChmod": true,
         "onMove": true
       }
     ]
@@ -94,7 +96,20 @@ Configure which directories to monitor and what events to track:
 - **`onChmod`** (boolean): Monitor file permission/attribute change events
 - **`onMove`** (boolean): Monitor file move events
 
-The `periodic` backend reports a changed file as a move, not as a change, if the size stays the same and the modification time differs by at most 1 second. Set `onMove` together with `onChange`, or these events are dropped. A new owner is also reported as a move, and new permissions as a chmod.
+The `periodic` backend compares two scans, and gives each difference one event type. An option that is not `true` drops the events of its type. Set all six options to get every event in this table:
+
+| Difference between two scans | Event |
+|------------------------------|-------|
+| A new file or directory | create |
+| A removed file or directory | remove |
+| A file with another size, or with a modification time that differs by more than 1 second. New permissions or a new owner do not matter | change |
+| A file with new permissions, but the same size, the same owner and a modification time that differs by at most 1 second. The content can be new too | chmod |
+| Any other difference of a file with the same size and a modification time that differs by at most 1 second: new content, a new owner, or a replaced file | move |
+| A file with another name in the same directory. It must have the same size, and a modification time that differs by at most 1 second, or it is a remove and a create | rename |
+| The same in another directory below the same `path` | move |
+| A removed directory and a new directory in one interval, also if they have nothing in common | rename in the same parent directory, move in another one |
+| A file in the place of a directory, or a directory in the place of a file | change |
+| New permissions or a new owner of a directory | no event |
 
 ### 3. Batch Configuration
 
@@ -205,8 +220,8 @@ Here's a complete example configuration:
         "onCreate": true,
         "onChange": true,
         "onRemove": true,
-        "onRename": false,
-        "onChmod": false,
+        "onRename": true,
+        "onChmod": true,
         "onMove": true
       },
       {
@@ -214,9 +229,9 @@ Here's a complete example configuration:
         "onCreate": true,
         "onChange": false,
         "onRemove": true,
-        "onRename": false,
+        "onRename": true,
         "onChmod": false,
-        "onMove": false
+        "onMove": true
       }
     ],
     "batchConfig": {
