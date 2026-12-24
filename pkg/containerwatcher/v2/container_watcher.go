@@ -117,7 +117,11 @@ type ContainerWatcher struct {
 	cachedHostID   string
 
 	// Cache and state
-	objectCache             objectcache.ObjectCache
+	objectCache objectcache.ObjectCache
+	// Serialize EOL decisions with binding notifications. Only containers
+	// retained at EOL need a second look when their pod loses its rules.
+	bindingMu               sync.Mutex
+	deferredEOL             map[string]map[*containercollection.Container]struct{}
 	ruleManagedPods         mapset.Set[string]
 	ruleBindingsInitialized bool // tracks whether any rule binding notifications have been processed
 	metrics                 metricsmanager.MetricsManager

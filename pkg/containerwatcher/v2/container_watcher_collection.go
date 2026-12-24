@@ -158,23 +158,36 @@ func (cw *ContainerWatcher) addRunningContainers(notf *rulebindingmanager.RuleBi
 	pod := notf.GetPod()
 
 	// Mark that we've received at least one rule binding notification
+	cw.bindingMu.Lock()
 	cw.ruleBindingsInitialized = true
 
 	// Dynamic mode retains rule-binding bookkeeping while a namespace is
 	// excluded, so inclusion does not require another binding notification.
 	if cw.cfg.NamespaceFilterFile == "" && cw.cfg.IgnoreContainer(pod.GetNamespace(), pod.GetName(), pod.GetLabels()) {
+		cw.bindingMu.Unlock()
 		logger.L().Debug("ContainerWatcher - skipping pod", helpers.String("namespace", pod.GetNamespace()), helpers.String("pod name", pod.GetName()))
 		return
 	}
 
 	k8sPodID := utils.CreateK8sPodID(pod.GetNamespace(), pod.GetName())
 
+	var deferred map[*containercollection.Container]struct{}
 	switch notf.GetAction() {
 	case rulebindingmanager.Added:
 		// add to the list of pods that are being monitored because of rules
 		cw.ruleManagedPods.Add(k8sPodID)
 	case rulebindingmanager.Removed:
 		cw.ruleManagedPods.Remove(k8sPodID)
+		deferred = cw.deferredEOL[k8sPodID]
+		delete(cw.deferredEOL, k8sPodID)
+	}
+	cw.bindingMu.Unlock()
+
+	// Removal can call back into the watcher. Never hold bindingMu here.
+	for container := range deferred {
+		if cw.containerCollection.GetContainer(container.Runtime.ContainerID) == container {
+			cw.unregisterContainer(container)
+		}
 	}
 }
 

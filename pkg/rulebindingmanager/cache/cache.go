@@ -246,7 +246,12 @@ func (c *RBCache) DeleteHandler(_ context.Context, obj runtime.Object) {
 			return
 		}
 		if !c.isOutdated(pod) {
-			c.deletePod(uniqueName(pod))
+			name := uniqueName(pod)
+			if c.podToState.Get(name).pendingRemoval {
+				// There will be no later evaluation to notify the watcher.
+				rbs = append(rbs, rulebindingmanager.NewRuleBindingNotifierImpl(rulebindingmanager.Removed, *pod))
+			}
+			c.deletePod(name)
 		}
 	} else if un, ok := obj.(*unstructured.Unstructured); ok {
 		rbs = c.deleteRuleBinding(uniqueName(un))

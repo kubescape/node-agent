@@ -130,6 +130,13 @@ func (cw *ContainerWatcher) containerCallbackAsync(notif containercollection.Pub
 		}
 	case containercollection.EventTypeRemoveContainer:
 		cw.lateAdmissions.Delete(notif.Container)
+		podID := utils.CreateK8sPodID(notif.Container.K8s.Namespace, notif.Container.K8s.PodName)
+		cw.bindingMu.Lock()
+		delete(cw.deferredEOL[podID], notif.Container)
+		if len(cw.deferredEOL[podID]) == 0 {
+			delete(cw.deferredEOL, podID)
+		}
+		cw.bindingMu.Unlock()
 		logger.L().Debug("ContainerWatcher.containerCallback - remove container event received",
 			helpers.String("container ID", notif.Container.Runtime.ContainerID),
 			helpers.String("k8s workload", k8sContainerID),
@@ -341,7 +348,19 @@ func (cw *ContainerWatcher) unregisterContainer(container *containercollection.C
 			return
 		}
 		// If the pod is currently in ruleManagedPods, it should still be monitored
+		cw.bindingMu.Lock()
+		initialized := cw.ruleBindingsInitialized
 		if cw.ruleManagedPods.Contains(k8sPodID) {
+			if cw.containerCollection.GetContainer(container.Runtime.ContainerID) == container {
+				if cw.deferredEOL == nil {
+					cw.deferredEOL = make(map[string]map[*containercollection.Container]struct{})
+				}
+				if cw.deferredEOL[k8sPodID] == nil {
+					cw.deferredEOL[k8sPodID] = make(map[*containercollection.Container]struct{})
+				}
+				cw.deferredEOL[k8sPodID][container] = struct{}{}
+			}
+			cw.bindingMu.Unlock()
 			logger.L().Debug("ContainerWatcher - container should still be monitored for runtime detection (in ruleManagedPods)",
 				helpers.String("container ID", container.Runtime.ContainerID),
 				helpers.String("namespace", container.K8s.Namespace), helpers.String("PodName", container.K8s.PodName), helpers.String("ContainerName", container.K8s.ContainerName),
@@ -350,7 +369,8 @@ func (cw *ContainerWatcher) unregisterContainer(container *containercollection.C
 		}
 		// If rule bindings haven't been initialized yet, we should keep monitoring all containers
 		// because we don't know yet which pods will have matching rules
-		if !cw.ruleBindingsInitialized {
+		cw.bindingMu.Unlock()
+		if !initialized {
 			logger.L().Debug("ContainerWatcher - container should still be monitored for runtime detection (rule bindings not initialized yet)",
 				helpers.String("container ID", container.Runtime.ContainerID),
 				helpers.String("namespace", container.K8s.Namespace), helpers.String("PodName", container.K8s.PodName), helpers.String("ContainerName", container.K8s.ContainerName),

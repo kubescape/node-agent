@@ -25,6 +25,11 @@ import (
 )
 
 func TestRuleBindingRetryKeepsContainerMonitored(t *testing.T) {
+	t.Run("retry", func(t *testing.T) { testRuleBindingRetry(t, false) })
+	t.Run("delete and recreate", func(t *testing.T) { testRuleBindingRetry(t, true) })
+}
+
+func testRuleBindingRetry(t *testing.T, deleted bool) {
 	api := k8sfake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		Name: "default", Labels: map[string]string{"team": "test"},
 	}})
@@ -126,7 +131,15 @@ func TestRuleBindingRetryKeepsContainerMonitored(t *testing.T) {
 	if !assert.NoError(t, err) {
 		return
 	}
-	cache.ModifyHandler(t.Context(), unbound)
+	if deleted {
+		cache.DeleteHandler(t.Context(), unbound)
+		unbound = unbound.DeepCopy()
+		unbound.UID = "recreated"
+		unbound.ResourceVersion = "4"
+		cache.AddHandler(t.Context(), unbound)
+	} else {
+		cache.ModifyHandler(t.Context(), unbound)
+	}
 	events := drain()
 	t.Logf("after complete unbound evaluation: events=%d", len(events))
 	if assert.Len(t, events, 1, "complete unbound evaluation must announce exactly one removal") {
@@ -134,6 +147,12 @@ func TestRuleBindingRetryKeepsContainerMonitored(t *testing.T) {
 	}
 	cache.ModifyHandler(t.Context(), unbound)
 	assert.Empty(t, drain(), "replaying an unbound state must not announce removal again")
-	cw.unregisterContainer(c)
-	assert.False(t, isMonitoring(), "confirmed unbound result permits EOL cleanup")
+	assert.False(t, cw.ruleManagedPods.Contains("default/web"))
+	assert.False(t, isMonitoring(), "one EOL must suffice after removal is confirmed")
+	if deleted {
+		c.Runtime.ContainerID = "recreated"
+		cw.containerCollection.AddContainer(c)
+		cw.unregisterContainer(c)
+		assert.False(t, isMonitoring(), "the same-name replacement has no rule binding")
+	}
 }
