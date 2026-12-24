@@ -417,6 +417,8 @@ change does not configure other Kubescape components or modify the Helm chart.
 
 Each entry is `host:port` or a URL with the scheme `http` or `https` and an optional path prefix, for example `https://monitoring.example.com/alertmanager`. Without a scheme, `http` is used.
 
+The exporter collapses repeated slashes and resolves `.` and `..` in the prefix before appending `/api/v2/alerts`. For example, `/team//alerts` sends alerts to `/team/alerts/api/v2/alerts`. If you use a reverse proxy, configure it to route the normalized path.
+
 #### Syslog Exporter
 
 ```json
