@@ -16,6 +16,7 @@ import (
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
 	servicediscoveryv3 "github.com/kubescape/backend/pkg/servicediscovery/v3"
 	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/exporters/exporterconfig"
 	"github.com/kubescape/node-agent/pkg/gvisor"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
@@ -670,6 +671,7 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 	if err := viper.Unmarshal(&config); err != nil {
 		return Config{}, err
 	}
+	config.normalizeLists()
 
 	if config.SandboxPolicyGateway.Enabled && !config.EnableSandboxPolicy {
 		return Config{}, fmt.Errorf("sandboxPolicyGatewayEnabled requires sandboxPolicyEnabled")
@@ -749,6 +751,28 @@ func LoadConfigOptional(path string, errNotFound bool) (Config, error) {
 		return Config{}, err
 	}
 	return config, nil
+}
+
+// normalizeLists removes the spaces that stay around the entries of a comma-separated list.
+// The entries are compared exactly, so " monitoring" would match no namespace.
+func (c *Config) normalizeLists() {
+	for _, list := range [][]string{c.ExcludeJsonPaths, c.ExcludeNamespaces, c.IncludeNamespaces} {
+		for i := range list {
+			list[i] = strings.TrimSpace(list[i])
+		}
+	}
+	empty := func(name string) bool { return name == "" }
+	// an empty name would exclude the objects that have no namespace
+	c.ExcludeNamespaces = slices.DeleteFunc(c.ExcludeNamespaces, empty)
+	// a list without any name would exclude every namespace
+	if !slices.ContainsFunc(c.IncludeNamespaces, func(name string) bool { return name != "" }) {
+		c.IncludeNamespaces = nil
+	}
+	for _, name := range slices.Concat(c.ExcludeNamespaces, c.IncludeNamespaces) {
+		if errs := validation.IsDNS1123Label(name); name != "" && len(errs) != 0 {
+			logger.L().Warning("not a valid namespace name, it matches nothing", helpers.String("namespace", name))
+		}
+	}
 }
 
 func (c *Config) IgnoreContainer(ns, podName string, labels map[string]string) bool {

@@ -54,7 +54,7 @@ data:
 
 ### 2. Environment Variables
 
-Every top-level option except the maps (`excludeLabels`) can be set with an environment variable: its name in upper case. A list is comma-separated. Viper automatically maps them:
+Every top-level option except the maps (`excludeLabels`) can be set with an environment variable: its name in upper case. A list is comma-separated, and spaces around the entries of `excludeNamespaces`, `includeNamespaces` and `excludeJsonPaths` are ignored. Viper automatically maps them:
 
 ```bash
 # Example: Set max image size to 10GB

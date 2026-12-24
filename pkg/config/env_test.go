@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
@@ -49,18 +50,58 @@ func TestLoadConfigWithoutEnvironmentKeepsTheFile(t *testing.T) {
 	assert.Nil(t, cfg.IncludeNamespaces)
 }
 
-// A new bool option must work from the environment too.
-func TestEveryBoolOptionCanBeSetFromTheEnvironment(t *testing.T) {
+func TestNamespaceListsFromTheEnvironment(t *testing.T) {
+	for _, tt := range []struct {
+		name, include, exclude string
+		skipped, monitored     []string
+	}{
+		{"exclude with spaces", "", "kube-system, monitoring ,\tlogging", []string{"kube-system", "monitoring", "logging"}, []string{"default", ""}},
+		{"include with spaces", "production, staging", "", []string{"default", ""}, []string{"production", "staging"}},
+		{"exclude with an empty entry", "", "kube-system, ,", []string{"kube-system"}, []string{"default", ""}},
+		{"include with an empty entry", "production, ,", "", []string{"default"}, []string{"production"}},
+		{"include without a name", " , ", "kube-system", []string{"kube-system"}, []string{"default", ""}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := loadWithEnv(t, `{}`, map[string]string{"INCLUDENAMESPACES": tt.include, "EXCLUDENAMESPACES": tt.exclude})
+			for _, namespace := range tt.skipped {
+				assert.True(t, cfg.SkipNamespace(namespace), "%q is monitored", namespace)
+			}
+			for _, namespace := range tt.monitored {
+				assert.False(t, cfg.SkipNamespace(namespace), "%q is not monitored", namespace)
+			}
+		})
+	}
+}
+
+// The Helm chart writes the lists as one string.
+func TestNamespaceListsWithSpacesInTheFile(t *testing.T) {
+	cfg := loadWithEnv(t, `{"excludeNamespaces": "kube-system, monitoring", "excludeJsonPaths": "a, b"}`, nil)
+
+	assert.Equal(t, []string{"kube-system", "monitoring"}, cfg.ExcludeNamespaces)
+	assert.Equal(t, []string{"a", "b"}, cfg.ExcludeJsonPaths)
+}
+
+// A new option without a default must work from the environment too.
+func TestEveryOptionCanBeSetFromTheEnvironment(t *testing.T) {
+	values := map[reflect.Type]struct {
+		env      string
+		expected any
+	}{
+		reflect.TypeFor[bool]():          {"true", true},
+		reflect.TypeFor[[]string]():      {"a,b", []string{"a", "b"}},
+		reflect.TypeFor[time.Duration](): {"7s", 7 * time.Second},
+	}
 	configType := reflect.TypeFor[Config]()
 	for i := range configType.NumField() {
 		field := configType.Field(i)
 		key := field.Tag.Get("mapstructure")
-		if field.Type.Kind() != reflect.Bool || strings.HasPrefix(key, "sandboxPolicy") {
+		value, ok := values[field.Type]
+		if !ok || strings.HasPrefix(key, "sandboxPolicy") {
 			continue // the sandbox policy options depend on each other
 		}
 		t.Run(key, func(t *testing.T) {
-			cfg := loadWithEnv(t, `{}`, map[string]string{strings.ToUpper(key): "true"})
-			assert.True(t, reflect.ValueOf(cfg).Field(i).Bool())
+			cfg := loadWithEnv(t, `{}`, map[string]string{strings.ToUpper(key): value.env})
+			assert.Equal(t, value.expected, reflect.ValueOf(cfg).Field(i).Interface())
 		})
 	}
 }
