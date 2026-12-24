@@ -256,11 +256,18 @@ func LocateProcessByExecSuffix(processSuffix string) (*ProcessDetails, error) {
 // --- Verbose Helpers ---
 
 func makeHostFileInfoVerbose(ctx context.Context, filePath string, readContent bool, failMsgs ...helpers.IDetails) *FileInfo {
-	fileInfo, err := MakeChangedRootFileInfo(HostFSPrefix(), filePath, readContent)
+	var fileInfo *FileInfo
+	// the file can be an absolute symlink, which must stay in the filesystem of the host
+	hostFile, err := securejoin.SecureJoin(HostFSPrefix(), filePath)
+	if err == nil {
+		fileInfo, err = MakeFileInfo(hostFile, readContent)
+	}
 	if err != nil {
 		logArgs := append([]helpers.IDetails{helpers.String("path", filePath), helpers.Error(err)}, failMsgs...)
 		logger.L().Ctx(ctx).Debug("failed to MakeHostFileInfo", logArgs...)
+		return nil
 	}
+	fileInfo.Path = filePath
 	return fileInfo
 }
 
