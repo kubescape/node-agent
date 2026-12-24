@@ -729,7 +729,7 @@ func notReady(network, file *NetworkReport, identity string) (string, string) {
 	var parts []string
 	if network != nil && network.NotReady == "NotEnforceable" {
 		reason = network.NotReady
-		parts = append(parts, "part of an enforce network deny cannot be enforced (a class resolved in part, an unsupported proto, or the listen direction); the rest enforces")
+		parts = append(parts, "part of an enforce network deny cannot be enforced (a class resolved in part or an unsupported proto); the rest enforces")
 	} else if network != nil && network.NotReady != "" {
 		reason = network.NotReady
 		parts = append(parts, "network rule or except entry cannot be resolved; enforcement is kept (an enforce default deny over-blocks)")

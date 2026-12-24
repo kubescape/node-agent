@@ -277,8 +277,9 @@ func validateNetwork(n api.NetworkSection) error {
 }
 
 // TranslateNetwork translates the network section of one policy to the network
-// gadget's document. Only egress is enforced. The CRD rules the gadget cannot
-// enforce are reported. An unresolved class never weakens enforcement: a deny
+// gadget's document: egress rules judge the destination, listen rules the
+// bind address and local port. The CRD rules the gadget cannot enforce are
+// reported. An unresolved class never weakens enforcement: a deny
 // rule keeps its resolved destinations at its own mode, an allow rule leaves
 // the egress default as it is (an enforce default deny over-blocks), and an
 // except entry is disabled (its deny applies there). Each makes the policy
@@ -293,13 +294,13 @@ func TranslateNetwork(spec api.PolicySpec, classes DestClasses) (*NetworkPlan, e
 	if err := validateNetwork(*n); err != nil {
 		return nil, err
 	}
-	var defaultMode string
+	var defaultMode, listenMode string
 	if n.DefaultMode != nil {
-		defaultMode = string(n.DefaultMode.Egress)
+		defaultMode, listenMode = string(n.DefaultMode.Egress), string(n.DefaultMode.Listen)
 	}
-	var defaultOrigin *string
+	var defaultOrigin, listenOrigin *string
 	if n.DefaultOrigin != nil {
-		defaultOrigin = n.DefaultOrigin.Egress
+		defaultOrigin, listenOrigin = n.DefaultOrigin.Egress, n.DefaultOrigin.Listen
 	}
 	var local map[string][]string
 	if spec.Classes != nil {
@@ -307,7 +308,8 @@ func TranslateNetwork(spec api.PolicySpec, classes DestClasses) (*NetworkPlan, e
 	}
 	t := &translator{classes: classes, local: local, seen: map[string]bool{}}
 	plan := &NetworkPlan{Egress: netpolicy.Document{Version: 1, Policy: netpolicy.Policy{Mode: string(spec.Mode),
-		Egress: netpolicy.Section{Default: string(n.Default.Egress), DefaultMode: defaultMode, DefaultOrigin: defaultOrigin}}}}
+		Egress: netpolicy.Section{Default: string(n.Default.Egress), DefaultMode: defaultMode, DefaultOrigin: defaultOrigin},
+		Listen: netpolicy.Section{Default: string(n.Default.Listen), DefaultMode: listenMode, DefaultOrigin: listenOrigin}}}}
 	report := &plan.Report
 	report.Rules = int64(len(n.Rules))
 	notEnforcedRule := func(rule, why string) {
@@ -324,8 +326,8 @@ func TranslateNetwork(spec api.PolicySpec, classes DestClasses) (*NetworkPlan, e
 		// A part of an enforce deny that the kernel cannot enforce makes
 		// the policy NotReady: Ready must never claim an enforce deny that
 		// runs only in part. An allow on a part that is not judged allows
-		// anyway (listen, another proto) or over-blocks (a class resolved
-		// in part): it never weakens enforcement.
+		// anyway (another proto) or over-blocks (a class resolved in part):
+		// it never weakens enforcement.
 		enforceDeny := requested == api.RuleEnforce && r.Action == api.ActionDeny
 		notEnforced := func(why string) {
 			notEnforcedRule(r.Name, why)
@@ -333,10 +335,7 @@ func TranslateNetwork(spec api.PolicySpec, classes DestClasses) (*NetworkPlan, e
 				report.NotReady = "NotEnforceable"
 			}
 		}
-		if r.Target.Direction == "listen" {
-			notEnforced("listen direction is not enforced")
-			continue
-		}
+		listen := r.Target.Direction == "listen"
 		protos := []string{"any"}
 		if len(r.Target.Proto) > 0 {
 			protos = nil
@@ -418,21 +417,19 @@ func TranslateNetwork(spec api.PolicySpec, classes DestClasses) (*NetworkPlan, e
 			if len(protos) > 1 {
 				name = r.Name + "/" + proto
 			}
-			emitted = append(emitted, emittedRule{crd: r.Name, generated: len(protos) > 1, rule: netpolicy.Rule{
+			emitted = append(emitted, emittedRule{crd: r.Name, generated: len(protos) > 1, listen: listen, rule: netpolicy.Rule{
 				Name: name, Action: string(r.Action), Mode: mode, Origin: r.Origin,
 				CIDRs: prefixStrings(cidrs), Except: prefixStrings(lifted), Ports: ports, Proto: proto}})
 		}
 	}
-	plan.Egress.Policy.Egress.Rules = uniqueNames(emitted)
-	if n.Default.Listen == api.ActionDeny {
-		report.NotEnforced = append(report.NotEnforced, "default listen deny: listen direction is not enforced")
-		listenMode := api.RuleMode(spec.Mode)
-		if n.DefaultMode != nil && n.DefaultMode.Listen != "" {
-			listenMode = n.DefaultMode.Listen
+	// Names are unique over both directions (the gadget's events name the
+	// rule only).
+	for i, r := range uniqueNames(emitted) {
+		sec := &plan.Egress.Policy.Egress
+		if emitted[i].listen {
+			sec = &plan.Egress.Policy.Listen
 		}
-		if listenMode == api.RuleEnforce && report.NotReady == "" {
-			report.NotReady = "NotEnforceable"
-		}
+		sec.Rules = append(sec.Rules, r)
 	}
 	for _, resolved := range t.seen {
 		if resolved {
@@ -460,7 +457,9 @@ type emittedRule struct {
 	// generated is set when the name is the CRD name with a "/proto"
 	// suffix (a rule with two protocols becomes two gadget rules).
 	generated bool
-	rule      netpolicy.Rule
+	// listen: a listen rule (else egress).
+	listen bool
+	rule   netpolicy.Rule
 }
 
 // uniqueNames gives a generated gadget rule whose name is already taken a

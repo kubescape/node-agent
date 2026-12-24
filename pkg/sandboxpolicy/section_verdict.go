@@ -142,7 +142,10 @@ type PrivilegeTarget struct {
 
 // NetworkTarget is the destination a network verdict judged.
 type NetworkTarget struct {
-	Hook    string
+	Hook string
+	// Addr and Port are the destination of an egress hook (socket_connect,
+	// socket_sendmsg) and the local address of a listen hook (socket_bind,
+	// socket_listen, socket_accept).
 	Addr    string // "" when the address is unknown
 	Port    uint16
 	Proto   string

@@ -214,6 +214,11 @@ var canaryTriggers = []canaryTrigger{
 		defer unix.Close(fds[1])
 		return unix.Sendmsg(fds[0], []byte{0}, nil, nil, 0)
 	}},
+	// Listen: an abstract AF_UNIX socket of this child. The accept does not
+	// block (EAGAIN after socket_accept).
+	{[]string{"socket_bind"}, func(string) error { return canaryUnixListener(0) }},
+	{[]string{"socket_listen"}, func(string) error { return canaryUnixListener(1) }},
+	{[]string{"socket_accept"}, func(string) error { return canaryUnixListener(2) }},
 	// Files: all in the child's temporary directory.
 	{[]string{"path_truncate"}, func(d string) error { return unix.Truncate(filepath.Join(d, "f"), 0) }},
 	{[]string{"path_chmod", "inode_setattr"}, func(d string) error { return unix.Chmod(filepath.Join(d, "f"), 0o600) }},
@@ -254,6 +259,37 @@ var canaryTriggers = []canaryTrigger{
 		}
 		return unix.Unlink(filepath.Join(d, "u"))
 	}},
+}
+
+// canaryUnixListener binds an abstract AF_UNIX stream socket, then listens
+// (step 1) and accepts without blocking (step 2). It returns the error of the
+// last step; an earlier step's error is a fixture error.
+func canaryUnixListener(step int) error {
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		return canaryFixtureError{err}
+	}
+	defer unix.Close(fd)
+	last := func(n int, err error) error {
+		if err != nil && n < step {
+			return canaryFixtureError{err}
+		}
+		return err
+	}
+	if err := last(0, unix.Bind(fd, &unix.SockaddrUnix{Name: fmt.Sprintf("@kubescape-sandbox-canary-listen-%d", os.Getpid())})); err != nil || step == 0 {
+		return err
+	}
+	if err := last(1, unix.Listen(fd, 1)); err != nil || step == 1 {
+		return err
+	}
+	nfd, _, err := unix.Accept4(fd, unix.SOCK_CLOEXEC)
+	if err == nil {
+		unix.Close(nfd)
+	}
+	if err == unix.EAGAIN {
+		return nil // after the hook
+	}
+	return err
 }
 
 // canaryTriggered reports whether a trigger passes through hook.

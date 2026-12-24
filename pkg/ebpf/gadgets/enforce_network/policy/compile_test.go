@@ -17,10 +17,21 @@ import (
 // enforce default denies of policies without a matching rule.
 func decide(t *testing.T, c Compiled, slot uint32, dst string, port uint16, proto uint8) (rank uint8, rule string) {
 	t.Helper()
+	return decideDir(t, c, slot, false, dst, port, proto)
+}
+
+// decideDir is decide for one direction: listen reads the listen prefixes
+// (slot | KeyListen) and the listen default.
+func decideDir(t *testing.T, c Compiled, slot uint32, listen bool, dst string, port uint16, proto uint8) (rank uint8, rule string) {
+	t.Helper()
 	addr := netip.MustParseAddr(dst).As16()
 	best, found := -1, PrefixEntry{}
+	key := slot
+	if listen {
+		key |= KeyListen
+	}
 	for _, p := range c.Prefixes {
-		if p.Key.Slot != slot {
+		if p.Key.Slot != key {
 			continue
 		}
 		bits := int(p.Key.PrefixLen) - 32
@@ -29,6 +40,10 @@ func decide(t *testing.T, c Compiled, slot uint32, dst string, port uint16, prot
 		}
 	}
 	s := c.Slots[slot]
+	defRank, defRule, defDocs := s.Rank, s.RuleID, s.DenyEnforceDocs
+	if listen {
+		defRank, defRule, defDocs = s.ListenRank, s.ListenRuleID, s.ListenDenyEnforceDocs
+	}
 	var docs uint32
 	allowed := false
 	var m RuleEntry
@@ -47,8 +62,8 @@ func decide(t *testing.T, c Compiled, slot uint32, dst string, port uint16, prot
 	}
 	switch {
 	case m.Rank == RankNone:
-		return s.Rank, c.RuleNames[s.RuleID]
-	case !allowed && s.DenyEnforceDocs&^docs != 0 && m.Rank < RankDenyEnforce:
+		return defRank, c.RuleNames[defRule]
+	case !allowed && defDocs&^docs != 0 && m.Rank < RankDenyEnforce:
 		return RankDenyEnforce, "default"
 	}
 	return m.Rank, c.RuleNames[m.RuleID]
@@ -322,5 +337,95 @@ func TestDefaultMode(t *testing.T) {
 	}
 	if _, err := Parse(strings.NewReader("version: 1\npolicy:\n  mode: enforce\n  egress:\n    default: deny\n    defaultMode: block\n")); err == nil {
 		t.Error("an invalid defaultMode must be rejected")
+	}
+}
+
+// Listen rules and defaults are compiled apart from egress: their own
+// prefixes (KeyListen), their own default and enforce default deny docs, and
+// a document without a listen section allows listen.
+func TestCompileListen(t *testing.T) {
+	serve := mustParse(t, `
+version: 1
+name: serve
+policy:
+  mode: enforce
+  egress:
+    default: allow
+    rules:
+    - {name: no-test-net, action: deny, cidrs: [192.0.2.0/24]}
+  listen:
+    default: deny
+    rules:
+    - {name: loopback, action: allow, cidrs: [127.0.0.0/8, "::1/128"]}
+    - {name: metrics, action: allow, cidrs: [0.0.0.0/0], ports: [{from: 9090}], proto: tcp}
+`)
+	c, err := CompileKernel(serve, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		listen bool
+		addr   string
+		port   uint16
+		proto  uint8
+		rank   uint8
+		rule   string
+	}{
+		{true, "127.0.0.1", 8080, ProtoTCP, RankAllow, "serve/loopback"},
+		{true, "::1", 53, ProtoUDP, RankAllow, "serve/loopback"},
+		{true, "0.0.0.0", 8080, ProtoTCP, RankDenyEnforce, "default"},
+		{true, "::", 8080, ProtoTCP, RankDenyEnforce, "default"},
+		{true, "0.0.0.0", 9090, ProtoTCP, RankAllow, "serve/metrics"},
+		{true, "0.0.0.0", 9090, ProtoUDP, RankDenyEnforce, "default"},
+		// The egress deny does not reach listen, the listen allow not egress.
+		{true, "192.0.2.1", 80, ProtoTCP, RankDenyEnforce, "default"},
+		{false, "192.0.2.1", 80, ProtoTCP, RankDenyEnforce, "serve/no-test-net"},
+		{false, "198.51.100.1", 9090, ProtoTCP, RankAllow, "default"},
+	} {
+		rank, rule := decideDir(t, c, 0, tc.listen, tc.addr, tc.port, tc.proto)
+		if rank != tc.rank || rule != tc.rule {
+			t.Errorf("listen=%v %s:%d/%d = %d %q, want %d %q", tc.listen, tc.addr, tc.port, tc.proto, rank, rule, tc.rank, tc.rule)
+		}
+	}
+	if v := c.Slots[0]; v.Mode != KernelModeEnforce || v.ListenDenyEnforceDocs != 1 || v.DenyEnforceDocs != 0 {
+		t.Fatalf("slot %+v", v)
+	}
+
+	// Merged with a document that has no listen section: that document
+	// allows listen, so the deny default of the other one still applies to
+	// what neither allows (merge rule 5).
+	open := mustParse(t, `
+version: 1
+name: open
+policy:
+  mode: audit
+  egress: {default: allow}
+`)
+	c, err = CompileSlots([][]Document{{open}, {open, serve}}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rank, _ := decideDir(t, c, 0, true, "0.0.0.0", 80, ProtoTCP); rank != RankAllow {
+		t.Errorf("no listen section: rank %d, want allow", rank)
+	}
+	if rank, rule := decideDir(t, c, 1, true, "0.0.0.0", 80, ProtoTCP); rank != RankDenyEnforce || rule != "default" {
+		t.Errorf("merged listen default: %d %q, want enforce deny by default", rank, rule)
+	}
+	if rank, rule := decideDir(t, c, 1, true, "127.0.0.1", 80, ProtoTCP); rank != RankAllow || rule != "serve/loopback" {
+		t.Errorf("merged listen allow: %d %q", rank, rule)
+	}
+}
+
+func TestValidateListen(t *testing.T) {
+	for name, y := range map[string]string{
+		"rules without a default": "listen: {rules: [{name: a, action: allow, cidrs: [127.0.0.0/8]}]}",
+		"mode without a default":  "listen: {defaultMode: enforce}",
+		"bad default":             "listen: {default: maybe}",
+		"name taken by egress":    "listen: {default: deny, rules: [{name: e, action: allow, cidrs: [127.0.0.0/8]}]}",
+	} {
+		doc := "version: 1\npolicy:\n  mode: enforce\n  egress: {default: allow, rules: [{name: e, action: deny, cidrs: [192.0.2.0/24]}]}\n  " + y + "\n"
+		if _, err := Parse(strings.NewReader(doc)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

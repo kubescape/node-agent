@@ -1,6 +1,6 @@
 name: enforce_network
 behavior: mutator
-description: "Enforce egress network rules (CIDRs, ports, protocol) for a live set of containers (BPF LSM)"
+description: "Enforce egress and listen network rules (CIDRs, ports, protocol) for a live set of containers (BPF LSM)"
 annotations:
   enable-containers-datasource: "true"
   enforce-network: "true"
