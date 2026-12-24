@@ -39,7 +39,8 @@ FIM is enabled with `fimEnabled` and configured in the `fim` section of the main
         "path": "/etc",
         "onCreate": true,
         "onChange": true,
-        "onRemove": true
+        "onRemove": true,
+        "onMove": true
       }
     ],
     "exporters": {
@@ -76,7 +77,7 @@ Configure which directories to monitor and what events to track:
         "onRemove": true,
         "onRename": false,
         "onChmod": false,
-        "onMove": false
+        "onMove": true
       }
     ]
   }
@@ -92,6 +93,8 @@ Configure which directories to monitor and what events to track:
 - **`onRename`** (boolean): Monitor file rename events
 - **`onChmod`** (boolean): Monitor file permission/attribute change events
 - **`onMove`** (boolean): Monitor file move events
+
+The `periodic` backend reports a changed file as a move, not as a change, if the size stays the same and the modification time differs by at most 1 second. Set `onMove` together with `onChange`, or these events are dropped. A new owner is also reported as a move, and new permissions as a chmod.
 
 ### 3. Batch Configuration
 
@@ -204,7 +207,7 @@ Here's a complete example configuration:
         "onRemove": true,
         "onRename": false,
         "onChmod": false,
-        "onMove": false
+        "onMove": true
       },
       {
         "path": "/tmp",
