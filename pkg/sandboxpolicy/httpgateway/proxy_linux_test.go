@@ -997,6 +997,56 @@ func TestProxyReadiness(t *testing.T) {
 	}
 }
 
+// TestProxyStartingPodCgroupNotYetMade: a new gateway pod listed before the kubelet made its cgroup (a blue/green
+// handoff, with the old pod serving) does not count the gateway as down; the first probe after the cgroup appears
+// limits it, and the handoff waits until then. A missing cgroup of a pod with a started container still fails.
+func TestProxyStartingPodCgroupNotYetMade(t *testing.T) {
+	p := newProxyEnv(t)
+	deny, _ := ProxyDenySet(operatorDeny)
+	next := rel(p.cgroup) + "/proxy-next"
+	starting := []string{next}
+	m := &Manager{redirect: p.redirect, kick: make(chan struct{}, 1), opts: ManagerOptions{Proxy: func(context.Context) (ProxySpec, error) {
+		return ProxySpec{Cgroups: []string{rel(p.proxy), next}, Pods: map[string]string{"old-uid": rel(p.proxy), "next-uid": next},
+			Starting: starting, Deny: deny}, nil
+	}}}
+	probe := limitedProber{Prober: proberFunc(func(context.Context) Health { return Health{Envoy: true, Processor: true} }), m: m}
+	ctx := context.Background()
+	if err := m.refreshProxy(ctx); err != nil {
+		t.Fatalf("a starting pod with no cgroup yet failed the refresh: %v", err)
+	}
+	if h := probe.Probe(ctx); h.ProxyUnlimited {
+		t.Fatal("a starting pod with no cgroup yet counts the gateway as down")
+	}
+	if m.proxyLimitsPod(ctx, "next-uid") {
+		t.Error("a pod with no cgroup counts as limited for the handoff")
+	}
+	dir, id := p.mkcgroup("proxy-next")
+	if h := probe.Probe(ctx); h.ProxyUnlimited {
+		t.Error("the probe did not limit the cgroup that appeared")
+	}
+	if !slices.Contains(p.redirect.ProxyCgroups(), id) || !m.proxyLimitsPod(ctx, "next-uid") {
+		t.Error("the appeared cgroup is not limited")
+	}
+	if !strings.Contains(p.role(dir, "dial,-,"+netip.AddrPortFrom(linkLocalHost, 443).String()), eperm) {
+		t.Error("a process in the appeared cgroup reaches a denied range")
+	}
+	// The cgroup goes again, so the negative control below finds it missing.
+	if err := p.redirect.ReplaceProxyCgroups([]string{rel(p.proxy)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	// Negative control: the same missing cgroup for a pod that has started is an error, and the gateway is down.
+	starting = nil
+	if err := m.refreshProxy(ctx); err == nil {
+		t.Error("a started pod's missing cgroup was accepted")
+	}
+	if h := probe.Probe(ctx); !h.ProxyUnlimited {
+		t.Error("healthy while a started gateway pod's cgroup is missing")
+	}
+}
+
 // TestProxyLimitsTheStandbyPod: a gateway pod counts as limited for the handoff only once a refresh has seen it and
 // its limit is attached; a snapshot from before it started does not count.
 func TestProxyLimitsTheStandbyPod(t *testing.T) {

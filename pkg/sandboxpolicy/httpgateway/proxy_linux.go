@@ -358,6 +358,13 @@ func (r *Redirect) ReplaceProxyCgroups(paths []string) error {
 // terminating gateway pods too: one that is already gone is skipped, so it
 // does not hold back the release of stale links.
 func (r *Redirect) ReplaceProxyCgroupsTerminating(paths, terminating []string) error {
+	_, err := r.replaceProxyCgroups(paths, nil, terminating)
+	return err
+}
+
+// replaceProxyCgroups is ReplaceProxyCgroupsTerminating with the paths of starting gateway pods (a subset of paths):
+// one whose cgroup does not exist yet is skipped and returned in waiting.
+func (r *Redirect) replaceProxyCgroups(paths, starting, terminating []string) (waiting []string, _ error) {
 	r.proxyMu.Lock()
 	defer r.proxyMu.Unlock()
 	var errs []error
@@ -365,7 +372,10 @@ func (r *Redirect) ReplaceProxyCgroupsTerminating(paths, terminating []string) e
 	for i, p := range append(slices.Clone(paths), terminating...) {
 		id, err := r.attachProxy(p)
 		if err != nil {
-			if i >= len(paths) && errors.Is(err, fs.ErrNotExist) {
+			if errors.Is(err, fs.ErrNotExist) && (i >= len(paths) || slices.Contains(starting, p)) {
+				if i < len(paths) {
+					waiting = append(waiting, p)
+				}
 				continue
 			}
 			errs = append(errs, err)
@@ -375,7 +385,7 @@ func (r *Redirect) ReplaceProxyCgroupsTerminating(paths, terminating []string) e
 	}
 	if len(errs) > 0 {
 		// A wanted cgroup that failed to open may still hold its links.
-		return errors.Join(errs...)
+		return nil, errors.Join(errs...)
 	}
 	for id, links := range r.proxyLinks {
 		if want[id] {
@@ -398,7 +408,7 @@ func (r *Redirect) ReplaceProxyCgroupsTerminating(paths, terminating []string) e
 			r.proxyLinks[id] = left
 		}
 	}
-	return errors.Join(errs...)
+	return waiting, errors.Join(errs...)
 }
 
 // ProxyCgroups returns the ids of the cgroups the gateway pod programs are attached to.
@@ -549,6 +559,22 @@ func (r *Redirect) ProxyStats() (ProxyStats, error) {
 	return out, nil
 }
 
+// attachAppeared attaches the gateway pod programs to each path that exists now, and returns those paths.
+func (r *Redirect) attachAppeared(paths []string) ([]string, error) {
+	r.proxyMu.Lock()
+	defer r.proxyMu.Unlock()
+	var out []string
+	for _, p := range paths {
+		if _, err := r.attachProxy(p); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
 // ProxyAttached reports whether every path has the full set of programs, and there is at least one.
 func (r *Redirect) ProxyAttached(paths []string) bool {
 	if len(paths) == 0 {
@@ -575,7 +601,9 @@ type proxyState struct {
 	cgroups     []string
 	pods        map[string]string
 	terminating []string
-	ready       bool
+	// waiting are the cgroups of starting gateway pods that did not exist yet: each probe limits one that appeared.
+	waiting []string
+	ready   bool
 	// connector are the connector cgroups that must stay guarded (nil: none wanted), past ConnectorGrace.
 	connector []string
 }
@@ -592,9 +620,12 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 	if err := m.redirect.ReplaceProxyLimit(spec); err != nil {
 		return err // a limit not fully written is not attached to new cgroups
 	}
-	if err := m.redirect.ReplaceProxyCgroupsTerminating(spec.Cgroups, spec.Terminating); err != nil {
+	waiting, err := m.redirect.replaceProxyCgroups(spec.Cgroups, spec.Starting, spec.Terminating)
+	if err != nil {
 		return err
 	}
+	state.cgroups = slices.DeleteFunc(slices.Clone(spec.Cgroups), func(p string) bool { return slices.Contains(waiting, p) })
+	state.waiting = waiting
 	connErr := m.redirect.ReplaceConnectorCgroups(spec.Connector)
 	if spec.ConnectorWanted {
 		// Checked on every probe; within the grace a missing guard only fails netns connections closed.
@@ -617,9 +648,18 @@ func (m *Manager) refreshProxy(ctx context.Context) error {
 
 // proxyReady reports whether the last refresh found every gateway pod limited,
 // and the limit is still attached. It lists nothing: it runs on every probe.
+// A starting pod's cgroup that the refresh did not find yet is limited here as
+// soon as it appears, so a new gateway pod never counts the gateway as down.
 func (m *Manager) proxyReady(context.Context) bool {
 	state := m.proxyState.Load()
-	return state != nil && state.ready && !m.redirect.LimitFailed() && m.redirect.ProxyAttached(state.cgroups) &&
+	if state == nil || !state.ready || m.redirect.LimitFailed() {
+		return false
+	}
+	appeared, err := m.redirect.attachAppeared(state.waiting)
+	if err != nil {
+		return false
+	}
+	return m.redirect.ProxyAttached(append(slices.Clone(state.cgroups), appeared...)) &&
 		(state.connector == nil || m.redirect.ConnectorAttached(state.connector) || m.redirect.connectorInGrace())
 }
 
