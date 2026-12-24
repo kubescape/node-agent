@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
+	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/datasource"
 	dsapi "github.com/inspektor-gadget/inspektor-gadget/pkg/gadget-service/api"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
@@ -179,6 +180,27 @@ func NewFullVerdictDecoder(binding sandboxpolicy.Binding, plan sandboxpolicy.Pla
 	}
 	return d, nil
 }
+
+// sharedArgvReason names an argv outcome of a shared event (IG SUB-10871,
+// facts_unknown): "argv_changed" or "argv_unverified" for the commit check
+// (the kernel's argv differed from the judged one, or could not be read:
+// Strict killed the task), "argv_over_bound" for an argv over 64 arguments
+// or 4096 bytes that the decision needed. Empty otherwise.
+func sharedArgvReason(r RawFullVerdict) string {
+	if !r.Shared || r.FactsUnknown&fullruntime.SharedVerdictUnknownArgv == 0 {
+		return ""
+	}
+	switch u := r.FactsUnknown; {
+	case u&fullruntime.SharedVerdictArgvChanged != 0:
+		return "argv_changed"
+	case u&fullruntime.SharedVerdictArgvVerifyFault != 0:
+		return "argv_unverified"
+	case u&(fullruntime.SharedVerdictArgvOverCount|fullruntime.SharedVerdictArgvOverBytes) != 0:
+		return "argv_over_bound"
+	}
+	return ""
+}
+
 func fullMode(mode uint32) api.RuleMode {
 	if mode == 2 {
 		return api.RuleEnforce
@@ -285,6 +307,9 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 			// engine fault (SUB-10297).
 			out.Reason = "runtime_entry"
 		}
+		if reason := sharedArgvReason(r); reason != "" {
+			out.Reason = reason
+		}
 		return out, nil // partial matches never imply a semantic decisive rule
 	}
 	if r.Shared && r.Uncertain == 1 {
@@ -297,6 +322,9 @@ func (d *FullVerdictDecoder) Decode(r RawFullVerdict) (sandboxpolicy.Verdict, er
 		// kernel's action; WouldDeny is the known Audit deny or, when no deny
 		// was taken, uncertain_deny: an undecided deny rule MAY deny.
 		out.Reason = "uncertain_facts"
+		if reason := sharedArgvReason(r); reason != "" {
+			out.Reason = reason
+		}
 		out.MatchesComplete = false
 		if r.Deny == 1 {
 			out.WouldDeny = r.Mode == 1

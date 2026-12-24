@@ -351,6 +351,10 @@ func (n *fakeSharedNode) KernelEventCounters() (fullruntime.KernelEventCounters,
 func (n *fakeSharedNode) FailClosedHealth() (fullruntime.SharedFailClosedHealth, error) {
 	return n.fail, n.failErr
 }
+func (n *fakeSharedNode) ArgvHealth() (fullruntime.SharedArgvHealth, error) {
+	return fullruntime.SharedArgvHealth{}, fullruntime.ErrSharedNativeUnavailable
+}
+
 func (n *fakeSharedNode) FactHealth() (fullruntime.SharedFactHealth, error) {
 	return fullruntime.SharedFactHealth{Passes: 3}, nil
 }
@@ -869,9 +873,10 @@ func TestSharedEngineRefusesMultiPolicyPlans(t *testing.T) {
 	}
 }
 
-// An argv predicate (D1) is refused before Bind with IG's own error, so the
-// refused container takes no route slot and the Ready reason is unchanged.
-// Stdin alone (StdinIsPipe) is not argv and still binds.
+// An argv predicate on an image that does not advertise argv facts
+// (SUB-10871, imageArgv false) is refused before Bind with IG's own error
+// type, so the refused container takes no route slot and the Ready reason
+// is unchanged. Stdin alone (StdinIsPipe) is not argv and still binds.
 func TestSharedEngineRefusesArgvPlans(t *testing.T) {
 	for _, argv := range []*api.ArgvPredicate{{Contains: []string{"--x"}}, {Prefix: []string{"sh"}}} {
 		f := newSharedFixture(t)
@@ -1002,6 +1007,12 @@ func TestApplySharedNodeHealth(t *testing.T) {
 	unknown := healthy
 	unknown.FailClosedErr = fullruntime.ErrSharedFailClosedUnknown
 	unknown.FactsErr = errors.New("facts unreadable")
+	// SUB-10871: a failed Strict kill: IG's Ready is NotReady, the reason
+	// names the argv check.
+	argvKill := healthy
+	argvKill.HasArgv = true
+	argvKill.ArgvErr = errors.New("shared argv commit check: 1 Strict kills failed, node not ready")
+	argvKill.Ready = argvKill.ArgvErr
 	for _, tc := range []struct {
 		name                    string
 		health                  SharedNodeHealth
@@ -1014,6 +1025,7 @@ func TestApplySharedNodeHealth(t *testing.T) {
 		{"fail-closed not ready", notReady, "SharedNodeNotReady", ""},
 		{"runtime entry is Degraded only", entry, "", "RuntimeEntry"},
 		{"unknown witness", unknown, "SharedNodeNotReady", "FactWitnessUnavailable"},
+		{"argv kill failed", argvKill, "SharedNodeNotReady", "ArgvCheckFault"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status := &api.NodeStatus{AppliedGeneration: 3, Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}, {Type: "ActiveRevision", Status: metav1.ConditionTrue}}}

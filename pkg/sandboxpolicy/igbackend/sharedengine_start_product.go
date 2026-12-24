@@ -88,6 +88,7 @@ func NewSharedProductEngine(ctx context.Context, rt runtime.Runtime, c SharedPro
 	}
 	e.profile = &config.Profile
 	e.imageClassChange = config.classChange
+	e.imageArgv = config.argv
 	e.start = func(ctx context.Context) (sharedNode, error) {
 		// The kernel controls can change after agent start, and IG resolves
 		// the same reference in the same read-only store: check both again
@@ -161,7 +162,11 @@ func selectSharedProduct(ctx context.Context, c SharedProductConfig) (SharedEngi
 	if err != nil {
 		return SharedEngineConfig{}, fmt.Errorf("kernel %s: %w: %w", kernel.Release, err, fullruntime.ErrSharedNativeUnavailable)
 	}
-	classChange, err := sharedImageClassChange(ctx, c.Store, manifest)
+	classChange, err := sharedImageAnnotation(ctx, c.Store, manifest, fullruntime.SharedClassChangeAnnotation)
+	if err != nil {
+		return SharedEngineConfig{}, fmt.Errorf("kernel %s: %w: %w", kernel.Release, err, fullruntime.ErrSharedNativeUnavailable)
+	}
+	argv, err := sharedImageAnnotation(ctx, c.Store, manifest, fullruntime.SharedArgvAnnotation)
 	if err != nil {
 		return SharedEngineConfig{}, fmt.Errorf("kernel %s: %w: %w", kernel.Release, err, fullruntime.ErrSharedNativeUnavailable)
 	}
@@ -169,7 +174,7 @@ func selectSharedProduct(ctx context.Context, c SharedProductConfig) (SharedEngi
 	if err != nil {
 		return SharedEngineConfig{}, fmt.Errorf("kernel %s: shared image %q: %w: %w", kernel.Release, image.Image, err, fullruntime.ErrSharedNativeUnavailable)
 	}
-	return SharedEngineConfig{Profile: profile, Image: image.Image, Store: c.Store, ProductObjectSHA256: object, ContainerdAddress: c.ContainerdAddress, ImageProcRoot: c.ImageProcRoot, ImageHostRoot: c.ImageHostRoot, classChange: classChange}, nil
+	return SharedEngineConfig{Profile: profile, Image: image.Image, Store: c.Store, ProductObjectSHA256: object, ContainerdAddress: c.ContainerdAddress, ImageProcRoot: c.ImageProcRoot, ImageHostRoot: c.ImageHostRoot, classChange: classChange, argv: argv}, nil
 }
 
 // sharedProgramMediaType is the media type of a gadget image's eBPF object
@@ -202,7 +207,7 @@ func sharedProductObject(manifest ocispec.Manifest) (string, error) {
 // the image at node start only if the annotation matches the object
 // (sharedClassChangeOf), and the started node's answer then replaces this
 // one (nodeClassChange.Supported).
-func sharedImageClassChange(ctx context.Context, store oras.ReadOnlyTarget, manifest ocispec.Manifest) (bool, error) {
+func sharedImageAnnotation(ctx context.Context, store oras.ReadOnlyTarget, manifest ocispec.Manifest, name string) (bool, error) {
 	data, err := content.FetchAll(ctx, store, manifest.Config)
 	if err != nil {
 		return false, fmt.Errorf("shared image config: %w", err)
@@ -213,13 +218,13 @@ func sharedImageClassChange(ctx context.Context, store oras.ReadOnlyTarget, mani
 	if err := yaml.Unmarshal(data, &metadata); err != nil {
 		return false, fmt.Errorf("shared image config: %w", err)
 	}
-	switch value := metadata.Annotations[fullruntime.SharedClassChangeAnnotation]; value {
+	switch value := metadata.Annotations[name]; value {
 	case "":
 		return false, nil
 	case "1":
 		return true, nil
 	default:
-		return false, fmt.Errorf("shared image %s %q, want \"1\" or none", fullruntime.SharedClassChangeAnnotation, value)
+		return false, fmt.Errorf("shared image %s %q, want \"1\" or none", name, value)
 	}
 }
 
@@ -319,9 +324,12 @@ func SharedImageManifest(ctx context.Context, store oras.ReadOnlyTarget, image, 
 	if _, err := sharedProductObject(manifest); err != nil {
 		return "", fmt.Errorf("shared image %q (%s): %w", image, arch, err)
 	}
-	// The start check also reads the class-change annotation of the config.
-	if _, err := sharedImageClassChange(ctx, store, manifest); err != nil {
-		return "", fmt.Errorf("shared image %q (%s): %w", image, arch, err)
+	// The start check also reads the class-change and argv annotations of
+	// the config.
+	for _, name := range []string{fullruntime.SharedClassChangeAnnotation, fullruntime.SharedArgvAnnotation} {
+		if _, err := sharedImageAnnotation(ctx, store, manifest, name); err != nil {
+			return "", fmt.Errorf("shared image %q (%s): %w", image, arch, err)
+		}
 	}
 	return selected.Digest.String(), nil
 }
