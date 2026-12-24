@@ -157,13 +157,14 @@ func TestS5WireRegistrationRefusalOverrunReconnect(t *testing.T) {
 	waitFor(t, "the close of epoch 1", 3*time.Second, func() bool { return slices.Contains(g.disconnectsNow(), 1) })
 	g.slow.Store(false)
 	closed := time.Now()
-	registered(t, r, g, 2, 5*time.Second)
+	waitFor(t, "reconnect and sync of epoch 2", 5*time.Second, func() bool { return g.syncedN() == 2 })
 	if took := time.Since(closed); took > reconnectMin+time.Second {
 		t.Fatalf("reconnect took %v: the backoff did not reset", took)
 	}
 	if g.synced[1] != "2:[]" && g.synced[1] != "2:[1]" {
 		t.Fatalf("second sync %q, want epoch 2", g.synced[1])
 	}
+	registered(t, r, g, 2, time.Second)
 	if _, err := r.CreateContainer(t.Context(), req); err == nil {
 		t.Fatal("after the reconnect a Strict Faulted create was admitted")
 	}
