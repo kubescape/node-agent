@@ -31,6 +31,7 @@ type HostFimSensorPeriodic struct {
 	comparator         *filetree.TreeComparator
 	scanTicker         *time.Ticker
 	lastScanTime       time.Time
+	scanCount          uint64
 	scanMutex          sync.Mutex
 }
 
@@ -208,6 +209,7 @@ func (h *HostFimSensorPeriodic) performScan() error {
 		helpers.String("last_scan", h.lastScanTime.String()))
 
 	var totalChanges int
+	h.scanCount++
 
 	// Scan each configured directory individually
 	for _, dirConfig := range h.config.PathConfigs {
@@ -245,23 +247,8 @@ func (h *HostFimSensorPeriodic) performScan() error {
 
 				totalChanges += len(changes)
 
-				// Convert changes to FIM events
-				events := h.comparator.ConvertToFimEvents(changes, h.hostPath)
-
-				// Filter events based on path configuration
-				filteredEvents := h.filterEventsByPathConfig(events, dirConfig)
-
-				// Send events through existing pipeline
-				for _, event := range filteredEvents {
-					// Check for duplicates before adding to batch
-					if h.dedupCache != nil && h.dedupCache.isDuplicate(event.GetPath(), event.GetEventType()) {
-						logger.L().Debug("FIM event duplicate detected, skipping",
-							helpers.String("path", event.GetPath()),
-							helpers.String("operation", string(event.GetEventType())))
-						continue
-					}
-
-					h.batchCollector.addEvent(event)
+				for _, change := range changes {
+					h.reportChange(change, dirConfig)
 				}
 			} else {
 				logger.L().Debug("No changes detected in directory",
@@ -280,6 +267,31 @@ func (h *HostFimSensorPeriodic) performScan() error {
 
 	h.lastScanTime = time.Now()
 	return nil
+}
+
+// reportChange sends a change through the filter, the de-duplication and the batch
+func (h *HostFimSensorPeriodic) reportChange(change *filetree.FileChange, dirConfig HostFimPathConfig) {
+	events := h.comparator.ConvertToFimEvents([]*filetree.FileChange{change}, h.hostPath)
+	for _, event := range h.filterEventsByPathConfig(events, dirConfig) {
+		if h.dedupCache != nil && h.dedupCache.isDuplicate(h.dedupPath(change, event.GetPath()), event.GetEventType()) {
+			logger.L().Debug("FIM event duplicate detected, skipping",
+				helpers.String("path", event.GetPath()),
+				helpers.String("operation", string(event.GetEventType())))
+			continue
+		}
+
+		h.batchCollector.addEvent(event)
+	}
+}
+
+// dedupPath returns the path for the de-duplication cache. Repeated writes to a file are reported
+// once per time window. The scanner finds every other change only once, so that change is a
+// duplicate only if another configured directory has it in the same scan.
+func (h *HostFimSensorPeriodic) dedupPath(change *filetree.FileChange, path string) string {
+	if change.IsWrite() {
+		return path
+	}
+	return fmt.Sprintf("%s\x00%d", path, h.scanCount)
 }
 
 // filterEventsByPathConfig filters events based on the specific path configuration

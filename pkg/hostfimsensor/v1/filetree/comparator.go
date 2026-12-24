@@ -129,6 +129,17 @@ func (tc *TreeComparator) detectMoveAndRenameOperations(changes []*FileChange) [
 					})
 				}
 
+				// The permissions or the owner can change together with the name
+				if isSameFile(deleteChange.OldNode, createChange.NewNode) && attributesAreDifferent(deleteChange.OldNode, createChange.NewNode) {
+					result = append(result, &FileChange{
+						Type:      ChangeTypeChmod,
+						Path:      createChange.NewNode.Path,
+						OldNode:   deleteChange.OldNode,
+						NewNode:   createChange.NewNode,
+						Timestamp: time.Now(),
+					})
+				}
+
 				matchedCreates[createChange] = true
 				matchedDeletes[deleteChange] = true
 				break
@@ -204,37 +215,25 @@ func (tc *TreeComparator) compareNodes(oldNode, newNode *FileNode, pathComponent
 		return changes
 	}
 
-	// Both nodes exist, compare them
-	if tc.nodesAreDifferent(oldNode, newNode) {
-		currentPath := buildPathFromComponents(pathComponents)
-		// Check if this is a CHMOD (permission change only) - check this first
-		if tc.isChmodChange(oldNode, newNode) {
-			changes = append(changes, &FileChange{
-				Type:      ChangeTypeChmod,
-				Path:      currentPath,
-				OldNode:   oldNode,
-				NewNode:   newNode,
-				Timestamp: time.Now(),
-			})
-		} else if tc.isMoveOperation(oldNode, newNode) {
-			// Check if this might be a move operation
-			changes = append(changes, &FileChange{
-				Type:      ChangeTypeMove,
-				Path:      currentPath,
-				OldNode:   oldNode,
-				NewNode:   newNode,
-				Timestamp: time.Now(),
-			})
-		} else {
-			// Regular modify
-			changes = append(changes, &FileChange{
-				Type:      ChangeTypeModify,
-				Path:      currentPath,
-				OldNode:   oldNode,
-				NewNode:   newNode,
-				Timestamp: time.Now(),
-			})
-		}
+	// Both nodes exist, compare them. A path that stays cannot have moved. The content and the
+	// attributes are separate changes, because each has its own option in the path configuration.
+	if contentIsDifferent(oldNode, newNode) {
+		changes = append(changes, &FileChange{
+			Type:      ChangeTypeModify,
+			Path:      buildPathFromComponents(pathComponents),
+			OldNode:   oldNode,
+			NewNode:   newNode,
+			Timestamp: time.Now(),
+		})
+	}
+	if attributesAreDifferent(oldNode, newNode) {
+		changes = append(changes, &FileChange{
+			Type:      ChangeTypeChmod,
+			Path:      buildPathFromComponents(pathComponents),
+			OldNode:   oldNode,
+			NewNode:   newNode,
+			Timestamp: time.Now(),
+		})
 	}
 
 	// Compare children
@@ -268,100 +267,38 @@ func (tc *TreeComparator) compareNodes(oldNode, newNode *FileNode, pathComponent
 	return changes
 }
 
-// nodesAreDifferent checks if two nodes have different content/metadata
-func (tc *TreeComparator) nodesAreDifferent(oldNode, newNode *FileNode) bool {
-	// Compare basic properties
-	if oldNode.IsDir != newNode.IsDir {
+// contentIsDifferent checks if a path was written, or replaced by another file or directory
+func contentIsDifferent(oldNode, newNode *FileNode) bool {
+	if !isSameFile(oldNode, newNode) {
 		return true
 	}
-
-	if !oldNode.IsDir {
-		// For files, compare size, modification time, and permissions
-		if oldNode.Size != newNode.Size {
-			return true
-		}
-		if oldNode.Mode != newNode.Mode {
-			return true
-		}
-		if oldNode.Uid != newNode.Uid {
-			return true
-		}
-		if oldNode.Gid != newNode.Gid {
-			return true
-		}
-		if !oldNode.Mtime.Equal(newNode.Mtime) {
-			return true
-		}
-		if !oldNode.Ctime.Equal(newNode.Ctime) {
-			return true
-		}
-		if oldNode.Inode != newNode.Inode {
-			return true
-		}
-		if oldNode.Device != newNode.Device {
-			return true
-		}
-	}
-
-	return false
-}
-
-// isMoveOperation checks if a change might be a move operation
-func (tc *TreeComparator) isMoveOperation(oldNode, newNode *FileNode) bool {
-	// This is a simplified heuristic - in practice, you might want more sophisticated logic
-	// For now, we'll consider it a move if the nodes have the same size and similar modification times
-	if oldNode.IsDir != newNode.IsDir {
+	if newNode.IsDir {
+		// The size and the times change with the entries, which are compared one by one.
 		return false
 	}
-
-	if !oldNode.IsDir {
-		// For files, check if size and mtime are very similar (within 1 second)
-		if oldNode.Size != newNode.Size {
-			return false
-		}
-		timeDiff := oldNode.Mtime.Sub(newNode.Mtime)
-		if timeDiff < -time.Second || timeDiff > time.Second {
-			return false
-		}
+	if oldNode.Size != newNode.Size || !oldNode.Mtime.Equal(newNode.Mtime) {
+		return true
 	}
-
-	return true
+	// Other attributes also change the status change time. Without them it is another change.
+	return !oldNode.Ctime.Equal(newNode.Ctime) && !attributesAreDifferent(oldNode, newNode)
 }
 
-// isChmodChange checks if a change is a CHMOD (permission) change only
-func (tc *TreeComparator) isChmodChange(oldNode, newNode *FileNode) bool {
-	// For files, check if only the mode (permissions) has changed
-	if oldNode.IsDir != newNode.IsDir {
-		return false
-	}
+// attributesAreDifferent checks if the permissions or the owner differ. The fanotify backend
+// reports both as chmod too.
+func attributesAreDifferent(oldNode, newNode *FileNode) bool {
+	return os.FileMode(oldNode.Mode)&^os.ModeType != os.FileMode(newNode.Mode)&^os.ModeType ||
+		oldNode.Uid != newNode.Uid || oldNode.Gid != newNode.Gid
+}
 
-	if !oldNode.IsDir {
-		// Check if only mode is different, everything else is the same
-		if oldNode.Size != newNode.Size {
-			return false
-		}
-		if oldNode.Inode != newNode.Inode {
-			return false
-		}
-		if oldNode.Device != newNode.Device {
-			return false
-		}
-		// Allow small time differences for CHMOD (os.Chmod updates mtime)
-		timeDiff := oldNode.Mtime.Sub(newNode.Mtime)
-		if timeDiff < -time.Second || timeDiff > time.Second {
-			return false
-		}
-		if oldNode.Uid != newNode.Uid {
-			return false
-		}
-		if oldNode.Gid != newNode.Gid {
-			return false
-		}
-		// If we get here, only mode is different
-		return oldNode.Mode != newNode.Mode
-	}
+// isSameFile checks if two nodes are the same file or directory, with any content
+func isSameFile(oldNode, newNode *FileNode) bool {
+	return oldNode.Inode == newNode.Inode && oldNode.Device == newNode.Device &&
+		os.FileMode(oldNode.Mode).Type() == os.FileMode(newNode.Mode).Type()
+}
 
-	return false
+// IsWrite checks if the change is a write to a file that stays, not a replaced file
+func (c *FileChange) IsWrite() bool {
+	return c.Type == ChangeTypeModify && isSameFile(c.OldNode, c.NewNode)
 }
 
 // ConvertToFimEvents converts file changes to FIM events
