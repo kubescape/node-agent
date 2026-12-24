@@ -36,12 +36,12 @@ func TestPeriodicDirectoryChangesPassTheFilter(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(etc, "backup", "sudoers.d", "new"), nil, 0o600))
 		}, []string{"move /etc/backup/sudoers.d", "move /etc/backup/sudoers.d/admins"}},
 		{"deleted, other one created, onRemove", HostFimPathConfig{OnRemove: true}, func(t *testing.T, etc string) {
-			require.NoError(t, os.RemoveAll(filepath.Join(etc, "sudoers.d")))
 			require.NoError(t, os.Mkdir(filepath.Join(etc, "myapp"), 0o755))
+			require.NoError(t, os.RemoveAll(filepath.Join(etc, "sudoers.d")))
 		}, []string{"remove /etc/sudoers.d", "remove /etc/sudoers.d/admins"}},
 		{"deleted, other one created, onRename and onMove", HostFimPathConfig{OnRename: true, OnMove: true}, func(t *testing.T, etc string) {
-			require.NoError(t, os.RemoveAll(filepath.Join(etc, "sudoers.d")))
 			require.NoError(t, os.Mkdir(filepath.Join(etc, "myapp"), 0o755))
+			require.NoError(t, os.RemoveAll(filepath.Join(etc, "sudoers.d")))
 		}, []string{}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

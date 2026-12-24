@@ -49,8 +49,9 @@ func TestDeletedAndCreatedDirectoriesAreNotAMove(t *testing.T) {
 	oldDirectory(t, filepath.Join(root, "sudoers.d"))
 
 	got := changesBetween(t, root, func() {
-		require.NoError(t, os.Remove(filepath.Join(root, "sudoers.d")))
+		// in this order the new directory cannot get the inode of the old one
 		require.NoError(t, os.Mkdir(filepath.Join(root, "myapp"), 0o755))
+		require.NoError(t, os.Remove(filepath.Join(root, "sudoers.d")))
 	})
 
 	assert.ElementsMatch(t, []string{"delete sudoers.d -> -", "create - -> myapp"}, got)
