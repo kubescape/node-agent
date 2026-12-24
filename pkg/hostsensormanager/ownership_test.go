@@ -17,6 +17,13 @@ func TestFileOwnerHasTheNamesOfTheHost(t *testing.T) {
 	if uid == 0 {
 		uid, gid = 1234, 1234
 	}
+	// a normal user can have the group ID 0, which is always root
+	groupName := func(name string) string {
+		if gid == 0 {
+			return "root"
+		}
+		return name
+	}
 	owner := func(t *testing.T, passwd, group string, links ...string) *FileOwnership {
 		t.Helper()
 		root := t.TempDir()
@@ -47,27 +54,27 @@ func TestFileOwnerHasTheNamesOfTheHost(t *testing.T) {
 			fmt.Sprintf("# comment:x:%d:0::/:/bin/sh\nother:x:99999:%[1]d::/:/bin/sh\netcd-user:x:%[1]d:99999::/:/bin/sh\n", uid),
 			fmt.Sprintf("other:x:99999:%d\netcd-group:x:%[1]d:other\n", gid))
 		assert.Equal(t, "etcd-user", got.Username)
-		assert.Equal(t, "etcd-group", got.Groupname)
+		assert.Equal(t, groupName("etcd-group"), got.Groupname)
 	})
 	t.Run("absolute symlinks on the host", func(t *testing.T) {
 		got := owner(t, fmt.Sprintf("etcd-user:x:%d:99999::/:/bin/sh\n", uid), fmt.Sprintf("etcd-group:x:%d:\n", gid), "passwd", "group")
 		assert.Equal(t, "etcd-user", got.Username)
-		assert.Equal(t, "etcd-group", got.Groupname)
+		assert.Equal(t, groupName("etcd-group"), got.Groupname)
 	})
 	t.Run("IDs without a name", func(t *testing.T) {
 		got := owner(t, "other:x:99999:99999::/:/bin/sh\n", "other:x:99999:\n")
 		assert.Equal(t, strconv.Itoa(uid), got.Username)
-		assert.Equal(t, strconv.Itoa(gid), got.Groupname)
+		assert.Equal(t, groupName(strconv.Itoa(gid)), got.Groupname)
 	})
 	t.Run("name root for another ID", func(t *testing.T) {
 		got := owner(t, fmt.Sprintf("root:x:%d:0::/:/bin/sh\n", uid), fmt.Sprintf("root:x:%d:\n", gid))
 		assert.Equal(t, strconv.Itoa(uid), got.Username)
-		assert.Equal(t, strconv.Itoa(gid), got.Groupname)
+		assert.Equal(t, groupName(strconv.Itoa(gid)), got.Groupname)
 	})
 	t.Run("host without the files", func(t *testing.T) {
 		got := owner(t, "", "")
 		assert.Equal(t, strconv.Itoa(uid), got.Username)
-		assert.Equal(t, strconv.Itoa(gid), got.Groupname)
+		assert.Equal(t, groupName(strconv.Itoa(gid)), got.Groupname)
 	})
 }
 
