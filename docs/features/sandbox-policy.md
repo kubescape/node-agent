@@ -4341,14 +4341,17 @@ implements an observation interface: a denied connect is not a connection.
 
 - The gadgets report denies only (enforced, or audit with `WouldDeny`).
 - The network section judges egress (`socket_connect`, `socket_sendmsg`: the
-  destination) and listen (`socket_bind` for UDP on a chosen port,
-  `socket_listen`, and `socket_accept` on the listening socket: the local
-  address and port, never the peer). A CRD rule with `direction: listen` and
-  the `listen` default are enforced in enforce mode and recorded in audit
-  mode, so they make the policy neither NotReady nor NotEnforced. In a
-  network verdict of a listen hook, `NetworkTarget.Addr` and `Port` are the
-  local address and port. The limits are in the network gadget's README
-  (`pkg/ebpf/gadgets/enforce_network/README.md`, Known limits).
+  destination) and listen (`socket_listen`, `socket_accept` on the listening
+  socket, and `socket_bind` of a datagram socket on an explicit port: the
+  local address and port, never the peer). A CRD rule with
+  `direction: listen` and the `listen` default are enforced in enforce mode
+  and recorded in audit mode, so they make the policy neither NotReady nor
+  NotEnforced. UDP: a bind to an explicit port is judged; a socket on an
+  ephemeral port, or bound before the policy, still receives. In a network
+  verdict of a listen hook, `NetworkTarget.LocalAddr` and `LocalPort` hold the
+  local address and port and `Addr` and `Port` (the destination) are empty.
+  The rules for families, protocols and the any address, and the limits, are
+  in the network gadget's README (`pkg/ebpf/gadgets/enforce_network/README.md`).
 - A privilege rule with the flag `CLONE_NEWNS`, deny or allow, also covers the
   empty mount namespace of Linux 7.1: `UNSHARE_EMPTY_MNTNS` in `unshare` and
   `CLONE_EMPTY_MNTNS` in `clone3`. The event shows `CLONE_NEWNS`.

@@ -4,8 +4,8 @@
 // enforce_network: enforce a network policy (CIDRs, ports, protocol) for a set
 // of containers with BPF LSM programs: egress at socket_connect and
 // socket_sendmsg (the destination), listen at socket_listen, socket_accept
-// (TCP and other stream sockets) and socket_bind (UDP, an explicit port), on
-// the local address. The decision and the maps are in network_policy.h.
+// (stream and seqpacket sockets) and socket_bind (every other socket type, an
+// explicit port), on the local address. The decision and the maps are in network_policy.h.
 //
 // Notes:
 // - Every task in a bound cgroup is judged; there is no arming. Container
@@ -74,10 +74,12 @@ struct event {
 	__u32 slot;
 	char comm[16];
 	enum net_hook hook_raw;
-	// The judged address: the destination of an egress hook, the local
-	// address of a listen hook. An IPv4-mapped IPv6 address is reported as
-	// IPv4.
+	// Destination of an egress hook; empty for a listen hook. An
+	// IPv4-mapped IPv6 address is reported as IPv4 (also in local).
 	struct gadget_l4endpoint_t dst;
+	// Local address and port of a listen hook (bind, listen, accept);
+	// empty for an egress hook.
+	struct gadget_l4endpoint_t local;
 };
 
 VERDICT_RING(events, struct event, 128 * 1024);
@@ -167,14 +169,16 @@ static __always_inline int net_verdict(enum net_hook hook,
 		e->slot = slot;
 		bpf_get_current_comm(e->comm, sizeof(e->comm));
 		e->hook_raw = hook;
-		e->dst.port = d->port;
-		e->dst.proto_raw = ipproto;
+		struct gadget_l4endpoint_t *ep =
+			hook >= NET_HOOK_SOCKET_BIND ? &e->local : &e->dst;
+		ep->port = d->port;
+		ep->proto_raw = ipproto;
 		if (net_is_mapped(d->addr)) {
-			e->dst.version = 4;
-			__builtin_memcpy(&e->dst.addr_raw.v4, d->addr + 12, 4);
+			ep->version = 4;
+			__builtin_memcpy(&ep->addr_raw.v4, d->addr + 12, 4);
 		} else {
-			e->dst.version = 6;
-			__builtin_memcpy(e->dst.addr_raw.v6, d->addr, 16);
+			ep->version = 6;
+			__builtin_memcpy(ep->addr_raw.v6, d->addr, 16);
 		}
 		bpf_ringbuf_submit(e, 0);
 		verdict_count(VERDICT_COUNT_SUBMITTED);
@@ -370,12 +374,17 @@ static __always_inline int net_judge_listen(enum net_hook hook,
 		return 0;
 	ipproto = BPF_CORE_READ(sk, sk_protocol);
 	if (sa) {
-		// A bind serves only UDP, and only on a chosen port: TCP serves
-		// at listen, and a bind to port 0 (a client's ephemeral port) is
-		// not judged. An AF_INET socket binds AF_UNSPEC as AF_INET
-		// (inet_bind, with the any address); an AF_INET6 socket refuses
-		// it (inet6_bind), so it is not judged.
-		if (net_proto_of(ipproto) != NET_PROTO_UDP)
+		// A stream or seqpacket socket (TCP, MPTCP, SCTP, any protocol)
+		// serves at listen, so its bind is not judged. Every other inet
+		// socket (UDP, UDP-Lite, raw, ping and any other protocol) is
+		// judged at bind, on a chosen port: a bind to port 0 (a
+		// client's ephemeral port) is not judged. An AF_INET socket
+		// binds AF_UNSPEC as AF_INET (inet_bind, with the any address);
+		// an AF_INET6 socket refuses it (inet6_bind), so it is not
+		// judged.
+		__u16 type = BPF_CORE_READ(sock, type);
+
+		if (type == SOCK_STREAM || type == SOCK_SEQPACKET)
 			return 0;
 		parsed = net_parse(sa, len, skfam, true, false, &d);
 		if (parsed == 0 || (parsed > 0 && d.port == 0))

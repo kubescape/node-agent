@@ -145,6 +145,14 @@ try:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((host, port))
         s.listen(1)
+    elif kind == "unix-listen":
+        # Not an inet socket: not judged, like an AF_UNIX connect.
+        s = socket.socket(socket.AF_UNIX, tcp)
+        s.bind("\0netgadget-%s-%d" % (host, port))
+        s.listen(1)
+    elif kind == "raw4-bind":
+        # A raw socket: another datagram protocol, judged at bind.
+        socket.socket(v4, socket.SOCK_RAW, socket.IPPROTO_UDP).bind((host, port))
     elif kind == "tcp4-listen-unbound":
         socket.socket(v4, tcp).listen(1)
     elif kind in ("udp4-bind", "udp6-bind"):
@@ -191,6 +199,8 @@ type kernelFixture struct {
 	mu        sync.Mutex
 	verdicts  []verdict
 	hooks     map[uint32]int
+	// ports: per hook, the [dst, local] ports of its verdicts.
+	ports map[uint32][][2]uint16
 }
 
 func identity(t *testing.T, runtime, id, cgroupPath string) ContainerIdentity {
@@ -267,6 +277,7 @@ func (f *kernelFixture) start(t *testing.T, compiled netpolicy.Compiled) error {
 	cleanPins(t)
 	f.compiled = compiled
 	f.hooks = map[uint32]int{}
+	f.ports = map[uint32][][2]uint16{}
 	store, err := orasoci.NewFromTar(f.ctx, os.Getenv("NETWORK_IMAGE_ARCHIVE"))
 	if err != nil {
 		t.Fatal(err)
@@ -299,6 +310,7 @@ func (f *kernelFixture) start(t *testing.T, compiled netpolicy.Compiled) error {
 		ds := gc.GetDataSources()["verdict"]
 		ruleID, deny, mode, isDef := ds.GetField("rule_id"), ds.GetField("deny"), ds.GetField("mode"), ds.GetField("is_default")
 		hook := ds.GetField("hook_raw")
+		dstPort, localPort := ds.GetField("dst.port"), ds.GetField("local.port")
 		return ds.Subscribe(func(_ datasource.DataSource, data datasource.Data) error {
 			var v verdict
 			h, _ := hook.Uint32(data)
@@ -312,6 +324,9 @@ func (f *kernelFixture) start(t *testing.T, compiled netpolicy.Compiled) error {
 			f.mu.Lock()
 			f.verdicts = append(f.verdicts, v)
 			f.hooks[h]++
+			dp, _ := dstPort.Uint16(data)
+			lp, _ := localPort.Uint16(data)
+			f.ports[h] = append(f.ports[h], [2]uint16{dp, lp})
 			f.mu.Unlock()
 			return nil
 		}, 100)

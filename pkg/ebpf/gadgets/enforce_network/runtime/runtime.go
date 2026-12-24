@@ -27,11 +27,15 @@ import (
 const (
 	// MapPrefix is SANDBOX_SECTION of ../program.bpf.c: the prefix of the
 	// section's pinned maps.
-	MapPrefix    = "sbx2_net_"
-	operatorName = "enforce-network"
-	annotation   = "annotations.enforce-network"
-	configKey    = "enforce-network/config"
-	bindingsKey  = "enforce-network/bindings"
+	MapPrefix = "sbx2_net_"
+	// LegacyMapPrefix is the egress-only layout (before the listen hooks).
+	// Its pins are never opened; an owner removes them with the section's
+	// own.
+	LegacyMapPrefix = "sbx1_net_"
+	operatorName    = "enforce-network"
+	annotation      = "annotations.enforce-network"
+	configKey       = "enforce-network/config"
+	bindingsKey     = "enforce-network/bindings"
 )
 
 // Programs maps each LSM program of ../program.bpf.c to its hook: the
