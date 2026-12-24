@@ -40,8 +40,13 @@ func senseAPIServer(t *testing.T, args []string, files map[string]string) *ApiSe
 	for name, content := range files {
 		file := filepath.Join(proc, "root", name)
 		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+		if target, ok := strings.CutPrefix(content, "symlink to "); ok {
+			require.NoError(t, os.Symlink(target, file))
+			continue
+		}
 		require.NoError(t, os.WriteFile(file, []byte(content), 0o600))
 	}
+	require.NoError(t, os.Symlink("/work", filepath.Join(proc, "cwd")))
 	data, err := NewControlPlaneInfoSensor("master-0").Sense()
 	require.NoError(t, err)
 	info := data.(*ControlPlaneInfoSpec).APIServerInfo
@@ -70,6 +75,30 @@ func TestAPIServerFilesAreCollected(t *testing.T) {
 		}]
 	}`, string(info.EncryptionProviderConfigFile.Content))
 	require.NotContains(t, string(info.EncryptionProviderConfigFile.Content), "DO-NOT-COPY")
+}
+
+func TestAPIServerFilesAreFoundAsTheAPIServerDoes(t *testing.T) {
+	other := strings.Replace(testAuditPolicy, "Metadata", "None", 1)
+	for _, tt := range []struct {
+		name  string
+		args  []string
+		path  string
+		files map[string]string
+	}{
+		{"relative to the working directory", []string{"--audit-policy-file=audit.yaml"}, "/work/audit.yaml",
+			map[string]string{"/work/audit.yaml": testAuditPolicy, "/audit.yaml": other}},
+		{"absolute symlink", []string{"--audit-policy-file=/etc/audit.yaml"}, "/etc/audit.yaml",
+			map[string]string{"/etc/audit.yaml": "symlink to /run/node-agent-test/audit.yaml", "/run/node-agent-test/audit.yaml": testAuditPolicy}},
+		{"repeated flag", []string{"--audit-policy-file=/old.yaml", "--audit-policy-file", "/new.yaml"}, "/new.yaml",
+			map[string]string{"/old.yaml": other, "/new.yaml": testAuditPolicy}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			info := senseAPIServer(t, tt.args, tt.files)
+			require.NotNil(t, info.AuditPolicyFile)
+			require.Equal(t, tt.path, info.AuditPolicyFile.Path)
+			require.Equal(t, testAuditPolicy, string(info.AuditPolicyFile.Content))
+		})
+	}
 }
 
 func TestAPIServerFilesWithoutTheFlags(t *testing.T) {

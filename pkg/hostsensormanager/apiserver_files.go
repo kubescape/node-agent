@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"path"
 	"strings"
 
+	securejoin "github.com/cyphar/filepath-securejoin"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,11 +28,18 @@ func apiServerFile(ctx context.Context, proc *ProcessDetails, arg string, filter
 	if !ok || filePath == "" {
 		return nil
 	}
-	info := makeContaineredFileInfoVerbose(ctx, proc, filePath, false, helpers.String("flag", arg))
-	if info == nil {
+	hostFile, filePath, err := processFile(proc, filePath)
+	var info *FileInfo
+	if err == nil {
+		info, err = MakeFileInfo(hostFile, false)
+	}
+	if err != nil {
+		logger.L().Ctx(ctx).Debug("failed to find an API server file",
+			helpers.String("flag", arg), helpers.String("path", filePath), helpers.Error(err))
 		return nil
 	}
-	content, err := readRegularFile(path.Join(proc.RootDir(), filePath), maxSensedFileSize)
+	info.Path = filePath
+	content, err := readRegularFile(hostFile, maxSensedFileSize)
 	if err == nil {
 		content, err = filter(content)
 	}
@@ -40,6 +50,21 @@ func apiServerFile(ctx context.Context, proc *ProcessDetails, arg string, filter
 	}
 	info.Content = content
 	return info
+}
+
+// processFile finds a file as the process does: relative to its working directory, and with
+// symlinks that stay in its root. It returns the path for node-agent and the absolute path
+// for the process.
+func processFile(proc *ProcessDetails, filePath string) (hostFile, absPath string, err error) {
+	if !path.IsAbs(filePath) {
+		cwd, err := os.Readlink(hostPath(path.Join(procDirName, fmt.Sprint(proc.PID), "cwd")))
+		if err != nil {
+			return "", filePath, err
+		}
+		filePath = path.Join(cwd, filePath)
+	}
+	hostFile, err = securejoin.SecureJoin(proc.RootDir(), filePath)
+	return hostFile, filePath, err
 }
 
 // auditPolicyContent returns the content if it is an audit policy. Other content is left out.
