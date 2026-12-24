@@ -35,11 +35,13 @@ and `Stop` leave none behind.
 
 A nested container on a bridge network has no socket in the network namespace
 of the outer container, so its packets arrive without a socket record. The
-`network` and `ssh` gadgets filter with `gadget_should_discard_packet`, which
-keeps such a packet only in a network namespace that holds a nested container
-(the tracker keeps the list, the map `gadget_nested_netns_map`), and never in
-the host network namespace. These events have no process fields: the gadgets clear them, because
-the event buffer is reused.
+`network`, `ssh` and `trace_dns` gadgets filter with
+`gadget_should_discard_packet`, which keeps such a packet only in a network
+namespace that holds a nested container (the tracker keeps the list, the map
+`gadget_nested_netns_map`), and never in the host network namespace. So the
+DNS events of a nested container follow the same rule and the same limits as
+its `network` and `ssh` events. These events have no process fields: the
+`network` and `ssh` gadgets clear them, because the event buffer is reused.
 
 A pod without nested containers so sends no such packet to node-agent. In a
 benchmark on a node without nested containers the option costs under 1% of the
@@ -78,7 +80,8 @@ connection table of the whole node.
   prepared network namespace first and creates the mount namespace after
   (Podman, containerd with CNI) is only seen by the periodic sync of the
   tracker, up to about a minute later. Until then the packets without a socket
-  record of the first nested container of that pod are dropped.
+  record of the first nested container of that pod are dropped, its DNS events
+  included.
 - The gadget images must be built with the headers of the pinned fork commit,
   as `make gadgets` does ([inspektor-gadget-fork.md](inspektor-gadget-fork.md)).
   An image built with other headers ignores the option.
