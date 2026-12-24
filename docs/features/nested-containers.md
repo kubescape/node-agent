@@ -37,21 +37,28 @@ A nested container on a bridge network has no socket in the network namespace
 of the outer container, so its packets arrive without a socket record. The
 `network`, `ssh` and `trace_dns` gadgets filter with
 `gadget_should_discard_packet`, which keeps such a packet only in a network
-namespace that holds a nested container (the tracker keeps the list, the map
-`gadget_nested_netns_map`), and never in the host network namespace. So the
-DNS events of a nested container follow the same rule and the same limits as
-its `network` and `ssh` events. These events have no process fields: the
-`network` and `ssh` gadgets clear them, because the event buffer is reused.
+namespace that is in IG's map `gadget_nested_netns_map`, and never in the host
+network namespace. So the DNS events of a nested container follow the same
+rule and the same limits as its `network` and `ssh` events. These events have
+no process fields: the `network` and `ssh` gadgets clear them, because the
+event buffer is reused.
 
-A pod without nested containers so sends no such packet to node-agent. In a
-benchmark on a node without nested containers the option costs under 1% of the
-agent's CPU; when the filter kept these packets in every pod it cost about 10%.
+A network namespace is in the map when a process in a container created a
+mount namespace there: for a nested container, but also for a sandbox or a
+plain `unshare` of the mount namespace, with no nested container. It stays in
+the map while a task whose mount namespace was created that way still runs,
+and IG's cleanup (`syncNetns`) removes it the second time in a row it finds
+none, so a namespace can stay in the map for a while after its last nested
+container exits. Within a namespace in the map, the filter keeps every packet
+without a socket record, not only those of nested containers.
 
-Within such a network namespace the filter keeps every packet without a socket
-record, not only those of the nested containers. The network namespace stays
-in the map while the outer container runs.
+A network namespace that is not in the map sends no such packet to
+node-agent. On a node where no container ever created a mount namespace the
+map stays empty. In a benchmark on such a node the option costs under 1% of
+the agent's CPU; when the filter kept these packets in every pod it cost about
+10%.
 
-In a pod that has a nested container, for an incoming TCP SYN,
+In a network namespace in the map, for an incoming TCP SYN,
 `unsolicitedIngress` then reads the listening ports of the container from
 `/proc/<pid>/net/tcp` and `tcp6`, and drops the event when the port is closed.
 A closed port that keeps getting SYNs causes up to two reads a second for each

@@ -43,7 +43,8 @@ import (
 //     an Audit-only plan reports the exec reason, a Strict plan reports
 //     ProtectionUnconfirmed (the latched route fails closed); status.error
 //     names IG's reason in both. The refused container keeps its slot until
-//     it is removed, so only one of two fresh pods binds while it runs.
+//     it is removed, so the two fresh pods bind only into the other slots
+//     while it runs: both with the product's 32 slots, one with 2.
 //
 // In both, both fresh pods bind and are protected once the refused container
 // is removed.
@@ -260,16 +261,6 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 		}
 		return n
 	}
-	for i := 1; i <= 3; i++ {
-		err := refresh(refused, a, b)
-		if igRefusal {
-			// The fresh pod without a slot may name the capacity refusal.
-			ready, _ := writer.ready("uid-e2e")
-			t.Logf("READY refused+2 fresh %d: refresh err=%.300v | Ready=%s reason=%s", i, err, ready.Status, ready.Reason)
-			continue
-		}
-		checkReady(fmt.Sprintf("refused+2 fresh %d", i), err)
-	}
 	// A refused container keeps its slot: the two fresh pods get what the
 	// other slots allow (both at the product's 32, one at 2).
 	free := int(profile.Bindings)
@@ -277,6 +268,16 @@ func TestExecRefusalControllerE2EKernel(t *testing.T) {
 		free--
 	}
 	wantAlive := min(2, free)
+	for i := 1; i <= 3; i++ {
+		err := refresh(refused, a, b)
+		if wantAlive < 2 {
+			// The fresh pod without a slot may name the capacity refusal.
+			ready, _ := writer.ready("uid-e2e")
+			t.Logf("READY refused+2 fresh %d: refresh err=%.300v | Ready=%s reason=%s", i, err, ready.Status, ready.Reason)
+			continue
+		}
+		checkReady(fmt.Sprintf("refused+2 fresh %d", i), err)
+	}
 	if n := protected("alive"); n != wantAlive {
 		fail("%d/2 fresh pods protected while the refused container runs, want %d", n, wantAlive)
 	}
