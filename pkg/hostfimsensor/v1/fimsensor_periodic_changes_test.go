@@ -1,0 +1,125 @@
+//go:build linux
+
+package hostfimsensor
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/kubescape/node-agent/pkg/exporters"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// periodicScans starts a periodic sensor with de-duplication. The returned function scans once and
+// returns "type path" for each event that this scan adds to the batch.
+func periodicScans(t *testing.T, hostPath string, paths ...HostFimPathConfig) func() []string {
+	t.Helper()
+	periodicConfig := DefaultPeriodicConfig()
+	periodicConfig.ScanInterval = time.Hour
+	sensor := NewHostFimSensorPeriodic(hostPath, HostFimConfig{
+		BackendConfig:  HostFimBackendConfig{BackendType: FimBackendPeriodic},
+		PathConfigs:    paths,
+		BatchConfig:    HostFimBatchConfig{MaxBatchSize: 1000, BatchTimeout: time.Hour},
+		DedupConfig:    HostFimDedupConfig{DedupEnabled: true, DedupTimeWindow: time.Hour, MaxCacheSize: 1000},
+		PeriodicConfig: &periodicConfig,
+	}, &exporters.ExporterMock{}).(*HostFimSensorPeriodic)
+	require.NoError(t, sensor.Start())
+	t.Cleanup(sensor.Stop)
+
+	seen := 0
+	return func() []string {
+		require.NoError(t, sensor.performScan())
+		sensor.batchCollector.mu.Lock()
+		defer sensor.batchCollector.mu.Unlock()
+		events := []string{}
+		for _, event := range sensor.batchCollector.currentBatch[seen:] {
+			events = append(events, string(event.GetEventType())+" "+event.GetPath())
+		}
+		seen += len(events)
+		return events
+	}
+}
+
+func TestPeriodicAttributesAndContentHaveTheirOwnFilter(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		paths HostFimPathConfig
+		want  []string
+	}{
+		{"onChmod", HostFimPathConfig{Path: "/etc", OnChmod: true}, []string{"chmod /etc/shadow"}},
+		{"onChange", HostFimPathConfig{Path: "/etc", OnChange: true}, []string{"change /etc/shadow"}},
+		{"onChange and onChmod", HostFimPathConfig{Path: "/etc", OnChmod: true, OnChange: true}, []string{"change /etc/shadow", "chmod /etc/shadow"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hostPath := t.TempDir()
+			shadow := filepath.Join(hostPath, "etc", "shadow")
+			require.NoError(t, os.Mkdir(filepath.Join(hostPath, "etc"), 0o755))
+			require.NoError(t, os.WriteFile(shadow, []byte("root:x"), 0o600))
+			written := time.Now().Add(-time.Hour)
+			require.NoError(t, os.Chtimes(shadow, written, written))
+			scan := periodicScans(t, hostPath, tt.paths)
+
+			// a write that keeps the size, 500 ms after the last one
+			require.NoError(t, os.WriteFile(shadow, []byte("root::"), 0o600))
+			require.NoError(t, os.Chtimes(shadow, written, written.Add(500*time.Millisecond)))
+			require.NoError(t, os.Chmod(shadow, 0o666))
+			got := scan()
+			t.Logf("write and chmod with %s: %q", tt.name, got)
+			assert.ElementsMatch(t, tt.want, got)
+		})
+	}
+}
+
+func TestPeriodicDeduplicationKeepsDifferentChanges(t *testing.T) {
+	hostPath := t.TempDir()
+	etc := filepath.Join(hostPath, "etc")
+	shadow := filepath.Join(etc, "shadow")
+	require.NoError(t, os.Mkdir(etc, 0o755))
+	require.NoError(t, os.WriteFile(shadow, []byte("a"), 0o600))
+	all := HostFimPathConfig{OnCreate: true, OnChange: true, OnRemove: true, OnRename: true, OnChmod: true, OnMove: true}
+	outer, inner := all, all
+	outer.Path, inner.Path = "/", "/etc" // both see each change
+	scan := periodicScans(t, hostPath, outer, inner)
+
+	write := func(content string) {
+		require.NoError(t, os.WriteFile(shadow, []byte(content), 0o600))
+	}
+	replace := func() {
+		written, err := os.Stat(shadow)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(shadow+".new", []byte("xxx"), 0o600))
+		require.NoError(t, os.Chtimes(shadow+".new", written.ModTime(), written.ModTime()))
+		require.NoError(t, os.Rename(shadow+".new", shadow))
+	}
+	for _, step := range []struct {
+		name   string
+		change func()
+		want   []string
+	}{
+		{"mode", func() { require.NoError(t, os.Chmod(shadow, 0o666)) }, []string{"chmod /etc/shadow"}},
+		{"owner", func() { chownOrSkip(t, shadow) }, []string{"chmod /etc/shadow"}},
+		{"mode back", func() { require.NoError(t, os.Chmod(shadow, 0o600)) }, []string{"chmod /etc/shadow"}},
+		{"the first mode again", func() { require.NoError(t, os.Chmod(shadow, 0o666)) }, []string{"chmod /etc/shadow"}},
+		{"nothing", func() {}, []string{}},
+		{"write", func() { write("bb") }, []string{"change /etc/shadow"}},
+		{"second write in the time window", func() { write("ccc") }, []string{}},
+		{"replaced after a write, same size and time", replace, []string{"change /etc/shadow", "chmod /etc/shadow"}},
+		{"replaced again", replace, []string{"change /etc/shadow"}},
+	} {
+		step.change()
+		got := scan()
+		t.Logf("%s: %q", step.name, got)
+		assert.ElementsMatch(t, step.want, got, step.name)
+	}
+}
+
+func chownOrSkip(t *testing.T, path string) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("a new owner needs root")
+	}
+	require.NoError(t, os.Chown(path, 1234, 1234))
+}

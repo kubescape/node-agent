@@ -128,6 +128,17 @@ func (tc *TreeComparator) detectMoveAndRenameOperations(changes []*FileChange) [
 					})
 				}
 
+				// The permissions or the owner can change together with the name
+				if isSameFile(deleteChange.OldNode, createChange.NewNode) && attributesAreDifferent(deleteChange.OldNode, createChange.NewNode) {
+					result = append(result, &FileChange{
+						Type:      ChangeTypeChmod,
+						Path:      createChange.NewNode.Path,
+						OldNode:   deleteChange.OldNode,
+						NewNode:   createChange.NewNode,
+						Timestamp: time.Now(),
+					})
+				}
+
 				matchedCreates[createChange] = true
 				matchedDeletes[deleteChange] = true
 				break
@@ -203,28 +214,25 @@ func (tc *TreeComparator) compareNodes(oldNode, newNode *FileNode, pathComponent
 		return changes
 	}
 
-	// Both nodes exist, compare them
-	if tc.nodesAreDifferent(oldNode, newNode) {
-		currentPath := buildPathFromComponents(pathComponents)
-		// Check if this is a CHMOD (permission or owner change only) - check this first
-		if tc.isChmodChange(oldNode, newNode) {
-			changes = append(changes, &FileChange{
-				Type:      ChangeTypeChmod,
-				Path:      currentPath,
-				OldNode:   oldNode,
-				NewNode:   newNode,
-				Timestamp: time.Now(),
-			})
-		} else {
-			// Regular modify
-			changes = append(changes, &FileChange{
-				Type:      ChangeTypeModify,
-				Path:      currentPath,
-				OldNode:   oldNode,
-				NewNode:   newNode,
-				Timestamp: time.Now(),
-			})
-		}
+	// Both nodes exist, compare them. A path that stays cannot have moved. The content and the
+	// attributes are separate changes, because each has its own option in the path configuration.
+	if contentIsDifferent(oldNode, newNode) {
+		changes = append(changes, &FileChange{
+			Type:      ChangeTypeModify,
+			Path:      buildPathFromComponents(pathComponents),
+			OldNode:   oldNode,
+			NewNode:   newNode,
+			Timestamp: time.Now(),
+		})
+	}
+	if attributesAreDifferent(oldNode, newNode) {
+		changes = append(changes, &FileChange{
+			Type:      ChangeTypeChmod,
+			Path:      buildPathFromComponents(pathComponents),
+			OldNode:   oldNode,
+			NewNode:   newNode,
+			Timestamp: time.Now(),
+		})
 	}
 
 	// Compare children
@@ -258,74 +266,31 @@ func (tc *TreeComparator) compareNodes(oldNode, newNode *FileNode, pathComponent
 	return changes
 }
 
-// nodesAreDifferent checks if two nodes have different content/metadata
-func (tc *TreeComparator) nodesAreDifferent(oldNode, newNode *FileNode) bool {
-	// Compare basic properties
-	if oldNode.IsDir != newNode.IsDir {
+// contentIsDifferent checks if a path was written, or replaced by another file or directory
+func contentIsDifferent(oldNode, newNode *FileNode) bool {
+	if !isSameFile(oldNode, newNode) {
 		return true
 	}
-
-	if !oldNode.IsDir {
-		// For files, compare size, modification time, and permissions
-		if oldNode.Size != newNode.Size {
-			return true
-		}
-		if oldNode.Mode != newNode.Mode {
-			return true
-		}
-		if oldNode.Uid != newNode.Uid {
-			return true
-		}
-		if oldNode.Gid != newNode.Gid {
-			return true
-		}
-		if !oldNode.Mtime.Equal(newNode.Mtime) {
-			return true
-		}
-		if !oldNode.Ctime.Equal(newNode.Ctime) {
-			return true
-		}
-		if oldNode.Inode != newNode.Inode {
-			return true
-		}
-		if oldNode.Device != newNode.Device {
-			return true
-		}
-	}
-
-	// A directory can be replaced by another one with the same name.
-	if oldNode.Inode != newNode.Inode || oldNode.Device != newNode.Device {
-		return true
-	}
-	// Apart from that, compare the permissions and the owner of a directory only: the rest
-	// changes with the entries, which are compared one by one.
-	return attributesAreDifferent(oldNode, newNode)
+	// The size and the time of a directory change with its entries, which are compared one by one.
+	return !newNode.IsDir && (oldNode.Size != newNode.Size || !oldNode.Mtime.Equal(newNode.Mtime))
 }
 
-// attributesAreDifferent checks if the permissions or the owner differ
+// attributesAreDifferent checks if the permissions or the owner differ. The fanotify backend
+// reports both as chmod too.
 func attributesAreDifferent(oldNode, newNode *FileNode) bool {
-	return oldNode.Mode != newNode.Mode || oldNode.Uid != newNode.Uid || oldNode.Gid != newNode.Gid
+	return os.FileMode(oldNode.Mode)&^os.ModeType != os.FileMode(newNode.Mode)&^os.ModeType ||
+		oldNode.Uid != newNode.Uid || oldNode.Gid != newNode.Gid
 }
 
-// isChmodChange checks if only the permissions or the owner changed. The fanotify
-// backend reports both as chmod too.
-func (tc *TreeComparator) isChmodChange(oldNode, newNode *FileNode) bool {
-	if oldNode.IsDir != newNode.IsDir {
-		return false
-	}
-	if oldNode.Inode != newNode.Inode || oldNode.Device != newNode.Device {
-		return false
-	}
-	if !oldNode.IsDir {
-		if oldNode.Size != newNode.Size {
-			return false
-		}
-		// chmod and chown do not change the modification time, a write does
-		if !oldNode.Mtime.Equal(newNode.Mtime) {
-			return false
-		}
-	}
-	return attributesAreDifferent(oldNode, newNode)
+// isSameFile checks if two nodes are the same file or directory, with any content
+func isSameFile(oldNode, newNode *FileNode) bool {
+	return oldNode.Inode == newNode.Inode && oldNode.Device == newNode.Device &&
+		os.FileMode(oldNode.Mode).Type() == os.FileMode(newNode.Mode).Type()
+}
+
+// IsWrite checks if the change is a write to a file that stays, not a replaced file
+func (c *FileChange) IsWrite() bool {
+	return c.Type == ChangeTypeModify && isSameFile(c.OldNode, c.NewNode)
 }
 
 // ConvertToFimEvents converts file changes to FIM events
