@@ -427,6 +427,8 @@ Each entry is `host:port` or a URL with the scheme `http` or `https` and an opti
 }
 ```
 
+The scheme is `tcp` or `udp`. Without a scheme (`syslog.example.com:514`), the `SYSLOG_PROTOCOL` environment variable selects the protocol, `udp` by default.
+
 #### Stdout Exporter
 
 ```json

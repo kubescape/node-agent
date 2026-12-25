@@ -58,6 +58,12 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 		os.Setenv("SYSLOG_PROTOCOL", protocol)
 	}
 
+	protocol, syslogHost, err := parseSyslogAddress(syslogHost, protocol)
+	if err != nil {
+		logger.L().Fatal("InitSyslogExporter - invalid syslog address", helpers.Error(err))
+		return nil
+	}
+
 	writer, err := syslog.Dial(protocol, syslogHost, syslog.LOG_ERR, "kubecop")
 	if err != nil {
 		logger.L().Fatal("InitSyslogExporter - failed to initialize syslog exporter", helpers.Error(err))
@@ -77,6 +83,20 @@ func InitSyslogExporter(syslogHost string) *SyslogExporter {
 		writeTimeout:      defaultSyslogWriteTimeout,
 		reconnectCooldown: defaultSyslogReconnectCooldown,
 	}
+}
+
+// parseSyslogAddress splits an address into protocol and host. A tcp:// or
+// udp:// scheme wins over defaultProtocol.
+func parseSyslogAddress(address, defaultProtocol string) (string, string, error) {
+	scheme, host, found := strings.Cut(address, "://")
+	if !found {
+		return defaultProtocol, address, nil
+	}
+	protocol := strings.ToLower(scheme)
+	if protocol != "tcp" && protocol != "udp" {
+		return "", "", fmt.Errorf("unsupported scheme %q, want tcp or udp", scheme)
+	}
+	return protocol, strings.TrimSuffix(host, "/"), nil
 }
 
 // SendRuleAlert sends an alert to syslog (RFC 5424) - https://tools.ietf.org/html/rfc5424

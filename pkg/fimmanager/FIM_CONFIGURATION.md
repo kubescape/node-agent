@@ -156,7 +156,7 @@ Here's a complete example configuration:
   "fullPathTracingEnabled": true,
   "networkServiceEnabled": true,
   "exporters": {
-    "syslogExporterURL": "http://syslog.kubescape.svc.cluster.local:514",
+    "syslogExporterURL": "udp://syslog.kubescape.svc.cluster.local:514",
     "stdoutExporter": false,
     "alertManagerExporterUrls": [
       "http://alertmanager.kubescape.svc.cluster.local:9093",
@@ -208,7 +208,7 @@ Here's a complete example configuration:
     },
     "exporters": {
       "stdoutExporter": true,
-      "syslogExporterURL": "http://syslog.kubescape.svc.cluster.local:514",
+      "syslogExporterURL": "udp://syslog.kubescape.svc.cluster.local:514",
       "alertManagerExporterUrls": ["http://alertmanager.kubescape.svc.cluster.local:9093"],
       "httpExporterConfig": {
         "url": "http://synchronizer.kubescape.svc.cluster.local:8089/apis/v1/kubescape.io/fim"

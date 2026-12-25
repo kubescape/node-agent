@@ -75,7 +75,7 @@ func TestLoadConfig(t *testing.T) {
 				SeccompProfileBackend:          "storage",
 				EnablePartialProfileGeneration: true,
 				Exporters: exporters.ExportersConfig{
-					SyslogExporter: "http://syslog.kubescape.svc.cluster.local:514",
+					SyslogExporter: "udp://syslog.kubescape.svc.cluster.local:514",
 					StdoutExporter: &b,
 					AlertManagerExporterUrls: []string{
 						"http://alertmanager.kubescape.svc.cluster.local:9093",
