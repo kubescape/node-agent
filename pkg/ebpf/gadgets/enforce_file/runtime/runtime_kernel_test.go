@@ -1434,10 +1434,15 @@ func TestGadgetProcessMemory(t *testing.T) {
 			checkHook(t, from, r.op)
 		}
 		// The process's own environ and memory, and read-mode reads (ps
-		// reads /proc/<pid>/stat), stay allowed with no verdict.
+		// reads /proc/<pid>/stat), stay allowed with no verdict. So does the
+		// known limit: a parent reads the memory of a child that called
+		// PTRACE_TRACEME (PTRACE_PEEKDATA asks no ptrace_access_check).
 		from := f.mark()
 		f.ok(t, f.id, helper+" self")
-		f.ok(t, f.id, "cat /proc/1/stat >/dev/null && cat /proc/1/cmdline >/dev/null && ls -l /proc/1/fd >/dev/null 2>&1; true")
+		f.ok(t, f.id, helper+" traceme")
+		for _, probe := range []string{"cat /proc/1/stat >/dev/null", "cat /proc/1/cmdline >/dev/null", "ls -l /proc/1/fd >/dev/null"} {
+			f.ok(t, f.id, probe)
+		}
 		time.Sleep(300 * time.Millisecond)
 		f.mu.Lock()
 		if n := len(f.verdicts) - from; n != 0 {

@@ -201,19 +201,26 @@ path only when the file belongs to another process (`unresolved_other`).
 
 `processMemory: true` (with `otherProcess`, `access: [read]` and no
 `except`) also judges reading another process's memory under the rule, at
-`ptrace_access_check`: the kernel's ptrace access check, which every way to
-read or write another process's memory asks for in an attach mode
-(`PTRACE_MODE_ATTACH`): an open of `/proc/<pid>/mem`, `process_vm_readv` and
-`process_vm_writev`, ptrace attach and seize, and `pidfd_getfd`. The slot
+`ptrace_access_check`: the kernel's ptrace access check in an attach mode
+(`PTRACE_MODE_ATTACH`). These ask for it: an open of `/proc/<pid>/mem`,
+`process_vm_readv` and `process_vm_writev`, ptrace attach and seize, and
+`pidfd_getfd`. The slot
 keeps the most limiting such rule (`file_slot.memory`); the rule's paths and
 the file defaults do not apply to it. Another process is any other thread
 group, as for `otherProcess` at `file_open`: a child too, so under an
-enforce deny `strace cmd` and `gdb ./prog` are denied like `gdb -p`. To trace
-there, use a policy without that deny, or audit mode. Not judged: a check in
+enforce deny an attach or seize to a child (`strace cmd`) is denied like
+`gdb -p`. To trace there, use a policy without that deny, or audit mode. Not judged: a check in
 read mode only (`/proc/<pid>/stat`, `cmdline`, `status` and
 `ls -l /proc/<pid>/fd`, so `ps` and `top` work) and the caller's own thread
-group (the kernel allows it before the hook). `PTRACE_TRACEME` asks the
-`ptrace_traceme` hook, which this gadget does not use. A verdict event has
+group (the kernel allows it before the hook). Known limit: `PTRACE_TRACEME`
+asks the `ptrace_traceme` hook, which this gadget does not use, and the
+tracer's later `PTRACE_PEEKDATA` and register reads only check that it is the
+tracer, with no `ptrace_access_check`. So a process can read the memory of a
+child that called `PTRACE_TRACEME` (as `gdb ./prog` starts its program), and
+a `processMemory` rule does not judge it. A privilege rule that denies the
+`ptrace` syscall judges `PTRACE_TRACEME` (the privilege gadget's
+`ptrace_traceme` hook). `TestGadgetProcessMemory` keeps this limit visible:
+under an enforce deny the read succeeds and no verdict is recorded. A verdict event has
 hook `ptrace`, access `read`, an empty path and the target's host
 `target_tgid`. An open of `/proc/<pid>/mem` that the gadget denies fails with
 `EACCES` (procfs maps the error), the other ways with `EPERM`. A Strict
