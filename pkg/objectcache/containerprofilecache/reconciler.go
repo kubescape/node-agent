@@ -27,7 +27,7 @@ import (
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/node-agent/pkg/objectcache"
 	"github.com/kubescape/node-agent/pkg/objectcache/callstackcache"
-	"github.com/kubescape/node-agent/pkg/storage"
+	"github.com/kubescape/node-agent/pkg/storage/profileclient"
 	"github.com/kubescape/node-agent/pkg/utils"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	corev1 "k8s.io/api/core/v1"
@@ -450,7 +450,7 @@ func (c *ContainerProfileCacheImpl) refreshOneEntry(ctx context.Context, id stri
 	default:
 		requestMode = conditionalFetchModeOffered
 		validatorOffered = true
-		cpCtx = storage.WithKnownChecksum(ctx, e.Checksum)
+		cpCtx = profileclient.WithKnownChecksum(ctx, e.Checksum)
 	}
 	c.metricsManager.ReportContainerProfileConditionalFetchRequest(requestMode)
 
@@ -475,7 +475,7 @@ func (c *ContainerProfileCacheImpl) refreshOneEntry(ctx context.Context, id stri
 		if cp != nil {
 			e.consecutiveUnchanged = 0
 		}
-	case errors.Is(cpErr, storage.ErrProfileUnchanged):
+	case errors.Is(cpErr, profileclient.ErrProfileUnchanged):
 		if !validatorOffered {
 			c.metricsManager.ReportContainerProfileConditionalFetchResponse(conditionalFetchOutcomeProtocolError)
 			logger.L().Warning("refreshOneEntry: source returned unchanged without an offered checksum; keeping cached entry as a transient failure",
@@ -701,7 +701,7 @@ func checksumOfCP(o *v1beta1.ContainerProfile) string {
 	if o == nil {
 		return ""
 	}
-	return o.Annotations[storage.ContainerProfileChecksumAnnotationKey]
+	return o.Annotations[profileclient.ContainerProfileChecksumAnnotationKey]
 }
 
 // observeMemoryMetrics records per-field entry counts, retention ratios, and

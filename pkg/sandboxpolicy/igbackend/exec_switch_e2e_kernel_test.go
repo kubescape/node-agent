@@ -64,10 +64,10 @@ func newSwitchE2E(t *testing.T, ctx context.Context) *switchE2E {
 	h := &switchE2E{t: t, ctx: ctx, verdicts: &e2eReceiver{}, podsScript: os.Getenv("IG_EXEC_E2E_PODS"), pods: map[string]sandboxpolicy.Binding{}, ids: map[string]string{}}
 	store, err := orasoci.New(os.Getenv("IG_EXEC_E2E_LAYOUT"))
 	require.NoError(t, err)
-	for _, pin := range fullruntime.SharedProductImagePins() {
+	for _, pin := range fullruntime.SharedProductImages() {
 		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
 			h.profile = &pin.SharedProfile
-			require.Equal(t, productPinManifest(pin), os.Getenv("IG_EXEC_E2E_DIGEST"))
+			require.Equal(t, productLayoutManifest(t, store, pin.Image), os.Getenv("IG_EXEC_E2E_DIGEST"))
 		}
 	}
 	require.NotNil(t, h.profile)
@@ -714,7 +714,7 @@ func readBirths(pod sandboxpolicy.Binding, loops int) (births, error) {
 
 // TestExecSwitchSoakE2EKernel: a steady birth rate across repeated
 // Strict -> Audit switches. Each cycle creates IG_EXEC_E2E_SOAK_PODS pods
-// (default 2, the g19pkg128 binding capacity) and a Strict policy (a new
+// (default 2; the g19pkg128 binding capacity is 32) and a Strict policy (a new
 // UID), binds them, starts the births loops (pods.sh "births": each loop
 // forks /tmp/y/true and runs /tmp/x/true every 100th turn), switches the
 // policy to Audit in place, then stops the loops, removes the pods and

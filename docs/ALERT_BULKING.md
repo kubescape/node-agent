@@ -286,6 +286,8 @@ For nodes generating >1000 alerts/minute:
 
 ### Configuration Parameters
 
+`HTTPExporterConfig` is defined in `pkg/exporters/exporterconfig` (with `Validate` and the defaults); `pkg/exporters` re-exports it under the same name.
+
 ```go
 type HTTPExporterConfig struct {
     // Core bulking settings

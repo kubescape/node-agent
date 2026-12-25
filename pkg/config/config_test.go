@@ -48,16 +48,17 @@ func TestLoadConfig(t *testing.T) {
 				SandboxPolicyMaxOwners:     SandboxPolicyMaxOwnersDefault,
 				SandboxPolicyExecHoldGrace: 5 * time.Minute,
 				SandboxPolicyGateway: SandboxPolicyGatewayConfig{
-					ListenPort: 18443, HealthPort: 18444, LookupSocket: "/run/kubescape-sandbox/lookup.sock",
+					ListenPort: 18443, HealthPort: 18444, LookupSocket: "/run/kubescape-sandbox/lookup.sock", ActivePortFile: "/run/kubescape-sandbox-handoff/active-port",
 					ProxyDeniedCIDRs: []string{}, ExemptCIDRs: []string{},
 					ProbeInterval: 500 * time.Millisecond, ProbeTimeout: 400 * time.Millisecond, HealthyFor: 10 * time.Second, CertificateMargin: 5 * time.Minute,
-					ProxyPodSelector: "app.kubernetes.io/component=sandbox-gateway", ProxyAllowedDestinations: []string{}, NetnsLinkDir: "/run/kubescape-sandbox/netns",
+					ProxyPodSelector: "app.kubernetes.io/component=sandbox-gateway", ProxyAllowedDestinations: []string{}, NetnsLinkDir: "/run/kubescape-sandbox/netns", NetnsConnectorContainer: "netns-connector",
 				},
 				SandboxPolicyFileWriteActivity: SandboxPolicyFileWriteActivityConfig{
 					MaxPathsPerContainerHour: 200, MaxFilesPerDirectory: 20, MaxContainersPerHour: 250,
 				},
 				HostSBOMRescanInterval:         24 * time.Hour,
 				HostSbomOffloadEnabled:         true,
+				NestedContainersEnabled:        true,
 				MaxSniffingTime:                24 * time.Hour,
 				UpdateDataPeriod:               10 * time.Minute,
 				NodeProfileInterval:            1 * time.Minute,
@@ -84,6 +85,7 @@ func TestLoadConfig(t *testing.T) {
 					CsvMalwareExporterPath: "/malware",
 					HTTPExporterConfig: &exporters.HTTPExporterConfig{
 						URL:                  "http://synchronizer.kubescape.svc.cluster.local:8089/apis/v1/kubescape.io",
+						Method:               "POST",
 						BulkMaxAlerts:        50,
 						BulkTimeoutSeconds:   10,
 						BulkSendQueueSize:    1000,
@@ -1148,6 +1150,26 @@ func TestSandboxPolicyStartGateExemptionAnnotation(t *testing.T) {
 			cfg, err := LoadConfigOptional(dir, false)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, cfg.SandboxPolicyGateExemptionKey)
+		})
+	}
+}
+
+func TestLoadConfig_NestedContainersEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		json string
+		want bool
+	}{
+		{"on by default", `{}`, true},
+		{"turned off", `{"nestedContainersEnabled":false}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(dir+"/config.json", []byte(tc.json), 0o600))
+			cfg, err := LoadConfigOptional(dir, false)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.NestedContainersEnabled)
 		})
 	}
 }

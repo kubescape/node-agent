@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
-	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/runtime"
+	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -78,6 +79,7 @@ type fullTestInstance struct {
 	// after a successful Stop).
 	removed                 bool
 	rootMismatches          uint64
+	limitLeak               sandboxpolicy.ExecLimitLeak
 	updates, stops, resumes int
 	lease                   fullruntime.BindingLease
 	emit                    func(RawFullVerdict)
@@ -288,9 +290,12 @@ type rootReportingInstance struct {
 	FullInstance
 	mismatches uint64
 	anchored   bool
+	limitLeak  sandboxpolicy.ExecLimitLeak
 }
 
 func (i rootReportingInstance) RootStatus() (uint64, bool) { return i.mismatches, i.anchored }
+
+func (i rootReportingInstance) ExecLimitLeak() sandboxpolicy.ExecLimitLeak { return i.limitLeak }
 
 // ExecRootStatus sums the committed bindings of one policy; uncommitted
 // records and other policies do not count.
@@ -316,9 +321,110 @@ func TestFullBackendExecRootStatus(t *testing.T) {
 	}
 }
 
+// ExecRootStatus splits the own-limit bindings by committed class, names the
+// lead container deterministically, and sums unreaped and suspected leaks.
+func TestFullBackendExecRootStatusOwnLimit(t *testing.T) {
+	b := &FullBackend{records: map[identity]*fullRecord{}}
+	add := func(cgroup uint64, audit bool, binding sandboxpolicy.Binding, ll sandboxpolicy.ExecLimitLeak) {
+		r := &fullRecord{binding: binding}
+		r.committed.Store(&fullCommitted{policies: []types.UID{"a"}, instance: rootReportingInstance{anchored: true, limitLeak: ll}, audit: audit})
+		b.records[identity{cgroup: cgroup}] = r
+	}
+	// Two Strict-class TASK-limited (one with unreaped) and one Audit-class
+	// WORK-limited that also reports a suspected leak.
+	add(1, false, sandboxpolicy.Binding{Namespace: "ns", PodName: "p1", ContainerName: "c1"},
+		sandboxpolicy.ExecLimitLeak{TaskLimited: true, TaskUsed: 90, TaskLimit: 128, Unreaped: 4})
+	add(3, false, sandboxpolicy.Binding{Namespace: "ns", PodName: "p3", ContainerName: "c3"},
+		sandboxpolicy.ExecLimitLeak{TaskLimited: true, TaskUsed: 128, TaskLimit: 128})
+	add(2, true, sandboxpolicy.Binding{Namespace: "ns", PodName: "p2", ContainerName: "c2"},
+		sandboxpolicy.ExecLimitLeak{WorkLimited: true, WorkUsed: 64, WorkLimit: 64, SuspectedLeaks: 2})
+	rep, ok := b.ExecRootStatus("a")
+	if !ok {
+		t.Fatal("ok")
+	}
+	if rep.TaskStrict.Count != 2 || rep.TaskStrict.More != 1 {
+		t.Fatalf("task strict count/more: %+v", rep.TaskStrict)
+	}
+	if rep.TaskStrict.Lead != "ns/p1/c1" || rep.TaskStrict.Used != 90 || rep.TaskStrict.Limit != 128 {
+		t.Fatalf("task strict lead (deterministic by name): %+v", rep.TaskStrict)
+	}
+	if rep.TaskAudit.Count != 0 {
+		t.Fatalf("no audit-class task limit: %+v", rep.TaskAudit)
+	}
+	if rep.WorkAudit.Count != 1 || rep.WorkAudit.Lead != "ns/p2/c2" {
+		t.Fatalf("work audit: %+v", rep.WorkAudit)
+	}
+	if rep.TaskStrict.Unreaped != 4 {
+		t.Fatalf("unreaped belongs to the strict TASK class: %+v", rep.TaskStrict)
+	}
+	if rep.SuspectedCharges != 2 || rep.SuspectedLeak.Count != 1 || rep.SuspectedLeak.Lead != "ns/p2/c2" {
+		t.Fatalf("suspected charges %d / leak agg %+v", rep.SuspectedCharges, rep.SuspectedLeak)
+	}
+
+	// A binding refused while the node reaper was stalled is reported as
+	// stalled, in its class, and never as its own limit.
+	add(4, false, sandboxpolicy.Binding{Namespace: "ns", PodName: "p4", ContainerName: "c4"},
+		sandboxpolicy.ExecLimitLeak{TaskLimited: true, Stalled: true, TaskUsed: 128, TaskLimit: 128})
+	add(5, true, sandboxpolicy.Binding{Namespace: "ns", PodName: "p5", ContainerName: "c5"},
+		sandboxpolicy.ExecLimitLeak{WorkLimited: true, Stalled: true, TaskUsed: 7, TaskLimit: 128})
+	rep, _ = b.ExecRootStatus("a")
+	if rep.StalledStrict.Count != 1 || rep.StalledStrict.Lead != "ns/p4/c4" || rep.StalledAudit.Count != 1 || rep.StalledAudit.Lead != "ns/p5/c5" {
+		t.Fatalf("stalled strict %+v audit %+v", rep.StalledStrict, rep.StalledAudit)
+	}
+	if rep.TaskStrict.Count != 2 || rep.WorkAudit.Count != 1 {
+		t.Fatalf("a stalled binding counted as its own limit: task strict %+v work audit %+v", rep.TaskStrict, rep.WorkAudit)
+	}
+}
+
+// The Audit bindings held past their TASK limit are summed into TaskAudit: the
+// known counts add up, an unknown count is counted apart and never as 0. The
+// mapping runs through the shared instance, so a hold with unreadable refusal
+// counts still reaches the report.
+func TestFullBackendExecRootStatusOverLimit(t *testing.T) {
+	b := &FullBackend{records: map[identity]*fullRecord{}}
+	add := func(cgroup uint64, mut func(*fullruntime.SharedBindingStatus)) {
+		r := &fullRecord{binding: sandboxpolicy.Binding{Namespace: "ns", PodName: "p" + strconv.FormatUint(cgroup, 10), ContainerName: "c"}}
+		inst := &sharedInstance{session: &fakeSharedSession{route: 1, status: mut}}
+		r.committed.Store(&fullCommitted{policies: []types.UID{"a"}, instance: inst, audit: true})
+		b.records[identity{cgroup: cgroup}] = r
+	}
+	add(1, func(s *fullruntime.SharedBindingStatus) {
+		s.OverLimitHeld, s.OverLimitRunning, s.OverLimitKnown = true, 13, true
+		s.TaskUsed, s.TaskLimit = 40, 128
+	})
+	add(2, func(s *fullruntime.SharedBindingStatus) { s.OverLimitHeld, s.OverLimitRunning = true, 99 })
+	add(3, func(s *fullruntime.SharedBindingStatus) { s.RefusalsKnown, s.RefusedTaskActive = true, true })
+	rep, ok := b.ExecRootStatus("a")
+	if !ok {
+		t.Fatal("ok")
+	}
+	if rep.TaskAudit.Count != 3 || rep.TaskAudit.Held != 2 || rep.TaskAudit.Running != 13 || rep.TaskAudit.RunningUnknown != 1 {
+		t.Fatalf("task audit over-limit: %+v", rep.TaskAudit)
+	}
+	// A held binding that is also stalled is reported as stalled, and keeps
+	// its held count there (known and unknown).
+	add(4, func(s *fullruntime.SharedBindingStatus) {
+		s.RefusalsKnown, s.RefusedTaskActive, s.StalledActive = true, true, true
+		s.OverLimitHeld, s.OverLimitRunning, s.OverLimitKnown = true, 6, true
+	})
+	add(5, func(s *fullruntime.SharedBindingStatus) {
+		s.RefusalsKnown, s.RefusedTaskActive, s.StalledActive = true, true, true
+		s.OverLimitHeld = true
+	})
+	rep, _ = b.ExecRootStatus("a")
+	if rep.StalledAudit.Count != 2 || rep.StalledAudit.Held != 2 || rep.StalledAudit.Running != 6 || rep.StalledAudit.RunningUnknown != 1 {
+		t.Fatalf("stalled audit over-limit: %+v", rep.StalledAudit)
+	}
+	if rep.TaskAudit.Count != 3 || rep.TaskAudit.Held != 2 {
+		t.Fatalf("a stalled binding counted as its own limit: %+v", rep.TaskAudit)
+	}
+}
+
 // RootStatus reports rootMismatches; the zero value reports nothing to the
 // status (anchored, no mismatches).
 func (i *fullTestInstance) RootStatus() (uint64, bool) { return i.rootMismatches, true }
+
+func (i *fullTestInstance) ExecLimitLeak() sandboxpolicy.ExecLimitLeak { return i.limitLeak }
 
 // A stopped instance, or a record that starts a new instance, reports no
 // stale root state.

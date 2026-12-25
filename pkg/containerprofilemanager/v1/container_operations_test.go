@@ -60,6 +60,8 @@ func TestAddContainerWithTimeout_StaleFailureCleanupDoesNotDeleteNewerEntry(t *t
 		context.Background(),
 		cfg,
 		&k8sclient.K8sClientMock{},
+		k8sclient.NewEndpointSliceLister(&k8sclient.K8sClientMock{}),
+		nil,
 		k8sObjectCacheMock,
 		&storage.StorageHttpClientMock{},
 		&dnsmanager.DNSManagerMock{},

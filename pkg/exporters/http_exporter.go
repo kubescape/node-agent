@@ -12,10 +12,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kubescape/node-agent/pkg/exporters/exporterconfig"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	"github.com/kubescape/node-agent/pkg/malwaremanager"
 	"github.com/kubescape/node-agent/pkg/metricsmanager"
 	"github.com/kubescape/node-agent/pkg/rulemanager/types"
+	"go.opentelemetry.io/otel"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -24,9 +26,8 @@ import (
 )
 
 const (
-	defaultTimeout         = 5 * time.Second
-	defaultMaxAlertsPerMin = 100
-	defaultMethod          = "POST"
+	defaultTimeout         = exporterconfig.DefaultTimeout
+	defaultMaxAlertsPerMin = exporterconfig.DefaultMaxAlertsPerMinute
 	alertsEndpoint         = "/v1/runtimealerts"
 	malwareRuleID          = "R3000"
 	apiVersion             = "kubescape.io/v1"
@@ -39,33 +40,11 @@ const (
 	AlertTypeLimitReached AlertType = "AlertLimitReached"
 )
 
-type HTTPKeyValues struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
-}
+// HTTPKeyValues is exporterconfig.HTTPKeyValues.
+type HTTPKeyValues = exporterconfig.HTTPKeyValues
 
-type HTTPExporterConfig struct {
-	URL         string          `json:"url"`
-	Path        *string         `json:"path,omitempty"`
-	QueryParams []HTTPKeyValues `json:"queryParams,omitempty"`
-	Headers     []HTTPKeyValues `json:"headers"`
-	// TokenFile is a projected service-account token. When set, it is sent as a
-	// bearer token to the exporter URL host on every synchronizer-bound post:
-	// runtime alerts, node profiles and network streams.
-	TokenFile          string `json:"tokenFile"`
-	TimeoutSeconds     int    `json:"timeoutSeconds"`
-	Method             string `json:"method"`
-	MaxAlertsPerMinute int    `json:"maxAlertsPerMinute"`
-	// Alert bulking configuration
-	EnableAlertBulking bool `json:"enableAlertBulking"`
-	BulkMaxAlerts      int  `json:"bulkMaxAlerts"`
-	BulkTimeoutSeconds int  `json:"bulkTimeoutSeconds"`
-	// Send queue configuration
-	BulkSendQueueSize    int `json:"bulkSendQueueSize"`    // Default: 1000
-	BulkMaxRetries       int `json:"bulkMaxRetries"`       // Default: 3
-	BulkRetryBaseDelayMs int `json:"bulkRetryBaseDelayMs"` // Default: 1000ms
-	BulkRetryMaxDelayMs  int `json:"bulkRetryMaxDelayMs"`  // Default: 30000ms
-}
+// HTTPExporterConfig is exporterconfig.HTTPExporterConfig.
+type HTTPExporterConfig = exporterconfig.HTTPExporterConfig
 
 type HTTPExporter struct {
 	config              HTTPExporterConfig
@@ -79,6 +58,7 @@ type HTTPExporter struct {
 	bulkManager         *AlertBulkManager
 	alertSourcePlatform armotypes.AlertSourcePlatform
 	metrics             metricsmanager.MetricsManager
+	deliveryMetrics     *deliveryMetrics
 	ruleRetries         *ruleAlertRetryQueue
 }
 
@@ -128,6 +108,7 @@ func NewHTTPExporter(config HTTPExporterConfig, clusterName, nodeName string, cl
 		cloudMetadata:       cloudMetadata,
 		alertSourcePlatform: alertSourcePlatform,
 		metrics:             metrics,
+		deliveryMetrics:     newDeliveryMetrics(otel.GetMeterProvider().Meter("node-agent")),
 	}
 
 	// Initialize bulk manager if bulking is enabled
@@ -141,6 +122,7 @@ func NewHTTPExporter(config HTTPExporterConfig, clusterName, nodeName string, cl
 			config.BulkRetryMaxDelayMs,
 			exporter.sendBulkWrapper,
 		)
+		bulkManager.deliveryMetrics = exporter.deliveryMetrics
 		bulkManager.Start()
 		exporter.bulkManager = bulkManager
 		logger.L().Info("HTTPExporter - alert bulking enabled",
@@ -156,38 +138,10 @@ func NewHTTPExporter(config HTTPExporterConfig, clusterName, nodeName string, cl
 	return exporter, nil
 }
 
-func (config *HTTPExporterConfig) Validate() error {
-	if config.URL == "" {
-		return fmt.Errorf("URL is required")
-	}
-
-	if config.Method == "" {
-		config.Method = defaultMethod
-	} else if config.Method != "POST" && config.Method != "PUT" {
-		return fmt.Errorf("method must be POST or PUT")
-	}
-
-	if config.TimeoutSeconds == 0 {
-		config.TimeoutSeconds = int(defaultTimeout.Seconds())
-	}
-
-	if config.MaxAlertsPerMinute == 0 {
-		config.MaxAlertsPerMinute = defaultMaxAlertsPerMin
-	}
-
-	if config.Headers == nil {
-		config.Headers = []HTTPKeyValues{}
-	}
-
-	if config.QueryParams == nil {
-		config.QueryParams = []HTTPKeyValues{}
-	}
-
-	return nil
-}
-
 // SendRuleAlert implements the Exporter interface
 func (e *HTTPExporter) SendRuleAlert(failedRule types.RuleFailure) {
+	e.deliveryMetrics.recordReceived(alertKindRule, 1)
+
 	// Check if alert limit is reached first
 	if admitted, notify := e.admitAlert(); !admitted {
 		e.metrics.ReportAlertSuppressed(failedRule.GetRuleId(), "rate_limit")
@@ -200,6 +154,7 @@ func (e *HTTPExporter) SendRuleAlert(failedRule types.RuleFailure) {
 		}
 		return
 	}
+	e.deliveryMetrics.recordAdmitted(alertKindRule, 1)
 
 	// If bulking is enabled, add to bulk manager
 	if e.bulkManager != nil {
@@ -213,11 +168,17 @@ func (e *HTTPExporter) SendRuleAlert(failedRule types.RuleFailure) {
 	defer cancel()
 
 	body, err := e.marshalAlertPayload([]armotypes.RuntimeAlert{e.createRuleAlert(failedRule)}, failedRule.GetRuntimeProcessDetails(), failedRule.GetCloudServices())
-	if err == nil {
+	if err != nil {
+		e.deliveryMetrics.recordDiscardedKind(alertKindRule, 1, "marshal_failed")
+	} else {
+		counts := map[string]int{alertKindRule: 1}
 		if e.ruleRetries != nil {
-			err = e.ruleRetries.send(ctx, body)
+			err = e.ruleRetries.sendWithCounts(ctx, body, counts)
 		} else {
-			err = e.sendHTTPBody(ctx, body)
+			err = e.sendHTTPBodyWithCounts(ctx, body, counts)
+			if err != nil {
+				e.deliveryMetrics.recordDiscardedKind(alertKindRule, 1, "direct_send_failed")
+			}
 		}
 	}
 
@@ -228,6 +189,8 @@ func (e *HTTPExporter) SendRuleAlert(failedRule types.RuleFailure) {
 
 // SendMalwareAlert implements the Exporter interface
 func (e *HTTPExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareResult) {
+	e.deliveryMetrics.recordReceived(alertKindMalware, 1)
+
 	// Check if alert limit is reached first
 	if admitted, notify := e.admitAlert(); !admitted {
 		e.metrics.ReportAlertSuppressed(malwareRuleID, "rate_limit")
@@ -240,6 +203,7 @@ func (e *HTTPExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareResu
 		}
 		return
 	}
+	e.deliveryMetrics.recordAdmitted(alertKindMalware, 1)
 
 	// If bulking is enabled, add to bulk manager
 	if e.bulkManager != nil {
@@ -253,28 +217,38 @@ func (e *HTTPExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareResu
 	defer cancel()
 
 	if err := e.sendMalwareAlertWithContext(ctx, malwareResult); err != nil {
+		e.deliveryMetrics.recordDiscardedKind(alertKindMalware, 1, "direct_send_failed")
 		logger.L().Warning("HTTPExporter.SendRuleAlert - failed to send malware alert", helpers.Error(err))
 	}
 }
 
 // SendFimAlerts implements the Exporter interface
 func (e *HTTPExporter) SendFimAlerts(fimEvents []hostfimsensor.FimEvent) {
+	if len(fimEvents) > 0 {
+		e.deliveryMetrics.recordReceived(alertKindFim, len(fimEvents))
+		e.deliveryMetrics.recordAdmitted(alertKindFim, len(fimEvents))
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(e.config.TimeoutSeconds)*time.Second)
 	defer cancel()
 
 	if err := e.sendFimAlertsWithContext(ctx, fimEvents); err != nil {
+		e.deliveryMetrics.recordDiscardedKind(alertKindFim, len(fimEvents), "direct_send_failed")
 		logger.L().Ctx(ctx).Warning("HTTPExporter.SendFimAlerts - failed to send FIM alerts", helpers.Error(err))
 	}
 }
 
 func (e *HTTPExporter) sendMalwareAlertWithContext(ctx context.Context, result malwaremanager.MalwareResult) error {
 	alert := e.createMalwareAlert(result)
-	return e.sendAlert(ctx, alert, result.GetRuntimeProcessDetails(), nil)
+	return e.sendAlertWithCounts(ctx, alert, result.GetRuntimeProcessDetails(), nil, map[string]int{alertKindMalware: 1})
 }
 
 func (e *HTTPExporter) sendFimAlertsWithContext(ctx context.Context, fimEvents []hostfimsensor.FimEvent) error {
 	payload := e.createFimAlertPayload(fimEvents)
-	return e.sendHTTPRequest(ctx, payload)
+	var counts map[string]int
+	if len(fimEvents) > 0 {
+		counts = map[string]int{alertKindFim: len(fimEvents)}
+	}
+	return e.sendHTTPRequestWithCounts(ctx, payload, counts)
 }
 
 type FimEvent struct {
@@ -386,11 +360,15 @@ func (e *HTTPExporter) createMalwareAlert(result malwaremanager.MalwareResult) a
 }
 
 func (e *HTTPExporter) sendAlert(ctx context.Context, alert armotypes.RuntimeAlert, processTree armotypes.ProcessTree, cloudServices []string) error {
+	return e.sendAlertWithCounts(ctx, alert, processTree, cloudServices, nil)
+}
+
+func (e *HTTPExporter) sendAlertWithCounts(ctx context.Context, alert armotypes.RuntimeAlert, processTree armotypes.ProcessTree, cloudServices []string, kindCounts map[string]int) error {
 	body, err := e.marshalAlertPayload([]armotypes.RuntimeAlert{alert}, processTree, cloudServices)
 	if err != nil {
 		return err
 	}
-	return e.sendHTTPBody(ctx, body)
+	return e.sendHTTPBodyWithCounts(ctx, body, kindCounts)
 }
 
 func marshalHTTPPayload(payload any) ([]byte, error) {
@@ -440,15 +418,24 @@ func (e *HTTPExporter) getCloudMetadata(cloudServices []string) armotypes.CloudM
 }
 
 func (e *HTTPExporter) sendHTTPRequest(ctx context.Context, payload any) error {
+	return e.sendHTTPRequestWithCounts(ctx, payload, nil)
+}
+
+func (e *HTTPExporter) sendHTTPRequestWithCounts(ctx context.Context, payload any, kindCounts map[string]int) error {
 	body, err := marshalHTTPPayload(payload)
 	if err != nil {
 		return err
 	}
 
-	return e.sendHTTPBody(ctx, body)
+	return e.sendHTTPBodyWithCounts(ctx, body, kindCounts)
 }
 
 func (e *HTTPExporter) sendHTTPBody(ctx context.Context, body []byte) error {
+	return e.sendHTTPBodyWithCounts(ctx, body, nil)
+}
+
+func (e *HTTPExporter) sendHTTPBodyWithCounts(ctx context.Context, body []byte, kindCounts map[string]int) error {
+	started := time.Now()
 	var url string
 	if e.config.Path != nil {
 		url = fmt.Sprintf("%s%s", e.config.URL, *e.config.Path)
@@ -477,6 +464,7 @@ func (e *HTTPExporter) sendHTTPBody(ctx context.Context, body []byte) error {
 		url,
 		bytes.NewReader(body))
 	if err != nil {
+		e.deliveryMetrics.recordHTTP(ctx, kindCounts, "request_build_error", 0, time.Since(started))
 		return fmt.Errorf("failed to create request: %w", err)
 	}
 
@@ -494,6 +482,7 @@ func (e *HTTPExporter) sendHTTPBody(ctx context.Context, body []byte) error {
 
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
+		e.deliveryMetrics.recordHTTP(ctx, kindCounts, "transport_error", 0, time.Since(started))
 		return fmt.Errorf("failed to send request: %w", err)
 	}
 	defer resp.Body.Close()
@@ -502,6 +491,7 @@ func (e *HTTPExporter) sendHTTPBody(ctx context.Context, body []byte) error {
 		if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)); err != nil {
 			logger.L().Debug("HTTPExporter - failed to drain rejection body", helpers.Error(err))
 		}
+		e.deliveryMetrics.recordHTTP(ctx, kindCounts, "http_error", resp.StatusCode, time.Since(started))
 		return &httpRejection{status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After")}
 	}
 
@@ -509,6 +499,7 @@ func (e *HTTPExporter) sendHTTPBody(ctx context.Context, body []byte) error {
 		logger.L().Debug("HTTPExporter.sendHTTPRequest - failed to drain response body", helpers.Error(err))
 	}
 
+	e.deliveryMetrics.recordHTTP(ctx, kindCounts, "accepted", resp.StatusCode, time.Since(started))
 	return nil
 }
 

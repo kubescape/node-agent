@@ -8,8 +8,8 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
-	"github.com/kubescape/k8s-interface/k8sinterface"
-	"github.com/kubescape/node-agent/pkg/k8sclient"
+	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/node-agent/pkg/containerprofilemanager"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -32,9 +32,10 @@ func buildNetworkPorts(protocol string, ports []uint16) []v1beta1.NetworkPort {
 }
 
 func resolveServiceEnforcementPorts(
-	k8sClient k8sclient.K8sClientInterface,
+	k8sClient containerprofilemanager.WorkloadGetter,
+	endpointSlices containerprofilemanager.EndpointSliceLister,
 	namespace, serviceName string,
-	svc k8sinterface.IWorkload,
+	svc workloadinterface.IWorkload,
 	observedPort uint16,
 	protocol string,
 ) []uint16 {
@@ -70,7 +71,7 @@ func resolveServiceEnforcementPorts(
 			if port, ok := parseNumericPortString(sp.TargetPort.StrVal); ok {
 				return []uint16{port}
 			}
-			if ports := resolveEndpointPortsByServicePortName(k8sClient, namespace, serviceName, sp.Name, protocol); len(ports) > 0 {
+			if ports := resolveEndpointPortsByServicePortName(k8sClient, endpointSlices, namespace, serviceName, sp.Name, protocol); len(ports) > 0 {
 				return ports
 			}
 			return []uint16{observedPort}
@@ -83,7 +84,8 @@ func resolveServiceEnforcementPorts(
 }
 
 func resolveEndpointPortsByServicePortName(
-	k8sClient k8sclient.K8sClientInterface,
+	k8sClient containerprofilemanager.WorkloadGetter,
+	endpointSlices containerprofilemanager.EndpointSliceLister,
 	namespace, serviceName, servicePortName, protocol string,
 ) []uint16 {
 	if k8sClient == nil {
@@ -91,7 +93,7 @@ func resolveEndpointPortsByServicePortName(
 	}
 
 	normalizedProto := normalizeProtocol(protocol)
-	if ports := collectEndpointSlicePorts(k8sClient, namespace, serviceName, servicePortName, normalizedProto); len(ports) > 0 {
+	if ports := collectEndpointSlicePorts(endpointSlices, namespace, serviceName, servicePortName, normalizedProto); len(ports) > 0 {
 		return dedupeSortPorts(ports)
 	}
 	if ports := collectEndpointsPorts(k8sClient, namespace, serviceName, servicePortName, normalizedProto); len(ports) > 0 {
@@ -101,16 +103,15 @@ func resolveEndpointPortsByServicePortName(
 }
 
 func collectEndpointSlicePorts(
-	k8sClient k8sclient.K8sClientInterface,
+	endpointSlices containerprofilemanager.EndpointSliceLister,
 	namespace, serviceName, servicePortName string,
 	normalizedProto corev1.Protocol,
 ) []uint16 {
-	client := k8sClient.GetKubernetesClient()
-	if client == nil {
+	if endpointSlices == nil {
 		return nil
 	}
 
-	slices, err := client.DiscoveryV1().EndpointSlices(namespace).List(context.Background(), metav1.ListOptions{
+	slices, err := endpointSlices.ListEndpointSlices(context.Background(), namespace, metav1.ListOptions{
 		LabelSelector: discoveryv1.LabelServiceName + "=" + serviceName,
 	})
 	if err != nil {
@@ -142,7 +143,7 @@ func collectEndpointSlicePorts(
 }
 
 func collectEndpointsPorts(
-	k8sClient k8sclient.K8sClientInterface,
+	k8sClient containerprofilemanager.WorkloadGetter,
 	namespace, serviceName, servicePortName string,
 	normalizedProto corev1.Protocol,
 ) []uint16 {

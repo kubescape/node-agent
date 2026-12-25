@@ -1,12 +1,15 @@
-//go:build !sandbox_shared_qualification
-
 package integration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"maps"
+	"reflect"
 	goruntime "runtime"
 	"slices"
 	"strings"
@@ -17,9 +20,11 @@ import (
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
 	api "github.com/kubescape/storage/pkg/apis/sandbox/v1alpha1"
-	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/specs-go"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/spf13/viper"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content/memory"
 )
 
@@ -62,44 +67,144 @@ func readyCondition(t *testing.T, engine igbackend.FullEngine) metav1.Condition 
 	return status.Conditions[0]
 }
 
-// The compiled-in image is IG's g19pkg128 pin: its name, manifest digest
-// and profile. A pin rotation in IG fails here until the image follows.
-func TestCompiledInImageMatchesIGPin(t *testing.T) {
-	pins := fullruntime.SharedProductImagePins()
-	i := slices.IndexFunc(pins, func(p fullruntime.SharedProductImagePin) bool { return p.Profile == sharedProductProfile })
+// The compiled-in image is IG's g19pkg128 image, with IG's profile for it.
+// A build that recorded no manifest digests (any build but the agent
+// image's, this test binary included) has none, and both the start check and
+// the image build's archive check refuse.
+func TestCompiledInImageWithoutRecordedDigestsRefuses(t *testing.T) {
+	images := fullruntime.SharedProductImages()
+	i := slices.IndexFunc(images, func(p fullruntime.SharedProductImage) bool { return p.Profile == sharedProductProfile })
 	if i < 0 {
-		t.Fatalf("IG pins no %s image", sharedProductProfile)
+		t.Fatalf("IG has no %s image", sharedProductProfile)
 	}
-	pin := pins[i]
 	image := compiledProductImage
-	if image.Image != pin.Image || image.Image != "enforce-exec-shared:"+sharedProductProfile || image.ProfileFile != "" {
-		t.Fatalf("compiled-in image %+v, IG pin %+v", image, pin)
+	if image.Image != images[i].Image || image.Image != "enforce-exec-shared:"+sharedProductProfile || image.ProfileFile != "" {
+		t.Fatalf("compiled-in image %+v, IG image %+v", image, images[i])
 	}
-	// One compiled-in manifest per IG platform, and no other.
-	pinned := map[string]string{}
-	for _, p := range pin.Platforms {
-		pinned[p.Arch] = p.ManifestDigest
-	}
-	if !maps.Equal(compiledProductManifests, pinned) {
-		t.Fatalf("compiled-in manifests %v, IG pin platforms %v", compiledProductManifests, pinned)
-	}
-	for arch, m := range compiledProductManifests {
-		d, err := digest.Parse(m)
-		if err != nil || d.Algorithm() != digest.SHA256 {
-			t.Fatalf("%s manifest digest %q: %v", arch, m, err)
-		}
-	}
-	if image.ManifestDigest != compiledProductManifests[goruntime.GOARCH] {
-		t.Fatalf("running %s, compiled-in image manifest %q", goruntime.GOARCH, image.ManifestDigest)
-	}
-	if image.Profile == nil || *image.Profile != pin.SharedProfile {
-		t.Fatalf("compiled-in profile %+v, IG pin %+v", image.Profile, pin.SharedProfile)
+	if image.Profile == nil || *image.Profile != images[i].SharedProfile {
+		t.Fatalf("compiled-in profile %+v, IG %+v", image.Profile, images[i].SharedProfile)
 	}
 	if _, err := image.Profile.Validate(); err != nil {
 		t.Fatalf("profile: %v", err)
 	}
-	if p := pinnedProductProfile("g19pkg0"); p != nil {
-		t.Fatalf("profile %+v for an unpinned image", p)
+	if p := productProfile("g19pkg0"); p != nil {
+		t.Fatalf("profile %+v for an unknown image", p)
+	}
+	if !maps.Equal(compiledProductManifests, map[string]string{"amd64": "", "arm64": ""}) || image.ManifestDigest != "" {
+		t.Fatalf("a build without recorded digests has manifests %v, image %q", compiledProductManifests, image.ManifestDigest)
+	}
+	if err := VerifyCompiledInImages(context.Background(), memory.New()); err == nil || !strings.Contains(err.Error(), "no recorded manifest for amd64") {
+		t.Fatalf("archive check without recorded digests: %v", err)
+	}
+}
+
+// productTestStore holds the product image with one manifest per product
+// architecture, each with the given eBPF object layers; it returns the
+// manifest digests.
+func productTestStore(t *testing.T, objects ...string) (*memory.Store, map[string]string) {
+	t.Helper()
+	ctx := context.Background()
+	store := memory.New()
+	digests := map[string]string{}
+	var manifests []ocispec.Descriptor
+	for _, arch := range []string{"amd64", "arm64"} {
+		var layers []ocispec.Descriptor
+		for _, object := range objects {
+			layer, err := oras.PushBytes(ctx, store, "application/vnd.gadget.ebpf.program.v1+binary", []byte(object+"-"+arch))
+			if err != nil {
+				t.Fatal(err)
+			}
+			layers = append(layers, layer)
+		}
+		m, err := oras.PackManifest(ctx, store, oras.PackManifestVersion1_1, "application/vnd.gadget.config.v1+yaml", oras.PackManifestOptions{Layers: layers})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Platform = &ocispec.Platform{OS: "linux", Architecture: arch}
+		manifests = append(manifests, m)
+		digests[arch] = m.Digest.String()
+	}
+	data, err := json.Marshal(ocispec.Index{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex, Manifests: manifests})
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := oras.PushBytes(ctx, store, ocispec.MediaTypeImageIndex, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Tag(ctx, index, "ghcr.io/inspektor-gadget/gadget/"+compiledProductImage.Image); err != nil {
+		t.Fatal(err)
+	}
+	return store, digests
+}
+
+// TestVerifyCompiledInImagesRefusesTwoObjectLayers: the image build's archive
+// check refuses a product manifest with two eBPF object layers even when its
+// digest is the recorded one, as the agent's start check does.
+func TestVerifyCompiledInImagesRefusesTwoObjectLayers(t *testing.T) {
+	store, digests := productTestStore(t, "elf", "other-elf")
+	old := maps.Clone(compiledProductManifests)
+	t.Cleanup(func() { maps.Copy(compiledProductManifests, old) })
+	maps.Copy(compiledProductManifests, digests)
+	err := VerifyCompiledInImages(context.Background(), store)
+	if err == nil || !strings.Contains(err.Error(), "2 eBPF object layers, want 1") {
+		t.Fatalf("archive check of a two-layer manifest: %v", err)
+	}
+}
+
+// productManifestMarker gives the test this package's import path.
+type productManifestMarker struct{}
+
+// TestProductManifestFlagsNameLinkedVariables: the image build reads the
+// archive's manifest of each architecture and records it with -X flags on
+// this package's variables. The linker ignores -X for a name that does not
+// exist, so each flag must name a string variable of this package.
+func TestProductManifestFlagsNameLinkedVariables(t *testing.T) {
+	ctx := context.Background()
+	store, digests := productTestStore(t, "elf")
+	flags, err := ProductManifestFlags(ctx, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "-X " + productManifestPackage + ".productManifestAmd64=" + digests["amd64"] + " -X " + productManifestPackage + ".productManifestArm64=" + digests["arm64"]
+	if flags != want {
+		t.Fatalf("flags %q, want %q", flags, want)
+	}
+	// -X sets a package-level string variable; the linker silently ignores
+	// any other name. The test binary carries no symbol table (go test
+	// strips it), so check the package path and that the variables are
+	// declared as uninitialized strings in the source.
+	if got := reflect.TypeOf(productManifestMarker{}).PkgPath(); got != productManifestPackage {
+		t.Fatalf("productManifestPackage %q, package path %q", productManifestPackage, got)
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "engine_kernels.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	declared := map[string]bool{}
+	for _, d := range file.Decls {
+		g, ok := d.(*ast.GenDecl)
+		if !ok || g.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range g.Specs {
+			v := spec.(*ast.ValueSpec)
+			if typ, ok := v.Type.(*ast.Ident); ok && typ.Name == "string" && len(v.Values) == 0 {
+				for _, n := range v.Names {
+					declared[n.Name] = true
+				}
+			}
+		}
+	}
+	for _, name := range []string{"productManifestAmd64", "productManifestArm64"} {
+		if !declared[name] || !strings.Contains(flags, productManifestPackage+"."+name+"=") {
+			t.Errorf("-X target %s: declared as an uninitialized string %v, in the flags %v", name, declared[name], strings.Contains(flags, name))
+		}
+	}
+	// An archive without the image, or without one architecture, records
+	// nothing.
+	if _, err := ProductManifestFlags(ctx, memory.New()); err == nil {
+		t.Fatal("flags for an archive without the product image")
 	}
 }
 
@@ -288,10 +393,10 @@ func TestDefaultEngineSelectionEdges(t *testing.T) {
 func TestDefaultEngineConfigRefused(t *testing.T) {
 	fakeKernel(t, testBTF, "")
 	for name, engine := range map[string]config.SandboxPolicyEngineConfig{
-		"unknown engine":                   {Engine: "legacy"},
-		"qualification profile":            {Engine: "shared", SharedProfileFile: "/etc/config/sandbox-shared-profile.json"},
-		"qualification profile, no engine": {SharedProfileFile: "/etc/config/sandbox-shared-profile.json"},
-		"relative image host root":         {SharedImageHostRoot: "host"},
+		"unknown engine":           {Engine: "legacy"},
+		"profile file":             {Engine: "shared", SharedProfileFile: "/etc/config/sandbox-shared-profile.json"},
+		"profile file, no engine":  {SharedProfileFile: "/etc/config/sandbox-shared-profile.json"},
+		"relative image host root": {SharedImageHostRoot: "host"},
 	} {
 		if _, err := newFullEngine(context.Background(), nil, nil, nil, ServiceOptions{Engine: engine}, nil); err == nil || strings.Contains(err.Error(), "runtime and trusted") {
 			t.Fatalf("%s: %v", name, err)

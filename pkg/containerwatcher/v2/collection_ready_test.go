@@ -271,19 +271,31 @@ func TestStopReleasesSaturatedWorkerPoolBeforeJoiningLoop(t *testing.T) {
 type startRecordingTracer struct {
 	eventType utils.EventType
 	started   chan struct{}
+	stopped   chan struct{}
 }
 
 func (t *startRecordingTracer) Start(context.Context) error {
 	close(t.started)
 	return nil
 }
-func (t *startRecordingTracer) Stop() error                   { return nil }
+func (t *startRecordingTracer) Stop() error {
+	if t.stopped != nil {
+		close(t.stopped)
+	}
+	return nil
+}
 func (t *startRecordingTracer) GetName() string               { return string(t.eventType) }
 func (t *startRecordingTracer) GetEventType() utils.EventType { return t.eventType }
 func (t *startRecordingTracer) IsEnabled(config.Config) bool  { return true }
 func (t *startRecordingTracer) wasStarted() bool              { return isClosed(t.started) }
 func newStartRecordingTracer(e utils.EventType) *startRecordingTracer {
 	return &startRecordingTracer{eventType: e, started: make(chan struct{})}
+}
+
+func newStopRecordingTracer(e utils.EventType) *startRecordingTracer {
+	tracer := newStartRecordingTracer(e)
+	tracer.stopped = make(chan struct{})
+	return tracer
 }
 
 type staticTracerFactory []containerwatcher.TracerInterface
@@ -315,8 +327,8 @@ func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
 // TestStartAllTracersWaitsForCollectionReadyHook: the procfs scan starts while
 // the hook runs, but no eBPF tracer starts until the hook has returned.
 func TestStartAllTracersWaitsForCollectionReadyHook(t *testing.T) {
-	procfs := newStartRecordingTracer(utils.ProcfsEventType)
-	exec := newStartRecordingTracer(utils.ExecveEventType)
+	procfs := newStopRecordingTracer(utils.ProcfsEventType)
+	exec := newStopRecordingTracer(utils.ExecveEventType)
 	tm := NewTracerManager(config.Config{}, staticTracerFactory{procfs, exec})
 	gate := make(chan struct{})
 	tm.beforeEBPFTracers = gate
@@ -333,12 +345,14 @@ func TestStartAllTracersWaitsForCollectionReadyHook(t *testing.T) {
 	waitClosed(t, exec.started, "eBPF tracer start")
 	cancel() // skip the 2 s stagger after the last tracer
 	assert.ErrorIs(t, <-result, context.Canceled)
+	waitClosed(t, exec.stopped, "eBPF tracer cleanup after canceled startup")
+	waitClosed(t, procfs.stopped, "procfs tracer cleanup after canceled startup")
 }
 
 // TestStartAllTracersCancelledWhileWaitingForHook: a cancelled start returns
 // without starting an eBPF tracer.
 func TestStartAllTracersCancelledWhileWaitingForHook(t *testing.T) {
-	procfs := newStartRecordingTracer(utils.ProcfsEventType)
+	procfs := newStopRecordingTracer(utils.ProcfsEventType)
 	exec := newStartRecordingTracer(utils.ExecveEventType)
 	tm := NewTracerManager(config.Config{}, staticTracerFactory{procfs, exec})
 	tm.beforeEBPFTracers = make(chan struct{}) // never closed
@@ -350,6 +364,15 @@ func TestStartAllTracersCancelledWhileWaitingForHook(t *testing.T) {
 	cancel()
 	assert.ErrorIs(t, <-result, context.Canceled)
 	assert.False(t, exec.wasStarted())
+	waitClosed(t, procfs.stopped, "procfs tracer cleanup while waiting for collection-ready hook")
+}
+
+func TestStopAllTracersStopsProcfsTracer(t *testing.T) {
+	procfs := newStopRecordingTracer(utils.ProcfsEventType)
+	tm := NewTracerManager(config.Config{}, staticTracerFactory{procfs})
+	require.NoError(t, tm.StartAllTracers(context.Background()))
+	assert.NoError(t, tm.StopAllTracers())
+	waitClosed(t, procfs.stopped, "procfs tracer during manager shutdown")
 }
 
 // TestStartAllTracersBoundsWaitForHook: a hook that never returns delays the

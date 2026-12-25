@@ -1,5 +1,3 @@
-//go:build !sandbox_shared_qualification
-
 package integration
 
 import (
@@ -9,6 +7,7 @@ import (
 	"maps"
 	goruntime "runtime"
 	"slices"
+	"strings"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/igbackend"
@@ -18,54 +17,107 @@ import (
 // sharedProductProfile is the product object geometry compiled in.
 const sharedProductProfile = "g19pkg128"
 
-// compiledProductManifests are the linux/<arch> manifest digests of the
-// product image, one per product architecture: IG's
-// fullruntime.SharedProductImagePins() entry for sharedProductProfile (its
-// Platforms), copied here so that a pin rotation in IG needs a reviewed
-// change here (TestCompiledInImageMatchesIGPin).
+// productManifestAmd64 and productManifestArm64 are the linux/amd64 and
+// linux/arm64 manifest digests of the product image in the tracers.tar the
+// agent image ships. The image build records them at link time
+// (ProductManifestFlags; build/Dockerfile) from that same archive, and
+// checks that archive against them before the image is assembled. In any
+// other build they are empty, and the engine refuses.
+var productManifestAmd64, productManifestArm64 string
+
+// compiledProductManifests are the recorded manifest digests, one per product
+// architecture.
 var compiledProductManifests = map[string]string{
-	"amd64": "sha256:df0f092d05fcf6c53ed8eb9d0cd6be00eda77a350ff16e375e2e3155c0466b4f",
-	"arm64": "sha256:c1246e013cea1d89a9d6475bc78c9e18bbb48ff07b9908fb8992934c4ceb6a0b",
+	"amd64": productManifestAmd64,
+	"arm64": productManifestArm64,
 }
 
 // compiledProductImage is the one product image the shared engine runs, on
 // every kernel IG's product kernel gate admits: the image is kernel-neutral
 // (one CO-RE object per profile and architecture). Its manifest is the
-// running architecture's compiledProductManifests entry; an architecture
-// without one has an empty digest, which no manifest matches, so the engine
-// refuses there. Its profile is the pin's SharedProfile. `make gadgets`
-// rebuilds the image from the pinned IG checkout into tracers.tar and `make
-// check-product-images` checks every architecture's manifest there.
-// Configuration never replaces it.
+// running architecture's compiledProductManifests entry; an empty digest
+// (a build that recorded none, or an architecture without one) matches no
+// manifest, so the engine refuses there. Its profile is IG's SharedProfile
+// for sharedProductProfile. Configuration never replaces it.
 var compiledProductImage = igbackend.SharedProductImage{
-	Image:          "enforce-exec-shared:g19pkg128",
+	Image:          "enforce-exec-shared:" + sharedProductProfile,
 	ManifestDigest: compiledProductManifests[goruntime.GOARCH],
-	Profile:        pinnedProductProfile(sharedProductProfile),
+	Profile:        productProfile(sharedProductProfile),
 }
 
-// pinnedProductProfile is the SharedProfile of IG's product image pin for
-// profile, or nil if IG pins no such image (the engine then refuses: no
-// profile file is configured for the compiled-in image).
-func pinnedProductProfile(profile string) *fullruntime.SharedProfile {
-	for _, pin := range fullruntime.SharedProductImagePins() {
-		if pin.Profile == profile {
-			return &pin.SharedProfile
+// productProfile is the SharedProfile of IG's product image for profile, or
+// nil if IG has no such image (the engine then refuses: no profile file is
+// configured for the compiled-in image).
+func productProfile(profile string) *fullruntime.SharedProfile {
+	for _, image := range fullruntime.SharedProductImages() {
+		if image.Profile == profile {
+			return &image.SharedProfile
 		}
 	}
 	return nil
 }
 
+// ProductManifestFlags reads the product image in store (the tracers.tar an
+// agent image will ship) and returns the linker flags that record its
+// manifest digests in the agent binary (-X for productManifestAmd64 and
+// productManifestArm64). Each architecture must resolve to exactly one
+// manifest with one eBPF object layer and an accepted class-change
+// annotation, whose blobs are present and digest-verified
+// (igbackend.SharedImageManifest).
+func ProductManifestFlags(ctx context.Context, store oras.ReadOnlyTarget) (string, error) {
+	vars := map[string]string{"amd64": "productManifestAmd64", "arm64": "productManifestArm64"}
+	var flags []string
+	for _, arch := range slices.Sorted(maps.Keys(compiledProductManifests)) {
+		manifest, err := igbackend.SharedImageManifest(ctx, store, compiledProductImage.Image, arch)
+		if err != nil {
+			return "", fmt.Errorf("product image %s (%s): %w", compiledProductImage.Image, arch, err)
+		}
+		flags = append(flags, "-X "+productManifestPackage+"."+vars[arch]+"="+manifest)
+	}
+	return strings.Join(flags, " "), nil
+}
+
+// SameProductManifests fails unless the exec product image in shipped (the
+// exported tracers.tar) has the manifests of the one in built (the product
+// images archive built for the pinned IG commit), each read as
+// ProductManifestFlags reads it. make gadgets runs it after the export: the
+// shared ig store can hand the export another build's product image under
+// the same name.
+func SameProductManifests(ctx context.Context, built, shipped oras.ReadOnlyTarget) error {
+	want, err := ProductManifestFlags(ctx, built)
+	if err != nil {
+		return fmt.Errorf("built product images: %w", err)
+	}
+	got, err := ProductManifestFlags(ctx, shipped)
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("product image manifests differ from the built ones: %q, built %q", got, want)
+	}
+	return nil
+}
+
+// productManifestPackage is this package's import path, the -X prefix.
+const productManifestPackage = "github.com/kubescape/node-agent/pkg/sandboxpolicy/integration"
+
 // VerifyCompiledInImages checks the exec and section product images in store (the
 // agent's tracers.tar) with the agent's own start check, for every product
 // architecture: each name resolves to an index with exactly one manifest of
-// that architecture, whose digest is the compiled-in one, and every blob that
-// manifest references is present and digest-verified. `make
-// check-product-images` runs it on the built archive, so an agent image (one
-// archive for every architecture) cannot ship with a missing or different
-// product image.
+// that architecture, whose digest is the recorded one, with exactly one eBPF
+// object layer and an accepted class-change annotation, and every blob that
+// manifest references is present and digest-verified. The agent image build
+// runs it (cmd/check-product-images, linked with the same flags as the
+// agent) on the archive it ships, so an agent image cannot ship a binary and
+// an archive that disagree. A build that recorded no digest fails here.
 func VerifyCompiledInImages(ctx context.Context, store oras.ReadOnlyTarget) error {
 	for _, arch := range slices.Sorted(maps.Keys(compiledProductManifests)) {
 		if err := igbackend.VerifySharedImage(ctx, store, compiledProductImage.Image, compiledProductManifests[arch], arch); err != nil {
+			return fmt.Errorf("product image %s (%s): %w", compiledProductImage.Image, arch, err)
+		}
+		// The start check also needs exactly one eBPF object layer and an
+		// accepted class-change annotation.
+		if _, err := igbackend.SharedImageManifest(ctx, store, compiledProductImage.Image, arch); err != nil {
 			return fmt.Errorf("product image %s (%s): %w", compiledProductImage.Image, arch, err)
 		}
 	}
@@ -90,10 +142,10 @@ const (
 // (fullruntime.SharedProductKernel: the agent's own arch, amd64 or arm64;
 // readable BTF digest, release and build-id; on arm64 a release of 6.0 or
 // newer; bpf LSM active, ftrace enabled, no livepatch; the functions the
-// product attaches to in the kernel BTF) selects the shared
+// product attaches to and the kfuncs it calls, in the kernel BTF) selects the shared
 // engine and returns its identity. Every kernel is admitted the same way;
 // there is no kernel list. A refusal keeps the reason: the architecture, the
-// arm64 release floor, an identity check or a missing trace target with
+// arm64 release floor, an identity check or a missing trace target or kfunc (check trace-target) with
 // igbackend.ErrKernelNotQualified, a failed control check (bpf LSM, ftrace,
 // livepatch) with that check's error.
 func selectKernelEngine() (kernelEngine, fullruntime.KernelIdentity, error) {

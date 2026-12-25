@@ -92,9 +92,11 @@ jobs:
       - name: Ensure ig is installed
         run: curl https://github.com/inspektor-gadget/inspektor-gadget/releases/download/v0.57.0/ig_0.57.0_amd64.deb -LO && sudo dpkg -i ig_0.57.0_amd64.deb
 
-      # Product images are built once per pinned IG commit (make product-images);
-      # check-product-images verifies the exported archive, so a cached archive
-      # with other bytes cannot reach the agent image.
+      # Product images are built once per pinned IG commit (make product-images)
+      # and cached. No digest is kept in the repository: the agent image records
+      # the manifests of the archive it ships, so a cached archive is trusted as
+      # if this job had built it. check-product-images checks its structure and
+      # blobs, not its origin.
       - name: Product images cache key
         id: product-images
         run: |
@@ -111,10 +113,16 @@ jobs:
       - name: Build gadgets
         run: make gadgets
 
-      # The enforce_exec product images in tracers.tar must be the ones the
-      # agent pins (pkg/sandboxpolicy/integration/engine_kernels.go).
+      # Read the enforce_exec product image manifests of tracers.tar (and
+      # check the section images against their pins); the image build records
+      # them in the agent binary and checks the archive against them again
+      # (build/Dockerfile, pkg/sandboxpolicy/integration/engine_kernels.go).
       - name: Check product images
-        run: make check-product-images
+        id: product-ldflags
+        run: |
+          flags=$(make -s check-product-images)
+          test -n "$flags"
+          echo "flags=$flags" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
@@ -144,7 +152,9 @@ jobs:
           context: .
           file: build/Dockerfile
           tags: ${{ inputs.IMAGE_NAME }}:${{ steps.image-prerelease-tag.outputs.IMAGE_TAG_PRERELEASE }}
-          build-args: image_version=${{ inputs.IMAGE_TAG }}
+          build-args: |
+            image_version=${{ inputs.IMAGE_TAG }}
+            PRODUCT_LDFLAGS=${{ steps.product-ldflags.outputs.flags }}
           platforms: ${{ inputs.BUILD_PLATFORM }}
           cache-from: type=registry,ref=${{ inputs.IMAGE_NAME }}:buildcache
           cache-to: type=registry,ref=${{ inputs.IMAGE_NAME }}:buildcache,mode=max

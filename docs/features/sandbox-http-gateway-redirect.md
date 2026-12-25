@@ -94,10 +94,11 @@ operator-configured one. What goes direct is only:
 
 Because the gateway forwards redirected in-cluster traffic, its own pods may
 reach pod, service and node addresses (see "The gateway pod's own cgroup").
-The gateway forwards with its own source address: the destination sees the
-gateway's node, not the pod, so a NetworkPolicy that admits a client by pod
-selector does not admit it through the gateway. Preserving the pod's identity
-at the destination is not built yet.
+By default the gateway forwards with its own source address: the destination
+sees the gateway's node, not the pod, so a NetworkPolicy that admits a client
+by pod selector does not admit it through the gateway. With
+`sandboxPolicyGatewayNetnsUpstream` the gateway's upstream connections leave
+from the pod's own network namespace instead (see "Netns connector").
 
 ## Mesh proxies
 
@@ -298,6 +299,101 @@ known. Each such case is counted per pod (`PreAttachBypass` in `Status`): the
 pod may still hold direct connections that the redirect would now send to the
 gateway.
 
+### Gateway upgrades
+
+With `sandboxPolicyGatewayHandoffPort` and `sandboxPolicyGatewayHandoffHealthPort`
+set, a gateway upgrade is a blue/green handoff between two port pairs: A
+(`sandboxPolicyGatewayListenPort`, `sandboxPolicyGatewayHealthPort`) and B (the
+handoff ports). The redirect's `cfg` map holds the listener port in use; a
+restart keeps the one the pinned map holds. node-agent writes that port to
+`sandboxPolicyGatewayActivePortFile` (default
+`/run/kubescape-sandbox-handoff/active-port`, a directory no gateway pod keeps
+sockets in, unlike the lookup socket's) for the gateway pods: a new pod takes
+the other pair, and is Ready only once `active-port` names its listener.
+
+Every probe round asks both health ports. The gate sees only the pair in use.
+node-agent moves the redirect to the other pair when its pod has been healthy
+(Envoy, processor, certificates, as for the gate) for `HealthyFor` with one
+`startedAt` and UID, its outbound limit is attached (by the `podUID` it reports on
+`/healthz/certs`; a pod the last refresh did not see asks for a refresh and
+waits) and every other gateway pod's is too, and that pod is newer than the one
+in use (`startedAt` on `/healthz/certs`) or the one in use is down; with the
+pod in use down (a refusal, an error answer or certificates it cannot serve
+with), the first healthy round moves (the gate waits its own healthy period
+after the move); a round that only timed out keeps the normal wait, unless the last
+certificate answer cannot serve (cannot decrypt, or inside the margin). A standby that answers with the active pod's own UID is
+refused, and one healthy for `HealthyFor` whose limit is not confirmed (no UID,
+or none a refresh lists) is reported once and waits. The UID alone is not
+trusted: before the move, node-agent lists the TCP sockets listening in the
+node's network namespace (socket diagnostics, which report the cgroup of the
+task that made each socket; Linux 5.7 or later, with `tcp_diag` built in or
+loadable, which the kernel loads on demand: without it the move is refused and
+reported as socket diagnostics unavailable) and requires two things: the
+claimed pod (its cgroup or one below it) listens on both ports of the pair, and
+any other listener on those ports belongs to a gateway pod the last refresh
+listed, terminating ones still limited included (two pods share a port during
+the shared-port upgrade). A host-network
+process that took the free pair and claims a new pod's UID is refused, reported
+once per claimed UID while the refusal lasts, and waits. The check runs inside
+the probe round's deadline, so it never delays the lease renewal past one
+round; when a move is possible (a healthy standby seen, its directory checked) the health probes get the first 60% of the round, so an endpoint that
+accepts and never answers still leaves the check time. A dump that runs out of
+time, or that the kernel marks interrupted, is a refusal and the next round
+checks again. Down means
+what the gate counts unhealthy: Envoy or the processor does not answer, or the
+last certificate answer of the pod in use (kept while the endpoint is silent,
+as the gate keeps it, and reset on a move) cannot serve now: it cannot decrypt,
+or its validity is inside the margin. Silence alone does not move the redirect
+back to an older pod until that last answer runs into the margin; a newer pod
+still moves in on the kept start time. A round with Envoy or the processor down
+drops the kept start time (the pod on the pair may be replaced), and until the
+next answer the redirect stays.
+
+The move writes the new port into `cfg`, keeping the lease, and the old one as
+`drain_port`: the old pod's listener still gets `SO_ORIGINAL_DST` answers (the
+same address and `conns` checks) for connections it accepted before the move,
+and the kill on recovery leaves connections to it alone. Then it writes
+`active-port`. New connections go to the new pod; open ones stay on the old
+one, which drains after the DaemonSet controller stops it. The redirect never
+moves back to the older pod while the newer one serves. A restart keeps
+`drain_port` as the other pair's listener.
+
+`active-port` is read back every round and written again when it does not hold
+the port in use (a failed write, or a file someone changed or removed). The read
+takes only a small regular file, without following a link or blocking (a FIFO,
+a device or a large file is refused and the file is written again), so the
+probe round and the lease renewal after it never wait on it. When the handoff
+starts, node-agent creates its own directory (`/run/kubescape-sandbox-handoff`,
+the default and the chart's) as root's 0755; it never changes the lookup
+socket's directory, which a shared-port gateway uses for its own sockets. Any
+other active-port directory is checked, never changed: one that is not root's
+or is writable by others is reported, since a gateway process could replace the
+file there, and while the check fails (it runs again every round) node-agent
+writes no active port and does not move the redirect: the new gateway pod stays
+unready and the old one serves. The file is written to a temporary name, its mode set through the open descriptor, then renamed into place. A failed write leaves the new pod unready,
+so the rollout waits with the old pod still running; the next round retries.
+The active port file may not be in the lookup socket's directory, and only a
+regular file at its name is ever removed.
+
+`cfg` also keeps, for node-agent alone, the health port of the pod the redirect
+uses. When node-agent starts with the handoff off and the pinned `cfg` still
+redirects to another pair, it does not move the redirect to the shared port at
+once: it keeps the pinned port, probes that pod on the kept health port, writes
+`active-port`, and moves the redirect to the shared port once its pod is healthy
+for `HealthyFor` and a refresh lists that pod, by the UID it reports, with its
+outbound limit attached (the shared-port gateway reports its UID but no start
+time). It never moves away
+from the shared port again. The chart's shared-port pod is not Ready while
+`active-port` names another port, so either rollout order works: a gateway that
+rolls first waits for node-agent, and a node-agent that restarts first stays on
+the old pod until the new one serves. Otherwise, with the handoff off,
+node-agent removes `active-port` once `cfg` holds the shared port (a failed
+removal is retried), so gateway pods take pair A and share it. With the
+redirect off, it is removed after the pins are, and kept when they cannot be
+removed or no host bpffs is visible; a failed removal is retried. A restart
+keeps a pinned draining listener that is not the one in use, so the pod the
+redirect left keeps its lookups while it drains.
+
 ### Node-agent lease
 
 The gate values are written by node-agent, so on their own they would stay
@@ -366,11 +462,13 @@ Its group is `sandboxPolicyGatewayProcessorGID` (the gateway processor's
 group; 0 is node-agent's own, set explicitly so that a setgid directory's
 group is not kept), set through a descriptor opened without
 following symlinks, and only on a socket node-agent owns with one link: the
-socket's directory belongs to the gateway, which could otherwise swap in a
-symlink or a hard link to another file. A
+socket's directory may belong to the gateway (an older chart gave it to the
+gateway; with the handoff node-agent takes it back, see "Gateway upgrades"),
+which could otherwise swap in a symlink or a hard link to another file. A
 socket file left by an earlier process is replaced; any other file at that
 path is an error and is left alone. A directory that exists is left alone
-(the chart's gateway owns it); one node-agent creates is node-agent's, with
+(an older chart's gateway owns it; with the handoff node-agent makes it
+root's and writable by root alone); one node-agent creates is node-agent's, with
 the same group and mode 0710 (0700 for group 0), so the processor's group can
 reach the socket. The manager creates the socket before it
 binds any pod, and does not start without it. While node-agent is down the socket does
@@ -454,12 +552,10 @@ redirect's own pins at the next start.
 
 With `sandboxPolicyGatewayNetnsUpstream` (off by default), node-agent keeps a
 directory, `sandboxPolicyGatewayNetnsLinkDir` (`/run/kubescape-sandbox/netns`),
-that tells the gateway in which network namespace to open each upstream
-connection: `<dir>/<pod IP>` names the network namespace of the bound pod with
-that IP. The gateway's Envoy builds the path from
-`%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%`, so the upstream connection leaves
-from the source pod itself and the pod's own network policies and identity
-apply to it.
+that tells the netns connector in which network namespace to open each
+upstream connection: `<dir>/<pod IP>` names the network namespace of the bound
+pod with that IP. The upstream connection then leaves from the source pod
+itself, and the pod's own network policies and identity apply to it.
 
 **Security rule.** A wrong entry gives one pod another's network identity.
 So:
@@ -499,7 +595,7 @@ So:
   (a read-only link directory) it stays. The binding is not held back in
   either case: an unbound pod's connections would go direct, past the policy.
 
-**Threat model.** Envoy picks the namespace by the connection's source IP. On
+**Threat model.** The namespace is picked by the connection's source IP. On
 CNIs without source-IP anti-spoofing (bridge or flannel-style L2), a bound pod
 with `CAP_NET_RAW` could send packets with a neighbour's IP to the gateway
 listener and have its upstream connection opened in that neighbour's
@@ -543,10 +639,181 @@ while node-agent is down, like the bindings.
 
 **Mounts the chart must give.** node-agent reads `/var/run/netns` through the
 host root. The chart must mount the link directory in node-agent with
-`mountPropagation: Bidirectional`, and in the gateway with `HostToContainer`:
-otherwise a bind-mount entry does not reach the gateway, which then sees an
-empty file and fails closed. The gateway mounts `/var/run/netns` read-only at
-the same path, with `HostToContainer`.
+`mountPropagation: Bidirectional`, and in the connector with `HostToContainer`:
+otherwise a bind-mount entry does not reach the connector, which then sees an
+empty file and fails closed. The connector mounts `/var/run/netns` read-only at
+the same path, with `HostToContainer`. The gateway mounts neither.
+
+## Netns connector
+
+Opening a socket in another network namespace needs `CAP_SYS_ADMIN` (`setns`),
+and a gateway holding it could detach its own outbound limit (see
+"Capabilities"). So the gateway's Envoy holds no capability, and a root
+process does that one step for it: `netns-connector`
+(`cmd/netns-connector`, `pkg/sandboxpolicy/httpgateway/netnsconnector`), a
+container of node-agent's own DaemonSet, shipped in node-agent's image.
+
+The trade: a compromised Envoy now reaches only what the connector's checks
+allow (below), while the connector runs as root with `SYS_ADMIN` and
+`SYS_PTRACE` in node-agent's host-PID pod, so whoever takes the connector over
+has the node, as with node-agent itself. Its input is one short line per
+connection from the gateway's uid; it parses no traffic.
+
+**Protocol.** One request per connection on a unix socket
+(`/run/kubescape-sandbox-connector/connector.sock`):
+`socket <pod ip:port>[ <listener port>]\n`, the pod address as Envoy prints
+`%DOWNSTREAM_REMOTE_ADDRESS%`, then optionally the gateway listener port the
+connection came in on (decimal, no leading zero). Today's `conns` key has no
+listener, so the port is checked and then ignored; the gateway's shim always
+sends it, so every node-agent release with the connector must accept it. The answer is `ok <destination>\n` with the
+socket in `SCM_RIGHTS`, or `err <errno>\n`. The socket is a non-blocking TCP
+socket created in the pod's namespace, already connecting to the connection's
+original destination: the gateway never chooses where it goes. The gateway's
+shim (in sandbox-gateway) hands it to Envoy in place of the socket Envoy would
+have made there. `check\n` answers `ok\n` when a `socket` request would get
+past the peer and guard checks, else `err <errno>\n`: the gateway pod runs it
+before its Envoy starts, so a new gateway takes connections only once its
+node's connector serves.
+
+**What it checks, per request,** failing closed with an errno:
+
+- the peer (`SO_PEERCRED`) is the gateway Envoy's uid, in a cgroup below a
+  gateway pod's cgroup (one that carries node-agent's limit pins,
+  `link_proxy_<cgroup id>_*`), else `EACCES`;
+- the request parses, else `EINVAL`. `EINVAL` means only this: no later
+  check, nor a failed connect, answers it;
+- node-agent's guard is attached to the connector's own cgroup (queried with
+  `BPF_PROG_QUERY` and checked by program name), and node-agent has pinned
+  every link of it (its `connector_cgroups` entry is 2, written only after the
+  last pin), else `ENOLINK`. A link attached but not pinned would go with
+  node-agent's process while the gateway still holds the socket;
+- `conns` has an entry for the pod address and port: a live connection the
+  pod's redirect sent to this node's gateway. Its cgroup must still be bound
+  with the same binding id, and its destination must not be the gateway
+  listener itself (a connection made straight to the listener is recorded for
+  attribution, never forwarded), else `EPERM`;
+- the rate limits: 200 sockets a second (burst 400) per pod address, 20 a
+  second (burst 64) per redirected connection, else `EPERM`. Past 8192
+  remembered sources only refilled budgets are forgotten; a new source is
+  refused rather than resetting a spent one; at most 64
+  requests at once, else `EAGAIN`;
+- the link of the pod address opens a network namespace, and it is the
+  namespace of the process that made the connection (`conns.pid`), else
+  `EPERM`. A connection whose process has exited fails closed, even if another
+  process of the pod still holds the socket: upstream connections opened after
+  that are refused (the direct path never had this limit);
+- the socket is created with `setfsuid` to the gateway's uid (its `sk_uid`, so
+  rules that match root's sockets do not apply), and its owner is checked with
+  `fstat`, else `EPERM`;
+- the connect itself runs under the guard and the limit: a denied destination
+  is `EPERM`. Any other failed connect (no route, a link-local address with no
+  scope, ...) is `EHOSTUNREACH`, with the kernel's errno in the log line. The
+  gateway fails the connection closed either way.
+
+At start it refuses to run in a cgroup with child cgroups or without a
+`memory.max`, or with a socket directory that is not root-owned or is
+writable by others, or below a directory another user could rename it in
+(not root-owned, or writable by others without the sticky bit). `netns-connector -check` exits 0 only when the guard is
+attached and pinned (a readiness probe).
+
+**The guard.** A socket keeps the cgroup of the task that created it, and the
+cgroup socket hooks run the programs of the socket's cgroup, not the calling
+task's. So a socket the connector hands out is outside the gateway pod's
+limit: without more, the gateway could disconnect it (`connect(AF_UNSPEC)`)
+and connect it anywhere. node-agent therefore attaches to the connector's
+container cgroup:
+
+| Program | Hook | Rule |
+|---|---|---|
+| `guard_connect4`, `guard_connect6` | `cgroup/connect4`, `connect6` | only a task of a `connector_cgroups` cgroup may connect, and then only where the gateway pods' limit permits (`proxy_deny`, `proxy_allow`) |
+| `proxy_sendmsg4`, `proxy_sendmsg6` | `cgroup/sendmsg4`, `sendmsg6` | the gateway pods' limit |
+| `guard_bind4`, `guard_bind6` | `cgroup/bind4`, `bind6` | another task may bind only the wildcard address with port 0 |
+| `guard_sockopt` | `cgroup/setsockopt` | another task may set only what Envoy sets on an upstream socket (`SO_KEEPALIVE`, `TCP_NODELAY`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `IP_BIND_ADDRESS_NO_PORT`, `IPV6_V6ONLY`): no device binding, no IP options or routing headers (source routing past the checked destination), no `SO_RESERVE_MEM` |
+| `guard_ingress` | `cgroup_skb/ingress` | every packet to a listening socket of the cgroup is dropped: `listen()` has no cgroup hook, so a handed-out socket could otherwise accept connections inside a pod's namespace |
+
+The connector's cgroup id is written to `connector_cgroups` before the
+programs are attached, so the connector's own connect is never refused by
+them; the entry becomes 2 once every link is pinned. The cgroup is found from
+node-agent's own pod (the container collection leaves that pod out): the
+running container named `sandboxPolicyGatewayNetnsConnectorContainer` in the
+pod's status, and the directory below the pod's cgroup whose name holds its
+container id (or its `container` child, where crun with the systemd driver
+runs the process; CRI-O's `crio-conmon-<id>` scope beside it, with
+`conmon_cgroup = "pod"`, is not the container's). A failed lookup (the API server away) keeps the last one
+found. An entry no link of the running node-agent holds is deleted on
+every refresh: a cgroup whose attach failed, or one a node-agent that stopped
+between writing the entry and pinning (or between unpinning and deleting)
+left (the map holds 64, so an orphan would otherwise keep a later connector
+from its guard).
+
+The gate counts the gateway as down once the connector has been missing, or
+its guard not fully attached and pinned with its entry at 2 (checked on every
+probe, like the gateway pods' limit), for 2 minutes since it was last seen so.
+Within that grace, as when the connector restarts with node-agent's pod, the
+connector refuses every request, so the gateway's new netns connections fail
+closed, never from the node's address. A node-agent restart keeps the grace's
+original end: when the connector was last seen guarded is kept in the pin
+directory (an empty `connector_seen_<CLOCK_MONOTONIC ns>` directory, rewritten
+at most every 10 s), so a restart neither starts nor extends it, and a
+connector never seen guarded gets none: one that stays broken counts the
+gateway as down at every start. While
+node-agent itself is away, its 30 s lease still applies: `deny` bindings keep
+redirecting, `allow` bindings go direct once the lease lapses, as for any
+node-agent outage. Past the grace the policy's `onUnavailable` applies as for
+any gateway outage.
+
+**The guard outlives the container.** A socket keeps its cgroup, and that
+cgroup's programs, after the connector's container is replaced. An explicit
+detach would still remove them, so the links of a connector cgroup that is no
+longer running are kept pinned (`link_connector_<cgroup id>_<program>`) until
+the kernel has released that cgroup: a released cgroup's link reports cgroup
+id 0, which happens only after its last socket was freed. A restart adopts the
+pins. Every cleanup keeps these (and `connector_cgroups`) while their cgroup
+lives: a node-agent that starts with the gateway off, or with the sandbox
+policy feature off, and the uninstall all remove the redirect's other pins,
+and the full cleanups remove everything else under the pin root, but the
+gateway's directory goes only through the same removal; each later cleanup
+removes the guards whose cgroup has been released.
+
+**32-bit system calls.** The kernel runs `cgroup/setsockopt` programs only for
+native calls: a 64-bit x86 process that enters `setsockopt` through the 32-bit
+compat path (`int 0x80`) would skip `guard_sockopt` and the gateway pods'
+`proxy_sockopt` (the connect, bind and ingress hooks are not affected).
+`RuntimeDefault` does not stop it: containerd's default profile lists
+`SCMP_ARCH_X86` and `SCMP_ARCH_X32` on amd64 and `SCMP_ARCH_ARM` on arm64. So,
+with the netns upstream, node-agent writes two seccomp profiles to the kubelet's
+seccomp directory (`$KUBELET_ROOT/seccomp`) each time the redirect starts:
+`kubescape.io/sandbox-gateway.json` and, for the processor,
+`kubescape.io/sandbox-gateway-bpf.json`. Each is containerd's default profile
+for that container's bounding set (none, and `CAP_BPF`), generated on the node
+by containerd's own code, with only the native architecture
+(`SCMP_ARCH_X86_64` or `SCMP_ARCH_AARCH64`): any 32-bit system call is refused
+(runc kills the calling thread with `SIGSYS`). A failed write is retried like
+any other start failure; the chart's gateway pod uses the profiles as
+`Localhost`, so the kubelet does not start its containers until the files
+exist. The gate counts the gateway as down while a container of a gateway pod
+that uses the connector (one of its containers, init and ephemeral ones too,
+mounts a host path showing `/run/kubescape-sandbox-connector`) runs with any
+other profile (its own or the pod's). A gateway pod from before the netns
+upstream was turned on has no such mount and keeps its old profile until the
+rollout replaces it, so turning it on does not count the gateway down meanwhile. `kubescape.io` is not a namespace name, so the SeccompProfile manager,
+which writes one directory per namespace, never writes there.
+`pkg/sandboxpolicy/httpgateway/testdata/seccomp-compat/run.sh` checks the
+profiles on kind (the `Gateway Seccomp` workflow): Envoy serves under them,
+and on amd64 an `int 0x80` `setsockopt(IP_OPTIONS)` is refused while the same
+pod on `RuntimeDefault` sets it.
+
+**Memory.** Every upstream socket's buffers are charged to the connector's
+memory cgroup, not the gateway's. The chart sizes its limit for the gateway's
+concurrent upstream connections; past it the kernel shrinks socket buffers
+and, in the worst case, restarts the connector, after which only new
+connections fail until it is back.
+
+**Attribution.** Tools keyed on a socket's cgroup or on the task that
+connects now see the connector, not Envoy, for upstream connections.
+node-agent ignores its own pod for profiles and alerts. The packets still
+leave the pod's interface, so captures by network namespace see them as the
+pod's.
 
 ## Configuration and permissions
 
@@ -595,7 +862,8 @@ Envoy's `original_dst` listener filter, which calls
 `getsockopt(SO_ORIGINAL_DST)` on the accepted socket. The redirect rewrote the
 destination before netfilter saw it, so the kernel has no answer. A
 `cgroup/getsockopt` program answers instead: on a socket whose local port is
-the gateway port, it looks up the socket's peer address and port in `conns`
+the gateway port (or `drain_port`, the listener a blue/green handoff left, see
+"Gateway upgrades"), it looks up the socket's peer address and port in `conns`
 (the peer of the accepted socket is the pod socket, which is the `conns` key;
 a dual-stack listener sees an IPv4 peer in its mapped form) and returns the
 original destination. It answers only a socket accepted on the gateway's own
@@ -603,14 +871,15 @@ address (`gateway_ip4`, the IPv6 gateway address, or the mapped IPv4 one on a
 dual-stack listener), as defence in depth. At `SOL_IP` it answers a `sockaddr_in` for an IPv4
 destination; at `SOL_IPV6` (`IP6T_SO_ORIGINAL_DST`) a `sockaddr_in6`, with an
 IPv4 destination in its mapped form. With no entry, an entry whose
-destination is the gateway listener itself, an IPv6 destination asked at
+destination is a gateway listener itself, an IPv6 destination asked at
 `SOL_IP`, or any other `SO_ORIGINAL_DST` call, it fails the call with EPERM,
 also when netfilter would have had an answer. Envoy then has no destination and resets the connection.
 The SNI is never used.
 
 **Outbound limit.** `cgroup/connect4`, `connect6`, `sendmsg4` and `sendmsg6`
 programs refuse (EPERM) a destination in `proxy_deny` unless `proxy_allow` has
-it. The default deny set is loopback, `0.0.0.0/8`, `169.254.0.0/16` (cloud
+it. A `cgroup/setsockopt` program refuses IP options and IPv6 routing headers,
+which would route a connection past the destination the connect hook checked. The default deny set is loopback, `0.0.0.0/8`, `169.254.0.0/16` (cloud
 metadata), `::1`, `::`, `fe80::/10`, and the clouds' metadata and host
 services (`fd00:ec2::/32` on AWS, `fd20:ce::254` on GCP over IPv6,
 `100.100.100.200` on Alibaba Cloud, `168.63.129.16` on Azure, `192.0.0.192` on
@@ -724,7 +993,8 @@ A mount's fixed `subPath` is joined to the hostPath first, so `/` with
 `subPath: var/log` does not count and with `subPath: sys/fs/bpf` does; a
 `subPathExpr` is judged by the whole volume.
 
-So the gateway pod needs no privileged init container, node-agent sets
+Without the blue/green handoff (see "Gateway upgrades"), so the gateway pod
+needs no privileged init container, node-agent sets
 `net.ipv4.tcp_migrate_req=1` in the node's network namespace each time the
 redirect starts (from a thread that entered `/proc/1/ns/net`, through the
 host's `/proc`): during a surge rollout, connections queued on the old Envoy's
@@ -735,7 +1005,8 @@ not stop the redirect.
 The health gate counts the gateway as down while the last reconcile found a
 gateway pod on the node, including one that is still starting, with no limit
 attached, found no gateway pod with one, or found a gateway pod that is not
-limitable or could hold an escape capability. Each
+limitable or could hold an escape capability (or, with the netns upstream,
+could make 32-bit system calls). Each
 probe uses that result and only checks that the links are still attached; it
 lists nothing. A probe that finds the gateway unlimited asks for a reconcile,
 at most once per reconcile interval, and a new gateway pod is seen at the next
@@ -820,9 +1091,12 @@ the lookup the connect programs make are in
 same map, so both open one pin.
 
 The directory also holds the loader's own maps (`pending`, `cfg`, `stats`, `passive`,
-`proxy_deny`, `proxy_allow`, `proxy_stats`), one `link_<program>` pin per
-attachment at the pods cgroup, and one `link_proxy_<cgroup id>_<program>` pin per
-gateway pod attachment. They are not part of the contract.
+`proxy_deny`, `proxy_allow`, `proxy_stats`, `connector_cgroups`), one `link_<program>` pin per
+attachment at the pods cgroup, one `link_proxy_<cgroup id>_<program>` pin per
+gateway pod attachment and one `link_connector_<cgroup id>_<program>` pin per
+connector attachment, and the empty `connector_seen_<ns>` directory (when the
+connector was last seen guarded). They are not part of the contract, except that the
+connector reads the gateway pods' cgroup ids from the `link_proxy_` names.
 
 **Access.** The kernel creates every pin root-owned, mode 0600. After each
 load, pins an earlier process left included, node-agent gives the group `sandboxPolicyGatewayProcessorGID` search on
@@ -918,9 +1192,35 @@ LSM to be active, and the kill tests need Linux 6.5.
 `TestProxyPassthroughThroughEnvoy` runs only when `HTTPGW_TEST_ENVOY` names an
 Envoy binary.
 
+The guard tests (`connector_linux_test.go`) run a stand-in connector in its own
+cgroup and a stand-in gateway as uid 65532 with no capability:
+`TestPassedSocketSkipsTheGatewayLimit` is the negative control (a handed-out
+socket ignores the limit on the gateway's cgroup); `TestGuardOnTheConnectorsCgroup`
+checks connect, reconnect after `AF_UNSPEC`, bind, the option allowlist and
+device binding, over IPv4 and IPv6; `TestGuardDropsListeners` that a listening
+socket gets no connection (and does without the guard); `TestGuardOutlivesTheConnector`
+that a replaced connector's cgroup keeps its guard across a restart until its
+last socket closes, `TestRemoveKeepsALiveConnectorGuard` the same when node-agent
+starts with the gateway off, and `TestGuardDetachedEarlyIsABypass` what an early detach
+would allow. `TestConnectorOwnerEntries` covers the pinned mark (a failed pin,
+then a restart) and orphan entries. `TestGatewayRefusesSourceRouting` covers the gateway pods' own
+setsockopt rule, and `TestConnectorReadiness` and `TestConnectorGrace` the gate.
+
+The connector's tests (`netnsconnector`, the same needs plus the host's cgroup
+namespace: `--cgroupns=host`) build a pod and a destination namespace on veth
+pairs: `TestConnectorKeepsThePodsAddress` (the destination sees the pod's IPv4
+and IPv6 address, and the socket is owned by the gateway's uid),
+`TestConnectorRefuses` (each refusal next to an accepted request, the check
+request, a connection straight to the listener),
+`TestConnectorServesOnlyAPinnedGuard` (a link attached but not pinned, then a
+node-agent restart) and `TestConnectorNeedsAMemoryLimit`. `TestConnectorThroughEnvoy` runs stock Envoy as
+uid 101 with no capability and sandbox-gateway's shim against the real
+connector and guard; it runs only when `NETNSCONN_TEST_ENVOY` names an Envoy
+binary and `NETNSCONN_TEST_SHIM` the shim.
+
 One way to run them on a Linux host or VM, one container at a time:
 
 ```
-docker run --rm --privileged --pid=host -v /sys/fs/bpf:/sys/fs/bpf \
+docker run --rm --privileged --pid=host --cgroupns=host -v /sys/fs/bpf:/sys/fs/bpf \
   -v $PWD:/src -w /src/pkg/sandboxpolicy/httpgateway <golang image with iproute2> go test .
 ```

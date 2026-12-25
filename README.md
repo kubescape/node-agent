@@ -142,8 +142,12 @@ sudo ./node-agent
 ### Docker
 
 ```bash
-# Build the image
-docker buildx build -t node-agent -f build/Dockerfile --load .
+# Build tracers.tar, then the image
+make docker-build IMAGE=node-agent TAG=latest
+# The same by hand: each step runs only if the one before it passed
+# make gadgets && flags=$(make -s check-product-images) && \
+#   docker buildx build -t node-agent -f build/Dockerfile \
+#   --build-arg PRODUCT_LDFLAGS="$flags" --load .
 
 # Run (requires privileged mode for eBPF)
 docker run --privileged --pid=host --network=host \
@@ -570,6 +574,12 @@ We welcome contributions! Please see our [Contributing Guide](https://github.com
 - [Governance](https://github.com/kubescape/project-governance/blob/main/GOVERNANCE.md)
 - [Security Policy](https://github.com/kubescape/project-governance/blob/main/SECURITY.md)
 - [Maintainers](https://github.com/kubescape/project-governance/blob/main/MAINTAINERS.md)
+
+### Contributors
+
+<a href="https://github.com/kubescape/node-agent/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=kubescape/node-agent" alt="Contributors" />
+</a>
 
 ## 📄 License
 

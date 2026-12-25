@@ -10,7 +10,7 @@ import (
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/names"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
-	"github.com/kubescape/storage/pkg/registry/file"
+	"github.com/kubescape/storage/pkg/registry/file/profileutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -316,9 +316,9 @@ func TestSplitProfile_FreshSlugPreservesBaseName(t *testing.T) {
 	a, b, ok := splitProfile(p)
 	require.True(t, ok)
 
-	baseName, _ := file.SplitProfileName(p.Name)
-	aBase, aSuffix := file.SplitProfileName(a.Name)
-	bBase, bSuffix := file.SplitProfileName(b.Name)
+	baseName, _ := profileutil.SplitProfileName(p.Name)
+	aBase, aSuffix := profileutil.SplitProfileName(a.Name)
+	bBase, bSuffix := profileutil.SplitProfileName(b.Name)
 
 	assert.Equal(t, baseName, aBase)
 	assert.Equal(t, baseName, bBase)
@@ -381,7 +381,7 @@ func TestSplitProfile_Deterministic(t *testing.T) {
 func TestFreshOneTimeSlug_MalformedName(t *testing.T) {
 	t.Run("no hyphen suffix", func(t *testing.T) {
 		got := freshOneTimeSlug("noHyphenName")
-		base, suffix := file.SplitProfileName(got)
+		base, suffix := profileutil.SplitProfileName(got)
 		assert.Equal(t, "noHyphenName", base)
 		assert.Len(t, suffix, 32)
 	})
@@ -391,7 +391,7 @@ func TestFreshOneTimeSlug_MalformedName(t *testing.T) {
 		got := freshOneTimeSlug(longBase + "-deadbeef")
 
 		assert.LessOrEqual(t, len(got), names.MaxDNSSubdomainLength)
-		_, suffix := file.SplitProfileName(got)
+		_, suffix := profileutil.SplitProfileName(got)
 		assert.Len(t, suffix, 32)
 	})
 }
@@ -698,7 +698,7 @@ func TestStitchChunk_PreservesAssignmentMergedScalars(t *testing.T) {
 	assert.Equal(t, p.Annotations[helpersv1.ReportSeriesIdMetadataKey], stitch.Annotations[helpersv1.ReportSeriesIdMetadataKey])
 
 	assert.NotEqual(t, p.Name, stitch.Name)
-	base, _ := file.SplitProfileName(p.Name)
-	stitchBase, _ := file.SplitProfileName(stitch.Name)
+	base, _ := profileutil.SplitProfileName(p.Name)
+	stitchBase, _ := profileutil.SplitProfileName(stitch.Name)
 	assert.Equal(t, base, stitchBase)
 }

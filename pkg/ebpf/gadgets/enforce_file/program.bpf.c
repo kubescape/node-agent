@@ -155,10 +155,7 @@ struct event {
 	char path[FILE_EVENT_PATH];
 };
 
-struct {
-	__uint(type, BPF_MAP_TYPE_RINGBUF);
-	__uint(max_entries, 256 * 1024);
-} events SEC(".maps");
+VERDICT_RING(events, struct event, 512 * 1024);
 GADGET_TRACER(verdict, events, event);
 
 // file_fault_report exports an operational fault as a file verdict (hook

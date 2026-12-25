@@ -32,7 +32,8 @@ import (
 //
 // For each: bind the pod (adoption refused), remove it and wait for its
 // cgroup to empty and its slot to leave IG's status, then bind two fresh pods
-// at once: both must commit, so the node's two slots are free. Opt-in, root,
+// at once: both must commit (with 2 slots this proves both free; with the
+// product's 32 the release is shown by the slot leaving IG's status). Opt-in, root,
 // BPF LSM. IG_EXEC_E2E_PODS is a script (testdata/kernel-e2e/pods.sh):
 // "<script> create <name> <fork|serve|userns>" prints the container ID,
 // "<script> remove <name>" removes the pod. IG_EXEC_E2E_RACE_AT (default 2,
@@ -59,10 +60,10 @@ func TestExecSlotRecycleE2EKernel(t *testing.T) {
 	store, err := orasoci.New(os.Getenv("IG_EXEC_E2E_LAYOUT"))
 	require.NoError(t, err)
 	var profile *fullruntime.SharedProfile
-	for _, pin := range fullruntime.SharedProductImagePins() {
+	for _, pin := range fullruntime.SharedProductImages() {
 		if pin.Image == os.Getenv("IG_EXEC_E2E_IMAGE") {
 			profile = &pin.SharedProfile
-			require.Equal(t, productPinManifest(pin), os.Getenv("IG_EXEC_E2E_DIGEST"))
+			require.Equal(t, productLayoutManifest(t, store, pin.Image), os.Getenv("IG_EXEC_E2E_DIGEST"))
 		}
 	}
 	require.NotNil(t, profile)

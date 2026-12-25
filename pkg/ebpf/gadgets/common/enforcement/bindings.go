@@ -21,8 +21,8 @@ import (
 
 	"github.com/cilium/ebpf"
 
-	execpolicy "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/policy"
-	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/runtime"
+	execpolicy "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
+	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
 )
 

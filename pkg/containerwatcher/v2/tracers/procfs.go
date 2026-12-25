@@ -276,6 +276,12 @@ func (pt *ProcfsTracer) handleProcfsEvent(event conversion.ProcessEvent) {
 	// Try to find container by mount namespace first
 	container := pt.containerCollection.LookupContainerByMntns(event.ContainerMntNs)
 
+	// A process of a nested container belongs to the container it was started
+	// in. Nil unless the tracker of nested containers runs.
+	if container == nil {
+		container = pt.containerCollection.LookupContainerByNestedMntns(event.ContainerMntNs)
+	}
+
 	// Fallback to network namespace if mount namespace lookup failed
 	if container == nil {
 		containersByNetns := pt.containerCollection.LookupContainersByNetns(event.ContainerNetNs)

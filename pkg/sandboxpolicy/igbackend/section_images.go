@@ -24,16 +24,16 @@ import (
 // when its gadget changes. An architecture without a pin is refused.
 var sectionManifests = map[string]map[string]string{
 	sandboxpolicy.SectionPrivilege: {
-		"amd64": "sha256:25bb5aae618abb211abcb59e5983710a87e985dad7b84c9848210774c6fc7781",
-		"arm64": "sha256:7688ee044dd3e3a1b81943413bfcb010e7bc9cefde6c9a9ab294dcfed57177f4",
+		"amd64": "sha256:bf8deac20f16421931258629b235222d254c561a5daeaa981db6be49a7c4d9a7",
+		"arm64": "sha256:344081c877b77fc37fed4557c31833d848570c2ae4409a40a4a2cf981c82ac54",
 	},
 	sandboxpolicy.SectionNetwork: {
-		"amd64": "sha256:0104faebaa04f7ff8ecf5279c5119ccc8a731d5bd689596861bd937db91b15c2",
-		"arm64": "sha256:cb0e59a89ce473bbaab69368280efa10fbaa49cc85c861510fabf92e3f4873c6",
+		"amd64": "sha256:714d25f6c576c939de67181d27a0aaa8771cedf39c77ec9d6532b5cd6e246755",
+		"arm64": "sha256:3deda43311988bb5e8d7752c63a0067baa65af1afc4513400cc82ee6d7c6c484",
 	},
 	sandboxpolicy.SectionFile: {
-		"amd64": "sha256:b66690112052ca086b68af79724e2935b1318218f1b3532927c0d2b1e7cd41a5",
-		"arm64": "sha256:8a235955b7b657676e9ff6bb86d3277c64c17b109972e370bbc47807013fcb53",
+		"amd64": "sha256:98f3040d853ef951bde617ac53cd05d7c17ee0b3081128d77e98df6211c40e8b",
+		"arm64": "sha256:0ba3578c76e7cd6571aa01f6995e5cc6d0b2f45f1828f59a0b86f7f536df2c44",
 	},
 }
 
@@ -43,9 +43,9 @@ var sectionManifests = map[string]map[string]string{
 // updated here, after a rebuild with make gadgets and make
 // check-section-images, which says which pins to rotate.
 var sectionSources = map[string]string{
-	sandboxpolicy.SectionPrivilege: "sha256:2e52de410c2ade9f0a8f0127d09e2232634c13f3977b5ca48191838af9d6df2d",
-	sandboxpolicy.SectionNetwork:   "sha256:f9c01eed890deb1b09bfb4e1a037e68b428ae80cfea2d519e739facec31e9ae4",
-	sandboxpolicy.SectionFile:      "sha256:956956f13c36a95c694dd3e7e649e77d5da7ab967a3a45d64b17fb7befcecb03",
+	sandboxpolicy.SectionPrivilege: "sha256:3c7194d6db922f05f314456b3c320e6fe49cbb94af1774862135d8eba7755406",
+	sandboxpolicy.SectionNetwork:   "sha256:e6e25d78a64ffdc118d819ed94a6a1449c4fcfc7cca9d6729cc162cbb0867f16",
+	sandboxpolicy.SectionFile:      "sha256:6c7abc04a922c3963cd6409fc5d40b562290f5761a756f523957fa208b53c3b3",
 }
 
 // VerifySectionImages checks the release archive with the same manifest

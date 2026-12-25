@@ -766,10 +766,9 @@ type RateReport struct {
 	SuppressedUnknown string
 }
 
-// ExecRootReport is the root anchor state of a policy's exec bindings on
-// this node (IG SharedBindingStatus.RootAnchored and RootMismatches). It is a
-// report, never a fault: a Strict binding fails closed on a root mismatch,
-// an Audit binding reports those execs uncertain.
+// ExecRootReport is the root anchor, own-limit and account-leak state of a
+// policy's exec bindings on this node (IG SharedBindingStatus). Every field is
+// a report, never a fault.
 type ExecRootReport struct {
 	// Bindings counts the policy's committed exec bindings; Unanchored those
 	// whose kernel root anchor is not recorded (yet).
@@ -779,6 +778,94 @@ type ExecRootReport struct {
 	// were UNKNOWN. Root changes (seqcount) also count, and a pass is not an
 	// exec: the count is evidence, not an exec count.
 	RootMismatches uint64
+	// TaskAudit/TaskStrict and WorkAudit/WorkStrict count the bindings at their
+	// own per-container TASK / WORK limit (QUOTA) now, split by the binding's
+	// committed exec class: a plan where every policy is Audit runs the exec
+	// unchecked (Audit), any Strict policy makes the whole plan refuse (Strict).
+	// A per-container limit, never a node fault.
+	TaskAudit, TaskStrict ExecLimitAgg
+	WorkAudit, WorkStrict ExecLimitAgg
+	// StalledAudit/StalledStrict count the bindings refused new processes
+	// while the node's exec slot reaper was stalled (IG judges each refusal
+	// in BPF): the stall may be the cause, so such a binding is counted here
+	// and not in Task*/Work*. Split by class as those are.
+	StalledAudit, StalledStrict ExecLimitAgg
+	// SuspectedCharges is the summed count of TASK/WORK charges with no live
+	// owner the publisher's leak check agreed on; SuspectedLeak names the
+	// bindings that hold them. UnreadableLeak names the bindings whose due leak
+	// check could not read (unknown, not zero). Both are per-binding account
+	// leaks, reported Ready False in either class (ExecSlotLeak).
+	SuspectedCharges uint64
+	SuspectedLeak    ExecLimitAgg
+	UnreadableLeak   ExecLimitAgg
+}
+
+// ExecLimitAgg aggregates a policy's exec bindings of one kind (one own-limit
+// class, or one leak kind). Used/Limit and Lead name the first binding (Used
+// may be below Limit during the refusal window); More is how many others;
+// Unreaped sums the exited-but-unreaped TASK slots of the bindings in it (own
+// TASK limit only). Held counts the Audit bindings held past an own TASK
+// limit (ExecLimitLeak.OverLimitHeld), also in StalledAudit when the binding is
+// stalled too; Running sums their known OverLimitRunning (tasks, each thread
+// counts), and RunningUnknown counts the held ones whose count could not be
+// read (unknown, never zero).
+type ExecLimitAgg struct {
+	Count          int
+	Used, Limit    uint64
+	Unreaped       uint64
+	Lead           string
+	More           int
+	Held           int
+	Running        uint64
+	RunningUnknown int
+}
+
+// AddHeld counts one Audit binding held past its TASK limit; an unread count
+// is counted in RunningUnknown, never as 0.
+func (a *ExecLimitAgg) AddHeld(ll ExecLimitLeak) {
+	if !ll.OverLimitHeld {
+		return
+	}
+	a.Held++
+	if ll.OverLimitKnown {
+		a.Running += ll.OverLimitRunning
+	} else {
+		a.RunningUnknown++
+	}
+}
+
+func (a *ExecLimitAgg) Add(used, limit, unreaped uint64, name string) {
+	if a.Count == 0 {
+		a.Used, a.Limit, a.Lead = used, limit, name
+	} else {
+		a.More++
+	}
+	a.Unreaped += unreaped
+	a.Count++
+}
+
+// ExecLimitLeak is one exec binding's own-limit and account-leak state read
+// from IG SharedBindingStatus, a report only. TaskLimited / WorkLimited are set
+// only when the refusal count is readable and moved within the IG refusal
+// window; LeakUnreadable only when a due leak check could not read.
+// OverLimitHeld (Audit only) keeps TaskLimited set past the refusal window,
+// also when the refusal count is unreadable, while tasks started over the
+// TASK limit or by a runtime exec still run unchecked; OverLimitRunning is
+// their number of tasks whose checks could not be verified (each thread counts,
+// and tasks IG could not attribute count too), valid only with OverLimitKnown.
+type ExecLimitLeak struct {
+	TaskLimited, WorkLimited bool
+	OverLimitHeld            bool
+	OverLimitRunning         uint64
+	OverLimitKnown           bool
+	// Stalled: refusals of this binding within the IG refusal window were
+	// made while the node reaper was stalled (the stall may be the cause).
+	Stalled              bool
+	TaskUsed, WorkUsed   uint64
+	TaskLimit, WorkLimit uint64
+	Unreaped             uint64
+	SuspectedLeaks       uint64
+	LeakUnreadable       bool
 }
 
 // ExecRootReporter optionally reports ExecRootReport per policy (ok false:

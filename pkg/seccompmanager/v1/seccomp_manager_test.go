@@ -244,7 +244,7 @@ func TestSeccompManager_DeleteSeccompProfile_untrackedObjectIsNoop(t *testing.T)
 	assert.NoError(t, s.DeleteSeccompProfile(seccompProfile("default", "default/x.json")))
 }
 
-func Test_getProfilesDir(t *testing.T) {
+func Test_ProfilesDir(t *testing.T) {
 	tests := []struct {
 		name        string
 		hostRoot    string
@@ -285,11 +285,11 @@ func Test_getProfilesDir(t *testing.T) {
 			if tt.kubeletRoot != "" {
 				t.Setenv("KUBELET_ROOT", tt.kubeletRoot)
 			}
-			got, err := getProfilesDir()
-			if !tt.wantErr(t, err, "getProfilesDir()") {
+			got, err := ProfilesDir()
+			if !tt.wantErr(t, err, "ProfilesDir()") {
 				return
 			}
-			assert.Equalf(t, tt.want, got, "getProfilesDir()")
+			assert.Equalf(t, tt.want, got, "ProfilesDir()")
 		})
 	}
 }

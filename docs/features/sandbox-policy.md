@@ -32,8 +32,7 @@ every kernel; for the supported minimum see
 are legacy keys: they still load (so older configurations keep working) but
 default builds ignore them, and a non-empty `sandboxPolicyImage` or
 `sandboxPolicyControlRoot`, or a `sandboxPolicyMaxOwners` other than 2, is
-reported once at start at Warning level. None is required. (A `sandbox_shared_qualification` build still
-reads `sandboxPolicyImage` as its shared candidate image.)
+reported once at start at Warning level. None is required.
 Every image carries the exec restart fence (node-agent built with
 `fence_retirement_helper` and Go 1.27, plus IG's node-local fence
 provisioner `/usr/bin/fence-provision`; see `build/README.md`). The fence
@@ -223,9 +222,11 @@ its bind is then refused (`IoUringHeld`) and its old binding stays enforced but
 its rings open, until it restarts without them). An Audit binding with rings binds; the policy reports
 `Degraded=True` with reason `IoUringHeld`, and the agent logs a warning.
 
-The shared exec engine has 2 binding slots per node (IG product objects), so at
-most two containers per node are exec-enforced. A third exec binding is refused
-(IG `ErrSharedBindingCapacity`): the container runs without exec enforcement,
+The shared exec engine has 32 binding slots per node (IG product objects), so at
+most 32 containers per node are exec-enforced. Its maps lock about 55 MiB of
+kernel memory per node, whatever the number of bound containers. The 33rd exec
+binding is refused (IG `ErrSharedBindingCapacity`): the container runs without
+exec enforcement,
 and each refresh retries the binding. A policy with only exec rules reports
 `Ready=False` with reason `ExecBindingCapacityExhausted`. A policy that also has
 other sections binds those, and reports `ProtectionUnconfirmed`. A slot frees
@@ -238,15 +239,15 @@ container's cgroup is empty; under Audit it is withdrawn at once, but the slot
 is recycled only after the container's adopted tasks are gone. In practice a
 refused container keeps its slot until it is removed, in either mode: it costs
 the one slot a normal binding of it would, never more (measured on Debian 13
-and Ubuntu 26.04: of two fresh pods only one binds while the refused
-container runs, the other is refused for capacity, and both bind once it is
-removed). A refusal
+and Ubuntu 26.04 with the earlier 2-slot product objects: of two fresh pods
+only one bound while the refused container ran, the other was refused for
+capacity, and both bound once it was removed). A refusal
 node-agent makes itself, before IG binds (at Prepare or a lease Check), takes
 no slot.
 
 The slot sections (privilege, network, file) load with no kernel list, like
 the shared exec engine; the file section also refuses a kernel older than
-6.12, the supported minimum. The root
+6.12. The root
 barrier loads with the file section, so the file section's check gates it
 too. At start each section runs IG's kernel admission
 (`fullruntime.AdmitKernel`, the shared exec engine's gate without its
@@ -353,7 +354,9 @@ again), the loss cannot be counted: `Degraded` is `Unknown`
 zero loss. On a node with the shared exec engine, its status writer keeps an
 `Unknown` `Degraded` condition of the sections; a degraded shared node makes it
 `True` and the `Unknown` reason moves to the message. The `node_agent.sandbox_policy.section_kernel.events.total` metric (`rate_limited`,
-`dropped`) has the same counts. A Strict slot fault also keeps the binding
+`dropped`) has the same counts. See the [verdict ring measurements and
+per-node budget](../../pkg/ebpf/gadgets/common/README.md#verdict-ring-buffers).
+A Strict slot fault also keeps the binding
 `ProtectionUnconfirmed` until a heal arms its tasks again; a reload alone does
 not clear it. A policy edit (a new policy combination) starts a new window, so
 the policy reads `Ready=Unknown` (`WitnessUnknown`, "less than 1m0s of counter
@@ -420,12 +423,20 @@ does not change meanwhile.
 
 ## Shared engine: supported kernels
 
-**Minimum for sandbox policies, all sections: Linux 6.12 or later, with `bpf`
-in the active LSM list.** Older kernels are not supported.
+**Minimum for sandbox policies, all sections, with `bpf` in the active LSM
+list: amd64 Linux 6.12, arm64 Linux 6.18.** Older kernels are not supported.
 
-The version is documented support, not a new check. IG's gate does not test
-it on amd64, and on arm64 it refuses only kernels before 6.0. Only the file
-section refuses a kernel older than 6.12. Another section, for example in a
+These are the kernels IG's CI loads the exec object on (job
+`test-enforce-exec-product-load`): amd64 6.12 and 6.18, and arm64 6.18 only,
+the tested arm64 baseline. IG's gate has no release list for exec. It
+requires every kfunc the exec object calls in the kernel BTF (check
+`trace-target`), on both architectures. On mainline the last of these
+kfuncs are in 6.12, so the gate refuses an older kernel. CI checks the
+refusal on amd64 6.1 and 6.11. An arm64 kernel without these kfuncs is
+refused the same way, and the gate also refuses arm64 kernels before 6.0.
+The file section checks the release itself: `checkRelease` in
+`pkg/ebpf/gadgets/enforce_file/runtime/runtime.go` refuses a kernel older
+than 6.12, on either architecture. Another section, for example in a
 privilege-only policy, may still load on an older kernel; that is not
 supported. The kernel versions given elsewhere for a hook, a helper or a
 kernel change are technical facts, not supported versions.
@@ -443,8 +454,9 @@ list. At start the agent
 (`pkg/sandboxpolicy/integration/engine_kernels.go`, `selectKernelEngine`)
 runs IG's product kernel gate (`fullruntime.SharedProductKernel`): amd64 or arm64, a readable vmlinux BTF sha256,
 release and GNU build-id, `bpf` in the active LSM list, `ftrace_enabled=1`,
-no livepatch, and `bool proc_ns_file(const struct file *)` in the kernel BTF
-(check `trace-target`: the exec object attaches a fexit to it). It logs the admitted kernel's release at start. The
+no livepatch, and, in the kernel BTF, `bool proc_ns_file(const struct file *)`
+(the exec object attaches a fexit to it) and every kfunc the exec object
+calls (both check `trace-target`; the refusal names each missing kfunc). It logs the admitted kernel's release at start. The
 admitted architecture must be the agent's own (`GOARCH`); IG picks the
 product object of that architecture.
 
@@ -452,18 +464,25 @@ product object of that architecture.
 |---|---|---|
 | Any kernel IG's gate admits | shared engine on the compiled-in image | as below (`SharedNodeNotReady`, ...) |
 | A kernel failing bpf LSM, ftrace or livepatch | none | Ready False, `SharedEngineUnavailable` (the check) |
-| A kernel of another architecture, an arm64 kernel older than 6.0 (`min-release`), one with an unreadable BTF digest, release or build-id, or one whose BTF has no `proc_ns_file` with that prototype (`trace-target`) | none | Ready False, `KernelNotQualified` (the failed check) |
+| A kernel of another architecture, an arm64 kernel older than 6.0 (`min-release`), one with an unreadable BTF digest, release or build-id, or one whose BTF has no `proc_ns_file` with that prototype or lacks a kfunc of the exec object (`trace-target`) | none | Ready False, `KernelNotQualified` (the failed check); never started, never retried |
 
 The arm64 6.0 check is only IG's first cut (arm64 BPF trampolines, which
-BPF LSM needs, start at 6.0), not the supported minimum: the exec object also
-needs the `userns_create` LSM hook (6.1) and the kfuncs `bpf_path_d_path`
-and `bpf_get_task_exe_file` (6.12). A 6.0 to 6.11 kernel, on either
-architecture, passes the gate and still fails when the engine loads its
-object.
+BPF LSM needs, start at 6.0). The kfunc part of `trace-target` refuses a
+kernel without `bpf_path_d_path`, `bpf_get_task_exe_file` or `bpf_put_file`
+(6.12 on mainline), on either architecture, so such a kernel no longer
+passes the gate and then fails at load. A kernel that has these kfuncs but
+lacks another verifier feature the exec object needs (a backport, for
+example) still passes the gate; its node start fails
+(`SharedNodeStartFailed`).
+
+An engine refused at agent start (`KernelNotQualified` or
+`SharedEngineUnavailable`) never starts: every start returns the refusal at
+once (`SharedEngine.ensureNode`), with no backoff and no retry.
 
 The `trace-target` check is for exec only. A node that fails it enforces no
 exec policy (the exec object cannot load there); the privilege, network and
-file sections do not use that function and run as before. An agent built
+file sections do not use that check and run as before (the file section
+still applies its own 6.12 release check). An agent built
 before IG `85aeacac` did not need it. AL2023 6.12 and 6.18 have it, on
 x86_64 and aarch64.
 
@@ -537,44 +556,52 @@ be one of IG's product objects, on every kernel alike.
 
 ### Compiled-in enforcement images
 
-The agent pins one exec product image and ships it inside the agent image's
-`tracers.tar`. A product image is kernel-neutral (one CO-RE object per
-profile and architecture), so the same image runs on every admitted kernel.
-Its index has one manifest per architecture; the agent pins both and uses its
-own architecture's:
+The agent runs one exec product image, `enforce-exec-shared:g19pkg128`
+(profile `g19pkg128`), and ships it inside the agent image's `tracers.tar`.
+A product image is kernel-neutral (one CO-RE object per profile and
+architecture), so the same image runs on every admitted kernel. Its index has
+one manifest per architecture. No digest of it is kept in this repository or
+in IG: the agent image build records the manifests of the archive it ships
+in the agent binary.
 
-| Image (in `tracers.tar`) | Profile | Architecture | Manifest digest |
-|---|---|---|---|
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | amd64 | `sha256:df0f092d05fcf6c53ed8eb9d0cd6be00eda77a350ff16e375e2e3155c0466b4f` |
-| `enforce-exec-shared:g19pkg128` | `g19pkg128` | arm64 | `sha256:c1246e013cea1d89a9d6475bc78c9e18bbb48ff07b9908fb8992934c4ceb6a0b` |
-
-- The name, the manifest digests (`compiledProductManifests`) and the profile
-  (`SharedProfile`) are IG's `fullruntime.SharedProductImagePins()` entry for
-  `g19pkg128` (its `Platforms`); `TestCompiledInImageMatchesIGPin` fails when
-  an IG bump rotates a pin until the agent is updated. An architecture
-  without a pin is refused.
+- The name and the profile (`SharedProfile`) are IG's
+  `fullruntime.SharedProductImages()` entry for `g19pkg128`.
 - The image is never pulled from a registry. `make gadgets` (target
   `product-images`) checks out the IG commit that `go.mod` pins, runs its
   `make enforce-exec-product-images` there (the pinned clang container, then
-  `cmd/productimages`, which builds IG's 4 pinned images, one per profile,
-  and fails unless every manifest and index digest equals IG's pins; it runs
-  in the IG checkout because the digests depend on IG's own module
-  versions), imports the layout into ig's local store and exports
-  `enforce-exec-shared:g19pkg128` into `tracers.tar` next to the other
-  gadgets. It needs git, docker, go and `sudo ig`.
-- `make check-product-images` opens the built `tracers.tar` and runs the
-  agent's manifest selection on the exec, privilege, network and file
-  images, for amd64 and for arm64 (one `tracers.tar` serves both agent
-  images). It verifies the digest of each selected manifest and every blob
-  that manifest references (`igbackend.VerifySharedImage`).
-  `make docker-build` and the release workflow run it before building the
-  agent image, so an agent image cannot ship with a missing or different
-  product image.
+  `cmd/productimages`, which builds the image twice and fails unless both
+  builds are identical; it runs in the IG checkout because the digests
+  depend on IG's own module versions), imports the layout into ig's local
+  store and exports `enforce-exec-shared:g19pkg128` into `tracers.tar` next
+  to the other gadgets. It needs git, docker, go and `sudo ig`.
+- `make check-product-images` first fails unless the exec product image in
+  `tracers.tar` has the manifests of the archive built for the pinned IG
+  commit (`-same-product`, also when that archive is missing), then opens
+  the built `tracers.tar`, checks the
+  privilege, network and file images against their pinned manifests, and
+  reads the exec product image's manifest for amd64 and for arm64 (one
+  `tracers.tar` serves both agent images): exactly one manifest per
+  architecture, with exactly one eBPF object layer and a config whose
+  class-change annotation the start check accepts, its digest and every blob
+  it references verified (`igbackend.SharedImageManifest`). It prints the
+  linker flags that set `productManifestAmd64` and `productManifestArm64`
+  (`integration.ProductManifestFlags`).
+- `make docker-build` and the release workflow pass those flags to
+  `build/Dockerfile` (`PRODUCT_LDFLAGS`). The builder stage links node-agent
+  with them, then runs `check-product-images` linked with the same flags on
+  the `tracers.tar` the image ships (the agent's start check, both
+  architectures), so the agent binary and the archive in one image agree.
+- A binary built without the flags (`go build`, tests, an image built with
+  `PRODUCT_IMAGES=none`) records no manifest: its exec engine refuses at
+  start ("no recorded manifest").
 - At start, and again before the node starts, the agent resolves the image
   in `tracers.tar` the way IG does and refuses an image whose manifest for
-  its own architecture differs from the pin, or an index with more than one
-  manifest of that architecture or a manifest without a platform. The manifest content-addresses the config
-  and the eBPF layer.
+  its own architecture differs from the recorded one, or an index with more
+  than one manifest of that architecture or a manifest without a platform.
+  The manifest content-addresses the config and the eBPF layer. The agent
+  passes the eBPF layer's digest to IG as the expected object
+  (`SharedNodeConfig.ProductObjectSHA256`), and IG refuses to load any other
+  object.
 - `sandboxPolicySharedImageProcRoot` and `sandboxPolicySharedImageHostRoot`
   (default `/host/proc` and `/host`) locate the host procfs and root; the
   chart takes them as `sandboxPolicy.imageProcRoot` and `imageHostRoot`.
@@ -635,18 +662,13 @@ unchanged.
 
 In the chart, `nodeAgent.config.sandboxPolicy.sharedImages` (default empty)
 is only for agents below the image floor; this agent ignores it. The chart
-refuses `sharedImages` together with `sharedQualification`. A qualification
-build (tags `sandbox_shared_qualification,enforce_exec_shared_qualification`,
-deployed with `values-shared-qualification.yaml`; never Ready, and the only
-build with the verdict-log receiver) refuses the map, and the default build
-refuses `sandboxPolicySharedProfileFile` whatever the engine. A refused
+refuses a leftover `sharedQualification` key, whatever its value (also
+`false`, `{}` or `""`), and the agent refuses
+`sandboxPolicySharedProfileFile` whatever the engine, so such a configuration
+fails start visibly instead of running another profile. A refused
 kernel, a missing image, a manifest mismatch or a bad profile does not stop
 the agent: it is reported as above, with the reason (it wraps
 `ErrSharedNativeUnavailable`).
-
-Qualification builds (`sandbox_shared_qualification`) keep the explicit
-`sandboxPolicyEngine` key but require `"shared"`: `""` and `"full"` are
-refused at service start. They run the shared candidate image `sandboxPolicyImage` names.
 
 ### Health
 
@@ -735,10 +757,18 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   publication (False, counted by the gauge as ineligible; an unstamped
   census with nothing else counted is Unknown, gauge `unknown`), also for a reconcile between
   refreshes: until the next refresh reads IG again, none reports the older
-  clean read or tries the switch again. A census with IG's sticky
-  history is read once per route incarnation and kept (it never becomes
-  eligible): later reads report the lasting history without live counts
-  ("live process counts not read again"), never a stale count. The reads run
+  clean read or tries the switch again. Sticky history is read again at
+  every turn, like the live counts: IG counts the private procfs that runc or
+  crun mounts for an exec as sticky and takes that count back a moment later,
+  so a read in between says lasting history for that read only. Known limit:
+  IG takes that count back with an optional fentry on `mount_too_revealing`.
+  On a kernel where it cannot load, IG starts without it and logs one warning
+  at start; the node stays Ready and no status names the missing program. The
+  count then stays, so an Audit container that a runtime exec entry has
+  entered with a private procfs cannot switch live to Strict until it
+  restarts: each switch is refused, and the policy reports the refusal
+  (reason `ExecModeSwitchRestartRequired` when nothing else is wrong).
+  Nothing more is allowed. The reads run
   outside the controller lock (a start-gate bind takes it within its work
   deadline): at the start of each refresh, for the bindings the previous
   reconciles asked for, all within one budget of an IG operation timeout
@@ -747,8 +777,8 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   their turn, so a census that hangs at every refresh delays the other
   bindings but never keeps them from being read. While a binding only waits
   for its turn (skipped or cut short, nothing else changed) its last read
-  stands when that read was not eligible: lasting history, which cannot
-  end, and also live-only history or a failed read. So its status, counter
+  stands when that read was not eligible: lasting or live-only history, or a
+  failed read. So its status, counter
   and gauge do not change from one refresh to the next because another
   binding's read hangs. Live history that ended meanwhile is therefore
   still reported, with the counts of that last read, until the binding's
@@ -819,6 +849,21 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   is status only: enforcement is unchanged. A failed node start is Ready False
   (`SharedNodeStartFailed`, with the error) and is retried after a backoff
   of 1 s doubling up to 1 min, not on every reconcile.
+- **Strict lockout while the node is not Ready.** With the exec restart
+  fence active, a node Ready failure (any reason above, a fail-closed
+  NotReady window included) leaves no Strict container's protection
+  confirmed. The controller refences each one (`ExecFence.Refence` on an
+  unconfirmed exec route), and the fence's Strict fallback refuses every exec
+  in it with `EPERM`, allowed paths included. New Strict pods on the node are
+  refused the same way. The policies report Ready False
+  (`SharedNodeNotReady`). Audit containers are never refenced and keep
+  running. When the node is Ready again, the next reconcile hands each Strict
+  container back to its policy. A fail-closed window ends 5 minutes after the
+  last failure, so on a node with few execs one or two failures lock every
+  Strict container on the node for about 5 minutes. A container that reaches
+  its own limit (`QUOTA`, reason `ExecOwnLimit`) does not do this, nor does a
+  refusal while the exec slot reaper is stalled (`ExecReaperStalled`; the node
+  count is then `ExecShareRefusals`, below).
 - An exec or fork of a task without birth lineage (a runtime entry such as
   `kubectl exec`) is IG's ENTRY class: it is not an engine fault, so it never
   moves the fail-closed rate (SUB-10297, needs the IG pin that carries the
@@ -1112,8 +1157,7 @@ refused at service start. They run the shared candidate image `sandboxPolicyImag
   committed, or protection unconfirmed), in the `AgentStopping` report, when
   the shared engine is unavailable, not started or NotReady, and when an
   installed generation is newer than the observed one (admission rejects
-  `appliedGeneration` above `observedGeneration`). A qualification build never
-  reports it: its bindings are never confirmed. Policies the stop report skips
+  `appliedGeneration` above `observedGeneration`). Policies the stop report skips
   (no exec rules, or Off with a withdrawal that did not commit) keep their last
   report, `appliedGeneration` included, after a graceful stop.
 
@@ -1798,7 +1842,7 @@ in [Live exec mode switch (Audit to Strict)](#live-exec-mode-switch-audit-to-str
   the publication of an interrupted switch under any plan but an adopted
   Audit one, so a binding may never start the node, and the status still
   reports `ExecModeSwitchInterrupted`. A node whose
-  product engine does not start, a qualification engine, or an adopted
+  product engine does not start, or an adopted
   fence that cannot weaken a child has no switch: every Strict to Audit
   edit of a running container is refused as before and reports
   `ExecModeSwitchUnsupported`. Without an adopted fence (no exec restart
@@ -2244,8 +2288,7 @@ switch after a hold does not judge them again (see
   could-not-be-read state names the route the binding has (the held
   allow-all hold, an unconfirmed route, or the last-good Audit route).
   Only a stamped census whose
-  counts agree with IG's verdict keeps the lasting history (read once,
-  then claimed without its live counts). Any of them keeps the last-good Audit
+  counts agree with IG's verdict claims lasting history. Any of them keeps the last-good Audit
   route: no intent, nothing strengthened, Ready False with reason
   `ExecModeSwitchRestartRequired` and the counts ("Audit to Strict not
   applied: the container has Audit history (...); restart the container to
@@ -2522,7 +2565,11 @@ switch after a hold does not judge them again (see
   - A `kubectl exec` (or `crictl exec`) session in an Audit container
     blocks the switch while it runs (one untracked task). With runc or crun
     it leaves no lasting history, so the switch goes through after it exits
-    (`TestExecHoldControllerE2EKernel` case `switch-untracked`, runc).
+    (`TestExecHoldControllerE2EKernel` case `switch-untracked`, runc). The
+    runtime's own private procfs mount is the one exception to look for: if
+    IG's census at the commit falls between the mount and the moment IG takes
+    its count back, that attempt is refused; the Audit route stays and the
+    next refresh tries again.
     Three kinds of entry still leave lasting history, and the switch is
     then refused until the container restarts: an exec into a pod with
     `hostUsers: false` (exec enforcement refuses such pods anyway), a tool
@@ -4497,7 +4544,7 @@ Why the root contract holds without a specific seccomp profile:
   `fulllease_linux.go` references `fullruntime.AdoptionRootRefused`, which
   only IG builds with the rule have, so an older IG pin does not compile.
   `go.mod` pins the kubescape/inspektor-gadget#47 merge commit (after #56), and the
-  compiled-in product image digest is that commit's product pin. Without the rule,
+  product image is built from that commit. Without the rule,
   an init that chroots
   between the last lease check and adoption makes IG record the chrooted
   root, and every Strict path rule is then judged against attacker-chosen
@@ -4527,6 +4574,134 @@ A revision update of a bound container does not re-check the lease, so the
 policy's later revisions keep publishing to that binding, and its passes
 outside the anchored root stay reported as uncertain in `ExecRootMismatch`. In
 Strict the barrier denies these calls.
+
+### Exec own-limit and account-leak reports
+
+Each exec binding has its own per-container TASK and WORK share (QUOTA). When a
+binding is at a full share now (IG reports the refusal as active within a 60 s
+window), the policy reports it per the binding's committed exec class, not the
+policy's own mode: a plan where every policy is Audit runs the exec unchecked, so
+that binding is **Ready `False`** with reason `ExecTaskLimit` or `ExecWorkLimit`
+and the message "new processes and threads run without being checked"; a plan
+with any Strict policy refuses the exec (fail closed), so the binding stays
+**Ready `True`** and reports the full share in the existing `Degraded` condition
+with the same reason (added to the reason list when `Degraded` is already
+`True` for another cause, for example `VerdictsSuppressed,ExecTaskLimit`). An
+Audit binding with a TASK refusal stays **Ready `False`** with `ExecTaskLimit`
+past the 60 s window while tasks whose exec checks could not be verified (started
+over the share or by a runtime exec) still run (IG `SharedBindingStatus.OverLimitHeld`, also
+when the refusal count is unreadable; carried as `ExecLimitLeak.OverLimitHeld`).
+The message then starts with "N tasks still running whose exec checks could not be
+verified (each thread counts)" (`OverLimitRunning`, summed over the held
+bindings), or "tasks still running whose exec checks could not be verified
+(count unknown)" when IG could not count them (`OverLimitKnown` false); an
+unknown count is never shown as 0, and with some counts unknown it reads "at
+least N tasks still running whose exec checks could not be verified (each
+thread counts; count unknown on M binding(s))". The count comes before the
+container names, so the 512-character message bound never cuts it, also with
+the longest names. N counts tasks, not processes:
+IG counts each thread of the container's cgroup once, so one process with 3
+such threads counts 3, and it also counts the tasks it cannot attribute to a
+check, for example a task that moved into the cgroup from another bound
+container. The hold clears, and Ready returns to `True`, only on an IG poll
+that reads all three at once: the count is 0, the refusal count is readable,
+and its 60 s window has run out. A 0 count with an unreadable refusal count,
+or inside the window, keeps the hold. Strict
+is unchanged: IG holds no Strict binding. A Strict process refused at its container's own limit stays refused
+until it exits, and its later refusals keep the reason active, also after the
+share has emptied (the use can then read "0 of 32"). The text names the lead container (namespace/pod/container)
+and its current use and share ("90 of 128" — the use may be below the share
+during the window); with several bindings at the limit, the use is labelled as
+the lead's ("ns/p/c uses 90 of 128, and N more"). When the TASK share is full and
+some of the used slots are exited processes the container's own parent did not
+reap, the text adds "N of the used slots belong to exited processes that the
+container's own parent did not reap", or with several bindings "N used slots
+across these M bindings belong to ...", the total across them.
+The count includes exited processes past the binding's share of the kernel's
+exit records: the kernel cannot return their slots at exit, so they keep them
+until their parent reaps them. IG counts them on every 5 s leak tick
+(`SharedBindingStatus.Unreaped`, and the node's held accounts below) and keeps
+the leak check due while any are held.
+When IG cannot read the refusal count (the scope's anchor is unreadable), no new
+own-limit is asserted: only the existing root-anchor text is reported, except
+that an Audit binding already held past its TASK limit keeps `ExecTaskLimit`
+and its count (the hold is not cleared by an unreadable refusal count). A policy
+with no binding at a limit is unaffected: a healthy neighbour stays Ready.
+
+The kernel returns a dead process's TASK slot at its exit, so a container's
+share does not fill while node-agent is paused or starved (a container forking
+190 processes a second sees no refused fork while node-agent is stopped for
+3 s). The node-agent reaper remains the recovery path for the slots the kernel
+could not return at once. The reaper records a heartbeat, and IG checks it at
+each refusal: a refusal made while the reaper had not run for 200 ms is counted
+as stalled, also when all of node-agent was stopped and is counted only once it
+resumes. A binding with such refusals within the 60 s window is never reported
+as its own limit, because the stall may be the cause: reason
+`ExecReaperStalled`, with "N exec binding(s) refused new processes while the
+node agent's exec slot reaper was stalled on <container>: the stall may be the
+cause, so this is not reported as the container's own limit". When an Audit
+binding of the policy is held past its TASK limit (the stalled one or another),
+the Audit message starts with its count, before that text, in the same three forms as
+for `ExecTaskLimit` ("N tasks still running whose exec checks could not be
+verified (each thread counts)", "... (count unknown)" or "at least N ...").
+The
+classes are as for an own limit: Strict stays **Ready `True`** with it in
+`Degraded`, and Audit is **Ready `False`**. The reason reports refusals within
+the last 60 s, not an ongoing block: the reaper may have resumed since, and the
+kernel returns slots during a stall too. The Strict message says so ("refusals
+within the last 60 s; the reaper may have resumed since, and a process refused
+then stays refused until it exits"). Known limit: while the reaper is
+stalled, every refusal is counted as stalled, also one whose share was really
+full of live processes: such a binding is reported as `ExecReaperStalled`, not
+as `ExecTaskLimit`, until 60 s after its last stalled refusal.
+
+A binding whose account leak check found a TASK or WORK charge with no live owner
+is **Ready `False`** (reason `ExecSlotLeak`) in both classes, with "N exec
+account charge(s) have no live owner on <container>"; a due check that could not
+read reports the same reason with "could not be checked on <container>". IG
+also reports a check that could not read once three polls in a row cannot count
+the exited processes that keep their slots (above); one failed read keeps the
+last count, and an unknown count is never shown as 0. This applies also to a
+shared image without the class-change capability, where the account leak check
+does not run otherwise: such an image reaches `ExecSlotLeak` only this way. A leak
+wins over a full share. These reasons
+set only the Ready and the Degraded condition; the fence, the start gate and a
+protection fault already decide Ready before them and are never masked.
+
+At the node, QUOTA (a container's own share is full or contended) and
+UNSUPPORTED (a fork IG does not support) refusals are taken out of the
+fail-closed rate, so like a task
+without birth lineage they make the node **Degraded, never NotReady**, for the
+60 s window. The node QUOTA count and the binding counts are read in
+different polls, so the count never carries a stall claim: it is reported as
+"N in 60s" with one of two reasons. It is `ExecOwnLimit` only when the
+attribution is certain: no live binding is stalled, no earlier stall is held
+(below), and every live binding's refusal counts are readable. Otherwise it is
+the neutral `ExecShareRefusals` ("not attributed: a container's own limit or an
+exec slot reaper stall"). While a live binding reports refusals made with the
+reaper stalled, the node also reports `ExecReaperStalled`; that line names
+those bindings and says nothing about the count. An earlier stall is held
+from the moment a status read finds that a binding instance reported stalled
+went, turned unreadable, cleared its own 60 s flag or was replaced by a
+restarted container of the same name (instances are told apart by their
+scope, not their name), or that a binding's stalled refusal count rose since
+the previous read (or is nonzero on an instance not read before), also while
+its stall flag, which IG reports from a cache apart from the counts, is
+still clear. It is also held from every binding's departure: once its
+route is removed its final counts cannot be read, and a read before the
+removal can miss a later refusal. Known cost: after any container with an exec
+binding goes, `ExecOwnLimit` stays off for up to one 60 s window, and the count
+is `ExecShareRefusals`. It ends when the node's QUOTA window, as of its last sample,
+starts after that moment, or when a sample taken at or after it holds no QUOTA
+refusal; an older empty sample does not end it. Without a sample, it is kept.
+The node keeps one stalled count per live binding instance and drops it when
+the binding goes. The node also reports every held account (IG
+`NodeEnforcer.HeldLeaks`) as Degraded, a gone container's withdrawn route
+included: a charge with no live owner or an unreadable check is `ExecSlotLeak`,
+while exited-but-unreaped slots are reported apart under `ExecTaskLimit` (not a
+leak). The container is named while its binding is live and the name is
+remembered until the slot is recycled, otherwise the line names the slot; a
+failed read of the held accounts keeps the known names and says so.
 
 [Exec root contract: kernel e2e](sandbox-policy-kernel-e2e.md) runs these
 cases on real CRI pods on a disposable guest.

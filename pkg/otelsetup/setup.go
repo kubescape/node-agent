@@ -2,7 +2,8 @@
 // github.com/kubescape/go-logger/otelsetup. It delegates provider
 // initialisation to the shared package and adds the node-agent-specific
 // slow-evaluation threshold, named accessors, and structured alert log
-// emission.
+// emission. Those accessors live in package otelapi, which imports only the
+// OTel API; this package re-exports them.
 package otelsetup
 
 import (
@@ -13,15 +14,14 @@ import (
 	"net/http"
 	"os"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	gotelsetup "github.com/kubescape/go-logger/otelsetup"
+	"github.com/kubescape/node-agent/pkg/otelsetup/otelapi"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
 	promexporter "go.opentelemetry.io/otel/exporters/prometheus"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/metric"
@@ -35,30 +35,41 @@ import (
 // module need not import go-logger/otelsetup directly.
 type ProviderConfig = gotelsetup.ProviderConfig
 
-// slowEvalThresholdNs is the configured slow-evaluation threshold in
-// nanoseconds. Set inside InitProviders from OTEL_SLOW_EVAL_THRESHOLD_MS
-// (default 5ms) and read by callers via SlowEvalThreshold().
-var slowEvalThresholdNs atomic.Int64
-
 // SlowEvalThreshold returns the threshold above which rule evaluations should
-// emit a trace span.
+// emit a trace span. It forwards to otelapi.SlowEvalThreshold.
 func SlowEvalThreshold() time.Duration {
-	return time.Duration(slowEvalThresholdNs.Load())
+	return otelapi.SlowEvalThreshold()
 }
 
-// Tracer returns the global node-agent Tracer.
+// Tracer returns the global node-agent Tracer. It forwards to otelapi.Tracer.
 func Tracer() trace.Tracer {
-	return otel.GetTracerProvider().Tracer("node-agent")
+	return otelapi.Tracer()
 }
 
-// Logger returns the global node-agent Logger.
+// Logger returns the global node-agent Logger. It forwards to otelapi.Logger.
 func Logger() otellog.Logger {
-	return otel.GetLoggerProvider().Logger("node-agent")
+	return otelapi.Logger()
 }
 
-// Meter returns the global node-agent Meter.
+// Meter returns the global node-agent Meter. It forwards to otelapi.Meter.
 func Meter() metric.Meter {
-	return otel.GetMeterProvider().Meter("node-agent")
+	return otelapi.Meter()
+}
+
+// AlertLogAttrs is otelapi.AlertLogAttrs.
+type AlertLogAttrs = otelapi.AlertLogAttrs
+
+// EmitAlertLogRecord forwards to otelapi.EmitAlertLogRecord.
+func EmitAlertLogRecord(ctx context.Context, attrs AlertLogAttrs) {
+	otelapi.EmitAlertLogRecord(ctx, attrs)
+}
+
+// ProfileLifecycleTracker is otelapi.ProfileLifecycleTracker.
+type ProfileLifecycleTracker = otelapi.ProfileLifecycleTracker
+
+// NewProfileLifecycleTracker forwards to otelapi.NewProfileLifecycleTracker.
+func NewProfileLifecycleTracker() *ProfileLifecycleTracker {
+	return otelapi.NewProfileLifecycleTracker()
 }
 
 // InitProviders initialises OTEL providers via the shared go-logger package
@@ -72,7 +83,7 @@ func InitProviders(ctx context.Context, cfg ProviderConfig) (shutdown func(conte
 			thresholdMs = parsed
 		}
 	}
-	slowEvalThresholdNs.Store(thresholdMs * int64(time.Millisecond))
+	otelapi.SetSlowEvalThreshold(time.Duration(thresholdMs) * time.Millisecond)
 
 	baseShutdown, err := gotelsetup.InitProviders(ctx, cfg)
 	if err != nil {
@@ -150,45 +161,4 @@ func initPrometheusMeterProvider(cfg ProviderConfig) (func(context.Context) erro
 	return func(ctx context.Context) error {
 		return errors.Join(srv.Shutdown(ctx), mp.Shutdown(ctx))
 	}, nil
-}
-
-// AlertLogAttrs is the structured attribute payload for EmitAlertLogRecord.
-// MalwareSignature is optional — leave empty for non-malware alerts.
-type AlertLogAttrs struct {
-	RuleID           string
-	AlertType        string
-	ContainerID      string
-	ContainerName    string
-	Namespace        string
-	PodName          string
-	Image            string
-	EventType        string
-	MalwareSignature string
-}
-
-// EmitAlertLogRecord emits a structured "SecurityAlert" log record carrying
-// all alert dimensions as record attributes so the back-office can
-// index/filter without parsing the body.
-func EmitAlertLogRecord(ctx context.Context, attrs AlertLogAttrs) {
-	var r otellog.Record
-	now := time.Now()
-	r.SetTimestamp(now)
-	r.SetObservedTimestamp(now)
-	r.SetBody(attribute.StringValue("SecurityAlert"))
-	r.SetSeverity(otellog.SeverityWarn1)
-	r.SetSeverityText("WARN")
-	r.AddAttributes(
-		attribute.String("rule_id", attrs.RuleID),
-		attribute.String("alert_type", attrs.AlertType),
-		attribute.String("container.id", attrs.ContainerID),
-		attribute.String("container_name", attrs.ContainerName),
-		attribute.String("namespace", attrs.Namespace),
-		attribute.String("pod_name", attrs.PodName),
-		attribute.String("image", attrs.Image),
-		attribute.String("event_type", attrs.EventType),
-	)
-	if attrs.MalwareSignature != "" {
-		r.AddAttributes(attribute.String("malware.signature", attrs.MalwareSignature))
-	}
-	Logger().Emit(ctx, r)
 }

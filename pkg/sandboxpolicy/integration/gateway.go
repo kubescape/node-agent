@@ -15,6 +15,8 @@ import (
 	securejoin "github.com/cyphar/filepath-securejoin"
 	containercollection "github.com/inspektor-gadget/inspektor-gadget/pkg/container-collection"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/utils/host"
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/dnscache"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy/httpgateway"
@@ -32,8 +34,12 @@ type GatewayOptions struct {
 	Enabled bool
 	// ListenPort and HealthPort are the gateway's listeners on the node address.
 	ListenPort, HealthPort int
+	// HandoffPort and HandoffHealthPort are the second pair of the blue/green upgrade (0: off, one shared pair).
+	HandoffPort, HandoffHealthPort int
 	// LookupSocket is the path of the workload lookup socket.
 	LookupSocket string
+	// ActivePortFile is where the handoff publishes the listener port in use ("": no handoff).
+	ActivePortFile string
 	// ProcessorGID may read the conns and bindings pins and use the lookup socket (0: root only).
 	ProcessorGID int
 	// TrustNamespace holds the rotation ConfigMap ("": the agent's namespace).
@@ -52,6 +58,12 @@ type GatewayOptions struct {
 	// NetNSUpstream keeps a link per bound pod IP in NetNSLinkDir naming the pod's network namespace, for the gateway's upstream connections.
 	NetNSUpstream bool
 	NetNSLinkDir  string
+	// NetNSConnectorContainer runs the netns connector in node-agent's own pod; with NetNSUpstream
+	// its cgroup gets the guard, and the gateway counts as down while it has none.
+	NetNSConnectorContainer string
+	// SeccompProfilesDir is the kubelet's seccomp directory; with NetNSUpstream the gateway pod's
+	// native-only profiles are written there.
+	SeccompProfilesDir string
 }
 
 // namedNetNSDir is where the runtimes keep named network namespaces, as the host and the gateway see it.
@@ -228,7 +240,11 @@ var (
 // has to outlive node-agent. A start that fails is retried with backoff until
 // it succeeds or ctx ends; Close waits for the retries to stop.
 func (s *Service) startGateway(ctx context.Context) {
-	root := RestartPinRoot()
+	pinRoot, removePins := RestartPinRoot, httpgateway.Remove
+	if s.gatewayPins != nil {
+		pinRoot, removePins = s.gatewayPins.root, s.gatewayPins.remove
+	}
+	root := pinRoot()
 	if o := s.options.Gateway; (!o.Enabled || !o.NetNSUpstream) && filepath.IsAbs(o.NetNSLinkDir) && filepath.Clean(o.NetNSLinkDir) == o.NetNSLinkDir && o.NetNSLinkDir != "/" {
 		// Mounts an earlier run left would pin namespaces of pods long gone.
 		if err := httpgateway.RemoveNetNSLinks(httpgateway.SystemNetNS{}, o.NetNSLinkDir); err != nil {
@@ -236,11 +252,16 @@ func (s *Service) startGateway(ctx context.Context) {
 		}
 	}
 	if !s.options.Gateway.Enabled {
-		if root != "" {
-			if err := httpgateway.Remove(filepath.Join(root, gatewayPinDir)); err != nil {
-				s.report(fmt.Errorf("sandbox gateway redirect is off; removing its pins: %w", err))
-			}
+		if root == "" {
+			// No host bpffs to see: pins an earlier run left may still redirect to the port the file names.
+			return
 		}
+		if err := removePins(filepath.Join(root, gatewayPinDir)); err != nil {
+			// The redirect may still run on the port the file names: it stays.
+			s.report(fmt.Errorf("sandbox gateway redirect is off; removing its pins: %w", err))
+			return
+		}
+		s.removeActivePortRetrying(ctx)
 		return
 	}
 	if root == "" {
@@ -315,14 +336,27 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	s.gatewayMeshPods.Store(mesh)
 	var links *httpgateway.NetNSLinks
 	if o.NetNSUpstream {
+		// The gateway pod's containers start only once these exist.
+		if o.SeccompProfilesDir == "" {
+			stopWatch()
+			return errors.New("the kubelet's seccomp directory is not known")
+		}
+		if err := httpgateway.WriteSeccompProfiles(o.SeccompProfilesDir); err != nil {
+			stopWatch()
+			return err
+		}
 		if links, err = newNetNSLinks(o.NetNSLinkDir); err != nil {
 			stopWatch()
 			return err
 		}
 	}
-	// The gateway pod holds no capability to set it: queued connections move to the next Envoy on an upgrade.
-	if err := httpgateway.SetNetNSSysctl(filepath.Join(host.HostProcFs, "1", "ns", "net"), filepath.Join(host.HostProcFs, migrateReqSysctl), "1"); err != nil {
-		s.report(fmt.Errorf("sandbox gateway: net.ipv4.tcp_migrate_req=1 not set on the node (Linux 5.14 or later), so gateway upgrades reset queued connections: %w", err))
+	handoff := s.handoff()
+	// Without the handoff both gateway pods share the port: queued connections must move to the next Envoy on an
+	// upgrade, and the gateway pod holds no capability to set it.
+	if !handoff.Enabled() {
+		if err := httpgateway.SetNetNSSysctl(filepath.Join(host.HostProcFs, "1", "ns", "net"), filepath.Join(host.HostProcFs, migrateReqSysctl), "1"); err != nil {
+			s.report(fmt.Errorf("sandbox gateway: net.ipv4.tcp_migrate_req=1 not set on the node (Linux 5.14 or later), so gateway upgrades reset queued connections: %w", err))
+		}
 	}
 	manager, err := httpgateway.StartManager(ctx, httpgateway.ManagerOptions{
 		PinDir:       filepath.Join(root, gatewayPinDir),
@@ -331,11 +365,16 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 		Gateway:      netip.AddrPortFrom(addr, uint16(o.ListenPort)),
 		Gateway6:     addr6,
 		HealthURL:    "http://" + netip.AddrPortFrom(addr, uint16(o.HealthPort)).String(),
+		Handoff:      handoff,
+		OnHandoff: func(from, to uint16, started time.Time) {
+			logger.L().Info("sandbox gateway handoff: the redirect moved to the new gateway pod", helpers.Int("from", int(from)), helpers.Int("to", int(to)), helpers.String("podStartedAt", started.Format(time.RFC3339)))
+		},
 		Gate:         o.Gate,
 		LookupSocket: o.LookupSocket,
 		ProcessorGID: o.ProcessorGID,
 		Pods:         func(ctx context.Context) ([]httpgateway.Pod, error) { return s.gatewayPods(ctx, proxy) },
 		Proxy:        proxy.spec,
+		HostNetNS:    filepath.Join(host.HostProcFs, "1", "ns", "net"),
 		Skips:        s.meshProxyCgroups,
 		Rotation: func(ctx context.Context) (httpgateway.Rotation, error) {
 			return httpgateway.ReadRotation(ctx, s.options.Kubernetes, trust)
@@ -352,7 +391,78 @@ func (s *Service) tryStartGateway(ctx context.Context, root string) error {
 	}
 	s.gateway.Store(manager)
 	context.AfterFunc(ctx, stopWatch) // the caches live as long as the service
+	if !handoff.Enabled() && !manager.Returning() {
+		// Only now does cfg hold the shared port. While the redirect returns from the other pair the manager
+		// publishes the port itself.
+		s.removeActivePortRetrying(ctx)
+	}
 	return nil
+}
+
+// removeActivePortRetrying removes the active port, retrying a failed removal until it succeeds or ctx ends.
+func (s *Service) removeActivePortRetrying(ctx context.Context) {
+	err := s.removeActivePort()
+	if err == nil {
+		return
+	}
+	s.gatewayWG.Add(1)
+	go func() {
+		defer s.gatewayWG.Done()
+		for wait := gatewayRetryFirst; ; wait = min(2*wait, gatewayRetryMax) {
+			s.report(fmt.Errorf("%w; retrying in %s", err, wait))
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			if err = s.removeActivePort(); err == nil {
+				return
+			}
+		}
+	}()
+}
+
+// removeActivePort removes the active port an earlier run with the handoff wrote: gateway pods that read it would
+// wait for a handoff nobody runs.
+func (s *Service) removeActivePort() error {
+	o := s.options.Gateway
+	f := o.ActivePortFile
+	if f == "" || filepath.Clean(f) == filepath.Clean(o.LookupSocket) {
+		return nil // never the lookup socket (the configuration refuses that path)
+	}
+	if err := httpgateway.RemoveActivePort(f); err != nil {
+		return fmt.Errorf("sandbox gateway handoff is off; removing %s: %w", f, err)
+	}
+	return nil
+}
+
+// handoff is the blue/green upgrade the options configure. Pair A and the active port file are always set, so a start
+// with the handoff off can return the redirect from pair B; B is zero when it is off.
+func (s *Service) handoff() httpgateway.Handoff {
+	o := s.options.Gateway
+	if o.ActivePortFile == "" {
+		return httpgateway.Handoff{}
+	}
+	h := httpgateway.Handoff{
+		A:          httpgateway.PortPair{Listener: uint16(o.ListenPort), Health: uint16(o.HealthPort)},
+		ActiveFile: o.ActivePortFile,
+		// The default directory is node-agent's alone (no gateway socket in it); another one is checked, not changed.
+		OwnDir: filepath.Dir(o.ActivePortFile) == gatewayHandoffDir,
+	}
+	if o.HandoffPort != 0 || o.HandoffHealthPort != 0 {
+		h.B = httpgateway.PortPair{Listener: uint16(o.HandoffPort), Health: uint16(o.HandoffHealthPort)}
+	}
+	return h
+}
+
+// gatewayHandoffDir is node-agent's own directory for the active port (the default and the chart's). No gateway pod
+// keeps sockets there, unlike /run/kubescape-sandbox, which the shared-port gateway uses for its own.
+const gatewayHandoffDir = "/run/kubescape-sandbox-handoff"
+
+// gatewayPins resolves and removes the redirect's pin directory; tests replace both.
+type gatewayPins struct {
+	root   func() string
+	remove func(string) error
 }
 
 // newNetNSLinks reads the named namespaces through the host root and never links the node's own namespace.

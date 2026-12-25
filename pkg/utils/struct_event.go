@@ -73,7 +73,11 @@ type StructEvent struct {
 	Request              *http.Request           `json:"request,omitempty" yaml:"request,omitempty"`
 	// RuleOnly mirrors DatasourceEvent.RuleOnly for synthetic events (rule
 	// library tests build dnsQuery events with it). Not serialized.
-	RuleOnly    bool           `json:"-" yaml:"-"`
+	RuleOnly bool `json:"-" yaml:"-"`
+	// NativePaths marks an event whose paths are absolute native paths of a
+	// non-Linux host: the path getters return them as they are, without
+	// NormalizePath.
+	NativePaths bool           `json:"nativePaths,omitempty" yaml:"nativePaths,omitempty"`
 	Response    *http.Response `json:"response,omitempty" yaml:"response,omitempty"`
 	Signal      uint32         `json:"signal,omitempty" yaml:"signal,omitempty"`
 	SockFd      uint32         `json:"sockFd,omitempty" yaml:"sockFd,omitempty"`
@@ -263,15 +267,15 @@ func (e *StructEvent) GetEventType() EventType {
 }
 
 func (e *StructEvent) GetExePath() string {
-	return NormalizePath(e.ExePath)
+	return e.normalizePath(e.ExePath)
 }
 
 func (e *StructEvent) GetFile() string {
-	return NormalizePath(e.File)
+	return e.normalizePath(e.File)
 }
 
 func (e *StructEvent) GetParentExePath() string {
-	return NormalizePath(e.ParentExePath)
+	return e.normalizePath(e.ParentExePath)
 }
 
 func (e *StructEvent) GetExitCode() uint32 {
@@ -291,7 +295,7 @@ func (e *StructEvent) GetFlagsRaw() uint32 {
 }
 
 func (e *StructEvent) GetFullPath() string {
-	return NormalizePath(e.FullPath)
+	return e.normalizePath(e.FullPath)
 }
 
 func (e *StructEvent) GetGid() *uint32 {
@@ -335,7 +339,7 @@ func (e *StructEvent) GetNamespace() string {
 }
 
 func (e *StructEvent) GetNewPath() string {
-	return NormalizePath(e.NewPath)
+	return e.normalizePath(e.NewPath)
 }
 
 func (e *StructEvent) GetNumAnswers() int {
@@ -343,7 +347,7 @@ func (e *StructEvent) GetNumAnswers() int {
 }
 
 func (e *StructEvent) GetOldPath() string {
-	return NormalizePath(e.OldPath)
+	return e.normalizePath(e.OldPath)
 }
 
 func (e *StructEvent) GetNsPID() uint32 {
@@ -371,7 +375,7 @@ func (e *StructEvent) GetPath() string {
 	if e.FullPathTracing {
 		return e.GetFullPath()
 	}
-	return NormalizePath(e.Path)
+	return e.normalizePath(e.Path)
 }
 
 func (e *StructEvent) GetPcomm() string {
@@ -546,4 +550,12 @@ func (e *StructEvent) SetExtra(extra any) {
 
 func (e *StructEvent) SetResponse(response *http.Response) {
 	e.Response = response
+}
+
+// normalizePath applies NormalizePath unless the event carries native paths.
+func (e *StructEvent) normalizePath(p string) string {
+	if e.NativePaths {
+		return p
+	}
+	return NormalizePath(p)
 }

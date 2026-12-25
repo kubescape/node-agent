@@ -3,6 +3,8 @@ package exporters
 import (
 	"os"
 
+	"github.com/kubescape/node-agent/pkg/exporters/exporterconfig"
+
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/node-agent/pkg/hostfimsensor"
 	"github.com/kubescape/node-agent/pkg/malwaremanager"
@@ -13,15 +15,8 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 )
 
-type ExportersConfig struct {
-	StdoutExporter           *bool               `mapstructure:"stdoutExporter"`
-	HTTPExporterConfig       *HTTPExporterConfig `mapstructure:"httpExporterConfig"`
-	SyslogExporter           string              `mapstructure:"syslogExporterURL"`
-	CsvRuleExporterPath      string              `mapstructure:"CsvRuleExporterPath"`
-	CsvMalwareExporterPath   string              `mapstructure:"CsvMalwareExporterPath"`
-	CsvFimExporterPath       string              `mapstructure:"CsvFimExporterPath"`
-	AlertManagerExporterUrls []string            `mapstructure:"alertManagerExporterUrls"`
-}
+// ExportersConfig is exporterconfig.ExportersConfig.
+type ExportersConfig = exporterconfig.ExportersConfig
 
 // This file will contain the single point of contact for all exporters,
 // it will be used by the engine to send alerts to all exporters.
@@ -33,10 +28,13 @@ type ExporterBus struct {
 // InitExporters initializes all exporters.
 func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName string, cloudMetadata *armotypes.CloudMetadata, clusterUID string, alertSourcePlatform armotypes.AlertSourcePlatform, metrics metricsmanager.MetricsManager) *ExporterBus {
 	var exporters []Exporter
+	alertManagerRefused := false
 	for _, url := range exportersConfig.AlertManagerExporterUrls {
 		alertMan := InitAlertManagerExporter(url)
 		if alertMan != nil {
 			exporters = append(exporters, alertMan)
+		} else {
+			alertManagerRefused = true
 		}
 	}
 	stdoutExp := InitStdoutExporter(exportersConfig.StdoutExporter, cloudMetadata)
@@ -51,10 +49,17 @@ func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName
 	if csvExp != nil {
 		exporters = append(exporters, csvExp)
 	}
-	if exportersConfig.HTTPExporterConfig == nil {
+	// LoadConfig always sets HTTPExporterConfig, because it has default bulk
+	// values, so an empty URL also means that no endpoint is configured.
+	if exportersConfig.HTTPExporterConfig == nil || exportersConfig.HTTPExporterConfig.URL == "" {
 		if httpURL := os.Getenv("HTTP_ENDPOINT_URL"); httpURL != "" {
-			exportersConfig.HTTPExporterConfig = &HTTPExporterConfig{}
-			exportersConfig.HTTPExporterConfig.URL = httpURL
+			// Copy it: the caller's configuration is shared with other senders.
+			httpConfig := HTTPExporterConfig{}
+			if exportersConfig.HTTPExporterConfig != nil {
+				httpConfig = *exportersConfig.HTTPExporterConfig
+			}
+			httpConfig.URL = httpURL
+			exportersConfig.HTTPExporterConfig = &httpConfig
 		}
 	}
 	if exportersConfig.HTTPExporterConfig != nil {
@@ -66,10 +71,16 @@ func InitExporters(exportersConfig ExportersConfig, clusterName string, nodeName
 		}
 	}
 
-	if len(exporters) == 0 {
+	switch {
+	case len(exporters) > 0:
+		logger.L().Info("exporters initialized")
+	case alertManagerRefused:
+		// Runtime detection and FIM have a bus each. A wrong address in one of them
+		// must not end the process, and with it the monitoring of the other.
+		logger.L().Error("InitExporters - no usable exporter, the alerts of this configuration are not sent")
+	default:
 		logger.L().Fatal("InitExporters - no exporters were initialized")
 	}
-	logger.L().Info("exporters initialized")
 
 	return &ExporterBus{exporters: exporters}
 }

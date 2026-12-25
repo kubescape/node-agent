@@ -109,6 +109,35 @@ either against the side map would be meaningless rather than merely imprecise.
 `pendingExit.StartTimeNs` in particular is **not a process start time** at all; it
 is the exit event's timestamp.
 
+**Outside Linux** there is no `/proc` start time and no `CLOCK_BOOTTIME`. The
+creation time the operating system records for a process there is a wall-clock
+value, so `readBootTimeNs` stamps the arrival with the wall clock, in nanoseconds
+since the Unix epoch. A caller that feeds a start time with a scan event
+(`ProcessEvent.StartTimeNs` on a `ProcfsEvent`) must supply the process creation
+time in that unit. Both sides are then in one clock domain again, and the rule
+above still holds: the two wall-clock fields of `pendingExit` are not used. Zero
+still means unknown and switches this layer off, so the clock reports it only in
+the case below.
+
+A wall clock can be set backward, and that breaks the comparison in both
+directions: a live successor can look older than the exit (the guard deletes it,
+as it would without the guard), and a process created before the step can look
+newer than its own exit (the guard would keep a dead node, the harmful
+direction). The clock therefore checks every read against the previous one
+(`wallClock`), and once it has seen the wall clock go backward it reports zero
+from then on, so exits are deleted unconditionally. Two things count as going
+backward: the wall clock reads earlier than at the previous read, by any amount,
+or it advanced less than the monotonic clock by more than 50 ms plus one
+thousandth of the time since the previous read (the allowance for slewing, which
+never makes a wall clock go backward). A forward step keeps the order of creation
+and exit and changes nothing. Not detected: a step smaller than that tolerance
+that is taken between two reads further apart than the step.
+
+`GetProcessBootTimeNs` returns whatever start time the side map holds. Outside
+Linux that is the Unix-epoch value the caller supplied, not nanoseconds since
+boot. A consumer that needs a boot-relative identity (the network stream process
+reference) must not be wired to it there.
+
 Two populations are deliberately **not** covered:
 
 - **Nodes with no recorded start time.** There is nothing to compare, so the guard

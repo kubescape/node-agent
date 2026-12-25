@@ -1,6 +1,7 @@
 package igbackend
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,7 +12,7 @@ import (
 	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
-	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/runtime"
+	execruntime "github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullruntime"
 	"github.com/kubescape/node-agent/pkg/sandboxpolicy"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -71,6 +72,10 @@ type fullRecord struct {
 type fullCommitted struct {
 	policies []types.UID
 	instance FullInstance
+	// audit: the committed plan is Audit only (its exec class on the route).
+	// The own-limit of an Audit-class binding is Ready=False, a Strict-class
+	// one is Degraded (ExecRootStatus reads this without r.mu).
+	audit bool
 }
 
 func planPolicies(plan sandboxpolicy.Plan) []types.UID {
@@ -85,6 +90,7 @@ func planPolicies(plan sandboxpolicy.Plan) []types.UID {
 // anchor (the shared engine).
 type fullRootReporter interface {
 	RootStatus() (mismatches uint64, anchored bool)
+	ExecLimitLeak() sandboxpolicy.ExecLimitLeak
 }
 
 // ExecRootStatus reports the root anchor state of uid's committed bindings
@@ -96,6 +102,11 @@ func (b *FullBackend) ExecRootStatus(uid types.UID) (sandboxpolicy.ExecRootRepor
 		records = append(records, r)
 	}
 	b.mu.Unlock()
+	// Stable order so the own-limit lead container is deterministic (the map
+	// order is not). binding is immutable, so this needs no lock.
+	slices.SortFunc(records, func(a, b *fullRecord) int {
+		return cmp.Compare(bindingDisplayName(a.binding), bindingDisplayName(b.binding))
+	})
 	var report sandboxpolicy.ExecRootReport
 	for _, r := range records {
 		c := r.committed.Load()
@@ -112,8 +123,60 @@ func (b *FullBackend) ExecRootStatus(uid types.UID) (sandboxpolicy.ExecRootRepor
 		if !anchored {
 			report.Unanchored++
 		}
+		ll := reporter.ExecLimitLeak()
+		name := bindingDisplayName(r.binding)
+		if ll.Stalled && (ll.TaskLimited || ll.WorkLimited) {
+			// Refused while the node reaper was stalled: the stall may be the
+			// cause, so never reported as the container's own limit.
+			agg := &report.StalledStrict
+			if c.audit {
+				agg = &report.StalledAudit
+			}
+			agg.Add(ll.TaskUsed, ll.TaskLimit, 0, name)
+			// A held count stays reported under the stall reason.
+			agg.AddHeld(ll)
+			ll.TaskLimited, ll.WorkLimited = false, false
+		}
+		if ll.TaskLimited {
+			agg := &report.TaskStrict
+			if c.audit {
+				agg = &report.TaskAudit
+			}
+			agg.Add(ll.TaskUsed, ll.TaskLimit, ll.Unreaped, name)
+			agg.AddHeld(ll)
+		}
+		if ll.WorkLimited {
+			agg := &report.WorkStrict
+			if c.audit {
+				agg = &report.WorkAudit
+			}
+			agg.Add(ll.WorkUsed, ll.WorkLimit, 0, name)
+		}
+		if ll.SuspectedLeaks > 0 {
+			report.SuspectedCharges += ll.SuspectedLeaks
+			report.SuspectedLeak.Add(0, 0, 0, name)
+		}
+		if ll.LeakUnreadable {
+			report.UnreadableLeak.Add(0, 0, 0, name)
+		}
 	}
 	return report, report.Bindings > 0
+}
+
+// bindingDisplayName names a binding's container for a status message:
+// namespace/pod/container when known, else the runtime container reference,
+// else "" (a host binding has empty Kubernetes names).
+func bindingDisplayName(b sandboxpolicy.Binding) string {
+	if b.ContainerName != "" {
+		if b.Namespace != "" {
+			return b.Namespace + "/" + b.PodName + "/" + b.ContainerName
+		}
+		return b.PodName + "/" + b.ContainerName
+	}
+	if b.ContainerID != "" {
+		return b.Runtime + "://" + b.ContainerID
+	}
+	return ""
 }
 
 // FullBackendMaxBindings includes owners awaiting cleanup.
@@ -799,7 +862,7 @@ func (b *FullBackend) publication(r *fullRecord, p fullruntime.PublicationResult
 			return errors.Join(err, r.settleCatalog(true))
 		}
 		r.revision, r.committedAudit = r.pendingRevision, r.pendingAudit
-		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance})
+		r.committed.Store(&fullCommitted{policies: r.pendingPolicies, instance: r.instance, audit: r.pendingAudit})
 	}
 	if r.instance.PendingGeneration() == 0 {
 		if !p.Committed {

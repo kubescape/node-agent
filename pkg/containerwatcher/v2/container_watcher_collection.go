@@ -20,12 +20,22 @@ import (
 	"github.com/kubescape/node-agent/pkg/utils"
 )
 
-// StartContainerCollection starts the container collection
-func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error {
-	// This is needed when not running as gadget.
-	// https://github.com/inspektor-gadget/inspektor-gadget/blob/9a797dc046f8bc1f45e85f15db7e99dd4e5cb6e5/cmd/ig/containers/containers.go#L45-L46
+// prepareHostFilesystems mounts bpffs, debugfs and tracefs when they are not
+// mounted. This is needed when not running as gadget.
+// https://github.com/inspektor-gadget/inspektor-gadget/blob/9a797dc046f8bc1f45e85f15db7e99dd4e5cb6e5/cmd/ig/containers/containers.go#L45-L46
+func prepareHostFilesystems() error {
 	if err := host.Init(host.Config{AutoMountFilesystems: true}); err != nil {
 		return fmt.Errorf("initializing host package: %w", err)
+	}
+	return nil
+}
+
+// StartContainerCollection starts the container collection
+func (cw *ContainerWatcher) StartContainerCollection(ctx context.Context) error {
+	// Start has already done this; it is kept for a caller that starts the
+	// collection alone, and does nothing the second time.
+	if err := prepareHostFilesystems(); err != nil {
+		return err
 	}
 
 	// Start the container collection

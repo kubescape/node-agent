@@ -21,13 +21,13 @@ const maxRedirects = 10
 // read from that file as a bearer token, and redirects from https to any other
 // scheme are refused so the token cannot leave over plaintext.
 func NewHTTPClient(cfg *HTTPExporterConfig, fallbackTimeout time.Duration) (*http.Client, error) {
-	return newHTTPClient(cfg, fallbackTimeout, nil)
+	return NewHTTPClientWithTransport(cfg, fallbackTimeout, nil)
 }
 
-// newHTTPClient is NewHTTPClient with the base RoundTripper the bearer
-// transport wraps; nil means http.DefaultTransport. Tests use it to trust
-// httptest TLS certificates.
-func newHTTPClient(cfg *HTTPExporterConfig, fallbackTimeout time.Duration, base http.RoundTripper) (*http.Client, error) {
+// NewHTTPClientWithTransport is NewHTTPClient with a custom base RoundTripper;
+// nil uses http.DefaultTransport. When cfg.TokenFile is set, the bearer auth
+// transport wraps base while preserving the redirect downgrade guard.
+func NewHTTPClientWithTransport(cfg *HTTPExporterConfig, fallbackTimeout time.Duration, base http.RoundTripper) (*http.Client, error) {
 	timeout := fallbackTimeout
 	if cfg != nil && cfg.TimeoutSeconds > 0 {
 		timeout = time.Duration(cfg.TimeoutSeconds) * time.Second

@@ -17,6 +17,7 @@ import (
 	"github.com/kubescape/node-agent/pkg/config"
 	"github.com/kubescape/node-agent/pkg/containerwatcher"
 	"github.com/kubescape/node-agent/pkg/utils"
+	"github.com/kubescape/node-agent/pkg/utils/datasourceevent"
 	orasoci "oras.land/oras-go/v2/content/oci"
 )
 
@@ -135,9 +136,9 @@ func (nt *NetworkTracer) eventOperator() operators.DataOperator {
 			for _, d := range gadgetCtx.GetDataSources() {
 				err := d.Subscribe(func(source datasource.DataSource, data datasource.Data) error {
 					copied := source.DeepCopy(data)
-					ev := &utils.DatasourceEvent{Datasource: d, Data: copied, EventType: utils.NetworkEventType}
+					ev := &datasourceevent.DatasourceEvent{Datasource: d, Data: copied, EventType: utils.NetworkEventType}
 					if nt.peers != nil && nt.peers.repair(d, copied, ev) {
-						ev = &utils.DatasourceEvent{Datasource: d, Data: copied, EventType: utils.NetworkEventType}
+						ev = &datasourceevent.DatasourceEvent{Datasource: d, Data: copied, EventType: utils.NetworkEventType}
 					}
 					nt.callback(ev)
 					return nil

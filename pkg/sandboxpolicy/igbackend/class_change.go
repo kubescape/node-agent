@@ -57,11 +57,9 @@ func (nodeClassChange) Draining(err error) bool {
 }
 
 // ExecModeSwitchSupported reports whether this engine can switch a live
-// exec route from Strict to Audit (sandboxpolicy.ExecModeSwitcher). A
-// qualification engine never publishes a protected route, so it never
-// switches one.
+// exec route from Strict to Audit (sandboxpolicy.ExecModeSwitcher).
 func (e *SharedEngine) ExecModeSwitchSupported() bool {
-	return e.mode != sharedQualification && e.unavailable == nil && e.classChange != nil && e.classChange.Supported()
+	return e.unavailable == nil && e.classChange != nil && e.classChange.Supported()
 }
 
 // strictCensus is IG's census in the controller's terms.
@@ -92,8 +90,8 @@ type sharedEligibilitySession interface {
 // IG's census runs outside i.mu (the session serializes it itself): the
 // route is snapshot first and checked again after the read, so a read that
 // raced a publication is unknown (an error), never a census of another
-// route. A census with sticky history is kept (stickyCensus) and not read
-// again; later reads report it without live counts (CountsUnread).
+// route. Sticky history is read again at each call: IG takes the count of a
+// runtime exec entry's private procfs back right after it made it.
 func (i *sharedInstance) strictEligibility(ctx context.Context) (sandboxpolicy.ExecStrictCensus, error) {
 	route := func() (uint64, error) {
 		switch {
@@ -106,14 +104,11 @@ func (i *sharedInstance) strictEligibility(ctx context.Context) (sandboxpolicy.E
 	}
 	i.mu.Lock()
 	generation, err := route()
-	sticky := i.stickyCensus
 	session, ok := i.session.(sharedEligibilitySession)
 	i.mu.Unlock()
 	switch {
 	case err != nil:
 		return sandboxpolicy.ExecStrictCensus{}, err
-	case sticky != nil:
-		return *sticky, nil
 	case !ok:
 		return sandboxpolicy.ExecStrictCensus{}, errors.New("the exec session reads no class-change census")
 	}
@@ -122,23 +117,14 @@ func (i *sharedInstance) strictEligibility(ctx context.Context) (sandboxpolicy.E
 		return sandboxpolicy.ExecStrictCensus{}, err
 	}
 	census := strictCensus(report.Census)
-	stamped := !census.Unstamped
 	if report.Eligible != census.Eligible() {
 		// IG's verdict and its counts disagree: never eligible on a doubt.
-		census.Unstamped, stamped = true, false
+		census.Unstamped = true
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if now, err := route(); err != nil || now != generation {
 		return sandboxpolicy.ExecStrictCensus{}, errors.Join(err, errors.New("the exec route changed during its class-change census"))
-	}
-	if census.Sticky && stamped {
-		// Kept without its live counts, which change: only the lasting
-		// history is claimed on the next reads. Only from a stamped read
-		// that IG's verdict agreed with: an unstamped one (a history IG
-		// could not read, or a verdict its counts contradict) is unknown
-		// for this read only, never the container's lasting history.
-		i.stickyCensus = &sandboxpolicy.ExecStrictCensus{Sticky: true, CountsUnread: true}
 	}
 	return census, nil
 }
