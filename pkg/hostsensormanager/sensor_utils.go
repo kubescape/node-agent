@@ -164,24 +164,29 @@ func (p ProcessDetails) RawCmd() string {
 	return strings.Join(p.CmdLine, " ")
 }
 
-func (p ProcessDetails) GetArg(argName string) (string, bool) {
-	for idx, arg := range p.CmdLine {
+// GetArg returns the value of a flag. The last one wins if the flag is repeated, as in the
+// flag parsers of Kubernetes and etcd.
+func (p ProcessDetails) GetArg(argName string) (value string, found bool) {
+	for idx := 0; idx < len(p.CmdLine); idx++ {
+		arg := p.CmdLine[idx]
 		if !strings.HasPrefix(arg, argName) {
 			continue
 		}
 		val := arg[len(argName):]
 		if val != "" {
 			if strings.HasPrefix(val, "=") {
-				return val[1:], true
+				value, found = val[1:], true
 			}
 			continue
 		}
 		if idx+1 < len(p.CmdLine) {
-			return p.CmdLine[idx+1], true
+			idx++ // the value can look like the flag
+			value, found = p.CmdLine[idx], true
+		} else {
+			value, found = "", true
 		}
-		return "", true
 	}
-	return "", false
+	return value, found
 }
 
 // LocateProcessByExecSuffix locates process with executable name ends with processSuffix.
