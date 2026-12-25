@@ -141,8 +141,7 @@ func (se *SyslogExporter) SendRuleAlert(failedRule types.RuleFailure) {
 		Message: []byte(failedRule.GetRuleAlert().RuleDescription),
 	}
 
-	_, err := message.WriteTo(se.writer)
-	if err != nil {
+	if err := se.sendMessage(&message); err != nil {
 		logger.L().Warning("SyslogExporter - failed to send alert to syslog", helpers.Error(err))
 	}
 }
@@ -213,8 +212,7 @@ func (se *SyslogExporter) SendMalwareAlert(malwareResult malwaremanager.MalwareR
 		Message: []byte(fmt.Sprintf("Malware '%s' detected in namespace '%s' pod '%s' description '%s'", malwareResult.GetBasicRuntimeAlert().AlertName, malwareResult.GetTriggerEvent().GetNamespace(), malwareResult.GetTriggerEvent().GetPod(), malwareResult.GetMalwareRuntimeAlert().MalwareDescription)),
 	}
 
-	_, err := message.WriteTo(se.writer)
-	if err != nil {
+	if err := se.sendMessage(&message); err != nil {
 		logger.L().Warning("SyslogExporter - failed to send alert to syslog", helpers.Error(err))
 	}
 }
@@ -396,6 +394,18 @@ func (se *SyslogExporter) effectiveReconnectCooldown() time.Duration {
 	return defaultSyslogReconnectCooldown
 }
 
+// sendMessage sends message as one RFC 5424 record. It does not use se.writer,
+// which would put its own legacy syslog header in front of the record.
+func (se *SyslogExporter) sendMessage(message *rfc5424.Message) error {
+	payload, err := se.marshalRFC5424(message)
+	if err != nil {
+		return err
+	}
+	return se.writeRawBytes(payload)
+}
+
+// marshalRFC5424 frames message for the transport: a UDP datagram holds just the
+// record, a TCP stream needs the record's length in front (RFC 6587 octet counting).
 func (se *SyslogExporter) marshalRFC5424(message *rfc5424.Message) ([]byte, error) {
 	payload, err := message.MarshalBinary()
 	if err != nil {
