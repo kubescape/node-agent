@@ -394,6 +394,13 @@ destination, the agent logs an error and disables that HTTP exporter because
 these settings can carry credentials, including values resolved from `<env>`.
 Other exporters continue to run.
 
+The top-level `exporters::httpExporterConfig` is also used by the node-profile
+manager and, in Kubernetes mode, the network stream when those features are
+enabled. Setting its URL can send node and pod status or network events, with
+the configured credentials, to that receiver as well as alerts. Before
+setting it, verify the destination is authorized for each enabled sender.
+The FIM-specific exporter uses its own configuration.
+
 ```json
 {
   "exporters": {
