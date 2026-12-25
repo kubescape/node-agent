@@ -254,7 +254,8 @@ func (c *compiler) slot(slot uint32, docs []Document) error {
 	}
 	listen, err := c.direction(slot|KeyListen, active, func(d Document) Section {
 		if d.Policy.Listen.Default == "" {
-			return Section{Default: "allow"} // absent: allows, no rules
+			// absent: allows, no rules, and does not make the slot enforce
+			return Section{Default: "allow", DefaultMode: "audit"}
 		}
 		return d.Policy.Listen
 	})

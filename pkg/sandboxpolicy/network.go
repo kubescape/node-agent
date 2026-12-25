@@ -388,7 +388,11 @@ func TranslateNetwork(spec api.PolicySpec, classes DestClasses) (*NetworkPlan, e
 		}
 		var excepts []netip.Prefix
 		for i, e := range r.Except {
-			lifted, why, classMissing := t.except(e)
+			lifted, why, partial, classMissing := t.except(e)
+			if partial {
+				// Lifts less than asked: the deny applies on the rest.
+				reasons = append(reasons, "except-class-partial")
+			}
 			switch {
 			case why != "":
 				notEnforced(fmt.Sprintf("except %d is disabled (%s); the deny applies there", i, why))
@@ -539,19 +543,21 @@ func (t *translator) dests(target api.NetworkTarget) (dests []netip.Prefix, unre
 }
 
 // except returns the prefixes an except entry lifts, or why it is disabled.
-func (t *translator) except(e api.NetworkException) (lifted []netip.Prefix, why string, classMissing bool) {
+// partial is set when a class of the entry is resolved in part: it lifts the
+// resolved part only.
+func (t *translator) except(e api.NetworkException) (lifted []netip.Prefix, why string, partial, classMissing bool) {
 	if e.Actor != nil {
-		return nil, "actor predicates are unsupported", false
+		return nil, "actor predicates are unsupported", false, false
 	}
 	target := *e.Target
 	if len(target.Ports) > 0 || len(target.Proto) > 0 || target.Direction != "" {
-		return nil, "ports, proto and direction in an except are not enforceable", false
+		return nil, "ports, proto and direction in an except are not enforceable", false, false
 	}
-	dests, unresolved, _ := t.dests(target)
+	dests, unresolved, part := t.dests(target)
 	if unresolved != "" {
-		return nil, unresolved, unresolved != "dns-name-not-enforceable"
+		return nil, unresolved, false, unresolved != "dns-name-not-enforceable"
 	}
-	return dests, "", false
+	return dests, "", part != "", false
 }
 
 // sortedDegraded orders status entries by rule name.

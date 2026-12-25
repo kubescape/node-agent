@@ -164,6 +164,11 @@ try:
     elif kind == "raw4-bind":
         # A raw socket: another datagram protocol, judged at bind.
         socket.socket(v4, socket.SOCK_RAW, socket.IPPROTO_UDP).bind((host, port))
+    elif kind == "tcp4-bind":
+        # A stream bind without a listen: judged at bind.
+        s = socket.socket(v4, tcp)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((host, port))
     elif kind == "tcp4-listen-unbound":
         socket.socket(v4, tcp).listen(1)
     elif kind in ("udp4-bind", "udp6-bind"):
@@ -285,6 +290,13 @@ func cleanPins(t *testing.T) {
 // start runs the gadget. It returns the StartGadget error instead of failing.
 func (f *kernelFixture) start(t *testing.T, compiled netpolicy.Compiled) error {
 	t.Helper()
+	return f.startWith(t, compiled, nil)
+}
+
+// startWith starts the gadget with extra gadget parameters (test switches,
+// which admit fault injection).
+func (f *kernelFixture) startWith(t *testing.T, compiled netpolicy.Compiled, extra map[string]string) error {
+	t.Helper()
 	cleanPins(t)
 	f.compiled = compiled
 	f.hooks = map[uint32]int{}
@@ -342,11 +354,15 @@ func (f *kernelFixture) start(t *testing.T, compiled netpolicy.Compiled) error {
 			return nil
 		}, 100)
 	}))
+	values := map[string]string{}
+	for k, v := range extra {
+		values["operator.oci.ebpf."+k] = v
+	}
 	desired := &api.GadgetInstance{Id: "network-kernel-test", GadgetConfig: &api.GadgetRunRequest{Version: api.VersionGadgetRunProtocol,
-		ImageName: os.Getenv("NETWORK_IMAGE")}}
+		ImageName: os.Getenv("NETWORK_IMAGE"), ParamValues: values}}
 	if err := manager.StartGadget(f.ctx, desired, gadgetcontext.WithOrasReadonlyTarget(store),
 		gadgetcontext.WithAdditionalDataOperators(handler, New(), events),
-		WithConfig(Config{Policy: compiled})); err != nil {
+		WithConfig(Config{Policy: compiled, FaultInjection: len(extra) > 0})); err != nil {
 		return err
 	}
 	t.Cleanup(func() { manager.StopGadget(context.Background(), desired.Id) })
@@ -625,6 +641,9 @@ func (f *kernelFixture) matrix(t *testing.T) {
 		f.expect(t, f.id, "tcp4", "192.0.2.1", 80, kernel[denied[0]])
 	})
 	t.Run("docker run under default deny", func(t *testing.T) {
+		if os.Getenv("NETWORK_LOCAL_CGROUPS") == "1" {
+			t.Skip("docker run needs the Docker fixture, not NETWORK_LOCAL_CGROUPS")
+		}
 		parent, image := os.Getenv("NETWORK_PARENT_CGROUP"), os.Getenv("NETWORK_RUN_IMAGE")
 		if parent == "" || image == "" {
 			skipOrFail(t, "NETWORK_PARENT_CGROUP and NETWORK_RUN_IMAGE not set")

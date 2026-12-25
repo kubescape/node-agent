@@ -30,6 +30,14 @@ import (
 // neighbors do not retain the DNSNames this test verifies.
 func installBasicAlertDNSFixture(t *testing.T, namespace string) {
 	t.Helper()
+	installDNSFixture(t, namespace, "component.test", 80, "nginx.component.test", "server.component.test")
+}
+
+// installDNSFixture serves each hostname from its own nginx container on port
+// and answers for zone from CoreDNS only, so the test needs no public DNS.
+// Both are removed when the test ends.
+func installDNSFixture(t *testing.T, namespace, zone string, port int, hostnames ...string) {
+	t.Helper()
 	client := k8sinterface.NewKubernetesApi().KubernetesClient
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -54,8 +62,16 @@ func installBasicAlertDNSFixture(t *testing.T, namespace string) {
 	}
 	var hosts string
 	seenIPs := make(map[string]bool)
-	for _, name := range []string{"nginx", "server"} {
-		id, err := runDocker(ctx, "create", "--network", network, "--label", "component-test="+namespace, "nginx:1.25.5")
+	for _, name := range hostnames {
+		createArgs := []string{"create", "--network", network, "--label", "component-test=" + namespace}
+		if port != 80 {
+			// Replace the default server so nginx accepts TCP on the requested port.
+			createArgs = append(createArgs, "--entrypoint", "sh", "nginx:1.25.5", "-c",
+				fmt.Sprintf(`echo 'server { listen %d; return 200; }' >/etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'`, port))
+		} else {
+			createArgs = append(createArgs, "nginx:1.25.5")
+		}
+		id, err := runDocker(ctx, createArgs...)
 		require.NoError(t, err, "create %s DNS fixture endpoint", name)
 		require.Regexp(t, `^[a-f0-9]{64}$`, id, "Docker must return an exact container ID")
 		t.Cleanup(func() {
@@ -79,7 +95,7 @@ func installBasicAlertDNSFixture(t *testing.T, namespace string) {
 		seenIPs[ip] = true
 		var lastErr error
 		err = wait.PollUntilContextCancel(ctx, time.Second, true, func(ctx context.Context) (bool, error) {
-			request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+ip, nil)
+			request, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s:%d", ip, port), nil)
 			if err != nil {
 				return false, err
 			}
@@ -96,7 +112,7 @@ func installBasicAlertDNSFixture(t *testing.T, namespace string) {
 			return true, nil
 		})
 		require.NoError(t, err, "wait for %s HTTP fixture (last error: %v)", name, lastErr)
-		hosts += fmt.Sprintf("        %s %s.component.test\n", ip, name)
+		hosts += fmt.Sprintf("        %s %s\n", ip, name)
 	}
 
 	configMaps := client.CoreV1().ConfigMaps("kube-system")
@@ -152,7 +168,7 @@ func installBasicAlertDNSFixture(t *testing.T, namespace string) {
 
 	// A dedicated authoritative zone avoids public DNS and handles both A and
 	// AAAA queries without forwarding fixture names outside the cluster.
-	cm.Data["Corefile"] = original + "\ncomponent.test:53 {\n    errors\n    hosts {\n" + hosts + "        ttl 1\n    }\n}\n"
+	cm.Data["Corefile"] = original + "\n" + zone + ":53 {\n    errors\n    hosts {\n" + hosts + "        ttl 1\n    }\n}\n"
 	_, err = configMaps.Update(ctx, cm, metav1.UpdateOptions{})
 	require.NoError(t, err, "install DNS fixture")
 	require.NoError(t, restart(ctx), "wait for CoreDNS fixture rollout")

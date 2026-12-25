@@ -148,10 +148,8 @@ func TestEarlierBPFLSMDenyHolds(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer f.bindings.Unbind(f.container)
-			// Allowed by the gadget: the denier decides. A TCP bind is not
-			// judged by the gadget, so the denier refuses it in both orders.
+			// Allowed by the gadget: the denier decides.
 			f.expect(t, f.id, "tcp4-listen", "127.0.0.1", 18090, "EACCES")
-			f.expect(t, f.id, "tcp4-listen", "0.0.0.0", 18090, "EACCES")
 			f.expect(t, f.id, "udp4-bind", "127.0.0.1", 5353, "EACCES")
 			if got := acceptLoopback(); got != "EACCES" {
 				t.Errorf("accept on loopback = %s, want EACCES", got)
@@ -163,6 +161,7 @@ func TestEarlierBPFLSMDenyHolds(t *testing.T) {
 			}
 			// A listen without a bind reaches socket_listen directly.
 			f.expect(t, f.id, "tcp4-listen-unbound", "0.0.0.0", 0, want)
+			f.expect(t, f.id, "tcp4-bind", "0.0.0.0", 18090, want)
 			f.expect(t, f.id, "udp4-bind", "0.0.0.0", 5353, want)
 			if got := accept(); got != want {
 				t.Errorf("accept on 0.0.0.0 = %s, want %s", got, want)

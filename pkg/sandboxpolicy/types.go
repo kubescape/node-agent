@@ -805,9 +805,10 @@ type ExecRootReport struct {
 // may be below Limit during the refusal window); More is how many others;
 // Unreaped sums the exited-but-unreaped TASK slots of the bindings in it (own
 // TASK limit only). Held counts the Audit bindings held past an own TASK
-// limit (ExecLimitLeak.OverLimitHeld); Running sums their known
-// OverLimitRunning, and RunningUnknown counts the held ones whose count could
-// not be read (unknown, never zero).
+// limit (ExecLimitLeak.OverLimitHeld), also in StalledAudit when the binding is
+// stalled too; Running sums their known OverLimitRunning (tasks, each thread
+// counts), and RunningUnknown counts the held ones whose count could not be
+// read (unknown, never zero).
 type ExecLimitAgg struct {
 	Count          int
 	Used, Limit    uint64
@@ -817,6 +818,20 @@ type ExecLimitAgg struct {
 	Held           int
 	Running        uint64
 	RunningUnknown int
+}
+
+// AddHeld counts one Audit binding held past its TASK limit; an unread count
+// is counted in RunningUnknown, never as 0.
+func (a *ExecLimitAgg) AddHeld(ll ExecLimitLeak) {
+	if !ll.OverLimitHeld {
+		return
+	}
+	a.Held++
+	if ll.OverLimitKnown {
+		a.Running += ll.OverLimitRunning
+	} else {
+		a.RunningUnknown++
+	}
 }
 
 func (a *ExecLimitAgg) Add(used, limit, unreaped uint64, name string) {
@@ -834,9 +849,10 @@ func (a *ExecLimitAgg) Add(used, limit, unreaped uint64, name string) {
 // only when the refusal count is readable and moved within the IG refusal
 // window; LeakUnreadable only when a due leak check could not read.
 // OverLimitHeld (Audit only) keeps TaskLimited set past the refusal window,
-// also when the refusal count is unreadable, while processes started over the
+// also when the refusal count is unreadable, while tasks started over the
 // TASK limit or by a runtime exec still run unchecked; OverLimitRunning is
-// their number, valid only with OverLimitKnown.
+// their number of tasks whose checks could not be verified (each thread counts,
+// and tasks IG could not attribute count too), valid only with OverLimitKnown.
 type ExecLimitLeak struct {
 	TaskLimited, WorkLimited bool
 	OverLimitHeld            bool

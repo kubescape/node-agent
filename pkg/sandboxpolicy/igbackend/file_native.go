@@ -46,7 +46,7 @@ func (e *nativeFileEngine) Start(ctx context.Context, id string, config FileConf
 	// generation's compiled policy and the binding slot of its slot 0.
 	var compiled sync.Map // generation -> fileTable
 	remember := func(c filepolicy.Compiled, base uint32) {
-		instance.remember(c.Generation, c.RuleNames, c.Origins, nil, base)
+		instance.remember(c.Generation, c.RuleNames, c.Origins, nil, nil, base)
 		compiled.Store(c.Generation, fileTable{c, base})
 	}
 	remember(config.Policy, 0)

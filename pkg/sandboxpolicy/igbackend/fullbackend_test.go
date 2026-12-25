@@ -401,6 +401,23 @@ func TestFullBackendExecRootStatusOverLimit(t *testing.T) {
 	if rep.TaskAudit.Count != 3 || rep.TaskAudit.Held != 2 || rep.TaskAudit.Running != 13 || rep.TaskAudit.RunningUnknown != 1 {
 		t.Fatalf("task audit over-limit: %+v", rep.TaskAudit)
 	}
+	// A held binding that is also stalled is reported as stalled, and keeps
+	// its held count there (known and unknown).
+	add(4, func(s *fullruntime.SharedBindingStatus) {
+		s.RefusalsKnown, s.RefusedTaskActive, s.StalledActive = true, true, true
+		s.OverLimitHeld, s.OverLimitRunning, s.OverLimitKnown = true, 6, true
+	})
+	add(5, func(s *fullruntime.SharedBindingStatus) {
+		s.RefusalsKnown, s.RefusedTaskActive, s.StalledActive = true, true, true
+		s.OverLimitHeld = true
+	})
+	rep, _ = b.ExecRootStatus("a")
+	if rep.StalledAudit.Count != 2 || rep.StalledAudit.Held != 2 || rep.StalledAudit.Running != 6 || rep.StalledAudit.RunningUnknown != 1 {
+		t.Fatalf("stalled audit over-limit: %+v", rep.StalledAudit)
+	}
+	if rep.TaskAudit.Count != 3 || rep.TaskAudit.Held != 2 {
+		t.Fatalf("a stalled binding counted as its own limit: %+v", rep.TaskAudit)
+	}
 }
 
 // RootStatus reports rootMismatches; the zero value reports nothing to the
